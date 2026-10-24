@@ -23,6 +23,7 @@ pub struct FakeLlm {
     /// then finds the script empty and errors.
     requests: Mutex<Vec<CompletionRequest>>,
     images: bool,
+    documents: bool,
 }
 
 impl FakeLlm {
@@ -31,12 +32,20 @@ impl FakeLlm {
             turns: Mutex::new(turns.into()),
             requests: Mutex::new(Vec::new()),
             images: true,
+            documents: false,
         }
     }
 
     /// A fake whose `supports_images` is false (the "provider without vision" case).
     pub fn without_images(mut self) -> Self {
         self.images = false;
+        self
+    }
+
+    /// A fake whose `supports_document` is true for the shipped providers' readable types (`READABLE_DOCUMENT_MIME`). Off by
+    /// default so a test that expects a document refusal keeps modelling a provider that cannot read it.
+    pub fn with_documents(mut self) -> Self {
+        self.documents = true;
         self
     }
 
@@ -52,6 +61,10 @@ impl FakeLlm {
 impl LlmProvider for FakeLlm {
     fn supports_images(&self) -> bool {
         self.images
+    }
+
+    fn supports_document(&self, mime: &str) -> bool {
+        self.documents && super::READABLE_DOCUMENT_MIME.contains(&mime)
     }
 
     async fn complete(&self, req: CompletionRequest) -> anyhow::Result<CompletionStream> {
@@ -91,6 +104,19 @@ mod tests {
     fn images_are_supported_by_default_and_can_be_disabled() {
         assert!(FakeLlm::scripted(vec![]).supports_images());
         assert!(!FakeLlm::scripted(vec![]).without_images().supports_images());
+    }
+
+    #[test]
+    fn documents_are_off_by_default_and_a_doc_capable_fake_reads_only_the_readable_types() {
+        assert!(!FakeLlm::scripted(vec![]).supports_document("application/pdf"));
+        let f = FakeLlm::scripted(vec![]).with_documents();
+        for m in crate::llm::READABLE_DOCUMENT_MIME {
+            assert!(f.supports_document(m), "{m}");
+        }
+        assert!(!f.supports_document(
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        ));
+        assert!(!f.supports_document("image/png"));
     }
 
     #[tokio::test]

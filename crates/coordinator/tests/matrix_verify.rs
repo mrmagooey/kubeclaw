@@ -891,6 +891,9 @@ impl kubeclaw_coordinator::LlmProvider for SharedLlm {
     fn supports_images(&self) -> bool {
         self.0.supports_images()
     }
+    fn supports_document(&self, mime: &str) -> bool {
+        self.0.supports_document(mime)
+    }
     async fn complete(
         &self,
         req: kubeclaw_coordinator::llm::CompletionRequest,

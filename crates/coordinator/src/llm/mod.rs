@@ -114,6 +114,26 @@ impl ContentPart {
     }
 }
 
+/// The document types the shipped providers can read natively (spec 2.3): a PDF and the four plain-text types. The OOXML types
+/// are never on it. `AnthropicProvider::supports_document` and the fake's toggle both answer from this list.
+pub const READABLE_DOCUMENT_MIME: [&str; 5] = [
+    "application/pdf",
+    "text/plain",
+    "text/markdown",
+    "text/csv",
+    "application/json",
+];
+
+/// The provider-neutral document part (spec 2.2). Core emits it only at the top level of the CURRENT turn's user message; a
+/// provider maps it explicitly (`anthropic.rs`) and an unmapped one is a bug, not a silently forwarded block.
+pub fn neutral_document_block(mime: &str, data_b64: &str, name: Option<&str>) -> serde_json::Value {
+    let mut b = serde_json::json!({"type": "kubeclaw_document", "mime": mime, "data": data_b64});
+    if let Some(n) = name {
+        b["name"] = serde_json::json!(n);
+    }
+    b
+}
+
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
     async fn complete(&self, req: CompletionRequest) -> anyhow::Result<CompletionStream>;
@@ -122,6 +142,12 @@ pub trait LlmProvider: Send + Sync {
     /// a provider must opt in, so a new provider is never handed bytes it
     /// cannot read (the turn loop then keeps only the text placeholder).
     fn supports_images(&self) -> bool {
+        false
+    }
+
+    /// Whether this provider can read a `kubeclaw_document` part of `mime`. Default `false`: a provider must opt in, so a
+    /// document no hook covers is refused (`DocumentExtractionUnavailable`) rather than handed to a model that cannot read it.
+    fn supports_document(&self, _mime: &str) -> bool {
         false
     }
 }
@@ -156,5 +182,50 @@ mod tests {
             }
         }
         assert!(!Bare.supports_images(), "the default must be opt-in");
+    }
+
+    #[test]
+    fn a_provider_does_not_support_documents_unless_it_says_so() {
+        struct Bare;
+        #[async_trait]
+        impl LlmProvider for Bare {
+            async fn complete(&self, _: CompletionRequest) -> anyhow::Result<CompletionStream> {
+                anyhow::bail!("unused")
+            }
+        }
+        for m in READABLE_DOCUMENT_MIME {
+            assert!(
+                !Bare.supports_document(m),
+                "the default must be opt-in: {m}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_neutral_document_block_has_the_documented_shape() {
+        assert_eq!(
+            neutral_document_block("application/pdf", "QUJD", None),
+            serde_json::json!({"type": "kubeclaw_document", "mime": "application/pdf", "data": "QUJD"})
+        );
+        assert_eq!(
+            neutral_document_block("text/csv", "QUJD", Some("a.csv")),
+            serde_json::json!({"type": "kubeclaw_document", "mime": "text/csv", "data": "QUJD", "name": "a.csv"})
+        );
+    }
+
+    #[test]
+    fn the_readable_document_list_is_the_pdf_and_the_four_text_types() {
+        let mut got = READABLE_DOCUMENT_MIME.to_vec();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                "application/json",
+                "application/pdf",
+                "text/csv",
+                "text/markdown",
+                "text/plain"
+            ]
+        );
     }
 }

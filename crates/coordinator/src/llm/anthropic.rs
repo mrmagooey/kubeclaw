@@ -171,13 +171,14 @@ fn wire_role(role: &Role) -> &'static str {
 }
 
 const STRAY_IMAGE_TEXT: &str = "[image omitted]";
+const OMITTED_DOCUMENT_TEXT: &str = "[document omitted]";
 
-/// Maps the provider-neutral `kubeclaw_image` part to Anthropic's image block
-/// inside every `tool_result` whose `content` is an array. A string `content`
-/// (every history row) and every non-array message are returned unchanged.
-/// A `kubeclaw_image` anywhere ELSE is replaced by `STRAY_IMAGE_TEXT` rather
-/// than sent in a shape the API would reject.
-fn map_neutral_blocks(content: &serde_json::Value) -> serde_json::Value {
+/// Maps the provider-neutral parts to Anthropic's wire blocks. `kubeclaw_image` becomes an image block inside every
+/// `tool_result` whose `content` is an array; `kubeclaw_document` becomes a `document` block ONLY at the top level of a USER
+/// message (spec 2.3). A `kubeclaw_image` anywhere else becomes `STRAY_IMAGE_TEXT`, a `kubeclaw_document` anywhere else (a
+/// tool_result's content, an assistant or tool-role message) becomes `OMITTED_DOCUMENT_TEXT`: never sent in a shape the API
+/// would reject. A string `content` (every history row) and every non-array message are returned unchanged.
+fn map_neutral_blocks(role: &Role, content: &serde_json::Value) -> serde_json::Value {
     let Some(blocks) = content.as_array() else {
         return content.clone();
     };
@@ -198,6 +199,8 @@ fn map_neutral_blocks(content: &serde_json::Value) -> serde_json::Value {
                 Some("kubeclaw_image") => {
                     serde_json::json!({"type": "text", "text": STRAY_IMAGE_TEXT})
                 }
+                Some("kubeclaw_document") if *role == Role::User => document_part_to_wire(b),
+                Some("kubeclaw_document") => omitted_document(),
                 _ => b.clone(),
             },
         )
@@ -206,12 +209,51 @@ fn map_neutral_blocks(content: &serde_json::Value) -> serde_json::Value {
 }
 
 fn neutral_part_to_wire(p: &serde_json::Value) -> serde_json::Value {
-    if p.get("type").and_then(serde_json::Value::as_str) == Some("kubeclaw_image") {
-        serde_json::json!({"type": "image",
-            "source": {"type": "base64", "media_type": p["mime"], "data": p["data"]}})
-    } else {
-        p.clone()
+    match p.get("type").and_then(serde_json::Value::as_str) {
+        Some("kubeclaw_image") => serde_json::json!({"type": "image",
+            "source": {"type": "base64", "media_type": p["mime"], "data": p["data"]}}),
+        Some("kubeclaw_document") => omitted_document(),
+        _ => p.clone(),
     }
+}
+
+fn omitted_document() -> serde_json::Value {
+    serde_json::json!({"type": "text", "text": OMITTED_DOCUMENT_TEXT})
+}
+
+/// A `kubeclaw_document` at the top level of a user message -> Anthropic `document` block. A PDF is passed through as base64;
+/// the four text types are decoded (lossy UTF-8: a non-UTF-8 file reaches the model with replacement characters, documented)
+/// into a `text` source. `name` becomes `title`. A missing field, a non-base64 text payload or an unsupported MIME is
+/// `OMITTED_DOCUMENT_TEXT`, so a malformed block is never sent. An empty `data` string (any MIME) or an empty-after-trim
+/// decoded text document are also omitted.
+fn document_part_to_wire(p: &serde_json::Value) -> serde_json::Value {
+    use base64::Engine as _;
+    let (Some(mime), Some(data)) = (p["mime"].as_str(), p["data"].as_str()) else {
+        return omitted_document();
+    };
+    if data.is_empty() {
+        return omitted_document();
+    }
+    let source = if mime == "application/pdf" {
+        serde_json::json!({"type": "base64", "media_type": "application/pdf", "data": data})
+    } else if super::READABLE_DOCUMENT_MIME.contains(&mime) {
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else {
+            return omitted_document();
+        };
+        let decoded = String::from_utf8_lossy(&bytes);
+        if decoded.trim().is_empty() {
+            return omitted_document();
+        }
+        serde_json::json!({"type": "text", "media_type": "text/plain",
+            "data": decoded})
+    } else {
+        return omitted_document();
+    };
+    let mut block = serde_json::json!({"type": "document", "source": source});
+    if let Some(name) = p["name"].as_str() {
+        block["title"] = serde_json::json!(name);
+    }
+    block
 }
 
 fn build_request_body(req: &CompletionRequest) -> serde_json::Value {
@@ -219,7 +261,7 @@ fn build_request_body(req: &CompletionRequest) -> serde_json::Value {
         .messages
         .iter()
         .map(|m: &Message| {
-            serde_json::json!({ "role": wire_role(&m.role), "content": map_neutral_blocks(&m.content) })
+            serde_json::json!({ "role": wire_role(&m.role), "content": map_neutral_blocks(&m.role, &m.content) })
         })
         .collect();
     let tools: Vec<serde_json::Value> = req
@@ -481,6 +523,10 @@ impl LlmProvider for AnthropicProvider {
         true
     }
 
+    fn supports_document(&self, mime: &str) -> bool {
+        super::READABLE_DOCUMENT_MIME.contains(&mime)
+    }
+
     async fn complete(&self, req: CompletionRequest) -> anyhow::Result<CompletionStream> {
         let url = format!("{}/anthropic/v1/messages", self.broker_base_url);
         let body = build_request_body(&req);
@@ -593,6 +639,169 @@ mod tests {
     #[test]
     fn the_anthropic_provider_supports_images() {
         assert!(AnthropicProvider::new("http://broker.test".into()).supports_images());
+    }
+
+    fn b64(bytes: &[u8]) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    fn user_doc(mime: &str, bytes: &[u8], name: Option<&str>) -> serde_json::Value {
+        serde_json::json!([
+            {"type": "text", "text": "look"},
+            crate::llm::neutral_document_block(mime, &b64(bytes), name)
+        ])
+    }
+
+    #[test]
+    fn the_anthropic_provider_reads_a_pdf_and_four_text_types_but_not_office_files() {
+        let p = AnthropicProvider::new("http://broker.test".into());
+        for m in [
+            "application/pdf",
+            "text/plain",
+            "text/markdown",
+            "text/csv",
+            "application/json",
+        ] {
+            assert!(p.supports_document(m), "{m}");
+        }
+        for m in [
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "text/html",
+            "image/png",
+            "",
+        ] {
+            assert!(!p.supports_document(m), "{m}");
+        }
+    }
+
+    #[test]
+    fn a_pdf_document_maps_to_a_base64_document_block_with_a_title() {
+        let body = build_request_body(&req_with(
+            Role::User,
+            user_doc("application/pdf", b"%PDF-1.7", Some("report.pdf")),
+        ));
+        assert_eq!(
+            body["messages"][0]["content"][1],
+            serde_json::json!({"type": "document", "title": "report.pdf",
+                "source": {"type": "base64", "media_type": "application/pdf", "data": b64(b"%PDF-1.7")}})
+        );
+        assert_eq!(body["messages"][0]["content"][0]["text"], "look");
+        assert!(!body.to_string().contains("kubeclaw_document"));
+    }
+
+    #[test]
+    fn a_text_document_maps_to_a_text_source_with_decoded_bytes_and_no_title_without_a_name() {
+        for mime in [
+            "text/plain",
+            "text/markdown",
+            "text/csv",
+            "application/json",
+        ] {
+            let body =
+                build_request_body(&req_with(Role::User, user_doc(mime, b"a,b\n1,2\n", None)));
+            assert_eq!(
+                body["messages"][0]["content"][1],
+                serde_json::json!({"type": "document",
+                    "source": {"type": "text", "media_type": "text/plain", "data": "a,b\n1,2\n"}}),
+                "{mime}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_non_utf8_text_document_is_decoded_lossily_not_rejected() {
+        let body = build_request_body(&req_with(
+            Role::User,
+            user_doc("text/plain", &[b'h', b'i', 0xFF, b'!'], None),
+        ));
+        assert_eq!(
+            body["messages"][0]["content"][1]["source"]["data"],
+            "hi\u{FFFD}!"
+        );
+    }
+
+    #[test]
+    fn a_document_that_cannot_be_mapped_becomes_the_omitted_text_never_a_forwarded_block() {
+        let omitted = serde_json::json!({"type": "text", "text": "[document omitted]"});
+        // Unsupported MIME (an Office file), missing fields, and a non-base64 text payload.
+        for part in [
+            crate::llm::neutral_document_block(
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                &b64(b"PK"),
+                None,
+            ),
+            serde_json::json!({"type": "kubeclaw_document", "mime": "application/pdf"}),
+            serde_json::json!({"type": "kubeclaw_document", "data": "QUJD"}),
+            crate::llm::neutral_document_block("text/plain", "!!not base64!!", None),
+        ] {
+            let body = build_request_body(&req_with(Role::User, serde_json::json!([part])));
+            assert_eq!(body["messages"][0]["content"][0], omitted);
+            assert!(!body.to_string().contains("kubeclaw_document"));
+        }
+    }
+
+    #[test]
+    fn a_document_outside_the_top_level_of_a_user_message_is_omitted() {
+        let doc = crate::llm::neutral_document_block("application/pdf", &b64(b"%PDF"), None);
+        let omitted = serde_json::json!({"type": "text", "text": "[document omitted]"});
+        // Inside a tool_result's content array.
+        let body = build_request_body(&req_with(
+            Role::Tool,
+            serde_json::json!([{"type": "tool_result", "tool_use_id": "c1", "is_error": false, "content": [doc.clone()]}]),
+        ));
+        assert_eq!(body["messages"][0]["content"][0]["content"][0], omitted);
+        // At the top level of an assistant message and of a tool-role message.
+        for role in [Role::Assistant, Role::Tool] {
+            let body = build_request_body(&req_with(role, serde_json::json!([doc.clone()])));
+            assert_eq!(body["messages"][0]["content"][0], omitted);
+        }
+    }
+
+    #[test]
+    fn an_empty_data_pdf_document_maps_to_the_omitted_block() {
+        let body = build_request_body(&req_with(
+            Role::User,
+            user_doc("application/pdf", b"", None),
+        ));
+        assert_eq!(
+            body["messages"][0]["content"][1],
+            serde_json::json!({"type": "text", "text": "[document omitted]"})
+        );
+    }
+
+    #[test]
+    fn an_empty_data_text_document_maps_to_the_omitted_block() {
+        let body = build_request_body(&req_with(Role::User, user_doc("text/plain", b"", None)));
+        assert_eq!(
+            body["messages"][0]["content"][1],
+            serde_json::json!({"type": "text", "text": "[document omitted]"})
+        );
+    }
+
+    #[test]
+    fn a_whitespace_only_text_document_maps_to_the_omitted_block() {
+        let body = build_request_body(&req_with(
+            Role::User,
+            user_doc("text/plain", b"  \n\t", None),
+        ));
+        assert_eq!(
+            body["messages"][0]["content"][1],
+            serde_json::json!({"type": "text", "text": "[document omitted]"})
+        );
+    }
+
+    #[test]
+    fn a_non_blank_text_document_maps_to_a_document_block() {
+        let body = build_request_body(&req_with(
+            Role::User,
+            user_doc("text/plain", b"hello", None),
+        ));
+        assert_eq!(body["messages"][0]["content"][1]["type"], "document");
+        assert_eq!(body["messages"][0]["content"][1]["source"]["type"], "text");
+        assert_eq!(body["messages"][0]["content"][1]["source"]["data"], "hello");
     }
 
     fn sse(event: &str, data: serde_json::Value) -> String {
