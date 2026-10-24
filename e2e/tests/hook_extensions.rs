@@ -107,6 +107,28 @@ impl Drop for RestoreEcho<'_> {
     }
 }
 
+/// On drop (also on panic or a failed wait), deletes the schedules (and their invoke roles) this test created in `conv`, so a
+/// leftover one-shot cannot fire during a later test.
+struct SweepSchedules(String);
+impl Drop for SweepSchedules {
+    fn drop(&mut self) {
+        let matching = format!(
+            "SELECT id FROM schedule WHERE conversation_ref = '{}'",
+            self.0
+        );
+        for sql in [
+            format!(
+                "DELETE FROM role WHERE EXISTS (SELECT 1 FROM ({matching}) m WHERE role.name LIKE 'schedule-invoke-' || m.id::text || '-%')"
+            ),
+            format!("DELETE FROM schedule WHERE conversation_ref = '{}'", self.0),
+        ] {
+            if let Err(e) = psql_scalar(&sql) {
+                eprintln!("SweepSchedules failed ({sql}): {e:#}");
+            }
+        }
+    }
+}
+
 fn echo_ready() -> Result<()> {
     if wait_for_deployment("capability-echo", Duration::from_secs(120)) != RolloutOutcome::Ready {
         bail!("HARNESS_BROKEN: deployment/capability-echo never became Ready");
@@ -451,6 +473,7 @@ fn a_scheduled_covered_turn_delivers_only_the_vetted_text() -> Result<()> {
         &echo_manifest(&[], json!({})),
     )?;
     let conv = unique("hx-sched");
+    let _sweep = SweepSchedules(conv.clone());
     let fire_at = chrono::Utc::now() + chrono::Duration::seconds(20);
     let args = json!({"payload": "scheduled reply-redact please", "at": fire_at.to_rfc3339()});
     let created = adapter.say(
@@ -490,9 +513,11 @@ fn a_scheduled_covered_turn_delivers_only_the_vetted_text() -> Result<()> {
         rows_containing(&conv, "assistant", "[redacted by echo]")? == 1,
         "history holds the vetted text"
     );
+    // The original scheduled reply is fake-llm's `echo: <payload>`. The bare trigger word cannot be the needle: the creating
+    // turn's assistant tool_use row legitimately carries the payload as the tool's input.
     ensure!(
-        rows_containing(&conv, "assistant", "reply-redact")? == 0,
-        "and not the original"
+        rows_containing(&conv, "assistant", "echo: scheduled reply-redact")? == 0,
+        "and not the original scheduled reply"
     );
     Ok(())
 }
@@ -516,6 +541,7 @@ fn a_tool_refused_by_the_approval_gate_is_reported_as_denied() -> Result<()> {
     admin_put(&admin, &["registry", "put", "capability"], &manifest)?;
     let (adapter, _pf) = start_adapter(instance, &credential)?;
     let conv = unique("hx-denied");
+    let _sweep = SweepSchedules(conv.clone());
     // Two on_turn_post calls are expected for this conversation: the turn that creates the schedule, then the scheduled turn. The
     // polling turns below must not start before BOTH were recorded, or a poll's own post could overwrite the report unread.
     let posts_before = count_matching_log_lines("capability-echo", is_post_line)?;
