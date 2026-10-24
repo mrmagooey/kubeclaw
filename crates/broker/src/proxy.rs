@@ -1021,6 +1021,8 @@ async fn proxy_handler(
                     Destination::Tunnel { .. } => None,
                     // Never reaches a dial step; see the match below.
                     Destination::Verify { .. } => None,
+                    // Public entries get their own audit line (public_audit_line) in the arm that replaces this one.
+                    Destination::Public { .. } => None,
                 };
                 if let Some(dest) = dest {
                     audit_line(
@@ -1081,6 +1083,18 @@ async fn proxy_handler(
                 StatusCode::FORBIDDEN,
                 format!(
                     "entry '{}': is a Verify destination, not reachable via ordinary HTTP",
+                    entry.id
+                ),
+                "destination not allowed",
+            );
+        }
+        // Interim fail-closed arm: the public handler replaces it. A `Public` entry must never fall through to the Host
+        // dial below, which would use the static `state.http` client (no private-space deny-list).
+        Destination::Public { .. } => {
+            return opaque_error(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "entry '{}': public destinations are not served yet",
                     entry.id
                 ),
                 "destination not allowed",

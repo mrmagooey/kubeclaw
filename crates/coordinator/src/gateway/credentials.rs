@@ -58,7 +58,9 @@ pub fn classify(catalog: &Catalog, id: &str) -> CatalogClass {
         None => CatalogClass::Absent,
         Some(entry) => match entry.destination {
             Destination::Tunnel { .. } | Destination::Verify { .. } => CatalogClass::Unusable,
-            Destination::Host { .. } | Destination::Range { .. } => CatalogClass::Usable,
+            Destination::Host { .. } | Destination::Range { .. } | Destination::Public { .. } => {
+                CatalogClass::Usable
+            }
         },
     }
 }

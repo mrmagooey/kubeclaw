@@ -688,6 +688,80 @@ fn rejects_a_verify_entry_carrying_a_destination_field() {
     assert!(validate(SchemaKind::Catalog, &v).is_err());
 }
 
+// --- public egress: catalog.schema.json's 5th (public) oneOf arm ------------
+
+fn public_entry(public: serde_json::Value) -> serde_json::Value {
+    json!({"entries":[{"id":"web-public","public":public}]})
+}
+
+#[test]
+fn accepts_public_entries_in_each_documented_shape() {
+    for public in [
+        json!({"hosts":["*.example.org","exact.name"]}),
+        json!({"hosts":["example.org"],"ports":[443,8443]}),
+        json!({"any_public":true}),
+        json!({"hosts":["example.org"],"allow_private_cidrs":["192.168.58.13/32"]}),
+    ] {
+        assert!(
+            validate(SchemaKind::Catalog, &public_entry(public.clone())).is_ok(),
+            "{public}"
+        );
+    }
+    // base_url_envs is the one shared field (F8).
+    let v = json!({"entries":[{"id":"web-public","public":{"hosts":["example.org"]},
+                               "base_url_envs":{"WEB_BASE_URL":"http://broker/web-public"}}]});
+    assert!(validate(SchemaKind::Catalog, &v).is_ok());
+}
+
+#[test]
+fn rejects_public_entries_with_a_foreign_field_or_a_bad_member() {
+    let base = || json!({"id":"web-public","public":{"hosts":["example.org"]}});
+    for (key, value) in [
+        (
+            "credential_ref",
+            json!({"kind":"Secret","name":"s","key":"k"}),
+        ),
+        ("scheme", json!("https")),
+        ("position", json!("header")),
+        ("websocket", json!(true)),
+        ("host", json!("example.org")),
+        ("cidr", json!("10.0.0.0/8")),
+        ("auth_required", json!(false)),
+    ] {
+        let mut entry = base();
+        entry[key] = value;
+        assert!(
+            validate(SchemaKind::Catalog, &json!({"entries":[entry]})).is_err(),
+            "{key}"
+        );
+    }
+    for public in [
+        json!({"hosts":["example.org"],"unknown":1}),
+        json!({"hosts":["example.org"],"ports":[0]}),
+        json!({"hosts":["example.org"],"ports":[65536]}),
+        json!({"hosts":["example.org"],"ports":[]}),
+        json!({"hosts":[""]}),
+        json!({"hosts":["example.org"],"allow_private_cidrs":["not-a-cidr"]}),
+        json!({"hosts":["example.org"],"any_public":"yes"}),
+    ] {
+        assert!(
+            validate(SchemaKind::Catalog, &public_entry(public.clone())).is_err(),
+            "{public}"
+        );
+    }
+    // Control: the same base entry, untouched, is valid.
+    assert!(validate(SchemaKind::Catalog, &json!({"entries":[base()]})).is_ok());
+}
+
+#[test]
+fn a_public_entry_cannot_also_carry_another_arms_destination() {
+    let v = json!({"entries":[{"id":"x","public":{"hosts":["example.org"]},"tunnel_host":"t","tunnel_port":9}]});
+    assert!(validate(SchemaKind::Catalog, &v).is_err());
+    let v = json!({"entries":[{"id":"x","public":{"hosts":["example.org"]},"algorithm":"hmac_sha256",
+                               "credential_ref":{"kind":"Secret","name":"s","key":"k"}}]});
+    assert!(validate(SchemaKind::Catalog, &v).is_err());
+}
+
 const DIGEST_IMAGE: &str =
     "ghcr.io/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
