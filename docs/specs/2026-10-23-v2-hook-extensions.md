@@ -115,7 +115,7 @@ The delivered text is the reply text of a normal completed turn (`OutboundEnd.te
 | deny with a usable `user_message` | `<cap>: <message>` |
 | deny without one (`REPLY_DECLINED = "reply declined"`) | `<cap>: reply declined` |
 | closed Failure (`reply_withheld_unavailable(cap)`) | `reply withheld: guard <cap> unavailable` |
-| two or more replaces (`reply_withheld_by(cap)`, `cap` = first replacing guard by name) | `reply withheld by <cap>` |
+| two or more replaces (`reply_withheld_by(cap)`, `cap` = the first replacing guard in capability-name order, e.g. `alpha` for replacers `alpha` and `beta`) | `reply withheld by alpha` |
 | one valid replace | the hook's text |
 
 The model never sees these (the turn is over). The `user_message` is third-party text shown to the user, with the same
@@ -148,16 +148,29 @@ present; `tools_truncated` only when `true`.
   tokens. Each is present only if at least one call reported it, so a provider that reports no output tokens yields no
   `output_tokens` key. Sums saturate at `u64::MAX` (schema `integer`, minimum 0).
 
+### 3.8 Amendments to the design (deliberate)
+
+- `usage.input_tokens` / `output_tokens` are optional (the design listed them as always present): a provider or a failed
+  call may report neither, and a fabricated 0 would be a false measurement. `model_calls` is the required field.
+- `tools[].source` gains `unknown` (the design had three values): a tool name the model invented is not in `visible`, so no
+  `ToolSource` exists for it.
+- Such a call is named `kubeclaw/unknown_tool`, not the model's text: the metadata is promised content-free and a
+  model-chosen name is arbitrary model output. The reserved prefix cannot collide with a real tool.
+
 ## 4. Behaviour
 
 ### 4.1 Which turns are covered
 
-`reply_covered` is computed once per turn, just before the model loop in `run_turn_body` (after `on_turn_pre`), by
-`hooks::reply_hooks_in_scope(deps, ctx, &guard_authz)`: true iff a keyring exists and at least one capability declares
+`hooks::reply_hooks_in_scope(deps, ctx, &guard_authz)` runs once per turn, just before the model loop in `run_turn_body`
+(after `on_turn_pre`), and returns `Option<ReplyPlan>`: `Some` iff a keyring exists and at least one capability declares
 `on_turn_reply` and the principal holds `invoke capability:<name>` (the existing hook scope rule; `GuardAuthz` memoises the
-decision so it is audited once per turn). Every turn kind is covered (inbound, scheduled, task follow-up). An `Err` from the
-manifest load fails the turn, as the other guard phases do. A hook registered after this point is not run for the turn.
-A covered turn that completes always runs the reply phase, including a rich-only reply.
+decision so it is audited once per turn). `ReplyPlan` is a snapshot of the planned rows (the authorized `CapabilityRow`s,
+declared spelling, budget, `on_error`, `include_text`), taken before the first delta. `reply_covered = plan.is_some()`. The
+reply phase (`run_turn_reply_hooks(deps, ctx, &plan, ..)`) calls exactly those rows and does NOT re-enumerate manifests or
+re-authorize: a hook registered, removed or re-configured mid-turn changes nothing for this turn (identity and delegation
+tokens are still minted at call time). Every turn kind is covered (inbound, scheduled, task follow-up). An `Err` from the
+manifest load fails the turn, as the other guard phases do. A covered turn that completes always runs the reply phase,
+including a rich-only reply.
 
 ### 4.2 Streaming suppression
 
@@ -175,12 +188,17 @@ the turn's cancel token and deadline race: a cancel or timeout during the phase 
 failed with no model text sent and no unvetted text persisted. Order at that point:
 
 1. `reply_covered == false`: today's code, unchanged (append the final row, `finish_turn`).
-2. Otherwise run `hooks::run_turn_reply_hooks(deps, ctx, args, inbound_text, &guard_authz)`; combine; write the guard audit rows
+2. Otherwise run `hooks::run_turn_reply_hooks(deps, ctx, &plan, args, inbound_text)`; combine; write the guard audit rows
    (`write_guard_audits`, best effort).
 3. Persist per 4.4.
 4. `Pass`: `finish_turn` as today (rich parts kept). `Replaced`/`Withheld`: return `TurnOutput { text: delivered, rich:
    OutboundRich::default() }` and do not call `store_outbound_attachments`: staged attachments and consulted links are dropped
    (the hook judged text only).
+
+Accepted race: `resolve_end` honours a cancel recorded after the body finished (spec R7). If that happens after step 3, the
+final row (and any stored rich blobs) are already persisted, vetted, while the user receives the cancelled End. History then
+holds a reply the user never saw; it is vetted text, so this is accepted.
+
 5. `run_turn_inner` is unchanged: `post_reply = out.text`, so `on_turn_post` receives the delivered text, and the outcome is
    `completed`.
 
@@ -210,6 +228,10 @@ Assistant rows are persisted per iteration by `append_message` (`turn/mod.rs:205
 - Mid-turn compaction (`build_prompt` reloads `ctxw` from the database): `HeldRows` is passed to `build_prompt`; after the
   reload each held id still present gets its full content back in memory, and `compact` summarises a copy of `ctxw.messages`
   with held text stripped, so unvetted text can never enter a persisted summary.
+- Accepted consequences: `compact` never reads `HeldRows`; it sees only the stripped copy. A summary built from stripped rows
+  permanently drops the turn's pre-tool text even when the verdict is `Pass`. A held row already folded into a summary
+  (covered by `covers_through`) is skipped by the restore, which only touches ids present in `ctxw.messages`, and the database
+  restore (step 3) still updates it harmlessly.
 - Other readers see held-back state only until the verdict; `prompt_tokens` is unchanged.
 
 ### 4.5 Credentials on `on_turn_pre`
@@ -217,11 +239,15 @@ Assistant rows are persisted per iteration by `append_message` (`turn/mod.rs:205
 In `run_phase`, for `kind == OnTurnPre` only, in the serial planning loop and after the RBAC check, for a row whose
 `user_credentials` is non-empty:
 1. If `!ctx.origin.direct`, skip (no query, no audit row). Scheduled and task turns are never direct (`require_direct`).
-2. Else call `capability_user_credentials(deps, keyring, ctx, &row, declared)` (made `pub(super)`). It performs D0
+2. Else call `capability_user_credentials(deps, keyring, ctx, &row, declared)`. It stays a private fn of `turn/mod.rs`: `hooks`
+   is a child module of `turn`, so it reaches it as `super::capability_user_credentials` (and `CapabilityUserCredentials`)
+   with no visibility change. It performs D0
    (`authorize_credential`, audited as for `tools/call`), resolve (`resolve_capability_user_credentials`), the broker-origin
    check and the mint (`USER_CREDENTIAL_TTL`). `Ok(Some(c))` fills the row's `Planned.user_creds`. Any `Err` (D0 denied, not
-   keyed, pending, disabled user, no broker origin, mint failure) is dropped: the hook runs without credentials. Only the
-   error class is logged at `debug`; the refusal text, the token and its claims never reach logs, audit or error text.
+   keyed, pending, disabled user, no broker origin, mint failure) is dropped: the hook runs without credentials. The only log
+   is the fixed string `on_turn_pre user credentials unavailable; calling without` at `debug` with the capability name;
+   nothing from the returned `Value` (refusal text), the token or its claims reaches logs, audit or error text. `Planned`
+   and `CapabilityUserCredentials` get manual `Debug` impls that print the capability and service names only.
 3. At call time the row's `CallContext` carries `user_services` (so `_meta["kubeclaw/user_services"]` lists exactly what the
    token includes) and the token is passed as the existing `user_credentials` argument of `call_tool_with_meta`
    (`USER_CREDENTIALS_HEADER` = `x-kubeclaw-user-credentials`) instead of `None`. `call_ctx` becomes per-row.
@@ -244,8 +270,9 @@ the result guard. A call dropped by cancel or timeout is not recorded.
 | `error` | `Dispatched` with `isError` true (builtin failure, job failure, capability transport error, credential-denied-in-dispatch); or `call_and_guard_tool` returned `Err` (the turn then fails) |
 | `refused` | `RefusalKind::Platform`: `TASK_RESULT_TOOL` marker, `tool_invocation` quota (exceeded and anonymous-denied), unknown tool, argument-schema violation |
 | `denied` | `RefusalKind::Policy`: step-9 re-authorization failure, and every approval-gate refusal (declined, expired, `NoUser`, `ArgsTooLarge`, `PromptFailed`, `repeat_declined`, `RECORD_FAILED_TEXT`) |
-| `withheld` | `Dispatched` and `ToolResultVerdict::Withheld` (deny, closed Failure, ambiguous) |
+| `withheld` | `Dispatched` and `ToolResultVerdict::Withheld` (deny, closed Failure, ambiguous). Precedence: `withheld` beats `error`, even when the dispatched result was `isError` |
 
+A `Replaced` result is classified by the ORIGINAL result's `isError` (original error gives `error`, original success `ok`).
 `source` comes from `ToolSource` (`Capability`, `Registry`, `Builtin`); a name not found in `visible` is `unknown`. The
 task-result injection guard (a task follow-up turn) is not a model tool call and is not listed.
 
@@ -258,9 +285,11 @@ per-stream decoder state, next to `tool_blocks`, remembers that input total, and
 is a valid non-negative integer yields, before its `End`, `Usage { input_tokens: <remembered>, output_tokens: Some(n) }`
 (same input value, so the loop's `measured` is unchanged). If `message_start` yielded no usable usage, no event is added and
 the call reports no output tokens (a malformed usage block never fails the stream, as today). `FakeLlm` scripts events; it
-emits usage when the test script contains `Usage` events, so the ~20 test literals gain `output_tokens: None` and the turn
-loop pattern uses the new field. The loop updates `TurnTrail.metrics` on each event (`model_calls` += 1 per `complete()` that
-returns a stream; last `input_tokens` / `output_tokens` seen in a call added when the call's stream ends or errors).
+emits usage when the test script contains `Usage` events, so the `Usage {` sites that construct or match `StreamEvent::Usage` (43 `Usage {` sites under `crates/`, some of them the unrelated gateway `Usage` structs) gain `output_tokens: None` or `..` and the turn
+loop pattern uses the new field. Accumulation is drop-safe: `TurnTrail.metrics` is updated inside the event loop as each `Usage` event arrives (the call's
+reported values are stored as the call's current figures, replacing that call's earlier ones, and folded into the totals by a
+`CallUsage` guard whose `Drop` adds them). So the `event?` error path, a cancel and a deadline still count the call's
+usage seen so far. `model_calls` += 1 when `complete()` returns a stream.
 
 ## 5. Persistence
 
@@ -347,7 +376,13 @@ Integration (`crates/coordinator/tests/capability_hooks.rs`, `FakeCapability`, `
   dropped; earlier assistant rows hold no text blocks and keep `tool_use`; the final row holds the delivered text; the next
   turn's request to `FakeLlm` carries the delivered text and never the original; audit rows per case.
 - Open failure delivers the original; a not-in-scope principal is uncovered and streams as today (chunks sent).
-- Cancel during the reply phase: no chunk, no model text in history, `end_interrupted` End, `on_turn_post.outcome` cancelled.
+- Snapshot: a reply hook registered (admin PUT) while the turn is mid-tool-call is not run for that turn (chunks were already
+  suppressed only if covered at start: here the turn is uncovered, streams and persists as today, the hook is not called); a
+  hook removed mid-turn is still called for a covered turn; the next turn sees the change.
+- Cancel DURING the reply phase (hook sleeping): no chunk, no model text in history, `end_interrupted` End,
+  `on_turn_post.outcome` cancelled. A cancel recorded after the body finished is the accepted race of 4.3 and is not asserted.
+- Deadline (`TimedOut`) during the reply phase, and a stream error (`event?`) mid-turn after a tool round on a covered turn:
+  each asserts zero chunks, no model text in history, and `on_turn_post.outcome` `failed`.
 - A scheduled turn and a task follow-up turn are covered.
 - History before the verdict: a hook that reads history during `on_turn_reply` sees no held text.
 - Mid-turn compaction on a covered turn (small window): the summary request contains no held text, and the model's next prompt
@@ -355,8 +390,12 @@ Integration (`crates/coordinator/tests/capability_hooks.rs`, `FakeCapability`, `
 - Presence enabled: `typing=true` precedes the End and `typing=false` precedes the End, with zero chunks.
 - Metadata: opted-in row gets `tools` (outcomes ok, error, refused via unknown tool, denied via revoked grant, withheld via a
   deny guard, denied via declined approval) with durations and `usage` summed across two scripted calls (`Usage` events with
-  and without `output_tokens`); un-opted row gets the two base keys only; failed and refused turns send `tools: []` and
-  `model_calls` 0 or 1.
+  and without `output_tokens`); un-opted row gets the two base keys only; a turn refused before the model (guard deny on
+  `on_turn_pre`) sends `tools: []` and `model_calls: 0`; a model error after the first call sends `model_calls: 1`, with that
+  call's usage counted (drop-safe accumulator).
+- Unit: `strip_held` is applied to every `compact` summarisation input (a test over the helper that builds the request, with
+  held ids present), `compact` has no `HeldRows` parameter; `Debug`/`Display` of `Planned`, `CapabilityUserCredentials` and
+  the call context never contain the token string; precedence rows `withheld` over `error`, Replaced-from-error is `error`.
 - Credentials: a direct turn with a keyed template service delivers the header and `_meta["kubeclaw/user_services"]` to the
   `on_turn_pre` call of a capability declaring `user_credentials`; the token is never in logs (captured subscriber); a scheduled
   turn, an unkeyed user and a D0 denial call the hook without header or meta and the turn proceeds; `on_turn_post` and
@@ -371,6 +410,12 @@ E2E (`e2e/tests/hook_extensions.rs`, cluster; `capability-echo`, `fake-llm`, ref
   and not the original; guard audit rows exist; with `on_error: "open"` the original is delivered.
 - Echo's `on_turn_post` with `include_metadata` records args; the next `on_turn_pre` report shows `tools` and `usage` (fake-llm
   emits usage) and no `text`/`reply`.
+- Scheduled turn: a schedule row (the helper pattern in `e2e/tests/tool_approval.rs`) fires a covered turn; the channel
+  receives no chunk frames, only the End with the vetted text (`reply-redact` in the schedule payload gives
+  `[redacted by echo]`).
+- Metadata for a denied tool: with a grant revoked for one capability tool mid-conversation (admin API), the next turn's
+  `on_turn_pre` report shows that call as `denied`. Refused (unknown tool, schema) and withheld outcomes are integration-only:
+  fake-llm's scripted calls cannot reliably invent an unknown tool name or malformed arguments through the real pod stack.
 - A keyed second manifest of echo (`user_credentials` from the `capability_user_credentials.rs` fixture) reports in its
   `on_turn_pre` block whether the header and `user_services` arrived: present on a direct turn, absent on a scheduled one.
 - Docs gate `docs_hook_extensions.rs`.
