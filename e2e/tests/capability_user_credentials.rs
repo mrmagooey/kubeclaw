@@ -635,6 +635,27 @@ fn the_deployed_coordinator_refuses_seventeen_distinct_user_credentials_and_an_i
 
 // ---------- on_turn_pre carries the credentials (hook-extensions spec 4.5, 9) ----------
 
+/// On drop (also on panic or an early error), deletes the schedules (and their invoke roles) created in `conv`.
+struct SweepSchedules(String);
+impl Drop for SweepSchedules {
+    fn drop(&mut self) {
+        let matching = format!(
+            "SELECT id FROM schedule WHERE conversation_ref = '{}'",
+            self.0
+        );
+        for sql in [
+            format!(
+                "DELETE FROM role WHERE EXISTS (SELECT 1 FROM ({matching}) m WHERE role.name LIKE 'schedule-invoke-' || m.id::text || '-%')"
+            ),
+            format!("DELETE FROM schedule WHERE conversation_ref = '{}'", self.0),
+        ] {
+            if let Err(e) = psql_scalar(&sql) {
+                eprintln!("SweepSchedules failed ({sql}): {e:#}");
+            }
+        }
+    }
+}
+
 const ECHO_ENDPOINT: &str = "http://capability-echo.kubeclaw-e2e.svc.cluster.local:8080/mcp";
 
 fn echo_hook_manifest(user_credentials: &[&str]) -> Value {
@@ -680,6 +701,7 @@ impl Drop for RestoreEchoCredentials {
                     ],
                     None,
                 );
+                let _ = std::fs::remove_file(&f);
             }
             Some(None) => {
                 let _ = admin_run(
@@ -717,15 +739,18 @@ fn an_on_turn_pre_hook_gets_the_header_and_user_services_on_a_direct_turn_and_ne
         "INSERT INTO role_permission (role_id, verb, resource) SELECT id, 'invoke', 'capability:echo' FROM role WHERE name = '{ROLE}'"
     ))?;
     let file = tmp_json("echo-manifest", &echo_hook_manifest(&[TMPL]));
-    admin_ok(&[
+    let put = admin_ok(&[
         "registry",
         "put",
         "capability",
         "--file",
         file.to_str().unwrap(),
-    ])?;
+    ]);
+    let _ = std::fs::remove_file(&file);
+    put?;
 
     let conv = unique("conv-ucr-hook");
+    let _sweep = SweepSchedules(conv.clone());
     let key = unique("sk-ucr-a");
     let stored = say_kind(WHO_A, &conv, "direct", &format!("/secret {TMPL} {key}"))?;
     ensure!(stored.text.contains("Stored your key"), "{}", stored.text);
@@ -758,17 +783,18 @@ fn an_on_turn_pre_hook_gets_the_header_and_user_services_on_a_direct_turn_and_ne
             json!({"payload": payload, "at": at})
         ),
     )?;
-    let schedule_id = first_json_object(&created.text)
-        .ok()
-        .and_then(|v| v["schedule_id"].as_str().map(str::to_string))
-        .with_context(|| format!("no schedule_id in: {}", created.text))?;
+    ensure!(
+        first_json_object(&created.text)
+            .ok()
+            .is_some_and(|v| v["schedule_id"].is_string()),
+        "no schedule_id in: {}",
+        created.text
+    );
     let dev = device_env();
     let after = dev.vehicle.last_seq()?;
     let fired = dev
         .vehicle
-        .wait_reply(&conv, after, Duration::from_secs(180));
-    let _ = psql_scalar(&format!("DELETE FROM schedule WHERE id = '{schedule_id}'"));
-    let fired = fired?;
+        .wait_reply(&conv, after, Duration::from_secs(180))?;
     ensure!(
         fired.text.contains("on_turn_pre args:"),
         "positive control: echo's on_turn_pre ran for the scheduled turn: {}",

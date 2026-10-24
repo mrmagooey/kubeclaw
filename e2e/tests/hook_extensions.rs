@@ -141,7 +141,18 @@ fn echo_manifest(hooks: &[&str], hook_config: Value) -> Value {
            "credentials": [], "hooks": hooks, "hook_config": hook_config})
 }
 
-fn start_adapter(instance: &str, credential: &str) -> Result<(ChannelHttpProcess, PortForward)> {
+/// Removes a temp file on drop (the credential file must outlive the adapter's requests, so it cannot be removed at start).
+struct RemoveFile(std::path::PathBuf);
+impl Drop for RemoveFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn start_adapter(
+    instance: &str,
+    credential: &str,
+) -> Result<(ChannelHttpProcess, PortForward, RemoveFile)> {
     let credential_file = temp_file(&format!("{instance}-credential"), credential);
     let coord_pf = PortForward::start("coordinator", 9000)?;
     let adapter = ChannelHttpProcess::start(
@@ -151,7 +162,7 @@ fn start_adapter(instance: &str, credential: &str) -> Result<(ChannelHttpProcess
         &credential_file,
     )?;
     // Kept: channel-http reads the credential file per request, not once at start.
-    Ok((adapter, coord_pf))
+    Ok((adapter, coord_pf, RemoveFile(credential_file)))
 }
 
 /// Seeds an instance + user (with `grants`), registers echo through the real admin validation path, starts channel-http.
@@ -161,7 +172,7 @@ fn register(
     grants: &[&str],
     hooks: &[&str],
     cfg: Value,
-) -> Result<(ChannelHttpProcess, PortForward)> {
+) -> Result<(ChannelHttpProcess, PortForward, RemoveFile)> {
     let instance = format!("http-e2e-hx-{tag}");
     let credential = seed_e2e_fixture_with_capability(
         &instance,
@@ -224,12 +235,31 @@ fn a_covered_turn_streams_nothing_and_each_verdict_delivers_its_exact_text() -> 
     echo_ready()?;
     let admin = admin_session("hx-admin-reply", ADMIN_PASSWORD)?;
     let _restore = RestoreEcho::snapshot(&admin);
-    let (adapter, _pf) = register(
+    let (adapter, _pf, _cred) = register(
         &admin,
         "reply",
         &["capability:echo"],
         &[REPLY],
         json!({REPLY: {"budget_secs": 10}}),
+    )?;
+
+    // positive control for "streams nothing": with NO reply hook declared the very same path must stream chunk frames then done,
+    // else `only_done` below would pass even if the stack never streamed.
+    admin_put(
+        &admin,
+        &["registry", "put", "capability"],
+        &echo_manifest(&[], json!({})),
+    )?;
+    let events = sse(&adapter, &unique("hx-uncovered"), "hello uncovered")?;
+    ensure!(
+        events.iter().any(|e| e.get("delta").is_some())
+            && events.last().is_some_and(|e| e["done"] == true),
+        "an uncovered turn must stream at least one delta frame before done: {events:?}"
+    );
+    admin_put(
+        &admin,
+        &["registry", "put", "capability"],
+        &echo_manifest(&[REPLY], json!({REPLY: {"budget_secs": 10}})),
     )?;
 
     // control: a plain reply passes; still one frame, nothing audited
@@ -383,7 +413,7 @@ fn on_turn_post_metadata_reaches_the_next_report_without_any_text() -> Result<()
     echo_ready()?;
     let admin = admin_session("hx-admin-meta", ADMIN_PASSWORD)?;
     let _restore = RestoreEcho::snapshot(&admin);
-    let (adapter, _pf) = register(
+    let (adapter, _pf, _cred) = register(
         &admin,
         "meta",
         &["capability:echo"],
@@ -458,7 +488,7 @@ fn a_scheduled_covered_turn_delivers_only_the_vetted_text() -> Result<()> {
     echo_ready()?;
     let admin = admin_session("hx-admin-sched", ADMIN_PASSWORD)?;
     let _restore = RestoreEcho::snapshot(&admin);
-    let (adapter, _pf) = register(
+    let (adapter, _pf, _cred) = register(
         &admin,
         "sched",
         &["capability:echo", "tool:kubeclaw/schedule_turn"],
@@ -466,7 +496,7 @@ fn a_scheduled_covered_turn_delivers_only_the_vetted_text() -> Result<()> {
         json!({REPLY: {"budget_secs": 10}}),
     )?;
     // Create the schedule WITHOUT the reply hook: the creating turn's own reply may quote the payload, and the trigger text must
-    // only fire for the scheduled turn. The hook is declared again before the schedule fires (20 s away).
+    // only fire for the scheduled turn. The hook is declared again before the schedule fires (35 s away).
     admin_put(
         &admin,
         &["registry", "put", "capability"],
@@ -474,7 +504,7 @@ fn a_scheduled_covered_turn_delivers_only_the_vetted_text() -> Result<()> {
     )?;
     let conv = unique("hx-sched");
     let _sweep = SweepSchedules(conv.clone());
-    let fire_at = chrono::Utc::now() + chrono::Duration::seconds(20);
+    let fire_at = chrono::Utc::now() + chrono::Duration::seconds(35);
     let args = json!({"payload": "scheduled reply-redact please", "at": fire_at.to_rfc3339()});
     let created = adapter.say(
         USER,
@@ -539,7 +569,7 @@ fn a_tool_refused_by_the_approval_gate_is_reported_as_denied() -> Result<()> {
         &[("echo", ECHO_ENDPOINT, &[PRE, POST])],
     )?;
     admin_put(&admin, &["registry", "put", "capability"], &manifest)?;
-    let (adapter, _pf) = start_adapter(instance, &credential)?;
+    let (adapter, _pf, _cred) = start_adapter(instance, &credential)?;
     let conv = unique("hx-denied");
     let _sweep = SweepSchedules(conv.clone());
     // Two on_turn_post calls are expected for this conversation: the turn that creates the schedule, then the scheduled turn. The
