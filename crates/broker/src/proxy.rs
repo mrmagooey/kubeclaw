@@ -539,6 +539,71 @@ fn audit_line(principal: &str, entry_id: &str, dest: &str, decision: &str) {
     eprintln!("{line}");
 }
 
+/// The decision of a `kind=public` audit line: `Allowed` always carries the upstream status; `Denied` is a policy or
+/// deny-list refusal; `Error` is "admitted, but the upstream failed" (dial, TLS, timeout) and carries no status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PublicDecision {
+    Allowed,
+    Denied,
+    Error,
+}
+
+impl PublicDecision {
+    fn as_str(self) -> &'static str {
+        match self {
+            PublicDecision::Allowed => "allowed",
+            PublicDecision::Denied => "denied",
+            PublicDecision::Error => "error",
+        }
+    }
+}
+
+/// The text of a public-egress audit line (F7, 4.7): principal, entry id, host, port, decision, upstream status. A separate
+/// function from `audit_line` so Range, Host and dynamic lines keep their exact format. There is deliberately NO parameter
+/// for a path, query, header or body. `principal` and `host` are request-influenced and go through
+/// `escape_for_audit_line`; `host` is truncated to 253 bytes (a DNS name's maximum) on a char boundary first; `entry_id` is
+/// operator-authored. `host` is `-` when no valid name existed (a token failure, a malformed destination).
+pub(crate) fn public_audit_text(
+    principal: &str,
+    entry_id: &str,
+    host: &str,
+    port: Option<u16>,
+    decision: PublicDecision,
+    status: Option<u16>,
+) -> String {
+    let mut end = host.len().min(253);
+    while !host.is_char_boundary(end) {
+        end -= 1;
+    }
+    let principal = escape_for_audit_line(principal);
+    let host = escape_for_audit_line(&host[..end]);
+    let port = port.map_or_else(|| "-".to_string(), |p| p.to_string());
+    let status = status.map_or_else(|| "-".to_string(), |s| s.to_string());
+    format!(
+        "kubeclaw-broker: audit principal={principal} entry={entry_id} kind=public host={host} port={port} decision={} status={status}",
+        decision.as_str()
+    )
+}
+
+/// Logs [`public_audit_text`] through the existing sink (stderr and `LOG_LINES`). Exactly one call per public request.
+pub(crate) fn public_audit_line(
+    principal: &str,
+    entry_id: &str,
+    host: &str,
+    port: Option<u16>,
+    decision: PublicDecision,
+    status: Option<u16>,
+) {
+    log_line(public_audit_text(principal, entry_id, host, port, decision, status));
+}
+
+/// A `Proxy-Authorization` header is meant for a proxy hop, never for the third party behind a public entry: stripped on
+/// top of `strip_inbound_auth_headers` (which already removes Host, the token and Authorization). Every other
+/// tool-supplied header -- Cookie, X-Forwarded-*, Forwarded, Referer, custom ones -- passes through unchanged.
+pub(crate) fn drop_proxy_authorization(headers: &mut HeaderMap) {
+    headers.remove(header::PROXY_AUTHORIZATION);
+}
+
 /// Best-effort, unvalidated extraction of the leading `<ip>:<port>` segment
 /// a `Range` request named, for a denial audit line only -- mirrors the
 /// trimming `resolve_range_destination` does before it parses, without any
@@ -1025,8 +1090,19 @@ async fn proxy_handler(
                     Destination::Tunnel { .. } => None,
                     // Never reaches a dial step; see the match below.
                     Destination::Verify { .. } => None,
-                    // Public entries get their own audit line (public_audit_line) in the arm that replaces this one.
-                    Destination::Public { .. } => None,
+                    // Never parsed before auth (an unauthenticated caller must not probe the host list): host=- port=-.
+                    // This arm emits its own line and returns no `dest`, so `audit_line` is never used for a public entry.
+                    Destination::Public { .. } => {
+                        public_audit_line(
+                            refusal.principal.as_deref().unwrap_or("anonymous"),
+                            &entry.id,
+                            "-",
+                            None,
+                            PublicDecision::Denied,
+                            None,
+                        );
+                        None
+                    }
                 };
                 if let Some(dest) = dest {
                     audit_line(
@@ -1092,17 +1168,21 @@ async fn proxy_handler(
                 "destination not allowed",
             );
         }
-        // Interim fail-closed arm: the public handler replaces it. A `Public` entry must never fall through to the Host
-        // dial below, which would use the static `state.http` client (no private-space deny-list).
+        // A public entry is served entirely by `public::handle` and NEVER falls through to the Host dial below: that path
+        // uses `state.http`, which has no private-space deny-list. Every public denial/error is audited inside `handle`
+        // (`is_range_entry` is false for Public, and a public entry has no credential_ref so `stamp_credential` never runs).
         Destination::Public { .. } => {
-            return opaque_error(
-                StatusCode::FORBIDDEN,
-                format!(
-                    "entry '{}': public destinations are not served yet",
-                    entry.id
-                ),
-                "destination not allowed",
-            );
+            return crate::public::handle(
+                &state,
+                entry,
+                principal,
+                method,
+                uri.query(),
+                &upstream_path,
+                out_headers,
+                body,
+            )
+            .await;
         }
     };
 
@@ -1505,6 +1585,74 @@ mod tests {
         // Positive control: an ordinary header untouched by this helper
         // survives.
         assert!(out.contains_key(header::CONTENT_TYPE));
+    }
+
+    #[test]
+    fn public_audit_text_format_is_exact_and_has_no_slot_for_a_path_or_query() {
+        let allowed = public_audit_text("user:alice", "web-public", "api.example.org", Some(443), PublicDecision::Allowed, Some(200));
+        assert_eq!(
+            allowed,
+            "kubeclaw-broker: audit principal=user:alice entry=web-public kind=public host=api.example.org port=443 decision=allowed status=200"
+        );
+        let denied = public_audit_text("anonymous", "web-public", "-", None, PublicDecision::Denied, None);
+        assert_eq!(
+            denied,
+            "kubeclaw-broker: audit principal=anonymous entry=web-public kind=public host=- port=- decision=denied status=-"
+        );
+        let error = public_audit_text("p", "e", "h.example.org", Some(8443), PublicDecision::Error, None);
+        assert!(error.ends_with("host=h.example.org port=8443 decision=error status=-"), "{error}");
+    }
+
+    #[test]
+    fn public_audit_text_escapes_a_hostile_principal_and_host_and_truncates_the_host() {
+        let line = public_audit_text("alice entry=fake decision=allowed", "e", "a=b c\nd", Some(1), PublicDecision::Denied, None);
+        assert_eq!(line.lines().count(), 1, "one line per request: {line:?}");
+        assert!(line.contains("principal=alice\\ entry\\=fake\\ decision\\=allowed entry=e "), "{line}");
+        assert!(line.contains("host=a\\=b\\ c\\nd "), "{line}");
+        let long = "a".repeat(300);
+        let line = public_audit_text("p", "e", &long, Some(1), PublicDecision::Allowed, Some(200));
+        assert!(line.contains(&format!("host={} ", "a".repeat(253))) && !line.contains(&"a".repeat(254)), "{line}");
+        // Truncation never splits a multi-byte character (253 is odd, "é" is two bytes).
+        let multi = public_audit_text("p", "e", &"é".repeat(200), None, PublicDecision::Error, None);
+        assert!(multi.contains(&format!("host={} ", "é".repeat(126))), "{multi}");
+    }
+
+    #[test]
+    fn audit_line_format_unchanged() {
+        // Range, Host and dynamic lines keep their exact format: public lines are a separate function (F7).
+        LOG_LINES.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        audit_line("fmt-principal", "fmt-entry", "10.0.0.1:80", "allowed");
+        let logged = LOG_LINES.get().unwrap().lock().unwrap().join("\n");
+        assert!(
+            logged.contains("kubeclaw-broker: audit principal=fmt-principal entry=fmt-entry dest=10.0.0.1:80 decision=allowed"),
+            "{logged}"
+        );
+    }
+
+    #[test]
+    fn public_requests_strip_proxy_authorization_and_keep_cookie() {
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            ("host", "broker"),
+            ("x-kubeclaw-token", "tok"),
+            ("authorization", "Bearer client"),
+            ("proxy-authorization", "Basic abc"),
+            ("cookie", "a=b"),
+            ("x-forwarded-for", "1.2.3.4"),
+            ("forwarded", "for=1.2.3.4"),
+            ("referer", "http://internal/"),
+            ("x-custom", "c"),
+        ] {
+            headers.insert(HeaderName::from_static(name), HeaderValue::from_static(value));
+        }
+        let mut out = strip_inbound_auth_headers(&headers);
+        drop_proxy_authorization(&mut out);
+        for gone in ["host", "x-kubeclaw-token", "authorization", "proxy-authorization"] {
+            assert!(!out.contains_key(gone), "{gone} must not reach a public host");
+        }
+        for kept in ["cookie", "x-forwarded-for", "forwarded", "referer", "x-custom"] {
+            assert!(out.contains_key(kept), "{kept} passes through unchanged (spec 4.4)");
+        }
     }
 }
 

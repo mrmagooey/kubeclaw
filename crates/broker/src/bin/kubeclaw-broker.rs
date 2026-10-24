@@ -57,6 +57,13 @@ fn dynamic_services_active(backend: &str, policy_present: bool) -> bool {
     backend != "file" || policy_present
 }
 
+/// Whether `KUBERNETES_SERVICE_HOST` must parse as an IPv4 address (so the API server is in the deny-list): the catalog needs
+/// declared internal ranges (a Range or public entry) or dynamic services are active. One predicate, so a public-only
+/// catalog cannot silently skip the API-server address.
+fn api_server_must_resolve(catalog: &Catalog, backend: &str, policy_present: bool) -> bool {
+    catalog.needs_internal_ranges() || dynamic_services_active(backend, policy_present)
+}
+
 fn resolve_api_server(
     raw: Option<String>,
     must_resolve: bool,
@@ -192,15 +199,14 @@ async fn main() -> anyhow::Result<()> {
         parse_internal_ranges(&std::env::var("KUBECLAW_INTERNAL_RANGES").unwrap_or_default())?;
     // spec E6: the broker always denies its own API server address, read
     // from the well-known in-cluster env var -- not a setting an operator
-    // configures separately. `Catalog::has_range_entries` (not a
-    // hand-copied `matches!` here) determines whether a present-but-
+    // configures separately. `Catalog::needs_internal_ranges` (Range or public;
+    // not a hand-copied `matches!` here) determines whether a present-but-
     // unparseable value is a hard startup error -- see `resolve_api_server`
-    // and `Catalog::has_range_entries`'s doc for why this must be the same
+    // and `Catalog::needs_internal_ranges`'s doc for why this must be the same
     // predicate `validate_ranges` uses, not an independently typed copy.
     let api_server = resolve_api_server(
         std::env::var("KUBERNETES_SERVICE_HOST").ok(),
-        catalog.has_range_entries()
-            || dynamic_services_active(&backend.to_string(), policy.is_some()),
+        api_server_must_resolve(&catalog, &backend.to_string(), policy.is_some()),
     )?;
     // Validated once here (fails closed before anything else happens if a
     // Range entry overlaps the deny-list or KUBECLAW_INTERNAL_RANGES is
@@ -221,6 +227,12 @@ async fn main() -> anyhow::Result<()> {
                 "kubeclaw-broker: accepted range for entry '{}': {cidr} ports={ports:?}",
                 entry.id
             );
+        }
+        if let Some(line) = kubeclaw_broker::public::accepted_line(entry) {
+            println!("{line}");
+        }
+        if let Some(line) = kubeclaw_broker::public::any_public_warning(entry) {
+            eprintln!("{line}");
         }
     }
 
@@ -636,5 +648,26 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, SecretError::Denied), "{err}");
+    }
+
+    fn public_only_catalog() -> Catalog {
+        serde_json::from_value(serde_json::json!({"entries": [{"id": "web-public", "public": {"hosts": ["example.org"]}}]}))
+            .unwrap()
+    }
+
+    #[test]
+    fn api_server_must_resolve_covers_a_public_only_catalog() {
+        // A public entry must never reach the API server, so its address must resolve into the deny-list (spec 4.6).
+        let public = public_only_catalog();
+        assert!(public.needs_internal_ranges() && !public.has_range_entries());
+        assert!(api_server_must_resolve(&public, "file", false), "a public-only catalog forces resolution");
+        let err = resolve_api_server(Some("kubernetes.default.svc".to_string()), api_server_must_resolve(&public, "file", false))
+            .expect_err("a hostname KUBERNETES_SERVICE_HOST must fail closed for a public entry");
+        assert!(err.to_string().contains("kubernetes.default.svc"));
+        // Control: a host-only catalog on the file backend does not force it; dynamic services still do.
+        let empty = Catalog { entries: vec![] };
+        assert!(!api_server_must_resolve(&empty, "file", false));
+        assert!(api_server_must_resolve(&empty, "vault", false));
+        assert!(api_server_must_resolve(&empty, "file", true));
     }
 }
