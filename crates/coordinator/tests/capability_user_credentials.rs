@@ -765,3 +765,126 @@ async fn a_skipped_on_turn_pre_row_mints_nothing_and_audits_nothing() {
         "no D0 for a row that is never called"
     );
 }
+
+// ---------- negative coverage (fix round 1) ----------
+
+#[tokio::test]
+async fn on_turn_pre_of_a_capability_that_declares_no_user_credentials_gets_nothing_and_audits_nothing(
+) {
+    let w = world(GH_EP, &[], true, true).await;
+    declare_hooks(&w, &["kubeclaw.on_turn_pre"], json!({})).await;
+    let cap = hook_cap();
+    hook_turn(
+        &w,
+        &cap,
+        vec![common::done()],
+        true,
+        TurnKind::Inbound,
+        "go",
+    )
+    .await;
+    let ctxs = calls_of(&cap, "kubeclaw.on_turn_pre");
+    assert_eq!(
+        ctxs.len(),
+        1,
+        "positive control: the hook ran on a direct turn"
+    );
+    assert!(
+        token_of(&cap, "kubeclaw.on_turn_pre")
+            .iter()
+            .all(Option::is_none),
+        "no header"
+    );
+    assert!(ctxs[0].user_services.is_empty(), "no user_services");
+    let rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource LIKE 'credential:%'")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, 0, "no D0 / mint audit row");
+}
+
+#[tokio::test]
+async fn on_turn_reply_of_a_user_credentials_capability_gets_no_header_on_a_direct_turn() {
+    let w = world(GH_EP, &[TMPL], true, true).await;
+    declare_hooks(
+        &w,
+        &["kubeclaw.on_turn_pre", "kubeclaw.on_turn_reply"],
+        json!({}),
+    )
+    .await;
+    let ok = || CallResult {
+        content: json!([]),
+        is_error: false,
+    };
+    let cap = Arc::new(FakeCapability::new(
+        vec![tool("lookup")],
+        HashMap::from([
+            ("kubeclaw.on_turn_pre".to_string(), ok()),
+            ("kubeclaw.on_turn_reply".to_string(), ok()),
+        ]),
+    ));
+    hook_turn(
+        &w,
+        &cap,
+        vec![common::done()],
+        true,
+        TurnKind::Inbound,
+        "go",
+    )
+    .await;
+    assert!(
+        token_of(&cap, "kubeclaw.on_turn_pre")[0].is_some(),
+        "positive control: on_turn_pre carried it"
+    );
+    let reply = calls_of(&cap, "kubeclaw.on_turn_reply");
+    assert_eq!(reply.len(), 1, "positive control: on_turn_reply ran");
+    assert!(
+        token_of(&cap, "kubeclaw.on_turn_reply")
+            .iter()
+            .all(Option::is_none),
+        "no header"
+    );
+    assert!(reply[0].user_services.is_empty(), "no user_services");
+}
+
+/// Wire level: the real HTTP request an `on_turn_pre` carries the header and meta; `on_turn_reply` and `on_turn_post` do not.
+// on_attachment is not driven here: it needs a decoded attachment through the workspace/rich-content path, which this keyed-user
+// harness does not set up; its gate is the same `kind == OnTurnPre` test as on_turn_reply's.
+#[tokio::test]
+async fn on_the_wire_only_on_turn_pre_carries_the_header_and_the_meta_key() {
+    let server = mcp_server("hooked").await;
+    let w = world(&server.uri(), &[TMPL], true, true).await;
+    let mut m = manifest(&server.uri(), &[TMPL]);
+    m.hooks = vec![
+        "kubeclaw.on_turn_pre".to_string(),
+        "kubeclaw.on_turn_reply".to_string(),
+        "kubeclaw.on_turn_post".to_string(),
+    ];
+    put_capability(&w.pool, &m).await.unwrap();
+    let mut t = turn(
+        &w,
+        Arc::new(HttpMcpClient::new(std::time::Duration::from_secs(5))),
+    );
+    t.llm = Arc::new(FakeLlm::scripted(vec![done()]));
+    t.deps.llm = t.llm.clone();
+    run(&t, &w, true).await;
+    let mut seen = HashMap::new();
+    for r in requests(&server, "tools/call").await {
+        let body: Value = serde_json::from_slice(&r.body).unwrap();
+        let name = body["params"]["name"].as_str().unwrap().to_string();
+        let has_header = r.headers.get("x-kubeclaw-user-credentials").is_some();
+        let has_meta = body["params"]["_meta"]
+            .get("kubeclaw/user_services")
+            .is_some();
+        seen.insert(name, (has_header, has_meta));
+    }
+    assert_eq!(
+        seen.get("kubeclaw.on_turn_pre"),
+        Some(&(true, true)),
+        "{seen:?}"
+    );
+    for hook in ["kubeclaw.on_turn_reply", "kubeclaw.on_turn_post"] {
+        assert_eq!(seen.get(hook), Some(&(false, false)), "{hook}: {seen:?}");
+    }
+}
