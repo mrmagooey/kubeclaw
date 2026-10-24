@@ -997,7 +997,10 @@ mod turn_pre_args {
 
     fn reply() -> Vec<StreamEvent> {
         vec![
-            StreamEvent::Usage { input_tokens: 10 },
+            StreamEvent::Usage {
+                input_tokens: 10,
+                output_tokens: None,
+            },
             StreamEvent::TextDelta("ok".to_string()),
             StreamEvent::End {
                 stop_reason: "end_turn".into(),
@@ -1233,7 +1236,10 @@ mod turn_post_args {
 
     fn reply() -> Vec<StreamEvent> {
         vec![
-            StreamEvent::Usage { input_tokens: 10 },
+            StreamEvent::Usage {
+                input_tokens: 10,
+                output_tokens: None,
+            },
             StreamEvent::TextDelta("ok".to_string()),
             StreamEvent::End {
                 stop_reason: "end_turn".into(),
@@ -1766,6 +1772,7 @@ async fn a_verdict_on_on_attachment_and_on_turn_post_changes_nothing() {
         &deps,
         &ctx,
         json!({"turn_kind": "inbound", "outcome": "completed"}),
+        None,
         None,
         None,
     )

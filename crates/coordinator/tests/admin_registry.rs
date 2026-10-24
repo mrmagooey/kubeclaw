@@ -2919,7 +2919,7 @@ async fn capability_hook_config_include_text_allowed_on_turn_post_refused_on_att
     let body = r.text().await.unwrap();
     assert!(
         body.contains(
-            "hook_config include_text is only allowed on kubeclaw.on_turn_pre and kubeclaw.on_turn_post, \
+            "hook_config include_text is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply and kubeclaw.on_turn_post, \
              not kubeclaw.on_attachment"
         ),
         "{body}"
@@ -2972,7 +2972,7 @@ async fn capability_guard_hook_config_round_trips_and_each_violation_is_a_400() 
     };
     refused(
         put(json!(["kubeclaw.on_attachment"]), json!({"kubeclaw.on_attachment": {"on_error": "open"}})).await.unwrap(),
-        "hook_config on_error is only allowed on kubeclaw.on_turn_pre and kubeclaw.on_tool_result, not kubeclaw.on_attachment",
+        "hook_config on_error is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply and kubeclaw.on_tool_result, not kubeclaw.on_attachment",
     ).await;
     refused(
         put(
@@ -3031,6 +3031,80 @@ async fn capability_guard_hook_config_round_trips_and_each_violation_is_a_400() 
         json!(["kubeclaw.on_turn_pre", "kubeclaw/on_tool_result"])
     );
     assert_eq!(got["hook_config"], hc);
+}
+
+/// Hook extensions (spec 3.1-3.2): `on_turn_reply` and `include_metadata` round-trip PUT -> GET with no migration, and
+/// `include_metadata` is refused on every other hook with the exact message.
+#[tokio::test]
+async fn on_turn_reply_and_include_metadata_round_trip_and_are_refused_where_not_allowed() {
+    let (pool, _g) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:capabilities").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let url = format!("http://{addr}/admin/registry/capabilities/echo");
+    let mut v = capability_json("echo", &[]);
+    v["hooks"] = serde_json::json!([
+        "kubeclaw.on_turn_pre",
+        "kubeclaw/on_turn_reply",
+        "kubeclaw.on_turn_post"
+    ]);
+    v["hook_config"] = serde_json::json!({
+        "kubeclaw/on_turn_reply": {"on_error": "open", "include_text": true, "budget_secs": 12},
+        "kubeclaw.on_turn_post": {"include_metadata": true},
+    });
+    assert_eq!(
+        client
+            .put(&url)
+            .bearer_auth(&token)
+            .json(&v)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        201
+    );
+    let got: serde_json::Value = client
+        .get(&url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(got["hooks"], v["hooks"]);
+    assert_eq!(got["hook_config"], v["hook_config"]);
+    // include_metadata on on_turn_pre: 400 with the exact message, nothing stored
+    let mut bad = capability_json("echo2", &[]);
+    bad["hooks"] = serde_json::json!(["kubeclaw.on_turn_pre"]);
+    bad["hook_config"] = serde_json::json!({"kubeclaw.on_turn_pre": {"include_metadata": true}});
+    let r = client
+        .put(format!("http://{addr}/admin/registry/capabilities/echo2"))
+        .bearer_auth(&token)
+        .json(&bad)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let body = r.text().await.unwrap();
+    assert!(
+        body.contains("hook_config include_metadata is only allowed on kubeclaw.on_turn_post, not kubeclaw.on_turn_pre"),
+        "{body}"
+    );
+    // declaring both spellings of the new hook is the existing doubly-declared 400
+    let mut both = capability_json("echo3", &[]);
+    both["hooks"] = serde_json::json!(["kubeclaw.on_turn_reply", "kubeclaw/on_turn_reply"]);
+    let r = client
+        .put(format!("http://{addr}/admin/registry/capabilities/echo3"))
+        .bearer_auth(&token)
+        .json(&both)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    assert!(r.text().await.unwrap().contains("kubeclaw.on_turn_reply"));
 }
 
 /// Forgejo #122 #123: `hook_config` is validated at PUT, stored deduplicated, round-trips on GET and is omitted when empty.

@@ -1637,3 +1637,154 @@ fn hook_result_documents_the_verdict_key() {
     )
     .is_err());
 }
+
+#[test]
+fn on_turn_reply_args_accept_the_documented_shapes_and_refuse_drift() {
+    let ok = |v: serde_json::Value| validate(SchemaKind::HookOnTurnReplyArgs, &v).is_ok();
+    for kind in ["inbound", "scheduled", "task_result"] {
+        assert!(ok(json!({"turn_kind": kind, "reply": "hello"})), "{kind}");
+    }
+    assert!(
+        ok(json!({"turn_kind": "inbound", "reply": ""})),
+        "an empty (rich-only) reply is valid"
+    );
+    assert!(ok(
+        json!({"turn_kind": "inbound", "reply": "r", "text": "t"})
+    ));
+    assert!(
+        ok(json!({"turn_kind": "task_result", "reply": "r"})),
+        "text is absent for a task-result turn"
+    );
+    assert!(!ok(json!({"turn_kind": "inbound"})), "reply is required");
+    assert!(!ok(json!({"reply": "r"})), "turn_kind is required");
+    assert!(!ok(json!({"turn_kind": "nope", "reply": "r"})));
+    assert!(!ok(
+        json!({"turn_kind": "inbound", "reply": "r", "extra": 1})
+    ));
+    assert!(!ok(json!({"turn_kind": "inbound", "reply": 1})));
+    assert!(!ok(
+        json!({"turn_kind": "inbound", "reply": "r", "text": null})
+    ));
+}
+
+#[test]
+fn on_turn_post_args_accept_metadata_and_refuse_a_bad_shape() {
+    let base = json!({"turn_kind": "inbound", "outcome": "completed"});
+    let with = |extra: serde_json::Value| {
+        let mut v = base.clone();
+        for (k, val) in extra.as_object().unwrap() {
+            v[k] = val.clone();
+        }
+        v
+    };
+    let tool =
+        json!({"name": "echo__echo", "source": "capability", "outcome": "ok", "duration_ms": 12});
+    let usage = json!({"input_tokens": 1830, "output_tokens": 214, "model_calls": 2});
+    let ok = |v: serde_json::Value| validate(SchemaKind::HookOnTurnPostArgs, &v).is_ok();
+    assert!(ok(with(json!({"tools": [tool], "usage": usage}))));
+    assert!(
+        ok(with(json!({"tools": [], "usage": {"model_calls": 0}}))),
+        "input/output tokens are optional"
+    );
+    assert!(ok(with(
+        json!({"tools": [tool], "tools_truncated": true, "usage": usage})
+    )));
+    assert!(ok(with(
+        json!({"tools": [], "usage": {"input_tokens": u64::MAX, "output_tokens": u64::MAX, "model_calls": 0}})
+    )));
+    for source in ["registry", "builtin", "unknown"] {
+        let mut t = tool.clone();
+        t["source"] = json!(source);
+        assert!(ok(with(json!({"tools": [t], "usage": usage}))), "{source}");
+    }
+    for outcome in ["error", "refused", "denied", "withheld"] {
+        let mut t = tool.clone();
+        t["outcome"] = json!(outcome);
+        assert!(ok(with(json!({"tools": [t], "usage": usage}))), "{outcome}");
+    }
+    let bad = |extra: serde_json::Value| !ok(with(extra));
+    let with_tool = |f: &dyn Fn(&mut serde_json::Value)| {
+        let mut t = tool.clone();
+        f(&mut t);
+        json!({"tools": [t], "usage": usage})
+    };
+    assert!(
+        bad(with_tool(&|t| t["source"] = json!("nope"))),
+        "bad source"
+    );
+    assert!(
+        bad(with_tool(&|t| t["outcome"] = json!("nope"))),
+        "bad outcome"
+    );
+    assert!(
+        bad(with_tool(&|t| t["duration_ms"] = json!(-1))),
+        "negative duration"
+    );
+    assert!(
+        bad(with_tool(&|t| t["extra"] = json!(1))),
+        "unknown tool key"
+    );
+    assert!(
+        bad(with_tool(&|t| {
+            t.as_object_mut().unwrap().remove("duration_ms");
+        })),
+        "missing duration"
+    );
+    assert!(
+        bad(json!({"tools": [], "usage": {"input_tokens": -1, "model_calls": 0}})),
+        "negative tokens"
+    );
+    assert!(
+        bad(json!({"tools": [], "usage": {"input_tokens": 1}})),
+        "model_calls is required"
+    );
+    assert!(
+        bad(json!({"tools": [], "usage": {"model_calls": 0, "extra": 1}})),
+        "unknown usage key"
+    );
+    assert!(
+        bad(json!({"tools": [], "tools_truncated": false, "usage": {"model_calls": 0}})),
+        "tools_truncated only when true"
+    );
+    let sixty_five: Vec<_> = (0..65).map(|_| tool.clone()).collect();
+    assert!(
+        bad(json!({"tools": sixty_five, "usage": usage})),
+        "at most 64 tools"
+    );
+    let sixty_four: Vec<_> = (0..64).map(|_| tool.clone()).collect();
+    assert!(ok(with(
+        json!({"tools": sixty_four, "tools_truncated": true, "usage": usage})
+    )));
+}
+
+#[test]
+fn the_manifest_accepts_the_reply_hook_in_both_spellings_and_include_metadata() {
+    for h in ["kubeclaw.on_turn_reply", "kubeclaw/on_turn_reply"] {
+        let m = cap_manifest(
+            json!([h]),
+            json!({ h: {"on_error": "open", "include_text": true, "budget_secs": 30} }),
+        );
+        assert!(validate(SchemaKind::ManifestCapability, &m).is_ok(), "{h}");
+    }
+    let m = cap_manifest(
+        json!(["kubeclaw.on_turn_post"]),
+        json!({"kubeclaw.on_turn_post": {"include_metadata": true}}),
+    );
+    assert!(validate(SchemaKind::ManifestCapability, &m).is_ok());
+    let m = cap_manifest(
+        json!(["kubeclaw.on_turn_post"]),
+        json!({"kubeclaw.on_turn_post": {"include_metadata": "yes"}}),
+    );
+    assert!(
+        validate(SchemaKind::ManifestCapability, &m).is_err(),
+        "a non-boolean include_metadata is a shape error"
+    );
+    let m = cap_manifest(
+        json!(["kubeclaw.on_turn_reply"]),
+        json!({"kubeclaw.on_turn_replyy": {}}),
+    );
+    assert!(
+        validate(SchemaKind::ManifestCapability, &m).is_err(),
+        "a misspelt hook_config key"
+    );
+}

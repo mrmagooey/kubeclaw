@@ -93,6 +93,7 @@ fn reply(text: &str, usage: u32) -> Vec<StreamEvent> {
     vec![
         StreamEvent::Usage {
             input_tokens: usage,
+            output_tokens: None,
         },
         StreamEvent::TextDelta(text.to_string()),
         StreamEvent::End {

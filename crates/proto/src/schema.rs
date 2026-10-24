@@ -79,6 +79,7 @@ pub enum SchemaKind {
     HookOnTurnPreArgs,
     HookOnTurnPostArgs,
     HookOnToolResultArgs,
+    HookOnTurnReplyArgs,
     HookResult,
 }
 
@@ -124,6 +125,8 @@ static HOOK_ON_TURN_POST_ARGS: Lazy<jsonschema::Validator> =
     compiled!("hook-on-turn-post-args.schema.json");
 static HOOK_ON_TOOL_RESULT_ARGS: Lazy<jsonschema::Validator> =
     compiled!("hook-on-tool-result-args.schema.json");
+static HOOK_ON_TURN_REPLY_ARGS: Lazy<jsonschema::Validator> =
+    compiled!("hook-on-turn-reply-args.schema.json");
 static HOOK_RESULT: Lazy<jsonschema::Validator> = compiled!("hook-result.schema.json");
 
 fn validator(kind: SchemaKind) -> &'static jsonschema::Validator {
@@ -140,6 +143,7 @@ fn validator(kind: SchemaKind) -> &'static jsonschema::Validator {
         SchemaKind::HookOnTurnPreArgs => &HOOK_ON_TURN_PRE_ARGS,
         SchemaKind::HookOnTurnPostArgs => &HOOK_ON_TURN_POST_ARGS,
         SchemaKind::HookOnToolResultArgs => &HOOK_ON_TOOL_RESULT_ARGS,
+        SchemaKind::HookOnTurnReplyArgs => &HOOK_ON_TURN_REPLY_ARGS,
         SchemaKind::HookResult => &HOOK_RESULT,
     }
 }

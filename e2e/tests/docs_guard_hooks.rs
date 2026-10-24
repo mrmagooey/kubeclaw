@@ -32,7 +32,7 @@ fn author_guide_documents_guard_hooks() {
             "_meta[\"kubeclaw/verdict\"]",
             "| `\"deny\"` | veto | `on_turn_pre`, `on_tool_result` |",
             "| `\"replace\"` | replace the tool result with your text blocks | `on_tool_result` only |",
-            "hook_config on_error is only allowed on kubeclaw.on_turn_pre and kubeclaw.on_tool_result, not {hook}",
+            "hook_config on_error is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply and kubeclaw.on_tool_result, not {hook}",
             "hook_config on_error must be \"open\" or \"closed\"",
             "hook_config include_content is only allowed on kubeclaw.on_tool_result, not {hook}",
             "admin registry hook include_content widened",
@@ -73,8 +73,8 @@ fn server_guide_documents_the_hook_and_replaces_the_fixed_policy_sentence() {
         &doc,
         &[
             "| `kubeclaw.on_tool_result` |",
-            "The failure policy is fixed per hook kind except for the two guard hooks.",
-            "`on_turn_pre` (default open) and `on_tool_result` (default closed) take a per-capability `hook_config` `on_error`",
+            "The failure policy is fixed per hook kind except for the three guard hooks.",
+            "`on_turn_pre` (default open), `on_tool_result` (default closed) and `on_turn_reply` (default closed) take a per-capability `hook_config` `on_error`",
             "decides only what a malfunction does and never overrides a verdict",
         ],
     );

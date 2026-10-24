@@ -2634,6 +2634,7 @@ async fn a_near_budget_document_with_history_and_a_tool_loop_completes() {
             vec![
                 StreamEvent::Usage {
                     input_tokens: 20_000,
+                    output_tokens: None,
                 },
                 StreamEvent::ToolCall {
                     id: "c1".into(),
@@ -2647,6 +2648,7 @@ async fn a_near_budget_document_with_history_and_a_tool_loop_completes() {
             vec![
                 StreamEvent::Usage {
                     input_tokens: 22_000,
+                    output_tokens: None,
                 },
                 StreamEvent::TextDelta("done".into()),
                 StreamEvent::End {

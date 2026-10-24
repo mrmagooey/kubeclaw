@@ -7,8 +7,10 @@ pub mod approval;
 pub mod context;
 pub mod control;
 pub(crate) mod delegation;
+mod held;
 pub mod hooks;
 pub mod live;
+mod metrics;
 pub mod presence;
 pub mod read_message;
 pub mod rich;
@@ -183,6 +185,57 @@ pub struct OutboundRich {
 pub struct TurnOutput {
     pub text: String,
     pub rich: OutboundRich,
+}
+
+/// What the final (tool-free) model response of a covered turn hands to the reply phase.
+struct CoveredFinal {
+    /// The original final-iteration content blocks (text first), persisted verbatim on a Pass.
+    full_content: serde_json::Value,
+    measured: Option<i32>,
+    /// The whole turn's model text (all iterations): the hook's `reply`.
+    final_text: String,
+    rich: rich::TurnRichState,
+    /// The row's `text` for an opted-in `on_turn_reply` (the `on_turn_pre` text rule).
+    text: Option<String>,
+}
+
+/// Spec 4.3 steps 2-4: runs the reply guards, persists per the verdict in one transaction and builds the `TurnOutput`. `Pass`
+/// restores every held row and keeps the rich output (`finish_turn`); `Replaced` / `Withheld` leave the earlier rows text-free,
+/// store the delivered text as the final row and drop staged attachments and links (the hook judged text only).
+async fn finish_covered_turn(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    trail: &TurnTrail,
+    plan: &hooks::ReplyPlan,
+    held_rows: &held::HeldRows,
+    fin: CoveredFinal,
+) -> anyhow::Result<TurnOutput> {
+    let args = hooks::turn_reply_args(ctx.kind, &fin.final_text);
+    let verdict = hooks::run_turn_reply_hooks(deps, ctx, plan, args, fin.text).await?;
+    let (restores, content, delivered) = match verdict {
+        hooks::ReplyVerdict::Pass => (held_rows.rows().to_vec(), fin.full_content, None),
+        hooks::ReplyVerdict::Replaced(t) | hooks::ReplyVerdict::Withheld(t) => (
+            Vec::new(),
+            serde_json::json!([{"type": "text", "text": t}]),
+            Some(t),
+        ),
+    };
+    let assistant_id = kubeclaw_store::conversation::finish_assistant_rows(
+        &deps.pool,
+        ctx.conversation,
+        &restores,
+        &content,
+        fin.measured,
+    )
+    .await?;
+    trail.record(assistant_id);
+    match delivered {
+        None => finish_turn(deps, ctx, assistant_id, fin.final_text, fin.rich).await,
+        Some(text) => Ok(TurnOutput {
+            text,
+            rich: OutboundRich::default(),
+        }),
+    }
 }
 
 /// Spec §6.1: stores the turn's user-audience blobs under the channel instance
@@ -647,7 +700,7 @@ async fn approval_gate(
 pub(crate) enum ToolCallOutcome {
     /// A refusal made BEFORE dispatch (task-result marker, quota, unknown tool, re-authorization, argument schema, approval):
     /// a fixed core string with no external input, never guarded.
-    Refused(serde_json::Value),
+    Refused(metrics::RefusalKind, serde_json::Value),
     /// Whatever dispatch returned, builtin / registry / capability results and their error mappings alike: guarded.
     Dispatched {
         result: serde_json::Value,
@@ -655,7 +708,8 @@ pub(crate) enum ToolCallOutcome {
     },
 }
 
-/// Everything from the `TASK_RESULT_TOOL` check through the approval gate. `Ok(Err(value))` is a pre-dispatch refusal.
+/// Everything from the `TASK_RESULT_TOOL` check through the approval gate. `Ok(Err((kind, value)))` is a pre-dispatch refusal:
+/// `Platform` for the platform's own rules, `Policy` for a decision about this principal (re-authorization, the approval gate).
 async fn admit_tool_call<'a>(
     deps: &TurnDeps,
     ctx: &TurnContext,
@@ -663,13 +717,16 @@ async fn admit_tool_call<'a>(
     name: &str,
     arguments: &serde_json::Value,
     approvals: &approval::TurnApprovals,
-) -> anyhow::Result<Result<&'a VisibleTool, serde_json::Value>> {
+) -> anyhow::Result<Result<&'a VisibleTool, (metrics::RefusalKind, serde_json::Value)>> {
     // The inert definition of the delivered-result marker (see the request build): never callable, never charged.
     if name == crate::task::TASK_RESULT_TOOL {
-        return Ok(Err(serde_json::json!({
-            "content": [{"type": "text", "text": crate::task::TASK_RESULT_TOOL_REFUSAL}],
-            "isError": true,
-        })));
+        return Ok(Err((
+            metrics::RefusalKind::Platform,
+            serde_json::json!({
+                "content": [{"type": "text", "text": crate::task::TASK_RESULT_TOOL_REFUSAL}],
+                "isError": true,
+            }),
+        )));
     }
     match quota::check_and_consume(
         &deps.pool,
@@ -681,29 +738,38 @@ async fn admit_tool_call<'a>(
     {
         QuotaDecision::Allow => {}
         QuotaDecision::Exceeded { retry_after_secs } => {
-            return Ok(Err(serde_json::json!({
-                "content": [{"type": "text", "text": format!("quota exceeded for tool_invocation; retry after {retry_after_secs}s")}],
-                "isError": true,
-            })));
+            return Ok(Err((
+                metrics::RefusalKind::Platform,
+                serde_json::json!({
+                    "content": [{"type": "text", "text": format!("quota exceeded for tool_invocation; retry after {retry_after_secs}s")}],
+                    "isError": true,
+                }),
+            )));
         }
         // fu-11: never render this as a numeric retry-after -- see
         // `quota::ANONYMOUS_DENIED_MESSAGE`'s own doc comment.
         QuotaDecision::AnonymousDenied => {
             tracing::warn!(reason = ANONYMOUS_NO_BUCKET_REASON, turn_id = %ctx.turn_id.0, instance_id = %ctx.channel_instance, "tool call refused: anonymous sender with no tool_invocation bucket");
-            return Ok(Err(serde_json::json!({
-                "content": [{"type": "text", "text": quota::ANONYMOUS_DENIED_MESSAGE}],
-                "isError": true,
-            })));
+            return Ok(Err((
+                metrics::RefusalKind::Platform,
+                serde_json::json!({
+                    "content": [{"type": "text", "text": quota::ANONYMOUS_DENIED_MESSAGE}],
+                    "isError": true,
+                }),
+            )));
         }
     }
 
     let Some(tool) = visible.iter().find(|t| t.name == name) else {
         // Reachable only if the model hallucinates a name it was never
         // shown -- step 6 never put it in `visible` in the first place.
-        return Ok(Err(serde_json::json!({
-            "content": [{"type": "text", "text": format!("unknown tool {name}")}],
-            "isError": true,
-        })));
+        return Ok(Err((
+            metrics::RefusalKind::Platform,
+            serde_json::json!({
+                "content": [{"type": "text", "text": format!("unknown tool {name}")}],
+                "isError": true,
+            }),
+        )));
     };
 
     // Step 9: re-authorize. Grants can change mid-conversation; step 6
@@ -720,10 +786,13 @@ async fn admit_tool_call<'a>(
         }
     };
     if !still_authorized {
-        return Ok(Err(serde_json::json!({
-            "content": [{"type": "text", "text": format!("tool {name} is no longer authorized for this principal")}],
-            "isError": true,
-        })));
+        return Ok(Err((
+            metrics::RefusalKind::Policy,
+            serde_json::json!({
+                "content": [{"type": "text", "text": format!("tool {name} is no longer authorized for this principal")}],
+                "isError": true,
+            }),
+        )));
     }
 
     // #102: the model's arguments are untrusted. A registry or capability tool is only dispatched with arguments
@@ -731,16 +800,19 @@ async fn admit_tool_call<'a>(
     // validate their own arguments in `call`.
     if !matches!(tool.source, ToolSource::Builtin(_)) {
         if let Err(message) = tool.args_check.check(name, &tool.input_schema, arguments) {
-            return Ok(Err(serde_json::json!({
-                "content": [{"type": "text", "text": message}],
-                "isError": true,
-            })));
+            return Ok(Err((
+                metrics::RefusalKind::Platform,
+                serde_json::json!({
+                    "content": [{"type": "text", "text": message}],
+                    "isError": true,
+                }),
+            )));
         }
     }
 
     if approval::gated(&tool.source) {
         if let Some(blocked) = approval_gate(deps, ctx, name, arguments, approvals).await {
-            return Ok(Err(blocked));
+            return Ok(Err((metrics::RefusalKind::Policy, blocked)));
         }
     }
     Ok(Ok(tool))
@@ -1087,7 +1159,7 @@ async fn run_one_tool_call(
 ) -> anyhow::Result<ToolCallOutcome> {
     let tool = match admit_tool_call(deps, ctx, visible, name, &arguments, approvals).await? {
         Ok(tool) => tool,
-        Err(refusal) => return Ok(ToolCallOutcome::Refused(refusal)),
+        Err((kind, refusal)) => return Ok(ToolCallOutcome::Refused(kind, refusal)),
     };
     let source = match &tool.source {
         ToolSource::Builtin(_) => hooks::ToolResultSource::Builtin,
@@ -1123,7 +1195,8 @@ async fn call_and_guard_tool(
     resolved: &HashMap<String, String>,
     approvals: &approval::TurnApprovals,
     guard_authz: &hooks::GuardAuthz,
-) -> anyhow::Result<serde_json::Value> {
+) -> anyhow::Result<(serde_json::Value, metrics::ToolRecord)> {
+    let (_, tool_source) = metrics::tool_identity(visible, name);
     let group_size = meta.group_size;
     match run_one_tool_call(
         deps,
@@ -1139,7 +1212,13 @@ async fn call_and_guard_tool(
     )
     .await?
     {
-        ToolCallOutcome::Refused(v) => Ok(v),
+        ToolCallOutcome::Refused(kind, v) => Ok((
+            v,
+            metrics::ToolRecord {
+                source: tool_source,
+                outcome: metrics::outcome_label(metrics::ToolPath::Refused(kind)),
+            },
+        )),
         ToolCallOutcome::Dispatched { result, source } => {
             let call = hooks::ToolResultCall {
                 tool: name,
@@ -1151,8 +1230,20 @@ async fn call_and_guard_tool(
                     group_size,
                 ),
             };
+            let original_is_error = hooks::result_is_error(&result);
             let verdict = hooks::run_tool_result_hooks(deps, ctx, &call, guard_authz).await?;
-            Ok(hooks::apply_verdict(result, verdict))
+            let withheld = matches!(verdict, hooks::ToolResultVerdict::Withheld(_));
+            let outcome = metrics::outcome_label(metrics::ToolPath::Dispatched {
+                original_is_error,
+                withheld,
+            });
+            Ok((
+                hooks::apply_verdict(result, verdict),
+                metrics::ToolRecord {
+                    source: tool_source,
+                    outcome,
+                },
+            ))
         }
     }
 }
@@ -1182,6 +1273,28 @@ struct CapabilityUserCredentials {
     services: BTreeMap<String, String>,
     /// The resolved names, for `map_broker_codes`.
     names: Vec<String>,
+}
+
+impl CapabilityUserCredentials {
+    /// Test constructor (the token is wrapped, names are the map's keys).
+    #[cfg(test)]
+    pub(crate) fn for_tests(token: &str, services: BTreeMap<String, String>) -> Self {
+        let names = services.keys().cloned().collect();
+        CapabilityUserCredentials {
+            token: crate::capability::UserCredentialToken::new(token.to_string()),
+            services,
+            names,
+        }
+    }
+}
+
+// Manual Debug: the service names only. Nothing derived could ever print the token or a broker URL's path.
+impl std::fmt::Debug for CapabilityUserCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CapabilityUserCredentials")
+            .field("services", &self.names)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Spec 2026-10-18 section 4 steps 1-3: D0, resolve, broker-origin check, mint. `Ok(None)` = nothing declared (the capability
@@ -1422,7 +1535,8 @@ fn splice_prompt(
 /// as much as `context::choose_cut` can safely cut, so a prompt that is
 /// still over threshold right after a fresh compaction is a genuine
 /// anomaly (pathological hook context or tool catalog, spec §7), not
-/// something a second attempt would fix.
+/// something a second attempt would fix. In a covered turn the summariser is given
+/// `held::summary_source` (unvetted text stripped) and the held rows' full content is put back in `ctxw` after the reload.
 #[allow(clippy::too_many_arguments)]
 async fn build_prompt(
     deps: &TurnDeps,
@@ -1437,6 +1551,7 @@ async fn build_prompt(
     resolved_images: &HashMap<String, String>,
     native_documents: &HashSet<String>,
     model_images: &HashMap<String, Vec<rich::ModelImage>>,
+    held_rows: &held::HeldRows,
 ) -> anyhow::Result<Vec<Message>> {
     for pass in 0..2 {
         let source_messages = match current_message_id {
@@ -1470,8 +1585,10 @@ async fn build_prompt(
         if pass == 1 {
             anyhow::bail!(context::IRREDUCIBLE_ERROR);
         }
-        compact(deps, ctx, ctxw, window, e).await?;
+        // A covered turn's unvetted text is stripped from what the summariser sees, and put back in memory after the reload.
+        compact(deps, ctx, &held::summary_source(ctxw, held_rows), window, e).await?;
         *ctxw = load_context(&deps.pool, ctx.conversation).await?;
+        held::restore_held(&mut ctxw.messages, held_rows);
     }
     unreachable!("the loop above always returns or bails on its second pass")
 }
@@ -1911,6 +2028,7 @@ async fn run_turn_body(
         TurnKind::TaskResult => None,
         _ => user_message.clone(),
     };
+    let reply_text = pre_text.clone(); // the same text an opted-in on_turn_reply row gets (spec 3.3)
     injected_context.extend(hooks::injected_content(
         &hooks::run_turn_pre_hooks(
             deps,
@@ -1946,6 +2064,11 @@ async fn run_turn_body(
     // `splice_prompt`'s doc comment for why injected hook context is
     // spliced at this point rather than the end of a growing tail.
     let hook_mark = ctxw.messages.last().map(|m| m.id).unwrap_or(0);
+    // Spec 4.1: the reply guards in scope, snapshotted once before the first delta. `Some` = a covered turn: no chunk is sent and
+    // no unvetted model text is persisted until the verdict. An Err (manifest load) fails the turn like the other guard phases.
+    let reply_plan = hooks::reply_hooks_in_scope(deps, ctx, &guard_authz).await?;
+    let covered = reply_plan.is_some();
+    let mut held_rows = held::HeldRows::default();
 
     let mut tool_defs: Vec<ToolDef> = visible
         .iter()
@@ -1995,6 +2118,7 @@ async fn run_turn_body(
             &resolved,
             &native_documents,
             turn_rich.model_images(),
+            &held_rows,
         )
         .await?;
         let req = CompletionRequest {
@@ -2005,6 +2129,9 @@ async fn run_turn_body(
             max_tokens: 4096,
         };
         let mut stream = deps.llm.complete(req).await?;
+        trail.metrics().begin_call();
+        // Folds this call's usage into the turn totals when it drops, however the call ends (spec 4.7).
+        let mut call_usage = metrics::CallUsage::new(&trail.metrics);
 
         let mut turn_text = String::new();
         let mut tool_calls: Vec<(String, String, serde_json::Value)> = Vec::new();
@@ -2017,7 +2144,10 @@ async fn run_turn_body(
             match event? {
                 StreamEvent::TextDelta(delta) => {
                     turn_text.push_str(&delta);
-                    deps.outbound.send_chunk(&ctx.turn_id.0, &delta).await?;
+                    // A covered turn streams nothing: the verdict comes first (spec 4.2).
+                    if !covered {
+                        deps.outbound.send_chunk(&ctx.turn_id.0, &delta).await?;
+                    }
                 }
                 StreamEvent::ToolCall {
                     id,
@@ -2027,14 +2157,19 @@ async fn run_turn_body(
                     tool_calls.push((id, name, arguments));
                 }
                 StreamEvent::End { .. } => {}
-                StreamEvent::Usage { input_tokens } => {
+                StreamEvent::Usage {
+                    input_tokens,
+                    output_tokens,
+                } => {
                     // Saturating, not wrapping: `prompt_tokens` is `i32` in
                     // the store (spec T1), and a `u32` input_tokens count
                     // above `i32::MAX` must clamp rather than go negative.
                     measured = Some(i32::try_from(input_tokens).unwrap_or(i32::MAX));
+                    call_usage.set(input_tokens, output_tokens);
                 }
             }
         }
+        drop(call_usage);
         final_text.push_str(&turn_text);
 
         // Anthropic's real content-block array for an assistant turn (Task
@@ -2055,15 +2190,47 @@ async fn run_turn_body(
                 serde_json::json!({"type": "tool_use", "id": id, "name": name, "input": args}),
             );
         }
-        let assistant_content = serde_json::json!(assistant_blocks);
+        let full_content = serde_json::json!(assistant_blocks);
+        if tool_calls.is_empty() {
+            if let Some(plan) = &reply_plan {
+                // The final response of a covered turn: the reply phase decides what is persisted and delivered (spec 4.3). This
+                // runs inside the body, so a cancel or the deadline drops it with no model text sent or stored.
+                return finish_covered_turn(
+                    deps,
+                    ctx,
+                    trail,
+                    plan,
+                    &held_rows,
+                    CoveredFinal {
+                        full_content,
+                        measured,
+                        final_text,
+                        rich: turn_rich,
+                        text: reply_text.clone(),
+                    },
+                )
+                .await;
+            }
+        }
+        // A covered iteration that produced text persists its tool_use blocks only; the full row is held until the verdict
+        // (spec 4.4). The in-memory tail keeps the FULL content, so the model's own context in the turn is unaffected.
+        let held_text = covered && !turn_text.is_empty();
+        let stored_content = if held_text {
+            held::tool_use_only(&full_content)
+        } else {
+            full_content.clone()
+        };
         let assistant_id = append_message(
             &deps.pool,
             ctx.conversation,
             "assistant",
-            &assistant_content,
+            &stored_content,
             measured,
         )
         .await?;
+        if held_text {
+            held_rows.push(assistant_id, full_content.clone());
+        }
         // Pushed onto the in-memory tail with the row's real id and the
         // measured usage that row was just persisted with -- `estimate`'s
         // next call needs both: the id to know this row is a valid anchor
@@ -2073,7 +2240,7 @@ async fn run_turn_body(
         ctxw.messages.push(StoredMessage {
             id: assistant_id,
             role: StoreRole::Assistant,
-            content: assistant_content,
+            content: full_content,
             prompt_tokens: measured,
         });
 
@@ -2088,7 +2255,8 @@ async fn run_turn_body(
             group_size: tool_calls.len(),
         };
         for (idx, (id, name, arguments)) in tool_calls.iter().enumerate() {
-            let result = match call_and_guard_tool(
+            let started = std::time::Instant::now();
+            let called = call_and_guard_tool(
                 deps,
                 ctx,
                 &visible,
@@ -2101,10 +2269,26 @@ async fn run_turn_body(
                 &approvals,
                 &guard_authz,
             )
-            .await
-            {
-                Ok(result) => result,
+            .await;
+            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let (reported_name, tool_source) = metrics::tool_identity(&visible, name);
+            let result = match called {
+                Ok((result, rec)) => {
+                    trail.metrics().record_tool(
+                        reported_name,
+                        rec.source,
+                        rec.outcome,
+                        duration_ms,
+                    );
+                    result
+                }
                 Err(e) => {
+                    trail.metrics().record_tool(
+                        reported_name,
+                        tool_source,
+                        metrics::ToolOutcomeLabel::Error,
+                        duration_ms,
+                    );
                     // Follow-up #18: the assistant row above is already
                     // persisted with a `tool_use` block for every id in
                     // `tool_calls` -- if this `?` were allowed to propagate
@@ -2483,6 +2667,7 @@ async fn run_turn_inner(
         hooks::turn_post_args(ctx.kind, end_outcome),
         post_text,
         post_reply,
+        Some(trail.metadata()),
     )
     .await
     {
@@ -2858,9 +3043,18 @@ pub struct FinishedInjection {
 struct TurnTrail {
     rows: std::sync::Mutex<Vec<i64>>,
     presence: std::sync::Mutex<Option<presence::PresenceGuard>>,
+    /// Tool outcomes and usage for an opted-in `on_turn_post` (spec 4.6, 4.7). Outlives a dropped body.
+    metrics: std::sync::Mutex<metrics::TurnMetrics>,
 }
 
 impl TurnTrail {
+    fn metrics(&self) -> std::sync::MutexGuard<'_, metrics::TurnMetrics> {
+        self.metrics.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    /// The `tools` / `usage` / `tools_truncated` members the opted-in `on_turn_post` rows get.
+    fn metadata(&self) -> serde_json::Value {
+        self.metrics().to_json()
+    }
     fn set_presence(&self, g: Option<presence::PresenceGuard>) {
         *self.presence.lock().unwrap_or_else(|p| p.into_inner()) = g;
     }

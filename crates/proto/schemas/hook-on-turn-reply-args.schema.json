@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HookOnTurnReplyArguments",
+  "description": "The `arguments` of a `kubeclaw/on_turn_reply` call. additionalProperties is false: this is the exact object the turn loop builds. `turn_kind` and `reply` (the whole turn's model text, exactly what OutboundEnd.text would carry; empty when the model produced only rich output) are sent to every on_turn_reply capability; `text` (the turn's user text, absent for a task-result turn) is present only for a capability whose hook_config opted in with `include_text`.",
+  "type": "object",
+  "required": ["turn_kind", "reply"],
+  "additionalProperties": false,
+  "properties": {
+    "turn_kind": { "enum": ["inbound", "scheduled", "task_result"] },
+    "reply": { "type": "string" },
+    "text": { "type": "string" }
+  }
+}

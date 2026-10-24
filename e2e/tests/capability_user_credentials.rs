@@ -632,3 +632,178 @@ fn the_deployed_coordinator_refuses_seventeen_distinct_user_credentials_and_an_i
     );
     Ok(())
 }
+
+// ---------- on_turn_pre carries the credentials (hook-extensions spec 4.5, 9) ----------
+
+/// On drop (also on panic or an early error), deletes the schedules (and their invoke roles) created in `conv`.
+struct SweepSchedules(String);
+impl Drop for SweepSchedules {
+    fn drop(&mut self) {
+        let matching = format!(
+            "SELECT id FROM schedule WHERE conversation_ref = '{}'",
+            self.0
+        );
+        for sql in [
+            format!(
+                "DELETE FROM role WHERE EXISTS (SELECT 1 FROM ({matching}) m WHERE role.name LIKE 'schedule-invoke-' || m.id::text || '-%')"
+            ),
+            format!("DELETE FROM schedule WHERE conversation_ref = '{}'", self.0),
+        ] {
+            if let Err(e) = psql_scalar(&sql) {
+                eprintln!("SweepSchedules failed ({sql}): {e:#}");
+            }
+        }
+    }
+}
+
+const ECHO_ENDPOINT: &str = "http://capability-echo.kubeclaw-e2e.svc.cluster.local:8080/mcp";
+
+fn echo_hook_manifest(user_credentials: &[&str]) -> Value {
+    json!({"name": "echo", "image": format!("ghcr.io/kubeclaw/echo@sha256:{DIGEST}"), "endpoint": ECHO_ENDPOINT,
+           "credentials": [], "user_credentials": user_credentials, "hooks": ["kubeclaw.on_turn_pre"]})
+}
+
+/// Puts the shared `echo` registration back, removes the grants this test added, on every exit.
+struct RestoreEchoCredentials {
+    original: Option<Option<Value>>,
+}
+impl RestoreEchoCredentials {
+    fn snapshot() -> Self {
+        let original = match admin_run(&["registry", "get", "capability", "--name", "echo"], None) {
+            Ok((true, out, _)) => serde_json::from_str::<Value>(&out).ok().map(|mut v| {
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("health");
+                }
+                Some(v)
+            }),
+            Ok((false, _, err)) if err.contains("not found:") => Some(None),
+            _ => None,
+        };
+        RestoreEchoCredentials { original }
+    }
+}
+impl Drop for RestoreEchoCredentials {
+    fn drop(&mut self) {
+        let _ = set_ceiling(&[], &["capability:echo"]);
+        let _ = psql_scalar(&format!(
+            "DELETE FROM role_permission WHERE resource = 'capability:echo' AND role_id IN (SELECT id FROM role WHERE name = '{ROLE}')"
+        ));
+        match &self.original {
+            Some(Some(m)) => {
+                let f = tmp_json("echo-restore", m);
+                let _ = admin_run(
+                    &[
+                        "registry",
+                        "put",
+                        "capability",
+                        "--file",
+                        f.to_str().unwrap(),
+                    ],
+                    None,
+                );
+                let _ = std::fs::remove_file(&f);
+            }
+            Some(None) => {
+                let _ = admin_run(
+                    &["registry", "delete", "capability", "--name", "echo"],
+                    None,
+                );
+            }
+            None => eprintln!("RestoreEchoCredentials: the snapshot failed, echo is not restored"),
+        }
+    }
+}
+
+/// The JSON after echo's `on_turn_pre credentials: ` prefix in a reply, if the block is there.
+fn credentials_block(text: &str) -> Option<Value> {
+    const PREFIX: &str = "on_turn_pre credentials: ";
+    let at = text.find(PREFIX)?;
+    serde_json::Deserializer::from_str(&text[at + PREFIX.len()..])
+        .into_iter::<Value>()
+        .next()?
+        .ok()
+}
+
+#[test]
+fn an_on_turn_pre_hook_gets_the_header_and_user_services_on_a_direct_turn_and_neither_on_a_scheduled_one(
+) -> Result<()> {
+    let _e = env()?;
+    ensure!(
+        wait_for_deployment("capability-echo", Duration::from_secs(120)) == RolloutOutcome::Ready,
+        "HARNESS_BROKEN: deployment/capability-echo never became Ready"
+    );
+    let _restore = RestoreEchoCredentials::snapshot();
+    // echo, keyed with the same template as `external`, granted to the same two users and the device instance
+    set_ceiling(&["capability:echo"], &[])?;
+    psql_scalar(&format!(
+        "INSERT INTO role_permission (role_id, verb, resource) SELECT id, 'invoke', 'capability:echo' FROM role WHERE name = '{ROLE}'"
+    ))?;
+    let file = tmp_json("echo-manifest", &echo_hook_manifest(&[TMPL]));
+    let put = admin_ok(&[
+        "registry",
+        "put",
+        "capability",
+        "--file",
+        file.to_str().unwrap(),
+    ]);
+    let _ = std::fs::remove_file(&file);
+    put?;
+
+    let conv = unique("conv-ucr-hook");
+    let _sweep = SweepSchedules(conv.clone());
+    let key = unique("sk-ucr-a");
+    let stored = say_kind(WHO_A, &conv, "direct", &format!("/secret {TMPL} {key}"))?;
+    ensure!(stored.text.contains("Stored your key"), "{}", stored.text);
+
+    // DIRECT turn: the hook reports the header and exactly the services the token includes
+    let direct = say_kind(WHO_A, &conv, "direct", "hello hook")?;
+    let report = credentials_block(&direct.text)
+        .with_context(|| format!("no credentials block in the direct reply: {}", direct.text))?;
+    ensure!(report["header"] == "present", "{report}");
+    ensure!(
+        report["user_services"][TMPL]
+            .as_str()
+            .is_some_and(|u| u.contains("/s/")),
+        "user_services names the template's broker URL: {report}"
+    );
+    ensure!(
+        !direct.text.contains(&key) && !direct.text.contains("Bearer "),
+        "neither the key nor a bearer value appears"
+    );
+
+    // SCHEDULED turn (never direct): the hook still ran, with no header and no user_services
+    let payload = "hello scheduled hook";
+    let at = (chrono::Utc::now() + chrono::Duration::seconds(40)).to_rfc3339();
+    let created = say_kind(
+        WHO_A,
+        &conv,
+        "direct",
+        &format!(
+            "CALL_TOOL:kubeclaw/schedule_turn:{}",
+            json!({"payload": payload, "at": at})
+        ),
+    )?;
+    ensure!(
+        first_json_object(&created.text)
+            .ok()
+            .is_some_and(|v| v["schedule_id"].is_string()),
+        "no schedule_id in: {}",
+        created.text
+    );
+    let dev = device_env();
+    let after = dev.vehicle.last_seq()?;
+    let fired = dev
+        .vehicle
+        .wait_reply(&conv, after, Duration::from_secs(180))?;
+    ensure!(
+        fired.text.contains("on_turn_pre args:"),
+        "positive control: echo's on_turn_pre ran for the scheduled turn: {}",
+        fired.text
+    );
+    ensure!(
+        credentials_block(&fired.text).is_none(),
+        "a scheduled turn must not carry the credentials: {}",
+        fired.text
+    );
+    Ok(())
+}

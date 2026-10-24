@@ -5,7 +5,7 @@
 //! filters every `kubeclaw/`-prefixed name out of the model-visible list;
 //! this module is the only caller of those same names).
 //!
-//! The failure policy is per ROW for the two guard kinds (`on_turn_pre`, `on_tool_result`): `hook_config.on_error`
+//! The failure policy is per ROW for the three guard kinds (`on_turn_pre`, `on_tool_result`, `on_turn_reply`): `hook_config.on_error`
 //! (`open` | `closed`, the kind's default when unset) says what a malfunction does, while a `deny` verdict vetoes under
 //! either policy (guard-hooks spec 3.3-3.4). It stays fixed per KIND for the others, by architecture §6.3: `on_attachment`
 //! *transforms* content (e.g. audio -> transcription), so a broken one fails the turn -- "an agent silently receiving an
@@ -32,6 +32,7 @@ pub enum HookKind {
     OnTurnPre,
     OnTurnPost,
     OnToolResult,
+    OnTurnReply,
 }
 
 impl HookKind {
@@ -41,6 +42,7 @@ impl HookKind {
             HookKind::OnTurnPre => "kubeclaw/on_turn_pre",
             HookKind::OnTurnPost => "kubeclaw/on_turn_post",
             HookKind::OnToolResult => "kubeclaw/on_tool_result",
+            HookKind::OnTurnReply => "kubeclaw/on_turn_reply",
         }
     }
 
@@ -52,13 +54,17 @@ impl HookKind {
             HookKind::OnTurnPre => H::OnTurnPre,
             HookKind::OnTurnPost => H::OnTurnPost,
             HookKind::OnToolResult => H::OnToolResult,
+            HookKind::OnTurnReply => H::OnTurnReply,
         }
     }
 
-    /// The two guard kinds: a malfunction is judged per row (`on_error`), a verdict can veto. Policy is fixed `Closed` for
+    /// The three guard kinds: a malfunction is judged per row (`on_error`), a verdict can veto. Policy is fixed `Closed` for
     /// `on_attachment` and fixed `Open` for `on_turn_post` (`row_policy`).
     pub fn is_guard(&self) -> bool {
-        matches!(self, HookKind::OnTurnPre | HookKind::OnToolResult)
+        matches!(
+            self,
+            HookKind::OnTurnPre | HookKind::OnToolResult | HookKind::OnTurnReply
+        )
     }
 }
 
@@ -67,7 +73,9 @@ fn row_policy(kind: HookKind, row: &kubeclaw_store::capability::CapabilityRow) -
     match kind {
         HookKind::OnAttachment => OnError::Closed,
         HookKind::OnTurnPost => OnError::Open,
-        HookKind::OnTurnPre | HookKind::OnToolResult => row.hook_on_error(kind.hook()),
+        HookKind::OnTurnPre | HookKind::OnToolResult | HookKind::OnTurnReply => {
+            row.hook_on_error(kind.hook())
+        }
     }
 }
 
@@ -266,6 +274,26 @@ pub const MESSAGE_DECLINED: &str = "message declined";
 /// What the user is told when a closed guard malfunctioned.
 pub const GUARD_UNAVAILABLE: &str = "guard unavailable";
 
+/// The most bytes a reply guard's replacement may carry (spec 3.4).
+pub const REPLY_REPLACE_MAX_BYTES: usize = 65536;
+/// What the user is told when a reply guard denied without a usable `kubeclaw/user_message`.
+pub const REPLY_DECLINED: &str = "reply declined";
+
+/// The delivered text of a reply a guard denied: `<capability>: <message>` (third-party, sanitised text) or the fixed fallback.
+pub fn reply_denied_text(capability: &str, user_message: Option<&str>) -> String {
+    format!("{capability}: {}", user_message.unwrap_or(REPLY_DECLINED))
+}
+
+/// The delivered text of a reply withheld because a closed reply guard malfunctioned.
+pub fn reply_withheld_unavailable(capability: &str) -> String {
+    format!("reply withheld: guard {capability} unavailable")
+}
+
+/// The delivered text of a reply withheld because two or more guards replaced it (`capability` = the first, in name order).
+pub fn reply_withheld_by(capability: &str) -> String {
+    format!("reply withheld by {capability}")
+}
+
 /// Fixed model-visible text for a tool result a guard denied (names the guard, never third-party text).
 pub fn withheld_by(capability: &str) -> String {
     format!("tool result withheld by {capability}")
@@ -307,7 +335,7 @@ pub fn read_verdict(meta: Option<&serde_json::Value>) -> VerdictRead {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Judgement {
     Pass,
-    /// A veto; `user_message` is sanitised and only ever set for `on_turn_pre`.
+    /// A veto; `user_message` is sanitised and only ever set for `on_turn_pre` and `on_turn_reply`.
     Deny {
         user_message: Option<String>,
     },
@@ -342,7 +370,7 @@ fn replacement_text(content: &serde_json::Value) -> Option<String> {
 }
 
 /// Judges one record of a guard `kind` (spec 3.4). A valid `deny` wins over everything else the call did (even `isError`);
-/// a `replace` is only valid on `on_tool_result`, needs a non-empty text and must fit `replace_ceiling`.
+/// a `replace` is valid on `on_tool_result` and `on_turn_reply`, needs a non-empty text and must fit `replace_ceiling`.
 pub fn judge(kind: HookKind, r: &HookRecord, replace_ceiling: usize) -> Judgement {
     let fail = |why: &str| {
         Judgement::Failure(format!(
@@ -361,7 +389,7 @@ pub fn judge(kind: HookKind, r: &HookRecord, replace_ceiling: usize) -> Judgemen
     match read_verdict(r.meta.as_ref()) {
         VerdictRead::Invalid => fail("unknown or non-string kubeclaw/verdict"),
         VerdictRead::Valid(Verdict::Deny) => Judgement::Deny {
-            user_message: (kind == HookKind::OnTurnPre)
+            user_message: matches!(kind, HookKind::OnTurnPre | HookKind::OnTurnReply)
                 .then(|| deny_user_message(r))
                 .flatten(),
         },
@@ -389,6 +417,10 @@ pub enum GuardReason {
     ResultReplaced,
     ResultGuardFailed,
     ResultAmbiguous,
+    ReplyDenied,
+    ReplyGuardFailed,
+    ReplyReplaced,
+    ReplyAmbiguous,
 }
 
 impl GuardReason {
@@ -400,6 +432,10 @@ impl GuardReason {
             GuardReason::ResultReplaced => "result_replaced",
             GuardReason::ResultGuardFailed => "result_guard_failed",
             GuardReason::ResultAmbiguous => "result_ambiguous",
+            GuardReason::ReplyDenied => "reply_denied",
+            GuardReason::ReplyGuardFailed => "reply_guard_failed",
+            GuardReason::ReplyReplaced => "reply_replaced",
+            GuardReason::ReplyAmbiguous => "reply_ambiguous",
         }
     }
 }
@@ -543,6 +579,56 @@ pub fn combine_tool_result(
         0 => ToolResultVerdict::Pass,
         1 => ToolResultVerdict::Replaced(c.replaces.remove(0).1),
         _ => ToolResultVerdict::Withheld(withheld_by(&c.replaces[0].0.capability)),
+    };
+    (verdict, c.audits)
+}
+
+/// What a reply phase amounts to (spec 3.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplyVerdict {
+    /// Deliver the model's reply as it is.
+    Pass,
+    /// The one valid replacement: the whole delivered text.
+    Replaced(String),
+    /// A fixed text stands in for the reply: the whole delivered text.
+    Withheld(String),
+}
+
+/// Combines the `on_turn_reply` records (given in capability-name order). Precedence deny > closed Failure > replace; two or more
+/// valid replaces are ambiguous and withhold the reply. A replace outranked by a deny or closed Failure writes no row.
+pub fn combine_reply(records: &[HookRecord]) -> (ReplyVerdict, Vec<GuardAudit>) {
+    let mut c = classify(
+        HookKind::OnTurnReply,
+        records,
+        REPLY_REPLACE_MAX_BYTES,
+        GuardReason::ReplyDenied,
+        GuardReason::ReplyGuardFailed,
+    );
+    if let Some((r, user_message)) = c.denier {
+        return (
+            ReplyVerdict::Withheld(reply_denied_text(&r.capability, user_message.as_deref())),
+            c.audits,
+        );
+    }
+    if let Some((r, _)) = c.closed_failure {
+        return (
+            ReplyVerdict::Withheld(reply_withheld_unavailable(&r.capability)),
+            c.audits,
+        );
+    }
+    let reason = if c.replaces.len() > 1 {
+        GuardReason::ReplyAmbiguous
+    } else {
+        GuardReason::ReplyReplaced
+    };
+    c.audits.extend(c.replaces.iter().map(|(r, _)| GuardAudit {
+        capability: r.capability.clone(),
+        reason,
+    }));
+    let verdict = match c.replaces.len() {
+        0 => ReplyVerdict::Pass,
+        1 => ReplyVerdict::Replaced(c.replaces.remove(0).1),
+        _ => ReplyVerdict::Withheld(reply_withheld_by(&c.replaces[0].0.capability)),
     };
     (verdict, c.audits)
 }
@@ -841,12 +927,18 @@ pub async fn run_turn_post_hooks(
     args: serde_json::Value,
     text: Option<String>,
     reply: Option<String>,
+    metadata: Option<serde_json::Value>,
 ) -> anyhow::Result<Vec<HookRecord>> {
     run_phase(
         deps,
         ctx,
         HookKind::OnTurnPost,
-        Payload::TurnPost { args, text, reply },
+        Payload::TurnPost {
+            args,
+            text,
+            reply,
+            metadata,
+        },
     )
     .await
 }
@@ -856,12 +948,16 @@ pub fn turn_post_args(kind: TurnKind, outcome: &'static str) -> serde_json::Valu
     serde_json::json!({ "turn_kind": kind.as_str(), "outcome": outcome })
 }
 
-/// One row's `on_turn_post` arguments: `args`, plus `text` and `reply` only when the row opted in and each is present.
+/// One row's `on_turn_post` arguments: `args`, plus `text` and `reply` only when the row opted in with `include_text` and each is
+/// present, plus the members of `metadata` (`tools`, `usage`, `tools_truncated`) only when the row opted in with `include_metadata`.
+/// The two opt-ins are independent; metadata never carries text.
 pub(super) fn turn_post_row_payload(
     args: &serde_json::Value,
     text: Option<&str>,
     reply: Option<&str>,
+    metadata: Option<&serde_json::Value>,
     include_text: bool,
+    include_metadata: bool,
 ) -> serde_json::Value {
     let mut payload = args.clone();
     if include_text {
@@ -872,7 +968,104 @@ pub(super) fn turn_post_row_payload(
             payload["reply"] = serde_json::Value::String(r.to_string());
         }
     }
+    if let (true, Some(serde_json::Value::Object(m))) = (include_metadata, metadata) {
+        for (k, v) in m {
+            payload[k] = v.clone();
+        }
+    }
     payload
+}
+
+/// The base `on_turn_reply` arguments (pinned to `hook-on-turn-reply-args.schema.json`, minus the opt-in `text`). `reply` is the
+/// whole turn's model text, exactly what `OutboundEnd.text` would carry; it is always sent (declaring the hook is the opt-in).
+pub fn turn_reply_args(kind: TurnKind, reply: &str) -> serde_json::Value {
+    serde_json::json!({ "turn_kind": kind.as_str(), "reply": reply })
+}
+
+/// One row's `on_turn_reply` arguments: `args`, plus `text` only when the row opted in and there is text to send.
+pub(super) fn turn_reply_row_payload(
+    args: &serde_json::Value,
+    text: Option<&str>,
+    include_text: bool,
+) -> serde_json::Value {
+    let mut payload = args.clone();
+    if let (true, Some(t)) = (include_text, text) {
+        payload["text"] = serde_json::Value::String(t.to_string());
+    }
+    payload
+}
+
+/// The reply guards in scope for ONE turn, snapshotted before the first model delta (spec 4.1): the authorized
+/// `CapabilityRow`s that declare `on_turn_reply`, in name order. The reply phase calls exactly these rows and never reloads
+/// manifests or re-authorizes, so a hook registered, removed, re-configured or revoked mid-turn changes nothing for this turn.
+/// Declared spelling, budget, `on_error` and `include_text` are all read off the snapshotted row.
+#[derive(Clone)]
+pub struct ReplyPlan {
+    rows: Vec<kubeclaw_store::capability::CapabilityRow>,
+}
+
+impl ReplyPlan {
+    /// The planned capabilities, in name order.
+    pub fn capabilities(&self) -> Vec<&str> {
+        self.rows.iter().map(|r| r.name.as_str()).collect()
+    }
+}
+
+/// `Some` iff a keyring exists and at least one capability declares `on_turn_reply` and the principal holds
+/// `invoke capability:<name>` (the existing hook scope rule). `authz` memoises each decision, so it is audited once per turn. `Err`
+/// only for a manifest-load or policy failure, which fails the turn like the other guard phases.
+pub async fn reply_hooks_in_scope(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    authz: &GuardAuthz,
+) -> anyhow::Result<Option<ReplyPlan>> {
+    if deps.keyring.is_none() {
+        return Ok(None);
+    }
+    let mut rows = load_all_capability_manifests(&deps.pool).await?;
+    rows.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut planned = Vec::new();
+    for row in rows {
+        if kubeclaw_store::hook_names::declared_spelling(&row.hooks, HookKind::OnTurnReply.hook())
+            .is_none()
+        {
+            continue;
+        }
+        let allowed = match authz.get(&row.name) {
+            Some(a) => a,
+            None => {
+                let a = authorize_capability(deps.policy.as_ref(), ctx, &row.name).await?;
+                authz.set(&row.name, a);
+                a
+            }
+        };
+        if allowed {
+            planned.push(row);
+        }
+    }
+    Ok((!planned.is_empty()).then_some(ReplyPlan { rows: planned }))
+}
+
+/// `on_turn_reply`: calls exactly the planned rows with `args` (`turn_kind`, `reply`) plus a per-row `text` for rows that opted in
+/// with `include_text`, combines the verdicts and writes the guard audit rows. `Err` only for infrastructure failures. A row's own
+/// malfunction is a record judged by `combine_reply`, never an `Err`.
+pub async fn run_turn_reply_hooks(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    plan: &ReplyPlan,
+    args: serde_json::Value,
+    text: Option<String>,
+) -> anyhow::Result<ReplyVerdict> {
+    let records = run_phase(
+        deps,
+        ctx,
+        HookKind::OnTurnReply,
+        Payload::TurnReply { args, text, plan },
+    )
+    .await?;
+    let (verdict, audits) = combine_reply(&records);
+    write_guard_audits(deps, ctx, &audits).await;
+    Ok(verdict)
 }
 
 /// The `arguments` object of one `on_attachment` call (pinned to `hook-on-attachment-args.schema.json`).
@@ -889,11 +1082,19 @@ enum Payload<'a> {
         args: serde_json::Value,
         text: Option<String>,
     },
-    /// Built per row (never shared): `text` and `reply` reach only rows that opted in.
+    /// Built per row (never shared): `text` and `reply` reach only rows that opted in with `include_text`; `tools`/`usage` reach
+    /// only rows that opted in with `include_metadata`.
     TurnPost {
         args: serde_json::Value,
         text: Option<String>,
         reply: Option<String>,
+        metadata: Option<serde_json::Value>,
+    },
+    /// Built per row (never shared): `text` reaches only rows that opted in. The rows come from the plan, not from the manifests.
+    TurnReply {
+        args: serde_json::Value,
+        text: Option<String>,
+        plan: &'a ReplyPlan,
     },
     /// Built per row (never shared): `content` reaches only rows that opted in with `include_content`. `tool_use_id` is the
     /// hook call's request `_meta["kubeclaw/tool_use_id"]`, shared by every row.
@@ -916,6 +1117,34 @@ struct Planned {
     received: Vec<usize>,
     budget: std::time::Duration,
     on_error: OnError,
+    /// `on_turn_pre` only: the per-user credential bundle for a capability that declares `user_credentials` (spec 4.5).
+    user_creds: Option<super::CapabilityUserCredentials>,
+}
+
+// Manual Debug: the capability and hook names only. A derive would print the identity token, the delegation token, the payload
+// (which may carry the user's text) and the credential bundle.
+impl std::fmt::Debug for Planned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Planned")
+            .field("capability", &self.row.name)
+            .field("hook", &self.declared)
+            .field("user_creds", &self.user_creds)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One row's call context: `user_services` lists exactly what that row's token includes (never the token itself).
+fn row_call_context(
+    turn_id: &str,
+    tool_use_id: Option<&str>,
+    creds: Option<&super::CapabilityUserCredentials>,
+) -> CallContext {
+    CallContext {
+        turn_id: Some(turn_id.to_string()),
+        tool_use_id: tool_use_id.map(str::to_string),
+        user_services: creds.map(|u| u.services.clone()).unwrap_or_default(),
+        ..Default::default()
+    }
 }
 
 /// A pre-call problem on `row` (payload over the ceiling, identity or delegation mint failure). `Err` ends the phase (a closed
@@ -964,7 +1193,11 @@ async fn run_phase(
         return Ok(Vec::new());
     };
 
-    let mut rows = load_all_capability_manifests(&deps.pool).await?;
+    // A reply phase calls the plan's snapshot; every other phase reads the manifests now.
+    let mut rows = match &source {
+        Payload::TurnReply { plan, .. } => plan.rows.clone(),
+        _ => load_all_capability_manifests(&deps.pool).await?,
+    };
     rows.sort_by(|a, b| a.name.cmp(&b.name));
 
     // Authorize and mint FIRST, serially: both are local (a policy query and
@@ -989,12 +1222,24 @@ async fn run_phase(
                 false,
                 Vec::new(),
             ),
-            Payload::TurnPost { args, text, reply } => (
+            Payload::TurnReply { args, text, .. } => (
+                turn_reply_row_payload(args, text.as_deref(), row.hook_include_text(kind.hook())),
+                false,
+                Vec::new(),
+            ),
+            Payload::TurnPost {
+                args,
+                text,
+                reply,
+                metadata,
+            } => (
                 turn_post_row_payload(
                     args,
                     text.as_deref(),
                     reply.as_deref(),
+                    metadata.as_ref(),
                     row.hook_include_text(kind.hook()),
+                    row.hook_include_metadata(kind.hook()),
                 ),
                 false,
                 Vec::new(),
@@ -1026,6 +1271,8 @@ async fn run_phase(
             }
         };
         let allowed = match &source {
+            // Authorized once, when the plan was taken (spec 4.1): a revocation mid-turn does not reach a planned row.
+            Payload::TurnReply { .. } => true,
             // sequential within a turn, so a miss is decided (and audited) once and then reused
             Payload::ToolResult { authz, .. } => match authz.get(&row.name) {
                 Some(a) => a,
@@ -1130,6 +1377,24 @@ async fn run_phase(
                 continue;
             }
         };
+        // Spec 4.5: `on_turn_pre` only, a capability that declares `user_credentials`, a DIRECT turn only. Best effort: any
+        // refusal (D0 denied, not keyed, pending, disabled, no broker origin, mint failure) is dropped and the hook runs without
+        // credentials -- availability of a hook never depends on a user's keys. Nothing from the refusal text, the token or its
+        // claims is logged.
+        let user_creds = if kind == HookKind::OnTurnPre
+            && !row.user_credentials.is_empty()
+            && ctx.origin.direct
+        {
+            match super::capability_user_credentials(deps, keyring, ctx, &row, declared).await {
+                Ok(c) => c,
+                Err(_refusal) => {
+                    tracing::debug!(capability = %row.name, "on_turn_pre user credentials unavailable; calling without");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let epoch = deps.health.epoch(&row.name);
         let budget = row.hook_budget(kind.hook());
         let on_error = row_policy(kind, &row);
@@ -1144,6 +1409,7 @@ async fn run_phase(
             received,
             budget,
             on_error,
+            user_creds,
         });
     }
 
@@ -1153,29 +1419,33 @@ async fn run_phase(
     // timed separately, the phase ends after at most the largest budget among
     // the called capabilities, and a fail-open hook that times out loses only
     // its own contribution, not those of capabilities that answered in time.
-    let call_ctx = CallContext {
-        turn_id: Some(ctx.turn_id.0.clone()),
-        tool_use_id: match &source {
-            Payload::ToolResult { tool_use_id, .. } => Some((*tool_use_id).to_string()),
-            _ => None,
-        },
-        ..Default::default()
+    let tool_use_id: Option<String> = match &source {
+        Payload::ToolResult { tool_use_id, .. } => Some((*tool_use_id).to_string()),
+        _ => None,
     };
-    // `call_tool_with_meta` (no user credentials) so the result's `_meta` is readable. It cannot start a task:
-    // nothing here calls the task-meta parser.
+    // `call_tool_with_meta` so the result's `_meta` is readable. It cannot start a task: nothing here calls the task-meta parser.
+    // The context is per row: `user_services` lists exactly what that row's token includes.
     let results = futures::future::join_all(to_call.iter().map(|p| {
-        tokio::time::timeout(
-            p.budget,
-            deps.capabilities.call_tool_with_meta(
-                &p.row.endpoint,
-                &p.token,
-                p.declared,
-                p.payload.clone(),
-                p.delegation.as_deref(),
-                None,
-                &call_ctx,
-            ),
-        )
+        let call_ctx = row_call_context(
+            &ctx.turn_id.0,
+            tool_use_id.as_deref(),
+            p.user_creds.as_ref(),
+        );
+        async move {
+            tokio::time::timeout(
+                p.budget,
+                deps.capabilities.call_tool_with_meta(
+                    &p.row.endpoint,
+                    &p.token,
+                    p.declared,
+                    p.payload.clone(),
+                    p.delegation.as_deref(),
+                    p.user_creds.as_ref().map(|u| &u.token),
+                    &call_ctx,
+                ),
+            )
+            .await
+        }
     }))
     .await;
 
@@ -1345,6 +1615,48 @@ mod tests {
     }
 
     #[test]
+    fn turn_reply_row_payload_sends_text_only_with_include_text_and_matches_the_schema() {
+        let args = turn_reply_args(TurnKind::Inbound, "the reply");
+        assert_eq!(
+            args,
+            serde_json::json!({"turn_kind": "inbound", "reply": "the reply"})
+        );
+        let with = turn_reply_row_payload(&args, Some("hi"), true);
+        assert_eq!(with["text"], "hi");
+        assert_eq!(with["reply"], "the reply");
+        assert_eq!(
+            turn_reply_row_payload(&args, Some("hi"), false),
+            args,
+            "no opt-in, no text"
+        );
+        assert_eq!(
+            turn_reply_row_payload(&args, None, true),
+            args,
+            "a task-result turn has no text to send"
+        );
+        let empty = turn_reply_row_payload(&args, Some(""), true);
+        assert_eq!(
+            empty["text"], "",
+            "an attachment-only message sends an empty text"
+        );
+        // drift pin: every shape the loop can build validates against the schema
+        for kind in [TurnKind::Inbound, TurnKind::Scheduled, TurnKind::TaskResult] {
+            for reply in ["", "r", "line1\nline2"] {
+                for (text, include) in [
+                    (None, false),
+                    (Some("t"), true),
+                    (Some(""), true),
+                    (None, true),
+                ] {
+                    let p = turn_reply_row_payload(&turn_reply_args(kind, reply), text, include);
+                    kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnTurnReplyArgs, &p)
+                        .unwrap_or_else(|e| panic!("{p}: {e}"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn turn_post_args_carry_the_kind_and_outcome() {
         assert_eq!(
             turn_post_args(TurnKind::Scheduled, "failed"),
@@ -1355,23 +1667,62 @@ mod tests {
     #[test]
     fn post_text_and_reply_reach_only_the_row_that_opted_in() {
         let args = turn_post_args(TurnKind::Inbound, "completed");
-        let with = turn_post_row_payload(&args, Some("hi"), Some("yo"), true);
+        let with = turn_post_row_payload(&args, Some("hi"), Some("yo"), None, true, false);
         assert_eq!(
             (&with["text"], &with["reply"]),
             (&"hi".into(), &"yo".into())
         );
-        let without = turn_post_row_payload(&args, Some("hi"), Some("yo"), false);
+        let without = turn_post_row_payload(&args, Some("hi"), Some("yo"), None, false, false);
         assert_eq!(without, args);
         assert_eq!(
             args.as_object().unwrap().len(),
             2,
             "the shared args are untouched"
         );
-        let empty_reply = turn_post_row_payload(&args, None, Some(""), true);
+        let empty_reply = turn_post_row_payload(&args, None, Some(""), None, true, false);
         assert_eq!(empty_reply["reply"], "");
         assert!(empty_reply.get("text").is_none());
-        let none = turn_post_row_payload(&args, None, None, true);
+        let none = turn_post_row_payload(&args, None, None, None, true, false);
         assert_eq!(none, args);
+    }
+
+    #[test]
+    fn metadata_reaches_only_opted_in_rows_independently_of_text_and_matches_the_schema() {
+        let args = turn_post_args(TurnKind::Inbound, "completed");
+        let meta = serde_json::json!({
+            "tools": [{"name": "echo__echo", "source": "capability", "outcome": "ok", "duration_ms": 3}],
+            "usage": {"input_tokens": 5, "model_calls": 1}
+        });
+        let only_meta =
+            turn_post_row_payload(&args, Some("t"), Some("r"), Some(&meta), false, true);
+        assert_eq!(only_meta["tools"], meta["tools"]);
+        assert_eq!(only_meta["usage"], meta["usage"]);
+        assert!(
+            only_meta.get("text").is_none() && only_meta.get("reply").is_none(),
+            "metadata does not disclose text"
+        );
+        let only_text =
+            turn_post_row_payload(&args, Some("t"), Some("r"), Some(&meta), true, false);
+        assert!(only_text.get("tools").is_none() && only_text.get("usage").is_none());
+        assert_eq!(only_text["text"], "t");
+        assert_eq!(
+            turn_post_row_payload(&args, None, None, Some(&meta), false, false),
+            args,
+            "no opt-in: the two base keys"
+        );
+        assert_eq!(
+            turn_post_row_payload(&args, None, None, None, false, true),
+            args,
+            "nothing collected: nothing added"
+        );
+        for p in [
+            only_meta,
+            only_text,
+            turn_post_row_payload(&args, Some("t"), Some("r"), Some(&meta), true, true),
+        ] {
+            kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnTurnPostArgs, &p)
+                .unwrap_or_else(|e| panic!("{p}: {e}"));
+        }
     }
 
     #[test]
@@ -1384,8 +1735,14 @@ mod tests {
                     (None, Some("")),
                     (Some(""), Some("r")),
                 ] {
-                    let p =
-                        turn_post_row_payload(&turn_post_args(kind, outcome), text, reply, true);
+                    let p = turn_post_row_payload(
+                        &turn_post_args(kind, outcome),
+                        text,
+                        reply,
+                        None,
+                        true,
+                        false,
+                    );
                     kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnTurnPostArgs, &p)
                         .unwrap_or_else(|e| panic!("{p}: {e}"));
                 }
@@ -2310,5 +2667,389 @@ mod tests {
             ),
             serde_json::json!({"content": [{"type": "text", "text": "tool result withheld by ga"}], "isError": true})
         );
+    }
+
+    fn reply_rec(
+        cap: &str,
+        outcome: HookOutcome,
+        content: serde_json::Value,
+        meta: Option<serde_json::Value>,
+        on_error: OnError,
+    ) -> HookRecord {
+        HookRecord {
+            capability: cap.into(),
+            hook: "kubeclaw.on_turn_reply",
+            received_audio: false,
+            received: vec![],
+            content,
+            meta,
+            outcome,
+            on_error,
+        }
+    }
+    fn pass_rec(cap: &str) -> HookRecord {
+        reply_rec(
+            cap,
+            HookOutcome::Ok,
+            serde_json::json!([]),
+            None,
+            OnError::Closed,
+        )
+    }
+    fn deny_rec(cap: &str, msg: Option<&str>) -> HookRecord {
+        let mut meta = serde_json::json!({"kubeclaw/verdict": "deny"});
+        if let Some(m) = msg {
+            meta["kubeclaw/user_message"] = serde_json::json!(m);
+        }
+        reply_rec(
+            cap,
+            HookOutcome::Ok,
+            serde_json::json!([]),
+            Some(meta),
+            OnError::Closed,
+        )
+    }
+    fn replace_rec(cap: &str, text: &str) -> HookRecord {
+        reply_rec(
+            cap,
+            HookOutcome::Ok,
+            serde_json::json!([{"type": "text", "text": text}]),
+            Some(serde_json::json!({"kubeclaw/verdict": "replace"})),
+            OnError::Closed,
+        )
+    }
+    fn fail_rec(cap: &str, on_error: OnError) -> HookRecord {
+        reply_rec(
+            cap,
+            HookOutcome::Timeout,
+            serde_json::json!([]),
+            None,
+            on_error,
+        )
+    }
+
+    #[test]
+    fn the_delivered_texts_are_exact() {
+        assert_eq!(REPLY_REPLACE_MAX_BYTES, 65536);
+        assert_eq!(REPLY_DECLINED, "reply declined");
+        assert_eq!(reply_denied_text("alpha", Some("nope")), "alpha: nope");
+        assert_eq!(reply_denied_text("alpha", None), "alpha: reply declined");
+        assert_eq!(
+            reply_withheld_unavailable("alpha"),
+            "reply withheld: guard alpha unavailable"
+        );
+        assert_eq!(reply_withheld_by("alpha"), "reply withheld by alpha");
+    }
+
+    #[test]
+    fn judge_for_the_reply_hook() {
+        use Judgement::*;
+        let j = |r: &HookRecord| judge(HookKind::OnTurnReply, r, REPLY_REPLACE_MAX_BYTES);
+        assert_eq!(j(&pass_rec("a")), Pass);
+        assert_eq!(
+            j(&deny_rec("a", Some("not here"))),
+            Deny {
+                user_message: Some("not here".into())
+            }
+        );
+        assert_eq!(j(&deny_rec("a", None)), Deny { user_message: None });
+        assert_eq!(
+            j(&replace_rec("a", "safe")),
+            Replace {
+                text: "safe".into()
+            }
+        );
+        // two text blocks are joined with "\n"
+        let two = reply_rec(
+            "a",
+            HookOutcome::Ok,
+            serde_json::json!([{"type": "text", "text": "x"}, {"type": "image"}, {"type": "text", "text": "y"}]),
+            Some(serde_json::json!({"kubeclaw/verdict": "replace"})),
+            OnError::Closed,
+        );
+        assert_eq!(
+            j(&two),
+            Replace {
+                text: "x\ny".into()
+            }
+        );
+        // empty / whitespace-free-but-empty replace, unknown verdict, non-string verdict: Failures
+        let empty = reply_rec(
+            "a",
+            HookOutcome::Ok,
+            serde_json::json!([]),
+            Some(serde_json::json!({"kubeclaw/verdict": "replace"})),
+            OnError::Closed,
+        );
+        assert!(matches!(j(&empty), Failure(_)));
+        let blank = reply_rec(
+            "a",
+            HookOutcome::Ok,
+            serde_json::json!([{"type": "text", "text": ""}]),
+            Some(serde_json::json!({"kubeclaw/verdict": "replace"})),
+            OnError::Closed,
+        );
+        assert!(matches!(j(&blank), Failure(_)));
+        for bad in [
+            serde_json::json!("rewrite"),
+            serde_json::json!(1),
+            serde_json::json!(null),
+        ] {
+            let r = reply_rec(
+                "a",
+                HookOutcome::Ok,
+                serde_json::json!([]),
+                Some(serde_json::json!({"kubeclaw/verdict": bad})),
+                OnError::Closed,
+            );
+            assert!(matches!(j(&r), Failure(_)), "{bad}");
+        }
+        // isError with no verdict is a Failure; with a deny verdict the deny wins
+        let iserr = reply_rec(
+            "a",
+            HookOutcome::IsError,
+            serde_json::json!([]),
+            None,
+            OnError::Closed,
+        );
+        assert!(matches!(j(&iserr), Failure(_)));
+        let deny_err = reply_rec(
+            "a",
+            HookOutcome::IsError,
+            serde_json::json!([]),
+            Some(serde_json::json!({"kubeclaw/verdict": "deny"})),
+            OnError::Closed,
+        );
+        assert_eq!(j(&deny_err), Deny { user_message: None });
+        for o in [
+            HookOutcome::Timeout,
+            HookOutcome::TransportError,
+            HookOutcome::NotCalled,
+        ] {
+            assert!(
+                matches!(
+                    j(&reply_rec(
+                        "a",
+                        o,
+                        serde_json::json!([]),
+                        None,
+                        OnError::Closed
+                    )),
+                    Failure(_)
+                ),
+                "{o:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_replacement_is_accepted_at_exactly_the_ceiling_and_refused_one_byte_over() {
+        let at = "a".repeat(REPLY_REPLACE_MAX_BYTES);
+        let over = "a".repeat(REPLY_REPLACE_MAX_BYTES + 1);
+        assert!(matches!(
+            judge(
+                HookKind::OnTurnReply,
+                &replace_rec("a", &at),
+                REPLY_REPLACE_MAX_BYTES
+            ),
+            Judgement::Replace { .. }
+        ));
+        assert!(matches!(
+            judge(
+                HookKind::OnTurnReply,
+                &replace_rec("a", &over),
+                REPLY_REPLACE_MAX_BYTES
+            ),
+            Judgement::Failure(_)
+        ));
+        // the ceiling is in BYTES: a multi-byte replacement over it is refused though its char count is under
+        let wide = "\u{20ac}".repeat(REPLY_REPLACE_MAX_BYTES / 3 + 1); // 3 bytes each
+        assert!(
+            wide.chars().count() < REPLY_REPLACE_MAX_BYTES && wide.len() > REPLY_REPLACE_MAX_BYTES
+        );
+        assert!(matches!(
+            judge(
+                HookKind::OnTurnReply,
+                &replace_rec("a", &wide),
+                REPLY_REPLACE_MAX_BYTES
+            ),
+            Judgement::Failure(_)
+        ));
+    }
+
+    #[test]
+    fn a_hostile_user_message_is_sanitised_or_falls_back() {
+        let j = |m: &str| {
+            judge(
+                HookKind::OnTurnReply,
+                &deny_rec("a", Some(m)),
+                REPLY_REPLACE_MAX_BYTES,
+            )
+        };
+        // control characters, bidi overrides and ANSI escapes never survive
+        match j("bad\u{1b}[31m red \u{202e}evil\u{0}\u{7}") {
+            Judgement::Deny {
+                user_message: Some(m),
+            } => {
+                for c in m.chars() {
+                    assert!(!c.is_control(), "{m:?}");
+                    assert!(
+                        !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'),
+                        "{m:?}"
+                    );
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+        // nothing usable left: the generic text is used by the caller
+        assert_eq!(
+            j("\u{200b}\u{0}  \n\t"),
+            Judgement::Deny { user_message: None }
+        );
+        // capped at 300 characters
+        match j(&"x".repeat(1000)) {
+            Judgement::Deny {
+                user_message: Some(m),
+            } => assert_eq!(m.chars().count(), USER_MESSAGE_MAX_CHARS),
+            other => panic!("{other:?}"),
+        }
+        // the delivered text is `<cap>: <message>`; a message that sanitises away reads `reply declined`
+        let (v, _) = combine_reply(&[deny_rec("a", Some("\u{0}\u{7}"))]);
+        assert_eq!(v, ReplyVerdict::Withheld("a: reply declined".into()));
+    }
+
+    #[test]
+    fn combine_reply_precedence_and_audits() {
+        let c = |recs: &[HookRecord]| combine_reply(recs);
+        fn audit(a: &[GuardAudit]) -> Vec<(&str, &'static str)> {
+            a.iter()
+                .map(|x| (x.capability.as_str(), x.reason.as_str()))
+                .collect()
+        }
+        // nothing, or only passes
+        assert_eq!(c(&[]), (ReplyVerdict::Pass, vec![]));
+        assert_eq!(
+            c(&[pass_rec("a"), pass_rec("b")]),
+            (ReplyVerdict::Pass, vec![])
+        );
+        // one replace: delivered, audited allow
+        let (v, a) = c(&[pass_rec("a"), replace_rec("b", "[redacted]")]);
+        assert_eq!(v, ReplyVerdict::Replaced("[redacted]".into()));
+        assert_eq!(audit(&a), vec![("b", "reply_replaced")]);
+        // deny beats a replace and a closed failure; the replace writes no row
+        let (v, a) = c(&[
+            fail_rec("a", OnError::Closed),
+            deny_rec("b", Some("no")),
+            replace_rec("c", "x"),
+        ]);
+        assert_eq!(v, ReplyVerdict::Withheld("b: no".into()));
+        assert_eq!(
+            audit(&a),
+            vec![("a", "reply_guard_failed"), ("b", "reply_denied")]
+        );
+        // a closed failure beats a replace
+        let (v, a) = c(&[replace_rec("a", "x"), fail_rec("b", OnError::Closed)]);
+        assert_eq!(
+            v,
+            ReplyVerdict::Withheld("reply withheld: guard b unavailable".into())
+        );
+        assert_eq!(audit(&a), vec![("b", "reply_guard_failed")]);
+        // an open failure contributes nothing: a pass, or the replace beside it
+        assert_eq!(
+            c(&[fail_rec("a", OnError::Open)]),
+            (ReplyVerdict::Pass, vec![])
+        );
+        let (v, a) = c(&[fail_rec("a", OnError::Open), replace_rec("b", "x")]);
+        assert_eq!(
+            (v, audit(&a)),
+            (
+                ReplyVerdict::Replaced("x".into()),
+                vec![("b", "reply_replaced")]
+            )
+        );
+        // two replaces are ambiguous and name the FIRST in capability-name order (records arrive in name order)
+        let (v, a) = c(&[replace_rec("alpha", "x"), replace_rec("beta", "y")]);
+        assert_eq!(v, ReplyVerdict::Withheld("reply withheld by alpha".into()));
+        assert_eq!(
+            audit(&a),
+            vec![("alpha", "reply_ambiguous"), ("beta", "reply_ambiguous")]
+        );
+        // every deny is audited, the first one is delivered
+        let (v, a) = c(&[deny_rec("a", None), deny_rec("b", Some("m"))]);
+        assert_eq!(v, ReplyVerdict::Withheld("a: reply declined".into()));
+        assert_eq!(
+            audit(&a),
+            vec![("a", "reply_denied"), ("b", "reply_denied")]
+        );
+    }
+
+    #[test]
+    fn the_reply_audit_reasons_are_the_documented_strings() {
+        assert_eq!(GuardReason::ReplyDenied.as_str(), "reply_denied");
+        assert_eq!(GuardReason::ReplyGuardFailed.as_str(), "reply_guard_failed");
+        assert_eq!(GuardReason::ReplyReplaced.as_str(), "reply_replaced");
+        assert_eq!(GuardReason::ReplyAmbiguous.as_str(), "reply_ambiguous");
+    }
+
+    #[test]
+    fn planned_and_the_credential_bundle_debug_print_names_only() {
+        let creds = super::super::CapabilityUserCredentials::for_tests(
+            "SECRET-USER-TOKEN",
+            std::collections::BTreeMap::from([(
+                "github".to_string(),
+                "http://broker/s/1".to_string(),
+            )]),
+        );
+        let row = kubeclaw_store::capability::CapabilityRow {
+            approval_tools: Vec::new(),
+            name: "gh".into(),
+            endpoint: "http://gh/mcp".into(),
+            hooks: vec![],
+            user_credentials: vec!["github".into()],
+            uses: Default::default(),
+            identity_claims: None,
+            hook_config: Default::default(),
+        };
+        let planned = Planned {
+            row,
+            token: "SECRET-IDENTITY-TOKEN".into(),
+            delegation: Some("SECRET-DELEGATION".into()),
+            epoch: 0,
+            declared: "kubeclaw.on_turn_pre",
+            payload: serde_json::json!({"text": "SECRET-USER-TEXT"}),
+            received_audio: false,
+            received: vec![],
+            budget: std::time::Duration::from_secs(1),
+            on_error: OnError::Open,
+            user_creds: Some(creds),
+        };
+        for shown in [
+            format!("{planned:?}"),
+            format!("{:?}", planned.user_creds.as_ref().unwrap()),
+        ] {
+            assert!(!shown.contains("SECRET"), "{shown}");
+            assert!(shown.contains("gh") || shown.contains("github"), "{shown}");
+        }
+    }
+
+    /// P8: the per-row call context built from a credential bundle carries only the non-secret broker URLs, never the token.
+    #[test]
+    fn the_per_row_call_context_debug_never_shows_the_token() {
+        let creds = super::super::CapabilityUserCredentials::for_tests(
+            "SECRET-USER-TOKEN",
+            std::collections::BTreeMap::from([(
+                "github".to_string(),
+                "http://broker/s/1".to_string(),
+            )]),
+        );
+        let call_ctx = row_call_context("turn-1", None, Some(&creds));
+        assert_eq!(call_ctx.user_services.len(), 1);
+        for shown in [format!("{call_ctx:?}"), format!("{call_ctx:#?}")] {
+            assert!(!shown.contains("SECRET"), "{shown}");
+            assert!(shown.contains("http://broker/s/1"), "{shown}");
+        }
+        assert!(row_call_context("turn-1", None, None)
+            .user_services
+            .is_empty());
     }
 }

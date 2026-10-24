@@ -176,6 +176,7 @@ fn reply(text: &str, usage: u32) -> Vec<StreamEvent> {
     vec![
         StreamEvent::Usage {
             input_tokens: usage,
+            output_tokens: None,
         },
         StreamEvent::TextDelta(text.to_string()),
         StreamEvent::End {
@@ -528,6 +529,7 @@ async fn compaction_mid_tool_loop_keeps_a_valid_shape() {
         vec![
             StreamEvent::Usage {
                 input_tokens: 1_000,
+                output_tokens: None,
             },
             StreamEvent::ToolCall {
                 id: "c1".to_string(),
@@ -541,6 +543,7 @@ async fn compaction_mid_tool_loop_keeps_a_valid_shape() {
         vec![
             StreamEvent::Usage {
                 input_tokens: 60_000,
+                output_tokens: None,
             },
             StreamEvent::ToolCall {
                 id: "c2".to_string(),
@@ -660,6 +663,7 @@ async fn a_multi_tool_group_survives_a_cut_intact() {
         vec![
             StreamEvent::Usage {
                 input_tokens: 1_000,
+                output_tokens: None,
             },
             StreamEvent::ToolCall {
                 id: "c1".to_string(),
@@ -785,6 +789,7 @@ async fn a_multi_tool_group_is_present_whole_when_never_compacted() {
         vec![
             StreamEvent::Usage {
                 input_tokens: 1_000,
+                output_tokens: None,
             },
             StreamEvent::ToolCall {
                 id: "c1".to_string(),
@@ -1596,6 +1601,7 @@ async fn compaction_over_an_elided_row_retains_its_id_and_a_control_with_no_elid
         vec![
             StreamEvent::Usage {
                 input_tokens: 1_000,
+                output_tokens: None,
             },
             StreamEvent::ToolCall {
                 id: "c1".to_string(),
@@ -1684,7 +1690,10 @@ async fn an_elided_row_still_in_the_kept_tail_is_not_yet_retained() {
         // Turn 1: a small-usage exchange that puts an oversized tool
         // result into history WITHOUT crossing the compaction threshold.
         vec![
-            StreamEvent::Usage { input_tokens: 100 },
+            StreamEvent::Usage {
+                input_tokens: 100,
+                output_tokens: None,
+            },
             StreamEvent::ToolCall {
                 id: "c1".to_string(),
                 name: "big_tool".to_string(),
@@ -1783,6 +1792,7 @@ async fn a_second_compaction_keeps_the_union_of_retained_ids() {
         vec![
             StreamEvent::Usage {
                 input_tokens: 1_000,
+                output_tokens: None,
             },
             StreamEvent::ToolCall {
                 id: "ca".to_string(),
@@ -1800,6 +1810,7 @@ async fn a_second_compaction_keeps_the_union_of_retained_ids() {
         vec![
             StreamEvent::Usage {
                 input_tokens: 1_000,
+                output_tokens: None,
             },
             StreamEvent::ToolCall {
                 id: "cb".to_string(),

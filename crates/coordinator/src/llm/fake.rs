@@ -24,6 +24,7 @@ pub struct FakeLlm {
     requests: Mutex<Vec<CompletionRequest>>,
     images: bool,
     documents: bool,
+    error_last: bool,
 }
 
 impl FakeLlm {
@@ -33,6 +34,15 @@ impl FakeLlm {
             requests: Mutex::new(Vec::new()),
             images: true,
             documents: false,
+            error_last: false,
+        }
+    }
+
+    /// Like `scripted`, but the LAST scripted turn yields its events and then an `Err` (a stream that breaks mid-turn).
+    pub fn scripted_ending_in_error(turns: Vec<Vec<StreamEvent>>) -> Self {
+        FakeLlm {
+            error_last: true,
+            ..Self::scripted(turns)
         }
     }
 
@@ -76,7 +86,12 @@ impl LlmProvider for FakeLlm {
         let events = turns
             .pop_front()
             .ok_or_else(|| anyhow::anyhow!("FakeLlm: no more scripted turns"))?;
-        Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok))))
+        let breaks = self.error_last && turns.is_empty();
+        let items = events
+            .into_iter()
+            .map(Ok)
+            .chain(breaks.then(|| Err(anyhow::anyhow!("fake stream error"))));
+        Ok(Box::pin(futures::stream::iter(items.collect::<Vec<_>>())))
     }
 }
 
@@ -200,5 +215,25 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![99]
         );
+    }
+
+    #[tokio::test]
+    async fn the_last_scripted_turn_can_end_in_a_stream_error() {
+        let fake = FakeLlm::scripted_ending_in_error(vec![
+            vec![StreamEvent::TextDelta("a".to_string())],
+            vec![StreamEvent::TextDelta("b".to_string())],
+        ]);
+        let s1 = fake.complete(empty_request()).await.expect("first turn");
+        let first: Vec<anyhow::Result<StreamEvent>> = s1.collect().await;
+        assert!(first.iter().all(|e| e.is_ok()), "only the last turn errors");
+        let s2 = fake.complete(empty_request()).await.expect("last turn");
+        let last: Vec<anyhow::Result<StreamEvent>> = s2.collect().await;
+        assert_eq!(last.len(), 2);
+        assert!(last[0].is_ok(), "its events come first");
+        assert!(last[1]
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("fake stream error"));
     }
 }
