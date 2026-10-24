@@ -233,10 +233,8 @@ fn a_covered_turn_streams_nothing_and_each_verdict_delivers_its_exact_text() -> 
         events[0]["text"] == "echo: the echo guard declined this reply",
         "{events:?}"
     );
-    ensure!(
-        events[0].get("error").is_none(),
-        "the delivered text is a normal completed turn: {events:?}"
-    );
+    // channel-http carries turn errors in `text` (there is no `error` field), so the exact-text check above is
+    // what proves this is a completed turn rather than a turn error.
     ensure!(
         rows_containing(&conv, "assistant", "reply-deny")? == 0,
         "the original reply is not in history"
