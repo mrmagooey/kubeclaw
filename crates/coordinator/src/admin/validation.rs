@@ -1466,8 +1466,7 @@ mod tests {
     }
 
     /// Same catalog shape as `catalog_with_a_tunnel_and_a_host_entry`, plus
-    /// one `Destination::Verify` entry -- for the generalised
-    /// `tunnel_or_verify_credential_ids`'s own tests below.
+    /// one `Destination::Public` entry.
     fn catalog_with_a_public_entry() -> Catalog {
         use kubeclaw_broker::{CatalogEntry, CredentialPosition};
 
@@ -1520,6 +1519,9 @@ mod tests {
         );
     }
 
+    /// Same catalog shape as `catalog_with_a_tunnel_and_a_host_entry`, plus
+    /// one `Destination::Verify` entry -- for the generalised
+    /// `tunnel_or_verify_credential_ids`'s own tests below.
     fn catalog_with_a_tunnel_a_verify_and_a_host_entry() -> Catalog {
         use kubeclaw_broker::{CatalogEntry, CredentialPosition};
 
