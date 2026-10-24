@@ -154,6 +154,11 @@
 # the catalog at start, so applying this patch needs a broker restart (and a broker binary that understands the position objects).
 #
 # G4b (docs/specs/2026-10-05-v2-gateway-chat.md): `chat` is the catalog entry POST /v1/chat/completions forwards to (KUBECLAW_GATEWAY_CHAT_UPSTREAM=chat in kustomization.yaml); fake-llm's /v1/chat/completions is the deterministic vehicle; it reuses broker-credentials/anthropic-fake-key like `embeddings`.
+#
+# Public egress (docs/specs/2026-10-24-v2-public-egress.md section 7.3): `public-probe` admits api.acme.test and the
+# *.pub.acme.test glob on port 8443; `public-open` is `any_public: true` (it logs the startup WARN and lets the deny-list tests
+# run without a glob in the way). Both open ONLY the secret-backends fixture's /32 through allow_private_cidrs; the existing
+# broker-egress clause (TCP 8443 to 192.168.58.13/32) is reused.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -183,6 +188,8 @@ data:
         { "id": "tunnel-postgres-host", "tunnel_host": "postgres.kubeclaw-e2e.svc.cluster.local", "tunnel_port": 5432 },
         { "id": "irc-ergo", "tunnel_host": "192.168.58.12", "tunnel_port": 6697 },
         { "id": "external-echo", "host": "upstream.example.test", "port": 18080, "scheme": "http", "position": "header", "base_url_envs": {} },
-        { "id": "rebind-probe", "host": "rebind.example.test", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": {} }
+        { "id": "rebind-probe", "host": "rebind.example.test", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": {} },
+        { "id": "public-probe", "public": { "hosts": ["api.acme.test", "*.pub.acme.test"], "ports": [8443], "allow_private_cidrs": ["192.168.58.13/32"] } },
+        { "id": "public-open", "public": { "any_public": true, "ports": [8443], "allow_private_cidrs": ["192.168.58.13/32"] } }
       ]
     }
