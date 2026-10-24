@@ -302,9 +302,10 @@ fn check_upstream_catalog(
                 e.upstream
             )
         })?;
+    // A `Public` entry is refused too: a model-provider URL is operator-fixed (4.8).
     anyhow::ensure!(
         matches!(entry.destination, kubeclaw_broker::Destination::Host { .. }),
-        "{}={:?} must name a Host catalog entry (not a Range, Tunnel or Verify entry)",
+        "{}={:?} must name a Host catalog entry (not a Range, Public, Tunnel or Verify entry)",
         env.upstream,
         e.upstream
     );
@@ -1094,6 +1095,36 @@ mod tests {
             bare_state().await.exchange.catalog.entries.is_empty(),
             "positive control: a gateway nobody wired a catalog into has an EMPTY view (fail closed)"
         );
+    }
+
+    #[test]
+    fn a_public_entry_is_refused_as_a_model_provider_upstream_with_the_new_message() {
+        let public = kubeclaw_broker::CatalogEntry {
+            destination: kubeclaw_broker::Destination::Public {
+                public: kubeclaw_broker::PublicPolicy {
+                    hosts: vec!["example.org".into()],
+                    any_public: false,
+                    ports: vec![443],
+                    allow_private_cidrs: vec![],
+                },
+            },
+            ..entry("web-public")
+        };
+        let catalog = kubeclaw_broker::Catalog {
+            entries: vec![entry("openai"), public],
+        };
+        let refused =
+            GatewayConfig::from_lookup(env(&[(UP, "web-public"), (MODELS, "m")])).unwrap();
+        let err = refused.check_catalog(&catalog).unwrap_err().to_string();
+        assert!(
+            err.contains(
+                "must name a Host catalog entry (not a Range, Public, Tunnel or Verify entry)"
+            ),
+            "{err}"
+        );
+        // Control: a Host entry of the same catalog is accepted.
+        let accepted = GatewayConfig::from_lookup(env(&[(UP, "openai"), (MODELS, "m")])).unwrap();
+        assert!(accepted.check_catalog(&catalog).is_ok());
     }
 
     #[test]

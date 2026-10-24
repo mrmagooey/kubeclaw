@@ -991,6 +991,68 @@ async fn putting_a_capability_with_a_verify_credential_id_is_400_control_an_ordi
     assert_eq!(host.status(), 201);
 }
 
+/// A catalog with one `Destination::Public` entry (`web-public`, no credential_ref) beside the tunnel entry, for the
+/// public-egress spec 4.8 rows: a tool or capability manifest naming a public entry is valid at registration (the mirror of
+/// the tunnel/verify refusals above), and an id the catalog does not know is still the 400 control.
+fn catalog_with_a_public_entry() -> Catalog {
+    let mut catalog = catalog_with_a_tunnel_entry();
+    catalog.entries.push(CatalogEntry {
+        websocket: false,
+        id: "web-public".to_string(),
+        destination: Destination::Public {
+            public: kubeclaw_broker::PublicPolicy {
+                hosts: vec!["example.org".to_string()],
+                any_public: false,
+                ports: vec![443],
+                allow_private_cidrs: vec![],
+            },
+        },
+        scheme: Default::default(),
+        position: CredentialPosition::Header,
+        base_url_envs: Default::default(),
+        credential_ref: None,
+    });
+    catalog
+}
+
+/// Mutation that must make this fail: add `Destination::Public` to the match in
+/// `validation::tunnel_or_verify_credential_ids`.
+#[tokio::test]
+async fn a_tool_and_a_capability_naming_a_public_entry_register_while_a_tunnel_and_an_unknown_id_do_not(
+) {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:tools").await;
+    grant(&pool, &admin, "admin", "admin:capabilities").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with_a_public_entry()).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let put_tool = |creds: &'static [&'static str]| {
+        client
+            .put(format!("http://{addr}/admin/registry/tools/web_fetch"))
+            .bearer_auth(&token)
+            .json(&tool_json("web_fetch", creds))
+            .send()
+    };
+    let put_capability = |creds: &'static [&'static str]| {
+        client
+            .put(format!("http://{addr}/admin/registry/capabilities/fetcher"))
+            .bearer_auth(&token)
+            .json(&capability_json("fetcher", creds))
+            .send()
+    };
+    assert_eq!(put_tool(&["web-public"]).await.unwrap().status(), 201);
+    assert_eq!(put_capability(&["web-public"]).await.unwrap().status(), 201);
+    // Controls: a tunnel entry and an id the catalog does not know are still refused.
+    assert_eq!(put_tool(&["tunnel-echo"]).await.unwrap().status(), 400);
+    assert_eq!(
+        put_capability(&["tunnel-echo"]).await.unwrap().status(),
+        400
+    );
+    assert_eq!(put_tool(&["no-such-entry"]).await.unwrap().status(), 400);
+}
+
 /// R7: deleting a still-referenced channel manifest is 409, and the row
 /// survives (proven by a subsequent successful GET). Mutation that must
 /// make this fail: in `delete_channel_route`, change

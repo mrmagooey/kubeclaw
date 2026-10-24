@@ -351,6 +351,41 @@ mod tests {
         }
     }
 
+    fn public_entry(id: &str) -> CatalogEntry {
+        CatalogEntry {
+            websocket: false,
+            id: id.to_string(),
+            destination: Destination::Public {
+                public: kubeclaw_broker::PublicPolicy {
+                    hosts: vec!["example.org".into()],
+                    any_public: false,
+                    ports: vec![443],
+                    allow_private_cidrs: vec![],
+                },
+            },
+            scheme: Default::default(),
+            position: CredentialPosition::Header,
+            base_url_envs: Default::default(),
+            credential_ref: None,
+        }
+    }
+
+    #[test]
+    fn classify_a_public_entry_is_usable_and_the_other_kinds_keep_their_class() {
+        let mut c = catalog();
+        c.entries.push(public_entry("p"));
+        assert_eq!(
+            classify(&c, "p"),
+            CatalogClass::Usable,
+            "the exchange may mint a broker token naming a public entry"
+        );
+        assert_eq!(classify(&c, "h"), CatalogClass::Usable);
+        assert_eq!(classify(&c, "r"), CatalogClass::Usable);
+        assert_eq!(classify(&c, "t"), CatalogClass::Unusable);
+        assert_eq!(classify(&c, "v"), CatalogClass::Unusable);
+        assert_eq!(classify(&c, "missing"), CatalogClass::Absent);
+    }
+
     fn ids(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
     }
