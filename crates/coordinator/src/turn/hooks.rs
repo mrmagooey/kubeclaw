@@ -961,6 +961,98 @@ pub(super) fn turn_post_row_payload(
     payload
 }
 
+/// The base `on_turn_reply` arguments (pinned to `hook-on-turn-reply-args.schema.json`, minus the opt-in `text`). `reply` is the
+/// whole turn's model text, exactly what `OutboundEnd.text` would carry; it is always sent (declaring the hook is the opt-in).
+pub fn turn_reply_args(kind: TurnKind, reply: &str) -> serde_json::Value {
+    serde_json::json!({ "turn_kind": kind.as_str(), "reply": reply })
+}
+
+/// One row's `on_turn_reply` arguments: `args`, plus `text` only when the row opted in and there is text to send.
+pub(super) fn turn_reply_row_payload(
+    args: &serde_json::Value,
+    text: Option<&str>,
+    include_text: bool,
+) -> serde_json::Value {
+    let mut payload = args.clone();
+    if let (true, Some(t)) = (include_text, text) {
+        payload["text"] = serde_json::Value::String(t.to_string());
+    }
+    payload
+}
+
+/// The reply guards in scope for ONE turn, snapshotted before the first model delta (spec 4.1): the authorized
+/// `CapabilityRow`s that declare `on_turn_reply`, in name order. The reply phase calls exactly these rows and never reloads
+/// manifests or re-authorizes, so a hook registered, removed, re-configured or revoked mid-turn changes nothing for this turn.
+/// Declared spelling, budget, `on_error` and `include_text` are all read off the snapshotted row.
+#[derive(Clone)]
+pub struct ReplyPlan {
+    rows: Vec<kubeclaw_store::capability::CapabilityRow>,
+}
+
+impl ReplyPlan {
+    /// The planned capabilities, in name order.
+    pub fn capabilities(&self) -> Vec<&str> {
+        self.rows.iter().map(|r| r.name.as_str()).collect()
+    }
+}
+
+/// `Some` iff a keyring exists and at least one capability declares `on_turn_reply` and the principal holds
+/// `invoke capability:<name>` (the existing hook scope rule). `authz` memoises each decision, so it is audited once per turn. `Err`
+/// only for a manifest-load or policy failure, which fails the turn like the other guard phases.
+pub async fn reply_hooks_in_scope(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    authz: &GuardAuthz,
+) -> anyhow::Result<Option<ReplyPlan>> {
+    if deps.keyring.is_none() {
+        return Ok(None);
+    }
+    let mut rows = load_all_capability_manifests(&deps.pool).await?;
+    rows.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut planned = Vec::new();
+    for row in rows {
+        if kubeclaw_store::hook_names::declared_spelling(&row.hooks, HookKind::OnTurnReply.hook())
+            .is_none()
+        {
+            continue;
+        }
+        let allowed = match authz.get(&row.name) {
+            Some(a) => a,
+            None => {
+                let a = authorize_capability(deps.policy.as_ref(), ctx, &row.name).await?;
+                authz.set(&row.name, a);
+                a
+            }
+        };
+        if allowed {
+            planned.push(row);
+        }
+    }
+    Ok((!planned.is_empty()).then_some(ReplyPlan { rows: planned }))
+}
+
+/// `on_turn_reply`: calls exactly the planned rows with `args` (`turn_kind`, `reply`) plus a per-row `text` for rows that opted in
+/// with `include_text`, combines the verdicts and writes the guard audit rows. `Err` only for infrastructure failures. A row's own
+/// malfunction is a record judged by `combine_reply`, never an `Err`.
+pub async fn run_turn_reply_hooks(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    plan: &ReplyPlan,
+    args: serde_json::Value,
+    text: Option<String>,
+) -> anyhow::Result<ReplyVerdict> {
+    let records = run_phase(
+        deps,
+        ctx,
+        HookKind::OnTurnReply,
+        Payload::TurnReply { args, text, plan },
+    )
+    .await?;
+    let (verdict, audits) = combine_reply(&records);
+    write_guard_audits(deps, ctx, &audits).await;
+    Ok(verdict)
+}
+
 /// The `arguments` object of one `on_attachment` call (pinned to `hook-on-attachment-args.schema.json`).
 pub(super) fn attachments_payload(selected: &[&AttachmentDescriptor]) -> serde_json::Value {
     let blocks: Vec<&serde_json::Value> = selected.iter().map(|a| &a.block).collect();
@@ -980,6 +1072,12 @@ enum Payload<'a> {
         args: serde_json::Value,
         text: Option<String>,
         reply: Option<String>,
+    },
+    /// Built per row (never shared): `text` reaches only rows that opted in. The rows come from the plan, not from the manifests.
+    TurnReply {
+        args: serde_json::Value,
+        text: Option<String>,
+        plan: &'a ReplyPlan,
     },
     /// Built per row (never shared): `content` reaches only rows that opted in with `include_content`. `tool_use_id` is the
     /// hook call's request `_meta["kubeclaw/tool_use_id"]`, shared by every row.
@@ -1050,7 +1148,11 @@ async fn run_phase(
         return Ok(Vec::new());
     };
 
-    let mut rows = load_all_capability_manifests(&deps.pool).await?;
+    // A reply phase calls the plan's snapshot; every other phase reads the manifests now.
+    let mut rows = match &source {
+        Payload::TurnReply { plan, .. } => plan.rows.clone(),
+        _ => load_all_capability_manifests(&deps.pool).await?,
+    };
     rows.sort_by(|a, b| a.name.cmp(&b.name));
 
     // Authorize and mint FIRST, serially: both are local (a policy query and
@@ -1072,6 +1174,11 @@ async fn run_phase(
             Payload::Fixed(p) => (p.clone(), false, Vec::new()),
             Payload::TurnPre { args, text } => (
                 turn_pre_row_payload(args, text.as_deref(), row.hook_include_text(kind.hook())),
+                false,
+                Vec::new(),
+            ),
+            Payload::TurnReply { args, text, .. } => (
+                turn_reply_row_payload(args, text.as_deref(), row.hook_include_text(kind.hook())),
                 false,
                 Vec::new(),
             ),
@@ -1112,6 +1219,8 @@ async fn run_phase(
             }
         };
         let allowed = match &source {
+            // Authorized once, when the plan was taken (spec 4.1): a revocation mid-turn does not reach a planned row.
+            Payload::TurnReply { .. } => true,
             // sequential within a turn, so a miss is decided (and audited) once and then reused
             Payload::ToolResult { authz, .. } => match authz.get(&row.name) {
                 Some(a) => a,
@@ -1427,6 +1536,48 @@ mod tests {
             let p = turn_pre_row_payload(&turn_pre_args(kind, first), text, true);
             kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnTurnPreArgs, &p)
                 .unwrap_or_else(|e| panic!("{e}"));
+        }
+    }
+
+    #[test]
+    fn turn_reply_row_payload_sends_text_only_with_include_text_and_matches_the_schema() {
+        let args = turn_reply_args(TurnKind::Inbound, "the reply");
+        assert_eq!(
+            args,
+            serde_json::json!({"turn_kind": "inbound", "reply": "the reply"})
+        );
+        let with = turn_reply_row_payload(&args, Some("hi"), true);
+        assert_eq!(with["text"], "hi");
+        assert_eq!(with["reply"], "the reply");
+        assert_eq!(
+            turn_reply_row_payload(&args, Some("hi"), false),
+            args,
+            "no opt-in, no text"
+        );
+        assert_eq!(
+            turn_reply_row_payload(&args, None, true),
+            args,
+            "a task-result turn has no text to send"
+        );
+        let empty = turn_reply_row_payload(&args, Some(""), true);
+        assert_eq!(
+            empty["text"], "",
+            "an attachment-only message sends an empty text"
+        );
+        // drift pin: every shape the loop can build validates against the schema
+        for kind in [TurnKind::Inbound, TurnKind::Scheduled, TurnKind::TaskResult] {
+            for reply in ["", "r", "line1\nline2"] {
+                for (text, include) in [
+                    (None, false),
+                    (Some("t"), true),
+                    (Some(""), true),
+                    (None, true),
+                ] {
+                    let p = turn_reply_row_payload(&turn_reply_args(kind, reply), text, include);
+                    kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnTurnReplyArgs, &p)
+                        .unwrap_or_else(|e| panic!("{p}: {e}"));
+                }
+            }
         }
     }
 
