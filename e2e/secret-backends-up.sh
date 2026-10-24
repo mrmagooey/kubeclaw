@@ -34,11 +34,12 @@ LEAF_SANS="DNS:api.acme.test,DNS:other.acme.test,DNS:pub.acme.test,DNS:x.pub.acm
 # Issues the fixture leaf (new key) from the EXISTING CA in ${TLS_DIR}. ca.pem is untouched, so the dynamic-ca Secret and the
 # broker's KUBECLAW_DYNAMIC_CA_BUNDLE stay valid and no broker restart is needed.
 issue_leaf() {
-  openssl genrsa -out "${TLS_DIR}/server-key.pem" 2048 >/dev/null 2>&1
-  openssl req -new -key "${TLS_DIR}/server-key.pem" -subj "/CN=api.acme.test" -out "${TLS_DIR}/server.csr" >/dev/null 2>&1
+  # openssl's stderr is left visible on purpose: a failure here must say why.
+  openssl genrsa -out "${TLS_DIR}/server-key.pem" 2048 >/dev/null
+  openssl req -new -key "${TLS_DIR}/server-key.pem" -subj "/CN=api.acme.test" -out "${TLS_DIR}/server.csr"
   openssl x509 -req -in "${TLS_DIR}/server.csr" -CA "${TLS_DIR}/ca.pem" -CAkey "${TLS_DIR}/ca-key.pem" -CAcreateserial \
     -out "${TLS_DIR}/server.pem" -days 3650 -sha256 \
-    -extfile <(printf "subjectAltName=%s" "${LEAF_SANS}") >/dev/null 2>&1
+    -extfile <(printf "subjectAltName=%s" "${LEAF_SANS}") >/dev/null
   rm -f "${TLS_DIR}/server.csr"
   # Throwaway fixture key, read by the (non-root) httpbin process through a read-only bind mount.
   chmod 644 "${TLS_DIR}/server.pem" "${TLS_DIR}/server-key.pem"
@@ -46,9 +47,13 @@ issue_leaf() {
 
 # True when the existing leaf already names the public-egress fixture hosts.
 leaf_covers_public_names() {
-  local sans
+  local sans san
   sans="$(openssl x509 -in "${TLS_DIR}/server.pem" -noout -ext subjectAltName 2>/dev/null)" || return 1
-  [[ "${sans}" == *"DNS:pub.acme.test"* && "${sans}" == *"DNS:x.pub.acme.test"* ]]
+  sans=",$(printf '%s\n' "${sans}" | tail -n +2 | tr -d ' \n'),"  # drop the header line: ",DNS:a,DNS:b,"
+  # Every name in LEAF_SANS (api, other, pub, x.pub), each as an exact "DNS:<name>" entry.
+  for san in ${LEAF_SANS//,/ }; do
+    [[ "${sans}" == *",${san},"* ]] || return 1
+  done
 }
 
 gen_certs() {
@@ -68,6 +73,10 @@ pre() {
     gen_certs
   fi
   if ! leaf_covers_public_names; then
+    [ -s "${TLS_DIR}/ca-key.pem" ] || {
+      echo "FATAL: ${TLS_DIR}/ca-key.pem is missing, so the server leaf cannot be reissued; delete ${TLS_DIR} to regenerate the whole fixture CA (then re-apply dynamic-ca and restart the broker)" >&2
+      exit 1
+    }
     echo "== reissuing ONLY the server leaf (new SANs, existing CA kept: dynamic-ca and the broker stay valid) =="
     issue_leaf
   fi
