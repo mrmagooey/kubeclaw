@@ -117,7 +117,7 @@ A unit test pins `true` for `Public`; without it a public entry would be an unau
 `legible_catalog_entry_error`: add `PUBLIC_ONLY_KEYS = ["public"]` and `"public"` to `CATALOG_ENTRY_ALLOWED_KEYS`; the
 mixed-shape message covers `public` + `host`/`cidr`; add a special case: an entry with `public` and `credential_ref` yields
 `entry '<id>': a public entry carries no credential_ref (nothing is stamped toward a public host)`. The key-drift test and the
-"exactly four oneOf branches" assertion become six/five as required (the assertion's message lists Public).
+"exactly four oneOf branches" assertion become five as required (the assertion's message lists Public).
 
 New predicates: `Catalog::has_public_entries()`, and `Catalog::needs_internal_ranges() = has_range_entries() || has_public_entries()`
 as the single shared predicate.
@@ -398,13 +398,14 @@ Every test calls `ensure_control_plane()`; every probe Job and any mutated Deplo
 - `public_internal_and_cluster_names_are_refused` (on `public-open`: `cluster.acme.test` -> 10.96.0.60 refused, `private.acme.test` -> 192.168.58.14 refused, an IP literal refused; broker logs contain `kind=public ... decision=denied`).
 - `public_redirect_is_not_followed` (the fixture's go-httpbin `/redirect-to?url=<cluster URL>` (the fixture is `HTTPBIN_IMAGE=mccutchen/go-httpbin:v2.15.0`; `range_egress.rs:601` already uses `/redirect-to`) returns the 302 to the probe; the probe sees 302 and the `Location`; the echo-upstream hit counter is 0.).
 - `public_missing_or_wrong_token_is_refused` (no token 401; a token minted for `range-probe` 403).
+- `public_certificate_name_mismatch_is_refused` (on `public-probe`: `bad.pub.acme.test` is admitted by the `*.pub.acme.test` glob and resolves to the fixture, but is not in the leaf SANs, so the request returns 502 `upstream request failed` with a `kind=public ... decision=error` audit line; the control is `x.pub.acme.test` on the same entry succeeding).
 - `public_audit_line_in_broker_logs_has_no_path_or_query` (grep the broker pod log).
 - `public_any_public_warns_at_startup` (broker log contains `WARN public entry 'public-open'`).
 - The startup refusal is NOT an e2e test: the e2e catalog already holds a `Range` entry, so the existing `broker_refuses_to_start_without_declared_internal_ranges` cannot distinguish it. The process-level test in 7.2 covers it; add a note in that e2e test's doc comment.
 
 New `e2e/tests/docs_public_egress.rs`, in the shape of `docs_hook_extensions.rs` (`read_norm`, `assert_mentions`), no cluster. Needles:
 
-- `docs/INSTALL.md`: `"public"` entry JSON with `hosts` and `any_public`; `ports` defaults to `[443]`; `KUBECLAW_INTERNAL_RANGES` required for a public entry; the NetworkPolicy clause for 443 to `0.0.0.0/0` except the internal ranges; `broker-egress-public.yaml`; the exfiltration warning (`any data it holds`); `prefer hosts`; `KUBECLAW_DYNAMIC_CA_BUNDLE`; `broker-egress-public`; the `except` ranges (`100.64.0.0/10`, `169.254.0.0/16`); and that `deploy/reference/broker-egress-public.yaml` is NOT mentioned.
+- `docs/INSTALL.md`: `"public"` entry JSON with `hosts` and `any_public`; `ports` defaults to `[443]`; `KUBECLAW_INTERNAL_RANGES` required for a public entry; the NetworkPolicy clause for 443 to `0.0.0.0/0` except the internal ranges; the exfiltration warning (`any data it holds`); `prefer hosts`; `KUBECLAW_DYNAMIC_CA_BUNDLE`; `broker-egress-public`; the `except` ranges (`100.64.0.0/10`, `169.254.0.0/16`); and that `deploy/reference/broker-egress-public.yaml` is NOT mentioned.
 - `docs/capability-author-guide.md`: `plain Host, Range or public entry`; the `/<id>/<dns-name>[:port]/<rest>` form.
 - `docs/tool-author-guide.md`: the same addressing form and the https-only, no-redirect, IPv4-only facts, and that Cookie, X-Forwarded-* and other headers pass through unchanged.
 - `CHANGELOG.md`: a `public` entry under `[0.1.0]` `### Added`, and absent from `[Unreleased]`.
