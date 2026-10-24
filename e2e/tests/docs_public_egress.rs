@@ -80,3 +80,126 @@ fn the_fixture_leaf_names_and_the_fake_dns_zone_agree() {
     // The existing egress clause (TCP 8443 to 192.168.58.13/32) is reused, no duplicate is added.
     assert_eq!(read_raw("e2e/manifests/broker-egress-patch.yaml").matches("192.168.58.13/32").count(), 1);
 }
+
+/// The text of `doc` from the first `start` up to (not including) the first `end` after it. Whitespace-normalised input.
+fn section<'a>(doc: &'a str, start: &str, end: &str) -> &'a str {
+    let from = doc.find(start).unwrap_or_else(|| panic!("no {start:?}"));
+    let rest = &doc[from..];
+    let to = rest[start.len()..].find(end).map(|i| i + start.len()).unwrap_or(rest.len());
+    &rest[..to]
+}
+
+#[test]
+fn install_documents_the_public_entry_the_networkpolicy_and_the_warning() {
+    let doc = read_norm("docs/INSTALL.md");
+    assert_mentions(
+        "INSTALL.md",
+        &doc,
+        &[
+            "### A `public` entry (open https egress)",
+            r#""public": {"hosts": ["*.example.org""#,
+            r#""any_public": true"#,
+            "`ports` defaults to `[443]`",
+            "A `public` entry requires `KUBECLAW_INTERNAL_RANGES`",
+            "catalog contains a Range or public entry but KUBECLAW_INTERNAL_RANGES is unset or empty",
+            "`allow_private_cidrs` (default none) opens a sub-block of private or shared space for THIS entry only",
+            "the entry does not inherit the dynamic boundary policy's `allow_private_cidrs`",
+            "plus the extra roots in `KUBECLAW_DYNAMIC_CA_BUNDLE`",
+            "pass through unchanged, including `Cookie` and `X-Forwarded-*`",
+            "accepted public entry '<id>'",
+            "WARN public entry '<id>' has any_public=true",
+            "kind=public",
+            "an exfiltration channel",
+            "can send any data it holds",
+            "prefer hosts over `any_public`",
+            "The grant `credential:<id>` is the only gate on who may use the entry",
+            "name: broker-egress-public",
+            "cidr: 0.0.0.0/0",
+            // The exact deny-list ranges, contiguous and in order: a bare "0.0.0.0/8" would also match "10.0.0.0/8".
+            "except: - 0.0.0.0/8 - 10.0.0.0/8 - 100.64.0.0/10 - 127.0.0.0/8 - 169.254.0.0/16 - 172.16.0.0/12 - 192.0.0.0/24 - 192.168.0.0/16 - 198.18.0.0/15 - 224.0.0.0/4 - 240.0.0.0/4 - <pod-cidr>",
+            "port: 443",
+            "a fourth place to keep in step",
+            "`broker-egress-public` applied",
+        ],
+    );
+    assert!(
+        !doc.contains("deploy/reference/broker-egress-public.yaml"),
+        "no reference file is shipped for the public NetworkPolicy; the snippet lives in INSTALL.md"
+    );
+    assert!(!doc.contains("are still `Host` or `Range` entries"), "INSTALL.md still lists only Host and Range as usable credentials");
+    assert!(doc.contains("are still `Host`, `Range` or `public` entries"));
+}
+
+#[test]
+fn the_guides_document_the_addressing_the_facts_and_the_pass_through_headers() {
+    let capability = read_norm("docs/capability-author-guide.md");
+    assert_mentions(
+        "capability-author-guide.md",
+        &capability,
+        &[
+            "plain `Host`, `Range` or `public` entry",
+            "**A `public` entry: an https host the model chooses.**",
+            "`<broker>/<id>/<dns-name>[:port]/<rest>`",
+            "always dials https",
+            "never follows a redirect",
+            "IPv4 addresses only",
+            "`403 destination not allowed`",
+            "`502 upstream request failed`",
+            "`Cookie` and `X-Forwarded-*` included",
+            "can be steered by prompt injection",
+        ],
+    );
+    assert!(
+        !capability.contains("must exist and be a plain `Host` or `Range` entry"),
+        "capability-author-guide.md still lists only Host and Range"
+    );
+    let tool = read_norm("docs/tool-author-guide.md");
+    assert_mentions(
+        "tool-author-guide.md",
+        &tool,
+        &[
+            "## 10. Fetching a public https URL (`public` entries)",
+            "`/<id>/<dns-name>[:port]/<rest>`",
+            "https only",
+            "IPv4 addresses only",
+            "never follows a redirect",
+            "a `Cookie`, `X-Forwarded-*` or `Referer` header you set reaches the third party unchanged",
+            "| 401 | `missing capability token` / `invalid token` |",
+            "| 403 | `credential not authorized` |",
+            "| 403 | `destination not allowed` |",
+            "| 502 | `upstream request failed` |",
+        ],
+    );
+}
+
+#[test]
+fn the_changelog_records_the_public_entry_under_0_1_0_and_not_under_unreleased() {
+    let doc = read_norm("CHANGELOG.md");
+    let unreleased = section(&doc, "## [Unreleased]", "## [0.1.0]");
+    let released = section(&doc, "## [0.1.0]", " ## [");
+    let added = "Public egress: a catalog entry `{\"id\": \"...\", \"public\": {\"hosts\": [...] | \"any_public\": true";
+    assert!(released.contains(added), "[0.1.0] has no public egress entry");
+    assert!(!unreleased.contains("Public egress"), "[Unreleased] must stay empty until the tag exists");
+    assert_mentions(
+        "CHANGELOG.md [0.1.0]",
+        released,
+        &[
+            "`/<id>/<dns-name>[:port]/<rest>`",
+            "fifth arm",
+            "refuses to start with a public entry and no `KUBECLAW_INTERNAL_RANGES`",
+            "`auth_required` is true",
+            "`kind=public",
+            "ship the broker and coordinator together",
+        ],
+    );
+}
+
+#[test]
+fn the_m2d_spec_records_that_hostname_destinations_are_now_public_entries() {
+    let doc = read_norm("docs/specs/2026-09-24-v2-m2d-egress.md");
+    assert_mentions(
+        "2026-09-24-v2-m2d-egress.md",
+        &doc,
+        &["Superseded in part: hostname destinations on public hosts are `public` entries (`2026-10-24-v2-public-egress.md`); `Range` still refuses hostnames (E7)."],
+    );
+}

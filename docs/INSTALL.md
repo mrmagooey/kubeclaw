@@ -562,6 +562,62 @@ verification step (`kubeclaw_store::identity::resolve_or_provision_oidc`):
   `kubeclaw-admin user disable 'oidc:<issuer>:<sub>'`: every grant is denied and the user's next turn is refused, while role
   bindings are kept for `user enable`.
 
+### A `public` entry (open https egress)
+
+A `public` catalog entry lets a tool Job, a capability or a brokered channel that holds the grant `credential:<id>` fetch an https URL on a host the model chooses, through the broker, bounded by a host list you write. It has no `credential_ref`: the broker stamps nothing toward a public host, and the entry needs no secret.
+
+```json
+{"id": "web-public", "public": {"hosts": ["*.example.org", "docs.example.net"], "ports": [443], "allow_private_cidrs": []}}
+```
+
+- Exactly one of `hosts` (a non-empty list of exact lower-case DNS names and `*.suffix` globs) or `"any_public": true` is required; neither, or both, refuses the catalog. A bare `*` in `hosts` is refused: write `"any_public": true` instead. `ports` defaults to `[443]`; a request without `:port` means 443, and 443 must then be listed. `base_url_envs` is optional; the entry carries only `id`, `public` and `base_url_envs` (any other destination field, such as `scheme`, `position` or `credential_ref`, is refused).
+- A request is `/<id>/<dns-name>[:port]/<rest>`. The broker always dials https and validates the certificate against the name. IP literals, upper-case names and backslashes are refused (`403 destination not allowed`), a redirect (3xx) is returned to the caller unfollowed, and IPv6-only hosts are not reachable.
+- A `public` entry requires `KUBECLAW_INTERNAL_RANGES`: the broker refuses to start with a public entry and no declared range (`catalog contains a Range or public entry but KUBECLAW_INTERNAL_RANGES is unset or empty`). It resolves every name itself, refuses any address in the cluster or internal ranges, loopback, link-local (the cloud metadata address), the API server and private or shared space, and dials only the address it validated.
+- `allow_private_cidrs` (default none) opens a sub-block of private or shared space for THIS entry only, for example `["192.168.58.13/32"]` for an in-network fixture. It never opens loopback, link-local, `KUBECLAW_INTERNAL_RANGES`, the API server or IPv6, and the entry does not inherit the dynamic boundary policy's `allow_private_cidrs`.
+- The broker's client trusts the usual web roots plus the extra roots in `KUBECLAW_DYNAMIC_CA_BUNDLE`, the same bundle dynamic services use. Leave it unset in production unless a private CA is needed: a CA placed there becomes valid for every host the entry admits.
+- Tool-supplied headers pass through unchanged, including `Cookie` and `X-Forwarded-*`. The broker strips only `Host`, the broker token, `Authorization`, `Proxy-Authorization`, hop-by-hop and `Sec-WebSocket-*` headers, and adds none.
+- Startup prints `kubeclaw-broker: accepted public entry '<id>' hosts=... any_public=... ports=... allow_private_cidrs=...` (compare it with your NetworkPolicy) and, for `any_public`, a `WARN public entry '<id>' has any_public=true` line. Each request logs one line `audit principal=... entry=<id> kind=public host=... port=... decision=allowed|denied|error status=...`; the path and query are never logged.
+- **Warning: an exfiltration channel.** A tool that uses a `public` entry can send any data it holds (the model's arguments, files it read, earlier tool results) to any host the entry allows, and under prompt injection the model chooses the host. Operators should prefer hosts over `any_public`, and keep the list to hosts they trust (a wildcard over a domain where anyone can claim a subdomain admits the attacker's subdomain too). The grant `credential:<id>` is the only gate on who may use the entry; grant it deliberately. A content policy, if you want one, is a guard hook, not the broker's job.
+
+The broker's NetworkPolicy must allow the traffic too (a fourth place to keep in step, beside the catalog, `broker-egress` and `KUBECLAW_INTERNAL_RANGES`). Apply a second, additive policy. NetworkPolicies add up, so this widens `broker-egress` without editing it, and deleting it restores the default:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: broker-egress-public
+  namespace: kubeclaw
+spec:
+  podSelector:
+    matchLabels:
+      app: broker
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 0.0.0.0/8
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 169.254.0.0/16
+              - 172.16.0.0/12
+              - 192.0.0.0/24
+              - 192.168.0.0/16
+              - 198.18.0.0/15
+              - 224.0.0.0/4
+              - 240.0.0.0/4
+              - <pod-cidr>      # the values of KUBECLAW_INTERNAL_RANGES
+              - <service-cidr>
+      ports:
+        - protocol: TCP
+          port: 443
+```
+
+The first eleven `except` ranges are the broker's built-in deny-list; replace `<pod-cidr>` and `<service-cidr>` with your `KUBECLAW_INTERNAL_RANGES` values and keep the two in step. The broker's per-request check still refuses an internal address if this policy is looser. A port other than 443 needs its own `ports` entry.
+
 ## 9. Catalog Host entries and internal addresses (I10)
 
 The broker checks every `Host` catalog entry's resolved address against the
@@ -583,6 +639,8 @@ a ClusterIP directly, or a name that happens to resolve into
 `KUBECLAW_INTERNAL_RANGES`, is refused by design — this is what stops a
 compromised or misconfigured broker-dns forward from being used to rebind
 a catalogued external name onto Postgres or the apiserver.
+
+**A `public` entry uses the dynamic deny-list, not the `Host` entry's.** It refuses private and shared space as well as the internal ranges, loopback, link-local and the API server, and the entry does not inherit the dynamic boundary policy's `allow_private_cidrs`: it may declare its own (see [A `public` entry](#a-public-entry-open-https-egress)).
 
 ## 10. Seed the admin account (mandatory, no default — spec §8)
 
@@ -1203,6 +1261,8 @@ Expected results:
 | `internet` | denied | an HTTPS request to `example.com` pinned to `1.1.1.1` (egress, not name resolution) |
 | `kube-dns` | denied | the cluster DNS address (control: `control-kube-dns`) |
 | `coordinator-9003`, `broker-8444` | denied | the gateway and the broker's internal write port (no control: only the broker, or the coordinator, are admitted there) |
+
+The probe above tests a workload pod. The public clause is the broker's own egress: with `broker-egress-public` applied, request a host you listed through the broker with a token for the entry and look for `kind=public ... decision=allowed` in `kubectl logs deploy/broker`. Without the policy the same request logs `decision=error` (the network layer refuses the connection), and a name that resolves into your `except` list must still log `decision=denied`.
 
 **Why the control pod matters.** A "denied" result is only evidence if the same target is reachable to a pod that no policy
 restricts. Without that, a target that is merely down, or a mistyped host name, looks exactly like a successful denial and the probe
@@ -2465,7 +2525,7 @@ The cadence constants are not configurable; an environment variable can be added
 
 A workload capability that calls a third-party API through the broker needs no copied secret: its exchange returns a
 short-lived broker token naming exactly the catalog entries that (a) its manifest declares (`credentials`, at most 16),
-(b) you granted to `svc:<capability>` as `credential:<id>`, and (c) are still `Host` or `Range` entries of the coordinator's
+(b) you granted to `svc:<capability>` as `credential:<id>`, and (c) are still `Host`, `Range` or `public` entries of the coordinator's
 catalog. Declaring a credential in a manifest confers nothing; your grant is the decision. Author view:
 [capability-author-guide.md section 5h](capability-author-guide.md#5h-deploying-your-capability-with-its-own-chart),
 "Third-party credentials". Spec: [2026-10-08-v2-capability-credentials.md](specs/2026-10-08-v2-capability-credentials.md).
