@@ -7,6 +7,7 @@ pub mod approval;
 pub mod context;
 pub mod control;
 pub(crate) mod delegation;
+mod held;
 pub mod hooks;
 pub mod live;
 pub mod presence;
@@ -183,6 +184,57 @@ pub struct OutboundRich {
 pub struct TurnOutput {
     pub text: String,
     pub rich: OutboundRich,
+}
+
+/// What the final (tool-free) model response of a covered turn hands to the reply phase.
+struct CoveredFinal {
+    /// The original final-iteration content blocks (text first), persisted verbatim on a Pass.
+    full_content: serde_json::Value,
+    measured: Option<i32>,
+    /// The whole turn's model text (all iterations): the hook's `reply`.
+    final_text: String,
+    rich: rich::TurnRichState,
+    /// The row's `text` for an opted-in `on_turn_reply` (the `on_turn_pre` text rule).
+    text: Option<String>,
+}
+
+/// Spec 4.3 steps 2-4: runs the reply guards, persists per the verdict in one transaction and builds the `TurnOutput`. `Pass`
+/// restores every held row and keeps the rich output (`finish_turn`); `Replaced` / `Withheld` leave the earlier rows text-free,
+/// store the delivered text as the final row and drop staged attachments and links (the hook judged text only).
+async fn finish_covered_turn(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    trail: &TurnTrail,
+    plan: &hooks::ReplyPlan,
+    held_rows: &held::HeldRows,
+    fin: CoveredFinal,
+) -> anyhow::Result<TurnOutput> {
+    let args = hooks::turn_reply_args(ctx.kind, &fin.final_text);
+    let verdict = hooks::run_turn_reply_hooks(deps, ctx, plan, args, fin.text).await?;
+    let (restores, content, delivered) = match verdict {
+        hooks::ReplyVerdict::Pass => (held_rows.rows().to_vec(), fin.full_content, None),
+        hooks::ReplyVerdict::Replaced(t) | hooks::ReplyVerdict::Withheld(t) => (
+            Vec::new(),
+            serde_json::json!([{"type": "text", "text": t}]),
+            Some(t),
+        ),
+    };
+    let assistant_id = kubeclaw_store::conversation::finish_assistant_rows(
+        &deps.pool,
+        ctx.conversation,
+        &restores,
+        &content,
+        fin.measured,
+    )
+    .await?;
+    trail.record(assistant_id);
+    match delivered {
+        None => finish_turn(deps, ctx, assistant_id, fin.final_text, fin.rich).await,
+        Some(text) => Ok(TurnOutput {
+            text,
+            rich: OutboundRich::default(),
+        }),
+    }
 }
 
 /// Spec §6.1: stores the turn's user-audience blobs under the channel instance
@@ -1422,7 +1474,8 @@ fn splice_prompt(
 /// as much as `context::choose_cut` can safely cut, so a prompt that is
 /// still over threshold right after a fresh compaction is a genuine
 /// anomaly (pathological hook context or tool catalog, spec §7), not
-/// something a second attempt would fix.
+/// something a second attempt would fix. In a covered turn the summariser is given
+/// `held::summary_source` (unvetted text stripped) and the held rows' full content is put back in `ctxw` after the reload.
 #[allow(clippy::too_many_arguments)]
 async fn build_prompt(
     deps: &TurnDeps,
@@ -1437,6 +1490,7 @@ async fn build_prompt(
     resolved_images: &HashMap<String, String>,
     native_documents: &HashSet<String>,
     model_images: &HashMap<String, Vec<rich::ModelImage>>,
+    held_rows: &held::HeldRows,
 ) -> anyhow::Result<Vec<Message>> {
     for pass in 0..2 {
         let source_messages = match current_message_id {
@@ -1470,8 +1524,10 @@ async fn build_prompt(
         if pass == 1 {
             anyhow::bail!(context::IRREDUCIBLE_ERROR);
         }
-        compact(deps, ctx, ctxw, window, e).await?;
+        // A covered turn's unvetted text is stripped from what the summariser sees, and put back in memory after the reload.
+        compact(deps, ctx, &held::summary_source(ctxw, held_rows), window, e).await?;
         *ctxw = load_context(&deps.pool, ctx.conversation).await?;
+        held::restore_held(&mut ctxw.messages, held_rows);
     }
     unreachable!("the loop above always returns or bails on its second pass")
 }
@@ -1911,6 +1967,7 @@ async fn run_turn_body(
         TurnKind::TaskResult => None,
         _ => user_message.clone(),
     };
+    let reply_text = pre_text.clone(); // the same text an opted-in on_turn_reply row gets (spec 3.3)
     injected_context.extend(hooks::injected_content(
         &hooks::run_turn_pre_hooks(
             deps,
@@ -1946,6 +2003,11 @@ async fn run_turn_body(
     // `splice_prompt`'s doc comment for why injected hook context is
     // spliced at this point rather than the end of a growing tail.
     let hook_mark = ctxw.messages.last().map(|m| m.id).unwrap_or(0);
+    // Spec 4.1: the reply guards in scope, snapshotted once before the first delta. `Some` = a covered turn: no chunk is sent and
+    // no unvetted model text is persisted until the verdict. An Err (manifest load) fails the turn like the other guard phases.
+    let reply_plan = hooks::reply_hooks_in_scope(deps, ctx, &guard_authz).await?;
+    let covered = reply_plan.is_some();
+    let mut held_rows = held::HeldRows::default();
 
     let mut tool_defs: Vec<ToolDef> = visible
         .iter()
@@ -1995,6 +2057,7 @@ async fn run_turn_body(
             &resolved,
             &native_documents,
             turn_rich.model_images(),
+            &held_rows,
         )
         .await?;
         let req = CompletionRequest {
@@ -2017,7 +2080,10 @@ async fn run_turn_body(
             match event? {
                 StreamEvent::TextDelta(delta) => {
                     turn_text.push_str(&delta);
-                    deps.outbound.send_chunk(&ctx.turn_id.0, &delta).await?;
+                    // A covered turn streams nothing: the verdict comes first (spec 4.2).
+                    if !covered {
+                        deps.outbound.send_chunk(&ctx.turn_id.0, &delta).await?;
+                    }
                 }
                 StreamEvent::ToolCall {
                     id,
@@ -2055,15 +2121,47 @@ async fn run_turn_body(
                 serde_json::json!({"type": "tool_use", "id": id, "name": name, "input": args}),
             );
         }
-        let assistant_content = serde_json::json!(assistant_blocks);
+        let full_content = serde_json::json!(assistant_blocks);
+        if tool_calls.is_empty() {
+            if let Some(plan) = &reply_plan {
+                // The final response of a covered turn: the reply phase decides what is persisted and delivered (spec 4.3). This
+                // runs inside the body, so a cancel or the deadline drops it with no model text sent or stored.
+                return finish_covered_turn(
+                    deps,
+                    ctx,
+                    trail,
+                    plan,
+                    &held_rows,
+                    CoveredFinal {
+                        full_content,
+                        measured,
+                        final_text,
+                        rich: turn_rich,
+                        text: reply_text.clone(),
+                    },
+                )
+                .await;
+            }
+        }
+        // A covered iteration that produced text persists its tool_use blocks only; the full row is held until the verdict
+        // (spec 4.4). The in-memory tail keeps the FULL content, so the model's own context in the turn is unaffected.
+        let held_text = covered && !turn_text.is_empty();
+        let stored_content = if held_text {
+            held::tool_use_only(&full_content)
+        } else {
+            full_content.clone()
+        };
         let assistant_id = append_message(
             &deps.pool,
             ctx.conversation,
             "assistant",
-            &assistant_content,
+            &stored_content,
             measured,
         )
         .await?;
+        if held_text {
+            held_rows.push(assistant_id, full_content.clone());
+        }
         // Pushed onto the in-memory tail with the row's real id and the
         // measured usage that row was just persisted with -- `estimate`'s
         // next call needs both: the id to know this row is a valid anchor
@@ -2073,7 +2171,7 @@ async fn run_turn_body(
         ctxw.messages.push(StoredMessage {
             id: assistant_id,
             role: StoreRole::Assistant,
-            content: assistant_content,
+            content: full_content,
             prompt_tokens: measured,
         });
 
