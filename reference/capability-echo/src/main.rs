@@ -6,6 +6,7 @@
 //!   - `kubeclaw/on_turn_pre` — a reserved hook, proving the hook path AND
 //!     that it is hidden from the model (the coordinator strips every
 //!     `kubeclaw/`-prefixed name out of what it shows the LLM, per spec S6).
+//!   - `kubeclaw/on_turn_reply` — the reply hook: `reply-deny`, `reply-redact`, `reply-fail`, `reply-sleep` in `arguments.reply`.
 //!   - `kubeclaw/on_turn_post` — records its arguments per conversation; the next `on_turn_pre` reports them.
 //!   - `kubeclaw/on_principal_{disabled,enabled,erased}` — the principal-lifecycle
 //!     hooks (forgejo #99). They need a `purpose = "lifecycle"` token, and such a
@@ -130,10 +131,21 @@ const REDACTED_TEXT: &str = "[redacted by echo]";
 /// Longer than any hook budget the e2e configures (1 s), shorter than a turn.
 const GUARD_SLEEP_SECS: u64 = 3;
 
+/// Reply-hook magic strings (docs/specs/2026-10-23-v2-hook-extensions.md section 9): triggers are matched against `arguments.reply`.
+const REPLY_DENY: &str = "reply-deny";
+const REPLY_REDACT: &str = "reply-redact";
+const REPLY_FAIL: &str = "reply-fail";
+const REPLY_SLEEP: &str = "reply-sleep";
+const REPLY_DENY_MESSAGE: &str = "the echo guard declined this reply";
+/// The private params key under which the HTTP layer tells `on_turn_pre` whether the credential header arrived (the header is
+/// never read into the tool layer; the TOKEN is never exposed, only its presence).
+const CREDENTIALS_HEADER_KEY: &str = "_echo_user_credentials_header";
+
 /// The text a guard trigger is matched against: `on_turn_pre` -> `arguments.text`; `on_tool_result` -> every `content[].text`.
 fn guard_haystack(tool: &str, arguments: &Value) -> String {
     match tool {
         "kubeclaw/on_turn_pre" => arguments["text"].as_str().unwrap_or("").to_string(),
+        "kubeclaw/on_turn_reply" => arguments["reply"].as_str().unwrap_or("").to_string(),
         "kubeclaw/on_tool_result" => arguments["content"]
             .as_array()
             .map(Vec::as_slice)
@@ -147,9 +159,34 @@ fn guard_haystack(tool: &str, arguments: &Value) -> String {
 }
 
 fn guard_sleep(tool: &str, arguments: &Value) -> Option<Duration> {
+    let needle = if tool == "kubeclaw/on_turn_reply" { REPLY_SLEEP } else { GUARD_SLEEP };
     guard_haystack(tool, arguments)
-        .contains(GUARD_SLEEP)
+        .contains(needle)
         .then(|| Duration::from_secs(GUARD_SLEEP_SECS))
+}
+
+fn on_turn_reply_result(arguments: &Value) -> Value {
+    let h = guard_haystack("kubeclaw/on_turn_reply", arguments);
+    if h.contains(REPLY_DENY) {
+        json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "deny", "kubeclaw/user_message": REPLY_DENY_MESSAGE}})
+    } else if h.contains(REPLY_REDACT) {
+        json!({"content": [{"type": "text", "text": REDACTED_TEXT}], "isError": false, "_meta": {"kubeclaw/verdict": "replace"}})
+    } else if h.contains(REPLY_FAIL) {
+        error_result("on_turn_reply: reply-fail requested".into())
+    } else {
+        json!({"content": [], "isError": false})
+    }
+}
+
+/// What `on_turn_pre` reports about per-user credentials: `Some` only when the call carried the credential header or
+/// `_meta["kubeclaw/user_services"]`. The header's VALUE is never read.
+fn credentials_report(params: &Value) -> Option<Value> {
+    let header = params.get(CREDENTIALS_HEADER_KEY).and_then(Value::as_bool).unwrap_or(false);
+    let services = params["_meta"].get("kubeclaw/user_services").filter(|v| v.is_object()).cloned();
+    if !header && services.is_none() {
+        return None;
+    }
+    Some(json!({"header": if header { "present" } else { "absent" }, "user_services": services.unwrap_or(json!({}))}))
 }
 
 fn on_tool_result_result(arguments: &Value) -> Value {
@@ -544,6 +581,11 @@ fn slash_tools_list() -> Value {
                 "inputSchema": {"type": "object"}
             },
             {
+                "name": "kubeclaw/on_turn_reply",
+                "description": "Reserved hook (hook extensions): sees the model's whole reply before the user does and may pass, deny or replace it through `_meta[\"kubeclaw/verdict\"]`. Triggers (matched against `reply`): reply-deny (deny with a message), reply-redact (replace with `[redacted by echo]`), reply-fail (isError, no verdict), reply-sleep (outlasts the budget). Never offered to the model as a callable tool.",
+                "inputSchema": {"type": "object"}
+            },
+            {
                 "name": "kubeclaw/on_principal_disabled",
                 "description": "Reserved hook (forgejo #99): a principal was disabled. Needs a lifecycle token. Never offered to the model.",
                 "inputSchema": {"type": "object"}
@@ -665,7 +707,7 @@ fn handle_tools_call_for(
         "rich" => rich_result(arguments.get("kind").and_then(Value::as_str).unwrap_or("")),
         "kubeclaw/on_turn_pre" => {
             let last_post = POST_LOG.lock().unwrap().get(conversation_ref);
-            Ok(on_turn_pre_result(&arguments, last_post.as_ref()))
+            Ok(on_turn_pre_result(&arguments, last_post.as_ref(), credentials_report(params).as_ref()))
         }
         "kubeclaw/on_turn_post" => {
             POST_LOG.lock().unwrap().record(conversation_ref, arguments);
@@ -673,6 +715,7 @@ fn handle_tools_call_for(
         }
         "kubeclaw/on_attachment" => Ok(on_attachment_result(&arguments)),
         "kubeclaw/on_tool_result" => Ok(on_tool_result_result(&arguments)),
+        "kubeclaw/on_turn_reply" => Ok(on_turn_reply_result(&arguments)),
         other => Err(format!("unknown tool: {other}")),
     }
 }
@@ -687,7 +730,7 @@ fn handle_tools_call(params: &Value, principal: &str, claims: &Value) -> Result<
 /// `kubeclaw/on_turn_pre`: the fixed context block, plus (only for a non-empty JSON-object `arguments`) a second block
 /// `on_turn_pre args: <compact json>` so a test sees exactly what the coordinator sent; then, if this conversation has a
 /// recorded `on_turn_post`, a block `last on_turn_post args: <compact json>`.
-fn on_turn_pre_result(arguments: &Value, last_post: Option<&Value>) -> Value {
+fn on_turn_pre_result(arguments: &Value, last_post: Option<&Value>, credentials: Option<&Value>) -> Value {
     let h = guard_haystack("kubeclaw/on_turn_pre", arguments);
     if h.contains(GUARD_DENY) {
         return json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "deny", "kubeclaw/user_message": GUARD_DENY_MESSAGE}});
@@ -706,6 +749,9 @@ fn on_turn_pre_result(arguments: &Value, last_post: Option<&Value>) -> Value {
     if let Some(post) = last_post {
         let text = format!("last on_turn_post args: {}", serde_json::to_string(post).unwrap_or_default());
         content.push(json!({"type": "text", "text": text}));
+    }
+    if let Some(c) = credentials {
+        content.push(json!({"type": "text", "text": format!("on_turn_pre credentials: {c}")}));
     }
     json!({"content": content, "isError": false})
 }
@@ -1013,7 +1059,7 @@ async fn mcp_handler(
             tokio::time::sleep(d).await;
         }
     }
-    if method == "tools/call" && matches!(tool, "kubeclaw/on_turn_pre" | "kubeclaw/on_tool_result") {
+    if method == "tools/call" && matches!(tool, "kubeclaw/on_turn_pre" | "kubeclaw/on_tool_result" | "kubeclaw/on_turn_reply") {
         if let Some(d) = guard_sleep(tool, &params.get("arguments").cloned().unwrap_or(json!({}))) {
             tokio::time::sleep(d).await;
         }
@@ -1033,7 +1079,14 @@ async fn mcp_handler(
             Ok(r) => Ok(r),
             Err(e) => return reply(StatusCode::OK, None, jsonrpc_error_code(id, -32602, &e)),
         },
-        "tools/call" => handle_tools_call_for(&params, &claims.principal, &claims_value, &claims.conversation_ref),
+        "tools/call" => {
+            let mut call_params = params.clone();
+            if tool == "kubeclaw/on_turn_pre" {
+                // Overwritten on every call so a request body can never spoof it.
+                call_params[CREDENTIALS_HEADER_KEY] = json!(headers.contains_key("x-kubeclaw-user-credentials"));
+            }
+            handle_tools_call_for(&call_params, &claims.principal, &claims_value, &claims.conversation_ref)
+        }
         other => Err(format!("unknown method: {other}")),
     };
     match result {
@@ -2521,5 +2574,62 @@ mod tests {
         assert_eq!(guard_sleep("kubeclaw/on_tool_result", &json!({"content": [{"type": "text", "text": "guard-sleep"}]})), Some(Duration::from_secs(3)));
         assert_eq!(guard_sleep("kubeclaw/on_tool_result", &json!({"content": [{"type": "text", "text": "nap"}]})), None);
         assert_eq!(guard_sleep("kubeclaw/on_attachment", &json!({"text": "guard-sleep"})), None);
+    }
+
+    #[test]
+    fn on_turn_reply_triggers_in_both_spellings() {
+        for name in ["kubeclaw/on_turn_reply", "kubeclaw.on_turn_reply"] {
+            let args = |r: &str| json!({"turn_kind": "inbound", "reply": r});
+            let deny = call(name, args("echo: x reply-deny y"));
+            assert_eq!(deny["_meta"]["kubeclaw/verdict"], "deny", "{name}");
+            assert_eq!(deny["_meta"]["kubeclaw/user_message"], "the echo guard declined this reply");
+            let redact = call(name, args("reply-redact"));
+            assert_eq!(redact["_meta"]["kubeclaw/verdict"], "replace");
+            assert_eq!(redact["content"][0]["text"], "[redacted by echo]");
+            let fail = call(name, args("reply-fail"));
+            assert_eq!((fail["isError"].as_bool(), fail.get("_meta").is_none()), (Some(true), true));
+            let pass = call(name, args("harmless"));
+            assert_eq!((pass["isError"].as_bool(), pass.get("_meta").is_none()), (Some(false), true));
+            // the user's own text is not the trigger haystack: only `reply` is
+            let only_text = call(name, json!({"turn_kind": "inbound", "reply": "fine", "text": "reply-deny"}));
+            assert!(only_text.get("_meta").is_none());
+        }
+    }
+
+    #[test]
+    fn reply_sleep_outlasts_a_budget_only_for_the_reply_hook() {
+        assert_eq!(guard_sleep("kubeclaw/on_turn_reply", &json!({"reply": "reply-sleep"})), Some(Duration::from_secs(3)));
+        assert_eq!(guard_sleep("kubeclaw/on_turn_reply", &json!({"reply": "guard-sleep"})), None);
+        assert_eq!(guard_sleep("kubeclaw/on_turn_pre", &json!({"text": "reply-sleep"})), None);
+    }
+
+    #[test]
+    fn the_tool_list_declares_the_reply_hook_in_both_spellings() {
+        let names: Vec<String> = tools_list_result()["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        for n in ["kubeclaw/on_turn_reply", "kubeclaw.on_turn_reply"] {
+            assert!(names.iter().any(|x| x == n), "{n}");
+        }
+    }
+
+    #[test]
+    fn on_turn_pre_reports_the_credential_header_and_user_services_only_when_present_and_never_the_token() {
+        let none = json!({"name": "kubeclaw/on_turn_pre", "arguments": {}, "_echo_user_credentials_header": false});
+        assert_eq!(credentials_report(&none), None);
+        let with = json!({"name": "kubeclaw/on_turn_pre", "arguments": {}, "_echo_user_credentials_header": true,
+                          "_meta": {"kubeclaw/user_services": {"github": "http://broker/s/1"}}});
+        assert_eq!(credentials_report(&with), Some(json!({"header": "present", "user_services": {"github": "http://broker/s/1"}})));
+        let r = on_turn_pre_result(&json!({"turn_kind": "inbound"}), None, credentials_report(&with).as_ref());
+        let blocks: Vec<String> = r["content"].as_array().unwrap().iter().filter_map(|b| b["text"].as_str().map(str::to_string)).collect();
+        assert!(blocks.iter().any(|b| b.starts_with("on_turn_pre credentials: {")), "{blocks:?}");
+        let plain = on_turn_pre_result(&json!({"turn_kind": "inbound"}), None, None);
+        assert!(!plain["content"].as_array().unwrap().iter().any(|b| b["text"].as_str().unwrap_or("").contains("credentials")));
+        // a meta-only call (no header) still reports what arrived, marking the header absent
+        let meta_only = json!({"_echo_user_credentials_header": false, "_meta": {"kubeclaw/user_services": {"g": "u"}}});
+        assert_eq!(credentials_report(&meta_only).unwrap()["header"], "absent");
     }
 }

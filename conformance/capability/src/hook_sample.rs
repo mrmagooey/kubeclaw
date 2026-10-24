@@ -52,6 +52,16 @@ pub fn is_tool_result_hook(name: &str) -> bool {
     matches!(name, "kubeclaw/on_tool_result" | "kubeclaw.on_tool_result")
 }
 
+/// The `arguments` of the C17 `tools/call` for an `on_turn_reply` hook (an opted-in capability's view: `text` present).
+pub fn sample_turn_reply_arguments() -> Value {
+    json!({"turn_kind": "inbound", "reply": "Refunds are available within 30 days.", "text": "What is the refund policy?"})
+}
+
+/// Either spelling of the turn-reply hook.
+pub fn is_turn_reply_hook(name: &str) -> bool {
+    matches!(name, "kubeclaw/on_turn_reply" | "kubeclaw.on_turn_reply")
+}
+
 /// Either spelling of the turn-post hook.
 pub fn is_turn_post_hook(name: &str) -> bool {
     matches!(name, "kubeclaw/on_turn_post" | "kubeclaw.on_turn_post")
@@ -85,16 +95,16 @@ pub fn check_hook_result(r: &Value) -> Result<String, String> {
 }
 
 /// `check_hook_result` plus the guard verdict rules: `_meta["kubeclaw/verdict"]`, when present, is the string "deny" or "replace";
-/// "replace" only on `on_tool_result` and only with a non-empty text block; a valid verdict wins over `isError`.
+/// "replace" only on `on_tool_result` and `on_turn_reply` and only with a non-empty text block; a valid verdict wins over `isError`.
 pub fn check_hook_result_for(hook: &str, r: &Value) -> Result<String, String> {
     match r["_meta"].get("kubeclaw/verdict") {
         None => check_hook_result(r),
         // on a hook whose core ignores verdicts (on_attachment, on_turn_post) the key is not interpreted: the plain check applies
-        Some(_) if !(is_turn_pre_hook(hook) || is_tool_result_hook(hook)) => check_hook_result(r),
+        Some(_) if !(is_turn_pre_hook(hook) || is_tool_result_hook(hook) || is_turn_reply_hook(hook)) => check_hook_result(r),
         Some(Value::String(v)) if v == "deny" => Ok("a deny verdict".to_string()),
         Some(Value::String(v)) if v == "replace" => {
-            if !is_tool_result_hook(hook) {
-                return Err("`replace` is valid only on kubeclaw.on_tool_result".into());
+            if !(is_tool_result_hook(hook) || is_turn_reply_hook(hook)) {
+                return Err("`replace` is valid only on kubeclaw.on_tool_result and kubeclaw.on_turn_reply".into());
             }
             let has_text = r["content"].as_array().is_some_and(|c| {
                 c.iter()
@@ -243,5 +253,31 @@ mod tests {
         ] {
             assert!(!ok(h, r.clone()), "{h} {r}");
         }
+    }
+
+    #[test]
+    fn the_turn_reply_sample_matches_its_args_schema_and_includes_text() {
+        let a = sample_turn_reply_arguments();
+        kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnTurnReplyArgs, &a).unwrap();
+        for k in ["turn_kind", "reply", "text"] {
+            assert!(a[k].is_string(), "{k}");
+        }
+        assert!(is_turn_reply_hook("kubeclaw/on_turn_reply") && is_turn_reply_hook("kubeclaw.on_turn_reply"));
+        for n in ["on_turn_reply", "kubeclaw/on_turn_pre", ""] {
+            assert!(!is_turn_reply_hook(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn check_hook_result_for_accepts_deny_and_replace_on_the_reply_hook() {
+        use serde_json::json;
+        let reply = "kubeclaw.on_turn_reply";
+        let ok = |r: Value| check_hook_result_for(reply, &r).is_ok();
+        assert!(ok(json!({"content": []})));
+        assert!(ok(json!({"content": [], "isError": true, "_meta": {"kubeclaw/verdict": "deny", "kubeclaw/user_message": "no"}})));
+        assert!(ok(json!({"content": [{"type": "text", "text": "[x]"}], "_meta": {"kubeclaw/verdict": "replace"}})));
+        assert!(!ok(json!({"content": [], "_meta": {"kubeclaw/verdict": "replace"}})), "replace needs text");
+        assert!(!ok(json!({"content": [], "_meta": {"kubeclaw/verdict": "allow"}})));
+        assert!(!ok(json!({"content": [], "isError": true})), "isError without a verdict");
     }
 }
