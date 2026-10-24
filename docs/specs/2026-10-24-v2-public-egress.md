@@ -44,7 +44,7 @@ Non-goals:
 | # | Decision |
 |---|---|
 | F1 | **Foundations only.** Broker interface and coordinator acceptance. No fetch tool, no content logic, nothing under `reference/`. |
-| F2 | **A new operator-declared catalog destination, the "public" arm, with no `credential_ref`.** `Destination` stays `#[serde(untagged)]`, arms told apart by field shape. The JSON shape is `{"id": "...", "public": {"hosts": ["*.example.org", "exact.name"], "any_public": true, "ports": [443], "allow_private_cidrs": ["a.b.c.d/nn"]}}`. `ports` defaults to `[443]`. Exactly one of a non-empty `hosts` or `any_public: true` is required; neither, or both, is a catalog validation error. `any_public: true` logs a warning at broker startup. `crates/proto/schemas/catalog.schema.json` gains a sixth `oneOf` arm with `additionalProperties: false`. |
+| F2 | **A new operator-declared catalog destination, the "public" arm, with no `credential_ref`.** `Destination` stays `#[serde(untagged)]`, arms told apart by field shape. The JSON shape is `{"id": "...", "public": {"hosts": ["*.example.org", "exact.name"], "any_public": true, "ports": [443], "allow_private_cidrs": ["a.b.c.d/nn"]}}`. `ports` defaults to `[443]`. Exactly one of a non-empty `hosts` or `any_public: true` is required; neither, or both, is a catalog validation error. `any_public: true` logs a warning at broker startup. `crates/proto/schemas/catalog.schema.json` gains a fifth `oneOf` arm (four today: Host, Range, Tunnel, Verify) with `additionalProperties: false`. |
 | F3 | **Addressing:** `/<id>/<dns-name>[:port]/<rest>`. The name is validated with the existing `is_dns_name` / `dynamic::validate_host`; IP literals are refused. The port must be in `ports`. The upstream is https only, with TLS validated against the name. The same post-parse scheme/host/port check as `dynamic::handle` runs before the send. |
 | F4 | **SSRF.** Resolution goes through the dynamic resolver's post-resolution deny-list (E6 list, `KUBECLAW_INTERNAL_RANGES`, API server, private space), IPv4 only, so an AAAA-only host is refused. The connection is pinned to the validated IP with no second lookup (defeats DNS rebinding). No redirect is followed; a redirect is returned to the caller unfollowed. The broker refuses to start with any public entry when `KUBECLAW_INTERNAL_RANGES` is unset (inside `validate_ranges`). The static http client is never used for `Public` (it lacks the private-space deny-list). **Private space ruling:** the entry does NOT inherit the dynamic `ServicePolicy`'s `allow_private_cidrs`. It may declare its own optional `allow_private_cidrs` with the same semantics and validation as `ServicePolicy`'s. The non-overridable denials can never be opened: loopback, metadata, link-local, cluster/internal ranges, API server, IPv6. Integration tests and e2e use it to reach local fixtures. |
 | F5 | **Host allow-list** uses the existing glob code (`ServicePolicy::admits_host` / `matches_wildcard` / `validate_pattern`), factored to `pub(crate)` and reused, not duplicated. |
@@ -78,7 +78,7 @@ pub struct PublicPolicy {
 `Public` is last in the untagged enum so existing arms keep winning for existing shapes; the schema (which runs first)
 guarantees an entry matches exactly one arm, so order is not load-bearing for correctness.
 
-Schema: a sixth `oneOf` arm in `entries.items.oneOf`:
+Schema: a fifth `oneOf` arm (the fifth after Host, Range, Tunnel, Verify) in `entries.items.oneOf`:
 
 ```json
 { "type": "object", "required": ["id", "public"], "additionalProperties": false,
@@ -104,7 +104,7 @@ Validation, a new `Catalog::validate_public_entries(&self) -> anyhow::Result<()>
 |---|---|
 | neither | `public entry must set a non-empty hosts or any_public: true` |
 | both | `public entry sets both hosts and any_public: true; choose one` |
-| `hosts` contains `*` alone | `host pattern '*' is not allowed in hosts; use any_public: true` |
+| `hosts` contains `*` alone | `host pattern '*' is not allowed in hosts; use any_public: true` (checked in `validate_public_entries` BEFORE `validate_pattern` runs, because `validate_pattern` accepts a bare `*`; the order is pinned by a test) |
 | bad pattern | the existing `validate_pattern` text (uppercase, IP literal, mid-label `*`, port, scheme) |
 | `ports` contains 0 | `public ports must be in 1..=65535` |
 
@@ -200,6 +200,12 @@ Unchanged up to and including the token check: body read, `/s/` delegation, `rou
 `public_audit_line(principal_or_anonymous, id, "-", None, Denied, None)` (the destination is unauthenticated input and is not
 parsed before auth, so a caller cannot probe the host list without a token, matching Range's guarantee).
 
+Audit-dest match (`proxy.rs:1019`, the exhaustive `match &entry.destination` on the token-failure path): its `Public` arm does NOT produce a `dest` for `audit_line`; it emits `public_audit_line(principal_or_anonymous, &entry.id, "-", None, Denied, None)` itself (so the 401/403 line is `kind=public host=- port=- decision=denied status=-`) and then returns the existing 401/403 response. The `Range`, `Host`, `Tunnel`, `Verify` arms are unchanged.
+
+`is_range_entry` (`proxy.rs:999`, used at ~1135 to decide that a failed `stamp_credential`/late denial is audited with `audit_line`) is `false` for `Public`. Consequence: no `Public` path may rely on it; every `Public` denial and error is emitted explicitly through `public_audit_line` inside the `Public` arm (steps 1-6 below), and the shared late-denial block at ~1135 is unreachable for `Public` (a public entry has no `credential_ref`, so `stamp_credential` never runs). A test asserts that a `Public` request produces exactly one line and that it has `kind=public`, never an `audit_line`-format line.
+
+Ordering note: the `\` rejection and every other `resolve_public_destination` refusal run deliberately AFTER the token check, so an unauthenticated caller can never distinguish a malformed, disallowed or valid destination (all get 401). `has_dotdot_segment` is the one pre-auth check, as it is today for every entry.
+
 Then, for `Destination::Public`:
 
 1. `resolve_public_destination(&upstream_path)`. On any `PublicError`: audit `denied` (host: the validated name if step 4 passed, else `-`; port as parsed or `-`); respond `opaque_error(403, <detail>, "destination not allowed")`. Nothing is dialled.
@@ -213,7 +219,7 @@ The existing `proxy.rs` audit-dest match (~1005) and dial match (~1040) each get
 not forked. `websocket.rs:324` already refuses non-Host entries; `Public` falls out automatically. `/verify/<id>` already refuses
 non-Verify ids.
 
-Request headers: the existing inbound strip (Host, `x-kubeclaw-token`, Authorization, hop-by-hop, Sec-WebSocket-*) is enough.
+Request headers: the existing inbound strip (Host, `x-kubeclaw-token`, Authorization, hop-by-hop, Sec-WebSocket-*) applies, and for `Public` the broker additionally strips `Proxy-Authorization` (it is meant for a proxy hop, never for the third party; test `proxy_authorization_is_not_forwarded_to_a_public_host`, plus a unit case on the header-strip helper). Every OTHER tool-supplied header passes to the third party unchanged: `Cookie`, `X-Forwarded-*`, `Forwarded`, `Referer`, custom headers, and the rest. The broker adds nothing and removes nothing further. A tool that holds a cookie or an internal header can therefore send it to the admitted host; this is part of the exfiltration warning (section 6) and is stated in the guides.
 Because Authorization is stripped, a tool cannot send its own bearer to a public host through this entry; that is by design
 (credentialed upstreams are `Host` entries or dynamic services).
 
@@ -240,7 +246,7 @@ Because Authorization is stripped, a tool cannot send its own bearer to a public
 
 `catalog contains a Range or public entry but KUBECLAW_INTERNAL_RANGES is unset or empty -- refusing to start without a declared cluster range to protect`
 
-(The one existing unit test and plan text that quote the old string are updated; nothing greps it in e2e.) After the Range loop it
+The old phrase has no test that quotes it in full. The tests that exercise this path match only the substring `KUBECLAW_INTERNAL_RANGES` and keep passing unchanged: `catalog.rs` `a_catalog_with_a_range_entry_and_no_declared_internal_ranges_fails_to_load` (~1432, `contains("KUBECLAW_INTERNAL_RANGES")`) and its control `the_same_catalog_with_declared_ranges_set_loads_fine`; `kubeclaw-broker.rs` `a_hostname_api_server_with_a_range_entry_fails_closed` (~423, a different message from `resolve_api_server`, untouched). The historical `docs/plans/2026-09-24-v2-m2d-egress.md` quotes the old string and is deliberately NOT edited (a plan records what was built then). The new public tests assert on the substring `Range or public entry` plus `KUBECLAW_INTERNAL_RANGES`. After the Range loop it
 checks each public entry's `allow_private_cidrs` with `dynamic::validate_allow_private_cidrs(&allow, internal_ranges, api_server)`,
 so an overlapping or non-private CIDR refuses to start with the existing error text, and `into_servable` (the only route to a
 `ServableCatalog`) inherits both checks: the type-level fail-closed guarantee covers Public for free.
@@ -291,14 +297,8 @@ Tunnel and Verify refusals are unchanged byte for byte.
 ### 4.9 Deploy
 
 - `deploy/base/broker.yaml` ships NO public entry. A default install has no open egress.
-- `deploy/base/networkpolicy.yaml` is unchanged. New reference file `deploy/reference/broker-egress-public.yaml`
-  (sibling of `broker-egress-to-capability-namespace.yaml`): a second NetworkPolicy `broker-egress-public` selecting the broker pods,
-  one egress rule TCP 443 to `ipBlock: 0.0.0.0/0` with `except:` the cluster pod CIDR, service CIDR (the same values as
-  `KUBECLAW_INTERNAL_RANGES`), `169.254.0.0/16` and the private blocks `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`. NetworkPolicies
-  are additive (union), so applying it widens `broker-egress` without editing it; deleting it restores the default. The operator keeps
-  the `except` list aligned with `KUBECLAW_INTERNAL_RANGES` (the three-way coupling of INSTALL section 8 gains a fourth place, accepted;
-  the catalog check still refuses internal addresses if the policy is looser).
-- The e2e overlay (`e2e/manifests/broker-catalog-patch.yaml`, `broker-egress-patch.yaml`) carries the entries and clause the tests need.
+- `deploy/base/networkpolicy.yaml` is unchanged and NO reference file is added (`deploy/reference/broker-egress-public.yaml` is not created). `docs/INSTALL.md` section 8 carries the NetworkPolicy as a YAML snippet: a second additive NetworkPolicy `broker-egress-public` selecting the broker pods, one egress rule TCP 443 to `ipBlock: cidr: 0.0.0.0/0` with `except:` set to exactly the broker deny-list ranges: `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.0.0.0/24`, `192.168.0.0/16`, `198.18.0.0/15`, `224.0.0.0/4`, `240.0.0.0/4` (the E6 list plus the dynamic private/shared space) and the operator's own `KUBECLAW_INTERNAL_RANGES` values (placeholders `<pod-cidr>`, `<service-cidr>`). NetworkPolicies are additive, so applying it widens `broker-egress` without editing it and deleting it restores the default. The `except` list is operator-kept in step with `KUBECLAW_INTERNAL_RANGES` (a fourth place in the coupling of INSTALL section 8, accepted; the broker's per-request check still refuses internal addresses if the policy is looser). A docs-gate needle pins that the snippet lists those ranges.
+- The e2e overlay `e2e/manifests/broker-catalog-patch.yaml` carries the entries the tests need. `broker-egress-patch.yaml` already allows TCP 8443 to `192.168.58.13/32` (the secret-backends fixture, ~line 82): that clause is reused and NO duplicate is added.
 
 ## 5. Errors
 
@@ -325,6 +325,8 @@ Tunnel and Verify refusals are unchanged byte for byte.
 - Unauthenticated callers learn nothing about the host list: the token check precedes destination parsing.
 - Audit content discipline: principal, entry, host, port, decision, status. A host name can itself carry data a hostile model
   encodes (`secret.attacker.example`); logging it is the point (it is the forensic trail), and `hosts` is the mitigation.
+- **Trust roots (F11).** Public clients trust the webpki roots PLUS whatever is in `KUBECLAW_DYNAMIC_CA_BUNDLE`, the same extra roots dynamic services trust. An operator who puts a private CA there makes that CA valid for every admitted public host; the INSTALL docs say so and recommend leaving the bundle unset in production unless private-CA upstreams are needed.
+- **Headers pass through.** Tool-supplied headers other than the stripped set (Host, `x-kubeclaw-token`, Authorization, Proxy-Authorization, hop-by-hop, Sec-WebSocket-*) reach the third party unchanged, including Cookie and X-Forwarded-*. The broker adds none.
 - No secret is ever stamped toward a public host; the broker holds no credential for this entry.
 - Response bodies are relayed as streamed with no size cap beyond the 60 s read gap (`DYNAMIC_READ_TIMEOUT`); callers must bound
   their own reads. Not new risk class: dynamic services behave identically.
@@ -344,14 +346,14 @@ one-line mutation that must make its test fail.
 - `public_arm_parses_hosts_and_defaults_ports_to_443`; `public_arm_parses_any_public`.
 - `public_neither_hosts_nor_any_public_is_rejected` and `public_both_is_rejected` (exact strings from 4.1); `public_star_in_hosts_is_rejected`; `public_uppercase_or_ip_or_port_pattern_is_rejected`; `public_zero_port_is_rejected`.
 - `public_with_credential_ref_is_rejected_legibly`; `public_with_scheme_position_or_websocket_is_rejected`; `public_mixed_with_host_is_rejected`.
-- `schema_has_five_oneof_branches` (the existing assertion updated) and the key-drift test with `public`.
+- `schema_has_five_oneof_branches` (the existing `branches.len(), 4` assertion at ~catalog.rs:1159 becomes 5 and its message lists Public) and the key-drift test with `public`. The `ALLOWED_KEYS` list gains `public`.
 - `public_auth_required_is_true` (mutation: drop `Public` from `auth_required` -> fails).
 - Path table for `resolve_public_destination`: `/example.org/x` -> (`example.org`, 443, `/x`); `/example.org:8443/x`; no trailing path -> `/`; `/1.2.3.4/x`, `/127.1/`, `/0x7f.1/`, `/[::1]:443/`, `/Example.org/`, `/example.org./`, `/a@b.org/`, `/exa%6dple.org/`, `/example.org:+443/`, `/example.org:0/`, `/example.org:99999/`, `//x`, a backslash anywhere -> `Malformed`; `/evil.net/` with `hosts:["*.example.org"]` -> `HostNotAllowed`; `/example.org:80/` with `ports:[443]` -> `PortNotAllowed`; `/example.org/` with `ports:[8443]` (default 443 not listed) -> `PortNotAllowed`.
 - Glob admission through the entry: `*.example.org` admits `a.example.org` and `a.b.example.org`, not `example.org` or `badexample.org`; exact names; `any_public` admits any `is_dns_name` host.
 - `has_public_entries`, `needs_internal_ranges`; `public_without_internal_ranges_fails_validate_ranges` with the control that setting ranges loads the same catalog; `public_allow_private_cidrs_overlapping_internal_range_is_rejected`; `public_allow_private_cidrs_outside_private_space_is_rejected`; `into_servable_refuses_a_public_catalog_without_ranges`.
 - `crates/broker/src/service_policy.rs`: the existing `admits_host` tests unchanged and green after the factoring; `host_matches_patterns` table.
 - `crates/broker/src/dynamic.rs`: `dynamic_egress_new_behaviour_unchanged_after_extraction`; `public_resolver_denies_cluster_private_and_v6` using `DynamicResolver::new(Arc::new(HostMapResolver(..)), ..)`; `public_resolver_allow_private_opens_only_private_space_not_internal` (a /32 in `allow_private` opens a private address but not one inside `internal_ranges`, nor loopback, nor metadata).
-- `crates/broker/src/proxy.rs`: `public_audit_line_format_and_no_path_or_query` (the function's signature cannot take a path; the test also feeds a hostile host with `=` and spaces and checks escaping); `audit_line_format_unchanged`.
+- `crates/broker/src/proxy.rs`: `public_requests_strip_proxy_authorization_and_keep_cookie` (unit on the header helper); `public_audit_line_format_and_no_path_or_query` (the function's signature cannot take a path; the test also feeds a hostile host with `=` and spaces and checks escaping); `audit_line_format_unchanged`.
 - `crates/broker/src/bin/kubeclaw-broker.rs`: the `must_resolve` predicate covers a public-only catalog; the any_public WARN text.
 
 `crates/coordinator`: `classify` returns `Usable` for Public (credentials.rs tests); `credential_ids_skipping` returns the public id and still refuses Tunnel/Verify (jobs); `tunnel_or_verify_credential_ids` does not list a public id; `mode_mismatched_allowed_entries` brokered/local table with a Public entry; `check_upstream_catalog` refuses Public with the new message.
@@ -372,6 +374,7 @@ New `crates/broker/tests/public_egress.rs`, following `tests/dynamic.rs`: rcgen 
 - `a_port_outside_ports_is_refused` and `a_plaintext_upstream_is_refused` (plain-HTTP axum on an allowed port: 502, plaintext hit counter 0 because the TLS ClientHello is not a request).
 - `a_certificate_for_another_name_is_refused` (resolve `other.test` to the `api.acme.test` fixture: 502).
 - `the_audit_line_names_principal_entry_host_port_decision_status_and_never_the_path_or_query` (request `/id/host/secret-path?token=s3cret`; scan all `LOG_LINES` for the two strings; one line for the request).
+- `proxy_authorization_is_not_forwarded_to_a_public_host` (the TLS upstream echoes headers: control `X-Custom` and `Cookie` arrive, `Proxy-Authorization` does not).
 - `the_static_client_is_never_used_for_public` (`state.http` is a client with `.resolve()` overrides and `danger_accept_invalid_certs(true)` that WOULD reach the fixture, and a name resolving to an un-opened private address: expect 403 and counter 0; mutation: route Public through `state.http` -> 200).
 - `tool_manifest_naming_a_public_entry_gets_the_id_in_creds` goes in coordinator: `crates/coordinator/tests/` (the file holding the existing tool Job token tests): register a tool whose `credentials` is `["web-public"]` against a catalog with that entry, build the Job, assert the minted token's `creds == ["web-public"]`; same for a capability manifest accepted by `registry put` validation (no `tunnel_or_verify` rejection, no unknown-credential warning).
 - `crates/broker/tests/public_startup.rs` (pattern: `dynamic_startup.rs`): run the `kubeclaw-broker` binary with a catalog holding one public entry and `KUBECLAW_INTERNAL_RANGES` unset -> non-zero exit, stderr contains `Range or public entry but KUBECLAW_INTERNAL_RANGES is unset`; control: same catalog with the variable set boots (or reaches the listener); `any_public: true` stderr contains `WARN public entry`; a `hosts` entry does not.
@@ -380,18 +383,20 @@ New `crates/broker/tests/public_egress.rs`, following `tests/dynamic.rs`: rcgen 
 
 New `e2e/tests/public_egress.rs`, probe Jobs from raw manifests as `range_egress.rs` does (`keyring()`, `mint`, `probe_manifest`, `wait_for_job`, `job_logs`, `broker_url`). Precondition: `bash e2e/secret-backends-up.sh pre` (the same TLS fixture, CA Secret `dynamic-ca` and `KUBECLAW_DYNAMIC_CA_BUNDLE` on the broker that `secret_backends.rs` uses). Reuse the fixture; do not add a second TLS server.
 
+Harness change (e2e, required): the fixture leaf cert from `gen_certs` in `e2e/secret-backends-up.sh` (~line 40) has SANs `DNS:api.acme.test,DNS:other.acme.test` only, so TLS to `pub.acme.test` / `x.pub.acme.test` would fail name validation. Amend `gen_certs` to `subjectAltName=DNS:api.acme.test,DNS:other.acme.test,DNS:pub.acme.test,DNS:x.pub.acme.test`. `pre()` regenerates only when the files are missing (~line 47), so an existing checkout would keep the old leaf: `pre()` additionally inspects the leaf (`openssl x509 -in server.pem -noout -ext subjectAltName`) and, if `pub.acme.test` is absent, reissues ONLY the leaf (new key, CSR, `openssl x509 -req ... -CA ca.pem -CAkey ca-key.pem`) from the EXISTING CA, then restarts the `acme-https-ext` fixture container so it loads the new leaf. `ca.pem` is unchanged, so the `dynamic-ca` Secret and the broker's `KUBECLAW_DYNAMIC_CA_BUNDLE` stay valid and no broker restart is needed. The existing `secret_backends.rs` tests are the regression guard (they must still pass with the wider SAN set); the TLS-name test in 7.2 has its e2e twin: `public_certificate_name_mismatch_is_refused` (a name whose A record points at the fixture but is not in the SANs, e.g. `bad.pub.acme.test` added to the zone, returns 502).
+
 Manifests:
 
-- `e2e/manifests/fake-public-dns.yaml`: add to the `acme.test` zone `192.168.58.13 pub.acme.test x.pub.acme.test` (same fixture IP; `private.acme.test` and `cluster.acme.test` already exist).
+- `e2e/manifests/fake-public-dns.yaml`: add to the `acme.test` zone `192.168.58.13 pub.acme.test x.pub.acme.test bad.pub.acme.test` (same fixture IP; `private.acme.test` and `cluster.acme.test` already exist).
 - `e2e/manifests/broker-catalog-patch.yaml`: `public-probe` = `{"id":"public-probe","public":{"hosts":["api.acme.test","*.pub.acme.test"],"ports":[8443],"allow_private_cidrs":["192.168.58.13/32"]}}` and `public-open` = `{"id":"public-open","public":{"any_public":true,"ports":[8443],"allow_private_cidrs":["192.168.58.13/32"]}}` (the second shows the warning and lets the deny-list tests run without a glob in the way).
-- `e2e/manifests/broker-egress-patch.yaml`: a clause TCP 8443 to `192.168.58.13/32` (the e2e analogue of the production 443 to `0.0.0.0/0 except`). The production clause shape is exercised by the docs gate only, since the e2e cluster cannot reach the internet.
+- `e2e/manifests/broker-egress-patch.yaml`: unchanged. The existing clause TCP 8443 to `192.168.58.13/32` is reused (no duplicate). The production 443 to `0.0.0.0/0 except` shape is exercised by the docs gate only, since the e2e cluster cannot reach the internet.
 
 Every test calls `ensure_control_plane()`; every probe Job and any mutated Deployment state is held by a Drop guard (panic-safe), as `RestoreInternalRanges` does. Tests (each with its control):
 
 - `public_allowed_fetch_succeeds` (`/public-probe/api.acme.test:8443/get` returns the fixture JSON; also `x.pub.acme.test`).
 - `public_host_outside_globs_is_refused` (`other.acme.test` on `public-probe`: 403; the control is the same name on `public-open` succeeding).
 - `public_internal_and_cluster_names_are_refused` (on `public-open`: `cluster.acme.test` -> 10.96.0.60 refused, `private.acme.test` -> 192.168.58.14 refused, an IP literal refused; broker logs contain `kind=public ... decision=denied`).
-- `public_redirect_is_not_followed` (the fixture's `/redirect-to?url=<cluster URL>` returns the 302 to the probe; the probe sees 302 and the `Location`; the echo-upstream hit counter is 0. Confirm the fixture is go-httpbin, which provides `/redirect-to`).
+- `public_redirect_is_not_followed` (the fixture's go-httpbin `/redirect-to?url=<cluster URL>` (the fixture is `HTTPBIN_IMAGE=mccutchen/go-httpbin:v2.15.0`; `range_egress.rs:601` already uses `/redirect-to`) returns the 302 to the probe; the probe sees 302 and the `Location`; the echo-upstream hit counter is 0.).
 - `public_missing_or_wrong_token_is_refused` (no token 401; a token minted for `range-probe` 403).
 - `public_audit_line_in_broker_logs_has_no_path_or_query` (grep the broker pod log).
 - `public_any_public_warns_at_startup` (broker log contains `WARN public entry 'public-open'`).
@@ -399,26 +404,26 @@ Every test calls `ensure_control_plane()`; every probe Job and any mutated Deplo
 
 New `e2e/tests/docs_public_egress.rs`, in the shape of `docs_hook_extensions.rs` (`read_norm`, `assert_mentions`), no cluster. Needles:
 
-- `docs/INSTALL.md`: `"public"` entry JSON with `hosts` and `any_public`; `ports` defaults to `[443]`; `KUBECLAW_INTERNAL_RANGES` required for a public entry; the NetworkPolicy clause for 443 to `0.0.0.0/0` except the internal ranges; `broker-egress-public.yaml`; the exfiltration warning (`any data it holds`); `prefer hosts`.
+- `docs/INSTALL.md`: `"public"` entry JSON with `hosts` and `any_public`; `ports` defaults to `[443]`; `KUBECLAW_INTERNAL_RANGES` required for a public entry; the NetworkPolicy clause for 443 to `0.0.0.0/0` except the internal ranges; `broker-egress-public.yaml`; the exfiltration warning (`any data it holds`); `prefer hosts`; `KUBECLAW_DYNAMIC_CA_BUNDLE`; `broker-egress-public`; the `except` ranges (`100.64.0.0/10`, `169.254.0.0/16`); and that `deploy/reference/broker-egress-public.yaml` is NOT mentioned.
 - `docs/capability-author-guide.md`: `plain Host, Range or public entry`; the `/<id>/<dns-name>[:port]/<rest>` form.
-- `docs/tool-author-guide.md`: the same addressing form and the https-only, no-redirect, IPv4-only facts.
+- `docs/tool-author-guide.md`: the same addressing form and the https-only, no-redirect, IPv4-only facts, and that Cookie, X-Forwarded-* and other headers pass through unchanged.
 - `CHANGELOG.md`: a `public` entry under `[0.1.0]` `### Added`, and absent from `[Unreleased]`.
 - `docs/specs/2026-09-24-v2-m2d-egress.md`: the amended out-of-scope line.
 - Stale phrase absent from the capability guide: `must exist and be a plain `Host` or `Range` entry`.
 
 ## 8. Docs
 
-- `docs/capability-author-guide.md` (~line 1119, "Third-party credentials"): replace "plain `Host` or `Range` entry" with "plain `Host`, `Range` or `public` entry"; add a short subsection: a public entry needs no secret, is named in `credentials` like any other, the tool/capability addresses `<BASE>/<host>[:port]/<path>` (the env var from `base_url_envs`), https-only/no-redirect/IPv4-only, the operator's host list is the bound, an exfiltration warning.
+- `docs/capability-author-guide.md` (~line 1119, "Third-party credentials"): replace "plain `Host` or `Range` entry" with "plain `Host`, `Range` or `public` entry"; add a short subsection: a public entry needs no secret, is named in `credentials` like any other, the tool/capability addresses `<BASE>/<host>[:port]/<path>` (the env var from `base_url_envs`), https-only/no-redirect/IPv4-only, the operator's host list is the bound, an exfiltration warning; headers other than the stripped set (Cookie, X-Forwarded-*) pass through unchanged.
 - `docs/tool-author-guide.md` (credentials and `base_url_envs` section): the same addressing form and error table (401/403/403/502).
-- `docs/INSTALL.md` section 8, new step "A `public` entry (open https egress)": entry JSON, `hosts` vs `any_public`, ports, `allow_private_cidrs` (what it can and cannot open), `KUBECLAW_INTERNAL_RANGES` required, `kubectl apply -f deploy/reference/broker-egress-public.yaml` with the `except` list matching the ranges, the startup `accepted public entry` / `WARN` lines to check, and the warning: a tool using a public entry can send any data it holds to any allowed host, an exfiltration channel under prompt injection; recommend `hosts` over `any_public`, and list the grant `credential:<id>` that gates who may use it. Section 9 gets a paragraph: a `public` entry applies the dynamic deny-list (including private space) rather than the `Host` entry's, and does not inherit the dynamic boundary policy's `allow_private_cidrs`. Section 13 "Verifying the network policy": one line to test the public clause.
-- `CHANGELOG.md`: under `## [0.1.0]` `### Added`, newest first: "Public egress: a catalog entry `{"id": "...", "public": {"hosts": [...] | "any_public": true, "ports": [443], "allow_private_cidrs": []}}` lets a tool Job fetch an https URL on an operator-bounded set of hosts through the broker at `/<id>/<dns-name>[:port]/<rest>` ... (schema `oneOf` gains a sixth arm; broker refuses to start with a public entry and no `KUBECLAW_INTERNAL_RANGES`; `auth_required` is true; new audit line `kind=public ... status=`; ship the broker and coordinator together)". Not under `[Unreleased]`.
+- `docs/INSTALL.md` section 8, new step "A `public` entry (open https egress)": entry JSON, `hosts` vs `any_public`, ports, `allow_private_cidrs` (what it can and cannot open), `KUBECLAW_INTERNAL_RANGES` required, the NetworkPolicy snippet (a second additive `broker-egress-public` policy, TCP 443 to `0.0.0.0/0` except the broker deny-list ranges and `KUBECLAW_INTERNAL_RANGES`), the startup `accepted public entry` / `WARN` lines to check, that public clients trust the `KUBECLAW_DYNAMIC_CA_BUNDLE` extra roots, that tool-supplied headers (Cookie, X-Forwarded-*) pass through unchanged, and the warning: a tool using a public entry can send any data it holds to any allowed host, an exfiltration channel under prompt injection; recommend `hosts` over `any_public`, and list the grant `credential:<id>` that gates who may use it. Section 9 gets a paragraph: a `public` entry applies the dynamic deny-list (including private space) rather than the `Host` entry's, and does not inherit the dynamic boundary policy's `allow_private_cidrs`. Section 13 "Verifying the network policy": one line to test the public clause.
+- `CHANGELOG.md`: under `## [0.1.0]` `### Added`, newest first: "Public egress: a catalog entry `{"id": "...", "public": {"hosts": [...] | "any_public": true, "ports": [443], "allow_private_cidrs": []}}` lets a tool Job fetch an https URL on an operator-bounded set of hosts through the broker at `/<id>/<dns-name>[:port]/<rest>` ... (schema `oneOf` gains a fifth arm; broker refuses to start with a public entry and no `KUBECLAW_INTERNAL_RANGES`; `auth_required` is true; new audit line `kind=public ... status=`; ship the broker and coordinator together)". Not under `[Unreleased]`.
 - `docs/specs/2026-09-24-v2-m2d-egress.md`: the "Out of scope" sentence lists "hostname destinations"; append: "Superseded in part: hostname destinations on public hosts are `public` entries (`2026-10-24-v2-public-egress.md`); `Range` still refuses hostnames (E7)."
 - `docs/PROJECT-STATE.md`: a pointer line only. Do not add a numbered risk unless the `install_render.rs` risk tripwire (currently 288) is bumped in the same commit.
 
 ## 9. Compatibility
 
 Additive. Existing catalogs parse unchanged (no `public` key). A catalog with no public entry has unchanged startup behaviour
-(`needs_internal_ranges` equals `has_range_entries`). The schema gains an arm, so a new catalog read by an old broker fails at the
+(`needs_internal_ranges` equals `has_range_entries`). The schema gains a fifth arm, so a new catalog read by an old broker fails at the
 schema gate with an unknown-key error, never silently: ship the broker and coordinator together. `AppState` gains a field (internal
 API, crate-local churn only). `audit_line` is untouched.
 
