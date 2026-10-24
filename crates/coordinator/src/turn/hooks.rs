@@ -274,6 +274,26 @@ pub const MESSAGE_DECLINED: &str = "message declined";
 /// What the user is told when a closed guard malfunctioned.
 pub const GUARD_UNAVAILABLE: &str = "guard unavailable";
 
+/// The most bytes a reply guard's replacement may carry (spec 3.4).
+pub const REPLY_REPLACE_MAX_BYTES: usize = 65536;
+/// What the user is told when a reply guard denied without a usable `kubeclaw/user_message`.
+pub const REPLY_DECLINED: &str = "reply declined";
+
+/// The delivered text of a reply a guard denied: `<capability>: <message>` (third-party, sanitised text) or the fixed fallback.
+pub fn reply_denied_text(capability: &str, user_message: Option<&str>) -> String {
+    format!("{capability}: {}", user_message.unwrap_or(REPLY_DECLINED))
+}
+
+/// The delivered text of a reply withheld because a closed reply guard malfunctioned.
+pub fn reply_withheld_unavailable(capability: &str) -> String {
+    format!("reply withheld: guard {capability} unavailable")
+}
+
+/// The delivered text of a reply withheld because two or more guards replaced it (`capability` = the first, in name order).
+pub fn reply_withheld_by(capability: &str) -> String {
+    format!("reply withheld by {capability}")
+}
+
 /// Fixed model-visible text for a tool result a guard denied (names the guard, never third-party text).
 pub fn withheld_by(capability: &str) -> String {
     format!("tool result withheld by {capability}")
@@ -315,7 +335,7 @@ pub fn read_verdict(meta: Option<&serde_json::Value>) -> VerdictRead {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Judgement {
     Pass,
-    /// A veto; `user_message` is sanitised and only ever set for `on_turn_pre`.
+    /// A veto; `user_message` is sanitised and only ever set for `on_turn_pre` and `on_turn_reply`.
     Deny {
         user_message: Option<String>,
     },
@@ -350,7 +370,7 @@ fn replacement_text(content: &serde_json::Value) -> Option<String> {
 }
 
 /// Judges one record of a guard `kind` (spec 3.4). A valid `deny` wins over everything else the call did (even `isError`);
-/// a `replace` is only valid on `on_tool_result`, needs a non-empty text and must fit `replace_ceiling`.
+/// a `replace` is valid on `on_tool_result` and `on_turn_reply`, needs a non-empty text and must fit `replace_ceiling`.
 pub fn judge(kind: HookKind, r: &HookRecord, replace_ceiling: usize) -> Judgement {
     let fail = |why: &str| {
         Judgement::Failure(format!(
@@ -369,7 +389,7 @@ pub fn judge(kind: HookKind, r: &HookRecord, replace_ceiling: usize) -> Judgemen
     match read_verdict(r.meta.as_ref()) {
         VerdictRead::Invalid => fail("unknown or non-string kubeclaw/verdict"),
         VerdictRead::Valid(Verdict::Deny) => Judgement::Deny {
-            user_message: (kind == HookKind::OnTurnPre)
+            user_message: matches!(kind, HookKind::OnTurnPre | HookKind::OnTurnReply)
                 .then(|| deny_user_message(r))
                 .flatten(),
         },
@@ -397,6 +417,10 @@ pub enum GuardReason {
     ResultReplaced,
     ResultGuardFailed,
     ResultAmbiguous,
+    ReplyDenied,
+    ReplyGuardFailed,
+    ReplyReplaced,
+    ReplyAmbiguous,
 }
 
 impl GuardReason {
@@ -408,6 +432,10 @@ impl GuardReason {
             GuardReason::ResultReplaced => "result_replaced",
             GuardReason::ResultGuardFailed => "result_guard_failed",
             GuardReason::ResultAmbiguous => "result_ambiguous",
+            GuardReason::ReplyDenied => "reply_denied",
+            GuardReason::ReplyGuardFailed => "reply_guard_failed",
+            GuardReason::ReplyReplaced => "reply_replaced",
+            GuardReason::ReplyAmbiguous => "reply_ambiguous",
         }
     }
 }
@@ -551,6 +579,56 @@ pub fn combine_tool_result(
         0 => ToolResultVerdict::Pass,
         1 => ToolResultVerdict::Replaced(c.replaces.remove(0).1),
         _ => ToolResultVerdict::Withheld(withheld_by(&c.replaces[0].0.capability)),
+    };
+    (verdict, c.audits)
+}
+
+/// What a reply phase amounts to (spec 3.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplyVerdict {
+    /// Deliver the model's reply as it is.
+    Pass,
+    /// The one valid replacement: the whole delivered text.
+    Replaced(String),
+    /// A fixed text stands in for the reply: the whole delivered text.
+    Withheld(String),
+}
+
+/// Combines the `on_turn_reply` records (given in capability-name order). Precedence deny > closed Failure > replace; two or more
+/// valid replaces are ambiguous and withhold the reply. A replace outranked by a deny or closed Failure writes no row.
+pub fn combine_reply(records: &[HookRecord]) -> (ReplyVerdict, Vec<GuardAudit>) {
+    let mut c = classify(
+        HookKind::OnTurnReply,
+        records,
+        REPLY_REPLACE_MAX_BYTES,
+        GuardReason::ReplyDenied,
+        GuardReason::ReplyGuardFailed,
+    );
+    if let Some((r, user_message)) = c.denier {
+        return (
+            ReplyVerdict::Withheld(reply_denied_text(&r.capability, user_message.as_deref())),
+            c.audits,
+        );
+    }
+    if let Some((r, _)) = c.closed_failure {
+        return (
+            ReplyVerdict::Withheld(reply_withheld_unavailable(&r.capability)),
+            c.audits,
+        );
+    }
+    let reason = if c.replaces.len() > 1 {
+        GuardReason::ReplyAmbiguous
+    } else {
+        GuardReason::ReplyReplaced
+    };
+    c.audits.extend(c.replaces.iter().map(|(r, _)| GuardAudit {
+        capability: r.capability.clone(),
+        reason,
+    }));
+    let verdict = match c.replaces.len() {
+        0 => ReplyVerdict::Pass,
+        1 => ReplyVerdict::Replaced(c.replaces.remove(0).1),
+        _ => ReplyVerdict::Withheld(reply_withheld_by(&c.replaces[0].0.capability)),
     };
     (verdict, c.audits)
 }
@@ -2318,5 +2396,327 @@ mod tests {
             ),
             serde_json::json!({"content": [{"type": "text", "text": "tool result withheld by ga"}], "isError": true})
         );
+    }
+
+    fn reply_rec(
+        cap: &str,
+        outcome: HookOutcome,
+        content: serde_json::Value,
+        meta: Option<serde_json::Value>,
+        on_error: OnError,
+    ) -> HookRecord {
+        HookRecord {
+            capability: cap.into(),
+            hook: "kubeclaw.on_turn_reply",
+            received_audio: false,
+            received: vec![],
+            content,
+            meta,
+            outcome,
+            on_error,
+        }
+    }
+    fn pass_rec(cap: &str) -> HookRecord {
+        reply_rec(
+            cap,
+            HookOutcome::Ok,
+            serde_json::json!([]),
+            None,
+            OnError::Closed,
+        )
+    }
+    fn deny_rec(cap: &str, msg: Option<&str>) -> HookRecord {
+        let mut meta = serde_json::json!({"kubeclaw/verdict": "deny"});
+        if let Some(m) = msg {
+            meta["kubeclaw/user_message"] = serde_json::json!(m);
+        }
+        reply_rec(
+            cap,
+            HookOutcome::Ok,
+            serde_json::json!([]),
+            Some(meta),
+            OnError::Closed,
+        )
+    }
+    fn replace_rec(cap: &str, text: &str) -> HookRecord {
+        reply_rec(
+            cap,
+            HookOutcome::Ok,
+            serde_json::json!([{"type": "text", "text": text}]),
+            Some(serde_json::json!({"kubeclaw/verdict": "replace"})),
+            OnError::Closed,
+        )
+    }
+    fn fail_rec(cap: &str, on_error: OnError) -> HookRecord {
+        reply_rec(
+            cap,
+            HookOutcome::Timeout,
+            serde_json::json!([]),
+            None,
+            on_error,
+        )
+    }
+
+    #[test]
+    fn the_delivered_texts_are_exact() {
+        assert_eq!(REPLY_REPLACE_MAX_BYTES, 65536);
+        assert_eq!(REPLY_DECLINED, "reply declined");
+        assert_eq!(reply_denied_text("alpha", Some("nope")), "alpha: nope");
+        assert_eq!(reply_denied_text("alpha", None), "alpha: reply declined");
+        assert_eq!(
+            reply_withheld_unavailable("alpha"),
+            "reply withheld: guard alpha unavailable"
+        );
+        assert_eq!(reply_withheld_by("alpha"), "reply withheld by alpha");
+    }
+
+    #[test]
+    fn judge_for_the_reply_hook() {
+        use Judgement::*;
+        let j = |r: &HookRecord| judge(HookKind::OnTurnReply, r, REPLY_REPLACE_MAX_BYTES);
+        assert_eq!(j(&pass_rec("a")), Pass);
+        assert_eq!(
+            j(&deny_rec("a", Some("not here"))),
+            Deny {
+                user_message: Some("not here".into())
+            }
+        );
+        assert_eq!(j(&deny_rec("a", None)), Deny { user_message: None });
+        assert_eq!(
+            j(&replace_rec("a", "safe")),
+            Replace {
+                text: "safe".into()
+            }
+        );
+        // two text blocks are joined with "\n"
+        let two = reply_rec(
+            "a",
+            HookOutcome::Ok,
+            serde_json::json!([{"type": "text", "text": "x"}, {"type": "image"}, {"type": "text", "text": "y"}]),
+            Some(serde_json::json!({"kubeclaw/verdict": "replace"})),
+            OnError::Closed,
+        );
+        assert_eq!(
+            j(&two),
+            Replace {
+                text: "x\ny".into()
+            }
+        );
+        // empty / whitespace-free-but-empty replace, unknown verdict, non-string verdict: Failures
+        let empty = reply_rec(
+            "a",
+            HookOutcome::Ok,
+            serde_json::json!([]),
+            Some(serde_json::json!({"kubeclaw/verdict": "replace"})),
+            OnError::Closed,
+        );
+        assert!(matches!(j(&empty), Failure(_)));
+        let blank = reply_rec(
+            "a",
+            HookOutcome::Ok,
+            serde_json::json!([{"type": "text", "text": ""}]),
+            Some(serde_json::json!({"kubeclaw/verdict": "replace"})),
+            OnError::Closed,
+        );
+        assert!(matches!(j(&blank), Failure(_)));
+        for bad in [
+            serde_json::json!("rewrite"),
+            serde_json::json!(1),
+            serde_json::json!(null),
+        ] {
+            let r = reply_rec(
+                "a",
+                HookOutcome::Ok,
+                serde_json::json!([]),
+                Some(serde_json::json!({"kubeclaw/verdict": bad})),
+                OnError::Closed,
+            );
+            assert!(matches!(j(&r), Failure(_)), "{bad}");
+        }
+        // isError with no verdict is a Failure; with a deny verdict the deny wins
+        let iserr = reply_rec(
+            "a",
+            HookOutcome::IsError,
+            serde_json::json!([]),
+            None,
+            OnError::Closed,
+        );
+        assert!(matches!(j(&iserr), Failure(_)));
+        let deny_err = reply_rec(
+            "a",
+            HookOutcome::IsError,
+            serde_json::json!([]),
+            Some(serde_json::json!({"kubeclaw/verdict": "deny"})),
+            OnError::Closed,
+        );
+        assert_eq!(j(&deny_err), Deny { user_message: None });
+        for o in [
+            HookOutcome::Timeout,
+            HookOutcome::TransportError,
+            HookOutcome::NotCalled,
+        ] {
+            assert!(
+                matches!(
+                    j(&reply_rec(
+                        "a",
+                        o,
+                        serde_json::json!([]),
+                        None,
+                        OnError::Closed
+                    )),
+                    Failure(_)
+                ),
+                "{o:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_replacement_is_accepted_at_exactly_the_ceiling_and_refused_one_byte_over() {
+        let at = "a".repeat(REPLY_REPLACE_MAX_BYTES);
+        let over = "a".repeat(REPLY_REPLACE_MAX_BYTES + 1);
+        assert!(matches!(
+            judge(
+                HookKind::OnTurnReply,
+                &replace_rec("a", &at),
+                REPLY_REPLACE_MAX_BYTES
+            ),
+            Judgement::Replace { .. }
+        ));
+        assert!(matches!(
+            judge(
+                HookKind::OnTurnReply,
+                &replace_rec("a", &over),
+                REPLY_REPLACE_MAX_BYTES
+            ),
+            Judgement::Failure(_)
+        ));
+        // the ceiling is in BYTES: a multi-byte replacement over it is refused though its char count is under
+        let wide = "\u{20ac}".repeat(REPLY_REPLACE_MAX_BYTES / 3 + 1); // 3 bytes each
+        assert!(
+            wide.chars().count() < REPLY_REPLACE_MAX_BYTES && wide.len() > REPLY_REPLACE_MAX_BYTES
+        );
+        assert!(matches!(
+            judge(
+                HookKind::OnTurnReply,
+                &replace_rec("a", &wide),
+                REPLY_REPLACE_MAX_BYTES
+            ),
+            Judgement::Failure(_)
+        ));
+    }
+
+    #[test]
+    fn a_hostile_user_message_is_sanitised_or_falls_back() {
+        let j = |m: &str| {
+            judge(
+                HookKind::OnTurnReply,
+                &deny_rec("a", Some(m)),
+                REPLY_REPLACE_MAX_BYTES,
+            )
+        };
+        // control characters, bidi overrides and ANSI escapes never survive
+        match j("bad\u{1b}[31m red \u{202e}evil\u{0}\u{7}") {
+            Judgement::Deny {
+                user_message: Some(m),
+            } => {
+                for c in m.chars() {
+                    assert!(!c.is_control(), "{m:?}");
+                    assert!(
+                        !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'),
+                        "{m:?}"
+                    );
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+        // nothing usable left: the generic text is used by the caller
+        assert_eq!(
+            j("\u{200b}\u{0}  \n\t"),
+            Judgement::Deny { user_message: None }
+        );
+        // capped at 300 characters
+        match j(&"x".repeat(1000)) {
+            Judgement::Deny {
+                user_message: Some(m),
+            } => assert_eq!(m.chars().count(), USER_MESSAGE_MAX_CHARS),
+            other => panic!("{other:?}"),
+        }
+        // the delivered text is `<cap>: <message>`; a message that sanitises away reads `reply declined`
+        let (v, _) = combine_reply(&[deny_rec("a", Some("\u{0}\u{7}"))]);
+        assert_eq!(v, ReplyVerdict::Withheld("a: reply declined".into()));
+    }
+
+    #[test]
+    fn combine_reply_precedence_and_audits() {
+        let c = |recs: &[HookRecord]| combine_reply(recs);
+        fn audit(a: &[GuardAudit]) -> Vec<(&str, &'static str)> {
+            a.iter()
+                .map(|x| (x.capability.as_str(), x.reason.as_str()))
+                .collect()
+        }
+        // nothing, or only passes
+        assert_eq!(c(&[]), (ReplyVerdict::Pass, vec![]));
+        assert_eq!(
+            c(&[pass_rec("a"), pass_rec("b")]),
+            (ReplyVerdict::Pass, vec![])
+        );
+        // one replace: delivered, audited allow
+        let (v, a) = c(&[pass_rec("a"), replace_rec("b", "[redacted]")]);
+        assert_eq!(v, ReplyVerdict::Replaced("[redacted]".into()));
+        assert_eq!(audit(&a), vec![("b", "reply_replaced")]);
+        // deny beats a replace and a closed failure; the replace writes no row
+        let (v, a) = c(&[
+            fail_rec("a", OnError::Closed),
+            deny_rec("b", Some("no")),
+            replace_rec("c", "x"),
+        ]);
+        assert_eq!(v, ReplyVerdict::Withheld("b: no".into()));
+        assert_eq!(
+            audit(&a),
+            vec![("a", "reply_guard_failed"), ("b", "reply_denied")]
+        );
+        // a closed failure beats a replace
+        let (v, a) = c(&[replace_rec("a", "x"), fail_rec("b", OnError::Closed)]);
+        assert_eq!(
+            v,
+            ReplyVerdict::Withheld("reply withheld: guard b unavailable".into())
+        );
+        assert_eq!(audit(&a), vec![("b", "reply_guard_failed")]);
+        // an open failure contributes nothing: a pass, or the replace beside it
+        assert_eq!(
+            c(&[fail_rec("a", OnError::Open)]),
+            (ReplyVerdict::Pass, vec![])
+        );
+        let (v, a) = c(&[fail_rec("a", OnError::Open), replace_rec("b", "x")]);
+        assert_eq!(
+            (v, audit(&a)),
+            (
+                ReplyVerdict::Replaced("x".into()),
+                vec![("b", "reply_replaced")]
+            )
+        );
+        // two replaces are ambiguous and name the FIRST in capability-name order (records arrive in name order)
+        let (v, a) = c(&[replace_rec("alpha", "x"), replace_rec("beta", "y")]);
+        assert_eq!(v, ReplyVerdict::Withheld("reply withheld by alpha".into()));
+        assert_eq!(
+            audit(&a),
+            vec![("alpha", "reply_ambiguous"), ("beta", "reply_ambiguous")]
+        );
+        // every deny is audited, the first one is delivered
+        let (v, a) = c(&[deny_rec("a", None), deny_rec("b", Some("m"))]);
+        assert_eq!(v, ReplyVerdict::Withheld("a: reply declined".into()));
+        assert_eq!(
+            audit(&a),
+            vec![("a", "reply_denied"), ("b", "reply_denied")]
+        );
+    }
+
+    #[test]
+    fn the_reply_audit_reasons_are_the_documented_strings() {
+        assert_eq!(GuardReason::ReplyDenied.as_str(), "reply_denied");
+        assert_eq!(GuardReason::ReplyGuardFailed.as_str(), "reply_guard_failed");
+        assert_eq!(GuardReason::ReplyReplaced.as_str(), "reply_replaced");
+        assert_eq!(GuardReason::ReplyAmbiguous.as_str(), "reply_ambiguous");
     }
 }

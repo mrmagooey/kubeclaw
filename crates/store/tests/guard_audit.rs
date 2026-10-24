@@ -1,13 +1,17 @@
-//! `insert_guard_audit` (guard-hooks spec 8): one row per non-pass guard outcome, `allow` only for `result_replaced`.
+//! `insert_guard_audit` (guard-hooks spec 8): one row per non-pass guard outcome, `allow` only for `result_replaced` and `reply_replaced`.
 use kubeclaw_store::audit::insert_guard_audit;
 
-const REASONS: [&str; 6] = [
+const REASONS: [&str; 10] = [
     "turn_denied",
     "turn_guard_failed",
     "result_denied",
     "result_replaced",
     "result_guard_failed",
     "result_ambiguous",
+    "reply_denied",
+    "reply_guard_failed",
+    "reply_replaced",
+    "reply_ambiguous",
 ];
 
 #[tokio::test]
@@ -40,7 +44,7 @@ async fn guard_audit_writes_one_row_per_reason_with_the_right_verdict_and_prefix
         assert_eq!(row.1, "invoke");
         assert_eq!(
             row.2,
-            if reason == "result_replaced" {
+            if reason == "result_replaced" || reason == "reply_replaced" {
                 "allow"
             } else {
                 "deny"
