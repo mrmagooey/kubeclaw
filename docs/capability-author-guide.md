@@ -1452,10 +1452,10 @@ and no cluster, and mints its own tokens.
 ```
 kubeclaw-conformance-capability --url http://127.0.0.1:8080/mcp --audience my-capability \
     [--keys-bind 127.0.0.1:9100] [--signing-key-file keyring.json] \
-    [--tool <name> --arguments '{"text":"hi"}'] [--hook kubeclaw.on_attachment|kubeclaw.on_turn_pre|kubeclaw.on_turn_post|kubeclaw.on_tool_result] [--wait-secs 60]
+    [--tool <name> --arguments '{"text":"hi"}'] [--hook kubeclaw.on_attachment|kubeclaw.on_turn_pre|kubeclaw.on_turn_post|kubeclaw.on_tool_result|kubeclaw.on_turn_reply] [--wait-secs 60]
 ```
 
-`--url` must be an absolute `http` or `https` URL. `--arguments` requires `--tool`. `--hook` takes `kubeclaw.on_attachment`, `kubeclaw/on_attachment`, `kubeclaw.on_turn_pre`, `kubeclaw/on_turn_pre`, `kubeclaw.on_turn_post`, `kubeclaw/on_turn_post`, `kubeclaw.on_tool_result` or `kubeclaw/on_tool_result` (nothing else; a usage error otherwise) and turns on C17.
+`--url` must be an absolute `http` or `https` URL. `--arguments` requires `--tool`. `--hook` takes `kubeclaw.on_attachment`, `kubeclaw/on_attachment`, `kubeclaw.on_turn_pre`, `kubeclaw/on_turn_pre`, `kubeclaw.on_turn_post`, `kubeclaw/on_turn_post`, `kubeclaw.on_tool_result`, `kubeclaw/on_tool_result`, `kubeclaw.on_turn_reply` or `kubeclaw/on_turn_reply` (nothing else; a usage error otherwise) and turns on C17.
 
 **Keys, default mode.** The suite generates a key ring (kid `conformance-1`) and serves `GET /keys` and `GET /keys.jwks` on `--keys-bind`
 (default `127.0.0.1:9100`) in the broker's shape. Start your capability with `KUBECLAW_BROKER_URL=http://127.0.0.1:9100`
@@ -1491,7 +1491,7 @@ qualified-name pattern and the `inputSchema` check.
 | C14 | no redirects (5i) | none of the suite's requests got a 3xx |
 | C15 | probe token refused on tools/call (5m) | with `--tool`: a `purpose` = `probe` token is rejected on `tools/call` of that tool (it stays accepted on initialize and tools/list, C11); SKIP otherwise |
 | C16 | lifecycle token refused on tools/call (5m) | with `--tool`: a `purpose` = `lifecycle` token is rejected on `tools/call` of that tool; SKIP otherwise |
-| C17 | hook call (5n / server guide hooks) | with `--hook`: `tools/call` of that hook with the suite's built-in sample payload (for `on_attachment` a 1x1 PNG and a short WAV, every field of section 5n; for `on_turn_pre` `{"turn_kind":"inbound","first_turn":true,"text":...}`; for `on_turn_post` `{"turn_kind":"inbound","outcome":"completed","text":...,"reply":...}`; for `on_tool_result` `{"tool":...,"source":"capability","is_error":false,"turn_kind":"inbound","content":[...]}`; a valid `_meta["kubeclaw/verdict"]` of `deny` or `replace` is accepted) returns a result with a `content` array of MCP blocks (a `text` block has a string `text`; an empty array is allowed) and `isError` absent or `false`; SKIP without `--hook` |
+| C17 | hook call (5n / server guide hooks) | with `--hook`: `tools/call` of that hook with the suite's built-in sample payload (for `on_attachment` a 1x1 PNG and a short WAV, every field of section 5n; for `on_turn_pre` `{"turn_kind":"inbound","first_turn":true,"text":...}`; for `on_turn_post` `{"turn_kind":"inbound","outcome":"completed","text":...,"reply":...}`; for `on_tool_result` `{"tool":...,"source":"capability","is_error":false,"turn_kind":"inbound","content":[...]}`; for `on_turn_reply` `{"turn_kind":"inbound","reply":...,"text":...}`; a valid `_meta["kubeclaw/verdict"]` of `deny` or `replace` is accepted) returns a result with a `content` array of MCP blocks (a `text` block has a string `text`; an empty array is allowed) and `isError` absent or `false`; SKIP without `--hook` |
 
 C15 and C16 test the purpose fence. `verify_identity` accepts any `purpose`, so only your capability can enforce it: nothing else in the
 platform stops a probe or lifecycle token from running a normal tool. A sketch of the check, on the verified claims, before you run any tool:
@@ -1592,15 +1592,16 @@ one of your `hooks`):
   `type/*` matches any MIME starting with `type/`; others match exactly. An absent `mime` filter means every image and audio attachment; a document reaches you only through an explicit entry (the exact type, `application/*` or `text/*`). `application/*` receives pdf, json and the three Office Open XML types; `text/*` receives plain, markdown and csv. `[]` is refused. You receive only the
   matching attachments, and a capability with no matching attachment is not called at all. The 8 MiB inline limit is checked against what you
   receive, so a narrow filter is never failed for bytes it does not get. If the payload for one capability still exceeds 8 MiB, the turn fails before anything is stored with the fixed error `the attachments in this message are too large to send to a capability together; send them in separate messages`; this holds for every attachment kind.
-- `budget_secs` (1 to 30, only for the four turn-path hooks `on_attachment`, `on_turn_pre`, `on_turn_post` and `on_tool_result`): how long the coordinator waits for
+- `budget_secs` (1 to 30, only for the five turn-path hooks `on_attachment`, `on_turn_pre`, `on_turn_reply`, `on_turn_post` and `on_tool_result`): how long the coordinator waits for
   your call. The default is 10. Each capability has its own budget, so a slow capability no longer shares one 10 s budget with the others for
   the phase: the phase ends after at most the largest budget among the capabilities it called. A fail-open hook that times out drops only
   that capability's result (logged); the others still count. A fail-closed `on_attachment` that times out fails the turn, as before.
-- `include_text` (boolean, only for `on_turn_pre` and `on_turn_post`; default false): when true, your `on_turn_pre` arguments also carry the turn's user `text`, and your
-  `on_turn_post` arguments carry `text` and `reply`. It is refused on any other hook with "hook_config include_text is only allowed on kubeclaw.on_turn_pre and kubeclaw.on_turn_post, not {hook}", and a stored value that is not
+- `include_text` (boolean, only for `on_turn_pre`, `on_turn_reply` and `on_turn_post`; default false): when true, your `on_turn_pre` arguments also carry the turn's user `text`, your `on_turn_reply` arguments carry `text`, and your
+  `on_turn_post` arguments carry `text` and `reply`. It is refused on any other hook with "hook_config include_text is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply and kubeclaw.on_turn_post, not {hook}", and a stored value that is not
   a boolean reads as false. Turning it on in a later registry `PUT` is logged ("admin registry hook include_text widened"), because the capability then
-  sees what users write. Example: `"hook_config": {"kubeclaw.on_turn_pre": {"include_text": true}}` (or `kubeclaw.on_turn_post`).
-- `on_error` (`"open"` or `"closed"`, only for `on_turn_pre` and `on_tool_result`) and `include_content` (boolean, only for `on_tool_result`): see [5n-1](#5n-1-guard-hooks-vetoing-a-message-and-filtering-tool-results).
+  sees what users write. Example: `"hook_config": {"kubeclaw.on_turn_pre": {"include_text": true}}` (or `kubeclaw.on_turn_reply` / `kubeclaw.on_turn_post`).
+- `on_error` (`"open"` or `"closed"`, only for `on_turn_pre`, `on_turn_reply` and `on_tool_result`) and `include_content` (boolean, only for `on_tool_result`): see [5n-1](#5n-1-guard-hooks-vetoing-a-message-and-filtering-tool-results) and [5n-2](#5n-2-reply-hooks-vetoing-or-rewriting-the-reply).
+- `include_metadata` (boolean, only for `on_turn_post`; default false): when true, your `on_turn_post` arguments also carry `tools` and `usage` (see "Learning from turns"). It is refused on any other hook with "hook_config include_metadata is only allowed on kubeclaw.on_turn_post, not {hook}", and a stored value that is not a boolean reads as false. Turning it on in a later registry `PUT` is logged ("admin registry hook include_metadata widened"), because the capability then learns which tools users' turns call and what they cost.
 - Lifecycle hooks accept none of these fields. Two keys that name the same hook (one in each spelling) are a 400.
 
 **`on_turn_pre` arguments.** `tools/call` of `kubeclaw.on_turn_pre` carries `{"turn_kind": "inbound" | "scheduled" | "task_result", "first_turn": <bool>, "text"?: <string>}`
@@ -1612,7 +1613,7 @@ properties must now allow these (a strict schema makes the call fail, and `on_tu
 **Retrieval before the model.** To fetch context for a turn (documents, memory, account facts), declare `on_turn_pre` with `include_text: true`,
 search on `text`, and return the hits as text blocks; the coordinator injects them ahead of the model call. Use `first_turn` to send a one-off
 briefing only once. Injected context is per turn and is not stored: the next turn does not see it unless you return it again. Skip your lookup when
-`turn_kind` is not `"inbound"`.
+`turn_kind` is not `"inbound"`. A capability that declares `user_credentials` also receives, on a direct turn only and best effort, the user's credential token in the `x-kubeclaw-user-credentials` header and the non-secret `_meta["kubeclaw/user_services"]` map on `kubeclaw.on_turn_pre` (and on no other hook), so retrieval can act for the user; when the user is not keyed or the credential is not granted, the hook simply runs without them.
 
 **Learning from turns.** `tools/call` of `kubeclaw.on_turn_post` runs after the turn's final message and always carries
 `{"turn_kind": ..., "outcome": "completed" | "refused" | "failed" | "cancelled"}` (schema `crates/proto/schemas/hook-on-turn-post-args.schema.json`);
@@ -1620,6 +1621,8 @@ with `include_text: true` it also carries `text` (the user's words; absent for a
 only when `outcome` is `completed`, possibly `""`). No tool calls or tool results are sent, but `reply` is model-authored and may quote tool output.
 The result is ignored and the hook fails open, so keep it quick; it is not retried. If you store `text` or `reply`, declare
 `kubeclaw/on_principal_erased` and delete that user's rows. A strict `inputSchema` must allow these properties; otherwise the call fails and is logged as a WARN each turn.
+
+With `include_metadata: true` the same call also carries `tools` and `usage` on every outcome, and never any text. `tools` lists, in call order and capped at 64 entries (`tools_truncated: true` when more ran), `{name, source, outcome, duration_ms}`: `name` is the name the model used (`kubeclaw/unknown_tool` for a call whose name was not offered), `source` is `capability`, `registry`, `builtin` or `unknown`, and `outcome` is `ok`, `error` (the tool failed), `refused` (the platform refused the call: unknown tool, bad arguments, quota), `denied` (a policy refused it: the principal lost access, or an approval was declined, expired or impossible) or `withheld` (a guard withheld the result); `duration_ms` covers admission, any wait for approval, the call and the result guard. `usage` is `{input_tokens?, output_tokens?, model_calls}`: sums over the turn's model calls, where input tokens count the repeated prefix of every call, a figure no call reported is absent, and compaction summaries are not counted. Schema `crates/proto/schemas/hook-on-turn-post-args.schema.json`.
 
 **Return empty content for what you do not handle.** If you are handed an image and you only transcribe audio, answer
 `{"content": [], "isError": false}`. That is the documented "not handled" reply. A result with no `content` at all is treated as empty by the coordinator
@@ -1681,14 +1684,14 @@ What a Failure does is set per capability by `hook_config`:
 
 | Member | Type | Allowed on | Default |
 |---|---|---|---|
-| `on_error` | `"open"` or `"closed"` | `on_turn_pre`, `on_tool_result` only | `on_turn_pre`: `"open"`; `on_tool_result`: `"closed"` |
+| `on_error` | `"open"` or `"closed"` | `on_turn_pre`, `on_turn_reply`, `on_tool_result` only | `on_turn_pre`: `"open"`; `on_turn_reply` and `on_tool_result`: `"closed"` |
 | `include_content` | boolean | `on_tool_result` only | false |
-| `budget_secs` | integer 1 to 30 | the four turn-path hooks | 10 |
+| `budget_secs` | integer 1 to 30 | the five turn-path hooks | 10 |
 
 Example: `"hook_config": {"kubeclaw.on_tool_result": {"on_error": "closed", "include_content": true, "budget_secs": 5}, "kubeclaw.on_turn_pre": {"on_error": "open"}}`.
 A PUT that breaks the rules is a 400 with one of:
 
-- `hook_config on_error is only allowed on kubeclaw.on_turn_pre and kubeclaw.on_tool_result, not {hook}`
+- `hook_config on_error is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply and kubeclaw.on_tool_result, not {hook}`
 - `hook_config on_error must be "open" or "closed"`
 - `hook_config include_content is only allowed on kubeclaw.on_tool_result, not {hook}`
 
@@ -1728,7 +1731,7 @@ the grant is not guarded and its text is never sent to you. Operators must bind 
 registry Job tools and their error mappings (exit status plus stderr), capability tools, transport-failure mappings and background-task start acknowledgements. Not guarded:
 refusals produced before dispatch (unknown tool, quota, re-authorization, argument-schema violation, approval refusals, the `kubeclaw/task_result` refusal) and a timed-out
 background task's core text; these are fixed core strings. The workload gateway is not guarded: what a capability obtains through `/mcp` or `/v1/messages` is inside that
-capability (what it returns to the coordinator is a capability tool result and IS guarded). Reply text the model has already streamed is not guarded; there is no reply veto.
+capability (what it returns to the coordinator is a capability tool result and IS guarded). Reply text is guarded only by a reply hook (see [5n-2](#5n-2-reply-hooks-vetoing-or-rewriting-the-reply)); a turn that no reply hook covers streams unguarded.
 Guarding runs before rich-content staging, so a withheld or replaced result stages nothing for the user, and later turns see the guarded text in history.
 
 **Background tasks.** A task result is guarded in the follow-up turn, on the raw result, with `source: "task"`, `turn_kind: "task_result"` and `kubeclaw/tool_use_id` the
@@ -1743,7 +1746,7 @@ receive every message text, including one another guard denies (documented, not 
 A hook can run, and be audited, for a turn that then fails to persist: the user row is written after the hooks, so for example an attachment that disappears in that window ends the turn with an error after a guard or transcription hook has already been called.
 
 **Audit.** One `authz_audit` row per non-pass guard: resource `guard:<capability>` (not `capability:`), verb `invoke`, `via` `channel:<instance>`, the turn's `turn_id`. The
-verdict is `allow` only for `result_replaced`, `deny` otherwise. Reasons: `turn_denied`, `turn_guard_failed`, `result_denied`, `result_replaced`, `result_guard_failed`,
+verdict is `allow` only for `result_replaced` and `reply_replaced`, `deny` otherwise. Reasons: `turn_denied`, `turn_guard_failed`, `result_denied`, `result_replaced`, `result_guard_failed`,
 `result_ambiguous`. No arguments, content, message or replacement text is ever written. A failed insert is logged at `ERROR` and never undoes the guard action; a replace that
 is outranked by a deny or a closed Failure is not audited (it did not happen).
 
@@ -1753,6 +1756,40 @@ containing `guard-withhold` (deny), `guard-redact` (replace with `[redacted by e
 and C17 checks it.
 
 **Compatibility.** An older coordinator refuses a manifest carrying `kubeclaw.on_tool_result`, `on_error` or `include_content`: register them only after the coordinator upgrade.
+
+## 5n-2. Reply hooks: vetoing or rewriting the reply
+
+`kubeclaw.on_turn_reply` (preferred) or `kubeclaw/on_turn_reply` lets a capability pass, deny or replace the model's reply before the user sees any of it. Declare it in `hooks` and serve a tool of the declared name; like every hook it is never shown to the model and never callable through the gateway. Core never inspects the text: the checking is yours.
+
+**Arguments.** `{"turn_kind": "inbound" | "scheduled" | "task_result", "reply": "<the whole turn's model text>", "text"?: "<the turn's user text>"}` (schema `crates/proto/schemas/hook-on-turn-reply-args.schema.json`). `reply` is exactly what the final message would carry (every model iteration of the turn, concatenated) and is `""` when the model produced only rich output. It is always sent: declaring the hook is the opt-in. `text` is sent only when your `hook_config` sets `include_text`, under the `on_turn_post` rule (the user's words, `""` for an attachment-only message, the schedule payload for a scheduled turn, absent for a task-result turn). The 8 MiB inline limit applies per row; a payload over it is a failure.
+
+**The verdict** is `_meta["kubeclaw/verdict"]` as in 5n-1:
+
+| Result | Effect |
+|---|---|
+| no verdict | pass: the reply is delivered as it is |
+| `"deny"`, optional `_meta["kubeclaw/user_message"]` | the reply is withheld; the user sees the text below (the message is sanitised and capped at 300 characters) |
+| `"replace"` with text blocks in `content` | the text blocks, joined with a newline, are the reply; non-empty, at most 65536 bytes |
+
+**What the user sees.** The delivered text is the text of a normal completed turn, not an error:
+
+| Case | Delivered text |
+|---|---|
+| deny with a usable `user_message` | `<cap>: <message>` |
+| deny without one | `<cap>: reply declined` |
+| a closed guard failed (timeout, transport error, `isError` without a verdict, unknown verdict, empty or oversize replacement, oversize payload) | `reply withheld: guard <cap> unavailable` |
+| two or more guards replaced | `reply withheld by <cap>` (the first replacing guard in name order) |
+| exactly one valid replace | your text |
+
+The `user_message` is third-party text shown to the user as plain text; the model never sees any of these (the turn is over). A deny outranks a closed failure, which outranks a replace. Every guard sees the original reply, and a replacement is trusted and not re-scanned by peers, so install at most one redacting guard per principal and bind a reply guard to every principal (a principal without `invoke capability:<name>` is not guarded).
+
+**Failure policy.** `on_error` is `"closed"` by default for this hook: a malfunction withholds the reply. A down closed reply guard withholds every covered reply, so use `"open"` (the original is delivered) for a best-effort filter.
+
+**Covered turns do not stream.** When any capability the principal can invoke declares the hook, the turn is covered: the coordinator sends no chunk at all (a channel that declared presence shows typing until the verdict), keeps the model's text out of the database until the verdict, and sends the reply once. Latency is the model time plus the largest hook budget. The reply guards are snapshotted before the first token: a hook registered, removed or reconfigured mid-turn changes nothing for that turn, and a principal revoked mid-turn still has its reply sent to the snapshotted reply hook.
+
+**History.** On a deny, a failure or a replace the turn's earlier assistant messages keep only their tool calls (they never regain their text) and the final message holds the delivered text, so history, export and the next turn's context hold what the user saw. Staged attachments and links are dropped (the hook judged text only). A cancel, a timeout or an error during the phase leaves no model text in history. Not guarded: refused, failed, cancelled and timed-out endings (their texts are static platform text), and replies produced inside a capability's own gateway calls.
+
+**Audit.** Each non-pass outcome writes a `guard:<capability>` row: `reply_denied` (every deny), `reply_guard_failed` (every closed failure), `reply_replaced` (allow; exactly one replacement that took effect) and `reply_ambiguous` (one row per replacing guard when two or more replace). Reply text, messages and replacements are never written. Reference triggers in `capability-echo`: `reply-deny`, `reply-redact`, `reply-fail`, `reply-sleep`.
 
 ## 6. What to expect
 

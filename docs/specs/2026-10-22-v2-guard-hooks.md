@@ -31,7 +31,7 @@ Goals:
 
 Non-goals:
 - Rewriting user input. A guard can only veto a message; it never supplies replacement text for it.
-- A pre-send reply veto (G10b). Reply text is already streamed to the channel before any reply hook could run.
+- Superseded: pre-send reply veto is `kubeclaw.on_turn_reply` (2026-10-23-v2-hook-extensions.md); covered turns do not stream.
 - Guarding traffic inside workloads or the workload gateway (`/mcp`, `/v1/messages`): see section 9.
 - Sending tool arguments to guards.
 - Scanning, classification or any content logic in core.
@@ -340,7 +340,7 @@ docs list the reason vocabulary.
 - The workload gateway: results a capability obtains through `/mcp` or `/v1/messages` (for example a summarising capability's
   sub-loops) are inside that capability and guards do not inspect them. What the capability returns to the coordinator is a
   capability tool result and IS guarded.
-- Reply text that the model has already streamed (G10b).
+- Superseded: pre-send reply veto is `kubeclaw.on_turn_reply` (2026-10-23-v2-hook-extensions.md); covered turns do not stream.
 - Core-authored refusals (section 6.2).
 
 ## 10. Reference vehicle: `reference/capability-echo`

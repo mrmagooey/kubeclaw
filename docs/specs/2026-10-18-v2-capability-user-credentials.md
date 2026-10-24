@@ -187,7 +187,7 @@ Guide subsection (section 6), the §5i header table row, a line in the registry 
 ## 10. Out of scope
 
 User-owned services (`/secret` services a user registers themselves) for capabilities; per-tool credential declaration;
-pod or audience binding of the token; hooks, tasks and gateway calls carrying user credentials; non-HTTP backends (#105).
+pod or audience binding of the token; tasks and gateway calls carrying user credentials; non-HTTP backends (#105). `on_turn_pre` (only) carries them since the hook-extensions spec, best effort and direct turns only.
 
 ## 11. Done when
 

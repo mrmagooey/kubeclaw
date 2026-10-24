@@ -19,7 +19,7 @@ fn assert_mentions(name: &str, doc: &str, needles: &[&str]) {
 }
 
 const NEW_ERROR: &str =
-    "hook_config include_text is only allowed on kubeclaw.on_turn_pre and kubeclaw.on_turn_post, not {hook}";
+    "hook_config include_text is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply and kubeclaw.on_turn_post, not {hook}";
 
 #[test]
 fn guides_document_the_on_turn_post_arguments_and_the_new_error_text() {
