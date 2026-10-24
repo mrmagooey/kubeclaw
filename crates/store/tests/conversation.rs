@@ -1,5 +1,5 @@
 use kubeclaw_store::conversation::{
-    append_message, find_tool_use_name, has_no_messages, insert_summary_if_newer, load_context,
+    append_message, find_tool_use_name, finish_assistant_rows, has_no_messages, insert_summary_if_newer, load_context,
     load_conversation,
     load_message, load_or_create_conversation, ConversationId, Role,
 };
@@ -439,4 +439,88 @@ async fn has_no_messages_is_true_only_for_a_conversation_with_no_rows() {
     assert!(!has_no_messages(&pool, conv).await.unwrap());
     let other = load_or_create_conversation(&pool, "chan-1", "C-2").await.unwrap();
     assert!(has_no_messages(&pool, other).await.unwrap(), "per conversation");
+}
+
+async fn text_of(pool: &PgPool, id: i64) -> serde_json::Value {
+    sqlx::query_scalar("SELECT content FROM message WHERE id = $1").bind(id).fetch_one(pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn finish_assistant_rows_restores_rows_and_inserts_the_final_row_in_one_step() {
+    let (pool, _c) = test_pool().await;
+    seed_channel_instance(&pool, "chan-1").await;
+    let conv = load_or_create_conversation(&pool, "chan-1", "C-1").await.unwrap();
+    let tool_use = serde_json::json!([{"type": "tool_use", "id": "c1", "name": "t", "input": {}}]);
+    let held = append_message(&pool, conv, "assistant", &tool_use, Some(7)).await.unwrap();
+    let full = serde_json::json!([{"type": "text", "text": "before"}, {"type": "tool_use", "id": "c1", "name": "t", "input": {}}]);
+    let final_content = serde_json::json!([{"type": "text", "text": "after"}]);
+    let id = finish_assistant_rows(&pool, conv, &[(held, full.clone())], &final_content, Some(42)).await.unwrap();
+    assert_eq!(text_of(&pool, held).await, full, "the held row has its text block back");
+    assert_eq!(text_of(&pool, id).await, final_content);
+    let (role, pt): (String, Option<i32>) = sqlx::query_as("SELECT role, prompt_tokens FROM message WHERE id = $1").bind(id).fetch_one(&pool).await.unwrap();
+    assert_eq!((role.as_str(), pt), ("assistant", Some(42)));
+    assert!(id > held, "the final row is inserted after the held one");
+    // no restores: only the final row is inserted (the redaction path)
+    let id2 = finish_assistant_rows(&pool, conv, &[], &final_content, None).await.unwrap();
+    assert!(id2 > id);
+    assert_eq!(text_of(&pool, held).await, full, "untouched");
+}
+
+#[tokio::test]
+async fn finish_assistant_rows_scopes_the_update_to_the_conversation_and_the_assistant_role() {
+    let (pool, _c) = test_pool().await;
+    seed_channel_instance(&pool, "chan-1").await;
+    let a = load_or_create_conversation(&pool, "chan-1", "A").await.unwrap();
+    let b = load_or_create_conversation(&pool, "chan-1", "B").await.unwrap();
+    let orig = serde_json::json!([{"type": "tool_use", "id": "x", "name": "t", "input": {}}]);
+    let in_b = append_message(&pool, b, "assistant", &orig, None).await.unwrap();
+    let tool_row = append_message(&pool, a, "tool", &serde_json::json!([{"type": "tool_result", "tool_use_id": "x", "content": "r"}]), None).await.unwrap();
+    let tool_before = text_of(&pool, tool_row).await;
+    let overwrite = serde_json::json!([{"type": "text", "text": "OVERWRITE"}]);
+    finish_assistant_rows(&pool, a, &[(in_b, overwrite.clone()), (tool_row, overwrite.clone())], &serde_json::json!([]), None).await.unwrap();
+    assert_eq!(text_of(&pool, in_b).await, orig, "another conversation's row is not touched");
+    assert_eq!(text_of(&pool, tool_row).await, tool_before, "a non-assistant row is not touched");
+}
+
+#[tokio::test]
+async fn finish_assistant_rows_tolerates_an_erased_row() {
+    let (pool, _c) = test_pool().await;
+    seed_channel_instance(&pool, "chan-1").await;
+    let conv = load_or_create_conversation(&pool, "chan-1", "C-1").await.unwrap();
+    let id = finish_assistant_rows(&pool, conv, &[(9_999_999, serde_json::json!([{"type": "text", "text": "gone"}]))], &serde_json::json!([{"type": "text", "text": "ok"}]), None)
+        .await
+        .expect("a row erased meanwhile updates zero rows and is not an error");
+    assert_eq!(text_of(&pool, id).await, serde_json::json!([{"type": "text", "text": "ok"}]));
+}
+
+#[tokio::test]
+async fn finish_assistant_rows_rolls_both_steps_back_when_the_insert_fails() {
+    let (pool, _c) = test_pool().await;
+    seed_channel_instance(&pool, "chan-1").await;
+    let conv = load_or_create_conversation(&pool, "chan-1", "C-1").await.unwrap();
+    let orig = serde_json::json!([{"type": "tool_use", "id": "c1", "name": "t", "input": {}}]);
+    let held = append_message(&pool, conv, "assistant", &orig, None).await.unwrap();
+    // a trigger that refuses exactly the final row below
+    sqlx::query("CREATE FUNCTION boom() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'boom'; END; $$ LANGUAGE plpgsql").execute(&pool).await.unwrap();
+    sqlx::query("CREATE TRIGGER boom_trg BEFORE INSERT ON message FOR EACH ROW WHEN (NEW.content::text LIKE '%BOOM%') EXECUTE FUNCTION boom()").execute(&pool).await.unwrap();
+    let restored = serde_json::json!([{"type": "text", "text": "restored"}]);
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM message").fetch_one(&pool).await.unwrap();
+    let err = finish_assistant_rows(&pool, conv, &[(held, restored)], &serde_json::json!([{"type": "text", "text": "BOOM"}]), None).await;
+    assert!(err.is_err());
+    assert_eq!(text_of(&pool, held).await, orig, "the restore was rolled back with the failed insert");
+    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM message").fetch_one(&pool).await.unwrap();
+    assert_eq!(before, after);
+}
+
+#[tokio::test]
+async fn finish_assistant_rows_scrubs_nul_bytes_like_append_message() {
+    let (pool, _c) = test_pool().await;
+    seed_channel_instance(&pool, "chan-1").await;
+    let conv = load_or_create_conversation(&pool, "chan-1", "C-1").await.unwrap();
+    let held = append_message(&pool, conv, "assistant", &serde_json::json!([]), None).await.unwrap();
+    let nul = serde_json::json!([{"type": "text", "text": "a\u{0}b"}]);
+    let id = finish_assistant_rows(&pool, conv, &[(held, nul.clone())], &nul, None).await.expect("a NUL in a hook's replacement must not fail the turn");
+    let want = serde_json::json!([{"type": "text", "text": "a\u{FFFD}b"}]);
+    assert_eq!(text_of(&pool, id).await, want);
+    assert_eq!(text_of(&pool, held).await, want);
 }
