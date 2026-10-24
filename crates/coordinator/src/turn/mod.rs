@@ -2027,7 +2027,7 @@ async fn run_turn_body(
                     tool_calls.push((id, name, arguments));
                 }
                 StreamEvent::End { .. } => {}
-                StreamEvent::Usage { input_tokens } => {
+                StreamEvent::Usage { input_tokens, .. } => {
                     // Saturating, not wrapping: `prompt_tokens` is `i32` in
                     // the store (spec T1), and a `u32` input_tokens count
                     // above `i32::MAX` must clamp rather than go negative.

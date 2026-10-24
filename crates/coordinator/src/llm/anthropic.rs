@@ -459,6 +459,7 @@ fn decode_sse_event(
             }
             Ok(Some(StreamEvent::Usage {
                 input_tokens: u32::try_from(total).unwrap_or(u32::MAX),
+                output_tokens: None,
             }))
         }
         "message_delta" => {
@@ -493,6 +494,61 @@ fn check_buffer_within_cap(buf: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Per-stream decoder state beside the tool-call accumulator: the input total `message_start` reported, which a later
+/// `message_delta` re-reports with its output count. `None` = no usable usage in the current message.
+#[derive(Default)]
+struct DecodeState {
+    tool_blocks: HashMap<u64, ToolBlockState>,
+    input_total: Option<u32>,
+}
+
+/// The `type` and, for a `message_delta`, the valid non-negative `usage.output_tokens` of one event block (saturating at
+/// `u32::MAX`); both `None` when the block has no readable `data:` line.
+fn message_kind_and_output(block: &str) -> (Option<String>, Option<u32>) {
+    let Some(line) = block
+        .lines()
+        .find_map(|l| l.strip_prefix("data: ").or_else(|| l.strip_prefix("data:")))
+    else {
+        return (None, None);
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+        return (None, None);
+    };
+    let kind = v.get("type").and_then(|t| t.as_str()).map(str::to_string);
+    let output = (kind.as_deref() == Some("message_delta"))
+        .then(|| v["usage"]["output_tokens"].as_u64())
+        .flatten()
+        .map(|n| u32::try_from(n).unwrap_or(u32::MAX));
+    (kind, output)
+}
+
+/// `decode_sse_event` plus the usage that spans two events: before a `message_delta`'s `End`, an output-token `Usage` carrying the
+/// input total `message_start` reported. A malformed output count, or a message with no usable input total, adds nothing.
+fn decode_sse_events(block: &str, st: &mut DecodeState) -> anyhow::Result<Vec<StreamEvent>> {
+    let decoded = decode_sse_event(block, &mut st.tool_blocks)?;
+    let (kind, output) = message_kind_and_output(block);
+    let mut out = Vec::new();
+    match kind.as_deref() {
+        Some("message_start") => {
+            st.input_total = match &decoded {
+                Some(StreamEvent::Usage { input_tokens, .. }) => Some(*input_tokens),
+                _ => None,
+            };
+        }
+        Some("message_delta") => {
+            if let (Some(input), Some(n)) = (st.input_total, output) {
+                out.push(StreamEvent::Usage {
+                    input_tokens: input,
+                    output_tokens: Some(n),
+                });
+            }
+        }
+        _ => {}
+    }
+    out.extend(decoded);
+    Ok(out)
+}
+
 /// Turns the raw byte stream of an SSE HTTP response into a `StreamEvent`
 /// stream: buffer bytes, split on the blank line that terminates each SSE
 /// event, hand each block to `decode_sse_event`.
@@ -502,14 +558,14 @@ fn sse_to_events(
     async_stream::try_stream! {
         use futures::StreamExt;
         let mut buf = String::new();
-        let mut tool_blocks: HashMap<u64, ToolBlockState> = HashMap::new();
+        let mut state = DecodeState::default();
         while let Some(chunk) = bytes.next().await {
             let chunk = chunk.map_err(|e| anyhow::anyhow!("reading broker response stream: {e}"))?;
             buf.push_str(&String::from_utf8_lossy(&chunk));
             check_buffer_within_cap(&buf)?;
             while let Some(pos) = buf.find("\n\n") {
                 let event_block: String = buf.drain(..pos + 2).collect();
-                if let Some(event) = decode_sse_event(&event_block, &mut tool_blocks)? {
+                for event in decode_sse_events(&event_block, &mut state)? {
                     yield event;
                 }
             }
@@ -1016,7 +1072,10 @@ mod tests {
         );
         assert_eq!(
             decode_sse_event(&ev, &mut blocks).unwrap(),
-            Some(StreamEvent::Usage { input_tokens: 123 })
+            Some(StreamEvent::Usage {
+                input_tokens: 123,
+                output_tokens: None
+            })
         );
     }
 
@@ -1031,7 +1090,10 @@ mod tests {
         );
         assert_eq!(
             decode_sse_event(&ev, &mut blocks).unwrap(),
-            Some(StreamEvent::Usage { input_tokens: 7 })
+            Some(StreamEvent::Usage {
+                input_tokens: 7,
+                output_tokens: None
+            })
         );
     }
 
@@ -1076,7 +1138,10 @@ mod tests {
         );
         assert_eq!(
             decode_sse_event(&ev, &mut blocks).unwrap(),
-            Some(StreamEvent::Usage { input_tokens: 100 })
+            Some(StreamEvent::Usage {
+                input_tokens: 100,
+                output_tokens: None
+            })
         );
     }
 
@@ -1164,6 +1229,124 @@ mod tests {
              error, not silently skipped",
         );
         assert!(err.to_string().contains("produced non-JSON arguments"));
+    }
+
+    async fn events_of(blocks: &[(&str, serde_json::Value)]) -> Vec<StreamEvent> {
+        use futures::StreamExt;
+        let body: String = blocks
+            .iter()
+            .map(|(n, v)| format!("event: {n}\ndata: {v}\n\n"))
+            .collect();
+        let bytes = futures::stream::iter(vec![Ok::<_, reqwest::Error>(bytes::Bytes::from(body))]);
+        let mut s = Box::pin(sse_to_events(bytes));
+        let mut out = Vec::new();
+        while let Some(e) = s.next().await {
+            out.push(e.expect("a well-formed stream"));
+        }
+        out
+    }
+    fn start(usage: serde_json::Value) -> (&'static str, serde_json::Value) {
+        (
+            "message_start",
+            serde_json::json!({"type": "message_start", "message": {"id": "m", "usage": usage}}),
+        )
+    }
+    fn delta(usage: Option<serde_json::Value>) -> (&'static str, serde_json::Value) {
+        let mut v =
+            serde_json::json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}});
+        if let Some(u) = usage {
+            v["usage"] = u;
+        }
+        ("message_delta", v)
+    }
+    fn usage(input: u32, output: Option<u32>) -> StreamEvent {
+        StreamEvent::Usage {
+            input_tokens: input,
+            output_tokens: output,
+        }
+    }
+    fn end() -> StreamEvent {
+        StreamEvent::End {
+            stop_reason: "end_turn".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn message_delta_output_tokens_yield_a_usage_before_the_end_with_the_remembered_input() {
+        let got = events_of(&[
+            start(serde_json::json!({"input_tokens": 100, "cache_creation_input_tokens": 20, "cache_read_input_tokens": 3, "output_tokens": 1})),
+            delta(Some(serde_json::json!({"output_tokens": 214}))),
+        ])
+        .await;
+        assert_eq!(
+            got,
+            vec![usage(123, None), usage(123, Some(214)), end()],
+            "the message_start output count is a placeholder"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_absent_or_malformed_output_tokens_yields_only_the_end() {
+        for bad in [
+            None,
+            Some(serde_json::json!({})),
+            Some(serde_json::json!({"output_tokens": -1})),
+            Some(serde_json::json!({"output_tokens": 1.5})),
+            Some(serde_json::json!({"output_tokens": "7"})),
+            Some(serde_json::json!({"output_tokens": null})),
+            Some(serde_json::json!("oops")),
+        ] {
+            let got = events_of(&[
+                start(serde_json::json!({"input_tokens": 100})),
+                delta(bad.clone()),
+            ])
+            .await;
+            assert_eq!(got, vec![usage(100, None), end()], "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_malformed_message_start_usage_adds_no_output_event() {
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({"input_tokens": -1}),
+            serde_json::json!({"input_tokens": 100.5}),
+            serde_json::json!("oops"),
+            serde_json::json!(null),
+        ] {
+            let got = events_of(&[
+                start(bad.clone()),
+                delta(Some(serde_json::json!({"output_tokens": 9}))),
+            ])
+            .await;
+            assert_eq!(
+                got,
+                vec![end()],
+                "{bad}: no usable input, so the call reports no usage at all"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_output_count_beyond_u32_saturates() {
+        let got = events_of(&[
+            start(serde_json::json!({"input_tokens": 1})),
+            delta(Some(serde_json::json!({"output_tokens": 5_000_000_000u64}))),
+        ])
+        .await;
+        assert_eq!(got[1], usage(1, Some(u32::MAX)));
+    }
+
+    #[tokio::test]
+    async fn the_remembered_input_does_not_leak_into_a_second_message() {
+        let got = events_of(&[
+            start(serde_json::json!({"input_tokens": 50})),
+            delta(Some(serde_json::json!({"output_tokens": 5}))),
+            start(serde_json::json!({})), // a second message_start with no usable usage
+            delta(Some(serde_json::json!({"output_tokens": 6}))),
+        ])
+        .await;
+        assert_eq!(got, vec![usage(50, None), usage(50, Some(5)), end(), end()]);
     }
 }
 

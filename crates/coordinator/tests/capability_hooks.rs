@@ -997,7 +997,7 @@ mod turn_pre_args {
 
     fn reply() -> Vec<StreamEvent> {
         vec![
-            StreamEvent::Usage { input_tokens: 10 },
+            StreamEvent::Usage { input_tokens: 10, output_tokens: None },
             StreamEvent::TextDelta("ok".to_string()),
             StreamEvent::End {
                 stop_reason: "end_turn".into(),
@@ -1233,7 +1233,7 @@ mod turn_post_args {
 
     fn reply() -> Vec<StreamEvent> {
         vec![
-            StreamEvent::Usage { input_tokens: 10 },
+            StreamEvent::Usage { input_tokens: 10, output_tokens: None },
             StreamEvent::TextDelta("ok".to_string()),
             StreamEvent::End {
                 stop_reason: "end_turn".into(),
