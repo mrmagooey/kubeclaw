@@ -11,6 +11,7 @@ use std::time::Duration;
 use common::{done, grant_both, insert_user, rich_deps, turn_ctx};
 use kubeclaw_coordinator::capability::{CallContext, CallOutcome, UserCredentialToken};
 use kubeclaw_coordinator::ids::TurnId;
+use kubeclaw_coordinator::jobs::{FakeJobRunner, JobResult};
 use kubeclaw_coordinator::llm::{CompletionRequest, FakeLlm, StreamEvent};
 use kubeclaw_coordinator::turn::context::SUMMARIZE_SYSTEM_PROMPT;
 use kubeclaw_coordinator::turn::control::{
@@ -1681,4 +1682,358 @@ async fn mid_turn_compaction_summarises_a_prefix_that_contains_a_held_row_withou
         after.contains("HELD-A") && after.contains("HELD-B"),
         "Pass restores a row even if it was folded into a summary"
     );
+}
+
+// ---------- on_turn_post metadata ----------
+
+const RES: &str = "kubeclaw.on_tool_result";
+
+fn meta_spec(name: &'static str, include_metadata: bool) -> GuardSpec {
+    GuardSpec {
+        name,
+        hooks: &[POST],
+        hook_config: json!({POST: {"include_metadata": include_metadata}}),
+        granted: true,
+    }
+}
+fn post_args(w: &W, name: &str) -> Value {
+    args_to(w, &ep(name))
+        .last()
+        .cloned()
+        .expect("an on_turn_post call")
+}
+fn calls(list: &[(&str, &str)]) -> Vec<StreamEvent> {
+    let mut v: Vec<StreamEvent> = list
+        .iter()
+        .map(|(id, name)| StreamEvent::ToolCall {
+            id: (*id).into(),
+            name: (*name).into(),
+            arguments: json!({}),
+        })
+        .collect();
+    v.push(StreamEvent::End {
+        stop_reason: "tool_use".into(),
+    });
+    v
+}
+fn usage(input: u32, output: Option<u32>) -> StreamEvent {
+    StreamEvent::Usage {
+        input_tokens: input,
+        output_tokens: output,
+    }
+}
+/// `[(name, source, outcome)]` of a report's tools, asserting every duration is an integer.
+fn tool_triples(report: &Value) -> Vec<(String, String, String)> {
+    report["tools"]
+        .as_array()
+        .expect("tools is always present for an opted-in row")
+        .iter()
+        .map(|t| {
+            assert!(t["duration_ms"].is_u64(), "{t}");
+            (
+                t["name"].as_str().unwrap().into(),
+                t["source"].as_str().unwrap().into(),
+                t["outcome"].as_str().unwrap().into(),
+            )
+        })
+        .collect()
+}
+fn t3(n: &str, s: &str, o: &str) -> (String, String, String) {
+    (n.into(), s.into(), o.into())
+}
+fn full_cap() -> FakeCapability {
+    let tools = ["peek", "fail", "send", "read"].map(|n| McpTool {
+        name: n.into(),
+        description: "d".into(),
+        input_schema: json!({"type": "object"}),
+    });
+    FakeCapability::new(
+        tools.to_vec(),
+        HashMap::from([
+            ("peek".to_string(), ok(text("peeked"))),
+            (
+                "fail".to_string(),
+                CallResult {
+                    content: text("it failed"),
+                    is_error: true,
+                },
+            ),
+            ("send".to_string(), ok(text("sent"))),
+            ("read".to_string(), ok(text("read"))),
+        ]),
+    )
+}
+fn post_ok(c: FakeCapability, names: &[&str]) -> FakeCapability {
+    names.iter().fold(c, |c, n| {
+        c.with_endpoint_answer(&ep(n), POST, ok(json!([])), None)
+    })
+}
+
+#[tokio::test]
+async fn an_opted_in_row_gets_every_tool_outcome_and_an_unopted_row_gets_the_two_base_keys() {
+    let guards = [
+        meta_spec("gm", true),
+        meta_spec("gq", false),
+        GuardSpec {
+            name: "vault",
+            hooks: &[],
+            hook_config: json!({}),
+            granted: true,
+        },
+    ];
+    let cap = Arc::new(post_ok(full_cap(), &["gm", "gq"]));
+    let probe = Probe::new(cap.clone());
+    let script = vec![
+        {
+            let mut v = vec![usage(100, None), usage(100, Some(7))];
+            v.extend(calls(&[
+                ("k1", "mail__peek"),
+                ("k2", "mail__fail"),
+                ("k3", "nope__nothing"),
+                ("k4", "vault__read"),
+                ("k5", "mail__send"),
+            ]));
+            v
+        },
+        vec![
+            usage(200, None),
+            StreamEvent::TextDelta("done".into()),
+            StreamEvent::End {
+                stop_reason: "end_turn".into(),
+            },
+        ],
+    ];
+    let w = world_full(
+        FakeLlm::scripted(script),
+        &guards,
+        cap,
+        Some(probe.clone() as Arc<dyn CapabilityClient>),
+        false,
+        |_| {},
+    )
+    .await;
+    probe.pool.set(w.pool.clone()).unwrap();
+    sqlx::query(
+        "UPDATE capability_manifest SET approval_tools = '[\"send\"]'::jsonb WHERE name = 'mail'",
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    // the first tool call revokes vault AFTER the tool list was built: step 9 re-authorization then refuses vault__read
+    probe
+        .sql_on_peek
+        .lock()
+        .unwrap()
+        .push("DELETE FROM role_permission WHERE resource = 'capability:vault'".into());
+    say(&w, "c1", "t-1", "go").await.unwrap();
+
+    let report = post_args(&w, "gm");
+    assert_eq!(
+        tool_triples(&report),
+        vec![
+            t3("mail__peek", "capability", "ok"),
+            t3("mail__fail", "capability", "error"),
+            t3(UNKNOWN, "unknown", "refused"),
+            t3("vault__read", "capability", "denied"),
+            t3("mail__send", "capability", "denied"), // an approval refusal (PromptFailed: this sink cannot deliver a prompt)
+        ]
+    );
+    assert_eq!(
+        report["usage"],
+        json!({"input_tokens": 300, "output_tokens": 7, "model_calls": 2}),
+        "call 2 reported no output tokens"
+    );
+    assert_eq!(
+        (report["turn_kind"].as_str(), report["outcome"].as_str()),
+        (Some("inbound"), Some("completed"))
+    );
+    let wire = report.to_string();
+    for secret in [
+        "nope__nothing",
+        "peeked",
+        "it failed",
+        "sent",
+        "\"text\"",
+        "\"reply\"",
+    ] {
+        assert!(
+            !wire.contains(secret),
+            "metadata is content-free; found {secret} in {wire}"
+        );
+    }
+    kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnTurnPostArgs, &report).unwrap();
+    assert_eq!(
+        post_args(&w, "gq"),
+        json!({"turn_kind": "inbound", "outcome": "completed"}),
+        "no opt-in: the two base keys only"
+    );
+}
+const UNKNOWN: &str = "kubeclaw/unknown_tool";
+
+#[tokio::test]
+async fn withheld_beats_error_and_a_replaced_error_stays_an_error() {
+    // a deny guard on tool results: every dispatched result is withheld, an isError one too
+    let guards = [
+        meta_spec("gm", true),
+        GuardSpec {
+            name: "gt",
+            hooks: &[RES],
+            hook_config: json!({}),
+            granted: true,
+        },
+    ];
+    let cap = post_ok(full_cap(), &["gm"]).with_endpoint_answer(
+        &ep("gt"),
+        RES,
+        ok(json!([])),
+        Some(json!({"kubeclaw/verdict": "deny"})),
+    );
+    let w = world(
+        vec![
+            calls(&[("k1", "mail__fail"), ("k2", "mail__peek")]),
+            say_text("done"),
+        ],
+        &guards,
+        cap,
+    )
+    .await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    assert_eq!(
+        tool_triples(&post_args(&w, "gm")),
+        vec![
+            t3("mail__fail", "capability", "withheld"),
+            t3("mail__peek", "capability", "withheld")
+        ]
+    );
+    // a replace guard: the ORIGINAL result's isError decides
+    let cap = post_ok(full_cap(), &["gm"]).with_endpoint_answer(
+        &ep("gt"),
+        RES,
+        ok(text("[x]")),
+        Some(json!({"kubeclaw/verdict": "replace"})),
+    );
+    let w = world(
+        vec![
+            calls(&[("k1", "mail__fail"), ("k2", "mail__peek")]),
+            say_text("done"),
+        ],
+        &guards,
+        cap,
+    )
+    .await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    assert_eq!(
+        tool_triples(&post_args(&w, "gm")),
+        vec![
+            t3("mail__fail", "capability", "error"),
+            t3("mail__peek", "capability", "ok")
+        ],
+        "Replaced-from-error is error, Replaced-from-success is ok"
+    );
+}
+
+#[tokio::test]
+async fn a_registry_tool_reports_the_registry_source() {
+    let cap = post_ok(full_cap(), &["gm"]);
+    let canned = HashMap::from([(
+        "reg_tool".to_string(),
+        JobResult::Ok(json!({"content": [{"type": "text", "text": "r"}], "isError": false})),
+    )]);
+    let w = world_full(
+        FakeLlm::scripted(vec![calls(&[("k1", "reg_tool")]), say_text("done")]),
+        &[meta_spec("gm", true)],
+        Arc::new(cap),
+        None,
+        false,
+        |d| d.jobs = Arc::new(FakeJobRunner::new(canned)),
+    )
+    .await;
+    common::insert_tool(&w.pool, "reg_tool").await;
+    grant_both(&w.pool, &w.alice, CHAN, "tool:reg_tool").await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    assert_eq!(
+        tool_triples(&post_args(&w, "gm")),
+        vec![t3("reg_tool", "registry", "ok")]
+    );
+}
+
+#[tokio::test]
+async fn more_than_sixty_four_calls_keep_the_first_sixty_four_and_flag_the_truncation() {
+    let seventy: Vec<(String, &str)> = (0..70).map(|i| (format!("k{i}"), "mail__peek")).collect();
+    let refs: Vec<(&str, &str)> = seventy.iter().map(|(a, b)| (a.as_str(), *b)).collect();
+    let w = world(
+        vec![calls(&refs), say_text("done")],
+        &[meta_spec("gm", true)],
+        post_ok(full_cap(), &["gm"]),
+    )
+    .await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    let report = post_args(&w, "gm");
+    assert_eq!(report["tools"].as_array().unwrap().len(), 64);
+    assert_eq!(report["tools_truncated"], json!(true));
+    kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnTurnPostArgs, &report).unwrap();
+}
+
+#[tokio::test]
+async fn a_turn_refused_before_the_model_reports_no_tools_and_zero_model_calls() {
+    let guards = [
+        GuardSpec {
+            name: "gd",
+            hooks: &[PRE],
+            hook_config: json!({}),
+            granted: true,
+        },
+        meta_spec("gm", true),
+    ];
+    let cap = post_ok(full_cap(), &["gm"]).with_endpoint_answer(
+        &ep("gd"),
+        PRE,
+        ok(json!([])),
+        Some(json!({"kubeclaw/verdict": "deny"})),
+    );
+    let w = world(vec![], &guards, cap).await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    assert!(w.llm.requests().is_empty(), "the model never ran");
+    assert_eq!(
+        post_args(&w, "gm"),
+        json!({"turn_kind": "inbound", "outcome": "refused", "tools": [], "usage": {"model_calls": 0}})
+    );
+}
+
+#[tokio::test]
+async fn a_model_error_after_the_first_call_still_counts_that_calls_usage() {
+    let cap = post_ok(full_cap(), &["gm"]);
+    let w = world_full(
+        FakeLlm::scripted_ending_in_error(vec![vec![
+            usage(500, None),
+            StreamEvent::TextDelta("partial".into()),
+        ]]),
+        &[meta_spec("gm", true)],
+        Arc::new(cap),
+        None,
+        false,
+        |_| {},
+    )
+    .await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    let report = post_args(&w, "gm");
+    assert_eq!(report["outcome"], "failed");
+    assert_eq!(
+        report["usage"],
+        json!({"input_tokens": 500, "model_calls": 1}),
+        "drop-safe: the call's usage seen so far is counted; no output count was reported"
+    );
+    assert_eq!(report["tools"], json!([]));
+}
+
+#[tokio::test]
+async fn no_usage_events_at_all_report_only_model_calls() {
+    let w = world(
+        vec![say_text("hi")],
+        &[meta_spec("gm", true)],
+        post_ok(full_cap(), &["gm"]),
+    )
+    .await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    assert_eq!(post_args(&w, "gm")["usage"], json!({"model_calls": 1}));
 }

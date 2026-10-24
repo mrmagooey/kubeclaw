@@ -927,12 +927,18 @@ pub async fn run_turn_post_hooks(
     args: serde_json::Value,
     text: Option<String>,
     reply: Option<String>,
+    metadata: Option<serde_json::Value>,
 ) -> anyhow::Result<Vec<HookRecord>> {
     run_phase(
         deps,
         ctx,
         HookKind::OnTurnPost,
-        Payload::TurnPost { args, text, reply },
+        Payload::TurnPost {
+            args,
+            text,
+            reply,
+            metadata,
+        },
     )
     .await
 }
@@ -942,12 +948,16 @@ pub fn turn_post_args(kind: TurnKind, outcome: &'static str) -> serde_json::Valu
     serde_json::json!({ "turn_kind": kind.as_str(), "outcome": outcome })
 }
 
-/// One row's `on_turn_post` arguments: `args`, plus `text` and `reply` only when the row opted in and each is present.
+/// One row's `on_turn_post` arguments: `args`, plus `text` and `reply` only when the row opted in with `include_text` and each is
+/// present, plus the members of `metadata` (`tools`, `usage`, `tools_truncated`) only when the row opted in with `include_metadata`.
+/// The two opt-ins are independent; metadata never carries text.
 pub(super) fn turn_post_row_payload(
     args: &serde_json::Value,
     text: Option<&str>,
     reply: Option<&str>,
+    metadata: Option<&serde_json::Value>,
     include_text: bool,
+    include_metadata: bool,
 ) -> serde_json::Value {
     let mut payload = args.clone();
     if include_text {
@@ -956,6 +966,11 @@ pub(super) fn turn_post_row_payload(
         }
         if let Some(r) = reply {
             payload["reply"] = serde_json::Value::String(r.to_string());
+        }
+    }
+    if let (true, Some(serde_json::Value::Object(m))) = (include_metadata, metadata) {
+        for (k, v) in m {
+            payload[k] = v.clone();
         }
     }
     payload
@@ -1067,11 +1082,13 @@ enum Payload<'a> {
         args: serde_json::Value,
         text: Option<String>,
     },
-    /// Built per row (never shared): `text` and `reply` reach only rows that opted in.
+    /// Built per row (never shared): `text` and `reply` reach only rows that opted in with `include_text`; `tools`/`usage` reach
+    /// only rows that opted in with `include_metadata`.
     TurnPost {
         args: serde_json::Value,
         text: Option<String>,
         reply: Option<String>,
+        metadata: Option<serde_json::Value>,
     },
     /// Built per row (never shared): `text` reaches only rows that opted in. The rows come from the plan, not from the manifests.
     TurnReply {
@@ -1182,12 +1199,19 @@ async fn run_phase(
                 false,
                 Vec::new(),
             ),
-            Payload::TurnPost { args, text, reply } => (
+            Payload::TurnPost {
+                args,
+                text,
+                reply,
+                metadata,
+            } => (
                 turn_post_row_payload(
                     args,
                     text.as_deref(),
                     reply.as_deref(),
+                    metadata.as_ref(),
                     row.hook_include_text(kind.hook()),
+                    row.hook_include_metadata(kind.hook()),
                 ),
                 false,
                 Vec::new(),
@@ -1592,23 +1616,62 @@ mod tests {
     #[test]
     fn post_text_and_reply_reach_only_the_row_that_opted_in() {
         let args = turn_post_args(TurnKind::Inbound, "completed");
-        let with = turn_post_row_payload(&args, Some("hi"), Some("yo"), true);
+        let with = turn_post_row_payload(&args, Some("hi"), Some("yo"), None, true, false);
         assert_eq!(
             (&with["text"], &with["reply"]),
             (&"hi".into(), &"yo".into())
         );
-        let without = turn_post_row_payload(&args, Some("hi"), Some("yo"), false);
+        let without = turn_post_row_payload(&args, Some("hi"), Some("yo"), None, false, false);
         assert_eq!(without, args);
         assert_eq!(
             args.as_object().unwrap().len(),
             2,
             "the shared args are untouched"
         );
-        let empty_reply = turn_post_row_payload(&args, None, Some(""), true);
+        let empty_reply = turn_post_row_payload(&args, None, Some(""), None, true, false);
         assert_eq!(empty_reply["reply"], "");
         assert!(empty_reply.get("text").is_none());
-        let none = turn_post_row_payload(&args, None, None, true);
+        let none = turn_post_row_payload(&args, None, None, None, true, false);
         assert_eq!(none, args);
+    }
+
+    #[test]
+    fn metadata_reaches_only_opted_in_rows_independently_of_text_and_matches_the_schema() {
+        let args = turn_post_args(TurnKind::Inbound, "completed");
+        let meta = serde_json::json!({
+            "tools": [{"name": "echo__echo", "source": "capability", "outcome": "ok", "duration_ms": 3}],
+            "usage": {"input_tokens": 5, "model_calls": 1}
+        });
+        let only_meta =
+            turn_post_row_payload(&args, Some("t"), Some("r"), Some(&meta), false, true);
+        assert_eq!(only_meta["tools"], meta["tools"]);
+        assert_eq!(only_meta["usage"], meta["usage"]);
+        assert!(
+            only_meta.get("text").is_none() && only_meta.get("reply").is_none(),
+            "metadata does not disclose text"
+        );
+        let only_text =
+            turn_post_row_payload(&args, Some("t"), Some("r"), Some(&meta), true, false);
+        assert!(only_text.get("tools").is_none() && only_text.get("usage").is_none());
+        assert_eq!(only_text["text"], "t");
+        assert_eq!(
+            turn_post_row_payload(&args, None, None, Some(&meta), false, false),
+            args,
+            "no opt-in: the two base keys"
+        );
+        assert_eq!(
+            turn_post_row_payload(&args, None, None, None, false, true),
+            args,
+            "nothing collected: nothing added"
+        );
+        for p in [
+            only_meta,
+            only_text,
+            turn_post_row_payload(&args, Some("t"), Some("r"), Some(&meta), true, true),
+        ] {
+            kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnTurnPostArgs, &p)
+                .unwrap_or_else(|e| panic!("{p}: {e}"));
+        }
     }
 
     #[test]
@@ -1621,8 +1684,14 @@ mod tests {
                     (None, Some("")),
                     (Some(""), Some("r")),
                 ] {
-                    let p =
-                        turn_post_row_payload(&turn_post_args(kind, outcome), text, reply, true);
+                    let p = turn_post_row_payload(
+                        &turn_post_args(kind, outcome),
+                        text,
+                        reply,
+                        None,
+                        true,
+                        false,
+                    );
                     kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnTurnPostArgs, &p)
                         .unwrap_or_else(|e| panic!("{p}: {e}"));
                 }

@@ -10,6 +10,7 @@ pub(crate) mod delegation;
 mod held;
 pub mod hooks;
 pub mod live;
+mod metrics;
 pub mod presence;
 pub mod read_message;
 pub mod rich;
@@ -699,7 +700,7 @@ async fn approval_gate(
 pub(crate) enum ToolCallOutcome {
     /// A refusal made BEFORE dispatch (task-result marker, quota, unknown tool, re-authorization, argument schema, approval):
     /// a fixed core string with no external input, never guarded.
-    Refused(serde_json::Value),
+    Refused(metrics::RefusalKind, serde_json::Value),
     /// Whatever dispatch returned, builtin / registry / capability results and their error mappings alike: guarded.
     Dispatched {
         result: serde_json::Value,
@@ -707,7 +708,8 @@ pub(crate) enum ToolCallOutcome {
     },
 }
 
-/// Everything from the `TASK_RESULT_TOOL` check through the approval gate. `Ok(Err(value))` is a pre-dispatch refusal.
+/// Everything from the `TASK_RESULT_TOOL` check through the approval gate. `Ok(Err((kind, value)))` is a pre-dispatch refusal:
+/// `Platform` for the platform's own rules, `Policy` for a decision about this principal (re-authorization, the approval gate).
 async fn admit_tool_call<'a>(
     deps: &TurnDeps,
     ctx: &TurnContext,
@@ -715,13 +717,16 @@ async fn admit_tool_call<'a>(
     name: &str,
     arguments: &serde_json::Value,
     approvals: &approval::TurnApprovals,
-) -> anyhow::Result<Result<&'a VisibleTool, serde_json::Value>> {
+) -> anyhow::Result<Result<&'a VisibleTool, (metrics::RefusalKind, serde_json::Value)>> {
     // The inert definition of the delivered-result marker (see the request build): never callable, never charged.
     if name == crate::task::TASK_RESULT_TOOL {
-        return Ok(Err(serde_json::json!({
-            "content": [{"type": "text", "text": crate::task::TASK_RESULT_TOOL_REFUSAL}],
-            "isError": true,
-        })));
+        return Ok(Err((
+            metrics::RefusalKind::Platform,
+            serde_json::json!({
+                "content": [{"type": "text", "text": crate::task::TASK_RESULT_TOOL_REFUSAL}],
+                "isError": true,
+            }),
+        )));
     }
     match quota::check_and_consume(
         &deps.pool,
@@ -733,29 +738,38 @@ async fn admit_tool_call<'a>(
     {
         QuotaDecision::Allow => {}
         QuotaDecision::Exceeded { retry_after_secs } => {
-            return Ok(Err(serde_json::json!({
-                "content": [{"type": "text", "text": format!("quota exceeded for tool_invocation; retry after {retry_after_secs}s")}],
-                "isError": true,
-            })));
+            return Ok(Err((
+                metrics::RefusalKind::Platform,
+                serde_json::json!({
+                    "content": [{"type": "text", "text": format!("quota exceeded for tool_invocation; retry after {retry_after_secs}s")}],
+                    "isError": true,
+                }),
+            )));
         }
         // fu-11: never render this as a numeric retry-after -- see
         // `quota::ANONYMOUS_DENIED_MESSAGE`'s own doc comment.
         QuotaDecision::AnonymousDenied => {
             tracing::warn!(reason = ANONYMOUS_NO_BUCKET_REASON, turn_id = %ctx.turn_id.0, instance_id = %ctx.channel_instance, "tool call refused: anonymous sender with no tool_invocation bucket");
-            return Ok(Err(serde_json::json!({
-                "content": [{"type": "text", "text": quota::ANONYMOUS_DENIED_MESSAGE}],
-                "isError": true,
-            })));
+            return Ok(Err((
+                metrics::RefusalKind::Platform,
+                serde_json::json!({
+                    "content": [{"type": "text", "text": quota::ANONYMOUS_DENIED_MESSAGE}],
+                    "isError": true,
+                }),
+            )));
         }
     }
 
     let Some(tool) = visible.iter().find(|t| t.name == name) else {
         // Reachable only if the model hallucinates a name it was never
         // shown -- step 6 never put it in `visible` in the first place.
-        return Ok(Err(serde_json::json!({
-            "content": [{"type": "text", "text": format!("unknown tool {name}")}],
-            "isError": true,
-        })));
+        return Ok(Err((
+            metrics::RefusalKind::Platform,
+            serde_json::json!({
+                "content": [{"type": "text", "text": format!("unknown tool {name}")}],
+                "isError": true,
+            }),
+        )));
     };
 
     // Step 9: re-authorize. Grants can change mid-conversation; step 6
@@ -772,10 +786,13 @@ async fn admit_tool_call<'a>(
         }
     };
     if !still_authorized {
-        return Ok(Err(serde_json::json!({
-            "content": [{"type": "text", "text": format!("tool {name} is no longer authorized for this principal")}],
-            "isError": true,
-        })));
+        return Ok(Err((
+            metrics::RefusalKind::Policy,
+            serde_json::json!({
+                "content": [{"type": "text", "text": format!("tool {name} is no longer authorized for this principal")}],
+                "isError": true,
+            }),
+        )));
     }
 
     // #102: the model's arguments are untrusted. A registry or capability tool is only dispatched with arguments
@@ -783,16 +800,19 @@ async fn admit_tool_call<'a>(
     // validate their own arguments in `call`.
     if !matches!(tool.source, ToolSource::Builtin(_)) {
         if let Err(message) = tool.args_check.check(name, &tool.input_schema, arguments) {
-            return Ok(Err(serde_json::json!({
-                "content": [{"type": "text", "text": message}],
-                "isError": true,
-            })));
+            return Ok(Err((
+                metrics::RefusalKind::Platform,
+                serde_json::json!({
+                    "content": [{"type": "text", "text": message}],
+                    "isError": true,
+                }),
+            )));
         }
     }
 
     if approval::gated(&tool.source) {
         if let Some(blocked) = approval_gate(deps, ctx, name, arguments, approvals).await {
-            return Ok(Err(blocked));
+            return Ok(Err((metrics::RefusalKind::Policy, blocked)));
         }
     }
     Ok(Ok(tool))
@@ -1139,7 +1159,7 @@ async fn run_one_tool_call(
 ) -> anyhow::Result<ToolCallOutcome> {
     let tool = match admit_tool_call(deps, ctx, visible, name, &arguments, approvals).await? {
         Ok(tool) => tool,
-        Err(refusal) => return Ok(ToolCallOutcome::Refused(refusal)),
+        Err((kind, refusal)) => return Ok(ToolCallOutcome::Refused(kind, refusal)),
     };
     let source = match &tool.source {
         ToolSource::Builtin(_) => hooks::ToolResultSource::Builtin,
@@ -1175,7 +1195,8 @@ async fn call_and_guard_tool(
     resolved: &HashMap<String, String>,
     approvals: &approval::TurnApprovals,
     guard_authz: &hooks::GuardAuthz,
-) -> anyhow::Result<serde_json::Value> {
+) -> anyhow::Result<(serde_json::Value, metrics::ToolRecord)> {
+    let (_, tool_source) = metrics::tool_identity(visible, name);
     let group_size = meta.group_size;
     match run_one_tool_call(
         deps,
@@ -1191,7 +1212,13 @@ async fn call_and_guard_tool(
     )
     .await?
     {
-        ToolCallOutcome::Refused(v) => Ok(v),
+        ToolCallOutcome::Refused(kind, v) => Ok((
+            v,
+            metrics::ToolRecord {
+                source: tool_source,
+                outcome: metrics::outcome_label(metrics::ToolPath::Refused(kind)),
+            },
+        )),
         ToolCallOutcome::Dispatched { result, source } => {
             let call = hooks::ToolResultCall {
                 tool: name,
@@ -1203,8 +1230,20 @@ async fn call_and_guard_tool(
                     group_size,
                 ),
             };
+            let original_is_error = hooks::result_is_error(&result);
             let verdict = hooks::run_tool_result_hooks(deps, ctx, &call, guard_authz).await?;
-            Ok(hooks::apply_verdict(result, verdict))
+            let withheld = matches!(verdict, hooks::ToolResultVerdict::Withheld(_));
+            let outcome = metrics::outcome_label(metrics::ToolPath::Dispatched {
+                original_is_error,
+                withheld,
+            });
+            Ok((
+                hooks::apply_verdict(result, verdict),
+                metrics::ToolRecord {
+                    source: tool_source,
+                    outcome,
+                },
+            ))
         }
     }
 }
@@ -2068,6 +2107,9 @@ async fn run_turn_body(
             max_tokens: 4096,
         };
         let mut stream = deps.llm.complete(req).await?;
+        trail.metrics().begin_call();
+        // Folds this call's usage into the turn totals when it drops, however the call ends (spec 4.7).
+        let mut call_usage = metrics::CallUsage::new(&trail.metrics);
 
         let mut turn_text = String::new();
         let mut tool_calls: Vec<(String, String, serde_json::Value)> = Vec::new();
@@ -2093,14 +2135,19 @@ async fn run_turn_body(
                     tool_calls.push((id, name, arguments));
                 }
                 StreamEvent::End { .. } => {}
-                StreamEvent::Usage { input_tokens, .. } => {
+                StreamEvent::Usage {
+                    input_tokens,
+                    output_tokens,
+                } => {
                     // Saturating, not wrapping: `prompt_tokens` is `i32` in
                     // the store (spec T1), and a `u32` input_tokens count
                     // above `i32::MAX` must clamp rather than go negative.
                     measured = Some(i32::try_from(input_tokens).unwrap_or(i32::MAX));
+                    call_usage.set(input_tokens, output_tokens);
                 }
             }
         }
+        drop(call_usage);
         final_text.push_str(&turn_text);
 
         // Anthropic's real content-block array for an assistant turn (Task
@@ -2186,7 +2233,8 @@ async fn run_turn_body(
             group_size: tool_calls.len(),
         };
         for (idx, (id, name, arguments)) in tool_calls.iter().enumerate() {
-            let result = match call_and_guard_tool(
+            let started = std::time::Instant::now();
+            let called = call_and_guard_tool(
                 deps,
                 ctx,
                 &visible,
@@ -2199,10 +2247,26 @@ async fn run_turn_body(
                 &approvals,
                 &guard_authz,
             )
-            .await
-            {
-                Ok(result) => result,
+            .await;
+            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let (reported_name, tool_source) = metrics::tool_identity(&visible, name);
+            let result = match called {
+                Ok((result, rec)) => {
+                    trail.metrics().record_tool(
+                        reported_name,
+                        rec.source,
+                        rec.outcome,
+                        duration_ms,
+                    );
+                    result
+                }
                 Err(e) => {
+                    trail.metrics().record_tool(
+                        reported_name,
+                        tool_source,
+                        metrics::ToolOutcomeLabel::Error,
+                        duration_ms,
+                    );
                     // Follow-up #18: the assistant row above is already
                     // persisted with a `tool_use` block for every id in
                     // `tool_calls` -- if this `?` were allowed to propagate
@@ -2581,6 +2645,7 @@ async fn run_turn_inner(
         hooks::turn_post_args(ctx.kind, end_outcome),
         post_text,
         post_reply,
+        Some(trail.metadata()),
     )
     .await
     {
@@ -2956,9 +3021,18 @@ pub struct FinishedInjection {
 struct TurnTrail {
     rows: std::sync::Mutex<Vec<i64>>,
     presence: std::sync::Mutex<Option<presence::PresenceGuard>>,
+    /// Tool outcomes and usage for an opted-in `on_turn_post` (spec 4.6, 4.7). Outlives a dropped body.
+    metrics: std::sync::Mutex<metrics::TurnMetrics>,
 }
 
 impl TurnTrail {
+    fn metrics(&self) -> std::sync::MutexGuard<'_, metrics::TurnMetrics> {
+        self.metrics.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    /// The `tools` / `usage` / `tools_truncated` members the opted-in `on_turn_post` rows get.
+    fn metadata(&self) -> serde_json::Value {
+        self.metrics().to_json()
+    }
     fn set_presence(&self, g: Option<presence::PresenceGuard>) {
         *self.presence.lock().unwrap_or_else(|p| p.into_inner()) = g;
     }

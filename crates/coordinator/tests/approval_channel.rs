@@ -380,6 +380,53 @@ async fn deny_reply_and_model_text() {
 }
 
 #[tokio::test]
+async fn a_declined_approval_is_reported_to_an_opted_in_post_hook_as_denied() {
+    const POST: &str = "kubeclaw.on_turn_post";
+    let mut h = H::start(gated_script(), Duration::from_secs(60)).await;
+    // an opted-in on_turn_post capability, reachable for alice on this (unverified) channel
+    common::seed_capability(&h.pool, "gm", "http://gm.test/mcp", &[POST]).await;
+    sqlx::query("UPDATE capability_manifest SET hook_config = $1 WHERE name = 'gm'")
+        .bind(json!({POST: {"include_metadata": true}}))
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO role_permission (role_id, verb, resource) SELECT id, 'invoke', 'capability:gm' FROM role WHERE name = 'unverified-ceiling'")
+        .execute(&h.pool).await.unwrap();
+    common::grant_both(
+        &h.pool,
+        &kubeclaw_store::PrincipalId(h.alice),
+        &h.instance,
+        "capability:gm",
+    )
+    .await;
+    let code = h.go(NATIVE, "c1", ConversationKind::Direct).await;
+    h.say(NATIVE, "c1", "k2", &format!("/deny {code}")).await;
+    h.wait_end(|e| e.text == "done").await;
+    let report = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let seen: Vec<_> = h
+                .cap
+                .arguments()
+                .into_iter()
+                .filter(|(e, a)| e == "http://gm.test/mcp" && a.get("outcome").is_some())
+                .collect();
+            if let Some((_, a)) = seen.last() {
+                return a.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("an on_turn_post call");
+    assert_eq!(
+        report["tools"],
+        json!([{"name": "mail__send", "source": "capability", "outcome": "denied",
+                "duration_ms": report["tools"][0]["duration_ms"]}])
+    );
+    assert!(report["tools"][0]["duration_ms"].is_u64());
+}
+
+#[tokio::test]
 async fn every_non_match_gets_the_identical_error() {
     let mut h = H::start(gated_script(), Duration::from_secs(60)).await;
     let code = h.go(NATIVE, "c1", ConversationKind::Direct).await;
