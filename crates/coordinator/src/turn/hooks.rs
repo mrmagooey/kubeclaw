@@ -5,7 +5,7 @@
 //! filters every `kubeclaw/`-prefixed name out of the model-visible list;
 //! this module is the only caller of those same names).
 //!
-//! The failure policy is per ROW for the two guard kinds (`on_turn_pre`, `on_tool_result`): `hook_config.on_error`
+//! The failure policy is per ROW for the three guard kinds (`on_turn_pre`, `on_tool_result`, `on_turn_reply`): `hook_config.on_error`
 //! (`open` | `closed`, the kind's default when unset) says what a malfunction does, while a `deny` verdict vetoes under
 //! either policy (guard-hooks spec 3.3-3.4). It stays fixed per KIND for the others, by architecture §6.3: `on_attachment`
 //! *transforms* content (e.g. audio -> transcription), so a broken one fails the turn -- "an agent silently receiving an
@@ -32,6 +32,7 @@ pub enum HookKind {
     OnTurnPre,
     OnTurnPost,
     OnToolResult,
+    OnTurnReply,
 }
 
 impl HookKind {
@@ -41,6 +42,7 @@ impl HookKind {
             HookKind::OnTurnPre => "kubeclaw/on_turn_pre",
             HookKind::OnTurnPost => "kubeclaw/on_turn_post",
             HookKind::OnToolResult => "kubeclaw/on_tool_result",
+            HookKind::OnTurnReply => "kubeclaw/on_turn_reply",
         }
     }
 
@@ -52,13 +54,17 @@ impl HookKind {
             HookKind::OnTurnPre => H::OnTurnPre,
             HookKind::OnTurnPost => H::OnTurnPost,
             HookKind::OnToolResult => H::OnToolResult,
+            HookKind::OnTurnReply => H::OnTurnReply,
         }
     }
 
-    /// The two guard kinds: a malfunction is judged per row (`on_error`), a verdict can veto. Policy is fixed `Closed` for
+    /// The three guard kinds: a malfunction is judged per row (`on_error`), a verdict can veto. Policy is fixed `Closed` for
     /// `on_attachment` and fixed `Open` for `on_turn_post` (`row_policy`).
     pub fn is_guard(&self) -> bool {
-        matches!(self, HookKind::OnTurnPre | HookKind::OnToolResult)
+        matches!(
+            self,
+            HookKind::OnTurnPre | HookKind::OnToolResult | HookKind::OnTurnReply
+        )
     }
 }
 
@@ -67,7 +73,9 @@ fn row_policy(kind: HookKind, row: &kubeclaw_store::capability::CapabilityRow) -
     match kind {
         HookKind::OnAttachment => OnError::Closed,
         HookKind::OnTurnPost => OnError::Open,
-        HookKind::OnTurnPre | HookKind::OnToolResult => row.hook_on_error(kind.hook()),
+        HookKind::OnTurnPre | HookKind::OnToolResult | HookKind::OnTurnReply => {
+            row.hook_on_error(kind.hook())
+        }
     }
 }
 

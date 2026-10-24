@@ -42,15 +42,18 @@ pub struct HookConfig {
     pub budget_secs: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mime: Option<Vec<String>>,
-    /// `on_turn_pre` and `on_turn_post` only: opt in to receiving the turn's text in the hook arguments.
+    /// `on_turn_pre`, `on_turn_reply` and `on_turn_post` only: opt in to receiving the turn's text in the hook arguments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_text: Option<bool>,
-    /// `on_turn_pre` and `on_tool_result` only: `"open"` or `"closed"`.
+    /// `on_turn_pre`, `on_turn_reply` and `on_tool_result` only: `"open"` or `"closed"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_error: Option<String>,
     /// `on_tool_result` only: opt in to receiving the raw result content in the hook arguments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_content: Option<bool>,
+    /// `on_turn_post` only: opt in to receiving the turn's tool and usage metadata (never arguments, results or text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_metadata: Option<bool>,
 }
 
 /// Why a MIME filter entry is refused, or `None` when it is `type/*` or `type/subtype`: lowercase, no whitespace, no
@@ -137,7 +140,7 @@ pub fn hook_config_from_db(
                 "on_error" => {
                     if !matches!(
                         canonical(&k),
-                        Some(HookKind::OnTurnPre | HookKind::OnToolResult)
+                        Some(HookKind::OnTurnPre | HookKind::OnToolResult | HookKind::OnTurnReply)
                     ) {
                         tracing::warn!(kind, name, hook = %k, "stored hook_config on_error is not allowed on this hook; ignored");
                     } else if let serde_json::Value::String(s) = &mv {
@@ -157,6 +160,13 @@ pub fn hook_config_from_db(
                     serde_json::Value::Bool(b) => c.include_content = Some(b),
                     _ => {
                         tracing::warn!(kind, name, hook = %k, "stored hook_config include_content is not a boolean; read as false")
+                    }
+                },
+                // Disclosure fails closed, as include_text does.
+                "include_metadata" => match mv {
+                    serde_json::Value::Bool(b) => c.include_metadata = Some(b),
+                    _ => {
+                        tracing::warn!(kind, name, hook = %k, "stored hook_config include_metadata is not a boolean; read as false")
                     }
                 },
                 _ => {
@@ -185,6 +195,7 @@ pub fn budget_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> Dura
             | HookKind::OnTurnPost
             | HookKind::OnAttachment
             | HookKind::OnToolResult
+            | HookKind::OnTurnReply
     );
     let secs = entry_for(config, kind)
         .filter(|_| turn) // lifecycle hooks have no budget; a seeded value is ignored
@@ -195,22 +206,27 @@ pub fn budget_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> Dura
     Duration::from_secs(secs)
 }
 
-/// Whether `kind`'s hook opted in to receiving the turn's text: only `on_turn_pre` and `on_turn_post` honour it (each
-/// from its own entry), and only an explicit `true`.
+/// Whether `kind`'s hook opted in to receiving the turn's text: only `on_turn_pre`, `on_turn_post` and `on_turn_reply`
+/// honour it (each from its own entry), and only an explicit `true`.
 pub fn include_text_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> bool {
-    matches!(kind, HookKind::OnTurnPre | HookKind::OnTurnPost)
-        && entry_for(config, kind).and_then(|c| c.include_text) == Some(true)
+    matches!(
+        kind,
+        HookKind::OnTurnPre | HookKind::OnTurnPost | HookKind::OnTurnReply
+    ) && entry_for(config, kind).and_then(|c| c.include_text) == Some(true)
 }
 
 /// The failure policy of `kind`'s hook (spec 3.4). `on_attachment` is fixed closed and `on_turn_post` / lifecycle hooks fixed
-/// open (a seeded value is ignored); `on_turn_pre` defaults open and `on_tool_result` closed. A configured value that is not
+/// open (a seeded value is ignored); `on_turn_pre` defaults open, `on_tool_result` and `on_turn_reply` closed. A configured value that is not
 /// exactly "open" reads as closed.
 pub fn on_error_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> OnError {
     let default = match kind {
-        HookKind::OnToolResult | HookKind::OnAttachment => OnError::Closed,
+        HookKind::OnToolResult | HookKind::OnAttachment | HookKind::OnTurnReply => OnError::Closed,
         _ => OnError::Open,
     };
-    if !matches!(kind, HookKind::OnTurnPre | HookKind::OnToolResult) {
+    if !matches!(
+        kind,
+        HookKind::OnTurnPre | HookKind::OnToolResult | HookKind::OnTurnReply
+    ) {
         return default;
     }
     match entry_for(config, kind).and_then(|c| c.on_error.as_deref()) {
@@ -224,6 +240,12 @@ pub fn on_error_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> On
 pub fn include_content_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> bool {
     kind == HookKind::OnToolResult
         && entry_for(config, kind).and_then(|c| c.include_content) == Some(true)
+}
+
+/// Whether `on_turn_post` opted in to the tool and usage metadata: only that kind, only an explicit `true`.
+pub fn include_metadata_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> bool {
+    kind == HookKind::OnTurnPost
+        && entry_for(config, kind).and_then(|c| c.include_metadata) == Some(true)
 }
 
 /// The MIME filter: valid entries only, deduplicated in first-seen order, at most `MAX_MIME_ENTRIES` examined. `None` when
@@ -535,6 +557,94 @@ mod tests {
         assert_eq!(
             serde_json::to_value(HookConfig::default()).unwrap(),
             json!({})
+        );
+    }
+
+    #[test]
+    fn include_metadata_is_on_only_for_an_explicit_true_on_on_turn_post() {
+        for spelling in ["kubeclaw.on_turn_post", "kubeclaw/on_turn_post"] {
+            let c = cfg(json!({ spelling: {"include_metadata": true} }));
+            assert!(include_metadata_for(&c, HookKind::OnTurnPost), "{spelling}");
+            let c = cfg(json!({ spelling: {"include_metadata": false} }));
+            assert!(
+                !include_metadata_for(&c, HookKind::OnTurnPost),
+                "{spelling}"
+            );
+        }
+        assert!(!include_metadata_for(&cfg(json!({})), HookKind::OnTurnPost));
+        // Stored on any other kind (a seeded row skips PUT validation): never honoured.
+        let c = cfg(json!({
+            "kubeclaw.on_turn_pre": {"include_metadata": true},
+            "kubeclaw.on_turn_reply": {"include_metadata": true},
+            "kubeclaw.on_tool_result": {"include_metadata": true},
+        }));
+        for k in [
+            HookKind::OnTurnPre,
+            HookKind::OnTurnReply,
+            HookKind::OnToolResult,
+        ] {
+            assert!(!include_metadata_for(&c, k), "{k:?}");
+        }
+    }
+
+    #[test]
+    fn a_non_boolean_include_metadata_reads_false() {
+        for bad in [json!("yes"), json!(1), json!(null), json!([]), json!({})] {
+            let c = cfg(
+                json!({"kubeclaw.on_turn_post": {"include_metadata": bad, "include_text": true}}),
+            );
+            assert!(!include_metadata_for(&c, HookKind::OnTurnPost));
+            assert!(
+                include_text_for(&c, HookKind::OnTurnPost),
+                "the other member survives"
+            );
+        }
+    }
+
+    #[test]
+    fn the_reply_hook_defaults_closed_honours_open_and_takes_budget_and_include_text() {
+        assert_eq!(
+            on_error_for(&cfg(json!({})), HookKind::OnTurnReply),
+            OnError::Closed
+        );
+        let c = cfg(
+            json!({"kubeclaw/on_turn_reply": {"on_error": "open", "budget_secs": 30, "include_text": true}}),
+        );
+        assert_eq!(on_error_for(&c, HookKind::OnTurnReply), OnError::Open);
+        assert_eq!(
+            budget_for(&c, HookKind::OnTurnReply),
+            Duration::from_secs(30)
+        );
+        assert!(include_text_for(&c, HookKind::OnTurnReply));
+        assert_eq!(
+            budget_for(&cfg(json!({})), HookKind::OnTurnReply),
+            Duration::from_secs(10)
+        );
+        // a malformed stored on_error reads closed, as for the other guard kinds
+        let c = cfg(json!({"kubeclaw.on_turn_reply": {"on_error": "OPEN"}}));
+        assert_eq!(on_error_for(&c, HookKind::OnTurnReply), OnError::Closed);
+        // include_text is still off for the kinds that never honoured it
+        assert!(!include_text_for(
+            &cfg(json!({"kubeclaw.on_tool_result": {"include_text": true}})),
+            HookKind::OnToolResult
+        ));
+    }
+
+    #[test]
+    fn on_error_stored_on_a_kind_that_does_not_allow_it_is_still_ignored() {
+        let c = cfg(json!({"kubeclaw.on_turn_post": {"on_error": "closed"}}));
+        assert_eq!(on_error_for(&c, HookKind::OnTurnPost), OnError::Open);
+        assert!(entry_for(&c, HookKind::OnTurnPost)
+            .unwrap()
+            .on_error
+            .is_none());
+        let c = cfg(json!({"kubeclaw.on_turn_reply": {"on_error": "open"}}));
+        assert_eq!(
+            entry_for(&c, HookKind::OnTurnReply)
+                .unwrap()
+                .on_error
+                .as_deref(),
+            Some("open")
         );
     }
 }

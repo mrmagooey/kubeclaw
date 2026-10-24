@@ -209,7 +209,7 @@ pub fn widened_identity_claims(
     added
 }
 
-/// Spec §4.4: the turn hooks (pre, then post) for which `new` turns `include_text` on where `old` had it off or absent
+/// Spec §4.4: the turn hooks (pre, reply, then post) for which `new` turns `include_text` on where `old` had it off or absent
 /// (a new capability has no `old`). Disclosure only widens; turning it off or leaving it on is not an event.
 pub fn widened_include_text(
     old: Option<&std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>>,
@@ -217,9 +217,29 @@ pub fn widened_include_text(
 ) -> Vec<kubeclaw_store::hook_names::HookKind> {
     use kubeclaw_store::hook_config::include_text_for;
     use kubeclaw_store::hook_names::HookKind;
-    [HookKind::OnTurnPre, HookKind::OnTurnPost]
+    [
+        HookKind::OnTurnPre,
+        HookKind::OnTurnReply,
+        HookKind::OnTurnPost,
+    ]
+    .into_iter()
+    .filter(|&k| include_text_for(new, k) && !old.is_some_and(|o| include_text_for(o, k)))
+    .collect()
+}
+
+/// `[OnTurnPost]` when `new` turns `include_metadata` on where `old` had it off or absent (a new capability has no `old`). Disclosure
+/// only widens; turning it off or leaving it on is not an event.
+pub fn widened_include_metadata(
+    old: Option<&std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>>,
+    new: &std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>,
+) -> Vec<kubeclaw_store::hook_names::HookKind> {
+    use kubeclaw_store::hook_config::include_metadata_for;
+    use kubeclaw_store::hook_names::HookKind;
+    [HookKind::OnTurnPost]
         .into_iter()
-        .filter(|&k| include_text_for(new, k) && !old.is_some_and(|o| include_text_for(o, k)))
+        .filter(|&k| {
+            include_metadata_for(new, k) && !old.is_some_and(|o| include_metadata_for(o, k))
+        })
         .collect()
 }
 
@@ -277,7 +297,7 @@ pub fn tunnel_or_verify_credential_ids(credentials: &[String], catalog: &Catalog
         .collect()
 }
 
-/// Returns every hook name in `hooks` that is NOT one of the twelve accepted names (the six hooks, each as `kubeclaw/on_x` or
+/// Returns every hook name in `hooks` that is NOT one of the sixteen accepted names (the eight hooks, each as `kubeclaw/on_x` or
 /// `kubeclaw.on_x`, see `kubeclaw_store::hook_names`); empty means valid. The manifest JSON Schema's own `hooks[].enum` already
 /// rejects an unknown hook; this is belt-and-braces, exercised directly by its own unit test.
 pub fn unknown_hooks(hooks: &[String]) -> Vec<String> {
@@ -618,8 +638,8 @@ pub fn user_credentials_errors(names: &[String]) -> Vec<String> {
 
 /// `hook_config` semantic validation (the schema checks the shape and the 1..=30 / 1..=16 bounds; forgejo #122 #123): every key
 /// must canonicalise to a hook the manifest declares and no two keys may canonicalise to the same hook; `budget_secs` only on the
-/// four turn-path hooks (pre, post, attachment, tool_result); `on_error` (open|closed) only on `on_turn_pre` and `on_tool_result`;
-/// `include_content` only on `on_tool_result`; `mime` only on `on_attachment`, each entry `type/*` or `type/subtype` (lowercase, no whitespace, no
+/// five turn-path hooks (pre, post, attachment, tool_result, reply); `on_error` (open|closed) only on `on_turn_pre`,
+/// `on_turn_reply` and `on_tool_result`; `include_content` only on `on_tool_result`; `include_metadata` only on `on_turn_post`; `mime` only on `on_attachment`, each entry `type/*` or `type/subtype` (lowercase, no whitespace, no
 /// parameters, not `*/*`). Duplicate MIME entries are accepted (see `dedupe_hook_mime`).
 pub fn hook_config_errors(
     hooks: &[String],
@@ -657,6 +677,7 @@ pub fn hook_config_errors(
                 | HookKind::OnTurnPost
                 | HookKind::OnAttachment
                 | HookKind::OnToolResult
+                | HookKind::OnTurnReply
         );
         if let Some(b) = c.budget_secs {
             if !turn {
@@ -671,25 +692,42 @@ pub fn hook_config_errors(
                 ));
             }
         }
-        if c.include_text.is_some() && !matches!(kind, HookKind::OnTurnPre | HookKind::OnTurnPost) {
+        if c.include_text.is_some()
+            && !matches!(
+                kind,
+                HookKind::OnTurnPre | HookKind::OnTurnReply | HookKind::OnTurnPost
+            )
+        {
             errs.push(format!(
-                "hook_config include_text is only allowed on {} and {}, not {}",
+                "hook_config include_text is only allowed on {}, {} and {}, not {}",
                 HookKind::OnTurnPre.dotted(),
+                HookKind::OnTurnReply.dotted(),
                 HookKind::OnTurnPost.dotted(),
                 kind.dotted()
             ));
         }
         if c.on_error.is_some() {
-            if !matches!(kind, HookKind::OnTurnPre | HookKind::OnToolResult) {
+            if !matches!(
+                kind,
+                HookKind::OnTurnPre | HookKind::OnTurnReply | HookKind::OnToolResult
+            ) {
                 errs.push(format!(
-                    "hook_config on_error is only allowed on {} and {}, not {}",
+                    "hook_config on_error is only allowed on {}, {} and {}, not {}",
                     HookKind::OnTurnPre.dotted(),
+                    HookKind::OnTurnReply.dotted(),
                     HookKind::OnToolResult.dotted(),
                     kind.dotted()
                 ));
             } else if !matches!(c.on_error.as_deref(), Some("open" | "closed")) {
                 errs.push("hook_config on_error must be \"open\" or \"closed\"".to_string());
             }
+        }
+        if c.include_metadata.is_some() && kind != HookKind::OnTurnPost {
+            errs.push(format!(
+                "hook_config include_metadata is only allowed on {}, not {}",
+                HookKind::OnTurnPost.dotted(),
+                kind.dotted()
+            ));
         }
         if c.include_content.is_some() && kind != HookKind::OnToolResult {
             errs.push(format!(
@@ -776,7 +814,7 @@ mod tests {
             assert_eq!(
                 hook_config_errors(&all, &c),
                 vec![format!(
-                    "hook_config include_text is only allowed on kubeclaw.on_turn_pre and kubeclaw.on_turn_post, not {dotted}"
+                    "hook_config include_text is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply and kubeclaw.on_turn_post, not {dotted}"
                 )],
                 "{key}"
             );
@@ -847,7 +885,7 @@ mod tests {
         ] {
             one(
                 serde_json::json!({ hook: {"on_error": "closed"} }),
-                &format!("hook_config on_error is only allowed on kubeclaw.on_turn_pre and kubeclaw.on_tool_result, not {shown}"),
+                &format!("hook_config on_error is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply and kubeclaw.on_tool_result, not {shown}"),
             );
         }
         for bad in ["close", "OPEN", "", "fail_closed"] {
@@ -1499,13 +1537,15 @@ mod tests {
             HookKind::OnTurnPre,
             HookKind::OnTurnPost,
             HookKind::OnToolResult,
+            HookKind::OnTurnReply,
         ];
         for k in &kinds {
             match k {
                 HookKind::OnAttachment
                 | HookKind::OnTurnPre
                 | HookKind::OnTurnPost
-                | HookKind::OnToolResult => {}
+                | HookKind::OnToolResult
+                | HookKind::OnTurnReply => {}
             }
         }
         let events = [
@@ -1531,13 +1571,13 @@ mod tests {
             assert_eq!(hn::canonical(e.hook().dotted()), Some(e.hook()));
             seen.insert(e.hook());
         }
-        assert_eq!(seen.len(), 7);
+        assert_eq!(seen.len(), 8);
         assert_eq!(seen, hn::HookKind::ALL.into_iter().collect());
     }
 
-    /// The JSON schema's hooks enum lists all fourteen names and equals the Rust list.
+    /// The JSON schema's hooks enum lists all sixteen names and equals the Rust list.
     #[test]
-    fn manifest_schema_hooks_enum_equals_the_fourteen_names() {
+    fn manifest_schema_hooks_enum_equals_the_sixteen_names() {
         let schema: serde_json::Value = serde_json::from_str(include_str!(
             "../../../proto/schemas/manifest-capability.schema.json"
         ))
@@ -1548,7 +1588,7 @@ mod tests {
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
-        assert_eq!(in_schema.len(), 14);
+        assert_eq!(in_schema.len(), 16);
         let in_schema: std::collections::BTreeSet<&str> = in_schema.into_iter().collect();
         let known: std::collections::BTreeSet<&str> = kubeclaw_store::hook_names::all_names()
             .into_iter()
@@ -2024,6 +2064,113 @@ mod tests {
             BACKGROUND_TIMEOUT_IGNORED_WARNING,
             "timeout_seconds is ignored for background tools (the Job runs for background.deadline_seconds)"
         );
+    }
+
+    #[test]
+    fn the_three_changed_messages_and_include_metadata_rules() {
+        let all = hooks(&[
+            "kubeclaw.on_turn_pre",
+            "kubeclaw.on_turn_reply",
+            "kubeclaw/on_turn_post",
+            "kubeclaw.on_attachment",
+            "kubeclaw.on_tool_result",
+        ]);
+        // accepted: the reply hook takes budget, on_error and include_text; post takes include_metadata
+        for ok in [
+            serde_json::json!({"kubeclaw.on_turn_reply": {"on_error": "open", "include_text": true, "budget_secs": 30}}),
+            serde_json::json!({"kubeclaw.on_turn_reply": {"on_error": "closed", "budget_secs": 1}}),
+            serde_json::json!({"kubeclaw.on_turn_post": {"include_metadata": true, "include_text": false}}),
+        ] {
+            assert_eq!(
+                hook_config_errors(&all, &hc(ok.clone())),
+                Vec::<String>::new(),
+                "{ok}"
+            );
+        }
+        let one = |v: serde_json::Value, want: &str| {
+            assert_eq!(
+                hook_config_errors(&all, &hc(v.clone())),
+                vec![want.to_string()],
+                "{v}"
+            );
+        };
+        one(
+            serde_json::json!({"kubeclaw.on_attachment": {"include_text": true}}),
+            "hook_config include_text is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply and kubeclaw.on_turn_post, not kubeclaw.on_attachment",
+        );
+        one(
+            serde_json::json!({"kubeclaw.on_attachment": {"on_error": "open"}}),
+            "hook_config on_error is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply and kubeclaw.on_tool_result, not kubeclaw.on_attachment",
+        );
+        one(
+            serde_json::json!({"kubeclaw/on_turn_post": {"on_error": "open"}}),
+            "hook_config on_error is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply and kubeclaw.on_tool_result, not kubeclaw.on_turn_post",
+        );
+        for (hook, shown) in [
+            ("kubeclaw.on_turn_pre", "kubeclaw.on_turn_pre"),
+            ("kubeclaw.on_turn_reply", "kubeclaw.on_turn_reply"),
+            ("kubeclaw.on_tool_result", "kubeclaw.on_tool_result"),
+            ("kubeclaw.on_attachment", "kubeclaw.on_attachment"),
+        ] {
+            one(
+                serde_json::json!({ hook: {"include_metadata": true} }),
+                &format!("hook_config include_metadata is only allowed on kubeclaw.on_turn_post, not {shown}"),
+            );
+        }
+        // a bad on_error value on the reply hook has the generic message
+        one(
+            serde_json::json!({"kubeclaw.on_turn_reply": {"on_error": "close"}}),
+            "hook_config on_error must be \"open\" or \"closed\"",
+        );
+        // the reply hook honours the 1..=30 budget rule
+        one(
+            serde_json::json!({"kubeclaw.on_turn_reply": {"budget_secs": 31}}),
+            "hook_config budget_secs for kubeclaw.on_turn_reply must be 1..=30",
+        );
+    }
+
+    #[test]
+    fn widened_include_text_covers_the_reply_hook_and_widened_include_metadata_covers_post() {
+        use kubeclaw_store::hook_names::HookKind::{
+            OnTurnPost as Post, OnTurnPre as Pre, OnTurnReply as Reply,
+        };
+        let reply = hc(serde_json::json!({"kubeclaw.on_turn_reply": {"include_text": true}}));
+        let all3 = hc(serde_json::json!({
+            "kubeclaw.on_turn_pre": {"include_text": true},
+            "kubeclaw/on_turn_reply": {"include_text": true},
+            "kubeclaw.on_turn_post": {"include_text": true},
+        }));
+        let none = hc(serde_json::json!({}));
+        assert_eq!(widened_include_text(None, &reply), vec![Reply]);
+        assert_eq!(widened_include_text(None, &all3), vec![Pre, Reply, Post]);
+        assert_eq!(widened_include_text(Some(&reply), &all3), vec![Pre, Post]);
+        assert!(widened_include_text(Some(&all3), &all3).is_empty());
+        let meta = hc(serde_json::json!({"kubeclaw.on_turn_post": {"include_metadata": true}}));
+        let meta_slash =
+            hc(serde_json::json!({"kubeclaw/on_turn_post": {"include_metadata": true}}));
+        let off = hc(serde_json::json!({"kubeclaw.on_turn_post": {"include_metadata": false}}));
+        assert_eq!(widened_include_metadata(None, &meta), vec![Post]);
+        assert_eq!(widened_include_metadata(Some(&none), &meta), vec![Post]);
+        assert_eq!(widened_include_metadata(Some(&off), &meta), vec![Post]);
+        assert!(widened_include_metadata(Some(&meta), &meta).is_empty());
+        assert!(
+            widened_include_metadata(Some(&meta), &meta_slash).is_empty(),
+            "respelled, still on"
+        );
+        assert!(
+            widened_include_metadata(Some(&meta), &off).is_empty(),
+            "turning it off is not an event"
+        );
+        assert!(widened_include_metadata(None, &none).is_empty());
+    }
+
+    #[test]
+    fn unknown_hooks_accepts_the_reply_hook_in_both_spellings() {
+        assert!(unknown_hooks(&hooks(&[
+            "kubeclaw.on_turn_reply",
+            "kubeclaw/on_turn_reply"
+        ]))
+        .is_empty());
     }
 }
 

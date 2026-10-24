@@ -43,8 +43,8 @@ impl CapabilityRow {
         crate::hook_config::mime_filter_for(&self.hook_config, kind)
     }
 
-    /// Whether this capability's `kind` hook opted in to receiving the turn's text (`include_text`; `on_turn_pre` and
-    /// `on_turn_post`).
+    /// Whether this capability's `kind` hook opted in to receiving the turn's text (`include_text`; `on_turn_pre`,
+    /// `on_turn_reply` and `on_turn_post`).
     pub fn hook_include_text(&self, hook: crate::hook_names::HookKind) -> bool {
         crate::hook_config::include_text_for(&self.hook_config, hook)
     }
@@ -57,6 +57,11 @@ impl CapabilityRow {
     /// Whether this capability's `on_tool_result` opted in to receiving the raw result content (`include_content`).
     pub fn hook_include_content(&self, kind: crate::hook_names::HookKind) -> bool {
         crate::hook_config::include_content_for(&self.hook_config, kind)
+    }
+
+    /// Whether this capability's `on_turn_post` opted in to the tool and usage metadata (`include_metadata`).
+    pub fn hook_include_metadata(&self, kind: crate::hook_names::HookKind) -> bool {
+        crate::hook_config::include_metadata_for(&self.hook_config, kind)
     }
 }
 
