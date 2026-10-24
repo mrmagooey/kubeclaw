@@ -1190,7 +1190,7 @@ platform hands each call a short-lived token for THAT user's key. You never see 
    `query:<param>` or `json:<field>`. With `query:<param>` the key is in the request URL and can come back in responses (a
    `Location` header, an error body); your capability must not log or show it. `json:<field>` sets that top-level member of a JSON
    object body.
-3. **On each model-visible `tools/call`**, the coordinator checks the grant and the key for the turn's user, then sends:
+3. **On each model-visible `tools/call`** (and on `kubeclaw.on_turn_pre`, direct turns only, best effort), the coordinator checks the grant and the key for the turn's user, then sends:
    - the header `x-kubeclaw-user-credentials: <broker token>`, a broker token that lives 120 seconds and names every declared
      service the user can use;
    - `params._meta["kubeclaw/user_services"]`, a map `{"<name>": "<broker origin>/s/<service uuid>"}`. The origin is the broker's
@@ -1203,7 +1203,7 @@ Rules for the token: use it only for the call it arrived with; never cache it be
 but the broker; never put it in a tool result (results reach the model and the stored conversation); and act on it only after you verified the identity token ([section 5b](#5b-verifying-the-identity-token)). When you
 present it to the broker, never follow redirects (a redirect would carry the token to another host), and check that each
 `_meta["kubeclaw/user_services"]` URL is under your configured broker origin before you send the token. The token is sent
-on `tools/call` only, never on `initialize`, `tools/list`, health probes or hook calls, and a capability that declares nothing
+on `tools/call` and, for a capability that declares `user_credentials`, on `kubeclaw.on_turn_pre` (direct turns only, best effort), never on `initialize`, `tools/list`, health probes or any other hook call, and a capability that declares nothing
 receives nothing.
 
 **Refusals.** The coordinator refuses the WHOLE call, before any request reaches you, and the model sees one of:
@@ -1310,7 +1310,7 @@ thing.)
   still get the same requests; only the `MCP-Protocol-Version` header below echoes your answer.
 - **Headers.** Every request carries `Authorization: Bearer <identity token>` ([section 5b](#5b-verifying-the-identity-token)) and
   `Accept: application/json, text/event-stream`. Answer with either JSON or an SSE stream (Server-Sent Events, `text/event-stream`). `x-kubeclaw-delegation` rides on
-  `tools/call` and hook calls only ([section 2](#2-in-turn-in-a-capability)). `x-kubeclaw-user-credentials` rides on `tools/call` only, and only for a capability that declares `user_credentials` ([Per-user credentials](#per-user-credentials)); the request `_meta` then also carries `kubeclaw/user_services`. If you return an `Mcp-Session-Id`, it is echoed on
+  `tools/call` and hook calls only ([section 2](#2-in-turn-in-a-capability)). `x-kubeclaw-user-credentials` rides on `tools/call` and on `kubeclaw.on_turn_pre` (direct turn only, best effort) and on no other hook, and only for a capability that declares `user_credentials` ([Per-user credentials](#per-user-credentials)); the request `_meta` then also carries `kubeclaw/user_services`. If you return an `Mcp-Session-Id`, it is echoed on
   every later request of that session.
 - **`MCP-Protocol-Version` after `initialize`.** Every request after `initialize` carries `MCP-Protocol-Version`: the `protocolVersion`
   your `initialize` answer returned, or `2025-06-18` if it returned none. That covers `notifications/initialized`, `tools/list`,
@@ -1613,13 +1613,13 @@ properties must now allow these (a strict schema makes the call fail, and `on_tu
 **Retrieval before the model.** To fetch context for a turn (documents, memory, account facts), declare `on_turn_pre` with `include_text: true`,
 search on `text`, and return the hits as text blocks; the coordinator injects them ahead of the model call. Use `first_turn` to send a one-off
 briefing only once. Injected context is per turn and is not stored: the next turn does not see it unless you return it again. Skip your lookup when
-`turn_kind` is not `"inbound"`. A capability that declares `user_credentials` also receives, on a direct turn only and best effort, the user's credential token in the `x-kubeclaw-user-credentials` header and the non-secret `_meta["kubeclaw/user_services"]` map on `kubeclaw.on_turn_pre` (and on no other hook), so retrieval can act for the user; when the user is not keyed or the credential is not granted, the hook simply runs without them.
+`turn_kind` is not `"inbound"`. A capability that declares `user_credentials` also receives, on a direct turn only and best effort, the user's credential token in the `x-kubeclaw-user-credentials` header and the non-secret `_meta["kubeclaw/user_services"]` map on `kubeclaw.on_turn_pre` (and on no other hook), so retrieval can act for the user; The same rules as for `tools/call` apply: the token is for that call only, never logged, cached or forwarded, and never put in what you return, because returned context is injected into the model's prompt and stored with the turn (see "Rules for the token" in [Per-user credentials](#per-user-credentials)). when the user is not keyed or the credential is not granted, the hook simply runs without them.
 
 **Learning from turns.** `tools/call` of `kubeclaw.on_turn_post` runs after the turn's final message and always carries
 `{"turn_kind": ..., "outcome": "completed" | "refused" | "failed" | "cancelled"}` (schema `crates/proto/schemas/hook-on-turn-post-args.schema.json`);
 with `include_text: true` it also carries `text` (the user's words; absent for a task result) and `reply` (the final assistant text as sent; present
-only when `outcome` is `completed`, possibly `""`). No tool calls or tool results are sent, but `reply` is model-authored and may quote tool output.
-The result is ignored and the hook fails open, so keep it quick; it is not retried. If you store `text` or `reply`, declare
+only when `outcome` is `completed`, possibly `""`). No tool calls or tool results are sent (the separate `include_metadata` opt-in adds tool names, outcomes and durations, never arguments or results), but `reply` is model-authored and may quote tool output.
+The result is ignored and the hook fails open, so keep it quick; it is not retried. If you store `text`, `reply` or the `tools`/`usage` metadata, declare
 `kubeclaw/on_principal_erased` and delete that user's rows. A strict `inputSchema` must allow these properties; otherwise the call fails and is logged as a WARN each turn.
 
 With `include_metadata: true` the same call also carries `tools` and `usage` on every outcome, and never any text. `tools` lists, in call order and capped at 64 entries (`tools_truncated: true` when more ran), `{name, source, outcome, duration_ms}`: `name` is the name the model used (`kubeclaw/unknown_tool` for a call whose name was not offered), `source` is `capability`, `registry`, `builtin` or `unknown`, and `outcome` is `ok`, `error` (the tool failed), `refused` (the platform refused the call: unknown tool, bad arguments, quota), `denied` (a policy refused it: the principal lost access, or an approval was declined, expired or impossible) or `withheld` (a guard withheld the result); `duration_ms` covers admission, any wait for approval, the call and the result guard. `usage` is `{input_tokens?, output_tokens?, model_calls}`: sums over the turn's model calls, where input tokens count the repeated prefix of every call, a figure no call reported is absent, and compaction summaries are not counted. Schema `crates/proto/schemas/hook-on-turn-post-args.schema.json`.

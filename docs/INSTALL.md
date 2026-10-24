@@ -804,11 +804,13 @@ The value is read on every turn, so a change applies to the next turn with no re
 
 By default a capability's turn hooks receive only `turn_kind`, `first_turn` (`on_turn_pre`) and `outcome` (`on_turn_post`), never the user's words.
 A manifest `hook_config` `include_text: true` on `kubeclaw.on_turn_pre` adds the turn's user `text`; on `kubeclaw.on_turn_post` it adds `text` and `reply`
-(the final assistant text as sent, only for a completed turn). No tool calls or tool results are sent, but `reply` is model-authored and may quote
+(the final assistant text as sent, only for a completed turn). No tool calls or tool results are sent (the separate `include_metadata` opt-in adds tool names, outcomes and durations, never arguments or results), but `reply` is model-authored and may quote
 tool output, so treat opting in as letting that capability read what users write and what the assistant answers. Turning it on is logged
-("admin registry hook include_text widened"). A capability that stores them should handle `on_principal_erased`.
+("admin registry hook include_text widened"). A capability that stores them (or the `include_metadata` data below) should handle `on_principal_erased`.
 
-A separate opt-in, `include_metadata: true` on `kubeclaw.on_turn_post`, adds the turn's tool names, outcomes, durations and token counts (`tools`, `usage`); it never carries arguments, results or any text. Turning it on is logged ("admin registry hook include_metadata widened"). On a direct turn, `kubeclaw.on_turn_pre` also receives the user's credential token and `_meta["kubeclaw/user_services"]` when the capability declares `user_credentials` (best effort: the hook runs without them when the user is not keyed or the credential is not granted).
+A `kubeclaw.on_turn_reply` hook is different: it always receives `reply`, the model's whole answer (which may quote the user and tool output), with no `include_text` opt-in, because declaring the hook is the opt-in. Its `text` field (the inbound user text) is still opt-in through `include_text`. Treat registering a reply hook as letting that capability read what the assistant answers.
+
+A separate opt-in, `include_metadata: true` on `kubeclaw.on_turn_post`, adds the turn's tool names, outcomes, durations and token counts (`tools`, `usage`); it never carries arguments, results or any text. Turning it on is logged ("admin registry hook include_metadata widened"). On a direct turn, `kubeclaw.on_turn_pre` also receives the user's credential token and `_meta["kubeclaw/user_services"]` when the capability declares `user_credentials` (best effort: the hook runs without them when the user is not keyed or the credential is not granted). The capability must treat the token as a secret: never log, cache, forward it or put it in what it returns, since returned context reaches the model (author guide, "Rules for the token" under Per-user credentials).
 
 ### Guard hooks
 
@@ -827,7 +829,7 @@ A *guard* is a capability that serves `kubeclaw.on_turn_pre` (it may veto the us
 A *reply hook* is a capability that serves `kubeclaw.on_turn_reply`: it sees the model's whole reply before the user does and may pass, deny or replace it. The author guide, section 5n-2, has the contract.
 
 - **Covered turns do not stream.** When a capability the principal can invoke declares the hook, the turn is covered: no `OutboundChunk` is sent (the channel shows typing, if it declared presence, until the verdict), no model text is stored until the verdict, and the reply goes out once. Latency is the model time plus the largest hook budget. The guards are snapshotted before the first token; a principal revoked mid-turn still has its reply sent to the snapshotted reply hook.
-- **Scope and binding.** As for guards: only principals that hold `invoke capability:<name>` are covered, so bind a reply guard to every principal, and install at most one redacting guard per principal.
+- **Scope and binding.** As for guards: only principals that hold `invoke capability:<name>` are covered, so bind a reply guard to every principal, and install at most one redacting guard per principal: a replacement is limited to 65536 bytes (a larger one counts as a guard failure), and when two or more guards replace the same reply the reply is withheld (`reply withheld by <name>`, audited `reply_ambiguous`).
 - **Failure policy.** `on_error` defaults to `"closed"` for this hook: a down reply guard withholds every covered reply (`reply withheld: guard <name> unavailable`). Set `"open"` to deliver the original instead.
 - **History and audit.** After a deny or a replace the turn's earlier assistant rows keep only their tool calls and the final row holds the delivered text. Each non-pass outcome writes one `guard:<capability>` row (`reply_denied`, `reply_guard_failed`, `reply_replaced`, `reply_ambiguous`).
 - **Upgrade.** Register a manifest carrying `kubeclaw.on_turn_reply` or `include_metadata` only after the coordinator upgrade. An older coordinator refuses the new hook name and key.

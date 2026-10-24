@@ -176,3 +176,37 @@ fn the_conformance_hook_flag_accepts_on_turn_reply_in_both_spellings() {
         "author guide still lists --hook without on_turn_reply"
     );
 }
+
+#[test]
+fn the_credential_token_rules_cover_on_turn_pre_and_the_disclosures_are_complete() {
+    let guide = read_norm("docs/capability-author-guide.md");
+    assert_mentions(
+        "capability-author-guide.md",
+        &guide,
+        &[
+            "on `tools/call` and, for a capability that declares `user_credentials`, on `kubeclaw.on_turn_pre` (direct turns only, best effort), never on `initialize`",
+            "rides on `tools/call` and on `kubeclaw.on_turn_pre` (direct turn only, best effort) and on no other hook",
+            "never put in what you return, because returned context is injected into the model's prompt",
+            "(and on `kubeclaw.on_turn_pre`, direct turns only, best effort)",
+            "the separate `include_metadata` opt-in adds tool names, outcomes and durations, never arguments or results",
+            "If you store `text`, `reply` or the `tools`/`usage` metadata, declare",
+        ],
+    );
+    for stale in ["The token is sent on `tools/call` only", "rides on `tools/call` only"] {
+        assert!(!guide.contains(stale), "capability-author-guide.md still says: {stale}");
+    }
+    assert_mentions(
+        "INSTALL.md",
+        &read_norm("docs/INSTALL.md"),
+        &[
+            "A `kubeclaw.on_turn_reply` hook is different: it always receives `reply`",
+            "because declaring the hook is the opt-in",
+            "Its `text` field (the inbound user text) is still opt-in through `include_text`",
+            "never log, cache, forward it or put it in what it returns",
+            "\"Rules for the token\"",
+            "a replacement is limited to 65536 bytes",
+            "when two or more guards replace the same reply the reply is withheld",
+            "the separate `include_metadata` opt-in adds tool names, outcomes and durations, never arguments or results",
+        ],
+    );
+}
