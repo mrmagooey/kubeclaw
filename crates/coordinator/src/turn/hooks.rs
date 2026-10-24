@@ -1117,6 +1117,34 @@ struct Planned {
     received: Vec<usize>,
     budget: std::time::Duration,
     on_error: OnError,
+    /// `on_turn_pre` only: the per-user credential bundle for a capability that declares `user_credentials` (spec 4.5).
+    user_creds: Option<super::CapabilityUserCredentials>,
+}
+
+// Manual Debug: the capability and hook names only. A derive would print the identity token, the delegation token, the payload
+// (which may carry the user's text) and the credential bundle.
+impl std::fmt::Debug for Planned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Planned")
+            .field("capability", &self.row.name)
+            .field("hook", &self.declared)
+            .field("user_creds", &self.user_creds)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One row's call context: `user_services` lists exactly what that row's token includes (never the token itself).
+fn row_call_context(
+    turn_id: &str,
+    tool_use_id: Option<&str>,
+    creds: Option<&super::CapabilityUserCredentials>,
+) -> CallContext {
+    CallContext {
+        turn_id: Some(turn_id.to_string()),
+        tool_use_id: tool_use_id.map(str::to_string),
+        user_services: creds.map(|u| u.services.clone()).unwrap_or_default(),
+        ..Default::default()
+    }
 }
 
 /// A pre-call problem on `row` (payload over the ceiling, identity or delegation mint failure). `Err` ends the phase (a closed
@@ -1349,6 +1377,24 @@ async fn run_phase(
                 continue;
             }
         };
+        // Spec 4.5: `on_turn_pre` only, a capability that declares `user_credentials`, a DIRECT turn only. Best effort: any
+        // refusal (D0 denied, not keyed, pending, disabled, no broker origin, mint failure) is dropped and the hook runs without
+        // credentials -- availability of a hook never depends on a user's keys. Nothing from the refusal text, the token or its
+        // claims is logged.
+        let user_creds = if kind == HookKind::OnTurnPre
+            && !row.user_credentials.is_empty()
+            && ctx.origin.direct
+        {
+            match super::capability_user_credentials(deps, keyring, ctx, &row, declared).await {
+                Ok(c) => c,
+                Err(_refusal) => {
+                    tracing::debug!(capability = %row.name, "on_turn_pre user credentials unavailable; calling without");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let epoch = deps.health.epoch(&row.name);
         let budget = row.hook_budget(kind.hook());
         let on_error = row_policy(kind, &row);
@@ -1363,6 +1409,7 @@ async fn run_phase(
             received,
             budget,
             on_error,
+            user_creds,
         });
     }
 
@@ -1372,29 +1419,33 @@ async fn run_phase(
     // timed separately, the phase ends after at most the largest budget among
     // the called capabilities, and a fail-open hook that times out loses only
     // its own contribution, not those of capabilities that answered in time.
-    let call_ctx = CallContext {
-        turn_id: Some(ctx.turn_id.0.clone()),
-        tool_use_id: match &source {
-            Payload::ToolResult { tool_use_id, .. } => Some((*tool_use_id).to_string()),
-            _ => None,
-        },
-        ..Default::default()
+    let tool_use_id: Option<String> = match &source {
+        Payload::ToolResult { tool_use_id, .. } => Some((*tool_use_id).to_string()),
+        _ => None,
     };
-    // `call_tool_with_meta` (no user credentials) so the result's `_meta` is readable. It cannot start a task:
-    // nothing here calls the task-meta parser.
+    // `call_tool_with_meta` so the result's `_meta` is readable. It cannot start a task: nothing here calls the task-meta parser.
+    // The context is per row: `user_services` lists exactly what that row's token includes.
     let results = futures::future::join_all(to_call.iter().map(|p| {
-        tokio::time::timeout(
-            p.budget,
-            deps.capabilities.call_tool_with_meta(
-                &p.row.endpoint,
-                &p.token,
-                p.declared,
-                p.payload.clone(),
-                p.delegation.as_deref(),
-                None,
-                &call_ctx,
-            ),
-        )
+        let call_ctx = row_call_context(
+            &ctx.turn_id.0,
+            tool_use_id.as_deref(),
+            p.user_creds.as_ref(),
+        );
+        async move {
+            tokio::time::timeout(
+                p.budget,
+                deps.capabilities.call_tool_with_meta(
+                    &p.row.endpoint,
+                    &p.token,
+                    p.declared,
+                    p.payload.clone(),
+                    p.delegation.as_deref(),
+                    p.user_creds.as_ref().map(|u| &u.token),
+                    &call_ctx,
+                ),
+            )
+            .await
+        }
     }))
     .await;
 
@@ -2938,5 +2989,67 @@ mod tests {
         assert_eq!(GuardReason::ReplyGuardFailed.as_str(), "reply_guard_failed");
         assert_eq!(GuardReason::ReplyReplaced.as_str(), "reply_replaced");
         assert_eq!(GuardReason::ReplyAmbiguous.as_str(), "reply_ambiguous");
+    }
+
+    #[test]
+    fn planned_and_the_credential_bundle_debug_print_names_only() {
+        let creds = super::super::CapabilityUserCredentials::for_tests(
+            "SECRET-USER-TOKEN",
+            std::collections::BTreeMap::from([(
+                "github".to_string(),
+                "http://broker/s/1".to_string(),
+            )]),
+        );
+        let row = kubeclaw_store::capability::CapabilityRow {
+            approval_tools: Vec::new(),
+            name: "gh".into(),
+            endpoint: "http://gh/mcp".into(),
+            hooks: vec![],
+            user_credentials: vec!["github".into()],
+            uses: Default::default(),
+            identity_claims: None,
+            hook_config: Default::default(),
+        };
+        let planned = Planned {
+            row,
+            token: "SECRET-IDENTITY-TOKEN".into(),
+            delegation: Some("SECRET-DELEGATION".into()),
+            epoch: 0,
+            declared: "kubeclaw.on_turn_pre",
+            payload: serde_json::json!({"text": "SECRET-USER-TEXT"}),
+            received_audio: false,
+            received: vec![],
+            budget: std::time::Duration::from_secs(1),
+            on_error: OnError::Open,
+            user_creds: Some(creds),
+        };
+        for shown in [
+            format!("{planned:?}"),
+            format!("{:?}", planned.user_creds.as_ref().unwrap()),
+        ] {
+            assert!(!shown.contains("SECRET"), "{shown}");
+            assert!(shown.contains("gh") || shown.contains("github"), "{shown}");
+        }
+    }
+
+    /// P8: the per-row call context built from a credential bundle carries only the non-secret broker URLs, never the token.
+    #[test]
+    fn the_per_row_call_context_debug_never_shows_the_token() {
+        let creds = super::super::CapabilityUserCredentials::for_tests(
+            "SECRET-USER-TOKEN",
+            std::collections::BTreeMap::from([(
+                "github".to_string(),
+                "http://broker/s/1".to_string(),
+            )]),
+        );
+        let call_ctx = row_call_context("turn-1", None, Some(&creds));
+        assert_eq!(call_ctx.user_services.len(), 1);
+        for shown in [format!("{call_ctx:?}"), format!("{call_ctx:#?}")] {
+            assert!(!shown.contains("SECRET"), "{shown}");
+            assert!(shown.contains("http://broker/s/1"), "{shown}");
+        }
+        assert!(row_call_context("turn-1", None, None)
+            .user_services
+            .is_empty());
     }
 }

@@ -1275,6 +1275,28 @@ struct CapabilityUserCredentials {
     names: Vec<String>,
 }
 
+impl CapabilityUserCredentials {
+    /// Test constructor (the token is wrapped, names are the map's keys).
+    #[cfg(test)]
+    pub(crate) fn for_tests(token: &str, services: BTreeMap<String, String>) -> Self {
+        let names = services.keys().cloned().collect();
+        CapabilityUserCredentials {
+            token: crate::capability::UserCredentialToken::new(token.to_string()),
+            services,
+            names,
+        }
+    }
+}
+
+// Manual Debug: the service names only. Nothing derived could ever print the token or a broker URL's path.
+impl std::fmt::Debug for CapabilityUserCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CapabilityUserCredentials")
+            .field("services", &self.names)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Spec 2026-10-18 section 4 steps 1-3: D0, resolve, broker-origin check, mint. `Ok(None)` = nothing declared (the capability
 /// behaves exactly as before: no query, no audit row). EVERY `Err` is a model-visible refusal and the caller returns it BEFORE
 /// `record_outcome`, so a user-specific refusal never touches capability health.
