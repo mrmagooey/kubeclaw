@@ -224,6 +224,8 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    // Public egress builds its per-entry clients from the validated catalog; `into_servable` consumes it, so clone first.
+    let public_catalog = catalog.clone();
     let catalog = catalog.into_servable(&internal_ranges, api_server)?;
 
     // Load, never generate — see the step's prose above for why a fallback
@@ -269,6 +271,15 @@ async fn main() -> anyhow::Result<()> {
         dynamic_ca.as_deref(),
         Arc::new(kubeclaw_broker::connect::TokioResolver),
     )?;
+    // Public egress (docs/specs/2026-10-24-v2-public-egress.md): one client per `public` catalog entry, trusting the same
+    // extra roots as dynamic services (F11). A catalog with no public entry builds an empty map.
+    let public = kubeclaw_broker::PublicEgress::new(
+        &public_catalog,
+        &internal_ranges,
+        api_server,
+        dynamic_ca.as_deref(),
+        Arc::new(kubeclaw_broker::connect::TokioResolver),
+    )?;
     // --- end Task 5 ---
     let state = Arc::new(AppState {
         catalog,
@@ -283,6 +294,7 @@ async fn main() -> anyhow::Result<()> {
         ws_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
         ws_tls_config: kubeclaw_broker::websocket::production_client_config(),
         dynamic: Some(Arc::new(dynamic)),
+        public: Some(Arc::new(public)),
     });
 
     let router = build_router(state.clone());
@@ -592,6 +604,7 @@ mod tests {
             ws_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
             ws_tls_config: kubeclaw_broker::websocket::production_client_config(),
             dynamic: None,
+            public: None,
         };
     }
 

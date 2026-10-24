@@ -187,6 +187,10 @@ pub struct AppState {
     /// inputs and boundary policy for `/s/<uuid>` dynamic services. `None` (test harnesses that never exercise the
     /// route) answers 404 for that path; the shipped binary always builds `Some`.
     pub dynamic: Option<Arc<crate::dynamic::DynamicEgress>>,
+    /// Public egress (docs/specs/2026-10-24-v2-public-egress.md): the per-entry clients for `Destination::Public`. `None`
+    /// (test harnesses that never exercise a public entry) or a missing entry client answers a public request with a 500
+    /// opaque error -- never a fallback to `http`. The shipped binary always builds `Some`.
+    pub public: Option<Arc<crate::public::PublicEgress>>,
 }
 
 /// Largest request body the credential proxy (the router fallback, `/s/<uuid>` dynamic egress included)
@@ -1575,6 +1579,7 @@ mod verify_handler_tests {
                 rustls::RootCertStore::empty(),
             ),
             dynamic: None,
+            public: None,
         });
         (build_router(state), keyring, dir)
     }

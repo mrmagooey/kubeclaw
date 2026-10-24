@@ -272,6 +272,7 @@ async fn spawn_dynamic_broker(
             rustls::RootCertStore::empty(),
         ),
         dynamic: Some(Arc::new(dynamic)),
+        public: None,
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1188,6 +1189,7 @@ async fn a_broker_without_dynamic_egress_answers_404_for_the_route() {
             rustls::RootCertStore::empty(),
         ),
         dynamic: None,
+        public: None,
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

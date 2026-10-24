@@ -659,6 +659,52 @@ impl Resolve for DynamicResolver {
     }
 }
 
+impl DynamicResolver {
+    /// The one constructor: `DynamicEgress::new` (dynamic services) and `PublicEgress::new` (catalog `public` entries) both
+    /// build their resolver here, so the deny-list semantics cannot diverge between the two.
+    pub(crate) fn new(
+        lookup: Arc<dyn Resolver>,
+        internal_ranges: &[ipnet::Ipv4Net],
+        api_server: Option<Ipv4Addr>,
+        allow_private: &[ipnet::Ipv4Net],
+    ) -> Self {
+        DynamicResolver {
+            lookup,
+            internal_ranges: internal_ranges.to_vec(),
+            api_server,
+            allow_private: allow_private.to_vec(),
+        }
+    }
+}
+
+/// The hardened client both dynamic services and public entries dial with. `hardened_client_builder` (no redirect, no proxy
+/// environment: E14) with its DNS resolver replaced by `resolver`, `https_only(true)`, a 10 s connect timeout, a
+/// `DYNAMIC_READ_TIMEOUT` gap between reads, and (private CAs / tests) the roots in `extra_roots_pem` on top of reqwest's
+/// webpki roots. Extracted unchanged from `DynamicEgress::new`.
+pub(crate) fn build_dynamic_client(
+    resolver: DynamicResolver,
+    extra_roots_pem: Option<&[u8]>,
+) -> anyhow::Result<reqwest::Client> {
+    let mut builder = crate::proxy::hardened_client_builder(&resolver.internal_ranges, resolver.api_server)
+        .dns_resolver(Arc::new(resolver))
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(10))
+        // Upstreams are user-chosen: a server that accepts and then stalls must not hold a broker task forever. This bounds the
+        // gap between reads, not the whole response, so a long stream that keeps sending is unaffected.
+        .read_timeout(DYNAMIC_READ_TIMEOUT);
+    if let Some(pem) = extra_roots_pem {
+        let certs = reqwest::Certificate::from_pem_bundle(pem)
+            .map_err(|e| anyhow::anyhow!("KUBECLAW_DYNAMIC_CA_BUNDLE is not a valid PEM bundle: {e}"))?;
+        if certs.is_empty() {
+            anyhow::bail!("KUBECLAW_DYNAMIC_CA_BUNDLE contains no certificates");
+        }
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    Ok(builder.build()?)
+}
+
 /// A [`Resolver`] answering from a fixed host -> addresses map; an unknown host
 /// is an `io::ErrorKind::NotFound` (an ordinary DNS failure, NOT a denial).
 /// Test double, like `connect::FixedResolver`.
@@ -701,32 +747,9 @@ impl DynamicEgress {
             None => Vec::new(),
         };
         validate_allow_private_cidrs(&allow_private, internal_ranges, api_server)?;
-        let resolver = DynamicResolver {
-            lookup,
-            internal_ranges: internal_ranges.to_vec(),
-            api_server,
-            allow_private,
-        };
-        let mut builder = crate::proxy::hardened_client_builder(internal_ranges, api_server)
-            .dns_resolver(Arc::new(resolver))
-            .https_only(true)
-            .connect_timeout(Duration::from_secs(10))
-            // Upstreams are user-chosen: a server that accepts and then stalls must not hold a broker task forever. This bounds the
-            // gap between reads, not the whole response, so a long stream that keeps sending is unaffected.
-            .read_timeout(DYNAMIC_READ_TIMEOUT);
-        if let Some(pem) = extra_roots_pem {
-            let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(|e| {
-                anyhow::anyhow!("KUBECLAW_DYNAMIC_CA_BUNDLE is not a valid PEM bundle: {e}")
-            })?;
-            if certs.is_empty() {
-                anyhow::bail!("KUBECLAW_DYNAMIC_CA_BUNDLE contains no certificates");
-            }
-            for cert in certs {
-                builder = builder.add_root_certificate(cert);
-            }
-        }
+        let resolver = DynamicResolver::new(lookup, internal_ranges, api_server, &allow_private);
         Ok(DynamicEgress {
-            client: builder.build()?,
+            client: build_dynamic_client(resolver, extra_roots_pem)?,
             policy,
         })
     }
@@ -1999,6 +2022,16 @@ mod tests {
 mod resolver_tests {
     use super::*;
 
+    fn net(s: &str) -> ipnet::Ipv4Net {
+        s.parse().unwrap()
+    }
+    fn sa(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+    fn internal() -> Vec<ipnet::Ipv4Net> {
+        vec![net("10.244.0.0/16"), net("10.96.0.0/12")]
+    }
+
     fn egress(answers: &[(&str, Vec<IpAddr>)], allow: Vec<ipnet::Ipv4Net>) -> DynamicEgress {
         let policy = ServicePolicy {
             host_patterns: vec!["*.acme.test".to_string()],
@@ -2116,5 +2149,84 @@ mod resolver_tests {
             lookup(),
         )
         .unwrap();
+    }
+
+    // ---- public egress: the resolver/client seam is reachable without a ServicePolicy -----------------------------
+
+    fn seam_client(answers: &[(&str, Vec<IpAddr>)], allow: &[ipnet::Ipv4Net]) -> reqwest::Client {
+        let map: HashMap<String, Vec<IpAddr>> =
+            answers.iter().map(|(h, ips)| (h.to_string(), ips.clone())).collect();
+        let resolver = DynamicResolver::new(
+            Arc::new(HostMapResolver(map)),
+            &[net("10.244.0.0/16"), net("10.96.0.0/12")],
+            None,
+            allow,
+        );
+        build_dynamic_client(resolver, None).unwrap()
+    }
+
+    async fn client_denies(c: &reqwest::Client, host: &str) -> bool {
+        let err = c
+            .get(format!("https://{host}:1/"))
+            .send()
+            .await
+            .expect_err("nothing may be reachable in this test");
+        is_resolver_denied(&err)
+    }
+
+    #[tokio::test]
+    async fn public_resolver_denies_cluster_private_and_v6() {
+        let c = seam_client(
+            &[
+                ("cluster.acme.test", vec![v4("10.96.5.5")]),
+                ("pod.acme.test", vec![v4("10.244.1.1")]),
+                ("loop.acme.test", vec![v4("127.0.0.1")]),
+                ("meta.acme.test", vec![v4("169.254.169.254")]),
+                ("priv.acme.test", vec![v4("192.168.1.1")]),
+                ("shared.acme.test", vec![v4("100.64.0.1")]),
+                ("six.acme.test", vec![v6("2001:db8::1")]),
+                ("mapped.acme.test", vec![v6("::ffff:10.96.5.5")]),
+            ],
+            &[],
+        );
+        for host in [
+            "cluster.acme.test", "pod.acme.test", "loop.acme.test", "meta.acme.test", "priv.acme.test",
+            "shared.acme.test", "six.acme.test", "mapped.acme.test",
+        ] {
+            assert!(client_denies(&c, host).await, "{host} must be a resolver denial");
+        }
+        // Control: an ordinary DNS failure is not a denial (the helper can tell the two apart).
+        assert!(!client_denies(&c, "unknown.acme.test").await);
+    }
+
+    #[tokio::test]
+    async fn public_resolver_allow_private_opens_only_private_space_not_internal() {
+        // The resolver does not validate its allow list (PublicEgress::new / validate_ranges do), so even an allow list
+        // that names loopback, an internal range and the sibling of an opened /32 must not widen the static denials.
+        let allow = [net("10.96.0.0/16"), net("127.0.0.0/8"), net("169.254.0.0/16"), net("192.168.58.13/32")];
+        let c = seam_client(
+            &[
+                ("cluster.acme.test", vec![v4("10.96.5.5")]),
+                ("loop.acme.test", vec![v4("127.0.0.1")]),
+                ("meta.acme.test", vec![v4("169.254.169.254")]),
+                ("sibling.acme.test", vec![v4("192.168.58.14")]),
+                ("zero.acme.test", vec![v4("0.1.2.3")]),
+            ],
+            &allow,
+        );
+        for host in ["cluster.acme.test", "loop.acme.test", "meta.acme.test", "sibling.acme.test", "zero.acme.test"] {
+            assert!(client_denies(&c, host).await, "{host} must stay denied");
+        }
+        // Positive control, on the pure filter the resolver delegates to: the opened /32 survives, its sibling does not.
+        let (kept, dropped) = filter_dynamic_addrs(vec![sa("192.168.58.13:0"), sa("192.168.58.14:0")], &internal(), None, &allow);
+        assert_eq!((kept, dropped), (vec![sa("192.168.58.13:0")], 1));
+    }
+
+    #[test]
+    fn build_dynamic_client_refuses_a_bad_or_empty_ca_bundle_and_accepts_none() {
+        let resolver = || DynamicResolver::new(Arc::new(HostMapResolver(HashMap::new())), &[], None, &[]);
+        assert!(build_dynamic_client(resolver(), Some(b"this is not a pem bundle")).is_err());
+        assert!(build_dynamic_client(resolver(), Some(b"")).is_err());
+        assert!(build_dynamic_client(resolver(), None).is_ok());
     }
 }

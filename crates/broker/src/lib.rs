@@ -19,6 +19,7 @@ pub mod dynamic;
 pub mod internal;
 pub mod position;
 pub mod proxy;
+pub mod public;
 pub mod secrets;
 pub mod service_policy;
 pub mod shutdown;
@@ -38,6 +39,7 @@ pub use internal::{
     INTERNAL_TOKEN_HEADER,
 };
 pub use proxy::{build_router, AppState};
+pub use public::PublicEgress;
 pub use secrets::{
     CachedSecretStore, ExternalRef, FileSecretStore, HostBinding, SecretBackendKind, SecretError,
     SecretLocator, SecretOwner, SecretStore, StoredSecret,
