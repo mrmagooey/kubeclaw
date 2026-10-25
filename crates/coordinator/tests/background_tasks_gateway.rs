@@ -1170,7 +1170,12 @@ fn progress_path(ext: &str) -> String {
     format!("/v1/tasks/{ext}/progress")
 }
 
-async fn progress(gw: &Gw, token: &str, ext: &str, body: &Value) -> (u16, String, reqwest::header::HeaderMap) {
+async fn progress(
+    gw: &Gw,
+    token: &str,
+    ext: &str,
+    body: &Value,
+) -> (u16, String, reqwest::header::HeaderMap) {
     post(gw, &progress_path(ext), Some(token), &body.to_string()).await
 }
 
@@ -1186,11 +1191,24 @@ async fn age_progress(gw: &Gw, id: TaskId) {
 async fn progress_records_a_note_and_answers_200_recorded() {
     let gw = world(None).await;
     let id = new_task(&gw, "echo", "t-1").await;
-    let (s, b, _) = progress(&gw, &gw.svc_token, "t-1", &json!({"note": "  indexing 3 of 12  "})).await;
+    let (s, b, _) = progress(
+        &gw,
+        &gw.svc_token,
+        "t-1",
+        &json!({"note": "  indexing 3 of 12  "}),
+    )
+    .await;
     assert_eq!(s, 200, "{b}");
-    assert_eq!(serde_json::from_str::<Value>(&b).unwrap(), json!({"status": "recorded", "task_id": id.0.to_string()}));
+    assert_eq!(
+        serde_json::from_str::<Value>(&b).unwrap(),
+        json!({"status": "recorded", "task_id": id.0.to_string()})
+    );
     let r = row(&gw, id).await;
-    assert_eq!(r.progress_note.as_deref(), Some("indexing 3 of 12"), "stored trimmed (G11)");
+    assert_eq!(
+        r.progress_note.as_deref(),
+        Some("indexing 3 of 12"),
+        "stored trimmed (G11)"
+    );
     assert!(r.progress_at.is_some());
 }
 
@@ -1201,24 +1219,47 @@ async fn progress_bad_bodies_are_400_with_the_exact_texts() {
     let path = progress_path("t-1");
     let want = |m: &str| (400, m.to_string());
     for (body, text) in [
-        (r#"{"note":"a","note":"b"}"#, "invalid_request_error: duplicate keys in the request body"),
+        (
+            r#"{"note":"a","note":"b"}"#,
+            "invalid_request_error: duplicate keys in the request body",
+        ),
         ("nope", "invalid_request_error: body is not valid JSON"),
         ("[1]", "invalid_request_error: body must be a JSON object"),
-        (r#"{"note":5}"#, "invalid_request_error: note must be a string"),
-        (r#"{"note":""}"#, "invalid_request_error: note must be 1 to 200 characters with no control characters"),
+        (
+            r#"{"note":5}"#,
+            "invalid_request_error: note must be a string",
+        ),
+        (
+            r#"{"note":""}"#,
+            "invalid_request_error: note must be 1 to 200 characters with no control characters",
+        ),
     ] {
         let (s, b, _) = post(&gw, &path, Some(&gw.svc_token), body).await;
-        let msg = serde_json::from_str::<Value>(&b).unwrap()["error"]["message"].as_str().unwrap().to_string();
+        let msg = serde_json::from_str::<Value>(&b).unwrap()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .to_string();
         assert_eq!((s, msg), want(text), "{body}");
     }
-    let (s, b, _) = post(&gw, "/v1/tasks/bad id/progress", Some(&gw.svc_token), r#"{"note":"x"}"#).await;
+    let (s, b, _) = post(
+        &gw,
+        "/v1/tasks/bad id/progress",
+        Some(&gw.svc_token),
+        r#"{"note":"x"}"#,
+    )
+    .await;
     assert_eq!(s, 400, "{b}");
     assert_eq!(
         serde_json::from_str::<Value>(&b).unwrap()["error"]["message"],
         "invalid_request_error: external_id is malformed"
     );
     // Positive control: nothing was written by any of the refusals, and a good body is accepted.
-    assert_eq!(progress(&gw, &gw.svc_token, "t-1", &json!({"note": "ok"})).await.0, 200);
+    assert_eq!(
+        progress(&gw, &gw.svc_token, "t-1", &json!({"note": "ok"}))
+            .await
+            .0,
+        200
+    );
 }
 
 #[tokio::test]
@@ -1242,13 +1283,18 @@ async fn progress_a_missing_or_bad_token_is_401_before_the_body_is_read() {
     new_task(&gw, "echo", "legit").await;
     for token in [None, Some("garbage")] {
         let mut c = tokio::net::TcpStream::connect(gw.addr).await.unwrap();
-        let auth = token.map(|t| format!("x-kubeclaw-delegation: {t}\r\n")).unwrap_or_default();
+        let auth = token
+            .map(|t| format!("x-kubeclaw-delegation: {t}\r\n"))
+            .unwrap_or_default();
         let head = format!(
             "POST /v1/tasks/legit/progress HTTP/1.1\r\nhost: x\r\n{auth}content-type: application/json\r\ncontent-length: 4000\r\n\r\n{{\"no"
         );
         c.write_all(head.as_bytes()).await.unwrap();
         let mut buf = vec![0u8; 12];
-        tokio::time::timeout(HANG, c.read_exact(&mut buf)).await.expect("answered without the body").unwrap();
+        tokio::time::timeout(HANG, c.read_exact(&mut buf))
+            .await
+            .expect("answered without the body")
+            .unwrap();
         assert_eq!(&buf[..], b"HTTP/1.1 401");
         // The rest of the answer carries the spec's exact text for the case.
         let mut rest = Vec::new();
@@ -1272,7 +1318,8 @@ async fn progress_a_missing_or_bad_token_is_401_before_the_body_is_read() {
 }
 
 #[tokio::test]
-async fn progress_with_a_turn_token_is_wrong_kind_without_uses_tasks_is_not_declared_and_for_a_disabled_principal_is_refused() {
+async fn progress_with_a_turn_token_is_wrong_kind_without_uses_tasks_is_not_declared_and_for_a_disabled_principal_is_refused(
+) {
     let gw = world(None).await;
     new_task(&gw, "echo", "t-1").await;
     let body = json!({"note": "x"});
@@ -1295,30 +1342,53 @@ async fn progress_with_a_turn_token_is_wrong_kind_without_uses_tasks_is_not_decl
         .unwrap();
     let (s, b, _) = progress(&gw, &turn, "t-1", &body).await;
     assert_eq!((s, gateway_code(&b).as_str()), (403, "wrong_kind"));
-    sqlx::query(r#"UPDATE capability_manifest SET uses = '{"llm": true}' WHERE name = 'echo'"#).execute(&gw.pool).await.unwrap();
+    sqlx::query(r#"UPDATE capability_manifest SET uses = '{"llm": true}' WHERE name = 'echo'"#)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
     let (s, b, _) = progress(&gw, &gw.svc_token, "t-1", &body).await;
     assert_eq!((s, gateway_code(&b).as_str()), (403, "not_declared"));
-    sqlx::query(r#"UPDATE capability_manifest SET uses = '{"tasks": true}' WHERE name = 'echo'"#).execute(&gw.pool).await.unwrap();
-    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(gw.svc).execute(&gw.pool).await.unwrap();
+    sqlx::query(r#"UPDATE capability_manifest SET uses = '{"tasks": true}' WHERE name = 'echo'"#)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(gw.svc)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
     let (s, b, _) = progress(&gw, &gw.svc_token, "t-1", &body).await;
     assert_eq!((s, gateway_code(&b).as_str()), (403, "principal_disabled"));
-    sqlx::query(r#"UPDATE "user" SET status = 'active' WHERE id = $1"#).bind(gw.svc).execute(&gw.pool).await.unwrap();
+    sqlx::query(r#"UPDATE "user" SET status = 'active' WHERE id = $1"#)
+        .bind(gw.svc)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
     // Positive control: re-declared and re-enabled, the same call succeeds.
     assert_eq!(progress(&gw, &gw.svc_token, "t-1", &body).await.0, 200);
 }
 
 #[tokio::test]
-async fn progress_on_an_unknown_foreign_or_job_id_is_the_same_empty_404_and_one_probe_row_a_minute() {
+async fn progress_on_an_unknown_foreign_or_job_id_is_the_same_empty_404_and_one_probe_row_a_minute()
+{
     let gw = world(None).await;
     insert_capability(&gw.pool, "other", json!({"tasks": true})).await;
     let other_svc = insert_user(&gw.pool, "svc:other", "service").await;
-    let other = gw.ring.mint_delegation(&svc_claims(other_svc, "other", 0), Duration::from_secs(3600)).unwrap();
+    let other = gw
+        .ring
+        .mint_delegation(
+            &svc_claims(other_svc, "other", 0),
+            Duration::from_secs(3600),
+        )
+        .unwrap();
     let id = new_task(&gw, "echo", "echo-task").await;
     // A job row whose external id the capability tries to address.
     // A REAL `source = 'job'` row under the SAME capability name as the caller: only the source predicate can refuse it.
     let job_id = uuid::Uuid::new_v4();
     let job_ext = task::job_external_id(job_id);
-    let conv = load_or_create_conversation(&gw.pool, "chan", "conv").await.unwrap();
+    let conv = load_or_create_conversation(&gw.pool, "chan", "conv")
+        .await
+        .unwrap();
     let created = task::create_task(
         &gw.pool,
         &task::NewTask {
@@ -1340,9 +1410,16 @@ async fn progress_on_an_unknown_foreign_or_job_id_is_the_same_empty_404_and_one_
     )
     .await
     .unwrap();
-    assert!(matches!(created, task::CreateOutcome::Created(_)), "the job row exists: {created:?}");
+    assert!(
+        matches!(created, task::CreateOutcome::Created(_)),
+        "the job row exists: {created:?}"
+    );
     let body = json!({"note": "x"});
-    for (token, ext) in [(&other, "echo-task"), (&gw.svc_token, "never-existed"), (&gw.svc_token, job_ext.as_str())] {
+    for (token, ext) in [
+        (&other, "echo-task"),
+        (&gw.svc_token, "never-existed"),
+        (&gw.svc_token, job_ext.as_str()),
+    ] {
         let (s, b, _) = progress(&gw, token, ext, &body).await;
         assert_eq!((s, b.as_str()), (404, ""), "{ext}");
     }
@@ -1352,41 +1429,80 @@ async fn progress_on_an_unknown_foreign_or_job_id_is_the_same_empty_404_and_one_
     .fetch_one(&gw.pool)
     .await
     .unwrap();
-    assert_eq!(probes, 2, "exactly one probe row per capability per minute (echo and other), got {probes}");
+    assert_eq!(
+        probes, 2,
+        "exactly one probe row per capability per minute (echo and other), got {probes}"
+    );
     let foreign: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = $1")
         .bind(format!("task:{}", id.0))
         .fetch_one(&gw.pool)
         .await
         .unwrap();
-    assert_eq!(foreign, 0, "no task:<id> row is ever written for the foreign id");
-    assert!(row(&gw, id).await.progress_note.is_none(), "the foreign write changed nothing");
+    assert_eq!(
+        foreign, 0,
+        "no task:<id> row is ever written for the foreign id"
+    );
+    assert!(
+        row(&gw, id).await.progress_note.is_none(),
+        "the foreign write changed nothing"
+    );
     // Positive control: the owner's update lands.
-    assert_eq!(progress(&gw, &gw.svc_token, "echo-task", &body).await.0, 200);
+    assert_eq!(
+        progress(&gw, &gw.svc_token, "echo-task", &body).await.0,
+        200
+    );
 }
 
 #[tokio::test]
 async fn progress_on_a_finished_task_is_409_task_not_running() {
     let gw = world(None).await;
     let id = new_task(&gw, "echo", "t-1").await;
-    assert_eq!(complete(&gw, &gw.svc_token, "t-1", &ok_body("done")).await.0, 202);
+    assert_eq!(
+        complete(&gw, &gw.svc_token, "t-1", &ok_body("done"))
+            .await
+            .0,
+        202
+    );
     let (s, b, _) = progress(&gw, &gw.svc_token, "t-1", &json!({"note": "late"})).await;
     assert_eq!((s, gateway_code(&b).as_str()), (409, "task_not_running"));
-    assert!(row(&gw, id).await.progress_note.is_none(), "the note is not written");
+    assert!(
+        row(&gw, id).await.progress_note.is_none(),
+        "the note is not written"
+    );
 }
 
 #[tokio::test]
 async fn progress_twice_in_ten_seconds_is_429_with_retry_after_and_the_second_note_is_not_stored() {
     let gw = world(None).await;
     let id = new_task(&gw, "echo", "t-1").await;
-    assert_eq!(progress(&gw, &gw.svc_token, "t-1", &json!({"note": "first"})).await.0, 200);
+    assert_eq!(
+        progress(&gw, &gw.svc_token, "t-1", &json!({"note": "first"}))
+            .await
+            .0,
+        200
+    );
     let (s, b, h) = progress(&gw, &gw.svc_token, "t-1", &json!({"note": "second"})).await;
-    assert_eq!((s, gateway_code(&b).as_str()), (429, "task_progress_rate_limited"));
-    let retry: u64 = h.get("retry-after").expect("Retry-After header").to_str().unwrap().parse().unwrap();
+    assert_eq!(
+        (s, gateway_code(&b).as_str()),
+        (429, "task_progress_rate_limited")
+    );
+    let retry: u64 = h
+        .get("retry-after")
+        .expect("Retry-After header")
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
     assert!((1..=10).contains(&retry), "{retry}");
     assert_eq!(row(&gw, id).await.progress_note.as_deref(), Some("first"));
     // Positive control: after the interval the next update wins (latest wins).
     age_progress(&gw, id).await;
-    assert_eq!(progress(&gw, &gw.svc_token, "t-1", &json!({"note": "third"})).await.0, 200);
+    assert_eq!(
+        progress(&gw, &gw.svc_token, "t-1", &json!({"note": "third"}))
+            .await
+            .0,
+        200
+    );
     assert_eq!(row(&gw, id).await.progress_note.as_deref(), Some("third"));
 }
 
@@ -1394,9 +1510,19 @@ async fn progress_twice_in_ten_seconds_is_429_with_retry_after_and_the_second_no
 async fn a_successful_progress_update_writes_no_authz_audit_row() {
     let gw = world(None).await;
     new_task(&gw, "echo", "t-1").await;
-    let count = || async { sqlx::query_scalar::<_, i64>("SELECT count(*) FROM authz_audit").fetch_one(&gw.pool).await.unwrap() };
+    let count = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM authz_audit")
+            .fetch_one(&gw.pool)
+            .await
+            .unwrap()
+    };
     let before = count().await;
-    assert_eq!(progress(&gw, &gw.svc_token, "t-1", &json!({"note": "x"})).await.0, 200);
+    assert_eq!(
+        progress(&gw, &gw.svc_token, "t-1", &json!({"note": "x"}))
+            .await
+            .0,
+        200
+    );
     assert_eq!(count().await, before);
 }
 
@@ -1405,15 +1531,31 @@ async fn progress_does_not_take_a_completion_permit() {
     // Zero completion permits: a completion could never run, a progress update must still answer.
     let gw = world(Some(0)).await;
     new_task(&gw, "echo", "t-1").await;
-    assert_eq!(progress(&gw, &gw.svc_token, "t-1", &json!({"note": "x"})).await.0, 200);
-    assert_eq!(complete(&gw, &gw.svc_token, "t-1", &ok_body("x")).await.0, 429, "control: a completion is refused with no permit");
+    assert_eq!(
+        progress(&gw, &gw.svc_token, "t-1", &json!({"note": "x"}))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        complete(&gw, &gw.svc_token, "t-1", &ok_body("x")).await.0,
+        429,
+        "control: a completion is refused with no permit"
+    );
 }
 
 #[tokio::test]
 async fn router_405_on_get_to_progress() {
     let gw = world(None).await;
-    let resp = reqwest::Client::new().get(format!("http://{}{}", gw.addr, progress_path("t-1"))).send().await.unwrap();
+    let resp = reqwest::Client::new()
+        .get(format!("http://{}{}", gw.addr, progress_path("t-1")))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(resp.status().as_u16(), 405);
     let v: Value = resp.json().await.unwrap();
-    assert_eq!(v["error"]["message"], "method_not_allowed: unsupported method");
+    assert_eq!(
+        v["error"]["message"],
+        "method_not_allowed: unsupported method"
+    );
 }

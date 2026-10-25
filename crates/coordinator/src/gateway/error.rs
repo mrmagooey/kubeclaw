@@ -288,11 +288,9 @@ impl Reason {
             | BodyTooLarge
             | TaskNotRunning => "invalid_request_error",
             DepthExceeded | PrincipalDisabled | ViaUnknown | NotDeclared | NotPermitted
-            | HookNotCallable
-            | ApprovalRequired
-            | WrongKind
-            | AnonymousDenied
-            | TargetUnknown => "permission_error",
+            | HookNotCallable | ApprovalRequired | WrongKind | AnonymousDenied | TargetUnknown => {
+                "permission_error"
+            }
             NotFound | OperationNotConfigured => "not_found_error",
             BudgetExceeded
             | TaskBudgetExceeded
@@ -930,11 +928,12 @@ mod tests {
         );
     }
 
-
     #[tokio::test]
     async fn task_progress_rate_limited_renders_429_with_retry_after_in_both_envelopes() {
         const M: &str = "task_progress_rate_limited: at most one progress update per task every 10 seconds; see retry-after";
-        let r = Reason::TaskProgressRateLimited { retry_after_secs: 7 };
+        let r = Reason::TaskProgressRateLimited {
+            retry_after_secs: 7,
+        };
         assert_eq!(r.code(), "task_progress_rate_limited");
         for shape in [ErrorShape::Anthropic, ErrorShape::OpenAi] {
             let resp = r.render(shape);
@@ -942,7 +941,10 @@ mod tests {
             assert_eq!(resp.headers().get("retry-after").unwrap(), "7");
             let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
             let text = String::from_utf8(bytes.to_vec()).unwrap();
-            assert!(text.contains(M) && text.contains("rate_limit_error"), "{shape:?}: {text}");
+            assert!(
+                text.contains(M) && text.contains("rate_limit_error"),
+                "{shape:?}: {text}"
+            );
         }
     }
 }

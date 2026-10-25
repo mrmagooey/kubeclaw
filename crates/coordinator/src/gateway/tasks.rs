@@ -379,7 +379,9 @@ fn parse_progress(body: &[u8]) -> Result<String, Reason> {
     let note = obj
         .get("note")
         .and_then(Value::as_str)
-        .ok_or(Reason::InvalidRequest("invalid_request_error: note must be a string"))?
+        .ok_or(Reason::InvalidRequest(
+            "invalid_request_error: note must be a string",
+        ))?
         .trim();
     if !task::valid_description(note) {
         return Err(Reason::InvalidRequest(
@@ -415,7 +417,10 @@ async fn progress_run(
         .try_acquire_owned()
         .map_err(|_| Reason::ConcurrencyCap)?;
     let claims = authenticate(state, &headers).inspect_err(|r| {
-        tracing::warn!(reason = r.code(), "gateway task progress refused before a verified principal");
+        tracing::warn!(
+            reason = r.code(),
+            "gateway task progress refused before a verified principal"
+        );
     })?;
     check_id(external_id)?;
     let identity = check_kind_and_via(state, &claims).await?;
@@ -423,9 +428,15 @@ async fn progress_run(
     let note = parse_progress(&bytes)?;
     let caller = admit_caller(state, &claims, identity).await?;
     // The durable write, then the answer. A database failure is a 500: never a 404 or a 409. No audit row per update (G7).
-    let outcome = task::record_progress(&state.pool, "capability", &caller.capability, external_id, &note)
-        .await
-        .map_err(internal("gateway task progress failed"))?;
+    let outcome = task::record_progress(
+        &state.pool,
+        "capability",
+        &caller.capability,
+        external_id,
+        &note,
+    )
+    .await
+    .map_err(internal("gateway task progress failed"))?;
     match outcome {
         ProgressOutcome::Recorded(row) => Ok(Json(
             json!({"status": "recorded", "task_id": row.id.0.to_string()}),
@@ -651,7 +662,8 @@ mod tests {
     }
 
     const NOTE_NOT_STRING: &str = "invalid_request_error: note must be a string";
-    const NOTE_RULE: &str = "invalid_request_error: note must be 1 to 200 characters with no control characters";
+    const NOTE_RULE: &str =
+        "invalid_request_error: note must be 1 to 200 characters with no control characters";
 
     fn note_of(body: &str) -> Result<String, Reason> {
         parse_progress(body.as_bytes())
@@ -659,45 +671,116 @@ mod tests {
 
     #[test]
     fn parse_progress_table() {
-        assert_eq!(note_of(r#"{"note":"indexing 3 of 12"}"#), Ok("indexing 3 of 12".to_string()));
-        assert_eq!(note_of(r#"{"note":"  padded \n"}"#), Ok("padded".to_string()), "trimmed before validation (G11)");
-        assert_eq!(note_of(r#"{"note":"x","extra":1}"#), Ok("x".to_string()), "unknown keys are ignored");
-        assert_eq!(note_of(&format!(r#"{{"note":"{}"}}"#, "x".repeat(200))).map(|n| n.len()), Ok(200));
-        assert_eq!(note_of(r#"{"note":"emoji 😀"}"#), Ok("emoji 😀".to_string()));
+        assert_eq!(
+            note_of(r#"{"note":"indexing 3 of 12"}"#),
+            Ok("indexing 3 of 12".to_string())
+        );
+        assert_eq!(
+            note_of(r#"{"note":"  padded \n"}"#),
+            Ok("padded".to_string()),
+            "trimmed before validation (G11)"
+        );
+        assert_eq!(
+            note_of(r#"{"note":"x","extra":1}"#),
+            Ok("x".to_string()),
+            "unknown keys are ignored"
+        );
+        assert_eq!(
+            note_of(&format!(r#"{{"note":"{}"}}"#, "x".repeat(200))).map(|n| n.len()),
+            Ok(200)
+        );
+        assert_eq!(
+            note_of(r#"{"note":"emoji 😀"}"#),
+            Ok("emoji 😀".to_string())
+        );
         // 0 and 201 characters, and a note that is only whitespace.
         for bad in [String::new(), "x".repeat(201), "   ".to_string()] {
-            assert_eq!(note_of(&format!(r#"{{"note":"{bad}"}}"#)), Err(Reason::InvalidRequest(NOTE_RULE)), "{} chars", bad.len());
+            assert_eq!(
+                note_of(&format!(r#"{{"note":"{bad}"}}"#)),
+                Err(Reason::InvalidRequest(NOTE_RULE)),
+                "{} chars",
+                bad.len()
+            );
         }
         // Control characters and line/paragraph separators INSIDE the note.
-        for bad in [r"a\tb", r"a\nb", r"a\u0085b", r"a\u2028b", r"a\u2029b", r"a\u007fb", r"a\u0000b"] {
-            assert_eq!(note_of(&format!(r#"{{"note":"{bad}"}}"#)), Err(Reason::InvalidRequest(NOTE_RULE)), "{bad}");
+        for bad in [
+            r"a\tb",
+            r"a\nb",
+            r"a\u0085b",
+            r"a\u2028b",
+            r"a\u2029b",
+            r"a\u007fb",
+            r"a\u0000b",
+        ] {
+            assert_eq!(
+                note_of(&format!(r#"{{"note":"{bad}"}}"#)),
+                Err(Reason::InvalidRequest(NOTE_RULE)),
+                "{bad}"
+            );
         }
-        for bad in [r#"{}"#, r#"{"note":null}"#, r#"{"note":5}"#, r#"{"note":["a"]}"#, r#"{"note":{"a":1}}"#] {
-            assert_eq!(note_of(bad), Err(Reason::InvalidRequest(NOTE_NOT_STRING)), "{bad}");
+        for bad in [
+            r#"{}"#,
+            r#"{"note":null}"#,
+            r#"{"note":5}"#,
+            r#"{"note":["a"]}"#,
+            r#"{"note":{"a":1}}"#,
+        ] {
+            assert_eq!(
+                note_of(bad),
+                Err(Reason::InvalidRequest(NOTE_NOT_STRING)),
+                "{bad}"
+            );
         }
         assert_eq!(
             note_of(r#"{"note":"a","note":"b"}"#),
-            Err(Reason::InvalidRequest("invalid_request_error: duplicate keys in the request body"))
+            Err(Reason::InvalidRequest(
+                "invalid_request_error: duplicate keys in the request body"
+            ))
         );
         assert_eq!(
             note_of(r#"{"note":"a","NOTE":"b"}"#),
-            Err(Reason::InvalidRequest("invalid_request_error: duplicate keys in the request body")),
+            Err(Reason::InvalidRequest(
+                "invalid_request_error: duplicate keys in the request body"
+            )),
             "a case-folded repeat is a duplicate too"
         );
-        assert_eq!(note_of("nope"), Err(Reason::InvalidRequest("invalid_request_error: body is not valid JSON")));
-        assert_eq!(note_of(r#"["note"]"#), Err(Reason::InvalidRequest("invalid_request_error: body must be a JSON object")));
+        assert_eq!(
+            note_of("nope"),
+            Err(Reason::InvalidRequest(
+                "invalid_request_error: body is not valid JSON"
+            ))
+        );
+        assert_eq!(
+            note_of(r#"["note"]"#),
+            Err(Reason::InvalidRequest(
+                "invalid_request_error: body must be a JSON object"
+            ))
+        );
     }
 
     /// G19: the gateway rule and the store's description rule (and so the migration CHECK) agree on one shared table.
     #[test]
     fn the_note_rule_and_the_description_rule_agree() {
         let table: Vec<String> = vec![
-            "ok".into(), "a\tb".into(), "a\nb".into(), "a\u{7f}b".into(), "a\u{85}b".into(), "a\u{2028}b".into(),
-            "a\u{2029}b".into(), "emoji 😀".into(), "x".repeat(200), "x".repeat(201), String::new(),
+            "ok".into(),
+            "a\tb".into(),
+            "a\nb".into(),
+            "a\u{7f}b".into(),
+            "a\u{85}b".into(),
+            "a\u{2028}b".into(),
+            "a\u{2029}b".into(),
+            "emoji 😀".into(),
+            "x".repeat(200),
+            "x".repeat(201),
+            String::new(),
         ];
         for s in table {
             let body = serde_json::json!({ "note": s }).to_string();
-            assert_eq!(parse_progress(body.as_bytes()).is_ok(), task::valid_description(s.trim()), "{s:?}");
+            assert_eq!(
+                parse_progress(body.as_bytes()).is_ok(),
+                task::valid_description(s.trim()),
+                "{s:?}"
+            );
         }
     }
 }
