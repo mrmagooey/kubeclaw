@@ -130,9 +130,6 @@ pub async fn get_task_route(
             .await
             .map_err(internal)?;
     let mut v = task_json(&TaskRow {
-        progress_note: None,
-        progress_at: None,
-        origin_tool: None,
         username,
         ..row.clone()
     });

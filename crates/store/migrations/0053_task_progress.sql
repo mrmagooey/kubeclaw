@@ -9,7 +9,7 @@ ALTER TABLE task
     ADD COLUMN progress_note TEXT
         CHECK (progress_note IS NULL
                OR (char_length(progress_note) BETWEEN 1 AND 200
-                   AND progress_note !~ '[\x01-\x1f\x7f-\x9f  ]')),
+                   AND progress_note !~ '[\x01-\x1f\x7f-\x9f\u2028\u2029]')),
     ADD COLUMN progress_at TIMESTAMPTZ,
     ADD COLUMN origin_tool TEXT,
     ADD CONSTRAINT task_progress_shape CHECK (progress_note IS NULL OR progress_at IS NOT NULL);
