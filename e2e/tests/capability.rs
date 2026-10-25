@@ -335,8 +335,10 @@ fn a_per_tool_user_gets_no_hook_call() -> Result<()> {
     let hook_logged = |principal: &str, l: &str| l.contains("kubeclaw/on_turn_pre") && l.contains(principal);
     let level_before = count_matching_log_lines("capability-echo", |l| hook_logged(&level.principal, l))?;
     let per_tool_before = count_matching_log_lines("capability-echo", |l| hook_logged(&per_tool.principal, l))?;
-    level.adapter.say("e2e-user", "conv-hl", "CALL_TOOL:echo__echo:{\"text\":\"a\"}", "hl-1")?;
+    // Order matters: the per-tool turn runs FIRST, so once the later level-user hook line is visible in the (ordered)
+    // pod log, any per-tool hook line would be visible too; kubectl log lag cannot make the negative check vacuous.
     per_tool.adapter.say("e2e-user", "conv-hp", "CALL_TOOL:echo__echo:{\"text\":\"b\"}", "hp-1")?;
+    level.adapter.say("e2e-user", "conv-hl", "CALL_TOOL:echo__echo:{\"text\":\"a\"}", "hl-1")?;
     // Control: the capability-level user's hook produced a NEW line (polled; a stale line cannot satisfy it).
     wait_for_a_new_matching_log_line(
         "capability-echo",

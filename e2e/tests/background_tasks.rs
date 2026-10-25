@@ -637,9 +637,10 @@ fn progress_is_rate_limited_to_one_update_per_ten_seconds_and_conflicts_after_ca
         .parse()
         .context("retry-after must be an integer number of seconds")?;
     ensure!(secs >= 1, "retry-after must be >= 1, got {secs}");
+    let wait = Duration::from_secs(secs + 1);
     assert_eq!(env.task_column(&ext, "progress_note")?, "first", "the first note stands");
     // After the interval the next update wins (latest wins).
-    std::thread::sleep(Duration::from_secs(11));
+    std::thread::sleep(wait);
     let (s, b) = post("third")?;
     ensure!(s == 200, "third update answered {s}: {b}");
     assert_eq!(env.task_column(&ext, "progress_note")?, "third");
