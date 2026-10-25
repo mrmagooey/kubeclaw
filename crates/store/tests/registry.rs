@@ -1114,8 +1114,6 @@ async fn a_tool_s_background_declaration_round_trips_through_the_column_and_is_o
     assert!(put_tool(&pool, &bad).await.is_err());
 }
 
-/// Forgejo #18/#20 (migration 0040): a channel manifest with no `image` and
-/// no `features` stores NULLs and reads them back as `None`.
 #[tokio::test]
 async fn a_tool_s_scratch_mib_round_trips_through_the_column_get_and_list_and_is_omitted_when_absent() {
     let (pool, _c) = test_pool().await;
@@ -1150,6 +1148,8 @@ async fn a_tool_s_scratch_mib_round_trips_through_the_column_get_and_list_and_is
     assert!(serde_json::to_value(&got).unwrap().get("scratch_mib").is_none());
 }
 
+/// Forgejo #18/#20 (migration 0040): a channel manifest with no `image` and
+/// no `features` stores NULLs and reads them back as `None`.
 #[tokio::test]
 async fn channel_manifest_without_image_or_features_round_trips() {
     let (pool, _c) = test_pool().await;
