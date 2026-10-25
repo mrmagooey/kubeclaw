@@ -315,7 +315,11 @@ fn a_capability_level_grant_still_calls_every_tool_and_audits_the_per_tool_resou
     let a = r.adapter.say("e2e-user", "conv-lg", "CALL_TOOL:echo__echo:{\"text\":\"hi\"}", "lg-1")?;
     assert!(a.contains("hi"), "{a}");
     let b = r.adapter.say("e2e-user", "conv-lg", "CALL_TOOL:echo__whoami:{}", "lg-2")?;
-    assert!(b.contains(&r.principal), "the capability-level grant also calls whoami: {b}");
+    // `whoami` returns the channel-trust claims (not the principal); only a real call produces that object.
+    assert!(
+        b.contains("\"channel_trust\"") && !b.to_lowercase().contains("unknown tool"),
+        "the capability-level grant also calls whoami: {b}"
+    );
     // Each call's row names the tool (`capability:echo/<tool>`), not just the capability.
     assert!(audit_count(&r, "capability:echo/echo", "allow")? >= 1);
     assert!(audit_count(&r, "capability:echo/whoami", "allow")? >= 1);
