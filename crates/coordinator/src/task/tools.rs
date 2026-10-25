@@ -341,6 +341,15 @@ mod tests {
         let p = render_task(&r)["progress"].as_str().unwrap().to_string();
         assert_eq!(p.chars().count(), MODEL_TEXT_MAX_CHARS);
         assert!(p.ends_with('…'));
+        // Multibyte: clipped on a char boundary to the same char count as `description`.
+        for ch in ["é", "😀"] {
+            r.progress_note = Some(ch.repeat(600));
+            let p = render_task(&r)["progress"].as_str().unwrap().to_string();
+            assert_eq!(p.chars().count(), MODEL_TEXT_MAX_CHARS);
+            assert!(p.ends_with('…'));
+            let d = render_task(&row(&ch.repeat(600), TaskStatus::Running));
+            assert_eq!(p, d["description"].as_str().unwrap());
+        }
     }
 
     #[test]

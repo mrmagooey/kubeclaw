@@ -622,9 +622,13 @@ async fn list_tasks_does_not_show_another_conversations_progress() {
     let t = world().await;
     make(&t, t.alice, "c1", "mine", None).await;
     make(&t, t.alice, "c2", "elsewhere", None).await;
-    task::record_progress(&t.pool, "capability", "echo", "elsewhere", "SECRET NOTE")
+    match task::record_progress(&t.pool, "capability", "echo", "elsewhere", "SECRET NOTE")
         .await
-        .unwrap();
+        .unwrap()
+    {
+        task::ProgressOutcome::Recorded(_) => {}
+        other => panic!("{other:?}"),
+    }
     let list = ListTasksBuiltin::new(t.pool.clone());
     let v = list
         .call(&ctx_for(t.alice, "c1", t.conv), json!({}), META)
