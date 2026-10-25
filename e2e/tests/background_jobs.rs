@@ -399,3 +399,24 @@ fn a_jobs_own_delegation_cannot_complete_tasks_and_a_same_named_service_token_ca
     env.admin.json(&["task", "cancel", &id])?;
     Ok(())
 }
+
+#[test]
+fn progress_is_refused_for_a_tool_job_task() -> Result<()> {
+    ensure_control_plane()?;
+    let env = env()?;
+    let conv = unique("bgjob-conv");
+    let id = Env::handle(&env.start(&conv, json!({"seconds": 300}))?)?;
+    wait_for("the Job to exist", || env.describe(&id), || Ok(env.job_exists(&id)?.then_some(())))?;
+    // `slow` is also a registered CAPABILITY name with a service principal: it may address the job's external id, and
+    // must get the same empty 404 as for any id that is not a capability task.
+    let token = mint_service_token(&env.admin, "slow")?;
+    let (s, b) = gateway_post_via_broker(env.broker_pf.local_port, &format!("/v1/tasks/job:{id}/progress"), &token, &json!({"note": "x"}))?;
+    assert_eq!((s, b.as_str()), (404, ""), "a Job has no reporting channel");
+    assert_eq!(env.column(&id, "progress_note")?, "");
+    // The model sees `progress: null` for it.
+    let listed = env.adapter.say(NATIVE_USER, &conv, "CALL_TOOL:kubeclaw/list_tasks:{}", &unique("k"))?;
+    assert!(listed.contains(&id) && listed.replace(' ', "").contains("\"progress\":null"), "{listed}");
+    // Cleanup: the 300 s Job must not outlive the test.
+    env.adapter.say(NATIVE_USER, &conv, &format!("CALL_TOOL:kubeclaw/cancel_task:{{\"task_id\":\"{id}\"}}"), &unique("k"))?;
+    Ok(())
+}

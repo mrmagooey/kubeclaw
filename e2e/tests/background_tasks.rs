@@ -82,6 +82,10 @@ struct Env {
 /// `svc:echo`'s token (a task is only created for a capability with an ACTIVE service principal), starts the adapter
 /// and the admin session, and probes that capability-echo really has `slow_task`.
 fn env() -> Result<Env> {
+    env_granting(&["capability:echo", "tool:kubeclaw/list_tasks", "tool:kubeclaw/cancel_task", "llm:chat"])
+}
+
+fn env_granting(grants: &[&str]) -> Result<Env> {
     let _ring = shared_ring();
     Cleanup::sweep();
     let admin = admin_session(ADMIN, ADMIN_PW)?;
@@ -89,12 +93,7 @@ fn env() -> Result<Env> {
     let credential = seed_e2e_fixture_with_capability_and(
         CHANNEL,
         USER,
-        &[
-            "capability:echo",
-            "tool:kubeclaw/list_tasks",
-            "tool:kubeclaw/cancel_task",
-            "llm:chat",
-        ],
+        grants,
         &[
             ("echo", ECHO_ENDPOINT, &[]),
             ("summarise", SUMMARISE_ENDPOINT, &[]),
@@ -580,5 +579,96 @@ fn another_capabilitys_token_gets_an_empty_404_for_a_task_id_it_does_not_own() -
     assert_eq!(status, 202, "{body}");
     // Do not end the test (and drop the adapter, port-forwards and cleanup) while the follow-up is in flight.
     env.wait_delivered(&ext)?;
+    Ok(())
+}
+
+fn progress_path(ext: &str) -> String {
+    format!("/v1/tasks/{ext}/progress")
+}
+
+#[test]
+fn a_progress_note_is_stored_visible_in_list_tasks_and_kept_after_completion() -> Result<()> {
+    ensure_control_plane()?;
+    let env = env()?;
+    let conv = unique("bg-conv");
+    let ext = unique("bg-ext");
+    env.start_task(&conv, &ext, 3600, "scan with progress")?;
+    let (status, body) = env.gateway(&progress_path(&ext), &env.svc_echo, &json!({"note": "indexing 3 of 12"}))?;
+    ensure!(status == 200 && body.contains("recorded"), "progress answered {status}: {body}");
+    assert_eq!(env.task_column(&ext, "progress_note")?, "indexing 3 of 12");
+    ensure!(!env.task_column(&ext, "progress_at")?.is_empty(), "progress_at must be set");
+    let listed = env.adapter.say(NATIVE_USER, &conv, "CALL_TOOL:kubeclaw/list_tasks:{}", &unique("bg-key"))?;
+    ensure!(listed.contains("indexing 3 of 12"), "list_tasks must show the note: {listed}");
+    // Completing the task keeps the note, in the row and in the listing.
+    let (status, body) = env.complete(&env.svc_echo, &ext, "all done")?;
+    ensure!(status == 202, "completion answered {status}: {body}");
+    env.wait_delivered(&ext)?;
+    assert_eq!(env.task_column(&ext, "progress_note")?, "indexing 3 of 12");
+    let again = env.adapter.say(NATIVE_USER, &conv, "CALL_TOOL:kubeclaw/list_tasks:{}", &unique("bg-key"))?;
+    ensure!(again.contains("indexing 3 of 12"), "a finished task keeps its last note: {again}");
+    Ok(())
+}
+
+#[test]
+fn progress_is_rate_limited_to_one_update_per_ten_seconds_and_conflicts_after_cancel() -> Result<()> {
+    ensure_control_plane()?;
+    let env = env()?;
+    let ext = unique("bg-ext");
+    env.start_task(&unique("bg-conv"), &ext, 3600, "rate limited")?;
+    let post = |note: &str| env.gateway(&progress_path(&ext), &env.svc_echo, &json!({ "note": note }));
+    let (s, b) = post("first")?;
+    ensure!(s == 200, "first update answered {s}: {b}");
+    let (s, b) = post("second")?;
+    assert_eq!((s, error_code(&b).as_str()), (429, "task_progress_rate_limited"), "{b}");
+    assert_eq!(env.task_column(&ext, "progress_note")?, "first", "the first note stands");
+    // After the interval the next update wins (latest wins).
+    std::thread::sleep(Duration::from_secs(11));
+    let (s, b) = post("third")?;
+    ensure!(s == 200, "third update answered {s}: {b}");
+    assert_eq!(env.task_column(&ext, "progress_note")?, "third");
+    // After the operator cancels the task, an update is a final 409.
+    let id = env.task_id(&ext)?;
+    env.admin.json(&["task", "cancel", &id])?;
+    let (s, b) = post("late")?;
+    assert_eq!((s, error_code(&b).as_str()), (409, "task_not_running"), "{b}");
+    assert_eq!(env.task_column(&ext, "progress_note")?, "third", "a cancelled task takes no note");
+    Ok(())
+}
+
+#[test]
+fn progress_for_another_capabilitys_task_or_unknown_id_is_an_empty_404() -> Result<()> {
+    ensure_control_plane()?;
+    let env = env()?;
+    let summarise = mint_service_token(&env.admin, "summarise")?;
+    let ext = unique("bg-ext");
+    env.start_task(&unique("bg-conv"), &ext, 3600, "echo's task")?;
+    let body = json!({"note": "stolen"});
+    for id in [ext.as_str(), "never-existed"] {
+        let (s, b) = env.gateway(&progress_path(id), &summarise, &body)?;
+        assert_eq!((s, b.as_str()), (404, ""), "{id}");
+    }
+    assert_eq!(env.task_column(&ext, "progress_note")?, "", "nothing was written");
+    // Positive control: the owner's update lands.
+    let (s, b) = env.gateway(&progress_path(&ext), &env.svc_echo, &json!({"note": "mine"}))?;
+    ensure!(s == 200, "owner update answered {s}: {b}");
+    Ok(())
+}
+
+#[test]
+fn a_per_tool_user_receives_the_result_of_a_slow_task_they_started() -> Result<()> {
+    ensure_control_plane()?;
+    // The user holds ONLY the slow_task tool (plus the listing tool), not capability:echo.
+    let env = env_granting(&["capability:echo/slow_task", "tool:kubeclaw/list_tasks", "llm:chat"])?;
+    let conv = unique("bg-conv");
+    let ext = unique("bg-ext");
+    let started = env.start_task(&conv, &ext, 3600, "per-tool task")?;
+    ensure!(started.contains("started:"), "the granted tool must be offered and run: {started}");
+    assert_eq!(env.task_column(&ext, "origin_tool")?, "slow_task");
+    let (s, b) = env.complete(&env.svc_echo, &ext, "per-tool result")?;
+    ensure!(s == 202, "completion answered {s}: {b}");
+    env.wait_delivered(&ext)?; // delivery authorized capability:echo/slow_task
+    // A tool the user does not hold was never offered.
+    let refused = env.adapter.say(NATIVE_USER, &conv, "CALL_TOOL:echo__echo:{\"text\":\"hi\"}", &unique("bg-key"))?;
+    ensure!(refused.to_lowercase().contains("unknown tool"), "an ungranted tool must not be offered: {refused}");
     Ok(())
 }

@@ -246,3 +246,88 @@ fn a_capability_hook_is_never_offered_to_the_model() -> Result<()> {
 
     Ok(())
 }
+
+// ---------- per-tool grants (docs/specs/2026-10-24-v2-tool-grants-and-task-progress.md) ----------
+
+struct Rig {
+    adapter: ChannelHttpProcess,
+    _coord_pf: PortForward,
+    principal: String,
+}
+
+/// One user holding `grants` on its own channel, with `echo` registered (declaring `hooks`).
+fn rig(channel: &str, user: &str, grants: &[&str], hooks: &[&str]) -> Result<Rig> {
+    wait_for_capability_echo()?;
+    let credential = seed_e2e_fixture_with_capability(channel, user, grants, &[("echo", CAPABILITY_ENDPOINT, hooks)])?;
+    let principal = principal_uuid(user)?;
+    let credential_file = write_credential_file(channel, &credential);
+    let binary = channel_http_binary()?;
+    let coord_pf = PortForward::start("coordinator", 9000)?;
+    let adapter = ChannelHttpProcess::start(
+        &binary,
+        &format!("http://127.0.0.1:{}", coord_pf.local_port),
+        channel,
+        &credential_file,
+    )?;
+    Ok(Rig { adapter, _coord_pf: coord_pf, principal })
+}
+
+fn audit_count(principal: &str, resource: &str, verdict: &str) -> Result<i64> {
+    psql_scalar(&format!(
+        "SELECT count(*) FROM authz_audit WHERE principal = '{principal}' AND resource = '{resource}' AND verdict = '{verdict}'"
+    ))?
+    .parse::<i64>()
+    .context("count(authz_audit)")
+}
+
+#[test]
+fn a_per_tool_grant_runs_the_granted_tool_and_the_ungranted_tool_is_not_offered() -> Result<()> {
+    ensure_control_plane()?;
+    let _ring = broker_and_coordinator();
+    let r = rig("http-e2e-pertool", "pertool-user", &["capability:echo/echo"], &[])?;
+    // The control: the granted tool runs and the capability verified the pinned principal.
+    let ok = r.adapter.say("e2e-user", "conv-pt", "CALL_TOOL:echo__echo:{\"text\":\"hi\"}", "pt-1")?;
+    assert!(ok.contains("hi") && ok.contains(&r.principal), "granted tool must run: {ok}");
+    // The ungranted tool was never offered to the model, so the turn reports an unknown tool.
+    let refused = r.adapter.say("e2e-user", "conv-pt", "CALL_TOOL:echo__whoami:{}", "pt-2")?;
+    assert!(
+        refused.to_lowercase().contains("unknown tool"),
+        "an ungranted tool must not be offered (same leniency as the sibling test in this file): {refused}"
+    );
+    assert!(audit_count(&r.principal, "capability:echo/echo", "allow")? >= 1);
+    assert!(audit_count(&r.principal, "capability:echo/whoami", "deny")? >= 1, "the per-tool deny is audited");
+    Ok(())
+}
+
+#[test]
+fn a_capability_level_grant_still_calls_every_tool_and_audits_the_per_tool_resource() -> Result<()> {
+    ensure_control_plane()?;
+    let _ring = broker_and_coordinator();
+    let r = rig("http-e2e-levelgrant", "levelgrant-user", &["capability:echo"], &[])?;
+    let a = r.adapter.say("e2e-user", "conv-lg", "CALL_TOOL:echo__echo:{\"text\":\"hi\"}", "lg-1")?;
+    assert!(a.contains("hi"), "{a}");
+    let b = r.adapter.say("e2e-user", "conv-lg", "CALL_TOOL:echo__whoami:{}", "lg-2")?;
+    assert!(b.contains(&r.principal), "the capability-level grant also calls whoami: {b}");
+    // Each call's row names the tool (`capability:echo/<tool>`), not just the capability.
+    assert!(audit_count(&r.principal, "capability:echo/echo", "allow")? >= 1);
+    assert!(audit_count(&r.principal, "capability:echo/whoami", "allow")? >= 1);
+    Ok(())
+}
+
+#[test]
+fn a_per_tool_user_gets_no_hook_call() -> Result<()> {
+    ensure_control_plane()?;
+    let _ring = broker_and_coordinator();
+    let hooks = ["kubeclaw/on_turn_pre"];
+    let level = rig("http-e2e-hook-level", "hook-level-user", &["capability:echo"], &hooks)?;
+    let per_tool = rig("http-e2e-hook-pertool", "hook-pertool-user", &["capability:echo/echo"], &hooks)?;
+    level.adapter.say("e2e-user", "conv-hl", "CALL_TOOL:echo__echo:{\"text\":\"a\"}", "hl-1")?;
+    per_tool.adapter.say("e2e-user", "conv-hp", "CALL_TOOL:echo__echo:{\"text\":\"b\"}", "hp-1")?;
+    let logs = deployment_logs("capability-echo")?;
+    // One predicate for both users. If the CONTROL below fails, the log layout differs from this assumption: read the
+    // capability-echo log and adapt this single closure.
+    let hook_logged = |principal: &str| logs.lines().any(|l| l.contains("kubeclaw/on_turn_pre") && l.contains(principal));
+    assert!(hook_logged(&level.principal), "control: the capability-level user's on_turn_pre hook ran: {logs}");
+    assert!(!hook_logged(&per_tool.principal), "G2: a per-tool-only user is not covered by the capability's hooks: {logs}");
+    Ok(())
+}
