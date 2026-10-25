@@ -529,6 +529,9 @@ mod tests {
             cap_notified_at: None,
             cap_notify_attempts: 0,
             notice_sent_at: None,
+            progress_note: None,
+            progress_at: None,
+            origin_tool: None,
             username: None,
         }
     }
