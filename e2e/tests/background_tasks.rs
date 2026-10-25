@@ -616,10 +616,27 @@ fn progress_is_rate_limited_to_one_update_per_ten_seconds_and_conflicts_after_ca
     let ext = unique("bg-ext");
     env.start_task(&unique("bg-conv"), &ext, 3600, "rate limited")?;
     let post = |note: &str| env.gateway(&progress_path(&ext), &env.svc_echo, &json!({ "note": note }));
+    let retry_after = reqwest::blocking::Client::new()
+        .post(format!("http://127.0.0.1:{}/kubeclaw-gateway{}", env.broker_pf.local_port, progress_path(&ext)))
+        .header("x-kubeclaw-delegation", &env.svc_echo)
+        .json(&json!({"note": "header probe"}))
+        .timeout(Duration::from_secs(30));
     let (s, b) = post("first")?;
     ensure!(s == 200, "first update answered {s}: {b}");
     let (s, b) = post("second")?;
     assert_eq!((s, error_code(&b).as_str()), (429, "task_progress_rate_limited"), "{b}");
+    // The 429 must say when to retry: a `retry-after` header holding an integer >= 1.
+    let resp = retry_after.send().context("raw progress POST")?;
+    ensure!(resp.status().as_u16() == 429, "header probe answered {}", resp.status());
+    let secs: u64 = resp
+        .headers()
+        .get("retry-after")
+        .context("the 429 carries no retry-after header")?
+        .to_str()?
+        .trim()
+        .parse()
+        .context("retry-after must be an integer number of seconds")?;
+    ensure!(secs >= 1, "retry-after must be >= 1, got {secs}");
     assert_eq!(env.task_column(&ext, "progress_note")?, "first", "the first note stands");
     // After the interval the next update wins (latest wins).
     std::thread::sleep(Duration::from_secs(11));
