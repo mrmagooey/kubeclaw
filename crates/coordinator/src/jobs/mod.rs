@@ -63,6 +63,10 @@ pub struct ToolManifestRow {
     /// user's /approve.
     #[serde(default)]
     pub requires_approval: bool,
+    /// `tool_manifest.scratch_mib` (docs/specs/2026-10-25-v2-tool-scratch.md): MiB of writable `/tmp`; `None` = 256. The
+    /// operator ceiling is applied when the Job spec is built.
+    #[serde(default)]
+    pub scratch_mib: Option<i32>,
 }
 
 /// The JSON piped to the tool's stdin — same shape as
@@ -399,6 +403,7 @@ mod tests {
             needs_workspace: false,
             identity_claims: None,
             background_deadline_seconds: None,
+            scratch_mib: None,
         }
     }
 
@@ -583,6 +588,22 @@ mod tests {
         assert_eq!(
             old.background_deadline_seconds, None,
             "a row serialized before this field existed still parses"
+        );
+    }
+
+    #[test]
+    fn the_manifest_row_round_trips_scratch_mib_and_defaults_to_none_when_absent() {
+        let mut row = manifest("pandoc", vec![]);
+        row.scratch_mib = Some(512);
+        let back: ToolManifestRow =
+            serde_json::from_value(serde_json::to_value(&row).unwrap()).unwrap();
+        assert_eq!(back.scratch_mib, Some(512));
+        let mut v = serde_json::to_value(manifest("pandoc", vec![])).unwrap();
+        v.as_object_mut().unwrap().remove("scratch_mib");
+        let old: ToolManifestRow = serde_json::from_value(v).unwrap();
+        assert_eq!(
+            old.scratch_mib, None,
+            "a row serialized before this field existed (a persisted background start) still parses"
         );
     }
 

@@ -325,6 +325,7 @@ type ToolManifestSqlRow = (
     Option<i32>,
     bool,
     bool,
+    Option<i32>,
 );
 
 /// JSONB columns are fetched cast to `::text` and parsed with `serde_json`
@@ -334,7 +335,7 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
     let rows: Vec<ToolManifestSqlRow> = sqlx::query_as(
         r#"SELECT name, image, description, args_json_schema::text, credentials,
                   resources::text, timeout_seconds, needs_workspace, uses::text,
-                  identity_claims::text, background_deadline_seconds, user_services, requires_approval
+                  identity_claims::text, background_deadline_seconds, user_services, requires_approval, scratch_mib
            FROM tool_manifest"#,
     )
     .fetch_all(pool)
@@ -356,6 +357,7 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                 background_deadline_seconds,
                 user_services,
                 requires_approval,
+                scratch_mib,
             )| {
                 let uses = kubeclaw_store::registry::uses_from_db(
                     "tool",
@@ -372,6 +374,7 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                 Ok(ToolManifestRow {
                     user_services,
                     requires_approval,
+                    scratch_mib,
                     name,
                     image,
                     description,
@@ -777,6 +780,7 @@ mod description_tests {
             needs_workspace,
             identity_claims: None,
             background_deadline_seconds: None,
+            scratch_mib: None,
         }
     }
 
@@ -986,6 +990,7 @@ mod loader_tests {
             uses,
             identity_claims: None,
             background: None,
+            scratch_mib: None,
         }
     }
 

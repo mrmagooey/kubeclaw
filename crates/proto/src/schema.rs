@@ -268,6 +268,31 @@ mod tests {
     }
 
     #[test]
+    fn tool_manifest_scratch_mib_accepts_1_and_65536_refuses_0_65537_float_and_string() {
+        assert!(
+            validate(SchemaKind::ManifestTool, &minimal_tool_manifest()).is_ok(),
+            "absent is fine"
+        );
+        for ok in [serde_json::json!(1), serde_json::json!(256), serde_json::json!(65536)] {
+            let mut m = minimal_tool_manifest();
+            m["scratch_mib"] = ok.clone();
+            assert!(validate(SchemaKind::ManifestTool, &m).is_ok(), "{ok}");
+        }
+        for bad in [
+            serde_json::json!(0),
+            serde_json::json!(65537),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::json!("8"),
+            serde_json::json!(null),
+        ] {
+            let mut m = minimal_tool_manifest();
+            m["scratch_mib"] = bad.clone();
+            assert!(validate(SchemaKind::ManifestTool, &m).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn capability_manifest_approval_tools_items() {
         use serde_json::json;
         let with = |items: Value| {

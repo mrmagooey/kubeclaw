@@ -14,6 +14,10 @@
     "resources": { "type": "object" },
     "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 3600 },
     "needs_workspace": { "type": "boolean" },
+    "scratch_mib": {
+      "type": "integer", "minimum": 1, "maximum": 65536,
+      "description": "MiB of private writable disk at /tmp (HOME and TMPDIR point there). Default 256; capped by the operator's KUBECLAW_TOOL_SCRATCH_MAX_MIB."
+    },
     "user_services": {
       "type": "boolean",
       "description": "The tool's own args_json_schema declares a string parameter `service`; at dispatch the coordinator resolves that name among the calling user's own services (and per-user templates the tool does not already name) and gives the Job one KUBECLAW_SERVICE_URL. Requires args_json_schema.properties.service.type == \"string\"."

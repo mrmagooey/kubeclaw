@@ -2496,6 +2496,32 @@ async fn migration_0030_reaper_column_shape_and_the_tool_manifest_declaration() 
 }
 
 #[tokio::test]
+async fn migration_0054_scratch_mib_is_1_to_65536_or_null() {
+    let (pool, _g) = test_pool().await;
+    let ins = |name: &'static str, v: Option<i32>| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, \
+                 timeout_seconds, needs_workspace, scratch_mib) \
+                 VALUES ($1, $2, 'd', '{}'::jsonb, '{}', '{}'::jsonb, 30, false, $3)",
+            )
+            .bind(name)
+            .bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64)))
+            .bind(v)
+            .execute(&pool)
+            .await
+        }
+    };
+    assert!(ins("sc_zero", Some(0)).await.is_err());
+    assert!(ins("sc_over", Some(65_537)).await.is_err());
+    assert!(ins("sc_neg", Some(-1)).await.is_err());
+    assert!(ins("sc_one", Some(1)).await.is_ok());
+    assert!(ins("sc_max", Some(65_536)).await.is_ok());
+    assert!(ins("sc_null", None).await.is_ok(), "NULL = the default");
+}
+
+#[tokio::test]
 async fn migration_0030_partial_indexes_serve_the_reaper_and_the_cap_count_on_a_big_table() {
     let (pool, _g) = test_pool().await;
     let (user, _conv) = task_world(&pool).await;

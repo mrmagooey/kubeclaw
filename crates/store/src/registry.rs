@@ -195,6 +195,10 @@ pub struct ToolManifest {
     /// Always serialized, so GET returns an explicit `false`.
     #[serde(default)]
     pub requires_approval: bool,
+    /// `scratch_mib` (docs/specs/2026-10-25-v2-tool-scratch.md 4.1): MiB of private writable disk at `/tmp`; absent = 256.
+    /// Stored as submitted; the operator ceiling is applied at dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch_mib: Option<u32>,
 }
 
 /// Whether an `approval_tools` list gates the capability's own tool `raw`: `"*"` or an exact, case-sensitive item.
@@ -413,8 +417,8 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
             .await?;
     sqlx::query(
         "INSERT INTO tool_manifest
-            (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds, user_services, requires_approval)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+            (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds, user_services, requires_approval, scratch_mib)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
          ON CONFLICT (name) DO UPDATE SET
             image = EXCLUDED.image, description = EXCLUDED.description,
             args_json_schema = EXCLUDED.args_json_schema, credentials = EXCLUDED.credentials,
@@ -422,7 +426,8 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
             needs_workspace = EXCLUDED.needs_workspace, uses = EXCLUDED.uses,
             identity_claims = EXCLUDED.identity_claims,
             background_deadline_seconds = EXCLUDED.background_deadline_seconds,
-            user_services = EXCLUDED.user_services, requires_approval = EXCLUDED.requires_approval",
+            user_services = EXCLUDED.user_services, requires_approval = EXCLUDED.requires_approval,
+            scratch_mib = EXCLUDED.scratch_mib",
     )
     .bind(&m.name)
     .bind(&m.image)
@@ -437,6 +442,7 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
     .bind(m.background.map(|b| i32::try_from(b.deadline_seconds)).transpose()?)
     .bind(m.user_services)
     .bind(m.requires_approval)
+    .bind(m.scratch_mib.map(i32::try_from).transpose()?)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -466,6 +472,7 @@ type ToolRow = (
     Option<i32>,
     bool,
     bool,
+    Option<i32>,
 );
 
 fn tool_from_row(row: ToolRow) -> ToolManifest {
@@ -483,6 +490,7 @@ fn tool_from_row(row: ToolRow) -> ToolManifest {
         background_deadline_seconds,
         user_services,
         requires_approval,
+        scratch_mib,
     ) = row;
     let uses = uses_from_db("tool", &name, uses);
     let identity_claims = identity_claims_from_db("tool", &name, identity_claims);
@@ -491,6 +499,14 @@ fn tool_from_row(row: ToolRow) -> ToolManifest {
         Ok(deadline_seconds) => Some(BackgroundDecl { deadline_seconds }),
         Err(_) => {
             tracing::warn!(tool = ?name, value = d, "a tool row carries an out-of-range background_deadline_seconds; ignoring the declaration");
+            None
+        }
+    });
+    // The table CHECK keeps this in 1..=65536; a value that is not (a hand edit) is loud, never silently the default.
+    let scratch_mib = scratch_mib.and_then(|n| match u32::try_from(n) {
+        Ok(v) => Some(v),
+        Err(_) => {
+            tracing::warn!(tool = ?name, value = n, "a tool row carries an out-of-range scratch_mib; ignoring it");
             None
         }
     });
@@ -508,11 +524,12 @@ fn tool_from_row(row: ToolRow) -> ToolManifest {
         background,
         user_services,
         requires_approval,
+        scratch_mib,
     }
 }
 
 const TOOL_COLUMNS: &str =
-    "name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds, user_services, requires_approval";
+    "name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds, user_services, requires_approval, scratch_mib";
 
 pub async fn get_tool(pool: &PgPool, name: &str) -> anyhow::Result<Option<ToolManifest>> {
     let row: Option<ToolRow> = sqlx::query_as(&format!(

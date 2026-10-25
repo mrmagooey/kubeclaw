@@ -18,6 +18,7 @@ fn tool(name: &str, user_services: bool) -> ToolManifest {
         needs_workspace: false,
         identity_claims: None,
         background: None,
+        scratch_mib: None,
         user_services,
     }
 }

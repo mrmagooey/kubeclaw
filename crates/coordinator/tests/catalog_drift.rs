@@ -173,6 +173,7 @@ async fn find_catalog_drift_reports_only_credential_ids_absent_from_the_catalog(
             needs_workspace: false,
             identity_claims: None,
             background: None,
+            scratch_mib: None,
         },
     )
     .await
