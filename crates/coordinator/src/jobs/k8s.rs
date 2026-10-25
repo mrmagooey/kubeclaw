@@ -119,6 +119,89 @@ fn terminated_exit(pod: &k8s_openapi::api::core::v1::Pod) -> Option<(i32, Option
         .map(|t| (t.exit_code, t.reason.clone()))
 }
 
+/// `Some(kubelet message)` when the kubelet evicted the pod (docs/specs/2026-10-25-v2-tool-scratch.md 4.5): `status.phase`
+/// is `Failed` and `status.reason` is `Evicted`. An overrun `emptyDir` `sizeLimit` is reported this way, NOT as an ENOSPC
+/// write error, and the evicted container may still show a clean exit (a tool that traps SIGTERM exits 0), so the exit code
+/// and stdout can never be trusted once this is `Some`.
+pub(crate) fn pod_evicted(pod: &Pod) -> Option<String> {
+    let s = pod.status.as_ref()?;
+    (s.phase.as_deref() == Some("Failed") && s.reason.as_deref() == Some("Evicted"))
+        .then(|| s.message.clone().unwrap_or_default())
+}
+
+/// How long the foreground wait keeps re-reading a pod whose container has terminated but whose phase is not final yet:
+/// the kubelet can write the container's terminated state before the pod's `Evicted` reason.
+const EVICTION_SETTLE: Duration = Duration::from_secs(3);
+/// The exit code reported for an eviction that left no terminated container state (SIGKILL).
+const EVICTED_DEFAULT_EXIT: i32 = 137;
+
+#[derive(Debug, PartialEq)]
+enum PodExit {
+    Exited {
+        exit_code: i32,
+        reason: Option<String>,
+    },
+    Evicted {
+        exit_code: i32,
+        message: String,
+    },
+}
+
+fn pod_phase_is_final(pod: &Pod) -> bool {
+    matches!(
+        pod.status.as_ref().and_then(|s| s.phase.as_deref()),
+        Some("Succeeded") | Some("Failed")
+    )
+}
+
+/// Polls `get` until the tool container has terminated or the pod was evicted. On every read `pod_evicted` is checked BEFORE
+/// `terminated_exit`. When the container has terminated but the phase is not yet `Succeeded`/`Failed`, the pod is re-read
+/// every `interval` for up to `settle`, looking for a late `Evicted`; a pod still not final after that is a normal exit.
+async fn wait_for_pod_exit<F, Fut>(
+    mut get: F,
+    interval: Duration,
+    settle: Duration,
+) -> anyhow::Result<PodExit>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Pod, kube::Error>>,
+{
+    loop {
+        let pod = get().await?;
+        if let Some(message) = pod_evicted(&pod) {
+            let exit_code = terminated_exit(&pod).map_or(EVICTED_DEFAULT_EXIT, |(c, _)| c);
+            return Ok(PodExit::Evicted { exit_code, message });
+        }
+        if let Some((exit_code, reason)) = terminated_exit(&pod) {
+            let deadline = std::time::Instant::now() + settle;
+            let mut last = pod;
+            while !pod_phase_is_final(&last) && std::time::Instant::now() < deadline {
+                sleep(interval).await;
+                last = get().await?;
+                if let Some(message) = pod_evicted(&last) {
+                    return Ok(PodExit::Evicted { exit_code, message });
+                }
+            }
+            return Ok(PodExit::Exited { exit_code, reason });
+        }
+        sleep(interval).await;
+    }
+}
+
+/// A `PodExit` as the `JobResult` the turn loop sees: an eviction is ALWAYS an error (whatever the exit code and stdout), with
+/// the kubelet's message and the stderr tail; an ordinary exit is `interpret_completion` unchanged.
+fn interpret_pod_exit(exit: PodExit, output: &str) -> JobResult {
+    match exit {
+        PodExit::Exited { exit_code, reason } => {
+            interpret_completion(exit_code, reason.as_deref(), output, output)
+        }
+        PodExit::Evicted { exit_code, message } => JobResult::Error {
+            exit_code,
+            stderr_tail: format!("killed: evicted ({message})\n{}", tail(output, 50)),
+        },
+    }
+}
+
 /// Looks up `name` in `status.initContainerStatuses` -- the init
 /// equivalent of `container_statuses[0]` above, but by NAME rather than
 /// position, since a pod may one day carry more than one init
@@ -858,6 +941,11 @@ pub(crate) fn classify_background(job: Option<&K8sJob>, pods: &[Pod]) -> BgObser
         .as_ref()
         .and_then(|s| s.phase.as_deref())
         .unwrap_or("");
+    // An evicted pod is lost whatever its containers say (a scratch overrun can leave a clean exit 0). DeadlineExceeded and
+    // Terminating were decided above and keep precedence.
+    if pod_evicted(pod).is_some() {
+        return BgObservation::PodLost;
+    }
     match main_state(pod) {
         MainState::Terminated { exit_code, reason } => BgObservation::Finished {
             exit_code,
@@ -1418,20 +1506,24 @@ impl K8sJobRunner {
         // Task 1: polling for the main container's exit code is an
         // apiserver `get` call like any other here -- an error fails
         // only this tool call too.
-        let (exit_code, reason) = match self.wait_for_exit_code(&pods, &pod_name).await {
+        let exit = match self.wait_for_exit_code(&pods, &pod_name).await {
             Ok(v) => v,
             Err(e) => return Ok(tool_job_failed(job_name, tool, inv, e)),
         };
+        if let PodExit::Evicted { message, .. } = &exit {
+            tracing::warn!(
+                job = %job_name,
+                tool = %tool.name,
+                turn_id = %inv.turn_id,
+                message = %message,
+                "the tool's pod was evicted by the kubelet (scratch overrun or node pressure)"
+            );
+        }
         // `fetch_output` already swallows its own log-fetch failure into
         // an empty string (never a bare `?`) -- no change needed here;
         // see the report's per-site list for why that's already correct.
         let output = self.fetch_output(&pods, &pod_name).await;
-        Ok(interpret_completion(
-            exit_code,
-            reason.as_deref(),
-            &output,
-            &output,
-        ))
+        Ok(interpret_pod_exit(exit, &output))
     }
 
     /// R-TA4 (fix round 1): pushes this call's attachments into the
@@ -1684,21 +1776,10 @@ impl K8sJobRunner {
             .unwrap_or_default()
     }
 
-    /// Returns the terminated container's exit code and Kubernetes' own
-    /// termination `reason` once it has one -- see `terminated_exit`, which
-    /// this polls against the live pod.
-    async fn wait_for_exit_code(
-        &self,
-        pods: &Api<Pod>,
-        pod_name: &str,
-    ) -> anyhow::Result<(i32, Option<String>)> {
-        loop {
-            let pod = pods.get(pod_name).await?;
-            if let Some(exit) = terminated_exit(&pod) {
-                return Ok(exit);
-            }
-            sleep(POLL_INTERVAL).await;
-        }
+    /// Returns how the tool container's pod ended (`wait_for_pod_exit`): a terminated container with Kubernetes' own
+    /// termination `reason`, or a kubelet eviction.
+    async fn wait_for_exit_code(&self, pods: &Api<Pod>, pod_name: &str) -> anyhow::Result<PodExit> {
+        wait_for_pod_exit(|| pods.get(pod_name), POLL_INTERVAL, EVICTION_SETTLE).await
     }
 }
 
@@ -1950,7 +2031,17 @@ impl JobRunner for K8sJobRunner {
         } else {
             Vec::new()
         };
-        Ok(classify_background(job.as_ref(), &pods))
+        let obs = classify_background(job.as_ref(), &pods);
+        if obs == BgObservation::PodLost {
+            if let Some(message) = pods.first().and_then(pod_evicted) {
+                tracing::warn!(
+                    job = %name,
+                    message = %message,
+                    "the background tool's pod was evicted by the kubelet (scratch overrun or node pressure)"
+                );
+            }
+        }
+        Ok(obs)
     }
 
     async fn collect_background(&self, task: TaskId) -> anyhow::Result<JobResult> {
@@ -3788,6 +3879,198 @@ mod completion_tests {
             }
         );
     }
+
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    const EVICTION_MESSAGE: &str = "Pod ephemeral local storage usage exceeds the total limit of containers 8Mi.";
+
+    /// A pod shaped like the live ones: optional pod-level `reason`/`message`, optional REAL terminated container state.
+    fn pod_with(phase: &str, reason: Option<&str>, message: Option<&str>, terminated: Option<(i32, &str)>) -> Pod {
+        let mut v = serde_json::json!({"metadata": {"name": "p1"}, "status": {"phase": phase}});
+        if let Some(r) = reason {
+            v["status"]["reason"] = serde_json::json!(r);
+        }
+        if let Some(m) = message {
+            v["status"]["message"] = serde_json::json!(m);
+        }
+        if let Some((code, why)) = terminated {
+            v["status"]["containerStatuses"] = serde_json::json!([{
+                "name": "tool", "ready": false, "restartCount": 0, "image": "i", "imageID": "",
+                "state": {"terminated": {"exitCode": code, "reason": why,
+                                          "startedAt": "2026-10-25T00:00:00Z", "finishedAt": "2026-10-25T00:00:01Z"}}
+            }]);
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// Failed+Evicted whose only container state is the SYNTHETIC one (no `startedAt`): the kubelet never ran the container
+    /// to a recorded end.
+    fn evicted_synthetic() -> Pod {
+        let mut v = serde_json::to_value(pod_with("Failed", Some("Evicted"), Some(EVICTION_MESSAGE), None)).unwrap();
+        v["status"]["containerStatuses"] = serde_json::json!([{
+            "name": "tool", "ready": false, "restartCount": 0, "image": "i", "imageID": "",
+            "state": {"terminated": {"exitCode": 137, "reason": "ContainerStatusUnknown"}}
+        }]);
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// A getter that replays `pods` in order and then repeats the last one; counts its calls.
+    fn scripted(pods: Vec<Pod>) -> (impl FnMut() -> std::future::Ready<Result<Pod, kube::Error>>, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let q = Mutex::new(VecDeque::from(pods));
+        let c = calls.clone();
+        (
+            move || {
+                c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut q = q.lock().unwrap();
+                let p = if q.len() > 1 { q.pop_front().unwrap() } else { q.front().unwrap().clone() };
+                std::future::ready(Ok(p))
+            },
+            calls,
+        )
+    }
+
+    const FAST: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn pod_evicted_reads_phase_failed_and_reason_evicted_and_nothing_else() {
+        // Failed + Evicted with a real terminated state.
+        assert_eq!(
+            pod_evicted(&pod_with("Failed", Some("Evicted"), Some(EVICTION_MESSAGE), Some((137, "Error")))),
+            Some(EVICTION_MESSAGE.to_string())
+        );
+        // Failed + Evicted, synthetic container state only.
+        assert_eq!(pod_evicted(&evicted_synthetic()), Some(EVICTION_MESSAGE.to_string()));
+        // No message: the empty string, still evicted.
+        assert_eq!(pod_evicted(&pod_with("Failed", Some("Evicted"), None, None)), Some(String::new()));
+        // Failed for another reason, with and without a terminated state.
+        assert_eq!(pod_evicted(&pod_with("Failed", Some("NodeShutdown"), Some("x"), None)), None);
+        assert_eq!(pod_evicted(&pod_with("Failed", None, None, Some((1, "Error")))), None);
+        // Succeeded, Running (even with a stray reason), Pending.
+        assert_eq!(pod_evicted(&pod_with("Succeeded", None, None, Some((0, "Completed")))), None);
+        assert_eq!(pod_evicted(&pod_with("Running", Some("Evicted"), Some("x"), None)), None);
+        assert_eq!(pod_evicted(&pod_with("Pending", None, None, None)), None);
+        // A pod with no status at all.
+        let bare: Pod = serde_json::from_value(serde_json::json!({"metadata": {"name": "p"}})).unwrap();
+        assert_eq!(pod_evicted(&bare), None);
+    }
+
+    #[tokio::test]
+    async fn wait_for_pod_exit_returns_evicted_when_the_reason_lands_before_the_terminated_state() {
+        // Evicted on the first poll with only the synthetic state (exit 137) -> Evicted, never Exited.
+        let (get, calls) = scripted(vec![evicted_synthetic()]);
+        let got = wait_for_pod_exit(get, FAST, Duration::from_millis(50)).await.unwrap();
+        assert_eq!(got, PodExit::Evicted { exit_code: 137, message: EVICTION_MESSAGE.into() });
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // Evicted with NO container status at all: the exit code defaults to 137.
+        let (get, _) = scripted(vec![pod_with("Failed", Some("Evicted"), Some("m"), None)]);
+        assert_eq!(
+            wait_for_pod_exit(get, FAST, Duration::from_millis(50)).await.unwrap(),
+            PodExit::Evicted { exit_code: 137, message: "m".into() }
+        );
+        // Evicted WITH a real terminated state: eviction is checked BEFORE the terminated state, and keeps its exit code.
+        let (get, _) = scripted(vec![pod_with("Failed", Some("Evicted"), Some("m"), Some((0, "Completed")))]);
+        assert_eq!(
+            wait_for_pod_exit(get, FAST, Duration::from_millis(50)).await.unwrap(),
+            PodExit::Evicted { exit_code: 0, message: "m".into() }
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_pod_exit_catches_an_eviction_that_lands_after_the_terminated_state() {
+        // The kubelet wrote the container's terminated state first (phase still Running), the Evicted reason a poll later.
+        let (get, _) = scripted(vec![
+            pod_with("Running", None, None, Some((0, "Completed"))),
+            pod_with("Running", None, None, Some((0, "Completed"))),
+            pod_with("Failed", Some("Evicted"), Some(EVICTION_MESSAGE), Some((0, "Completed"))),
+        ]);
+        assert_eq!(
+            wait_for_pod_exit(get, FAST, Duration::from_millis(500)).await.unwrap(),
+            PodExit::Evicted { exit_code: 0, message: EVICTION_MESSAGE.into() }
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_pod_exit_returns_a_finished_pod_without_a_second_poll() {
+        // A normal exit (phase already Succeeded / Failed-not-evicted) pays no settle delay.
+        for (phase, code, why) in [("Succeeded", 0, "Completed"), ("Failed", 1, "Error")] {
+            let (get, calls) = scripted(vec![pod_with(phase, None, None, Some((code, why)))]);
+            let got = wait_for_pod_exit(get, Duration::from_secs(60), Duration::from_secs(60)).await.unwrap();
+            assert_eq!(got, PodExit::Exited { exit_code: code, reason: Some(why.into()) }, "{phase}");
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "{phase}: one poll");
+        }
+        // OOMKilled keeps its reason (the existing OOM text depends on it).
+        let (get, _) = scripted(vec![pod_with("Failed", None, None, Some((137, "OOMKilled")))]);
+        assert_eq!(
+            wait_for_pod_exit(get, FAST, FAST).await.unwrap(),
+            PodExit::Exited { exit_code: 137, reason: Some("OOMKilled".into()) }
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_pod_exit_gives_up_after_the_settle_window_on_a_pod_that_stays_running() {
+        // Terminated container, pod kept Running by something else: after the settle window it is a normal exit.
+        let (get, calls) = scripted(vec![pod_with("Running", None, None, Some((0, "Completed")))]);
+        let started = std::time::Instant::now();
+        let got = wait_for_pod_exit(get, FAST, Duration::from_millis(40)).await.unwrap();
+        assert_eq!(got, PodExit::Exited { exit_code: 0, reason: Some("Completed".into()) });
+        assert!(started.elapsed() >= Duration::from_millis(40), "the whole window was used");
+        assert!(started.elapsed() < Duration::from_secs(5), "and it ended");
+        assert!(calls.load(std::sync::atomic::Ordering::SeqCst) > 2, "it re-read the pod during the window");
+    }
+
+    #[tokio::test]
+    async fn wait_for_pod_exit_waits_for_a_terminated_state_and_propagates_a_get_error() {
+        // Not yet terminated -> keeps polling; then terminated and finished.
+        let (get, calls) = scripted(vec![
+            pod_with("Running", None, None, None),
+            pod_with("Running", None, None, None),
+            pod_with("Succeeded", None, None, Some((0, "Completed"))),
+        ]);
+        assert_eq!(
+            wait_for_pod_exit(get, FAST, FAST).await.unwrap(),
+            PodExit::Exited { exit_code: 0, reason: Some("Completed".into()) }
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        // An apiserver error is an Err (the caller maps it to tool_job_failed), never a guessed exit.
+        let err = wait_for_pod_exit(
+            || std::future::ready(Err::<Pod, kube::Error>(kube::Error::LinesCodecMaxLineLengthExceeded)),
+            FAST,
+            FAST,
+        )
+        .await;
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn an_evicted_pod_is_an_error_even_with_exit_zero_and_valid_json_stdout() {
+        // The reference tool traps SIGTERM and exits 0 with valid JSON: the exit code and stdout say success.
+        let out = r#"{"echoed":null,"slept":3}"#;
+        let r = interpret_pod_exit(PodExit::Evicted { exit_code: 0, message: EVICTION_MESSAGE.into() }, out);
+        assert_eq!(
+            r,
+            JobResult::Error {
+                exit_code: 0,
+                stderr_tail: format!("killed: evicted ({EVICTION_MESSAGE})\n{out}"),
+            }
+        );
+        // Positive control: the same exit code and stdout WITHOUT the eviction is a success.
+        let ok = interpret_pod_exit(PodExit::Exited { exit_code: 0, reason: Some("Completed".into()) }, out);
+        assert_eq!(ok, JobResult::Ok(serde_json::json!({"echoed": null, "slept": 3})));
+        // Non-zero exit and the exit code are carried; the tail is the last 50 lines.
+        let many = (0..80).map(|i| format!("line{i}")).collect::<Vec<_>>().join("\n");
+        let r = interpret_pod_exit(PodExit::Evicted { exit_code: 137, message: "m".into() }, &many);
+        let JobResult::Error { exit_code, stderr_tail } = r else { panic!("not an error") };
+        assert_eq!(exit_code, 137);
+        assert!(stderr_tail.starts_with("killed: evicted (m)\n"), "{stderr_tail}");
+        assert!(stderr_tail.contains("line79") && !stderr_tail.contains("line10\n"), "{stderr_tail}");
+        // An ordinary exit still goes through interpret_completion (the OOM text is unchanged).
+        assert_eq!(
+            interpret_pod_exit(PodExit::Exited { exit_code: 137, reason: Some("OOMKilled".into()) }, "x"),
+            interpret_completion(137, Some("OOMKilled"), "x", "x")
+        );
+    }
 }
 
 #[cfg(test)]
@@ -4960,6 +5243,15 @@ mod background_tests {
         }
         serde_json::from_value(v).unwrap()
     }
+    /// A pod carrying the kubelet's eviction verdict at pod level.
+    fn evicted_pod(statuses: Value) -> Pod {
+        let mut v = json!({"metadata": {"name": "p1"}, "status": {"phase": "Failed", "reason": "Evicted",
+            "message": "Pod ephemeral local storage usage exceeds the total limit of containers 8Mi."}});
+        if !statuses.is_null() {
+            v["status"]["containerStatuses"] = statuses;
+        }
+        serde_json::from_value(v).unwrap()
+    }
     fn running() -> Value {
         cs(json!({"running": {"startedAt": "2026-10-07T00:00:00Z"}}))
     }
@@ -5175,6 +5467,55 @@ mod background_tests {
             classify_background(Some(&odd), &[pod("Running", running())]),
             Running { fed: false }
         );
+    }
+
+    #[test]
+    fn classify_background_maps_an_evicted_pod_to_pod_lost_and_deadline_exceeded_still_wins() {
+        use BgObservation::*;
+        let fed = || job(fed_ann(), none(), false);
+        // Evicted with a REAL terminated state (exit 137, started): a lost pod, not a "tool exited 137" result.
+        assert_eq!(
+            classify_background(Some(&fed()), &[evicted_pod(terminated(137, "Error", true))]),
+            PodLost
+        );
+        // Evicted, synthetic state only, and with no container status at all.
+        assert_eq!(
+            classify_background(Some(&fed()), &[evicted_pod(terminated(137, "ContainerStatusUnknown", false))]),
+            PodLost
+        );
+        assert_eq!(classify_background(Some(&fed()), &[evicted_pod(Value::Null)]), PodLost);
+        // Evicted with a clean exit 0 (the tool trapped SIGTERM): still lost.
+        assert_eq!(
+            classify_background(Some(&fed()), &[evicted_pod(terminated(0, "Completed", true))]),
+            PodLost
+        );
+        // Not fed yet: still PodLost (the pod is gone either way; `decide` fails it).
+        assert_eq!(
+            classify_background(Some(&job(Value::Null, none(), false)), &[evicted_pod(Value::Null)]),
+            PodLost
+        );
+        // DeadlineExceeded keeps precedence over the eviction; so does Terminating.
+        assert_eq!(
+            classify_background(
+                Some(&job(fed_ann(), failed("DeadlineExceeded"), false)),
+                &[evicted_pod(terminated(137, "Error", true))]
+            ),
+            DeadlineExceeded
+        );
+        assert_eq!(
+            classify_background(Some(&job(fed_ann(), none(), true)), &[evicted_pod(Value::Null)]),
+            Terminating
+        );
+        // Controls: a Failed pod that is NOT evicted with a real terminated state is still a result,
+        // and a Failed+Evicted reason on a Running phase is not an eviction.
+        assert_eq!(
+            classify_background(Some(&fed()), &[pod("Failed", terminated(137, "OOMKilled", true))]),
+            Finished { exit_code: 137, reason: Some("OOMKilled".into()), fed: true }
+        );
+        let mut running_with_reason = json!({"metadata": {"name": "p1"}, "status": {"phase": "Running", "reason": "Evicted"}});
+        running_with_reason["status"]["containerStatuses"] = running();
+        let running_with_reason: Pod = serde_json::from_value(running_with_reason).unwrap();
+        assert_eq!(classify_background(Some(&fed()), &[running_with_reason]), Running { fed: true });
     }
 
     // ----- log_read_to_result: the 8 MiB boundary, UTF-8 and the 404 / 5xx split -----
