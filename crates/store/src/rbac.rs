@@ -503,6 +503,16 @@ pub fn valid_resource_string(resource: &str) -> bool {
     }
 }
 
+/// N2: the ONE rule for "this raw capability-tool name can carry a per-tool grant": `^[a-z0-9_-]+$`
+/// (docs/specs/2026-10-24-v2-tool-grants-and-task-progress.md G5). Used by the coordinator's
+/// `capability_tool_resource` and by `task::create_task` (`origin_tool`), so the two can never disagree.
+/// A name outside it has no per-tool resource and falls back to `capability:<c>`.
+pub fn safe_tool_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
 /// The only three verbs `role_permission.verb`'s own CHECK constraint
 /// allows (0002_rbac.sql) -- duplicated here as a pure function so the
 /// admin route (Task 13) can reject an unknown verb with a 400 naming it,

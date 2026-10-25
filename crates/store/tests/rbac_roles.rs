@@ -3,8 +3,8 @@
 
 use kubeclaw_store::rbac::{
     delete_role, get_role, is_bind_or_delete_protected_role_name, is_protected_role_name,
-    list_roles, put_role, valid_resource_string, valid_role_name, valid_verb, InvalidPermission,
-    InvalidRoleName, Permission, ProtectedRole, Role, RolePutOutcome,
+    list_roles, put_role, safe_tool_name, valid_resource_string, valid_role_name, valid_verb,
+    InvalidPermission, InvalidRoleName, Permission, ProtectedRole, Role, RolePutOutcome,
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
@@ -587,4 +587,38 @@ async fn delete_role_checks_the_permissions_as_of_the_lock_not_a_stale_read() {
         "delete_role's check closure must see the WIDENED permission set (the one committed \
          under the lock), not a stale pre-widen read: {observed:?}"
     );
+}
+
+#[test]
+fn capability_tool_resources_validate_as_one_slash_and_the_wildcard_form_does_not() {
+    assert!(valid_resource_string("capability:echo/echo"));
+    assert!(valid_resource_string("capability:echo/some-tool"));
+    assert!(
+        !valid_resource_string("capability:echo/*"),
+        "`*` is valid only as the whole name"
+    );
+    assert!(!valid_resource_string("capability:echo/"));
+    assert!(!valid_resource_string("capability:/echo"));
+    // Pinned (G5/G9): the validator admits two slashes, but no authorization ever asks for a two-slash
+    // capability resource, so such a grant can never match anything.
+    assert!(valid_resource_string("capability:echo/a/b"));
+}
+
+#[test]
+fn safe_tool_name_is_the_lowercase_digit_underscore_hyphen_charset() {
+    for ok in ["echo", "slow_task", "some-tool", "t2", "_x", "-x"] {
+        assert!(safe_tool_name(ok), "{ok}");
+    }
+    for bad in [
+        "",
+        "Query",
+        "a.b",
+        "a b",
+        "a/b",
+        "kubeclaw/on_turn_pre",
+        "tool:x",
+        "é",
+    ] {
+        assert!(!safe_tool_name(bad), "{bad:?}");
+    }
 }
