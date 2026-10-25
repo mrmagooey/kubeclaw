@@ -35,6 +35,9 @@ use tokio::time::{sleep, timeout};
 pub(crate) const TIMEOUT_SLACK: Duration = Duration::from_secs(15);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
+/// Env names the scratch volume owns; a catalog entry with either name is dropped from the Job's env.
+const SCRATCH_ENVS: [&str; 2] = ["HOME", "TMPDIR"];
+
 /// The size of a tool Job's `/tmp` when the manifest does not ask (docs/specs/2026-10-25-v2-tool-scratch.md S3).
 pub(crate) const DEFAULT_SCRATCH_MIB: u32 = 256;
 
@@ -716,8 +719,11 @@ pub fn build_job_spec_with(
         "emptyDir": { "sizeLimit": format!("{}Mi", effective_scratch_mib(tool.scratch_mib, scratch_max_mib)) }
     }));
     volume_mounts.push(serde_json::json!({ "name": "scratch", "mountPath": "/tmp" }));
-    env.push(serde_json::json!({ "name": "HOME", "value": "/tmp" }));
-    env.push(serde_json::json!({ "name": "TMPDIR", "value": "/tmp" }));
+    // Drop a same-named catalog entry rather than emit a duplicate name (admission policies may reject duplicates).
+    env.retain(|e| !SCRATCH_ENVS.iter().any(|n| e["name"] == *n));
+    for n in SCRATCH_ENVS {
+        env.push(serde_json::json!({ "name": n, "value": "/tmp" }));
+    }
 
     let mut pod_spec = serde_json::json!({
         "automountServiceAccountToken": false,
@@ -2739,13 +2745,17 @@ mod spec_tests {
         let mut envs = BTreeMap::new();
         envs.insert("HOME".to_string(), "/root".to_string());
         envs.insert("TMPDIR".to_string(), "/var/tmp".to_string());
+        envs.insert("ANTHROPIC_BASE_URL".to_string(), "http://broker/kubeclaw-gateway".to_string());
         let env = spec_json(&tool(), &envs, false, false)["spec"]["template"]["spec"]["containers"][0]["env"]
             .as_array()
             .unwrap()
             .clone();
-        let last = |name: &str| env.iter().rev().find(|e| e["name"] == name).unwrap()["value"].clone();
-        assert_eq!(last("HOME"), "/tmp", "Kubernetes takes the last duplicate: ours is appended last");
-        assert_eq!(last("TMPDIR"), "/tmp");
+        for name in ["HOME", "TMPDIR"] {
+            let all: Vec<_> = env.iter().filter(|e| e["name"] == name).collect();
+            assert_eq!(all.len(), 1, "{name} appears exactly once (no duplicate for admission policies)");
+            assert_eq!(all[0]["value"], "/tmp");
+        }
+        assert!(env.iter().any(|e| e["name"] == "ANTHROPIC_BASE_URL"), "other catalog envs are kept");
         assert_eq!(env.last().unwrap()["name"], "TMPDIR");
     }
 
