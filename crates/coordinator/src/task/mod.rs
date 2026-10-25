@@ -89,9 +89,16 @@ pub fn task_header(id: &str, source: &str, name: &str, status: &str) -> String {
     format!("[background task {id} from {kind} {name} finished: {status}{TASK_HEADER_TAIL}")
 }
 
-/// What delivery authorizes under the channel ceiling: the TOOL for a job row, the CAPABILITY otherwise.
+/// What delivery authorizes under the channel ceiling: the TOOL for a job row; for a capability row the per-tool resource
+/// `capability:<c>/<origin_tool>` when the row recorded a (safe) originating tool, else `capability:<c>` (rows from before
+/// migration 0053, and tools with no safe name). `via_label` is untouched: it stays the audit `via` of every task row.
 pub fn delivery_resource(row: &kubeclaw_store::task::TaskRow) -> String {
-    kubeclaw_store::task::via_label(&row.source, &row.capability)
+    match (row.source.as_str(), row.origin_tool.as_deref()) {
+        ("capability", Some(tool)) => {
+            crate::turn::tools::capability_tool_resource(&row.capability, tool)
+        }
+        _ => kubeclaw_store::task::via_label(&row.source, &row.capability),
+    }
 }
 
 /// One task tick: the sweeper, delivery of the results that are due, then the bounded background-Job reconcile and reap

@@ -43,6 +43,7 @@ pub async fn attach_task(
     capability: &CapabilityRow,
     result: &mut Value,
     meta: Option<&Value>,
+    origin_tool: &str,
 ) {
     let Some(meta) = meta else { return };
     // Only a SUCCESSFUL result may start a task. `isError` is a bool the caller built itself.
@@ -77,7 +78,7 @@ pub async fn attach_task(
         );
         return;
     }
-    match run(deps, ctx, capability, parsed).await {
+    match run(deps, ctx, capability, parsed, origin_tool).await {
         Ok(Attach::Started(row)) => append_text(
             result,
             format!("task {} started: {}", row.id.0, row.description),
@@ -105,6 +106,7 @@ async fn run(
     ctx: &TurnContext,
     capability: &CapabilityRow,
     m: TaskMeta,
+    origin_tool: &str,
 ) -> anyhow::Result<Attach> {
     // (1) The capability must be able to complete the task: an ACTIVE service principal.
     match kubeclaw_store::identity::service_principal_status(&deps.pool, &capability.name).await? {
@@ -164,7 +166,7 @@ async fn run(
             description: &m.description,
             deadline_seconds: m.deadline_seconds,
             refuse,
-            origin_tool: None,
+            origin_tool: Some(origin_tool),
         },
     )
     .await?;

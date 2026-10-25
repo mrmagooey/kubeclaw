@@ -1581,3 +1581,82 @@ async fn a_closed_turn_pre_failure_on_a_task_turn_leaves_the_guarded_pair_persis
         "{g:?}"
     );
 }
+
+// ---- per-tool delivery (docs/specs/2026-10-24-v2-tool-grants-and-task-progress.md G17, 4.6a) ----
+
+/// alice holds ONLY `capability:echo/slow_task` (both user and channel ceiling), not `capability:echo`.
+async fn per_tool_only(d: &D, tool: &str) {
+    sqlx::query("DELETE FROM role_binding WHERE subject_kind IN ('user', 'channel_instance')")
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    grant_both(
+        &d.pool,
+        &d.principal,
+        "chan-1",
+        &format!("capability:echo/{tool}"),
+    )
+    .await;
+}
+
+async fn set_origin(d: &D, id: task::TaskId, tool: Option<&str>) {
+    sqlx::query("UPDATE task SET origin_tool = $2 WHERE id = $1")
+        .bind(id.0)
+        .bind(tool)
+        .execute(&d.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn per_tool_principal_task_result_is_delivered() {
+    let d = world(1).await;
+    per_tool_only(&d, "slow_task").await;
+    let row = completed(&d, "scan-1", text("done"), false).await;
+    set_origin(&d, row.id, Some("slow_task")).await;
+    assert_eq!(tick(&d).await, vec![(row.id, DeliveryOutcome::Started)]);
+    // The audit row is the per-tool resource.
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM authz_audit WHERE principal = $1 AND resource = 'capability:echo/slow_task' AND verdict = 'allow'",
+    )
+    .bind(d.principal.0)
+    .fetch_one(&d.pool)
+    .await
+    .unwrap();
+    assert_eq!(n, 1);
+}
+
+#[tokio::test]
+async fn a_revoked_per_tool_grant_refuses_delivery_with_authorization() {
+    let d = world(2).await;
+    per_tool_only(&d, "slow_task").await;
+    // Positive control: the same shape of row delivers while the grant stands.
+    let ok = completed(&d, "ok", text("r"), false).await;
+    set_origin(&d, ok.id, Some("slow_task")).await;
+    assert_eq!(tick(&d).await, vec![(ok.id, DeliveryOutcome::Started)]);
+    // Revoke between start and delivery: the principal now holds a DIFFERENT tool only.
+    per_tool_only(&d, "other_tool").await;
+    let revoked = completed(&d, "revoked", text("r"), false).await;
+    set_origin(&d, revoked.id, Some("slow_task")).await;
+    assert_eq!(
+        tick(&d).await,
+        vec![(revoked.id, DeliveryOutcome::Refused("authorization"))]
+    );
+}
+
+#[tokio::test]
+async fn a_row_with_null_origin_tool_falls_back_to_the_capability_resource() {
+    // Pre-migration row (NULL origin_tool): a capability-level holder is delivered ...
+    let d = world(1).await;
+    let legacy = completed(&d, "legacy", text("r"), false).await;
+    assert!(legacy.origin_tool.is_none());
+    assert_eq!(tick(&d).await, vec![(legacy.id, DeliveryOutcome::Started)]);
+    // ... and a per-tool-only holder is refused (fail closed: the tool is unknown).
+    let d = world(1).await;
+    per_tool_only(&d, "slow_task").await;
+    let legacy = completed(&d, "legacy", text("r"), false).await;
+    assert_eq!(
+        tick(&d).await,
+        vec![(legacy.id, DeliveryOutcome::Refused("authorization"))]
+    );
+}

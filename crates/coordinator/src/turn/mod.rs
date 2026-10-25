@@ -1111,6 +1111,7 @@ async fn dispatch_tool_call(
                         capability,
                         &mut value,
                         outcome.meta.as_ref(),
+                        raw_tool_name,
                     )
                     .await;
                     apply_truncation_marker(&mut value, outcome.meta.as_ref());

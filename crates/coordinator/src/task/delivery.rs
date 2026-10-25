@@ -791,4 +791,26 @@ mod tests {
         assert!(build_injection(row(TaskStatus::Completed, None, Some(false))).is_err());
         assert!(build_injection(row(TaskStatus::Completed, Some(json!([])), None)).is_err());
     }
+
+    #[test]
+    fn delivery_resource_table() {
+        // Job rows keep `tool:<name>`; a capability row without `origin_tool` (pre-migration, unsafe name) keeps
+        // `capability:<c>`; with a safe one it is the per-tool resource.
+        let mut j = row(TaskStatus::Completed, None, None);
+        j.source = "job".into();
+        j.capability = "scan_site".into();
+        assert_eq!(delivery_resource(&j), "tool:scan_site");
+        j.origin_tool = Some("slow_task".into()); // never set for jobs; even if it were, jobs ignore it
+        assert_eq!(delivery_resource(&j), "tool:scan_site");
+        let mut cap = row(TaskStatus::Completed, None, None);
+        assert_eq!(delivery_resource(&cap), "capability:echo");
+        cap.origin_tool = Some("slow_task".into());
+        assert_eq!(delivery_resource(&cap), "capability:echo/slow_task");
+        cap.origin_tool = Some("Query".into());
+        assert_eq!(
+            delivery_resource(&cap),
+            "capability:echo",
+            "an unsafe name falls back to the capability"
+        );
+    }
 }
