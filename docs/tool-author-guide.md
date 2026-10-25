@@ -376,3 +376,18 @@ deny-list, or a name that resolves only to one).
 
 The user, not the model, enters the key: the tool never asks for it and must never ask the model for it. A `/secret` message does
 not reach the model at all.
+
+## 10. Fetching a public https URL (`public` entries)
+
+A tool that must fetch an https URL on a host the model chooses names a `public` catalog entry in `credentials`. The entry is operator-authored (INSTALL.md, section 8, "A `public` entry"), holds no secret, and bounds the hosts and ports; the user's grant `credential:<id>` still decides whether the tool is visible. The Job learns its broker base URL from the entry's `base_url_envs` (when the operator set one) and reads the broker token from the file in section 1's table. If the entry sets no `base_url_envs` the Job gets no base URL variable (the coordinator injects only the variables the entry names), so treat a missing one as an operator configuration error.
+
+**Addressing.** Send the request to `<base>/<dns-name>[:port]/<path>`, which is the form `/<id>/<dns-name>[:port]/<rest>` at the broker, with the header `x-kubeclaw-token`. The name is a lower-case DNS name with at least two labels and no trailing dot; an IP literal, an upper-case name or a backslash is refused. A missing `:port` means 443, which must be in the entry's port list. The query string is passed through.
+
+**What the broker does.** It uses https only, validating the certificate against the name. It reaches IPv4 addresses only, checks the address against the cluster, loopback, link-local, API-server and private-space deny-list, and pins the connection to the address it validated. It never follows a redirect: a 3xx comes back to you with its `Location`, and following it is a new request through the broker. It accepts a request body of up to 8 MiB. It forwards every request header you set except `Host`, `x-kubeclaw-token`, `Authorization`, `Proxy-Authorization`, hop-by-hop and `Sec-WebSocket-*` headers, so a `Cookie`, `X-Forwarded-*` or `Referer` header you set reaches the third party unchanged. It stamps no credential: you cannot send your own bearer to a public host through this entry.
+
+| Status | Body | Meaning |
+|---|---|---|
+| 401 | `missing capability token` / `invalid token` | no token, or one that does not verify |
+| 403 | `credential not authorized` | the token does not name this entry |
+| 403 | `destination not allowed` | malformed name, IP literal, host or port outside the entry's list, or every resolved address denied |
+| 502 | `upstream request failed` | NXDOMAIN, connection refused, TLS failure (including a certificate for another name), a plaintext server, a timeout (60 s with no bytes read), or an upstream 101 |

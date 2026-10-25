@@ -1466,6 +1466,60 @@ mod tests {
     }
 
     /// Same catalog shape as `catalog_with_a_tunnel_and_a_host_entry`, plus
+    /// one `Destination::Public` entry.
+    fn catalog_with_a_public_entry() -> Catalog {
+        use kubeclaw_broker::{CatalogEntry, CredentialPosition};
+
+        let mut catalog = catalog_with_a_tunnel_and_a_host_entry();
+        catalog.entries.push(CatalogEntry {
+            websocket: false,
+            id: "web-public".to_string(),
+            destination: Destination::Public {
+                public: kubeclaw_broker::PublicPolicy {
+                    hosts: vec!["example.org".into()],
+                    any_public: false,
+                    ports: vec![443],
+                    allow_private_cidrs: vec![],
+                },
+            },
+            scheme: Default::default(),
+            position: CredentialPosition::Header,
+            base_url_envs: Default::default(),
+            credential_ref: None,
+        });
+        catalog
+    }
+
+    #[test]
+    fn tunnel_or_verify_credential_ids_does_not_list_a_public_id() {
+        let catalog = catalog_with_a_public_entry();
+        assert!(tunnel_or_verify_credential_ids(&["web-public".to_string()], &catalog).is_empty());
+        // Control: the tunnel in the same catalog is still reported.
+        assert_eq!(
+            tunnel_or_verify_credential_ids(
+                &["web-public".to_string(), "tunnel-echo".to_string()],
+                &catalog
+            ),
+            vec!["tunnel-echo".to_string()]
+        );
+    }
+
+    #[test]
+    fn mode_mismatched_allowed_entries_treats_a_public_entry_as_a_non_tunnel_entry() {
+        let catalog = catalog_with_a_public_entry();
+        let ids = vec!["web-public".to_string()];
+        assert!(
+            mode_mismatched_allowed_entries(&ids, "brokered", &catalog).is_empty(),
+            "a brokered channel may name it"
+        );
+        assert_eq!(
+            mode_mismatched_allowed_entries(&ids, "local", &catalog),
+            ids,
+            "a local channel may only name tunnels"
+        );
+    }
+
+    /// Same catalog shape as `catalog_with_a_tunnel_and_a_host_entry`, plus
     /// one `Destination::Verify` entry -- for the generalised
     /// `tunnel_or_verify_credential_ids`'s own tests below.
     fn catalog_with_a_tunnel_a_verify_and_a_host_entry() -> Catalog {

@@ -2462,6 +2462,22 @@ mod spec_tests {
     }
 
     #[test]
+    fn a_public_entrys_base_url_envs_are_injected_for_a_tool_naming_it() {
+        let catalog: Catalog = serde_json::from_value(serde_json::json!({ "entries": [
+            {"id": "web", "public": {"hosts": ["*.example.org"], "ports": [443]},
+             "base_url_envs": {"WEB_PUBLIC_BASE_URL": "http://broker/web"}},
+            {"id": "other", "public": {"any_public": true},
+             "base_url_envs": {"OTHER_BASE_URL": "http://broker/other"}}
+        ]}))
+        .expect("catalog parses");
+        let envs = resolve_base_url_envs_skipping(&catalog, &tool(), &[]).expect("resolves");
+        let mut want = BTreeMap::new();
+        want.insert("WEB_PUBLIC_BASE_URL".to_string(), "http://broker/web".to_string());
+        // Only the entry the manifest names: `other` is in the catalog but not in `tool().credentials`.
+        assert_eq!(envs, want);
+    }
+
+    #[test]
     fn base_url_envs_from_the_catalog_are_set_and_nothing_else_is_forwarded() {
         let mut envs = BTreeMap::new();
         envs.insert(

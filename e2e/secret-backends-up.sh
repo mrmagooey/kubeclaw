@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # e2e/secret-backends-up.sh pre|post
 #
-#   pre   (before `kubectl apply -k e2e/manifests`): throwaway CA + server cert for api.acme.test, the host-side HTTPS fixture
+#   pre   (before `kubectl apply -k e2e/manifests`): throwaway CA + server cert for the acme.test fixture names, the host-side HTTPS fixture
 #         `acme-https-ext` at 192.168.58.13:8443 on the profile's docker bridge, the `dynamic-ca` Secret, the Vault image in
 #         minikube's docker daemon, and tool-http-request pushed to the registry addon (the e2e registers the tool by digest).
 #   post  (after the apply): waits for the dev Vault, configures Kubernetes auth + the broker policy/role, seeds one external value.
@@ -27,27 +27,58 @@ minikube_docker() {
   ( eval "${env_out}"; [ -n "${DOCKER_HOST:-}" ] || { echo "docker-env did not set DOCKER_HOST" >&2; exit 1; }; docker "$@" )
 }
 
+# The fixture leaf covers every name the e2e tests dial: api/other (dynamic services), pub/x.pub (public egress).
+# bad.pub.acme.test is deliberately NOT here: it resolves to the fixture but must fail certificate validation.
+LEAF_SANS="DNS:api.acme.test,DNS:other.acme.test,DNS:pub.acme.test,DNS:x.pub.acme.test"
+
+# Issues the fixture leaf (new key) from the EXISTING CA in ${TLS_DIR}. ca.pem is untouched, so the dynamic-ca Secret and the
+# broker's KUBECLAW_DYNAMIC_CA_BUNDLE stay valid and no broker restart is needed.
+issue_leaf() {
+  # openssl's stderr is left visible on purpose: a failure here must say why.
+  openssl genrsa -out "${TLS_DIR}/server-key.pem" 2048 >/dev/null
+  openssl req -new -key "${TLS_DIR}/server-key.pem" -subj "/CN=api.acme.test" -out "${TLS_DIR}/server.csr"
+  openssl x509 -req -in "${TLS_DIR}/server.csr" -CA "${TLS_DIR}/ca.pem" -CAkey "${TLS_DIR}/ca-key.pem" -CAcreateserial \
+    -out "${TLS_DIR}/server.pem" -days 3650 -sha256 \
+    -extfile <(printf "subjectAltName=%s" "${LEAF_SANS}") >/dev/null
+  rm -f "${TLS_DIR}/server.csr"
+  # Throwaway fixture key, read by the (non-root) httpbin process through a read-only bind mount.
+  chmod 644 "${TLS_DIR}/server.pem" "${TLS_DIR}/server-key.pem"
+}
+
+# True when the existing leaf already names the public-egress fixture hosts.
+leaf_covers_public_names() {
+  local sans san
+  sans="$(openssl x509 -in "${TLS_DIR}/server.pem" -noout -ext subjectAltName 2>/dev/null)" || return 1
+  sans=",$(printf '%s\n' "${sans}" | tail -n +2 | tr -d ' \n'),"  # drop the header line: ",DNS:a,DNS:b,"
+  # Every name in LEAF_SANS (api, other, pub, x.pub), each as an exact "DNS:<name>" entry.
+  for san in ${LEAF_SANS//,/ }; do
+    [[ "${sans}" == *",${san},"* ]] || return 1
+  done
+}
+
 gen_certs() {
   rm -rf "${TLS_DIR}"
   mkdir -p "${TLS_DIR}"
   openssl genrsa -out "${TLS_DIR}/ca-key.pem" 2048 >/dev/null 2>&1
   openssl req -x509 -new -nodes -key "${TLS_DIR}/ca-key.pem" -sha256 -days 3650 \
     -subj "/CN=KubeClaw E2E acme.test CA" -out "${TLS_DIR}/ca.pem" >/dev/null 2>&1
-  openssl genrsa -out "${TLS_DIR}/server-key.pem" 2048 >/dev/null 2>&1
-  openssl req -new -key "${TLS_DIR}/server-key.pem" -subj "/CN=api.acme.test" -out "${TLS_DIR}/server.csr" >/dev/null 2>&1
-  openssl x509 -req -in "${TLS_DIR}/server.csr" -CA "${TLS_DIR}/ca.pem" -CAkey "${TLS_DIR}/ca-key.pem" -CAcreateserial \
-    -out "${TLS_DIR}/server.pem" -days 3650 -sha256 \
-    -extfile <(printf "subjectAltName=DNS:api.acme.test,DNS:other.acme.test") >/dev/null 2>&1
-  rm -f "${TLS_DIR}/server.csr"
-  # Throwaway fixture key, read by the (non-root) httpbin process through a read-only bind mount.
-  chmod 644 "${TLS_DIR}/ca.pem" "${TLS_DIR}/server.pem" "${TLS_DIR}/server-key.pem"
+  issue_leaf
+  chmod 644 "${TLS_DIR}/ca.pem"
   chmod 600 "${TLS_DIR}/ca-key.pem"
 }
 
 pre() {
   if [ ! -s "${TLS_DIR}/ca.pem" ] || [ ! -s "${TLS_DIR}/server.pem" ] || [ ! -s "${TLS_DIR}/server-key.pem" ]; then
-    echo "== generating the acme.test throwaway CA + server cert (SAN api.acme.test, other.acme.test) =="
+    echo "== generating the acme.test throwaway CA + server cert (SANs: ${LEAF_SANS}) =="
     gen_certs
+  fi
+  if ! leaf_covers_public_names; then
+    [ -s "${TLS_DIR}/ca-key.pem" ] || {
+      echo "FATAL: ${TLS_DIR}/ca-key.pem is missing, so the server leaf cannot be reissued; delete ${TLS_DIR} to regenerate the whole fixture CA (then re-apply dynamic-ca and restart the broker)" >&2
+      exit 1
+    }
+    echo "== reissuing ONLY the server leaf (new SANs, existing CA kept: dynamic-ca and the broker stay valid) =="
+    issue_leaf
   fi
 
   echo "== starting the acme.test HTTPS fixture at ${ACME_IP}:8443 =="
@@ -124,8 +155,10 @@ HCL
   echo "== vault: kubernetes auth, policy kubeclaw-broker, role kubeclaw-broker, external seed secret/ext/acme-shared =="
 }
 
-case "${1:-}" in
-  pre) pre ;;
-  post) post ;;
-  *) echo "usage: $0 pre|post" >&2; exit 2 ;;
-esac
+if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
+  case "${1:-}" in
+    pre) pre ;;
+    post) post ;;
+    *) echo "usage: $0 pre|post" >&2; exit 2 ;;
+  esac
+fi

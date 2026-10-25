@@ -59,7 +59,7 @@ pub fn is_dns_name(s: &str) -> bool {
     labels >= 2 && last[0].is_ascii_lowercase()
 }
 
-fn validate_pattern(p: &str) -> Result<(), String> {
+pub(crate) fn validate_pattern(p: &str) -> Result<(), String> {
     if p == "*" {
         return Ok(());
     }
@@ -83,6 +83,26 @@ fn matches_wildcard(host: &str, suffix: &str) -> bool {
         Some(head) => head.len() > 1 && head.ends_with('.'),
         None => false,
     }
+}
+
+/// True for a plain lower-case DNS name that any of `patterns` admits (`*`, `*.suffix` on a label boundary, or an exact
+/// name). The one glob implementation shared by the dynamic boundary policy and the catalog `public` arm; `host` is
+/// compared case-insensitively and anything that is not a DNS name (IP literal, trailing dot, userinfo, port, path) is
+/// refused even under `*`.
+pub(crate) fn host_matches_patterns(patterns: &[String], host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    if !is_dns_name(&host) {
+        return false;
+    }
+    patterns.iter().any(|p| {
+        if p == "*" {
+            true
+        } else if let Some(suffix) = p.strip_prefix("*.") {
+            matches_wildcard(&host, suffix)
+        } else {
+            host == *p
+        }
+    })
 }
 
 impl ServicePolicy {
@@ -115,19 +135,7 @@ impl ServicePolicy {
     /// Whether `host` (case-insensitive) is admitted. Anything that is not a plain DNS name (empty, IP literal,
     /// trailing dot, userinfo, port, path) is refused even under the pattern `*`.
     pub fn admits_host(&self, host: &str) -> bool {
-        let host = host.to_ascii_lowercase();
-        if !is_dns_name(&host) {
-            return false;
-        }
-        self.host_patterns.iter().any(|p| {
-            if p == "*" {
-                true
-            } else if let Some(suffix) = p.strip_prefix("*.") {
-                matches_wildcard(&host, suffix)
-            } else {
-                host == *p
-            }
-        })
+        host_matches_patterns(&self.host_patterns, host)
     }
 
     pub fn admits_port(&self, port: u16) -> bool {
@@ -235,5 +243,54 @@ mod tests {
             let json = serde_json::json!({ "host_patterns": [bad] }).to_string();
             assert!(ServicePolicy::from_json(&json).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn host_matches_patterns_table() {
+        let pats = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let glob = pats(&["*.example.org"]);
+        assert!(host_matches_patterns(&glob, "a.example.org"));
+        assert!(host_matches_patterns(&glob, "a.b.example.org"));
+        assert!(
+            !host_matches_patterns(&glob, "example.org"),
+            "the bare suffix is not under its own glob"
+        );
+        assert!(
+            !host_matches_patterns(&glob, "badexample.org"),
+            "the suffix must sit on a label boundary"
+        );
+        assert!(
+            host_matches_patterns(&pats(&["exact.name"]), "EXACT.name"),
+            "case-insensitive"
+        );
+        assert!(!host_matches_patterns(&pats(&["exact.name"]), "other.name"));
+        assert!(host_matches_patterns(&pats(&["*"]), "anything.example.net"));
+        assert!(
+            !host_matches_patterns(&pats(&["*"]), "127.0.0.1"),
+            "an IP literal is never a name, even under *"
+        );
+        assert!(
+            !host_matches_patterns(&pats(&["*"]), "localhost"),
+            "single-label names are refused by design"
+        );
+        assert!(
+            !host_matches_patterns(&[], "a.example.org"),
+            "no pattern admits nothing"
+        );
+    }
+
+    #[test]
+    fn validate_pattern_is_reachable_crate_wide_and_keeps_its_texts() {
+        assert!(
+            validate_pattern("*").is_ok(),
+            "a bare * is valid HERE; catalog entries refuse it before calling this"
+        );
+        assert!(validate_pattern("*.example.org").is_ok());
+        assert!(validate_pattern("Example.org")
+            .unwrap_err()
+            .contains("lower-case DNS name"));
+        assert!(validate_pattern("a.*.org")
+            .unwrap_err()
+            .contains("whole leftmost label"));
     }
 }

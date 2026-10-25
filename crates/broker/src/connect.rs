@@ -738,6 +738,7 @@ pub async fn spawn_test_broker_with(
         ws_concurrency: Arc::new(TunnelConcurrency::default()),
         ws_tls_config: crate::websocket::production_client_config(),
         dynamic: None,
+        public: None,
     });
     let router = crate::proxy::build_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

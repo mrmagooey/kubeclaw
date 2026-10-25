@@ -317,6 +317,81 @@ pub enum Destination {
     Verify {
         algorithm: String,
     },
+    /// Public egress (docs/specs/2026-10-24-v2-public-egress.md): an operator-bounded set of public https hosts the
+    /// caller names in the request path. Appended LAST; the schema (which runs first) guarantees an entry matches exactly
+    /// one arm, so the order is not load-bearing for correctness.
+    Public {
+        public: PublicPolicy,
+    },
+}
+
+fn default_public_ports() -> Vec<u16> {
+    vec![443]
+}
+
+/// The `public` arm's policy. Exactly one of a non-empty `hosts` or `any_public: true` (enforced by
+/// `Catalog::validate_public_entries`, not the schema, so the message is legible). `ports` defaults to `[443]`.
+/// `allow_private_cidrs` has the semantics of the dynamic boundary policy's list but is this entry's own: it can only open
+/// private/shared space, never the non-overridable ranges (validated by `validate_ranges`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicPolicy {
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub any_public: bool,
+    #[serde(default = "default_public_ports")]
+    pub ports: Vec<u16>,
+    #[serde(default)]
+    pub allow_private_cidrs: Vec<ipnet::Ipv4Net>,
+}
+
+/// Why `CatalogEntry::resolve_public_destination` refused a request's `<dns-name>[:port]` path segment. Never surfaced to
+/// the client (proxy.rs maps every variant to the same `403 destination not allowed`, logging this detail server-side).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicError {
+    /// Not a well-formed `<dns-name>[:port]` segment: IP literal, uppercase, trailing dot, userinfo, `%`, a bad or zero
+    /// port, a backslash, an empty segment.
+    Malformed,
+    /// A valid name the entry's `hosts` do not admit.
+    HostNotAllowed,
+    /// A valid, admitted name on a port outside the entry's `ports` (an absent `:port` means 443).
+    PortNotAllowed,
+}
+
+/// The shape-only half of the public path grammar (4.2 steps 1-4): `rest` is `/<dns-name>[:port][/<more>]`, still
+/// `/`-prefixed. Returns `(host, port, upstream_path)` with `upstream_path` always `/`-prefixed. No host or port POLICY is
+/// applied; `proxy.rs` calls this again after a policy refusal to put the validated name in the audit line.
+pub(crate) fn parse_public_target(rest: &str) -> Result<(String, u16, String), PublicError> {
+    // `\` is refused here (dynamic::handle does the same; proxy_handler does not): the `url` crate reads it as `/`.
+    let Some(trimmed) = rest.strip_prefix('/') else {
+        return Err(PublicError::Malformed);
+    };
+    if rest.contains('\\') {
+        return Err(PublicError::Malformed);
+    }
+    let (dest, path) = match trimmed.split_once('/') {
+        Some((dest, more)) => (dest, format!("/{more}")),
+        None => (trimmed, "/".to_string()),
+    };
+    let (host, port) = match dest.split_once(':') {
+        None => (dest, 443u16),
+        Some((host, port_text)) => {
+            // 1-5 ASCII digits only (no `+`); any extra colon (`[::1]:443`) leaves a non-digit port text.
+            if port_text.is_empty()
+                || port_text.len() > 5
+                || !port_text.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(PublicError::Malformed);
+            }
+            match port_text.parse::<u32>() {
+                Ok(n) if (1..=65535).contains(&n) => (host, n as u16),
+                _ => return Err(PublicError::Malformed),
+            }
+        }
+    };
+    crate::dynamic::validate_host(host).map_err(|_| PublicError::Malformed)?;
+    Ok((host.to_string(), port, path))
 }
 
 /// Why `CatalogEntry::resolve_range_destination` refused a request's
@@ -386,9 +461,41 @@ impl CatalogEntry {
     /// `credential_ref` is always `Some` per schema (`required:
     /// ["credential_ref"]` on its `oneOf` arm), so this is already `true`
     /// for it with zero code change here -- `/verify/{entry_id}`
-    /// (proxy.rs) is the handler that actually enforces it.
+    /// (proxy.rs) is the handler that actually enforces it. A `Public` entry always requires one too -- without it a
+    /// credential-less public entry would be an unauthenticated open egress (F6).
     pub fn auth_required(&self) -> bool {
-        self.credential_ref.is_some() || matches!(self.destination, Destination::Range { .. })
+        self.credential_ref.is_some()
+            || matches!(
+                self.destination,
+                Destination::Range { .. } | Destination::Public { .. }
+            )
+    }
+
+    /// For a `Public` entry, parses `rest` (the path `Catalog::route` split off after the entry id, `/`-prefixed) as
+    /// `/<dns-name>[:port][/<more>]` and applies the entry's host and port policy, in that order (shape, host, port) so a
+    /// wrong host never leaks whether the port was fine. Returns `(host, port, upstream_path)`.
+    ///
+    /// Panics on a non-Public entry: the production call path branches on `self.destination` first, as for Range.
+    pub fn resolve_public_destination(
+        &self,
+        rest: &str,
+    ) -> Result<(String, u16, String), PublicError> {
+        let Destination::Public { public } = &self.destination else {
+            panic!(
+                "resolve_public_destination called on non-Public entry '{}'",
+                self.id
+            );
+        };
+        let (host, port, path) = parse_public_target(rest)?;
+        if !(public.any_public
+            || crate::service_policy::host_matches_patterns(&public.hosts, &host))
+        {
+            return Err(PublicError::HostNotAllowed);
+        }
+        if !public.ports.contains(&port) {
+            return Err(PublicError::PortNotAllowed);
+        }
+        Ok((host, port, path))
     }
 
     /// For a `Range` entry, parses and validates the leading `<IPv4>:<port>`
@@ -463,14 +570,8 @@ pub struct Catalog {
 /// the schema already caught.
 const HOST_ONLY_KEYS: &[&str] = &["host", "port"];
 const RANGE_ONLY_KEYS: &[&str] = &["cidr", "ports"];
-// ponytail: legible_catalog_entry_error's mixed-shape check below only
-// special-cases Host+Range (a Tunnel-mixed entry still gets a legible
-// message once it has a host or cidr field, and always fails at the schema
-// gate either way -- see the module doc). So today this is read only by the
-// drift-guard test; #[allow(dead_code)] avoids a warning on the production
-// build rather than papering over the constant list itself.
-#[allow(dead_code)]
 const TUNNEL_ONLY_KEYS: &[&str] = &["tunnel_host", "tunnel_port"];
+const PUBLIC_ONLY_KEYS: &[&str] = &["public"];
 const CATALOG_ENTRY_ALLOWED_KEYS: &[&str] = &[
     "id",
     "host",
@@ -485,6 +586,7 @@ const CATALOG_ENTRY_ALLOWED_KEYS: &[&str] = &[
     "base_url_envs",
     "credential_ref",
     "websocket",
+    "public",
 ];
 
 /// Builds a precise, operator-facing message for the two catalog schema
@@ -497,6 +599,28 @@ const CATALOG_ENTRY_ALLOWED_KEYS: &[&str] = &[
 fn legible_catalog_entry_error(v: &serde_json::Value, pointer: &str) -> Option<String> {
     let entry = v.pointer(pointer)?.as_object()?;
     let id = entry.get("id")?.as_str()?;
+
+    if PUBLIC_ONLY_KEYS.iter().any(|k| entry.contains_key(*k)) {
+        if entry.contains_key("credential_ref") {
+            return Some(format!(
+                "entry '{id}': a public entry carries no credential_ref (nothing is stamped toward a public host)"
+            ));
+        }
+        let other_fields: Vec<&str> = HOST_ONLY_KEYS
+            .iter()
+            .chain(RANGE_ONLY_KEYS)
+            .chain(TUNNEL_ONLY_KEYS)
+            .chain(["algorithm"].iter())
+            .filter(|k| entry.contains_key(**k))
+            .copied()
+            .collect();
+        if !other_fields.is_empty() {
+            return Some(format!(
+                "catalog entry {id:?} mixes the public field with other destination fields ({}); a public entry carries only id, public and base_url_envs",
+                other_fields.join(", ")
+            ));
+        }
+    }
 
     let has_host_field = HOST_ONLY_KEYS.iter().any(|k| entry.contains_key(*k));
     let has_range_field = RANGE_ONLY_KEYS.iter().any(|k| entry.contains_key(*k));
@@ -640,6 +764,7 @@ impl Catalog {
         }
         let catalog: Catalog = serde_json::from_value(v.clone())?;
         validate_websocket_position(&catalog)?;
+        catalog.validate_public_entries()?;
         Ok(catalog)
     }
 
@@ -702,6 +827,57 @@ impl Catalog {
         !self.range_entries().is_empty()
     }
 
+    /// Whether this catalog has at least one `Public` entry. Beside `has_range_entries`; the binary and `validate_ranges`
+    /// both go through `needs_internal_ranges` so the two cannot drift.
+    pub fn has_public_entries(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|e| matches!(e.destination, Destination::Public { .. }))
+    }
+
+    /// The single predicate for "this catalog needs `KUBECLAW_INTERNAL_RANGES` (and a resolvable API server address)":
+    /// a Range entry or a public entry.
+    pub fn needs_internal_ranges(&self) -> bool {
+        self.has_range_entries() || self.has_public_entries()
+    }
+
+    /// Rust-side validation of every `public` entry (4.1): exactly one of non-empty `hosts` / `any_public`, no bare `*` in
+    /// `hosts` (checked BEFORE `validate_pattern`, which accepts `*`), every pattern valid, ports in 1..=65535. Every error
+    /// is prefixed `entry '<id>': `. `allow_private_cidrs` needs the internal ranges and is checked in `validate_ranges`.
+    fn validate_public_entries(&self) -> anyhow::Result<()> {
+        for entry in &self.entries {
+            let Destination::Public { public } = &entry.destination else {
+                continue;
+            };
+            let id = &entry.id;
+            match (public.hosts.is_empty(), public.any_public) {
+                (true, false) => anyhow::bail!(
+                    "entry '{id}': public entry must set a non-empty hosts or any_public: true"
+                ),
+                (false, true) => anyhow::bail!(
+                    "entry '{id}': public entry sets both hosts and any_public: true; choose one"
+                ),
+                _ => {}
+            }
+            if public.hosts.iter().any(|h| h == "*") {
+                anyhow::bail!(
+                    "entry '{id}': host pattern '*' is not allowed in hosts; use any_public: true"
+                );
+            }
+            for pattern in &public.hosts {
+                crate::service_policy::validate_pattern(pattern)
+                    .map_err(|e| anyhow::anyhow!("entry '{id}': {e}"))?;
+            }
+            if public.ports.is_empty() {
+                anyhow::bail!("entry '{id}': public ports must not be empty");
+            }
+            if public.ports.contains(&0) {
+                anyhow::bail!("entry '{id}': public ports must be in 1..=65535");
+            }
+        }
+        Ok(())
+    }
+
     /// Kept `pub` and standalone (not folded into `into_servable`) so a
     /// unit test can exercise the check itself, in isolation, against a
     /// `Catalog` built directly as a plain Rust value -- exactly what the
@@ -713,16 +889,16 @@ impl Catalog {
         internal_ranges: &[ipnet::Ipv4Net],
         api_server: Option<std::net::Ipv4Addr>,
     ) -> anyhow::Result<()> {
-        let range_entries = self.range_entries();
-        if range_entries.is_empty() {
+        if !self.needs_internal_ranges() {
             return Ok(());
         }
         if internal_ranges.is_empty() {
             anyhow::bail!(
-                "catalog contains a Range entry but KUBECLAW_INTERNAL_RANGES is unset or empty \
+                "catalog contains a Range or public entry but KUBECLAW_INTERNAL_RANGES is unset or empty \
                  -- refusing to start without a declared cluster range to protect"
             );
         }
+        let range_entries = self.range_entries();
 
         let denied = deny_list(internal_ranges, api_server);
 
@@ -743,6 +919,16 @@ impl Catalog {
                         entry.id
                     );
                 }
+            }
+        }
+        for entry in &self.entries {
+            if let Destination::Public { public } = &entry.destination {
+                crate::dynamic::validate_allow_private_cidrs(
+                    &public.allow_private_cidrs,
+                    internal_ranges,
+                    api_server,
+                )
+                .map_err(|e| anyhow::anyhow!("entry '{}': {e}", entry.id))?;
             }
         }
         Ok(())
@@ -1155,8 +1341,8 @@ mod tests {
             .expect("schema must have entries.items.oneOf as an array");
         assert_eq!(
             branches.len(),
-            4,
-            "expected exactly four oneOf branches (Host, Range, Tunnel, Verify); update this test if that changes"
+            5,
+            "expected exactly five oneOf branches (Host, Range, Tunnel, Verify, Public); update this test if that changes"
         );
 
         let branch_keys = |branch: &serde_json::Value| -> BTreeSet<String> {
@@ -1238,23 +1424,33 @@ mod tests {
             .expect("one oneOf branch must require 'algorithm'");
         let verify_keys = branch_keys(verify_branch);
 
-        let union: BTreeSet<String> = host_keys
+        let public_branch = branches
+            .iter()
+            .find(|b| branch_is_required(b, "public"))
+            .expect("one oneOf branch must require 'public'");
+        let public_keys = branch_keys(public_branch);
+        let other_keys: BTreeSet<String> = host_keys
             .union(&range_keys)
-            .cloned()
-            .collect::<BTreeSet<_>>()
-            .union(&tunnel_keys)
-            .cloned()
-            .collect::<BTreeSet<_>>()
-            .union(&verify_keys)
+            .chain(tunnel_keys.iter())
+            .chain(verify_keys.iter())
             .cloned()
             .collect();
+        let public_only: BTreeSet<String> = public_keys.difference(&other_keys).cloned().collect();
+        let expected_public_only: BTreeSet<String> =
+            PUBLIC_ONLY_KEYS.iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            public_only, expected_public_only,
+            "PUBLIC_ONLY_KEYS has drifted from catalog.schema.json's Public-only branch properties"
+        );
+
+        let union: BTreeSet<String> = other_keys.union(&public_keys).cloned().collect();
         let expected_union: BTreeSet<String> = CATALOG_ENTRY_ALLOWED_KEYS
             .iter()
             .map(|s| s.to_string())
             .collect();
         assert_eq!(
             union, expected_union,
-            "CATALOG_ENTRY_ALLOWED_KEYS has drifted from the union of all three oneOf branches' properties"
+            "CATALOG_ENTRY_ALLOWED_KEYS has drifted from the union of all five oneOf branches' properties"
         );
     }
 
@@ -1743,5 +1939,410 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    // ---- public egress (docs/specs/2026-10-24-v2-public-egress.md) -------------------------------------------
+
+    fn public_catalog_json(public: serde_json::Value) -> serde_json::Value {
+        json!({"entries": [{"id": "web-public", "public": public}]})
+    }
+
+    fn public_policy_entry(hosts: &[&str], any_public: bool, ports: &[u16]) -> CatalogEntry {
+        CatalogEntry {
+            websocket: false,
+            id: "web-public".to_string(),
+            destination: Destination::Public {
+                public: PublicPolicy {
+                    hosts: hosts.iter().map(|h| h.to_string()).collect(),
+                    any_public,
+                    ports: ports.to_vec(),
+                    allow_private_cidrs: vec![],
+                },
+            },
+            scheme: Default::default(),
+            position: CredentialPosition::Header,
+            base_url_envs: Default::default(),
+            credential_ref: None,
+        }
+    }
+
+    #[test]
+    fn public_arm_parses_hosts_and_defaults_ports_to_443() {
+        let c = Catalog::from_json(&public_catalog_json(
+            json!({"hosts": ["*.example.org", "exact.name"]}),
+        ))
+        .unwrap();
+        let Destination::Public { public } = &c.entries[0].destination else {
+            panic!("not a Public entry")
+        };
+        assert_eq!(
+            public.hosts,
+            vec!["*.example.org".to_string(), "exact.name".to_string()]
+        );
+        assert!(!public.any_public);
+        assert_eq!(public.ports, vec![443], "ports defaults to [443]");
+        assert!(public.allow_private_cidrs.is_empty());
+        // Control: an existing Host entry still parses as Host (Public is last in the untagged enum).
+        let h = Catalog::from_json(&sample_catalog_json()).unwrap();
+        assert!(matches!(h.entries[0].destination, Destination::Host { .. }));
+    }
+
+    #[test]
+    fn public_arm_parses_any_public_ports_and_allow_private_cidrs() {
+        let c = Catalog::from_json(&public_catalog_json(
+            json!({"any_public": true, "ports": [443, 8443], "allow_private_cidrs": ["192.168.58.13/32"]}),
+        ))
+        .unwrap();
+        let Destination::Public { public } = &c.entries[0].destination else {
+            panic!("not a Public entry")
+        };
+        assert!(public.any_public && public.hosts.is_empty());
+        assert_eq!(public.ports, vec![443, 8443]);
+        assert_eq!(
+            public.allow_private_cidrs,
+            vec![ipv4net("192.168.58.13/32")]
+        );
+        // The arm round-trips through serde (the coordinator reads the same file).
+        let back: Catalog = serde_json::from_value(serde_json::to_value(&c).unwrap()).unwrap();
+        assert_eq!(back, c);
+    }
+
+    #[test]
+    fn public_neither_hosts_nor_any_public_is_rejected() {
+        for public in [
+            json!({}),
+            json!({"hosts": []}),
+            json!({"any_public": false}),
+            json!({"ports": [443]}),
+        ] {
+            let err = Catalog::from_json(&public_catalog_json(public.clone()))
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                err,
+                "entry 'web-public': public entry must set a non-empty hosts or any_public: true",
+                "{public}"
+            );
+        }
+    }
+
+    #[test]
+    fn public_both_is_rejected_and_each_alone_is_the_control() {
+        let err = Catalog::from_json(&public_catalog_json(
+            json!({"hosts": ["example.org"], "any_public": true}),
+        ))
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            err,
+            "entry 'web-public': public entry sets both hosts and any_public: true; choose one"
+        );
+        assert!(
+            Catalog::from_json(&public_catalog_json(json!({"hosts": ["example.org"]}))).is_ok()
+        );
+        assert!(Catalog::from_json(&public_catalog_json(json!({"any_public": true}))).is_ok());
+    }
+
+    #[test]
+    fn public_star_in_hosts_is_rejected_before_validate_pattern_sees_it() {
+        // `service_policy::validate_pattern("*")` is Ok, so this message can only come from the earlier explicit check.
+        for hosts in [
+            json!(["*"]),
+            json!(["*", "*.example.org"]),
+            json!(["*.example.org", "*"]),
+        ] {
+            let err = Catalog::from_json(&public_catalog_json(json!({ "hosts": hosts })))
+                .unwrap_err()
+                .to_string();
+            assert_eq!(err, "entry 'web-public': host pattern '*' is not allowed in hosts; use any_public: true", "{hosts}");
+        }
+    }
+
+    #[test]
+    fn public_uppercase_or_ip_or_port_or_scheme_pattern_is_rejected() {
+        for bad in [
+            "Example.org",
+            "1.2.3.4",
+            "example.org:443",
+            "https://example.org",
+            "a.*.org",
+            "*example.org",
+            "example.org/x",
+        ] {
+            let err = Catalog::from_json(&public_catalog_json(json!({ "hosts": [bad] })))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.starts_with("entry 'web-public': host pattern '"),
+                "{bad}: {err}"
+            );
+        }
+        assert!(Catalog::from_json(&public_catalog_json(
+            json!({"hosts": ["*.example.org", "a.example.net"]})
+        ))
+        .is_ok());
+    }
+
+    #[test]
+    fn public_zero_or_empty_ports_are_rejected_for_a_hand_built_catalog() {
+        // The schema already refuses these in JSON; a Rust-built Catalog reaches validate_public_entries directly.
+        let zero = Catalog {
+            entries: vec![public_policy_entry(&["example.org"], false, &[443, 0])],
+        };
+        assert_eq!(
+            zero.validate_public_entries().unwrap_err().to_string(),
+            "entry 'web-public': public ports must be in 1..=65535"
+        );
+        let empty = Catalog {
+            entries: vec![public_policy_entry(&["example.org"], false, &[])],
+        };
+        assert_eq!(
+            empty.validate_public_entries().unwrap_err().to_string(),
+            "entry 'web-public': public ports must not be empty"
+        );
+        let ok = Catalog {
+            entries: vec![public_policy_entry(&["example.org"], false, &[443])],
+        };
+        assert!(ok.validate_public_entries().is_ok());
+    }
+
+    #[test]
+    fn public_with_credential_ref_is_rejected_legibly() {
+        let bad = json!({"entries": [{"id": "web-public", "public": {"hosts": ["example.org"]},
+                                      "credential_ref": {"kind": "Secret", "name": "s", "key": "k"}}]});
+        let err = Catalog::from_json(&bad).unwrap_err().to_string();
+        assert_eq!(err, "entry 'web-public': a public entry carries no credential_ref (nothing is stamped toward a public host)");
+    }
+
+    #[test]
+    fn public_with_scheme_position_or_websocket_is_rejected_and_base_url_envs_is_the_control() {
+        for (key, value) in [
+            ("scheme", json!("https")),
+            ("position", json!("header")),
+            ("websocket", json!(true)),
+        ] {
+            let bad = json!({"entries": [{"id": "web-public", "public": {"hosts": ["example.org"]}, key: value}]});
+            assert!(Catalog::from_json(&bad).is_err(), "{key}");
+        }
+        let ok = json!({"entries": [{"id": "web-public", "public": {"hosts": ["example.org"]}, "base_url_envs": {}}]});
+        assert!(Catalog::from_json(&ok).is_ok());
+    }
+
+    #[test]
+    fn public_mixed_with_host_or_range_fields_names_the_id_and_the_fields() {
+        let bad = json!({"entries": [{"id": "mixed-pub", "public": {"hosts": ["example.org"]},
+                                      "host": "example.com", "port": 443, "position": "header", "base_url_envs": {}}]});
+        let err = Catalog::from_json(&bad).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "catalog entry \"mixed-pub\" mixes the public field with other destination fields (host, port); a public entry carries only id, public and base_url_envs"
+        );
+        assert!(
+            !err.contains("is not valid under any of the schemas"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn public_auth_required_is_true() {
+        // Mutation that must make this fail: drop `Destination::Public` from `auth_required`.
+        let e = public_policy_entry(&["example.org"], false, &[443]);
+        assert!(e.credential_ref.is_none());
+        assert!(
+            e.auth_required(),
+            "a public entry with no credential_ref is still never an open route"
+        );
+        // Control: a Host passthrough with no credential_ref does not require auth.
+        let h = Catalog::from_json(&sample_catalog_json()).unwrap();
+        assert!(!h.entries[1].auth_required());
+    }
+
+    #[test]
+    fn resolve_public_destination_table() {
+        let e = public_policy_entry(&["example.org", "*.example.org"], false, &[443, 8443]);
+        let r = |rest: &str| e.resolve_public_destination(rest);
+        let ok = |h: &str, p: u16, path: &str| Ok((h.to_string(), p, path.to_string()));
+        assert_eq!(r("/example.org/x"), ok("example.org", 443, "/x"));
+        assert_eq!(r("/example.org:8443/x/y"), ok("example.org", 8443, "/x/y"));
+        assert_eq!(
+            r("/example.org"),
+            ok("example.org", 443, "/"),
+            "no trailing path -> /"
+        );
+        assert_eq!(r("/example.org/"), ok("example.org", 443, "/"));
+        assert_eq!(
+            r("/a.b.example.org:443/p"),
+            ok("a.b.example.org", 443, "/p")
+        );
+        for malformed in [
+            "/1.2.3.4/x",
+            "/127.1/",
+            "/0x7f.1/",
+            "/[::1]:443/",
+            "/Example.org/",
+            "/example.org./",
+            "/a@b.org/",
+            "/exa%6dple.org/",
+            "/example.org:+443/",
+            "/example.org:0/",
+            "/example.org:99999/",
+            "/example.org:/",
+            "/example.org:443:80/",
+            "//x",
+            "/",
+            "",
+            "example.org/x",
+            "/example.org\\x",
+            "/example.org/x\\y",
+            "/localhost/",
+        ] {
+            assert_eq!(r(malformed), Err(PublicError::Malformed), "{malformed:?}");
+        }
+        assert_eq!(r("/evil.net/"), Err(PublicError::HostNotAllowed));
+        assert_eq!(r("/example.org:80/"), Err(PublicError::PortNotAllowed));
+        // Order: shape, then host, then port -- a wrong host never leaks whether the port was fine.
+        assert_eq!(r("/evil.net:80/"), Err(PublicError::HostNotAllowed));
+        // A default 443 that is not listed is a port refusal, there is no "first of ports" rule (F10).
+        let only_8443 = public_policy_entry(&["example.org"], false, &[8443]);
+        assert_eq!(
+            only_8443.resolve_public_destination("/example.org/"),
+            Err(PublicError::PortNotAllowed)
+        );
+        assert_eq!(
+            only_8443.resolve_public_destination("/example.org:8443/"),
+            ok("example.org", 8443, "/")
+        );
+    }
+
+    #[test]
+    fn public_glob_admission_goes_through_the_entry() {
+        let e = public_policy_entry(&["*.example.org", "exact.name"], false, &[443]);
+        for host in ["a.example.org", "a.b.example.org", "exact.name"] {
+            assert!(
+                e.resolve_public_destination(&format!("/{host}/")).is_ok(),
+                "{host}"
+            );
+        }
+        for host in ["example.org", "badexample.org", "other.name"] {
+            assert_eq!(
+                e.resolve_public_destination(&format!("/{host}/")),
+                Err(PublicError::HostNotAllowed),
+                "{host}"
+            );
+        }
+        let any = public_policy_entry(&[], true, &[443]);
+        assert!(any
+            .resolve_public_destination("/anything.example.net/x")
+            .is_ok());
+        assert_eq!(
+            any.resolve_public_destination("/127.0.0.1/x"),
+            Err(PublicError::Malformed),
+            "any_public still refuses IP literals"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "resolve_public_destination called on non-Public entry")]
+    fn resolve_public_destination_panics_on_a_host_entry() {
+        let h = Catalog::from_json(&sample_catalog_json()).unwrap();
+        let _ = h.entries[0].resolve_public_destination("/example.org/");
+    }
+
+    #[test]
+    fn has_public_entries_and_needs_internal_ranges() {
+        let public =
+            Catalog::from_json(&public_catalog_json(json!({"hosts": ["example.org"]}))).unwrap();
+        assert!(
+            public.has_public_entries()
+                && !public.has_range_entries()
+                && public.needs_internal_ranges()
+        );
+        let range = Catalog::from_json(&range_catalog_json("192.168.49.0/24", &[18080])).unwrap();
+        assert!(!range.has_public_entries() && range.needs_internal_ranges());
+        let host_only = Catalog::from_json(&sample_catalog_json()).unwrap();
+        assert!(!host_only.has_public_entries() && !host_only.needs_internal_ranges());
+    }
+
+    #[test]
+    fn public_without_internal_ranges_fails_validate_ranges_and_ranges_are_the_control() {
+        let catalog = Catalog {
+            entries: vec![public_policy_entry(&["example.org"], false, &[443])],
+        };
+        let err = catalog
+            .validate_ranges(&[], None)
+            .expect_err("a public entry with no declared ranges must fail closed");
+        let text = err.to_string();
+        assert!(
+            text.contains("Range or public entry") && text.contains("KUBECLAW_INTERNAL_RANGES"),
+            "{text}"
+        );
+        assert!(
+            catalog
+                .validate_ranges(&[ipv4net("10.96.0.0/12")], None)
+                .is_ok(),
+            "control: the same catalog loads with ranges"
+        );
+    }
+
+    #[test]
+    fn public_allow_private_cidrs_overlapping_an_internal_range_is_rejected() {
+        let mut e = public_policy_entry(&["example.org"], false, &[443]);
+        let Destination::Public { public } = &mut e.destination else {
+            unreachable!()
+        };
+        public.allow_private_cidrs = vec![ipv4net("10.96.0.0/16")];
+        let catalog = Catalog { entries: vec![e] };
+        let err = catalog
+            .validate_ranges(&[ipv4net("10.96.0.0/12")], None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("entry 'web-public': ") && err.contains("overlaps"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn public_allow_private_cidrs_outside_private_space_is_rejected_and_a_private_one_is_the_control(
+    ) {
+        let with = |cidr: &str| {
+            let mut e = public_policy_entry(&["example.org"], false, &[443]);
+            let Destination::Public { public } = &mut e.destination else {
+                unreachable!()
+            };
+            public.allow_private_cidrs = vec![ipv4net(cidr)];
+            Catalog { entries: vec![e] }
+        };
+        let internal = [ipv4net("10.96.0.0/12")];
+        let err = with("8.8.8.0/24")
+            .validate_ranges(&internal, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not inside private/shared space"), "{err}");
+        for denied in ["127.0.0.0/8", "169.254.0.0/16"] {
+            assert!(
+                with(denied).validate_ranges(&internal, None).is_err(),
+                "{denied} can never be opened"
+            );
+        }
+        assert!(with("192.168.58.13/32")
+            .validate_ranges(&internal, None)
+            .is_ok());
+    }
+
+    #[test]
+    fn into_servable_refuses_a_public_catalog_without_ranges() {
+        let catalog = Catalog {
+            entries: vec![public_policy_entry(&["example.org"], false, &[443])],
+        };
+        assert!(catalog.clone().into_servable(&[], None).is_err());
+        let servable = catalog
+            .into_servable(&[ipv4net("10.96.0.0/12")], None)
+            .unwrap();
+        let (entry, rest) = servable.route("/web-public/example.org/x").unwrap();
+        assert_eq!(
+            (entry.id.as_str(), rest.as_str()),
+            ("web-public", "/example.org/x")
+        );
     }
 }

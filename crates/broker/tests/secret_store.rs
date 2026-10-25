@@ -100,6 +100,7 @@ fn app(catalog_json: serde_json::Value, store: Arc<dyn SecretStore>) -> (axum::R
             rustls::RootCertStore::empty(),
         ),
         dynamic: None,
+        public: None,
     });
     (build_router(state), keyring)
 }

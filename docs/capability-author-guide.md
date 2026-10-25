@@ -1116,7 +1116,7 @@ the operator decides.
 2. **The operator grants** `credential:<id>` to your service principal with a role bound to `svc:<capability>`
    (`kubeclaw-admin role put`, then `binding create --subject-kind user --subject svc:<capability>`). `registry put` warns,
    per declared id, while no such grant exists. The catalog entry (operator-authored; its `credential_ref` names a Secret
-   only the BROKER mounts) must exist and be a plain `Host` or `Range` entry: a tunnel or verify-only entry is never minted.
+   only the BROKER mounts) must exist and be a plain `Host`, `Range` or `public` entry: a tunnel or verify-only entry is never minted.
 3. **Exchange** as above. When at least one declared credential is granted and usable, the reply gains two fields:
 
    ```json
@@ -1139,6 +1139,8 @@ the operator decides.
    often you exchange, and every exchange spends from your 20-a-minute success allowance ([above](#the-exchange)), after
    which you get `429 exchange_rate_limited`. If a reply lacks a `broker_token` you
    expected (the operator may not have granted it yet), do not cache that reply; exchange again on your next need.
+
+**A `public` entry: an https host the model chooses.** Beside `Host` and `Range` entries the operator can author a `public` entry (INSTALL.md, section 8, "A `public` entry"). It holds no secret, so naming it in `credentials` is the whole ask; the grant `credential:<id>` still decides who may use it. Call it at `<broker>/<id>/<dns-name>[:port]/<rest>` with the broker token (the base URL comes from the entry's `base_url_envs`, if the operator set one). The broker always dials https, validating the certificate against `<dns-name>`; it never follows a redirect (you get the 3xx and its `Location`); it reaches IPv4 addresses only; and it answers `403 destination not allowed` for an IP literal, an upper-case name, a host outside the operator's host list, a port outside its port list, or a name that resolves only to cluster, loopback, link-local or private addresses. An unreachable host, a failed TLS handshake (including a certificate for another name) or a plaintext server is `502 upstream request failed`. The operator's host list is the bound: a capability that fetches whatever its model names can be steered by prompt injection to send what it holds to any allowed host, so ask for the narrowest list. Request headers other than `Host`, the broker token, `Authorization`, `Proxy-Authorization` and hop-by-hop headers (`Cookie` and `X-Forwarded-*` included) pass through to the third party unchanged. The broker stamps nothing.
 
 **Wire-protocol backends are outside this path.** The broker injects credentials into HTTP requests only. A capability that
 talks Postgres, Redis, AMQP or any other wire protocol has no brokered credential: it keeps that password in its own Secret,

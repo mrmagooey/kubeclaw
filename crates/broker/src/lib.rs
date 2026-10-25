@@ -19,6 +19,7 @@ pub mod dynamic;
 pub mod internal;
 pub mod position;
 pub mod proxy;
+pub mod public;
 pub mod secrets;
 pub mod service_policy;
 pub mod shutdown;
@@ -26,8 +27,8 @@ pub mod token;
 pub mod websocket;
 
 pub use catalog::{
-    Catalog, CatalogEntry, CredentialId, CredentialPosition, Destination, RangeError, SecretRef,
-    ServableCatalog, UpstreamScheme,
+    Catalog, CatalogEntry, CredentialId, CredentialPosition, Destination, PublicError,
+    PublicPolicy, RangeError, SecretRef, ServableCatalog, UpstreamScheme,
 };
 pub use dns_filter::{
     cluster_local_service_parts, is_resolver_denied, FilteringResolver, ResolverDenied,
@@ -38,6 +39,7 @@ pub use internal::{
     INTERNAL_TOKEN_HEADER,
 };
 pub use proxy::{build_router, AppState};
+pub use public::PublicEgress;
 pub use secrets::{
     CachedSecretStore, ExternalRef, FileSecretStore, HostBinding, SecretBackendKind, SecretError,
     SecretLocator, SecretOwner, SecretStore, StoredSecret,

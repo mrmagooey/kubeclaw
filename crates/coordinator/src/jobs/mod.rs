@@ -510,6 +510,49 @@ mod tests {
         assert!(err.to_string().contains("web_search"));
     }
 
+    fn public_catalog() -> kubeclaw_broker::Catalog {
+        kubeclaw_broker::Catalog {
+            entries: vec![kubeclaw_broker::CatalogEntry {
+                websocket: false,
+                id: "web-public".to_string(),
+                destination: kubeclaw_broker::Destination::Public {
+                    public: kubeclaw_broker::PublicPolicy {
+                        hosts: vec!["example.org".into()],
+                        any_public: false,
+                        ports: vec![443],
+                        allow_private_cidrs: vec![],
+                    },
+                },
+                scheme: Default::default(),
+                position: kubeclaw_broker::CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn a_tool_manifest_naming_a_public_entry_gets_the_id_in_its_token_creds() {
+        // Pins the "refuse only Tunnel/Verify" rule: a later "allow only Host/Range" edit must fail here, loudly.
+        let ring = KeyRing::generate("k1");
+        let tool = manifest("web_fetch", vec!["web-public"]);
+        let creds = credential_ids(&tool, &public_catalog())
+            .expect("a public entry is a usable credential");
+        assert_eq!(creds, vec![CredentialId("web-public".to_string())]);
+        let token = ring
+            .mint("job-abc", "user:alice", &creds, Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(
+            ring.verify(&token).unwrap().creds,
+            vec!["web-public".to_string()]
+        );
+        // Control: in a catalog that also holds a tunnel entry, the tunnel is still refused and the public id still passes.
+        let mut mixed = public_catalog();
+        mixed.entries.extend(tunnel_catalog().entries);
+        assert!(credential_ids(&manifest("web_fetch", vec!["tunnel-echo"]), &mixed).is_err());
+        assert!(credential_ids(&manifest("web_fetch", vec!["web-public"]), &mixed).is_ok());
+    }
+
     #[test]
     fn credential_ids_still_succeeds_for_an_ordinary_credential() {
         // Positive control.
