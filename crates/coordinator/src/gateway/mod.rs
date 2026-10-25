@@ -994,7 +994,8 @@ async fn method_not_allowed() -> Response {
 
 /// Routes exactly `POST /v1/messages`, `POST /v1/embeddings`, `POST /v1/chat/completions`,
 /// `GET /healthz`, `POST /mcp`, `POST /v1/tasks/:external_id/complete` and
-/// `POST /v1/tasks/:external_id/delegation`, and `POST /v1/service-token` (the workload-identity exchange of a
+/// `POST /v1/tasks/:external_id/delegation`, `POST /v1/tasks/:external_id/progress`, and
+/// `POST /v1/service-token` (the workload-identity exchange of a
 /// ServiceAccount token for a service delegation; it is NOT behind `authenticate`);
 /// anything else is a 404/405 in the Anthropic error shape.
 pub fn router(state: Arc<GatewayState>) -> Router {
@@ -1019,6 +1020,10 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route(
             "/v1/tasks/:external_id/delegation",
             post(tasks::delegation_handler).fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/tasks/:external_id/progress",
+            post(tasks::progress_handler).fallback(method_not_allowed),
         )
         .route(
             "/v1/service-token",
