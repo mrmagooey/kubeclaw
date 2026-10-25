@@ -719,7 +719,7 @@ kubeclaw-admin role put echo-one-tool --file /tmp/echo-one-tool.json
 
 `capability:<name>` covers `capability:<name>/<tool>`, and `capability:*` covers both; there is no per-tool wildcard (`capability:echo/*` is invalid), and no other kind has a hierarchy (`tool:kubeclaw` does not cover `tool:kubeclaw/x`). The tool name must match `^[a-z0-9_-]+$`; a tool outside it needs the capability-level grant. Channel ceilings narrow per-tool grants as they do any grant, and a role holding only `capability:<name>/<tool>` cannot grant `capability:<name>`.
 
-- Per-tool checks run only for principals that lack the capability-level grant (including one whose grant a channel ceiling or the unverified/attested trust cap removes): each such principal makes the capability be dialled every turn and costs one `capability:<name>` deny row plus one row per safe-named listed tool; a principal with the capability-level grant costs one row, as before. Every call writes one `capability:<name>/<tool>` row per call (before: `capability:<name>`), so an audit query filtering on `capability:<name>` alone misses call rows.
+- Per-tool checks run only for principals that lack the capability-level grant (including one whose grant a channel ceiling or the unverified/attested trust cap removes): each such principal makes the capability be dialled every turn and costs one `capability:<name>` deny row plus one row per safe-named listed tool; a principal with the capability-level grant costs one row, as before. Every call writes one `capability:<name>/<tool>` row per call (before: `capability:<name>`; a tool whose name is outside `^[a-z0-9_-]+$` still audits as `capability:<name>`), so an audit query filtering on `capability:<name>` alone misses call rows.
 - Guard and lifecycle hooks and the gateway `/mcp` route are decided at capability level only. Narrowing a principal from `capability:<name>` to `capability:<name>/<tool>` removes that capability's guard and lifecycle hooks for them, including over its own tool output; bind guards at capability level. A principal narrowed to per-tool grants also cannot reach that capability through `/mcp`. Per-tool grants are enforced by the coordinator, not by the capability.
 
 ### Per-instance ceiling role (`ceiling_role`)
@@ -2236,7 +2236,7 @@ kubeclaw-admin task cancel <task-id>   # idempotent
   There is no retention job: rows of undeliverable or refused results keep their raw result (up to 16 MiB each)
   until the user is deleted (risk 185).
   An adapter can now erase a conversation (`DeleteConversation`, #50): that cancels its running tasks and scrubs the
-  `description`, `result_preview` and `result_content` of its tasks (the rows remain; risk 185 still holds for the shells).
+  `description`, `result_preview`, `result_content` and `progress_note` of its tasks (the rows remain; risk 185 still holds for the shells).
 - **Run one coordinator replica** (as for turn control): the delivery worker and the conversation slots are in
   memory. A second replica would run a second worker; the atomic delivery update prevents a double injection but
   not interleaving with the other replica's turns (risk 189).
