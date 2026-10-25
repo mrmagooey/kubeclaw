@@ -3,9 +3,7 @@
 //! Needs the images from `cd e2e && ./cluster-up.sh`. The two tests share one channel and run one at a time (`SERIAL`).
 mod support;
 
-use std::io::BufReader;
-use std::process::{Child, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, ensure, Context, Result};
@@ -101,64 +99,31 @@ fn scratch_object(text: &str) -> Result<Value> {
     Err(anyhow!("unterminated scratch object: {text}"))
 }
 
-/// `kubectl get pods --watch` on the Job's pods; records whether a Failed+Evicted pod CREATED AFTER `started_at` was EVER
-/// seen, and its message. The Job (and its pod) is deleted about 0.5 s after the call returns, so a poll can miss the
-/// sighting; a watch cannot. A leftover Evicted pod from an earlier crashed run arrives as an initial ADDED event; its
-/// `metadata.creationTimestamp` is before `started_at`, so it is ignored (otherwise the test could pass vacuously).
-struct EvictionWatch {
-    child: Child,
-    seen: Arc<Mutex<Option<String>>>,
-    reader: Option<std::thread::JoinHandle<()>>,
-}
-
-impl EvictionWatch {
-    fn start(tool: &str, started_at: chrono::DateTime<chrono::Utc>) -> Result<Self> {
-        let mut cmd = kubectl_cmd();
-        cmd.args([
-            "-n", NAMESPACE, "get", "pods", "-l", &format!("kubeclaw.io/tool={tool}"),
-            "--watch", "--output-watch-events", "-o", "json",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-        let mut child = cmd.spawn().context("spawning kubectl get pods --watch")?;
-        let out = child.stdout.take().ok_or_else(|| anyhow!("no kubectl stdout"))?;
-        let seen = Arc::new(Mutex::new(None));
-        let s2 = seen.clone();
-        let reader = std::thread::spawn(move || {
-            for ev in serde_json::Deserializer::from_reader(BufReader::new(out)).into_iter::<Value>() {
-                let Ok(ev) = ev else { break };
-                // Ignore pods that existed before this test began (RFC3339, second resolution: compare against a start
-                // time truncated to the second, so a pod created in the same second is kept).
-                let created = ev["object"]["metadata"]["creationTimestamp"]
-                    .as_str()
-                    .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-                    .map(|t| t.with_timezone(&chrono::Utc));
-                if !created.is_some_and(|c| c >= started_at) {
-                    continue;
-                }
-                let st = &ev["object"]["status"];
-                if st["phase"] == "Failed" && st["reason"] == "Evicted" {
-                    *s2.lock().unwrap() = Some(st["message"].as_str().unwrap_or("").to_string());
-                }
-            }
-        });
-        Ok(EvictionWatch { child, seen, reader: Some(reader) })
-    }
-
-    fn sighting(&self) -> Option<String> {
-        self.seen.lock().unwrap().clone()
-    }
-}
-
-impl Drop for EvictionWatch {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(r) = self.reader.take() {
-            let _ = r.join();
+/// The message of the first kubelet `Evicted` Event on a pod of `tool` dated at or after `started_at`, if one exists yet. The
+/// Event persists after the Job and its pod are deleted. An older Event (an earlier run) is ignored, so the test cannot pass
+/// vacuously.
+fn eviction_event(tool: &str, started_at: chrono::DateTime<chrono::Utc>) -> Result<Option<String>> {
+    let out = kubectl(&[
+        "-n", NAMESPACE, "get", "events", "--field-selector", "reason=Evicted,involvedObject.kind=Pod", "-o", "json",
+    ])?;
+    let list: Value = serde_json::from_str(&out).context("parsing kubectl get events")?;
+    let prefix = format!("kubeclaw-tool-{tool}-");
+    for ev in list["items"].as_array().into_iter().flatten() {
+        if !ev["involvedObject"]["name"].as_str().is_some_and(|n| n.starts_with(&prefix)) {
+            continue;
+        }
+        let when = ["firstTimestamp", "eventTime"]
+            .iter()
+            .filter_map(|k| ev[k].as_str())
+            .next()
+            .or_else(|| ev["metadata"]["creationTimestamp"].as_str())
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .map(|t| t.with_timezone(&chrono::Utc));
+        if when.is_some_and(|w| w >= started_at) {
+            return Ok(Some(ev["message"].as_str().unwrap_or("").to_string()));
         }
     }
+    Ok(None)
 }
 
 #[test]
@@ -182,17 +147,18 @@ fn a_tool_with_no_scratch_mib_gets_a_writable_tmp_with_home_and_tmpdir_pointing_
 }
 
 /// TIMING-SENSITIVE. The tool writes 32 MiB into an 8 MiB `emptyDir` and holds it for 180 s; the kubelet's volume stats plus its
-/// eviction monitor evict the pod roughly 10 to 70 s later (not synchronously). On a cluster that enables
-/// `LocalStorageCapacityIsolationFSQuotaMonitoring` the write would instead fail with ENOSPC and this test would not see an
-/// eviction. If it fails to see one, run `kubectl describe pod` on the Job's pod (watch it while the test holds, the Job is
-/// deleted when the call returns) BEFORE changing any number.
+/// eviction monitor evict the pod roughly 10 to 70 s later (not synchronously). Verified on Kubernetes v1.35: a tool that traps
+/// SIGTERM and exits 0 (as `tool-slow` does) leaves the pod `Succeeded` with NO reason, message or DisruptionTarget condition;
+/// the only record is the kubelet's `Evicted` Event on the pod (`Warning`, "Usage of EmptyDir volume ... exceeds the limit"),
+/// which is therefore the load-bearing assertion. On a cluster that enables `LocalStorageCapacityIsolationFSQuotaMonitoring`
+/// the write would instead fail with ENOSPC and no eviction would occur. If no Event appears, run `kubectl describe pod` on the
+/// Job's pod (watch it while the test holds) BEFORE changing any number.
 #[test]
 fn an_over_limit_tool_is_evicted_and_the_model_sees_killed_evicted() -> Result<()> {
     ensure_control_plane()?;
     let t = Scratch::start()?;
-    // Record the start time BEFORE the watch (truncated to the second: Kubernetes timestamps have second resolution, less a
-    // 5 s margin for host/cluster clock skew; safe because the sweep below deletes this tool's leftover Jobs first), and
-    // sweep leftover Jobs of this tool from earlier runs so a stale Evicted pod cannot satisfy the sighting.
+    // Record the start time first (truncated to the second: Kubernetes timestamps have second resolution, less a 5 s margin for
+    // host/cluster clock skew), and sweep leftover Jobs of this tool from earlier runs.
     let started_at = {
         use chrono::{SubsecRound, Utc};
         Utc::now().trunc_subsecs(0) - chrono::Duration::seconds(5)
@@ -202,7 +168,6 @@ fn an_over_limit_tool_is_evicted_and_the_model_sees_killed_evicted() -> Result<(
         .output()
         .context("deleting leftover scratchevict Jobs")?;
     ensure!(swept.status.success(), "kubectl delete jobs failed: {}", String::from_utf8_lossy(&swept.stderr));
-    let watch = EvictionWatch::start(EVICT, started_at)?;
     let args = json!({"scratch_bytes": 32 * MIB, "hold_seconds": 180});
     let started = Instant::now();
     // Not `adapter.say`: its 60 s HTTP timeout is shorter than eviction (10-70 s) plus the tool's own settle.
@@ -220,14 +185,13 @@ fn an_over_limit_tool_is_evicted_and_the_model_sees_killed_evicted() -> Result<(
     ensure!(resp.status().is_success(), "channel-http returned {}", resp.status());
     let text = final_text(resp)?;
     let elapsed = started.elapsed();
-    // The load-bearing check: an Evicted pod was EVER observed (not only that the text says so). The watch keeps running after
-    // the Job is deleted, so give its reader a moment to deliver the event.
+    // The load-bearing check: the kubelet's Evicted Event for this call's pod (not only that the text says so).
     let message = wait_until(
-        "an Evicted pod to be observed by the watch",
-        Duration::from_secs(10),
-        Duration::from_millis(250),
-        || Ok(watch.sighting()),
-        || format!("no Failed+Evicted pod seen; the call took {elapsed:?} and returned: {text}"),
+        "the kubelet's Evicted Event",
+        Duration::from_secs(20),
+        Duration::from_millis(500),
+        || eviction_event(EVICT, started_at),
+        || format!("no Evicted Event seen; the call took {elapsed:?} and returned: {text}"),
     )?;
     assert!(elapsed < Duration::from_secs(150), "the eviction must land well inside the 180 s hold: {elapsed:?}");
     assert!(message.contains("exceeds"), "the kubelet's message names the overrun: {message:?}");

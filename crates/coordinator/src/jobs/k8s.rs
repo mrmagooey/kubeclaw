@@ -15,8 +15,10 @@ use super::{
 use anyhow::Context;
 use async_trait::async_trait;
 use k8s_openapi::api::batch::v1::Job as K8sJob;
-use k8s_openapi::api::core::v1::{Pod, Secret};
-use kube::api::{Api, AttachParams, DeleteParams, LogParams, Patch, PatchParams, PostParams};
+use k8s_openapi::api::core::v1::{Event, Pod, Secret};
+use kube::api::{
+    Api, AttachParams, DeleteParams, ListParams, LogParams, Patch, PatchParams, PostParams,
+};
 use kube::core::params::PropagationPolicy;
 use kubeclaw_broker::{Catalog, CredentialId, KeyRing};
 use kubeclaw_proto::GATEWAY_CATALOG_ID;
@@ -130,6 +132,36 @@ pub(crate) fn pod_evicted(pod: &Pod) -> Option<String> {
     let s = pod.status.as_ref()?;
     (s.phase.as_deref() == Some("Failed") && s.reason.as_deref() == Some("Evicted"))
         .then(|| s.message.clone().unwrap_or_default())
+}
+
+/// `Some(kubelet message)` when `events` holds a kubelet `Evicted` Event for the pod named `pod_name`. A tool that traps
+/// SIGTERM and exits 0 leaves an evicted pod `Succeeded` with no reason (verified on v1.35), so this Event is the only
+/// reliable record of the eviction.
+pub(crate) fn eviction_event_message(events: &[Event], pod_name: &str) -> Option<String> {
+    events
+        .iter()
+        .find(|e| {
+            e.reason.as_deref() == Some("Evicted")
+                && e.involved_object.kind.as_deref() == Some("Pod")
+                && e.involved_object.name.as_deref() == Some(pod_name)
+        })
+        .map(|e| e.message.as_deref().unwrap_or_default().trim_end().to_string())
+}
+
+/// An `Exited` pod that the kubelet's Event says was evicted is an eviction (keeps the observed exit code).
+fn with_eviction_event(exit: PodExit, event: Option<String>) -> PodExit {
+    match (exit, event) {
+        (PodExit::Exited { exit_code, .. }, Some(message)) => PodExit::Evicted { exit_code, message },
+        (exit, _) => exit,
+    }
+}
+
+/// A `Finished` observation whose pod the kubelet's Event says was evicted is a lost pod.
+fn finished_but_evicted(obs: BgObservation, event: Option<&str>) -> BgObservation {
+    match (obs, event) {
+        (BgObservation::Finished { .. }, Some(_)) => BgObservation::PodLost,
+        (obs, _) => obs,
+    }
 }
 
 /// How long the foreground wait keeps re-reading a pod whose container has terminated but whose phase is not final yet:
@@ -1512,10 +1544,15 @@ impl K8sJobRunner {
         // Task 1: polling for the main container's exit code is an
         // apiserver `get` call like any other here -- an error fails
         // only this tool call too.
-        let exit = match self.wait_for_exit_code(&pods, &pod_name).await {
+        let mut exit = match self.wait_for_exit_code(&pods, &pod_name).await {
             Ok(v) => v,
             Err(e) => return Ok(tool_job_failed(job_name, tool, inv, e)),
         };
+        // An exit-0 evicted pod is `Succeeded` with no reason: only the kubelet's Event records the eviction.
+        if matches!(exit, PodExit::Exited { .. }) {
+            let event = self.eviction_event(&pod_name).await;
+            exit = with_eviction_event(exit, event);
+        }
         if let PodExit::Evicted { message, .. } = &exit {
             tracing::warn!(
                 job = %job_name,
@@ -1787,6 +1824,24 @@ impl K8sJobRunner {
     async fn wait_for_exit_code(&self, pods: &Api<Pod>, pod_name: &str) -> anyhow::Result<PodExit> {
         wait_for_pod_exit(|| pods.get(pod_name), POLL_INTERVAL, EVICTION_SETTLE).await
     }
+
+    /// The kubelet's `Evicted` Event message for the pod, if any. A list error is logged and reads as "no event": the
+    /// eviction detection then falls back to the pod status (a coordinator upgraded before its RBAC must not fail tool calls).
+    async fn eviction_event(&self, pod_name: &str) -> Option<String> {
+        let events: Api<Event> = Api::namespaced(self.client.clone(), &self.namespace);
+        let lp = ListParams::default().fields(&format!("involvedObject.name={pod_name},reason=Evicted"));
+        match events.list(&lp).await {
+            Ok(list) => eviction_event_message(&list.items, pod_name),
+            Err(e) => {
+                tracing::warn!(
+                    pod = %pod_name,
+                    error = %e,
+                    "could not read the pod's events; eviction detection falls back to the pod status"
+                );
+                None
+            }
+        }
+    }
 }
 
 impl K8sJobRunner {
@@ -2037,15 +2092,24 @@ impl JobRunner for K8sJobRunner {
         } else {
             Vec::new()
         };
-        let obs = classify_background(job.as_ref(), &pods);
-        if obs == BgObservation::PodLost {
-            if let Some(message) = pods.first().and_then(pod_evicted) {
-                tracing::warn!(
-                    job = %name,
-                    message = %message,
-                    "the background tool's pod was evicted by the kubelet (scratch overrun or node pressure)"
-                );
+        let mut obs = classify_background(job.as_ref(), &pods);
+        let mut evicted = (obs == BgObservation::PodLost)
+            .then(|| pods.first().and_then(pod_evicted))
+            .flatten();
+        // An exit-0 evicted pod is `Succeeded` with no reason: only the kubelet's Event records the eviction.
+        if matches!(obs, BgObservation::Finished { .. }) {
+            if let Some(pod_name) = pods.first().and_then(|p| p.metadata.name.as_deref()) {
+                let event = self.eviction_event(pod_name).await;
+                obs = finished_but_evicted(obs, event.as_deref());
+                evicted = event;
             }
+        }
+        if let Some(message) = evicted {
+            tracing::warn!(
+                job = %name,
+                message = %message,
+                "the background tool's pod was evicted by the kubelet (scratch overrun or node pressure)"
+            );
         }
         Ok(obs)
     }
@@ -3791,7 +3855,7 @@ mod spec_tests {
 #[cfg(test)]
 mod completion_tests {
     use super::*;
-    use crate::jobs::JobResult;
+    use crate::jobs::{BgObservation, JobResult};
 
     #[test]
     fn a_zero_exit_with_valid_json_stdout_is_ok() {
@@ -4080,6 +4144,67 @@ mod completion_tests {
             interpret_pod_exit(PodExit::Exited { exit_code: 137, reason: Some("OOMKilled".into()) }, "x"),
             interpret_completion(137, Some("OOMKilled"), "x", "x")
         );
+    }
+
+    fn event(pod: &str, kind: &str, reason: &str, message: Option<&str>) -> k8s_openapi::api::core::v1::Event {
+        let mut v = serde_json::json!({
+            "involvedObject": {"kind": kind, "name": pod},
+            "reason": reason,
+            "type": "Warning",
+            "metadata": {"name": "e"},
+        });
+        if let Some(m) = message {
+            v["message"] = m.into();
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    const KUBELET_MESSAGE: &str = "Usage of EmptyDir volume \"scratch\" exceeds the limit \"8Mi\". ";
+
+    #[test]
+    fn eviction_event_message_reads_only_an_evicted_event_of_this_pod() {
+        let ev = event("p", "Pod", "Evicted", Some(KUBELET_MESSAGE));
+        assert_eq!(
+            eviction_event_message(&[ev], "p"),
+            Some("Usage of EmptyDir volume \"scratch\" exceeds the limit \"8Mi\".".to_string())
+        );
+        assert_eq!(eviction_event_message(&[event("p", "Pod", "Killing", Some("x"))], "p"), None);
+        assert_eq!(eviction_event_message(&[event("other", "Pod", "Evicted", Some("x"))], "p"), None);
+        assert_eq!(eviction_event_message(&[event("p", "Node", "Evicted", Some("x"))], "p"), None);
+        assert_eq!(eviction_event_message(&[event("p", "Pod", "Evicted", None)], "p"), Some(String::new()));
+        assert_eq!(eviction_event_message(&[], "p"), None);
+        // The first match wins.
+        let two = [event("p", "Pod", "Evicted", Some("first")), event("p", "Pod", "Evicted", Some("second"))];
+        assert_eq!(eviction_event_message(&two, "p"), Some("first".to_string()));
+    }
+
+    #[test]
+    fn with_eviction_event_turns_only_an_exited_pod_into_an_eviction() {
+        let exited = || PodExit::Exited { exit_code: 0, reason: Some("Completed".into()) };
+        assert_eq!(
+            with_eviction_event(exited(), Some("m".into())),
+            PodExit::Evicted { exit_code: 0, message: "m".into() }
+        );
+        assert_eq!(with_eviction_event(exited(), None), exited());
+        let evicted = PodExit::Evicted { exit_code: 137, message: "status".into() };
+        assert_eq!(
+            with_eviction_event(PodExit::Evicted { exit_code: 137, message: "status".into() }, Some("m".into())),
+            evicted
+        );
+        // An exit-0 evicted tool with valid JSON stdout is an error, not a success.
+        let out = r#"{"echoed":null,"slept":3}"#;
+        let r = interpret_pod_exit(with_eviction_event(exited(), Some("m".into())), out);
+        let JobResult::Error { stderr_tail, .. } = r else { panic!("not an error") };
+        assert!(stderr_tail.starts_with("killed: evicted ("), "{stderr_tail}");
+    }
+
+    #[test]
+    fn finished_but_evicted_only_changes_a_finished_observation() {
+        let finished = || BgObservation::Finished { exit_code: 0, reason: Some("Completed".into()), fed: true };
+        assert_eq!(finished_but_evicted(finished(), Some("m")), BgObservation::PodLost);
+        assert_eq!(finished_but_evicted(finished(), None), finished());
+        let running = BgObservation::Running { fed: true };
+        assert_eq!(finished_but_evicted(running.clone(), Some("m")), running);
     }
 }
 

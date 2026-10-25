@@ -58,6 +58,11 @@ rules:
   - apiGroups: [""]
     resources: ["pods/attach"]
     verbs: ["get", "create"]
+  # Tool scratch (docs/specs/2026-10-25-v2-tool-scratch.md 4.5): a tool that traps SIGTERM and exits 0 leaves an
+  # evicted pod Succeeded with no reason; the kubelet's Evicted Event on the pod is the only record of the eviction.
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
