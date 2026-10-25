@@ -2466,6 +2466,92 @@ async fn a_background_tool_is_registered_with_its_warnings_and_a_malformed_decla
     );
 }
 
+async fn spawn_admin_server_with_scratch_ceiling(
+    pool: PgPool,
+    catalog: Catalog,
+    ceiling: u32,
+) -> std::net::SocketAddr {
+    let state = Arc::new(
+        AdminState::new(
+            Arc::new(LocalAuthenticator::new(pool.clone())),
+            Arc::new(SqlPolicyEngine::new(pool.clone())),
+            pool,
+            Arc::new(catalog),
+            Arc::new(ConnectionRegistry::new()),
+            KeyRing::generate("k1"),
+            Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+            kubeclaw_coordinator::admin::ChannelVerifiers::all_for_tests(),
+        )
+        .with_tool_scratch_max_mib(ceiling),
+    );
+    let app = admin_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
+}
+
+#[tokio::test]
+async fn a_scratch_mib_above_the_ceiling_warns_and_is_stored_unclamped() {
+    let _ = shared_log_buf();
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:*").await;
+    let addr = spawn_admin_server_with_scratch_ceiling(pool.clone(), catalog_with(&[]), 2048).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let url = format!("http://{addr}/admin/registry/tools/pandoc");
+    let with = |v: serde_json::Value| {
+        let mut t = tool_json("pandoc", &[]);
+        t["scratch_mib"] = v;
+        t
+    };
+    let get = || async {
+        client.get(&url).bearer_auth(&token).send().await.unwrap().json::<serde_json::Value>().await.unwrap()
+    };
+    // Above the ceiling: created, ONE warning with the exact text, the value stored as submitted.
+    let (s, text) = put_json(&client, url.clone(), &token, &with(serde_json::json!(4096))).await;
+    assert_eq!(s, 201, "{text}");
+    let put: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        put["warnings"],
+        serde_json::json!(["scratch_mib 4096 exceeds the operator ceiling 2048; the tool will get 2048 MiB"])
+    );
+    assert_eq!(put["scratch_mib"], 4096, "the PUT response shows the unclamped value");
+    assert_eq!(get().await["scratch_mib"], 4096, "GET returns the unclamped value");
+    let col = sqlx::query_scalar::<_, Option<i32>>("SELECT scratch_mib FROM tool_manifest WHERE name = 'pandoc'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(col, Some(4096));
+    // At the ceiling and below it: no warnings key.
+    for ok in [2048, 256, 1] {
+        let (s, text) = put_json(&client, url.clone(), &token, &with(serde_json::json!(ok))).await;
+        assert_eq!(s, 200, "{ok}: {text}");
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap().get("warnings").is_none(),
+            "{ok}: {text}"
+        );
+        assert_eq!(get().await["scratch_mib"], ok);
+    }
+    // Malformed values are 400 and change nothing.
+    for bad in [
+        serde_json::json!(0),
+        serde_json::json!(65537),
+        serde_json::json!(1.5),
+        serde_json::json!("8"),
+    ] {
+        let (s, _) = put_json(&client, url.clone(), &token, &with(bad.clone())).await;
+        assert_eq!(s, 400, "{bad}");
+    }
+    assert_eq!(get().await["scratch_mib"], 1, "the failed puts changed nothing");
+    // Absent: no warning, and GET omits the key.
+    let (s, text) = put_json(&client, url.clone(), &token, &tool_json("pandoc", &[])).await;
+    assert_eq!(s, 200, "{text}");
+    assert!(serde_json::from_str::<serde_json::Value>(&text).unwrap().get("warnings").is_none());
+    assert!(get().await.get("scratch_mib").is_none());
+}
+
 #[tokio::test]
 async fn a_none_to_attested_put_narrows_audits_and_warns() {
     let (pool, _c) = test_pool().await;

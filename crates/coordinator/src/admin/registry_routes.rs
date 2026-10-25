@@ -309,6 +309,10 @@ pub async fn put_tool_route(
         manifest.background.as_ref(),
         state.background_max_seconds,
     ));
+    warnings.extend(validation::scratch_warnings(
+        manifest.scratch_mib,
+        state.tool_scratch_max_mib,
+    ));
     let stored = registry::get_tool(&state.pool, &manifest.name)
         .await
         .map_err(|_| AdminError::internal())?

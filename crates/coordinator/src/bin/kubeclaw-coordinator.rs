@@ -976,6 +976,7 @@ async fn run_server_inner(
             channel_verifiers,
         )
         .with_background_max_seconds(config.background.max_deadline_seconds)
+        .with_tool_scratch_max_mib(config.background.scratch_max_mib)
         .with_channel_token_max_ttl_secs(config.channel_token_max_ttl_secs)
         .with_kubeclaw_namespace(if config.namespace.is_empty() {
             kubeclaw_coordinator::admin::DEFAULT_KUBECLAW_NAMESPACE.to_string()
