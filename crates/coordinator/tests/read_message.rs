@@ -775,7 +775,7 @@ async fn a_capability_produced_rows_producing_tool_check_uses_the_capability_gra
         .expect_err("ungranted capability: must be the generic error");
     assert_eq!(err.to_string(), NO_SUCH_MESSAGE);
 
-    // Control: capability:echo -- never a per-tool grant -- allows it.
+    // Control: capability:echo (a capability-level grant, covering every tool) allows it.
     grant(&pool, &alice, "chan-a", "capability:echo").await;
     let ok = builtin
         .call(
@@ -786,6 +786,51 @@ async fn a_capability_produced_rows_producing_tool_check_uses_the_capability_gra
         .await
         .expect("granted capability: must read the result");
     assert!(ok["content"][0]["text"].as_str().unwrap().contains("pong"));
+}
+
+#[tokio::test]
+async fn read_message_reauthorizes_a_capability_produced_row_by_tool() {
+    let (pool, _container) = test_pool().await;
+    let (alice, conv) = setup_conv(&pool, "chan-a").await;
+    grant(&pool, &alice, "chan-a", "tool:kubeclaw/read_message").await;
+    seed_capability(&pool, "echo", "http://echo.test/mcp", &[]).await;
+    grant(&pool, &alice, "chan-a", "capability:echo/ping").await;
+
+    async fn row_of(pool: &PgPool, conv: ConversationId, tool: &str, tu: &str) -> i64 {
+        append_message(
+            pool,
+            conv,
+            "assistant",
+            &serde_json::json!([{"type": "tool_use", "id": tu, "name": tool, "input": {}}]),
+            None,
+        )
+        .await
+        .unwrap();
+        append_message(
+            pool,
+            conv,
+            "tool",
+            &serde_json::json!([{"type": "tool_result", "tool_use_id": tu, "content": "pong", "is_error": false}]),
+            None,
+        )
+        .await
+        .unwrap()
+    }
+    let held = row_of(&pool, conv, "echo__ping", "tu-1").await;
+    let not_held = row_of(&pool, conv, "echo__other", "tu-2").await;
+
+    let builtin = read_message_builtin(&pool);
+    let ctx = turn_ctx(conv, alice, "chan-a", "t-1");
+    let ok = builtin
+        .call(&ctx, serde_json::json!({"message_id": held}), CallMeta { group_size: 1 })
+        .await
+        .expect("a row of a tool the principal holds is readable");
+    assert!(ok["content"][0]["text"].as_str().unwrap().contains("pong"));
+    let err = builtin
+        .call(&ctx, serde_json::json!({"message_id": not_held}), CallMeta { group_size: 1 })
+        .await
+        .expect_err("a row of a tool the principal does not hold is the generic error");
+    assert_eq!(err.to_string(), NO_SUCH_MESSAGE);
 }
 
 #[tokio::test]

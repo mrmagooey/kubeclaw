@@ -48,6 +48,7 @@ fn nt<'a>(w: &'a World, capability: &'a str, external_id: &'a str) -> NewTask<'a
         description: "scan example.org",
         deadline_seconds: 3600,
         refuse: None,
+        origin_tool: None,
     }
 }
 
@@ -219,6 +220,7 @@ async fn concurrent_creates_never_exceed_the_running_cap() {
                 description: "d",
                 deadline_seconds: 3600,
                 refuse: None,
+                origin_tool: None,
             };
             barrier.wait().await;
             matches!(
@@ -1440,6 +1442,7 @@ fn jnt<'a>(
         description: "background tool slow",
         deadline_seconds: 3600,
         refuse,
+        origin_tool: None,
     }
 }
 
@@ -1723,6 +1726,7 @@ async fn concurrent_job_starts_across_principals_never_exceed_the_global_cap() {
                     description: "background tool slow",
                     deadline_seconds: 3600,
                     refuse: None,
+                    origin_tool: None,
                 };
                 barrier.wait().await;
                 task::create_task(&pool, &new).await.unwrap()
@@ -1778,6 +1782,7 @@ async fn a_job_create_and_a_capability_create_for_one_principal_never_deadlock()
                     description: "d",
                     deadline_seconds: 60,
                     refuse: None,
+                    origin_tool: None,
                 };
                 b1.wait().await;
                 task::create_task(&p1, &new).await.unwrap()
@@ -1798,6 +1803,7 @@ async fn a_job_create_and_a_capability_create_for_one_principal_never_deadlock()
                     description: "d",
                     deadline_seconds: 60,
                     refuse: None,
+                    origin_tool: None,
                 };
                 b2.wait().await;
                 task::create_task(&p2, &new).await.unwrap()
@@ -2096,4 +2102,232 @@ async fn cancel_disabled_principal_jobs_cancels_only_running_job_rows_of_disable
             .unwrap(),
         0
     );
+}
+
+// ---- task progress note (docs/specs/2026-10-24-v2-tool-grants-and-task-progress.md 4.6) ----
+
+/// Pretend the last progress write happened `secs` ago (the test moves the clock COLUMN; nothing sleeps).
+async fn age_progress(pool: &PgPool, id: TaskId, secs: i64) {
+    sqlx::query("UPDATE task SET progress_at = now() - $2::bigint * interval '1 second' WHERE id = $1")
+        .bind(id.0)
+        .bind(secs)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn progress(w: &World, cap: &str, ext: &str, note: &str) -> task::ProgressOutcome {
+    task::record_progress(&w.pool, "capability", cap, ext, note).await.unwrap()
+}
+
+fn recorded(o: task::ProgressOutcome) -> task::TaskRow {
+    match o {
+        task::ProgressOutcome::Recorded(r) => r,
+        other => panic!("expected Recorded, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn record_progress_writes_note_and_time_on_a_running_capability_task() {
+    let w = world().await;
+    let row = created(&w, "echo", "scan-1").await;
+    assert!(row.progress_note.is_none() && row.progress_at.is_none() && row.origin_tool.is_none());
+    let r = recorded(progress(&w, "echo", "scan-1", "indexing 3 of 12").await);
+    assert_eq!(r.progress_note.as_deref(), Some("indexing 3 of 12"));
+    assert!(r.progress_at.is_some());
+    assert_eq!(r.status, TaskStatus::Running, "a progress write never changes the status");
+}
+
+#[tokio::test]
+async fn record_progress_is_latest_wins() {
+    let w = world().await;
+    let row = created(&w, "echo", "scan-1").await;
+    recorded(progress(&w, "echo", "scan-1", "first").await);
+    age_progress(&w.pool, row.id, 11).await;
+    let r = recorded(progress(&w, "echo", "scan-1", "second").await);
+    assert_eq!(r.progress_note.as_deref(), Some("second"));
+}
+
+#[tokio::test]
+async fn record_progress_twice_inside_ten_seconds_is_rate_limited_with_retry_after() {
+    // Mutation that must make this fail: remove the `progress_at <= now() - interval` predicate from the UPDATE.
+    let w = world().await;
+    let row = created(&w, "echo", "scan-1").await;
+    recorded(progress(&w, "echo", "scan-1", "first").await);
+    match progress(&w, "echo", "scan-1", "second").await {
+        task::ProgressOutcome::RateLimited { retry_after_secs } => {
+            assert!((1..=10).contains(&retry_after_secs), "{retry_after_secs}")
+        }
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
+    let now = task::get_task(&w.pool, row.id).await.unwrap().unwrap();
+    assert_eq!(now.progress_note.as_deref(), Some("first"), "the first note stands");
+}
+
+#[tokio::test]
+async fn record_progress_on_completed_cancelled_and_timed_out_tasks_is_not_running_and_writes_nothing() {
+    let w = world().await;
+    let done = created(&w, "echo", "done").await;
+    task::complete_task(&w.pool, "capability", "echo", "done", &json!([]), false).await.unwrap();
+    let cancelled = created(&w, "echo", "cancelled").await;
+    end_job(&w.pool, cancelled.id).await; // generic: marks any row cancelled
+    let late = created(&w, "echo", "late").await;
+    sqlx::query("UPDATE task SET deadline_at = now() - interval '1 second' WHERE id = $1")
+        .bind(late.id.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    task::complete_task(&w.pool, "capability", "echo", "late", &json!([]), false).await.unwrap(); // -> timed_out
+    for (ext, id) in [("done", done.id), ("cancelled", cancelled.id), ("late", late.id)] {
+        assert!(matches!(progress(&w, "echo", ext, "x").await, task::ProgressOutcome::NotRunning), "{ext}");
+        let r = task::get_task(&w.pool, id).await.unwrap().unwrap();
+        assert!(r.progress_note.is_none() && r.progress_at.is_none(), "{ext}: nothing written");
+    }
+    // Positive control: a running task takes the note.
+    created(&w, "echo", "live").await;
+    recorded(progress(&w, "echo", "live", "x").await);
+}
+
+#[tokio::test]
+async fn record_progress_past_the_deadline_is_not_running_and_does_not_transition_the_row() {
+    let w = world().await;
+    let row = created(&w, "echo", "scan-1").await;
+    sqlx::query("UPDATE task SET deadline_at = now() - interval '1 second' WHERE id = $1")
+        .bind(row.id.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert!(matches!(progress(&w, "echo", "scan-1", "x").await, task::ProgressOutcome::NotRunning));
+    let r = task::get_task(&w.pool, row.id).await.unwrap().unwrap();
+    assert_eq!(r.status, TaskStatus::Running, "G14: the sweeper owns the timed_out transition");
+    assert!(r.progress_note.is_none());
+}
+
+#[tokio::test]
+async fn record_progress_past_the_deadline_with_a_fresh_note_is_not_running_not_rate_limited() {
+    let w = world().await;
+    let row = created(&w, "echo", "scan-1").await;
+    recorded(progress(&w, "echo", "scan-1", "fresh").await);
+    sqlx::query("UPDATE task SET deadline_at = now() - interval '1 second' WHERE id = $1")
+        .bind(row.id.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert!(matches!(progress(&w, "echo", "scan-1", "x").await, task::ProgressOutcome::NotRunning));
+}
+
+#[tokio::test]
+async fn record_progress_on_a_job_row_or_another_capabilitys_id_is_not_found() {
+    let w = world().await;
+    created(&w, "echo", "scan-1").await;
+    let j = job_row(&w, "scan").await;
+    // A job row, even addressed with its own tool name as the "capability".
+    assert!(matches!(progress(&w, "scan", &j.external_id, "x").await, task::ProgressOutcome::NotFound));
+    // Another capability's id, and an unknown id.
+    assert!(matches!(progress(&w, "other", "scan-1", "x").await, task::ProgressOutcome::NotFound));
+    assert!(matches!(progress(&w, "echo", "never", "x").await, task::ProgressOutcome::NotFound));
+    // Control: the owner is found.
+    recorded(progress(&w, "echo", "scan-1", "x").await);
+}
+
+#[tokio::test]
+async fn record_progress_finds_a_mixed_case_external_id() {
+    let w = world().await;
+    let row = created(&w, "echo", "Scan-A1").await;
+    recorded(progress(&w, "echo", "Scan-A1", "one").await);
+    age_progress(&w.pool, row.id, 11).await;
+    recorded(progress(&w, "echo", "scan-a1", "two").await);
+}
+
+#[tokio::test]
+async fn two_concurrent_progress_updates_one_wins_one_is_rate_limited() {
+    let w = world().await;
+    created(&w, "echo", "scan-1").await;
+    let (a, b) = tokio::join!(
+        task::record_progress(&w.pool, "capability", "echo", "scan-1", "a"),
+        task::record_progress(&w.pool, "capability", "echo", "scan-1", "b"),
+    );
+    let outcomes = [a.unwrap(), b.unwrap()];
+    let won = outcomes.iter().filter(|o| matches!(o, task::ProgressOutcome::Recorded(_))).count();
+    let limited = outcomes.iter().filter(|o| matches!(o, task::ProgressOutcome::RateLimited { .. })).count();
+    assert_eq!((won, limited), (1, 1), "{outcomes:?}");
+}
+
+#[tokio::test]
+async fn the_note_survives_completion() {
+    let w = world().await;
+    let row = created(&w, "echo", "scan-1").await;
+    recorded(progress(&w, "echo", "scan-1", "almost done").await);
+    task::complete_task(&w.pool, "capability", "echo", "scan-1", &json!([]), false).await.unwrap();
+    let r = task::get_task(&w.pool, row.id).await.unwrap().unwrap();
+    assert_eq!(r.status, TaskStatus::Completed);
+    assert_eq!(r.progress_note.as_deref(), Some("almost done"));
+    assert!(r.progress_at.is_some());
+}
+
+#[tokio::test]
+async fn create_task_stores_a_safe_origin_tool_and_nulls_an_unsafe_one() {
+    let w = world().await;
+    let mut safe = nt(&w, "echo", "o-1");
+    safe.origin_tool = Some("slow_task");
+    let mut unsafe_name = nt(&w, "echo", "o-2");
+    unsafe_name.origin_tool = Some("Query");
+    let none = nt(&w, "echo", "o-3");
+    let origin = |o: CreateOutcome| match o {
+        CreateOutcome::Created(r) => r.origin_tool,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(origin(task::create_task(&w.pool, &safe).await.unwrap()).as_deref(), Some("slow_task"));
+    assert_eq!(origin(task::create_task(&w.pool, &unsafe_name).await.unwrap()), None);
+    assert_eq!(origin(task::create_task(&w.pool, &none).await.unwrap()), None);
+}
+
+#[tokio::test]
+async fn migration_0053_adds_progress_columns_and_checks() {
+    let w = world().await;
+    let row = created(&w, "echo", "scan-1").await;
+    let set = |note: Option<String>, at: &'static str| {
+        let pool = w.pool.clone();
+        async move {
+            sqlx::query(&format!("UPDATE task SET progress_note = $2, progress_at = {at} WHERE id = $1"))
+                .bind(row.id.0)
+                .bind(note)
+                .execute(&pool)
+                .await
+        }
+    };
+    assert!(set(Some("x".repeat(201)), "now()").await.is_err(), "201 characters");
+    assert!(set(Some("a\tb".into()), "now()").await.is_err(), "control character");
+    assert!(set(Some("note".into()), "NULL").await.is_err(), "a note needs its time (task_progress_shape)");
+    assert!(set(Some("x".repeat(200)), "now()").await.is_ok(), "200 characters");
+    assert!(set(None, "now()").await.is_ok(), "erasure nulls the note and keeps the time");
+}
+
+/// G19: the Rust rule (`valid_description`) and the migration CHECK accept and reject the same strings.
+#[tokio::test]
+async fn the_progress_check_and_valid_description_agree() {
+    let w = world().await;
+    let row = created(&w, "echo", "scan-1").await;
+    let table: Vec<String> = vec![
+        "ok".into(),
+        "a\tb".into(),
+        "a\nb".into(),
+        "a\u{7f}b".into(),
+        "a\u{85}b".into(),
+        "a\u{2028}b".into(),
+        "a\u{2029}b".into(),
+        "emoji 😀".into(),
+        "x".repeat(200),
+        "x".repeat(201),
+        String::new(),
+    ];
+    for s in table {
+        let db_ok = sqlx::query("UPDATE task SET progress_note = $2, progress_at = now() WHERE id = $1")
+            .bind(row.id.0)
+            .bind(&s)
+            .execute(&w.pool)
+            .await
+            .is_ok();
+        assert_eq!(db_ok, task::valid_description(&s), "{s:?}");
+    }
 }

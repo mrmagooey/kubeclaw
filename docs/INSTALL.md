@@ -706,6 +706,22 @@ everything else back out. `unverified-ceiling` cannot itself be deleted
 or bound to a user/group/channel instance — it only ever acts as this
 one structural cap.
 
+### Per-tool grants for capability tools
+
+A user may hold `capability:<name>` (every tool of the capability) or `capability:<name>/<tool>` (exactly that tool, by the raw name the capability lists); the grant is `{"verb":"invoke","resource":"capability:echo/echo"}`, for example in a role:
+
+```bash
+cat > /tmp/echo-one-tool.json <<'EOF'
+{"permissions": [{"verb": "invoke", "resource": "capability:echo/echo"}]}
+EOF
+kubeclaw-admin role put echo-one-tool --file /tmp/echo-one-tool.json
+```
+
+`capability:<name>` covers `capability:<name>/<tool>`, and `capability:*` covers both; there is no per-tool wildcard (`capability:echo/*` is invalid), and no other kind has a hierarchy (`tool:kubeclaw` does not cover `tool:kubeclaw/x`). The tool name must match `^[a-z0-9_-]+$`; a tool outside it needs the capability-level grant. Channel ceilings narrow per-tool grants as they do any grant, and a role holding only `capability:<name>/<tool>` cannot grant `capability:<name>`.
+
+- Per-tool checks run only for principals that lack the capability-level grant (including one whose grant a channel ceiling or the unverified/attested trust cap removes): each such principal makes the capability be dialled every turn and costs one `capability:<name>` deny row plus one row per safe-named listed tool; a principal with the capability-level grant costs one row, as before. Every call writes one `capability:<name>/<tool>` row per call (before: `capability:<name>`; a tool whose name is outside `^[a-z0-9_-]+$` still audits as `capability:<name>`), so an audit query filtering on `capability:<name>` alone misses call rows.
+- Guard and lifecycle hooks and the gateway `/mcp` route are decided at capability level only. Narrowing a principal from `capability:<name>` to `capability:<name>/<tool>` removes that capability's guard and lifecycle hooks for them, including over its own tool output; bind guards at capability level. A principal narrowed to per-tool grants also cannot reach that capability through `/mcp`. Per-tool grants are enforced by the coordinator, not by the capability.
+
 ### Per-instance ceiling role (`ceiling_role`)
 
 By default every `none` channel instance is capped by the install-wide
@@ -874,7 +890,7 @@ A separate opt-in, `include_metadata: true` on `kubeclaw.on_turn_post`, adds the
 
 A *guard* is a capability that serves `kubeclaw.on_turn_pre` (it may veto the user's message) or `kubeclaw.on_tool_result` (it sees every tool result before the model and may withhold or replace it); the author guide section 5n-1 has the contract.
 
-- **Scope and binding.** A guard runs only for principals that hold `invoke capability:<name>` (plus the channel ceiling): hooks are not outside authorization, so a principal without the grant is not guarded and its text is never sent to the guard. Always bind a guard capability to every principal (a group or wildcard binding); there is no startup warning. Install at most one redacting guard per principal.
+- **Scope and binding.** A guard runs only for principals that hold `invoke capability:<name>` (plus the channel ceiling): hooks are not outside authorization, so a principal without the grant is not guarded and its text is never sent to the guard. Hooks are decided at capability level only: a principal holding only `capability:<name>/<tool>` is not guarded. Always bind a guard capability to every principal (a group or wildcard binding); there is no startup warning. Install at most one redacting guard per principal.
 - **Failure policy.** `on_turn_pre` defaults to `on_error: "open"`, `on_tool_result` to `"closed"`: set `on_error` per capability in `hook_config` (a stored value that is neither reads as closed; `on_error` is allowed on those two hooks and on `kubeclaw.on_turn_reply` only, `include_content` on `on_tool_result` only). Enabling `include_content` (the guard receives raw tool results) is logged ("admin registry hook include_content widened").
 - **Audit.** Each non-pass guard writes one `authz_audit` row under the resource `guard:<capability>`.
 - **Background tasks.** Task results are guarded inside the follow-up turn; a timed-out task's core text is not. An infrastructure error in the guard runner (not the guard's own failure) leaves the result pending: it stays pending and is re-guarded on redelivery until the existing `deferred_too_long` path marks it undeliverable. The runner error itself writes no audit rows; a failure after the guard ran but before the result was injected can write them a second time. The guarded pair is persisted and the task marked delivered before the follow-up's `on_turn_pre` runs, so an `on_turn_pre` deny or closed failure on that turn does not withhold or redeliver the result.
@@ -1446,7 +1462,7 @@ and queued turns and running tasks, then erases:
 
 - every conversation the user owns: transcript, summaries, attachment links, blobs no one else references, and conversation-derived
   text on tasks and schedules (the same erase as `DeleteConversation`);
-- the user's schedules, the content of the user's tasks (the rows are kept as shells), API keys, link codes, quota buckets, group
+- the user's schedules, the content of the user's tasks (the rows are kept as shells; the progress note is erased with the task content), API keys, link codes, quota buckets, group
   memberships and role bindings;
 - the user's per-user services, secret metadata and secret values in the backend;
 - the account's email address and password hash;
@@ -2183,6 +2199,7 @@ capability can make LLM calls as the original user. Migration `0029_background_t
   `{"verb":"invoke","resource":"tool:kubeclaw/list_tasks"}` and `tool:kubeclaw/cancel_task` in the roles of the
   users who should have them (and, for an unverified channel, widen `unverified-ceiling` deliberately). A user
   without them still gets the follow-up turns; they just cannot list or cancel.
+- **Progress notes.** A capability may leave one short note on a running task (`POST /v1/tasks/<external_id>/progress`, author guide section 5g); the model sees it as `progress` and `progress_at` in `kubeclaw/list_tasks`. At most one update per task every 10 seconds, no audit row per update, kept after the task ends, and not available for tool Jobs. The admin task views do not show it.
 - **The task-mode LLM calls run as the user.** The user must hold the target grants (`invoke llm:messages`,
   `llm:chat`, `llm:embeddings`, `capability:<Y>`), the channel's ceiling must allow them, and the capability's
   manifest must declare them in `uses`. The service principal needs NO LLM grant for a task's calls.
@@ -2219,7 +2236,7 @@ kubeclaw-admin task cancel <task-id>   # idempotent
   There is no retention job: rows of undeliverable or refused results keep their raw result (up to 16 MiB each)
   until the user is deleted (risk 185).
   An adapter can now erase a conversation (`DeleteConversation`, #50): that cancels its running tasks and scrubs the
-  `description`, `result_preview` and `result_content` of its tasks (the rows remain; risk 185 still holds for the shells).
+  `description`, `result_preview`, `result_content` and `progress_note` of its tasks (the rows remain; risk 185 still holds for the shells).
 - **Run one coordinator replica** (as for turn control): the delivery worker and the conversation slots are in
   memory. A second replica would run a second worker; the atomic delivery update prevents a double injection but
   not interleaving with the other replica's turns (risk 189).

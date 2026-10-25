@@ -359,6 +359,26 @@ async fn an_unauthorized_capabilitys_hooks_do_not_run() {
 }
 
 #[tokio::test]
+async fn a_per_tool_principal_does_not_run_the_capabilitys_hooks() {
+    let (pool, _c) = test_pool().await;
+    let principal = insert_user(&pool, "pertool-hooks").await;
+    insert_channel(&pool, "chan-t").await;
+    seed_capability(&pool, "rag", "http://rag.test/mcp", &["kubeclaw/on_turn_pre"]).await;
+    // G2: hooks are gated at capability level; a tool-level grant does not make the capability's hooks run.
+    grant(&pool, &principal, "chan-t", "capability:rag/search").await;
+    let conv = load_or_create_conversation(&pool, "chan-t", "thread-1").await.unwrap();
+    let ctx = test_ctx(conv, principal, "chan-t");
+    let fake = working_capability("kubeclaw/on_turn_pre");
+    let deps = test_deps(pool.clone(), fake.clone(), KeyRing::generate("test"));
+    let out = run_hooks(&deps, &ctx, HookKind::OnTurnPre, json!({})).await.unwrap();
+    assert!(out.is_empty(), "a per-tool-only principal gets no hook call");
+    assert!(fake.calls().is_empty(), "the capability was never dialled");
+    // Positive control: the capability-level grant runs it.
+    grant(&pool, &principal, "chan-t", "capability:rag").await;
+    assert_eq!(run_hooks(&deps, &ctx, HookKind::OnTurnPre, json!({})).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn content_over_the_inline_ceiling_fails_the_attachment_hook() {
     let (pool, _c) = test_pool().await;
     let principal = insert_user(&pool, "dana").await;

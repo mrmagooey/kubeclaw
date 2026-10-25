@@ -209,6 +209,7 @@ async fn job(pool: &PgPool, p: PrincipalId, r: &str) -> Uuid {
             description: "background tool slow",
             deadline_seconds: 3600,
             refuse: None,
+            origin_tool: None,
         },
     )
     .await

@@ -40,6 +40,7 @@ async fn populate(pool: &PgPool, u: Uuid, conv: Uuid, tag: &str, identity_subjec
             description: "scan example.org",
             deadline_seconds: 3600,
             refuse: None,
+            origin_tool: None,
         };
         assert!(matches!(
             task::create_task(pool, &nt).await.unwrap(),
@@ -270,4 +271,38 @@ async fn erase_keeps_a_disabled_tombstone_and_is_idempotent() {
         erase_principal_rows(&pool, svc, PrincipalId(victim)).await,
         Err(PrincipalEraseError::Protected)
     ));
+}
+
+#[tokio::test]
+async fn principal_erase_nulls_the_note_and_counts_a_row_whose_only_content_is_the_note() {
+    let (pool, _g, victim, bystander, _shared) = populated().await;
+    let id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM task WHERE principal = $1 ORDER BY created_at LIMIT 1")
+        .bind(victim)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let put_note = |note: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query("UPDATE task SET progress_note = $2, progress_at = now() WHERE id = $1")
+                .bind(id)
+                .bind(note)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    };
+    put_note("indexing 3 of 12").await;
+    erase_principal_rows(&pool, victim, PrincipalId(bystander)).await.unwrap();
+    let (note, kept_time): (Option<String>, bool) =
+        sqlx::query_as("SELECT progress_note, progress_at IS NOT NULL FROM task WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!((note, kept_time), (None, true), "the note is erased, the timestamp kept");
+    // The row is already scrubbed; a note written afterwards is its ONLY remaining content and must still be counted.
+    put_note("late note").await;
+    let c = erase_principal_rows(&pool, victim, PrincipalId(bystander)).await.unwrap();
+    assert_eq!(c.tasks_scrubbed, 1);
 }

@@ -207,6 +207,12 @@ pub struct TaskRow {
     pub cap_notified_at: Option<DateTime<Utc>>,
     pub cap_notify_attempts: i32,
     pub notice_sent_at: Option<DateTime<Utc>>,
+    /// The capability's last progress note (<= 200 characters, untrusted text) and when it was written; NULL until the first
+    /// write, kept after the task ends, nulled (note only) by the erase paths. Always NULL for a `job` row.
+    pub progress_note: Option<String>,
+    pub progress_at: Option<DateTime<Utc>>,
+    /// Raw name of the capability tool whose call started the task (safe names only); NULL for jobs and for older rows.
+    pub origin_tool: Option<String>,
     /// Filled by the admin list only (a join); `None` everywhere else.
     pub username: Option<String>,
 }
@@ -241,6 +247,9 @@ struct TaskRowRaw {
     cap_notified_at: Option<DateTime<Utc>>,
     cap_notify_attempts: i32,
     notice_sent_at: Option<DateTime<Utc>>,
+    progress_note: Option<String>,
+    progress_at: Option<DateTime<Utc>>,
+    origin_tool: Option<String>,
     #[sqlx(default)]
     username: Option<String>,
 }
@@ -280,6 +289,9 @@ impl TryFrom<TaskRowRaw> for TaskRow {
             cap_notified_at: r.cap_notified_at,
             cap_notify_attempts: r.cap_notify_attempts,
             notice_sent_at: r.notice_sent_at,
+            progress_note: r.progress_note,
+            progress_at: r.progress_at,
+            origin_tool: r.origin_tool,
             username: r.username,
         })
     }
@@ -289,7 +301,8 @@ const COLS: &str = "id, source, capability, external_id, principal, channel_inst
     conversation_ref, conversation_id, origin_turn_id, description, status, delivery_status, \
     delivery_attempts, delivery_reason, next_attempt_at, created_at, deadline_at, ended_at, \
     delivered_at, cancelled_by, cancel_reason, result_is_error, result_preview, result_content, \
-    nested_calls, cap_notified_at, cap_notify_attempts, notice_sent_at";
+    nested_calls, cap_notified_at, cap_notify_attempts, notice_sent_at, \
+    progress_note, progress_at, origin_tool";
 
 fn rows(raw: Vec<TaskRowRaw>) -> anyhow::Result<Vec<TaskRow>> {
     raw.into_iter().map(TaskRow::try_from).collect()
@@ -314,6 +327,9 @@ pub struct NewTask<'a> {
     /// `Some(reason)`: the coordinator refuses the task (R5). The row is inserted BORN CANCELLED
     /// (`cancelled_by = system:<reason>`) so the capability's id is burned and its completion is a final 409.
     pub refuse: Option<&'static str>,
+    /// `Some(raw tool name)` for a capability task started by a model-visible tool call; stored only when
+    /// `rbac::safe_tool_name` accepts it (else NULL). `None` for jobs.
+    pub origin_tool: Option<&'a str>,
 }
 
 #[derive(Debug)]
@@ -394,14 +410,14 @@ pub async fn create_task(pool: &PgPool, new: &NewTask<'_>) -> anyhow::Result<Cre
     let inserted: Option<TaskRowRaw> = sqlx::query_as(&format!(
         "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, \
             conversation_ref, conversation_id, origin_turn_id, description, deadline_at, \
-            status, ended_at, cancelled_by, cancel_reason, job_reaped_at) \
+            status, ended_at, cancelled_by, cancel_reason, job_reaped_at, origin_tool) \
          VALUES (COALESCE($12::uuid, gen_random_uuid()), $13::text, $1, $2, $11, $3, $4, $5, $6, $7, $8, \
             now() + $9::bigint * interval '1 second', \
             CASE WHEN $10::text IS NULL THEN 'running' ELSE 'cancelled' END, \
             CASE WHEN $10::text IS NULL THEN NULL ELSE now() END, \
             CASE WHEN $10::text IS NULL THEN NULL ELSE 'system:' || $10::text END, \
             $10::text, \
-            CASE WHEN $13::text = 'job' AND $10::text IS NOT NULL THEN now() END) \
+            CASE WHEN $13::text = 'job' AND $10::text IS NOT NULL THEN now() END, $14::text) \
          ON CONFLICT (source, capability, external_key) DO NOTHING \
          RETURNING {COLS}"
     ))
@@ -418,6 +434,7 @@ pub async fn create_task(pool: &PgPool, new: &NewTask<'_>) -> anyhow::Result<Cre
     .bind(external_key(new.external_id))
     .bind(new.id)
     .bind(new.source)
+    .bind(new.origin_tool.filter(|t| crate::rbac::safe_tool_name(t)))
     .fetch_optional(&mut *tx)
     .await?;
     let outcome = match inserted {
@@ -1174,4 +1191,81 @@ pub async fn record_capability_notify_failure(pool: &PgPool, id: TaskId) -> anyh
     .bind(id.0)
     .fetch_one(pool)
     .await?)
+}
+
+/// One progress update per task per this long (G7). The DATABASE clock decides, so two coordinators cannot disagree.
+pub const PROGRESS_MIN_INTERVAL_SECS: i64 = 10;
+
+#[derive(Debug)]
+pub enum ProgressOutcome {
+    Recorded(TaskRow),
+    /// The previous update on this task is younger than `PROGRESS_MIN_INTERVAL_SECS`; whole seconds, at least 1.
+    RateLimited {
+        retry_after_secs: u64,
+    },
+    /// Not `running`, or past its deadline (G14: the row is NOT transitioned here, the sweeper owns that).
+    NotRunning,
+    /// Unknown id, another capability's id, or a `source = job` row (the caller passes `source = "capability"`).
+    NotFound,
+}
+
+/// Stores the capability's progress note on a RUNNING task. One transaction shaped like `complete_task`: lock the row by
+/// `(source, capability, external_key)`; not running -> `NotRunning`; then ONE guarded `UPDATE` (still running, deadline in
+/// the future, previous note older than the interval). Zero rows means the guard failed: the deadline and the interval are read
+/// back from the locked row, deadline first (a past-deadline row with a fresh note is `NotRunning`, never `RateLimited`).
+/// The row lock serialises concurrent updates: one wins, the other is `RateLimited`. A NUL in `note` becomes U+FFFD.
+pub async fn record_progress(
+    pool: &PgPool,
+    source: &str,
+    capability: &str,
+    external_id: &str,
+    note: &str,
+) -> anyhow::Result<ProgressOutcome> {
+    let note = scrub_nul_str(note);
+    let mut tx = pool.begin().await?;
+    let locked: Option<TaskRowRaw> = sqlx::query_as(&format!(
+        "SELECT {COLS} FROM task WHERE source = $1 AND capability = $2 AND external_key = $3 FOR UPDATE"
+    ))
+    .bind(source)
+    .bind(capability)
+    .bind(external_key(external_id))
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(locked) = locked else {
+        return Ok(ProgressOutcome::NotFound);
+    };
+    let row = TaskRow::try_from(locked)?;
+    if row.status != TaskStatus::Running {
+        return Ok(ProgressOutcome::NotRunning);
+    }
+    let updated: Option<TaskRowRaw> = sqlx::query_as(&format!(
+        "UPDATE task SET progress_note = $2, progress_at = now() \
+         WHERE id = $1 AND status = 'running' AND deadline_at > now() \
+           AND (progress_at IS NULL OR progress_at <= now() - $3::bigint * interval '1 second') \
+         RETURNING {COLS}"
+    ))
+    .bind(row.id.0)
+    .bind(note.as_ref())
+    .bind(PROGRESS_MIN_INTERVAL_SECS)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(done) = updated {
+        tx.commit().await?;
+        return Ok(ProgressOutcome::Recorded(TaskRow::try_from(done)?));
+    }
+    let (past_deadline, wait): (bool, Option<i64>) = sqlx::query_as(
+        "SELECT deadline_at <= now(), \
+                CEIL(EXTRACT(EPOCH FROM (progress_at + $2::bigint * interval '1 second' - now())))::bigint \
+         FROM task WHERE id = $1",
+    )
+    .bind(row.id.0)
+    .bind(PROGRESS_MIN_INTERVAL_SECS)
+    .fetch_one(&mut *tx)
+    .await?;
+    if past_deadline {
+        return Ok(ProgressOutcome::NotRunning);
+    }
+    Ok(ProgressOutcome::RateLimited {
+        retry_after_secs: wait.unwrap_or(1).max(1) as u64,
+    })
 }

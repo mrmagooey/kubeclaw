@@ -2763,6 +2763,20 @@ async fn mcp_charges_tool_invocation_against_sub_and_shares_the_turn_budget_with
     assert!(msg(&v).starts_with("quota_exceeded"));
 }
 
+/// G2: the gateway `/mcp` route authorizes `capability:<callee>` at capability level; a per-tool grant does not open it.
+#[tokio::test]
+async fn a_per_tool_principal_cannot_reach_the_capability_through_the_gateway_mcp() {
+    let (gw, _rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &[]).await;
+    grant(&gw.pool, "user", &svc.to_string(), "capability:echo/a").await;
+    let (s, v) = call(&gw, &tok, "echo__a").await;
+    assert_eq!(s, 403, "{v}");
+    assert!(msg(&v).starts_with("not_permitted"), "{v}");
+    // Positive control: the capability-level grant opens it.
+    grant(&gw.pool, "user", &svc.to_string(), "capability:echo").await;
+    assert_eq!(call(&gw, &tok, "echo__a").await.0, 200);
+}
+
 /// A transport failure to the callee is an `isError` result with a FIXED message (no internal detail); a dead turn is 401.
 #[tokio::test]
 async fn a_callee_transport_error_is_a_fixed_iserror_and_a_dead_turn_is_401() {
@@ -5738,6 +5752,7 @@ async fn new_task(gw: &Gw, user: Uuid, ext: &str) -> kubeclaw_store::task::TaskI
             description: "d",
             deadline_seconds: 3600,
             refuse: None,
+            origin_tool: None,
         },
     )
     .await

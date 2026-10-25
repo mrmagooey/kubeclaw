@@ -81,8 +81,8 @@ pub async fn erase_principal_rows(
     c.tasks_scrubbed = sqlx::query(
         "UPDATE task SET description = '[erased]', \
                 result_preview = CASE WHEN result_preview IS NULL THEN NULL ELSE '[erased]' END, \
-                result_content = NULL, conversation_ref = 'erased:principal' \
-         WHERE principal = $1 AND (description <> '[erased]' OR result_content IS NOT NULL OR conversation_ref <> 'erased:principal')",
+                result_content = NULL, progress_note = NULL, conversation_ref = 'erased:principal' \
+         WHERE principal = $1 AND (description <> '[erased]' OR result_content IS NOT NULL OR progress_note IS NOT NULL OR conversation_ref <> 'erased:principal')",
     )
     .bind(user)
     .execute(&mut *tx)

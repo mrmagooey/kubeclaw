@@ -518,3 +518,122 @@ async fn both_task_tools_are_gated_by_user_and_channel_grants_and_the_unverified
         .await
         .unwrap());
 }
+
+#[tokio::test]
+async fn list_tasks_shows_progress_and_progress_at_for_running_and_finished_tasks() {
+    let t = world().await;
+    let running = make(&t, t.alice, "c1", "running", None).await;
+    let done = make(&t, t.alice, "c1", "done", None).await;
+    for ext in ["running", "done"] {
+        match task::record_progress(
+            &t.pool,
+            "capability",
+            "echo",
+            ext,
+            &format!("note of {ext}"),
+        )
+        .await
+        .unwrap()
+        {
+            task::ProgressOutcome::Recorded(_) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    task::complete_task(
+        &t.pool,
+        "capability",
+        "echo",
+        "done",
+        &json!([{"type":"text","text":"r"}]),
+        false,
+    )
+    .await
+    .unwrap();
+    let list = ListTasksBuiltin::new(t.pool.clone());
+    let v = list
+        .call(&ctx_for(t.alice, "c1", t.conv), json!({}), META)
+        .await
+        .unwrap();
+    let by_id = |id: &task::TaskId| {
+        v["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["id"] == id.0.to_string())
+            .unwrap()
+            .clone()
+    };
+    for (id, ext) in [(&running.id, "running"), (&done.id, "done")] {
+        let x = by_id(id);
+        assert_eq!(x["progress"], format!("note of {ext}"), "{x}");
+        assert!(x["progress_at"].as_str().is_some(), "{x}");
+    }
+    assert_eq!(
+        by_id(&done.id)["status"],
+        "completed",
+        "a finished task keeps its last note"
+    );
+}
+
+#[tokio::test]
+async fn list_tasks_progress_is_null_for_a_job_task_and_for_a_task_with_no_note() {
+    let t = world().await;
+    make(&t, t.alice, "c1", "plain", None).await;
+    let job_id = uuid::Uuid::new_v4();
+    let ext = task::job_external_id(job_id);
+    match task::create_task(
+        &t.pool,
+        &task::NewTask {
+            source: "job",
+            id: Some(job_id),
+            global_cap: Some(100),
+            capability: "scan",
+            external_id: &ext,
+            principal: t.alice,
+            channel_instance: "chan-1",
+            conversation_ref: "c1",
+            conversation_id: t.conv.0,
+            origin_turn_id: "turn-1",
+            description: "background tool scan",
+            deadline_seconds: 3600,
+            refuse: None,
+            origin_tool: None,
+        },
+    )
+    .await
+    .unwrap()
+    {
+        task::CreateOutcome::Created(_) => {}
+        other => panic!("{other:?}"),
+    }
+    let list = ListTasksBuiltin::new(t.pool.clone());
+    let v = list
+        .call(&ctx_for(t.alice, "c1", t.conv), json!({}), META)
+        .await
+        .unwrap();
+    assert_eq!(v["tasks"].as_array().unwrap().len(), 2);
+    for x in v["tasks"].as_array().unwrap() {
+        assert!(x["progress"].is_null() && x["progress_at"].is_null(), "{x}");
+    }
+}
+
+#[tokio::test]
+async fn list_tasks_does_not_show_another_conversations_progress() {
+    let t = world().await;
+    make(&t, t.alice, "c1", "mine", None).await;
+    make(&t, t.alice, "c2", "elsewhere", None).await;
+    match task::record_progress(&t.pool, "capability", "echo", "elsewhere", "SECRET NOTE")
+        .await
+        .unwrap()
+    {
+        task::ProgressOutcome::Recorded(_) => {}
+        other => panic!("{other:?}"),
+    }
+    let list = ListTasksBuiltin::new(t.pool.clone());
+    let v = list
+        .call(&ctx_for(t.alice, "c1", t.conv), json!({}), META)
+        .await
+        .unwrap();
+    assert!(!v.to_string().contains("SECRET NOTE"), "{v}");
+    assert_eq!(v["tasks"].as_array().unwrap().len(), 1);
+}

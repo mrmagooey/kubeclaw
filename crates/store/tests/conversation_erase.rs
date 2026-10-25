@@ -639,3 +639,24 @@ async fn owned_conversation_ids_lists_only_that_owners_conversations() {
         vec![r1.id.0]
     );
 }
+
+#[tokio::test]
+async fn conversation_erase_nulls_the_progress_note_and_keeps_its_time() {
+    let (pool, _c) = db().await;
+    insert_channel(&pool, "chan-a").await;
+    let (conv, _) = conv_with_attachment(&pool, "chan-a", REF, b"x").await;
+    let t = insert_task(&pool, "t-note", "chan-a", REF, Some(conv), "running").await;
+    sqlx::query("UPDATE task SET progress_note = 'indexing', progress_at = now() WHERE id = $1")
+        .bind(t)
+        .execute(&pool)
+        .await
+        .unwrap();
+    erase(&pool, "chan-a", REF).await.unwrap().unwrap();
+    let (note, kept_time): (Option<String>, bool) =
+        sqlx::query_as("SELECT progress_note, progress_at IS NOT NULL FROM task WHERE id = $1")
+            .bind(t)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!((note, kept_time), (None, true));
+}

@@ -173,7 +173,7 @@ fn limits_of_the_contract_are_documented() {
     let start = guide.find("## 5j. What KubeClaw does not do for you").expect("update docs/capability-author-guide.md: section 5j is gone");
     let section = &guide[start..guide.find("## 6. What to expect").unwrap()];
     assert_mentions("docs/capability-author-guide.md section 5j", section, &[
-        "per capability, not per tool", "`capability:<name>`", "separate capabilities",
+        "per capability or per tool", "`capability:<name>`", "`capability:<name>/<tool>`",
         "no user claims", "different users", "refuse at call time",
         "always shared", "Per-user credentials are the exception", "`user_credentials`",
         "Principal-lifecycle events are opt-in and not retroactive", "retention policy", "next turn is refused",

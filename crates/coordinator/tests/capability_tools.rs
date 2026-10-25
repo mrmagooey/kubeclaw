@@ -17,7 +17,8 @@ use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
 use kubeclaw_coordinator::turn::tools::visible_tool_list;
 use kubeclaw_coordinator::turn::{run_turn, OutboundSink, TurnContext, TurnDeps};
 use kubeclaw_coordinator::{CallResult, CapabilityClient, FakeCapability, McpTool, RouteOutcome};
-use kubeclaw_policy::SqlPolicyEngine;
+use common::grant_role;
+use kubeclaw_policy::{AuthzRequest, Decision, PermissionSet, PolicyEngine, SqlPolicyEngine};
 use kubeclaw_store::conversation::load_or_create_conversation;
 use kubeclaw_store::PrincipalId;
 use sqlx::PgPool;
@@ -745,4 +746,341 @@ async fn truncation_marker_is_ignored_on_an_error_result() {
     let (_, blocks) = run_search_batch(fake, &["toolu_A"]).await;
     assert_eq!(blocks[0]["is_error"], true);
     assert!(!blocks[0]["content"].as_str().unwrap().contains("truncated"));
+}
+
+// ---- per-tool grants (docs/specs/2026-10-24-v2-tool-grants-and-task-progress.md 4.3) ----
+
+const HEALTH_OFF: fn() -> kubeclaw_coordinator::capability::health::CapabilityHealth =
+    kubeclaw_coordinator::capability::health::CapabilityHealth::disabled;
+
+/// (resource, verdict) of every `capability:*` authorization row for `p`, oldest first.
+async fn cap_audit(pool: &PgPool, p: &PrincipalId) -> Vec<(String, String)> {
+    sqlx::query_as(
+        "SELECT resource, verdict FROM authz_audit WHERE principal = $1 AND resource LIKE 'capability:%' ORDER BY id",
+    )
+    .bind(p.0)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// How many `list_tools` calls the fake saw (an empty tool name marks a listing).
+fn listings(fake: &FakeCapability) -> usize {
+    fake.calls().iter().filter(|c| c.2.is_empty()).count()
+}
+
+async fn names_for(
+    pool: &PgPool,
+    principal: PrincipalId,
+    chan: &str,
+    fake: &dyn CapabilityClient,
+) -> Vec<String> {
+    let conv = load_or_create_conversation(pool, chan, "thread-1").await.unwrap();
+    let ctx = test_ctx(conv, principal, chan);
+    let visible = visible_tool_list(
+        pool,
+        &SqlPolicyEngine::new(pool.clone()),
+        &ctx,
+        &[],
+        fake,
+        Some(&KeyRing::generate("test")),
+        TTL,
+        &HEALTH_OFF(),
+    )
+    .await
+    .unwrap();
+    let mut names: Vec<String> =
+        visible.iter().map(|v| v.name.clone()).filter(|n| n.contains("__")).collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn a_capability_level_grant_lists_every_tool_with_one_listing_audit_row_per_capability() {
+    let (pool, _c) = test_pool().await;
+    let p = insert_user(&pool, "dana").await;
+    insert_channel(&pool, "chan-d").await;
+    seed_capability(&pool, "echo", "http://echo.test/mcp", &[]).await;
+    grant(&pool, &p, "chan-d", "capability:echo").await;
+    let fake = FakeCapability::new(vec![tool("echo"), tool("whoami")], HashMap::new());
+    assert_eq!(names_for(&pool, p, "chan-d", &fake).await, ["echo__echo", "echo__whoami"]);
+    // Unchanged audit volume: exactly the one capability-level row, and no per-tool listing rows.
+    assert_eq!(cap_audit(&pool, &p).await, [("capability:echo".to_string(), "allow".to_string())]);
+}
+
+#[tokio::test]
+async fn a_per_tool_grant_lists_only_that_tool() {
+    let (pool, _c) = test_pool().await;
+    let p = insert_user(&pool, "erin2").await;
+    insert_channel(&pool, "chan-p").await;
+    seed_capability(&pool, "echo", "http://echo.test/mcp", &[]).await;
+    grant(&pool, &p, "chan-p", "capability:echo/echo").await;
+    let fake = FakeCapability::new(vec![tool("echo"), tool("whoami")], HashMap::new());
+    assert_eq!(names_for(&pool, p, "chan-p", &fake).await, ["echo__echo"]);
+    let rows = cap_audit(&pool, &p).await;
+    let row = |r: &str, v: &str| (r.to_string(), v.to_string());
+    assert_eq!(
+        rows,
+        [
+            row("capability:echo", "deny"),
+            row("capability:echo/echo", "allow"),
+            row("capability:echo/whoami", "deny"),
+        ],
+        "one capability deny plus one row per safe-named tool"
+    );
+}
+
+#[tokio::test]
+async fn a_principal_with_no_grant_at_any_level_is_never_dialled() {
+    let (pool, _c) = test_pool().await;
+    let none = insert_user(&pool, "nobody").await;
+    let per_tool = insert_user(&pool, "pertool").await;
+    insert_channel(&pool, "chan-n").await;
+    seed_capability(&pool, "echo", "http://echo.test/mcp", &[]).await;
+    grant(&pool, &per_tool, "chan-n", "capability:echo/echo").await;
+    let fake = FakeCapability::new(vec![tool("echo")], HashMap::new());
+    assert!(names_for(&pool, none, "chan-n", &fake).await.is_empty());
+    assert_eq!(listings(&fake), 0, "no grant at any level: the capability is never dialled");
+    // Positive control: the per-tool principal makes the listing happen.
+    assert_eq!(names_for(&pool, per_tool, "chan-n", &fake).await, ["echo__echo"]);
+    assert_eq!(listings(&fake), 1);
+}
+
+#[tokio::test]
+async fn the_per_tool_checks_are_made_only_when_the_capability_level_check_is_denied_and_a_tool_grant_exists() {
+    let (pool, _c) = test_pool().await;
+    let level = insert_user(&pool, "level").await;
+    let per_tool = insert_user(&pool, "pertool2").await;
+    let elsewhere = insert_user(&pool, "elsewhere").await;
+    insert_channel(&pool, "chan-o").await;
+    seed_capability(&pool, "echo", "http://echo.test/mcp", &[]).await;
+    seed_capability(&pool, "other", "http://other.test/mcp", &[]).await;
+    grant(&pool, &level, "chan-o", "capability:echo").await;
+    grant(&pool, &per_tool, "chan-o", "capability:echo/echo").await;
+    grant(&pool, &elsewhere, "chan-o", "capability:other/x").await;
+    let fake = FakeCapability::new(vec![tool("echo"), tool("whoami")], HashMap::new());
+    names_for(&pool, level, "chan-o", &fake).await;
+    names_for(&pool, per_tool, "chan-o", &fake).await;
+    names_for(&pool, elsewhere, "chan-o", &fake).await;
+    let slashes = |rows: &[(String, String)], cap: &str| {
+        rows.iter().filter(|(r, _)| r.starts_with(&format!("capability:{cap}/"))).count()
+    };
+    assert_eq!(slashes(&cap_audit(&pool, &level).await, "echo"), 0);
+    assert!(slashes(&cap_audit(&pool, &per_tool).await, "echo") > 0);
+    // A tool grant of ANOTHER capability does not trigger per-tool checks (or a dial) for `echo`.
+    let rows = cap_audit(&pool, &elsewhere).await;
+    assert_eq!(slashes(&rows, "echo"), 0, "{rows:?}");
+    assert!(rows.contains(&("capability:echo".to_string(), "deny".to_string())));
+}
+
+#[tokio::test]
+async fn a_tool_with_a_name_outside_the_safe_charset_is_hidden_from_a_per_tool_principal_and_shown_to_a_capability_level_one() {
+    let (pool, _c) = test_pool().await;
+    let level = insert_user(&pool, "level3").await;
+    let per_tool = insert_user(&pool, "pertool3").await;
+    insert_channel(&pool, "chan-u").await;
+    seed_capability(&pool, "echo", "http://echo.test/mcp", &[]).await;
+    grant(&pool, &level, "chan-u", "capability:echo").await;
+    grant(&pool, &per_tool, "chan-u", "capability:echo/echo").await;
+    // `Query` is a valid MODEL name (`echo__Query`) with no per-tool resource.
+    let fake = FakeCapability::new(vec![tool("echo"), tool("Query")], HashMap::new());
+    assert_eq!(names_for(&pool, level, "chan-u", &fake).await, ["echo__Query", "echo__echo"]);
+    assert_eq!(names_for(&pool, per_tool, "chan-u", &fake).await, ["echo__echo"]);
+    // Spec test `a_tool_with_an_unsafe_name_is_dropped_without_a_second_authorize_call` (I3) is this assertion: dropped WITHOUT a second authorize call: one capability deny row + one row for the safe tool only.
+    assert_eq!(cap_audit(&pool, &per_tool).await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_channel_ceiling_of_a_tool_resource_narrows_a_capability_wildcard_grant() {
+    let (pool, _c) = test_pool().await;
+    let p = insert_user(&pool, "ceil").await;
+    insert_channel(&pool, "chan-k").await;
+    seed_capability(&pool, "echo", "http://echo.test/mcp", &[]).await;
+    // The USER holds the wildcard; only the CHANNEL ceiling is tool-level. The raw grants name no tool of `echo`,
+    // so the pre-check must also treat "raw grants cover capability:echo" as a reason to try per-tool checks.
+    grant_role(&pool, "user", &p.0.to_string(), "invoke", "capability:*").await;
+    grant_role(&pool, "channel_instance", "chan-k", "invoke", "capability:echo/echo").await;
+    let fake = FakeCapability::new(vec![tool("echo"), tool("whoami")], HashMap::new());
+    assert_eq!(names_for(&pool, p, "chan-k", &fake).await, ["echo__echo"]);
+}
+
+/// Wraps the SQL engine; denies one resource from its SECOND check on, so a tool is listed (check 1) and then refused at
+/// step 9 (check 2): a grant revoked between listing and call, deterministically.
+struct RevokeAfterListing {
+    inner: SqlPolicyEngine,
+    resource: &'static str,
+    seen: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl PolicyEngine for RevokeAfterListing {
+    async fn authorize(&self, req: &AuthzRequest) -> anyhow::Result<Decision> {
+        if req.resource.0 == self.resource
+            && self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1
+        {
+            return Ok(Decision::Deny { reason: "revoked".into() });
+        }
+        self.inner.authorize(req).await
+    }
+    async fn effective_grants(&self, p: PrincipalId) -> anyhow::Result<PermissionSet> {
+        self.inner.effective_grants(p).await
+    }
+}
+
+/// One turn in which the model calls `qualified` once; returns the fake and the persisted tool_result blocks.
+async fn one_call_turn(
+    pool: &PgPool,
+    principal: PrincipalId,
+    chan: &str,
+    policy: std::sync::Arc<dyn PolicyEngine>,
+    fake: std::sync::Arc<FakeCapability>,
+    qualified: &str,
+) -> Vec<serde_json::Value> {
+    let conv = load_or_create_conversation(pool, chan, "thread-1").await.unwrap();
+    let ctx = test_ctx(conv, principal, chan);
+    let llm = FakeLlm::scripted(vec![
+        vec![
+            StreamEvent::ToolCall {
+                id: "call-1".into(),
+                name: qualified.into(),
+                arguments: serde_json::json!({"q": "x"}),
+            },
+            StreamEvent::End { stop_reason: "tool_use".into() },
+        ],
+        vec![
+            StreamEvent::TextDelta("done".into()),
+            StreamEvent::End { stop_reason: "end_turn".into() },
+        ],
+    ]);
+    let deps = TurnDeps {
+        services: Default::default(),
+        background: std::sync::Arc::new(kubeclaw_coordinator::task::background::BackgroundJobs::new(
+            kubeclaw_coordinator::config::BackgroundConfig::default(),
+        )),
+        pool: pool.clone(),
+        policy,
+        llm: std::sync::Arc::new(llm),
+        jobs: std::sync::Arc::new(FakeJobRunner::new(HashMap::new())),
+        outbound: std::sync::Arc::new(NoopSink),
+        builtins: vec![],
+        capabilities: fake,
+        keyring: Some(KeyRing::generate("test")),
+        capability_token_ttl: TTL,
+        identity_token_max_bytes:
+            kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
+        model: "test-model".to_string(),
+        context_window_tokens: 200_000,
+        default_system_prompt: None,
+        live_turns: Default::default(),
+        turn_control: Default::default(),
+        oidc: None,
+        admin_oidc_audience: None,
+        matrix: None,
+        signed_webhook: None,
+        health: HEALTH_OFF(),
+    };
+    tokio::time::timeout(Duration::from_secs(10), run_turn(&deps, ctx, Some("hi".into()), Vec::new()))
+        .await
+        .expect("run_turn must not hang")
+        .expect("run_turn");
+    kubeclaw_store::conversation::load_context(pool, conv)
+        .await
+        .unwrap()
+        .messages
+        .iter()
+        .filter(|m| matches!(m.role, kubeclaw_store::conversation::Role::Tool))
+        .flat_map(|m| m.content.as_array().cloned().unwrap_or_default())
+        .collect()
+}
+
+fn calls_of(fake: &FakeCapability) -> usize {
+    fake.calls().iter().filter(|c| !c.2.is_empty()).count()
+}
+
+#[tokio::test]
+async fn step_9_reauthorizes_the_per_tool_resource_and_a_revoked_tool_is_refused_with_the_no_longer_authorized_text() {
+    let (pool, _c) = test_pool().await;
+    let p = insert_user(&pool, "revoke").await;
+    insert_channel(&pool, "chan-r").await;
+    seed_capability(&pool, "echo", "http://echo.test/mcp", &[]).await;
+    grant(&pool, &p, "chan-r", "capability:echo/whoami").await;
+    let mut results = HashMap::new();
+    results.insert(
+        "whoami".to_string(),
+        CallResult { content: serde_json::json!([{"type": "text", "text": "me"}]), is_error: false },
+    );
+    // Control: the unrevoked per-tool principal's call reaches the capability.
+    let fake = std::sync::Arc::new(FakeCapability::new(vec![tool("whoami")], results.clone()));
+    let ok = one_call_turn(
+        &pool, p, "chan-r", std::sync::Arc::new(SqlPolicyEngine::new(pool.clone())), fake.clone(), "echo__whoami",
+    )
+    .await;
+    assert_eq!(calls_of(&fake), 1, "{ok:?}");
+    // Revoked between listing and call.
+    let fake = std::sync::Arc::new(FakeCapability::new(vec![tool("whoami")], results));
+    let policy = std::sync::Arc::new(RevokeAfterListing {
+        inner: SqlPolicyEngine::new(pool.clone()),
+        resource: "capability:echo/whoami",
+        seen: Default::default(),
+    });
+    let blocks = one_call_turn(&pool, p, "chan-r", policy, fake.clone(), "echo__whoami").await;
+    assert!(
+        blocks.iter().any(|b| b.to_string().contains("tool echo__whoami is no longer authorized for this principal")),
+        "{blocks:?}"
+    );
+    assert_eq!(calls_of(&fake), 0, "a refused call never reaches the capability");
+}
+
+#[tokio::test]
+async fn a_capability_level_grant_calls_are_audited_as_capability_slash_tool() {
+    let (pool, _c) = test_pool().await;
+    let p = insert_user(&pool, "audited").await;
+    insert_channel(&pool, "chan-a2").await;
+    seed_capability(&pool, "echo", "http://echo.test/mcp", &[]).await;
+    grant(&pool, &p, "chan-a2", "capability:echo").await;
+    let mut results = HashMap::new();
+    results.insert(
+        "echo".to_string(),
+        CallResult { content: serde_json::json!([{"type": "text", "text": "hi"}]), is_error: false },
+    );
+    let fake = std::sync::Arc::new(FakeCapability::new(vec![tool("echo")], results));
+    one_call_turn(&pool, p, "chan-a2", std::sync::Arc::new(SqlPolicyEngine::new(pool.clone())), fake.clone(), "echo__echo").await;
+    assert_eq!(calls_of(&fake), 1);
+    let (n, via): (i64, Option<String>) = sqlx::query_as(
+        "SELECT count(*), max(via) FROM authz_audit WHERE principal = $1 AND resource = 'capability:echo/echo' AND verdict = 'allow'",
+    )
+    .bind(p.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((n, via), (1, None), "one per-call row naming the tool; `via` unchanged (NULL)");
+}
+
+#[tokio::test]
+async fn a_collision_between_two_capabilities_is_resolved_after_the_per_tool_filter() {
+    // Capability `a` offering `b__c` and capability `a__b` offering `c` both qualify to `a__b__c`
+    // (the setup of `two_capabilities_producing_the_same_qualified_name_both_lose_it`).
+    let (pool, _c) = test_pool().await;
+    let level = insert_user(&pool, "both").await;
+    let per_tool = insert_user(&pool, "onlya").await;
+    insert_channel(&pool, "chan-c2").await;
+    seed_capability(&pool, "a", "http://a.test/mcp", &[]).await;
+    seed_capability(&pool, "a__b", "http://ab.test/mcp", &[]).await;
+    grant(&pool, &level, "chan-c2", "capability:a").await;
+    grant(&pool, &level, "chan-c2", "capability:a__b").await;
+    grant(&pool, &per_tool, "chan-c2", "capability:a/b__c").await;
+    // `a__b` is reached in PerTool mode (a tool grant on a DIFFERENT tool), so it is dialled and its `c` is filtered out.
+    grant(&pool, &per_tool, "chan-c2", "capability:a__b/other").await;
+    let mut by_endpoint = HashMap::new();
+    by_endpoint.insert("http://a.test/mcp".to_string(), vec![tool("b__c")]);
+    by_endpoint.insert("http://ab.test/mcp".to_string(), vec![tool("c")]);
+    let routing = RoutingCapability { by_endpoint };
+    // A capability-level principal has both producers: offered by neither.
+    let lvl = names_for(&pool, level, "chan-c2", &routing).await;
+    assert!(!lvl.contains(&"a__b__c".to_string()), "{lvl:?}");
+    // The per-tool principal holds `capability:a/b__c` and `capability:a__b/other`: BOTH capabilities are dialled, but `a__b`'s
+    // `c` is not granted and is filtered BEFORE collision detection, so the single surviving producer is offered. Mutation that
+    // must make this fail: run the per-tool filter after pass 2 (both producers would then collide and the name be dropped).
+    let per = names_for(&pool, per_tool, "chan-c2", &routing).await;
+    assert!(per.contains(&"a__b__c".to_string()), "{per:?}");
 }

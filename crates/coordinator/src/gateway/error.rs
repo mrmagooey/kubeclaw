@@ -62,6 +62,10 @@ pub enum Reason {
     /// engine's own audit-write failure). Fails the WHOLE exchange closed: no delegation, no broker token. It is never
     /// "not granted" and never "granted" (SD10).
     CredentialCheckUnavailable,
+    /// Task progress: the previous update on this task is younger than 10 s; `Retry-After` is rendered (whole seconds, >= 1).
+    TaskProgressRateLimited {
+        retry_after_secs: u64,
+    },
 }
 
 impl Reason {
@@ -205,6 +209,11 @@ impl Reason {
                 "rate_limit_error",
                 "exchange_rate_limited: too many exchange attempts; see retry-after",
             ),
+            Reason::TaskProgressRateLimited { .. } => (
+                S::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "task_progress_rate_limited: at most one progress update per task every 10 seconds; see retry-after",
+            ),
             Reason::TokenReviewUnavailable => (
                 S::SERVICE_UNAVAILABLE,
                 "api_error",
@@ -279,16 +288,15 @@ impl Reason {
             | BodyTooLarge
             | TaskNotRunning => "invalid_request_error",
             DepthExceeded | PrincipalDisabled | ViaUnknown | NotDeclared | NotPermitted
-            | HookNotCallable
-            | ApprovalRequired
-            | WrongKind
-            | AnonymousDenied
-            | TargetUnknown => "permission_error",
+            | HookNotCallable | ApprovalRequired | WrongKind | AnonymousDenied | TargetUnknown => {
+                "permission_error"
+            }
             NotFound | OperationNotConfigured => "not_found_error",
             BudgetExceeded
             | TaskBudgetExceeded
             | QuotaExceeded { .. }
             | ExchangeRateLimited { .. }
+            | TaskProgressRateLimited { .. }
             | ConcurrencyCap => "rate_limit_error",
             UpstreamTransport
             | UpstreamResponseTooLarge
@@ -323,7 +331,8 @@ impl Reason {
                 .into_response(),
         };
         if let Reason::QuotaExceeded { retry_after_secs }
-        | Reason::ExchangeRateLimited { retry_after_secs } = self
+        | Reason::ExchangeRateLimited { retry_after_secs }
+        | Reason::TaskProgressRateLimited { retry_after_secs } = self
         {
             resp.headers_mut()
                 .insert(RETRY_AFTER, HeaderValue::from(retry_after_secs));
@@ -788,6 +797,14 @@ mod tests {
                 "server_error",
                 "credential_check_unavailable",
             ),
+            (
+                Reason::TaskProgressRateLimited {
+                    retry_after_secs: 3,
+                },
+                S::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "task_progress_rate_limited",
+            ),
         ];
         // Exhaustiveness guard: this `match` has no wildcard, so a new `Reason` variant fails to
         // compile here until it is given an index AND a row in the table above.
@@ -828,12 +845,13 @@ mod tests {
             Reason::TokenReviewUnavailable => 33,
             Reason::CredentialCheckUnavailable => 34,
             Reason::ApprovalRequired => 35,
+            Reason::TaskProgressRateLimited { .. } => 36,
         };
         let mut covered: Vec<usize> = rows.iter().map(|r| index(&r.0)).collect();
         covered.sort_unstable();
         assert_eq!(
             covered,
-            (0..36).collect::<Vec<_>>(),
+            (0..37).collect::<Vec<_>>(),
             "every Reason has exactly one row"
         );
         for (reason, status, ty, code) in rows {
@@ -844,7 +862,9 @@ mod tests {
                 has_retry,
                 matches!(
                     reason,
-                    Reason::QuotaExceeded { .. } | Reason::ExchangeRateLimited { .. }
+                    Reason::QuotaExceeded { .. }
+                        | Reason::ExchangeRateLimited { .. }
+                        | Reason::TaskProgressRateLimited { .. }
                 ),
                 "{reason:?}"
             );
@@ -906,5 +926,25 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["type"],
             "error"
         );
+    }
+
+    #[tokio::test]
+    async fn task_progress_rate_limited_renders_429_with_retry_after_in_both_envelopes() {
+        const M: &str = "task_progress_rate_limited: at most one progress update per task every 10 seconds; see retry-after";
+        let r = Reason::TaskProgressRateLimited {
+            retry_after_secs: 7,
+        };
+        assert_eq!(r.code(), "task_progress_rate_limited");
+        for shape in [ErrorShape::Anthropic, ErrorShape::OpenAi] {
+            let resp = r.render(shape);
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(resp.headers().get("retry-after").unwrap(), "7");
+            let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            assert!(
+                text.contains(M) && text.contains("rate_limit_error"),
+                "{shape:?}: {text}"
+            );
+        }
     }
 }

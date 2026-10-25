@@ -84,6 +84,15 @@ impl PermissionSet {
             .iter()
             .any(|g| verb_covers(g.verb, verb) && g.resource.matches(resource))
     }
+
+    /// Does any grant covering `verb` name a resource `capability:<capability>/...`? Read-only helper of the
+    /// per-tool listing pre-check. A `capability:*` or `capability:<capability>` grant does NOT make this true.
+    pub fn names_capability_tools(&self, verb: Verb, capability: &str) -> bool {
+        let prefix = format!("capability:{capability}/");
+        self.0
+            .iter()
+            .any(|g| verb_covers(g.verb, verb) && g.resource.0.starts_with(&prefix))
+    }
 }
 
 /// True iff a grant of `held` satisfies a request for `wanted`: the same
@@ -359,6 +368,33 @@ mod dominates_tests {
         assert_eq!(uncovered.verb, Verb::Admin);
         assert_eq!(uncovered.resource.0, "admin:*");
     }
+
+    #[test]
+    fn a_tool_holder_cannot_grant_the_capability() {
+        // Mutation that must make this fail: let `capability:rag/query` match `capability:rag`.
+        let cap = grants(&[(Verb::Invoke, "capability:rag")]);
+        let tool = grants(&[(Verb::Invoke, "capability:rag/query")]);
+        let star = grants(&[(Verb::Invoke, "capability:*")]);
+        assert!(
+            dominates(&cap, &tool),
+            "the capability holder may grant one of its tools"
+        );
+        assert!(
+            !dominates(&tool, &cap),
+            "a tool holder may not grant the capability"
+        );
+        assert_eq!(
+            first_uncovered(&tool, &cap).unwrap().resource.0,
+            "capability:rag"
+        );
+        assert!(dominates(&star, &tool) && dominates(&star, &cap));
+        assert!(!dominates(&cap, &star) && !dominates(&tool, &star));
+        let sibling = grants(&[(Verb::Invoke, "capability:rag/ingest")]);
+        assert!(
+            !dominates(&tool, &sibling),
+            "a tool grant never covers a sibling tool"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -556,6 +592,53 @@ mod tests {
             "SUPERUSER must not exempt a principal from the unverified-channel cap"
         );
         assert!(effective.0.is_empty());
+    }
+
+    #[test]
+    fn effective_narrows_a_capability_grant_to_a_tool_ceiling() {
+        let user = grants(&[(Verb::Invoke, "capability:*")]);
+        let ceiling = grants(&[(Verb::Invoke, "capability:rag/query")]);
+        let effective = PermissionSet::effective(&user, Some(&ceiling));
+        assert!(effective.allows(Verb::Invoke, "capability:rag/query"));
+        assert!(!effective.allows(Verb::Invoke, "capability:rag/ingest"));
+        assert!(!effective.allows(Verb::Invoke, "capability:rag"));
+        // A tool-level user grant under a capability-level ceiling keeps only the tool.
+        let user = grants(&[(Verb::Invoke, "capability:rag/query")]);
+        let ceiling = grants(&[(Verb::Invoke, "capability:rag")]);
+        let effective = PermissionSet::effective(&user, Some(&ceiling));
+        assert!(effective.allows(Verb::Invoke, "capability:rag/query"));
+        assert!(!effective.allows(Verb::Invoke, "capability:rag/ingest"));
+    }
+
+    #[test]
+    fn names_capability_tools_table() {
+        // `capability:*` plus a tool grant: true only for the capability the tool grant names (M8).
+        let mix = grants(&[
+            (Verb::Invoke, "capability:*"),
+            (Verb::Invoke, "capability:c/t"),
+        ]);
+        assert!(mix.names_capability_tools(Verb::Invoke, "c"));
+        assert!(!mix.names_capability_tools(Verb::Invoke, "d"));
+        // Wildcard and capability-level grants alone do not name tools.
+        assert!(
+            !grants(&[(Verb::Invoke, "capability:*")]).names_capability_tools(Verb::Invoke, "c")
+        );
+        assert!(
+            !grants(&[(Verb::Invoke, "capability:c")]).names_capability_tools(Verb::Invoke, "c")
+        );
+        // A tool grant of another capability, or a string-prefix sibling, does not count.
+        let other = grants(&[(Verb::Invoke, "capability:d/t")]);
+        assert!(!other.names_capability_tools(Verb::Invoke, "c"));
+        let sibling = grants(&[(Verb::Invoke, "capability:c2/t")]);
+        assert!(!sibling.names_capability_tools(Verb::Invoke, "c"));
+        // Kind boundary.
+        assert!(!grants(&[(Verb::Invoke, "tool:c/t")]).names_capability_tools(Verb::Invoke, "c"));
+        // Verbs: invoke does not satisfy read; admin implies read.
+        let g = grants(&[(Verb::Invoke, "capability:c/t")]);
+        assert!(g.names_capability_tools(Verb::Invoke, "c"));
+        assert!(!g.names_capability_tools(Verb::Read, "c"));
+        let admin = grants(&[(Verb::Admin, "capability:c/t")]);
+        assert!(admin.names_capability_tools(Verb::Read, "c"));
     }
 }
 

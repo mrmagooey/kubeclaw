@@ -988,6 +988,7 @@ pub async fn create_task_row(
             description: &format!("task {external_id}"),
             deadline_seconds: 3600,
             refuse,
+            origin_tool: None,
         },
     )
     .await
@@ -1082,6 +1083,7 @@ pub async fn create_job_row(
             description: &format!("background tool {tool}"),
             deadline_seconds: 3600,
             refuse,
+            origin_tool: None,
         },
     )
     .await

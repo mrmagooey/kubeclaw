@@ -246,3 +246,112 @@ fn a_capability_hook_is_never_offered_to_the_model() -> Result<()> {
 
     Ok(())
 }
+
+// ---------- per-tool grants (docs/specs/2026-10-24-v2-tool-grants-and-task-progress.md) ----------
+
+struct Rig {
+    adapter: ChannelHttpProcess,
+    _coord_pf: PortForward,
+    principal: String,
+    /// `max(authz_audit.id)` taken after seeding, before any turn: only later rows count.
+    audit_after_id: i64,
+}
+
+/// One user holding `grants` on its own channel, with `echo` registered (declaring `hooks`).
+fn rig(channel: &str, user: &str, grants: &[&str], hooks: &[&str]) -> Result<Rig> {
+    wait_for_capability_echo()?;
+    let credential = seed_e2e_fixture_with_capability(channel, user, grants, &[("echo", CAPABILITY_ENDPOINT, hooks)])?;
+    let principal = principal_uuid(user)?;
+    let credential_file = write_credential_file(channel, &credential);
+    let binary = channel_http_binary()?;
+    let coord_pf = PortForward::start("coordinator", 9000)?;
+    let adapter = ChannelHttpProcess::start(
+        &binary,
+        &format!("http://127.0.0.1:{}", coord_pf.local_port),
+        channel,
+        &credential_file,
+    )?;
+    let audit_after_id = psql_scalar("SELECT coalesce(max(id), 0) FROM authz_audit")?
+        .parse::<i64>()
+        .context("max(authz_audit.id)")?;
+    Ok(Rig { adapter, _coord_pf: coord_pf, principal, audit_after_id })
+}
+
+fn audit_count(r: &Rig, resource: &str, verdict: &str) -> Result<i64> {
+    let (principal, after) = (&r.principal, r.audit_after_id);
+    psql_scalar(&format!(
+        "SELECT count(*) FROM authz_audit WHERE id > {after} AND principal = '{principal}' AND resource = '{resource}' AND verdict = '{verdict}'"
+    ))?
+    .parse::<i64>()
+    .context("count(authz_audit)")
+}
+
+#[test]
+fn a_per_tool_grant_runs_the_granted_tool_and_the_ungranted_tool_is_not_offered() -> Result<()> {
+    ensure_control_plane()?;
+    let _ring = broker_and_coordinator();
+    let pid = std::process::id();
+    let r = rig(&format!("http-e2e-pertool-{pid}"), &format!("pertool-user-{pid}"), &["capability:echo/echo"], &[])?;
+    // The control: the granted tool runs and the capability verified the pinned principal.
+    let ok = r.adapter.say("e2e-user", "conv-pt", "CALL_TOOL:echo__echo:{\"text\":\"hi\"}", "pt-1")?;
+    assert!(ok.contains("hi") && ok.contains(&r.principal), "granted tool must run: {ok}");
+    // The ungranted tool was never offered to the model, so the turn reports an unknown tool.
+    let refused = r.adapter.say("e2e-user", "conv-pt", "CALL_TOOL:echo__whoami:{}", "pt-2")?;
+    assert!(
+        refused.to_lowercase().contains("unknown tool"),
+        "an ungranted tool must not be offered (same leniency as the sibling test in this file): {refused}"
+    );
+    assert!(audit_count(&r, "capability:echo/echo", "allow")? >= 1);
+    assert!(audit_count(&r, "capability:echo/whoami", "deny")? >= 1, "the per-tool deny is audited");
+    Ok(())
+}
+
+#[test]
+fn a_capability_level_grant_still_calls_every_tool_and_audits_the_per_tool_resource() -> Result<()> {
+    ensure_control_plane()?;
+    let _ring = broker_and_coordinator();
+    let pid = std::process::id();
+    let r = rig(&format!("http-e2e-levelgrant-{pid}"), &format!("levelgrant-user-{pid}"), &["capability:echo"], &[])?;
+    let a = r.adapter.say("e2e-user", "conv-lg", "CALL_TOOL:echo__echo:{\"text\":\"hi\"}", "lg-1")?;
+    assert!(a.contains("hi"), "{a}");
+    let b = r.adapter.say("e2e-user", "conv-lg", "CALL_TOOL:echo__whoami:{}", "lg-2")?;
+    // `whoami` returns the channel-trust claims (not the principal); only a real call produces that object.
+    assert!(
+        b.contains("\"channel_trust\"") && !b.to_lowercase().contains("unknown tool"),
+        "the capability-level grant also calls whoami: {b}"
+    );
+    // Each call's row names the tool (`capability:echo/<tool>`), not just the capability.
+    assert!(audit_count(&r, "capability:echo/echo", "allow")? >= 1);
+    assert!(audit_count(&r, "capability:echo/whoami", "allow")? >= 1);
+    Ok(())
+}
+
+#[test]
+fn a_per_tool_user_gets_no_hook_call() -> Result<()> {
+    ensure_control_plane()?;
+    let _ring = broker_and_coordinator();
+    let pid = std::process::id();
+    let hooks = ["kubeclaw/on_turn_pre"];
+    let level = rig(&format!("http-e2e-hook-level-{pid}"), &format!("hook-level-user-{pid}"), &["capability:echo"], &hooks)?;
+    let per_tool = rig(&format!("http-e2e-hook-pertool-{pid}"), &format!("hook-pertool-user-{pid}"), &["capability:echo/echo"], &hooks)?;
+    // One predicate for both users. If the CONTROL below fails, the log layout differs from this assumption: read the
+    // capability-echo log and adapt this single closure.
+    let hook_logged = |principal: &str, l: &str| l.contains("kubeclaw/on_turn_pre") && l.contains(principal);
+    let level_before = count_matching_log_lines("capability-echo", |l| hook_logged(&level.principal, l))?;
+    let per_tool_before = count_matching_log_lines("capability-echo", |l| hook_logged(&per_tool.principal, l))?;
+    // Order matters: the per-tool turn runs FIRST, so once the later level-user hook line is visible in the (ordered)
+    // pod log, any per-tool hook line would be visible too; kubectl log lag cannot make the negative check vacuous.
+    per_tool.adapter.say("e2e-user", "conv-hp", "CALL_TOOL:echo__echo:{\"text\":\"b\"}", "hp-1")?;
+    level.adapter.say("e2e-user", "conv-hl", "CALL_TOOL:echo__echo:{\"text\":\"a\"}", "hl-1")?;
+    // Control: the capability-level user's hook produced a NEW line (polled; a stale line cannot satisfy it).
+    wait_for_a_new_matching_log_line(
+        "capability-echo",
+        level_before,
+        |l| hook_logged(&level.principal, l),
+        Duration::from_secs(30),
+    )
+    .context("control: the capability-level user's on_turn_pre hook must run")?;
+    let per_tool_after = count_matching_log_lines("capability-echo", |l| hook_logged(&per_tool.principal, l))?;
+    assert_eq!(per_tool_after, per_tool_before, "G2: a per-tool-only user is not covered by the capability's hooks");
+    Ok(())
+}
