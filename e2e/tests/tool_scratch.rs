@@ -190,11 +190,12 @@ fn a_tool_with_no_scratch_mib_gets_a_writable_tmp_with_home_and_tmpdir_pointing_
 fn an_over_limit_tool_is_evicted_and_the_model_sees_killed_evicted() -> Result<()> {
     ensure_control_plane()?;
     let t = Scratch::start()?;
-    // Record the start time BEFORE the watch (truncated to the second: Kubernetes timestamps have second resolution), and
+    // Record the start time BEFORE the watch (truncated to the second: Kubernetes timestamps have second resolution, less a
+    // 5 s margin for host/cluster clock skew; safe because the sweep below deletes this tool's leftover Jobs first), and
     // sweep leftover Jobs of this tool from earlier runs so a stale Evicted pod cannot satisfy the sighting.
     let started_at = {
         use chrono::{SubsecRound, Utc};
-        Utc::now().trunc_subsecs(0)
+        Utc::now().trunc_subsecs(0) - chrono::Duration::seconds(5)
     };
     let swept = kubectl_cmd()
         .args(["-n", NAMESPACE, "delete", "jobs", "-l", &format!("kubeclaw.io/tool={EVICT}"), "--wait=true"])
