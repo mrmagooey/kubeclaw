@@ -609,3 +609,55 @@ async fn cancelling_the_creating_turn_does_not_cancel_its_task() {
         (TaskStatus::Running, Some(conv.0))
     );
 }
+
+/// Drive one turn whose model calls `echo__<raw>`; the capability's tool is named `raw`.
+async fn call_named(w: &W, raw: &str, ext: &str, conv_ref: &str) {
+    let mut results = HashMap::new();
+    results.insert(
+        raw.to_string(),
+        CallResult {
+            content: json!([{"type": "text", "text": "scan started"}]),
+            is_error: false,
+        },
+    );
+    let f = Arc::new(
+        FakeCapability::new(vec![tool(raw)], results)
+            .with_meta(raw, slow_task_meta(ext, 3600, "full scan")),
+    );
+    let id = format!("call-{}", uuid::Uuid::new_v4().simple());
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        tool_call(&id, &format!("echo__{raw}"), json!({})),
+        done(),
+    ]));
+    let deps: TurnDeps = rich_deps(w.pool.clone(), llm, f, Arc::new(RecordingSink::default()));
+    let ctx = turn_ctx(&w.pool, w.principal, "chan-1", conv_ref).await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        run_turn(&deps, ctx, Some("go".into()), Vec::new()),
+    )
+    .await
+    .expect("run_turn must not hang")
+    .expect("run_turn");
+}
+
+#[tokio::test]
+async fn the_task_row_records_the_raw_originating_tool_and_null_for_an_unsafe_name() {
+    let w = world(json!({"tasks": true}), true).await;
+    call_named(&w, "slow_task", "safe-1", "c1").await;
+    let row = task::find_by_external_id(&w.pool, "capability", "echo", "safe-1")
+        .await
+        .unwrap()
+        .expect("a task row");
+    assert_eq!(
+        row.origin_tool.as_deref(),
+        Some("slow_task"),
+        "raw name, not echo__slow_task"
+    );
+    // An unsafe raw name (upper case) is stored as NULL.
+    call_named(&w, "Slow_Task", "unsafe-1", "c2").await;
+    let row = task::find_by_external_id(&w.pool, "capability", "echo", "unsafe-1")
+        .await
+        .unwrap()
+        .expect("a task row for the unsafe-named tool");
+    assert_eq!(row.origin_tool, None);
+}
