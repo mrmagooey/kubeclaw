@@ -30,15 +30,16 @@ Files and environment the Job gets, when the manifest asks for them:
 | the caller's service | env `KUBECLAW_SERVICE_URL` (`<broker origin>/s/<uuid>`), plus the broker token file above | the manifest has `user_services: true` (section 9) |
 | a named operator service | env `KUBECLAW_SERVICE_<NAME>_URL` (name upper-cased, `-` becomes `_`), plus the broker token file | `credentials` names an operator service (section 9) |
 | attachments | under `workspace` | `needs_workspace` |
+| scratch space | directory `/tmp`, a private disk-backed emptyDir; env `HOME=/tmp` and `TMPDIR=/tmp` | every tool Job |
 
-The Job runs as uid 65532, with a read-only-friendly security context and no Kubernetes API token.
+The Job runs as uid 65532, with a read-only-friendly security context and no Kubernetes API token. The root filesystem is read-only; `/tmp` is the only writable path besides `workspace`.
 
 ## 2. The manifest
 
 Schema: `crates/proto/schemas/manifest-tool.schema.json`. Required: `name` (`^[a-z0-9_]+$`), `image`
 (`...@sha256:<64 hex>`), `description`, `args_json_schema`, `credentials`, `timeout_seconds` (1..3600) and
 `needs_workspace`. Optional: `resources`, `identity_claims`, `uses` (`llm`, `embeddings`, `chat`, `capabilities`),
-`background`, `requires_approval` and `user_services` (section 9).
+`background`, `requires_approval`, `scratch_mib` and `user_services` (section 9).
 
 ### `background`
 
@@ -150,6 +151,10 @@ What the model sees when the call does not run (an error tool result, the turn c
   `no_user`, `args_too_large`, `prompt_failed`, `repeat_declined`); arguments and codes are never recorded.
 * **Not a grant.** Approval never widens what the user may call; it is checked after authorization.
 
+### `scratch_mib`
+
+An integer from 1 to 65536: the MiB of private writable disk the Job gets at `/tmp`. When absent it is 256. The operator caps it with `KUBECLAW_TOOL_SCRATCH_MAX_MIB` (default 2048): a larger value is stored as submitted, the registration response carries the warning `scratch_mib <n> exceeds the operator ceiling <m>; the tool will get <m> MiB`, and the Job gets the ceiling. A ceiling below 256 caps the default too. There is no way to ask for no scratch.
+
 ## 3. The contract is unchanged
 
 * stdin: one JSON invocation. Exit 0 and print exactly ONE JSON value on the log.
@@ -227,6 +232,16 @@ cancelled task. Start failures after the task exists (the Job cannot be created,
 stdin within `KUBECLAW_BACKGROUND_JOB_START_SECONDS`, 300 by default) fail the task: they are delivered as the follow-up
 `failed` result, never as a turn error. `tool.resources` times the cap times the deadline is the operator's
 `ResourceQuota` problem, not a limit the platform enforces.
+
+### Scratch space
+
+Every tool Job, foreground and background, has a writable `/tmp` (an emptyDir on the node's disk, sized by `scratch_mib`), and `HOME` and `TMPDIR` point at it. `HOME` and `TMPDIR` are reserved: the coordinator appends them last, so they win over a same-named catalog `base_url_envs` entry.
+
+- Exceeding the limit does not fail the write with ENOSPC on most clusters: the kubelet evicts the pod, 10 to 70 seconds after the limit is passed (it is not synchronous). A foreground call then returns the tool error `killed: evicted (<kubelet message>)` followed by the last lines of the log, whatever the tool's exit code or output; a background task fails with `the tool's pod was lost` (rarely `tool exited 137: ...`). On a cluster that enables `LocalStorageCapacityIsolationFSQuotaMonitoring` the tool sees its own ENOSPC instead.
+- The mount hides anything the image keeps in `/tmp`, and `HOME` overrides the image's own.
+- `sizeLimit` is not a scheduler request: the platform adds no `ephemeral-storage` request, so many Jobs at the ceiling can overcommit a node's disk. Set `resources.requests.ephemeral-storage` in the manifest's `resources` if that matters to you.
+- A foreground eviction reads `tool exited <code>: killed: evicted (...)`, where `<code>` may be 0 if the tool caught SIGTERM and exited cleanly; the eviction line is authoritative.
+- The attachments `workspace` is separate and unchanged.
 
 ## 8. A worked example
 
