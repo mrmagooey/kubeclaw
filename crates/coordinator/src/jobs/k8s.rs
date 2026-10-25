@@ -35,6 +35,19 @@ use tokio::time::{sleep, timeout};
 pub(crate) const TIMEOUT_SLACK: Duration = Duration::from_secs(15);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
+/// The size of a tool Job's `/tmp` when the manifest does not ask (docs/specs/2026-10-25-v2-tool-scratch.md S3).
+pub(crate) const DEFAULT_SCRATCH_MIB: u32 = 256;
+
+/// S5: `min(scratch_mib.unwrap_or(256), ceiling)`. A ceiling below 256 clamps the default too. Zero and negative cannot be
+/// stored (the column CHECK); they read as "absent" rather than producing a `0Mi` limit.
+pub(crate) fn effective_scratch_mib(requested: Option<i32>, ceiling: u32) -> u32 {
+    let want = requested
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or(DEFAULT_SCRATCH_MIB);
+    want.min(ceiling)
+}
+
 /// The log read cap (spec §11): 8 MiB deliberately stays under kubelet's default `containerLogMaxSize` (10 Mi).
 pub(crate) const BACKGROUND_LOG_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const BACKGROUND_JOB_TTL_SECONDS: i64 = 3600;
@@ -442,14 +455,15 @@ fn job_name(tool_name: &str, turn_id: &str, job_id: &str) -> String {
 /// function reading like the manifest YAML an operator would otherwise
 /// write by hand, which is exactly what this function exists to make sure
 /// no one has to.
-// ponytail: 10 positional args (namespace, job_id, tool, inv, token secret,
-// base_url_envs, dns_ip, init image, attachment bytes, delegation flag) is the
-// honest shape of "every distinct per-call input this JSON needs" -- a params
-// struct would just move the same 10 fields one level out with no behavior
-// change, and the single production caller is `attempt`; revisit if an
-// eleventh shows up. (The twelfth, `bg`, is `build_job_spec_with`'s: the
-// foreground `build_job_spec` below stays an 11-argument wrapper so its many
-// test call sites are untouched.)
+// ponytail: 13 positional args (namespace, job_id, tool, inv, token secret,
+// base_url_envs, dns_ip, init image, attachment bytes, delegation flag,
+// identity flag, `bg`, then the final `scratch_max_mib`) is the honest shape of
+// "every distinct per-call input this JSON needs" -- a params struct would just
+// move the same fields one level out with no behavior change. The production
+// callers are `attempt_with` (foreground) and `start_bg` (background); the
+// 11-argument `build_job_spec` wrapper (tests; passes
+// `DEFAULT_TOOL_SCRATCH_MAX_MIB`) is unchanged. Revisit if a params struct
+// becomes worth it.
 #[allow(clippy::too_many_arguments)]
 pub fn build_job_spec_with(
     namespace: &str,
@@ -482,8 +496,9 @@ pub fn build_job_spec_with(
     // attachments this call never references it.
     workspace_init_image: &str,
     // A7: None when this call has nothing to deliver (no attachments,
-    // or needs_workspace: false) -- the Job spec is then
-    // byte-identical to today, no initContainers key, no sizeLimit.
+    // or needs_workspace: false) -- the Job spec then has no initContainers
+    // key and no workspace sizeLimit (every spec now also carries the scratch
+    // volume, spec 4.4; this supersedes the old byte-identical-to-today claim).
     // Some(total) is the SUMMED DECODED byte size of every attachment
     // this call will feed (already capped by
     // turn::workspace::build_workspace_attachments before this is
@@ -495,6 +510,8 @@ pub fn build_job_spec_with(
     identity_mounted: bool,
     // G5c: `Some` makes this a background Job (deterministic name, labels, TTL, the effective deadline).
     bg: Option<&BackgroundSpec>,
+    // Spec S4/S5: the operator ceiling on this Job's `/tmp` scratch; the manifest's `scratch_mib` (default 256) is clamped to it.
+    scratch_max_mib: u32,
 ) -> anyhow::Result<k8s_openapi::api::batch::v1::Job> {
     let name = match bg {
         Some(b) => format!("kubeclaw-bg-{}", b.task_id),
@@ -608,6 +625,17 @@ pub fn build_job_spec_with(
         }));
     }
 
+    // Spec 4.4 (S1, S2, S7, S8): a private disk-backed emptyDir at /tmp for EVERY tool Job. Appended last so volumes[0] is still
+    // the token and the workspace volume keeps its place; HOME/TMPDIR are the LAST env entries so they win over a same-named
+    // catalog env (Kubernetes uses the last duplicate). No `medium`: tmpfs would count against the memory limit.
+    volumes.push(serde_json::json!({
+        "name": "scratch",
+        "emptyDir": { "sizeLimit": format!("{}Mi", effective_scratch_mib(tool.scratch_mib, scratch_max_mib)) }
+    }));
+    volume_mounts.push(serde_json::json!({ "name": "scratch", "mountPath": "/tmp" }));
+    env.push(serde_json::json!({ "name": "HOME", "value": "/tmp" }));
+    env.push(serde_json::json!({ "name": "TMPDIR", "value": "/tmp" }));
+
     let mut pod_spec = serde_json::json!({
         "automountServiceAccountToken": false,
         "restartPolicy": "Never",
@@ -717,6 +745,7 @@ pub fn build_job_spec(
         delegation_mounted,
         identity_mounted,
         None,
+        crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
     )
 }
 
@@ -1054,6 +1083,8 @@ pub struct K8sJobRunner {
     /// container `build_job_spec` adds (A5) -- see
     /// `CoordinatorConfig::workspace_init_image`'s doc comment.
     workspace_init_image: String,
+    /// The operator ceiling on a tool Job's `/tmp`; see `with_scratch_max_mib`.
+    scratch_max_mib: u32,
 }
 
 impl K8sJobRunner {
@@ -1072,7 +1103,14 @@ impl K8sJobRunner {
             catalog,
             dns_ip,
             workspace_init_image,
+            scratch_max_mib: crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
         }
+    }
+
+    /// The operator ceiling `KUBECLAW_TOOL_SCRATCH_MAX_MIB` (spec S4); `main` passes `config.background.scratch_max_mib`.
+    pub fn with_scratch_max_mib(mut self, mib: u32) -> Self {
+        self.scratch_max_mib = mib;
+        self
     }
 
     /// The config-only half of starting a tool Job (catalog envs, gateway fold, reserved-env refusal, embeddings/chat
@@ -1253,7 +1291,7 @@ impl K8sJobRunner {
         }
 
         let total_bytes: u64 = attachments.iter().map(|a| a.bytes.len() as u64).sum();
-        let job_spec = build_job_spec(
+        let job_spec = build_job_spec_with(
             &self.namespace,
             &job_id,
             tool,
@@ -1269,6 +1307,8 @@ impl K8sJobRunner {
             },
             delegation.is_some(),
             identity.is_some(),
+            None,
+            self.scratch_max_mib,
         )?;
         let job_name = job_spec
             .metadata
@@ -1744,6 +1784,7 @@ impl K8sJobRunner {
             req.delegation.is_some(),
             req.identity.is_some(),
             Some(&bg),
+            self.scratch_max_mib,
         ) {
             Ok(j) => j,
             Err(e) => return fail(e),
@@ -2504,12 +2545,162 @@ mod spec_tests {
         let env = container["env"].as_array().cloned().unwrap_or_default();
         assert_eq!(
             env.len(),
-            1,
-            "only the catalog-declared base-URL env var should be set"
+            3,
+            "the catalog-declared base-URL env var, then HOME and TMPDIR (and nothing else)"
         );
         assert_eq!(env[0]["name"], serde_json::json!("HTTP_GET_BASE_URL"));
         assert_eq!(env[0]["value"], serde_json::json!("http://broker/web"));
+        assert_eq!(env[1], serde_json::json!({"name": "HOME", "value": "/tmp"}));
+        assert_eq!(env[2], serde_json::json!({"name": "TMPDIR", "value": "/tmp"}));
     }
+
+    /// `build_job_spec_with` for a foreground Job with an explicit ceiling.
+    fn spec_with_ceiling(t: &ToolManifestRow, envs: &BTreeMap<String, String>, ceiling: u32) -> serde_json::Value {
+        let inv = ToolInvocation {
+            tool: t.name.clone(),
+            arguments: serde_json::json!({}),
+            turn_id: "turn-1".into(),
+            workspace: "/workspace/turn-1".into(),
+        };
+        let job = build_job_spec_with(
+            "ns",
+            "job-1",
+            t,
+            &inv,
+            "kubeclaw-tool-token-job-1",
+            envs,
+            "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
+            false,
+            false,
+            None,
+            ceiling,
+        )
+        .unwrap();
+        serde_json::to_value(job).unwrap()
+    }
+
+    fn scratch_size(spec: &serde_json::Value) -> String {
+        spec["spec"]["template"]["spec"]["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == "scratch")
+            .expect("a scratch volume")["emptyDir"]["sizeLimit"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn effective_scratch_mib_table() {
+        // (requested, ceiling, effective): the default is 256; the explicit value wins below the ceiling; the ceiling wins above.
+        for (req, ceiling, want) in [
+            (None, 2048, 256),
+            (Some(512), 2048, 512),
+            (Some(2048), 2048, 2048),
+            (Some(4096), 2048, 2048),
+            (Some(65536), 2048, 2048),
+            (None, 128, 128),     // a ceiling below 256 clamps the default too (S5)
+            (Some(64), 128, 64),
+            (Some(1), 1, 1),
+            (None, 1, 1),
+            (Some(0), 2048, 256), // cannot exist (CHECK); treated as the default, never 0Mi
+            (Some(-5), 2048, 256),
+        ] {
+            assert_eq!(effective_scratch_mib(req, ceiling), want, "{req:?} under {ceiling}");
+        }
+    }
+
+    #[test]
+    fn every_tool_job_gets_a_scratch_volume_a_tmp_mount_and_home_and_tmpdir_last() {
+        // Positive control with every optional part present, so "last" is not an accident of an empty env.
+        let mut t = tool();
+        t.uses = kubeclaw_store::registry::Uses { llm: true, ..Default::default() };
+        let mut envs = BTreeMap::new();
+        envs.insert("ANTHROPIC_BASE_URL".to_string(), "http://broker/kubeclaw-gateway".to_string());
+        let spec = spec_json(&t, &envs, true, true);
+        let pod = &spec["spec"]["template"]["spec"];
+        let volumes = pod["volumes"].as_array().unwrap();
+        assert_eq!(volumes[0]["name"], "token", "volumes[0] stays the token");
+        assert_eq!(volumes[0]["secret"]["secretName"], "kubeclaw-tool-token-job-1");
+        assert_eq!(
+            volumes.last().unwrap(),
+            &serde_json::json!({"name": "scratch", "emptyDir": {"sizeLimit": "256Mi"}}),
+            "disk-backed (no `medium`), sized to the default"
+        );
+        let c = &pod["containers"][0];
+        let mounts = c["volumeMounts"].as_array().unwrap();
+        assert_eq!(
+            mounts.iter().filter(|m| m["name"] == "scratch").collect::<Vec<_>>(),
+            vec![&serde_json::json!({"name": "scratch", "mountPath": "/tmp"})]
+        );
+        let env = c["env"].as_array().unwrap();
+        let n = env.len();
+        assert_eq!(env[n - 2], serde_json::json!({"name": "HOME", "value": "/tmp"}));
+        assert_eq!(env[n - 1], serde_json::json!({"name": "TMPDIR", "value": "/tmp"}));
+        assert!(env.len() > 2, "the earlier entries (base-url, delegation) are still there");
+    }
+
+    #[test]
+    fn the_scratch_env_wins_over_a_same_named_catalog_env() {
+        let mut envs = BTreeMap::new();
+        envs.insert("HOME".to_string(), "/root".to_string());
+        envs.insert("TMPDIR".to_string(), "/var/tmp".to_string());
+        let env = spec_json(&tool(), &envs, false, false)["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let last = |name: &str| env.iter().rev().find(|e| e["name"] == name).unwrap()["value"].clone();
+        assert_eq!(last("HOME"), "/tmp", "Kubernetes takes the last duplicate: ours is appended last");
+        assert_eq!(last("TMPDIR"), "/tmp");
+        assert_eq!(env.last().unwrap()["name"], "TMPDIR");
+    }
+
+    #[test]
+    fn the_scratch_size_is_the_default_the_explicit_value_or_the_ceiling() {
+        let mut t = tool();
+        assert_eq!(scratch_size(&spec_with_ceiling(&t, &BTreeMap::new(), 2048)), "256Mi");
+        t.scratch_mib = Some(512);
+        assert_eq!(scratch_size(&spec_with_ceiling(&t, &BTreeMap::new(), 2048)), "512Mi");
+        t.scratch_mib = Some(4096);
+        assert_eq!(scratch_size(&spec_with_ceiling(&t, &BTreeMap::new(), 2048)), "2048Mi", "clamped to the ceiling");
+        assert_eq!(scratch_size(&spec_with_ceiling(&t, &BTreeMap::new(), 65536)), "4096Mi", "a raised ceiling takes effect");
+    }
+
+    #[test]
+    fn a_ceiling_below_the_default_clamps_the_default_too() {
+        assert_eq!(scratch_size(&spec_with_ceiling(&tool(), &BTreeMap::new(), 100)), "100Mi");
+    }
+
+    #[test]
+    fn the_workspace_init_container_gets_no_scratch_mount_and_the_workspace_volume_is_unchanged() {
+        let mut t = tool();
+        t.needs_workspace = true;
+        let mut inv = invocation();
+        inv.workspace = format!("/workspace/{}", inv.turn_id);
+        let job = build_job_spec(
+            "kubeclaw", "job-1", &t, &inv, "job-1-token", &BTreeMap::new(), "10.96.0.53",
+            "kubeclaw-coordinator:e2e", Some(1024), false, false,
+        )
+        .unwrap();
+        let v = as_json(&job);
+        let pod = &v["spec"]["template"]["spec"];
+        let init_mounts = pod["initContainers"][0]["volumeMounts"].as_array().unwrap();
+        assert_eq!(init_mounts.len(), 1, "only the workspace mount");
+        assert!(init_mounts.iter().all(|m| m["name"] != "scratch"));
+        assert!(pod["initContainers"][0]["env"].is_null(), "no HOME/TMPDIR on the init container");
+        let volumes = pod["volumes"].as_array().unwrap();
+        let names: Vec<&str> = volumes.iter().map(|v| v["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["token", "workspace", "scratch"], "scratch is appended last");
+        assert_eq!(
+            volumes[1]["emptyDir"]["sizeLimit"],
+            serde_json::json!((1024 + 1024 * 1024).to_string()),
+            "the workspace sizing contract is untouched"
+        );
+    }
+
 
     #[test]
     fn needs_workspace_true_mounts_an_emptydir_at_workspace() {
@@ -2658,8 +2849,8 @@ mod spec_tests {
     /// `needs_workspace_false_mounts_no_workspace_volume`) never
     /// exercised "needs_workspace: true AND no attachments this call"
     /// at all. This is the common case for any workspace tool called
-    /// on a turn with no attachments, and it must be byte-identical to
-    /// today: no initContainers key, no sizeLimit.
+    /// on a turn with no attachments, and it must add no initContainers
+    /// key and no workspace sizeLimit (the scratch volume is the only addition).
     #[test]
     fn needs_workspace_true_with_no_attachments_adds_no_init_container_and_no_size_limit() {
         let mut t = tool();
@@ -4618,6 +4809,7 @@ mod background_tests {
             false,
             false,
             bg,
+            crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
         )
         .unwrap();
         serde_json::to_value(job).unwrap()
@@ -4652,6 +4844,48 @@ mod background_tests {
         assert!(fg["spec"].get("ttlSecondsAfterFinished").is_none());
         assert!(fg["metadata"].get("labels").is_none());
     }
+
+    #[tokio::test]
+    async fn both_runner_paths_clamp_with_the_runner_ceiling() {
+        // Foreground (`attempt`) and background (`start_background`) both build the Job with the runner's ceiling.
+        let size_in = |bodies: &[(String, String, bytes::Bytes)]| -> String {
+            let (_, _, body) = bodies
+                .iter()
+                .find(|(m, p, _)| m == "POST" && path_of(p).ends_with("/jobs"))
+                .expect("the Job create was attempted");
+            let job: Value = serde_json::from_slice(body).unwrap();
+            job["spec"]["template"]["spec"]["volumes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["name"] == "scratch")
+                .unwrap()["emptyDir"]["sizeLimit"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        // background
+        let (client, seen) = route_client(|method, path, _| match (method, path_of(path)) {
+            ("POST", p) if p.ends_with("/jobs") => (500, status_json(500)),
+            _ => (404, status_json(404)),
+        });
+        let _ = runner(client).with_scratch_max_mib(64).start_background(&start_req()).await;
+        assert_eq!(size_in(&seen.lock().unwrap()), "64Mi", "background: the 256 MiB default clamped to 64");
+        // foreground
+        let (client, seen) = route_client(|method, path, _| match (method, path_of(path)) {
+            ("POST", p) if p.ends_with("/jobs") => (500, status_json(500)),
+            ("POST", p) if p.ends_with("/secrets") => (201, "{}".to_string()),
+            _ => (404, status_json(404)),
+        });
+        let mut t = tool();
+        t.scratch_mib = Some(4096);
+        let _ = runner(client)
+            .with_scratch_max_mib(1024)
+            .attempt(&t, &inv(), &PrincipalId(uuid::Uuid::nil()), &[], None, None)
+            .await;
+        assert_eq!(size_in(&seen.lock().unwrap()), "1024Mi", "foreground: 4096 clamped to the ceiling");
+    }
+
 
     #[test]
     fn the_job_has_deterministic_names_labels_and_the_foreground_pod_template() {

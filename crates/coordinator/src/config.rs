@@ -447,6 +447,7 @@ impl Default for RunnerBounds {
     }
 }
 
+/// Default for KUBECLAW_TOOL_SCRATCH_MAX_MIB: the largest tool scratch volume, in MiB.
 pub const DEFAULT_TOOL_SCRATCH_MAX_MIB: u32 = 2048;
 
 /// G5c knobs (spec §16). `poll_interval` is not an environment variable: it exists so a test can run a supervisor at 10 ms.
