@@ -42,7 +42,7 @@ nothing about the container contract (stdin JSON in, one JSON value out on the
 log); the operator and the tool author opt in with one manifest field.
 
 **Non-goals** (section 23 lists them again): a per-call "run in the background"
-flag chosen by the model; progress, partial results or multiple results;
+flag chosen by the model; progress, partial results or multiple results (a capability task has a progress note; a Job has no reporting channel, so it has none);
 re-feeding stdin after a coordinator restart; surviving a coordinator outage
 longer than the Job TTL (1 h); compute-time or cost quotas; a Job to
 coordinator reporting channel (Job pods stay T3: broker plus DNS egress only);
@@ -1284,7 +1284,7 @@ asking.
 * A per-call or automatic (large-timeout) background switch; making
   `timeout_seconds` optional for background tools; a separate start timeout in
   the manifest.
-* Progress updates, partial results, multiple results, or streaming a Job's log
+* Progress updates, partial results, multiple results, or streaming a Job's log (a capability task has a progress note; a Job has no reporting channel, so it has none)
   to the user.
 * Re-feeding stdin or resuming a Job after a restart before the invocation was
   fed; recovering a result after the Job TTL.

@@ -826,6 +826,26 @@ NUL characters in the result are removed. The result is stored before the 202, s
 **exactly one follow-up turn** into the originating conversation (a failed task and a timed-out task also get
 one). A cancelled task gets none.
 
+### Report progress
+
+While the task runs you can leave ONE short note the model reads when it lists tasks, so "how far along is the scan?" has an answer. Authenticate exactly as for completion:
+
+```
+POST <gateway route>/v1/tasks/<external_id>/progress
+{"note": "indexing 3 of 12"}
+```
+
+The note is free text of 1 to 200 characters after trimming, with no control characters (no newline, tab or ANSI) and no line or paragraph separators. The latest note replaces the previous one; there is no history, percentage, stage or partial result. At most one update is accepted per task every 10 seconds, and the body may not exceed 4 KiB (a larger body is 413). The note is kept after the task ends. The coordinator checks your token BEFORE it reads the body. There is no progress for tool Jobs: a Job has no reporting channel.
+
+| Answer | Meaning | What to do |
+|---|---|---|
+| 200 `{"status":"recorded","task_id":"<uuid>"}` | the note is stored | done |
+| 404, empty body | unknown id, an id of another capability, or a tool Job's id (indistinguishable on purpose) | fix the id |
+| 409 `task_not_running` | finished, cancelled, timed out or past its deadline | **final: stop reporting** |
+| 429 `task_progress_rate_limited` with `Retry-After: <seconds>` | the previous note is under 10 seconds old; it stands | wait `Retry-After` seconds, then send the newer note |
+| 429 `concurrency_cap`, 5xx, a network error | the coordinator is busy or restarting | retry later |
+| 400 / 413 / 401 / 403 | malformed id or body (`note must be a string`, `note must be 1 to 200 characters with no control characters`); body over 4 KiB; no or bad token; `wrong_kind` (use a SERVICE token), `not_declared` (set `uses.tasks`), `principal_disabled`, `token_revoked` | fix the request |
+
 ### What the model sees
 
 A synthetic tool exchange, never a user message. The text starts with this exact line and the model is told it
@@ -841,6 +861,8 @@ a result before the task's deadline`). Audience filtering happens first (content
 reaches the model), then the model's text is cut to 16 000 characters (`[truncated: N more characters omitted]`).
 Attachments with the `user` audience are delivered with the follow-up reply under the usual rules (section 5e).
 Treat your own output as untrusted: do not put secrets in it.
+
+`kubeclaw/list_tasks` shows the model `progress` and `progress_at` for each task: your last note and when you wrote it (`null` if you never did, and always `null` for a tool Job). It is shown unframed and clipped, like the task description: treat it as text you are placing in front of the model, and never put secrets or instructions in it. A note never wakes the model or the user; it is read only when the model lists tasks.
 
 ### LLM access during a task, as the user
 
@@ -948,6 +970,7 @@ already in flight may complete, so make them idempotent or compensating.
 | running tasks per user | 20 (and the `task_create` quota, if the operator set one) |
 | `deadline_seconds` | 1 to 604800 |
 | result size | 16 MiB decoded; model text 16 000 characters |
+| progress note | 200 characters, 4 KiB body, one update per task per 10 s |
 | nested gateway calls per task | 256 (operator-tunable) |
 | task delegation lifetime | 15 minutes, never past the deadline |
 | one follow-up per task | exactly one; a result still undelivered after 24 hours (or 50 attempts, for example because the conversation was busy the whole time) is dropped (the channel is told generically) |
@@ -1356,14 +1379,21 @@ thing.)
 
 These are limits of the contract, recorded so you design around them instead of finding them in production.
 
-- **Authorization is per capability, not per tool.** A user (a "principal" in the admin tools) is granted `capability:<name>`, and that is the only resource the
-  coordinator checks, once per turn for visibility and again before each call. You cannot give some users `query` and not `execute`
-  with a KubeClaw role. Either register separate capabilities (for example `db_read` and `db_write`) and grant them separately, or
-  decide inside your capability from the identity token (`sub`, and the claims of [section 5c](#5c-principal-claims-who-is-the-user)),
-  and refuse in the tool result. (Registry tools, the Job-based tools of `docs/tool-author-guide.md`, are authorized per tool; this is about capability tools.)
+- **Authorization is per capability or per tool, as the operator grants it.** A user (a "principal" in the admin tools) may hold
+  `capability:<name>` (a grant of `capability:<name>` covers every tool of the capability, and `capability:*` covers every capability) or
+  `capability:<name>/<tool>` (exactly that tool: it is listed to that user and no other tool of yours is). The tool part is the raw name your
+  `tools/list` returns, not the qualified `<name>__<tool>` the model sees, and a per-tool grant can name only tools whose raw name matches
+  `^[a-z0-9_-]+$`; a tool with any other name (an upper-case letter, a dot) needs the capability-level grant. There is no `capability:<name>/*`:
+  the capability-level grant is the "all tools" grant. The coordinator evaluates `capability:<name>/<tool>` once per tool per turn for
+  visibility (only for principals that lack the capability-level grant, including when a channel ceiling or trust cap removes it) and again before each call; per-call audit rows name
+  `capability:<name>/<tool>`, even for a user who holds the capability-level grant, so an audit query on `capability:<name>` alone misses them. The rule for hooks: guard and lifecycle hooks and the gateway route are decided at capability level only, so a user who holds only
+  `capability:<name>/<tool>` is not covered by your hooks and cannot reach you through the gateway `/mcp` route. Narrowing a principal from `capability:<name>` to `capability:<name>/<tool>` removes that capability's guard and lifecycle hooks for them, including over its own tool output; bind guards at capability level.
+  Note that per-tool grants are enforced by the coordinator only: your capability can still act on its other tools internally, so keep checking the identity
+  token (`sub`, and the claims of [section 5c](#5c-principal-claims-who-is-the-user)) for anything finer. (Registry tools, the Job-based tools of `docs/tool-author-guide.md`, are authorized per tool as before.)
 - **Tool listing carries no user claims.** The token on `tools/list` has the identity (`sub`, channel instance, conversation) and
-  nothing else: no username, email, groups or `channel_verified` (principal-claims spec, D7). You cannot show different tools to
-  different users. Every authorized user sees the same list, so refuse at call time with an `isError` result the model can read.
+  nothing else: no username, email, groups or `channel_verified` (principal-claims spec, D7). The coordinator filters the tool list by grants after your reply
+  (it never asks you who may see what), so the operator can show different users different tools with per-tool grants; you cannot do it by claim. To hide or refuse by claim,
+  refuse at call time with an `isError` result the model can read.
 - **Capability credentials are always shared.** A credential named in a capability's `credentials` is held by the capability's own service identity, `svc:<capability>`, and
   every user of the capability uses the same upstream account. Per-user credentials are the exception: declare `user_credentials` ([Per-user credentials](#per-user-credentials)).
   The same holds when you front an existing MCP server with an auth sidecar ([section 5k](#5k-fronting-an-unmodified-mcp-server)).

@@ -44,7 +44,7 @@ Every request carries `Authorization: Bearer <identity token>`. Verify it before
 [section 5b](capability-author-guide.md#5b-verifying-the-identity-token). `sub` is the user. Who the user is beyond the id (name,
 email, groups) is [section 5c](capability-author-guide.md#5c-principal-claims-who-is-the-user), and only if your manifest asks.
 
-Authorization to reach you is decided by the coordinator, per capability, not per tool
+Authorization to reach you is decided by the coordinator, per capability or, when the operator grants `capability:<name>/<tool>`, per tool
 ([section 5j](capability-author-guide.md#5j-what-kubeclaw-does-not-do-for-you)). Anything finer is yours to decide from the token.
 
 ## 4. Define tools
