@@ -31,14 +31,23 @@ fn the_author_guide_documents_per_tool_grants_and_the_progress_note() {
             "per-tool grants are enforced by the coordinator only",
             "filters the tool list by grants",
             NARROWING_WARNING,
-            "### Report progress",
-            "POST <gateway route>/v1/tasks/<external_id>/progress",
-            "`task_progress_rate_limited`",
-            "`task_not_running`",
-            "4 KiB",
-            "no progress for tool Jobs",
             "progress note | 200 characters, 4 KiB body, one update per task per 10 s",
             "`progress` and `progress_at`",
+        ],
+    );
+    let start = doc.find("### Report progress").expect("capability-author-guide.md: the Report progress section is gone");
+    let rest = &doc[start + 3..];
+    let section = &rest[..rest.find(" ### ").map_or(rest.len(), |i| i)];
+    assert_mentions(
+        "capability-author-guide.md (Report progress section)",
+        section,
+        &[
+            "POST <gateway route>/v1/tasks/<external_id>/progress",
+            "the body may not exceed 4 KiB (a larger body is 413)",
+            "409 `task_not_running` | finished, cancelled, timed out or past its deadline",
+            "429 `task_progress_rate_limited` with `Retry-After: <seconds>`",
+            "`note must be a string`",
+            "There is no progress for tool Jobs",
         ],
     );
     for stale in [
@@ -71,13 +80,14 @@ fn the_install_guide_documents_the_per_tool_grant_the_audit_rows_and_the_note() 
 
 #[test]
 fn the_server_and_tool_guides_are_amended() {
+    let server = read_norm("docs/capability-server-guide.md");
     assert_mentions(
         "capability-server-guide.md",
-        &read_norm("docs/capability-server-guide.md"),
+        &server,
         &["per capability or, when the operator grants `capability:<name>/<tool>`, per tool"],
     );
     assert!(
-        !read_norm("docs/capability-server-guide.md").contains("per capability, not per tool"),
+        !server.contains("per capability, not per tool"),
         "capability-server-guide.md still says per capability, not per tool"
     );
     assert_mentions(
