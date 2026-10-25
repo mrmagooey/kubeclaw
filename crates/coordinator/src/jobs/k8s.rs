@@ -2701,7 +2701,6 @@ mod spec_tests {
         );
     }
 
-
     #[test]
     fn needs_workspace_true_mounts_an_emptydir_at_workspace() {
         let mut tool = tool();
@@ -4885,7 +4884,6 @@ mod background_tests {
             .await;
         assert_eq!(size_in(&seen.lock().unwrap()), "1024Mi", "foreground: 4096 clamped to the ceiling");
     }
-
 
     #[test]
     fn the_job_has_deterministic_names_labels_and_the_foreground_pod_template() {
