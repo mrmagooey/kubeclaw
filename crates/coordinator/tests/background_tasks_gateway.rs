@@ -1213,6 +1213,10 @@ async fn progress_bad_bodies_are_400_with_the_exact_texts() {
     }
     let (s, b, _) = post(&gw, "/v1/tasks/bad id/progress", Some(&gw.svc_token), r#"{"note":"x"}"#).await;
     assert_eq!(s, 400, "{b}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&b).unwrap()["error"]["message"],
+        "invalid_request_error: external_id is malformed"
+    );
     // Positive control: nothing was written by any of the refusals, and a good body is accepted.
     assert_eq!(progress(&gw, &gw.svc_token, "t-1", &json!({"note": "ok"})).await.0, 200);
 }
@@ -1246,6 +1250,24 @@ async fn progress_a_missing_or_bad_token_is_401_before_the_body_is_read() {
         let mut buf = vec![0u8; 12];
         tokio::time::timeout(HANG, c.read_exact(&mut buf)).await.expect("answered without the body").unwrap();
         assert_eq!(&buf[..], b"HTTP/1.1 401");
+        // The rest of the answer carries the spec's exact text for the case.
+        let mut rest = Vec::new();
+        for _ in 0..8 {
+            let mut chunk = [0u8; 2048];
+            match tokio::time::timeout(Duration::from_secs(2), c.read(&mut chunk)).await {
+                Ok(Ok(n)) if n > 0 => rest.extend_from_slice(&chunk[..n]),
+                _ => break,
+            }
+            if String::from_utf8_lossy(&rest).contains("}}") {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&rest);
+        let want = match token {
+            None => "no_token: a delegation token is required (x-api-key or x-kubeclaw-delegation)",
+            Some(_) => "invalid_token: the delegation token was not accepted",
+        };
+        assert!(text.contains(want), "{token:?}: {text}");
     }
 }
 
@@ -1293,7 +1315,32 @@ async fn progress_on_an_unknown_foreign_or_job_id_is_the_same_empty_404_and_one_
     let other = gw.ring.mint_delegation(&svc_claims(other_svc, "other", 0), Duration::from_secs(3600)).unwrap();
     let id = new_task(&gw, "echo", "echo-task").await;
     // A job row whose external id the capability tries to address.
-    let job_ext = format!("job:{}", uuid::Uuid::new_v4());
+    // A REAL `source = 'job'` row under the SAME capability name as the caller: only the source predicate can refuse it.
+    let job_id = uuid::Uuid::new_v4();
+    let job_ext = task::job_external_id(job_id);
+    let conv = load_or_create_conversation(&gw.pool, "chan", "conv").await.unwrap();
+    let created = task::create_task(
+        &gw.pool,
+        &task::NewTask {
+            source: "job",
+            id: Some(job_id),
+            global_cap: Some(100),
+            capability: "echo",
+            external_id: &job_ext,
+            principal: PrincipalId(gw.user),
+            channel_instance: "chan",
+            conversation_ref: "conv",
+            conversation_id: conv.0,
+            origin_turn_id: "turn-0",
+            description: "background tool echo",
+            deadline_seconds: 3600,
+            refuse: None,
+            origin_tool: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(created, task::CreateOutcome::Created(_)), "the job row exists: {created:?}");
     let body = json!({"note": "x"});
     for (token, ext) in [(&other, "echo-task"), (&gw.svc_token, "never-existed"), (&gw.svc_token, job_ext.as_str())] {
         let (s, b, _) = progress(&gw, token, ext, &body).await;
@@ -1367,4 +1414,6 @@ async fn router_405_on_get_to_progress() {
     let gw = world(None).await;
     let resp = reqwest::Client::new().get(format!("http://{}{}", gw.addr, progress_path("t-1"))).send().await.unwrap();
     assert_eq!(resp.status().as_u16(), 405);
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["message"], "method_not_allowed: unsupported method");
 }
