@@ -1895,6 +1895,10 @@ tools cannot authenticate to the gateway. Postgres, the catalog and keyring file
 `KUBECLAW_BROKER_ANTHROPIC_BASE_URL` are still required. `reference/fake-llm` serves `/anthropic/v1/messages`, so a
 coordinator can point straight at it. The recipe below uses this mode.
 
+### Tool Job scratch
+
+Every tool Job gets a private `/tmp` emptyDir sized `min(scratch_mib, KUBECLAW_TOOL_SCRATCH_MAX_MIB)` MiB (default 256 when the manifest does not ask). The coordinator does not add an `ephemeral-storage` request, because `sizeLimit` is not a scheduler request: many Jobs at the ceiling can overcommit a node's disk, so size the ceiling to the node and let tool authors set `resources.requests.ephemeral-storage` where it matters. Overruns are enforced by kubelet eviction (10 to 70 seconds after the limit is passed). `HOME` and `TMPDIR` are reserved in a catalog entry's `base_url_envs`: the coordinator sets them to `/tmp` after every other variable, so a same-named entry is overridden.
+
 ## Running outside Kubernetes
 
 A development or test stack on one machine: no cluster, no broker, no tools. It exercises the real coordinator, the real
@@ -2242,10 +2246,6 @@ kubeclaw-admin task cancel <task-id>   # idempotent
   memory. A second replica would run a second worker; the atomic delivery update prevents a double injection but
   not interleaving with the other replica's turns (risk 189).
 - Existing installs need no change: nothing declares `uses.tasks` until an operator re-`put`s a manifest.
-
-### Tool Job scratch
-
-Every tool Job gets a private `/tmp` emptyDir sized `min(scratch_mib, KUBECLAW_TOOL_SCRATCH_MAX_MIB)` MiB (default 256 when the manifest does not ask). The coordinator does not add an `ephemeral-storage` request, because `sizeLimit` is not a scheduler request: many Jobs at the ceiling can overcommit a node's disk, so size the ceiling to the node and let tool authors set `resources.requests.ephemeral-storage` where it matters. Overruns are enforced by kubelet eviction (10 to 70 seconds after the limit is passed). `HOME` and `TMPDIR` are reserved in a catalog entry's `base_url_envs`: the coordinator sets them to `/tmp` after every other variable, so a same-named entry is overridden.
 
 ## Operating background tool Jobs (G5c)
 
