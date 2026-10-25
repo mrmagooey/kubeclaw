@@ -153,7 +153,11 @@ What the model sees when the call does not run (an error tool result, the turn c
 
 ### `scratch_mib`
 
-An integer from 1 to 65536: the MiB of private writable disk the Job gets at `/tmp`. When absent it is 256. The operator caps it with `KUBECLAW_TOOL_SCRATCH_MAX_MIB` (default 2048): a larger value is stored as submitted, the registration response carries the warning `scratch_mib <n> exceeds the operator ceiling <m>; the tool will get <m> MiB`, and the Job gets the ceiling. A ceiling below 256 caps the default too. There is no way to ask for no scratch.
+```json
+{"scratch_mib": 1024}
+```
+
+An integer from 1 to 65536: the MiB of private writable disk the Job gets at `/tmp`. When absent it is 256. The operator caps it with `KUBECLAW_TOOL_SCRATCH_MAX_MIB` (default 2048): a larger value is stored as submitted, the registration response carries the warning `scratch_mib <n> exceeds the operator ceiling <m>; the tool will get <m> MiB`, and the Job gets the ceiling. A ceiling below 256 caps the default too. There is no way to ask for no scratch. Size it for everything the tool writes under `/tmp` or `$HOME`, including library temp files and package caches.
 
 ## 3. The contract is unchanged
 
@@ -235,12 +239,15 @@ stdin within `KUBECLAW_BACKGROUND_JOB_START_SECONDS`, 300 by default) fail the t
 
 ### Scratch space
 
-Every tool Job, foreground and background, has a writable `/tmp` (an emptyDir on the node's disk, sized by `scratch_mib`), and `HOME` and `TMPDIR` point at it. `HOME` and `TMPDIR` are reserved: the coordinator appends them last, so they win over a same-named catalog `base_url_envs` entry.
+Every tool Job, foreground and background, has a writable `/tmp` (an emptyDir on the node's disk, sized by `scratch_mib`), and `HOME` and `TMPDIR` point at it. `HOME` and `TMPDIR` are reserved: the coordinator sets them last, so they win over an operator-set environment variable of the same name.
 
-- Exceeding the limit does not fail the write with ENOSPC on most clusters: the kubelet evicts the pod, 10 to 70 seconds after the limit is passed (it is not synchronous). A foreground call then returns the tool error `killed: evicted (<kubelet message>)` followed by the last lines of the log, whatever the tool's exit code or output; a background task fails with `the tool's pod was lost` (rarely `tool exited 137: ...`). On a cluster that enables `LocalStorageCapacityIsolationFSQuotaMonitoring` the tool sees its own ENOSPC instead.
+- Exceeding the limit does not fail the write with ENOSPC on most clusters: the kubelet evicts the pod, 10 to 70 seconds after the limit is passed (it is not synchronous).
+- A foreground call then returns the tool error `tool exited <code>: killed: evicted (<kubelet message>)`, followed by the last lines of the log, whatever the tool's output.
+- A background task fails with `the tool's pod was lost` (rarely `tool exited 137: ...`).
+- `<code>` may be 0 if the tool caught SIGTERM and exited cleanly; the eviction line is authoritative.
+- On a cluster that enables `LocalStorageCapacityIsolationFSQuotaMonitoring` the tool sees its own ENOSPC instead.
 - The mount hides anything the image keeps in `/tmp`, and `HOME` overrides the image's own.
 - `sizeLimit` is not a scheduler request: the platform adds no `ephemeral-storage` request, so many Jobs at the ceiling can overcommit a node's disk. Set `resources.requests.ephemeral-storage` in the manifest's `resources` if that matters to you.
-- A foreground eviction reads `tool exited <code>: killed: evicted (...)`, where `<code>` may be 0 if the tool caught SIGTERM and exited cleanly; the eviction line is authoritative.
 - The attachments `workspace` is separate and unchanged.
 
 ## 8. A worked example

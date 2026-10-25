@@ -21,6 +21,15 @@ fn section<'a>(name: &str, doc: &'a str, heading: &str) -> &'a str {
     &rest[..rest.find(" ## ").map_or(rest.len(), |i| i)]
 }
 
+/// INSTALL's `### Tool Job scratch`, up to the next `## ` or `### ` heading.
+fn install_subsection(doc: &str) -> &str {
+    let h = "### Tool Job scratch";
+    let start = doc.find(h).expect("INSTALL.md: the section \"### Tool Job scratch\" is gone");
+    let rest = &doc[start + h.len()..];
+    let end = [rest.find(" ## "), rest.find(" ### ")].into_iter().flatten().min().unwrap_or(rest.len());
+    &rest[..end]
+}
+
 #[test]
 fn the_tool_author_guide_documents_scratch_in_sections_1_2_and_7() {
     let doc = read_norm("docs/tool-author-guide.md");
@@ -53,7 +62,7 @@ fn the_tool_author_guide_documents_scratch_in_sections_1_2_and_7() {
             "### Scratch space",
             "`HOME` and `TMPDIR` are reserved",
             "10 to 70 seconds after the limit is passed",
-            "`killed: evicted (<kubelet message>)`",
+            "`tool exited <code>: killed: evicted (<kubelet message>)`",
             "`the tool's pod was lost`",
             "`tool exited 137: ...`",
             "`LocalStorageCapacityIsolationFSQuotaMonitoring`",
@@ -75,11 +84,18 @@ fn install_documents_the_ceiling_the_node_disk_note_and_the_reserved_names() {
         &doc,
         &[
             "| `KUBECLAW_TOOL_SCRATCH_MAX_MIB` | `2048` | Operator ceiling on a tool Job's writable `/tmp` scratch, `1..=65536` MiB, digits only; anything else aborts startup. | all (parsed in every mode; used only with `kubernetes`) |",
-            "### Tool Job scratch",
+        ],
+    );
+    let sub = install_subsection(&doc);
+    assert_mentions(
+        "INSTALL.md (### Tool Job scratch)",
+        sub,
+        &[
             "does not add an `ephemeral-storage` request",
             "can overcommit a node's disk",
             "`HOME` and `TMPDIR` are reserved",
             "`base_url_envs`",
+            "10 to 70 seconds",
         ],
     );
 }
