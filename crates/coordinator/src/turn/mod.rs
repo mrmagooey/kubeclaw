@@ -39,7 +39,7 @@ use kubeclaw_store::PrincipalId;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use tools::{
-    authorize_capability, authorize_credential, authorize_tool, visible_tool_list, BuiltinTool,
+    authorize_capability_tool, authorize_credential, authorize_tool, visible_tool_list, BuiltinTool,
     ToolSource, VisibleTool,
 };
 
@@ -774,12 +774,12 @@ async fn admit_tool_call<'a>(
 
     // Step 9: re-authorize. Grants can change mid-conversation; step 6
     // having shown this tool to the model does not make it still allowed.
-    // A capability tool is re-authorized by its CAPABILITY (`capability:
-    // <name>`), never by its qualified per-tool name -- the same scope
-    // step 6 checked it at, so the two can never disagree.
+    // A capability tool is re-authorized per tool (`capability:<name>/<raw
+    // tool>`, G2/G10): a capability-level grant covers that resource through
+    // the grant hierarchy, so listing and calling are decided by the same code.
     let still_authorized = match &tool.source {
-        ToolSource::Capability { capability, .. } => {
-            authorize_capability(deps.policy.as_ref(), ctx, &capability.name).await?
+        ToolSource::Capability { capability, raw_tool_name } => {
+            authorize_capability_tool(deps.policy.as_ref(), ctx, &capability.name, raw_tool_name).await?
         }
         ToolSource::Registry(_) | ToolSource::Builtin(_) => {
             authorize_tool(deps.policy.as_ref(), ctx, name).await?

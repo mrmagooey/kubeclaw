@@ -10,7 +10,7 @@ use kubeclaw_policy::PolicyEngine;
 use kubeclaw_store::conversation::Role as StoreRole;
 
 use super::context;
-use super::tools::{authorize_capability, authorize_tool, BuiltinTool, CallMeta};
+use super::tools::{authorize_capability_tool, authorize_tool, BuiltinTool, CallMeta};
 use super::TurnContext;
 
 pub const READ_MESSAGE_TOOL: &str = "kubeclaw/read_message";
@@ -130,8 +130,8 @@ fn unique_capability_prefix<'a>(name: &str, capabilities: &'a [String]) -> Optio
 }
 
 /// Re-authorizes the tool that PRODUCED a `Tool`-role row (F6) -- the same
-/// registry/built-in -> `tool:<name>` vs capability -> `capability:<name>`
-/// distinction `authorize_tool`/`authorize_capability` already encode, but
+/// registry/built-in -> `tool:<name>` vs capability -> `capability:<name>/<tool>`
+/// distinction `authorize_tool`/`authorize_capability_tool` already encode, but
 /// resolved here from nothing but `name` and the database: this builtin
 /// captures no `CapabilityClient`/keyring, so it cannot re-list a
 /// capability's tools over the network the way `visible_tool_list` does.
@@ -153,7 +153,11 @@ async fn producing_tool_still_authorized(
     let capabilities = kubeclaw_store::capability::load_all_capability_manifests(pool).await?;
     let names: Vec<String> = capabilities.into_iter().map(|c| c.name).collect();
     match unique_capability_prefix(name, &names) {
-        Some(cap_name) => authorize_capability(policy, ctx, cap_name).await,
+        Some(cap_name) => {
+            // The raw tool name is what follows `<cap>__` (`unique_capability_prefix` matched exactly that prefix).
+            let raw = &name[cap_name.len() + 2..];
+            authorize_capability_tool(policy, ctx, cap_name, raw).await
+        }
         None => authorize_tool(policy, ctx, name).await,
     }
 }

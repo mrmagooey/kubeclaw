@@ -8,7 +8,7 @@ use super::TurnContext;
 use crate::capability::health::{CapabilityHealth, Observation, Source};
 use crate::capability::{CapabilityClient, ErrorClass};
 use kubeclaw_broker::KeyRing;
-use kubeclaw_policy::{AuthzRequest, Decision, PolicyEngine, ResourceRef, Verb};
+use kubeclaw_policy::{AuthzRequest, Decision, PermissionSet, PolicyEngine, ResourceRef, Verb};
 use kubeclaw_store::capability::CapabilityRow;
 use kubeclaw_store::ChannelInstanceId;
 use std::collections::HashMap;
@@ -246,18 +246,37 @@ pub async fn authorize_tool(
     authorize_resource(policy, ctx, format!("tool:{tool_name}")).await
 }
 
-/// Same check as `authorize_tool`, but scoped to the CAPABILITY as a whole
-/// (`capability:<name>`), never to an individual capability-tool. A
-/// principal is granted a capability, not a per-tool slice of it -- so this
-/// is what both step 6 (visibility, one check per capability regardless of
-/// how many tools it offers) and step 9 (re-authorize before dispatch) call
-/// for a `ToolSource::Capability`.
+/// Same check as `authorize_tool`, but scoped to the CAPABILITY as a whole (`capability:<name>`). Used by listing's
+/// first check (one audit row per capability), by hook gating and by the other capability-level sites; a CAPABILITY TOOL
+/// is authorized by `authorize_capability_tool` below, whose resource this level covers through the grant hierarchy.
 pub async fn authorize_capability(
     policy: &dyn PolicyEngine,
     ctx: &TurnContext,
     capability_name: &str,
 ) -> anyhow::Result<bool> {
     authorize_resource(policy, ctx, format!("capability:{capability_name}")).await
+}
+
+/// `capability:<c>/<raw_tool>` when `raw_tool` matches `^[a-z0-9_-]+$` (`kubeclaw_store::rbac::safe_tool_name`, G5), else
+/// `capability:<c>` (G9). `raw_tool` is the name the capability lists, never the qualified `<c>__<tool>` (G10).
+pub fn capability_tool_resource(capability: &str, raw_tool: &str) -> String {
+    if kubeclaw_store::rbac::safe_tool_name(raw_tool) {
+        format!("capability:{capability}/{raw_tool}")
+    } else {
+        format!("capability:{capability}")
+    }
+}
+
+/// The one gate for a capability TOOL (G2): evaluates `capability_tool_resource` through `authorize_resource`, so a
+/// capability-level grant and a per-tool grant are decided by the same code, audited by `PolicyEngine::authorize` for every
+/// allow and deny, under the channel ceiling.
+pub async fn authorize_capability_tool(
+    policy: &dyn PolicyEngine,
+    ctx: &TurnContext,
+    capability: &str,
+    raw_tool: &str,
+) -> anyhow::Result<bool> {
+    authorize_resource(policy, ctx, capability_tool_resource(capability, raw_tool)).await
 }
 
 /// D0 (docs/specs/2026-10-02-v2-capability-composition.md §5, arch §5.4):
@@ -503,9 +522,18 @@ fn listing_identity(
 /// turn N times slower before the LLM is even reached.
 const CAPABILITY_LISTING_BUDGET: Duration = Duration::from_secs(10);
 
+/// How a capability was admitted to the listing pass. `Full`: the capability-level check passed, every tool is kept (today's
+/// behaviour, one audit row). `PerTool`: it was denied at capability level but the principal's grants could still allow
+/// some tool, so each listed tool is checked on its own (G4).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListMode {
+    Full,
+    PerTool,
+}
+
 /// Pass 1 of step 6's capability handling: for every `capability_manifest`
-/// row the principal is authorized for (`capability:<name>`, never a
-/// per-tool grant), list its tools and qualify each name
+/// row the principal is authorized for at capability level, or holds a
+/// per-tool grant for, list its tools and qualify each name
 /// (`<capability>__<tool>`). An unreachable or erroring capability is
 /// logged and skipped -- fail open, per architecture §7.2; it must not fail
 /// the whole visible-tool-list build. `kubeclaw/`-prefixed names are hooks
@@ -530,14 +558,31 @@ async fn visible_capability_tools(
     // wins would silently offer one of the two colliding tools).
     let mut producers: HashMap<String, Vec<(CapabilityRow, String, McpToolInfo)>> = HashMap::new();
 
-    // Authorize and mint FIRST, serially: both are local (a policy query and
-    // an EdDSA signature), and an unauthorized capability must never be
-    // dialled at all, so this cannot be folded into the fan-out below.
-    let mut to_list: Vec<(CapabilityRow, String, u64)> = Vec::new();
+    // Authorize and mint FIRST, serially: both are local (a policy query and an EdDSA signature), and a capability for which
+    // the principal holds no grant at any level must never be dialled at all, so this cannot be folded into the fan-out below.
+    let mut to_list: Vec<(CapabilityRow, String, u64, ListMode)> = Vec::new();
+    // `effective_grants` is a read with no audit row; fetched at most once per listing pass, only if some capability is denied.
+    let mut held: Option<PermissionSet> = None;
     for row in kubeclaw_store::capability::load_all_capability_manifests(pool).await? {
-        if !authorize_capability(policy, ctx, &row.name).await? {
-            continue;
-        }
+        let mode = if authorize_capability(policy, ctx, &row.name).await? {
+            ListMode::Full
+        } else {
+            if held.is_none() {
+                held = Some(policy.effective_grants(ctx.principal).await?);
+            }
+            let grants = held.as_ref().expect("set just above");
+            // Worth a dial when the raw grants name a tool of this capability, OR cover the capability itself: in the second
+            // case the capability-level denial came from the channel ceiling, which may still allow a tool-level resource
+            // (user `capability:*` ∩ ceiling `capability:echo/echo`). The pre-check is only an optimisation; the per-tool
+            // `authorize` below is the authority (G4).
+            if grants.names_capability_tools(Verb::Invoke, &row.name)
+                || grants.allows(Verb::Invoke, &format!("capability:{}", row.name))
+            {
+                ListMode::PerTool
+            } else {
+                continue;
+            }
+        };
         // G6c circuit breaker (SD9): an `unreachable` capability is neither minted for nor dialled this turn. Recovery is
         // the prober's job (<= ~36 s); there is no half-open dial from here.
         if health.is_unreachable(&row.name) {
@@ -555,7 +600,7 @@ async fn visible_capability_tools(
         };
         // Read BEFORE dialling (SD5): a re-PUT during the listing drops this observation.
         let epoch = health.epoch(&row.name);
-        to_list.push((row, token, epoch));
+        to_list.push((row, token, epoch, mode));
     }
 
     // The network calls run CONCURRENTLY under one overall budget (spec §2).
@@ -573,7 +618,7 @@ async fn visible_capability_tools(
     //
     // Each listing records its own outcome AS IT FINISHES, so a budget overrun can be blamed on the right capability.
     let finished = std::sync::Mutex::new(std::collections::HashSet::<String>::new());
-    let listings = futures::future::join_all(to_list.iter().map(|(row, token, epoch)| {
+    let listings = futures::future::join_all(to_list.iter().map(|(row, token, epoch, _)| {
         let finished = &finished;
         async move {
             let listed = capabilities.list_tools(&row.endpoint, token).await;
@@ -591,7 +636,7 @@ async fn visible_capability_tools(
             // Spec 9.2: the capabilities that never completed are the timeouts. The budget behaviour itself is unchanged.
             {
                 let done = finished.lock().unwrap_or_else(|p| p.into_inner());
-                for (row, _, epoch) in &to_list {
+                for (row, _, epoch, _) in &to_list {
                     if !done.contains(&row.name) {
                         health.record(
                             &row.name,
@@ -614,13 +659,23 @@ async fn visible_capability_tools(
         }
     };
 
-    for ((row, _token, _epoch), listed) in to_list.into_iter().zip(results) {
+    for ((row, _token, _epoch, mode), listed) in to_list.into_iter().zip(results) {
         match listed {
             Ok(tools) => {
                 for item in unmatched_approval_items(&row, &tools) {
                     tracing::warn!(capability = %row.name, item = %item, "approval_tools item matches no tool in this listing");
                 }
                 for (qualified, tool) in admit_capability_tools(&row.name, tools) {
+                    if mode == ListMode::PerTool {
+                        // G9: no per-tool resource, so the step-1 `capability:<c>` deny row already stands for it; a second
+                        // identical deny row would carry no information. Dropped WITHOUT calling `authorize`.
+                        if !kubeclaw_store::rbac::safe_tool_name(&tool.name) {
+                            continue;
+                        }
+                        if !authorize_capability_tool(policy, ctx, &row.name, &tool.name).await? {
+                            continue;
+                        }
+                    }
                     producers.entry(qualified).or_default().push((
                         row.clone(),
                         tool.name.clone(),
@@ -880,6 +935,34 @@ mod d0_tests {
         assert!(!authorize_credential(&deny, &ctx(), "anthropic")
             .await
             .unwrap());
+    }
+
+    #[test]
+    fn capability_tool_resource_table() {
+        assert_eq!(capability_tool_resource("echo", "echo"), "capability:echo/echo");
+        assert_eq!(capability_tool_resource("echo", "slow_task"), "capability:echo/slow_task");
+        assert_eq!(capability_tool_resource("echo", "some-tool"), "capability:echo/some-tool");
+        // G9: a raw name outside ^[a-z0-9_-]+$ has no per-tool resource.
+        assert_eq!(capability_tool_resource("echo", "Query"), "capability:echo");
+        assert_eq!(capability_tool_resource("echo", "a.b"), "capability:echo");
+        assert_eq!(capability_tool_resource("echo", "a b"), "capability:echo");
+        assert_eq!(capability_tool_resource("echo", ""), "capability:echo");
+    }
+
+    #[tokio::test]
+    async fn authorize_capability_tool_asks_about_the_raw_per_tool_resource_with_the_channel() {
+        let allow = Recording(Mutex::new(vec![]), true);
+        assert!(authorize_capability_tool(&allow, &ctx(), "echo", "whoami").await.unwrap());
+        assert_eq!(
+            allow.0.lock().unwrap()[0],
+            ("capability:echo/whoami".to_string(), Some("chan-1".to_string()))
+        );
+        // An unsafe name asks about the capability.
+        authorize_capability_tool(&allow, &ctx(), "echo", "Query").await.unwrap();
+        assert_eq!(allow.0.lock().unwrap()[1].0, "capability:echo");
+        // Positive control: the engine's denial is returned.
+        let deny = Recording(Mutex::new(vec![]), false);
+        assert!(!authorize_capability_tool(&deny, &ctx(), "echo", "whoami").await.unwrap());
     }
 }
 
