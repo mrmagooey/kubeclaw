@@ -97,13 +97,17 @@ async fn spawn_tls_upstream(pki: &Pki) -> u16 {
     .unwrap();
     let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    drop(listener);
     let app = axum::Router::new()
         .fallback(|uri: Uri| async move { Json(serde_json::json!({ "path": uri.path() })).into_response() });
     tokio::spawn(async move {
-        axum_server::bind_rustls(addr, config).serve(app.into_make_service()).await.unwrap();
+        axum_server::from_tcp_rustls(listener, config).serve(app.into_make_service()).await.unwrap();
     });
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // The socket is already listening (the kernel queues connects); poll until a connect succeeds, bounded.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while TcpStream::connect(("127.0.0.1", addr.port())).await.is_err() {
+        assert!(Instant::now() < deadline, "upstream never became connectable");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     addr.port()
 }
 
@@ -173,7 +177,6 @@ async fn spawn_broker(entries: Vec<CatalogEntry>, resolver: Arc<dyn Resolver>) -
             .await
             .unwrap();
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
     (addr, keyring)
 }
 
@@ -296,6 +299,7 @@ async fn basic_auth_opens_a_pipe_and_a_tls_round_trip_with_open_and_close_audit(
     .await;
     let close = for_principal("pc-basic-p").into_iter().find(|l| l.contains(" event=close ")).unwrap();
     assert!(!close.contains("bytes_sent=0 "), "the TLS handshake moved bytes: {close}");
+    assert!(!close.contains("bytes_received=0 "), "the upstream answered: {close}");
 }
 
 #[tokio::test]
@@ -392,7 +396,17 @@ async fn a_dead_port_is_502_dial_failed() {
     assert_eq!(status(&head), 502, "{head}");
     assert!(for_principal("pc-502-p").iter().any(|l| l.ends_with("decision=denied reason=dial_failed")));
     // Control: the same entry and token reach a live listener on that port (so the 502 above was the dead port alone).
-    let live = tokio::net::TcpListener::bind(("0.0.0.0", dead)).await.expect("rebind the freed port");
+    let mut live = None;
+    for _ in 0..20 {
+        match tokio::net::TcpListener::bind(("0.0.0.0", dead)).await {
+            Ok(l) => {
+                live = Some(l);
+                break;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    }
+    let live = live.expect("rebind the freed port");
     tokio::spawn(async move { let _ = live.accept().await; });
     let (head, _s) = connect_raw(broker, &format!("api.pub.test:{dead}"), &[("x-kubeclaw-token", tok)]).await;
     assert_eq!(status(&head), 200, "control: {head}");
