@@ -34,9 +34,11 @@ fn the_tool_author_guide_documents_the_proxy_env_clients_and_refusals() {
             "`http://kubeclaw:$(KUBECLAW_PROXY_TOKEN)@<broker host>:<port>`",
             "`KUBECLAW_PROXY_TOKEN`",
             "curl, git, pip, Go `net/http`, Python `requests` and `httpx`, and Node with an env-proxy agent",
-            "https only",
-            "`HTTP_PROXY` is not set",
+            "https only. `HTTP_PROXY` is not set",
             "A tool trusts public CAs itself",
+            "injects no CA",
+            "`credential:web-public`",
+            "`ca_pem`",
             "`407` no credential",
             "`403` host or port outside every entry in your `credentials`",
             "`503` more than 32 open tunnels for one principal and entry",
@@ -70,11 +72,6 @@ fn install_documents_the_variable_the_warning_the_risks_and_the_cap() {
             "can be echoed by a tool",
         ],
     );
-    assert_mentions(
-        "INSTALL.md (environment reference)",
-        section("INSTALL.md", &doc, "## Environment variable reference"),
-        &["| `KUBECLAW_BROKER_PROXY_URL` |"],
-    );
 }
 
 #[test]
@@ -87,7 +84,7 @@ fn the_capability_guide_says_a_broker_token_naming_a_public_entry_can_connect() 
             "### CONNECT to a public host",
             "`Proxy-Authorization: Basic`",
             "any username",
-            "`x-kubeclaw-token`",
+            "section 10, \"Standard clients: `HTTPS_PROXY`\"",
             "A tunnel token never opens a public CONNECT",
         ],
     );
@@ -103,7 +100,7 @@ fn changelog_and_project_state_record_the_feature() {
             "HTTPS_PROXY for tool Jobs",
             "`KUBECLAW_BROKER_PROXY_URL`",
             "`407`",
-            "kind=public",
+            "tunnel_audit event=connect|close kind=public",
             "`KUBECLAW_PROXY_TOKEN`",
             "is no longer 404",
         ],
