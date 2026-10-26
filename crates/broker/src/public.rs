@@ -236,7 +236,6 @@ pub fn any_public_warning(entry: &CatalogEntry) -> Option<String> {
 /// "no credential", plan ruling 3), else `Proxy-Authorization: Basic base64(<user>:<token>)` with the username ignored.
 /// A non-Basic scheme, invalid base64, invalid UTF-8, no `:` or an empty token is `None`. Read ONLY on CONNECT.
 /// Only the first of repeated `x-kubeclaw-token` / `Proxy-Authorization` headers is read.
-#[allow(dead_code)] // used from Task 2; remove the allow there
 pub(crate) fn connect_credential(headers: &HeaderMap) -> Option<String> {
     if let Some(v) = headers.get(TOKEN_HEADER) {
         return v.to_str().ok().filter(|s| !s.is_empty()).map(str::to_string);
@@ -256,7 +255,6 @@ pub(crate) fn connect_credential(headers: &HeaderMap) -> Option<String> {
 /// admit `host:port` (the one rule path mode uses). A host that is not a DNS name (IP literal, single label, trailing dot)
 /// admits nothing, even under `any_public`. `host` must be the `normalize_authority` output (lower-case, one trailing dot
 /// stripped): the DNS-name check rejects upper case, so an unnormalised host fails closed with no candidates.
-#[allow(dead_code)] // removed in Task 2
 pub(crate) fn public_candidates<'a>(
     catalog: &'a ServableCatalog,
     creds: &[String],
@@ -285,7 +283,6 @@ pub(crate) enum PickError {
 
 impl PickError {
     /// The audit `reason=` value.
-    #[allow(dead_code)] // removed in Task 2
     pub(crate) fn reason(&self) -> &'static str {
         match self {
             PickError::Denied => "denied",
@@ -296,7 +293,6 @@ impl PickError {
 
 /// H4 + H8: one lookup answer, filtered per candidate with THAT candidate's `allow_private_cidrs`; the first candidate with a
 /// surviving address wins and its first survivor is the pinned dial address.
-#[allow(dead_code)] // removed in Task 2
 pub(crate) fn pick_public_dial<'a>(
     addrs: &[SocketAddr],
     candidates: &[&'a CatalogEntry],
