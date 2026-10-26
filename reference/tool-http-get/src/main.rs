@@ -69,15 +69,59 @@ const TOKEN_HEADER: &str = "x-kubeclaw-token";
 /// GET happened, it just didn't succeed, and the model should see why.
 /// Only invocation-level problems (bad JSON in, missing token) are process
 /// failures (non-zero exit).
+/// Where a call goes. `Base` is the original path-addressed broker route (needs `HTTP_GET_BASE_URL`); `Url` is an absolute
+/// https URL fetched through the standard proxy env (`HTTPS_PROXY`) with no capability header (vehicle-only).
+#[derive(Debug, PartialEq, Eq)]
+enum Target {
+    Base { base: String, path: String },
+    Url(String),
+}
+
+fn target(arguments: &Value, base_url: Option<String>) -> anyhow::Result<Target> {
+    if let Some(url) = arguments.get("url").and_then(Value::as_str) {
+        anyhow::ensure!(url.starts_with("https://"), "url must be an https URL");
+        return Ok(Target::Url(url.to_string()));
+    }
+    let base = base_url
+        .with_context(|| format!("{BASE_URL_ENV} not set — expected from the credential catalog"))?;
+    let path = arguments
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("/")
+        .to_string();
+    Ok(Target::Base { base, path })
+}
+
+/// The tool's HTTP client. reqwest reads `HTTPS_PROXY` / `https_proxy` itself (system proxy support is on by default);
+/// `ca_pem` adds one root certificate on top of the built-in trust store (the e2e fixture's private CA).
+fn build_client(ca_pem: Option<&str>) -> anyhow::Result<reqwest::Client> {
+    let mut b = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        // Spec E14: a 3xx must reach this tool, not be followed inside `.send()`.
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(pem) = ca_pem {
+        b = b.add_root_certificate(
+            reqwest::Certificate::from_pem(pem.as_bytes()).context("parsing ca_pem")?,
+        );
+    }
+    b.build().context("building HTTP client")
+}
+
 async fn do_get(
     base_url: &str,
     path: &str,
     token: &str,
     client: &reqwest::Client,
 ) -> CallToolResult {
-    let url = format!("{base_url}{path}");
-    match client.get(&url).header(TOKEN_HEADER, token).send().await {
-        Ok(resp) => {
+    fetch(&format!("{base_url}{path}"), Some(token), client).await
+}
+
+async fn fetch(url: &str, token: Option<&str>, client: &reqwest::Client) -> CallToolResult {
+    let mut req = client.get(url);
+    if let Some(t) = token {
+        req = req.header(TOKEN_HEADER, t);
+    }
+    match req.send().await {        Ok(resp) => {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
             if status.is_success() {
@@ -121,26 +165,12 @@ async fn main() -> anyhow::Result<()> {
         serde_json::from_str(&input).context("parsing invocation JSON")?;
 
     let token = read_token(TOKEN_PATH)?;
-    let base_url = std::env::var(BASE_URL_ENV).with_context(|| {
-        format!("{BASE_URL_ENV} not set — expected from the credential catalog")
-    })?;
-    let path = invocation
-        .arguments
-        .get("path")
-        .and_then(Value::as_str)
-        .unwrap_or("/")
-        .to_string();
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        // Spec E14: without this, a 3xx from the broker (or, through the
-        // broker, from an upstream) is silently followed inside `.send()`
-        // and this tool never sees it — the whole point of the broker
-        // returning a redirect unfollowed is defeated one hop later.
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .context("building HTTP client")?;
-    let result = do_get(&base_url, &path, &token, &client).await;
+    let ca_pem = invocation.arguments.get("ca_pem").and_then(Value::as_str);
+    let client = build_client(ca_pem)?;
+    let result = match target(&invocation.arguments, std::env::var(BASE_URL_ENV).ok())? {
+        Target::Url(url) => fetch(&url, None, &client).await,
+        Target::Base { base, path } => do_get(&base, &path, &token, &client).await,
+    };
 
     println!("{}", serde_json::to_string(&result)?);
     Ok(())
@@ -292,5 +322,58 @@ mod tests {
             1,
             "the redirect must not have been followed to a second request"
         );
+    }
+
+    /// The new `url` mode sends NO capability header (the proxy credential is the only one).
+    #[tokio::test]
+    async fn a_direct_url_fetch_sends_no_capability_header() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/get")).respond_with(ResponseTemplate::new(200).set_body_string("ok")).mount(&server).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let r = fetch(&format!("{}/get", server.uri()), None, &client).await;
+        assert!(!r.is_error, "{r:?}");
+        let sent = &server.received_requests().await.unwrap()[0];
+        assert!(sent.headers.get("x-kubeclaw-token").is_none());
+        assert!(sent.headers.get("authorization").is_none());
+    }
+
+    #[test]
+    fn target_prefers_url_and_refuses_a_non_https_one() {
+        let args = serde_json::json!({"url": "https://x.pub.acme.test:8443/get"});
+        assert_eq!(target(&args, None).unwrap(), Target::Url("https://x.pub.acme.test:8443/get".into()));
+        assert!(matches!(target(&serde_json::json!({"path": "/p"}), Some("http://b".into())).unwrap(), Target::Base { .. }));
+        assert!(target(&serde_json::json!({"path": "/p"}), None).is_err());
+        assert!(target(&serde_json::json!({"url": "http://x.test/"}), None).is_err(), "https only");
+    }
+
+    #[test]
+    fn build_client_accepts_no_ca_and_refuses_garbage() {
+        assert!(build_client(None).is_ok());
+        // reqwest's rustls backend accepts a PEM with no certificates; a malformed certificate body is the real refusal.
+        assert!(build_client(Some("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")).is_err());
+    }
+
+    /// A stock reqwest client honours HTTPS_PROXY and preempts Basic auth from its userinfo.
+    /// base64("kubeclaw:tok-123") = a3ViZWNsYXc6dG9rLTEyMw==
+    #[tokio::test]
+    async fn the_client_honors_https_proxy_env_and_sends_basic_userinfo() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = s.read(&mut buf).await.unwrap();
+            let _ = s.write_all(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n").await;
+            String::from_utf8_lossy(&buf[..n]).to_string()
+        });
+        std::env::set_var("HTTPS_PROXY", format!("http://kubeclaw:tok-123@{addr}"));
+        let client = build_client(None).unwrap();
+        std::env::remove_var("HTTPS_PROXY");
+        let r = fetch("https://api.example.test:8443/get", None, &client).await;
+        assert!(r.is_error, "the proxy refused the CONNECT: {r:?}");
+        let head = seen.await.unwrap();
+        assert!(head.starts_with("CONNECT api.example.test:8443 HTTP/1.1"), "{head}");
+        assert!(head.contains("Basic a3ViZWNsYXc6dG9rLTEyMw=="), "{head}");
     }
 }
