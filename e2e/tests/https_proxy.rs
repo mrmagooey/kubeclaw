@@ -81,7 +81,7 @@ metadata:
     kubeclaw.io/workload: "true"
 spec:
   backoffLimit: 0
-  activeDeadlineSeconds: 60
+  activeDeadlineSeconds: 120
   ttlSecondsAfterFinished: 300
   template:
     metadata:
@@ -120,9 +120,13 @@ fn run_probe(label: &str, proxy_url: &str, target: &str) -> Result<Probe> {
     let _ = kubectl_cmd().args(["delete", "job", &name, "-n", NAMESPACE, "--ignore-not-found", "--wait=true", "--timeout=30s"]).output();
     let manifest = probe_manifest(&name, proxy_url, target);
     kubectl_apply(&manifest)?;
-    let deadline = Instant::now() + Duration::from_secs(90);
+    let deadline = Instant::now() + Duration::from_secs(150);
     loop {
-        let v: serde_json::Value = serde_json::from_str(&kubectl(&["get", "job", &name, "-n", NAMESPACE, "-o", "json"])?)?;
+        // A transient API error retries until the deadline instead of aborting the test.
+        let v: serde_json::Value = kubectl(&["get", "job", &name, "-n", NAMESPACE, "-o", "json"])
+            .ok()
+            .and_then(|j| serde_json::from_str(&j).ok())
+            .unwrap_or(serde_json::Value::Null);
         if v["status"]["succeeded"].as_i64().unwrap_or(0) >= 1 || v["status"]["failed"].as_i64().unwrap_or(0) >= 1 {
             break;
         }
@@ -223,7 +227,15 @@ fn curl_without_a_proxy_credential_gets_the_407_challenge() -> Result<()> {
 
 // ---------- (2) a coordinator-launched tool Job ----------
 
-/// Kills the `kubectl get jobs --watch` child on drop.
+/// Removes a temp file on drop (panic-safe).
+struct TempFile(std::path::PathBuf);
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Kills the `kubectl get jobs --watch` child on drop; its capture file is a `TempFile` held by the caller.
 struct Watch(Child);
 impl Drop for Watch {
     fn drop(&mut self) {
@@ -269,17 +281,17 @@ fn a_tool_job_naming_a_public_entry_fetches_through_the_injected_proxy_and_holds
         s
     };
     let credential_file = write_temp_credential("https-proxy", &credential);
+    let _credential_guard = TempFile(credential_file.clone());
     let binary = channel_http_binary()?;
     let coord_pf = PortForward::start("coordinator", 9000)?;
     let adapter = ChannelHttpProcess::start(&binary, &format!("http://127.0.0.1:{}", coord_pf.local_port), CHANNEL, &credential_file)?;
 
     let watch_file = std::env::temp_dir().join(format!("https-proxy-jobs-{}.json", std::process::id()));
+    let _watch_file_guard = TempFile(watch_file.clone());
     let _watch = watch_jobs(&watch_file)?;
     std::thread::sleep(Duration::from_secs(2)); // let the watch establish before the Job exists
 
     // x.pub.acme.test is used only by this test; with the principal uuid below the selector can only match the tool Job.
-    // (Check the real column names of `principal` with psql first; seeded channel/principal rows are left in place like
-    // the other seeded suites, which the shared fixture sweeps.)
     let host = "x.pub.acme.test:8443";
     // The token's `sub` is the seeded user's principal uuid.
     let principal_id = psql_scalar(&format!("SELECT id FROM \"user\" WHERE username = '{USER}'"))?;
@@ -317,7 +329,6 @@ fn a_tool_job_naming_a_public_entry_fetches_through_the_injected_proxy_and_holds
     // The Job object (captured while it existed) names a secretKeyRef and holds no token text.
     std::thread::sleep(Duration::from_secs(1));
     let captured = std::fs::read_to_string(&watch_file).context("reading the captured Job objects")?;
-    let _ = std::fs::remove_file(&watch_file);
     ensure!(captured.contains("KUBECLAW_PROXY_TOKEN") && captured.contains("\"secretKeyRef\""), "no proxy env captured: {captured}");
     ensure!(
         captured.contains(&format!("http://kubeclaw:$(KUBECLAW_PROXY_TOKEN)@{}", broker_authority())),

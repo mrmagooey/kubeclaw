@@ -82,8 +82,9 @@ fn target(arguments: &Value, base_url: Option<String>) -> anyhow::Result<Target>
         anyhow::ensure!(url.starts_with("https://"), "url must be an https URL");
         return Ok(Target::Url(url.to_string()));
     }
-    let base = base_url
-        .with_context(|| format!("{BASE_URL_ENV} not set — expected from the credential catalog"))?;
+    let base = base_url.with_context(|| {
+        format!("{BASE_URL_ENV} not set — expected from the credential catalog")
+    })?;
     let path = arguments
         .get("path")
         .and_then(Value::as_str)
@@ -133,7 +134,8 @@ async fn fetch(url: &str, token: Option<&str>, client: &reqwest::Client) -> Call
     if let Some(t) = token {
         req = req.header(TOKEN_HEADER, t);
     }
-    match req.send().await {        Ok(resp) => {
+    match req.send().await {
+        Ok(resp) => {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
             if status.is_success() {
@@ -228,7 +230,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let result = do_get(&server.uri(), "/status", "the-token", &client).await;
         assert!(!result.is_error, "request failed: {result:?}");
 
@@ -263,7 +265,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let result = do_get(&server.uri(), "/status", "tok", &client).await;
 
         assert_eq!(
@@ -287,7 +289,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let result = do_get(&server.uri(), "/status", "tok", &client).await;
 
         assert!(result.is_error);
@@ -340,7 +342,11 @@ mod tests {
     #[tokio::test]
     async fn a_direct_url_fetch_sends_no_capability_header() {
         let server = MockServer::start().await;
-        Mock::given(method("GET")).and(path("/get")).respond_with(ResponseTemplate::new(200).set_body_string("ok")).mount(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+            .mount(&server)
+            .await;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let r = fetch(&format!("{}/get", server.uri()), None, &client).await;
         assert!(!r.is_error, "{r:?}");
@@ -352,17 +358,29 @@ mod tests {
     #[test]
     fn target_prefers_url_and_refuses_a_non_https_one() {
         let args = serde_json::json!({"url": "https://x.pub.acme.test:8443/get"});
-        assert_eq!(target(&args, None).unwrap(), Target::Url("https://x.pub.acme.test:8443/get".into()));
-        assert!(matches!(target(&serde_json::json!({"path": "/p"}), Some("http://b".into())).unwrap(), Target::Base { .. }));
+        assert_eq!(
+            target(&args, None).unwrap(),
+            Target::Url("https://x.pub.acme.test:8443/get".into())
+        );
+        assert!(matches!(
+            target(&serde_json::json!({"path": "/p"}), Some("http://b".into())).unwrap(),
+            Target::Base { .. }
+        ));
         assert!(target(&serde_json::json!({"path": "/p"}), None).is_err());
-        assert!(target(&serde_json::json!({"url": "http://x.test/"}), None).is_err(), "https only");
+        assert!(
+            target(&serde_json::json!({"url": "http://x.test/"}), None).is_err(),
+            "https only"
+        );
     }
 
     #[test]
     fn build_client_accepts_no_ca_and_refuses_garbage() {
         assert!(build_client(None).is_ok());
         // reqwest's rustls backend accepts a PEM with no certificates; a malformed certificate body is the real refusal.
-        assert!(build_client(Some("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")).is_err());
+        assert!(build_client(Some(
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
+        ))
+        .is_err());
     }
 
     /// A stock reqwest client honours HTTPS_PROXY and preempts Basic auth from its userinfo.
@@ -376,16 +394,26 @@ mod tests {
             let (mut s, _) = listener.accept().await.unwrap();
             let mut buf = vec![0u8; 4096];
             let n = s.read(&mut buf).await.unwrap();
-            let _ = s.write_all(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n").await;
+            let _ = s
+                .write_all(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n")
+                .await;
             String::from_utf8_lossy(&buf[..n]).to_string()
         });
+        // The only test reading the process env: every other test's client is `.no_proxy()`. Restore any prior value.
+        let prior = std::env::var_os("HTTPS_PROXY");
         std::env::set_var("HTTPS_PROXY", format!("http://kubeclaw:tok-123@{addr}"));
         let client = build_client(None).unwrap();
-        std::env::remove_var("HTTPS_PROXY");
+        match prior {
+            Some(v) => std::env::set_var("HTTPS_PROXY", v),
+            None => std::env::remove_var("HTTPS_PROXY"),
+        }
         let r = fetch("https://api.example.test:8443/get", None, &client).await;
         assert!(r.is_error, "the proxy refused the CONNECT: {r:?}");
         let head = seen.await.unwrap();
-        assert!(head.starts_with("CONNECT api.example.test:8443 HTTP/1.1"), "{head}");
+        assert!(
+            head.starts_with("CONNECT api.example.test:8443 HTTP/1.1"),
+            "{head}"
+        );
         assert!(head.contains("Basic a3ViZWNsYXc6dG9rLTEyMw=="), "{head}");
     }
 }
