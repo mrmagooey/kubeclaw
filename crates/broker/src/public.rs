@@ -1,12 +1,10 @@
 //! Public egress (docs/specs/2026-10-24-v2-public-egress.md): a catalog destination for https hosts the caller names in
 //! the request path, bounded by the operator's `hosts` / `any_public` and `ports`.
 //!
-// One reqwest client per `public` entry, built at startup: the client's DNS resolver ([`DynamicResolver`]) closes
-// over THAT
+//! One reqwest client per `public` entry, built at startup: the client's DNS resolver ([`DynamicResolver`]) closes over THAT
 //! entry's `allow_private_cidrs`, so one entry's opened /32 can never admit a request made through a sibling (F9). The
 //! static `AppState.http` client is never used for these requests (it lacks the private-space deny-list). The resolver
-// filters the one lookup reqwest performs and reqwest dials only what it returns, so there is no check-then-connect
-// gap.
+//! filters the one lookup reqwest performs and reqwest dials only what it returns, so there is no check-then-connect gap.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -32,11 +30,9 @@ pub struct PublicEgress {
 
 impl PublicEgress {
     /// Builds one client per `Public` entry of `catalog` with that entry's own `allow_private_cidrs`. It never reads a
-    /// `ServicePolicy`, so the dynamic boundary's allow list is not inherited. Re-validates each entry's allow list
-    /// (the
+    /// `ServicePolicy`, so the dynamic boundary's allow list is not inherited. Re-validates each entry's allow list (the
     /// same `validate_allow_private_cidrs` `validate_ranges` runs), so it is safe on a catalog nobody validated.
-    /// `extra_roots_pem` is `KUBECLAW_DYNAMIC_CA_BUNDLE` (F11): extra trust roots on top of webpki for every public
-    /// client.
+    /// `extra_roots_pem` is `KUBECLAW_DYNAMIC_CA_BUNDLE` (F11): extra trust roots on top of webpki for every public client.
     pub fn new(
         catalog: &Catalog,
         internal_ranges: &[ipnet::Ipv4Net],
@@ -49,8 +45,7 @@ impl PublicEgress {
             let Destination::Public { public } = &entry.destination else {
                 continue;
             };
-            // The catalog does not enforce id uniqueness; a duplicate would pair one entry's policy with another's
-            // client.
+            // The catalog does not enforce id uniqueness; a duplicate would pair one entry's policy with another's client.
             if clients.contains_key(&entry.id) {
                 anyhow::bail!("duplicate public entry id '{}'", entry.id);
             }
@@ -77,13 +72,10 @@ impl PublicEgress {
     }
 }
 
-/// Serves one request to a `Destination::Public` entry. Called from `proxy_handler` AFTER `verify_capability_token`,
-/// so the
-/// destination in `upstream_path` is parsed only for an authenticated caller. Steps (4.4): resolve the destination,
-/// take the
+/// Serves one request to a `Destination::Public` entry. Called from `proxy_handler` AFTER `verify_capability_token`, so the
+/// destination in `upstream_path` is parsed only for an authenticated caller. Steps (4.4): resolve the destination, take the
 /// entry's client, build the https URL (scheme hardcoded) and re-check it, send, relay. Exactly one audit line on every
-/// path, never carrying the path or query; `opaque_error` details carry the entry id and host only, and reqwest
-/// errors go
+/// path, never carrying the path or query; `opaque_error` details carry the entry id and host only, and reqwest errors go
 /// through `without_url()` (they embed the full URL, query included, otherwise).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
@@ -213,8 +205,7 @@ pub(crate) async fn handle(
     }
 }
 
-/// The startup line naming one public entry (4.6): the one fact an operator compares with their NetworkPolicy (m2d
-/// E10).
+/// The startup line naming one public entry (4.6): the one fact an operator compares with their NetworkPolicy (m2d E10).
 /// `None` for any other entry kind.
 pub fn accepted_line(entry: &CatalogEntry) -> Option<String> {
     let Destination::Public { public } = &entry.destination else {
@@ -227,8 +218,7 @@ pub fn accepted_line(entry: &CatalogEntry) -> Option<String> {
     ))
 }
 
-/// The startup WARN for `any_public: true` (4.6): the bound is removed, so every principal holding the grant can
-/// reach any
+/// The startup WARN for `any_public: true` (4.6): the bound is removed, so every principal holding the grant can reach any
 /// public DNS name. `None` for a `hosts` entry and for any other entry kind.
 pub fn any_public_warning(entry: &CatalogEntry) -> Option<String> {
     let Destination::Public { public } = &entry.destination else {
@@ -242,10 +232,8 @@ pub fn any_public_warning(entry: &CatalogEntry) -> Option<String> {
     })
 }
 
-/// T3: a strict dotted quad. `Ipv4Addr::from_str` accepts exactly four decimal octets with no leading zeros, so
-/// `127.1`,
-/// `0x7f.0.0.1`, `010.0.0.1`, `2130706433` and `1.2.3.4.5` are not literals (and fail `validate_host`, so they are
-/// refused).
+/// T3: a strict dotted quad. `Ipv4Addr::from_str` accepts exactly four decimal octets with no leading zeros, so `127.1`,
+/// `0x7f.0.0.1`, `010.0.0.1`, `2130706433` and `1.2.3.4.5` are not literals (and fail `validate_host`, so they are refused).
 pub(crate) fn parse_ipv4_literal(host: &str) -> Option<Ipv4Addr> {
     host.parse::<Ipv4Addr>().ok()
 }
@@ -270,12 +258,10 @@ pub(crate) fn connect_credential(headers: &HeaderMap) -> Option<String> {
 }
 
 /// T8: the catalog's `Public` and `Tcp` entries, in catalog order, whose id is in `creds` and which admit `host:port`
-/// by their
-/// OWN rule (`public_admits` / `tcp_admits`, the one definition each). A host that is neither a strict IPv4 literal
-/// nor a DNS
-/// name (single label, trailing dot, `127.1`, `0x7f.1`, upper case) admits nothing. A literal is only ever admitted
-/// by a Tcp
-/// entry (a Public entry refuses it, even under `any_public`). `host` must be the `normalize_authority` output.
+/// by their OWN rule (`public_admits` / `tcp_admits`, the one definition each). A host that is neither a strict IPv4
+/// literal nor a DNS name (single label, trailing dot, `127.1`, `0x7f.1`, upper case) admits nothing. A literal is
+/// only ever admitted by a Tcp entry (a Public entry refuses it, even under `any_public`). `host` must be the
+/// `normalize_authority` output.
 pub(crate) fn connect_candidates<'a>(
     catalog: &'a ServableCatalog,
     creds: &[String],
@@ -317,8 +303,7 @@ impl PickError {
 }
 
 /// T4: the allow list a connect candidate's dial filter uses: a Public entry's `allow_private_cidrs`, a Tcp entry's
-/// `cidrs`.
-/// `None` for any other kind (skipped).
+/// `cidrs`. `None` for any other kind (skipped).
 fn connect_allow(entry: &CatalogEntry) -> Option<&[ipnet::Ipv4Net]> {
     match &entry.destination {
         Destination::Public { public } => Some(&public.allow_private_cidrs),
@@ -328,8 +313,8 @@ fn connect_allow(entry: &CatalogEntry) -> Option<&[ipnet::Ipv4Net]> {
 }
 
 /// H4 + H8 + T4: one answer set (the lookup, or a literal as a one-element list), filtered per candidate with THAT
-/// candidate's
-/// allow list; the first candidate with a surviving address wins and its first survivor is the pinned dial address.
+/// candidate's allow list; the first candidate with a surviving address wins and its first survivor is the pinned
+/// dial address.
 pub(crate) fn pick_connect_dial<'a>(
     addrs: &[SocketAddr],
     candidates: &[&'a CatalogEntry],
@@ -801,8 +786,7 @@ mod connect_tests {
         assert_eq!(connect_credential(&h).as_deref(), Some("first"));
     }
 
-    /// T3: a strict dotted quad only. Everything `Ipv4Addr::from_str` refuses is not a literal (and fails
-    /// `validate_host`).
+    /// T3: a strict dotted quad only. Everything `Ipv4Addr::from_str` refuses is not a literal (and fails `validate_host`).
     #[test]
     fn parse_ipv4_literal_table() {
         for (s, want) in [
@@ -941,8 +925,8 @@ mod connect_tests {
     }
 
     /// T4: a private answer survives only inside `cidrs`; a PUBLIC answer survives even outside `cidrs` for a name
-    /// (pinned,
-    /// Review Focus 3); the non-overridable deny-list always applies; a candidate list falls through like item 2's H4.
+    /// (pinned, Review Focus 3); the non-overridable deny-list always applies; a candidate list falls through like
+    /// item 2's H4.
     #[test]
     fn pick_connect_dial_uses_cidrs_for_tcp_candidates() {
         let internal: Vec<ipnet::Ipv4Net> = vec!["10.96.0.0/12".parse().unwrap()];
