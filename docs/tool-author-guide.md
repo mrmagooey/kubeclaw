@@ -416,7 +416,7 @@ A tool that must fetch an https URL on a host the model chooses names a `public`
 
 ### Standard clients: `HTTPS_PROXY`
 
-A tool that already speaks the standard proxy protocol needs no URL rewriting. When the operator has set `KUBECLAW_BROKER_PROXY_URL` and a name in your manifest's `credentials` is a `public` or `tcp` catalog entry, the Job gets `HTTPS_PROXY` and `https_proxy` set to `http://kubeclaw:$(KUBECLAW_PROXY_TOKEN)@<broker host>:<port>`, and `KUBECLAW_PROXY_TOKEN` (read from the Job's own token Secret, never written into the Job object). The clients that read it: curl, git, pip, Go `net/http`, Python `requests` and `httpx`, and Node with an env-proxy agent. The client opens `CONNECT <host>:<port>` to the broker with Basic auth; the broker dials the address your entry admits and then copies bytes, so TLS runs between your tool and the public host.
+A tool that already speaks the standard proxy protocol needs no URL rewriting. When the operator has set `KUBECLAW_BROKER_PROXY_URL` and a name in your manifest's `credentials` is a `public` or `tcp` catalog entry, the Job gets `HTTPS_PROXY` and `https_proxy` set to `http://kubeclaw:$(KUBECLAW_PROXY_TOKEN)@<broker host>:<port>`, and `KUBECLAW_PROXY_TOKEN` (read from the Job's own token Secret, never written into the Job object). The clients that read it: curl, git, pip, Go `net/http`, Python `requests` and `httpx`, and Node with an env-proxy agent. The client opens `CONNECT <host>:<port>` to the broker with Basic auth; the broker dials the address your entry admits and then copies bytes, so TLS runs between your tool and the public host (for a public entry; a `tcp` entry's stream is opaque and carries whatever protocol the client speaks).
 
 To turn it on, name a `public` entry in the manifest's `credentials`; nothing else is needed:
 
@@ -448,8 +448,8 @@ The stream is opaque. Clients that speak CONNECT (curl for the schemes it suppor
 
 - socat: `socat TCP-LISTEN:<lport>,fork,bind=127.0.0.1 PROXY:<broker host>:<dest-host>:<dest-port>,proxyport=<broker port>,proxyauth=kubeclaw:$KUBECLAW_PROXY_TOKEN`, then connect your client to `127.0.0.1:<lport>`. Split `KUBECLAW_PROXY_HOSTPORT` into host and port in your wrapper.
 - ncat: `ncat --proxy $KUBECLAW_PROXY_HOSTPORT --proxy-type http --proxy-auth kubeclaw:$KUBECLAW_PROXY_TOKEN <dest-host> <dest-port>`.
-- ssh: set `ProxyCommand` to the ncat form (or a socat form): `ssh -o ProxyCommand='ncat --proxy $KUBECLAW_PROXY_HOSTPORT --proxy-type http --proxy-auth kubeclaw:$KUBECLAW_PROXY_TOKEN %h %p' user@db-jump`; git over ssh uses the same through `core.sshCommand`.
+- ssh: set `ProxyCommand` to the ncat form (or a socat form): `ssh -o ProxyCommand='ncat --proxy $KUBECLAW_PROXY_HOSTPORT --proxy-type http --proxy-auth kubeclaw:$KUBECLAW_PROXY_TOKEN %h %p' user@db-jump`; git over ssh uses the same through `core.sshCommand`: `git -c core.sshCommand="ssh -o ProxyCommand='ncat --proxy $KUBECLAW_PROXY_HOSTPORT --proxy-type http --proxy-auth kubeclaw:$KUBECLAW_PROXY_TOKEN %h %p'" clone ssh://git@host:22/repo.git`.
 
-Do not print the environment or enable verbose proxy logging: the proxy URL and the `--proxy-auth` argument carry the Job's token.
+Do not print the environment or enable verbose proxy logging: the proxy URL and the `--proxy-auth` argument carry the Job's token. The socat `proxyauth=` and ncat `--proxy-auth` forms put the token on a command line, where any process in the pod can read it through `ps` or `/proc/*/cmdline`; this adds no authority (the token file is already readable and the token expires with the Job), but avoid logging command lines.
 
 **Idle timeout.** The broker closes a pipe that carries no bytes for 300 seconds, and the timeout is fixed. A long-idle session must send application traffic or reconnect: ssh `ServerAliveInterval=60`, libpq `keepalives_idle` (which only helps when the client sends app-level traffic; a TCP keepalive is not application data and does not reset the timer).

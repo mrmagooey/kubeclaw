@@ -14,7 +14,7 @@ fn assert_mentions(name: &str, doc: &str, needles: &[&str]) {
     let missing: Vec<&&str> = needles.iter().filter(|n| !doc.contains(**n)).collect();
     assert!(missing.is_empty(), "{name} does not mention: {missing:?}");
 }
-/// The text from `heading` up to the next heading of the same or a higher level (`## ` or `# `), or the end.
+/// The text from `heading` up to the next level-2 heading (the first ` ## ` after it), or the end; `###` subsections stay inside.
 fn section<'a>(name: &str, doc: &'a str, heading: &str) -> &'a str {
     let start = doc.find(heading).unwrap_or_else(|| panic!("{name}: the section {heading:?} is gone"));
     let rest = &doc[start + heading.len()..];
@@ -30,13 +30,13 @@ fn install_documents_the_tcp_arm_the_rules_the_egress_policy_and_the_risks() {
         &[
             "\"tcp\": { \"hosts\": [\"db.corp.example\"], \"cidrs\": [\"198.51.100.0/24\"], \"ports\": [5432] }",
             "`ports` is required",
-            "no default",
+            "is required (1..65535, no default)",
             "At least one of `hosts` and `cidrs`",
             "a bare `*` is refused",
             "`cidrs` does not confine names",
-            "dialled",
+            "is dialled, because naming the host is the grant",
             "`KUBECLAW_INTERNAL_RANGES`",
-            "overlaps",
+            "A cidr that overlaps (contains or is contained in) any denied range is refused",
             "`0x7f.1`",
             "never a literal",
             "shadowed",
