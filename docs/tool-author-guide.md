@@ -239,7 +239,7 @@ stdin within `KUBECLAW_BACKGROUND_JOB_START_SECONDS`, 300 by default) fail the t
 
 ### Scratch space
 
-Every tool Job, foreground and background, has a writable `/tmp` (an emptyDir on the node's disk, sized by `scratch_mib`), and `HOME` and `TMPDIR` point at it. `HOME` and `TMPDIR` are reserved: the coordinator sets them last, so they win over an operator-set environment variable of the same name.
+Every tool Job, foreground and background, has a writable `/tmp` (an emptyDir on the node's disk, sized by `scratch_mib`), and `HOME` and `TMPDIR` point at it. `HOME` and `TMPDIR` are reserved: an operator's catalog entry (`base_url_envs`) of the same name is dropped from the Job's environment, so each name appears once, set to `/tmp`.
 
 - Exceeding the limit does not fail the write with ENOSPC on most clusters: the kubelet evicts the pod, 10 to 70 seconds after the limit is passed (it is not synchronous).
 - A foreground call then returns the tool error `tool exited <code>: killed: evicted (<kubelet message>)`, followed by the last lines of the log, whatever the tool's output.

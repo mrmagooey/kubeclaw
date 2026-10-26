@@ -144,6 +144,9 @@ Eviction lands roughly 10 to 70 s after the limit is passed (kubelet volume stat
 - `pod_evicted` on live-shaped pod JSON: Failed+Evicted with a real terminated state; Failed+Evicted synthetic-only; Failed not evicted; Succeeded.
 - Foreground interpretation of `PodExit::Evicted` gives the evicted error even with exit code 0 and valid JSON stdout.
 - `classify_background` maps Evicted to `PodLost` (a new case beside case 8), and DeadlineExceeded still wins.
+- `eviction_event_message` on live-shaped Event JSON: a matching kubelet `Evicted` Event gives its message trimmed; a `Killing` reason, another pod's name or a non-Pod kind gives none; a missing message gives `""`.
+- `with_eviction_event`: an `Exited` pod plus an Event becomes `Evicted` (keeping the exit code); no Event or an already `Evicted` pod is unchanged; its result interprets as `killed: evicted (`.
+- `finished_but_evicted`: a `Finished` background Job plus an Event is `PodLost`; otherwise unchanged.
 - Schema accepts 1 and 65536, and refuses 0, 65537, 1.5 and `"8"`.
 - Config bounds for the new variable (range-tuple test).
 - `scratch_warnings` above, at and below the ceiling.
@@ -164,8 +167,8 @@ Its existing SIGTERM handling is unchanged. Tests:
 1. **Control.** Register a tool with no `scratch_mib`, then run it with `scratch_bytes` = 32 MiB and no hold. It succeeds and reports `tmpdir` and `home` = `/tmp` and `written` = 33554432.
 2. **Eviction.**
    - Register the same image under another name with `scratch_mib: 8` and `timeout_seconds: 300`, then run it with `scratch_bytes` = 32 MiB and `hold_seconds` = 180.
-   - Before sending the turn, the test starts a pod watch (or a ≤250 ms poll) on the Job's pods. It records whether a Failed+Evicted pod was EVER observed, along with that sighting's message. The Job is deleted about 0.5 s after the call returns, so a slow poll can miss it.
-   - Assert an Evicted sighting within 150 s (the load-bearing check), a message containing `exceeds`, and a tool result containing `killed: evicted`.
+   - Before sending the turn, the test records its start time (less a 5 s clock-skew margin) and deletes leftover Jobs of this tool.
+   - Assert, within 20 s of the call returning, a kubelet `Evicted` Event on a pod of this tool dated at or after the start time (the load-bearing check; the Event outlives the Job), whose message contains `exceeds`; the call returns within 150 s; and the tool result contains `killed: evicted`. (Amended 2026-10-25 after the cluster gate: the original pod watch asserted a Failed+Evicted pod, which a tool that exits 0 on SIGTERM never produces; see 4.5.)
    - The test comment flags it as timing-sensitive and notes the FS-quota caveat. If it does not evict, run `kubectl describe pod` before changing any numbers.
 
 **Docs pins:** a new `e2e/tests/docs_tool_scratch.rs` pins the docs facts, section-scoped, in the same style as `docs_tool_grants_task_progress.rs`.
@@ -178,7 +181,7 @@ Its existing SIGTERM handling is unchanged. Tests:
   - section 7 covers the scratch limits, the eviction texts and their timing, the FS-quota caveat, shadowed `/tmp`, the overridden `HOME`, the absent scheduler request, and `HOME`/`TMPDIR` as reserved names.
 - `docs/INSTALL.md`: `KUBECLAW_TOOL_SCRATCH_MAX_MIB` with the operator variables, the node-disk note, and `HOME`/`TMPDIR` as reserved `base_url_envs` names.
 - `CHANGELOG.md` `[0.1.0]`: one entry.
-- `docs/PROJECT-STATE.md`: an un-numbered note, "implemented on `feat/tool-scratch`", changed to "merged to `v2`" at merge.
+- `docs/PROJECT-STATE.md`: an un-numbered note, "implemented on `feat/tool-scratch`", changed to "merged to `v2`" at merge (done).
 
 ## 9. Open questions
 

@@ -121,6 +121,6 @@ fn the_changelog_and_project_state_record_scratch() {
     assert_mentions(
         "PROJECT-STATE.md",
         &state,
-        &["Note (tool scratch, 2026-10-25)", "implemented on `feat/tool-scratch`", "docs/specs/2026-10-25-v2-tool-scratch.md"],
+        &["Note (tool scratch, 2026-10-25)", "migration 0054), merged to `v2`", "docs/specs/2026-10-25-v2-tool-scratch.md"],
     );
 }
