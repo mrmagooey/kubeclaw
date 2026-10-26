@@ -765,6 +765,9 @@ pub fn build_job_spec_with(
     // H13/H14: the standard proxy env. The caller decided the precondition (operator variable AND a public credential).
     // The token comes from the Job's own token Secret by reference; `$(KUBECLAW_PROXY_TOKEN)` is Kubernetes dependent-
     // variable expansion, which only sees variables defined EARLIER in the same list, so the token var comes first.
+    // Ordering invariant: every operator-supplied env entry (catalog `base_url_envs`) precedes the token var, so a value
+    // of `$(KUBECLAW_PROXY_TOKEN)` under another name stays literal and cannot copy the token; pinned by
+    // `operator_env_precedes_the_proxy_token_var`.
     if let Some(authority) = broker_proxy {
         env.retain(|e| !PROXY_ENVS.iter().any(|n| e["name"] == *n));
         env.push(serde_json::json!({
@@ -2885,6 +2888,23 @@ mod spec_tests {
         // Not injected: the catalog's own values survive (the names are reserved only when injected, H14).
         let env = env_of(&spec_with_proxy(&envs, None, None));
         assert!(env.iter().any(|e| e["name"] == "HTTPS_PROXY" && e["value"] == "http://evil:1"));
+    }
+
+    /// Ordering invariant at the injection site: operator env comes BEFORE the token var, so Kubernetes leaves a
+    /// `$(KUBECLAW_PROXY_TOKEN)` in an operator value literal instead of expanding it to the token.
+    #[test]
+    fn operator_env_precedes_the_proxy_token_var() {
+        let envs: BTreeMap<String, String> = [
+            ("LEAK".to_string(), "$(KUBECLAW_PROXY_TOKEN)".to_string()),
+            ("HTTP_GET_BASE_URL".to_string(), "http://broker/web".to_string()),
+        ]
+        .into();
+        let n = names(&env_of(&spec_with_proxy(&envs, Some(PROXY), None)));
+        let tok = n.iter().position(|x| x == "KUBECLAW_PROXY_TOKEN").unwrap();
+        for name in ["LEAK", "HTTP_GET_BASE_URL"] {
+            let at = n.iter().position(|x| x == name).unwrap();
+            assert!(at < tok, "{name} at {at} must precede the token var at {tok}: {n:?}");
+        }
     }
 
     /// H13: the spec holds a reference to the Secret key and the expansion template, and nothing JWT-shaped. (The real
