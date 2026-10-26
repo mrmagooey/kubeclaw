@@ -148,7 +148,7 @@ no token (`kubectl get job -o json` contains `secretKeyRef`, not the token text)
   env-proxy agent), https only, the tool trusts public CAs itself, 403/407 meanings, in-cluster https is refused, token echo caution.
 - `docs/INSTALL.md`: `KUBECLAW_BROKER_PROXY_URL`, the startup WARN, the H16 accepted risks, per-principal cap.
 - `docs/capability-author-guide.md`: a capability holding a broker token naming a public entry can use CONNECT with Basic auth.
-- `CHANGELOG.md` `[0.1.0]`: one entry. `docs/PROJECT-STATE.md`: an un-numbered note "implemented on `feat/https-proxy`"
+- `CHANGELOG.md` `[0.1.0]`: one entry. `docs/PROJECT-STATE.md`: an un-numbered note "merged to `v2`"
   (changed to "merged to `v2`" at merge) with the accepted risks.
 
 ## 9. Open questions

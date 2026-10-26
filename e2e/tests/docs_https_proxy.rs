@@ -109,6 +109,6 @@ fn changelog_and_project_state_record_the_feature() {
     assert_mentions(
         "PROJECT-STATE.md",
         &state,
-        &["Note (HTTPS_PROXY, 2026-10-25)", "implemented on `feat/https-proxy`", "opaque stream", "token echo"],
+        &["Note (HTTPS_PROXY, 2026-10-25)", "merged to `v2`", "opaque stream", "token echo"],
     );
 }
