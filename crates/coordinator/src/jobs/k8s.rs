@@ -40,15 +40,16 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Env names the scratch volume owns; a catalog entry with either name is dropped from the Job's env.
 const SCRATCH_ENVS: [&str; 2] = ["HOME", "TMPDIR"];
 
-/// H13/H14/T11: the env the proxy injection owns; a same-named catalog `base_url_envs` entry is dropped from a Job that gets
-/// the injection (and only from such a Job).
+/// H13/H14/T11: the env the proxy injection owns; a same-named catalog `base_url_envs` entry is dropped from a Job
+/// that gets the injection (and only from such a Job).
 pub(crate) const PROXY_TOKEN_ENV: &str = "KUBECLAW_PROXY_TOKEN";
-/// T11: the broker's `host:port`, for clients that cannot read `HTTPS_PROXY` (socat, ncat, ssh `ProxyCommand`). Carries no secret.
+/// T11: the broker's `host:port`, for clients that cannot read `HTTPS_PROXY` (socat, ncat, ssh `ProxyCommand`).
+/// Carries no secret.
 pub(crate) const PROXY_HOSTPORT_ENV: &str = "KUBECLAW_PROXY_HOSTPORT";
 const PROXY_ENVS: [&str; 4] = [PROXY_TOKEN_ENV, "HTTPS_PROXY", "https_proxy", PROXY_HOSTPORT_ENV];
 
-/// H12/T11: the `host:port` to inject, or `None`. The Job must name a `Public` or `Tcp` catalog entry among its token's `creds`
-/// AND the operator must have set `KUBECLAW_BROKER_PROXY_URL`.
+/// H12/T11: the `host:port` to inject, or `None`. The Job must name a `Public` or `Tcp` catalog entry among its
+/// token's `creds` AND the operator must have set `KUBECLAW_BROKER_PROXY_URL`.
 fn proxy_for<'a>(
     runner_proxy: &'a Option<String>,
     creds: &[CredentialId],
@@ -764,7 +765,8 @@ pub fn build_job_spec_with(
         }));
     }
 
-    // H13/H14/T11: the standard proxy env plus KUBECLAW_PROXY_HOSTPORT. The caller decided the precondition (operator variable AND a public credential).
+    // H13/H14/T11: the standard proxy env plus KUBECLAW_PROXY_HOSTPORT. The caller decided the precondition (operator
+    // variable AND a public or tcp credential).
     // The token comes from the Job's own token Secret by reference; `$(KUBECLAW_PROXY_TOKEN)` is Kubernetes dependent-
     // variable expansion, which only sees variables defined EARLIER in the same list, so the token var comes first.
     // Ordering invariant: every operator-supplied env entry (catalog `base_url_envs`) precedes the token var, so a value
@@ -780,7 +782,8 @@ pub fn build_job_spec_with(
         for n in ["HTTPS_PROXY", "https_proxy"] {
             env.push(serde_json::json!({ "name": n, "value": url }));
         }
-        // T11: the broker's bare host:port, last of the four. No secret, so no ordering constraint beyond "after the token var".
+        // T11: the broker's bare host:port, last of the four. No secret, so no ordering constraint beyond "after the
+        // token var".
         env.push(serde_json::json!({ "name": PROXY_HOSTPORT_ENV, "value": authority }));
     }
 
@@ -2917,8 +2920,8 @@ mod spec_tests {
         }
     }
 
-    /// Review Focus 5 (T11): a tcp-only credential gets all four variables, in order, HOSTPORT carries the bare authority and
-    /// no secret, and the token var precedes the proxy vars. Foreground and background.
+    /// Review Focus 5 (T11): a tcp-only credential gets all four variables, in order, HOSTPORT carries the bare
+    /// authority and no secret, and the token var precedes the proxy vars. Foreground and background.
     #[test]
     fn a_tcp_only_credential_gets_all_four_variables_in_order() {
         let cat = kubeclaw_broker::Catalog::from_json(&serde_json::json!({ "entries": [
@@ -5569,6 +5572,17 @@ mod background_tests {
             let jwt = secret["stringData"]["token"].as_str().unwrap();
             assert!(jwt.starts_with("eyJ"), "bg={bg}: {jwt}");
             assert!(!job.to_string().contains(jwt), "bg={bg}: the token text is in the Job body");
+            // A tcp credential alone gets all four variables too, HOSTPORT being the bare authority.
+            let (job, _) = captured(bg, &["db"], Some("broker.ns.svc:8443")).await;
+            let n = env_names(&job);
+            let at = n.iter().position(|x| x == "KUBECLAW_PROXY_TOKEN").unwrap_or_else(|| panic!("bg={bg} tcp: {n:?}"));
+            assert_eq!(
+                n[at..],
+                ["KUBECLAW_PROXY_TOKEN", "HTTPS_PROXY", "https_proxy", "KUBECLAW_PROXY_HOSTPORT", "HOME", "TMPDIR"],
+                "bg={bg} tcp"
+            );
+            let hp = &job["spec"]["template"]["spec"]["containers"][0]["env"][at + 3];
+            assert_eq!(*hp, json!({"name": "KUBECLAW_PROXY_HOSTPORT", "value": "broker.ns.svc:8443"}), "bg={bg}");
             // A non-public credential, and a runner without the variable, get no proxy env.
             let (job, _) = captured(bg, &["echo"], Some("broker.ns.svc:8443")).await;
             assert!(!env_names(&job).iter().any(|x| x == "HTTPS_PROXY" || x == "KUBECLAW_PROXY_TOKEN" || x == "KUBECLAW_PROXY_HOSTPORT"), "bg={bg}: non-public credential");

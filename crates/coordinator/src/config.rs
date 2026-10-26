@@ -284,8 +284,8 @@ pub fn parse_broker_proxy_url(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<O
     Ok(Some(ProxyAuthority { host: host.to_string(), port }))
 }
 
-/// H12/T15: one startup WARN when the catalog has `public` or `tcp` entries but no proxy URL is configured (tool Jobs then get no
-/// `HTTPS_PROXY` and no `KUBECLAW_PROXY_HOSTPORT`; path addressing of public entries still works).
+/// H12/T15: one startup WARN when the catalog has `public` or `tcp` entries but no proxy URL is configured (tool Jobs
+/// then get no `HTTPS_PROXY` and no `KUBECLAW_PROXY_HOSTPORT`; path addressing of public entries still works).
 pub fn proxy_unset_warning(catalog: &kubeclaw_broker::Catalog, proxy: &Option<ProxyAuthority>) -> Option<String> {
     if proxy.is_some() {
         return None;
