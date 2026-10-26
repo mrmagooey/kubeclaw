@@ -1002,6 +1002,10 @@ mod connect_tests {
         ] {
             let got = pick_connect_dial(&[sa(literal)], &[&t], &internal, None);
             assert_eq!(got.is_ok(), ok, "{literal}");
+            if ok {
+                let (entry, addr) = got.unwrap();
+                assert_eq!((entry.id.as_str(), addr), ("t-lit", sa(literal)), "{literal}");
+            }
         }
         // A hand-built entry (bypassing validation) that lists a deny-listed address still cannot dial it.
         let evil = te(

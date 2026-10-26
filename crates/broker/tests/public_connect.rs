@@ -343,7 +343,6 @@ async fn refusals_are_403_with_a_positive_control() {
         ("host outside hosts", format!("other.pub.test:{port}"), good.clone(), "pc-403-p", "not_admitted"),
         ("port not listed", format!("api.pub.test:{bad_port}"), good.clone(), "pc-403-p", "not_admitted"),
         ("token not naming the entry", format!("api.pub.test:{port}"), other_entry, "pc-403-other", "not_admitted"),
-        ("an IP literal", format!("{}:{port}", local()), good.clone(), "pc-403-p", "bad_host"),
         ("a single-label name", format!("localhost:{port}"), good.clone(), "pc-403-p", "bad_host"),
         ("an invalid token", format!("api.pub.test:{port}"), "not.a.jwt".to_string(), "anonymous", "invalid_token"),
     ] {
@@ -355,6 +354,16 @@ async fn refusals_are_403_with_a_positive_control() {
             "{label}: expected reason={reason}: {lines:#?}"
         );
     }
+    // Plan ruling 1 (tcp entries): a strict IPv4 literal no tcp entry in creds admits is `not_admitted`, audited
+    // kind=tcp (item 2 audited it bad_host, kind=public).
+    let literal = format!("{}:{port}", local());
+    let (head, _s) = connect_raw(r.broker, &literal, &[("x-kubeclaw-token", good.clone())]).await;
+    assert_eq!(status(&head), 403, "{head}");
+    assert!(LOG_LINES.get().unwrap().lock().unwrap().iter().any(|l| {
+        l.contains(" kind=tcp principal=pc-403-p entry=unknown ")
+            && l.contains(&format!(" host={literal} "))
+            && l.ends_with("decision=denied reason=not_admitted")
+    }));
     // S4: a TUNNEL token is not a 403: on a non-Tunnel authority it keeps the old 404 + old denial line.
     let tunnel_tok = r
         .keyring
