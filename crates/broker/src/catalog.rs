@@ -472,7 +472,8 @@ impl CatalogEntry {
     }
 
     /// Host then port policy of a `Public` entry, the ONE definition path mode and CONNECT share. Panics on a non-Public
-    /// entry (callers branch on `destination` first).
+    /// entry (callers branch on `destination` first). `host` must already be `validate_host`-clean (callers validate first):
+    /// under `any_public` no DNS-name check happens here.
     pub(crate) fn public_admits(&self, host: &str, port: u16) -> Result<(), PublicError> {
         let Destination::Public { public } = &self.destination else {
             panic!("public_admits called on non-Public entry '{}'", self.id);

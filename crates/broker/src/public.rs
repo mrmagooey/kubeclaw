@@ -235,15 +235,11 @@ pub fn any_public_warning(entry: &CatalogEntry) -> Option<String> {
 /// H3: the CONNECT credential. `x-kubeclaw-token` if the header exists (its value alone; an empty or non-UTF-8 value is
 /// "no credential", plan ruling 3), else `Proxy-Authorization: Basic base64(<user>:<token>)` with the username ignored.
 /// A non-Basic scheme, invalid base64, invalid UTF-8, no `:` or an empty token is `None`. Read ONLY on CONNECT.
+/// Only the first of repeated `x-kubeclaw-token` / `Proxy-Authorization` headers is read.
 #[allow(dead_code)] // used from Task 2; remove the allow there
 pub(crate) fn connect_credential(headers: &HeaderMap) -> Option<String> {
     if let Some(v) = headers.get(TOKEN_HEADER) {
-        return v
-            .to_str()
-            .ok()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        return v.to_str().ok().filter(|s| !s.is_empty()).map(str::to_string);
     }
     let raw = headers.get(header::PROXY_AUTHORIZATION)?.to_str().ok()?;
     let (scheme, b64) = raw.split_once(' ')?;
@@ -258,7 +254,8 @@ pub(crate) fn connect_credential(headers: &HeaderMap) -> Option<String> {
 
 /// H4: the catalog's `Public` entries, in catalog order, whose id is in `creds` and whose `hosts`/`any_public` and `ports`
 /// admit `host:port` (the one rule path mode uses). A host that is not a DNS name (IP literal, single label, trailing dot)
-/// admits nothing, even under `any_public`.
+/// admits nothing, even under `any_public`. `host` must be the `normalize_authority` output (lower-case, one trailing dot
+/// stripped): the DNS-name check rejects upper case, so an unnormalised host fails closed with no candidates.
 #[allow(dead_code)] // removed in Task 2
 pub(crate) fn public_candidates<'a>(
     catalog: &'a ServableCatalog,
@@ -748,6 +745,50 @@ mod connect_tests {
         assert_eq!(
             pick_public_dial(&mixed, &[&any], &[], None).unwrap().1,
             sa("8.8.4.4:443")
+        );
+    }
+
+    #[test]
+    fn connect_credential_edge_cases() {
+        let std_b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        let mut h = HeaderMap::new();
+        // Unpadded base64 is rejected by the STANDARD engine: no credential.
+        let unpadded = std_b64("u:tok").trim_end_matches('=').to_string();
+        assert_ne!(unpadded, std_b64("u:tok"), "fixture must actually be unpadded");
+        h.insert(
+            header::PROXY_AUTHORIZATION,
+            HeaderValue::from_str(&format!("Basic {unpadded}")).unwrap(),
+        );
+        assert_eq!(connect_credential(&h), None);
+        // A double space after the scheme is tolerated (the payload is trimmed); it must not panic.
+        h.insert(
+            header::PROXY_AUTHORIZATION,
+            HeaderValue::from_str(&format!("Basic  {}", std_b64("u:tok"))).unwrap(),
+        );
+        assert_eq!(connect_credential(&h).as_deref(), Some("tok"));
+        // Repeated headers: only the first is read.
+        let mut h = HeaderMap::new();
+        h.append(header::PROXY_AUTHORIZATION, basic("u:first"));
+        h.append(header::PROXY_AUTHORIZATION, basic("u:second"));
+        assert_eq!(connect_credential(&h).as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn an_unnormalised_uppercase_host_yields_no_candidates() {
+        let cat = servable(vec![pe("p-any", &[], true, &[443], &[])]);
+        let creds = vec!["p-any".to_string()];
+        assert!(public_candidates(&cat, &creds, "API.Example.com", 443).is_empty());
+        assert_eq!(public_candidates(&cat, &creds, "api.example.com", 443).len(), 1);
+    }
+
+    #[test]
+    fn a_mixed_ipv6_and_denied_ipv4_answer_is_denied_not_not_ipv4() {
+        let internal: Vec<ipnet::Ipv4Net> = vec!["10.96.0.0/12".parse().unwrap()];
+        let any = pe("a-any", &[], true, &[443], &[]);
+        let mixed = [sa("[2001:db8::1]:443"), sa("10.96.5.5:443")];
+        assert_eq!(
+            pick_public_dial(&mixed, &[&any], &internal, None),
+            Err(PickError::Denied)
         );
     }
 }

@@ -122,18 +122,17 @@ impl TunnelConcurrency {
     }
 
     /// The cap-parameterised acquire (public CONNECT uses `MAX_PUBLIC_CONNECTS_PER_PRINCIPAL` with an
-    /// `<entry-id>\n<sub>` key). A refused acquisition leaves no key behind (cap is never 0 in production).
+    /// `<entry-id>\n<sub>` key). A refused acquisition (including cap 0) leaves no key behind.
     pub(crate) fn try_acquire_capped(
         arc: &Arc<TunnelConcurrency>,
         key: &str,
         cap: usize,
     ) -> Option<TunnelPermit> {
         let mut counts = arc.counts.lock().unwrap();
-        let count = counts.entry(key.to_string()).or_insert(0);
-        if *count >= cap {
+        if counts.get(key).copied().unwrap_or(0) >= cap {
             return None;
         }
-        *count += 1;
+        *counts.entry(key.to_string()).or_insert(0) += 1;
         Some(TunnelPermit {
             concurrency: arc.clone(),
             entry_id: key.to_string(),
@@ -1001,6 +1000,8 @@ mod tests {
         assert!(TunnelConcurrency::try_acquire_capped(&c, "e\ncarol", 1).is_none());
         drop(held);
         assert_eq!(c.tracked_keys(), 0);
+        assert!(TunnelConcurrency::try_acquire_capped(&c, "e\nzero", 0).is_none());
+        assert_eq!(c.tracked_keys(), 0, "cap 0 leaves no key");
     }
 
     #[test]
