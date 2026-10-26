@@ -32,7 +32,7 @@ fn e2e_catalog_json() -> serde_json::Value {
 }
 
 #[test]
-fn the_e2e_catalog_carries_the_two_public_entries_and_the_broker_would_boot_with_it() {
+fn the_e2e_catalog_carries_the_public_and_tcp_entries_and_the_broker_would_boot_with_it() {
     let catalog = Catalog::from_json(&e2e_catalog_json()).expect("the real broker schema accepts the e2e catalog");
     let find = |id: &str| catalog.entries.iter().find(|e| e.id == id).unwrap_or_else(|| panic!("{id} missing"));
 
@@ -47,7 +47,23 @@ fn the_e2e_catalog_carries_the_two_public_entries_and_the_broker_would_boot_with
     assert_eq!(open.ports, vec![8443]);
     assert_eq!(open.allow_private_cidrs, probe.allow_private_cidrs);
 
-    assert!(find("public-probe").auth_required() && find("public-open").auth_required(), "never an open route");
+    let Destination::Tcp { tcp: literal } = &find("tcp-literal").destination else { panic!("tcp-literal is not a tcp entry") };
+    assert!(literal.hosts.is_empty());
+    assert_eq!(literal.cidrs.iter().map(|c| c.to_string()).collect::<Vec<_>>(), vec!["192.168.58.10/32"]);
+    assert_eq!(literal.ports, vec![18080]);
+
+    let Destination::Tcp { tcp: named } = &find("tcp-name").destination else { panic!("tcp-name is not a tcp entry") };
+    assert_eq!(named.hosts, vec!["x.tcp.acme.test".to_string()]);
+    assert_eq!(named.cidrs.iter().map(|c| c.to_string()).collect::<Vec<_>>(), vec!["192.168.58.13/32"]);
+    assert_eq!(named.ports, vec![8443]);
+
+    assert!(
+        find("public-probe").auth_required()
+            && find("public-open").auth_required()
+            && find("tcp-literal").auth_required()
+            && find("tcp-name").auth_required(),
+        "never an open route"
+    );
     // The broker's startup gate over the whole overlay catalog (it also holds a Range entry): the declared ranges of
     // e2e/manifests/broker.yaml accept it, no ranges refuse it.
     let ranges: Vec<ipnet::Ipv4Net> = vec!["10.244.0.0/16".parse().unwrap(), "10.96.0.0/12".parse().unwrap()];
@@ -59,7 +75,7 @@ fn the_e2e_catalog_carries_the_two_public_entries_and_the_broker_would_boot_with
 fn the_fixture_leaf_names_and_the_fake_dns_zone_agree() {
     let script = read_raw("e2e/secret-backends-up.sh");
     assert!(
-        script.contains(r#"LEAF_SANS="DNS:api.acme.test,DNS:other.acme.test,DNS:pub.acme.test,DNS:x.pub.acme.test""#),
+        script.contains(r#"LEAF_SANS="DNS:api.acme.test,DNS:other.acme.test,DNS:pub.acme.test,DNS:x.pub.acme.test,DNS:x.tcp.acme.test""#),
         "the leaf must cover the public fixture names"
     );
     assert!(!script.contains("DNS:bad.pub.acme.test"), "bad.pub.acme.test must stay OUT of the SANs: it is the name-mismatch case");

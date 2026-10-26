@@ -8,6 +8,7 @@
 # admits), private.acme.test -> a private address NOT admitted, cluster.acme.test -> echo-upstream's ClusterIP (inside
 # KUBECLAW_INTERNAL_RANGES). pub.acme.test / x.pub.acme.test / bad.pub.acme.test (public egress e2e) -> the same fixture
 # (bad.pub.acme.test is not in its certificate's SANs).
+# x.tcp.acme.test (tcp entries e2e) -> the same fixture. The hosts plugin matches exact names only, so every new name needs its own line.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -33,6 +34,7 @@ data:
         hosts {
             192.168.58.13 api.acme.test other.acme.test
             192.168.58.13 pub.acme.test x.pub.acme.test bad.pub.acme.test
+            192.168.58.13 x.tcp.acme.test
             192.168.58.14 private.acme.test
             10.96.0.60 cluster.acme.test
         }

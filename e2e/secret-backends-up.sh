@@ -27,9 +27,9 @@ minikube_docker() {
   ( eval "${env_out}"; [ -n "${DOCKER_HOST:-}" ] || { echo "docker-env did not set DOCKER_HOST" >&2; exit 1; }; docker "$@" )
 }
 
-# The fixture leaf covers every name the e2e tests dial: api/other (dynamic services), pub/x.pub (public egress).
+# The fixture leaf covers every name the e2e tests dial: api/other (dynamic services), pub/x.pub (public egress), x.tcp.acme.test (tcp entries).
 # bad.pub.acme.test is deliberately NOT here: it resolves to the fixture but must fail certificate validation.
-LEAF_SANS="DNS:api.acme.test,DNS:other.acme.test,DNS:pub.acme.test,DNS:x.pub.acme.test"
+LEAF_SANS="DNS:api.acme.test,DNS:other.acme.test,DNS:pub.acme.test,DNS:x.pub.acme.test,DNS:x.tcp.acme.test"
 
 # Issues the fixture leaf (new key) from the EXISTING CA in ${TLS_DIR}. ca.pem is untouched, so the dynamic-ca Secret and the
 # broker's KUBECLAW_DYNAMIC_CA_BUNDLE stay valid and no broker restart is needed.
