@@ -413,3 +413,17 @@ A tool that must fetch an https URL on a host the model chooses names a `public`
 | 403 | `credential not authorized` | the token does not name this entry |
 | 403 | `destination not allowed` | malformed name, IP literal, host or port outside the entry's list, or every resolved address denied |
 | 502 | `upstream request failed` | NXDOMAIN, connection refused, TLS failure (including a certificate for another name), a plaintext server, a timeout (60 s with no bytes read), or an upstream 101 |
+
+### Standard clients: `HTTPS_PROXY`
+
+A tool that already speaks the standard proxy protocol needs no URL rewriting. When the operator has set `KUBECLAW_BROKER_PROXY_URL` and a name in your manifest's `credentials` is a `public` catalog entry, the Job gets `HTTPS_PROXY` and `https_proxy` set to `http://kubeclaw:$(KUBECLAW_PROXY_TOKEN)@<broker host>:<port>`, and `KUBECLAW_PROXY_TOKEN` (read from the Job's own token Secret, never written into the Job object). The clients that read it: curl, git, pip, Go `net/http`, Python `requests` and `httpx`, and Node with an env-proxy agent. The client opens `CONNECT <host>:<port>` to the broker with Basic auth; the broker dials the address your entry admits and then copies bytes, so TLS runs between your tool and the public host.
+
+What to expect:
+
+- https only. `HTTP_PROXY` is not set, and a plain `http://` request is not proxied.
+- A tool trusts public CAs itself (its image's trust store); the broker does not inject certificates and does not see inside the TLS stream.
+- The bound is the same as path addressing: the host must match the entry's `hosts` (or the entry is `any_public`) and the port must be in its `ports` (default 443). When several public entries in `credentials` admit the host, they are tried in catalog order and the first with a permitted address is used.
+- Refusals, as the client sees them: `407` no credential (the proxy challenge); `403` host or port outside every entry in your `credentials`, an IP literal, a name that does not resolve, an address the broker will not dial, or a token that does not verify; `503` more than 32 open tunnels for one principal and entry; `502` the broker could not reach the address.
+- There is no `NO_PROXY`: every in-cluster URL the platform gives you is `http://` and so is never proxied, but an in-cluster `https://` name is refused by the proxy.
+- `HTTPS_PROXY`, `https_proxy` and `KUBECLAW_PROXY_TOKEN` are reserved when the injection happens: a catalog `base_url_envs` entry with one of those names is dropped from that Job's env.
+- The proxy URL carries the Job's token, which expires with the Job. A verbose client or an environment dump can echo it into your output and so into the model's context: do not print the environment and do not enable verbose proxy logging.

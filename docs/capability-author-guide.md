@@ -1199,6 +1199,10 @@ verify-only entry) and `over_cap` (a stored manifest lists more than 16 DISTINCT
 operator's authorization check could not complete: you get NO tokens, retry with backoff. `reference/capability-external`
 implements all of this (its `third_party` tool).
 
+### CONNECT to a public host
+
+A capability that holds a broker token whose `creds` name a `public` catalog entry (for example one minted through the delegation path) can reach that entry's hosts with a standard `CONNECT host:port` to the broker, authenticated with `Proxy-Authorization: Basic` (any username, the broker token as the password) or with `x-kubeclaw-token`. The result is a raw byte pipe: TLS runs between you and the public host, bounded by the entry's `hosts` and `ports`. Only tool Jobs get `HTTPS_PROXY` injected; a capability sets its own proxy. A tunnel token never opens a public CONNECT, and a broker token never opens a Tunnel. The refusal codes and limits are in the tool author guide, section 10.
+
 ### Per-user credentials
 
 Third-party credentials above are SHARED: every user of your capability acts as the one upstream account behind `svc:<capability>`.
