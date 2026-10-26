@@ -323,13 +323,13 @@ pub(crate) fn credential_ids(
     credential_ids_skipping(tool, catalog, &[])
 }
 
-/// H12: true when at least one of the Job token's `creds` is a `Public` catalog entry. An id with no catalog entry is not.
-pub(crate) fn has_public_cred(creds: &[CredentialId], catalog: &Catalog) -> bool {
+/// T11: true when at least one of the Job token's `creds` is a `Public` or `Tcp` catalog entry (a CONNECT target). An id with no
+/// catalog entry is not.
+pub(crate) fn has_connect_cred(creds: &[CredentialId], catalog: &Catalog) -> bool {
     creds.iter().any(|c| {
-        catalog
-            .entries
-            .iter()
-            .any(|e| e.id == c.0 && matches!(e.destination, Destination::Public { .. }))
+        catalog.entries.iter().any(|e| {
+            e.id == c.0 && matches!(e.destination, Destination::Public { .. } | Destination::Tcp { .. })
+        })
     })
 }
 
@@ -618,16 +618,18 @@ mod tests {
     }
 
     #[test]
-    fn has_public_cred_is_true_only_for_a_public_catalog_entry_in_the_creds() {
+    fn has_connect_cred_is_true_only_for_a_public_or_tcp_catalog_entry_in_the_creds() {
         let cat = Catalog::from_json(&serde_json::json!({ "entries": [
             { "id": "web", "public": { "hosts": ["api.example.org"] } },
+            { "id": "db", "tcp": { "hosts": ["db.corp.example"], "ports": [5432] } },
             { "id": "echo", "host": "echo", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": {} }
         ]})).unwrap();
         let ids = |v: &[&str]| v.iter().map(|s| CredentialId(s.to_string())).collect::<Vec<_>>();
-        assert!(has_public_cred(&ids(&["echo", "web"]), &cat));
-        assert!(!has_public_cred(&ids(&["echo"]), &cat));
-        assert!(!has_public_cred(&ids(&["unknown"]), &cat), "an id with no catalog entry is not public");
-        assert!(!has_public_cred(&ids(&[]), &cat));
+        assert!(has_connect_cred(&ids(&["echo", "web"]), &cat));
+        assert!(has_connect_cred(&ids(&["echo", "db"]), &cat), "a tcp entry alone triggers the injection");
+        assert!(!has_connect_cred(&ids(&["echo"]), &cat));
+        assert!(!has_connect_cred(&ids(&["unknown"]), &cat), "an id with no catalog entry is not a connect credential");
+        assert!(!has_connect_cred(&ids(&[]), &cat));
     }
 
     #[test]
