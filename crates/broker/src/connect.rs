@@ -118,24 +118,46 @@ impl TunnelConcurrency {
         arc: &Arc<TunnelConcurrency>,
         entry_id: &str,
     ) -> Option<TunnelPermit> {
+        Self::try_acquire_capped(arc, entry_id, MAX_TUNNELS_PER_ENTRY)
+    }
+
+    /// The cap-parameterised acquire (public CONNECT uses `MAX_PUBLIC_CONNECTS_PER_PRINCIPAL` with an
+    /// `<entry-id>\n<sub>` key). A refused acquisition leaves no key behind (cap is never 0 in production).
+    pub(crate) fn try_acquire_capped(
+        arc: &Arc<TunnelConcurrency>,
+        key: &str,
+        cap: usize,
+    ) -> Option<TunnelPermit> {
         let mut counts = arc.counts.lock().unwrap();
-        let count = counts.entry(entry_id.to_string()).or_insert(0);
-        if *count >= MAX_TUNNELS_PER_ENTRY {
+        let count = counts.entry(key.to_string()).or_insert(0);
+        if *count >= cap {
             return None;
         }
         *count += 1;
         Some(TunnelPermit {
             concurrency: arc.clone(),
-            entry_id: entry_id.to_string(),
+            entry_id: key.to_string(),
         })
+    }
+
+    #[cfg(test)]
+    fn tracked_keys(&self) -> usize {
+        self.counts.lock().unwrap().len()
     }
 }
 
 impl Drop for TunnelPermit {
     fn drop(&mut self) {
         let mut counts = self.concurrency.counts.lock().unwrap();
-        if let Some(count) = counts.get_mut(&self.entry_id) {
-            *count = count.saturating_sub(1);
+        let zero = match counts.get_mut(&self.entry_id) {
+            Some(count) => {
+                *count = count.saturating_sub(1);
+                *count == 0
+            }
+            None => false,
+        };
+        if zero {
+            counts.remove(&self.entry_id);
         }
     }
 }
@@ -958,5 +980,52 @@ mod tests {
             .unwrap();
         assert_eq!(sent, "only-this-much".len() as u64);
         assert_eq!(received, 0);
+    }
+
+    /// Review Focus 3 / H9: a key whose count reaches 0 is removed, so the map cannot grow without bound.
+    #[test]
+    fn zeroed_keys_are_removed_from_the_map() {
+        let c = Arc::new(TunnelConcurrency::default());
+        let a1 = TunnelConcurrency::try_acquire_capped(&c, "e\nalice", 4).unwrap();
+        let a2 = TunnelConcurrency::try_acquire_capped(&c, "e\nalice", 4).unwrap();
+        let b = TunnelConcurrency::try_acquire_capped(&c, "e\nbob", 4).unwrap();
+        assert_eq!(c.tracked_keys(), 2);
+        drop(a1);
+        assert_eq!(c.tracked_keys(), 2, "alice still holds one permit");
+        drop(a2);
+        assert_eq!(c.tracked_keys(), 1, "alice's key is gone at zero");
+        drop(b);
+        assert_eq!(c.tracked_keys(), 0);
+        // A refused acquisition (cap reached) leaves nothing behind either.
+        let held = TunnelConcurrency::try_acquire_capped(&c, "e\ncarol", 1).unwrap();
+        assert!(TunnelConcurrency::try_acquire_capped(&c, "e\ncarol", 1).is_none());
+        drop(held);
+        assert_eq!(c.tracked_keys(), 0);
+    }
+
+    #[test]
+    fn the_capped_acquire_counts_per_key_and_frees_on_drop() {
+        let c = Arc::new(TunnelConcurrency::default());
+        let p1 = TunnelConcurrency::try_acquire_capped(&c, "k1", 2).unwrap();
+        let _p2 = TunnelConcurrency::try_acquire_capped(&c, "k1", 2).unwrap();
+        assert!(
+            TunnelConcurrency::try_acquire_capped(&c, "k1", 2).is_none(),
+            "third refused"
+        );
+        assert!(
+            TunnelConcurrency::try_acquire_capped(&c, "k2", 2).is_some(),
+            "another key is independent"
+        );
+        drop(p1);
+        assert!(
+            TunnelConcurrency::try_acquire_capped(&c, "k1", 2).is_some(),
+            "a freed slot is reusable"
+        );
+        // The Tunnel/WS entry point still caps at MAX_TUNNELS_PER_ENTRY.
+        let held: Vec<_> = (0..MAX_TUNNELS_PER_ENTRY)
+            .map(|_| TunnelConcurrency::try_acquire(&c, "t").unwrap())
+            .collect();
+        assert!(TunnelConcurrency::try_acquire(&c, "t").is_none());
+        drop(held);
     }
 }

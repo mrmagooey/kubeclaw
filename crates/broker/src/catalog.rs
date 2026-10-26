@@ -471,6 +471,22 @@ impl CatalogEntry {
             )
     }
 
+    /// Host then port policy of a `Public` entry, the ONE definition path mode and CONNECT share. Panics on a non-Public
+    /// entry (callers branch on `destination` first).
+    pub(crate) fn public_admits(&self, host: &str, port: u16) -> Result<(), PublicError> {
+        let Destination::Public { public } = &self.destination else {
+            panic!("public_admits called on non-Public entry '{}'", self.id);
+        };
+        if !(public.any_public || crate::service_policy::host_matches_patterns(&public.hosts, host))
+        {
+            return Err(PublicError::HostNotAllowed);
+        }
+        if !public.ports.contains(&port) {
+            return Err(PublicError::PortNotAllowed);
+        }
+        Ok(())
+    }
+
     /// For a `Public` entry, parses `rest` (the path `Catalog::route` split off after the entry id, `/`-prefixed) as
     /// `/<dns-name>[:port][/<more>]` and applies the entry's host and port policy, in that order (shape, host, port) so a
     /// wrong host never leaks whether the port was fine. Returns `(host, port, upstream_path)`.
@@ -480,21 +496,14 @@ impl CatalogEntry {
         &self,
         rest: &str,
     ) -> Result<(String, u16, String), PublicError> {
-        let Destination::Public { public } = &self.destination else {
+        let Destination::Public { .. } = &self.destination else {
             panic!(
                 "resolve_public_destination called on non-Public entry '{}'",
                 self.id
             );
         };
         let (host, port, path) = parse_public_target(rest)?;
-        if !(public.any_public
-            || crate::service_policy::host_matches_patterns(&public.hosts, &host))
-        {
-            return Err(PublicError::HostNotAllowed);
-        }
-        if !public.ports.contains(&port) {
-            return Err(PublicError::PortNotAllowed);
-        }
+        self.public_admits(&host, port)?;
         Ok((host, port, path))
     }
 
@@ -1963,6 +1972,49 @@ mod tests {
             position: CredentialPosition::Header,
             base_url_envs: Default::default(),
             credential_ref: None,
+        }
+    }
+
+    /// H7: `public_admits` is the one host/port rule; path mode (`resolve_public_destination`) and CONNECT share it.
+    #[test]
+    fn public_admits_is_the_one_definition_path_mode_uses() {
+        let globs = public_policy_entry(&["api.acme.test", "*.pub.acme.test"], false, &[8443]);
+        let any = public_policy_entry(&[], true, &[443, 8443]);
+        for (e, host, port, want) in [
+            (&globs, "api.acme.test", 8443u16, Ok(())),
+            (&globs, "x.pub.acme.test", 8443, Ok(())),
+            (
+                &globs,
+                "pub.acme.test",
+                8443,
+                Err(PublicError::HostNotAllowed),
+            ),
+            (
+                &globs,
+                "other.acme.test",
+                8443,
+                Err(PublicError::HostNotAllowed),
+            ),
+            (
+                &globs,
+                "api.acme.test",
+                443,
+                Err(PublicError::PortNotAllowed),
+            ),
+            (&any, "anything.example.net", 443, Ok(())),
+            (
+                &any,
+                "anything.example.net",
+                9999,
+                Err(PublicError::PortNotAllowed),
+            ),
+        ] {
+            assert_eq!(e.public_admits(host, port), want, "{host}:{port}");
+            // Path mode agrees with CONNECT for every well-formed case.
+            let via_path = e
+                .resolve_public_destination(&format!("/{host}:{port}/x"))
+                .map(|_| ());
+            assert_eq!(via_path, want, "path mode {host}:{port}");
         }
     }
 
