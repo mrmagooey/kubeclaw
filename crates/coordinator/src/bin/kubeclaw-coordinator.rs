@@ -536,7 +536,8 @@ async fn run_server_inner(
                         config.restricted_dns_ip.clone(),
                         config.workspace_init_image.clone(),
                     )
-                    .with_scratch_max_mib(config.background.scratch_max_mib),
+                    .with_scratch_max_mib(config.background.scratch_max_mib)
+                    .with_broker_proxy(config.broker_proxy_url.as_ref().map(|p| p.to_string())),
                 ),
                 Arc::new(
                     kubeclaw_coordinator::gateway::token_review::K8sTokenReviewer::new(
