@@ -232,6 +232,12 @@ pub fn any_public_warning(entry: &CatalogEntry) -> Option<String> {
     })
 }
 
+/// T3: a strict dotted quad. `Ipv4Addr::from_str` accepts exactly four decimal octets with no leading zeros, so `127.1`,
+/// `0x7f.0.0.1`, `010.0.0.1`, `2130706433` and `1.2.3.4.5` are not literals (and fail `validate_host`, so they are refused).
+pub(crate) fn parse_ipv4_literal(host: &str) -> Option<Ipv4Addr> {
+    host.parse::<Ipv4Addr>().ok()
+}
+
 /// H3: the CONNECT credential. `x-kubeclaw-token` if the header exists (its value alone; an empty or non-UTF-8 value is
 /// "no credential", plan ruling 3), else `Proxy-Authorization: Basic base64(<user>:<token>)` with the username ignored.
 /// A non-Basic scheme, invalid base64, invalid UTF-8, no `:` or an empty token is `None`. Read ONLY on CONNECT.
@@ -767,6 +773,41 @@ mod connect_tests {
         h.append(header::PROXY_AUTHORIZATION, basic("u:first"));
         h.append(header::PROXY_AUTHORIZATION, basic("u:second"));
         assert_eq!(connect_credential(&h).as_deref(), Some("first"));
+    }
+
+    /// T3: a strict dotted quad only. Everything `Ipv4Addr::from_str` refuses is not a literal (and fails `validate_host`).
+    #[test]
+    fn parse_ipv4_literal_table() {
+        for (s, want) in [
+            ("10.0.0.1", Some(Ipv4Addr::new(10, 0, 0, 1))),
+            ("198.51.100.9", Some(Ipv4Addr::new(198, 51, 100, 9))),
+            ("0.0.0.0", Some(Ipv4Addr::new(0, 0, 0, 0))),
+            ("255.255.255.255", Some(Ipv4Addr::new(255, 255, 255, 255))),
+            ("127.1", None),
+            ("0x7f.0.0.1", None),
+            ("010.0.0.1", None),
+            ("1.2.3.4.5", None),
+            ("1.2.3", None),
+            ("2130706433", None),
+            ("256.1.1.1", None),
+            ("1.2.3.4:80", None),
+            ("1.2.3.4.", None),
+            (" 1.2.3.4", None),
+            ("+1.2.3.4", None),
+            ("::1", None),
+            ("[::1]", None),
+            ("api.acme.test", None),
+            ("", None),
+        ] {
+            assert_eq!(parse_ipv4_literal(s), want, "{s:?}");
+            if want.is_none() && !s.is_empty() {
+                // A non-literal is refused by the name rule too: the two checks together leave no bypass.
+                assert!(
+                    s == "api.acme.test" || crate::dynamic::validate_host(s).is_err(),
+                    "{s:?} must not be a valid DNS name"
+                );
+            }
+        }
     }
 
     #[test]

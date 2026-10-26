@@ -58,7 +58,10 @@ pub fn classify(catalog: &Catalog, id: &str) -> CatalogClass {
         None => CatalogClass::Absent,
         Some(entry) => match entry.destination {
             Destination::Tunnel { .. } | Destination::Verify { .. } => CatalogClass::Unusable,
-            Destination::Host { .. } | Destination::Range { .. } | Destination::Public { .. } => {
+            Destination::Host { .. }
+            | Destination::Range { .. }
+            | Destination::Public { .. }
+            | Destination::Tcp { .. } => {
                 CatalogClass::Usable
             }
         },
@@ -368,6 +371,16 @@ mod tests {
             base_url_envs: Default::default(),
             credential_ref: None,
         }
+    }
+
+    #[test]
+    fn a_tcp_entry_is_usable_by_a_capability_token() {
+        let catalog = Catalog::from_json(&serde_json::json!({"entries":[
+            {"id":"db-tcp","tcp":{"hosts":["db.corp.test"],"ports":[5432]}}
+        ]}))
+        .unwrap();
+        assert_eq!(classify(&catalog, "db-tcp"), CatalogClass::Usable);
+        assert_eq!(classify(&catalog, "nope"), CatalogClass::Absent);
     }
 
     #[test]
