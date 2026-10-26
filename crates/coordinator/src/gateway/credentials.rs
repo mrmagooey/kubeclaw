@@ -61,9 +61,7 @@ pub fn classify(catalog: &Catalog, id: &str) -> CatalogClass {
             Destination::Host { .. }
             | Destination::Range { .. }
             | Destination::Public { .. }
-            | Destination::Tcp { .. } => {
-                CatalogClass::Usable
-            }
+            | Destination::Tcp { .. } => CatalogClass::Usable,
         },
     }
 }

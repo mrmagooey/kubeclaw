@@ -673,7 +673,16 @@ fn legible_catalog_entry_error(v: &serde_json::Value, pointer: &str) -> Option<S
             .chain(RANGE_ONLY_KEYS)
             .chain(TUNNEL_ONLY_KEYS)
             .chain(PUBLIC_ONLY_KEYS)
-            .chain(["algorithm", "base_url_envs", "scheme", "position", "websocket"].iter())
+            .chain(
+                [
+                    "algorithm",
+                    "base_url_envs",
+                    "scheme",
+                    "position",
+                    "websocket",
+                ]
+                .iter(),
+            )
             .filter(|k| entry.contains_key(**k))
             .copied()
             .collect();
@@ -950,10 +959,13 @@ impl Catalog {
                 anyhow::bail!("entry '{id}': tcp entry must set a non-empty hosts or cidrs");
             }
             if tcp.hosts.iter().any(|h| h == "*") {
-                anyhow::bail!("entry '{id}': host pattern '*' is not allowed in tcp hosts; name the hosts");
+                anyhow::bail!(
+                    "entry '{id}': host pattern '*' is not allowed in tcp hosts; name the hosts"
+                );
             }
             for pattern in &tcp.hosts {
-                crate::service_policy::validate_pattern(pattern).map_err(|e| anyhow::anyhow!("entry '{id}': {e}"))?;
+                crate::service_policy::validate_pattern(pattern)
+                    .map_err(|e| anyhow::anyhow!("entry '{id}': {e}"))?;
             }
             if tcp.ports.is_empty() {
                 anyhow::bail!("entry '{id}': tcp ports must not be empty");
@@ -963,10 +975,17 @@ impl Catalog {
             }
             // T6: CONNECT matches Tunnel entries first, so a tcp entry admitting a Tunnel authority would be silently shadowed.
             for other in &self.entries {
-                let Destination::Tunnel { tunnel_host, tunnel_port } = &other.destination else {
+                let Destination::Tunnel {
+                    tunnel_host,
+                    tunnel_port,
+                } = &other.destination
+                else {
                     continue;
                 };
-                let host = tunnel_host.strip_suffix('.').unwrap_or(tunnel_host).to_ascii_lowercase();
+                let host = tunnel_host
+                    .strip_suffix('.')
+                    .unwrap_or(tunnel_host)
+                    .to_ascii_lowercase();
                 if entry.tcp_admits(&host, *tunnel_port).is_ok() {
                     anyhow::bail!(
                         "entry '{id}': tcp entry admits {host}:{tunnel_port}, the authority of tunnel entry '{}'; CONNECT matches \
@@ -1606,7 +1625,8 @@ mod tests {
         let tcp_keys = branch_keys(tcp_branch);
         let all_others: BTreeSet<String> = other_keys.union(&public_keys).cloned().collect();
         let tcp_only: BTreeSet<String> = tcp_keys.difference(&all_others).cloned().collect();
-        let expected_tcp_only: BTreeSet<String> = TCP_ONLY_KEYS.iter().map(|s| s.to_string()).collect();
+        let expected_tcp_only: BTreeSet<String> =
+            TCP_ONLY_KEYS.iter().map(|s| s.to_string()).collect();
         assert_eq!(
             tcp_only, expected_tcp_only,
             "TCP_ONLY_KEYS has drifted from catalog.schema.json's Tcp-only branch properties"
@@ -2503,7 +2523,9 @@ mod tests {
             json!({"hosts":["db.corp.test","*.svc.corp.test"],"cidrs":["198.51.100.0/24"],"ports":[5432]}),
         ))
         .unwrap();
-        let Destination::Tcp { tcp } = &c.entries[0].destination else { panic!("not a Tcp entry") };
+        let Destination::Tcp { tcp } = &c.entries[0].destination else {
+            panic!("not a Tcp entry")
+        };
         assert_eq!(tcp.hosts, ["db.corp.test", "*.svc.corp.test"]);
         assert_eq!(tcp.cidrs, vec![ipv4net("198.51.100.0/24")]);
         assert_eq!(tcp.ports, [5432]);
@@ -2511,32 +2533,59 @@ mod tests {
             json!({"hosts":["db.corp.test"],"ports":[22]}),
             json!({"cidrs":["198.51.100.7/32"],"ports":[22]}),
         ] {
-            assert!(Catalog::from_json(&tcp_catalog_json(ok.clone())).is_ok(), "{ok}");
+            assert!(
+                Catalog::from_json(&tcp_catalog_json(ok.clone())).is_ok(),
+                "{ok}"
+            );
         }
         // T2: no port default; the schema refuses a missing `ports`.
         assert!(Catalog::from_json(&tcp_catalog_json(json!({"hosts":["db.corp.test"]}))).is_err());
         // Control: a public entry still parses as Public (Tcp is last in the untagged enum).
         let p = Catalog::from_json(&public_catalog_json(json!({"hosts":["example.org"]}))).unwrap();
-        assert!(matches!(p.entries[0].destination, Destination::Public { .. }));
+        assert!(matches!(
+            p.entries[0].destination,
+            Destination::Public { .. }
+        ));
     }
 
     #[test]
     fn a_tcp_cidr_prefix_over_32_is_refused() {
-        // The schema pattern bounds the prefix length to 0-32, and serde refuses it too (defence in depth).
-        assert!(Catalog::from_json(&tcp_catalog_json(json!({"cidrs":["10.0.0.0/33"],"ports":[22]}))).is_err());
-        assert!(Catalog::from_json(&tcp_catalog_json(json!({"cidrs":["10.0.0.0/32"],"ports":[22]}))).is_ok(), "control: /32 loads");
+        // The schema pattern bounds the prefix length to 0-32 and refuses this first.
+        assert!(Catalog::from_json(&tcp_catalog_json(
+            json!({"cidrs":["10.0.0.0/33"],"ports":[22]})
+        ))
+        .is_err());
+        assert!(
+            Catalog::from_json(&tcp_catalog_json(
+                json!({"cidrs":["10.0.0.0/32"],"ports":[22]})
+            ))
+            .is_ok(),
+            "control: /32 loads"
+        );
     }
 
     #[test]
     fn tcp_rust_validation_checks_what_the_schema_cannot() {
-        let err = |e: CatalogEntry| Catalog { entries: vec![e] }.validate_tcp_entries().unwrap_err().to_string();
-        assert!(err(tcp_entry(&[], &[], &[22])).contains("entry 'db-tcp': tcp entry must set a non-empty hosts or cidrs"));
+        let err = |e: CatalogEntry| {
+            Catalog { entries: vec![e] }
+                .validate_tcp_entries()
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(err(tcp_entry(&[], &[], &[22]))
+            .contains("entry 'db-tcp': tcp entry must set a non-empty hosts or cidrs"));
         assert!(err(tcp_entry(&["*"], &[], &[22])).contains("host pattern '*' is not allowed"));
-        assert!(err(tcp_entry(&["Bad_Host"], &[], &[22])).contains("entry 'db-tcp'"));
+        let bad = err(tcp_entry(&["Bad_Host"], &[], &[22]));
+        assert!(
+            bad.contains("entry 'db-tcp'") && bad.contains("lower-case DNS name"),
+            "{bad}"
+        );
         assert!(err(tcp_entry(&["db.corp.test"], &[], &[])).contains("tcp ports must not be empty"));
         assert!(err(tcp_entry(&["db.corp.test"], &[], &[0])).contains("1..=65535"));
         // Control: a well-formed entry passes.
-        let ok = Catalog { entries: vec![tcp_entry(&["db.corp.test"], &["198.51.100.0/24"], &[22])] };
+        let ok = Catalog {
+            entries: vec![tcp_entry(&["db.corp.test"], &["198.51.100.0/24"], &[22])],
+        };
         assert!(ok.validate_tcp_entries().is_ok());
         // from_json runs it: an entry with neither hosts nor cidrs never loads.
         assert!(Catalog::from_json(&tcp_catalog_json(json!({"ports":[22]}))).is_err());
@@ -2547,9 +2596,14 @@ mod tests {
         let mixed = |key: &str, value: serde_json::Value| {
             let mut e = json!({"id":"db-tcp","tcp":{"hosts":["db.corp.test"],"ports":[22]}});
             e[key] = value;
-            Catalog::from_json(&json!({"entries":[e]})).unwrap_err().to_string()
+            Catalog::from_json(&json!({"entries":[e]}))
+                .unwrap_err()
+                .to_string()
         };
-        let m = mixed("credential_ref", json!({"kind":"Secret","name":"s","key":"k"}));
+        let m = mixed(
+            "credential_ref",
+            json!({"kind":"Secret","name":"s","key":"k"}),
+        );
         assert!(m.contains("a tcp entry carries no credential_ref"), "{m}");
         for (k, v) in [
             ("host", json!("h")),
@@ -2558,7 +2612,10 @@ mod tests {
             ("base_url_envs", json!({})),
         ] {
             let m = mixed(k, v);
-            assert!(m.contains("mixes the tcp field") && m.contains(k) && m.contains("db-tcp"), "{k}: {m}");
+            assert!(
+                m.contains("mixes the tcp field") && m.contains(k) && m.contains("db-tcp"),
+                "{k}: {m}"
+            );
         }
     }
 
@@ -2576,7 +2633,7 @@ mod tests {
             ("a.svc.corp.test", 22, Ok(())),
             ("198.51.100.9", 5432, Ok(())),
             ("203.0.113.7", 22, Ok(())),
-            ("203.0.113.8", 22, host_no),   // outside every cidr
+            ("203.0.113.8", 22, host_no), // outside every cidr
             ("198.51.101.9", 22, host_no),
             ("db.corp.test", 80, port_no),
             ("198.51.100.9", 80, port_no),
@@ -2587,7 +2644,7 @@ mod tests {
             ("198.51.100", 22, host_no),
             ("0xc6.51.100.9", 22, host_no),
             ("0306.51.100.9", 22, host_no),
-            ("3325256713", 22, host_no),    // 198.51.100.9 as a single decimal
+            ("3325256713", 22, host_no), // 198.51.100.9 as a single decimal
             ("198.51.100.9.", 22, host_no), // pre-normalisation form only: the handler strips one dot first (Task 4 pins the wire behaviour)
             ("198.51.100.09", 22, host_no), // leading zero
             ("::1", 22, host_no),
@@ -2597,8 +2654,14 @@ mod tests {
             assert_eq!(e.tcp_admits(host, port), want, "{host}:{port}");
         }
         // A cidr-only entry admits no name; a hosts-only entry admits no literal.
-        assert_eq!(tcp_entry(&[], &["198.51.100.0/24"], &[22]).tcp_admits("db.corp.test", 22), host_no);
-        assert_eq!(tcp_entry(&["db.corp.test"], &[], &[22]).tcp_admits("198.51.100.9", 22), host_no);
+        assert_eq!(
+            tcp_entry(&[], &["198.51.100.0/24"], &[22]).tcp_admits("db.corp.test", 22),
+            host_no
+        );
+        assert_eq!(
+            tcp_entry(&["db.corp.test"], &[], &[22]).tcp_admits("198.51.100.9", 22),
+            host_no
+        );
     }
 
     #[test]
@@ -2613,25 +2676,54 @@ mod tests {
     fn tcp_cidrs_that_overlap_the_deny_list_either_way_are_refused_and_public_cidrs_are_allowed() {
         let internal = [ipv4net("10.96.0.0/12")];
         let api = Some("10.96.0.1".parse().unwrap());
-        let load = |cidr: &str| Catalog { entries: vec![tcp_entry(&[], &[cidr], &[22])] }.validate_ranges(&internal, api);
+        let load = |cidr: &str| {
+            Catalog {
+                entries: vec![tcp_entry(&[], &[cidr], &[22])],
+            }
+            .validate_ranges(&internal, api)
+        };
         for denied in [
-            "127.0.0.0/8", "127.0.0.1/32", "169.254.169.254/32", "169.254.0.0/16", "0.0.0.0/0", "0.0.0.0/8", "0.5.0.0/16",
-            "224.0.0.0/4", "255.255.255.255/32", "10.96.0.0/12", "10.96.5.0/24", "10.0.0.0/8", "10.96.0.1/32",
+            "127.0.0.0/8",
+            "127.0.0.1/32",
+            "169.254.169.254/32",
+            "169.254.0.0/16",
+            "0.0.0.0/0",
+            "0.0.0.0/8",
+            "0.5.0.0/16",
+            "224.0.0.0/4",
+            "255.255.255.255/32",
+            "10.96.0.0/12",
+            "10.96.5.0/24",
+            "10.0.0.0/8",
+            "10.96.0.1/32",
         ] {
             let e = load(denied).unwrap_err().to_string();
-            assert!(e.contains("entry 'db-tcp'") && e.contains("overlaps"), "{denied}: {e}");
+            assert!(
+                e.contains("entry 'db-tcp'") && e.contains("overlaps"),
+                "{denied}: {e}"
+            );
         }
-        for ok in ["192.168.58.10/32", "198.51.100.0/24", "8.8.8.0/24", "172.16.5.0/24", "10.1.0.0/16"] {
+        for ok in [
+            "192.168.58.10/32",
+            "198.51.100.0/24",
+            "8.8.8.0/24",
+            "172.16.5.0/24",
+            "10.1.0.0/16",
+        ] {
             assert!(load(ok).is_ok(), "{ok}");
         }
-        let none = Catalog { entries: vec![tcp_entry(&[], &["198.51.100.0/24"], &[22])] }
-            .validate_ranges(&[], None)
-            .unwrap_err()
-            .to_string();
+        let none = Catalog {
+            entries: vec![tcp_entry(&[], &["198.51.100.0/24"], &[22])],
+        }
+        .validate_ranges(&[], None)
+        .unwrap_err()
+        .to_string();
         assert!(none.contains("KUBECLAW_INTERNAL_RANGES"), "{none}");
-        assert!(Catalog { entries: vec![tcp_entry(&[], &["127.0.0.1/32"], &[22])] }
-            .into_servable(&internal, api)
-            .is_err());
+        assert!(Catalog {
+            entries: vec![tcp_entry(&[], &["127.0.0.1/32"], &[22])]
+        }
+        .into_servable(&internal, api)
+        .is_err());
     }
 
     /// Review Focus 1 (T6): CONNECT matches Tunnel entries first, so a tcp entry admitting a Tunnel entry's exact authority
@@ -2645,22 +2737,80 @@ mod tests {
             ]}))
         };
         // By literal: the tunnel host is an IPv4 literal inside cidrs, the port is listed.
-        let e = load("192.168.58.11", 9000, json!({"cidrs":["192.168.58.0/24"],"ports":[9000]})).unwrap_err().to_string();
-        assert!(e.contains("entry 'db-tcp'") && e.contains("tun") && e.contains("192.168.58.11:9000"), "{e}");
-        assert!(load("192.168.58.11", 9000, json!({"cidrs":["192.168.58.0/24"],"ports":[9001]})).is_ok(), "other port");
-        assert!(load("192.168.58.11", 9000, json!({"cidrs":["192.168.59.0/24"],"ports":[9000]})).is_ok(), "other cidr");
+        let e = load(
+            "192.168.58.11",
+            9000,
+            json!({"cidrs":["192.168.58.0/24"],"ports":[9000]}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("entry 'db-tcp'") && e.contains("tun") && e.contains("192.168.58.11:9000"),
+            "{e}"
+        );
+        assert!(
+            load(
+                "192.168.58.11",
+                9000,
+                json!({"cidrs":["192.168.58.0/24"],"ports":[9001]})
+            )
+            .is_ok(),
+            "other port"
+        );
+        assert!(
+            load(
+                "192.168.58.11",
+                9000,
+                json!({"cidrs":["192.168.59.0/24"],"ports":[9000]})
+            )
+            .is_ok(),
+            "other cidr"
+        );
         // By pattern: the tunnel host is a name matching hosts.
-        let e = load("api.acme.test", 6000, json!({"hosts":["*.acme.test"],"ports":[6000]})).unwrap_err().to_string();
-        assert!(e.contains("entry 'db-tcp'") && e.contains("api.acme.test:6000"), "{e}");
-        assert!(load("api.acme.test", 6000, json!({"hosts":["*.acme.test"],"ports":[6001]})).is_ok(), "other port");
-        assert!(load("api.acme.test", 6000, json!({"hosts":["*.other.test"],"ports":[6000]})).is_ok(), "other pattern");
+        let e = load(
+            "api.acme.test",
+            6000,
+            json!({"hosts":["*.acme.test"],"ports":[6000]}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("entry 'db-tcp'") && e.contains("api.acme.test:6000"),
+            "{e}"
+        );
+        assert!(
+            load(
+                "api.acme.test",
+                6000,
+                json!({"hosts":["*.acme.test"],"ports":[6001]})
+            )
+            .is_ok(),
+            "other port"
+        );
+        assert!(
+            load(
+                "api.acme.test",
+                6000,
+                json!({"hosts":["*.other.test"],"ports":[6000]})
+            )
+            .is_ok(),
+            "other pattern"
+        );
         // The tunnel host is normalised as find_tunnel_entry does (case, one trailing dot).
-        assert!(load("API.Acme.Test.", 6000, json!({"hosts":["api.acme.test"],"ports":[6000]})).is_err());
+        assert!(load(
+            "API.Acme.Test.",
+            6000,
+            json!({"hosts":["api.acme.test"],"ports":[6000]})
+        )
+        .is_err());
     }
 
     #[test]
     fn needs_internal_ranges_counts_tcp_entries() {
-        let tcp = Catalog::from_json(&tcp_catalog_json(json!({"hosts":["db.corp.test"],"ports":[22]}))).unwrap();
+        let tcp = Catalog::from_json(&tcp_catalog_json(
+            json!({"hosts":["db.corp.test"],"ports":[22]}),
+        ))
+        .unwrap();
         assert!(tcp.has_tcp_entries() && tcp.needs_internal_ranges());
         assert!(!tcp.has_range_entries() && !tcp.has_public_entries());
         let host_only = Catalog::from_json(&json!({"entries":[
@@ -2678,10 +2828,19 @@ mod tests {
             {"id":"echo","host":"echo","port":8080,"scheme":"http","position":"header","base_url_envs":{}}
         ]}))
         .unwrap();
-        assert!(c.route("/db-tcp/x").is_none() && c.route("/db-tcp").is_none() && c.route("db-tcp/x").is_none());
-        assert_eq!(c.route("/db-tcp/x").is_none(), c.route("/no-such-id/x").is_none());
-        assert!(c.route("/echo/x").is_some(), "control: a Host entry still routes");
-        assert!(c.entries[0].auth_required(), "fail closed if route ever changed");
+        assert!(
+            c.route("/db-tcp/x").is_none()
+                && c.route("/db-tcp").is_none()
+                && c.route("db-tcp/x").is_none()
+        );
+        assert!(
+            c.route("/echo/x").is_some(),
+            "control: a Host entry still routes"
+        );
+        assert!(
+            c.entries[0].auth_required(),
+            "fail closed if route ever changed"
+        );
     }
 
     #[test]
@@ -2694,7 +2853,8 @@ mod tests {
             .expect_err("a public entry with no declared ranges must fail closed");
         let text = err.to_string();
         assert!(
-            text.contains("Range, public or tcp entry") && text.contains("KUBECLAW_INTERNAL_RANGES"),
+            text.contains("Range, public or tcp entry")
+                && text.contains("KUBECLAW_INTERNAL_RANGES"),
             "{text}"
         );
         assert!(
