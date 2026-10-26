@@ -21,6 +21,27 @@ const PORT: u16 = 8443;
 const TOOL: &str = "proxy_get";
 const CHANNEL: &str = "proxy-http";
 const USER: &str = "proxy-user";
+/// A valid self-signed CA unrelated to the fixture's (generated once with openssl, key discarded).
+const UNRELATED_CA_PEM: &str = r#"-----BEGIN CERTIFICATE-----
+MIIDKTCCAhGgAwIBAgIUDxoQAUnFr5AGNkCq8bYYJoeR5lQwDQYJKoZIhvcNAQEL
+BQAwJDEiMCAGA1UEAwwZS3ViZUNsYXcgZTJlIHVucmVsYXRlZCBDQTAeFw0yNjEw
+MjYxMjIwMDRaFw0zNjEwMjMxMjIwMDRaMCQxIjAgBgNVBAMMGUt1YmVDbGF3IGUy
+ZSB1bnJlbGF0ZWQgQ0EwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDB
+Ubx5+ROhPMsFgMAvjepLGciKqzEARRVwrY0hIUuDsj66qBQXAGUM2hzT4u8tpkvf
+dqXyMclX1lVzZJrt67/bJFOyqsGBs8KTxHS+8hHHhyrVC8REJGNtegad9UKPF/We
+6d+V0ruQDDchKq8FTNPcMpAjFDMgbkcH0B81WX4ed5fITjyzb0uWAxZM27QBUGeJ
+hTI1Uju4XKjwy3o3ZuBRQYch2wD6Mlknp1405rRPTbLYY3jFiB4amChIviyVWrPS
+c4R1leRndlitZSW/Mo6Rfgtjk2LNuXjLpxn+DkCMwrcQ3IwydLJRxDO2o58c0oL0
+Dfo+te/OdG94NH+95kaTAgMBAAGjUzBRMB0GA1UdDgQWBBR38OKTnpqCv8QW77Cv
+dRXNWuE/+zAfBgNVHSMEGDAWgBR38OKTnpqCv8QW77CvdRXNWuE/+zAPBgNVHRMB
+Af8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBAQA9dbfiZBqrtqkX5NgYUinHHZpR
+eIB7Uy4JOyhC7FmWCvqBZkv84xBwMpPhkMJIuT5HwxoCWIhdENJ8tosDIhVd/dIJ
+bjuX3+XrIuOvQ5Ir1zVnprrGyEAyBSdJvxqgjtLPsM+rUU8CJ5MUATQeR9RKafP0
+xVtZ7pLNN4LBqrOH/VEwpikiU+SYJflhIRMZJNcbHc01Q8voczxuXyXcvQnjUOcp
+ma3whf4Gdv96Ep4dXnbVXMj+H1+CaYjMPRhseGSm9JV2bzfcRM8uo7nNnQAxbr9t
+vIrU9DeSX99UkI/CegBBfC4pwI9HmMR4a//0R22ICgz7SlFqZE7nRjd2Mi7y
+-----END CERTIFICATE-----
+"#;
 const NATIVE_USER: &str = "e2e-user";
 
 fn principal(test: &str) -> String {
@@ -45,55 +66,59 @@ struct Probe {
     body: String,
 }
 
+fn probe_manifest(name: &str, proxy_url: &str, target: &str) -> String {
+    let script = format!(
+        "curl -s -o /tmp/b -w 'STATUS=%{{http_code}}\\nCONNECT=%{{http_connect}}\\n' --max-time 20 --cacert /ca/ca.pem '{target}'; \
+         echo EXIT=$?; echo 'BODY='; head -c 4000 /tmp/b; true"
+    );
+    format!(
+        r#"apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {name}
+  namespace: {NAMESPACE}
+  labels:
+    kubeclaw.io/workload: "true"
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 60
+  ttlSecondsAfterFinished: 300
+  template:
+    metadata:
+      labels:
+        kubeclaw.io/workload: "true"
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      dnsPolicy: "None"
+      dnsConfig:
+        nameservers: ["10.96.0.53"]
+      volumes:
+        - name: ca
+          secret:
+            secretName: dynamic-ca
+      containers:
+        - name: probe
+          image: curlimages/curl:8.10.1
+          env:
+            - name: HTTPS_PROXY
+              value: "{proxy_url}"
+          volumeMounts:
+            - name: ca
+              mountPath: /ca
+              readOnly: true
+          command: ["/bin/sh", "-c", "{script}"]
+"#
+    )
+}
+
 /// One curl probe. `proxy_url` is the `HTTPS_PROXY` value (a URL without userinfo tests the no-credential 407). The
 /// dynamic-ca Secret is mounted at /ca so `--cacert /ca/ca.pem` validates the fixture's certificate.
 fn run_probe(label: &str, proxy_url: &str, target: &str) -> Result<Probe> {
     let name = format!("proxy-{label}-{}", std::process::id());
     let _guard = JobGuard(name.clone());
     let _ = kubectl_cmd().args(["delete", "job", &name, "-n", NAMESPACE, "--ignore-not-found", "--wait=true", "--timeout=30s"]).output();
-    let script = format!(
-        "curl -s -o /tmp/b -w 'STATUS=%{{http_code}}\\nCONNECT=%{{http_connect}}\\n' --max-time 20 --cacert /ca/ca.pem '{target}'; \
-         echo EXIT=$?; echo 'BODY='; head -c 4000 /tmp/b; true"
-    );
-    let manifest = format!(
-        r#"apiVersion: batch/v1
-kind: Job
-metadata:
-name: {name}
-namespace: {NAMESPACE}
-labels:
-  kubeclaw.io/workload: "true"
-spec:
-backoffLimit: 0
-activeDeadlineSeconds: 60
-ttlSecondsAfterFinished: 300
-template:
-  metadata:
-    labels:
-      kubeclaw.io/workload: "true"
-  spec:
-    restartPolicy: Never
-    automountServiceAccountToken: false
-    dnsPolicy: "None"
-    dnsConfig:
-      nameservers: ["10.96.0.53"]
-    volumes:
-      - name: ca
-        secret:
-          secretName: dynamic-ca
-    containers:
-      - name: probe
-        image: curlimages/curl:8.10.1
-        env:
-          - name: HTTPS_PROXY
-            value: "{proxy_url}"
-        volumeMounts:
-          - name: ca
-            mountPath: /ca
-            readOnly: true
-        command: ["/bin/sh", "-c", "{script}"]
-"#
-    );
+    let manifest = probe_manifest(&name, proxy_url, target);
     kubectl_apply(&manifest)?;
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
@@ -270,14 +295,24 @@ fn a_tool_job_naming_a_public_entry_fetches_through_the_injected_proxy_and_holds
     let text = adapter.say(NATIVE_USER, &unique("proxy-conv"), &format!("CALL_TOOL:{TOOL}:{args}"), &unique("proxy-key"))?;
     // Content only go-httpbin returns: its JSON `url` field echoes the requested URL and it has a `headers` object. The tool's
     // own failure text (`request failed: ... (https://x.pub.acme.test:8443/get)`) is not JSON and fails this parse.
-    let body: serde_json::Value = serde_json::from_str(text.trim())
+    let body = first_json_object(&text)
         .map_err(|e| anyhow::anyhow!("the tool result is not the fixture's JSON ({e}): {text}"))?;
     ensure!(body["url"] == format!("https://{host}/get") && body["headers"].is_object(), "not go-httpbin's answer: {text}");
     wait_for_a_new_matching_log_line("broker", before, line, Duration::from_secs(20))?;
-    // Control: a deliberately wrong CA is an error result, so the CA (and the TLS leg) is load-bearing in the assertion above.
-    let bad_args = json!({"url": format!("https://{host}/get"), "ca_pem": "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"});
+    // Control: a VALID but unrelated CA must fail certificate verification, so the fixture CA above is load-bearing. The
+    // CONNECT is still admitted (the broker is a blind tunnel), so a second allowed open line appears for the same host.
+    let before_bad = count_matching_log_lines("broker", line)?;
+    let bad_args = json!({"url": format!("https://{host}/get"), "ca_pem": UNRELATED_CA_PEM});
     let bad = adapter.say(NATIVE_USER, &unique("proxy-conv"), &format!("CALL_TOOL:{TOOL}:{bad_args}"), &unique("proxy-key"))?;
-    ensure!(serde_json::from_str::<serde_json::Value>(bad.trim()).map(|v| v["url"].is_null()).unwrap_or(true), "a wrong CA still produced the fixture's answer: {bad}");
+    let lower = bad.to_ascii_lowercase();
+    ensure!(!lower.contains("parsing ca_pem"), "the control's CA did not parse (the control proves nothing): {bad}");
+    ensure!(lower.contains("request failed"), "expected the tool's fetch-error result: {bad}");
+    ensure!(
+        lower.contains("certificate") || lower.contains("unknownissuer") || lower.contains("invalid peer"),
+        "expected a certificate-verification error: {bad}"
+    );
+    ensure!(first_json_object(&bad).map(|v| v["url"].is_null()).unwrap_or(true), "a wrong CA still produced the fixture's answer: {bad}");
+    wait_for_a_new_matching_log_line("broker", before_bad, line, Duration::from_secs(20))?;
 
     // The Job object (captured while it existed) names a secretKeyRef and holds no token text.
     std::thread::sleep(Duration::from_secs(1));
@@ -290,4 +325,17 @@ fn a_tool_job_naming_a_public_entry_fetches_through_the_injected_proxy_and_holds
     );
     ensure!(!has_jwt_shape(&captured), "a JWT-shaped string is in the Job object");
     Ok(())
+}
+
+/// Non-cluster check that the probe manifest renders to the intended structure (indentation is load-bearing).
+#[test]
+fn probe_manifest_yaml_has_the_intended_structure() {
+    let m = probe_manifest("n", "http://k:t@b:8443", "https://h/get");
+    let v: serde_json::Value = serde_yaml::from_str(&m).expect("manifest is valid YAML");
+    assert_eq!(v["metadata"]["name"], "n");
+    assert_eq!(v["spec"]["backoffLimit"], 0);
+    let pod = &v["spec"]["template"]["spec"];
+    assert_eq!(pod["volumes"][0]["secret"]["secretName"], "dynamic-ca");
+    assert_eq!(pod["containers"][0]["env"][0]["name"], "HTTPS_PROXY");
+    assert_eq!(pod["containers"][0]["volumeMounts"][0]["mountPath"], "/ca");
 }

@@ -116,6 +116,18 @@ async fn do_get(
     fetch(&format!("{base_url}{path}"), Some(token), client).await
 }
 
+/// reqwest's `Display` omits the cause (a TLS verification failure is only in `source()`); the model should see it.
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut cur = e.source();
+    while let Some(c) = cur {
+        out.push_str(": ");
+        out.push_str(&c.to_string());
+        cur = c.source();
+    }
+    out
+}
+
 async fn fetch(url: &str, token: Option<&str>, client: &reqwest::Client) -> CallToolResult {
     let mut req = client.get(url);
     if let Some(t) = token {
@@ -145,7 +157,7 @@ async fn fetch(url: &str, token: Option<&str>, client: &reqwest::Client) -> Call
         Err(e) => CallToolResult {
             content: vec![ContentBlock {
                 kind: "text".into(),
-                text: format!("request failed: {e}"),
+                text: format!("request failed: {}", error_chain(&e)),
             }],
             is_error: true,
         },
