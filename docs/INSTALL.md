@@ -618,6 +618,14 @@ spec:
 
 The first eleven `except` ranges are the broker's built-in deny-list; replace `<pod-cidr>` and `<service-cidr>` with your `KUBECLAW_INTERNAL_RANGES` values and keep the two in step. The broker's per-request check still refuses an internal address if this policy is looser. A port other than 443 needs its own `ports` entry.
 
+### Tool Job HTTPS_PROXY (CONNECT to public entries)
+
+Set `KUBECLAW_BROKER_PROXY_URL` on the coordinator to `http://<host>:<port>` of the broker (scheme `http`, a host, an explicit port, no userinfo, path empty or `/`, no query; anything else aborts startup). Unset means no injection. `deploy/base` sets it to `http://broker.<namespace>.svc.cluster.local:8443`, rewritten by the overlays like `KUBECLAW_BROKER_ANTHROPIC_BASE_URL`. When it is set, every foreground and background tool Job whose token names a `public` entry gets `HTTPS_PROXY`, `https_proxy` and `KUBECLAW_PROXY_TOKEN` (a `secretKeyRef` to the Job's token Secret). If the catalog has public entries and the variable is unset, the coordinator logs one WARN at startup (`KUBECLAW_BROKER_PROXY_URL is unset but the catalog has public entries [...]: tool Jobs get no HTTPS_PROXY ...`). There is no NetworkPolicy change: tool Jobs already reach the broker on 8443, and CONNECT dials the same addresses and ports as path addressing, so the `broker-egress-public` policy above already covers it.
+
+The broker serves this on its existing listener: a `CONNECT host:port` is a Tunnel (channel adapters) when the authority matches a `Tunnel` entry, and otherwise a public CONNECT for any `typ: broker` token holder whose `creds` name a public entry. Limits: 32 concurrent tunnels per principal and entry (a fixed constant; concurrent Jobs of one principal share the cap), 10 s to dial, 300 s idle. Each connection writes an open and a close audit line (`kind=public`, with the requested host).
+
+Accepted risks: the stream is opaque to the broker, so it cannot stop domain fronting (an SNI or Host header naming a different site on a CDN inside an admitted host), and with `any_public` a tool may tunnel any protocol, not only TLS, to any listed port of any public host; prefer `hosts` over `any_public`. The proxy URL in a Job's environment carries the Job's token and can be echoed by a tool into its output; it adds no authority (the token is already readable from the mounted file) and expires with the Job. A CONNECT with no credential now gets `407 Proxy Authentication Required` where it used to get 404.
+
 ## 9. Catalog Host entries and internal addresses (I10)
 
 The broker checks every `Host` catalog entry's resolved address against the
@@ -1849,6 +1857,7 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_BACKGROUND_JOB_START_SECONDS` | `300` | Start bound of a background Job, `10..=3600`. | all (parsed in every mode; used only with `kubernetes`) |
 | `KUBECLAW_BACKGROUND_JOB_MAX_SECONDS` | `86400` | Operator ceiling on a background task's deadline, `1..=604800`. | all (parsed in every mode; used only with `kubernetes`) |
 | `KUBECLAW_TOOL_SCRATCH_MAX_MIB` | `2048` | Operator ceiling on a tool Job's writable `/tmp` scratch, `1..=65536` MiB, digits only; anything else aborts startup. | all (parsed in every mode; used only with `kubernetes`) |
+| `KUBECLAW_BROKER_PROXY_URL` | unset | The broker's proxy listener, `http://<host>:<port>` (explicit port, no userinfo, path or query; anything else, including an empty value, aborts startup; leave it unset to disable). When set, tool Jobs that name a `public` catalog entry get `HTTPS_PROXY`. | all (used only with `kubernetes`) |
 | `KUBECLAW_ALLOW_SEED_FIXTURE` | unset | Exactly `1` allows the test-only `kubeclaw-coordinator seed-e2e-fixture` subcommand. Never set it against a real database. | test only |
 
 ### Broker

@@ -7,14 +7,16 @@
 //! filters the one lookup reqwest performs and reqwest dials only what it returns, so there is no check-then-connect gap.
 
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::Response;
+use base64::Engine;
+use kubeclaw_proto::TOKEN_HEADER;
 
-use crate::catalog::{parse_public_target, Catalog, CatalogEntry, Destination, PublicError};
+use crate::catalog::{parse_public_target, Catalog, CatalogEntry, Destination, PublicError, ServableCatalog};
 use crate::connect::Resolver;
 use crate::dns_filter::is_resolver_denied;
 use crate::dynamic::{build_dynamic_client, validate_allow_private_cidrs, DynamicResolver};
@@ -230,6 +232,94 @@ pub fn any_public_warning(entry: &CatalogEntry) -> Option<String> {
     })
 }
 
+/// H3: the CONNECT credential. `x-kubeclaw-token` if the header exists (its value alone; an empty or non-UTF-8 value is
+/// "no credential", plan ruling 3), else `Proxy-Authorization: Basic base64(<user>:<token>)` with the username ignored.
+/// A non-Basic scheme, invalid base64, invalid UTF-8, no `:` or an empty token is `None`. Read ONLY on CONNECT.
+/// Only the first of repeated `x-kubeclaw-token` / `Proxy-Authorization` headers is read.
+pub(crate) fn connect_credential(headers: &HeaderMap) -> Option<String> {
+    if let Some(v) = headers.get(TOKEN_HEADER) {
+        return v.to_str().ok().filter(|s| !s.is_empty()).map(str::to_string);
+    }
+    let raw = headers.get(header::PROXY_AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, b64) = raw.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    let (_user, token) = text.split_once(':')?;
+    (!token.is_empty()).then(|| token.to_string())
+}
+
+/// H4: the catalog's `Public` entries, in catalog order, whose id is in `creds` and whose `hosts`/`any_public` and `ports`
+/// admit `host:port` (the one rule path mode uses). A host that is not a DNS name (IP literal, single label, trailing dot)
+/// admits nothing, even under `any_public`. `host` must be the `normalize_authority` output (lower-case, one trailing dot
+/// stripped): the DNS-name check rejects upper case, so an unnormalised host fails closed with no candidates.
+pub(crate) fn public_candidates<'a>(
+    catalog: &'a ServableCatalog,
+    creds: &[String],
+    host: &str,
+    port: u16,
+) -> Vec<&'a CatalogEntry> {
+    if crate::dynamic::validate_host(host).is_err() {
+        return Vec::new();
+    }
+    catalog
+        .entries()
+        .iter()
+        .filter(|e| matches!(e.destination, Destination::Public { .. }))
+        .filter(|e| creds.iter().any(|c| c == &e.id))
+        .filter(|e| e.public_admits(host, port).is_ok())
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PickError {
+    /// Every address was denied for every candidate.
+    Denied,
+    /// The whole answer was IPv6.
+    NotIpv4,
+}
+
+impl PickError {
+    /// The audit `reason=` value.
+    pub(crate) fn reason(&self) -> &'static str {
+        match self {
+            PickError::Denied => "denied",
+            PickError::NotIpv4 => "not_ipv4",
+        }
+    }
+}
+
+/// H4 + H8: one lookup answer, filtered per candidate with THAT candidate's `allow_private_cidrs`; the first candidate with a
+/// surviving address wins and its first survivor is the pinned dial address.
+pub(crate) fn pick_public_dial<'a>(
+    addrs: &[SocketAddr],
+    candidates: &[&'a CatalogEntry],
+    internal_ranges: &[ipnet::Ipv4Net],
+    api_server: Option<Ipv4Addr>,
+) -> Result<(&'a CatalogEntry, SocketAddr), PickError> {
+    for entry in candidates {
+        let Destination::Public { public } = &entry.destination else {
+            continue;
+        };
+        let (survivors, _) = crate::dynamic::filter_dynamic_addrs(
+            addrs.to_vec(),
+            internal_ranges,
+            api_server,
+            &public.allow_private_cidrs,
+        );
+        if let Some(first) = survivors.first() {
+            return Ok((entry, *first));
+        }
+    }
+    if !addrs.is_empty() && addrs.iter().all(|a| a.is_ipv6()) {
+        Err(PickError::NotIpv4)
+    } else {
+        Err(PickError::Denied)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -417,6 +507,284 @@ mod tests {
         assert_eq!(
             any_public_warning(&e).unwrap(),
             "kubeclaw-broker: WARN public entry 'web-public' has any_public=true: every principal granted credential:web-public can reach any public DNS name on ports [443, 8443]; prefer hosts"
+        );
+    }
+}
+
+#[cfg(test)]
+mod connect_tests {
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    use axum::http::{header, HeaderMap, HeaderValue};
+    use base64::Engine;
+
+    use super::*;
+    use crate::catalog::{Catalog, CatalogEntry, CredentialPosition, Destination, PublicPolicy};
+
+    fn pe(id: &str, hosts: &[&str], any_public: bool, ports: &[u16], allow: &[&str]) -> CatalogEntry {
+        CatalogEntry {
+            websocket: false,
+            id: id.to_string(),
+            destination: Destination::Public {
+                public: PublicPolicy {
+                    hosts: hosts.iter().map(|h| h.to_string()).collect(),
+                    any_public,
+                    ports: ports.to_vec(),
+                    allow_private_cidrs: allow.iter().map(|c| c.parse().unwrap()).collect(),
+                },
+            },
+            scheme: Default::default(),
+            position: CredentialPosition::Header,
+            base_url_envs: Default::default(),
+            credential_ref: None,
+        }
+    }
+
+    fn host_entry(id: &str) -> CatalogEntry {
+        CatalogEntry {
+            websocket: false,
+            id: id.to_string(),
+            destination: Destination::Host {
+                host: "h.example".into(),
+                port: 8080,
+            },
+            scheme: Default::default(),
+            position: CredentialPosition::Header,
+            base_url_envs: Default::default(),
+            credential_ref: None,
+        }
+    }
+
+    fn tunnel_entry(id: &str) -> CatalogEntry {
+        CatalogEntry {
+            websocket: false,
+            id: id.to_string(),
+            destination: Destination::Tunnel {
+                tunnel_host: "api.acme.test".into(),
+                tunnel_port: 8443,
+            },
+            scheme: Default::default(),
+            position: CredentialPosition::Header,
+            base_url_envs: Default::default(),
+            credential_ref: None,
+        }
+    }
+
+    fn servable(entries: Vec<CatalogEntry>) -> crate::catalog::ServableCatalog {
+        // A catalog with Public entries needs non-empty internal ranges (`validate_ranges`), or `into_servable` panics.
+        Catalog { entries }
+            .into_servable(&["10.96.0.0/12".parse().unwrap()], None)
+            .unwrap()
+    }
+
+    fn basic(user_and_token: &str) -> HeaderValue {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(user_and_token);
+        HeaderValue::from_str(&format!("Basic {b64}")).unwrap()
+    }
+
+    #[test]
+    fn connect_credential_table() {
+        let mut h = HeaderMap::new();
+        assert_eq!(connect_credential(&h), None, "nothing presented");
+        // Basic, any username (including empty); the token is everything after the FIRST colon.
+        for (user_token, want) in [("kubeclaw:tok.en", "tok.en"), (":tok", "tok"), ("any:a:b", "a:b")] {
+            h.insert(header::PROXY_AUTHORIZATION, basic(user_token));
+            assert_eq!(connect_credential(&h).as_deref(), Some(want), "{user_token}");
+        }
+        // The scheme is case-insensitive.
+        let b64 = base64::engine::general_purpose::STANDARD.encode("u:tok");
+        h.insert(
+            header::PROXY_AUTHORIZATION,
+            HeaderValue::from_str(&format!("bAsIc {b64}")).unwrap(),
+        );
+        assert_eq!(connect_credential(&h).as_deref(), Some("tok"));
+        // Everything else is "no credential".
+        let std_b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        for bad in [
+            "Bearer abc".to_string(),
+            "Basic !!!not-base64!!!".to_string(),
+            format!("Basic {}", std_b64(&[0xff, 0xfe, b':', b'x'])), // not UTF-8
+            format!("Basic {}", std_b64(b"no-colon-here")),
+            format!("Basic {}", std_b64(b"user:")), // empty token
+            "Basic".to_string(),
+            String::new(),
+        ] {
+            h.insert(header::PROXY_AUTHORIZATION, HeaderValue::from_str(&bad).unwrap());
+            assert_eq!(connect_credential(&h), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn x_kubeclaw_token_wins_and_does_not_fall_through_when_unusable() {
+        let mut h = HeaderMap::new();
+        h.insert(header::PROXY_AUTHORIZATION, basic("u:from-basic"));
+        h.insert("x-kubeclaw-token", HeaderValue::from_static("from-header"));
+        assert_eq!(connect_credential(&h).as_deref(), Some("from-header"));
+        // Plan ruling 3: present-but-empty is "no credential", not a fall-through to Proxy-Authorization.
+        h.insert("x-kubeclaw-token", HeaderValue::from_static(""));
+        assert_eq!(connect_credential(&h), None);
+        h.insert("x-kubeclaw-token", HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap());
+        assert_eq!(connect_credential(&h), None);
+    }
+
+    #[test]
+    fn public_candidates_table() {
+        let cat = servable(vec![
+            pe("p-globs", &["api.acme.test", "*.pub.acme.test"], false, &[8443], &[]),
+            pe("p-any", &[], true, &[443, 8443], &[]),
+            pe("p-other", &["other.test"], false, &[443], &[]),
+            host_entry("h-entry"),
+            tunnel_entry("t-entry"),
+        ]);
+        let ids = |creds: &[&str], host: &str, port: u16| -> Vec<String> {
+            let creds: Vec<String> = creds.iter().map(|c| c.to_string()).collect();
+            public_candidates(&cat, &creds, host, port)
+                .iter()
+                .map(|e| e.id.clone())
+                .collect()
+        };
+        // Catalog order, not creds order; only ids in creds.
+        assert_eq!(ids(&["p-any", "p-globs"], "api.acme.test", 8443), ["p-globs", "p-any"]);
+        assert_eq!(ids(&["p-globs"], "api.acme.test", 8443), ["p-globs"]);
+        assert_eq!(ids(&["p-any"], "x.pub.acme.test", 8443), ["p-any"]);
+        // Port not listed, host not admitted, id not in creds.
+        assert!(ids(&["p-globs"], "api.acme.test", 443).is_empty());
+        assert!(ids(&["p-other"], "api.acme.test", 443).is_empty());
+        assert!(ids(&[], "api.acme.test", 8443).is_empty());
+        // Host / Tunnel entries named in creds are ignored.
+        assert!(ids(&["h-entry", "t-entry"], "api.acme.test", 8443).is_empty());
+        // Spellings the public rule refuses even under any_public: IP literal, single label, empty label, trailing dot.
+        for bad in [
+            "127.0.0.1",
+            "10.0.0.5",
+            "localhost",
+            "a..b.test",
+            "api.acme.test.",
+            ".acme.test",
+            "[::1]",
+        ] {
+            assert!(ids(&["p-any"], bad, 443).is_empty(), "{bad}");
+        }
+    }
+
+    fn sa(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn pick_public_dial_applies_each_candidates_own_allow_list() {
+        let internal: Vec<ipnet::Ipv4Net> = vec!["10.96.0.0/12".parse().unwrap()];
+        let none = pe("no-allow", &[], true, &[443], &[]);
+        let open = pe("open-32", &["a.test"], false, &[443], &["192.168.58.13/32"]);
+        let private = [sa("192.168.58.13:443")];
+        // Only the entry that opens the /32 may dial it.
+        assert_eq!(
+            pick_public_dial(&private, &[&none], &internal, None),
+            Err(PickError::Denied)
+        );
+        let (e, a) = pick_public_dial(&private, &[&open], &internal, None).unwrap();
+        assert_eq!((e.id.as_str(), a), ("open-32", sa("192.168.58.13:443")));
+        // A mixed answer: the denied half is dropped and the first survivor is dialled (public 8.8.4.4).
+        let mixed = [sa("10.96.5.5:443"), sa("8.8.4.4:443")];
+        assert_eq!(
+            pick_public_dial(&mixed, &[&none], &internal, None).unwrap().1,
+            sa("8.8.4.4:443")
+        );
+        // An allow list never re-opens the cluster ranges, loopback, link-local or "this network".
+        for denied in ["10.96.5.5:443", "127.0.0.1:443", "169.254.169.254:443", "0.1.2.3:443"] {
+            assert_eq!(
+                pick_public_dial(&[sa(denied)], &[&open], &internal, None),
+                Err(PickError::Denied),
+                "{denied}"
+            );
+        }
+        assert_eq!(
+            pick_public_dial(
+                &[sa("8.8.4.4:443")],
+                &[&none],
+                &internal,
+                Some(Ipv4Addr::new(8, 8, 4, 4))
+            ),
+            Err(PickError::Denied),
+            "the API server address"
+        );
+    }
+
+    /// Review Focus 2 (H4): an `any_public` entry without an allow list, listed first, must not shadow the entry that
+    /// opens the private /32.
+    #[test]
+    fn an_earlier_any_public_entry_does_not_shadow_a_later_entry_that_opens_a_private_32() {
+        let internal: Vec<ipnet::Ipv4Net> = vec!["10.96.0.0/12".parse().unwrap()];
+        let any = pe("a-any", &[], true, &[8443], &[]);
+        let narrow = pe("b-narrow", &["api.acme.test"], false, &[8443], &["192.168.58.13/32"]);
+        let answer = [sa("192.168.58.13:8443")];
+        let (e, a) = pick_public_dial(&answer, &[&any, &narrow], &internal, None).unwrap();
+        assert_eq!((e.id.as_str(), a), ("b-narrow", sa("192.168.58.13:8443")));
+        // Control: with only the shadowing entry the same answer is refused.
+        assert_eq!(
+            pick_public_dial(&answer, &[&any], &internal, None),
+            Err(PickError::Denied)
+        );
+        // Control: a public answer is taken by the FIRST candidate.
+        let (e, _) = pick_public_dial(&[sa("8.8.4.4:8443")], &[&any, &narrow], &internal, None).unwrap();
+        assert_eq!(e.id, "a-any");
+    }
+
+    #[test]
+    fn an_all_ipv6_answer_is_not_ipv4_and_a_mixed_one_uses_its_ipv4_half() {
+        let any = pe("a-any", &[], true, &[443], &[]);
+        let v6 = [sa("[2001:db8::1]:443"), sa("[::ffff:8.8.4.4]:443")];
+        assert_eq!(pick_public_dial(&v6, &[&any], &[], None), Err(PickError::NotIpv4));
+        assert_eq!(PickError::NotIpv4.reason(), "not_ipv4");
+        assert_eq!(PickError::Denied.reason(), "denied");
+        let mixed = [sa("[2001:db8::1]:443"), sa("8.8.4.4:443")];
+        assert_eq!(
+            pick_public_dial(&mixed, &[&any], &[], None).unwrap().1,
+            sa("8.8.4.4:443")
+        );
+    }
+
+    #[test]
+    fn connect_credential_edge_cases() {
+        let std_b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        let mut h = HeaderMap::new();
+        // Unpadded base64 is rejected by the STANDARD engine: no credential.
+        let unpadded = std_b64("u:tok").trim_end_matches('=').to_string();
+        assert_ne!(unpadded, std_b64("u:tok"), "fixture must actually be unpadded");
+        h.insert(
+            header::PROXY_AUTHORIZATION,
+            HeaderValue::from_str(&format!("Basic {unpadded}")).unwrap(),
+        );
+        assert_eq!(connect_credential(&h), None);
+        // A double space after the scheme is tolerated (the payload is trimmed); it must not panic.
+        h.insert(
+            header::PROXY_AUTHORIZATION,
+            HeaderValue::from_str(&format!("Basic  {}", std_b64("u:tok"))).unwrap(),
+        );
+        assert_eq!(connect_credential(&h).as_deref(), Some("tok"));
+        // Repeated headers: only the first is read.
+        let mut h = HeaderMap::new();
+        h.append(header::PROXY_AUTHORIZATION, basic("u:first"));
+        h.append(header::PROXY_AUTHORIZATION, basic("u:second"));
+        assert_eq!(connect_credential(&h).as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn an_unnormalised_uppercase_host_yields_no_candidates() {
+        let cat = servable(vec![pe("p-any", &[], true, &[443], &[])]);
+        let creds = vec!["p-any".to_string()];
+        assert!(public_candidates(&cat, &creds, "API.Example.com", 443).is_empty());
+        assert_eq!(public_candidates(&cat, &creds, "api.example.com", 443).len(), 1);
+    }
+
+    #[test]
+    fn a_mixed_ipv6_and_denied_ipv4_answer_is_denied_not_not_ipv4() {
+        let internal: Vec<ipnet::Ipv4Net> = vec!["10.96.0.0/12".parse().unwrap()];
+        let any = pe("a-any", &[], true, &[443], &[]);
+        let mixed = [sa("[2001:db8::1]:443"), sa("10.96.5.5:443")];
+        assert_eq!(
+            pick_public_dial(&mixed, &[&any], &internal, None),
+            Err(PickError::Denied)
         );
     }
 }

@@ -96,6 +96,7 @@ fn app(catalog_json: serde_json::Value, store: Arc<dyn SecretStore>) -> (axum::R
         tunnel_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
         tunnel_idle_timeout: kubeclaw_broker::connect::DEFAULT_IDLE_TIMEOUT,
         ws_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
+        public_connect_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
         ws_tls_config: kubeclaw_broker::websocket::client_config_with_roots(
             rustls::RootCertStore::empty(),
         ),

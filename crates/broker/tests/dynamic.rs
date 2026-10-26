@@ -268,6 +268,7 @@ async fn spawn_dynamic_broker(
         tunnel_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
         tunnel_idle_timeout: kubeclaw_broker::connect::DEFAULT_IDLE_TIMEOUT,
         ws_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
+        public_connect_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
         ws_tls_config: kubeclaw_broker::websocket::client_config_with_roots(
             rustls::RootCertStore::empty(),
         ),
@@ -1185,6 +1186,7 @@ async fn a_broker_without_dynamic_egress_answers_404_for_the_route() {
         tunnel_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
         tunnel_idle_timeout: kubeclaw_broker::connect::DEFAULT_IDLE_TIMEOUT,
         ws_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
+        public_connect_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
         ws_tls_config: kubeclaw_broker::websocket::client_config_with_roots(
             rustls::RootCertStore::empty(),
         ),

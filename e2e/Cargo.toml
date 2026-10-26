@@ -64,3 +64,6 @@ hmac = "0.12"
 # (`grep '^name = "hex"$' Cargo.lock` confirms, via sqlx/jsonwebtoken), so
 # this adds no new lock entry.
 hex = "0.4"
+
+[dev-dependencies]
+serde_yaml = "0.9"

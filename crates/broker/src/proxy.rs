@@ -176,6 +176,10 @@ pub struct AppState {
     /// Host entry that happen to share an id. Same
     /// `connect::MAX_TUNNELS_PER_ENTRY` cap, a second independent instance.
     pub ws_concurrency: Arc<crate::connect::TunnelConcurrency>,
+    /// Public CONNECT (docs/specs/2026-10-25-v2-https-proxy.md H9): a THIRD counter map, keyed `<entry-id>\n<sub>` and
+    /// capped at `connect::MAX_PUBLIC_CONNECTS_PER_PRINCIPAL`; separate from `tunnel_concurrency` and `ws_concurrency` so
+    /// the three key spaces can never alias.
+    pub public_connect_concurrency: Arc<crate::connect::TunnelConcurrency>,
     /// D3 W16: the WS branch's own TLS trust store, built once at startup
     /// (`websocket::production_client_config()` in the shipped binary).
     /// Never the same object as anything `hardened_client_builder`
@@ -1723,6 +1727,7 @@ mod verify_handler_tests {
             tunnel_concurrency: Arc::new(crate::connect::TunnelConcurrency::default()),
             tunnel_idle_timeout: crate::connect::DEFAULT_IDLE_TIMEOUT,
             ws_concurrency: Arc::new(crate::connect::TunnelConcurrency::default()),
+            public_connect_concurrency: Arc::new(crate::connect::TunnelConcurrency::default()),
             ws_tls_config: crate::websocket::client_config_with_roots(
                 rustls::RootCertStore::empty(),
             ),
@@ -2194,7 +2199,6 @@ mod verify_handler_tests {
         // an incorrect call both get probed, since either path has its own
         // route through `opaque_error`/`audit_line`.
         LOG_LINES.get_or_init(|| std::sync::Mutex::new(Vec::new()));
-        LOG_LINES.get().unwrap().lock().unwrap().clear();
         let (app, keyring, _dir) = test_app_with_verify_entry("v0-top-secret").await;
         let token = keyring
             .mint(

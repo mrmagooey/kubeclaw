@@ -323,6 +323,16 @@ pub(crate) fn credential_ids(
     credential_ids_skipping(tool, catalog, &[])
 }
 
+/// H12: true when at least one of the Job token's `creds` is a `Public` catalog entry. An id with no catalog entry is not.
+pub(crate) fn has_public_cred(creds: &[CredentialId], catalog: &Catalog) -> bool {
+    creds.iter().any(|c| {
+        catalog
+            .entries
+            .iter()
+            .any(|e| e.id == c.0 && matches!(e.destination, Destination::Public { .. }))
+    })
+}
+
 /// `credential_ids` for a dispatch that resolved some of the manifest's `credentials` to service descriptors: those NAMES are left
 /// out of the token's `creds` (a service is a descriptor, never a catalog credential), and every other id still goes through the
 /// second tunnel / verify gate above.
@@ -605,6 +615,19 @@ mod tests {
             old.scratch_mib, None,
             "a row serialized before this field existed (a persisted background start) still parses"
         );
+    }
+
+    #[test]
+    fn has_public_cred_is_true_only_for_a_public_catalog_entry_in_the_creds() {
+        let cat = Catalog::from_json(&serde_json::json!({ "entries": [
+            { "id": "web", "public": { "hosts": ["api.example.org"] } },
+            { "id": "echo", "host": "echo", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": {} }
+        ]})).unwrap();
+        let ids = |v: &[&str]| v.iter().map(|s| CredentialId(s.to_string())).collect::<Vec<_>>();
+        assert!(has_public_cred(&ids(&["echo", "web"]), &cat));
+        assert!(!has_public_cred(&ids(&["echo"]), &cat));
+        assert!(!has_public_cred(&ids(&["unknown"]), &cat), "an id with no catalog entry is not public");
+        assert!(!has_public_cred(&ids(&[]), &cat));
     }
 
     #[test]

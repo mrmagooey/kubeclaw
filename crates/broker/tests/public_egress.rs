@@ -239,6 +239,7 @@ async fn spawn_broker(
         tunnel_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
         tunnel_idle_timeout: kubeclaw_broker::connect::DEFAULT_IDLE_TIMEOUT,
         ws_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
+        public_connect_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
         ws_tls_config: kubeclaw_broker::websocket::client_config_with_roots(rustls::RootCertStore::empty()),
         dynamic: None,
         public: Some(Arc::new(public)),

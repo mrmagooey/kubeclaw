@@ -12,6 +12,7 @@ const NOT_OPERATOR_CONFIG: &[&str] = &[
     "KUBECLAW_CHAT_BASE_URL",
     "KUBECLAW_EMBEDDINGS_BASE_URL",
     "KUBECLAW_SERVICE_URL",
+    "KUBECLAW_PROXY_TOKEN",
 ];
 
 fn repo_root() -> PathBuf {

@@ -37,6 +37,7 @@ replacements:
           name: coordinator
         fieldPaths:
           - spec.template.spec.containers.[name=coordinator].env.[name=KUBECLAW_BROKER_ANTHROPIC_BASE_URL].value
+          - spec.template.spec.containers.[name=coordinator].env.[name=KUBECLAW_BROKER_PROXY_URL].value
           - spec.template.spec.containers.[name=coordinator].env.[name=KUBECLAW_BROKER_MATRIX_VERIFY_URL].value
           - spec.template.spec.containers.[name=coordinator].env.[name=KUBECLAW_BROKER_VERIFY_BASE_URL].value
           - spec.template.spec.containers.[name=coordinator].env.[name=KUBECLAW_BROKER_INTERNAL_URL].value

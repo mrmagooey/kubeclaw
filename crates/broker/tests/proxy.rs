@@ -545,6 +545,7 @@ async fn spawn_broker(
         // `danger_accept_invalid_certs` shortcut used for `http` above
         // already covers this harness's own self-signed-TLS upstream.
         ws_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
+        public_connect_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
         ws_tls_config: kubeclaw_broker::websocket::client_config_with_roots(
             rustls::RootCertStore::empty(),
         ),
@@ -2869,23 +2870,20 @@ mod connect_tests {
 
     #[tokio::test]
     async fn an_authority_matching_no_tunnel_entry_is_refused() {
-        // Positive control: the exact same token against the exact same
-        // catalog, but against an authority that IS the declared entry,
-        // succeeds -- see the opening test in this module.
         let (broker_addr, keyring, _echo_port) = spawn_tunnel_broker().await;
         let token = keyring
-            .mint_tunnel(
-                "probe",
-                "channel:signal-1",
-                &[CredentialId("tunnel-echo".into())],
-                Duration::from_secs(60),
-            )
+            .mint_tunnel("probe", "channel:signal-1", &[CredentialId("tunnel-echo".into())], Duration::from_secs(60))
             .unwrap();
+        // A tunnel token on a non-Tunnel authority keeps its old answer (plan ruling S4): 404.
         let (status, _sock) = raw_connect(broker_addr, "127.0.0.1:1", Some(&token)).await;
-        assert!(
-            status.starts_with("HTTP/1.1 404") || status.starts_with("HTTP/1.1 403"),
-            "got: {status}"
-        );
+        assert!(status.starts_with("HTTP/1.1 404"), "got: {status}");
+        // A garbage token is a 403 (public path, `verify` fails, not a tunnel token either).
+        let (status, _sock) = raw_connect(broker_addr, "127.0.0.1:1", Some("not.a.jwt")).await;
+        assert!(status.starts_with("HTTP/1.1 403"), "got: {status}");
+        // Control (H6): no credential at all is the standard proxy challenge, not a 404.
+        let (status, _sock) = raw_connect(broker_addr, "127.0.0.1:1", None).await;
+        assert!(status.starts_with("HTTP/1.1 407"), "got: {status}");
+        assert!(status.to_ascii_lowercase().contains("proxy-authenticate: basic realm=\"kubeclaw\""), "got: {status}");
     }
 
     #[tokio::test]

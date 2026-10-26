@@ -56,6 +56,8 @@ pub struct CoordinatorConfig {
     /// it over -- see `kubeclaw-coordinator`'s `main.rs`, which is the one
     /// place that seam is bridged.
     pub broker_anthropic_base_url: String,
+    /// `KUBECLAW_BROKER_PROXY_URL` (docs/specs/2026-10-25-v2-https-proxy.md H12): the broker's proxy listener. `None` = tool Jobs get no `HTTPS_PROXY`.
+    pub broker_proxy_url: Option<ProxyAuthority>,
     /// The restricted-DNS Service's ClusterIP (`e2e/manifests/
     /// restricted-dns.yaml` pins one for exactly this reason). Every tool
     /// Job `K8sJobRunner` spawns needs this pinned, not discovered: the
@@ -177,6 +179,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("catalog_path", &self.catalog_path)
             .field("keyring_path", &self.keyring_path)
             .field("broker_anthropic_base_url", &self.broker_anthropic_base_url)
+            .field("broker_proxy_url", &self.broker_proxy_url)
             .field("restricted_dns_ip", &self.restricted_dns_ip)
             .field("workspace_init_image", &self.workspace_init_image)
             .field("turn_max", &self.turn_max)
@@ -234,6 +237,72 @@ fn normalize_anthropic_base_url(v: &str) -> anyhow::Result<String> {
     Ok(trimmed.to_string())
 }
 
+/// `host:port` of the broker's proxy listener (`KUBECLAW_BROKER_PROXY_URL`, docs/specs/2026-10-25-v2-https-proxy.md H12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyAuthority {
+    pub host: String,
+    pub port: u16,
+}
+
+impl std::fmt::Display for ProxyAuthority {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.host, self.port)
+    }
+}
+
+/// `KUBECLAW_BROKER_PROXY_URL`: scheme `http`, a host, an EXPLICIT port (hand-parsed: `url::Url` drops `:80`), no userinfo,
+/// path empty or `/`, no query or fragment. Unset = `None` (no injection); anything else invalid is a startup error.
+pub fn parse_broker_proxy_url(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<Option<ProxyAuthority>> {
+    let Some(raw) = raw else { return Ok(None) };
+    let bad = || {
+        anyhow::anyhow!(
+            "KUBECLAW_BROKER_PROXY_URL must be http://<host>:<port> with no userinfo, path or query, e.g. http://broker.kubeclaw.svc.cluster.local:8443 (got {raw:?})"
+        )
+    };
+    let s = raw.to_str().ok_or_else(bad)?;
+    let rest = s.strip_prefix("http://").ok_or_else(bad)?;
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    if rest.is_empty() || rest.contains(['/', '?', '#', '@', '[', ']', ' ']) {
+        return Err(bad());
+    }
+    let (host, port) = rest.rsplit_once(':').ok_or_else(bad)?;
+    // Every dot-separated label is non-empty, from [A-Za-z0-9-], and does not start or end with '-'.
+    let host_ok = host.split('.').all(|l| {
+        !l.is_empty()
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    });
+    let port_ok = !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+    if !(host_ok && port_ok) {
+        return Err(bad());
+    }
+    let port: u16 = port.parse().map_err(|_| bad())?;
+    if port == 0 {
+        return Err(bad());
+    }
+    Ok(Some(ProxyAuthority { host: host.to_string(), port }))
+}
+
+/// H12: one startup WARN when the catalog has `public` entries but no proxy URL is configured (tool Jobs then get no
+/// `HTTPS_PROXY`; path addressing still works).
+pub fn proxy_unset_warning(catalog: &kubeclaw_broker::Catalog, proxy: &Option<ProxyAuthority>) -> Option<String> {
+    if proxy.is_some() {
+        return None;
+    }
+    let ids: Vec<&str> = catalog
+        .entries
+        .iter()
+        .filter(|e| matches!(e.destination, kubeclaw_broker::Destination::Public { .. }))
+        .map(|e| e.id.as_str())
+        .collect();
+    (!ids.is_empty()).then(|| {
+        format!(
+            "KUBECLAW_BROKER_PROXY_URL is unset but the catalog has public entries {ids:?}: tool Jobs get no HTTPS_PROXY, so stock clients (curl, git, pip) cannot reach them; set it to the broker's http://<host>:<port> to enable"
+        )
+    })
+}
+
 impl CoordinatorConfig {
     pub fn from_env() -> anyhow::Result<Self> {
         let grpc_bind = std::env::var("KUBECLAW_GRPC_BIND")
@@ -273,6 +342,7 @@ impl CoordinatorConfig {
         let broker_anthropic_base_url = std::env::var("KUBECLAW_BROKER_ANTHROPIC_BASE_URL")
             .map_err(|_| anyhow::anyhow!("KUBECLAW_BROKER_ANTHROPIC_BASE_URL must be set"))?;
         let broker_anthropic_base_url = normalize_anthropic_base_url(&broker_anthropic_base_url)?;
+        let broker_proxy_url = parse_broker_proxy_url(std::env::var_os("KUBECLAW_BROKER_PROXY_URL").as_deref())?;
         let restricted_dns_ip = k8s_var("KUBECLAW_RESTRICTED_DNS_IP")?;
         let workspace_init_image = k8s_var("KUBECLAW_WORKSPACE_INIT_IMAGE")?;
         // Optional as a group, matching `Credentials::Oidc` being an
@@ -314,6 +384,7 @@ impl CoordinatorConfig {
             catalog_path,
             keyring_path,
             broker_anthropic_base_url,
+            broker_proxy_url,
             restricted_dns_ip,
             workspace_init_image,
             turn_max,
@@ -601,6 +672,7 @@ mod tests {
         "KUBECLAW_BACKGROUND_JOB_MAX_SECONDS",
         "KUBECLAW_BACKGROUND_JOB_START_SECONDS",
         "KUBECLAW_TOOL_SCRATCH_MAX_MIB",
+        "KUBECLAW_BROKER_PROXY_URL",
     ];
 
     fn clear_all() {
@@ -730,6 +802,7 @@ mod tests {
             catalog_path: std::path::PathBuf::from("/etc/kubeclaw/catalog.json"),
             keyring_path: std::path::PathBuf::from("/etc/kubeclaw/keyring.json"),
             broker_anthropic_base_url: "http://broker/anthropic".to_string(),
+            broker_proxy_url: None,
             restricted_dns_ip: "10.96.0.53".to_string(),
             workspace_init_image: "kubeclaw-coordinator:e2e".to_string(),
             turn_max: std::time::Duration::from_secs(3600),
@@ -756,6 +829,72 @@ mod tests {
             debug.contains("kubeclaw-e2e-namespace-marker"),
             "an unrelated field must still print normally: {debug}"
         );
+    }
+
+    #[test]
+    fn broker_proxy_url_parses_a_bare_http_authority() {
+        let p = |s: &str| parse_broker_proxy_url(Some(std::ffi::OsStr::new(s)));
+        assert_eq!(parse_broker_proxy_url(None).unwrap(), None, "unset = no injection");
+        for (raw, host, port) in [
+            ("http://broker.kubeclaw.svc.cluster.local:8443", "broker.kubeclaw.svc.cluster.local", 8443u16),
+            ("http://broker.kubeclaw.svc.cluster.local:8443/", "broker.kubeclaw.svc.cluster.local", 8443),
+            ("http://10.96.0.7:8443", "10.96.0.7", 8443),
+            ("http://broker:80", "broker", 80), // :80 is explicit here even though `url` would drop it
+        ] {
+            let got = p(raw).unwrap().unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!((got.host.as_str(), got.port), (host, port), "{raw}");
+            assert_eq!(got.to_string(), format!("{host}:{port}"));
+        }
+        for bad in [
+            "", "broker:8443", "https://broker:8443", "http://broker", "http://broker:",
+            "http://broker:0", "http://broker:65536", "http://broker:80a", "http://u:p@broker:8443",
+            "http://broker:8443/path", "http://broker:8443?x=1", "http://broker:8443/#f", "http://:8443",
+            "http://[::1]:8443", "http://bro ker:8443", "HTTP://broker:8443",
+            "http://$(X):80", "http://broker:8443\n", "http://bro\tker:8443", "http://%41:8443", "http://broker:+8443",
+            "http://broker:8443//", "http://broker.:8443", "http://.:8443", "http://..:8443", "http://a..b:8443",
+            "http://.broker:8443", "http://-a:8443", "http://a-:8443", "http://a.-b.c:8443", "http://a.b-.c:8443",
+        ] {
+            let err = p(bad).expect_err(bad).to_string();
+            assert!(err.contains("KUBECLAW_BROKER_PROXY_URL"), "{bad}: {err}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert!(parse_broker_proxy_url(Some(std::ffi::OsStr::from_bytes(&[0xff]))).is_err());
+        }
+    }
+
+    #[test]
+    fn from_env_reads_the_proxy_url_and_a_bad_one_is_a_startup_error() {
+        let _g = ENV_LOCK.lock().unwrap();
+        clear_all();
+        set_none_mode_env("http://b/anthropic"); // KUBECLAW_JOB_RUNNER=none needs no namespace or DNS IP
+        std::env::set_var("KUBECLAW_JOB_RUNNER", "none");
+        assert_eq!(CoordinatorConfig::from_env().unwrap().broker_proxy_url, None);
+        std::env::set_var("KUBECLAW_BROKER_PROXY_URL", "http://broker.ns.svc.cluster.local:8443");
+        let c = CoordinatorConfig::from_env().unwrap();
+        assert_eq!(c.broker_proxy_url.unwrap().to_string(), "broker.ns.svc.cluster.local:8443");
+        std::env::set_var("KUBECLAW_BROKER_PROXY_URL", "https://broker:8443");
+        assert!(CoordinatorConfig::from_env().unwrap_err().to_string().contains("KUBECLAW_BROKER_PROXY_URL"));
+        clear_all();
+    }
+
+    #[test]
+    fn the_unset_warning_fires_only_with_public_entries_and_no_variable() {
+        use kubeclaw_broker::Catalog;
+        let json = |entries: serde_json::Value| Catalog::from_json(&serde_json::json!({ "entries": entries })).unwrap();
+        let with_public = json(serde_json::json!([
+            { "id": "web", "public": { "hosts": ["api.example.org"] } },
+            { "id": "echo", "host": "echo", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": {} }
+        ]));
+        let without = json(serde_json::json!([
+            { "id": "echo", "host": "echo", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": {} }
+        ]));
+        let set = Some(ProxyAuthority { host: "broker".into(), port: 8443 });
+        let w = proxy_unset_warning(&with_public, &None).expect("public entries and no variable warns");
+        assert!(w.contains("KUBECLAW_BROKER_PROXY_URL") && w.contains("web"), "{w}");
+        assert_eq!(proxy_unset_warning(&with_public, &set), None, "variable set");
+        assert_eq!(proxy_unset_warning(&without, &None), None, "no public entries");
     }
 
     /// Minimal env for a `none` coordinator: no namespace, DNS IP or init image.
