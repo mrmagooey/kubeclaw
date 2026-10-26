@@ -105,7 +105,7 @@ fn a_public_entry_without_internal_ranges_stops_the_broker() {
     let (ok, stderr) = run_expecting_exit(base_command(&e, &free_addr()));
     assert!(!ok);
     assert!(
-        stderr.contains("Range or public entry but KUBECLAW_INTERNAL_RANGES is unset"),
+        stderr.contains("Range, public or tcp entry but KUBECLAW_INTERNAL_RANGES is unset"),
         "{stderr}"
     );
 }

@@ -199,7 +199,7 @@ async fn main() -> anyhow::Result<()> {
         parse_internal_ranges(&std::env::var("KUBECLAW_INTERNAL_RANGES").unwrap_or_default())?;
     // spec E6: the broker always denies its own API server address, read
     // from the well-known in-cluster env var -- not a setting an operator
-    // configures separately. `Catalog::needs_internal_ranges` (Range or public;
+    // configures separately. `Catalog::needs_internal_ranges` (Range, public or tcp;
     // not a hand-copied `matches!` here) determines whether a present-but-
     // unparseable value is a hard startup error -- see `resolve_api_server`
     // and `Catalog::needs_internal_ranges`'s doc for why this must be the same
