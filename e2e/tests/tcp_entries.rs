@@ -61,6 +61,7 @@ struct Probe {
 /// exits 0 rather than waiting out `--max-time`) into `curl --proxytunnel telnet://<target>`: the broker only ever sees
 /// an opaque stream, and the bytes the fixture answers with (its status line and body) prove the pipe end to end.
 fn probe_manifest(name: &str, proxy_url: &str, target: &str) -> String {
+    // YAML decodes the `\r\n` below to raw CR/LF inside the single-quoted printf argument; this is intended.
     let script = format!(
         "printf 'GET /get HTTP/1.0\\r\\nHost: fixture\\r\\nConnection: close\\r\\n\\r\\n' | curl -s -o /tmp/b -w 'CONNECT=%{{http_connect}}\\n' --max-time 20 --proxytunnel -x '{proxy_url}' 'telnet://{target}'; \
          echo EXIT=$?; echo 'BODY='; head -c 4000 /tmp/b; true"
@@ -409,10 +410,9 @@ fn a_tool_job_naming_a_tcp_entry_gets_the_hostport_var_and_reaches_the_https_fix
         &format!("CALL_TOOL:{CONTROL_TOOL}:{args}"),
         &unique("tcp-key"),
     )?;
-    ensure!(
-        first_json_object(&ctl).map(|v| v["url"].is_null()).unwrap_or(true),
-        "the control reached the fixture: {ctl}"
-    );
+    // No body check: the refused CONNECT surfaces as a tool error whose text is not JSON, so the broker's denied audit
+    // line below is the assertion. The tool result must at least not be the fixture's answer.
+    ensure!(!ctl.contains("\"headers\""), "the control reached the fixture: {ctl}");
     wait_for_a_new_matching_log_line("broker", denied_before, denied, Duration::from_secs(20))?;
 
     // The Job object (captured while it existed): all four variables in order, HOSTPORT is the broker authority, no
