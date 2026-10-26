@@ -125,6 +125,10 @@ spec:
               value: /etc/kubeclaw/keyring.json
             - name: KUBECLAW_BROKER_ANTHROPIC_BASE_URL
               value: "http://broker.kubeclaw-e2e.svc.cluster.local:8443/anthropic"
+            # docs/specs/2026-10-25-v2-https-proxy.md H12: the broker's proxy listener, injected as HTTPS_PROXY into tool Jobs
+            # that name a `public` catalog entry. The namespace segment is rewritten by the overlays like the URL above.
+            - name: KUBECLAW_BROKER_PROXY_URL
+              value: "http://broker.kubeclaw-e2e.svc.cluster.local:8443"
             - name: KUBECLAW_RESTRICTED_DNS_IP
               value: "10.96.0.53"
             # A14 (docs/specs/2026-09-30-v2-tool-attachments.md): literally

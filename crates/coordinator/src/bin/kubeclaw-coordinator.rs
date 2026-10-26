@@ -473,6 +473,11 @@ async fn run_server_inner(
     let catalog_json: serde_json::Value =
         serde_json::from_str(&catalog_raw).context("catalog file was not valid JSON")?;
     let catalog = Catalog::from_json(&catalog_json).context("validating catalog")?;
+    if config.job_runner != kubeclaw_coordinator::config::JobRunnerKind::None {
+        if let Some(w) = kubeclaw_coordinator::config::proxy_unset_warning(&catalog, &config.broker_proxy_url) {
+            tracing::warn!("{w}");
+        }
+    }
     // A service named like a static catalog id would make a manifest's `credentials: [x]` ambiguous (spec section 3), and a catalog
     // entry called `s` would be shadowed by the broker's `/s/<uuid>` route. Fail closed at startup, naming the offenders; the
     // operator renames the catalog entry or runs `kubeclaw-admin service rm`.
