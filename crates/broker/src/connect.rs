@@ -1309,6 +1309,14 @@ mod tests {
         let lines = audit_lines_with(" host=api.i1.test:443 ");
         assert_eq!(lines.len(), 1, "{lines:#?}");
         assert!(lines[0].contains("kind=public principal=anonymous entry=unknown") && lines[0].ends_with("decision=denied reason=invalid_token"));
+        // A validly signed token of another typ (identity), not a tunnel token: `verify` rejects it, so 403 + invalid_token.
+        let (state, keyring) = pstate(vec![pub_entry("i-e2", &["api.i2.test"], false, &[443], &[] as &[&str])], Arc::new(FixedResolver(vec![])));
+        let identity = keyring.mint_identity("i-p2", "chan", "conv", "aud", Duration::from_secs(60)).unwrap();
+        let req = connect_req("api.i2.test:443", &[("x-kubeclaw-token", &identity)]);
+        assert_eq!(handle(state, req).await.status(), StatusCode::FORBIDDEN);
+        let lines = audit_lines_with(" host=api.i2.test:443 ");
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert!(lines[0].contains("kind=public principal=anonymous entry=unknown") && lines[0].ends_with("decision=denied reason=invalid_token"));
     }
 
     /// Plan ruling S4: a tunnel token fails `verify` (H2) so it never opens a public CONNECT, and on a non-Tunnel
