@@ -266,7 +266,13 @@ pub fn parse_broker_proxy_url(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<O
         return Err(bad());
     }
     let (host, port) = rest.rsplit_once(':').ok_or_else(bad)?;
-    let host_ok = !host.is_empty() && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    // Every dot-separated label is non-empty, from [A-Za-z0-9-], and does not start or end with '-'.
+    let host_ok = host.split('.').all(|l| {
+        !l.is_empty()
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    });
     let port_ok = !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
     if !(host_ok && port_ok) {
         return Err(bad());
@@ -844,6 +850,9 @@ mod tests {
             "http://broker:0", "http://broker:65536", "http://broker:80a", "http://u:p@broker:8443",
             "http://broker:8443/path", "http://broker:8443?x=1", "http://broker:8443/#f", "http://:8443",
             "http://[::1]:8443", "http://bro ker:8443", "HTTP://broker:8443",
+            "http://$(X):80", "http://broker:8443\n", "http://bro\tker:8443", "http://%41:8443", "http://broker:+8443",
+            "http://broker:8443//", "http://broker.:8443", "http://.:8443", "http://..:8443", "http://a..b:8443",
+            "http://.broker:8443", "http://-a:8443", "http://a-:8443", "http://a.-b.c:8443", "http://a.b-.c:8443",
         ] {
             let err = p(bad).expect_err(bad).to_string();
             assert!(err.contains("KUBECLAW_BROKER_PROXY_URL"), "{bad}: {err}");
