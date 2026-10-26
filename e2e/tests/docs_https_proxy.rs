@@ -45,7 +45,7 @@ fn the_tool_author_guide_documents_the_proxy_env_clients_and_refusals() {
             "`502` the broker could not reach the address",
             "an in-cluster `https://` name is refused",
             "do not print the environment",
-            "`HTTPS_PROXY`, `https_proxy` and `KUBECLAW_PROXY_TOKEN` are reserved",
+            "`HTTPS_PROXY`, `https_proxy`, `KUBECLAW_PROXY_TOKEN` and `KUBECLAW_PROXY_HOSTPORT` are reserved",
         ],
     );
 }

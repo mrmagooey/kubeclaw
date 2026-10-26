@@ -44,7 +44,7 @@ Non-goals (other cycles or out of scope):
 | H4 | **Entry selection (C1).** Candidates are the catalog's `Public` entries, in catalog order, whose id is in the token's `creds` and whose `hosts`/`any_public` and `ports` admit `host:port`. For each candidate in order, resolve and filter with THAT entry's `allow_private_cidrs`; the first candidate with a surviving address is used and is the audited entry. If no candidate admits host:port, or every candidate's filter leaves no address, the CONNECT is refused. (So an `any_public` entry without an allow list cannot shadow a narrower entry that opens a private /32.) The lookup runs once; each candidate filters the same answer set. |
 | H5 | **Tunnel first.** If the authority matches a `Tunnel` entry, the existing Tunnel code path runs, byte for byte, including its 404/401/403 answers. The public path is reached only when no Tunnel entry matches. |
 | H6 | **407 challenge (C3).** On the public path (no Tunnel match) a request with no credential gets `407 Proxy Authentication Required` with `Proxy-Authenticate: Basic realm="kubeclaw"`. This is a deliberate change from today's 404 for credential-less CONNECTs to non-Tunnel authorities; it is the standard proxy challenge and the same for every authority, so it reveals no catalog content. A Tunnel-matching authority without a token keeps its 401 (pinned by test). |
-| H7 | **Host and port rules.** The CONNECT authority must have an explicit port (`normalize_authority`, unchanged). The host is lowercased with one trailing dot stripped, must be a DNS name (`dynamic::validate_host`), never an IP literal, and is matched with the public globs (`ServicePolicy::admits_host`-equivalent used by path mode, no second definition); the port must be in the entry's `ports`. |
+| H7 | **Host and port rules.** The CONNECT authority must have an explicit port (`normalize_authority`, unchanged). The host is lowercased with one trailing dot stripped, must be a DNS name (`dynamic::validate_host`), never an IP literal for a public entry; a literal is admitted only by a tcp entry's `cidrs` (docs/specs/2026-10-26-v2-tcp-entries.md T3, T14), and is matched with the public globs (`ServicePolicy::admits_host`-equivalent used by path mode, no second definition); the port must be in the entry's `ports`. |
 | H8 | **SSRF.** Resolve with the broker's connect `Resolver`, filter with `dynamic::filter_dynamic_addrs(addrs, internal_ranges, api_server, entry.allow_private_cidrs)` (E6 list, `KUBECLAW_INTERNAL_RANGES`, API server, private/shared space minus the entry's own allow list; every IPv6 answer discarded), dial the first surviving address, pinned, with no second lookup. |
 | H9 | **Concurrency (C4).** A separate `TunnelConcurrency` instance on `AppState` (`public_connect_concurrency`) keyed by `<entry-id>\n<sub>`, cap `MAX_PUBLIC_CONNECTS_PER_PRINCIPAL = 32` (a named constant, not configurable). Permits are RAII (the existing `TunnelPermit` drop decrements); a key whose count reaches 0 is removed so the map cannot grow without bound. `sub` is the token's principal, so concurrent Jobs of one principal share the cap (documented). Exhausted: 503. |
 | H10 | **Lifetime.** Reuse `copy_with_idle_timeout` and `tunnel_idle_timeout` (300 s true idle). An open tunnel survives its token's later expiry, as Tunnel does (T8). Connect timeout 10 s. |
@@ -100,7 +100,7 @@ The e2e overlay's catalog keeps `public-probe` / `public-open`.
 | Tunnel-matching authority, any outcome | unchanged | unchanged Tunnel lines |
 | no credential | 407 + `Proxy-Authenticate: Basic realm="kubeclaw"` | denied, anonymous, unknown |
 | invalid / expired / wrong-typ token (incl. a tunnel token) | 403 | denied, anonymous, unknown |
-| IP literal or invalid DNS name | 403 | denied, sub |
+| invalid DNS name; an IP literal when no tcp entry in creds admits it (T14: `not_admitted`, `kind=tcp`) | 403 | denied, sub |
 | no public entry in creds admits host:port | 403 | denied, sub |
 | DNS failure | 403 | denied, reason dns_failed |
 | every candidate's filter empty | 403 | denied, reason denied / not_ipv4 |
@@ -130,7 +130,7 @@ is issued by a throwaway CA for `*.pub.test`-style names, DNS faked with `HostMa
 non-loopback address, which an entry opens as a /32 when it is private/shared space), the real `broker_service` dispatch.
 Cases: CONNECT with Basic
 -> 200 and a TLS round trip; with `x-kubeclaw-token`; 407 without credential (and the header); 403 for host outside `hosts`,
-a token not naming the entry, a tunnel token, an IP literal; Tunnel entries unchanged (401 without token); the H4 fallback;
+a token not naming the entry, a tunnel token, an IP literal (admitted only by a tcp entry, T14); Tunnel entries unchanged (401 without token); the H4 fallback;
 per-principal cap 503; audit open/close lines. A real client: `reqwest` with `Proxy::https("http://k:<token>@<broker>")` and
 the upstream's CA proves standard Basic preemption works end to end.
 **E2E (`e2e/tests/https_proxy.rs`):** (1) a stock `curlimages/curl` probe Job (raw manifest, as `public_egress.rs`) mounting the

@@ -117,7 +117,7 @@ fn install_documents_the_public_entry_the_networkpolicy_and_the_warning() {
             r#""any_public": true"#,
             "`ports` defaults to `[443]`",
             "A `public` entry requires `KUBECLAW_INTERNAL_RANGES`",
-            "catalog contains a Range or public entry but KUBECLAW_INTERNAL_RANGES is unset or empty",
+            "catalog contains a Range, public or tcp entry but KUBECLAW_INTERNAL_RANGES is unset or empty",
             "`allow_private_cidrs` (default none) opens a sub-block of private or shared space for THIS entry only",
             "the entry does not inherit the dynamic boundary policy's `allow_private_cidrs`",
             "plus the extra roots in `KUBECLAW_DYNAMIC_CA_BUNDLE`",
