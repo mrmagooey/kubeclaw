@@ -350,6 +350,8 @@ pub struct AdminState {
     pub conversation_busy_wait: Duration,
     /// The operator ceiling `put_tool_route` warns against (`KUBECLAW_BACKGROUND_JOB_MAX_SECONDS`).
     pub background_max_seconds: u64,
+    /// The operator ceiling `put_tool_route` warns `scratch_mib` against (`KUBECLAW_TOOL_SCRATCH_MAX_MIB`).
+    pub tool_scratch_max_mib: u32,
     /// The coordinator's own namespace (`KUBECLAW_NAMESPACE`): a `workload.namespace` equal to it is refused at put
     /// (G6a SD4; the `coordinator`, `broker` and `restricted-dns` ServiceAccounts live there).
     pub kubeclaw_namespace: String,
@@ -398,6 +400,7 @@ impl AdminState {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             conversation_busy_wait: crate::channel::delete::DEFAULT_BUSY_WAIT,
             background_max_seconds: crate::config::BackgroundConfig::default().max_deadline_seconds,
+            tool_scratch_max_mib: crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
             kubeclaw_namespace: DEFAULT_KUBECLAW_NAMESPACE.to_string(),
             health: crate::capability::health::CapabilityHealth::disabled(),
             secret_writer: Arc::new(crate::secrets::writer::UnconfiguredSecretWriter),
@@ -446,6 +449,12 @@ impl AdminState {
     /// The operator ceiling `put_tool_route` warns against (`KUBECLAW_BACKGROUND_JOB_MAX_SECONDS`).
     pub fn with_background_max_seconds(mut self, seconds: u64) -> Self {
         self.background_max_seconds = seconds;
+        self
+    }
+
+    /// The operator ceiling `put_tool_route` warns `scratch_mib` against (`KUBECLAW_TOOL_SCRATCH_MAX_MIB`).
+    pub fn with_tool_scratch_max_mib(mut self, mib: u32) -> Self {
+        self.tool_scratch_max_mib = mib;
         self
     }
 

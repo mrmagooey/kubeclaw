@@ -15,8 +15,10 @@ use super::{
 use anyhow::Context;
 use async_trait::async_trait;
 use k8s_openapi::api::batch::v1::Job as K8sJob;
-use k8s_openapi::api::core::v1::{Pod, Secret};
-use kube::api::{Api, AttachParams, DeleteParams, LogParams, Patch, PatchParams, PostParams};
+use k8s_openapi::api::core::v1::{Event, Pod, Secret};
+use kube::api::{
+    Api, AttachParams, DeleteParams, ListParams, LogParams, Patch, PatchParams, PostParams,
+};
 use kube::core::params::PropagationPolicy;
 use kubeclaw_broker::{Catalog, CredentialId, KeyRing};
 use kubeclaw_proto::GATEWAY_CATALOG_ID;
@@ -34,6 +36,22 @@ use tokio::time::{sleep, timeout};
 /// than relying on either alone.
 pub(crate) const TIMEOUT_SLACK: Duration = Duration::from_secs(15);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Env names the scratch volume owns; a catalog entry with either name is dropped from the Job's env.
+const SCRATCH_ENVS: [&str; 2] = ["HOME", "TMPDIR"];
+
+/// The size of a tool Job's `/tmp` when the manifest does not ask (docs/specs/2026-10-25-v2-tool-scratch.md S3).
+pub(crate) const DEFAULT_SCRATCH_MIB: u32 = 256;
+
+/// S5: `min(scratch_mib.unwrap_or(256), ceiling)`. A ceiling below 256 clamps the default too. Zero and negative cannot be
+/// stored (the column CHECK); they read as "absent" rather than producing a `0Mi` limit.
+pub(crate) fn effective_scratch_mib(requested: Option<i32>, ceiling: u32) -> u32 {
+    let want = requested
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or(DEFAULT_SCRATCH_MIB);
+    want.min(ceiling)
+}
 
 /// The log read cap (spec §11): 8 MiB deliberately stays under kubelet's default `containerLogMaxSize` (10 Mi).
 pub(crate) const BACKGROUND_LOG_LIMIT_BYTES: usize = 8 * 1024 * 1024;
@@ -104,6 +122,119 @@ fn terminated_exit(pod: &k8s_openapi::api::core::v1::Pod) -> Option<(i32, Option
         .and_then(|cs| cs.state.as_ref())
         .and_then(|s| s.terminated.as_ref())
         .map(|t| (t.exit_code, t.reason.clone()))
+}
+
+/// `Some(kubelet message)` when the kubelet evicted the pod (docs/specs/2026-10-25-v2-tool-scratch.md 4.5): `status.phase`
+/// is `Failed` and `status.reason` is `Evicted`. An overrun `emptyDir` `sizeLimit` is reported this way, NOT as an ENOSPC
+/// write error, and the evicted container may still show a clean exit (a tool that traps SIGTERM exits 0), so the exit code
+/// and stdout can never be trusted once this is `Some`.
+pub(crate) fn pod_evicted(pod: &Pod) -> Option<String> {
+    let s = pod.status.as_ref()?;
+    (s.phase.as_deref() == Some("Failed") && s.reason.as_deref() == Some("Evicted"))
+        .then(|| s.message.clone().unwrap_or_default())
+}
+
+/// `Some(kubelet message)` when `events` holds a kubelet `Evicted` Event for the pod named `pod_name`. A tool that traps
+/// SIGTERM and exits 0 leaves an evicted pod `Succeeded` with no reason (verified on v1.35), so this Event is the only
+/// reliable record of the eviction.
+pub(crate) fn eviction_event_message(events: &[Event], pod_name: &str) -> Option<String> {
+    events
+        .iter()
+        .find(|e| {
+            e.reason.as_deref() == Some("Evicted")
+                && e.involved_object.kind.as_deref() == Some("Pod")
+                && e.involved_object.name.as_deref() == Some(pod_name)
+        })
+        .map(|e| e.message.as_deref().unwrap_or_default().trim_end().to_string())
+}
+
+/// An `Exited` pod that the kubelet's Event says was evicted is an eviction (keeps the observed exit code).
+fn with_eviction_event(exit: PodExit, event: Option<String>) -> PodExit {
+    match (exit, event) {
+        (PodExit::Exited { exit_code, .. }, Some(message)) => PodExit::Evicted { exit_code, message },
+        (exit, _) => exit,
+    }
+}
+
+/// A `Finished` observation whose pod the kubelet's Event says was evicted is a lost pod.
+fn finished_but_evicted(obs: BgObservation, event: Option<&str>) -> BgObservation {
+    match (obs, event) {
+        (BgObservation::Finished { .. }, Some(_)) => BgObservation::PodLost,
+        (obs, _) => obs,
+    }
+}
+
+/// How long the foreground wait keeps re-reading a pod whose container has terminated but whose phase is not final yet:
+/// the kubelet can write the container's terminated state before the pod's `Evicted` reason.
+const EVICTION_SETTLE: Duration = Duration::from_secs(3);
+/// The exit code reported for an eviction that left no terminated container state (SIGKILL).
+const EVICTED_DEFAULT_EXIT: i32 = 137;
+
+#[derive(Debug, PartialEq)]
+enum PodExit {
+    Exited {
+        exit_code: i32,
+        reason: Option<String>,
+    },
+    Evicted {
+        exit_code: i32,
+        message: String,
+    },
+}
+
+fn pod_phase_is_final(pod: &Pod) -> bool {
+    matches!(
+        pod.status.as_ref().and_then(|s| s.phase.as_deref()),
+        Some("Succeeded") | Some("Failed")
+    )
+}
+
+/// Polls `get` until the tool container has terminated or the pod was evicted. On every read `pod_evicted` is checked BEFORE
+/// `terminated_exit`. When the container has terminated but the phase is not yet `Succeeded`/`Failed`, the pod is re-read
+/// every `interval` for up to `settle`, looking for a late `Evicted`; a pod still not final after that is a normal exit.
+async fn wait_for_pod_exit<F, Fut>(
+    mut get: F,
+    interval: Duration,
+    settle: Duration,
+) -> anyhow::Result<PodExit>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Pod, kube::Error>>,
+{
+    loop {
+        let pod = get().await?;
+        if let Some(message) = pod_evicted(&pod) {
+            let exit_code = terminated_exit(&pod).map_or(EVICTED_DEFAULT_EXIT, |(c, _)| c);
+            return Ok(PodExit::Evicted { exit_code, message });
+        }
+        if let Some((exit_code, reason)) = terminated_exit(&pod) {
+            let deadline = std::time::Instant::now() + settle;
+            let mut last = pod;
+            while !pod_phase_is_final(&last) && std::time::Instant::now() < deadline {
+                sleep(interval).await;
+                last = get().await?;
+                if let Some(message) = pod_evicted(&last) {
+                    return Ok(PodExit::Evicted { exit_code, message });
+                }
+            }
+            return Ok(PodExit::Exited { exit_code, reason });
+        }
+        sleep(interval).await;
+    }
+}
+
+/// A `PodExit` as the `JobResult` the turn loop sees: an eviction is ALWAYS an error (whatever the exit code and stdout), with
+/// the kubelet's message and the stderr tail; an ordinary exit is `interpret_completion` unchanged.
+fn interpret_pod_exit(exit: PodExit, output: &str) -> JobResult {
+    match exit {
+        PodExit::Exited { exit_code, reason } => {
+            interpret_completion(exit_code, reason.as_deref(), output, output)
+        }
+        PodExit::Evicted { exit_code, message } => JobResult::Error {
+            exit_code,
+            stderr_tail: format!("killed: evicted ({message})\n{}", tail(output, 50)),
+        },
+    }
 }
 
 /// Looks up `name` in `status.initContainerStatuses` -- the init
@@ -442,14 +573,15 @@ fn job_name(tool_name: &str, turn_id: &str, job_id: &str) -> String {
 /// function reading like the manifest YAML an operator would otherwise
 /// write by hand, which is exactly what this function exists to make sure
 /// no one has to.
-// ponytail: 10 positional args (namespace, job_id, tool, inv, token secret,
-// base_url_envs, dns_ip, init image, attachment bytes, delegation flag) is the
-// honest shape of "every distinct per-call input this JSON needs" -- a params
-// struct would just move the same 10 fields one level out with no behavior
-// change, and the single production caller is `attempt`; revisit if an
-// eleventh shows up. (The twelfth, `bg`, is `build_job_spec_with`'s: the
-// foreground `build_job_spec` below stays an 11-argument wrapper so its many
-// test call sites are untouched.)
+// ponytail: 13 positional args (namespace, job_id, tool, inv, token secret,
+// base_url_envs, dns_ip, init image, attachment bytes, delegation flag,
+// identity flag, `bg`, then the final `scratch_max_mib`) is the honest shape of
+// "every distinct per-call input this JSON needs" -- a params struct would just
+// move the same fields one level out with no behavior change. The production
+// callers are `attempt_with` (foreground) and `start_bg` (background); the
+// 11-argument `build_job_spec` wrapper (tests; passes
+// `DEFAULT_TOOL_SCRATCH_MAX_MIB`) is unchanged. Revisit if a params struct
+// becomes worth it.
 #[allow(clippy::too_many_arguments)]
 pub fn build_job_spec_with(
     namespace: &str,
@@ -482,8 +614,9 @@ pub fn build_job_spec_with(
     // attachments this call never references it.
     workspace_init_image: &str,
     // A7: None when this call has nothing to deliver (no attachments,
-    // or needs_workspace: false) -- the Job spec is then
-    // byte-identical to today, no initContainers key, no sizeLimit.
+    // or needs_workspace: false) -- the Job spec then has no initContainers
+    // key and no workspace sizeLimit (every spec now also carries the scratch
+    // volume, spec 4.4; this supersedes the old byte-identical-to-today claim).
     // Some(total) is the SUMMED DECODED byte size of every attachment
     // this call will feed (already capped by
     // turn::workspace::build_workspace_attachments before this is
@@ -495,6 +628,8 @@ pub fn build_job_spec_with(
     identity_mounted: bool,
     // G5c: `Some` makes this a background Job (deterministic name, labels, TTL, the effective deadline).
     bg: Option<&BackgroundSpec>,
+    // Spec S4/S5: the operator ceiling on this Job's `/tmp` scratch; the manifest's `scratch_mib` (default 256) is clamped to it.
+    scratch_max_mib: u32,
 ) -> anyhow::Result<k8s_openapi::api::batch::v1::Job> {
     let name = match bg {
         Some(b) => format!("kubeclaw-bg-{}", b.task_id),
@@ -608,6 +743,20 @@ pub fn build_job_spec_with(
         }));
     }
 
+    // Spec 4.4 (S1, S2, S7, S8): a private disk-backed emptyDir at /tmp for EVERY tool Job. Appended last so volumes[0] is still
+    // the token and the workspace volume keeps its place; HOME/TMPDIR are the LAST env entries so they win over a same-named
+    // catalog env (Kubernetes uses the last duplicate). No `medium`: tmpfs would count against the memory limit.
+    volumes.push(serde_json::json!({
+        "name": "scratch",
+        "emptyDir": { "sizeLimit": format!("{}Mi", effective_scratch_mib(tool.scratch_mib, scratch_max_mib)) }
+    }));
+    volume_mounts.push(serde_json::json!({ "name": "scratch", "mountPath": "/tmp" }));
+    // Drop a same-named catalog entry rather than emit a duplicate name (admission policies may reject duplicates).
+    env.retain(|e| !SCRATCH_ENVS.iter().any(|n| e["name"] == *n));
+    for n in SCRATCH_ENVS {
+        env.push(serde_json::json!({ "name": n, "value": "/tmp" }));
+    }
+
     let mut pod_spec = serde_json::json!({
         "automountServiceAccountToken": false,
         "restartPolicy": "Never",
@@ -717,6 +866,7 @@ pub fn build_job_spec(
         delegation_mounted,
         identity_mounted,
         None,
+        crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
     )
 }
 
@@ -829,6 +979,11 @@ pub(crate) fn classify_background(job: Option<&K8sJob>, pods: &[Pod]) -> BgObser
         .as_ref()
         .and_then(|s| s.phase.as_deref())
         .unwrap_or("");
+    // An evicted pod is lost whatever its containers say (a scratch overrun can leave a clean exit 0). DeadlineExceeded and
+    // Terminating were decided above and keep precedence.
+    if pod_evicted(pod).is_some() {
+        return BgObservation::PodLost;
+    }
     match main_state(pod) {
         MainState::Terminated { exit_code, reason } => BgObservation::Finished {
             exit_code,
@@ -1054,6 +1209,8 @@ pub struct K8sJobRunner {
     /// container `build_job_spec` adds (A5) -- see
     /// `CoordinatorConfig::workspace_init_image`'s doc comment.
     workspace_init_image: String,
+    /// The operator ceiling on a tool Job's `/tmp`; see `with_scratch_max_mib`.
+    scratch_max_mib: u32,
 }
 
 impl K8sJobRunner {
@@ -1072,7 +1229,14 @@ impl K8sJobRunner {
             catalog,
             dns_ip,
             workspace_init_image,
+            scratch_max_mib: crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
         }
+    }
+
+    /// The operator ceiling `KUBECLAW_TOOL_SCRATCH_MAX_MIB` (spec S4); `main` passes `config.background.scratch_max_mib`.
+    pub fn with_scratch_max_mib(mut self, mib: u32) -> Self {
+        self.scratch_max_mib = mib;
+        self
     }
 
     /// The config-only half of starting a tool Job (catalog envs, gateway fold, reserved-env refusal, embeddings/chat
@@ -1253,7 +1417,7 @@ impl K8sJobRunner {
         }
 
         let total_bytes: u64 = attachments.iter().map(|a| a.bytes.len() as u64).sum();
-        let job_spec = build_job_spec(
+        let job_spec = build_job_spec_with(
             &self.namespace,
             &job_id,
             tool,
@@ -1269,6 +1433,8 @@ impl K8sJobRunner {
             },
             delegation.is_some(),
             identity.is_some(),
+            None,
+            self.scratch_max_mib,
         )?;
         let job_name = job_spec
             .metadata
@@ -1378,20 +1544,29 @@ impl K8sJobRunner {
         // Task 1: polling for the main container's exit code is an
         // apiserver `get` call like any other here -- an error fails
         // only this tool call too.
-        let (exit_code, reason) = match self.wait_for_exit_code(&pods, &pod_name).await {
+        let mut exit = match self.wait_for_exit_code(&pods, &pod_name).await {
             Ok(v) => v,
             Err(e) => return Ok(tool_job_failed(job_name, tool, inv, e)),
         };
+        // An exit-0 evicted pod is `Succeeded` with no reason: only the kubelet's Event records the eviction.
+        if matches!(exit, PodExit::Exited { .. }) {
+            let event = self.eviction_event(&pod_name).await;
+            exit = with_eviction_event(exit, event);
+        }
+        if let PodExit::Evicted { message, .. } = &exit {
+            tracing::warn!(
+                job = %job_name,
+                tool = %tool.name,
+                turn_id = %inv.turn_id,
+                message = %message,
+                "the tool's pod was evicted by the kubelet (scratch overrun or node pressure)"
+            );
+        }
         // `fetch_output` already swallows its own log-fetch failure into
         // an empty string (never a bare `?`) -- no change needed here;
         // see the report's per-site list for why that's already correct.
         let output = self.fetch_output(&pods, &pod_name).await;
-        Ok(interpret_completion(
-            exit_code,
-            reason.as_deref(),
-            &output,
-            &output,
-        ))
+        Ok(interpret_pod_exit(exit, &output))
     }
 
     /// R-TA4 (fix round 1): pushes this call's attachments into the
@@ -1644,20 +1819,27 @@ impl K8sJobRunner {
             .unwrap_or_default()
     }
 
-    /// Returns the terminated container's exit code and Kubernetes' own
-    /// termination `reason` once it has one -- see `terminated_exit`, which
-    /// this polls against the live pod.
-    async fn wait_for_exit_code(
-        &self,
-        pods: &Api<Pod>,
-        pod_name: &str,
-    ) -> anyhow::Result<(i32, Option<String>)> {
-        loop {
-            let pod = pods.get(pod_name).await?;
-            if let Some(exit) = terminated_exit(&pod) {
-                return Ok(exit);
+    /// Returns how the tool container's pod ended (`wait_for_pod_exit`): a terminated container with Kubernetes' own
+    /// termination `reason`, or a kubelet eviction.
+    async fn wait_for_exit_code(&self, pods: &Api<Pod>, pod_name: &str) -> anyhow::Result<PodExit> {
+        wait_for_pod_exit(|| pods.get(pod_name), POLL_INTERVAL, EVICTION_SETTLE).await
+    }
+
+    /// The kubelet's `Evicted` Event message for the pod, if any. A list error is logged and reads as "no event": the
+    /// eviction detection then falls back to the pod status (a coordinator upgraded before its RBAC must not fail tool calls).
+    async fn eviction_event(&self, pod_name: &str) -> Option<String> {
+        let events: Api<Event> = Api::namespaced(self.client.clone(), &self.namespace);
+        let lp = ListParams::default().fields(&format!("involvedObject.name={pod_name},reason=Evicted"));
+        match events.list(&lp).await {
+            Ok(list) => eviction_event_message(&list.items, pod_name),
+            Err(e) => {
+                tracing::warn!(
+                    pod = %pod_name,
+                    error = %e,
+                    "could not read the pod's events; eviction detection falls back to the pod status"
+                );
+                None
             }
-            sleep(POLL_INTERVAL).await;
         }
     }
 }
@@ -1744,6 +1926,7 @@ impl K8sJobRunner {
             req.delegation.is_some(),
             req.identity.is_some(),
             Some(&bg),
+            self.scratch_max_mib,
         ) {
             Ok(j) => j,
             Err(e) => return fail(e),
@@ -1909,7 +2092,26 @@ impl JobRunner for K8sJobRunner {
         } else {
             Vec::new()
         };
-        Ok(classify_background(job.as_ref(), &pods))
+        let mut obs = classify_background(job.as_ref(), &pods);
+        let mut evicted = (obs == BgObservation::PodLost)
+            .then(|| pods.first().and_then(pod_evicted))
+            .flatten();
+        // An exit-0 evicted pod is `Succeeded` with no reason: only the kubelet's Event records the eviction.
+        if matches!(obs, BgObservation::Finished { .. }) {
+            if let Some(pod_name) = pods.first().and_then(|p| p.metadata.name.as_deref()) {
+                let event = self.eviction_event(pod_name).await;
+                obs = finished_but_evicted(obs, event.as_deref());
+                evicted = event;
+            }
+        }
+        if let Some(message) = evicted {
+            tracing::warn!(
+                job = %name,
+                message = %message,
+                "the background tool's pod was evicted by the kubelet (scratch overrun or node pressure)"
+            );
+        }
+        Ok(obs)
     }
 
     async fn collect_background(&self, task: TaskId) -> anyhow::Result<JobResult> {
@@ -1975,6 +2177,7 @@ mod spec_tests {
             needs_workspace: false,
             identity_claims: None,
             background_deadline_seconds: None,
+            scratch_mib: None,
         }
     }
 
@@ -2503,11 +2706,164 @@ mod spec_tests {
         let env = container["env"].as_array().cloned().unwrap_or_default();
         assert_eq!(
             env.len(),
-            1,
-            "only the catalog-declared base-URL env var should be set"
+            3,
+            "the catalog-declared base-URL env var, then HOME and TMPDIR (and nothing else)"
         );
         assert_eq!(env[0]["name"], serde_json::json!("HTTP_GET_BASE_URL"));
         assert_eq!(env[0]["value"], serde_json::json!("http://broker/web"));
+        assert_eq!(env[1], serde_json::json!({"name": "HOME", "value": "/tmp"}));
+        assert_eq!(env[2], serde_json::json!({"name": "TMPDIR", "value": "/tmp"}));
+    }
+
+    /// `build_job_spec_with` for a foreground Job with an explicit ceiling.
+    fn spec_with_ceiling(t: &ToolManifestRow, envs: &BTreeMap<String, String>, ceiling: u32) -> serde_json::Value {
+        let inv = ToolInvocation {
+            tool: t.name.clone(),
+            arguments: serde_json::json!({}),
+            turn_id: "turn-1".into(),
+            workspace: "/workspace/turn-1".into(),
+        };
+        let job = build_job_spec_with(
+            "ns",
+            "job-1",
+            t,
+            &inv,
+            "kubeclaw-tool-token-job-1",
+            envs,
+            "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
+            false,
+            false,
+            None,
+            ceiling,
+        )
+        .unwrap();
+        serde_json::to_value(job).unwrap()
+    }
+
+    fn scratch_size(spec: &serde_json::Value) -> String {
+        spec["spec"]["template"]["spec"]["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == "scratch")
+            .expect("a scratch volume")["emptyDir"]["sizeLimit"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn effective_scratch_mib_table() {
+        // (requested, ceiling, effective): the default is 256; the explicit value wins below the ceiling; the ceiling wins above.
+        for (req, ceiling, want) in [
+            (None, 2048, 256),
+            (Some(512), 2048, 512),
+            (Some(2048), 2048, 2048),
+            (Some(4096), 2048, 2048),
+            (Some(65536), 2048, 2048),
+            (None, 128, 128),     // a ceiling below 256 clamps the default too (S5)
+            (Some(64), 128, 64),
+            (Some(1), 1, 1),
+            (None, 1, 1),
+            (Some(0), 2048, 256), // cannot exist (CHECK); treated as the default, never 0Mi
+            (Some(-5), 2048, 256),
+        ] {
+            assert_eq!(effective_scratch_mib(req, ceiling), want, "{req:?} under {ceiling}");
+        }
+    }
+
+    #[test]
+    fn every_tool_job_gets_a_scratch_volume_a_tmp_mount_and_home_and_tmpdir_last() {
+        // Positive control with every optional part present, so "last" is not an accident of an empty env.
+        let mut t = tool();
+        t.uses = kubeclaw_store::registry::Uses { llm: true, ..Default::default() };
+        let mut envs = BTreeMap::new();
+        envs.insert("ANTHROPIC_BASE_URL".to_string(), "http://broker/kubeclaw-gateway".to_string());
+        let spec = spec_json(&t, &envs, true, true);
+        let pod = &spec["spec"]["template"]["spec"];
+        let volumes = pod["volumes"].as_array().unwrap();
+        assert_eq!(volumes[0]["name"], "token", "volumes[0] stays the token");
+        assert_eq!(volumes[0]["secret"]["secretName"], "kubeclaw-tool-token-job-1");
+        assert_eq!(
+            volumes.last().unwrap(),
+            &serde_json::json!({"name": "scratch", "emptyDir": {"sizeLimit": "256Mi"}}),
+            "disk-backed (no `medium`), sized to the default"
+        );
+        let c = &pod["containers"][0];
+        let mounts = c["volumeMounts"].as_array().unwrap();
+        assert_eq!(
+            mounts.iter().filter(|m| m["name"] == "scratch").collect::<Vec<_>>(),
+            vec![&serde_json::json!({"name": "scratch", "mountPath": "/tmp"})]
+        );
+        let env = c["env"].as_array().unwrap();
+        let n = env.len();
+        assert_eq!(env[n - 2], serde_json::json!({"name": "HOME", "value": "/tmp"}));
+        assert_eq!(env[n - 1], serde_json::json!({"name": "TMPDIR", "value": "/tmp"}));
+        assert!(env.len() > 2, "the earlier entries (base-url, delegation) are still there");
+    }
+
+    #[test]
+    fn the_scratch_env_wins_over_a_same_named_catalog_env() {
+        let mut envs = BTreeMap::new();
+        envs.insert("HOME".to_string(), "/root".to_string());
+        envs.insert("TMPDIR".to_string(), "/var/tmp".to_string());
+        envs.insert("ANTHROPIC_BASE_URL".to_string(), "http://broker/kubeclaw-gateway".to_string());
+        let env = spec_json(&tool(), &envs, false, false)["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array()
+            .unwrap()
+            .clone();
+        for name in ["HOME", "TMPDIR"] {
+            let all: Vec<_> = env.iter().filter(|e| e["name"] == name).collect();
+            assert_eq!(all.len(), 1, "{name} appears exactly once (no duplicate for admission policies)");
+            assert_eq!(all[0]["value"], "/tmp");
+        }
+        assert!(env.iter().any(|e| e["name"] == "ANTHROPIC_BASE_URL"), "other catalog envs are kept");
+        assert_eq!(env.last().unwrap()["name"], "TMPDIR");
+    }
+
+    #[test]
+    fn the_scratch_size_is_the_default_the_explicit_value_or_the_ceiling() {
+        let mut t = tool();
+        assert_eq!(scratch_size(&spec_with_ceiling(&t, &BTreeMap::new(), 2048)), "256Mi");
+        t.scratch_mib = Some(512);
+        assert_eq!(scratch_size(&spec_with_ceiling(&t, &BTreeMap::new(), 2048)), "512Mi");
+        t.scratch_mib = Some(4096);
+        assert_eq!(scratch_size(&spec_with_ceiling(&t, &BTreeMap::new(), 2048)), "2048Mi", "clamped to the ceiling");
+        assert_eq!(scratch_size(&spec_with_ceiling(&t, &BTreeMap::new(), 65536)), "4096Mi", "a raised ceiling takes effect");
+    }
+
+    #[test]
+    fn a_ceiling_below_the_default_clamps_the_default_too() {
+        assert_eq!(scratch_size(&spec_with_ceiling(&tool(), &BTreeMap::new(), 100)), "100Mi");
+    }
+
+    #[test]
+    fn the_workspace_init_container_gets_no_scratch_mount_and_the_workspace_volume_is_unchanged() {
+        let mut t = tool();
+        t.needs_workspace = true;
+        let mut inv = invocation();
+        inv.workspace = format!("/workspace/{}", inv.turn_id);
+        let job = build_job_spec(
+            "kubeclaw", "job-1", &t, &inv, "job-1-token", &BTreeMap::new(), "10.96.0.53",
+            "kubeclaw-coordinator:e2e", Some(1024), false, false,
+        )
+        .unwrap();
+        let v = as_json(&job);
+        let pod = &v["spec"]["template"]["spec"];
+        let init_mounts = pod["initContainers"][0]["volumeMounts"].as_array().unwrap();
+        assert_eq!(init_mounts.len(), 1, "only the workspace mount");
+        assert!(init_mounts.iter().all(|m| m["name"] != "scratch"));
+        assert!(pod["initContainers"][0]["env"].is_null(), "no HOME/TMPDIR on the init container");
+        let volumes = pod["volumes"].as_array().unwrap();
+        let names: Vec<&str> = volumes.iter().map(|v| v["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["token", "workspace", "scratch"], "scratch is appended last");
+        assert_eq!(
+            volumes[1]["emptyDir"]["sizeLimit"],
+            serde_json::json!((1024 + 1024 * 1024).to_string()),
+            "the workspace sizing contract is untouched"
+        );
     }
 
     #[test]
@@ -2657,8 +3013,8 @@ mod spec_tests {
     /// `needs_workspace_false_mounts_no_workspace_volume`) never
     /// exercised "needs_workspace: true AND no attachments this call"
     /// at all. This is the common case for any workspace tool called
-    /// on a turn with no attachments, and it must be byte-identical to
-    /// today: no initContainers key, no sizeLimit.
+    /// on a turn with no attachments, and it must add no initContainers
+    /// key and no workspace sizeLimit (the scratch volume is the only addition).
     #[test]
     fn needs_workspace_true_with_no_attachments_adds_no_init_container_and_no_size_limit() {
         let mut t = tool();
@@ -3499,7 +3855,7 @@ mod spec_tests {
 #[cfg(test)]
 mod completion_tests {
     use super::*;
-    use crate::jobs::JobResult;
+    use crate::jobs::{BgObservation, JobResult};
 
     #[test]
     fn a_zero_exit_with_valid_json_stdout_is_ok() {
@@ -3597,6 +3953,259 @@ mod completion_tests {
             }
         );
     }
+
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    const EVICTION_MESSAGE: &str = "Pod ephemeral local storage usage exceeds the total limit of containers 8Mi.";
+
+    /// A pod shaped like the live ones: optional pod-level `reason`/`message`, optional REAL terminated container state.
+    fn pod_with(phase: &str, reason: Option<&str>, message: Option<&str>, terminated: Option<(i32, &str)>) -> Pod {
+        let mut v = serde_json::json!({"metadata": {"name": "p1"}, "status": {"phase": phase}});
+        if let Some(r) = reason {
+            v["status"]["reason"] = serde_json::json!(r);
+        }
+        if let Some(m) = message {
+            v["status"]["message"] = serde_json::json!(m);
+        }
+        if let Some((code, why)) = terminated {
+            v["status"]["containerStatuses"] = serde_json::json!([{
+                "name": "tool", "ready": false, "restartCount": 0, "image": "i", "imageID": "",
+                "state": {"terminated": {"exitCode": code, "reason": why,
+                                          "startedAt": "2026-10-25T00:00:00Z", "finishedAt": "2026-10-25T00:00:01Z"}}
+            }]);
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// Failed+Evicted whose only container state is the SYNTHETIC one (no `startedAt`): the kubelet never ran the container
+    /// to a recorded end.
+    fn evicted_synthetic() -> Pod {
+        let mut v = serde_json::to_value(pod_with("Failed", Some("Evicted"), Some(EVICTION_MESSAGE), None)).unwrap();
+        v["status"]["containerStatuses"] = serde_json::json!([{
+            "name": "tool", "ready": false, "restartCount": 0, "image": "i", "imageID": "",
+            "state": {"terminated": {"exitCode": 137, "reason": "ContainerStatusUnknown"}}
+        }]);
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// A getter that replays `pods` in order and then repeats the last one; counts its calls.
+    fn scripted(pods: Vec<Pod>) -> (impl FnMut() -> std::future::Ready<Result<Pod, kube::Error>>, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let q = Mutex::new(VecDeque::from(pods));
+        let c = calls.clone();
+        (
+            move || {
+                c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut q = q.lock().unwrap();
+                let p = if q.len() > 1 { q.pop_front().unwrap() } else { q.front().unwrap().clone() };
+                std::future::ready(Ok(p))
+            },
+            calls,
+        )
+    }
+
+    const FAST: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn pod_evicted_reads_phase_failed_and_reason_evicted_and_nothing_else() {
+        // Failed + Evicted with a real terminated state.
+        assert_eq!(
+            pod_evicted(&pod_with("Failed", Some("Evicted"), Some(EVICTION_MESSAGE), Some((137, "Error")))),
+            Some(EVICTION_MESSAGE.to_string())
+        );
+        // Failed + Evicted, synthetic container state only.
+        assert_eq!(pod_evicted(&evicted_synthetic()), Some(EVICTION_MESSAGE.to_string()));
+        // No message: the empty string, still evicted.
+        assert_eq!(pod_evicted(&pod_with("Failed", Some("Evicted"), None, None)), Some(String::new()));
+        // Failed for another reason, with and without a terminated state.
+        assert_eq!(pod_evicted(&pod_with("Failed", Some("NodeShutdown"), Some("x"), None)), None);
+        assert_eq!(pod_evicted(&pod_with("Failed", None, None, Some((1, "Error")))), None);
+        // Succeeded, Running (even with a stray reason), Pending.
+        assert_eq!(pod_evicted(&pod_with("Succeeded", None, None, Some((0, "Completed")))), None);
+        assert_eq!(pod_evicted(&pod_with("Running", Some("Evicted"), Some("x"), None)), None);
+        assert_eq!(pod_evicted(&pod_with("Pending", None, None, None)), None);
+        // A pod with no status at all.
+        let bare: Pod = serde_json::from_value(serde_json::json!({"metadata": {"name": "p"}})).unwrap();
+        assert_eq!(pod_evicted(&bare), None);
+    }
+
+    #[tokio::test]
+    async fn wait_for_pod_exit_returns_evicted_when_the_reason_lands_before_the_terminated_state() {
+        // Evicted on the first poll with only the synthetic state (exit 137) -> Evicted, never Exited.
+        let (get, calls) = scripted(vec![evicted_synthetic()]);
+        let got = wait_for_pod_exit(get, FAST, Duration::from_millis(50)).await.unwrap();
+        assert_eq!(got, PodExit::Evicted { exit_code: 137, message: EVICTION_MESSAGE.into() });
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // Evicted with NO container status at all: the exit code defaults to 137.
+        let (get, _) = scripted(vec![pod_with("Failed", Some("Evicted"), Some("m"), None)]);
+        assert_eq!(
+            wait_for_pod_exit(get, FAST, Duration::from_millis(50)).await.unwrap(),
+            PodExit::Evicted { exit_code: 137, message: "m".into() }
+        );
+        // Evicted WITH a real terminated state: eviction is checked BEFORE the terminated state, and keeps its exit code.
+        let (get, _) = scripted(vec![pod_with("Failed", Some("Evicted"), Some("m"), Some((0, "Completed")))]);
+        assert_eq!(
+            wait_for_pod_exit(get, FAST, Duration::from_millis(50)).await.unwrap(),
+            PodExit::Evicted { exit_code: 0, message: "m".into() }
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_pod_exit_catches_an_eviction_that_lands_after_the_terminated_state() {
+        // The kubelet wrote the container's terminated state first (phase still Running), the Evicted reason a poll later.
+        let (get, _) = scripted(vec![
+            pod_with("Running", None, None, Some((0, "Completed"))),
+            pod_with("Running", None, None, Some((0, "Completed"))),
+            pod_with("Failed", Some("Evicted"), Some(EVICTION_MESSAGE), Some((0, "Completed"))),
+        ]);
+        assert_eq!(
+            wait_for_pod_exit(get, FAST, Duration::from_millis(500)).await.unwrap(),
+            PodExit::Evicted { exit_code: 0, message: EVICTION_MESSAGE.into() }
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_pod_exit_returns_a_finished_pod_without_a_second_poll() {
+        // A normal exit (phase already Succeeded / Failed-not-evicted) pays no settle delay.
+        for (phase, code, why) in [("Succeeded", 0, "Completed"), ("Failed", 1, "Error")] {
+            let (get, calls) = scripted(vec![pod_with(phase, None, None, Some((code, why)))]);
+            let got = wait_for_pod_exit(get, Duration::from_secs(60), Duration::from_secs(60)).await.unwrap();
+            assert_eq!(got, PodExit::Exited { exit_code: code, reason: Some(why.into()) }, "{phase}");
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "{phase}: one poll");
+        }
+        // OOMKilled keeps its reason (the existing OOM text depends on it).
+        let (get, _) = scripted(vec![pod_with("Failed", None, None, Some((137, "OOMKilled")))]);
+        assert_eq!(
+            wait_for_pod_exit(get, FAST, FAST).await.unwrap(),
+            PodExit::Exited { exit_code: 137, reason: Some("OOMKilled".into()) }
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_pod_exit_gives_up_after_the_settle_window_on_a_pod_that_stays_running() {
+        // Terminated container, pod kept Running by something else: after the settle window it is a normal exit.
+        let (get, calls) = scripted(vec![pod_with("Running", None, None, Some((0, "Completed")))]);
+        let started = std::time::Instant::now();
+        let got = wait_for_pod_exit(get, FAST, Duration::from_millis(40)).await.unwrap();
+        assert_eq!(got, PodExit::Exited { exit_code: 0, reason: Some("Completed".into()) });
+        assert!(started.elapsed() >= Duration::from_millis(40), "the whole window was used");
+        assert!(started.elapsed() < Duration::from_secs(5), "and it ended");
+        assert!(calls.load(std::sync::atomic::Ordering::SeqCst) > 2, "it re-read the pod during the window");
+    }
+
+    #[tokio::test]
+    async fn wait_for_pod_exit_waits_for_a_terminated_state_and_propagates_a_get_error() {
+        // Not yet terminated -> keeps polling; then terminated and finished.
+        let (get, calls) = scripted(vec![
+            pod_with("Running", None, None, None),
+            pod_with("Running", None, None, None),
+            pod_with("Succeeded", None, None, Some((0, "Completed"))),
+        ]);
+        assert_eq!(
+            wait_for_pod_exit(get, FAST, FAST).await.unwrap(),
+            PodExit::Exited { exit_code: 0, reason: Some("Completed".into()) }
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        // An apiserver error is an Err (the caller maps it to tool_job_failed), never a guessed exit.
+        let err = wait_for_pod_exit(
+            || std::future::ready(Err::<Pod, kube::Error>(kube::Error::LinesCodecMaxLineLengthExceeded)),
+            FAST,
+            FAST,
+        )
+        .await;
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn an_evicted_pod_is_an_error_even_with_exit_zero_and_valid_json_stdout() {
+        // The reference tool traps SIGTERM and exits 0 with valid JSON: the exit code and stdout say success.
+        let out = r#"{"echoed":null,"slept":3}"#;
+        let r = interpret_pod_exit(PodExit::Evicted { exit_code: 0, message: EVICTION_MESSAGE.into() }, out);
+        assert_eq!(
+            r,
+            JobResult::Error {
+                exit_code: 0,
+                stderr_tail: format!("killed: evicted ({EVICTION_MESSAGE})\n{out}"),
+            }
+        );
+        // Positive control: the same exit code and stdout WITHOUT the eviction is a success.
+        let ok = interpret_pod_exit(PodExit::Exited { exit_code: 0, reason: Some("Completed".into()) }, out);
+        assert_eq!(ok, JobResult::Ok(serde_json::json!({"echoed": null, "slept": 3})));
+        // Non-zero exit and the exit code are carried; the tail is the last 50 lines.
+        let many = (0..80).map(|i| format!("line{i}")).collect::<Vec<_>>().join("\n");
+        let r = interpret_pod_exit(PodExit::Evicted { exit_code: 137, message: "m".into() }, &many);
+        let JobResult::Error { exit_code, stderr_tail } = r else { panic!("not an error") };
+        assert_eq!(exit_code, 137);
+        assert!(stderr_tail.starts_with("killed: evicted (m)\n"), "{stderr_tail}");
+        assert!(stderr_tail.contains("line79") && !stderr_tail.contains("line10\n"), "{stderr_tail}");
+        // An ordinary exit still goes through interpret_completion (the OOM text is unchanged).
+        assert_eq!(
+            interpret_pod_exit(PodExit::Exited { exit_code: 137, reason: Some("OOMKilled".into()) }, "x"),
+            interpret_completion(137, Some("OOMKilled"), "x", "x")
+        );
+    }
+
+    fn event(pod: &str, kind: &str, reason: &str, message: Option<&str>) -> k8s_openapi::api::core::v1::Event {
+        let mut v = serde_json::json!({
+            "involvedObject": {"kind": kind, "name": pod},
+            "reason": reason,
+            "type": "Warning",
+            "metadata": {"name": "e"},
+        });
+        if let Some(m) = message {
+            v["message"] = m.into();
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    const KUBELET_MESSAGE: &str = "Usage of EmptyDir volume \"scratch\" exceeds the limit \"8Mi\". ";
+
+    #[test]
+    fn eviction_event_message_reads_only_an_evicted_event_of_this_pod() {
+        let ev = event("p", "Pod", "Evicted", Some(KUBELET_MESSAGE));
+        assert_eq!(
+            eviction_event_message(&[ev], "p"),
+            Some("Usage of EmptyDir volume \"scratch\" exceeds the limit \"8Mi\".".to_string())
+        );
+        assert_eq!(eviction_event_message(&[event("p", "Pod", "Killing", Some("x"))], "p"), None);
+        assert_eq!(eviction_event_message(&[event("other", "Pod", "Evicted", Some("x"))], "p"), None);
+        assert_eq!(eviction_event_message(&[event("p", "Node", "Evicted", Some("x"))], "p"), None);
+        assert_eq!(eviction_event_message(&[event("p", "Pod", "Evicted", None)], "p"), Some(String::new()));
+        assert_eq!(eviction_event_message(&[], "p"), None);
+        // The first match wins.
+        let two = [event("p", "Pod", "Evicted", Some("first")), event("p", "Pod", "Evicted", Some("second"))];
+        assert_eq!(eviction_event_message(&two, "p"), Some("first".to_string()));
+    }
+
+    #[test]
+    fn with_eviction_event_turns_only_an_exited_pod_into_an_eviction() {
+        let exited = || PodExit::Exited { exit_code: 0, reason: Some("Completed".into()) };
+        assert_eq!(
+            with_eviction_event(exited(), Some("m".into())),
+            PodExit::Evicted { exit_code: 0, message: "m".into() }
+        );
+        assert_eq!(with_eviction_event(exited(), None), exited());
+        let evicted = PodExit::Evicted { exit_code: 137, message: "status".into() };
+        assert_eq!(
+            with_eviction_event(PodExit::Evicted { exit_code: 137, message: "status".into() }, Some("m".into())),
+            evicted
+        );
+        // An exit-0 evicted tool with valid JSON stdout is an error, not a success.
+        let out = r#"{"echoed":null,"slept":3}"#;
+        let r = interpret_pod_exit(with_eviction_event(exited(), Some("m".into())), out);
+        let JobResult::Error { stderr_tail, .. } = r else { panic!("not an error") };
+        assert!(stderr_tail.starts_with("killed: evicted ("), "{stderr_tail}");
+    }
+
+    #[test]
+    fn finished_but_evicted_only_changes_a_finished_observation() {
+        let finished = || BgObservation::Finished { exit_code: 0, reason: Some("Completed".into()), fed: true };
+        assert_eq!(finished_but_evicted(finished(), Some("m")), BgObservation::PodLost);
+        assert_eq!(finished_but_evicted(finished(), None), finished());
+        let running = BgObservation::Running { fed: true };
+        assert_eq!(finished_but_evicted(running.clone(), Some("m")), running);
+    }
 }
 
 #[cfg(test)]
@@ -3619,6 +4228,7 @@ mod workspace_failed_tests {
             needs_workspace: true,
             identity_claims: None,
             background_deadline_seconds: None,
+            scratch_mib: None,
         }
     }
 
@@ -3682,6 +4292,7 @@ mod tool_job_failed_tests {
             needs_workspace: false,
             identity_claims: None,
             background_deadline_seconds: None,
+            scratch_mib: None,
         }
     }
 
@@ -3770,6 +4381,7 @@ mod mock_apiserver_tests {
             needs_workspace: false,
             identity_claims: None,
             background_deadline_seconds: None,
+            scratch_mib: None,
         }
     }
 
@@ -4587,6 +5199,7 @@ mod background_tests {
             needs_workspace: false,
             identity_claims: None,
             background_deadline_seconds: Some(14_400),
+            scratch_mib: None,
         }
     }
 
@@ -4613,6 +5226,7 @@ mod background_tests {
             false,
             false,
             bg,
+            crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
         )
         .unwrap();
         serde_json::to_value(job).unwrap()
@@ -4646,6 +5260,47 @@ mod background_tests {
         assert_eq!(fg["spec"]["activeDeadlineSeconds"], 30);
         assert!(fg["spec"].get("ttlSecondsAfterFinished").is_none());
         assert!(fg["metadata"].get("labels").is_none());
+    }
+
+    #[tokio::test]
+    async fn both_runner_paths_clamp_with_the_runner_ceiling() {
+        // Foreground (`attempt`) and background (`start_background`) both build the Job with the runner's ceiling.
+        let size_in = |bodies: &[(String, String, bytes::Bytes)]| -> String {
+            let (_, _, body) = bodies
+                .iter()
+                .find(|(m, p, _)| m == "POST" && path_of(p).ends_with("/jobs"))
+                .expect("the Job create was attempted");
+            let job: Value = serde_json::from_slice(body).unwrap();
+            job["spec"]["template"]["spec"]["volumes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["name"] == "scratch")
+                .unwrap()["emptyDir"]["sizeLimit"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        // background
+        let (client, seen) = route_client(|method, path, _| match (method, path_of(path)) {
+            ("POST", p) if p.ends_with("/jobs") => (500, status_json(500)),
+            _ => (404, status_json(404)),
+        });
+        let _ = runner(client).with_scratch_max_mib(64).start_background(&start_req()).await;
+        assert_eq!(size_in(&seen.lock().unwrap()), "64Mi", "background: the 256 MiB default clamped to 64");
+        // foreground
+        let (client, seen) = route_client(|method, path, _| match (method, path_of(path)) {
+            ("POST", p) if p.ends_with("/jobs") => (500, status_json(500)),
+            ("POST", p) if p.ends_with("/secrets") => (201, "{}".to_string()),
+            _ => (404, status_json(404)),
+        });
+        let mut t = tool();
+        t.scratch_mib = Some(4096);
+        let _ = runner(client)
+            .with_scratch_max_mib(1024)
+            .attempt(&t, &inv(), &PrincipalId(uuid::Uuid::nil()), &[], None, None)
+            .await;
+        assert_eq!(size_in(&seen.lock().unwrap()), "1024Mi", "foreground: 4096 clamped to the ceiling");
     }
 
     #[test]
@@ -4718,6 +5373,15 @@ mod background_tests {
     }
     fn pod(phase: &str, statuses: Value) -> Pod {
         let mut v = json!({"metadata": {"name": "p1"}, "status": {"phase": phase}});
+        if !statuses.is_null() {
+            v["status"]["containerStatuses"] = statuses;
+        }
+        serde_json::from_value(v).unwrap()
+    }
+    /// A pod carrying the kubelet's eviction verdict at pod level.
+    fn evicted_pod(statuses: Value) -> Pod {
+        let mut v = json!({"metadata": {"name": "p1"}, "status": {"phase": "Failed", "reason": "Evicted",
+            "message": "Pod ephemeral local storage usage exceeds the total limit of containers 8Mi."}});
         if !statuses.is_null() {
             v["status"]["containerStatuses"] = statuses;
         }
@@ -4938,6 +5602,55 @@ mod background_tests {
             classify_background(Some(&odd), &[pod("Running", running())]),
             Running { fed: false }
         );
+    }
+
+    #[test]
+    fn classify_background_maps_an_evicted_pod_to_pod_lost_and_deadline_exceeded_still_wins() {
+        use BgObservation::*;
+        let fed = || job(fed_ann(), none(), false);
+        // Evicted with a REAL terminated state (exit 137, started): a lost pod, not a "tool exited 137" result.
+        assert_eq!(
+            classify_background(Some(&fed()), &[evicted_pod(terminated(137, "Error", true))]),
+            PodLost
+        );
+        // Evicted, synthetic state only, and with no container status at all.
+        assert_eq!(
+            classify_background(Some(&fed()), &[evicted_pod(terminated(137, "ContainerStatusUnknown", false))]),
+            PodLost
+        );
+        assert_eq!(classify_background(Some(&fed()), &[evicted_pod(Value::Null)]), PodLost);
+        // Evicted with a clean exit 0 (the tool trapped SIGTERM): still lost.
+        assert_eq!(
+            classify_background(Some(&fed()), &[evicted_pod(terminated(0, "Completed", true))]),
+            PodLost
+        );
+        // Not fed yet: still PodLost (the pod is gone either way; `decide` fails it).
+        assert_eq!(
+            classify_background(Some(&job(Value::Null, none(), false)), &[evicted_pod(Value::Null)]),
+            PodLost
+        );
+        // DeadlineExceeded keeps precedence over the eviction; so does Terminating.
+        assert_eq!(
+            classify_background(
+                Some(&job(fed_ann(), failed("DeadlineExceeded"), false)),
+                &[evicted_pod(terminated(137, "Error", true))]
+            ),
+            DeadlineExceeded
+        );
+        assert_eq!(
+            classify_background(Some(&job(fed_ann(), none(), true)), &[evicted_pod(Value::Null)]),
+            Terminating
+        );
+        // Controls: a Failed pod that is NOT evicted with a real terminated state is still a result,
+        // and a Failed+Evicted reason on a Running phase is not an eviction.
+        assert_eq!(
+            classify_background(Some(&fed()), &[pod("Failed", terminated(137, "OOMKilled", true))]),
+            Finished { exit_code: 137, reason: Some("OOMKilled".into()), fed: true }
+        );
+        let mut running_with_reason = json!({"metadata": {"name": "p1"}, "status": {"phase": "Running", "reason": "Evicted"}});
+        running_with_reason["status"]["containerStatuses"] = running();
+        let running_with_reason: Pod = serde_json::from_value(running_with_reason).unwrap();
+        assert_eq!(classify_background(Some(&fed()), &[running_with_reason]), Running { fed: true });
     }
 
     // ----- log_read_to_result: the 8 MiB boundary, UTF-8 and the 404 / 5xx split -----

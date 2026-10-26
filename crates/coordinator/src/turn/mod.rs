@@ -3694,6 +3694,7 @@ mod claims_site_tests {
             uses: Default::default(),
             identity_claims: claims.map(|c| serde_json::from_value(c).unwrap()),
             background_deadline_seconds: None,
+            scratch_mib: None,
         }
     }
 

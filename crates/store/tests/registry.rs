@@ -38,6 +38,7 @@ fn a_tool(name: &str, credentials: Vec<String>) -> ToolManifest {
         needs_workspace: false,
         identity_claims: None,
         background: None,
+        scratch_mib: None,
     }
 }
 
@@ -352,6 +353,7 @@ async fn concurrent_put_tool_on_one_name_serializes_and_never_fabricates_old_cre
             needs_workspace: false,
             identity_claims: None,
             background: None,
+            scratch_mib: None,
         };
         handles.push(tokio::spawn(async move { put_tool(&pool, &m).await }));
     }
@@ -960,6 +962,7 @@ async fn identity_claims_round_trip_and_put_reports_the_previous_declaration() {
         uses: Default::default(),
         identity_claims: None,
         background: None,
+        scratch_mib: None,
     };
     assert_eq!(
         kubeclaw_store::registry::put_tool(&pool, &m).await.unwrap(),
@@ -1109,6 +1112,40 @@ async fn a_tool_s_background_declaration_round_trips_through_the_column_and_is_o
         deadline_seconds: 604801,
     });
     assert!(put_tool(&pool, &bad).await.is_err());
+}
+
+#[tokio::test]
+async fn a_tool_s_scratch_mib_round_trips_through_the_column_get_and_list_and_is_omitted_when_absent() {
+    let (pool, _c) = test_pool().await;
+    let mut m = a_tool("pandoc", vec![]);
+    m.scratch_mib = Some(512);
+    put_tool(&pool, &m).await.unwrap();
+    let got = get_tool(&pool, "pandoc").await.unwrap().unwrap();
+    assert_eq!(got.scratch_mib, Some(512));
+    assert_eq!(serde_json::to_value(&got).unwrap()["scratch_mib"], 512, "GET shows it");
+    let col: Option<i32> =
+        sqlx::query_scalar("SELECT scratch_mib FROM tool_manifest WHERE name = 'pandoc'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(col, Some(512));
+    let listed = list_tools(&pool).await.unwrap();
+    assert_eq!(listed.iter().find(|t| t.name == "pandoc").unwrap().scratch_mib, Some(512));
+    // The registry stores the value as submitted (no clamp here: the ceiling is applied at dispatch).
+    m.scratch_mib = Some(65536);
+    put_tool(&pool, &m).await.unwrap();
+    assert_eq!(get_tool(&pool, "pandoc").await.unwrap().unwrap().scratch_mib, Some(65536));
+    // Re-registering WITHOUT it clears the column (the field is the manifest's, not sticky), and GET omits the key.
+    put_tool(&pool, &a_tool("pandoc", vec![])).await.unwrap();
+    let col: Option<i32> =
+        sqlx::query_scalar("SELECT scratch_mib FROM tool_manifest WHERE name = 'pandoc'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(col, None);
+    let got = get_tool(&pool, "pandoc").await.unwrap().unwrap();
+    assert_eq!(got.scratch_mib, None);
+    assert!(serde_json::to_value(&got).unwrap().get("scratch_mib").is_none());
 }
 
 /// Forgejo #18/#20 (migration 0040): a channel manifest with no `image` and

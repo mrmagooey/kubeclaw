@@ -500,6 +500,16 @@ pub fn background_warnings(
     warnings
 }
 
+/// `scratch_mib` above the operator ceiling is stored as submitted and clamped at dispatch (spec S6).
+pub fn scratch_warnings(scratch_mib: Option<u32>, ceiling: u32) -> Vec<String> {
+    match scratch_mib {
+        Some(n) if n > ceiling => vec![format!(
+            "scratch_mib {n} exceeds the operator ceiling {ceiling}; the tool will get {ceiling} MiB"
+        )],
+        _ => Vec::new(),
+    }
+}
+
 /// G6a (spec §5): the endpoint rules, evaluated on PUT only (a stored manifest is never re-validated at load, R216).
 /// An unparsable URL yields `endpoint is not a valid URL` and nothing else. Otherwise a scheme other than http or https
 /// is reported (every put, SD5). Without a `workload` that is all. With one, userinfo is refused, as is an IP literal
@@ -2117,6 +2127,22 @@ mod tests {
         assert_eq!(
             BACKGROUND_TIMEOUT_IGNORED_WARNING,
             "timeout_seconds is ignored for background tools (the Job runs for background.deadline_seconds)"
+        );
+    }
+
+    #[test]
+    fn scratch_warnings_fire_only_above_the_ceiling_and_name_both_numbers() {
+        assert!(scratch_warnings(None, 2048).is_empty(), "absent warns about nothing");
+        assert!(scratch_warnings(Some(1), 2048).is_empty());
+        assert!(scratch_warnings(Some(2047), 2048).is_empty(), "below");
+        assert!(scratch_warnings(Some(2048), 2048).is_empty(), "equal to the ceiling: no warning");
+        assert_eq!(
+            scratch_warnings(Some(2049), 2048),
+            vec!["scratch_mib 2049 exceeds the operator ceiling 2048; the tool will get 2048 MiB".to_string()]
+        );
+        assert_eq!(
+            scratch_warnings(Some(65536), 1),
+            vec!["scratch_mib 65536 exceeds the operator ceiling 1; the tool will get 1 MiB".to_string()]
         );
     }
 

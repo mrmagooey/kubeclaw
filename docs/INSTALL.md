@@ -1848,6 +1848,7 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_BACKGROUND_JOBS_MAX` | `32` | Global cap on running background Jobs, `1..=1000` ("Operating background tool Jobs (G5c)"). | all (parsed in every mode; used only with `kubernetes`) |
 | `KUBECLAW_BACKGROUND_JOB_START_SECONDS` | `300` | Start bound of a background Job, `10..=3600`. | all (parsed in every mode; used only with `kubernetes`) |
 | `KUBECLAW_BACKGROUND_JOB_MAX_SECONDS` | `86400` | Operator ceiling on a background task's deadline, `1..=604800`. | all (parsed in every mode; used only with `kubernetes`) |
+| `KUBECLAW_TOOL_SCRATCH_MAX_MIB` | `2048` | Operator ceiling on a tool Job's writable `/tmp` scratch, `1..=65536` MiB, digits only; anything else aborts startup. | all (parsed in every mode; used only with `kubernetes`) |
 | `KUBECLAW_ALLOW_SEED_FIXTURE` | unset | Exactly `1` allows the test-only `kubeclaw-coordinator seed-e2e-fixture` subcommand. Never set it against a real database. | test only |
 
 ### Broker
@@ -1893,6 +1894,10 @@ conversations still work. The workload-identity exchange fails closed (every Tok
 tools cannot authenticate to the gateway. Postgres, the catalog and keyring files, and an Anthropic-shaped upstream at
 `KUBECLAW_BROKER_ANTHROPIC_BASE_URL` are still required. `reference/fake-llm` serves `/anthropic/v1/messages`, so a
 coordinator can point straight at it. The recipe below uses this mode.
+
+### Tool Job scratch
+
+Every tool Job gets a private `/tmp` emptyDir sized `min(scratch_mib, KUBECLAW_TOOL_SCRATCH_MAX_MIB)` MiB (default 256 when the manifest does not ask). The coordinator does not add an `ephemeral-storage` request, because `sizeLimit` is not a scheduler request: many Jobs at the ceiling can overcommit a node's disk, so size the ceiling to the node and let tool authors set `resources.requests.ephemeral-storage` where it matters. Overruns are enforced by kubelet eviction (10 to 70 seconds after the limit is passed). The coordinator also lists Events (`events: list` in Role `coordinator-jobs`, `deploy/base/coordinator-rbac.yaml`) to see the kubelet's `Evicted` Event; an install with its own Role must add it, and without it the coordinator logs a WARN and detects only evictions that leave the pod `Failed`. `HOME` and `TMPDIR` are reserved in a catalog entry's `base_url_envs`: the coordinator sets them to `/tmp` after every other variable, so a same-named entry is overridden. The tool author guide's "Scratch space" section (section 7) covers what the model sees on eviction, and the ENOSPC exception on clusters with `LocalStorageCapacityIsolationFSQuotaMonitoring`.
 
 ## Running outside Kubernetes
 

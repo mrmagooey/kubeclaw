@@ -447,12 +447,19 @@ impl Default for RunnerBounds {
     }
 }
 
+/// Default for KUBECLAW_TOOL_SCRATCH_MAX_MIB: the largest tool scratch volume, in MiB.
+pub const DEFAULT_TOOL_SCRATCH_MAX_MIB: u32 = 2048;
+
 /// G5c knobs (spec §16). `poll_interval` is not an environment variable: it exists so a test can run a supervisor at 10 ms.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackgroundConfig {
     pub max_jobs: i64,
     pub start_seconds: u64,
     pub max_deadline_seconds: u64,
+    /// `KUBECLAW_TOOL_SCRATCH_MAX_MIB` (docs/specs/2026-10-25-v2-tool-scratch.md S4): operator ceiling on a tool Job's `/tmp`
+    /// scratch size, `1..=65536` MiB. Applies to every tool Job, not only background ones; it lives here because the
+    /// background settings are the one strict-digits range table.
+    pub scratch_max_mib: u32,
     pub poll_interval: std::time::Duration,
     pub bounds: RunnerBounds,
 }
@@ -463,6 +470,7 @@ impl Default for BackgroundConfig {
             max_jobs: 32,
             start_seconds: 300,
             max_deadline_seconds: 86_400,
+            scratch_max_mib: DEFAULT_TOOL_SCRATCH_MAX_MIB,
             poll_interval: BACKGROUND_POLL_INTERVAL,
             bounds: RunnerBounds::default(),
         }
@@ -489,6 +497,12 @@ impl BackgroundConfig {
                 1,
                 604_800,
             )?,
+            scratch_max_mib: read(
+                "KUBECLAW_TOOL_SCRATCH_MAX_MIB",
+                u64::from(d.scratch_max_mib),
+                1,
+                65_536,
+            )? as u32,
             poll_interval: d.poll_interval,
             bounds: d.bounds,
         })
@@ -586,6 +600,7 @@ mod tests {
         "KUBECLAW_BACKGROUND_JOBS_MAX",
         "KUBECLAW_BACKGROUND_JOB_MAX_SECONDS",
         "KUBECLAW_BACKGROUND_JOB_START_SECONDS",
+        "KUBECLAW_TOOL_SCRATCH_MAX_MIB",
     ];
 
     fn clear_all() {
@@ -1247,6 +1262,7 @@ mod tests {
                 max_jobs: 32,
                 start_seconds: 300,
                 max_deadline_seconds: 86_400,
+                scratch_max_mib: 2048,
                 poll_interval: BACKGROUND_POLL_INTERVAL,
                 bounds: RunnerBounds::default()
             }
@@ -1256,6 +1272,7 @@ mod tests {
             ("KUBECLAW_BACKGROUND_JOBS_MAX", "1", "1000"),
             ("KUBECLAW_BACKGROUND_JOB_START_SECONDS", "10", "3600"),
             ("KUBECLAW_BACKGROUND_JOB_MAX_SECONDS", "1", "604800"),
+            ("KUBECLAW_TOOL_SCRATCH_MAX_MIB", "1", "65536"),
         ] {
             for ok in [lo, hi] {
                 let got = BackgroundConfig::from_lookup(|k| (k == var).then(|| ok.into()));
@@ -1293,11 +1310,12 @@ mod tests {
         let c = BackgroundConfig::from_lookup(lookup(&[
             ("KUBECLAW_BACKGROUND_JOBS_MAX", "2"),
             ("KUBECLAW_BACKGROUND_JOB_MAX_SECONDS", "60"),
+            ("KUBECLAW_TOOL_SCRATCH_MAX_MIB", "512"),
         ]))
         .unwrap();
         assert_eq!(
-            (c.max_jobs, c.max_deadline_seconds, c.start_seconds),
-            (2, 60, 300)
+            (c.max_jobs, c.max_deadline_seconds, c.start_seconds, c.scratch_max_mib),
+            (2, 60, 300, 512)
         );
     }
 

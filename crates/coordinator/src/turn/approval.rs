@@ -700,6 +700,7 @@ mod tests {
             needs_workspace: false,
             identity_claims: None,
             background_deadline_seconds: None,
+            scratch_mib: None,
         }
     }
 

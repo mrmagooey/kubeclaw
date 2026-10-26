@@ -522,14 +522,17 @@ async fn run_server_inner(
             // The gateway's TokenReview client (the workload-identity exchange) shares the connection.
             let review_client = kube_client.clone();
             (
-                Arc::new(K8sJobRunner::new(
-                    kube_client,
-                    config.namespace.clone(),
-                    keyring.clone(),
-                    catalog.clone(),
-                    config.restricted_dns_ip.clone(),
-                    config.workspace_init_image.clone(),
-                )),
+                Arc::new(
+                    K8sJobRunner::new(
+                        kube_client,
+                        config.namespace.clone(),
+                        keyring.clone(),
+                        catalog.clone(),
+                        config.restricted_dns_ip.clone(),
+                        config.workspace_init_image.clone(),
+                    )
+                    .with_scratch_max_mib(config.background.scratch_max_mib),
+                ),
                 Arc::new(
                     kubeclaw_coordinator::gateway::token_review::K8sTokenReviewer::new(
                         review_client,
@@ -976,6 +979,7 @@ async fn run_server_inner(
             channel_verifiers,
         )
         .with_background_max_seconds(config.background.max_deadline_seconds)
+        .with_tool_scratch_max_mib(config.background.scratch_max_mib)
         .with_channel_token_max_ttl_secs(config.channel_token_max_ttl_secs)
         .with_kubeclaw_namespace(if config.namespace.is_empty() {
             kubeclaw_coordinator::admin::DEFAULT_KUBECLAW_NAMESPACE.to_string()
