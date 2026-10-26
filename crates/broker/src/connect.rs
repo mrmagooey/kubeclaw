@@ -27,7 +27,7 @@ use tokio::net::TcpStream;
 
 use crate::catalog::{ipv4_is_denied, CatalogEntry, Destination, ServableCatalog};
 use crate::proxy::{escape_for_audit_line, AppState};
-use crate::public::{connect_credential, pick_public_dial, public_candidates};
+use crate::public::{connect_candidates, connect_credential, pick_connect_dial};
 use kubeclaw_proto::TOKEN_HEADER;
 
 /// T4 fix round 1, item 3: the seam that makes `resolve_and_check`'s DNS
@@ -779,7 +779,7 @@ async fn public_connect(state: Arc<AppState>, req: Request, host: String, port: 
         return plain_response(StatusCode::FORBIDDEN);
     }
     // (d) H4/H17: candidates in catalog order.
-    let candidates = public_candidates(&state.catalog, &claims.creds, &host, port);
+    let candidates = connect_candidates(&state.catalog, &claims.creds, &host, port);
     if candidates.is_empty() {
         audit_public_connect(sub, "unknown", &hp, "-", "denied", "not_admitted");
         return plain_response(StatusCode::FORBIDDEN);
@@ -796,7 +796,7 @@ async fn public_connect(state: Arc<AppState>, req: Request, host: String, port: 
         }
     };
     let (entry, dial_addr) =
-        match pick_public_dial(&addrs, &candidates, &state.internal_ranges, state.api_server) {
+        match pick_connect_dial(&addrs, &candidates, &state.internal_ranges, state.api_server) {
             Ok(p) => p,
             Err(e) => {
                 audit_public_connect(sub, "unknown", &hp, "-", "denied", e.reason());
