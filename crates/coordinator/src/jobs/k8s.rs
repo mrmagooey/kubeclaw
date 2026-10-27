@@ -5895,7 +5895,8 @@ mod background_tests {
         }
     }
 
-    /// The runner re-resolves the binding itself (a second lock behind the tool-call gate), so a mismatched image creates neither a Secret nor a Job on either path.
+    /// The runner re-resolves the binding itself (a second lock behind the tool-call gate), so a
+    /// mismatched image creates neither a Secret nor a Job on either path.
     #[tokio::test]
     async fn both_runner_paths_refuse_a_mismatched_image_before_creating_anything() {
         for bg in [false, true] {
