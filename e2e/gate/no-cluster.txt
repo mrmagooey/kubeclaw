@@ -34,3 +34,4 @@ harness_safety
 kube_context_pin
 gate_selection
 harness_decisions
+standing_probe_pods

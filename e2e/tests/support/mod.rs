@@ -21,6 +21,9 @@ pub use backend::{
 };
 
 mod adoption;
+mod probe;
+#[allow(unused_imports)]
+pub use probe::{first_probe_in_process, probe, probe_exec, sweep_standing_probe_pods, wrap_script, ProbeSpec, PROBE_POD_LABEL};
 mod seed_host;
 
 /// The e2e Postgres credentials, in one place: the in-cluster URL the seed argv builders carry and the loopback URL of a port-forward.
@@ -477,8 +480,8 @@ fn ensure_control_plane_inner() -> Result<()> {
     .map_err(|e| anyhow::anyhow!(e))
 }
 
-/// The one-per-process housekeeping around a control-plane readiness step, in this order: SWEEP (probe pods left by dead runs; still a
-/// no-op stub, Task 5 fills it), then `ready` (readiness / bring-up), then HEAL (restore the default secret backend and policy a crashed
+/// The one-per-process housekeeping around a control-plane readiness step, in this order: SWEEP (standing probe pods left by dead runs,
+/// deleted by label), then `ready` (readiness / bring-up), then HEAL (restore the default secret backend and policy a crashed
 /// owner file left changed; owner binaries are excluded). Both `ensure_control_plane` and `adopt_or_bring_up` go through here, so every
 /// binary that touches the control plane gets it exactly once whichever door it enters by.
 fn with_housekeeping<T>(ready: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -486,7 +489,10 @@ fn with_housekeeping<T>(ready: impl FnOnce() -> Result<T>) -> Result<T> {
     static SWEPT: OnceLock<std::result::Result<(), String>> = OnceLock::new();
     static HEALED: OnceLock<std::result::Result<(), String>> = OnceLock::new();
     SWEPT
-        .get_or_init(|| sweep_stale_probe_pods().map_err(|e| format!("{e:#}")))
+        .get_or_init(|| {
+            sweep_standing_probe_pods();
+            Ok(())
+        })
         .clone()
         .map_err(|e| anyhow::anyhow!("sweeping stale probe pods: {e}"))?;
     let out = ready()?;
@@ -502,11 +508,6 @@ fn with_housekeeping<T>(ready: impl FnOnce() -> Result<T>) -> Result<T> {
         .clone()
         .map_err(|e| anyhow::anyhow!("healing the default secret backend: {e}"))?;
     Ok(out)
-}
-
-/// Deletes probe pods a killed earlier run left behind. No-op stub: Task 5 of docs/specs/2026-10-27-v2-test-speed.md fills it (the heal was done in Task 3).
-fn sweep_stale_probe_pods() -> Result<()> {
-    Ok(())
 }
 
 /// Waits for `deployment/<name>`'s rollout to report success AND for
