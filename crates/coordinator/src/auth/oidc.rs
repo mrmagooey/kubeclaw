@@ -70,7 +70,21 @@ struct CachedJwks {
 /// usable. This is `jsonwebtoken::Validation`'s own default value, set
 /// explicitly here so it is a documented decision rather than an inherited
 /// default that could silently change under a dependency bump.
-const CLOCK_SKEW_LEEWAY_SECS: u64 = 60;
+///
+/// This is the DEFAULT; `KUBECLAW_OIDC_CLOCK_SKEW_SECS` overrides it process-wide through `set_clock_skew_leeway`.
+pub const DEFAULT_CLOCK_SKEW_LEEWAY_SECS: u64 = 60;
+
+static CONFIGURED_LEEWAY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// Sets the process-wide leeway (KUBECLAW_OIDC_CLOCK_SKEW_SECS) used by every verifier constructed afterwards. First call wins;
+/// the coordinator binary calls it once, before building any verifier.
+pub fn set_clock_skew_leeway(secs: u64) {
+    let _ = CONFIGURED_LEEWAY.set(secs);
+}
+
+fn configured_leeway() -> u64 {
+    CONFIGURED_LEEWAY.get().copied().unwrap_or(DEFAULT_CLOCK_SKEW_LEEWAY_SECS)
+}
 
 /// Why `OidcVerifier::verify` refused (issue #25). The class decides the wire code the
 /// adapter sees; the text is operator-log detail only and never contains the token.
@@ -146,6 +160,8 @@ pub struct OidcVerifier {
     /// unauthenticated "random kid" amplification to one fetch per interval.
     last_unknown_kid_refetch: std::sync::Mutex<Option<std::time::Instant>>,
     clock: Clock,
+    /// Leeway on `exp`, fixed at construction from `configured_leeway()`.
+    leeway_secs: u64,
 }
 
 /// Per-instance verifiers, cached by (issuer, audience, jwks_url) so instances
@@ -219,6 +235,7 @@ impl OidcVerifier {
             last_failed_refetch: std::sync::Mutex::new(None),
             last_unknown_kid_refetch: std::sync::Mutex::new(None),
             clock: std::sync::Arc::new(std::time::Instant::now),
+            leeway_secs: configured_leeway(),
         }
     }
 
@@ -243,7 +260,7 @@ impl OidcVerifier {
             .map_err(|e| OidcVerifyError::Invalid(format!("decoding token header: {e}")))?;
         let kid = header.kid.as_deref();
         let (jwk, from_cache) = self.key_for(kid).await?;
-        match validate_token(id_token, &jwk, &self.issuer, &self.audience) {
+        match validate_token(id_token, &jwk, &self.issuer, &self.audience, self.leeway_secs) {
             // A kidless token cannot signal "unknown
             // key" the way an unknown kid does, so after an IdP key rotation
             // it would fail against the stale cached sole key forever. Refetch
@@ -252,7 +269,7 @@ impl OidcVerifier {
                 if kid.is_none() && from_cache && !matches!(first, OidcVerifyError::Expired(_)) =>
             {
                 match self.refetch_for_keyless().await {
-                    Some(fresh) => validate_token(id_token, &fresh, &self.issuer, &self.audience),
+                    Some(fresh) => validate_token(id_token, &fresh, &self.issuer, &self.audience, self.leeway_secs),
                     None => Err(first),
                 }
             }
@@ -537,6 +554,7 @@ fn validate_token(
     jwk: &Jwk,
     issuer: &str,
     audience: &str,
+    leeway_secs: u64,
 ) -> Result<OidcClaims, OidcVerifyError> {
     let header = jsonwebtoken::decode_header(id_token)
         .map_err(|e| OidcVerifyError::Invalid(format!("decoding token header: {e}")))?;
@@ -551,7 +569,7 @@ fn validate_token(
         .map_err(|e| OidcVerifyError::Unavailable(format!("building a decoding key: {e}")))?;
 
     let mut validation = Validation::new(key_alg);
-    validation.leeway = CLOCK_SKEW_LEEWAY_SECS;
+    validation.leeway = leeway_secs;
     validation.set_issuer(&[issuer]);
     validation.set_audience(&[audience]);
     // `Validation`'s built-in iss/aud checks only run when the *token*
@@ -674,7 +692,30 @@ mod tests {
     }
 
     fn check(token: &str, jwk: &Jwk) -> Result<OidcClaims, OidcVerifyError> {
-        validate_token(token, jwk, ISS, AUD)
+        validate_token(token, jwk, ISS, AUD, DEFAULT_CLOCK_SKEW_LEEWAY_SECS)
+    }
+
+    fn token_expiring_at(private: &RsaPrivateKey, exp_offset_secs: i64) -> String {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let c = serde_json::json!({"iss": ISS, "sub": "u1", "aud": AUD, "exp": now + exp_offset_secs});
+        let pem = private.to_pkcs1_pem(LineEnding::LF).unwrap();
+        let key = EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap();
+        jsonwebtoken::encode(&Header::new(Algorithm::RS256), &c, &key).unwrap()
+    }
+
+    #[test]
+    fn leeway_accepts_exp_plus_leeway_minus_margin_and_rejects_plus_margin() {
+        let k = rsa_key();
+        let jwk = rsa_jwk(&k, Some("k"), Some("RS256"));
+        // leeway 30 s, 2 s of margin either side so a second boundary cannot flake the test
+        let just_inside = token_expiring_at(&k, -28);
+        let just_outside = token_expiring_at(&k, -32);
+        assert!(validate_token(&just_inside, &jwk, ISS, AUD, 30).is_ok());
+        assert!(matches!(validate_token(&just_outside, &jwk, ISS, AUD, 30), Err(OidcVerifyError::Expired(_))));
+        // the same expired-by-32 s token is accepted under a wider leeway: the value really is what is applied
+        assert!(validate_token(&just_outside, &jwk, ISS, AUD, 60).is_ok());
+        // and the default pin is unchanged
+        assert_eq!(DEFAULT_CLOCK_SKEW_LEEWAY_SECS, 60);
     }
 
     #[test]

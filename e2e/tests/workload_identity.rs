@@ -497,7 +497,7 @@ fn a_token_that_is_not_pod_bound_or_has_the_wrong_audience_or_names_another_serv
         wait_until(
             &format!("audit row {like}"),
             Duration::from_secs(80),
-            Duration::from_secs(10),
+            Duration::from_secs(2),
             || {
                 let _ = token_json(&env, token)?;
                 Ok((audit_count(high, resource, "deny", like)? >= 1).then_some(()))
@@ -742,7 +742,7 @@ fn removing_workload_refuses_the_exchange_revokes_issued_tokens_and_reenables_mi
         wait_until(
             "the mapping_missing / precheck audit row for the removed workload",
             Duration::from_secs(80),
-            Duration::from_secs(10),
+            Duration::from_secs(2),
             || {
                 let _ = tool(&env, "exchange")?;
                 let n = audit_count(high, "service-token:unknown", "deny", "mapping_missing%")?

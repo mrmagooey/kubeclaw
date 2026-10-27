@@ -1,6 +1,6 @@
 //! Pure decision functions of the e2e support code, tested without a cluster (docs/specs/2026-10-27-v2-test-speed.md section 8).
 use support::{
-    adopt_needs_settle, credential_from_logs, current_exe_stem, exe_stem_of, forward_needs_recreate, host_seed_argv, is_backend_owner, keyring_adoption, should_heal, BringUpReason, KeyringDecision, RolloutStatus,
+    adopt_needs_settle, credential_from_logs, parse_dex_lifetime, current_exe_stem, exe_stem_of, forward_needs_recreate, host_seed_argv, is_backend_owner, keyring_adoption, should_heal, BringUpReason, KeyringDecision, RolloutStatus,
     BACKEND_OWNER_BINARIES,
 };
 
@@ -184,4 +184,17 @@ fn the_gate_variable_is_set_on_the_host_child_only() {
             }
         }
     }
+}
+
+#[test]
+fn parse_dex_lifetime_reads_the_id_token_expiry_from_the_manifest() {
+    use std::time::Duration;
+    assert_eq!(parse_dex_lifetime("    expiry:\n      idTokens: \"3m\"\n"), Some(Duration::from_secs(180)));
+    assert_eq!(parse_dex_lifetime("idTokens: \"2m\""), Some(Duration::from_secs(120)));
+    assert_eq!(parse_dex_lifetime("idTokens: \"90s\""), Some(Duration::from_secs(90)));
+    assert_eq!(parse_dex_lifetime("signingKeys: \"6h\""), None);
+    assert_eq!(parse_dex_lifetime("idTokens: \"soon\""), None);
+    // the committed manifest parses
+    let dex = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/manifests/dex.yaml")).unwrap();
+    assert!(parse_dex_lifetime(&dex).is_some());
 }

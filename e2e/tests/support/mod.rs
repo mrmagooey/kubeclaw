@@ -2917,6 +2917,32 @@ pub fn background_jobs_configured(_session: &AdminSession) -> Result<()> {
     Ok(())
 }
 
+/// The `idTokens: "<n>m|s"` lifetime in a Dex config (e2e/manifests/dex.yaml); `None` when absent or unparsable.
+pub fn parse_dex_lifetime(dex_yaml: &str) -> Option<Duration> {
+    let line = dex_yaml.lines().find(|l| l.trim_start().starts_with("idTokens:"))?;
+    let v = line.split_once(':')?.1.trim().trim_matches('"');
+    let (n, unit) = v.split_at(v.len().checked_sub(1)?);
+    let n: u64 = n.parse().ok()?;
+    match unit {
+        "s" => Some(Duration::from_secs(n)),
+        "m" => Some(Duration::from_secs(n * 60)),
+        _ => None,
+    }
+}
+
+/// The coordinator's configured `KUBECLAW_OIDC_CLOCK_SKEW_SECS` (60 when the Deployment does not set it).
+pub fn coordinator_clock_skew() -> Result<Duration> {
+    let v = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        "deployment/coordinator",
+        "-o",
+        r#"jsonpath={.spec.template.spec.containers[0].env[?(@.name=="KUBECLAW_OIDC_CLOCK_SKEW_SECS")].value}"#,
+    ])?;
+    Ok(Duration::from_secs(v.trim().parse().unwrap_or(60)))
+}
+
 /// `prefix-<nanoseconds>`: a name unique per call, for conversations, idempotency keys and external ids.
 pub fn unique(prefix: &str) -> String {
     let nanos = std::time::SystemTime::now()

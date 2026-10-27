@@ -433,6 +433,8 @@ async fn run_server_inner(
         })?;
 
     let config = CoordinatorConfig::from_env()?;
+    // Before any OidcVerifier is built: verifiers read the leeway at construction.
+    config.apply_oidc_clock_skew();
     // Optional TLS on 9000/9001/9002 (docs/INSTALL.md "Listener TLS"). Loaded eagerly so a bad
     // file is a startup error, never a silent plaintext fallback.
     let listener_tls = match &config.listener_tls {

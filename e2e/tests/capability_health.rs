@@ -240,7 +240,7 @@ fn healthy_within_two_ticks() -> Result<()> {
 // ---------- 2 ----------
 
 #[test]
-fn scaled_to_zero_becomes_unreachable_and_turns_stay_fast() -> Result<()> {
+fn i1_scaled_to_zero_becomes_unreachable_and_turns_stay_fast() -> Result<()> {
     let env = env()?;
     scale(1)?;
     wait_status(&env, "healthy", Duration::from_secs(90))?;
@@ -289,7 +289,7 @@ fn scaled_to_zero_becomes_unreachable_and_turns_stay_fast() -> Result<()> {
 // ---------- 3 ----------
 
 #[test]
-fn scaled_back_becomes_healthy_and_tools_return() -> Result<()> {
+fn i2_scaled_back_becomes_healthy_and_tools_return() -> Result<()> {
     let env = env()?;
     scale(0)?;
     wait_status(&env, "unreachable", Duration::from_secs(240))?;

@@ -225,6 +225,68 @@ async fn an_expired_token_is_rejected() {
     );
 }
 
+/// R-12: the leeway is process-wide and first-call-wins, so this file configures it exactly once, and ONLY through the
+/// production path (env var -> `CoordinatorConfig::from_env` -> `apply_oidc_clock_skew`, the call the binary makes). Nothing
+/// else in this process sets it, so a passing boundary test proves the wiring and is not satisfied by a stray direct call.
+/// Every other test here uses tokens whose `exp` is an hour from the boundary, so they are indifferent to the value.
+fn configure_leeway_from_env_once() -> kubeclaw_coordinator::CoordinatorConfig {
+    static CONFIG: std::sync::OnceLock<kubeclaw_coordinator::CoordinatorConfig> = std::sync::OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            for (k, v) in [
+                ("KUBECLAW_DATABASE_URL", "postgres://u:p@postgres:5432/k"),
+                ("KUBECLAW_NAMESPACE", "ns"),
+                ("KUBECLAW_CATALOG_PATH", "/c.json"),
+                ("KUBECLAW_KEYRING_PATH", "/k.json"),
+                ("KUBECLAW_BROKER_ANTHROPIC_BASE_URL", "http://b/anthropic"),
+                ("KUBECLAW_RESTRICTED_DNS_IP", "10.0.0.1"),
+                ("KUBECLAW_WORKSPACE_INIT_IMAGE", "img"),
+                ("KUBECLAW_OIDC_CLOCK_SKEW_SECS", "5"),
+            ] {
+                std::env::set_var(k, v);
+            }
+            let config = kubeclaw_coordinator::CoordinatorConfig::from_env().expect("config parses");
+            config.apply_oidc_clock_skew();
+            config
+        })
+        .clone()
+}
+
+#[tokio::test]
+async fn with_leeway_5_a_token_expired_by_10s_is_refused_and_one_expired_by_2s_is_accepted() {
+    configure_leeway_from_env_once();
+    let (private, public) = rsa_keypair();
+    // The verifier is built AFTER the leeway was applied: it reads the value at construction.
+    let (_server, verifier) = verifier_with_jwks(vec![jwk_json("kid-a", &public)]).await;
+
+    let mut by_10 = good_claims();
+    by_10.exp = now() - 10;
+    let err = verifier
+        .verify(&sign(&private, "kid-a", &by_10))
+        .await
+        .expect_err("expired 10 s ago with a 5 s leeway must be refused");
+    assert!(matches!(err, OidcVerifyError::Expired(_)), "{err:?}");
+
+    let mut by_2 = good_claims();
+    by_2.exp = now() - 2;
+    verifier
+        .verify(&sign(&private, "kid-a", &by_2))
+        .await
+        .expect("positive control: expired 2 s ago is inside the 5 s leeway and must verify");
+}
+
+#[test]
+fn the_binarys_config_path_sets_the_leeway_from_the_env_var() {
+    let config = configure_leeway_from_env_once();
+    assert_eq!(config.oidc_clock_skew_secs, 5, "KUBECLAW_OIDC_CLOCK_SKEW_SECS=5 parses into the config");
+    // The binary must make that call after loading the config and before it builds its first verifier.
+    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/bin/kubeclaw-coordinator.rs")).unwrap();
+    let apply = src.find("config.apply_oidc_clock_skew()").expect("the binary applies the configured leeway");
+    let load = src.find("CoordinatorConfig::from_env()").expect("the binary loads the config");
+    let first_verifier = src.find("OidcVerifier::new(").expect("the binary builds a verifier");
+    assert!(load < apply && apply < first_verifier, "from_env ({load}) < apply ({apply}) < first OidcVerifier::new ({first_verifier})");
+}
+
 #[tokio::test]
 async fn an_unreachable_or_failing_jwks_is_unavailable_not_invalid() {
     let (private, _public) = rsa_keypair();
