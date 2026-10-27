@@ -15,7 +15,7 @@ pub mod device;
 
 mod adoption;
 #[allow(unused_imports)]
-pub use adoption::{keyring_adoption, BringUpReason, KeyringDecision, RolloutStatus, KEYRING_MARKER};
+pub use adoption::{adopt_needs_settle, keyring_adoption, BringUpReason, KeyringDecision, RolloutStatus, KEYRING_MARKER};
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -2658,8 +2658,24 @@ fn read_signing_secret() -> Result<Option<(Option<String>, Option<KeyRing>)>> {
     Ok(Some((marker, ring)))
 }
 
+/// On the adopt path: waits (via `wait_for_rollout_stable`) only when `adopt_needs_settle` says old pods linger.
+fn settle_if_pods_linger(name: &str, selector: &str, replicas: i64, rollout_timeout: Duration) -> Result<()> {
+    let raw = kubectl(&["-n", NAMESPACE, "get", "pods", "-l", selector, "-o", "json"])
+        .with_context(|| format!("listing the {name} pods"))?;
+    let v: serde_json::Value = serde_json::from_str(&raw).with_context(|| format!("parsing the {name} pod list"))?;
+    let items = v["items"].as_array().cloned().unwrap_or_default();
+    let terminating = items.iter().filter(|p| !p["metadata"]["deletionTimestamp"].is_null()).count();
+    if adopt_needs_settle(items.len(), terminating, replicas) {
+        wait_for_rollout_stable(name, selector, rollout_timeout, Duration::from_secs(60))
+            .with_context(|| format!("the {name} had lingering old pods that never finished terminating"))?;
+    }
+    Ok(())
+}
+
 /// Adopt the Secret's key when the cluster proves the running pods hold it (`keyring_adoption`), else the full bring-up. Either way
 /// the image CHECK is widened (D9), so the database is the same on both paths. No process-level cache: `shared_ring` adds that.
+/// Assumes serial e2e processes (one at a time, as `gate.sh` runs them): the Secret and the two Deployments are read non-atomically,
+/// and bring-up takes no cross-process lock.
 pub fn adopt_or_bring_up() -> Result<(KeyRing, KeyringDecision)> {
     with_housekeeping(|| {
         let (marker, ring) = read_signing_secret()?.unwrap_or((None, None));
@@ -2673,6 +2689,9 @@ pub fn adopt_or_bring_up() -> Result<(KeyRing, KeyringDecision)> {
         );
         match (decision, ring) {
             (KeyringDecision::Adopt, Some(ring)) => {
+                // A complete rollout can still have an old-key pod Terminating (status counts skip it): settle first, only if so.
+                settle_if_pods_linger("broker", "app=broker", b_roll.replicas, Duration::from_secs(120))?;
+                settle_if_pods_linger("coordinator", "app=coordinator", c_roll.replicas, Duration::from_secs(180))?;
                 relax_tool_image_check_for_local_images()?;
                 Ok((ring, decision))
             }

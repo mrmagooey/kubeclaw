@@ -64,3 +64,10 @@ pub fn keyring_adoption(
     }
     KeyringDecision::Adopt
 }
+
+/// After an `Adopt` decision: do the pods of one Deployment still need settling? A Deployment's status counts do not include pods being
+/// deleted, so a "complete" rollout can still have an old-key pod `Terminating` that answers the Service. True (wait, then adopt) when any
+/// pod has a deletionTimestamp or there are more pods than replicas; false (adopt now) otherwise, so the fast path stays fast.
+pub fn adopt_needs_settle(pod_count: usize, terminating: usize, replicas: i64) -> bool {
+    terminating > 0 || (pod_count as i64) > replicas
+}

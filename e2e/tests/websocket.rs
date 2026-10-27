@@ -22,10 +22,11 @@
 //!
 //! Run with `--test-threads=1` (the same requirement every other file in
 //! this directory documents, e.g. `turn.rs`/`install_e2e.rs`): both tests
-//! here call `bring_up_broker_and_coordinator()`, which restarts the
-//! shared `broker`/`coordinator` Deployments and reseeds the shared
-//! signing key -- a second test running concurrently against the SAME
-//! live cluster would race that reseed/restart.
+//! here call `adopt_or_bring_up()`, which adopts the cluster's signing key
+//! or, when the generation marker does not prove the running pods hold it,
+//! reseeds it and restarts the shared `broker`/`coordinator` Deployments
+//! -- a second test running concurrently against the SAME live cluster
+//! would race that reseed/restart.
 mod support;
 
 use std::io::{Read, Write};

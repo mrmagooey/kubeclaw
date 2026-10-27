@@ -57,8 +57,9 @@
 //!    broker/coordinator actually loaded (`keyring()` below), naming
 //!    `tunnel-echo` in `creds` -- the shape a real tool Job's token has.
 //! 6. **Harness bring-up.** `keyring()` calls
-//!    `support::bring_up_broker_and_coordinator`, the one helper that seeds
-//!    the shared `broker-signing-key` Secret and restarts both Deployments
+//!    `support::adopt_or_bring_up`, the one helper that adopts the
+//!    cluster's `broker-signing-key` (when the generation marker proves the
+//!    running pods hold it) or else seeds it and rolls both Deployments
 //!    off it -- never created by hand here.
 //! 7. **Negative-control shape.** The spec's e2e bullet reads "a tool Job
 //!    granted the same entry id cannot [open a tunnel]". A real tool Job
