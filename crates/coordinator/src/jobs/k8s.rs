@@ -3466,6 +3466,7 @@ mod spec_tests {
         );
         assert_eq!(pod["volumes"].as_array().unwrap().last().unwrap()["name"], "shm");
     }
+
     #[test]
     fn effective_scratch_mib_table() {
         // (requested, ceiling, effective): the default is 256; the explicit value wins below the ceiling; the ceiling wins above.
