@@ -46,8 +46,6 @@ fn scrub(text: &str) -> String {
 }
 
 const INTERNAL_HEADER: &str = "x-kubeclaw-internal-token";
-const POLICY_CM: &str = "kubeclaw-service-policy";
-const POLICY_JSON: &str = r#"{"host_patterns":["*.acme.test"],"ports":[8443],"max_services_per_user":3,"allow_private_cidrs":["192.168.58.13/32"]}"#;
 const ADMIN_USER: &str = "ssb-admin";
 const ADMIN_PW: &str = "ssb-admin-pw-e2e";
 /// The widest set a user could be granted; the per-user roles below decide who actually holds what.
@@ -334,102 +332,39 @@ fn sweep(s: &Ssb) {
     }
 }
 
-/// Created by `prep`: on drop (also on panic) sweeps the suite's leftovers, then puts the cluster back to what every other suite
-/// expects: backend `file` on BOTH deployments and the policy ConfigMap present.
-struct RestoreCluster(&'static Ssb);
-impl Drop for RestoreCluster {
+/// Created by `prep`: on drop (also on panic) sweeps the suite's leftovers. It does NOT flip the backend or the policy back: every
+/// test sets what it needs (`prep`), and `zz_restore_default_cluster` restores the default once, at the end.
+struct SweepGuard(&'static Ssb);
+impl Drop for SweepGuard {
     fn drop(&mut self) {
         sweep(self.0);
-        if let Err(e) = ensure_backend("file").and_then(|()| ensure_policy(self.0, true)) {
-            eprintln!("RESTORE FAILED (the cluster may be left on a non-default backend or without the policy): {e:#}");
-        }
     }
 }
 
-// ---------- backend and policy switches ----------
+// ---------- backend and policy switches (the shared bodies live in support/backend.rs) ----------
 
-fn backend_of(deployment: &str) -> Result<String> {
-    Ok(kubectl(&[
-        "-n",
-        NAMESPACE,
-        "get",
-        &format!("deployment/{deployment}"),
-        "-o",
-        r#"jsonpath={.spec.template.spec.containers[0].env[?(@.name=="KUBECLAW_SECRET_BACKEND")].value}"#,
-    ])?
-    .trim()
-    .to_string())
-}
-
-/// The backend BOTH deployments run, or `None` when they disagree (a half-finished flip): the caller then re-applies.
-fn current_backend() -> Result<Option<String>> {
-    let (broker, coordinator) = (backend_of("broker")?, backend_of("coordinator")?);
-    Ok((broker == coordinator).then_some(broker))
+/// After a coordinator restart the admin port-forward is dead and the vehicle detached until it reconnects.
+fn after_restart() -> Result<()> {
+    refresh_admin()?;
+    support::await_vehicle(ssb().dev, WHO_A)
 }
 
 fn ensure_backend(name: &str) -> Result<()> {
-    if current_backend()?.as_deref() == Some(name) {
-        return Ok(());
-    }
-    // BOTH sides: the coordinator reads the backend only to refuse external references the broker could not read.
-    for d in ["broker", "coordinator"] {
-        kubectl(&["-n", NAMESPACE, "set", "env", &format!("deployment/{d}"), &format!("KUBECLAW_SECRET_BACKEND={name}")])?;
-    }
-    for d in ["broker", "coordinator"] {
-        wait_for_rollout_stable(d, &format!("app={d}"), Duration::from_secs(180), Duration::from_secs(90))
-            .with_context(|| format!("switching {d} to the {name} backend"))?;
-    }
-    // A coordinator restart kills the admin port-forward and detaches the vehicle until it reconnects.
-    refresh_admin()?;
-    await_vehicle(ssb())
+    support::ensure_backend(name, &after_restart)
 }
 
-fn policy_present() -> Result<bool> {
-    Ok(!kubectl(&["-n", NAMESPACE, "get", "configmap", POLICY_CM, "--ignore-not-found", "-o", "name"])?.trim().is_empty())
+fn ensure_policy(present: bool) -> Result<()> {
+    support::ensure_policy(present, &after_restart)
 }
 
-/// The policy file is read at start: creating or deleting the ConfigMap takes effect after both processes restart.
-fn ensure_policy(s: &Ssb, present: bool) -> Result<()> {
-    if policy_present()? == present {
-        return Ok(());
-    }
-    if present {
-        let yaml = format!(
-            "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {POLICY_CM}\ndata:\n  policy.json: |\n    {POLICY_JSON}\n"
-        );
-        kubectl_apply_in(NAMESPACE, &yaml)?;
-    } else {
-        kubectl(&["-n", NAMESPACE, "delete", "configmap", POLICY_CM])?;
-    }
-    for d in ["coordinator", "broker"] {
-        restart_deployment_and_wait_stable(d, &format!("app={d}"))?;
-    }
-    // A coordinator restart kills the admin port-forward and detaches the vehicle until it reconnects.
-    refresh_admin()?;
-    await_vehicle(s)
-}
-
-fn await_vehicle(s: &Ssb) -> Result<()> {
-    for _ in 0..18 {
-        let conv = unique("conv-ssb-warm");
-        let after = s.dev.vehicle.last_seq()?;
-        let _ = s.dev.vehicle.post_inbound(&json!({
-            "native_identity": WHO_A, "conversation_ref": conv, "text": "warm-up", "kind": "direct", "message_id": unique("w")
-        }));
-        if s.dev.vehicle.wait_reply(&conv, after, Duration::from_secs(10)).is_ok() {
-            return Ok(());
-        }
-    }
-    bail!("the device vehicle never re-attached to the coordinator after its restart")
-}
-
-/// Every test starts here: policy present, the named backend selected, the suite's leftovers swept.
-fn prep(backend: &str) -> Result<(&'static Ssb, RestoreCluster)> {
+/// Every test starts here: policy present, the named backend selected, the suite's leftovers swept. Both switches are no-ops when the
+/// cluster is already in that state.
+fn prep(backend: &str) -> Result<(&'static Ssb, SweepGuard)> {
     let s = ssb();
-    ensure_policy(s, true)?;
+    ensure_policy(true)?;
     ensure_backend(backend)?;
     sweep(s);
-    Ok((s, RestoreCluster(s)))
+    Ok((s, SweepGuard(s)))
 }
 
 // ---------- backend-specific access (out-of-band, as an operator or an attacker with backend access would) ----------
@@ -632,7 +567,7 @@ fn operator_descriptor(svc_id: &str, secret: SvcSecret) -> SvcDescriptor {
 /// the boundary (host pattern, port, scheme, userinfo, IP literal, duplicate and bad names, forbidden header names) and
 /// `max_services_per_user` hold.
 #[test]
-fn mode_a_refuses_and_mode_c_accepts_inside_the_boundary() -> Result<()> {
+fn k8s_01_mode_a_refuses_and_mode_c_accepts_inside_the_boundary() -> Result<()> {
     let (s, _g) = prep("kubernetes")?;
     let conv = unique("conv-modes");
     let url = acme_url();
@@ -679,7 +614,7 @@ fn mode_a_refuses_and_mode_c_accepts_inside_the_boundary() -> Result<()> {
 /// Mode B: pending, keyable before approval, not usable until approved; approval delivers ONE notice to the proposing conversation
 /// and makes it usable; a rejected service is never usable.
 #[test]
-fn mode_b_is_pending_until_approved_then_notified_and_usable() -> Result<()> {
+fn k8s_02_mode_b_is_pending_until_approved_then_notified_and_usable() -> Result<()> {
     let (s, _g) = prep("kubernetes")?;
     set_mode(&s.uid_a, "a", Mode::B)?;
     let conv = unique("conv-modeb");
@@ -895,14 +830,14 @@ fn shared_and_external(s: &'static Ssb, backend: Backend) -> Result<()> {
 }
 
 #[test]
-fn core_flow_on_the_kubernetes_backend() -> Result<()> {
+fn k8s_03_core_flow_on_the_kubernetes_backend() -> Result<()> {
     core_flow(Backend::Kubernetes)
 }
 
 /// Credential positions on a user service (docs/specs/2026-10-21-v2-credential-positions.md): `query:` and `json:` through the
 /// real coordinator, tool Job and broker, against the https go-httpbin fixture.
 #[test]
-fn query_and_json_positions_work_on_a_user_service() -> Result<()> {
+fn k8s_04_query_and_json_positions_work_on_a_user_service() -> Result<()> {
     ensure_control_plane()?;
     let (s, _g) = prep(Backend::Kubernetes.name())?;
     set_mode(&s.uid_a, "a", Mode::C)?;
@@ -947,14 +882,14 @@ fn query_and_json_positions_work_on_a_user_service() -> Result<()> {
 }
 
 #[test]
-fn core_flow_on_the_vault_backend() -> Result<()> {
+fn a0_vault_01_core_flow_on_the_vault_backend() -> Result<()> {
     core_flow(Backend::Vault)
 }
 
 /// P1 in a group: refused, stored nowhere, no model turn, no trace in the database or logs; mixed case and leading whitespace/newlines
 /// are consumed too. Positive control: the same service is keyed from a DM afterwards.
 #[test]
-fn p1_secret_in_a_group_is_refused_and_never_reaches_the_model() -> Result<()> {
+fn k8s_05_p1_secret_in_a_group_is_refused_and_never_reaches_the_model() -> Result<()> {
     let (s, _g) = prep("kubernetes")?;
     set_mode(&s.uid_a, "a", Mode::C)?;
     s.add_service(WHO_A, &unique("conv-p1-add"), "grp", &acme_url(), "bearer")?;
@@ -982,7 +917,7 @@ fn p1_secret_in_a_group_is_refused_and_never_reaches_the_model() -> Result<()> {
 /// An operator template ("each user supplies a key"): not keyed -> "needs your key"; keyed -> works; another user is not keyed;
 /// deleting the template deletes every user's key. No `services:*` grant is needed to use a template (mode A user).
 #[test]
-fn template_needs_your_key_then_works_and_cascades() -> Result<()> {
+fn k8s_06_template_needs_your_key_then_works_and_cascades() -> Result<()> {
     let (s, _g) = prep("kubernetes")?;
     set_mode(&s.uid_a, "a", Mode::A)?;
     set_mode(&s.uid_b, "b", Mode::A)?;
@@ -1012,7 +947,7 @@ fn template_needs_your_key_then_works_and_cascades() -> Result<()> {
 /// P6: a service whose host resolves to a cluster IP (inside KUBECLAW_INTERNAL_RANGES) or to private space that the policy does not
 /// admit is denied by the broker (`destination_denied`), whatever the policy says about the NAME. Control: the admitted fixture works.
 #[test]
-fn p6_cluster_and_private_addresses_are_denied() -> Result<()> {
+fn k8s_07_p6_cluster_and_private_addresses_are_denied() -> Result<()> {
     let (s, _g) = prep("kubernetes")?;
     set_mode(&s.uid_a, "a", Mode::C)?;
     let conv = unique("conv-p6");
@@ -1034,7 +969,7 @@ fn p6_cluster_and_private_addresses_are_denied() -> Result<()> {
 /// an external secret on a user-owned descriptor, a key that is not the service id, and a descriptor naming another host (the stored
 /// binding says api.acme.test) are all refused; client `Authorization`/`X-Api-Key`/`Host` are dropped or replaced.
 #[test]
-fn p4_p3_forged_descriptors_are_refused_and_client_headers_are_stripped() -> Result<()> {
+fn k8s_08_p4_p3_forged_descriptors_are_refused_and_client_headers_are_stripped() -> Result<()> {
     let (s, _g) = prep("kubernetes")?;
     set_mode(&s.uid_a, "a", Mode::C)?;
     let conv = unique("conv-p4");
@@ -1152,7 +1087,7 @@ spec:
 /// P7: a workload pod cannot reach broker:8444 (control: it reaches 8443); `secret-admin` tokens are refused on 8443 and other tokens
 /// on 8444; a replayed `secret-admin` token and one with the wrong `op` are refused (control: a fresh, correct one writes).
 #[test]
-fn p7_workloads_cannot_reach_8444_and_token_types_are_port_bound() -> Result<()> {
+fn k8s_09_p7_workloads_cannot_reach_8444_and_token_types_are_port_bound() -> Result<()> {
     let (s, _g) = prep("kubernetes")?;
     let (s8444, s8443) = probe_broker_ports()?;
     ensure!(s8443 != "000", "control: a workload must reach broker:8443 (got {s8443})");
@@ -1207,7 +1142,7 @@ fn p7_workloads_cannot_reach_8444_and_token_types_are_port_bound() -> Result<()>
 
 /// P8: a scheduled turn is not DIRECT, so it mints no per-user credential. Control: the same call made interactively works.
 #[test]
-fn p8_scheduled_turns_get_no_per_user_credential() -> Result<()> {
+fn k8s_10_p8_scheduled_turns_get_no_per_user_credential() -> Result<()> {
     let (s, _g) = prep("kubernetes")?;
     set_mode(&s.uid_a, "a", Mode::C)?;
     let conv = unique("conv-p8");
@@ -1218,7 +1153,7 @@ fn p8_scheduled_turns_get_no_per_user_credential() -> Result<()> {
     ensure!(echoed_header(&echoed(&live)?, "Authorization") == bearer(&key), "control (interactive): {}", scrub(&live));
 
     let payload = format!("CALL_TOOL:{TOOL}:{}", json!({"service": "sched", "path": "/headers"}));
-    let at = (chrono::Utc::now() + chrono::Duration::seconds(40)).to_rfc3339();
+    let at = (chrono::Utc::now() + chrono::Duration::seconds(8)).to_rfc3339();
     let created = s.say(WHO_A, &conv, &format!("CALL_TOOL:kubeclaw/schedule_turn:{}", json!({"payload": payload, "at": at})))?;
     let schedule_id = first_json_object(&created.text)?["schedule_id"]
         .as_str()
@@ -1235,7 +1170,7 @@ fn p8_scheduled_turns_get_no_per_user_credential() -> Result<()> {
 
 /// A disabled user is refused (the turn and `/secret`); re-enabling restores service. Control before and after.
 #[test]
-fn disabled_user_is_refused() -> Result<()> {
+fn k8s_11_disabled_user_is_refused() -> Result<()> {
     struct Reenable;
     impl Drop for Reenable {
         fn drop(&mut self) {
@@ -1271,7 +1206,7 @@ fn disabled_user_is_refused() -> Result<()> {
 /// P10: with the boundary policy absent, modes B and C create nothing even with the grants, and an existing user service stops
 /// working (the broker refuses user-owned descriptors). Restoring the policy restores both.
 #[test]
-fn p10_policy_absent_refuses_modes_b_and_c_even_with_grants() -> Result<()> {
+fn k8s_12_p10_policy_absent_refuses_modes_b_and_c_even_with_grants() -> Result<()> {
     let (s, _g) = prep("kubernetes")?;
     let conv = unique("conv-p10");
     set_mode(&s.uid_a, "a", Mode::C)?;
@@ -1282,7 +1217,7 @@ fn p10_policy_absent_refuses_modes_b_and_c_even_with_grants() -> Result<()> {
     ensure!(echoed_header(&echoed(&live)?, "Authorization") == bearer(&key), "control (policy present): {}", scrub(&live));
     ensure!(s.service_count(&s.uid_a)? == 1, "one service before the policy goes away");
 
-    ensure_policy(s, false)?;
+    ensure_policy(false)?;
     for mode in [Mode::B, Mode::C] {
         set_mode(&s.uid_a, "a", mode)?;
         s.add_service(WHO_A, &conv, "p10new", &acme_url(), "bearer")?;
@@ -1295,7 +1230,7 @@ fn p10_policy_absent_refuses_modes_b_and_c_even_with_grants() -> Result<()> {
         scrub(&dead)
     );
 
-    ensure_policy(s, true)?;
+    ensure_policy(true)?;
     let back = s.call(WHO_A, &conv, "p10ctl", json!({"path": "/headers"}))?;
     ensure!(echoed_header(&echoed(&back)?, "Authorization") == bearer(&key), "control (policy restored): {}", scrub(&back));
     s.add_service(WHO_A, &conv, "p10new", &acme_url(), "bearer")?;
@@ -1303,7 +1238,7 @@ fn p10_policy_absent_refuses_modes_b_and_c_even_with_grants() -> Result<()> {
     Ok(())
 }
 
-/// The `file` backend is read-only for managed secrets (it is the cluster default, so `RestoreCluster` leaves the broker on it):
+/// The `file` backend is read-only for managed secrets (it is the cluster default, so `zz_restore_default_cluster` returns the broker to it):
 /// - admin `secret set` (the CLI prints the `backend_read_only` condition as "read-only") and a user paste are refused and store
 ///   nothing;
 /// - every way to create a service that needs a managed key (the `service_add` tool, `service add --per-user`, `service add
@@ -1311,7 +1246,7 @@ fn p10_policy_absent_refuses_modes_b_and_c_even_with_grants() -> Result<()> {
 /// - a service created on `kubernetes` and then orphaned by a switch to `file` can still be removed: `service_remove` completes
 ///   and the row is gone (the live F1 regression check: the file backend answers every delete with `backend_read_only`).
 #[test]
-fn file_backend_answers_backend_read_only() -> Result<()> {
+fn k8s_13_file_backend_answers_backend_read_only() -> Result<()> {
     const REFUSED: &str = "this deployment cannot store keys";
     let (s, _g) = prep("kubernetes")?;
     set_mode(&s.uid_a, "a", Mode::C)?;
@@ -1468,5 +1403,21 @@ fn file_backend_answers_backend_read_only() -> Result<()> {
         psql_scalar(&format!("SELECT status FROM service WHERE id = '{id}'"))?
     );
     assert_absent_from_postgres(&key)?;
+    Ok(())
+}
+
+/// Runs last (name order at --test-threads=1): puts the cluster back to what every other suite expects. A killed run is healed by the
+/// next non-owner binary's `ensure_control_plane`.
+#[test]
+fn zz_restore_default_cluster() -> Result<()> {
+    let s = ssb();
+    sweep(s);
+    ensure_backend("file")?;
+    ensure_policy(true)?;
+    ensure!(
+        support::current_backend()?.as_deref() == Some("file"),
+        "post-condition: both deployments must run the file backend"
+    );
+    ensure!(support::policy_present()?, "post-condition: the boundary policy ConfigMap must be present");
     Ok(())
 }

@@ -149,7 +149,9 @@ fn every_name_in_the_data_files_is_an_existing_file() {
         let stem = line.split_whitespace().nth(1).unwrap();
         assert!(all.contains(stem) || stem == "support", "baseline names {stem}");
     }
-    // Task 3 adds the BACKEND_OWNER_BINARIES existence check here (the constant does not exist yet).
+    for owner in support::BACKEND_OWNER_BINARIES {
+        assert!(all.contains(*owner), "BACKEND_OWNER_BINARIES names {owner}, which is not a file in e2e/tests");
+    }
 }
 
 #[test]

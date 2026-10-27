@@ -197,117 +197,28 @@ fn set_ceiling(add: &[&str], remove: &[&str]) -> Result<()> {
     out.map(|_| ())
 }
 
-// ---------- backend and policy switches (as secret_backends.rs) ----------
+// ---------- backend and policy switches (the shared bodies live in support/backend.rs) ----------
 
-const POLICY_CM: &str = "kubeclaw-service-policy";
-const POLICY_JSON: &str = r#"{"host_patterns":["*.acme.test"],"ports":[8443],"max_services_per_user":3,"allow_private_cidrs":["192.168.58.13/32"]}"#;
-
-fn backend_of(deployment: &str) -> Result<String> {
-    Ok(kubectl(&[
-        "-n",
-        NAMESPACE,
-        "get",
-        &format!("deployment/{deployment}"),
-        "-o",
-        r#"jsonpath={.spec.template.spec.containers[0].env[?(@.name=="KUBECLAW_SECRET_BACKEND")].value}"#,
-    ])?
-    .trim()
-    .to_string())
-}
-
-/// The backend BOTH deployments run, or `None` when they disagree (a half-finished flip): the caller then re-applies.
-fn current_backend() -> Result<Option<String>> {
-    let (broker, coordinator) = (backend_of("broker")?, backend_of("coordinator")?);
-    Ok((broker == coordinator).then_some(broker))
+/// After a coordinator restart the admin port-forward is dead and the vehicle detached until it reconnects.
+fn after_restart() -> Result<()> {
+    refresh_admin()?;
+    support::await_vehicle(device_env(), ACI_A)
 }
 
 fn ensure_backend(name: &str) -> Result<()> {
-    if current_backend()?.as_deref() == Some(name) {
-        return Ok(());
-    }
-    for d in ["broker", "coordinator"] {
-        kubectl(&[
-            "-n",
-            NAMESPACE,
-            "set",
-            "env",
-            &format!("deployment/{d}"),
-            &format!("KUBECLAW_SECRET_BACKEND={name}"),
-        ])?;
-    }
-    for d in ["broker", "coordinator"] {
-        wait_for_rollout_stable(
-            d,
-            &format!("app={d}"),
-            Duration::from_secs(180),
-            Duration::from_secs(90),
-        )
-        .with_context(|| format!("switching {d} to the {name} backend"))?;
-    }
-    // A coordinator restart kills the admin port-forward and detaches the vehicle until it reconnects.
-    refresh_admin()?;
-    await_vehicle()
+    support::ensure_backend(name, &after_restart)
 }
 
-fn policy_present() -> Result<bool> {
-    Ok(!kubectl(&[
-        "-n",
-        NAMESPACE,
-        "get",
-        "configmap",
-        POLICY_CM,
-        "--ignore-not-found",
-        "-o",
-        "name",
-    ])?
-    .trim()
-    .is_empty())
-}
-
-/// The policy file is read at start: creating or deleting the ConfigMap takes effect after both processes restart.
 fn ensure_policy(present: bool) -> Result<()> {
-    if policy_present()? == present {
-        return Ok(());
-    }
-    if present {
-        let yaml = format!("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {POLICY_CM}\ndata:\n  policy.json: |\n    {POLICY_JSON}\n");
-        kubectl_apply_in(NAMESPACE, &yaml)?;
-    } else {
-        kubectl(&["-n", NAMESPACE, "delete", "configmap", POLICY_CM])?;
-    }
-    for d in ["coordinator", "broker"] {
-        restart_deployment_and_wait_stable(d, &format!("app={d}"))?;
-    }
-    refresh_admin()?;
-    await_vehicle()
-}
-
-/// Waits until the device vehicle has re-attached to the restarted coordinator (any reply to a warm-up message will do).
-fn await_vehicle() -> Result<()> {
-    let dev = device_env();
-    for _ in 0..18 {
-        let conv = unique("conv-ucr-warm");
-        let after = dev.vehicle.last_seq()?;
-        let _ = dev.vehicle.post_inbound(&json!({
-            "native_identity": ACI_A, "conversation_ref": conv, "text": "warm-up", "kind": "direct", "message_id": unique("w")
-        }));
-        if dev
-            .vehicle
-            .wait_reply(&conv, after, Duration::from_secs(10))
-            .is_ok()
-        {
-            return Ok(());
-        }
-    }
-    anyhow::bail!("the device vehicle never re-attached to the coordinator after its restart")
+    support::ensure_policy(present, &after_restart)
 }
 
 // ---------- environment ----------
 
 struct Env {
     uid_a: String,
-    /// Declared before `_serial`, so the cluster is restored while the suite still holds the lock.
-    _restore: Restore,
+    /// Declared before `_serial`, so the sweep runs while the suite still holds the lock.
+    _restore: SweepOnly,
     _serial: std::sync::MutexGuard<'static, ()>,
 }
 
@@ -365,8 +276,8 @@ fn env() -> Result<Env> {
     let uid_b = fresh_user(USER_B, ACI_B)?;
     // A per-user template stores keys, which the default `file` backend cannot: switch both deployments to `kubernetes` (and make
     // sure the boundary policy ConfigMap, which allows the private acme upstream, is present), as secret_backends.rs `prep` does.
-    // The guard restores `file` on every exit from here on, including an error or a panic below.
-    let restore = Restore;
+    // The switches are no-ops when the cluster is already there; `zz_restore_default_cluster` puts `file` back once, at the end.
+    let restore = SweepOnly;
     ensure_policy(true)?;
     ensure_backend("kubernetes")?;
     ext_ready()?;
@@ -436,28 +347,12 @@ fn sweep() {
     }
 }
 
-/// On drop (also on panic): sweep, and put `external` back to NO declaration so later suites inherit none.
-struct Restore;
-impl Drop for Restore {
+/// On drop (also on panic): sweep this suite's rows. The backend, policy, ceiling grants and `external`'s declaration stay as the
+/// next test needs them (every `env()` sets its own); `zz_restore_default_cluster` puts them back once.
+struct SweepOnly;
+impl Drop for SweepOnly {
     fn drop(&mut self) {
         sweep();
-        if let Err(e) = ensure_backend("file")
-            .and_then(|()| ensure_policy(true))
-            .and_then(|()| set_ceiling(&[], CEILING))
-        {
-            eprintln!("RESTORE FAILED (the cluster may be left on a non-default backend, without the policy, or with the #118 ceiling grants): {e:#}");
-        }
-        let f = tmp_json("restore", &external_manifest(&[]));
-        let _ = admin_run(
-            &[
-                "registry",
-                "put",
-                "capability",
-                "--file",
-                f.to_str().unwrap(),
-            ],
-            None,
-        );
     }
 }
 
@@ -546,7 +441,7 @@ fn a_scheduled_turn_as_the_keyed_user_is_refused_before_any_request() -> Result<
     );
 
     let payload = format!("CALL_TOOL:{CAP}__user_service:{{}}");
-    let at = (chrono::Utc::now() + chrono::Duration::seconds(40)).to_rfc3339();
+    let at = (chrono::Utc::now() + chrono::Duration::seconds(8)).to_rfc3339();
     let created = say_kind(
         WHO_A,
         &conv,
@@ -773,7 +668,7 @@ fn an_on_turn_pre_hook_gets_the_header_and_user_services_on_a_direct_turn_and_ne
 
     // SCHEDULED turn (never direct): the hook still ran, with no header and no user_services
     let payload = "hello scheduled hook";
-    let at = (chrono::Utc::now() + chrono::Duration::seconds(40)).to_rfc3339();
+    let at = (chrono::Utc::now() + chrono::Duration::seconds(8)).to_rfc3339();
     let created = say_kind(
         WHO_A,
         &conv,
@@ -805,5 +700,54 @@ fn an_on_turn_pre_hook_gets_the_header_and_user_services_on_a_direct_turn_and_ne
         "a scheduled turn must not carry the credentials: {}",
         fired.text
     );
+    Ok(())
+}
+
+/// Runs last (name order at --test-threads=1): the old per-test `Restore` work, once. Everything `Restore::drop` restored: backend
+/// `file`, the policy PRESENT, the #118 ceiling grants (`set_ceiling(&[], CEILING)`), and `external` back to NO declaration.
+/// It ends with a post-condition so a restore that silently failed fails the run instead of poisoning the next file.
+#[test]
+fn zz_restore_default_cluster() -> Result<()> {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    ensure_control_plane()?;
+    let _ring = shared_ring();
+    configured()?;
+    let _dev = device_env();
+    refresh_admin()?;
+    sweep();
+    ensure_backend("file")?;
+    ensure_policy(true)?;
+    set_ceiling(&[], CEILING)?;
+    set_ceiling(&[], &["capability:echo"])?;
+    let f = tmp_json("restore", &external_manifest(&[]));
+    let (ok, out, err) = admin_run(&["registry", "put", "capability", "--file", f.to_str().unwrap()], None)?;
+    let _ = std::fs::remove_file(&f);
+    ensure!(ok, "putting `external` back to no declaration: {out} {err}");
+
+    // post-conditions
+    ensure!(support::current_backend()?.as_deref() == Some("file"), "post-condition: both deployments must run the file backend");
+    ensure!(support::policy_present()?, "post-condition: the boundary policy ConfigMap must be present");
+    let role: Value = serde_json::from_str(&admin_ok(&["role", "get", "attested-ceiling"])?)?;
+    let granted: Vec<String> = role["permissions"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter(|p| p["verb"] == "invoke")
+        .filter_map(|p| p["resource"].as_str().map(str::to_string))
+        .collect();
+    for g in CEILING.iter().chain(&["capability:echo"]) {
+        ensure!(!granted.iter().any(|r| r == g), "post-condition: attested-ceiling still grants {g}");
+    }
+    for name in [CAP, "echo"] {
+        let (ok, out, err) = admin_run(&["registry", "get", "capability", "--name", name], None)?;
+        if !ok {
+            ensure!(err.contains("not found:") && name == "echo", "post-condition: reading capability {name}: {err}");
+            continue;
+        }
+        let m: Value = serde_json::from_str(&out)?;
+        let uc = m["user_credentials"].as_array().map(|a| a.len()).unwrap_or(0);
+        ensure!(uc == 0, "post-condition: capability {name} still declares {uc} user credential(s)");
+    }
     Ok(())
 }

@@ -13,6 +13,13 @@
 
 pub mod device;
 
+mod backend;
+#[allow(unused_imports)]
+pub use backend::{
+    await_vehicle, current_backend, current_exe_stem, ensure_backend, ensure_policy, exe_stem_of, heal_default_backend, is_backend_owner,
+    policy_present, should_heal, BACKEND_OWNER_BINARIES, POLICY_CM, POLICY_JSON,
+};
+
 mod adoption;
 #[allow(unused_imports)]
 pub use adoption::{adopt_needs_settle, keyring_adoption, BringUpReason, KeyringDecision, RolloutStatus, KEYRING_MARKER};
@@ -459,8 +466,8 @@ fn ensure_control_plane_inner() -> Result<()> {
 }
 
 /// The one-per-process housekeeping around a control-plane readiness step, in this order: SWEEP (probe pods left by dead runs; filled by
-/// Task 3/5 of the test-speed plan), then `ready` (readiness / bring-up), then HEAL (restore the default secret backend a crashed
-/// owner file left changed; filled by Task 5). Both `ensure_control_plane` and `adopt_or_bring_up` go through here, so every
+/// Task 3/5 of the test-speed plan), then `ready` (readiness / bring-up), then HEAL (restore the default secret backend and policy a crashed
+/// owner file left changed; owner binaries are excluded). Both `ensure_control_plane` and `adopt_or_bring_up` go through here, so every
 /// binary that touches the control plane gets it exactly once whichever door it enters by.
 fn with_housekeeping<T>(ready: impl FnOnce() -> Result<T>) -> Result<T> {
     use std::sync::OnceLock;
@@ -471,8 +478,15 @@ fn with_housekeeping<T>(ready: impl FnOnce() -> Result<T>) -> Result<T> {
         .clone()
         .map_err(|e| anyhow::anyhow!("sweeping stale probe pods: {e}"))?;
     let out = ready()?;
+    // Owner binaries (secret_backends, capability_user_credentials) set the state they need themselves and never heal.
     HEALED
-        .get_or_init(|| heal_default_backend().map_err(|e| format!("{e:#}")))
+        .get_or_init(|| {
+            if should_heal(&current_exe_stem()) {
+                heal_default_backend().map_err(|e| format!("{e:#}"))
+            } else {
+                Ok(())
+            }
+        })
         .clone()
         .map_err(|e| anyhow::anyhow!("healing the default secret backend: {e}"))?;
     Ok(out)
@@ -480,11 +494,6 @@ fn with_housekeeping<T>(ready: impl FnOnce() -> Result<T>) -> Result<T> {
 
 /// Deletes probe pods a killed earlier run left behind. No-op stub: Task 3/5 of docs/specs/2026-10-27-v2-test-speed.md fill it.
 fn sweep_stale_probe_pods() -> Result<()> {
-    Ok(())
-}
-
-/// Restores the default (file) secret backend when a crashed owner file left another one. No-op stub: Task 5 fills it.
-fn heal_default_backend() -> Result<()> {
     Ok(())
 }
 
