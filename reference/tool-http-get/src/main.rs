@@ -391,7 +391,6 @@ mod tests {
         let start = std::time::Instant::now();
         let err = client.get("http://10.255.255.1:81/").send().await.unwrap_err();
         let text = error_chain(&err);
-        eprintln!("connect failure text: {text}");
         assert!(start.elapsed() < Duration::from_secs(15), "took {:?}: {text}", start.elapsed());
         assert!(err.is_connect() || err.is_timeout(), "{text}");
     }
