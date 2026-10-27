@@ -1,7 +1,8 @@
 # Operator egress profiles (docs/specs/2026-10-26-v2-egress-profiles.md, section 4.2). Two profiles for the e2e:
 #  - e2e-direct binds `direct_get` (image tool-http-get:e2e) to cluster DNS. Its pods carry the label
 #    kubeclaw.io/egress-profile=e2e-direct, which the NetworkPolicy below selects.
-#  - e2e-mismatch binds `mismatch_get` to a DIFFERENT image than the one the test registers it with (P9: the call fails closed).
+#  - e2e-mismatch binds `mismatch_get` to a DIFFERENT image than the one the test registers it with (P9: the call
+#    fails closed).
 # `plain_get` is registered with the same image as direct_get and bound to nothing: the negative control.
 # The images carry no digest on purpose (the e2e images are local tags): the coordinator logs the P8 WARN for both.
 apiVersion: v1

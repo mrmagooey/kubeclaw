@@ -69,8 +69,8 @@ const TOKEN_HEADER: &str = "x-kubeclaw-token";
 /// GET happened, it just didn't succeed, and the model should see why.
 /// Only invocation-level problems (bad JSON in, missing token) are process
 /// failures (non-zero exit).
-/// Where a call goes. `Base` is the original path-addressed broker route (needs `HTTP_GET_BASE_URL`); `Url` is an absolute
-/// http(s) URL with no capability header (vehicle-only; reqwest applies `HTTPS_PROXY` to https only, so an http URL is
+/// Where a call goes. `Base` is the original path-addressed broker route (needs `HTTP_GET_BASE_URL`); `Url` is an
+/// absolute http(s) URL with no capability header (vehicle-only; reqwest applies `HTTPS_PROXY` to https only, so an http URL is
 /// always direct).
 #[derive(Debug, PartialEq, Eq)]
 enum Target {
@@ -383,10 +383,10 @@ mod tests {
         }
     }
 
-    /// A connect to a non-routable address fails within the connect timeout, with text containing "timed out" (or an
-    /// immediate network-unreachable error on hosts with no route), never the 30 s overall timeout.
+    /// A connect to an unreachable address fails fast (well under the 30 s overall timeout) with a connect or timeout
+    /// error. It does not prove the 10 s connect timeout itself: a host with no route fails at once.
     #[tokio::test]
-    async fn a_dropped_connect_fails_within_the_connect_timeout() {
+    async fn a_connect_to_an_unreachable_address_fails_fast() {
         let client = build_client(None).unwrap();
         let start = std::time::Instant::now();
         let err = client.get("http://10.255.255.1:81/").send().await.unwrap_err();
@@ -399,7 +399,8 @@ mod tests {
     #[test]
     fn build_client_accepts_no_ca_and_refuses_garbage() {
         assert!(build_client(None).is_ok());
-        // reqwest's rustls backend accepts a PEM with no certificates; a malformed certificate body is the real refusal.
+        // reqwest's rustls backend accepts a PEM with no certificates; a malformed certificate body is the real
+        // refusal.
         assert!(build_client(Some(
             "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
         ))
