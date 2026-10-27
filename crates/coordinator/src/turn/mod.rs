@@ -3717,6 +3717,8 @@ mod claims_site_tests {
             identity_claims: claims.map(|c| serde_json::from_value(c).unwrap()),
             background_deadline_seconds: None,
             scratch_mib: None,
+            run_as: None,
+            shm_mib: None,
         }
     }
 

@@ -405,6 +405,8 @@ mod tests {
             identity_claims: None,
             background_deadline_seconds: None,
             scratch_mib: None,
+            run_as: None,
+            shm_mib: None,
         }
     }
 

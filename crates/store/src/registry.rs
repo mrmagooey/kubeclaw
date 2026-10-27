@@ -169,6 +169,28 @@ pub struct BackgroundDecl {
     pub deadline_seconds: u32,
 }
 
+/// A tool's `run_as: { uid, gid }` declaration (docs/specs/2026-10-27-v2-tool-pod-small.md M1): the non-root ids the Job
+/// runs as, with `fsGroup` following the gid. Both are required and at least 1 (the schema and the table CHECKs).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RunAs {
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// The folded `run_as` column (`{"uid": n, "gid": n}` or NULL). A value that does not parse or carries a zero id (a hand
+/// edit that bypassed the CHECK) is ignored with a WARN: the Job then runs as 65532, never at a higher privilege.
+pub fn run_as_from_db(tool: &str, v: Option<serde_json::Value>) -> Option<RunAs> {
+    let v = v?;
+    match serde_json::from_value::<RunAs>(v.clone()) {
+        Ok(r) if r.uid >= 1 && r.gid >= 1 => Some(r),
+        _ => {
+            tracing::warn!(tool = ?tool, value = %v, "a tool row carries an invalid run_as; ignoring it");
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ToolManifest {
     pub name: String,
@@ -199,6 +221,13 @@ pub struct ToolManifest {
     /// Stored as submitted; the operator ceiling is applied at dispatch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scratch_mib: Option<u32>,
+    /// `run_as` (docs/specs/2026-10-27-v2-tool-pod-small.md 4.1): the non-root uid and gid the Job runs as; absent = 65532:65532.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_as: Option<RunAs>,
+    /// `shm_mib` (same spec): MiB of memory-backed `/dev/shm`; absent = the runtime default. Stored as submitted; the operator
+    /// ceiling is applied at dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shm_mib: Option<u32>,
 }
 
 /// Whether an `approval_tools` list gates the capability's own tool `raw`: `"*"` or an exact, case-sensitive item.
@@ -417,8 +446,8 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
             .await?;
     sqlx::query(
         "INSERT INTO tool_manifest
-            (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds, user_services, requires_approval, scratch_mib)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+            (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds, user_services, requires_approval, scratch_mib, run_as_uid, run_as_gid, shm_mib)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
          ON CONFLICT (name) DO UPDATE SET
             image = EXCLUDED.image, description = EXCLUDED.description,
             args_json_schema = EXCLUDED.args_json_schema, credentials = EXCLUDED.credentials,
@@ -427,7 +456,8 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
             identity_claims = EXCLUDED.identity_claims,
             background_deadline_seconds = EXCLUDED.background_deadline_seconds,
             user_services = EXCLUDED.user_services, requires_approval = EXCLUDED.requires_approval,
-            scratch_mib = EXCLUDED.scratch_mib",
+            scratch_mib = EXCLUDED.scratch_mib, run_as_uid = EXCLUDED.run_as_uid,
+            run_as_gid = EXCLUDED.run_as_gid, shm_mib = EXCLUDED.shm_mib",
     )
     .bind(&m.name)
     .bind(&m.image)
@@ -443,6 +473,9 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
     .bind(m.user_services)
     .bind(m.requires_approval)
     .bind(m.scratch_mib.map(i32::try_from).transpose()?)
+    .bind(m.run_as.map(|r| i32::try_from(r.uid)).transpose()?)
+    .bind(m.run_as.map(|r| i32::try_from(r.gid)).transpose()?)
+    .bind(m.shm_mib.map(i32::try_from).transpose()?)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -473,6 +506,8 @@ type ToolRow = (
     bool,
     bool,
     Option<i32>,
+    Option<serde_json::Value>,
+    Option<i32>,
 );
 
 fn tool_from_row(row: ToolRow) -> ToolManifest {
@@ -491,6 +526,8 @@ fn tool_from_row(row: ToolRow) -> ToolManifest {
         user_services,
         requires_approval,
         scratch_mib,
+        run_as,
+        shm_mib,
     ) = row;
     let uses = uses_from_db("tool", &name, uses);
     let identity_claims = identity_claims_from_db("tool", &name, identity_claims);
@@ -510,6 +547,15 @@ fn tool_from_row(row: ToolRow) -> ToolManifest {
             None
         }
     });
+    let run_as = run_as_from_db(&name, run_as);
+    // The table CHECK keeps shm_mib in 1..=65536; a value that is not (a hand edit) is loud, never silently a size.
+    let shm_mib = shm_mib.and_then(|n| match u32::try_from(n) {
+        Ok(v) if v >= 1 => Some(v),
+        _ => {
+            tracing::warn!(tool = ?name, value = n, "a tool row carries an out-of-range shm_mib; ignoring it");
+            None
+        }
+    });
     ToolManifest {
         name,
         image,
@@ -525,11 +571,14 @@ fn tool_from_row(row: ToolRow) -> ToolManifest {
         user_services,
         requires_approval,
         scratch_mib,
+        run_as,
+        shm_mib,
     }
 }
 
 const TOOL_COLUMNS: &str =
-    "name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds, user_services, requires_approval, scratch_mib";
+    "name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds, user_services, requires_approval, scratch_mib, \
+     CASE WHEN run_as_uid IS NULL THEN NULL ELSE jsonb_build_object('uid', run_as_uid, 'gid', run_as_gid) END AS run_as, shm_mib";
 
 pub async fn get_tool(pool: &PgPool, name: &str) -> anyhow::Result<Option<ToolManifest>> {
     let row: Option<ToolRow> = sqlx::query_as(&format!(

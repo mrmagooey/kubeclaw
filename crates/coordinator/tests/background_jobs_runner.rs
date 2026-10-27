@@ -144,6 +144,8 @@ fn tool_row() -> ToolManifestRow {
         identity_claims: None,
         background_deadline_seconds: Some(3600),
         scratch_mib: None,
+        run_as: None,
+        shm_mib: None,
     }
 }
 

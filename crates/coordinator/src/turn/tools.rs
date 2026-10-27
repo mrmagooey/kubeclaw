@@ -326,7 +326,16 @@ type ToolManifestSqlRow = (
     bool,
     bool,
     Option<i32>,
+    Option<String>,
+    Option<i32>,
 );
+
+/// The text form of the folded `run_as` column -> `RunAs`. Text that is not JSON becomes `Null`, which the store's
+/// `run_as_from_db` rejects with the WARN; a zero id is rejected the same way, so the Job falls back to 65532.
+fn run_as_from_db(tool: &str, text: &str) -> Option<kubeclaw_store::registry::RunAs> {
+    let v = serde_json::from_str::<serde_json::Value>(text).unwrap_or(serde_json::Value::Null);
+    kubeclaw_store::registry::run_as_from_db(tool, Some(v))
+}
 
 /// JSONB columns are fetched cast to `::text` and parsed with `serde_json`
 /// here, rather than via sqlx's `Json<T>` support, so this module needs no
@@ -335,7 +344,9 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
     let rows: Vec<ToolManifestSqlRow> = sqlx::query_as(
         r#"SELECT name, image, description, args_json_schema::text, credentials,
                   resources::text, timeout_seconds, needs_workspace, uses::text,
-                  identity_claims::text, background_deadline_seconds, user_services, requires_approval, scratch_mib
+                  identity_claims::text, background_deadline_seconds, user_services, requires_approval, scratch_mib,
+                  (CASE WHEN run_as_uid IS NULL THEN NULL ELSE jsonb_build_object('uid', run_as_uid, 'gid', run_as_gid) END)::text,
+                  shm_mib
            FROM tool_manifest"#,
     )
     .fetch_all(pool)
@@ -358,6 +369,8 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                 user_services,
                 requires_approval,
                 scratch_mib,
+                run_as_text,
+                shm_mib,
             )| {
                 let uses = kubeclaw_store::registry::uses_from_db(
                     "tool",
@@ -371,10 +384,13 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                         .map(|t| serde_json::from_str(&t))
                         .transpose()?,
                 );
+                let run_as = run_as_text.as_deref().and_then(|t| run_as_from_db(&name, t));
                 Ok(ToolManifestRow {
                     user_services,
                     requires_approval,
                     scratch_mib,
+                    run_as,
+                    shm_mib,
                     name,
                     image,
                     description,
@@ -781,6 +797,8 @@ mod description_tests {
             identity_claims: None,
             background_deadline_seconds: None,
             scratch_mib: None,
+            run_as: None,
+            shm_mib: None,
         }
     }
 
@@ -991,6 +1009,8 @@ mod loader_tests {
             identity_claims: None,
             background: None,
             scratch_mib: None,
+            run_as: None,
+            shm_mib: None,
         }
     }
 
@@ -1040,6 +1060,36 @@ mod loader_tests {
         let flag = |n: &str| rows.iter().find(|r| r.name == n).unwrap().requires_approval;
         assert!(flag("gated"));
         assert!(!flag("plain"), "default control");
+    }
+
+    #[tokio::test]
+    async fn load_all_tool_manifests_carries_run_as_and_shm_mib() {
+        let (pool, _db) = kubeclaw_test_support::fresh_db().await;
+        let mut m = manifest("browser", Uses::default());
+        m.run_as = Some(kubeclaw_store::registry::RunAs { uid: 1000, gid: 2000 });
+        m.shm_mib = Some(256);
+        put_tool(&pool, &m).await.unwrap();
+        put_tool(&pool, &manifest("plain", Uses::default())).await.unwrap();
+        let rows = load_all_tool_manifests(&pool).await.unwrap();
+        let row = |n: &str| rows.iter().find(|r| r.name == n).unwrap();
+        assert_eq!(row("browser").run_as, Some(kubeclaw_store::registry::RunAs { uid: 1000, gid: 2000 }));
+        assert_eq!(row("browser").shm_mib, Some(256));
+        assert_eq!((row("plain").run_as, row("plain").shm_mib), (None, None), "default control");
+    }
+
+    #[test]
+    fn a_stored_run_as_with_a_zero_id_is_ignored_so_the_job_falls_back_to_65532() {
+        // A hand edit cannot get past the CHECK, so bypass it the only way a test can: parse the folded JSON directly.
+        assert_eq!(
+            super::run_as_from_db("t", &serde_json::json!({"uid": 0, "gid": 5}).to_string()),
+            None,
+            "uid 0 would break runAsNonRoot: ignored, never applied"
+        );
+        assert_eq!(super::run_as_from_db("t", "not json"), None);
+        assert_eq!(
+            super::run_as_from_db("t", &serde_json::json!({"uid": 7, "gid": 8}).to_string()),
+            Some(kubeclaw_store::registry::RunAs { uid: 7, gid: 8 })
+        );
     }
 
     #[tokio::test]

@@ -2332,6 +2332,8 @@ mod spec_tests {
             identity_claims: None,
             background_deadline_seconds: None,
             scratch_mib: None,
+            run_as: None,
+            shm_mib: None,
         }
     }
 
@@ -4716,6 +4718,8 @@ mod workspace_failed_tests {
             identity_claims: None,
             background_deadline_seconds: None,
             scratch_mib: None,
+            run_as: None,
+            shm_mib: None,
         }
     }
 
@@ -4780,6 +4784,8 @@ mod tool_job_failed_tests {
             identity_claims: None,
             background_deadline_seconds: None,
             scratch_mib: None,
+            run_as: None,
+            shm_mib: None,
         }
     }
 
@@ -4869,6 +4875,8 @@ mod mock_apiserver_tests {
             identity_claims: None,
             background_deadline_seconds: None,
             scratch_mib: None,
+            run_as: None,
+            shm_mib: None,
         }
     }
 
@@ -5687,6 +5695,8 @@ mod background_tests {
             identity_claims: None,
             background_deadline_seconds: Some(14_400),
             scratch_mib: None,
+            run_as: None,
+            shm_mib: None,
         }
     }
 

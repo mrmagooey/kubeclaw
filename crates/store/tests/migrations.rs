@@ -2522,6 +2522,44 @@ async fn migration_0054_scratch_mib_is_1_to_65536_or_null() {
 }
 
 #[tokio::test]
+async fn migration_0055_run_as_is_both_or_neither_in_range_and_shm_mib_is_1_to_65536_or_null() {
+    let (pool, _g) = test_pool().await;
+    let ins = |name: &'static str, uid: Option<i32>, gid: Option<i32>, shm: Option<i32>| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, \
+                 timeout_seconds, needs_workspace, run_as_uid, run_as_gid, shm_mib) \
+                 VALUES ($1, $2, 'd', '{}'::jsonb, '{}', '{}'::jsonb, 30, false, $3, $4, $5)",
+            )
+            .bind(name)
+            .bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64)))
+            .bind(uid)
+            .bind(gid)
+            .bind(shm)
+            .execute(&pool)
+            .await
+        }
+    };
+    // run_as: both or neither, each 1..=2147483647.
+    assert!(ins("ra_uid_only", Some(1000), None, None).await.is_err(), "a uid without a gid");
+    assert!(ins("ra_gid_only", None, Some(1000), None).await.is_err(), "a gid without a uid");
+    assert!(ins("ra_uid_zero", Some(0), Some(1000), None).await.is_err());
+    assert!(ins("ra_gid_zero", Some(1000), Some(0), None).await.is_err());
+    assert!(ins("ra_neg", Some(-1), Some(1000), None).await.is_err());
+    assert!(ins("ra_min", Some(1), Some(1), None).await.is_ok());
+    assert!(ins("ra_max", Some(2_147_483_647), Some(2_147_483_647), None).await.is_ok());
+    assert!(ins("ra_none", None, None, None).await.is_ok(), "NULL = 65532:65532");
+    // shm_mib: 1..=65536 or NULL.
+    assert!(ins("shm_zero", None, None, Some(0)).await.is_err());
+    assert!(ins("shm_over", None, None, Some(65_537)).await.is_err());
+    assert!(ins("shm_neg", None, None, Some(-1)).await.is_err());
+    assert!(ins("shm_one", None, None, Some(1)).await.is_ok());
+    assert!(ins("shm_max", None, None, Some(65_536)).await.is_ok());
+    assert!(ins("shm_both", Some(1000), Some(1000), Some(128)).await.is_ok(), "the three columns are independent");
+}
+
+#[tokio::test]
 async fn migration_0030_partial_indexes_serve_the_reaper_and_the_cap_count_on_a_big_table() {
     let (pool, _g) = test_pool().await;
     let (user, _conv) = task_world(&pool).await;

@@ -8,7 +8,7 @@ use kubeclaw_store::registry::{
     list_tools, put_capability, put_channel, put_channel_instance, put_tool,
     rotate_channel_instance_credential, CapabilityManifest, ChannelInstance,
     ChannelInstancePutOutcome, ChannelManifest, ChannelPutOutcome, InUse, PutOutcome,
-    ScheduleInUse, ToolManifest, TypeChanged, Uses,
+    RunAs, ScheduleInUse, ToolManifest, TypeChanged, Uses,
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
@@ -39,6 +39,8 @@ fn a_tool(name: &str, credentials: Vec<String>) -> ToolManifest {
         identity_claims: None,
         background: None,
         scratch_mib: None,
+        run_as: None,
+        shm_mib: None,
     }
 }
 
@@ -354,6 +356,8 @@ async fn concurrent_put_tool_on_one_name_serializes_and_never_fabricates_old_cre
             identity_claims: None,
             background: None,
             scratch_mib: None,
+            run_as: None,
+            shm_mib: None,
         };
         handles.push(tokio::spawn(async move { put_tool(&pool, &m).await }));
     }
@@ -963,6 +967,8 @@ async fn identity_claims_round_trip_and_put_reports_the_previous_declaration() {
         identity_claims: None,
         background: None,
         scratch_mib: None,
+        run_as: None,
+        shm_mib: None,
     };
     assert_eq!(
         kubeclaw_store::registry::put_tool(&pool, &m).await.unwrap(),
@@ -1146,6 +1152,48 @@ async fn a_tool_s_scratch_mib_round_trips_through_the_column_get_and_list_and_is
     let got = get_tool(&pool, "pandoc").await.unwrap().unwrap();
     assert_eq!(got.scratch_mib, None);
     assert!(serde_json::to_value(&got).unwrap().get("scratch_mib").is_none());
+}
+
+#[tokio::test]
+async fn a_tool_s_run_as_and_shm_mib_round_trip_through_the_columns_get_and_list_and_are_omitted_when_absent() {
+    let (pool, _c) = test_pool().await;
+    let mut m = a_tool("chromium", vec![]);
+    m.run_as = Some(RunAs { uid: 1000, gid: 2000 });
+    m.shm_mib = Some(512);
+    put_tool(&pool, &m).await.unwrap();
+    let got = get_tool(&pool, "chromium").await.unwrap().unwrap();
+    assert_eq!(got.run_as, Some(RunAs { uid: 1000, gid: 2000 }));
+    assert_eq!(got.shm_mib, Some(512));
+    let v = serde_json::to_value(&got).unwrap();
+    assert_eq!(v["run_as"], serde_json::json!({"uid": 1000, "gid": 2000}), "GET shows the manifest shape");
+    assert_eq!(v["shm_mib"], 512);
+    let cols: (Option<i32>, Option<i32>, Option<i32>) = sqlx::query_as(
+        "SELECT run_as_uid, run_as_gid, shm_mib FROM tool_manifest WHERE name = 'chromium'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(cols, (Some(1000), Some(2000), Some(512)));
+    let listed = list_tools(&pool).await.unwrap();
+    let l = listed.iter().find(|t| t.name == "chromium").unwrap();
+    assert_eq!((l.run_as, l.shm_mib), (Some(RunAs { uid: 1000, gid: 2000 }), Some(512)));
+    // Stored as submitted: no clamp in the registry (the ceiling is applied at dispatch).
+    m.shm_mib = Some(65536);
+    put_tool(&pool, &m).await.unwrap();
+    assert_eq!(get_tool(&pool, "chromium").await.unwrap().unwrap().shm_mib, Some(65536));
+    // Re-registering WITHOUT them clears the columns (the fields are the manifest's, not sticky), and GET omits the keys.
+    put_tool(&pool, &a_tool("chromium", vec![])).await.unwrap();
+    let cols: (Option<i32>, Option<i32>, Option<i32>) = sqlx::query_as(
+        "SELECT run_as_uid, run_as_gid, shm_mib FROM tool_manifest WHERE name = 'chromium'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(cols, (None, None, None));
+    let got = get_tool(&pool, "chromium").await.unwrap().unwrap();
+    assert_eq!((got.run_as, got.shm_mib), (None, None));
+    let v = serde_json::to_value(&got).unwrap();
+    assert!(v.get("run_as").is_none() && v.get("shm_mib").is_none());
 }
 
 /// Forgejo #18/#20 (migration 0040): a channel manifest with no `image` and
