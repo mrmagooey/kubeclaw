@@ -170,6 +170,11 @@ pub fn gated(source: &ToolSource) -> bool {
     }
 }
 
+/// `gated`, ORed with the operator egress profile's `requires_approval` (P9). The flag applies to registry tools only.
+pub fn gated_with(source: &ToolSource, profile_requires_approval: bool) -> bool {
+    gated(source) || (profile_requires_approval && matches!(source, ToolSource::Registry(_)))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct NoMatch;
 
@@ -718,6 +723,22 @@ mod tests {
             },
             raw_tool_name: raw.to_string(),
         }
+    }
+
+    /// Review Focus 4: the profile flag ORs into the manifest flag for REGISTRY tools only.
+    #[test]
+    fn gated_with_ors_the_profile_flag_for_registry_tools_only() {
+        let reg = |m: bool| ToolSource::Registry(manifest(m));
+        for (manifest_flag, profile_flag, expected) in
+            [(false, false, false), (true, false, true), (false, true, true), (true, true, true)]
+        {
+            assert_eq!(gated_with(&reg(manifest_flag), profile_flag), expected, "{manifest_flag}/{profile_flag}");
+        }
+        // The profile flag never gates a capability tool or a builtin, and never un-gates a gated capability tool.
+        assert!(!gated_with(&cap(&["send"], "read"), true));
+        assert!(gated_with(&cap(&["send"], "send"), false));
+        assert_eq!(gated_with(&reg(true), false), gated(&reg(true)));
+        assert_eq!(gated_with(&reg(false), false), gated(&reg(false)));
     }
 
     #[test]

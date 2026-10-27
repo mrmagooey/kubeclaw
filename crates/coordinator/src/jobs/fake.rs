@@ -107,6 +107,8 @@ pub struct FakeJobRunner {
     identities: Mutex<Vec<(String, Option<String>)>>,
     /// (tool name, grant) of every `run_with_services` call.
     grants: Mutex<Vec<(String, ServiceGrant)>>,
+    /// The operator egress profiles this fake resolves tool calls against (default: none).
+    egress: Mutex<std::sync::Arc<crate::egress::EgressProfiles>>,
 }
 
 impl FakeJobRunner {
@@ -118,7 +120,13 @@ impl FakeJobRunner {
             delegations: Mutex::new(Vec::new()),
             identities: Mutex::new(Vec::new()),
             grants: Mutex::new(Vec::new()),
+            egress: Mutex::new(Default::default()),
         }
+    }
+
+    /// Gives the fake operator egress profiles, so the turn loop's P9 gate sees them.
+    pub fn set_egress_profiles(&self, p: std::sync::Arc<crate::egress::EgressProfiles>) {
+        *self.egress.lock().unwrap() = p;
     }
 
     /// `(tool name, grant)` of every `run_with_services` call (plain `run` calls are not recorded here).
@@ -244,6 +252,10 @@ impl FakeJobRunner {
 
 #[async_trait]
 impl JobRunner for FakeJobRunner {
+    fn egress_gate(&self, tool: &ToolManifestRow) -> crate::egress::EgressGate {
+        self.egress.lock().unwrap().gate(&tool.name, &tool.image)
+    }
+
     async fn run(
         &self,
         tool: &ToolManifestRow,

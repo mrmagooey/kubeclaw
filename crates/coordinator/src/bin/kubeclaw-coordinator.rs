@@ -478,6 +478,14 @@ async fn run_server_inner(
             tracing::warn!("{w}");
         }
     }
+    // docs/specs/2026-10-26-v2-egress-profiles.md P3/P8/P11: the file was loaded (and validated) by `from_env`.
+    let egress_profiles = config.egress_profiles.clone();
+    for w in egress_profiles.digest_warnings() {
+        tracing::warn!("{w}");
+    }
+    for line in egress_profiles.summary_lines() {
+        tracing::info!("{line}");
+    }
     // A service named like a static catalog id would make a manifest's `credentials: [x]` ambiguous (spec section 3), and a catalog
     // entry called `s` would be shadowed by the broker's `/s/<uuid>` route. Fail closed at startup, naming the offenders; the
     // operator renames the catalog entry or runs `kubeclaw-admin service rm`.
@@ -537,7 +545,8 @@ async fn run_server_inner(
                         config.workspace_init_image.clone(),
                     )
                     .with_scratch_max_mib(config.background.scratch_max_mib)
-                    .with_broker_proxy(config.broker_proxy_url.as_ref().map(|p| p.to_string())),
+                    .with_broker_proxy(config.broker_proxy_url.as_ref().map(|p| p.to_string()))
+                    .with_egress_profiles(egress_profiles.clone()),
                 ),
                 Arc::new(
                     kubeclaw_coordinator::gateway::token_review::K8sTokenReviewer::new(
@@ -986,6 +995,7 @@ async fn run_server_inner(
         )
         .with_background_max_seconds(config.background.max_deadline_seconds)
         .with_tool_scratch_max_mib(config.background.scratch_max_mib)
+        .with_egress_profiles(egress_profiles.clone())
         .with_channel_token_max_ttl_secs(config.channel_token_max_ttl_secs)
         .with_kubeclaw_namespace(if config.namespace.is_empty() {
             kubeclaw_coordinator::admin::DEFAULT_KUBECLAW_NAMESPACE.to_string()

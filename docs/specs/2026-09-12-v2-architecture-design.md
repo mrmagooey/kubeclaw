@@ -101,6 +101,8 @@ model it enforces.
 > same mechanism §3.1 already prescribes for any destination a workload needs;
 > the allow-list stays in operator-managed broker config.
 
+> **Amended 2026-10-26 (egress profiles, `docs/specs/2026-10-26-v2-egress-profiles.md`):** T3 egress is `broker:8443, restricted-dns:53` only, unless the infra operator binds the tool's image to an egress profile. In that case the pod additionally gets whatever the operator's own NetworkPolicy for that profile allows (selected by the pod label `kubeclaw.io/egress-profile`). "Exactly one egress policy" now reads: exactly one policy KubeClaw ships, plus any the operator writes for a profile. The manifest still cannot declare raw egress hosts, and KubeClaw never generates a NetworkPolicy; the binding lives in operator-managed config, not in the registry.
+
 ### 3.2 DNS
 
 Workload pods resolve against a dedicated CoreDNS instance with **no upstream
@@ -119,6 +121,8 @@ DNS-tunnel exfiltration from a compromised tool closes at near-zero cost.
 > same internal-range deny-list Range/Tunnel entries already use
 > (`crates/broker/src/dns_filter.rs`), so a DNS answer cannot be used to
 > rebind a catalogued external name onto an internal address.
+
+> **Amendment (2026-10-26, egress profiles):** a pod bound to a profile with `dns: cluster` uses the `ClusterFirst` DNS policy (the cluster's DNS, with its forwarding) instead of the pinned `restricted-dns`; this reopens DNS tunnelling and Service enumeration for that pod only, by the operator's choice. All other workload pods are unchanged.
 
 ### 3.3 Workload authentication
 

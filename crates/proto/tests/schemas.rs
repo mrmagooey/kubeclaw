@@ -1937,3 +1937,77 @@ fn the_manifest_accepts_the_reply_hook_in_both_spellings_and_include_metadata() 
         "a misspelt hook_config key"
     );
 }
+
+// --- egress profiles: egress-profiles.schema.json ------------------------------------------------------------------
+
+fn profile_file(profile: serde_json::Value) -> serde_json::Value {
+    json!({"profiles": [profile]})
+}
+
+fn minimal_profile() -> serde_json::Value {
+    json!({"name": "scan", "tools": [{"name": "nmap_scan", "image": "ghcr.io/x/nmap@sha256:abc"}]})
+}
+
+#[test]
+fn accepts_egress_profiles_in_each_documented_shape() {
+    for file in [
+        json!({"profiles": []}),
+        profile_file(minimal_profile()),
+        profile_file(json!({
+            "name": "scan-raw", "tools": [{"name": "nmap_scan", "image": "ghcr.io/x/nmap:7.95"}],
+            "dns": "cluster", "capabilities": ["NET_RAW"], "ping": true, "requires_approval": true
+        })),
+        profile_file(json!({
+            "name": "a", "tools": [{"name": "t1", "image": "i1"}, {"name": "t2", "image": "i2"}],
+            "dns": "restricted", "capabilities": []
+        })),
+    ] {
+        assert!(validate(SchemaKind::EgressProfiles, &file).is_ok(), "{file}");
+    }
+}
+
+#[test]
+fn rejects_egress_profiles_with_a_bad_member_or_a_foreign_field() {
+    let with = |k: &str, v: serde_json::Value| {
+        let mut p = minimal_profile();
+        p[k] = v;
+        profile_file(p)
+    };
+    let mut cases = vec![
+        json!({}),                                                       // profiles is required
+        json!({"profiles": [], "extra": 1}),                              // no foreign root key
+        json!({"profiles": {}}),
+        with("name", json!("Scan")),                                      // upper case
+        with("name", json!("")),
+        with("name", json!("-a")),
+        with("name", json!("a-")),
+        with("name", json!("a".repeat(64))),                              // 63 is the DNS-label limit
+        with("name", json!("a_b")),
+        with("tools", json!([])),                                         // non-empty
+        with("tools", json!([{"name": "t"}])),                            // image required
+        with("tools", json!([{"image": "i"}])),                           // name required
+        with("tools", json!([{"name": "T", "image": "i"}])),              // tool names are [a-z0-9_]+
+        with("tools", json!([{"name": "t", "image": "has space"}])),
+        with("tools", json!([{"name": "t", "image": ""}])),
+        with("tools", json!([{"name": "t", "image": "i", "extra": 1}])),
+        with("dns", json!("both")),
+        with("dns", json!("Cluster")),
+        with("capabilities", json!(["NET_ADMIN"])),                       // NET_RAW is the only capability
+        with("capabilities", json!(["net_raw"])),
+        with("capabilities", json!(["NET_RAW", "NET_RAW"])),              // unique
+        with("capabilities", json!("NET_RAW")),
+        with("ping", json!("yes")),
+        with("requires_approval", json!(1)),
+        with("hostNetwork", json!(true)),                                 // additionalProperties: false
+    ];
+    let mut no_name = minimal_profile();
+    no_name.as_object_mut().unwrap().remove("name");
+    cases.push(profile_file(no_name));
+    for file in cases {
+        assert!(validate(SchemaKind::EgressProfiles, &file).is_err(), "{file}");
+    }
+    // Control: the untouched base is valid, and so are the 63-character boundary and a digit-leading name.
+    assert!(validate(SchemaKind::EgressProfiles, &profile_file(minimal_profile())).is_ok());
+    assert!(validate(SchemaKind::EgressProfiles, &with("name", json!("a".repeat(63)))).is_ok());
+    assert!(validate(SchemaKind::EgressProfiles, &with("name", json!("9-lives"))).is_ok());
+}

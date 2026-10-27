@@ -2552,6 +2552,73 @@ async fn a_scratch_mib_above_the_ceiling_warns_and_is_stored_unclamped() {
     assert!(get().await.get("scratch_mib").is_none());
 }
 
+async fn spawn_admin_server_with_profiles(
+    pool: PgPool,
+    catalog: Catalog,
+    profiles: &str,
+) -> std::net::SocketAddr {
+    let state = Arc::new(
+        AdminState::new(
+            Arc::new(LocalAuthenticator::new(pool.clone())),
+            Arc::new(SqlPolicyEngine::new(pool.clone())),
+            pool,
+            Arc::new(catalog),
+            Arc::new(ConnectionRegistry::new()),
+            KeyRing::generate("k1"),
+            Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+            kubeclaw_coordinator::admin::ChannelVerifiers::all_for_tests(),
+        )
+        .with_egress_profiles(Arc::new(kubeclaw_coordinator::egress::EgressProfiles::parse(profiles).unwrap())),
+    );
+    let app = admin_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
+}
+
+/// Review Focus 1 (P10): the PUT is stored as submitted; a bound name with a different image carries the warning.
+#[tokio::test]
+async fn a_put_of_a_bound_name_with_another_image_warns_and_is_stored() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:*").await;
+    let bound_image = format!("ghcr.io/kubeclaw/nmap_scan@sha256:{REAL_DIGEST}");
+    let profiles = serde_json::json!({"profiles": [
+        {"name": "scan", "tools": [{"name": "nmap_scan", "image": bound_image}]}
+    ]})
+    .to_string();
+    let addr = spawn_admin_server_with_profiles(pool.clone(), catalog_with(&[]), &profiles).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let url = |n: &str| format!("http://{addr}/admin/registry/tools/{n}");
+    // The bound image: created, no warnings key.
+    let (s, text) = put_json(&client, url("nmap_scan"), &token, &tool_json("nmap_scan", &[])).await;
+    assert_eq!(s, 201, "{text}");
+    assert!(serde_json::from_str::<serde_json::Value>(&text).unwrap().get("warnings").is_none(), "{text}");
+    // A different image under the same name: stored, ONE warning naming the profile and the bound image.
+    let other = format!("ghcr.io/kubeclaw/other@sha256:{REAL_DIGEST}");
+    let mut moved = tool_json("nmap_scan", &[]);
+    moved["image"] = serde_json::json!(other);
+    let (s, text) = put_json(&client, url("nmap_scan"), &token, &moved).await;
+    assert_eq!(s, 200, "{text}");
+    let put: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let warnings = put["warnings"].as_array().expect("a warnings array");
+    assert_eq!(warnings.len(), 1, "{text}");
+    let w = warnings[0].as_str().unwrap();
+    assert!(w.contains("'nmap_scan'") && w.contains("'scan'") && w.contains(&bound_image), "{w}");
+    assert_eq!(put["image"], other, "the PUT response shows the image as submitted");
+    let stored: String = sqlx::query_scalar("SELECT image FROM tool_manifest WHERE name = 'nmap_scan'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, other, "stored as submitted");
+    // An unbound name gets no warning, whatever its image.
+    let (s, text) = put_json(&client, url("unrelated"), &token, &tool_json("unrelated", &[])).await;
+    assert_eq!(s, 201, "{text}");
+    assert!(serde_json::from_str::<serde_json::Value>(&text).unwrap().get("warnings").is_none(), "{text}");
+}
+
 #[tokio::test]
 async fn a_none_to_attested_put_narrows_audits_and_warns() {
     let (pool, _c) = test_pool().await;

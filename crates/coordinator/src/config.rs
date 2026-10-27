@@ -58,6 +58,11 @@ pub struct CoordinatorConfig {
     pub broker_anthropic_base_url: String,
     /// `KUBECLAW_BROKER_PROXY_URL` (docs/specs/2026-10-25-v2-https-proxy.md H12): the broker's proxy listener. `None` = tool Jobs get no `HTTPS_PROXY`.
     pub broker_proxy_url: Option<ProxyAuthority>,
+    /// `KUBECLAW_EGRESS_PROFILES_PATH` (docs/specs/2026-10-26-v2-egress-profiles.md P3): the ConfigMap-mounted profiles
+    /// file. `None` = no profiles (the feature is off). `from_env` loads it; a bad file aborts startup.
+    pub egress_profiles_path: Option<PathBuf>,
+    /// The loaded `egress_profiles_path` file; empty when the variable is unset.
+    pub egress_profiles: std::sync::Arc<crate::egress::EgressProfiles>,
     /// The restricted-DNS Service's ClusterIP (`e2e/manifests/
     /// restricted-dns.yaml` pins one for exactly this reason). Every tool
     /// Job `K8sJobRunner` spawns needs this pinned, not discovered: the
@@ -180,6 +185,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("keyring_path", &self.keyring_path)
             .field("broker_anthropic_base_url", &self.broker_anthropic_base_url)
             .field("broker_proxy_url", &self.broker_proxy_url)
+            .field("egress_profiles_path", &self.egress_profiles_path)
             .field("restricted_dns_ip", &self.restricted_dns_ip)
             .field("workspace_init_image", &self.workspace_init_image)
             .field("turn_max", &self.turn_max)
@@ -235,6 +241,19 @@ fn normalize_anthropic_base_url(v: &str) -> anyhow::Result<String> {
         "KUBECLAW_BROKER_ANTHROPIC_BASE_URL must be an http(s) URL whose path ends in /anthropic, with no query or fragment, e.g. http://broker:8443/anthropic (got {v:?})"
     );
     Ok(trimmed.to_string())
+}
+
+/// `KUBECLAW_EGRESS_PROFILES_PATH`: unset = no profiles. A set-but-empty value is a startup error: silently turning a
+/// security control off because of a typo is worse than refusing to start.
+pub fn parse_egress_profiles_path(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<Option<PathBuf>> {
+    match raw {
+        None => Ok(None),
+        Some(r) if r.is_empty() => anyhow::bail!(
+            "KUBECLAW_EGRESS_PROFILES_PATH is set but empty; unset it to run without egress profiles, or give the \
+             path of the mounted profiles file"
+        ),
+        Some(r) => Ok(Some(PathBuf::from(r))),
+    }
 }
 
 /// `host:port` of the broker's proxy listener (`KUBECLAW_BROKER_PROXY_URL`, docs/specs/2026-10-25-v2-https-proxy.md H12).
@@ -348,6 +367,12 @@ impl CoordinatorConfig {
             .map_err(|_| anyhow::anyhow!("KUBECLAW_BROKER_ANTHROPIC_BASE_URL must be set"))?;
         let broker_anthropic_base_url = normalize_anthropic_base_url(&broker_anthropic_base_url)?;
         let broker_proxy_url = parse_broker_proxy_url(std::env::var_os("KUBECLAW_BROKER_PROXY_URL").as_deref())?;
+        let egress_profiles_path =
+            parse_egress_profiles_path(std::env::var_os("KUBECLAW_EGRESS_PROFILES_PATH").as_deref())?;
+        let egress_profiles = std::sync::Arc::new(match &egress_profiles_path {
+            Some(path) => crate::egress::EgressProfiles::load(path)?,
+            None => crate::egress::EgressProfiles::default(),
+        });
         let restricted_dns_ip = k8s_var("KUBECLAW_RESTRICTED_DNS_IP")?;
         let workspace_init_image = k8s_var("KUBECLAW_WORKSPACE_INIT_IMAGE")?;
         // Optional as a group, matching `Credentials::Oidc` being an
@@ -390,6 +415,8 @@ impl CoordinatorConfig {
             keyring_path,
             broker_anthropic_base_url,
             broker_proxy_url,
+            egress_profiles_path,
+            egress_profiles,
             restricted_dns_ip,
             workspace_init_image,
             turn_max,
@@ -678,6 +705,7 @@ mod tests {
         "KUBECLAW_BACKGROUND_JOB_START_SECONDS",
         "KUBECLAW_TOOL_SCRATCH_MAX_MIB",
         "KUBECLAW_BROKER_PROXY_URL",
+        "KUBECLAW_EGRESS_PROFILES_PATH",
     ];
 
     fn clear_all() {
@@ -808,6 +836,8 @@ mod tests {
             keyring_path: std::path::PathBuf::from("/etc/kubeclaw/keyring.json"),
             broker_anthropic_base_url: "http://broker/anthropic".to_string(),
             broker_proxy_url: None,
+            egress_profiles_path: None,
+            egress_profiles: Default::default(),
             restricted_dns_ip: "10.96.0.53".to_string(),
             workspace_init_image: "kubeclaw-coordinator:e2e".to_string(),
             turn_max: std::time::Duration::from_secs(3600),
@@ -882,6 +912,93 @@ mod tests {
         std::env::set_var("KUBECLAW_BROKER_PROXY_URL", "https://broker:8443");
         assert!(CoordinatorConfig::from_env().unwrap_err().to_string().contains("KUBECLAW_BROKER_PROXY_URL"));
         clear_all();
+    }
+
+    #[test]
+    fn from_env_reads_the_egress_profiles_path_loads_the_file_and_refuses_an_empty_one() {
+        let _g = ENV_LOCK.lock().unwrap();
+        clear_all();
+        set_none_mode_env("http://b/anthropic");
+        std::env::set_var("KUBECLAW_JOB_RUNNER", "none");
+        let c = CoordinatorConfig::from_env().unwrap();
+        assert_eq!(c.egress_profiles_path, None, "unset = no profiles");
+        assert!(c.egress_profiles.is_empty(), "unset = nothing loaded");
+        let dir = tempfile::tempdir().unwrap();
+        let ok = dir.path().join("profiles.json");
+        std::fs::write(&ok, r#"{"profiles":[{"name":"scan","tools":[{"name":"nmap_scan","image":"i"}]}]}"#).unwrap();
+        std::env::set_var("KUBECLAW_EGRESS_PROFILES_PATH", &ok);
+        let c = CoordinatorConfig::from_env().unwrap();
+        assert_eq!(c.egress_profiles_path, Some(ok.clone()));
+        assert!(c.egress_profiles.binding_for("nmap_scan").is_some(), "from_env loaded the file");
+        std::env::set_var("KUBECLAW_EGRESS_PROFILES_PATH", "");
+        let err = CoordinatorConfig::from_env().unwrap_err().to_string();
+        assert!(err.contains("KUBECLAW_EGRESS_PROFILES_PATH") && err.contains("empty"), "{err}");
+        clear_all();
+    }
+
+    /// P7 through the real loader, with no database: `from_env` runs before `main` connects to Postgres, so every
+    /// invalid file aborts startup here, with the path and the problem in the message.
+    #[test]
+    fn from_env_fails_closed_on_every_invalid_egress_profiles_file() {
+        let _g = ENV_LOCK.lock().unwrap();
+        clear_all();
+        set_none_mode_env("http://b/anthropic");
+        std::env::set_var("KUBECLAW_JOB_RUNNER", "none");
+        let dir = tempfile::tempdir().unwrap();
+        let file = |profiles: serde_json::Value| Some(serde_json::json!({ "profiles": profiles }).to_string());
+        let t_i = serde_json::json!({"name": "t", "image": "i"});
+        let t_j = serde_json::json!({"name": "t", "image": "j"});
+        let u_j = serde_json::json!({"name": "u", "image": "j"});
+        // (file name, contents (None = the file does not exist), a substring the error must contain)
+        let cases: Vec<(&str, Option<String>, &str)> = vec![
+            ("absent.json", None, "reading the egress profiles file"),
+            ("notjson.json", Some("not json".to_string()), "not valid JSON"),
+            ("schema.json", Some(r#"{"profiles":3}"#.to_string()), "failed validation"),
+            (
+                "dupname.json",
+                file(serde_json::json!([{"name": "p", "tools": [t_i]}, {"name": "p", "tools": [u_j]}])),
+                "egress profile name 'p' is listed twice",
+            ),
+            (
+                "twoprofiles.json",
+                file(serde_json::json!([{"name": "p", "tools": [t_i]}, {"name": "q", "tools": [t_i]}])),
+                "tool 't' is bound by two egress profiles ('p' with image 'i' and 'q' with image 'i')",
+            ),
+            (
+                "twice.json",
+                file(serde_json::json!([{"name": "p", "tools": [t_i, t_i]}])),
+                "lists the binding {name: 't', image: 'i'} twice",
+            ),
+            (
+                "twoimages.json",
+                file(serde_json::json!([{"name": "p", "tools": [t_i, t_j]}])),
+                "binds tool 't' to two images ('i' and 'j')",
+            ),
+        ];
+        for (name, contents, needle) in cases {
+            let path = dir.path().join(name);
+            if let Some(c) = contents {
+                std::fs::write(&path, c).unwrap();
+            }
+            std::env::set_var("KUBECLAW_EGRESS_PROFILES_PATH", &path);
+            let err = format!("{:#}", CoordinatorConfig::from_env().expect_err(name));
+            assert!(err.contains(name) && err.contains(needle), "{name}: expected {needle:?} in {err}");
+        }
+        // Control: with the variable unset the same environment starts fine, so every failure above was the file.
+        std::env::remove_var("KUBECLAW_EGRESS_PROFILES_PATH");
+        assert!(CoordinatorConfig::from_env().is_ok());
+        clear_all();
+    }
+
+    #[test]
+    fn parse_egress_profiles_path_table() {
+        use std::ffi::OsStr;
+        assert_eq!(parse_egress_profiles_path(None).unwrap(), None);
+        assert_eq!(
+            parse_egress_profiles_path(Some(OsStr::new("/p.json"))).unwrap(),
+            Some(std::path::PathBuf::from("/p.json"))
+        );
+        assert!(parse_egress_profiles_path(Some(OsStr::new(""))).is_err());
     }
 
     #[test]

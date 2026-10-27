@@ -230,6 +230,14 @@ pub trait JobRunner: Send + Sync {
         identity: Option<&str>,
     ) -> anyhow::Result<JobResult>;
 
+    /// P9: how the operator's egress profiles treat this registry tool, asked BEFORE the approval check and before a
+    /// background task is queued. It is a trait method, not a `TurnDeps` field, because the runner already owns the
+    /// loaded profiles and re-resolves them at spawn: one source of truth. Defaulted to `Unbound` (no profiles), so a
+    /// runner that holds profiles, as `K8sJobRunner` does, MUST override it or its profiles are silently ignored here.
+    fn egress_gate(&self, _tool: &ToolManifestRow) -> crate::egress::EgressGate {
+        crate::egress::EgressGate::Unbound
+    }
+
     /// `run` for a tool whose dispatch resolved services (spec 5.1). The default delegates an EMPTY grant to `run` and refuses a
     /// non-empty one: a runner that cannot mint descriptors must never run the tool without the credential it was granted.
     #[allow(clippy::too_many_arguments)]

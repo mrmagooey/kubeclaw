@@ -1897,6 +1897,7 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_BACKGROUND_JOB_MAX_SECONDS` | `86400` | Operator ceiling on a background task's deadline, `1..=604800`. | all (parsed in every mode; used only with `kubernetes`) |
 | `KUBECLAW_TOOL_SCRATCH_MAX_MIB` | `2048` | Operator ceiling on a tool Job's writable `/tmp` scratch, `1..=65536` MiB, digits only; anything else aborts startup. | all (parsed in every mode; used only with `kubernetes`) |
 | `KUBECLAW_BROKER_PROXY_URL` | unset | The broker's proxy listener, `http://<host>:<port>` (explicit port, no userinfo, path or query; anything else, including an empty value, aborts startup; leave it unset to disable). When set, tool Jobs that name a `public` or `tcp` catalog entry get `HTTPS_PROXY`, `https_proxy`, `KUBECLAW_PROXY_TOKEN` and `KUBECLAW_PROXY_HOSTPORT`. | all (used only with `kubernetes`) |
+| `KUBECLAW_EGRESS_PROFILES_PATH` | unset | Path of the ConfigMap-mounted egress profiles JSON file (see "Operating egress profiles"). Unset = no profiles. A set-but-empty value, an unreadable or invalid file, a duplicate profile name or a tool bound twice aborts startup. Read once at startup. | all (parsed in every mode; used only with `kubernetes`) |
 | `KUBECLAW_ALLOW_SEED_FIXTURE` | unset | Exactly `1` allows the test-only `kubeclaw-coordinator seed-e2e-fixture` subcommand. Never set it against a real database. | test only |
 
 ### Broker
@@ -2053,6 +2054,115 @@ for those are in the runbook (step 12, "Give a channel's users tool access") and
 To tear down: stop the background processes and `docker rm -f kc-pg`. To run the same stack under Docker Compose, give each
 process above its own service and replace `127.0.0.1` in the bind variables with `0.0.0.0` and in the URLs with the
 service names; the variables are identical.
+
+## Operating egress profiles
+
+By default a tool Job reaches only the broker (8443) and `restricted-dns` (53): the static `kubeclaw-workload-egress` policy, and a tool manifest cannot declare raw egress. An egress profile is the operator's explicit exception, for a tool that needs what the broker cannot carry: UDP (SNMP), ICMP, raw sockets (an nmap SYN or UDP scan), or normal DNS resolution of names outside the catalog. A profile binds specific tool images to a label, optional cluster DNS, optional ICMP echo, optional `NET_RAW` and an optional forced approval. KubeClaw never creates or edits a NetworkPolicy and the coordinator has no NetworkPolicy RBAC: you write the rule that selects the label.
+
+If your tool only needs TCP or HTTPS, use a `tcp` or `public` catalog entry first (INSTALL section 8): that traffic is broker-mediated and audited. Profiles are for what those cannot carry.
+
+Default off. With `KUBECLAW_EGRESS_PROFILES_PATH` unset, nothing in this section applies and every tool Job is exactly as before.
+
+### The file
+
+`KUBECLAW_EGRESS_PROFILES_PATH` names a ConfigMap-mounted JSON file, validated against `crates/proto/schemas/egress-profiles.schema.json`:
+
+```json
+{ "profiles": [
+  {
+    "name": "scan",
+    "tools": [{ "name": "nmap_scan", "image": "registry.example/nmap@sha256:<64 hex>" }],
+    "dns": "cluster",
+    "capabilities": ["NET_RAW"],
+    "ping": true,
+    "requires_approval": true
+  }
+] }
+```
+
+- `name` is a DNS label (1 to 63 characters). `tools` is a non-empty list of `{name, image}` bindings.
+- A profile applies to a tool call only when the registered manifest's `name` AND its `image` string are exactly equal to a binding. A tool manifest has no field to request or move a binding, so neither a tool author nor an `admin:tools` holder can grant themselves a profile.
+- `dns`: `restricted` (default) or `cluster`. `cluster` sets the pod's `dnsPolicy` to `ClusterFirst`, with no `dnsConfig`.
+- `ping` (default false) adds the pod sysctl `net.ipv4.ping_group_range` = `0 2147483647` (namespaced and Kubernetes-safe; the range covers gid 65532), so an unprivileged process can send ICMP echo.
+- `capabilities` (default empty) can list `NET_RAW`, the only supported capability: the tool container then gets `capabilities: {drop: [ALL], add: [NET_RAW]}` and `allowPrivilegeEscalation: true`. `allowPrivilegeEscalation` stays false for every other pod, including ping-only and dns-only ones.
+- `requires_approval` (default false) forces a per-call `/approve` for these tools, ORed with the manifest's own flag. A scheduled or task-result turn has no user, so it auto-denies such a call, exactly like a manifest-gated tool.
+- Never changed by a profile: the workspace init container, `runAsNonRoot`, uid/gid 65532, seccomp `RuntimeDefault`, `readOnlyRootFilesystem`, the volumes and the env.
+
+A bound pod keeps `kubeclaw.io/workload=true` (so it keeps the static policy) and gains the label `kubeclaw.io/egress-profile` (value: the profile name). NetworkPolicies are additive, so your policy adds to the static one.
+
+The coordinator fails closed at startup (and says why) when the path is set but empty, the file is unreadable or not valid JSON, it fails schema validation, a profile name is listed twice, or a tool name is bound more than once anywhere in the file (two profiles, two images, or the same pair twice). The file is read once at startup. For each binding whose image has no `@sha256:` it logs a WARN (`not digest-pinned`): a mutable tag can be repointed, and the binding then follows the new image. It also logs one INFO line per profile, and `egress_profile=<p> tool=<t> image=<i> job=<j>` for every profiled Job it spawns.
+
+### The NetworkPolicy you write
+
+Select the label and allow exactly what the profile is for. Example for a scan profile with `dns: cluster`: the kube-dns rule, plus one `ipBlock` rule in one of two forms. Every `except` entry must lie inside its `cidr`, or the API server rejects the policy. `e2e/manifests/egress-profiles.yaml` is a working policy of the same shape. All CIDRs below are placeholders: substitute yours.
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: egress-profile-scan
+  namespace: kubeclaw
+spec:
+  podSelector:
+    matchLabels:
+      kubeclaw.io/egress-profile: scan
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    # (a) PREFERRED, narrow: only the range the tool may scan.
+    - to:
+        - ipBlock:
+            cidr: 10.20.0.0/16               # PLACEHOLDER: the operator's target range
+            # If this range overlaps the cluster's pod, service or node CIDRs, list the overlapping
+            # sub-ranges here; each must lie inside the cidr above. Otherwise drop the except.
+            except:
+              - 10.20.64.0/18                # PLACEHOLDER: an overlapping pod/service/node sub-range
+    # (b) BROAD, e.g. internet-wide scanning: use INSTEAD of (a).
+    # - to:
+    #     - ipBlock:
+    #         cidr: 0.0.0.0/0
+    #         except:
+    #           - 10.244.0.0/16              # PLACEHOLDER: the cluster pod CIDR
+    #           - 10.96.0.0/12               # PLACEHOLDER: the cluster service CIDR
+    #           - 192.168.0.0/16             # PLACEHOLDER: the node range
+    #           - 169.254.0.0/16             # link-local, including cloud metadata (169.254.169.254/32)
+```
+
+An `ipBlock` that covers pod, service, node or metadata ranges bypasses the broker and reaches other workloads; with the broad form keep the whole `except` list, including `169.254.169.254/32` (here the full `169.254.0.0/16`).
+
+### NET_RAW, ping and Pod Security
+
+For `NET_RAW` the image must `setcap cap_net_raw+eip` its binary (for example `RUN setcap cap_net_raw+eip /usr/bin/nmap`) and must not live on a nosuid rootfs, which defeats file capabilities. The container's bounding set is then only `NET_RAW`, which is why `allowPrivilegeEscalation: true` is needed. Some nmap modes need capabilities beyond `NET_RAW`; those modes are unsupported. Ping needs no capability: use `ping: true` alone for an ICMP-echo-only tool.
+
+Pod Security Admission decides what a namespace may run. `ping: true` (the safe sysctl `net.ipv4.ping_group_range`) and `dns: cluster` are allowed under `baseline` and under `restricted`. `NET_RAW` is not: `baseline` only permits adding a short list of capabilities (`NET_BIND_SERVICE`, `SETUID` and similar) that does not include `NET_RAW`, and under Pod Security Admission `restricted` the `allowPrivilegeEscalation: true` it needs is rejected too. A profile with `NET_RAW` therefore needs the namespace at Pod Security Admission `privileged`, or a PSA exemption for it. KubeClaw's install sets no PSA labels today. Moving the shared namespace to `privileged` loosens the control plane's pods too; prefer a cluster where you can exempt this one workload class, and treat that as a deliberate loosening.
+
+### Updating a binding
+
+The file is loaded at startup only: edit the ConfigMap and restart the coordinator.
+
+Until then, calls from a tool whose registered image no longer equals its binding fail until the restart (or until the registration is moved back), with the image-mismatch refusal (`tool '<name>' is bound to egress profile '<profile>' but its registered image differs from the operator's binding`), before any approval prompt, task or Job.
+
+Running Jobs keep the posture they were spawned with, and in-flight Jobs run to their deadline.
+
+`PUT /admin/registry/tools/:name` for a bound name with another image is stored as submitted and returns a warning naming the profile and the bound image. A tool name can be bound to one image at a time, in one profile, so a digest rotation is a file edit plus a restart, never an overlap of the old and new image. The refusal the model sees names the tool and the profile, never the image.
+
+### Risks (read before enabling)
+
+- Traffic of a bound pod bypasses the broker: there is no per-connection audit. Correlate with your CNI flow logs.
+- `dns: cluster` reopens DNS tunnelling and lets the pod enumerate cluster Services by name.
+- Tag bindings are only as strong as the registry's tag immutability; pin a digest.
+- An `admin:tools` holder who registers the exact bound `{name, image}` pair can still change that tool's `credentials`, `resources`, `timeout_seconds` and `background.deadline_seconds`, so a profiled pod can be given more broker credentials. Bind only images whose behaviour is fully fixed by their arguments.
+- Long scans use the background Jobs (set `background.deadline_seconds` in the manifest, up to the operator cap). There is no progress channel: the user sees nothing until the task completes, the result is the completion follow-up capped by the 8 MiB log cap (`tool output too large` above that), and a deadline expiry yields no partial result. A `requires_approval` profile on a scheduled or task-result turn is auto-denied, so such a tool is not usable from a scheduled turn.
 
 ## Operating schedules (migration 0027)
 

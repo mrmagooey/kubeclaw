@@ -1,0 +1,346 @@
+{
+  "bg": {
+    "apiVersion": "batch/v1",
+    "kind": "Job",
+    "metadata": {
+      "labels": {
+        "kubeclaw.io/source": "background",
+        "kubeclaw.io/task-id": "00000000-0000-0000-0000-000000000001",
+        "kubeclaw.io/tool": "http_get"
+      },
+      "name": "kubeclaw-bg-00000000-0000-0000-0000-000000000001",
+      "namespace": "ns"
+    },
+    "spec": {
+      "activeDeadlineSeconds": 60,
+      "backoffLimit": 0,
+      "template": {
+        "metadata": {
+          "labels": {
+            "kubeclaw.io/tier": "t3",
+            "kubeclaw.io/tool": "http_get",
+            "kubeclaw.io/workload": "true"
+          }
+        },
+        "spec": {
+          "automountServiceAccountToken": false,
+          "containers": [
+            {
+              "env": [
+                {
+                  "name": "HTTP_GET_BASE_URL",
+                  "value": "http://broker/web"
+                },
+                {
+                  "name": "KUBECLAW_PROXY_TOKEN",
+                  "valueFrom": {
+                    "secretKeyRef": {
+                      "key": "token",
+                      "name": "kubeclaw-tool-token-job-1"
+                    }
+                  }
+                },
+                {
+                  "name": "HTTPS_PROXY",
+                  "value": "http://kubeclaw:$(KUBECLAW_PROXY_TOKEN)@broker.kubeclaw.svc.cluster.local:8443"
+                },
+                {
+                  "name": "https_proxy",
+                  "value": "http://kubeclaw:$(KUBECLAW_PROXY_TOKEN)@broker.kubeclaw.svc.cluster.local:8443"
+                },
+                {
+                  "name": "KUBECLAW_PROXY_HOSTPORT",
+                  "value": "broker.kubeclaw.svc.cluster.local:8443"
+                },
+                {
+                  "name": "HOME",
+                  "value": "/tmp"
+                },
+                {
+                  "name": "TMPDIR",
+                  "value": "/tmp"
+                }
+              ],
+              "image": "example.com/tool-http-get@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+              "name": "tool",
+              "resources": {},
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                },
+                "readOnlyRootFilesystem": true
+              },
+              "stdin": true,
+              "stdinOnce": true,
+              "tty": false,
+              "volumeMounts": [
+                {
+                  "mountPath": "/var/run/kubeclaw/token",
+                  "name": "token",
+                  "readOnly": true,
+                  "subPath": "token"
+                },
+                {
+                  "mountPath": "/tmp",
+                  "name": "scratch"
+                }
+              ]
+            }
+          ],
+          "dnsConfig": {
+            "nameservers": [
+              "10.96.0.53"
+            ]
+          },
+          "dnsPolicy": "None",
+          "restartPolicy": "Never",
+          "securityContext": {
+            "fsGroup": 65532,
+            "runAsGroup": 65532,
+            "runAsNonRoot": true,
+            "runAsUser": 65532,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            }
+          },
+          "volumes": [
+            {
+              "name": "token",
+              "secret": {
+                "defaultMode": 288,
+                "secretName": "kubeclaw-tool-token-job-1"
+              }
+            },
+            {
+              "emptyDir": {
+                "sizeLimit": "256Mi"
+              },
+              "name": "scratch"
+            }
+          ]
+        }
+      },
+      "ttlSecondsAfterFinished": 3600
+    }
+  },
+  "fg": {
+    "apiVersion": "batch/v1",
+    "kind": "Job",
+    "metadata": {
+      "name": "kubeclaw-tool-http-get-turn1-job1",
+      "namespace": "ns"
+    },
+    "spec": {
+      "activeDeadlineSeconds": 30,
+      "backoffLimit": 0,
+      "template": {
+        "metadata": {
+          "labels": {
+            "kubeclaw.io/tier": "t3",
+            "kubeclaw.io/tool": "http_get",
+            "kubeclaw.io/workload": "true"
+          }
+        },
+        "spec": {
+          "automountServiceAccountToken": false,
+          "containers": [
+            {
+              "env": [
+                {
+                  "name": "HTTP_GET_BASE_URL",
+                  "value": "http://broker/web"
+                },
+                {
+                  "name": "KUBECLAW_PROXY_TOKEN",
+                  "valueFrom": {
+                    "secretKeyRef": {
+                      "key": "token",
+                      "name": "kubeclaw-tool-token-job-1"
+                    }
+                  }
+                },
+                {
+                  "name": "HTTPS_PROXY",
+                  "value": "http://kubeclaw:$(KUBECLAW_PROXY_TOKEN)@broker.kubeclaw.svc.cluster.local:8443"
+                },
+                {
+                  "name": "https_proxy",
+                  "value": "http://kubeclaw:$(KUBECLAW_PROXY_TOKEN)@broker.kubeclaw.svc.cluster.local:8443"
+                },
+                {
+                  "name": "KUBECLAW_PROXY_HOSTPORT",
+                  "value": "broker.kubeclaw.svc.cluster.local:8443"
+                },
+                {
+                  "name": "HOME",
+                  "value": "/tmp"
+                },
+                {
+                  "name": "TMPDIR",
+                  "value": "/tmp"
+                }
+              ],
+              "image": "example.com/tool-http-get@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+              "name": "tool",
+              "resources": {},
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                },
+                "readOnlyRootFilesystem": true
+              },
+              "stdin": true,
+              "stdinOnce": true,
+              "tty": false,
+              "volumeMounts": [
+                {
+                  "mountPath": "/var/run/kubeclaw/token",
+                  "name": "token",
+                  "readOnly": true,
+                  "subPath": "token"
+                },
+                {
+                  "mountPath": "/tmp",
+                  "name": "scratch"
+                }
+              ]
+            }
+          ],
+          "dnsConfig": {
+            "nameservers": [
+              "10.96.0.53"
+            ]
+          },
+          "dnsPolicy": "None",
+          "restartPolicy": "Never",
+          "securityContext": {
+            "fsGroup": 65532,
+            "runAsGroup": 65532,
+            "runAsNonRoot": true,
+            "runAsUser": 65532,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            }
+          },
+          "volumes": [
+            {
+              "name": "token",
+              "secret": {
+                "defaultMode": 288,
+                "secretName": "kubeclaw-tool-token-job-1"
+              }
+            },
+            {
+              "emptyDir": {
+                "sizeLimit": "256Mi"
+              },
+              "name": "scratch"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "fg_plain": {
+    "apiVersion": "batch/v1",
+    "kind": "Job",
+    "metadata": {
+      "name": "kubeclaw-tool-http-get-turn1-job1",
+      "namespace": "ns"
+    },
+    "spec": {
+      "activeDeadlineSeconds": 30,
+      "backoffLimit": 0,
+      "template": {
+        "metadata": {
+          "labels": {
+            "kubeclaw.io/tier": "t3",
+            "kubeclaw.io/tool": "http_get",
+            "kubeclaw.io/workload": "true"
+          }
+        },
+        "spec": {
+          "automountServiceAccountToken": false,
+          "containers": [
+            {
+              "env": [
+                {
+                  "name": "HOME",
+                  "value": "/tmp"
+                },
+                {
+                  "name": "TMPDIR",
+                  "value": "/tmp"
+                }
+              ],
+              "image": "example.com/tool-http-get@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+              "name": "tool",
+              "resources": {},
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                },
+                "readOnlyRootFilesystem": true
+              },
+              "stdin": true,
+              "stdinOnce": true,
+              "tty": false,
+              "volumeMounts": [
+                {
+                  "mountPath": "/var/run/kubeclaw/token",
+                  "name": "token",
+                  "readOnly": true,
+                  "subPath": "token"
+                },
+                {
+                  "mountPath": "/tmp",
+                  "name": "scratch"
+                }
+              ]
+            }
+          ],
+          "dnsConfig": {
+            "nameservers": [
+              "10.96.0.53"
+            ]
+          },
+          "dnsPolicy": "None",
+          "restartPolicy": "Never",
+          "securityContext": {
+            "fsGroup": 65532,
+            "runAsGroup": 65532,
+            "runAsNonRoot": true,
+            "runAsUser": 65532,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            }
+          },
+          "volumes": [
+            {
+              "name": "token",
+              "secret": {
+                "defaultMode": 288,
+                "secretName": "kubeclaw-tool-token-job-1"
+              }
+            },
+            {
+              "emptyDir": {
+                "sizeLimit": "256Mi"
+              },
+              "name": "scratch"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

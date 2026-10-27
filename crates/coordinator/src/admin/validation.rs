@@ -510,6 +510,20 @@ pub fn scratch_warnings(scratch_mib: Option<u32>, ceiling: u32) -> Vec<String> {
     }
 }
 
+/// P10: `PUT /admin/registry/tools/:name` for a name the operator's egress profiles bind, but with a different
+/// image, is stored as submitted and warned: calls would fail the P9 image check. The bound image equal = no warning.
+pub fn egress_profile_warnings(tool: &str, image: &str, profiles: &crate::egress::EgressProfiles) -> Vec<String> {
+    match profiles.binding_for(tool) {
+        Some((p, b)) if b.image != image => vec![format!(
+            "tool '{tool}' is bound to egress profile '{}' with image '{}'; this registration's image differs, so \
+             calls fail with an image-mismatch error until the registration matches the operator's binding (or the \
+             operator updates the profile and restarts the coordinator)",
+            p.name, b.image
+        )],
+        _ => Vec::new(),
+    }
+}
+
 /// G6a (spec §5): the endpoint rules, evaluated on PUT only (a stored manifest is never re-validated at load, R216).
 /// An unparsable URL yields `endpoint is not a valid URL` and nothing else. Otherwise a scheme other than http or https
 /// is reported (every put, SD5). Without a `workload` that is all. With one, userinfo is refused, as is an IP literal
@@ -2143,6 +2157,29 @@ mod tests {
         assert_eq!(
             scratch_warnings(Some(65536), 1),
             vec!["scratch_mib 65536 exceeds the operator ceiling 1; the tool will get 1 MiB".to_string()]
+        );
+    }
+
+    #[test]
+    fn egress_profile_warnings_fire_only_for_a_bound_name_with_another_image() {
+        let profiles = crate::egress::EgressProfiles::parse(
+            r#"{"profiles":[{"name":"scan","tools":[{"name":"nmap_scan","image":"reg/nmap@sha256:aa"}]}]}"#,
+        )
+        .unwrap();
+        assert!(
+            egress_profile_warnings("nmap_scan", "reg/nmap@sha256:aa", &profiles).is_empty(),
+            "the bound image: nothing to warn about"
+        );
+        assert!(egress_profile_warnings("other", "reg/nmap@sha256:bb", &profiles).is_empty(), "unbound name");
+        assert!(egress_profile_warnings("nmap_scan", "x", &crate::egress::EgressProfiles::default()).is_empty());
+        assert_eq!(
+            egress_profile_warnings("nmap_scan", "reg/nmap@sha256:bb", &profiles),
+            vec![
+                "tool 'nmap_scan' is bound to egress profile 'scan' with image 'reg/nmap@sha256:aa'; this \
+                 registration's image differs, so calls fail with an image-mismatch error until the registration \
+                 matches the operator's binding (or the operator updates the profile and restarts the coordinator)"
+                    .to_string()
+            ]
         );
     }
 

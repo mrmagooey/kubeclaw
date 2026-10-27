@@ -313,6 +313,11 @@ pub async fn put_tool_route(
         manifest.scratch_mib,
         state.tool_scratch_max_mib,
     ));
+    warnings.extend(validation::egress_profile_warnings(
+        &manifest.name,
+        &manifest.image,
+        &state.egress_profiles,
+    ));
     let stored = registry::get_tool(&state.pool, &manifest.name)
         .await
         .map_err(|_| AdminError::internal())?

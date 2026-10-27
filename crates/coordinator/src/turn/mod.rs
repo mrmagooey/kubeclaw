@@ -810,7 +810,29 @@ async fn admit_tool_call<'a>(
         }
     }
 
-    if approval::gated(&tool.source) {
+    // P9 (docs/specs/2026-10-26-v2-egress-profiles.md): resolve the operator's egress profile BEFORE the approval check
+    // (and so before a background task can be queued). A bound name whose registered image differs fails closed here:
+    // no prompt, no task, no Job.
+    let mut profile_requires_approval = false;
+    if let ToolSource::Registry(manifest) = &tool.source {
+        match deps.jobs.egress_gate(manifest) {
+            crate::egress::EgressGate::Unbound => {}
+            crate::egress::EgressGate::Bound { requires_approval, .. } => {
+                profile_requires_approval = requires_approval;
+            }
+            crate::egress::EgressGate::ImageMismatch { profile } => {
+                tracing::warn!(
+                    turn_id = %ctx.turn_id.0, tool = %name, profile = %profile,
+                    "egress profile image mismatch: tool call refused"
+                );
+                return Ok(Err((
+                    metrics::RefusalKind::Policy,
+                    error_result(&crate::egress::mismatch_message(name, &profile)),
+                )));
+            }
+        }
+    }
+    if approval::gated_with(&tool.source, profile_requires_approval) {
         if let Some(blocked) = approval_gate(deps, ctx, name, arguments, approvals).await {
             return Ok(Err((metrics::RefusalKind::Policy, blocked)));
         }

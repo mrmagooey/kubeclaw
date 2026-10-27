@@ -596,6 +596,9 @@ fn extract_exit_code(logs: &str, key: &str) -> Option<i32> {
         .and_then(|v| v.trim().parse().ok())
 }
 
+// This denial holds for every tool Job NOT bound to an operator egress profile. A bound pod additionally reaches whatever
+// the operator's NetworkPolicy allows; that exception, and the unprofiled twin that stays denied, are covered in
+// e2e/tests/egress_profiles.rs (docs/specs/2026-10-26-v2-egress-profiles.md P1).
 #[test]
 fn egress_to_noncatalogued_host_is_denied() -> Result<()> {
     let _ring = keyring(); // brings the broker up if this is the first test to run

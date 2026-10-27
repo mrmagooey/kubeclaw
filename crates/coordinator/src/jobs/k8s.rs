@@ -48,6 +48,26 @@ pub(crate) const PROXY_TOKEN_ENV: &str = "KUBECLAW_PROXY_TOKEN";
 pub(crate) const PROXY_HOSTPORT_ENV: &str = "KUBECLAW_PROXY_HOSTPORT";
 const PROXY_ENVS: [&str; 4] = [PROXY_TOKEN_ENV, "HTTPS_PROXY", "https_proxy", PROXY_HOSTPORT_ENV];
 
+/// P6: the pod- and container-level changes of a bound profile. The init container, the user, seccomp, the read-only
+/// root, the volumes and the env are never touched; `allowPrivilegeEscalation` becomes true only with `NET_RAW`.
+fn apply_egress_profile(pod_spec: &mut serde_json::Value, p: &crate::egress::Profile) {
+    if p.dns == crate::egress::DnsMode::Cluster {
+        if let Some(o) = pod_spec.as_object_mut() {
+            o.remove("dnsConfig");
+        }
+        pod_spec["dnsPolicy"] = serde_json::json!("ClusterFirst");
+    }
+    if p.ping {
+        pod_spec["securityContext"]["sysctls"] =
+            serde_json::json!([{ "name": "net.ipv4.ping_group_range", "value": "0 2147483647" }]);
+    }
+    if p.net_raw() {
+        let sc = &mut pod_spec["containers"][0]["securityContext"];
+        sc["capabilities"] = serde_json::json!({ "drop": ["ALL"], "add": ["NET_RAW"] });
+        sc["allowPrivilegeEscalation"] = serde_json::json!(true);
+    }
+}
+
 /// H12/T11: the `host:port` to inject, or `None`. The Job must name a `Public` or `Tcp` catalog entry among its
 /// token's `creds` AND the operator must have set `KUBECLAW_BROKER_PROXY_URL`.
 fn proxy_for<'a>(
@@ -593,10 +613,10 @@ fn job_name(tool_name: &str, turn_id: &str, job_id: &str) -> String {
 /// function reading like the manifest YAML an operator would otherwise
 /// write by hand, which is exactly what this function exists to make sure
 /// no one has to.
-// ponytail: 14 positional args (namespace, job_id, tool, inv, token secret,
+// ponytail: 15 positional args (namespace, job_id, tool, inv, token secret,
 // base_url_envs, dns_ip, init image, attachment bytes, delegation flag,
-// identity flag, `bg`, `scratch_max_mib`, then the already-decided proxy `host:port`) is the honest shape of
-// "every distinct per-call input this JSON needs" -- a params struct would just
+// identity flag, `bg`, `scratch_max_mib`, then the already-decided proxy `host:port`, then the profile) is the
+// honest shape of "every distinct per-call input this JSON needs" -- a params struct would just
 // move the same fields one level out with no behavior change. The production
 // callers are `attempt_with` (foreground) and `start_bg` (background); the
 // 11-argument `build_job_spec` wrapper (tests; passes
@@ -652,6 +672,8 @@ pub fn build_job_spec_with(
     scratch_max_mib: u32,
     // H12/T11: `Some("host:port")` when the caller decided to inject the proxy env (see `proxy_for`).
     broker_proxy: Option<&str>,
+    // P6: the operator's egress profile for this tool, already resolved (None = today's spec, byte for byte).
+    egress: Option<&crate::egress::Profile>,
 ) -> anyhow::Result<k8s_openapi::api::batch::v1::Job> {
     let name = match bg {
         Some(b) => format!("kubeclaw-bg-{}", b.task_id),
@@ -840,6 +862,9 @@ pub fn build_job_spec_with(
     if !init_containers.is_empty() {
         pod_spec["initContainers"] = serde_json::json!(init_containers);
     }
+    if let Some(p) = egress {
+        apply_egress_profile(&mut pod_spec, p);
+    }
 
     let mut job_json = serde_json::json!({
         "apiVersion": "batch/v1",
@@ -869,6 +894,11 @@ pub fn build_job_spec_with(
             }
         }
     });
+
+    if let Some(p) = egress {
+        job_json["spec"]["template"]["metadata"]["labels"]["kubeclaw.io/egress-profile"] =
+            serde_json::json!(p.name);
+    }
 
     if let Some(b) = bg {
         job_json["metadata"]["labels"] = serde_json::json!({
@@ -911,6 +941,7 @@ pub fn build_job_spec(
         identity_mounted,
         None,
         crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
+        None,
         None,
     )
 }
@@ -1258,6 +1289,8 @@ pub struct K8sJobRunner {
     scratch_max_mib: u32,
     /// `KUBECLAW_BROKER_PROXY_URL`'s `host:port`; `None` = no proxy injection.
     broker_proxy: Option<String>,
+    /// P3: the operator's profiles; empty = no profile applies to any tool.
+    egress: std::sync::Arc<crate::egress::EgressProfiles>,
 }
 
 /// Upper bound on awaiting the attach websocket task after stdin is closed (see `attach_and_feed_stdin`).
@@ -1281,6 +1314,7 @@ impl K8sJobRunner {
             workspace_init_image,
             scratch_max_mib: crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
             broker_proxy: None,
+            egress: std::sync::Arc::new(crate::egress::EgressProfiles::default()),
         }
     }
 
@@ -1288,6 +1322,25 @@ impl K8sJobRunner {
     pub fn with_broker_proxy(mut self, authority: Option<String>) -> Self {
         self.broker_proxy = authority;
         self
+    }
+
+    /// The loaded `KUBECLAW_EGRESS_PROFILES_PATH` file (P3); `main` passes the one `Arc` it logged.
+    pub fn with_egress_profiles(mut self, profiles: std::sync::Arc<crate::egress::EgressProfiles>) -> Self {
+        self.egress = profiles;
+        self
+    }
+
+    /// P4/P9: the profile `tool`'s Job runs under. A bound name whose registered image differs is refused here too (the
+    /// tool-call gate refuses first; this is the second lock before anything is created).
+    fn egress_for(&self, tool: &ToolManifestRow) -> anyhow::Result<Option<&crate::egress::Profile>> {
+        match self.egress.resolve(&tool.name, &tool.image) {
+            crate::egress::Resolution::None => Ok(None),
+            crate::egress::Resolution::Bound(p) => Ok(Some(p)),
+            crate::egress::Resolution::ImageMismatch(p) => {
+                tracing::warn!(tool = %tool.name, profile = %p.name, "egress profile image mismatch at spawn");
+                anyhow::bail!(crate::egress::mismatch_message(&tool.name, &p.name))
+            }
+        }
     }
 
     /// The operator ceiling `KUBECLAW_TOOL_SCRATCH_MAX_MIB` (spec S4); `main` passes `config.background.scratch_max_mib`.
@@ -1412,6 +1465,10 @@ impl K8sJobRunner {
             Ok(envs) => envs,
             Err(e) => return Ok(tool_job_failed(&job_name_for_log, tool, inv, e)),
         };
+        let egress = match self.egress_for(tool) {
+            Ok(p) => p,
+            Err(e) => return Ok(tool_job_failed(&job_name_for_log, tool, inv, e)),
+        };
 
         // Mint naming exactly the manifest's declared credentials (Step 2's
         // security property) and stage it as a Secret — the volume
@@ -1493,7 +1550,12 @@ impl K8sJobRunner {
             None,
             self.scratch_max_mib,
             proxy_for(&self.broker_proxy, &creds, &self.catalog),
+            egress,
         )?;
+        // P11: logged at spawn decision, before the Job is created.
+        if let Some(p) = egress {
+            tracing::info!("{}", crate::egress::spawn_line(&p.name, &tool.name, &tool.image, &job_name_for_log));
+        }
         let job_name = job_spec
             .metadata
             .name
@@ -1965,6 +2027,10 @@ impl K8sJobRunner {
             Ok(e) => e,
             Err(e) => return fail(e),
         };
+        let egress = match self.egress_for(tool) {
+            Ok(p) => p,
+            Err(e) => return fail(e),
+        };
         let creds = match credential_ids_skipping(tool, &self.catalog, &req.services.service_ids) {
             Ok(c) => c,
             Err(e) => return fail(e),
@@ -2006,10 +2072,15 @@ impl K8sJobRunner {
             Some(&bg),
             self.scratch_max_mib,
             proxy_for(&self.broker_proxy, &creds, &self.catalog),
+            egress,
         ) {
             Ok(j) => j,
             Err(e) => return fail(e),
         };
+        // P11: logged at spawn decision, before the Job is created.
+        if let Some(p) = egress {
+            tracing::info!("{}", crate::egress::spawn_line(&p.name, &tool.name, &tool.image, &name));
+        }
         let jobs: Api<K8sJob> = Api::namespaced(self.client.clone(), &self.namespace);
         let secrets: Api<Secret> = Api::namespaced(self.client.clone(), &self.namespace);
         let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
@@ -2111,6 +2182,10 @@ impl K8sJobRunner {
 
 #[async_trait]
 impl JobRunner for K8sJobRunner {
+    fn egress_gate(&self, tool: &ToolManifestRow) -> crate::egress::EgressGate {
+        self.egress.gate(&tool.name, &tool.image)
+    }
+
     async fn run(
         &self,
         tool: &ToolManifestRow,
@@ -2817,6 +2892,7 @@ mod spec_tests {
             None,
             ceiling,
             None,
+            None,
         )
         .unwrap();
         serde_json::to_value(job).unwrap()
@@ -2838,10 +2914,184 @@ mod spec_tests {
         };
         let job = build_job_spec_with(
             "ns", "job-1", &t, &inv, "kubeclaw-tool-token-job-1", envs, "10.96.0.53", "kubeclaw-coordinator:e2e",
-            None, false, false, bg, crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB, proxy,
+            None, false, false, bg, crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB, proxy, None,
         )
         .unwrap();
         serde_json::to_value(job).unwrap()
+    }
+
+    fn spec_with_egress(
+        egress: Option<&crate::egress::Profile>,
+        attachments: Option<u64>,
+        bg: Option<&BackgroundSpec>,
+    ) -> serde_json::Value {
+        spec_with_egress_for(&tool(), egress, attachments, bg)
+    }
+
+    /// `spec_with_egress` for a caller-supplied tool (the init-container test needs `needs_workspace = true`).
+    fn spec_with_egress_for(
+        t: &ToolManifestRow,
+        egress: Option<&crate::egress::Profile>,
+        attachments: Option<u64>,
+        bg: Option<&BackgroundSpec>,
+    ) -> serde_json::Value {
+        let inv = ToolInvocation {
+            tool: t.name.clone(),
+            arguments: serde_json::json!({}),
+            turn_id: "turn-1".into(),
+            workspace: "/workspace/turn-1".into(),
+        };
+        let job = build_job_spec_with(
+            "ns", "job-1", t, &inv, "kubeclaw-tool-token-job-1", &BTreeMap::new(), "10.96.0.53",
+            "kubeclaw-coordinator:e2e", attachments, false, false, bg,
+            crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB, None, egress,
+        )
+        .unwrap();
+        serde_json::to_value(job).unwrap()
+    }
+
+    fn profile(extra: serde_json::Value) -> crate::egress::Profile {
+        let mut v = serde_json::json!({"name": "p1", "tools": [{"name": tool().name, "image": tool().image}]});
+        for (k, val) in extra.as_object().unwrap() {
+            v[k] = val.clone();
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn pod(spec: &serde_json::Value) -> &serde_json::Value {
+        &spec["spec"]["template"]["spec"]
+    }
+
+    /// An unprofiled Job spec is byte-identical to the one generated before egress profiles existed.
+    #[test]
+    fn an_unprofiled_spec_is_byte_identical_to_the_pre_change_golden() {
+        let golden: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/golden/job-unprofiled.json")).unwrap();
+        let bg = BackgroundSpec { task_id: "00000000-0000-0000-0000-000000000001".into(), deadline_seconds: 60 };
+        let envs: BTreeMap<String, String> =
+            [("HTTP_GET_BASE_URL".to_string(), "http://broker/web".to_string())].into();
+        for (key, actual) in [
+            ("fg", spec_with_proxy(&envs, Some(PROXY), None)),
+            ("bg", spec_with_proxy(&envs, Some(PROXY), Some(&bg))),
+            ("fg_plain", spec_with_proxy(&BTreeMap::new(), None, None)),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&actual).unwrap(),
+                serde_json::to_string(&golden[key]).unwrap(),
+                "{key}: an unprofiled Job spec changed"
+            );
+        }
+        let text = serde_json::to_string(&golden).unwrap();
+        assert!(!text.contains("egress-profile") && !text.contains("sysctls") && !text.contains("NET_RAW"));
+    }
+
+    #[test]
+    fn a_bound_pod_gets_the_profile_label_and_keeps_the_t3_labels_on_both_paths() {
+        let bg = BackgroundSpec { task_id: "00000000-0000-0000-0000-000000000001".into(), deadline_seconds: 60 };
+        for bg in [None, Some(&bg)] {
+            let spec = spec_with_egress(Some(&profile(serde_json::json!({}))), None, bg);
+            assert_eq!(
+                spec["spec"]["template"]["metadata"]["labels"],
+                serde_json::json!({
+                    "kubeclaw.io/workload": "true", "kubeclaw.io/tier": "t3",
+                    "kubeclaw.io/tool": tool().name, "kubeclaw.io/egress-profile": "p1"
+                }),
+                "bg={}", bg.is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn dns_cluster_is_clusterfirst_with_no_dnsconfig_and_restricted_keeps_the_pinned_resolver() {
+        let restricted = spec_with_egress(Some(&profile(serde_json::json!({"dns": "restricted"}))), None, None);
+        assert_eq!(pod(&restricted)["dnsPolicy"], "None");
+        assert_eq!(pod(&restricted)["dnsConfig"], serde_json::json!({"nameservers": ["10.96.0.53"]}));
+        let cluster = spec_with_egress(Some(&profile(serde_json::json!({"dns": "cluster"}))), None, None);
+        assert_eq!(pod(&cluster)["dnsPolicy"], "ClusterFirst");
+        assert!(pod(&cluster).get("dnsConfig").is_none(), "ClusterFirst must carry no dnsConfig");
+    }
+
+    #[test]
+    fn ping_adds_the_ping_group_range_sysctl_to_the_pod_security_context_only() {
+        let ping = spec_with_egress(Some(&profile(serde_json::json!({"ping": true}))), None, None);
+        assert_eq!(
+            pod(&ping)["securityContext"]["sysctls"],
+            serde_json::json!([{"name": "net.ipv4.ping_group_range", "value": "0 2147483647"}])
+        );
+        let none = spec_with_egress(Some(&profile(serde_json::json!({"ping": false}))), None, None);
+        assert!(pod(&none)["securityContext"].get("sysctls").is_none());
+    }
+
+    /// `allowPrivilegeEscalation` is true ONLY for a profile that lists NET_RAW.
+    #[test]
+    fn allow_privilege_escalation_is_true_only_with_net_raw() {
+        let container = |s: &serde_json::Value| pod(s)["containers"][0]["securityContext"].clone();
+        let plain = serde_json::json!({
+            "readOnlyRootFilesystem": true, "allowPrivilegeEscalation": false, "capabilities": {"drop": ["ALL"]}
+        });
+        assert_eq!(container(&spec_with_egress(None, None, None)), plain, "unprofiled");
+        for (label, extra) in [
+            ("bound, defaults", serde_json::json!({})),
+            ("dns only", serde_json::json!({"dns": "cluster"})),
+            ("ping only", serde_json::json!({"ping": true})),
+            ("approval only", serde_json::json!({"requires_approval": true})),
+            ("empty capabilities", serde_json::json!({"capabilities": []})),
+        ] {
+            assert_eq!(container(&spec_with_egress(Some(&profile(extra)), None, None)), plain, "{label}");
+        }
+        let raw = spec_with_egress(Some(&profile(serde_json::json!({"capabilities": ["NET_RAW"]}))), None, None);
+        assert_eq!(
+            container(&raw),
+            serde_json::json!({
+                "readOnlyRootFilesystem": true, "allowPrivilegeEscalation": true,
+                "capabilities": {"drop": ["ALL"], "add": ["NET_RAW"]}
+            })
+        );
+        let pod_sc = &pod(&raw)["securityContext"];
+        assert_eq!(pod_sc["runAsNonRoot"], true);
+        assert_eq!(pod_sc["runAsUser"], 65532);
+        assert_eq!(pod_sc["seccompProfile"], serde_json::json!({"type": "RuntimeDefault"}));
+    }
+
+    #[test]
+    fn the_workspace_init_container_never_changes_under_a_profile() {
+        let full = profile(serde_json::json!({
+            "dns": "cluster", "ping": true, "capabilities": ["NET_RAW"], "requires_approval": true
+        }));
+        let bgs = BackgroundSpec { task_id: "00000000-0000-0000-0000-000000000001".into(), deadline_seconds: 60 };
+        // `tool()` has `needs_workspace: false`, which builds NO init container (null == null would pass vacuously):
+        // the init container only exists for a workspace tool, so build both specs from one. `profile()` binds
+        // `tool().name`/`tool().image`, which this copy keeps.
+        let mut t = tool();
+        t.needs_workspace = true;
+        for bg in [None, Some(&bgs)] {
+            let plain = spec_with_egress_for(&t, None, Some(1024), bg);
+            let bound = spec_with_egress_for(&t, Some(&full), Some(1024), bg);
+            assert!(!pod(&plain)["initContainers"].is_null(), "the control has an init container");
+            assert_eq!(pod(&bound)["initContainers"], pod(&plain)["initContainers"], "bg={}", bg.is_some());
+            assert_eq!(
+                pod(&bound)["initContainers"][0]["securityContext"]["allowPrivilegeEscalation"], false
+            );
+        }
+    }
+
+    /// Applying exactly the documented edits to the unprofiled spec yields the profiled spec: nothing else moves.
+    #[test]
+    fn a_profile_changes_only_the_documented_fields() {
+        let full = profile(serde_json::json!({
+            "dns": "cluster", "ping": true, "capabilities": ["NET_RAW"], "requires_approval": true
+        }));
+        let mut expected = spec_with_egress(None, None, None);
+        expected["spec"]["template"]["metadata"]["labels"]["kubeclaw.io/egress-profile"] = "p1".into();
+        expected["spec"]["template"]["spec"]["dnsPolicy"] = "ClusterFirst".into();
+        expected["spec"]["template"]["spec"].as_object_mut().unwrap().remove("dnsConfig");
+        expected["spec"]["template"]["spec"]["securityContext"]["sysctls"] =
+            serde_json::json!([{"name": "net.ipv4.ping_group_range", "value": "0 2147483647"}]);
+        expected["spec"]["template"]["spec"]["containers"][0]["securityContext"] = serde_json::json!({
+            "readOnlyRootFilesystem": true, "allowPrivilegeEscalation": true,
+            "capabilities": {"drop": ["ALL"], "add": ["NET_RAW"]}
+        });
+        assert_eq!(spec_with_egress(Some(&full), None, None), expected);
     }
 
     fn env_of(spec: &serde_json::Value) -> Vec<serde_json::Value> {
@@ -5465,6 +5715,7 @@ mod background_tests {
             bg,
             crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
             None,
+            None,
         )
         .unwrap();
         serde_json::to_value(job).unwrap()
@@ -5549,6 +5800,150 @@ mod background_tests {
         ]})).unwrap();
         K8sJobRunner::new(client, "kubeclaw".into(), KeyRing::generate("k1"), cat, "10.96.0.53".into(), "kubeclaw-coordinator:test".into())
             .with_broker_proxy(proxy.map(str::to_string))
+    }
+
+    fn egress_runner(client: kube::Client, profiles: &str) -> K8sJobRunner {
+        proxy_runner(client, None).with_egress_profiles(std::sync::Arc::new(
+            crate::egress::EgressProfiles::parse(profiles).unwrap(),
+        ))
+    }
+
+    fn profiles_for(name: &str, image: &str) -> String {
+        json!({"profiles": [{
+            "name": "scan", "tools": [{"name": name, "image": image}],
+            "dns": "cluster", "ping": true, "capabilities": ["NET_RAW"]
+        }]})
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn both_runner_paths_apply_the_bound_posture() {
+        for bg in [false, true] {
+            let (client, seen) = route_client(|method, path, _| match (method, path_of(path)) {
+                ("POST", p) if p.ends_with("/jobs") => {
+                    (201, json!({"metadata": {"name": "j", "uid": "u-1"}}).to_string())
+                }
+                ("POST", p) if p.ends_with("/secrets") => (201, "{}".to_string()),
+                _ => (404, status_json(404)),
+            });
+            let t = tool();
+            let r = egress_runner(client, &profiles_for(&t.name, &t.image));
+            if bg {
+                let mut req = start_req();
+                req.tool = t.clone();
+                let _ = r.start_background(&req).await;
+            } else {
+                let _ = r.attempt(&t, &inv(), &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await;
+            }
+            let seen = seen.lock().unwrap();
+            let (_, _, body) =
+                seen.iter().find(|(m, p, _)| m == "POST" && path_of(p).ends_with("/jobs")).expect("a Job");
+            let job: Value = serde_json::from_slice(body).unwrap();
+            let pod = &job["spec"]["template"]["spec"];
+            let labels = &job["spec"]["template"]["metadata"]["labels"];
+            assert_eq!(labels["kubeclaw.io/egress-profile"], "scan", "bg={bg}");
+            assert_eq!(pod["dnsPolicy"], "ClusterFirst", "bg={bg}");
+            assert!(pod.get("dnsConfig").is_none(), "bg={bg}");
+            assert_eq!(pod["securityContext"]["sysctls"][0]["name"], "net.ipv4.ping_group_range", "bg={bg}");
+            assert_eq!(pod["containers"][0]["securityContext"]["capabilities"]["add"], json!(["NET_RAW"]), "bg={bg}");
+            assert_eq!(pod["containers"][0]["securityContext"]["allowPrivilegeEscalation"], true, "bg={bg}");
+        }
+    }
+
+    /// A captured-log writer for the P11 spawn line (same `MakeWriter` pattern as `tests/catalog_drift.rs`).
+    #[derive(Clone, Default)]
+    struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+        type Writer = LogBuf;
+        fn make_writer(&'a self) -> LogBuf {
+            self.clone()
+        }
+    }
+
+    /// The process-wide capture buffer. A scoped `set_default` is unreliable in this many-threaded lib test binary (the
+    /// callsite interest cache races other threads and the INFO line is intermittently dropped), so one global
+    /// subscriber is installed once; each assertion filters by its own unique tool name.
+    fn global_log() -> LogBuf {
+        static LOG: std::sync::OnceLock<LogBuf> = std::sync::OnceLock::new();
+        LOG.get_or_init(|| {
+            let buf = LogBuf::default();
+            let sub = tracing_subscriber::fmt().with_writer(buf.clone()).with_ansi(false).finish();
+            let _ = tracing::subscriber::set_global_default(sub);
+            buf
+        })
+        .clone()
+    }
+
+    /// P11: a profiled Job logs `egress_profile=<p> tool=<t> image=<i> job=<j>` on both runner paths; an unprofiled
+    /// Job logs no such line (the profiled runs are the control: the capture works, so absence is meaningful).
+    #[tokio::test]
+    async fn a_profiled_spawn_logs_the_profile_tool_image_and_job_and_an_unprofiled_one_does_not() {
+        let log = global_log();
+        for bg in [false, true] {
+            for profiled in [true, false] {
+                let (client, _seen) = route_client(|method, path, _| match (method, path_of(path)) {
+                    ("POST", p) if p.ends_with("/jobs") => {
+                        (201, json!({"metadata": {"name": "j", "uid": "u-1"}}).to_string())
+                    }
+                    ("POST", p) if p.ends_with("/secrets") => (201, "{}".to_string()),
+                    _ => (404, status_json(404)),
+                });
+                let mut t = tool();
+                t.name = format!("logprobe_{}_{}", if bg { "bg" } else { "fg" }, if profiled { "p" } else { "u" });
+                let r = if profiled {
+                    egress_runner(client, &profiles_for(&t.name, &t.image))
+                } else {
+                    proxy_runner(client, None)
+                };
+                if bg {
+                    let mut req = start_req();
+                    req.tool = t.clone();
+                    let _ = r.start_background(&req).await;
+                } else {
+                    let _ = r.attempt(&t, &inv(), &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await;
+                }
+                let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+                let mine: Vec<&str> = text.lines().filter(|l| l.contains(&t.name)).collect();
+                let want = format!("egress_profile=scan tool={} image={} job=", t.name, t.image);
+                assert_eq!(mine.iter().any(|l| l.contains(&want)), profiled, "bg={bg} profiled={profiled}: {mine:?}");
+                assert!(profiled || !mine.iter().any(|l| l.contains("egress_profile=")), "bg={bg}: {mine:?}");
+            }
+        }
+    }
+
+    /// The runner re-resolves the binding itself (a second lock behind the tool-call gate), so a
+    /// mismatched image creates neither a Secret nor a Job on either path.
+    #[tokio::test]
+    async fn both_runner_paths_refuse_a_mismatched_image_before_creating_anything() {
+        for bg in [false, true] {
+            let (client, seen) = route_client(|_, _, _| (201, "{}".to_string()));
+            let t = tool();
+            let r = egress_runner(client, &profiles_for(&t.name, "example.com/scan@sha256:other"));
+            if bg {
+                let mut req = start_req();
+                req.tool = t.clone();
+                match r.start_background(&req).await.expect("a failed start is not an Err") {
+                    StartOutcome::Failed(_) => {}
+                    other => panic!("bg: expected Failed, got {other:?}"),
+                }
+            } else {
+                let out = r.attempt(&t, &inv(), &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await.unwrap();
+                assert!(matches!(out, JobResult::Error { .. }), "fg: {out:?}");
+            }
+            let creates = seen.lock().unwrap().iter().filter(|(m, _, _)| m == "POST").count();
+            assert_eq!(creates, 0, "bg={bg}: nothing may be created for a mismatched image");
+        }
     }
 
     /// Runs one call and returns (Job body, Secret body) as JSON. The mock accepts the Secret (201) and the Job
