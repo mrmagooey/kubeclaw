@@ -323,6 +323,12 @@ pub enum Destination {
     Public {
         public: PublicPolicy,
     },
+    /// Raw TCP egress (docs/specs/2026-10-26-v2-tcp-entries.md): operator-approved names and/or IPv4 CIDRs on explicit ports,
+    /// reachable ONLY by CONNECT (`Catalog::route` never returns it). Appended after `Public`; the schema (which runs first)
+    /// guarantees an entry matches exactly one arm.
+    Tcp {
+        tcp: TcpPolicy,
+    },
 }
 
 fn default_public_ports() -> Vec<u16> {
@@ -356,6 +362,28 @@ pub enum PublicError {
     /// A valid name the entry's `hosts` do not admit.
     HostNotAllowed,
     /// A valid, admitted name on a port outside the entry's `ports` (an absent `:port` means 443).
+    PortNotAllowed,
+}
+
+/// The `tcp` arm's policy (T2). At least one of `hosts` / `cidrs` is non-empty (`Catalog::validate_tcp_entries`); `ports` is
+/// required, non-empty and has no default. `cidrs` both admits IPv4 literals (T3) and opens private/shared answers at dial
+/// time (T4); it does NOT confine `hosts` names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TcpPolicy {
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub cidrs: Vec<ipnet::Ipv4Net>,
+    pub ports: Vec<u16>,
+}
+
+/// Why `CatalogEntry::tcp_admits` refused an authority. Never surfaced to the client (every refusal is a 403).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TcpError {
+    /// Not a strict IPv4 literal inside `cidrs`, and not a DNS name matching `hosts`.
+    HostNotAllowed,
+    /// Admitted host, but the port is outside `ports`.
     PortNotAllowed,
 }
 
@@ -462,12 +490,13 @@ impl CatalogEntry {
     /// ["credential_ref"]` on its `oneOf` arm), so this is already `true`
     /// for it with zero code change here -- `/verify/{entry_id}`
     /// (proxy.rs) is the handler that actually enforces it. A `Public` entry always requires one too -- without it a
-    /// credential-less public entry would be an unauthenticated open egress (F6).
+    /// credential-less public entry would be an unauthenticated open egress (F6). A `Tcp` entry always requires one too (it is never
+    /// routed; this fails closed).
     pub fn auth_required(&self) -> bool {
         self.credential_ref.is_some()
             || matches!(
                 self.destination,
-                Destination::Range { .. } | Destination::Public { .. }
+                Destination::Range { .. } | Destination::Public { .. } | Destination::Tcp { .. }
             )
     }
 
@@ -484,6 +513,27 @@ impl CatalogEntry {
         }
         if !public.ports.contains(&port) {
             return Err(PublicError::PortNotAllowed);
+        }
+        Ok(())
+    }
+
+    /// Host then port policy of a `Tcp` entry (T3), the ONE definition CONNECT and the Tunnel-shadow validation share. Panics
+    /// on a non-Tcp entry. `host` is the `normalize_authority` output. A strict IPv4 literal is admitted by `cidrs`; anything
+    /// else must be a DNS name matching `hosts` (`host_matches_patterns` refuses every non-name, so `127.1`, `0x7f.1` and
+    /// `010.0.0.1` fail here). Host is checked before port, as `public_admits`.
+    pub(crate) fn tcp_admits(&self, host: &str, port: u16) -> Result<(), TcpError> {
+        let Destination::Tcp { tcp } = &self.destination else {
+            panic!("tcp_admits called on non-Tcp entry '{}'", self.id);
+        };
+        let host_ok = match crate::public::parse_ipv4_literal(host) {
+            Some(ip) => tcp.cidrs.iter().any(|n| n.contains(&ip)),
+            None => crate::service_policy::host_matches_patterns(&tcp.hosts, host),
+        };
+        if !host_ok {
+            return Err(TcpError::HostNotAllowed);
+        }
+        if !tcp.ports.contains(&port) {
+            return Err(TcpError::PortNotAllowed);
         }
         Ok(())
     }
@@ -582,6 +632,7 @@ const HOST_ONLY_KEYS: &[&str] = &["host", "port"];
 const RANGE_ONLY_KEYS: &[&str] = &["cidr", "ports"];
 const TUNNEL_ONLY_KEYS: &[&str] = &["tunnel_host", "tunnel_port"];
 const PUBLIC_ONLY_KEYS: &[&str] = &["public"];
+const TCP_ONLY_KEYS: &[&str] = &["tcp"];
 const CATALOG_ENTRY_ALLOWED_KEYS: &[&str] = &[
     "id",
     "host",
@@ -597,6 +648,7 @@ const CATALOG_ENTRY_ALLOWED_KEYS: &[&str] = &[
     "credential_ref",
     "websocket",
     "public",
+    "tcp",
 ];
 
 /// Builds a precise, operator-facing message for the two catalog schema
@@ -609,6 +661,38 @@ const CATALOG_ENTRY_ALLOWED_KEYS: &[&str] = &[
 fn legible_catalog_entry_error(v: &serde_json::Value, pointer: &str) -> Option<String> {
     let entry = v.pointer(pointer)?.as_object()?;
     let id = entry.get("id")?.as_str()?;
+
+    if TCP_ONLY_KEYS.iter().any(|k| entry.contains_key(*k)) {
+        if entry.contains_key("credential_ref") {
+            return Some(format!(
+                "entry '{id}': a tcp entry carries no credential_ref (the stream is opaque; nothing is stamped)"
+            ));
+        }
+        let other_fields: Vec<&str> = HOST_ONLY_KEYS
+            .iter()
+            .chain(RANGE_ONLY_KEYS)
+            .chain(TUNNEL_ONLY_KEYS)
+            .chain(PUBLIC_ONLY_KEYS)
+            .chain(
+                [
+                    "algorithm",
+                    "base_url_envs",
+                    "scheme",
+                    "position",
+                    "websocket",
+                ]
+                .iter(),
+            )
+            .filter(|k| entry.contains_key(**k))
+            .copied()
+            .collect();
+        if !other_fields.is_empty() {
+            return Some(format!(
+                "catalog entry {id:?} mixes the tcp field with other destination fields ({}); a tcp entry carries only id and tcp",
+                other_fields.join(", ")
+            ));
+        }
+    }
 
     if PUBLIC_ONLY_KEYS.iter().any(|k| entry.contains_key(*k)) {
         if entry.contains_key("credential_ref") {
@@ -775,6 +859,7 @@ impl Catalog {
         let catalog: Catalog = serde_json::from_value(v.clone())?;
         validate_websocket_position(&catalog)?;
         catalog.validate_public_entries()?;
+        catalog.validate_tcp_entries()?;
         Ok(catalog)
     }
 
@@ -792,7 +877,11 @@ impl Catalog {
     fn route(&self, path: &str) -> Option<(&CatalogEntry, String)> {
         let trimmed = path.strip_prefix('/').unwrap_or(path);
         let (id, rest) = trimmed.split_once('/').unwrap_or((trimmed, ""));
-        let entry = self.entries.iter().find(|e| e.id == id)?;
+        // T1: a Tcp entry is CONNECT-only; its id answers like an unknown id.
+        let entry = self
+            .entries
+            .iter()
+            .find(|e| e.id == id && !matches!(e.destination, Destination::Tcp { .. }))?;
         Some((entry, format!("/{rest}")))
     }
 
@@ -845,10 +934,68 @@ impl Catalog {
             .any(|e| matches!(e.destination, Destination::Public { .. }))
     }
 
+    /// Whether this catalog has at least one `Tcp` entry.
+    pub fn has_tcp_entries(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|e| matches!(e.destination, Destination::Tcp { .. }))
+    }
+
     /// The single predicate for "this catalog needs `KUBECLAW_INTERNAL_RANGES` (and a resolvable API server address)":
-    /// a Range entry or a public entry.
+    /// a Range, public or tcp entry.
     pub fn needs_internal_ranges(&self) -> bool {
-        self.has_range_entries() || self.has_public_entries()
+        self.has_range_entries() || self.has_public_entries() || self.has_tcp_entries()
+    }
+
+    /// Rust-side validation of every `tcp` entry (T2, T3, T6). Every error is prefixed `entry '<id>': `. The cidr/deny-list
+    /// overlap needs the internal ranges and is checked in `validate_ranges`.
+    fn validate_tcp_entries(&self) -> anyhow::Result<()> {
+        for entry in &self.entries {
+            let Destination::Tcp { tcp } = &entry.destination else {
+                continue;
+            };
+            let id = &entry.id;
+            if tcp.hosts.is_empty() && tcp.cidrs.is_empty() {
+                anyhow::bail!("entry '{id}': tcp entry must set a non-empty hosts or cidrs");
+            }
+            if tcp.hosts.iter().any(|h| h == "*") {
+                anyhow::bail!(
+                    "entry '{id}': host pattern '*' is not allowed in tcp hosts; name the hosts"
+                );
+            }
+            for pattern in &tcp.hosts {
+                crate::service_policy::validate_pattern(pattern)
+                    .map_err(|e| anyhow::anyhow!("entry '{id}': {e}"))?;
+            }
+            if tcp.ports.is_empty() {
+                anyhow::bail!("entry '{id}': tcp ports must not be empty");
+            }
+            if tcp.ports.contains(&0) {
+                anyhow::bail!("entry '{id}': tcp ports must be in 1..=65535");
+            }
+            // T6: CONNECT matches Tunnel entries first, so a tcp entry admitting a Tunnel authority would be silently shadowed.
+            for other in &self.entries {
+                let Destination::Tunnel {
+                    tunnel_host,
+                    tunnel_port,
+                } = &other.destination
+                else {
+                    continue;
+                };
+                let host = tunnel_host
+                    .strip_suffix('.')
+                    .unwrap_or(tunnel_host)
+                    .to_ascii_lowercase();
+                if entry.tcp_admits(&host, *tunnel_port).is_ok() {
+                    anyhow::bail!(
+                        "entry '{id}': tcp entry admits {host}:{tunnel_port}, the authority of tunnel entry '{}'; CONNECT matches \
+                         the tunnel first, so this entry would be shadowed -- narrow its hosts, cidrs or ports",
+                        other.id
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Rust-side validation of every `public` entry (4.1): exactly one of non-empty `hosts` / `any_public`, no bare `*` in
@@ -904,7 +1051,7 @@ impl Catalog {
         }
         if internal_ranges.is_empty() {
             anyhow::bail!(
-                "catalog contains a Range or public entry but KUBECLAW_INTERNAL_RANGES is unset or empty \
+                "catalog contains a Range, public or tcp entry but KUBECLAW_INTERNAL_RANGES is unset or empty \
                  -- refusing to start without a declared cluster range to protect"
             );
         }
@@ -939,6 +1086,24 @@ impl Catalog {
                     api_server,
                 )
                 .map_err(|e| anyhow::anyhow!("entry '{}': {e}", entry.id))?;
+            }
+        }
+        // T5: a tcp cidr follows the Range rule (bidirectional overlap with the deny-list), plus "this network" 0.0.0.0/8, which
+        // the dial filter always denies. Public cidrs are allowed, so validate_allow_private_cidrs (private space only) is not used.
+        let mut tcp_denied = denied.clone();
+        tcp_denied.push("0.0.0.0/8".parse().expect("a valid CIDR"));
+        for entry in &self.entries {
+            if let Destination::Tcp { tcp } = &entry.destination {
+                for net in &tcp.cidrs {
+                    for d in &tcp_denied {
+                        if net.contains(d) || d.contains(net) {
+                            anyhow::bail!(
+                                "entry '{}': tcp cidr {net} overlaps denied range {d} -- refusing to load",
+                                entry.id
+                            );
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -1351,8 +1516,8 @@ mod tests {
             .expect("schema must have entries.items.oneOf as an array");
         assert_eq!(
             branches.len(),
-            5,
-            "expected exactly five oneOf branches (Host, Range, Tunnel, Verify, Public); update this test if that changes"
+            6,
+            "expected exactly six oneOf branches (Host, Range, Tunnel, Verify, Public, Tcp); update this test if that changes"
         );
 
         let branch_keys = |branch: &serde_json::Value| -> BTreeSet<String> {
@@ -1453,14 +1618,28 @@ mod tests {
             "PUBLIC_ONLY_KEYS has drifted from catalog.schema.json's Public-only branch properties"
         );
 
-        let union: BTreeSet<String> = other_keys.union(&public_keys).cloned().collect();
+        let tcp_branch = branches
+            .iter()
+            .find(|b| branch_is_required(b, "tcp"))
+            .expect("one oneOf branch must require 'tcp'");
+        let tcp_keys = branch_keys(tcp_branch);
+        let all_others: BTreeSet<String> = other_keys.union(&public_keys).cloned().collect();
+        let tcp_only: BTreeSet<String> = tcp_keys.difference(&all_others).cloned().collect();
+        let expected_tcp_only: BTreeSet<String> =
+            TCP_ONLY_KEYS.iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            tcp_only, expected_tcp_only,
+            "TCP_ONLY_KEYS has drifted from catalog.schema.json's Tcp-only branch properties"
+        );
+
+        let union: BTreeSet<String> = all_others.union(&tcp_keys).cloned().collect();
         let expected_union: BTreeSet<String> = CATALOG_ENTRY_ALLOWED_KEYS
             .iter()
             .map(|s| s.to_string())
             .collect();
         assert_eq!(
             union, expected_union,
-            "CATALOG_ENTRY_ALLOWED_KEYS has drifted from the union of all five oneOf branches' properties"
+            "CATALOG_ENTRY_ALLOWED_KEYS has drifted from the union of all six oneOf branches' properties"
         );
     }
 
@@ -2316,6 +2495,354 @@ mod tests {
         assert!(!host_only.has_public_entries() && !host_only.needs_internal_ranges());
     }
 
+    fn tcp_catalog_json(tcp: serde_json::Value) -> serde_json::Value {
+        json!({"entries": [{"id": "db-tcp", "tcp": tcp}]})
+    }
+
+    fn tcp_entry(hosts: &[&str], cidrs: &[&str], ports: &[u16]) -> CatalogEntry {
+        CatalogEntry {
+            websocket: false,
+            id: "db-tcp".to_string(),
+            destination: Destination::Tcp {
+                tcp: TcpPolicy {
+                    hosts: hosts.iter().map(|h| h.to_string()).collect(),
+                    cidrs: cidrs.iter().map(|c| c.parse().unwrap()).collect(),
+                    ports: ports.to_vec(),
+                },
+            },
+            scheme: Default::default(),
+            position: CredentialPosition::Header,
+            base_url_envs: Default::default(),
+            credential_ref: None,
+        }
+    }
+
+    #[test]
+    fn tcp_entries_parse_into_the_tcp_arm_and_ports_are_required() {
+        let c = Catalog::from_json(&tcp_catalog_json(
+            json!({"hosts":["db.corp.test","*.svc.corp.test"],"cidrs":["198.51.100.0/24"],"ports":[5432]}),
+        ))
+        .unwrap();
+        let Destination::Tcp { tcp } = &c.entries[0].destination else {
+            panic!("not a Tcp entry")
+        };
+        assert_eq!(tcp.hosts, ["db.corp.test", "*.svc.corp.test"]);
+        assert_eq!(tcp.cidrs, vec![ipv4net("198.51.100.0/24")]);
+        assert_eq!(tcp.ports, [5432]);
+        for ok in [
+            json!({"hosts":["db.corp.test"],"ports":[22]}),
+            json!({"cidrs":["198.51.100.7/32"],"ports":[22]}),
+        ] {
+            assert!(
+                Catalog::from_json(&tcp_catalog_json(ok.clone())).is_ok(),
+                "{ok}"
+            );
+        }
+        // T2: no port default; the schema refuses a missing `ports`.
+        assert!(Catalog::from_json(&tcp_catalog_json(json!({"hosts":["db.corp.test"]}))).is_err());
+        // Control: a public entry still parses as Public (Tcp is last in the untagged enum).
+        let p = Catalog::from_json(&public_catalog_json(json!({"hosts":["example.org"]}))).unwrap();
+        assert!(matches!(
+            p.entries[0].destination,
+            Destination::Public { .. }
+        ));
+    }
+
+    #[test]
+    fn a_tcp_cidr_prefix_over_32_is_refused() {
+        // The schema pattern bounds the prefix length to 0-32 and refuses this first.
+        assert!(Catalog::from_json(&tcp_catalog_json(
+            json!({"cidrs":["10.0.0.0/33"],"ports":[22]})
+        ))
+        .is_err());
+        assert!(
+            Catalog::from_json(&tcp_catalog_json(
+                json!({"cidrs":["10.0.0.0/32"],"ports":[22]})
+            ))
+            .is_ok(),
+            "control: /32 loads"
+        );
+    }
+
+    #[test]
+    fn tcp_rust_validation_checks_what_the_schema_cannot() {
+        let err = |e: CatalogEntry| {
+            Catalog { entries: vec![e] }
+                .validate_tcp_entries()
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(err(tcp_entry(&[], &[], &[22]))
+            .contains("entry 'db-tcp': tcp entry must set a non-empty hosts or cidrs"));
+        assert!(err(tcp_entry(&["*"], &[], &[22])).contains("host pattern '*' is not allowed"));
+        let bad = err(tcp_entry(&["Bad_Host"], &[], &[22]));
+        assert!(
+            bad.contains("entry 'db-tcp'") && bad.contains("lower-case DNS name"),
+            "{bad}"
+        );
+        assert!(err(tcp_entry(&["db.corp.test"], &[], &[])).contains("tcp ports must not be empty"));
+        assert!(err(tcp_entry(&["db.corp.test"], &[], &[0])).contains("1..=65535"));
+        // Control: a well-formed entry passes.
+        let ok = Catalog {
+            entries: vec![tcp_entry(&["db.corp.test"], &["198.51.100.0/24"], &[22])],
+        };
+        assert!(ok.validate_tcp_entries().is_ok());
+        // from_json runs it: an entry with neither hosts nor cidrs never loads.
+        assert!(Catalog::from_json(&tcp_catalog_json(json!({"ports":[22]}))).is_err());
+    }
+
+    #[test]
+    fn a_tcp_entry_mixed_with_another_arm_gets_a_legible_error() {
+        let mixed = |key: &str, value: serde_json::Value| {
+            let mut e = json!({"id":"db-tcp","tcp":{"hosts":["db.corp.test"],"ports":[22]}});
+            e[key] = value;
+            Catalog::from_json(&json!({"entries":[e]}))
+                .unwrap_err()
+                .to_string()
+        };
+        let m = mixed(
+            "credential_ref",
+            json!({"kind":"Secret","name":"s","key":"k"}),
+        );
+        assert!(m.contains("a tcp entry carries no credential_ref"), "{m}");
+        for (k, v) in [
+            ("host", json!("h")),
+            ("public", json!({"hosts":["example.org"]})),
+            ("tunnel_host", json!("t")),
+            ("base_url_envs", json!({})),
+        ] {
+            let m = mixed(k, v);
+            assert!(
+                m.contains("mixes the tcp field") && m.contains(k) && m.contains("db-tcp"),
+                "{k}: {m}"
+            );
+        }
+    }
+
+    /// T3, spec 7: the admission table. Host is checked before port; non-strict numeric spellings are neither literals nor names.
+    #[test]
+    fn tcp_admits_table() {
+        let e = tcp_entry(
+            &["db.corp.test", "*.svc.corp.test"],
+            &["198.51.100.0/24", "203.0.113.7/32"],
+            &[5432, 22],
+        );
+        let (host_no, port_no) = (Err(TcpError::HostNotAllowed), Err(TcpError::PortNotAllowed));
+        for (host, port, want) in [
+            ("db.corp.test", 5432, Ok(())),
+            ("a.svc.corp.test", 22, Ok(())),
+            ("198.51.100.9", 5432, Ok(())),
+            ("203.0.113.7", 22, Ok(())),
+            ("203.0.113.8", 22, host_no), // outside every cidr
+            ("198.51.101.9", 22, host_no),
+            ("db.corp.test", 80, port_no),
+            ("198.51.100.9", 80, port_no),
+            ("other.test", 80, host_no),    // host is checked before port
+            ("svc.corp.test", 22, host_no), // a glob never admits its bare apex
+            ("other.test", 22, host_no),
+            // Not strict literals, and not names either (the last label is numeric / a single label / empty):
+            ("198.51.100", 22, host_no),
+            ("0xc6.51.100.9", 22, host_no),
+            ("0306.51.100.9", 22, host_no),
+            ("3325256713", 22, host_no), // 198.51.100.9 as a single decimal
+            ("198.51.100.9.", 22, host_no), // pre-normalisation form only: the handler strips one dot first (Task 4 pins the wire behaviour)
+            ("198.51.100.09", 22, host_no), // leading zero
+            ("::1", 22, host_no),
+            ("[::1]", 22, host_no),
+            ("", 22, host_no),
+        ] {
+            assert_eq!(e.tcp_admits(host, port), want, "{host}:{port}");
+        }
+        // A cidr-only entry admits no name; a hosts-only entry admits no literal.
+        assert_eq!(
+            tcp_entry(&[], &["198.51.100.0/24"], &[22]).tcp_admits("db.corp.test", 22),
+            host_no
+        );
+        assert_eq!(
+            tcp_entry(&["db.corp.test"], &[], &[22]).tcp_admits("198.51.100.9", 22),
+            host_no
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "tcp_admits called on non-Tcp entry")]
+    fn tcp_admits_panics_on_a_non_tcp_entry() {
+        let _ = public_policy_entry(&["example.org"], false, &[443]).tcp_admits("example.org", 443);
+    }
+
+    /// T5: bidirectional overlap with the deny-list is refused (including the API server and "this network"); public cidrs
+    /// are fine; the internal ranges are still required.
+    #[test]
+    fn tcp_cidrs_that_overlap_the_deny_list_either_way_are_refused_and_public_cidrs_are_allowed() {
+        let internal = [ipv4net("10.96.0.0/12")];
+        let api = Some("10.96.0.1".parse().unwrap());
+        let load = |cidr: &str| {
+            Catalog {
+                entries: vec![tcp_entry(&[], &[cidr], &[22])],
+            }
+            .validate_ranges(&internal, api)
+        };
+        for denied in [
+            "127.0.0.0/8",
+            "127.0.0.1/32",
+            "169.254.169.254/32",
+            "169.254.0.0/16",
+            "0.0.0.0/0",
+            "0.0.0.0/8",
+            "0.5.0.0/16",
+            "224.0.0.0/4",
+            "255.255.255.255/32",
+            "10.96.0.0/12",
+            "10.96.5.0/24",
+            "10.0.0.0/8",
+            "10.96.0.1/32",
+        ] {
+            let e = load(denied).unwrap_err().to_string();
+            assert!(
+                e.contains("entry 'db-tcp'") && e.contains("overlaps"),
+                "{denied}: {e}"
+            );
+        }
+        for ok in [
+            "192.168.58.10/32",
+            "198.51.100.0/24",
+            "8.8.8.0/24",
+            "172.16.5.0/24",
+            "10.1.0.0/16",
+        ] {
+            assert!(load(ok).is_ok(), "{ok}");
+        }
+        let none = Catalog {
+            entries: vec![tcp_entry(&[], &["198.51.100.0/24"], &[22])],
+        }
+        .validate_ranges(&[], None)
+        .unwrap_err()
+        .to_string();
+        assert!(none.contains("KUBECLAW_INTERNAL_RANGES"), "{none}");
+        assert!(Catalog {
+            entries: vec![tcp_entry(&[], &["127.0.0.1/32"], &[22])]
+        }
+        .into_servable(&internal, api)
+        .is_err());
+    }
+
+    /// Review Focus 1 (T6): CONNECT matches Tunnel entries first, so a tcp entry admitting a Tunnel entry's exact authority
+    /// is refused at load -- by pattern and by literal -- with a positive control that differs in one property.
+    #[test]
+    fn tcp_entry_admitting_a_tunnel_authority_is_refused_by_pattern_and_by_literal() {
+        let load = |tunnel_host: &str, tunnel_port: u16, tcp: serde_json::Value| {
+            Catalog::from_json(&json!({"entries":[
+                {"id":"tun","tunnel_host":tunnel_host,"tunnel_port":tunnel_port},
+                {"id":"db-tcp","tcp":tcp}
+            ]}))
+        };
+        // By literal: the tunnel host is an IPv4 literal inside cidrs, the port is listed.
+        let e = load(
+            "192.168.58.11",
+            9000,
+            json!({"cidrs":["192.168.58.0/24"],"ports":[9000]}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("entry 'db-tcp'") && e.contains("tun") && e.contains("192.168.58.11:9000"),
+            "{e}"
+        );
+        assert!(
+            load(
+                "192.168.58.11",
+                9000,
+                json!({"cidrs":["192.168.58.0/24"],"ports":[9001]})
+            )
+            .is_ok(),
+            "other port"
+        );
+        assert!(
+            load(
+                "192.168.58.11",
+                9000,
+                json!({"cidrs":["192.168.59.0/24"],"ports":[9000]})
+            )
+            .is_ok(),
+            "other cidr"
+        );
+        // By pattern: the tunnel host is a name matching hosts.
+        let e = load(
+            "api.acme.test",
+            6000,
+            json!({"hosts":["*.acme.test"],"ports":[6000]}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("entry 'db-tcp'") && e.contains("api.acme.test:6000"),
+            "{e}"
+        );
+        assert!(
+            load(
+                "api.acme.test",
+                6000,
+                json!({"hosts":["*.acme.test"],"ports":[6001]})
+            )
+            .is_ok(),
+            "other port"
+        );
+        assert!(
+            load(
+                "api.acme.test",
+                6000,
+                json!({"hosts":["*.other.test"],"ports":[6000]})
+            )
+            .is_ok(),
+            "other pattern"
+        );
+        // The tunnel host is normalised as find_tunnel_entry does (case, one trailing dot).
+        assert!(load(
+            "API.Acme.Test.",
+            6000,
+            json!({"hosts":["api.acme.test"],"ports":[6000]})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn needs_internal_ranges_counts_tcp_entries() {
+        let tcp = Catalog::from_json(&tcp_catalog_json(
+            json!({"hosts":["db.corp.test"],"ports":[22]}),
+        ))
+        .unwrap();
+        assert!(tcp.has_tcp_entries() && tcp.needs_internal_ranges());
+        assert!(!tcp.has_range_entries() && !tcp.has_public_entries());
+        let host_only = Catalog::from_json(&json!({"entries":[
+            {"id":"echo","host":"echo","port":8080,"scheme":"http","position":"header","base_url_envs":{}}
+        ]}))
+        .unwrap();
+        assert!(!host_only.has_tcp_entries() && !host_only.needs_internal_ranges());
+    }
+
+    /// Review Focus 1 (T1): a tcp entry is CONNECT-only. `route` answers `None` for its id exactly as for an unknown id.
+    #[test]
+    fn route_never_returns_a_tcp_entry() {
+        let c = Catalog::from_json(&json!({"entries":[
+            {"id":"db-tcp","tcp":{"hosts":["db.corp.test"],"ports":[22]}},
+            {"id":"echo","host":"echo","port":8080,"scheme":"http","position":"header","base_url_envs":{}}
+        ]}))
+        .unwrap();
+        assert!(
+            c.route("/db-tcp/x").is_none()
+                && c.route("/db-tcp").is_none()
+                && c.route("db-tcp/x").is_none()
+        );
+        assert!(
+            c.route("/echo/x").is_some(),
+            "control: a Host entry still routes"
+        );
+        assert!(
+            c.entries[0].auth_required(),
+            "fail closed if route ever changed"
+        );
+    }
+
     #[test]
     fn public_without_internal_ranges_fails_validate_ranges_and_ranges_are_the_control() {
         let catalog = Catalog {
@@ -2326,7 +2853,8 @@ mod tests {
             .expect_err("a public entry with no declared ranges must fail closed");
         let text = err.to_string();
         assert!(
-            text.contains("Range or public entry") && text.contains("KUBECLAW_INTERNAL_RANGES"),
+            text.contains("Range, public or tcp entry")
+                && text.contains("KUBECLAW_INTERNAL_RANGES"),
             "{text}"
         );
         assert!(

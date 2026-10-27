@@ -58,8 +58,8 @@ fn dynamic_services_active(backend: &str, policy_present: bool) -> bool {
 }
 
 /// Whether `KUBERNETES_SERVICE_HOST` must parse as an IPv4 address (so the API server is in the deny-list): the catalog needs
-/// declared internal ranges (a Range or public entry) or dynamic services are active. One predicate, so a public-only
-/// catalog cannot silently skip the API-server address.
+/// declared internal ranges (a Range, public or tcp entry) or dynamic services are active. One predicate, so a
+/// public-only catalog cannot silently skip the API-server address.
 fn api_server_must_resolve(catalog: &Catalog, backend: &str, policy_present: bool) -> bool {
     catalog.needs_internal_ranges() || dynamic_services_active(backend, policy_present)
 }
@@ -199,7 +199,7 @@ async fn main() -> anyhow::Result<()> {
         parse_internal_ranges(&std::env::var("KUBECLAW_INTERNAL_RANGES").unwrap_or_default())?;
     // spec E6: the broker always denies its own API server address, read
     // from the well-known in-cluster env var -- not a setting an operator
-    // configures separately. `Catalog::needs_internal_ranges` (Range or public;
+    // configures separately. `Catalog::needs_internal_ranges` (Range, public or tcp;
     // not a hand-copied `matches!` here) determines whether a present-but-
     // unparseable value is a hard startup error -- see `resolve_api_server`
     // and `Catalog::needs_internal_ranges`'s doc for why this must be the same

@@ -28,7 +28,7 @@ pub mod websocket;
 
 pub use catalog::{
     Catalog, CatalogEntry, CredentialId, CredentialPosition, Destination, PublicError,
-    PublicPolicy, RangeError, SecretRef, ServableCatalog, UpstreamScheme,
+    PublicPolicy, RangeError, SecretRef, ServableCatalog, TcpError, TcpPolicy, UpstreamScheme,
 };
 pub use dns_filter::{
     cluster_local_service_parts, is_resolver_denied, FilteringResolver, ResolverDenied,

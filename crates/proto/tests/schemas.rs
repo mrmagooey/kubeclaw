@@ -762,6 +762,81 @@ fn a_public_entry_cannot_also_carry_another_arms_destination() {
     assert!(validate(SchemaKind::Catalog, &v).is_err());
 }
 
+// --- tcp entries: catalog.schema.json's 6th (tcp) oneOf arm -------------------
+
+fn tcp_entry(tcp: serde_json::Value) -> serde_json::Value {
+    json!({"entries":[{"id":"db-tcp","tcp":tcp}]})
+}
+
+#[test]
+fn accepts_tcp_entries_in_each_documented_shape() {
+    for tcp in [
+        json!({"hosts":["db.corp.test","*.svc.corp.test"],"ports":[5432]}),
+        json!({"cidrs":["198.51.100.0/24"],"ports":[22,2222]}),
+        json!({"hosts":["db.corp.test"],"cidrs":["198.51.100.7/32"],"ports":[25]}),
+    ] {
+        assert!(
+            validate(SchemaKind::Catalog, &tcp_entry(tcp.clone())).is_ok(),
+            "{tcp}"
+        );
+    }
+}
+
+#[test]
+fn rejects_tcp_entries_with_a_foreign_field_or_a_bad_member() {
+    let base = || json!({"id":"db-tcp","tcp":{"hosts":["db.corp.test"],"ports":[22]}});
+    for (key, value) in [
+        (
+            "credential_ref",
+            json!({"kind":"Secret","name":"s","key":"k"}),
+        ),
+        ("scheme", json!("https")),
+        ("position", json!("header")),
+        ("websocket", json!(true)),
+        ("base_url_envs", json!({})),
+        ("host", json!("db.corp.test")),
+        ("public", json!({"hosts":["example.org"]})),
+        ("tunnel_host", json!("t")),
+    ] {
+        let mut entry = base();
+        entry[key] = value;
+        assert!(
+            validate(SchemaKind::Catalog, &json!({"entries":[entry]})).is_err(),
+            "{key}"
+        );
+    }
+    for tcp in [
+        json!({"hosts":["db.corp.test"]}), // ports are required, no default
+        json!({"hosts":["db.corp.test"],"ports":[]}),
+        json!({"hosts":["db.corp.test"],"ports":[0]}),
+        json!({"hosts":["db.corp.test"],"ports":[65536]}),
+        json!({"hosts":["db.corp.test"],"ports":[22],"unknown":1}),
+        json!({"hosts":[""],"ports":[22]}),
+        json!({"cidrs":["not-a-cidr"],"ports":[22]}),
+        json!({"cidrs":[5],"ports":[22]}),
+        json!({"cidrs":["10.0.0.0/33"],"ports":[22]}), // prefix length is 0-32 in the schema itself
+        json!({"cidrs":["10.0.0.0/099"],"ports":[22]}),
+        json!({"hosts":["db.corp.test"],"ports":[22],"any_public":true}),
+    ] {
+        assert!(
+            validate(SchemaKind::Catalog, &tcp_entry(tcp.clone())).is_err(),
+            "{tcp}"
+        );
+    }
+    // Control: the same base entry, untouched, is valid, and so are the prefix-length bounds 0 and 32.
+    assert!(validate(SchemaKind::Catalog, &json!({"entries":[base()]})).is_ok());
+    for ok in ["0.0.0.0/0", "10.0.0.0/32", "10.0.0.0/8"] {
+        assert!(
+            validate(
+                SchemaKind::Catalog,
+                &tcp_entry(json!({"cidrs":[ok],"ports":[22]}))
+            )
+            .is_ok(),
+            "{ok}"
+        );
+    }
+}
+
 const DIGEST_IMAGE: &str =
     "ghcr.io/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 

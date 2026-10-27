@@ -305,7 +305,7 @@ fn check_upstream_catalog(
     // A `Public` entry is refused too: a model-provider URL is operator-fixed (4.8).
     anyhow::ensure!(
         matches!(entry.destination, kubeclaw_broker::Destination::Host { .. }),
-        "{}={:?} must name a Host catalog entry (not a Range, Public, Tunnel or Verify entry)",
+        "{}={:?} must name a Host catalog entry (not a Range, Public, Tunnel, Verify or Tcp entry)",
         env.upstream,
         e.upstream
     );
@@ -1123,7 +1123,7 @@ mod tests {
         let err = refused.check_catalog(&catalog).unwrap_err().to_string();
         assert!(
             err.contains(
-                "must name a Host catalog entry (not a Range, Public, Tunnel or Verify entry)"
+                "must name a Host catalog entry (not a Range, Public, Tunnel, Verify or Tcp entry)"
             ),
             "{err}"
         );

@@ -416,7 +416,7 @@ A tool that must fetch an https URL on a host the model chooses names a `public`
 
 ### Standard clients: `HTTPS_PROXY`
 
-A tool that already speaks the standard proxy protocol needs no URL rewriting. When the operator has set `KUBECLAW_BROKER_PROXY_URL` and a name in your manifest's `credentials` is a `public` catalog entry, the Job gets `HTTPS_PROXY` and `https_proxy` set to `http://kubeclaw:$(KUBECLAW_PROXY_TOKEN)@<broker host>:<port>`, and `KUBECLAW_PROXY_TOKEN` (read from the Job's own token Secret, never written into the Job object). The clients that read it: curl, git, pip, Go `net/http`, Python `requests` and `httpx`, and Node with an env-proxy agent. The client opens `CONNECT <host>:<port>` to the broker with Basic auth; the broker dials the address your entry admits and then copies bytes, so TLS runs between your tool and the public host.
+A tool that already speaks the standard proxy protocol needs no URL rewriting. When the operator has set `KUBECLAW_BROKER_PROXY_URL` and a name in your manifest's `credentials` is a `public` or `tcp` catalog entry, the Job gets `HTTPS_PROXY` and `https_proxy` set to `http://kubeclaw:$(KUBECLAW_PROXY_TOKEN)@<broker host>:<port>`, and `KUBECLAW_PROXY_TOKEN` (read from the Job's own token Secret, never written into the Job object). The clients that read it: curl, git, pip, Go `net/http`, Python `requests` and `httpx`, and Node with an env-proxy agent. The client opens `CONNECT <host>:<port>` to the broker with Basic auth; the broker dials the address your entry admits and then copies bytes, so TLS runs between your tool and the public host (for a public entry; a `tcp` entry's stream is opaque and carries whatever protocol the client speaks).
 
 To turn it on, name a `public` entry in the manifest's `credentials`; nothing else is needed:
 
@@ -433,9 +433,23 @@ What to expect:
 - The bound is the same as path addressing: the host must match the entry's `hosts` (or the entry is `any_public`) and the port must be in its `ports` (default 443). When several public entries in `credentials` admit the host, they are tried in catalog order and the first with a permitted address is used.
 - Refusals, as the client sees them:
   - `407` no credential (the proxy challenge). With the injected env this means the token is missing, which should not happen.
-  - `403` host or port outside every entry in your `credentials`; also an IP literal, a name that does not resolve, an address the broker will not dial, or a token that does not verify.
+  - `403` host or port outside every entry in your `credentials`; also an IP literal (an IPv4 literal is admitted only by a `tcp` entry's `cidrs`), a name that does not resolve, an address the broker will not dial, or a token that does not verify.
   - `503` more than 32 open tunnels for one principal and entry.
   - `502` the broker could not reach the address.
 - There is no `NO_PROXY`: every in-cluster URL the platform gives you is `http://` and so is never proxied, but an in-cluster `https://` name is refused by the proxy.
-- `HTTPS_PROXY`, `https_proxy` and `KUBECLAW_PROXY_TOKEN` are reserved when the injection happens: a catalog `base_url_envs` entry with one of those names is dropped from that Job's env.
+- `HTTPS_PROXY`, `https_proxy`, `KUBECLAW_PROXY_TOKEN` and `KUBECLAW_PROXY_HOSTPORT` are reserved when the injection happens: a catalog `base_url_envs` entry with one of those names is dropped from that Job's env.
 - The proxy URL carries the Job's token, which expires with the Job. A verbose client or an environment dump can echo it into your output and so into the model's context: do not print the environment and do not enable verbose proxy logging.
+
+### Non-URL clients and `tcp` entries
+
+A `tcp` catalog entry (INSTALL.md, "A `tcp` entry (raw TCP CONNECT)") approves raw TCP to named hosts and/or IPv4 CIDRs on explicit ports. Name it in `credentials` like a `public` entry and the Job gets the same proxy variables, plus `KUBECLAW_PROXY_HOSTPORT`: the broker's bare `host:port`, for clients that cannot read `HTTPS_PROXY`. It carries no secret. The token is still `KUBECLAW_PROXY_TOKEN`. An IPv4 literal is admitted only by a `tcp` entry's `cidrs`; a public entry never admits one. A tcp-only Job's `HTTPS_PROXY` also makes an https call to a host no entry admits fail with 403 from the proxy rather than a network error.
+
+The stream is opaque. Clients that speak CONNECT (curl for the schemes it supports) use it directly: `curl --proxytunnel -x "$HTTPS_PROXY" telnet://10.1.2.3:9000`. For everything else bridge a local port to the destination with a CONNECT-capable relay; the tool image must contain socat or ncat (for example `RUN apk add --no-cache socat` on Alpine):
+
+- socat: `socat TCP-LISTEN:<lport>,fork,bind=127.0.0.1 PROXY:<broker host>:<dest-host>:<dest-port>,proxyport=<broker port>,proxyauth=kubeclaw:$KUBECLAW_PROXY_TOKEN`, then connect your client to `127.0.0.1:<lport>`. Split `KUBECLAW_PROXY_HOSTPORT` into host and port in your wrapper.
+- ncat: `ncat --proxy $KUBECLAW_PROXY_HOSTPORT --proxy-type http --proxy-auth kubeclaw:$KUBECLAW_PROXY_TOKEN <dest-host> <dest-port>`.
+- ssh: set `ProxyCommand` to the ncat form (or a socat form): `ssh -o ProxyCommand='ncat --proxy $KUBECLAW_PROXY_HOSTPORT --proxy-type http --proxy-auth kubeclaw:$KUBECLAW_PROXY_TOKEN %h %p' user@db-jump`; git over ssh uses the same through `core.sshCommand`: `git -c core.sshCommand="ssh -o ProxyCommand='ncat --proxy $KUBECLAW_PROXY_HOSTPORT --proxy-type http --proxy-auth kubeclaw:$KUBECLAW_PROXY_TOKEN %h %p'" clone ssh://git@host:22/repo.git`.
+
+Do not print the environment or enable verbose proxy logging: the proxy URL and the `--proxy-auth` argument carry the Job's token. The socat `proxyauth=` and ncat `--proxy-auth` forms put the token on a command line, where any process in the pod can read it through `ps` or `/proc/*/cmdline`; this adds no authority (the token file is already readable and the token expires with the Job), but avoid logging command lines.
+
+**Idle timeout.** The broker closes a pipe that carries no bytes for 300 seconds, and the timeout is fixed. A long-idle session must send application traffic or reconnect: ssh `ServerAliveInterval=60`, libpq `keepalives_idle` (which only helps when the client sends app-level traffic; a TCP keepalive is not application data and does not reset the timer).

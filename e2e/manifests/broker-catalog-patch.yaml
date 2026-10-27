@@ -159,6 +159,12 @@
 # *.pub.acme.test glob on port 8443; `public-open` is `any_public: true` (it logs the startup WARN and lets the deny-list tests
 # run without a glob in the way). Both open ONLY the secret-backends fixture's /32 through allow_private_cidrs; the existing
 # broker-egress clause (TCP 8443 to 192.168.58.13/32) is reused.
+#
+# tcp entries (docs/specs/2026-10-26-v2-tcp-entries.md section 7): `tcp-literal` admits ONLY the IPv4 literal 192.168.58.10 on
+# 18080 (range-target-ext's plain-TCP port; the broker-egress clause 192.168.58.0/24:18080 already exists). It cannot use
+# tcp-echo-ext (192.168.58.11:9000) or ergo-ext (192.168.58.12:6697): those are the `tunnel-echo` / `irc-ergo` Tunnel entries'
+# exact authorities, and a tcp entry admitting a Tunnel authority is refused at load (T6). `tcp-name` admits the name
+# x.tcp.acme.test (fake-public-dns, a SAN of the fixture leaf) on 8443 and dials 192.168.58.13 because its cidrs contain it.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -190,6 +196,8 @@ data:
         { "id": "external-echo", "host": "upstream.example.test", "port": 18080, "scheme": "http", "position": "header", "base_url_envs": {} },
         { "id": "rebind-probe", "host": "rebind.example.test", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": {} },
         { "id": "public-probe", "public": { "hosts": ["api.acme.test", "*.pub.acme.test"], "ports": [8443], "allow_private_cidrs": ["192.168.58.13/32"] } },
-        { "id": "public-open", "public": { "any_public": true, "ports": [8443], "allow_private_cidrs": ["192.168.58.13/32"] } }
+        { "id": "public-open", "public": { "any_public": true, "ports": [8443], "allow_private_cidrs": ["192.168.58.13/32"] } },
+        { "id": "tcp-literal", "tcp": { "cidrs": ["192.168.58.10/32"], "ports": [18080] } },
+        { "id": "tcp-name", "tcp": { "hosts": ["x.tcp.acme.test"], "cidrs": ["192.168.58.13/32"], "ports": [8443] } }
       ]
     }

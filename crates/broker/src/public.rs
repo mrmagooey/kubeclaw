@@ -232,6 +232,12 @@ pub fn any_public_warning(entry: &CatalogEntry) -> Option<String> {
     })
 }
 
+/// T3: a strict dotted quad. `Ipv4Addr::from_str` accepts exactly four decimal octets with no leading zeros, so `127.1`,
+/// `0x7f.0.0.1`, `010.0.0.1`, `2130706433` and `1.2.3.4.5` are not literals (and fail `validate_host`, so they are refused).
+pub(crate) fn parse_ipv4_literal(host: &str) -> Option<Ipv4Addr> {
+    host.parse::<Ipv4Addr>().ok()
+}
+
 /// H3: the CONNECT credential. `x-kubeclaw-token` if the header exists (its value alone; an empty or non-UTF-8 value is
 /// "no credential", plan ruling 3), else `Proxy-Authorization: Basic base64(<user>:<token>)` with the username ignored.
 /// A non-Basic scheme, invalid base64, invalid UTF-8, no `:` or an empty token is `None`. Read ONLY on CONNECT.
@@ -251,25 +257,30 @@ pub(crate) fn connect_credential(headers: &HeaderMap) -> Option<String> {
     (!token.is_empty()).then(|| token.to_string())
 }
 
-/// H4: the catalog's `Public` entries, in catalog order, whose id is in `creds` and whose `hosts`/`any_public` and `ports`
-/// admit `host:port` (the one rule path mode uses). A host that is not a DNS name (IP literal, single label, trailing dot)
-/// admits nothing, even under `any_public`. `host` must be the `normalize_authority` output (lower-case, one trailing dot
-/// stripped): the DNS-name check rejects upper case, so an unnormalised host fails closed with no candidates.
-pub(crate) fn public_candidates<'a>(
+/// T8: the catalog's `Public` and `Tcp` entries, in catalog order, whose id is in `creds` and which admit `host:port`
+/// by their OWN rule (`public_admits` / `tcp_admits`, the one definition each). A host that is neither a strict IPv4
+/// literal nor a DNS name (single label, trailing dot, `127.1`, `0x7f.1`, upper case) admits nothing. A literal is
+/// only ever admitted by a Tcp entry (a Public entry refuses it, even under `any_public`). `host` must be the
+/// `normalize_authority` output.
+pub(crate) fn connect_candidates<'a>(
     catalog: &'a ServableCatalog,
     creds: &[String],
     host: &str,
     port: u16,
 ) -> Vec<&'a CatalogEntry> {
-    if crate::dynamic::validate_host(host).is_err() {
+    let literal = parse_ipv4_literal(host).is_some();
+    if !literal && crate::dynamic::validate_host(host).is_err() {
         return Vec::new();
     }
     catalog
         .entries()
         .iter()
-        .filter(|e| matches!(e.destination, Destination::Public { .. }))
         .filter(|e| creds.iter().any(|c| c == &e.id))
-        .filter(|e| e.public_admits(host, port).is_ok())
+        .filter(|e| match &e.destination {
+            Destination::Public { .. } => !literal && e.public_admits(host, port).is_ok(),
+            Destination::Tcp { .. } => e.tcp_admits(host, port).is_ok(),
+            _ => false,
+        })
         .collect()
 }
 
@@ -291,24 +302,30 @@ impl PickError {
     }
 }
 
-/// H4 + H8: one lookup answer, filtered per candidate with THAT candidate's `allow_private_cidrs`; the first candidate with a
-/// surviving address wins and its first survivor is the pinned dial address.
-pub(crate) fn pick_public_dial<'a>(
+/// T4: the allow list a connect candidate's dial filter uses: a Public entry's `allow_private_cidrs`, a Tcp entry's
+/// `cidrs`. `None` for any other kind (skipped).
+fn connect_allow(entry: &CatalogEntry) -> Option<&[ipnet::Ipv4Net]> {
+    match &entry.destination {
+        Destination::Public { public } => Some(&public.allow_private_cidrs),
+        Destination::Tcp { tcp } => Some(&tcp.cidrs),
+        _ => None,
+    }
+}
+
+/// H4 + H8 + T4: one answer set (the lookup, or a literal as a one-element list), filtered per candidate with THAT
+/// candidate's allow list; the first candidate with a surviving address wins and its first survivor is the pinned
+/// dial address.
+pub(crate) fn pick_connect_dial<'a>(
     addrs: &[SocketAddr],
     candidates: &[&'a CatalogEntry],
     internal_ranges: &[ipnet::Ipv4Net],
     api_server: Option<Ipv4Addr>,
 ) -> Result<(&'a CatalogEntry, SocketAddr), PickError> {
     for entry in candidates {
-        let Destination::Public { public } = &entry.destination else {
+        let Some(allow) = connect_allow(entry) else {
             continue;
         };
-        let (survivors, _) = crate::dynamic::filter_dynamic_addrs(
-            addrs.to_vec(),
-            internal_ranges,
-            api_server,
-            &public.allow_private_cidrs,
-        );
+        let (survivors, _) = crate::dynamic::filter_dynamic_addrs(addrs.to_vec(), internal_ranges, api_server, allow);
         if let Some(first) = survivors.first() {
             return Ok((entry, *first));
         }
@@ -628,7 +645,7 @@ mod connect_tests {
     }
 
     #[test]
-    fn public_candidates_table() {
+    fn connect_candidates_table() {
         let cat = servable(vec![
             pe("p-globs", &["api.acme.test", "*.pub.acme.test"], false, &[8443], &[]),
             pe("p-any", &[], true, &[443, 8443], &[]),
@@ -638,7 +655,7 @@ mod connect_tests {
         ]);
         let ids = |creds: &[&str], host: &str, port: u16| -> Vec<String> {
             let creds: Vec<String> = creds.iter().map(|c| c.to_string()).collect();
-            public_candidates(&cat, &creds, host, port)
+            connect_candidates(&cat, &creds, host, port)
                 .iter()
                 .map(|e| e.id.clone())
                 .collect()
@@ -672,34 +689,34 @@ mod connect_tests {
     }
 
     #[test]
-    fn pick_public_dial_applies_each_candidates_own_allow_list() {
+    fn pick_connect_dial_applies_each_candidates_own_allow_list() {
         let internal: Vec<ipnet::Ipv4Net> = vec!["10.96.0.0/12".parse().unwrap()];
         let none = pe("no-allow", &[], true, &[443], &[]);
         let open = pe("open-32", &["a.test"], false, &[443], &["192.168.58.13/32"]);
         let private = [sa("192.168.58.13:443")];
         // Only the entry that opens the /32 may dial it.
         assert_eq!(
-            pick_public_dial(&private, &[&none], &internal, None),
+            pick_connect_dial(&private, &[&none], &internal, None),
             Err(PickError::Denied)
         );
-        let (e, a) = pick_public_dial(&private, &[&open], &internal, None).unwrap();
+        let (e, a) = pick_connect_dial(&private, &[&open], &internal, None).unwrap();
         assert_eq!((e.id.as_str(), a), ("open-32", sa("192.168.58.13:443")));
         // A mixed answer: the denied half is dropped and the first survivor is dialled (public 8.8.4.4).
         let mixed = [sa("10.96.5.5:443"), sa("8.8.4.4:443")];
         assert_eq!(
-            pick_public_dial(&mixed, &[&none], &internal, None).unwrap().1,
+            pick_connect_dial(&mixed, &[&none], &internal, None).unwrap().1,
             sa("8.8.4.4:443")
         );
         // An allow list never re-opens the cluster ranges, loopback, link-local or "this network".
         for denied in ["10.96.5.5:443", "127.0.0.1:443", "169.254.169.254:443", "0.1.2.3:443"] {
             assert_eq!(
-                pick_public_dial(&[sa(denied)], &[&open], &internal, None),
+                pick_connect_dial(&[sa(denied)], &[&open], &internal, None),
                 Err(PickError::Denied),
                 "{denied}"
             );
         }
         assert_eq!(
-            pick_public_dial(
+            pick_connect_dial(
                 &[sa("8.8.4.4:443")],
                 &[&none],
                 &internal,
@@ -718,15 +735,15 @@ mod connect_tests {
         let any = pe("a-any", &[], true, &[8443], &[]);
         let narrow = pe("b-narrow", &["api.acme.test"], false, &[8443], &["192.168.58.13/32"]);
         let answer = [sa("192.168.58.13:8443")];
-        let (e, a) = pick_public_dial(&answer, &[&any, &narrow], &internal, None).unwrap();
+        let (e, a) = pick_connect_dial(&answer, &[&any, &narrow], &internal, None).unwrap();
         assert_eq!((e.id.as_str(), a), ("b-narrow", sa("192.168.58.13:8443")));
         // Control: with only the shadowing entry the same answer is refused.
         assert_eq!(
-            pick_public_dial(&answer, &[&any], &internal, None),
+            pick_connect_dial(&answer, &[&any], &internal, None),
             Err(PickError::Denied)
         );
         // Control: a public answer is taken by the FIRST candidate.
-        let (e, _) = pick_public_dial(&[sa("8.8.4.4:8443")], &[&any, &narrow], &internal, None).unwrap();
+        let (e, _) = pick_connect_dial(&[sa("8.8.4.4:8443")], &[&any, &narrow], &internal, None).unwrap();
         assert_eq!(e.id, "a-any");
     }
 
@@ -734,12 +751,12 @@ mod connect_tests {
     fn an_all_ipv6_answer_is_not_ipv4_and_a_mixed_one_uses_its_ipv4_half() {
         let any = pe("a-any", &[], true, &[443], &[]);
         let v6 = [sa("[2001:db8::1]:443"), sa("[::ffff:8.8.4.4]:443")];
-        assert_eq!(pick_public_dial(&v6, &[&any], &[], None), Err(PickError::NotIpv4));
+        assert_eq!(pick_connect_dial(&v6, &[&any], &[], None), Err(PickError::NotIpv4));
         assert_eq!(PickError::NotIpv4.reason(), "not_ipv4");
         assert_eq!(PickError::Denied.reason(), "denied");
         let mixed = [sa("[2001:db8::1]:443"), sa("8.8.4.4:443")];
         assert_eq!(
-            pick_public_dial(&mixed, &[&any], &[], None).unwrap().1,
+            pick_connect_dial(&mixed, &[&any], &[], None).unwrap().1,
             sa("8.8.4.4:443")
         );
     }
@@ -769,12 +786,47 @@ mod connect_tests {
         assert_eq!(connect_credential(&h).as_deref(), Some("first"));
     }
 
+    /// T3: a strict dotted quad only. Everything `Ipv4Addr::from_str` refuses is not a literal (and fails `validate_host`).
+    #[test]
+    fn parse_ipv4_literal_table() {
+        for (s, want) in [
+            ("10.0.0.1", Some(Ipv4Addr::new(10, 0, 0, 1))),
+            ("198.51.100.9", Some(Ipv4Addr::new(198, 51, 100, 9))),
+            ("0.0.0.0", Some(Ipv4Addr::new(0, 0, 0, 0))),
+            ("255.255.255.255", Some(Ipv4Addr::new(255, 255, 255, 255))),
+            ("127.1", None),
+            ("0x7f.0.0.1", None),
+            ("010.0.0.1", None),
+            ("1.2.3.4.5", None),
+            ("1.2.3", None),
+            ("2130706433", None),
+            ("256.1.1.1", None),
+            ("1.2.3.4:80", None),
+            ("1.2.3.4.", None),
+            (" 1.2.3.4", None),
+            ("+1.2.3.4", None),
+            ("::1", None),
+            ("[::1]", None),
+            ("api.acme.test", None),
+            ("", None),
+        ] {
+            assert_eq!(parse_ipv4_literal(s), want, "{s:?}");
+            if want.is_none() && !s.is_empty() {
+                // A non-literal is refused by the name rule too: the two checks together leave no bypass.
+                assert!(
+                    s == "api.acme.test" || crate::dynamic::validate_host(s).is_err(),
+                    "{s:?} must not be a valid DNS name"
+                );
+            }
+        }
+    }
+
     #[test]
     fn an_unnormalised_uppercase_host_yields_no_candidates() {
         let cat = servable(vec![pe("p-any", &[], true, &[443], &[])]);
         let creds = vec!["p-any".to_string()];
-        assert!(public_candidates(&cat, &creds, "API.Example.com", 443).is_empty());
-        assert_eq!(public_candidates(&cat, &creds, "api.example.com", 443).len(), 1);
+        assert!(connect_candidates(&cat, &creds, "API.Example.com", 443).is_empty());
+        assert_eq!(connect_candidates(&cat, &creds, "api.example.com", 443).len(), 1);
     }
 
     #[test]
@@ -783,8 +835,191 @@ mod connect_tests {
         let any = pe("a-any", &[], true, &[443], &[]);
         let mixed = [sa("[2001:db8::1]:443"), sa("10.96.5.5:443")];
         assert_eq!(
-            pick_public_dial(&mixed, &[&any], &internal, None),
+            pick_connect_dial(&mixed, &[&any], &internal, None),
             Err(PickError::Denied)
         );
+    }
+
+    fn te(id: &str, hosts: &[&str], cidrs: &[&str], ports: &[u16]) -> CatalogEntry {
+        CatalogEntry {
+            websocket: false,
+            id: id.to_string(),
+            destination: Destination::Tcp {
+                tcp: crate::catalog::TcpPolicy {
+                    hosts: hosts.iter().map(|h| h.to_string()).collect(),
+                    cidrs: cidrs.iter().map(|c| c.parse().unwrap()).collect(),
+                    ports: ports.to_vec(),
+                },
+            },
+            scheme: Default::default(),
+            position: CredentialPosition::Header,
+            base_url_envs: Default::default(),
+            credential_ref: None,
+        }
+    }
+
+    /// T8: Public and Tcp entries named in creds form ONE candidate list, in catalog order, each admitting by its own
+    /// rule.
+    #[test]
+    fn connect_candidates_mixes_public_and_tcp_in_catalog_order() {
+        let cat = servable(vec![
+            pe("p-first", &["db.corp.test"], false, &[5432], &[]),
+            te("t-second", &["db.corp.test"], &["198.51.100.0/24"], &[5432]),
+            pe("p-any", &[], true, &[5432], &[]),
+            te("t-cidr", &[], &["198.51.100.0/24"], &[22]),
+        ]);
+        let ids = |creds: &[&str], host: &str, port: u16| -> Vec<String> {
+            let creds: Vec<String> = creds.iter().map(|c| c.to_string()).collect();
+            connect_candidates(&cat, &creds, host, port)
+                .iter()
+                .map(|e| e.id.clone())
+                .collect()
+        };
+        let all = ["t-cidr", "p-any", "t-second", "p-first"]; // creds order is irrelevant
+        assert_eq!(ids(&all, "db.corp.test", 5432), ["p-first", "t-second", "p-any"]);
+        assert_eq!(ids(&["t-second"], "db.corp.test", 5432), ["t-second"]);
+        assert_eq!(ids(&["p-first"], "db.corp.test", 5432), ["p-first"]);
+        // Only entries named in creds; a port outside every entry admits nothing.
+        assert!(ids(&[], "db.corp.test", 5432).is_empty());
+        assert!(ids(&all, "db.corp.test", 5433).is_empty());
+        // A name is admitted by tcp hosts only when it matches.
+        assert_eq!(ids(&all, "x.other.test", 5432), ["p-any"]);
+    }
+
+    /// T3/T8: a literal can only have tcp candidates (public refuses literals, even under any_public).
+    #[test]
+    fn a_literal_authority_has_only_tcp_candidates() {
+        let cat = servable(vec![
+            pe("p-any", &[], true, &[22], &[]),
+            te("t-cidr", &[], &["198.51.100.0/24"], &[22]),
+            te("t-name", &["db.corp.test"], &[], &[22]),
+        ]);
+        let creds: Vec<String> = ["p-any", "t-cidr", "t-name"].iter().map(|c| c.to_string()).collect();
+        let ids = |host: &str, port: u16| -> Vec<String> {
+            connect_candidates(&cat, &creds, host, port)
+                .iter()
+                .map(|e| e.id.clone())
+                .collect()
+        };
+        assert_eq!(ids("198.51.100.9", 22), ["t-cidr"]);
+        for none in ["198.51.101.9", "10.0.0.5", "127.0.0.1"] {
+            assert!(ids(none, 22).is_empty(), "{none}: not inside any cidr");
+        }
+        assert!(ids("198.51.100.9", 80).is_empty(), "port");
+        // Non-strict numeric spellings are neither literals nor names: no candidate at all, even under any_public.
+        for bad in [
+            "198.51.100",
+            "0xc6.51.100.9",
+            "0306.51.100.9",
+            "3325256713",
+            "198.51.100.09",
+            "[::1]",
+            "198.51.100.9.",
+        ] {
+            // (the dotted spelling is the raw, pre-normalisation form; `normalize_authority` makes it the bare
+            // literal on the wire)
+            assert!(ids(bad, 22).is_empty(), "{bad}");
+        }
+        // Control: the name still resolves through the name rules.
+        assert_eq!(ids("db.corp.test", 22), ["p-any", "t-name"]);
+    }
+
+    /// T4: a private answer survives only inside `cidrs`; a PUBLIC answer survives even outside `cidrs` for a name
+    /// (pinned, Review Focus 3); the non-overridable deny-list always applies; a candidate list falls through like
+    /// item 2's H4.
+    #[test]
+    fn pick_connect_dial_uses_cidrs_for_tcp_candidates() {
+        let internal: Vec<ipnet::Ipv4Net> = vec!["10.96.0.0/12".parse().unwrap()];
+        let inside = te("t-in", &["db.corp.test"], &["192.168.58.13/32"], &[8443]);
+        let elsewhere = te("t-out", &["db.corp.test"], &["198.51.100.0/24"], &[8443]);
+        let private = [sa("192.168.58.13:8443")];
+        // Private space: only the entry whose cidrs contain it may dial it.
+        let (e, a) = pick_connect_dial(&private, &[&inside], &internal, None).unwrap();
+        assert_eq!((e.id.as_str(), a), ("t-in", sa("192.168.58.13:8443")));
+        assert_eq!(
+            pick_connect_dial(&private, &[&elsewhere], &internal, None),
+            Err(PickError::Denied)
+        );
+        // Fall-through: an earlier candidate that cannot dial it does not shadow a later one that can.
+        let (e, _) = pick_connect_dial(&private, &[&elsewhere, &inside], &internal, None).unwrap();
+        assert_eq!(e.id, "t-in");
+        // T4 pin: a public answer outside cidrs is dialled (cidrs do not confine names).
+        let public = [sa("8.8.4.4:8443")];
+        assert_eq!(
+            pick_connect_dial(&public, &[&inside], &internal, None).unwrap().1,
+            sa("8.8.4.4:8443")
+        );
+        // The deny-list is never re-opened: loopback, link-local, "this network", the cluster range, the API server.
+        let wide = te(
+            "t-wide",
+            &["db.corp.test"],
+            &["127.0.0.1/32", "169.254.169.254/32", "10.96.5.5/32", "0.1.2.3/32"],
+            &[8443],
+        );
+        for denied in [
+            "127.0.0.1:8443",
+            "169.254.169.254:8443",
+            "10.96.5.5:8443",
+            "0.1.2.3:8443",
+        ] {
+            assert_eq!(
+                pick_connect_dial(&[sa(denied)], &[&wide], &internal, None),
+                Err(PickError::Denied),
+                "{denied}"
+            );
+        }
+        assert_eq!(
+            pick_connect_dial(
+                &[sa("8.8.4.4:8443")],
+                &[&inside],
+                &internal,
+                Some(Ipv4Addr::new(8, 8, 4, 4))
+            ),
+            Err(PickError::Denied),
+            "the API server address"
+        );
+        // Mixed kinds keep their own allow lists: a public entry's allow_private_cidrs is not a tcp entry's cidrs.
+        let open_pub = pe("p-open", &["db.corp.test"], false, &[8443], &["192.168.58.13/32"]);
+        let (e, _) = pick_connect_dial(&private, &[&elsewhere, &open_pub], &internal, None).unwrap();
+        assert_eq!(e.id, "p-open");
+        // A non-connect entry in the list is skipped, not an error.
+        assert_eq!(
+            pick_connect_dial(&private, &[&host_entry("h")], &internal, None),
+            Err(PickError::Denied)
+        );
+    }
+
+    /// Review Focus 2/3: a literal is filtered exactly like a resolved answer (the handler passes it as a one-element
+    /// list).
+    #[test]
+    fn a_literal_candidate_is_filtered_like_a_resolved_answer() {
+        let internal: Vec<ipnet::Ipv4Net> = vec!["10.96.0.0/12".parse().unwrap()];
+        let t = te("t-lit", &[], &["192.168.58.10/32", "8.8.8.0/24"], &[18080]);
+        for (literal, ok) in [
+            ("192.168.58.10:18080", true),
+            ("8.8.8.8:18080", true),
+            ("192.168.58.11:18080", false),
+        ] {
+            let got = pick_connect_dial(&[sa(literal)], &[&t], &internal, None);
+            assert_eq!(got.is_ok(), ok, "{literal}");
+            if ok {
+                let (entry, addr) = got.unwrap();
+                assert_eq!((entry.id.as_str(), addr), ("t-lit", sa(literal)), "{literal}");
+            }
+        }
+        // A hand-built entry (bypassing validation) that lists a deny-listed address still cannot dial it.
+        let evil = te(
+            "t-evil",
+            &[],
+            &["127.0.0.1/32", "169.254.169.254/32", "0.0.0.0/32"],
+            &[18080],
+        );
+        for denied in ["127.0.0.1:18080", "169.254.169.254:18080", "0.0.0.0:18080"] {
+            assert_eq!(
+                pick_connect_dial(&[sa(denied)], &[&evil], &internal, None),
+                Err(PickError::Denied),
+                "{denied}"
+            );
+        }
     }
 }

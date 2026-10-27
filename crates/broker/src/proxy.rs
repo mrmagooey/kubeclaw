@@ -1107,6 +1107,8 @@ async fn proxy_handler(
                         );
                         None
                     }
+                    // `route` never returns a Tcp entry; nothing to audit here.
+                    Destination::Tcp { .. } => None,
                 };
                 if let Some(dest) = dest {
                     audit_line(
@@ -1187,6 +1189,11 @@ async fn proxy_handler(
                 body,
             )
             .await;
+        }
+        // `Catalog::route` never returns a `Tcp` entry (CONNECT only), so this is unreachable in production; answer like an
+        // unknown id rather than dial or panic.
+        Destination::Tcp { .. } => {
+            return (StatusCode::NOT_FOUND, "no catalog entry for this path").into_response();
         }
     };
 

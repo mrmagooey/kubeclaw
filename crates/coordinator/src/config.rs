@@ -284,8 +284,8 @@ pub fn parse_broker_proxy_url(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<O
     Ok(Some(ProxyAuthority { host: host.to_string(), port }))
 }
 
-/// H12: one startup WARN when the catalog has `public` entries but no proxy URL is configured (tool Jobs then get no
-/// `HTTPS_PROXY`; path addressing still works).
+/// H12/T15: one startup WARN when the catalog has `public` or `tcp` entries but no proxy URL is configured (tool Jobs
+/// then get no `HTTPS_PROXY` and no `KUBECLAW_PROXY_HOSTPORT`; path addressing of public entries still works).
 pub fn proxy_unset_warning(catalog: &kubeclaw_broker::Catalog, proxy: &Option<ProxyAuthority>) -> Option<String> {
     if proxy.is_some() {
         return None;
@@ -293,12 +293,17 @@ pub fn proxy_unset_warning(catalog: &kubeclaw_broker::Catalog, proxy: &Option<Pr
     let ids: Vec<&str> = catalog
         .entries
         .iter()
-        .filter(|e| matches!(e.destination, kubeclaw_broker::Destination::Public { .. }))
+        .filter(|e| {
+            matches!(
+                e.destination,
+                kubeclaw_broker::Destination::Public { .. } | kubeclaw_broker::Destination::Tcp { .. }
+            )
+        })
         .map(|e| e.id.as_str())
         .collect();
     (!ids.is_empty()).then(|| {
         format!(
-            "KUBECLAW_BROKER_PROXY_URL is unset but the catalog has public entries {ids:?}: tool Jobs get no HTTPS_PROXY, so stock clients (curl, git, pip) cannot reach them; set it to the broker's http://<host>:<port> to enable"
+            "KUBECLAW_BROKER_PROXY_URL is unset but the catalog has public or tcp entries {ids:?}: tool Jobs get no HTTPS_PROXY and no KUBECLAW_PROXY_HOSTPORT, so stock clients (curl, git, pip, ssh via ProxyCommand) cannot reach them; set it to the broker's http://<host>:<port> to enable"
         )
     })
 }
@@ -880,21 +885,21 @@ mod tests {
     }
 
     #[test]
-    fn the_unset_warning_fires_only_with_public_entries_and_no_variable() {
+    fn the_unset_warning_fires_for_public_or_tcp_entries_and_no_variable() {
         use kubeclaw_broker::Catalog;
         let json = |entries: serde_json::Value| Catalog::from_json(&serde_json::json!({ "entries": entries })).unwrap();
-        let with_public = json(serde_json::json!([
-            { "id": "web", "public": { "hosts": ["api.example.org"] } },
-            { "id": "echo", "host": "echo", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": {} }
-        ]));
-        let without = json(serde_json::json!([
-            { "id": "echo", "host": "echo", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": {} }
-        ]));
+        let echo = serde_json::json!({ "id": "echo", "host": "echo", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": {} });
+        let public = serde_json::json!({ "id": "web", "public": { "hosts": ["api.example.org"] } });
+        let tcp = serde_json::json!({ "id": "db", "tcp": { "hosts": ["db.corp.example"], "ports": [5432] } });
         let set = Some(ProxyAuthority { host: "broker".into(), port: 8443 });
-        let w = proxy_unset_warning(&with_public, &None).expect("public entries and no variable warns");
-        assert!(w.contains("KUBECLAW_BROKER_PROXY_URL") && w.contains("web"), "{w}");
-        assert_eq!(proxy_unset_warning(&with_public, &set), None, "variable set");
-        assert_eq!(proxy_unset_warning(&without, &None), None, "no public entries");
+        let w = proxy_unset_warning(&json(serde_json::json!([public, echo])), &None).expect("public entries and no variable warns");
+        assert!(w.contains("KUBECLAW_BROKER_PROXY_URL") && w.contains("[\"web\"]") && !w.contains("db"), "{w}");
+        let w = proxy_unset_warning(&json(serde_json::json!([tcp, echo])), &None).expect("tcp entries and no variable warns");
+        assert!(w.contains("KUBECLAW_BROKER_PROXY_URL") && w.contains("[\"db\"]") && !w.contains("web") && !w.contains("echo"), "{w}");
+        let both = proxy_unset_warning(&json(serde_json::json!([public, tcp, echo])), &None).unwrap();
+        assert!(both.contains("web") && both.contains("db"), "{both}");
+        assert_eq!(proxy_unset_warning(&json(serde_json::json!([public, tcp])), &set), None, "variable set");
+        assert_eq!(proxy_unset_warning(&json(serde_json::json!([echo])), &None), None, "no connect entries");
     }
 
     /// Minimal env for a `none` coordinator: no namespace, DNS IP or init image.

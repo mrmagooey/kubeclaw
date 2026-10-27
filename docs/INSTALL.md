@@ -572,7 +572,7 @@ A `public` catalog entry lets a tool Job, a capability or a brokered channel tha
 
 - Exactly one of `hosts` (a non-empty list of exact lower-case DNS names and `*.suffix` globs) or `"any_public": true` is required; neither, or both, refuses the catalog. A bare `*` in `hosts` is refused: write `"any_public": true` instead. `ports` defaults to `[443]`; a request without `:port` means 443, and 443 must then be listed. `base_url_envs` is optional but is the only way a Job learns its base URL (the coordinator injects exactly the variables it names); the entry carries only `id`, `public` and `base_url_envs` (any other destination field, such as `scheme`, `position` or `credential_ref`, is refused).
 - A request is `/<id>/<dns-name>[:port]/<rest>`. The broker always dials https and validates the certificate against the name. IP literals, upper-case names, single-label names, a trailing dot and backslashes are refused (`403 destination not allowed`), a redirect (3xx) is returned to the caller unfollowed, and IPv6-only hosts are not reachable.
-- A `public` entry requires `KUBECLAW_INTERNAL_RANGES`: the broker refuses to start with a public entry and no declared range (`catalog contains a Range or public entry but KUBECLAW_INTERNAL_RANGES is unset or empty`). It resolves every name itself, refuses any address in the cluster or internal ranges, loopback, link-local (the cloud metadata address), the API server and private or shared space, and dials only the address it validated.
+- A `public` entry requires `KUBECLAW_INTERNAL_RANGES`: the broker refuses to start with a public entry and no declared range (`catalog contains a Range, public or tcp entry but KUBECLAW_INTERNAL_RANGES is unset or empty`). It resolves every name itself, refuses any address in the cluster or internal ranges, loopback, link-local (the cloud metadata address), the API server and private or shared space, and dials only the address it validated.
 - `allow_private_cidrs` (default none) opens a sub-block of private or shared space for THIS entry only, for example `["192.168.58.13/32"]` for an in-network fixture. It never opens loopback, link-local, `KUBECLAW_INTERNAL_RANGES`, the API server or IPv6, and the entry does not inherit the dynamic boundary policy's `allow_private_cidrs`.
 - The broker's client trusts the usual web roots plus the extra roots in `KUBECLAW_DYNAMIC_CA_BUNDLE`, the same bundle dynamic services use. Leave it unset in production unless a private CA is needed: a CA placed there becomes valid for every host the entry admits.
 - Tool-supplied headers pass through unchanged, including `Cookie` and `X-Forwarded-*`. The broker strips only `Host`, the broker token, `Authorization`, `Proxy-Authorization`, hop-by-hop and `Sec-WebSocket-*` headers, and adds no header of its own beyond what an HTTP client needs (`Host`, framing).
@@ -620,11 +620,50 @@ The first eleven `except` ranges are the broker's built-in deny-list; replace `<
 
 ### Tool Job HTTPS_PROXY (CONNECT to public entries)
 
-Set `KUBECLAW_BROKER_PROXY_URL` on the coordinator to `http://<host>:<port>` of the broker (scheme `http`, a host, an explicit port, no userinfo, path empty or `/`, no query; anything else aborts startup). Unset means no injection. `deploy/base` sets it to `http://broker.<namespace>.svc.cluster.local:8443`, rewritten by the overlays like `KUBECLAW_BROKER_ANTHROPIC_BASE_URL`. When it is set, every foreground and background tool Job whose token names a `public` entry gets `HTTPS_PROXY`, `https_proxy` and `KUBECLAW_PROXY_TOKEN` (a `secretKeyRef` to the Job's token Secret). If the catalog has public entries and the variable is unset, the coordinator logs one WARN at startup (`KUBECLAW_BROKER_PROXY_URL is unset but the catalog has public entries [...]: tool Jobs get no HTTPS_PROXY ...`). There is no NetworkPolicy change: tool Jobs already reach the broker on 8443, and CONNECT dials the same addresses and ports as path addressing, so the `broker-egress-public` policy above already covers it.
+Set `KUBECLAW_BROKER_PROXY_URL` on the coordinator to `http://<host>:<port>` of the broker (scheme `http`, a host, an explicit port, no userinfo, path empty or `/`, no query; anything else aborts startup). Unset means no injection. `deploy/base` sets it to `http://broker.<namespace>.svc.cluster.local:8443`, rewritten by the overlays like `KUBECLAW_BROKER_ANTHROPIC_BASE_URL`. When it is set, every foreground and background tool Job whose token names a `public` or `tcp` entry gets `HTTPS_PROXY`, `https_proxy`, `KUBECLAW_PROXY_TOKEN` (a `secretKeyRef` to the Job's token Secret) and `KUBECLAW_PROXY_HOSTPORT` (the broker's bare `host:port`, for clients that cannot read a proxy URL; it carries no secret). If the catalog has public or tcp entries and the variable is unset, the coordinator logs one WARN at startup (`KUBECLAW_BROKER_PROXY_URL is unset but the catalog has public or tcp entries [...]: tool Jobs get no HTTPS_PROXY and no KUBECLAW_PROXY_HOSTPORT ...`). There is no NetworkPolicy change for the Job: tool Jobs already reach the broker on 8443. The BROKER's own egress to a `tcp` entry's addresses does need one (see "A `tcp` entry" below). CONNECT to a public entry dials the same addresses and ports as path addressing, so the `broker-egress-public` policy above already covers it.
 
-The broker serves this on its existing listener: a `CONNECT host:port` is a Tunnel (channel adapters) when the authority matches a `Tunnel` entry, and otherwise a public CONNECT for any `typ: broker` token holder whose `creds` name a public entry. Limits: 32 concurrent tunnels per principal and entry (a fixed constant; concurrent Jobs of one principal share the cap), 10 s to dial, 300 s idle. Each connection writes an open and a close audit line (`kind=public`, with the requested host).
+The broker serves this on its existing listener: a `CONNECT host:port` is a Tunnel (channel adapters) when the authority matches a `Tunnel` entry, and otherwise a public or tcp CONNECT for any `typ: broker` token holder whose `creds` name a public or tcp entry that admits the authority. Limits: 32 concurrent tunnels per principal and entry (a fixed constant; concurrent Jobs of one principal share the cap), 10 s to dial, 300 s idle. Each connection writes an open and a close audit line (`kind=public` or `kind=tcp`, with the requested host).
 
 Accepted risks: the stream is opaque to the broker, so it cannot stop domain fronting (an SNI or Host header naming a different site on a CDN inside an admitted host), and with `any_public` a tool may tunnel any protocol, not only TLS, to any listed port of any public host; prefer `hosts` over `any_public`. The proxy URL in a Job's environment carries the Job's token and can be echoed by a tool into its output; it adds no authority (the token is already readable from the mounted file) and expires with the Job. A CONNECT with no credential now gets `407 Proxy Authentication Required` where it used to get 404.
+
+### A `tcp` entry (raw TCP CONNECT)
+
+A `tcp` entry approves raw TCP to named hosts and/or IPv4 CIDRs on explicit ports, for clients that are not HTTPS: a database, an SMTP relay, an LDAP server, an ssh jump host.
+
+```json
+{ "id": "corp-db", "tcp": { "hosts": ["db.corp.example"], "cidrs": ["198.51.100.0/24"], "ports": [5432] } }
+```
+
+- **CONNECT only.** The entry is reached by `CONNECT host:port` on the broker's listener with a broker token whose `creds` name it, exactly like a public CONNECT (the same `Proxy-Authorization: Basic` or `x-kubeclaw-token`, the same 407 challenge). A path-mode request naming the entry id is answered like an unknown id. Tool Jobs and capabilities with delegation-minted broker tokens can hold it; a tunnel token cannot.
+- **Fields.** `ports` is required (1..65535, no default). At least one of `hosts` and `cidrs` must be non-empty. `hosts` are the public patterns (an exact name or `*.suffix`; a bare `*` is refused). `cidrs` are IPv4 CIDRs; the entry carries no `credential_ref`, `position`, `websocket` or `base_url_envs`.
+- **Admission.** An authority is admitted when its port is in `ports` and either it is an IPv4 literal inside `cidrs`, or it is a DNS name matching `hosts`. A literal is parsed strictly as four decimal octets; `127.1`, `0x7f.1`, `010.0.0.1` and `2130706433` are never a literal and are refused.
+- **The dial filter.** The broker looks a name up once (a literal needs no lookup), filters the answers through the same deny-list as every other egress, and dials the first survivor, pinned. A private or shared-space address is dialled only inside `cidrs`; a public address is dialled. `cidrs` does not confine names: a `hosts` name that resolves to a public address outside `cidrs` is dialled, because naming the host is the grant. The non-overridable ranges (loopback, link-local, `0.0.0.0/8`, multicast, broadcast), `KUBECLAW_INTERNAL_RANGES` and the API server are never dialled.
+- **Startup validation.** A catalog with a `tcp` entry needs `KUBECLAW_INTERNAL_RANGES`, as `Range` and `public` entries do. A cidr that overlaps (contains or is contained in) any denied range is refused, as is a tcp entry that admits the authority of a `Tunnel` entry: CONNECT matches Tunnels first, so such an entry would be shadowed.
+- **Limits and audit.** 32 concurrent connections per principal and entry (literal and name connections of one entry share the count), 10 s to dial, 300 s idle. Each connection writes an open and a close line with `kind=tcp`; a denial of an IPv4 literal is `kind=tcp` even when no entry was chosen.
+- **Opaque to the broker.** The stream is not inspected, so an admitted `host:port` may carry any protocol: the operator's `hosts`, `cidrs` and `ports` are the whole bound.
+
+The broker can only dial what its own egress NetworkPolicy admits. Add one clause per entry as a NetworkPolicy such as `broker-egress-tcp` (additive, like `broker-egress-public`):
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: broker-egress-tcp
+  namespace: kubeclaw
+spec:
+  podSelector:
+    matchLabels:
+      app: broker
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 198.51.100.0/24     # the entry's cidrs; add the resolved addresses of its hosts
+      ports:
+        - protocol: TCP
+          port: 5432                  # the entry's ports
+```
 
 ## 9. Catalog Host entries and internal addresses (I10)
 
@@ -1857,7 +1896,7 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_BACKGROUND_JOB_START_SECONDS` | `300` | Start bound of a background Job, `10..=3600`. | all (parsed in every mode; used only with `kubernetes`) |
 | `KUBECLAW_BACKGROUND_JOB_MAX_SECONDS` | `86400` | Operator ceiling on a background task's deadline, `1..=604800`. | all (parsed in every mode; used only with `kubernetes`) |
 | `KUBECLAW_TOOL_SCRATCH_MAX_MIB` | `2048` | Operator ceiling on a tool Job's writable `/tmp` scratch, `1..=65536` MiB, digits only; anything else aborts startup. | all (parsed in every mode; used only with `kubernetes`) |
-| `KUBECLAW_BROKER_PROXY_URL` | unset | The broker's proxy listener, `http://<host>:<port>` (explicit port, no userinfo, path or query; anything else, including an empty value, aborts startup; leave it unset to disable). When set, tool Jobs that name a `public` catalog entry get `HTTPS_PROXY`. | all (used only with `kubernetes`) |
+| `KUBECLAW_BROKER_PROXY_URL` | unset | The broker's proxy listener, `http://<host>:<port>` (explicit port, no userinfo, path or query; anything else, including an empty value, aborts startup; leave it unset to disable). When set, tool Jobs that name a `public` or `tcp` catalog entry get `HTTPS_PROXY`, `https_proxy`, `KUBECLAW_PROXY_TOKEN` and `KUBECLAW_PROXY_HOSTPORT`. | all (used only with `kubernetes`) |
 | `KUBECLAW_ALLOW_SEED_FIXTURE` | unset | Exactly `1` allows the test-only `kubeclaw-coordinator seed-e2e-fixture` subcommand. Never set it against a real database. | test only |
 
 ### Broker
