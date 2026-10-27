@@ -2059,6 +2059,8 @@ service names; the variables are identical.
 
 By default a tool Job reaches only the broker (8443) and `restricted-dns` (53): the static `kubeclaw-workload-egress` policy, and a tool manifest cannot declare raw egress. An egress profile is the operator's explicit exception, for a tool that needs what the broker cannot carry: UDP (SNMP), ICMP, raw sockets (an nmap SYN or UDP scan), or normal DNS resolution of names outside the catalog. A profile binds specific tool images to a label, optional cluster DNS, optional ICMP echo, optional `NET_RAW` and an optional forced approval. KubeClaw never creates or edits a NetworkPolicy and the coordinator has no NetworkPolicy RBAC: you write the rule that selects the label.
 
+If your tool only needs TCP or HTTPS, use a `tcp` or `public` catalog entry first (INSTALL section 8): that traffic is broker-mediated and audited. Profiles are for what those cannot carry.
+
 Default off. With `KUBECLAW_EGRESS_PROFILES_PATH` unset, nothing in this section applies and every tool Job is exactly as before.
 
 ### The file
@@ -2142,11 +2144,17 @@ An `ipBlock` that covers pod, service, node or metadata ranges bypasses the brok
 
 For `NET_RAW` the image must `setcap cap_net_raw+eip` its binary (for example `RUN setcap cap_net_raw+eip /usr/bin/nmap`) and must not live on a nosuid rootfs, which defeats file capabilities. The container's bounding set is then only `NET_RAW`, which is why `allowPrivilegeEscalation: true` is needed. Some nmap modes need capabilities beyond `NET_RAW`; those modes are unsupported. Ping needs no capability: use `ping: true` alone for an ICMP-echo-only tool.
 
-A namespace enforcing Pod Security Admission `restricted` rejects `NET_RAW` and privilege escalation. Switching the shared namespace to `baseline` loosens the control plane's pods too; prefer a cluster where you can exempt this one workload class, and treat this as a deliberate loosening.
+Pod Security Admission decides what a namespace may run. `ping: true` (the safe sysctl `net.ipv4.ping_group_range`) and `dns: cluster` are allowed under `baseline` and under `restricted`. `NET_RAW` is not: `baseline` only permits adding a short list of capabilities (`NET_BIND_SERVICE`, `SETUID` and similar) that does not include `NET_RAW`, and under Pod Security Admission `restricted` the `allowPrivilegeEscalation: true` it needs is rejected too. A profile with `NET_RAW` therefore needs the namespace at Pod Security Admission `privileged`, or a PSA exemption for it. KubeClaw's install sets no PSA labels today. Moving the shared namespace to `privileged` loosens the control plane's pods too; prefer a cluster where you can exempt this one workload class, and treat that as a deliberate loosening.
 
 ### Updating a binding
 
-The file is loaded at startup only: edit the ConfigMap and restart the coordinator. Until then, calls from a tool whose registered image no longer equals its binding fail until the restart (or until the registration is moved back), with the image-mismatch refusal (`tool '<name>' is bound to egress profile '<profile>' but its registered image differs from the operator's binding`), before any approval prompt, task or Job. Running Jobs keep the posture they were spawned with, and in-flight Jobs run to their deadline. `PUT /admin/registry/tools/:name` for a bound name with another image is stored as submitted and returns a warning naming the profile and the bound image. A tool name can be bound to one image at a time, in one profile, so a digest rotation is a file edit plus a restart, never an overlap of the old and new image. The refusal the model sees names the tool and the profile, never the image.
+The file is loaded at startup only: edit the ConfigMap and restart the coordinator.
+
+Until then, calls from a tool whose registered image no longer equals its binding fail until the restart (or until the registration is moved back), with the image-mismatch refusal (`tool '<name>' is bound to egress profile '<profile>' but its registered image differs from the operator's binding`), before any approval prompt, task or Job.
+
+Running Jobs keep the posture they were spawned with, and in-flight Jobs run to their deadline.
+
+`PUT /admin/registry/tools/:name` for a bound name with another image is stored as submitted and returns a warning naming the profile and the bound image. A tool name can be bound to one image at a time, in one profile, so a digest rotation is a file edit plus a restart, never an overlap of the old and new image. The refusal the model sees names the tool and the profile, never the image.
 
 ### Risks (read before enabling)
 

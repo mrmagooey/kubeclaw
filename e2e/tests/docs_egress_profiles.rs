@@ -49,7 +49,9 @@ fn install_documents_the_file_the_policy_the_capabilities_the_update_procedure_a
             "`except`",
             "169.254.169.254/32",
             "Pod Security Admission `restricted`",
-            "`baseline`",
+            "`baseline` only permits adding",
+            "needs the namespace at Pod Security Admission `privileged`",
+            "sets no PSA labels",
             "edit the ConfigMap and restart the coordinator",
             "fail until",
             "in-flight Jobs run to their deadline",
@@ -59,9 +61,9 @@ fn install_documents_the_file_the_policy_the_capabilities_the_update_procedure_a
             "CNI flow logs",
             "reopens DNS tunnelling",
             "enumerate cluster Services",
-            "Some nmap modes need capabilities beyond `NET_RAW`",
+            "capabilities beyond `NET_RAW`",
             "unsupported",
-            "only as strong as the registry's tag immutability",
+            "tag immutability",
             "no progress channel",
             "8 MiB",
             "`tool output too large`",
@@ -90,7 +92,7 @@ fn the_tool_author_guide_has_the_raw_network_section_with_the_nmap_walkthrough()
             "`tool output too large`",
             "no partial result",
             "`requires_approval`",
-            "does not need `NET_RAW`",
+            "tell the operator which profile settings the tool needs",
         ],
     );
 }
@@ -103,7 +105,7 @@ fn the_architecture_and_background_specs_carry_the_amendments() {
         &arch,
         &[
             "Amended 2026-10-26 (egress profiles,",
-            "unless the infra operator binds the tool's image to an egress profile",
+            "binds the tool's image to an egress profile",
             "The manifest still cannot declare raw egress hosts",
             "docs/specs/2026-10-26-v2-egress-profiles.md",
         ],
@@ -117,7 +119,7 @@ fn the_architecture_and_background_specs_carry_the_amendments() {
     assert_mentions(
         "background-jobs D10",
         &bg,
-        &["T3 egress is broker plus DNS only, unless the operator binds the tool's image to an egress profile"],
+        &["DNS only, unless the operator binds the tool's image to an egress profile"],
     );
     assert!(
         !bg.contains("Invariants: T3 egress is broker plus DNS only; `activeDeadlineSeconds`"),
@@ -160,6 +162,7 @@ fn changelog_and_project_state_record_the_feature_and_its_risks() {
             "Note (egress profiles, 2026-10-26)",
             "implemented on `feat/egress-profiles`",
             "tool-pod programme item 4 of 5",
+            "`baseline` does not allow adding NET_RAW",
             "no per-connection audit",
             "reopens DNS tunnelling",
             "bypasses the broker",

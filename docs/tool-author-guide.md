@@ -470,7 +470,7 @@ Walkthrough, a port scan as a background tool:
    USER 65532:65532
    ```
 
-   A plain connect scan (`nmap -sT`) does not need `NET_RAW`; ask for the capability only for SYN, UDP and OS scans. ICMP echo alone does not need `NET_RAW` either: ask for `ping`.
+   A plain connect scan (`nmap -sT`) does not need `NET_RAW`; tell the operator which profile settings the tool needs (`NET_RAW`, `ping`, cluster DNS) and no more: `NET_RAW` only for SYN, UDP and OS scans, and ICMP echo alone does not need `NET_RAW`, only `ping`.
 2. Register it as a background tool with `background.deadline_seconds` set in the manifest (a long scan is a background Job; see the `background` subsection of section 2 above for its lifetime and follow-up). The operator may also set `requires_approval` on the profile, so every scan is held for the user's `/approve`.
 3. There is no progress channel: the user sees nothing until the task completes. The result is the completion follow-up, capped by the 8 MiB log cap; above that the task fails with `tool output too large`. A deadline expiry yields no partial result, so chunk the work (a few hosts or a port range per call) to fit the deadline.
 4. Emit a compact summary, not raw tool output: run `nmap -oX -`, parse it in the wrapper, and print one JSON object with the open ports per host as the MCP result.
