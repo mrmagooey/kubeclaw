@@ -1,6 +1,6 @@
 //! Pure decision functions of the e2e support code, tested without a cluster (docs/specs/2026-10-27-v2-test-speed.md section 8).
 use support::{
-    adopt_needs_settle, exe_stem_of, is_backend_owner, keyring_adoption, should_heal, BringUpReason, KeyringDecision, RolloutStatus,
+    adopt_needs_settle, current_exe_stem, exe_stem_of, is_backend_owner, keyring_adoption, should_heal, BringUpReason, KeyringDecision, RolloutStatus,
     BACKEND_OWNER_BINARIES,
 };
 
@@ -105,4 +105,11 @@ fn owner_binaries_match_on_the_exe_stem_and_never_heal() {
         assert!(!is_backend_owner(other), "{other}");
         assert!(should_heal(other), "{other}");
     }
+}
+
+/// Pins the wiring, not just the predicate: this very binary is a non-owner, so the housekeeping would heal in it.
+#[test]
+fn this_binary_resolves_to_its_stem_and_would_heal() {
+    assert_eq!(current_exe_stem(), "harness_decisions");
+    assert!(should_heal(&current_exe_stem()));
 }

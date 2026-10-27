@@ -465,8 +465,8 @@ fn ensure_control_plane_inner() -> Result<()> {
     .map_err(|e| anyhow::anyhow!(e))
 }
 
-/// The one-per-process housekeeping around a control-plane readiness step, in this order: SWEEP (probe pods left by dead runs; filled by
-/// Task 3/5 of the test-speed plan), then `ready` (readiness / bring-up), then HEAL (restore the default secret backend and policy a crashed
+/// The one-per-process housekeeping around a control-plane readiness step, in this order: SWEEP (probe pods left by dead runs; still a
+/// no-op stub, Task 5 fills it), then `ready` (readiness / bring-up), then HEAL (restore the default secret backend and policy a crashed
 /// owner file left changed; owner binaries are excluded). Both `ensure_control_plane` and `adopt_or_bring_up` go through here, so every
 /// binary that touches the control plane gets it exactly once whichever door it enters by.
 fn with_housekeeping<T>(ready: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -492,7 +492,7 @@ fn with_housekeeping<T>(ready: impl FnOnce() -> Result<T>) -> Result<T> {
     Ok(out)
 }
 
-/// Deletes probe pods a killed earlier run left behind. No-op stub: Task 3/5 of docs/specs/2026-10-27-v2-test-speed.md fill it.
+/// Deletes probe pods a killed earlier run left behind. No-op stub: Task 5 of docs/specs/2026-10-27-v2-test-speed.md fills it (the heal was done in Task 3).
 fn sweep_stale_probe_pods() -> Result<()> {
     Ok(())
 }

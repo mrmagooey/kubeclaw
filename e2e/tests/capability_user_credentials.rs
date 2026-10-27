@@ -3,6 +3,7 @@
 //! Needs the cluster from `cd e2e && ./cluster-up.sh` (images via `e2e/build-images.sh`, which rebuilds reference/capability-external,
 //! and `bash e2e/secret-backends-up.sh pre` for the `acme-https-ext` upstream fixture).
 //! Both principals are fresh users of this suite (never the shared device fixture user, which other suites disable).
+//! ORDER: the `zz_restore_default_cluster` test relies on libtest running tests in name order, i.e. `-- --test-threads=1` (the gate does this).
 mod support;
 
 use std::sync::{Mutex, OnceLock};

@@ -115,6 +115,14 @@ pub fn await_vehicle(dev: &DeviceEnv, native_identity: &str) -> Result<()> {
 /// a non-owner binary has not attached one.
 pub fn heal_default_backend() -> Result<()> {
     let nothing = || Ok(());
+    match current_backend()?.as_deref() {
+        Some("file") => {}
+        Some(other) => eprintln!("harness heal: secret backend {other} -> file"),
+        None => eprintln!("harness heal: secret backend (broker and coordinator disagree) -> file"),
+    }
     ensure_backend("file", &nothing)?;
+    if !policy_present()? {
+        eprintln!("harness heal: boundary policy absent -> present");
+    }
     ensure_policy(true, &nothing)
 }
