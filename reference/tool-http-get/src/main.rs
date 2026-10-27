@@ -102,6 +102,8 @@ fn target(arguments: &Value, base_url: Option<String>) -> anyhow::Result<Target>
 fn build_client(ca_pem: Option<&str>) -> anyhow::Result<reqwest::Client> {
     let mut b = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
+        // A dropped SYN (a NetworkPolicy deny) must surface as a connect error before the 30 s Job deadline.
+        .connect_timeout(Duration::from_secs(10))
         // Spec E14: a 3xx must reach this tool, not be followed inside `.send()`.
         .redirect(reqwest::redirect::Policy::none());
     if let Some(pem) = ca_pem {
@@ -379,6 +381,19 @@ mod tests {
         for bad in ["ftp://x.test/", "file:///etc/passwd", "HTTP://x.test/", "x.test/get", "//x.test/", ""] {
             assert!(target(&serde_json::json!({"url": bad}), None).is_err(), "{bad:?}");
         }
+    }
+
+    /// A connect to a non-routable address fails within the connect timeout, with text containing "timed out" (or an
+    /// immediate network-unreachable error on hosts with no route), never the 30 s overall timeout.
+    #[tokio::test]
+    async fn a_dropped_connect_fails_within_the_connect_timeout() {
+        let client = build_client(None).unwrap();
+        let start = std::time::Instant::now();
+        let err = client.get("http://10.255.255.1:81/").send().await.unwrap_err();
+        let text = error_chain(&err);
+        eprintln!("connect failure text: {text}");
+        assert!(start.elapsed() < Duration::from_secs(15), "took {:?}: {text}", start.elapsed());
+        assert!(err.is_connect() || err.is_timeout(), "{text}");
     }
 
     #[test]

@@ -97,6 +97,10 @@ fn world() -> Result<World> {
             (MISMATCH, IMAGE, "echo-passthrough"),
         ],
     )?;
+    // The seed's upsert keeps a stale `image` from an earlier run; this file's tools must carry exactly IMAGE.
+    psql_scalar(&format!(
+        "UPDATE tool_manifest SET image = '{IMAGE}' WHERE name IN ('{BOUND}', '{TWIN}', '{MISMATCH}')"
+    ))?;
     let credential_file = write_temp_credential("egress-profiles", &credential);
     let guard = TempFile(credential_file.clone());
     let binary = channel_http_binary()?;
