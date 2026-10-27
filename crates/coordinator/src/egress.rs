@@ -99,6 +99,15 @@ pub enum Resolution<'a> {
     ImageMismatch(&'a Profile),
 }
 
+/// The owned form of a resolution, for the `JobRunner` trait and the tool-call path (no lifetime into the runner).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum EgressGate {
+    #[default]
+    Unbound,
+    Bound { profile: String, requires_approval: bool },
+    ImageMismatch { profile: String },
+}
+
 /// P9: the model-visible refusal for a bound name whose registered image differs from the operator's binding.
 pub fn mismatch_message(tool: &str, profile: &str) -> String {
     format!(
@@ -188,6 +197,17 @@ impl EgressProfiles {
             None => Resolution::None,
             Some((p, b)) if b.image == image => Resolution::Bound(p),
             Some((p, _)) => Resolution::ImageMismatch(p),
+        }
+    }
+
+    /// P9: `resolve`, in the owned form the tool-call path carries.
+    pub fn gate(&self, name: &str, image: &str) -> EgressGate {
+        match self.resolve(name, image) {
+            Resolution::None => EgressGate::Unbound,
+            Resolution::Bound(p) => {
+                EgressGate::Bound { profile: p.name.clone(), requires_approval: p.requires_approval }
+            }
+            Resolution::ImageMismatch(p) => EgressGate::ImageMismatch { profile: p.name.clone() },
         }
     }
 
@@ -392,5 +412,23 @@ mod tests {
         assert_eq!(p.resolve("nmap_scan2", "img:1"), Resolution::None, "no prefix matching");
         assert_eq!(p.binding_for("a").map(|(prof, _)| prof.name.as_str()), Some("multi"));
         assert_eq!(EgressProfiles::default().resolve("nmap_scan", "img:1"), Resolution::None);
+    }
+
+    #[test]
+    fn gate_maps_resolution_to_the_owned_form() {
+        let p = EgressProfiles::parse(&file(json!([
+            {"name": "gated", "tools": [{"name": "a", "image": "i"}], "requires_approval": true},
+            nmap("open", "b", "j")
+        ])))
+        .unwrap();
+        assert_eq!(p.gate("a", "i"), EgressGate::Bound { profile: "gated".into(), requires_approval: true });
+        assert_eq!(p.gate("b", "j"), EgressGate::Bound { profile: "open".into(), requires_approval: false });
+        assert_eq!(p.gate("a", "x"), EgressGate::ImageMismatch { profile: "gated".into() });
+        assert_eq!(p.gate("zzz", "i"), EgressGate::Unbound);
+        assert_eq!(EgressGate::default(), EgressGate::Unbound);
+        assert_eq!(
+            mismatch_message("a", "gated"),
+            "tool 'a' is bound to egress profile 'gated' but its registered image differs from the operator's binding"
+        );
     }
 }

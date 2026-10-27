@@ -2159,6 +2159,10 @@ impl K8sJobRunner {
 
 #[async_trait]
 impl JobRunner for K8sJobRunner {
+    fn egress_gate(&self, tool: &ToolManifestRow) -> crate::egress::EgressGate {
+        self.egress.gate(&tool.name, &tool.image)
+    }
+
     async fn run(
         &self,
         tool: &ToolManifestRow,

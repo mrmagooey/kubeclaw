@@ -693,3 +693,113 @@ async fn unmatched_approval_tools_item_warns_once_per_listing() {
     assert!(warns.iter().all(|l| l.contains("WARN")));
     assert!(!warns.iter().any(|l| l.contains("starcap") || l.contains("item=send") || l.contains("item=\"send\"")), "{warns:?}");
 }
+
+const PLAIN_IMAGE: &str =
+    "registry.example/plain@sha256:0000000000000000000000000000000000000000000000000000000000000000";
+
+fn profiles(json: Value) -> Arc<kubeclaw_coordinator::egress::EgressProfiles> {
+    Arc::new(kubeclaw_coordinator::egress::EgressProfiles::parse(&json.to_string()).unwrap())
+}
+
+/// Review Focus 4: an unflagged registry tool bound to a `requires_approval` profile is held for /approve.
+#[tokio::test]
+async fn a_profile_requires_approval_gates_an_unflagged_registry_tool() {
+    let w = world(vec![batch(vec![call("c1", "plain", json!({"x": 1}))]), done()]).await;
+    w.jobs.set_egress_profiles(profiles(json!({"profiles": [{
+        "name": "scan", "tools": [{"name": "plain", "image": PLAIN_IMAGE}], "requires_approval": true
+    }]})));
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    let (code, text) = prompt(&w, 1).await;
+    assert!(text.contains("plain"), "{text}");
+    assert!(w.jobs.received().is_empty(), "nothing runs before the decision");
+    assert_eq!(decide(&w, "c1", &code, Decision::Approve), Ok(()));
+    finish(&w, r).await;
+    assert_eq!(w.jobs.received().len(), 1, "exactly one Job after approval");
+    assert!(text_of(&w, 1, "c1").contains("plain-out"));
+    assert_eq!(reasons(&approval_audit(&w.pool).await), vec!["approved"]);
+}
+
+#[tokio::test]
+async fn a_profile_without_requires_approval_leaves_an_unflagged_tool_ungated() {
+    let w = world(vec![batch(vec![call("c1", "plain", json!({}))]), done()]).await;
+    w.jobs.set_egress_profiles(profiles(json!({"profiles": [{
+        "name": "scan", "tools": [{"name": "plain", "image": PLAIN_IMAGE}], "requires_approval": false
+    }]})));
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    finish(&w, r).await;
+    assert!(w.sink.prompts().is_empty(), "no prompt");
+    assert_eq!(w.jobs.received().len(), 1);
+    assert!(approval_audit(&w.pool).await.is_empty());
+}
+
+/// A scheduled turn has no user: the profile gate auto-denies exactly like the manifest gate (ruling 10).
+#[tokio::test]
+async fn a_profile_gated_tool_auto_denies_on_a_turn_with_no_user() {
+    let w = world(vec![batch(vec![call("c1", "plain", json!({}))]), done()]).await;
+    w.jobs.set_egress_profiles(profiles(json!({"profiles": [{
+        "name": "scan", "tools": [{"name": "plain", "image": PLAIN_IMAGE}], "requires_approval": true
+    }]})));
+    let r = spawn_turn(&w, TurnKind::Scheduled, "c1").await;
+    finish(&w, r).await;
+    assert_eq!(text_of(&w, 1, "c1"), NO_USER);
+    assert!(w.jobs.received().is_empty());
+}
+
+/// Review Focus 1: a bound name with a different registered image fails closed BEFORE any prompt, with the P9 text.
+#[tokio::test]
+async fn an_image_mismatch_fails_before_any_prompt_and_runs_nothing() {
+    let log = shared_log_buf();
+    // `reg_gated` is flagged requires_approval, so without the new check it WOULD prompt: the mismatch pre-empts it.
+    let w = world(vec![
+        batch(vec![call("c1", "reg_gated", json!({})), call("c2", "plain", json!({}))]),
+        done(),
+    ])
+    .await;
+    w.jobs.set_egress_profiles(profiles(json!({"profiles": [
+        {"name": "scan", "tools": [{"name": "reg_gated", "image": "registry.example/other@sha256:11"}]},
+        {"name": "scan2", "tools": [{"name": "plain", "image": "registry.example/plain-v2@sha256:22"}]}
+    ]})));
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    finish(&w, r).await;
+    assert_eq!(
+        text_of(&w, 1, "c1"),
+        "tool 'reg_gated' is bound to egress profile 'scan' but its registered image differs from the operator's binding"
+    );
+    assert_eq!(
+        text_of(&w, 1, "c2"),
+        "tool 'plain' is bound to egress profile 'scan2' but its registered image differs from the operator's binding"
+    );
+    assert!(is_error_of(&w, 1, "c1") && is_error_of(&w, 1, "c2"));
+    assert!(w.sink.prompts().is_empty(), "no approval prompt for a mismatched image");
+    assert!(w.jobs.received().is_empty(), "no Job ran");
+    assert!(approval_audit(&w.pool).await.is_empty(), "a mismatch is not an approval decision");
+    let logs = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
+    assert!(logs.contains("egress profile image mismatch: tool call refused"), "no WARN line");
+    // Positive control: the same world with the matching image runs `plain` (ungated) and prompts for `reg_gated`.
+    let ok = world(vec![batch(vec![call("c1", "plain", json!({}))]), done()]).await;
+    ok.jobs.set_egress_profiles(profiles(json!({"profiles": [
+        {"name": "scan2", "tools": [{"name": "plain", "image": PLAIN_IMAGE}]}
+    ]})));
+    let r = spawn_turn(&ok, TurnKind::Inbound, "c1").await;
+    finish(&ok, r).await;
+    assert_eq!(ok.jobs.received().len(), 1, "a matching image runs");
+}
+
+/// Review Focus 1: a mismatched BACKGROUND tool creates no task row, no start and no prompt.
+#[tokio::test]
+async fn a_mismatched_background_tool_creates_no_task_and_no_prompt() {
+    let w = world(vec![batch(vec![call("c1", "bg_gated", json!({"x": 1}))]), done()]).await;
+    w.jobs.set_egress_profiles(profiles(json!({"profiles": [{
+        "name": "scan", "tools": [{"name": "bg_gated", "image": "registry.example/not-it@sha256:33"}]
+    }]})));
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    finish(&w, r).await;
+    assert!(text_of(&w, 1, "c1").starts_with("tool 'bg_gated' is bound to egress profile 'scan' but"));
+    assert!(w.sink.prompts().is_empty());
+    assert!(w.jobs.started().is_empty(), "no background Job was started");
+    let tasks: i64 = sqlx::query_scalar("SELECT count(*) FROM task WHERE source = 'job'")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(tasks, 0, "no task row was queued");
+}

@@ -233,6 +233,13 @@ pub trait JobRunner: Send + Sync {
     /// `run` for a tool whose dispatch resolved services (spec 5.1). The default delegates an EMPTY grant to `run` and refuses a
     /// non-empty one: a runner that cannot mint descriptors must never run the tool without the credential it was granted.
     #[allow(clippy::too_many_arguments)]
+    /// P9: how the operator's egress profiles treat this registry tool, asked BEFORE the approval check and before a
+    /// background task is queued. Defaulted: a runner with no profiles (the disabled runner, most fakes) reports
+    /// `Unbound`, which leaves every decision exactly as it was.
+    fn egress_gate(&self, _tool: &ToolManifestRow) -> crate::egress::EgressGate {
+        crate::egress::EgressGate::Unbound
+    }
+
     async fn run_with_services(
         &self,
         tool: &ToolManifestRow,
