@@ -70,7 +70,8 @@ const TOKEN_HEADER: &str = "x-kubeclaw-token";
 /// Only invocation-level problems (bad JSON in, missing token) are process
 /// failures (non-zero exit).
 /// Where a call goes. `Base` is the original path-addressed broker route (needs `HTTP_GET_BASE_URL`); `Url` is an absolute
-/// https URL fetched through the standard proxy env (`HTTPS_PROXY`) with no capability header (vehicle-only).
+/// http(s) URL with no capability header (vehicle-only; reqwest applies `HTTPS_PROXY` to https only, so an http URL is
+/// always direct).
 #[derive(Debug, PartialEq, Eq)]
 enum Target {
     Base { base: String, path: String },
@@ -79,7 +80,10 @@ enum Target {
 
 fn target(arguments: &Value, base_url: Option<String>) -> anyhow::Result<Target> {
     if let Some(url) = arguments.get("url").and_then(Value::as_str) {
-        anyhow::ensure!(url.starts_with("https://"), "url must be an https URL");
+        anyhow::ensure!(
+            url.starts_with("https://") || url.starts_with("http://"),
+            "url must be an http or https URL"
+        );
         return Ok(Target::Url(url.to_string()));
     }
     let base = base_url.with_context(|| {
@@ -356,7 +360,7 @@ mod tests {
     }
 
     #[test]
-    fn target_prefers_url_and_refuses_a_non_https_one() {
+    fn target_prefers_url_and_accepts_only_http_and_https() {
         let args = serde_json::json!({"url": "https://x.pub.acme.test:8443/get"});
         assert_eq!(
             target(&args, None).unwrap(),
@@ -367,10 +371,14 @@ mod tests {
             Target::Base { .. }
         ));
         assert!(target(&serde_json::json!({"path": "/p"}), None).is_err());
-        assert!(
-            target(&serde_json::json!({"url": "http://x.test/"}), None).is_err(),
-            "https only"
+        assert_eq!(
+            target(&serde_json::json!({"url": "http://192.168.58.10:18080/get"}), None).unwrap(),
+            Target::Url("http://192.168.58.10:18080/get".into()),
+            "plain http is allowed (a direct-egress fixture); reqwest sends it past HTTPS_PROXY"
         );
+        for bad in ["ftp://x.test/", "file:///etc/passwd", "HTTP://x.test/", "x.test/get", "//x.test/", ""] {
+            assert!(target(&serde_json::json!({"url": bad}), None).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
