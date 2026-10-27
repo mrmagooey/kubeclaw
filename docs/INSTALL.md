@@ -2080,7 +2080,7 @@ Default off. With `KUBECLAW_EGRESS_PROFILES_PATH` unset, nothing in this section
 
 - `name` is a DNS label (1 to 63 characters). `tools` is a non-empty list of `{name, image}` bindings.
 - A profile applies to a tool call only when the registered manifest's `name` AND its `image` string are exactly equal to a binding. A tool manifest has no field to request or move a binding, so neither a tool author nor an `admin:tools` holder can grant themselves a profile.
-- `dns`: `restricted` (default) or `cluster`. `cluster` gives the pod `dnsPolicy: ClusterFirst` (policy `ClusterFirst`) with no `dnsConfig`.
+- `dns`: `restricted` (default) or `cluster`. `cluster` sets the pod's `dnsPolicy` to `ClusterFirst`, with no `dnsConfig`.
 - `ping` (default false) adds the pod sysctl `net.ipv4.ping_group_range` = `0 2147483647` (namespaced and Kubernetes-safe; the range covers gid 65532), so an unprivileged process can send ICMP echo.
 - `capabilities` (default empty) can list `NET_RAW`, the only supported capability: the tool container then gets `capabilities: {drop: [ALL], add: [NET_RAW]}` and `allowPrivilegeEscalation: true`. `allowPrivilegeEscalation` stays false for every other pod, including ping-only and dns-only ones.
 - `requires_approval` (default false) forces a per-call `/approve` for these tools, ORed with the manifest's own flag. A scheduled or task-result turn has no user, so it auto-denies such a call, exactly like a manifest-gated tool.
@@ -2092,7 +2092,7 @@ The coordinator fails closed at startup (and says why) when the path is set but 
 
 ### The NetworkPolicy you write
 
-Select the label and allow exactly what the profile is for. Example for a scan profile with `dns: cluster`: kube-dns, and a public range with the pod, service, node and metadata ranges excluded. `e2e/manifests/egress-profiles.yaml` is a working policy of the same shape.
+Select the label and allow exactly what the profile is for. Example for a scan profile with `dns: cluster`: the kube-dns rule, plus one `ipBlock` rule in one of two forms. Every `except` entry must lie inside its `cidr`, or the API server rejects the policy. `e2e/manifests/egress-profiles.yaml` is a working policy of the same shape. All CIDRs below are placeholders: substitute yours.
 
 ```yaml
 apiVersion: networking.k8s.io/v1
@@ -2117,16 +2117,26 @@ spec:
       ports:
         - { protocol: UDP, port: 53 }
         - { protocol: TCP, port: 53 }
+    # (a) PREFERRED, narrow: only the range the tool may scan.
     - to:
         - ipBlock:
-            cidr: 198.51.100.0/24        # the range the tool may scan
+            cidr: 10.20.0.0/16               # PLACEHOLDER: the operator's target range
+            # If this range overlaps the cluster's pod, service or node CIDRs, list the overlapping
+            # sub-ranges here; each must lie inside the cidr above. Otherwise drop the except.
             except:
-              - 169.254.0.0/16           # link-local, including cloud metadata (169.254.169.254/32)
-              - 10.0.0.0/8               # pod and service ranges (use your own)
-              - 192.168.0.0/16           # node ranges (use your own)
+              - 10.20.64.0/18                # PLACEHOLDER: an overlapping pod/service/node sub-range
+    # (b) BROAD, e.g. internet-wide scanning: use INSTEAD of (a).
+    # - to:
+    #     - ipBlock:
+    #         cidr: 0.0.0.0/0
+    #         except:
+    #           - 10.244.0.0/16              # PLACEHOLDER: the cluster pod CIDR
+    #           - 10.96.0.0/12               # PLACEHOLDER: the cluster service CIDR
+    #           - 192.168.0.0/16             # PLACEHOLDER: the node range
+    #           - 169.254.0.0/16             # link-local, including cloud metadata (169.254.169.254/32)
 ```
 
-An `ipBlock` that covers pod, service, node or metadata ranges bypasses the broker and reaches other workloads; keep the `except` list (at least the pod, service and node CIDRs and `169.254.169.254/32`, or the whole `169.254.0.0/16`). Every example here uses documentation ranges: substitute yours.
+An `ipBlock` that covers pod, service, node or metadata ranges bypasses the broker and reaches other workloads; with the broad form keep the whole `except` list, including `169.254.169.254/32` (here the full `169.254.0.0/16`).
 
 ### NET_RAW, ping and Pod Security
 

@@ -122,7 +122,7 @@ DNS-tunnel exfiltration from a compromised tool closes at near-zero cost.
 > (`crates/broker/src/dns_filter.rs`), so a DNS answer cannot be used to
 > rebind a catalogued external name onto an internal address.
 
-> **Amendment (2026-10-26, egress profiles):** a pod bound to a profile with `dns: cluster` uses `dnsPolicy: ClusterFirst` (policy `ClusterFirst`, the cluster's DNS, with its forwarding) instead of the pinned `restricted-dns`; this reopens DNS tunnelling and Service enumeration for that pod only, by the operator's choice. All other workload pods are unchanged.
+> **Amendment (2026-10-26, egress profiles):** a pod bound to a profile with `dns: cluster` uses the `ClusterFirst` DNS policy (the cluster's DNS, with its forwarding) instead of the pinned `restricted-dns`; this reopens DNS tunnelling and Service enumeration for that pod only, by the operator's choice. All other workload pods are unchanged.
 
 ### 3.3 Workload authentication
 
