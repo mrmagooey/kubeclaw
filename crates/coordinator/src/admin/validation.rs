@@ -510,6 +510,23 @@ pub fn scratch_warnings(scratch_mib: Option<u32>, ceiling: u32) -> Vec<String> {
     }
 }
 
+pub const SHM_NO_MEMORY_LIMIT_WARNING: &str = "shm_mib is set but resources.limits.memory is not; /dev/shm pages count against the pod's memory and are bounded only by the node";
+
+/// M7/M9: `shm_mib` above the operator ceiling is stored as submitted and clamped at dispatch; `shm_mib` with no
+/// `resources.limits.memory` is bounded only by the node. A presence check on `/limits/memory` (absent or null), with no
+/// quantity parsing: `resources` is free-form and unvalidated.
+pub fn shm_warnings(shm_mib: Option<u32>, resources: &serde_json::Value, ceiling: u32) -> Vec<String> {
+    let Some(n) = shm_mib else { return Vec::new() };
+    let mut warnings = Vec::new();
+    if n > ceiling {
+        warnings.push(format!("shm_mib {n} exceeds the operator ceiling {ceiling}; the tool will get {ceiling} MiB"));
+    }
+    if matches!(resources.pointer("/limits/memory"), None | Some(serde_json::Value::Null)) {
+        warnings.push(SHM_NO_MEMORY_LIMIT_WARNING.to_string());
+    }
+    warnings
+}
+
 /// P10: `PUT /admin/registry/tools/:name` for a name the operator's egress profiles bind, but with a different
 /// image, is stored as submitted and warned: calls would fail the P9 image check. The bound image equal = no warning.
 pub fn egress_profile_warnings(tool: &str, image: &str, profiles: &crate::egress::EgressProfiles) -> Vec<String> {
@@ -2157,6 +2174,54 @@ mod tests {
         assert_eq!(
             scratch_warnings(Some(65536), 1),
             vec!["scratch_mib 65536 exceeds the operator ceiling 1; the tool will get 1 MiB".to_string()]
+        );
+    }
+
+    #[test]
+    fn shm_warnings_fire_above_the_ceiling_and_name_both_numbers() {
+        let with_limit = serde_json::json!({"limits": {"memory": "2Gi"}});
+        assert!(shm_warnings(None, &with_limit, 1024).is_empty(), "absent warns about nothing");
+        assert!(shm_warnings(Some(1), &with_limit, 1024).is_empty());
+        assert!(shm_warnings(Some(1023), &with_limit, 1024).is_empty(), "below");
+        assert!(shm_warnings(Some(1024), &with_limit, 1024).is_empty(), "equal to the ceiling: no warning");
+        assert_eq!(
+            shm_warnings(Some(1025), &with_limit, 1024),
+            vec!["shm_mib 1025 exceeds the operator ceiling 1024; the tool will get 1024 MiB".to_string()]
+        );
+        assert_eq!(
+            shm_warnings(Some(65536), &with_limit, 1),
+            vec!["shm_mib 65536 exceeds the operator ceiling 1; the tool will get 1 MiB".to_string()]
+        );
+    }
+
+    #[test]
+    fn shm_warnings_flag_a_missing_memory_limit_only_when_shm_mib_is_set() {
+        const MSG: &str = "shm_mib is set but resources.limits.memory is not; /dev/shm pages count against the pod's memory and are bounded only by the node";
+        assert_eq!(SHM_NO_MEMORY_LIMIT_WARNING, MSG);
+        for (label, resources) in [
+            ("empty", serde_json::json!({})),
+            ("null resources", serde_json::Value::Null),
+            ("no limits", serde_json::json!({"requests": {"memory": "1Gi"}})),
+            ("limits without memory", serde_json::json!({"limits": {"cpu": "1"}})),
+            ("null memory", serde_json::json!({"limits": {"memory": null}})),
+        ] {
+            assert_eq!(shm_warnings(Some(128), &resources, 1024), vec![MSG.to_string()], "{label}");
+            assert!(shm_warnings(None, &resources, 1024).is_empty(), "{label}: no shm_mib, no warning");
+        }
+        for ok in [
+            serde_json::json!({"limits": {"memory": "2Gi"}}),
+            serde_json::json!({"limits": {"memory": "not-a-quantity"}}),
+            serde_json::json!({"limits": {"memory": 1073741824u64}}),
+        ] {
+            assert!(shm_warnings(Some(128), &ok, 1024).is_empty(), "presence only, no quantity parsing: {ok}");
+        }
+        // Both at once: the ceiling warning first, then the memory warning.
+        assert_eq!(
+            shm_warnings(Some(4096), &serde_json::json!({}), 1024),
+            vec![
+                "shm_mib 4096 exceeds the operator ceiling 1024; the tool will get 1024 MiB".to_string(),
+                MSG.to_string()
+            ]
         );
     }
 

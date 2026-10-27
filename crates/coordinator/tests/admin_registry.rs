@@ -2552,6 +2552,132 @@ async fn a_scratch_mib_above_the_ceiling_warns_and_is_stored_unclamped() {
     assert!(get().await.get("scratch_mib").is_none());
 }
 
+async fn spawn_admin_server_with_shm_ceiling(
+    pool: PgPool,
+    catalog: Catalog,
+    ceiling: u32,
+) -> std::net::SocketAddr {
+    let state = Arc::new(
+        AdminState::new(
+            Arc::new(LocalAuthenticator::new(pool.clone())),
+            Arc::new(SqlPolicyEngine::new(pool.clone())),
+            pool,
+            Arc::new(catalog),
+            Arc::new(ConnectionRegistry::new()),
+            KeyRing::generate("k1"),
+            Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+            kubeclaw_coordinator::admin::ChannelVerifiers::all_for_tests(),
+        )
+        .with_tool_shm_max_mib(ceiling),
+    );
+    let app = admin_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
+}
+
+const SHM_NO_LIMIT_WARNING: &str = "shm_mib is set but resources.limits.memory is not; /dev/shm pages count against the pod's memory and are bounded only by the node";
+
+#[tokio::test]
+async fn a_run_as_and_shm_mib_register_with_the_right_warnings_and_are_stored_as_submitted() {
+    let _ = shared_log_buf();
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:*").await;
+    let addr = spawn_admin_server_with_shm_ceiling(pool.clone(), catalog_with(&[]), 1024).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let url = format!("http://{addr}/admin/registry/tools/browser");
+    let with = |run_as: serde_json::Value, shm: serde_json::Value, resources: serde_json::Value| {
+        let mut t = tool_json("browser", &[]);
+        if !run_as.is_null() {
+            t["run_as"] = run_as;
+        }
+        if !shm.is_null() {
+            t["shm_mib"] = shm;
+        }
+        t["resources"] = resources;
+        t
+    };
+    let get = || async {
+        client.get(&url).bearer_auth(&token).send().await.unwrap().json::<serde_json::Value>().await.unwrap()
+    };
+    let limited = serde_json::json!({"limits": {"memory": "2Gi"}});
+    // Above the ceiling WITH a memory limit: created, ONE warning, the values stored as submitted.
+    let (s, text) = put_json(
+        &client, url.clone(), &token,
+        &with(serde_json::json!({"uid": 1000, "gid": 1000}), serde_json::json!(4096), limited.clone()),
+    ).await;
+    assert_eq!(s, 201, "{text}");
+    let put: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        put["warnings"],
+        serde_json::json!(["shm_mib 4096 exceeds the operator ceiling 1024; the tool will get 1024 MiB"])
+    );
+    assert_eq!(put["shm_mib"], 4096);
+    assert_eq!(put["run_as"], serde_json::json!({"uid": 1000, "gid": 1000}));
+    let g = get().await;
+    assert_eq!(g["shm_mib"], 4096, "GET returns the unclamped value");
+    assert_eq!(g["run_as"], serde_json::json!({"uid": 1000, "gid": 1000}));
+    let cols: (Option<i32>, Option<i32>, Option<i32>) = sqlx::query_as(
+        "SELECT run_as_uid, run_as_gid, shm_mib FROM tool_manifest WHERE name = 'browser'",
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!(cols, (Some(1000), Some(1000), Some(4096)));
+    // No memory limit: the memory warning (and no ceiling warning at or below it).
+    for shm in [1024, 128, 1] {
+        let (s, text) = put_json(
+            &client, url.clone(), &token,
+            &with(serde_json::Value::Null, serde_json::json!(shm), serde_json::json!({})),
+        ).await;
+        assert_eq!(s, 200, "{shm}: {text}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()["warnings"],
+            serde_json::json!([SHM_NO_LIMIT_WARNING]),
+            "{shm}"
+        );
+    }
+    // Both warnings, in order.
+    let (_, text) = put_json(
+        &client, url.clone(), &token,
+        &with(serde_json::Value::Null, serde_json::json!(2048), serde_json::json!({"requests": {"memory": "1Gi"}})),
+    ).await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()["warnings"],
+        serde_json::json!(["shm_mib 2048 exceeds the operator ceiling 1024; the tool will get 1024 MiB", SHM_NO_LIMIT_WARNING])
+    );
+    // At the ceiling with a limit, and run_as alone: no warnings key at all.
+    for (run_as, shm) in [
+        (serde_json::Value::Null, serde_json::json!(1024)),
+        (serde_json::json!({"uid": 5, "gid": 6}), serde_json::Value::Null),
+    ] {
+        let (s, text) = put_json(&client, url.clone(), &token, &with(run_as, shm, limited.clone())).await;
+        assert_eq!(s, 200, "{text}");
+        assert!(serde_json::from_str::<serde_json::Value>(&text).unwrap().get("warnings").is_none(), "{text}");
+    }
+    assert_eq!(get().await["run_as"], serde_json::json!({"uid": 5, "gid": 6}));
+    // Malformed values are 400 and change nothing.
+    for (run_as, shm) in [
+        (serde_json::json!({"uid": 0, "gid": 1000}), serde_json::Value::Null),
+        (serde_json::json!({"uid": 1000, "gid": 0}), serde_json::Value::Null),
+        (serde_json::json!({"uid": 1000}), serde_json::Value::Null),
+        (serde_json::json!({"uid": 1, "gid": 1, "extra": 1}), serde_json::Value::Null),
+        (serde_json::Value::Null, serde_json::json!(0)),
+        (serde_json::Value::Null, serde_json::json!(65537)),
+        (serde_json::Value::Null, serde_json::json!("128")),
+    ] {
+        let (s, _) = put_json(&client, url.clone(), &token, &with(run_as.clone(), shm.clone(), limited.clone())).await;
+        assert_eq!(s, 400, "{run_as} {shm}");
+    }
+    assert_eq!(get().await["run_as"], serde_json::json!({"uid": 5, "gid": 6}), "the failed puts changed nothing");
+    // Absent: no warning, and GET omits both keys.
+    let (s, text) = put_json(&client, url.clone(), &token, &tool_json("browser", &[])).await;
+    assert_eq!(s, 200, "{text}");
+    assert!(serde_json::from_str::<serde_json::Value>(&text).unwrap().get("warnings").is_none());
+    let g = get().await;
+    assert!(g.get("run_as").is_none() && g.get("shm_mib").is_none());
+}
+
 async fn spawn_admin_server_with_profiles(
     pool: PgPool,
     catalog: Catalog,
