@@ -142,7 +142,7 @@ fn kubectl(args: &[&str]) -> Result<String> {
 fn keyring() -> &'static KeyRing {
     static KEYRING: OnceLock<KeyRing> = OnceLock::new();
     KEYRING.get_or_init(|| {
-        bring_up_broker_and_coordinator()
+        adopt_or_bring_up().map(|(ring, _)| ring)
             .expect("bring up the shared signing key, broker and coordinator for tunnel.rs")
     })
 }

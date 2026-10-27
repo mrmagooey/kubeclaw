@@ -13,6 +13,10 @@
 
 pub mod device;
 
+mod adoption;
+#[allow(unused_imports)]
+pub use adoption::{keyring_adoption, BringUpReason, KeyringDecision, RolloutStatus, KEYRING_MARKER};
+
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -329,22 +333,46 @@ fn relax_tool_image_check_for_local_images() -> Result<()> {
     Ok(())
 }
 
+/// A value unique across processes and calls: the new keyring generation.
+fn new_generation() -> String {
+    format!("{}-{}", std::process::id(), unique("g"))
+}
+
 pub fn bring_up_broker_and_coordinator() -> Result<KeyRing> {
     let keyring = KeyRing::generate(SIGNING_KID);
     let json = keyring
         .to_json()
         .context("failed to serialise the freshly generated KeyRing")?;
     create_binary_secret("broker-signing-key", "keyring.json", json.as_bytes())?;
-    kubectl(&["-n", NAMESPACE, "rollout", "restart", "deployment/broker"])
-        .context("failed to restart the broker Deployment after reseeding its signing key")?;
+    // The marker (D7): the same new value on the Secret and on both pod templates. Patching the template (instead of
+    // `rollout restart`) both rolls the pods and records which key they were started with.
+    let generation = new_generation();
     kubectl(&[
         "-n",
         NAMESPACE,
-        "rollout",
-        "restart",
-        "deployment/coordinator",
+        "annotate",
+        "secret",
+        "broker-signing-key",
+        &format!("{KEYRING_MARKER}={generation}"),
+        "--overwrite",
     ])
-    .context("failed to restart the coordinator Deployment after reseeding its signing key")?;
+    .context("failed to write the keyring generation marker on the broker-signing-key Secret")?;
+    let patch = format!(
+        r#"{{"spec":{{"template":{{"metadata":{{"annotations":{{"{KEYRING_MARKER}":"{generation}"}}}}}}}}}}"#
+    );
+    for d in ["broker", "coordinator"] {
+        kubectl(&[
+            "-n",
+            NAMESPACE,
+            "patch",
+            &format!("deployment/{d}"),
+            "--type",
+            "merge",
+            "-p",
+            &patch,
+        ])
+        .with_context(|| format!("failed to roll the {d} Deployment onto the freshly seeded signing key"))?;
+    }
 
     // Task 8 fix, found by actually running capability.rs repeatedly against
     // a live cluster: `rollout status` reporting success only means the NEW
@@ -397,6 +425,14 @@ pub fn ensure_control_plane() -> Result<()> {
     use std::sync::OnceLock;
     static DONE: OnceLock<std::result::Result<(), String>> = OnceLock::new();
     DONE.get_or_init(|| {
+        with_housekeeping(ensure_control_plane_inner).map_err(|e| format!("{e:#}"))
+    })
+    .clone()
+    .map_err(|e| anyhow::anyhow!("failed to bring up broker + coordinator: {e}"))
+}
+
+fn ensure_control_plane_inner() -> Result<()> {
+    (|| -> std::result::Result<(), String> {
         // A failed probe must fail the ensure with its real cause, never read as "not ready".
         let ready = kubectl(&[
             "-n",
@@ -418,9 +454,38 @@ pub fn ensure_control_plane() -> Result<()> {
         bring_up_broker_and_coordinator()
             .map(|_| ())
             .map_err(|e| format!("{e:#}"))
-    })
-    .clone()
-    .map_err(|e| anyhow::anyhow!("failed to bring up broker + coordinator: {e}"))
+    })()
+    .map_err(|e| anyhow::anyhow!(e))
+}
+
+/// The one-per-process housekeeping around a control-plane readiness step, in this order: SWEEP (probe pods left by dead runs; filled by
+/// Task 3/5 of the test-speed plan), then `ready` (readiness / bring-up), then HEAL (restore the default secret backend a crashed
+/// owner file left changed; filled by Task 5). Both `ensure_control_plane` and `adopt_or_bring_up` go through here, so every
+/// binary that touches the control plane gets it exactly once whichever door it enters by.
+fn with_housekeeping<T>(ready: impl FnOnce() -> Result<T>) -> Result<T> {
+    use std::sync::OnceLock;
+    static SWEPT: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+    static HEALED: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+    SWEPT
+        .get_or_init(|| sweep_stale_probe_pods().map_err(|e| format!("{e:#}")))
+        .clone()
+        .map_err(|e| anyhow::anyhow!("sweeping stale probe pods: {e}"))?;
+    let out = ready()?;
+    HEALED
+        .get_or_init(|| heal_default_backend().map_err(|e| format!("{e:#}")))
+        .clone()
+        .map_err(|e| anyhow::anyhow!("healing the default secret backend: {e}"))?;
+    Ok(out)
+}
+
+/// Deletes probe pods a killed earlier run left behind. No-op stub: Task 3/5 of docs/specs/2026-10-27-v2-test-speed.md fill it.
+fn sweep_stale_probe_pods() -> Result<()> {
+    Ok(())
+}
+
+/// Restores the default (file) secret backend when a crashed owner file left another one. No-op stub: Task 5 fills it.
+fn heal_default_backend() -> Result<()> {
+    Ok(())
 }
 
 /// Waits for `deployment/<name>`'s rollout to report success AND for
@@ -2546,12 +2611,83 @@ pub fn start_oidc_web_session(
     })
 }
 
-/// The shared signing key + broker + coordinator bring-up, once per test binary.
+/// What the cluster says about one Deployment: its pod-template marker and its rollout status.
+fn deployment_state(name: &str) -> Result<(Option<String>, RolloutStatus)> {
+    let raw = kubectl(&["-n", NAMESPACE, "get", &format!("deployment/{name}"), "-o", "json"])
+        .with_context(|| format!("reading deployment/{name}"))?;
+    let v: serde_json::Value = serde_json::from_str(&raw).with_context(|| format!("parsing deployment/{name}"))?;
+    let n = |p: &serde_json::Value| p.as_i64().unwrap_or(0);
+    let marker = v["spec"]["template"]["metadata"]["annotations"][KEYRING_MARKER]
+        .as_str()
+        .map(str::to_string);
+    Ok((
+        marker,
+        RolloutStatus {
+            generation: n(&v["metadata"]["generation"]),
+            observed_generation: n(&v["status"]["observedGeneration"]),
+            replicas: n(&v["status"]["replicas"]),
+            updated: n(&v["status"]["updatedReplicas"]),
+            ready: n(&v["status"]["readyReplicas"]),
+        },
+    ))
+}
+
+/// The Secret's marker and, when `keyring.json` parses, the ring. `None` when the Secret does not exist. Key material stays in memory.
+fn read_signing_secret() -> Result<Option<(Option<String>, Option<KeyRing>)>> {
+    use base64::Engine;
+    let out = kubectl_cmd()
+        .args(["-n", NAMESPACE, "get", "secret", "broker-signing-key", "--ignore-not-found", "-o", "json"])
+        .stdin(Stdio::null())
+        .output()
+        .context("failed to spawn kubectl get secret")?;
+    if !out.status.success() {
+        bail!("kubectl get secret broker-signing-key failed ({})", out.status);
+    }
+    if out.stdout.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    // Dropping the parse error's detail on purpose: it could quote Secret bytes.
+    let v: serde_json::Value =
+        serde_json::from_slice(&out.stdout).map_err(|_| anyhow::anyhow!("the Secret JSON did not parse"))?;
+    let marker = v["metadata"]["annotations"][KEYRING_MARKER].as_str().map(str::to_string);
+    let ring = v["data"]["keyring.json"]
+        .as_str()
+        .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|s| KeyRing::from_json(&s).ok());
+    Ok(Some((marker, ring)))
+}
+
+/// Adopt the Secret's key when the cluster proves the running pods hold it (`keyring_adoption`), else the full bring-up. Either way
+/// the image CHECK is widened (D9), so the database is the same on both paths. No process-level cache: `shared_ring` adds that.
+pub fn adopt_or_bring_up() -> Result<(KeyRing, KeyringDecision)> {
+    with_housekeeping(|| {
+        let (marker, ring) = read_signing_secret()?.unwrap_or((None, None));
+        let (b_marker, b_roll) = deployment_state("broker")?;
+        let (c_marker, c_roll) = deployment_state("coordinator")?;
+        let decision = keyring_adoption(
+            ring.is_some(),
+            marker.as_deref(),
+            [b_marker.as_deref(), c_marker.as_deref()],
+            [b_roll, c_roll],
+        );
+        match (decision, ring) {
+            (KeyringDecision::Adopt, Some(ring)) => {
+                relax_tool_image_check_for_local_images()?;
+                Ok((ring, decision))
+            }
+            _ => Ok((bring_up_broker_and_coordinator()?, decision)),
+        }
+    })
+}
+
+/// The shared signing key + broker + coordinator, once per test binary: adopted from the cluster when possible (D7), else brought up.
 pub fn shared_ring() -> &'static KeyRing {
     static RING: std::sync::OnceLock<KeyRing> = std::sync::OnceLock::new();
     RING.get_or_init(|| {
-        bring_up_broker_and_coordinator()
-            .expect("bring up the shared signing key, broker and coordinator")
+        adopt_or_bring_up()
+            .expect("adopt or bring up the shared signing key, broker and coordinator")
+            .0
     })
 }
 

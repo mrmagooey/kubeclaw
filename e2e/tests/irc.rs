@@ -813,7 +813,7 @@ fn irc_channel_positive_anonymous_denied_and_tunnel_proof() -> Result<()> {
 }
 
 async fn run_irc_e2e() -> Result<()> {
-    bring_up_broker_and_coordinator()
+    adopt_or_bring_up().map(|(ring, _)| ring)
         .context("bringing up broker+coordinator with a fresh shared signing key")?;
     let admin = admin_session()?;
     let _fixtures = TestFixtures {

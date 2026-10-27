@@ -95,7 +95,7 @@ fn signed_webhook_reason_needle(reason: &str) -> String {
 fn broker_and_coordinator() -> &'static KeyRing {
     static KEYRING: std::sync::OnceLock<KeyRing> = std::sync::OnceLock::new();
     KEYRING.get_or_init(|| {
-        bring_up_broker_and_coordinator()
+        adopt_or_bring_up().map(|(ring, _)| ring)
             .expect("failed to seed the shared signing key and bring up broker + coordinator")
     })
 }

@@ -36,7 +36,7 @@ use support::{kubectl, kubectl_run_rm, mint, PortForward, NAMESPACE};
 fn broker_and_coordinator() -> &'static KeyRing {
     static KEYRING: OnceLock<KeyRing> = OnceLock::new();
     KEYRING.get_or_init(|| {
-        support::bring_up_broker_and_coordinator()
+        support::adopt_or_bring_up().map(|(ring, _)| ring)
             .expect("failed to seed the shared signing key and bring up broker + coordinator")
     })
 }

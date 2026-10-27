@@ -31,7 +31,7 @@ const ADMIN_PW: &str = "triage-batch-a-admin-password-1";
 
 fn ring() -> &'static KeyRing {
     static KEYRING: OnceLock<KeyRing> = OnceLock::new();
-    KEYRING.get_or_init(|| bring_up_broker_and_coordinator().expect("bring up the shared signing key, broker and coordinator"))
+    KEYRING.get_or_init(|| adopt_or_bring_up().map(|(ring, _)| ring).expect("bring up the shared signing key, broker and coordinator"))
 }
 
 /// Removes the rows a test created, on `Drop` so a failed assertion still cleans up.

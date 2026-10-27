@@ -128,7 +128,7 @@ fn ws_roundtrip(addr: &str, token: &str) -> anyhow::Result<(u16, Option<String>)
 
 #[test]
 fn a_real_ws_upgrade_round_trips_through_the_live_broker_and_stamps_the_credential() {
-    let keyring = bring_up_broker_and_coordinator().expect("broker/coordinator up");
+    let keyring = adopt_or_bring_up().map(|(ring, _)| ring).expect("broker/coordinator up");
     let pf = PortForward::start("broker", 8443).expect("port-forward to svc/broker:8443");
     let token = mint(
         &keyring,
@@ -173,7 +173,7 @@ fn a_real_ws_upgrade_round_trips_through_the_live_broker_and_stamps_the_credenti
 
 #[test]
 fn an_unauthorized_token_is_denied_before_the_upstream_is_ever_dialed() {
-    let keyring = bring_up_broker_and_coordinator().expect("broker/coordinator up");
+    let keyring = adopt_or_bring_up().map(|(ring, _)| ring).expect("broker/coordinator up");
     let pf = PortForward::start("broker", 8443).expect("port-forward to svc/broker:8443");
     // A token naming a DIFFERENT credential -- not ws-echo -- proving the
     // same claims.creds check the unit/integration levels already cover,

@@ -33,3 +33,4 @@ secret_manifests_k8s
 harness_safety
 kube_context_pin
 gate_selection
+harness_decisions
