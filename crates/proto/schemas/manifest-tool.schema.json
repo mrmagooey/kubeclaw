@@ -18,6 +18,18 @@
       "type": "integer", "minimum": 1, "maximum": 65536,
       "description": "MiB of private writable disk at /tmp (HOME and TMPDIR point there). Default 256; capped by the operator's KUBECLAW_TOOL_SCRATCH_MAX_MIB."
     },
+    "run_as": {
+      "type": "object", "additionalProperties": false, "required": ["uid", "gid"],
+      "properties": {
+        "uid": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+        "gid": { "type": "integer", "minimum": 1, "maximum": 2147483647 }
+      },
+      "description": "Run the tool as this non-root uid and gid (fsGroup follows the gid). Default 65532:65532."
+    },
+    "shm_mib": {
+      "type": "integer", "minimum": 1, "maximum": 65536,
+      "description": "MiB of memory-backed /dev/shm. Default: the runtime's 64 MiB. Capped by the operator's KUBECLAW_TOOL_SHM_MAX_MIB."
+    },
     "user_services": {
       "type": "boolean",
       "description": "The tool's own args_json_schema declares a string parameter `service`; at dispatch the coordinator resolves that name among the calling user's own services (and per-user templates the tool does not already name) and gives the Job one KUBECLAW_SERVICE_URL. Requires args_json_schema.properties.service.type == \"string\"."

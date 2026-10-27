@@ -1896,6 +1896,7 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_BACKGROUND_JOB_START_SECONDS` | `300` | Start bound of a background Job, `10..=3600`. | all (parsed in every mode; used only with `kubernetes`) |
 | `KUBECLAW_BACKGROUND_JOB_MAX_SECONDS` | `86400` | Operator ceiling on a background task's deadline, `1..=604800`. | all (parsed in every mode; used only with `kubernetes`) |
 | `KUBECLAW_TOOL_SCRATCH_MAX_MIB` | `2048` | Operator ceiling on a tool Job's writable `/tmp` scratch, `1..=65536` MiB, digits only; anything else aborts startup. | all (parsed in every mode; used only with `kubernetes`) |
+| `KUBECLAW_TOOL_SHM_MAX_MIB` | `1024` | Operator ceiling on a tool Job's memory-backed `/dev/shm`, `1..=65536` MiB, digits only; anything else aborts startup. | all (parsed in every mode; used only with `kubernetes`) |
 | `KUBECLAW_BROKER_PROXY_URL` | unset | The broker's proxy listener, `http://<host>:<port>` (explicit port, no userinfo, path or query; anything else, including an empty value, aborts startup; leave it unset to disable). When set, tool Jobs that name a `public` or `tcp` catalog entry get `HTTPS_PROXY`, `https_proxy`, `KUBECLAW_PROXY_TOKEN` and `KUBECLAW_PROXY_HOSTPORT`. | all (used only with `kubernetes`) |
 | `KUBECLAW_EGRESS_PROFILES_PATH` | unset | Path of the ConfigMap-mounted egress profiles JSON file (see "Operating egress profiles"). Unset = no profiles. A set-but-empty value, an unreadable or invalid file, a duplicate profile name or a tool bound twice aborts startup. Read once at startup. | all (parsed in every mode; used only with `kubernetes`) |
 | `KUBECLAW_ALLOW_SEED_FIXTURE` | unset | Exactly `1` allows the test-only `kubeclaw-coordinator seed-e2e-fixture` subcommand. Never set it against a real database. | test only |
@@ -1947,6 +1948,20 @@ coordinator can point straight at it. The recipe below uses this mode.
 ### Tool Job scratch
 
 Every tool Job gets a private `/tmp` emptyDir sized `min(scratch_mib, KUBECLAW_TOOL_SCRATCH_MAX_MIB)` MiB (default 256 when the manifest does not ask). The coordinator does not add an `ephemeral-storage` request, because `sizeLimit` is not a scheduler request: many Jobs at the ceiling can overcommit a node's disk, so size the ceiling to the node and let tool authors set `resources.requests.ephemeral-storage` where it matters. Overruns are enforced by kubelet eviction (10 to 70 seconds after the limit is passed). The coordinator also lists Events (`events: list` in Role `coordinator-jobs`, `deploy/base/coordinator-rbac.yaml`) to see the kubelet's `Evicted` Event; an install with its own Role must add it, and without it the coordinator logs a WARN and detects only evictions that leave the pod `Failed`. `HOME` and `TMPDIR` are reserved in a catalog entry's `base_url_envs`: the coordinator sets them to `/tmp` after every other variable, so a same-named entry is overridden. The tool author guide's "Scratch space" section (section 7) covers what the model sees on eviction, and the ENOSPC exception on clusters with `LocalStorageCapacityIsolationFSQuotaMonitoring`.
+
+### Tool Job uid and shared memory
+
+A tool manifest may declare `run_as: {uid, gid}` (each `1..=2147483647`; uid 0 and gid 0 are refused) and `shm_mib`. The Job runs as that uid and gid and `fsGroup` is set to the gid, so the mode-0440 token Secret stays group-readable; nothing else in the security context changes. There is no operator restriction on uids: any non-root uid passes PSA `restricted`, and tool pods share no storage with each other, so a uid collision shares nothing. The workspace init container runs as the declared uid too.
+
+`shm_mib` becomes a memory-backed (`medium: Memory`) emptyDir at `/dev/shm`, sized `min(shm_mib, KUBECLAW_TOOL_SHM_MAX_MIB)` MiB (default 1024); a tool that declares none gets the runtime's 64 MiB. Registration stores the value as submitted and warns above the ceiling, and when `shm_mib` is set without `resources.limits.memory`.
+
+The pages are node memory, bounded per Job by `KUBECLAW_TOOL_SHM_MAX_MIB`. The worst case is the ceiling times the number of tool Jobs running at once. Background Jobs are capped by `KUBECLAW_BACKGROUND_JOBS_MAX` (default 32) and by 20 running tasks per user; foreground tool Jobs have no cap (the calls of one turn run one after another, but turns of different users run concurrently), and the `tool_invocation` quota is a rate, not a concurrency bound. So set a ceiling the node can afford, expect tool authors to set memory limits (registration warns when they do not), and bound the namespace with a ResourceQuota, which the platform does not enforce.
+
+### IPv6 and plain HTTP (not supported)
+
+Two limits of the broker are decisions, not gaps. The broker dials IPv4 only: a destination whose every DNS answer is IPv6 is refused (audit reason `not_ipv4`), an IPv6 literal is refused as a malformed host, and a mixed answer uses its IPv4 half. Plain HTTP is not proxied: a tool gets only `HTTPS_PROXY`, so an `http://` URL from a tool is not proxied, is dropped by the NetworkPolicy, and hangs until its own connect timeout with no clear error. Dual-stack and an absolute-form `HTTP_PROXY` interface were weighed and not built (no scenario needs them; each is a separate design).
+
+Workaround for a tool that truly needs either: an egress profile (see "Operating egress profiles") bound to that tool image, on a cluster whose NetworkPolicy allows the destination (on dual-stack, the operator's policy governs IPv6). This is a weaker posture: the traffic bypasses the broker, so there is no per-connection audit.
 
 ## Running outside Kubernetes
 

@@ -9,11 +9,15 @@
 //! `$HOME/.cache/`, and `arguments.hold_seconds` then holds the file for up to that long in 1 s steps (SIGTERM ends the
 //! hold and the tool still exits 0 with valid JSON: the scratch-eviction e2e depends on it); the output gains
 //! `scratch: {tmpdir, home, written}` only when `scratch_bytes` is given.
+//! `arguments.introspect: true` adds `introspect: {uid, gid, groups, shm_bytes, tmp, workspace, broker}` (the
+//! tool-pod-small e2e: who am I, how big is /dev/shm, can I write /tmp and the workspace, can I read the init
+//! container's manifest, did my token reach the broker).
 //! SIGTERM ends the sleep at once (the Job is deleted on cancel / timeout). Like every reference tool this crate stands
 //! in for a THIRD-PARTY tool: it depends on nothing of kubeclaw's.
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::time::Duration;
 
 const MAX_SECONDS: u64 = 600;
@@ -25,6 +29,8 @@ const DELEGATION_HEADER: &str = "x-kubeclaw-delegation";
 #[derive(Deserialize)]
 struct Invocation {
     arguments: Value,
+    #[serde(default)]
+    workspace: Option<String>,
 }
 
 fn cap_seconds(requested: u64) -> u64 {
@@ -44,6 +50,7 @@ struct Env {
     delegation: Option<String>,
     tmpdir: Option<String>,
     home: Option<String>,
+    base_url: Option<String>,
 }
 
 /// Writes `bytes` of non-zero data to `<tmpdir>/scratch.bin` and `ok` to `<home>/.cache/probe` (creating `.cache`).
@@ -70,6 +77,86 @@ fn write_scratch(env: &Env, requested: u64) -> Value {
         Ok(()) => json!({"tmpdir": tmpdir, "home": home, "written": bytes}),
         Err(e) => json!({"tmpdir": tmpdir, "home": home, "written": 0, "error": e.to_string()}),
     }
+}
+
+/// The capability-token file and header (a third-party tool gets both from published docs; deliberately literals here).
+const TOKEN_PATH: &str = "/var/run/kubeclaw/token";
+const TOKEN_HEADER: &str = "x-kubeclaw-token";
+
+/// Real uid, real gid and supplementary groups from the text of `/proc/self/status`; `None` when a field is absent or
+/// unparsable (a failed measurement is never reported as a plausible id).
+fn parse_ids(status: &str) -> (Option<u32>, Option<u32>, Vec<u32>) {
+    let field = |key: &str| status.lines().find_map(|l| l.strip_prefix(key)).unwrap_or("");
+    let first = |key: &str| field(key).split_whitespace().next().and_then(|n| n.parse().ok());
+    let groups = field("Groups:").split_whitespace().filter_map(|n| n.parse().ok()).collect();
+    (first("Uid:"), first("Gid:"), groups)
+}
+
+/// Size in bytes of the filesystem at `path` (`statfs`: blocks x block size); `None` when `statfs` fails.
+fn fs_size_bytes(path: &str) -> Option<u64> {
+    let c = std::ffi::CString::new(path).ok()?;
+    let mut s = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `c` is NUL-terminated and `s` is only read after a successful statfs wrote it.
+    if unsafe { libc::statfs(c.as_ptr(), s.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let s = unsafe { s.assume_init() };
+    Some((s.f_blocks as u64) * (s.f_bsize as u64))
+}
+
+/// Writes and reads back a small file in `dir`.
+fn probe_write(dir: &str) -> Value {
+    let path = std::path::Path::new(dir).join("introspect-probe");
+    match std::fs::write(&path, b"ok").and_then(|()| std::fs::read(&path)) {
+        Ok(b) if b == b"ok" => json!({"ok": true}),
+        Ok(_) => json!({"ok": false, "error": "read back differs"}),
+        Err(e) => json!({"ok": false, "error": e.to_string()}),
+    }
+}
+
+/// Reads `<workspace>/attachments/manifest.json` (written by the init container): whether it was readable, how many entries
+/// it has, and the uid that owns it (the init container's uid).
+fn read_manifest(workspace: &str) -> Value {
+    let p = std::path::Path::new(workspace).join("attachments/manifest.json");
+    match std::fs::read_to_string(&p) {
+        Ok(text) => json!({
+            "read": true,
+            "entries": serde_json::from_str::<Value>(&text).ok().and_then(|v| v.as_array().map(Vec::len)),
+            "owner_uid": std::fs::metadata(&p).ok().map(|m| m.uid()),
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({"read": false, "absent": true}),
+        Err(e) => json!({"read": false, "error": e.to_string()}),
+    }
+}
+
+/// One GET of `<base>/get` with the capability token read from `token_path`: the status (0 on any failure) and the
+/// token length. A 200 proves the token file was readable by this process AND accepted by the broker.
+async fn broker_get(base: Option<&str>, token_path: &str) -> Value {
+    let Some(base) = base else { return json!({"status": 0, "token_len": 0, "error": "no HTTP_GET_BASE_URL"}) };
+    let token = match std::fs::read_to_string(token_path) {
+        Ok(t) => t.trim().to_string(),
+        Err(e) => return json!({"status": 0, "token_len": 0, "error": format!("reading the token: {e}")}),
+    };
+    let client = match reqwest::Client::builder().timeout(Duration::from_secs(10)).build() {
+        Ok(c) => c,
+        Err(e) => return json!({"status": 0, "token_len": token.len(), "error": e.to_string()}),
+    };
+    match client.get(format!("{base}/get")).header(TOKEN_HEADER, &token).send().await {
+        Ok(r) => json!({"status": r.status().as_u16(), "token_len": token.len()}),
+        Err(_) => json!({"status": 0, "token_len": token.len(), "error": "transport"}),
+    }
+}
+
+async fn introspect(env: &Env, workspace: Option<&str>) -> Value {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let (uid, gid, groups) = parse_ids(&status);
+    json!({
+        "uid": uid, "gid": gid, "groups": groups,
+        "shm_bytes": fs_size_bytes("/dev/shm"),
+        "tmp": probe_write(env.tmpdir.as_deref().unwrap_or("/tmp")),
+        "workspace": workspace.map(|w| json!({"write": probe_write(w), "manifest": read_manifest(w)})),
+        "broker": broker_get(env.base_url.as_deref(), TOKEN_PATH).await,
+    })
 }
 
 /// One chat call; the HTTP status (or 0 on a transport error) is all the e2e needs.
@@ -142,6 +229,9 @@ async fn run(inv: Invocation, env: Env, mut tick: impl FnMut() -> Tick) -> Value
     if let Some(s) = scratch {
         out["scratch"] = s;
     }
+    if inv.arguments["introspect"].as_bool().unwrap_or(false) {
+        out["introspect"] = introspect(&env, inv.workspace.as_deref()).await;
+    }
     out
 }
 
@@ -155,6 +245,7 @@ async fn main() -> anyhow::Result<()> {
         delegation: std::env::var("KUBECLAW_DELEGATION_TOKEN").ok(),
         tmpdir: std::env::var("TMPDIR").ok(),
         home: std::env::var("HOME").ok(),
+        base_url: std::env::var("HTTP_GET_BASE_URL").ok(),
     };
     let tick_every = if inv.arguments["llm"].as_bool().unwrap_or(false) {
         Duration::from_millis(1000 / LLM_TICKS_PER_SECOND)
@@ -365,5 +456,107 @@ mod tests {
         assert_eq!(out["scratch"]["written"], 10, "valid output after SIGTERM: exit 0, the eviction scenario");
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(root2);
+    }
+
+    #[test]
+    fn parse_ids_reads_the_real_ids_and_supplementary_groups_and_returns_none_when_absent() {
+        let status = "Name:\ttool\nUid:\t1000\t1000\t1000\t1000\nGid:\t2000\t2000\t2000\t2000\nGroups:\t2000 3000 \n";
+        assert_eq!(parse_ids(status), (Some(1000), Some(2000), vec![2000, 3000]));
+        assert_eq!(
+            parse_ids("Uid:\t65532\t65532\t65532\t65532\nGid:\t65532\t0\t0\t0\nGroups:\t\n"),
+            (Some(65532), Some(65532), vec![])
+        );
+        assert_eq!(parse_ids(""), (None, None, vec![]), "an unreadable status is None, never a plausible id");
+        assert_eq!(parse_ids("Uid:\tx\nGid:\t\n"), (None, None, vec![]));
+    }
+
+    #[test]
+    fn fs_size_bytes_measures_a_real_mount_and_is_none_for_a_missing_path() {
+        let n = fs_size_bytes("/dev/shm").or_else(|| fs_size_bytes("/tmp")).expect("statfs works on a Linux host");
+        assert!(n > 0);
+        assert_eq!(fs_size_bytes("/nonexistent-tool-slow-path"), None);
+    }
+
+    #[test]
+    fn probe_write_reports_ok_in_a_writable_dir_and_the_error_in_a_missing_one() {
+        let (_env, root) = scratch_env("probe");
+        assert_eq!(probe_write(&root.join("tmp").to_string_lossy()), json!({"ok": true}));
+        let bad = probe_write("/nonexistent-tool-slow-dir");
+        assert_eq!(bad["ok"], false);
+        assert!(bad["error"].as_str().is_some(), "{bad}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn read_manifest_reports_the_entries_and_the_owner_uid_and_absent_when_there_is_none() {
+        use std::os::unix::fs::MetadataExt;
+        let (_env, root) = scratch_env("manifest");
+        let ws = root.join("home"); // any writable dir stands in for the workspace
+        let ws_s = ws.to_string_lossy().to_string();
+        assert_eq!(read_manifest(&ws_s), json!({"read": false, "absent": true}));
+        std::fs::create_dir_all(ws.join("attachments")).unwrap();
+        std::fs::write(ws.join("attachments/manifest.json"), br#"[{"mime":"image/png"}]"#).unwrap();
+        let me = std::fs::metadata(ws.join("attachments/manifest.json")).unwrap().uid();
+        assert_eq!(read_manifest(&ws_s), json!({"read": true, "entries": 1, "owner_uid": me}));
+        std::fs::write(ws.join("attachments/manifest.json"), b"not json").unwrap();
+        let bad = read_manifest(&ws_s);
+        assert_eq!(bad["read"], true);
+        assert_eq!(bad["entries"], serde_json::Value::Null, "unparsable content is null, not zero entries");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn broker_get_sends_the_token_in_the_capability_header_and_reports_the_status() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/get"))
+            .and(wiremock::matchers::header("x-kubeclaw-token", "tok-123"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let (_env, root) = scratch_env("broker");
+        let token = root.join("tmp/token");
+        std::fs::write(&token, "tok-123\n").unwrap();
+        let ok = broker_get(Some(&server.uri()), &token.to_string_lossy()).await;
+        assert_eq!(ok, json!({"status": 200, "token_len": 7}));
+        // A wrong token is not matched by the mock: wiremock answers 404, which must surface as a status.
+        std::fs::write(&token, "other").unwrap();
+        let wrong = broker_get(Some(&server.uri()), &token.to_string_lossy()).await;
+        assert_eq!(wrong["status"], 404);
+        // An unreadable token file or a missing base URL is status 0 with an error, never a plausible 200.
+        let missing = broker_get(Some(&server.uri()), "/nonexistent-token").await;
+        assert_eq!((missing["status"].clone(), missing["token_len"].clone()), (json!(0), json!(0)));
+        assert!(missing["error"].as_str().is_some());
+        assert_eq!(broker_get(None, &token.to_string_lossy()).await["status"], 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn introspect_adds_the_measurements_only_when_asked() {
+        let (env, root) = scratch_env("introspect");
+        let ws = root.join("home");
+        let inv: Invocation = serde_json::from_value(
+            json!({"arguments": {"introspect": true}, "workspace": ws.to_string_lossy()}),
+        )
+        .unwrap();
+        let out = run(inv, env, no_wait()).await;
+        let i = &out["introspect"];
+        assert!(i["uid"].is_u64() && i["gid"].is_u64(), "{i}");
+        assert!(i["groups"].is_array());
+        assert_eq!(i["tmp"], json!({"ok": true}));
+        assert_eq!(i["workspace"]["write"], json!({"ok": true}));
+        assert_eq!(i["workspace"]["manifest"], json!({"read": false, "absent": true}));
+        assert_eq!(i["broker"]["status"], 0, "no HTTP_GET_BASE_URL in this env");
+        // Without `introspect` the output has no such key (the exact-output tests rely on it), and with no workspace
+        // in the invocation the workspace probe is null.
+        let (env, root2) = scratch_env("introspect2");
+        let none: Invocation = serde_json::from_value(json!({"arguments": {"seconds": 0}})).unwrap();
+        assert!(run(none, env, no_wait()).await.get("introspect").is_none());
+        let (env, root3) = scratch_env("introspect3");
+        let no_ws: Invocation = serde_json::from_value(json!({"arguments": {"introspect": true}})).unwrap();
+        assert_eq!(run(no_ws, env, no_wait()).await["introspect"]["workspace"], serde_json::Value::Null);
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(root2);
+        let _ = std::fs::remove_dir_all(root3);
     }
 }

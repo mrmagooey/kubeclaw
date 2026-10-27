@@ -22,6 +22,8 @@ fn tool(requires_approval: bool) -> ToolManifest {
         identity_claims: None,
         background: None,
         scratch_mib: None,
+        run_as: None,
+        shm_mib: None,
         user_services: false,
     }
 }

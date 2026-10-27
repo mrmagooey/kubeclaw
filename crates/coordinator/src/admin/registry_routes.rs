@@ -313,6 +313,11 @@ pub async fn put_tool_route(
         manifest.scratch_mib,
         state.tool_scratch_max_mib,
     ));
+    warnings.extend(validation::shm_warnings(
+        manifest.shm_mib,
+        &manifest.resources,
+        state.tool_shm_max_mib,
+    ));
     warnings.extend(validation::egress_profile_warnings(
         &manifest.name,
         &manifest.image,

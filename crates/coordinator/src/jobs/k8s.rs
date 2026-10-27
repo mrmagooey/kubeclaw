@@ -83,6 +83,16 @@ fn proxy_for<'a>(
 /// The size of a tool Job's `/tmp` when the manifest does not ask (docs/specs/2026-10-25-v2-tool-scratch.md S3).
 pub(crate) const DEFAULT_SCRATCH_MIB: u32 = 256;
 
+/// The ids a tool Job runs as when its manifest declares no `run_as` (docs/specs/2026-10-27-v2-tool-pod-small.md M5).
+pub(crate) const DEFAULT_RUN_AS_ID: u32 = 65532;
+
+/// M7/M8: `None` when the manifest asks for no `/dev/shm`; else `Some(min(shm_mib, ceiling))`. Zero and negative
+/// cannot be stored (the column CHECK); they read as "absent" rather than producing a `0Mi` volume.
+pub(crate) fn effective_shm_mib(requested: Option<i32>, ceiling: u32) -> Option<u32> {
+    let want = requested.and_then(|n| u32::try_from(n).ok()).filter(|n| *n >= 1)?;
+    Some(want.min(ceiling))
+}
+
 /// S5: `min(scratch_mib.unwrap_or(256), ceiling)`. A ceiling below 256 clamps the default too. Zero and negative cannot be
 /// stored (the column CHECK); they read as "absent" rather than producing a `0Mi` limit.
 pub(crate) fn effective_scratch_mib(requested: Option<i32>, ceiling: u32) -> u32 {
@@ -613,9 +623,10 @@ fn job_name(tool_name: &str, turn_id: &str, job_id: &str) -> String {
 /// function reading like the manifest YAML an operator would otherwise
 /// write by hand, which is exactly what this function exists to make sure
 /// no one has to.
-// ponytail: 15 positional args (namespace, job_id, tool, inv, token secret,
+// ponytail: 16 positional args (namespace, job_id, tool, inv, token secret,
 // base_url_envs, dns_ip, init image, attachment bytes, delegation flag,
-// identity flag, `bg`, `scratch_max_mib`, then the already-decided proxy `host:port`, then the profile) is the
+// identity flag, `bg`, `scratch_max_mib`, `shm_max_mib`, then the already-decided proxy `host:port`, then the
+// profile) is the
 // honest shape of "every distinct per-call input this JSON needs" -- a params struct would just
 // move the same fields one level out with no behavior change. The production
 // callers are `attempt_with` (foreground) and `start_bg` (background); the
@@ -670,6 +681,9 @@ pub fn build_job_spec_with(
     bg: Option<&BackgroundSpec>,
     // Spec S4/S5: the operator ceiling on this Job's `/tmp` scratch; the manifest's `scratch_mib` (default 256) is clamped to it.
     scratch_max_mib: u32,
+    // M7: the operator ceiling on this Job's `/dev/shm`; the manifest's `shm_mib` is clamped to it.
+    // No `shm_mib`, no volume.
+    shm_max_mib: u32,
     // H12/T11: `Some("host:port")` when the caller decided to inject the proxy env (see `proxy_for`).
     broker_proxy: Option<&str>,
     // P6: the operator's egress profile for this tool, already resolved (None = today's spec, byte for byte).
@@ -687,8 +701,8 @@ pub fn build_job_spec_with(
         "name": "token",
         // Kubernetes Secret volumes are always root:root-owned; there is no
         // way to change the owning UID, only the *group*, via the pod's
-        // `fsGroup` below. 0440 (group-readable) plus `fsGroup: 65532`
-        // matching `runAsUser: 65532` is the exact combination the broker's
+        // `fsGroup` below. 0440 (group-readable) plus `fsGroup` equal
+        // to the running gid (`run_as.gid`, default 65532) is the exact combination the broker's
         // own signing-key mount already proved works against a live cluster
         // (e2e/manifests/broker.yaml) — `defaultMode: 0400` here would leave
         // a non-root tool unable to read its own token at all.
@@ -817,12 +831,23 @@ pub fn build_job_spec_with(
         "emptyDir": { "sizeLimit": format!("{}Mi", effective_scratch_mib(tool.scratch_mib, scratch_max_mib)) }
     }));
     volume_mounts.push(serde_json::json!({ "name": "scratch", "mountPath": "/tmp" }));
+    // M8: a memory-backed emptyDir at /dev/shm, only when declared. Appended after scratch so volumes[0] is still
+    // the token.
+    // tmpfs pages count against the container's memory limit (M9 warns at registration when there is none).
+    if let Some(shm) = effective_shm_mib(tool.shm_mib, shm_max_mib) {
+        volumes.push(serde_json::json!({
+            "name": "shm",
+            "emptyDir": { "medium": "Memory", "sizeLimit": format!("{shm}Mi") }
+        }));
+        volume_mounts.push(serde_json::json!({ "name": "shm", "mountPath": "/dev/shm" }));
+    }
     // Drop a same-named catalog entry rather than emit a duplicate name (admission policies may reject duplicates).
     env.retain(|e| !SCRATCH_ENVS.iter().any(|n| e["name"] == *n));
     for n in SCRATCH_ENVS {
         env.push(serde_json::json!({ "name": n, "value": "/tmp" }));
     }
 
+    let (run_uid, run_gid) = tool.run_as.map_or((DEFAULT_RUN_AS_ID, DEFAULT_RUN_AS_ID), |r| (r.uid, r.gid));
     let mut pod_spec = serde_json::json!({
         "automountServiceAccountToken": false,
         "restartPolicy": "Never",
@@ -830,13 +855,13 @@ pub fn build_job_spec_with(
         "dnsConfig": { "nameservers": [dns_ip] },
         "securityContext": {
             "runAsNonRoot": true,
-            "runAsUser": 65532,
-            "runAsGroup": 65532,
-            // Must equal runAsUser/runAsGroup: this is what
+            "runAsUser": run_uid,
+            "runAsGroup": run_gid,
+            // Must equal runAsGroup (`run_as.gid`, default 65532): this is what
             // lets the non-root container actually read the
             // root:root-owned Secret volume mounted below (see
             // the token volume's comment).
-            "fsGroup": 65532,
+            "fsGroup": run_gid,
             "seccompProfile": { "type": "RuntimeDefault" }
         },
         "containers": [{
@@ -941,6 +966,7 @@ pub fn build_job_spec(
         identity_mounted,
         None,
         crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
+        crate::config::DEFAULT_TOOL_SHM_MAX_MIB,
         None,
         None,
     )
@@ -1287,6 +1313,8 @@ pub struct K8sJobRunner {
     workspace_init_image: String,
     /// The operator ceiling on a tool Job's `/tmp`; see `with_scratch_max_mib`.
     scratch_max_mib: u32,
+    /// The operator ceiling on a tool Job's `/dev/shm`; see `with_shm_max_mib`.
+    shm_max_mib: u32,
     /// `KUBECLAW_BROKER_PROXY_URL`'s `host:port`; `None` = no proxy injection.
     broker_proxy: Option<String>,
     /// P3: the operator's profiles; empty = no profile applies to any tool.
@@ -1313,6 +1341,7 @@ impl K8sJobRunner {
             dns_ip,
             workspace_init_image,
             scratch_max_mib: crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
+            shm_max_mib: crate::config::DEFAULT_TOOL_SHM_MAX_MIB,
             broker_proxy: None,
             egress: std::sync::Arc::new(crate::egress::EgressProfiles::default()),
         }
@@ -1346,6 +1375,12 @@ impl K8sJobRunner {
     /// The operator ceiling `KUBECLAW_TOOL_SCRATCH_MAX_MIB` (spec S4); `main` passes `config.background.scratch_max_mib`.
     pub fn with_scratch_max_mib(mut self, mib: u32) -> Self {
         self.scratch_max_mib = mib;
+        self
+    }
+
+    /// The operator ceiling `KUBECLAW_TOOL_SHM_MAX_MIB` (spec M7); `main` passes `config.background.shm_max_mib`.
+    pub fn with_shm_max_mib(mut self, mib: u32) -> Self {
+        self.shm_max_mib = mib;
         self
     }
 
@@ -1549,6 +1584,7 @@ impl K8sJobRunner {
             identity.is_some(),
             None,
             self.scratch_max_mib,
+            self.shm_max_mib,
             proxy_for(&self.broker_proxy, &creds, &self.catalog),
             egress,
         )?;
@@ -2071,6 +2107,7 @@ impl K8sJobRunner {
             req.identity.is_some(),
             Some(&bg),
             self.scratch_max_mib,
+            self.shm_max_mib,
             proxy_for(&self.broker_proxy, &creds, &self.catalog),
             egress,
         ) {
@@ -2332,6 +2369,8 @@ mod spec_tests {
             identity_claims: None,
             background_deadline_seconds: None,
             scratch_mib: None,
+            run_as: None,
+            shm_mib: None,
         }
     }
 
@@ -2891,6 +2930,7 @@ mod spec_tests {
             false,
             None,
             ceiling,
+            crate::config::DEFAULT_TOOL_SHM_MAX_MIB,
             None,
             None,
         )
@@ -2914,7 +2954,8 @@ mod spec_tests {
         };
         let job = build_job_spec_with(
             "ns", "job-1", &t, &inv, "kubeclaw-tool-token-job-1", envs, "10.96.0.53", "kubeclaw-coordinator:e2e",
-            None, false, false, bg, crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB, proxy, None,
+            None, false, false, bg, crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
+            crate::config::DEFAULT_TOOL_SHM_MAX_MIB, proxy, None,
         )
         .unwrap();
         serde_json::to_value(job).unwrap()
@@ -2944,7 +2985,7 @@ mod spec_tests {
         let job = build_job_spec_with(
             "ns", "job-1", t, &inv, "kubeclaw-tool-token-job-1", &BTreeMap::new(), "10.96.0.53",
             "kubeclaw-coordinator:e2e", attachments, false, false, bg,
-            crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB, None, egress,
+            crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB, crate::config::DEFAULT_TOOL_SHM_MAX_MIB, None, egress,
         )
         .unwrap();
         serde_json::to_value(job).unwrap()
@@ -3239,6 +3280,191 @@ mod spec_tests {
             .as_str()
             .unwrap()
             .to_string()
+    }
+
+    /// `build_job_spec_with` for a foreground Job with an explicit shm ceiling.
+    fn spec_with_shm_ceiling(t: &ToolManifestRow, shm_ceiling: u32) -> serde_json::Value {
+        let inv = ToolInvocation {
+            tool: t.name.clone(),
+            arguments: serde_json::json!({}),
+            turn_id: "turn-1".into(),
+            workspace: "/workspace/turn-1".into(),
+        };
+        let job = build_job_spec_with(
+            "ns", "job-1", t, &inv, "kubeclaw-tool-token-job-1", &BTreeMap::new(), "10.96.0.53",
+            "kubeclaw-coordinator:e2e", None, false, false, None,
+            crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB, shm_ceiling, None, None,
+        )
+        .unwrap();
+        serde_json::to_value(job).unwrap()
+    }
+
+    fn volume<'a>(spec: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
+        spec["spec"]["template"]["spec"]["volumes"].as_array().unwrap().iter().find(|v| v["name"] == name)
+    }
+
+    fn run_as(uid: u32, gid: u32) -> Option<kubeclaw_store::registry::RunAs> {
+        Some(kubeclaw_store::registry::RunAs { uid, gid })
+    }
+
+    #[test]
+    fn the_default_pod_security_context_is_65532_for_all_three_ids() {
+        let spec = spec_with_ceiling(&tool(), &BTreeMap::new(), 2048);
+        assert_eq!(
+            spec["spec"]["template"]["spec"]["securityContext"],
+            serde_json::json!({
+                "runAsNonRoot": true, "runAsUser": 65532, "runAsGroup": 65532, "fsGroup": 65532,
+                "seccompProfile": {"type": "RuntimeDefault"}
+            })
+        );
+    }
+
+    #[test]
+    fn run_as_sets_user_group_and_fs_group_and_changes_nothing_else_in_the_spec() {
+        let default = spec_with_ceiling(&tool(), &BTreeMap::new(), 2048);
+        let mut t = tool();
+        t.run_as = run_as(1000, 2000);
+        let spec = spec_with_ceiling(&t, &BTreeMap::new(), 2048);
+        assert_eq!(
+            spec["spec"]["template"]["spec"]["securityContext"],
+            serde_json::json!({
+                "runAsNonRoot": true, "runAsUser": 1000, "runAsGroup": 2000, "fsGroup": 2000,
+                "seccompProfile": {"type": "RuntimeDefault"}
+            }),
+            "runAsNonRoot and seccomp are untouched"
+        );
+        let (mut a, mut b) = (default, spec);
+        a["spec"]["template"]["spec"]["securityContext"] = serde_json::Value::Null;
+        b["spec"]["template"]["spec"]["securityContext"] = serde_json::Value::Null;
+        assert_eq!(a, b, "the containers, volumes, env and labels are byte-identical");
+    }
+
+    #[test]
+    fn fs_group_follows_the_declared_gid_and_the_token_secret_stays_0440() {
+        // The 0440 token Secret is group-readable only through fsGroup; a gid that fsGroup does not follow would leave
+        // every credentialed tool unable to read its token (M5).
+        for (uid, gid) in [(1000, 1000), (1000, 2000), (65532, 65532), (2147483647, 2147483647)] {
+            let mut t = tool();
+            t.run_as = run_as(uid, gid);
+            let spec = spec_with_ceiling(&t, &BTreeMap::new(), 2048);
+            let sc = &spec["spec"]["template"]["spec"]["securityContext"];
+            assert_eq!(sc["fsGroup"], sc["runAsGroup"], "{uid}:{gid}");
+            assert_eq!(sc["fsGroup"], gid, "{uid}:{gid}");
+            assert_eq!(sc["runAsUser"], uid);
+            assert_eq!(volume(&spec, "token").unwrap()["secret"]["defaultMode"], 0o440, "mode unchanged");
+        }
+    }
+
+    #[test]
+    fn the_workspace_init_container_has_no_user_of_its_own_so_it_follows_the_declared_uid() {
+        let mut t = tool();
+        t.needs_workspace = true;
+        t.run_as = run_as(1000, 1000);
+        let plain = spec_with_egress_for(&{ let mut d = tool(); d.needs_workspace = true; d }, None, Some(1024), None);
+        let spec = spec_with_egress_for(&t, None, Some(1024), None);
+        let init = &spec["spec"]["template"]["spec"]["initContainers"][0];
+        assert!(!init.is_null(), "the init container exists (attachments were given)");
+        assert!(init["securityContext"].get("runAsUser").is_none(), "no per-container user: {init}");
+        assert!(init["securityContext"].get("runAsGroup").is_none());
+        assert_eq!(
+            init,
+            &plain["spec"]["template"]["spec"]["initContainers"][0],
+            "the init container is identical with and without run_as: only the pod-level ids differ"
+        );
+        assert_eq!(spec["spec"]["template"]["spec"]["securityContext"]["runAsUser"], 1000);
+    }
+
+    #[test]
+    fn effective_shm_mib_table() {
+        // (requested, ceiling, effective): absent stays absent; the request wins below the ceiling; the ceiling wins
+        // above.
+        for (req, ceiling, want) in [
+            (None, 1024, None),
+            (Some(128), 1024, Some(128)),
+            (Some(1024), 1024, Some(1024)),
+            (Some(4096), 1024, Some(1024)),
+            (Some(65536), 1024, Some(1024)),
+            (Some(1), 1, Some(1)),
+            (Some(64), 1, Some(1)),
+            (Some(0), 1024, None),  // cannot exist (CHECK); treated as absent, never a 0Mi volume
+            (Some(-5), 1024, None),
+        ] {
+            assert_eq!(effective_shm_mib(req, ceiling), want, "{req:?} under {ceiling}");
+        }
+    }
+
+    #[test]
+    fn no_shm_volume_or_mount_without_shm_mib() {
+        let spec = spec_with_ceiling(&tool(), &BTreeMap::new(), 2048);
+        assert!(volume(&spec, "shm").is_none());
+        let mounts = spec["spec"]["template"]["spec"]["containers"][0]["volumeMounts"].as_array().unwrap();
+        assert!(mounts.iter().all(|m| m["name"] != "shm" && m["mountPath"] != "/dev/shm"));
+        let names: Vec<_> = spec["spec"]["template"]["spec"]["volumes"]
+            .as_array().unwrap().iter().map(|v| v["name"].as_str().unwrap().to_string()).collect();
+        assert_eq!(names, ["token", "scratch"], "exactly today's volumes");
+    }
+
+    #[test]
+    fn shm_mib_adds_a_memory_backed_volume_last_and_a_mount_on_the_tool_container_only() {
+        let mut t = tool();
+        t.needs_workspace = true;
+        t.shm_mib = Some(128);
+        let spec = spec_with_egress_for(&t, None, Some(1024), None);
+        let pod = &spec["spec"]["template"]["spec"];
+        let volumes = pod["volumes"].as_array().unwrap();
+        assert_eq!(volumes[0]["name"], "token", "volumes[0] stays the token");
+        assert_eq!(
+            volumes.last().unwrap(),
+            &serde_json::json!({"name": "shm", "emptyDir": {"medium": "Memory", "sizeLimit": "128Mi"}}),
+            "memory-backed, appended after scratch"
+        );
+        let names: Vec<_> = volumes.iter().map(|v| v["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["token", "workspace", "scratch", "shm"]);
+        let mounts = pod["containers"][0]["volumeMounts"].as_array().unwrap();
+        assert_eq!(
+            mounts.iter().filter(|m| m["name"] == "shm").collect::<Vec<_>>(),
+            vec![&serde_json::json!({"name": "shm", "mountPath": "/dev/shm"})]
+        );
+        let init_mounts = pod["initContainers"][0]["volumeMounts"].as_array().unwrap();
+        assert!(init_mounts.iter().all(|m| m["name"] != "shm"), "the init container gets no shm mount");
+        assert_eq!(pod["containers"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_shm_size_is_the_request_or_the_ceiling() {
+        let mut t = tool();
+        let size = |t: &ToolManifestRow, ceiling: u32| -> String {
+            let spec = spec_with_shm_ceiling(t, ceiling);
+            volume(&spec, "shm").unwrap()["emptyDir"]["sizeLimit"].as_str().unwrap().to_string()
+        };
+        t.shm_mib = Some(512);
+        assert_eq!(size(&t, 1024), "512Mi");
+        t.shm_mib = Some(4096);
+        assert_eq!(size(&t, 1024), "1024Mi", "clamped to the ceiling");
+        assert_eq!(size(&t, 65536), "4096Mi", "a raised ceiling takes effect without re-registering");
+        assert_eq!(size(&t, 100), "100Mi");
+    }
+
+    #[test]
+    fn run_as_shm_and_an_egress_profile_compose() {
+        let mut t = tool();
+        t.run_as = run_as(1000, 1000);
+        t.shm_mib = Some(128);
+        let p = profile(serde_json::json!({"ping": true, "capabilities": ["NET_RAW"]}));
+        let spec = spec_with_egress_for(&t, Some(&p), None, None);
+        let pod = &spec["spec"]["template"]["spec"];
+        assert_eq!(pod["securityContext"]["runAsUser"], 1000);
+        assert_eq!(pod["securityContext"]["fsGroup"], 1000);
+        assert_eq!(
+            pod["securityContext"]["sysctls"],
+            serde_json::json!([{"name": "net.ipv4.ping_group_range", "value": "0 2147483647"}]),
+            "the ping range covers every declarable gid"
+        );
+        assert_eq!(
+            pod["containers"][0]["securityContext"]["capabilities"],
+            serde_json::json!({"drop": ["ALL"], "add": ["NET_RAW"]})
+        );
+        assert_eq!(pod["volumes"].as_array().unwrap().last().unwrap()["name"], "shm");
     }
 
     #[test]
@@ -4716,6 +4942,8 @@ mod workspace_failed_tests {
             identity_claims: None,
             background_deadline_seconds: None,
             scratch_mib: None,
+            run_as: None,
+            shm_mib: None,
         }
     }
 
@@ -4780,6 +5008,8 @@ mod tool_job_failed_tests {
             identity_claims: None,
             background_deadline_seconds: None,
             scratch_mib: None,
+            run_as: None,
+            shm_mib: None,
         }
     }
 
@@ -4869,6 +5099,8 @@ mod mock_apiserver_tests {
             identity_claims: None,
             background_deadline_seconds: None,
             scratch_mib: None,
+            run_as: None,
+            shm_mib: None,
         }
     }
 
@@ -5687,6 +5919,8 @@ mod background_tests {
             identity_claims: None,
             background_deadline_seconds: Some(14_400),
             scratch_mib: None,
+            run_as: None,
+            shm_mib: None,
         }
     }
 
@@ -5714,6 +5948,7 @@ mod background_tests {
             false,
             bg,
             crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
+            crate::config::DEFAULT_TOOL_SHM_MAX_MIB,
             None,
             None,
         )
@@ -5790,6 +6025,57 @@ mod background_tests {
             .attempt(&t, &inv(), &PrincipalId(uuid::Uuid::nil()), &[], None, None)
             .await;
         assert_eq!(size_in(&seen.lock().unwrap()), "1024Mi", "foreground: 4096 clamped to the ceiling");
+    }
+
+    #[tokio::test]
+    async fn both_runner_paths_clamp_shm_with_the_runner_ceiling() {
+        let shm_in = |bodies: &[(String, String, bytes::Bytes)]| -> String {
+            let (_, _, body) = bodies
+                .iter()
+                .find(|(m, p, _)| m == "POST" && path_of(p).ends_with("/jobs"))
+                .expect("the Job create was attempted");
+            let job: Value = serde_json::from_slice(body).unwrap();
+            job["spec"]["template"]["spec"]["volumes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["name"] == "shm")
+                .expect("a shm volume")["emptyDir"]["sizeLimit"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        // background: 4096 MiB asked, ceiling 64
+        let (client, seen) = route_client(|method, path, _| match (method, path_of(path)) {
+            ("POST", p) if p.ends_with("/jobs") => (500, status_json(500)),
+            _ => (404, status_json(404)),
+        });
+        let mut req = start_req();
+        req.tool.shm_mib = Some(4096);
+        let _ = runner(client).with_shm_max_mib(64).start_background(&req).await;
+        assert_eq!(shm_in(&seen.lock().unwrap()), "64Mi", "background: clamped to the runner's ceiling");
+        // foreground: 4096 MiB asked, ceiling 1024
+        let (client, seen) = route_client(|method, path, _| match (method, path_of(path)) {
+            ("POST", p) if p.ends_with("/jobs") => (500, status_json(500)),
+            ("POST", p) if p.ends_with("/secrets") => (201, "{}".to_string()),
+            _ => (404, status_json(404)),
+        });
+        let mut t = tool();
+        t.shm_mib = Some(4096);
+        let _ = runner(client)
+            .with_shm_max_mib(1024)
+            .attempt(&t, &inv(), &PrincipalId(uuid::Uuid::nil()), &[], None, None)
+            .await;
+        assert_eq!(shm_in(&seen.lock().unwrap()), "1024Mi", "foreground: clamped to the runner's ceiling");
+        // no `with_shm_max_mib`: the default ceiling (1024) applies on the background path; 2000 MiB gives 1024Mi
+        let (client, seen) = route_client(|method, path, _| match (method, path_of(path)) {
+            ("POST", p) if p.ends_with("/jobs") => (500, status_json(500)),
+            _ => (404, status_json(404)),
+        });
+        let mut req = start_req();
+        req.tool.shm_mib = Some(2000);
+        let _ = runner(client).start_background(&req).await;
+        assert_eq!(shm_in(&seen.lock().unwrap()), "1024Mi", "the default ceiling is 1024");
     }
 
     fn proxy_runner(client: kube::Client, proxy: Option<&str>) -> K8sJobRunner {

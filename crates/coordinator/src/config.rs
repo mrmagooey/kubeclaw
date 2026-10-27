@@ -552,6 +552,9 @@ impl Default for RunnerBounds {
 
 /// Default for KUBECLAW_TOOL_SCRATCH_MAX_MIB: the largest tool scratch volume, in MiB.
 pub const DEFAULT_TOOL_SCRATCH_MAX_MIB: u32 = 2048;
+/// Default for KUBECLAW_TOOL_SHM_MAX_MIB: the largest tool `/dev/shm`, in MiB
+/// (docs/specs/2026-10-27-v2-tool-pod-small.md M7).
+pub const DEFAULT_TOOL_SHM_MAX_MIB: u32 = 1024;
 
 /// G5c knobs (spec §16). `poll_interval` is not an environment variable: it exists so a test can run a supervisor at 10 ms.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -563,6 +566,10 @@ pub struct BackgroundConfig {
     /// scratch size, `1..=65536` MiB. Applies to every tool Job, not only background ones; it lives here because the
     /// background settings are the one strict-digits range table.
     pub scratch_max_mib: u32,
+    /// `KUBECLAW_TOOL_SHM_MAX_MIB` (docs/specs/2026-10-27-v2-tool-pod-small.md M7): operator ceiling on a tool Job's
+    /// memory-backed `/dev/shm`, `1..=65536` MiB. Applies to every tool Job; it lives here beside `scratch_max_mib`
+    /// because the background settings are the one strict-digits range table.
+    pub shm_max_mib: u32,
     pub poll_interval: std::time::Duration,
     pub bounds: RunnerBounds,
 }
@@ -574,6 +581,7 @@ impl Default for BackgroundConfig {
             start_seconds: 300,
             max_deadline_seconds: 86_400,
             scratch_max_mib: DEFAULT_TOOL_SCRATCH_MAX_MIB,
+            shm_max_mib: DEFAULT_TOOL_SHM_MAX_MIB,
             poll_interval: BACKGROUND_POLL_INTERVAL,
             bounds: RunnerBounds::default(),
         }
@@ -603,6 +611,12 @@ impl BackgroundConfig {
             scratch_max_mib: read(
                 "KUBECLAW_TOOL_SCRATCH_MAX_MIB",
                 u64::from(d.scratch_max_mib),
+                1,
+                65_536,
+            )? as u32,
+            shm_max_mib: read(
+                "KUBECLAW_TOOL_SHM_MAX_MIB",
+                u64::from(d.shm_max_mib),
                 1,
                 65_536,
             )? as u32,
@@ -704,6 +718,7 @@ mod tests {
         "KUBECLAW_BACKGROUND_JOB_MAX_SECONDS",
         "KUBECLAW_BACKGROUND_JOB_START_SECONDS",
         "KUBECLAW_TOOL_SCRATCH_MAX_MIB",
+        "KUBECLAW_TOOL_SHM_MAX_MIB",
         "KUBECLAW_BROKER_PROXY_URL",
         "KUBECLAW_EGRESS_PROFILES_PATH",
     ];
@@ -1524,6 +1539,7 @@ mod tests {
                 start_seconds: 300,
                 max_deadline_seconds: 86_400,
                 scratch_max_mib: 2048,
+                shm_max_mib: 1024,
                 poll_interval: BACKGROUND_POLL_INTERVAL,
                 bounds: RunnerBounds::default()
             }
@@ -1534,6 +1550,7 @@ mod tests {
             ("KUBECLAW_BACKGROUND_JOB_START_SECONDS", "10", "3600"),
             ("KUBECLAW_BACKGROUND_JOB_MAX_SECONDS", "1", "604800"),
             ("KUBECLAW_TOOL_SCRATCH_MAX_MIB", "1", "65536"),
+            ("KUBECLAW_TOOL_SHM_MAX_MIB", "1", "65536"),
         ] {
             for ok in [lo, hi] {
                 let got = BackgroundConfig::from_lookup(|k| (k == var).then(|| ok.into()));
@@ -1572,12 +1589,22 @@ mod tests {
             ("KUBECLAW_BACKGROUND_JOBS_MAX", "2"),
             ("KUBECLAW_BACKGROUND_JOB_MAX_SECONDS", "60"),
             ("KUBECLAW_TOOL_SCRATCH_MAX_MIB", "512"),
+            ("KUBECLAW_TOOL_SHM_MAX_MIB", "2048"),
         ]))
         .unwrap();
         assert_eq!(
-            (c.max_jobs, c.max_deadline_seconds, c.start_seconds, c.scratch_max_mib),
-            (2, 60, 300, 512)
+            (c.max_jobs, c.max_deadline_seconds, c.start_seconds, c.scratch_max_mib, c.shm_max_mib),
+            (2, 60, 300, 512, 2048)
         );
+    }
+
+    #[test]
+    fn the_shm_ceiling_defaults_to_1024_and_is_independent_of_the_scratch_ceiling() {
+        assert_eq!(DEFAULT_TOOL_SHM_MAX_MIB, 1024);
+        let d = BackgroundConfig::from_lookup(|_| None).unwrap();
+        assert_eq!((d.scratch_max_mib, d.shm_max_mib), (2048, 1024));
+        let c = BackgroundConfig::from_lookup(lookup(&[("KUBECLAW_TOOL_SCRATCH_MAX_MIB", "64")])).unwrap();
+        assert_eq!((c.scratch_max_mib, c.shm_max_mib), (64, 1024), "setting one ceiling leaves the other");
     }
 
     #[test]

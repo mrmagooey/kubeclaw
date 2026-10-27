@@ -31,15 +31,16 @@ Files and environment the Job gets, when the manifest asks for them:
 | a named operator service | env `KUBECLAW_SERVICE_<NAME>_URL` (name upper-cased, `-` becomes `_`), plus the broker token file | `credentials` names an operator service (section 9) |
 | attachments | under `workspace` | `needs_workspace` |
 | scratch space | directory `/tmp`, a private disk-backed emptyDir; env `HOME=/tmp` and `TMPDIR=/tmp` | every tool Job |
+| shared memory | directory `/dev/shm`, a memory-backed emptyDir of `shm_mib` MiB | the manifest declares `shm_mib` |
 
-The Job runs as uid 65532, with a read-only-friendly security context and no Kubernetes API token. The root filesystem is read-only; `/tmp` is the only writable path besides `workspace`.
+The Job runs as uid 65532 unless the manifest declares `run_as` (section 2), with a read-only-friendly security context and no Kubernetes API token. The root filesystem is read-only; `/tmp` is the only writable path besides `workspace`.
 
 ## 2. The manifest
 
 Schema: `crates/proto/schemas/manifest-tool.schema.json`. Required: `name` (`^[a-z0-9_]+$`), `image`
 (`...@sha256:<64 hex>`), `description`, `args_json_schema`, `credentials`, `timeout_seconds` (1..3600) and
 `needs_workspace`. Optional: `resources`, `identity_claims`, `uses` (`llm`, `embeddings`, `chat`, `capabilities`),
-`background`, `requires_approval`, `scratch_mib` and `user_services` (section 9).
+`background`, `requires_approval`, `scratch_mib`, `run_as`, `shm_mib` and `user_services` (section 9).
 
 ### `background`
 
@@ -159,6 +160,22 @@ What the model sees when the call does not run (an error tool result, the turn c
 
 An integer from 1 to 65536: the MiB of private writable disk the Job gets at `/tmp`. When absent it is 256. The operator caps it with `KUBECLAW_TOOL_SCRATCH_MAX_MIB` (default 2048): a larger value is stored as submitted, the registration response carries the warning `scratch_mib <n> exceeds the operator ceiling <m>; the tool will get <m> MiB`, and the Job gets the ceiling. A ceiling below 256 caps the default too. There is no way to ask for no scratch. Size it for everything the tool writes under `/tmp` or `$HOME`, including library temp files and package caches.
 
+### `run_as`
+
+```json
+{"run_as": {"uid": 1000, "gid": 1000}}
+```
+
+The non-root uid and gid the Job runs as. Both are required and from 1 to 2147483647; uid 0 and gid 0 are refused at registration. Absent, the Job runs as 65532:65532. `fsGroup` follows the gid, so the token and the emptyDirs stay readable and writable; nothing else about the security context changes (still non-root, read-only root, no capabilities). Use it when your image was built for another uid (see "Declaring a uid" in section 7).
+
+### `shm_mib`
+
+```json
+{"shm_mib": 512}
+```
+
+An integer from 1 to 65536: the MiB of memory-backed `/dev/shm` the Job gets. When absent there is no `/dev/shm` volume and you get the runtime's 64 MiB. The operator caps it with `KUBECLAW_TOOL_SHM_MAX_MIB` (default 1024): a larger value is stored as submitted, the registration response carries the warning `shm_mib <n> exceeds the operator ceiling <m>; the tool will get <m> MiB`, and the Job gets the ceiling. The pages count against the pod's memory, so set `resources.limits.memory` as well: without it registration warns `shm_mib is set but resources.limits.memory is not; /dev/shm pages count against the pod's memory and are bounded only by the node`.
+
 ## 3. The contract is unchanged
 
 * stdin: one JSON invocation. Exit 0 and print exactly ONE JSON value on the log.
@@ -249,6 +266,22 @@ Every tool Job, foreground and background, has a writable `/tmp` (an emptyDir on
 - The mount hides anything the image keeps in `/tmp`, and `HOME` overrides the image's own.
 - `sizeLimit` is not a scheduler request: the platform adds no `ephemeral-storage` request, so many Jobs at the ceiling can overcommit a node's disk. Set `resources.requests.ephemeral-storage` in the manifest's `resources` if that matters to you.
 - The attachments `workspace` is separate and unchanged.
+
+### Declaring a uid
+
+`runAsUser` overrides the image's `USER`, and the kubelet does not chown image layers, so an image built for another uid fails under the default 65532 when it has files owned by another uid with mode 0700 or 0750 (or directories it must write). Declare `run_as: {uid, gid}` with the ids the image was built for. Limits:
+
+- gid 0 (the root group) is refused; rebuild the image with a non-zero gid that group-owns its files.
+- `run_as` fixes ownership only: an image that needs root, a port below 1024 or a writable root filesystem fails whatever uid you declare (the root filesystem is read-only; use `/tmp`).
+- The workspace init container runs as your uid too, so the attachment files it writes are yours.
+
+### Shared memory
+
+Browsers (Chromium needs roughly 512 MiB to 1 GiB) and some scanners use `/dev/shm`; the runtime default is 64 MiB. Declare `shm_mib` instead of disabling shared memory in the tool.
+
+- It is a memory-backed volume: it counts against your memory limit, so size the limit at least the working set plus `shm_mib`.
+- Writing past `shm_mib` fails inside the tool with ENOSPC; a pod over its memory limit is OOM-killed (`tool exited 137`).
+- The operator ceiling is `KUBECLAW_TOOL_SHM_MAX_MIB`; see the `shm_mib` subsection of section 2 for the registration warnings.
 
 ## 8. A worked example
 
@@ -453,6 +486,12 @@ The stream is opaque. Clients that speak CONNECT (curl for the schemes it suppor
 Do not print the environment or enable verbose proxy logging: the proxy URL and the `--proxy-auth` argument carry the Job's token. The socat `proxyauth=` and ncat `--proxy-auth` forms put the token on a command line, where any process in the pod can read it through `ps` or `/proc/*/cmdline`; this adds no authority (the token file is already readable and the token expires with the Job), but avoid logging command lines.
 
 **Idle timeout.** The broker closes a pipe that carries no bytes for 300 seconds, and the timeout is fixed. A long-idle session must send application traffic or reconnect: ssh `ServerAliveInterval=60`, libpq `keepalives_idle` (which only helps when the client sends app-level traffic; a TCP keepalive is not application data and does not reset the timer).
+
+### Known limits: IPv6 and plain HTTP
+
+- The broker dials IPv4 only. A destination whose every answer is IPv6 is refused (audit reason `not_ipv4`); an IPv6 literal is refused as a malformed host; a mixed answer uses its IPv4 half.
+- There is no plain-HTTP proxy: you only get `HTTPS_PROXY`, so a plain `http://` URL from a tool is not proxied. It goes to the pod network, the NetworkPolicy drops it and the client hangs until the client's connect timeout, with no clear error. Use an https endpoint.
+- If a tool truly needs either, ask the operator for an egress profile bound to your image (section 11). That is a weaker posture: the traffic bypasses the broker and has no per-connection audit.
 
 ## 11. Tools that need raw network access
 

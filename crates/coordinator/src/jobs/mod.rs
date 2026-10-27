@@ -67,6 +67,14 @@ pub struct ToolManifestRow {
     /// operator ceiling is applied when the Job spec is built.
     #[serde(default)]
     pub scratch_mib: Option<i32>,
+    /// `tool_manifest.run_as_*` (docs/specs/2026-10-27-v2-tool-pod-small.md M1): the non-root ids the Job runs as;
+    /// `None` = 65532:65532.
+    #[serde(default)]
+    pub run_as: Option<kubeclaw_store::registry::RunAs>,
+    /// `tool_manifest.shm_mib` (same spec): MiB of memory-backed `/dev/shm`; `None` = no volume. The operator ceiling is
+    /// applied when the Job spec is built.
+    #[serde(default)]
+    pub shm_mib: Option<i32>,
 }
 
 /// The JSON piped to the tool's stdin — same shape as
@@ -422,6 +430,8 @@ mod tests {
             identity_claims: None,
             background_deadline_seconds: None,
             scratch_mib: None,
+            run_as: None,
+            shm_mib: None,
         }
     }
 
@@ -622,6 +632,26 @@ mod tests {
         assert_eq!(
             old.scratch_mib, None,
             "a row serialized before this field existed (a persisted background start) still parses"
+        );
+    }
+
+    #[test]
+    fn the_manifest_row_round_trips_run_as_and_shm_mib_and_defaults_to_none_when_absent() {
+        let mut row = manifest("chromium", vec![]);
+        row.run_as = Some(kubeclaw_store::registry::RunAs { uid: 1000, gid: 2000 });
+        row.shm_mib = Some(512);
+        let back: ToolManifestRow =
+            serde_json::from_value(serde_json::to_value(&row).unwrap()).unwrap();
+        assert_eq!((back.run_as, back.shm_mib), (row.run_as, Some(512)));
+        let mut v = serde_json::to_value(manifest("chromium", vec![])).unwrap();
+        let o = v.as_object_mut().unwrap();
+        o.remove("run_as");
+        o.remove("shm_mib");
+        let old: ToolManifestRow = serde_json::from_value(v).unwrap();
+        assert_eq!(
+            (old.run_as, old.shm_mib),
+            (None, None),
+            "a row serialized before these fields existed (a persisted background start) still parses"
         );
     }
 

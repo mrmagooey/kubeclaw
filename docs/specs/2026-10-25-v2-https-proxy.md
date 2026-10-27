@@ -27,7 +27,7 @@ Goals:
 - Per-connection audit (open with host, close with bytes and duration).
 
 Non-goals (other cycles or out of scope):
-- Plain-HTTP proxying (absolute-form `GET http://...`, `HTTP_PROXY`): tool-pod item 5, only if justified.
+- Plain-HTTP proxying (absolute-form `GET http://...`, `HTTP_PROXY`): decided in tool-pod item 5: not built (docs/specs/2026-10-27-v2-tool-pod-small.md M11).
 - Raw TCP to operator `host:port`/CIDR lists (`tcp` entries): item 3. Operator egress profiles (UDP, ICMP, NET_RAW): item 4.
 - IPv6 upstreams (as for public path mode). TLS interception, SNI inspection, content policy, caching. HTTP/2 to the proxy.
 - Injecting CA certificates into tools: a tool trusts public CAs itself (its image's trust store); a private CA is the tool
@@ -38,7 +38,7 @@ Non-goals (other cycles or out of scope):
 
 | # | Decision |
 |---|---|
-| H1 | **CONNECT only.** No absolute-form plain HTTP (item 5). |
+| H1 | **CONNECT only.** No absolute-form plain HTTP (item 5 decided not to build it: docs/specs/2026-10-27-v2-tool-pod-small.md M11). |
 | H2 | **Authorization is the existing broker token.** A `typ: broker` token (`keyring.verify`) whose `creds` names a `public` entry may CONNECT to what that entry admits (public spec F6: whoever can name the entry). `Tunnel` entries still require `typ: tunnel` (`verify_tunnel`), unchanged, so a broker token never opens a Tunnel and a tunnel token never opens a public CONNECT (it fails `verify`). No new token type. |
 | H3 | **Credential presentation.** `x-kubeclaw-token` if present, else `Proxy-Authorization: Basic base64(<user>:<token>)` with the username ignored. A non-Basic scheme, invalid base64, invalid UTF-8 or no `:` is "no credential". `Proxy-Authorization` is read ONLY on CONNECT; path-mode requests keep stripping it (`drop_proxy_authorization`), unchanged. |
 | H4 | **Entry selection (C1).** Candidates are the catalog's `Public` entries, in catalog order, whose id is in the token's `creds` and whose `hosts`/`any_public` and `ports` admit `host:port`. For each candidate in order, resolve and filter with THAT entry's `allow_private_cidrs`; the first candidate with a surviving address is used and is the audited entry. If no candidate admits host:port, or every candidate's filter leaves no address, the CONNECT is refused. (So an `any_public` entry without an allow list cannot shadow a narrower entry that opens a private /32.) The lookup runs once; each candidate filters the same answer set. |
