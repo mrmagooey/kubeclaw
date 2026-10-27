@@ -160,7 +160,7 @@ fn changelog_and_project_state_record_the_feature_and_its_risks() {
         &state,
         &[
             "Note (egress profiles, 2026-10-26)",
-            "implemented on `feat/egress-profiles`",
+            "merged to `v2`",
             "tool-pod programme item 4 of 5",
             "`baseline` does not allow adding NET_RAW",
             "no per-connection audit",
