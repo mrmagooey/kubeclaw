@@ -10,8 +10,8 @@
 //! hold and the tool still exits 0 with valid JSON: the scratch-eviction e2e depends on it); the output gains
 //! `scratch: {tmpdir, home, written}` only when `scratch_bytes` is given.
 //! `arguments.introspect: true` adds `introspect: {uid, gid, groups, shm_bytes, tmp, workspace, broker}` (the
-//! tool-pod-small e2e: who am I, how big is /dev/shm, can I write /tmp and the workspace, can I read the init container's manifest, did my
-//! token reach the broker).
+//! tool-pod-small e2e: who am I, how big is /dev/shm, can I write /tmp and the workspace, can I read the init
+//! container's manifest, did my token reach the broker).
 //! SIGTERM ends the sleep at once (the Job is deleted on cancel / timeout). Like every reference tool this crate stands
 //! in for a THIRD-PARTY tool: it depends on nothing of kubeclaw's.
 use serde::Deserialize;

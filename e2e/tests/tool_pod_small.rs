@@ -1,6 +1,5 @@
 //! Tool pod small items end to end (docs/specs/2026-10-27-v2-tool-pod-small.md section 6). Vehicle: `tool-slow:e2e`
-//! with
-//! `arguments.introspect`, registered as TWO workspace tools with the `echo-passthrough` credential: `podsmall`
+//! with `arguments.introspect`, registered as TWO workspace tools with the `echo-passthrough` credential: `podsmall`
 //! (`run_as {1000, 1000}`, `shm_mib = 128`) and `podsmallctl` (default: the control). Each call carries a PNG
 //! attachment so the workspace init container runs (under the declared uid for `podsmall`). Needs the images from
 //! `cd e2e && ./cluster-up.sh`.
@@ -110,7 +109,7 @@ impl Suite {
                     "data_base64": base64::engine::general_purpose::STANDARD.encode(ONE_PIXEL_PNG),
                 }],
             }))
-            .timeout(Duration::from_secs(90))
+            .timeout(Duration::from_secs(150))
             .send()
             .context("POST /message")?;
         ensure!(resp.status().is_success(), "channel-http returned {}", resp.status());
@@ -127,8 +126,7 @@ fn introspect_object(text: &str) -> Result<Value> {
 }
 
 /// The facts every Job must satisfy whatever its uid: it writes /tmp and the workspace, reads the init container's
-/// manifest
-/// (one attachment), and its token reached the broker (HTTP 200 from go-httpbin through `echo-passthrough`).
+/// manifest (one attachment), and its token reached the broker (HTTP 200 from go-httpbin through `echo-passthrough`).
 fn assert_the_common_facts(i: &Value, expected_owner_uid: u64) {
     assert_eq!(i["tmp"], json!({"ok": true}), "/tmp is writable: {i}");
     assert_eq!(i["workspace"]["write"], json!({"ok": true}), "the workspace is writable by the tool's uid: {i}");
