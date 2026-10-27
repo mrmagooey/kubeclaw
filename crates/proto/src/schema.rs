@@ -81,6 +81,7 @@ pub enum SchemaKind {
     HookOnToolResultArgs,
     HookOnTurnReplyArgs,
     HookResult,
+    EgressProfiles,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +129,7 @@ static HOOK_ON_TOOL_RESULT_ARGS: Lazy<jsonschema::Validator> =
 static HOOK_ON_TURN_REPLY_ARGS: Lazy<jsonschema::Validator> =
     compiled!("hook-on-turn-reply-args.schema.json");
 static HOOK_RESULT: Lazy<jsonschema::Validator> = compiled!("hook-result.schema.json");
+static EGRESS_PROFILES: Lazy<jsonschema::Validator> = compiled!("egress-profiles.schema.json");
 
 fn validator(kind: SchemaKind) -> &'static jsonschema::Validator {
     match kind {
@@ -145,6 +147,7 @@ fn validator(kind: SchemaKind) -> &'static jsonschema::Validator {
         SchemaKind::HookOnToolResultArgs => &HOOK_ON_TOOL_RESULT_ARGS,
         SchemaKind::HookOnTurnReplyArgs => &HOOK_ON_TURN_REPLY_ARGS,
         SchemaKind::HookResult => &HOOK_RESULT,
+        SchemaKind::EgressProfiles => &EGRESS_PROFILES,
     }
 }
 
