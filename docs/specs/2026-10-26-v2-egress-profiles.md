@@ -27,8 +27,8 @@ Non-goals:
 - Generating NetworkPolicies.
 - A separate Job namespace.
 - Any capability other than NET_RAW.
-- uid/gid changes (item 5).
-- IPv6 (item 5).
+- uid/gid changes (delivered by item 5, docs/specs/2026-10-27-v2-tool-pod-small.md M1-M6).
+- IPv6 (decided in item 5: not built, docs/specs/2026-10-27-v2-tool-pod-small.md M10).
 - A progress channel for Job tasks.
 - Any scanner logic.
 

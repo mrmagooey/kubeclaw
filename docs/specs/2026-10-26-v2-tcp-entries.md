@@ -26,7 +26,7 @@ Goals:
 
 Non-goals:
 - UDP, ICMP and raw sockets (item 4: operator egress profiles).
-- IPv6 (item 5).
+- IPv6 (decided in item 5: not built, docs/specs/2026-10-27-v2-tool-pod-small.md M10).
 - Credential stamping or TLS origination on a tcp stream (it is opaque).
 - An in-product forwarder for clients without CONNECT support (documented recipes instead).
 - A per-entry idle timeout (recorded as a follow-up).
