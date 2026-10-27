@@ -88,6 +88,29 @@ struct File {
     profiles: Vec<Profile>,
 }
 
+/// The outcome of binding a registered tool to the operator's file (P4).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Resolution<'a> {
+    /// Not bound: the Job spec is unchanged.
+    None,
+    /// Name and image both match.
+    Bound(&'a Profile),
+    /// The name is bound but the registered image differs: fail closed.
+    ImageMismatch(&'a Profile),
+}
+
+/// P9: the model-visible refusal for a bound name whose registered image differs from the operator's binding.
+pub fn mismatch_message(tool: &str, profile: &str) -> String {
+    format!(
+        "tool '{tool}' is bound to egress profile '{profile}' but its registered image differs from the operator's binding"
+    )
+}
+
+/// P11: the INFO text logged for every Job spawned under a profile.
+pub fn spawn_line(profile: &str, tool: &str, image: &str, job: &str) -> String {
+    format!("egress_profile={profile} tool={tool} image={image} job={job}")
+}
+
 /// The loaded, validated file. `Default` is "no profiles" (the variable unset).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EgressProfiles {
@@ -157,6 +180,15 @@ impl EgressProfiles {
         self.profiles
             .iter()
             .find_map(|p| p.tools.iter().find(|b| b.name == tool).map(|b| (p, b)))
+    }
+
+    /// P4/P9: the profile a tool call runs under. Binding is by name first; the image string must then be equal.
+    pub fn resolve(&self, name: &str, image: &str) -> Resolution<'_> {
+        match self.binding_for(name) {
+            None => Resolution::None,
+            Some((p, b)) if b.image == image => Resolution::Bound(p),
+            Some((p, _)) => Resolution::ImageMismatch(p),
+        }
     }
 
     /// P8: one WARN text per binding whose image has no `@sha256:` digest, in file order.
@@ -334,5 +366,32 @@ mod tests {
                     .to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn resolve_table() {
+        let p = EgressProfiles::parse(&file(json!([
+            nmap("scan", "nmap_scan", "img:1"),
+            {"name": "multi", "tools": [{"name": "a", "image": "img:a"}, {"name": "b", "image": "img:b"}]}
+        ])))
+        .unwrap();
+        let bound = |name: &str| p.binding_for(name).map(|(prof, _)| prof.name.clone());
+        assert_eq!(p.resolve("nmap_scan", "img:1"), Resolution::Bound(p.binding_for("nmap_scan").unwrap().0));
+        assert_eq!(p.resolve("a", "img:a"), Resolution::Bound(p.binding_for("a").unwrap().0));
+        assert_eq!(p.resolve("b", "img:b"), Resolution::Bound(p.binding_for("b").unwrap().0));
+        // Name matches, image differs by one character, by tag, by digest, by a trailing space and by case.
+        for image in ["img:2", "img:1 ", "IMG:1", "img", "img:1@sha256:00", ""] {
+            assert_eq!(
+                p.resolve("nmap_scan", image),
+                Resolution::ImageMismatch(p.binding_for("nmap_scan").unwrap().0),
+                "{image:?}"
+            );
+        }
+        // The image of ANOTHER binding does not bind this name; an unbound name never resolves, whatever the image.
+        assert_eq!(p.resolve("a", "img:b"), Resolution::ImageMismatch(p.binding_for("a").unwrap().0));
+        assert_eq!(p.resolve("other", "img:1"), Resolution::None, "binding is by name first");
+        assert_eq!(p.resolve("nmap_scan2", "img:1"), Resolution::None, "no prefix matching");
+        assert_eq!(bound("a").as_deref(), Some("multi"));
+        assert_eq!(EgressProfiles::default().resolve("nmap_scan", "img:1"), Resolution::None);
     }
 }
