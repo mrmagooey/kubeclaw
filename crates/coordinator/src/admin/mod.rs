@@ -352,6 +352,9 @@ pub struct AdminState {
     pub background_max_seconds: u64,
     /// The operator ceiling `put_tool_route` warns `scratch_mib` against (`KUBECLAW_TOOL_SCRATCH_MAX_MIB`).
     pub tool_scratch_max_mib: u32,
+    /// The operator's egress profiles (`KUBECLAW_EGRESS_PROFILES_PATH`); `put_tool_route` warns a bound name
+    /// registered with another image (P10). Empty = no warnings.
+    pub egress_profiles: Arc<crate::egress::EgressProfiles>,
     /// The coordinator's own namespace (`KUBECLAW_NAMESPACE`): a `workload.namespace` equal to it is refused at put
     /// (G6a SD4; the `coordinator`, `broker` and `restricted-dns` ServiceAccounts live there).
     pub kubeclaw_namespace: String,
@@ -401,6 +404,7 @@ impl AdminState {
             conversation_busy_wait: crate::channel::delete::DEFAULT_BUSY_WAIT,
             background_max_seconds: crate::config::BackgroundConfig::default().max_deadline_seconds,
             tool_scratch_max_mib: crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
+            egress_profiles: Arc::new(crate::egress::EgressProfiles::default()),
             kubeclaw_namespace: DEFAULT_KUBECLAW_NAMESPACE.to_string(),
             health: crate::capability::health::CapabilityHealth::disabled(),
             secret_writer: Arc::new(crate::secrets::writer::UnconfiguredSecretWriter),
@@ -455,6 +459,12 @@ impl AdminState {
     /// The operator ceiling `put_tool_route` warns `scratch_mib` against (`KUBECLAW_TOOL_SCRATCH_MAX_MIB`).
     pub fn with_tool_scratch_max_mib(mut self, mib: u32) -> Self {
         self.tool_scratch_max_mib = mib;
+        self
+    }
+
+    /// The loaded profiles file `put_tool_route` warns against (P10).
+    pub fn with_egress_profiles(mut self, profiles: Arc<crate::egress::EgressProfiles>) -> Self {
+        self.egress_profiles = profiles;
         self
     }
 
