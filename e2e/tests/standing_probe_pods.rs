@@ -59,6 +59,33 @@ fn the_job_canary_is_taken_exactly_once_per_process() {
 #[test]
 fn exec_script_is_wrapped_to_clear_tmp_first_and_keeps_the_script_verbatim() {
     let w = support::wrap_script("curl -s http://x; true");
-    assert_eq!(w, "rm -rf /tmp/* /tmp/.[!.]* 2>/dev/null; curl -s http://x; true");
+    assert_eq!(w, format!("rm -rf /tmp/* /tmp/.[!.]* 2>/dev/null; curl -s http://x; true\necho {}", support::DONE_SENTINEL));
     assert!(w.starts_with("rm -rf /tmp/*"));
+}
+
+#[test]
+fn exec_argv_has_timeout_prefix_pinned_context_env_before_sh_and_double_dash_before_env() {
+    let cmd = support::exec_command("probe-1", &[("A", "1"), ("B", "x y")], "echo hi", 90);
+    assert_eq!(cmd.get_program(), "timeout");
+    let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    assert_eq!(args[0], "90");
+    assert_eq!(args[2], "--context");
+    let pos = |w: &str| args.iter().position(|a| a == w).unwrap_or_else(|| panic!("{w} missing in {args:?}"));
+    assert!(pos("exec") < pos("probe-1") && pos("probe-1") < pos("--") && pos("--") < pos("env"));
+    assert!(pos("env") < pos("A=1") && pos("A=1") + 1 == pos("B=x y") && pos("B=x y") < pos("sh"));
+    assert_eq!(&args[pos("sh")..pos("sh") + 2], ["sh", "-c"]);
+    assert_eq!(args.len(), pos("sh") + 3, "the script is exactly one argv element");
+    assert!(args.last().unwrap().ends_with(support::DONE_SENTINEL));
+}
+
+#[test]
+fn sentinel_parsing_ok_stripped_err_when_missing_or_timed_out_ok_for_nonzero_script() {
+    let s = support::DONE_SENTINEL;
+    assert_eq!(support::parse_exec_output(&format!("EXTERNAL_EXIT=28\n{s}\n"), "warn\n", Some(0)).unwrap(), "EXTERNAL_EXIT=28\nwarn\n");
+    // the script ended non-zero (kubectl exec propagates it) but reached the sentinel: still a result
+    assert_eq!(support::parse_exec_output(&format!("X=1\n{s}\n"), "", Some(1)).unwrap(), "X=1\n");
+    assert_eq!(support::parse_exec_output(&format!("{s}\n"), "", Some(0)).unwrap(), "");
+    assert!(support::parse_exec_output("EXTERNAL_EXIT=0\n", "", Some(0)).is_err(), "no sentinel");
+    assert!(support::parse_exec_output("", "Error from server (NotFound): pods \"p\" not found\n", Some(1)).is_err());
+    assert!(support::parse_exec_output(&format!("partial\n{s}\n"), "", Some(124)).is_err(), "timeout is Err even with a sentinel");
 }

@@ -62,13 +62,23 @@ impl ProbeSpec {
         };
         let sa = self.service_account.as_ref().map(|s| format!("  serviceAccountName: {s}\n")).unwrap_or_default();
         format!(
-            "apiVersion: v1\nkind: Pod\nmetadata:\n  name: {pod_name}\n  namespace: {NAMESPACE}\n  labels:\n{labels}spec:\n  restartPolicy: Never\n  automountServiceAccountToken: false\n{dns}{sa}  terminationGracePeriodSeconds: 0\n  containers:\n    - name: probe\n      image: {image}\n      command: [\"sleep\", \"3600\"]\n",
+            "apiVersion: v1\nkind: Pod\nmetadata:\n  name: {pod_name}\n  namespace: {NAMESPACE}\n  labels:\n{labels}spec:\n  restartPolicy: Never\n  automountServiceAccountToken: false\n{dns}{sa}  terminationGracePeriodSeconds: 0\n  containers:\n    - name: probe\n      image: {image}\n      command: [\"sleep\", \"2147483647\"]\n",
             image = self.image
         )
     }
 }
 
-static PODS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+/// Per spec key: the cached pod name (None until created, or after it was discarded). The slot's mutex is also the per-spec EXEC mutex, so
+/// same-spec probes from parallel test threads run one at a time and cannot wipe each other's /tmp. The global map lock is held only to
+/// fetch the slot, so a slow pod for one spec never blocks another spec.
+type Slot = std::sync::Arc<Mutex<Option<String>>>;
+static PODS: Mutex<Option<HashMap<String, Slot>>> = Mutex::new(None);
+static POD_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn slot_for(spec: &ProbeSpec) -> Slot {
+    let mut g = PODS.lock().unwrap_or_else(|p| p.into_inner());
+    g.get_or_insert_with(HashMap::new).entry(spec.key()).or_default().clone()
+}
 
 /// True exactly once per process: that probe call keeps the Job path as the pod-creation and NetworkPolicy-admission canary.
 pub fn first_probe_in_process() -> bool {
@@ -85,20 +95,21 @@ extern "C" fn delete_my_probe_pods() {
     });
 }
 
-fn standing_pod(spec: &ProbeSpec) -> Result<String> {
-    let mut g = PODS.lock().unwrap_or_else(|p| p.into_inner());
-    let map = g.get_or_insert_with(HashMap::new);
-    if let Some(name) = map.get(&spec.key()) {
-        return Ok(name.clone());
-    }
+fn delete_pod(name: &str) {
+    let _ = kubectl_cmd().args(["-n", NAMESPACE, "delete", "pod", name, "--wait=false", "--ignore-not-found"]).stdin(Stdio::null()).output();
+}
+
+/// Creates the pod and waits for Ready. The name is returned (and so cached by the caller) only after Ready succeeded; on any failure the
+/// pod is deleted and the error returned, so a later probe starts over instead of exec-ing into an unusable pod.
+fn create_pod(spec: &ProbeSpec) -> Result<String> {
     static ATEXIT: OnceLock<()> = OnceLock::new();
     ATEXIT.get_or_init(|| unsafe {
         libc::atexit(delete_my_probe_pods);
     });
-    let name = format!("probe-{}-{}", std::process::id(), spec.key());
+    let name = format!("probe-{}-{}-{}", std::process::id(), spec.key(), POD_SEQ.fetch_add(1, Ordering::SeqCst));
     super::kubectl_apply(&spec.pod_manifest(&name, std::process::id())).with_context(|| format!("creating the standing probe pod {name}"))?;
-    map.insert(spec.key(), name.clone());
     if let Err(e) = kubectl(&["-n", NAMESPACE, "wait", "--for=condition=Ready", &format!("pod/{name}"), "--timeout=60s"]) {
+        delete_pod(&name);
         bail!("HARNESS_BROKEN: the standing probe pod {name} was not Ready within 60 s: {e:#}");
     }
     Ok(name)
@@ -106,15 +117,49 @@ fn standing_pod(spec: &ProbeSpec) -> Result<String> {
 
 /// Host-side bound on one exec, seconds.
 const EXEC_BOUND_SECS: u32 = 90;
+/// Last line the wrapped script prints; its absence means the script never ran to its end (exec/transport failure, kill, early `exit`).
+pub const DONE_SENTINEL: &str = "__KUBECLAW_PROBE_DONE__";
 
 /// The script as run in the pod: first clears /tmp (plain and dotfiles) so no state leaks from the previous probe through the shared pod
-/// (a failed probe must never report the previous probe's output file), then runs `script`.
+/// (a failed probe must never report the previous probe's output file), then runs `script`, then prints [`DONE_SENTINEL`] whatever the
+/// script's own last status was.
 pub fn wrap_script(script: &str) -> String {
-    format!("rm -rf /tmp/* /tmp/.[!.]* 2>/dev/null; {script}")
+    format!("rm -rf /tmp/* /tmp/.[!.]* 2>/dev/null; {script}\necho {DONE_SENTINEL}")
 }
 
-/// The one place canary-or-exec is decided: the first probe in a process runs `job` (the real Job path, which proves pod creation and
-/// NetworkPolicy admission); every later one runs in the standing pod. Same return contract either way.
+/// The argv tail after the kubectl program and its context flags: `-n NS exec POD -- env K=V... sh -c <wrapped>`.
+pub fn exec_tail(pod: &str, env: &[(&str, &str)], script: &str) -> Vec<String> {
+    let mut v: Vec<String> = ["-n", NAMESPACE, "exec", pod, "--", "env"].iter().map(|s| s.to_string()).collect();
+    v.extend(env.iter().map(|(k, val)| format!("{k}={val}")));
+    v.extend(["sh".to_string(), "-c".to_string(), wrap_script(script)]);
+    v
+}
+
+/// `timeout <bound> <context-pinned kubectl> <exec_tail>`: the host-side bound kills a hung exec instead of hanging the test process.
+pub fn exec_command(pod: &str, env: &[(&str, &str)], script: &str, bound_secs: u32) -> std::process::Command {
+    let inner = kubectl_cmd();
+    let mut cmd = std::process::Command::new("timeout");
+    cmd.arg(bound_secs.to_string()).arg(inner.get_program()).args(inner.get_args()).args(exec_tail(pod, env, script)).stdin(Stdio::null());
+    cmd
+}
+
+/// Turns an exec's raw result into the probe text. Err (never Ok) when the exec itself failed: exit 124 (`timeout` killed it) or no
+/// [`DONE_SENTINEL`] in stdout. A script that ended non-zero but reached the sentinel is Ok: its status travels through its own output.
+/// The sentinel line is stripped; stderr is appended after stdout as a Job's log would carry both.
+pub fn parse_exec_output(stdout: &str, stderr: &str, exit_code: Option<i32>) -> Result<String> {
+    if exit_code == Some(124) {
+        bail!("probe exec timed out and was killed (exit 124); partial output: {stdout}{stderr}");
+    }
+    let Some(pos) = stdout.rfind(DONE_SENTINEL) else {
+        bail!("probe exec did not reach its done sentinel (exit {exit_code:?}): transport or pod failure, not a script result; output: {stdout}{stderr}");
+    };
+    let after = &stdout[pos + DONE_SENTINEL.len()..];
+    Ok(format!("{}{}{stderr}", &stdout[..pos], after.strip_prefix('\n').unwrap_or(after)))
+}
+
+/// The one place canary-or-exec is decided: the first `probe()` call in the process (whatever its spec) runs `job` (the real Job path,
+/// which proves pod creation and NetworkPolicy admission for that spec only); every later one runs in the standing pod. The canary is
+/// consumed even if `job` fails. Same return contract either way.
 pub fn probe(spec: &ProbeSpec, script: &str, env: &[(&str, &str)], job: impl FnOnce() -> Result<String>) -> Result<String> {
     if first_probe_in_process() {
         job()
@@ -123,31 +168,37 @@ pub fn probe(spec: &ProbeSpec, script: &str, env: &[(&str, &str)], job: impl FnO
     }
 }
 
-/// Runs `script` with `sh -c` in the standing pod for `spec` and returns its stdout followed by its stderr (a Job's log carries both).
-/// `env` are `KEY=VALUE` words prefixed with `env` (throwaway e2e tokens travel here instead of a Secret-backed env).
+/// Runs `script` with `sh -c` in the standing pod for `spec` and returns its stdout followed by its stderr (a Job's log carries both),
+/// minus the done sentinel. Same-spec calls are serialized. A timeout or transport failure returns Err and discards the pod, so the next
+/// probe gets a fresh one. `env` are `KEY=VALUE` words prefixed with `env`.
 pub fn probe_exec(spec: &ProbeSpec, script: &str, env: &[(&str, &str)]) -> Result<String> {
-    let pod = standing_pod(spec)?;
-    let inner = kubectl_cmd();
-    // Host-side bound: `timeout` kills a hung exec (an unresponsive node / API server) instead of hanging the test process.
-    let mut cmd = std::process::Command::new("timeout");
-    cmd.arg(EXEC_BOUND_SECS.to_string()).arg(inner.get_program()).args(inner.get_args());
-    cmd.args(["-n", NAMESPACE, "exec", &pod, "--", "env"]);
-    for (k, v) in env {
-        cmd.arg(format!("{k}={v}"));
+    probe_exec_bounded(spec, script, env, EXEC_BOUND_SECS)
+}
+
+pub fn probe_exec_bounded(spec: &ProbeSpec, script: &str, env: &[(&str, &str)], bound_secs: u32) -> Result<String> {
+    let slot = slot_for(spec);
+    let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+    if guard.is_none() {
+        *guard = Some(create_pod(spec)?);
     }
-    cmd.args(["sh", "-c", &wrap_script(script)]).stdin(Stdio::null());
-    let out = cmd.output().with_context(|| format!("exec into {pod}"))?;
-    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    if !out.status.success() && text.trim().is_empty() {
-        bail!("kubectl exec into the standing probe pod {pod} failed ({}) with no output", out.status);
+    let pod = guard.clone().expect("just set");
+    let result = exec_command(&pod, env, script, bound_secs)
+        .output()
+        .with_context(|| format!("spawning the exec into {pod}"))
+        .and_then(|out| parse_exec_output(&String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr), out.status.code()));
+    if result.is_err() {
+        // Discard: a killed client can leave the in-pod sh running, and a broken pod must not serve the next probe.
+        delete_pod(&pod);
+        *guard = None;
     }
-    Ok(text)
+    result.with_context(|| format!("probe in standing pod {pod}"))
 }
 
 /// Deletes every standing probe pod, whatever process created it. Called once per process from `with_housekeeping` (the sweep step).
 pub fn sweep_standing_probe_pods() {
-    let _ = kubectl_cmd()
-        .args(["-n", NAMESPACE, "delete", "pod", "-l", PROBE_POD_LABEL, "--wait=false", "--ignore-not-found"])
-        .stdin(Stdio::null())
-        .output();
+    match kubectl_cmd().args(["-n", NAMESPACE, "delete", "pod", "-l", PROBE_POD_LABEL, "--wait=false", "--ignore-not-found"]).stdin(Stdio::null()).output() {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => eprintln!("probe-pod sweep: delete failed ({}): {}", o.status, String::from_utf8_lossy(&o.stderr)),
+        Err(e) => eprintln!("probe-pod sweep: could not run: {e}"),
+    }
 }

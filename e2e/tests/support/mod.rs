@@ -23,7 +23,7 @@ pub use backend::{
 mod adoption;
 mod probe;
 #[allow(unused_imports)]
-pub use probe::{first_probe_in_process, probe, probe_exec, sweep_standing_probe_pods, wrap_script, ProbeSpec, PROBE_POD_LABEL};
+pub use probe::{exec_command, exec_tail, first_probe_in_process, parse_exec_output, probe, probe_exec, probe_exec_bounded, sweep_standing_probe_pods, wrap_script, DONE_SENTINEL, ProbeSpec, PROBE_POD_LABEL};
 mod seed_host;
 
 /// The e2e Postgres credentials, in one place: the in-cluster URL the seed argv builders carry and the loopback URL of a port-forward.
@@ -485,16 +485,10 @@ fn ensure_control_plane_inner() -> Result<()> {
 /// owner file left changed; owner binaries are excluded). Both `ensure_control_plane` and `adopt_or_bring_up` go through here, so every
 /// binary that touches the control plane gets it exactly once whichever door it enters by.
 fn with_housekeeping<T>(ready: impl FnOnce() -> Result<T>) -> Result<T> {
-    use std::sync::OnceLock;
-    static SWEPT: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+    use std::sync::{Once, OnceLock};
+    static SWEPT: Once = Once::new();
     static HEALED: OnceLock<std::result::Result<(), String>> = OnceLock::new();
-    SWEPT
-        .get_or_init(|| {
-            sweep_standing_probe_pods();
-            Ok(())
-        })
-        .clone()
-        .map_err(|e| anyhow::anyhow!("sweeping stale probe pods: {e}"))?;
+    SWEPT.call_once(sweep_standing_probe_pods);
     let out = ready()?;
     // Owner binaries (secret_backends, capability_user_credentials) set the state they need themselves and never heal.
     HEALED
