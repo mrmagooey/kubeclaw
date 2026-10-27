@@ -159,7 +159,7 @@ fn the_changelog_and_project_state_record_the_work_and_the_two_decisions() {
         &state,
         &[
             "Note (tool pod small items, 2026-10-27)",
-            "implemented on `feat/tool-pod-small`",
+            "merged to `v2` (tool-pod programme item 5 of 5)",
             "docs/specs/2026-10-27-v2-tool-pod-small.md",
             "IPv6 through the broker is not built",
             "plain-HTTP through the broker is not built",
