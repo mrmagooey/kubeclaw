@@ -59,7 +59,7 @@ fn the_job_canary_is_taken_exactly_once_per_process() {
 #[test]
 fn exec_script_is_wrapped_to_clear_tmp_first_and_keeps_the_script_verbatim() {
     let w = support::wrap_script("curl -s http://x; true");
-    assert_eq!(w, format!("rm -rf /tmp/* /tmp/.[!.]* 2>/dev/null; curl -s http://x; true\necho {}", support::DONE_SENTINEL));
+    assert_eq!(w, format!("rm -rf /tmp/* /tmp/.[!.]* 2>/dev/null; (\ncurl -s http://x; true\n)\necho {}", support::DONE_SENTINEL));
     assert!(w.starts_with("rm -rf /tmp/*"));
 }
 
@@ -82,10 +82,24 @@ fn exec_argv_has_timeout_prefix_pinned_context_env_before_sh_and_double_dash_bef
 fn sentinel_parsing_ok_stripped_err_when_missing_or_timed_out_ok_for_nonzero_script() {
     let s = support::DONE_SENTINEL;
     assert_eq!(support::parse_exec_output(&format!("EXTERNAL_EXIT=28\n{s}\n"), "warn\n", Some(0)).unwrap(), "EXTERNAL_EXIT=28\nwarn\n");
-    // the script ended non-zero (kubectl exec propagates it) but reached the sentinel: still a result
+    // a non-zero exec status with the sentinel present (the script's status is contained by the subshell, see
+    // a_script_exit_is_contained_and_the_sentinel_is_still_reached): still a result
     assert_eq!(support::parse_exec_output(&format!("X=1\n{s}\n"), "", Some(1)).unwrap(), "X=1\n");
     assert_eq!(support::parse_exec_output(&format!("{s}\n"), "", Some(0)).unwrap(), "");
     assert!(support::parse_exec_output("EXTERNAL_EXIT=0\n", "", Some(0)).is_err(), "no sentinel");
     assert!(support::parse_exec_output("", "Error from server (NotFound): pods \"p\" not found\n", Some(1)).is_err());
     assert!(support::parse_exec_output(&format!("partial\n{s}\n"), "", Some(124)).is_err(), "timeout is Err even with a sentinel");
+}
+
+#[test]
+fn a_script_exit_is_contained_and_the_sentinel_is_still_reached() {
+    // Runs only the containment part locally (never the /tmp-clearing prefix).
+    let out = std::process::Command::new("sh").arg("-c").arg(support::contain_script("echo BEFORE=1; exit 3")).output().unwrap();
+    assert!(out.status.success(), "the sentinel echo is the last command, so the shell exits 0: {out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("BEFORE=1") && stdout.trim_end().ends_with(support::DONE_SENTINEL), "{stdout}");
+    assert_eq!(support::parse_exec_output(&stdout, "", Some(0)).unwrap(), "BEFORE=1\n");
+    // a trailing comment must not swallow the closing paren
+    let out = std::process::Command::new("sh").arg("-c").arg(support::contain_script("echo A # trailing")).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).trim_end().ends_with(support::DONE_SENTINEL));
 }

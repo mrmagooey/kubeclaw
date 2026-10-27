@@ -120,11 +120,16 @@ const EXEC_BOUND_SECS: u32 = 90;
 /// Last line the wrapped script prints; its absence means the script never ran to its end (exec/transport failure, kill, early `exit`).
 pub const DONE_SENTINEL: &str = "__KUBECLAW_PROBE_DONE__";
 
+/// The caller's script in a subshell, then [`DONE_SENTINEL`]: an `exit N` in the script ends only the subshell, so the sentinel is always
+/// reached and the script's own status travels through its output. The newline before `)` keeps a trailing `# comment` from eating it.
+pub fn contain_script(script: &str) -> String {
+    format!("(\n{script}\n)\necho {DONE_SENTINEL}")
+}
+
 /// The script as run in the pod: first clears /tmp (plain and dotfiles) so no state leaks from the previous probe through the shared pod
-/// (a failed probe must never report the previous probe's output file), then runs `script`, then prints [`DONE_SENTINEL`] whatever the
-/// script's own last status was.
+/// (a failed probe must never report the previous probe's output file), then [`contain_script`].
 pub fn wrap_script(script: &str) -> String {
-    format!("rm -rf /tmp/* /tmp/.[!.]* 2>/dev/null; {script}\necho {DONE_SENTINEL}")
+    format!("rm -rf /tmp/* /tmp/.[!.]* 2>/dev/null; {}", contain_script(script))
 }
 
 /// The argv tail after the kubectl program and its context flags: `-n NS exec POD -- env K=V... sh -c <wrapped>`.
