@@ -154,3 +154,5 @@ tower = { version = "0.4", features = ["util"] }
 fake-llm = { path = "../../reference/fake-llm" }
 http = "1"
 http-body-util = "0.1"
+# jobs/k8s.rs stdin_delivery_tests: a fake attach websocket server (already locked via kube's `ws` feature).
+tokio-tungstenite = "0.24"

@@ -1260,6 +1260,9 @@ pub struct K8sJobRunner {
     broker_proxy: Option<String>,
 }
 
+/// Upper bound on awaiting the attach websocket task after stdin is closed (see `attach_and_feed_stdin`).
+const STDIN_DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
+
 impl K8sJobRunner {
     pub fn new(
         client: kube::Client,
@@ -1816,7 +1819,7 @@ impl K8sJobRunner {
         }
     }
 
-    /// Feeds `bytes` to `container`'s stdin over `Api::attach` -- the
+    /// Feeds `bytes` to `container`'s stdin over `Api::attach` and waits until the stream has sent them all -- the
     /// only Kubernetes primitive that can write to a running
     /// container's stdin at all. `container` is explicit (A11): kube-rs
     /// (`AttachParams.container`) only auto-resolves when there is
@@ -1841,16 +1844,36 @@ impl K8sJobRunner {
             .await
             .with_context(|| format!("attaching to container '{container}'"))?;
 
-        if let Some(mut stdin) = attached.stdin() {
-            stdin
-                .write_all(bytes)
-                .await
-                .with_context(|| format!("writing to container '{container}' stdin"))?;
-            // Dropping the handle closes the write half, signalling EOF —
-            // the tool contract expects exactly one JSON object on stdin,
-            // never a stream it has to know when to stop reading.
+        let mut stdin = attached
+            .stdin()
+            .with_context(|| format!("no stdin writer for container '{container}'"))?;
+        stdin
+            .write_all(bytes)
+            .await
+            .with_context(|| format!("writing to container '{container}' stdin"))?;
+        // `write_all` returning means the bytes are BUFFERED (kube pipes stdin through a 1 KiB in-memory duplex
+        // into a websocket task), not DELIVERED. Shutting the writer sends EOF to that task, which flushes the
+        // remaining frames and then sends the websocket close; the tool contract expects exactly one JSON
+        // object on stdin, so EOF is also the end-of-input signal.
+        stdin
+            .shutdown()
+            .await
+            .with_context(|| format!("closing container '{container}' stdin"))?;
+        drop(stdin);
+        // Without awaiting the task, an attach stream that dies mid-delivery (an apiserver restart) leaves the
+        // tool a truncated invocation and this call reports success. The task ends right after sending the
+        // close frame, so on success this returns promptly; a stream error surfaces here as `Err`.
+        // Residual: v4 attach has no kubelet ack, so a death AFTER the close frame is sent is undetectable.
+        match timeout(STDIN_DELIVERY_TIMEOUT, attached.join()).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(anyhow::Error::new(e).context(format!(
+                "delivering stdin to container '{container}': the attach stream ended before all of the input was sent"
+            ))),
+            Err(_) => anyhow::bail!(
+                "delivering stdin to container '{container}': the attach stream did not finish sending within {}s",
+                STDIN_DELIVERY_TIMEOUT.as_secs()
+            ),
         }
-        Ok(())
     }
 
     /// Reads the tool's output back via `pods/log` (Task 10 fix, found by
@@ -6557,5 +6580,100 @@ mod background_tests {
             background_token_ttl(3600),
             Duration::from_secs(3600) + TIMEOUT_SLACK
         );
+    }
+}
+
+/// Integration tests for `attach_and_feed_stdin` against a local fake attach websocket server (a real
+/// `kube::Client` over plain http, speaking kube's `v4.channel.k8s.io` subprotocol).
+#[cfg(test)]
+mod stdin_delivery_tests {
+    use super::*;
+    use futures::StreamExt;
+    use std::sync::{Arc, Mutex};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+    use tokio_tungstenite::tungstenite::Message;
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        /// Drop the TCP connection (no close handshake) right after the first binary stdin frame.
+        DropAfterFirstFrame,
+        /// Read every frame until the client's close frame.
+        ReadUntilClose,
+    }
+
+    /// Serves one attach upgrade; returns the port and the stdin bytes (channel byte stripped) received.
+    async fn fake_attach_server(mode: Mode) -> (u16, Arc<Mutex<Vec<u8>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let got: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let got_task = got.clone();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_hdr_async(tcp, |_: &Request, mut resp: Response| {
+                resp.headers_mut()
+                    .insert("sec-websocket-protocol", "v4.channel.k8s.io".parse().unwrap());
+                Ok(resp)
+            })
+            .await
+            .expect("ws upgrade");
+            while let Some(Ok(msg)) = ws.next().await {
+                match msg {
+                    Message::Binary(b) if b.first() == Some(&0) => {
+                        got_task.lock().unwrap().extend_from_slice(&b[1..]);
+                        if matches!(mode, Mode::DropAfterFirstFrame) {
+                            drop(ws); // abrupt: no close frame
+                            return;
+                        }
+                    }
+                    Message::Close(_) => return,
+                    _ => {}
+                }
+            }
+        });
+        (port, got)
+    }
+
+    async fn feed(port: u16, payload: &[u8]) -> anyhow::Result<()> {
+        let cfg = kube::Config::new(format!("http://127.0.0.1:{port}").parse().unwrap());
+        let client = kube::Client::try_from(cfg).unwrap();
+        let runner = K8sJobRunner::new(
+            client.clone(),
+            "kubeclaw".into(),
+            KeyRing::generate("k1"),
+            Catalog::default(),
+            "10.96.0.53".into(),
+            "kubeclaw-coordinator:test".into(),
+        );
+        let pods: Api<Pod> = Api::namespaced(client, "kubeclaw");
+        runner.attach_and_feed_stdin(&pods, "p", "tool", payload).await
+    }
+
+    fn big_payload() -> Vec<u8> {
+        (0..1500u32).map(|i| b'a' + (i % 26) as u8).collect()
+    }
+
+    #[tokio::test]
+    async fn a_stream_dying_mid_delivery_is_an_error_not_a_truncated_success() {
+        let (port, got) = fake_attach_server(Mode::DropAfterFirstFrame).await;
+        let r = feed(port, &big_payload()).await;
+        let err = r.expect_err("the attach stream died before the full payload was delivered");
+        assert!(format!("{err:#}").contains("container 'tool'"), "error must name the container: {err:#}");
+        assert!(got.lock().unwrap().len() < 1500, "the server really did see a truncated payload");
+    }
+
+    #[tokio::test]
+    async fn a_fully_delivered_payload_succeeds() {
+        let (port, got) = fake_attach_server(Mode::ReadUntilClose).await;
+        let payload = big_payload();
+        feed(port, &payload).await.expect("full delivery");
+        // join() returns once the close frame is SENT; give the server task a moment to finish reading.
+        for _ in 0..50 {
+            if got.lock().unwrap().len() == payload.len() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(*got.lock().unwrap(), payload);
     }
 }
