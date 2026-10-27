@@ -1,0 +1,287 @@
+#!/usr/bin/env bash
+# e2e/gate.sh -- the tiered e2e gate runner (docs/specs/2026-10-27-v2-test-speed.md section 4).
+#
+#   e2e/gate.sh [--dry-run] [--out DIR] [--resume DIR] --tier full
+#   e2e/gate.sh [--dry-run] [--out DIR] [--resume DIR] --tier smoke
+#   e2e/gate.sh [--dry-run] [--out DIR] [--resume DIR] --tier affected <base-ref>
+#   e2e/gate.sh [--dry-run] [--out DIR] [--resume DIR] --tier files <stem>...
+#
+# No-cluster files (e2e/gate/no-cluster.txt) run first with no probe and no load check; cluster files run one at a time in name order
+# after a readiness probe (apiserver /readyz + broker and coordinator Available, up to 10 min) and ONE load sample (loadavg above
+# GATE_MAX_LOAD, default 16, polls every 30 s up to 20 min, then proceeds). A failed cluster file is classified OUTAGE (retried, 3
+# attempts), FLAKY_LOAD (failed with end-of-file load above GATE_MAX_LOAD, passed on its one retry) or REAL_FAIL. --resume DIR re-runs the
+# same selection and skips every file whose last summary line is ok or FLAKY_LOAD (survives a 2 h shell cap). --dry-run prints the
+# selection; its changed paths come from GATE_CHANGED_PATHS (newline separated) when set, else `git diff --name-only <base-ref>`.
+# Every kubectl call is pinned to the harness context (harness-lib.sh); this script never switches the current-context.
+set -uo pipefail
+export LC_ALL=C
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/harness-lib.sh"   # PROFILE, NAMESPACE and the context-pinned kubectl()
+
+TESTS_DIR="${SCRIPT_DIR}/tests"
+GATE_DIR="${SCRIPT_DIR}/gate"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+GATE_MAX_LOAD="${GATE_MAX_LOAD:-16}"
+LOADAVG_FILE="${GATE_LOADAVG_FILE:-/proc/loadavg}"
+if [ "${GATE_TEST_FAST:-}" = 1 ]; then
+  READY_TIMEOUT=3; READY_POLL=1; LOAD_TIMEOUT=3; LOAD_POLL=1
+else
+  READY_TIMEOUT=600; READY_POLL=5; LOAD_TIMEOUT=1200; LOAD_POLL=30
+fi
+MAX_ATTEMPTS=3
+OUTAGE_RE='connection refused|Unable to connect to the server|was refused|TLS handshake timeout|i/o timeout|the server is currently unable|no route to host'
+
+usage() {
+  echo "usage: gate.sh [--dry-run] [--out DIR] [--resume DIR] --tier full|smoke|affected <base-ref>|files <stem>..." >&2
+  exit 2
+}
+
+DRY=0; OUT=""; RESUME=""; TIER=""; TIER_ARGS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY=1; shift ;;
+    --out) [ $# -ge 2 ] || usage; OUT="$2"; shift 2 ;;
+    --resume) [ $# -ge 2 ] || usage; RESUME="$2"; shift 2 ;;
+    --tier) [ $# -ge 2 ] || usage; TIER="$2"; shift 2; TIER_ARGS=("$@"); break ;;
+    *) usage ;;
+  esac
+done
+case "$TIER" in
+  full|smoke) [ ${#TIER_ARGS[@]} -eq 0 ] || usage ;;
+  affected) [ ${#TIER_ARGS[@]} -eq 1 ] || usage ;;
+  files) [ ${#TIER_ARGS[@]} -ge 1 ] || usage ;;
+  *) usage ;;
+esac
+
+# ---------- selection ----------
+list_file() { grep -vE '^[[:space:]]*(#|$)' "$1" | awk '{print $1}' | sort -u; }
+all_stems() { ( cd "${TESTS_DIR}" && for f in *.rs; do echo "${f%.rs}"; done ) | sort -u; }
+NOCLUSTER="$(list_file "${GATE_DIR}/no-cluster.txt")"
+SMOKE="$(list_file "${GATE_DIR}/smoke.txt")"
+ALL="$(all_stems)"
+CLUSTER_ALL="$(comm -23 <(echo "$ALL") <(echo "$NOCLUSTER"))"
+SEL_NO=""; SEL_CLUSTER=""
+
+is_stem() { grep -qxF -- "$1" <<<"$ALL"; }
+
+changed_paths() {
+  if [ "$DRY" = 1 ] && [ -n "${GATE_CHANGED_PATHS+x}" ]; then
+    printf '%s\n' "$GATE_CHANGED_PATHS"
+  else
+    git -C "${REPO_ROOT}" diff --name-only "$1"
+  fi
+}
+
+# Tokens for one path: every non-fallback rule that matches; the `~` fallbacks only when none did.
+map_tokens_for() {
+  local p="$1" glob rest matched=0 out=""
+  while read -r glob rest; do
+    case "$glob" in ''|'#'*|'~'*) continue ;; esac
+    # shellcheck disable=SC2053
+    if [[ "$p" == $glob ]]; then matched=1; out+="${rest} "; fi
+  done < "${GATE_DIR}/affected.map"
+  if [ "$matched" -eq 0 ]; then
+    while read -r glob rest; do
+      case "$glob" in '~'*) glob="${glob#\~}" ;; *) continue ;; esac
+      # shellcheck disable=SC2053
+      if [[ "$p" == $glob ]]; then out+="${rest} "; fi
+    done < "${GATE_DIR}/affected.map"
+  fi
+  echo "$out"
+}
+
+select_affected() {
+  local p toks tok x full=0 smoke=0 sel=""
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    toks="$(map_tokens_for "$p")"
+    case "$p" in
+      e2e/tests/support/*) ;;
+      e2e/tests/*.rs)
+        x="$(basename "$p" .rs)"
+        if [ -f "${TESTS_DIR}/${x}.rs" ]; then toks+=" ${x}"; fi ;;
+    esac
+    if [ -z "${toks// /}" ]; then
+      case "$p" in crates/*|reference/*|conformance/*|deploy/*|e2e/*) full=1; smoke=1 ;; esac
+      continue
+    fi
+    for tok in $toks; do
+      case "$tok" in
+        @full) full=1; smoke=1 ;;
+        @docs|@none) ;;
+        @*) echo "gate: affected.map has the unknown token '$tok'" >&2; exit 2 ;;
+        *) if ! is_stem "$tok"; then echo "gate: affected.map names '$tok', which is not a file in e2e/tests" >&2; exit 2; fi
+           sel+="${tok}"$'\n'; smoke=1 ;;
+      esac
+    done
+  done < <(changed_paths "$1")
+  SEL_NO="$NOCLUSTER"
+  if [ "$full" -eq 1 ]; then
+    SEL_CLUSTER="$CLUSTER_ALL"
+  else
+    if [ "$smoke" -eq 1 ]; then sel+="${SMOKE}"$'\n'; fi
+    SEL_CLUSTER="$(printf '%s' "$sel" | grep -v '^$' | sort -u | comm -12 - <(echo "$CLUSTER_ALL"))"
+  fi
+}
+
+case "$TIER" in
+  full) SEL_NO="$NOCLUSTER"; SEL_CLUSTER="$CLUSTER_ALL" ;;
+  smoke) SEL_NO="$NOCLUSTER"; SEL_CLUSTER="$(printf '%s\n' "$SMOKE" | sort -u | comm -12 - <(echo "$CLUSTER_ALL"))" ;;
+  affected) select_affected "${TIER_ARGS[0]}" ;;
+  files)
+    for s in "${TIER_ARGS[@]}"; do
+      if ! is_stem "$s"; then echo "gate: unknown file '$s' (--tier files takes stems from e2e/tests, not paths)" >&2; exit 2; fi
+    done
+    sorted="$(printf '%s\n' "${TIER_ARGS[@]}" | sort -u)"
+    SEL_NO="$(comm -12 <(echo "$sorted") <(echo "$NOCLUSTER"))"
+    SEL_CLUSTER="$(comm -12 <(echo "$sorted") <(echo "$CLUSTER_ALL"))" ;;
+esac
+SEL_NO="$(printf '%s\n' "$SEL_NO" | grep -v '^$' || true)"
+SEL_CLUSTER="$(printf '%s\n' "$SEL_CLUSTER" | grep -v '^$' || true)"
+
+print_selection() {
+  echo "== no-cluster"
+  [ -z "$SEL_NO" ] || echo "$SEL_NO"
+  echo "== cluster"
+  [ -z "$SEL_CLUSTER" ] || echo "$SEL_CLUSTER"
+  local n=0
+  [ -z "$SEL_NO" ] || n=$((n + $(echo "$SEL_NO" | wc -l)))
+  [ -z "$SEL_CLUSTER" ] || n=$((n + $(echo "$SEL_CLUSTER" | wc -l)))
+  echo "selected ${n} files"
+}
+if [ "$DRY" = 1 ]; then print_selection; exit 0; fi
+
+# ---------- run ----------
+if [ -n "$RESUME" ]; then
+  [ -d "$RESUME" ] || { echo "gate: --resume directory '$RESUME' does not exist" >&2; exit 2; }
+  OUT="$RESUME"
+else
+  OUT="${OUT:-${TMPDIR:-/tmp}/kubeclaw-gate-$(date -u +%Y%m%dT%H%M%SZ)}"
+  mkdir -p "$OUT"
+fi
+touch "${OUT}/summary.txt"
+echo "gate output: ${OUT}"
+print_selection
+
+cluster_ready() {
+  kubectl get --raw=/readyz >/dev/null 2>&1 || return 1
+  kubectl -n "${NAMESPACE}" wait --for=condition=Available --timeout=5s deployment/broker deployment/coordinator >/dev/null 2>&1
+}
+wait_ready() {
+  local deadline=$((SECONDS + READY_TIMEOUT))
+  until cluster_ready; do
+    [ "$SECONDS" -ge "$deadline" ] && return 1
+    sleep "$READY_POLL"
+  done
+}
+load1() { cut -d' ' -f1 "${LOADAVG_FILE}" 2>/dev/null || echo 0; }
+load_over() { awk -v l="$1" -v m="${GATE_MAX_LOAD}" 'BEGIN { exit !(m + 0 > 0 && l + 0 > m + 0) }'; }
+wait_quiet() {
+  local deadline=$((SECONDS + LOAD_TIMEOUT))
+  while load_over "$(load1)"; do
+    [ "$SECONDS" -ge "$deadline" ] && return 0
+    sleep "$LOAD_POLL"
+  done
+}
+sum_results() {
+  awk '/^test result:/ { for (i = 1; i <= NF; i++) { if ($i == "passed;") p += $(i-1); if ($i == "failed;") f += $(i-1); if ($i == "ignored;") g += $(i-1) } }
+       END { printf "%d %d %d", p, f, g }' "$1"
+}
+record() {
+  printf '%s %s attempt=%s secs=%s passed=%s failed=%s ignored=%s load_start=%s load_end=%s\n' "$@" >> "${OUT}/summary.txt"
+  tail -n1 "${OUT}/summary.txt"
+}
+last_status() { awk -v s="$1" '$2 == s { st = $1 } END { print st }' "${OUT}/summary.txt"; }
+
+run_stem() {
+  local stem="$1" kind="$2" attempt=0 flaky=0 n0 rc secs ls le counts log t0 status
+  n0="$(grep -c " ${stem} " "${OUT}/summary.txt" || true)"
+  while [ "$attempt" -lt "$MAX_ATTEMPTS" ]; do
+    attempt=$((attempt + 1))
+    if [ "$kind" = cluster ]; then
+      if ! wait_ready; then
+        record NOT_READY "$stem" "$((n0 + attempt))" 0 0 0 0 "$(load1)" "$(load1)"
+        return
+      fi
+      wait_quiet
+    fi
+    ls="$(load1)"
+    log="${OUT}/${stem}.$((n0 + attempt)).log"
+    t0=$SECONDS
+    ( cd "${SCRIPT_DIR}" && cargo test --test "$stem" -- --test-threads=1 ) >"$log" 2>&1
+    rc=$?
+    secs=$((SECONDS - t0)); le="$(load1)"; counts="$(sum_results "$log")"
+    if [ "$rc" -eq 0 ]; then
+      status=ok; [ "$flaky" -eq 1 ] && status=FLAKY_LOAD
+      # shellcheck disable=SC2086
+      record "$status" "$stem" "$((n0 + attempt))" "$secs" $counts "$ls" "$le"
+      return
+    fi
+    if [ "$kind" = cluster ] && { grep -qiE "$OUTAGE_RE" "$log" || ! cluster_ready; }; then
+      # shellcheck disable=SC2086
+      record OUTAGE "$stem" "$((n0 + attempt))" "$secs" $counts "$ls" "$le"
+      continue
+    fi
+    if [ "$kind" = cluster ] && load_over "$le" && [ "$flaky" -eq 0 ]; then
+      flaky=1
+      # shellcheck disable=SC2086
+      record REAL_FAIL "$stem" "$((n0 + attempt))" "$secs" $counts "$ls" "$le"
+      continue
+    fi
+    # shellcheck disable=SC2086
+    record REAL_FAIL "$stem" "$((n0 + attempt))" "$secs" $counts "$ls" "$le"
+    return
+  done
+}
+
+run_section() {
+  local kind="$1" list="$2" stem st
+  [ -n "$list" ] || return 0
+  while IFS= read -r stem; do
+    st="$(last_status "$stem")"
+    if [ "$st" = ok ] || [ "$st" = FLAKY_LOAD ]; then echo "skip ${stem} (${st}, --resume)"; continue; fi
+    run_stem "$stem" "$kind"
+  done <<<"$list"
+}
+
+START=$SECONDS
+run_section nocluster "$SEL_NO"
+run_section cluster "$SEL_CLUSTER"
+
+# ---------- totals ----------
+SELECTED="$(printf '%s\n%s\n' "$SEL_NO" "$SEL_CLUSTER" | grep -v '^$' | sort -u)"
+LAST="$(awk '{ last[$2] = $0 } END { for (s in last) print last[s] }' "${OUT}/summary.txt" | sort -k2)"
+field() { awk -v k="$1" '{ for (i = 1; i <= NF; i++) if (index($i, k "=") == 1) { print substr($i, length(k) + 2); exit } }'; }
+P=0; F=0; I=0; OKN=0; BAD=0
+FLAKY=""; REAL=""; OUTAGE=""; NOTREADY=""
+while IFS= read -r line; do
+  [ -n "$line" ] || continue
+  stem="$(awk '{print $2}' <<<"$line")"
+  grep -qxF -- "$stem" <<<"$SELECTED" || continue
+  P=$((P + $(field passed <<<"$line"))); F=$((F + $(field failed <<<"$line"))); I=$((I + $(field ignored <<<"$line")))
+  case "$(awk '{print $1}' <<<"$line")" in
+    ok) OKN=$((OKN + 1)) ;;
+    FLAKY_LOAD) OKN=$((OKN + 1)); FLAKY+="${stem} " ;;
+    REAL_FAIL) BAD=$((BAD + 1)); REAL+="${stem} " ;;
+    OUTAGE) BAD=$((BAD + 1)); OUTAGE+="${stem} " ;;
+    NOT_READY) BAD=$((BAD + 1)); NOTREADY+="${stem} " ;;
+  esac
+done <<<"$LAST"
+TOTAL_SECS="$(awk '{ for (i = 1; i <= NF; i++) if (index($i, "secs=") == 1) s += substr($i, 6) } END { print s + 0 }' "${OUT}/summary.txt")"
+echo "== totals"
+echo "tests: passed=${P} failed=${F} ignored=${I}"
+echo "files: ok=${OKN} not_ok=${BAD}"
+echo "FLAKY_LOAD (passed on the load retry; name them in any report): ${FLAKY:-none}"
+echo "REAL_FAIL: ${REAL:-none}"
+echo "OUTAGE: ${OUTAGE:-none}"
+echo "NOT_READY: ${NOTREADY:-none}"
+echo "test seconds (all attempts): ${TOTAL_SECS}; wall seconds: $((SECONDS - START))"
+if [ "$TIER" = full ]; then
+  awk 'NR == FNR { b[$2] = $1; bt += $1; next }
+       { stem = $2; for (i = 1; i <= NF; i++) if (index($i, "secs=") == 1) s = substr($i, 6); cur[stem] += s; ct += s }
+       END { printf "total test seconds %d against baseline %d (%+d)\n", ct, bt, ct - bt;
+             for (s in cur) if (s in b) printf "%8.0f -> %5d  %+6d  %s\n", b[s], cur[s], cur[s] - b[s], s }' \
+    "${GATE_DIR}/baseline-durations.txt" "${OUT}/summary.txt" | sort -k1,1 -t' ' | head -200
+fi
+[ "$BAD" -eq 0 ]
