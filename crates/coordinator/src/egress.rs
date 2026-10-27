@@ -375,7 +375,6 @@ mod tests {
             {"name": "multi", "tools": [{"name": "a", "image": "img:a"}, {"name": "b", "image": "img:b"}]}
         ])))
         .unwrap();
-        let bound = |name: &str| p.binding_for(name).map(|(prof, _)| prof.name.clone());
         assert_eq!(p.resolve("nmap_scan", "img:1"), Resolution::Bound(p.binding_for("nmap_scan").unwrap().0));
         assert_eq!(p.resolve("a", "img:a"), Resolution::Bound(p.binding_for("a").unwrap().0));
         assert_eq!(p.resolve("b", "img:b"), Resolution::Bound(p.binding_for("b").unwrap().0));
@@ -391,7 +390,7 @@ mod tests {
         assert_eq!(p.resolve("a", "img:b"), Resolution::ImageMismatch(p.binding_for("a").unwrap().0));
         assert_eq!(p.resolve("other", "img:1"), Resolution::None, "binding is by name first");
         assert_eq!(p.resolve("nmap_scan2", "img:1"), Resolution::None, "no prefix matching");
-        assert_eq!(bound("a").as_deref(), Some("multi"));
+        assert_eq!(p.binding_for("a").map(|(prof, _)| prof.name.as_str()), Some("multi"));
         assert_eq!(EgressProfiles::default().resolve("nmap_scan", "img:1"), Resolution::None);
     }
 }

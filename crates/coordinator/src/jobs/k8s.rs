@@ -616,8 +616,7 @@ fn job_name(tool_name: &str, turn_id: &str, job_id: &str) -> String {
 // ponytail: 15 positional args (namespace, job_id, tool, inv, token secret,
 // base_url_envs, dns_ip, init image, attachment bytes, delegation flag,
 // identity flag, `bg`, `scratch_max_mib`, then the already-decided proxy `host:port`, then the profile) is the
-// honest shape of
-// "every distinct per-call input this JSON needs" -- a params struct would just
+// honest shape of "every distinct per-call input this JSON needs" -- a params struct would just
 // move the same fields one level out with no behavior change. The production
 // callers are `attempt_with` (foreground) and `start_bg` (background); the
 // 11-argument `build_job_spec` wrapper (tests; passes
@@ -1550,6 +1549,7 @@ impl K8sJobRunner {
             proxy_for(&self.broker_proxy, &creds, &self.catalog),
             egress,
         )?;
+        // P11: logged at spawn decision, before the Job is created.
         if let Some(p) = egress {
             tracing::info!("{}", crate::egress::spawn_line(&p.name, &tool.name, &tool.image, &job_name_for_log));
         }
@@ -2054,6 +2054,7 @@ impl K8sJobRunner {
             Ok(j) => j,
             Err(e) => return fail(e),
         };
+        // P11: logged at spawn decision, before the Job is created.
         if let Some(p) = egress {
             tracing::info!("{}", crate::egress::spawn_line(&p.name, &tool.name, &tool.image, &name));
         }
@@ -2934,7 +2935,7 @@ mod spec_tests {
         &spec["spec"]["template"]["spec"]
     }
 
-    /// Review Focus 2: with no profile the spec is byte-identical to the one generated before this feature existed.
+    /// An unprofiled Job spec is byte-identical to the one generated before egress profiles existed.
     #[test]
     fn an_unprofiled_spec_is_byte_identical_to_the_pre_change_golden() {
         let golden: serde_json::Value =
@@ -2994,7 +2995,7 @@ mod spec_tests {
         assert!(pod(&none)["securityContext"].get("sysctls").is_none());
     }
 
-    /// Review Focus 2: `allowPrivilegeEscalation` is true ONLY for a profile that lists NET_RAW.
+    /// `allowPrivilegeEscalation` is true ONLY for a profile that lists NET_RAW.
     #[test]
     fn allow_privilege_escalation_is_true_only_with_net_raw() {
         let container = |s: &serde_json::Value| pod(s)["containers"][0]["securityContext"].clone();
@@ -5894,7 +5895,7 @@ mod background_tests {
         }
     }
 
-    /// Review Focus 1: the runner re-resolves, so a mismatched image creates neither a Secret nor a Job on either path.
+    /// The runner re-resolves the binding itself (a second lock behind the tool-call gate), so a mismatched image creates neither a Secret nor a Job on either path.
     #[tokio::test]
     async fn both_runner_paths_refuse_a_mismatched_image_before_creating_anything() {
         for bg in [false, true] {
