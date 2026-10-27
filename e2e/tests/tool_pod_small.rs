@@ -1,7 +1,9 @@
-//! Tool pod small items end to end (docs/specs/2026-10-27-v2-tool-pod-small.md section 6). Vehicle: `tool-slow:e2e` with
+//! Tool pod small items end to end (docs/specs/2026-10-27-v2-tool-pod-small.md section 6). Vehicle: `tool-slow:e2e`
+//! with
 //! `arguments.introspect`, registered as TWO workspace tools with the `echo-passthrough` credential: `podsmall`
-//! (`run_as {1000, 1000}`, `shm_mib = 128`) and `podsmallctl` (default: the control). Each call carries a PNG attachment so the
-//! workspace init container runs (under the declared uid for `podsmall`). Needs the images from `cd e2e && ./cluster-up.sh`.
+//! (`run_as {1000, 1000}`, `shm_mib = 128`) and `podsmallctl` (default: the control). Each call carries a PNG
+//! attachment so the workspace init container runs (under the declared uid for `podsmall`). Needs the images from
+//! `cd e2e && ./cluster-up.sh`.
 //! The tests share one channel and run one at a time (`SERIAL`).
 mod support;
 
@@ -38,7 +40,7 @@ struct Restore;
 impl Restore {
     fn sweep() {
         for sql in [
-            format!("UPDATE tool_manifest SET run_as_uid = NULL, run_as_gid = NULL, shm_mib = NULL WHERE name IN ('{CONFIGURED}', '{CONTROL}')"),
+            format!("UPDATE tool_manifest SET run_as_uid = NULL, run_as_gid = NULL, shm_mib = NULL, timeout_seconds = 30 WHERE name IN ('{CONFIGURED}', '{CONTROL}')"),
             format!("DELETE FROM conversation WHERE channel_instance_id = '{CHANNEL}'"),
         ] {
             if let Err(e) = psql_scalar(&sql) {
@@ -77,8 +79,10 @@ impl Suite {
             &[CONFIGURED, CONTROL],
         )?;
         psql_scalar(&format!(
-            "UPDATE tool_manifest SET run_as_uid = 1000, run_as_gid = 1000, shm_mib = {shm_mib} WHERE name = '{CONFIGURED}'"
+            "UPDATE tool_manifest SET run_as_uid = 1000, run_as_gid = 1000, shm_mib = {shm_mib}, \
+             timeout_seconds = 120 WHERE name = '{CONFIGURED}'"
         ))?;
+        psql_scalar(&format!("UPDATE tool_manifest SET timeout_seconds = 120 WHERE name = '{CONTROL}'"))?;
         let credential_file = write_temp_credential("podsmall", &credential);
         let binary = channel_http_binary()?;
         let coord_pf = PortForward::start("coordinator", 9000)?;
@@ -115,27 +119,15 @@ impl Suite {
     }
 }
 
-/// The `"introspect": {...}` object inside the model's reply text, whitespace-agnostic (brace matched).
+/// The `introspect` object of the tool output inside the reply text; an error when it is missing or null.
 fn introspect_object(text: &str) -> Result<Value> {
-    let at = text.find("\"introspect\"").ok_or_else(|| anyhow!("no \"introspect\" in the reply: {text}"))?;
-    let open = at + text[at..].find('{').ok_or_else(|| anyhow!("no object after \"introspect\": {text}"))?;
-    let mut depth = 0usize;
-    for (i, c) in text[open..].char_indices() {
-        match c {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return serde_json::from_str(&text[open..open + i + 1]).context("the introspect object was not JSON");
-                }
-            }
-            _ => {}
-        }
-    }
-    Err(anyhow!("unterminated introspect object: {text}"))
+    let out = first_json_object(text)?;
+    ensure!(!out["introspect"].is_null(), "no introspect object in the tool output: {text}");
+    Ok(out["introspect"].clone())
 }
 
-/// The facts every Job must satisfy whatever its uid: it writes /tmp and the workspace, reads the init container's manifest
+/// The facts every Job must satisfy whatever its uid: it writes /tmp and the workspace, reads the init container's
+/// manifest
 /// (one attachment), and its token reached the broker (HTTP 200 from go-httpbin through `echo-passthrough`).
 fn assert_the_common_facts(i: &Value, expected_owner_uid: u64) {
     assert_eq!(i["tmp"], json!({"ok": true}), "/tmp is writable: {i}");
@@ -146,7 +138,7 @@ fn assert_the_common_facts(i: &Value, expected_owner_uid: u64) {
         i["workspace"]["manifest"]["owner_uid"], expected_owner_uid,
         "the init container ran as the pod's uid (it follows the pod-level securityContext): {i}"
     );
-    assert_eq!(i["broker"]["status"], 200, "the token stayed readable under the declared ids and the broker accepted it: {i}");
+    assert_eq!(i["broker"]["status"], 200, "the token stayed readable and the broker accepted it: {i}");
     assert!(i["broker"]["token_len"].as_u64().unwrap_or(0) > 0, "{i}");
 }
 
@@ -161,7 +153,7 @@ fn a_tool_with_run_as_and_shm_mib_runs_as_that_uid_with_that_shm_and_reaches_the
     assert!(groups.contains(&json!(1000)), "fsGroup 1000 is among the supplementary groups: {i}");
     assert!(
         !groups.contains(&json!(65532)) && i["gid"] != 65532,
-        "no trace of the default 65532: fsGroup followed the declared gid (kubelet adds fsGroup as a supplementary group): {i}"
+        "no trace of the default 65532 (fsGroup followed the declared gid; kubelet adds it to the groups): {i}"
     );
     assert_eq!(i["shm_bytes"].as_u64(), Some(128 * MIB), "/dev/shm is exactly the declared size: {i}");
     assert_the_common_facts(&i, 1000);
@@ -186,18 +178,20 @@ fn the_default_registered_control_runs_as_65532_with_the_runtime_shm_and_the_sam
     Ok(())
 }
 
-/// The ceiling is the coordinator default (1024 MiB: this cluster does not set `KUBECLAW_TOOL_SHM_MAX_MIB`), so a request of 4096
+/// The ceiling is the coordinator default (1024 MiB: this cluster does not set `KUBECLAW_TOOL_SHM_MAX_MIB`), so a
+/// request of 4096
 /// is clamped at dispatch (unclamped storage is proved by the Task 4 admin test, not here).
 #[test]
 fn a_shm_mib_above_the_operator_ceiling_is_clamped_at_dispatch() -> Result<()> {
     ensure_control_plane()?;
-    let env = kubectl(&[
-        "-n", NAMESPACE, "get", "deployment/coordinator", "-o",
-        "jsonpath={.spec.template.spec.containers[0].env[*].name}",
+    // The whole container spec, so both `env[].name` and an `envFrom` source are covered.
+    let container = kubectl(&[
+        "-n", NAMESPACE, "get", "deployment/coordinator", "-o", "jsonpath={.spec.template.spec.containers[0]}",
     ])?;
     ensure!(
-        !env.split_whitespace().any(|n| n == "KUBECLAW_TOOL_SHM_MAX_MIB"),
-        "PRECONDITION: this test assumes the default 1024 MiB ceiling, but the coordinator sets KUBECLAW_TOOL_SHM_MAX_MIB"
+        !container.contains("KUBECLAW_TOOL_SHM_MAX_MIB") && !container.contains("envFrom"),
+        "PRECONDITION: this test assumes the default 1024 MiB ceiling, but the coordinator sets \
+         KUBECLAW_TOOL_SHM_MAX_MIB (env or envFrom)"
     );
     let t = Suite::start(4096)?;
     let i = t.introspect(CONFIGURED)?;

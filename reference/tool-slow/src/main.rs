@@ -9,8 +9,8 @@
 //! `$HOME/.cache/`, and `arguments.hold_seconds` then holds the file for up to that long in 1 s steps (SIGTERM ends the
 //! hold and the tool still exits 0 with valid JSON: the scratch-eviction e2e depends on it); the output gains
 //! `scratch: {tmpdir, home, written}` only when `scratch_bytes` is given.
-//! `arguments.introspect: true` adds `introspect: {uid, gid, groups, shm_bytes, tmp, workspace, broker}` (the tool-pod-small e2e:
-//! who am I, how big is /dev/shm, can I write /tmp and the workspace, can I read the init container's manifest, did my
+//! `arguments.introspect: true` adds `introspect: {uid, gid, groups, shm_bytes, tmp, workspace, broker}` (the
+//! tool-pod-small e2e: who am I, how big is /dev/shm, can I write /tmp and the workspace, can I read the init container's manifest, did my
 //! token reach the broker).
 //! SIGTERM ends the sleep at once (the Job is deleted on cancel / timeout). Like every reference tool this crate stands
 //! in for a THIRD-PARTY tool: it depends on nothing of kubeclaw's.
@@ -51,7 +51,6 @@ struct Env {
     tmpdir: Option<String>,
     home: Option<String>,
     base_url: Option<String>,
-    token_path: Option<String>,
 }
 
 /// Writes `bytes` of non-zero data to `<tmpdir>/scratch.bin` and `ok` to `<home>/.cache/probe` (creating `.cache`).
@@ -130,8 +129,8 @@ fn read_manifest(workspace: &str) -> Value {
     }
 }
 
-/// One GET of `<base>/get` with the capability token read from `token_path`: the status (0 on any failure) and the token
-/// length. A 200 proves the token file was readable by this process AND accepted by the broker.
+/// One GET of `<base>/get` with the capability token read from `token_path`: the status (0 on any failure) and the
+/// token length. A 200 proves the token file was readable by this process AND accepted by the broker.
 async fn broker_get(base: Option<&str>, token_path: &str) -> Value {
     let Some(base) = base else { return json!({"status": 0, "token_len": 0, "error": "no HTTP_GET_BASE_URL"}) };
     let token = match std::fs::read_to_string(token_path) {
@@ -156,7 +155,7 @@ async fn introspect(env: &Env, workspace: Option<&str>) -> Value {
         "shm_bytes": fs_size_bytes("/dev/shm"),
         "tmp": probe_write(env.tmpdir.as_deref().unwrap_or("/tmp")),
         "workspace": workspace.map(|w| json!({"write": probe_write(w), "manifest": read_manifest(w)})),
-        "broker": broker_get(env.base_url.as_deref(), env.token_path.as_deref().unwrap_or(TOKEN_PATH)).await,
+        "broker": broker_get(env.base_url.as_deref(), TOKEN_PATH).await,
     })
 }
 
@@ -247,7 +246,6 @@ async fn main() -> anyhow::Result<()> {
         tmpdir: std::env::var("TMPDIR").ok(),
         home: std::env::var("HOME").ok(),
         base_url: std::env::var("HTTP_GET_BASE_URL").ok(),
-        token_path: None,
     };
     let tick_every = if inv.arguments["llm"].as_bool().unwrap_or(false) {
         Duration::from_millis(1000 / LLM_TICKS_PER_SECOND)
@@ -464,7 +462,10 @@ mod tests {
     fn parse_ids_reads_the_real_ids_and_supplementary_groups_and_returns_none_when_absent() {
         let status = "Name:\ttool\nUid:\t1000\t1000\t1000\t1000\nGid:\t2000\t2000\t2000\t2000\nGroups:\t2000 3000 \n";
         assert_eq!(parse_ids(status), (Some(1000), Some(2000), vec![2000, 3000]));
-        assert_eq!(parse_ids("Uid:\t65532\t65532\t65532\t65532\nGid:\t65532\t0\t0\t0\nGroups:\t\n"), (Some(65532), Some(65532), vec![]));
+        assert_eq!(
+            parse_ids("Uid:\t65532\t65532\t65532\t65532\nGid:\t65532\t0\t0\t0\nGroups:\t\n"),
+            (Some(65532), Some(65532), vec![])
+        );
         assert_eq!(parse_ids(""), (None, None, vec![]), "an unreadable status is None, never a plausible id");
         assert_eq!(parse_ids("Uid:\tx\nGid:\t\n"), (None, None, vec![]));
     }
@@ -518,7 +519,7 @@ mod tests {
         std::fs::write(&token, "tok-123\n").unwrap();
         let ok = broker_get(Some(&server.uri()), &token.to_string_lossy()).await;
         assert_eq!(ok, json!({"status": 200, "token_len": 7}));
-        // A wrong token is not matched by the mock: wiremock answers 404, which must surface as a status, not a success.
+        // A wrong token is not matched by the mock: wiremock answers 404, which must surface as a status.
         std::fs::write(&token, "other").unwrap();
         let wrong = broker_get(Some(&server.uri()), &token.to_string_lossy()).await;
         assert_eq!(wrong["status"], 404);
@@ -546,7 +547,7 @@ mod tests {
         assert_eq!(i["workspace"]["write"], json!({"ok": true}));
         assert_eq!(i["workspace"]["manifest"], json!({"read": false, "absent": true}));
         assert_eq!(i["broker"]["status"], 0, "no HTTP_GET_BASE_URL in this env");
-        // Without `introspect` the output has no such key (the existing exact-output tests rely on it), and with no workspace
+        // Without `introspect` the output has no such key (the exact-output tests rely on it), and with no workspace
         // in the invocation the workspace probe is null.
         let (env, root2) = scratch_env("introspect2");
         let none: Invocation = serde_json::from_value(json!({"arguments": {"seconds": 0}})).unwrap();
