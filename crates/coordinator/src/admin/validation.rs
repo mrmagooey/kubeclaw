@@ -510,11 +510,12 @@ pub fn scratch_warnings(scratch_mib: Option<u32>, ceiling: u32) -> Vec<String> {
     }
 }
 
-pub const SHM_NO_MEMORY_LIMIT_WARNING: &str = "shm_mib is set but resources.limits.memory is not; /dev/shm pages count against the pod's memory and are bounded only by the node";
+pub const SHM_NO_MEMORY_LIMIT_WARNING: &str =
+    "shm_mib is set but resources.limits.memory is not; /dev/shm pages count against the pod's memory and are bounded only by the node";
 
-/// M7/M9: `shm_mib` above the operator ceiling is stored as submitted and clamped at dispatch; `shm_mib` with no
-/// `resources.limits.memory` is bounded only by the node. A presence check on `/limits/memory` (absent or null), with no
-/// quantity parsing: `resources` is free-form and unvalidated.
+/// `shm_mib` above the operator ceiling is stored as submitted and clamped at dispatch; `shm_mib` with no
+/// `resources.limits.memory` is bounded only by the node (docs/specs/2026-10-27-v2-tool-pod-small.md M7).
+/// A presence check on `/limits/memory` (absent or null), with no quantity parsing: `resources` is free-form.
 pub fn shm_warnings(shm_mib: Option<u32>, resources: &serde_json::Value, ceiling: u32) -> Vec<String> {
     let Some(n) = shm_mib else { return Vec::new() };
     let mut warnings = Vec::new();
