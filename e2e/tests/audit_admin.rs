@@ -213,3 +213,18 @@ fn a_denied_tool_call_through_a_channel_shows_up_in_the_audit_log_via_the_cli() 
 
     Ok(())
 }
+
+/// The ONE call that still seeds through a pod in the coordinator image (docs/specs/2026-10-27-v2-test-speed.md D13): every other
+/// `seed_e2e_fixture*` now runs on the host, so this keeps the in-image `seed-e2e-fixture` path and its env gate exercised.
+#[test]
+fn the_in_image_seed_path_still_seeds_the_common_fixture_shape() -> Result<()> {
+    let _ = broker_and_coordinator();
+    let id = unique("ci-seedcanary");
+    let credential = seed_e2e_fixture_in_pod(&id, "e2e-seed-canary", &["echo"], &[("echo", "tool-http-get:e2e", "echo-passthrough")])?;
+    assert!(!credential.is_empty(), "the pod seed printed no channel credential");
+    // the same fixture through the host path must also work
+    let id2 = unique("ci-seedhost");
+    let c2 = seed_e2e_fixture(&id2, "e2e-seed-canary", &["echo"], &[("echo", "tool-http-get:e2e", "echo-passthrough")])?;
+    assert!(!c2.is_empty());
+    Ok(())
+}

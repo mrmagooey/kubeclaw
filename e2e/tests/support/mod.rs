@@ -21,6 +21,8 @@ pub use backend::{
 };
 
 mod adoption;
+mod seed_host;
+pub use seed_host::{credential_from_logs, host_seed_argv};
 #[allow(unused_imports)]
 pub use adoption::{adopt_needs_settle, keyring_adoption, BringUpReason, KeyringDecision, RolloutStatus, KEYRING_MARKER};
 
@@ -932,22 +934,18 @@ pub(crate) fn is_transient_pg_connect_error(output: &str) -> bool {
 /// (stdout and stderr of the container), delete. A failure whose logs match
 /// `is_transient_pg_connect_error` is retried (3 attempts, 2 s apart);
 /// every other failure bails immediately with the captured logs.
+/// Every `seed_e2e_fixture*` variant ends here: the host runner (D13). The in-image pod path is `run_seed_pod`, used by exactly one
+/// canary (`seed_e2e_fixture_in_pod`, called from audit_admin.rs).
+fn run_seed(_pod_name: &str, args: &[String]) -> Result<String> {
+    seed_host::run_seed_on_host(args)
+}
+
 fn run_seed_pod(pod_name: &str, args: &[String]) -> Result<String> {
     const ATTEMPTS: usize = 3;
     let mut last = String::new();
     for attempt in 1..=ATTEMPTS {
         match seed_pod_attempt(pod_name, args) {
-            Ok(logs) => {
-                return logs
-                    .lines()
-                    .find_map(|l| l.strip_prefix("CHANNEL_CREDENTIAL="))
-                    .map(|s| s.trim().to_string())
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "seed-e2e-fixture produced no CHANNEL_CREDENTIAL= line: {logs}"
-                        )
-                    });
-            }
+            Ok(logs) => return credential_from_logs(&logs),
             Err(e) => {
                 let text = format!("{e:#}");
                 if !is_transient_pg_connect_error(&text) {
@@ -1122,16 +1120,13 @@ fn seed_pod_attempt(pod_name: &str, args: &[String]) -> Result<String> {
     Ok(logs)
 }
 
-/// Runs `kubeclaw-coordinator seed-e2e-fixture` as a one-shot Pod against
-/// the e2e Postgres, using the identical `kubeclaw-coordinator:e2e` image
-/// the coordinator Deployment itself runs, and returns the printed channel
-/// credential (see `run_seed_pod` for how the Pod is run and retried).
-pub fn seed_e2e_fixture(
+/// The argv of the common fixture shape, carrying the in-cluster database URL.
+fn seed_args(
     channel_instance_id: &str,
     principal_username: &str,
     grant_tools: &[&str],
     register_tools: &[(&str, &str, &str)],
-) -> Result<String> {
+) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "seed-e2e-fixture".into(),
         "--database-url".into(),
@@ -1151,7 +1146,28 @@ pub fn seed_e2e_fixture(
         args.push("--register-tool".into());
         args.push(format!("{name}:{image}:{credential_id}"));
     }
-    run_seed_pod(&format!("seed-{channel_instance_id}"), &args)
+    args
+}
+
+/// Runs `kubeclaw-coordinator seed-e2e-fixture` on the host (D13) against the e2e Postgres and returns the printed channel credential.
+pub fn seed_e2e_fixture(
+    channel_instance_id: &str,
+    principal_username: &str,
+    grant_tools: &[&str],
+    register_tools: &[(&str, &str, &str)],
+) -> Result<String> {
+    run_seed(&format!("seed-{channel_instance_id}"), &seed_args(channel_instance_id, principal_username, grant_tools, register_tools))
+}
+
+/// The canary: the identical fixture shape as `seed_e2e_fixture`, but through the one-shot Pod in the coordinator image, so the
+/// in-image seed path (and `KUBECLAW_ALLOW_SEED_FIXTURE` in a pod) stays exercised.
+pub fn seed_e2e_fixture_in_pod(
+    channel_instance_id: &str,
+    principal_username: &str,
+    grant_tools: &[&str],
+    register_tools: &[(&str, &str, &str)],
+) -> Result<String> {
+    run_seed_pod(&format!("seed-{channel_instance_id}"), &seed_args(channel_instance_id, principal_username, grant_tools, register_tools))
 }
 
 /// Like `seed_e2e_fixture`, but additionally marks every name in
@@ -1188,7 +1204,7 @@ pub fn seed_e2e_fixture_with_workspace_tool(
         args.push("--workspace-tool".into());
         args.push((*name).into());
     }
-    run_seed_pod(&format!("seed-{channel_instance_id}"), &args)
+    run_seed(&format!("seed-{channel_instance_id}"), &args)
 }
 
 /// Same shape as `seed_e2e_fixture`, plus a per-tool `resources` JSONB
@@ -1231,7 +1247,7 @@ pub fn seed_e2e_fixture_with_tool_resources(
         args.push("--register-tool-resources".into());
         args.push(format!("{name}:{resources_json}"));
     }
-    run_seed_pod(&format!("seed-{channel_instance_id}"), &args)
+    run_seed(&format!("seed-{channel_instance_id}"), &args)
 }
 
 /// Same shape as `seed_e2e_fixture`, plus a `capability_manifest` row per
@@ -1310,7 +1326,7 @@ pub fn seed_e2e_fixture_with_capability_and_type(
     for a in extra_args {
         args.push((*a).to_string());
     }
-    run_seed_pod(&format!("seed-{channel_instance_id}"), &args)
+    run_seed(&format!("seed-{channel_instance_id}"), &args)
 }
 
 /// Same shape as `seed_e2e_fixture_with_capability`, but `--channel-type
@@ -1348,7 +1364,7 @@ pub fn seed_e2e_fixture_web_channel(
         args.push("--register-capability".into());
         args.push(format!("{name}:{endpoint}:{}", hooks.join(",")));
     }
-    run_seed_pod(&format!("seed-{channel_instance_id}"), &args)
+    run_seed(&format!("seed-{channel_instance_id}"), &args)
 }
 
 /// Same shape as `seed_e2e_fixture_web_channel`, but `--channel-type
@@ -1380,7 +1396,7 @@ pub fn seed_e2e_fixture_matrix_channel(
         "--principal-username".into(),
         principal_username.into(),
     ];
-    run_seed_pod(&format!("seed-{channel_instance_id}"), &args)
+    run_seed(&format!("seed-{channel_instance_id}"), &args)
 }
 
 /// Merge-patches one key into an existing Secret's `stringData` -- the
@@ -1444,6 +1460,10 @@ pub struct PortForward {
 }
 
 impl PortForward {
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     pub fn start(service: &str, remote_port: u16) -> Result<PortForward> {
         Self::start_in(NAMESPACE, service, remote_port)
     }

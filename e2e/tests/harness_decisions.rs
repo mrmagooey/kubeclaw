@@ -1,6 +1,6 @@
 //! Pure decision functions of the e2e support code, tested without a cluster (docs/specs/2026-10-27-v2-test-speed.md section 8).
 use support::{
-    adopt_needs_settle, current_exe_stem, exe_stem_of, is_backend_owner, keyring_adoption, should_heal, BringUpReason, KeyringDecision, RolloutStatus,
+    adopt_needs_settle, credential_from_logs, current_exe_stem, exe_stem_of, host_seed_argv, is_backend_owner, keyring_adoption, should_heal, BringUpReason, KeyringDecision, RolloutStatus,
     BACKEND_OWNER_BINARIES,
 };
 
@@ -112,4 +112,57 @@ fn owner_binaries_match_on_the_exe_stem_and_never_heal() {
 fn this_binary_resolves_to_its_stem_and_would_heal() {
     assert_eq!(current_exe_stem(), "harness_decisions");
     assert!(should_heal(&current_exe_stem()));
+}
+
+#[test]
+fn host_seed_argv_swaps_only_the_database_url() {
+    let in_cluster = "postgres://kubeclaw:kubeclaw-e2e-password@postgres.kubeclaw-e2e.svc.cluster.local:5432/kubeclaw";
+    let args: Vec<String> = [
+        "seed-e2e-fixture", "--database-url", in_cluster, "--channel-instance-id", "ci-1", "--channel-type", "http",
+        "--principal-username", "u", "--grant-tool", "echo", "--register-tool", "echo:img:cred",
+    ]
+    .map(String::from)
+    .to_vec();
+    let host = "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:41234/kubeclaw";
+    let out = host_seed_argv(&args, host);
+    assert_eq!(out.len(), args.len());
+    assert_eq!(out[2], host);
+    for (i, (a, b)) in args.iter().zip(&out).enumerate() {
+        if i != 2 {
+            assert_eq!(a, b, "argument {i} must be untouched");
+        }
+    }
+    assert!(!out.iter().any(|a| a.contains("svc.cluster.local")), "{out:?}");
+    // without a --database-url the argv is returned as is
+    let bare: Vec<String> = ["seed-e2e-fixture", "--channel-type", "http"].map(String::from).to_vec();
+    assert_eq!(host_seed_argv(&bare, host), bare);
+}
+
+#[test]
+fn the_credential_is_the_channel_credential_line() {
+    assert_eq!(credential_from_logs("noise\nCHANNEL_CREDENTIAL= abc123 \nmore").unwrap(), "abc123");
+    assert!(credential_from_logs("no credential here").is_err());
+}
+
+#[test]
+fn the_gate_variable_is_set_on_the_host_child_only() {
+    // Source scan of the e2e harness: the variable may be set with `.env(...)` on the host child and as a `--env=` flag of the canary
+    // pod, and nowhere in a Deployment manifest or a set-env call.
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let host = std::fs::read_to_string(root.join("tests/support/seed_host.rs")).unwrap();
+    assert!(host.contains(".env(\"KUBECLAW_ALLOW_SEED_FIXTURE\", \"1\")"));
+    for dir in ["manifests", "../deploy"] {
+        let mut stack = vec![root.join(dir)];
+        while let Some(p) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&p) else { continue };
+            for e in rd.flatten() {
+                let path = e.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if let Ok(t) = std::fs::read_to_string(&path) {
+                    assert!(!t.contains("KUBECLAW_ALLOW_SEED_FIXTURE"), "{} sets the production seed gate", path.display());
+                }
+            }
+        }
+    }
 }
