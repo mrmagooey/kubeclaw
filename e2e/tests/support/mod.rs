@@ -23,7 +23,7 @@ pub use backend::{
 mod adoption;
 mod probe;
 #[allow(unused_imports)]
-pub use probe::{contain_script, exec_command, exec_tail, first_probe_in_process, parse_exec_output, probe, probe_exec, probe_exec_bounded, sweep_standing_probe_pods, wrap_script, DONE_SENTINEL, ProbeSpec, PROBE_POD_LABEL};
+pub use probe::{contain_script, exec_command, exec_tail, first_probe_in_process, parse_exec_output, probe, probe_exec, probe_exec_bounded, sweep_standing_probe_pods, wrap_script, yaml_dq, DONE_SENTINEL, ProbeSpec, PROBE_POD_LABEL};
 mod seed_host;
 
 /// The e2e Postgres credentials, in one place: the in-cluster URL the seed argv builders carry and the loopback URL of a port-forward.

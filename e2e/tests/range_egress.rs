@@ -233,13 +233,23 @@ fn postgres_cluster_ip() -> Result<String> {
 // ---------- curl probe Job: sends one GET through the broker with an
 // optional token, reports the broker's HTTP status code ----------
 
-fn probe_manifest(name: &str, url: &str, token: Option<&str>) -> String {
+/// The raw script `sh -c` receives (one definition for the Job and the standing-pod exec).
+fn probe_script(url: &str, token: Option<&str>) -> String {
     let header_flag = token
         .map(|t| format!("-H 'x-kubeclaw-token: {t}'"))
         .unwrap_or_default();
-    let script = format!(
-        "curl -s -o /dev/null -w 'STATUS=%{{http_code}}\\n' --max-time 10 {header_flag} '{url}'; true"
-    );
+    format!(
+        "curl -s -o /dev/null -w 'STATUS=%{{http_code}}\n' --max-time 10 {header_flag} '{url}'; true"
+    )
+}
+
+/// The standing probe pod's spec: the Job pod's labels and restricted DNS.
+fn probe_spec() -> support::ProbeSpec {
+    support::ProbeSpec::curl(&[("kubeclaw.io/workload", "true")], true)
+}
+
+fn probe_manifest(name: &str, url: &str, token: Option<&str>) -> String {
+    let script = support::yaml_dq(&probe_script(url, token));
     format!(
         r#"apiVersion: batch/v1
 kind: Job
@@ -338,15 +348,17 @@ fn job_logs(name: &str) -> Result<String> {
 }
 
 fn probe_status_code(job_name: &str, url: &str, token: Option<&str>) -> Result<u16> {
-    delete_if_exists("job", job_name);
-    kubectl_apply(&probe_manifest(job_name, url, token))?;
-    let outcome = wait_for_job(job_name, Duration::from_secs(30))?;
-    assert_ne!(
-        outcome,
-        JobOutcome::TimedOut,
-        "HARNESS_BROKEN: probe Job {job_name} never completed"
-    );
-    let logs = job_logs(job_name)?;
+    let logs = support::probe(&probe_spec(), &probe_script(url, token), &[], || {
+        delete_if_exists("job", job_name);
+        kubectl_apply(&probe_manifest(job_name, url, token))?;
+        let outcome = wait_for_job(job_name, Duration::from_secs(30))?;
+        assert_ne!(
+            outcome,
+            JobOutcome::TimedOut,
+            "HARNESS_BROKEN: probe Job {job_name} never completed"
+        );
+        job_logs(job_name)
+    })?;
     logs.lines()
         .find_map(|l| l.strip_prefix("STATUS="))
         .and_then(|s| s.trim().parse().ok())
@@ -363,14 +375,26 @@ fn broker_url(path: &str) -> String {
 /// its first line, which is all the happy-path content check below needs)
 /// so a 2xx can be tied to the fixture that actually produced it, not just
 /// trusted at face value.
-fn probe_status_and_body(job_name: &str, url: &str, token: Option<&str>) -> Result<(u16, String)> {
-    delete_if_exists("job", job_name);
+fn body_probe_script(url: &str, token: Option<&str>) -> String {
     let header_flag = token
         .map(|t| format!("-H 'x-kubeclaw-token: {t}'"))
         .unwrap_or_default();
-    let script = format!(
-        "curl -s -w '\\nSTATUS=%{{http_code}}\\n' --max-time 10 {header_flag} '{url}'; true"
-    );
+    format!(
+        "curl -s -w '\nSTATUS=%{{http_code}}\n' --max-time 10 {header_flag} '{url}'; true"
+    )
+}
+
+fn probe_status_and_body(job_name: &str, url: &str, token: Option<&str>) -> Result<(u16, String)> {
+    let script = body_probe_script(url, token);
+    let logs = support::probe(&probe_spec(), &script, &[], || {
+        probe_body_job_logs(job_name, &script)
+    })?;
+    parse_status_and_body(job_name, &logs)
+}
+
+fn probe_body_job_logs(job_name: &str, script: &str) -> Result<String> {
+    delete_if_exists("job", job_name);
+    let script = support::yaml_dq(script);
     let manifest = format!(
         r#"apiVersion: batch/v1
 kind: Job
@@ -406,7 +430,10 @@ spec:
         JobOutcome::TimedOut,
         "HARNESS_BROKEN: probe Job {job_name} never completed"
     );
-    let logs = job_logs(job_name)?;
+    job_logs(job_name)
+}
+
+fn parse_status_and_body(job_name: &str, logs: &str) -> Result<(u16, String)> {
     let status: u16 = logs
         .lines()
         .find_map(|l| l.strip_prefix("STATUS="))
@@ -811,4 +838,11 @@ fn broker_refuses_to_start_without_declared_internal_ranges() -> Result<()> {
         "the broker must recover once KUBECLAW_INTERNAL_RANGES is restored"
     );
     Ok(())
+}
+
+/// Non-cluster: the Job's `sh -c` argument is exactly the raw script the standing-pod exec path sends.
+#[test]
+fn job_script_equals_the_exec_script() {
+    let m: serde_yaml::Value = serde_yaml::from_str(&probe_manifest("n", "http://b:8443/x", Some("tok"))).unwrap();
+    assert_eq!(m["spec"]["template"]["spec"]["containers"][0]["command"][2].as_str().unwrap(), probe_script("http://b:8443/x", Some("tok")));
 }

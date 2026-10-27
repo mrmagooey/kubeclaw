@@ -21,6 +21,8 @@ pub struct ProbeSpec {
     /// `dnsPolicy: None` with nameserver 10.96.0.53 (the restricted-DNS Service the tool Jobs use)
     pub restricted_dns: bool,
     pub service_account: Option<String>,
+    /// Read-only Secret volumes as (secret name, mount path), as a Job pod mounting a CA bundle would have.
+    pub secret_mounts: Vec<(String, String)>,
 }
 
 impl ProbeSpec {
@@ -30,13 +32,22 @@ impl ProbeSpec {
             image: CURL_IMAGE.to_string(),
             restricted_dns,
             service_account: None,
+            secret_mounts: Vec::new(),
         }
+    }
+
+    pub fn with_secret_mount(mut self, secret: &str, path: &str) -> ProbeSpec {
+        self.secret_mounts.push((secret.to_string(), path.to_string()));
+        self
     }
 
     fn canonical(&self) -> String {
         let mut labels = self.labels.clone();
         labels.sort();
-        format!("{labels:?}|{}|{}|{:?}", self.image, self.restricted_dns, self.service_account)
+        let mut mounts = self.secret_mounts.clone();
+        mounts.sort();
+        let mounts = if mounts.is_empty() { String::new() } else { format!("|{mounts:?}") };
+        format!("{labels:?}|{}|{}|{:?}{mounts}", self.image, self.restricted_dns, self.service_account)
     }
 
     /// `p` + 16 hex digits of FNV-1a over the canonical form: stable across runs (unlike `DefaultHasher`) and DNS-label safe.
@@ -61,8 +72,17 @@ impl ProbeSpec {
             ""
         };
         let sa = self.service_account.as_ref().map(|s| format!("  serviceAccountName: {s}\n")).unwrap_or_default();
+        let (mut volumes, mut mounts) = (String::new(), String::new());
+        for (i, (secret, path)) in self.secret_mounts.iter().enumerate() {
+            if i == 0 {
+                volumes.push_str("  volumes:\n");
+                mounts.push_str("      volumeMounts:\n");
+            }
+            volumes.push_str(&format!("    - name: s{i}\n      secret:\n        secretName: {secret}\n"));
+            mounts.push_str(&format!("        - name: s{i}\n          mountPath: {path}\n          readOnly: true\n"));
+        }
         format!(
-            "apiVersion: v1\nkind: Pod\nmetadata:\n  name: {pod_name}\n  namespace: {NAMESPACE}\n  labels:\n{labels}spec:\n  restartPolicy: Never\n  automountServiceAccountToken: false\n{dns}{sa}  terminationGracePeriodSeconds: 0\n  containers:\n    - name: probe\n      image: {image}\n      command: [\"sleep\", \"2147483647\"]\n",
+            "apiVersion: v1\nkind: Pod\nmetadata:\n  name: {pod_name}\n  namespace: {NAMESPACE}\n  labels:\n{labels}spec:\n  restartPolicy: Never\n  automountServiceAccountToken: false\n{dns}{sa}{volumes}  terminationGracePeriodSeconds: 0\n  containers:\n    - name: probe\n      image: {image}\n      command: [\"sleep\", \"2147483647\"]\n{mounts}",
             image = self.image
         )
     }
@@ -119,6 +139,12 @@ fn create_pod(spec: &ProbeSpec) -> Result<String> {
 const EXEC_BOUND_SECS: u32 = 90;
 /// Last line the wrapped script prints; its absence means the script never ran to its end (exec/transport failure, kill, early `exit`).
 pub const DONE_SENTINEL: &str = "__KUBECLAW_PROBE_DONE__";
+
+/// Escapes a raw shell script for embedding in a YAML double-quoted scalar (`command: [..., "<here>"]`), so a Job manifest and the
+/// standing-pod exec path share ONE raw script definition and the Job's `sh -c` receives exactly the raw text.
+pub fn yaml_dq(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r").replace('\t', "\\t")
+}
 
 /// The caller's script in a subshell, then [`DONE_SENTINEL`]: an `exit N` in the script ends only the subshell, so the sentinel is always
 /// reached and the script's own status travels through its output. The newline before `)` keeps a trailing `# comment` from eating it.

@@ -103,3 +103,25 @@ fn a_script_exit_is_contained_and_the_sentinel_is_still_reached() {
     let out = std::process::Command::new("sh").arg("-c").arg(support::contain_script("echo A # trailing")).output().unwrap();
     assert!(String::from_utf8_lossy(&out.stdout).trim_end().ends_with(support::DONE_SENTINEL));
 }
+
+#[test]
+fn yaml_dq_round_trips_through_a_yaml_double_quoted_scalar() {
+    let raw = "a \"q\" \\ back\nnl\rcr\ttab 'sq' %{http_code}";
+    let doc = format!("command: [\"/bin/sh\", \"-c\", \"{}\"]\n", support::yaml_dq(raw));
+    let v: serde_yaml::Value = serde_yaml::from_str(&doc).unwrap();
+    assert_eq!(v["command"][2].as_str().unwrap(), raw);
+}
+
+#[test]
+fn a_secret_mount_reaches_the_pod_manifest_and_the_key_but_an_empty_one_changes_nothing() {
+    let with = labelled().with_secret_mount("dynamic-ca", "/ca");
+    assert_ne!(with.key(), labelled().key());
+    let m: serde_yaml::Value = serde_yaml::from_str(&with.pod_manifest("probe-p3", 7)).unwrap();
+    assert_eq!(m["spec"]["volumes"][0]["secret"]["secretName"], "dynamic-ca");
+    let c = &m["spec"]["containers"][0];
+    assert_eq!(c["volumeMounts"][0]["mountPath"], "/ca");
+    assert_eq!(c["volumeMounts"][0]["readOnly"], true);
+    assert_eq!(c["volumeMounts"][0]["name"], m["spec"]["volumes"][0]["name"]);
+    let plain: serde_yaml::Value = serde_yaml::from_str(&labelled().pod_manifest("probe-p4", 7)).unwrap();
+    assert!(plain["spec"]["volumes"].is_null() && plain["spec"]["containers"][0]["volumeMounts"].is_null());
+}

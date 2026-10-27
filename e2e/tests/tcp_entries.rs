@@ -60,12 +60,17 @@ struct Probe {
 /// The probe pipes a raw HTTP/1.0 request (with `Connection: close`, so the fixture ends the stream and the probe
 /// exits 0 rather than waiting out `--max-time`) into `curl --proxytunnel telnet://<target>`: the broker only ever sees
 /// an opaque stream, and the bytes the fixture answers with (its status line and body) prove the pipe end to end.
-fn probe_manifest(name: &str, proxy_url: &str, target: &str) -> String {
-    // YAML decodes the `\r\n` below to raw CR/LF inside the single-quoted printf argument; this is intended.
-    let script = format!(
-        "printf 'GET /get HTTP/1.0\\r\\nHost: fixture\\r\\nConnection: close\\r\\n\\r\\n' | curl -s -o /tmp/b -w 'CONNECT=%{{http_connect}}\\n' --max-time 20 --proxytunnel -x '{proxy_url}' 'telnet://{target}'; \
+/// The raw script `sh -c` receives (one definition for the Job and the standing-pod exec). The `\r\n` below are real CR/LF inside the
+/// single-quoted printf argument, which is what the Job's YAML decoding delivered before; this is intended.
+fn probe_script(proxy_url: &str, target: &str) -> String {
+    format!(
+        "printf 'GET /get HTTP/1.0\r\nHost: fixture\r\nConnection: close\r\n\r\n' | curl -s -o /tmp/b -w 'CONNECT=%{{http_connect}}\n' --max-time 20 --proxytunnel -x '{proxy_url}' 'telnet://{target}'; \
          echo EXIT=$?; echo 'BODY='; head -c 4000 /tmp/b; true"
-    );
+    )
+}
+
+fn probe_manifest(name: &str, proxy_url: &str, target: &str) -> String {
+    let script = support::yaml_dq(&probe_script(proxy_url, target));
     format!(
         r#"apiVersion: batch/v1
 kind: Job
@@ -98,6 +103,13 @@ spec:
 
 fn run_probe(label: &str, proxy_url: &str, target: &str) -> Result<Probe> {
     let name = format!("tcp-{label}-{}", std::process::id());
+    let spec = support::ProbeSpec::curl(&[("kubeclaw.io/workload", "true")], true);
+    let logs = support::probe(&spec, &probe_script(proxy_url, target), &[], || run_probe_job_logs(&name, proxy_url, target))?;
+    parse_probe(&name, &logs)
+}
+
+fn run_probe_job_logs(name: &str, proxy_url: &str, target: &str) -> Result<String> {
+    let name = name.to_string();
     let _guard = JobGuard(name.clone());
     let _ = kubectl_cmd()
         .args([
@@ -127,7 +139,10 @@ fn run_probe(label: &str, proxy_url: &str, target: &str) -> Result<Probe> {
         );
         std::thread::sleep(Duration::from_secs(2));
     }
-    let logs = kubectl(&["logs", &format!("job/{name}"), "-n", NAMESPACE])?;
+    kubectl(&["logs", &format!("job/{name}"), "-n", NAMESPACE])
+}
+
+fn parse_probe(name: &str, logs: &str) -> Result<Probe> {
     let mut p = Probe {
         connect: String::new(),
         exit: String::new(),
@@ -477,4 +492,13 @@ fn probe_manifest_yaml_has_the_intended_structure() {
         script.contains("GET /get HTTP/1.0") && script.contains("Connection: close"),
         "{script}"
     );
+}
+
+/// Non-cluster: the Job's `sh -c` argument is exactly the raw script the standing-pod exec path sends (real CR/LF included).
+#[test]
+fn job_script_equals_the_exec_script() {
+    let m: serde_yaml::Value = serde_yaml::from_str(&probe_manifest("n", "http://k:t@b:8443", "h:9000")).unwrap();
+    let got = m["spec"]["template"]["spec"]["containers"][0]["command"][2].as_str().unwrap();
+    assert_eq!(got, probe_script("http://k:t@b:8443", "h:9000"));
+    assert!(got.contains("HTTP/1.0\r\nHost"));
 }

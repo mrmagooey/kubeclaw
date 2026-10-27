@@ -66,11 +66,21 @@ struct Probe {
     body: String,
 }
 
-fn probe_manifest(name: &str, proxy_url: &str, target: &str) -> String {
-    let script = format!(
-        "curl -s -o /tmp/b -w 'STATUS=%{{http_code}}\\nCONNECT=%{{http_connect}}\\n' --max-time 20 --cacert /ca/ca.pem '{target}'; \
+/// The raw script `sh -c` receives (one definition for the Job and the standing-pod exec; the proxy URL is an env var, not in the script).
+fn probe_script(target: &str) -> String {
+    format!(
+        "curl -s -o /tmp/b -w 'STATUS=%{{http_code}}\nCONNECT=%{{http_connect}}\n' --max-time 20 --cacert /ca/ca.pem '{target}'; \
          echo EXIT=$?; echo 'BODY='; head -c 4000 /tmp/b; true"
-    );
+    )
+}
+
+/// The standing probe pod's spec: the Job pod's labels, restricted DNS and read-only dynamic-ca mount at /ca.
+fn probe_spec() -> support::ProbeSpec {
+    support::ProbeSpec::curl(&[("kubeclaw.io/workload", "true")], true).with_secret_mount("dynamic-ca", "/ca")
+}
+
+fn probe_manifest(name: &str, proxy_url: &str, target: &str) -> String {
+    let script = support::yaml_dq(&probe_script(target));
     format!(
         r#"apiVersion: batch/v1
 kind: Job
@@ -116,6 +126,12 @@ spec:
 /// dynamic-ca Secret is mounted at /ca so `--cacert /ca/ca.pem` validates the fixture's certificate.
 fn run_probe(label: &str, proxy_url: &str, target: &str) -> Result<Probe> {
     let name = format!("proxy-{label}-{}", std::process::id());
+    let logs = support::probe(&probe_spec(), &probe_script(target), &[("HTTPS_PROXY", proxy_url)], || run_probe_job_logs(&name, proxy_url, target))?;
+    parse_probe(&name, &logs)
+}
+
+fn run_probe_job_logs(name: &str, proxy_url: &str, target: &str) -> Result<String> {
+    let name = name.to_string();
     let _guard = JobGuard(name.clone());
     let _ = kubectl_cmd().args(["delete", "job", &name, "-n", NAMESPACE, "--ignore-not-found", "--wait=true", "--timeout=30s"]).output();
     let manifest = probe_manifest(&name, proxy_url, target);
@@ -133,7 +149,10 @@ fn run_probe(label: &str, proxy_url: &str, target: &str) -> Result<Probe> {
         ensure!(Instant::now() < deadline, "HARNESS_BROKEN: probe Job {name} never completed");
         std::thread::sleep(Duration::from_secs(2));
     }
-    let logs = kubectl(&["logs", &format!("job/{name}"), "-n", NAMESPACE])?;
+    kubectl(&["logs", &format!("job/{name}"), "-n", NAMESPACE])
+}
+
+fn parse_probe(name: &str, logs: &str) -> Result<Probe> {
     let mut p = Probe { status: String::new(), connect: String::new(), exit: String::new(), body: String::new() };
     let mut in_body = false;
     for line in logs.lines() {
@@ -349,4 +368,11 @@ fn probe_manifest_yaml_has_the_intended_structure() {
     assert_eq!(pod["volumes"][0]["secret"]["secretName"], "dynamic-ca");
     assert_eq!(pod["containers"][0]["env"][0]["name"], "HTTPS_PROXY");
     assert_eq!(pod["containers"][0]["volumeMounts"][0]["mountPath"], "/ca");
+}
+
+/// Non-cluster: the Job's `sh -c` argument is exactly the raw script the standing-pod exec path sends.
+#[test]
+fn job_script_equals_the_exec_script() {
+    let m: serde_yaml::Value = serde_yaml::from_str(&probe_manifest("n", "http://k:t@b:8443", "https://h/get")).unwrap();
+    assert_eq!(m["spec"]["template"]["spec"]["containers"][0]["command"][2].as_str().unwrap(), probe_script("https://h/get"));
 }

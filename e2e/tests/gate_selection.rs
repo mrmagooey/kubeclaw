@@ -133,6 +133,47 @@ fn the_entry_point_scan_flags_code_and_ignores_comments() {
     assert!(used_in_code(&format!("// {K}(&[])"), &sp).is_empty());
 }
 
+/// Files whose curl probes run through `support::probe`. Each must keep its Job path (the first probe of a process is the
+/// pod-creation and NetworkPolicy-admission canary, spec D14). Left on plain Jobs (single probe or concurrent pair per process, or
+/// a non-curl image): egress, cred_positions, tunnel, attachments, secret_backends.
+const PROBE_CONVERTED: &[&str] = &["public_egress", "capability_composition", "range_egress", "https_proxy", "tcp_entries", "admin_port_policy"];
+
+/// What a converted file must show in code (comments stripped): the `support::probe(` call, a Job manifest, and a kubectl apply of it.
+fn missing_canary_parts(source: &str) -> Vec<&'static str> {
+    let code = strip_comment_lines(source);
+    let apply = format!("{K}_apply");
+    let mut missing = vec![];
+    if !code.contains("support::probe(") {
+        missing.push("support::probe(");
+    }
+    if !code.contains("kind: Job") {
+        missing.push("a Job manifest");
+    }
+    if !code.contains(&apply) {
+        missing.push("a kubectl apply of the Job");
+    }
+    missing
+}
+
+#[test]
+fn every_converted_probe_file_keeps_its_job_canary() {
+    for stem in PROBE_CONVERTED {
+        let text = std::fs::read_to_string(e2e_root().join(format!("tests/{stem}.rs"))).unwrap();
+        let missing = missing_canary_parts(&text);
+        assert!(missing.is_empty(), "{stem}.rs routes probes through support::probe but lost: {missing:?}");
+    }
+}
+
+#[test]
+fn the_canary_scan_flags_a_missing_job_and_ignores_comments() {
+    let ok = format!("fn r() {{ support::probe(&s, &sc, &[], || job()); }}\nconst M: &str = \"kind: Job\";\nfn j() {{ {K}_apply(M); }}");
+    assert!(missing_canary_parts(&ok).is_empty());
+    let no_job = "fn r() { support::probe(&s, &sc, &[], || Ok(String::new())); }";
+    assert_eq!(missing_canary_parts(no_job).len(), 2);
+    let only_comments = "// support::probe(\n// kind: Job\n";
+    assert_eq!(missing_canary_parts(only_comments).len(), 3);
+}
+
 #[test]
 fn every_name_in_the_data_files_is_an_existing_file() {
     let all = all_stems();

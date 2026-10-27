@@ -1084,6 +1084,13 @@ fn probe_manifest(name: &str, labelled: bool, script: &str, with_token: bool) ->
 /// Runs a probe Job. `token`, when given, reaches the script only as `$PROBE_TOKEN` from a Secret
 /// named like the Job (never embedded in the Job spec); both are deleted when the probe ends.
 fn run_probe(name: &str, labelled: bool, script: &str, token: Option<&str>) -> Result<String> {
+    let labels: &[(&str, &str)] = if labelled { &[("kubeclaw.io/workload", "true")] } else { &[] };
+    let spec = support::ProbeSpec::curl(labels, true);
+    let env: Vec<(&str, &str)> = token.map(|t| ("PROBE_TOKEN", t)).into_iter().collect();
+    support::probe(&spec, script, &env, || run_probe_job(name, labelled, script, token))
+}
+
+fn run_probe_job(name: &str, labelled: bool, script: &str, token: Option<&str>) -> Result<String> {
     let _ = kubectl(&[
         "delete",
         "job",
