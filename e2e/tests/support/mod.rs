@@ -22,7 +22,17 @@ pub use backend::{
 
 mod adoption;
 mod seed_host;
-pub use seed_host::{credential_from_logs, host_seed_argv};
+
+/// The e2e Postgres credentials, in one place: the in-cluster URL the seed argv builders carry and the loopback URL of a port-forward.
+const E2E_PG_CREDENTIALS: &str = "kubeclaw:kubeclaw-e2e-password";
+fn pg_url_in_cluster() -> String {
+    format!("postgres://{E2E_PG_CREDENTIALS}@postgres.{NAMESPACE}.svc.cluster.local:5432/kubeclaw")
+}
+pub(crate) fn pg_url_host(local_port: u16) -> String {
+    format!("postgres://{E2E_PG_CREDENTIALS}@127.0.0.1:{local_port}/kubeclaw")
+}
+#[allow(unused_imports)]
+pub use seed_host::{credential_from_logs, forward_needs_recreate, host_seed_argv};
 #[allow(unused_imports)]
 pub use adoption::{adopt_needs_settle, keyring_adoption, BringUpReason, KeyringDecision, RolloutStatus, KEYRING_MARKER};
 
@@ -924,6 +934,13 @@ pub(crate) fn is_transient_pg_connect_error(output: &str) -> bool {
         .any(|needle| lower.contains(needle))
 }
 
+/// Every `seed_e2e_fixture*` variant ends here: the host runner (D13). The in-image pod path is `run_seed_pod`, used by exactly one
+/// canary (`seed_e2e_fixture_in_pod`, called from audit_admin.rs).
+fn run_seed(args: &[String]) -> Result<String> {
+    seed_host::run_seed_on_host(args)
+}
+
+
 /// Runs one `seed-e2e-fixture` Pod (named `pod_name`, with `args` as the
 /// `kubeclaw-coordinator` argv) and returns the printed channel credential.
 /// Shared by every `seed_e2e_fixture*` variant.
@@ -934,12 +951,6 @@ pub(crate) fn is_transient_pg_connect_error(output: &str) -> bool {
 /// (stdout and stderr of the container), delete. A failure whose logs match
 /// `is_transient_pg_connect_error` is retried (3 attempts, 2 s apart);
 /// every other failure bails immediately with the captured logs.
-/// Every `seed_e2e_fixture*` variant ends here: the host runner (D13). The in-image pod path is `run_seed_pod`, used by exactly one
-/// canary (`seed_e2e_fixture_in_pod`, called from audit_admin.rs).
-fn run_seed(_pod_name: &str, args: &[String]) -> Result<String> {
-    seed_host::run_seed_on_host(args)
-}
-
 fn run_seed_pod(pod_name: &str, args: &[String]) -> Result<String> {
     const ATTEMPTS: usize = 3;
     let mut last = String::new();
@@ -1130,7 +1141,7 @@ fn seed_args(
     let mut args: Vec<String> = vec![
         "seed-e2e-fixture".into(),
         "--database-url".into(),
-        format!("postgres://kubeclaw:kubeclaw-e2e-password@postgres.{NAMESPACE}.svc.cluster.local:5432/kubeclaw"),
+        pg_url_in_cluster(),
         "--channel-instance-id".into(),
         channel_instance_id.into(),
         "--channel-type".into(),
@@ -1156,7 +1167,7 @@ pub fn seed_e2e_fixture(
     grant_tools: &[&str],
     register_tools: &[(&str, &str, &str)],
 ) -> Result<String> {
-    run_seed(&format!("seed-{channel_instance_id}"), &seed_args(channel_instance_id, principal_username, grant_tools, register_tools))
+    run_seed(&seed_args(channel_instance_id, principal_username, grant_tools, register_tools))
 }
 
 /// The canary: the identical fixture shape as `seed_e2e_fixture`, but through the one-shot Pod in the coordinator image, so the
@@ -1184,7 +1195,7 @@ pub fn seed_e2e_fixture_with_workspace_tool(
     let mut args: Vec<String> = vec![
         "seed-e2e-fixture".into(),
         "--database-url".into(),
-        format!("postgres://kubeclaw:kubeclaw-e2e-password@postgres.{NAMESPACE}.svc.cluster.local:5432/kubeclaw"),
+        pg_url_in_cluster(),
         "--channel-instance-id".into(),
         channel_instance_id.into(),
         "--channel-type".into(),
@@ -1204,7 +1215,7 @@ pub fn seed_e2e_fixture_with_workspace_tool(
         args.push("--workspace-tool".into());
         args.push((*name).into());
     }
-    run_seed(&format!("seed-{channel_instance_id}"), &args)
+    run_seed(&args)
 }
 
 /// Same shape as `seed_e2e_fixture`, plus a per-tool `resources` JSONB
@@ -1229,7 +1240,7 @@ pub fn seed_e2e_fixture_with_tool_resources(
     let mut args: Vec<String> = vec![
         "seed-e2e-fixture".into(),
         "--database-url".into(),
-        format!("postgres://kubeclaw:kubeclaw-e2e-password@postgres.{NAMESPACE}.svc.cluster.local:5432/kubeclaw"),
+        pg_url_in_cluster(),
         "--channel-instance-id".into(),
         channel_instance_id.into(),
         "--channel-type".into(),
@@ -1247,7 +1258,7 @@ pub fn seed_e2e_fixture_with_tool_resources(
         args.push("--register-tool-resources".into());
         args.push(format!("{name}:{resources_json}"));
     }
-    run_seed(&format!("seed-{channel_instance_id}"), &args)
+    run_seed(&args)
 }
 
 /// Same shape as `seed_e2e_fixture`, plus a `capability_manifest` row per
@@ -1307,7 +1318,7 @@ pub fn seed_e2e_fixture_with_capability_and_type(
     let mut args: Vec<String> = vec![
         "seed-e2e-fixture".into(),
         "--database-url".into(),
-        format!("postgres://kubeclaw:kubeclaw-e2e-password@postgres.{NAMESPACE}.svc.cluster.local:5432/kubeclaw"),
+        pg_url_in_cluster(),
         "--channel-instance-id".into(),
         channel_instance_id.into(),
         "--channel-type".into(),
@@ -1326,7 +1337,7 @@ pub fn seed_e2e_fixture_with_capability_and_type(
     for a in extra_args {
         args.push((*a).to_string());
     }
-    run_seed(&format!("seed-{channel_instance_id}"), &args)
+    run_seed(&args)
 }
 
 /// Same shape as `seed_e2e_fixture_with_capability`, but `--channel-type
@@ -1352,7 +1363,7 @@ pub fn seed_e2e_fixture_web_channel(
     let mut args: Vec<String> = vec![
         "seed-e2e-fixture".into(),
         "--database-url".into(),
-        format!("postgres://kubeclaw:kubeclaw-e2e-password@postgres.{NAMESPACE}.svc.cluster.local:5432/kubeclaw"),
+        pg_url_in_cluster(),
         "--channel-instance-id".into(),
         channel_instance_id.into(),
         "--channel-type".into(),
@@ -1364,7 +1375,7 @@ pub fn seed_e2e_fixture_web_channel(
         args.push("--register-capability".into());
         args.push(format!("{name}:{endpoint}:{}", hooks.join(",")));
     }
-    run_seed(&format!("seed-{channel_instance_id}"), &args)
+    run_seed(&args)
 }
 
 /// Same shape as `seed_e2e_fixture_web_channel`, but `--channel-type
@@ -1388,7 +1399,7 @@ pub fn seed_e2e_fixture_matrix_channel(
     let args: Vec<String> = vec![
         "seed-e2e-fixture".into(),
         "--database-url".into(),
-        format!("postgres://kubeclaw:kubeclaw-e2e-password@postgres.{NAMESPACE}.svc.cluster.local:5432/kubeclaw"),
+        pg_url_in_cluster(),
         "--channel-instance-id".into(),
         channel_instance_id.into(),
         "--channel-type".into(),
@@ -1396,7 +1407,7 @@ pub fn seed_e2e_fixture_matrix_channel(
         "--principal-username".into(),
         principal_username.into(),
     ];
-    run_seed(&format!("seed-{channel_instance_id}"), &args)
+    run_seed(&args)
 }
 
 /// Merge-patches one key into an existing Secret's `stringData` -- the
@@ -1462,6 +1473,13 @@ pub struct PortForward {
 impl PortForward {
     pub fn pid(&self) -> u32 {
         self.child.id()
+    }
+
+    /// True when the kubectl child has exited or its local port no longer accepts a connection.
+    pub fn is_dead(&mut self) -> bool {
+        let exited = !matches!(self.child.try_wait(), Ok(None));
+        let connects = std::net::TcpStream::connect(("127.0.0.1", self.local_port)).is_ok();
+        forward_needs_recreate(exited, connects)
     }
 
     pub fn start(service: &str, remote_port: u16) -> Result<PortForward> {
@@ -1954,10 +1972,7 @@ pub fn mint_channel_token_via_cli(
     workload: &str,
 ) -> Result<MintedChannelToken> {
     let pg_pf = PortForward::start("postgres", 5432)?;
-    let database_url = format!(
-        "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
-        pg_pf.local_port
-    );
+    let database_url = pg_url_host(pg_pf.local_port);
     // Idempotent re-seed: `--if-missing` leaves an admin a prior run created
     // untouched (same fixed password per caller), so no SQL delete is needed.
     seed_local_admin_if_missing(&database_url, admin_username, admin_password)
@@ -3059,10 +3074,7 @@ pub struct AdminSession {
 pub fn admin_session(username: &str, password: &str) -> Result<AdminSession> {
     ensure_control_plane()?;
     let pg_pf = PortForward::start("postgres", 5432)?;
-    let database_url = format!(
-        "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
-        pg_pf.local_port
-    );
+    let database_url = pg_url_host(pg_pf.local_port);
     // Idempotent re-run: a prior run may have left this admin behind (fixed
     // password per caller), so `--if-missing` rather than a SQL delete.
     seed_local_admin_if_missing(&database_url, username, password)?;

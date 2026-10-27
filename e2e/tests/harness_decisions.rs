@@ -1,6 +1,6 @@
 //! Pure decision functions of the e2e support code, tested without a cluster (docs/specs/2026-10-27-v2-test-speed.md section 8).
 use support::{
-    adopt_needs_settle, credential_from_logs, current_exe_stem, exe_stem_of, host_seed_argv, is_backend_owner, keyring_adoption, should_heal, BringUpReason, KeyringDecision, RolloutStatus,
+    adopt_needs_settle, credential_from_logs, current_exe_stem, exe_stem_of, forward_needs_recreate, host_seed_argv, is_backend_owner, keyring_adoption, should_heal, BringUpReason, KeyringDecision, RolloutStatus,
     BACKEND_OWNER_BINARIES,
 };
 
@@ -142,6 +142,23 @@ fn host_seed_argv_swaps_only_the_database_url() {
 fn the_credential_is_the_channel_credential_line() {
     assert_eq!(credential_from_logs("noise\nCHANNEL_CREDENTIAL= abc123 \nmore").unwrap(), "abc123");
     assert!(credential_from_logs("no credential here").is_err());
+    assert!(credential_from_logs("CHANNEL_CREDENTIAL=\n").is_err(), "an empty credential is not a credential");
+    assert!(credential_from_logs("CHANNEL_CREDENTIAL=   \n").is_err());
+    assert_eq!(credential_from_logs("  \tCHANNEL_CREDENTIAL=tok").unwrap(), "tok", "leading whitespace is tolerated");
+}
+
+#[test]
+fn a_trailing_database_url_flag_without_a_value_is_left_alone() {
+    let args: Vec<String> = ["seed-e2e-fixture", "--database-url"].map(String::from).to_vec();
+    assert_eq!(host_seed_argv(&args, "postgres://h"), args);
+}
+
+#[test]
+fn a_port_forward_is_recreated_only_when_dead() {
+    assert!(!forward_needs_recreate(false, true), "a healthy forward must be kept");
+    assert!(forward_needs_recreate(true, true));
+    assert!(forward_needs_recreate(false, false));
+    assert!(forward_needs_recreate(true, false));
 }
 
 #[test]
@@ -151,6 +168,8 @@ fn the_gate_variable_is_set_on_the_host_child_only() {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let host = std::fs::read_to_string(root.join("tests/support/seed_host.rs")).unwrap();
     assert!(host.contains(".env(\"KUBECLAW_ALLOW_SEED_FIXTURE\", \"1\")"));
+    let modrs = std::fs::read_to_string(root.join("tests/support/mod.rs")).unwrap();
+    assert!(modrs.contains("\"--env=KUBECLAW_ALLOW_SEED_FIXTURE=1\""), "the canary pod path must keep setting the gate in the pod");
     for dir in ["manifests", "../deploy"] {
         let mut stack = vec![root.join(dir)];
         while let Some(p) = stack.pop() {

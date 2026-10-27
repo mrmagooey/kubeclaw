@@ -352,6 +352,15 @@ impl Shim {
 echo "cargo $*" >> "$SHIM_LOG"
 stem=""; prev=""
 for a in "$@"; do [ "$prev" = --test ] && stem="$a"; prev="$a"; done
+if [ -n "$KUBECLAW_E2E_RUN_DIR" ]; then
+  for p in $(cat "$SHIM_DIR/watch" "$SHIM_DIR/planted" 2>/dev/null); do
+    if [ -n "$(tr -d '\0' < /proc/$p/cmdline 2>/dev/null)" ]; then echo "pf-alive-at-cargo $p" >> "$SHIM_LOG"; else echo "pf-dead-at-cargo $p" >> "$SHIM_LOG"; fi
+  done
+  if [ -e "$SHIM_DIR/plant" ]; then
+    bash -c 'exec -a "@K@ --context kubeclaw-v2 port-forward" sleep 60' >/dev/null 2>&1 &
+    echo $! >> "$KUBECLAW_E2E_RUN_DIR/port-forward.pids"; echo "$!" >> "$SHIM_DIR/planted"
+  fi
+fi
 planf="$SHIM_DIR/plan.$stem"
 step=$(head -n1 "$planf" 2>/dev/null); sed -i 1d "$planf" 2>/dev/null
 case "$step" in
@@ -369,7 +378,7 @@ case "$*" in *use-context*) echo "UNEXPECTED $*" >> "$SHIM_LOG"; exit 99 ;; esac
 if [ -e "$SHIM_DIR/api-down" ]; then echo "The connection to the server 127.0.0.1:8443 was refused" >&2; exit 1; fi
 exit 0
 "#;
-        for (name, body) in [("cargo", cargo.to_string()), (K, kubectl.replace("@K@", K))] {
+        for (name, body) in [("cargo", cargo.replace("@K@", K)), (K, kubectl.replace("@K@", K))] {
             let p = dir.join(name);
             std::fs::write(&p, body).unwrap();
             use std::os::unix::fs::PermissionsExt;
@@ -631,4 +640,73 @@ fn the_first_not_ready_file_ends_the_cluster_section_at_once() {
     assert!(t0.elapsed().as_secs() < 8, "only one readiness timeout (3 s in fast mode) may be spent: {:?}", t0.elapsed());
     assert!(String::from_utf8_lossy(&out.stdout).contains(&format!("--resume {dir}")));
     assert_eq!(out.status.code(), Some(1));
+}
+
+
+// ---------- recorded port-forwards are reaped (R-16) ----------
+
+fn spawn_orphan_forward() -> std::process::Child {
+    // argv[0] carries the whole client-looking command line, which is what harness_stop_port_forwards matches before it kills.
+    Command::new("bash").args(["-c", &format!("exec -a '{K} --context kubeclaw-v2 port-forward' sleep 60")]).spawn().unwrap()
+}
+
+fn alive(pid: u32) -> bool {
+    std::fs::read(format!("/proc/{pid}/cmdline")).map(|b| !b.is_empty()).unwrap_or(false)
+}
+
+fn wait_dead(pid: u32) -> bool {
+    for _ in 0..50 {
+        if !alive(pid) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
+}
+
+fn run_dir(s: &Shim) -> PathBuf {
+    let d = s.dir.join("run");
+    std::fs::create_dir_all(&d).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    d
+}
+
+#[test]
+fn recorded_port_forwards_are_reaped_before_the_first_file_and_after_every_file_even_a_failing_one() {
+    let s = Shim::new();
+    let rd = run_dir(&s);
+    let mut pre = spawn_orphan_forward();
+    std::fs::write(rd.join("port-forward.pids"), format!("{}\n", pre.id())).unwrap();
+    std::fs::write(s.dir.join("watch"), format!("{}\n", pre.id())).unwrap();
+    std::fs::write(s.dir.join("plant"), "").unwrap();
+    s.plan("turn", &["build-fail"]);
+    s.plan("egress", &["pass"]);
+    let out = s.run_with(&[], &["--tier", "files", "turn", "egress"], &[("KUBECLAW_E2E_RUN_DIR", rd.to_str().unwrap())], None);
+    let _ = pre.wait();
+    let log = s.log();
+    assert!(log.contains(&format!("pf-dead-at-cargo {}", pre.id())), "the pre-existing orphan must be gone before the first cargo run: {log}");
+    assert!(!log.contains("pf-alive-at-cargo"), "a forward from an earlier file survived into the next file: {log}");
+    let planted: Vec<u32> = std::fs::read_to_string(s.dir.join("planted")).unwrap().lines().map(|l| l.trim().parse().unwrap()).collect();
+    assert_eq!(planted.len(), 2, "{log}");
+    for p in planted {
+        assert!(wait_dead(p), "forward {p} planted during a file was not reaped: {}", String::from_utf8_lossy(&out.stdout));
+    }
+}
+
+#[test]
+fn the_reap_runs_on_the_exit_path_with_no_file_run_and_a_dry_run_leaves_forwards_alone() {
+    let s = Shim::new();
+    let rd = run_dir(&s);
+    let mut orphan = spawn_orphan_forward();
+    std::fs::write(rd.join("port-forward.pids"), format!("{}\n", orphan.id())).unwrap();
+    let envs = [("KUBECLAW_E2E_RUN_DIR", rd.to_str().unwrap())];
+    let dry = s.run_with(&["--dry-run"], &["--tier", "files", "turn"], &envs, None);
+    assert_eq!(dry.status.code(), Some(0));
+    assert!(alive(orphan.id()), "--dry-run must not reap");
+    // a no-cluster-only run reaps at start and on the EXIT trap
+    let out = s.run_with(&[], &["--tier", "files", "harness_safety"], &envs, None);
+    assert_eq!(out.status.code(), Some(0));
+    let _ = orphan.wait();
+    assert!(!alive(orphan.id()));
 }

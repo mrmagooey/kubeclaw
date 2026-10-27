@@ -16,6 +16,10 @@
 # selection; its changed paths come from GATE_CHANGED_PATHS (newline separated) when set, else the diff of the working tree against
 # `git merge-base <base-ref> HEAD` (no rename detection) plus untracked files. The exit status is 0 only when every selected file is ok.
 # Every kubectl call is pinned to the harness context (harness-lib.sh); this script never switches the current-context.
+# Port-forwards: the harness records every `kubectl port-forward` a test starts in port-forward.pids. One file runs at a time, so after each
+# file (and once before the first, and on every exit path incl. Ctrl-C/TERM) harness_stop_port_forwards reaps what is still recorded.
+# Concurrent ad-hoc e2e runs on the same uid and kube context are therefore UNSUPPORTED: the gate kills their recorded port-forwards.
+# --dry-run exits before anything runs and never reaps (harness-lib's dry_run/do_destructive would only print, too).
 # No `set -e` (unlike the sibling scripts) on purpose: a failing test file must not stop the run; every status is checked explicitly.
 set -uo pipefail
 set -f   # token lists from the map are expanded unquoted; they must never glob against the cwd
@@ -179,6 +183,12 @@ else
   mkdir -p "$OUT"
 fi
 touch "${OUT}/summary.txt"
+# A subshell: harness_stop_port_forwards `exit`s on an unsafe run dir, which must not end the gate from inside a file's bookkeeping.
+reap_port_forwards() { ( harness_stop_port_forwards ) || true; }
+trap reap_port_forwards EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+reap_port_forwards
 echo "gate output: ${OUT}"
 print_selection
 
@@ -235,6 +245,7 @@ run_stem() {
     t0=$SECONDS
     ( cd "${SCRIPT_DIR}" && cargo test --test "$stem" -- --test-threads=1 ) >"$log" 2>&1
     rc=$?
+    reap_port_forwards
     secs=$((SECONDS - t0)); le="$(load1)"; counts="$(sum_results "$log")"
     if [ "$rc" -eq 0 ]; then
       status=ok; [ "$flaky" -eq 1 ] && status=FLAKY_LOAD
