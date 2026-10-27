@@ -126,7 +126,7 @@ fn parse_probe(name: &str, logs: &str) -> Result<Probe> {
             location = Some(line["location:".len()..].trim().to_string());
         }
     }
-    let status = status.ok_or_else(|| anyhow!("HARNESS_BROKEN: probe Job {name} produced no STATUS= line: {logs}"))?;
+    let status = status.ok_or_else(|| anyhow!("HARNESS_BROKEN: probe {name} produced no STATUS= line: {logs}"))?;
     Ok(Probe { status, location, body })
 }
 
@@ -138,8 +138,7 @@ fn run_probe(label: &str, url: &str, token: Option<&str>) -> Result<Probe> {
 }
 
 fn run_probe_job_logs(name: &str, url: &str, token: Option<&str>) -> Result<String> {
-    let name = name.to_string();
-    let _guard = JobGuard(name.clone());
+    let _guard = JobGuard(name.to_string());
     let _ = kubectl_cmd().args(["delete", "job", &name, "-n", NAMESPACE, "--ignore-not-found", "--wait=true", "--timeout=30s"]).output();
     kubectl_apply(&probe_manifest(&name, url, token))?;
     wait_for_job(&name, Duration::from_secs(90))?;

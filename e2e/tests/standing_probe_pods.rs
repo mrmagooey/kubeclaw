@@ -106,7 +106,7 @@ fn a_script_exit_is_contained_and_the_sentinel_is_still_reached() {
 
 #[test]
 fn yaml_dq_round_trips_through_a_yaml_double_quoted_scalar() {
-    let raw = "a \"q\" \\ back\nnl\rcr\ttab 'sq' %{http_code}";
+    let raw = "a \"q\" \\ back\nnl\rcr\ttab 'sq' %{http_code} literal \\n two chars, sub $(echo x) `y` $?";
     let doc = format!("command: [\"/bin/sh\", \"-c\", \"{}\"]\n", support::yaml_dq(raw));
     let v: serde_yaml::Value = serde_yaml::from_str(&doc).unwrap();
     assert_eq!(v["command"][2].as_str().unwrap(), raw);

@@ -131,8 +131,7 @@ fn run_probe(label: &str, proxy_url: &str, target: &str) -> Result<Probe> {
 }
 
 fn run_probe_job_logs(name: &str, proxy_url: &str, target: &str) -> Result<String> {
-    let name = name.to_string();
-    let _guard = JobGuard(name.clone());
+    let _guard = JobGuard(name.to_string());
     let _ = kubectl_cmd().args(["delete", "job", &name, "-n", NAMESPACE, "--ignore-not-found", "--wait=true", "--timeout=30s"]).output();
     let manifest = probe_manifest(&name, proxy_url, target);
     kubectl_apply(&manifest)?;

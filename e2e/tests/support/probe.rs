@@ -176,7 +176,8 @@ pub fn exec_command(pod: &str, env: &[(&str, &str)], script: &str, bound_secs: u
 
 /// Turns an exec's raw result into the probe text. Err (never Ok) when the exec itself failed: exit 124 (`timeout` killed it) or no
 /// [`DONE_SENTINEL`] in stdout. A script that ended non-zero but reached the sentinel is Ok: its status travels through its own output.
-/// The sentinel line is stripped; stderr is appended after stdout as a Job's log would carry both.
+/// The sentinel line is stripped. stderr is appended AFTER stdout, not interleaved as in a Job log, so a script whose parser takes everything
+/// after a marker (`BODY=`) depends on its commands (`curl -s`, `head`) being silent on stderr.
 pub fn parse_exec_output(stdout: &str, stderr: &str, exit_code: Option<i32>) -> Result<String> {
     if exit_code == Some(124) {
         bail!("probe exec timed out and was killed (exit 124); partial output: {stdout}{stderr}");

@@ -363,7 +363,7 @@ fn probe_status_code(job_name: &str, url: &str, token: Option<&str>) -> Result<u
         .find_map(|l| l.strip_prefix("STATUS="))
         .and_then(|s| s.trim().parse().ok())
         .ok_or_else(|| {
-            anyhow!("HARNESS_BROKEN: probe Job {job_name} produced no STATUS= line: {logs}")
+            anyhow!("HARNESS_BROKEN: probe {job_name} produced no STATUS= line: {logs}")
         })
 }
 
@@ -371,10 +371,7 @@ fn broker_url(path: &str) -> String {
     format!("http://broker.{NAMESPACE}.svc.cluster.local:8443{path}")
 }
 
-/// Same as `probe_status_code`, but also captures the response body (up to
-/// its first line, which is all the happy-path content check below needs)
-/// so a 2xx can be tied to the fixture that actually produced it, not just
-/// trusted at face value.
+/// The raw script `sh -c` receives for `probe_status_and_body`.
 fn body_probe_script(url: &str, token: Option<&str>) -> String {
     let header_flag = token
         .map(|t| format!("-H 'x-kubeclaw-token: {t}'"))
@@ -384,6 +381,10 @@ fn body_probe_script(url: &str, token: Option<&str>) -> String {
     )
 }
 
+/// Same as `probe_status_code`, but also captures the response body (up to
+/// its first line, which is all the happy-path content check below needs)
+/// so a 2xx can be tied to the fixture that actually produced it, not just
+/// trusted at face value.
 fn probe_status_and_body(job_name: &str, url: &str, token: Option<&str>) -> Result<(u16, String)> {
     let script = body_probe_script(url, token);
     let logs = support::probe(&probe_spec(), &script, &[], || {
@@ -392,6 +393,7 @@ fn probe_status_and_body(job_name: &str, url: &str, token: Option<&str>) -> Resu
     parse_status_and_body(job_name, &logs)
 }
 
+/// The Job path of `probe_status_and_body`: runs the probe Job to completion and returns its log.
 fn probe_body_job_logs(job_name: &str, script: &str) -> Result<String> {
     delete_if_exists("job", job_name);
     let script = support::yaml_dq(script);
@@ -439,7 +441,7 @@ fn parse_status_and_body(job_name: &str, logs: &str) -> Result<(u16, String)> {
         .find_map(|l| l.strip_prefix("STATUS="))
         .and_then(|s| s.trim().parse().ok())
         .ok_or_else(|| {
-            anyhow!("HARNESS_BROKEN: probe Job {job_name} produced no STATUS= line: {logs}")
+            anyhow!("HARNESS_BROKEN: probe {job_name} produced no STATUS= line: {logs}")
         })?;
     let body = logs
         .lines()
@@ -845,4 +847,15 @@ fn broker_refuses_to_start_without_declared_internal_ranges() -> Result<()> {
 fn job_script_equals_the_exec_script() {
     let m: serde_yaml::Value = serde_yaml::from_str(&probe_manifest("n", "http://b:8443/x", Some("tok"))).unwrap();
     assert_eq!(m["spec"]["template"]["spec"]["containers"][0]["command"][2].as_str().unwrap(), probe_script("http://b:8443/x", Some("tok")));
+}
+
+/// Non-cluster: the body probe Job's `sh -c` argument is exactly the raw script the exec path sends.
+#[test]
+fn body_job_script_equals_the_exec_script() {
+    let script = body_probe_script("http://b:8443/x", Some("tok"));
+    assert!(script.contains("-w '\nSTATUS="));
+    // probe_body_job_logs applies the manifest; assert the escape round-trip it uses
+    let doc = format!("command: [\"/bin/sh\", \"-c\", \"{}\"]\n", support::yaml_dq(&script));
+    let v: serde_yaml::Value = serde_yaml::from_str(&doc).unwrap();
+    assert_eq!(v["command"][2].as_str().unwrap(), script);
 }
