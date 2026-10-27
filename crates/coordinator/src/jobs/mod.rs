@@ -67,12 +67,12 @@ pub struct ToolManifestRow {
     /// operator ceiling is applied when the Job spec is built.
     #[serde(default)]
     pub scratch_mib: Option<i32>,
-    /// `tool_manifest.run_as_*` (docs/specs/2026-10-27-v2-tool-pod-small.md M1): the non-root ids the Job runs as; `None` =
-    /// 65532:65532.
+    /// `tool_manifest.run_as_*` (docs/specs/2026-10-27-v2-tool-pod-small.md M1): the non-root ids the Job runs as;
+    /// `None` = 65532:65532.
     #[serde(default)]
     pub run_as: Option<kubeclaw_store::registry::RunAs>,
-    /// `tool_manifest.shm_mib` (same spec): MiB of memory-backed `/dev/shm`; `None` = no volume. The operator ceiling is applied
-    /// when the Job spec is built.
+    /// `tool_manifest.shm_mib` (same spec): MiB of memory-backed `/dev/shm`; `None` = no volume. The operator ceiling is
+    /// applied when the Job spec is built.
     #[serde(default)]
     pub shm_mib: Option<i32>,
 }

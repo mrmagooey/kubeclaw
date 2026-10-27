@@ -169,8 +169,11 @@ pub struct BackgroundDecl {
     pub deadline_seconds: u32,
 }
 
-/// A tool's `run_as: { uid, gid }` declaration (docs/specs/2026-10-27-v2-tool-pod-small.md M1): the non-root ids the Job
-/// runs as, with `fsGroup` following the gid. Both are required and at least 1 (the schema and the table CHECKs).
+/// A tool's `run_as: { uid, gid }` declaration (docs/specs/2026-10-27-v2-tool-pod-small.md M1): the non-root ids the
+/// Job runs as, with `fsGroup` following the gid. Both are required and at least 1 (the schema and the table CHECKs).
+///
+/// The cap is deliberate end to end: `u32` here, an `INTEGER` column and the schema maximum of 2147483647 all agree.
+/// That is below Kubernetes' int64 ids, and it keeps the `ping_group_range` of "0 2147483647" covering every gid.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RunAs {
@@ -178,8 +181,8 @@ pub struct RunAs {
     pub gid: u32,
 }
 
-/// The folded `run_as` column (`{"uid": n, "gid": n}` or NULL). A value that does not parse or carries a zero id (a hand
-/// edit that bypassed the CHECK) is ignored with a WARN: the Job then runs as 65532, never at a higher privilege.
+/// The folded `run_as` column (`{"uid": n, "gid": n}` or NULL). A value that does not parse or carries a zero id (a
+/// hand edit that bypassed the CHECK) is ignored with a WARN: the Job then runs as 65532, never at a higher privilege.
 pub fn run_as_from_db(tool: &str, v: Option<serde_json::Value>) -> Option<RunAs> {
     let v = v?;
     match serde_json::from_value::<RunAs>(v.clone()) {
@@ -221,11 +224,12 @@ pub struct ToolManifest {
     /// Stored as submitted; the operator ceiling is applied at dispatch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scratch_mib: Option<u32>,
-    /// `run_as` (docs/specs/2026-10-27-v2-tool-pod-small.md 4.1): the non-root uid and gid the Job runs as; absent = 65532:65532.
+    /// `run_as` (docs/specs/2026-10-27-v2-tool-pod-small.md 4.1): the non-root uid and gid the Job runs as; absent =
+    /// 65532:65532.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_as: Option<RunAs>,
-    /// `shm_mib` (same spec): MiB of memory-backed `/dev/shm`; absent = the runtime default. Stored as submitted; the operator
-    /// ceiling is applied at dispatch.
+    /// `shm_mib` (same spec): MiB of memory-backed `/dev/shm`; absent = the runtime default. Stored as submitted; the
+    /// operator ceiling is applied at dispatch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shm_mib: Option<u32>,
 }
@@ -576,6 +580,8 @@ fn tool_from_row(row: ToolRow) -> ToolManifest {
     }
 }
 
+// run_as_uid and run_as_gid are folded into one jsonb value: the 14 existing columns plus 2 would reach sqlx's 16-tuple
+// limit, so the fold keeps `ToolRow` at 16.
 const TOOL_COLUMNS: &str =
     "name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds, user_services, requires_approval, scratch_mib, \
      CASE WHEN run_as_uid IS NULL THEN NULL ELSE jsonb_build_object('uid', run_as_uid, 'gid', run_as_gid) END AS run_as, shm_mib";

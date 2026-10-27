@@ -345,7 +345,9 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
         r#"SELECT name, image, description, args_json_schema::text, credentials,
                   resources::text, timeout_seconds, needs_workspace, uses::text,
                   identity_claims::text, background_deadline_seconds, user_services, requires_approval, scratch_mib,
-                  (CASE WHEN run_as_uid IS NULL THEN NULL ELSE jsonb_build_object('uid', run_as_uid, 'gid', run_as_gid) END)::text,
+                  -- run_as_uid/gid are folded into one value: the 14 existing columns plus 2 reach sqlx's 16-tuple limit.
+                  (CASE WHEN run_as_uid IS NULL THEN NULL
+                        ELSE jsonb_build_object('uid', run_as_uid, 'gid', run_as_gid) END)::text,
                   shm_mib
            FROM tool_manifest"#,
     )

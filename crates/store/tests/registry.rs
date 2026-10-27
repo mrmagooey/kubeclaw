@@ -1157,6 +1157,15 @@ async fn a_tool_s_scratch_mib_round_trips_through_the_column_get_and_list_and_is
 #[tokio::test]
 async fn a_tool_s_run_as_and_shm_mib_round_trip_through_the_columns_get_and_list_and_are_omitted_when_absent() {
     let (pool, _c) = test_pool().await;
+    let read_cols = || async {
+        let cols: (Option<i32>, Option<i32>, Option<i32>) = sqlx::query_as(
+            "SELECT run_as_uid, run_as_gid, shm_mib FROM tool_manifest WHERE name = 'chromium'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        cols
+    };
     let mut m = a_tool("chromium", vec![]);
     m.run_as = Some(RunAs { uid: 1000, gid: 2000 });
     m.shm_mib = Some(512);
@@ -1167,12 +1176,7 @@ async fn a_tool_s_run_as_and_shm_mib_round_trip_through_the_columns_get_and_list
     let v = serde_json::to_value(&got).unwrap();
     assert_eq!(v["run_as"], serde_json::json!({"uid": 1000, "gid": 2000}), "GET shows the manifest shape");
     assert_eq!(v["shm_mib"], 512);
-    let cols: (Option<i32>, Option<i32>, Option<i32>) = sqlx::query_as(
-        "SELECT run_as_uid, run_as_gid, shm_mib FROM tool_manifest WHERE name = 'chromium'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let cols = read_cols().await;
     assert_eq!(cols, (Some(1000), Some(2000), Some(512)));
     let listed = list_tools(&pool).await.unwrap();
     let l = listed.iter().find(|t| t.name == "chromium").unwrap();
@@ -1183,12 +1187,7 @@ async fn a_tool_s_run_as_and_shm_mib_round_trip_through_the_columns_get_and_list
     assert_eq!(get_tool(&pool, "chromium").await.unwrap().unwrap().shm_mib, Some(65536));
     // Re-registering WITHOUT them clears the columns (the fields are the manifest's, not sticky), and GET omits the keys.
     put_tool(&pool, &a_tool("chromium", vec![])).await.unwrap();
-    let cols: (Option<i32>, Option<i32>, Option<i32>) = sqlx::query_as(
-        "SELECT run_as_uid, run_as_gid, shm_mib FROM tool_manifest WHERE name = 'chromium'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let cols = read_cols().await;
     assert_eq!(cols, (None, None, None));
     let got = get_tool(&pool, "chromium").await.unwrap().unwrap();
     assert_eq!((got.run_as, got.shm_mib), (None, None));
