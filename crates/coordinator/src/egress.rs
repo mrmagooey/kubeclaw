@@ -1,7 +1,7 @@
 //! Operator egress profiles (docs/specs/2026-10-26-v2-egress-profiles.md): the operator binds tool images, by exact
 //! `{name, image}`, to a named profile in a ConfigMap-mounted JSON file. A bound Job gains a label the operator's own
-//! NetworkPolicy selects, and optionally cluster DNS, ICMP echo, `NET_RAW` and a forced approval. KubeClaw never writes a
-//! NetworkPolicy (P2). The file is loaded once at startup (P3).
+//! NetworkPolicy selects, and optionally cluster DNS, ICMP echo, `NET_RAW` and a forced approval. KubeClaw never writes
+//! a NetworkPolicy (P2). The file is loaded once at startup (P3).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -10,7 +10,8 @@ use anyhow::Context;
 use kubeclaw_proto::{validate, SchemaKind};
 use serde::Deserialize;
 
-/// Which resolver a bound pod uses (P5/P6). `Restricted` is today's pinned `restricted-dns`; `Cluster` is `ClusterFirst`.
+/// Which resolver a bound pod uses (P5/P6). `Restricted` is today's pinned `restricted-dns`; `Cluster` is
+/// `ClusterFirst`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DnsMode {
@@ -33,6 +34,14 @@ impl DnsMode {
 pub enum Capability {
     #[serde(rename = "NET_RAW")]
     NetRaw,
+}
+
+impl Capability {
+    fn as_str(self) -> &'static str {
+        match self {
+            Capability::NetRaw => "NET_RAW",
+        }
+    }
 }
 
 /// One `{name, image}` binding (P4): the registered manifest's `name` AND its exact `image` string.
@@ -64,6 +73,13 @@ impl Profile {
     pub fn net_raw(&self) -> bool {
         self.capabilities.contains(&Capability::NetRaw)
     }
+}
+
+/// True when the image ends in `@sha256:` plus exactly 64 hex characters.
+fn digest_pinned(image: &str) -> bool {
+    image
+        .rsplit_once("@sha256:")
+        .is_some_and(|(_, d)| d.len() == 64 && d.bytes().all(|c| c.is_ascii_hexdigit()))
 }
 
 #[derive(Deserialize)]
@@ -98,9 +114,11 @@ impl EgressProfiles {
                 if let Some((other, image)) = bound.insert(b.name.as_str(), (p.name.as_str(), b.image.as_str())) {
                     if other != p.name {
                         anyhow::bail!(
-                            "tool '{}' is bound by two egress profiles ('{other}' and '{}')",
+                            "tool '{}' is bound by two egress profiles ('{other}' with image '{image}' and '{}' with \
+                             image '{}')",
                             b.name,
-                            p.name
+                            p.name,
+                            b.image
                         );
                     }
                     if image == b.image {
@@ -111,7 +129,12 @@ impl EgressProfiles {
                             b.image
                         );
                     }
-                    anyhow::bail!("egress profile '{}' binds tool '{}' to two images", p.name, b.name);
+                    anyhow::bail!(
+                        "egress profile '{}' binds tool '{}' to two images ('{image}' and '{}')",
+                        p.name,
+                        b.name,
+                        b.image
+                    );
                 }
             }
         }
@@ -141,7 +164,7 @@ impl EgressProfiles {
         self.profiles
             .iter()
             .flat_map(|p| p.tools.iter().map(move |b| (p, b)))
-            .filter(|(_, b)| !b.image.contains("@sha256:"))
+            .filter(|(_, b)| !digest_pinned(&b.image))
             .map(|(p, b)| {
                 format!(
                     "egress profile '{}' binds tool '{}' to image '{}' which is not digest-pinned (no @sha256:): a \
@@ -158,7 +181,7 @@ impl EgressProfiles {
             .iter()
             .map(|p| {
                 let tools: Vec<String> = p.tools.iter().map(|b| format!("{}={}", b.name, b.image)).collect();
-                let caps: Vec<&str> = p.capabilities.iter().map(|_| "NET_RAW").collect();
+                let caps: Vec<&str> = p.capabilities.iter().map(|c| c.as_str()).collect();
                 format!(
                     "egress profile name={} tools=[{}] dns={} capabilities=[{}] ping={} requires_approval={}",
                     p.name,
@@ -218,21 +241,29 @@ mod tests {
         let cases: Vec<(String, &str)> = vec![
             ("not json".to_string(), "not valid JSON"),
             ("{".to_string(), "not valid JSON"),
-            ("[]".to_string(), "egress profiles file failed validation"),
-            (json!({}).to_string(), "egress profiles file failed validation"),
-            (file(json!([nmap("Bad", "t", "i")])), "egress profiles file failed validation"),
-            (file(json!([{"name": "p", "tools": []}])), "egress profiles file failed validation"),
+            ("[]".to_string(), "is not of type \"object\""),
+            (json!({}).to_string(), "\"profiles\" is a required property"),
+            (file(json!([nmap("Bad", "t", "i")])), "\"Bad\" does not match"),
+            (file(json!([nmap("a".repeat(64).as_str(), "t", "i")])), "is longer than 63 characters"),
+            (file(json!([nmap("p", "T", "i")])), "\"T\" does not match"),
+            (file(json!([nmap("p", "t", "has space")])), "\"has space\" does not match"),
+            (file(json!([{"name": "p", "tools": []}])), "[] has less than 1 item"),
             (file(json!([{"name": "p", "tools": [{"name": "t", "image": "i"}], "capabilities": ["NET_ADMIN"]}])),
-             "egress profiles file failed validation"),
+             "\"NET_ADMIN\" is not one of"),
+            (file(json!([{"name": "p", "tools": [{"name": "t", "image": "i"}],
+                          "capabilities": ["NET_RAW", "NET_RAW"]}])),
+             "has non-unique elements"),
             (file(json!([{"name": "p", "tools": [{"name": "t", "image": "i"}], "dns": "public"}])),
-             "egress profiles file failed validation"),
+             "\"public\" is not one of"),
+            (file(json!([{"name": "p", "tools": [{"name": "t", "image": "i"}], "hostNetwork": true}])),
+             "('hostNetwork' was unexpected)"),
             (file(json!([nmap("p", "t", "i"), nmap("p", "u", "j")])), "egress profile name 'p' is listed twice"),
             (file(json!([nmap("p", "t", "i"), nmap("q", "t", "j")])),
-             "tool 't' is bound by two egress profiles ('p' and 'q')"),
+             "tool 't' is bound by two egress profiles ('p' with image 'i' and 'q' with image 'j')"),
             (file(json!([nmap("p", "t", "i"), nmap("q", "t", "i")])),
-             "tool 't' is bound by two egress profiles ('p' and 'q')"),
+             "tool 't' is bound by two egress profiles ('p' with image 'i' and 'q' with image 'i')"),
             (file(two_tools("i", "i")), "lists the binding {name: 't', image: 'i'} twice"),
-            (file(two_tools("i", "j")), "binds tool 't' to two images"),
+            (file(two_tools("i", "j")), "binds tool 't' to two images ('i' and 'j')"),
         ];
         for (raw, needle) in cases {
             let err = EgressProfiles::parse(&raw).expect_err(&raw).to_string();
@@ -277,6 +308,11 @@ mod tests {
             ]
         );
         assert!(EgressProfiles::default().digest_warnings().is_empty());
+        // An empty or short digest is not a pin.
+        for bad in ["x/y@sha256:", "x/y@sha256:abc", &format!("x/y@sha256:{}", "g".repeat(64))] {
+            let p = EgressProfiles::parse(&file(json!([nmap("p", "t", bad)]))).unwrap();
+            assert_eq!(p.digest_warnings().len(), 1, "{bad}");
+        }
     }
 
     #[test]

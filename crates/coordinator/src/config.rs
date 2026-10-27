@@ -59,7 +59,7 @@ pub struct CoordinatorConfig {
     /// `KUBECLAW_BROKER_PROXY_URL` (docs/specs/2026-10-25-v2-https-proxy.md H12): the broker's proxy listener. `None` = tool Jobs get no `HTTPS_PROXY`.
     pub broker_proxy_url: Option<ProxyAuthority>,
     /// `KUBECLAW_EGRESS_PROFILES_PATH` (docs/specs/2026-10-26-v2-egress-profiles.md P3): the ConfigMap-mounted profiles
-    /// file. `None` = no profiles (the feature is off). `main` loads it; a bad file aborts startup.
+    /// file. `None` = no profiles (the feature is off). `from_env` loads it; a bad file aborts startup.
     pub egress_profiles_path: Option<PathBuf>,
     /// The loaded `egress_profiles_path` file; empty when the variable is unset.
     pub egress_profiles: std::sync::Arc<crate::egress::EgressProfiles>,
@@ -249,8 +249,8 @@ pub fn parse_egress_profiles_path(raw: Option<&std::ffi::OsStr>) -> anyhow::Resu
     match raw {
         None => Ok(None),
         Some(r) if r.is_empty() => anyhow::bail!(
-            "KUBECLAW_EGRESS_PROFILES_PATH is set but empty; unset it to run without egress profiles, or give the path of \
-             the mounted profiles file"
+            "KUBECLAW_EGRESS_PROFILES_PATH is set but empty; unset it to run without egress profiles, or give the \
+             path of the mounted profiles file"
         ),
         Some(r) => Ok(Some(PathBuf::from(r))),
     }
@@ -367,7 +367,8 @@ impl CoordinatorConfig {
             .map_err(|_| anyhow::anyhow!("KUBECLAW_BROKER_ANTHROPIC_BASE_URL must be set"))?;
         let broker_anthropic_base_url = normalize_anthropic_base_url(&broker_anthropic_base_url)?;
         let broker_proxy_url = parse_broker_proxy_url(std::env::var_os("KUBECLAW_BROKER_PROXY_URL").as_deref())?;
-        let egress_profiles_path = parse_egress_profiles_path(std::env::var_os("KUBECLAW_EGRESS_PROFILES_PATH").as_deref())?;
+        let egress_profiles_path =
+            parse_egress_profiles_path(std::env::var_os("KUBECLAW_EGRESS_PROFILES_PATH").as_deref())?;
         let egress_profiles = std::sync::Arc::new(match &egress_profiles_path {
             Some(path) => crate::egress::EgressProfiles::load(path)?,
             None => crate::egress::EgressProfiles::default(),
@@ -961,17 +962,17 @@ mod tests {
             (
                 "twoprofiles.json",
                 file(serde_json::json!([{"name": "p", "tools": [t_i]}, {"name": "q", "tools": [t_i]}])),
-                "tool 't' is bound by two egress profiles",
+                "tool 't' is bound by two egress profiles ('p' with image 'i' and 'q' with image 'i')",
             ),
             (
                 "twice.json",
                 file(serde_json::json!([{"name": "p", "tools": [t_i, t_i]}])),
-                "twice",
+                "lists the binding {name: 't', image: 'i'} twice",
             ),
             (
                 "twoimages.json",
                 file(serde_json::json!([{"name": "p", "tools": [t_i, t_j]}])),
-                "binds tool 't' to two images",
+                "binds tool 't' to two images ('i' and 'j')",
             ),
         ];
         for (name, contents, needle) in cases {
