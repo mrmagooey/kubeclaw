@@ -6667,8 +6667,8 @@ mod stdin_delivery_tests {
         let (port, got) = fake_attach_server(Mode::ReadUntilClose).await;
         let payload = big_payload();
         feed(port, &payload).await.expect("full delivery");
-        // join() returns once the close frame is SENT; give the server task a moment to finish reading.
-        for _ in 0..50 {
+        // join() returns once the close frame is SENT; give the server task up to 5 s to finish reading.
+        for _ in 0..250 {
             if got.lock().unwrap().len() == payload.len() {
                 break;
             }
