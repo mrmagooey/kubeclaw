@@ -775,7 +775,7 @@ async fn an_image_mismatch_fails_before_any_prompt_and_runs_nothing() {
     assert!(approval_audit(&w.pool).await.is_empty(), "a mismatch is not an approval decision");
     let logs = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
     assert!(logs.contains("egress profile image mismatch: tool call refused"), "no WARN line");
-    // Positive control: the same world with the matching image runs `plain` (ungated) and prompts for `reg_gated`.
+    // Positive control: the same world with the matching image runs `plain` (ungated); `reg_gated` is tested below.
     let ok = world(vec![batch(vec![call("c1", "plain", json!({}))]), done()]).await;
     ok.jobs.set_egress_profiles(profiles(json!({"profiles": [
         {"name": "scan2", "tools": [{"name": "plain", "image": PLAIN_IMAGE}]}
@@ -802,4 +802,43 @@ async fn a_mismatched_background_tool_creates_no_task_and_no_prompt() {
         .await
         .unwrap();
     assert_eq!(tasks, 0, "no task row was queued");
+}
+
+fn tool_image(name: &str) -> String {
+    format!("registry.example/{name}@sha256:{}", "0".repeat(64))
+}
+
+/// Positive control for the mismatch test's zero-prompt assertion: the MATCHED image prompts exactly once.
+#[tokio::test]
+async fn a_matched_image_on_a_gated_tool_prompts_exactly_once() {
+    let w = world(vec![batch(vec![call("c1", "reg_gated", json!({}))]), done()]).await;
+    w.jobs.set_egress_profiles(profiles(json!({"profiles": [{
+        "name": "scan", "tools": [{"name": "reg_gated", "image": tool_image("reg_gated")}], "requires_approval": true
+    }]})));
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    let (code, text) = prompt(&w, 1).await;
+    assert!(text.contains("reg_gated"), "{text}");
+    assert_eq!(w.sink.prompts().len(), 1, "exactly one approval prompt");
+    assert_eq!(decide(&w, "c1", &code, Decision::Approve), Ok(()));
+    finish(&w, r).await;
+    assert_eq!(w.jobs.received().len(), 1);
+}
+
+/// Positive control for the background mismatch test's zero-task assertion: a MATCHED bg tool queues one task row.
+#[tokio::test]
+async fn a_matched_background_tool_queues_exactly_one_task_row() {
+    let w = world(vec![batch(vec![call("c1", "bg_gated", json!({"x": 1}))]), done()]).await;
+    w.jobs.set_egress_profiles(profiles(json!({"profiles": [{
+        "name": "scan", "tools": [{"name": "bg_gated", "image": tool_image("bg_gated")}]
+    }]})));
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    let (code, _) = prompt(&w, 1).await;
+    assert_eq!(decide(&w, "c1", &code, Decision::Approve), Ok(()));
+    finish(&w, r).await;
+    assert_eq!(w.jobs.started().len(), 1, "the background Job started");
+    let tasks: i64 = sqlx::query_scalar("SELECT count(*) FROM task WHERE source = 'job'")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(tasks, 1, "exactly one task row was queued");
 }
