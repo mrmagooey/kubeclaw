@@ -240,6 +240,28 @@ fn a_docs_only_diff_selects_the_no_cluster_set_and_nothing_else_not_even_smoke()
 fn an_empty_diff_selects_the_no_cluster_set_only() {
     let s = parse(&gate(&["--tier", "affected", "HEAD"], Some("")));
     assert!(s.cluster.is_empty());
+    assert_eq!(s.no_cluster.iter().cloned().collect::<BTreeSet<_>>(), no_cluster());
+}
+
+#[test]
+fn editing_a_no_cluster_test_file_does_not_add_the_smoke_set() {
+    for p in ["e2e/tests/docs_tool_scratch.rs", "e2e/tests/install_render.rs"] {
+        let s = parse(&gate(&["--tier", "affected", "HEAD"], Some(p)));
+        assert!(s.cluster.is_empty(), "{p}: {:?}", s.cluster);
+    }
+}
+
+#[test]
+fn an_unknown_base_ref_is_a_usage_error_not_an_empty_selection() {
+    let out = gate(&["--tier", "affected", "no-such-ref-xyz"], None);
+    assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown base ref"));
+}
+
+#[test]
+fn out_and_resume_together_are_refused() {
+    let out = gate(&["--out", "/tmp/a", "--resume", "/tmp/b", "--tier", "smoke"], None);
+    assert_eq!(out.status.code(), Some(2));
 }
 
 #[test]
@@ -331,7 +353,9 @@ for a in "$@"; do [ "$prev" = --test ] && stem="$a"; prev="$a"; done
 planf="$SHIM_DIR/plan.$stem"
 step=$(head -n1 "$planf" 2>/dev/null); sed -i 1d "$planf" 2>/dev/null
 case "$step" in
-  fail-refused) echo "error: The connection to the server 127.0.0.1:8443 was refused"; echo "test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured"; exit 101 ;;
+  build-fail) echo "error: could not compile \`kubeclaw-e2e\`"; exit 101 ;;
+  fail-outage) touch "$SHIM_DIR/api-down"; (sleep 1; rm -f "$SHIM_DIR/api-down") >/dev/null 2>&1 & echo "error: The connection to the server 127.0.0.1:8443 was refused"; echo "test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured"; exit 101 ;;
+  fail-refused) echo "error: connection refused (an assertion about blocked egress)"; echo "test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured"; exit 101 ;;
   fail-plain) echo "assertion failed: x"; echo "test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured"; exit 101 ;;
   fail-plain-highload) echo "20.00 20 20 1" > "$GATE_LOADAVG_FILE"; echo "assertion failed: y"; echo "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured"; exit 101 ;;
   *) echo "1.00 1 1 1" > "$GATE_LOADAVG_FILE"; echo "test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out"; exit 0 ;;
@@ -358,7 +382,28 @@ exit 0
     }
 
     fn run(&self, extra: &[&str], tier_args: &[&str]) -> Output {
-        let path = format!("{}:{}", self.dir.display(), std::env::var("PATH").unwrap());
+        self.run_with(extra, tier_args, &[], None)
+    }
+
+    /// A PATH holding the shims first and only the named real tools after them (so a tool can be absent).
+    fn bare_path(&self, with: &[&str]) -> String {
+        let bin = self.dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for tool in [
+            "bash", "grep", "awk", "sort", "comm", "cut", "sed", "date", "mkdir", "touch", "cat", "tail", "head", "wc", "basename", "dirname", "git", "tr",
+            "uniq", "sleep", "rm",
+        ] {
+            let real = std::env::var("PATH").unwrap().split(':').map(|d| Path::new(d).join(tool)).find(|p| p.exists()).unwrap();
+            let _ = std::os::unix::fs::symlink(real, bin.join(tool));
+        }
+        for shim in with {
+            let _ = std::os::unix::fs::symlink(self.dir.join(shim), bin.join(shim));
+        }
+        bin.display().to_string()
+    }
+
+    fn run_with(&self, extra: &[&str], tier_args: &[&str], envs: &[(&str, &str)], path_override: Option<String>) -> Output {
+        let path = path_override.unwrap_or_else(|| format!("{}:{}", self.dir.display(), std::env::var("PATH").unwrap()));
         let mut cmd = Command::new("bash");
         clear_gate_env(&mut cmd);
         // Each shim run owns its output directory (the default one is named by the second and would collide across parallel tests).
@@ -376,6 +421,7 @@ exit 0
             .env("GATE_TEST_FAST", "1")
             .env("GATE_LOADAVG_FILE", self.dir.join("loadavg"))
             .env_remove("KUBECLAW_E2E_PROFILE")
+            .envs(envs.iter().copied())
             .output()
             .unwrap()
     }
@@ -399,7 +445,7 @@ fn statuses(lines: &[String], stem: &str) -> Vec<String> {
 #[test]
 fn outage_text_is_retried_three_times_and_ends_outage() {
     let s = Shim::new();
-    s.plan("turn", &["fail-refused", "fail-refused", "fail-refused"]);
+    s.plan("turn", &["fail-outage", "fail-outage", "fail-outage"]);
     let out = s.run(&[], &["--tier", "files", "turn"]);
     let (_, lines) = summary_of(&out);
     assert_eq!(statuses(&lines, "turn"), ["OUTAGE", "OUTAGE", "OUTAGE"], "{lines:?}");
@@ -410,7 +456,7 @@ fn outage_text_is_retried_three_times_and_ends_outage() {
 #[test]
 fn outage_then_pass_is_ok() {
     let s = Shim::new();
-    s.plan("turn", &["fail-refused", "pass"]);
+    s.plan("turn", &["fail-outage", "pass"]);
     let out = s.run(&[], &["--tier", "files", "turn"]);
     let (_, lines) = summary_of(&out);
     assert_eq!(statuses(&lines, "turn"), ["OUTAGE", "ok"]);
@@ -490,4 +536,97 @@ fn resume_skips_ok_files_and_every_cluster_client_call_is_pinned_to_the_harness_
         assert!(!l.contains("use-context"));
     }
     assert!(!log.contains("UNEXPECTED"));
+}
+
+#[test]
+fn refused_text_with_a_ready_cluster_is_a_real_failure_not_an_outage() {
+    let s = Shim::new();
+    s.plan("turn", &["fail-refused", "pass"]);
+    let out = s.run(&[], &["--tier", "files", "turn"]);
+    let (_, lines) = summary_of(&out);
+    assert_eq!(statuses(&lines, "turn"), ["REAL_FAIL"], "{lines:?}");
+    assert_eq!(s.log().matches("cargo test --test turn").count(), 1);
+}
+
+#[test]
+fn a_load_limit_of_zero_disables_the_load_check_and_the_load_retry() {
+    let s = Shim::new();
+    std::fs::write(s.dir.join("loadavg"), "20.00 20 20 1\n").unwrap();
+    s.plan("turn", &["fail-plain-highload", "pass"]);
+    let out = s.run_with(&[], &["--tier", "files", "turn"], &[("GATE_MAX_LOAD", "0")], None);
+    let (_, lines) = summary_of(&out);
+    assert_eq!(statuses(&lines, "turn"), ["REAL_FAIL"], "{lines:?}");
+    assert_eq!(s.log().matches("cargo test --test turn").count(), 1);
+}
+
+#[test]
+fn a_build_failure_is_no_result_not_retried_and_fails_the_run() {
+    let s = Shim::new();
+    s.plan("harness_safety", &["build-fail", "pass"]);
+    let out = s.run(&[], &["--tier", "files", "harness_safety"]);
+    let (_, lines) = summary_of(&out);
+    assert_eq!(statuses(&lines, "harness_safety"), ["NO_RESULT"], "{lines:?}");
+    assert_eq!(s.log().matches("cargo test --test harness_safety").count(), 1);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("NO_RESULT (cargo produced no test result; build failure?): harness_safety"));
+}
+
+#[test]
+fn missing_cargo_is_a_preflight_error() {
+    let s = Shim::new();
+    let out = s.run_with(&[], &["--tier", "files", "harness_safety"], &[], Some(s.bare_path(&[])));
+    assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cargo is not on PATH"));
+}
+
+#[test]
+fn missing_cluster_client_is_a_preflight_error_only_when_cluster_files_are_selected() {
+    let s = Shim::new();
+    let path = s.bare_path(&["cargo"]);
+    let out = s.run_with(&[], &["--tier", "files", "turn"], &[], Some(path.clone()));
+    assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(s.log().is_empty(), "nothing may run: {}", s.log());
+    let out = s.run_with(&[], &["--tier", "files", "harness_safety"], &[], Some(path));
+    assert_eq!(out.status.code(), Some(0), "no-cluster only needs cargo: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn a_torn_last_summary_line_does_not_count_as_done_on_resume() {
+    let s = Shim::new();
+    let dir = s.dir.join("resume-dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("summary.txt"), "ok turn attempt=1 secs=5").unwrap();
+    let out = s.run(&["--resume", dir.to_str().unwrap()], &["--tier", "files", "turn"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(s.log().matches("cargo test --test turn").count(), 1, "the torn file must re-run");
+    let text = std::fs::read_to_string(dir.join("summary.txt")).unwrap();
+    assert!(text.lines().count() == 2 && text.lines().last().unwrap().starts_with("ok turn attempt=2 "), "{text:?}");
+}
+
+#[test]
+fn an_unfinished_selection_never_exits_zero() {
+    let s = Shim::new();
+    let dir = s.dir.join("resume-empty");
+    std::fs::create_dir_all(&dir).unwrap();
+    // every selected file is "skipped" only when valid; a garbage summary with a status word must not satisfy the gate
+    std::fs::write(dir.join("summary.txt"), "WAT turn\n").unwrap();
+    s.plan("turn", &["fail-plain"]);
+    let out = s.run(&["--resume", dir.to_str().unwrap()], &["--tier", "files", "turn"]);
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn the_first_not_ready_file_ends_the_cluster_section_at_once() {
+    let s = Shim::new();
+    std::fs::write(s.dir.join("api-down"), "").unwrap();
+    let t0 = std::time::Instant::now();
+    let out = s.run(&[], &["--tier", "files", "turn", "egress", "registry"]);
+    let (dir, lines) = summary_of(&out);
+    for stem in ["turn", "egress", "registry"] {
+        assert_eq!(statuses(&lines, stem), ["NOT_READY"], "{lines:?}");
+    }
+    assert!(!s.log().contains("cargo "));
+    assert!(t0.elapsed().as_secs() < 8, "only one readiness timeout (3 s in fast mode) may be spent: {:?}", t0.elapsed());
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&format!("--resume {dir}")));
+    assert_eq!(out.status.code(), Some(1));
 }
