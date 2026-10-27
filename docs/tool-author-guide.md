@@ -453,3 +453,24 @@ The stream is opaque. Clients that speak CONNECT (curl for the schemes it suppor
 Do not print the environment or enable verbose proxy logging: the proxy URL and the `--proxy-auth` argument carry the Job's token. The socat `proxyauth=` and ncat `--proxy-auth` forms put the token on a command line, where any process in the pod can read it through `ps` or `/proc/*/cmdline`; this adds no authority (the token file is already readable and the token expires with the Job), but avoid logging command lines.
 
 **Idle timeout.** The broker closes a pipe that carries no bytes for 300 seconds, and the timeout is fixed. A long-idle session must send application traffic or reconnect: ssh `ServerAliveInterval=60`, libpq `keepalives_idle` (which only helps when the client sends app-level traffic; a TCP keepalive is not application data and does not reset the timer).
+
+## 11. Tools that need raw network access
+
+A tool that needs UDP, ICMP, raw sockets or normal DNS (an nmap scan, an SNMP walk) cannot ask for it. Your manifest has no egress field and the registry will not take one. The infra operator binds your exact `{name, image}` to an egress profile (INSTALL.md, "Operating egress profiles"); a bound Job gets the label the operator's NetworkPolicy selects, and whatever the profile adds (cluster DNS, ICMP echo, `NET_RAW`, a forced approval). If you re-register the tool under a different image, the binding stops applying and calls fail with an image-mismatch error until the operator updates the profile, so ask for the digest to be bound.
+
+Walkthrough, a port scan as a background tool:
+
+1. Build the image and give the binary its capability, because the container drops everything but the profile's `NET_RAW` and the bounding set is only that:
+
+   ```dockerfile
+   FROM debian:bookworm-slim
+   RUN apt-get update && apt-get install -y --no-install-recommends nmap libcap2-bin && rm -rf /var/lib/apt/lists/*
+   RUN setcap cap_net_raw+eip /usr/bin/nmap
+   COPY scan-wrapper /usr/local/bin/scan-wrapper
+   USER 65532:65532
+   ```
+
+   A plain connect scan (`nmap -sT`) does not need `NET_RAW`; ask for the capability only for SYN, UDP and OS scans. ICMP echo alone does not need `NET_RAW` either: ask for `ping`.
+2. Register it as a background tool with `background.deadline_seconds` set in the manifest (a long scan is a background Job; see the `background` subsection of section 2 above for its lifetime and follow-up). The operator may also set `requires_approval` on the profile, so every scan is held for the user's `/approve`.
+3. There is no progress channel: the user sees nothing until the task completes. The result is the completion follow-up, capped by the 8 MiB log cap; above that the task fails with `tool output too large`. A deadline expiry yields no partial result, so chunk the work (a few hosts or a port range per call) to fit the deadline.
+4. Emit a compact summary, not raw tool output: run `nmap -oX -`, parse it in the wrapper, and print one JSON object with the open ports per host as the MCP result.
