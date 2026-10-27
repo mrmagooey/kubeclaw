@@ -126,7 +126,7 @@ fn changelog_and_project_state_record_the_feature() {
         &state,
         &[
             "Note (tcp entries, 2026-10-26)",
-            "implemented on `feat/tcp-entries`",
+            "merged to `v2`",
             "opaque stream",
             "`cidrs` does not confine names",
             "300 s idle",

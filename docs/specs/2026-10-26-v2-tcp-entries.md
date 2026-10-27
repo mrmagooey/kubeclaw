@@ -144,7 +144,7 @@ As item 2 section 5, with these rows changed or added:
 - capability-author-guide: one line (tcp via CONNECT with the broker token).
 - Item 2 spec: the T14 amendment.
 - `CHANGELOG.md` `[0.1.0]`: one entry.
-- `docs/PROJECT-STATE.md`: an un-numbered note "implemented on `feat/tcp-entries`" with risks:
+- `docs/PROJECT-STATE.md`: an un-numbered note "merged to `v2`" with risks:
   - opaque stream;
   - `cidrs` does not confine names;
   - the 300 s idle follow-up;
