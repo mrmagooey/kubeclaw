@@ -156,7 +156,7 @@ fn the_default_profile_and_namespace_equal_the_harness_lib_defaults_and_the_scri
         lib.contains("command kubectl --context \"${PROFILE}\" \"$@\""),
         "harness-lib.sh must define the pinning kubectl() function"
     );
-    for script in ["cluster-up.sh", "cluster-down.sh", "secret-backends-up.sh"] {
+    for script in ["cluster-up.sh", "cluster-down.sh", "secret-backends-up.sh", "gate.sh"] {
         let text = std::fs::read_to_string(e2e_root().join(script)).unwrap();
         assert!(
             text.contains("source \"${SCRIPT_DIR}/harness-lib.sh\""),
@@ -178,6 +178,7 @@ fn no_script_switches_the_shared_context_or_kills_port_forwards_by_pattern() {
         "secret-backends-up.sh",
         "build-images.sh",
         "harness-lib.sh",
+        "gate.sh",
     ] {
         let text = std::fs::read_to_string(e2e_root().join(script)).unwrap();
         for (i, line) in text.lines().enumerate() {

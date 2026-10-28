@@ -52,7 +52,7 @@ const ECHO_REAL_SECRET: &str = "upstream-secret-abc123";
 fn ring() -> &'static KeyRing {
     static RING: OnceLock<KeyRing> = OnceLock::new();
     RING.get_or_init(|| {
-        bring_up_broker_and_coordinator()
+        adopt_or_bring_up().map(|(ring, _)| ring)
             .expect("failed to seed the shared signing key and bring up broker + coordinator")
     })
 }
@@ -1081,9 +1081,17 @@ fn probe_manifest(name: &str, labelled: bool, script: &str, with_token: bool) ->
     )
 }
 
-/// Runs a probe Job. `token`, when given, reaches the script only as `$PROBE_TOKEN` from a Secret
-/// named like the Job (never embedded in the Job spec); both are deleted when the probe ends.
+/// Runs a probe (a standing pod, or the Job canary). `token`, when given, reaches the script only as `$PROBE_TOKEN` (exec env, or a
+/// Secret named like the Job on the Job path; never embedded in the Job spec).
 fn run_probe(name: &str, labelled: bool, script: &str, token: Option<&str>) -> Result<String> {
+    let labels: &[(&str, &str)] = if labelled { &[("kubeclaw.io/workload", "true")] } else { &[] };
+    let spec = support::ProbeSpec::curl(labels, true);
+    let env: Vec<(&str, &str)> = token.map(|t| ("PROBE_TOKEN", t)).into_iter().collect();
+    support::probe(&spec, script, &env, || run_probe_job(name, labelled, script, token))
+}
+
+/// The Job path of `run_probe` (the admission canary): applies the Secret and Job, waits, returns the Job's log.
+fn run_probe_job(name: &str, labelled: bool, script: &str, token: Option<&str>) -> Result<String> {
     let _ = kubectl(&[
         "delete",
         "job",

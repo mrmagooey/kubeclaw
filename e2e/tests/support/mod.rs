@@ -13,6 +13,32 @@
 
 pub mod device;
 
+mod backend;
+#[allow(unused_imports)]
+pub use backend::{
+    await_vehicle, current_backend, current_exe_stem, ensure_backend, ensure_policy, exe_stem_of, heal_default_backend, is_backend_owner,
+    policy_present, should_heal, BACKEND_OWNER_BINARIES, POLICY_CM, POLICY_JSON,
+};
+
+mod adoption;
+mod probe;
+#[allow(unused_imports)]
+pub use probe::{contain_script, exec_command, exec_tail, first_probe_in_process, parse_exec_output, probe, probe_exec, probe_exec_bounded, sweep_standing_probe_pods, wrap_script, yaml_dq, DONE_SENTINEL, ProbeSpec, PROBE_POD_LABEL};
+mod seed_host;
+
+/// The e2e Postgres credentials, in one place: the in-cluster URL the seed argv builders carry and the loopback URL of a port-forward.
+const E2E_PG_CREDENTIALS: &str = "kubeclaw:kubeclaw-e2e-password";
+fn pg_url_in_cluster() -> String {
+    format!("postgres://{E2E_PG_CREDENTIALS}@postgres.{NAMESPACE}.svc.cluster.local:5432/kubeclaw")
+}
+pub(crate) fn pg_url_host(local_port: u16) -> String {
+    format!("postgres://{E2E_PG_CREDENTIALS}@127.0.0.1:{local_port}/kubeclaw")
+}
+#[allow(unused_imports)]
+pub use seed_host::{credential_from_logs, forward_needs_recreate, host_seed_argv};
+#[allow(unused_imports)]
+pub use adoption::{adopt_needs_settle, keyring_adoption, BringUpReason, KeyringDecision, RolloutStatus, KEYRING_MARKER};
+
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -329,22 +355,46 @@ fn relax_tool_image_check_for_local_images() -> Result<()> {
     Ok(())
 }
 
+/// A value unique across processes and calls: the new keyring generation.
+fn new_generation() -> String {
+    format!("{}-{}", std::process::id(), unique("g"))
+}
+
 pub fn bring_up_broker_and_coordinator() -> Result<KeyRing> {
     let keyring = KeyRing::generate(SIGNING_KID);
     let json = keyring
         .to_json()
         .context("failed to serialise the freshly generated KeyRing")?;
     create_binary_secret("broker-signing-key", "keyring.json", json.as_bytes())?;
-    kubectl(&["-n", NAMESPACE, "rollout", "restart", "deployment/broker"])
-        .context("failed to restart the broker Deployment after reseeding its signing key")?;
+    // The marker (D7): the same new value on the Secret and on both pod templates. Patching the template (instead of
+    // `rollout restart`) both rolls the pods and records which key they were started with.
+    let generation = new_generation();
     kubectl(&[
         "-n",
         NAMESPACE,
-        "rollout",
-        "restart",
-        "deployment/coordinator",
+        "annotate",
+        "secret",
+        "broker-signing-key",
+        &format!("{KEYRING_MARKER}={generation}"),
+        "--overwrite",
     ])
-    .context("failed to restart the coordinator Deployment after reseeding its signing key")?;
+    .context("failed to write the keyring generation marker on the broker-signing-key Secret")?;
+    let patch = format!(
+        r#"{{"spec":{{"template":{{"metadata":{{"annotations":{{"{KEYRING_MARKER}":"{generation}"}}}}}}}}}}"#
+    );
+    for d in ["broker", "coordinator"] {
+        kubectl(&[
+            "-n",
+            NAMESPACE,
+            "patch",
+            &format!("deployment/{d}"),
+            "--type",
+            "merge",
+            "-p",
+            &patch,
+        ])
+        .with_context(|| format!("failed to roll the {d} Deployment onto the freshly seeded signing key"))?;
+    }
 
     // Task 8 fix, found by actually running capability.rs repeatedly against
     // a live cluster: `rollout status` reporting success only means the NEW
@@ -397,6 +447,14 @@ pub fn ensure_control_plane() -> Result<()> {
     use std::sync::OnceLock;
     static DONE: OnceLock<std::result::Result<(), String>> = OnceLock::new();
     DONE.get_or_init(|| {
+        with_housekeeping(ensure_control_plane_inner).map_err(|e| format!("{e:#}"))
+    })
+    .clone()
+    .map_err(|e| anyhow::anyhow!("failed to bring up broker + coordinator: {e}"))
+}
+
+fn ensure_control_plane_inner() -> Result<()> {
+    (|| -> std::result::Result<(), String> {
         // A failed probe must fail the ensure with its real cause, never read as "not ready".
         let ready = kubectl(&[
             "-n",
@@ -418,9 +476,32 @@ pub fn ensure_control_plane() -> Result<()> {
         bring_up_broker_and_coordinator()
             .map(|_| ())
             .map_err(|e| format!("{e:#}"))
-    })
-    .clone()
-    .map_err(|e| anyhow::anyhow!("failed to bring up broker + coordinator: {e}"))
+    })()
+    .map_err(|e| anyhow::anyhow!(e))
+}
+
+/// The one-per-process housekeeping around a control-plane readiness step, in this order: SWEEP (standing probe pods left by dead runs,
+/// deleted by label), then `ready` (readiness / bring-up), then HEAL (restore the default secret backend and policy a crashed
+/// owner file left changed; owner binaries are excluded). Both `ensure_control_plane` and `adopt_or_bring_up` go through here, so every
+/// binary that touches the control plane gets it exactly once whichever door it enters by.
+fn with_housekeeping<T>(ready: impl FnOnce() -> Result<T>) -> Result<T> {
+    use std::sync::{Once, OnceLock};
+    static SWEPT: Once = Once::new();
+    static HEALED: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+    SWEPT.call_once(sweep_standing_probe_pods);
+    let out = ready()?;
+    // Owner binaries (secret_backends, capability_user_credentials) set the state they need themselves and never heal.
+    HEALED
+        .get_or_init(|| {
+            if should_heal(&current_exe_stem()) {
+                heal_default_backend().map_err(|e| format!("{e:#}"))
+            } else {
+                Ok(())
+            }
+        })
+        .clone()
+        .map_err(|e| anyhow::anyhow!("healing the default secret backend: {e}"))?;
+    Ok(out)
 }
 
 /// Waits for `deployment/<name>`'s rollout to report success AND for
@@ -848,6 +929,13 @@ pub(crate) fn is_transient_pg_connect_error(output: &str) -> bool {
         .any(|needle| lower.contains(needle))
 }
 
+/// Every `seed_e2e_fixture*` variant ends here: the host runner (D13). The in-image pod path is `run_seed_pod`, used by exactly one
+/// canary (`seed_e2e_fixture_in_pod`, called from audit_admin.rs).
+fn run_seed(args: &[String]) -> Result<String> {
+    seed_host::run_seed_on_host(args)
+}
+
+
 /// Runs one `seed-e2e-fixture` Pod (named `pod_name`, with `args` as the
 /// `kubeclaw-coordinator` argv) and returns the printed channel credential.
 /// Shared by every `seed_e2e_fixture*` variant.
@@ -863,17 +951,7 @@ fn run_seed_pod(pod_name: &str, args: &[String]) -> Result<String> {
     let mut last = String::new();
     for attempt in 1..=ATTEMPTS {
         match seed_pod_attempt(pod_name, args) {
-            Ok(logs) => {
-                return logs
-                    .lines()
-                    .find_map(|l| l.strip_prefix("CHANNEL_CREDENTIAL="))
-                    .map(|s| s.trim().to_string())
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "seed-e2e-fixture produced no CHANNEL_CREDENTIAL= line: {logs}"
-                        )
-                    });
-            }
+            Ok(logs) => return credential_from_logs(&logs),
             Err(e) => {
                 let text = format!("{e:#}");
                 if !is_transient_pg_connect_error(&text) {
@@ -1048,20 +1126,17 @@ fn seed_pod_attempt(pod_name: &str, args: &[String]) -> Result<String> {
     Ok(logs)
 }
 
-/// Runs `kubeclaw-coordinator seed-e2e-fixture` as a one-shot Pod against
-/// the e2e Postgres, using the identical `kubeclaw-coordinator:e2e` image
-/// the coordinator Deployment itself runs, and returns the printed channel
-/// credential (see `run_seed_pod` for how the Pod is run and retried).
-pub fn seed_e2e_fixture(
+/// The argv of the common fixture shape, carrying the in-cluster database URL.
+fn seed_args(
     channel_instance_id: &str,
     principal_username: &str,
     grant_tools: &[&str],
     register_tools: &[(&str, &str, &str)],
-) -> Result<String> {
+) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "seed-e2e-fixture".into(),
         "--database-url".into(),
-        format!("postgres://kubeclaw:kubeclaw-e2e-password@postgres.{NAMESPACE}.svc.cluster.local:5432/kubeclaw"),
+        pg_url_in_cluster(),
         "--channel-instance-id".into(),
         channel_instance_id.into(),
         "--channel-type".into(),
@@ -1077,7 +1152,28 @@ pub fn seed_e2e_fixture(
         args.push("--register-tool".into());
         args.push(format!("{name}:{image}:{credential_id}"));
     }
-    run_seed_pod(&format!("seed-{channel_instance_id}"), &args)
+    args
+}
+
+/// Runs `kubeclaw-coordinator seed-e2e-fixture` on the host (D13) against the e2e Postgres and returns the printed channel credential.
+pub fn seed_e2e_fixture(
+    channel_instance_id: &str,
+    principal_username: &str,
+    grant_tools: &[&str],
+    register_tools: &[(&str, &str, &str)],
+) -> Result<String> {
+    run_seed(&seed_args(channel_instance_id, principal_username, grant_tools, register_tools))
+}
+
+/// The canary: the identical fixture shape as `seed_e2e_fixture`, but through the one-shot Pod in the coordinator image, so the
+/// in-image seed path (and `KUBECLAW_ALLOW_SEED_FIXTURE` in a pod) stays exercised.
+pub fn seed_e2e_fixture_in_pod(
+    channel_instance_id: &str,
+    principal_username: &str,
+    grant_tools: &[&str],
+    register_tools: &[(&str, &str, &str)],
+) -> Result<String> {
+    run_seed_pod(&format!("seed-{channel_instance_id}"), &seed_args(channel_instance_id, principal_username, grant_tools, register_tools))
 }
 
 /// Like `seed_e2e_fixture`, but additionally marks every name in
@@ -1094,7 +1190,7 @@ pub fn seed_e2e_fixture_with_workspace_tool(
     let mut args: Vec<String> = vec![
         "seed-e2e-fixture".into(),
         "--database-url".into(),
-        format!("postgres://kubeclaw:kubeclaw-e2e-password@postgres.{NAMESPACE}.svc.cluster.local:5432/kubeclaw"),
+        pg_url_in_cluster(),
         "--channel-instance-id".into(),
         channel_instance_id.into(),
         "--channel-type".into(),
@@ -1114,7 +1210,7 @@ pub fn seed_e2e_fixture_with_workspace_tool(
         args.push("--workspace-tool".into());
         args.push((*name).into());
     }
-    run_seed_pod(&format!("seed-{channel_instance_id}"), &args)
+    run_seed(&args)
 }
 
 /// Same shape as `seed_e2e_fixture`, plus a per-tool `resources` JSONB
@@ -1139,7 +1235,7 @@ pub fn seed_e2e_fixture_with_tool_resources(
     let mut args: Vec<String> = vec![
         "seed-e2e-fixture".into(),
         "--database-url".into(),
-        format!("postgres://kubeclaw:kubeclaw-e2e-password@postgres.{NAMESPACE}.svc.cluster.local:5432/kubeclaw"),
+        pg_url_in_cluster(),
         "--channel-instance-id".into(),
         channel_instance_id.into(),
         "--channel-type".into(),
@@ -1157,7 +1253,7 @@ pub fn seed_e2e_fixture_with_tool_resources(
         args.push("--register-tool-resources".into());
         args.push(format!("{name}:{resources_json}"));
     }
-    run_seed_pod(&format!("seed-{channel_instance_id}"), &args)
+    run_seed(&args)
 }
 
 /// Same shape as `seed_e2e_fixture`, plus a `capability_manifest` row per
@@ -1217,7 +1313,7 @@ pub fn seed_e2e_fixture_with_capability_and_type(
     let mut args: Vec<String> = vec![
         "seed-e2e-fixture".into(),
         "--database-url".into(),
-        format!("postgres://kubeclaw:kubeclaw-e2e-password@postgres.{NAMESPACE}.svc.cluster.local:5432/kubeclaw"),
+        pg_url_in_cluster(),
         "--channel-instance-id".into(),
         channel_instance_id.into(),
         "--channel-type".into(),
@@ -1236,7 +1332,7 @@ pub fn seed_e2e_fixture_with_capability_and_type(
     for a in extra_args {
         args.push((*a).to_string());
     }
-    run_seed_pod(&format!("seed-{channel_instance_id}"), &args)
+    run_seed(&args)
 }
 
 /// Same shape as `seed_e2e_fixture_with_capability`, but `--channel-type
@@ -1262,7 +1358,7 @@ pub fn seed_e2e_fixture_web_channel(
     let mut args: Vec<String> = vec![
         "seed-e2e-fixture".into(),
         "--database-url".into(),
-        format!("postgres://kubeclaw:kubeclaw-e2e-password@postgres.{NAMESPACE}.svc.cluster.local:5432/kubeclaw"),
+        pg_url_in_cluster(),
         "--channel-instance-id".into(),
         channel_instance_id.into(),
         "--channel-type".into(),
@@ -1274,7 +1370,7 @@ pub fn seed_e2e_fixture_web_channel(
         args.push("--register-capability".into());
         args.push(format!("{name}:{endpoint}:{}", hooks.join(",")));
     }
-    run_seed_pod(&format!("seed-{channel_instance_id}"), &args)
+    run_seed(&args)
 }
 
 /// Same shape as `seed_e2e_fixture_web_channel`, but `--channel-type
@@ -1298,7 +1394,7 @@ pub fn seed_e2e_fixture_matrix_channel(
     let args: Vec<String> = vec![
         "seed-e2e-fixture".into(),
         "--database-url".into(),
-        format!("postgres://kubeclaw:kubeclaw-e2e-password@postgres.{NAMESPACE}.svc.cluster.local:5432/kubeclaw"),
+        pg_url_in_cluster(),
         "--channel-instance-id".into(),
         channel_instance_id.into(),
         "--channel-type".into(),
@@ -1306,7 +1402,7 @@ pub fn seed_e2e_fixture_matrix_channel(
         "--principal-username".into(),
         principal_username.into(),
     ];
-    run_seed_pod(&format!("seed-{channel_instance_id}"), &args)
+    run_seed(&args)
 }
 
 /// Merge-patches one key into an existing Secret's `stringData` -- the
@@ -1370,6 +1466,17 @@ pub struct PortForward {
 }
 
 impl PortForward {
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// True when the kubectl child has exited or its local port no longer accepts a connection.
+    pub fn is_dead(&mut self) -> bool {
+        let exited = !matches!(self.child.try_wait(), Ok(None));
+        let connects = std::net::TcpStream::connect(("127.0.0.1", self.local_port)).is_ok();
+        forward_needs_recreate(exited, connects)
+    }
+
     pub fn start(service: &str, remote_port: u16) -> Result<PortForward> {
         Self::start_in(NAMESPACE, service, remote_port)
     }
@@ -1860,10 +1967,7 @@ pub fn mint_channel_token_via_cli(
     workload: &str,
 ) -> Result<MintedChannelToken> {
     let pg_pf = PortForward::start("postgres", 5432)?;
-    let database_url = format!(
-        "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
-        pg_pf.local_port
-    );
+    let database_url = pg_url_host(pg_pf.local_port);
     // Idempotent re-seed: `--if-missing` leaves an admin a prior run created
     // untouched (same fixed password per caller), so no SQL delete is needed.
     seed_local_admin_if_missing(&database_url, admin_username, admin_password)
@@ -2546,12 +2650,102 @@ pub fn start_oidc_web_session(
     })
 }
 
-/// The shared signing key + broker + coordinator bring-up, once per test binary.
+/// What the cluster says about one Deployment: its pod-template marker and its rollout status.
+fn deployment_state(name: &str) -> Result<(Option<String>, RolloutStatus)> {
+    let raw = kubectl(&["-n", NAMESPACE, "get", &format!("deployment/{name}"), "-o", "json"])
+        .with_context(|| format!("reading deployment/{name}"))?;
+    let v: serde_json::Value = serde_json::from_str(&raw).with_context(|| format!("parsing deployment/{name}"))?;
+    let n = |p: &serde_json::Value| p.as_i64().unwrap_or(0);
+    let marker = v["spec"]["template"]["metadata"]["annotations"][KEYRING_MARKER]
+        .as_str()
+        .map(str::to_string);
+    Ok((
+        marker,
+        RolloutStatus {
+            generation: n(&v["metadata"]["generation"]),
+            observed_generation: n(&v["status"]["observedGeneration"]),
+            replicas: n(&v["status"]["replicas"]),
+            updated: n(&v["status"]["updatedReplicas"]),
+            ready: n(&v["status"]["readyReplicas"]),
+        },
+    ))
+}
+
+/// The Secret's marker and, when `keyring.json` parses, the ring. `None` when the Secret does not exist. Key material stays in memory.
+fn read_signing_secret() -> Result<Option<(Option<String>, Option<KeyRing>)>> {
+    use base64::Engine;
+    let out = kubectl_cmd()
+        .args(["-n", NAMESPACE, "get", "secret", "broker-signing-key", "--ignore-not-found", "-o", "json"])
+        .stdin(Stdio::null())
+        .output()
+        .context("failed to spawn kubectl get secret")?;
+    if !out.status.success() {
+        bail!("kubectl get secret broker-signing-key failed ({})", out.status);
+    }
+    if out.stdout.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    // Dropping the parse error's detail on purpose: it could quote Secret bytes.
+    let v: serde_json::Value =
+        serde_json::from_slice(&out.stdout).map_err(|_| anyhow::anyhow!("the Secret JSON did not parse"))?;
+    let marker = v["metadata"]["annotations"][KEYRING_MARKER].as_str().map(str::to_string);
+    let ring = v["data"]["keyring.json"]
+        .as_str()
+        .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|s| KeyRing::from_json(&s).ok());
+    Ok(Some((marker, ring)))
+}
+
+/// On the adopt path: waits (via `wait_for_rollout_stable`) only when `adopt_needs_settle` says old pods linger.
+fn settle_if_pods_linger(name: &str, selector: &str, replicas: i64, rollout_timeout: Duration) -> Result<()> {
+    let raw = kubectl(&["-n", NAMESPACE, "get", "pods", "-l", selector, "-o", "json"])
+        .with_context(|| format!("listing the {name} pods"))?;
+    let v: serde_json::Value = serde_json::from_str(&raw).with_context(|| format!("parsing the {name} pod list"))?;
+    let items = v["items"].as_array().cloned().unwrap_or_default();
+    let terminating = items.iter().filter(|p| !p["metadata"]["deletionTimestamp"].is_null()).count();
+    if adopt_needs_settle(items.len(), terminating, replicas) {
+        wait_for_rollout_stable(name, selector, rollout_timeout, Duration::from_secs(60))
+            .with_context(|| format!("the {name} had lingering old pods that never finished terminating"))?;
+    }
+    Ok(())
+}
+
+/// Adopt the Secret's key when the cluster proves the running pods hold it (`keyring_adoption`), else the full bring-up. Either way
+/// the image CHECK is widened (D9), so the database is the same on both paths. No process-level cache: `shared_ring` adds that.
+/// Assumes serial e2e processes (one at a time, as `gate.sh` runs them): the Secret and the two Deployments are read non-atomically,
+/// and bring-up takes no cross-process lock.
+pub fn adopt_or_bring_up() -> Result<(KeyRing, KeyringDecision)> {
+    with_housekeeping(|| {
+        let (marker, ring) = read_signing_secret()?.unwrap_or((None, None));
+        let (b_marker, b_roll) = deployment_state("broker")?;
+        let (c_marker, c_roll) = deployment_state("coordinator")?;
+        let decision = keyring_adoption(
+            ring.is_some(),
+            marker.as_deref(),
+            [b_marker.as_deref(), c_marker.as_deref()],
+            [b_roll, c_roll],
+        );
+        match (decision, ring) {
+            (KeyringDecision::Adopt, Some(ring)) => {
+                // A complete rollout can still have an old-key pod Terminating (status counts skip it): settle first, only if so.
+                settle_if_pods_linger("broker", "app=broker", b_roll.replicas, Duration::from_secs(120))?;
+                settle_if_pods_linger("coordinator", "app=coordinator", c_roll.replicas, Duration::from_secs(180))?;
+                relax_tool_image_check_for_local_images()?;
+                Ok((ring, decision))
+            }
+            _ => Ok((bring_up_broker_and_coordinator()?, decision)),
+        }
+    })
+}
+
+/// The shared signing key + broker + coordinator, once per test binary: adopted from the cluster when possible (D7), else brought up.
 pub fn shared_ring() -> &'static KeyRing {
     static RING: std::sync::OnceLock<KeyRing> = std::sync::OnceLock::new();
     RING.get_or_init(|| {
-        bring_up_broker_and_coordinator()
-            .expect("bring up the shared signing key, broker and coordinator")
+        adopt_or_bring_up()
+            .expect("adopt or bring up the shared signing key, broker and coordinator")
+            .0
     })
 }
 
@@ -2723,6 +2917,32 @@ pub fn background_jobs_configured(_session: &AdminSession) -> Result<()> {
     Ok(())
 }
 
+/// The `idTokens: "<n>m|s"` lifetime in a Dex config (e2e/manifests/dex.yaml); `None` when absent or unparsable.
+pub fn parse_dex_lifetime(dex_yaml: &str) -> Option<Duration> {
+    let line = dex_yaml.lines().find(|l| l.trim_start().starts_with("idTokens:"))?;
+    let v = line.split_once(':')?.1.trim().trim_matches('"');
+    let (n, unit) = v.split_at(v.len().checked_sub(1)?);
+    let n: u64 = n.parse().ok()?;
+    match unit {
+        "s" => Some(Duration::from_secs(n)),
+        "m" => Some(Duration::from_secs(n * 60)),
+        _ => None,
+    }
+}
+
+/// The coordinator's configured `KUBECLAW_OIDC_CLOCK_SKEW_SECS` (60 when the Deployment does not set it).
+pub fn coordinator_clock_skew() -> Result<Duration> {
+    let v = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        "deployment/coordinator",
+        "-o",
+        r#"jsonpath={.spec.template.spec.containers[0].env[?(@.name=="KUBECLAW_OIDC_CLOCK_SKEW_SECS")].value}"#,
+    ])?;
+    Ok(Duration::from_secs(v.trim().parse().unwrap_or(60)))
+}
+
 /// `prefix-<nanoseconds>`: a name unique per call, for conversations, idempotency keys and external ids.
 pub fn unique(prefix: &str) -> String {
     let nanos = std::time::SystemTime::now()
@@ -2875,10 +3095,7 @@ pub struct AdminSession {
 pub fn admin_session(username: &str, password: &str) -> Result<AdminSession> {
     ensure_control_plane()?;
     let pg_pf = PortForward::start("postgres", 5432)?;
-    let database_url = format!(
-        "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
-        pg_pf.local_port
-    );
+    let database_url = pg_url_host(pg_pf.local_port);
     // Idempotent re-run: a prior run may have left this admin behind (fixed
     // password per caller), so `--if-missing` rather than a SQL delete.
     seed_local_admin_if_missing(&database_url, username, password)?;

@@ -10,7 +10,7 @@ pub mod signed_webhook;
 
 pub use local::LocalAuthenticator;
 pub use matrix::{MatrixVerifier, MatrixVerifyError};
-pub use oidc::{shared_verifier, OidcClaims, OidcVerifier, OidcVerifyError};
+pub use oidc::{set_clock_skew_leeway, shared_verifier, OidcClaims, OidcVerifier, OidcVerifyError};
 pub use signed_webhook::SignedWebhookVerifier;
 
 use kubeclaw_store::PrincipalId;

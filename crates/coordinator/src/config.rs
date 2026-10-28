@@ -94,6 +94,9 @@ pub struct CoordinatorConfig {
     /// unlike the vars above, OIDC is not a precondition for the
     /// coordinator to start: local accounts alone are a valid deployment.
     pub oidc_issuer: Option<String>,
+    /// `KUBECLAW_OIDC_CLOCK_SKEW_SECS`: the leeway applied to the `exp` of every OIDC ID token this coordinator verifies
+    /// (default 60, `0..=300`). Installed process-wide by `apply_oidc_clock_skew` before any verifier is built.
+    pub oidc_clock_skew_secs: u64,
     /// The `aud` value `OidcVerifier` requires -- the OIDC client id this
     /// deployment's web adapter authenticates as.
     pub oidc_audience: Option<String>,
@@ -191,6 +194,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("turn_max", &self.turn_max)
             .field("approval_timeout", &self.approval_timeout)
             .field("oidc_issuer", &self.oidc_issuer)
+            .field("oidc_clock_skew_secs", &self.oidc_clock_skew_secs)
             .field("oidc_audience", &self.oidc_audience)
             .field("broker_oidc_jwks_url", &self.broker_oidc_jwks_url)
             .field("admin_oidc", &self.admin_oidc)
@@ -328,6 +332,14 @@ pub fn proxy_unset_warning(catalog: &kubeclaw_broker::Catalog, proxy: &Option<Pr
 }
 
 impl CoordinatorConfig {
+    /// The binary's startup load: `from_env`, then installs `oidc_clock_skew_secs` as the process-wide OIDC `exp` leeway. It must run
+    /// before any `OidcVerifier` is built (verifiers read the value at construction); the binary calls only this, never `from_env`.
+    pub fn load() -> anyhow::Result<Self> {
+        let config = Self::from_env()?;
+        crate::auth::set_clock_skew_leeway(config.oidc_clock_skew_secs);
+        Ok(config)
+    }
+
     pub fn from_env() -> anyhow::Result<Self> {
         let grpc_bind = std::env::var("KUBECLAW_GRPC_BIND")
             .unwrap_or_else(|_| "0.0.0.0:9000".to_string())
@@ -379,6 +391,8 @@ impl CoordinatorConfig {
         // optional credential type: a deployment with no OIDC IdP simply
         // never wires an `OidcVerifier`, and must still start.
         let oidc_issuer = std::env::var("KUBECLAW_OIDC_ISSUER").ok();
+        let oidc_clock_skew_secs =
+            parse_oidc_clock_skew(std::env::var_os("KUBECLAW_OIDC_CLOCK_SKEW_SECS").as_deref())?;
         let oidc_audience = std::env::var("KUBECLAW_OIDC_AUDIENCE").ok();
         let broker_oidc_jwks_url = std::env::var("KUBECLAW_BROKER_OIDC_JWKS_URL").ok();
         let admin_oidc = AdminOidcConfig::from_lookup(
@@ -422,6 +436,7 @@ impl CoordinatorConfig {
             turn_max,
             approval_timeout,
             oidc_issuer,
+            oidc_clock_skew_secs,
             oidc_audience,
             broker_oidc_jwks_url,
             admin_oidc,
@@ -654,6 +669,15 @@ pub fn parse_bounded_seconds(
     Ok(n)
 }
 
+/// Default for KUBECLAW_OIDC_CLOCK_SKEW_SECS: the leeway applied to an OIDC ID token's `exp`.
+pub const DEFAULT_OIDC_CLOCK_SKEW_SECS: u64 = 60;
+
+/// Parses `KUBECLAW_OIDC_CLOCK_SKEW_SECS`: unset = 60; otherwise ASCII digits only within `0..=300`. Anything else is a startup
+/// error naming the variable (fail closed, never a default).
+pub fn parse_oidc_clock_skew(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<u64> {
+    parse_bounded_seconds("KUBECLAW_OIDC_CLOCK_SKEW_SECS", raw, DEFAULT_OIDC_CLOCK_SKEW_SECS, 0, 300)
+}
+
 /// Parses `KUBECLAW_APPROVAL_TIMEOUT_SECONDS`: unset = 120 s; otherwise ASCII digits only within `10..=3600`.
 pub fn parse_approval_timeout(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<std::time::Duration> {
     parse_bounded_seconds("KUBECLAW_APPROVAL_TIMEOUT_SECONDS", raw, 120, 10, 3600).map(std::time::Duration::from_secs)
@@ -681,6 +705,7 @@ mod tests {
     const ALL_VARS: &[&str] = &[
         "KUBECLAW_JOB_RUNNER",
         "KUBECLAW_TURN_MAX_SECONDS",
+        "KUBECLAW_OIDC_CLOCK_SKEW_SECS",
         "KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS",
         "KUBECLAW_GRPC_BIND",
         "KUBECLAW_DATABASE_URL",
@@ -759,6 +784,25 @@ mod tests {
         std::env::set_var("KUBECLAW_GATEWAY_MAX_DEPTH", "0");
         assert!(CoordinatorConfig::from_env().is_err());
         clear_all();
+    }
+
+    #[test]
+    fn oidc_clock_skew_defaults_to_60_and_accepts_0_through_300_digits_only() {
+        use std::ffi::OsStr;
+        let p = |s: &str| parse_oidc_clock_skew(Some(OsStr::new(s)));
+        assert_eq!(parse_oidc_clock_skew(None).unwrap(), 60);
+        assert_eq!(p("0").unwrap(), 0);
+        assert_eq!(p("5").unwrap(), 5);
+        assert_eq!(p("300").unwrap(), 300);
+        for bad in ["301", "-1", "+5", "5s", "", " 5", "5 ", "1e2", "0x10", "99999999999999999999"] {
+            let err = p(bad).unwrap_err().to_string();
+            assert!(err.contains("KUBECLAW_OIDC_CLOCK_SKEW_SECS"), "{bad:?}: {err}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert!(parse_oidc_clock_skew(Some(OsStr::from_bytes(&[0x35, 0xff]))).is_err(), "non-UTF-8");
+        }
     }
 
     #[test]
@@ -858,6 +902,7 @@ mod tests {
             turn_max: std::time::Duration::from_secs(3600),
             approval_timeout: std::time::Duration::from_secs(120),
             oidc_issuer: None,
+            oidc_clock_skew_secs: 60,
             oidc_audience: None,
             broker_oidc_jwks_url: None,
             admin_oidc: None,

@@ -58,12 +58,17 @@ impl Drop for JobGuard {
     }
 }
 
-fn probe_manifest(name: &str, url: &str, token: Option<&str>) -> String {
+/// The raw script `sh -c` receives (the Job's YAML decodes `\\n`/`\\r` to real newline/CR; both forms mean the same to curl and tr).
+fn probe_script(url: &str, token: Option<&str>) -> String {
     let header = token.map(|t| format!("-H 'x-kubeclaw-token: {t}' ")).unwrap_or_default();
-    let script = format!(
-        "curl -s -o /tmp/b -D /tmp/h -w 'STATUS=%{{http_code}}\\n' --max-time 15 {header}'{url}'; \
-         grep -i '^location:' /tmp/h | tr -d '\\r'; echo 'BODY='; head -c 4000 /tmp/b; true"
-    );
+    format!(
+        "curl -s -o /tmp/b -D /tmp/h -w 'STATUS=%{{http_code}}\n' --max-time 15 {header}'{url}'; \
+         grep -i '^location:' /tmp/h | tr -d '\r'; echo 'BODY='; head -c 4000 /tmp/b; true"
+    )
+}
+
+fn probe_manifest(name: &str, url: &str, token: Option<&str>) -> String {
+    let script = support::yaml_dq(&probe_script(url, token));
     format!(
         r#"apiVersion: batch/v1
 kind: Job
@@ -121,18 +126,23 @@ fn parse_probe(name: &str, logs: &str) -> Result<Probe> {
             location = Some(line["location:".len()..].trim().to_string());
         }
     }
-    let status = status.ok_or_else(|| anyhow!("HARNESS_BROKEN: probe Job {name} produced no STATUS= line: {logs}"))?;
+    let status = status.ok_or_else(|| anyhow!("HARNESS_BROKEN: probe {name} produced no STATUS= line: {logs}"))?;
     Ok(Probe { status, location, body })
 }
 
 fn run_probe(label: &str, url: &str, token: Option<&str>) -> Result<Probe> {
     let name = format!("pub-{label}-{}", std::process::id());
-    let _guard = JobGuard(name.clone());
+    let spec = support::ProbeSpec::curl(&[("kubeclaw.io/workload", "true")], true);
+    let logs = support::probe(&spec, &probe_script(url, token), &[], || run_probe_job_logs(&name, url, token))?;
+    parse_probe(&name, &logs)
+}
+
+fn run_probe_job_logs(name: &str, url: &str, token: Option<&str>) -> Result<String> {
+    let _guard = JobGuard(name.to_string());
     let _ = kubectl_cmd().args(["delete", "job", &name, "-n", NAMESPACE, "--ignore-not-found", "--wait=true", "--timeout=30s"]).output();
     kubectl_apply(&probe_manifest(&name, url, token))?;
     wait_for_job(&name, Duration::from_secs(90))?;
-    let logs = kubectl(&["logs", &format!("job/{name}"), "-n", NAMESPACE])?;
-    parse_probe(&name, &logs)
+    kubectl(&["logs", &format!("job/{name}"), "-n", NAMESPACE])
 }
 
 // ---------- broker audit lines ----------
@@ -341,4 +351,12 @@ fn public_any_public_warns_at_startup() -> Result<()> {
         bail!("public-probe sets hosts, it must not warn");
     }
     Ok(())
+}
+
+/// Non-cluster: the Job's `sh -c` argument is exactly the raw script the standing-pod exec path sends.
+#[test]
+fn job_script_equals_the_exec_script() {
+    let url = "http://b:8443/x?a=1";
+    let m: serde_yaml::Value = serde_yaml::from_str(&probe_manifest("n", url, Some("tok"))).unwrap();
+    assert_eq!(m["spec"]["template"]["spec"]["containers"][0]["command"][2].as_str().unwrap(), probe_script(url, Some("tok")));
 }

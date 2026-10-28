@@ -14,6 +14,13 @@ use support::{ensure_control_plane, kubectl, kubectl_apply, kubectl_cmd};
 
 const NAMESPACE: &str = "kubeclaw-e2e";
 
+/// The raw script `sh -c` receives (one definition for the Job and the standing-pod exec).
+/// Prints `<port>=<http code>/<curl exit>` per target; the script itself always ends with `true`.
+const PROBE_SCRIPT: &str = "for p in 9000 9001 9002; do \
+        code=$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://coordinator:$p/healthz); \
+        echo \"PORT_$p=$code/$?\"; \
+        nc -z -w 3 coordinator $p; echo \"TCP_$p=$?\"; done; true";
+
 fn probe_job(name: &str, pod_labels: &[&str]) -> String {
     let labels = if pod_labels.is_empty() {
         String::new()
@@ -24,11 +31,7 @@ fn probe_job(name: &str, pod_labels: &[&str]) -> String {
             .collect();
         format!("      labels:\n{lines}")
     };
-    // Prints `<port>=<http code>/<curl exit>` per target; the Job itself always exits 0.
-    let script = "for p in 9000 9001 9002; do \
-        code=$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://coordinator:$p/healthz); \
-        echo \\\"PORT_$p=$code/$?\\\"; \
-        nc -z -w 3 coordinator $p; echo \\\"TCP_$p=$?\\\"; done; true";
+    let script = support::yaml_dq(PROBE_SCRIPT);
     format!(
         r#"apiVersion: batch/v1
 kind: Job
@@ -67,8 +70,16 @@ fn delete_job(name: &str) {
         .output();
 }
 
-/// Runs the probe Job to completion and returns its log.
+/// Runs the probe (a standing pod, or the Job canary) and returns its output. The Job pod had the given labels each set to "true" and
+/// the cluster's default DNS (no dnsPolicy), which the standing pod copies.
 fn run_probe(name: &str, pod_labels: &[&str]) -> Result<String> {
+    let labels: Vec<(&str, &str)> = pod_labels.iter().map(|l| (*l, "true")).collect();
+    let spec = support::ProbeSpec::curl(&labels, false);
+    support::probe(&spec, PROBE_SCRIPT, &[], || run_probe_job(name, pod_labels))
+}
+
+/// Runs the probe Job to completion and returns its log.
+fn run_probe_job(name: &str, pod_labels: &[&str]) -> Result<String> {
     delete_job(name);
     kubectl_apply(&probe_job(name, pod_labels))?;
     let deadline = Instant::now() + Duration::from_secs(120);
@@ -214,4 +225,11 @@ fn only_admin_client_pods_reach_the_admin_port() -> Result<()> {
         "no HTTP response may come back from 9002: {plain}"
     );
     Ok(())
+}
+
+/// Non-cluster: the Job's `sh -c` argument is exactly the raw script the standing-pod exec path sends.
+#[test]
+fn job_script_equals_the_exec_script() {
+    let m: serde_yaml::Value = serde_yaml::from_str(&probe_job("n", &["kubeclaw.io/admin-client"])).unwrap();
+    assert_eq!(m["spec"]["template"]["spec"]["containers"][0]["command"][2].as_str().unwrap(), PROBE_SCRIPT);
 }

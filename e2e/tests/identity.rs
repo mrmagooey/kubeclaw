@@ -39,7 +39,7 @@ const CAPABILITY_ENDPOINT: &str = "http://capability-echo.kubeclaw-e2e.svc.clust
 fn broker_and_coordinator() -> &'static KeyRing {
     static KEYRING: OnceLock<KeyRing> = OnceLock::new();
     KEYRING.get_or_init(|| {
-        bring_up_broker_and_coordinator()
+        adopt_or_bring_up().map(|(ring, _)| ring)
             .expect("failed to seed the shared signing key and bring up broker + coordinator")
     })
 }
@@ -582,10 +582,13 @@ fn an_oidc_login_through_the_web_adapter_completes_a_verified_turn() -> Result<(
          downgraded to anonymous: {bad_done:?}"
     );
 
-    // Issue #25: the SAME genuine token, once past `exp` plus the verifier's 60 s clock-skew leeway, is refused as
-    // `identity_expired` (not `identity_invalid`), so the adapter can ask the user to sign in again. Dex issues 3-minute
-    // ID tokens (e2e/manifests/dex.yaml); this waits out the remainder.
-    let expired_after = Duration::from_secs(3 * 60 + 60 + 30);
+    // Issue #25: the SAME genuine token, once past `exp` plus the verifier's clock-skew leeway, is refused as
+    // `identity_expired` (not `identity_invalid`), so the adapter can ask the user to sign in again. The lifetime is the Dex
+    // config's (e2e/manifests/dex.yaml) and the leeway the coordinator's configured KUBECLAW_OIDC_CLOCK_SKEW_SECS, so this
+    // follows both instead of hard-coding them; 30 s of margin.
+    let dex_yaml = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/manifests/dex.yaml"))?;
+    let lifetime = support::parse_dex_lifetime(&dex_yaml).expect("e2e/manifests/dex.yaml sets expiry.idTokens");
+    let expired_after = lifetime + support::coordinator_clock_skew()? + Duration::from_secs(30);
     if let Some(remaining) = expired_after.checked_sub(logged_in_at.elapsed()) {
         std::thread::sleep(remaining);
     }

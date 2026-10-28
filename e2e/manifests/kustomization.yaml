@@ -63,6 +63,11 @@ patches:
         value:
           name: KUBECLAW_DEFAULT_SYSTEM_PROMPT
           value: e2e-default
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_OIDC_CLOCK_SKEW_SECS
+          value: "5"
   - path: broker-egress-patch.yaml
     target:
       kind: NetworkPolicy

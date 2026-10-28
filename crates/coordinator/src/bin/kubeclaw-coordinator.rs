@@ -432,7 +432,8 @@ async fn run_server_inner(
             std::env::var(k).ok()
         })?;
 
-    let config = CoordinatorConfig::from_env()?;
+    // `load` also installs the OIDC clock-skew leeway, before any OidcVerifier is built.
+    let config = CoordinatorConfig::load()?;
     // Optional TLS on 9000/9001/9002 (docs/INSTALL.md "Listener TLS"). Loaded eagerly so a bad
     // file is a startup error, never a silent plaintext fallback.
     let listener_tls = match &config.listener_tls {

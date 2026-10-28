@@ -35,8 +35,10 @@ data:
       skipApprovalScreen: true
       responseTypes: ["code"]
     enablePasswordDB: false
-    # Issue #25: a short-lived ID token lets identity.rs wait out `exp` (+ the verifier's 60 s leeway) and prove the
-    # adapter sees `identity_expired`. Every other test logs in fresh and finishes well inside 3 minutes (plus the verifier's 60 s leeway).
+    # Issue #25: a short-lived ID token lets identity.rs wait out `exp` (+ the verifier's leeway, KUBECLAW_OIDC_CLOCK_SKEW_SECS,
+    # which the e2e overlay sets to 5) and prove the adapter sees `identity_expired`. Kept at 3m, not 2m: oidc_cancel.rs and the
+    # groups/claims tests in identity.rs can hold one token for more than 90 s (their polling budgets alone add up to more), and a
+    # token that expires mid-test fails them for the wrong reason. identity.rs reads this value, so changing it needs no test edit.
     expiry:
       idTokens: "3m"
     staticClients:

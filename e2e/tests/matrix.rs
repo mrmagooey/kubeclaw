@@ -40,7 +40,7 @@ const ANONYMOUS_PRINCIPAL: &str = "00000000-0000-0000-0000-000000000001";
 fn broker_and_coordinator() -> &'static KeyRing {
     static KEYRING: OnceLock<KeyRing> = OnceLock::new();
     KEYRING.get_or_init(|| {
-        bring_up_broker_and_coordinator()
+        adopt_or_bring_up().map(|(ring, _)| ring)
             .expect("failed to seed the shared signing key and bring up broker + coordinator")
     })
 }
@@ -489,7 +489,7 @@ fn a_real_matrix_homeserver_conversation_with_verified_senders() -> Result<()> {
     // `rollout status`: fix round 1 (Important #1) -- `rollout status`
     // alone only guarantees the NEW broker pod is available, not that the
     // OLD one (still serving the stale, pre-patch `matrix-bot-token`) has
-    // finished terminating. `bring_up_broker_and_coordinator` hit this
+    // finished terminating. the signing-key bring-up (`support::bring_up_broker_and_coordinator`) hit this
     // exact race first (support/mod.rs's own comment); this restart needed
     // the identical guard, not a weaker one, since a request racing the
     // old pod here would get proxied with the wrong bot credential.

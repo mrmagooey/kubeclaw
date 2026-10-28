@@ -1,0 +1,11 @@
+# The cluster smoke set (spec 4.1). The no-cluster set is always added by the runner.
+turn
+capability
+turn_control
+channel_delivery_ack
+registry
+user_disable
+cred_positions
+egress
+tool_pod_small
+guard_hooks

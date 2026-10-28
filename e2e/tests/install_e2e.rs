@@ -36,7 +36,7 @@ use support::{kubectl, kubectl_run_rm, mint, PortForward, NAMESPACE};
 fn broker_and_coordinator() -> &'static KeyRing {
     static KEYRING: OnceLock<KeyRing> = OnceLock::new();
     KEYRING.get_or_init(|| {
-        support::bring_up_broker_and_coordinator()
+        support::adopt_or_bring_up().map(|(ring, _)| ring)
             .expect("failed to seed the shared signing key and bring up broker + coordinator")
     })
 }
@@ -407,8 +407,8 @@ fn mutation_check_broker_dns_repoint_is_load_bearing() {}
 /// then rebuild the broker's `:e2e` image the same way `cluster-up.sh`
 /// originally built it and redeploy:
 ///   kubectl -n kubeclaw-e2e rollout restart deployment/broker
-/// waiting for the rollout the same way `bring_up_broker_and_coordinator`
-/// (e2e/tests/support/mod.rs) does before trusting the cluster again.
+/// waiting for the rollout the same way `support::wait_for_rollout_stable`
+/// (e2e/tests/support/mod.rs, used by the bring-up and adopt paths) does before trusting the cluster again.
 #[test]
 #[ignore = "requires rebuilding and redeploying the broker image with I10 reverted -- run manually per this test's own doc comment"]
 fn mutation_check_i10_resolver_filter_is_load_bearing() {}
