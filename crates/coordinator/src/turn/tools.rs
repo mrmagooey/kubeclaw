@@ -49,12 +49,6 @@ pub struct CallMeta {
     pub group_size: usize,
 }
 
-/// A coordinator built-in tool (architecture §7 step 6 amendment):
-/// `kubeclaw/schedule_turn` is never a `tool_manifest` row -- that schema
-/// rejects `/` in names -- but the model must still be able to see and call
-/// it. This inverts the `kubeclaw/`-prefixed hook precedent (§6.3): hooks
-/// are hidden from the model, built-ins are offered to it. A built-in still
-/// passes the same grants-and-ceiling intersection as any registry tool.
 /// What a built-in that RETURNS MEDIA to the model needs beyond `call`'s arguments (docs/specs/2026-10-28-v2-attachment-handles.md
 /// A4/A6): the producing call's `tool_use_id`, the turn's side-output state, the provider (to ask what it can read) and the
 /// context window (for the shared document budget).
@@ -65,6 +59,12 @@ pub struct MediaCtx<'a> {
     pub window: u32,
 }
 
+/// A coordinator built-in tool (architecture §7 step 6 amendment):
+/// `kubeclaw/schedule_turn` is never a `tool_manifest` row -- that schema
+/// rejects `/` in names -- but the model must still be able to see and call
+/// it. This inverts the `kubeclaw/`-prefixed hook precedent (§6.3): hooks
+/// are hidden from the model, built-ins are offered to it. A built-in still
+/// passes the same grants-and-ceiling intersection as any registry tool.
 #[async_trait::async_trait]
 pub trait BuiltinTool: Send + Sync {
     fn name(&self) -> &'static str;

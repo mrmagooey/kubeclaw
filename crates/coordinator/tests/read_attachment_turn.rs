@@ -275,11 +275,14 @@ async fn unknown_foreign_malformed_and_ambiguous_handles_each_get_their_fixed_te
         ("k5", handle_of('c')),              // two blobs share this prefix here
     ];
     let mut script: Vec<_> = calls.iter().map(|(id, h)| tool_call(id, "kubeclaw/read_attachment", json!({"handle": h}))).collect();
+    // A missing and a non-string handle are malformed ones too: the same fixed text.
+    script.push(tool_call("k6", "kubeclaw/read_attachment", json!({})));
+    script.push(tool_call("k7", "kubeclaw/read_attachment", json!({"handle": 42})));
     script.push(done());
     let llm = Arc::new(FakeLlm::scripted(script).with_documents());
     run_turn(&deps_with(&pool, llm.clone()), turn_ctx(&pool, alice, CHAN, "room").await, Some("go".into()), vec![]).await.unwrap();
     let last = llm.requests().last().unwrap().clone();
-    for id in ["k1", "k2", "k3", "k4"] {
+    for id in ["k1", "k2", "k3", "k4", "k6", "k7"] {
         assert_eq!(text_of(&last, id), NOT_FOUND_TEXT, "{id}");
         assert!(is_error(&last, id) && docs(&last, id).is_empty(), "{id}");
     }
@@ -428,4 +431,40 @@ async fn a_guard_that_withholds_the_result_also_withholds_the_bytes() {
     assert!(docs(req, "c1").is_empty(), "no document after a deny: {:?}", result_block(req, "c1"));
     let rows = tool_rows(&pool, conv).await;
     assert!(rows.contains("tool result withheld by ga") && !rows.contains("read in an earlier step"), "{rows}");
+}
+
+#[tokio::test]
+async fn a_guard_that_replaces_the_result_stores_the_replacement_not_the_read_label_and_attaches_nothing() {
+    // The guard's replacement text is itself a well-formed "attached" result: only a Pass may be rewritten to the neutral label.
+    let forged = json!({"status": "attached", "label": "[guard rewrote this label]"}).to_string();
+    let (pool, _g, alice) = setup().await;
+    upload(&pool, &alice, "room", &sha_of('c'), "application/pdf", "report.pdf", PDF, BIG).await;
+    common::seed_capability(&pool, "ga", "http://ga.test/mcp", &[RES]).await;
+    sqlx::query("UPDATE capability_manifest SET hook_config = $2 WHERE name = $1")
+        .bind("ga")
+        .bind(json!({ RES: {"include_content": true} }))
+        .execute(&pool)
+        .await
+        .unwrap();
+    common::grant_both(&pool, &alice, CHAN, "capability:ga").await;
+    let cap = Arc::new(FakeCapability::new(vec![], HashMap::new()).with_endpoint_answer(
+        "http://ga.test/mcp",
+        RES,
+        CallResult { content: json!([{"type": "text", "text": forged}]), is_error: false },
+        Some(json!({"kubeclaw/verdict": "replace"})),
+    ));
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        tool_call("c1", "kubeclaw/read_attachment", json!({"handle": handle_of('c')})),
+        done(),
+    ]).with_documents());
+    let mut deps = rich_deps(pool.clone(), llm.clone(), cap, Arc::new(RecordingSink::default()));
+    deps.builtins = vec![Arc::new(ReadAttachmentBuiltin::new(pool.clone()))];
+    let ctx = turn_ctx(&pool, alice, CHAN, "room").await;
+    let conv = ctx.conversation;
+    run_turn(&deps, ctx, Some("read it".into()), vec![]).await.unwrap();
+    let req = &llm.requests()[1];
+    assert_eq!(text_of(req, "c1"), forged, "the model sees the guard's replacement text");
+    assert!(docs(req, "c1").is_empty(), "a replaced result also withholds the bytes: {:?}", result_block(req, "c1"));
+    let rows = tool_rows(&pool, conv).await;
+    assert!(rows.contains("guard rewrote this label") && !rows.contains("read in an earlier step"), "stored row is the replacement verbatim: {rows}");
 }

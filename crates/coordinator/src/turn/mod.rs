@@ -1231,7 +1231,7 @@ async fn call_and_guard_tool(
     approvals: &approval::TurnApprovals,
     rich: &mut rich::TurnRichState,
     guard_authz: &hooks::GuardAuthz,
-) -> anyhow::Result<(serde_json::Value, metrics::ToolRecord)> {
+) -> anyhow::Result<(serde_json::Value, metrics::ToolRecord, bool)> {
     let (_, tool_source) = metrics::tool_identity(visible, name);
     let group_size = meta.group_size;
     match run_one_tool_call(
@@ -1255,6 +1255,7 @@ async fn call_and_guard_tool(
                 source: tool_source,
                 outcome: metrics::outcome_label(metrics::ToolPath::Refused(kind)),
             },
+            false,
         )),
         ToolCallOutcome::Dispatched { result, source } => {
             let call = hooks::ToolResultCall {
@@ -1286,6 +1287,7 @@ async fn call_and_guard_tool(
                     source: tool_source,
                     outcome,
                 },
+                passed,
             ))
         }
     }
@@ -2335,8 +2337,11 @@ async fn run_turn_body(
             .await;
             let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let (reported_name, tool_source) = metrics::tool_identity(&visible, name);
+            // F7: whether the result guard passed this call untouched (a replaced/withheld result is the guard's text, never a label).
+            let mut guard_passed = false;
             let result = match called {
-                Ok((result, rec)) => {
+                Ok((result, rec, passed)) => {
+                    guard_passed = passed;
                     trail.metrics().record_tool(
                         reported_name,
                         rec.source,
@@ -2389,7 +2394,7 @@ async fn run_turn_body(
             let mut normalized =
                 rich::normalize_tool_content(id, &result, &mut turn_rich, images_enabled);
             // A5: the stored row for a read that attached media is the neutral label, never the JSON or any bytes.
-            if name == attachment_tools::READ_ATTACHMENT_TOOL {
+            if name == attachment_tools::READ_ATTACHMENT_TOOL && guard_passed {
                 if let Some(label) = attachment_tools::persisted_label(&result) {
                     normalized.text = label;
                 }

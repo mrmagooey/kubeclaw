@@ -72,8 +72,9 @@ impl BuiltinTool for ReadAttachmentBuiltin {
         _meta: CallMeta,
         media: &mut MediaCtx<'_>,
     ) -> anyhow::Result<serde_json::Value> {
+        // A missing or non-string handle is a malformed one: the same outcome as an unknown handle (spec).
         let Some(handle) = arguments["handle"].as_str() else {
-            anyhow::bail!("handle is required");
+            anyhow::bail!(NOT_FOUND_TEXT);
         };
         let row = match attachment_handle::resolve(&self.pool, ctx.conversation, handle).await {
             Ok(r) => r,

@@ -1811,6 +1811,23 @@ mod tests {
     }
 
     #[test]
+    fn discarding_a_tool_ids_images_refunds_the_image_byte_budget() {
+        let mib = 1024 * 1024;
+        let mut s = TurnRichState::default();
+        assert!(s.add_attachment_image("r1", "image/png", &vec![0u8; 4 * mib]));
+        assert!(s.add_attachment_image("r2", "image/png", &vec![0u8; 4 * mib]));
+        assert!(
+            !s.add_attachment_image("r3", "image/png", &vec![0u8; 3 * mib]),
+            "control: 8 + 3 MiB is over the 10 MiB byte budget (the count cap is nowhere near)"
+        );
+        s.discard_tool_media("r1");
+        assert!(
+            s.add_attachment_image("r3", "image/png", &vec![0u8; 3 * mib]),
+            "the discarded image's bytes are refunded"
+        );
+    }
+
+    #[test]
     fn no_capability_result_shape_can_attach_a_document_for_the_model() {
         let pdf = b64(b"%PDF-1.7 x");
         for block in [
