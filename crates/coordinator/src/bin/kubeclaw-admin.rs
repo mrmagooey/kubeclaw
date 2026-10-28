@@ -613,7 +613,7 @@ enum QuotaAction {
     Set {
         #[command(flatten)]
         subject: QuotaSubjectArg,
-        /// One of: llm_turn, tool_invocation, schedule_create, schedule_fire, llm_call, embedding_call, task_create.
+        /// One of: llm_turn, tool_invocation, schedule_create, schedule_fire, llm_call, embedding_call, task_create, attachment_fetch.
         #[arg(long)]
         kind: String,
         #[arg(long)]

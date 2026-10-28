@@ -15,6 +15,7 @@ pub enum QuotaKind {
     LlmCall,
     EmbeddingCall,
     TaskCreate,
+    AttachmentFetch,
 }
 
 impl QuotaKind {
@@ -33,13 +34,14 @@ impl QuotaKind {
             QuotaKind::LlmCall => "llm_call",
             QuotaKind::EmbeddingCall => "embedding_call",
             QuotaKind::TaskCreate => "task_create",
+            QuotaKind::AttachmentFetch => "attachment_fetch",
         }
     }
 
     /// The admin surface's own reverse of `as_str` (S3-T1, quota
     /// administration): every string `quota_bucket.kind`'s CHECK constraint
     /// accepts (`0007_quota_kind_schedule.sql`, widened by
-    /// `0025_workload_gateway.sql` and `0028_gateway_embeddings.sql` and `0029_background_tasks.sql`), so an operator can
+    /// `0025_workload_gateway.sql` and `0028_gateway_embeddings.sql` and `0029_background_tasks.sql` and `0057_quota_kind_attachment_fetch.sql`), so an operator can
     /// provision a bucket for any of the five kinds this process actually
     /// consumes (`turn/mod.rs`, `schedule/mod.rs`), not just the two named
     /// in the original M2a spec text. `None` for anything else -- the admin
@@ -54,6 +56,7 @@ impl QuotaKind {
             "llm_call" => Some(QuotaKind::LlmCall),
             "embedding_call" => Some(QuotaKind::EmbeddingCall),
             "task_create" => Some(QuotaKind::TaskCreate),
+            "attachment_fetch" => Some(QuotaKind::AttachmentFetch),
             _ => None,
         }
     }
@@ -551,6 +554,13 @@ mod tests {
     }
 
     #[test]
+    fn attachment_fetch_round_trips_and_charges_the_principal_only() {
+        assert_eq!(QuotaKind::AttachmentFetch.as_str(), "attachment_fetch");
+        assert_eq!(QuotaKind::parse("attachment_fetch"), Some(QuotaKind::AttachmentFetch));
+        assert!(!QuotaKind::AttachmentFetch.charges_channel());
+    }
+
+    #[test]
     fn quota_kind_parse_round_trips_every_variant_and_rejects_unknown_strings() {
         // Positive control: every variant's as_str parses back to itself.
         for kind in [
@@ -560,6 +570,7 @@ mod tests {
             QuotaKind::ScheduleFire,
             QuotaKind::LlmCall,
             QuotaKind::EmbeddingCall,
+            QuotaKind::AttachmentFetch,
         ] {
             assert_eq!(QuotaKind::parse(kind.as_str()), Some(kind));
         }

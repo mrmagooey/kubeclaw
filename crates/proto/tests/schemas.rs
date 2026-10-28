@@ -2011,3 +2011,23 @@ fn rejects_egress_profiles_with_a_bad_member_or_a_foreign_field() {
     assert!(validate(SchemaKind::EgressProfiles, &with("name", json!("a".repeat(63)))).is_ok());
     assert!(validate(SchemaKind::EgressProfiles, &with("name", json!("9-lives"))).is_ok());
 }
+
+#[test]
+fn uses_attachments_is_a_boolean_on_tools_and_capabilities() {
+    for (kind, base) in [
+        (SchemaKind::ManifestTool, tool_with(json!({}))),
+        (SchemaKind::ManifestCapability, capability_with(json!({}))),
+    ] {
+        let with = |uses: serde_json::Value| {
+            let mut m = base.clone();
+            m["uses"] = uses;
+            m
+        };
+        for ok in [json!({"attachments": true}), json!({"attachments": false}), json!({"attachments": true, "embeddings": true})] {
+            assert!(validate(kind, &with(ok.clone())).is_ok(), "{kind:?} {ok}");
+        }
+        for bad in [json!({"attachments": "yes"}), json!({"attachments": 1}), json!({"attachments": null})] {
+            assert!(validate(kind, &with(bad.clone())).is_err(), "{kind:?} {bad}");
+        }
+    }
+}
