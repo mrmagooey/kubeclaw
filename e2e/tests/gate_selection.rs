@@ -77,7 +77,7 @@ const CLUSTER_ENTRY_POINTS: &[&str] = &[
     "adopt_or_bring_up",
     "probe_exec",
 ];
-/// The word is assembled so this file never spells it (the no-cluster scan allows it only in six named files).
+/// The word is assembled so this file never spells it (the no-cluster scan allows it only in the six files it names).
 const K: &str = concat!("kube", "ctl");
 
 fn kubectl_spawners() -> Vec<String> {

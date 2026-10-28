@@ -2874,8 +2874,11 @@ altogether.
   `bring_up_broker_and_coordinator()`, the forcing call) it brings up and rewrites the marker.
   **Secret backends:** the two owner binaries (`BACKEND_OWNER_BINARIES`: `secret_backends` and
   `capability_user_credentials`) set backend and policy per test and restore once in
-  `zz_restore_default_cluster`; every other binary's `ensure_control_plane` heals a drifted cluster
-  back to backend `file` with the policy present. **Host seeding and probes:** fixtures are seeded on
+  `zz_restore_default_cluster`; every other binary entering through `ensure_control_plane` or
+  `adopt_or_bring_up` heals a drifted cluster back to backend `file` with the policy present
+  (`egress` and `range_egress` keep their own `bring_up_broker()` and so neither heal nor sweep;
+  the next file in a gate run does both). The sweep deletes every labelled probe pod, the current
+  process's included, so probe pods assume serial runs (`--test-threads=1`, as the gate runs). **Host seeding and probes:** fixtures are seeded on
   the host over a port-forward to Postgres (`KUBECLAW_ALLOW_SEED_FIXTURE=1` on the child only); the
   in-pod seed path stays as a canary (`seed_e2e_fixture_in_pod`, used by `audit_admin`). Curl probes
   run by `exec` in standing pods labelled `kubeclaw.io/e2e-probe-pod`; each process keeps its first
