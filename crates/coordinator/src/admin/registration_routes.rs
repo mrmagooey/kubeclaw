@@ -44,7 +44,8 @@ pub struct PutBody {
     allowed_groups: Vec<String>,
     #[serde(default)]
     allowed_email_domains: Vec<String>,
-    pending_max: i64,
+    /// A `Number`, not `i64`: an out-of-range integer is a 422 on `pending_max`, not a generic body rejection.
+    pending_max: serde_json::Number,
 }
 
 pub async fn get_registration_route(
@@ -71,7 +72,8 @@ pub async fn put_registration_route(
         &body.mode,
         body.allowed_groups,
         body.allowed_email_domains,
-        body.pending_max,
+        // Anything that is not an in-range integer maps to a value `normalize` refuses.
+        body.pending_max.as_i64().unwrap_or(i64::MAX),
     )
     .map_err(|e| {
         AdminError::new(

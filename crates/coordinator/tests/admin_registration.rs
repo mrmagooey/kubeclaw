@@ -63,12 +63,17 @@ async fn put_is_a_full_document_replace_so_omitted_lists_clear_the_gate() {
 #[tokio::test]
 async fn invalid_documents_are_422_with_the_field_and_change_nothing() {
     let (_pool, _g, addr, c, t) = setup(None).await;
+    assert_eq!(put(&c, addr, &t, json!({"mode":"approval","allowed_groups":["x"],"allowed_email_domains":["a.com"],"pending_max":7})).await.0, 200);
+    let before = get(&c, addr, &t).await.1;
+    assert_eq!(before["mode"], "approval", "positive control: the baseline is not the seeded default");
     for (body, field) in [
         (json!({"mode":"Closed","pending_max":10}), "mode"),
         (json!({"mode":"open","allowed_email_domains":["a@b.com"],"pending_max":10}), "allowed_email_domains"),
         (json!({"mode":"open","allowed_groups":[""],"pending_max":10}), "allowed_groups"),
         (json!({"mode":"open","pending_max":0}), "pending_max"),
         (json!({"mode":"open","pending_max":100001}), "pending_max"),
+        (json!({"mode":"open","pending_max":18446744073709551615u64}), "pending_max"),
+        (json!({"mode":"open","allowed_email_domains":["*.corp.com"],"pending_max":10}), "allowed_email_domains"),
     ] {
         let (s, v) = put(&c, addr, &t, body.clone()).await;
         assert_eq!((s, v["field"].as_str()), (422, Some(field)), "{body}");
@@ -79,14 +84,16 @@ async fn invalid_documents_are_422_with_the_field_and_change_nothing() {
         let (s, _) = put(&c, addr, &t, body.clone()).await;
         assert!((400..500).contains(&s), "{body}: {s}");
     }
-    assert_eq!(get(&c, addr, &t).await.1["mode"], "open", "no invalid document was applied");
+    assert_eq!(get(&c, addr, &t).await.1, before, "no invalid document was applied (incl. updated_at/updated_by)");
 }
 
 #[tokio::test]
 async fn the_read_grant_reads_but_cannot_write_and_an_unrelated_grant_cannot_read() {
     let (_pool, _g, addr, c, t) = setup(Some(("read", "admin:registration"))).await;
     assert_eq!(get(&c, addr, &t).await.0, 200);
+    let before = get(&c, addr, &t).await.1;
     assert_eq!(put(&c, addr, &t, json!({"mode":"closed","pending_max":10})).await.0, 403);
+    assert_eq!(get(&c, addr, &t).await.1, before, "the refused PUT changed nothing");
     let (_pool2, _g2, addr2, c2, t2) = setup(Some(("admin", "admin:users"))).await;
     assert_eq!(get(&c2, addr2, &t2).await.0, 403);
 }

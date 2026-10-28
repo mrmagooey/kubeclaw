@@ -162,8 +162,8 @@ fn bad(field: &'static str, message: impl Into<String>) -> PolicyInvalid {
 
 /// Validates and normalises a policy document (R19): exact lowercase `mode`; lists trimmed and de-duplicated (first
 /// occurrence wins) BEFORE the 64-entry bound; each entry 1..=253 bytes; domains lowercased with `to_ascii_lowercase`,
-/// ASCII only, no `@`, no leading or trailing `.`; `pending_max` in `1..=100000`. A wildcard such as `*.corp.com` is
-/// accepted as plain text and simply never matches (matching is exact).
+/// ASCII only, only `[a-z0-9.-]`, no leading or trailing `.`; groups reject control characters; `pending_max` in
+/// `1..=100000`. A wildcard such as `*.corp.com` is therefore refused.
 pub fn normalize(
     mode: &str,
     groups: Vec<String>,
@@ -190,14 +190,19 @@ pub fn normalize(
             }
             if !out.contains(&t) {
                 out.push(t);
+                if out.len() > MAX_LIST {
+                    return Err(bad(field, format!("at most {MAX_LIST} entries")));
+                }
             }
-        }
-        if out.len() > MAX_LIST {
-            return Err(bad(field, format!("at most {MAX_LIST} entries")));
         }
         Ok(out)
     }
-    let allowed_groups = clean("allowed_groups", groups, |g| Ok(g.to_string()))?;
+    let allowed_groups = clean("allowed_groups", groups, |g| {
+        if g.chars().any(char::is_control) {
+            return Err("groups must not contain control characters".into());
+        }
+        Ok(g.to_string())
+    })?;
     let allowed_email_domains = clean("allowed_email_domains", domains, |d| {
         if !d.is_ascii() {
             return Err("domains must be ASCII (use the punycode form)".into());
@@ -205,7 +210,11 @@ pub fn normalize(
         if d.contains('@') || d.starts_with('.') || d.ends_with('.') {
             return Err("a domain has no '@' and no leading or trailing '.'".into());
         }
-        Ok(d.to_ascii_lowercase())
+        let d = d.to_ascii_lowercase();
+        if !d.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-') {
+            return Err("domains may contain only a-z, 0-9, '.' and '-'".into());
+        }
+        Ok(d)
     })?;
     Ok(RegistrationPolicy { mode, allowed_groups, allowed_email_domains, pending_max })
 }
@@ -361,6 +370,11 @@ mod tests {
             ("allowed_email_domains", n("open", &[], &["c\u{f6}rp.com"], 10)),
             ("allowed_email_domains", n("open", &[], &[""], 10)),
             ("allowed_email_domains", n("open", &[], &[&"d".repeat(254)], 10)),
+            ("allowed_email_domains", n("open", &[], &["*.corp.com"], 10)),
+            ("allowed_email_domains", n("open", &[], &["cor p.com"], 10)),
+            ("allowed_email_domains", n("open", &[], &["corp.com/x"], 10)),
+            ("allowed_groups", n("open", &["a\nb"], &[], 10)),
+            ("allowed_groups", n("open", &["a\u{0}b"], &[], 10)),
             ("pending_max", n("open", &[], &[], 0)),
             ("pending_max", n("open", &[], &[], 100_001)),
             ("pending_max", n("open", &[], &[], -5)),

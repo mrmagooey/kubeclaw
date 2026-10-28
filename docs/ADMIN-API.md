@@ -223,7 +223,7 @@ Tombstones are permanent and usernames are not reusable: there is no user delete
 ## Registration
 
 The install-wide policy for never-seen OIDC sign-ins (modes `open`, `closed`, `approval`, plus optional group and
-verified-email-domain gates). It takes effect on the next never-seen sign-in; existing users are never re-evaluated.
+verified-email-domain gates). It takes effect on the next never-seen sign-in; existing users are never re-evaluated. `admin:registration` is a sensitive grant: setting `open` admits new active principals.
 
 ### GET /admin/registration
 
@@ -237,17 +237,17 @@ Grant `admin:registration`, admin. Body `{"mode": "open|closed|approval", "allow
 Answers the stored document (same shape as `GET`).
 
 Normalisation: lists are trimmed and de-duplicated (first occurrence wins) before the bound of 64 entries; each entry is 1 to 253 bytes.
-Groups keep their case and must be non-empty after trimming. Domains are lowercased, ASCII only (punycode for IDNs), with no `@` and no
-leading or trailing `.`. A wildcard such as `*.corp.com` is stored as text and never matches (matching is exact). `pending_max` is
-`1..=100000`; lowering it below the current pending count leaves existing pending users alone and only affects new arrivals.
+Groups keep their case and must be non-empty after trimming. Groups must not contain control characters. Domains are lowercased and may contain only `a-z`, `0-9`, `.` and `-` (punycode for IDNs), with no
+leading or trailing `.`; wildcards such as `*.corp.com` are refused (matching is exact). `pending_max` is
+`1..=100000` (any non-integer or out-of-range number is a `422` on `pending_max`); lowering it below the current pending count leaves existing pending users alone and only affects new arrivals.
 
 An invalid value is `422 {"code": "invalid_registration_policy", "field": "<field>", "message": "<field>: ..."}`:
 
 | `field` | Refused when |
 |---|---|
 | `mode` | not exactly `open`, `closed` or `approval` (case-sensitive) |
-| `allowed_groups` | an entry is empty after trimming or over 253 bytes, or more than 64 distinct entries |
-| `allowed_email_domains` | an entry is empty, over 253 bytes, non-ASCII, contains `@`, starts or ends with `.`, or more than 64 distinct entries |
+| `allowed_groups` | an entry is empty after trimming, over 253 bytes or contains a control character, or more than 64 distinct entries |
+| `allowed_email_domains` | an entry is empty, over 253 bytes, has a character outside `a-z0-9.-` (after lowercasing; this covers `@`, wildcards and non-ASCII), starts or ends with `.`, or more than 64 distinct entries |
 | `pending_max` | outside `1..=100000` |
 
 A body that is not a JSON object of the right shape (missing `mode`, a non-integer `pending_max`, an unknown field) is a `4xx` from the
