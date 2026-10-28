@@ -39,7 +39,7 @@ pub fn image_placeholder(mime: &str, size: usize) -> String {
     format!("[image: {mime}, {size} bytes]")
 }
 pub fn binary_placeholder(mime: &str, size: usize) -> String {
-    format!("[attachment: {mime}, {size} bytes]")
+    format!("[tool file: {mime}, {size} bytes]")
 }
 pub fn user_only_placeholder(mime: &str, size: usize) -> String {
     format!("[user-facing attachment: {mime}, {size} bytes]")
@@ -959,7 +959,7 @@ mod tests {
         assert_eq!(
             n.text,
             format!(
-                "[attachment: audio/wav, {} bytes]\n[attachment: application/pdf, {} bytes]",
+                "[tool file: audio/wav, {} bytes]\n[tool file: application/pdf, {} bytes]",
                 wav.len(),
                 pdf.len()
             )
@@ -1025,7 +1025,7 @@ mod tests {
         // A blob resource: placeholder only, bytes never in the text.
         let blob = json!({"type":"resource","resource":{"uri":"file:///p","mimeType":"application/pdf","blob": b64(b"%PDF-1.4 x")}});
         let (n3, _) = norm(&res(vec![blob]));
-        assert_eq!(n3.text, "[attachment: application/pdf, 10 bytes]");
+        assert_eq!(n3.text, "[tool file: application/pdf, 10 bytes]");
     }
 
     // --------------------------------------------- MIME and magic bytes (§4.5)
@@ -1483,7 +1483,7 @@ mod tests {
         );
         assert_eq!(
             binary_placeholder("audio/ogg", 9),
-            "[attachment: audio/ogg, 9 bytes]"
+            "[tool file: audio/ogg, 9 bytes]"
         );
         assert_eq!(
             user_only_placeholder("image/gif", 1),
@@ -1494,6 +1494,18 @@ mod tests {
             "[2 attachment(s) not shown: this channel does not support attachments]"
         );
         assert_eq!(MAX_ATTACHMENT_BYTES, 5 * 1024 * 1024);
+    }
+
+    // Scope: `binary_placeholder` ONLY. `WITHHELD_TEXT` (rich.rs:34) keeps its `[attachment withheld...` prefix by spec and is not asserted here.
+    #[test]
+    fn binary_placeholder_never_shares_the_inbound_label_prefix() {
+        let outbound = binary_placeholder("application/pdf", 10);
+        assert_eq!(outbound, "[tool file: application/pdf, 10 bytes]");
+        assert!(!outbound.starts_with("[attachment"), "an outbound placeholder must not look like an inbound label");
+        // the inbound label for the same file
+        let inbound = crate::turn::context::attachment_label(&"a".repeat(64), None, "application/pdf", 10);
+        assert!(inbound.starts_with("[attachment att_aaaaaaaaaaaa: "));
+        assert_ne!(outbound.split(':').next(), inbound.split(':').next());
     }
 
     #[test]
