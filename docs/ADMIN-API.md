@@ -250,7 +250,7 @@ An invalid value is `422 {"code": "invalid_registration_policy", "field": "<fiel
 | `allowed_email_domains` | an entry is empty, over 253 bytes, has a character outside `a-z0-9.-` (after lowercasing; this covers `@`, wildcards and non-ASCII), starts or ends with `.`, or more than 64 distinct entries |
 | `pending_max` | outside `1..=100000` |
 
-A body that is not a JSON object of the right shape (missing `mode`, a non-integer `pending_max`, an unknown field) is a `4xx` from the
+A body that is not a JSON object of the right shape (missing `mode`, a non-numeric `pending_max`, an unknown field) is a `4xx` from the
 generic JSON rejection and nothing is applied. Writes one `authz_audit` row (resource `admin:registration`, verb `admin`, the acting admin
 as principal, reason `mode=..;groups=..;domains=..;pending_max=..`).
 

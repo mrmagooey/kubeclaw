@@ -330,6 +330,7 @@ re-authorize then dispatch (MCP call or Kubernetes Job) → 10 stream, run
 | Broker proxy + credential stamping | `crates/broker/src/proxy.rs` |
 | Token minting/verification | `crates/broker/src/token.rs` |
 | Identity reconciliation | `crates/store/src/identity.rs` |
+| Registration policy (open / closed / approval, group and email-domain gate, pending users) | `crates/store/src/registration_policy.rs`, `crates/store/src/identity.rs`, `crates/coordinator/src/registration.rs` |
 | Attachment blob server + storage | `crates/coordinator/src/blob.rs`, `crates/store/src/attachment.rs` |
 | Attachment ownership check + prompt resolution (image block / historical placeholder / render cap) | `crates/coordinator/src/turn/mod.rs` (`AttachmentNotOwned`/`AttachmentGone`), `crates/coordinator/src/turn/context.rs` |
 
@@ -2164,6 +2165,29 @@ Accepted residuals of the fixes and docs of that round. Do not rediscover these 
 285. **The session pin is in memory and is lost on a coordinator restart (#54).** Because the session pin is in memory and is lost on a coordinator restart (single-replica coordinator, risk 169), that restart also ends the in-flight turn itself, so no turn ever continues unpinned; the pin is lost along with the turn. Unsolicited turns still land on one replica. Replies otherwise go to the session that sent the Inbound (guide section 7).
 286. **A lost Presence `typing = false` leaves a stale typing indicator until the adapter's local expiry (#59).** Presence is opt-in (`Features.presence`, field 8), live-only (never buffered or replayed, dropped when the adapter channel is full) and follows the turn's originating session (dropped if that session ends), so the adapter must expire the indicator itself (about 10 seconds without a refresh).
 287. **Secret-message residuals and misleading names (#64, #67).** Platforms may keep the secret message regardless (risk 251, unchanged). `inbound_consumed_secret` is buffered in memory: the flag is lost if both Start and End fell out of the 256-frame buffer or the coordinator restarted (in-memory, risk 169). The End has no idempotency key (spec gap G2), so an adapter that only sees the End matches the stored message by conversation and arrival order only. A duplicate delivery of a `/secret` message is flagged too (a retry after a lost reply re-stores the text). A sanitised attachment name can still be misleading to the user, and the sanitiser does not handle platform rules (Windows trailing dots and spaces, reserved device names), so adapters writing to disk must do that themselves.
+
+### From the registration policy, `docs/specs/2026-10-27-v2-registration-policy.md`
+
+Accepted risks:
+
+- The audit limiter (one row per code, subject and `via` per 60 s) is per process and in memory, so its counts are approximate; the coordinator is single-replica.
+- The gate is evaluated only at self-registration. There is no continuous authorisation: leaving an IdP group does not disable an existing account.
+- An IdP that omits `email_verified` refuses everyone once `allowed_email_domains` is set; use groups there.
+- The pending cap's advisory lock serialises approval-mode first sign-ins (acceptable at expected sign-up rates).
+- The policy is read before the advisory lock, so a registration in flight during a concurrent PUT can apply the previous policy's cap once.
+- `created_at` is NULL for users that pre-date migration 0056; `created_after` excludes them.
+- Rejecting a pending user (`disable`) does not fire `on_principal_disabled`; a later `enable` fires `on_principal_enabled`.
+- A deleted or unreadable policy row makes first sign-ins fail closed (`identity_unavailable`) until it is restored.
+- `registration set` is a full-document replace, so omitting `--allowed-group` silently clears the gate.
+
+Deferred (one line each):
+
+- Bulk disable of users.
+- Per-instance or per-issuer registration policy.
+- A configurable groups claim.
+- Approval notifications (cycle 3 of the programme builds notifications).
+- The audit limiter is per process (a shared limiter would need external state).
+- Policy read before the advisory lock (see above); moving the read under the lock would close it.
 
 ---
 

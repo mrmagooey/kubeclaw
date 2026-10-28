@@ -508,7 +508,7 @@ tool access) is in `docs/INSTALL.md`: "OIDC sign-in through the broker", "OIDC i
   first. It is checked against the verifier's issuer and audience, its signature, and its `exp`, each time. Keep it fresh: refresh
   it before it expires, and handle `identity_expired` (the token's `exp` has passed: refresh or ask the user to sign in, then
   resend the same `idempotency_key`; section 3, "Inbound idempotency"). `identity_invalid` means the token was refused (wrong
-  issuer or audience, bad signature, unknown key, or a disabled account, deliberately not distinguished); do not resend it. If the
+  issuer or audience, bad signature, unknown key, or a disabled account, deliberately not distinguished); do not resend it. An adapter should render `identity_invalid` as `sign-in refused - contact your administrator` rather than inviting a retry. If the
   IdP's keys are unreachable the answer is `identity_unavailable`: not the user's fault, retry later. Signing keys are cached and
   refetched by the coordinator, so a key the IdP revokes stops verifying within a bounded time (INSTALL, "OIDC requirements").
 - **`native_identity` is ignored.** Send it empty. The principal is the verified issuer and `sub` of the token, nothing the adapter
@@ -698,7 +698,7 @@ delays later messages of the same session from being accepted, at most 30 s, aft
   | `turn_error` | the turn failed (message is user-safe) | yes |
   | `turn_setup_failed` | the conversation store failed, or setting up the turn took too long (30 s) | yes |
   | `identity_expired` | the identity token's `exp` has passed. Ask the user to sign in again, then resend | yes |
-  | `identity_invalid` | the identity was refused: bad signature, wrong issuer or audience, missing claims, unknown key, a rejected signed webhook or Matrix event, an unknown or unlinked account, or a disabled account (deliberately not distinguished, so account status never leaks). Do not retry the same credential; signing in again may help | yes |
+  | `identity_invalid` | the identity was refused: bad signature, wrong issuer or audience, missing claims, unknown key, a rejected signed webhook or Matrix event, an unknown or unlinked account, or a disabled account; also: registration is closed, the sign-in did not satisfy the group or email-domain gate, or the account is awaiting approval (all deliberately indistinguishable, so account status never leaks). Do not retry the same credential; signing in again may help | yes |
   | `identity_unavailable` | the operator side could not verify: no verifier configured for this channel's scheme, the key set or verify endpoint was unreachable or timed out, or the identity/dedupe store failed. The user did nothing wrong: retry later; do **not** force a re-login | yes |
   | `conversation_busy` | the conversation's queue is full (8 waiting) or you already have 4 waiting; try again shortly (one user-facing text for both reasons) | yes |
   | `turn_cancelled` | this message's turn was cancelled (running or queued) | yes |
