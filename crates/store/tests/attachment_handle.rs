@@ -1,7 +1,7 @@
 //! Attachment handles (docs/specs/2026-10-28-v2-attachment-handles.md A1, 4.1): derived from `blob.sha256`, resolved only
 //! inside ONE conversation through `message_attachment` JOIN `message`.
 use kubeclaw_store::attachment::{insert_blob, store_outbound_attachments, NewOutboundBlob};
-use kubeclaw_store::attachment_handle::{handle_for, list, resolve, ResolveError};
+use kubeclaw_store::attachment_handle::{handle_for, list, resolve, ResolveError, LIST_MAX};
 use kubeclaw_store::conversation::{
     append_message, append_user_message_with_attachments, erase, load_or_create_conversation,
     ConversationId,
@@ -173,6 +173,20 @@ async fn list_is_newest_first_deduplicated_capped_and_empty_when_there_are_none(
     let two = list(&pool, conv, 2).await.unwrap();
     assert_eq!(two.len(), 2);
     assert_eq!(two[1].name.as_deref(), Some("three.png"));
+}
+
+#[tokio::test]
+async fn list_clamps_the_limit_to_zero_and_the_cap() {
+    let (pool, _g) = pool_with_instances(&["chan-a"]).await;
+    let conv = load_or_create_conversation(&pool, "chan-a", "room").await.unwrap();
+    for i in 0..=LIST_MAX {
+        let s = sha(&format!("{i:012x}"), 'b');
+        send(&pool, conv, "chan-a", &s, "f.png", "image/png", &[i as u8]).await;
+    }
+    assert_eq!(list(&pool, conv, LIST_MAX).await.unwrap().len(), LIST_MAX as usize, "51 blobs, capped at LIST_MAX");
+    assert_eq!(list(&pool, conv, 1000).await.unwrap().len(), LIST_MAX as usize, "an oversized limit is clamped");
+    assert_eq!(list(&pool, conv, 1).await.unwrap().len(), 1, "control: a small limit is honoured");
+    assert!(list(&pool, conv, -5).await.unwrap().is_empty(), "a negative limit clamps to zero");
 }
 
 #[tokio::test]

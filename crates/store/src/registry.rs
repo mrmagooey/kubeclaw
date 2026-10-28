@@ -141,7 +141,6 @@ impl IdentityClaimsDecl {
         }
     }
 
-    /// `attachments` counts (it is a gateway target); `tasks` does not.
     pub fn is_empty(&self) -> bool {
         !self.username && !self.email && self.groups_form() == GroupsForm::None
     }

@@ -94,11 +94,12 @@ pub async fn resolve(pool: &PgPool, conversation: ConversationId, handle: &str) 
     let shas: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT ma.sha256 FROM message_attachment ma \
          JOIN message m ON m.id = ma.message_id \
-         WHERE m.conversation_id = $1 AND left(ma.sha256, 12) = $2 \
+         WHERE m.conversation_id = $1 AND left(ma.sha256, $3) = $2 \
          ORDER BY ma.sha256 LIMIT 2",
     )
     .bind(conversation.0)
     .bind(prefix)
+    .bind(HANDLE_HEX_LEN as i32)
     .fetch_all(pool)
     .await?;
     let sha256 = match shas.as_slice() {
