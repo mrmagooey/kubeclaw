@@ -909,7 +909,9 @@ async fn require_admin_grant(
     }
 }
 
+/// Unknown parameters are rejected (400 `invalid_query`): a typo like `?staus=pending` must not return the unfiltered list.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ListUsersQuery {
     limit: Option<u32>,
     cursor: Option<String>,

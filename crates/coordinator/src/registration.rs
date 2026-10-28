@@ -18,6 +18,7 @@ use crate::auth::OidcClaims;
 pub const REGISTRATION_PENDING: &str = "registration_pending";
 pub const USER_PENDING: &str = "user_pending";
 pub const USER_DISABLED: &str = "user_disabled";
+pub const USER_STATUS_UNKNOWN: &str = "user_status_unknown";
 
 pub const AUDIT_WINDOW: Duration = Duration::from_secs(60);
 const LIMITER_CAP: usize = 10_000;
@@ -55,6 +56,11 @@ impl Limiter {
         }
         seen.insert(key.to_string(), now);
         true
+    }
+
+    /// Releases `key`'s slot (the row it reserved was never written), so the next attempt may write it.
+    pub fn forget(&self, key: &str) {
+        self.seen.lock().unwrap_or_else(|p| p.into_inner()).remove(key);
     }
 }
 
@@ -114,9 +120,16 @@ pub async fn admit_with(
         }
         other => {
             tracing::error!(status = ?other, user = %principal.0, "resolved OIDC principal has an unusable status; refusing");
+            record(pool, limiter, &identity, via, Some(principal.0), USER_STATUS_UNKNOWN, false).await;
             Ok(Admission::Refused)
         }
     }
+}
+
+/// The key includes `via` (a channel refusal must not suppress the admin_login row for the same subject within the
+/// window). The unbounded username goes last so the 300-char truncation can never drop `code` or `via`.
+fn limiter_key(code: &str, via: &str, username: &str) -> String {
+    format!("{code}|{via}|{username}").chars().take(KEY_MAX_CHARS).collect()
 }
 
 /// Writes one rate-limited `authz_audit` row. An audit failure is logged and never changes the (already refusing) outcome.
@@ -130,8 +143,7 @@ async fn record(
     allow: bool,
 ) {
     let username = format!("oidc:{}:{}", id.issuer, id.subject);
-    // The key includes `via`: a channel refusal must not suppress the admin_login row for the same subject within the window.
-    let key: String = format!("{code}|{username}|{via}").chars().take(KEY_MAX_CHARS).collect();
+    let key = limiter_key(code, via, &username);
     if !limiter.allow(&key, Instant::now()) {
         return;
     }
@@ -140,6 +152,8 @@ async fn record(
     let verdict = if allow { "allow" } else { "deny" };
     if let Err(e) = insert_identity_audit(pool, principal, &resource, verdict, &reason, Some(via)).await {
         tracing::error!(error = %e, code, "writing the registration audit row failed");
+        // The slot was reserved but no row exists: release it so the next attempt can write one.
+        limiter.forget(&key);
     }
 }
 
@@ -166,5 +180,23 @@ mod tests {
         assert!(l.allow("c", t0 + Duration::from_secs(2)), "a new key is admitted at capacity");
         assert_eq!(l.seen.lock().unwrap().len(), 2);
         assert!(l.allow("a", t0 + Duration::from_secs(3)), "a was the oldest and was evicted, so it may write again");
+    }
+
+    #[test]
+    fn forget_releases_the_slot() {
+        let l = Limiter::new(Duration::from_secs(60), 100);
+        let t0 = Instant::now();
+        assert!(l.allow("a", t0));
+        l.forget("a");
+        assert!(l.allow("a", t0 + Duration::from_secs(1)), "a forgotten key may write again inside the window");
+    }
+
+    #[test]
+    fn a_long_username_never_truncates_away_code_or_via() {
+        let long = "x".repeat(1000);
+        let a = limiter_key("user_pending", "channel", &long);
+        let b = limiter_key("user_pending", "admin_login", &long);
+        assert!(a.len() <= KEY_MAX_CHARS && a.starts_with("user_pending|channel|"));
+        assert_ne!(a, b, "via distinguishes keys even for an over-long subject");
     }
 }

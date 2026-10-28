@@ -222,9 +222,8 @@ impl StatusAction {
 
 /// `POST /admin/users/:username/disable`, `/enable` and `/approve` (S3-T4, A16/A22; R12).
 /// All three share this one handler, parameterized on `StatusAction` -- they are the same guarded write with the
-/// target status changed, and
-/// splitting them into near-identical functions would just be
-/// places the same three guards could drift apart.
+/// target status changed, and splitting them into near-identical functions
+/// would just give the same three guards places to drift apart.
 ///
 /// Order (fail-closed throughout, same discipline as `set_password_route`):
 /// auth, grant, resolve target (404), (a) refuse acting on yourself, (b) the

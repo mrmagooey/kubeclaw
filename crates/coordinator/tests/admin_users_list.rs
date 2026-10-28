@@ -92,6 +92,7 @@ async fn status_and_created_after_filter_and_compose_with_pagination() {
     )
     .await;
     assert_eq!(names(&p2), ["u-pending-2"]);
+    assert!(p2["next_cursor"].is_null(), "the last filtered page has no next cursor");
     // created_after: a past instant keeps rows with a creation time and EXCLUDES the NULL ones (anonymous)
     let (_, v) = list(&c, addr, &t, &[("created_after", "2000-01-01T00:00:00Z")]).await;
     assert!(names(&v).contains(&"u-pending-1".to_string()));
@@ -101,15 +102,37 @@ async fn status_and_created_after_filter_and_compose_with_pagination() {
     );
     let (_, v) = list(&c, addr, &t, &[("created_after", "2999-01-01T00:00:00Z")]).await;
     assert!(names(&v).is_empty());
-    // an offset with '+' survives because reqwest percent-encodes the query
-    let (s, _) = list(
-        &c,
-        addr,
-        &t,
-        &[("created_after", "2000-01-01T00:00:00+02:00")],
-    )
-    .await;
-    assert_eq!(s, 200);
+    // An offset written with '+' (reqwest percent-encodes it) is honoured and the comparison is strict `>`:
+    // an instant just after a known user's created_at, written at +02:00, excludes that user; just before includes it.
+    let (_, all) = list(&c, addr, &t, &[("status", "disabled")]).await;
+    let created = chrono::DateTime::parse_from_rfc3339(all["items"][0]["created_at"].as_str().unwrap()).unwrap();
+    let plus2 = chrono::FixedOffset::east_opt(2 * 3600).unwrap();
+    let fmt = |d: chrono::DateTime<chrono::Utc>| d.with_timezone(&plus2).to_rfc3339();
+    let after = fmt(created.with_timezone(&chrono::Utc) + chrono::Duration::milliseconds(1));
+    let before = fmt(created.with_timezone(&chrono::Utc) - chrono::Duration::milliseconds(1));
+    assert!(after.ends_with("+02:00"));
+    let (s, v) = list(&c, addr, &t, &[("status", "disabled"), ("created_after", &after)]).await;
+    assert_eq!((s, names(&v)), (200, Vec::<String>::new()), "created_after just after created_at excludes the user");
+    let (s, v) = list(&c, addr, &t, &[("status", "disabled"), ("created_after", &before)]).await;
+    assert_eq!((s, names(&v)), (200, vec!["u-disabled".to_string()]), "just before includes it");
+    // strict `>`: exactly created_at excludes it (rfc3339 has microsecond precision, as does TIMESTAMPTZ)
+    let exact = fmt(created.with_timezone(&chrono::Utc));
+    let (_, v) = list(&c, addr, &t, &[("status", "disabled"), ("created_after", &exact)]).await;
+    assert!(names(&v).is_empty(), "created_after is strictly greater-than");
+}
+
+/// A misspelled parameter is a 400, not a silently unfiltered list.
+#[tokio::test]
+async fn an_unknown_query_parameter_is_a_400_not_an_unfiltered_list() {
+    let (pool, _g, addr, c, t) = setup().await;
+    insert_user(&pool, "u-y", None, "pending").await;
+    for k in ["staus", "createdafter", "bogus"] {
+        let (s, body) = list(&c, addr, &t, &[(k, "pending")]).await;
+        assert_eq!((s, body["code"].as_str()), (400, Some("invalid_query")), "{k}");
+    }
+    // positive control: the correctly spelled parameter still works
+    let (s, v) = list(&c, addr, &t, &[("status", "pending")]).await;
+    assert_eq!((s, names(&v)), (200, vec!["u-y".to_string()]));
 }
 
 /// Review Focus 4: a filter that cannot be understood must be a 400, never an unfiltered list.

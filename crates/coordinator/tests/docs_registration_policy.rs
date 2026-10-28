@@ -1,4 +1,4 @@
-//! The registration documentation must name every audited reason code, every route and the key caveats, so the docs
+//! The registration documentation must name every audited reason code and the key caveats, so the docs
 //! cannot drift from `registration_policy::RefusalReason::code` and `registration.rs`.
 use kubeclaw_store::registration_policy::RefusalReason;
 
@@ -28,10 +28,11 @@ fn install_documents_every_reason_code_and_every_caveat() {
         kubeclaw_coordinator::registration::REGISTRATION_PENDING,
         kubeclaw_coordinator::registration::USER_PENDING,
         kubeclaw_coordinator::registration::USER_DISABLED,
+        kubeclaw_coordinator::registration::USER_STATUS_UNKNOWN,
     ]) {
         assert!(
-            section.contains(code),
-            "INSTALL.md registration section must document the audit reason `{code}`"
+            section.contains(&format!("| `{code}` |")),
+            "INSTALL.md registration section must document the audit reason `{code}` in its table"
         );
     }
     for needle in [
@@ -52,11 +53,22 @@ fn install_documents_every_reason_code_and_every_caveat() {
         "generic `identity_invalid`",
         "disable;from=pending",
         "per coordinator process",
+        "registration:oidc:",
+        "--created-after",
+        "the generic 401 on admin OIDC login",
     ] {
         assert!(
             section.contains(needle),
             "INSTALL.md registration section must mention `{needle}`"
         );
+    }
+}
+
+#[test]
+fn admin_api_documents_the_user_not_pending_and_user_pending_codes() {
+    let api = read("../../docs/ADMIN-API.md");
+    for code in ["user_not_pending", "user_pending"] {
+        assert!(api.contains(&format!("409 {code}")), "ADMIN-API.md must document `409 {code}`");
     }
 }
 

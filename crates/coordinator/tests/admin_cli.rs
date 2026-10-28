@@ -2632,6 +2632,11 @@ async fn users_list_filters_and_users_approve_work_end_to_end_through_the_cli() 
         None,
     );
     assert!(!bad.status_ok);
+    assert!(
+        bad.stderr.contains("invalid_status") || bad.stderr.contains("status must be one of"),
+        "stderr must name the status error: {}",
+        bad.stderr
+    );
     let approve = run_cli(
         &[
             "--url", &url, "users", "approve", "cli-held", "--token", &token,

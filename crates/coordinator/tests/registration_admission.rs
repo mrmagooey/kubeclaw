@@ -49,9 +49,46 @@ async fn closed_refuses_audits_once_and_writes_no_user_row() {
     // Rate limit: a second attempt inside the window writes no second row ...
     assert!(matches!(admit_with(&pool, &claims("s1"), "channel:web", &l).await.unwrap(), Admission::Refused));
     assert_eq!(audit(&pool).await.len(), 1);
-    // ... but a different subject does, and so does the same subject with a DIFFERENT reason once the admin changes policy.
+    // ... but a different subject does, ...
     admit_with(&pool, &claims("s2"), "channel:web", &l).await.unwrap();
     assert_eq!(audit(&pool).await.len(), 2);
+    // ... and so does the same subject with a DIFFERENT reason once the admin changes policy (the key includes the code).
+    set(&pool, RegistrationMode::Open, &["admins"], &[]).await;
+    admit_with(&pool, &claims("s1"), "channel:web", &l).await.unwrap();
+    let rows = audit(&pool).await;
+    assert_eq!(rows.len(), 3);
+    assert!(rows[2].3.starts_with("group_mismatch;user=oidc:https://idp.example:s1"));
+    // ... and the same subject and reason through a different `via` is not suppressed either.
+    admit_with(&pool, &claims("s1"), "admin_login", &l).await.unwrap();
+    assert_eq!(audit(&pool).await.len(), 4);
+}
+
+/// A resolved principal whose status is none of the three known values is refused AND audited (`user_status_unknown`).
+#[tokio::test]
+async fn an_unknown_status_is_refused_and_audited() {
+    let (pool, _g) = test_pool().await;
+    let Admission::Admitted(p) = admit_with(&pool, &claims("u1"), "channel:web", &limiter()).await.unwrap() else { panic!() };
+    sqlx::query(r#"ALTER TABLE "user" DROP CONSTRAINT user_status_check"#).execute(&pool).await.unwrap();
+    sqlx::query(r#"UPDATE "user" SET status = 'weird' WHERE id = $1"#).bind(p.0).execute(&pool).await.unwrap();
+    assert!(matches!(admit_with(&pool, &claims("u1"), "channel:web", &limiter()).await.unwrap(), Admission::Refused));
+    let rows = audit(&pool).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].0, rows[0].2.as_str()), (Some(p.0), "deny"));
+    assert!(rows[0].3.starts_with("user_status_unknown;user=oidc:https://idp.example:u1"));
+}
+
+/// A failed audit insert must release the limiter slot, so the next attempt (inside the window) writes the row.
+#[tokio::test]
+async fn a_failed_audit_insert_does_not_burn_the_limiter_slot() {
+    let (pool, _g) = test_pool().await;
+    set(&pool, RegistrationMode::Closed, &[], &[]).await;
+    let l = limiter();
+    sqlx::query("ALTER TABLE authz_audit RENAME TO authz_audit_off").execute(&pool).await.unwrap();
+    assert!(matches!(admit_with(&pool, &claims("f1"), "channel:web", &l).await.unwrap(), Admission::Refused));
+    sqlx::query("ALTER TABLE authz_audit_off RENAME TO authz_audit").execute(&pool).await.unwrap();
+    assert!(audit(&pool).await.is_empty(), "the failed insert wrote nothing");
+    assert!(matches!(admit_with(&pool, &claims("f1"), "channel:web", &l).await.unwrap(), Admission::Refused));
+    assert_eq!(audit(&pool).await.len(), 1, "the retry inside the window was not rate-limited away");
 }
 
 #[tokio::test]

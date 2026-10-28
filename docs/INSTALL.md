@@ -625,6 +625,7 @@ an admin login, whatever the cause, so account status never leaks to the caller.
 | `registration_pending` | a new `pending` row was just provisioned (verdict `allow`) |
 | `user_pending` | an existing pending user signed in again |
 | `user_disabled` | an existing disabled user signed in |
+| `user_status_unknown` | an existing user whose stored status is none of active, pending, disabled signed in (refused; should not happen) |
 
 To keep the log flood-safe there is at most one row per key (reason code, subject, `via`) per 60 seconds, per coordinator process,
 held in memory; treat the count as approximate. Every user status change also writes a `user:<username>` row with the
@@ -643,7 +644,7 @@ Caveats:
   change them: an unknown sender is the anonymous principal, refused unless an operator provisions an anonymous or channel quota
   bucket.
 - An old `kubeclaw-admin` prints the new status `pending` verbatim.
-- If the policy row is missing or unreadable, first sign-ins fail closed (`identity_unavailable`) until it is restored; the
+- If the policy row is missing or unreadable, first sign-ins fail closed (`identity_unavailable` on a channel, the generic 401 on admin OIDC login) until it is restored; the
   coordinator never falls back to `open`.
 
 ### A `public` entry (open https egress)
