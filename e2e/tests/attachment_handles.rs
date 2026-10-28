@@ -67,8 +67,8 @@ struct Suite {
 
 impl Suite {
     fn start() -> Result<Self> {
-        ensure_control_plane()?;
         let serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        ensure_control_plane()?;
         let _ring = shared_ring();
         if wait_for_deployment("capability-echo", Duration::from_secs(90)) != RolloutOutcome::Ready {
             bail!("HARNESS_BROKEN: deployment/capability-echo never became Ready (is e2e/manifests/capability-echo.yaml applied?)");
@@ -152,11 +152,14 @@ fn a_capability_and_a_tool_fetch_an_earlier_turns_attachment_by_handle_and_a_sec
         .map(|s| s.trim().to_string())
     };
     ensure!(count("allow", "")? == "2", "allow rows: {}", count("allow", "")?);
-    ensure!(count("deny", "AND reason = 'attachment_not_found'")? == "2", "deny rows");
+    let deny = count("deny", "AND reason = 'attachment_not_found'")?;
+    ensure!(deny == "2", "deny rows: expected 2, saw {deny}");
     for via in ["capability:echo", "tool:fetchtool"] {
-        ensure!(count("allow", &format!("AND via = '{via}'"))? == "1", "allow row via {via}");
+        let n = count("allow", &format!("AND via = '{via}'"))?;
+        ensure!(n == "1", "allow row via {via}: expected 1, saw {n}");
     }
-    ensure!(count("allow", &format!("AND reason LIKE 'message_id=%'"))? == "2", "the sending message id is recorded");
+    let with_id = count("allow", "AND reason LIKE 'message_id=%'")?;
+    ensure!(with_id == "2", "the sending message id is recorded: expected 2 rows, saw {with_id}");
     Ok(())
 }
 
