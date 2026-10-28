@@ -235,6 +235,11 @@ pub enum SetUserStatusOutcome {
     Changed,
     Unchanged,
     Erased,
+    /// `pending` -> `disabled` (the reject, R12/R13): the flip happened but NO `disabled` event was enqueued, because
+    /// consumers never saw this user enabled.
+    Rejected,
+    /// An enable of a `pending` user was refused; nothing was written. The only `pending` -> `active` path is `approve_user`.
+    Pending,
 }
 
 /// Sets `username`'s `"user".status` to `'active'` (`to_active: true`) or
@@ -278,10 +283,23 @@ pub enum SetUserStatusOutcome {
 /// (#99) A real flip also enqueues the lifecycle event (`disabled`/`enabled`) for every capability declaring the matching
 /// hook, in this same transaction and stamped with the new `status_changed_at`; a rolled-back or `Unchanged` call enqueues
 /// nothing. A re-enable of an erased user returns `Erased` and writes nothing.
+///
+/// Writes no audit row; `set_user_status_as` is the same write plus the status-change audit row (R15).
 pub async fn set_user_status(
     pool: &PgPool,
     username: &str,
     to_active: bool,
+) -> anyhow::Result<Option<SetUserStatusOutcome>> {
+    set_user_status_as(pool, username, to_active, None).await
+}
+
+/// `set_user_status` that, when `actor` is `Some`, audits a real change (`Changed`/`Rejected`) in the same transaction:
+/// resource `user:<username>`, verb `admin`, reason `enable` / `disable` / `disable;from=pending`.
+pub async fn set_user_status_as(
+    pool: &PgPool,
+    username: &str,
+    to_active: bool,
+    actor: Option<uuid::Uuid>,
 ) -> anyhow::Result<Option<SetUserStatusOutcome>> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -306,13 +324,21 @@ pub async fn set_user_status(
         return Ok(Some(SetUserStatusOutcome::Erased));
     }
 
+    // Pending users: enable is refused (approve is the explicit act); disable is the reject (R12, R13).
+    if current_status == "pending" && to_active {
+        tx.rollback().await?;
+        return Ok(Some(SetUserStatusOutcome::Pending));
+    }
+    let rejecting = current_status == "pending" && !to_active;
+
     let target_status = if to_active { "active" } else { "disabled" };
     if current_status == target_status {
         tx.commit().await?;
         return Ok(Some(SetUserStatusOutcome::Unchanged));
     }
 
-    if !to_active {
+    // A pending row is not an active admin: rejecting it can never reduce the active admin:* count, so skip the guard.
+    if !to_active && !rejecting {
         // Only relevant when the TARGET itself directly holds `admin:*` --
         // disabling anyone else can never reduce the active admin:* holder
         // count, so skip the guard (and its lock) entirely rather than
@@ -381,9 +407,10 @@ pub async fn set_user_status(
     .fetch_one(&mut *tx)
     .await?;
 
-    // #99: the lifecycle event commits (or rolls back) with the flip; the last statement before `commit`.
+    // #99: the lifecycle event commits (or rolls back) with the flip.
     // Service principals are out of scope for lifecycle events: flip, but announce nothing.
-    if is_human {
+    // R13: a reject (pending -> disabled) announces NOTHING: consumers never saw the user enabled.
+    if is_human && !rejecting {
         crate::lifecycle_outbox::enqueue_in_tx(
             &mut tx,
             id,
@@ -392,9 +419,86 @@ pub async fn set_user_status(
         )
         .await?;
     }
+    if let Some(actor) = actor {
+        let reason = match (to_active, rejecting) {
+            (true, _) => "enable",
+            (false, false) => "disable",
+            (false, true) => "disable;from=pending",
+        };
+        crate::audit::insert_audit(
+            &mut *tx,
+            actor,
+            "admin",
+            &crate::audit::scrub_audit_text(&format!("user:{username}"), 512),
+            "allow",
+            reason,
+            None,
+        )
+        .await?;
+    }
 
     tx.commit().await?;
-    Ok(Some(SetUserStatusOutcome::Changed))
+    Ok(Some(if rejecting {
+        SetUserStatusOutcome::Rejected
+    } else {
+        SetUserStatusOutcome::Changed
+    }))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApproveOutcome {
+    Approved,
+    /// The user exists but is not pending; carries the current status. Nothing was written.
+    NotPending(String),
+}
+
+/// `pending` -> `active` (R12): same per-username advisory lock as `set_user_status_as`, stamps `status_changed_at`,
+/// enqueues `enabled` for a human, audits `approve` when `actor` is given. `Ok(None)` for an unknown username.
+pub async fn approve_user(
+    pool: &PgPool,
+    username: &str,
+    actor: Option<uuid::Uuid>,
+) -> anyhow::Result<Option<ApproveOutcome>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("user:{username}"))
+        .execute(&mut *tx)
+        .await?;
+    let row: Option<(uuid::Uuid, String, bool)> =
+        sqlx::query_as(r#"SELECT id, status, kind = 'human' FROM "user" WHERE username = $1 FOR UPDATE"#)
+            .bind(username)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((id, status, is_human)) = row else {
+        return Ok(None);
+    };
+    if status != "pending" {
+        tx.rollback().await?;
+        return Ok(Some(ApproveOutcome::NotPending(status)));
+    }
+    let stamped: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        r#"UPDATE "user" SET status = 'active', status_changed_at = clock_timestamp() WHERE id = $1 RETURNING status_changed_at"#,
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if is_human {
+        crate::lifecycle_outbox::enqueue_in_tx(&mut tx, id, "enabled", stamped).await?;
+    }
+    if let Some(actor) = actor {
+        crate::audit::insert_audit(
+            &mut *tx,
+            actor,
+            "admin",
+            &crate::audit::scrub_audit_text(&format!("user:{username}"), 512),
+            "allow",
+            "approve",
+            None,
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(Some(ApproveOutcome::Approved))
 }
 
 // ---------- roles (Task 9, A5/A6) ----------

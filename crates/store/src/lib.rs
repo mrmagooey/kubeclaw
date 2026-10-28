@@ -17,6 +17,7 @@ pub mod lifecycle_outbox;
 pub mod link_code;
 pub mod principal_erase;
 pub mod rbac;
+pub mod registration_policy;
 pub mod registry;
 pub mod schedule;
 pub mod secret_meta;

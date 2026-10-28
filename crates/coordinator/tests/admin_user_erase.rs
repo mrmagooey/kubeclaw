@@ -494,9 +494,13 @@ async fn erased_user_cannot_be_reprovisioned() {
         issuer: "https://issuer.example.test".into(),
         subject: "sub-1".into(),
         email: None,
+        groups: vec![],
+        email_verified: false,
     };
     let p = kubeclaw_store::identity::resolve_or_provision_oidc(&pool, &identity)
         .await
+        .unwrap()
+        .principal()
         .unwrap();
     let name: String = sqlx::query_scalar(r#"SELECT username FROM "user" WHERE id = $1"#)
         .bind(p.0)
@@ -522,6 +526,8 @@ async fn erased_user_cannot_be_reprovisioned() {
         .unwrap();
     let again = kubeclaw_store::identity::resolve_or_provision_oidc(&pool, &identity)
         .await
+        .unwrap()
+        .principal()
         .unwrap();
     assert_eq!(
         again, p,

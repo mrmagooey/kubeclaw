@@ -306,3 +306,22 @@ async fn principal_erase_nulls_the_note_and_counts_a_row_whose_only_content_is_t
     let c = erase_principal_rows(&pool, victim, PrincipalId(bystander)).await.unwrap();
     assert_eq!(c.tasks_scrubbed, 1);
 }
+
+/// R11: a pending user is not erasable until rejected (disabled); the erase path requires `disabled`.
+#[tokio::test]
+async fn a_pending_user_cannot_be_erased_until_rejected() {
+    let (pool, _g, _victim, bystander, _c) = populated().await;
+    let pending = insert_user(&pool, "pending-victim", None, "pending").await;
+    let err = erase_principal_rows(&pool, pending, PrincipalId(bystander))
+        .await
+        .expect_err("a pending user must be rejected before erase");
+    assert!(matches!(err, PrincipalEraseError::NotDisabled));
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(pending)
+        .execute(&pool)
+        .await
+        .unwrap();
+    erase_principal_rows(&pool, pending, PrincipalId(bystander))
+        .await
+        .expect("control: once rejected (disabled) the same call succeeds");
+}

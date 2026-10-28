@@ -17,7 +17,7 @@ e2e/manifests/vault.yaml secret_backends
 e2e/manifests/service-policy.yaml secret_backends
 e2e/manifests/egress-profiles.yaml egress egress_profiles
 e2e/manifests/broker-egress-patch.yaml egress egress_profiles
-e2e/manifests/dex.yaml tool_approval identity conversation_ownership admin_login
+e2e/manifests/dex.yaml tool_approval identity conversation_ownership admin_login registration_policy
 e2e/manifests/channel-*.yaml irc matrix device_identity channel_delivery_ack channel_limits
 deploy/* keyring_adoption install_render deploy_ops_render secret_manifests_internal secret_manifests_k8s install_e2e admin_port_policy egress netpol_probe graceful_shutdown
 deploy/base/* @full
@@ -29,7 +29,7 @@ crates/store/migrations/* @full
 crates/coordinator/src/config.rs @full
 crates/coordinator/src/lib.rs @full
 crates/coordinator/src/bin/* @full
-crates/store/src/* registry registry_authz_dod identity principal_lifecycle audit_admin quota_admin user_disable conversation_ownership background_tasks schedule_lifecycle group_admin unverified_ceiling tool_approval triage_batch_a
+crates/store/src/* registry registry_authz_dod identity principal_lifecycle audit_admin quota_admin user_disable conversation_ownership background_tasks schedule_lifecycle group_admin unverified_ceiling tool_approval triage_batch_a registration_policy
 crates/policy/* registry registry_authz_dod identity principal_lifecycle audit_admin quota_admin user_disable conversation_ownership background_tasks schedule_lifecycle group_admin unverified_ceiling tool_approval
 crates/broker/src/proxy* egress egress_profiles public_egress https_proxy tcp_entries range_egress tunnel websocket
 crates/broker/src/tcp* egress egress_profiles public_egress https_proxy tcp_entries range_egress tunnel websocket
@@ -42,13 +42,14 @@ crates/coordinator/src/capability/* capability capability_conformance capability
 crates/coordinator/src/gateway/* capability capability_conformance capability_credentials capability_health capability_composition capability_auth_proxy workload_identity hook_extensions guard_hooks system_prompt_turn_pre_args turn_post_text background_tasks
 crates/coordinator/src/jobs/* background_jobs background_tasks tool_scratch tool_pod_small graceful_shutdown oidc_cancel egress_profiles tool_approval
 crates/coordinator/src/task/* background_jobs background_tasks tool_scratch tool_pod_small graceful_shutdown oidc_cancel egress_profiles tool_approval
-crates/coordinator/src/admin/* admin_api_keys admin_errors admin_item_routes admin_login admin_pagination admin_read_only registry registry_addon identity conversation_ownership principal_lifecycle quota_admin audit_admin user_disable secret_backends signed_webhook unverified_ceiling triage_batch_a
-crates/coordinator/src/auth/* admin_api_keys admin_login identity conversation_ownership signed_webhook oidc_cancel
-crates/coordinator/src/identity* admin_login identity conversation_ownership principal_lifecycle user_disable
+crates/coordinator/src/admin/* admin_api_keys admin_errors admin_item_routes admin_login admin_pagination admin_read_only registry registry_addon identity conversation_ownership principal_lifecycle quota_admin audit_admin user_disable secret_backends signed_webhook unverified_ceiling triage_batch_a registration_policy
+crates/coordinator/src/auth/* admin_api_keys admin_login identity conversation_ownership signed_webhook oidc_cancel registration_policy
+crates/coordinator/src/identity* admin_login identity conversation_ownership principal_lifecycle user_disable registration_policy
+crates/coordinator/src/registration.rs registration_policy identity
 crates/coordinator/src/principal* identity principal_lifecycle user_disable audit_admin
 crates/coordinator/src/quota* quota_admin audit_admin
 crates/coordinator/src/secrets* secret_backends capability_user_credentials
-crates/coordinator/src/channel/* channel_delivery_ack channel_limits presence attachments attachment_names attachment_hook_contract irc matrix signed_webhook device_identity tunnel
+crates/coordinator/src/channel/* channel_delivery_ack channel_limits presence attachments attachment_names attachment_hook_contract irc matrix signed_webhook device_identity tunnel registration_policy
 crates/coordinator/src/blob.rs attachments attachment_names attachment_hook_contract triage_batch_a
 crates/coordinator/src/schedule/* schedule_lifecycle turn_control
 reference/channel-http/* @full
@@ -56,7 +57,7 @@ reference/channel-irc/* irc
 reference/channel-matrix/* matrix
 reference/channel-device/* device_identity
 reference/channel-webhook/* signed_webhook
-reference/channel-web/* identity websocket
+reference/channel-web/* identity websocket registration_policy
 reference/capability-echo/* capability capability_conformance hook_extensions guard_hooks attachment_hook_contract background_tasks tool_approval
 reference/capability-external/* capability_credentials capability_user_credentials capability_health workload_identity
 reference/capability-auth-proxy/* capability_auth_proxy

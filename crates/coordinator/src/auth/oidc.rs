@@ -126,6 +126,13 @@ pub struct OidcClaims {
     pub subject: String,
     pub email: Option<String>,
     pub groups: Vec<String>,
+    /// `email_verified` as a JSON boolean `true`; absent, `"true"`, numbers and null are all `false` (R8).
+    pub email_verified: bool,
+}
+
+/// Only a JSON boolean `true` counts. A parse failure must never be permissive, and a string `"true"` from a sloppy IdP is refused by design.
+pub(crate) fn email_verified_from(v: &serde_json::Value) -> bool {
+    matches!(v, serde_json::Value::Bool(true))
 }
 
 /// The wire shape of an ID token's claims, used only to pull values out
@@ -140,6 +147,9 @@ struct IdTokenClaims {
     email: Option<String>,
     #[serde(default)]
     groups: Vec<String>,
+    // A `Value` so a non-bool never fails the whole token decode.
+    #[serde(default)]
+    email_verified: serde_json::Value,
 }
 
 /// Verifies OIDC ID tokens for one issuer/audience pair.
@@ -598,6 +608,7 @@ fn validate_token(
         subject: data.claims.sub,
         email: data.claims.email,
         groups: data.claims.groups,
+        email_verified: email_verified_from(&data.claims.email_verified),
     })
 }
 
@@ -1237,5 +1248,36 @@ mod tests {
         // other seven reused that refresh (stale-path waiters never take an
         // unknown-kid slot). fetches() counts since the reset: exactly one.
         assert_eq!(fetches(&server).await, 1);
+    }
+
+    // `Algorithm` must be in scope in this test module (`use jsonwebtoken::Algorithm;` if the module does not already import it).
+    #[test]
+    fn email_verified_is_true_only_for_a_json_true() {
+        use serde_json::json;
+        assert!(email_verified_from(&json!(true)));
+        for not in [json!(false), json!("true"), json!("True"), json!(1), json!(null), json!([true]), json!({})] {
+            assert!(!email_verified_from(&not), "{not}");
+        }
+    }
+
+    fn token_with_extra(private: &RsaPrivateKey, extra: serde_json::Value) -> String {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let mut c = serde_json::json!({"iss": ISS, "sub": "u1", "aud": AUD, "exp": now + 600});
+        for (k, v) in extra.as_object().unwrap() { c[k] = v.clone(); }
+        let pem = private.to_pkcs1_pem(LineEnding::LF).unwrap();
+        let key = EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap();
+        jsonwebtoken::encode(&Header::new(Algorithm::RS256), &c, &key).unwrap()
+    }
+
+    #[test]
+    fn the_email_verified_claim_reaches_oidc_claims_and_a_non_bool_never_fails_the_token() {
+        let k = rsa_key();
+        let jwk = rsa_jwk(&k, Some("k"), Some("RS256"));
+        let get = |extra: serde_json::Value| validate_token(&token_with_extra(&k, extra), &jwk, ISS, AUD, DEFAULT_CLOCK_SKEW_LEEWAY_SECS).unwrap().email_verified;
+        assert!(get(serde_json::json!({"email": "a@x.com", "email_verified": true})));
+        assert!(!get(serde_json::json!({"email": "a@x.com", "email_verified": false})));
+        assert!(!get(serde_json::json!({"email": "a@x.com"})), "absent is false");
+        assert!(!get(serde_json::json!({"email": "a@x.com", "email_verified": "true"})), "a string is not a bool: false, and the token still verifies");
+        assert!(!get(serde_json::json!({"email": "a@x.com", "email_verified": null})));
     }
 }

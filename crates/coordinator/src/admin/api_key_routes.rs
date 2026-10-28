@@ -148,6 +148,18 @@ pub async fn create_api_key_route(
             "API keys cannot create API keys; authenticate with a session",
         ));
     }
+    let status: Option<String> = sqlx::query_scalar(r#"SELECT status FROM "user" WHERE id = $1"#)
+        .bind(t.user_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|_| AdminError::internal())?;
+    if status.as_deref() == Some("pending") {
+        return Err(AdminError::conflict(
+            "user_pending",
+            "the user is pending approval; approve it before issuing an API key",
+        )
+        .with_field("username"));
+    }
     let name = body.name.trim();
     if name.is_empty()
         || name.chars().count() > MAX_NAME_CHARS

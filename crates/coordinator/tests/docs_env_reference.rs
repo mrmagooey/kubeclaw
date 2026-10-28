@@ -206,8 +206,16 @@ fn every_admin_cli_variable_has_a_row() {
             "kubeclaw-admin no longer reads {v} via clap env"
         );
     }
+    // Distinct names, not occurrences: `users` re-declares the credential flags so they can follow its subcommands.
+    let read: BTreeSet<&str> = src
+        .match_indices("env = \"KUBECLAW_")
+        .map(|(i, m)| {
+            let rest = &src[i + m.len() - "KUBECLAW_".len()..];
+            &rest[..rest.find('"').unwrap()]
+        })
+        .collect();
     assert!(
-        src.matches("env = \"KUBECLAW_").count() == own.len(),
+        read.len() == own.len(),
         "kubeclaw-admin reads another KUBECLAW_* env var: add it to this list and the Operator CLI table"
     );
     assert_documented(own, "Operator CLI");

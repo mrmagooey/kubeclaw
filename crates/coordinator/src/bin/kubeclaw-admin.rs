@@ -63,8 +63,13 @@ enum Command {
     Logout(TokenArg),
     /// Print the identity of the caller the given session token belongs to.
     Whoami(TokenArg),
-    /// List local accounts. Requires the `admin:users` grant.
-    Users(TokenArg),
+    /// List local accounts (`users`, `users list [--status S] [--created-after T]`) or approve a pending one
+    /// (`users approve <username>`). Requires the `admin:users` grant.
+    Users(UsersArgs),
+    /// Show (`registration get`) or replace (`registration set`) the OIDC self-registration policy. Requires
+    /// admin:registration. `set` sends the whole document: omitted lists CLEAR the gate and omitted --pending-max
+    /// resets to 1000.
+    Registration(RegistrationArgs),
     /// Link a channel identity (e.g. a Matrix user id) to an existing
     /// local account. Requires the `admin:users` grant. Create-only (spec
     /// M15): an already-linked `(provider, subject)` fails, even if it is
@@ -1188,6 +1193,73 @@ struct LoginPassword {
     password_stdin: bool,
 }
 
+// NOT `flatten(TokenArg)` at this level: `TokenArg`'s hand-written `FromArgMatches` errors with
+// MissingRequiredArgument when neither --token nor --api-key is present AT THAT LEVEL, which would break
+// `users list --token T`. The parent carries both credentials as plain optionals; the subcommands carry the real `TokenArg`.
+#[derive(Args)]
+#[command(subcommand_negates_reqs = true)]
+struct UsersArgs {
+    #[command(subcommand)]
+    action: Option<UsersAction>,
+    #[arg(long, env = "KUBECLAW_ADMIN_TOKEN")]
+    token: Option<String>,
+    #[arg(long, env = "KUBECLAW_ADMIN_API_KEY")]
+    api_key: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum UsersAction {
+    /// List users, optionally filtered. Requires admin:users.
+    List {
+        /// active, disabled or pending.
+        #[arg(long)]
+        status: Option<String>,
+        /// RFC 3339; only users created strictly after it (users from before the upgrade have no creation time and never match).
+        #[arg(long)]
+        created_after: Option<String>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Approve a pending user (POST /admin/users/:username/approve); prints the returned user as JSON.
+    Approve {
+        username: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
+#[derive(Args)]
+struct RegistrationArgs {
+    #[command(subcommand)]
+    action: RegistrationAction,
+}
+
+#[derive(Subcommand)]
+enum RegistrationAction {
+    /// Print the current policy as JSON.
+    Get {
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Replace the policy (PUT /admin/registration); prints the stored policy as JSON.
+    Set {
+        /// open, closed or approval.
+        #[arg(long)]
+        mode: String,
+        /// A group the `groups` claim must contain (repeatable; any one suffices). None given = no group gate.
+        #[arg(long = "allowed-group")]
+        allowed_group: Vec<String>,
+        /// A verified-email domain (repeatable; any one suffices). None given = no domain gate.
+        #[arg(long = "allowed-email-domain")]
+        allowed_email_domain: Vec<String>,
+        /// Cap on users waiting in `pending` (approval mode), 1..=100000.
+        #[arg(long, default_value_t = 1000)]
+        pending_max: u32,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
 /// The caller's credential: a session token (`--token`) or an admin API key
 /// (`--api-key`). Both go out as the same `Authorization: Bearer` value, so
 /// the rest of the CLI only ever sees `token`; the key wins when both are set.
@@ -1932,13 +2004,100 @@ async fn run() -> anyhow::Result<()> {
             let who: serde_json::Value = resp.json().await?;
             println!("{}", render_manifest_json(&who));
         }
-        Command::Users(TokenArg { token }) => {
-            let url = reqwest::Url::parse(&join_url(&cli.url, "/admin/users"))
-                .with_context(|| format!("parsing --url {:?}", cli.url))?;
-            let all =
-                list_all(&client, url, &token, cli.limit, authenticated_error_message).await?;
-            println!("{}", render_manifest_json(&all));
-        }
+        Command::Users(UsersArgs {
+            action,
+            token,
+            api_key,
+        }) => match action {
+            None => {
+                let token = api_key
+                    .or(token)
+                    .ok_or_else(|| anyhow::anyhow!("one of --token or --api-key is required"))?;
+                let url = reqwest::Url::parse(&join_url(&cli.url, "/admin/users"))
+                    .with_context(|| format!("parsing --url {:?}", cli.url))?;
+                let all =
+                    list_all(&client, url, &token, cli.limit, authenticated_error_message).await?;
+                println!("{}", render_manifest_json(&all));
+            }
+            Some(UsersAction::List {
+                status,
+                created_after,
+                token: TokenArg { token },
+            }) => {
+                let mut url = reqwest::Url::parse(&join_url(&cli.url, "/admin/users"))
+                    .with_context(|| format!("parsing --url {:?}", cli.url))?;
+                {
+                    let mut q = url.query_pairs_mut();
+                    if let Some(s) = &status {
+                        q.append_pair("status", s);
+                    }
+                    if let Some(c) = &created_after {
+                        q.append_pair("created_after", c);
+                    }
+                }
+                let all =
+                    list_all(&client, url, &token, cli.limit, authenticated_error_message).await?;
+                println!("{}", render_manifest_json(&all));
+            }
+            Some(UsersAction::Approve {
+                username,
+                token: TokenArg { token },
+            }) => {
+                let resp = client
+                    .post(admin_url(&cli.url, &["users", &username, "approve"])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                let user: serde_json::Value =
+                    serde_json::from_str(&body).context("parsing approve response")?;
+                println!("{}", render_manifest_json(&user));
+            }
+        },
+        Command::Registration(RegistrationArgs { action }) => match action {
+            RegistrationAction::Get {
+                token: TokenArg { token },
+            } => {
+                get_item(
+                    &client,
+                    admin_url(&cli.url, &["registration"])?,
+                    &token,
+                    rbac_error_message,
+                )
+                .await?;
+            }
+            RegistrationAction::Set {
+                mode,
+                allowed_group,
+                allowed_email_domain,
+                pending_max,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .put(admin_url(&cli.url, &["registration"])?)
+                    .bearer_auth(&token)
+                    .json(&serde_json::json!({
+                        "mode": mode,
+                        "allowed_groups": allowed_group,
+                        "allowed_email_domains": allowed_email_domain,
+                        "pending_max": pending_max,
+                    }))
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                let policy: serde_json::Value =
+                    serde_json::from_str(&body).context("parsing registration response")?;
+                println!("{}", render_manifest_json(&policy));
+            }
+        },
         Command::LinkIdentity(LinkIdentityArgs {
             provider,
             subject,
@@ -3693,6 +3852,94 @@ mod tests {
     fn registry_url_with_no_name_builds_the_list_route() {
         let url = registry_url("http://host:9002", "capabilities", None).unwrap();
         assert_eq!(url.as_str(), "http://host:9002/admin/registry/capabilities");
+    }
+
+    #[test]
+    fn registration_get_and_set_parse_and_set_needs_a_mode() {
+        for argv in [
+            vec!["kubeclaw-admin", "--url", "http://x", "registration", "get", "--token", "t"],
+            vec![
+                "kubeclaw-admin", "--url", "http://x", "registration", "set", "--mode", "closed",
+                "--allowed-group", "a", "--allowed-group", "b", "--allowed-email-domain", "c.com",
+                "--pending-max", "5", "--token", "t",
+            ],
+            vec!["kubeclaw-admin", "--url", "http://x", "registration", "set", "--mode", "open", "--api-key", "kcak_x"],
+        ] {
+            assert!(Cli::try_parse_from(argv.clone()).is_ok(), "{argv:?}");
+        }
+        assert!(
+            Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "registration", "set", "--token", "t"]).is_err(),
+            "set needs --mode"
+        );
+        assert!(
+            Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "registration", "get"]).is_err(),
+            "get needs a credential"
+        );
+    }
+
+    #[test]
+    fn users_keeps_its_bare_form_and_gains_list_and_approve() {
+        for argv in [
+            vec![
+                "kubeclaw-admin",
+                "--url",
+                "http://x",
+                "users",
+                "--token",
+                "t",
+            ],
+            vec![
+                "kubeclaw-admin",
+                "--url",
+                "http://x",
+                "users",
+                "list",
+                "--status",
+                "pending",
+                "--created-after",
+                "2026-01-01T00:00:00Z",
+                "--token",
+                "t",
+            ],
+            vec![
+                "kubeclaw-admin",
+                "--url",
+                "http://x",
+                "users",
+                "approve",
+                "alice",
+                "--token",
+                "t",
+            ],
+            vec![
+                "kubeclaw-admin",
+                "--url",
+                "http://x",
+                "users",
+                "list",
+                "--api-key",
+                "kcak_x",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(argv.clone()).is_ok(), "{argv:?}");
+        }
+        assert!(
+            Cli::try_parse_from([
+                "kubeclaw-admin",
+                "--url",
+                "http://x",
+                "users",
+                "approve",
+                "--token",
+                "t"
+            ])
+            .is_err(),
+            "approve needs a username"
+        );
+        assert!(
+            Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "users", "list"]).is_err(),
+            "list without a credential is refused"
+        );
     }
 
     #[test]

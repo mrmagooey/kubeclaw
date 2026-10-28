@@ -30,7 +30,7 @@ Log in with `POST /authenticate`, then send the returned token on every request 
 Every route except `POST /authenticate`, `POST /admin/logout`, `GET /admin/whoami` and `GET /healthz` needs one `admin:<resource>` grant. `GET` routes need
 the `read` verb on it; everything that changes state needs `admin`. A holder of `admin` on a resource also has `read`.
 `admin:*` covers every resource. The canonical resources are `admin:audit`, `admin:capabilities`,
-`admin:channel_instances`, `admin:channel_tokens`, `admin:channels`, `admin:groups`, `admin:quota`, `admin:roles`,
+`admin:channel_instances`, `admin:channel_tokens`, `admin:channels`, `admin:groups`, `admin:quota`, `admin:registration`, `admin:roles`,
 `admin:schedules`, `admin:secrets`, `admin:services`, `admin:tasks`, `admin:tools`, `admin:turns` and `admin:users`
 (underscores, not hyphens). A role created with any other `admin:<x>` grant is refused with a `400`.
 
@@ -152,9 +152,18 @@ Grant `admin:users`.
 
 ### GET /admin/users
 
-Read. List of `{user_id, username, status}`, ordered by username. `status` is `active` or `disabled`. An OIDC user's
-`username` is `oidc:<issuer>:<sub>`. The CLI's `kubeclaw-admin users` prints this list as a bare JSON array of those
-items (all pages merged; it is JSON, not tab-separated text, so a script parses it with `jq`). Every other `kubeclaw-admin` list command prints JSON too.
+Read. List of `{user_id, username, status, created_at, status_changed_at}`, ordered by username. `status` is `active`,
+`disabled` or `pending` (an older CLI prints `pending` verbatim). `created_at` is `null` for users that pre-date
+registration policy (migration 0056 does not backfill); `status_changed_at` is the last status change. An OIDC user's
+`username` is `oidc:<issuer>:<sub>`.
+
+Query filters (compose with `limit`/`cursor`):
+
+- `status=active|disabled|pending`: only users in that status. Anything else (including an empty or differently cased value) is `400 invalid_status` (field `status`), never an unfiltered list.
+- `created_after=<RFC 3339>`: only users created strictly after that instant. Users with a `null` `created_at` never match. An unparseable value is `400 invalid_created_after` (field `created_after`). Percent-encode a `+` offset as `%2B` (a raw `+` arrives as a space and is refused), or use `Z`.
+
+The CLI's `kubeclaw-admin users` (and `users list [--status S] [--created-after T]`) prints this list as a bare JSON array of those
+items (all pages merged; it is JSON, not tab-separated text, so a script parses it with `jq`). `kubeclaw-admin users approve <username>` calls `POST /admin/users/:username/approve` and prints the returned user as JSON. Every other `kubeclaw-admin` list command prints JSON too.
 
 ### POST /admin/users
 
@@ -163,7 +172,7 @@ Admin. Body `{"username": "...", "password": "..."}` (`password` optional: a use
 
 ### GET /admin/users/:username
 
-Read. The user, or `404`.
+Read. The user (same fields as the list items), or `404`.
 
 ### POST /admin/users/:username/password
 
@@ -175,13 +184,19 @@ grants. `404` for an unknown user.
 Admin. No body. Disables the user and ends their sessions. Idempotent. `409` when it would disable the last active
 administrator (`409`) or the caller themself (`409 cannot_disable_self`); `403 escalation_refused` as above. Returns the user. A real status change is announced to capabilities declaring `kubeclaw/on_principal_disabled` (capability author guide section 5m).
 
+On a **pending** user this is the reject: `200`, status `disabled`, no `kubeclaw/on_principal_disabled` (consumers never saw the user enabled), audit reason `disable;from=pending`. Rejecting never trips the last-administrator guard. A later `enable` of the rejected user is allowed and fires `kubeclaw/on_principal_enabled`.
+
 ### POST /admin/users/:username/enable
 
-Admin. No body. Re-enables the user (sessions issued before are not revived). Idempotent. Enabling your own account returns `409 cannot_enable_self`. Returns the user. Enabling a user that was erased returns `409` with code `user_erased` (an erased user stays a disabled tombstone; this applies to erases completed after #99 shipped, and re-running erase on an older tombstone marks it). Real status changes and the first complete erase are announced to capabilities declaring the `kubeclaw/on_principal_*` hooks (capability author guide section 5m).
+Admin. No body. Re-enables the user (sessions issued before are not revived). Idempotent. Enabling your own account returns `409 cannot_enable_self`. Returns the user. Enabling a **pending** user returns `409 user_pending` (approve it, or reject it with `disable`). Every real status change (`enable`, `disable`, `approve`) writes one `authz_audit` row with resource `user:<username>`, the acting admin as principal, and reason `enable` / `disable` / `approve`; an unchanged call writes none. Enabling a user that was erased returns `409` with code `user_erased` (an erased user stays a disabled tombstone; this applies to erases completed after #99 shipped, and re-running erase on an older tombstone marks it). Real status changes and the first complete erase are announced to capabilities declaring the `kubeclaw/on_principal_*` hooks (capability author guide section 5m).
+
+### POST /admin/users/:username/approve
+
+Grant `admin:users` Admin. No body. `pending` to `active` only (the only way a pending user becomes active). Returns the user. `409 user_not_pending` for a user in any other status, `409 cannot_approve_self`, `403 escalation_refused` as for `enable`, `404` for an unknown user. Writes no grants; group-derived roles reconcile on the user's first approved sign-in. Fires `kubeclaw/on_principal_enabled`. Writes one `authz_audit` row (resource `user:<username>`, the acting admin as principal, reason `approve`).
 
 ### POST /admin/users/:username/erase
 
-Grant `admin:users` Admin. No body. Erases the data held for a user who is **already disabled** and keeps the user row as a disabled
+Grant `admin:users` Admin. No body. Erases the data held for a user who is **already disabled** (a pending user must be rejected first: `disable`, then erase) and keeps the user row as a disabled
 tombstone (email and password hash cleared; identity rows kept so a re-login is refused, never re-provisioned). It cancels the
 user's running and queued turns and running tasks, erases each conversation the user owns (the `DeleteConversation` erase), deletes
 the user's schedules, API keys, link codes, quota buckets, group memberships, role bindings, per-user services and secret metadata
@@ -204,6 +219,40 @@ Tombstones are permanent and usernames are not reusable: there is no user delete
 | 409 | `conversation_busy` | an owned conversation's turn slot could not be taken in time; nothing is lost, re-run the erase |
 | 403 | `escalation_refused` | the target holds grants the caller does not (as for every user change) |
 | 422 | `erase_not_allowed` | the target is the anonymous principal or a service principal |
+
+## Registration
+
+The install-wide policy for never-seen OIDC sign-ins (modes `open`, `closed`, `approval`, plus optional group and
+verified-email-domain gates). It takes effect on the next never-seen sign-in; existing users are never re-evaluated. `admin:registration` is a sensitive grant: setting `open` admits new active principals.
+
+### GET /admin/registration
+
+Grant `admin:registration`, read. Answers `{"mode", "allowed_groups", "allowed_email_domains", "pending_max", "updated_at", "updated_by"}`
+(`updated_by` is the acting admin's user id, or `null` for the seeded default `open` / `1000`).
+
+### PUT /admin/registration
+
+Grant `admin:registration`, admin. Body `{"mode": "open|closed|approval", "allowed_groups": [..], "allowed_email_domains": [..], "pending_max": N}`.
+`mode` and `pending_max` are required; unknown fields are refused. This is a full-document replace: omitted lists clear the gate.
+Answers the stored document (same shape as `GET`).
+
+Normalisation: lists are trimmed and de-duplicated (first occurrence wins) before the bound of 64 entries; each entry is 1 to 253 bytes.
+Groups keep their case and must be non-empty after trimming. Groups must not contain control characters. Domains are lowercased and may contain only `a-z`, `0-9`, `.` and `-` (punycode for IDNs), with no
+leading or trailing `.`; wildcards such as `*.corp.com` are refused (matching is exact). `pending_max` is
+`1..=100000` (any non-integer or out-of-range number is a `422` on `pending_max`); lowering it below the current pending count leaves existing pending users alone and only affects new arrivals.
+
+An invalid value is `422 {"code": "invalid_registration_policy", "field": "<field>", "message": "<field>: ..."}`:
+
+| `field` | Refused when |
+|---|---|
+| `mode` | not exactly `open`, `closed` or `approval` (case-sensitive) |
+| `allowed_groups` | an entry is empty after trimming, over 253 bytes or contains a control character, or more than 64 distinct entries |
+| `allowed_email_domains` | an entry is empty, over 253 bytes, has a character outside `a-z0-9.-` (after lowercasing; this covers `@`, wildcards and non-ASCII), starts or ends with `.`, or more than 64 distinct entries |
+| `pending_max` | outside `1..=100000` |
+
+A body that is not a JSON object of the right shape (missing `mode`, a non-numeric `pending_max`, an unknown field) is a `4xx` from the
+generic JSON rejection and nothing is applied. Writes one `authz_audit` row (resource `admin:registration`, verb `admin`, the acting admin
+as principal, reason `mode=..;groups=..;domains=..;pending_max=..`).
 
 ## Conversations
 
@@ -257,7 +306,7 @@ per user, else `409 api_key_name_taken`); `expires_in_secs` is optional, 60 to 3
 expiry. `201 {id, name, prefix, key, created_at, expires_at}`; `key` is the plaintext, **shown only here**. Errors:
 `400 invalid_name` / `invalid_expiry` (naming the field), `403 api_key_cannot_mint` when the caller authenticated with
 an API key (authenticate with a session), `403 escalation_refused` when issuing a key for another user who holds grants
-the caller lacks, `404 user_not_found`.
+the caller lacks, `409 user_pending` when the user is pending approval, `404 user_not_found`.
 
 ### GET /admin/users/:username/api-keys
 

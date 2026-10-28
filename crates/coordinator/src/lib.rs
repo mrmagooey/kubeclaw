@@ -19,6 +19,7 @@ pub mod llm;
 pub mod net;
 pub mod principal_claims;
 pub mod quota;
+pub mod registration;
 pub mod schedule;
 pub mod secrets;
 pub mod task;

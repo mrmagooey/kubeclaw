@@ -44,6 +44,7 @@ mod identity_routes;
 mod login_limiter;
 pub mod pagination;
 mod quota_routes;
+mod registration_routes;
 mod registry_routes;
 /// Re-exported so the admin CLI tests pin its 409 handling to the real message.
 #[doc(hidden)]
@@ -528,12 +529,21 @@ fn router_routes() -> Router<Arc<AdminState>> {
             post(user_routes::enable_user_route),
         )
         .route(
+            "/admin/users/:username/approve",
+            post(user_routes::approve_user_route),
+        )
+        .route(
             "/admin/users/:username/api-keys",
             get(api_key_routes::list_api_keys_route).post(api_key_routes::create_api_key_route),
         )
         .route(
             "/admin/users/:username/api-keys/:id",
             get(api_key_routes::get_api_key_route).delete(api_key_routes::revoke_api_key_route),
+        )
+        .route(
+            "/admin/registration",
+            get(registration_routes::get_registration_route)
+                .put(registration_routes::put_registration_route),
         )
         .route("/admin/whoami", get(whoami))
         .route(
@@ -899,33 +909,75 @@ async fn require_admin_grant(
     }
 }
 
+/// Unknown parameters are rejected (400 `invalid_query`): a typo like `?staus=pending` must not return the unfiltered list.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListUsersQuery {
+    limit: Option<u32>,
+    cursor: Option<String>,
+    status: Option<String>,
+    created_after: Option<String>,
+}
+
 async fn list_users(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-    pagination::AdminQuery(page): pagination::AdminQuery<pagination::PageQuery>,
+    pagination::AdminQuery(q): pagination::AdminQuery<ListUsersQuery>,
 ) -> Result<Json<pagination::Page<user_routes::UserSummary>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, "admin:users", Verb::Read).await?;
-    let page = page.resolve()?;
+    let page = pagination::PageQuery {
+        limit: q.limit,
+        cursor: q.cursor.clone(),
+    }
+    .resolve()?;
     let after = pagination::exactly::<1>(&page.after)?.map(|a| a[0].clone());
+    // A filter that cannot be understood is a 400, never an unfiltered list.
+    let status = match q.status.as_deref() {
+        None => None,
+        Some(s @ ("active" | "disabled" | "pending")) => Some(s.to_string()),
+        Some(_) => {
+            return Err(AdminError::bad_request(
+                "invalid_status",
+                "status must be one of active, disabled, pending",
+            )
+            .with_field("status"))
+        }
+    };
+    let created_after = match q.created_after.as_deref() {
+        None => None,
+        Some(s) => Some(
+            chrono::DateTime::parse_from_rfc3339(s)
+                .map_err(|_| {
+                    AdminError::bad_request(
+                        "invalid_created_after",
+                        "created_after must be an RFC 3339 timestamp (encode a '+' offset as %2B, or use Z)",
+                    )
+                    .with_field("created_after")
+                })?
+                .with_timezone(&chrono::Utc),
+        ),
+    };
 
-    let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
-        r#"SELECT id, username, status FROM "user"
-           WHERE ($1::text IS NULL OR username > $1) ORDER BY username LIMIT $2"#,
+    // `created_at > $4` is NULL for pre-upgrade rows (created_at NULL), which excludes them.
+    let rows: Vec<user_routes::UserRow> = sqlx::query_as(
+        r#"SELECT id, username, status, created_at, status_changed_at FROM "user"
+           WHERE ($1::text IS NULL OR username > $1)
+             AND ($3::text IS NULL OR status = $3)
+             AND ($4::timestamptz IS NULL OR created_at > $4)
+           ORDER BY username LIMIT $2"#,
     )
     .bind(after)
     .bind(page.limit + 1)
+    .bind(status)
+    .bind(created_after)
     .fetch_all(&state.pool)
     .await
     .map_err(|_| AdminError::internal())?;
 
     let rows = rows
         .into_iter()
-        .map(|(id, username, status)| user_routes::UserSummary {
-            user_id: id.to_string(),
-            username,
-            status,
-        })
+        .map(user_routes::UserSummary::from_row)
         .collect();
     Ok(Json(pagination::Page::from_probe(rows, page.limit, |u| {
         vec![u.username.clone()]

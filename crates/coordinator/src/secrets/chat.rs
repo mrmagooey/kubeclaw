@@ -749,6 +749,15 @@ async fn unwind(c: &Ctx<'_>, svc: &ServiceRow) {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_pending_user_is_not_an_enabled_human() {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        let active = kubeclaw_test_support::fixtures::insert_user(&pool, "chat-a", None, "active").await;
+        let pending = kubeclaw_test_support::fixtures::insert_user(&pool, "chat-p", None, "pending").await;
+        assert!(user_is_enabled_human(&pool, active).await.unwrap(), "control");
+        assert!(!user_is_enabled_human(&pool, pending).await.unwrap());
+    }
+
     fn store(cmd: Option<Result<SecretCommand, &'static str>>) -> (String, String) {
         match cmd {
             Some(Ok(SecretCommand::Store { name, value })) => (name, value.to_string()),

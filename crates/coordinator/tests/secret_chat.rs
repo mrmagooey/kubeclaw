@@ -671,6 +671,27 @@ async fn a_disabled_user_is_refused() {
     assert_eq!(e.error.as_ref().unwrap().code, "secret_refused");
 }
 
+/// R11: the pending twin of the disabled-user refusal, with an active control in the same test.
+#[tokio::test]
+async fn a_pending_user_is_refused() {
+    let mut h = H::start(true, true).await;
+    h.own_service("acme", "active").await;
+    let ok = h.say(NATIVE, "c1", "k0", "/secret acme").await;
+    assert!(ok.error.is_none(), "control: an active user is previewed: {}", reply(&ok));
+    sqlx::query(r#"UPDATE "user" SET status = 'pending' WHERE id = $1"#)
+        .bind(h.alice)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    // A separate conversation: the refusal is about the user's status, not about conversation state left by the control.
+    let e = h.say(NATIVE, "c2", "k1", "/secret acme").await;
+    assert_eq!(e.error.as_ref().unwrap().code, "secret_refused");
+    assert_eq!(
+        reply(&e),
+        "Not stored. This account is not linked to an enabled KubeClaw user."
+    );
+}
+
 #[tokio::test]
 async fn only_active_and_pending_services_can_be_keyed() {
     let mut h = H::start(true, true).await;

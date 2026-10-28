@@ -150,6 +150,8 @@ async fn a_planted_identity_row_for_a_service_principal_never_resolves_and_oidc_
         issuer: "https://idp".into(),
         subject: "sub-1".into(),
         email: None,
+        groups: vec![],
+        email_verified: false,
     };
     assert!(
         identity::resolve_or_provision_oidc(&pool, &oidc)

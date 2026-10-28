@@ -442,6 +442,27 @@ async fn a_disabled_user_cannot_add() {
     assert_eq!(w.count(w.alice.0).await, 0);
 }
 
+/// R11: the pending twin of the disabled-user refusal above, with an active control.
+#[tokio::test]
+async fn a_pending_user_cannot_add() {
+    let w = world().await;
+    w.grant_tools().await;
+    w.grant(&w.alice, "services:create_own").await;
+    let ok = add(&w, w.ctx(Some(policy(5)), &[]), true, add_args("control")).await;
+    assert!(ok.contains("\"status\""), "control: an active user can add: {ok}");
+    sqlx::query(r#"UPDATE "user" SET status = 'pending' WHERE id = $1"#)
+        .bind(w.alice.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let out = add(&w, w.ctx(Some(policy(5)), &[]), true, add_args("acme")).await;
+    assert!(
+        !out.contains("\"status\""),
+        "a pending user must not get a created service: {out}"
+    );
+    assert_eq!(w.count(w.alice.0).await, 1, "only the control service exists");
+}
+
 #[tokio::test]
 async fn services_list_shows_own_services_and_active_templates_with_keyed_state() {
     let w = world().await;

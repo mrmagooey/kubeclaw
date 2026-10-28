@@ -25,27 +25,46 @@ fn no_body(status: StatusCode) -> AdminError {
     AdminError::from(status)
 }
 
-/// The user resource: `user_id` (UUID) + `username` (the item key) + `status`.
+/// The user resource: `user_id` (UUID) + `username` (the item key) + `status` + timestamps.
 #[derive(Serialize)]
 pub(crate) struct UserSummary {
     pub(crate) user_id: String,
     pub(crate) username: String,
     pub(crate) status: String,
+    /// `null` for users that pre-date migration 0056 (unknown); the sign-in time for OIDC-provisioned users.
+    pub(crate) created_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub(crate) status_changed_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+pub(crate) type UserRow = (
+    uuid::Uuid,
+    String,
+    String,
+    Option<chrono::DateTime<chrono::Utc>>,
+    chrono::DateTime<chrono::Utc>,
+);
+
+impl UserSummary {
+    pub(crate) fn from_row((id, username, status, created_at, changed): UserRow) -> Self {
+        Self {
+            user_id: id.to_string(),
+            username,
+            status,
+            created_at,
+            status_changed_at: Some(changed),
+        }
+    }
 }
 
 async fn load_user(state: &AdminState, username: &str) -> Result<UserSummary, AdminError> {
-    let row: Option<(uuid::Uuid, String, String)> =
-        sqlx::query_as(r#"SELECT id, username, status FROM "user" WHERE username = $1"#)
-            .bind(username)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(|_| AdminError::internal())?;
-    row.map(|(id, username, status)| UserSummary {
-        user_id: id.to_string(),
-        username,
-        status,
-    })
-    .ok_or_else(|| {
+    let row: Option<UserRow> = sqlx::query_as(
+        r#"SELECT id, username, status, created_at, status_changed_at FROM "user" WHERE username = $1"#,
+    )
+    .bind(username)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|_| AdminError::internal())?;
+    row.map(UserSummary::from_row).ok_or_else(|| {
         AdminError::not_found(format!("no user named `{username}`")).with_field("username")
     })
 }
@@ -182,17 +201,37 @@ pub async fn set_password_route(
     }
 }
 
-/// `POST /admin/users/:username/disable` and `/enable` (S3-T4, A16/A22).
-/// Both share this one handler, parameterized on `to_active` -- disable and
-/// enable are the same guarded write with the target status flipped, and
-/// splitting them into two near-identical functions would just be two
-/// places the same three guards could drift apart.
+/// (R12) `Approve` is the only `pending` -> `active` path; `Enable` on a pending user is `409 user_pending`, and
+/// `Disable` on a pending user is the reject.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatusAction {
+    Disable,
+    Enable,
+    Approve,
+}
+
+impl StatusAction {
+    fn name(self) -> &'static str {
+        match self {
+            StatusAction::Disable => "disable",
+            StatusAction::Enable => "enable",
+            StatusAction::Approve => "approve",
+        }
+    }
+}
+
+/// `POST /admin/users/:username/disable`, `/enable` and `/approve` (S3-T4, A16/A22; R12).
+/// All three share this one handler, parameterized on `StatusAction` -- they are the same guarded write with the
+/// target status changed, and splitting them into near-identical functions
+/// would just give the same three guards places to drift apart.
 ///
 /// Order (fail-closed throughout, same discipline as `set_password_route`):
 /// auth, grant, resolve target (404), (a) refuse acting on yourself, (b) the
 /// A10 dominance guard against the target's effective grants, (c) inside
-/// `rbac::set_user_status`: the structural last-active-admin lockout guard
-/// (disable only) and the actual write. Idempotent: a target already at the
+/// `rbac::set_user_status_as` / `rbac::approve_user`: the structural last-active-admin lockout guard
+/// (disable of a non-pending user only; a reject of a pending user skips it) and the actual write, which also audits
+/// the change with the acting admin. `approve` is `pending` -> `active` only (`409 user_not_pending` otherwise);
+/// `enable` of a pending user is `409 user_pending`; `disable` of a pending user is the reject. Idempotent: a target already at the
 /// requested status is the same 200 as a real flip -- disable/enable are
 /// desired-state verbs, not edge-triggered events (S3-T4 brief). Returns the user resource (200).
 /// (#99) Enabling an erased user is `409 user_erased`.
@@ -200,9 +239,9 @@ async fn set_user_status_route(
     state: Arc<AdminState>,
     headers: HeaderMap,
     username: String,
-    to_active: bool,
-    action: &'static str,
+    action: StatusAction,
 ) -> Result<Json<UserSummary>, AdminError> {
+    let action_name = action.name();
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
@@ -229,8 +268,8 @@ async fn set_user_status_route(
     // request itself is well-formed).
     if target_id == principal.0 {
         return Err(AdminError::conflict(
-            format!("cannot_{action}_self"),
-            format!("cannot {action} your own account"),
+            format!("cannot_{action_name}_self"),
+            format!("cannot {action_name} your own account"),
         ));
     }
 
@@ -255,29 +294,63 @@ async fn set_user_status_route(
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
     if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
-        escalation::log_refusal(principal, "user", &username, action, &err);
+        escalation::log_refusal(principal, "user", &username, action_name, &err);
         return Err(AdminError::forbidden_because(
             "escalation_refused",
             err.to_string(),
         ));
     }
 
-    match rbac::set_user_status(&state.pool, &username, to_active).await {
-        Ok(Some(rbac::SetUserStatusOutcome::Erased)) => Err(AdminError::conflict(
-            "user_erased",
-            "an erased user cannot be re-enabled",
+    let result: anyhow::Result<Option<&'static str>> = match action {
+        StatusAction::Approve => {
+            match rbac::approve_user(&state.pool, &username, Some(principal.0)).await {
+                Ok(Some(rbac::ApproveOutcome::Approved)) => Ok(Some("changed")),
+                Ok(Some(rbac::ApproveOutcome::NotPending(_))) => {
+                    return Err(AdminError::conflict(
+                        "user_not_pending",
+                        "only a pending user can be approved",
+                    )
+                    .with_field("username"))
+                }
+                Ok(None) => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+        _ => match rbac::set_user_status_as(
+            &state.pool,
+            &username,
+            action == StatusAction::Enable,
+            Some(principal.0),
         )
-        .with_field("username")),
-        Ok(Some(outcome)) => {
-            let outcome_str = match outcome {
-                rbac::SetUserStatusOutcome::Changed => "changed",
-                rbac::SetUserStatusOutcome::Unchanged => "unchanged",
-                rbac::SetUserStatusOutcome::Erased => "erased",
-            };
+        .await
+        {
+            Ok(Some(rbac::SetUserStatusOutcome::Erased)) => {
+                return Err(AdminError::conflict(
+                    "user_erased",
+                    "an erased user cannot be re-enabled",
+                )
+                .with_field("username"))
+            }
+            Ok(Some(rbac::SetUserStatusOutcome::Pending)) => {
+                return Err(AdminError::conflict(
+                    "user_pending",
+                    "the user is pending; approve it (POST /admin/users/:username/approve) or reject it (POST /admin/users/:username/disable)",
+                )
+                .with_field("username"))
+            }
+            Ok(Some(rbac::SetUserStatusOutcome::Changed)) => Ok(Some("changed")),
+            Ok(Some(rbac::SetUserStatusOutcome::Rejected)) => Ok(Some("rejected")),
+            Ok(Some(rbac::SetUserStatusOutcome::Unchanged)) => Ok(Some("unchanged")),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        },
+    };
+    match result {
+        Ok(Some(outcome_str)) => {
             // (fu-e1-style) `name` is `?` (Debug), not `%`: see
             // `set_password_route`'s identical reasoning -- an
             // OIDC-provisioned username is not charset-restricted.
-            tracing::info!(admin = %principal.0, kind = "user", name = ?username, action = %action, outcome = outcome_str, "admin rbac set-status");
+            tracing::info!(admin = %principal.0, kind = "user", name = ?username, action = %action_name, outcome = outcome_str, "admin rbac set-status");
             Ok(Json(load_user(&state, &username).await?))
         }
         Ok(None) => Err(AdminError::not_found(format!("no user named `{username}`"))
@@ -295,7 +368,7 @@ pub async fn disable_user_route(
     headers: HeaderMap,
     Path(username): Path<String>,
 ) -> Result<Json<UserSummary>, AdminError> {
-    set_user_status_route(state, headers, username, false, "disable").await
+    set_user_status_route(state, headers, username, StatusAction::Disable).await
 }
 
 pub async fn enable_user_route(
@@ -303,7 +376,15 @@ pub async fn enable_user_route(
     headers: HeaderMap,
     Path(username): Path<String>,
 ) -> Result<Json<UserSummary>, AdminError> {
-    set_user_status_route(state, headers, username, true, "enable").await
+    set_user_status_route(state, headers, username, StatusAction::Enable).await
+}
+
+pub async fn approve_user_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+) -> Result<Json<UserSummary>, AdminError> {
+    set_user_status_route(state, headers, username, StatusAction::Approve).await
 }
 
 fn erase_internal(e: impl std::fmt::Debug) -> AdminError {
@@ -378,7 +459,7 @@ pub async fn erase_user_route(
     if status != "disabled" {
         return Err(AdminError::conflict(
             "user_not_disabled",
-            "disable the user first (POST /admin/users/:username/disable), then erase",
+            "disable the user first (POST /admin/users/:username/disable; for a pending user this is the reject action), then erase",
         )
         .with_field("username"));
     }

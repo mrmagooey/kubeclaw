@@ -1549,6 +1549,15 @@ mod tests {
             },
             "only the exact status 'active' admits"
         );
+        // R11: a pending (not-yet-approved) user is never an active mapping.
+        assert_eq!(
+            classify_mapping(&[row("docs", Some(1), Some("pending"), Some(3))]),
+            Mapping::Disabled {
+                capability: "docs".into(),
+                principal: Uuid::from_u128(1)
+            },
+            "a pending status must classify as Disabled, never Active"
+        );
         assert_eq!(
             classify_mapping(&[row("docs", None, None, None)]),
             Mapping::Unprincipled {

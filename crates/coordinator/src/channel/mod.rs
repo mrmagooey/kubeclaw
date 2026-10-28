@@ -2253,46 +2253,39 @@ async fn verify_and_resolve_oidc_principal(
         (VerifyError::from(e), cause)
     })?;
 
-    // Field names deliberately align (`auth::oidc::OidcClaims`'s doc
-    // comment) -- claims feed straight into `VerifiedOidcIdentity`, never
-    // wire fields: `principal` is derived entirely from what the token
-    // proved, not from anything the client sent alongside it.
-    let identity = kubeclaw_store::identity::VerifiedOidcIdentity {
-        issuer: claims.issuer.clone(),
-        subject: claims.subject,
-        email: claims.email,
-    };
-    let principal = kubeclaw_store::identity::resolve_or_provision_oidc(&deps.pool, &identity)
-        .await
-        .map_err(|e| unavailable("resolving/provisioning the verified OIDC subject", &e))?;
+    resolve_oidc_claims(deps, instance_id, claims).await
+}
 
-    // S3-T4: refuse a disabled account here too, not only via
-    // `run_turn_body`'s own chokepoint check -- failing here is cheaper (skips the
-    // group reconciliation write below for an account that cannot act anyway).
-    // Disabled is reported as `identity_invalid`, like any refused identity, so the
-    // wire never reveals account status.
-    let active: Option<bool> =
-        sqlx::query_scalar(r#"SELECT status = 'active' FROM "user" WHERE id = $1"#)
-            .bind(principal.0)
-            .fetch_optional(&deps.pool)
-            .await
-            .map_err(|e| unavailable("checking the account status", &e))?;
-    if active != Some(true) {
-        return Err(invalid("resolved principal is disabled"));
-    }
+/// Everything after a token verified: admission (policy, status, audit) and group reconciliation. Pending, disabled,
+/// closed and gate refusals are all `identity_invalid` (R14: the wire never reveals why).
+pub(crate) async fn resolve_oidc_claims(
+    deps: &TurnDeps,
+    instance_id: &str,
+    claims: crate::auth::OidcClaims,
+) -> Result<kubeclaw_store::PrincipalId, (VerifyError, anyhow::Error)> {
+    let via = format!("channel:{instance_id}");
+    let principal = match crate::registration::admit(&deps.pool, &claims, &via).await {
+        Ok(crate::registration::Admission::Admitted(p)) => p,
+        Ok(crate::registration::Admission::Refused) => {
+            return Err((
+                VerifyError::Invalid(IDENTITY_INVALID_MESSAGE),
+                anyhow::anyhow!("sign-in refused by the registration policy or the account status"),
+            ))
+        }
+        Err(e) => {
+            return Err((
+                VerifyError::Unavailable,
+                anyhow::anyhow!("resolving/provisioning the verified OIDC subject: {e}"),
+            ))
+        }
+    };
 
     // Reconciled against the verified issuer, never a wire field -- a claim
     // can only ever touch memberships sourced from that same issuer (spec
     // §4), so it cannot reach another issuer's or an administrator's grants.
-    kubeclaw_store::identity::reconcile_groups(
-        &deps.pool,
-        principal,
-        &claims.issuer,
-        &claims.groups,
-    )
-    .await
-    .map_err(|e| unavailable("reconciling groups for the verified OIDC subject", &e))?;
-
+    kubeclaw_store::identity::reconcile_groups(&deps.pool, principal, &claims.issuer, &claims.groups)
+        .await
+        .map_err(|e| (VerifyError::Unavailable, anyhow::anyhow!("reconciling groups for the verified OIDC subject: {e}")))?;
     Ok(principal)
 }
 
@@ -2789,7 +2782,7 @@ mod session_guard_tests {
 
 #[cfg(test)]
 mod prepare_admit_tests {
-    use super::{prepare_admit, Admit};
+    use super::{prepare_admit, resolve_oidc_claims, Admit, VerifyError, IDENTITY_INVALID_MESSAGE};
     use crate::turn::{OutboundRich, OutboundSink, TurnDeps};
     use kubeclaw_proto::channel::{ConversationKind, Inbound};
     use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
@@ -2943,6 +2936,45 @@ mod prepare_admit_tests {
             matches!(prepare_admit(&d, "chan", &mut mine).await, Admit::Secret(_)),
             "control: the owner's /secret is intercepted"
         );
+    }
+
+    /// R14 + R15 on the channel path: closed / gate / pending / disabled are all the SAME `identity_invalid` message; a
+    /// control (open, active user) resolves a principal.
+    #[tokio::test]
+    async fn resolve_oidc_claims_refuses_every_cause_with_one_generic_wire_message() {
+        use kubeclaw_store::registration_policy::{put, RegistrationMode, RegistrationPolicy};
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        let deps = deps(&pool);
+        let claims = |sub: &str| crate::auth::OidcClaims {
+            issuer: "https://idp".into(), subject: sub.into(), email: Some("a@corp".into()),
+            groups: vec!["staff".into()], email_verified: true,
+        };
+        let policy = |mode, groups: &[&str]| RegistrationPolicy { mode, allowed_groups: groups.iter().map(|s| s.to_string()).collect(), allowed_email_domains: vec![], pending_max: 100 };
+        let wire = |r: Result<kubeclaw_store::PrincipalId, (VerifyError, anyhow::Error)>| match r {
+            Err((VerifyError::Invalid(m), _)) => m,
+            other => panic!("expected the generic invalid refusal, got {other:?}"),
+        };
+        // control: open admits
+        put(&pool, &policy(RegistrationMode::Open, &[]), uuid::Uuid::new_v4()).await.unwrap();
+        let ok = resolve_oidc_claims(&deps, "web", claims("active-user")).await.expect("open admits");
+        // closed
+        put(&pool, &policy(RegistrationMode::Closed, &[]), uuid::Uuid::new_v4()).await.unwrap();
+        let closed = wire(resolve_oidc_claims(&deps, "web", claims("new-1")).await);
+        // gate
+        put(&pool, &policy(RegistrationMode::Open, &["admins"]), uuid::Uuid::new_v4()).await.unwrap();
+        let gate = wire(resolve_oidc_claims(&deps, "web", claims("new-2")).await);
+        // pending (new) and pending (existing)
+        put(&pool, &policy(RegistrationMode::Approval, &[]), uuid::Uuid::new_v4()).await.unwrap();
+        let held = wire(resolve_oidc_claims(&deps, "web", claims("new-3")).await);
+        let still = wire(resolve_oidc_claims(&deps, "web", claims("new-3")).await);
+        // disabled
+        sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(ok.0).execute(&pool).await.unwrap();
+        let disabled = wire(resolve_oidc_claims(&deps, "web", claims("active-user")).await);
+        for m in [closed, gate, held, still, disabled] {
+            assert_eq!(m, IDENTITY_INVALID_MESSAGE);
+        }
+        let via: Vec<String> = sqlx::query_scalar("SELECT via FROM authz_audit WHERE resource LIKE 'registration:%'").fetch_all(&pool).await.unwrap();
+        assert!(!via.is_empty() && via.iter().all(|v| v == "channel:web"));
     }
 }
 

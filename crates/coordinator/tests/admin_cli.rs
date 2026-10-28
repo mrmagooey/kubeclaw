@@ -2577,3 +2577,120 @@ async fn user_erase_is_refused_until_disabled_then_prints_the_counts() {
         erased.stdout
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn users_list_filters_and_users_approve_work_end_to_end_through_the_cli() {
+    let (pool, _c) = test_pool().await;
+    let root = seed_local_user(&pool, "cli-reg-root", "correct horse battery root").await;
+    grant(&pool, &root, "admin", "admin:*").await;
+    insert_user(&pool, "cli-held", None, "pending").await;
+    let addr = spawn_admin_server(pool.clone()).await;
+    let url = format!("http://{addr}");
+    let login = run_cli(
+        &[
+            "--url",
+            &url,
+            "login",
+            "--username",
+            "cli-reg-root",
+            "--password-stdin",
+        ],
+        Some("correct horse battery root\n"),
+    );
+    assert!(login.status_ok, "{}", login.stderr);
+    let token = login.stdout.trim().to_string();
+    let names = |out: &str| -> Vec<String> {
+        serde_json::from_str::<serde_json::Value>(out)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| u["username"].as_str().unwrap().to_string())
+            .collect()
+    };
+    // bare `users` (backward compatible) still lists everyone
+    let all = run_cli(&["--url", &url, "users", "--token", &token], None);
+    assert!(
+        all.status_ok && names(&all.stdout).contains(&"cli-held".to_string()),
+        "{}",
+        all.stdout
+    );
+    // `users list --status pending`
+    let pending = run_cli(
+        &[
+            "--url", &url, "users", "list", "--status", "pending", "--token", &token,
+        ],
+        None,
+    );
+    assert!(pending.status_ok, "{}", pending.stderr);
+    assert_eq!(names(&pending.stdout), ["cli-held"]);
+    // a bad status is the server's 400, surfaced with a non-zero exit
+    let bad = run_cli(
+        &[
+            "--url", &url, "users", "list", "--status", "bogus", "--token", &token,
+        ],
+        None,
+    );
+    assert!(!bad.status_ok);
+    assert!(
+        bad.stderr.contains("invalid_status") || bad.stderr.contains("status must be one of"),
+        "stderr must name the status error: {}",
+        bad.stderr
+    );
+    let approve = run_cli(
+        &[
+            "--url", &url, "users", "approve", "cli-held", "--token", &token,
+        ],
+        None,
+    );
+    assert!(approve.status_ok, "{}", approve.stderr);
+    let printed: serde_json::Value =
+        serde_json::from_str(&approve.stdout).expect("approve prints the user as JSON");
+    assert_eq!(
+        (printed["username"].as_str(), printed["status"].as_str()),
+        (Some("cli-held"), Some("active"))
+    );
+    let none_pending = run_cli(
+        &[
+            "--url", &url, "users", "list", "--status", "pending", "--token", &token,
+        ],
+        None,
+    );
+    assert!(names(&none_pending.stdout).is_empty());
+    let again = run_cli(
+        &[
+            "--url", &url, "users", "approve", "cli-held", "--token", &token,
+        ],
+        None,
+    );
+    assert!(
+        !again.status_ok && again.stderr.contains("pending"),
+        "{}",
+        again.stderr
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registration_get_and_set_round_trip_through_the_cli_and_omitted_lists_clear() {
+    let (pool, _c) = test_pool().await;
+    let root = seed_local_user(&pool, "cli-reg2-root", "correct horse battery root").await;
+    grant(&pool, &root, "admin", "admin:*").await;
+    let addr = spawn_admin_server(pool.clone()).await;
+    let url = format!("http://{addr}");
+    let login = run_cli(&["--url", &url, "login", "--username", "cli-reg2-root", "--password-stdin"], Some("correct horse battery root\n"));
+    let token = login.stdout.trim().to_string();
+    let set = run_cli(&["--url", &url, "registration", "set", "--mode", "approval", "--allowed-group", "staff", "--allowed-group", "ops",
+        "--allowed-email-domain", "Corp.com", "--pending-max", "50", "--token", &token], None);
+    assert!(set.status_ok, "{}", set.stderr);
+    let got = run_cli(&["--url", &url, "registration", "get", "--token", &token], None);
+    let v: serde_json::Value = serde_json::from_str(&got.stdout).unwrap();
+    assert_eq!((v["mode"].as_str(), v["pending_max"].as_i64()), (Some("approval"), Some(50)));
+    assert_eq!(v["allowed_groups"], serde_json::json!(["staff", "ops"]));
+    assert_eq!(v["allowed_email_domains"], serde_json::json!(["corp.com"]));
+    let cleared = run_cli(&["--url", &url, "registration", "set", "--mode", "open", "--token", &token], None);
+    assert!(cleared.status_ok);
+    let v: serde_json::Value = serde_json::from_str(&run_cli(&["--url", &url, "registration", "get", "--token", &token], None).stdout).unwrap();
+    assert_eq!((v["allowed_groups"].clone(), v["pending_max"].as_i64()), (serde_json::json!([]), Some(1000)), "set sends the full document: omitted lists clear, pending_max defaults to 1000");
+    let bad = run_cli(&["--url", &url, "registration", "set", "--mode", "Closed", "--token", &token], None);
+    assert!(!bad.status_ok && bad.stderr.contains("mode"), "{}", bad.stderr);
+}

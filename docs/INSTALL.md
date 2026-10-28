@@ -562,6 +562,91 @@ verification step (`kubeclaw_store::identity::resolve_or_provision_oidc`):
   `kubeclaw-admin user disable 'oidc:<issuer>:<sub>'`: every grant is denied and the user's next turn is refused, while role
   bindings are kept for `user enable`.
 
+This is the `open` mode; see Controlling registration to close it, gate it or hold new users for approval.
+
+### Controlling registration
+
+Only OIDC sign-ins create accounts. By default (mode `open`) any valid token from the configured issuer mints an `active`
+user, as described above. An administrator can close registration, gate it on IdP groups or verified email domains, or hold new
+users for approval. The policy is one install-wide row, changed live with no restart, and it applies to every issuer, including
+a per-channel-instance OIDC override. It is evaluated only for a never-seen `(issuer, sub)`.
+**Existing accounts are never re-evaluated.** An existing user resolves exactly as before and its status (`active`, `disabled`,
+`pending`) decides. Closing registration therefore never touches existing accounts.
+
+| Mode | A never-seen subject that passes the gate |
+|---|---|
+| `open` (default) | is provisioned `active` |
+| `closed` | the coordinator refuses a never-seen subject and writes no row |
+| `approval` | is provisioned `pending`: the coordinator holds the user as `pending` (no grants, cannot act) until `kubeclaw-admin users approve <username>` |
+
+In `approval` mode, `kubeclaw-admin users list --status pending` finds the held users. Approving moves `pending` to `active` (409
+`user_not_pending` from any other status); it writes no grants, and IdP groups reconcile on the first approved sign-in. Rejecting
+is `kubeclaw-admin user disable <username>` on a pending user; it does not fire `on_principal_disabled` (consumers never saw the
+user enabled). `user enable` on a pending user is refused (409 `user_pending`); use `users approve`. At most `pending_max` pending rows
+exist (default 1000, valid `1..=100000`); rejected rows do not count, and at the cap a new subject is refused with reason
+`pending_cap`. Lowering `pending_max` below the current pending count leaves the existing rows alone.
+
+**The gate.** Two optional lists apply in every mode, including `open`, before the mode is consulted:
+
+- `allowed_groups`: the token's `groups` claim must contain at least one listed group. The match is exact and case-sensitive,
+  and only the `groups` claim is read (it is not configurable). An IdP that emits group IDs rather than names (for example
+  Entra) needs the IDs listed.
+- `allowed_email_domains`: the token must carry a verified email (`email_verified: true`) whose domain, the part after the
+  last `@`, is listed. The comparison is case-insensitive and exact: entries are lowercased and may contain only `a-z`, `0-9`,
+  `.` and `-`, so wildcards such as `*.corp.com` and subdomain matching do not exist. **Warning:** an IdP that omits
+  `email_verified` (absent or non-boolean counts as false) refuses everyone once domains are set; gate on groups there.
+
+The lists combine with AND, and an entry matches with OR within one list. An empty list is no constraint. Each list holds at
+most 64 distinct entries of 1 to 253 bytes; entries are trimmed and de-duplicated.
+
+```
+kubeclaw-admin registration get
+kubeclaw-admin registration set --mode approval --allowed-group staff --allowed-email-domain corp.example --pending-max 500
+```
+
+`kubeclaw-admin registration set` sends the full document: any list you omit is cleared (including the gate), and `--pending-max`
+defaults to 1000. `get` first if you only mean to change one field. Reading needs the grant `admin:registration` (read), writing
+needs it with admin. `kubeclaw-admin users list --status pending --created-after 2026-10-27T00:00:00Z` filters the listing (`active`,
+`disabled` or `pending`; an RFC 3339 time). As with every subcommand here, the credential goes after the subcommand
+(`users list --token T`).
+
+**What the user sees and what you see.** Every refusal is the same generic `identity_invalid` on a channel and the generic 401 on
+an admin login, whatever the cause, so account status never leaks to the caller. The detail is in the audit log:
+`kubeclaw-admin audit authz --resource registration:oidc:<issuer>`. The reason is one of the codes below, followed by
+`;user=oidc:<issuer>:<sub>` (the pseudonymous subject; never the email), and `via` is `channel:<instance>` or `admin_login`.
+
+| Reason | Meaning |
+|---|---|
+| `registration_closed` | mode `closed` |
+| `group_mismatch` | `allowed_groups` set and no listed group in the token |
+| `domain_mismatch` | verified email, domain not listed |
+| `email_unverified` | `allowed_email_domains` set and the email is missing or not verified |
+| `pending_cap` | `approval` mode at `pending_max` |
+| `registration_pending` | a new `pending` row was just provisioned (verdict `allow`) |
+| `user_pending` | an existing pending user signed in again |
+| `user_disabled` | an existing disabled user signed in |
+| `user_status_unknown` | an existing user whose stored status is none of active, pending, disabled signed in (refused; should not happen) |
+
+To keep the log flood-safe there is at most one row per key (reason code, subject, `via`) per 60 seconds, per coordinator process,
+held in memory; treat the count as approximate. Every user status change also writes a `user:<username>` row with the
+acting admin as principal and reason `approve`, `enable` or `disable` (`disable;from=pending` for a reject), and a policy change
+writes an `admin:registration` row.
+
+Caveats:
+
+- The gate is not continuous authorisation. Removing someone from the IdP group does not disable their existing account; disable
+  it, or use the lifecycle hooks.
+- `created_at` is NULL for users that pre-date the upgrade (it is not backfilled), and `--created-after` excludes them. For OIDC
+  users it is the first sign-in.
+- Before closing registration, create a local break-glass admin (`kubeclaw-admin` local accounts). The PUT caller keeps access
+  through their existing identity, and closing never touches existing accounts, but a local account does not depend on the IdP.
+- Native channels (`none`, `adapter_attested`, `matrix_event`, `signed_webhook`) never provision users, and this policy does not
+  change them: an unknown sender is the anonymous principal, refused unless an operator provisions an anonymous or channel quota
+  bucket.
+- An old `kubeclaw-admin` prints the new status `pending` verbatim.
+- If the policy row is missing or unreadable, first sign-ins fail closed (`identity_unavailable` on a channel, the generic 401 on admin OIDC login) until it is restored; the
+  coordinator never falls back to `open`.
+
 ### A `public` entry (open https egress)
 
 A `public` catalog entry lets a tool Job, a capability or a brokered channel that holds the grant `credential:<id>` fetch an https URL on a host the model chooses, through the broker, bounded by a host list you write. It has no `credential_ref`: the broker stamps nothing toward a public host, and the entry needs no secret.
@@ -3098,6 +3183,7 @@ Creating or updating a role with a `read` or `admin` grant on an `admin:<x>` tha
 | `admin:conversations` | listing, erasing and binding conversations (`conversation ls`, `rm`, `set-owner`) |
 | `admin:groups` | groups and their membership |
 | `admin:quota` | quota buckets |
+| `admin:registration` | the OIDC self-registration policy (`registration get`, `registration set`) |
 | `admin:roles` | roles and role bindings |
 | `admin:schedules` | listing and cancelling schedules |
 | `admin:secrets` | managed secrets and external secret references (metadata; values are never returned) |

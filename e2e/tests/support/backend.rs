@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::json;
 
 use super::device::DeviceEnv;
-use super::{kubectl, kubectl_apply_in, restart_deployment_and_wait_stable, unique, wait_for_rollout_stable, NAMESPACE};
+use super::{kubectl, kubectl_apply_in, psql_scalar, restart_deployment_and_wait_stable, unique, wait_for_rollout_stable, NAMESPACE};
 
 /// The test binaries (exe file stems) that own the backend state. Their `ensure_control_plane` does NOT heal: they set what they need.
 pub const BACKEND_OWNER_BINARIES: &[&str] = &["secret_backends", "capability_user_credentials"];
@@ -124,5 +124,20 @@ pub fn heal_default_backend() -> Result<()> {
     if !policy_present()? {
         eprintln!("harness heal: boundary policy absent -> present");
     }
-    ensure_policy(true, &nothing)
+    ensure_policy(true, &nothing)?;
+    heal_registration_policy()
+}
+
+/// A SIGKILLed or timed-out `registration_policy` run skips its Drop guard and would leave the shared install closed or gated for every
+/// later file: restore open / no gate / 1000 (one idempotent statement; logs only when it changed something).
+fn heal_registration_policy() -> Result<()> {
+    let changed = psql_scalar(
+        "WITH u AS (UPDATE registration_policy SET mode = 'open', allowed_groups = '{}', allowed_email_domains = '{}', pending_max = 1000 \
+         WHERE id = 1 AND (mode <> 'open' OR cardinality(allowed_groups) > 0 OR cardinality(allowed_email_domains) > 0 OR pending_max <> 1000) \
+         RETURNING 1) SELECT count(*) FROM u",
+    )?;
+    if changed.trim() != "0" {
+        eprintln!("harness heal: registration policy was not open/ungated -> open");
+    }
+    Ok(())
 }

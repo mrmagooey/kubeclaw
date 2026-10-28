@@ -1,0 +1,92 @@
+//! `GET` / `PUT /admin/registration` (spec R18, R19).
+use std::sync::Arc;
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::Json;
+use kubeclaw_policy::Verb;
+use kubeclaw_store::registration_policy::{self, RegistrationPolicyRecord};
+use serde::{Deserialize, Serialize};
+
+use super::error::AdminError;
+use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+
+const GRANT: &str = "admin:registration";
+
+#[derive(Serialize)]
+pub struct RegistrationView {
+    mode: &'static str,
+    allowed_groups: Vec<String>,
+    allowed_email_domains: Vec<String>,
+    pending_max: i32,
+    updated_at: chrono::DateTime<chrono::Utc>,
+    updated_by: Option<String>,
+}
+
+impl From<RegistrationPolicyRecord> for RegistrationView {
+    fn from(r: RegistrationPolicyRecord) -> Self {
+        Self {
+            mode: r.policy.mode.as_str(),
+            allowed_groups: r.policy.allowed_groups,
+            allowed_email_domains: r.policy.allowed_email_domains,
+            pending_max: r.policy.pending_max,
+            updated_at: r.updated_at,
+            updated_by: r.updated_by.map(|u| u.to_string()),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PutBody {
+    mode: String,
+    #[serde(default)]
+    allowed_groups: Vec<String>,
+    #[serde(default)]
+    allowed_email_domains: Vec<String>,
+    /// A `Number`, not `i64`: an out-of-range integer is a 422 on `pending_max`, not a generic body rejection.
+    pending_max: serde_json::Number,
+}
+
+pub async fn get_registration_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+) -> Result<Json<RegistrationView>, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
+    let rec = registration_policy::get(&state.pool).await.map_err(|e| {
+        tracing::error!(error = %e, "reading the registration policy failed");
+        AdminError::internal()
+    })?;
+    Ok(Json(rec.into()))
+}
+
+pub async fn put_registration_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    AdminJson(body): AdminJson<PutBody>,
+) -> Result<Json<RegistrationView>, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
+    let policy = registration_policy::normalize(
+        &body.mode,
+        body.allowed_groups,
+        body.allowed_email_domains,
+        // Anything that is not an in-range integer maps to a value `normalize` refuses.
+        body.pending_max.as_i64().unwrap_or(i64::MAX),
+    )
+    .map_err(|e| {
+        AdminError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_registration_policy",
+            format!("{}: {}", e.field, e.message),
+        )
+        .with_field(e.field)
+    })?;
+    let rec = registration_policy::put(&state.pool, &policy, principal.0).await.map_err(|e| {
+        tracing::error!(error = %e, "writing the registration policy failed");
+        AdminError::internal()
+    })?;
+    tracing::info!(admin = %principal.0, kind = "registration", action = "put", summary = %registration_policy::summary(&policy), "admin registration policy set");
+    Ok(Json(rec.into()))
+}
