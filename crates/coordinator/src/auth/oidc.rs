@@ -79,7 +79,12 @@ static CONFIGURED_LEEWAY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 /// Sets the process-wide leeway (KUBECLAW_OIDC_CLOCK_SKEW_SECS) used by every verifier constructed afterwards. First call wins;
 /// the coordinator binary calls it once, before building any verifier.
 pub fn set_clock_skew_leeway(secs: u64) {
-    let _ = CONFIGURED_LEEWAY.set(secs);
+    if CONFIGURED_LEEWAY.set(secs).is_err() {
+        let current = configured_leeway();
+        if current != secs {
+            tracing::warn!(requested = secs, in_effect = current, "OIDC clock-skew leeway already set; ignoring the different value");
+        }
+    }
 }
 
 fn configured_leeway() -> u64 {

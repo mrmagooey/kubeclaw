@@ -332,10 +332,12 @@ pub fn proxy_unset_warning(catalog: &kubeclaw_broker::Catalog, proxy: &Option<Pr
 }
 
 impl CoordinatorConfig {
-    /// Installs `oidc_clock_skew_secs` as the process-wide OIDC `exp` leeway. The binary calls this once, right after loading the
-    /// config and before any `OidcVerifier` is built (verifiers read the value at construction).
-    pub fn apply_oidc_clock_skew(&self) {
-        crate::auth::set_clock_skew_leeway(self.oidc_clock_skew_secs);
+    /// The binary's startup load: `from_env`, then installs `oidc_clock_skew_secs` as the process-wide OIDC `exp` leeway. It must run
+    /// before any `OidcVerifier` is built (verifiers read the value at construction); the binary calls only this, never `from_env`.
+    pub fn load() -> anyhow::Result<Self> {
+        let config = Self::from_env()?;
+        crate::auth::set_clock_skew_leeway(config.oidc_clock_skew_secs);
+        Ok(config)
     }
 
     pub fn from_env() -> anyhow::Result<Self> {

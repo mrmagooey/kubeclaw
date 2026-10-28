@@ -226,7 +226,7 @@ async fn an_expired_token_is_rejected() {
 }
 
 /// R-12: the leeway is process-wide and first-call-wins, so this file configures it exactly once, and ONLY through the
-/// production path (env var -> `CoordinatorConfig::from_env` -> `apply_oidc_clock_skew`, the call the binary makes). Nothing
+/// production path (env var -> `CoordinatorConfig::load`, the single call the binary makes). Nothing
 /// else in this process sets it, so a passing boundary test proves the wiring and is not satisfied by a stray direct call.
 /// Every other test here uses tokens whose `exp` is an hour from the boundary, so they are indifferent to the value.
 fn configure_leeway_from_env_once() -> kubeclaw_coordinator::CoordinatorConfig {
@@ -245,9 +245,7 @@ fn configure_leeway_from_env_once() -> kubeclaw_coordinator::CoordinatorConfig {
             ] {
                 std::env::set_var(k, v);
             }
-            let config = kubeclaw_coordinator::CoordinatorConfig::from_env().expect("config parses");
-            config.apply_oidc_clock_skew();
-            config
+            kubeclaw_coordinator::CoordinatorConfig::load().expect("config parses")
         })
         .clone()
 }
@@ -280,11 +278,17 @@ fn the_binarys_config_path_sets_the_leeway_from_the_env_var() {
     let config = configure_leeway_from_env_once();
     assert_eq!(config.oidc_clock_skew_secs, 5, "KUBECLAW_OIDC_CLOCK_SKEW_SECS=5 parses into the config");
     // The binary must make that call after loading the config and before it builds its first verifier.
-    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/bin/kubeclaw-coordinator.rs")).unwrap();
-    let apply = src.find("config.apply_oidc_clock_skew()").expect("the binary applies the configured leeway");
-    let load = src.find("CoordinatorConfig::from_env()").expect("the binary loads the config");
+    // Comment lines are stripped first, so a commented-out call cannot satisfy the scan.
+    let src: String = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/bin/kubeclaw-coordinator.rs"))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let load = src.find("CoordinatorConfig::load()").expect("the binary loads its config through CoordinatorConfig::load");
+    assert!(!src.contains("CoordinatorConfig::from_env()"), "the binary must not bypass load()");
     let first_verifier = src.find("OidcVerifier::new(").expect("the binary builds a verifier");
-    assert!(load < apply && apply < first_verifier, "from_env ({load}) < apply ({apply}) < first OidcVerifier::new ({first_verifier})");
+    assert!(load < first_verifier, "load ({load}) must precede the first OidcVerifier::new ({first_verifier})");
 }
 
 #[tokio::test]
