@@ -218,7 +218,9 @@ async fn an_unknown_subject_provisions_a_user_with_zero_grants_and_is_idempotent
 
     let p = resolve_or_provision_oidc(&pool, &id)
         .await
-        .expect("provision");
+        .expect("provision")
+        .principal()
+        .expect("resolved");
     assert_eq!(
         grant_count(&pool, p).await,
         0,
@@ -230,7 +232,9 @@ async fn an_unknown_subject_provisions_a_user_with_zero_grants_and_is_idempotent
     // also pass on an implementation that created a fresh user every time.
     let p2 = resolve_or_provision_oidc(&pool, &id)
         .await
-        .expect("resolve");
+        .expect("resolve")
+        .principal()
+        .expect("resolved");
     assert_eq!(p, p2, "the same subject must resolve to the same principal");
 }
 
@@ -258,8 +262,12 @@ async fn concurrent_first_deliveries_for_a_fresh_subject_resolve_to_the_same_pri
             resolve_or_provision_oidc(&pool, &a_id),
             resolve_or_provision_oidc(&pool, &b_id),
         );
-        let a = a.unwrap_or_else(|e| panic!("round {round}: first concurrent call: {e}"));
-        let b = b.unwrap_or_else(|e| panic!("round {round}: second concurrent call: {e}"));
+        let a = a.unwrap_or_else(|e| panic!("round {round}: first concurrent call: {e}"))
+            .principal()
+            .expect("resolved");
+        let b = b.unwrap_or_else(|e| panic!("round {round}: second concurrent call: {e}"))
+            .principal()
+            .expect("resolved");
         assert_eq!(
             a, b,
             "round {round}: both concurrent first deliveries must resolve to the same \
@@ -295,10 +303,14 @@ async fn concurrent_first_deliveries_for_a_fresh_subject_resolve_to_the_same_pri
     let id = oidc("okta", "race-control-sequential", None);
     let p1 = resolve_or_provision_oidc(&pool, &id)
         .await
-        .expect("first sequential call");
+        .expect("first sequential call")
+        .principal()
+        .expect("resolved");
     let p2 = resolve_or_provision_oidc(&pool, &id)
         .await
-        .expect("second sequential call");
+        .expect("second sequential call")
+        .principal()
+        .expect("resolved");
     assert_eq!(
         p1, p2,
         "control: a sequential second call must still resolve to the same id"
@@ -320,7 +332,9 @@ async fn an_email_collision_provisions_separately_and_never_links() {
 
     let p = resolve_or_provision_oidc(&pool, &oidc("okta", "sub-1", Some("a@example.com")))
         .await
-        .expect("provision");
+        .expect("provision")
+        .principal()
+        .expect("resolved");
 
     assert_ne!(
         p.0, existing,
@@ -348,10 +362,14 @@ async fn two_issuers_asserting_the_same_subject_string_are_different_principals(
     let (pool, _c) = test_pool().await;
     let a = resolve_or_provision_oidc(&pool, &oidc("okta", "shared-sub", None))
         .await
-        .expect("okta");
+        .expect("okta")
+        .principal()
+        .expect("resolved");
     let b = resolve_or_provision_oidc(&pool, &oidc("entra", "shared-sub", None))
         .await
-        .expect("entra");
+        .expect("entra")
+        .principal()
+        .expect("resolved");
     assert_ne!(
         a, b,
         "the same subject from a different issuer is a different person"
@@ -359,7 +377,9 @@ async fn two_issuers_asserting_the_same_subject_string_are_different_principals(
     // Positive control: each issuer still resolves its own consistently.
     let a2 = resolve_or_provision_oidc(&pool, &oidc("okta", "shared-sub", None))
         .await
-        .expect("okta again");
+        .expect("okta again")
+        .principal()
+        .expect("resolved");
     assert_eq!(a, a2);
 }
 
@@ -383,11 +403,15 @@ async fn a_subject_containing_nul_provisions_once_and_resolves_consistently() {
 
     let p = resolve_or_provision_oidc(&pool, &id)
         .await
-        .expect("a NUL byte must be scrubbed, not fail the insert");
+        .expect("a NUL byte must be scrubbed, not fail the insert")
+        .principal()
+        .expect("resolved");
 
     let p2 = resolve_or_provision_oidc(&pool, &id)
         .await
-        .expect("resolve");
+        .expect("resolve")
+        .principal()
+        .expect("resolved");
     assert_eq!(
         p, p2,
         "a subject containing a NUL byte must resolve consistently, not provision a fresh \

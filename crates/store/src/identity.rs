@@ -3,6 +3,7 @@
 
 use crate::rbac::{valid_username, Permission};
 use crate::text::scrub_nul_str;
+use crate::registration_policy::{self, RefusalReason, RegistrationDecision};
 use crate::PrincipalId;
 use sqlx::PgPool;
 
@@ -99,6 +100,31 @@ pub struct VerifiedOidcIdentity {
     pub email_verified: bool,
 }
 
+/// How `resolve_or_provision_oidc` arrived at a principal. `Existing` includes the loser of a first-delivery race.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProvisionedAs {
+    Existing,
+    NewActive,
+    NewPending,
+}
+
+/// `Resolved` does NOT mean "may act": the resolved user can be `pending` or `disabled`; callers check `status = 'active'`
+/// (`coordinator::registration::admit`). `Refused` means the registration policy turned a never-seen subject away and NOTHING was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProvisionOutcome {
+    Resolved(PrincipalId, ProvisionedAs),
+    Refused(RefusalReason),
+}
+
+impl ProvisionOutcome {
+    pub fn principal(&self) -> Option<PrincipalId> {
+        match self {
+            Self::Resolved(p, _) => Some(*p),
+            Self::Refused(_) => None,
+        }
+    }
+}
+
 /// Resolves a *verified* OIDC identity to a principal, provisioning one with
 /// zero grants if this subject has never been seen.
 ///
@@ -128,10 +154,14 @@ pub struct VerifiedOidcIdentity {
 /// to the SAME principal the winner created rather than a hard error; see
 /// the race-handling comments inside for the mechanism and why the two
 /// inserts share one transaction.
+///
+/// The registration policy is read ONLY on the never-seen branch, inside this
+/// transaction (R2, R20); an existing subject resolves exactly as before and
+/// costs no extra query.
 pub async fn resolve_or_provision_oidc(
     pool: &PgPool,
     identity: &VerifiedOidcIdentity,
-) -> anyhow::Result<PrincipalId> {
+) -> anyhow::Result<ProvisionOutcome> {
     // Scrubbed ONCE, up front, and used everywhere below -- the lookup
     // immediately after this and the INSERT further down (if this subject
     // has never been seen) must agree on the exact same value. A verified
@@ -149,10 +179,47 @@ pub async fn resolve_or_provision_oidc(
     let subject = scrub_nul_str(&identity.subject).into_owned();
 
     if let Some(existing) = crate::resolve_principal(pool, &provider, &subject).await? {
-        return Ok(existing);
+        return Ok(ProvisionOutcome::Resolved(existing, ProvisionedAs::Existing));
     }
 
     let mut tx = pool.begin().await?;
+
+    // R20: the policy is read here, inside the provisioning transaction. A read error propagates (the caller refuses);
+    // there is no fallback to `open`.
+    let record = registration_policy::get(&mut *tx).await?;
+    let status = match registration_policy::evaluate_registration(&record.policy, identity) {
+        RegistrationDecision::Refuse(reason) => {
+            tx.rollback().await?;
+            return Ok(ProvisionOutcome::Refused(reason));
+        }
+        RegistrationDecision::Active => "active",
+        RegistrationDecision::Pending => {
+            // R10: count + insert are serialised on one fixed advisory lock (released at commit/rollback).
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('registration-pending-cap', 0))")
+                .execute(&mut *tx)
+                .await?;
+            // Re-check existence UNDER the lock: a concurrent first delivery of this SAME subject may have just committed
+            // its pending row. Without this the loser, at the cap, would be refused `pending_cap` for a subject that exists.
+            let winner: Option<uuid::Uuid> =
+                sqlx::query_scalar("SELECT user_id FROM identity WHERE provider = $1 AND subject = $2")
+                    .bind(&provider)
+                    .bind(&subject)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if let Some(user_id) = winner {
+                tx.rollback().await?;
+                return Ok(ProvisionOutcome::Resolved(PrincipalId(user_id), ProvisionedAs::Existing));
+            }
+            let pending: i64 = sqlx::query_scalar(r#"SELECT count(*) FROM "user" WHERE status = 'pending'"#)
+                .fetch_one(&mut *tx)
+                .await?;
+            if pending >= i64::from(record.policy.pending_max) {
+                tx.rollback().await?;
+                return Ok(ProvisionOutcome::Refused(RefusalReason::PendingCap));
+            }
+            "pending"
+        }
+    };
 
     // Detect, do not link. See the doc comment above for why email is not a
     // join key here.
@@ -198,11 +265,12 @@ pub async fn resolve_or_provision_oidc(
     // orphan `user` row on every lost race, needing a second cleanup step
     // that could itself fail and leak the orphan permanently.
     let insert_user = sqlx::query(
-        r#"INSERT INTO "user" (id, username, email, status) VALUES ($1, $2, $3, 'active')"#,
+        r#"INSERT INTO "user" (id, username, email, status) VALUES ($1, $2, $3, $4)"#,
     )
     .bind(user_id)
     .bind(format!("{provider}:{subject}"))
     .bind(identity.email.as_deref())
+    .bind(status)
     .execute(&mut *tx)
     .await;
     if let Err(sqlx::Error::Database(db_err)) = &insert_user {
@@ -235,7 +303,10 @@ pub async fn resolve_or_provision_oidc(
     match won_the_identity_row {
         Some(_) => {
             tx.commit().await?;
-            Ok(PrincipalId(user_id))
+            Ok(ProvisionOutcome::Resolved(
+                PrincipalId(user_id),
+                if status == "pending" { ProvisionedAs::NewPending } else { ProvisionedAs::NewActive },
+            ))
         }
         None => {
             tx.rollback().await?;
@@ -258,9 +329,10 @@ async fn resolve_or_provision_oidc_race_loser(
     pool: &PgPool,
     provider: &str,
     subject: &str,
-) -> anyhow::Result<PrincipalId> {
+) -> anyhow::Result<ProvisionOutcome> {
     crate::resolve_principal(pool, provider, subject)
         .await?
+        .map(|p| ProvisionOutcome::Resolved(p, ProvisionedAs::Existing))
         .ok_or_else(|| {
             anyhow::anyhow!(
                 "lost a concurrent first-provision race for {provider}/{subject}, but the \

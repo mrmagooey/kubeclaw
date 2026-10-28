@@ -109,7 +109,7 @@ impl Authenticator for OidcAuthenticator {
 
         let claims = self.verifier.verify(id_token).await?;
 
-        let principal = kubeclaw_store::identity::resolve_or_provision_oidc(
+        let outcome = kubeclaw_store::identity::resolve_or_provision_oidc(
             &self.pool,
             &kubeclaw_store::identity::VerifiedOidcIdentity {
                 issuer: claims.issuer.clone(),
@@ -120,6 +120,13 @@ impl Authenticator for OidcAuthenticator {
             },
         )
         .await?;
+        // Interim (Task 3 replaces): a policy refusal is the same generic failure as a disabled account.
+        let principal = match outcome {
+            kubeclaw_store::identity::ProvisionOutcome::Resolved(p, _) => p,
+            kubeclaw_store::identity::ProvisionOutcome::Refused(_) => {
+                anyhow::bail!("authentication failed")
+            }
+        };
 
         // S3-T4: refuse a disabled account, same generic failure as an
         // unresolved credential (`CompositeAuthenticator`'s "no OIDC

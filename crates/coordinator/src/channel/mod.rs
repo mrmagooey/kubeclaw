@@ -2264,9 +2264,16 @@ async fn verify_and_resolve_oidc_principal(
         groups: claims.groups.clone(),
         email_verified: false, // Task 3 passes the token's real value
     };
-    let principal = kubeclaw_store::identity::resolve_or_provision_oidc(&deps.pool, &identity)
+    let outcome = kubeclaw_store::identity::resolve_or_provision_oidc(&deps.pool, &identity)
         .await
         .map_err(|e| unavailable("resolving/provisioning the verified OIDC subject", &e))?;
+    // Interim (Task 3 replaces): a policy refusal is reported like any refused identity.
+    let principal = match outcome {
+        kubeclaw_store::identity::ProvisionOutcome::Resolved(p, _) => p,
+        kubeclaw_store::identity::ProvisionOutcome::Refused(_) => {
+            return Err(invalid("registration policy refused the subject"))
+        }
+    };
 
     // S3-T4: refuse a disabled account here too, not only via
     // `run_turn_body`'s own chokepoint check -- failing here is cheaper (skips the
