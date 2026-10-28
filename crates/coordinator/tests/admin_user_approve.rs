@@ -15,6 +15,25 @@ async fn post(c: &reqwest::Client, addr: std::net::SocketAddr, t: &str, path: &s
     let resp = r.send().await.unwrap();
     (resp.status().as_u16(), resp.json::<Value>().await.unwrap_or(Value::Null))
 }
+async fn insert_cap(pool: &PgPool, name: &str) {
+    let hooks: Vec<String> = ["kubeclaw/on_principal_disabled", "kubeclaw/on_principal_enabled", "kubeclaw/on_principal_erased"]
+        .iter().map(|h| h.to_string()).collect();
+    sqlx::query("INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks) VALUES ($1, $2, $3, '{}'::text[], $4)")
+        .bind(name).bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64))).bind(format!("http://{name}:8080/mcp")).bind(&hooks)
+        .execute(pool).await.unwrap();
+}
+async fn events(pool: &PgPool, username: &str) -> Vec<String> {
+    sqlx::query_scalar(r#"SELECT o.event FROM principal_lifecycle_outbox o JOIN "user" u ON u.id = o.principal WHERE u.username = $1 ORDER BY o.id"#)
+        .bind(username).fetch_all(pool).await.unwrap()
+}
+async fn audit(pool: &PgPool, username: &str) -> Vec<(Option<uuid::Uuid>, String, String, String)> {
+    sqlx::query_as("SELECT principal, verb, verdict, reason FROM authz_audit WHERE resource = $1 ORDER BY id")
+        .bind(format!("user:{username}")).fetch_all(pool).await.unwrap()
+}
+async fn root_id(pool: &PgPool) -> uuid::Uuid {
+    sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = 'root'"#).fetch_one(pool).await.unwrap()
+}
+
 async fn setup() -> (PgPool, kubeclaw_test_support::Guard, std::net::SocketAddr, reqwest::Client, String) {
     let (pool, g) = test_pool().await;
     let admin = insert_local_user(&pool, "root", "correct horse battery").await;
@@ -29,8 +48,13 @@ async fn setup() -> (PgPool, kubeclaw_test_support::Guard, std::net::SocketAddr,
 async fn approve_activates_a_pending_user_and_rejects_every_other_case() {
     let (pool, _g, addr, c, t) = setup().await;
     insert_user(&pool, "newbie", None, "pending").await;
+    insert_cap(&pool, "hooks").await;
     let (s, body) = post(&c, addr, &t, "/admin/users/newbie/approve", None).await;
     assert_eq!((s, body["status"].as_str()), (200, Some("active")));
+    // The acting admin reaches the store, and the approve fires on_principal_enabled (positive control for the reject check).
+    let root = root_id(&pool).await;
+    assert_eq!(audit(&pool, "newbie").await, vec![(Some(root), "admin".into(), "allow".into(), "approve".into())]);
+    assert_eq!(events(&pool, "newbie").await, ["enabled"]);
     let (s, body) = post(&c, addr, &t, "/admin/users/newbie/approve", None).await;
     assert_eq!((s, body["code"].as_str()), (409, Some("user_not_pending")), "second approve: no longer pending");
     let (s, _) = post(&c, addr, &t, "/admin/users/nobody/approve", None).await;
@@ -43,14 +67,20 @@ async fn approve_activates_a_pending_user_and_rejects_every_other_case() {
 async fn enable_on_pending_is_user_pending_and_disable_is_the_reject() {
     let (pool, _g, addr, c, t) = setup().await;
     insert_user(&pool, "held", None, "pending").await;
+    insert_cap(&pool, "hooks").await;
+    let root = root_id(&pool).await;
     let (s, body) = post(&c, addr, &t, "/admin/users/held/enable", None).await;
     assert_eq!((s, body["code"].as_str()), (409, Some("user_pending")));
     let (s, body) = post(&c, addr, &t, "/admin/users/held/disable", None).await;
     assert_eq!((s, body["status"].as_str()), (200, Some("disabled")));
-    let reason: String = sqlx::query_scalar("SELECT reason FROM authz_audit WHERE resource = 'user:held'").fetch_one(&pool).await.unwrap();
-    assert_eq!(reason, "disable;from=pending");
+    assert_eq!(audit(&pool, "held").await, vec![(Some(root), "admin".into(), "allow".into(), "disable;from=pending".into())]);
+    assert!(events(&pool, "held").await.is_empty(), "a reject fires no on_principal_disabled");
     let (s, body) = post(&c, addr, &t, "/admin/users/held/enable", None).await;
     assert_eq!((s, body["status"].as_str()), (200, Some("active")), "enable after reject is allowed");
+    assert_eq!(events(&pool, "held").await, ["enabled"]);
+    let reasons: Vec<String> = audit(&pool, "held").await.into_iter().map(|r| r.3).collect();
+    assert_eq!(reasons, ["disable;from=pending", "enable"]);
+    assert_eq!(audit(&pool, "held").await[1].0, Some(root), "the enable row names the acting admin");
 }
 
 #[tokio::test]

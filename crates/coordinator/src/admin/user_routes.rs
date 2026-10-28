@@ -182,20 +182,6 @@ pub async fn set_password_route(
     }
 }
 
-/// `POST /admin/users/:username/disable` and `/enable` (S3-T4, A16/A22).
-/// Both share this one handler, parameterized on `to_active` -- disable and
-/// enable are the same guarded write with the target status flipped, and
-/// splitting them into two near-identical functions would just be two
-/// places the same three guards could drift apart.
-///
-/// Order (fail-closed throughout, same discipline as `set_password_route`):
-/// auth, grant, resolve target (404), (a) refuse acting on yourself, (b) the
-/// A10 dominance guard against the target's effective grants, (c) inside
-/// `rbac::set_user_status`: the structural last-active-admin lockout guard
-/// (disable only) and the actual write. Idempotent: a target already at the
-/// requested status is the same 200 as a real flip -- disable/enable are
-/// desired-state verbs, not edge-triggered events (S3-T4 brief). Returns the user resource (200).
-/// (#99) Enabling an erased user is `409 user_erased`.
 /// (R12) `Approve` is the only `pending` -> `active` path; `Enable` on a pending user is `409 user_pending`, and
 /// `Disable` on a pending user is the reject.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -215,6 +201,22 @@ impl StatusAction {
     }
 }
 
+/// `POST /admin/users/:username/disable`, `/enable` and `/approve` (S3-T4, A16/A22; R12).
+/// All three share this one handler, parameterized on `StatusAction` -- they are the same guarded write with the
+/// target status changed, and
+/// splitting them into near-identical functions would just be
+/// places the same three guards could drift apart.
+///
+/// Order (fail-closed throughout, same discipline as `set_password_route`):
+/// auth, grant, resolve target (404), (a) refuse acting on yourself, (b) the
+/// A10 dominance guard against the target's effective grants, (c) inside
+/// `rbac::set_user_status_as` / `rbac::approve_user`: the structural last-active-admin lockout guard
+/// (disable of a non-pending user only; a reject of a pending user skips it) and the actual write, which also audits
+/// the change with the acting admin. `approve` is `pending` -> `active` only (`409 user_not_pending` otherwise);
+/// `enable` of a pending user is `409 user_pending`; `disable` of a pending user is the reject. Idempotent: a target already at the
+/// requested status is the same 200 as a real flip -- disable/enable are
+/// desired-state verbs, not edge-triggered events (S3-T4 brief). Returns the user resource (200).
+/// (#99) Enabling an erased user is `409 user_erased`.
 async fn set_user_status_route(
     state: Arc<AdminState>,
     headers: HeaderMap,

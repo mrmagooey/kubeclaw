@@ -47,12 +47,18 @@ async fn approve_is_only_from_pending_and_writes_nothing_otherwise() {
     insert_user(&pool, "act", None, "active").await;
     insert_user(&pool, "dis", None, "disabled").await;
     insert_cap(&pool, "a", &ALL).await;
+    // Positive control: a real approve DOES produce one audit row and one outbox row, so the zero counts below can fail.
+    insert_user(&pool, "ctl", None, "pending").await;
+    assert_eq!(approve_user(&pool, "ctl", Some(Uuid::new_v4())).await.unwrap(), Some(ApproveOutcome::Approved));
+    let n0: i64 = sqlx::query_scalar("SELECT count(*) FROM principal_lifecycle_outbox").fetch_one(&pool).await.unwrap();
+    let a0: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource LIKE 'user:%'").fetch_one(&pool).await.unwrap();
+    assert_eq!((n0, a0), (1, 1));
     assert_eq!(approve_user(&pool, "act", Some(Uuid::new_v4())).await.unwrap(), Some(ApproveOutcome::NotPending("active".into())));
     assert_eq!(approve_user(&pool, "dis", Some(Uuid::new_v4())).await.unwrap(), Some(ApproveOutcome::NotPending("disabled".into())));
     assert_eq!(approve_user(&pool, "nobody", None).await.unwrap(), None);
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM principal_lifecycle_outbox").fetch_one(&pool).await.unwrap();
     let a: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource LIKE 'user:%'").fetch_one(&pool).await.unwrap();
-    assert_eq!((n, a), (0, 0));
+    assert_eq!((n, a), (1, 1), "the failed approves added nothing beyond the control's rows");
 }
 
 #[tokio::test]
@@ -103,4 +109,23 @@ async fn rejecting_a_pending_user_skips_the_last_admin_guard() {
     let u = insert_user(&pool, "pending-admin", None, "pending").await;
     grant_role_verb(&pool, "user", &u.to_string(), "admin", "admin:*").await; // zero ACTIVE admin:* holders exist
     assert_eq!(set_user_status(&pool, "pending-admin", false).await.unwrap(), Some(SetUserStatusOutcome::Rejected));
+}
+
+/// The DB allows a pending service row (`user_status_check` is kind-agnostic, though no current writer creates one);
+/// approve/reject still audit it but, like every service flip, announce nothing.
+#[tokio::test]
+async fn approving_or_rejecting_a_pending_service_principal_audits_but_enqueues_nothing() {
+    let (pool, _g) = test_pool().await;
+    insert_cap(&pool, "a", &ALL).await;
+    for name in ["svc:one", "svc:two"] {
+        sqlx::query(r#"INSERT INTO "user" (username, kind, status) VALUES ($1, 'service', 'pending')"#)
+            .bind(name).execute(&pool).await.unwrap();
+    }
+    let admin = Uuid::new_v4();
+    assert_eq!(approve_user(&pool, "svc:one", Some(admin)).await.unwrap(), Some(ApproveOutcome::Approved));
+    assert_eq!(set_user_status_as(&pool, "svc:two", false, Some(admin)).await.unwrap(), Some(SetUserStatusOutcome::Rejected));
+    assert_eq!(audit_for(&pool, "svc:one").await, vec![(Some(admin), "admin".into(), "allow".into(), "approve".into())]);
+    assert_eq!(audit_for(&pool, "svc:two").await, vec![(Some(admin), "admin".into(), "allow".into(), "disable;from=pending".into())]);
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM principal_lifecycle_outbox").fetch_one(&pool).await.unwrap();
+    assert_eq!(n, 0);
 }
