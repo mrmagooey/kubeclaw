@@ -494,6 +494,8 @@ async fn erased_user_cannot_be_reprovisioned() {
         issuer: "https://issuer.example.test".into(),
         subject: "sub-1".into(),
         email: None,
+        groups: vec![],
+        email_verified: false,
     };
     let p = kubeclaw_store::identity::resolve_or_provision_oidc(&pool, &identity)
         .await

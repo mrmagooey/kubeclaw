@@ -115,6 +115,8 @@ impl Authenticator for OidcAuthenticator {
                 issuer: claims.issuer.clone(),
                 subject: claims.subject.clone(),
                 email: claims.email.clone(),
+                groups: claims.groups.clone(),
+                email_verified: false, // Task 3 passes the token's real value
             },
         )
         .await?;

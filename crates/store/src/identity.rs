@@ -93,6 +93,10 @@ pub struct VerifiedOidcIdentity {
     pub issuer: String,
     pub subject: String,
     pub email: Option<String>,
+    /// The verified token's `groups` claim (R7: the only source of group names for the registration gate).
+    pub groups: Vec<String>,
+    /// `email_verified == true` in the token; absent or non-bool is `false` (R8).
+    pub email_verified: bool,
 }
 
 /// Resolves a *verified* OIDC identity to a principal, provisioning one with

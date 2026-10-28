@@ -192,6 +192,15 @@ pub async fn insert_identity_audit(
     insert_exchange_audit(pool, principal, resource, verdict, reason, via).await
 }
 
+/// Makes untrusted text (an OIDC subject, a username, a group name) safe to put in an `authz_audit` reason/resource:
+/// every control character (NUL included, which Postgres rejects in TEXT) becomes `_`, then the result is cut to `max_chars` characters.
+pub fn scrub_audit_text(s: &str, max_chars: usize) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { '_' } else { c })
+        .take(max_chars)
+        .collect()
+}
+
 /// Spec §4.7 step 7: a gateway refusal at steps 4-6 (depth, mode/liveness,
 /// declared) after a verified `sub` is never invisible -- it writes the
 /// same deny row `authorize()` would, carrying `via`. `via` must come only

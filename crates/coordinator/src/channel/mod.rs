@@ -2261,6 +2261,8 @@ async fn verify_and_resolve_oidc_principal(
         issuer: claims.issuer.clone(),
         subject: claims.subject,
         email: claims.email,
+        groups: claims.groups.clone(),
+        email_verified: false, // Task 3 passes the token's real value
     };
     let principal = kubeclaw_store::identity::resolve_or_provision_oidc(&deps.pool, &identity)
         .await

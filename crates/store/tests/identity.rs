@@ -196,6 +196,8 @@ fn oidc(issuer: &str, subject: &str, email: Option<&str>) -> VerifiedOidcIdentit
         issuer: issuer.to_string(),
         subject: subject.to_string(),
         email: email.map(str::to_string),
+        groups: vec![],
+        email_verified: false,
     }
 }
 
