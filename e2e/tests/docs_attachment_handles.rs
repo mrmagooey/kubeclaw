@@ -72,6 +72,8 @@ fn the_channel_guide_describes_the_label_not_the_old_placeholder() {
     assert_mentions("channel-adapter-guide.md", &doc, &[
         "`[attachment att_<12 hex>: <name>, <mime>, <size> bytes]`",
         "later turns see just the `[attachment att_...: ...]` label",
+        "an `audio/` type whose subtype is malformed",
+        "1 to 127 characters of lowercase letters, digits and `!#$&^_.+-`",
     ]);
     assert_gone("channel-adapter-guide.md", &doc, &[
         "later turns see just the `[attachment: ...]` placeholder",
@@ -97,6 +99,8 @@ fn install_documents_the_grants_the_flag_the_quota_the_audit_and_the_group_expos
         "Gateway downloads are not seen by `on_tool_result`",
         "5 MiB",
         "roll all coordinators before registering a manifest with `uses.attachments`",
+        "an existing `attachment_fetch` row is inert",
+        "is not a valid quota kind",
         "files the assistant delivered in the conversation are also reachable by handle",
     ]);
 }
@@ -108,6 +112,7 @@ fn the_changelog_the_specs_and_project_state_record_the_feature() {
     assert_mentions("CHANGELOG.md [0.1.0]", v010, &[
         "Attachment handles", "`kubeclaw/read_attachment`", "`GET /v1/attachments/:handle`", "`uses.attachments`", "migration `0057`",
         "`[tool file: <mime>, <n> bytes]`",
+        "a malformed audio type is now refused with the same `415`",
     ]);
     assert_mentions("tool-attachments spec", &read_norm("docs/specs/2026-09-30-v2-tool-attachments.md"), &[
         "Amendment (attachment handles, 2026-10-28)", "A3", "A12", "A13", "the workspace frame is unchanged",
@@ -118,5 +123,6 @@ fn the_changelog_the_specs_and_project_state_record_the_feature() {
     assert_mentions("PROJECT-STATE.md", &read_norm("docs/PROJECT-STATE.md"), &[
         "From attachment handles, `docs/specs/2026-10-28-v2-attachment-handles.md`",
         "per-iteration re-send", "12 hex", "service-mode",
+        "returns 500 without a deny audit row",
     ]);
 }

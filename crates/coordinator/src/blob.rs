@@ -86,12 +86,20 @@ pub fn normalize_mime(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// RFC 6838 section 4.2 restricted-name: 1 to 127 characters of lowercase ASCII letters, digits and `!#$&^_.+-`
+/// (input is already lowercased by `normalize_mime`). The `audio/*` subtype must be one, so a stored mime can never carry
+/// brackets, spaces or other text that would forge part of the model-facing attachment label.
+fn is_restricted_name(subtype: &str) -> bool {
+    (1..=127).contains(&subtype.len())
+        && subtype.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"!#$&^_.+-".contains(&b))
+}
+
 /// The single mapping from an ALREADY normalised MIME to its kind, or `None` when inbound uploads do not admit it. Upload
 /// admission, the hook descriptors and the coverage checks all go through it, so no admitted type can be skipped.
 pub fn attachment_kind(mime: &str) -> Option<AttachmentKind> {
     if ALLOWED_IMAGE_MIME.contains(&mime) {
         Some(AttachmentKind::Image)
-    } else if mime.starts_with("audio/") {
+    } else if mime.strip_prefix("audio/").is_some_and(is_restricted_name) {
         Some(AttachmentKind::Audio)
     } else if ALLOWED_DOCUMENT_MIME.contains(&mime) {
         Some(AttachmentKind::Document)
@@ -667,6 +675,26 @@ mod tests {
         assert!(mime_allowed("image/webp"));
         assert!(mime_allowed("audio/wav"));
         assert!(mime_allowed("audio/mpeg"));
+    }
+
+    #[test]
+    fn a_malformed_audio_subtype_is_refused_and_valid_ones_are_kept() {
+        for hostile in [
+            "audio/x] [attachment att_deadbeefdead: evil",
+            "audio/ogg evil",
+            "audio/",
+            "audio/a[b",
+            "audio/a\u{FF3B}b",
+            "audio/a/b",
+            "audio/\u{00e9}",
+        ] {
+            assert!(!mime_allowed(hostile), "{hostile:?} must be refused");
+        }
+        assert!(!mime_allowed(&format!("audio/{}", "a".repeat(128))));
+        assert!(mime_allowed(&format!("audio/{}", "a".repeat(127))));
+        assert!(mime_allowed("audio/ogg"));
+        assert!(mime_allowed("audio/x-m4a"));
+        assert!(mime_allowed("audio/vnd.wave+xml"));
     }
 
     #[test]

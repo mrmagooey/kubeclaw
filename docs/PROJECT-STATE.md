@@ -2203,6 +2203,7 @@ Accepted risks:
 - Both built-ins are offered in every conversation to a principal granted them, which adds tool-list noise.
 - The route skips the nested-call budget; the `attachment_fetch` quota bucket is the bound (none seeded).
 - Outbound files are addressable by handle (they have no stored name).
+- A database error while resolving a handle returns 500 without a deny audit row (it is not a refusal; the coordinator logs it).
 - An older coordinator reads a manifest with `uses.attachments` as declaring nothing, so register such manifests only after every coordinator is upgraded.
 
 ---
