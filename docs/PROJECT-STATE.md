@@ -2951,7 +2951,9 @@ altogether.
   avoiding. Use the same value they do.
 - **`scripts/test.sh`** wraps a workspace run in `flock`. It is load-bearing,
   not belt-and-braces: two concurrent suites still exhaust Docker even though
-  M2b Task 1 fixed the port collisions.
+  M2b Task 1 fixed the port collisions. It also passes `--no-fail-fast` by
+  default (so a failing binary never hides the rest); passing the flag
+  yourself is harmless.
 - **Editing an already-applied migration** (allowed only before merge) makes
   the live e2e Postgres fail sqlx's checksum; wipe it with `kubectl -n
   kubeclaw-e2e rollout restart deployment/postgres` (`emptyDir`) before
