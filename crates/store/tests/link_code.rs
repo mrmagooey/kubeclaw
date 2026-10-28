@@ -860,9 +860,11 @@ async fn a_pending_requester_cannot_be_confirmed() {
             .await
             .unwrap();
         if make_pending {
-            assert!(
-                matches!(step, Step2::NoPending | Step2::Refused(_)),
-                "a pending requester cannot link a device: {step:?}"
+            // `confirm`'s consuming UPDATE requires an active human requester, so it matches no row at all.
+            assert_eq!(
+                step,
+                Step2::NoPending,
+                "a pending requester cannot link a device"
             );
             assert_eq!(linked, 0);
         } else {

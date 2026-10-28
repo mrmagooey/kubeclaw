@@ -161,38 +161,57 @@ async fn no_task_without_the_opt_in_the_service_principal_a_success_or_a_valid_m
         0,
         "a disabled service principal could never complete the task"
     );
-    // R11: a PENDING originating principal starts no task (the positive control above proves `count` sees a created row).
+    // R11: a PENDING originating principal starts no task. One driver for both halves: the same principal, the same
+    // `rich_deps`/`turn_ctx`/`run_turn`, only the status (and a fresh TurnId and a re-scripted LLM) differs. `run_turn`
+    // refuses the pending principal before the model runs, so the model never sees a tool result and `call` (which reads
+    // the tool result back) cannot be used for the refused half.
     let w = world(json!({"tasks": true}), true).await;
+    let drive = |conv: &'static str, call_id: &'static str| {
+        let w = &w;
+        let ok = ok.clone();
+        async move {
+            let sink = Arc::new(RecordingSink::default());
+            let deps: TurnDeps = rich_deps(
+                w.pool.clone(),
+                Arc::new(FakeLlm::scripted(vec![
+                    tool_call(call_id, "echo__slow_task", json!({})),
+                    done(),
+                ])),
+                fake(Some(ok), false),
+                sink.clone(),
+            );
+            let ctx = turn_ctx(&w.pool, w.principal, "chan-1", conv).await;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                run_turn(&deps, ctx, Some("go".into()), Vec::new()),
+            )
+            .await
+            .expect("run_turn must not hang")
+            .expect("run_turn");
+            sink.last_end()
+        }
+    };
     sqlx::query(r#"UPDATE "user" SET status = 'pending' WHERE id = $1"#)
         .bind(w.principal.0)
         .execute(&w.pool)
         .await
         .unwrap();
-    // `run_turn` refuses the pending principal before the model runs, so the model never sees a tool result: drive the
-    // turn directly instead of through `call` (which reads the tool result back).
-    let llm = Arc::new(FakeLlm::scripted(vec![
-        tool_call("call-pending", "echo__slow_task", json!({})),
-        done(),
-    ]));
-    let deps: TurnDeps = rich_deps(
-        w.pool.clone(),
-        llm,
-        fake(Some(ok.clone()), false),
-        Arc::new(RecordingSink::default()),
-    );
-    let ctx = turn_ctx(&w.pool, w.principal, "chan-1", "c1").await;
-    tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        run_turn(&deps, ctx, Some("go".into()), Vec::new()),
-    )
-    .await
-    .expect("run_turn must not hang")
-    .expect("run_turn");
+    let refused = drive("c-pending", "call-pending").await;
     assert_eq!(
-        count(&w.pool).await,
-        0,
-        "a pending principal must not start a background task"
+        refused.error.as_deref(),
+        Some(kubeclaw_coordinator::quota::ANONYMOUS_DENIED_MESSAGE),
+        "the pending principal's turn is refused with the not-permitted text"
     );
+    assert_eq!(count(&w.pool).await, 0, "a pending principal must not start a background task");
+    // Control: the SAME principal, once active, through the SAME driver, starts a task.
+    sqlx::query(r#"UPDATE "user" SET status = 'active' WHERE id = $1"#)
+        .bind(w.principal.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let started = drive("c-active", "call-active").await;
+    assert_eq!(started.error, None);
+    assert_eq!(count(&w.pool).await, 1, "control: the active principal's turn creates the task");
     // An error result with a _meta starts nothing (mutation 15).
     let w = world(json!({"tasks": true}), true).await;
     call(&w, fake(Some(ok.clone()), true), w.principal, "c1").await;

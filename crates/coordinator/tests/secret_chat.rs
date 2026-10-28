@@ -683,8 +683,13 @@ async fn a_pending_user_is_refused() {
         .execute(&h.pool)
         .await
         .unwrap();
-    let e = h.say(NATIVE, "c1", "k1", "/secret acme").await;
+    // A separate conversation: the refusal is about the user's status, not about conversation state left by the control.
+    let e = h.say(NATIVE, "c2", "k1", "/secret acme").await;
     assert_eq!(e.error.as_ref().unwrap().code, "secret_refused");
+    assert_eq!(
+        reply(&e),
+        "Not stored. This account is not linked to an enabled KubeClaw user."
+    );
 }
 
 #[tokio::test]

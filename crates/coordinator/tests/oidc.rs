@@ -667,9 +667,10 @@ async fn oidc_admin_login_refuses_an_existing_pending_account_until_it_is_active
             id_token: token.clone(),
         })
         .await;
-    assert!(
-        refused.is_err(),
-        "a pending account must be refused even with a cryptographically valid token"
+    assert_eq!(
+        refused.expect_err("a pending account must be refused even with a valid token").to_string(),
+        "authentication failed",
+        "the same generic error every other refusal on this path produces (R14, no status leak)"
     );
 
     sqlx::query(r#"UPDATE "user" SET status = 'active' WHERE id = $1"#)

@@ -3530,9 +3530,9 @@ async fn a_pending_original_principal_gets_no_callee_token() {
     let reason: String = sqlx::query_scalar(
         "SELECT reason FROM authz_audit WHERE principal = $1 AND resource = 'capability:rag' AND verdict = 'deny' ORDER BY id DESC LIMIT 1")
         .bind(user).fetch_one(&gw.pool).await.unwrap();
-    assert!(
-        reason.contains("disabled"),
-        "the deny row records the refusal: {reason}"
+    assert_eq!(
+        reason, "principal is disabled or does not exist",
+        "the deny row is the exact `authorize()` refusal for a non-active principal"
     );
     assert_eq!(rec.calls().len(), dialled, "the callee must not be dialled");
 }
