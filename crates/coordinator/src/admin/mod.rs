@@ -44,6 +44,7 @@ mod identity_routes;
 mod login_limiter;
 pub mod pagination;
 mod quota_routes;
+mod registration_routes;
 mod registry_routes;
 /// Re-exported so the admin CLI tests pin its 409 handling to the real message.
 #[doc(hidden)]
@@ -538,6 +539,11 @@ fn router_routes() -> Router<Arc<AdminState>> {
         .route(
             "/admin/users/:username/api-keys/:id",
             get(api_key_routes::get_api_key_route).delete(api_key_routes::revoke_api_key_route),
+        )
+        .route(
+            "/admin/registration",
+            get(registration_routes::get_registration_route)
+                .put(registration_routes::put_registration_route),
         )
         .route("/admin/whoami", get(whoami))
         .route(

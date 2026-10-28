@@ -147,6 +147,69 @@ pub async fn get(db: impl sqlx::PgExecutor<'_>) -> anyhow::Result<RegistrationPo
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyInvalid {
+    pub field: &'static str,
+    pub message: String,
+}
+
+const MAX_LIST: usize = 64;
+const MAX_ENTRY_BYTES: usize = 253;
+
+fn bad(field: &'static str, message: impl Into<String>) -> PolicyInvalid {
+    PolicyInvalid { field, message: message.into() }
+}
+
+/// Validates and normalises a policy document (R19): exact lowercase `mode`; lists trimmed and de-duplicated (first
+/// occurrence wins) BEFORE the 64-entry bound; each entry 1..=253 bytes; domains lowercased with `to_ascii_lowercase`,
+/// ASCII only, no `@`, no leading or trailing `.`; `pending_max` in `1..=100000`. A wildcard such as `*.corp.com` is
+/// accepted as plain text and simply never matches (matching is exact).
+pub fn normalize(
+    mode: &str,
+    groups: Vec<String>,
+    domains: Vec<String>,
+    pending_max: i64,
+) -> Result<RegistrationPolicy, PolicyInvalid> {
+    let mode = RegistrationMode::parse(mode)
+        .ok_or_else(|| bad("mode", "mode must be one of open, closed, approval"))?;
+    let pending_max = i32::try_from(pending_max)
+        .ok()
+        .filter(|n| (1..=MAX_PENDING_MAX).contains(n))
+        .ok_or_else(|| bad("pending_max", format!("pending_max must be between 1 and {MAX_PENDING_MAX}")))?;
+
+    fn clean(
+        field: &'static str,
+        raw: Vec<String>,
+        entry: impl Fn(&str) -> Result<String, String>,
+    ) -> Result<Vec<String>, PolicyInvalid> {
+        let mut out: Vec<String> = Vec::new();
+        for r in raw {
+            let t = entry(r.trim()).map_err(|m| bad(field, m))?;
+            if t.is_empty() || t.len() > MAX_ENTRY_BYTES {
+                return Err(bad(field, format!("each entry must be 1 to {MAX_ENTRY_BYTES} bytes after trimming")));
+            }
+            if !out.contains(&t) {
+                out.push(t);
+            }
+        }
+        if out.len() > MAX_LIST {
+            return Err(bad(field, format!("at most {MAX_LIST} entries")));
+        }
+        Ok(out)
+    }
+    let allowed_groups = clean("allowed_groups", groups, |g| Ok(g.to_string()))?;
+    let allowed_email_domains = clean("allowed_email_domains", domains, |d| {
+        if !d.is_ascii() {
+            return Err("domains must be ASCII (use the punycode form)".into());
+        }
+        if d.contains('@') || d.starts_with('.') || d.ends_with('.') {
+            return Err("a domain has no '@' and no leading or trailing '.'".into());
+        }
+        Ok(d.to_ascii_lowercase())
+    })?;
+    Ok(RegistrationPolicy { mode, allowed_groups, allowed_email_domains, pending_max })
+}
+
 /// `mode=..;groups=a,b;domains=..;pending_max=..`, scrubbed and cut to 1000 chars: the audit reason of a PUT.
 pub fn summary(p: &RegistrationPolicy) -> String {
     scrub_audit_text(
@@ -270,5 +333,56 @@ mod tests {
         assert_eq!(summary(&p), "mode=open;groups=a_b;domains=;pending_max=1000");
         let long = pol(Open, &[&"g".repeat(5000)], &[]);
         assert_eq!(summary(&long).chars().count(), 1000);
+    }
+
+    fn n(mode: &str, g: &[&str], d: &[&str], max: i64) -> Result<RegistrationPolicy, PolicyInvalid> {
+        normalize(mode, g.iter().map(|s| s.to_string()).collect(), d.iter().map(|s| s.to_string()).collect(), max)
+    }
+
+    #[test]
+    fn normalize_trims_lowercases_domains_and_deduplicates_preserving_first_seen_order() {
+        let p = n("approval", &[" staff ", "ops", "staff", "ops "], &["Corp.COM", " corp.com", "b.example"], 50).unwrap();
+        assert_eq!(p.allowed_groups, ["staff", "ops"], "groups keep case; only whitespace is trimmed");
+        assert_eq!(p.allowed_email_domains, ["corp.com", "b.example"]);
+        assert_eq!((p.mode, p.pending_max), (RegistrationMode::Approval, 50));
+    }
+
+    #[test]
+    fn normalize_rejects_each_invalid_field_with_its_field_name() {
+        let cases: Vec<(&str, Result<RegistrationPolicy, PolicyInvalid>)> = vec![
+            ("mode", n("Closed", &[], &[], 10)),
+            ("mode", n("", &[], &[], 10)),
+            ("allowed_groups", n("open", &[""], &[], 10)),
+            ("allowed_groups", n("open", &["   "], &[], 10)),
+            ("allowed_groups", n("open", &[&"g".repeat(254)], &[], 10)),
+            ("allowed_email_domains", n("open", &[], &["a@corp.com"], 10)),
+            ("allowed_email_domains", n("open", &[], &[".corp.com"], 10)),
+            ("allowed_email_domains", n("open", &[], &["corp.com."], 10)),
+            ("allowed_email_domains", n("open", &[], &["c\u{f6}rp.com"], 10)),
+            ("allowed_email_domains", n("open", &[], &[""], 10)),
+            ("allowed_email_domains", n("open", &[], &[&"d".repeat(254)], 10)),
+            ("pending_max", n("open", &[], &[], 0)),
+            ("pending_max", n("open", &[], &[], 100_001)),
+            ("pending_max", n("open", &[], &[], -5)),
+        ];
+        for (field, r) in cases {
+            assert_eq!(r.expect_err(field).field, field);
+        }
+        assert!(n("open", &[], &[], 100_000).is_ok());
+        assert!(n("open", &[], &[], 1).is_ok());
+    }
+
+    #[test]
+    fn normalize_bounds_each_list_at_64_distinct_entries() {
+        let many: Vec<String> = (0..64).map(|i| format!("g{i}")).collect();
+        let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert!(n("open", &refs, &[], 10).is_ok(), "64 is allowed");
+        let mut over = many.clone();
+        over.push("g64".into());
+        let refs: Vec<&str> = over.iter().map(String::as_str).collect();
+        assert_eq!(n("open", &refs, &[], 10).unwrap_err().field, "allowed_groups");
+        // duplicates collapse BEFORE the bound: 100 copies of one group are one entry
+        let dup = vec!["same"; 100];
+        assert!(n("open", &dup, &[], 10).is_ok());
     }
 }

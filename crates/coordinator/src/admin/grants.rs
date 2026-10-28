@@ -15,6 +15,7 @@ pub const ADMIN_RESOURCES: &[&str] = &[
     "conversations",
     "groups",
     "quota",
+    "registration",
     "roles",
     "schedules",
     "secrets",

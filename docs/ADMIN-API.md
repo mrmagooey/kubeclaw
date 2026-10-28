@@ -30,7 +30,7 @@ Log in with `POST /authenticate`, then send the returned token on every request 
 Every route except `POST /authenticate`, `POST /admin/logout`, `GET /admin/whoami` and `GET /healthz` needs one `admin:<resource>` grant. `GET` routes need
 the `read` verb on it; everything that changes state needs `admin`. A holder of `admin` on a resource also has `read`.
 `admin:*` covers every resource. The canonical resources are `admin:audit`, `admin:capabilities`,
-`admin:channel_instances`, `admin:channel_tokens`, `admin:channels`, `admin:groups`, `admin:quota`, `admin:roles`,
+`admin:channel_instances`, `admin:channel_tokens`, `admin:channels`, `admin:groups`, `admin:quota`, `admin:registration`, `admin:roles`,
 `admin:schedules`, `admin:secrets`, `admin:services`, `admin:tasks`, `admin:tools`, `admin:turns` and `admin:users`
 (underscores, not hyphens). A role created with any other `admin:<x>` grant is refused with a `400`.
 
@@ -219,6 +219,40 @@ Tombstones are permanent and usernames are not reusable: there is no user delete
 | 409 | `conversation_busy` | an owned conversation's turn slot could not be taken in time; nothing is lost, re-run the erase |
 | 403 | `escalation_refused` | the target holds grants the caller does not (as for every user change) |
 | 422 | `erase_not_allowed` | the target is the anonymous principal or a service principal |
+
+## Registration
+
+The install-wide policy for never-seen OIDC sign-ins (modes `open`, `closed`, `approval`, plus optional group and
+verified-email-domain gates). It takes effect on the next never-seen sign-in; existing users are never re-evaluated.
+
+### GET /admin/registration
+
+Grant `admin:registration`, read. Answers `{"mode", "allowed_groups", "allowed_email_domains", "pending_max", "updated_at", "updated_by"}`
+(`updated_by` is the acting admin's user id, or `null` for the seeded default `open` / `1000`).
+
+### PUT /admin/registration
+
+Grant `admin:registration`, admin. Body `{"mode": "open|closed|approval", "allowed_groups": [..], "allowed_email_domains": [..], "pending_max": N}`.
+`mode` and `pending_max` are required; unknown fields are refused. This is a full-document replace: omitted lists clear the gate.
+Answers the stored document (same shape as `GET`).
+
+Normalisation: lists are trimmed and de-duplicated (first occurrence wins) before the bound of 64 entries; each entry is 1 to 253 bytes.
+Groups keep their case and must be non-empty after trimming. Domains are lowercased, ASCII only (punycode for IDNs), with no `@` and no
+leading or trailing `.`. A wildcard such as `*.corp.com` is stored as text and never matches (matching is exact). `pending_max` is
+`1..=100000`; lowering it below the current pending count leaves existing pending users alone and only affects new arrivals.
+
+An invalid value is `422 {"code": "invalid_registration_policy", "field": "<field>", "message": "<field>: ..."}`:
+
+| `field` | Refused when |
+|---|---|
+| `mode` | not exactly `open`, `closed` or `approval` (case-sensitive) |
+| `allowed_groups` | an entry is empty after trimming or over 253 bytes, or more than 64 distinct entries |
+| `allowed_email_domains` | an entry is empty, over 253 bytes, non-ASCII, contains `@`, starts or ends with `.`, or more than 64 distinct entries |
+| `pending_max` | outside `1..=100000` |
+
+A body that is not a JSON object of the right shape (missing `mode`, a non-integer `pending_max`, an unknown field) is a `4xx` from the
+generic JSON rejection and nothing is applied. Writes one `authz_audit` row (resource `admin:registration`, verb `admin`, the acting admin
+as principal, reason `mode=..;groups=..;domains=..;pending_max=..`).
 
 ## Conversations
 

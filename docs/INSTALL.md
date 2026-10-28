@@ -3098,6 +3098,7 @@ Creating or updating a role with a `read` or `admin` grant on an `admin:<x>` tha
 | `admin:conversations` | listing, erasing and binding conversations (`conversation ls`, `rm`, `set-owner`) |
 | `admin:groups` | groups and their membership |
 | `admin:quota` | quota buckets |
+| `admin:registration` | the OIDC self-registration policy (`registration get`, `registration set`) |
 | `admin:roles` | roles and role bindings |
 | `admin:schedules` | listing and cancelling schedules |
 | `admin:secrets` | managed secrets and external secret references (metadata; values are never returned) |
