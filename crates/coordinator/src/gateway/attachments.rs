@@ -134,6 +134,8 @@ fn success(row: AttachmentRow) -> Response {
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(HeaderName::from_static("x-content-type-options"), HeaderValue::from_static("nosniff"));
     if let Some(n) = name {
+        // The Err arm is unreachable in practice (the encoder emits only ASCII attr-chars and `%XX`); if it ever fired the
+        // download would simply carry no name header, never a malformed one.
         if let Ok(v) = HeaderValue::from_str(&format!("UTF-8''{}", rfc5987_encode(&n))) {
             h.insert(HeaderName::from_static("x-kubeclaw-attachment-name"), v);
         }
@@ -176,5 +178,22 @@ mod tests {
         let mut anon = row;
         anon.summary.name = None;
         assert!(success(anon).headers().get("x-kubeclaw-attachment-name").is_none());
+    }
+
+    #[test]
+    fn a_stored_mime_with_crlf_is_served_as_octet_stream_and_injects_no_header() {
+        use kubeclaw_store::attachment_handle::{AttachmentRow, AttachmentSummary};
+        let row = |mime: &str| AttachmentRow {
+            summary: AttachmentSummary {
+                handle: "att_0123456789ab".into(), sha256: "0123456789ab".repeat(5) + "0123", channel_instance_id: "c".into(),
+                mime: mime.into(), size: 3, name: Some("a.txt".into()), message_id: 7, sent_at: chrono::Utc::now(),
+            },
+            bytes: b"abc".to_vec(),
+        };
+        let resp = success(row("text/plain\r\nX-Evil: 1"));
+        assert_eq!(resp.headers()["content-type"], "application/octet-stream");
+        assert!(resp.headers().get("x-evil").is_none(), "{:?}", resp.headers());
+        // Control: a clean mime is passed through, so the probe above can see a served mime.
+        assert_eq!(success(row("text/plain")).headers()["content-type"], "text/plain");
     }
 }

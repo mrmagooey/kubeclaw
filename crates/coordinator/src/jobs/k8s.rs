@@ -5601,7 +5601,7 @@ mod mock_apiserver_tests {
         // Control / golden: the identical tool without the flag carries none of it.
         let (client, _calls, bodies) = mock_client_recording(script());
         let _ = runner_with_catalog(client, gateway_catalog())
-            .attempt(&tool(), &invocation(), &principal(), &[], None, None)
+            .attempt(&tool(), &invocation(), &principal(), &[], Some("dtok"), None)
             .await;
         let env = env_of(&bodies);
         assert!(!env.iter().any(|e| e["name"] == "KUBECLAW_GATEWAY_URL" || e["name"] == "KUBECLAW_DELEGATION_TOKEN"), "{env:?}");
