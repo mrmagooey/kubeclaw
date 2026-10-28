@@ -175,13 +175,19 @@ grants. `404` for an unknown user.
 Admin. No body. Disables the user and ends their sessions. Idempotent. `409` when it would disable the last active
 administrator (`409`) or the caller themself (`409 cannot_disable_self`); `403 escalation_refused` as above. Returns the user. A real status change is announced to capabilities declaring `kubeclaw/on_principal_disabled` (capability author guide section 5m).
 
+On a **pending** user this is the reject: `200`, status `disabled`, no `kubeclaw/on_principal_disabled` (consumers never saw the user enabled), audit reason `disable;from=pending`. Rejecting never trips the last-administrator guard. A later `enable` of the rejected user is allowed and fires `kubeclaw/on_principal_enabled`.
+
 ### POST /admin/users/:username/enable
 
-Admin. No body. Re-enables the user (sessions issued before are not revived). Idempotent. Enabling your own account returns `409 cannot_enable_self`. Returns the user. Enabling a user that was erased returns `409` with code `user_erased` (an erased user stays a disabled tombstone; this applies to erases completed after #99 shipped, and re-running erase on an older tombstone marks it). Real status changes and the first complete erase are announced to capabilities declaring the `kubeclaw/on_principal_*` hooks (capability author guide section 5m).
+Admin. No body. Re-enables the user (sessions issued before are not revived). Idempotent. Enabling your own account returns `409 cannot_enable_self`. Returns the user. Enabling a **pending** user returns `409 user_pending` (approve it, or reject it with `disable`). Every real status change (`enable`, `disable`, `approve`) writes one `authz_audit` row with resource `user:<username>`, the acting admin as principal, and reason `enable` / `disable` / `approve`; an unchanged call writes none. Enabling a user that was erased returns `409` with code `user_erased` (an erased user stays a disabled tombstone; this applies to erases completed after #99 shipped, and re-running erase on an older tombstone marks it). Real status changes and the first complete erase are announced to capabilities declaring the `kubeclaw/on_principal_*` hooks (capability author guide section 5m).
+
+### POST /admin/users/:username/approve
+
+Grant `admin:users` Admin. No body. `pending` to `active` only (the only way a pending user becomes active). Returns the user. `409 user_not_pending` for a user in any other status, `409 cannot_approve_self`, `403 escalation_refused` as for `enable`, `404` for an unknown user. Writes no grants; group-derived roles reconcile on the user's first approved sign-in. Fires `kubeclaw/on_principal_enabled`. Writes one `authz_audit` row (resource `user:<username>`, the acting admin as principal, reason `approve`).
 
 ### POST /admin/users/:username/erase
 
-Grant `admin:users` Admin. No body. Erases the data held for a user who is **already disabled** and keeps the user row as a disabled
+Grant `admin:users` Admin. No body. Erases the data held for a user who is **already disabled** (a pending user must be rejected first: `disable`, then erase) and keeps the user row as a disabled
 tombstone (email and password hash cleared; identity rows kept so a re-login is refused, never re-provisioned). It cancels the
 user's running and queued turns and running tasks, erases each conversation the user owns (the `DeleteConversation` erase), deletes
 the user's schedules, API keys, link codes, quota buckets, group memberships, role bindings, per-user services and secret metadata
@@ -257,7 +263,7 @@ per user, else `409 api_key_name_taken`); `expires_in_secs` is optional, 60 to 3
 expiry. `201 {id, name, prefix, key, created_at, expires_at}`; `key` is the plaintext, **shown only here**. Errors:
 `400 invalid_name` / `invalid_expiry` (naming the field), `403 api_key_cannot_mint` when the caller authenticated with
 an API key (authenticate with a session), `403 escalation_refused` when issuing a key for another user who holds grants
-the caller lacks, `404 user_not_found`.
+the caller lacks, `409 user_pending` when the user is pending approval, `404 user_not_found`.
 
 ### GET /admin/users/:username/api-keys
 

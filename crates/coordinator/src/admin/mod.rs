@@ -528,6 +528,10 @@ fn router_routes() -> Router<Arc<AdminState>> {
             post(user_routes::enable_user_route),
         )
         .route(
+            "/admin/users/:username/approve",
+            post(user_routes::approve_user_route),
+        )
+        .route(
             "/admin/users/:username/api-keys",
             get(api_key_routes::list_api_keys_route).post(api_key_routes::create_api_key_route),
         )

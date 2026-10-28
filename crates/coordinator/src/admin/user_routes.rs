@@ -196,13 +196,32 @@ pub async fn set_password_route(
 /// requested status is the same 200 as a real flip -- disable/enable are
 /// desired-state verbs, not edge-triggered events (S3-T4 brief). Returns the user resource (200).
 /// (#99) Enabling an erased user is `409 user_erased`.
+/// (R12) `Approve` is the only `pending` -> `active` path; `Enable` on a pending user is `409 user_pending`, and
+/// `Disable` on a pending user is the reject.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatusAction {
+    Disable,
+    Enable,
+    Approve,
+}
+
+impl StatusAction {
+    fn name(self) -> &'static str {
+        match self {
+            StatusAction::Disable => "disable",
+            StatusAction::Enable => "enable",
+            StatusAction::Approve => "approve",
+        }
+    }
+}
+
 async fn set_user_status_route(
     state: Arc<AdminState>,
     headers: HeaderMap,
     username: String,
-    to_active: bool,
-    action: &'static str,
+    action: StatusAction,
 ) -> Result<Json<UserSummary>, AdminError> {
+    let action_name = action.name();
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
@@ -229,8 +248,8 @@ async fn set_user_status_route(
     // request itself is well-formed).
     if target_id == principal.0 {
         return Err(AdminError::conflict(
-            format!("cannot_{action}_self"),
-            format!("cannot {action} your own account"),
+            format!("cannot_{action_name}_self"),
+            format!("cannot {action_name} your own account"),
         ));
     }
 
@@ -255,29 +274,63 @@ async fn set_user_status_route(
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
     if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
-        escalation::log_refusal(principal, "user", &username, action, &err);
+        escalation::log_refusal(principal, "user", &username, action_name, &err);
         return Err(AdminError::forbidden_because(
             "escalation_refused",
             err.to_string(),
         ));
     }
 
-    match rbac::set_user_status(&state.pool, &username, to_active).await {
-        Ok(Some(rbac::SetUserStatusOutcome::Erased)) => Err(AdminError::conflict(
-            "user_erased",
-            "an erased user cannot be re-enabled",
+    let result: anyhow::Result<Option<&'static str>> = match action {
+        StatusAction::Approve => {
+            match rbac::approve_user(&state.pool, &username, Some(principal.0)).await {
+                Ok(Some(rbac::ApproveOutcome::Approved)) => Ok(Some("changed")),
+                Ok(Some(rbac::ApproveOutcome::NotPending(_))) => {
+                    return Err(AdminError::conflict(
+                        "user_not_pending",
+                        "only a pending user can be approved",
+                    )
+                    .with_field("username"))
+                }
+                Ok(None) => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+        _ => match rbac::set_user_status_as(
+            &state.pool,
+            &username,
+            action == StatusAction::Enable,
+            Some(principal.0),
         )
-        .with_field("username")),
-        Ok(Some(outcome)) => {
-            let outcome_str = match outcome {
-                rbac::SetUserStatusOutcome::Changed => "changed",
-                rbac::SetUserStatusOutcome::Unchanged => "unchanged",
-                rbac::SetUserStatusOutcome::Erased => "erased",
-            };
+        .await
+        {
+            Ok(Some(rbac::SetUserStatusOutcome::Erased)) => {
+                return Err(AdminError::conflict(
+                    "user_erased",
+                    "an erased user cannot be re-enabled",
+                )
+                .with_field("username"))
+            }
+            Ok(Some(rbac::SetUserStatusOutcome::Pending)) => {
+                return Err(AdminError::conflict(
+                    "user_pending",
+                    "the user is pending; approve it (POST /admin/users/:username/approve) or reject it (POST /admin/users/:username/disable)",
+                )
+                .with_field("username"))
+            }
+            Ok(Some(rbac::SetUserStatusOutcome::Changed)) => Ok(Some("changed")),
+            Ok(Some(rbac::SetUserStatusOutcome::Rejected)) => Ok(Some("rejected")),
+            Ok(Some(rbac::SetUserStatusOutcome::Unchanged)) => Ok(Some("unchanged")),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        },
+    };
+    match result {
+        Ok(Some(outcome_str)) => {
             // (fu-e1-style) `name` is `?` (Debug), not `%`: see
             // `set_password_route`'s identical reasoning -- an
             // OIDC-provisioned username is not charset-restricted.
-            tracing::info!(admin = %principal.0, kind = "user", name = ?username, action = %action, outcome = outcome_str, "admin rbac set-status");
+            tracing::info!(admin = %principal.0, kind = "user", name = ?username, action = %action_name, outcome = outcome_str, "admin rbac set-status");
             Ok(Json(load_user(&state, &username).await?))
         }
         Ok(None) => Err(AdminError::not_found(format!("no user named `{username}`"))
@@ -295,7 +348,7 @@ pub async fn disable_user_route(
     headers: HeaderMap,
     Path(username): Path<String>,
 ) -> Result<Json<UserSummary>, AdminError> {
-    set_user_status_route(state, headers, username, false, "disable").await
+    set_user_status_route(state, headers, username, StatusAction::Disable).await
 }
 
 pub async fn enable_user_route(
@@ -303,7 +356,15 @@ pub async fn enable_user_route(
     headers: HeaderMap,
     Path(username): Path<String>,
 ) -> Result<Json<UserSummary>, AdminError> {
-    set_user_status_route(state, headers, username, true, "enable").await
+    set_user_status_route(state, headers, username, StatusAction::Enable).await
+}
+
+pub async fn approve_user_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+) -> Result<Json<UserSummary>, AdminError> {
+    set_user_status_route(state, headers, username, StatusAction::Approve).await
 }
 
 fn erase_internal(e: impl std::fmt::Debug) -> AdminError {
