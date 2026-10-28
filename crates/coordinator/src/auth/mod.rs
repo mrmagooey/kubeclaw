@@ -109,39 +109,11 @@ impl Authenticator for OidcAuthenticator {
 
         let claims = self.verifier.verify(id_token).await?;
 
-        let outcome = kubeclaw_store::identity::resolve_or_provision_oidc(
-            &self.pool,
-            &kubeclaw_store::identity::VerifiedOidcIdentity {
-                issuer: claims.issuer.clone(),
-                subject: claims.subject.clone(),
-                email: claims.email.clone(),
-                groups: claims.groups.clone(),
-                email_verified: false, // Task 3 passes the token's real value
-            },
-        )
-        .await?;
-        // Interim (Task 3 replaces): a policy refusal is the same generic failure as a disabled account.
-        let principal = match outcome {
-            kubeclaw_store::identity::ProvisionOutcome::Resolved(p, _) => p,
-            kubeclaw_store::identity::ProvisionOutcome::Refused(_) => {
-                anyhow::bail!("authentication failed")
-            }
+        let principal = match crate::registration::admit(&self.pool, &claims, "admin_login").await? {
+            crate::registration::Admission::Admitted(p) => p,
+            // Generic, like every other failure on this path (R14); the reason is in authz_audit.
+            crate::registration::Admission::Refused => anyhow::bail!("authentication failed"),
         };
-
-        // S3-T4: refuse a disabled account, same generic failure as an
-        // unresolved credential (`CompositeAuthenticator`'s "no OIDC
-        // configured" case below) -- an OIDC ID token already proves the
-        // caller's identity cryptographically, so there is no password-style
-        // enumeration oracle to protect against here, just the same
-        // fail-closed rule every other authentication path enforces.
-        let active: Option<bool> =
-            sqlx::query_scalar(r#"SELECT status = 'active' FROM "user" WHERE id = $1"#)
-                .bind(principal.0)
-                .fetch_optional(&self.pool)
-                .await?;
-        if active != Some(true) {
-            anyhow::bail!("authentication failed");
-        }
 
         // Group membership is reconciled on every login, scoped to the
         // verified issuer, exactly as the inbound channel path does it --

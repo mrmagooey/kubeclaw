@@ -132,6 +132,7 @@ async fn a_valid_token_verifies_and_yields_its_claims() {
             subject: "user-42".to_string(),
             email: Some("alice@example.com".to_string()),
             groups: vec!["engineering".to_string()],
+            email_verified: false,
         }
     );
 }
@@ -769,4 +770,36 @@ mod jwks_lifetime {
             Err(OidcVerifyError::Unavailable(_))
         ));
     }
+}
+
+// -- registration policy on the admin OIDC login --
+
+#[tokio::test]
+async fn admin_oidc_login_is_refused_when_registration_is_closed_audited_and_leaves_no_user() {
+    use kubeclaw_coordinator::auth::{Authenticator, Credentials, OidcAuthenticator};
+    use kubeclaw_store::registration_policy::{put, RegistrationMode, RegistrationPolicy};
+    let (pool, _c) = test_pool().await;
+    let (private, public) = rsa_keypair();
+    let (_server, verifier) = verifier_with_jwks(vec![jwk_json("kid-a", &public)]).await;
+    let auth = OidcAuthenticator::new(std::sync::Arc::new(verifier), pool.clone());
+    let token = sign(&private, "kid-a", &good_claims());
+    let creds = || Credentials::Oidc { id_token: token.clone() };
+    let policy = |mode| RegistrationPolicy { mode, allowed_groups: vec![], allowed_email_domains: vec![], pending_max: 100 };
+
+    put(&pool, &policy(RegistrationMode::Closed), uuid::Uuid::new_v4()).await.unwrap();
+    let err = auth.authenticate(&creds()).await.expect_err("closed must refuse a never-seen subject");
+    assert_eq!(err.to_string(), "authentication failed", "the generic message only");
+    let users: i64 = sqlx::query_scalar(r#"SELECT count(*) FROM "user" WHERE username LIKE 'oidc:%'"#).fetch_one(&pool).await.unwrap();
+    assert_eq!(users, 0);
+    let (reason, via): (String, Option<String>) = sqlx::query_as("SELECT reason, via FROM authz_audit WHERE resource LIKE 'registration:%'").fetch_one(&pool).await.unwrap();
+    assert!(reason.starts_with("registration_closed;user=oidc:"));
+    assert_eq!(via.as_deref(), Some("admin_login"));
+
+    // approval: held, then admitted once an admin flips the status; the SAME token each time.
+    put(&pool, &policy(RegistrationMode::Approval), uuid::Uuid::new_v4()).await.unwrap();
+    assert!(auth.authenticate(&creds()).await.is_err());
+    let (id, st): (uuid::Uuid, String) = sqlx::query_as(r#"SELECT id, status FROM "user" WHERE username LIKE 'oidc:%'"#).fetch_one(&pool).await.unwrap();
+    assert_eq!(st, "pending");
+    sqlx::query(r#"UPDATE "user" SET status = 'active' WHERE id = $1"#).bind(id).execute(&pool).await.unwrap();
+    assert!(auth.authenticate(&creds()).await.is_ok(), "approved user logs in with the same token");
 }
