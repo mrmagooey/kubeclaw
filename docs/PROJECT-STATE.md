@@ -2858,12 +2858,14 @@ altogether.
     manifests or lockfiles, migrations, startup/wiring code) run the whole workspace. At the end of
     a cycle, before reporting a feature complete: one full workspace unit+integration run, plus the
     feature's own e2e, the e2e mapped to the changed paths and the smoke set, that is
-    `e2e/gate.sh --tier affected <base-ref>` plus `e2e/gate.sh --tier files <stem>...` for the
+    `e2e/gate.sh --tier affected <base-ref>` (which adds smoke only when it selects cluster files;
+    add `e2e/gate.sh --tier smoke` when it does not and the change touched runtime code) plus `e2e/gate.sh --tier files <stem>...` for the
     feature's own files if they are not already selected. The full gate (`e2e/gate.sh --tier full`)
     is batched: run it on the integration branch after every few merges or nightly, always before a
     release or tag, and before merging a feature that changed shared foundations. A failure there
-    is a real regression until disproven; bisect across the batch. A comment-only or docs-only
-    change needs `--tier affected` (which selects only the no-cluster docs tests) or none.
+    is a real regression until disproven; bisect across the batch. A docs-only change
+    (`docs/`, `CHANGELOG.md`, `README*`) needs `--tier affected` (which selects only the no-cluster
+    docs tests) or none; a comment-only edit under `crates/` still maps to cluster files.
   **Keyring adoption:** `shared_ring()` adopts the cluster's `broker-signing-key` instead of
   reseeding when the annotation `kubeclaw.io/e2e-keyring-generation` on the Secret equals the one on
   both pod templates and both rollouts are complete; otherwise (and via
