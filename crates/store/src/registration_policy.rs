@@ -128,7 +128,7 @@ pub fn evaluate_registration(
     }
 }
 
-/// Reads the single policy row. A missing row or an unknown mode string is an `Err` (callers refuse); there is no implicit default to `open`.
+/// Reads the single policy row. A missing row is an `Err` (callers refuse); there is no implicit default to `open`. An unknown mode string is also an `Err`, as defence in depth: unreachable while the DB CHECK exists, and not exercised by a test.
 pub async fn get(db: impl sqlx::PgExecutor<'_>) -> anyhow::Result<RegistrationPolicyRecord> {
     type Row = (String, Vec<String>, Vec<String>, i32, DateTime<Utc>, Option<Uuid>);
     let (mode, allowed_groups, allowed_email_domains, pending_max, updated_at, updated_by): Row =

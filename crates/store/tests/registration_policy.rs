@@ -83,8 +83,18 @@ async fn the_policy_table_is_a_single_validated_row() {
         "UPDATE registration_policy SET pending_max = 100001 WHERE id = 1",
     ] {
         let r = sqlx::query(sql).execute(&pool).await;
-        assert!(matches!(r, Err(sqlx::Error::Database(_))), "must be refused: {sql}: {r:?}");
+        let code = match r {
+            Err(sqlx::Error::Database(e)) => e.code().map(|c| c.to_string()),
+            other => panic!("must be refused: {sql}: {other:?}"),
+        };
+        assert_eq!(code.as_deref(), Some("23514"), "check_violation: {sql}");
     }
+    // Positive control: a valid update to the same row succeeds, so the refusals above came from the CHECKs.
+    sqlx::query("UPDATE registration_policy SET pending_max = 5 WHERE id = 1")
+        .execute(&pool)
+        .await
+        .expect("a valid update must succeed");
+    assert_eq!(get(&pool).await.unwrap().policy.pending_max, 5);
 }
 
 #[tokio::test]

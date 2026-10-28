@@ -193,10 +193,15 @@ pub async fn insert_identity_audit(
 }
 
 /// Makes untrusted text (an OIDC subject, a username, a group name) safe to put in an `authz_audit` reason/resource:
-/// every control character (NUL included, which Postgres rejects in TEXT) becomes `_`, then the result is cut to `max_chars` characters.
+/// every control character (NUL included, which Postgres rejects in TEXT), line/paragraph separator and bidi control becomes `_`,
+/// then the result is cut to `max_chars` characters.
 pub fn scrub_audit_text(s: &str, max_chars: usize) -> String {
     s.chars()
-        .map(|c| if c.is_control() { '_' } else { c })
+        .map(|c| {
+            let hostile = c.is_control()
+                || matches!(c, '\u{2028}' | '\u{2029}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+            if hostile { '_' } else { c }
+        })
         .take(max_chars)
         .collect()
 }
@@ -296,4 +301,19 @@ pub async fn insert_guard_audit(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod scrub_tests {
+    use super::scrub_audit_text;
+
+    #[test]
+    fn scrub_replaces_hostile_characters_and_truncates_on_char_boundaries() {
+        assert_eq!(scrub_audit_text("a\0b\nc\u{202E}d\u{2028}e\u{2066}f\u{200F}g", 100), "a_b_c_d_e_f_g");
+        assert_eq!(scrub_audit_text("x;user=y", 100), "x;user=y", "';' is ordinary text");
+        // Multi-byte chars count as one each; the cut never splits one.
+        assert_eq!(scrub_audit_text("ééé€", 3), "ééé");
+        assert_eq!(scrub_audit_text("ééé€", 4), "ééé€");
+        assert_eq!(scrub_audit_text("abc", 0), "");
+    }
 }
