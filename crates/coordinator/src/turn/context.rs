@@ -210,21 +210,21 @@ fn image_aware_tokens(v: &serde_json::Value) -> u64 {
     }
 }
 
-/// Spec §5.2: for each `Tool` row whose `tool_result.tool_use_id` has images
-/// collected THIS turn, rewrites that block's `content` from the string `S`
-/// to `[{"type":"text","text":S}, <kubeclaw_image part>…]`. `rendered` is
-/// `render(messages, …)`'s output (index-aligned 1:1). Runs after `render`
-/// (so the text was already capped and the base64 is never char-capped) and
-/// before `estimate`. The images exist only in memory: history rows are never
-/// touched, which IS the replay rule.
-pub fn attach_turn_images(
+/// Spec §5.2 + A4: for each `Tool` row whose `tool_result.tool_use_id` has images or documents (`read_attachment`) collected
+/// THIS turn, rewrites that block's `content` from the string `S` to
+/// `[{"type":"text","text":S}, <kubeclaw_image part>…, <kubeclaw_document part>…]`. `rendered` is
+/// `render(messages, …)`'s output (index-aligned 1:1). Runs after `render` (so the text was already capped and the base64 is
+/// never char-capped) and before `estimate`. The media exist only in memory: history rows are never touched, which IS the
+/// replay rule.
+pub fn attach_turn_media(
     rendered: &mut [Message],
     messages: &[StoredMessage],
     images: &HashMap<String, Vec<crate::turn::rich::ModelImage>>,
+    documents: &HashMap<String, Vec<crate::turn::rich::ModelDocument>>,
     after_id: i64,
 ) {
     debug_assert_eq!(rendered.len(), messages.len());
-    if images.is_empty() {
+    if images.is_empty() && documents.is_empty() {
         return;
     }
     for (msg, stored) in rendered.iter_mut().zip(messages) {
@@ -233,21 +233,28 @@ pub fn attach_turn_images(
         if !matches!(stored.role, StoreRole::Tool) || stored.id <= after_id {
             continue;
         }
-        let Some(parts) = tool_result_id(&stored.content).and_then(|id| images.get(id)) else {
+        let Some(id) = tool_result_id(&stored.content) else {
             continue;
         };
+        let (imgs, docs) = (images.get(id), documents.get(id));
+        if imgs.is_none() && docs.is_none() {
+            continue;
+        }
         let Some(blocks) = msg.content.as_array_mut() else {
             continue;
         };
         for b in blocks.iter_mut().filter(|b| b["type"] == "tool_result") {
             let text = b["content"].as_str().unwrap_or_default().to_string();
             let mut arr = vec![crate::llm::ContentPart::Text(text).to_block()];
-            arr.extend(parts.iter().map(|i| {
+            arr.extend(imgs.into_iter().flatten().map(|i| {
                 crate::llm::ContentPart::Image {
                     mime: i.mime.clone(),
                     data_b64: i.data_b64.clone(),
                 }
                 .to_block()
+            }));
+            arr.extend(docs.into_iter().flatten().map(|d| {
+                crate::llm::neutral_document_block(&d.mime, &d.data_b64, d.name.as_deref())
             }));
             b["content"] = serde_json::Value::Array(arr);
         }
@@ -706,7 +713,8 @@ pub fn choose_cut(messages: &[StoredMessage], rendered: &[Message], window: u32)
 mod tests {
     use super::*;
 
-    use crate::turn::rich::ModelImage;
+    use crate::turn::rich::{ModelDocument, ModelImage};
+    use base64::Engine as _;
 
     #[test]
     fn response_budget_splits_the_render_budget_and_is_capped() {
@@ -719,7 +727,7 @@ mod tests {
     }
 
     #[test]
-    fn attach_turn_images_rewrites_only_the_matching_tool_result() {
+    fn attach_turn_media_rewrites_only_the_matching_tool_result() {
         let messages = vec![
             user(1, "q"),
             asst_tools(2, &["c1", "c2"], None),
@@ -736,7 +744,7 @@ mod tests {
                 size: 3,
             }],
         );
-        attach_turn_images(&mut rendered, &messages, &images, 0);
+        attach_turn_media(&mut rendered, &messages, &images, &HashMap::new(), 0);
         let c1 = &rendered[2].content[0]["content"];
         assert_eq!(
             c1[0],
@@ -753,7 +761,7 @@ mod tests {
         assert_eq!(rendered[0].content, serde_json::json!("q"));
         // Control: with no images at all nothing changes.
         let (mut again, _) = render(&messages, 200_000);
-        attach_turn_images(&mut again, &messages, &HashMap::new(), 0);
+        attach_turn_media(&mut again, &messages, &HashMap::new(), &HashMap::new(), 0);
         assert_eq!(
             again[2].content[0]["content"],
             "[image: image/png, 12 bytes]"
@@ -761,7 +769,7 @@ mod tests {
     }
 
     #[test]
-    fn attach_turn_images_skips_rows_at_or_before_the_turn_boundary() {
+    fn attach_turn_media_skips_rows_at_or_before_the_turn_boundary() {
         // Two rows share a tool_use_id; only the one after `after_id` is this turn's.
         let messages = vec![
             user(1, "q"),
@@ -780,7 +788,7 @@ mod tests {
                 size: 3,
             }],
         );
-        attach_turn_images(&mut rendered, &messages, &images, 3);
+        attach_turn_media(&mut rendered, &messages, &images, &HashMap::new(), 3);
         assert_eq!(
             rendered[2].content[0]["content"], "[image: image/png, 12 bytes]",
             "the older row stays a placeholder"
@@ -789,6 +797,58 @@ mod tests {
             rendered[4].content[0]["content"][1]["type"],
             "kubeclaw_image"
         );
+    }
+
+    #[test]
+    fn attach_turn_media_nests_a_document_into_the_matching_tool_result_by_tool_use_id() {
+        let label = "[attachment att_x: a.pdf, application/pdf, 3 bytes \u{2014} read in an earlier step]";
+        let messages = vec![user(1, "q"), asst_tools(2, &["c1", "c2"], None), tool(3, "c1", label), tool(4, "c2", "plain")];
+        let (mut rendered, _) = render(&messages, 200_000);
+        let mut docs = HashMap::new();
+        docs.insert(
+            "c1".to_string(),
+            vec![ModelDocument {
+                sha256: "x".into(),
+                mime: "application/pdf".into(),
+                data_b64: "QUJD".into(),
+                size: 3,
+                name: Some("a.pdf".into()),
+            }],
+        );
+        attach_turn_media(&mut rendered, &messages, &HashMap::new(), &docs, 0);
+        let c1 = &rendered[2].content[0]["content"];
+        assert_eq!(c1[0], serde_json::json!({"type": "text", "text": label}));
+        assert_eq!(
+            c1[1],
+            serde_json::json!({"type": "kubeclaw_document", "mime": "application/pdf", "data": "QUJD", "name": "a.pdf"})
+        );
+        assert_eq!(rendered[3].content[0]["content"], "plain", "an unmatched tool_result is untouched");
+        // Control: rows at or before the turn boundary never get a document (a reused id must not leak backwards).
+        let (mut older, _) = render(&messages, 200_000);
+        attach_turn_media(&mut older, &messages, &HashMap::new(), &docs, 3);
+        assert_eq!(older[2].content[0]["content"], label);
+    }
+
+    #[test]
+    fn a_nested_document_is_priced_before_the_prompt_is_sized_by_its_kib_not_its_base64_length() {
+        let messages = vec![user(1, "q"), asst_tools(2, &["c1"], None), tool(3, "c1", "label")];
+        let (mut rendered, _) = render(&messages, 200_000);
+        let before: u64 = rendered.iter().map(|m| tokens_of(&m.content)).sum();
+        let mut docs = HashMap::new();
+        docs.insert(
+            "c1".to_string(),
+            vec![ModelDocument {
+                sha256: "x".into(),
+                mime: "application/pdf".into(),
+                data_b64: base64::engine::general_purpose::STANDARD.encode(vec![0u8; 2048]),
+                size: 2048,
+                name: None,
+            }],
+        );
+        attach_turn_media(&mut rendered, &messages, &HashMap::new(), &docs, 0);
+        let delta = rendered.iter().map(|m| tokens_of(&m.content)).sum::<u64>() - before;
+        assert!(delta >= 2 * PDF_TOKENS_PER_KIB, "2 KiB of PDF is 100 tokens, got +{delta}");
+        assert!(delta < 2 * PDF_TOKENS_PER_KIB + 200, "priced by document_tokens, not by 2.7k base64 chars: +{delta}");
     }
 
     #[test]

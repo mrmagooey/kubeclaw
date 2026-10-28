@@ -1574,6 +1574,7 @@ async fn build_prompt(
     resolved_images: &HashMap<String, String>,
     native_documents: &HashSet<String>,
     model_images: &HashMap<String, Vec<rich::ModelImage>>,
+    model_documents: &HashMap<String, Vec<rich::ModelDocument>>,
     held_rows: &held::HeldRows,
 ) -> anyhow::Result<Vec<Message>> {
     for pass in 0..2 {
@@ -1588,7 +1589,13 @@ async fn build_prompt(
         };
         let (mut rendered, _elided) = context::render(&source_messages, window);
         // Spec §5.2: this turn's tool images, attached AFTER render, BEFORE estimate.
-        context::attach_turn_images(&mut rendered, &ctxw.messages, model_images, hook_mark);
+        context::attach_turn_media(
+            &mut rendered,
+            &ctxw.messages,
+            model_images,
+            model_documents,
+            hook_mark,
+        );
         let summary_msg = ctxw
             .summary
             .as_ref()
@@ -2007,6 +2014,7 @@ async fn run_turn_body(
     // not leak into later turns. It is instead spliced into every prompt
     // this turn builds, by `splice_prompt` via `hook_mark` below.
     let mut native_documents: HashSet<String> = HashSet::new();
+    let mut inbound_documents: Vec<(String, u64)> = Vec::new();
     let mut injected_context = Vec::new();
     if !owned_blobs.is_empty() {
         let descriptors = attachment_descriptors(&owned_blobs, &resolved, &names)?;
@@ -2037,6 +2045,15 @@ async fn run_turn_body(
             return Err(DocumentTooLargeForModel.into());
         }
         native_documents.extend(native.iter().map(|&i| owned_blobs[i].sha256.clone()));
+        inbound_documents = native
+            .iter()
+            .map(|&i| {
+                (
+                    owned_blobs[i].mime.clone(),
+                    u64::try_from(owned_blobs[i].size).unwrap_or(u64::MAX),
+                )
+            })
+            .collect();
         injected_context.extend(attachment_injected);
     }
     // `first_turn` is "the conversation has no message rows", read BEFORE this turn's user row exists (spec 7.2); a task result
@@ -2121,6 +2138,7 @@ async fn run_turn_body(
     // Spec §4.1: the turn's rich side outputs. `images_enabled` is asked once.
     let images_enabled = deps.llm.supports_images();
     let mut turn_rich = seeded_rich.unwrap_or_default();
+    turn_rich.set_inbound_documents(inbound_documents);
     let mut final_text = String::new();
     let approvals = approval::TurnApprovals::default(); // outlives the iterations: a refusal holds for the whole turn
     for _ in 0..MAX_TURN_ITERATIONS {
@@ -2141,6 +2159,7 @@ async fn run_turn_body(
             &resolved,
             &native_documents,
             turn_rich.model_images(),
+            turn_rich.model_documents(),
             &held_rows,
         )
         .await?;

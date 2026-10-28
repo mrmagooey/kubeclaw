@@ -174,9 +174,10 @@ const STRAY_IMAGE_TEXT: &str = "[image omitted]";
 const OMITTED_DOCUMENT_TEXT: &str = "[document omitted]";
 
 /// Maps the provider-neutral parts to Anthropic's wire blocks. `kubeclaw_image` becomes an image block inside every
-/// `tool_result` whose `content` is an array; `kubeclaw_document` becomes a `document` block ONLY at the top level of a USER
-/// message (spec 2.3). A `kubeclaw_image` anywhere else becomes `STRAY_IMAGE_TEXT`, a `kubeclaw_document` anywhere else (a
-/// tool_result's content, an assistant or tool-role message) becomes `OMITTED_DOCUMENT_TEXT`: never sent in a shape the API
+/// `tool_result` whose `content` is an array; `kubeclaw_document` becomes a `document` block at the top level of a USER
+/// message and inside any `tool_result` whose `content` is an array (spec A3, verified against the tool-use docs:
+/// `tool_result.content` accepts text, image and document blocks). A `kubeclaw_image` anywhere else becomes
+/// `STRAY_IMAGE_TEXT`, a `kubeclaw_document` anywhere else (an assistant or tool-role top-level message) becomes `OMITTED_DOCUMENT_TEXT`: never sent in a shape the API
 /// would reject. A string `content` (every history row) and every non-array message are returned unchanged.
 fn map_neutral_blocks(role: &Role, content: &serde_json::Value) -> serde_json::Value {
     let Some(blocks) = content.as_array() else {
@@ -212,7 +213,7 @@ fn neutral_part_to_wire(p: &serde_json::Value) -> serde_json::Value {
     match p.get("type").and_then(serde_json::Value::as_str) {
         Some("kubeclaw_image") => serde_json::json!({"type": "image",
             "source": {"type": "base64", "media_type": p["mime"], "data": p["data"]}}),
-        Some("kubeclaw_document") => omitted_document(),
+        Some("kubeclaw_document") => document_part_to_wire(p),
         _ => p.clone(),
     }
 }
@@ -800,20 +801,67 @@ mod tests {
     }
 
     #[test]
-    fn a_document_outside_the_top_level_of_a_user_message_is_omitted() {
+    fn a_document_nested_in_a_tool_result_maps_to_a_document_block_but_stays_omitted_at_the_top_of_assistant_and_tool_messages(
+    ) {
         let doc = crate::llm::neutral_document_block("application/pdf", &b64(b"%PDF"), None);
         let omitted = serde_json::json!({"type": "text", "text": "[document omitted]"});
-        // Inside a tool_result's content array.
+        // Inside a tool_result's content array: the same document block a user message gets (spec A3).
         let body = build_request_body(&req_with(
             Role::Tool,
             serde_json::json!([{"type": "tool_result", "tool_use_id": "c1", "is_error": false, "content": [doc.clone()]}]),
         ));
-        assert_eq!(body["messages"][0]["content"][0]["content"][0], omitted);
-        // At the top level of an assistant message and of a tool-role message.
+        assert_eq!(
+            body["messages"][0]["content"][0]["content"][0],
+            serde_json::json!({"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": b64(b"%PDF")}})
+        );
+        assert!(!body.to_string().contains("kubeclaw_document"));
+        // At the top level of an assistant message and of a tool-role message: still omitted.
         for role in [Role::Assistant, Role::Tool] {
             let body = build_request_body(&req_with(role, serde_json::json!([doc.clone()])));
             assert_eq!(body["messages"][0]["content"][0], omitted);
         }
+    }
+
+    #[test]
+    fn a_nested_text_document_gets_a_text_source_a_title_and_an_unmappable_one_is_omitted() {
+        let tr = |part: serde_json::Value| {
+            req_with(
+                Role::Tool,
+                serde_json::json!([{"type": "tool_result", "tool_use_id": "c1", "is_error": false,
+                    "content": [{"type": "text", "text": "label"}, part]}]),
+            )
+        };
+        let body = build_request_body(&tr(crate::llm::neutral_document_block(
+            "text/csv",
+            &b64(b"a,b\n1,2\n"),
+            Some("t.csv"),
+        )));
+        let content = &body["messages"][0]["content"][0]["content"];
+        assert_eq!(content[0]["text"], "label");
+        assert_eq!(
+            content[1],
+            serde_json::json!({"type": "document", "title": "t.csv",
+                "source": {"type": "text", "media_type": "text/plain", "data": "a,b\n1,2\n"}})
+        );
+        let office = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+        let body = build_request_body(&tr(crate::llm::neutral_document_block(
+            office,
+            &b64(b"PK"),
+            None,
+        )));
+        assert_eq!(
+            body["messages"][0]["content"][0]["content"][1],
+            serde_json::json!({"type": "text", "text": "[document omitted]"})
+        );
+        // Control: a nested image is unchanged by this mapping.
+        let body = build_request_body(&tr(
+            serde_json::json!({"type": "kubeclaw_image", "mime": "image/png", "data": "QUJD"}),
+        ));
+        assert_eq!(
+            body["messages"][0]["content"][0]["content"][1]["type"],
+            "image"
+        );
+        assert!(!body.to_string().contains("kubeclaw_document"));
     }
 
     #[test]

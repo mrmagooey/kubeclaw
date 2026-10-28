@@ -23,6 +23,7 @@ pub const MAX_TURN_ATTACHMENTS: usize = 10;
 pub const MAX_RESULT_DECODED_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_TURN_MODEL_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_TURN_MODEL_IMAGES: usize = 10;
+pub const MAX_ATTACHMENT_READS_PER_TURN: usize = 4;
 pub const MAX_CONSULTED_LINKS: usize = 20;
 pub const MAX_LINK_URI_BYTES: usize = 2048;
 pub const MAX_LINK_TITLE_CHARS: usize = 200;
@@ -72,6 +73,16 @@ pub struct ModelImage {
     pub size: usize,
 }
 
+/// A document `kubeclaw/read_attachment` returned for the model (A4). Bytes live in memory for the producing turn only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelDocument {
+    pub sha256: String,
+    pub mime: String,
+    pub data_b64: String,
+    pub size: usize,
+    pub name: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsultedLink {
     pub uri: String,
@@ -96,6 +107,9 @@ pub struct TurnRichState {
     model_images: HashMap<String, Vec<ModelImage>>,
     model_image_bytes: usize,
     model_image_count: usize,
+    model_documents: HashMap<String, Vec<ModelDocument>>,
+    inbound_documents: Vec<(String, u64)>,
+    attachment_reads: usize,
     links: Vec<ConsultedLink>,
     /// Name of the resource block being normalised; consumed by the next delivery, cleared after the block.
     name_hint: Option<String>,
@@ -111,6 +125,17 @@ impl TurnRichState {
     /// Keyed by `tool_use_id`.
     pub fn model_images(&self) -> &HashMap<String, Vec<ModelImage>> {
         &self.model_images
+    }
+    /// Keyed by `tool_use_id`. Only `kubeclaw/read_attachment` ever fills it (A4): no `normalize_tool_content` path does.
+    pub fn model_documents(&self) -> &HashMap<String, Vec<ModelDocument>> {
+        &self.model_documents
+    }
+    /// A6: this turn's inbound native documents as `(mime, decoded bytes)`; they share the read budget.
+    pub fn set_inbound_documents(&mut self, docs: Vec<(String, u64)>) {
+        self.inbound_documents = docs;
+    }
+    pub fn attachment_reads(&self) -> usize {
+        self.attachment_reads
     }
     pub fn into_parts(self) -> (Vec<OutboundBlob>, Vec<ConsultedLink>) {
         (self.deliveries, self.links)
@@ -137,6 +162,82 @@ impl TurnRichState {
             name,
         });
         true
+    }
+
+    /// A6: `false` = refused (the fifth read, or the shared document budget); state unchanged.
+    #[allow(dead_code)] // the producer (`read_attachment`) arrives with the built-ins
+    pub(crate) fn add_attachment_document(
+        &mut self,
+        tool_use_id: &str,
+        window: u32,
+        sha256: &str,
+        mime: &str,
+        bytes: &[u8],
+        name: Option<String>,
+    ) -> bool {
+        if self.attachment_reads >= MAX_ATTACHMENT_READS_PER_TURN {
+            return false;
+        }
+        let mut docs: Vec<(&str, u64)> = self
+            .inbound_documents
+            .iter()
+            .map(|(m, s)| (m.as_str(), *s))
+            .collect();
+        docs.extend(
+            self.model_documents
+                .values()
+                .flatten()
+                .map(|d| (d.mime.as_str(), d.size as u64)),
+        );
+        docs.push((mime, bytes.len() as u64));
+        if !crate::turn::context::native_documents_fit(window, &docs) {
+            return false;
+        }
+        self.attachment_reads += 1;
+        self.model_documents
+            .entry(tool_use_id.to_string())
+            .or_default()
+            .push(ModelDocument {
+                sha256: sha256.to_string(),
+                mime: mime.to_string(),
+                data_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
+                size: bytes.len(),
+                name,
+            });
+        true
+    }
+
+    /// A6: an image read; the existing ten-image / 10 MiB turn caps also apply (`add_model_image`).
+    #[allow(dead_code)] // the producer (`read_attachment`) arrives with the built-ins
+    pub(crate) fn add_attachment_image(
+        &mut self,
+        tool_use_id: &str,
+        mime: &str,
+        bytes: &[u8],
+    ) -> bool {
+        if self.attachment_reads >= MAX_ATTACHMENT_READS_PER_TURN
+            || !self.add_model_image(tool_use_id, mime, bytes)
+        {
+            return false;
+        }
+        self.attachment_reads += 1;
+        true
+    }
+
+    /// Drops every staged medium of `tool_use_id` and refunds its caps. Used when a guard hook withholds or replaces a
+    /// `read_attachment` result: bytes the guard refused must not reach the model.
+    #[allow(dead_code)] // the producer (`read_attachment`) arrives with the built-ins
+    pub(crate) fn discard_tool_media(&mut self, tool_use_id: &str) {
+        if let Some(docs) = self.model_documents.remove(tool_use_id) {
+            self.attachment_reads = self.attachment_reads.saturating_sub(docs.len());
+        }
+        if let Some(images) = self.model_images.remove(tool_use_id) {
+            self.attachment_reads = self.attachment_reads.saturating_sub(images.len());
+            self.model_image_count = self.model_image_count.saturating_sub(images.len());
+            self.model_image_bytes = self
+                .model_image_bytes
+                .saturating_sub(images.iter().map(|i| i.size).sum());
+        }
     }
 
     /// `false` = over the R6 budget; the caller still shows the placeholder.
@@ -1613,5 +1714,110 @@ mod tests {
         assert_eq!(wrap_non_mcp(err.clone()), err);
         let empty = json!({"content": []});
         assert_eq!(wrap_non_mcp(empty.clone()), empty);
+    }
+
+    #[test]
+    fn attachment_documents_share_the_inbound_budget_and_the_four_read_cap() {
+        let window = crate::turn::context::MIN_CONTEXT_WINDOW_TOKENS; // text budget: 13_952 tokens, one per 3 bytes, ceil per document
+        let mut s = TurnRichState::default();
+        s.set_inbound_documents(vec![("text/plain".into(), 41_850)]); // 13_950 tokens
+        assert!(
+            s.add_attachment_document("t1", window, "a", "text/plain", &[b'x'; 6], None),
+            "2 tokens fit exactly"
+        );
+        assert!(
+            !s.add_attachment_document("t1", window, "b", "text/plain", &[b'x'], None),
+            "one token over the shared budget"
+        );
+        assert_eq!(
+            s.model_documents()["t1"].len(),
+            1,
+            "a refused read stores nothing"
+        );
+        assert_eq!(s.attachment_reads(), 1, "and does not use a read slot");
+        // Control: without the inbound document the same read fits.
+        let mut alone = TurnRichState::default();
+        assert!(alone.add_attachment_document("t1", window, "b", "text/plain", &[b'x'], None));
+        // The four-read cap is independent of size, and images share it.
+        let mut s = TurnRichState::default();
+        for i in 0..4 {
+            assert!(s.add_attachment_document(
+                &format!("t{i}"),
+                200_000,
+                "a",
+                "text/plain",
+                b"hi",
+                None
+            ));
+        }
+        assert!(
+            !s.add_attachment_document("t9", 200_000, "a", "text/plain", b"hi", None),
+            "the fifth read"
+        );
+        assert!(
+            !s.add_attachment_image("t9", "image/png", PNG),
+            "images share the cap"
+        );
+        assert!(s.model_images().is_empty() && s.model_documents().len() == 4);
+    }
+
+    #[test]
+    fn attachment_images_respect_both_the_read_cap_and_the_ten_image_turn_cap() {
+        let mut s = TurnRichState::default();
+        assert!(s.add_attachment_image("t1", "image/png", PNG));
+        assert_eq!(s.model_images()["t1"][0].data_b64, b64(PNG));
+        assert_eq!(s.attachment_reads(), 1);
+        // The ten-image cap still binds when capability results already used the images (inbound path unchanged).
+        let mut s = TurnRichState::default();
+        for i in 0..MAX_TURN_MODEL_IMAGES {
+            assert!(s.add_model_image(&format!("cap{i}"), "image/png", PNG));
+        }
+        assert!(
+            !s.add_attachment_image("t1", "image/png", PNG),
+            "ten images already staged"
+        );
+        assert_eq!(
+            s.attachment_reads(),
+            0,
+            "a refused image does not consume a read"
+        );
+    }
+
+    #[test]
+    fn discarding_a_tool_ids_media_refunds_the_read_cap_and_the_image_budget() {
+        let mut s = TurnRichState::default();
+        assert!(s.add_attachment_document("t1", 200_000, "a", "text/plain", b"hi", None));
+        assert!(s.add_attachment_image("t2", "image/png", PNG));
+        assert_eq!(s.attachment_reads(), 2);
+        s.discard_tool_media("t1");
+        s.discard_tool_media("t2");
+        s.discard_tool_media("never-seen"); // a no-op
+        assert!(s.model_documents().is_empty() && s.model_images().is_empty());
+        assert_eq!(s.attachment_reads(), 0);
+        for i in 0..4 {
+            assert!(
+                s.add_attachment_image(&format!("u{i}"), "image/png", PNG),
+                "refunded slots are reusable"
+            );
+        }
+    }
+
+    #[test]
+    fn no_capability_result_shape_can_attach_a_document_for_the_model() {
+        let pdf = b64(b"%PDF-1.7 x");
+        for block in [
+            json!({"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": pdf}}),
+            json!({"type": "kubeclaw_document", "mime": "application/pdf", "data": pdf}),
+            json!({"type": "resource", "resource": {"uri": "file:///a.pdf", "mimeType": "application/pdf", "blob": pdf}}),
+            json!({"type": "resource", "annotations": {"audience": ["assistant"]},
+                   "resource": {"uri": "file:///a.pdf", "mimeType": "application/pdf", "blob": pdf}}),
+            json!({"type": "image", "mimeType": "application/pdf", "data": pdf}),
+        ] {
+            let (_, s) = norm(&res(vec![block.clone()]));
+            assert!(s.model_documents().is_empty(), "{block}");
+        }
+        // Control: the same probe sees an image the existing path does attach.
+        let (_, s) = norm(&res(vec![bin("image", "image/png", PNG, None)]));
+        assert_eq!(s.model_images()["t1"].len(), 1);
     }
 }
