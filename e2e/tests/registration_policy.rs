@@ -110,10 +110,31 @@ fn delete_dex_users() -> Result<()> {
 struct RestoreOpen;
 impl Drop for RestoreOpen {
     fn drop(&mut self) {
-        let _ = psql_scalar("UPDATE registration_policy SET mode = 'open', allowed_groups = '{}', allowed_email_domains = '{}', pending_max = 1000 WHERE id = 1");
-        let _ = delete_dex_users();
-        let _ = psql_scalar(&format!("DELETE FROM authz_audit WHERE resource = '{REGISTRATION_RESOURCE}'"));
+        // The registration audit rows are kept on purpose: the coordinator's in-memory limiter (60 s per code|subject|via) would
+        // otherwise suppress the rows of a back-to-back re-run; the next run waits out the window instead.
+        if let Err(e) = psql_scalar("UPDATE registration_policy SET mode = 'open', allowed_groups = '{}', allowed_email_domains = '{}', pending_max = 1000 WHERE id = 1") {
+            eprintln!("RestoreOpen: failed to restore open registration: {e:#}");
+        }
+        if let Err(e) = delete_dex_users() {
+            eprintln!("RestoreOpen: failed to delete the Dex users: {e:#}");
+        }
     }
+}
+
+/// Waits out the coordinator's 60 s audit limiter window since the last registration audit row, then clears those rows.
+fn clear_stale_registration_audit() -> Result<()> {
+    let age = psql_scalar(&format!(
+        "SELECT COALESCE(floor(extract(epoch FROM now() - max(created_at)))::text, 'none') FROM authz_audit WHERE resource LIKE '{REGISTRATION_RESOURCE}%'"
+    ))?;
+    if let Ok(age) = age.trim().parse::<u64>() {
+        if age < 61 {
+            let wait = 61 - age;
+            eprintln!("registration_policy: last registration audit row is {age}s old; waiting {wait}s for the limiter window");
+            std::thread::sleep(std::time::Duration::from_secs(wait));
+        }
+    }
+    psql_scalar(&format!("DELETE FROM authz_audit WHERE resource LIKE '{REGISTRATION_RESOURCE}%'"))?;
+    Ok(())
 }
 
 fn dex_user_count() -> Result<i64> {
@@ -194,7 +215,7 @@ fn closed_approval_and_group_gate_drive_real_dex_sign_ins() -> Result<()> {
     let fx = web_fixture()?;
     let admin = admin_session(ADMIN_USER, ADMIN_PW)?;
     // Stale rows from an earlier crashed run would make the audit assertions pass vacuously.
-    psql_scalar(&format!("DELETE FROM authz_audit WHERE resource = '{REGISTRATION_RESOURCE}'"))?;
+    clear_stale_registration_audit()?;
     set_policy(&admin, &["--mode", "open"])?;
     forget_the_dex_user()?;
 
@@ -242,7 +263,7 @@ fn closed_approval_and_group_gate_drive_real_dex_sign_ins() -> Result<()> {
         "closed refuses a never-seen admin OIDC login with the generic 401"
     );
     let via = psql_scalar(&format!(
-        "SELECT via FROM authz_audit WHERE resource = '{REGISTRATION_RESOURCE}' AND via = 'admin_login' LIMIT 1"
+        "SELECT via FROM authz_audit WHERE resource = '{REGISTRATION_RESOURCE}' AND via = 'admin_login' AND reason LIKE 'registration_closed%' LIMIT 1"
     ))?;
     assert_eq!(via.trim(), "admin_login");
     assert_eq!(dex_user_count()?, 0);
