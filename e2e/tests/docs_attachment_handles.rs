@@ -26,7 +26,7 @@ fn the_capability_author_guide_documents_handles_the_route_and_the_manifest_flag
     assert_mentions("capability-author-guide.md", &doc, &[
         "`uses.attachments`",
         "`GET /v1/attachments/:handle`",
-        "`x-kubeclaw-delegation`",
+        "can `GET /v1/attachments/:handle` on the workload gateway with the `x-kubeclaw-delegation` header",
         "`att_` followed by the first 12 hex characters of the file's sha256",
         "[attachment att_...: <name>, <mime>, <n> bytes]",
         "`kubeclaw/read_attachment`",
@@ -54,6 +54,7 @@ fn the_tool_author_guide_documents_the_gateway_fetch_and_keeps_the_workspace_cur
         "`KUBECLAW_DELEGATION_TOKEN`",
         "The workspace holds only the current message's attachments; fetch an earlier one through the gateway by handle.",
         "`GET $KUBECLAW_GATEWAY_URL/v1/attachments/<handle>`",
+        "with the header `x-kubeclaw-delegation: $KUBECLAW_DELEGATION_TOKEN`",
     ]);
 }
 

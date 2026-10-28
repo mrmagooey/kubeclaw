@@ -25,12 +25,13 @@ Add the optional `uses` property to your tool or capability manifest (absent
 means nothing is declared):
 
 ```json
-"uses": { "llm": true, "embeddings": true, "chat": true, "tasks": true, "capabilities": ["other_capability"] }
+"uses": { "llm": true, "embeddings": true, "chat": true, "attachments": true, "tasks": true, "capabilities": ["other_capability"] }
 ```
 
 - `llm`: boolean, allows `POST /v1/messages`.
 - `embeddings`: boolean, allows `POST /v1/embeddings` (section 3a).
 - `chat`: boolean, allows `POST /v1/chat/completions` (section 3b).
+- `attachments`: boolean, allows `GET /v1/attachments/:handle` (section 5e).
 - `tasks`: boolean, capabilities only (a tool manifest cannot): lets you report and complete
   **background tasks** (section 5g). Removing it later cancels your running tasks on the next sweep.
 - `capabilities`: unique names matching `^[a-z0-9_]+$`; each must be registered
@@ -694,10 +695,13 @@ A capability or tool whose manifest sets `uses.attachments: true` receives a del
 |---|---|---|
 | 401 | the usual token codes | missing, expired or invalid delegation |
 | 403 | `no_conversation` | a service-mode token cannot fetch attachments (it acts for no conversation) |
+| 403 | `anonymous_denied` | the anonymous principal has no `attachment_fetch` bucket (no bucket is seeded) |
 | 403 | `not_declared` | the manifest lacks `uses.attachments` |
 | 404 | `attachment_not_found` | no attachment with this handle in this conversation (also a malformed handle) |
 | 409 | `ambiguous_handle` | two different files of the conversation share the 12 hex; ask the model for `kubeclaw/list_attachments` |
 | 429 | `quota_exceeded` | the `attachment_fetch` quota; `Retry-After` is set |
+| 429 | `concurrency_cap` | too many gateway requests in flight |
+| 500 | `internal_error` | the gateway failed closed, including a failed audit write or lookup; nothing is served |
 
 Group conversations: every conversation participant's capability can fetch any attachment posted to that conversation. Each fetch is audited. Example of chunked processing: the model passes the handle in the tool's arguments; the tool fetches the bytes and chunks them itself (KubeClaw parses nothing). The hook route (`kubeclaw/on_attachment`, [capability server guide, section 6](capability-server-guide.md#6-hooks)) still delivers the bytes of the message being processed.
 

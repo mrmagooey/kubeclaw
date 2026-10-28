@@ -43,7 +43,7 @@ Declare `uses.attachments: true`. The model writes the `att_...` handle it sees 
 
 Schema: `crates/proto/schemas/manifest-tool.schema.json`. Required: `name` (`^[a-z0-9_]+$`), `image`
 (`...@sha256:<64 hex>`), `description`, `args_json_schema`, `credentials`, `timeout_seconds` (1..3600) and
-`needs_workspace`. Optional: `resources`, `identity_claims`, `uses` (`llm`, `embeddings`, `chat`, `capabilities`),
+`needs_workspace`. Optional: `resources`, `identity_claims`, `uses` (`llm`, `embeddings`, `chat`, `attachments`, `capabilities`),
 `background`, `requires_approval`, `scratch_mib`, `run_as`, `shm_mib` and `user_services` (section 9).
 
 ### `background`
