@@ -213,10 +213,11 @@ async fn undeclared_is_refused_before_quota_is_charged_and_an_exhausted_bucket_r
     let out = get(&gw, "att_0123456789ab", Some(&echo)).await;
     assert_eq!((out.status, out.code().as_str()), (429, "quota_exceeded"));
     assert!(out.headers.contains_key("retry-after"));
+    let msg = sqlx::query_scalar::<_, i64>("SELECT message_id FROM message_attachment WHERE sha256 = $1").bind(sha("0123456789ab", 'c')).fetch_one(&gw.pool).await.unwrap();
     let verdicts: Vec<(String, String)> = audit(&gw).await.into_iter().map(|r| (r.3, r.4)).collect();
     assert_eq!(
         verdicts,
-        [("deny".into(), "not_declared".into()), ("allow".into(), verdicts[1].1.clone()), ("deny".into(), "quota_exceeded".into())]
+        [("deny".into(), "not_declared".into()), ("allow".into(), format!("message_id={msg}")), ("deny".into(), "quota_exceeded".into())]
     );
     // An unregistered caller is via_unknown.
     let ghost = turn_token(&gw, gw.user, "capability:ghost", "t1", "conv");
@@ -319,4 +320,88 @@ async fn a_failed_audit_write_serves_nothing() {
     sqlx::query("ALTER TABLE authz_audit_hidden RENAME TO authz_audit").execute(&gw.pool).await.unwrap();
     assert_eq!(got.status, 500, "{}", got.text());
     assert!(!got.body.windows(PDF.len()).any(|w| w == PDF), "no bytes in a failed-audit response");
+}
+
+/// The newest `authz_audit` row (any resource), as (principal, verb, resource, verdict, reason, via).
+async fn last_row(gw: &Gw) -> AuditRow {
+    sqlx::query_as("SELECT principal, verb, resource, verdict, reason, via FROM authz_audit ORDER BY id DESC LIMIT 1")
+        .fetch_one(&gw.pool)
+        .await
+        .unwrap()
+}
+async fn deny_count(gw: &Gw) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE verdict = 'deny'").fetch_one(&gw.pool).await.unwrap()
+}
+
+/// Fetches `handle` with `token`, expects `(status, code)`, and asserts exactly ONE new deny row of the given shape.
+async fn refused_with_row(gw: &Gw, handle: &str, token: &str, status: u16, code: &str, verb: &str, resource: &str, via: &str) {
+    let before = deny_count(gw).await;
+    let got = get(gw, handle, Some(token)).await;
+    assert_eq!((got.status, got.code().as_str()), (status, code), "{handle:.40}");
+    assert_eq!(deny_count(gw).await, before + 1, "{code}: exactly one new deny row");
+    let row = last_row(gw).await;
+    assert_eq!((row.1.as_str(), row.2.as_str(), row.3.as_str(), row.4.as_str(), row.5.as_deref()), (verb, resource, "deny", code, Some(via)), "{code}");
+    assert_eq!(row.0, Some(gw.user), "{code}: principal is the delegation sub");
+}
+
+#[tokio::test]
+async fn every_refusal_after_authenticate_writes_one_deny_row_with_the_code() {
+    let gw = world().await;
+    let shared = sha("feedfacecafe", '2');
+    send(&gw, "A", &shared, "f.png", "image/png", b"shared").await;
+    send(&gw, "C", &sha("111111111111", '3'), "o.png", "image/png", b"other").await;
+    send(&gw, "D", &sha("abcabcabcabc", '0'), "x.png", "image/png", b"x").await;
+    send(&gw, "D", &sha("abcabcabcabc", '1'), "y.png", "image/png", b"y").await;
+    let _live = gw.state.live_turns.register("t1").unwrap();
+    let a = turn_token(&gw, gw.user, "capability:echo", "t1", "A");
+    let c = turn_token(&gw, gw.user, "capability:echo", "t1", "C");
+    let d = turn_token(&gw, gw.user, "capability:echo", "t1", "D");
+    // Positive control: the audit probe sees an allow row for the fetch that works.
+    assert_eq!(get(&gw, "att_feedfacecafe", Some(&a)).await.status, 200);
+    let ok = last_row(&gw).await;
+    assert_eq!((ok.3.as_str(), ok.1.as_str()), ("allow", "read"), "control: the probe sees rows");
+    let via = "capability:echo";
+    // unknown, foreign, malformed: attachment_not_found
+    refused_with_row(&gw, "att_000000000000", &a, 404, "attachment_not_found", "read", "attachment:chan:A:att_000000000000", via).await;
+    refused_with_row(&gw, "att_feedfacecafe", &c, 404, "attachment_not_found", "read", "attachment:chan:C:att_feedfacecafe", via).await;
+    refused_with_row(&gw, "att_FEEDFACECAFE", &a, 404, "attachment_not_found", "read", "attachment:chan:A:att_FEEDFACECAFE", via).await;
+    // ambiguous
+    refused_with_row(&gw, "att_abcabcabcabc", &d, 409, "ambiguous_handle", "read", "attachment:chan:D:att_abcabcabcabc", via).await;
+    // via_unknown
+    let ghost = turn_token(&gw, gw.user, "capability:ghost", "t1", "A");
+    refused_with_row(&gw, "att_feedfacecafe", &ghost, 403, "via_unknown", "read", "attachment:chan:A:att_feedfacecafe", "capability:ghost").await;
+    // anonymous_denied
+    let anon = turn_token(&gw, kubeclaw_store::ANONYMOUS_PRINCIPAL, "capability:echo", "t1", "A");
+    let before = deny_count(&gw).await;
+    let got = get(&gw, "att_feedfacecafe", Some(&anon)).await;
+    assert_eq!((got.status, got.code().as_str()), (403, "anonymous_denied"));
+    assert_eq!(deny_count(&gw).await, before + 1);
+    let row = last_row(&gw).await;
+    assert_eq!((row.1.as_str(), row.2.as_str(), row.3.as_str(), row.4.as_str()), ("read", "attachment:chan:A:att_feedfacecafe", "deny", "anonymous_denied"));
+    assert_eq!(row.0, Some(kubeclaw_store::ANONYMOUS_PRINCIPAL));
+    // turn_ended is raised inside admit_session: the gateway's `invoke` deny row, with the attachment resource.
+    let ended = turn_token(&gw, gw.user, "capability:echo", "not-live", "A");
+    refused_with_row(&gw, "att_feedfacecafe", &ended, 401, "turn_ended", "invoke", "attachment:chan:A:att_feedfacecafe", via).await;
+}
+
+#[tokio::test]
+async fn the_attachment_name_header_carries_the_sanitised_name_and_is_absent_when_nothing_is_left() {
+    let gw = world().await;
+    let _live = gw.state.live_turns.register("t1").unwrap();
+    // (stored raw name, expected header or None)
+    let cases: [(&str, Option<&str>); 3] = [
+        ("a/b.pdf", Some("UTF-8''b.pdf")),
+        ("ev\u{202E}il\u{7}\u{1b}.exe", Some("UTF-8''evil.exe")),
+        ("///", None),
+    ];
+    for (i, (raw, expected)) in cases.iter().enumerate() {
+        let conv = format!("N{i}");
+        let s = sha(&format!("{:012x}", 0xaaa000 + i), 'd');
+        send(&gw, &conv, &s, raw, "application/pdf", PDF).await;
+        let t = turn_token(&gw, gw.user, "capability:echo", "t1", &conv);
+        let got = get(&gw, &format!("att_{}", &s[..12]), Some(&t)).await;
+        assert_eq!(got.status, 200, "{raw:?}");
+        assert_eq!(got.body, PDF);
+        assert_eq!(got.headers.get("x-kubeclaw-attachment-name").map(|v| v.to_str().unwrap().to_string()).as_deref(), *expected, "{raw:?}");
+    }
 }
