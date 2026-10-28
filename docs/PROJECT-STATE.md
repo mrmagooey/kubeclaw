@@ -2821,6 +2821,51 @@ altogether.
   phase can be re-run on its own** against an already-up cluster
   (`cd e2e && cargo test -- --test-threads=1`); the tests are re-runnable by
   design, so a killed test phase does not cost you another bring-up.
+  **The gate runner** (`e2e/gate.sh`; spec `docs/specs/2026-10-27-v2-test-speed.md`):
+  `e2e/gate.sh --tier full` runs every file, `e2e/gate.sh --tier smoke` the ten files in
+  `e2e/gate/smoke.txt` plus the no-cluster set, `e2e/gate.sh --tier affected <base-ref>` the files
+  that `e2e/gate/affected.map` maps from the changed paths (the diff against the merge base with
+  `<base-ref>`, untracked files included) plus smoke (anything under `crates/ reference/ conformance/
+  deploy/ e2e/` that no rule matches selects full), and `e2e/gate.sh --tier files <stem>...` exactly
+  the named files. `--dry-run` prints the selection (`GATE_CHANGED_PATHS` overrides the diff), `--out
+  DIR` names the output directory, `--resume DIR` skips every file whose last `summary.txt` line is
+  `ok` or `FLAKY_LOAD` (use it to survive the 2 h shell cap). No-cluster files
+  (`e2e/gate/no-cluster.txt`) run first with no probe; cluster files run one at a time, in name order,
+  after a readiness probe and one load sample (`GATE_MAX_LOAD`, default 16, `0` disables). Statuses:
+  `ok`; `OUTAGE` (the cluster was not ready right after the failure; retried, 3 attempts);
+  `NOT_READY` (the 10 min readiness wait expired: that file and the remaining cluster files are
+  skipped, re-run with `--resume`); `NO_RESULT` (cargo produced no test result, e.g. a build failure;
+  not retried); `FLAKY_LOAD` (failed once with end-of-file load above `GATE_MAX_LOAD`, passed on the
+  one retry: counted as passed and NAMED in the totals and in any completion report); `REAL_FAIL`.
+  A full run also prints each file's seconds against `e2e/gate/baseline-durations.txt`. To add a test
+  file: a file that never contacts the cluster goes in `no-cluster.txt` in the same commit
+  (`gate_selection` fails otherwise); a cluster file must be in `smoke.txt` or named by an
+  `affected.map` rule. The runner never changes the kubectl context. It reaps every recorded
+  `kubectl port-forward` before the first file and after each file, so concurrent ad-hoc e2e runs on
+  the same uid and context are unsupported while a gate runs.
+  **Keyring adoption:** `shared_ring()` adopts the cluster's `broker-signing-key` instead of
+  reseeding when the annotation `kubeclaw.io/e2e-keyring-generation` on the Secret equals the one on
+  both pod templates and both rollouts are complete; otherwise (and via
+  `bring_up_broker_and_coordinator()`, the forcing call) it brings up and rewrites the marker.
+  **Secret backends:** the two owner binaries (`BACKEND_OWNER_BINARIES`: `secret_backends` and
+  `capability_user_credentials`) set backend and policy per test and restore once in
+  `zz_restore_default_cluster`; every other binary's `ensure_control_plane` heals a drifted cluster
+  back to backend `file` with the policy present. **Host seeding and probes:** fixtures are seeded on
+  the host over a port-forward to Postgres (`KUBECLAW_ALLOW_SEED_FIXTURE=1` on the child only), and
+  curl probes run by `exec` in standing pods labelled `kubeclaw.io/e2e-probe-pod` (swept at the
+  start of each process); each process keeps its first probe on the Job path as the pod-creation and
+  NetworkPolicy-admission canary. Five probe files stay on Jobs on purpose: `egress` and
+  `attachments` run concurrent Job pairs whose outcomes are asserted, `cred_positions` and
+  `secret_backends` run one probe per process, and `tunnel` is not a curl image. **Clock skew:**
+  `KUBECLAW_OIDC_CLOCK_SKEW_SECS` (default 60, `0..=300`) is the leeway on an OIDC ID token's
+  `exp`; the e2e overlay sets 5. With the 3m Dex lifetime kept, the Dex-expiry saving is 55 s per
+  waiting test, not 115 s. Measured single-file gate runs (seconds, baseline to after):
+  `secret_backends` 1412 to 772, `capability_user_credentials` 460 to 196,
+  `capability_composition` 471 to 303, `workload_identity` 289 to 160, `public_egress` 206 to 65,
+  `capability_health` 239 to 150, `identity` 407 to 308, `attachments` 194 to 118. The
+  `background_jobs` restart wait stays at 120 s (a 75 s trial saved nothing). Full-gate
+  before/after totals: TASK 9 FILLS THIS SENTENCE. Tiers (CLAUDE.md): per task only the tests for
+  what changed; the workspace run and the full gate once at the end of a cycle.
 - **Pre-build before the e2e test phase, with the right `CC`.** Several e2e
   tests shell out to `cargo build -p kubeclaw-coordinator` *during the run*
   (`support::coordinator_binary`/`store_binary`/`admin_cli_binary`), and that
@@ -2903,3 +2948,5 @@ Note (tcp entries, 2026-10-26): `tcp` catalog entries (`docs/specs/2026-10-26-v2
 Note (egress profiles, 2026-10-26): operator egress profiles (`docs/specs/2026-10-26-v2-egress-profiles.md`, plan `docs/plans/2026-10-26-v2-egress-profiles.md`), merged to `v2` (tool-pod programme item 4 of 5). Risks: (1) traffic of a bound pod bypasses the broker, so there is no per-connection audit (correlate with CNI flow logs); (2) `dns: cluster` reopens DNS tunnelling and lets the pod enumerate cluster Services by name; (3) an operator `ipBlock` covering pod, service, node or metadata ranges bypasses the broker and reaches other workloads (the INSTALL example uses `except`); (4) `NET_RAW` needs `allowPrivilegeEscalation: true` on those pods; (5) a namespace enforcing PSA `restricted` rejects NET_RAW or escalation, `baseline` does not allow adding NET_RAW either, so a NET_RAW profile needs the namespace at `privileged` (or a PSA exemption), which loosens the control plane too (ping and `dns: cluster` work under `baseline` and `restricted`; the install sets no PSA labels); (6) some nmap modes need capabilities beyond `NET_RAW` and are unsupported; (7) tag bindings are only as strong as the registry's tag immutability (a WARN flags non-digest images); (8) no progress channel for long scans, results capped at 8 MiB, no partial result on a deadline; (9) the profiles file is read at startup only, so a binding change needs a coordinator restart and mismatched calls fail until then. Runtime NET_RAW and ping are not exercised in e2e (unit tests pin the Job spec); the e2e proves direct egress and cluster DNS against an unprofiled twin.
 
 Note (tool pod small items, 2026-10-27): declarable uid/gid and `/dev/shm` sizing (`docs/specs/2026-10-27-v2-tool-pod-small.md`, plan `docs/plans/2026-10-27-v2-tool-pod-small.md`; migration 0055), merged to `v2` (tool-pod programme item 5 of 5). Decided and recorded (M10, M11): IPv6 through the broker is not built (the broker is IPv4-only by type; dual-stack means a v6 SSRF blocklist and a dual-stack e2e cluster, with no scenario demanding it), and plain-HTTP through the broker is not built (it needs a new absolute-form `HTTP_PROXY` interface; an `http://` URL from a tool hangs until the connect timeout); the workaround for both is an egress profile (item 4), a weaker posture. Risks, un-numbered: (1) `/dev/shm` pages are node memory and foreground tool Jobs have no concurrency cap, so the aggregate worst case is the ceiling times the Jobs running at once (documented, not enforced; registration warns when a tool sets `shm_mib` without `resources.limits.memory`); (2) there is no operator restriction on declared uids (any non-root uid passes PSA `restricted`; pods share no storage); (3) gid 0 images (OpenShift-style root-group ownership) are unsupported and must be rebuilt with a non-zero group; (4) an image that cannot run as its declared uid fails like any tool error.
+
+Note (v2 test speed, 2026-10-27): a tiered e2e gate runner and five harness speed-ups (`docs/specs/2026-10-27-v2-test-speed.md`, plan `docs/plans/2026-10-27-v2-test-speed.md`), merged to `v2`. The only product change is the config knob `KUBECLAW_OIDC_CLOCK_SKEW_SECS`. Risks, un-numbered: (1) a heal that restores the wrong state could mask a backend-owner failure: it runs only in non-owner binaries and only when the observed state differs from the default (backend `file`, policy present); (2) a hand-edited Deployment (marker removed) forces a safe, slower bring-up; (3) host seeding needs a local `cargo build` of the coordinator and `kubectl port-forward`; (4) a standing probe pod shares network state across a file's probes (each probe opens a fresh connection and wipes `/tmp`; the per-process Job canary covers admission); (5) `FLAKY_LOAD` can hide a real intermittent failure, so it is counted and named; (6) the gate reaps recorded port-forwards, so a concurrent ad-hoc run on the same uid and context loses its forwards; (7) the Dex lifetime stays 3m, so only the leeway saving (55 s) applies. Not built: per-file env hoisting, merged workspace test binaries / nextest, a second cluster lane, a prober-interval knob.

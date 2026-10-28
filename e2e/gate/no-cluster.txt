@@ -35,3 +35,4 @@ kube_context_pin
 gate_selection
 harness_decisions
 standing_probe_pods
+docs_test_speed
