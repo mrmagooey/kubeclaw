@@ -17,7 +17,7 @@ e2e/manifests/vault.yaml secret_backends
 e2e/manifests/service-policy.yaml secret_backends
 e2e/manifests/egress-profiles.yaml egress egress_profiles
 e2e/manifests/broker-egress-patch.yaml egress egress_profiles
-e2e/manifests/dex.yaml tool_approval identity conversation_ownership admin_login
+e2e/manifests/dex.yaml tool_approval identity conversation_ownership admin_login registration_policy
 e2e/manifests/channel-*.yaml irc matrix device_identity channel_delivery_ack channel_limits
 deploy/* keyring_adoption install_render deploy_ops_render secret_manifests_internal secret_manifests_k8s install_e2e admin_port_policy egress netpol_probe graceful_shutdown
 deploy/base/* @full
@@ -57,7 +57,7 @@ reference/channel-irc/* irc
 reference/channel-matrix/* matrix
 reference/channel-device/* device_identity
 reference/channel-webhook/* signed_webhook
-reference/channel-web/* identity websocket
+reference/channel-web/* identity websocket registration_policy
 reference/capability-echo/* capability capability_conformance hook_extensions guard_hooks attachment_hook_contract background_tasks tool_approval
 reference/capability-external/* capability_credentials capability_user_credentials capability_health workload_identity
 reference/capability-auth-proxy/* capability_auth_proxy

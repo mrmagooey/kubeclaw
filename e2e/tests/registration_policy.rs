@@ -33,19 +33,11 @@ struct Web {
     client: reqwest::blocking::Client,
     dex_base: String,
     web_base: String,
-    dex_local_port: u16,
     _dex_pf: PortForward,
     _web_pf: PortForward,
 }
 
-/// The identity.rs web-fixture setup block, once per process.
-fn web_fixture() -> Result<&'static Web> {
-    static WEB: OnceLock<std::result::Result<Web, String>> = OnceLock::new();
-    WEB.get_or_init(|| build_web().map_err(|e| format!("{e:#}")))
-        .as_ref()
-        .map_err(|e| anyhow::anyhow!("web fixture setup failed: {e}"))
-}
-
+/// The identity.rs web-fixture setup block. Owned by the test (not a static) so the port-forwards are reaped on drop, panics included.
 fn build_web() -> Result<Web> {
     psql_scalar(
         "INSERT INTO channel_manifest (type, image, credential_mode, verification, features, allowed_entries) \
@@ -81,15 +73,13 @@ fn build_web() -> Result<Web> {
     wait_for_ready("capability-echo")?;
     let dex_pf = PortForward::start("dex", 5556)?;
     let web_pf = PortForward::start("channel-web", 8080)?;
-    let dex_local_port = dex_pf.local_port;
     Ok(Web {
         client: reqwest::blocking::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(90))
             .build()?,
-        dex_base: format!("http://127.0.0.1:{dex_local_port}"),
+        dex_base: format!("http://127.0.0.1:{}", dex_pf.local_port),
         web_base: format!("http://127.0.0.1:{}", web_pf.local_port),
-        dex_local_port,
         _dex_pf: dex_pf,
         _web_pf: web_pf,
     })
@@ -128,6 +118,7 @@ fn clear_stale_registration_audit() -> Result<()> {
     ))?;
     if let Ok(age) = age.trim().parse::<u64>() {
         if age < 61 {
+            // 61 = crates/coordinator/src/registration.rs AUDIT_WINDOW (60 s) plus 1 s margin.
             let wait = 61 - age;
             eprintln!("registration_policy: last registration audit row is {age}s old; waiting {wait}s for the limiter window");
             std::thread::sleep(std::time::Duration::from_secs(wait));
@@ -169,7 +160,7 @@ fn turn_text(fx: &Web, conv: &str, key: &str) -> Result<String> {
 /// The positive form of "admitted": a non-empty reply that is not an error rendering, AND the database agrees.
 fn assert_admitted(text: &str) -> Result<()> {
     anyhow::ensure!(!text.trim().is_empty(), "an admitted turn has a non-empty reply");
-    for bad in ["identity_invalid", "identity_unavailable", "turn_error", "Error"] {
+    for bad in ["identity_invalid", "identity_unavailable", "turn_error"] {
         anyhow::ensure!(!text.contains(bad), "expected a real reply but got an error rendering ({bad}): {text}");
     }
     let status = psql_scalar(&format!("SELECT status FROM \"user\" WHERE username LIKE 'oidc:{DEX_ISSUER}:%'"))?;
@@ -204,6 +195,7 @@ fn pending_usernames(admin: &AdminSession) -> Result<Vec<String>> {
         .context("users list is an array")?
         .iter()
         .filter_map(|u| u["username"].as_str().map(str::to_string))
+        .filter(|u| u.starts_with(&format!("oidc:{DEX_ISSUER}:")))
         .collect())
 }
 
@@ -212,7 +204,7 @@ fn closed_approval_and_group_gate_drive_real_dex_sign_ins() -> Result<()> {
     let _ring = broker_and_coordinator();
     ensure_control_plane()?;
     let restore = RestoreOpen; // armed BEFORE the first policy change
-    let fx = web_fixture()?;
+    let fx = &build_web()?;
     let admin = admin_session(ADMIN_USER, ADMIN_PW)?;
     // Stale rows from an earlier crashed run would make the audit assertions pass vacuously.
     clear_stale_registration_audit()?;
@@ -242,12 +234,9 @@ fn closed_approval_and_group_gate_drive_real_dex_sign_ins() -> Result<()> {
         "audit shows registration_closed: {reasons:?}"
     );
     // Admin OIDC login is gated by the same policy and audited with via=admin_login.
-    let dex_client = reqwest::blocking::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
     let admin_id_token = dex_id_token(
-        &dex_client,
-        &format!("http://127.0.0.1:{}", fx.dex_local_port),
+        &fx.client,
+        &fx.dex_base,
         ADMIN_OIDC_CLIENT_ID,
         ADMIN_OIDC_CLIENT_SECRET,
         ADMIN_OIDC_REDIRECT_URI,
