@@ -25,27 +25,46 @@ fn no_body(status: StatusCode) -> AdminError {
     AdminError::from(status)
 }
 
-/// The user resource: `user_id` (UUID) + `username` (the item key) + `status`.
+/// The user resource: `user_id` (UUID) + `username` (the item key) + `status` + timestamps.
 #[derive(Serialize)]
 pub(crate) struct UserSummary {
     pub(crate) user_id: String,
     pub(crate) username: String,
     pub(crate) status: String,
+    /// `null` for users that pre-date migration 0056 (unknown); the sign-in time for OIDC-provisioned users.
+    pub(crate) created_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub(crate) status_changed_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+pub(crate) type UserRow = (
+    uuid::Uuid,
+    String,
+    String,
+    Option<chrono::DateTime<chrono::Utc>>,
+    chrono::DateTime<chrono::Utc>,
+);
+
+impl UserSummary {
+    pub(crate) fn from_row((id, username, status, created_at, changed): UserRow) -> Self {
+        Self {
+            user_id: id.to_string(),
+            username,
+            status,
+            created_at,
+            status_changed_at: Some(changed),
+        }
+    }
 }
 
 async fn load_user(state: &AdminState, username: &str) -> Result<UserSummary, AdminError> {
-    let row: Option<(uuid::Uuid, String, String)> =
-        sqlx::query_as(r#"SELECT id, username, status FROM "user" WHERE username = $1"#)
-            .bind(username)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(|_| AdminError::internal())?;
-    row.map(|(id, username, status)| UserSummary {
-        user_id: id.to_string(),
-        username,
-        status,
-    })
-    .ok_or_else(|| {
+    let row: Option<UserRow> = sqlx::query_as(
+        r#"SELECT id, username, status, created_at, status_changed_at FROM "user" WHERE username = $1"#,
+    )
+    .bind(username)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|_| AdminError::internal())?;
+    row.map(UserSummary::from_row).ok_or_else(|| {
         AdminError::not_found(format!("no user named `{username}`")).with_field("username")
     })
 }

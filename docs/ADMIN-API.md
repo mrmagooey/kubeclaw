@@ -152,9 +152,18 @@ Grant `admin:users`.
 
 ### GET /admin/users
 
-Read. List of `{user_id, username, status}`, ordered by username. `status` is `active` or `disabled`. An OIDC user's
-`username` is `oidc:<issuer>:<sub>`. The CLI's `kubeclaw-admin users` prints this list as a bare JSON array of those
-items (all pages merged; it is JSON, not tab-separated text, so a script parses it with `jq`). Every other `kubeclaw-admin` list command prints JSON too.
+Read. List of `{user_id, username, status, created_at, status_changed_at}`, ordered by username. `status` is `active`,
+`disabled` or `pending` (an older CLI prints `pending` verbatim). `created_at` is `null` for users that pre-date
+registration policy (migration 0056 does not backfill); `status_changed_at` is the last status change. An OIDC user's
+`username` is `oidc:<issuer>:<sub>`.
+
+Query filters (compose with `limit`/`cursor`):
+
+- `status=active|disabled|pending`: only users in that status. Anything else (including an empty or differently cased value) is `400 invalid_status` (field `status`), never an unfiltered list.
+- `created_after=<RFC 3339>`: only users created strictly after that instant. Users with a `null` `created_at` never match. An unparseable value is `400 invalid_created_after` (field `created_after`). Percent-encode a `+` offset as `%2B` (a raw `+` arrives as a space and is refused), or use `Z`.
+
+The CLI's `kubeclaw-admin users` (and `users list [--status S] [--created-after T]`) prints this list as a bare JSON array of those
+items (all pages merged; it is JSON, not tab-separated text, so a script parses it with `jq`). `kubeclaw-admin users approve <username>` calls `POST /admin/users/:username/approve` and prints the returned user as JSON. Every other `kubeclaw-admin` list command prints JSON too.
 
 ### POST /admin/users
 
@@ -163,7 +172,7 @@ Admin. Body `{"username": "...", "password": "..."}` (`password` optional: a use
 
 ### GET /admin/users/:username
 
-Read. The user, or `404`.
+Read. The user (same fields as the list items), or `404`.
 
 ### POST /admin/users/:username/password
 
