@@ -55,6 +55,16 @@ pub struct CallMeta {
 /// it. This inverts the `kubeclaw/`-prefixed hook precedent (§6.3): hooks
 /// are hidden from the model, built-ins are offered to it. A built-in still
 /// passes the same grants-and-ceiling intersection as any registry tool.
+/// What a built-in that RETURNS MEDIA to the model needs beyond `call`'s arguments (docs/specs/2026-10-28-v2-attachment-handles.md
+/// A4/A6): the producing call's `tool_use_id`, the turn's side-output state, the provider (to ask what it can read) and the
+/// context window (for the shared document budget).
+pub struct MediaCtx<'a> {
+    pub tool_use_id: &'a str,
+    pub rich: &'a mut super::rich::TurnRichState,
+    pub llm: &'a dyn crate::llm::LlmProvider,
+    pub window: u32,
+}
+
 #[async_trait::async_trait]
 pub trait BuiltinTool: Send + Sync {
     fn name(&self) -> &'static str;
@@ -76,6 +86,18 @@ pub trait BuiltinTool: Send + Sync {
         arguments: serde_json::Value,
         meta: CallMeta,
     ) -> anyhow::Result<serde_json::Value>;
+    /// `call`, with the turn's media side channel. Dispatch calls THIS for every built-in; the default ignores the
+    /// context, so only a built-in that stages media overrides it.
+    async fn call_with_media(
+        &self,
+        ctx: &TurnContext,
+        arguments: serde_json::Value,
+        meta: CallMeta,
+        media: &mut MediaCtx<'_>,
+    ) -> anyhow::Result<serde_json::Value> {
+        let _ = media;
+        self.call(ctx, arguments, meta).await
+    }
 }
 
 pub enum ToolSource {

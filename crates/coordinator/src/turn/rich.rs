@@ -165,7 +165,6 @@ impl TurnRichState {
     }
 
     /// A6: `false` = refused (the fifth read, or the shared document budget); state unchanged.
-    #[allow(dead_code)] // the producer (`read_attachment`) arrives with the built-ins
     pub(crate) fn add_attachment_document(
         &mut self,
         tool_use_id: &str,
@@ -208,7 +207,6 @@ impl TurnRichState {
     }
 
     /// A6: an image read; the existing ten-image / 10 MiB turn caps also apply (`add_model_image`).
-    #[allow(dead_code)] // the producer (`read_attachment`) arrives with the built-ins
     pub(crate) fn add_attachment_image(
         &mut self,
         tool_use_id: &str,
@@ -226,7 +224,6 @@ impl TurnRichState {
 
     /// Drops every staged medium of `tool_use_id` and refunds its caps. Used when a guard hook withholds or replaces a
     /// `read_attachment` result: bytes the guard refused must not reach the model.
-    #[allow(dead_code)] // the producer (`read_attachment`) arrives with the built-ins
     pub(crate) fn discard_tool_media(&mut self, tool_use_id: &str) {
         if let Some(docs) = self.model_documents.remove(tool_use_id) {
             self.attachment_reads = self.attachment_reads.saturating_sub(docs.len());

@@ -49,6 +49,7 @@ pub use llm::{AnthropicProvider, FakeLlm, LlmProvider};
 pub use schedule::{CancelScheduleBuiltin, ListSchedulesBuiltin, ScheduleTurnBuiltin};
 pub use secrets::resolve::{ServiceContext, TurnOrigin};
 pub use task::tools::{CancelTaskBuiltin, ListTasksBuiltin};
+pub use turn::attachment_tools::{ListAttachmentsBuiltin, ReadAttachmentBuiltin};
 pub use turn::read_message::ReadMessageBuiltin;
 pub use turn::{run_turn, OutboundSink, TurnContext, TurnDeps};
 
