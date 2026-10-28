@@ -2822,27 +2822,48 @@ altogether.
   (`cd e2e && cargo test -- --test-threads=1`); the tests are re-runnable by
   design, so a killed test phase does not cost you another bring-up.
   **The gate runner** (`e2e/gate.sh`; spec `docs/specs/2026-10-27-v2-test-speed.md`):
-  `e2e/gate.sh --tier full` runs every file, `e2e/gate.sh --tier smoke` the ten files in
-  `e2e/gate/smoke.txt` plus the no-cluster set, `e2e/gate.sh --tier affected <base-ref>` the files
-  that `e2e/gate/affected.map` maps from the changed paths (the diff against the merge base with
-  `<base-ref>`, untracked files included) plus smoke (anything under `crates/ reference/ conformance/
-  deploy/ e2e/` that no rule matches selects full), and `e2e/gate.sh --tier files <stem>...` exactly
-  the named files. `--dry-run` prints the selection (`GATE_CHANGED_PATHS` overrides the diff), `--out
-  DIR` names the output directory, `--resume DIR` skips every file whose last `summary.txt` line is
-  `ok` or `FLAKY_LOAD` (use it to survive the 2 h shell cap). No-cluster files
-  (`e2e/gate/no-cluster.txt`) run first with no probe; cluster files run one at a time, in name order,
-  after a readiness probe and one load sample (`GATE_MAX_LOAD`, default 16, `0` disables). Statuses:
-  `ok`; `OUTAGE` (the cluster was not ready right after the failure; retried, 3 attempts);
-  `NOT_READY` (the 10 min readiness wait expired: that file and the remaining cluster files are
-  skipped, re-run with `--resume`); `NO_RESULT` (cargo produced no test result, e.g. a build failure;
-  not retried); `FLAKY_LOAD` (failed once with end-of-file load above `GATE_MAX_LOAD`, passed on the
-  one retry: counted as passed and NAMED in the totals and in any completion report); `REAL_FAIL`.
-  A full run also prints each file's seconds against `e2e/gate/baseline-durations.txt`. To add a test
-  file: a file that never contacts the cluster goes in `no-cluster.txt` in the same commit
-  (`gate_selection` fails otherwise); a cluster file must be in `smoke.txt` or named by an
-  `affected.map` rule. The runner never changes the kubectl context. It reaps every recorded
-  `kubectl port-forward` before the first file and after each file, so concurrent ad-hoc e2e runs on
-  the same uid and context are unsupported while a gate runs.
+  - Tiers. `e2e/gate.sh --tier full` runs every file. `e2e/gate.sh --tier smoke` runs the ten files
+    in `e2e/gate/smoke.txt` plus the no-cluster set. `e2e/gate.sh --tier affected <base-ref>` runs
+    the files that `e2e/gate/affected.map` maps from the changed paths (the diff against the merge
+    base with `<base-ref>`, untracked files included); the smoke set is added only when the change
+    selects cluster files (a docs-only change, or an edit to a no-cluster file, selects no smoke),
+    and anything under `crates/ reference/ conformance/ deploy/ e2e/` that no rule matches selects
+    full. `e2e/gate.sh --tier files <stem>...` runs exactly the named files.
+  - Options. `--dry-run` prints the selection (`GATE_CHANGED_PATHS` overrides the diff). `--out DIR`
+    names the output directory. `--resume DIR` skips every file whose last `summary.txt` line is
+    `ok` or `FLAKY_LOAD`; repeat the same `--tier` and arguments with it. It exists to survive the 2 h
+    cap on an agent's shell tool (a limit of the tool, not of the script).
+  - Exit codes. 0 only when every selected file ended `ok` or `FLAKY_LOAD`; 1 otherwise; 2 for a
+    usage or preflight error (unknown stem, bad base-ref, no `cargo`, no `kubectl` when cluster files
+    are selected); 130 on Ctrl-C and 143 on TERM.
+  - Running. No-cluster files (`e2e/gate/no-cluster.txt`) run first with no probe; cluster files run
+    one at a time, in name order, after a readiness probe and one load sample. If the load average
+    is above `GATE_MAX_LOAD` (default 16, tuned for this host; `0` disables) the gate polls every
+    30 s for up to 20 min and then proceeds anyway. Statuses: `ok`; `OUTAGE` (the cluster was not
+    ready right after the failure; retried, 3 attempts); `NOT_READY` (the 10 min readiness wait
+    expired: that file and the remaining cluster files are skipped, re-run with `--resume`);
+    `NO_RESULT` (cargo produced no test result, e.g. a build failure; not retried); `FLAKY_LOAD`
+    (failed once with end-of-file load above `GATE_MAX_LOAD`, passed on the one retry: counted as
+    passed and NAMED in the totals and in any completion report); `REAL_FAIL`. A full run also
+    prints each file's seconds against `e2e/gate/baseline-durations.txt`.
+  - Adding a test file. A file that never contacts the cluster goes in `no-cluster.txt` in the same
+    commit (`gate_selection` fails otherwise); a cluster file must be in `smoke.txt` or named by an
+    `affected.map` rule. The runner never changes the kubectl context.
+  - Concurrency. The runner reaps every recorded `kubectl port-forward` before the first file and
+    after each file, and each test process deletes every pod labelled `kubeclaw.io/e2e-probe-pod`
+    at start, whichever process made it. Concurrent ad-hoc e2e runs on the same uid, context and
+    namespace are therefore unsupported while a gate runs (they lose port-forwards and probe pods).
+  - Which tier for which change. Per task, run the tests and lints of the changed package and its
+    reverse dependencies only; changes to shared foundations (schema/protocol crates, dependency
+    manifests or lockfiles, migrations, startup/wiring code) run the whole workspace. At the end of
+    a cycle, before reporting a feature complete: one full workspace unit+integration run, plus the
+    feature's own e2e, the e2e mapped to the changed paths and the smoke set, that is
+    `e2e/gate.sh --tier affected <base-ref>` plus `e2e/gate.sh --tier files <stem>...` for the
+    feature's own files if they are not already selected. The full gate (`e2e/gate.sh --tier full`)
+    is batched: run it on the integration branch after every few merges or nightly, always before a
+    release or tag, and before merging a feature that changed shared foundations. A failure there
+    is a real regression until disproven; bisect across the batch. A comment-only or docs-only
+    change needs `--tier affected` (which selects only the no-cluster docs tests) or none.
   **Keyring adoption:** `shared_ring()` adopts the cluster's `broker-signing-key` instead of
   reseeding when the annotation `kubeclaw.io/e2e-keyring-generation` on the Secret equals the one on
   both pod templates and both rollouts are complete; otherwise (and via
@@ -2851,21 +2872,22 @@ altogether.
   `capability_user_credentials`) set backend and policy per test and restore once in
   `zz_restore_default_cluster`; every other binary's `ensure_control_plane` heals a drifted cluster
   back to backend `file` with the policy present. **Host seeding and probes:** fixtures are seeded on
-  the host over a port-forward to Postgres (`KUBECLAW_ALLOW_SEED_FIXTURE=1` on the child only), and
-  curl probes run by `exec` in standing pods labelled `kubeclaw.io/e2e-probe-pod` (swept at the
-  start of each process); each process keeps its first probe on the Job path as the pod-creation and
-  NetworkPolicy-admission canary. Five probe files stay on Jobs on purpose: `egress` and
-  `attachments` run concurrent Job pairs whose outcomes are asserted, `cred_positions` and
-  `secret_backends` run one probe per process, and `tunnel` is not a curl image. **Clock skew:**
-  `KUBECLAW_OIDC_CLOCK_SKEW_SECS` (default 60, `0..=300`) is the leeway on an OIDC ID token's
-  `exp`; the e2e overlay sets 5. With the 3m Dex lifetime kept, the Dex-expiry saving is 55 s per
-  waiting test, not 115 s. Measured single-file gate runs (seconds, baseline to after):
-  `secret_backends` 1412 to 772, `capability_user_credentials` 460 to 196,
-  `capability_composition` 471 to 303, `workload_identity` 289 to 160, `public_egress` 206 to 65,
-  `capability_health` 239 to 150, `identity` 407 to 308, `attachments` 194 to 118. The
-  `background_jobs` restart wait stays at 120 s (a 75 s trial saved nothing). Full-gate
-  before/after totals: TASK 9 FILLS THIS SENTENCE. Tiers (CLAUDE.md): per task only the tests for
-  what changed; the workspace run and the full gate once at the end of a cycle.
+  the host over a port-forward to Postgres (`KUBECLAW_ALLOW_SEED_FIXTURE=1` on the child only); the
+  in-pod seed path stays as a canary (`seed_e2e_fixture_in_pod`, used by `audit_admin`). Curl probes
+  run by `exec` in standing pods labelled `kubeclaw.io/e2e-probe-pod`; each process keeps its first
+  probe on the Job path as the pod-creation and NetworkPolicy-admission canary. Five probe files
+  stay on Jobs on purpose: `egress` and `attachments` run concurrent Job pairs whose outcomes are
+  asserted, `cred_positions` and `secret_backends` run one probe per process, and `tunnel` is not a
+  curl image. **Clock skew:** `KUBECLAW_OIDC_CLOCK_SKEW_SECS` (default 60, `0..=300`) is the leeway
+  on an OIDC ID token's `exp`; the e2e overlay sets 5. With the 3m Dex lifetime kept, the
+  Dex-expiry saving is 55 s per waiting test (from the token lifetime plus leeway analysis: the
+  leeway cut only; it would be 115 s had the lifetime also been shortened). Measured single-file
+  gate runs (seconds, baseline to after): `secret_backends` 1412 to 772,
+  `capability_user_credentials` 460 to 196, `capability_composition` 471 to 303,
+  `workload_identity` 289 to 160, `public_egress` 206 to 65, `capability_health` 239 to 150,
+  `identity` 407 to 308-319 (455 once, right after an image rebuild under load), `attachments`
+  194 to 118. The `background_jobs` restart wait stays at 120 s (a 75 s trial saved nothing).
+  Full-gate before/after totals: TASK 9 FILLS THIS SENTENCE.
 - **Pre-build before the e2e test phase, with the right `CC`.** Several e2e
   tests shell out to `cargo build -p kubeclaw-coordinator` *during the run*
   (`support::coordinator_binary`/`store_binary`/`admin_cli_binary`), and that

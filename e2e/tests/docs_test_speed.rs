@@ -24,8 +24,8 @@ fn project_state_documents_the_gate_its_tiers_status_words_and_the_marker() {
         &[
             "e2e/gate.sh --tier full",
             "e2e/gate.sh --tier smoke",
-            "--tier affected",
-            "--tier files",
+            "e2e/gate.sh --tier affected",
+            "e2e/gate.sh --tier files",
             "--resume",
             "--dry-run",
             "e2e/gate/no-cluster.txt",
@@ -61,5 +61,5 @@ fn the_changelog_and_install_document_the_clock_skew_knob() {
 #[test]
 fn the_gate_script_documents_every_tier_and_status_word() {
     let sh = read_norm("e2e/gate.sh");
-    assert_mentions("gate.sh", &sh, &["--tier full", "--tier smoke", "--tier affected", "--tier files", "FLAKY_LOAD", "OUTAGE", "NOT_READY", "REAL_FAIL"]);
+    assert_mentions("gate.sh", &sh, &["--tier full", "--tier smoke", "--tier affected", "--tier files", "FLAKY_LOAD", "OUTAGE", "NOT_READY", "REAL_FAIL", "NO_RESULT", "GATE_MAX_LOAD"]);
 }
