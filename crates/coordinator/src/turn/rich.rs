@@ -1794,12 +1794,23 @@ mod tests {
         s.discard_tool_media("never-seen"); // a no-op
         assert!(s.model_documents().is_empty() && s.model_images().is_empty());
         assert_eq!(s.attachment_reads(), 0);
-        for i in 0..4 {
-            assert!(
-                s.add_attachment_image(&format!("u{i}"), "image/png", PNG),
-                "refunded slots are reusable"
-            );
+        // The ten-image turn cap is refunded too: fill it (2 attachment reads + 8 capability images).
+        let mut s = TurnRichState::default();
+        assert!(s.add_attachment_image("r1", "image/png", PNG));
+        assert!(s.add_attachment_image("r2", "image/png", PNG));
+        for i in 0..MAX_TURN_MODEL_IMAGES - 2 {
+            assert!(s.add_model_image(&format!("cap{i}"), "image/png", PNG));
         }
+        assert!(
+            !s.add_attachment_image("r3", "image/png", PNG),
+            "control: the ten-image cap is full"
+        );
+        s.discard_tool_media("r1");
+        assert_eq!(s.attachment_reads(), 1);
+        assert!(
+            s.add_attachment_image("r3", "image/png", PNG),
+            "the discarded image's slot is refunded"
+        );
     }
 
     #[test]
