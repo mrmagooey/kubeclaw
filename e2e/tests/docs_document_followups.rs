@@ -73,7 +73,7 @@ fn the_server_guide_and_channel_guide_describe_native_delivery() {
         &[
             "A document no capability covers is sent to the model in the provider's own format when the provider can read its type",
             "used to meet that refusal and now reaches the model provider",
-            "later turns see just the `[attachment: ...]` placeholder",
+            "later turns see just the `[attachment att_...: ...]` label",
             "replacement characters",
             TOO_LARGE_FOR_MODEL,
             ATTACHMENTS_TOO_LARGE,

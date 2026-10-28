@@ -318,6 +318,7 @@ re-authorize then dispatch (MCP call or Kubernetes Job) → 10 stream, run
 | Mechanism | Location |
 |---|---|
 | Turn loop | `crates/coordinator/src/turn/mod.rs` |
+| Attachment handles (`att_` + 12 hex, `read_attachment`/`list_attachments`, gateway `GET /v1/attachments/:handle`) | `crates/store/src/attachment_handle.rs`, `crates/coordinator/src/turn/attachment_tools.rs`, `crates/coordinator/src/gateway/attachments.rs` |
 | LLM provider (Anthropic), incl. bounded 429/503/529 retry with backoff before the turn error path | `crates/coordinator/src/llm/anthropic.rs` |
 | Tool list + capability qualification | `crates/coordinator/src/turn/tools.rs` |
 | Hooks | `crates/coordinator/src/turn/hooks.rs` |
@@ -2188,6 +2189,21 @@ Deferred (one line each):
 - Approval notifications (cycle 3 of the programme builds notifications).
 - The audit limiter is per process (a shared limiter would need external state).
 - Policy read before the advisory lock (see above); moving the read under the lock would close it.
+
+### From attachment handles, `docs/specs/2026-10-28-v2-attachment-handles.md`
+
+Accepted risks:
+
+- Group exposure: handles resolve conversation-wide, so every participant's capability can fetch any attachment of the conversation; the audit row records the sending message id.
+- A document read by `read_attachment` is re-sent on every model iteration of its turn (the per-iteration re-send), bounded by the 4-read cap and the shared native document budget; nothing is persisted.
+- A 12 hex handle collision between two files of one conversation fails closed with `ambiguous_handle`.
+- The 5 MiB cap and no range support stand until cycle 4.
+- Gateway downloads are unhooked (`on_tool_result` and guard hooks do not see them); the audit row is the only record.
+- A service-mode token cannot fetch (`no_conversation`).
+- Both built-ins are offered in every conversation to a principal granted them, which adds tool-list noise.
+- The route skips the nested-call budget; the `attachment_fetch` quota bucket is the bound (none seeded).
+- Outbound files are addressable by handle (they have no stored name).
+- An older coordinator reads a manifest with `uses.attachments` as declaring nothing, so register such manifests only after every coordinator is upgraded.
 
 ---
 

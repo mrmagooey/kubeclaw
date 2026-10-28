@@ -2506,6 +2506,21 @@ kubeclaw-admin task cancel <task-id>   # idempotent
   not interleaving with the other replica's turns (risk 189).
 - Existing installs need no change: nothing declares `uses.tasks` until an operator re-`put`s a manifest.
 
+## Operating attachment handles
+
+Every attachment the model sees carries a handle (`att_` + the first 12 hex characters of the file's sha256), and tools can fetch an earlier attachment by it. Design: `docs/specs/2026-10-28-v2-attachment-handles.md`. Author-facing description: the capability author guide, section 5e.
+
+- **Migration.** migration `0057_quota_kind_attachment_fetch.sql` only widens the quota-kind CHECK constraint (no table, column or data change). Handles are derived from stored blobs, so there is no backfill.
+- **Grants.** The model-facing built-ins are `kubeclaw/read_attachment {handle}` and `kubeclaw/list_attachments {}`. A principal sees them only with `invoke` on `tool:kubeclaw/read_attachment` and `tool:kubeclaw/list_attachments`. No grant is seeded (as for `read_message`); grant them to the roles that should have them.
+- **Manifest flag.** `uses.attachments: true` on a tool or capability manifest lets it call `GET /v1/attachments/:handle` on the workload gateway. Existing registrations read as false. It needs a turn- or task-mode delegation: a service-mode token is refused with `no_conversation`. A tool Job with the flag gets `KUBECLAW_DELEGATION_TOKEN` and `KUBECLAW_GATEWAY_URL`.
+- **Quota.** Gateway fetches are charged to quota kind `attachment_fetch`: `kubeclaw-admin quota set --user <name> --kind attachment_fetch` with `--capacity N --refill-per-second S`. Because no bucket is seeded, a named principal is unrestricted until one is set, and the anonymous principal is refused unless a bucket exists. Service principals get no default. A refusal is `429 quota_exceeded` with `Retry-After`.
+- **Audit.** Each fetch writes an `authz_audit` row: resource `attachment:<channel_instance>:<conversation_ref>:<handle>`, verb `read`, via `capability:<n>` or `tool:<n>`, reason `message_id=` followed by the sending message's id on allow and the refusal code on deny. Query with `kubeclaw-admin audit authz --resource attachment:<channel_instance>:<conversation_ref>:<handle>`. The row is written before the bytes are returned; if the write fails the fetch fails with a 500 and serves nothing.
+- **Group exposure.** Handles resolve conversation-wide: in a group conversation every participant's capability can fetch any attachment posted to that conversation, whoever sent it. The audit row records the sending message id. Note that files the assistant delivered in the conversation are also reachable by handle (their name is null). A handle of another conversation behaves like an unknown one, even if the same blob is stored there.
+- **Rollout.** As for `uses.embeddings` and `uses.chat`: roll all coordinators before registering a manifest with `uses.attachments`. `Uses` has `deny_unknown_fields`, so an older coordinator reads the manifest as malformed and fails closed. Rollback: an older coordinator treats a manifest whose `uses` contains `attachments` as declaring nothing at all, so that tool or capability loses ALL its gateway access (llm, embeddings and chat too) until it is re-registered without the field.
+- **Behaviour change.** The label the model sees for an attachment is now `[attachment att_<12 hex>: <name>, <mime>, <n> bytes]`, and the placeholder for a binary file in a tool result is `[tool file: <mime>, <n> bytes]` (was `[attachment: ...]`). Anything that matches on the old text must change.
+- **Limitations.** Blobs are at most 5 MiB, returned in one response with no range support. Gateway downloads are not seen by `on_tool_result` or guard hooks (the audit row is the record). A document read by `read_attachment` is re-sent on every model iteration of its turn (bounded by the 4-read cap and the shared native document budget; nothing is persisted). Two different files of one conversation whose handles collide fail closed with `ambiguous_handle`.
+- Existing installs need no change: nothing uses handles until an operator grants the built-ins or registers a manifest with `uses.attachments`.
+
 ## Operating background tool Jobs (G5c)
 
 A registry tool whose manifest carries `background: {"deadline_seconds": N}` runs as a detached Kubernetes Job that
