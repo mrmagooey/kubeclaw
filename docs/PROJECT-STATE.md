@@ -2845,7 +2845,9 @@ altogether.
     `NO_RESULT` (cargo produced no test result, e.g. a build failure; not retried); `FLAKY_LOAD`
     (failed once with end-of-file load above `GATE_MAX_LOAD`, passed on the one retry: counted as
     passed and NAMED in the totals and in any completion report); `REAL_FAIL`. A full run also
-    prints each file's seconds against `e2e/gate/baseline-durations.txt`.
+    prints each file's seconds against `e2e/gate/baseline-durations.txt` (lines `<seconds> <stem>
+    <tests>`; refreshed from the measured run below, so a regression shows as a positive delta;
+    the pre-change figures are kept in the measurement paragraph and the spec).
   - Adding a test file. A file that never contacts the cluster goes in `no-cluster.txt` in the same
     commit (`gate_selection` fails otherwise); a cluster file must be in `smoke.txt` or named by an
     `affected.map` rule. The runner never changes the kubectl context.
@@ -2889,7 +2891,12 @@ altogether.
   `workload_identity` 289 to 160, `public_egress` 206 to 65, `capability_health` 239 to 150,
   `identity` 407 to 308-319 (455 once, right after an image rebuild under load), `attachments`
   194 to 118. The `background_jobs` restart wait stays at 120 s (a 75 s trial saved nothing).
-  Full-gate before/after totals: TASK 9 FILLS THIS SENTENCE.
+  **Test speed, measured (v2 test-speed branch @ f5ef37a4, `e2e/gate.sh --tier full`):** baseline 8750 s
+  of test time (101 files, 484 passed / 0 failed / 3 ignored) plus at least 100 min of per-file
+  host-quiet waits in the old scratchpad runner; after: 5930 s of test time (106 files, 560 passed /
+  0 failed / 3 ignored) in 5981 s wall, with no per-file waits on a quiet host. Largest movers:
+  `secret_backends` 1412 -> 762 s, `capability_user_credentials` 460 -> 193, `identity` 407 -> 310,
+  `background_jobs` 530 -> 442, `capability_health` 239 -> 132. FLAKY_LOAD files of the run: none.
 - **Pre-build before the e2e test phase, with the right `CC`.** Several e2e
   tests shell out to `cargo build -p kubeclaw-coordinator` *during the run*
   (`support::coordinator_binary`/`store_binary`/`admin_cli_binary`), and that

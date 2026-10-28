@@ -44,8 +44,11 @@ fn project_state_documents_the_gate_its_tiers_status_words_and_the_marker() {
             "BACKEND_OWNER_BINARIES",
             "KUBECLAW_OIDC_CLOCK_SKEW_SECS",
             "docs/specs/2026-10-27-v2-test-speed.md",
+            "Test speed, measured",
+            "FLAKY_LOAD files of the run",
         ],
     );
+    assert!(!doc.contains("TASK 9 FILLS"), "PROJECT-STATE.md still carries the Task 9 placeholder");
 }
 
 #[test]
