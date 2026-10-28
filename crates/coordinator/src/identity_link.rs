@@ -552,6 +552,79 @@ async fn run_attempt(
 mod tests {
     use super::*;
 
+    struct NullSink;
+    #[async_trait::async_trait]
+    impl crate::turn::OutboundSink for NullSink {
+        fn bind_turn(&self, _t: &str, _i: &str) {}
+        async fn send_start(&self, _t: &str, _c: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn send_chunk(&self, _t: &str, _d: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn send_end(
+            &self,
+            _t: &str,
+            _text: &str,
+            _error: Option<String>,
+            _rich: crate::turn::OutboundRich,
+        ) -> anyhow::Result<crate::RouteOutcome> {
+            Ok(crate::RouteOutcome::Delivered)
+        }
+    }
+
+    fn test_turn_deps(pool: &sqlx::PgPool) -> TurnDeps {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        TurnDeps {
+            services: Default::default(),
+            background: Arc::new(crate::task::background::BackgroundJobs::new(
+                crate::config::BackgroundConfig::default(),
+            )),
+            pool: pool.clone(),
+            policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
+            llm: Arc::new(crate::llm::FakeLlm::scripted(vec![])),
+            jobs: Arc::new(crate::jobs::FakeJobRunner::new(HashMap::new())),
+            outbound: Arc::new(NullSink),
+            builtins: vec![],
+            capabilities: Arc::new(crate::capability::FakeCapability::new(
+                vec![],
+                HashMap::new(),
+            )),
+            keyring: None,
+            capability_token_ttl: std::time::Duration::from_secs(60),
+            identity_token_max_bytes: crate::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
+            model: "m".into(),
+            context_window_tokens: 200_000,
+            default_system_prompt: None,
+            live_turns: Default::default(),
+            turn_control: Default::default(),
+            oidc: None,
+            admin_oidc_audience: None,
+            matrix: None,
+            signed_webhook: None,
+            health: crate::capability::health::CapabilityHealth::disabled(),
+        }
+    }
+
+    /// R11: a pending human is not an eligible link requester; an active, granted human is (control).
+    #[tokio::test]
+    async fn a_pending_user_is_not_an_eligible_link_requester() {
+        use kubeclaw_test_support::fixtures::{grant_role, insert_user};
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        let deps = test_turn_deps(&pool);
+        let active = insert_user(&pool, "link-a", None, "active").await;
+        let pending = insert_user(&pool, "link-p", None, "pending").await;
+        for u in [active, pending] {
+            grant_role(&pool, "user", &u.to_string(), IDENTITY_LINK_RESOURCE).await;
+        }
+        assert!(requester_eligible(&deps, active).await, "control: active + granted");
+        assert!(
+            !requester_eligible(&deps, pending).await,
+            "pending is refused even with the grant"
+        );
+    }
+
     #[test]
     fn the_shape_matcher_intercepts_codes_and_nothing_else() {
         assert_eq!(

@@ -378,7 +378,7 @@ pub async fn erase_user_route(
     if status != "disabled" {
         return Err(AdminError::conflict(
             "user_not_disabled",
-            "disable the user first (POST /admin/users/:username/disable), then erase",
+            "disable the user first (POST /admin/users/:username/disable; for a pending user this is the reject action), then erase",
         )
         .with_field("username"));
     }

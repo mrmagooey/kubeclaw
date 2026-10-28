@@ -638,6 +638,51 @@ async fn oidc_admin_login_refuses_a_disabled_account_and_allows_it_again_once_re
     );
 }
 
+/// R11: an EXISTING user who is `pending` is refused OIDC admin login with the generic error; the same token logs in
+/// once the row is `active` (positive control before and after).
+#[tokio::test]
+async fn oidc_admin_login_refuses_an_existing_pending_account_until_it_is_active() {
+    use kubeclaw_coordinator::auth::{Authenticator, Credentials, OidcAuthenticator, Principal};
+
+    let (pool, _container) = test_pool().await;
+    let (private, public) = rsa_keypair();
+    let (_server, verifier) = verifier_with_jwks(vec![jwk_json("kid-a", &public)]).await;
+    let authenticator = OidcAuthenticator::new(std::sync::Arc::new(verifier), pool.clone());
+    let token = sign(&private, "kid-a", &good_claims());
+
+    let Principal::User(id) = authenticator
+        .authenticate(&Credentials::Oidc {
+            id_token: token.clone(),
+        })
+        .await
+        .expect("control: first login (open policy) provisions an active account");
+
+    sqlx::query(r#"UPDATE "user" SET status = 'pending' WHERE id = $1"#)
+        .bind(id.0)
+        .execute(&pool)
+        .await
+        .expect("make the account pending");
+    let refused = authenticator
+        .authenticate(&Credentials::Oidc {
+            id_token: token.clone(),
+        })
+        .await;
+    assert!(
+        refused.is_err(),
+        "a pending account must be refused even with a cryptographically valid token"
+    );
+
+    sqlx::query(r#"UPDATE "user" SET status = 'active' WHERE id = $1"#)
+        .bind(id.0)
+        .execute(&pool)
+        .await
+        .expect("activate the account");
+    let allowed = authenticator
+        .authenticate(&Credentials::Oidc { id_token: token })
+        .await;
+    assert!(allowed.is_ok(), "once active the same token logs in: {allowed:?}");
+}
+
 // -- #62: the JWKS cache has a lifetime, so a revoked key stops verifying --
 
 mod jwks_lifetime {

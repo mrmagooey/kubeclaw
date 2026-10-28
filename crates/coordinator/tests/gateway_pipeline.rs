@@ -3506,6 +3506,37 @@ async fn a_disabled_original_principal_gets_no_callee_token() {
     assert_eq!(rec.calls().len(), dialled, "the callee must not be dialled");
 }
 
+/// R11: the pending twin of the disabled-principal refusal. A `pending` original principal is denied by `authorize()`
+/// (positive `status = 'active'`), audited, and the callee is never dialled.
+#[tokio::test]
+async fn a_pending_original_principal_gets_no_callee_token() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
+    let _live = gw.live.register("t1").unwrap();
+    assert_eq!(
+        call(&gw, &tok, "rag__lookup").await.0,
+        200,
+        "positive control"
+    );
+    let dialled = rec.calls().len();
+    sqlx::query(r#"UPDATE "user" SET status = 'pending' WHERE id = $1"#)
+        .bind(user)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    let (s, v) = call(&gw, &tok, "rag__lookup").await;
+    assert_eq!(s, 403, "{v}");
+    assert!(msg(&v).starts_with("not_permitted"), "{v}");
+    let reason: String = sqlx::query_scalar(
+        "SELECT reason FROM authz_audit WHERE principal = $1 AND resource = 'capability:rag' AND verdict = 'deny' ORDER BY id DESC LIMIT 1")
+        .bind(user).fetch_one(&gw.pool).await.unwrap();
+    assert!(
+        reason.contains("disabled"),
+        "the deny row records the refusal: {reason}"
+    );
+    assert_eq!(rec.calls().len(), dialled, "the callee must not be dialled");
+}
+
 #[tokio::test]
 async fn tools_list_tokens_stay_claim_free_even_for_a_declaring_callee() {
     let (gw, rec) = start_mcp(

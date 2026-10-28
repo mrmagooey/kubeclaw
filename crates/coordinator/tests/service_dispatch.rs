@@ -366,6 +366,51 @@ async fn an_owned_service_needs_an_admitting_policy_and_is_not_marked_template()
     );
 }
 
+/// R11: a PENDING user (registration `approval` mode, not yet approved) is never minted a per-user credential, for an
+/// owned service or an operator template. Active control first, in the same test.
+#[tokio::test]
+async fn a_pending_user_is_never_minted_a_per_user_credential() {
+    let w = world().await;
+    let alice = insert_user(&w.pool, "alice").await.0;
+    let mine = w
+        .service("mine", Some(alice), "per_user", "active", None)
+        .await;
+    seed_user_secret(&w.pool, alice, &mine.to_string()).await;
+    let tmpl = w
+        .service("crm", None, "per_user", "active", None)
+        .await;
+    seed_user_secret(&w.pool, alice, &tmpl.to_string()).await;
+    let c = ctx(policy("*.acme.test"));
+    let deps = ResolveDeps::new(&w.pool, &c);
+    assert!(
+        resolve_user_service(&deps, alice, &direct(), "mine", &[])
+            .await
+            .is_ok(),
+        "control: an active user resolves their own service"
+    );
+    assert!(
+        resolve_named(&deps, alice, &direct(), "crm").await.unwrap().is_some(),
+        "control: an active user resolves the template"
+    );
+    sqlx::query(r#"UPDATE "user" SET status = 'pending' WHERE id = $1"#)
+        .bind(alice)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        resolve_user_service(&deps, alice, &direct(), "mine", &[]).await,
+        Err(ResolveError::Unavailable {
+            name: "mine".to_string()
+        })
+    );
+    assert_eq!(
+        resolve_named(&deps, alice, &direct(), "crm").await,
+        Err(ResolveError::Unavailable {
+            name: "crm".to_string()
+        })
+    );
+}
+
 /// P4 (coordinator half): the descriptor names the TURN principal and only that principal's key makes a service keyed; another user's
 /// key never counts.
 #[tokio::test]

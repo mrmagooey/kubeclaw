@@ -330,6 +330,31 @@ async fn consistency_and_principal_refusals() {
     assert_eq!(denied, 1, "the refusal is audited, via the TOOL");
 }
 
+/// R11: the pending twin of the disabled refusal above. A job delegation whose ORIGINAL principal is `pending` is
+/// refused `principal_disabled` (the task-mode check is the positive `principal_is_active`), and the refusal is audited.
+#[tokio::test]
+async fn a_pending_original_principal_is_refused_a_job_delegation() {
+    let up = mock_upstream_ok().await;
+    let gw = world(None, &up.uri()).await;
+    let id = new_job(&gw, "slow").await;
+    assert_eq!(
+        messages(&gw, &job_token(&gw, "slow", id, None)).await.0,
+        200,
+        "control: active principal admitted"
+    );
+    sqlx::query(r#"UPDATE "user" SET status = 'pending' WHERE id = $1"#)
+        .bind(gw.user)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    let (s, b) = messages(&gw, &job_token(&gw, "slow", id, None)).await;
+    assert_eq!(s, 403, "{b}");
+    assert_eq!(gateway_code(&b), "principal_disabled", "{b}");
+    let denied: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND via = 'tool:slow' AND verdict = 'deny' AND reason LIKE 'principal_disabled%'")
+        .bind(gw.user).fetch_one(&gw.pool).await.unwrap();
+    assert_eq!(denied, 1, "the refusal is audited, via the TOOL");
+}
+
 #[tokio::test]
 async fn a_same_named_capability_neither_admits_nor_refuses_a_job_task_token() {
     // Round-3 (e): admission for source='job' NEVER consults svc:<name>.

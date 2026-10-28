@@ -821,3 +821,53 @@ async fn two_concurrent_confirms_link_exactly_once_and_the_sweep_takes_a_lapsed_
     );
     assert!(take_all_lapsed(&pool).await.unwrap().is_empty());
 }
+
+/// R11: the pending twin of the disabled-requester refusal. A requester who goes `pending` after `start_redemption`
+/// cannot be confirmed and no `identity` row appears; the same flow for an active requester links (control).
+#[tokio::test]
+async fn a_pending_requester_cannot_be_confirmed() {
+    let (pool, _g, req) = pool_with_instance().await;
+    for (subject, make_pending) in [("aci-ok", false), ("aci-pending", true)] {
+        let code = issue(&pool, "dev", subject, req, "web-e2e")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            start_redemption(
+                &pool,
+                "dev",
+                subject,
+                &code_hash("dev", subject, &code),
+                "dm",
+                true,
+                true
+            )
+            .await
+            .unwrap(),
+            Step1::Prompt(_)
+        ));
+        if make_pending {
+            sqlx::query(r#"UPDATE "user" SET status = 'pending' WHERE id = $1"#)
+                .bind(req)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let step = confirm(&pool, "dev", subject, "dm", Some("fp")).await.unwrap();
+        let linked: i64 = sqlx::query_scalar("SELECT count(*) FROM identity WHERE subject = $1")
+            .bind(subject)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        if make_pending {
+            assert!(
+                matches!(step, Step2::NoPending | Step2::Refused(_)),
+                "a pending requester cannot link a device: {step:?}"
+            );
+            assert_eq!(linked, 0);
+        } else {
+            assert!(matches!(step, Step2::Linked { .. }), "control: {step:?}");
+            assert_eq!(linked, 1, "control: the identity row is visible to this query");
+        }
+    }
+}

@@ -677,6 +677,24 @@ async fn deny_case_deactivated_principal() {
 }
 
 #[tokio::test]
+async fn deny_case_pending_principal() {
+    let (pool, _db) = test_pool().await;
+    let (principal, _channel, schedule_id) = due_schedule_fixture(&pool).await;
+    sqlx::query(r#"UPDATE "user" SET status = 'pending' WHERE id = $1"#)
+        .bind(principal.0)
+        .execute(&pool)
+        .await
+        .expect("make the principal pending");
+    let deps = Arc::new(test_deps(pool.clone()));
+
+    let outcome = fire_now(&deps, schedule_id).await;
+    assert!(matches!(outcome, FireOutcome::Denied(_)));
+    let resource = schedule_resource(schedule_id);
+    assert!(deny_audit_row_exists(&pool, principal, &resource).await);
+    assert!(schedule_failed_reason(&pool, schedule_id).await.is_some());
+}
+
+#[tokio::test]
 async fn deny_case_deleted_channel_instance() {
     let (pool, _db) = test_pool().await;
     let (principal, channel, schedule_id) = due_schedule_fixture(&pool).await;

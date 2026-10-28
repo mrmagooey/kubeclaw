@@ -488,6 +488,17 @@ async fn set_owner_binds_a_null_conversation_once() {
         reqwest::StatusCode::UNPROCESSABLE_ENTITY,
         "a disabled user cannot own"
     );
+    sqlx::query(
+        r#"INSERT INTO "user" (username, status, kind) VALUES ('waiting', 'pending', 'human')"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        put(id.to_string(), "waiting").await.status(),
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+        "a pending user cannot own"
+    );
     assert_eq!(
         put(id.to_string(), "ghost").await.status(),
         reqwest::StatusCode::NOT_FOUND
