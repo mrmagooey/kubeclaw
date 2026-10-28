@@ -544,6 +544,11 @@ fn slash_tools_list() -> Value {
                 "inputSchema": {"type":"object","properties":{"input":{}},"required":["input"]}
             },
             {
+                "name": "fetch_attachment",
+                "description": "Fetches an attachment of this conversation by handle through the workload gateway's GET /v1/attachments/:handle using this call's delegation (the manifest must declare uses.attachments); reports its type, length and sha256.",
+                "inputSchema": {"type":"object","properties":{"handle":{"type":"string"}},"required":["handle"]}
+            },
+            {
                 "name": "whoami",
                 "description": "Returns, as JSON, the principal claims this call's identity token carried (whatever this capability's manifest declared and the channel allowed).",
                 "inputSchema": {"type": "object"}
@@ -909,6 +914,42 @@ async fn embed(state: &AppState, delegation: Option<String>, arguments: &Value) 
     })
 }
 
+/// `fetch_attachment`: GETs the gateway's `/v1/attachments/:handle` with this call's delegation and reports what arrived
+/// (`fetched <content-type> <len> sha256=<hex>`). A vehicle for the interface only: no parsing, no summarising.
+async fn fetch_attachment(state: &AppState, delegation: Option<String>, arguments: &Value) -> Value {
+    use sha2::Digest;
+    let Some(token) = delegation else {
+        return error_result("no delegation token on this call (does the manifest declare uses.attachments?)".into());
+    };
+    let Some(handle) = arguments.get("handle").and_then(Value::as_str) else {
+        return error_result("handle is required".into());
+    };
+    if handle.is_empty() || !handle.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return error_result("handle must be the att_... token, nothing else".into());
+    }
+    let resp = match state
+        .http
+        .get(format!("{}/v1/attachments/{handle}", state.gateway_url))
+        .header("x-kubeclaw-delegation", &token)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return error_result(format!("gateway unreachable: {e}")),
+    };
+    let status = resp.status();
+    let content_type = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("?").to_string();
+    let bytes = match resp.bytes().await {
+        Ok(b) => b,
+        Err(e) => return error_result(format!("gateway {}: unreadable body: {e}", status.as_u16())),
+    };
+    if !status.is_success() {
+        let snippet: String = String::from_utf8_lossy(&bytes).chars().take(200).collect();
+        return error_result(format!("gateway {}: {snippet}", status.as_u16()));
+    }
+    json!({"content": [{"type": "text", "text": format!("fetched {content_type} {} sha256={:x}", bytes.len(), sha2::Sha256::digest(&bytes))}], "isError": false})
+}
+
 /// `chat`: calls the workload gateway's `POST /v1/chat/completions` (non-streaming) and returns the
 /// reply. FAILS CLOSED: only a 2xx carrying a non-empty string `model` and a non-empty string
 /// `choices[0].message.content` yields a reply; anything else is an `isError` result naming the defect.
@@ -1022,7 +1063,7 @@ async fn mcp_handler(
         }
     }
 
-    if method == "tools/call" && (tool == "embed" || tool == "chat") {
+    if method == "tools/call" && (tool == "embed" || tool == "chat" || tool == "fetch_attachment") {
         let delegation = headers
             .get("x-kubeclaw-delegation")
             .and_then(|v| v.to_str().ok())
@@ -1030,6 +1071,8 @@ async fn mcp_handler(
         let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
         let result = if tool == "embed" {
             embed(&state, delegation, &arguments).await
+        } else if tool == "fetch_attachment" {
+            fetch_attachment(&state, delegation, &arguments).await
         } else {
             chat(&state, delegation, &arguments).await
         };
@@ -2631,5 +2674,35 @@ mod tests {
         // a meta-only call (no header) still reports what arrived, marking the header absent
         let meta_only = json!({"_echo_user_credentials_header": false, "_meta": {"kubeclaw/user_services": {"g": "u"}}});
         assert_eq!(credentials_report(&meta_only).unwrap()["header"], "absent");
+    }
+
+    #[tokio::test]
+    async fn fetch_attachment_gets_the_gateway_route_with_the_delegation_and_reports_the_bytes_it_received() {
+        use sha2::Digest;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/v1/attachments/att_0123456789ab"))
+            .and(wiremock::matchers::header("x-kubeclaw-delegation", "TOK"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_raw(b"hello pdf".to_vec(), "application/pdf"))
+            .mount(&server)
+            .await;
+        let state = embed_state(&server.uri());
+        let r = fetch_attachment(&state, Some("TOK".into()), &json!({"handle": "att_0123456789ab"})).await;
+        let want = format!("fetched application/pdf 9 sha256={:x}", sha2::Sha256::digest(b"hello pdf"));
+        assert_eq!(r["content"][0]["text"], want);
+        assert_eq!(r["isError"], false);
+        // Refusals are reported with the gateway's status and message, never as a success.
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_json(json!({"type": "error", "error": {"type": "not_found_error", "message": "attachment_not_found: no attachment with this handle in this conversation"}})))
+            .mount(&server)
+            .await;
+        let r = fetch_attachment(&embed_state(&server.uri()), Some("TOK".into()), &json!({"handle": "att_000000000000"})).await;
+        assert_eq!(r["isError"], true);
+        assert!(r["content"][0]["text"].as_str().unwrap().contains("gateway 404") && r["content"][0]["text"].as_str().unwrap().contains("attachment_not_found"));
+        // No delegation, a missing or path-like handle: errors, no request.
+        for (d, a) in [(None, json!({"handle": "att_0123456789ab"})), (Some("TOK".to_string()), json!({})), (Some("TOK".to_string()), json!({"handle": "../x"}))] {
+            assert_eq!(fetch_attachment(&state, d, &a).await["isError"], true);
+        }
     }
 }

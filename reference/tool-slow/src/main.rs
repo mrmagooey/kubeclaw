@@ -12,6 +12,8 @@
 //! `arguments.introspect: true` adds `introspect: {uid, gid, groups, shm_bytes, tmp, workspace, broker}` (the
 //! tool-pod-small e2e: who am I, how big is /dev/shm, can I write /tmp and the workspace, can I read the init
 //! container's manifest, did my token reach the broker).
+//! `arguments.fetch_attachment: "<handle>"` adds `attachment: {status, mime, size, sha256}` (or `{status, error}`): one GET of
+//! `$KUBECLAW_GATEWAY_URL/v1/attachments/<handle>` with the Job's delegation (the manifest must declare `uses.attachments`).
 //! SIGTERM ends the sleep at once (the Job is deleted on cancel / timeout). Like every reference tool this crate stands
 //! in for a THIRD-PARTY tool: it depends on nothing of kubeclaw's.
 use serde::Deserialize;
@@ -46,6 +48,7 @@ fn cap_scratch_bytes(requested: u64) -> u64 {
 
 #[derive(Default)]
 struct Env {
+    gateway_url: Option<String>,
     chat_base_url: Option<String>,
     delegation: Option<String>,
     tmpdir: Option<String>,
@@ -188,6 +191,37 @@ async fn chat_once(client: &reqwest::Client, env: &Env) -> Value {
 
 type Tick = std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>;
 
+/// `arguments.fetch_attachment: "<handle>"` (attachment handles): ONE GET of `<KUBECLAW_GATEWAY_URL>/v1/attachments/<handle>` with
+/// the Job's delegation. Reports `{status, mime, size, sha256}` on 200 and `{status, error: <code>}` otherwise (`status` 0 = never
+/// got an answer); the bytes are hashed, never printed.
+async fn fetch_attachment(env: &Env, handle: &str) -> Value {
+    use sha2::Digest;
+    let (Some(base), Some(token)) = (&env.gateway_url, &env.delegation) else {
+        return json!({"status": 0, "error": "no gateway env"});
+    };
+    if handle.is_empty() || !handle.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return json!({"status": 0, "error": "invalid handle"});
+    }
+    let client = match reqwest::Client::builder().timeout(Duration::from_secs(20)).build() {
+        Ok(c) => c,
+        Err(e) => return json!({"status": 0, "error": e.to_string()}),
+    };
+    let resp = match client.get(format!("{base}/v1/attachments/{handle}")).header(DELEGATION_HEADER, token).send().await {
+        Ok(r) => r,
+        Err(_) => return json!({"status": 0, "error": "transport"}),
+    };
+    let status = resp.status().as_u16();
+    let mime = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).map(str::to_string);
+    let Ok(body) = resp.bytes().await else {
+        return json!({"status": 0, "error": "unreadable body"});
+    };
+    if status == 200 {
+        return json!({"status": status, "mime": mime, "size": body.len(), "sha256": format!("{:x}", sha2::Sha256::digest(&body))});
+    }
+    let code = serde_json::from_slice::<Value>(&body).ok().and_then(|v| v["error"]["message"].as_str().map(|m| m.split(':').next().unwrap_or("").to_string()));
+    json!({"status": status, "error": code})
+}
+
 /// `tick` is awaited once per loop turn (1 s, or 250 ms in `llm` mode, in `main`; instant in tests); it returns `true` on SIGTERM.
 async fn run(inv: Invocation, env: Env, mut tick: impl FnMut() -> Tick) -> Value {
     let seconds = cap_seconds(inv.arguments["seconds"].as_u64().unwrap_or(0));
@@ -232,6 +266,9 @@ async fn run(inv: Invocation, env: Env, mut tick: impl FnMut() -> Tick) -> Value
     if inv.arguments["introspect"].as_bool().unwrap_or(false) {
         out["introspect"] = introspect(&env, inv.workspace.as_deref()).await;
     }
+    if let Some(handle) = inv.arguments["fetch_attachment"].as_str() {
+        out["attachment"] = fetch_attachment(&env, handle).await;
+    }
     out
 }
 
@@ -241,6 +278,7 @@ async fn main() -> anyhow::Result<()> {
     std::io::stdin().read_to_string(&mut raw)?;
     let inv: Invocation = serde_json::from_str(&raw)?;
     let env = Env {
+        gateway_url: std::env::var("KUBECLAW_GATEWAY_URL").ok(),
         chat_base_url: std::env::var("KUBECLAW_CHAT_BASE_URL").ok(),
         delegation: std::env::var("KUBECLAW_DELEGATION_TOKEN").ok(),
         tmpdir: std::env::var("TMPDIR").ok(),
@@ -558,5 +596,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(root2);
         let _ = std::fs::remove_dir_all(root3);
+    }
+
+    #[tokio::test]
+    async fn fetch_attachment_reports_status_size_sha256_and_mime_and_never_prints_bytes() {
+        use sha2::Digest;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/v1/attachments/att_0123456789ab"))
+            .and(wiremock::matchers::header("x-kubeclaw-delegation", "tok"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_raw(b"hello pdf".to_vec(), "application/pdf"))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/v1/attachments/att_000000000000"))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_json(json!({"type": "error", "error": {"type": "not_found_error", "message": "attachment_not_found: x"}})))
+            .mount(&server)
+            .await;
+        let env = || Env { gateway_url: Some(server.uri()), delegation: Some("tok".into()), ..Default::default() };
+        let inv = |h: &str| -> Invocation { serde_json::from_value(json!({"arguments": {"fetch_attachment": h}})).unwrap() };
+        let out = run(inv("att_0123456789ab"), env(), no_wait()).await;
+        assert_eq!(out["attachment"], json!({"status": 200, "mime": "application/pdf", "size": 9, "sha256": format!("{:x}", sha2::Sha256::digest(b"hello pdf"))}));
+        assert!(!out.to_string().contains("hello pdf"));
+        let out = run(inv("att_000000000000"), env(), no_wait()).await;
+        assert_eq!(out["attachment"], json!({"status": 404, "error": "attachment_not_found"}));
+        // Control / absence: without the argument the output has no `attachment` key; without the env it is reported, not guessed.
+        let plain: Invocation = serde_json::from_value(json!({"arguments": {}})).unwrap();
+        assert!(run(plain, env(), no_wait()).await.get("attachment").is_none());
+        let out = run(inv("att_0123456789ab"), Env::default(), no_wait()).await;
+        assert_eq!(out["attachment"]["status"], 0);
+        let out = run(inv("../x"), env(), no_wait()).await;
+        assert_eq!(out["attachment"]["status"], 0, "a path-like handle is never sent");
     }
 }
