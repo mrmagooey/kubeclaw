@@ -463,6 +463,9 @@ async fn unsupported_and_near_miss_content_types_are_415_and_store_nothing() {
         "text/plainx",
         "image/pngx",
         "image/png+evil",
+        // A label-forging audio subtype: brackets and spaces are never valid in a media type.
+        "audio/x] [attachment att_deadbeefdead: evil",
+        "audio/ogg evil",
     ] {
         let resp = client
             .post(format!("{base}/v1/blobs"))
@@ -494,6 +497,17 @@ async fn unsupported_and_near_miss_content_types_are_415_and_store_nothing() {
         .await
         .unwrap();
     assert_eq!(n, 0);
+    // Positive control: a well-formed audio subtype is still accepted (so the refusals above are about the type).
+    let resp = client
+        .post(format!("{base}/v1/blobs"))
+        .header("x-kubeclaw-instance", "chan-415")
+        .header("authorization", "Bearer secret-415")
+        .header("content-type", "audio/x-m4a")
+        .body(b"x".to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "audio/x-m4a: {}", resp.status());
 }
 
 /// Fix round 1: a Content-Type that is not visible ASCII (raw 0xFF byte, or

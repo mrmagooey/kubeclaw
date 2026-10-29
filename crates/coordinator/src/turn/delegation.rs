@@ -119,6 +119,10 @@ mod tests {
                 chat: true,
                 ..Default::default()
             },
+            Uses {
+                attachments: true,
+                ..Default::default()
+            },
         ] {
             let tok = turn_delegation(
                 &ring,

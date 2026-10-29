@@ -10,7 +10,8 @@ use kubeclaw_coordinator::config::JobRunnerKind;
 use kubeclaw_coordinator::{
     admin_router, AdminState, AnthropicProvider, BlobState, CancelScheduleBuiltin,
     CancelTaskBuiltin, CapabilityClient, ConnectionRegistry, CoordinatorConfig, HttpMcpClient,
-    JobRunner, K8sJobRunner, ListSchedulesBuiltin, ListTasksBuiltin, LlmProvider,
+    JobRunner, K8sJobRunner, ListAttachmentsBuiltin, ListSchedulesBuiltin, ListTasksBuiltin,
+    LlmProvider, ReadAttachmentBuiltin,
     LocalAuthenticator, MatrixVerifier, ReadMessageBuiltin, RegistryOutboundSink,
     ScheduleTurnBuiltin, TurnDeps,
 };
@@ -643,6 +644,8 @@ async fn run_server_inner(
             policy.clone(),
             context_window_tokens,
         )),
+        Arc::new(ReadAttachmentBuiltin::new(pool.clone())),
+        Arc::new(ListAttachmentsBuiltin::new(pool.clone())),
         Arc::new(kubeclaw_coordinator::identity_link::LinkDeviceBuiltin::new(
             pool.clone(),
             policy.clone(),

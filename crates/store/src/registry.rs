@@ -43,6 +43,10 @@ pub struct Uses {
     /// serialised JSONB when false, so manifests that do not declare it are unchanged.
     #[serde(default, skip_serializing_if = "is_false")]
     pub chat: bool,
+    /// May fetch the attachments of the conversation it acts for through `GET /v1/attachments/:handle` (attachment
+    /// handles, A13). Omitted from the serialised JSONB when false, so manifests that do not declare it are unchanged.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub attachments: bool,
     /// May report background tasks through `_meta["kubeclaw/task"]` (G5b). Capability manifests only
     /// (the tool schema refuses it). Omitted from the serialised JSONB when false. NOT a gateway target,
     /// so `is_empty` ignores it: declaring `tasks` alone mints no turn delegation (spec R4).
@@ -57,8 +61,9 @@ fn is_false(b: &bool) -> bool {
 }
 
 impl Uses {
+    /// `attachments` counts (it is a gateway target); `tasks` does not.
     pub fn is_empty(&self) -> bool {
-        !self.llm && !self.embeddings && !self.chat && self.capabilities.is_empty()
+        !self.llm && !self.embeddings && !self.chat && !self.attachments && self.capabilities.is_empty()
     }
 }
 

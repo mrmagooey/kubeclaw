@@ -371,3 +371,6 @@ code.
   confirmed as-shipped in `turn/workspace.rs`, not simplified to a
   bare refusal.
 
+## Amendment (attachment handles, 2026-10-28)
+
+A3 ("never earlier turns") now has a second route for earlier attachments: handles through the workload gateway (`GET /v1/attachments/:handle`, manifest flag `uses.attachments`). A12's fixed description sentence is unchanged. A13 ("earlier turn's attachments" out of scope) is delivered by `docs/specs/2026-10-28-v2-attachment-handles.md`. As before, the workspace frame is unchanged: it still holds only the current message's attachments.

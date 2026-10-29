@@ -29,25 +29,25 @@ crates/store/migrations/* @full
 crates/coordinator/src/config.rs @full
 crates/coordinator/src/lib.rs @full
 crates/coordinator/src/bin/* @full
-crates/store/src/* registry registry_authz_dod identity principal_lifecycle audit_admin quota_admin user_disable conversation_ownership background_tasks schedule_lifecycle group_admin unverified_ceiling tool_approval triage_batch_a registration_policy
+crates/store/src/* registry registry_authz_dod identity principal_lifecycle audit_admin quota_admin user_disable conversation_ownership background_tasks schedule_lifecycle group_admin unverified_ceiling tool_approval triage_batch_a registration_policy attachment_handles
 crates/policy/* registry registry_authz_dod identity principal_lifecycle audit_admin quota_admin user_disable conversation_ownership background_tasks schedule_lifecycle group_admin unverified_ceiling tool_approval
 crates/broker/src/proxy* egress egress_profiles public_egress https_proxy tcp_entries range_egress tunnel websocket
 crates/broker/src/tcp* egress egress_profiles public_egress https_proxy tcp_entries range_egress tunnel websocket
 crates/broker/src/public* egress egress_profiles public_egress https_proxy tcp_entries range_egress tunnel websocket
 crates/broker/src/egress* egress egress_profiles public_egress https_proxy tcp_entries range_egress tunnel websocket
 ~crates/broker/* cred_positions secret_backends capability_credentials capability_user_credentials capability_auth_proxy turn workload_identity triage_batch_a
-crates/coordinator/src/turn/* turn turn_control oidc_cancel context findings session_pin tool_argument_validation tool_call_meta rich_results websocket
-crates/coordinator/src/llm/* turn turn_control oidc_cancel context findings session_pin tool_argument_validation tool_call_meta rich_results websocket
+crates/coordinator/src/turn/* turn turn_control oidc_cancel context findings session_pin tool_argument_validation tool_call_meta rich_results websocket attachment_handles
+crates/coordinator/src/llm/* turn turn_control oidc_cancel context findings session_pin tool_argument_validation tool_call_meta rich_results websocket attachment_handles
 crates/coordinator/src/capability/* capability capability_conformance capability_credentials capability_health capability_composition capability_auth_proxy workload_identity hook_extensions guard_hooks system_prompt_turn_pre_args turn_post_text background_tasks
-crates/coordinator/src/gateway/* capability capability_conformance capability_credentials capability_health capability_composition capability_auth_proxy workload_identity hook_extensions guard_hooks system_prompt_turn_pre_args turn_post_text background_tasks
-crates/coordinator/src/jobs/* background_jobs background_tasks tool_scratch tool_pod_small graceful_shutdown oidc_cancel egress_profiles tool_approval
+crates/coordinator/src/gateway/* capability capability_conformance capability_credentials capability_health capability_composition capability_auth_proxy workload_identity hook_extensions guard_hooks system_prompt_turn_pre_args turn_post_text background_tasks attachment_handles
+crates/coordinator/src/jobs/* background_jobs background_tasks tool_scratch tool_pod_small graceful_shutdown oidc_cancel egress_profiles tool_approval attachment_handles
 crates/coordinator/src/task/* background_jobs background_tasks tool_scratch tool_pod_small graceful_shutdown oidc_cancel egress_profiles tool_approval
 crates/coordinator/src/admin/* admin_api_keys admin_errors admin_item_routes admin_login admin_pagination admin_read_only registry registry_addon identity conversation_ownership principal_lifecycle quota_admin audit_admin user_disable secret_backends signed_webhook unverified_ceiling triage_batch_a registration_policy
 crates/coordinator/src/auth/* admin_api_keys admin_login identity conversation_ownership signed_webhook oidc_cancel registration_policy
 crates/coordinator/src/identity* admin_login identity conversation_ownership principal_lifecycle user_disable registration_policy
 crates/coordinator/src/registration.rs registration_policy identity
 crates/coordinator/src/principal* identity principal_lifecycle user_disable audit_admin
-crates/coordinator/src/quota* quota_admin audit_admin
+crates/coordinator/src/quota* quota_admin audit_admin attachment_handles
 crates/coordinator/src/secrets* secret_backends capability_user_credentials
 crates/coordinator/src/channel/* channel_delivery_ack channel_limits presence attachments attachment_names attachment_hook_contract irc matrix signed_webhook device_identity tunnel registration_policy
 crates/coordinator/src/blob.rs attachments attachment_names attachment_hook_contract triage_batch_a
@@ -58,14 +58,14 @@ reference/channel-matrix/* matrix
 reference/channel-device/* device_identity
 reference/channel-webhook/* signed_webhook
 reference/channel-web/* identity websocket registration_policy
-reference/capability-echo/* capability capability_conformance hook_extensions guard_hooks attachment_hook_contract background_tasks tool_approval
+reference/capability-echo/* capability capability_conformance hook_extensions guard_hooks attachment_hook_contract background_tasks tool_approval attachment_handles
 reference/capability-external/* capability_credentials capability_user_credentials capability_health workload_identity
 reference/capability-auth-proxy/* capability_auth_proxy
 reference/capability-summarise/* capability capability_conformance
-reference/tool-slow/* tool_scratch tool_pod_small background_jobs oidc_cancel
+reference/tool-slow/* tool_scratch tool_pod_small background_jobs oidc_cancel attachment_handles
 reference/tool-http-get/* turn egress cred_positions turn_control session_pin
 reference/tool-http-request/* secret_backends
 reference/tool-workspace-read/* attachments
 reference/tcp-echo/* tcp_entries tunnel
-reference/fake-llm/* turn context findings attachments websocket capability_composition
+reference/fake-llm/* turn context findings attachments websocket capability_composition attachment_handles
 conformance/* capability capability_conformance hook_extensions

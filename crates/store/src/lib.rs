@@ -4,6 +4,7 @@ mod text;
 
 pub mod api_key;
 pub mod attachment;
+pub mod attachment_handle;
 pub mod audit;
 pub mod capability;
 pub mod capability_health;

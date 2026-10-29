@@ -96,7 +96,7 @@ fn capability_author_guide() {
             "`GET {broker_url}/keys.jwks` serves the same key ring as a standard JWK Set",
             "`/keys` is unchanged.",
             "\"endpoint\": \"http://docs-search.tools.svc.cluster.local:8080/mcp\"",
-            "**Capability tools cannot fetch the user's attachments.**",
+            "**Attachment handles.**",
             "fsGroup: 65532",
             "Without `fsGroup` the read fails with \"permission denied\" and the exchange never starts.",
             "Two capabilities that share a namespace share the policy, so they are not isolated from each other.",
@@ -136,8 +136,8 @@ fn capability_server_guide() {
         &[
             "answer the closing `DELETE` with 200, 202, 204, 404 or 405",
             "After `initialize` the coordinator sends `MCP-Protocol-Version` (the version your `initialize` answer returned, else `2025-06-18`) on every request, including the notification and the `DELETE`.",
-            "**Attachments reach you only here.**",
-            "A tool cannot fetch them: a `tools/call` carries the model's arguments only.",
+            "**Attachments reach a hook here, and a tool by handle.**",
+            "A `tools/call` carries the model's arguments only;",
         ],
     );
 }

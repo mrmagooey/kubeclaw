@@ -66,6 +66,12 @@ pub enum Reason {
     TaskProgressRateLimited {
         retry_after_secs: u64,
     },
+    /// Attachment handles: the delegation is not bound to a conversation (a service token).
+    NoConversation,
+    /// Attachment handles: unknown, malformed or foreign handle (one indistinguishable outcome).
+    AttachmentNotFound,
+    /// Attachment handles: the 12-hex prefix matches two different blobs of the conversation.
+    AmbiguousHandle,
 }
 
 impl Reason {
@@ -224,6 +230,18 @@ impl Reason {
                 "api_error",
                 "credential_check_unavailable: the credential check could not complete; retry",
             ),
+            Reason::NoConversation => (
+                S::FORBIDDEN, "permission_error",
+                "no_conversation: this token is not bound to a conversation (service tokens cannot fetch attachments)",
+            ),
+            Reason::AttachmentNotFound => (
+                S::NOT_FOUND, "not_found_error",
+                "attachment_not_found: no attachment with this handle in this conversation",
+            ),
+            Reason::AmbiguousHandle => (
+                S::CONFLICT, "invalid_request_error",
+                "ambiguous_handle: more than one attachment of this conversation matches this handle",
+            ),
             Reason::ConcurrencyCap => (
                 S::TOO_MANY_REQUESTS,
                 "rate_limit_error",
@@ -286,12 +304,14 @@ impl Reason {
             | MethodNotAllowed
             | BodyReadTimeout
             | BodyTooLarge
-            | TaskNotRunning => "invalid_request_error",
+            | TaskNotRunning
+            | AmbiguousHandle => "invalid_request_error",
             DepthExceeded | PrincipalDisabled | ViaUnknown | NotDeclared | NotPermitted
-            | HookNotCallable | ApprovalRequired | WrongKind | AnonymousDenied | TargetUnknown => {
+            | HookNotCallable | ApprovalRequired | WrongKind | AnonymousDenied | TargetUnknown
+            | NoConversation => {
                 "permission_error"
             }
-            NotFound | OperationNotConfigured => "not_found_error",
+            NotFound | OperationNotConfigured | AttachmentNotFound => "not_found_error",
             BudgetExceeded
             | TaskBudgetExceeded
             | QuotaExceeded { .. }
@@ -805,6 +825,9 @@ mod tests {
                 "rate_limit_error",
                 "task_progress_rate_limited",
             ),
+            (Reason::NoConversation, S::FORBIDDEN, "permission_error", "no_conversation"),
+            (Reason::AttachmentNotFound, S::NOT_FOUND, "not_found_error", "attachment_not_found"),
+            (Reason::AmbiguousHandle, S::CONFLICT, "invalid_request_error", "ambiguous_handle"),
         ];
         // Exhaustiveness guard: this `match` has no wildcard, so a new `Reason` variant fails to
         // compile here until it is given an index AND a row in the table above.
@@ -846,12 +869,15 @@ mod tests {
             Reason::CredentialCheckUnavailable => 34,
             Reason::ApprovalRequired => 35,
             Reason::TaskProgressRateLimited { .. } => 36,
+            Reason::NoConversation => 37,
+            Reason::AttachmentNotFound => 38,
+            Reason::AmbiguousHandle => 39,
         };
         let mut covered: Vec<usize> = rows.iter().map(|r| index(&r.0)).collect();
         covered.sort_unstable();
         assert_eq!(
             covered,
-            (0..37).collect::<Vec<_>>(),
+            (0..40).collect::<Vec<_>>(),
             "every Reason has exactly one row"
         );
         for (reason, status, ty, code) in rows {
@@ -945,6 +971,27 @@ mod tests {
                 text.contains(M) && text.contains("rate_limit_error"),
                 "{shape:?}: {text}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_attachment_reasons_have_fixed_codes_statuses_and_types_in_both_shapes() {
+        use StatusCode as S;
+        for (reason, status, ty, code, openai) in [
+            (Reason::NoConversation, S::FORBIDDEN, "permission_error", "no_conversation", "permission_error"),
+            (Reason::AttachmentNotFound, S::NOT_FOUND, "not_found_error", "attachment_not_found", "not_found_error"),
+            (Reason::AmbiguousHandle, S::CONFLICT, "invalid_request_error", "ambiguous_handle", "invalid_request_error"),
+        ] {
+            assert_eq!((reason.status(), reason.error_type(), reason.code()), (status, ty, code), "{reason:?}");
+            for shape in [ErrorShape::Anthropic, ErrorShape::OpenAi] {
+                let resp = reason.render(shape);
+                let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert!(v["error"]["message"].as_str().unwrap().starts_with(&format!("{code}: ")), "{v}");
+                if shape == ErrorShape::OpenAi {
+                    assert_eq!(v["error"]["type"], openai);
+                }
+            }
         }
     }
 }

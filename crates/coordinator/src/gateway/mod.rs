@@ -6,6 +6,7 @@
 //! OpenAI for `/v1/embeddings` and `/v1/chat/completions`, see `error::ErrorShape`)
 //! and NO later step runs.
 
+pub mod attachments;
 pub mod chat;
 pub mod credentials;
 pub mod embeddings;
@@ -802,6 +803,19 @@ pub(crate) async fn admit_session(
     Ok((principal, channel))
 }
 
+/// The LIVE `uses` of the workload a delegation names in `via` (`tool:<name>` / `capability:<name>`); `None` = not registered.
+/// No snapshot rides in the token: a manifest edit applies to the next request.
+pub(crate) async fn live_uses(
+    state: &GatewayState,
+    via: &str,
+) -> anyhow::Result<Option<kubeclaw_store::registry::Uses>> {
+    match via.split_once(':') {
+        Some(("tool", name)) => Ok(registry::get_tool(&state.pool, name).await?.map(|m| m.uses)),
+        Some(("capability", name)) => Ok(registry::get_capability(&state.pool, name).await?.map(|m| m.uses)),
+        _ => Ok(None),
+    }
+}
+
 /// Steps 6-9. `charge` is `None` for requests that stop after step 7
 /// (`/mcp` `tools/list`).
 pub(crate) async fn admit_target(
@@ -831,16 +845,7 @@ pub(crate) async fn admit_target_gated(
     let via = claims.via.clone();
 
     // Step 6: the declared check, against the LIVE manifest of `via` (no snapshot in the token).
-    let uses = match via.split_once(':') {
-        Some(("tool", name)) => registry::get_tool(&state.pool, name)
-            .await
-            .map(|m| m.map(|m| m.uses)),
-        Some(("capability", name)) => registry::get_capability(&state.pool, name)
-            .await
-            .map(|m| m.map(|m| m.uses)),
-        _ => Ok(None),
-    }
-    .map_err(internal("gateway manifest read failed"))?;
+    let uses = live_uses(state, &via).await.map_err(internal("gateway manifest read failed"))?;
     let Some(uses) = uses else {
         return Err(refuse(state, principal, &via, &resource, Reason::ViaUnknown).await);
     };
@@ -995,7 +1000,7 @@ async fn method_not_allowed() -> Response {
 /// Routes exactly `POST /v1/messages`, `POST /v1/embeddings`, `POST /v1/chat/completions`,
 /// `GET /healthz`, `POST /mcp`, `POST /v1/tasks/:external_id/complete` and
 /// `POST /v1/tasks/:external_id/delegation`, `POST /v1/tasks/:external_id/progress`, and
-/// `POST /v1/service-token` (the workload-identity exchange of a
+/// `GET /v1/attachments/:handle`, and `POST /v1/service-token` (the workload-identity exchange of a
 /// ServiceAccount token for a service delegation; it is NOT behind `authenticate`);
 /// anything else is a 404/405 in the Anthropic error shape.
 pub fn router(state: Arc<GatewayState>) -> Router {
@@ -1024,6 +1029,10 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route(
             "/v1/tasks/:external_id/progress",
             post(tasks::progress_handler).fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/attachments/:handle",
+            get(attachments::handler).fallback(method_not_allowed),
         )
         .route(
             "/v1/service-token",

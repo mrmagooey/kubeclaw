@@ -190,6 +190,7 @@ bytes]` for the document. The model never sees document bytes from core.
 - **No native provider document blocks.** The model sees hook text only. A future provider-native `document` block is a
   separate decision.
 - **Fetch handles are parked (#126).** A tool still cannot fetch an attachment; bytes arrive only through the hook.
+  *Amended by docs/specs/2026-10-28-v2-attachment-handles.md: a tool or capability declaring `uses.attachments` can now fetch by handle.*
 - **Opt-in upgrade effect.** A deployed hook whose filter is `text/*` or `application/*` starts receiving documents when the
   coordinator is upgraded. A deployed hook with an absent filter, or with `audio/*` / `image/*` entries, does not.
 

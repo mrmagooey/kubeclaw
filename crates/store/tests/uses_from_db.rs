@@ -156,3 +156,15 @@ fn uses_tasks_round_trips_is_omitted_when_false_and_does_not_make_uses_non_empty
     // R4: tasks is not a gateway target, so declaring it alone mints no turn delegation.
     assert!(declared.is_empty());
 }
+
+#[test]
+fn uses_attachments_round_trips_is_omitted_when_false_and_makes_uses_non_empty() {
+    let declared = Uses { attachments: true, ..Default::default() };
+    let json = serde_json::to_value(&declared).unwrap();
+    assert_eq!(json, serde_json::json!({"llm": false, "capabilities": [], "attachments": true}));
+    assert_eq!(serde_json::from_value::<Uses>(json).unwrap(), declared);
+    assert!(!declared.is_empty(), "attachments alone mints a delegation (unlike tasks)");
+    let none = serde_json::to_value(Uses::default()).unwrap();
+    assert!(none.get("attachments").is_none(), "existing registrations are byte-identical: {none}");
+    assert!(!serde_json::from_value::<Uses>(serde_json::json!({"llm": false, "capabilities": []})).unwrap().attachments);
+}

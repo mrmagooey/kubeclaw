@@ -4,6 +4,7 @@
 //! takes an already-resolved `TurnContext` and never sees a wire message.
 
 pub mod approval;
+pub mod attachment_tools;
 pub mod context;
 pub mod control;
 pub(crate) mod delegation;
@@ -852,25 +853,34 @@ async fn dispatch_tool_call(
     tool_use_id: &str,
     owned_blobs: &[kubeclaw_store::attachment::BlobRow],
     resolved: &HashMap<String, String>,
+    rich: &mut rich::TurnRichState,
 ) -> anyhow::Result<serde_json::Value> {
     match &tool.source {
-        ToolSource::Builtin(b) => match b.call(ctx, arguments, meta).await {
-            Ok(v) => Ok(rich::wrap_non_mcp(v)),
-            Err(e) => {
-                // The model still sees the raw text (accepted risk 142);
-                // log it so an internal error (e.g. sqlx) is not invisible.
-                tracing::warn!(
-                    error = ?e,
-                    tool = %name,
-                    principal = ?ctx.principal,
-                    "built-in tool call failed"
-                );
-                Ok(serde_json::json!({
-                "content": [{"type": "text", "text": format!("{e}")}],
-                "isError": true,
-                }))
+        ToolSource::Builtin(b) => {
+            let mut media = tools::MediaCtx {
+                tool_use_id,
+                rich,
+                llm: deps.llm.as_ref(),
+                window: deps.context_window_tokens,
+            };
+            match b.call_with_media(ctx, arguments, meta, &mut media).await {
+                Ok(v) => Ok(rich::wrap_non_mcp(v)),
+                Err(e) => {
+                    // The model still sees the raw text (accepted risk 142);
+                    // log it so an internal error (e.g. sqlx) is not invisible.
+                    tracing::warn!(
+                        error = ?e,
+                        tool = %name,
+                        principal = ?ctx.principal,
+                        "built-in tool call failed"
+                    );
+                    Ok(serde_json::json!({
+                    "content": [{"type": "text", "text": format!("{e}")}],
+                    "isError": true,
+                    }))
+                }
             }
-        },
+        }
         ToolSource::Registry(manifest) => {
             // D0 (spec §5): refuse BEFORE any Job is created. Every declared
             // credential is checked (so every decision is audited); any deny
@@ -1179,6 +1189,7 @@ async fn run_one_tool_call(
     owned_blobs: &[kubeclaw_store::attachment::BlobRow],
     resolved: &HashMap<String, String>,
     approvals: &approval::TurnApprovals,
+    rich: &mut rich::TurnRichState,
 ) -> anyhow::Result<ToolCallOutcome> {
     let tool = match admit_tool_call(deps, ctx, visible, name, &arguments, approvals).await? {
         Ok(tool) => tool,
@@ -1199,6 +1210,7 @@ async fn run_one_tool_call(
         tool_use_id,
         owned_blobs,
         resolved,
+        rich,
     )
     .await?;
     Ok(ToolCallOutcome::Dispatched { result, source })
@@ -1217,8 +1229,9 @@ async fn call_and_guard_tool(
     owned_blobs: &[kubeclaw_store::attachment::BlobRow],
     resolved: &HashMap<String, String>,
     approvals: &approval::TurnApprovals,
+    rich: &mut rich::TurnRichState,
     guard_authz: &hooks::GuardAuthz,
-) -> anyhow::Result<(serde_json::Value, metrics::ToolRecord)> {
+) -> anyhow::Result<(serde_json::Value, metrics::ToolRecord, bool)> {
     let (_, tool_source) = metrics::tool_identity(visible, name);
     let group_size = meta.group_size;
     match run_one_tool_call(
@@ -1232,6 +1245,7 @@ async fn call_and_guard_tool(
         owned_blobs,
         resolved,
         approvals,
+        &mut *rich,
     )
     .await?
     {
@@ -1241,6 +1255,7 @@ async fn call_and_guard_tool(
                 source: tool_source,
                 outcome: metrics::outcome_label(metrics::ToolPath::Refused(kind)),
             },
+            false,
         )),
         ToolCallOutcome::Dispatched { result, source } => {
             let call = hooks::ToolResultCall {
@@ -1260,12 +1275,19 @@ async fn call_and_guard_tool(
                 original_is_error,
                 withheld,
             });
+            let passed = matches!(verdict, hooks::ToolResultVerdict::Pass);
+            // A guard that withheld or replaced a read_attachment result also withholds its bytes (clarification 5). Only that
+            // built-in's own tool_use_id: a capability's result never staged attachment media, so there is nothing to refund.
+            if name == attachment_tools::READ_ATTACHMENT_TOOL && !passed {
+                rich.discard_tool_media(tool_use_id);
+            }
             Ok((
                 hooks::apply_verdict(result, verdict),
                 metrics::ToolRecord {
                     source: tool_source,
                     outcome,
                 },
+                passed,
             ))
         }
     }
@@ -1574,6 +1596,7 @@ async fn build_prompt(
     resolved_images: &HashMap<String, String>,
     native_documents: &HashSet<String>,
     model_images: &HashMap<String, Vec<rich::ModelImage>>,
+    model_documents: &HashMap<String, Vec<rich::ModelDocument>>,
     held_rows: &held::HeldRows,
 ) -> anyhow::Result<Vec<Message>> {
     for pass in 0..2 {
@@ -1588,7 +1611,13 @@ async fn build_prompt(
         };
         let (mut rendered, _elided) = context::render(&source_messages, window);
         // Spec §5.2: this turn's tool images, attached AFTER render, BEFORE estimate.
-        context::attach_turn_images(&mut rendered, &ctxw.messages, model_images, hook_mark);
+        context::attach_turn_media(
+            &mut rendered,
+            &ctxw.messages,
+            model_images,
+            model_documents,
+            hook_mark,
+        );
         let summary_msg = ctxw
             .summary
             .as_ref()
@@ -2007,6 +2036,7 @@ async fn run_turn_body(
     // not leak into later turns. It is instead spliced into every prompt
     // this turn builds, by `splice_prompt` via `hook_mark` below.
     let mut native_documents: HashSet<String> = HashSet::new();
+    let mut inbound_documents: Vec<(String, u64)> = Vec::new();
     let mut injected_context = Vec::new();
     if !owned_blobs.is_empty() {
         let descriptors = attachment_descriptors(&owned_blobs, &resolved, &names)?;
@@ -2037,6 +2067,15 @@ async fn run_turn_body(
             return Err(DocumentTooLargeForModel.into());
         }
         native_documents.extend(native.iter().map(|&i| owned_blobs[i].sha256.clone()));
+        inbound_documents = native
+            .iter()
+            .map(|&i| {
+                (
+                    owned_blobs[i].mime.clone(),
+                    u64::try_from(owned_blobs[i].size).unwrap_or(u64::MAX),
+                )
+            })
+            .collect();
         injected_context.extend(attachment_injected);
     }
     // `first_turn` is "the conversation has no message rows", read BEFORE this turn's user row exists (spec 7.2); a task result
@@ -2121,6 +2160,7 @@ async fn run_turn_body(
     // Spec §4.1: the turn's rich side outputs. `images_enabled` is asked once.
     let images_enabled = deps.llm.supports_images();
     let mut turn_rich = seeded_rich.unwrap_or_default();
+    turn_rich.set_inbound_documents(inbound_documents);
     let mut final_text = String::new();
     let approvals = approval::TurnApprovals::default(); // outlives the iterations: a refusal holds for the whole turn
     for _ in 0..MAX_TURN_ITERATIONS {
@@ -2141,6 +2181,7 @@ async fn run_turn_body(
             &resolved,
             &native_documents,
             turn_rich.model_images(),
+            turn_rich.model_documents(),
             &held_rows,
         )
         .await?;
@@ -2290,20 +2331,22 @@ async fn run_turn_body(
                 &owned_blobs,
                 &resolved,
                 &approvals,
+                &mut turn_rich,
                 &guard_authz,
             )
             .await;
             let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let (reported_name, tool_source) = metrics::tool_identity(&visible, name);
-            let result = match called {
-                Ok((result, rec)) => {
+            // F7: whether the result guard passed this call untouched (a replaced/withheld result is the guard's text, never a label).
+            let (result, guard_passed) = match called {
+                Ok((result, rec, passed)) => {
                     trail.metrics().record_tool(
                         reported_name,
                         rec.source,
                         rec.outcome,
                         duration_ms,
                     );
-                    result
+                    (result, passed)
                 }
                 Err(e) => {
                     trail.metrics().record_tool(
@@ -2346,8 +2389,14 @@ async fn run_turn_body(
             // (llm/anthropic.rs) already collapses `Role::Tool` to `"user"`
             // on the wire, matching Anthropic's convention that a tool
             // result is itself sent as a user-role message.
-            let normalized =
+            let mut normalized =
                 rich::normalize_tool_content(id, &result, &mut turn_rich, images_enabled);
+            // A5: the stored row for a read that attached media is the neutral label, never the JSON or any bytes.
+            if name == attachment_tools::READ_ATTACHMENT_TOOL && guard_passed {
+                if let Some(label) = attachment_tools::persisted_label(&result) {
+                    normalized.text = label;
+                }
+            }
             let tool_content =
                 serde_json::json!([tool_result_block(id, &normalized.text, normalized.is_error)]);
             match append_message(&deps.pool, ctx.conversation, "tool", &tool_content, None).await {

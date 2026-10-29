@@ -18,28 +18,32 @@ The invocation on stdin:
 ```
 
 The coordinator checks `arguments` against your declared `args_json_schema` before it starts the Job, and returns a tool error to the model (without running your tool) when they do not match. That is a schema check only: `arguments` still come from model output that a prompt injection can steer, so treat them as untrusted input and validate what the schema cannot say (paths, URLs, ranges, relationships between fields). `workspace` is
-the directory where the user's attachments were unpacked, and exists only when the manifest says `needs_workspace`.
+the directory where the user's attachments were unpacked, and exists only when the manifest says `needs_workspace`. The workspace holds only the current message's attachments; fetch an earlier one through the gateway by handle.
 
 Files and environment the Job gets, when the manifest asks for them:
 
 | What | Where | When |
 |---|---|---|
 | broker capability token | file `/var/run/kubeclaw/token` (sent as the `x-kubeclaw-token` header to the broker) | `credentials` is non-empty |
-| gateway delegation (LLM) | env `ANTHROPIC_API_KEY` (plus `ANTHROPIC_BASE_URL`) for `uses.llm`; env `KUBECLAW_DELEGATION_TOKEN` plus `KUBECLAW_EMBEDDINGS_BASE_URL` / `KUBECLAW_CHAT_BASE_URL` for `uses.embeddings` / `uses.chat`; also the file `/var/run/kubeclaw/delegation` | any `uses.*` |
+| gateway delegation (LLM) | env `ANTHROPIC_API_KEY` (plus `ANTHROPIC_BASE_URL`) for `uses.llm`; env `KUBECLAW_DELEGATION_TOKEN` plus `KUBECLAW_EMBEDDINGS_BASE_URL` / `KUBECLAW_CHAT_BASE_URL` for `uses.embeddings` / `uses.chat`; env `KUBECLAW_DELEGATION_TOKEN` plus `KUBECLAW_GATEWAY_URL` (the gateway root) for `uses.attachments`; also the file `/var/run/kubeclaw/delegation` | any `uses.*` |
 | user identity token | file `/var/run/kubeclaw/identity` | `identity_claims` is set |
 | the caller's service | env `KUBECLAW_SERVICE_URL` (`<broker origin>/s/<uuid>`), plus the broker token file above | the manifest has `user_services: true` (section 9) |
 | a named operator service | env `KUBECLAW_SERVICE_<NAME>_URL` (name upper-cased, `-` becomes `_`), plus the broker token file | `credentials` names an operator service (section 9) |
-| attachments | under `workspace` | `needs_workspace` |
+| attachments | under `workspace` (the current message's only; an earlier one is fetched by handle, see "Fetching an earlier attachment") | `needs_workspace` |
 | scratch space | directory `/tmp`, a private disk-backed emptyDir; env `HOME=/tmp` and `TMPDIR=/tmp` | every tool Job |
 | shared memory | directory `/dev/shm`, a memory-backed emptyDir of `shm_mib` MiB | the manifest declares `shm_mib` |
 
 The Job runs as uid 65532 unless the manifest declares `run_as` (section 2), with a read-only-friendly security context and no Kubernetes API token. The root filesystem is read-only; `/tmp` is the only writable path besides `workspace`.
 
+### Fetching an earlier attachment
+
+Declare `uses.attachments: true`. The model writes the `att_...` handle it sees in the message label into your arguments. Send `GET $KUBECLAW_GATEWAY_URL/v1/attachments/<handle>` with the header `x-kubeclaw-delegation: $KUBECLAW_DELEGATION_TOKEN`; the response body is the raw bytes (`Content-Type` is the stored type; `X-Kubeclaw-Attachment-Name` carries the name when there is one). The errors (`no_conversation`, `not_declared`, `attachment_not_found`, `ambiguous_handle`, `quota_exceeded`) are those of the [capability author guide](capability-author-guide.md#5e-returning-content-what-the-model-and-the-user-each-see). The fixed tool-description sentence about attachments is unchanged.
+
 ## 2. The manifest
 
 Schema: `crates/proto/schemas/manifest-tool.schema.json`. Required: `name` (`^[a-z0-9_]+$`), `image`
 (`...@sha256:<64 hex>`), `description`, `args_json_schema`, `credentials`, `timeout_seconds` (1..3600) and
-`needs_workspace`. Optional: `resources`, `identity_claims`, `uses` (`llm`, `embeddings`, `chat`, `capabilities`),
+`needs_workspace`. Optional: `resources`, `identity_claims`, `uses` (`llm`, `embeddings`, `chat`, `attachments`, `capabilities`),
 `background`, `requires_approval`, `scratch_mib`, `run_as`, `shm_mib` and `user_services` (section 9).
 
 ### `background`
@@ -265,7 +269,7 @@ Every tool Job, foreground and background, has a writable `/tmp` (an emptyDir on
 - On a cluster that enables `LocalStorageCapacityIsolationFSQuotaMonitoring` the tool sees its own ENOSPC instead.
 - The mount hides anything the image keeps in `/tmp`, and `HOME` overrides the image's own.
 - `sizeLimit` is not a scheduler request: the platform adds no `ephemeral-storage` request, so many Jobs at the ceiling can overcommit a node's disk. Set `resources.requests.ephemeral-storage` in the manifest's `resources` if that matters to you.
-- The attachments `workspace` is separate and unchanged.
+- The attachments `workspace` is separate and unchanged. The workspace holds only the current message's attachments; fetch an earlier one through the gateway by handle.
 
 ### Declaring a uid
 
@@ -273,7 +277,7 @@ Every tool Job, foreground and background, has a writable `/tmp` (an emptyDir on
 
 - gid 0 (the root group) is refused; rebuild the image with a non-zero gid that group-owns its files.
 - `run_as` fixes ownership only: an image that needs root, a port below 1024 or a writable root filesystem fails whatever uid you declare (the root filesystem is read-only; use `/tmp`).
-- The workspace init container runs as your uid too, so the attachment files it writes are yours.
+- The workspace init container runs as your uid too, so the attachment files it writes are yours. The workspace holds only the current message's attachments; fetch an earlier one through the gateway by handle.
 
 ### Shared memory
 

@@ -31,6 +31,11 @@
 //! - `PAD_TOKENS:<n>` -- inflates reported `usage.input_tokens` by `n`.
 //! - `RECALL` (as the last user message) -- replies with the first message's text.
 //! - `RETRY_ONCE_429` -- answers the first request with this text with a bare 429.
+//! - `COUNT_MEDIA` (as the last user message) -- replies
+//!   `media top_level_documents=<n> nested_documents=<m>`: the `document` blocks at the top level of
+//!   any message and inside any `tool_result`, across the whole history.
+//! - A tool result whose content carries a `document` block is named
+//!   `tool result document <media_type> <len> text: <text parts>` (`document:INVALID(<reason>)` when unmeasurable).
 //! - A `system` starting `kubeclaw-summarize-v1` is the summarize call (see below).
 //!
 //! ## Context-window directives (Task 4)
@@ -464,6 +469,63 @@ struct ImageSummary {
     text: String,
 }
 
+/// `(top-level, nested-in-tool_result)` counts of `document` blocks across the WHOLE history.
+fn count_documents(messages: &[WireMessage]) -> (usize, usize) {
+    let is_doc = |b: &Value| b.get("type").and_then(Value::as_str) == Some("document");
+    let (mut top, mut nested) = (0, 0);
+    for m in messages {
+        for b in blocks_of(&m.content) {
+            if is_doc(b) {
+                top += 1;
+            } else if b.get("type").and_then(Value::as_str) == Some("tool_result") {
+                nested += b
+                    .get("content")
+                    .map(blocks_of)
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|p| is_doc(p))
+                    .count();
+            }
+        }
+    }
+    (top, nested)
+}
+
+/// The first `tool_result` content's `document` block, measured like an image: `(media type, decoded length)` or the reason
+/// it could not be measured, plus the joined text parts.
+fn first_tool_result_document(
+    messages: &[WireMessage],
+) -> Option<(Result<(String, usize), &'static str>, String)> {
+    let parts = tool_result_blocks(messages)
+        .next()?
+        .get("content")?
+        .as_array()?
+        .clone();
+    let doc = parts
+        .iter()
+        .find(|p| p.get("type").and_then(Value::as_str) == Some("document"))?;
+    let text = parts
+        .iter()
+        .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|p| p.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let src = &doc["source"];
+    let measured = match (src["type"].as_str(), src["data"].as_str()) {
+        (Some("text"), Some(d)) => Ok(("text/plain".to_string(), d.len())),
+        (_, Some(d)) => match (
+            src["media_type"].as_str(),
+            base64::engine::general_purpose::STANDARD.decode(d),
+        ) {
+            (Some(m), Ok(b)) => Ok((m.to_string(), b.len())),
+            (None, _) => Err("missing media_type"),
+            (_, Err(_)) => Err("bad base64"),
+        },
+        (_, None) => Err("missing data"),
+    };
+    Some((measured, text))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScriptedReply {
     Text(String),
@@ -536,6 +598,17 @@ pub fn decide_reply(
         return Ok(ScriptedReply::Text(format!(
             "system: {}",
             system.unwrap_or("<none>")
+        )));
+    }
+    if messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .is_some_and(|m| extract_text(&m.content) == "COUNT_MEDIA")
+    {
+        let (top, nested) = count_documents(messages);
+        return Ok(ScriptedReply::Text(format!(
+            "media top_level_documents={top} nested_documents={nested}"
         )));
     }
     // Scan backward over the trailing run of consecutive "user"-role
@@ -618,6 +691,14 @@ pub fn decide_reply(
         )));
     }
     if last_message_has_tool_result(messages) {
+        if let Some((measured, text)) = first_tool_result_document(messages) {
+            return Ok(ScriptedReply::Text(match measured {
+                Ok((media_type, len)) => {
+                    format!("tool result document {media_type} {len} text: {text}")
+                }
+                Err(reason) => format!("tool result document:INVALID({reason}) text: {text}"),
+            }));
+        }
         if let Some(ImageSummary { measured, text }) = first_tool_result_image(messages) {
             return Ok(ScriptedReply::Text(match measured {
                 Ok((media_type, len)) => {
@@ -2168,5 +2249,60 @@ mod tests {
             decide_reply(None, &messages).unwrap(),
             ScriptedReply::ToolUse { .. }
         ));
+    }
+
+    fn tool_result_convo(tool_result_content: Value) -> Vec<WireMessage> {
+        vec![
+            wm("user", Value::String("CALL_TOOL:x__y:{}".into())),
+            wm("assistant", json!([{"type": "tool_use", "id": "toolu_fake_01", "name": "x__y", "input": {}}])),
+            wm("user", json!([{"type": "tool_result", "tool_use_id": "toolu_fake_01", "content": tool_result_content}])),
+        ]
+    }
+
+    #[test]
+    fn a_tool_result_with_a_document_part_is_named_in_the_reply() {
+        let pdf = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.7 body")
+        };
+        let with_pdf = tool_result_convo(json!([
+            {"type": "text", "text": "label"},
+            {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": pdf}}
+        ]));
+        assert_eq!(decide_reply(None, &with_pdf).unwrap(), ScriptedReply::Text("tool result document application/pdf 13 text: label".into()));
+        let with_text = tool_result_convo(json!([
+            {"type": "text", "text": "label"},
+            {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "a,b\n"}}
+        ]));
+        assert_eq!(decide_reply(None, &with_text).unwrap(), ScriptedReply::Text("tool result document text/plain 4 text: label".into()));
+        // Control: a plain string result keeps the old reply.
+        assert_eq!(decide_reply(None, &tool_result_convo(json!("label"))).unwrap(), ScriptedReply::Text("tool result received: label".into()));
+    }
+
+    #[test]
+    fn an_unmeasurable_nested_document_is_named_invalid_never_a_plausible_length() {
+        let bad = tool_result_convo(json!([
+            {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "!!not base64!!"}}
+        ]));
+        match decide_reply(None, &bad).unwrap() {
+            ScriptedReply::Text(t) => assert!(t.starts_with("tool result document:INVALID("), "{t}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn count_media_counts_top_level_and_nested_documents_across_the_whole_history() {
+        let doc = json!({"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "x"}});
+        let convo = vec![
+            wm("user", json!([{"type": "text", "text": "hi"}, doc.clone()])),
+            wm("assistant", json!([{"type": "tool_use", "id": "t1", "name": "n", "input": {}}])),
+            wm("user", json!([{"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "l"}, doc.clone()]}])),
+            wm("assistant", Value::String("ok".into())),
+            wm("user", Value::String("COUNT_MEDIA".into())),
+        ];
+        assert_eq!(decide_reply(None, &convo).unwrap(), ScriptedReply::Text("media top_level_documents=1 nested_documents=1".into()));
+        // Control: with no documents anywhere both counts are zero.
+        let none = vec![wm("user", Value::String("COUNT_MEDIA".into()))];
+        assert_eq!(decide_reply(None, &none).unwrap(), ScriptedReply::Text("media top_level_documents=0 nested_documents=0".into()));
     }
 }

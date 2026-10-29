@@ -347,11 +347,11 @@ async fn hostile_inbound_name_is_stored_sanitised_and_the_model_and_history_see_
     .unwrap();
     let wire = serde_json::to_string(&llm.requests().last().unwrap().messages).unwrap();
     assert!(
-        wire.contains("[attachment: passwd, image/png, 3 bytes]"),
+        wire.contains("[attachment att_000000000000: passwd, image/png, 3 bytes]"),
         "{wire}"
     );
     assert!(
-        wire.contains("[attachment: image/png, 3 bytes]"),
+        wire.contains("[attachment att_000000000000: image/png, 3 bytes]"),
         "the unnameable one keeps the plain form: {wire}"
     );
     for raw in ["etc/passwd", "\u{202e}"] {
