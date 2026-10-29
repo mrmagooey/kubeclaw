@@ -57,7 +57,7 @@ Non-goals:
 | A10 | **Both built-ins are always offered**, like the other built-ins (`offered_in` is synchronous and `TurnContext` has no attachment flag). They are authorised through the existing built-in path (`authorize_tool` on `tool:read_attachment` and `tool:list_attachments`). Grant seeding and reserved names follow the existing built-in precedent and are tested as theirs are. | Tool-list noise is accepted in exchange for no new gating mechanism. |
 | A11 | **Workspace, size and retention are unchanged.** The `needs_workspace` frame stays current-turn-only (spec A3 of the tool-attachments spec keeps "never a model-chosen subset"). Blob size stays at 5 MiB until cycle 4. An attachment is fetchable while its message exists; conversation erasure or message deletion removes it (404). Docs point Jobs that need an older attachment at the gateway route. | Handles cover everything the frame does not. Already correct. |
 | A12 | **Gateway route `GET /v1/attachments/:handle`**, authenticated by the existing delegation header. It returns the raw bytes. Section 4.5 has the contract. | The gateway already authenticates capabilities and Jobs on behalf of a principal in a turn. The adapter route `/v1/blobs/:sha256` stays unchanged. |
-| A13 | **Declaration: manifest `uses.attachments: true`** on capability and tool manifests. The gateway refuses callers whose manifest lacks it (403 `undeclared`). For tool Jobs the flag also makes the Job receive `KUBECLAW_DELEGATION_TOKEN` and `KUBECLAW_GATEWAY_URL` even with no other `uses.*`. | The same pattern as `uses.embeddings` and `uses.chat`. The operator can see who reads attachments. |
+| A13 | **Declaration: manifest `uses.attachments: true`** on capability and tool manifests. The gateway refuses callers whose manifest lacks it (403 `not_declared`). For tool Jobs the flag also makes the Job receive `KUBECLAW_DELEGATION_TOKEN` and `KUBECLAW_GATEWAY_URL` even with no other `uses.*`. | The same pattern as `uses.embeddings` and `uses.chat`. The operator can see who reads attachments. |
 | A14 | **No new grant.** Authorisation beyond declaration is the caller's existing delegation: scope is that delegation's `(channel_instance, conversation_ref)`. Turn-mode and task-mode delegations always carry both (`crates/broker/src/token.rs:447-480`, `turn/delegation.rs`, `gateway/tasks.rs:509`), so background tasks started from a conversation work the same. Service mode never carries them and is refused. | Least new surface, scoped by construction. |
 | A15 | **Audit: one `authz_audit` row per fetch.** Principal is the delegation principal; resource `attachment:<channel_instance>:<conversation>:<handle>`; verb `read`; via `capability:<name>` or `tool:<name>`; the sending message id is recorded. Refusals are audited as deny. | Reading a user's files on their behalf must be visible. |
 | A16 | **Quota: a new operation `attachment_fetch`.** The route runs in the gateway's ordered pipeline (authn, declared, quota, handler) and counts against the principal's quota bucket for this operation. Default is unlimited like other opt-in buckets, unless the plan finds an existing default convention; follow the gateway's per-operation quota pattern. | Bounds bulk downloads through the same mechanism as every other route. |
@@ -163,7 +163,7 @@ Refusals (JSON error body `{"error": "<code>"}` in the gateway's existing error 
 |---|---|---|
 | 401 | (existing authn codes) | missing, invalid or expired delegation |
 | 403 | `no_conversation` | service-mode delegation, or any delegation without `channel_instance` and `conversation_ref` |
-| 403 | `undeclared` | the caller's manifest lacks `uses.attachments` |
+| 403 | `not_declared` | the caller's manifest lacks `uses.attachments` |
 | 404 | `attachment_not_found` | unknown handle in the delegation's conversation, or one that exists only elsewhere (identical response) |
 | 409 | `ambiguous_handle` | the prefix matches two distinct blobs in the conversation |
 | (existing) | (existing quota code) | the `attachment_fetch` bucket is exhausted, following the gateway's quota refusal shape |
@@ -257,11 +257,11 @@ The built-in `read_attachment` and `list_attachments` calls are audited by the e
   `Content-Type`, `Content-Length`, name header all exact).
 - Task-mode (background) delegation carrying the originating conversation fetches the same attachment.
 - Service-mode delegation: 403 `no_conversation`.
-- Manifest without `uses.attachments`: 403 `undeclared`.
+- Manifest without `uses.attachments`: 403 `not_declared`.
 - Unknown handle: 404 `attachment_not_found`. Blob shared by conversations A and B in one instance, delegation from conversation C
   that never had it: 404, with a response identical to the unknown-handle case.
 - Ambiguous prefix in one conversation: 409 `ambiguous_handle`.
-- Pipeline order: undeclared is refused before quota is charged; `attachment_fetch` quota exhaustion refuses.
+- Pipeline order: not_declared is refused before quota is charged; `attachment_fetch` quota exhaustion refuses.
 - Audit rows: allow row has principal, resource, verb, via and sending message id; each refusal writes a deny row.
 - Erasure: after conversation deletion the same handle returns 404.
 - Built-ins through a turn-loop test: `read_attachment` of an earlier-turn PDF with a provider that supports documents nests the
