@@ -1925,16 +1925,17 @@ users the capability the usual way.
 
 1. Manifest: `hooks: ["kubeclaw.on_task_complete"]`, `identity_claims: {"email": true}`, and a normal tool `notify_when_done {task_id}` (the model gets
    `task_id` from `task <id> started`). The operator grants users `capability:<name>`.
-2. `notify_when_done` runs in a turn. From the verified in-turn identity read `principal`, `channel_verified` and `email`. Refuse at subscribe time:
+2. `notify_when_done` runs in a turn. From the verified in-turn identity token read `sub` (the user's UUID), `channel_verified` and `email`. Refuse at subscribe time:
    if `channel_verified` is not `true`, or `email` is absent, return an `isError` result ("I can't email you from this channel" / "I have no verified
    address for you") and store nothing. This is the required way to avoid a silent failure, because the same rule would later withhold the email
    from the hook token.
-3. Store `(task_id, principal)`. Do not store the address: re-read it from the hook token, which is current.
+3. Store `(task_id, sub)`, the user's UUID from that token. Do not store the address: re-read it from the hook token, which is current.
 4. On `kubeclaw.on_task_complete`: verify the token (section 5b), require `purpose == "task_event"`, and refuse the hook for any other purpose. Look up the
-   subscription by `task_id`. **Principal-equality check:** require `event.principal == subscription.principal` and also `claims.principal == event.principal`;
-   otherwise drop the event silently. This stops a model subscribing user A to user B's task id.
-5. Deduplicate on `event_id` (store it with the send), then send the mail to the `email` claim of the hook token. If `email` is absent and `channel_verified` is `false`,
-   the address was withheld (the channel stopped being verified after the subscription): log it, return success, do not retry. If the mail provider fails,
+   subscription by `task_id`. **Principal-equality check:** require the payload's `principal` to equal the stored user UUID and also the `sub` of the verified hook token;
+   otherwise drop the event silently. The verified token is the authority: the payload `principal` is body data, only ever compared against the token's `sub`, never trusted alone. This stops a model subscribing user A to user B's task id.
+5. Check whether `event_id` was already handled (return success if so), then send the mail to the `email` claim of the hook token, then record `event_id`. A crash between the send and
+   the record can send twice: delivery is at-least-once and subscribers deduplicate by `event_id`, so pass `event_id` as the mail provider's idempotency key if it has one. If `email` is absent or null,
+   or `channel_verified` is `false`, the address was withheld or is not on record (the channel stopped being verified after the subscription): log it, return success, do not retry (a success result acknowledges the event). If the mail provider fails,
    return `isError: true` and KubeClaw retries for 24 hours.
 6. Return a result without `isError`.
 

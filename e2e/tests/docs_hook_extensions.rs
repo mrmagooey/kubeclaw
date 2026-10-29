@@ -82,7 +82,7 @@ fn the_server_guide_has_the_hook_row_the_keys_the_policy_and_the_covered_turn_pa
             "x-kubeclaw-user-credentials",
             "`tools`, `usage` (and `tools_truncated`) only when it sets `include_metadata`",
             "`include_metadata` (boolean, default false) is for `on_turn_post` only",
-            "`budget_secs` (1 to 30) is for the five turn-path hooks only",
+            "`budget_secs` (1 to 30) is for six hooks: the five turn-path hooks and `on_task_complete`",
             INCLUDE_TEXT_ERROR,
             INCLUDE_METADATA_ERROR,
             "The failure policy is fixed per hook kind except for the three guard hooks.",

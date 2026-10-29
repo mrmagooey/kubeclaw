@@ -2518,7 +2518,7 @@ a third-party capability (author guide section 5o). Design: `docs/specs/2026-10-
   skipped: the audit row says `skipped:not_authorized` and nothing is sent.
 - **Audit.** One `authz_audit` row per delivered or given-up event: `via = 'task_event'`, resource `capability:<name>`, reason
   `task_event:<status> task=<id> event_id=<id> outcome=<delivered|gave_up:<reason>|skipped:not_authorized> attempts=<n> result_included=<bool>`,
-  followed by ` last_error=<token>` when an attempt had failed. Retries write no row.
+  followed by ` last_error=<token>` when an attempt had failed. Retries write no task_event row (the policy check still writes its usual allow row on every attempt).
 - **Retry.** A failing delivery is retried with backoff (5 s doubling, capped at 1 hour) for 24 hours after the task ended, then given up
   (`max_age`, audited as `gave_up:max_age`). These all retry the same way and none gives up early: a failed call, a disabled user
   (`principal_not_active`, until enabled again), an identity token that cannot be minted (`principal_unavailable`, `identity_unavailable`, `identity_too_large`) and a
