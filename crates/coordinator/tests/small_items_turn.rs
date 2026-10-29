@@ -340,3 +340,162 @@ async fn a_cut_response_with_a_tool_call_on_a_covered_turn_drops_the_call_and_th
     assert!(!a.contains("tool_use"), "the covered path's stored rows carry no tool_use either: {a}");
     assert_eq!(w.sink.last_end().0, format!("looking{MARKER}"));
 }
+
+// ======================================================================= A: hook citations
+
+pub fn sha_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    format!("{:x}", sha2::Sha256::digest(bytes))
+}
+/// Stores `bytes` as a blob owned by `CHAN` and returns the inbound reference to it.
+pub async fn store_blob(w: &W, mime: &str, bytes: &[u8]) -> AttachmentRef {
+    store_blob_named(w, mime, bytes, "").await
+}
+pub async fn store_blob_named(w: &W, mime: &str, bytes: &[u8], name: &str) -> AttachmentRef {
+    let sha = sha_hex(bytes);
+    kubeclaw_store::attachment::insert_blob(&w.pool, CHAN, &sha, mime, bytes.len() as i64, bytes).await.unwrap();
+    AttachmentRef { uri: format!("blob:sha256:{sha}"), name: name.to_string(), mime: mime.to_string(), size: bytes.len() as u64, sha256: sha }
+}
+/// True when any message of the request carries an `image` content block.
+pub fn has_image_block(req: &kubeclaw_coordinator::llm::CompletionRequest) -> bool {
+    req.messages.iter().any(|m| m.content.as_array().is_some_and(|bs| bs.iter().any(|b| b["type"] == "image")))
+}
+
+fn link_block(uri: &str, title: &str) -> Value {
+    json!({"type": "resource_link", "uri": uri, "title": title})
+}
+fn model_text(req: &kubeclaw_coordinator::llm::CompletionRequest) -> String {
+    serde_json::to_string(&req.messages).unwrap()
+}
+fn uris(rich: &OutboundRich) -> Vec<String> {
+    rich.consulted_links.iter().map(|l| l.uri.clone()).collect()
+}
+
+#[tokio::test]
+async fn an_on_turn_pre_link_reaches_the_end_frame_and_the_model_sees_link_text_not_a_raw_block() {
+    let cap = mail_cap().with_endpoint_answer(
+        &ep("pre"),
+        PRE,
+        ok(json!([{"type": "text", "text": "Policy HR-12 applies."}, link_block("https://wiki.example.com/hr-12", "HR-12")])),
+        None,
+    );
+    let w = world(FakeLlm::scripted(vec![say_text("ok")]), &[spec("pre", &[PRE], json!({}))], cap, |_| {}).await;
+    say(&w, "c1", "t-1", "hi").await.unwrap();
+    let (_, error, rich) = w.sink.last_end();
+    assert!(error.is_none());
+    assert_eq!(rich.consulted_links.len(), 1);
+    assert_eq!(rich.consulted_links[0].uri, "https://wiki.example.com/hr-12");
+    assert_eq!(rich.consulted_links[0].title, "HR-12");
+    let wire = model_text(&w.llm.requests()[0]);
+    assert!(wire.contains("[link: https://wiki.example.com/hr-12]") && wire.contains("Policy HR-12 applies."), "{wire}");
+    assert!(!wire.contains("resource_link"), "no raw MCP block reaches the model: {wire}");
+    // injected context is never persisted: no stored row of any role mentions the hook link, so no later turn can replay it from history
+    for role in ["user", "assistant", "tool"] {
+        let stored = rows(&w, role).await.join("");
+        assert!(!stored.contains("hr-12") && !stored.contains("resource_link"), "{role}: {stored}");
+    }
+}
+
+#[tokio::test]
+async fn hook_links_go_before_tool_links() {
+    let cap = mail_cap()
+        .with_endpoint_answer(&ep("pre"), PRE, ok(json!([link_block("https://hook.example.com/a", "hook")])), None)
+        .with_endpoint_answer(&ep("mail"), "peek", ok(json!([{"type": "text", "text": "peeked"}, link_block("https://tool.example.com/b", "tool")])), None);
+    let w = world(
+        FakeLlm::scripted(vec![vec![call_peek("c1"), tool_use_end()], say_text("done")]),
+        &[spec("pre", &[PRE], json!({}))],
+        cap,
+        |_| {},
+    )
+    .await;
+    say(&w, "c1", "t-1", "hi").await.unwrap();
+    assert_eq!(uris(&w.sink.last_end().2), ["https://hook.example.com/a", "https://tool.example.com/b"]);
+}
+
+#[tokio::test]
+async fn a_guard_denial_after_on_attachment_delivers_no_links_and_the_allow_control_delivers_them() {
+    // The same setup twice: on_attachment answers a link, then an on_turn_pre guard answers `verdict`.
+    async fn run(verdict: &str) -> W {
+        let cap = mail_cap()
+            .with_endpoint_answer(&ep("att"), ATT, ok(json!([link_block("https://hook.example.com/att", "att")])), None)
+            .with_endpoint_answer(&ep("gate"), PRE, ok(json!([])), Some(json!({"kubeclaw/verdict": verdict})));
+        let w = world(
+            FakeLlm::scripted(vec![say_text("ok")]),
+            &[spec("att", &[ATT], json!({})), spec("gate", &[PRE], json!({}))],
+            cap,
+            |_| {},
+        )
+        .await;
+        let a = store_blob(&w, "image/png", b"abc").await;
+        let _ = say_with(&w, "c1", "t-1", "hi", vec![a]).await;
+        w
+    }
+    // control: with an allow verdict the on_attachment link is delivered, so the probe can see a link reach the sink
+    let w = run("allow").await;
+    assert_eq!(uris(&w.sink.last_end().2), ["https://hook.example.com/att"]);
+    // denial: the on_attachment hook DID run (its endpoint was called) yet no link reached any End and the model was never asked
+    let w = run("deny").await;
+    assert!(!args_to(&w, &ep("att")).is_empty(), "on_attachment ran before the denial");
+    assert!(!args_to(&w, &ep("gate")).is_empty(), "the guard ran");
+    let ends = w.sink.ends.lock().unwrap().clone();
+    assert!(ends.iter().all(|(_, _, rich)| rich.consulted_links.is_empty()), "a denied turn delivers no hook link: {ends:?}");
+    assert!(w.llm.requests().is_empty(), "the denial ended the turn before the model");
+}
+
+#[tokio::test]
+async fn an_on_attachment_link_reaches_the_end_frame_and_a_link_only_result_does_not_cover_audio() {
+    let att_cap = || mail_cap().with_endpoint_answer(&ep("att"), ATT, ok(json!([link_block("https://hook.example.com/att", "att")])), None);
+    let w = world(FakeLlm::scripted(vec![say_text("ok")]), &[spec("att", &[ATT], json!({}))], att_cap(), |_| {}).await;
+    let img = store_blob(&w, "image/png", b"abc").await;
+    say_with(&w, "c1", "t-1", "look", vec![img]).await.unwrap();
+    assert_eq!(w.sink.last_end().2.consulted_links.len(), 1);
+    assert!(model_text(&w.llm.requests()[0]).contains("[link: https://hook.example.com/att]"));
+    // the same hook on audio: the link-only result is NOT text coverage, the turn still fails closed
+    let w = world(FakeLlm::scripted(vec![say_text("ok")]), &[spec("att", &[ATT], json!({}))], att_cap(), |_| {}).await;
+    let wav = store_blob(&w, "audio/wav", b"RIFFxxxxWAVE").await;
+    let _ = say_with(&w, "c1", "t-1", "listen", vec![wav]).await;
+    assert!(!args_to(&w, &ep("att")).is_empty(), "the hook ran (control: the probe sees the call)");
+    assert!(w.llm.requests().is_empty(), "uncovered audio never reaches the model");
+    let ends = w.sink.ends.lock().unwrap().clone();
+    assert!(ends.iter().all(|(_, _, rich)| rich.consulted_links.is_empty()), "{ends:?}");
+}
+
+#[tokio::test]
+async fn the_real_registry_sink_gates_hook_links_on_the_declared_feature_and_a_reply_guard_replace_drops_them() {
+    use kubeclaw_coordinator::{ConnectionRegistry, RegistryOutboundSink};
+    use kubeclaw_proto::channel::{coordinator_msg::Payload, Features};
+    // channel gating: the registry sink clears the links unless the channel declared the feature (control: it did, in the second run)
+    for (declared, want) in [(false, 0usize), (true, 1usize)] {
+        let cap = mail_cap().with_endpoint_answer(&ep("pre"), PRE, ok(json!([link_block("https://hook.example.com/a", "a")])), None);
+        let registry = Arc::new(ConnectionRegistry::new());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        registry.attach(CHAN.to_string(), Features { streaming: true, consulted_links: declared, ..Default::default() }, tx, "h".to_string());
+        let sink = Arc::new(RegistryOutboundSink::new(registry));
+        sink.bind_turn("t-1", CHAN);
+        let w = world(FakeLlm::scripted(vec![say_text("ok")]), &[spec("pre", &[PRE], json!({}))], cap, move |d| d.outbound = sink).await;
+        say(&w, "c1", "t-1", "hi").await.unwrap();
+        let mut end = None;
+        while let Ok(msg) = rx.try_recv() {
+            if let Some(Payload::OutboundEnd(e)) = msg.unwrap().payload {
+                end = Some(e);
+            }
+        }
+        let end = end.expect("an OutboundEnd reached the channel");
+        assert_eq!(end.consulted_links.len(), want, "declared={declared}");
+    }
+    // a reply guard `replace` drops the rich output (links included)
+    let cap = mail_cap()
+        .with_endpoint_answer(&ep("pre"), PRE, ok(json!([link_block("https://hook.example.com/a", "a")])), None)
+        .with_endpoint_answer(&ep("ga"), REPLY, ok(text("[safe]")), Some(json!({"kubeclaw/verdict": "replace"})));
+    let w = world(
+        FakeLlm::scripted(vec![say_text("ok")]),
+        &[spec("pre", &[PRE], json!({})), spec("ga", &[REPLY], json!({REPLY: {}}))],
+        cap,
+        |_| {},
+    )
+    .await;
+    say(&w, "c1", "t-1", "hi").await.unwrap();
+    let (delivered, _, rich) = w.sink.last_end();
+    assert_eq!(delivered, "[safe]");
+    assert!(rich.consulted_links.is_empty(), "the guard judged text only; links are dropped with the staged attachments");
+}

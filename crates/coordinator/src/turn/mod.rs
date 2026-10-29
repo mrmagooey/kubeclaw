@@ -2058,10 +2058,11 @@ async fn run_turn_body(
     let mut native_documents: HashSet<String> = HashSet::new();
     let mut inbound_documents: Vec<(String, u64)> = Vec::new();
     let mut injected_context = Vec::new();
+    let mut hook_links: Vec<rich::ConsultedLink> = Vec::new();
     if !owned_blobs.is_empty() {
         let descriptors = attachment_descriptors(&owned_blobs, &resolved, &names)?;
         let records = hooks::run_attachment_hooks(deps, ctx, &descriptors).await?;
-        let attachment_injected = hooks::injected_content(&records);
+        let (attachment_injected, attachment_links) = hooks::injected_content_with_links(&records);
         // #124: audio needs a capability that RECEIVED audio and answered with real text; an empty reply is the documented
         // "not handled". Checked first (6.3), so when audio is uncovered its error wins over any document error.
         let has_audio = owned_blobs.iter().any(|b| {
@@ -2097,6 +2098,7 @@ async fn run_turn_body(
             })
             .collect();
         injected_context.extend(attachment_injected);
+        hook_links.extend(attachment_links);
     }
     // `first_turn` is "the conversation has no message rows", read BEFORE this turn's user row exists (spec 7.2); a task result
     // or a turn with no user text is never first.
@@ -2111,7 +2113,7 @@ async fn run_turn_body(
         _ => user_message.clone(),
     };
     let reply_text = pre_text.clone(); // the same text an opted-in on_turn_reply row gets (spec 3.3)
-    injected_context.extend(hooks::injected_content(
+    let (pre_injected, pre_links) = hooks::injected_content_with_links(
         &hooks::run_turn_pre_hooks(
             deps,
             ctx,
@@ -2119,7 +2121,9 @@ async fn run_turn_body(
             pre_text,
         )
         .await?,
-    ));
+    );
+    injected_context.extend(pre_injected);
+    hook_links.extend(pre_links);
     // The user row is persisted only now: a message refused by a closed on_attachment, the audio check or a guard deny / closed
     // failure above never reaches the history (spec 7.2), and `load_context` below still sees it LAST.
     let current_message_id = match &user_message {
@@ -2180,6 +2184,7 @@ async fn run_turn_body(
     // Spec §4.1: the turn's rich side outputs. `images_enabled` is asked once.
     let images_enabled = deps.llm.supports_images();
     let mut turn_rich = seeded_rich.unwrap_or_default();
+    turn_rich.prepend_links(hook_links);
     turn_rich.set_inbound_documents(inbound_documents);
     let mut final_text = String::new();
     let approvals = approval::TurnApprovals::default(); // outlives the iterations: a refusal holds for the whole turn

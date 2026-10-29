@@ -118,12 +118,47 @@ pub struct HookRecord {
 /// empty user message (a real LLM API rejects one). Content that is neither an array nor a non-blank string (`null`,
 /// `""`, a number, an object) is not a valid message either and is skipped too.
 pub fn injected_content(records: &[HookRecord]) -> Vec<serde_json::Value> {
-    records
+    injected_content_with_links(records).0
+}
+
+/// `injected_content` plus the consulted links its `resource_link` blocks stage (spec A): each `resource_link` in a COPY of an
+/// injected record's content is replaced by one `text` block holding what the tool-link code returns (`[link: <uri>]`, the
+/// user-only placeholder, or the unsupported-block text); every other block passes unchanged. A link is staged when its audience
+/// includes the user and its uri is valid. Only records that are injected (`Ok` and something to say) contribute, so an `isError`
+/// or empty record stages nothing. The record's own `content` is untouched: coverage reads it raw, so a link never covers.
+pub fn injected_content_with_links(
+    records: &[HookRecord],
+) -> (Vec<serde_json::Value>, Vec<super::rich::ConsultedLink>) {
+    let mut links = Vec::new();
+    let content = records
         .iter()
         .filter(|r| r.outcome == HookOutcome::Ok)
         .filter(|r| has_something_to_say(&r.content))
-        .map(|r| r.content.clone())
-        .collect()
+        .map(|r| convert_links(&r.content, &mut links))
+        .collect();
+    (content, links)
+}
+
+fn convert_links(
+    content: &serde_json::Value,
+    links: &mut Vec<super::rich::ConsultedLink>,
+) -> serde_json::Value {
+    let serde_json::Value::Array(blocks) = content else {
+        return content.clone();
+    };
+    serde_json::Value::Array(
+        blocks
+            .iter()
+            .map(|b| {
+                if b["type"] != "resource_link" {
+                    return b.clone();
+                }
+                let (text, staged) = super::rich::hook_link_block(b);
+                links.extend(staged);
+                serde_json::json!({"type": "text", "text": text})
+            })
+            .collect(),
+    )
 }
 
 fn has_something_to_say(content: &serde_json::Value) -> bool {
@@ -3052,5 +3087,53 @@ mod tests {
         assert!(row_call_context("turn-1", None, None)
             .user_services
             .is_empty());
+    }
+
+    fn link(uri: &str, title: &str) -> serde_json::Value {
+        serde_json::json!({"type": "resource_link", "uri": uri, "title": title})
+    }
+
+    #[test]
+    fn injected_content_converts_links_in_a_copy_keeps_other_blocks_and_stages_in_record_order() {
+        let img = serde_json::json!({"type": "image", "data": "QUJD", "mimeType": "image/png", "annotations": {"audience": ["user"]}});
+        let r1 = rec_doc(&[], HookOutcome::Ok, serde_json::json!([
+            {"type": "text", "text": "Policy HR-12 applies."}, link("https://wiki.example.com/hr-12", "HR-12"), img.clone()
+        ]));
+        let (content, links) = injected_content_with_links(&[r1.clone()]);
+        assert_eq!(content, vec![serde_json::json!([
+            {"type": "text", "text": "Policy HR-12 applies."},
+            {"type": "text", "text": "[link: https://wiki.example.com/hr-12]"},
+            img
+        ])], "text untouched and in order; the image block with an annotations key passes unchanged");
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].title, "HR-12");
+        assert_eq!(r1.content[1]["type"], "resource_link", "the record itself is not mutated: coverage reads the raw content");
+        assert_eq!(injected_content(&[r1]), content, "the wrapper returns the same content");
+    }
+
+    #[test]
+    fn a_link_never_covers_and_skipped_records_stage_nothing() {
+        let only_link = rec_doc(&[0], HookOutcome::Ok, serde_json::json!([link("https://x.test/a", "a")]));
+        let (content, links) = injected_content_with_links(std::slice::from_ref(&only_link));
+        assert_eq!((content.len(), links.len()), (1, 1), "a link-only result is injected");
+        let mut audio = only_link.clone();
+        audio.received_audio = true;
+        assert!(!audio_covered(&[audio]) && !document_covered(&[only_link.clone()], 0), "converted links never cover");
+        for outcome in [HookOutcome::IsError, HookOutcome::Timeout, HookOutcome::TransportError, HookOutcome::NotCalled] {
+            let r = rec_doc(&[0], outcome, serde_json::json!([link("https://x.test/a", "a")]));
+            assert_eq!(injected_content_with_links(&[r]), (vec![], vec![]), "{outcome:?}");
+        }
+        // "nothing to say" (empty or only blank text) stages nothing
+        let blank = rec_doc(&[], HookOutcome::Ok, serde_json::json!([{"type": "text", "text": "  "}]));
+        assert_eq!(injected_content_with_links(&[blank]), (vec![], vec![]));
+    }
+
+    #[test]
+    fn links_across_records_keep_record_order_and_the_staging_list_is_uncapped_here() {
+        let many = |from: usize| serde_json::json!((from..from + 13).map(|n| link(&format!("https://x.test/{n}"), "t")).collect::<Vec<_>>());
+        let (_, links) = injected_content_with_links(&[rec_doc(&[], HookOutcome::Ok, many(0)), rec_doc(&[], HookOutcome::Ok, many(100))]);
+        assert_eq!(links.len(), 26, "hooks.rs stages everything; the cap is applied by TurnRichState::prepend_links");
+        assert_eq!(links[0].uri, "https://x.test/0");
+        assert_eq!(links[13].uri, "https://x.test/100");
     }
 }

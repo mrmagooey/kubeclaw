@@ -266,6 +266,15 @@ impl TurnRichState {
             title,
         });
     }
+
+    /// Hook links go FIRST (spec A, point 3): they are added through the same `add_link` (dedupe, 20-link cap) before any link a tool
+    /// already staged, so the shared cap is won by the hooks. Existing links keep their relative order after them.
+    pub fn prepend_links(&mut self, hook_links: Vec<ConsultedLink>) {
+        let existing = std::mem::take(&mut self.links);
+        for l in hook_links.into_iter().chain(existing) {
+            self.add_link(&l.uri, l.title);
+        }
+    }
 }
 
 // ---------------------------------------------------------------- audience
@@ -666,6 +675,20 @@ fn link_block(block: &Value, cx: &Cx<'_>, state: &mut TurnRichState) -> String {
     } else {
         LINK_USER_ONLY_TEXT.to_string()
     }
+}
+
+/// A hook's `resource_link` block (docs/specs/2026-10-29-v2-small-interface-items.md A): exactly `link_block`'s validation and audience
+/// rules, run against a scratch state so the caller gets the text for the prompt and the link it would stage, without touching a
+/// turn's own state. The record's `Ok` outcome (the `isError` rule) is the caller's filter, so `is_error` is false here.
+pub fn hook_link_block(block: &Value) -> (String, Option<ConsultedLink>) {
+    let mut scratch = TurnRichState::default();
+    let cx = Cx {
+        tool_use_id: "",
+        is_error: false,
+        images_enabled: false,
+    };
+    let text = link_block(block, &cx, &mut scratch);
+    (text, scratch.links.into_iter().next())
 }
 
 /// Sum over `image`/`audio` `data` and `resource.blob` of the estimated
@@ -1844,5 +1867,58 @@ mod tests {
         // Control: the same probe sees an image the existing path does attach.
         let (_, s) = norm(&res(vec![bin("image", "image/png", PNG, None)]));
         assert_eq!(s.model_images()["t1"].len(), 1);
+    }
+
+    #[test]
+    fn hook_link_block_is_the_tool_link_code_and_stages_only_a_user_visible_valid_link() {
+        let link = |extra: serde_json::Value| {
+            let mut b = serde_json::json!({"type": "resource_link", "uri": "https://wiki.example.com/hr-12", "title": "HR-12 leave policy"});
+            b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            b
+        };
+        let (text, staged) = hook_link_block(&link(serde_json::json!({})));
+        assert_eq!(text, "[link: https://wiki.example.com/hr-12]");
+        assert_eq!(staged, Some(ConsultedLink { uri: "https://wiki.example.com/hr-12".into(), title: "HR-12 leave policy".into() }));
+        // audience ["user"] exactly: the model sees the placeholder, the user still gets the link
+        let (text, staged) = hook_link_block(&link(serde_json::json!({"annotations": {"audience": ["user"]}})));
+        assert_eq!((text.as_str(), staged.is_some()), (LINK_USER_ONLY_TEXT, true));
+        // audience ["assistant"] / []: the model sees the link text, nothing is staged
+        for aud in [serde_json::json!(["assistant"]), serde_json::json!([])] {
+            let (text, staged) = hook_link_block(&link(serde_json::json!({"annotations": {"audience": aud}})));
+            assert_eq!(text, "[link: https://wiki.example.com/hr-12]");
+            assert!(staged.is_none());
+        }
+        // an invalid uri is the tool text and stages nothing (ftp, userinfo, whitespace, over 2048 bytes, missing, not a string)
+        let long = format!("https://example.com/{}", "a".repeat(2100));
+        for uri in [serde_json::json!("ftp://x.test/a"), serde_json::json!("https://u:p@x.test/a"), serde_json::json!("https://x.test/a b"), serde_json::json!(long), serde_json::json!(5)] {
+            let (text, staged) = hook_link_block(&serde_json::json!({"type": "resource_link", "uri": uri}));
+            assert_eq!(text, UNSUPPORTED_BLOCK_TEXT);
+            assert!(staged.is_none());
+        }
+        let (text, staged) = hook_link_block(&serde_json::json!({"type": "resource_link"}));
+        assert_eq!((text.as_str(), staged.is_none()), (UNSUPPORTED_BLOCK_TEXT, true));
+    }
+
+    #[test]
+    fn prepend_links_puts_hook_links_first_dedupes_and_shares_the_cap() {
+        let l = |n: usize| ConsultedLink { uri: format!("https://x.test/{n}"), title: format!("t{n}") };
+        let mut s = TurnRichState::default();
+        s.add_link("https://x.test/tool", "tool".into());
+        s.prepend_links(vec![l(1), l(2), l(1)]);
+        let uris: Vec<&str> = s.links().iter().map(|k| k.uri.as_str()).collect();
+        assert_eq!(uris, ["https://x.test/1", "https://x.test/2", "https://x.test/tool"], "hook links first, duplicate collapsed");
+        let mut s = TurnRichState::default();
+        s.prepend_links((0..25).map(l).collect());
+        assert_eq!(s.links().len(), MAX_CONSULTED_LINKS);
+        assert_eq!(s.links()[0].uri, "https://x.test/0");
+        // the shared cap: hook links win it over later tool links
+        let mut s = TurnRichState::default();
+        for n in 100..110 {
+            s.add_link(&format!("https://x.test/{n}"), "tool".into());
+        }
+        s.prepend_links((0..15).map(l).collect());
+        assert_eq!(s.links().len(), MAX_CONSULTED_LINKS);
+        assert_eq!(s.links()[14].uri, "https://x.test/14");
+        assert_eq!(s.links()[15].uri, "https://x.test/100");
     }
 }
