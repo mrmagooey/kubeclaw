@@ -1533,6 +1533,9 @@ fn the_coordinator_refuses_to_start_on_an_unusable_output_limit_or_large_attachm
     let bin = env!("CARGO_BIN_EXE_kubeclaw-coordinator");
     let run = |envs: &[(&str, &str)]| {
         let o = std::process::Command::new(bin)
+            .env_remove("KUBECLAW_MAX_OUTPUT_TOKENS")
+            .env_remove("KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES")
+            .env_remove("KUBECLAW_CONTEXT_WINDOW_TOKENS")
             .envs(envs.iter().copied())
             .output()
             .expect("spawn coordinator");
@@ -1564,9 +1567,16 @@ fn the_coordinator_refuses_to_start_on_an_unusable_output_limit_or_large_attachm
         .spawn()
         .expect("spawn coordinator");
     std::thread::sleep(Duration::from_secs(3));
+    let still_running = matches!(child.try_wait(), Ok(None));
     let _ = child.kill();
     let output = child.wait_with_output().expect("collect coordinator output");
     let stderr = String::from_utf8_lossy(&output.stderr);
+    // Without a database env the binary exits at the next startup step (`KUBECLAW_DATABASE_URL must be set`), which is itself proof it
+    // got past the parse; with one configured it is still running. Either way the control saw the binary run PAST the two parses.
+    assert!(
+        still_running || stderr.contains("KUBECLAW_DATABASE_URL must be set"),
+        "the binary must get past the parse (still running, or failing at the database step), else this control proves nothing: {stderr}"
+    );
     assert!(
         !stderr.contains("KUBECLAW_MAX_OUTPUT_TOKENS") && !stderr.contains("KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES"),
         "boundary values must never fail their own check: {stderr}"
