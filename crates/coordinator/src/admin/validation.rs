@@ -1747,7 +1747,8 @@ mod tests {
             assert_eq!(hn::canonical(e.hook().dotted()), Some(e.hook()));
             seen.insert(e.hook());
         }
-        seen.insert(hn::HookKind::OnTaskComplete); // the task-event worker's hook (Task 7 pins events::TASK_COMPLETE_HOOK to it)
+        assert_eq!(crate::task::events::TASK_COMPLETE_HOOK, hn::HookKind::OnTaskComplete);
+        seen.insert(crate::task::events::TASK_COMPLETE_HOOK);
         assert_eq!(seen.len(), 9);
         assert_eq!(seen, hn::HookKind::ALL.into_iter().collect());
     }

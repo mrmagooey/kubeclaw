@@ -421,6 +421,13 @@ mod tests {
                 input_schema: serde_json::json!({"type": "object"}),
             })
             .collect();
+        for n in kubeclaw_store::hook_names::HookKind::OnTaskComplete.spellings() {
+            tools.push(crate::capability::McpTool {
+                name: n.to_string(),
+                description: String::new(),
+                input_schema: serde_json::json!({"type": "object"}),
+            });
+        }
         tools.push(crate::capability::McpTool {
             name: "echo".into(),
             description: String::new(),
@@ -431,7 +438,7 @@ mod tests {
         assert_eq!(
             names,
             vec!["cap__echo"],
-            "control: the ordinary tool stays, the three hooks are dropped"
+            "control: the ordinary tool stays, the three lifecycle hooks and both task_complete spellings are dropped"
         );
     }
 

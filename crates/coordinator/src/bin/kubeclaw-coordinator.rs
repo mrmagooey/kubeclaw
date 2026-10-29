@@ -984,6 +984,17 @@ async fn run_server_inner(
         },
         kubeclaw_coordinator::lifecycle::LIFECYCLE_TICK,
     );
+    // docs/specs/2026-10-28-v2-task-complete-hook.md: delivers `kubeclaw.on_task_complete` events from the task-event outbox.
+    let _task_event_worker = kubeclaw_coordinator::task::events::spawn_task_event_worker(
+        kubeclaw_coordinator::task::events::TaskEventDeps {
+            pool: pool.clone(),
+            client: capabilities.clone(),
+            keyring: Arc::new(keyring.clone()),
+            policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
+            identity_token_max_bytes: config.gateway.identity_token_max_bytes,
+        },
+        kubeclaw_coordinator::task::events::TASK_EVENT_TICK,
+    );
     let admin_state = Arc::new(
         AdminState::new(
             Arc::new(kubeclaw_coordinator::auth::CompositeAuthenticator::new(
