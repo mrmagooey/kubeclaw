@@ -31,6 +31,10 @@
 //! - `PAD_TOKENS:<n>` -- inflates reported `usage.input_tokens` by `n`.
 //! - `RECALL` (as the last user message) -- replies with the first message's text.
 //! - `RETRY_ONCE_429` -- answers the first request with this text with a bare 429.
+//! - `CUT_AT_LIMIT` (anywhere in the trailing user messages) -- a text reply whose `stop_reason` is `max_tokens`, the provider's
+//!   "stopped at the output limit" (docs/specs/2026-10-29-v2-small-interface-items.md B4).
+//! - `COUNT_IMAGES` (same scan) -- replies `images in this turn: <n>`, the `image` blocks of the trailing user messages; with a hook that
+//!   appends its own message after the user's, this still sees the image the user attached.
 //! - `COUNT_MEDIA` (as the last user message) -- replies
 //!   `media top_level_documents=<n> nested_documents=<m>`: the `document` blocks at the top level of
 //!   any message and inside any `tool_result`, across the whole history.
@@ -118,6 +122,8 @@ pub struct MessagesRequest {
     pub stream: bool,
     #[serde(default)]
     pub system: Option<String>,
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
     pub messages: Vec<WireMessage>,
 }
 
@@ -529,6 +535,8 @@ fn first_tool_result_document(
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScriptedReply {
     Text(String),
+    /// A text reply that stopped at the provider's output limit (`stop_reason: "max_tokens"`).
+    CutAtLimit(String),
     ToolUse {
         id: String,
         name: String,
@@ -537,6 +545,9 @@ pub enum ScriptedReply {
 }
 
 const TOOL_TRIGGER_PREFIX: &str = "CALL_TOOL:";
+const CUT_AT_LIMIT_TRIGGER: &str = "CUT_AT_LIMIT";
+const CUT_AT_LIMIT_TEXT: &str = "partial reply that stopped at the output limit";
+const COUNT_IMAGES_TRIGGER: &str = "COUNT_IMAGES";
 
 /// The scripting rules documented at the top of this file. Pure and
 /// synchronous, so it is covered directly by unit tests with no HTTP or
@@ -641,6 +652,23 @@ pub fn decide_reply(
         .map(|m| extract_text(&m.content))
         .collect();
     let last_text = trailing_user_texts.first().cloned().unwrap_or_default();
+    if trailing_user_texts.iter().any(|t| t.trim() == CUT_AT_LIMIT_TRIGGER) {
+        return Ok(ScriptedReply::CutAtLimit(CUT_AT_LIMIT_TEXT.to_string()));
+    }
+    if trailing_user_texts.iter().any(|t| t.trim() == COUNT_IMAGES_TRIGGER) {
+        let n: usize = messages
+            .iter()
+            .rev()
+            .take_while(|m| m.role == "user")
+            .map(|m| {
+                blocks_of(&m.content)
+                    .iter()
+                    .filter(|b| b.get("type").and_then(Value::as_str) == Some("image"))
+                    .count()
+            })
+            .sum();
+        return Ok(ScriptedReply::Text(format!("images in this turn: {n}")));
+    }
     let text_to_parse = trailing_user_texts
         .iter()
         .find(|t| t.starts_with(TOOL_TRIGGER_PREFIX))
@@ -724,7 +752,7 @@ pub fn decide_reply(
 
 fn content_block(reply: &ScriptedReply) -> Value {
     match reply {
-        ScriptedReply::Text(t) => json!({ "type": "text", "text": t }),
+        ScriptedReply::Text(t) | ScriptedReply::CutAtLimit(t) => json!({ "type": "text", "text": t }),
         ScriptedReply::ToolUse { id, name, input } => {
             json!({ "type": "tool_use", "id": id, "name": name, "input": input })
         }
@@ -734,6 +762,7 @@ fn content_block(reply: &ScriptedReply) -> Value {
 fn stop_reason(reply: &ScriptedReply) -> &'static str {
     match reply {
         ScriptedReply::Text(_) => "end_turn",
+        ScriptedReply::CutAtLimit(_) => "max_tokens",
         ScriptedReply::ToolUse { .. } => "tool_use",
     }
 }
@@ -793,7 +822,7 @@ fn streaming_events(model: &str, reply: &ScriptedReply, input_tokens: u32) -> Ve
         }),
     );
     match reply {
-        ScriptedReply::Text(t) => {
+        ScriptedReply::Text(t) | ScriptedReply::CutAtLimit(t) => {
             push(
                 "content_block_start",
                 json!({ "type": "content_block_start", "index": 0,
@@ -902,6 +931,7 @@ async fn messages(
     state.calls.lock().unwrap().push(json!({
         "path": "/v1/messages",
         "headers": headers_json(&headers),
+        "max_tokens": req.max_tokens,
     }));
     *state.last_headers.lock().unwrap() = headers
         .iter()
@@ -2304,5 +2334,30 @@ mod tests {
         // Control: with no documents anywhere both counts are zero.
         let none = vec![wm("user", Value::String("COUNT_MEDIA".into()))];
         assert_eq!(decide_reply(None, &none).unwrap(), ScriptedReply::Text("media top_level_documents=0 nested_documents=0".into()));
+    }
+
+    #[test]
+    fn cut_at_limit_replies_with_a_text_that_stops_at_max_tokens() {
+        let r = decide_reply(None, &[msg("user", json!("CUT_AT_LIMIT"))]).unwrap();
+        assert_eq!(r, ScriptedReply::CutAtLimit("partial reply that stopped at the output limit".into()));
+        assert_eq!(stop_reason(&r), "max_tokens");
+        assert_eq!(content_block(&r)["type"], "text");
+        // the directive is found anywhere in the trailing user run (a hook may append its own message after it)
+        let r = decide_reply(None, &[msg("user", json!("CUT_AT_LIMIT")), msg("user", json!("hook context"))]).unwrap();
+        assert!(matches!(r, ScriptedReply::CutAtLimit(_)));
+        // control: ordinary text still echoes and ends the turn
+        let r = decide_reply(None, &[msg("user", json!("hello"))]).unwrap();
+        assert_eq!(stop_reason(&r), "end_turn");
+    }
+
+    #[test]
+    fn count_images_counts_the_image_blocks_of_the_trailing_user_run() {
+        let img = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}});
+        let with = msg("user", json!([{"type": "text", "text": "COUNT_IMAGES"}, img.clone()]));
+        assert_eq!(decide_reply(None, &[with]).unwrap(), ScriptedReply::Text("images in this turn: 1".into()));
+        let hook_after = [msg("user", json!([{"type": "text", "text": "COUNT_IMAGES"}, img.clone()])), msg("user", json!("hook text"))];
+        assert_eq!(decide_reply(None, &hook_after).unwrap(), ScriptedReply::Text("images in this turn: 1".into()));
+        let none = msg("user", json!([{"type": "text", "text": "COUNT_IMAGES"}]));
+        assert_eq!(decide_reply(None, &[none]).unwrap(), ScriptedReply::Text("images in this turn: 0".into()));
     }
 }
