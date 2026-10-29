@@ -20,6 +20,7 @@ use sqlx::PgPool;
 pub const CHAN: &str = "chan-1";
 pub const PRE: &str = "kubeclaw.on_turn_pre";
 pub const REPLY: &str = "kubeclaw.on_turn_reply";
+pub const POST: &str = "kubeclaw.on_turn_post";
 pub const ATT: &str = "kubeclaw.on_attachment";
 pub const MARKER: &str = "\n\n[reply cut off: output limit reached]";
 
@@ -309,6 +310,22 @@ async fn a_cut_reply_on_a_covered_turn_carries_the_marker_into_the_guard_and_the
     let w = world(FakeLlm::scripted(cut_script()), &[guard()], cap, |_| {}).await;
     say(&w, "c1", "t-1", "go").await.unwrap();
     assert_eq!(w.sink.last_end().0, "ga: reply declined");
+    assert!(!rows(&w, "assistant").await.join("").contains("reply cut off"), "the denied original, marker included, is not stored");
+}
+
+#[tokio::test]
+async fn an_opted_in_post_hook_sees_the_cut_reply_with_the_marker_on_an_uncovered_turn() {
+    let cap = mail_cap().with_endpoint_answer(&ep("pa"), POST, ok(json!([])), None);
+    let w = world(
+        FakeLlm::scripted(vec![cut(vec![StreamEvent::TextDelta("partial".into())])]),
+        &[spec("pa", &[POST], json!({POST: {"include_text": true}}))],
+        cap,
+        |_| {},
+    )
+    .await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    wait_until(|| !args_to(&w, &ep("pa")).is_empty()).await;
+    assert_eq!(args_to(&w, &ep("pa"))[0]["reply"], format!("partial{MARKER}"), "the post hook's reply is the delivered text, marker included");
 }
 
 #[tokio::test]
