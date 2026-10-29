@@ -543,10 +543,10 @@ fn message_kind_and_output(block: &str) -> (Option<String>, Option<u32>) {
 fn decode_sse_events(block: &str, st: &mut DecodeState) -> anyhow::Result<Vec<StreamEvent>> {
     let (kind, output) = message_kind_and_output(block);
     // A pending cut-block error is resolved by the very next event: only a `message_delta` can keep the stream going.
-    let pending = st.pending_tool_error.take();
-    if pending.is_some() && kind.as_deref() != Some("message_delta") {
-        return Err(pending.expect("checked is_some"));
-    }
+    let pending = match st.pending_tool_error.take() {
+        Some(p) if kind.as_deref() != Some("message_delta") => return Err(p),
+        p => p,
+    };
     let decoded = match decode_sse_event(block, &mut st.tool_blocks) {
         Err(e) if e.downcast_ref::<ToolArgsNotJson>().is_some() => {
             st.pending_tool_error = Some(e);
@@ -606,7 +606,7 @@ fn sse_to_events(
         }
         // The stream ended with a cut block unresolved (no `message_delta`): the original error, as today.
         if let Some(pending) = state.pending_tool_error.take() {
-            Err::<(), anyhow::Error>(pending)?;
+            Err(pending)?;
         }
     }
 }
@@ -1499,12 +1499,30 @@ mod tests {
         for next in [
             ("ping", serde_json::json!({"type": "ping"})),
             tool_start(1),
+            ("message_start", serde_json::json!({"type": "message_start", "message": {"usage": {"input_tokens": 5}}})),
             ("message_stop", serde_json::json!({"type": "message_stop"})),
         ] {
             let got = results_of(&[tool_start(0), tool_delta(0, "{not json"), tool_stop(0), next.clone(), delta_stop("max_tokens")]).await;
             assert_eq!(got.len(), 1, "{next:?}: {got:?}");
             assert!(got[0].as_ref().unwrap_err().to_string().contains("toolu_0"), "{next:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_undecodable_event_after_a_cut_block_returns_the_pending_error_not_the_decode_error() {
+        use futures::StreamExt;
+        let body = format!(
+            "{}{}{}event: content_block_delta\ndata: not-json-at-all\n\n",
+            format_args!("event: {}\ndata: {}\n\n", tool_start(0).0, tool_start(0).1),
+            format_args!("event: {}\ndata: {}\n\n", tool_delta(0, "{not json").0, tool_delta(0, "{not json").1),
+            format_args!("event: {}\ndata: {}\n\n", tool_stop(0).0, tool_stop(0).1),
+        );
+        let bytes = futures::stream::iter(vec![Ok::<_, reqwest::Error>(bytes::Bytes::from(body))]);
+        let got: Vec<_> = Box::pin(sse_to_events(bytes)).collect().await;
+        assert_eq!(got.len(), 1, "{got:?}");
+        let e = got[0].as_ref().unwrap_err().to_string();
+        assert!(e.contains("toolu_0") && e.contains("non-JSON arguments"), "{e}");
+        assert!(!e.contains("malformed SSE data line"), "{e}");
     }
 
     #[tokio::test]
