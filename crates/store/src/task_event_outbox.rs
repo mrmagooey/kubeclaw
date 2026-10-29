@@ -76,6 +76,12 @@ pub struct OutboxRow {
 /// whose capability has `hook_config.<spelling>.include_result` exactly JSON `true` (compared as jsonb, never cast: a seeded
 /// `"yes"` must not read as true and a seeded `"soon"` must not abort the caller's transaction). The task must be terminal: the
 /// `status` CHECK rejects anything else and the error rolls the caller's transaction back.
+///
+/// `event_id` is fresh per call, so `UNIQUE (event_id, capability)` does NOT dedupe repeated calls: callers must call this only from
+/// inside the guarded terminal transition of the task (the one that moves the row from non-terminal to terminal exactly once).
+/// There is deliberately no `UNIQUE (task_id, capability)`: a duplicate would abort the completion transaction. Contract edges: an
+/// unknown `task_id`, or no subscribing capability, is `Ok(0)` with nothing written; the terminal-status check applies only when
+/// there is at least one row to insert (a non-terminal task with no subscribers is also `Ok(0)`).
 pub async fn enqueue_in_tx(
     conn: &mut PgConnection,
     task_id: Uuid,

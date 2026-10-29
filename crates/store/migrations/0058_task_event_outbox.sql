@@ -28,3 +28,5 @@ CREATE INDEX task_event_outbox_pending ON task_event_outbox (next_attempt_at)
     WHERE delivered_at IS NULL AND gave_up_at IS NULL;
 CREATE INDEX task_event_outbox_principal ON task_event_outbox (principal)
     WHERE delivered_at IS NULL AND gave_up_at IS NULL;
+-- ON DELETE CASCADE from task would otherwise sequentially scan this table for every task delete.
+CREATE INDEX task_event_outbox_task ON task_event_outbox (task_id);

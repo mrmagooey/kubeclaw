@@ -160,7 +160,7 @@ fn result_text_of_joins_text_blocks_and_counts_characters() {
     // the separator counts as a character: "ab" + "\n" + "c" with limit 2 keeps "ab" and reports the cut
     let (t, tr) = result_text_of(&json!([{"type":"text","text":"ab"},{"type":"text","text":"c"}]), 2);
     assert_eq!((t.as_str(), tr), ("ab", true));
-    // a 16 MiB block yields exactly 16,000 characters (correctness only; early stop is not claimed here, see the timing test below)
+    // a 16 MiB block yields exactly 16,000 characters (correctness only; early stop is not asserted)
     let huge = "y".repeat(16 * 1024 * 1024);
     let (t, tr) = result_text_of(&json!([{"type":"text","text":huge}, {"type":"text","text":"never reached"}]), 16_000);
     assert_eq!((t.len(), tr), (16_000, true));
@@ -361,4 +361,35 @@ async fn principal_erased_reads_erased_at_and_treats_a_missing_user_as_erased() 
     sqlx::query(r#"UPDATE "user" SET erased_at = now() WHERE id = $1"#).bind(w.principal.0).execute(&w.pool).await.unwrap();
     assert!(principal_erased(&w.pool, w.principal.0).await.unwrap());
     assert!(principal_erased(&w.pool, Uuid::new_v4()).await.unwrap(), "no such user: nothing to notify about");
+}
+
+#[tokio::test]
+async fn enqueue_with_no_subscriber_or_an_unknown_task_writes_nothing_and_succeeds() {
+    let w = world().await;
+    cap(&w.pool, "plain", &["kubeclaw/on_turn_post"], json!({})).await;
+    let t = ended_task(&w, "e1", "completed").await;
+    assert_eq!(enqueue(&w.pool, t, Some(("x", false))).await, 0, "terminal task, no subscribing capability");
+    cap(&w.pool, "echo", &["kubeclaw.on_task_complete"], json!({})).await;
+    assert_eq!(enqueue(&w.pool, Uuid::new_v4(), None).await, 0, "unknown task id: Ok(0)");
+    assert_eq!(one::<i64>(&w.pool, "SELECT count(*) FROM task_event_outbox").await, 0);
+    assert_eq!(enqueue(&w.pool, t, None).await, 1, "positive control: the subscriber now gets a row");
+}
+
+#[tokio::test]
+async fn an_expired_lease_is_re_leased_and_the_first_workers_marks_are_refused() {
+    let w = world().await;
+    cap(&w.pool, "echo", &["kubeclaw.on_task_complete"], json!({})).await;
+    let t = ended_task(&w, "e1", "completed").await;
+    enqueue(&w.pool, t, None).await;
+    let a = lease_due(&w.pool, 8, 1).await.unwrap().pop().unwrap();
+    sqlx::query("UPDATE task_event_outbox SET leased_until = now() - interval '1 second'").execute(&w.pool).await.unwrap();
+    let b = lease_due(&w.pool, 8, 150).await.unwrap().pop().unwrap();
+    assert_eq!(a.id, b.id);
+    assert_ne!(a.leased_until, b.leased_until);
+    assert!(!mark_delivered(&w.pool, a.id, a.leased_until).await.unwrap());
+    assert!(!mark_retry(&w.pool, a.id, a.leased_until, 1, Utc::now(), "timeout").await.unwrap());
+    let (lease, attempts, delivered): (Option<DateTime<Utc>>, i32, Option<DateTime<Utc>>) =
+        sqlx::query_as("SELECT leased_until, attempts, delivered_at FROM task_event_outbox").fetch_one(&w.pool).await.unwrap();
+    assert_eq!((lease, attempts, delivered), (Some(b.leased_until), 0, None), "still leased to B, untouched");
+    assert!(mark_delivered(&w.pool, b.id, b.leased_until).await.unwrap(), "B's mark succeeds");
 }
