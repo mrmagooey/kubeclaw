@@ -2,6 +2,7 @@
 442.00 background_jobs 9
 330.00 capability_composition 27
 310.00 identity 6
+300.00 task_complete_hook 9
 231.00 device_identity 10
 209.00 hook_extensions 4
 196.00 workload_identity 8
