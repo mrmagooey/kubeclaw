@@ -171,31 +171,70 @@ fn has_something_to_say(content: &serde_json::Value) -> bool {
     }
 }
 
-/// Some record that satisfies `received` answered successfully with at least one MCP text block whose text is not blank.
-fn text_covered(records: &[HookRecord], received: impl Fn(&HookRecord) -> bool) -> bool {
+/// Whether a record answered `Ok` and consumed what it received: `_meta["kubeclaw/consumed"]` is exactly JSON `true`. Pure (no
+/// logging); `consumed_by` is the set form of this and the one place that logs.
+fn consumed_flag(r: &HookRecord) -> bool {
+    r.outcome == HookOutcome::Ok
+        && r.meta
+            .as_ref()
+            .and_then(|m| m.get(CONSUMED_META_KEY))
+            .is_some_and(|v| v == &serde_json::Value::Bool(true))
+}
+
+/// Some record that satisfies `received` answered successfully AND either returned at least one MCP text block whose text is not
+/// blank or consumed what it received. Text coverage and consumption are independent; either covers.
+fn covered(records: &[HookRecord], received: impl Fn(&HookRecord) -> bool) -> bool {
     records
         .iter()
         .filter(|r| received(r) && r.outcome == HookOutcome::Ok)
         .any(|r| {
-            r.content.as_array().is_some_and(|blocks| {
-                blocks.iter().any(|b| {
-                    b["type"] == "text" && b["text"].as_str().is_some_and(|t| !t.trim().is_empty())
+            consumed_flag(r)
+                || r.content.as_array().is_some_and(|blocks| {
+                    blocks.iter().any(|b| {
+                        b["type"] == "text"
+                            && b["text"].as_str().is_some_and(|t| !t.trim().is_empty())
+                    })
                 })
-            })
         })
 }
 
+/// D: the descriptor indices that some `Ok` record consumed: the union of `received` over records for which `consumed_flag` holds.
+/// A non-boolean value warns (capability name only) and counts as not consumed; `false` is the valid "no" and logs nothing.
+pub fn consumed_by(records: &[HookRecord]) -> std::collections::HashSet<usize> {
+    let mut out = std::collections::HashSet::new();
+    for r in records {
+        if consumed_flag(r) {
+            tracing::debug!(capability = %r.capability, indices = ?r.received, "attachment hook consumed what it received");
+            out.extend(r.received.iter().copied());
+        } else if r.outcome == HookOutcome::Ok
+            && r.meta
+                .as_ref()
+                .and_then(|m| m.get(CONSUMED_META_KEY))
+                .is_some_and(|v| !v.is_boolean())
+        {
+            tracing::warn!(capability = %r.capability, "kubeclaw/consumed is not a boolean; ignored");
+        }
+    }
+    out
+}
+
+/// The item at descriptor `index` is covered: some record that received it returned non-blank text or consumed. Text-or-consume
+/// for ANY kind; `document_covered` is this for a document, kept for its name.
+pub fn item_covered(records: &[HookRecord], index: usize) -> bool {
+    covered(records, |r| r.received.contains(&index))
+}
+
 /// #124: whether the audio in a message was handled. True when some capability that received an `audio/*`
-/// attachment answered successfully with at least one MCP text block whose text is not blank. Empty `content` is
+/// attachment answered successfully with at least one MCP text block whose text is not blank, or consumed it. Empty `content` is
 /// the documented "not handled" reply, and a capability that received only images never counts.
 pub fn audio_covered(records: &[HookRecord]) -> bool {
-    text_covered(records, |r| r.received_audio)
+    covered(records, |r| r.received_audio)
 }
 
 /// G5a follow-up (spec 3.2): the document at descriptor `index` is covered when some record that received THAT index answered
-/// `Ok` with a non-blank text block. Known limitation (3.3): one hook's non-blank text covers every document it received.
+/// `Ok` with a non-blank text block or consumed it. Known limitation (3.3): one hook's non-blank text covers every document it received.
 pub fn document_covered(records: &[HookRecord], index: usize) -> bool {
-    text_covered(records, |r| r.received.contains(&index))
+    item_covered(records, index)
 }
 
 /// G5a (spec 5): whether a capability with `filter` (its `hook_config.mime`, `None` when absent) is sent an attachment of
@@ -302,6 +341,9 @@ pub fn sanitize_user_message(raw: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
+/// The `_meta` key an `on_attachment` hook sets to `true` to say it handled every attachment it received without producing text
+/// (docs/specs/2026-10-29-v2-small-interface-items.md D). Only the exact JSON `true` counts.
+pub const CONSUMED_META_KEY: &str = "kubeclaw/consumed";
 /// The `_meta` key a guard hook sets to veto (`deny`) or rewrite (`replace`, `on_tool_result` only).
 pub const VERDICT_META_KEY: &str = "kubeclaw/verdict";
 /// What the user is told when a guard denied without a usable `kubeclaw/user_message`.
@@ -1530,6 +1572,15 @@ async fn run_phase(
                             // Spec 3.3: a verdict means nothing on these hooks. Never the value, never above debug.
                             tracing::debug!(capability = %name, hook = p.declared, "kubeclaw/verdict ignored on this hook");
                         }
+                        if kind != HookKind::OnAttachment
+                            && record
+                                .meta
+                                .as_ref()
+                                .is_some_and(|m| m.get(CONSUMED_META_KEY).is_some())
+                        {
+                            // D: the flag means nothing on these hooks. Never the value, never above debug.
+                            tracing::debug!(capability = %name, hook = p.declared, "kubeclaw/consumed ignored on this hook");
+                        }
                         if !outcome.result.is_error {
                             records.push(record);
                             continue;
@@ -1804,6 +1855,102 @@ mod tests {
             received: received.to_vec(),
             ..rec(false, outcome, content)
         }
+    }
+
+    fn consuming(
+        received: &[usize],
+        received_audio: bool,
+        outcome: HookOutcome,
+        value: serde_json::Value,
+    ) -> HookRecord {
+        HookRecord {
+            received_audio,
+            meta: Some(serde_json::json!({ CONSUMED_META_KEY: value })),
+            ..rec_doc(received, outcome, serde_json::json!([]))
+        }
+    }
+
+    #[test]
+    fn consumed_by_counts_only_an_ok_record_with_the_exact_boolean_true_and_only_what_it_received() {
+        assert_eq!(CONSUMED_META_KEY, "kubeclaw/consumed");
+        let yes = consuming(&[0, 2], false, HookOutcome::Ok, serde_json::json!(true));
+        assert_eq!(consumed_by(&[yes.clone()]), [0usize, 2].into_iter().collect());
+        for v in [
+            serde_json::json!(false),
+            serde_json::json!("true"),
+            serde_json::json!(1),
+            serde_json::json!(null),
+            serde_json::json!({"a": 1}),
+            serde_json::json!([true]),
+        ] {
+            assert!(
+                consumed_by(&[consuming(&[0], false, HookOutcome::Ok, v.clone())]).is_empty(),
+                "{v}"
+            );
+        }
+        for o in [
+            HookOutcome::IsError,
+            HookOutcome::TransportError,
+            HookOutcome::NotCalled,
+            HookOutcome::Timeout,
+        ] {
+            assert!(
+                consumed_by(&[consuming(&[0], false, o, serde_json::json!(true))]).is_empty(),
+                "{o:?}"
+            );
+        }
+        // two records union; index 1 was never received by either, so it is never consumed
+        let other = consuming(&[3], false, HookOutcome::Ok, serde_json::json!(true));
+        assert_eq!(consumed_by(&[yes, other]), [0usize, 2, 3].into_iter().collect());
+        // a record with no meta at all
+        assert!(consumed_by(&[rec_doc(&[0], HookOutcome::Ok, serde_json::json!([]))]).is_empty());
+    }
+
+    #[test]
+    fn consumption_covers_audio_documents_and_items_without_any_text() {
+        let audio = consuming(&[0], true, HookOutcome::Ok, serde_json::json!(true));
+        assert!(audio_covered(&[audio.clone()]));
+        assert!(
+            !audio_covered(&[consuming(&[0], true, HookOutcome::Ok, serde_json::json!("true"))]),
+            "a non-boolean never covers"
+        );
+        assert!(!audio_covered(&[consuming(&[0], true, HookOutcome::IsError, serde_json::json!(true))]));
+        assert!(
+            !audio_covered(&[consuming(&[0], false, HookOutcome::Ok, serde_json::json!(true))]),
+            "a hook that received no audio never covers audio"
+        );
+        let doc = consuming(&[1], false, HookOutcome::Ok, serde_json::json!(true));
+        assert!(document_covered(&[doc.clone()], 1) && item_covered(&[doc.clone()], 1));
+        assert!(!document_covered(&[doc], 0), "it never covers an index it was not sent");
+        // text still covers on its own (independent), and blank text does not
+        assert!(item_covered(
+            &[rec_doc(&[4], HookOutcome::Ok, serde_json::json!([{"type": "text", "text": "x"}]))],
+            4
+        ));
+        assert!(!item_covered(
+            &[rec_doc(&[4], HookOutcome::Ok, serde_json::json!([{"type": "text", "text": " "}]))],
+            4
+        ));
+    }
+
+    /// Drift pin: the schema documents the key the runtime reads, as a boolean.
+    #[test]
+    fn hook_result_schema_names_the_consumed_key_the_runtime_reads() {
+        let raw: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../proto/schemas/hook-result.schema.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            raw["properties"]["_meta"]["properties"][CONSUMED_META_KEY]["type"],
+            "boolean"
+        );
+        let ok = serde_json::json!({"content": [], "_meta": {CONSUMED_META_KEY: true}});
+        kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookResult, &ok).unwrap();
+        let bad = serde_json::json!({"content": [], "_meta": {CONSUMED_META_KEY: "yes"}});
+        assert!(
+            kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookResult, &bad).is_err(),
+            "documented as a boolean"
+        );
     }
 
     #[test]

@@ -2059,10 +2059,17 @@ async fn run_turn_body(
     let mut inbound_documents: Vec<(String, u64)> = Vec::new();
     let mut injected_context = Vec::new();
     let mut hook_links: Vec<rich::ConsultedLink> = Vec::new();
+    let mut consumed_shas: HashSet<String> = HashSet::new();
     if !owned_blobs.is_empty() {
         let descriptors = attachment_descriptors(&owned_blobs, &resolved, &names)?;
         let records = hooks::run_attachment_hooks(deps, ctx, &descriptors).await?;
         let (attachment_injected, attachment_links) = hooks::injected_content_with_links(&records);
+        // D: consumed shas, keyed by sha (the resolved map is keyed by sha). Images of a consumed item are not inlined below.
+        consumed_shas = hooks::consumed_by(&records)
+            .into_iter()
+            .filter_map(|i| owned_blobs.get(i))
+            .map(|b| b.sha256.clone())
+            .collect();
         // #124: audio needs a capability that RECEIVED audio and answered with real text; an empty reply is the documented
         // "not handled". Checked first (6.3), so when audio is uncovered its error wins over any document error.
         let has_audio = owned_blobs.iter().any(|b| {
@@ -2186,6 +2193,19 @@ async fn run_turn_body(
     let mut turn_rich = seeded_rich.unwrap_or_default();
     turn_rich.prepend_links(hook_links);
     turn_rich.set_inbound_documents(inbound_documents);
+    // The images the PROMPT inlines: `resolved` minus anything a hook consumed. `resolved` itself is untouched (the workspace and
+    // the hooks already used it); a consumed image keeps its label and handle.
+    let prompt_images: std::borrow::Cow<'_, HashMap<String, String>> = if consumed_shas.is_empty() {
+        std::borrow::Cow::Borrowed(&resolved)
+    } else {
+        std::borrow::Cow::Owned(
+            resolved
+                .iter()
+                .filter(|(sha, _)| !consumed_shas.contains(*sha))
+                .map(|(sha, data)| (sha.clone(), data.clone()))
+                .collect(),
+        )
+    };
     let mut final_text = String::new();
     let approvals = approval::TurnApprovals::default(); // outlives the iterations: a refusal holds for the whole turn
     for _ in 0..MAX_TURN_ITERATIONS {
@@ -2203,7 +2223,7 @@ async fn run_turn_body(
             &tool_defs,
             system.as_deref(),
             current_message_id,
-            &resolved,
+            &prompt_images,
             &native_documents,
             turn_rich.model_images(),
             turn_rich.model_documents(),
@@ -3969,7 +3989,10 @@ mod end_path_tests {
 
 #[cfg(test)]
 mod attachment_block_tests {
-    use super::{attachment_block, attachment_descriptors, inbound_names, AttachmentRef};
+    use super::{
+        attachment_block, attachment_descriptors, hooks, inbound_names, native_document_indices,
+        AttachmentRef,
+    };
     use std::collections::HashMap;
 
     fn blob(sha: &str, mime: &str, size: i64) -> kubeclaw_store::attachment::BlobRow {
@@ -3979,6 +4002,34 @@ mod attachment_block_tests {
             mime: mime.into(),
             size,
         }
+    }
+
+    #[test]
+    fn a_consumed_document_is_covered_so_an_unsupported_mime_is_not_refused_and_it_is_not_native() {
+        let owned = vec![
+            blob("pdf1", "application/pdf", 10),
+            blob("txt1", "text/plain", 10),
+        ];
+        let consumed = hooks::HookRecord {
+            capability: "c".into(),
+            hook: "kubeclaw/on_attachment",
+            received_audio: false,
+            received: vec![0],
+            content: serde_json::json!([]),
+            meta: Some(serde_json::json!({"kubeclaw/consumed": true})),
+            outcome: hooks::HookOutcome::Ok,
+            on_error: kubeclaw_store::hook_config::OnError::Closed,
+        };
+        // index 0 consumed; index 1 supported natively; without the flag index 0 would be refused
+        let got = native_document_indices(&owned, std::slice::from_ref(&consumed), |m| {
+            m == "text/plain"
+        })
+        .unwrap();
+        assert_eq!(got, vec![1]);
+        assert!(
+            native_document_indices(&owned, &[], |m| m == "text/plain").is_err(),
+            "control: without the flag index 0 is refused"
+        );
     }
 
     #[test]

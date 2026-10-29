@@ -499,3 +499,114 @@ async fn the_real_registry_sink_gates_hook_links_on_the_declared_feature_and_a_r
     assert_eq!(delivered, "[safe]");
     assert!(rich.consulted_links.is_empty(), "the guard judged text only; links are dropped with the staged attachments");
 }
+
+// ======================================================================= D: consume flag
+
+fn consumed() -> Option<Value> {
+    Some(json!({"kubeclaw/consumed": true}))
+}
+fn label_in(req: &kubeclaw_coordinator::llm::CompletionRequest) -> bool {
+    model_text(req).contains("[attachment att_")
+}
+fn image_blocks(req: &kubeclaw_coordinator::llm::CompletionRequest) -> usize {
+    req.messages.iter().filter_map(|m| m.content.as_array()).flatten().filter(|b| b["type"] == "image").count()
+}
+
+#[tokio::test]
+async fn a_consumed_image_is_not_inlined_but_its_label_arrives_and_a_non_consuming_hook_leaves_it_inline() {
+    let make = |meta: Option<Value>| mail_cap().with_endpoint_answer(&ep("att"), ATT, ok(json!([])), meta);
+    for (meta, inline) in [(consumed(), false), (None, true), (Some(json!({"kubeclaw/consumed": "true"})), true), (Some(json!({"kubeclaw/consumed": false})), true)] {
+        let w = world(FakeLlm::scripted(vec![say_text("ok")]), &[spec("att", &[ATT], json!({}))], make(meta.clone()), |_| {}).await;
+        let a = store_blob_named(&w, "image/png", b"\x89PNG\r\n\x1a\n-img-", "photo.png").await;
+        say_with(&w, "c1", "t-1", "look", vec![a]).await.unwrap();
+        let req = &w.llm.requests()[0];
+        assert_eq!(has_image_block(req), inline, "{meta:?}");
+        assert!(label_in(req), "the label and handle always arrive: {meta:?}");
+    }
+}
+
+#[tokio::test]
+async fn consume_with_text_injects_the_text_and_suppresses_the_media_and_is_error_consume_still_fails() {
+    let cap = mail_cap().with_endpoint_answer(&ep("att"), ATT, ok(text("a red square")), consumed());
+    let w = world(FakeLlm::scripted(vec![say_text("ok")]), &[spec("att", &[ATT], json!({}))], cap, |_| {}).await;
+    let a = store_blob(&w, "image/png", b"\x89PNG\r\n\x1a\n-img-").await;
+    say_with(&w, "c1", "t-1", "look", vec![a]).await.unwrap();
+    let req = &w.llm.requests()[0];
+    assert!(model_text(req).contains("a red square") && !has_image_block(req));
+    // isError + consumed: the hook is fail-closed, the turn fails, nothing reaches the model
+    let failing = CallResult { content: json!([]), is_error: true };
+    let cap = mail_cap().with_endpoint_answer(&ep("att"), ATT, failing, consumed());
+    let w = world(FakeLlm::scripted(vec![say_text("never")]), &[spec("att", &[ATT], json!({}))], cap, |_| {}).await;
+    let a = store_blob(&w, "image/png", b"\x89PNG\r\n\x1a\n-img-").await;
+    say_with(&w, "c1", "t-1", "look", vec![a]).await.unwrap();
+    assert!(!args_to(&w, &ep("att")).is_empty(), "the hook ran (control: the probe sees the call)");
+    assert!(w.sink.last_end().1.is_some() && w.llm.requests().is_empty());
+}
+
+#[tokio::test]
+async fn uncovered_audio_fails_unless_the_receiving_hook_consumed_it() {
+    for (meta, fails) in [(None, true), (consumed(), false), (Some(json!({"kubeclaw/consumed": 1})), true)] {
+        let cap = mail_cap().with_endpoint_answer(&ep("att"), ATT, ok(json!([])), meta.clone());
+        let w = world(FakeLlm::scripted(vec![say_text("heard")]), &[spec("att", &[ATT], json!({}))], cap, |_| {}).await;
+        let wav = store_blob(&w, "audio/wav", b"RIFFxxxxWAVE").await;
+        say_with(&w, "c1", "t-1", "listen", vec![wav]).await.unwrap();
+        let (_, error, _) = w.sink.last_end();
+        assert_eq!(error.is_some(), fails, "{meta:?}: {error:?}");
+        if fails {
+            assert_eq!(error.as_deref(), Some(kubeclaw_coordinator::turn::AudioTranscriptionUnavailable.to_string().as_str()));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_consumed_pdf_is_not_sent_natively_to_a_provider_that_reads_documents_and_consume_on_turn_pre_does_nothing() {
+    let pdf = b"%PDF-1.4 tiny";
+    let filter = json!({ATT: {"mime": ["application/pdf"]}});
+    let cap = mail_cap().with_endpoint_answer(&ep("att"), ATT, ok(json!([])), consumed());
+    let w = world(FakeLlm::scripted(vec![say_text("ok")]).with_documents(), &[spec("att", &[ATT], filter.clone())], cap, |_| {}).await;
+    let a = store_blob(&w, "application/pdf", pdf).await;
+    say_with(&w, "c1", "t-1", "read", vec![a]).await.unwrap();
+    assert!(!model_text(&w.llm.requests()[0]).contains("kubeclaw_document"), "a consumed document is not native");
+    // control: not consumed, the same provider receives it natively
+    let cap = mail_cap().with_endpoint_answer(&ep("att"), ATT, ok(json!([])), None);
+    let w = world(FakeLlm::scripted(vec![say_text("ok")]).with_documents(), &[spec("att", &[ATT], filter)], cap, |_| {}).await;
+    let a = store_blob(&w, "application/pdf", pdf).await;
+    say_with(&w, "c1", "t-1", "read", vec![a]).await.unwrap();
+    assert!(model_text(&w.llm.requests()[0]).contains("kubeclaw_document"), "control: native when not consumed");
+    // consume on on_turn_pre has no effect (an image stays inline)
+    let cap = mail_cap().with_endpoint_answer(&ep("pre"), PRE, ok(json!([])), consumed());
+    let w = world(FakeLlm::scripted(vec![say_text("ok")]), &[spec("pre", &[PRE], json!({}))], cap, |_| {}).await;
+    let a = store_blob(&w, "image/png", b"\x89PNG\r\n\x1a\n-img-").await;
+    say_with(&w, "c1", "t-1", "look", vec![a]).await.unwrap();
+    assert!(has_image_block(&w.llm.requests()[0]));
+}
+
+#[tokio::test]
+async fn a_hook_that_received_only_one_of_two_images_cannot_consume_the_other_and_the_consumed_one_keeps_its_label_and_row() {
+    // the hook's mime filter admits only png; the jpeg is never sent to it, so it is never consumed
+    let cap = mail_cap().with_endpoint_answer(&ep("att"), ATT, ok(json!([])), consumed());
+    let w = world(FakeLlm::scripted(vec![say_text("ok")]), &[spec("att", &[ATT], json!({ATT: {"mime": ["image/png"]}}))], cap, |_| {}).await;
+    let png = store_blob(&w, "image/png", b"\x89PNG\r\n\x1a\n-png").await;
+    let jpg = store_blob(&w, "image/jpeg", b"\xff\xd8\xff-jpeg").await;
+    say_with(&w, "c1", "t-1", "two", vec![png.clone(), jpg]).await.unwrap();
+    assert_eq!(args_to(&w, &ep("att"))[0]["attachments"].as_array().unwrap().len(), 1, "the hook received only the png (control)");
+    let req = &w.llm.requests()[0];
+    assert_eq!(image_blocks(req), 1, "only the jpeg (never received, never consumed) stays inline");
+    // the consumed png keeps its label and handle in the prompt AND in the stored user row (so a later read_attachment works)
+    let handle = kubeclaw_store::attachment_handle::handle_for(&png.sha256);
+    assert!(label_in(req) && model_text(req).contains(&handle));
+    assert!(rows(&w, "user").await.join("").contains(&png.sha256), "the persisted attachment row survives consumption");
+}
+
+#[tokio::test]
+async fn the_same_bytes_attached_twice_are_both_withheld_when_the_hook_consumed_them() {
+    let cap = mail_cap().with_endpoint_answer(&ep("att"), ATT, ok(json!([])), consumed());
+    let w = world(FakeLlm::scripted(vec![say_text("ok")]), &[spec("att", &[ATT], json!({}))], cap, |_| {}).await;
+    let png = b"\x89PNG\r\n\x1a\n-twice";
+    let first = store_blob_named(&w, "image/png", png, "a.png").await;
+    let second = AttachmentRef { name: "b.png".into(), ..first.clone() }; // the same sha256 at a second index
+    say_with(&w, "c1", "t-1", "twice", vec![first, second]).await.unwrap();
+    let req = &w.llm.requests()[0];
+    assert!(!has_image_block(req), "consumption is keyed by sha: both indices of identical bytes are withheld");
+    assert_eq!(args_to(&w, &ep("att"))[0]["attachments"].as_array().unwrap().len(), 2, "the hook received both (control)");
+}
