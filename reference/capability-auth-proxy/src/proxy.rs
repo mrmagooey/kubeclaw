@@ -147,10 +147,10 @@ pub async fn load_keys_until_ready(state: Arc<ProxyState>) {
     }
 }
 
-/// The purpose fence (conformance C15/C16): `verify_identity` accepts any `purpose`, so this proxy enforces it. A probe token
-/// is good for `initialize`, `notifications/*` and `tools/list` only, never a `tools/call`. A lifecycle token may also
-/// `tools/call` one of the lifecycle hooks (either spelling), and nothing else. Fails closed: a non-empty body that is not JSON-RPC
-/// cannot be shown to be harmless.
+/// The purpose fence (conformance C15/C16/C18): `verify_identity` accepts any `purpose`, so this proxy enforces it. A purposed token
+/// is good for `initialize`, `notifications/*` and `tools/list`, and may `tools/call` only the hook(s) it is for: lifecycle -> the
+/// lifecycle hooks, task_event -> the task completion hook (either spelling); a probe token, or any other purpose, calls no tool.
+/// Fails closed: a non-empty body that is not JSON-RPC cannot be shown to be harmless.
 const LIFECYCLE_HOOKS: [&str; 6] = [
     "kubeclaw/on_principal_disabled",
     "kubeclaw/on_principal_enabled",
@@ -159,19 +159,20 @@ const LIFECYCLE_HOOKS: [&str; 6] = [
     "kubeclaw.on_principal_enabled",
     "kubeclaw.on_principal_erased",
 ];
+const TASK_COMPLETE_HOOKS: [&str; 2] = ["kubeclaw/on_task_complete", "kubeclaw.on_task_complete"];
 
 fn fenced_purpose_call(purpose: Option<&str>, body: &[u8]) -> bool {
     let Some(purpose) = purpose else { return false };
     if body.is_empty() {
         return false;
     }
-    let lifecycle = purpose == kubeclaw_broker::LIFECYCLE_PURPOSE;
+    let allowed: &[&str] = match purpose {
+        kubeclaw_broker::LIFECYCLE_PURPOSE => &LIFECYCLE_HOOKS,
+        kubeclaw_broker::TASK_EVENT_PURPOSE => &TASK_COMPLETE_HOOKS,
+        _ => &[],
+    };
     let refused = |m: &serde_json::Value| {
-        m["method"] == "tools/call"
-            && !(lifecycle
-                && m["params"]["name"]
-                    .as_str()
-                    .is_some_and(|n| LIFECYCLE_HOOKS.contains(&n)))
+        m["method"] == "tools/call" && !m["params"]["name"].as_str().is_some_and(|n| allowed.contains(&n))
     };
     match serde_json::from_slice::<serde_json::Value>(body) {
         Ok(serde_json::Value::Array(batch)) => batch.iter().any(refused),
@@ -540,6 +541,35 @@ mod tests {
             3 * 2 + 2 + 1 + 1 + 1,
             "the fenced calls never reached the upstream"
         );
+    }
+
+    #[tokio::test]
+    async fn each_purpose_reaches_only_its_own_hook() {
+        let ring = KeyRing::generate("k1");
+        let broker = keys_server(&ring).await;
+        let up = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_string("{}")).mount(&up).await;
+        let h = harness(&broker.uri(), &format!("{}/mcp", up.uri()), true, true).await;
+        let ttl = Duration::from_secs(60);
+        let purposed = |p: &str| {
+            ring.mint_identity_with_purpose("00000000-0000-4000-8000-000000000001", "c", "", AUD, &kubeclaw_broker::PrincipalClaims::default(), Some(p), ttl).unwrap()
+        };
+        let task = purposed("task_event");
+        let other = purposed("other");
+        let life = ring.mint_lifecycle_identity(AUD, ttl).unwrap();
+        let call = |name: &str| format!(r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{name}"}}}}"#);
+        for hook in ["kubeclaw/on_task_complete", "kubeclaw.on_task_complete"] {
+            assert_eq!(post_body(&h, &task, &call(hook)).await.0, 200, "task_event reaches {hook}");
+            assert_eq!(post_body(&h, &life, &call(hook)).await.0, 403, "a lifecycle token does not reach {hook}");
+        }
+        for name in ["echo", "kubeclaw/on_principal_erased", "kubeclaw.x"] {
+            assert_eq!(post_body(&h, &task, &call(name)).await.0, 403, "task_event must not reach {name}");
+        }
+        assert_eq!(post_body(&h, &life, &call("kubeclaw/on_principal_erased")).await.0, 200, "positive control: lifecycle keeps its own");
+        assert_eq!(post_body(&h, &other, &call("echo")).await.0, 403, "an unknown purpose may call nothing");
+        assert_eq!(post_body(&h, &other, &call("kubeclaw/on_task_complete")).await.0, 403);
+        // non-tool methods still pass for a purposed token
+        assert_eq!(post_body(&h, &task, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).await.0, 200);
     }
 
     #[tokio::test]

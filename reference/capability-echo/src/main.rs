@@ -12,6 +12,9 @@
 //!     hooks (forgejo #99). They need a `purpose = "lifecycle"` token, and such a
 //!     token is refused everywhere else. Each delivery is recorded in memory.
 //!   - `lifecycle_events` — a model-visible tool returning that record as JSON text.
+//!   - `kubeclaw/on_task_complete` — the task-completion hook; needs a `purpose = "task_event"` token (refused for every other
+//!     purpose, and a task_event token is refused everywhere else). Each delivery is recorded in memory (a test vehicle only).
+//!   - `task_complete_events` — a model-visible tool returning that record as JSON text.
 //!
 //! Genuinely verifies the identity token on every call against the
 //! broker's published verify-only key set (`GET /keys`), never mocked: a
@@ -68,21 +71,64 @@ impl PostLog {
 
 static POST_LOG: Mutex<PostLog> = Mutex::new(PostLog(VecDeque::new()));
 
-/// The fence section 5m asks a capability to build, because `verify_identity` accepts ANY purpose: the lifecycle hooks need
-/// `purpose = "lifecycle"`, and a lifecycle token is good for nothing else. A probe token (`purpose = "probe"`) is
-/// good for `initialize` and `tools/list` only, never a `tools/call` (conformance C15). `Some(reason)` = refuse the call.
-fn lifecycle_fence(tool: &str, purpose: Option<&str>) -> Option<&'static str> {
-    if purpose == Some(kubeclaw_broker::PROBE_PURPOSE) {
-        return Some("a probe token may not call tools");
+/// The task-completion hook this reference serves (docs/specs/2026-10-28-v2-task-complete-hook.md), and the in-memory list of what it
+/// was told (read back through the model-visible `task_complete_events` tool by the e2e). A static for the same reason as
+/// `LIFECYCLE_LOG`. A VEHICLE for the interface, not a notifier: it sends nothing anywhere.
+const TASK_COMPLETE_HOOK: &str = "kubeclaw/on_task_complete";
+const MAX_TASK_RECORDS: usize = 256;
+static TASK_LOG: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+
+/// The fence section 5m/5o ask a capability to build, because `verify_identity` accepts ANY purpose: a token with a purpose may call
+/// only the hook it is for (`probe`: nothing, conformance C15; `lifecycle`: the three lifecycle hooks; `task_event`: the task hook;
+/// any other purpose: nothing), and each hook needs its purpose. An ordinary token (no purpose) keeps every other tool.
+/// `Some(reason)` = refuse the call.
+fn purpose_fence(tool: &str, purpose: Option<&str>) -> Option<&'static str> {
+    let name = canonical_name(tool);
+    let is_lifecycle_hook = LIFECYCLE_HOOKS.contains(&name.as_ref());
+    let is_task_hook = &*name == TASK_COMPLETE_HOOK;
+    match purpose {
+        Some(kubeclaw_broker::PROBE_PURPOSE) => Some("a probe token may not call tools"),
+        Some(kubeclaw_broker::LIFECYCLE_PURPOSE) if is_lifecycle_hook => None,
+        Some(kubeclaw_broker::LIFECYCLE_PURPOSE) => Some("a lifecycle token may only call the lifecycle hooks"),
+        Some(kubeclaw_broker::TASK_EVENT_PURPOSE) if is_task_hook => None,
+        Some(kubeclaw_broker::TASK_EVENT_PURPOSE) => Some("a task_event token may only call the task completion hook"),
+        Some(_) => Some("a token with this purpose may not call tools"),
+        None if is_lifecycle_hook => Some("lifecycle hooks require a lifecycle token"),
+        None if is_task_hook => Some("the task completion hook requires a task_event token"),
+        None => None,
     }
-    // Either spelling (`kubeclaw/` or `kubeclaw.`) of a lifecycle hook is the hook.
-    let is_hook = LIFECYCLE_HOOKS.contains(&canonical_name(tool).as_ref());
-    let is_lifecycle = purpose == Some(kubeclaw_broker::LIFECYCLE_PURPOSE);
-    match (is_hook, is_lifecycle) {
-        (true, false) => Some("lifecycle hooks require a lifecycle token"),
-        (false, true) => Some("a lifecycle token may only call the lifecycle hooks"),
-        _ => None,
+}
+
+/// Appends one record for a `kubeclaw/on_task_complete` call and acknowledges; a malformed call is an `isError` result (so the
+/// coordinator retries). `claims` is `claims_json` of the verified token: what the notifier would see.
+fn record_task_complete(log: &Mutex<Vec<Value>>, arguments: &Value, purpose: Option<&str>, token_principal: &str, claims: &Value) -> Value {
+    let field = |k: &str| arguments.get(k).and_then(Value::as_str);
+    let (Some(event_id), Some(task_id), Some(principal), Some(status)) =
+        (field("event_id"), field("task_id"), field("principal"), field("status"))
+    else {
+        return error_result("task completion call needs string event_id, task_id, principal and status".into());
+    };
+    if !["completed", "failed", "timed_out"].contains(&status) {
+        return error_result(format!("unknown task status {status:?}"));
     }
+    let mut keys: Vec<&str> = arguments.as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
+    keys.sort();
+    let claim_names: Vec<&str> = claims.as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
+    let entry = json!({
+        "event_id": event_id, "task_id": task_id, "principal": principal, "status": status,
+        "origin_capability": arguments.get("origin_capability"), "origin_tool": arguments.get("origin_tool"),
+        "channel_instance": arguments.get("channel_instance"), "description": arguments.get("description"),
+        "result_chars": arguments.get("result").and_then(Value::as_str).map(|s| s.chars().count()),
+        "result_truncated": arguments.get("result_truncated"),
+        "payload_keys": keys, "purpose": purpose, "token_principal": token_principal,
+        "channel_verified": claims.get("channel_verified"), "email": claims.get("email"), "claims_present": claim_names,
+    });
+    let mut g = log.lock().unwrap();
+    if g.len() >= MAX_TASK_RECORDS {
+        g.remove(0);
+    }
+    g.push(entry);
+    json!({"content": [{"type": "text", "text": "ok"}], "isError": false})
 }
 
 /// Appends `{event, principal, event_id}` and acknowledges; a malformed call is an `isError` result (so the coordinator retries).
@@ -606,6 +652,16 @@ fn slash_tools_list() -> Value {
                 "inputSchema": {"type": "object"}
             },
             {
+                "name": "kubeclaw/on_task_complete",
+                "description": "Reserved hook (task completion): a background task ended (completed, failed or timed_out; never cancelled). Needs a task_event token. This vehicle only records what it is told. Never offered to the model.",
+                "inputSchema": {"type": "object"}
+            },
+            {
+                "name": "task_complete_events",
+                "description": "Returns, as JSON text, the task completion events this vehicle was told about, for tests.",
+                "inputSchema": {"type": "object"}
+            },
+            {
                 "name": "lifecycle_events",
                 "description": "Returns, as JSON text, the principal-lifecycle events this vehicle was told about ([{event, principal, event_id}]), for tests.",
                 "inputSchema": {"type": "object"}
@@ -1043,7 +1099,7 @@ async fn mcp_handler(
     let canon = canonical_name(tool);
     let tool: &str = canon.as_ref();
     if method == "tools/call" {
-        if let Some(why) = lifecycle_fence(tool, claims.purpose.as_deref()) {
+        if let Some(why) = purpose_fence(tool, claims.purpose.as_deref()) {
             return reply(StatusCode::OK, None, jsonrpc_error(id, why));
         }
         if LIFECYCLE_HOOKS.contains(&tool) {
@@ -1053,6 +1109,17 @@ async fn mcp_handler(
                 None,
                 jsonrpc_result(id, record_lifecycle(&LIFECYCLE_LOG, &arguments)),
             );
+        }
+        if tool == TASK_COMPLETE_HOOK {
+            let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
+            return reply(
+                StatusCode::OK,
+                None,
+                jsonrpc_result(id, record_task_complete(&TASK_LOG, &arguments, claims.purpose.as_deref(), &claims.principal, &claims_json(&claims))),
+            );
+        }
+        if tool == "task_complete_events" {
+            return reply(StatusCode::OK, None, jsonrpc_result(id, lifecycle_events_result(&TASK_LOG)));
         }
         if tool == "lifecycle_events" {
             return reply(
@@ -2446,13 +2513,13 @@ mod tests {
             "no-such-tool",
         ] {
             assert!(
-                lifecycle_fence(tool, Some("lifecycle")).is_some(),
+                purpose_fence(tool, Some("lifecycle")).is_some(),
                 "a lifecycle token must not reach {tool}"
             );
         }
         for hook in LIFECYCLE_HOOKS {
             assert_eq!(
-                lifecycle_fence(hook, Some("lifecycle")),
+                purpose_fence(hook, Some("lifecycle")),
                 None,
                 "positive control: {hook}"
             );
@@ -2464,18 +2531,18 @@ mod tests {
         for hook in LIFECYCLE_HOOKS {
             let dotted = hook.replacen("kubeclaw/", "kubeclaw.", 1);
             assert_eq!(
-                lifecycle_fence(&dotted, Some("lifecycle")),
+                purpose_fence(&dotted, Some("lifecycle")),
                 None,
                 "{dotted}"
             );
             for purpose in [None, Some("probe"), Some("other")] {
                 assert!(
-                    lifecycle_fence(&dotted, purpose).is_some(),
+                    purpose_fence(&dotted, purpose).is_some(),
                     "{dotted} with purpose {purpose:?}"
                 );
             }
         }
-        assert!(lifecycle_fence("kubeclaw.on_turn_pre", Some("lifecycle")).is_some());
+        assert!(purpose_fence("kubeclaw.on_turn_pre", Some("lifecycle")).is_some());
     }
 
     #[test]
@@ -2483,13 +2550,13 @@ mod tests {
         for hook in LIFECYCLE_HOOKS {
             for purpose in [None, Some("probe"), Some("other")] {
                 assert!(
-                    lifecycle_fence(hook, purpose).is_some(),
+                    purpose_fence(hook, purpose).is_some(),
                     "{hook} with purpose {purpose:?}"
                 );
             }
         }
         assert_eq!(
-            lifecycle_fence("echo", None),
+            purpose_fence("echo", None),
             None,
             "positive control: ordinary tools stay open"
         );
@@ -2504,7 +2571,7 @@ mod tests {
             "kubeclaw/on_principal_erased",
         ] {
             assert!(
-                lifecycle_fence(tool, Some("probe")).is_some(),
+                purpose_fence(tool, Some("probe")).is_some(),
                 "a probe token must not call {tool}"
             );
         }
@@ -2523,13 +2590,117 @@ mod tests {
         let life = vonly.verify_identity(&life, "echo").unwrap();
         let normal = vonly.verify_identity(&normal, "echo").unwrap();
         assert_eq!(
-            lifecycle_fence("kubeclaw/on_principal_erased", life.purpose.as_deref()),
+            purpose_fence("kubeclaw/on_principal_erased", life.purpose.as_deref()),
             None
         );
-        assert!(lifecycle_fence("echo", life.purpose.as_deref()).is_some());
+        assert!(purpose_fence("echo", life.purpose.as_deref()).is_some());
         assert!(
-            lifecycle_fence("kubeclaw/on_principal_erased", normal.purpose.as_deref()).is_some()
+            purpose_fence("kubeclaw/on_principal_erased", normal.purpose.as_deref()).is_some()
         );
+    }
+
+    const ALL_TOOLS: [&str; 6] = ["echo", "whoami", "lifecycle_events", "task_complete_events", "kubeclaw/on_turn_pre", "no-such-tool"];
+
+    #[test]
+    fn a_token_with_any_purpose_may_call_only_the_hook_it_is_for() {
+        let task_hooks = ["kubeclaw/on_task_complete", "kubeclaw.on_task_complete"];
+        // task_event: its hook (both spellings), nothing else
+        for h in task_hooks {
+            assert_eq!(purpose_fence(h, Some("task_event")), None, "positive control: {h}");
+        }
+        for t in ALL_TOOLS.iter().chain(LIFECYCLE_HOOKS.iter()) {
+            assert!(purpose_fence(t, Some("task_event")).is_some(), "a task_event token must not reach {t}");
+        }
+        // the hook requires task_event
+        for purpose in [None, Some("probe"), Some("lifecycle"), Some("other")] {
+            for h in task_hooks {
+                assert!(purpose_fence(h, purpose).is_some(), "{h} with purpose {purpose:?}");
+            }
+        }
+        // lifecycle: its three hooks only (not the task hook); probe: nothing
+        for h in LIFECYCLE_HOOKS {
+            assert_eq!(purpose_fence(h, Some("lifecycle")), None, "positive control: {h}");
+            assert!(purpose_fence(h, Some("task_event")).is_some());
+        }
+        for t in ALL_TOOLS.iter().chain(task_hooks.iter()) {
+            assert!(purpose_fence(t, Some("lifecycle")).is_some(), "{t}");
+            assert!(purpose_fence(t, Some("probe")).is_some(), "{t}");
+        }
+        // an UNKNOWN purpose may call nothing (the generalisation: it used to be accepted everywhere)
+        for t in ALL_TOOLS.iter().chain(task_hooks.iter()).chain(LIFECYCLE_HOOKS.iter()) {
+            assert!(purpose_fence(t, Some("other")).is_some(), "{t}");
+            assert!(purpose_fence(t, Some("")).is_some(), "{t}");
+        }
+        // an ordinary token (no purpose) keeps its ordinary tools
+        for t in ["echo", "whoami", "lifecycle_events", "task_complete_events", "kubeclaw/on_turn_pre"] {
+            assert_eq!(purpose_fence(t, None), None, "positive control: {t}");
+        }
+    }
+
+    #[test]
+    fn the_fence_reads_the_purpose_of_a_really_minted_task_event_token() {
+        let ring = KeyRing::generate("k1");
+        let v = ring.verifying_only();
+        let tok = ring
+            .mint_identity_with_purpose("p", "c", "", "echo", &PrincipalClaims::default(), Some(kubeclaw_broker::TASK_EVENT_PURPOSE), Duration::from_secs(60))
+            .unwrap();
+        let normal = ring.mint_identity("p", "c", "r", "echo", Duration::from_secs(60)).unwrap();
+        let (tok, normal) = (v.verify_identity(&tok, "echo").unwrap(), v.verify_identity(&normal, "echo").unwrap());
+        assert_eq!(purpose_fence(TASK_COMPLETE_HOOK, tok.purpose.as_deref()), None);
+        assert!(purpose_fence("echo", tok.purpose.as_deref()).is_some());
+        assert!(purpose_fence(TASK_COMPLETE_HOOK, normal.purpose.as_deref()).is_some());
+    }
+
+    fn task_args(status: &str) -> Value {
+        json!({"event": "task_completed", "event_id": "e-1", "task_id": "t-1", "principal": "p-1", "status": status,
+               "origin_capability": "echo", "origin_tool": null, "channel_instance": "c", "description": "d",
+               "created_at": "x", "ended_at": "y", "occurred_at": "y", "progress_note": null})
+    }
+
+    #[test]
+    fn a_task_completion_is_recorded_with_what_the_token_carried_and_listed_as_json_text() {
+        let log = Mutex::new(Vec::new());
+        let claims = json!({"channel_verified": false, "channel_trust": "unverified"});
+        let r = record_task_complete(&log, &task_args("failed"), Some("task_event"), "p-1", &claims);
+        assert_eq!(r["isError"], false);
+        let mut with_result = task_args("completed");
+        with_result["event_id"] = json!("e-2");
+        with_result["result"] = json!("\u{20ac}".repeat(16_000));
+        with_result["result_truncated"] = json!(true);
+        record_task_complete(&log, &with_result, Some("task_event"), "p-1", &json!({"channel_verified": true, "email": "a@example.com"}));
+        let got: Vec<Value> = serde_json::from_str(lifecycle_events_result(&log)["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0]["event_id"].as_str(), got[0]["status"].as_str(), got[0]["purpose"].as_str()), (Some("e-1"), Some("failed"), Some("task_event")));
+        assert_eq!((got[0]["channel_verified"].as_bool(), got[0]["email"].is_null(), got[0]["result_chars"].is_null()), (Some(false), true, true));
+        assert_eq!((got[1]["result_chars"].as_u64(), got[1]["result_truncated"].as_bool(), got[1]["email"].as_str()), (Some(16_000), Some(true), Some("a@example.com")));
+        let keys: Vec<&str> = got[0]["payload_keys"].as_array().unwrap().iter().map(|k| k.as_str().unwrap()).collect();
+        assert!(!keys.contains(&"result") && !keys.contains(&"conversation_ref"), "{keys:?}");
+        assert!(got[1]["payload_keys"].as_array().unwrap().iter().any(|k| k == "result"));
+    }
+
+    #[test]
+    fn a_malformed_or_unknown_status_task_completion_is_an_error_result_and_the_log_is_bounded() {
+        let log = Mutex::new(Vec::new());
+        for bad in [json!({}), json!({"event_id": "e", "task_id": "t", "principal": "p"}), task_args("cancelled"), task_args("running")] {
+            let r = record_task_complete(&log, &bad, Some("task_event"), "p", &json!({}));
+            assert_eq!(r["isError"], true, "{bad}");
+        }
+        assert!(log.lock().unwrap().is_empty());
+        for i in 0..(MAX_TASK_RECORDS + 5) {
+            let mut a = task_args("completed");
+            a["event_id"] = json!(format!("e-{i}"));
+            record_task_complete(&log, &a, Some("task_event"), "p", &json!({}));
+        }
+        let g = log.lock().unwrap();
+        assert_eq!(g.len(), MAX_TASK_RECORDS);
+        assert_eq!(g[0]["event_id"], "e-5", "the oldest were evicted");
+    }
+
+    #[test]
+    fn tools_list_has_the_task_hook_and_the_events_tool() {
+        let names: Vec<String> = tools_list_result()["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
+        assert!(names.iter().any(|x| x == TASK_COMPLETE_HOOK), "{names:?}");
+        assert!(names.iter().any(|x| x == "task_complete_events"));
     }
 
     #[test]
