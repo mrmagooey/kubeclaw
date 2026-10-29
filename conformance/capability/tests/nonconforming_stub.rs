@@ -1,5 +1,5 @@
 //! The auth checks are a real guard: a server that accepts any bearer must fail C6-C10 and the purpose-fence
-//! checks C15-C16 (it runs the named tool for a probe and a lifecycle token).
+//! checks C15-C16 and C18 (it runs the named tool for a probe, a lifecycle and a task_event token).
 mod common;
 
 use common::*;
@@ -41,7 +41,7 @@ async fn any_token_server_fails_the_auth_checks() {
     println!("{rendered}");
     assert_eq!(report.exit_code(), 1, "{rendered}");
     let get = |id: &str| report.results.iter().find(|r| r.id == id).unwrap();
-    for id in ["C6", "C7", "C8", "C9", "C10", "C15", "C16"] {
+    for id in ["C6", "C7", "C8", "C9", "C10", "C15", "C16", "C18"] {
         let r = get(id);
         assert_eq!(r.status, Status::Fail, "{id}: {rendered}");
         assert!(r.detail.contains("accepted"), "{id}: {}", r.detail);

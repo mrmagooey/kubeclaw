@@ -54,13 +54,13 @@ fn the_reference_echo_capability_passes_the_conformance_suite() -> Result<()> {
     let skips: Vec<&str> = stdout.lines().filter(|l| l.starts_with("SKIP C12")).collect();
     ensure!(skips.len() == 1, "expected exactly one `SKIP C12` line\n{stdout}");
     ensure!(stdout.lines().any(|l| l.starts_with("SKIP C17 ")), "C17 is opt-in and must SKIP without --hook\n{stdout}");
-    for n in (1..=16).filter(|n| *n != 12) {
+    for n in (1..=16).chain([18]).filter(|n| *n != 12) {
         let prefix = format!("PASS C{n} ");
         ensure!(stdout.lines().any(|l| l.starts_with(&prefix)), "no `{prefix}` line\n{stdout}");
     }
-    ensure!(stdout.lines().filter(|l| l.starts_with("PASS ")).count() == 15, "expected 15 PASS lines\n{stdout}");
+    ensure!(stdout.lines().filter(|l| l.starts_with("PASS ")).count() == 16, "expected 16 PASS lines\n{stdout}");
     ensure!(
-        stdout.lines().last().map(str::trim) == Some("15 passed, 0 failed, 2 skipped"),
+        stdout.lines().last().map(str::trim) == Some("16 passed, 0 failed, 2 skipped"),
         "unexpected summary line\n{stdout}"
     );
     Ok(())

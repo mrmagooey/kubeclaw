@@ -67,6 +67,20 @@ pub fn is_turn_post_hook(name: &str) -> bool {
     matches!(name, "kubeclaw/on_turn_post" | "kubeclaw.on_turn_post")
 }
 
+/// The `arguments` of the C17 `tools/call` for an `on_task_complete` hook: every always-present key of the payload, no `result`.
+pub fn sample_task_complete_arguments() -> Value {
+    json!({"event": "task_completed", "event_id": "6f1d2c3b-4a5d-4e52-8a3e-0b9a1f9e1c5e",
+           "occurred_at": "2026-10-28T12:00:00.123456Z", "task_id": "0b9a1f9e-1c5e-4d52-9a3e-7f1d2c3b4a5d",
+           "principal": "00000000-0000-4000-8000-000000000109", "status": "completed", "origin_capability": "conformance",
+           "origin_tool": "start_scan", "channel_instance": "conformance", "created_at": "2026-10-28T11:00:00.000000Z",
+           "ended_at": "2026-10-28T12:00:00.123456Z", "progress_note": null, "description": "conformance sample task"})
+}
+
+/// Either spelling of the task-completion hook.
+pub fn is_task_complete_hook(name: &str) -> bool {
+    matches!(name, "kubeclaw/on_task_complete" | "kubeclaw.on_task_complete")
+}
+
 /// `Ok(detail)` if `r` is a valid hook result for a non-error reply (MCP content, `isError` absent or false).
 pub fn check_hook_result(r: &Value) -> Result<String, String> {
     let Some(content) = r["content"].as_array() else {
@@ -230,6 +244,27 @@ mod tests {
         for n in ["on_tool_result", "kubeclaw/on_turn_pre", ""] {
             assert!(!is_tool_result_hook(n), "{n}");
         }
+    }
+
+    #[test]
+    fn the_task_complete_sample_matches_its_args_schema_and_the_names_are_exact() {
+        let a = sample_task_complete_arguments();
+        kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnTaskCompleteArgs, &a).unwrap();
+        assert_eq!(a["event"], "task_completed");
+        assert!(
+            is_task_complete_hook("kubeclaw/on_task_complete")
+                && is_task_complete_hook("kubeclaw.on_task_complete")
+        );
+        for n in [
+            "on_task_complete",
+            "kubeclaw/on_turn_post",
+            "kubeclaw.on_principal_erased",
+            "kubeclaw.on_task_completed",
+            "",
+        ] {
+            assert!(!is_task_complete_hook(n), "{n}");
+        }
+        assert!(a.get("conversation_ref").is_none());
     }
 
     #[test]

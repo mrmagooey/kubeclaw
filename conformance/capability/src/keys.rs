@@ -69,6 +69,21 @@ pub fn lifecycle_token(ring: &SharedRing, audience: &str) -> anyhow::Result<Stri
         .mint_lifecycle_identity(audience, TTL)
 }
 
+/// The coordinator's task-completion delivery identity (`purpose = "task_event"`, an empty `conversation_ref`, no declared claims).
+pub fn task_event_token(ring: &SharedRing, audience: &str) -> anyhow::Result<String> {
+    ring.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .mint_identity_with_purpose(
+            PRINCIPAL,
+            "conformance",
+            "",
+            audience,
+            &kubeclaw_broker::PrincipalClaims::default(),
+            Some(kubeclaw_broker::TASK_EVENT_PURPOSE),
+            TTL,
+        )
+}
+
 /// Claims the served kid but is signed by an unrelated key.
 pub fn forged_token(kid: &str, audience: &str) -> anyhow::Result<String> {
     KeyRing::generate(kid).mint_identity(PRINCIPAL, "conformance", "conformance", audience, TTL)
@@ -173,6 +188,20 @@ mod tests {
             .verify_identity(&lifecycle_token(&r, "echo").unwrap(), "echo")
             .unwrap();
         assert_eq!(c.purpose.as_deref(), Some("lifecycle"));
+    }
+
+    #[test]
+    fn task_event_token_verifies_with_the_task_event_purpose_and_an_empty_conversation_ref() {
+        let r = ring();
+        // mint first: the lock guard of the verifying ring would be held across the mint's own lock (self-deadlock)
+        let token = task_event_token(&r, "echo").unwrap();
+        let vk = r.lock().unwrap().verifying_only();
+        let c = vk.verify_identity(&token, "echo").unwrap();
+        assert_eq!(c.purpose.as_deref(), Some("task_event"));
+        assert_eq!(
+            (c.principal.as_str(), c.conversation_ref.as_str()),
+            (PRINCIPAL, "")
+        );
     }
 
     #[tokio::test]
