@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 use support::*;
 
 static SERIAL: Mutex<()> = Mutex::new(());
+static RESTART: std::sync::Once = std::sync::Once::new();
 
 const USER: &str = "tcomp-user";
 const NATIVE_USER: &str = "e2e-user";
@@ -100,8 +101,23 @@ fn env() -> Result<Env> {
     let _ring = shared_ring();
     let admin = admin_session(ADMIN, ADMIN_PW)?;
     background_jobs_configured(&admin)?;
+    // Self-heal a run killed mid-retry-test (replicas=0) before waiting for Ready.
+    let _ = kubectl(&["-n", NAMESPACE, "scale", "deployment/capability-echo", "--replicas=1"]);
     if wait_for_deployment("capability-echo", Duration::from_secs(120)) != RolloutOutcome::Ready {
         bail!("HARNESS_BROKEN: deployment/capability-echo never became Ready (image rebuilt from this branch? manifest applied?)");
+    }
+    // echo's in-memory event log persists across tests and reruns: start each process with an empty one.
+    let mut restart: Result<()> = Ok(());
+    RESTART.call_once(|| {
+        restart = (|| {
+            kubectl(&["-n", NAMESPACE, "rollout", "restart", "deployment/capability-echo"])?;
+            kubectl(&["-n", NAMESPACE, "rollout", "status", "deployment/capability-echo", "--timeout=180s"])?;
+            Ok(())
+        })();
+    });
+    restart.context("HARNESS_BROKEN: restarting capability-echo")?;
+    if wait_for_deployment("capability-echo", Duration::from_secs(120)) != RolloutOutcome::Ready {
+        bail!("HARNESS_BROKEN: capability-echo not Ready after the restart");
     }
     let cleanup = Cleanup { echo_snapshot: echo_restore_sql()? };
     cleanup.sweep();
@@ -171,8 +187,12 @@ impl Env {
         Ok(self.events()?.into_iter().find(|e| e["task_id"] == task_id))
     }
 
+    /// Waits for the outbox row to be delivered (a DB poll, cheap), then reads echo's record ONCE through a model turn.
     fn wait_event(&self, task_id: &str) -> Result<Value> {
-        wait_for(&format!("echo to be told about task {task_id}"), || self.describe(task_id), || self.event_for(task_id))
+        wait_for(&format!("echo to be told about task {task_id}"), || self.describe(task_id), || {
+            Ok((self.outbox(task_id, "echo", "delivered_at IS NOT NULL")? == "true").then_some(()))
+        })?;
+        self.event_for(task_id)?.ok_or_else(|| anyhow!("outbox says delivered but echo has no record of task {task_id}"))
     }
 
     fn describe(&self, task_id: &str) -> String {
@@ -204,7 +224,11 @@ fn a_background_job_completes_and_echo_is_told_once_with_the_id_the_model_saw() 
     assert_eq!(e["purpose"], "task_event");
     assert_eq!(e["token_principal"], e["principal"], "the token's sub is the task's principal");
     let keys: Vec<&str> = e["payload_keys"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-    assert_eq!(keys.len(), 13, "{keys:?}");
+    let expected = ["event", "event_id", "occurred_at", "task_id", "principal", "status", "origin_capability", "origin_tool", "channel_instance", "created_at", "ended_at", "progress_note", "description"];
+    let (mut got, mut want) = (keys.clone(), expected.to_vec());
+    got.sort_unstable();
+    want.sort_unstable();
+    assert_eq!(got, want, "the 13 payload keys, no result, no conversation_ref");
     assert!(!keys.contains(&"result") && !keys.contains(&"conversation_ref"), "{keys:?}");
     let same = env.events()?.iter().filter(|x| x["task_id"] == id.as_str()).count();
     assert_eq!(same, 1, "told exactly once");
