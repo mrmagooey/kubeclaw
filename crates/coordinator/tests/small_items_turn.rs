@@ -198,3 +198,128 @@ async fn the_turn_request_carries_the_configured_output_limit_and_the_default_is
     say(&d, "c1", "t-1", "hello").await.unwrap();
     assert_eq!(d.llm.requests()[0].max_tokens, 4096);
 }
+
+fn cut(events: Vec<StreamEvent>) -> Vec<StreamEvent> {
+    let mut v = events;
+    v.push(StreamEvent::End { stop_reason: "max_tokens".into() });
+    v
+}
+fn call_peek(id: &str) -> StreamEvent {
+    StreamEvent::ToolCall { id: id.into(), name: "mail__peek".into(), arguments: json!({}) }
+}
+fn tool_use_end() -> StreamEvent {
+    StreamEvent::End { stop_reason: "tool_use".into() }
+}
+
+#[tokio::test]
+async fn a_text_reply_cut_at_the_limit_ends_with_the_marker_in_the_chunks_the_end_and_the_stored_row() {
+    let w = world(FakeLlm::scripted(vec![cut(vec![StreamEvent::TextDelta("partial".into())])]), &[], mail_cap(), |_| {}).await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    assert_eq!(w.sink.chunks(), vec!["partial".to_string(), MARKER.to_string()], "the marker is ONE more chunk after the model text");
+    let (text, error, _) = w.sink.last_end();
+    assert_eq!((text.as_str(), error), (format!("partial{MARKER}").as_str(), None));
+    let a = rows(&w, "assistant").await;
+    assert_eq!(a.len(), 1);
+    let stored: Value = serde_json::from_str(&a[0]).unwrap();
+    assert_eq!(stored, json!([{"type": "text", "text": format!("partial{MARKER}")}]), "stored once, with the marker");
+}
+
+#[tokio::test]
+async fn a_cut_reply_with_no_text_is_the_marker_verbatim_and_other_stop_reasons_get_none() {
+    let w = world(FakeLlm::scripted(vec![vec![StreamEvent::End { stop_reason: "max_tokens".into() }]]), &[], mail_cap(), |_| {}).await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    assert_eq!(w.sink.last_end().0, MARKER, "leading blank lines included");
+    // controls: end_turn and a near-miss spelling carry no marker
+    for reason in ["end_turn", "MAX_TOKENS"] {
+        let w = world(
+            FakeLlm::scripted(vec![vec![StreamEvent::TextDelta("whole".into()), StreamEvent::End { stop_reason: reason.into() }]]),
+            &[],
+            mail_cap(),
+            |_| {},
+        )
+        .await;
+        say(&w, "c1", "t-1", "go").await.unwrap();
+        assert_eq!(w.sink.last_end().0, "whole", "{reason}");
+    }
+}
+
+#[tokio::test]
+async fn every_tool_call_of_a_cut_response_is_dropped_and_no_orphan_tool_use_reaches_history() {
+    // text, a COMPLETE tool call (its JSON parsed fine), then max_tokens: the call must NOT run and must not be stored
+    let script = vec![
+        cut(vec![StreamEvent::TextDelta("let me look".into()), call_peek("c1")]),
+        vec![StreamEvent::TextDelta("next".into()), StreamEvent::End { stop_reason: "end_turn".into() }],
+    ];
+    let w = world(FakeLlm::scripted(script), &[], mail_cap(), |_| {}).await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    assert!(args_to(&w, &ep("mail")).is_empty(), "the cut call was never executed");
+    assert_eq!(w.sink.last_end().0, format!("let me look{MARKER}"), "the turn ended after this response");
+    let a = rows(&w, "assistant").await;
+    assert_eq!(a.len(), 1);
+    assert!(!a[0].contains("tool_use"), "no tool_use block in the stored row: {}", a[0]);
+    assert!(rows(&w, "tool").await.is_empty());
+    // the next turn's request is valid at the provider: no tool_use anywhere in the history it sends
+    say(&w, "c1", "t-2", "again").await.unwrap();
+    let wire = serde_json::to_string(&w.llm.requests()[1].messages).unwrap();
+    assert!(!wire.contains("tool_use"), "{wire}");
+    assert!(wire.contains("reply cut off"), "the marker is in history and replays to the model (documented): {wire}");
+    // positive control: an uncut response with the same call DOES run the tool
+    let c = world(FakeLlm::scripted(vec![vec![call_peek("c1"), tool_use_end()], say_text("done")]), &[], mail_cap(), |_| {}).await;
+    say(&c, "c1", "t-1", "go").await.unwrap();
+    assert_eq!(args_to(&c, &ep("mail")).len(), 1, "the control proves the probe can see a call");
+}
+
+#[tokio::test]
+async fn a_cut_on_the_second_iteration_runs_the_first_iterations_tool_and_ends_with_the_marker_once() {
+    let script = vec![
+        vec![StreamEvent::TextDelta("looking. ".into()), call_peek("c1"), tool_use_end()],
+        cut(vec![StreamEvent::TextDelta("then".into()), call_peek("c2")]),
+    ];
+    let w = world(FakeLlm::scripted(script), &[], mail_cap(), |_| {}).await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    assert_eq!(args_to(&w, &ep("mail")).len(), 1, "iteration 1's tool ran, iteration 2's cut call did not");
+    let text = w.sink.last_end().0;
+    assert_eq!(text, format!("looking. then{MARKER}"));
+    assert_eq!(text.matches("reply cut off").count(), 1, "once, on the cut response only");
+    let a = rows(&w, "assistant").await;
+    assert_eq!(a.len(), 2);
+    assert!(a[0].contains("tool_use") && !a[1].contains("tool_use"), "{a:?}");
+}
+
+#[tokio::test]
+async fn a_cut_reply_on_a_covered_turn_carries_the_marker_into_the_guard_and_the_verdicts_follow_as_before() {
+    let guard = || spec("ga", &[REPLY], json!({REPLY: {}}));
+    let cut_script = || vec![cut(vec![StreamEvent::TextDelta("partial".into())])];
+    // Pass: the hook's `reply` argument ends with the marker and the user gets it
+    let cap = mail_cap().with_endpoint_answer(&ep("ga"), REPLY, ok(json!([])), None);
+    let w = world(FakeLlm::scripted(cut_script()), &[guard()], cap, |_| {}).await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    assert!(w.sink.chunks().is_empty(), "a covered turn streams nothing, not even the marker");
+    assert_eq!(args_to(&w, &ep("ga"))[0]["reply"], format!("partial{MARKER}"));
+    assert_eq!(w.sink.last_end().0, format!("partial{MARKER}"));
+    // Replace: the replacement text is delivered and neither the original nor the marker survives
+    let cap = mail_cap().with_endpoint_answer(&ep("ga"), REPLY, ok(text("[safe]")), Some(json!({"kubeclaw/verdict": "replace"})));
+    let w = world(FakeLlm::scripted(cut_script()), &[guard()], cap, |_| {}).await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    let delivered = w.sink.last_end().0;
+    assert_eq!(delivered, "[safe]");
+    assert!(!rows(&w, "assistant").await.join("").contains("reply cut off"));
+    // Deny: the denial text, again without the marker
+    let cap = mail_cap().with_endpoint_answer(&ep("ga"), REPLY, ok(json!([])), Some(json!({"kubeclaw/verdict": "deny"})));
+    let w = world(FakeLlm::scripted(cut_script()), &[guard()], cap, |_| {}).await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    assert_eq!(w.sink.last_end().0, "ga: reply declined");
+}
+
+#[tokio::test]
+async fn a_cut_response_with_a_tool_call_on_a_covered_turn_drops_the_call_and_the_guard_judges_text_plus_marker() {
+    let cap = mail_cap().with_endpoint_answer(&ep("ga"), REPLY, ok(json!([])), None);
+    let script = vec![cut(vec![StreamEvent::TextDelta("looking".into()), call_peek("c1")])];
+    let w = world(FakeLlm::scripted(script), &[spec("ga", &[REPLY], json!({REPLY: {}}))], cap, |_| {}).await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    assert!(args_to(&w, &ep("mail")).is_empty(), "the cut call never ran, on a covered turn either");
+    assert_eq!(args_to(&w, &ep("ga"))[0]["reply"], format!("looking{MARKER}"), "the guard saw the text WITH the marker");
+    let a = rows(&w, "assistant").await.join("");
+    assert!(!a.contains("tool_use"), "the covered path's stored rows carry no tool_use either: {a}");
+    assert_eq!(w.sink.last_end().0, format!("looking{MARKER}"));
+}

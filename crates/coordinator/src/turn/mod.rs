@@ -1543,6 +1543,18 @@ pub(crate) async fn tool_job_identity(
 /// practice; hitting it is a turn error to the channel, never a silent cutoff
 /// of the model's output.
 pub const MAX_TURN_ITERATIONS: usize = 25;
+/// Appended to a reply the provider cut off at the output limit (docs/specs/2026-10-29-v2-small-interface-items.md B4). Appended
+/// verbatim, leading blank lines included, BEFORE any reply guard sees the text; stored in history and replayed (documented).
+pub const OUTPUT_LIMIT_MARKER: &str = "\n\n[reply cut off: output limit reached]";
+/// The only `StreamEvent::End` stop reason that counts as a truncation (B5); a future provider maps its own reason onto it.
+pub const MAX_TOKENS_STOP_REASON: &str = "max_tokens";
+/// Truncated responses since process start (B6). No metrics registry exists; the reserved exposition name, if one is ever added, is
+/// `kubeclaw_turn_output_truncated_total`.
+pub static OUTPUT_LIMIT_TRUNCATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn is_output_truncation(stop_reason: Option<&str>) -> bool {
+    stop_reason == Some(MAX_TOKENS_STOP_REASON)
+}
 
 /// Splices `injected` (role User, never persisted -- see `run_turn_body`'s
 /// step 7 comment) into `rendered` immediately before the first tail
@@ -2212,6 +2224,7 @@ async fn run_turn_body(
         // usage block, per T2), in which case `append_message` below stores
         // `NULL` and the next `estimate` falls back to chars/4 for this row.
         let mut measured: Option<i32> = None;
+        let mut stop_reason: Option<String> = None;
         while let Some(event) = stream.next().await {
             match event? {
                 StreamEvent::TextDelta(delta) => {
@@ -2228,7 +2241,9 @@ async fn run_turn_body(
                 } => {
                     tool_calls.push((id, name, arguments));
                 }
-                StreamEvent::End { .. } => {}
+                StreamEvent::End { stop_reason: reason } => {
+                    stop_reason = Some(reason);
+                }
                 StreamEvent::Usage {
                     input_tokens,
                     output_tokens,
@@ -2242,6 +2257,22 @@ async fn run_turn_body(
             }
         }
         drop(call_usage);
+        if is_output_truncation(stop_reason.as_deref()) {
+            // B4: EVERY tool call of this response is dropped, complete or not (a cut block whose JSON happens to parse is
+            // indistinguishable from a whole one). Clearing BEFORE `assistant_blocks` is built means the stored row, the in-memory tail
+            // and a covered turn's `full_content` carry no `tool_use`, and the existing empty-`tool_calls` branches end the turn.
+            tool_calls.clear();
+            // The marker joins the turn text BEFORE `final_text` and any reply guard see it; an uncovered turn also streams it.
+            turn_text.push_str(OUTPUT_LIMIT_MARKER);
+            if !covered {
+                deps.outbound.send_chunk(&ctx.turn_id.0, OUTPUT_LIMIT_MARKER).await?;
+            }
+            OUTPUT_LIMIT_TRUNCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::warn!(
+                turn_id = %ctx.turn_id.0, limit = deps.max_output_tokens,
+                "model reply cut off at the output limit; tool calls of this response dropped"
+            );
+        }
         final_text.push_str(&turn_text);
 
         // Anthropic's real content-block array for an assistant turn (Task
@@ -4118,5 +4149,19 @@ mod ending_outcome_tests {
             "cancelled"
         );
         assert_eq!(o(Ending::Interrupted(Interrupt::TimedOut)), "failed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_exact_max_tokens_stop_reason_counts_as_a_truncation() {
+        assert!(is_output_truncation(Some("max_tokens")));
+        for not in [None, Some("end_turn"), Some("tool_use"), Some("max_tokens "), Some("MAX_TOKENS"), Some("")] {
+            assert!(!is_output_truncation(not), "{not:?}");
+        }
+        assert_eq!(OUTPUT_LIMIT_MARKER, "\n\n[reply cut off: output limit reached]");
     }
 }
