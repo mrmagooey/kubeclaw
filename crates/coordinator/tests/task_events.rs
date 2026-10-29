@@ -570,3 +570,43 @@ async fn the_spawned_worker_delivers_on_its_own_and_survives_idle_passes() {
     assert!(delivered, "the loop delivered the row without a manual pass");
     assert_eq!(tool_calls(&server).await.len(), 1);
 }
+
+/// A policy engine whose every call fails: the persistent internal error of the authorize step.
+struct BrokenPolicy;
+#[async_trait::async_trait]
+impl kubeclaw_policy::PolicyEngine for BrokenPolicy {
+    async fn authorize(&self, _req: &kubeclaw_policy::AuthzRequest) -> anyhow::Result<kubeclaw_policy::Decision> {
+        Err(anyhow::anyhow!("policy store down"))
+    }
+    async fn effective_grants(&self, _p: PrincipalId) -> anyhow::Result<kubeclaw_policy::PermissionSet> {
+        Err(anyhow::anyhow!("policy store down"))
+    }
+}
+
+#[tokio::test]
+async fn a_persistent_internal_error_progresses_the_row_and_reaches_max_age_dropping_the_snapshot() {
+    let w = world().await;
+    let server = mcp_server_with(ok_reply()).await;
+    register(&w.pool, "notifier", &server.uri(), &[HOOK], None, json!({"kubeclaw.on_task_complete": {"include_result": true}})).await;
+    grant(&w, "chan").await;
+    finished(&w, "chan", "x-1", "some result", false).await;
+    let mut broken = w.deps.clone();
+    broken.policy = Arc::new(BrokenPolicy);
+    // (a) the error is a retry: attempts up, next attempt in the future, snapshot kept, nothing sent
+    assert_eq!(deliver_pass(&broken).await.unwrap(), PassReport { errors: 1, ..Default::default() });
+    let (attempts, err, delivered, gave_up, text, next) = row_state(&w.pool).await;
+    assert_eq!((attempts, err.as_deref(), delivered.is_none(), gave_up.is_none()), (1, Some("internal_error"), true, true));
+    assert_eq!(text.as_deref(), Some("some result"));
+    assert!(next > Utc::now(), "backoff scheduled");
+    assert!(tool_calls(&server).await.is_empty());
+    // (b) past 24 h the same error gives the row up and nulls the snapshot
+    sqlx::query("UPDATE task_event_outbox SET occurred_at = now() - interval '25 hours'").execute(&w.pool).await.unwrap();
+    make_due(&w.pool).await;
+    assert_eq!(deliver_pass(&broken).await.unwrap(), only(0, 0, 1));
+    let (_, err, _, gave_up, text, _) = row_state(&w.pool).await;
+    assert_eq!((err.as_deref(), gave_up.is_some(), text), (Some("max_age"), true, None));
+    let a = admin_audits(&w.pool).await;
+    assert_eq!(a.len(), 1);
+    assert!(a[0].3.contains("outcome=gave_up:max_age attempts=2 result_included=false last_error=internal_error"), "{}", a[0].3);
+    assert!(tool_calls(&server).await.is_empty());
+}

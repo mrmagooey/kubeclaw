@@ -185,7 +185,8 @@ async fn failed(deps: &TaskEventDeps, row: &OutboxRow, token: &str) -> Outcome {
 enum Early {
     GiveUp(&'static str),
     Defer(&'static str),
-    /// A database blip: leave the lease to expire so the row is retried; nothing is given up.
+    /// A transient internal error (database, policy engine): retried with backoff like a deferral, so a persistent one reaches
+    /// `max_age` instead of re-leasing forever. The underlying error is logged, never stored.
     Leave,
 }
 
@@ -263,7 +264,13 @@ async fn deliver_one(deps: &TaskEventDeps, row: OutboxRow) -> Outcome {
         Ok(p) => p,
         Err(Early::GiveUp(reason)) => return give_up(deps, &row, reason, row.attempts, None).await,
         Err(Early::Defer(token)) => return failed(deps, &row, token).await,
-        Err(Early::Leave) => return Outcome::Error,
+        Err(Early::Leave) => {
+            // The row's state must progress (attempts, backoff, the 24 h give-up that nulls the snapshot); the pass still reports an error.
+            return match failed(deps, &row, "internal_error").await {
+                Outcome::Retried => Outcome::Error,
+                other => other,
+            };
+        }
     };
     let (payload, result_included) = build_payload(&row, &p.task, p.include_result);
     // No delegation, no `_meta`, no user-credential header: the call is out of band and never affects the task row.
