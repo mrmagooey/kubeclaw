@@ -2515,7 +2515,9 @@ a third-party capability (author guide section 5o). Design: `docs/specs/2026-10-
 - **Migration.** migration `0058_task_event_outbox.sql` creates `task_event_outbox`; no backfill (events before a capability registered are not replayed).
   The coordinator's worker ticks every 5 seconds, takes up to 8 due rows per pass and leases each for 150 seconds.
 - **Grants.** The task's user must hold `capability:<name>` under the task channel's ceiling, like any capability call. Without it the event is
-  skipped: the audit row says `skipped:not_authorized` and nothing is sent.
+  skipped: the audit row says `skipped:not_authorized` and nothing is sent. Each such skip also writes the policy check's ordinary `deny` row
+  (resource `capability:<name>`, no `via`), so a user without the grant adds two `authz_audit` rows per subscribing capability per finished
+  task. An alert on `verdict = 'deny'` will see these; they are expected, not an attack.
 - **Audit.** One `authz_audit` row per delivered or given-up event: `via = 'task_event'`, resource `capability:<name>`, reason
   `task_event:<status> task=<id> event_id=<id> outcome=<delivered|gave_up:<reason>|skipped:not_authorized> attempts=<n> result_included=<bool>`,
   followed by ` last_error=<token>` when an attempt had failed. Retries write no task_event row (the policy check still writes its usual allow row on every attempt).
