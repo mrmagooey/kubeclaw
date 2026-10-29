@@ -2,7 +2,7 @@
 442.00 background_jobs 9
 330.00 capability_composition 27
 310.00 identity 6
-300.00 task_complete_hook 9
+295.00 task_complete_hook 9
 231.00 device_identity 10
 209.00 hook_extensions 4
 196.00 workload_identity 8
@@ -91,7 +91,7 @@
 1.00 docs_system_prompt_turn_pre_args 4
 1.00 docs_public_egress 6
 1.00 docs_principal_lifecycle 5
-1.00 docs_task_complete_hook 3
+2.00 docs_task_complete_hook 5
 1.00 docs_issues_91_117 8
 1.00 docs_issues_51_90 5
 1.00 docs_inbound_documents 5
