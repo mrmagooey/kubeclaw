@@ -454,7 +454,7 @@ these claims. Unknown claims must be ignored, because optional claims may be add
 |---|---|---|---|
 | `typ` | string | yes | Always `"identity"`. Reject any other value: other KubeClaw tokens are signed with the same keys. |
 | `aud` | string | yes | The one capability the token was minted for (`tool:<name>` for a tool Job). Reject any other value. |
-| `sub` | string | yes | The user's UUID (the principal the call is charged to). Health probes use the reserved string `kubeclaw-probe` and principal-lifecycle deliveries `kubeclaw-lifecycle` ([section 5m](#5m-principal-lifecycle-hooks)); neither is a UUID. |
+| `sub` | string | yes | The user's UUID (the principal the call is charged to). Health probes use the reserved string `kubeclaw-probe` and principal-lifecycle deliveries `kubeclaw-lifecycle` ([section 5m](#5m-principal-lifecycle-hooks)); neither is a UUID. A task-completion delivery ([section 5o](#5o-task-completion-hook-out-of-band-notification)) carries the task's principal UUID. |
 | `channel_instance` | string | yes | The channel instance of the turn; empty in service mode. |
 | `conversation_ref` | string | yes | The channel's reference for the conversation; empty in service mode. |
 | `exp` | integer | yes | Expiry, in seconds since the Unix epoch. Reject once the current time is later than it (no leeway). |
@@ -463,7 +463,7 @@ these claims. Unknown claims must be ignored, because optional claims may be add
 | `username` | string | no | See section 5c. |
 | `email` | string or `null` | no | See section 5c. `null` means declared and not on record. |
 | `groups` | array of `{name, source}` | no | See section 5c. |
-| `purpose` | string | no | `"probe"` on the coordinator's health probes (see "Health probes"), `"lifecycle"` on principal-lifecycle deliveries ([section 5m](#5m-principal-lifecycle-hooks)); absent on every other token. |
+| `purpose` | string | no | `"probe"` on the coordinator's health probes (see "Health probes"), `"lifecycle"` on principal-lifecycle deliveries ([section 5m](#5m-principal-lifecycle-hooks)), `"task_event"` on task-completion deliveries ([section 5o](#5o-task-completion-hook-out-of-band-notification)); absent on every other token. |
 
 There is no `iat`, `nbf` or `jti`. The only time bound is `exp` (about 60 seconds for a call token), and a token is replayable until then. A claim that is absent is not the same as an empty one: see section 5c.
 
@@ -992,6 +992,8 @@ already in flight may complete, so make them idempotent or compensating.
 
 A task is not a schedule: your capability still cannot create or manage schedules (section 5d).
 
+A task ending can also be announced to a capability out of band, so a user who is offline can be reached: see section 5o.
+
 ## 5h. Deploying your capability with its own chart
 
 A capability may be installed by its OWN chart, in its OWN namespace of the same cluster. KubeClaw **manages no storage**,
@@ -1422,6 +1424,9 @@ These are limits of the contract, recorded so you design around them instead of 
   one-off reconcile against the users you still serve. What KubeClaw itself does on `kubeclaw-admin user erase` is limited to its own data:
   conversations, tasks, schedules, API keys, secrets and the like (see INSTALL.md, "Erasing a person"); erasing your copy is your hook's job. A disabled user's next turn is
   refused, so new calls stop (a token already minted for an in-flight turn still reaches you until it expires).
+- **A task ending is announced, not delivered to the user.** A capability that declares `kubeclaw.on_task_complete` is told when a task completed, failed or timed out
+  ([section 5o](#5o-task-completion-hook-out-of-band-notification)). KubeClaw sends nothing to the user itself: a notifier is a capability you write, and it is only
+  called for users who hold the `capability:<name>` grant.
 
 ## 5k. Fronting an unmodified MCP server
 
@@ -1503,10 +1508,10 @@ and no cluster, and mints its own tokens.
 ```
 kubeclaw-conformance-capability --url http://127.0.0.1:8080/mcp --audience my-capability \
     [--keys-bind 127.0.0.1:9100] [--signing-key-file keyring.json] \
-    [--tool <name> --arguments '{"text":"hi"}'] [--hook kubeclaw.on_attachment|kubeclaw.on_turn_pre|kubeclaw.on_turn_post|kubeclaw.on_tool_result|kubeclaw.on_turn_reply] [--wait-secs 60]
+    [--tool <name> --arguments '{"text":"hi"}'] [--hook kubeclaw.on_attachment|kubeclaw.on_turn_pre|kubeclaw.on_turn_post|kubeclaw.on_tool_result|kubeclaw.on_turn_reply|kubeclaw.on_task_complete] [--wait-secs 60]
 ```
 
-`--url` must be an absolute `http` or `https` URL. `--arguments` requires `--tool`. `--hook` takes `kubeclaw.on_attachment`, `kubeclaw/on_attachment`, `kubeclaw.on_turn_pre`, `kubeclaw/on_turn_pre`, `kubeclaw.on_turn_post`, `kubeclaw/on_turn_post`, `kubeclaw.on_tool_result`, `kubeclaw/on_tool_result`, `kubeclaw.on_turn_reply` or `kubeclaw/on_turn_reply` (nothing else; a usage error otherwise) and turns on C17.
+`--url` must be an absolute `http` or `https` URL. `--arguments` requires `--tool`. `--hook` takes `kubeclaw.on_attachment`, `kubeclaw/on_attachment`, `kubeclaw.on_turn_pre`, `kubeclaw/on_turn_pre`, `kubeclaw.on_turn_post`, `kubeclaw/on_turn_post`, `kubeclaw.on_tool_result`, `kubeclaw/on_tool_result`, `kubeclaw.on_turn_reply`, `kubeclaw/on_turn_reply`, `kubeclaw.on_task_complete` or `kubeclaw/on_task_complete` (nothing else; a usage error otherwise) and turns on C17.
 
 **Keys, default mode.** The suite generates a key ring (kid `conformance-1`) and serves `GET /keys` and `GET /keys.jwks` on `--keys-bind`
 (default `127.0.0.1:9100`) in the broker's shape. Start your capability with `KUBECLAW_BROKER_URL=http://127.0.0.1:9100`
@@ -1542,21 +1547,24 @@ qualified-name pattern and the `inputSchema` check.
 | C14 | no redirects (5i) | none of the suite's requests got a 3xx |
 | C15 | probe token refused on tools/call (5m) | with `--tool`: a `purpose` = `probe` token is rejected on `tools/call` of that tool (it stays accepted on initialize and tools/list, C11); SKIP otherwise |
 | C16 | lifecycle token refused on tools/call (5m) | with `--tool`: a `purpose` = `lifecycle` token is rejected on `tools/call` of that tool; SKIP otherwise |
-| C17 | hook call (5n / server guide hooks) | with `--hook`: `tools/call` of that hook with the suite's built-in sample payload (for `on_attachment` a 1x1 PNG and a short WAV, every field of section 5n; for `on_turn_pre` `{"turn_kind":"inbound","first_turn":true,"text":...}`; for `on_turn_post` `{"turn_kind":"inbound","outcome":"completed","text":...,"reply":...}`; for `on_tool_result` `{"tool":...,"source":"capability","is_error":false,"turn_kind":"inbound","content":[...]}`; for `on_turn_reply` `{"turn_kind":"inbound","reply":...,"text":...}`; a valid `_meta["kubeclaw/verdict"]` of `deny` or `replace` is accepted) returns a result with a `content` array of MCP blocks (a `text` block has a string `text`; an empty array is allowed) and `isError` absent or `false`; SKIP without `--hook` |
+| C17 | hook call (5n / server guide hooks) | with `--hook`: `tools/call` of that hook with the suite's built-in sample payload (for `on_attachment` a 1x1 PNG and a short WAV, every field of section 5n; for `on_turn_pre` `{"turn_kind":"inbound","first_turn":true,"text":...}`; for `on_turn_post` `{"turn_kind":"inbound","outcome":"completed","text":...,"reply":...}`; for `on_tool_result` `{"tool":...,"source":"capability","is_error":false,"turn_kind":"inbound","content":[...]}`; for `on_turn_reply` `{"turn_kind":"inbound","reply":...,"text":...}`; for `on_task_complete` the sample payload of section 5o, sent with a `task_event` token; a valid `_meta["kubeclaw/verdict"]` of `deny` or `replace` is accepted) returns a result with a `content` array of MCP blocks (a `text` block has a string `text`; an empty array is allowed) and `isError` absent or `false`; SKIP without `--hook` |
+| C18 | task_event token refused on tools/call (5o) | with `--tool`: a `purpose` = `task_event` token is rejected on `tools/call` of that tool (a refusal at initialize is tolerated); SKIP otherwise |
 
-C15 and C16 test the purpose fence. `verify_identity` accepts any `purpose`, so only your capability can enforce it: nothing else in the
-platform stops a probe or lifecycle token from running a normal tool. A sketch of the check, on the verified claims, before you run any tool:
+C15 and C16 test the purpose fence. C18 tests it for `task_event` tokens. `verify_identity` accepts any `purpose`, so only your capability can enforce it: nothing else in the
+platform stops a probe, lifecycle or task_event token from running a normal tool. A sketch of the check, on the verified claims, before you run any tool:
 
 ```rust
-// `claims` came from verify_identity (section 5b). A probe token never calls a tool; a lifecycle token may call
-// only the lifecycle hooks (section 5m).
+// `claims` came from verify_identity (section 5b). A token with a purpose may call only the hook it is for: a probe token never
+// calls a tool, a lifecycle token only the lifecycle hooks (section 5m), a task_event token only the task hook (section 5o).
 let allowed = match claims.purpose.as_deref() {
     Some("probe") => false,
     Some("lifecycle") => is_lifecycle_hook(tool), // kubeclaw/ or kubeclaw. on_principal_{disabled,enabled,erased}
-    _ => true,
+    Some("task_event") => is_task_complete_hook(tool), // kubeclaw/ or kubeclaw. on_task_complete
+    Some(_) => false, // an unknown purpose may call nothing
+    None => !is_lifecycle_hook(tool) && !is_task_complete_hook(tool), // and the hooks above need their own purpose
 };
 if !allowed {
-    return jsonrpc_error(id, "this token may not call tools"); // or HTTP 403
+    return jsonrpc_error(id, "this token may not call this tool"); // or HTTP 403
 }
 ```
 
@@ -1588,7 +1596,7 @@ event, not the caller).
 **The token.** `Authorization: Bearer <identity token>` as in [section 5b](#5b-verifying-the-identity-token), with `aud` = your capability
 name, `purpose` = `lifecycle` and `sub` = `channel_instance` = `conversation_ref` = `kubeclaw-lifecycle` (not a UUID; there are no
 principal claims, the user is in the arguments). Verify it exactly as section 5b says. `verify_identity` accepts any purpose, so the fence is yours:
-refuse these three hooks for any token whose `purpose` is not `lifecycle`, and refuse a `lifecycle` token on every other tool.
+refuse these three hooks for any token whose `purpose` is not `lifecycle`, and refuse a `lifecycle` token on every other tool. More generally, any token with a `purpose` may call only the hook it is for (section 5o).
 
 **The delivery contract.**
 - Delivery is at-least-once, not exactly-once: **deduplicate by `event_id`** (a retry or a slow answer after the lease can repeat an event).
@@ -1647,6 +1655,7 @@ one of your `hooks`):
   your call. The default is 10. Each capability has its own budget, so a slow capability no longer shares one 10 s budget with the others for
   the phase: the phase ends after at most the largest budget among the capabilities it called. A fail-open hook that times out drops only
   that capability's result (logged); the others still count. A fail-closed `on_attachment` that times out fails the turn, as before.
+  `on_task_complete` takes a `budget_secs` of its own as well (a timeout there is a failed delivery that is retried, section 5o).
 - `include_text` (boolean, only for `on_turn_pre`, `on_turn_reply` and `on_turn_post`; default false): when true, your `on_turn_pre` arguments also carry the turn's user `text`, your `on_turn_reply` arguments carry `text`, and your
   `on_turn_post` arguments carry `text` and `reply`. It is refused on any other hook with "hook_config include_text is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply and kubeclaw.on_turn_post, not {hook}", and a stored value that is not
   a boolean reads as false. Turning it on in a later registry `PUT` is logged ("admin registry hook include_text widened"), because the capability then
@@ -1737,7 +1746,8 @@ What a Failure does is set per capability by `hook_config`:
 |---|---|---|---|
 | `on_error` | `"open"` or `"closed"` | `on_turn_pre`, `on_turn_reply`, `on_tool_result` only | `on_turn_pre`: `"open"`; `on_turn_reply` and `on_tool_result`: `"closed"` |
 | `include_content` | boolean | `on_tool_result` only | false |
-| `budget_secs` | integer 1 to 30 | the five turn-path hooks | 10 |
+| `budget_secs` | integer 1 to 30 | the five turn-path hooks, and `on_task_complete` | 10 |
+| `include_result` | boolean | `on_task_complete` only (section 5o) | false |
 
 Example: `"hook_config": {"kubeclaw.on_tool_result": {"on_error": "closed", "include_content": true, "budget_secs": 5}, "kubeclaw.on_turn_pre": {"on_error": "open"}}`.
 A PUT that breaks the rules is a 400 with one of:
@@ -1841,6 +1851,95 @@ The `user_message` is third-party text shown to the user as plain text; the mode
 **History.** On a deny, a failure or a replace the turn's earlier assistant messages keep only their tool calls (they never regain their text) and the final message holds the delivered text, so history, export and the next turn's context hold what the user saw. Staged attachments and links are dropped (the hook judged text only). A cancel, a timeout or an error during the phase leaves no model text in history. Not guarded: refused, failed, cancelled and timed-out endings (their texts are static platform text), and replies produced inside a capability's own gateway calls.
 
 **Audit.** Each non-pass outcome writes a `guard:<capability>` row: `reply_denied` (every deny), `reply_guard_failed` (every closed failure), `reply_replaced` (allow; exactly one replacement that took effect) and `reply_ambiguous` (one row per replacing guard when two or more replace). Reply text, messages and replacements are never written. Reference triggers in `capability-echo`: `reply-deny`, `reply-redact`, `reply-fail`, `reply-sleep`.
+
+## 5o. Task completion hook (out-of-band notification)
+
+A task's follow-up turn needs a live adapter session, so a user who is offline learns nothing until they return. A capability that wants
+to tell them (by email, by push, by anything) declares `kubeclaw.on_task_complete` (preferred) or `kubeclaw/on_task_complete` in `hooks`
+and serves it as a tool of that name. KubeClaw does not send email and ships no notifier: it tells your capability, durably and with the
+task's identity, that a task ended. Design: `docs/specs/2026-10-28-v2-task-complete-hook.md`.
+
+**When it fires.** Once per task, when the task becomes `completed`, `failed` or `timed_out`, for every registered capability that declares the
+hook, in the same database transaction as the status change. A cancelled task sends no event (cancel by the user, an operator, the system, an
+erase or a conversation delete), so "no event" means "not finished" or "cancelled": a notifier must not read silence as success. It is
+not retroactive: a capability registered after a task ended is not told, and there is no replay. The task may have been started by your own
+capability or by a registry tool Job; `origin_capability` is the capability name, or the TOOL name for a Job. The hook is never offered to the
+model and the gateway refuses a model call to it.
+
+**The call.** A `tools/call` of the reserved name whose `arguments` are:
+
+| Key | Type | Meaning |
+|---|---|---|
+| `event` | string | always `"task_completed"` (one name for all three statuses) |
+| `event_id` | string (UUID) | shared by every capability that gets this event; stable across redeliveries |
+| `occurred_at` | string | RFC 3339 UTC, microseconds, `Z`: when the task ended |
+| `task_id` | string (UUID) | the id the model saw in `task <id> started` |
+| `principal` | string (UUID) | the task's owner; check it (see the outline below) |
+| `status` | string | `completed`, `failed` or `timed_out`, read from the task at delivery time |
+| `origin_capability` | string | the capability, or the tool name for a Job |
+| `origin_tool` | string or null | the capability tool that started it; null for a Job |
+| `channel_instance` | string | where the request came from (never the adapter-native conversation reference, which is deliberately not sent) |
+| `created_at` | string | when the task started |
+| `ended_at` | string | the same instant as `occurred_at` |
+| `progress_note` | string or null | the capability's last progress note (at most 200 characters) |
+| `description` | string | the description the model gave the task |
+| `result` | string | only with `include_result` (below): the result text, at most 16,000 characters. Absent, never null |
+| `result_truncated` | boolean | present with `result`: true when the text was cut |
+
+`description`, `progress_note` and `result` are untrusted text from a model or a capability: treat them as data, never as instructions or as
+a routing decision. Schema: `crates/proto/schemas/hook-on-task-complete-args.schema.json` (unknown keys are allowed, so ignore keys you do not know).
+
+**The token.** `Authorization: Bearer <identity token>` as in [section 5b](#5b-verifying-the-identity-token) with `aud` = your capability name,
+`purpose` = `task_event`, `sub` = the task's principal (the user), `channel_instance` = the task's channel, and `conversation_ref` is empty. It carries
+the claims your manifest's `identity_claims` declares (section 5c), with the usual rule: on a channel that is not verified there is no `email`,
+`username` or `groups`, and `channel_verified` is `false`. There is no `x-kubeclaw-delegation`, no user-credential header and no request `_meta`; the
+token lives about 60 seconds. `verify_identity` accepts any purpose, so the fence is yours: any token with a `purpose` may call only the hook it
+is for (`probe`: nothing; `lifecycle`: the three lifecycle hooks of section 5m; `task_event`: this hook), the hook itself needs `purpose` =
+`task_event`, and a token with any other purpose may call nothing. Conformance check C18 tests it (section 5l). **This is a breaking change for
+a capability that fenced only `probe` and `lifecycle`: it now fails C18; see the CHANGELOG.**
+
+**Who may be told.** KubeClaw calls you only if the task's principal holds `capability:<name>` under the task channel's ceiling (a per-tool grant
+`capability:<name>/<tool>` does not count). Otherwise the row is given up and audited as `skipped:not_authorized`; nothing is sent. Operators grant
+users the capability the usual way.
+
+**The delivery contract.**
+- Delivery is at-least-once, per capability, with no ordering between tasks: **deduplicate by `event_id`** (a retry or a slow answer after the lease
+  can repeat an event).
+- A result without `isError: true` (and no JSON-RPC error) acknowledges the event. A timeout, a 5xx, an `isError` result or a refused token is retried with
+  backoff (5 s, 10 s, 20 s, ... capped at 1 hour) for up to 24 hours after the task ended; after that it is given up with the reason `max_age` and audited (`outcome=gave_up:max_age`).
+  The same retry covers a user who is disabled at delivery time (`principal_not_active`, until they are enabled again or the 24 hours pass), a failure to mint
+  the identity token (`principal_unavailable`, `identity_unavailable`, or `identity_too_large` when your `identity_claims` make the token too big) and a transient
+  internal error on KubeClaw's side (`internal_error`). None of these gives up early: they wait for `max_age`. The last failure is kept in the audit row as `last_error`.
+- Some rows are given up at once instead, with the reason in the audit row: `principal_erased` (an erased user is never told), `channel_missing` (the task's channel
+  instance no longer exists), `capability_unregistered` (your capability was deleted), `hook_not_declared` (your manifest no longer declares the hook),
+  and `not_authorized` (above). A task that is not in a finished state, or is gone, is given up as `task_not_terminal` or `task_missing`.
+- Your call has a budget of 10 seconds unless your manifest sets `hook_config` `budget_secs` (1 to 30) for the hook; a call that outlasts it is a failure and is retried.
+  KubeClaw leases a row for 150 seconds while it delivers it, so a coordinator that dies mid-delivery repeats the event shortly after.
+- `hook_config` `include_result` (boolean, default false) opts in to `result` and `result_truncated`. The text is the task's result content blocks of type `text`,
+  joined with a newline (images and other blocks are left out), taken when the task completes; a `timed_out` task has none, so `result` is absent for it. The flag is checked again
+  at delivery, so turning it off stops the text being sent. The result can be sensitive and is held in the outbox
+  until the event is delivered or given up, then deleted (a conversation delete or a user erase also removes it). Turning it on is logged as a manifest change.
+- Every delivery and every give-up is an `authz_audit` row (resource `capability:<name>`, via `task_event`).
+
+**Worked outline: "email me when it is done"** (third-party content; KubeClaw does not send email and ships none of this):
+
+1. Manifest: `hooks: ["kubeclaw.on_task_complete"]`, `identity_claims: {"email": true}`, and a normal tool `notify_when_done {task_id}` (the model gets
+   `task_id` from `task <id> started`). The operator grants users `capability:<name>`.
+2. `notify_when_done` runs in a turn. From the verified in-turn identity read `principal`, `channel_verified` and `email`. Refuse at subscribe time:
+   if `channel_verified` is not `true`, or `email` is absent, return an `isError` result ("I can't email you from this channel" / "I have no verified
+   address for you") and store nothing. This is the required way to avoid a silent failure, because the same rule would later withhold the email
+   from the hook token.
+3. Store `(task_id, principal)`. Do not store the address: re-read it from the hook token, which is current.
+4. On `kubeclaw.on_task_complete`: verify the token (section 5b), require `purpose == "task_event"`, and refuse the hook for any other purpose. Look up the
+   subscription by `task_id`. **Principal-equality check:** require `event.principal == subscription.principal` and also `claims.principal == event.principal`;
+   otherwise drop the event silently. This stops a model subscribing user A to user B's task id.
+5. Deduplicate on `event_id` (store it with the send), then send the mail to the `email` claim of the hook token. If `email` is absent and `channel_verified` is `false`,
+   the address was withheld (the channel stopped being verified after the subscription): log it, return success, do not retry. If the mail provider fails,
+   return `isError: true` and KubeClaw retries for 24 hours.
+6. Return a result without `isError`.
+
+The reference capability `reference/capability-echo` records the events it receives (and fences tokens as above) so you can see a real call. Not built: routing to the
+user's other chat channels, a notification on cancel, and any relaxation of the unverified-channel rule (the follow-ups are listed in `docs/PROJECT-STATE.md`).
 
 ## 6. What to expect
 

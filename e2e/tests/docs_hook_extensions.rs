@@ -166,8 +166,8 @@ fn the_conformance_hook_flag_accepts_on_turn_reply_in_both_spellings() {
         "capability-author-guide.md",
         &doc,
         &[
-            "[--hook kubeclaw.on_attachment|kubeclaw.on_turn_pre|kubeclaw.on_turn_post|kubeclaw.on_tool_result|kubeclaw.on_turn_reply]",
-            "`kubeclaw.on_tool_result`, `kubeclaw/on_tool_result`, `kubeclaw.on_turn_reply` or `kubeclaw/on_turn_reply` (nothing else; a usage error otherwise)",
+            "[--hook kubeclaw.on_attachment|kubeclaw.on_turn_pre|kubeclaw.on_turn_post|kubeclaw.on_tool_result|kubeclaw.on_turn_reply|kubeclaw.on_task_complete]",
+            "`kubeclaw.on_tool_result`, `kubeclaw/on_tool_result`, `kubeclaw.on_turn_reply`, `kubeclaw/on_turn_reply`, `kubeclaw.on_task_complete` or `kubeclaw/on_task_complete` (nothing else; a usage error otherwise)",
             "for `on_turn_reply` `{\"turn_kind\":\"inbound\",\"reply\":...,\"text\":...}`",
         ],
     );

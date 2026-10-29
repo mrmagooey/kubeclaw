@@ -90,6 +90,7 @@
 1.00 docs_system_prompt_turn_pre_args 4
 1.00 docs_public_egress 6
 1.00 docs_principal_lifecycle 5
+1.00 docs_task_complete_hook 3
 1.00 docs_issues_91_117 8
 1.00 docs_issues_51_90 5
 1.00 docs_inbound_documents 5

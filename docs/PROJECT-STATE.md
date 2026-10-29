@@ -322,6 +322,7 @@ re-authorize then dispatch (MCP call or Kubernetes Job) → 10 stream, run
 | LLM provider (Anthropic), incl. bounded 429/503/529 retry with backoff before the turn error path | `crates/coordinator/src/llm/anthropic.rs` |
 | Tool list + capability qualification | `crates/coordinator/src/turn/tools.rs` |
 | Hooks | `crates/coordinator/src/turn/hooks.rs` |
+| Task completion hook (`kubeclaw.on_task_complete`, outbox worker) | `crates/coordinator/src/task/events.rs`, `crates/store/src/task_event_outbox.rs` |
 | Turn origination (scheduled turns) | `crates/coordinator/src/schedule/mod.rs` |
 | Quota (token bucket) | `crates/coordinator/src/quota.rs` |
 | Job runner (T3 sandbox) | `crates/coordinator/src/jobs/k8s.rs` |
@@ -2205,6 +2206,20 @@ Accepted risks:
 - Outbound files are addressable by handle (they have no stored name).
 - A database error while resolving a handle returns 500 without a deny audit row (it is not a refusal; the coordinator logs it).
 - An older coordinator reads a manifest with `uses.attachments` as declaring nothing, so register such manifests only after every coordinator is upgraded.
+
+### From the task completion hook, `docs/specs/2026-10-28-v2-task-complete-hook.md`
+
+Accepted risks and follow-ups:
+
+- No principal-to-channel routing: a user cannot be notified on their other chat channels; the hook only reaches a third-party notifier capability.
+- A cancel is not notified (cancelled tasks write no event), so a notifier cannot tell a cancelled task from a running one.
+- Follow-up, relaxing D4 for self-notification: a user cannot email themselves from an unverified channel, because the hook token withholds `email` there.
+- Delivered and given-up `task_event_outbox` rows are kept with no pruning job (shared with the lifecycle outbox).
+- The allow audit line is repeated once per attempt by the policy check.
+- `description`, `progress_note` and `result` are untrusted text from a model or a capability.
+- Snapshot recipients: a capability registered before a task ends gets its event; one registered after does not.
+- The sweeper's timeout statement joins `capability_manifest` on `hooks`; add a GIN index on `hooks` if the table grows.
+- Transient internal errors during delivery count as failed attempts (`internal_error`) and wait for the 24-hour `max_age`; identity mint errors (including `identity_too_large`) also retry rather than give up.
 
 ---
 

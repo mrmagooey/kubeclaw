@@ -19,6 +19,7 @@ docs_issues_91_117
 docs_principal_lifecycle
 docs_public_egress
 docs_system_prompt_turn_pre_args
+docs_task_complete_hook
 docs_tcp_entries
 docs_tool_approval
 docs_tool_call_meta

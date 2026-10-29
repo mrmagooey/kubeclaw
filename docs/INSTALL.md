@@ -2506,6 +2506,32 @@ kubeclaw-admin task cancel <task-id>   # idempotent
   not interleaving with the other replica's turns (risk 189).
 - Existing installs need no change: nothing declares `uses.tasks` until an operator re-`put`s a manifest.
 
+### Task completion notifications
+
+A capability that declares `kubeclaw.on_task_complete` (or `kubeclaw/on_task_complete`) is told, from a durable outbox, when a task became
+`completed`, `failed` or `timed_out` (never on a cancelled task), even if the user is offline. KubeClaw sends nothing to the user: the notifier is
+a third-party capability (author guide section 5o). Design: `docs/specs/2026-10-28-v2-task-complete-hook.md`.
+
+- **Migration.** migration `0058_task_event_outbox.sql` creates `task_event_outbox`; no backfill (events before a capability registered are not replayed).
+  The coordinator's worker ticks every 5 seconds, takes up to 8 due rows per pass and leases each for 150 seconds.
+- **Grants.** The task's user must hold `capability:<name>` under the task channel's ceiling, like any capability call. Without it the event is
+  skipped: the audit row says `skipped:not_authorized` and nothing is sent.
+- **Audit.** One `authz_audit` row per delivered or given-up event: `via = 'task_event'`, resource `capability:<name>`, reason
+  `task_event:<status> task=<id> event_id=<id> outcome=<delivered|gave_up:<reason>|skipped:not_authorized> attempts=<n> result_included=<bool>`,
+  followed by ` last_error=<token>` when an attempt had failed. Retries write no row.
+- **Retry.** A failing delivery is retried with backoff (5 s doubling, capped at 1 hour) for 24 hours after the task ended, then given up
+  (`max_age`, audited as `gave_up:max_age`). These all retry the same way and none gives up early: a failed call, a disabled user
+  (`principal_not_active`, until enabled again), an identity token that cannot be minted (`principal_unavailable`, `identity_unavailable`, `identity_too_large`) and a
+  transient internal error (`internal_error`, logged by the coordinator). A row is given up at once for `principal_erased`, `channel_missing` (the task's channel instance was
+  deleted), `capability_unregistered` (the notifier capability was deleted), `hook_not_declared` (its manifest no longer declares the hook) and `not_authorized`.
+  An erased user's pending events are deleted.
+- **What is pending.** `SELECT capability, status, attempts, last_error, next_attempt_at FROM task_event_outbox WHERE delivered_at IS NULL AND gave_up_at IS NULL ORDER BY id;`
+- **`include_result`.** A manifest `hook_config` entry `{"kubeclaw.on_task_complete": {"include_result": true}}` makes KubeClaw send the task's result
+  text (at most 16,000 characters) to that capability. Results can be sensitive, so it is off by default; turning it on is logged as
+  `admin registry hook include_result widened`. The text is held in the outbox until delivery or give-up and then deleted; deleting the conversation or erasing the user removes it earlier.
+- **Rollout.** Upgrade every coordinator before registering a manifest that declares the hook or sets `include_result`: an older coordinator's manifest schema refuses the hook name at `PUT`, and it never delivers outbox rows. Migration `0058` is not reverted by a rollback; the table is then inert.
+- Existing installs need no change: nothing is sent until an operator registers a capability that declares the hook and grants it.
+
 ## Operating attachment handles
 
 Every attachment the model sees carries a handle (`att_` + the first 12 hex characters of the file's sha256), and tools can fetch an earlier attachment by it. Design: `docs/specs/2026-10-28-v2-attachment-handles.md`. Author-facing description: the capability author guide, section 5e.
