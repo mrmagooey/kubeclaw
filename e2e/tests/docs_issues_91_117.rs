@@ -187,7 +187,7 @@ fn limits_of_the_contract_are_documented() {
     ]);
     // Per-tool authorization really is per capability in the code the guide describes.
     let tools = read_raw("crates/coordinator/src/turn/tools.rs");
-    assert!(tools.contains("capability:{capability_name}"), "authorization resource changed: update guide 5j");
+    assert!(tools.contains("capability:{capability}\")"), "authorization resource changed: update guide 5j");
 }
 
 #[test]
