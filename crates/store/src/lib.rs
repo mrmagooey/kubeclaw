@@ -25,6 +25,7 @@ pub mod secret_meta;
 pub mod service;
 pub mod service_notice;
 pub mod task;
+pub mod task_event_outbox;
 
 pub use ids::{ChannelInstanceId, PrincipalId};
 pub use seed::{seed_admin, AdminAlreadyExists};
