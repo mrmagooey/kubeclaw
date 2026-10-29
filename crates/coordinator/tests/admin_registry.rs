@@ -3565,6 +3565,73 @@ async fn capability_hook_config_is_validated_stored_deduplicated_and_round_trips
     assert!(get().await.get("hook_config").is_none());
 }
 
+/// on_task_complete: the hook is accepted in both spellings, `include_result` round-trips, and the PUT-time rules hold.
+#[tokio::test]
+async fn capability_task_complete_hook_and_include_result_are_validated_and_round_trip() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:capabilities").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let put = |body: serde_json::Value| {
+        let (client, token) = (client.clone(), token.clone());
+        async move {
+            client
+                .put(format!("http://{addr}/admin/registry/capabilities/echo"))
+                .bearer_auth(&token)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let with = |hooks: serde_json::Value, hc: serde_json::Value| {
+        let mut v = capability_json("echo", &[]);
+        v["hooks"] = hooks;
+        v["hook_config"] = hc;
+        v
+    };
+    for spelling in ["kubeclaw.on_task_complete", "kubeclaw/on_task_complete"] {
+        let r = put(with(
+            serde_json::json!([spelling]),
+            serde_json::json!({spelling: {"budget_secs": 12, "include_result": true}}),
+        ))
+        .await;
+        assert!(r.status() == 201 || r.status() == 200, "{spelling}: {}", r.status());
+        let stored: serde_json::Value =
+            sqlx::query_scalar("SELECT hook_config FROM capability_manifest WHERE name = 'echo'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored[spelling]["include_result"], true, "{spelling}");
+    }
+    // both spellings of one hook: the existing 400
+    let r = put(with(
+        serde_json::json!(["kubeclaw.on_task_complete", "kubeclaw/on_task_complete"]),
+        serde_json::json!({}),
+    ))
+    .await;
+    assert_eq!(r.status(), 400);
+    // refusals: include_result on another hook, a non-boolean, a bad budget, mime on the new hook
+    let hooks = serde_json::json!([
+        "kubeclaw.on_task_complete",
+        "kubeclaw.on_turn_post",
+        "kubeclaw.on_principal_erased"
+    ]);
+    for bad in [
+        serde_json::json!({"kubeclaw.on_turn_post": {"include_result": true}}),
+        serde_json::json!({"kubeclaw.on_principal_erased": {"include_result": true}}),
+        serde_json::json!({"kubeclaw.on_task_complete": {"include_result": "yes"}}),
+        serde_json::json!({"kubeclaw.on_task_complete": {"include_result": 1}}),
+        serde_json::json!({"kubeclaw.on_task_complete": {"budget_secs": 0}}),
+        serde_json::json!({"kubeclaw.on_task_complete": {"mime": ["image/*"]}}),
+    ] {
+        let r = put(with(hooks.clone(), bad.clone())).await;
+        assert_eq!(r.status(), 400, "{bad}: {}", r.text().await.unwrap());
+    }
+}
+
 /// Tool approval (spec 3.1/3.2): the flag and the list round-trip through PUT/GET, GET is explicit when absent, and a
 /// reserved hook name in `approval_tools` is a 400.
 #[tokio::test]
