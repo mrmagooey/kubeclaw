@@ -265,7 +265,13 @@ pub async fn authorize_tool(
     ctx: &TurnContext,
     tool_name: &str,
 ) -> anyhow::Result<bool> {
-    authorize_resource(policy, ctx, format!("tool:{tool_name}")).await
+    authorize_resource(
+        policy,
+        ctx.principal,
+        &ctx.channel_instance,
+        format!("tool:{tool_name}"),
+    )
+    .await
 }
 
 /// Same check as `authorize_tool`, but scoped to the CAPABILITY as a whole (`capability:<name>`). Used by listing's
@@ -276,7 +282,13 @@ pub async fn authorize_capability(
     ctx: &TurnContext,
     capability_name: &str,
 ) -> anyhow::Result<bool> {
-    authorize_resource(policy, ctx, format!("capability:{capability_name}")).await
+    authorize_capability_for(
+        policy,
+        ctx.principal,
+        &ctx.channel_instance,
+        capability_name,
+    )
+    .await
 }
 
 /// `capability:<c>/<raw_tool>` when `raw_tool` matches `^[a-z0-9_-]+$` (`kubeclaw_store::rbac::safe_tool_name`, G5), else
@@ -298,7 +310,13 @@ pub async fn authorize_capability_tool(
     capability: &str,
     raw_tool: &str,
 ) -> anyhow::Result<bool> {
-    authorize_resource(policy, ctx, capability_tool_resource(capability, raw_tool)).await
+    authorize_resource(
+        policy,
+        ctx.principal,
+        &ctx.channel_instance,
+        capability_tool_resource(capability, raw_tool),
+    )
+    .await
 }
 
 /// D0 (docs/specs/2026-10-02-v2-capability-composition.md §5, arch §5.4):
@@ -312,24 +330,48 @@ pub async fn authorize_credential(
     ctx: &TurnContext,
     credential_id: &str,
 ) -> anyhow::Result<bool> {
-    authorize_resource(policy, ctx, format!("credential:{credential_id}")).await
+    authorize_resource(
+        policy,
+        ctx.principal,
+        &ctx.channel_instance,
+        format!("credential:{credential_id}"),
+    )
+    .await
 }
 
 async fn authorize_resource(
     policy: &dyn PolicyEngine,
-    ctx: &TurnContext,
+    principal: kubeclaw_store::PrincipalId,
+    channel_instance: &str,
     resource: String,
 ) -> anyhow::Result<bool> {
     let decision = policy
         .authorize(&AuthzRequest {
-            principal: ctx.principal,
+            principal,
             verb: Verb::Invoke,
             resource: ResourceRef(resource),
-            channel: Some(ChannelInstanceId(ctx.channel_instance.clone())),
+            channel: Some(ChannelInstanceId(channel_instance.to_string())),
             via: None,
         })
         .await?;
     Ok(matches!(decision, Decision::Allow))
+}
+
+/// `capability:<name>` for a principal and the channel instance whose ceiling applies, WITHOUT a `TurnContext`: the out-of-band
+/// task-event worker has no turn. Same chokepoint (`PolicyEngine::authorize`, one audit row per call) as `authorize_capability`.
+pub async fn authorize_capability_for(
+    policy: &dyn PolicyEngine,
+    principal: kubeclaw_store::PrincipalId,
+    channel_instance: &str,
+    capability: &str,
+) -> anyhow::Result<bool> {
+    authorize_resource(
+        policy,
+        principal,
+        channel_instance,
+        format!("capability:{capability}"),
+    )
+    .await
 }
 
 /// (name, image, description, args_json_schema::text, credentials, resources::text, timeout_seconds, needs_workspace)
@@ -961,6 +1003,40 @@ mod d0_tests {
             conversation_ref: "conv-1".into(),
             turn_id: crate::ids::TurnId("t".into()),
         }
+    }
+
+    #[tokio::test]
+    async fn authorize_capability_for_asks_the_capability_resource_with_the_given_channel_and_principal(
+    ) {
+        let allow = Recording(Mutex::new(vec![]), true);
+        let who = kubeclaw_store::PrincipalId(uuid::Uuid::new_v4());
+        assert!(
+            authorize_capability_for(&allow, who, "task-chan", "notifier")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            allow.0.lock().unwrap()[0],
+            (
+                "capability:notifier".to_string(),
+                Some("task-chan".to_string())
+            ),
+            "the capability resource (never capability:<c>/<tool>) under the TASK's channel"
+        );
+        let deny = Recording(Mutex::new(vec![]), false);
+        assert!(
+            !authorize_capability_for(&deny, who, "task-chan", "notifier")
+                .await
+                .unwrap(),
+            "positive control: a denial is returned"
+        );
+        // the &TurnContext wrapper is the same check with the context's channel (behaviour unchanged)
+        let a = Recording(Mutex::new(vec![]), true);
+        assert!(authorize_capability(&a, &ctx(), "echo").await.unwrap());
+        assert_eq!(
+            a.0.lock().unwrap()[0],
+            ("capability:echo".to_string(), Some("chan-1".to_string()))
+        );
     }
 
     #[tokio::test]

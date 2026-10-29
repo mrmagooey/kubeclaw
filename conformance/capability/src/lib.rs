@@ -32,6 +32,7 @@ pub const CHECKS: &[(&str, &str)] = &[
     ("C15", "probe token refused on tools/call (guide 5m)"),
     ("C16", "lifecycle token refused on tools/call (guide 5m)"),
     ("C17", "hook call (guide 5n / server guide hooks)"),
+    ("C18", "task_event token refused on tools/call (guide 5o)"),
 ];
 
 pub struct SuiteConfig {
@@ -41,7 +42,7 @@ pub struct SuiteConfig {
     /// Some = serve /keys on it (default mode); None = `--signing-key-file` mode.
     pub keys_listener: Option<tokio::net::TcpListener>,
     pub tool: Option<(String, serde_json::Value)>,
-    /// `--hook`: either spelling of `on_attachment`, `on_turn_pre`, `on_turn_post`, `on_tool_result` or `on_turn_reply`; enables C17.
+    /// `--hook`: either spelling of `on_attachment`, `on_turn_pre`, `on_turn_post`, `on_tool_result`, `on_turn_reply` or `on_task_complete`; enables C17.
     pub hook: Option<String>,
     pub wait: Duration,
 }
@@ -86,10 +87,11 @@ pub async fn run_capability_suite(cfg: SuiteConfig) -> SuiteReport {
         }
         return SuiteReport { results };
     }
-    // C15-C17 run before C14 so C14 still sees every request; they are reported after it, in id order.
+    // C15-C18 run before C14 so C14 still sees every request; they are reported after it, in id order.
     let c15 = ctx.c15().await;
     let c16 = ctx.c16().await;
     let c17 = ctx.c17().await;
+    let c18 = ctx.c18().await;
     let results = vec![
         c1,
         ctx.c2().await,
@@ -108,6 +110,7 @@ pub async fn run_capability_suite(cfg: SuiteConfig) -> SuiteReport {
         c15,
         c16,
         c17,
+        c18,
     ];
     SuiteReport { results }
 }

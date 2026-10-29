@@ -43,7 +43,7 @@ const S5L: &str = "## 5l. Conformance suite";
 #[test]
 fn the_guide_section_lists_every_check_id() {
     let ids = check_ids(&read_raw(LIB));
-    assert_eq!(ids.len(), 17, "the suite has 17 checks: {ids:?}");
+    assert_eq!(ids.len(), 18, "the suite has 18 checks: {ids:?}");
     let guide = read_raw(GUIDE);
     let sec = section(&guide, S5L);
     let missing: Vec<&String> = ids.iter().filter(|id| !sec.contains(&format!("| {id} |"))).collect();
@@ -79,6 +79,7 @@ fn section_5l_documents_the_typ_and_purpose_fence_checks_and_jwks() {
         "| C10 | wrong token type (5b) | a validly signed broker-typ token and tunnel-typ token, both with the correct `aud`",
         "| C15 | probe token refused on tools/call (5m)",
         "| C16 | lifecycle token refused on tools/call (5m)",
+        "| C18 | task_event token refused on tools/call (5o)",
         "| C17 | hook call (5n / server guide hooks) | with `--hook`",
         "--hook",
         "only your capability can enforce it",

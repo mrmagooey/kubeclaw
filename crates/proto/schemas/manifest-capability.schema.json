@@ -14,10 +14,10 @@
       "type": "array",
       "items": { "enum": ["kubeclaw/on_turn_pre", "kubeclaw/on_attachment",
                           "kubeclaw/on_tool_result", "kubeclaw/on_turn_reply", "kubeclaw/on_turn_post", "kubeclaw/on_principal_disabled",
-                          "kubeclaw/on_principal_enabled", "kubeclaw/on_principal_erased",
+                          "kubeclaw/on_principal_enabled", "kubeclaw/on_principal_erased", "kubeclaw/on_task_complete",
                           "kubeclaw.on_turn_pre", "kubeclaw.on_attachment",
                           "kubeclaw.on_tool_result", "kubeclaw.on_turn_reply", "kubeclaw.on_turn_post", "kubeclaw.on_principal_disabled",
-                          "kubeclaw.on_principal_enabled", "kubeclaw.on_principal_erased"] }
+                          "kubeclaw.on_principal_enabled", "kubeclaw.on_principal_erased", "kubeclaw.on_task_complete"] }
     },
     "approval_tools": {
       "type": "array",
@@ -27,7 +27,7 @@
     },
     "hook_config": {
       "type": "object",
-      "propertyNames": { "enum": ["kubeclaw/on_turn_pre", "kubeclaw/on_attachment", "kubeclaw/on_tool_result", "kubeclaw/on_turn_reply", "kubeclaw/on_turn_post", "kubeclaw/on_principal_disabled", "kubeclaw/on_principal_enabled", "kubeclaw/on_principal_erased", "kubeclaw.on_turn_pre", "kubeclaw.on_attachment", "kubeclaw.on_tool_result", "kubeclaw.on_turn_reply", "kubeclaw.on_turn_post", "kubeclaw.on_principal_disabled", "kubeclaw.on_principal_enabled", "kubeclaw.on_principal_erased"] },
+      "propertyNames": { "enum": ["kubeclaw/on_turn_pre", "kubeclaw/on_attachment", "kubeclaw/on_tool_result", "kubeclaw/on_turn_reply", "kubeclaw/on_turn_post", "kubeclaw/on_principal_disabled", "kubeclaw/on_principal_enabled", "kubeclaw/on_principal_erased", "kubeclaw/on_task_complete", "kubeclaw.on_turn_pre", "kubeclaw.on_attachment", "kubeclaw.on_tool_result", "kubeclaw.on_turn_reply", "kubeclaw.on_turn_post", "kubeclaw.on_principal_disabled", "kubeclaw.on_principal_enabled", "kubeclaw.on_principal_erased", "kubeclaw.on_task_complete"] },
       "additionalProperties": {
         "type": "object", "additionalProperties": false,
         "properties": {
@@ -36,7 +36,8 @@
           "include_text": { "type": "boolean" },
           "on_error": { "type": "string", "description": "on_turn_pre, on_turn_reply and on_tool_result only: \"open\" or \"closed\" (default open on on_turn_pre, closed on on_tool_result and on_turn_reply). Checked at PUT by hook_config_errors." },
           "include_content": { "type": "boolean", "description": "on_tool_result only: send the raw result content to the hook." },
-          "include_metadata": { "type": "boolean", "description": "on_turn_post only: send the turn's tool and usage metadata (names, outcomes, durations, token counts; never arguments, results or text) to the hook." }
+          "include_metadata": { "type": "boolean", "description": "on_turn_post only: send the turn's tool and usage metadata (names, outcomes, durations, token counts; never arguments, results or text) to the hook." },
+          "include_result": { "type": "boolean", "description": "on_task_complete only: send the finished task's result text (at most 16,000 characters) to the hook. Checked at PUT by hook_config_errors." }
         }
       }
     },

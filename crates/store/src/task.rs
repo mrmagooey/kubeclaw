@@ -613,6 +613,9 @@ pub async fn complete_task(
         .bind(via_label(&row.source, &row.capability))
         .execute(&mut *tx)
         .await?;
+        // docs/specs/2026-10-28-v2-task-complete-hook.md 3.2: the event is written in THIS transaction, before the early-returning
+        // commit below, or a timeout reported by the capability itself would lose it.
+        crate::task_event_outbox::enqueue_in_tx(&mut *tx, row.id.0, None).await?;
         tx.commit().await?;
         return Ok(CompleteOutcome::NotRunning);
     }
@@ -628,6 +631,16 @@ pub async fn complete_task(
     .bind(scrub_nul_str(&preview).as_ref())
     .bind(content)
     .fetch_one(&mut *tx)
+    .await?;
+    let (result_text, result_truncated) = crate::task_event_outbox::result_text_of(
+        content,
+        crate::task_event_outbox::RESULT_MAX_CHARS,
+    );
+    crate::task_event_outbox::enqueue_in_tx(
+        &mut *tx,
+        row.id.0,
+        Some((&result_text, result_truncated)),
+    )
     .await?;
     tx.commit().await?;
     Ok(CompleteOutcome::Completed(TaskRow::try_from(done)?))
@@ -803,8 +816,10 @@ pub async fn consume_task_budget(
     })
 }
 
-/// Sweeper step 1: times out up to `limit` overdue running tasks (delivery `pending`, due now).
+/// Sweeper step 1: times out up to `limit` overdue running tasks (delivery `pending`, due now), auditing each and writing its
+/// `on_task_complete` outbox rows (one `event_id` per task, no result) in the same statement.
 pub async fn timeout_overdue(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<TaskId>> {
+    let hooks = crate::task_event_outbox::hook_names();
     let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
         "WITH due AS ( \
              SELECT id FROM task WHERE status = 'running' AND deadline_at <= now() \
@@ -812,15 +827,21 @@ pub async fn timeout_overdue(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<Ta
          upd AS ( \
              UPDATE task t SET status = 'timed_out', ended_at = now(), delivery_status = 'pending', \
                     next_attempt_at = now() \
-             FROM due WHERE t.id = due.id RETURNING t.id, t.capability, t.source), \
+             FROM due WHERE t.id = due.id RETURNING t.id, t.capability, t.source, t.principal, t.ended_at), \
          aud AS ( \
              INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via) \
              SELECT NULL::uuid, 'invoke', 'task:' || id::text, 'allow', \
                     'task timed out: deadline passed', \
-                    CASE WHEN source = 'job' THEN 'tool:' ELSE 'capability:' END || capability FROM upd) \
+                    CASE WHEN source = 'job' THEN 'tool:' ELSE 'capability:' END || capability FROM upd), \
+         ev AS (SELECT id, gen_random_uuid() AS event_id FROM upd), \
+         ins AS ( \
+             INSERT INTO task_event_outbox (event_id, task_id, principal, capability, status, occurred_at) \
+             SELECT ev.event_id, upd.id, upd.principal, m.name, 'timed_out', upd.ended_at \
+             FROM upd JOIN ev ON ev.id = upd.id JOIN capability_manifest m ON m.hooks && $2::text[]) \
          SELECT id FROM upd",
     )
     .bind(limit)
+    .bind(&hooks[..])
     .fetch_all(pool)
     .await?;
     Ok(ids.into_iter().map(TaskId).collect())

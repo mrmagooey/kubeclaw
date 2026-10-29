@@ -6,6 +6,7 @@
 pub mod background;
 pub mod create;
 pub mod delivery;
+pub mod events;
 pub mod meta;
 pub mod sweep;
 pub mod tools;

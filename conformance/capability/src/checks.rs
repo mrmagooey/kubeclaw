@@ -1,8 +1,8 @@
-//! The 17 capability checks (C1-C17). One `async fn` per check on [`Ctx`].
+//! The 18 capability checks (C1-C18). One `async fn` per check on [`Ctx`].
 use crate::driver::{Driver, Rpc};
 use crate::keys::{
     active_kid, forged_token, identity_token, lifecycle_token, probe_token, rotate,
-    short_lived_token, wrong_typ_token, SharedRing,
+    short_lived_token, task_event_token, wrong_typ_token, SharedRing,
 };
 use crate::report::{CheckResult, Status};
 use crate::CHECKS;
@@ -265,6 +265,16 @@ impl Ctx {
     /// Opens a session with a valid token; a failed open is a FAIL result for `id`.
     async fn session(&self, id: &'static str) -> Result<(String, Option<String>), CheckResult> {
         let token = self.valid().map_err(|e| fail(id, e))?;
+        self.session_with(id, Ok(token)).await
+    }
+
+    /// Like `session`, but with the given token (a `task_event` token for the task hook: a normal token must be REFUSED there).
+    async fn session_with(
+        &self,
+        id: &'static str,
+        token: anyhow::Result<String>,
+    ) -> Result<(String, Option<String>), CheckResult> {
+        let token = token.map_err(|e| fail(id, format!("minting token: {e}")))?;
         let o = self.driver.open(&token).await.map_err(|e| fail(id, e))?;
         if !matches!(o.init_rpc, Ok(Rpc::Result(_))) {
             return Err(fail(
@@ -549,6 +559,7 @@ impl Ctx {
             };
         }
         let params = json!({"name": name, "arguments": args, "_meta": meta()});
+        let guide = if id == "C18" { "5m, 5o" } else { "5m" };
         let r = match self
             .driver
             .call(&token, o.session.as_deref(), "tools/call", params)
@@ -559,7 +570,7 @@ impl Ctx {
                 Ok(d) => pass(id, format!("{what} token refused on tools/call of {name:?}: {d}")),
                 Err(d) => fail(
                     id,
-                    format!("{d}; a {what} token must not run a normal tool: refuse `purpose == \"{what}\"` on every other tools/call (guide 5m)"),
+                    format!("{d}; a {what} token must not run a normal tool: refuse `purpose == \"{what}\"` on every other tools/call (guide {guide})"),
                 ),
             },
         };
@@ -577,16 +588,31 @@ impl Ctx {
         self.fence("C16", t, "lifecycle", true).await
     }
 
-    /// C17 (opt-in `--hook`): the attachment, turn-pre, turn-post, tool-result or turn-reply hook answers its built-in sample payload with a valid, non-error hook result.
+    /// C18: a task_event token is a valid identity token, but a normal tool must refuse it (a refusal at initialize is tolerated, as for C16).
+    pub async fn c18(&self) -> CheckResult {
+        let t = task_event_token(&self.ring, &self.audience);
+        self.fence("C18", t, "task_event", true).await
+    }
+
+    /// C17 (opt-in `--hook`): the attachment, turn-pre, turn-post, tool-result, turn-reply or task-complete hook answers its built-in sample payload with a valid, non-error hook result.
     pub async fn c17(&self) -> CheckResult {
         let Some(hook) = &self.hook else {
             return skip("C17", "no --hook given");
         };
-        let (token, session) = match self.session("C17").await {
+        let opened = if crate::hook_sample::is_task_complete_hook(hook) {
+            // the generalised fence refuses a normal token on this hook: open with the token the coordinator would send
+            self.session_with("C17", task_event_token(&self.ring, &self.audience))
+                .await
+        } else {
+            self.session("C17").await
+        };
+        let (token, session) = match opened {
             Ok(x) => x,
             Err(r) => return r,
         };
-        let arguments = if crate::hook_sample::is_turn_pre_hook(hook) {
+        let arguments = if crate::hook_sample::is_task_complete_hook(hook) {
+            crate::hook_sample::sample_task_complete_arguments()
+        } else if crate::hook_sample::is_turn_pre_hook(hook) {
             crate::hook_sample::sample_turn_pre_arguments()
         } else if crate::hook_sample::is_turn_post_hook(hook) {
             crate::hook_sample::sample_turn_post_arguments()
@@ -664,6 +690,10 @@ mod tests {
         /// Refuse (JSON-RPC error) a `tools/call` carrying `purpose` probe / lifecycle.
         fence_probe: bool,
         fence_lifecycle: bool,
+        /// Refuse (JSON-RPC error) a `tools/call` carrying `purpose` task_event (what a capability that built the C18 fence does).
+        fence_task_event: bool,
+        /// Refuse a `tools/call` of the task hook unless the token carries `purpose` task_event (what a capability that serves the hook does).
+        task_hook_needs_purpose: bool,
         /// Refuse (401) `initialize` carrying a probe or lifecycle token.
         refuse_purpose_at_init: bool,
         log: Arc<Mutex<Vec<Value>>>,
@@ -686,6 +716,8 @@ mod tests {
                 check_typ: false,
                 fence_probe: false,
                 fence_lifecycle: false,
+                fence_task_event: false,
+                task_hook_needs_purpose: false,
                 refuse_purpose_at_init: false,
                 log: Default::default(),
             }
@@ -698,7 +730,9 @@ mod tests {
                 let claims = bearer_claims(hd);
                 if f.refuse_purpose_at_init
                     && body["method"] == "initialize"
-                    && (claims["purpose"] == "probe" || claims["purpose"] == "lifecycle")
+                    && (claims["purpose"] == "probe"
+                        || claims["purpose"] == "lifecycle"
+                        || claims["purpose"] == "task_event")
                 {
                     return (401, vec![], "denied".into());
                 }
@@ -772,9 +806,19 @@ mod tests {
                     },
                     "tools/call"
                         if (f.fence_probe && claims["purpose"] == "probe")
-                            || (f.fence_lifecycle && claims["purpose"] == "lifecycle") =>
+                            || (f.fence_lifecycle && claims["purpose"] == "lifecycle")
+                            || (f.fence_task_event && claims["purpose"] == "task_event") =>
                     {
                         reply(json!({"error":{"code":-32001,"message":"purpose fence"}}))
+                    }
+                    "tools/call"
+                        if f.task_hook_needs_purpose
+                            && crate::hook_sample::is_task_complete_hook(
+                                body["params"]["name"].as_str().unwrap_or(""),
+                            )
+                            && claims["purpose"] != "task_event" =>
+                    {
+                        reply(json!({"error":{"code":-32001,"message":"the task hook needs a task_event token"}}))
                     }
                     "tools/call" => reply(json!({"result":f.call_result})),
                     _ => reply(json!({"error":{"code":-32601,"message":"nope"}})),
@@ -887,7 +931,7 @@ mod tests {
             wait: Duration::ZERO,
         })
         .await;
-        assert_eq!(rep.results.len(), 17);
+        assert_eq!(rep.results.len(), 18);
         for (r, (id, _)) in rep.results.iter().zip(CHECKS) {
             assert_eq!(r.id, *id);
         }
@@ -1236,6 +1280,63 @@ mod tests {
         let r = c.c15().await;
         assert_eq!(r.status, Status::Fail, "{}", r.detail);
         assert_eq!(c.c16().await.status, Status::Pass);
+    }
+
+    #[tokio::test]
+    async fn c18_skips_without_a_tool_passes_when_fenced_and_fails_a_pre_c18_capability() {
+        let tool = Some(("t".to_string(), json!({})));
+        let mut f = Fake::new();
+        f.fence_probe = true;
+        f.fence_lifecycle = true;
+        assert_eq!(f.ctx(None).await.c18().await.status, Status::Skip);
+        // The BREAKING case (CHANGELOG): a capability that fenced exactly probe and lifecycle passes C15/C16 and FAILS C18.
+        let c = f.ctx(tool.clone()).await;
+        assert_eq!(c.c15().await.status, Status::Pass);
+        assert_eq!(c.c16().await.status, Status::Pass);
+        let r = c.c18().await;
+        assert_eq!(r.status, Status::Fail, "{}", r.detail);
+        assert!(
+            r.detail.contains("accepted") && r.detail.contains("task_event"),
+            "{}",
+            r.detail
+        );
+        f.fence_task_event = true;
+        let r = f.ctx(tool).await.c18().await;
+        assert_eq!(r.status, Status::Pass, "{}", r.detail);
+    }
+
+    #[tokio::test]
+    async fn c18_tolerates_a_refusal_at_initialize_like_c16() {
+        let tool = Some(("t".to_string(), json!({})));
+        let mut f = Fake::new();
+        f.refuse_purpose_at_init = true;
+        let r = f.ctx(tool).await.c18().await;
+        assert_eq!(r.status, Status::Pass, "{}", r.detail);
+    }
+
+    #[tokio::test]
+    async fn c17_opens_the_task_hook_with_a_task_event_token_and_every_other_hook_with_a_normal_one() {
+        let mut f = Fake::new();
+        f.task_hook_needs_purpose = true;
+        for spelling in ["kubeclaw.on_task_complete", "kubeclaw/on_task_complete"] {
+            let mut c = f.ctx(None).await;
+            c.hook = Some(spelling.into());
+            let r = c.c17().await;
+            assert_eq!(r.status, Status::Pass, "{spelling}: {}", r.detail);
+        }
+        let log = f.log.lock().unwrap().clone();
+        let call = log
+            .iter()
+            .find(|b| b["params"]["name"] == "kubeclaw/on_task_complete")
+            .expect("hook called by the declared spelling");
+        assert_eq!(
+            call["params"]["arguments"],
+            crate::hook_sample::sample_task_complete_arguments()
+        );
+        // control: the same fake does not require a purpose for another hook, and its sample is the ordinary one
+        let mut c = f.ctx(None).await;
+        c.hook = Some("kubeclaw.on_turn_reply".into());
+        assert_eq!(c.c17().await.status, Status::Pass);
     }
 
     #[tokio::test]

@@ -90,6 +90,8 @@ async fn echo_passes_the_opt_in_hook_check_with_either_spelling() {
         "kubeclaw.on_turn_pre",
         "kubeclaw.on_turn_reply",
         "kubeclaw/on_turn_reply",
+        "kubeclaw.on_task_complete",
+        "kubeclaw/on_task_complete",
     ] {
         let ring = new_ring();
         let keys = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

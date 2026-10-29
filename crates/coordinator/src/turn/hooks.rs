@@ -1344,6 +1344,7 @@ async fn run_phase(
                 ttl: deps.capability_token_ttl,
                 max_bytes: deps.identity_token_max_bytes,
                 workload: &workload,
+                purpose: None,
             },
         )
         .await

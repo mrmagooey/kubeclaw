@@ -54,6 +54,9 @@ pub struct HookConfig {
     /// `on_turn_post` only: opt in to receiving the turn's tool and usage metadata (never arguments, results or text).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_metadata: Option<bool>,
+    /// `on_task_complete` only: opt in to receiving the finished task's result text (at most 16,000 characters) in the hook arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_result: Option<bool>,
 }
 
 /// Why a MIME filter entry is refused, or `None` when it is `type/*` or `type/subtype`: lowercase, no whitespace, no
@@ -169,6 +172,13 @@ pub fn hook_config_from_db(
                         tracing::warn!(kind, name, hook = %k, "stored hook_config include_metadata is not a boolean; read as false")
                     }
                 },
+                // Disclosure fails closed, as include_text does.
+                "include_result" => match mv {
+                    serde_json::Value::Bool(b) => c.include_result = Some(b),
+                    _ => {
+                        tracing::warn!(kind, name, hook = %k, "stored hook_config include_result is not a boolean; read as false")
+                    }
+                },
                 _ => {
                     tracing::warn!(kind, name, hook = %k, member = %m, "stored hook_config has an unknown member; ignored")
                 }
@@ -189,21 +199,28 @@ pub fn entry_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> Optio
 
 /// The effective budget: the configured one clamped to 1..=30 s, else the 10 s default.
 pub fn budget_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> Duration {
-    let turn = matches!(
+    let budgeted = matches!(
         kind,
         HookKind::OnTurnPre
             | HookKind::OnTurnPost
             | HookKind::OnAttachment
             | HookKind::OnToolResult
             | HookKind::OnTurnReply
+            | HookKind::OnTaskComplete
     );
     let secs = entry_for(config, kind)
-        .filter(|_| turn) // lifecycle hooks have no budget; a seeded value is ignored
+        .filter(|_| budgeted) // lifecycle hooks have no budget; a seeded value is ignored
         .and_then(|c| c.budget_secs)
         .map_or(DEFAULT_BUDGET_SECS, |b| {
             b.clamp(MIN_BUDGET_SECS, MAX_BUDGET_SECS) as u64
         });
     Duration::from_secs(secs)
+}
+
+/// Whether `on_task_complete` opted in to receiving the task's result text: only that kind, only an exact `true`.
+pub fn include_result_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> bool {
+    kind == HookKind::OnTaskComplete
+        && entry_for(config, kind).and_then(|c| c.include_result) == Some(true)
 }
 
 /// Whether `kind`'s hook opted in to receiving the turn's text: only `on_turn_pre`, `on_turn_post` and `on_turn_reply`
@@ -274,6 +291,35 @@ mod tests {
 
     fn cfg(v: serde_json::Value) -> BTreeMap<String, HookConfig> {
         hook_config_from_db("capability", "c", v)
+    }
+
+    #[test]
+    fn include_result_is_read_leniently_and_fails_closed() {
+        let on = cfg(json!({"kubeclaw.on_task_complete": {"include_result": true}}));
+        assert!(include_result_for(&on, HookKind::OnTaskComplete));
+        let slash = cfg(json!({"kubeclaw/on_task_complete": {"include_result": true}}));
+        assert!(include_result_for(&slash, HookKind::OnTaskComplete), "either spelling keys the entry");
+        for bad in [json!("yes"), json!("true"), json!(1), json!(null), json!([true]), json!({}), json!(false)] {
+            let c = cfg(json!({"kubeclaw.on_task_complete": {"include_result": bad, "budget_secs": 7}}));
+            assert!(!include_result_for(&c, HookKind::OnTaskComplete), "{bad}: only an exact JSON true counts");
+            assert_eq!(budget_for(&c, HookKind::OnTaskComplete), Duration::from_secs(7), "the other member survives");
+        }
+        assert!(!include_result_for(&cfg(json!({})), HookKind::OnTaskComplete));
+        // another kind never honours it, even when a seeded row carries it
+        let seeded = cfg(json!({"kubeclaw.on_turn_post": {"include_result": true}}));
+        assert!(!include_result_for(&seeded, HookKind::OnTurnPost));
+    }
+
+    #[test]
+    fn budget_for_on_task_complete_defaults_to_ten_and_clamps() {
+        assert_eq!(budget_for(&cfg(json!({})), HookKind::OnTaskComplete), Duration::from_secs(10));
+        for (raw, want) in [(0, 1), (-5, 1), (1, 1), (30, 30), (31, 30), (9999, 30)] {
+            let c = cfg(json!({"kubeclaw.on_task_complete": {"budget_secs": raw}}));
+            assert_eq!(budget_for(&c, HookKind::OnTaskComplete), Duration::from_secs(want), "{raw}");
+        }
+        // control: the lifecycle hooks still ignore a seeded budget
+        let life = cfg(json!({"kubeclaw.on_principal_erased": {"budget_secs": 25}}));
+        assert_eq!(budget_for(&life, HookKind::OnPrincipalErased), Duration::from_secs(10));
     }
 
     #[test]

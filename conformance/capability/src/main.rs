@@ -32,7 +32,7 @@ struct Args {
     /// JSON arguments for --tool (default {})
     #[arg(long, requires = "tool")]
     arguments: Option<String>,
-    /// Opt in to C17: call this hook (`kubeclaw.on_attachment`/`kubeclaw.on_turn_pre`/`kubeclaw.on_turn_post`/`kubeclaw.on_tool_result`/`kubeclaw.on_turn_reply`, or the `/` spelling) with a built-in sample payload
+    /// Opt in to C17: call this hook (`kubeclaw.on_attachment`/`kubeclaw.on_turn_pre`/`kubeclaw.on_turn_post`/`kubeclaw.on_tool_result`/`kubeclaw.on_turn_reply`/`kubeclaw.on_task_complete`, or the `/` spelling) with a built-in sample payload
     #[arg(long, value_parser = parse_hook)]
     hook: Option<String>,
     #[arg(long, default_value_t = 60)]
@@ -57,13 +57,13 @@ fn keys_bind_ignored(a: &Args) -> bool {
 fn parse_hook(s: &str) -> Result<String, String> {
     use kubeclaw_conformance_capability::hook_sample::{
         is_attachment_hook, is_tool_result_hook, is_turn_post_hook, is_turn_pre_hook,
-        is_turn_reply_hook,
+        is_task_complete_hook, is_turn_reply_hook,
     };
-    if is_attachment_hook(s) || is_turn_pre_hook(s) || is_turn_post_hook(s) || is_tool_result_hook(s) || is_turn_reply_hook(s) {
+    if is_attachment_hook(s) || is_turn_pre_hook(s) || is_turn_post_hook(s) || is_tool_result_hook(s) || is_turn_reply_hook(s) || is_task_complete_hook(s) {
         Ok(s.to_string())
     } else {
         Err("--hook accepts only kubeclaw.on_attachment, kubeclaw/on_attachment, \
-             kubeclaw.on_turn_pre, kubeclaw/on_turn_pre, kubeclaw.on_turn_post, kubeclaw/on_turn_post, kubeclaw.on_tool_result, kubeclaw/on_tool_result, kubeclaw.on_turn_reply or kubeclaw/on_turn_reply"
+             kubeclaw.on_turn_pre, kubeclaw/on_turn_pre, kubeclaw.on_turn_post, kubeclaw/on_turn_post, kubeclaw.on_tool_result, kubeclaw/on_tool_result, kubeclaw.on_turn_reply, kubeclaw/on_turn_reply, kubeclaw.on_task_complete or kubeclaw/on_task_complete"
             .into())
     }
 }

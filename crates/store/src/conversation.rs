@@ -896,6 +896,21 @@ async fn erase_core(
     .await
     .context("erase: list attachment blobs")?;
 
+    // Result text snapshotted for a pending `on_task_complete` event must not outlive the conversation it came from. The event row
+    // itself stays (it is built from the scrubbed task row at delivery); only the snapshot goes. Runs BEFORE the task scrub below:
+    // the scrub overwrites the conversation_ref this subquery matches on.
+    sqlx::query(
+        "UPDATE task_event_outbox SET result_text = NULL, result_truncated = NULL \
+         WHERE result_text IS NOT NULL AND task_id IN ( \
+             SELECT id FROM task WHERE (channel_instance_id = $1 AND conversation_ref = $2) OR conversation_id = $3)",
+    )
+    .bind(instance)
+    .bind(conversation_ref)
+    .bind(conv)
+    .execute(&mut *tx)
+    .await
+    .context("erase: null task event result snapshots")?;
+
     // Tasks: content out, shape kept. Must not touch status / ended_at / cancelled_by / delivery_status (CHECKs),
     // keeps result_preview NULL-ness (task_result_shape), and leaves conversation_id for the trigger.
     let tasks_scrubbed = sqlx::query(

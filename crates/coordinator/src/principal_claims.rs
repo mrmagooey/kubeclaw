@@ -4,6 +4,8 @@
 //! database, signs, enforces the byte budget and logs the claim NAMES. Every
 //! claim-carrying mint site (capability call, hook, gateway callee, tool Job)
 //! goes through it; tool-LISTING tokens deliberately do not (D7).
+//! `WorkloadIdentityRequest.purpose` is `None` for every site above; only a task-completion
+//! delivery (`kubeclaw_broker::TASK_EVENT_PURPOSE`) sets it, and then the token carries a `purpose` member.
 
 use std::time::Duration;
 
@@ -161,6 +163,8 @@ pub struct WorkloadIdentityRequest<'a> {
     pub max_bytes: usize,
     /// Log label only, e.g. `capability:echo`, `hook:echo`, `callee:echo`, `tool:x`.
     pub workload: &'a str,
+    /// `Some(kubeclaw_broker::TASK_EVENT_PURPOSE)` for a task-completion delivery; `None` everywhere else (the token carries no `purpose`).
+    pub purpose: Option<&'a str>,
 }
 
 /// The two channel-trust claims for a trust level. `channel_verified` is true ONLY for
@@ -212,12 +216,13 @@ pub async fn mint_workload_identity(
     claims.channel_trust = channel_trust.map(str::to_string);
     let token = req
         .keyring
-        .mint_identity_with(
+        .mint_identity_with_purpose(
             &req.principal.0.to_string(),
             channel_instance,
             req.conversation_ref,
             req.audience,
             &claims,
+            req.purpose,
             req.ttl,
         )
         .map_err(ClaimsMintError::Internal)?;

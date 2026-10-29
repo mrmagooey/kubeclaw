@@ -11,6 +11,8 @@ pub struct PrincipalEraseCounts {
     pub schedules_removed: u64,
     pub tasks_scrubbed: u64,
     pub tasks_cancelled: u64,
+    /// Undelivered `task_event_outbox` rows deleted for the principal.
+    pub task_events_removed: u64,
     pub role_bindings_removed: u64,
     pub api_keys_removed: u64,
     pub link_codes_removed: u64,
@@ -88,6 +90,12 @@ pub async fn erase_principal_rows(
     .execute(&mut *tx)
     .await?
     .rows_affected();
+    // docs/specs/2026-10-28-v2-task-complete-hook.md T11: tasks are scrubbed in place, never deleted, so the outbox's FK cascade
+    // never fires; delete the principal's undelivered events (and with them any snapshotted result text) here.
+    c.task_events_removed =
+        crate::task_event_outbox::delete_undelivered_for_principal(&mut tx, user)
+            .await
+            .map_err(PrincipalEraseError::Db)?;
     c.schedules_removed = sqlx::query("DELETE FROM schedule WHERE principal = $1")
         .bind(user)
         .execute(&mut *tx)

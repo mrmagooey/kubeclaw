@@ -211,7 +211,7 @@ async fn deliver_inner(
     Ok((results, turns))
 }
 
-async fn channel_exists(pool: &sqlx::PgPool, id: &str) -> anyhow::Result<bool> {
+pub(crate) async fn channel_exists(pool: &sqlx::PgPool, id: &str) -> anyhow::Result<bool> {
     Ok(
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channel_instance WHERE id = $1)")
             .bind(id)

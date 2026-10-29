@@ -55,7 +55,7 @@ async fn cli_passes_echo_with_exit_zero() {
     );
     assert_eq!(
         stdout.trim_end().lines().last(),
-        Some("16 passed, 0 failed, 1 skipped"),
+        Some("17 passed, 0 failed, 1 skipped"),
         "{stdout}"
     );
     assert!(stdout.contains("PASS C13"), "{stdout}");
@@ -116,7 +116,7 @@ async fn cli_unreachable_capability_exits_one() {
     assert!(stdout.contains("FAIL C1"), "{stdout}");
     assert_eq!(
         stdout.trim_end().lines().last(),
-        Some("0 passed, 1 failed, 16 skipped"),
+        Some("0 passed, 1 failed, 17 skipped"),
         "{stdout}"
     );
 }
@@ -163,23 +163,69 @@ async fn cli_usage_errors_exit_two() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // --hook takes only the attachment, turn-pre and turn-post hooks, in either spelling.
-    let out = harness()
-        .args([
-            "--url",
-            "http://127.0.0.1:1/mcp",
-            "--audience",
-            "echo",
-            "--hook",
-            "kubeclaw.on_principal_erased",
-        ])
-        .output()
-        .await
-        .unwrap();
-    assert_eq!(
-        out.status.code(),
-        Some(2),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+    // --hook takes only the attachment, turn and task-complete hooks, in either spelling.
+    for bad in [
+        "kubeclaw.on_principal_erased",
+        "kubeclaw.on_task_completed",
+        "on_task_complete",
+    ] {
+        let out = harness()
+            .args([
+                "--url",
+                "http://127.0.0.1:1/mcp",
+                "--audience",
+                "echo",
+                "--hook",
+                bad,
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{bad}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_hook_flag_runs_c17_and_c18_for_the_task_complete_hook_against_echo() {
+    let keys_port = free_port();
+    let (_child, port) = spawn_echo(keys_port);
+    let out = tokio::time::timeout(
+        Duration::from_secs(150),
+        harness()
+            .args([
+                "--url",
+                &format!("http://127.0.0.1:{port}/mcp"),
+                "--audience",
+                "echo",
+                "--keys-bind",
+                &format!("127.0.0.1:{keys_port}"),
+                "--tool",
+                "echo",
+                "--arguments",
+                r#"{"text":"hi"}"#,
+                "--hook",
+                "kubeclaw.on_task_complete",
+                "--wait-secs",
+                "60",
+            ])
+            .output(),
+    )
+    .await
+    .expect("CLI did not exit within 150s")
+    .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    assert!(
+        stdout.contains("PASS C17"),
+        "the task hook answered the sample with a task_event token: {stdout}"
+    );
+    assert!(
+        stdout.contains("PASS C18"),
+        "echo refuses a task_event token on a normal tool: {stdout}"
     );
 }
