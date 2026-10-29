@@ -1447,6 +1447,7 @@ async fn capability_call_identity(
             ttl: deps.capability_token_ttl,
             max_bytes: deps.identity_token_max_bytes,
             workload: &workload,
+            purpose: None,
         },
     )
     .await
@@ -1508,6 +1509,7 @@ pub(crate) async fn tool_job_identity(
             ttl,
             max_bytes: deps.identity_token_max_bytes,
             workload: &workload,
+            purpose: None,
         },
     )
     .await

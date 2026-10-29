@@ -34,6 +34,11 @@ pub const PROBE_PURPOSE: &str = "probe";
 /// (`kubeclaw/on_principal_*`). Like `PROBE_SUBJECT` the subject is deliberately NOT a UUID, so no `PrincipalId` can equal it.
 pub const LIFECYCLE_SUBJECT: &str = "kubeclaw-lifecycle";
 pub const LIFECYCLE_PURPOSE: &str = "lifecycle";
+/// docs/specs/2026-10-28-v2-task-complete-hook.md 4.3: the purpose of the identity token of a `kubeclaw.on_task_complete` delivery.
+/// Unlike the probe and lifecycle tokens its `sub` is the TASK's principal (a real UUID), its `conversation_ref` is empty (the
+/// adapter-native conversation reference stays out of the token and the payload) and it carries the capability's declared claims.
+/// `verify_identity` accepts any purpose, so a capability fences it itself (author guide 5o; conformance C18).
+pub const TASK_EVENT_PURPOSE: &str = "task_event";
 pub const TYP_TUNNEL: &str = "tunnel";
 
 /// Gateway delegation tokens (docs/specs/2026-10-02-v2-capability-composition.md
@@ -965,6 +970,30 @@ impl KeyRing {
             audience,
             claims,
             None,
+            ttl,
+        )
+    }
+
+    /// `mint_identity_with` plus a `purpose` (`Some(TASK_EVENT_PURPOSE)` for a task-completion delivery). `None` is exactly
+    /// `mint_identity_with`: an ordinary token carries no `purpose` member.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mint_identity_with_purpose(
+        &self,
+        principal: &str,
+        channel_instance: &str,
+        conversation_ref: &str,
+        audience: &str,
+        claims: &PrincipalClaims,
+        purpose: Option<&str>,
+        ttl: Duration,
+    ) -> anyhow::Result<String> {
+        self.mint_identity_wire(
+            principal,
+            channel_instance,
+            conversation_ref,
+            audience,
+            claims,
+            purpose,
             ttl,
         )
     }
@@ -3217,6 +3246,99 @@ mod tests {
             "exp is now + the ttl: {}",
             old.exp - now
         );
+    }
+
+    #[test]
+    fn a_task_event_identity_carries_the_principal_the_purpose_and_an_empty_conversation_ref() {
+        let ring = KeyRing::generate("k1");
+        let claims = PrincipalClaims {
+            channel_verified: Some(true),
+            channel_trust: Some("verified".into()),
+            email: Some(Some("alice@example.com".into())),
+            ..Default::default()
+        };
+        let p = "0b9a1f9e-1c5e-4d52-9a3e-7f1d2c3b4a5d";
+        let tok = ring
+            .mint_identity_with_purpose(
+                p,
+                "http-1",
+                "",
+                "notifier",
+                &claims,
+                Some(TASK_EVENT_PURPOSE),
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let c = ring
+            .verifying_only()
+            .verify_identity(&tok, "notifier")
+            .expect("an empty conversation_ref verifies");
+        assert_eq!(TASK_EVENT_PURPOSE, "task_event");
+        assert_eq!(c.purpose.as_deref(), Some("task_event"));
+        assert_eq!(
+            (
+                c.principal.as_str(),
+                c.channel_instance.as_str(),
+                c.conversation_ref.as_str()
+            ),
+            (p, "http-1", "")
+        );
+        assert_eq!(
+            (c.channel_verified, c.email.clone()),
+            (Some(true), Some(Some("alice@example.com".to_string())))
+        );
+        assert_eq!(payload_json(&tok)["purpose"], "task_event");
+        assert_eq!(payload_json(&tok)["conversation_ref"], "");
+        // distinct from the other two purposes, and audience-pinned
+        assert_ne!(TASK_EVENT_PURPOSE, LIFECYCLE_PURPOSE);
+        assert_ne!(TASK_EVENT_PURPOSE, PROBE_PURPOSE);
+        assert!(
+            ring.verifying_only().verify_identity(&tok, "other").is_err(),
+            "no cross-capability replay"
+        );
+        let exp = payload_json(&tok)["exp"].as_i64().unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert!((exp - now - 60).abs() <= 2, "exp is now + the ttl: {}", exp - now);
+    }
+
+    #[test]
+    fn a_purposeless_mint_is_byte_for_byte_the_old_mint_and_carries_no_purpose_member() {
+        let ring = KeyRing::generate("k1");
+        let none = ring
+            .mint_identity_with_purpose(
+                "p",
+                "c",
+                "r",
+                "docs",
+                &PrincipalClaims::default(),
+                None,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        assert!(
+            payload_json(&none).get("purpose").is_none(),
+            "ordinary tokens carry no purpose"
+        );
+        let c = ring.verifying_only().verify_identity(&none, "docs").unwrap();
+        assert_eq!(c.purpose, None);
+        // control: the old entry point still yields the same shape
+        let old = ring
+            .mint_identity_with(
+                "p",
+                "c",
+                "r",
+                "docs",
+                &PrincipalClaims::default(),
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let (a, b) = (payload_json(&none), payload_json(&old));
+        for k in ["typ", "aud", "sub", "channel_instance", "conversation_ref"] {
+            assert_eq!(a[k], b[k], "{k}");
+        }
     }
 
     #[test]

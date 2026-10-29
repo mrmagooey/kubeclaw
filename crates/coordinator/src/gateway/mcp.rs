@@ -319,6 +319,7 @@ async fn callee_identity(
         ttl: delegation_ttl(),
         max_bytes: state.config.identity_token_max_bytes,
         workload: &workload,
+        purpose: None,
     })
     .await
     .map(|minted| minted.token)

@@ -42,6 +42,7 @@ async fn mint(
         ttl: Duration::from_secs(60),
         max_bytes,
         workload: "capability:echo",
+        purpose: None,
     })
     .await
 }
@@ -655,6 +656,7 @@ async fn an_empty_channel_context_is_refused_not_treated_as_service_mode() {
             ttl: Duration::from_secs(60),
             max_bytes: 4096,
             workload: "capability:echo",
+            purpose: None,
         })
         .await;
         match r {
@@ -666,4 +668,141 @@ async fn an_empty_channel_context_is_refused_not_treated_as_service_mode() {
     }
     // positive control: genuine service mode for the same user is allowed
     assert!(mint(&pool, &ring, u, "", Some(&all), 4096).await.is_ok());
+}
+
+async fn mint_task_event(
+    pool: &PgPool,
+    ring: &KeyRing,
+    principal: Uuid,
+    channel: &str,
+    d: Option<&IdentityClaimsDecl>,
+    max_bytes: usize,
+) -> Result<MintedIdentity, ClaimsMintError> {
+    mint_workload_identity(WorkloadIdentityRequest {
+        pool,
+        keyring: ring,
+        principal: PrincipalId(principal),
+        context: ClaimsContext::Channel(channel),
+        conversation_ref: "",
+        audience: "echo",
+        decl: d,
+        ttl: Duration::from_secs(60),
+        max_bytes,
+        workload: "task_event:echo",
+        purpose: Some(kubeclaw_broker::TASK_EVENT_PURPOSE),
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_task_event_mint_has_the_purpose_an_empty_conversation_ref_and_the_declared_claims_on_a_verified_channel() {
+    let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+    insert_channel(&pool, "chan", "oidc_jwt").await;
+    let ring = KeyRing::generate("k1");
+    let u = insert_user(&pool, "alice", Some("a@example.com"), "active").await;
+    let email = decl(serde_json::json!({"email": true}));
+    let c = verify(
+        &ring,
+        &mint_task_event(&pool, &ring, u, "chan", Some(&email), 4096)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(c.purpose.as_deref(), Some("task_event"));
+    assert_eq!(
+        (
+            c.principal.as_str(),
+            c.conversation_ref.as_str(),
+            c.channel_instance.as_str()
+        ),
+        (u.to_string().as_str(), "", "chan")
+    );
+    assert_eq!(
+        (c.channel_verified, c.email.clone()),
+        (Some(true), Some(Some("a@example.com".to_string())))
+    );
+    assert!(
+        c.username.is_none() && c.groups.is_none(),
+        "only what was declared"
+    );
+    // an ordinary (purposeless) mint of the same inputs carries no purpose: control
+    let plain = verify(
+        &ring,
+        &mint(&pool, &ring, u, "chan", Some(&email), 4096)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(plain.purpose, None);
+}
+
+#[tokio::test]
+async fn a_task_event_mint_on_an_unverified_channel_withholds_email_and_says_so() {
+    let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+    insert_channel(&pool, "chan-u", "none").await;
+    let ring = KeyRing::generate("k1");
+    let u = insert_user(&pool, "alice", Some("a@example.com"), "active").await;
+    let all = decl(serde_json::json!({"username": true, "email": true, "groups": true}));
+    let c = verify(
+        &ring,
+        &mint_task_event(&pool, &ring, u, "chan-u", Some(&all), 4096)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        c.channel_verified,
+        Some(false),
+        "positive control: the probe sees the trust claim"
+    );
+    assert!(
+        c.email.is_none() && c.username.is_none() && c.groups.is_none(),
+        "D4: nothing about the user on an unverified channel"
+    );
+    assert_eq!(c.purpose.as_deref(), Some("task_event"));
+}
+
+#[tokio::test]
+async fn a_task_event_mint_for_an_inactive_principal_is_unavailable_only_when_claims_are_declared() {
+    let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+    insert_channel(&pool, "chan", "oidc_jwt").await;
+    let ring = KeyRing::generate("k1");
+    let u = insert_user(&pool, "bob", Some("b@example.com"), "disabled").await;
+    let email = decl(serde_json::json!({"email": true}));
+    assert!(matches!(
+        mint_task_event(&pool, &ring, u, "chan", Some(&email), 4096).await,
+        Err(ClaimsMintError::PrincipalUnavailable)
+    ));
+    // The mint alone does NOT catch a disabled user for a capability declaring nothing: the worker's own principal gate (T10) must.
+    assert!(mint_task_event(&pool, &ring, u, "chan", None, 4096)
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn a_task_event_mint_over_the_byte_budget_is_too_large_and_an_empty_channel_is_still_refused() {
+    let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+    insert_channel(&pool, "chan", "oidc_jwt").await;
+    let ring = KeyRing::generate("k1");
+    let u = insert_user(&pool, "alice", Some("a@example.com"), "active").await;
+    let email = decl(serde_json::json!({"email": true}));
+    assert!(matches!(
+        mint_task_event(&pool, &ring, u, "chan", Some(&email), 10).await,
+        Err(ClaimsMintError::TooLarge(_))
+    ));
+    let r = mint_workload_identity(WorkloadIdentityRequest {
+        pool: &pool,
+        keyring: &ring,
+        principal: PrincipalId(u),
+        context: ClaimsContext::Channel(""),
+        conversation_ref: "",
+        audience: "echo",
+        decl: None,
+        ttl: Duration::from_secs(60),
+        max_bytes: 4096,
+        workload: "task_event:echo",
+        purpose: Some(kubeclaw_broker::TASK_EVENT_PURPOSE),
+    })
+    .await;
+    assert!(
+        matches!(r, Err(ClaimsMintError::Internal(_))),
+        "a purpose never turns an empty channel into service mode"
+    );
 }
