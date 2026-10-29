@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use support::*;
 
 static SERIAL: Mutex<()> = Mutex::new(());
-static RESTART: std::sync::Once = std::sync::Once::new();
+static RESTART: std::sync::OnceLock<std::result::Result<(), String>> = std::sync::OnceLock::new();
 
 const USER: &str = "tcomp-user";
 const NATIVE_USER: &str = "e2e-user";
@@ -107,15 +107,17 @@ fn env() -> Result<Env> {
         bail!("HARNESS_BROKEN: deployment/capability-echo never became Ready (image rebuilt from this branch? manifest applied?)");
     }
     // echo's in-memory event log persists across tests and reruns: start each process with an empty one.
-    let mut restart: Result<()> = Ok(());
-    RESTART.call_once(|| {
-        restart = (|| {
+    let restart = RESTART.get_or_init(|| {
+        (|| -> Result<()> {
             kubectl(&["-n", NAMESPACE, "rollout", "restart", "deployment/capability-echo"])?;
             kubectl(&["-n", NAMESPACE, "rollout", "status", "deployment/capability-echo", "--timeout=180s"])?;
             Ok(())
-        })();
+        })()
+        .map_err(|e| format!("{e:#}"))
     });
-    restart.context("HARNESS_BROKEN: restarting capability-echo")?;
+    if let Err(e) = restart {
+        bail!("HARNESS_BROKEN: echo restart failed earlier: {e}");
+    }
     if wait_for_deployment("capability-echo", Duration::from_secs(120)) != RolloutOutcome::Ready {
         bail!("HARNESS_BROKEN: capability-echo not Ready after the restart");
     }
