@@ -2338,17 +2338,15 @@ async fn run_turn_body(
             let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let (reported_name, tool_source) = metrics::tool_identity(&visible, name);
             // F7: whether the result guard passed this call untouched (a replaced/withheld result is the guard's text, never a label).
-            let mut guard_passed = false;
-            let result = match called {
+            let (result, guard_passed) = match called {
                 Ok((result, rec, passed)) => {
-                    guard_passed = passed;
                     trail.metrics().record_tool(
                         reported_name,
                         rec.source,
                         rec.outcome,
                         duration_ms,
                     );
-                    result
+                    (result, passed)
                 }
                 Err(e) => {
                     trail.metrics().record_tool(
