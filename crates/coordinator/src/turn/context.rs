@@ -58,6 +58,37 @@ pub fn parse_context_window(raw: Option<&str>) -> anyhow::Result<u32> {
     Ok(w)
 }
 
+/// The turn call's output limit when `KUBECLAW_MAX_OUTPUT_TOKENS` is unset (it used to be a literal in the turn loop).
+pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 4096;
+/// Below this a reply could not even finish a sentence and a tool call could never complete.
+pub const MIN_MAX_OUTPUT_TOKENS: u32 = 256;
+/// Hard ceiling regardless of the window (the largest output any current provider allows).
+pub const MAX_OUTPUT_TOKENS_CEILING: u32 = 128_000;
+
+/// Reads `KUBECLAW_MAX_OUTPUT_TOKENS` (docs/specs/2026-10-29-v2-small-interface-items.md B2). Unset means the default. The maximum is
+/// `min(128000, context_window / 4)`: compaction triggers at `3W/4` (`threshold`), so one reply must fit in the `W/4` left. Because
+/// `MIN_CONTEXT_WINDOW_TOKENS` is 64000, `W/4 >= 16000 > 4096`, so the default is always in range. `context_window` must already
+/// be validated (`parse_context_window`), which is why the caller parses it first.
+pub fn parse_max_output_tokens(raw: Option<&str>, context_window: u32) -> anyhow::Result<u32> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_MAX_OUTPUT_TOKENS);
+    };
+    let n: u32 = raw
+        .trim()
+        .parse()
+        .map_err(|e| anyhow::anyhow!("KUBECLAW_MAX_OUTPUT_TOKENS={raw:?} is not a number: {e}"))?;
+    if n < MIN_MAX_OUTPUT_TOKENS {
+        anyhow::bail!("KUBECLAW_MAX_OUTPUT_TOKENS={n} is below the minimum of {MIN_MAX_OUTPUT_TOKENS}");
+    }
+    let max = MAX_OUTPUT_TOKENS_CEILING.min(context_window / 4);
+    if n > max {
+        anyhow::bail!(
+            "KUBECLAW_MAX_OUTPUT_TOKENS={n} is above the maximum of {max} (the smaller of {MAX_OUTPUT_TOKENS_CEILING} and a quarter of KUBECLAW_CONTEXT_WINDOW_TOKENS={context_window})"
+        );
+    }
+    Ok(n)
+}
+
 /// The compaction trigger (D2): once `estimate`'s prompt-size estimate
 /// crosses this, the turn loop summarizes before its next LLM call.
 pub fn threshold(window: u32) -> u64 {
@@ -721,6 +752,41 @@ mod tests {
 
     use crate::turn::rich::{ModelDocument, ModelImage};
     use base64::Engine as _;
+
+    #[test]
+    fn parse_max_output_tokens_defaults_trims_and_enforces_the_window_bound() {
+        assert_eq!(parse_max_output_tokens(None, 200_000).unwrap(), 4096);
+        assert_eq!(parse_max_output_tokens(Some("256"), 200_000).unwrap(), 256);
+        assert_eq!(parse_max_output_tokens(Some("4096"), 200_000).unwrap(), 4096);
+        assert_eq!(parse_max_output_tokens(Some(" 4096 "), 200_000).unwrap(), 4096, "trimmed, as the window is");
+        // maximum = min(128000, window / 4)
+        assert_eq!(parse_max_output_tokens(Some("128000"), 600_000).unwrap(), 128_000);
+        assert!(parse_max_output_tokens(Some("128001"), 600_000).is_err());
+        assert_eq!(parse_max_output_tokens(Some("50000"), 200_000).unwrap(), 50_000);
+        assert!(parse_max_output_tokens(Some("50001"), 200_000).is_err());
+        // the real minimum window: W/4 = 16000, and the unset default always fits
+        assert_eq!(parse_max_output_tokens(Some("16000"), MIN_CONTEXT_WINDOW_TOKENS).unwrap(), 16_000);
+        assert!(parse_max_output_tokens(Some("16001"), MIN_CONTEXT_WINDOW_TOKENS).is_err());
+        assert_eq!(parse_max_output_tokens(None, MIN_CONTEXT_WINDOW_TOKENS).unwrap(), 4096);
+    }
+
+    #[test]
+    fn parse_max_output_tokens_errors_name_the_variable() {
+        for (raw, window, needle) in [
+            ("255", 200_000, "is below the minimum of 256"),
+            ("abc", 200_000, "is not a number"),
+            ("", 200_000, "is not a number"),
+            ("-1", 200_000, "is not a number"),
+            ("4096.5", 200_000, "is not a number"),
+            ("20000", MIN_CONTEXT_WINDOW_TOKENS, "the smaller of 128000 and a quarter of KUBECLAW_CONTEXT_WINDOW_TOKENS=64000"),
+        ] {
+            let e = parse_max_output_tokens(Some(raw), window).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_MAX_OUTPUT_TOKENS"), "{raw}: {e}");
+            assert!(e.contains(needle), "{raw}: {e}");
+        }
+        let e = parse_max_output_tokens(Some("20000"), MIN_CONTEXT_WINDOW_TOKENS).unwrap_err().to_string();
+        assert!(e.contains("is above the maximum of 16000"), "{e}");
+    }
 
     #[test]
     fn response_budget_splits_the_render_budget_and_is_capped() {

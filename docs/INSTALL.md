@@ -1960,6 +1960,8 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_SERVICE_POLICY_PATH` | unset | The boundary policy file; unset means user-added services are disabled. | all |
 | `KUBECLAW_TURN_MAX_SECONDS` | `3600` | Wall-clock bound of one turn, `1..=604800`, digits only ("Operating turn control (G5a)"). | all |
 | `KUBECLAW_CONTEXT_WINDOW_TOKENS` | `200000` | Model context window the compaction trigger works from; minimum `64000`. | all |
+| `KUBECLAW_MAX_OUTPUT_TOKENS` | `4096` | Output limit per model call on a turn; minimum `256`, maximum the smaller of `128000` and a quarter of `KUBECLAW_CONTEXT_WINDOW_TOKENS`; anything else stops the coordinator at startup. The summary call and the gateway caps are separate. | all |
+| `KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES` | `5242880` | Opt-in large attachment tier: bodies above 5 MiB are accepted up to this many bytes (range `5242880..=67108864`; unset or `5242880` keeps the tier off). See "Large attachments". | all |
 | `KUBECLAW_DEFAULT_SYSTEM_PROMPT` | unset | System prompt sent on channel instances that have none of their own (precedence: instance prompt, else the deployment default, else none). Blank counts as unset; at most `32768` bytes, longer stops the coordinator at startup (it is never truncated). See "Operator system prompt". | all |
 | `KUBECLAW_MODEL` | `claude-3-5-sonnet-fake` | The model name sent on turns, and the default gateway allow-list. Set this to a real model name in production. | all |
 | `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES` | `4096` | Byte budget of one encoded identity token; positive integer. | all |

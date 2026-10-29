@@ -229,6 +229,8 @@ fn deps_with(pool: &PgPool, llm: Arc<FakeLlm>, outbound: Arc<RecordingSink>) -> 
             kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
         model: "test-model".to_string(),
         context_window_tokens: 64_000,
+        max_output_tokens: 4096,
+        large_attachment_max_bytes: 5_242_880,
         default_system_prompt: None,
         live_turns: Default::default(),
         turn_control: Default::default(),
@@ -1521,6 +1523,53 @@ fn the_coordinator_refuses_to_start_below_the_minimum_window() {
     assert!(
         !String::from_utf8_lossy(&output.stderr).contains("KUBECLAW_CONTEXT_WINDOW_TOKENS"),
         "a window at the minimum must never fail on the window check"
+    );
+}
+
+/// `KUBECLAW_MAX_OUTPUT_TOKENS` and `KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES` are parsed right after the window, before any DB work, so a bad
+/// value exits near-instantly with a message naming the variable (docs/specs/2026-10-29-v2-small-interface-items.md B2, C2).
+#[test]
+fn the_coordinator_refuses_to_start_on_an_unusable_output_limit_or_large_attachment_limit() {
+    let bin = env!("CARGO_BIN_EXE_kubeclaw-coordinator");
+    let run = |envs: &[(&str, &str)]| {
+        let o = std::process::Command::new(bin)
+            .envs(envs.iter().copied())
+            .output()
+            .expect("spawn coordinator");
+        (o.status.success(), String::from_utf8_lossy(&o.stderr).to_string())
+    };
+    for (envs, needle) in [
+        (vec![("KUBECLAW_MAX_OUTPUT_TOKENS", "255")], "KUBECLAW_MAX_OUTPUT_TOKENS=255 is below the minimum of 256"),
+        (vec![("KUBECLAW_MAX_OUTPUT_TOKENS", "abc")], "KUBECLAW_MAX_OUTPUT_TOKENS"),
+        (
+            // a quarter of the minimum window is 16000: 20000 names BOTH variables
+            vec![("KUBECLAW_CONTEXT_WINDOW_TOKENS", "64000"), ("KUBECLAW_MAX_OUTPUT_TOKENS", "20000")],
+            "a quarter of KUBECLAW_CONTEXT_WINDOW_TOKENS=64000",
+        ),
+        (vec![("KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES", "5242879")], "KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES=5242879 is below the minimum"),
+        (vec![("KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES", "67108865")], "KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES=67108865 is above the maximum"),
+        (vec![("KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES", "lots")], "KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES"),
+    ] {
+        let (ok, stderr) = run(&envs);
+        assert!(!ok, "{envs:?} must not start");
+        assert!(stderr.contains(needle), "{envs:?}: wanted {needle:?} in {stderr}");
+    }
+    // Control: both at their boundary values get past the parse (the process may still exit later for lack of a database; it never
+    // names these variables). Bounded with a kill, as in the window test above.
+    let mut child = std::process::Command::new(bin)
+        .env("KUBECLAW_MAX_OUTPUT_TOKENS", "50000")
+        .env("KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES", "67108864")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn coordinator");
+    std::thread::sleep(Duration::from_secs(3));
+    let _ = child.kill();
+    let output = child.wait_with_output().expect("collect coordinator output");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("KUBECLAW_MAX_OUTPUT_TOKENS") && !stderr.contains("KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES"),
+        "boundary values must never fail their own check: {stderr}"
     );
 }
 

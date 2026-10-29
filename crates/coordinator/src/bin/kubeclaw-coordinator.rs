@@ -427,6 +427,16 @@ async fn run_server_inner(
             .ok()
             .as_deref(),
     )?;
+    // The output limit is bounded by the window (a quarter of it), so it is parsed right after it and before any DB or network work.
+    let max_output_tokens = kubeclaw_coordinator::turn::context::parse_max_output_tokens(
+        std::env::var("KUBECLAW_MAX_OUTPUT_TOKENS").ok().as_deref(),
+        context_window_tokens,
+    )?;
+    let large_attachment_max_bytes = kubeclaw_coordinator::blob::parse_large_attachment_max_bytes(
+        std::env::var("KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES")
+            .ok()
+            .as_deref(),
+    )?;
     // An oversized default prompt stops startup, never truncated (spec §3.2).
     let default_system_prompt =
         kubeclaw_coordinator::turn::system_prompt::default_system_prompt_from_env(|k| {
@@ -867,6 +877,8 @@ async fn run_server_inner(
         model: std::env::var("KUBECLAW_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string()),
         default_system_prompt,
         context_window_tokens,
+        max_output_tokens,
+        large_attachment_max_bytes,
         live_turns: live_turns.clone(),
         turn_control: turn_control.clone(),
         oidc,

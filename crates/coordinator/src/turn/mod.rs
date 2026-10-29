@@ -395,6 +395,12 @@ pub struct TurnDeps {
     /// refuses anything below `context::MIN_CONTEXT_WINDOW_TOKENS` -- so by
     /// the time a `TurnDeps` exists this is already known-sane.
     pub context_window_tokens: u32,
+    /// `KUBECLAW_MAX_OUTPUT_TOKENS` (`context::parse_max_output_tokens`): the `max_tokens` of every turn model call. The summary call
+    /// (`context::SUMMARY_MAX_TOKENS`) and gateway callers are separate.
+    pub max_output_tokens: u32,
+    /// `KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES` (`blob::parse_large_attachment_max_bytes`): 5 MiB when the large tier is off. The channel
+    /// service advertises it as `Registered.limits.max_attachment_bytes`; the blob server holds the same value.
+    pub large_attachment_max_bytes: usize,
     /// The verifier for `Inbound.signed_payload` when it carries an OIDC ID
     /// token (spec §2/§5, M2c Task 6). `None` when this deployment has no
     /// OIDC IdP configured (`CoordinatorConfig::oidc_issuer` etc. unset) --
@@ -2192,7 +2198,7 @@ async fn run_turn_body(
             system: system.clone(),
             messages,
             tools: tool_defs.clone(),
-            max_tokens: 4096,
+            max_tokens: deps.max_output_tokens,
         };
         let mut stream = deps.llm.complete(req).await?;
         trail.metrics().begin_call();
@@ -3643,6 +3649,8 @@ mod claims_site_tests {
             identity_token_max_bytes: crate::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
             model: "m".into(),
             context_window_tokens: 200_000,
+            max_output_tokens: 4096,
+            large_attachment_max_bytes: 5_242_880,
             default_system_prompt: None,
             live_turns: Default::default(),
             turn_control: Default::default(),

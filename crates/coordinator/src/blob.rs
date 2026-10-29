@@ -23,6 +23,32 @@ use tokio::sync::Semaphore;
 /// A2: 5 MiB raw per attachment, independent of `Features.max_message_bytes`.
 pub const MAX_ATTACHMENT_BYTES: usize = 5 * 1024 * 1024;
 
+/// The hard maximum of the opt-in large attachment tier (docs/specs/2026-10-29-v2-small-interface-items.md C2); migration 0059
+/// relaxes the blob size CHECK to exactly this.
+pub const MAX_LARGE_ATTACHMENT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Reads `KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES`. Unset is `MAX_ATTACHMENT_BYTES` (5 MiB), which means the large tier is OFF. A value
+/// below the inline cap, above 64 MiB, or not a number is a startup error naming the variable.
+pub fn parse_large_attachment_max_bytes(raw: Option<&str>) -> anyhow::Result<usize> {
+    let Some(raw) = raw else {
+        return Ok(MAX_ATTACHMENT_BYTES);
+    };
+    let n: usize = raw.trim().parse().map_err(|e| {
+        anyhow::anyhow!("KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES={raw:?} is not a number: {e}")
+    })?;
+    if n < MAX_ATTACHMENT_BYTES {
+        anyhow::bail!(
+            "KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES={n} is below the minimum of {MAX_ATTACHMENT_BYTES} (the inline attachment cap; leave it unset to keep the large tier off)"
+        );
+    }
+    if n > MAX_LARGE_ATTACHMENT_BYTES {
+        anyhow::bail!(
+            "KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES={n} is above the maximum of {MAX_LARGE_ATTACHMENT_BYTES}"
+        );
+    }
+    Ok(n)
+}
+
 /// A2's own compile-time check: this ceiling's base64 form (4/3 inflation)
 /// plus a 64 KiB JSON-envelope allowance must stay under the unchanged
 /// `hooks::MAX_INLINE_CONTENT_BYTES` (8 MiB) -- otherwise a full-size
@@ -828,5 +854,29 @@ mod tests {
         // runtime.
         let base64_len = MAX_ATTACHMENT_BYTES.div_ceil(3) * 4;
         assert!(base64_len + 64 * 1024 < crate::turn::hooks::MAX_INLINE_CONTENT_BYTES);
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    fn parse_large_attachment_max_bytes_defaults_to_the_inline_cap_and_bounds_the_range() {
+        assert_eq!(parse_large_attachment_max_bytes(None).unwrap(), MAX_ATTACHMENT_BYTES, "unset = tier off");
+        assert_eq!(parse_large_attachment_max_bytes(Some("5242880")).unwrap(), 5_242_880);
+        assert_eq!(parse_large_attachment_max_bytes(Some(" 8388608 ")).unwrap(), 8_388_608);
+        assert_eq!(parse_large_attachment_max_bytes(Some("67108864")).unwrap(), MAX_LARGE_ATTACHMENT_BYTES);
+        let low = parse_large_attachment_max_bytes(Some("5242879")).unwrap_err().to_string();
+        assert!(
+            low.contains("KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES=5242879 is below the minimum of 5242880 (the inline attachment cap; leave it unset to keep the large tier off)"),
+            "{low}"
+        );
+        let high = parse_large_attachment_max_bytes(Some("67108865")).unwrap_err().to_string();
+        assert!(high.contains("KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES=67108865 is above the maximum of 67108864"), "{high}");
+        for bad in ["abc", "", "-1", "5.5e6", "8 MiB"] {
+            let e = parse_large_attachment_max_bytes(Some(bad)).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES") && e.contains("is not a number"), "{bad}: {e}");
+        }
     }
 }
