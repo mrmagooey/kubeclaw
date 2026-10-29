@@ -80,6 +80,7 @@ pub enum SchemaKind {
     HookOnTurnPostArgs,
     HookOnToolResultArgs,
     HookOnTurnReplyArgs,
+    HookOnTaskCompleteArgs,
     HookResult,
     EgressProfiles,
 }
@@ -128,6 +129,8 @@ static HOOK_ON_TOOL_RESULT_ARGS: Lazy<jsonschema::Validator> =
     compiled!("hook-on-tool-result-args.schema.json");
 static HOOK_ON_TURN_REPLY_ARGS: Lazy<jsonschema::Validator> =
     compiled!("hook-on-turn-reply-args.schema.json");
+static HOOK_ON_TASK_COMPLETE_ARGS: Lazy<jsonschema::Validator> =
+    compiled!("hook-on-task-complete-args.schema.json");
 static HOOK_RESULT: Lazy<jsonschema::Validator> = compiled!("hook-result.schema.json");
 static EGRESS_PROFILES: Lazy<jsonschema::Validator> = compiled!("egress-profiles.schema.json");
 
@@ -146,6 +149,7 @@ fn validator(kind: SchemaKind) -> &'static jsonschema::Validator {
         SchemaKind::HookOnTurnPostArgs => &HOOK_ON_TURN_POST_ARGS,
         SchemaKind::HookOnToolResultArgs => &HOOK_ON_TOOL_RESULT_ARGS,
         SchemaKind::HookOnTurnReplyArgs => &HOOK_ON_TURN_REPLY_ARGS,
+        SchemaKind::HookOnTaskCompleteArgs => &HOOK_ON_TASK_COMPLETE_ARGS,
         SchemaKind::HookResult => &HOOK_RESULT,
         SchemaKind::EgressProfiles => &EGRESS_PROFILES,
     }

@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HookOnTaskCompleteArguments",
+  "description": "The `arguments` of a `kubeclaw/on_task_complete` call. additionalProperties is true for forward compatibility. `event_id` is shared by every capability row of one event and stable across redeliveries: deduplicate on it. `status` is read from the live task row. `result` and `result_truncated` are present only for a capability whose hook_config opted in with `include_result`; `result` is never null. `description`, `progress_note` and `result` are untrusted text from a model or a capability. There is deliberately no conversation reference.",
+  "type": "object",
+  "required": ["event", "event_id", "occurred_at", "task_id", "principal", "status", "origin_capability", "origin_tool", "channel_instance", "created_at", "ended_at", "progress_note", "description"],
+  "additionalProperties": true,
+  "properties": {
+    "event": { "const": "task_completed" },
+    "event_id": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" },
+    "occurred_at": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$" },
+    "task_id": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" },
+    "principal": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" },
+    "status": { "enum": ["completed", "failed", "timed_out"] },
+    "origin_capability": { "type": "string" },
+    "origin_tool": { "type": ["string", "null"] },
+    "channel_instance": { "type": "string" },
+    "created_at": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$" },
+    "ended_at": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$" },
+    "progress_note": { "type": ["string", "null"] },
+    "description": { "type": "string" },
+    "result": { "type": "string" },
+    "result_truncated": { "type": "boolean" }
+  }
+}

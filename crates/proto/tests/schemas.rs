@@ -1583,6 +1583,70 @@ fn lifecycle_args_accept_and_reject() {
     assert!(validate(SchemaKind::HookLifecycleArgs, &b).is_err());
 }
 
+fn task_complete() -> serde_json::Value {
+    json!({"event":"task_completed","event_id":"6f1d2c3b-4a5d-4e52-8a3e-0b9a1f9e1c5e",
+           "occurred_at":"2026-10-28T12:00:00.123456Z","task_id":"0b9a1f9e-1c5e-4d52-9a3e-7f1d2c3b4a5d",
+           "principal":"1b9a1f9e-1c5e-4d52-9a3e-7f1d2c3b4a5d","status":"completed","origin_capability":"echo",
+           "origin_tool":"slow_task","channel_instance":"http-1","created_at":"2026-10-28T11:00:00.000000Z",
+           "ended_at":"2026-10-28T12:00:00.123456Z","progress_note":null,"description":"scan example.org"})
+}
+
+#[test]
+fn task_complete_args_accept_and_reject() {
+    use kubeclaw_proto::SchemaKind::HookOnTaskCompleteArgs as K;
+    assert!(validate(K, &task_complete()).is_ok());
+    let mut with_result = task_complete();
+    with_result["result"] = json!("found 3 issues");
+    with_result["result_truncated"] = json!(false);
+    assert!(validate(K, &with_result).is_ok());
+    let mut job = task_complete();
+    job["origin_tool"] = json!(null);
+    job["progress_note"] = json!("halfway");
+    assert!(validate(K, &job).is_ok(), "origin_tool and progress_note may be null / a string");
+    // forward compatibility: unknown keys are allowed
+    let mut extra = task_complete();
+    extra["future_field"] = json!(1);
+    assert!(validate(K, &extra).is_ok());
+    for (k, v) in [
+        ("event", json!("task_ended")),
+        ("event_id", json!("not-a-uuid")),
+        ("task_id", json!(7)),
+        ("principal", json!("x")),
+        ("status", json!("cancelled")),
+        ("status", json!("running")),
+        ("occurred_at", json!("yesterday")),
+        ("channel_instance", json!(null)),
+        ("description", json!(null)),
+        ("result", json!(null)),
+        ("result", json!(5)),
+        ("result_truncated", json!("no")),
+    ] {
+        let mut b = task_complete();
+        b[k] = v;
+        assert!(validate(K, &b).is_err(), "{k}");
+    }
+    for k in ["event", "event_id", "occurred_at", "task_id", "principal", "status", "origin_capability",
+              "origin_tool", "channel_instance", "created_at", "ended_at", "progress_note", "description"] {
+        let mut b = task_complete();
+        b.as_object_mut().unwrap().remove(k);
+        assert!(validate(K, &b).is_err(), "{k} is required");
+    }
+}
+
+#[test]
+fn the_manifest_schema_accepts_the_task_hook_and_include_result_only_as_a_boolean() {
+    let m = |v: serde_json::Value| validate(SchemaKind::ManifestCapability, &cap_with(v)).is_ok();
+    assert!(m(json!({"hooks": ["kubeclaw.on_task_complete"]})));
+    assert!(m(json!({"hooks": ["kubeclaw/on_task_complete"]})));
+    assert!(!m(json!({"hooks": ["kubeclaw.on_task_completed"]})));
+    assert!(m(json!({"hooks": ["kubeclaw.on_task_complete"],
+        "hook_config": {"kubeclaw.on_task_complete": {"budget_secs": 5, "include_result": true}}})));
+    assert!(m(json!({"hook_config": {"kubeclaw/on_task_complete": {"include_result": false}}})));
+    for bad in [json!("yes"), json!(1), json!(null), json!([])] {
+        assert!(!m(json!({"hook_config": {"kubeclaw.on_task_complete": {"include_result": bad}}})), "{bad}");
+    }
+}
+
 #[test]
 fn hook_result_accepts_empty_content_user_message_and_extra_keys() {
     for v in [

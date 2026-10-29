@@ -297,7 +297,7 @@ pub fn tunnel_or_verify_credential_ids(credentials: &[String], catalog: &Catalog
         .collect()
 }
 
-/// Returns every hook name in `hooks` that is NOT one of the sixteen accepted names (the eight hooks, each as `kubeclaw/on_x` or
+/// Returns every hook name in `hooks` that is NOT one of the eighteen accepted names (the nine hooks, each as `kubeclaw/on_x` or
 /// `kubeclaw.on_x`, see `kubeclaw_store::hook_names`); empty means valid. The manifest JSON Schema's own `hooks[].enum` already
 /// rejects an unknown hook; this is belt-and-braces, exercised directly by its own unit test.
 pub fn unknown_hooks(hooks: &[String]) -> Vec<String> {
@@ -1668,13 +1668,14 @@ mod tests {
             assert_eq!(hn::canonical(e.hook().dotted()), Some(e.hook()));
             seen.insert(e.hook());
         }
-        assert_eq!(seen.len(), 8);
+        seen.insert(hn::HookKind::OnTaskComplete); // the task-event worker's hook (Task 7 pins events::TASK_COMPLETE_HOOK to it)
+        assert_eq!(seen.len(), 9);
         assert_eq!(seen, hn::HookKind::ALL.into_iter().collect());
     }
 
-    /// The JSON schema's hooks enum lists all sixteen names and equals the Rust list.
+    /// The JSON schema's hooks enum lists all eighteen names and equals the Rust list.
     #[test]
-    fn manifest_schema_hooks_enum_equals_the_sixteen_names() {
+    fn manifest_schema_hooks_enum_equals_the_eighteen_names() {
         let schema: serde_json::Value = serde_json::from_str(include_str!(
             "../../../proto/schemas/manifest-capability.schema.json"
         ))
@@ -1685,7 +1686,7 @@ mod tests {
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
-        assert_eq!(in_schema.len(), 16);
+        assert_eq!(in_schema.len(), 18);
         let in_schema: std::collections::BTreeSet<&str> = in_schema.into_iter().collect();
         let known: std::collections::BTreeSet<&str> = kubeclaw_store::hook_names::all_names()
             .into_iter()
