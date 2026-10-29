@@ -161,6 +161,9 @@ const LIFECYCLE_HOOKS: [&str; 6] = [
 ];
 const TASK_COMPLETE_HOOKS: [&str; 2] = ["kubeclaw/on_task_complete", "kubeclaw.on_task_complete"];
 
+// A token with no purpose returns false here: it passes through to the upstream. Refusing purposeless tokens on a hook
+// call is the UPSTREAM capability's job (guide 5m/5o); this proxy only fences purpose tokens off normal tools, so a copier
+// owns the other half.
 fn fenced_purpose_call(purpose: Option<&str>, body: &[u8]) -> bool {
     let Some(purpose) = purpose else { return false };
     if body.is_empty() {

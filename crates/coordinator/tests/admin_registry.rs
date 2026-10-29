@@ -3598,7 +3598,11 @@ async fn capability_task_complete_hook_and_include_result_are_validated_and_roun
             serde_json::json!({spelling: {"budget_secs": 12, "include_result": true}}),
         ))
         .await;
-        assert!(r.status() == 201 || r.status() == 200, "{spelling}: {}", r.status());
+        assert!(
+            r.status() == 201 || r.status() == 200,
+            "{spelling}: {}",
+            r.status()
+        );
         let stored: serde_json::Value =
             sqlx::query_scalar("SELECT hook_config FROM capability_manifest WHERE name = 'echo'")
                 .fetch_one(&pool)

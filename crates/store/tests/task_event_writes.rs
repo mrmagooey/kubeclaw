@@ -306,3 +306,32 @@ async fn conversation_erase_nulls_the_snapshotted_result_text_but_keeps_the_even
         ("k-2".to_string(), Some("private result".to_string()), Some(false)),
     ], "the erased conversation's snapshot is gone, the other conversation's (positive control) is intact; the event rows remain");
 }
+
+#[tokio::test]
+async fn completing_and_the_sweeper_racing_on_an_overdue_task_make_exactly_one_terminal_transition() {
+    let w = world().await;
+    cap(&w.pool, "echo", &HOOK, json!({}), json!({"tasks": true})).await;
+    cap(&w.pool, "second", &SLASH, json!({}), json!({})).await;
+    for i in 0..8 {
+        let ext = format!("race-{i}");
+        let id = mk(&w.pool, w.alice, "capability", "echo", &ext, &format!("race-conv-{i}")).await;
+        sqlx::query("UPDATE task SET deadline_at = now() - interval '1 second' WHERE id = $1")
+            .bind(id.0).execute(&w.pool).await.unwrap();
+        // two separate pool connections, started together
+        let late = text("late");
+        let (completed, swept) = tokio::join!(
+            task::complete_task(&w.pool, "capability", "echo", &ext, &late, false),
+            task::timeout_overdue(&w.pool, 100),
+        );
+        completed.unwrap();
+        let swept = swept.unwrap();
+        let status: String = sqlx::query_scalar("SELECT status FROM task WHERE id = $1").bind(id.0).fetch_one(&w.pool).await.unwrap();
+        assert_eq!(status, "timed_out", "iteration {i}: the deadline had passed, so the only terminal state is timed_out");
+        let rows: Vec<_> = outbox(&w.pool).await.into_iter().filter(|r| r.1 == id.0).collect();
+        let mut caps: Vec<&str> = rows.iter().map(|r| r.2.as_str()).collect();
+        caps.sort();
+        assert_eq!(caps, ["echo", "second"], "iteration {i}: exactly one row per subscribing capability, not one per racer");
+        assert!(rows.iter().all(|r| r.0 == rows[0].0 && r.3 == "timed_out"), "iteration {i}: one event_id, one status");
+        let _ = swept; // whether the sweeper or complete_task won is the race; the invariant above holds either way
+    }
+}

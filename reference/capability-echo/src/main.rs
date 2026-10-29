@@ -149,7 +149,7 @@ fn record_lifecycle(log: &Mutex<Vec<Value>>, arguments: &Value) -> Value {
 }
 
 /// The recorded list as JSON text.
-fn lifecycle_events_result(log: &Mutex<Vec<Value>>) -> Value {
+fn events_result(log: &Mutex<Vec<Value>>) -> Value {
     let list = Value::Array(log.lock().unwrap().clone());
     json!({"content": [{"type": "text", "text": list.to_string()}], "isError": false})
 }
@@ -1119,13 +1119,13 @@ async fn mcp_handler(
             );
         }
         if tool == "task_complete_events" {
-            return reply(StatusCode::OK, None, jsonrpc_result(id, lifecycle_events_result(&TASK_LOG)));
+            return reply(StatusCode::OK, None, jsonrpc_result(id, events_result(&TASK_LOG)));
         }
         if tool == "lifecycle_events" {
             return reply(
                 StatusCode::OK,
                 None,
-                jsonrpc_result(id, lifecycle_events_result(&LIFECYCLE_LOG)),
+                jsonrpc_result(id, events_result(&LIFECYCLE_LOG)),
             );
         }
     }
@@ -2668,7 +2668,7 @@ mod tests {
         with_result["result"] = json!("\u{20ac}".repeat(16_000));
         with_result["result_truncated"] = json!(true);
         record_task_complete(&log, &with_result, Some("task_event"), "p-1", &json!({"channel_verified": true, "email": "a@example.com"}));
-        let got: Vec<Value> = serde_json::from_str(lifecycle_events_result(&log)["content"][0]["text"].as_str().unwrap()).unwrap();
+        let got: Vec<Value> = serde_json::from_str(events_result(&log)["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(got.len(), 2);
         assert_eq!((got[0]["event_id"].as_str(), got[0]["status"].as_str(), got[0]["purpose"].as_str()), (Some("e-1"), Some("failed"), Some("task_event")));
         assert_eq!((got[0]["channel_verified"].as_bool(), got[0]["email"].is_null(), got[0]["result_chars"].is_null()), (Some(false), true, true));
@@ -2713,7 +2713,7 @@ mod tests {
             &log,
             &json!({"principal": "p-1", "event": "erased", "event_id": "e-2"}),
         );
-        let out = lifecycle_events_result(&log);
+        let out = events_result(&log);
         assert_eq!(out["isError"], false);
         let listed: Vec<Value> =
             serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();

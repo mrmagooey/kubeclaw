@@ -854,44 +854,90 @@ mod tests {
 
     #[test]
     fn hook_config_for_on_task_complete_allows_budget_and_include_result_and_nothing_else() {
-        let h = hooks(&["kubeclaw.on_task_complete", "kubeclaw.on_principal_erased", "kubeclaw.on_turn_post"]);
-        let ok = hc(serde_json::json!({"kubeclaw.on_task_complete": {"budget_secs": 30, "include_result": true}}));
+        let h = hooks(&[
+            "kubeclaw.on_task_complete",
+            "kubeclaw.on_principal_erased",
+            "kubeclaw.on_turn_post",
+        ]);
+        let ok = hc(
+            serde_json::json!({"kubeclaw.on_task_complete": {"budget_secs": 30, "include_result": true}}),
+        );
         assert_eq!(hook_config_errors(&h, &ok), Vec::<String>::new());
         let ok_slash = hooks(&["kubeclaw/on_task_complete"]);
         assert_eq!(
-            hook_config_errors(&ok_slash, &hc(serde_json::json!({"kubeclaw/on_task_complete": {"include_result": false}}))),
+            hook_config_errors(
+                &ok_slash,
+                &hc(serde_json::json!({"kubeclaw/on_task_complete": {"include_result": false}}))
+            ),
             Vec::<String>::new(),
             "either spelling"
         );
         let bad = |v: serde_json::Value, needle: &str| {
             let errs = hook_config_errors(&h, &hc(v.clone()));
-            assert!(errs.iter().any(|e| e.contains(needle)), "{v}: wanted {needle:?} in {errs:?}");
+            assert!(
+                errs.iter().any(|e| e.contains(needle)),
+                "{v}: wanted {needle:?} in {errs:?}"
+            );
         };
         // budget bounds still apply on the new hook
-        bad(serde_json::json!({"kubeclaw.on_task_complete": {"budget_secs": 0}}), "must be 1..=30");
-        bad(serde_json::json!({"kubeclaw.on_task_complete": {"budget_secs": 31}}), "must be 1..=30");
+        bad(
+            serde_json::json!({"kubeclaw.on_task_complete": {"budget_secs": 0}}),
+            "must be 1..=30",
+        );
+        bad(
+            serde_json::json!({"kubeclaw.on_task_complete": {"budget_secs": 31}}),
+            "must be 1..=30",
+        );
         // every other member is refused on it
-        bad(serde_json::json!({"kubeclaw.on_task_complete": {"mime": ["image/*"]}}), "mime is only allowed on");
-        bad(serde_json::json!({"kubeclaw.on_task_complete": {"include_text": true}}), "include_text is only allowed on");
-        bad(serde_json::json!({"kubeclaw.on_task_complete": {"on_error": "open"}}), "on_error is only allowed on");
-        bad(serde_json::json!({"kubeclaw.on_task_complete": {"include_content": true}}), "include_content is only allowed on");
-        bad(serde_json::json!({"kubeclaw.on_task_complete": {"include_metadata": true}}), "include_metadata is only allowed on");
+        bad(
+            serde_json::json!({"kubeclaw.on_task_complete": {"mime": ["image/*"]}}),
+            "mime is only allowed on",
+        );
+        bad(
+            serde_json::json!({"kubeclaw.on_task_complete": {"include_text": true}}),
+            "include_text is only allowed on",
+        );
+        bad(
+            serde_json::json!({"kubeclaw.on_task_complete": {"on_error": "open"}}),
+            "on_error is only allowed on",
+        );
+        bad(
+            serde_json::json!({"kubeclaw.on_task_complete": {"include_content": true}}),
+            "include_content is only allowed on",
+        );
+        bad(
+            serde_json::json!({"kubeclaw.on_task_complete": {"include_metadata": true}}),
+            "include_metadata is only allowed on",
+        );
         // include_result is refused on every other hook
         for key in ["kubeclaw.on_principal_erased", "kubeclaw.on_turn_post"] {
-            bad(serde_json::json!({ key: {"include_result": true} }), "include_result is only allowed on kubeclaw.on_task_complete");
+            bad(
+                serde_json::json!({ key: {"include_result": true} }),
+                "include_result is only allowed on kubeclaw.on_task_complete",
+            );
         }
         // budget_secs stays refused on the lifecycle hooks (control)
-        bad(serde_json::json!({"kubeclaw.on_principal_erased": {"budget_secs": 5}}), "only allowed on the turn hooks");
+        bad(
+            serde_json::json!({"kubeclaw.on_principal_erased": {"budget_secs": 5}}),
+            "only allowed on the turn hooks",
+        );
         // undeclared
-        let errs = hook_config_errors(&hooks(&["kubeclaw.on_turn_post"]), &hc(serde_json::json!({"kubeclaw.on_task_complete": {}})));
-        assert!(errs.iter().any(|e| e.contains("does not declare")), "{errs:?}");
+        let errs = hook_config_errors(
+            &hooks(&["kubeclaw.on_turn_post"]),
+            &hc(serde_json::json!({"kubeclaw.on_task_complete": {}})),
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("does not declare")),
+            "{errs:?}"
+        );
     }
 
     #[test]
     fn widened_include_result_only_when_newly_on() {
         use kubeclaw_store::hook_names::HookKind::OnTaskComplete as T;
         let on = hc(serde_json::json!({"kubeclaw.on_task_complete": {"include_result": true}}));
-        let on_slash = hc(serde_json::json!({"kubeclaw/on_task_complete": {"include_result": true}}));
+        let on_slash =
+            hc(serde_json::json!({"kubeclaw/on_task_complete": {"include_result": true}}));
         let off = hc(serde_json::json!({"kubeclaw.on_task_complete": {"include_result": false}}));
         let bare = hc(serde_json::json!({"kubeclaw.on_task_complete": {"budget_secs": 5}}));
         let none = hc(serde_json::json!({}));
@@ -900,7 +946,10 @@ mod tests {
         assert_eq!(widened_include_result(Some(&bare), &on), vec![T]);
         assert_eq!(widened_include_result(Some(&off), &on), vec![T]);
         assert!(widened_include_result(Some(&on), &on).is_empty());
-        assert!(widened_include_result(Some(&on), &on_slash).is_empty(), "respelled, still on");
+        assert!(
+            widened_include_result(Some(&on), &on_slash).is_empty(),
+            "respelled, still on"
+        );
         assert!(widened_include_result(Some(&on), &off).is_empty());
         assert!(widened_include_result(None, &off).is_empty());
         assert!(widened_include_result(None, &none).is_empty());

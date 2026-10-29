@@ -93,8 +93,8 @@ pub enum FailureDecision {
 
 /// What to do after an attempt FAILED. Pure: takes `now`. The decision only ever runs after an attempt, so a row that waited
 /// behind an earlier one always gets at least one attempt even if it is already older than the window.
-/// `on_failure` with the give-up window as a parameter: lifecycle events keep `LIFECYCLE_MAX_AGE` (7 d), task events pass
-/// `task::events::TASK_EVENT_MAX_AGE` (24 h). Pure; the decision only runs after an attempt.
+/// The give-up window is a parameter: lifecycle events keep `LIFECYCLE_MAX_AGE` (7 d), task events pass
+/// `task::events::TASK_EVENT_MAX_AGE` (24 h).
 pub fn on_failure_with(
     attempts_before: i32,
     occurred_at: DateTime<Utc>,
@@ -111,6 +111,7 @@ pub fn on_failure_with(
     }
 }
 
+/// `on_failure_with` at `LIFECYCLE_MAX_AGE` (7 days).
 pub fn on_failure(
     attempts_before: i32,
     occurred_at: DateTime<Utc>,
@@ -502,21 +503,42 @@ mod tests {
         let occurred = at(0);
         // the 24 h window of task events
         let day = Cd::hours(24);
-        assert!(matches!(on_failure_with(2, occurred, occurred + Cd::hours(23) + Cd::minutes(59), day), FailureDecision::Retry { attempts: 3, .. }));
-        assert_eq!(on_failure_with(2, occurred, occurred + Cd::hours(24) + Cd::minutes(1), day), FailureDecision::GiveUp);
+        assert!(matches!(
+            on_failure_with(2, occurred, occurred + Cd::hours(23) + Cd::minutes(59), day),
+            FailureDecision::Retry { attempts: 3, .. }
+        ));
+        assert_eq!(
+            on_failure_with(2, occurred, occurred + Cd::hours(24) + Cd::minutes(1), day),
+            FailureDecision::GiveUp
+        );
         // exactly at the boundary is still a retry (strictly greater gives up)
-        assert!(matches!(on_failure_with(0, occurred, occurred + day, day), FailureDecision::Retry { .. }));
+        assert!(matches!(
+            on_failure_with(0, occurred, occurred + day, day),
+            FailureDecision::Retry { .. }
+        ));
         // a never-attempted row already older than the window still gets its one attempt: the decision only runs AFTER an attempt
-        assert_eq!(on_failure_with(0, occurred, occurred + Cd::days(3), day), FailureDecision::GiveUp);
+        assert_eq!(
+            on_failure_with(0, occurred, occurred + Cd::days(3), day),
+            FailureDecision::GiveUp
+        );
         // the retry schedule is the lifecycle one
         let now = occurred + Cd::seconds(10);
         assert_eq!(
             on_failure_with(3, occurred, now, day),
-            FailureDecision::Retry { attempts: 4, next_attempt_at: now + backoff(3) }
+            FailureDecision::Retry {
+                attempts: 4,
+                next_attempt_at: now + backoff(3)
+            }
         );
         // lifecycle unchanged: 25 h is still a retry for on_failure, 7 d + 1 s is not
-        assert!(matches!(on_failure(0, occurred, occurred + Cd::hours(25)), FailureDecision::Retry { .. }));
-        assert_eq!(on_failure(0, occurred, occurred + Cd::days(7) + Cd::seconds(1)), FailureDecision::GiveUp);
+        assert!(matches!(
+            on_failure(0, occurred, occurred + Cd::hours(25)),
+            FailureDecision::Retry { .. }
+        ));
+        assert_eq!(
+            on_failure(0, occurred, occurred + Cd::days(7) + Cd::seconds(1)),
+            FailureDecision::GiveUp
+        );
         assert_eq!(
             on_failure(4, occurred, occurred + Cd::days(2)),
             on_failure_with(4, occurred, occurred + Cd::days(2), LIFECYCLE_MAX_AGE)

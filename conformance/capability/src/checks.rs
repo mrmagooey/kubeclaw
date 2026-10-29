@@ -265,14 +265,7 @@ impl Ctx {
     /// Opens a session with a valid token; a failed open is a FAIL result for `id`.
     async fn session(&self, id: &'static str) -> Result<(String, Option<String>), CheckResult> {
         let token = self.valid().map_err(|e| fail(id, e))?;
-        let o = self.driver.open(&token).await.map_err(|e| fail(id, e))?;
-        if !matches!(o.init_rpc, Ok(Rpc::Result(_))) {
-            return Err(fail(
-                id,
-                format!("initialize failed: {}", describe_init(&o)),
-            ));
-        }
-        Ok((token, o.session))
+        self.session_with(id, Ok(token)).await
     }
 
     /// Like `session`, but with the given token (a `task_event` token for the task hook: a normal token must be REFUSED there).
@@ -566,6 +559,7 @@ impl Ctx {
             };
         }
         let params = json!({"name": name, "arguments": args, "_meta": meta()});
+        let guide = if id == "C18" { "5m, 5o" } else { "5m" };
         let r = match self
             .driver
             .call(&token, o.session.as_deref(), "tools/call", params)
@@ -576,7 +570,7 @@ impl Ctx {
                 Ok(d) => pass(id, format!("{what} token refused on tools/call of {name:?}: {d}")),
                 Err(d) => fail(
                     id,
-                    format!("{d}; a {what} token must not run a normal tool: refuse `purpose == \"{what}\"` on every other tools/call (guide 5m, 5o)"),
+                    format!("{d}; a {what} token must not run a normal tool: refuse `purpose == \"{what}\"` on every other tools/call (guide {guide})"),
                 ),
             },
         };
