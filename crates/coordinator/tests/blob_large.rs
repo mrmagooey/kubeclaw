@@ -334,25 +334,37 @@ async fn the_read_permit_is_released_after_each_large_read() {
 }
 
 #[tokio::test]
-async fn the_read_permit_lives_in_the_response_body_until_it_is_consumed_or_dropped() {
+async fn the_read_permit_lives_in_the_response_body_until_it_is_dropped() {
+    use tower::ServiceExt;
     let s = server(|b| b.with_large_attachment_max_bytes(64 * MIB)).await;
-    // Larger than the loopback socket buffers, so the server cannot finish sending while the client is not reading.
-    let large = store_blob(&s, 24 * MIB).await;
+    let large = store_blob(&s, OVER_INLINE).await;
+    let app = blob_router(s.state.clone());
+    let get = |app: axum::Router| {
+        let req = axum::http::Request::builder()
+            .uri(format!("/v1/blobs/{large}"))
+            .header("x-kubeclaw-instance", "chan")
+            .header("authorization", "Bearer secret")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        async move { app.oneshot(req).await.unwrap() }
+    };
+    // In-process and never polled: the bodies cannot be sent, so no socket buffer or timing is involved.
     let mut held = Vec::new();
     for _ in 0..MAX_LARGE_READS {
-        held.push(download(&s, &large).await); // headers only; the body stays unread
+        let r = get(app.clone()).await;
+        assert_eq!(r.status(), 200);
+        held.push(r);
     }
     assert_eq!(s.state.large_reads.available_permits(), 0, "every unread body still holds its permit");
-    let r = download(&s, &large).await;
-    assert_eq!(r.status(), 503, "the fifth large read is refused while four bodies are unsent");
-    assert_eq!(r.text().await.unwrap(), "too many concurrent large downloads");
+    let refused = get(app.clone()).await;
+    assert_eq!(refused.status(), 503, "the fifth large read is refused while four bodies are unsent");
+    let text = axum::body::to_bytes(refused.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(text, "too many concurrent large downloads");
     let first = held.remove(0);
-    assert_eq!(first.bytes().await.unwrap().len(), 24 * MIB);
-    let st = s.state.clone();
-    eventually("the permit of the consumed body", || st.large_reads.available_permits() == 1).await;
+    assert_eq!(axum::body::to_bytes(first.into_body(), usize::MAX).await.unwrap().len(), OVER_INLINE);
+    assert_eq!(s.state.large_reads.available_permits(), 1, "a consumed body returns its permit");
     drop(held.remove(0)); // abandoned, not consumed
-    let st = s.state.clone();
-    eventually("the permit of the dropped body", || st.large_reads.available_permits() == 2).await;
-    let r = download(&s, &large).await;
-    assert_eq!(r.status(), 200, "positive control: permits are back");
+    assert_eq!(s.state.large_reads.available_permits(), 2, "a dropped body returns its permit");
+    drop(held);
+    assert_eq!(s.state.large_reads.available_permits(), MAX_LARGE_READS);
 }

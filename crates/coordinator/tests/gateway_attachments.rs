@@ -689,22 +689,32 @@ async fn the_gateway_read_permit_is_released_after_each_large_read() {
 
 #[tokio::test]
 async fn the_gateway_read_permit_lives_in_the_response_body_until_it_is_dropped() {
+    use tower::ServiceExt;
     let gw = world().await;
-    let large = vec![5u8; 24 * 1024 * 1024];
+    let large = large_bytes();
     send(&gw, "conv", &sha("0123456789ab", 'c'), "large.pdf", "application/pdf", &large).await;
     let _live = gw.state.live_turns.register("t1").unwrap();
     let t = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
-    let url = format!("http://{}/v1/attachments/att_0123456789ab", gw.addr);
-    let fetch = || reqwest::Client::new().get(&url).header("x-kubeclaw-delegation", &t).send();
-    let held = fetch().await.unwrap(); // headers only; body unread
-    assert_eq!(held.status(), 200);
-    assert_eq!(gw.state.large_reads.available_permits(), kubeclaw_coordinator::blob::MAX_LARGE_READS - 1, "the unread body holds its permit");
-    drop(held);
-    for _ in 0..100 {
-        if gw.state.large_reads.available_permits() == kubeclaw_coordinator::blob::MAX_LARGE_READS {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    let app = router(gw.state.clone());
+    let max = kubeclaw_coordinator::blob::MAX_LARGE_READS;
+    // In-process and never polled: nothing is sent, so no socket buffer or timing is involved.
+    let mut held = Vec::new();
+    for i in 0..max {
+        let req = axum::http::Request::builder()
+            .uri("/v1/attachments/att_0123456789ab")
+            .header("x-kubeclaw-delegation", &t)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let r = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(r.status(), 200);
+        held.push(r);
+        assert_eq!(gw.state.large_reads.available_permits(), max - 1 - i, "each unread body holds its permit");
     }
-    panic!("the permit was not released after the body was dropped");
+    drop(held.pop());
+    assert_eq!(gw.state.large_reads.available_permits(), 1, "a dropped body returns its permit");
+    let first = held.remove(0);
+    assert_eq!(axum::body::to_bytes(first.into_body(), usize::MAX).await.unwrap().len(), large.len());
+    assert_eq!(gw.state.large_reads.available_permits(), 2, "a consumed body returns its permit");
+    drop(held);
+    assert_eq!(gw.state.large_reads.available_permits(), max);
 }

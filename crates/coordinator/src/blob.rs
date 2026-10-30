@@ -543,7 +543,7 @@ async fn fetch_blob(
     };
     // Only a blob above the inline cap takes a read permit (no queueing), held until the response owns the bytes; the size came from
     // the row above, so refusing never loads the blob.
-    let _large_permit = if row.size > MAX_ATTACHMENT_BYTES as i64 {
+    let large_permit = if row.size > MAX_ATTACHMENT_BYTES as i64 {
         match state.large_reads.clone().try_acquire_owned() {
             Ok(p) => Some(p),
             Err(_) => {
@@ -593,7 +593,7 @@ async fn fetch_blob(
             (X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
             (CACHE_CONTROL, "private, no-store".to_string()),
         ],
-        body_holding(bytes, _large_permit),
+        body_holding(bytes, large_permit),
     )
         .into_response()
 }

@@ -83,7 +83,7 @@ async fn run(state: &Arc<GatewayState>, handle: &str, headers: &HeaderMap) -> Re
     // Size first (the `bytea` is not read), so a refused large read never loads the blob.
     match attachment_handle::resolve_summary(&state.pool, conversation, handle).await {
         Ok(summary) => {
-            let _large_permit = match large_permit(state, summary.size) {
+            let large_permit = match large_permit(state, summary.size) {
                 Ok(p) => p,
                 Err(()) => return refuse_large(state, principal, &via, &resource).await,
             };
@@ -111,7 +111,7 @@ async fn run(state: &Arc<GatewayState>, handle: &str, headers: &HeaderMap) -> Re
                 tracing::error!(error = ?e, "writing an attachment allow audit row failed; serving nothing");
                 Reason::Internal
             })?;
-            Ok(success(row, _large_permit))
+            Ok(success(row, large_permit))
         }
         Err(ResolveError::NotFound) => {
             // C17: nothing is bound yet, but a TURN-mode token may name an attachment of its OWN turn's not-yet-persisted message.
@@ -198,7 +198,7 @@ async fn serve_pending(
             return Err(Reason::Internal);
         }
     };
-    let _large_permit = match large_permit(state, size) {
+    let large_permit = match large_permit(state, size) {
         Ok(p) => p,
         Err(()) => return refuse_large(state, principal, via, resource).await.map(Some),
     };
@@ -216,7 +216,7 @@ async fn serve_pending(
             tracing::error!(error = ?e, "writing an attachment allow audit row failed; serving nothing");
             Reason::Internal
         })?;
-    Ok(Some(success_parts(&item.mime, item.name.as_deref(), bytes, _large_permit)))
+    Ok(Some(success_parts(&item.mime, item.name.as_deref(), bytes, large_permit)))
 }
 
 fn success(row: AttachmentRow, permit: Option<tokio::sync::OwnedSemaphorePermit>) -> Response {
