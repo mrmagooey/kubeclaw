@@ -610,3 +610,25 @@ async fn the_same_bytes_attached_twice_are_both_withheld_when_the_hook_consumed_
     assert!(!has_image_block(req), "consumption is keyed by sha: both indices of identical bytes are withheld");
     assert_eq!(args_to(&w, &ep("att"))[0]["attachments"].as_array().unwrap().len(), 2, "the hook received both (control)");
 }
+
+#[tokio::test]
+async fn an_image_one_hook_consumed_is_withheld_even_though_another_hook_received_it_and_did_not_consume() {
+    let run = |consuming_meta: Option<Value>| async move {
+        let cap = mail_cap()
+            .with_endpoint_answer(&ep("eat"), ATT, ok(json!([])), consuming_meta)
+            .with_endpoint_answer(&ep("look"), ATT, ok(text("a red square")), None);
+        let w = world(
+            FakeLlm::scripted(vec![say_text("ok")]),
+            &[spec("eat", &[ATT], json!({})), spec("look", &[ATT], json!({}))],
+            cap,
+            |_| {},
+        )
+        .await;
+        let a = store_blob(&w, "image/png", b"\x89PNG\r\n\x1a\n-both").await;
+        say_with(&w, "c1", "t-1", "look", vec![a]).await.unwrap();
+        assert_eq!(args_to(&w, &ep("eat")).len() + args_to(&w, &ep("look")).len(), 2, "both hooks received it");
+        has_image_block(&w.llm.requests()[0])
+    };
+    assert!(run(None).await, "control: neither hook consumes, so the image stays inline");
+    assert!(!run(consumed()).await, "one consuming hook withholds the sha from the prompt");
+}

@@ -171,14 +171,19 @@ fn has_something_to_say(content: &serde_json::Value) -> bool {
     }
 }
 
-/// Whether a record answered `Ok` and consumed what it received: `_meta["kubeclaw/consumed"]` is exactly JSON `true`. Pure (no
-/// logging); `consumed_by` is the set form of this and the one place that logs.
+/// The raw `_meta["kubeclaw/consumed"]` value of a record that answered `Ok`; the one place the key is read. Any other outcome
+/// yields `None`: its meta is never consulted.
+fn consumed_value(r: &HookRecord) -> Option<&serde_json::Value> {
+    if r.outcome != HookOutcome::Ok {
+        return None;
+    }
+    r.meta.as_ref()?.get(CONSUMED_META_KEY)
+}
+
+/// Whether a record answered `Ok` and consumed what it received: the value is exactly JSON `true`. Pure (no logging);
+/// `consumed_by` is the set form of this and the one place that logs.
 fn consumed_flag(r: &HookRecord) -> bool {
-    r.outcome == HookOutcome::Ok
-        && r.meta
-            .as_ref()
-            .and_then(|m| m.get(CONSUMED_META_KEY))
-            .is_some_and(|v| v == &serde_json::Value::Bool(true))
+    consumed_value(r) == Some(&serde_json::Value::Bool(true))
 }
 
 /// Some record that satisfies `received` answered successfully AND either returned at least one MCP text block whose text is not
@@ -206,12 +211,7 @@ pub fn consumed_by(records: &[HookRecord]) -> std::collections::HashSet<usize> {
         if consumed_flag(r) {
             tracing::debug!(capability = %r.capability, indices = ?r.received, "attachment hook consumed what it received");
             out.extend(r.received.iter().copied());
-        } else if r.outcome == HookOutcome::Ok
-            && r.meta
-                .as_ref()
-                .and_then(|m| m.get(CONSUMED_META_KEY))
-                .is_some_and(|v| !v.is_boolean())
-        {
+        } else if consumed_value(r).is_some_and(|v| !v.is_boolean()) {
             tracing::warn!(capability = %r.capability, "kubeclaw/consumed is not a boolean; ignored");
         }
     }
