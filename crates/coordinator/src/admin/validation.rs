@@ -710,7 +710,8 @@ pub fn user_credentials_errors(names: &[String]) -> Vec<String> {
 /// must canonicalise to a hook the manifest declares and no two keys may canonicalise to the same hook; `budget_secs` only on the
 /// five turn-path hooks (pre, post, attachment, tool_result, reply) and `on_task_complete`; `include_result` only on
 /// `on_task_complete`; `on_error` (open|closed) only on `on_turn_pre`,
-/// `on_turn_reply` and `on_tool_result`; `include_content` only on `on_tool_result`; `include_metadata` only on `on_turn_post`; `mime` only on `on_attachment`, each entry `type/*` or `type/subtype` (lowercase, no whitespace, no
+/// `on_turn_reply` and `on_tool_result`; `include_content` only on `on_tool_result`; `include_metadata` only on `on_turn_post`; `by_handle` only on
+/// `on_attachment`; `mime` only on `on_attachment`, each entry `type/*` or `type/subtype` (lowercase, no whitespace, no
 /// parameters, not `*/*`). Duplicate MIME entries are accepted (see `dedupe_hook_mime`).
 pub fn hook_config_errors(
     hooks: &[String],

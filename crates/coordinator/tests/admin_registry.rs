@@ -3663,9 +3663,10 @@ async fn capability_by_handle_is_validated_per_hook_and_round_trips() {
         v["hook_config"] = hc;
         v
     };
-    for spelling in ["kubeclaw.on_attachment", "kubeclaw/on_attachment"] {
+    // the first PUT creates the capability (201); the second replaces it (200)
+    for (spelling, want) in [("kubeclaw.on_attachment", 201), ("kubeclaw/on_attachment", 200)] {
         let r = put(with(serde_json::json!([spelling]), serde_json::json!({spelling: {"by_handle": true}}))).await;
-        assert!(r.status() == 201 || r.status() == 200, "{spelling}: {}", r.status());
+        assert_eq!(r.status(), want, "{spelling}");
         let stored: serde_json::Value = sqlx::query_scalar("SELECT hook_config FROM capability_manifest WHERE name = 'echo'")
             .fetch_one(&pool)
             .await
