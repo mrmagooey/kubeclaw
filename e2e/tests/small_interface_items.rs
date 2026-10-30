@@ -106,7 +106,7 @@ impl Restore {
         for sql in [
             format!("DELETE FROM conversation WHERE channel_instance_id = '{CHANNEL}'"),
             format!("DELETE FROM authz_audit WHERE resource LIKE 'attachment:{CHANNEL}:%'"),
-            "DELETE FROM capability_manifest WHERE name = 'sii-probe'".to_string(),
+            "DELETE FROM capability_manifest WHERE name = 'sii_probe'".to_string(),
             self.echo_sql.clone(),
         ] {
             if let Err(e) = psql_scalar(&sql) {
@@ -125,7 +125,12 @@ impl Drop for Restore {
 }
 
 struct Suite {
-    adapter: ChannelHttpProcess,
+    /// Replaced after any 413: the coordinator answers an over-limit upload before reading the body, which kills the adapter's blob
+    /// port-forward (connection refused on every later upload), so the next request would 502 for a reason unrelated to the product.
+    adapter: std::cell::RefCell<Option<ChannelHttpProcess>>,
+    binary: std::path::PathBuf,
+    credential_file: std::path::PathBuf,
+    coord_url: String,
     fake_llm_pf: PortForward,
     _coord_pf: PortForward,
     _restore: Restore,
@@ -157,9 +162,10 @@ impl Suite {
         let credential_file = write_temp_credential("small-interface-items", &credential);
         let binary = channel_http_binary()?;
         let coord_pf = PortForward::start("coordinator", 9000)?;
-        let adapter = ChannelHttpProcess::start(&binary, &format!("http://127.0.0.1:{}", coord_pf.local_port), CHANNEL, &credential_file)?;
+        let coord_url = format!("http://127.0.0.1:{}", coord_pf.local_port);
+        let adapter = ChannelHttpProcess::start(&binary, &coord_url, CHANNEL, &credential_file)?;
         let fake_llm_pf = PortForward::start("fake-llm", 8080)?;
-        Ok(Suite { adapter, fake_llm_pf, _coord_pf: coord_pf, _restore: restore, _serial: serial })
+        Ok(Suite { adapter: std::cell::RefCell::new(Some(adapter)), binary, credential_file, coord_url, fake_llm_pf, _coord_pf: coord_pf, _restore: restore, _serial: serial })
     }
 
     /// One user message, optionally with one attachment `(mime, name, bytes)`; the raw status and SSE body.
@@ -168,14 +174,21 @@ impl Suite {
         if let Some((mime, name, bytes)) = attachment {
             body["attachments"] = json!([{"mime": mime, "name": name, "data_base64": b64(bytes)}]);
         }
+        let addr = self.adapter.borrow().as_ref().expect("adapter").http_addr.clone();
         let resp = reqwest::blocking::Client::new()
-            .post(format!("http://{}/message", self.adapter.http_addr))
+            .post(format!("http://{addr}/message"))
             .json(&body)
             .timeout(Duration::from_secs(300))
             .send()
             .context("POST /message")?;
         let status = resp.status().as_u16();
-        Ok((status, resp.text().context("reading the /message body")?))
+        let text = resp.text().context("reading the /message body")?;
+        if status == 413 {
+            // drop the old adapter (and its dead blob port-forward) before the replacement registers
+            *self.adapter.borrow_mut() = None;
+            *self.adapter.borrow_mut() = Some(ChannelHttpProcess::start(&self.binary, &self.coord_url, CHANNEL, &self.credential_file)?);
+        }
+        Ok((status, text))
     }
 
     /// The `done` event of a successful turn.
@@ -255,6 +268,8 @@ fn a_large_pdf_reaches_the_hook_by_handle_and_the_hook_fetches_it_during_its_cal
     // 1. The tier is on, but no registered capability opted in with by_handle: refused at upload, nothing stored.
     let s = Suite::start(Some(LARGE_CEILING), &[ON_ATT], json!({ON_ATT: {"mime": ["application/pdf", "image/*"]}}))?;
     let conv = unique("sii-large");
+    // the unhandled-item test uploads these same bytes (stored, then refused at layer 2): clear that blob so the zero below is this refusal's own
+    psql_scalar(&format!("DELETE FROM blob WHERE channel_instance_id = '{CHANNEL}' AND sha256 = '{sha}'"))?;
     let (status, body) = s.post(&conv, "here is the report", Some(("application/pdf", "report.pdf", &bytes)))?;
     ensure!(status == 413 && body.contains("attachment exceeds the 5242880-byte ceiling"), "no by_handle capability: {status} {body}");
     ensure!(psql_scalar(&format!("SELECT count(*) FROM blob WHERE sha256 = '{sha}'"))?.trim() == "0", "nothing was stored for the refused upload");
@@ -302,8 +317,8 @@ fn with_the_tier_off_a_large_upload_is_413_even_with_an_opted_in_capability() ->
 }
 
 fn drop_probe() {
-    if let Err(e) = psql_scalar("DELETE FROM capability_manifest WHERE name = 'sii-probe'") {
-        eprintln!("small_interface_items: dropping sii-probe failed: {e:#}");
+    if let Err(e) = psql_scalar("DELETE FROM capability_manifest WHERE name = 'sii_probe'") {
+        eprintln!("small_interface_items: dropping sii_probe failed: {e:#}");
     }
 }
 /// Removes the throwaway probe capability the admin test registers, pass or fail.
@@ -323,7 +338,7 @@ fn the_admin_put_accepts_by_handle_on_on_attachment_and_refuses_it_elsewhere_wit
     let _cleanup = ProbeCleanup; // also drops a probe left by a killed run
     drop_probe();
     let manifest = |hook: &str, cfg: Value| {
-        json!({"name": "sii-probe", "image": format!("registry.example/sii-probe@sha256:{}", "0".repeat(64)), "endpoint": ECHO_ENDPOINT,
+        json!({"name": "sii_probe", "image": format!("registry.example/sii_probe@sha256:{}", "0".repeat(64)), "endpoint": ECHO_ENDPOINT,
                "credentials": [], "hooks": [hook], "hook_config": {hook: cfg}})
     };
     let put = |m: &Value| -> Result<(bool, String, String)> {
@@ -341,7 +356,7 @@ fn the_admin_put_accepts_by_handle_on_on_attachment_and_refuses_it_elsewhere_wit
     );
     let (ok, _out, err) = put(&manifest("kubeclaw.on_attachment", json!({"by_handle": true})))?;
     ensure!(ok, "by_handle on on_attachment is accepted: {err}");
-    let stored = admin.json(&["registry", "get", "capability", "--name", "sii-probe"])?;
+    let stored = admin.json(&["registry", "get", "capability", "--name", "sii_probe"])?;
     ensure!(stored["hook_config"]["kubeclaw.on_attachment"]["by_handle"] == true, "round-trips: {stored}");
     Ok(())
 }
