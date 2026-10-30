@@ -16,13 +16,6 @@ fn assert_mentions(name: &str, doc: &str, needles: &[&str]) {
     let missing: Vec<&&str> = needles.iter().filter(|n| !doc.contains(**n)).collect();
     assert!(missing.is_empty(), "{name} does not mention: {missing:?}");
 }
-/// The text from `start` up to the next `## ` heading (or the end).
-fn section<'a>(doc: &'a str, start: &str) -> &'a str {
-    let at = doc.find(start).unwrap_or_else(|| panic!("no section starting {start:?}"));
-    let rest = &doc[at + start.len()..];
-    &doc[at..at + start.len() + rest.find(" ## ").unwrap_or(rest.len())]
-}
-
 const GUIDE: &str = "docs/capability-author-guide.md";
 
 #[test]
@@ -38,6 +31,7 @@ fn the_author_guide_documents_citations_consume_and_large_attachments() {
         "hook_config by_handle is only allowed on kubeclaw.on_attachment, not {hook}",
         "admin registry hook by_handle widened",
         "exactly one of `data` and `handle` is present",
+        "`att_` plus 12 lowercase hex characters",
         "**Large attachments.**",
         "`KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES`",
         "a hook that did not set `by_handle` never receives it",
@@ -72,6 +66,8 @@ fn the_other_guides_and_install_document_the_same_contract() {
     ]);
     assert_mentions("adapter guide", &read_norm("docs/channel-adapter-guide.md"), &[
         "Links may come from tools and from hooks",
+        "at most 2 large uploads run at once",
+        "(`too many concurrent large uploads`); retry with backoff",
         "even then an upload above 5 MiB can still be refused with a `413`",
         "attachment exceeds the <n>-byte ceiling",
         "`too many concurrent large uploads`",
@@ -88,7 +84,10 @@ fn the_other_guides_and_install_document_the_same_contract() {
         "16 x 5 MiB + 2 x 64 MiB",
         "about 2-3x its body at worst",
         "about 4.5 Mbit/s",
-        "can hold one of the 2 large-upload permits for up to the 120 second timeout",
+        "a slow client can hold one of the 2 large-upload permits for the whole timeout",
+        "`5242880` and `67108864`",
+        "WHERE hooks && ARRAY['kubeclaw.on_attachment','kubeclaw/on_attachment']",
+        "-> 'by_handle' = 'true'::jsonb",
         "not a chunked or resumable protocol",
         "ingress and proxy body limits are yours to raise",
         "no upload quota exists (project risk 84)",
