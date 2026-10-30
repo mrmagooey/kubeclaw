@@ -68,6 +68,16 @@ patches:
         value:
           name: KUBECLAW_OIDC_CLOCK_SKEW_SECS
           value: "5"
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES
+          value: "8388608"
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_MAX_OUTPUT_TOKENS
+          value: "3000"
   - path: broker-egress-patch.yaml
     target:
       kind: NetworkPolicy

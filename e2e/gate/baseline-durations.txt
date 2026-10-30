@@ -109,3 +109,5 @@
 1.00 docs_tool_pod_small 4
 1.00 docs_attachment_hook_contract 7
 1.00 docs_attachment_handles 6
+300.00 small_interface_items 9 provisional
+2.00 docs_small_interface_items 3 provisional
