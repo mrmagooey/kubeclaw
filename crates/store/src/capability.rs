@@ -63,6 +63,11 @@ impl CapabilityRow {
     pub fn hook_include_metadata(&self, kind: crate::hook_names::HookKind) -> bool {
         crate::hook_config::include_metadata_for(&self.hook_config, kind)
     }
+
+    /// Whether this capability's `on_attachment` opted in to large attachments (`by_handle`).
+    pub fn hook_by_handle(&self, kind: crate::hook_names::HookKind) -> bool {
+        crate::hook_config::by_handle_for(&self.hook_config, kind)
+    }
 }
 
 /// (name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config, approval_tools)
@@ -168,5 +173,14 @@ mod tests {
         assert!(!row(&["Echo"]).approval_gated("echo"));
         assert!(!row(&["echo"]).approval_gated("Echo"));
         assert!(!row(&[]).approval_gated("echo"));
+    }
+
+    #[test]
+    fn hook_by_handle_reads_the_rows_own_on_attachment_entry() {
+        use crate::hook_names::HookKind;
+        let mut r = row(&[]);
+        assert!(!r.hook_by_handle(HookKind::OnAttachment));
+        r.hook_config = crate::hook_config::hook_config_from_db("capability", "c", serde_json::json!({"kubeclaw/on_attachment": {"by_handle": true}}));
+        assert!(r.hook_by_handle(HookKind::OnAttachment) && !r.hook_by_handle(HookKind::OnTurnPre));
     }
 }

@@ -37,7 +37,8 @@
           "on_error": { "type": "string", "description": "on_turn_pre, on_turn_reply and on_tool_result only: \"open\" or \"closed\" (default open on on_turn_pre, closed on on_tool_result and on_turn_reply). Checked at PUT by hook_config_errors." },
           "include_content": { "type": "boolean", "description": "on_tool_result only: send the raw result content to the hook." },
           "include_metadata": { "type": "boolean", "description": "on_turn_post only: send the turn's tool and usage metadata (names, outcomes, durations, token counts; never arguments, results or text) to the hook." },
-          "include_result": { "type": "boolean", "description": "on_task_complete only: send the finished task's result text (at most 16,000 characters) to the hook. Checked at PUT by hook_config_errors." }
+          "include_result": { "type": "boolean", "description": "on_task_complete only: send the finished task's result text (at most 16,000 characters) to the hook. Checked at PUT by hook_config_errors." },
+          "by_handle": { "type": "boolean", "description": "on_attachment only: also send attachments above 5 MiB, as a handle without data, so the capability fetches them from GET /v1/attachments/:handle. Checked at PUT by hook_config_errors." }
         }
       }
     },
