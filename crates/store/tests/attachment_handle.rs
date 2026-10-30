@@ -1,7 +1,7 @@
 //! Attachment handles (docs/specs/2026-10-28-v2-attachment-handles.md A1, 4.1): derived from `blob.sha256`, resolved only
 //! inside ONE conversation through `message_attachment` JOIN `message`.
 use kubeclaw_store::attachment::{insert_blob, store_outbound_attachments, NewOutboundBlob};
-use kubeclaw_store::attachment_handle::{handle_for, list, resolve, ResolveError, LIST_MAX};
+use kubeclaw_store::attachment_handle::{handle_for, list, resolve, resolve_summary, ResolveError, LIST_MAX};
 use kubeclaw_store::conversation::{
     append_message, append_user_message_with_attachments, erase, load_or_create_conversation,
     ConversationId,
@@ -221,4 +221,30 @@ async fn an_assistant_sent_file_is_resolvable_with_no_name() {
     .unwrap();
     let row = resolve(&pool, conv, &handle_for(&digest)).await.unwrap();
     assert_eq!((row.summary.name, row.summary.message_id, row.bytes), (None, msg, bytes));
+}
+
+#[tokio::test]
+async fn resolve_summary_is_resolve_without_the_bytes_and_shares_its_errors() {
+    let (pool, _g) = pool_with_instances(&["chan-a"]).await;
+    let conv = load_or_create_conversation(&pool, "chan-a", "room").await.unwrap();
+    let other = load_or_create_conversation(&pool, "chan-a", "other-room").await.unwrap();
+    let s = sha("0123456789ab", 'c');
+    send(&pool, conv, "chan-a", &s, "report.pdf", "application/pdf", b"%PDF-one").await;
+    let full = resolve(&pool, conv, "att_0123456789ab").await.unwrap();
+    let sum = resolve_summary(&pool, conv, "att_0123456789ab").await.unwrap();
+    assert_eq!(sum, full.summary, "the same summary, no bytes");
+    // a 6 MiB blob (migration 0059) reports its size without the caller ever holding the bytes
+    let big = sha("fedcba987654", 'd');
+    let bytes = vec![5u8; 6 * 1024 * 1024];
+    send(&pool, conv, "chan-a", &big, "big.pdf", "application/pdf", &bytes).await;
+    let sum = resolve_summary(&pool, conv, &handle_for(&big)).await.unwrap();
+    assert_eq!((sum.size, sum.name.as_deref()), (6 * 1024 * 1024, Some("big.pdf")));
+    // the errors are resolve's: malformed, unknown, another conversation, ambiguous
+    for bad in ["nope", "att_ffffffffffff", "ATT_0123456789AB"] {
+        assert!(matches!(resolve_summary(&pool, conv, bad).await, Err(ResolveError::NotFound)), "{bad}");
+    }
+    assert!(matches!(resolve_summary(&pool, other, "att_0123456789ab").await, Err(ResolveError::NotFound)));
+    send(&pool, conv, "chan-a", &sha("0123456789ab", 'e'), "twin.pdf", "application/pdf", b"%PDF-two").await;
+    assert!(matches!(resolve_summary(&pool, conv, "att_0123456789ab").await, Err(ResolveError::Ambiguous)));
+    assert!(matches!(resolve(&pool, conv, "att_0123456789ab").await, Err(ResolveError::Ambiguous)), "resolve agrees (control)");
 }

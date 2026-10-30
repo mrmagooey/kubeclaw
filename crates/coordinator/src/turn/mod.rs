@@ -432,6 +432,12 @@ pub struct TurnDeps {
     pub services: Arc<crate::secrets::resolve::ServiceContext>,
 }
 
+/// C13: whether a stored blob is inline-size. Large is a property of the ROW (`size > MAX_ATTACHMENT_BYTES`), not of the current setting:
+/// a blob stored while the large tier was on stays large if the tier is switched off.
+pub(crate) fn is_inline(b: &kubeclaw_store::attachment::BlobRow) -> bool {
+    b.size <= crate::blob::MAX_ATTACHMENT_BYTES as i64
+}
+
 /// G5a follow-up (spec 4.1): the documents this turn sends to the model natively, as indices into `owned`. A document some
 /// capability that RECEIVED it answered with non-blank text (`hooks::document_covered`) stays text; otherwise the provider
 /// must read its type (`supports`) or the whole message is refused. In index order, so the first unreadable one decides.
@@ -444,6 +450,9 @@ fn native_document_indices(
     for (index, b) in owned.iter().enumerate() {
         if crate::blob::attachment_kind(&b.mime) != Some(crate::blob::AttachmentKind::Document) {
             continue;
+        }
+        if !is_inline(b) {
+            continue; // a large document is never native
         }
         if hooks::document_covered(records, index) {
             continue;
@@ -472,26 +481,39 @@ fn attachment_descriptors(
             tracing::warn!(index, mime = %b.mime, "attachment MIME has no kind (legacy row); not sent to hooks");
             continue;
         };
-        let data = resolved.get(&b.sha256).ok_or_else(|| {
-            anyhow::anyhow!(
-                "attachment sha256={} (index {index}) missing from the resolved set",
-                b.sha256
-            )
-        })?;
-        let mut block = serde_json::json!({
-            "type": kind.hook_type(),
-            "data": data,
-            "mimeType": b.mime,
-            "index": index,
-            "sha256": b.sha256,
-            "size": b.size,
-        });
+        let large = !is_inline(b);
+        let mut block = if large {
+            serde_json::json!({
+                "type": kind.hook_type(),
+                "handle": kubeclaw_store::attachment_handle::handle_for(&b.sha256),
+                "mimeType": b.mime,
+                "index": index,
+                "sha256": b.sha256,
+                "size": b.size,
+            })
+        } else {
+            let data = resolved.get(&b.sha256).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "attachment sha256={} (index {index}) missing from the resolved set",
+                    b.sha256
+                )
+            })?;
+            serde_json::json!({
+                "type": kind.hook_type(),
+                "data": data,
+                "mimeType": b.mime,
+                "index": index,
+                "sha256": b.sha256,
+                "size": b.size,
+            })
+        };
         if let Some(n) = names.get(&b.sha256) {
             block["name"] = serde_json::json!(n);
         }
         out.push(hooks::AttachmentDescriptor {
             mime: b.mime.clone(),
             block,
+            large,
         });
     }
     Ok(out)
@@ -1958,7 +1980,8 @@ async fn run_turn_body(
     // current-turn image resolution (in build_prompt) -- never read from
     // the blob store twice for the same turn.
     let mut resolved: HashMap<String, String> = HashMap::new();
-    for blob in &owned_blobs {
+    // A large blob is never loaded: no entry in `resolved`, label and handle only (docs/specs/2026-10-29-v2-small-interface-items.md 6.3).
+    for blob in owned_blobs.iter().filter(|b| is_inline(b)) {
         let bytes = kubeclaw_store::attachment::fetch_blob_bytes(
             &deps.pool,
             &ctx.channel_instance,
@@ -2077,6 +2100,17 @@ async fn run_turn_body(
         });
         if has_audio && !hooks::audio_covered(&records) {
             return Err(AudioTranscriptionUnavailable.into());
+        }
+        // C7 layer 2: a large item no hook handled (text or consume) fails the turn before the user row exists. Checked after audio
+        // so uncovered large audio reports the transcript error. The name and size never go to the log or the wire.
+        if let Some(index) = owned_blobs
+            .iter()
+            .enumerate()
+            .find(|(i, b)| !is_inline(b) && !hooks::item_covered(&records, *i))
+            .map(|(i, _)| i)
+        {
+            tracing::warn!(index, "large attachment not handled by any on_attachment hook");
+            return Err(AttachmentTooLargeUnhandled.into());
         }
         // G5a follow-up: per document. A covered document stays text; an uncovered one the provider can read goes to the
         // model natively; any other refuses the whole message. Then the native budget (5.2). All before the user row.
@@ -2585,6 +2619,8 @@ fn wire_error_text(err: &anyhow::Error) -> String {
     } else if err.downcast_ref::<DocumentTooLargeForModel>().is_some() {
         // Static, actionable, free of user content (no filename or size).
         DocumentTooLargeForModel.to_string()
+    } else if err.downcast_ref::<AttachmentTooLargeUnhandled>().is_some() {
+        AttachmentTooLargeUnhandled.to_string()
     } else if err.downcast_ref::<AttachmentsTooLarge>().is_some() {
         AttachmentsTooLarge.to_string()
     } else if err.downcast_ref::<AttachmentNotOwned>().is_some() {
@@ -3071,6 +3107,20 @@ impl std::fmt::Display for DocumentTooLargeForModel {
 }
 
 impl std::error::Error for DocumentTooLargeForModel {}
+
+/// C7 layer 2: a large attachment (above 5 MiB) that no `on_attachment` hook which received it covered (non-blank text) or consumed.
+/// The model never sees a large item's bytes and nothing else can process it, so the message is refused before it is persisted.
+/// Static, actionable and free of user content: no filename, no size.
+#[derive(Debug)]
+pub struct AttachmentTooLargeUnhandled;
+
+impl std::fmt::Display for AttachmentTooLargeUnhandled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "This file is too large to process here.")
+    }
+}
+
+impl std::error::Error for AttachmentTooLargeUnhandled {}
 
 /// G5a follow-up (spec 6.1): an `on_attachment` capability's payload exceeded `hooks::MAX_INLINE_CONTENT_BYTES`. `on_attachment`
 /// is always fail-closed, so this covers every kind. The capability name, hook spelling and byte count go to the log
@@ -3990,8 +4040,8 @@ mod end_path_tests {
 #[cfg(test)]
 mod attachment_block_tests {
     use super::{
-        attachment_block, attachment_descriptors, hooks, inbound_names, native_document_indices,
-        AttachmentRef,
+        attachment_block, attachment_descriptors, hooks, inbound_names, is_inline, native_document_indices,
+        wire_error_text, AttachmentRef, AttachmentTooLargeUnhandled,
     };
     use std::collections::HashMap;
 
@@ -4002,6 +4052,56 @@ mod attachment_block_tests {
             mime: mime.into(),
             size,
         }
+    }
+
+    fn big(sha: &str, mime: &str) -> kubeclaw_store::attachment::BlobRow {
+        blob(sha, mime, crate::blob::MAX_ATTACHMENT_BYTES as i64 + 1)
+    }
+
+    #[test]
+    fn a_blob_is_inline_up_to_exactly_5_mib_and_large_by_its_row_above() {
+        let at = blob("aa", "image/png", crate::blob::MAX_ATTACHMENT_BYTES as i64);
+        assert!(is_inline(&at), "exactly 5 MiB is not large");
+        assert!(!is_inline(&big("bb", "application/pdf")), "one byte over is large, whatever the current setting is");
+        assert!(is_inline(&blob("cc", "image/png", 1)));
+    }
+
+    #[test]
+    fn a_large_descriptor_has_a_handle_and_no_data_and_a_small_one_keeps_data_and_has_no_handle() {
+        let sha_big = "0123456789ab".repeat(5) + "0123";
+        let sha_small = "ab".repeat(32);
+        let owned = vec![big(&sha_big, "application/pdf"), blob(&sha_small, "image/png", 3)];
+        // the large blob is deliberately ABSENT from `resolved` (the loop never loads it): descriptors must not error on that
+        let resolved = HashMap::from([(sha_small.clone(), "QUJD".to_string())]);
+        let names = HashMap::from([(sha_big.clone(), "big.pdf".to_string())]);
+        let d = attachment_descriptors(&owned, &resolved, &names).unwrap();
+        assert!(d[0].large && !d[1].large);
+        let mut keys: Vec<&str> = d[0].block.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["handle", "index", "mimeType", "name", "sha256", "size", "type"], "no `data`");
+        assert_eq!(d[0].block["handle"], kubeclaw_store::attachment_handle::handle_for(&sha_big));
+        assert_eq!((d[0].block["type"].as_str(), d[0].block["index"].as_u64()), (Some("document"), Some(0)));
+        assert_eq!(d[0].block["size"], crate::blob::MAX_ATTACHMENT_BYTES as i64 + 1);
+        assert_eq!((d[1].block["data"].as_str(), d[1].block.get("handle")), (Some("QUJD"), None));
+        // both validate against the schema, which now takes data XOR handle
+        for x in &d {
+            kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnAttachmentArgs, &serde_json::json!({"attachments": [x.block.clone()]})).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_unhandled_large_item_text_is_exact_and_reaches_the_wire_untouched() {
+        assert_eq!(AttachmentTooLargeUnhandled.to_string(), "This file is too large to process here.");
+        let err: anyhow::Error = AttachmentTooLargeUnhandled.into();
+        assert_eq!(wire_error_text(&err), "This file is too large to process here.");
+        assert_ne!(wire_error_text(&anyhow::anyhow!("boom")), AttachmentTooLargeUnhandled.to_string(), "control: other errors stay generic");
+    }
+
+    #[test]
+    fn a_large_document_is_never_a_native_document() {
+        let owned = vec![big("pdf1", "application/pdf"), blob("pdf2", "application/pdf", 10)];
+        let got = native_document_indices(&owned, &[], |m| m == "application/pdf").unwrap();
+        assert_eq!(got, vec![1], "only the inline PDF is sent natively");
     }
 
     #[test]

@@ -633,3 +633,277 @@ async fn an_image_one_hook_consumed_is_withheld_even_though_another_hook_receive
     assert!(run(None).await, "control: neither hook consumes, so the image stays inline");
     assert!(!run(consumed()).await, "one consuming hook withholds the sha from the prompt");
 }
+
+// ======================================================================= C: large by-handle items
+
+const MIB: usize = 1024 * 1024;
+
+/// `bytes` (a deterministic body just over 5 MiB) stored as a blob of `CHAN`; the harness DB has migration 0059.
+fn large_body(seed: u8) -> Vec<u8> {
+    vec![seed; 5 * MIB + 1]
+}
+fn by_handle_cfg() -> Value {
+    json!({ATT: {"by_handle": true}})
+}
+/// By-handle AND a PDF filter: with no filter a large PDF is never sent (an absent filter means images and audio only).
+fn by_handle_pdf_cfg() -> Value {
+    json!({ATT: {"by_handle": true, "mime": ["application/pdf"]}})
+}
+fn extractor(hook_config: Value) -> CapSpec {
+    // `uses.attachments` so the hook call carries a delegation it can fetch with (the e2e uses it; here the fake never fetches)
+    CapSpec { name: "ex", hooks: &[ATT], hook_config, uses: json!({"llm": false, "capabilities": [], "attachments": true}) }
+}
+fn the_unhandled_text() -> String {
+    kubeclaw_coordinator::turn::AttachmentTooLargeUnhandled.to_string()
+}
+fn first_att_arg(w: &W, who: &str) -> Value {
+    args_to(w, &ep(who))[0]["attachments"][0].clone()
+}
+
+#[tokio::test]
+async fn an_opted_in_hook_gets_a_handle_without_data_and_its_text_handles_the_item() {
+    let body = large_body(1);
+    let cap = mail_cap().with_endpoint_answer(&ep("ex"), ATT, ok(text("a 6 MiB report about leave")), None);
+    let w = world(FakeLlm::scripted(vec![say_text("ok")]).with_documents(), &[extractor(json!({ATT: {"by_handle": true, "mime": ["application/pdf"]}}))], cap, |_| {}).await;
+    let a = store_blob_named(&w, "application/pdf", &body, "report.pdf").await;
+    say_with(&w, "c1", "t-1", "summarise", vec![a.clone()]).await.unwrap();
+    let got = first_att_arg(&w, "ex");
+    assert_eq!(got["type"], "document");
+    assert_eq!(got["handle"], kubeclaw_store::attachment_handle::handle_for(&a.sha256));
+    assert!(got.get("data").is_none(), "no bytes in the hook call: {got}");
+    assert_eq!((got["index"].as_u64(), got["size"].as_u64(), got["name"].as_str()), (Some(0), Some(body.len() as u64), Some("report.pdf")));
+    assert_eq!(got["sha256"], a.sha256);
+    // handled: the turn succeeds, the model request carries the hook text and the label only: no document block, no bytes
+    assert!(w.sink.last_end().1.is_none());
+    let wire = serde_json::to_string(&w.llm.requests()[0].messages).unwrap();
+    assert!(wire.contains("a 6 MiB report about leave") && wire.contains("[attachment att_"), "{}", &wire[..wire.len().min(400)]);
+    assert!(!wire.contains("kubeclaw_document") && wire.len() < 10_000, "the model never sees a large item's bytes ({} wire bytes)", wire.len());
+    // the user row is persisted with the label (a later turn can list/read it)
+    assert!(rows(&w, "user").await.join("").contains(&a.sha256));
+}
+
+#[tokio::test]
+async fn a_hook_that_did_not_opt_in_or_whose_filter_does_not_match_is_not_called_for_a_large_item() {
+    // not opted in: no call, and with no other hook the turn is refused with the fixed text and nothing is persisted
+    let cap = mail_cap().with_endpoint_answer(&ep("ex"), ATT, ok(text("should never run")), None);
+    let w = world(FakeLlm::scripted(vec![say_text("never")]), &[extractor(json!({ATT: {"mime": ["application/pdf"]}}))], cap, |_| {}).await;
+    let a = store_blob(&w, "application/pdf", &large_body(2)).await;
+    say_with(&w, "c1", "t-1", "go", vec![a]).await.unwrap();
+    assert!(args_to(&w, &ep("ex")).is_empty(), "a non-opted hook never sees a large item");
+    assert_eq!(w.sink.last_end().1.as_deref(), Some(the_unhandled_text().as_str()));
+    assert!(rows(&w, "user").await.is_empty(), "the refused message never reaches the history");
+    assert!(w.llm.requests().is_empty());
+    // opted in but the filter does not admit the type: not called either (control: the same row IS called for a matching type below)
+    let cap = mail_cap().with_endpoint_answer(&ep("ex"), ATT, ok(text("x")), None);
+    let w = world(FakeLlm::scripted(vec![say_text("never")]), &[extractor(json!({ATT: {"by_handle": true, "mime": ["image/*"]}}))], cap, |_| {}).await;
+    let a = store_blob(&w, "application/pdf", &large_body(3)).await;
+    say_with(&w, "c1", "t-1", "go", vec![a]).await.unwrap();
+    assert!(args_to(&w, &ep("ex")).is_empty());
+    assert_eq!(w.sink.last_end().1.as_deref(), Some(the_unhandled_text().as_str()));
+    let cap = mail_cap().with_endpoint_answer(&ep("ex"), ATT, ok(text("x")), None);
+    let w = world(FakeLlm::scripted(vec![say_text("ok")]), &[extractor(json!({ATT: {"by_handle": true, "mime": ["image/*"]}}))], cap, |_| {}).await;
+    let a = store_blob(&w, "image/png", &large_body(4)).await;
+    say_with(&w, "c1", "t-1", "go", vec![a]).await.unwrap();
+    assert_eq!(args_to(&w, &ep("ex")).len(), 1, "control: a matching large image is sent");
+}
+
+#[tokio::test]
+async fn a_large_item_nobody_handled_fails_typed_and_consume_or_text_handles_it_but_an_error_fails_closed() {
+    for (answer, meta, handled) in [
+        (ok(json!([])), None, false),
+        (ok(text("   ")), None, false),
+        (ok(json!([])), Some(json!({"kubeclaw/consumed": true})), true),
+        (ok(json!([])), Some(json!({"kubeclaw/consumed": "true"})), false),
+        (ok(text("words")), None, true),
+    ] {
+        let cap = mail_cap().with_endpoint_answer(&ep("ex"), ATT, answer, meta.clone());
+        let w = world(FakeLlm::scripted(vec![say_text("ok")]), &[extractor(by_handle_cfg())], cap, |_| {}).await;
+        let a = store_blob(&w, "image/png", &large_body(5)).await;
+        say_with(&w, "c1", "t-1", "go", vec![a]).await.unwrap();
+        let (_, error, _) = w.sink.last_end();
+        assert_eq!(error.is_none(), handled, "{meta:?}: {error:?}");
+        if !handled {
+            assert_eq!(error.as_deref(), Some(the_unhandled_text().as_str()));
+            assert!(rows(&w, "user").await.is_empty() && w.llm.requests().is_empty());
+        }
+    }
+    // an isError result fails closed like any on_attachment, with the generic error, not the unhandled text
+    let failing = CallResult { content: json!([]), is_error: true };
+    let cap = mail_cap().with_endpoint_answer(&ep("ex"), ATT, failing, Some(json!({"kubeclaw/consumed": true})));
+    let w = world(FakeLlm::scripted(vec![say_text("never")]), &[extractor(by_handle_cfg())], cap, |_| {}).await;
+    let a = store_blob(&w, "image/png", &large_body(6)).await;
+    say_with(&w, "c1", "t-1", "go", vec![a]).await.unwrap();
+    let error = w.sink.last_end().1.expect("fails closed");
+    assert_ne!(error, the_unhandled_text());
+    assert!(w.llm.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_large_audio_needs_its_transcript_and_the_audio_error_wins_when_there_is_none() {
+    let with_text = mail_cap().with_endpoint_answer(&ep("ex"), ATT, ok(text("hello world transcript")), None);
+    let w = world(FakeLlm::scripted(vec![say_text("ok")]), &[extractor(by_handle_cfg())], with_text, |_| {}).await;
+    let wav = store_blob(&w, "audio/wav", &large_body(7)).await;
+    say_with(&w, "c1", "t-1", "listen", vec![wav]).await.unwrap();
+    assert!(w.sink.last_end().1.is_none());
+    assert_eq!(first_att_arg(&w, "ex")["type"], "audio");
+    let none = mail_cap().with_endpoint_answer(&ep("ex"), ATT, ok(json!([])), None);
+    let w = world(FakeLlm::scripted(vec![say_text("never")]), &[extractor(by_handle_cfg())], none, |_| {}).await;
+    let wav = store_blob(&w, "audio/wav", &large_body(8)).await;
+    say_with(&w, "c1", "t-1", "listen", vec![wav]).await.unwrap();
+    assert_eq!(w.sink.last_end().1.as_deref(), Some(kubeclaw_coordinator::turn::AudioTranscriptionUnavailable.to_string().as_str()), "the audio check runs first");
+}
+
+#[tokio::test]
+async fn a_small_image_beside_a_large_pdf_still_goes_inline_and_indices_stay_the_inbound_positions() {
+    let cap = mail_cap().with_endpoint_answer(&ep("ex"), ATT, ok(text("pdf summary")), None);
+    let w = world(FakeLlm::scripted(vec![say_text("ok")]), &[extractor(json!({ATT: {"by_handle": true, "mime": ["application/pdf", "image/*"]}}))], cap, |_| {}).await;
+    let img = store_blob(&w, "image/png", b"\x89PNG\r\n\x1a\n-small").await;
+    let pdf = store_blob(&w, "application/pdf", &large_body(9)).await;
+    say_with(&w, "c1", "t-1", "both", vec![img.clone(), pdf.clone()]).await.unwrap();
+    let req = &w.llm.requests()[0];
+    assert!(has_image_block(req), "the small image is inline (positive control for the probe)");
+    let attachments = args_to(&w, &ep("ex"))[0]["attachments"].as_array().unwrap().clone();
+    assert_eq!(attachments.len(), 2, "one hook receives both kinds");
+    assert_eq!((attachments[0]["index"].as_u64(), attachments[0]["data"].is_string(), attachments[0].get("handle")), (Some(0), true, None), "the small image keeps data");
+    assert_eq!((attachments[1]["index"].as_u64(), attachments[1].get("data"), attachments[1]["handle"].is_string()), (Some(1), None, true), "the large PDF is a handle at its inbound position");
+    assert!(serde_json::to_string(&req.messages).unwrap().len() < 10_000, "no large bytes in the model request");
+    // swapped order: the large item at index 0 and the small one at index 1 keep those positions
+    let cap = mail_cap().with_endpoint_answer(&ep("ex"), ATT, ok(text("pdf summary")), None);
+    let w = world(FakeLlm::scripted(vec![say_text("ok")]), &[extractor(json!({ATT: {"by_handle": true, "mime": ["application/pdf", "image/*"]}}))], cap, |_| {}).await;
+    let pdf = store_blob(&w, "application/pdf", &large_body(12)).await;
+    let img = store_blob(&w, "image/png", b"\x89PNG\r\n\x1a\n-small2").await;
+    say_with(&w, "c1", "t-1", "swapped", vec![pdf, img]).await.unwrap();
+    let a = args_to(&w, &ep("ex"))[0]["attachments"].as_array().unwrap().clone();
+    assert_eq!((a[0]["index"].as_u64(), a[0]["handle"].is_string(), a[1]["index"].as_u64(), a[1]["data"].is_string()), (Some(0), true, Some(1), true));
+}
+
+#[tokio::test]
+async fn read_attachment_refuses_a_large_handle_by_its_size_and_list_attachments_still_lists_it() {
+    use kubeclaw_coordinator::{ListAttachmentsBuiltin, ReadAttachmentBuiltin};
+    let cap = mail_cap().with_endpoint_answer(&ep("ex"), ATT, ok(json!([])), Some(json!({"kubeclaw/consumed": true})));
+    let w = world(FakeLlm::scripted(vec![say_text("stored")]), &[extractor(by_handle_pdf_cfg())], cap, |d| {
+        let pool = d.pool.clone();
+        d.builtins = vec![Arc::new(ReadAttachmentBuiltin::new(pool.clone())), Arc::new(ListAttachmentsBuiltin::new(pool))];
+    })
+    .await;
+    for res in ["tool:kubeclaw/read_attachment", "tool:kubeclaw/list_attachments"] {
+        common::grant_role(&w.pool, "user", &w.alice.0.to_string(), "invoke", res).await;
+        common::grant_role(&w.pool, "channel_instance", CHAN, "invoke", res).await;
+    }
+    let a = store_blob_named(&w, "application/pdf", &large_body(10), "big.pdf").await;
+    say_with(&w, "c1", "t-1", "here", vec![a.clone()]).await.unwrap();
+    let handle = kubeclaw_store::attachment_handle::handle_for(&a.sha256);
+    // a later turn: the model tries to read it
+    let w2 = world_reusing(&w, vec![
+        common::tool_call("r1", "kubeclaw/read_attachment", json!({"handle": handle})),
+        common::tool_call("l1", "kubeclaw/list_attachments", json!({})),
+        say_text("done"),
+    ]);
+    say(&w2, "c1", "t-2", "read it").await.unwrap();
+    let reqs = w2.llm.requests();
+    let read_text = serde_json::to_string(&common::result_block(&reqs[1], "r1")).unwrap();
+    assert!(read_text.contains("attachment_too_large_to_read"), "{read_text}");
+    assert!(!read_text.contains("kubeclaw_document") && !read_text.contains("attached"), "nothing was staged: {read_text}");
+    let list_text = serde_json::to_string(&common::result_block(&reqs[2], "l1")).unwrap();
+    assert!(list_text.contains(&handle) && list_text.contains("big.pdf"), "{list_text}");
+}
+
+#[tokio::test]
+async fn a_large_attachment_cannot_enter_a_tool_workspace_and_the_call_never_reaches_the_runner() {
+    use kubeclaw_coordinator::jobs::{FakeJobRunner, JobResult};
+    let runner = Arc::new(FakeJobRunner::new(HashMap::from([("ws_tool".to_string(), JobResult::Ok(json!({"content": [], "isError": false})))])));
+    let r2 = runner.clone();
+    let cap = mail_cap().with_endpoint_answer(&ep("ex"), ATT, ok(text("summary")), None);
+    let w = world(
+        FakeLlm::scripted(vec![common::tool_call("w1", "ws_tool", json!({})), say_text("done")]),
+        &[extractor(by_handle_pdf_cfg())],
+        cap,
+        move |d| d.jobs = r2,
+    )
+    .await;
+    common::insert_tool(&w.pool, "ws_tool").await;
+    sqlx::query("UPDATE tool_manifest SET needs_workspace = true WHERE name = 'ws_tool'").execute(&w.pool).await.unwrap();
+    grant_both(&w.pool, &w.alice, CHAN, "tool:ws_tool").await;
+    let a = store_blob(&w, "application/pdf", &large_body(11)).await;
+    say_with(&w, "c1", "t-1", "use the tool", vec![a]).await.unwrap();
+    assert!(runner.received_for("ws_tool").is_empty(), "the call is refused before any Job is created");
+    let tool_rows = rows(&w, "tool").await.join("");
+    assert!(tool_rows.contains("a large attachment cannot be placed in the tool workspace; fetch it by handle"), "{tool_rows}");
+    // control: with a small attachment the same tool does reach the runner
+    let runner = Arc::new(FakeJobRunner::new(HashMap::from([("ws_tool".to_string(), JobResult::Ok(json!({"content": [], "isError": false})))])));
+    let r2 = runner.clone();
+    let w = world(FakeLlm::scripted(vec![common::tool_call("w1", "ws_tool", json!({})), say_text("done")]), &[], mail_cap(), move |d| d.jobs = r2).await;
+    common::insert_tool(&w.pool, "ws_tool").await;
+    sqlx::query("UPDATE tool_manifest SET needs_workspace = true WHERE name = 'ws_tool'").execute(&w.pool).await.unwrap();
+    grant_both(&w.pool, &w.alice, CHAN, "tool:ws_tool").await;
+    let a = store_blob(&w, "image/png", b"\x89PNG\r\n\x1a\n-small").await;
+    say_with(&w, "c1", "t-1", "use the tool", vec![a]).await.unwrap();
+    assert_eq!(runner.received_for("ws_tool").len(), 1);
+}
+
+
+#[tokio::test]
+async fn an_unfiltered_by_handle_hook_gets_a_large_image_but_not_a_large_pdf_and_the_pdf_turn_fails_unhandled() {
+    let cap = mail_cap().with_endpoint_answer(&ep("ex"), ATT, ok(text("x")), None);
+    let w = world(FakeLlm::scripted(vec![say_text("never")]), &[extractor(by_handle_cfg())], cap, |_| {}).await;
+    let pdf = store_blob(&w, "application/pdf", &large_body(13)).await;
+    say_with(&w, "c1", "t-1", "go", vec![pdf]).await.unwrap();
+    assert!(args_to(&w, &ep("ex")).is_empty(), "no filter: a document is not selected, large or not");
+    assert_eq!(w.sink.last_end().1.as_deref(), Some(the_unhandled_text().as_str()));
+    // positive control: the same row, same config, is called for a large image
+    let cap = mail_cap().with_endpoint_answer(&ep("ex"), ATT, ok(text("x")), None);
+    let w = world(FakeLlm::scripted(vec![say_text("ok")]), &[extractor(by_handle_cfg())], cap, |_| {}).await;
+    let img = store_blob(&w, "image/png", &large_body(14)).await;
+    say_with(&w, "c1", "t-1", "go", vec![img]).await.unwrap();
+    assert_eq!(args_to(&w, &ep("ex")).len(), 1);
+    assert!(w.sink.last_end().1.is_none());
+}
+
+#[tokio::test]
+async fn a_hook_that_did_not_receive_a_large_item_cannot_consume_it() {
+    // "recv" opts in and receives the PDF but says nothing; "eat" has no by_handle, so it is never sent the large PDF and its
+    // consumed:true answer (which it would give if called) must not cover the item
+    let cap = mail_cap()
+        .with_endpoint_answer(&ep("recv"), ATT, ok(json!([])), None)
+        .with_endpoint_answer(&ep("eat"), ATT, ok(json!([])), Some(json!({"kubeclaw/consumed": true})));
+    let w = world(
+        FakeLlm::scripted(vec![say_text("never")]),
+        &[
+            CapSpec { name: "recv", hooks: &[ATT], hook_config: by_handle_pdf_cfg(), uses: json!({"llm": false, "capabilities": [], "attachments": true}) },
+            spec("eat", &[ATT], json!({ATT: {"mime": ["application/pdf"]}})),
+        ],
+        cap,
+        |_| {},
+    )
+    .await;
+    let a = store_blob(&w, "application/pdf", &large_body(15)).await;
+    say_with(&w, "c1", "t-1", "go", vec![a]).await.unwrap();
+    assert_eq!(args_to(&w, &ep("recv")).len(), 1, "positive control: the receiving hook was called");
+    assert!(args_to(&w, &ep("eat")).is_empty(), "the non-opted hook was not sent the large item");
+    assert_eq!(w.sink.last_end().1.as_deref(), Some(the_unhandled_text().as_str()));
+    assert!(rows(&w, "user").await.is_empty());
+}
+
+#[tokio::test]
+async fn read_attachment_decides_a_large_row_by_the_row_size_before_any_bytes_are_loaded() {
+    use kubeclaw_coordinator::ReadAttachmentBuiltin;
+    let cap = mail_cap().with_endpoint_answer(&ep("ex"), ATT, ok(json!([])), Some(json!({"kubeclaw/consumed": true})));
+    let w = world(FakeLlm::scripted(vec![say_text("stored")]), &[extractor(by_handle_pdf_cfg())], cap, |d| {
+        d.builtins = vec![Arc::new(ReadAttachmentBuiltin::new(d.pool.clone()))];
+    })
+    .await;
+    let res = "tool:kubeclaw/read_attachment";
+    common::grant_role(&w.pool, "user", &w.alice.0.to_string(), "invoke", res).await;
+    common::grant_role(&w.pool, "channel_instance", CHAN, "invoke", res).await;
+    let a = store_blob(&w, "application/pdf", &large_body(16)).await;
+    say_with(&w, "c1", "t-1", "here", vec![a.clone()]).await.unwrap();
+    // The stored bytes are now gone while the row still says 5 MiB + 1: a check on loaded bytes would pass the read, a check on the
+    // row refuses it. (The size = octet_length(bytes) CHECK (auto-named blob_check) is dropped only to set up this state.)
+    sqlx::query("ALTER TABLE blob DROP CONSTRAINT blob_check").execute(&w.pool).await.unwrap();
+    sqlx::query("UPDATE blob SET bytes = ''::bytea WHERE sha256 = $1").bind(&a.sha256).execute(&w.pool).await.unwrap();
+    let handle = kubeclaw_store::attachment_handle::handle_for(&a.sha256);
+    let w2 = world_reusing(&w, vec![common::tool_call("r1", "kubeclaw/read_attachment", json!({"handle": handle})), say_text("done")]);
+    say(&w2, "c1", "t-2", "read it").await.unwrap();
+    let read_text = serde_json::to_string(&common::result_block(&w2.llm.requests()[1], "r1")).unwrap();
+    assert!(read_text.contains("attachment_too_large_to_read"), "{read_text}");
+}

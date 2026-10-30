@@ -596,6 +596,7 @@ fn desc(mime: &str, name: &str) -> AttachmentDescriptor {
     AttachmentDescriptor {
         mime: mime.to_string(),
         block: json!({"type": if mime.starts_with("audio/") {"audio"} else {"image"}, "data": "AAAA", "mimeType": mime, "name": name}),
+        large: false,
     }
 }
 
@@ -1755,6 +1756,7 @@ async fn a_verdict_on_on_attachment_and_on_turn_post_changes_nothing() {
     let atts = vec![AttachmentDescriptor {
         mime: "image/png".into(),
         block: json!({"type": "image", "data": "AA==", "mimeType": "image/png", "index": 0}),
+        large: false,
     }];
     let with = |is_error: bool, verdict: &str| {
         Arc::new(

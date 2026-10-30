@@ -247,12 +247,27 @@ pub fn attachment_selected(filter: Option<&[String]>, mime: &str) -> bool {
     }
 }
 
+/// The descriptors one `on_attachment` row is sent (C3, C14): those its MIME filter accepts, EXCEPT a large item unless the row opted in
+/// with `by_handle`. Positions in the result are not indices: each block still carries its inbound `index`.
+fn select_attachments<'a>(
+    all: &'a [AttachmentDescriptor],
+    filter: Option<&[String]>,
+    by_handle: bool,
+) -> Vec<&'a AttachmentDescriptor> {
+    all.iter()
+        .filter(|a| attachment_selected(filter, &a.mime) && (!a.large || by_handle))
+        .collect()
+}
+
 /// One attachment as `on_attachment` sees it: the MIME the per-capability filter is matched against, and the ready
 /// MCP content block sent for it.
 #[derive(Debug, Clone)]
 pub struct AttachmentDescriptor {
     pub mime: String,
     pub block: serde_json::Value,
+    /// The item is above `blob::MAX_ATTACHMENT_BYTES` (C13): its `block` carries a `handle` and no `data`, and only a hook whose
+    /// `hook_config.by_handle` is true is ever sent it.
+    pub large: bool,
 }
 
 /// A hook failure the user may be told about (#146): a fail-closed hook returned `isError: true` and opted in with a
@@ -1326,10 +1341,7 @@ async fn run_phase(
             Payload::ToolResult { args, .. } => (args.clone(), false, Vec::new()),
             Payload::Attachments(all) => {
                 let filter = row.hook_mime_filter(kind.hook());
-                let selected: Vec<&AttachmentDescriptor> = all
-                    .iter()
-                    .filter(|a| attachment_selected(filter.as_deref(), &a.mime))
-                    .collect();
+                let selected = select_attachments(all, filter.as_deref(), row.hook_by_handle(kind.hook()));
                 if selected.is_empty() {
                     continue;
                 }
@@ -1868,6 +1880,46 @@ mod tests {
             meta: Some(serde_json::json!({ CONSUMED_META_KEY: value })),
             ..rec_doc(received, outcome, serde_json::json!([]))
         }
+    }
+
+    fn descriptor(mime: &str, index: usize, large: bool) -> AttachmentDescriptor {
+        AttachmentDescriptor { mime: mime.into(), block: serde_json::json!({"index": index}), large }
+    }
+
+    #[test]
+    fn selection_never_gives_a_large_item_to_a_hook_that_did_not_opt_in_and_honours_the_mime_filter() {
+        let all = vec![
+            descriptor("image/png", 0, false),
+            descriptor("application/pdf", 1, true),
+            descriptor("audio/wav", 2, true),
+            descriptor("application/pdf", 3, false),
+        ];
+        let idx = |v: Vec<&AttachmentDescriptor>| v.iter().map(|a| a.block["index"].as_u64().unwrap()).collect::<Vec<_>>();
+        // not opted in: large items never; the absent filter never gives a document (index 3) either
+        assert_eq!(idx(select_attachments(&all, None, false)), [0]);
+        // opted in, no filter: images and audio only, so the large PDF (1) is NOT selected but the large audio (2) is
+        assert_eq!(idx(select_attachments(&all, None, true)), [0, 2]);
+        // opted in with a matching filter: the large PDF is selected (C14), indices stay the inbound positions
+        let pdf = vec!["application/pdf".to_string()];
+        assert_eq!(idx(select_attachments(&all, Some(&pdf), true)), [1, 3]);
+        // opted in with a filter that does not match: nothing, so the row is not called
+        let img = vec!["image/*".to_string()];
+        assert_eq!(idx(select_attachments(&all, Some(&img), true)), [0]);
+        assert!(select_attachments(&all[1..2], Some(&img), true).is_empty());
+        // not opted in, matching filter: the small PDF only
+        assert_eq!(idx(select_attachments(&all, Some(&pdf), false)), [3]);
+    }
+
+    #[test]
+    fn a_large_item_is_handled_only_by_a_record_that_received_it_with_text_or_consume() {
+        let text = serde_json::json!([{"type": "text", "text": "summary"}]);
+        assert!(item_covered(&[rec_doc(&[1], HookOutcome::Ok, text.clone())], 1), "text covers");
+        assert!(item_covered(&[consuming(&[1], false, HookOutcome::Ok, serde_json::json!(true))], 1), "consume covers");
+        assert!(!item_covered(&[rec_doc(&[1], HookOutcome::IsError, text.clone())], 1), "an error record does not");
+        assert!(!item_covered(&[rec_doc(&[0], HookOutcome::Ok, text)], 1), "a record that did not receive it does not");
+        assert!(!item_covered(&[consuming(&[0], false, HookOutcome::Ok, serde_json::json!(true))], 1), "a hook that did not receive the item cannot consume it");
+        assert!(!item_covered(&[rec_doc(&[1], HookOutcome::Ok, serde_json::json!([]))], 1), "nothing said, nothing consumed");
+        assert!(!item_covered(&[], 1));
     }
 
     #[test]
