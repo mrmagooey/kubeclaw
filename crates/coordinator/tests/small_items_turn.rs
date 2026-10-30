@@ -626,7 +626,8 @@ async fn an_image_one_hook_consumed_is_withheld_even_though_another_hook_receive
         .await;
         let a = store_blob(&w, "image/png", b"\x89PNG\r\n\x1a\n-both").await;
         say_with(&w, "c1", "t-1", "look", vec![a]).await.unwrap();
-        assert_eq!(args_to(&w, &ep("eat")).len() + args_to(&w, &ep("look")).len(), 2, "both hooks received it");
+        assert_eq!(args_to(&w, &ep("eat")).len(), 1, "the first hook was called exactly once");
+        assert_eq!(args_to(&w, &ep("look")).len(), 1, "the second hook was called exactly once");
         has_image_block(&w.llm.requests()[0])
     };
     assert!(run(None).await, "control: neither hook consumes, so the image stays inline");
