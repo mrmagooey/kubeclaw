@@ -1048,11 +1048,15 @@ async fn run_server_inner(
     // alongside admin REST above and gRPC ChannelService below, on the
     // bind address `CoordinatorConfig::blob_bind` has declared since M2a
     // with nothing behind it until now.
-    let blob_state = Arc::new(BlobState::new(pool.clone()).with_channel_token_minting(
-        keyring.clone(),
-        Arc::new(catalog.clone()),
-        config.channel_token_max_ttl_secs,
-    ));
+    let blob_state = Arc::new(
+        BlobState::new(pool.clone())
+            .with_large_attachment_max_bytes(large_attachment_max_bytes)
+            .with_channel_token_minting(
+                keyring.clone(),
+                Arc::new(catalog.clone()),
+                config.channel_token_max_ttl_secs,
+            ),
+    );
     let blob_bind = config.blob_bind;
     let blob_shutdown = shutdown.clone();
     let blob_tls = listener_tls.as_ref().map(|t| t.acceptor.clone());

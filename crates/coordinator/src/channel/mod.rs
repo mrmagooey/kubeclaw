@@ -463,6 +463,7 @@ async fn registered_frame(
     instance_id: &str,
     channel_type: &str,
     features: kubeclaw_proto::channel::Features,
+    ceiling: usize,
 ) -> Result<CoordinatorMsg, Status> {
     let instance = match kubeclaw_store::registry::get_channel_instance(pool, instance_id).await {
         Ok(Some(instance)) => instance,
@@ -501,6 +502,7 @@ async fn registered_frame(
         verification.as_db_str(),
         features,
         &instance.config,
+        ceiling,
     ))
 }
 
@@ -510,6 +512,7 @@ fn build_registered(
     verification: &str,
     features: kubeclaw_proto::channel::Features,
     config: &serde_json::Value,
+    ceiling: usize,
 ) -> CoordinatorMsg {
     CoordinatorMsg {
         payload: Some(
@@ -518,7 +521,7 @@ fn build_registered(
                 verification: verification.to_string(),
                 effective_features: Some(features),
                 limits: Some(Limits {
-                    max_attachment_bytes: crate::blob::MAX_ATTACHMENT_BYTES as u32,
+                    max_attachment_bytes: ceiling as u32,
                     max_pending_per_conversation: crate::turn::control::MAX_QUEUED_PER_KEY as u32,
                     outbound_buffer_frames: registry::MAX_PENDING_PER_INSTANCE as u32,
                     max_inbound_text_bytes: MAX_INBOUND_TEXT_BYTES as u32,
@@ -644,6 +647,7 @@ async fn handle_connection_body(
                 &register.instance_id,
                 &register.channel_type,
                 features,
+                deps.large_attachment_max_bytes,
             )
             .await
             {
@@ -3184,7 +3188,13 @@ mod registered_tests {
             max_message_bytes: 7,
             ..Default::default()
         };
-        let msg = build_registered("i1", "oidc_jwt", features, &serde_json::json!({"a": 1}));
+        let msg = build_registered(
+            "i1",
+            "oidc_jwt",
+            features,
+            &serde_json::json!({"a": 1}),
+            crate::blob::MAX_ATTACHMENT_BYTES,
+        );
         let Some(kubeclaw_proto::channel::coordinator_msg::Payload::Registered(r)) = msg.payload
         else {
             panic!("expected Registered");
@@ -3197,6 +3207,11 @@ mod registered_tests {
             l.max_attachment_bytes as usize,
             crate::blob::MAX_ATTACHMENT_BYTES
         );
+        let tier_on = build_registered("i1", "oidc_jwt", features, &serde_json::json!({}), 8 * 1024 * 1024);
+        let Some(kubeclaw_proto::channel::coordinator_msg::Payload::Registered(r8)) = tier_on.payload else {
+            panic!("expected Registered");
+        };
+        assert_eq!(r8.limits.unwrap().max_attachment_bytes, 8_388_608, "the advertised limit is the effective ceiling");
         assert_eq!(
             l.outbound_buffer_frames as usize,
             registry::MAX_PENDING_PER_INSTANCE

@@ -122,6 +122,27 @@ pub async fn load_capability_manifest(
     Ok(row.map(into_row))
 }
 
+/// C7 layer 1 (docs/specs/2026-10-29-v2-small-interface-items.md): whether ANY registered capability declares `kubeclaw.on_attachment`
+/// (either spelling) with `hook_config.<spelling>.by_handle` exactly JSON `true`. A global question on purpose: the blob server knows only
+/// the channel instance, not the principal. Compared as jsonb, never cast, so a seeded `"true"` or `1` is false and cannot abort the
+/// query. An error is the CALLER's to treat as "refuse the upload": a failed check must never accept.
+pub async fn any_by_handle_attachment_hook(pool: &sqlx::PgPool) -> anyhow::Result<bool> {
+    let hooks: Vec<String> = crate::hook_names::HookKind::OnAttachment
+        .spellings()
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let found: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM capability_manifest m WHERE m.hooks && $1::text[] AND ( \
+             COALESCE((m.hook_config -> 'kubeclaw.on_attachment' -> 'by_handle') = 'true'::jsonb, false) \
+             OR COALESCE((m.hook_config -> 'kubeclaw/on_attachment' -> 'by_handle') = 'true'::jsonb, false)))",
+    )
+    .bind(&hooks)
+    .fetch_one(pool)
+    .await?;
+    Ok(found)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
