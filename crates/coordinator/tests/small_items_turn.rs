@@ -936,3 +936,286 @@ async fn read_attachment_decides_a_large_row_by_the_row_size_before_any_bytes_ar
     let read_text = serde_json::to_string(&common::result_block(&w2.llm.requests()[1], "r1")).unwrap();
     assert!(read_text.contains("attachment_too_large_to_read"), "{read_text}");
 }
+
+// ======================================================================= C17: in-flight handles
+
+use kubeclaw_coordinator::{CallContext, UserCredentialToken};
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+pub struct Fetched {
+    pub tool: String,
+    pub handle: String,
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub name: Option<String>,
+    pub len: usize,
+    pub sha256: String,
+    /// `deps.pending_attachments.len()` when the fetch ran: the turn was registered while its hook ran.
+    pub registered: usize,
+}
+
+/// A capability client that, inside every `on_attachment` call, GETs the gateway for each block's handle (a large block's `handle`, or
+/// `handle_for(sha256)` of an inline block) with the delegation it was given, and inside `on_turn_pre` fetches `pre_handle`. Then it
+/// answers like the wrapped fake. Hooks are dispatched through `call_tool_with_meta` (turn/hooks.rs).
+pub struct Fetching {
+    pub inner: Arc<FakeCapability>,
+    pub gateway: std::sync::OnceLock<String>,
+    pub pending: std::sync::OnceLock<Arc<kubeclaw_coordinator::turn::live::PendingAttachments>>,
+    pub fetched: Mutex<Vec<Fetched>>,
+    pub pre_handle: Mutex<Option<String>>,
+}
+impl Fetching {
+    pub fn new(inner: Arc<FakeCapability>) -> Arc<Self> {
+        Arc::new(Self { inner, gateway: Default::default(), pending: Default::default(), fetched: Default::default(), pre_handle: Default::default() })
+    }
+    async fn fetch(&self, tool: &str, handle: &str, delegation: Option<&str>) {
+        use sha2::Digest;
+        let (Some(base), Some(token)) = (self.gateway.get(), delegation) else {
+            let none = Fetched { tool: tool.into(), handle: handle.into(), status: 0, content_type: None, name: None, len: 0, sha256: String::new(), registered: 0 };
+            self.fetched.lock().unwrap().push(none);
+            return;
+        };
+        let resp = reqwest::Client::new().get(format!("{base}/v1/attachments/{handle}")).header("x-kubeclaw-delegation", token).send().await.unwrap();
+        let status = resp.status().as_u16();
+        let h = |n: &str| resp.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let (content_type, name) = (h("content-type"), h("x-kubeclaw-attachment-name"));
+        let body = resp.bytes().await.unwrap();
+        let registered = self.pending.get().map_or(usize::MAX, |p| p.len());
+        let sha256 = format!("{:x}", sha2::Sha256::digest(&body));
+        self.fetched.lock().unwrap().push(Fetched { tool: tool.into(), handle: handle.into(), status, content_type, name, len: body.len(), sha256, registered });
+    }
+}
+#[async_trait::async_trait]
+impl CapabilityClient for Fetching {
+    async fn list_tools(&self, endpoint: &str, token: &str) -> anyhow::Result<Vec<McpTool>> {
+        self.inner.list_tools(endpoint, token).await
+    }
+    async fn call_tool(&self, endpoint: &str, token: &str, tool: &str, arguments: Value, delegation: Option<&str>, call: &CallContext) -> anyhow::Result<CallResult> {
+        self.inner.call_tool(endpoint, token, tool, arguments, delegation, call).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn call_tool_with_meta(&self, endpoint: &str, token: &str, tool: &str, arguments: Value, delegation: Option<&str>, user_credentials: Option<&UserCredentialToken>, call: &CallContext) -> anyhow::Result<kubeclaw_coordinator::CallOutcome> {
+        let mut handles: Vec<String> = Vec::new();
+        if tool == ATT {
+            for a in arguments["attachments"].as_array().into_iter().flatten() {
+                let h = a["handle"].as_str().map(str::to_string).or_else(|| a["sha256"].as_str().map(kubeclaw_store::attachment_handle::handle_for));
+                handles.extend(h);
+            }
+        } else if tool == PRE {
+            handles.extend(self.pre_handle.lock().unwrap().clone());
+        }
+        for h in handles {
+            self.fetch(tool, &h, delegation).await;
+        }
+        self.inner.call_tool_with_meta(endpoint, token, tool, arguments, delegation, user_credentials, call).await
+    }
+}
+
+/// A client whose `on_attachment` call records the registry size and then PANICS (a bug in the turn path unwinding the task).
+pub struct Panicking {
+    pub inner: Arc<FakeCapability>,
+    pub pending: Arc<kubeclaw_coordinator::turn::live::PendingAttachments>,
+    pub seen_during_hook: Mutex<Option<usize>>,
+}
+#[async_trait::async_trait]
+impl CapabilityClient for Panicking {
+    async fn list_tools(&self, endpoint: &str, token: &str) -> anyhow::Result<Vec<McpTool>> {
+        self.inner.list_tools(endpoint, token).await
+    }
+    async fn call_tool(&self, endpoint: &str, token: &str, tool: &str, arguments: Value, delegation: Option<&str>, call: &CallContext) -> anyhow::Result<CallResult> {
+        self.inner.call_tool(endpoint, token, tool, arguments, delegation, call).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn call_tool_with_meta(&self, endpoint: &str, token: &str, tool: &str, arguments: Value, delegation: Option<&str>, user_credentials: Option<&UserCredentialToken>, call: &CallContext) -> anyhow::Result<kubeclaw_coordinator::CallOutcome> {
+        if tool == ATT {
+            *self.seen_during_hook.lock().unwrap() = Some(self.pending.len());
+            panic!("a panic inside the hook phase");
+        }
+        self.inner.call_tool_with_meta(endpoint, token, tool, arguments, delegation, user_credentials, call).await
+    }
+}
+
+/// Serves the gateway of `w` on an ephemeral port, sharing the turn's keyring, live-turn set and pending registry; wires `f` to it.
+pub async fn serve_gateway(w: &W, f: &Fetching) -> String {
+    use kubeclaw_coordinator::gateway::{router, GatewayConfig, GatewayState};
+    let state = Arc::new(
+        GatewayState::try_new(
+            w.pool.clone(),
+            w.deps.policy.clone(),
+            w.deps.keyring.clone(),
+            w.deps.live_turns.clone(),
+            GatewayConfig::from_lookup(|_| None).unwrap().with_default_model("m"),
+            "http://127.0.0.1:1",
+        )
+        .unwrap()
+        .with_pending_attachments(w.deps.pending_attachments.clone()),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
+    let base = format!("http://{addr}");
+    f.gateway.set(base.clone()).unwrap();
+    assert!(f.pending.set(w.deps.pending_attachments.clone()).is_ok());
+    base
+}
+
+/// A turn-mode delegation for alice acting through capability `via` on turn `turn` of conversation `conv`.
+fn turn_delegation(w: &W, via: &str, turn: &str, conv: &str) -> String {
+    let claims = kubeclaw_broker::DelegationClaims {
+        sub: w.alice.0.to_string(),
+        via: format!("capability:{via}"),
+        mode: kubeclaw_broker::DelegationMode::Turn,
+        turn_id: Some(turn.into()),
+        channel_instance: Some(CHAN.into()),
+        conversation_ref: Some(conv.into()),
+        depth: 1,
+        epoch: None,
+        task_id: None,
+    };
+    w.deps.keyring.as_ref().unwrap().mint_delegation(&claims, Duration::from_secs(60)).unwrap()
+}
+async fn fetch_status(base: &str, handle: &str, token: String) -> (u16, usize) {
+    let resp = reqwest::Client::new().get(format!("{base}/v1/attachments/{handle}")).header("x-kubeclaw-delegation", token).send().await.unwrap();
+    (resp.status().as_u16(), resp.bytes().await.unwrap().len())
+}
+
+fn att_hook(who: &'static str) -> CapSpec {
+    CapSpec { name: who, hooks: &[ATT], hook_config: json!({ATT: {"by_handle": true, "mime": ["application/pdf", "image/*"]}}), uses: json!({"llm": false, "capabilities": [], "attachments": true}) }
+}
+async fn allow_reasons(w: &W) -> Vec<String> {
+    sqlx::query_scalar("SELECT reason FROM authz_audit WHERE resource LIKE 'attachment:%' AND verdict = 'allow' ORDER BY id")
+        .fetch_all(&w.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_on_attachment_hook_fetches_its_large_and_its_inline_item_mid_call_and_the_registry_empties_after() {
+    let large = large_body(21);
+    let inline = b"\x89PNG\r\n\x1a\n-inline-image".to_vec();
+    let inner = Arc::new(mail_cap().with_endpoint_answer(&ep("ex"), ATT, ok(text("handled")), None));
+    let fetching = Fetching::new(inner.clone());
+    let w = world_with(FakeLlm::scripted(vec![say_text("ok")]), &[att_hook("ex")], inner, Some(fetching.clone() as Arc<dyn CapabilityClient>), |_| {}).await;
+    serve_gateway(&w, &fetching).await;
+    let big = store_blob_named(&w, "application/pdf", &large, "big.pdf").await;
+    let small = store_blob_named(&w, "image/png", &inline, "tiny.png").await;
+    say_with(&w, "c1", "t-1", "both", vec![big.clone(), small.clone()]).await.unwrap();
+    assert!(w.sink.last_end().1.is_none(), "{:?}", w.sink.last_end().1);
+    let got = fetching.fetched.lock().unwrap().clone();
+    assert_eq!(got.len(), 2, "{got:?}");
+    for (f, (r, bytes)) in got.iter().zip([(&big, &large), (&small, &inline)]) {
+        assert_eq!(f.status, 200, "{f:?}");
+        assert_eq!(f.handle, kubeclaw_store::attachment_handle::handle_for(&r.sha256));
+        assert_eq!((f.len, f.sha256.as_str()), (bytes.len(), r.sha256.as_str()), "the fetched bytes are exactly the upload: {f:?}");
+        assert!(f.registered >= 1, "the turn was registered while its hook ran: {f:?}");
+    }
+    assert_eq!(got[0].content_type.as_deref(), Some("application/pdf"));
+    assert_eq!(got[0].name.as_deref(), Some("UTF-8''big.pdf"));
+    assert_eq!(allow_reasons(&w).await, ["message_id=pending", "message_id=pending"]);
+    // the turn ended: the registry is empty, and the BOUND row serves the handle now (a fresh live turn's token)
+    assert_eq!(w.deps.pending_attachments.len(), 0);
+    let _live = w.deps.live_turns.register("t-after").unwrap();
+    let (status, len) = fetch_status(fetching.gateway.get().unwrap(), &got[0].handle, turn_delegation(&w, "ex", "t-after", "c1")).await;
+    assert_eq!((status, len), (200, large.len()));
+    let reasons = allow_reasons(&w).await;
+    assert!(reasons.last().unwrap().starts_with("message_id=") && reasons.last().unwrap() != "message_id=pending", "{reasons:?}");
+}
+
+#[tokio::test]
+async fn an_on_turn_pre_hook_fetches_the_pending_item_during_its_phase() {
+    let inner = Arc::new(mail_cap());
+    let fetching = Fetching::new(inner.clone());
+    let pre = CapSpec { name: "pre", hooks: &[PRE], hook_config: json!({}), uses: json!({"llm": false, "capabilities": [], "attachments": true}) };
+    let w = world_with(FakeLlm::scripted(vec![say_text("ok")]), &[pre], inner, Some(fetching.clone() as Arc<dyn CapabilityClient>), |_| {}).await;
+    serve_gateway(&w, &fetching).await;
+    let img = store_blob(&w, "image/png", b"\x89PNG\r\n\x1a\n-pre-phase").await;
+    *fetching.pre_handle.lock().unwrap() = Some(kubeclaw_store::attachment_handle::handle_for(&img.sha256));
+    say_with(&w, "c1", "t-1", "look", vec![img.clone()]).await.unwrap();
+    let got = fetching.fetched.lock().unwrap().clone();
+    assert_eq!(got.len(), 1);
+    assert_eq!((got[0].tool.as_str(), got[0].status, got[0].sha256.as_str()), (PRE, 200, img.sha256.as_str()));
+}
+
+#[tokio::test]
+async fn a_refused_turn_leaves_no_registry_entry_no_history_row_and_the_handle_is_a_404_afterwards() {
+    let inner = Arc::new(
+        mail_cap()
+            .with_endpoint_answer(&ep("ex"), ATT, ok(text("handled")), None)
+            .with_endpoint_answer(&ep("deny"), PRE, ok(json!([])), Some(json!({"kubeclaw/verdict": "deny"}))),
+    );
+    let fetching = Fetching::new(inner.clone());
+    let w = world_with(
+        FakeLlm::scripted(vec![say_text("never")]),
+        &[att_hook("ex"), spec("deny", &[PRE], json!({}))],
+        inner,
+        Some(fetching.clone() as Arc<dyn CapabilityClient>),
+        |_| {},
+    )
+    .await;
+    serve_gateway(&w, &fetching).await;
+    let img = store_blob(&w, "image/png", b"\x89PNG\r\n\x1a\n-denied").await;
+    say_with(&w, "c1", "t-1", "look", vec![img.clone()]).await.unwrap();
+    assert_eq!(fetching.fetched.lock().unwrap()[0].status, 200, "the hook fetched before the guard denied (control)");
+    assert!(w.sink.last_end().1.is_some(), "the guard denied the turn");
+    assert_eq!(w.deps.pending_attachments.len(), 0, "no registry entry");
+    assert!(rows(&w, "user").await.is_empty(), "no history row");
+    // a fresh live turn in the same conversation can no longer fetch it: not pending, never bound
+    let _live = w.deps.live_turns.register("t-2").unwrap();
+    let handle = kubeclaw_store::attachment_handle::handle_for(&img.sha256);
+    assert_eq!(fetch_status(fetching.gateway.get().unwrap(), &handle, turn_delegation(&w, "ex", "t-2", "c1")).await.0, 404);
+}
+
+#[tokio::test]
+async fn the_entry_is_removed_on_a_deadline_a_cancel_and_a_turn_with_no_attachments_registers_nothing() {
+    use kubeclaw_coordinator::turn::control::{Admission, Canceller, Entered, Owner, SlotKey, TurnControl};
+    // deadline: the hook sleeps past a 3 s turn deadline
+    let inner = Arc::new(mail_cap().with_endpoint_answer(&ep("ex"), ATT, ok(text("slow")), None).with_delay(&ep("ex"), Duration::from_secs(30)));
+    let w = world_with(FakeLlm::scripted(vec![say_text("never")]), &[att_hook("ex")], inner, None, |d| d.turn_control = Arc::new(TurnControl::new(Duration::from_secs(3)))).await;
+    let img = store_blob(&w, "image/png", b"\x89PNG\r\n\x1a\n-slow").await;
+    tokio::time::timeout(Duration::from_secs(60), say_with(&w, "c1", "t-1", "go", vec![img.clone()])).await.expect("the deadline must fire").unwrap();
+    assert!(!args_to(&w, &ep("ex")).is_empty(), "control: the hook was reached (so the entry existed) before the deadline");
+    assert_eq!(w.deps.pending_attachments.len(), 0, "removed on a deadline");
+    // cancel: the owner cancels while the hook sleeps
+    let inner = Arc::new(mail_cap().with_endpoint_answer(&ep("ex"), ATT, ok(text("slow")), None).with_delay(&ep("ex"), Duration::from_secs(30)));
+    let w = world_with(FakeLlm::scripted(vec![say_text("never")]), &[att_hook("ex")], inner, None, |_| {}).await;
+    let img = store_blob(&w, "image/png", b"\x89PNG\r\n\x1a\n-cancel").await;
+    let ctx = turn_ctx(&w.pool, w.alice, CHAN, "c1").await;
+    let owner = Owner::new(w.alice, "");
+    let key = SlotKey::new(CHAN, "c1");
+    let slot = match w.deps.turn_control.enter(key.clone(), Admission { turn_id: ctx.turn_id.0.clone(), owner: owner.clone(), idempotency_key: None }) {
+        Entered::Running(g) => g,
+        _ => panic!("the conversation was expected to be idle"),
+    };
+    let d = w.deps.clone();
+    let run = tokio::spawn(async move {
+        let _slot = slot;
+        run_turn(&d, ctx, Some("go".into()), vec![img]).await
+    });
+    wait_until(|| !args_to(&w, &ep("ex")).is_empty()).await;
+    assert_eq!(w.deps.pending_attachments.len(), 1, "registered while the hook sleeps (control)");
+    w.deps.turn_control.cancel_for_owner(&key, &owner, Canceller::Principal(w.alice));
+    tokio::time::timeout(Duration::from_secs(30), run).await.expect("hang guard").unwrap().unwrap();
+    assert_eq!(w.deps.pending_attachments.len(), 0, "removed on a cancel");
+    // a text-only turn (no attachments) registers nothing at any point
+    let w = world_with(FakeLlm::scripted(vec![say_text("ok")]), &[], Arc::new(mail_cap()), None, |_| {}).await;
+    say(&w, "c1", "t-1", "just text").await.unwrap();
+    assert_eq!(w.deps.pending_attachments.len(), 0);
+}
+
+#[tokio::test]
+async fn a_panic_in_the_hook_phase_unwinds_the_turn_and_still_leaves_the_registry_empty() {
+    let inner = Arc::new(mail_cap().with_endpoint_answer(&ep("ex"), ATT, ok(text("never")), None));
+    // the client watches the SAME registry the turn registers into
+    let pending: Arc<kubeclaw_coordinator::turn::live::PendingAttachments> = Default::default();
+    let panicking = Arc::new(Panicking { inner: inner.clone(), pending: pending.clone(), seen_during_hook: Mutex::new(None) });
+    let w = world_with(FakeLlm::scripted(vec![say_text("never")]), &[att_hook("ex")], inner, Some(panicking.clone() as Arc<dyn CapabilityClient>), |d| d.pending_attachments = pending.clone()).await;
+    let img = store_blob(&w, "image/png", b"\x89PNG\r\n\x1a\n-panic").await;
+    let ctx = turn_ctx(&w.pool, w.alice, CHAN, "c1").await;
+    let deps = w.deps.clone();
+    let joined = tokio::spawn(async move { run_turn(&deps, ctx, Some("go".into()), vec![img]).await }).await;
+    assert!(joined.is_err(), "control: the panic unwound the turn task (a hook failure alone would be an Ok/Err result)");
+    assert_eq!(*panicking.seen_during_hook.lock().unwrap(), Some(1), "control: the entry existed while the hook ran");
+    assert_eq!(w.deps.pending_attachments.len(), 0, "the guard dropped on the unwind");
+}
+

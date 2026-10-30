@@ -5,6 +5,8 @@
 //! and every outstanding turn token dies (fail closed).
 
 use std::collections::HashMap;
+use kubeclaw_store::attachment_handle::ResolveError;
+use kubeclaw_store::conversation::ConversationId;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Default)]
@@ -88,6 +90,100 @@ pub struct LiveTurnGuard {
 impl Drop for LiveTurnGuard {
     fn drop(&mut self) {
         self.turns.lock().remove(&self.turn_id);
+    }
+}
+
+/// One attachment of the current inbound message that is not persisted yet (docs/specs/2026-10-29-v2-small-interface-items.md C17).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingItem {
+    pub channel_instance_id: String,
+    pub sha256: String,
+    /// The stored blob row's mime and size; `name` is the sanitised inbound name (`inbound_names`).
+    pub mime: String,
+    pub size: i64,
+    pub name: Option<String>,
+}
+
+type PendingMap = HashMap<String, (ConversationId, Vec<PendingItem>)>;
+
+/// The current message's attachments per live turn: `on_attachment` (and `on_turn_pre`) run BEFORE the user row is persisted, so
+/// `attachment_handle::resolve` cannot find them yet; the gateway falls back to this. Same lifetime rules as `LiveTurns`: in memory by
+/// design, single replica (docs/INSTALL.md "Run exactly one coordinator replica"), lost on restart (which ends the turn anyway).
+#[derive(Default)]
+pub struct PendingAttachments {
+    inner: Mutex<PendingMap>,
+}
+
+impl PendingAttachments {
+    fn lock(&self) -> MutexGuard<'_, PendingMap> {
+        // A panic while holding the lock must not take the gateway down.
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Registers `items` for `turn_id`. A turn id that is already registered is refused and the existing entry is left untouched,
+    /// exactly like `LiveTurns::register`.
+    pub fn register(
+        self: &Arc<Self>,
+        turn_id: &str,
+        conversation: ConversationId,
+        items: Vec<PendingItem>,
+    ) -> Result<PendingGuard, DuplicateTurn> {
+        match self.lock().entry(turn_id.to_string()) {
+            std::collections::hash_map::Entry::Occupied(_) => {
+                tracing::error!(turn_id, "pending-attachment registration refused: the id is already registered");
+                Err(DuplicateTurn)
+            }
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert((conversation, items));
+                Ok(PendingGuard { pending: self.clone(), turn_id: turn_id.to_string() })
+            }
+        }
+    }
+
+    /// The one item of `turn_id` (in `conversation`) whose sha256 starts with the handle's 12 hex characters. Zero distinct matches, an
+    /// unknown turn, another conversation or a malformed handle are `NotFound`; two or more DIFFERENT shas are `Ambiguous`, exactly like
+    /// `attachment_handle::resolve`.
+    pub fn lookup(&self, turn_id: &str, conversation: ConversationId, handle: &str) -> Result<PendingItem, ResolveError> {
+        let prefix = kubeclaw_store::attachment_handle::parse_handle(handle).ok_or(ResolveError::NotFound)?;
+        let map = self.lock();
+        let Some((conv, items)) = map.get(turn_id) else {
+            return Err(ResolveError::NotFound);
+        };
+        if *conv != conversation {
+            return Err(ResolveError::NotFound);
+        }
+        let mut matched: Vec<&PendingItem> = Vec::new();
+        for i in items.iter().filter(|i| i.sha256.get(..kubeclaw_store::attachment_handle::HANDLE_HEX_LEN) == Some(prefix)) {
+            if !matched.iter().any(|m| m.sha256 == i.sha256) {
+                matched.push(i);
+            }
+        }
+        match matched.as_slice() {
+            [] => Err(ResolveError::NotFound),
+            [one] => Ok((*one).clone()),
+            _ => Err(ResolveError::Ambiguous),
+        }
+    }
+
+    /// Registered turns right now (tests assert it returns to zero).
+    pub fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Removes the turn's entry on drop: every exit path, including panic unwinding.
+pub struct PendingGuard {
+    pending: Arc<PendingAttachments>,
+    turn_id: String,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        self.pending.lock().remove(&self.turn_id);
     }
 }
 
@@ -186,5 +282,81 @@ mod tests {
             .collect();
         handles.into_iter().for_each(|h| h.join().unwrap());
         assert_eq!(allowed.load(std::sync::atomic::Ordering::SeqCst), 32);
+    }
+
+    fn item(sha: &str) -> PendingItem {
+        PendingItem { channel_instance_id: "chan".into(), sha256: sha.into(), mime: "application/pdf".into(), size: 7, name: Some("r.pdf".into()) }
+    }
+    fn conv(n: u128) -> ConversationId {
+        ConversationId(uuid::Uuid::from_u128(n))
+    }
+    const A: &str = "0123456789abcccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+    #[test]
+    fn a_registered_turns_unique_prefix_is_found_and_the_entry_leaves_with_its_guard() {
+        let reg = Arc::new(PendingAttachments::default());
+        let g = reg.register("t1", conv(1), vec![item(A)]).unwrap();
+        assert_eq!(reg.len(), 1);
+        assert_eq!(reg.lookup("t1", conv(1), "att_0123456789ab").unwrap(), item(A));
+        drop(g);
+        assert_eq!(reg.len(), 0);
+        assert!(matches!(reg.lookup("t1", conv(1), "att_0123456789ab"), Err(ResolveError::NotFound)), "gone with the guard");
+    }
+
+    #[test]
+    fn the_entry_is_removed_when_the_registering_function_returns_an_error_or_panics() {
+        let reg = Arc::new(PendingAttachments::default());
+        let r2 = reg.clone();
+        let failing = move || -> anyhow::Result<()> {
+            let _g = r2.register("t1", conv(1), vec![item(A)])?;
+            anyhow::bail!("the turn failed after registering")
+        };
+        assert!(failing().is_err());
+        assert_eq!(reg.len(), 0, "an Err exit drops the guard");
+        let r3 = reg.clone();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _g = r3.register("t2", conv(1), vec![item(A)]).unwrap();
+            panic!("a panic unwinding the turn task");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(reg.len(), 0, "a panic drops the guard");
+        // and the mutex is not left poisoned for the next registration (control)
+        assert!(reg.register("t3", conv(1), vec![item(A)]).is_ok());
+    }
+
+    #[test]
+    fn a_duplicate_turn_id_is_refused_and_leaves_the_first_entry_intact() {
+        let reg = Arc::new(PendingAttachments::default());
+        let _first = reg.register("t1", conv(1), vec![item(A)]).unwrap();
+        assert!(reg.register("t1", conv(1), vec![item("ffffffffffff".repeat(5).as_str())]).is_err());
+        assert_eq!(reg.lookup("t1", conv(1), "att_0123456789ab").unwrap().sha256, A, "the first registration still answers");
+    }
+
+    #[test]
+    fn another_turn_another_conversation_and_a_malformed_handle_find_nothing() {
+        let reg = Arc::new(PendingAttachments::default());
+        let _g = reg.register("t1", conv(1), vec![item(A)]).unwrap();
+        assert!(reg.lookup("t1", conv(1), "att_0123456789ab").is_ok(), "control");
+        for (turn, c, h) in [
+            ("t2", conv(1), "att_0123456789ab"),
+            ("t1", conv(2), "att_0123456789ab"),
+            ("t1", conv(1), "att_000000000000"),
+            ("t1", conv(1), "att_0123456789a"),
+            ("t1", conv(1), "ATT_0123456789AB"),
+            ("t1", conv(1), ""),
+        ] {
+            assert!(matches!(reg.lookup(turn, c, h), Err(ResolveError::NotFound)), "{turn} {h}");
+        }
+    }
+
+    #[test]
+    fn two_shas_with_one_prefix_are_ambiguous_and_one_sha_registered_twice_is_one_match() {
+        let reg = Arc::new(PendingAttachments::default());
+        let b = format!("0123456789ab{}", "d".repeat(52));
+        let _g = reg.register("t1", conv(1), vec![item(A), item(&b)]).unwrap();
+        assert!(matches!(reg.lookup("t1", conv(1), "att_0123456789ab"), Err(ResolveError::Ambiguous)));
+        let reg = Arc::new(PendingAttachments::default());
+        let _g = reg.register("t1", conv(1), vec![item(A), item(A)]).unwrap();
+        assert_eq!(reg.lookup("t1", conv(1), "att_0123456789ab").unwrap().sha256, A);
     }
 }

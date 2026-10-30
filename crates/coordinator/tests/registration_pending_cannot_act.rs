@@ -108,6 +108,7 @@ fn turn_deps(pool: PgPool, llm: FakeLlm, sink: Arc<RecordingSink>) -> TurnDeps {
         context_window_tokens: 200_000,
         max_output_tokens: 4096,
         large_attachment_max_bytes: 5_242_880,
+        pending_attachments: Default::default(),
         default_system_prompt: None,
         live_turns: Default::default(),
         turn_control: Default::default(),

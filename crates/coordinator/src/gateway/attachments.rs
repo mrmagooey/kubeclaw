@@ -99,7 +99,13 @@ async fn run(state: &Arc<GatewayState>, handle: &str, headers: &HeaderMap) -> Re
             })?;
             Ok(success(row))
         }
-        Err(ResolveError::NotFound) => Err(deny(state, principal, &via, &resource, Reason::AttachmentNotFound).await),
+        Err(ResolveError::NotFound) => {
+            // C17: nothing is bound yet, but a TURN-mode token may name an attachment of its OWN turn's not-yet-persisted message.
+            match serve_pending(state, &claims, conversation, handle, principal, &via, &resource).await? {
+                Some(resp) => Ok(resp),
+                None => Err(deny(state, principal, &via, &resource, Reason::AttachmentNotFound).await),
+            }
+        }
         Err(ResolveError::Ambiguous) => Err(deny(state, principal, &via, &resource, Reason::AmbiguousHandle).await),
         Err(ResolveError::Db(e)) => {
             tracing::error!(error = ?e, "gateway attachment lookup failed");
@@ -121,12 +127,64 @@ pub(crate) fn rfc5987_encode(s: &str) -> String {
     out
 }
 
+/// C17. `None` = not a pending handle (the caller answers the usual 404). Only a turn-mode token with a `turn_id` consults the registry,
+/// keyed by that turn AND the conversation the token resolved to (`admit_session` already proved the turn is live). Every other step of
+/// the pipeline (declared uses, quota, deny rows) has run before this; the allow row is written BEFORE the bytes and a failed write serves
+/// nothing, exactly as for a bound fetch. The row says `message_id=pending`: the sending message does not exist yet.
+async fn serve_pending(
+    state: &GatewayState,
+    claims: &kubeclaw_broker::DelegationClaims,
+    conversation: kubeclaw_store::conversation::ConversationId,
+    handle: &str,
+    principal: PrincipalId,
+    via: &str,
+    resource: &str,
+) -> Result<Option<Response>, Reason> {
+    if !matches!(claims.mode, kubeclaw_broker::DelegationMode::Turn) {
+        return Ok(None);
+    }
+    let Some(turn_id) = claims.turn_id.as_deref() else {
+        return Ok(None);
+    };
+    let item = match state.pending_attachments.lookup(turn_id, conversation, handle) {
+        Ok(item) => item,
+        Err(ResolveError::NotFound) => return Ok(None),
+        Err(ResolveError::Ambiguous) => {
+            return Err(deny(state, principal, via, resource, Reason::AmbiguousHandle).await)
+        }
+        Err(ResolveError::Db(e)) => {
+            tracing::error!(error = ?e, "pending attachment lookup failed");
+            return Err(Reason::Internal);
+        }
+    };
+    let bytes = match kubeclaw_store::attachment::fetch_blob_bytes(&state.pool, &item.channel_instance_id, &item.sha256).await {
+        Ok(Some(b)) => b,
+        Ok(None) => return Ok(None), // swept in the meantime: indistinguishable from not found
+        Err(e) => {
+            tracing::error!(error = ?e, "pending attachment read failed");
+            return Err(Reason::Internal);
+        }
+    };
+    audit::insert_audit(&state.pool, principal.0, "read", resource, "allow", "message_id=pending", Some(via))
+        .await
+        .map_err(|e| {
+            tracing::error!(error = ?e, "writing an attachment allow audit row failed; serving nothing");
+            Reason::Internal
+        })?;
+    Ok(Some(success_parts(&item.mime, item.name.as_deref(), bytes)))
+}
+
 fn success(row: AttachmentRow) -> Response {
-    let mime = HeaderValue::from_str(&row.summary.mime)
-        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
-    let len = row.bytes.len();
-    let name = row.summary.name.as_deref().and_then(crate::turn::rich::sanitise_attachment_name);
-    let mut resp = Response::new(Body::from(row.bytes));
+    success_parts(&row.summary.mime, row.summary.name.as_deref(), row.bytes)
+}
+
+/// The one place the download headers are set: Content-Type (else octet-stream), Content-Length, no-store, nosniff, and the RFC 5987 name
+/// only when a sanitised name exists. A bound fetch and a pending fetch both go through it.
+fn success_parts(mime: &str, name: Option<&str>, bytes: Vec<u8>) -> Response {
+    let mime = HeaderValue::from_str(mime).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let len = bytes.len();
+    let name = name.and_then(crate::turn::rich::sanitise_attachment_name);
+    let mut resp = Response::new(Body::from(bytes));
     *resp.status_mut() = StatusCode::OK;
     let h = resp.headers_mut();
     h.insert(header::CONTENT_TYPE, mime);
@@ -195,5 +253,21 @@ mod tests {
         assert!(resp.headers().get("x-evil").is_none(), "{:?}", resp.headers());
         // Control: a clean mime is passed through, so the probe above can see a served mime.
         assert_eq!(success(row("text/plain")).headers()["content-type"], "text/plain");
+    }
+
+    #[test]
+    fn the_pending_and_bound_responses_set_identical_headers() {
+        use kubeclaw_store::attachment_handle::{AttachmentRow, AttachmentSummary};
+        let pending = success_parts("application/pdf", Some("my report.pdf"), b"abc".to_vec());
+        let bound = success(AttachmentRow {
+            summary: AttachmentSummary {
+                handle: "att_0123456789ab".into(), sha256: "0123456789ab".repeat(5) + "0123", channel_instance_id: "c".into(),
+                mime: "application/pdf".into(), size: 3, name: Some("my report.pdf".into()), message_id: 7, sent_at: chrono::Utc::now(),
+            },
+            bytes: b"abc".to_vec(),
+        });
+        assert_eq!(pending.headers(), bound.headers());
+        assert!(pending.headers().get("x-kubeclaw-attachment-name").is_some(), "control: a named input does carry the header");
+        assert!(success_parts("application/pdf", None, b"abc".to_vec()).headers().get("x-kubeclaw-attachment-name").is_none());
     }
 }

@@ -401,6 +401,9 @@ pub struct TurnDeps {
     /// `KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES` (`blob::parse_large_attachment_max_bytes`): 5 MiB when the large tier is off. The channel
     /// service advertises it as `Registered.limits.max_attachment_bytes`; the blob server holds the same value.
     pub large_attachment_max_bytes: usize,
+    /// C17: the current inbound message's attachments per live turn, registered before the first hook and removed when the turn ends.
+    /// The SAME `Arc` as the gateway's (`GatewayState::with_pending_attachments`), like `live_turns`.
+    pub pending_attachments: Arc<live::PendingAttachments>,
     /// The verifier for `Inbound.signed_payload` when it carries an OIDC ID
     /// token (spec §2/§5, M2c Task 6). `None` when this deployment has no
     /// OIDC IdP configured (`CoordinatorConfig::oidc_issuer` etc. unset) --
@@ -1999,6 +2002,26 @@ async fn run_turn_body(
             base64::engine::general_purpose::STANDARD.encode(&bytes),
         );
     }
+
+    // C17: the gateway can serve this message's attachments by handle DURING the hooks, before the user row exists. Registered only when
+    // there are attachments (a text-only or task-result turn registers nothing); the guard lives to the end of this function, so it spans
+    // both hook phases and drops on every exit (Ok, Err, cancel, deadline, panic unwind). It authorises nothing new: `fetch_owned_blob`
+    // above already proved the channel instance owns each blob.
+    let _pending = if owned_blobs.is_empty() {
+        None
+    } else {
+        let items = owned_blobs
+            .iter()
+            .map(|b| live::PendingItem {
+                channel_instance_id: b.channel_instance_id.clone(),
+                sha256: b.sha256.clone(),
+                mime: b.mime.clone(),
+                size: b.size,
+                name: names.get(&b.sha256).cloned(),
+            })
+            .collect();
+        Some(deps.pending_attachments.register(&ctx.turn_id.0, ctx.conversation, items)?)
+    };
 
     // Before this turn's user message is appended (a synthetic result must directly follow its
     // assistant row): heal a history an earlier dead turn left wedged (spec §14 C4).
@@ -3757,6 +3780,7 @@ mod claims_site_tests {
             context_window_tokens: 200_000,
             max_output_tokens: 4096,
             large_attachment_max_bytes: 5_242_880,
+            pending_attachments: Default::default(),
             default_system_prompt: None,
             live_turns: Default::default(),
             turn_control: Default::default(),

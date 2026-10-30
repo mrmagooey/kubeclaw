@@ -764,6 +764,9 @@ async fn run_server_inner(
         });
     // Shared with the workload gateway (Task 9): one live-turn set.
     let live_turns = Arc::new(kubeclaw_coordinator::turn::live::LiveTurns::default());
+    // C17: shared the same way, between the turn loop (registers) and the gateway (serves).
+    let pending_attachments =
+        Arc::new(kubeclaw_coordinator::turn::live::PendingAttachments::default());
     // G5a: one registry per process for per-conversation ordering, cancellation and the turn
     // deadline; shared with the channel service (via `deps`) and the admin surface.
     let turn_control = Arc::new(kubeclaw_coordinator::turn::control::TurnControl::new(
@@ -880,6 +883,7 @@ async fn run_server_inner(
         max_output_tokens,
         large_attachment_max_bytes,
         live_turns: live_turns.clone(),
+        pending_attachments: pending_attachments.clone(),
         turn_control: turn_control.clone(),
         oidc,
         admin_oidc_audience: config.admin_oidc.as_ref().map(|c| c.audience.clone()),
@@ -903,6 +907,7 @@ async fn run_server_inner(
         .with_health(health.clone())
         .with_catalog(Arc::new(catalog.clone()))
         .with_services(service_ctx.clone())
+        .with_pending_attachments(pending_attachments.clone())
         .with_token_reviewer(token_reviewer),
     );
     // Bound inline: a bind failure aborts startup rather than leaving a

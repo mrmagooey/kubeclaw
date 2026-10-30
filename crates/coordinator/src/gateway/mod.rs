@@ -405,6 +405,8 @@ pub struct GatewayState {
     pub exchange: exchange::ExchangeState,
     /// Spec 5.1: the broker origin (and catalog / policy) that the service URLs in an exchange response are rendered against.
     pub services: Arc<crate::secrets::resolve::ServiceContext>,
+    /// C17: the SAME `Arc` the turn loop registers the current message's not-yet-persisted attachments into.
+    pub pending_attachments: Arc<crate::turn::live::PendingAttachments>,
 }
 
 impl GatewayState {
@@ -445,6 +447,7 @@ impl GatewayState {
             mcp_deadline: MCP_REQUEST_DEADLINE,
             exchange: exchange::ExchangeState::new(exchange::system_clock()),
             services: Arc::new(Default::default()),
+            pending_attachments: Default::default(),
         })
     }
 
@@ -457,6 +460,13 @@ impl GatewayState {
     /// G6b SD3: the catalog the exchange filters a manifest's credentials against (production: the one `main` loaded).
     pub fn with_catalog(mut self, catalog: Arc<kubeclaw_broker::Catalog>) -> Self {
         self.exchange.catalog = catalog;
+        self
+    }
+
+    /// The pending-attachment registry (production: the SAME Arc as `TurnDeps.pending_attachments`). Without it a fresh, empty one
+    /// is used, which never matches: a pending handle is then a plain 404.
+    pub fn with_pending_attachments(mut self, pending: Arc<crate::turn::live::PendingAttachments>) -> Self {
+        self.pending_attachments = pending;
         self
     }
 
