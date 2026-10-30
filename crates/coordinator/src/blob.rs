@@ -160,9 +160,25 @@ pub const DEFAULT_MAX_CONCURRENT_UPLOADS: usize = 16;
 pub const MAX_LARGE_UPLOADS: usize = 2;
 
 /// Large (over 5 MiB) blob READS at once, shared by `GET /v1/blobs/:sha` and the gateway's `GET /v1/attachments/:handle`. Memory: a read
-/// loads the whole row (up to 64 MiB) and then copies it into the response body, so the worst case is about `MAX_LARGE_READS` x 2 x 64 MiB
-/// (~512 MiB); the 16-permit blob gate and the gateway's 64 in-flight permits bound nothing near that. Small blobs never take a permit.
+/// loads the whole row (up to 64 MiB) and the response body takes that buffer by move (no copy), so at most `MAX_LARGE_READS` blobs of up to
+/// 64 MiB (~256 MiB) are held at once, each until its body has been sent or dropped (the permit rides inside the body); the 16-permit blob
+/// gate and the gateway's 64 in-flight permits bound nothing near that. Small blobs never take a permit.
 pub const MAX_LARGE_READS: usize = 4;
+
+/// A response body over `bytes` that owns `permit` (if any): the permit is released when the body is dropped after being sent (or abandoned),
+/// not when the handler returns. No permit (a small blob): a plain in-memory body.
+pub(crate) fn body_holding(bytes: Vec<u8>, permit: Option<tokio::sync::OwnedSemaphorePermit>) -> axum::body::Body {
+    use futures::StreamExt;
+    match permit {
+        None => axum::body::Body::from(bytes),
+        Some(permit) => axum::body::Body::from_stream(futures::stream::once(std::future::ready(Ok::<_, std::convert::Infallible>(
+            bytes::Bytes::from(bytes),
+        ))).map(move |chunk| {
+            let _owned = &permit;
+            chunk
+        })),
+    }
+}
 
 pub struct BlobState {
     pub pool: sqlx::PgPool,
@@ -567,15 +583,17 @@ async fn fetch_blob(
     } else {
         "application/octet-stream".to_string()
     };
+    let len = bytes.len();
     (
         StatusCode::OK,
         [
+            (axum::http::header::CONTENT_LENGTH, len.to_string()),
             (CONTENT_TYPE, content_type),
             (CONTENT_DISPOSITION, "attachment".to_string()),
             (X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
             (CACHE_CONTROL, "private, no-store".to_string()),
         ],
-        bytes,
+        body_holding(bytes, _large_permit),
     )
         .into_response()
 }

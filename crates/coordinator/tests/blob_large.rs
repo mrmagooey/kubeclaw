@@ -332,3 +332,27 @@ async fn the_read_permit_is_released_after_each_large_read() {
     }
     assert_eq!(s.state.large_reads.available_permits(), MAX_LARGE_READS);
 }
+
+#[tokio::test]
+async fn the_read_permit_lives_in_the_response_body_until_it_is_consumed_or_dropped() {
+    let s = server(|b| b.with_large_attachment_max_bytes(64 * MIB)).await;
+    // Larger than the loopback socket buffers, so the server cannot finish sending while the client is not reading.
+    let large = store_blob(&s, 24 * MIB).await;
+    let mut held = Vec::new();
+    for _ in 0..MAX_LARGE_READS {
+        held.push(download(&s, &large).await); // headers only; the body stays unread
+    }
+    assert_eq!(s.state.large_reads.available_permits(), 0, "every unread body still holds its permit");
+    let r = download(&s, &large).await;
+    assert_eq!(r.status(), 503, "the fifth large read is refused while four bodies are unsent");
+    assert_eq!(r.text().await.unwrap(), "too many concurrent large downloads");
+    let first = held.remove(0);
+    assert_eq!(first.bytes().await.unwrap().len(), 24 * MIB);
+    let st = s.state.clone();
+    eventually("the permit of the consumed body", || st.large_reads.available_permits() == 1).await;
+    drop(held.remove(0)); // abandoned, not consumed
+    let st = s.state.clone();
+    eventually("the permit of the dropped body", || st.large_reads.available_permits() == 2).await;
+    let r = download(&s, &large).await;
+    assert_eq!(r.status(), 200, "positive control: permits are back");
+}

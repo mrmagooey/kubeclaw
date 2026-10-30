@@ -7,7 +7,6 @@
 use super::error::Reason;
 use super::{admit_session, authenticate, internal, live_uses, GatewayState};
 use crate::quota::{self, QuotaDecision, QuotaKind};
-use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -112,7 +111,7 @@ async fn run(state: &Arc<GatewayState>, handle: &str, headers: &HeaderMap) -> Re
                 tracing::error!(error = ?e, "writing an attachment allow audit row failed; serving nothing");
                 Reason::Internal
             })?;
-            Ok(success(row))
+            Ok(success(row, _large_permit))
         }
         Err(ResolveError::NotFound) => {
             // C17: nothing is bound yet, but a TURN-mode token may name an attachment of its OWN turn's not-yet-persisted message.
@@ -217,20 +216,20 @@ async fn serve_pending(
             tracing::error!(error = ?e, "writing an attachment allow audit row failed; serving nothing");
             Reason::Internal
         })?;
-    Ok(Some(success_parts(&item.mime, item.name.as_deref(), bytes)))
+    Ok(Some(success_parts(&item.mime, item.name.as_deref(), bytes, _large_permit)))
 }
 
-fn success(row: AttachmentRow) -> Response {
-    success_parts(&row.summary.mime, row.summary.name.as_deref(), row.bytes)
+fn success(row: AttachmentRow, permit: Option<tokio::sync::OwnedSemaphorePermit>) -> Response {
+    success_parts(&row.summary.mime, row.summary.name.as_deref(), row.bytes, permit)
 }
 
 /// The one place the download headers are set: Content-Type (else octet-stream), Content-Length, no-store, nosniff, and the RFC 5987 name
 /// only when a sanitised name exists. A bound fetch and a pending fetch both go through it.
-fn success_parts(mime: &str, name: Option<&str>, bytes: Vec<u8>) -> Response {
+fn success_parts(mime: &str, name: Option<&str>, bytes: Vec<u8>, permit: Option<tokio::sync::OwnedSemaphorePermit>) -> Response {
     let mime = HeaderValue::from_str(mime).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
     let len = bytes.len();
     let name = name.and_then(crate::turn::rich::sanitise_attachment_name);
-    let mut resp = Response::new(Body::from(bytes));
+    let mut resp = Response::new(crate::blob::body_holding(bytes, permit));
     *resp.status_mut() = StatusCode::OK;
     let h = resp.headers_mut();
     h.insert(header::CONTENT_TYPE, mime);
@@ -271,7 +270,7 @@ mod tests {
             },
             bytes: b"abc".to_vec(),
         };
-        let resp = success(row.clone());
+        let resp = success(row.clone(), None);
         let h = resp.headers();
         assert_eq!(h["content-type"], "application/pdf");
         assert_eq!(h["content-length"], "3");
@@ -281,7 +280,7 @@ mod tests {
         // No stored name: no name header (never an empty one).
         let mut anon = row;
         anon.summary.name = None;
-        assert!(success(anon).headers().get("x-kubeclaw-attachment-name").is_none());
+        assert!(success(anon, None).headers().get("x-kubeclaw-attachment-name").is_none());
     }
 
     #[test]
@@ -294,26 +293,26 @@ mod tests {
             },
             bytes: b"abc".to_vec(),
         };
-        let resp = success(row("text/plain\r\nX-Evil: 1"));
+        let resp = success(row("text/plain\r\nX-Evil: 1"), None);
         assert_eq!(resp.headers()["content-type"], "application/octet-stream");
         assert!(resp.headers().get("x-evil").is_none(), "{:?}", resp.headers());
         // Control: a clean mime is passed through, so the probe above can see a served mime.
-        assert_eq!(success(row("text/plain")).headers()["content-type"], "text/plain");
+        assert_eq!(success(row("text/plain"), None).headers()["content-type"], "text/plain");
     }
 
     #[test]
     fn the_pending_and_bound_responses_set_identical_headers() {
         use kubeclaw_store::attachment_handle::{AttachmentRow, AttachmentSummary};
-        let pending = success_parts("application/pdf", Some("my report.pdf"), b"abc".to_vec());
+        let pending = success_parts("application/pdf", Some("my report.pdf"), b"abc".to_vec(), None);
         let bound = success(AttachmentRow {
             summary: AttachmentSummary {
                 handle: "att_0123456789ab".into(), sha256: "0123456789ab".repeat(5) + "0123", channel_instance_id: "c".into(),
                 mime: "application/pdf".into(), size: 3, name: Some("my report.pdf".into()), message_id: 7, sent_at: chrono::Utc::now(),
             },
             bytes: b"abc".to_vec(),
-        });
+        }, None);
         assert_eq!(pending.headers(), bound.headers());
         assert!(pending.headers().get("x-kubeclaw-attachment-name").is_some(), "control: a named input does carry the header");
-        assert!(success_parts("application/pdf", None, b"abc".to_vec()).headers().get("x-kubeclaw-attachment-name").is_none());
+        assert!(success_parts("application/pdf", None, b"abc".to_vec(), None).headers().get("x-kubeclaw-attachment-name").is_none());
     }
 }

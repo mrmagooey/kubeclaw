@@ -686,3 +686,25 @@ async fn the_gateway_read_permit_is_released_after_each_large_read() {
     }
     assert_eq!(gw.state.large_reads.available_permits(), kubeclaw_coordinator::blob::MAX_LARGE_READS);
 }
+
+#[tokio::test]
+async fn the_gateway_read_permit_lives_in_the_response_body_until_it_is_dropped() {
+    let gw = world().await;
+    let large = vec![5u8; 24 * 1024 * 1024];
+    send(&gw, "conv", &sha("0123456789ab", 'c'), "large.pdf", "application/pdf", &large).await;
+    let _live = gw.state.live_turns.register("t1").unwrap();
+    let t = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
+    let url = format!("http://{}/v1/attachments/att_0123456789ab", gw.addr);
+    let fetch = || reqwest::Client::new().get(&url).header("x-kubeclaw-delegation", &t).send();
+    let held = fetch().await.unwrap(); // headers only; body unread
+    assert_eq!(held.status(), 200);
+    assert_eq!(gw.state.large_reads.available_permits(), kubeclaw_coordinator::blob::MAX_LARGE_READS - 1, "the unread body holds its permit");
+    drop(held);
+    for _ in 0..100 {
+        if gw.state.large_reads.available_permits() == kubeclaw_coordinator::blob::MAX_LARGE_READS {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the permit was not released after the body was dropped");
+}
