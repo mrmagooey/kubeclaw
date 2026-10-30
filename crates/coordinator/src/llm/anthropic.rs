@@ -289,6 +289,20 @@ fn build_request_body(req: &CompletionRequest) -> serde_json::Value {
     body
 }
 
+/// A tool block whose accumulated `input_json_delta` fragments are not JSON at `content_block_stop`. A distinct type so
+/// `decode_sse_events` can hold it PENDING (the block may have been cut by `max_tokens`, docs/specs/2026-10-29-v2-small-interface-items.md
+/// 5.3) without losing the text: `Display` is exactly the message this error has always had.
+#[derive(Debug)]
+struct ToolArgsNotJson(String);
+
+impl std::fmt::Display for ToolArgsNotJson {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ToolArgsNotJson {}
+
 /// State accumulated for one `tool_use` content block between its
 /// `content_block_start` and `content_block_stop` events.
 struct ToolBlockState {
@@ -381,12 +395,10 @@ fn decode_sse_event(
                 serde_json::json!({})
             } else {
                 serde_json::from_str(&state.json_buf).map_err(|e| {
-                    anyhow::anyhow!(
+                    anyhow::Error::new(ToolArgsNotJson(format!(
                         "tool_use block {} for tool '{}' produced non-JSON arguments {:?}: {e}",
-                        state.id,
-                        state.name,
-                        state.json_buf
-                    )
+                        state.id, state.name, state.json_buf
+                    )))
                 })?
             };
             Ok(Some(StreamEvent::ToolCall {
@@ -501,6 +513,9 @@ fn check_buffer_within_cap(buf: &str) -> anyhow::Result<()> {
 struct DecodeState {
     tool_blocks: HashMap<u64, ToolBlockState>,
     input_total: Option<u32>,
+    /// An invalid-JSON tool block seen at `content_block_stop`, not yet resolved: only a `message_delta` whose `stop_reason` is exactly
+    /// `max_tokens` discards it (the block was cut); anything else returns it unchanged (spec 5.3).
+    pending_tool_error: Option<anyhow::Error>,
 }
 
 /// The `type` and, for a `message_delta`, the valid non-negative `usage.output_tokens` of one event block (saturating at
@@ -526,8 +541,26 @@ fn message_kind_and_output(block: &str) -> (Option<String>, Option<u32>) {
 /// `decode_sse_event` plus the usage that spans two events: before a `message_delta`'s `End`, an output-token `Usage` carrying the
 /// input total `message_start` reported. A malformed output count, or a message with no usable input total, adds nothing.
 fn decode_sse_events(block: &str, st: &mut DecodeState) -> anyhow::Result<Vec<StreamEvent>> {
-    let decoded = decode_sse_event(block, &mut st.tool_blocks)?;
     let (kind, output) = message_kind_and_output(block);
+    // A pending cut-block error is resolved by the very next event: only a `message_delta` can keep the stream going.
+    let pending = match st.pending_tool_error.take() {
+        Some(p) if kind.as_deref() != Some("message_delta") => return Err(p),
+        p => p,
+    };
+    let decoded = match decode_sse_event(block, &mut st.tool_blocks) {
+        Err(e) if e.downcast_ref::<ToolArgsNotJson>().is_some() => {
+            st.pending_tool_error = Some(e);
+            return Ok(Vec::new());
+        }
+        other => other?,
+    };
+    if let Some(p) = pending {
+        // the `message_delta` that follows a pending error must say max_tokens, exactly, or the error stands
+        match &decoded {
+            Some(StreamEvent::End { stop_reason }) if stop_reason == "max_tokens" => {}
+            _ => return Err(p),
+        }
+    }
     let mut out = Vec::new();
     match kind.as_deref() {
         Some("message_start") => {
@@ -570,6 +603,10 @@ fn sse_to_events(
                     yield event;
                 }
             }
+        }
+        // The stream ended with a cut block unresolved (no `message_delta`): the original error, as today.
+        if let Some(pending) = state.pending_tool_error.take() {
+            Err(pending)?;
         }
     }
 }
@@ -1395,6 +1432,124 @@ mod tests {
         ])
         .await;
         assert_eq!(got, vec![usage(50, None), usage(50, Some(5)), end(), end()]);
+    }
+
+    async fn results_of(blocks: &[(&str, serde_json::Value)]) -> Vec<anyhow::Result<StreamEvent>> {
+        use futures::StreamExt;
+        let body: String = blocks.iter().map(|(n, v)| format!("event: {n}\ndata: {v}\n\n")).collect();
+        let bytes = futures::stream::iter(vec![Ok::<_, reqwest::Error>(bytes::Bytes::from(body))]);
+        let mut s = Box::pin(sse_to_events(bytes));
+        let mut out = Vec::new();
+        while let Some(e) = s.next().await {
+            out.push(e);
+        }
+        out
+    }
+    fn tool_start(index: u64) -> (&'static str, serde_json::Value) {
+        (
+            "content_block_start",
+            serde_json::json!({"type": "content_block_start", "index": index,
+                "content_block": {"type": "tool_use", "id": format!("toolu_{index}"), "name": format!("t{index}")}}),
+        )
+    }
+    fn tool_delta(index: u64, fragment: &str) -> (&'static str, serde_json::Value) {
+        (
+            "content_block_delta",
+            serde_json::json!({"type": "content_block_delta", "index": index,
+                "delta": {"type": "input_json_delta", "partial_json": fragment}}),
+        )
+    }
+    fn tool_stop(index: u64) -> (&'static str, serde_json::Value) {
+        ("content_block_stop", serde_json::json!({"type": "content_block_stop", "index": index}))
+    }
+    fn delta_stop(reason: &str) -> (&'static str, serde_json::Value) {
+        ("message_delta", serde_json::json!({"type": "message_delta", "delta": {"stop_reason": reason}}))
+    }
+    fn max_tokens_end() -> StreamEvent {
+        StreamEvent::End { stop_reason: "max_tokens".into() }
+    }
+
+    #[tokio::test]
+    async fn invalid_tool_json_then_a_max_tokens_delta_drops_the_cut_block_and_ends_normally() {
+        let got = results_of(&[tool_start(0), tool_delta(0, "{\"a\":"), tool_stop(0), delta_stop("max_tokens")]).await;
+        assert_eq!(got.len(), 1, "no ToolCall and no error: {got:?}");
+        assert_eq!(got[0].as_ref().unwrap(), &max_tokens_end());
+    }
+
+    #[tokio::test]
+    async fn invalid_tool_json_with_any_other_stop_reason_is_the_original_stream_error() {
+        for reason in ["end_turn", "tool_use", "max_tokens ", "MAX_TOKENS"] {
+            let got = results_of(&[tool_start(0), tool_delta(0, "{not json"), tool_stop(0), delta_stop(reason)]).await;
+            assert_eq!(got.len(), 1, "{reason}: {got:?}");
+            let e = got[0].as_ref().unwrap_err().to_string();
+            assert!(e.contains("tool_use block toolu_0 for tool 't0' produced non-JSON arguments"), "{reason}: {e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_tool_json_at_the_end_of_the_stream_is_flushed_as_the_original_error() {
+        let got = results_of(&[tool_start(0), tool_delta(0, "{not json"), tool_stop(0)]).await;
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].as_ref().unwrap_err().to_string().contains("produced non-JSON arguments"));
+    }
+
+    #[tokio::test]
+    async fn any_event_other_than_a_message_delta_after_a_cut_block_returns_the_pending_error() {
+        // Spec 5.3: a cut block is always the last; a later ping, message_start or next block is an error (and the first error wins).
+        for next in [
+            ("ping", serde_json::json!({"type": "ping"})),
+            tool_start(1),
+            ("message_start", serde_json::json!({"type": "message_start", "message": {"usage": {"input_tokens": 5}}})),
+            ("message_stop", serde_json::json!({"type": "message_stop"})),
+        ] {
+            let got = results_of(&[tool_start(0), tool_delta(0, "{not json"), tool_stop(0), next.clone(), delta_stop("max_tokens")]).await;
+            assert_eq!(got.len(), 1, "{next:?}: {got:?}");
+            assert!(got[0].as_ref().unwrap_err().to_string().contains("toolu_0"), "{next:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_undecodable_event_after_a_cut_block_returns_the_pending_error_not_the_decode_error() {
+        use futures::StreamExt;
+        let body = format!(
+            "{}{}{}event: content_block_delta\ndata: not-json-at-all\n\n",
+            format_args!("event: {}\ndata: {}\n\n", tool_start(0).0, tool_start(0).1),
+            format_args!("event: {}\ndata: {}\n\n", tool_delta(0, "{not json").0, tool_delta(0, "{not json").1),
+            format_args!("event: {}\ndata: {}\n\n", tool_stop(0).0, tool_stop(0).1),
+        );
+        let bytes = futures::stream::iter(vec![Ok::<_, reqwest::Error>(bytes::Bytes::from(body))]);
+        let got: Vec<_> = Box::pin(sse_to_events(bytes)).collect().await;
+        assert_eq!(got.len(), 1, "{got:?}");
+        let e = got[0].as_ref().unwrap_err().to_string();
+        assert!(e.contains("toolu_0") && e.contains("non-JSON arguments"), "{e}");
+        assert!(!e.contains("malformed SSE data line"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_whole_block_before_a_cut_one_is_kept_and_a_cut_block_that_parses_is_indistinguishable() {
+        // block 0 is whole, block 1 is cut and invalid: only block 0's ToolCall survives
+        let got = results_of(&[
+            tool_start(0), tool_delta(0, "{\"a\":1}"), tool_stop(0),
+            tool_start(1), tool_delta(1, "{\"b\":"), tool_stop(1),
+            delta_stop("max_tokens"),
+        ])
+        .await;
+        let events: Vec<StreamEvent> = got.into_iter().map(|r| r.unwrap()).collect();
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::ToolCall { id: "toolu_0".into(), name: "t0".into(), arguments: serde_json::json!({"a": 1}) },
+                max_tokens_end()
+            ]
+        );
+        // a block cut at a point where the prefix is valid JSON (here `{}`) IS emitted: the parser cannot tell, the turn loop drops it
+        let got = results_of(&[tool_start(0), tool_stop(0), delta_stop("max_tokens")]).await;
+        let events: Vec<StreamEvent> = got.into_iter().map(|r| r.unwrap()).collect();
+        assert_eq!(
+            events,
+            vec![StreamEvent::ToolCall { id: "toolu_0".into(), name: "t0".into(), arguments: serde_json::json!({}) }, max_tokens_end()],
+            "a_cut_block_whose_json_parses_is_indistinguishable_so_the_turn_loop_drops_it"
+        );
     }
 }
 

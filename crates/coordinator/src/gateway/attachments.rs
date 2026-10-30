@@ -7,7 +7,6 @@
 use super::error::Reason;
 use super::{admit_session, authenticate, internal, live_uses, GatewayState};
 use crate::quota::{self, QuotaDecision, QuotaKind};
-use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -81,8 +80,23 @@ async fn run(state: &Arc<GatewayState>, handle: &str, headers: &HeaderMap) -> Re
     let Some(conversation) = conversation else {
         return Err(deny(state, principal, &via, &resource, Reason::AttachmentNotFound).await);
     };
-    match attachment_handle::resolve(&state.pool, conversation, handle).await {
-        Ok(row) => {
+    // Size first (the `bytea` is not read), so a refused large read never loads the blob.
+    match attachment_handle::resolve_summary(&state.pool, conversation, handle).await {
+        Ok(summary) => {
+            let large_permit = match large_permit(state, summary.size) {
+                Ok(p) => p,
+                Err(()) => return refuse_large(state, principal, &via, &resource).await,
+            };
+            let row = match attachment_handle::resolve(&state.pool, conversation, handle).await {
+                Ok(row) => row,
+                // Erased between the two statements.
+                Err(ResolveError::NotFound) => return Err(deny(state, principal, &via, &resource, Reason::AttachmentNotFound).await),
+                Err(ResolveError::Ambiguous) => return Err(deny(state, principal, &via, &resource, Reason::AmbiguousHandle).await),
+                Err(ResolveError::Db(e)) => {
+                    tracing::error!(error = ?e, "gateway attachment lookup failed");
+                    return Err(Reason::Internal);
+                }
+            };
             audit::insert_audit(
                 &state.pool,
                 principal.0,
@@ -97,15 +111,40 @@ async fn run(state: &Arc<GatewayState>, handle: &str, headers: &HeaderMap) -> Re
                 tracing::error!(error = ?e, "writing an attachment allow audit row failed; serving nothing");
                 Reason::Internal
             })?;
-            Ok(success(row))
+            Ok(success(row, large_permit))
         }
-        Err(ResolveError::NotFound) => Err(deny(state, principal, &via, &resource, Reason::AttachmentNotFound).await),
+        Err(ResolveError::NotFound) => {
+            // C17: nothing is bound yet, but a TURN-mode token may name an attachment of its OWN turn's not-yet-persisted message.
+            match serve_pending(state, &claims, conversation, handle, principal, &via, &resource).await? {
+                Some(resp) => Ok(resp),
+                None => Err(deny(state, principal, &via, &resource, Reason::AttachmentNotFound).await),
+            }
+        }
         Err(ResolveError::Ambiguous) => Err(deny(state, principal, &via, &resource, Reason::AmbiguousHandle).await),
         Err(ResolveError::Db(e)) => {
             tracing::error!(error = ?e, "gateway attachment lookup failed");
             Err(Reason::Internal)
         }
     }
+}
+
+/// A read permit for a blob above the inline cap (`Ok(None)`: small, no permit; `Err`: all `MAX_LARGE_READS` are taken, never queued).
+fn large_permit(state: &GatewayState, size: i64) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, ()> {
+    if size <= crate::blob::MAX_ATTACHMENT_BYTES as i64 {
+        return Ok(None);
+    }
+    state.large_reads.clone().try_acquire_owned().map(Some).map_err(|_| ())
+}
+
+/// The over-cap answer: a deny row (`large_download_cap`; a failed write fails closed) and a 503, like the blob server's.
+async fn refuse_large(state: &GatewayState, principal: PrincipalId, via: &str, resource: &str) -> Result<Response, Reason> {
+    audit::insert_audit(&state.pool, principal.0, "read", resource, "deny", "large_download_cap", Some(via))
+        .await
+        .map_err(|e| {
+            tracing::error!(error = ?e, "writing an attachment refusal audit row failed; failing closed");
+            Reason::Internal
+        })?;
+    Ok((StatusCode::SERVICE_UNAVAILABLE, "too many concurrent large downloads").into_response())
 }
 
 /// RFC 5987 `value-chars`: attr-chars stay, every other byte of the UTF-8 name is `%XX`.
@@ -121,12 +160,76 @@ pub(crate) fn rfc5987_encode(s: &str) -> String {
     out
 }
 
-fn success(row: AttachmentRow) -> Response {
-    let mime = HeaderValue::from_str(&row.summary.mime)
-        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
-    let len = row.bytes.len();
-    let name = row.summary.name.as_deref().and_then(crate::turn::rich::sanitise_attachment_name);
-    let mut resp = Response::new(Body::from(row.bytes));
+/// C17. `None` = not a pending handle (the caller answers the usual 404). Only a turn-mode token with a `turn_id` consults the registry,
+/// keyed by that turn AND the conversation the token resolved to (`admit_session` already proved the turn is live). Every other step of
+/// the pipeline (declared uses, quota, deny rows) has run before this; the allow row is written BEFORE the bytes and a failed write serves
+/// nothing, exactly as for a bound fetch. The row says `message_id=pending`: the sending message does not exist yet.
+async fn serve_pending(
+    state: &GatewayState,
+    claims: &kubeclaw_broker::DelegationClaims,
+    conversation: kubeclaw_store::conversation::ConversationId,
+    handle: &str,
+    principal: PrincipalId,
+    via: &str,
+    resource: &str,
+) -> Result<Option<Response>, Reason> {
+    if !matches!(claims.mode, kubeclaw_broker::DelegationMode::Turn) {
+        return Ok(None);
+    }
+    let Some(turn_id) = claims.turn_id.as_deref() else {
+        return Ok(None);
+    };
+    let item = match state.pending_attachments.lookup(turn_id, conversation, handle) {
+        Ok(item) => item,
+        Err(ResolveError::NotFound) => return Ok(None),
+        Err(ResolveError::Ambiguous) => {
+            return Err(deny(state, principal, via, resource, Reason::AmbiguousHandle).await)
+        }
+        Err(ResolveError::Db(e)) => {
+            tracing::error!(error = ?e, "pending attachment lookup failed");
+            return Err(Reason::Internal);
+        }
+    };
+    let size = match kubeclaw_store::attachment::fetch_owned_blob(&state.pool, &item.channel_instance_id, &item.sha256).await {
+        Ok(Some(b)) => b.size,
+        Ok(None) => return Ok(None), // swept in the meantime: indistinguishable from not found
+        Err(e) => {
+            tracing::error!(error = ?e, "pending attachment lookup failed");
+            return Err(Reason::Internal);
+        }
+    };
+    let large_permit = match large_permit(state, size) {
+        Ok(p) => p,
+        Err(()) => return refuse_large(state, principal, via, resource).await.map(Some),
+    };
+    let bytes = match kubeclaw_store::attachment::fetch_blob_bytes(&state.pool, &item.channel_instance_id, &item.sha256).await {
+        Ok(Some(b)) => b,
+        Ok(None) => return Ok(None), // swept in the meantime: indistinguishable from not found
+        Err(e) => {
+            tracing::error!(error = ?e, "pending attachment read failed");
+            return Err(Reason::Internal);
+        }
+    };
+    audit::insert_audit(&state.pool, principal.0, "read", resource, "allow", "message_id=pending", Some(via))
+        .await
+        .map_err(|e| {
+            tracing::error!(error = ?e, "writing an attachment allow audit row failed; serving nothing");
+            Reason::Internal
+        })?;
+    Ok(Some(success_parts(&item.mime, item.name.as_deref(), bytes, large_permit)))
+}
+
+fn success(row: AttachmentRow, permit: Option<tokio::sync::OwnedSemaphorePermit>) -> Response {
+    success_parts(&row.summary.mime, row.summary.name.as_deref(), row.bytes, permit)
+}
+
+/// The one place the download headers are set: Content-Type (else octet-stream), Content-Length, no-store, nosniff, and the RFC 5987 name
+/// only when a sanitised name exists. A bound fetch and a pending fetch both go through it.
+fn success_parts(mime: &str, name: Option<&str>, bytes: Vec<u8>, permit: Option<tokio::sync::OwnedSemaphorePermit>) -> Response {
+    let mime = HeaderValue::from_str(mime).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let len = bytes.len();
+    let name = name.and_then(crate::turn::rich::sanitise_attachment_name);
+    let mut resp = Response::new(crate::blob::body_holding(bytes, permit));
     *resp.status_mut() = StatusCode::OK;
     let h = resp.headers_mut();
     h.insert(header::CONTENT_TYPE, mime);
@@ -167,7 +270,7 @@ mod tests {
             },
             bytes: b"abc".to_vec(),
         };
-        let resp = success(row.clone());
+        let resp = success(row.clone(), None);
         let h = resp.headers();
         assert_eq!(h["content-type"], "application/pdf");
         assert_eq!(h["content-length"], "3");
@@ -177,7 +280,7 @@ mod tests {
         // No stored name: no name header (never an empty one).
         let mut anon = row;
         anon.summary.name = None;
-        assert!(success(anon).headers().get("x-kubeclaw-attachment-name").is_none());
+        assert!(success(anon, None).headers().get("x-kubeclaw-attachment-name").is_none());
     }
 
     #[test]
@@ -190,10 +293,26 @@ mod tests {
             },
             bytes: b"abc".to_vec(),
         };
-        let resp = success(row("text/plain\r\nX-Evil: 1"));
+        let resp = success(row("text/plain\r\nX-Evil: 1"), None);
         assert_eq!(resp.headers()["content-type"], "application/octet-stream");
         assert!(resp.headers().get("x-evil").is_none(), "{:?}", resp.headers());
         // Control: a clean mime is passed through, so the probe above can see a served mime.
-        assert_eq!(success(row("text/plain")).headers()["content-type"], "text/plain");
+        assert_eq!(success(row("text/plain"), None).headers()["content-type"], "text/plain");
+    }
+
+    #[test]
+    fn the_pending_and_bound_responses_set_identical_headers() {
+        use kubeclaw_store::attachment_handle::{AttachmentRow, AttachmentSummary};
+        let pending = success_parts("application/pdf", Some("my report.pdf"), b"abc".to_vec(), None);
+        let bound = success(AttachmentRow {
+            summary: AttachmentSummary {
+                handle: "att_0123456789ab".into(), sha256: "0123456789ab".repeat(5) + "0123", channel_instance_id: "c".into(),
+                mime: "application/pdf".into(), size: 3, name: Some("my report.pdf".into()), message_id: 7, sent_at: chrono::Utc::now(),
+            },
+            bytes: b"abc".to_vec(),
+        }, None);
+        assert_eq!(pending.headers(), bound.headers());
+        assert!(pending.headers().get("x-kubeclaw-attachment-name").is_some(), "control: a named input does carry the header");
+        assert!(success_parts("application/pdf", None, b"abc".to_vec(), None).headers().get("x-kubeclaw-attachment-name").is_none());
     }
 }

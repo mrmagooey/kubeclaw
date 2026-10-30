@@ -133,6 +133,22 @@ fn log_include_result_widening(
     }
 }
 
+/// One `info` audit line per PUT that newly turns `by_handle` on (the capability starts receiving large attachments by handle).
+fn log_by_handle_widening(
+    principal: &PrincipalId,
+    kind: &str,
+    name: &str,
+    old: Option<&std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>>,
+    new: &std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>,
+) {
+    for hook in validation::widened_by_handle(old, new) {
+        tracing::info!(
+            admin = %principal.0, kind, name = %name, hook = hook.dotted(),
+            "admin registry hook by_handle widened"
+        );
+    }
+}
+
 // ---------- tools ----------
 
 /// Spec §4.2: every capability a manifest's `uses` names must be registered.
@@ -549,6 +565,13 @@ fn log_capability_put(principal: &PrincipalId, m: &CapabilityManifest, outcome: 
         &m.hook_config,
     );
     log_include_result_widening(
+        principal,
+        "capability",
+        &m.name,
+        old_hook_config,
+        &m.hook_config,
+    );
+    log_by_handle_widening(
         principal,
         "capability",
         &m.name,

@@ -3636,6 +3636,58 @@ async fn capability_task_complete_hook_and_include_result_are_validated_and_roun
     }
 }
 
+/// by_handle: accepted on on_attachment in both spellings and round-trips; refused (exact C12 text) on every other hook; a non-boolean is a 400.
+#[tokio::test]
+async fn capability_by_handle_is_validated_per_hook_and_round_trips() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:capabilities").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let put = |body: serde_json::Value| {
+        let (client, token) = (client.clone(), token.clone());
+        async move {
+            client
+                .put(format!("http://{addr}/admin/registry/capabilities/echo"))
+                .bearer_auth(&token)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let with = |hooks: serde_json::Value, hc: serde_json::Value| {
+        let mut v = capability_json("echo", &[]);
+        v["hooks"] = hooks;
+        v["hook_config"] = hc;
+        v
+    };
+    // the first PUT creates the capability (201); the second replaces it (200)
+    for (spelling, want) in [("kubeclaw.on_attachment", 201), ("kubeclaw/on_attachment", 200)] {
+        let r = put(with(serde_json::json!([spelling]), serde_json::json!({spelling: {"by_handle": true}}))).await;
+        assert_eq!(r.status(), want, "{spelling}");
+        let stored: serde_json::Value = sqlx::query_scalar("SELECT hook_config FROM capability_manifest WHERE name = 'echo'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored[spelling]["by_handle"], true, "{spelling}");
+    }
+    // the exact C12 text on a hook that is not on_attachment
+    let r = put(with(serde_json::json!(["kubeclaw.on_turn_pre"]), serde_json::json!({"kubeclaw.on_turn_pre": {"by_handle": true}}))).await;
+    assert_eq!(r.status(), 400);
+    let body = r.text().await.unwrap();
+    assert!(
+        body.contains("hook_config by_handle is only allowed on kubeclaw.on_attachment, not kubeclaw.on_turn_pre"),
+        "{body}"
+    );
+    // a non-boolean is refused by the manifest schema / serde
+    for bad in [serde_json::json!("yes"), serde_json::json!(1), serde_json::json!(null)] {
+        let r = put(with(serde_json::json!(["kubeclaw.on_attachment"]), serde_json::json!({"kubeclaw.on_attachment": {"by_handle": bad.clone()}}))).await;
+        assert_eq!(r.status(), 400, "{bad}");
+    }
+}
+
 /// Tool approval (spec 3.1/3.2): the flag and the list round-trip through PUT/GET, GET is explicit when absent, and a
 /// reserved hook name in `approval_tools` is a 400.
 #[tokio::test]

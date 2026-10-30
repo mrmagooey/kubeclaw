@@ -257,6 +257,20 @@ pub fn widened_include_content(
         .collect()
 }
 
+/// `[OnAttachment]` when `new` turns `by_handle` on where `old` had it off or absent (a new capability has no `old`). Disclosure only
+/// widens (the capability starts receiving large attachments by handle); turning it off or leaving it on is not an event.
+pub fn widened_by_handle(
+    old: Option<&std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>>,
+    new: &std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>,
+) -> Vec<kubeclaw_store::hook_names::HookKind> {
+    use kubeclaw_store::hook_config::by_handle_for;
+    use kubeclaw_store::hook_names::HookKind;
+    [HookKind::OnAttachment]
+        .into_iter()
+        .filter(|&k| by_handle_for(new, k) && !old.is_some_and(|o| by_handle_for(o, k)))
+        .collect()
+}
+
 /// `[OnTaskComplete]` when `new` turns `include_result` on where `old` had it off or absent (a new capability has no `old`). Disclosure
 /// only widens; turning it off or leaving it on is not an event.
 pub fn widened_include_result(
@@ -696,7 +710,8 @@ pub fn user_credentials_errors(names: &[String]) -> Vec<String> {
 /// must canonicalise to a hook the manifest declares and no two keys may canonicalise to the same hook; `budget_secs` only on the
 /// five turn-path hooks (pre, post, attachment, tool_result, reply) and `on_task_complete`; `include_result` only on
 /// `on_task_complete`; `on_error` (open|closed) only on `on_turn_pre`,
-/// `on_turn_reply` and `on_tool_result`; `include_content` only on `on_tool_result`; `include_metadata` only on `on_turn_post`; `mime` only on `on_attachment`, each entry `type/*` or `type/subtype` (lowercase, no whitespace, no
+/// `on_turn_reply` and `on_tool_result`; `include_content` only on `on_tool_result`; `include_metadata` only on `on_turn_post`; `by_handle` only on
+/// `on_attachment`; `mime` only on `on_attachment`, each entry `type/*` or `type/subtype` (lowercase, no whitespace, no
 /// parameters, not `*/*`). Duplicate MIME entries are accepted (see `dedupe_hook_mime`).
 pub fn hook_config_errors(
     hooks: &[String],
@@ -803,6 +818,13 @@ pub fn hook_config_errors(
                 kind.dotted()
             ));
         }
+        if c.by_handle.is_some() && kind != HookKind::OnAttachment {
+            errs.push(format!(
+                "hook_config by_handle is only allowed on {}, not {}",
+                HookKind::OnAttachment.dotted(),
+                kind.dotted()
+            ));
+        }
         if let Some(mime) = &c.mime {
             if kind != HookKind::OnAttachment {
                 errs.push(format!(
@@ -850,6 +872,49 @@ mod tests {
     }
     fn hooks(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn by_handle_is_only_allowed_on_on_attachment_with_the_exact_c12_text() {
+        for key in [
+            "kubeclaw.on_turn_pre",
+            "kubeclaw.on_tool_result",
+            "kubeclaw.on_task_complete",
+            "kubeclaw.on_turn_post",
+            "kubeclaw.on_principal_erased",
+        ] {
+            // present means refused, even `false`
+            for value in [serde_json::json!(true), serde_json::json!(false)] {
+                let errs = hook_config_errors(&hooks(&[key]), &hc(serde_json::json!({ key: {"by_handle": value} })));
+                let want = format!("hook_config by_handle is only allowed on kubeclaw.on_attachment, not {key}");
+                assert!(errs.iter().any(|e| e == &want), "{key} {value}: wanted {want:?} in {errs:?}");
+            }
+        }
+        for key in ["kubeclaw.on_attachment", "kubeclaw/on_attachment"] {
+            assert_eq!(
+                hook_config_errors(&hooks(&[key]), &hc(serde_json::json!({ key: {"by_handle": true} }))),
+                Vec::<String>::new(),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn widened_by_handle_only_when_newly_on() {
+        use kubeclaw_store::hook_names::HookKind::OnAttachment as A;
+        let on = hc(serde_json::json!({"kubeclaw.on_attachment": {"by_handle": true}}));
+        let on_slash = hc(serde_json::json!({"kubeclaw/on_attachment": {"by_handle": true}}));
+        let off = hc(serde_json::json!({"kubeclaw.on_attachment": {"by_handle": false}}));
+        let bare = hc(serde_json::json!({"kubeclaw.on_attachment": {"budget_secs": 5}}));
+        let none = hc(serde_json::json!({}));
+        assert_eq!(widened_by_handle(None, &on), vec![A]);
+        assert_eq!(widened_by_handle(Some(&none), &on), vec![A]);
+        assert_eq!(widened_by_handle(Some(&bare), &on), vec![A]);
+        assert_eq!(widened_by_handle(Some(&off), &on), vec![A]);
+        assert!(widened_by_handle(Some(&on), &on).is_empty());
+        assert!(widened_by_handle(Some(&on), &on_slash).is_empty(), "respelled, still on");
+        assert!(widened_by_handle(Some(&on), &off).is_empty(), "narrowing is not an event");
+        assert!(widened_by_handle(None, &off).is_empty() && widened_by_handle(None, &none).is_empty());
     }
 
     #[test]

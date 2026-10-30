@@ -57,6 +57,9 @@ pub struct HookConfig {
     /// `on_task_complete` only: opt in to receiving the finished task's result text (at most 16,000 characters) in the hook arguments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_result: Option<bool>,
+    /// `on_attachment` only: also be sent attachments above 5 MiB, as a `handle` without `data` (docs/specs/2026-10-29-v2-small-interface-items.md C5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_handle: Option<bool>,
 }
 
 /// Why a MIME filter entry is refused, or `None` when it is `type/*` or `type/subtype`: lowercase, no whitespace, no
@@ -179,6 +182,13 @@ pub fn hook_config_from_db(
                         tracing::warn!(kind, name, hook = %k, "stored hook_config include_result is not a boolean; read as false")
                     }
                 },
+                // Disclosure fails closed, as include_text does: a non-boolean reads as off.
+                "by_handle" => match mv {
+                    serde_json::Value::Bool(b) => c.by_handle = Some(b),
+                    _ => {
+                        tracing::warn!(kind, name, hook = %k, "stored hook_config by_handle is not a boolean; read as false")
+                    }
+                },
                 _ => {
                     tracing::warn!(kind, name, hook = %k, member = %m, "stored hook_config has an unknown member; ignored")
                 }
@@ -221,6 +231,11 @@ pub fn budget_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> Dura
 pub fn include_result_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> bool {
     kind == HookKind::OnTaskComplete
         && entry_for(config, kind).and_then(|c| c.include_result) == Some(true)
+}
+
+/// Whether `on_attachment` opted in to large items (`by_handle`): only that kind, only an exact `true`.
+pub fn by_handle_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> bool {
+    kind == HookKind::OnAttachment && entry_for(config, kind).and_then(|c| c.by_handle) == Some(true)
 }
 
 /// Whether `kind`'s hook opted in to receiving the turn's text: only `on_turn_pre`, `on_turn_post` and `on_turn_reply`
@@ -291,6 +306,24 @@ mod tests {
 
     fn cfg(v: serde_json::Value) -> BTreeMap<String, HookConfig> {
         hook_config_from_db("capability", "c", v)
+    }
+
+    #[test]
+    fn by_handle_is_read_leniently_fails_closed_and_is_honoured_on_on_attachment_only() {
+        let on = cfg(json!({"kubeclaw.on_attachment": {"by_handle": true}}));
+        assert!(by_handle_for(&on, HookKind::OnAttachment));
+        let slash = cfg(json!({"kubeclaw/on_attachment": {"by_handle": true}}));
+        assert!(by_handle_for(&slash, HookKind::OnAttachment), "either spelling keys the entry");
+        for bad in [json!("yes"), json!("true"), json!(1), json!(null), json!([true]), json!({}), json!(false)] {
+            let c = cfg(json!({"kubeclaw.on_attachment": {"by_handle": bad, "budget_secs": 7}}));
+            assert!(!by_handle_for(&c, HookKind::OnAttachment), "{bad}: only an exact JSON true counts");
+            assert_eq!(budget_for(&c, HookKind::OnAttachment), Duration::from_secs(7), "the other member survives");
+        }
+        assert!(!by_handle_for(&cfg(json!({})), HookKind::OnAttachment));
+        // another kind never honours it, even when a seeded row carries it
+        let seeded = cfg(json!({"kubeclaw.on_turn_pre": {"by_handle": true}}));
+        assert!(!by_handle_for(&seeded, HookKind::OnTurnPre));
+        assert!(!by_handle_for(&on, HookKind::OnTurnPre), "the on_attachment entry does not leak to another kind");
     }
 
     #[test]

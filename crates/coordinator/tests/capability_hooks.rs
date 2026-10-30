@@ -195,6 +195,9 @@ fn test_deps(pool: PgPool, capabilities: Arc<FakeCapability>, keyring: KeyRing) 
             kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
+        max_output_tokens: 4096,
+        large_attachment_max_bytes: 5_242_880,
+        pending_attachments: Default::default(),
         default_system_prompt: None,
         live_turns: Default::default(),
         turn_control: Default::default(),
@@ -594,6 +597,7 @@ fn desc(mime: &str, name: &str) -> AttachmentDescriptor {
     AttachmentDescriptor {
         mime: mime.to_string(),
         block: json!({"type": if mime.starts_with("audio/") {"audio"} else {"image"}, "data": "AAAA", "mimeType": mime, "name": name}),
+        large: false,
     }
 }
 
@@ -1753,6 +1757,7 @@ async fn a_verdict_on_on_attachment_and_on_turn_post_changes_nothing() {
     let atts = vec![AttachmentDescriptor {
         mime: "image/png".into(),
         block: json!({"type": "image", "data": "AA==", "mimeType": "image/png", "index": 0}),
+        large: false,
     }];
     let with = |is_error: bool, verdict: &str| {
         Arc::new(

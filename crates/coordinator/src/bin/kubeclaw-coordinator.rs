@@ -427,6 +427,16 @@ async fn run_server_inner(
             .ok()
             .as_deref(),
     )?;
+    // The output limit is bounded by the window (a quarter of it), so it is parsed right after it and before any DB or network work.
+    let max_output_tokens = kubeclaw_coordinator::turn::context::parse_max_output_tokens(
+        std::env::var("KUBECLAW_MAX_OUTPUT_TOKENS").ok().as_deref(),
+        context_window_tokens,
+    )?;
+    let large_attachment_max_bytes = kubeclaw_coordinator::blob::parse_large_attachment_max_bytes(
+        std::env::var("KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES")
+            .ok()
+            .as_deref(),
+    )?;
     // An oversized default prompt stops startup, never truncated (spec §3.2).
     let default_system_prompt =
         kubeclaw_coordinator::turn::system_prompt::default_system_prompt_from_env(|k| {
@@ -754,6 +764,13 @@ async fn run_server_inner(
         });
     // Shared with the workload gateway (Task 9): one live-turn set.
     let live_turns = Arc::new(kubeclaw_coordinator::turn::live::LiveTurns::default());
+    // C17: shared the same way, between the turn loop (registers) and the gateway (serves).
+    let pending_attachments =
+        Arc::new(kubeclaw_coordinator::turn::live::PendingAttachments::default());
+    // F1: one large-read semaphore for the blob listener and the workload gateway, so the bound is process-wide.
+    let large_reads = Arc::new(tokio::sync::Semaphore::new(
+        kubeclaw_coordinator::blob::MAX_LARGE_READS,
+    ));
     // G5a: one registry per process for per-conversation ordering, cancellation and the turn
     // deadline; shared with the channel service (via `deps`) and the admin surface.
     let turn_control = Arc::new(kubeclaw_coordinator::turn::control::TurnControl::new(
@@ -867,7 +884,10 @@ async fn run_server_inner(
         model: std::env::var("KUBECLAW_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string()),
         default_system_prompt,
         context_window_tokens,
+        max_output_tokens,
+        large_attachment_max_bytes,
         live_turns: live_turns.clone(),
+        pending_attachments: pending_attachments.clone(),
         turn_control: turn_control.clone(),
         oidc,
         admin_oidc_audience: config.admin_oidc.as_ref().map(|c| c.audience.clone()),
@@ -891,6 +911,8 @@ async fn run_server_inner(
         .with_health(health.clone())
         .with_catalog(Arc::new(catalog.clone()))
         .with_services(service_ctx.clone())
+        .with_pending_attachments(pending_attachments.clone())
+        .with_large_reads(large_reads.clone())
         .with_token_reviewer(token_reviewer),
     );
     // Bound inline: a bind failure aborts startup rather than leaving a
@@ -1036,11 +1058,16 @@ async fn run_server_inner(
     // alongside admin REST above and gRPC ChannelService below, on the
     // bind address `CoordinatorConfig::blob_bind` has declared since M2a
     // with nothing behind it until now.
-    let blob_state = Arc::new(BlobState::new(pool.clone()).with_channel_token_minting(
-        keyring.clone(),
-        Arc::new(catalog.clone()),
-        config.channel_token_max_ttl_secs,
-    ));
+    let blob_state = Arc::new(
+        BlobState::new(pool.clone())
+            .with_large_attachment_max_bytes(large_attachment_max_bytes)
+            .with_large_reads(large_reads.clone())
+            .with_channel_token_minting(
+                keyring.clone(),
+                Arc::new(catalog.clone()),
+                config.channel_token_max_ttl_secs,
+            ),
+    );
     let blob_bind = config.blob_bind;
     let blob_shutdown = shutdown.clone();
     let blob_tls = listener_tls.as_ref().map(|t| t.acceptor.clone());

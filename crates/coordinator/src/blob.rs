@@ -23,6 +23,32 @@ use tokio::sync::Semaphore;
 /// A2: 5 MiB raw per attachment, independent of `Features.max_message_bytes`.
 pub const MAX_ATTACHMENT_BYTES: usize = 5 * 1024 * 1024;
 
+/// The hard maximum of the opt-in large attachment tier (docs/specs/2026-10-29-v2-small-interface-items.md C2); migration 0059
+/// relaxes the blob size CHECK to exactly this.
+pub const MAX_LARGE_ATTACHMENT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Reads `KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES`. Unset is `MAX_ATTACHMENT_BYTES` (5 MiB), which means the large tier is OFF. A value
+/// below the inline cap, above 64 MiB, or not a number is a startup error naming the variable.
+pub fn parse_large_attachment_max_bytes(raw: Option<&str>) -> anyhow::Result<usize> {
+    let Some(raw) = raw else {
+        return Ok(MAX_ATTACHMENT_BYTES);
+    };
+    let n: usize = raw.trim().parse().map_err(|e| {
+        anyhow::anyhow!("KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES={raw:?} is not a number: {e}")
+    })?;
+    if n < MAX_ATTACHMENT_BYTES {
+        anyhow::bail!(
+            "KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES={n} is below the minimum of {MAX_ATTACHMENT_BYTES} (the inline attachment cap; leave it unset to keep the large tier off)"
+        );
+    }
+    if n > MAX_LARGE_ATTACHMENT_BYTES {
+        anyhow::bail!(
+            "KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES={n} is above the maximum of {MAX_LARGE_ATTACHMENT_BYTES}"
+        );
+    }
+    Ok(n)
+}
+
 /// A2's own compile-time check: this ceiling's base64 form (4/3 inflation)
 /// plus a 64 KiB JSON-envelope allowance must stay under the unchanged
 /// `hooks::MAX_INLINE_CONTENT_BYTES` (8 MiB) -- otherwise a full-size
@@ -128,6 +154,32 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// its own (no new buffering behavior to reason about).
 pub const DEFAULT_MAX_CONCURRENT_UPLOADS: usize = 16;
 
+/// C4: large (over 5 MiB) uploads read at once, in addition to the 16-permit gate. Memory: each large upload costs about 2-3x its
+/// body at worst (Vec growth slack of up to ~2x capacity, plus the copy sqlx makes when binding the bytes), so two concurrent 64 MiB
+/// uploads can briefly use a few hundred MiB, on top of 16 x 5 MiB for the small ones.
+pub const MAX_LARGE_UPLOADS: usize = 2;
+
+/// Large (over 5 MiB) blob READS at once, shared by `GET /v1/blobs/:sha` and the gateway's `GET /v1/attachments/:handle`. Memory: a read
+/// loads the whole row (up to 64 MiB) and the response body takes that buffer by move (no copy), so at most `MAX_LARGE_READS` blobs of up to
+/// 64 MiB (~256 MiB) are held at once, each until its body has been sent or dropped (the permit rides inside the body); the 16-permit blob
+/// gate and the gateway's 64 in-flight permits bound nothing near that. Small blobs never take a permit.
+pub const MAX_LARGE_READS: usize = 4;
+
+/// A response body over `bytes` that owns `permit` (if any): the permit is released when the body is dropped after being sent (or abandoned),
+/// not when the handler returns. No permit (a small blob): a plain in-memory body.
+pub(crate) fn body_holding(bytes: Vec<u8>, permit: Option<tokio::sync::OwnedSemaphorePermit>) -> axum::body::Body {
+    use futures::StreamExt;
+    match permit {
+        None => axum::body::Body::from(bytes),
+        Some(permit) => axum::body::Body::from_stream(futures::stream::once(std::future::ready(Ok::<_, std::convert::Infallible>(
+            bytes::Bytes::from(bytes),
+        ))).map(move |chunk| {
+            let _owned = &permit;
+            chunk
+        })),
+    }
+}
+
 pub struct BlobState {
     pub pool: sqlx::PgPool,
     /// See `DEFAULT_REQUEST_TIMEOUT`. A state field (not a baked-in
@@ -137,6 +189,12 @@ pub struct BlobState {
     pub request_timeout: Duration,
     /// See `DEFAULT_MAX_CONCURRENT_UPLOADS`.
     pub max_concurrent_uploads: usize,
+    /// The effective upload ceiling (`parse_large_attachment_max_bytes`): `MAX_ATTACHMENT_BYTES` means the large tier is off.
+    pub large_max_bytes: usize,
+    /// `MAX_LARGE_UPLOADS` permits, taken when a body first exceeds `MAX_ATTACHMENT_BYTES` and held until it is stored.
+    pub large_uploads: Arc<Semaphore>,
+    /// `MAX_LARGE_READS` permits, taken before a blob above `MAX_ATTACHMENT_BYTES` is loaded for a read; the gateway holds the SAME Arc.
+    pub large_reads: Arc<Semaphore>,
     /// What `POST /v1/channel-token` needs to sign a renewal. `None` (tests that only exercise blobs) means the
     /// route answers 503: it never mints without them.
     pub token_minting: Option<TokenMinting>,
@@ -156,8 +214,23 @@ impl BlobState {
             pool,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             max_concurrent_uploads: DEFAULT_MAX_CONCURRENT_UPLOADS,
+            large_max_bytes: MAX_ATTACHMENT_BYTES,
+            large_uploads: Arc::new(Semaphore::new(MAX_LARGE_UPLOADS)),
+            large_reads: Arc::new(Semaphore::new(MAX_LARGE_READS)),
             token_minting: None,
         }
+    }
+
+    /// Production wiring (`main` passes the parsed `KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES`); unset keeps `MAX_ATTACHMENT_BYTES` (tier off).
+    pub fn with_large_attachment_max_bytes(mut self, large_max_bytes: usize) -> Self {
+        self.large_max_bytes = large_max_bytes;
+        self
+    }
+
+    /// Production wiring: the large-read semaphore the workload gateway also holds (`GatewayState::with_large_reads`).
+    pub fn with_large_reads(mut self, large_reads: Arc<Semaphore>) -> Self {
+        self.large_reads = large_reads;
+        self
     }
 
     /// Enables `POST /v1/channel-token` (production `main` always does).
@@ -191,31 +264,57 @@ impl BlobState {
 }
 
 enum CapOutcome {
-    Ok { bytes: Vec<u8>, sha256_hex: String },
-    TooLarge,
+    /// `large` is the held large permit, if the body crossed 5 MiB; the caller keeps it until the row is stored.
+    Ok { bytes: Vec<u8>, sha256_hex: String, large: Option<tokio::sync::OwnedSemaphorePermit> },
+    /// Over `limit` (`MAX_ATTACHMENT_BYTES`, or the large ceiling once the permit was taken).
+    TooLarge { limit: usize },
+    /// Both large permits are taken.
+    LargeBusy,
+    /// The layer-1 query failed: the upload is refused, never accepted.
+    CheckFailed,
 }
 
-/// Reads `body` incrementally, hashing as it goes, aborting as soon as
-/// the cumulative size exceeds `MAX_ATTACHMENT_BYTES` -- A3's "rejected
-/// mid-read, not after buffering the whole thing". Never returns a
-/// buffer larger than the cap plus one chunk's worth of overshoot.
-async fn read_capped_body(body: Body) -> anyhow::Result<CapOutcome> {
+/// Reads `body` incrementally, hashing as it goes. Up to `MAX_ATTACHMENT_BYTES` this is A3's rejected-mid-read cap. When the running size
+/// would FIRST exceed it (C15, before the crossing chunk is appended): tier off -> `TooLarge`; C7 layer 1 (some registered capability
+/// opted in with `by_handle`) false -> `TooLarge` at the inline cap; then one of `MAX_LARGE_UPLOADS` permits (no queueing); then the
+/// limit becomes `large_max_bytes`. The crossing chunk is only appended after the checks.
+async fn read_capped_body(body: Body, state: &BlobState) -> anyhow::Result<CapOutcome> {
     let mut stream = body.into_data_stream();
     let mut hasher = Sha256::new();
     let mut buf: Vec<u8> = Vec::new();
+    let mut limit = MAX_ATTACHMENT_BYTES;
+    let mut permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| anyhow::anyhow!("reading upload body: {e}"))?;
-        if buf.len() + chunk.len() > MAX_ATTACHMENT_BYTES {
-            return Ok(CapOutcome::TooLarge);
+        if buf.len() + chunk.len() > limit {
+            if permit.is_some() || state.large_max_bytes <= MAX_ATTACHMENT_BYTES {
+                return Ok(CapOutcome::TooLarge { limit });
+            }
+            match kubeclaw_store::capability::any_by_handle_attachment_hook(&state.pool).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::warn!("rejecting large blob upload: no by_handle hook registered");
+                    return Ok(CapOutcome::TooLarge { limit });
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "large upload layer-1 check failed; refusing the upload");
+                    return Ok(CapOutcome::CheckFailed);
+                }
+            }
+            match state.large_uploads.clone().try_acquire_owned() {
+                Ok(p) => permit = Some(p),
+                Err(_) => return Ok(CapOutcome::LargeBusy),
+            }
+            limit = state.large_max_bytes;
+            if buf.len() + chunk.len() > limit {
+                return Ok(CapOutcome::TooLarge { limit });
+            }
         }
         hasher.update(&chunk);
         buf.extend_from_slice(&chunk);
     }
     let sha256_hex = format!("{:x}", hasher.finalize());
-    Ok(CapOutcome::Ok {
-        bytes: buf,
-        sha256_hex,
-    })
+    Ok(CapOutcome::Ok { bytes: buf, sha256_hex, large: permit })
 }
 
 fn bearer_credential(headers: &HeaderMap) -> Option<String> {
@@ -328,15 +427,22 @@ async fn upload_blob(
         }
     }
 
-    let (bytes, sha256_hex) = match read_capped_body(body).await {
-        Ok(CapOutcome::Ok { bytes, sha256_hex }) => (bytes, sha256_hex),
-        Ok(CapOutcome::TooLarge) => {
-            tracing::warn!(instance_id = ?instance_id, "rejecting blob upload: exceeds MAX_ATTACHMENT_BYTES");
+    let (bytes, sha256_hex, _large_permit) = match read_capped_body(body, &state).await {
+        Ok(CapOutcome::Ok { bytes, sha256_hex, large }) => (bytes, sha256_hex, large),
+        Ok(CapOutcome::TooLarge { limit }) => {
+            tracing::warn!(instance_id = ?instance_id, limit, "rejecting blob upload: exceeds the attachment ceiling");
             return (
                 StatusCode::PAYLOAD_TOO_LARGE,
-                format!("attachment exceeds the {MAX_ATTACHMENT_BYTES}-byte ceiling"),
+                format!("attachment exceeds the {limit}-byte ceiling"),
             )
                 .into_response();
+        }
+        Ok(CapOutcome::LargeBusy) => {
+            tracing::warn!(instance_id = ?instance_id, "rejecting large blob upload: both large permits are taken");
+            return (StatusCode::SERVICE_UNAVAILABLE, "too many concurrent large uploads").into_response();
+        }
+        Ok(CapOutcome::CheckFailed) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "storing attachment failed").into_response();
         }
         Err(e) => {
             tracing::error!(error = %e, instance_id = ?instance_id, "reading blob upload body failed");
@@ -435,6 +541,18 @@ async fn fetch_blob(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
+    // Only a blob above the inline cap takes a read permit (no queueing), held until the response owns the bytes; the size came from
+    // the row above, so refusing never loads the blob.
+    let large_permit = if row.size > MAX_ATTACHMENT_BYTES as i64 {
+        match state.large_reads.clone().try_acquire_owned() {
+            Ok(p) => Some(p),
+            Err(_) => {
+                return (StatusCode::SERVICE_UNAVAILABLE, "too many concurrent large downloads").into_response();
+            }
+        }
+    } else {
+        None
+    };
     let bytes = match kubeclaw_store::attachment::fetch_blob_bytes(
         &state.pool,
         &instance_id,
@@ -465,15 +583,17 @@ async fn fetch_blob(
     } else {
         "application/octet-stream".to_string()
     };
+    let len = bytes.len();
     (
         StatusCode::OK,
         [
+            (axum::http::header::CONTENT_LENGTH, len.to_string()),
             (CONTENT_TYPE, content_type),
             (CONTENT_DISPOSITION, "attachment".to_string()),
             (X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
             (CACHE_CONTROL, "private, no-store".to_string()),
         ],
-        bytes,
+        body_holding(bytes, large_permit),
     )
         .into_response()
 }
@@ -828,5 +948,40 @@ mod tests {
         // runtime.
         let base64_len = MAX_ATTACHMENT_BYTES.div_ceil(3) * 4;
         assert!(base64_len + 64 * 1024 < crate::turn::hooks::MAX_INLINE_CONTENT_BYTES);
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_new_state_has_the_tier_off_and_two_large_permits() {
+        let pool = sqlx::PgPool::connect_lazy("postgres://u:p@localhost/db").unwrap();
+        let s = BlobState::new(pool);
+        assert_eq!(s.large_max_bytes, MAX_ATTACHMENT_BYTES);
+        assert_eq!(s.large_uploads.available_permits(), MAX_LARGE_UPLOADS);
+        assert_eq!(MAX_LARGE_UPLOADS, 2);
+        let s = s.with_large_attachment_max_bytes(8 * 1024 * 1024);
+        assert_eq!(s.large_max_bytes, 8 * 1024 * 1024);
+    }
+
+    #[test]
+    fn parse_large_attachment_max_bytes_defaults_to_the_inline_cap_and_bounds_the_range() {
+        assert_eq!(parse_large_attachment_max_bytes(None).unwrap(), MAX_ATTACHMENT_BYTES, "unset = tier off");
+        assert_eq!(parse_large_attachment_max_bytes(Some("5242880")).unwrap(), 5_242_880);
+        assert_eq!(parse_large_attachment_max_bytes(Some(" 8388608 ")).unwrap(), 8_388_608);
+        assert_eq!(parse_large_attachment_max_bytes(Some("67108864")).unwrap(), MAX_LARGE_ATTACHMENT_BYTES);
+        let low = parse_large_attachment_max_bytes(Some("5242879")).unwrap_err().to_string();
+        assert!(
+            low.contains("KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES=5242879 is below the minimum of 5242880 (the inline attachment cap; leave it unset to keep the large tier off)"),
+            "{low}"
+        );
+        let high = parse_large_attachment_max_bytes(Some("67108865")).unwrap_err().to_string();
+        assert!(high.contains("KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES=67108865 is above the maximum of 67108864"), "{high}");
+        for bad in ["abc", "", "-1", "5.5e6", "8 MiB"] {
+            let e = parse_large_attachment_max_bytes(Some(bad)).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES") && e.contains("is not a number"), "{bad}: {e}");
+        }
     }
 }

@@ -343,6 +343,9 @@ async fn spawn_server_service_configured(
             kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
+        max_output_tokens: 4096,
+        large_attachment_max_bytes: 5_242_880,
+        pending_attachments: Default::default(),
         default_system_prompt: None,
         live_turns: Default::default(),
         turn_control: Default::default(),
@@ -3600,6 +3603,32 @@ async fn a_good_register_is_answered_first_with_registered_carrying_the_session_
     assert_eq!(r.server_version, env!("CARGO_PKG_VERSION"));
     let config: serde_json::Value = serde_json::from_str(&r.config_json).unwrap();
     assert_eq!(config, serde_json::json!({"room": "ops"}));
+}
+
+#[tokio::test]
+async fn registered_advertises_the_large_ceiling_when_the_tier_is_on_and_5_mib_when_off() {
+    for (ceiling, want) in [(8_388_608usize, 8_388_608u32), (5_242_880, 5_242_880)] {
+        let (pool, _container) = test_pool().await;
+        insert_channel(&pool, "chan-lim", "cred").await;
+        let (_deps, _registry, addr) = spawn_server_configured(
+            pool,
+            Arc::new(FakeLlm::scripted(vec![])),
+            HashMap::new(),
+            None,
+            move |d| d.large_attachment_max_bytes = ceiling,
+        )
+        .await;
+        let (_tx, mut stream) = open_session_with(addr, register_msg("chan-lim"), "cred").await;
+        let first = tokio::time::timeout(Duration::from_secs(5), stream.message())
+            .await
+            .expect("Registered must arrive promptly")
+            .unwrap()
+            .expect("a frame");
+        let Some(coordinator_msg::Payload::Registered(r)) = first.payload else {
+            panic!("the first frame must be Registered, got {first:?}");
+        };
+        assert_eq!(r.limits.expect("limits").max_attachment_bytes, want, "ceiling {ceiling}");
+    }
 }
 
 #[tokio::test]

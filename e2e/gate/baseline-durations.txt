@@ -9,6 +9,7 @@
 193.00 capability_user_credentials 6
 174.00 background_tasks 8
 150.00 schedule_lifecycle 1
+145.00 small_interface_items 9
 137.00 admin_api_keys 1
 132.00 capability_health 4
 122.00 turn 7
@@ -109,3 +110,4 @@
 1.00 docs_tool_pod_small 4
 1.00 docs_attachment_hook_contract 7
 1.00 docs_attachment_handles 6
+1.00 docs_small_interface_items 4

@@ -275,3 +275,35 @@ async fn a_dropped_request_stops_the_delay() {
     assert!(r.is_err(), "should still be waiting");
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
 }
+
+#[tokio::test]
+async fn cut_at_limit_streams_a_max_tokens_stop_and_the_call_recorder_keeps_max_tokens() {
+    let app = app();
+    let post = |app: axum::Router, stream: bool, max: Option<u64>| async move {
+        let mut body = serde_json::json!({"stream": stream, "messages": [{"role": "user", "content": "CUT_AT_LIMIT"}]});
+        if let Some(m) = max {
+            body["max_tokens"] = serde_json::json!(m);
+        }
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap()
+    };
+    let sse = post(app.clone(), true, Some(3000)).await;
+    assert!(sse.contains("\"stop_reason\":\"max_tokens\""), "{sse}");
+    assert!(sse.contains("partial reply that stopped at the output limit"), "{sse}");
+    let plain: serde_json::Value = serde_json::from_str(&post(app.clone(), false, None).await).unwrap();
+    assert_eq!(plain["stop_reason"], "max_tokens");
+    let calls = app
+        .oneshot(Request::get("/debug/calls").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&calls.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(v["calls"][0]["max_tokens"], 3000, "the recorded limit");
+    assert!(v["calls"][1]["max_tokens"].is_null(), "absent when the request had none (control)");
+}

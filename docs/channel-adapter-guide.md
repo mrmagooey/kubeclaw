@@ -172,7 +172,7 @@ the secret backends, for anything sensitive). An instance may carry an optional
   `max_pending_per_conversation`, `outbound_buffer_frames`, and `max_inbound_text_bytes` and
   `max_conversation_ref_bytes`, which are 0 from a coordinator that predates them, meaning "not stated"; see
   "Inbound limits" below), `server_version`, and `config_json`
-  (the instance's operator-supplied `config` object serialized as JSON; `{}` when none was set).
+  (the instance's operator-supplied `config` object serialized as JSON; `{}` when none was set). `max_attachment_bytes` is 5242880 by default and the operator's `KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES` (up to 67108864) when the large tier is on; even then an upload above 5 MiB can still be refused with a `413` while no registered capability accepts large attachments.
   An adapter that predates it can ignore the frame: match the variants you know and skip the rest.
 - `OutboundStart` is emitted when a message is ACCEPTED, in the order you sent your messages,
   which can be long before its turn runs (section 10). It is not a "running" signal.
@@ -191,7 +191,7 @@ the secret backends, for anything sensitive). An instance may carry an optional
 - `OutboundEnd.text` always carries the full reply text, whether or not you
   streamed it, so an adapter that declared no streaming renders `text` from the
   end alone, and a streaming adapter should reconcile its rendered chunks with
-  `text` at the end.
+  `text` at the end. A reply the model's provider cut off at the output limit ends with `[reply cut off: output limit reached]`; render it as ordinary text.
 - Exactly one `OutboundEnd` closes the turn. If it carries `error`
   (`{code, message}`; the code says why, see section 10), the turn failed: `text` is empty and
   no attachments or links are present. Show the user the error message, EXCEPT for the codes
@@ -362,7 +362,7 @@ reference adapter requires it in `KUBECLAW_BLOB_BASE_URL` and trims a trailing
 slash). `POST <blob base>/v1/blobs` with headers `x-kubeclaw-channel-instance:
 <instance id>` and `x-kubeclaw-channel-credential: <credential>` (the SAME headers
 and the SAME credential you use on the gRPC stream and on `POST /v1/channel-token`), `Content-Type` set to the attachment's mime, body at
-most 5 MiB. The response is `{uri, mime, size, sha256}`. Put the returned refs
+most 5 MiB (the `limits.max_attachment_bytes` of `Registered` when the operator enabled the large tier). The response is `{uri, mime, size, sha256}`. Put the returned refs
 in `Inbound.attachments`.
 
 The channel-prefixed pair is the primary form. The older pair, `x-kubeclaw-instance: <instance id>` with
@@ -394,7 +394,7 @@ stored and returned `mime` is `image/png`. Then:
 Documents are accepted, but the coordinator never parses one. A document no capability covers is sent to the model in the provider's own format when the provider can read its type (a PDF and plain, Markdown, CSV and JSON text with Anthropic); otherwise it reaches the model only as text that a capability's `kubeclaw.on_attachment` hook returns, and a hook is sent a document only when its `hook_config` `mime` filter names the type (an absent filter means images and audio only). When no hook handled the documents in a message, the coordinator refuses the whole message before storing it: the turn ends with a `turn_error` whose message is exactly `document attachments need a capability whose on_attachment mime filter covers them; none is enabled` (it names no file). Behaviour change: a PDF or text document that no hook covers used to meet that refusal and now reaches the model provider; an operator who must keep documents away from it deploys an `on_attachment` hook whose `mime` filter covers the type, and the hook's text replaces the document. A native document is sent for the current turn only, so later turns see just the `[attachment att_...: ...]` label, and a non-UTF-8 text file reaches the model with replacement characters. Two more fixed turn errors exist: for a message whose native documents are too big, `the documents in this message are too large for the model to read directly; send a smaller document, or ask the operator to enable a capability that extracts them`, and for an `on_attachment` payload over 8 MiB, `the attachments in this message are too large to send to a capability together; send them in separate messages`. Your adapter shows any of these texts as it shows any other turn error; with `reference/channel-http` it is in the done event's `text`. For the refusal, an operator fixes it by registering a capability for documents whose `hook_config` `mime` filter names them (see "Writing an attachment hook" in `capability-author-guide.md`); a too-large message is fixed by the user sending a smaller document, or the files in separate messages. When your adapter refuses a file type, it tells the user itself, on the platform, in plain words (for example "I can read images, audio and documents, not videos"): the coordinator never sees a refused file, so it cannot explain it for you. The bytes are **not sniffed**
 against the claimed type: a body that is not really a PDF is stored as the type you declared, and a hook must treat the bytes as untrusted and possibly mis-labelled. Downloads are always `Content-Disposition: attachment` with `X-Content-Type-Options: nosniff`.
 
-**Limits.** At most 5 MiB (5242880 bytes) per upload; at most 16 requests are handled at the same time on the blob listener (uploads, fetches and token renewals share the gate); a request that has not
+**Limits.** At most 5 MiB (5242880 bytes) per upload, or the advertised `max_attachment_bytes` up to 64 MiB when the operator enabled the large tier and a capability accepts large attachments (the check is made when the body passes 5 MiB, so a `413` is still possible; the large tier is one buffered request with the same 120 second timeout, not a chunked or resumable upload, and at most 2 large uploads run at once); at most 16 requests are handled at the same time on the blob listener (uploads, fetches and token renewals share the gate); a request that has not
 finished within 120 seconds is terminated (`408`). Authentication and the type check happen before the body is read, so a refused request
 costs the coordinator nothing.
 
@@ -404,10 +404,10 @@ costs the coordinator nothing.
 | `400` | the request body could not be read (interrupted or malformed). Retry once; if it repeats, the client is sending a bad body |
 | `401` | `x-kubeclaw-channel-instance` or `x-kubeclaw-channel-credential` (or, for the legacy pair, `x-kubeclaw-instance` or `Authorization: Bearer`) is missing, or the credential does not match that instance. same channel credential as on `Session`; may be rotated or revoked: re-read it as for a rejected `Session` (section 1); do not retry with the same one |
 | `408` | the 120 second timeout. Retry once; split or shrink the upload on a slow link |
-| `413` | the body is over 5 MiB. Tell the user the file is too large; do not retry |
+| `413` | the body is over 5 MiB with the large tier off or no capability accepting large attachments, or over the advertised ceiling (the text says `attachment exceeds the <n>-byte ceiling`). Tell the user the file is too large; do not retry |
 | `415` | the type is not accepted (checked before the credential, so a bad type with a bad credential is `415`). Convert, or tell the user the type is unsupported; do not retry |
 | `500` | the coordinator failed to verify the credential or store the blob; retry |
-| `503` | more than 16 requests are already in flight on the blob listener (uploads and fetches alike); retry with backoff |
+| `503` | more than 16 requests are already in flight on the blob listener (uploads and fetches alike), or two large uploads are already running (`too many concurrent large uploads`); retry with backoff. A `GET /v1/blobs/:sha` of a blob above 5 MiB gets the same `503` with the text `too many concurrent large downloads` when 4 large downloads are already running |
 
 **Retention: upload at send time.** A blob that no message references is eligible for removal one hour after it was uploaded.
 The reclaim runs when a later upload arrives (any instance's), so an orphan can outlive the hour, but you must not rely on it.
@@ -457,7 +457,7 @@ Unicode format/bidi character in the URI. Titles have whitespace and control
 characters turned to spaces, format/bidi characters (U+202A-202E,
 U+2066-2069, U+200B-200F, U+FEFF, ...) removed, and are cut to 200 characters.
 Nothing more: a title is still untrusted text. At most 20 links, deduplicated
-by `uri`.
+by `uri`. Links may come from tools and from hooks (`kubeclaw.on_turn_pre` and `kubeclaw.on_attachment` results); the adapter cannot tell which, and the same rules apply.
 
 They are NOT citations and not proof of any statement. Render them as "links
 the tools consulted". As defence in depth, allowlist the scheme (`http`/`https`)

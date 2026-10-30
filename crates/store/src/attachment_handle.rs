@@ -82,14 +82,13 @@ impl From<sqlx::Error> for ResolveError {
     }
 }
 
-/// (channel_instance_id, mime, size, bytes, message_id, sent_at, content)
-type ResolveRow = (String, String, i64, Vec<u8>, i64, DateTime<Utc>, serde_json::Value);
+/// (channel_instance_id, mime, size, bytes (NULL unless asked for), message_id, sent_at, content)
+type ResolveRow = (String, String, i64, Option<Vec<u8>>, i64, DateTime<Utc>, serde_json::Value);
 /// (sha256, channel_instance_id, mime, size, message_id, sent_at, content)
 type ListRow = (String, String, String, i64, i64, DateTime<Utc>, serde_json::Value);
 
-/// Resolves `handle` inside `conversation`. The bytes come back in the same row as their metadata, so a concurrent
-/// erasure yields bytes or `NotFound`, never a partial answer.
-pub async fn resolve(pool: &PgPool, conversation: ConversationId, handle: &str) -> Result<AttachmentRow, ResolveError> {
+/// The one sha256 `handle` names inside `conversation`: zero distinct matches `NotFound`, two or more `Ambiguous`.
+async fn unique_sha(pool: &PgPool, conversation: ConversationId, handle: &str) -> Result<String, ResolveError> {
     let prefix = parse_handle(handle).ok_or(ResolveError::NotFound)?;
     let shas: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT ma.sha256 FROM message_attachment ma \
@@ -102,13 +101,24 @@ pub async fn resolve(pool: &PgPool, conversation: ConversationId, handle: &str) 
     .bind(HANDLE_HEX_LEN as i32)
     .fetch_all(pool)
     .await?;
-    let sha256 = match shas.as_slice() {
-        [] => return Err(ResolveError::NotFound),
-        [one] => one.clone(),
-        _ => return Err(ResolveError::Ambiguous),
-    };
+    match shas.as_slice() {
+        [] => Err(ResolveError::NotFound),
+        [one] => Ok(one.clone()),
+        _ => Err(ResolveError::Ambiguous),
+    }
+}
+
+/// The shared lookup behind `resolve` and `resolve_summary`. With `with_bytes` false the `bytea` column is never produced (the
+/// `CASE` is not taken), so a caller that only needs the size does not read a 64 MiB blob.
+async fn lookup(
+    pool: &PgPool,
+    conversation: ConversationId,
+    handle: &str,
+    with_bytes: bool,
+) -> Result<(AttachmentSummary, Option<Vec<u8>>), ResolveError> {
+    let sha256 = unique_sha(pool, conversation, handle).await?;
     let row: Option<ResolveRow> = sqlx::query_as(
-        "SELECT ma.channel_instance_id, b.mime, b.size, b.bytes, m.id, m.created_at, m.content \
+        "SELECT ma.channel_instance_id, b.mime, b.size, CASE WHEN $3 THEN b.bytes END, m.id, m.created_at, m.content \
          FROM message_attachment ma \
          JOIN message m ON m.id = ma.message_id \
          JOIN blob b ON b.channel_instance_id = ma.channel_instance_id AND b.sha256 = ma.sha256 \
@@ -117,24 +127,36 @@ pub async fn resolve(pool: &PgPool, conversation: ConversationId, handle: &str) 
     )
     .bind(conversation.0)
     .bind(&sha256)
+    .bind(with_bytes)
     .fetch_optional(pool)
     .await?;
     let Some((channel_instance_id, mime, size, bytes, message_id, sent_at, content)) = row else {
         return Err(ResolveError::NotFound); // erased between the two statements
     };
-    Ok(AttachmentRow {
-        summary: AttachmentSummary {
-            handle: handle_for(&sha256),
-            name: attachment_name(&content, &sha256),
-            sha256,
-            channel_instance_id,
-            mime,
-            size,
-            message_id,
-            sent_at,
-        },
-        bytes,
-    })
+    let summary = AttachmentSummary {
+        handle: handle_for(&sha256),
+        name: attachment_name(&content, &sha256),
+        sha256,
+        channel_instance_id,
+        mime,
+        size,
+        message_id,
+        sent_at,
+    };
+    Ok((summary, bytes))
+}
+
+/// Resolves `handle` inside `conversation`. The bytes come back in the same row as their metadata, so a concurrent
+/// erasure yields bytes or `NotFound`, never a partial answer.
+pub async fn resolve(pool: &PgPool, conversation: ConversationId, handle: &str) -> Result<AttachmentRow, ResolveError> {
+    let (summary, bytes) = lookup(pool, conversation, handle, true).await?;
+    Ok(AttachmentRow { summary, bytes: bytes.unwrap_or_default() })
+}
+
+/// `resolve` without the bytes: the same lookup and the same errors, but the `bytea` is never read, so refusing a large blob
+/// does not load it (docs/specs/2026-10-29-v2-small-interface-items.md 6.3 item 6).
+pub async fn resolve_summary(pool: &PgPool, conversation: ConversationId, handle: &str) -> Result<AttachmentSummary, ResolveError> {
+    Ok(lookup(pool, conversation, handle, false).await?.0)
 }
 
 /// The conversation's attachments, newest send first, one row per distinct blob (its latest send), at most `limit`.

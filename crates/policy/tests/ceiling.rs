@@ -1006,7 +1006,7 @@ async fn a_per_instance_ceiling_role_overrides_the_install_wide_cap_for_that_ins
     }
 
     let engine = SqlPolicyEngine::new(pool.clone());
-    let mut check = |ch: &'static str, res: &'static str| {
+    let check = |ch: &'static str, res: &'static str| {
         let engine = &engine;
         let p = PrincipalId(gina.0);
         async move {

@@ -395,6 +395,15 @@ pub struct TurnDeps {
     /// refuses anything below `context::MIN_CONTEXT_WINDOW_TOKENS` -- so by
     /// the time a `TurnDeps` exists this is already known-sane.
     pub context_window_tokens: u32,
+    /// `KUBECLAW_MAX_OUTPUT_TOKENS` (`context::parse_max_output_tokens`): the `max_tokens` of every turn model call. The summary call
+    /// (`context::SUMMARY_MAX_TOKENS`) and gateway callers are separate.
+    pub max_output_tokens: u32,
+    /// `KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES` (`blob::parse_large_attachment_max_bytes`): 5 MiB when the large tier is off. The channel
+    /// service advertises it as `Registered.limits.max_attachment_bytes`; the blob server holds the same value.
+    pub large_attachment_max_bytes: usize,
+    /// C17: the current inbound message's attachments per live turn, registered before the first hook and removed when the turn ends.
+    /// The SAME `Arc` as the gateway's (`GatewayState::with_pending_attachments`), like `live_turns`.
+    pub pending_attachments: Arc<live::PendingAttachments>,
     /// The verifier for `Inbound.signed_payload` when it carries an OIDC ID
     /// token (spec §2/§5, M2c Task 6). `None` when this deployment has no
     /// OIDC IdP configured (`CoordinatorConfig::oidc_issuer` etc. unset) --
@@ -426,6 +435,12 @@ pub struct TurnDeps {
     pub services: Arc<crate::secrets::resolve::ServiceContext>,
 }
 
+/// C13: whether a stored blob is inline-size. Large is a property of the ROW (`size > MAX_ATTACHMENT_BYTES`), not of the current setting:
+/// a blob stored while the large tier was on stays large if the tier is switched off.
+pub(crate) fn is_inline(b: &kubeclaw_store::attachment::BlobRow) -> bool {
+    b.size <= crate::blob::MAX_ATTACHMENT_BYTES as i64
+}
+
 /// G5a follow-up (spec 4.1): the documents this turn sends to the model natively, as indices into `owned`. A document some
 /// capability that RECEIVED it answered with non-blank text (`hooks::document_covered`) stays text; otherwise the provider
 /// must read its type (`supports`) or the whole message is refused. In index order, so the first unreadable one decides.
@@ -438,6 +453,9 @@ fn native_document_indices(
     for (index, b) in owned.iter().enumerate() {
         if crate::blob::attachment_kind(&b.mime) != Some(crate::blob::AttachmentKind::Document) {
             continue;
+        }
+        if !is_inline(b) {
+            continue; // a large document is never native
         }
         if hooks::document_covered(records, index) {
             continue;
@@ -466,26 +484,39 @@ fn attachment_descriptors(
             tracing::warn!(index, mime = %b.mime, "attachment MIME has no kind (legacy row); not sent to hooks");
             continue;
         };
-        let data = resolved.get(&b.sha256).ok_or_else(|| {
-            anyhow::anyhow!(
-                "attachment sha256={} (index {index}) missing from the resolved set",
-                b.sha256
-            )
-        })?;
-        let mut block = serde_json::json!({
-            "type": kind.hook_type(),
-            "data": data,
-            "mimeType": b.mime,
-            "index": index,
-            "sha256": b.sha256,
-            "size": b.size,
-        });
+        let large = !is_inline(b);
+        let mut block = if large {
+            serde_json::json!({
+                "type": kind.hook_type(),
+                "handle": kubeclaw_store::attachment_handle::handle_for(&b.sha256),
+                "mimeType": b.mime,
+                "index": index,
+                "sha256": b.sha256,
+                "size": b.size,
+            })
+        } else {
+            let data = resolved.get(&b.sha256).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "attachment sha256={} (index {index}) missing from the resolved set",
+                    b.sha256
+                )
+            })?;
+            serde_json::json!({
+                "type": kind.hook_type(),
+                "data": data,
+                "mimeType": b.mime,
+                "index": index,
+                "sha256": b.sha256,
+                "size": b.size,
+            })
+        };
         if let Some(n) = names.get(&b.sha256) {
             block["name"] = serde_json::json!(n);
         }
         out.push(hooks::AttachmentDescriptor {
             mime: b.mime.clone(),
             block,
+            large,
         });
     }
     Ok(out)
@@ -1537,6 +1568,18 @@ pub(crate) async fn tool_job_identity(
 /// practice; hitting it is a turn error to the channel, never a silent cutoff
 /// of the model's output.
 pub const MAX_TURN_ITERATIONS: usize = 25;
+/// Appended to a reply the provider cut off at the output limit (docs/specs/2026-10-29-v2-small-interface-items.md B4). Appended
+/// verbatim, leading blank lines included, BEFORE any reply guard sees the text; stored in history and replayed (documented).
+pub const OUTPUT_LIMIT_MARKER: &str = "\n\n[reply cut off: output limit reached]";
+/// The only `StreamEvent::End` stop reason that counts as a truncation (B5); a future provider maps its own reason onto it.
+pub const MAX_TOKENS_STOP_REASON: &str = "max_tokens";
+/// Truncated responses since process start (B6). No metrics registry exists; the reserved exposition name, if one is ever added, is
+/// `kubeclaw_turn_output_truncated_total`.
+pub static OUTPUT_LIMIT_TRUNCATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn is_output_truncation(stop_reason: Option<&str>) -> bool {
+    stop_reason == Some(MAX_TOKENS_STOP_REASON)
+}
 
 /// Splices `injected` (role User, never persisted -- see `run_turn_body`'s
 /// step 7 comment) into `rendered` immediately before the first tail
@@ -1940,7 +1983,8 @@ async fn run_turn_body(
     // current-turn image resolution (in build_prompt) -- never read from
     // the blob store twice for the same turn.
     let mut resolved: HashMap<String, String> = HashMap::new();
-    for blob in &owned_blobs {
+    // A large blob is never loaded: no entry in `resolved`, label and handle only (docs/specs/2026-10-29-v2-small-interface-items.md 6.3).
+    for blob in owned_blobs.iter().filter(|b| is_inline(b)) {
         let bytes = kubeclaw_store::attachment::fetch_blob_bytes(
             &deps.pool,
             &ctx.channel_instance,
@@ -1958,6 +2002,25 @@ async fn run_turn_body(
             base64::engine::general_purpose::STANDARD.encode(&bytes),
         );
     }
+
+    // C17: the gateway can serve this message's attachments by handle DURING the hooks, before the user row exists. Registered only when
+    // there are attachments (a text-only or task-result turn registers nothing); the guard lives to the end of this function, so it spans
+    // both hook phases and drops on every exit (Ok, Err, cancel, deadline, panic unwind). It authorises nothing new: `fetch_owned_blob`
+    // above already proved the channel instance owns each blob.
+    let _pending = if owned_blobs.is_empty() {
+        None
+    } else {
+        let items = owned_blobs
+            .iter()
+            .map(|b| live::PendingItem {
+                channel_instance_id: b.channel_instance_id.clone(),
+                sha256: b.sha256.clone(),
+                mime: b.mime.clone(),
+                name: names.get(&b.sha256).cloned(),
+            })
+            .collect();
+        Some(deps.pending_attachments.register(&ctx.turn_id.0, ctx.conversation, items)?)
+    };
 
     // Before this turn's user message is appended (a synthetic result must directly follow its
     // assistant row): heal a history an earlier dead turn left wedged (spec §14 C4).
@@ -2040,10 +2103,18 @@ async fn run_turn_body(
     let mut native_documents: HashSet<String> = HashSet::new();
     let mut inbound_documents: Vec<(String, u64)> = Vec::new();
     let mut injected_context = Vec::new();
+    let mut hook_links: Vec<rich::ConsultedLink> = Vec::new();
+    let mut consumed_shas: HashSet<String> = HashSet::new();
     if !owned_blobs.is_empty() {
         let descriptors = attachment_descriptors(&owned_blobs, &resolved, &names)?;
         let records = hooks::run_attachment_hooks(deps, ctx, &descriptors).await?;
-        let attachment_injected = hooks::injected_content(&records);
+        let (attachment_injected, attachment_links) = hooks::injected_content_with_links(&records);
+        // D: consumed shas, keyed by sha (the resolved map is keyed by sha). Images of a consumed item are not inlined below.
+        consumed_shas = hooks::consumed_by(&records)
+            .into_iter()
+            .filter_map(|i| owned_blobs.get(i))
+            .map(|b| b.sha256.clone())
+            .collect();
         // #124: audio needs a capability that RECEIVED audio and answered with real text; an empty reply is the documented
         // "not handled". Checked first (6.3), so when audio is uncovered its error wins over any document error.
         let has_audio = owned_blobs.iter().any(|b| {
@@ -2051,6 +2122,17 @@ async fn run_turn_body(
         });
         if has_audio && !hooks::audio_covered(&records) {
             return Err(AudioTranscriptionUnavailable.into());
+        }
+        // C7 layer 2: a large item no hook handled (text or consume) fails the turn before the user row exists. Checked after audio
+        // so uncovered large audio reports the transcript error. The name and size never go to the log or the wire.
+        if let Some(index) = owned_blobs
+            .iter()
+            .enumerate()
+            .find(|(i, b)| !is_inline(b) && !hooks::item_covered(&records, *i))
+            .map(|(i, _)| i)
+        {
+            tracing::warn!(index, "large attachment not handled by any on_attachment hook");
+            return Err(AttachmentTooLargeUnhandled.into());
         }
         // G5a follow-up: per document. A covered document stays text; an uncovered one the provider can read goes to the
         // model natively; any other refuses the whole message. Then the native budget (5.2). All before the user row.
@@ -2079,6 +2161,7 @@ async fn run_turn_body(
             })
             .collect();
         injected_context.extend(attachment_injected);
+        hook_links.extend(attachment_links);
     }
     // `first_turn` is "the conversation has no message rows", read BEFORE this turn's user row exists (spec 7.2); a task result
     // or a turn with no user text is never first.
@@ -2093,7 +2176,7 @@ async fn run_turn_body(
         _ => user_message.clone(),
     };
     let reply_text = pre_text.clone(); // the same text an opted-in on_turn_reply row gets (spec 3.3)
-    injected_context.extend(hooks::injected_content(
+    let (pre_injected, pre_links) = hooks::injected_content_with_links(
         &hooks::run_turn_pre_hooks(
             deps,
             ctx,
@@ -2101,7 +2184,9 @@ async fn run_turn_body(
             pre_text,
         )
         .await?,
-    ));
+    );
+    injected_context.extend(pre_injected);
+    hook_links.extend(pre_links);
     // The user row is persisted only now: a message refused by a closed on_attachment, the audio check or a guard deny / closed
     // failure above never reaches the history (spec 7.2), and `load_context` below still sees it LAST.
     let current_message_id = match &user_message {
@@ -2162,7 +2247,21 @@ async fn run_turn_body(
     // Spec §4.1: the turn's rich side outputs. `images_enabled` is asked once.
     let images_enabled = deps.llm.supports_images();
     let mut turn_rich = seeded_rich.unwrap_or_default();
+    turn_rich.prepend_links(hook_links);
     turn_rich.set_inbound_documents(inbound_documents);
+    // The images the PROMPT inlines: `resolved` minus anything a hook consumed. `resolved` itself is untouched (the workspace and
+    // the hooks already used it); a consumed image keeps its label and handle.
+    let prompt_images: std::borrow::Cow<'_, HashMap<String, String>> = if consumed_shas.is_empty() {
+        std::borrow::Cow::Borrowed(&resolved)
+    } else {
+        std::borrow::Cow::Owned(
+            resolved
+                .iter()
+                .filter(|(sha, _)| !consumed_shas.contains(*sha))
+                .map(|(sha, data)| (sha.clone(), data.clone()))
+                .collect(),
+        )
+    };
     let mut final_text = String::new();
     let approvals = approval::TurnApprovals::default(); // outlives the iterations: a refusal holds for the whole turn
     for _ in 0..MAX_TURN_ITERATIONS {
@@ -2180,7 +2279,7 @@ async fn run_turn_body(
             &tool_defs,
             system.as_deref(),
             current_message_id,
-            &resolved,
+            &prompt_images,
             &native_documents,
             turn_rich.model_images(),
             turn_rich.model_documents(),
@@ -2192,7 +2291,7 @@ async fn run_turn_body(
             system: system.clone(),
             messages,
             tools: tool_defs.clone(),
-            max_tokens: 4096,
+            max_tokens: deps.max_output_tokens,
         };
         let mut stream = deps.llm.complete(req).await?;
         trail.metrics().begin_call();
@@ -2206,6 +2305,7 @@ async fn run_turn_body(
         // usage block, per T2), in which case `append_message` below stores
         // `NULL` and the next `estimate` falls back to chars/4 for this row.
         let mut measured: Option<i32> = None;
+        let mut stop_reason: Option<String> = None;
         while let Some(event) = stream.next().await {
             match event? {
                 StreamEvent::TextDelta(delta) => {
@@ -2222,7 +2322,9 @@ async fn run_turn_body(
                 } => {
                     tool_calls.push((id, name, arguments));
                 }
-                StreamEvent::End { .. } => {}
+                StreamEvent::End { stop_reason: reason } => {
+                    stop_reason = Some(reason);
+                }
                 StreamEvent::Usage {
                     input_tokens,
                     output_tokens,
@@ -2236,6 +2338,22 @@ async fn run_turn_body(
             }
         }
         drop(call_usage);
+        if is_output_truncation(stop_reason.as_deref()) {
+            // B4: EVERY tool call of this response is dropped, complete or not (a cut block whose JSON happens to parse is
+            // indistinguishable from a whole one). Clearing BEFORE `assistant_blocks` is built means the stored row, the in-memory tail
+            // and a covered turn's `full_content` carry no `tool_use`, and the existing empty-`tool_calls` branches end the turn.
+            tool_calls.clear();
+            // The marker joins the turn text BEFORE `final_text` and any reply guard see it; an uncovered turn also streams it.
+            turn_text.push_str(OUTPUT_LIMIT_MARKER);
+            if !covered {
+                deps.outbound.send_chunk(&ctx.turn_id.0, OUTPUT_LIMIT_MARKER).await?;
+            }
+            OUTPUT_LIMIT_TRUNCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::warn!(
+                turn_id = %ctx.turn_id.0, limit = deps.max_output_tokens,
+                "model reply cut off at the output limit; tool calls of this response dropped"
+            );
+        }
         final_text.push_str(&turn_text);
 
         // Anthropic's real content-block array for an assistant turn (Task
@@ -2523,6 +2641,8 @@ fn wire_error_text(err: &anyhow::Error) -> String {
     } else if err.downcast_ref::<DocumentTooLargeForModel>().is_some() {
         // Static, actionable, free of user content (no filename or size).
         DocumentTooLargeForModel.to_string()
+    } else if err.downcast_ref::<AttachmentTooLargeUnhandled>().is_some() {
+        AttachmentTooLargeUnhandled.to_string()
     } else if err.downcast_ref::<AttachmentsTooLarge>().is_some() {
         AttachmentsTooLarge.to_string()
     } else if err.downcast_ref::<AttachmentNotOwned>().is_some() {
@@ -3009,6 +3129,20 @@ impl std::fmt::Display for DocumentTooLargeForModel {
 }
 
 impl std::error::Error for DocumentTooLargeForModel {}
+
+/// C7 layer 2: a large attachment (above 5 MiB) that no `on_attachment` hook which received it covered (non-blank text) or consumed.
+/// The model never sees a large item's bytes and nothing else can process it, so the message is refused before it is persisted.
+/// Static, actionable and free of user content: no filename, no size.
+#[derive(Debug)]
+pub struct AttachmentTooLargeUnhandled;
+
+impl std::fmt::Display for AttachmentTooLargeUnhandled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "This file is too large to process here.")
+    }
+}
+
+impl std::error::Error for AttachmentTooLargeUnhandled {}
 
 /// G5a follow-up (spec 6.1): an `on_attachment` capability's payload exceeded `hooks::MAX_INLINE_CONTENT_BYTES`. `on_attachment`
 /// is always fail-closed, so this covers every kind. The capability name, hook spelling and byte count go to the log
@@ -3643,6 +3777,9 @@ mod claims_site_tests {
             identity_token_max_bytes: crate::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
             model: "m".into(),
             context_window_tokens: 200_000,
+            max_output_tokens: 4096,
+            large_attachment_max_bytes: 5_242_880,
+            pending_attachments: Default::default(),
             default_system_prompt: None,
             live_turns: Default::default(),
             turn_control: Default::default(),
@@ -3925,7 +4062,10 @@ mod end_path_tests {
 
 #[cfg(test)]
 mod attachment_block_tests {
-    use super::{attachment_block, attachment_descriptors, inbound_names, AttachmentRef};
+    use super::{
+        attachment_block, attachment_descriptors, hooks, inbound_names, is_inline, native_document_indices,
+        wire_error_text, AttachmentRef, AttachmentTooLargeUnhandled,
+    };
     use std::collections::HashMap;
 
     fn blob(sha: &str, mime: &str, size: i64) -> kubeclaw_store::attachment::BlobRow {
@@ -3935,6 +4075,84 @@ mod attachment_block_tests {
             mime: mime.into(),
             size,
         }
+    }
+
+    fn big(sha: &str, mime: &str) -> kubeclaw_store::attachment::BlobRow {
+        blob(sha, mime, crate::blob::MAX_ATTACHMENT_BYTES as i64 + 1)
+    }
+
+    #[test]
+    fn a_blob_is_inline_up_to_exactly_5_mib_and_large_by_its_row_above() {
+        let at = blob("aa", "image/png", crate::blob::MAX_ATTACHMENT_BYTES as i64);
+        assert!(is_inline(&at), "exactly 5 MiB is not large");
+        assert!(!is_inline(&big("bb", "application/pdf")), "one byte over is large, whatever the current setting is");
+        assert!(is_inline(&blob("cc", "image/png", 1)));
+    }
+
+    #[test]
+    fn a_large_descriptor_has_a_handle_and_no_data_and_a_small_one_keeps_data_and_has_no_handle() {
+        let sha_big = "0123456789ab".repeat(5) + "0123";
+        let sha_small = "ab".repeat(32);
+        let owned = vec![big(&sha_big, "application/pdf"), blob(&sha_small, "image/png", 3)];
+        // the large blob is deliberately ABSENT from `resolved` (the loop never loads it): descriptors must not error on that
+        let resolved = HashMap::from([(sha_small.clone(), "QUJD".to_string())]);
+        let names = HashMap::from([(sha_big.clone(), "big.pdf".to_string())]);
+        let d = attachment_descriptors(&owned, &resolved, &names).unwrap();
+        assert!(d[0].large && !d[1].large);
+        let mut keys: Vec<&str> = d[0].block.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["handle", "index", "mimeType", "name", "sha256", "size", "type"], "no `data`");
+        assert_eq!(d[0].block["handle"], kubeclaw_store::attachment_handle::handle_for(&sha_big));
+        assert_eq!((d[0].block["type"].as_str(), d[0].block["index"].as_u64()), (Some("document"), Some(0)));
+        assert_eq!(d[0].block["size"], crate::blob::MAX_ATTACHMENT_BYTES as i64 + 1);
+        assert_eq!((d[1].block["data"].as_str(), d[1].block.get("handle")), (Some("QUJD"), None));
+        // both validate against the schema, which now takes data XOR handle
+        for x in &d {
+            kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnAttachmentArgs, &serde_json::json!({"attachments": [x.block.clone()]})).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_unhandled_large_item_text_is_exact_and_reaches_the_wire_untouched() {
+        assert_eq!(AttachmentTooLargeUnhandled.to_string(), "This file is too large to process here.");
+        let err: anyhow::Error = AttachmentTooLargeUnhandled.into();
+        assert_eq!(wire_error_text(&err), "This file is too large to process here.");
+        assert_ne!(wire_error_text(&anyhow::anyhow!("boom")), AttachmentTooLargeUnhandled.to_string(), "control: other errors stay generic");
+    }
+
+    #[test]
+    fn a_large_document_is_never_a_native_document() {
+        let owned = vec![big("pdf1", "application/pdf"), blob("pdf2", "application/pdf", 10)];
+        let got = native_document_indices(&owned, &[], |m| m == "application/pdf").unwrap();
+        assert_eq!(got, vec![1], "only the inline PDF is sent natively");
+    }
+
+    #[test]
+    fn a_consumed_document_is_covered_so_an_unsupported_mime_is_not_refused_and_it_is_not_native() {
+        let owned = vec![
+            blob("pdf1", "application/pdf", 10),
+            blob("txt1", "text/plain", 10),
+        ];
+        let consumed = hooks::HookRecord {
+            capability: "c".into(),
+            hook: "kubeclaw/on_attachment",
+            received_audio: false,
+            received: vec![0],
+            content: serde_json::json!([]),
+            meta: Some(serde_json::json!({"kubeclaw/consumed": true})),
+            outcome: hooks::HookOutcome::Ok,
+            on_error: kubeclaw_store::hook_config::OnError::Closed,
+        };
+        // index 0 consumed; index 1 supported natively; without the flag index 0 would be refused
+        let got = native_document_indices(&owned, std::slice::from_ref(&consumed), |m| {
+            m == "text/plain"
+        })
+        .unwrap();
+        assert_eq!(got, vec![1]);
+        assert!(
+            native_document_indices(&owned, &[], |m| m == "text/plain").is_err(),
+            "control: without the flag index 0 is refused"
+        );
     }
 
     #[test]
@@ -4110,5 +4328,19 @@ mod ending_outcome_tests {
             "cancelled"
         );
         assert_eq!(o(Ending::Interrupted(Interrupt::TimedOut)), "failed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_exact_max_tokens_stop_reason_counts_as_a_truncation() {
+        assert!(is_output_truncation(Some("max_tokens")));
+        for not in [None, Some("end_turn"), Some("tool_use"), Some("max_tokens "), Some("MAX_TOKENS"), Some("")] {
+            assert!(!is_output_truncation(not), "{not:?}");
+        }
+        assert_eq!(OUTPUT_LIMIT_MARKER, "\n\n[reply cut off: output limit reached]");
     }
 }

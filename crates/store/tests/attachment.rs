@@ -603,8 +603,8 @@ async fn a_failing_blob_rolls_the_whole_store_back_and_the_control_links() {
     let (pool, _c) = test_pool().await;
     insert_channel(&pool, "chan-rb").await;
     let (_conv, msg) = assistant_message(&pool, "chan-rb").await;
-    // 5 MiB + 1 violates the blob size CHECK: the second insert fails.
-    let oversized = vec![7u8; 5 * 1024 * 1024 + 1];
+    // 64 MiB + 1 violates the blob size CHECK (migration 0059): the second insert fails.
+    let oversized = vec![7u8; 64 * 1024 * 1024 + 1];
     let err = store_outbound_attachments(
         &pool,
         "chan-rb",
@@ -778,4 +778,63 @@ async fn a_disallowed_mime_a_wrong_hash_and_a_foreign_message_are_refused_and_no
         (count("blob").await, count("message_attachment").await),
         (1, 1)
     );
+}
+
+#[tokio::test]
+async fn migration_0059_raises_the_blob_ceiling_to_64_mib_and_keeps_the_other_checks() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-big").await;
+    // 5 MiB + 1 used to be impossible; the exact new maximum is accepted
+    let over_old = vec![1u8; 5 * 1024 * 1024 + 1];
+    let row = insert_blob(&pool, "chan-big", &"b".repeat(64), "application/pdf", over_old.len() as i64, &over_old).await.unwrap();
+    assert_eq!(row.size, 5 * 1024 * 1024 + 1);
+    let max = vec![2u8; 67_108_864];
+    let row = insert_blob(&pool, "chan-big", &"c".repeat(64), "application/pdf", max.len() as i64, &max).await.unwrap();
+    assert_eq!(row.size, 67_108_864);
+    // one byte more is the database's refusal (the hard maximum)
+    let over = vec![3u8; 67_108_865];
+    assert!(insert_blob(&pool, "chan-big", &"d".repeat(64), "application/pdf", over.len() as i64, &over).await.is_err());
+    // zero bytes still fails `size > 0`, and the size = octet_length(bytes) CHECK still holds on a raw insert
+    assert!(insert_blob(&pool, "chan-big", &"e".repeat(64), "image/png", 0, b"").await.is_err());
+    let raw = sqlx::query("INSERT INTO blob (channel_instance_id, sha256, mime, size, bytes) VALUES ('chan-big', $1, 'image/png', 99, $2)")
+        .bind("f".repeat(64))
+        .bind(&b"abc"[..])
+        .execute(&pool)
+        .await;
+    assert!(raw.is_err(), "size must equal octet_length(bytes)");
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM blob").fetch_one(&pool).await.unwrap();
+    assert_eq!(stored, 2, "only the two accepted blobs exist");
+}
+
+#[tokio::test]
+async fn any_by_handle_attachment_hook_is_true_only_for_an_exact_true_on_on_attachment_in_either_spelling() {
+    use kubeclaw_store::capability::any_by_handle_attachment_hook;
+    let (pool, _c) = test_pool().await;
+    assert!(!any_by_handle_attachment_hook(&pool).await.unwrap(), "no capability at all");
+    let image = format!("img@sha256:{}", "a".repeat(64));
+    let put = |name: &'static str, hooks: Vec<&'static str>, cfg: serde_json::Value| {
+        let pool = pool.clone();
+        let image = image.clone();
+        async move {
+            sqlx::query("INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, hook_config) VALUES ($1, $2, 'http://x/mcp', '{}', $3, $4)")
+                .bind(name).bind(image).bind(hooks).bind(cfg).execute(&pool).await.unwrap();
+        }
+    };
+    let dotted = "kubeclaw.on_attachment";
+    let slash = "kubeclaw/on_attachment";
+    // none of these counts
+    put("declared-no-flag", vec![dotted], serde_json::json!({})).await;
+    put("flag-false", vec![dotted], serde_json::json!({dotted: {"by_handle": false}})).await;
+    put("flag-string", vec![dotted], serde_json::json!({dotted: {"by_handle": "true"}})).await;
+    put("flag-number", vec![dotted], serde_json::json!({dotted: {"by_handle": 1}})).await;
+    put("flag-not-declared", vec![], serde_json::json!({dotted: {"by_handle": true}})).await;
+    put("other-hook", vec!["kubeclaw.on_turn_pre"], serde_json::json!({"kubeclaw.on_turn_pre": {"by_handle": true}})).await;
+    assert!(!any_by_handle_attachment_hook(&pool).await.unwrap());
+    // the slash spelling counts (declared with either, configured under either)
+    put("slash", vec![slash], serde_json::json!({slash: {"by_handle": true}})).await;
+    assert!(any_by_handle_attachment_hook(&pool).await.unwrap());
+    sqlx::query("DELETE FROM capability_manifest WHERE name = 'slash'").execute(&pool).await.unwrap();
+    assert!(!any_by_handle_attachment_hook(&pool).await.unwrap());
+    put("dotted", vec![dotted], serde_json::json!({dotted: {"by_handle": true}})).await;
+    assert!(any_by_handle_attachment_hook(&pool).await.unwrap());
 }

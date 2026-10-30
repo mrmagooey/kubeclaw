@@ -6,7 +6,7 @@ use common::{create_task_row, gateway_code, seed_capability_with_uses, seed_serv
 
 use kubeclaw_broker::{DelegationClaims, DelegationMode, KeyRing};
 use kubeclaw_coordinator::gateway::{router, GatewayConfig, GatewayState};
-use kubeclaw_coordinator::turn::live::LiveTurns;
+use kubeclaw_coordinator::turn::live::{LiveTurns, PendingGuard, PendingItem};
 use kubeclaw_policy::SqlPolicyEngine;
 use kubeclaw_store::attachment::insert_blob;
 use kubeclaw_store::conversation::{append_message, append_user_message_with_attachments, erase, load_or_create_conversation};
@@ -404,4 +404,317 @@ async fn the_attachment_name_header_carries_the_sanitised_name_and_is_absent_whe
         assert_eq!(got.body, PDF);
         assert_eq!(got.headers.get("x-kubeclaw-attachment-name").map(|v| v.to_str().unwrap().to_string()).as_deref(), *expected, "{raw:?}");
     }
+}
+
+// ===================================================================== C17: pending (in-flight) handles
+
+/// Stores the blob (owned by `chan`) WITHOUT binding it to a message, as the turn does before the hooks, and registers it for `turn`.
+async fn pend(gw: &Gw, turn: &str, conv_ref: &str, sha256: &str, name: Option<&str>, mime: &str, bytes: &[u8]) -> PendingGuard {
+    insert_blob(&gw.pool, "chan", sha256, mime, bytes.len() as i64, bytes).await.unwrap();
+    let conv = load_or_create_conversation(&gw.pool, "chan", conv_ref).await.unwrap();
+    let item = PendingItem {
+        channel_instance_id: "chan".into(),
+        sha256: sha256.into(),
+        mime: mime.into(),
+        name: name.map(str::to_string),
+    };
+    gw.state.pending_attachments.register(turn, conv, vec![item]).unwrap()
+}
+
+#[tokio::test]
+async fn a_pending_attachment_of_the_live_turn_is_served_with_the_bound_headers_and_a_pending_allow_row() {
+    let gw = world().await;
+    let s = sha("0123456789ab", 'c');
+    let guard = pend(&gw, "t1", "conv", &s, Some("report final.pdf"), "application/pdf", PDF).await;
+    let _live = gw.state.live_turns.register("t1").unwrap();
+    let token = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
+    let got = get(&gw, "att_0123456789ab", Some(&token)).await;
+    assert_eq!(got.status, 200, "{}", got.text());
+    assert_eq!(got.body, PDF);
+    let h = &got.headers;
+    assert_eq!(h["content-type"], "application/pdf");
+    assert_eq!(h["content-length"], PDF.len().to_string());
+    assert_eq!(h["x-kubeclaw-attachment-name"], "UTF-8''report%20final.pdf");
+    assert_eq!(h["cache-control"], "no-store");
+    assert_eq!(h["x-content-type-options"], "nosniff");
+    assert_eq!(
+        audit(&gw).await,
+        vec![(
+            Some(gw.user), "read".to_string(), "attachment:chan:conv:att_0123456789ab".to_string(), "allow".to_string(),
+            "message_id=pending".to_string(), Some("capability:echo".to_string()),
+        )]
+    );
+    // control: nameless -> no name header, never an empty one
+    drop(guard);
+    let _g2 = pend(&gw, "t1", "conv", &s, None, "application/pdf", PDF).await;
+    let nameless = get(&gw, "att_0123456789ab", Some(&token)).await;
+    assert_eq!(nameless.status, 200, "control: served before asserting the header is absent");
+    assert!(nameless.headers.get("x-kubeclaw-attachment-name").is_none());
+}
+
+#[tokio::test]
+async fn the_pending_path_is_closed_to_other_turns_other_conversations_task_tokens_and_ended_turns() {
+    let gw = world().await;
+    let s = sha("0123456789ab", 'c');
+    let guard = pend(&gw, "t1", "conv", &s, Some("r.pdf"), "application/pdf", PDF).await;
+    let _live1 = gw.state.live_turns.register("t1").unwrap();
+    let _live2 = gw.state.live_turns.register("t2").unwrap();
+    load_or_create_conversation(&gw.pool, "chan", "other").await.unwrap();
+    // control: the owning turn is served
+    let own = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
+    assert_eq!(get(&gw, "att_0123456789ab", Some(&own)).await.status, 200);
+    // a DIFFERENT live turn in the same conversation finds nothing
+    let other_turn = turn_token(&gw, gw.user, "capability:echo", "t2", "conv");
+    let got = get(&gw, "att_0123456789ab", Some(&other_turn)).await;
+    assert_eq!((got.status, got.code().as_str()), (404, "attachment_not_found"));
+    // the owning turn but another conversation (the token's conversation is what is consulted)
+    let other_conv = turn_token(&gw, gw.user, "capability:echo", "t1", "other");
+    assert_eq!(get(&gw, "att_0123456789ab", Some(&other_conv)).await.code(), "attachment_not_found");
+    // a task-mode token never consults the registry
+    let task = create_task_row(&gw.pool, PrincipalId(gw.user), "chan", "conv", "echo", "ext-1", None).await.id;
+    let mut c = claims(gw.user, "capability:echo", DelegationMode::Task);
+    c.channel_instance = Some("chan".into());
+    c.conversation_ref = Some("conv".into());
+    c.epoch = Some(0);
+    c.task_id = Some(task.0.to_string());
+    // (a task-mode token cannot even carry a turn_id: the mint refuses it, so the registry has no key to be consulted with)
+    let task_token = gw.ring.mint_delegation(&c, Duration::from_secs(120)).unwrap();
+    assert_eq!(get(&gw, "att_0123456789ab", Some(&task_token)).await.code(), "attachment_not_found");
+    // a handle that is neither bound nor pending stays 404
+    assert_eq!(get(&gw, "att_ffffffffffff", Some(&own)).await.code(), "attachment_not_found");
+    // after the guard is gone (the turn ended) the pending entry no longer answers
+    drop(guard);
+    assert_eq!(get(&gw, "att_0123456789ab", Some(&own)).await.code(), "attachment_not_found");
+    // every refusal wrote a deny row and the single allow row is the owning turn's
+    let verdicts: Vec<String> = audit(&gw).await.into_iter().map(|r| r.3).collect();
+    assert_eq!(verdicts.iter().filter(|v| v.as_str() == "allow").count(), 1, "{verdicts:?}");
+    assert_eq!(verdicts.iter().filter(|v| v.as_str() == "deny").count(), 5, "{verdicts:?}");
+}
+
+#[tokio::test]
+async fn the_pending_path_keeps_every_other_gateway_step_declared_quota_audit_and_ambiguity() {
+    let gw = world().await;
+    let s = sha("0123456789ab", 'c');
+    let _g = pend(&gw, "t1", "conv", &s, Some("r.pdf"), "application/pdf", PDF).await;
+    let _live = gw.state.live_turns.register("t1").unwrap();
+    // a capability that does not declare uses.attachments: 403 not_declared, no bytes
+    let plain = turn_token(&gw, gw.user, "capability:plain", "t1", "conv");
+    let refused = get(&gw, "att_0123456789ab", Some(&plain)).await;
+    assert_eq!((refused.status, refused.code().as_str()), (403, "not_declared"));
+    assert!(!refused.body.windows(PDF.len()).any(|w| w == PDF));
+    // an exhausted attachment_fetch bucket: 429 quota_exceeded with retry-after, no bytes
+    sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'attachment_fetch', 1, 1, 0)")
+        .bind(gw.user)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    let echo = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
+    assert_eq!(get(&gw, "att_0123456789ab", Some(&echo)).await.status, 200, "the one token buys one pending fetch");
+    let out = get(&gw, "att_0123456789ab", Some(&echo)).await;
+    assert_eq!((out.status, out.code().as_str()), (429, "quota_exceeded"));
+    assert!(out.headers.contains_key("retry-after") && !out.body.windows(PDF.len()).any(|w| w == PDF));
+    let verdicts: Vec<(String, String)> = audit(&gw).await.into_iter().map(|r| (r.3, r.4)).collect();
+    assert_eq!(
+        verdicts,
+        [("deny".into(), "not_declared".into()), ("allow".into(), "message_id=pending".into()), ("deny".into(), "quota_exceeded".into())]
+    );
+}
+
+#[tokio::test]
+async fn two_pending_items_with_one_prefix_are_a_409_and_a_bound_handle_wins_over_a_pending_one() {
+    let gw = world().await;
+    let a = sha("0123456789ab", 'c');
+    let b = sha("0123456789ab", 'd');
+    insert_blob(&gw.pool, "chan", &b, "application/pdf", 4, b"BBBB").await.unwrap();
+    insert_blob(&gw.pool, "chan", &a, "application/pdf", PDF.len() as i64, PDF).await.unwrap();
+    let conv = load_or_create_conversation(&gw.pool, "chan", "conv").await.unwrap();
+    let item = |sha256: &String| PendingItem {
+        channel_instance_id: "chan".into(), sha256: sha256.clone(), mime: "application/pdf".into(), name: None,
+    };
+    let _g = gw.state.pending_attachments.register("t1", conv, vec![item(&a), item(&b)]).unwrap();
+    let _live = gw.state.live_turns.register("t1").unwrap();
+    let token = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
+    let got = get(&gw, "att_0123456789ab", Some(&token)).await;
+    assert_eq!((got.status, got.code().as_str()), (409, "ambiguous_handle"));
+    // now bind ONE of them in the conversation: the bound result wins, the pending entry is never consulted
+    let msg = send(&gw, "conv", &b, "bound.pdf", "application/pdf", b"BBBB").await;
+    let got = get(&gw, "att_0123456789ab", Some(&token)).await;
+    assert_eq!((got.status, got.body), (200, b"BBBB".to_vec()));
+    assert_eq!(audit(&gw).await.last().unwrap().4, format!("message_id={msg}"));
+}
+
+#[tokio::test]
+async fn a_failed_audit_write_serves_nothing_on_the_pending_path_too() {
+    let gw = world().await;
+    let _g = pend(&gw, "t1", "conv", &sha("0123456789ab", 'c'), Some("r.pdf"), "application/pdf", PDF).await;
+    let _live = gw.state.live_turns.register("t1").unwrap();
+    let t = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
+    assert_eq!(get(&gw, "att_0123456789ab", Some(&t)).await.status, 200, "control");
+    sqlx::query("ALTER TABLE authz_audit RENAME TO authz_audit_hidden").execute(&gw.pool).await.unwrap();
+    let got = get(&gw, "att_0123456789ab", Some(&t)).await;
+    sqlx::query("ALTER TABLE authz_audit_hidden RENAME TO authz_audit").execute(&gw.pool).await.unwrap();
+    assert_eq!(got.status, 500, "{}", got.text());
+    assert!(!got.body.windows(PDF.len()).any(|w| w == PDF));
+}
+
+#[tokio::test]
+async fn a_fetch_of_a_large_bound_blob_is_counted_against_the_attachment_fetch_quota_like_any_other() {
+    let gw = world().await;
+    // One token, no refill; the blob is over the 5 MiB inline cap (a "large" attachment, stored and bound).
+    let large: Vec<u8> = (0..5 * 1024 * 1024u32 + 4096).map(|i| (i % 251) as u8).collect();
+    let msg = send(&gw, "conv", &sha("0123456789ab", 'c'), "large.pdf", "application/pdf", &large).await;
+    sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'attachment_fetch', 1, 1, 0)")
+        .bind(gw.user)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    let tokens = |gw: &Gw| {
+        let pool = gw.pool.clone();
+        let user = gw.user;
+        async move {
+            sqlx::query_scalar::<_, f64>("SELECT tokens::float8 FROM quota_bucket WHERE principal = $1 AND kind = 'attachment_fetch'")
+                .bind(user)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(tokens(&gw).await, 1.0, "control: the probe sees the untouched bucket");
+    let _live = gw.state.live_turns.register("t1").unwrap();
+    let t = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
+    let got = get(&gw, "att_0123456789ab", Some(&t)).await;
+    assert_eq!((got.status, got.body.len()), (200, large.len()));
+    assert_eq!(tokens(&gw).await, 0.0, "the large fetch consumed the token");
+    let out = get(&gw, "att_0123456789ab", Some(&t)).await;
+    assert_eq!((out.status, out.code().as_str()), (429, "quota_exceeded"));
+    let verdicts: Vec<(String, String)> = audit(&gw).await.into_iter().map(|r| (r.3, r.4)).collect();
+    assert_eq!(verdicts, [("allow".into(), format!("message_id={msg}")), ("deny".into(), "quota_exceeded".into())]);
+}
+
+#[tokio::test]
+async fn a_pending_item_whose_blob_was_swept_in_the_meantime_is_a_404_with_a_deny_row() {
+    let gw = world().await;
+    let s = sha("0123456789ab", 'c');
+    let _g = pend(&gw, "t1", "conv", &s, Some("r.pdf"), "application/pdf", PDF).await;
+    let _live = gw.state.live_turns.register("t1").unwrap();
+    let token = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
+    // control: while the blob row exists the same request is served, with its allow row
+    let ok = get(&gw, "att_0123456789ab", Some(&token)).await;
+    assert_eq!((ok.status, ok.body.as_slice()), (200, PDF));
+    assert_eq!(audit(&gw).await.len(), 1, "control: the probe sees the allow row");
+    // the sweeper deletes the blob row while the registry entry is still there
+    let deleted = sqlx::query("DELETE FROM blob WHERE channel_instance_id = 'chan' AND sha256 = $1").bind(&s).execute(&gw.pool).await.unwrap();
+    assert_eq!(deleted.rows_affected(), 1);
+    let got = get(&gw, "att_0123456789ab", Some(&token)).await;
+    assert_eq!((got.status, got.code().as_str()), (404, "attachment_not_found"));
+    assert!(!got.body.windows(PDF.len()).any(|w| w == PDF));
+    let rows = audit(&gw).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!((rows[1].3.as_str(), rows[1].4.as_str()), ("deny", "attachment_not_found"));
+}
+
+// ===================================================================== F1: bounded large READS (gateway)
+
+fn large_bytes() -> Vec<u8> {
+    vec![5u8; kubeclaw_coordinator::blob::MAX_ATTACHMENT_BYTES + 1]
+}
+
+async fn hold_all_read_permits(gw: &Gw) -> tokio::sync::OwnedSemaphorePermit {
+    let n = kubeclaw_coordinator::blob::MAX_LARGE_READS as u32;
+    gw.state.large_reads.clone().acquire_many_owned(n).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_large_bound_fetch_is_a_503_with_a_deny_row_while_every_read_permit_is_held_and_served_after_a_release() {
+    let gw = world().await;
+    let large = large_bytes();
+    let msg = send(&gw, "conv", &sha("0123456789ab", 'c'), "large.pdf", "application/pdf", &large).await;
+    send(&gw, "conv", &sha("abcdef012345", 'd'), "small.pdf", "application/pdf", PDF).await;
+    let _live = gw.state.live_turns.register("t1").unwrap();
+    let t = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
+    let held = hold_all_read_permits(&gw).await;
+    let got = get(&gw, "att_0123456789ab", Some(&t)).await;
+    assert_eq!((got.status, got.text().as_str()), (503, "too many concurrent large downloads"));
+    let rows = audit(&gw).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!((rows[0].3.as_str(), rows[0].4.as_str()), ("deny", "large_download_cap"));
+    let small = get(&gw, "att_abcdef012345", Some(&t)).await;
+    assert_eq!((small.status, small.body.as_slice()), (200, PDF), "a small blob never touches the semaphore");
+    drop(held);
+    let one = gw.state.large_reads.clone().acquire_many_owned(kubeclaw_coordinator::blob::MAX_LARGE_READS as u32 - 1).await.unwrap();
+    let ok = get(&gw, "att_0123456789ab", Some(&t)).await;
+    assert_eq!((ok.status, ok.body.len()), (200, large.len()), "positive control: one permit free");
+    drop(one);
+    let last = audit(&gw).await.pop().unwrap();
+    assert_eq!((last.3.as_str(), last.4), ("allow", format!("message_id={msg}")));
+}
+
+#[tokio::test]
+async fn a_large_pending_fetch_is_a_503_while_every_read_permit_is_held_and_served_after_a_release() {
+    let gw = world().await;
+    let large = large_bytes();
+    let (big, little) = (sha("0123456789ab", 'c'), sha("abcdef012345", 'd'));
+    insert_blob(&gw.pool, "chan", &big, "application/pdf", large.len() as i64, &large).await.unwrap();
+    insert_blob(&gw.pool, "chan", &little, "application/pdf", PDF.len() as i64, PDF).await.unwrap();
+    let conv = load_or_create_conversation(&gw.pool, "chan", "conv").await.unwrap();
+    let item = |sha: &String| PendingItem { channel_instance_id: "chan".into(), sha256: sha.clone(), mime: "application/pdf".into(), name: None };
+    let _g = gw.state.pending_attachments.register("t1", conv, vec![item(&big), item(&little)]).unwrap();
+    let _live = gw.state.live_turns.register("t1").unwrap();
+    let t = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
+    let held = hold_all_read_permits(&gw).await;
+    let got = get(&gw, "att_0123456789ab", Some(&t)).await;
+    assert_eq!((got.status, got.text().as_str()), (503, "too many concurrent large downloads"));
+    let rows = audit(&gw).await;
+    assert_eq!((rows.len(), rows[0].3.as_str(), rows[0].4.as_str()), (1, "deny", "large_download_cap"), "{rows:?}");
+    let small = get(&gw, "att_abcdef012345", Some(&t)).await;
+    assert_eq!((small.status, small.body.as_slice()), (200, PDF));
+    drop(held);
+    let ok = get(&gw, "att_0123456789ab", Some(&t)).await;
+    assert_eq!((ok.status, ok.body.len()), (200, large.len()), "positive control");
+}
+
+#[tokio::test]
+async fn the_gateway_read_permit_is_released_after_each_large_read() {
+    let gw = world().await;
+    let large = large_bytes();
+    send(&gw, "conv", &sha("0123456789ab", 'c'), "large.pdf", "application/pdf", &large).await;
+    let _live = gw.state.live_turns.register("t1").unwrap();
+    let t = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
+    for i in 0..=kubeclaw_coordinator::blob::MAX_LARGE_READS {
+        let got = get(&gw, "att_0123456789ab", Some(&t)).await;
+        assert_eq!((got.status, got.body.len()), (200, large.len()), "read {i}");
+    }
+    assert_eq!(gw.state.large_reads.available_permits(), kubeclaw_coordinator::blob::MAX_LARGE_READS);
+}
+
+#[tokio::test]
+async fn the_gateway_read_permit_lives_in_the_response_body_until_it_is_dropped() {
+    use tower::ServiceExt;
+    let gw = world().await;
+    let large = large_bytes();
+    send(&gw, "conv", &sha("0123456789ab", 'c'), "large.pdf", "application/pdf", &large).await;
+    let _live = gw.state.live_turns.register("t1").unwrap();
+    let t = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
+    let app = router(gw.state.clone());
+    let max = kubeclaw_coordinator::blob::MAX_LARGE_READS;
+    // In-process and never polled: nothing is sent, so no socket buffer or timing is involved.
+    let mut held = Vec::new();
+    for i in 0..max {
+        let req = axum::http::Request::builder()
+            .uri("/v1/attachments/att_0123456789ab")
+            .header("x-kubeclaw-delegation", &t)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let r = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(r.status(), 200);
+        held.push(r);
+        assert_eq!(gw.state.large_reads.available_permits(), max - 1 - i, "each unread body holds its permit");
+    }
+    drop(held.pop());
+    assert_eq!(gw.state.large_reads.available_permits(), 1, "a dropped body returns its permit");
+    let first = held.remove(0);
+    assert_eq!(axum::body::to_bytes(first.into_body(), usize::MAX).await.unwrap().len(), large.len());
+    assert_eq!(gw.state.large_reads.available_permits(), 2, "a consumed body returns its permit");
+    drop(held);
+    assert_eq!(gw.state.large_reads.available_permits(), max);
 }

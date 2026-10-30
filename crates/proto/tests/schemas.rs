@@ -1509,6 +1509,46 @@ fn on_attachment_args_reject_drift() {
     .is_err());
 }
 
+fn large_block() -> serde_json::Value {
+    json!({"type":"document","handle":"att_e3b0c44298fc","mimeType":"application/pdf","index":1,"sha256":SHA,"size":6291456,"name":"big.pdf"})
+}
+
+#[test]
+fn on_attachment_args_accept_data_or_handle_but_never_both_or_neither() {
+    let ok = |b: serde_json::Value| validate(SchemaKind::HookOnAttachmentArgs, &json!({"attachments":[b]})).is_ok();
+    assert!(ok(att_block()), "an inline item carries data");
+    assert!(ok(large_block()), "a large item carries a handle and no data");
+    assert!(validate(SchemaKind::HookOnAttachmentArgs, &json!({"attachments":[att_block(), large_block()]})).is_ok(), "mixed list");
+    let mut both = large_block();
+    both["data"] = json!("AA==");
+    assert!(!ok(both), "both");
+    let mut neither = att_block();
+    neither.as_object_mut().unwrap().remove("data");
+    assert!(!ok(neither), "neither");
+    for bad in ["att_XYZ", "att_E3B0C44298FC", "att_e3b0c44298f", "att_e3b0c44298fcc", "e3b0c44298fc", ""] {
+        let mut b = large_block();
+        b["handle"] = json!(bad);
+        assert!(!ok(b), "{bad:?}");
+    }
+    let mut extra = large_block();
+    extra["extra"] = json!(1);
+    assert!(!ok(extra), "additionalProperties stays false");
+    let mut wrong_mime = large_block();
+    wrong_mime["mimeType"] = json!("image/png");
+    assert!(!ok(wrong_mime), "the type/mime rules still apply to a large item");
+}
+
+#[test]
+fn manifest_capability_accepts_by_handle_as_a_boolean_only() {
+    let ok = |v: serde_json::Value| {
+        validate(SchemaKind::ManifestCapability, &cap_with(json!({"hook_config": {"kubeclaw.on_attachment": v}}))).is_ok()
+    };
+    assert!(ok(json!({"by_handle": true})) && ok(json!({"by_handle": false})));
+    for bad in [json!("yes"), json!(1), json!(null), json!([true])] {
+        assert!(!ok(json!({"by_handle": bad.clone()})), "{bad}");
+    }
+}
+
 fn doc_block(mime: &str) -> serde_json::Value {
     json!({"type":"document","data":"AA==","mimeType":mime,"index":0,"sha256":SHA,"size":1,"name":"r.pdf"})
 }

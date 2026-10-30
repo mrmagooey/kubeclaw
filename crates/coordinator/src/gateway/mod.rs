@@ -405,6 +405,10 @@ pub struct GatewayState {
     pub exchange: exchange::ExchangeState,
     /// Spec 5.1: the broker origin (and catalog / policy) that the service URLs in an exchange response are rendered against.
     pub services: Arc<crate::secrets::resolve::ServiceContext>,
+    /// C17: the SAME `Arc` the turn loop registers the current message's not-yet-persisted attachments into.
+    pub pending_attachments: Arc<crate::turn::live::PendingAttachments>,
+    /// The SAME `Arc` as `BlobState.large_reads` (`MAX_LARGE_READS` permits): a fetch of a blob above `MAX_ATTACHMENT_BYTES` holds one.
+    pub large_reads: Arc<Semaphore>,
 }
 
 impl GatewayState {
@@ -445,6 +449,8 @@ impl GatewayState {
             mcp_deadline: MCP_REQUEST_DEADLINE,
             exchange: exchange::ExchangeState::new(exchange::system_clock()),
             services: Arc::new(Default::default()),
+            pending_attachments: Default::default(),
+            large_reads: Arc::new(Semaphore::new(crate::blob::MAX_LARGE_READS)),
         })
     }
 
@@ -457,6 +463,19 @@ impl GatewayState {
     /// G6b SD3: the catalog the exchange filters a manifest's credentials against (production: the one `main` loaded).
     pub fn with_catalog(mut self, catalog: Arc<kubeclaw_broker::Catalog>) -> Self {
         self.exchange.catalog = catalog;
+        self
+    }
+
+    /// The pending-attachment registry (production: the SAME Arc as `TurnDeps.pending_attachments`). Without it a fresh, empty one
+    /// is used, which never matches: a pending handle is then a plain 404.
+    pub fn with_pending_attachments(mut self, pending: Arc<crate::turn::live::PendingAttachments>) -> Self {
+        self.pending_attachments = pending;
+        self
+    }
+
+    /// The large-read semaphore (production: the SAME Arc as `BlobState.large_reads`, so both listeners share one bound).
+    pub fn with_large_reads(mut self, large_reads: Arc<Semaphore>) -> Self {
+        self.large_reads = large_reads;
         self
     }
 
