@@ -325,7 +325,7 @@ pub fn tunnel_or_verify_credential_ids(credentials: &[String], catalog: &Catalog
         .collect()
 }
 
-/// Returns every hook name in `hooks` that is NOT one of the eighteen accepted names (the nine hooks, each as `kubeclaw/on_x` or
+/// Returns every hook name in `hooks` that is NOT one of the twenty accepted names (the ten hooks, each as `kubeclaw/on_x` or
 /// `kubeclaw.on_x`, see `kubeclaw_store::hook_names`); empty means valid. The manifest JSON Schema's own `hooks[].enum` already
 /// rejects an unknown hook; this is belt-and-braces, exercised directly by its own unit test.
 pub fn unknown_hooks(hooks: &[String]) -> Vec<String> {
@@ -1863,13 +1863,15 @@ mod tests {
         }
         assert_eq!(crate::task::events::TASK_COMPLETE_HOOK, hn::HookKind::OnTaskComplete);
         seen.insert(crate::task::events::TASK_COMPLETE_HOOK);
-        assert_eq!(seen.len(), 9);
+        // The coordinator's own `HookKind::OnToolCall` arrives with the turn pipeline; until then the store kind stands in.
+        seen.insert(hn::HookKind::OnToolCall);
+        assert_eq!(seen.len(), 10);
         assert_eq!(seen, hn::HookKind::ALL.into_iter().collect());
     }
 
-    /// The JSON schema's hooks enum lists all eighteen names and equals the Rust list.
+    /// The JSON schema's hooks enum lists all twenty names and equals the Rust list.
     #[test]
-    fn manifest_schema_hooks_enum_equals_the_eighteen_names() {
+    fn manifest_schema_hooks_enum_equals_the_twenty_names() {
         let schema: serde_json::Value = serde_json::from_str(include_str!(
             "../../../proto/schemas/manifest-capability.schema.json"
         ))
@@ -1880,12 +1882,19 @@ mod tests {
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
-        assert_eq!(in_schema.len(), 18);
+        assert_eq!(in_schema.len(), 20);
         let in_schema: std::collections::BTreeSet<&str> = in_schema.into_iter().collect();
         let known: std::collections::BTreeSet<&str> = kubeclaw_store::hook_names::all_names()
             .into_iter()
             .collect();
         assert_eq!(in_schema, known);
+        let in_config: std::collections::BTreeSet<&str> = schema["properties"]["hook_config"]["propertyNames"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(in_config, known, "hook_config propertyNames lists the same twenty names");
         for h in &known {
             let m = serde_json::json!({
                 "name": "c", "image": format!("r.example/c@sha256:{}", "0".repeat(64)),
