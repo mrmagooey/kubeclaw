@@ -7,16 +7,16 @@ use crate::workspace_frame::{WORKSPACE_MAX_ATTACHMENTS, WORKSPACE_MAX_BYTES};
 use base64::Engine;
 use std::collections::HashMap;
 
+/// C16: a large attachment is never loaded, so it has no entry in `resolved`; building a file for it would silently produce an empty one.
+pub const LARGE_IN_WORKSPACE_TEXT: &str =
+    "a large attachment cannot be placed in the tool workspace; fetch it by handle";
+
 /// Builds the attachment list for a `needs_workspace: true` registry
 /// tool call from the turn's already-resolved `owned_blobs`/`resolved`
 /// (the SAME two values `attachment_descriptors` already uses, A3 --
 /// no second blob-store read). `Err` carries a plain, opaque message
 /// the model can relay as-is; it is never a truncation -- either the
 /// whole set fits under both caps, or none of it is sent.
-/// C16: a large attachment is never loaded, so it has no entry in `resolved`; building a file for it would silently produce an empty one.
-pub const LARGE_IN_WORKSPACE_TEXT: &str =
-    "a large attachment cannot be placed in the tool workspace; fetch it by handle";
-
 pub fn build_workspace_attachments(
     owned: &[kubeclaw_store::attachment::BlobRow],
     resolved: &HashMap<String, String>,

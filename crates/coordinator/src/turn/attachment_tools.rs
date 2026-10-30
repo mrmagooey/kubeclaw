@@ -88,13 +88,13 @@ impl BuiltinTool for ReadAttachmentBuiltin {
         if summary.size > crate::blob::MAX_ATTACHMENT_BYTES as i64 {
             anyhow::bail!(TOO_LARGE_TO_READ_TEXT);
         }
-        let row = match attachment_handle::resolve(&self.pool, ctx.conversation, handle).await {
-            Ok(r) => r,
-            Err(ResolveError::NotFound) => anyhow::bail!(NOT_FOUND_TEXT),
-            Err(ResolveError::Ambiguous) => anyhow::bail!(AMBIGUOUS_TEXT),
-            Err(ResolveError::Db(e)) => return Err(e),
+        // Only a normal-size item's bytes are ever loaded, by the summary's own (instance, sha); a blob erased meanwhile is not found.
+        let Some(bytes) =
+            kubeclaw_store::attachment::fetch_blob_bytes(&self.pool, &summary.channel_instance_id, &summary.sha256).await?
+        else {
+            anyhow::bail!(NOT_FOUND_TEXT);
         };
-        let s = &row.summary;
+        let s = &summary;
         let name = s.name.as_deref().and_then(rich::sanitise_attachment_name);
         let is_image = s.mime.starts_with("image/");
         let readable = if is_image { media.llm.supports_images() } else { media.llm.supports_document(&s.mime) };
@@ -102,9 +102,9 @@ impl BuiltinTool for ReadAttachmentBuiltin {
             anyhow::bail!(cannot_read_text(&s.mime));
         }
         let staged = if is_image {
-            media.rich.add_attachment_image(media.tool_use_id, &s.mime, &row.bytes)
+            media.rich.add_attachment_image(media.tool_use_id, &s.mime, &bytes)
         } else {
-            media.rich.add_attachment_document(media.tool_use_id, media.window, &s.sha256, &s.mime, &row.bytes, name.clone())
+            media.rich.add_attachment_document(media.tool_use_id, media.window, &s.sha256, &s.mime, &bytes, name.clone())
         };
         if !staged {
             anyhow::bail!(TOO_LARGE_TEXT);

@@ -664,7 +664,13 @@ fn first_att_arg(w: &W, who: &str) -> Value {
 async fn an_opted_in_hook_gets_a_handle_without_data_and_its_text_handles_the_item() {
     let body = large_body(1);
     let cap = mail_cap().with_endpoint_answer(&ep("ex"), ATT, ok(text("a 6 MiB report about leave")), None);
-    let w = world(FakeLlm::scripted(vec![say_text("ok")]).with_documents(), &[extractor(json!({ATT: {"by_handle": true, "mime": ["application/pdf"]}}))], cap, |_| {}).await;
+    let w = world(
+        FakeLlm::scripted(vec![say_text("ok")]).with_documents(),
+        &[extractor(json!({ATT: {"by_handle": true, "mime": ["application/pdf"]}}))],
+        cap,
+        |_| {},
+    )
+    .await;
     let a = store_blob_named(&w, "application/pdf", &body, "report.pdf").await;
     say_with(&w, "c1", "t-1", "summarise", vec![a.clone()]).await.unwrap();
     let got = first_att_arg(&w, "ex");
@@ -750,13 +756,23 @@ async fn a_large_audio_needs_its_transcript_and_the_audio_error_wins_when_there_
     let w = world(FakeLlm::scripted(vec![say_text("never")]), &[extractor(by_handle_cfg())], none, |_| {}).await;
     let wav = store_blob(&w, "audio/wav", &large_body(8)).await;
     say_with(&w, "c1", "t-1", "listen", vec![wav]).await.unwrap();
-    assert_eq!(w.sink.last_end().1.as_deref(), Some(kubeclaw_coordinator::turn::AudioTranscriptionUnavailable.to_string().as_str()), "the audio check runs first");
+    assert_eq!(
+        w.sink.last_end().1.as_deref(),
+        Some(kubeclaw_coordinator::turn::AudioTranscriptionUnavailable.to_string().as_str()),
+        "the audio check runs first"
+    );
 }
 
 #[tokio::test]
 async fn a_small_image_beside_a_large_pdf_still_goes_inline_and_indices_stay_the_inbound_positions() {
     let cap = mail_cap().with_endpoint_answer(&ep("ex"), ATT, ok(text("pdf summary")), None);
-    let w = world(FakeLlm::scripted(vec![say_text("ok")]), &[extractor(json!({ATT: {"by_handle": true, "mime": ["application/pdf", "image/*"]}}))], cap, |_| {}).await;
+    let w = world(
+        FakeLlm::scripted(vec![say_text("ok")]),
+        &[extractor(json!({ATT: {"by_handle": true, "mime": ["application/pdf", "image/*"]}}))],
+        cap,
+        |_| {},
+    )
+    .await;
     let img = store_blob(&w, "image/png", b"\x89PNG\r\n\x1a\n-small").await;
     let pdf = store_blob(&w, "application/pdf", &large_body(9)).await;
     say_with(&w, "c1", "t-1", "both", vec![img.clone(), pdf.clone()]).await.unwrap();
@@ -764,12 +780,26 @@ async fn a_small_image_beside_a_large_pdf_still_goes_inline_and_indices_stay_the
     assert!(has_image_block(req), "the small image is inline (positive control for the probe)");
     let attachments = args_to(&w, &ep("ex"))[0]["attachments"].as_array().unwrap().clone();
     assert_eq!(attachments.len(), 2, "one hook receives both kinds");
-    assert_eq!((attachments[0]["index"].as_u64(), attachments[0]["data"].is_string(), attachments[0].get("handle")), (Some(0), true, None), "the small image keeps data");
-    assert_eq!((attachments[1]["index"].as_u64(), attachments[1].get("data"), attachments[1]["handle"].is_string()), (Some(1), None, true), "the large PDF is a handle at its inbound position");
+    assert_eq!(
+        (attachments[0]["index"].as_u64(), attachments[0]["data"].is_string(), attachments[0].get("handle")),
+        (Some(0), true, None),
+        "the small image keeps data"
+    );
+    assert_eq!(
+        (attachments[1]["index"].as_u64(), attachments[1].get("data"), attachments[1]["handle"].is_string()),
+        (Some(1), None, true),
+        "the large PDF is a handle at its inbound position"
+    );
     assert!(serde_json::to_string(&req.messages).unwrap().len() < 10_000, "no large bytes in the model request");
     // swapped order: the large item at index 0 and the small one at index 1 keep those positions
     let cap = mail_cap().with_endpoint_answer(&ep("ex"), ATT, ok(text("pdf summary")), None);
-    let w = world(FakeLlm::scripted(vec![say_text("ok")]), &[extractor(json!({ATT: {"by_handle": true, "mime": ["application/pdf", "image/*"]}}))], cap, |_| {}).await;
+    let w = world(
+        FakeLlm::scripted(vec![say_text("ok")]),
+        &[extractor(json!({ATT: {"by_handle": true, "mime": ["application/pdf", "image/*"]}}))],
+        cap,
+        |_| {},
+    )
+    .await;
     let pdf = store_blob(&w, "application/pdf", &large_body(12)).await;
     let img = store_blob(&w, "image/png", b"\x89PNG\r\n\x1a\n-small2").await;
     say_with(&w, "c1", "t-1", "swapped", vec![pdf, img]).await.unwrap();
@@ -840,7 +870,6 @@ async fn a_large_attachment_cannot_enter_a_tool_workspace_and_the_call_never_rea
     say_with(&w, "c1", "t-1", "use the tool", vec![a]).await.unwrap();
     assert_eq!(runner.received_for("ws_tool").len(), 1);
 }
-
 
 #[tokio::test]
 async fn an_unfiltered_by_handle_hook_gets_a_large_image_but_not_a_large_pdf_and_the_pdf_turn_fails_unhandled() {
