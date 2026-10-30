@@ -5,9 +5,10 @@
 //! and every outstanding turn token dies (fail closed).
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+
 use kubeclaw_store::attachment_handle::ResolveError;
 use kubeclaw_store::conversation::ConversationId;
-use std::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Default)]
 pub struct LiveTurns {
@@ -98,9 +99,8 @@ impl Drop for LiveTurnGuard {
 pub struct PendingItem {
     pub channel_instance_id: String,
     pub sha256: String,
-    /// The stored blob row's mime and size; `name` is the sanitised inbound name (`inbound_names`).
+    /// The stored blob row's mime; `name` is the sanitised inbound name (`inbound_names`).
     pub mime: String,
-    pub size: i64,
     pub name: Option<String>,
 }
 
@@ -285,7 +285,7 @@ mod tests {
     }
 
     fn item(sha: &str) -> PendingItem {
-        PendingItem { channel_instance_id: "chan".into(), sha256: sha.into(), mime: "application/pdf".into(), size: 7, name: Some("r.pdf".into()) }
+        PendingItem { channel_instance_id: "chan".into(), sha256: sha.into(), mime: "application/pdf".into(), name: Some("r.pdf".into()) }
     }
     fn conv(n: u128) -> ConversationId {
         ConversationId(uuid::Uuid::from_u128(n))

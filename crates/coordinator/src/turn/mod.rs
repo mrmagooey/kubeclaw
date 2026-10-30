@@ -2016,7 +2016,6 @@ async fn run_turn_body(
                 channel_instance_id: b.channel_instance_id.clone(),
                 sha256: b.sha256.clone(),
                 mime: b.mime.clone(),
-                size: b.size,
                 name: names.get(&b.sha256).cloned(),
             })
             .collect();

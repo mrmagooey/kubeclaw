@@ -416,7 +416,6 @@ async fn pend(gw: &Gw, turn: &str, conv_ref: &str, sha256: &str, name: Option<&s
         channel_instance_id: "chan".into(),
         sha256: sha256.into(),
         mime: mime.into(),
-        size: bytes.len() as i64,
         name: name.map(str::to_string),
     };
     gw.state.pending_attachments.register(turn, conv, vec![item]).unwrap()
@@ -529,10 +528,10 @@ async fn two_pending_items_with_one_prefix_are_a_409_and_a_bound_handle_wins_ove
     insert_blob(&gw.pool, "chan", &b, "application/pdf", 4, b"BBBB").await.unwrap();
     insert_blob(&gw.pool, "chan", &a, "application/pdf", PDF.len() as i64, PDF).await.unwrap();
     let conv = load_or_create_conversation(&gw.pool, "chan", "conv").await.unwrap();
-    let item = |sha256: &String, size: usize| PendingItem {
-        channel_instance_id: "chan".into(), sha256: sha256.clone(), mime: "application/pdf".into(), size: size as i64, name: None,
+    let item = |sha256: &String| PendingItem {
+        channel_instance_id: "chan".into(), sha256: sha256.clone(), mime: "application/pdf".into(), name: None,
     };
-    let _g = gw.state.pending_attachments.register("t1", conv, vec![item(&a, PDF.len()), item(&b, 4)]).unwrap();
+    let _g = gw.state.pending_attachments.register("t1", conv, vec![item(&a), item(&b)]).unwrap();
     let _live = gw.state.live_turns.register("t1").unwrap();
     let token = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
     let got = get(&gw, "att_0123456789ab", Some(&token)).await;
@@ -590,4 +589,26 @@ async fn a_fetch_of_a_large_bound_blob_is_counted_against_the_attachment_fetch_q
     assert_eq!((out.status, out.code().as_str()), (429, "quota_exceeded"));
     let verdicts: Vec<(String, String)> = audit(&gw).await.into_iter().map(|r| (r.3, r.4)).collect();
     assert_eq!(verdicts, [("allow".into(), format!("message_id={msg}")), ("deny".into(), "quota_exceeded".into())]);
+}
+
+#[tokio::test]
+async fn a_pending_item_whose_blob_was_swept_in_the_meantime_is_a_404_with_a_deny_row() {
+    let gw = world().await;
+    let s = sha("0123456789ab", 'c');
+    let _g = pend(&gw, "t1", "conv", &s, Some("r.pdf"), "application/pdf", PDF).await;
+    let _live = gw.state.live_turns.register("t1").unwrap();
+    let token = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
+    // control: while the blob row exists the same request is served, with its allow row
+    let ok = get(&gw, "att_0123456789ab", Some(&token)).await;
+    assert_eq!((ok.status, ok.body.as_slice()), (200, PDF));
+    assert_eq!(audit(&gw).await.len(), 1, "control: the probe sees the allow row");
+    // the sweeper deletes the blob row while the registry entry is still there
+    let deleted = sqlx::query("DELETE FROM blob WHERE channel_instance_id = 'chan' AND sha256 = $1").bind(&s).execute(&gw.pool).await.unwrap();
+    assert_eq!(deleted.rows_affected(), 1);
+    let got = get(&gw, "att_0123456789ab", Some(&token)).await;
+    assert_eq!((got.status, got.code().as_str()), (404, "attachment_not_found"));
+    assert!(!got.body.windows(PDF.len()).any(|w| w == PDF));
+    let rows = audit(&gw).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!((rows[1].3.as_str(), rows[1].4.as_str()), ("deny", "attachment_not_found"));
 }
