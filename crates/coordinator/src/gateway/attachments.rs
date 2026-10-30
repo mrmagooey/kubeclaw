@@ -81,8 +81,23 @@ async fn run(state: &Arc<GatewayState>, handle: &str, headers: &HeaderMap) -> Re
     let Some(conversation) = conversation else {
         return Err(deny(state, principal, &via, &resource, Reason::AttachmentNotFound).await);
     };
-    match attachment_handle::resolve(&state.pool, conversation, handle).await {
-        Ok(row) => {
+    // Size first (the `bytea` is not read), so a refused large read never loads the blob.
+    match attachment_handle::resolve_summary(&state.pool, conversation, handle).await {
+        Ok(summary) => {
+            let _large_permit = match large_permit(state, summary.size) {
+                Ok(p) => p,
+                Err(()) => return refuse_large(state, principal, &via, &resource).await,
+            };
+            let row = match attachment_handle::resolve(&state.pool, conversation, handle).await {
+                Ok(row) => row,
+                // Erased between the two statements.
+                Err(ResolveError::NotFound) => return Err(deny(state, principal, &via, &resource, Reason::AttachmentNotFound).await),
+                Err(ResolveError::Ambiguous) => return Err(deny(state, principal, &via, &resource, Reason::AmbiguousHandle).await),
+                Err(ResolveError::Db(e)) => {
+                    tracing::error!(error = ?e, "gateway attachment lookup failed");
+                    return Err(Reason::Internal);
+                }
+            };
             audit::insert_audit(
                 &state.pool,
                 principal.0,
@@ -112,6 +127,25 @@ async fn run(state: &Arc<GatewayState>, handle: &str, headers: &HeaderMap) -> Re
             Err(Reason::Internal)
         }
     }
+}
+
+/// A read permit for a blob above the inline cap (`Ok(None)`: small, no permit; `Err`: all `MAX_LARGE_READS` are taken, never queued).
+fn large_permit(state: &GatewayState, size: i64) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, ()> {
+    if size <= crate::blob::MAX_ATTACHMENT_BYTES as i64 {
+        return Ok(None);
+    }
+    state.large_reads.clone().try_acquire_owned().map(Some).map_err(|_| ())
+}
+
+/// The over-cap answer: a deny row (`large_download_cap`; a failed write fails closed) and a 503, like the blob server's.
+async fn refuse_large(state: &GatewayState, principal: PrincipalId, via: &str, resource: &str) -> Result<Response, Reason> {
+    audit::insert_audit(&state.pool, principal.0, "read", resource, "deny", "large_download_cap", Some(via))
+        .await
+        .map_err(|e| {
+            tracing::error!(error = ?e, "writing an attachment refusal audit row failed; failing closed");
+            Reason::Internal
+        })?;
+    Ok((StatusCode::SERVICE_UNAVAILABLE, "too many concurrent large downloads").into_response())
 }
 
 /// RFC 5987 `value-chars`: attr-chars stay, every other byte of the UTF-8 name is `%XX`.
@@ -156,6 +190,18 @@ async fn serve_pending(
             tracing::error!(error = ?e, "pending attachment lookup failed");
             return Err(Reason::Internal);
         }
+    };
+    let size = match kubeclaw_store::attachment::fetch_owned_blob(&state.pool, &item.channel_instance_id, &item.sha256).await {
+        Ok(Some(b)) => b.size,
+        Ok(None) => return Ok(None), // swept in the meantime: indistinguishable from not found
+        Err(e) => {
+            tracing::error!(error = ?e, "pending attachment lookup failed");
+            return Err(Reason::Internal);
+        }
+    };
+    let _large_permit = match large_permit(state, size) {
+        Ok(p) => p,
+        Err(()) => return refuse_large(state, principal, via, resource).await.map(Some),
     };
     let bytes = match kubeclaw_store::attachment::fetch_blob_bytes(&state.pool, &item.channel_instance_id, &item.sha256).await {
         Ok(Some(b)) => b,

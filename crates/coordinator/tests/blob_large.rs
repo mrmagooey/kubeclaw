@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use kubeclaw_coordinator::blob::{MAX_ATTACHMENT_BYTES, MAX_LARGE_UPLOADS};
+use kubeclaw_coordinator::blob::{MAX_ATTACHMENT_BYTES, MAX_LARGE_READS, MAX_LARGE_UPLOADS};
 use kubeclaw_coordinator::{blob_router, BlobState};
 use sha2::Digest;
 use sqlx::PgPool;
@@ -280,4 +280,55 @@ async fn a_failing_layer_1_check_is_a_500_that_stores_nothing_and_takes_no_permi
     // the failed check left the server healthy: restore the table and the same upload now succeeds
     sqlx::query("ALTER TABLE capability_manifest_gone RENAME TO capability_manifest").execute(&s.pool).await.unwrap();
     assert_eq!(upload(&s, OVER_INLINE).await.status(), 201);
+}
+
+// ===================================================================== F1: bounded large READS
+
+/// Stores `n` bytes as an owned blob of `chan` straight in the table; returns its sha256.
+async fn store_blob(s: &Server, n: usize) -> String {
+    let bytes = vec![7u8; n];
+    let sha = hex::encode(sha2::Sha256::digest(&bytes));
+    kubeclaw_store::attachment::insert_blob(&s.pool, "chan", &sha, "application/pdf", n as i64, &bytes).await.unwrap();
+    sha
+}
+
+async fn download(s: &Server, sha: &str) -> reqwest::Response {
+    reqwest::Client::new()
+        .get(format!("{}/v1/blobs/{sha}", s.base))
+        .header("x-kubeclaw-instance", "chan")
+        .header("authorization", "Bearer secret")
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_large_read_is_refused_with_503_while_every_read_permit_is_held_and_served_once_one_is_released() {
+    let s = server(|b| b.with_large_attachment_max_bytes(8 * MIB)).await;
+    let large = store_blob(&s, OVER_INLINE).await;
+    let small = store_blob(&s, 1024).await;
+    assert_eq!(MAX_LARGE_READS, 4);
+    let held = s.state.large_reads.clone().acquire_many_owned(MAX_LARGE_READS as u32).await.unwrap();
+    let r = download(&s, &large).await;
+    assert_eq!(r.status(), 503);
+    assert_eq!(r.text().await.unwrap(), "too many concurrent large downloads");
+    let r = download(&s, &small).await;
+    assert_eq!((r.status().as_u16(), r.bytes().await.unwrap().len()), (200, 1024), "a small blob never touches the semaphore");
+    drop(held);
+    let one = s.state.large_reads.clone().acquire_many_owned(MAX_LARGE_READS as u32 - 1).await.unwrap();
+    let r = download(&s, &large).await;
+    assert_eq!((r.status().as_u16(), r.bytes().await.unwrap().len()), (200, OVER_INLINE), "positive control: one permit free");
+    drop(one);
+}
+
+#[tokio::test]
+async fn the_read_permit_is_released_after_each_large_read() {
+    let s = server(|b| b.with_large_attachment_max_bytes(8 * MIB)).await;
+    let large = store_blob(&s, OVER_INLINE).await;
+    for i in 0..=MAX_LARGE_READS {
+        let r = download(&s, &large).await;
+        assert_eq!(r.status(), 200, "read {i}");
+        assert_eq!(r.bytes().await.unwrap().len(), OVER_INLINE);
+    }
+    assert_eq!(s.state.large_reads.available_permits(), MAX_LARGE_READS);
 }

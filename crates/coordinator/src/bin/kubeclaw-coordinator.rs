@@ -767,6 +767,10 @@ async fn run_server_inner(
     // C17: shared the same way, between the turn loop (registers) and the gateway (serves).
     let pending_attachments =
         Arc::new(kubeclaw_coordinator::turn::live::PendingAttachments::default());
+    // F1: one large-read semaphore for the blob listener and the workload gateway, so the bound is process-wide.
+    let large_reads = Arc::new(tokio::sync::Semaphore::new(
+        kubeclaw_coordinator::blob::MAX_LARGE_READS,
+    ));
     // G5a: one registry per process for per-conversation ordering, cancellation and the turn
     // deadline; shared with the channel service (via `deps`) and the admin surface.
     let turn_control = Arc::new(kubeclaw_coordinator::turn::control::TurnControl::new(
@@ -908,6 +912,7 @@ async fn run_server_inner(
         .with_catalog(Arc::new(catalog.clone()))
         .with_services(service_ctx.clone())
         .with_pending_attachments(pending_attachments.clone())
+        .with_large_reads(large_reads.clone())
         .with_token_reviewer(token_reviewer),
     );
     // Bound inline: a bind failure aborts startup rather than leaving a
@@ -1056,6 +1061,7 @@ async fn run_server_inner(
     let blob_state = Arc::new(
         BlobState::new(pool.clone())
             .with_large_attachment_max_bytes(large_attachment_max_bytes)
+            .with_large_reads(large_reads.clone())
             .with_channel_token_minting(
                 keyring.clone(),
                 Arc::new(catalog.clone()),

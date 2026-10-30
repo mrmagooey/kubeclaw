@@ -159,6 +159,11 @@ pub const DEFAULT_MAX_CONCURRENT_UPLOADS: usize = 16;
 /// uploads can briefly use a few hundred MiB, on top of 16 x 5 MiB for the small ones.
 pub const MAX_LARGE_UPLOADS: usize = 2;
 
+/// Large (over 5 MiB) blob READS at once, shared by `GET /v1/blobs/:sha` and the gateway's `GET /v1/attachments/:handle`. Memory: a read
+/// loads the whole row (up to 64 MiB) and then copies it into the response body, so the worst case is about `MAX_LARGE_READS` x 2 x 64 MiB
+/// (~512 MiB); the 16-permit blob gate and the gateway's 64 in-flight permits bound nothing near that. Small blobs never take a permit.
+pub const MAX_LARGE_READS: usize = 4;
+
 pub struct BlobState {
     pub pool: sqlx::PgPool,
     /// See `DEFAULT_REQUEST_TIMEOUT`. A state field (not a baked-in
@@ -172,6 +177,8 @@ pub struct BlobState {
     pub large_max_bytes: usize,
     /// `MAX_LARGE_UPLOADS` permits, taken when a body first exceeds `MAX_ATTACHMENT_BYTES` and held until it is stored.
     pub large_uploads: Arc<Semaphore>,
+    /// `MAX_LARGE_READS` permits, taken before a blob above `MAX_ATTACHMENT_BYTES` is loaded for a read; the gateway holds the SAME Arc.
+    pub large_reads: Arc<Semaphore>,
     /// What `POST /v1/channel-token` needs to sign a renewal. `None` (tests that only exercise blobs) means the
     /// route answers 503: it never mints without them.
     pub token_minting: Option<TokenMinting>,
@@ -193,6 +200,7 @@ impl BlobState {
             max_concurrent_uploads: DEFAULT_MAX_CONCURRENT_UPLOADS,
             large_max_bytes: MAX_ATTACHMENT_BYTES,
             large_uploads: Arc::new(Semaphore::new(MAX_LARGE_UPLOADS)),
+            large_reads: Arc::new(Semaphore::new(MAX_LARGE_READS)),
             token_minting: None,
         }
     }
@@ -200,6 +208,12 @@ impl BlobState {
     /// Production wiring (`main` passes the parsed `KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES`); unset keeps `MAX_ATTACHMENT_BYTES` (tier off).
     pub fn with_large_attachment_max_bytes(mut self, large_max_bytes: usize) -> Self {
         self.large_max_bytes = large_max_bytes;
+        self
+    }
+
+    /// Production wiring: the large-read semaphore the workload gateway also holds (`GatewayState::with_large_reads`).
+    pub fn with_large_reads(mut self, large_reads: Arc<Semaphore>) -> Self {
+        self.large_reads = large_reads;
         self
     }
 
@@ -510,6 +524,18 @@ async fn fetch_blob(
             tracing::error!(error = %e, instance_id = ?instance_id, "blob fetch lookup failed");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
+    };
+    // Only a blob above the inline cap takes a read permit (no queueing), held until the response owns the bytes; the size came from
+    // the row above, so refusing never loads the blob.
+    let _large_permit = if row.size > MAX_ATTACHMENT_BYTES as i64 {
+        match state.large_reads.clone().try_acquire_owned() {
+            Ok(p) => Some(p),
+            Err(_) => {
+                return (StatusCode::SERVICE_UNAVAILABLE, "too many concurrent large downloads").into_response();
+            }
+        }
+    } else {
+        None
     };
     let bytes = match kubeclaw_store::attachment::fetch_blob_bytes(
         &state.pool,

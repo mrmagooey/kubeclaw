@@ -612,3 +612,77 @@ async fn a_pending_item_whose_blob_was_swept_in_the_meantime_is_a_404_with_a_den
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_eq!((rows[1].3.as_str(), rows[1].4.as_str()), ("deny", "attachment_not_found"));
 }
+
+// ===================================================================== F1: bounded large READS (gateway)
+
+fn large_bytes() -> Vec<u8> {
+    vec![5u8; kubeclaw_coordinator::blob::MAX_ATTACHMENT_BYTES + 1]
+}
+
+async fn hold_all_read_permits(gw: &Gw) -> tokio::sync::OwnedSemaphorePermit {
+    let n = kubeclaw_coordinator::blob::MAX_LARGE_READS as u32;
+    gw.state.large_reads.clone().acquire_many_owned(n).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_large_bound_fetch_is_a_503_with_a_deny_row_while_every_read_permit_is_held_and_served_after_a_release() {
+    let gw = world().await;
+    let large = large_bytes();
+    let msg = send(&gw, "conv", &sha("0123456789ab", 'c'), "large.pdf", "application/pdf", &large).await;
+    send(&gw, "conv", &sha("abcdef012345", 'd'), "small.pdf", "application/pdf", PDF).await;
+    let _live = gw.state.live_turns.register("t1").unwrap();
+    let t = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
+    let held = hold_all_read_permits(&gw).await;
+    let got = get(&gw, "att_0123456789ab", Some(&t)).await;
+    assert_eq!((got.status, got.text().as_str()), (503, "too many concurrent large downloads"));
+    let rows = audit(&gw).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!((rows[0].3.as_str(), rows[0].4.as_str()), ("deny", "large_download_cap"));
+    let small = get(&gw, "att_abcdef012345", Some(&t)).await;
+    assert_eq!((small.status, small.body.as_slice()), (200, PDF), "a small blob never touches the semaphore");
+    drop(held);
+    let one = gw.state.large_reads.clone().acquire_many_owned(kubeclaw_coordinator::blob::MAX_LARGE_READS as u32 - 1).await.unwrap();
+    let ok = get(&gw, "att_0123456789ab", Some(&t)).await;
+    assert_eq!((ok.status, ok.body.len()), (200, large.len()), "positive control: one permit free");
+    drop(one);
+    let last = audit(&gw).await.pop().unwrap();
+    assert_eq!((last.3.as_str(), last.4), ("allow", format!("message_id={msg}")));
+}
+
+#[tokio::test]
+async fn a_large_pending_fetch_is_a_503_while_every_read_permit_is_held_and_served_after_a_release() {
+    let gw = world().await;
+    let large = large_bytes();
+    let (big, little) = (sha("0123456789ab", 'c'), sha("abcdef012345", 'd'));
+    insert_blob(&gw.pool, "chan", &big, "application/pdf", large.len() as i64, &large).await.unwrap();
+    insert_blob(&gw.pool, "chan", &little, "application/pdf", PDF.len() as i64, PDF).await.unwrap();
+    let conv = load_or_create_conversation(&gw.pool, "chan", "conv").await.unwrap();
+    let item = |sha: &String| PendingItem { channel_instance_id: "chan".into(), sha256: sha.clone(), mime: "application/pdf".into(), name: None };
+    let _g = gw.state.pending_attachments.register("t1", conv, vec![item(&big), item(&little)]).unwrap();
+    let _live = gw.state.live_turns.register("t1").unwrap();
+    let t = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
+    let held = hold_all_read_permits(&gw).await;
+    let got = get(&gw, "att_0123456789ab", Some(&t)).await;
+    assert_eq!((got.status, got.text().as_str()), (503, "too many concurrent large downloads"));
+    let rows = audit(&gw).await;
+    assert_eq!((rows.len(), rows[0].3.as_str(), rows[0].4.as_str()), (1, "deny", "large_download_cap"), "{rows:?}");
+    let small = get(&gw, "att_abcdef012345", Some(&t)).await;
+    assert_eq!((small.status, small.body.as_slice()), (200, PDF));
+    drop(held);
+    let ok = get(&gw, "att_0123456789ab", Some(&t)).await;
+    assert_eq!((ok.status, ok.body.len()), (200, large.len()), "positive control");
+}
+
+#[tokio::test]
+async fn the_gateway_read_permit_is_released_after_each_large_read() {
+    let gw = world().await;
+    let large = large_bytes();
+    send(&gw, "conv", &sha("0123456789ab", 'c'), "large.pdf", "application/pdf", &large).await;
+    let _live = gw.state.live_turns.register("t1").unwrap();
+    let t = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
+    for i in 0..=kubeclaw_coordinator::blob::MAX_LARGE_READS {
+        let got = get(&gw, "att_0123456789ab", Some(&t)).await;
+        assert_eq!((got.status, got.body.len()), (200, large.len()), "read {i}");
+    }
+    assert_eq!(gw.state.large_reads.available_permits(), kubeclaw_coordinator::blob::MAX_LARGE_READS);
+}
