@@ -154,7 +154,9 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// its own (no new buffering behavior to reason about).
 pub const DEFAULT_MAX_CONCURRENT_UPLOADS: usize = 16;
 
-/// C4: large (over 5 MiB) uploads read at once, in addition to the 16-permit gate. Memory bound: 16 x 5 MiB + 2 x 64 MiB.
+/// C4: large (over 5 MiB) uploads read at once, in addition to the 16-permit gate. Memory: each large upload costs about 2-3x its
+/// body at worst (Vec growth slack of up to ~2x capacity, plus the copy sqlx makes when binding the bytes), so two concurrent 64 MiB
+/// uploads can briefly use a few hundred MiB, on top of 16 x 5 MiB for the small ones.
 pub const MAX_LARGE_UPLOADS: usize = 2;
 
 pub struct BlobState {
