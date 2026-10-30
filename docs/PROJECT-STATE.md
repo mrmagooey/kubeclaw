@@ -2228,12 +2228,14 @@ Accepted risks and follow-ups:
 Accepted risks and follow-ups:
 
 - The large upload check (is a `by_handle` capability registered) is global, so an accepted upload can fail at turn time for one user; the blob is reclaimed by the age-based sweep. No upload quota exists (risk 84): enabling the tier raises storage exposure.
-- A large body is one buffered request; each large upload costs about 2-3x its body at worst (buffer growth plus the copy made when storing). Memory bound 16 x 5 MiB + 2 x 64 MiB (plus growth), and a slow client can hold one of the 2 large-upload permits for up to the 120 second timeout.
+- A large body is one buffered request; each large upload costs about 2-3x its body at worst (buffer growth plus the copy made when storing). Memory bound 16 x 5 MiB + 2 x 64 MiB (plus growth), and a slow client can hold one of the 2 large-upload permits for up to the 120 second timeout. Reads of a blob above 5 MiB load it whole: at most 4 run at once (one semaphore shared by `GET /v1/blobs/:sha` and the gateway fetch, `503 too many concurrent large downloads`), about 4 x 2 x 64 MiB at worst.
 - A reply cut off at the output limit has the marker stored in history and replayed to the model; a model may imitate it.
 - A 12-hex handle prefix that matches both a stored and a pending attachment serves the stored one (48-bit collision, accepted).
 - The pending registry is in memory (single replica, like the live-turn set); a restart ends the turn anyway.
 - A cut tool-call block whose JSON happens to parse is indistinguishable from a whole one: the turn drops every tool call of a `max_tokens` response instead.
-- `consumed` covers every item the hook received (the same limitation as text coverage).
+- `consumed` covers every item the hook received (the same limitation as text coverage). A per-index consume is a follow-up.
+- `OUTPUT_LIMIT_TRUNCATIONS` (`crates/coordinator/src/turn/mod.rs`) is an in-process counter with no metrics endpoint (reserved name `kubeclaw_turn_output_truncated_total`); exposing it is a follow-up. Today only the warn log shows a truncation.
+- A `ping` event between a cut tool block's stop and the `message_delta` is treated as a stream error (spec 5.3, pinned by a test), so a truncation becomes the pre-cycle generic error in that rare interleaving.
 
 ---
 

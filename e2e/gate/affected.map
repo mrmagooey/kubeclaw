@@ -19,7 +19,7 @@ e2e/manifests/egress-profiles.yaml egress egress_profiles
 e2e/manifests/broker-egress-patch.yaml egress egress_profiles
 e2e/manifests/dex.yaml tool_approval identity conversation_ownership admin_login registration_policy
 e2e/manifests/channel-*.yaml irc matrix device_identity channel_delivery_ack channel_limits
-e2e/manifests/kustomization.yaml small_interface_items
+e2e/manifests/kustomization.yaml @full
 deploy/* keyring_adoption install_render deploy_ops_render secret_manifests_internal secret_manifests_k8s install_e2e admin_port_policy egress netpol_probe graceful_shutdown
 deploy/base/* @full
 crates/proto/* @full

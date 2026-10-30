@@ -407,7 +407,7 @@ costs the coordinator nothing.
 | `413` | the body is over 5 MiB with the large tier off or no capability accepting large attachments, or over the advertised ceiling (the text says `attachment exceeds the <n>-byte ceiling`). Tell the user the file is too large; do not retry |
 | `415` | the type is not accepted (checked before the credential, so a bad type with a bad credential is `415`). Convert, or tell the user the type is unsupported; do not retry |
 | `500` | the coordinator failed to verify the credential or store the blob; retry |
-| `503` | more than 16 requests are already in flight on the blob listener (uploads and fetches alike), or two large uploads are already running (`too many concurrent large uploads`); retry with backoff |
+| `503` | more than 16 requests are already in flight on the blob listener (uploads and fetches alike), or two large uploads are already running (`too many concurrent large uploads`); retry with backoff. A `GET /v1/blobs/:sha` of a blob above 5 MiB gets the same `503` with the text `too many concurrent large downloads` when 4 large downloads are already running |
 
 **Retention: upload at send time.** A blob that no message references is eligible for removal one hour after it was uploaded.
 The reclaim runs when a later upload arrives (any instance's), so an orphan can outlive the hour, but you must not rely on it.

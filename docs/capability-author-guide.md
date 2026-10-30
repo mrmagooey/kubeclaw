@@ -702,6 +702,7 @@ A capability or tool whose manifest sets `uses.attachments: true` receives a del
 | 429 | `quota_exceeded` | the `attachment_fetch` quota; `Retry-After` is set |
 | 429 | `concurrency_cap` | too many gateway requests in flight |
 | 500 | `internal_error` | the gateway failed closed, including a failed audit write or lookup; nothing is served |
+| 503 | (plain text) `too many concurrent large downloads` | 4 downloads of attachments above 5 MiB are already running (shared with the adapter blob route); not queued, retry with backoff. Small attachments never hit it. The refusal is audited as a `deny` row |
 
 Group conversations: every conversation participant's capability can fetch any attachment posted to that conversation. Each fetch is audited. Example of chunked processing: the model passes the handle in the tool's arguments; the tool fetches the bytes and chunks them itself (KubeClaw parses nothing). The hook route (`kubeclaw/on_attachment`, [capability server guide, section 6](capability-server-guide.md#6-hooks)) still delivers the bytes of the message being processed.
 
