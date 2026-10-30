@@ -18,7 +18,7 @@ The invocation on stdin:
 ```
 
 The coordinator checks `arguments` against your declared `args_json_schema` before it starts the Job, and returns a tool error to the model (without running your tool) when they do not match. That is a schema check only: `arguments` still come from model output that a prompt injection can steer, so treat them as untrusted input and validate what the schema cannot say (paths, URLs, ranges, relationships between fields). `workspace` is
-the directory where the user's attachments were unpacked, and exists only when the manifest says `needs_workspace`. The workspace holds only the current message's attachments; fetch an earlier one through the gateway by handle.
+the directory where the user's attachments were unpacked, and exists only when the manifest says `needs_workspace`. The workspace holds only the current message's attachments; fetch an earlier one through the gateway by handle. An attachment above 5 MiB (the opt-in large tier) is never placed in the workspace: a tool call that needs a workspace is refused while one is present, and the file is fetched by handle.
 
 Files and environment the Job gets, when the manifest asks for them:
 
@@ -269,7 +269,7 @@ Every tool Job, foreground and background, has a writable `/tmp` (an emptyDir on
 - On a cluster that enables `LocalStorageCapacityIsolationFSQuotaMonitoring` the tool sees its own ENOSPC instead.
 - The mount hides anything the image keeps in `/tmp`, and `HOME` overrides the image's own.
 - `sizeLimit` is not a scheduler request: the platform adds no `ephemeral-storage` request, so many Jobs at the ceiling can overcommit a node's disk. Set `resources.requests.ephemeral-storage` in the manifest's `resources` if that matters to you.
-- The attachments `workspace` is separate and unchanged. The workspace holds only the current message's attachments; fetch an earlier one through the gateway by handle.
+- The attachments `workspace` is separate and unchanged. The workspace holds only the current message's attachments; fetch an earlier one through the gateway by handle. An attachment above 5 MiB (the opt-in large tier) is never placed in the workspace: a tool call that needs a workspace is refused while one is present, and the file is fetched by handle.
 
 ### Declaring a uid
 
@@ -277,7 +277,7 @@ Every tool Job, foreground and background, has a writable `/tmp` (an emptyDir on
 
 - gid 0 (the root group) is refused; rebuild the image with a non-zero gid that group-owns its files.
 - `run_as` fixes ownership only: an image that needs root, a port below 1024 or a writable root filesystem fails whatever uid you declare (the root filesystem is read-only; use `/tmp`).
-- The workspace init container runs as your uid too, so the attachment files it writes are yours. The workspace holds only the current message's attachments; fetch an earlier one through the gateway by handle.
+- The workspace init container runs as your uid too, so the attachment files it writes are yours. The workspace holds only the current message's attachments; fetch an earlier one through the gateway by handle. An attachment above 5 MiB (the opt-in large tier) is never placed in the workspace: a tool call that needs a workspace is refused while one is present, and the file is fetched by handle.
 
 ### Shared memory
 

@@ -1989,6 +1989,9 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_EGRESS_PROFILES_PATH` | unset | Path of the ConfigMap-mounted egress profiles JSON file (see "Operating egress profiles"). Unset = no profiles. A set-but-empty value, an unreadable or invalid file, a duplicate profile name or a tool bound twice aborts startup. Read once at startup. | all (parsed in every mode; used only with `kubernetes`) |
 | `KUBECLAW_ALLOW_SEED_FIXTURE` | unset | Exactly `1` allows the test-only `kubeclaw-coordinator seed-e2e-fixture` subcommand. Never set it against a real database. | test only |
 
+**Output limit.** A reply the provider cuts off at `KUBECLAW_MAX_OUTPUT_TOKENS` ends with `[reply cut off: output limit reached]`. Every tool call of that response is dropped and not run, the turn ends, and the marker is stored in the conversation history (so the model sees it on later turns). A larger limit leaves less room before compaction: one reply must fit in the quarter of the context window left after the three-quarters trigger, which is why the maximum is a quarter of `KUBECLAW_CONTEXT_WINDOW_TOKENS`. The summary call and the gateway's own caps are separate.
+
+
 ### Broker
 
 | Variable | Required / default | Meaning | Mode |
@@ -2336,7 +2339,7 @@ turn that runs longer than the deadline is stopped. There is no migration. Spec:
 `docs/specs/2026-10-05-v2-turn-control.md`.
 
 - **Run exactly one coordinator replica** (`deploy/base/coordinator.yaml` keeps `replicas: 1`). The
-  ordering, the queue and the cancel registry are in memory; a second replica would run its own, so two
+  ordering, the queue, the cancel registry and the per-turn pending-attachment registry are in memory; a second replica would run its own, so two
   turns of one conversation could run at once and a cancel would only reach the replica that holds the turn.
   Do not scale the coordinator Deployment. The Deployment also uses `strategy: Recreate` (not the default
   rolling update, which would start the new pod before the old one stops and so run two coordinators at
@@ -2548,8 +2551,18 @@ Every attachment the model sees carries a handle (`att_` + the first 12 hex char
 - **Group exposure.** Handles resolve conversation-wide: in a group conversation every participant's capability can fetch any attachment posted to that conversation, whoever sent it. The audit row records the sending message id. Note that files the assistant delivered in the conversation are also reachable by handle (their name is null). A handle of another conversation behaves like an unknown one, even if the same blob is stored there.
 - **Rollout.** As for `uses.embeddings` and `uses.chat`: roll all coordinators before registering a manifest with `uses.attachments`. `Uses` has `deny_unknown_fields`, so an older coordinator reads the manifest as malformed and fails closed. Rollback: an older coordinator treats a manifest whose `uses` contains `attachments` as declaring nothing at all, so that tool or capability loses ALL its gateway access (llm, embeddings and chat too) until it is re-registered without the field. Quota buckets: an older coordinator does not know the `attachment_fetch` kind, but nothing there reads it at run time, so an existing `attachment_fetch` row is inert (migration `0057` is not reverted, so the row stays valid in the database). The admin quota list still shows it, with the kind as a plain string, while `PUT`, `GET` and `DELETE /admin/quota/...` with that kind answer `400 ... is not a valid quota kind`, so the row can no longer be changed or removed through the admin API until the coordinator is upgraded again.
 - **Behaviour change.** The label the model sees for an attachment is now `[attachment att_<12 hex>: <name>, <mime>, <n> bytes]`, and the placeholder for a binary file in a tool result is `[tool file: <mime>, <n> bytes]` (was `[attachment: ...]`). Anything that matches on the old text must change.
-- **Limitations.** Blobs are at most 5 MiB, returned in one response with no range support. Gateway downloads are not seen by `on_tool_result` or guard hooks (the audit row is the record). A document read by `read_attachment` is re-sent on every model iteration of its turn (bounded by the 4-read cap and the shared native document budget; nothing is persisted). Two different files of one conversation whose handles collide fail closed with `ambiguous_handle`.
+- **Limitations.** Blobs are at most 5 MiB (64 MiB when the large tier is on, see "Large attachments"), returned in one response with no range support; `read_attachment` refuses a blob above 5 MiB (`attachment_too_large_to_read`). Gateway downloads are not seen by `on_tool_result` or guard hooks (the audit row is the record). A document read by `read_attachment` is re-sent on every model iteration of its turn (bounded by the 4-read cap and the shared native document budget; nothing is persisted). Two different files of one conversation whose handles collide fail closed with `ambiguous_handle`.
 - Existing installs need no change: nothing uses handles until an operator grants the built-ins or registers a manifest with `uses.attachments`.
+
+### Large attachments
+
+By default an upload is limited to 5 MiB. Set `KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES` (between `5242880` and `67108864`; unset keeps the tier off) to accept larger files, which are never given to the model and are processed only by a capability that sets `hook_config.by_handle` on `kubeclaw.on_attachment` (author guide section 5n). Design: `docs/specs/2026-10-29-v2-small-interface-items.md`.
+
+- **Migration.** `0059_blob_size_large.sql` raises the `blob` size CHECK to 64 MiB. It rewrites no data; the coordinator enforces the configured limit. Rolling back leaves rows above 5 MiB valid; an older coordinator refuses new uploads above 5 MiB.
+- **What is checked at upload.** When a body passes 5 MiB the coordinator checks that the tier is on and that at least one registered capability sets `by_handle`, then takes one of 2 large-upload permits (no queueing: `503 too many concurrent large uploads`). The check is global, not per user: an upload accepted because some capability sets `by_handle` can still fail at turn time for a given user on grants, the `mime` filter or the per-principal ceiling (`This file is too large to process here.`); the orphaned blob is removed by the age-based sweep. See which capabilities opted in with `SELECT name FROM capability_manifest WHERE hook_config::text LIKE '%by_handle%'`.
+- **Memory and time.** Up to 16 x 5 MiB + 2 x 64 MiB of upload buffers, plus growth: each large upload costs about 2-3x its body at worst (buffer growth plus the copy made when storing). A slow client can hold one of the 2 large-upload permits for up to the 120 second timeout. This is one buffered request with a 120 second timeout (64 MiB needs about 4.5 Mbit/s), not a chunked or resumable protocol; ingress and proxy body limits are yours to raise. A reference HTTP adapter caps its JSON body at 8 MiB.
+- **Exposure.** Enabling the tier raises the storage a channel instance can fill; no upload quota exists (project risk 84). Keep it off unless a registered capability needs it.
+- **Rollout.** Set the variable on the coordinator only after migration 0059 is applied, and register `by_handle` capabilities after the coordinators are updated (an older coordinator rejects an unknown `hook_config` member as malformed and reads it as nothing).
 
 ## Operating background tool Jobs (G5c)
 

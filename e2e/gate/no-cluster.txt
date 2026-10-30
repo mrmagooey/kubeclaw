@@ -18,6 +18,7 @@ docs_issues_51_90
 docs_issues_91_117
 docs_principal_lifecycle
 docs_public_egress
+docs_small_interface_items
 docs_system_prompt_turn_pre_args
 docs_task_complete_hook
 docs_tcp_entries

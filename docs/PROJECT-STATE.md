@@ -323,6 +323,8 @@ re-authorize then dispatch (MCP call or Kubernetes Job) → 10 stream, run
 | Tool list + capability qualification | `crates/coordinator/src/turn/tools.rs` |
 | Hooks | `crates/coordinator/src/turn/hooks.rs` |
 | Task completion hook (`kubeclaw.on_task_complete`, outbox worker) | `crates/coordinator/src/task/events.rs`, `crates/store/src/task_event_outbox.rs` |
+| Output limit and truncation (`KUBECLAW_MAX_OUTPUT_TOKENS`, `OUTPUT_LIMIT_MARKER`) | `crates/coordinator/src/turn/mod.rs`, `crates/coordinator/src/turn/context.rs`, `crates/coordinator/src/llm/anthropic.rs` |
+| Large attachments (upload tier, `by_handle`, pending registry, consume flag) | `crates/coordinator/src/blob.rs`, `crates/coordinator/src/turn/live.rs`, `crates/coordinator/src/turn/hooks.rs`, `crates/coordinator/src/gateway/attachments.rs` |
 | Turn origination (scheduled turns) | `crates/coordinator/src/schedule/mod.rs` |
 | Quota (token bucket) | `crates/coordinator/src/quota.rs` |
 | Job runner (T3 sandbox) | `crates/coordinator/src/jobs/k8s.rs` |
@@ -2220,6 +2222,18 @@ Accepted risks and follow-ups:
 - Snapshot recipients: a capability registered before a task ends gets its event; one registered after does not.
 - The sweeper's timeout statement joins `capability_manifest` on `hooks`; add a GIN index on `hooks` if the table grows.
 - Transient internal errors during delivery count as failed attempts (`internal_error`) and wait for the 24-hour `max_age`; identity mint errors (including `identity_too_large`) also retry rather than give up.
+
+### From the small interface items, `docs/specs/2026-10-29-v2-small-interface-items.md`
+
+Accepted risks and follow-ups:
+
+- The large upload check (is a `by_handle` capability registered) is global, so an accepted upload can fail at turn time for one user; the blob is reclaimed by the age-based sweep. No upload quota exists (risk 84): enabling the tier raises storage exposure.
+- A large body is one buffered request; each large upload costs about 2-3x its body at worst (buffer growth plus the copy made when storing). Memory bound 16 x 5 MiB + 2 x 64 MiB (plus growth), and a slow client can hold one of the 2 large-upload permits for up to the 120 second timeout.
+- A reply cut off at the output limit has the marker stored in history and replayed to the model; a model may imitate it.
+- A 12-hex handle prefix that matches both a stored and a pending attachment serves the stored one (48-bit collision, accepted).
+- The pending registry is in memory (single replica, like the live-turn set); a restart ends the turn anyway.
+- A cut tool-call block whose JSON happens to parse is indistinguishable from a whole one: the turn drops every tool call of a `max_tokens` response instead.
+- `consumed` covers every item the hook received (the same limitation as text coverage).
 
 ---
 
