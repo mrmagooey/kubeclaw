@@ -166,6 +166,14 @@ const MAX_TRIGGER_SLEEP_SECS: u64 = 40;
 /// Name of the attachment that makes `on_attachment` fail with a user-facing message.
 const FAIL_USER_MESSAGE_NAME: &str = "fail-user-message";
 
+/// Name of the attachment that makes `on_attachment` consume what it received: no content, `_meta["kubeclaw/consumed"] = true`
+/// (docs/specs/2026-10-29-v2-small-interface-items.md D). A vehicle trigger, like `fail-user-message`.
+const CONSUME_NAME: &str = "consume-me";
+/// `on_turn_pre` text trigger: append one `resource_link` block (spec A). Only the user text is matched, and only when the manifest's
+/// `hook_config` opted in with `include_text`.
+const EMIT_LINK: &str = "emit-link";
+const CITATION_URI: &str = "https://docs.example.test/e2e-citation";
+
 /// Guard-hook magic strings (docs/specs/2026-10-22-v2-guard-hooks.md section 10): a vehicle for the interface, not a scanner.
 const GUARD_DENY: &str = "guard-deny";
 const GUARD_WITHHOLD: &str = "guard-withhold";
@@ -290,6 +298,9 @@ fn on_attachment_result(arguments: &Value) -> Value {
         r["_meta"] = json!({"kubeclaw/user_message": "the echo capability refused this attachment on request"});
         return r;
     }
+    if atts.iter().any(|a| a["name"] == CONSUME_NAME) {
+        return json!({"content": [], "isError": false, "_meta": {"kubeclaw/consumed": true}});
+    }
     if !atts
         .iter()
         .any(|a| matches!(a["type"].as_str(), Some("image" | "audio" | "document")))
@@ -298,11 +309,13 @@ fn on_attachment_result(arguments: &Value) -> Value {
     }
     let first = &atts[0];
     let mime_type = first["mimeType"].as_str().unwrap_or("unknown");
-    use base64::Engine;
-    let decoded_len = base64::engine::general_purpose::STANDARD
-        .decode(first["data"].as_str().unwrap_or(""))
-        .map(|b| b.len())
-        .unwrap_or(0);
+    let decoded_len = match first["data"].as_str() {
+        Some(d) => {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.decode(d).map(|b| b.len()).unwrap_or(0)
+        }
+        None => first["size"].as_u64().unwrap_or(0) as usize, // a large item carries a `handle`, not `data`
+    };
     let mut text = format!(
         "echo attachment {mime_type} {decoded_len}\nattachments received: {}",
         atts.len()
@@ -613,7 +626,7 @@ fn slash_tools_list() -> Value {
             },
             {
                 "name": "kubeclaw/on_turn_pre",
-                "description": "Reserved hook (architecture spec S6.3): injects fixed context ahead of the model turn. Guard triggers (text, needs include_text): guard-deny (deny verdict), guard-fail (isError, no verdict), guard-sleep (outlasts the budget). Never offered to the model as a callable tool.",
+                "description": "Reserved hook (architecture spec S6.3): injects fixed context ahead of the model turn. Guard triggers (text, needs include_text): guard-deny (deny verdict), guard-fail (isError, no verdict), guard-sleep (outlasts the budget). Trigger: user text containing `emit-link` (needs `include_text`) appends one `resource_link` block. Never offered to the model as a callable tool.",
                 "inputSchema": {"type": "object"}
             },
             {
@@ -623,7 +636,7 @@ fn slash_tools_list() -> Value {
             },
             {
                 "name": "kubeclaw/on_attachment",
-                "description": "Reserved hook (architecture spec S6.3): receives inline attachment content. Never offered to the model as a callable tool.",
+                "description": "Reserved hook (architecture spec S6.3): receives inline attachment content. Triggers: an attachment named `consume-me` is consumed (no content, `_meta[\"kubeclaw/consumed\"]: true`); a block carrying a `handle` is fetched from the gateway during the call and its sha256 reported. Never offered to the model as a callable tool.",
                 "inputSchema": {"type": "object"}
             },
             {
@@ -811,6 +824,9 @@ fn on_turn_pre_result(arguments: &Value, last_post: Option<&Value>, credentials:
         let text = format!("last on_turn_post args: {}", serde_json::to_string(post).unwrap_or_default());
         content.push(json!({"type": "text", "text": text}));
     }
+    if arguments["text"].as_str().is_some_and(|t| t.contains(EMIT_LINK)) {
+        content.push(json!({"type": "resource_link", "uri": CITATION_URI, "title": "E2E citation"}));
+    }
     if let Some(c) = credentials {
         content.push(json!({"type": "text", "text": format!("on_turn_pre credentials: {c}")}));
     }
@@ -980,30 +996,56 @@ async fn fetch_attachment(state: &AppState, delegation: Option<String>, argument
     let Some(handle) = arguments.get("handle").and_then(Value::as_str) else {
         return error_result("handle is required".into());
     };
-    if handle.is_empty() || !handle.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-        return error_result("handle must be the att_... token, nothing else".into());
+    match fetch_core(state, &token, handle).await {
+        Ok((content_type, bytes)) => json!({"content": [{"type": "text", "text": format!("fetched {content_type} {} sha256={:x}", bytes.len(), sha2::Sha256::digest(&bytes))}], "isError": false}),
+        Err(e) => e,
     }
-    let resp = match state
+}
+
+/// GETs `/v1/attachments/<handle>` with `token` as the delegation: `(content-type, bytes)`, or an `error_result` value.
+async fn fetch_core(state: &AppState, token: &str, handle: &str) -> Result<(String, Vec<u8>), Value> {
+    if handle.is_empty() || !handle.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err(error_result("handle must be the att_... token, nothing else".into()));
+    }
+    let resp = state
         .http
         .get(format!("{}/v1/attachments/{handle}", state.gateway_url))
-        .header("x-kubeclaw-delegation", &token)
+        .header("x-kubeclaw-delegation", token)
         .send()
         .await
-    {
-        Ok(r) => r,
-        Err(e) => return error_result(format!("gateway unreachable: {e}")),
-    };
+        .map_err(|e| error_result(format!("gateway unreachable: {e}")))?;
     let status = resp.status();
     let content_type = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("?").to_string();
-    let bytes = match resp.bytes().await {
-        Ok(b) => b,
-        Err(e) => return error_result(format!("gateway {}: unreadable body: {e}", status.as_u16())),
-    };
+    let bytes = resp.bytes().await.map_err(|e| error_result(format!("gateway {}: unreadable body: {e}", status.as_u16())))?;
     if !status.is_success() {
         let snippet: String = String::from_utf8_lossy(&bytes).chars().take(200).collect();
-        return error_result(format!("gateway {}: {snippet}", status.as_u16()));
+        return Err(error_result(format!("gateway {}: {snippet}", status.as_u16())));
     }
-    json!({"content": [{"type": "text", "text": format!("fetched {content_type} {} sha256={:x}", bytes.len(), sha2::Sha256::digest(&bytes))}], "isError": false})
+    Ok((content_type, bytes.to_vec()))
+}
+
+/// `kubeclaw/on_attachment` for a call carrying a `handle` block (a large item, or an inline one when a test wants it): the usual echo text,
+/// then, per block with a `handle`, a line `fetched-by-hook <handle> <len> sha256=<hex>` from a GET of the gateway with THIS call's
+/// delegation, i.e. the in-flight fetch of docs/specs/2026-10-29-v2-small-interface-items.md C17. A missing delegation or a gateway refusal
+/// is an `isError` result: the hook fails closed, as a real extractor would.
+async fn on_attachment_by_handle(state: &AppState, delegation: Option<String>, arguments: &Value) -> Value {
+    use sha2::Digest;
+    let Some(token) = delegation else {
+        return error_result("no delegation token on this call (does the manifest declare uses.attachments?)".into());
+    };
+    let mut result = on_attachment_result(arguments);
+    let mut lines = Vec::new();
+    for a in attachments_of(arguments) {
+        let Some(handle) = a["handle"].as_str() else { continue };
+        match fetch_core(state, &token, handle).await {
+            Ok((_ct, bytes)) => lines.push(format!("fetched-by-hook {handle} {} sha256={:x}", bytes.len(), sha2::Sha256::digest(&bytes))),
+            Err(e) => return e,
+        }
+    }
+    let base = result["content"][0]["text"].as_str().unwrap_or_default().to_string();
+    let text = if base.is_empty() { lines.join("\n") } else { format!("{base}\n{}", lines.join("\n")) };
+    result["content"] = json!([{"type": "text", "text": text}]);
+    result
 }
 
 /// `chat`: calls the workload gateway's `POST /v1/chat/completions` (non-streaming) and returns the
@@ -1167,6 +1209,13 @@ async fn mcp_handler(
     if method == "tools/call" && tool == "kubeclaw/on_attachment" {
         if let Some(d) = attachment_sleep(&params.get("arguments").cloned().unwrap_or(json!({}))) {
             tokio::time::sleep(d).await;
+        }
+    }
+    if method == "tools/call" && tool == "kubeclaw/on_attachment" {
+        let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
+        if attachments_of(&arguments).iter().any(|a| a["handle"].is_string()) {
+            let delegation = headers.get("x-kubeclaw-delegation").and_then(|v| v.to_str().ok()).map(str::to_string);
+            return reply(StatusCode::OK, None, jsonrpc_result(id, on_attachment_by_handle(&state, delegation, &arguments).await));
         }
     }
     if method == "tools/call" && matches!(tool, "kubeclaw/on_turn_pre" | "kubeclaw/on_tool_result" | "kubeclaw/on_turn_reply") {
@@ -2875,5 +2924,76 @@ mod tests {
         for (d, a) in [(None, json!({"handle": "att_0123456789ab"})), (Some("TOK".to_string()), json!({})), (Some("TOK".to_string()), json!({"handle": "../x"}))] {
             assert_eq!(fetch_attachment(&state, d, &a).await["isError"], true);
         }
+    }
+
+    #[test]
+    fn an_attachment_named_consume_me_is_consumed_with_no_content_and_a_plain_one_is_not() {
+        let r = att_call("kubeclaw/on_attachment", json!([{"type": "image", "data": b64(b"x"), "mimeType": "image/png", "name": "consume-me"}]));
+        assert_eq!(r["content"], json!([]));
+        assert_eq!(r["isError"], false);
+        assert_eq!(r["_meta"]["kubeclaw/consumed"], true);
+        // control: any other name keeps the echo text and carries no consume flag
+        let plain = att_call("kubeclaw/on_attachment", json!([{"type": "image", "data": b64(b"x"), "mimeType": "image/png", "name": "plain.png"}]));
+        assert!(plain["content"][0]["text"].as_str().unwrap().starts_with("echo attachment image/png 1"));
+        assert!(plain.get("_meta").is_none());
+    }
+
+    #[test]
+    fn a_handle_block_is_described_by_its_declared_size_not_by_data_it_does_not_have() {
+        let r = att_call("kubeclaw/on_attachment", json!([{"type": "document", "handle": "att_0123456789ab", "mimeType": "application/pdf", "index": 0, "size": 5767168, "name": "big.pdf"}]));
+        let text = r["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("echo attachment application/pdf 5767168"), "{text}");
+        assert!(text.contains("[0] name=big.pdf mimeType=application/pdf"), "{text}");
+    }
+
+    #[test]
+    fn on_turn_pre_appends_one_citation_link_only_for_the_emit_link_trigger() {
+        let with = on_turn_pre_result(&json!({"turn_kind": "inbound", "text": "please emit-link now"}), None, None);
+        let links: Vec<&Value> = with["content"].as_array().unwrap().iter().filter(|b| b["type"] == "resource_link").collect();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0]["uri"], "https://docs.example.test/e2e-citation");
+        assert_eq!(links[0]["title"], "E2E citation");
+        // control: no trigger, no link; and the context block is still first
+        let without = on_turn_pre_result(&json!({"turn_kind": "inbound", "text": "hello"}), None, None);
+        assert!(without["content"].as_array().unwrap().iter().all(|b| b["type"] != "resource_link"));
+        assert_eq!(with["content"][0]["text"], HOOK_CONTEXT);
+        // the guard triggers still win over the link trigger
+        let denied = on_turn_pre_result(&json!({"text": "guard-deny emit-link"}), None, None);
+        assert_eq!(denied["_meta"]["kubeclaw/verdict"], "deny");
+    }
+
+    #[tokio::test]
+    async fn on_attachment_fetches_every_handle_block_with_the_delegation_and_reports_the_digest() {
+        use sha2::Digest;
+        let server = wiremock::MockServer::start().await;
+        let body = vec![7u8; 4096];
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/v1/attachments/att_0123456789ab"))
+            .and(wiremock::matchers::header("x-kubeclaw-delegation", "TOK"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_raw(body.clone(), "application/pdf"))
+            .mount(&server)
+            .await;
+        let args = json!({"attachments": [
+            {"type": "document", "handle": "att_0123456789ab", "mimeType": "application/pdf", "index": 0, "size": 4096, "sha256": "a".repeat(64)},
+            {"type": "image", "data": b64(b"abc"), "mimeType": "image/png", "index": 1, "size": 3, "sha256": "b".repeat(64)}
+        ]});
+        let r = on_attachment_by_handle(&embed_state(&server.uri()), Some("TOK".into()), &args).await;
+        assert_eq!(r["isError"], false);
+        let text = r["content"][0]["text"].as_str().unwrap();
+        let want = format!("fetched-by-hook att_0123456789ab 4096 sha256={:x}", sha2::Sha256::digest(&body));
+        assert!(text.contains(&want), "{text}");
+        assert!(text.contains("echo attachment"), "the usual echo text is kept: {text}");
+        assert_eq!(text.matches("fetched-by-hook").count(), 1, "only the handle block is fetched, the inline one is not");
+        // no delegation, or a gateway refusal: an error result (the hook fails closed), never a success
+        let no_token = on_attachment_by_handle(&embed_state(&server.uri()), None, &args).await;
+        assert_eq!(no_token["isError"], true);
+        let refused_server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_json(json!({"error": {"message": "attachment_not_found"}})))
+            .mount(&refused_server)
+            .await;
+        let refused = on_attachment_by_handle(&embed_state(&refused_server.uri()), Some("TOK".into()), &args).await;
+        assert_eq!(refused["isError"], true);
+        assert!(refused["content"][0]["text"].as_str().unwrap().contains("gateway 404"));
     }
 }
