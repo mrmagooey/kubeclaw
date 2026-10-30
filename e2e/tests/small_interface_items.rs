@@ -105,6 +105,7 @@ impl Restore {
     fn sweep(&self) {
         for sql in [
             format!("DELETE FROM conversation WHERE channel_instance_id = '{CHANNEL}'"),
+            format!("DELETE FROM blob WHERE channel_instance_id = '{CHANNEL}'"),
             format!("DELETE FROM authz_audit WHERE resource LIKE 'attachment:{CHANNEL}:%'"),
             "DELETE FROM capability_manifest WHERE name = 'sii_probe'".to_string(),
             self.echo_sql.clone(),
@@ -272,7 +273,7 @@ fn a_large_pdf_reaches_the_hook_by_handle_and_the_hook_fetches_it_during_its_cal
     psql_scalar(&format!("DELETE FROM blob WHERE channel_instance_id = '{CHANNEL}' AND sha256 = '{sha}'"))?;
     let (status, body) = s.post(&conv, "here is the report", Some(("application/pdf", "report.pdf", &bytes)))?;
     ensure!(status == 413 && body.contains("attachment exceeds the 5242880-byte ceiling"), "no by_handle capability: {status} {body}");
-    ensure!(psql_scalar(&format!("SELECT count(*) FROM blob WHERE sha256 = '{sha}'"))?.trim() == "0", "nothing was stored for the refused upload");
+    ensure!(psql_scalar(&format!("SELECT count(*) FROM blob WHERE channel_instance_id = '{CHANNEL}' AND sha256 = '{sha}'"))?.trim() == "0", "nothing was stored for the refused upload");
     // 2. Register the opt-in: the same upload is accepted, echo gets a handle and no bytes, and fetches the file while the hook runs.
     psql_scalar(&format!(
         "UPDATE capability_manifest SET hook_config = '{}'::jsonb WHERE name = 'echo'",
@@ -394,6 +395,13 @@ fn a_large_item_nobody_handles_fails_with_the_fixed_text_and_stores_no_message()
          AND c.conversation_ref = '{conv}' AND m.role = 'user'"
     ))?;
     ensure!(rows.trim() == "0", "the refused message is not in the history: {rows}");
+    // positive control: a small text-only message on the same conversation is stored, so the conversation and the query are real
+    s.say(&conv, "a plain follow-up", None)?;
+    let rows = psql_scalar(&format!(
+        "SELECT count(*) FROM message m JOIN conversation c ON c.id = m.conversation_id WHERE c.channel_instance_id = '{CHANNEL}' \
+         AND c.conversation_ref = '{conv}' AND m.role = 'user'"
+    ))?;
+    ensure!(rows.trim() == "1", "control: the follow-up is the one stored user row: {rows}");
     Ok(())
 }
 
