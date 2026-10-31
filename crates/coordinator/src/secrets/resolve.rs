@@ -588,6 +588,8 @@ mod broker_refusal_tests {
         assert_eq!(broker_refusal_code(&body("secret_missing")).as_deref(), Some("secret_missing"));
         assert_eq!(broker_refusal_code(&body("binding_mismatch")).as_deref(), Some("binding_mismatch"));
         assert_eq!(broker_refusal_code(&body("other")), None);
+        let bare = serde_json::json!({"content": [{"type": "text", "text": "{\"error\":\"x\",\"code\":\"secret_missing\"}"}], "isError": true});
+        assert_eq!(broker_refusal_code(&bare).as_deref(), Some("secret_missing"), "a bare JSON body counts");
         let ok = serde_json::json!({"content": [{"type": "text", "text": "{\"code\":\"secret_missing\"}"}], "isError": false});
         assert_eq!(broker_refusal_code(&ok), None, "not an error result");
         let prose = serde_json::json!({"content": [{"type": "text", "text": "the words secret_missing appear here"}], "isError": true});

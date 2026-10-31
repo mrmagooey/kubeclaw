@@ -12,7 +12,7 @@ use kubeclaw_coordinator::capability::ErrorClass;
 use kubeclaw_coordinator::jobs::JobResult;
 use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
 use kubeclaw_coordinator::turn::tools::{BuiltinTool, CallMeta};
-use kubeclaw_coordinator::{run_turn, FakeCapability, FakeJobRunner, McpTool, RouteOutcome, TurnContext, TurnDeps};
+use kubeclaw_coordinator::{run_turn, CallResult, FakeCapability, FakeJobRunner, McpTool, RouteOutcome, TurnContext, TurnDeps};
 use kubeclaw_store::PrincipalId;
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -186,4 +186,77 @@ async fn an_unknown_model_invented_tool_name_never_reaches_the_typed_field() {
     .await;
     run(&w).await.unwrap();
     assert_eq!(pairs(&w.sink.last_end()), vec![p("", "invalid_call"), p("", "invalid_call")]);
+}
+
+/// One outcome-site case on a fresh world: `setup_sql` is run first, `tweak` edits the deps, `blank_ref` blanks the
+/// conversation_ref (breaks delegation minting). Returns the `(tool, code)` pairs of the End.
+async fn site_case(
+    calls: Vec<StreamEvent>,
+    cap: FakeCapability,
+    setup_sql: Option<&str>,
+    tweak: impl FnOnce(&mut TurnDeps),
+    blank_ref: bool,
+) -> Vec<(String, String)> {
+    let canned = HashMap::from([("reg".to_string(), ok_job())]);
+    let w = world_with(vec![batch(calls), done()], cap, canned, tweak).await;
+    if let Some(sql) = setup_sql {
+        sqlx::query(sql).execute(&w.pool).await.unwrap();
+    }
+    let mut ctx = turn_ctx(&w.pool, w.alice, CHAN, "c1").await;
+    if blank_ref {
+        ctx.conversation_ref = String::new();
+    }
+    run_turn(&w.deps, ctx, Some("go".into()), Vec::new()).await.unwrap();
+    pairs(&w.sink.last_end())
+}
+
+/// Spec 4.3, one row per outcome site that can be driven in-process with the existing fixtures. Not driven here (no cheap
+/// in-process fixture): anonymous-denied (covered at the unit level only), workspace-cap refusal, capability D0 deny and
+/// capability `user credentials unavailable` (need a capability declaring user_credentials plus a broker origin).
+#[tokio::test]
+async fn outcome_sites_record_their_spec_4_3_code() {
+    let no_cap = || FakeCapability::new(vec![], HashMap::new());
+    let reg = || vec![call("c1", "reg", json!({}))];
+    // positive control first: the same call with nothing wrong records nothing
+    assert_eq!(site_case(reg(), no_cap(), None, |_| {}, false).await, vec![]);
+
+    // tool_invocation quota exhausted -> quota_exceeded
+    let sql = "INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) \
+               SELECT id, 'tool_invocation', 0, 1, 0 FROM \"user\" WHERE username = 'alice'";
+    assert_eq!(site_case(reg(), no_cap(), Some(sql), |_| {}, false).await, vec![p("reg", "quota_exceeded")]);
+
+    // task-result marker misuse -> invalid_call (the marker is a platform name, so it is not blanked)
+    let marker = kubeclaw_coordinator::task::TASK_RESULT_TOOL;
+    assert_eq!(
+        site_case(vec![call("c1", marker, json!({}))], no_cap(), None, |_| {}, false).await,
+        vec![p(marker, "invalid_call")]
+    );
+
+    // registry D0 credential deny -> not_permitted
+    let sql = "UPDATE tool_manifest SET credentials = '{cred-x}' WHERE name = 'reg'";
+    assert_eq!(site_case(reg(), no_cap(), Some(sql), |_| {}, false).await, vec![p("reg", "not_permitted")]);
+
+    // foreground delegation mint failure (blank conversation_ref) -> internal_error
+    let sql = "UPDATE tool_manifest SET uses = '{\"llm\":true}'::jsonb WHERE name = 'reg'";
+    assert_eq!(site_case(reg(), no_cap(), Some(sql), |_| {}, true).await, vec![p("reg", "internal_error")]);
+
+    // foreground identity mint failure (identity_claims declared, no keyring) -> internal_error
+    let sql = "UPDATE tool_manifest SET identity_claims = '{\"email\":true}'::jsonb WHERE name = 'reg'";
+    assert_eq!(
+        site_case(reg(), no_cap(), Some(sql), |d| d.keyring = None, false).await,
+        vec![p("reg", "internal_error")]
+    );
+
+    // a capability tool RESULT with isError -> capability_error
+    let cap = FakeCapability::new(
+        vec![peek_tool()],
+        HashMap::from([(
+            "peek".to_string(),
+            CallResult { content: json!([{"type": "text", "text": "nope"}]), is_error: true },
+        )]),
+    );
+    assert_eq!(
+        site_case(vec![call("c1", "mail__peek", json!({}))], cap, None, |_| {}, false).await,
+        vec![p("mail__peek", "capability_error")]
+    );
 }

@@ -691,6 +691,19 @@ mod tests {
     use crate::task::background_text::{TOOL_COULD_NOT_BE_RUN as NOT_RUN, TOOL_POD_LOST as LOST};
 
     const B: Duration = Duration::from_secs(300);
+
+    /// Drift test (typed tool failures 4.3): the texts `decide` really produces are classified `tool_unavailable`.
+    #[test]
+    fn decide_failure_texts_are_classified_tool_unavailable() {
+        for obs in [PodLost, Terminating, Missing, Pending { fed: true }] {
+            let Decision::Fail(text) = decide(&obs, Duration::ZERO, B) else { panic!("{obs:?} must fail") };
+            assert_eq!(
+                crate::turn::failure::from_job_error_tail(text),
+                crate::turn::failure::FailureCode::ToolUnavailable,
+                "{text}"
+            );
+        }
+    }
     fn fin(fed: bool) -> BgObservation {
         Finished {
             exit_code: 0,

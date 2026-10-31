@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use common::{
     done, grant_both, insert_channel, insert_user, result_text, seed_external_secret, seed_service,
-    seed_shared_secret, seed_user_secret, test_deps, tool_call, turn_ctx, SeedService,
+    seed_shared_secret, seed_user_secret, test_deps, tool_call, turn_ctx, RecordingSink, SeedService,
 };
 use kubeclaw_broker::service_policy::ServicePolicy;
 use kubeclaw_broker::token::{ServicePosition, SvcSecret};
@@ -834,6 +834,7 @@ struct Turn {
     deps: TurnDeps,
     fake_llm: Arc<FakeLlm>,
     fake_jobs: Arc<FakeJobRunner>,
+    sink: Arc<RecordingSink>,
 }
 
 fn turn_deps(
@@ -851,7 +852,10 @@ fn turn_deps(
     deps.llm = fake_llm.clone();
     deps.jobs = fake_jobs.clone();
     deps.services = Arc::new(services);
+    let sink = Arc::new(RecordingSink::default());
+    deps.outbound = sink.clone();
     Turn {
+        sink,
         deps,
         fake_llm,
         fake_jobs,
@@ -860,6 +864,11 @@ fn turn_deps(
 
 fn ok_result() -> JobResult {
     JobResult::Ok(json!({"content": [{"type": "text", "text": "looked up"}], "isError": false}))
+}
+
+/// The typed failure codes the turn's End carried.
+fn failure_codes(t: &Turn) -> Vec<String> {
+    t.sink.last_end().rich.tool_failures.iter().map(|f| f.code.clone()).collect()
 }
 
 async fn run(t: &Turn, ctx: TurnContext) {
@@ -931,6 +940,7 @@ async fn a_direct_turn_runs_the_tool_with_the_users_descriptor_and_the_service_e
         format!("{BROKER}/s/{tmpl}")
     );
     assert_eq!(result_text(&t.fake_llm.requests()[1], "c1"), "looked up");
+    assert!(failure_codes(&t).is_empty(), "positive control: a resolved credential records no failure");
 }
 
 #[tokio::test]
@@ -954,6 +964,7 @@ async fn a_turn_that_is_not_direct_gets_a_tool_error_and_no_job() {
     );
     let text = result_text(&t.fake_llm.requests()[1], "c1");
     assert!(text.contains("crm needs a direct conversation"), "{text}");
+    assert_eq!(failure_codes(&t), ["credential_required"], "NeedsDirect");
 }
 
 #[tokio::test]
@@ -980,6 +991,7 @@ async fn an_unkeyed_template_names_the_secret_command_and_creates_no_job() {
         text.contains("This needs your key for crm") && text.contains("`/secret crm`"),
         "{text}"
     );
+    assert_eq!(failure_codes(&t), ["credential_required"], "ResolveError::NotKeyed");
 }
 
 #[tokio::test]
@@ -1003,6 +1015,7 @@ async fn a_broker_binding_mismatch_in_the_result_reaches_the_model_as_the_hint()
         text.contains("Your key for crm no longer matches") && text.contains("`/secret crm`"),
         "{text}"
     );
+    assert_eq!(failure_codes(&t), ["credential_required"], "the broker binding_mismatch hint");
 }
 
 #[tokio::test]

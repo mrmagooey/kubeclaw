@@ -288,7 +288,7 @@ async fn gate_case(
     setup_sql: impl FnOnce(uuid::Uuid) -> String,
     mutate: impl FnOnce(&mut TurnDeps),
     blank_conv_ref: bool,
-) -> (String, usize, usize) {
+) -> (String, usize, usize, Vec<String>) {
     let w = world().await;
     sqlx::query(&setup_sql(w.principal.0))
         .execute(&w.pool)
@@ -305,25 +305,28 @@ async fn gate_case(
     let ran = run_ctx(&d, &llm, ctx, &calls).await;
     let n = rows(&w.pool).await.len();
     let _ = tokio::time::timeout(Duration::from_secs(5), d.background.wait_idle()).await; // a started supervisor is still polling
-    (ran.texts[0].clone(), n, w.fake.started().len())
+    let codes = w.sink.last_end().rich.tool_failures.iter().map(|f| f.code.clone()).collect();
+    (ran.texts[0].clone(), n, w.fake.started().len(), codes)
 }
 
 /// Each gate refuses with NO row and the runner never called; the identical call with the gate satisfied starts a job.
 #[tokio::test]
 async fn every_pre_job_gate_refuses_with_no_row_and_no_runner_call_and_its_control_starts_a_job() {
     // 1. tool_invocation quota exhausted.
-    let (t, n, s) = gate_case(
+    let (t, n, s, codes) = gate_case(
         |p| format!("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ('{p}', 'tool_invocation', 0, 1, 0)"),
         |_| {}, false,
     ).await;
     assert!(t.starts_with("quota exceeded for tool_invocation"), "{t}");
     assert_eq!((n, s), (0, 0));
+    assert_eq!(codes, ["quota_exceeded"]);
     // 2. tool:slow not granted: the tool is not even visible to the model.
-    let (t, n, s) = gate_case(|_| "DELETE FROM role_binding".into(), |_| {}, false).await;
+    let (t, n, s, codes) = gate_case(|_| "DELETE FROM role_binding".into(), |_| {}, false).await;
     assert_eq!(t, "unknown tool slow");
     assert_eq!((n, s), (0, 0));
+    assert_eq!(codes, ["invalid_call"]);
     // 3. D0: a declared credential the user lacks.
-    let (t, n, s) = gate_case(
+    let (t, n, s, codes) = gate_case(
         |_| "UPDATE tool_manifest SET credentials = '{cred-x}' WHERE name = 'slow'".into(),
         |_| {},
         false,
@@ -334,8 +337,9 @@ async fn every_pre_job_gate_refuses_with_no_row_and_no_runner_call_and_its_contr
         "{t}"
     );
     assert_eq!((n, s), (0, 0));
+    assert_eq!(codes, ["not_permitted"]);
     // 4. Delegation mint failure (a blank conversation_ref breaks the task-mode shape rule).
-    let (t, n, s) = gate_case(
+    let (t, n, s, codes) = gate_case(
         |_| "UPDATE tool_manifest SET uses = '{\"llm\":true}'::jsonb WHERE name = 'slow'".into(),
         |_| {},
         true,
@@ -350,20 +354,23 @@ async fn every_pre_job_gate_refuses_with_no_row_and_no_runner_call_and_its_contr
         (0, 0),
         "SD2: tokens are minted BEFORE the row, so a mint failure leaves no row and no cap slot"
     );
+    assert_eq!(codes, ["internal_error"]);
     // 5. Identity mint failure (identity_claims declared, no keyring).
-    let (t, n, s) = gate_case(
+    let (t, n, s, codes) = gate_case(
         |_| "UPDATE tool_manifest SET identity_claims = '{\"email\":true}'::jsonb WHERE name = 'slow'".into(),
         |d| d.keyring = None, false,
     ).await;
     assert!(t.contains("identity unavailable for this turn"), "{t}");
     assert_eq!((n, s), (0, 0));
+    assert_eq!(codes, ["internal_error"]);
     // CONTROL: the same call with every gate satisfied starts a job.
-    let (t, n, s) = gate_case(|_| "SELECT 1".into(), |_| {}, false).await;
+    let (t, n, s, codes) = gate_case(|_| "SELECT 1".into(), |_| {}, false).await;
     assert!(
         t.starts_with("task ") && t.ends_with("started: background tool slow"),
         "{t}"
     );
     assert_eq!((n, s), (1, 1));
+    assert!(codes.is_empty(), "positive control: a started job records no failure: {codes:?}");
 }
 
 #[tokio::test]
@@ -378,6 +385,7 @@ async fn the_task_create_quota_the_per_principal_limit_and_the_global_cap_each_r
     let d = deps(&w, llm.clone(), cfg(32, 86_400));
     let ran = turn(&w, &d, &llm, "c1", &calls).await;
     assert_eq!(ran.texts[0], JOB_QUOTA_TEXT);
+    assert_eq!(w.sink.last_end().rich.tool_failures.iter().map(|f| f.code.as_str()).collect::<Vec<_>>(), ["quota_exceeded"]);
     idle(&d).await; // a refusal leaves nothing in the in-flight set
     let r = rows(&w.pool).await;
     assert_eq!(
@@ -401,6 +409,7 @@ async fn the_task_create_quota_the_per_principal_limit_and_the_global_cap_each_r
     let d = deps(&w, llm.clone(), cfg(32, 86_400));
     let ran = turn(&w, &d, &llm, "c1", &calls).await;
     assert_eq!(ran.texts[0], JOB_LIMIT_TEXT);
+    assert_eq!(w.sink.last_end().rich.tool_failures.iter().map(|f| f.code.as_str()).collect::<Vec<_>>(), ["quota_exceeded"]);
     assert!(w.fake.started().is_empty());
     idle(&d).await;
     // SD8: the refused attempt is a born-cancelled, born-reaped row (no Job exists to reap).
@@ -430,6 +439,7 @@ async fn the_task_create_quota_the_per_principal_limit_and_the_global_cap_each_r
         last = turn(&w, &d, &llm, &format!("cap-{i}"), &calls).await.texts[0].clone();
     }
     assert_eq!(last, JOB_CAPACITY_TEXT);
+    assert_eq!(w.sink.last_end().rich.tool_failures.iter().map(|f| f.code.as_str()).collect::<Vec<_>>(), ["quota_exceeded"]);
     assert_eq!(
         rows(&w.pool).await.len(),
         2,

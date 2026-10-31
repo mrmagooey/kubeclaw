@@ -72,6 +72,12 @@ mod tests {
             panic!("expected a tool error")
         };
         assert!(stderr_tail.contains("KUBECLAW_JOB_RUNNER=none"));
+        // Drift test (typed tool failures 4.3): the runner's REAL result is classified `tool_unavailable`.
+        let real = DisabledJobRunner.run(&tool, &inv, &principal, &[], None, None).await.unwrap();
+        assert_eq!(
+            crate::turn::failure::from_job_result(&real),
+            Some(crate::turn::failure::FailureCode::ToolUnavailable)
+        );
         let r = DisabledJobRunner
             .run_with_services(
                 &tool,
