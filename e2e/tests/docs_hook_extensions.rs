@@ -19,6 +19,9 @@ const INCLUDE_TEXT_ERROR: &str =
     "hook_config include_text is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply and kubeclaw.on_turn_post, not {hook}";
 const ON_ERROR_ERROR: &str =
     "hook_config on_error is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply, kubeclaw.on_tool_result and kubeclaw.on_tool_call, not {hook}";
+/// The message as the 0.1.0 reply-hook changelog entry recorded it, before `on_tool_call` joined the list.
+const ON_ERROR_ERROR_AT_REPLY_HOOK: &str =
+    "hook_config on_error is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply and kubeclaw.on_tool_result, not {hook}";
 const INCLUDE_METADATA_ERROR: &str = "hook_config include_metadata is only allowed on kubeclaw.on_turn_post, not {hook}";
 const SUPERSEDED: &str = "Superseded: pre-send reply veto is `kubeclaw.on_turn_reply` (2026-10-23-v2-hook-extensions.md); covered turns do not stream.";
 
@@ -113,7 +116,7 @@ fn install_documents_what_hooks_can_see_and_the_covered_turn_behaviour() {
             "### Reply hooks",
             "Covered turns do not stream.",
             "a down reply guard withholds every covered reply",
-            "`on_error` is allowed on those two hooks and on `kubeclaw.on_turn_reply` only",
+            "`on_error` is allowed on those two hooks, on `kubeclaw.on_turn_reply` and on `kubeclaw.on_tool_call` only",
             "Register a manifest carrying `kubeclaw.on_turn_reply` or `include_metadata` only after the coordinator upgrade.",
         ],
     );
@@ -154,7 +157,7 @@ fn the_changelog_records_the_hook_the_keys_and_the_behaviour_changes() {
             "A turn covered by a reply hook no longer streams",
             "`StreamEvent::Usage` has a new field `output_tokens`",
             INCLUDE_TEXT_ERROR,
-            ON_ERROR_ERROR,
+            ON_ERROR_ERROR_AT_REPLY_HOOK,
             INCLUDE_METADATA_ERROR,
         ],
     );

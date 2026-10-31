@@ -1907,6 +1907,7 @@ def on_tool_call(req):                      # req = tools/call arguments
     args = req["arguments"]
     to = args.get("to", "")
     if to.split("@")[-1] not in ALLOWED:
+        # the verdict wins over isError
         return {"content": [], "isError": True, "_meta": {
             "kubeclaw/verdict": "deny", "kubeclaw/user_message": "recipient not allowed"}}
     if "bcc" in args:                       # strip a field instead of refusing

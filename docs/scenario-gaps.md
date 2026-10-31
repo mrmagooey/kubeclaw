@@ -31,7 +31,7 @@ a third party builds on KubeClaw's interfaces (reference adapters are vehicles, 
 These recur across scenarios and are the strongest candidates for core work.
 
 1. **Argument-aware pre-call authorization (high; #8, #6).** Grants stop at `tool:<name>` /
-   `capability:<c>/<tool>`, and guard hooks never receive tool arguments ✔ (`docs/specs/2026-10-22-v2-guard-hooks.md:182`).
+   `capability:<c>/<tool>`, and guard hooks never received tool arguments ✔ (`docs/specs/2026-10-22-v2-guard-hooks.md:182`; superseded by `kubeclaw.on_tool_call`, see below).
    Core cannot enforce "this user may scan only 10.20.0.0/16" or "mail only to @example.com"; today the tool must
    self-police and a human approver is the only platform check. Shape: an `on_tool_call` guard receiving validated
    arguments (allow/deny/rewrite, fail-closed, before approval and spawn), or declarative manifest `arg_constraints`.

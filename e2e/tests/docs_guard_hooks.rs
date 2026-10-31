@@ -151,7 +151,7 @@ fn author_guide_documents_the_tool_call_guard() {
             "hook_config on_error is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply, kubeclaw.on_tool_result and kubeclaw.on_tool_call, not {hook}",
             "capability <name> now receives tool arguments",
             "admin registry hook on_tool_call widened",
-            "tool arguments are never sent",
+            "is the one hook that receives arguments",
         ],
     );
 }
