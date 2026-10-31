@@ -42,7 +42,7 @@ pub struct SuiteConfig {
     /// Some = serve /keys on it (default mode); None = `--signing-key-file` mode.
     pub keys_listener: Option<tokio::net::TcpListener>,
     pub tool: Option<(String, serde_json::Value)>,
-    /// `--hook`: either spelling of `on_attachment`, `on_turn_pre`, `on_turn_post`, `on_tool_result`, `on_turn_reply` or `on_task_complete`; enables C17.
+    /// `--hook`: either spelling of `on_attachment`, `on_turn_pre`, `on_turn_post`, `on_tool_result`, `on_tool_call`, `on_turn_reply` or `on_task_complete`; enables C17.
     pub hook: Option<String>,
     pub wait: Duration,
 }
