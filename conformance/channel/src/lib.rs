@@ -953,6 +953,7 @@ async fn handle_inbound(
                 }),
                 consulted_links: vec![],
                 conversation_ref: inb.conversation_ref.clone(),
+                tool_failures: Vec::new(),
                 inbound_consumed_secret: false,
             }))))
             .await;
@@ -995,6 +996,7 @@ async fn handle_inbound(
                     code: "duplicate_delivery".to_string(),
                     message: "duplicate delivery ignored".to_string(),
                 }),
+                tool_failures: Vec::new(),
                 consulted_links: vec![],
                 conversation_ref: inb.conversation_ref.clone(),
                 inbound_consumed_secret: false,
@@ -1061,6 +1063,7 @@ async fn handle_inbound(
             error: None,
             consulted_links,
             conversation_ref: inb.conversation_ref.clone(),
+            tool_failures: Vec::new(),
             inbound_consumed_secret: false,
         }))))
         .await

@@ -732,6 +732,16 @@ impl kubeclaw_coordinator::turn::OutboundSink for SnapshotSink {
         *self.at_end.lock().unwrap() = Some(tool_results(&self.pool, self.conversation).await);
         self.inner.send_end_coded(t, code, message).await
     }
+    async fn send_end_coded_with_failures(
+        &self,
+        t: &str,
+        code: &str,
+        message: &str,
+        tool_failures: Vec<kubeclaw_proto::channel::ToolFailure>,
+    ) -> anyhow::Result<kubeclaw_coordinator::RouteOutcome> {
+        *self.at_end.lock().unwrap() = Some(tool_results(&self.pool, self.conversation).await);
+        self.inner.send_end_coded_with_failures(t, code, message, tool_failures).await
+    }
 }
 
 #[tokio::test]

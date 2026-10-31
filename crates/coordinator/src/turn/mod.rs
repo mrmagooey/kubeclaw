@@ -8,6 +8,7 @@ pub mod attachment_tools;
 pub mod context;
 pub mod control;
 pub(crate) mod delegation;
+pub mod failure;
 mod held;
 pub mod hooks;
 pub mod live;
@@ -156,6 +157,19 @@ pub trait OutboundSink: Send + Sync {
         )
         .await
     }
+    /// `send_end_coded` plus the turn's typed tool failures (docs/specs/2026-10-30-v2-typed-tool-failures.md 4.4). The default
+    /// drops the failures and calls `send_end_coded`, so every sink that overrides only the old method keeps working;
+    /// `RegistryOutboundSink` overrides this one.
+    async fn send_end_coded_with_failures(
+        &self,
+        turn_id: &str,
+        code: &str,
+        message: &str,
+        tool_failures: Vec<kubeclaw_proto::channel::ToolFailure>,
+    ) -> anyhow::Result<RouteOutcome> {
+        let _ = tool_failures;
+        self.send_end_coded(turn_id, code, message).await
+    }
     /// A live-only one-shot reply on `fresh_turn_id` (Start + End), pinned to the session `running_turn_id` arrived on,
     /// while the running turn keeps its own bindings. Never stored, never resent. Only `Delivered` means it reached a
     /// session. The default fails closed (`Dropped`): a sink unaware of this cannot deliver an approval prompt.
@@ -180,6 +194,8 @@ pub trait OutboundSink: Send + Sync {
 pub struct OutboundRich {
     pub attachments: Vec<AttachmentRef>,
     pub consulted_links: Vec<kubeclaw_proto::channel::Link>,
+    /// The turn's failed tool calls (`Features.tool_events`-gated by the sink); platform classification, not hook-judged content.
+    pub tool_failures: Vec<kubeclaw_proto::channel::ToolFailure>,
 }
 
 /// A successful turn's terminal content.
@@ -297,6 +313,7 @@ async fn finish_turn(
                 rich: OutboundRich {
                     attachments: Vec::new(),
                     consulted_links,
+                    ..Default::default()
                 },
             });
         }
@@ -315,6 +332,7 @@ async fn finish_turn(
                 })
                 .collect(),
             consulted_links,
+            ..Default::default()
         },
     })
 }
@@ -4402,5 +4420,34 @@ mod tests {
             assert!(!is_output_truncation(not), "{not:?}");
         }
         assert_eq!(OUTPUT_LIMIT_MARKER, "\n\n[reply cut off: output limit reached]");
+    }
+
+    /// A sink that overrides only the old method: the default `send_end_coded_with_failures` must reach it.
+    struct OldSink(std::sync::Mutex<Vec<(String, String, String)>>);
+    #[async_trait::async_trait]
+    impl OutboundSink for OldSink {
+        fn bind_turn(&self, _t: &str, _i: &str) {}
+        async fn send_start(&self, _t: &str, _c: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn send_chunk(&self, _t: &str, _d: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn send_end(&self, _t: &str, _x: &str, _e: Option<String>, _r: OutboundRich) -> anyhow::Result<RouteOutcome> {
+            Ok(RouteOutcome::Delivered)
+        }
+        async fn send_end_coded(&self, t: &str, code: &str, message: &str) -> anyhow::Result<RouteOutcome> {
+            self.0.lock().unwrap().push((t.into(), code.into(), message.into()));
+            Ok(RouteOutcome::Delivered)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_default_send_end_coded_with_failures_delegates_and_drops_the_failures() {
+        let sink = OldSink(Default::default());
+        let failures = vec![failure::FailureCode::ToolError.to_wire("a")];
+        let outcome = sink.send_end_coded_with_failures("t", "turn_cancelled", "m", failures).await.unwrap();
+        assert_eq!(outcome, RouteOutcome::Delivered);
+        assert_eq!(*sink.0.lock().unwrap(), vec![("t".to_string(), "turn_cancelled".to_string(), "m".to_string())]);
     }
 }

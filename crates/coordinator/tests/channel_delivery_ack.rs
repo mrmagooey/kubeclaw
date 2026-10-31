@@ -474,6 +474,7 @@ fn rich_with_attachment() -> OutboundRich {
             uri: "https://example.test".into(),
             title: "t".into(),
         }],
+        ..Default::default()
     }
 }
 
@@ -1517,4 +1518,75 @@ async fn a_flood_of_acks_from_one_session_is_all_processed() {
         row_count(&s.pool, "chan-a").await == 0
     })
     .await;
+}
+
+fn one_failure() -> Vec<kubeclaw_proto::channel::ToolFailure> {
+    vec![kubeclaw_proto::channel::ToolFailure {
+        tool: "mail__peek".into(),
+        code: "capability_error".into(),
+        message: "a service this tool depends on reported an error".into(),
+    }]
+}
+
+async fn finish_with_failures(w: &World, turn: &str) -> RouteOutcome {
+    w.sink.bind_turn(turn, "chan-a");
+    w.sink.send_start(turn, REF).await.unwrap();
+    w.sink
+        .send_end(turn, "body", None, OutboundRich { tool_failures: one_failure(), ..Default::default() })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_stored_end_keeps_its_tool_failures_and_is_gated_by_the_attaching_session() {
+    // A session that did not declare tool_events gets none; the stored row keeps them.
+    let w = world().await;
+    assert_eq!(finish_with_failures(&w, "t1").await, RouteOutcome::Buffered);
+    let stored = pending_for_instance(&w.pool, "chan-a", 10).await.unwrap();
+    assert_eq!(OutboundEnd::decode(stored[0].end_frame.as_slice()).unwrap().tool_failures, one_failure(), "stored whole");
+    let (_t, _id, mut rx) = attach(&w.registry, "chan-a", acking(), 8);
+    wait_for("redelivery", || async {
+        pending_for_instance(&w.pool, "chan-a", 10).await.unwrap()[0].attempts == 1
+    })
+    .await;
+    let got = drain_ends(&mut rx);
+    assert_eq!(got.len(), 1);
+    assert!(got[0].tool_failures.is_empty(), "not declared: cleared at replay");
+    let stored = pending_for_instance(&w.pool, "chan-a", 10).await.unwrap();
+    assert_eq!(OutboundEnd::decode(stored[0].end_frame.as_slice()).unwrap().tool_failures.len(), 1, "the row still holds them");
+
+    // A declaring session receives them (positive control, fresh world).
+    let w = world().await;
+    assert_eq!(finish_with_failures(&w, "t1").await, RouteOutcome::Buffered);
+    let (_t, _id, mut rx) = attach(&w.registry, "chan-a", Features { tool_events: true, ..acking() }, 8);
+    wait_for("redelivery", || async {
+        pending_for_instance(&w.pool, "chan-a", 10).await.unwrap()[0].attempts == 1
+    })
+    .await;
+    let got = drain_ends(&mut rx);
+    assert_eq!(got[0].tool_failures, one_failure());
+    assert_eq!(got[0].text, "body");
+}
+
+#[tokio::test]
+async fn a_stored_coded_end_keeps_its_tool_failures() {
+    let w = world().await;
+    w.sink.bind_turn("t2", "chan-a");
+    w.sink.send_start("t2", REF).await.unwrap();
+    let outcome = w
+        .sink
+        .send_end_coded_with_failures("t2", "turn_cancelled", "this turn was cancelled", one_failure())
+        .await
+        .unwrap();
+    assert_eq!(outcome, RouteOutcome::Buffered);
+    let stored = pending_for_instance(&w.pool, "chan-a", 10).await.unwrap();
+    let end = OutboundEnd::decode(stored[0].end_frame.as_slice()).unwrap();
+    assert_eq!((end.error.unwrap().code.as_str(), end.tool_failures.len()), ("turn_cancelled", 1));
+    let (_t, _id, mut rx) = attach(&w.registry, "chan-a", Features { tool_events: true, ..acking() }, 8);
+    wait_for("redelivery", || async {
+        pending_for_instance(&w.pool, "chan-a", 10).await.unwrap()[0].attempts == 1
+    })
+    .await;
+    let got = drain_ends(&mut rx);
+    assert_eq!((got[0].error.clone().unwrap().code.as_str(), got[0].tool_failures.len()), ("turn_cancelled", 1));
 }

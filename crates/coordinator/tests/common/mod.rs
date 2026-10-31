@@ -802,6 +802,25 @@ impl OutboundSink for RecordingSink {
         });
         Ok(kubeclaw_coordinator::RouteOutcome::Delivered)
     }
+    async fn send_end_coded_with_failures(
+        &self,
+        turn_id: &str,
+        code: &str,
+        message: &str,
+        tool_failures: Vec<kubeclaw_proto::channel::ToolFailure>,
+    ) -> anyhow::Result<kubeclaw_coordinator::RouteOutcome> {
+        self.ends.lock().unwrap().push(EndRecord {
+            turn_id: turn_id.to_string(),
+            text: String::new(),
+            error: Some(message.to_string()),
+            code: Some(code.to_string()),
+            rich: OutboundRich {
+                tool_failures,
+                ..Default::default()
+            },
+        });
+        Ok(kubeclaw_coordinator::RouteOutcome::Delivered)
+    }
 }
 
 /// `test_deps` with a real keyring (capability tools need one), the given

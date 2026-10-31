@@ -332,6 +332,17 @@ impl OutboundSink for RegistryOutboundSink {
         code: &str,
         message: &str,
     ) -> anyhow::Result<RouteOutcome> {
+        self.send_end_coded_with_failures(turn_id, code, message, Vec::new())
+            .await
+    }
+
+    async fn send_end_coded_with_failures(
+        &self,
+        turn_id: &str,
+        code: &str,
+        message: &str,
+        tool_failures: Vec<kubeclaw_proto::channel::ToolFailure>,
+    ) -> anyhow::Result<RouteOutcome> {
         Ok(self
             .finish(
                 turn_id,
@@ -340,7 +351,10 @@ impl OutboundSink for RegistryOutboundSink {
                     code: code.to_string(),
                     message: message.to_string(),
                 }),
-                OutboundRich::default(),
+                OutboundRich {
+                    tool_failures,
+                    ..Default::default()
+                },
             )
             .await)
     }
@@ -422,7 +436,7 @@ impl RegistryOutboundSink {
         })
     }
 
-    /// Builds the End with its rich content intact. An error end never carries rich content, whatever the caller passed
+    /// (spec §6.3); it keeps `tool_failures`. The declared `Features` gate (`apply_features`) is applied separately, at send time.
     /// (spec §6.3). The declared `Features` gate (`apply_features`) is applied separately, at send time.
     fn shape_end(
         turn_id: &str,
@@ -432,7 +446,10 @@ impl RegistryOutboundSink {
         parts: &EndParts,
     ) -> OutboundEnd {
         let rich = if error.is_some() {
-            OutboundRich::default()
+            OutboundRich {
+                tool_failures: rich.tool_failures,
+                ..Default::default()
+            }
         } else {
             rich
         };
@@ -444,6 +461,7 @@ impl RegistryOutboundSink {
             consulted_links: rich.consulted_links,
             inbound_consumed_secret: parts.consumed_secret,
             conversation_ref: parts.conversation_ref.clone(),
+            tool_failures: rich.tool_failures,
         }
     }
 
@@ -531,7 +549,7 @@ impl RegistryOutboundSink {
 
 /// Spec §6.3 / R8: the ONE place declared Features decide what extras a channel receives. No recorded features == none
 /// declared (fail closed). Attachments the session cannot take become a note appended to the text; links are dropped
-/// unless `consulted_links` was declared.
+/// unless `consulted_links` was declared; tool failures are dropped unless `tool_events` was declared.
 pub(super) fn apply_features(mut end: OutboundEnd, features: &Features) -> OutboundEnd {
     if !end.attachments.is_empty() && !features.attachments {
         let note = no_attachments_note(end.attachments.len());
@@ -540,6 +558,9 @@ pub(super) fn apply_features(mut end: OutboundEnd, features: &Features) -> Outbo
     }
     if !features.consulted_links {
         end.consulted_links.clear();
+    }
+    if !features.tool_events {
+        end.tool_failures.clear();
     }
     end
 }
@@ -821,6 +842,7 @@ mod tests {
                 uri: "https://example.com/a".into(),
                 title: "A".into(),
             }],
+            ..Default::default()
         }
     }
 
@@ -1214,5 +1236,65 @@ mod tests {
             Some(CoordinatorPayload::Redact(_))
         ));
         assert!(rx_b.try_recv().is_err());
+    }
+
+    fn failure(tool: &str) -> kubeclaw_proto::channel::ToolFailure {
+        kubeclaw_proto::channel::ToolFailure {
+            tool: tool.into(),
+            code: "tool_error".into(),
+            message: "the tool reported an error".into(),
+        }
+    }
+
+    #[test]
+    fn apply_features_clears_tool_failures_unless_tool_events_was_declared() {
+        let end = OutboundEnd { turn_id: "t".into(), tool_failures: vec![failure("a")], ..Default::default() };
+        assert!(apply_features(end.clone(), &features()).tool_failures.is_empty(), "not declared: cleared");
+        let kept = apply_features(end, &Features { tool_events: true, ..features() });
+        assert_eq!(kept.tool_failures, vec![failure("a")], "declared: kept (positive control)");
+    }
+
+    #[test]
+    fn shape_end_keeps_failures_on_an_error_end_but_drops_attachments_and_links() {
+        let parts = EndParts { instance_id: "chan-1".into(), conversation_ref: "c".into(), consumed_secret: false, target: None };
+        let rich = OutboundRich { tool_failures: vec![failure("a")], ..rich_fixture() };
+        let err = Some(WireError { code: "turn_error".into(), message: "boom".into() });
+        let end = RegistryOutboundSink::shape_end("t", "", err, rich.clone(), &parts);
+        assert_eq!(end.tool_failures, vec![failure("a")]);
+        assert!(end.attachments.is_empty() && end.consulted_links.is_empty(), "rich content stays dropped on an error End");
+        let ok = RegistryOutboundSink::shape_end("t", "x", None, rich, &parts);
+        assert_eq!((ok.attachments.len(), ok.consulted_links.len(), ok.tool_failures.len()), (2, 1, 1), "positive control");
+    }
+
+    #[tokio::test]
+    async fn send_end_coded_with_failures_delivers_the_code_and_the_failures_to_a_declaring_session_only() {
+        for (declared, want) in [(true, 1usize), (false, 0usize)] {
+            let registry = Arc::new(ConnectionRegistry::new());
+            let (tx, mut rx) = mpsc::channel(8);
+            registry.attach("chan-1".to_string(), Features { tool_events: declared, ..features() }, tx, "h".to_string());
+            let sink = RegistryOutboundSink::new(registry);
+            sink.bind_turn("t1", "chan-1");
+            let outcome = sink
+                .send_end_coded_with_failures("t1", "turn_cancelled", "this turn was cancelled", vec![failure("a")])
+                .await
+                .unwrap();
+            assert_eq!(outcome, RouteOutcome::Delivered);
+            let end = next_end(&mut rx);
+            assert_eq!(end.error.unwrap().code, "turn_cancelled");
+            assert_eq!(end.tool_failures.len(), want, "declared={declared}");
+        }
+    }
+
+    #[tokio::test]
+    async fn send_end_coded_is_unchanged_on_the_wire_and_carries_no_failures() {
+        let registry = Arc::new(ConnectionRegistry::new());
+        let (tx, mut rx) = mpsc::channel(8);
+        registry.attach("chan-1".to_string(), Features { tool_events: true, ..features() }, tx, "h".to_string());
+        let sink = RegistryOutboundSink::new(registry);
+        sink.bind_turn("t1", "chan-1");
+        sink.send_end_coded("t1", "turn_timed_out", "x").await.unwrap();
+        let end = next_end(&mut rx);
+        assert_eq!(end.error.unwrap().code, "turn_timed_out");
+        assert!(end.tool_failures.is_empty() && end.text.is_empty());
     }
 }

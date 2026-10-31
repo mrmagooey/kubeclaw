@@ -132,6 +132,7 @@ impl Config {
                 threads: false,
                 reactions: false,
                 max_message_bytes: self.max_message_bytes,
+                tool_events: false,
             }),
         }
     }
@@ -2723,6 +2724,7 @@ mod tests {
                         uri: "https://example.com/s".into(),
                         title: "S".into(),
                     }],
+                    tool_failures: Vec::new(),
                     conversation_ref: String::new(),
                     inbound_consumed_secret: false,
                 },
@@ -2900,6 +2902,7 @@ mod tests {
                     consulted_links: vec![],
                     conversation_ref: String::new(),
                     inbound_consumed_secret: false,
+                    tool_failures: Vec::new(),
                 },
             )),
         }

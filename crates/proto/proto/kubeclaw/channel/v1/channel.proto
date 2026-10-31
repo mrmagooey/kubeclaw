@@ -95,6 +95,9 @@ message Features {
   // tolerates a redelivered end. A coordinator never expects an `Ack` from, and never stores ends for, a session that did
   // not declare this. Echoed in `Registered.effective_features`.
   bool acks = 9;
+  // The adapter can render `OutboundEnd.tool_failures`. A coordinator never sends tool failures to a session that did not
+  // declare this (the field is empty on the wire). Echoed in `Registered.effective_features`.
+  bool tool_events = 10;
 }
 
 message Register {
@@ -253,6 +256,15 @@ message Link {
   string title = 2;
 }
 
+// One tool or capability call that failed during the turn. Present only for an adapter that declared `Features.tool_events`.
+// `code` is from a closed set the coordinator may extend: render an unknown code by its `message`. `message` is a fixed English
+// text chosen by `code`: it never carries tool, capability, user or model text.
+message ToolFailure {
+  string tool = 1;     // the model-visible tool name; empty on the `more_failures` entry
+  string code = 2;     // ^[a-z_]+$
+  string message = 3;
+}
+
 message OutboundEnd {
   string turn_id = 1;
   string text = 2;
@@ -269,6 +281,9 @@ message OutboundEnd {
   string conversation_ref = 6;
   // True on the reply to an Inbound the coordinator consumed as a /secret command (the stored copy of that message must be deleted). Buffered and replayed with the frame; also set on the End in case the Start fell out of the outbound buffer. Redact is unchanged (live, best effort).
   bool inbound_consumed_secret = 7;
+  // The turn's failed tool or capability calls, in call order, at most 32 (entry 32 is `more_failures` when more failed).
+  // Present only for an adapter that declared `Features.tool_events`; additive and ignorable by an older adapter.
+  repeated ToolFailure tool_failures = 8;
 }
 // A typing indicator for a running turn. Sent only to an adapter that declared `Features.presence`, live-only (never buffered
 // and never replayed after a reconnect: a stale typing frame would be wrong). `typing = true` when the turn starts running and
