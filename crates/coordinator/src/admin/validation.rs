@@ -1897,6 +1897,7 @@ mod tests {
             HookKind::OnTurnPost,
             HookKind::OnToolResult,
             HookKind::OnTurnReply,
+            HookKind::OnToolCall,
         ];
         for k in &kinds {
             match k {
@@ -1904,7 +1905,8 @@ mod tests {
                 | HookKind::OnTurnPre
                 | HookKind::OnTurnPost
                 | HookKind::OnToolResult
-                | HookKind::OnTurnReply => {}
+                | HookKind::OnTurnReply
+                | HookKind::OnToolCall => {}
             }
         }
         let events = [
@@ -1932,8 +1934,6 @@ mod tests {
         }
         assert_eq!(crate::task::events::TASK_COMPLETE_HOOK, hn::HookKind::OnTaskComplete);
         seen.insert(crate::task::events::TASK_COMPLETE_HOOK);
-        // The coordinator's own `HookKind::OnToolCall` arrives with the turn pipeline; until then the store kind stands in.
-        seen.insert(hn::HookKind::OnToolCall);
         assert_eq!(seen.len(), 10);
         assert_eq!(seen, hn::HookKind::ALL.into_iter().collect());
     }

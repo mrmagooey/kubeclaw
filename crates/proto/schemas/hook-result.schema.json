@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "HookResult",
-  "description": "What a capability returns from a hook call: an MCP tool result plus optional `_meta[\"kubeclaw/user_message\"]` (an on_turn_pre deny) and `_meta[\"kubeclaw/verdict\"]`: `deny` (on_turn_pre, on_tool_result) or `replace` (on_tool_result only); no key means pass; any other string is a Failure at runtime; and `_meta[\"kubeclaw/consumed\"]` (on_attachment only): `true` means the hook handled every attachment it received without producing text. Unlike the arguments schemas, additionalProperties is NOT false here: the capability authors the object, MCP may add result fields, and a result carrying extra keys must not be rejected. Empty `content` is the documented 'not handled' reply.",
+  "description": "What a capability returns from a hook call: an MCP tool result plus optional `_meta[\"kubeclaw/user_message\"]` (an on_turn_pre deny) and `_meta[\"kubeclaw/verdict\"]`: `deny` (on_turn_pre, on_tool_result, on_turn_reply, on_tool_call), `replace` (on_tool_result and on_turn_reply only) or `rewrite` (on_tool_call only, with the replacement arguments as an object in `_meta[\"kubeclaw/arguments\"]`); no key means pass; any other string is a Failure at runtime; and `_meta[\"kubeclaw/consumed\"]` (on_attachment only): `true` means the hook handled every attachment it received without producing text. Unlike the arguments schemas, additionalProperties is NOT false here: the capability authors the object, MCP may add result fields, and a result carrying extra keys must not be rejected. Empty `content` is the documented 'not handled' reply.",
   "type": "object",
   "required": ["content"],
   "properties": {
@@ -26,7 +26,8 @@
       "properties": {
         "kubeclaw/user_message": { "type": "string" },
         "kubeclaw/verdict": { "type": "string" },
-        "kubeclaw/consumed": { "type": "boolean" }
+        "kubeclaw/consumed": { "type": "boolean" },
+        "kubeclaw/arguments": { "type": "object" }
       }
     }
   }
