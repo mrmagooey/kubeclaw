@@ -289,7 +289,7 @@ fn args_to(w: &W, endpoint: &str) -> Vec<Value> {
     w.cap.arguments().into_iter().filter(|(e, _)| e == endpoint).map(|(_, a)| a).collect()
 }
 /// The `arguments` mail.send received.
-fn send_args_seen(w: &W) -> Vec<Value> {
+fn mail_args_seen(w: &W) -> Vec<Value> {
     args_to(w, &ep("mail"))
 }
 
@@ -470,7 +470,7 @@ async fn a_rewrite_reaches_dispatch_history_keeps_the_original_and_the_result_gu
     decide(&w, "c1", &code, Decision::Approve);
     finish(r).await;
     assert_eq!(sends(&w), 1);
-    assert_eq!(send_args_seen(&w), vec![rewritten.clone()], "dispatch received the rewritten arguments");
+    assert_eq!(mail_args_seen(&w), vec![rewritten.clone()], "dispatch received the rewritten arguments");
     let (text, is_error) = seen(&w, 1, "c1");
     assert!(!is_error);
     assert!(text.starts_with("arguments were modified by guard ga"), "the note comes first: {text}");
@@ -534,7 +534,7 @@ async fn a_bidi_rewrite_is_escaped_in_the_approval_prompt() {
     assert!(text.contains("\\u202e") && !text.contains('\u{202e}'), "{text}");
     decide(&w, "c1", &code, Decision::Approve);
     finish(r).await;
-    assert_eq!(send_args_seen(&w), vec![rewritten], "what ran is the exact value, bidi character included");
+    assert_eq!(mail_args_seen(&w), vec![rewritten], "what ran is the exact value, bidi character included");
 }
 
 #[tokio::test]
@@ -561,7 +561,7 @@ async fn a_schema_invalid_rewrite_follows_on_error() {
             assert!(text.contains(&canonical_args(&original)) && !text.contains("arguments were modified"), "{text}");
             decide(&w, "c1", &code, Decision::Approve);
             finish(r).await;
-            assert_eq!(send_args_seen(&w), vec![original]);
+            assert_eq!(mail_args_seen(&w), vec![original]);
             assert!(guard_audit(&w).await.is_empty(), "an open failure writes no row");
         }
     }
@@ -618,7 +618,7 @@ async fn a_closed_timeout_beats_a_concurrent_rewrite_and_an_open_timeout_does_no
         } else {
             assert!(text.starts_with("arguments were modified by guard ga"), "{gb_cfg}: {text}");
             assert_eq!(reasons(&audit), vec![("guard:ga", "allow", "call_rewritten")], "the open timeout wrote no row");
-            assert_eq!(send_args_seen(&w), vec![rewritten.clone()]);
+            assert_eq!(mail_args_seen(&w), vec![rewritten.clone()]);
         }
     }
 }
@@ -765,7 +765,86 @@ async fn a_scheduled_turn_is_guarded_before_the_approval_gate_refuses_no_user() 
     )
     .await;
     run_kind(&w, TurnKind::Scheduled, "c1").await;
-    assert_eq!(send_args_seen(&w), vec![json!({"k": "new"})]);
+    assert_eq!(mail_args_seen(&w), vec![json!({"k": "new"})]);
+}
+
+/// A task_result turn is guarded like any other: the guard sees `turn_kind: "task_result"` and a deny refuses the call.
+#[tokio::test]
+async fn a_task_result_turn_is_guarded() {
+    // control: a passing guard is asked, with the task_result turn kind, and the call dispatches
+    let w = world(peek_script(json!({"k": "v"})), &[guard("ga", json!({}))], answer(mail_cap(), "ga", None)).await;
+    run_kind(&w, TurnKind::TaskResult, "c1").await;
+    assert_eq!(guard_calls(&w, "ga"), 1);
+    assert_eq!(args_to(&w, &ep("ga"))[0]["turn_kind"], "task_result");
+    assert_eq!(mail_args_seen(&w), vec![json!({"k": "v"})], "control: a passing call dispatches");
+    // a deny refuses the call on the same kind of turn
+    let w = world(peek_script(json!({"k": "v"})), &[guard("ga", json!({}))], answer(mail_cap(), "ga", deny_meta(None))).await;
+    run_kind(&w, TurnKind::TaskResult, "c1").await;
+    assert_eq!(args_to(&w, &ep("ga"))[0]["turn_kind"], "task_result");
+    assert_eq!(seen(&w, 1, "c1"), ("tool call refused by ga".to_string(), true));
+    assert!(mail_args_seen(&w).is_empty(), "nothing was dialled");
+}
+
+/// A guard refusal never runs `on_tool_result` (`Refused` bypasses it); a passing call does, which is the positive control.
+/// Expected failure under mutation (the Refused arm of `call_and_guard_tool` also calls `run_tool_result_hooks`): the `gr` call
+/// count after the deny is 1, not 0.
+#[tokio::test]
+async fn a_guard_deny_skips_the_result_guard() {
+    let result_answer = |cap: FakeCapability| {
+        cap.with_endpoint_answer(&ep("gr"), RES, CallResult { content: json!([]), is_error: false }, None)
+    };
+    // positive control: a passing guard lets the call through and the result guard is invoked
+    let w = world(
+        peek_script(json!({})),
+        &[guard("ga", json!({})), result_guard("gr")],
+        result_answer(answer(mail_cap(), "ga", None)),
+    )
+    .await;
+    run(&w).await;
+    assert_eq!(args_to(&w, &ep("gr")).len(), 1, "control: the result guard sees a dispatched call");
+    // a deny: refused with the deny text, the result guard is never invoked
+    let w = world(
+        peek_script(json!({})),
+        &[guard("ga", json!({})), result_guard("gr")],
+        result_answer(answer(mail_cap(), "ga", deny_meta(Some("no")))),
+    )
+    .await;
+    run(&w).await;
+    assert_eq!(seen(&w, 1, "c1"), ("tool call refused by ga: no".to_string(), true));
+    assert_eq!(guard_calls(&w, "ga"), 1);
+    assert!(args_to(&w, &ep("gr")).is_empty(), "on_tool_result never ran for a refused call");
+}
+
+/// The `tool_invocation` quota is spent before the guard runs (D15), so a deny still costs one token (a passing call is the
+/// positive control: it costs one too, so the probe sees consumption).
+#[tokio::test]
+async fn the_tool_invocation_quota_is_consumed_before_the_guard() {
+    async fn tokens(w: &W) -> f64 {
+        sqlx::query_scalar("SELECT tokens::float8 FROM quota_bucket WHERE principal = $1 AND kind = 'tool_invocation'")
+            .bind(w.alice.0)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap()
+    }
+    async fn seed(w: &W) {
+        sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'tool_invocation', 10, 10, 0)")
+            .bind(w.alice.0)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+    }
+    // control: a passing call consumes exactly one token, so the probe can see consumption
+    let w = world(peek_script(json!({})), &[guard("ga", json!({}))], answer(mail_cap(), "ga", None)).await;
+    seed(&w).await;
+    run(&w).await;
+    assert_eq!(tokens(&w).await, 9.0);
+    // a denied call consumes one as well
+    let w = world(peek_script(json!({})), &[guard("ga", json!({}))], answer(mail_cap(), "ga", deny_meta(None))).await;
+    seed(&w).await;
+    run(&w).await;
+    assert_eq!(seen(&w, 1, "c1").0, "tool call refused by ga");
+    assert_eq!(guard_calls(&w, "ga"), 1);
+    assert_eq!(tokens(&w).await, 9.0, "the deny still cost one tool_invocation");
 }
 
 // ---------- background, hostile content, ceilings ----------
@@ -808,14 +887,14 @@ async fn hostile_arguments_reach_the_guard_verbatim_and_a_boundary_rewrite_dispa
     run(&w).await;
     assert_eq!(args_to(&w, &ep("ga"))[0]["arguments"], hostile, "verbatim, nesting and bidi included");
     // a passing guard leaves the arguments alone: peek (same endpoint as send) received them verbatim
-    assert_eq!(send_args_seen(&w), vec![hostile.clone()]);
+    assert_eq!(mail_args_seen(&w), vec![hostile.clone()]);
     assert_eq!(seen(&w, 1, "c1").0, "peeked");
     // a rewrite of exactly 65 536 canonical bytes dispatches; one byte more is a failure
     let at = json!({"k": "a".repeat(65536 - 8)});
     assert_eq!(canonical_args(&at).len(), 65536);
     let w = world(peek_script(json!({})), &[guard("ga", json!({}))], answer(mail_cap(), "ga", rewrite_meta(at.clone()))).await;
     run(&w).await;
-    assert_eq!(send_args_seen(&w), vec![at], "65 536 bytes dispatched");
+    assert_eq!(mail_args_seen(&w), vec![at], "65 536 bytes dispatched");
     let over = json!({"k": "a".repeat(65536 - 8 + 1)});
     let w = world(peek_script(json!({})), &[guard("ga", json!({}))], answer(mail_cap(), "ga", rewrite_meta(over))).await;
     run(&w).await;

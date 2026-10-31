@@ -1872,7 +1872,7 @@ Spec: `docs/specs/2026-10-30-v2-tool-call-guard.md`. An argument guard is a capa
 {"tool": "mail__send", "source": "capability", "turn_kind": "inbound", "arguments": {...}, "capability": "mail", "raw_tool": "send"}
 ```
 
-`tool` is the model-visible name; `source` is `"builtin"`, `"registry"` or `"capability"`; `turn_kind` is `"inbound"`, `"scheduled"` or `"task_result"`. `capability` and `raw_tool` are present only for `source: "capability"`. `arguments` is the JSON the model sent, already validated against the tool's input schema (an object for every tool the platform ships). The request `_meta` carries `kubeclaw/turn_id` and `_meta["kubeclaw/tool_use_id"]`. The payload is built per capability under the 8 MiB inline ceiling; an oversize payload is a Failure.
+`tool` is the model-visible name; `source` is `"builtin"`, `"registry"` or `"capability"`; `turn_kind` is `"inbound"`, `"scheduled"` or `"task_result"`. `capability` and `raw_tool` are present only for `source: "capability"`. `arguments` is the JSON the model sent, validated against the tool's input schema except for builtin (`kubeclaw/*`) tools, whose arguments are checked later by the tool itself; a guard must not assume a builtin's arguments are a well-formed object. The request `_meta` carries `kubeclaw/turn_id` and `_meta["kubeclaw/tool_use_id"]`. The payload is built per capability under the 8 MiB inline ceiling; an oversize payload is a Failure.
 
 **Verdicts.** The same `_meta["kubeclaw/verdict"]` channel as 5n-1, with one more value:
 

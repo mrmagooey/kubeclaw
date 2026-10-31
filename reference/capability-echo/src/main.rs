@@ -236,6 +236,8 @@ fn strings_in(v: &Value, out: &mut Vec<String>) {
 }
 
 /// `v` with every occurrence of the rewrite trigger inside a string replaced; keys and non-strings untouched.
+/// Not idempotent (the replacement contains the trigger), which is fine: the coordinator runs the guard once, on the model's
+/// original arguments, so rewritten text is never fed back to it.
 fn rewrite_strings(v: &Value) -> Value {
     match v {
         Value::String(s) => Value::String(s.replace(GUARD_CALL_REWRITE, GUARD_CALL_REWRITTEN)),
