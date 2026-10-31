@@ -760,6 +760,7 @@ the user who started the turn:
 * **Your view.** You do not see any of it. On a decline, timeout, missing user or undeliverable prompt your `tools/call` is
   simply never made; on approval you receive exactly the approved arguments. A cancelled or timed-out pending call never
   reaches the capability.
+* **Argument guards.** A `kubeclaw.on_tool_call` guard runs before the approval prompt; when it rewrote the arguments the prompt shows the rewritten arguments plus the line "arguments were modified by guard <cap>" (section 5n-3).
 * **Workloads.** A workload calling your tool through the gateway `/mcp` has no human to ask, so a gated tool is refused with
   HTTP 403 and `approval_required: this tool requires user approval and cannot be called by a workload`. The check runs
   after the caller's own authorization (a caller not permitted to use your capability gets the usual `not_permitted`) and
@@ -1509,10 +1510,10 @@ and no cluster, and mints its own tokens.
 ```
 kubeclaw-conformance-capability --url http://127.0.0.1:8080/mcp --audience my-capability \
     [--keys-bind 127.0.0.1:9100] [--signing-key-file keyring.json] \
-    [--tool <name> --arguments '{"text":"hi"}'] [--hook kubeclaw.on_attachment|kubeclaw.on_turn_pre|kubeclaw.on_turn_post|kubeclaw.on_tool_result|kubeclaw.on_turn_reply|kubeclaw.on_task_complete] [--wait-secs 60]
+    [--tool <name> --arguments '{"text":"hi"}'] [--hook kubeclaw.on_attachment|kubeclaw.on_turn_pre|kubeclaw.on_turn_post|kubeclaw.on_tool_result|kubeclaw.on_turn_reply|kubeclaw.on_tool_call|kubeclaw.on_task_complete] [--wait-secs 60]
 ```
 
-`--url` must be an absolute `http` or `https` URL. `--arguments` requires `--tool`. `--hook` takes `kubeclaw.on_attachment`, `kubeclaw/on_attachment`, `kubeclaw.on_turn_pre`, `kubeclaw/on_turn_pre`, `kubeclaw.on_turn_post`, `kubeclaw/on_turn_post`, `kubeclaw.on_tool_result`, `kubeclaw/on_tool_result`, `kubeclaw.on_turn_reply`, `kubeclaw/on_turn_reply`, `kubeclaw.on_task_complete` or `kubeclaw/on_task_complete` (nothing else; a usage error otherwise) and turns on C17.
+`--url` must be an absolute `http` or `https` URL. `--arguments` requires `--tool`. `--hook` takes `kubeclaw.on_attachment`, `kubeclaw/on_attachment`, `kubeclaw.on_turn_pre`, `kubeclaw/on_turn_pre`, `kubeclaw.on_turn_post`, `kubeclaw/on_turn_post`, `kubeclaw.on_tool_result`, `kubeclaw/on_tool_result`, `kubeclaw.on_turn_reply`, `kubeclaw/on_turn_reply`, `kubeclaw.on_tool_call`, `kubeclaw/on_tool_call`, `kubeclaw.on_task_complete` or `kubeclaw/on_task_complete` (nothing else; a usage error otherwise) and turns on C17.
 
 **Keys, default mode.** The suite generates a key ring (kid `conformance-1`) and serves `GET /keys` and `GET /keys.jwks` on `--keys-bind`
 (default `127.0.0.1:9100`) in the broker's shape. Start your capability with `KUBECLAW_BROKER_URL=http://127.0.0.1:9100`
@@ -1548,7 +1549,7 @@ qualified-name pattern and the `inputSchema` check.
 | C14 | no redirects (5i) | none of the suite's requests got a 3xx |
 | C15 | probe token refused on tools/call (5m) | with `--tool`: a `purpose` = `probe` token is rejected on `tools/call` of that tool (it stays accepted on initialize and tools/list, C11); SKIP otherwise |
 | C16 | lifecycle token refused on tools/call (5m) | with `--tool`: a `purpose` = `lifecycle` token is rejected on `tools/call` of that tool; SKIP otherwise |
-| C17 | hook call (5n / server guide hooks) | with `--hook`: `tools/call` of that hook with the suite's built-in sample payload (for `on_attachment` a 1x1 PNG and a short WAV, every field of section 5n; for `on_turn_pre` `{"turn_kind":"inbound","first_turn":true,"text":...}`; for `on_turn_post` `{"turn_kind":"inbound","outcome":"completed","text":...,"reply":...}`; for `on_tool_result` `{"tool":...,"source":"capability","is_error":false,"turn_kind":"inbound","content":[...]}`; for `on_turn_reply` `{"turn_kind":"inbound","reply":...,"text":...}`; for `on_task_complete` the sample payload of section 5o, sent with a `task_event` token; a valid `_meta["kubeclaw/verdict"]` of `deny` or `replace` is accepted) returns a result with a `content` array of MCP blocks (a `text` block has a string `text`; an empty array is allowed) and `isError` absent or `false`; SKIP without `--hook` |
+| C17 | hook call (5n / server guide hooks) | with `--hook`: `tools/call` of that hook with the suite's built-in sample payload (for `on_attachment` a 1x1 PNG and a short WAV, every field of section 5n; for `on_turn_pre` `{"turn_kind":"inbound","first_turn":true,"text":...}`; for `on_turn_post` `{"turn_kind":"inbound","outcome":"completed","text":...,"reply":...}`; for `on_tool_result` `{"tool":...,"source":"capability","is_error":false,"turn_kind":"inbound","content":[...]}`; for `on_turn_reply` `{"turn_kind":"inbound","reply":...,"text":...}`; for `on_tool_call` `{"tool":...,"source":"capability","turn_kind":"inbound","arguments":{...},"capability":...,"raw_tool":...}`; for `on_task_complete` the sample payload of section 5o, sent with a `task_event` token; a valid `_meta["kubeclaw/verdict"]` of `deny` or `replace` is accepted, and `rewrite` is valid on `on_tool_call` only, with an object in `_meta["kubeclaw/arguments"]`) returns a result with a `content` array of MCP blocks (a `text` block has a string `text`; an empty array is allowed) and `isError` absent or `false`; SKIP without `--hook` |
 | C18 | task_event token refused on tools/call (5o) | with `--tool`: a `purpose` = `task_event` token is rejected on `tools/call` of that tool (a refusal at initialize is tolerated); SKIP otherwise |
 
 C15 and C16 test the purpose fence. C18 tests it for `task_event` tokens. `verify_identity` accepts any `purpose`, so only your capability can enforce it: nothing else in the
@@ -1654,7 +1655,7 @@ one of your `hooks`):
   matching attachments, and a capability with no matching attachment is not called at all. The 8 MiB inline limit is checked against what you
   receive, so a narrow filter is never failed for bytes it does not get. If the payload for one capability still exceeds 8 MiB, the turn fails before anything is stored with the fixed error `the attachments in this message are too large to send to a capability together; send them in separate messages`; this holds for every attachment kind.
 - `by_handle` (boolean, only for `on_attachment`; default false): also be sent attachments above 5 MiB, as a block with a `handle` and no `data`. It is refused on any other hook with "hook_config by_handle is only allowed on kubeclaw.on_attachment, not {hook}", and a stored value that is not a boolean reads as false. Turning it on in a later registry `PUT` is logged ("admin registry hook by_handle widened"). See "Large attachments" below.
-- `budget_secs` (1 to 30, only for the five turn-path hooks `on_attachment`, `on_turn_pre`, `on_turn_reply`, `on_turn_post` and `on_tool_result`): how long the coordinator waits for
+- `budget_secs` (1 to 30, only for the six turn-path hooks `on_attachment`, `on_turn_pre`, `on_turn_reply`, `on_turn_post`, `on_tool_result` and `on_tool_call`): how long the coordinator waits for
   your call. The default is 10. Each capability has its own budget, so a slow capability no longer shares one 10 s budget with the others for
   the phase: the phase ends after at most the largest budget among the capabilities it called. A fail-open hook that times out drops only
   that capability's result (logged); the others still count. A fail-closed `on_attachment` that times out fails the turn, as before.
@@ -1663,7 +1664,7 @@ one of your `hooks`):
   `on_turn_post` arguments carry `text` and `reply`. It is refused on any other hook with "hook_config include_text is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply and kubeclaw.on_turn_post, not {hook}", and a stored value that is not
   a boolean reads as false. Turning it on in a later registry `PUT` is logged ("admin registry hook include_text widened"), because the capability then
   sees what users write. Example: `"hook_config": {"kubeclaw.on_turn_pre": {"include_text": true}}` (or `kubeclaw.on_turn_reply` / `kubeclaw.on_turn_post`).
-- `on_error` (`"open"` or `"closed"`, only for `on_turn_pre`, `on_turn_reply` and `on_tool_result`) and `include_content` (boolean, only for `on_tool_result`): see [5n-1](#5n-1-guard-hooks-vetoing-a-message-and-filtering-tool-results) and [5n-2](#5n-2-reply-hooks-vetoing-or-rewriting-the-reply).
+- `on_error` (`"open"` or `"closed"`, only for `on_turn_pre`, `on_turn_reply`, `on_tool_result` and `on_tool_call`) and `include_content` (boolean, only for `on_tool_result`): see [5n-1](#5n-1-guard-hooks-vetoing-a-message-and-filtering-tool-results), [5n-2](#5n-2-reply-hooks-vetoing-or-rewriting-the-reply) and [5n-3](#5n-3-argument-guard-kubeclawon_tool_call).
 - `include_metadata` (boolean, only for `on_turn_post`; default false): when true, your `on_turn_post` arguments also carry `tools` and `usage` (see "Learning from turns"). It is refused on any other hook with "hook_config include_metadata is only allowed on kubeclaw.on_turn_post, not {hook}", and a stored value that is not a boolean reads as false. Turning it on in a later registry `PUT` is logged ("admin registry hook include_metadata widened"), because the capability then learns which tools users' turns call and what they cost.
 - Lifecycle hooks accept none of these fields. Two keys that name the same hook (one in each spelling) are a 400.
 
@@ -1737,7 +1738,7 @@ never shown to the model and never callable through the gateway.
 
 | Value | Meaning | Allowed on |
 |---|---|---|
-| `"deny"` | veto | `on_turn_pre`, `on_tool_result` |
+| `"deny"` | veto | `on_turn_pre`, `on_tool_result`, `on_tool_call` |
 | `"replace"` | replace the tool result with your text blocks | `on_tool_result` only |
 
 No verdict key means pass. The verdict wins over `isError`: a guard may answer `"deny"` with `isError: true`. On `on_attachment`, `on_turn_post` and the lifecycle
@@ -1751,15 +1752,15 @@ What a Failure does is set per capability by `hook_config`:
 
 | Member | Type | Allowed on | Default |
 |---|---|---|---|
-| `on_error` | `"open"` or `"closed"` | `on_turn_pre`, `on_turn_reply`, `on_tool_result` only | `on_turn_pre`: `"open"`; `on_turn_reply` and `on_tool_result`: `"closed"` |
+| `on_error` | `"open"` or `"closed"` | `on_turn_pre`, `on_turn_reply`, `on_tool_result`, `on_tool_call` only | `on_turn_pre`: `"open"`; the others: `"closed"` |
 | `include_content` | boolean | `on_tool_result` only | false |
-| `budget_secs` | integer 1 to 30 | the five turn-path hooks, and `on_task_complete` | 10 |
+| `budget_secs` | integer 1 to 30 | the six turn-path hooks, and `on_task_complete` | 10 |
 | `include_result` | boolean | `on_task_complete` only (section 5o) | false |
 
 Example: `"hook_config": {"kubeclaw.on_tool_result": {"on_error": "closed", "include_content": true, "budget_secs": 5}, "kubeclaw.on_turn_pre": {"on_error": "open"}}`.
 A PUT that breaks the rules is a 400 with one of:
 
-- `hook_config on_error is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply and kubeclaw.on_tool_result, not {hook}`
+- `hook_config on_error is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply, kubeclaw.on_tool_result and kubeclaw.on_tool_call, not {hook}`
 - `hook_config on_error must be "open" or "closed"`
 - `hook_config include_content is only allowed on kubeclaw.on_tool_result, not {hook}`
 
@@ -1784,7 +1785,7 @@ channel sees a start and an error end; the wire error code stays `turn_error`). 
 **What you receive.** `on_tool_result` arguments (schema `crates/proto/schemas/hook-on-tool-result-args.schema.json`):
 `{"tool": "echo__echo", "source": "builtin" | "registry" | "capability" | "task", "is_error": <bool>, "turn_kind": "inbound" | "scheduled" | "task_result", "content": [...]}`.
 `content` is the raw MCP content array exactly as the tool returned it, and is present only with `include_content`; without it you see the metadata only. The request
-`_meta` carries `kubeclaw/turn_id` and `kubeclaw/tool_use_id`; tool arguments are never sent. The payload is built per capability under the 8 MiB inline ceiling; oversize is a
+`_meta` carries `kubeclaw/turn_id` and `kubeclaw/tool_use_id`; tool arguments are never sent (an `on_tool_call` guard is the one hook that receives arguments, see [5n-3](#5n-3-argument-guard-kubeclawon_tool_call)). The payload is built per capability under the 8 MiB inline ceiling; oversize is a
 Failure. A replacement is your text blocks joined with `"\n"` (non-text blocks are ignored), at most the call's `max_response_bytes`, and then flows through the normal
 normalisation like any result. Note that a replacement text is trusted and is not re-scanned by peer guards.
 
@@ -1815,7 +1816,7 @@ A hook can run, and be audited, for a turn that then fails to persist: the user 
 
 **Audit.** One `authz_audit` row per non-pass guard: resource `guard:<capability>` (not `capability:`), verb `invoke`, `via` `channel:<instance>`, the turn's `turn_id`. The
 verdict is `allow` only for `result_replaced` and `reply_replaced`, `deny` otherwise. Reasons: `turn_denied`, `turn_guard_failed`, `result_denied`, `result_replaced`, `result_guard_failed`,
-`result_ambiguous`. No arguments, content, message or replacement text is ever written. A failed insert is logged at `ERROR` and never undoes the guard action; a replace that
+`result_ambiguous`; an `on_tool_call` guard writes `call_denied`, `call_rewritten` (verdict `allow`, like the replace reasons), `call_guard_failed` and `call_ambiguous` (see 5n-3). No arguments, content, message or replacement text is ever written. A failed insert is logged at `ERROR` and never undoes the guard action; a replace that
 is outranked by a deny or a closed Failure is not audited (it did not happen).
 
 **Reference vehicle and conformance.** `reference/capability-echo` serves both guards. Triggers: for `on_turn_pre` (with `include_text`) text containing `guard-deny` (deny
@@ -1858,6 +1859,66 @@ The `user_message` is third-party text shown to the user as plain text; the mode
 **History.** On a deny, a failure or a replace the turn's earlier assistant messages keep only their tool calls (they never regain their text) and the final message holds the delivered text, so history, export and the next turn's context hold what the user saw. Staged attachments and links are dropped (the hook judged text only). A cancel, a timeout or an error during the phase leaves no model text in history. Not guarded: refused, failed, cancelled and timed-out endings (their texts are static platform text), and replies produced inside a capability's own gateway calls.
 
 **Audit.** Each non-pass outcome writes a `guard:<capability>` row: `reply_denied` (every deny), `reply_guard_failed` (every closed failure), `reply_replaced` (allow; exactly one replacement that took effect) and `reply_ambiguous` (one row per replacing guard when two or more replace). Reply text, messages and replacements are never written. Reference triggers in `capability-echo`: `reply-deny`, `reply-redact`, `reply-fail`, `reply-sleep`.
+
+## 5n-3. Argument guard: `kubeclaw.on_tool_call`
+
+Spec: `docs/specs/2026-10-30-v2-tool-call-guard.md`. An argument guard is a capability that sees the arguments of every tool call after the model chose them and before anything runs, and may refuse the call or rewrite its arguments. Core never inspects the arguments: the checking is yours.
+
+**What it is.** Declare `kubeclaw.on_tool_call` (preferred) or `kubeclaw/on_tool_call` in `hooks` and serve a tool of the declared name. Like every hook it is never shown to the model and never callable through the gateway. Declaring it IS the disclosure opt-in: the capability then receives the arguments of every tool call, which can carry anything a user told the model. The admin PUT that registers it returns the warning `capability <name> now receives tool arguments: kubeclaw.on_tool_call sees every tool call's validated arguments before the approval prompt`, and a later PUT that adds the hook is logged as `admin registry hook on_tool_call widened`.
+
+**What you receive.** The arguments are (schema `crates/proto/schemas/hook-on-tool-call-args.schema.json`, no other keys):
+
+```
+{"tool": "mail__send", "source": "capability", "turn_kind": "inbound", "arguments": {...}, "capability": "mail", "raw_tool": "send"}
+```
+
+`tool` is the model-visible name; `source` is `"builtin"`, `"registry"` or `"capability"`; `turn_kind` is `"inbound"`, `"scheduled"` or `"task_result"`. `capability` and `raw_tool` are present only for `source: "capability"`. `arguments` is the JSON the model sent, already validated against the tool's input schema (an object for every tool the platform ships). The request `_meta` carries `kubeclaw/turn_id` and `_meta["kubeclaw/tool_use_id"]`. The payload is built per capability under the 8 MiB inline ceiling; an oversize payload is a Failure.
+
+**Verdicts.** The same `_meta["kubeclaw/verdict"]` channel as 5n-1, with one more value:
+
+| Value | Meaning | Allowed on |
+|---|---|---|
+| (no verdict) | pass | |
+| `"deny"` | veto | `on_turn_pre`, `on_tool_result`, `on_tool_call` |
+| `"rewrite"` | replace the call's arguments with the object in `_meta["kubeclaw/arguments"]` | `on_tool_call` only |
+
+A `deny` may carry `_meta["kubeclaw/user_message"]`, sanitised and capped at 300 characters. A rewrite must be a JSON object of at most 65,536 bytes (canonical serialisation); it is re-validated against the tool's input schema, and one that is missing, not an object, oversize or schema-invalid is that guard's Failure. Note that a rewrite of a builtin tool is a failure (the `kubeclaw/` tools cannot be rewritten). `"replace"` or any other value is a Failure, and so is an `isError` result with no verdict.
+
+**When it runs.** It runs after the tool's input-schema validation and before the approval prompt, the egress gate and any dial or Job, on every turn kind. A background tool is guarded when it is called, not when its result is delivered. The `tool_invocation` quota is consumed first. A principal without `invoke capability:<name>` (with the channel ceiling) is not guarded by you and its arguments are never sent to you.
+
+**What the model sees.** A refused call is an `isError` tool result with nothing spawned or dialled, no approval prompt and no `on_tool_result` run. The texts are fixed: `tool call refused by <cap>` (with `: <message>` appended when the guard set a sanitised message), `tool call refused: guard <cap> unavailable` (a closed Failure) and `tool call refused: guards disagree`. After a rewrite the tool result starts with a text block `arguments were modified by guard <cap>`, which a result guard (`on_tool_result`) also sees; conversation history keeps the model's original arguments. The approval prompt of a gated tool (5f-1) shows the rewritten arguments and the same note, `arguments were modified by guard <cap>`, as its own line.
+
+**Several guards.** Guards run concurrently and are examined in capability-name order: any deny wins (the first by name is named); then a closed Failure; then exactly one rewrite is applied; two or more rewrites refuse the call as `tool call refused: guards disagree`, even when they are identical. A rewrite that is outranked writes no audit row.
+
+**Failure policy.** `hook_config` `on_error` is `"closed"` by default for this hook (an open Failure only warns and the call proceeds) and `budget_secs` is 1 to 30, default 10; no other member is allowed. A guard adds up to the largest guard budget to every tool call it guards, so keep guards fast. The 400 for a bad `on_error` is the one in 5n-1.
+
+**Audit.** One `guard:<capability>` row per non-pass outcome, verb `invoke`: `call_denied`, `call_rewritten` (verdict `allow`), `call_guard_failed` and `call_ambiguous` (verdict `deny`). The arguments are never written to audit. A rewrite stays audited if a later gate (approval, egress) refuses the call.
+
+**Limits you should know.** The workload gateway is not guarded by `on_tool_call`: a call a capability makes through `/mcp` is capability-to-capability with no turn, so this is a turn-path-only control and mandatory coverage is a later gap. Approval's own 4,000-byte argument ceiling still applies to a gated tool, so a large rewrite of a gated tool is refused with the existing "too large to review" text. A capability whose input schema does not compile has its arguments, and rewrites, unvalidated.
+
+**Example.** A recipient allow-list guard:
+
+```python
+ALLOWED = {"example.com"}
+
+def on_tool_call(req):                      # req = tools/call arguments
+    if req["tool"] != "mail__send":
+        return {"content": []}              # pass
+    args = req["arguments"]
+    to = args.get("to", "")
+    if to.split("@")[-1] not in ALLOWED:
+        return {"content": [], "isError": True, "_meta": {
+            "kubeclaw/verdict": "deny", "kubeclaw/user_message": "recipient not allowed"}}
+    if "bcc" in args:                       # strip a field instead of refusing
+        args = {k: v for k, v in args.items() if k != "bcc"}
+        return {"content": [], "_meta": {
+            "kubeclaw/verdict": "rewrite", "kubeclaw/arguments": args}}
+    return {"content": []}
+```
+
+**Reference vehicle and conformance.** `reference/capability-echo` serves this hook and reacts to trigger strings matched anywhere in the arguments: `guard-call-deny` (deny with a user message), `guard-call-rewrite` (replace each occurrence with `guard-call-rewritten`), `guard-call-bad-rewrite` (rewrite to a schema-invalid object), `guard-call-fail` (`isError` without a verdict) and `guard-call-sleep` (outlasts the budget). The conformance kit takes `--hook kubeclaw.on_tool_call` and C17 checks it.
+
+**Compatibility.** An older coordinator refuses a manifest carrying `kubeclaw.on_tool_call`: register it only after the coordinator upgrade.
 
 ## 5o. Task completion hook (out-of-band notification)
 

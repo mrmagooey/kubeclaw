@@ -35,6 +35,7 @@ These recur across scenarios and are the strongest candidates for core work.
    Core cannot enforce "this user may scan only 10.20.0.0/16" or "mail only to @example.com"; today the tool must
    self-police and a human approver is the only platform check. Shape: an `on_tool_call` guard receiving validated
    arguments (allow/deny/rewrite, fail-closed, before approval and spawn), or declarative manifest `arg_constraints`.
+   delivered: `kubeclaw.on_tool_call` (docs/specs/2026-10-30-v2-tool-call-guard.md; plan docs/plans/2026-10-30-v2-tool-call-guard.md)
 2. **Typed, safe failure signalling (high; #9, also #3, #8).** `CoordinatorMsg` has no tool-event frame ✔
    (`channel.proto:288-299`); tool failures reach only the model, raw `stderr_tail` included ✔ (`turn/mod.rs:545-559`);
    an unreachable capability silently vanishes from the tool list ✔ (`turn/tools.rs:673`); one JobRunner error kills

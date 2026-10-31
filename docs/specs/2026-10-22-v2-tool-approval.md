@@ -157,6 +157,8 @@ The turn's own time limit may end the wait before the stated expiry; a later `/a
 
 ### 4.1 Order inside `run_one_tool_call` (`crates/coordinator/src/turn/mod.rs`)
 
+Ordering note: the `kubeclaw.on_tool_call` guard runs before the approval prompt (docs/specs/2026-10-30-v2-tool-call-guard.md 4.2), and the prompt shows the guard's rewritten arguments.
+
 Existing order, unchanged: task-result marker refusal, `quota::check_and_consume(ToolInvocation)`, lookup in `visible`,
 re-authorize (`authorize_capability` / `authorize_tool`), args-schema check (skipped for builtins). The approval gate is a new
 step immediately after the args check and before the `match &tool.source` dispatch (registry, background and capability

@@ -2239,6 +2239,16 @@ Accepted risks and follow-ups:
 
 ---
 
+### From the tool-call guard, `docs/specs/2026-10-30-v2-tool-call-guard.md`
+
+Shipped: the `kubeclaw.on_tool_call` hook (both spellings), a guard that sees every tool call's validated arguments after schema validation and before the egress gate and approval prompt, and may deny or rewrite them (65,536-byte rewrite ceiling, re-validated, builtins not rewritable); `closed` by default; `guard:<cap>` audit rows `call_denied`, `call_rewritten`, `call_guard_failed`, `call_ambiguous`. Accepted limits:
+
+- It is a turn-path-only control: the workload gateway (`/mcp`) is not guarded, a known bypass handed to gap 6 (mandatory coverage).
+- A rewrite is audited even if a later gate (approval, egress) refuses the call.
+- Approval's own 4,000-byte argument ceiling is independent: a large rewrite of a gated tool is refused with the existing "too large to review" text.
+- A guard adds up to the largest guard budget to every tool call it guards.
+- A capability whose input schema does not compile has its arguments, and rewrites, unvalidated.
+
 ## 5. What to do next
 
 ### 5a. Finish M2c (small)

@@ -30,9 +30,9 @@ fn author_guide_documents_guard_hooks() {
             "\"on_error\": \"closed\"",
             "`include_content` | boolean | `on_tool_result` only | false |",
             "_meta[\"kubeclaw/verdict\"]",
-            "| `\"deny\"` | veto | `on_turn_pre`, `on_tool_result` |",
+            "| `\"deny\"` | veto | `on_turn_pre`, `on_tool_result`, `on_tool_call` |",
             "| `\"replace\"` | replace the tool result with your text blocks | `on_tool_result` only |",
-            "hook_config on_error is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply and kubeclaw.on_tool_result, not {hook}",
+            "hook_config on_error is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply, kubeclaw.on_tool_result and kubeclaw.on_tool_call, not {hook}",
             "hook_config on_error must be \"open\" or \"closed\"",
             "hook_config include_content is only allowed on kubeclaw.on_tool_result, not {hook}",
             "admin registry hook include_content widened",
@@ -73,8 +73,8 @@ fn server_guide_documents_the_hook_and_replaces_the_fixed_policy_sentence() {
         &doc,
         &[
             "| `kubeclaw.on_tool_result` |",
-            "The failure policy is fixed per hook kind except for the three guard hooks.",
-            "`on_turn_pre` (default open), `on_tool_result` (default closed) and `on_turn_reply` (default closed) take a per-capability `hook_config` `on_error`",
+            "The failure policy is fixed per hook kind except for the four guard hooks.",
+            "`on_turn_pre` (default open), `on_tool_result` (default closed), `on_turn_reply` (default closed) and `on_tool_call` (default closed) take a per-capability `hook_config` `on_error`",
             "decides only what a malfunction does and never overrides a verdict",
         ],
     );
@@ -116,4 +116,83 @@ fn changelog_records_guard_hooks() {
             "Upgrade note: a vetoed or otherwise refused-before-the-model user message is no longer stored",
         ],
     );
+}
+
+#[test]
+fn author_guide_documents_the_tool_call_guard() {
+    assert_mentions(
+        "capability-author-guide.md",
+        &read_norm("docs/capability-author-guide.md"),
+        &[
+            "## 5n-3. Argument guard: `kubeclaw.on_tool_call`",
+            "`kubeclaw.on_tool_call` (preferred) or `kubeclaw/on_tool_call`",
+            "{\"tool\": \"mail__send\", \"source\": \"capability\", \"turn_kind\": \"inbound\", \"arguments\": {...}, \"capability\": \"mail\", \"raw_tool\": \"send\"}",
+            "hook-on-tool-call-args.schema.json",
+            "| `\"rewrite\"` | replace the call's arguments with the object in `_meta[\"kubeclaw/arguments\"]` | `on_tool_call` only |",
+            "at most 65,536 bytes",
+            "runs after the tool's input-schema validation and before the approval prompt",
+            "tool call refused by <cap>",
+            "tool call refused: guard <cap> unavailable",
+            "tool call refused: guards disagree",
+            "arguments were modified by guard <cap>",
+            "a rewrite of a builtin tool is a failure",
+            "The workload gateway is not guarded by `on_tool_call`",
+            "a turn-path-only control",
+            "adds up to the largest guard budget to every tool call",
+            "call_denied",
+            "call_rewritten",
+            "call_guard_failed",
+            "call_ambiguous",
+            "guard-call-deny",
+            "guard-call-rewrite",
+            "guard-call-bad-rewrite",
+            "guard-call-fail",
+            "guard-call-sleep",
+            "hook_config on_error is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply, kubeclaw.on_tool_result and kubeclaw.on_tool_call, not {hook}",
+            "capability <name> now receives tool arguments",
+            "admin registry hook on_tool_call widened",
+            "tool arguments are never sent",
+        ],
+    );
+}
+
+#[test]
+fn server_admin_install_and_changelog_document_the_tool_call_guard() {
+    assert_mentions(
+        "capability-server-guide.md",
+        &read_norm("docs/capability-server-guide.md"),
+        &[
+            "| `kubeclaw.on_tool_call` |",
+            "A `tools/call` carries the model's arguments only, except to a `kubeclaw.on_tool_call` guard",
+            "`on_error` (`\"open\"` or `\"closed\"`) is for `on_turn_pre`, `on_turn_reply`, `on_tool_result` and `on_tool_call` only",
+        ],
+    );
+    assert_mentions("ADMIN-API.md", &read_norm("docs/ADMIN-API.md"), &["ten reserved hooks", "kubeclaw.on_tool_call"]);
+    assert_mentions(
+        "INSTALL.md",
+        &read_norm("docs/INSTALL.md"),
+        &["kubeclaw.on_tool_call", "now receives tool arguments", "turn-path-only"],
+    );
+    assert_mentions(
+        "CHANGELOG.md",
+        &read_norm("CHANGELOG.md"),
+        &[
+            "Tool-call guard: a new hook kind `kubeclaw.on_tool_call`",
+            "`_meta[\"kubeclaw/verdict\"]` `rewrite`",
+            "`_meta[\"kubeclaw/arguments\"]`",
+            "`guard:<capability>`",
+            "Upgrade note: a manifest declaring `kubeclaw.on_tool_call` is refused by an older coordinator",
+        ],
+    );
+    assert_mentions(
+        "2026-10-22-v2-guard-hooks.md",
+        &read_norm("docs/specs/2026-10-22-v2-guard-hooks.md"),
+        &["superseded for `on_tool_call` by docs/specs/2026-10-30-v2-tool-call-guard.md"],
+    );
+    assert_mentions(
+        "2026-10-22-v2-tool-approval.md",
+        &read_norm("docs/specs/2026-10-22-v2-tool-approval.md"),
+        &["the `kubeclaw.on_tool_call` guard runs before the approval prompt"],
+    );
+    assert_mentions("scenario-gaps.md", &read_norm("docs/scenario-gaps.md"), &["delivered: `kubeclaw.on_tool_call`"]);
 }

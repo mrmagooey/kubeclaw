@@ -33,7 +33,7 @@ Non-goals:
 - Rewriting user input. A guard can only veto a message; it never supplies replacement text for it.
 - Superseded: pre-send reply veto is `kubeclaw.on_turn_reply` (2026-10-23-v2-hook-extensions.md); covered turns do not stream.
 - Guarding traffic inside workloads or the workload gateway (`/mcp`, `/v1/messages`): see section 9.
-- Sending tool arguments to guards.
+- Sending tool arguments to guards (superseded for `on_tool_call` by docs/specs/2026-10-30-v2-tool-call-guard.md: that hook, and only that hook, receives arguments).
 - Scanning, classification or any content logic in core.
 - Priority or ordering fields. Order is capability name; there is no other knob.
 
@@ -179,7 +179,7 @@ Arguments (`hook-on-tool-result-args.schema.json`, `additionalProperties: false`
   for a row with `include_content: true`. Never normalised, truncated or rendered.
 
 Request `_meta` carries `"kubeclaw/turn_id"` (as for every hook) and, new for this hook, `"kubeclaw/tool_use_id"` (the
-existing `CallContext.tool_use_id` field). Tool arguments are never sent. The payload is built per row (content is never
+existing `CallContext.tool_use_id` field). Tool arguments are never sent (superseded for `on_tool_call` by docs/specs/2026-10-30-v2-tool-call-guard.md: that hook, and only that hook, receives arguments). The payload is built per row (content is never
 shared with a row that did not opt in) under the existing 8 MiB per-row inline ceiling (`MAX_INLINE_CONTENT_BYTES`);
 oversize follows the row's `on_error` (Failure).
 

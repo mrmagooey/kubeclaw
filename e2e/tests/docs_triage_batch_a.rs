@@ -137,7 +137,7 @@ fn capability_server_guide() {
             "answer the closing `DELETE` with 200, 202, 204, 404 or 405",
             "After `initialize` the coordinator sends `MCP-Protocol-Version` (the version your `initialize` answer returned, else `2025-06-18`) on every request, including the notification and the `DELETE`.",
             "**Attachments reach a hook here, and a tool by handle.**",
-            "A `tools/call` carries the model's arguments only;",
+            "A `tools/call` carries the model's arguments only, except to a `kubeclaw.on_tool_call` guard",
         ],
     );
 }
