@@ -666,7 +666,7 @@ async fn approval_gate(
     arguments: &serde_json::Value,
     approvals: &approval::TurnApprovals,
     rewritten_by: Option<&str>,
-) -> Option<serde_json::Value> {
+) -> Option<(failure::FailureCode, serde_json::Value)> {
     use approval::{Decision, Refusal};
     let via = format!("channel:{}", ctx.channel_instance);
     let audit = |reason: &'static str| {
@@ -693,12 +693,12 @@ async fn approval_gate(
     let refuse = |r: Refusal| async move {
         note_refusal(r.reason()).await;
         approvals.record(name, r);
-        Some(error_result(r.text()))
+        Some((failure::from_approval_refusal(r), error_result(r.text())))
     };
 
     if let Some(text) = approvals.recorded(name) {
         note_refusal("repeat_declined").await;
-        return Some(error_result(text));
+        return Some((failure::FailureCode::ApprovalDeclined, error_result(text)));
     }
     if ctx.kind != TurnKind::Inbound {
         return refuse(Refusal::NoUser).await;
@@ -739,7 +739,7 @@ async fn approval_gate(
             }
             Err(e) => {
                 tracing::error!(error = ?e, turn_id = %ctx.turn_id.0, tool = %name, "recording an approval failed; the tool call is not run");
-                Some(error_result(approval::RECORD_FAILED_TEXT))
+                Some((failure::FailureCode::InternalError, error_result(approval::RECORD_FAILED_TEXT)))
             }
         },
         Some(Decision::Deny) => refuse(Refusal::Declined).await,
@@ -751,14 +751,37 @@ async fn approval_gate(
 pub(crate) enum ToolCallOutcome {
     /// A refusal made BEFORE dispatch (task-result marker, quota, unknown tool, re-authorization, argument schema, `on_tool_call`
     /// guard, approval): a fixed core string, except that an `on_tool_call` deny may append one sanitised guard message
-    /// (docs/specs/2026-10-30-v2-tool-call-guard.md 4.5). Never passed through `on_tool_result`.
-    Refused(metrics::RefusalKind, serde_json::Value),
-    /// Whatever dispatch returned, builtin / registry / capability results and their error mappings alike: guarded.
+    /// (docs/specs/2026-10-30-v2-tool-call-guard.md 4.5). Never passed through `on_tool_result`. The third field is the typed
+    /// classification (always `Some`).
+    Refused(metrics::RefusalKind, serde_json::Value, Option<failure::FailureCode>),
+    /// Whatever dispatch returned, builtin / registry / capability results and their error mappings alike: guarded. `failure`
+    /// is the classification of the UNDERLYING outcome; an `on_tool_result` verdict never changes it.
     Dispatched {
         result: serde_json::Value,
         source: hooks::ToolResultSource,
+        failure: Option<failure::FailureCode>,
     },
 }
+
+/// What `dispatch_tool_call` returns: the raw MCP result and its typed classification (never inferred from the text).
+pub(crate) struct DispatchResult {
+    pub result: serde_json::Value,
+    pub failure: Option<failure::FailureCode>,
+}
+
+impl DispatchResult {
+    /// A result with no typed failure.
+    fn ok(result: serde_json::Value) -> Self {
+        DispatchResult { result, failure: None }
+    }
+    /// A failed call: the model-visible `isError` result and its typed code.
+    fn failed(code: failure::FailureCode, result: serde_json::Value) -> Self {
+        DispatchResult { result, failure: Some(code) }
+    }
+}
+
+/// A pre-dispatch refusal as `admit_tool_call` returns it: metrics kind, model-visible result, typed code.
+type PreDispatchRefusal = (metrics::RefusalKind, serde_json::Value, failure::FailureCode);
 
 /// What `admit_tool_call` hands to dispatch: the tool, the arguments to dispatch with (the model's, or the one guard's rewrite of
 /// them) and the guard that rewrote them, if any.
@@ -780,7 +803,7 @@ async fn admit_tool_call<'a>(
     tool_use_id: &str,
     approvals: &approval::TurnApprovals,
     guard_authz: &hooks::GuardAuthz,
-) -> anyhow::Result<Result<Admitted<'a>, (metrics::RefusalKind, serde_json::Value)>> {
+) -> anyhow::Result<Result<Admitted<'a>, PreDispatchRefusal>> {
     // The inert definition of the delivered-result marker (see the request build): never callable, never charged.
     if name == crate::task::TASK_RESULT_TOOL {
         return Ok(Err((
@@ -789,6 +812,7 @@ async fn admit_tool_call<'a>(
                 "content": [{"type": "text", "text": crate::task::TASK_RESULT_TOOL_REFUSAL}],
                 "isError": true,
             }),
+            failure::FailureCode::InvalidCall,
         )));
     }
     match quota::check_and_consume(
@@ -807,6 +831,7 @@ async fn admit_tool_call<'a>(
                     "content": [{"type": "text", "text": format!("quota exceeded for tool_invocation; retry after {retry_after_secs}s")}],
                     "isError": true,
                 }),
+                failure::FailureCode::QuotaExceeded,
             )));
         }
         // fu-11: never render this as a numeric retry-after -- see
@@ -819,6 +844,7 @@ async fn admit_tool_call<'a>(
                     "content": [{"type": "text", "text": quota::ANONYMOUS_DENIED_MESSAGE}],
                     "isError": true,
                 }),
+                failure::FailureCode::QuotaExceeded,
             )));
         }
     }
@@ -832,6 +858,7 @@ async fn admit_tool_call<'a>(
                 "content": [{"type": "text", "text": format!("unknown tool {name}")}],
                 "isError": true,
             }),
+            failure::FailureCode::InvalidCall,
         )));
     };
 
@@ -855,6 +882,7 @@ async fn admit_tool_call<'a>(
                 "content": [{"type": "text", "text": format!("tool {name} is no longer authorized for this principal")}],
                 "isError": true,
             }),
+            failure::FailureCode::NotPermitted,
         )));
     }
 
@@ -869,6 +897,7 @@ async fn admit_tool_call<'a>(
                     "content": [{"type": "text", "text": message}],
                     "isError": true,
                 }),
+                failure::FailureCode::InvalidCall,
             )));
         }
     }
@@ -904,7 +933,8 @@ async fn admit_tool_call<'a>(
         hooks::ToolCallVerdict::Pass => {}
         // Fixed core text, except that a deny may carry one sanitised guard message.
         hooks::ToolCallVerdict::Refused(text) => {
-            return Ok(Err((metrics::RefusalKind::Policy, error_result(&text))));
+            // call_denied, call_guard_failed and call_ambiguous alike (spec 4.3).
+            return Ok(Err((metrics::RefusalKind::Policy, error_result(&text), failure::FailureCode::NotPermitted)));
         }
         hooks::ToolCallVerdict::Rewritten { arguments: new, by } => {
             arguments = new;
@@ -930,13 +960,14 @@ async fn admit_tool_call<'a>(
                 return Ok(Err((
                     metrics::RefusalKind::Policy,
                     error_result(&crate::egress::mismatch_message(name, &profile)),
+                    failure::FailureCode::NotPermitted,
                 )));
             }
         }
     }
     if approval::gated_with(&tool.source, profile_requires_approval) {
-        if let Some(blocked) = approval_gate(deps, ctx, name, &arguments, approvals, rewritten_by.as_deref()).await {
-            return Ok(Err((metrics::RefusalKind::Policy, blocked)));
+        if let Some((code, blocked)) = approval_gate(deps, ctx, name, &arguments, approvals, rewritten_by.as_deref()).await {
+            return Ok(Err((metrics::RefusalKind::Policy, blocked, code)));
         }
     }
     Ok(Ok(Admitted { tool, arguments, rewritten_by }))
@@ -955,7 +986,7 @@ async fn dispatch_tool_call(
     owned_blobs: &[kubeclaw_store::attachment::BlobRow],
     resolved: &HashMap<String, String>,
     rich: &mut rich::TurnRichState,
-) -> anyhow::Result<serde_json::Value> {
+) -> anyhow::Result<DispatchResult> {
     match &tool.source {
         ToolSource::Builtin(b) => {
             let mut media = tools::MediaCtx {
@@ -965,7 +996,7 @@ async fn dispatch_tool_call(
                 window: deps.context_window_tokens,
             };
             match b.call_with_media(ctx, arguments, meta, &mut media).await {
-                Ok(v) => Ok(rich::wrap_non_mcp(v)),
+                Ok(v) => Ok(DispatchResult::ok(rich::wrap_non_mcp(v))),
                 Err(e) => {
                     // The model still sees the raw text (accepted risk 142);
                     // log it so an internal error (e.g. sqlx) is not invisible.
@@ -975,10 +1006,7 @@ async fn dispatch_tool_call(
                         principal = ?ctx.principal,
                         "built-in tool call failed"
                     );
-                    Ok(serde_json::json!({
-                    "content": [{"type": "text", "text": format!("{e}")}],
-                    "isError": true,
-                    }))
+                    Ok(DispatchResult::failed(failure::FailureCode::InternalError, error_result(&format!("{e}"))))
                 }
             }
         }
@@ -996,13 +1024,13 @@ async fn dispatch_tool_call(
                 }
             }
             if !denied_credentials.is_empty() {
-                return Ok(serde_json::json!({
-                    "content": [{"type": "text", "text": format!(
+                return Ok(DispatchResult::failed(
+                    failure::FailureCode::NotPermitted,
+                    error_result(&format!(
                         "tool {name} is not permitted to use credential(s) {} for this principal",
                         denied_credentials.join(", ")
-                    )}],
-                    "isError": true,
-                }));
+                    )),
+                ));
             }
             // Spec 5.1: named operator services, per-user templates and `user_services`. Every refusal is a model-visible tool error and
             // NO Job is created (the same shape as the D0 refusal above). Per-user credentials resolve only for a DIRECT turn (P8).
@@ -1020,10 +1048,10 @@ async fn dispatch_tool_call(
                 {
                     Ok(grant) => grant,
                     Err(refusal) => {
-                        return Ok(serde_json::json!({
-                            "content": [{"type": "text", "text": refusal.user_message()}],
-                            "isError": true,
-                        }));
+                        return Ok(DispatchResult::failed(
+                            failure::from_resolve_error(&refusal),
+                            error_result(&refusal.user_message()),
+                        ));
                     }
                 }
             };
@@ -1037,10 +1065,7 @@ async fn dispatch_tool_call(
                 match workspace::build_workspace_attachments(owned_blobs, resolved) {
                     Ok(atts) => atts,
                     Err(msg) => {
-                        return Ok(serde_json::json!({
-                            "content": [{"type": "text", "text": msg}],
-                            "isError": true,
-                        }));
+                        return Ok(DispatchResult::failed(failure::FailureCode::ToolUnavailable, error_result(&msg)));
                     }
                 }
             } else {
@@ -1056,15 +1081,9 @@ async fn dispatch_tool_call(
             // quota, tool:<name>, D0 credentials, workspace caps). The row, the caps, the tokens and the detached supervisor are
             // `start`'s; nothing there returns `Err`, so a background-start problem never ends the turn.
             if manifest.background_deadline_seconds.is_some() {
-                return Ok(crate::task::background::start(
-                    deps,
-                    ctx,
-                    manifest,
-                    invocation,
-                    attachments,
-                    grant,
-                )
-                .await);
+                let (result, failure) =
+                    crate::task::background::start(deps, ctx, manifest, invocation, attachments, grant).await;
+                return Ok(DispatchResult { result, failure });
             }
             // Spec §4.6: a tool with a non-empty `uses` gets a delegation
             // (TTL covers the Job's full lifetime). A mint failure fails only
@@ -1081,12 +1100,10 @@ async fn dispatch_tool_call(
                     Ok(d) => d,
                     Err(e) => {
                         tracing::error!(error = ?e, tool = name, "minting tool delegation token failed");
-                        return Ok(serde_json::json!({
-                            "content": [{"type": "text", "text": format!(
-                                "tool {name} could not be run: delegation unavailable for this turn"
-                            )}],
-                            "isError": true,
-                        }));
+                        return Ok(DispatchResult::failed(
+                            failure::FailureCode::InternalError,
+                            error_result(&format!("tool {name} could not be run: delegation unavailable for this turn")),
+                        ));
                     }
                 },
                 // No keyring: this coordinator cannot sign one, so a tool simply gets none.
@@ -1105,7 +1122,7 @@ async fn dispatch_tool_call(
             .await
             {
                 Ok(i) => i,
-                Err(failed) => return Ok(failed),
+                Err(failed) => return Ok(DispatchResult::failed(failure::FailureCode::InternalError, failed)),
             };
             // Logged here, not just propagated: an unexpected JobRunner
             // error (as opposed to a JobResult::Error/Timeout, both handled
@@ -1134,10 +1151,18 @@ async fn dispatch_tool_call(
                 .inspect_err(|e| {
                     tracing::error!(error = ?e, tool = name, "tool Job run failed");
                 })?;
-            Ok(crate::secrets::resolve::map_broker_codes(
-                job_result_to_content(result),
-                &grant,
-            ))
+            let mut failure = failure::from_job_result(&result);
+            let content = job_result_to_content(result);
+            if failure.is_some()
+                && !grant.per_user_names.is_empty()
+                && crate::secrets::resolve::broker_refusal_code(&content).is_some()
+            {
+                failure = Some(failure::FailureCode::CredentialRequired);
+            }
+            Ok(DispatchResult {
+                result: crate::secrets::resolve::map_broker_codes(content, &grant),
+                failure,
+            })
         }
         ToolSource::Capability {
             capability,
@@ -1152,19 +1177,19 @@ async fn dispatch_tool_call(
             // capability anonymously, full stop, even on a path that
             // "shouldn't" be reachable.
             let Some(keyring) = deps.keyring.as_ref() else {
-                return Ok(serde_json::json!({
-                    "content": [{"type": "text", "text": format!("capability {} has no identity keyring configured", capability.name)}],
-                    "isError": true,
-                }));
+                return Ok(DispatchResult::failed(
+                    failure::FailureCode::InternalError,
+                    error_result(&format!("capability {} has no identity keyring configured", capability.name)),
+                ));
             };
 
             // Per-user credentials (forgejo #118): D0 -> resolve -> broker-origin check -> mint, BEFORE the identity and
             // delegation mints; every refusal returns here, before `record_outcome`. Principal, turn id and origin come
             // from the pinned `TurnContext`, never from `arguments`.
             let user_creds =
-                match capability_user_credentials(deps, keyring, ctx, capability, name).await {
+                match capability_user_credentials_coded(deps, keyring, ctx, capability, name).await {
                     Ok(u) => u,
-                    Err(failed) => return Ok(failed),
+                    Err((code, failed)) => return Ok(DispatchResult::failed(code, failed)),
                 };
 
             // Identity comes from the pinned `TurnContext`, never from the
@@ -1173,7 +1198,7 @@ async fn dispatch_tool_call(
             // M2a closed.
             let token = match capability_call_identity(deps, keyring, ctx, capability, name).await {
                 Ok(t) => t,
-                Err(failed) => return Ok(failed),
+                Err(failed) => return Ok(DispatchResult::failed(failure::FailureCode::InternalError, failed)),
             };
 
             // A mint failure fails only this call, model-visibly, with a
@@ -1188,12 +1213,12 @@ async fn dispatch_tool_call(
                 Ok(d) => d,
                 Err(e) => {
                     tracing::error!(error = ?e, capability = %capability.name, "minting delegation token failed");
-                    return Ok(serde_json::json!({
-                        "content": [{"type": "text", "text": format!(
+                    return Ok(DispatchResult::failed(
+                        failure::FailureCode::InternalError,
+                        error_result(&format!(
                             "capability tool {name} could not be called: delegation unavailable for this turn"
-                        )}],
-                        "isError": true,
-                    }));
+                        )),
+                    ));
                 }
             };
 
@@ -1231,6 +1256,7 @@ async fn dispatch_tool_call(
                 .record_outcome(&capability.name, epoch, Source::Call, &called);
             match called {
                 Ok(outcome) => {
+                    let mut failure = outcome.result.is_error.then_some(failure::FailureCode::CapabilityError);
                     let mut value = serde_json::json!({
                         "content": outcome.result.content,
                         "isError": outcome.result.is_error,
@@ -1249,7 +1275,10 @@ async fn dispatch_tool_call(
                     .await;
                     apply_truncation_marker(&mut value, outcome.meta.as_ref());
                     // A broker refusal the capability relayed (`secret_missing`, `binding_mismatch`) gains the same
-                    // `/secret <name>` hint a tool Job result gets.
+                    // `/secret <name>` hint a tool Job result gets, and is `credential_required`.
+                    let broker_refused = failure.is_some()
+                        && user_creds.as_ref().is_some_and(|u| !u.names.is_empty())
+                        && crate::secrets::resolve::broker_refusal_code(&value).is_some();
                     let value = match &user_creds {
                         Some(u) => crate::secrets::resolve::map_broker_codes(
                             value,
@@ -1260,14 +1289,18 @@ async fn dispatch_tool_call(
                         ),
                         None => value,
                     };
-                    Ok(value)
+                    if broker_refused {
+                        failure = Some(failure::FailureCode::CredentialRequired);
+                    }
+                    Ok(DispatchResult { result: value, failure })
                 }
                 Err(e) => {
                     tracing::warn!(error = ?e, capability = %capability.name, tool = %raw_tool_name, "capability tool call failed");
-                    Ok(serde_json::json!({
-                        "content": [{"type": "text", "text": format!("capability tool {name} failed: {e}")}],
-                        "isError": true,
-                    }))
+                    let (code, _token) = failure::from_capability_error(&e);
+                    Ok(DispatchResult::failed(
+                        code,
+                        error_result(&format!("capability tool {name} failed: {e}")),
+                    ))
                 }
             }
         }
@@ -1296,14 +1329,14 @@ async fn run_one_tool_call(
     let Admitted { tool, arguments, rewritten_by } =
         match admit_tool_call(deps, ctx, visible, name, arguments, tool_use_id, approvals, guard_authz).await? {
         Ok(admitted) => admitted,
-        Err((kind, refusal)) => return Ok(ToolCallOutcome::Refused(kind, refusal)),
+        Err((kind, refusal, code)) => return Ok(ToolCallOutcome::Refused(kind, refusal, Some(code))),
     };
     let source = match &tool.source {
         ToolSource::Builtin(_) => hooks::ToolResultSource::Builtin,
         ToolSource::Registry(_) => hooks::ToolResultSource::Registry,
         ToolSource::Capability { .. } => hooks::ToolResultSource::Capability,
     };
-    let mut result = dispatch_tool_call(
+    let DispatchResult { mut result, failure } = dispatch_tool_call(
         deps,
         ctx,
         tool,
@@ -1321,7 +1354,7 @@ async fn run_one_tool_call(
     if let Some(by) = &rewritten_by {
         hooks::prepend_modified_note(&mut result, by);
     }
-    Ok(ToolCallOutcome::Dispatched { result, source })
+    Ok(ToolCallOutcome::Dispatched { result, source, failure })
 }
 
 /// Dispatch + the result guard: the guard sees the RAW result before `normalize_tool_content` stages any rich content.
@@ -1339,7 +1372,7 @@ async fn call_and_guard_tool(
     approvals: &approval::TurnApprovals,
     rich: &mut rich::TurnRichState,
     guard_authz: &hooks::GuardAuthz,
-) -> anyhow::Result<(serde_json::Value, metrics::ToolRecord, bool)> {
+) -> anyhow::Result<(serde_json::Value, metrics::ToolRecord, bool, Option<failure::FailureCode>)> {
     let (_, tool_source) = metrics::tool_identity(visible, name);
     let group_size = meta.group_size;
     match run_one_tool_call(
@@ -1358,15 +1391,16 @@ async fn call_and_guard_tool(
     )
     .await?
     {
-        ToolCallOutcome::Refused(kind, v) => Ok((
+        ToolCallOutcome::Refused(kind, v, code) => Ok((
             v,
             metrics::ToolRecord {
                 source: tool_source,
                 outcome: metrics::outcome_label(metrics::ToolPath::Refused(kind)),
             },
             false,
+            code,
         )),
-        ToolCallOutcome::Dispatched { result, source } => {
+        ToolCallOutcome::Dispatched { result, source, failure } => {
             let call = hooks::ToolResultCall {
                 tool: name,
                 source,
@@ -1397,6 +1431,7 @@ async fn call_and_guard_tool(
                     outcome,
                 },
                 passed,
+                failure,
             ))
         }
     }
@@ -1461,14 +1496,32 @@ async fn capability_user_credentials(
     capability: &kubeclaw_store::capability::CapabilityRow,
     tool: &str,
 ) -> Result<Option<CapabilityUserCredentials>, serde_json::Value> {
-    let refusal = |text: String| serde_json::json!({"content": [{"type": "text", "text": text}], "isError": true});
+    capability_user_credentials_coded(deps, keyring, ctx, capability, tool)
+        .await
+        .map_err(|(_, refusal)| refusal)
+}
+
+/// `capability_user_credentials` with the typed classification of each refusal (spec 4.3): a D0 deny is `not_permitted`; a
+/// resolve refusal is `from_resolve_error`; "user credentials unavailable for this turn" is `credential_required`.
+async fn capability_user_credentials_coded(
+    deps: &TurnDeps,
+    keyring: &KeyRing,
+    ctx: &TurnContext,
+    capability: &kubeclaw_store::capability::CapabilityRow,
+    tool: &str,
+) -> Result<Option<CapabilityUserCredentials>, (failure::FailureCode, serde_json::Value)> {
+    use failure::FailureCode as F;
+    let refusal = |text: String| error_result(&text);
     if capability.user_credentials.is_empty() {
         return Ok(None);
     }
     let unavailable = || {
-        refusal(format!(
-            "capability tool {tool} could not be called: user credentials unavailable for this turn"
-        ))
+        (
+            F::CredentialRequired,
+            refusal(format!(
+                "capability tool {tool} could not be called: user credentials unavailable for this turn"
+            )),
+        )
     };
     let mut declared: Vec<String> = capability.user_credentials.clone();
     declared.sort();
@@ -1486,10 +1539,13 @@ async fn capability_user_credentials(
         }
     }
     if !denied.is_empty() {
-        return Err(refusal(format!(
-            "capability tool {tool} is not permitted to use credential(s) {} for this principal",
-            denied.join(", ")
-        )));
+        return Err((
+            F::NotPermitted,
+            refusal(format!(
+                "capability tool {tool} is not permitted to use credential(s) {} for this principal",
+                denied.join(", ")
+            )),
+        ));
     }
     // 2. Resolve with the tool-Job refusal rules; the first refusal fails the whole call.
     let rdeps = crate::secrets::resolve::ResolveDeps::new(&deps.pool, &deps.services);
@@ -1500,15 +1556,13 @@ async fn capability_user_credentials(
         &declared,
     )
     .await
-    .map_err(|e| refusal(e.user_message()))?;
+    .map_err(|e| (failure::from_resolve_error(&e), refusal(e.user_message())))?;
     // 3. A broker origin must be configured before anything is minted.
     let mut services = BTreeMap::new();
     for (name, d) in &resolved {
         let Some(url) = deps.services.service_url(d.id) else {
-            return Err(refusal(
-                crate::secrets::resolve::ResolveError::Unavailable { name: name.clone() }
-                    .user_message(),
-            ));
+            let e = crate::secrets::resolve::ResolveError::Unavailable { name: name.clone() };
+            return Err((failure::from_resolve_error(&e), refusal(e.user_message())));
         };
         services.insert(name.clone(), url);
     }
@@ -2537,13 +2591,21 @@ async fn run_turn_body(
             let (reported_name, tool_source) = metrics::tool_identity(&visible, name);
             // F7: whether the result guard passed this call untouched (a replaced/withheld result is the guard's text, never a label).
             let (result, guard_passed) = match called {
-                Ok((result, rec, passed)) => {
+                Ok((result, rec, passed, failure)) => {
+                    // The typed `tool` is the empty string unless the name is in this turn's visible list (a model-invented name
+                    // is model text); `reported_name` is already masked for an unknown tool, so it is read before the move.
+                    let typed_tool = if matches!(rec.source, metrics::ToolSourceLabel::Unknown) { "" } else { name.as_str() };
                     trail.metrics().record_tool(
                         reported_name,
                         rec.source,
                         rec.outcome,
                         duration_ms,
                     );
+                    // Recorded BEFORE the result row is persisted below: a persist failure ends the turn with `Finished(Err)`,
+                    // which must still carry this failure.
+                    if let Some(code) = failure {
+                        trail.record_failure(typed_tool, code);
+                    }
                     (result, passed)
                 }
                 Err(e) => {
@@ -2913,9 +2975,10 @@ async fn run_turn_inner(
     }
     let outcome = match ending {
         Ending::Finished(Ok(out)) => {
-            deps.outbound
-                .send_end(&ctx.turn_id.0, &out.text, None, out.rich)
-                .await
+            // Attached here, not inside `TurnOutput`: a covered turn's Replaced / Withheld verdicts drop staged rich content but
+            // keep the platform's classification of what failed (spec 4.4, 4.12).
+            let rich = OutboundRich { tool_failures: trail.failures(), ..out.rich };
+            deps.outbound.send_end(&ctx.turn_id.0, &out.text, None, rich).await
         }
         Ending::Finished(Err(e)) => {
             // Never relay `e`'s text to the channel (unchanged rule): full detail to the log,
@@ -3331,9 +3394,17 @@ struct TurnTrail {
     presence: std::sync::Mutex<Option<presence::PresenceGuard>>,
     /// Tool outcomes and usage for an opted-in `on_turn_post` (spec 4.6, 4.7). Outlives a dropped body.
     metrics: std::sync::Mutex<metrics::TurnMetrics>,
+    /// The typed tool failures of this turn (capped log; outlives a dropped body).
+    failures: failure::FailureLog,
 }
 
 impl TurnTrail {
+    fn record_failure(&self, tool: &str, code: failure::FailureCode) {
+        self.failures.record(tool, code);
+    }
+    fn failures(&self) -> Vec<kubeclaw_proto::channel::ToolFailure> {
+        self.failures.snapshot()
+    }
     fn metrics(&self) -> std::sync::MutexGuard<'_, metrics::TurnMetrics> {
         self.metrics.lock().unwrap_or_else(|p| p.into_inner())
     }

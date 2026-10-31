@@ -510,6 +510,8 @@ pub fn job_description(tool: &str) -> String {
 }
 
 /// Spec §5 steps 1-5. Returns the MCP-shaped tool result; every failure is a model-visible `isError`, never an `Err`.
+/// The second element is the typed failure classification (`from_background_start` for the quota family and every other
+/// start refusal; `internal_error` for a delegation or identity mint failure, which `start_inner` flags itself).
 pub async fn start(
     deps: &TurnDeps,
     ctx: &TurnContext,
@@ -517,6 +519,25 @@ pub async fn start(
     invocation: ToolInvocation,
     attachments: Vec<WorkspaceAttachment>,
     grant: crate::jobs::ServiceGrant,
+) -> (Value, Option<crate::turn::failure::FailureCode>) {
+    let mut internal = false;
+    let result = start_inner(deps, ctx, manifest, invocation, attachments, grant, &mut internal).await;
+    let failure = if internal {
+        Some(crate::turn::failure::FailureCode::InternalError)
+    } else {
+        crate::turn::failure::from_background_start(&result)
+    };
+    (result, failure)
+}
+
+async fn start_inner(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    manifest: &ToolManifestRow,
+    invocation: ToolInvocation,
+    attachments: Vec<WorkspaceAttachment>,
+    grant: crate::jobs::ServiceGrant,
+    internal: &mut bool,
 ) -> Value {
     use super::background_text::*;
     let name = manifest.name.as_str();
@@ -539,6 +560,7 @@ pub async fn start(
                 Ok(d) => d,
                 Err(e) => {
                     tracing::error!(error = ?e, tool = ?name, "minting a background tool delegation failed");
+                    *internal = true;
                     return tool_error(&format!(
                         "tool {name} could not be run: delegation unavailable for this turn"
                     ));
@@ -549,7 +571,10 @@ pub async fn start(
     };
     let identity = match crate::turn::tool_job_identity(deps, ctx, manifest, ttl).await {
         Ok(i) => i,
-        Err(failed) => return failed,
+        Err(failed) => {
+            *internal = true;
+            return failed;
+        }
     };
     // 2. Register the supervisor id BEFORE the insert; the guard drops on every early return below.
     let Some(guard) = deps.background.register(task_id) else {

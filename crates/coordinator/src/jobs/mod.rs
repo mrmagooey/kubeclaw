@@ -129,6 +129,16 @@ pub enum JobResult {
     Timeout,
 }
 
+/// The container `reason` that means the kubelet killed it for exceeding its memory limit (architecture spec §7.2).
+pub const OOM_KILLED_REASON: &str = "OOMKilled";
+/// A `JobResult::Error` tail starting with one of these two is a resource-limit kill (`tool_resource_limit`). Typed tool
+/// failures classify by these named constants, never by literals; a drift test builds each text through its producer.
+pub const KILLED_OOM_PREFIX: &str = "killed: OOMKilled";
+pub const KILLED_EVICTED_PREFIX: &str = "killed: evicted";
+/// Fixed `JobResult::Error` tails of platform failures (the tool never ran, or its output was unusable).
+pub const WORKSPACE_NOT_PREPARED: &str = "the tool's workspace could not be prepared";
+pub const TOOL_OUTPUT_NOT_UTF8: &str = "tool output was not valid UTF-8";
+
 /// The error every defaulted background method returns (spec §7.1, SD3): a runner that only implements `run` must
 /// fail a background request loudly, never succeed vacuously.
 pub const BACKGROUND_NOT_SUPPORTED: &str = "background jobs are not supported by this runner";

@@ -498,20 +498,13 @@ fn json_body(text: &str) -> Option<&str> {
     body.starts_with('{').then_some(body)
 }
 
-/// Spec 5.1: the broker codes `secret_missing` / `binding_mismatch` reach the model as "your key for <name> is missing / no longer
-/// matches -- send it again with `/secret <name>`". The broker answers these as JSON `{"error","code"}` (R-D); the code is matched in
-/// the result text. Applied to a FOREGROUND tool result only when the dispatch carried per-user services; the original blocks are
-/// kept and one hint block is appended.
-pub fn map_broker_codes(mut content: serde_json::Value, grant: &ServiceGrant) -> serde_json::Value {
-    if grant.per_user_names.is_empty() {
-        return content;
-    }
-    // Only a tool ERROR whose text block is the broker's JSON refusal body `{"error","code"}` (R-D) counts: incidental mentions of
-    // the words in tool or upstream output must never be promoted to a coordinator-voice instruction.
+/// The broker refusal code (`secret_missing` or `binding_mismatch`) that a tool ERROR result carries in a text block that is
+/// the broker's JSON body `{"error","code"}` (R-D); incidental mentions of the words in tool or upstream output never count.
+pub fn broker_refusal_code(content: &serde_json::Value) -> Option<String> {
     if content.get("isError").and_then(|v| v.as_bool()) != Some(true) {
-        return content;
+        return None;
     }
-    let code = content
+    content
         .get("content")
         .and_then(|c| c.as_array())
         .into_iter()
@@ -523,8 +516,18 @@ pub fn map_broker_codes(mut content: serde_json::Value, grant: &ServiceGrant) ->
                 .and_then(|o| o.get("code"))
                 .and_then(|c| c.as_str().map(str::to_string))
         })
-        .find(|c| c == "secret_missing" || c == "binding_mismatch");
-    let Some(code) = code else {
+        .find(|c| c == "secret_missing" || c == "binding_mismatch")
+}
+
+/// Spec 5.1: the broker codes `secret_missing` / `binding_mismatch` reach the model as "your key for <name> is missing / no longer
+/// matches -- send it again with `/secret <name>`". The broker answers these as JSON `{"error","code"}` (R-D); the code is matched in
+/// the result text. Applied to a FOREGROUND tool result only when the dispatch carried per-user services; the original blocks are
+/// kept and one hint block is appended.
+pub fn map_broker_codes(mut content: serde_json::Value, grant: &ServiceGrant) -> serde_json::Value {
+    if grant.per_user_names.is_empty() {
+        return content;
+    }
+    let Some(code) = broker_refusal_code(&content) else {
         return content;
     };
     let missing = code == "secret_missing";
@@ -573,4 +576,21 @@ pub async fn shared_service_for_capability(
         Some(d) => SharedLookup::Usable(d),
         None => SharedLookup::NotUsable,
     })
+}
+
+#[cfg(test)]
+mod broker_refusal_tests {
+    use super::*;
+
+    #[test]
+    fn broker_refusal_code_reads_only_a_tool_error_whose_text_is_the_brokers_json_body() {
+        let body = |code: &str| serde_json::json!({"content": [{"type": "text", "text": format!("upstream returned 403: {{\"error\":\"x\",\"code\":\"{code}\"}}")}], "isError": true});
+        assert_eq!(broker_refusal_code(&body("secret_missing")).as_deref(), Some("secret_missing"));
+        assert_eq!(broker_refusal_code(&body("binding_mismatch")).as_deref(), Some("binding_mismatch"));
+        assert_eq!(broker_refusal_code(&body("other")), None);
+        let ok = serde_json::json!({"content": [{"type": "text", "text": "{\"code\":\"secret_missing\"}"}], "isError": false});
+        assert_eq!(broker_refusal_code(&ok), None, "not an error result");
+        let prose = serde_json::json!({"content": [{"type": "text", "text": "the words secret_missing appear here"}], "isError": true});
+        assert_eq!(broker_refusal_code(&prose), None, "an incidental mention never counts");
+    }
 }
