@@ -48,7 +48,7 @@ async fn guard_audit_writes_one_row_per_reason_with_the_right_verdict_and_prefix
         assert_eq!(row.1, "invoke");
         assert_eq!(
             row.2,
-            if reason == "result_replaced" || reason == "reply_replaced" || reason == "call_rewritten" {
+            if matches!(reason, "result_replaced" | "reply_replaced" | "call_rewritten") {
                 "allow"
             } else {
                 "deny"

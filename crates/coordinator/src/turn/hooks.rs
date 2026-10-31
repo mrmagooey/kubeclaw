@@ -1089,6 +1089,10 @@ pub fn tool_call_args(call: &ToolCallRequest<'_>, kind: TurnKind) -> serde_json:
         "turn_kind": kind.as_str(),
         "arguments": call.arguments,
     });
+    debug_assert!(
+        (call.source == ToolCallSource::Capability) == (call.capability.is_some() && call.raw_tool.is_some()),
+        "capability and raw_tool are set together, and only for a capability tool"
+    );
     if let (Some(c), Some(r)) = (call.capability, call.raw_tool) {
         v["capability"] = serde_json::json!(c);
         v["raw_tool"] = serde_json::json!(r);
