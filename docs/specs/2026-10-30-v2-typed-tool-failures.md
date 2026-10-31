@@ -217,7 +217,7 @@ Changes (all other tool text is unchanged, stderr included):
 
 | Case | Before | After |
 |---|---|---|
-| Capability call `Err(e)` | `capability tool {name} failed: {e}` | `capability tool {name} failed: {code}` where `{code}` is `ErrorClass::code(status)` (`connect_refused`, `dns`, `timeout`, `tls`, `connection`, `http_503`, `http_error`, `invalid_response`, `mcp_error`, `error`); the full error stays in the `warn!` log |
+| Capability call `Err(e)` | `capability tool {name} failed: {e}` | `capability tool {name} failed: {code}` where `{code}` is `ErrorClass::code(status)` (`connect_refused`, `dns`, `timeout`, `tls`, `connection`, `http_503`, `http_error`, `invalid_response`, `mcp_error`, `error`); the full error stays in the `warn!` log. When the capability answered with a JSON-RPC error (`McpError`, or `Http4xx` carrying one), its own `error.message` is kept: `capability tool {name} failed: {code}: {message}` (amended at plan time: the message is capability-authored text for the model, as `isError` text is under 4.10, and `capability/mcp.rs` already keeps it deliberately; only endpoint and transport detail are removed) |
 | Built-in `Err` marked user-facing | raw text | the marked text, unchanged |
 | Built-in `Err` unmarked | raw text (sqlx etc.) | `built-in tool {name} failed: internal error` (full error already `warn!`ed) |
 | `JobRunner` `Err` | batch aborted, turn `turn_error` | per-call result `the tool could not be run`, `isError` |
@@ -286,6 +286,10 @@ deduplicated, to `injected_context` (a user-role content value), exactly:
 where `<name>` is the registered capability name. The note is per turn and never persisted, and is added after the hook
 contributions so a hook cannot reorder it (spec decision: why: keeps the note's position stable and independent of
 third-party hook output). A capability the principal is not granted produces no note. No `ToolFailure` is recorded.
+
+Amended at plan time: the note covers only a capability the principal holds in full (`ListMode::Full`). A capability
+listed per tool (some tools granted, or the grant is under a channel ceiling) gets no note, so a note never names a
+capability whose tools the principal cannot use.
 
 ### 4.12 Covered turns
 
