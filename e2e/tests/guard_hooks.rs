@@ -6,6 +6,10 @@
 // (`guard-withhold`, `guard-redact`, `guard-sleep` against a 1 s budget) or passes. Asserts the wire text, what is
 // persisted (a vetoed message leaves no row; a withheld result is never in history) and the `guard:echo` audit rows.
 //
+// The tool-call guard (`kubeclaw.on_tool_call`, docs/specs/2026-10-30-v2-tool-call-guard.md) is exercised through a real
+// `echo__echo` tool call: deny, rewrite, schema-invalid rewrite, failure, timeout (closed/open) and pass, with the wire
+// text, what echo was dialled with, history and the `guard:echo` audit rows asserted.
+//
 // The capability is registered as `echo`, so every wire text reads `echo: ...` / `... by echo`. The task-path
 // (`on_tool_result` on a background-task result) is covered by integration tests only; there is no task e2e.
 //
@@ -26,6 +30,7 @@ const DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b78
 const ADMIN_PASSWORD: &str = "correct-horse-battery-gh-e2e";
 const PRE: &str = "kubeclaw.on_turn_pre";
 const RES: &str = "kubeclaw.on_tool_result";
+const CALL: &str = "kubeclaw.on_tool_call";
 const USER: &str = "e2e-user";
 
 fn temp_file(name: &str, contents: &str) -> std::path::PathBuf {
@@ -311,5 +316,84 @@ fn a_principal_without_the_grant_is_not_guarded() -> Result<()> {
     assert!(turn_error_text(&done).is_none(), "no grant, no guard: {done}");
     assert_eq!(user_rows(&conv)?, 1);
     assert_eq!(guard_audit_total(hw)?, 0);
+    Ok(())
+}
+
+/// echo declaring only the tool-call guard, with the given `hook_config` (a PUT is a full replace).
+fn echo_call_manifest(hook_config: Value) -> Value {
+    json!({"name": "echo", "image": format!("ghcr.io/kubeclaw/echo@sha256:{DIGEST}"), "endpoint": ECHO_ENDPOINT,
+           "credentials": [], "hooks": [CALL], "hook_config": hook_config})
+}
+
+/// Like `register`, for the tool-call guard.
+fn register_call(admin: &AdminSession, tag: &str, grants: &[&str], cfg: Value) -> Result<(ChannelHttpProcess, PortForward)> {
+    let instance = format!("http-e2e-gh-{tag}");
+    let credential = seed_e2e_fixture_with_capability(&instance, &format!("gh-{tag}-user"), grants, &[("echo", ECHO_ENDPOINT, &[CALL])])?;
+    admin_put(admin, &["registry", "put", "capability"], &echo_call_manifest(cfg))?;
+    start_adapter(&instance, &credential)
+}
+
+/// echo's own result text for `echo__echo` contains `(verified principal`: its presence in history proves echo was DIALLED.
+const DIALLED: &str = "(verified principal";
+
+/// deny / rewrite / bad rewrite / fail / sleep / pass, each through a real `echo__echo` tool call.
+#[test]
+fn on_tool_call_guard_denies_rewrites_fails_closed_and_passes() -> Result<()> {
+    ensure_control_plane()?;
+    echo_ready()?;
+    let admin = admin_session("gh-admin-call", ADMIN_PASSWORD)?;
+    let _restore = RestoreEcho::snapshot(&admin);
+    let (adapter, _pf) = register_call(&admin, "call", &["capability:echo"], json!({CALL: {"budget_secs": 10}}))?;
+    let call = |t: &str| format!("CALL_TOOL:echo__echo:{{\"text\":\"{t}\"}}");
+
+    // positive control first: the guard is live, it just has nothing to say, and echo IS dialled (so DIALLED is visible)
+    let (conv, hw) = (unique("gh-cp"), audit_high_water()?);
+    let out = adapter.say(USER, &conv, &call("plain words"), &unique("k"))?;
+    assert!(out.contains("plain words (verified principal"), "{out}");
+    assert!(rows_containing(&conv, "tool", DIALLED)? >= 1, "the probe can see a dialled echo");
+    assert_eq!(guard_audit_total(hw)?, 0, "pass writes nothing");
+
+    // deny: the model sees the fixed text plus the guard's sanitised message, and echo is never dialled
+    let (conv, hw) = (unique("gh-cd"), audit_high_water()?);
+    let out = adapter.say(USER, &conv, &call("guard-call-deny"), &unique("k"))?;
+    assert!(out.contains("tool call refused by echo: the echo call guard declined this call"), "{out}");
+    assert_eq!(rows_containing(&conv, "tool", DIALLED)?, 0, "echo was never dialled");
+    assert_eq!(audit_count(hw, "call_denied", "deny")?, 1);
+
+    // rewrite: the tool runs with the rewritten arguments, the result leads with the note, history keeps the original tool_use
+    let (conv, hw) = (unique("gh-cr"), audit_high_water()?);
+    let out = adapter.say(USER, &conv, &call("say guard-call-rewrite now"), &unique("k"))?;
+    assert!(out.contains("arguments were modified by guard echo"), "{out}");
+    assert!(out.contains("say guard-call-rewritten now (verified principal"), "the tool ran with the rewritten text: {out}");
+    assert_eq!(rows_containing(&conv, "tool", "arguments were modified by guard echo")?, 1);
+    assert_eq!(rows_containing(&conv, "assistant", "say guard-call-rewrite now")?, 1, "history keeps the model's original arguments");
+    assert_eq!(audit_count(hw, "call_rewritten", "allow")?, 1);
+
+    // a schema-invalid rewrite is the guard's failure: closed (default) refuses
+    let (conv, hw) = (unique("gh-cb"), audit_high_water()?);
+    let out = adapter.say(USER, &conv, &call("guard-call-bad-rewrite"), &unique("k"))?;
+    assert!(out.contains("tool call refused: guard echo unavailable"), "{out}");
+    assert_eq!(rows_containing(&conv, "tool", DIALLED)?, 0);
+    assert_eq!(audit_count(hw, "call_guard_failed", "deny")?, 1);
+
+    // guard-call-fail: isError without a verdict is a closed failure
+    let (conv, hw) = (unique("gh-cf"), audit_high_water()?);
+    let out = adapter.say(USER, &conv, &call("guard-call-fail"), &unique("k"))?;
+    assert!(out.contains("tool call refused: guard echo unavailable"), "{out}");
+    assert_eq!(audit_count(hw, "call_guard_failed", "deny")?, 1);
+
+    // open: the bad rewrite lets the ORIGINAL call through, with no audit row
+    admin_put(&admin, &["registry", "put", "capability"], &echo_call_manifest(json!({CALL: {"on_error": "open", "budget_secs": 10}})))?;
+    let (conv, hw) = (unique("gh-co"), audit_high_water()?);
+    let out = adapter.say(USER, &conv, &call("guard-call-bad-rewrite"), &unique("k"))?;
+    assert!(out.contains("guard-call-bad-rewrite (verified principal"), "the original arguments ran: {out}");
+    assert_eq!(guard_audit_total(hw)?, 0, "an open failure writes no audit row");
+
+    // timeout (last: the 1 s store minimum budget; echo sleeps 3 s), closed
+    admin_put(&admin, &["registry", "put", "capability"], &echo_call_manifest(json!({CALL: {"budget_secs": 1}})))?;
+    let (conv, hw) = (unique("gh-cs"), audit_high_water()?);
+    let out = adapter.say(USER, &conv, &call("guard-call-sleep"), &unique("k"))?;
+    assert!(out.contains("tool call refused: guard echo unavailable"), "{out}");
+    assert_eq!(audit_count(hw, "call_guard_failed", "deny")?, 1);
     Ok(())
 }
