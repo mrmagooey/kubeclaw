@@ -257,6 +257,25 @@ pub fn widened_include_content(
         .collect()
 }
 
+/// True when `new_hooks` declares `kubeclaw.on_tool_call` (either spelling) and `old_hooks` (the stored manifest, if any) did
+/// not. Respelling, re-declaring and narrowing are not events: the capability only STARTS receiving tool arguments once.
+pub fn newly_declares_on_tool_call(old_hooks: Option<&[String]>, new_hooks: &[String]) -> bool {
+    use kubeclaw_store::hook_names::{declared_spelling, HookKind};
+    declared_spelling(new_hooks, HookKind::OnToolCall).is_some()
+        && !old_hooks.is_some_and(|o| declared_spelling(o, HookKind::OnToolCall).is_some())
+}
+
+/// The PUT warning for a capability that newly declares `kubeclaw.on_tool_call` (declaring it is the disclosure opt-in, D13).
+pub fn on_tool_call_warnings(name: &str, old_hooks: Option<&[String]>, new_hooks: &[String]) -> Vec<String> {
+    if newly_declares_on_tool_call(old_hooks, new_hooks) {
+        vec![format!(
+            "capability {name} now receives tool arguments: kubeclaw.on_tool_call sees every tool call's validated arguments before the approval prompt"
+        )]
+    } else {
+        Vec::new()
+    }
+}
+
 /// `[OnAttachment]` when `new` turns `by_handle` on where `old` had it off or absent (a new capability has no `old`). Disclosure only
 /// widens (the capability starts receiving large attachments by handle); turning it off or leaving it on is not an event.
 pub fn widened_by_handle(
@@ -325,7 +344,7 @@ pub fn tunnel_or_verify_credential_ids(credentials: &[String], catalog: &Catalog
         .collect()
 }
 
-/// Returns every hook name in `hooks` that is NOT one of the eighteen accepted names (the nine hooks, each as `kubeclaw/on_x` or
+/// Returns every hook name in `hooks` that is NOT one of the twenty accepted names (the ten hooks, each as `kubeclaw/on_x` or
 /// `kubeclaw.on_x`, see `kubeclaw_store::hook_names`); empty means valid. The manifest JSON Schema's own `hooks[].enum` already
 /// rejects an unknown hook; this is belt-and-braces, exercised directly by its own unit test.
 pub fn unknown_hooks(hooks: &[String]) -> Vec<String> {
@@ -752,6 +771,7 @@ pub fn hook_config_errors(
                 | HookKind::OnToolResult
                 | HookKind::OnTurnReply
                 | HookKind::OnTaskComplete
+                | HookKind::OnToolCall
         );
         if let Some(b) = c.budget_secs {
             if !budgeted {
@@ -784,13 +804,17 @@ pub fn hook_config_errors(
         if c.on_error.is_some() {
             if !matches!(
                 kind,
-                HookKind::OnTurnPre | HookKind::OnTurnReply | HookKind::OnToolResult
+                HookKind::OnTurnPre
+                    | HookKind::OnTurnReply
+                    | HookKind::OnToolResult
+                    | HookKind::OnToolCall
             ) {
                 errs.push(format!(
-                    "hook_config on_error is only allowed on {}, {} and {}, not {}",
+                    "hook_config on_error is only allowed on {}, {}, {} and {}, not {}",
                     HookKind::OnTurnPre.dotted(),
                     HookKind::OnTurnReply.dotted(),
                     HookKind::OnToolResult.dotted(),
+                    HookKind::OnToolCall.dotted(),
                     kind.dotted()
                 ));
             } else if !matches!(c.on_error.as_deref(), Some("open" | "closed")) {
@@ -1086,6 +1110,51 @@ mod tests {
     }
 
     #[test]
+    fn hook_config_on_tool_call_accepts_budget_and_on_error_only() {
+        let h = hooks(&["kubeclaw.on_tool_call"]);
+        assert!(hook_config_errors(&h, &hc(serde_json::json!({"kubeclaw.on_tool_call": {"budget_secs": 5, "on_error": "open"}}))).is_empty());
+        assert!(hook_config_errors(&hooks(&["kubeclaw/on_tool_call"]), &hc(serde_json::json!({"kubeclaw/on_tool_call": {"on_error": "closed"}}))).is_empty());
+        let bad = |v: serde_json::Value, needle: &str| {
+            let errs = hook_config_errors(&h, &hc(v.clone()));
+            assert!(errs.iter().any(|e| e.contains(needle)), "{v}: wanted {needle:?} in {errs:?}");
+        };
+        bad(serde_json::json!({"kubeclaw.on_tool_call": {"budget_secs": 0}}), "must be 1..=30");
+        bad(serde_json::json!({"kubeclaw.on_tool_call": {"budget_secs": 31}}), "must be 1..=30");
+        bad(serde_json::json!({"kubeclaw.on_tool_call": {"on_error": "close"}}), "hook_config on_error must be \"open\" or \"closed\"");
+        bad(serde_json::json!({"kubeclaw.on_tool_call": {"include_text": true}}), "include_text is only allowed on");
+        bad(serde_json::json!({"kubeclaw.on_tool_call": {"include_content": true}}), "include_content is only allowed on");
+        bad(serde_json::json!({"kubeclaw.on_tool_call": {"include_metadata": true}}), "include_metadata is only allowed on");
+        bad(serde_json::json!({"kubeclaw.on_tool_call": {"include_result": true}}), "include_result is only allowed on");
+        bad(serde_json::json!({"kubeclaw.on_tool_call": {"by_handle": true}}), "by_handle is only allowed on");
+        bad(serde_json::json!({"kubeclaw.on_tool_call": {"mime": ["image/*"]}}), "mime is only allowed on");
+        // undeclared
+        let errs = hook_config_errors(&hooks(&["kubeclaw.on_attachment"]), &hc(serde_json::json!({"kubeclaw.on_tool_call": {"on_error": "open"}})));
+        assert!(errs.iter().any(|e| e.contains("which `hooks` does not declare")), "{errs:?}");
+    }
+
+    #[test]
+    fn the_on_error_message_names_all_four_guard_hooks() {
+        let want = "hook_config on_error is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply, kubeclaw.on_tool_result and kubeclaw.on_tool_call, not kubeclaw.on_attachment";
+        let errs = hook_config_errors(&hooks(&["kubeclaw.on_attachment"]), &hc(serde_json::json!({"kubeclaw.on_attachment": {"on_error": "open"}})));
+        assert_eq!(errs, vec![want.to_string()]);
+    }
+
+    #[test]
+    fn on_tool_call_warns_only_when_newly_declared() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let new = s(&["kubeclaw.on_tool_call"]);
+        let (none, lookalike, respelled) = (s(&[]), s(&["kubeclaw.on_tool_result"]), s(&["kubeclaw/on_tool_call"]));
+        let want = vec!["capability echo now receives tool arguments: kubeclaw.on_tool_call sees every tool call's validated arguments before the approval prompt".to_string()];
+        assert_eq!(on_tool_call_warnings("echo", None, &new), want, "a new capability");
+        assert_eq!(on_tool_call_warnings("echo", Some(none.as_slice()), &new), want);
+        assert_eq!(on_tool_call_warnings("echo", Some(lookalike.as_slice()), &new), want, "a lookalike was not it");
+        assert!(on_tool_call_warnings("echo", Some(new.as_slice()), &new).is_empty(), "already declared");
+        assert!(on_tool_call_warnings("echo", Some(respelled.as_slice()), &new).is_empty(), "respelled, still declared");
+        assert!(on_tool_call_warnings("echo", Some(new.as_slice()), &none).is_empty(), "narrowing is not an event");
+        assert!(on_tool_call_warnings("echo", None, &s(&["kubeclaw.on_turn_pre"])).is_empty());
+    }
+
+    #[test]
     fn hook_config_on_error_and_include_content_rules() {
         let all = hooks(&[
             "kubeclaw.on_turn_pre",
@@ -1120,7 +1189,7 @@ mod tests {
         ] {
             one(
                 serde_json::json!({ hook: {"on_error": "closed"} }),
-                &format!("hook_config on_error is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply and kubeclaw.on_tool_result, not {shown}"),
+                &format!("hook_config on_error is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply, kubeclaw.on_tool_result and kubeclaw.on_tool_call, not {shown}"),
             );
         }
         for bad in ["close", "OPEN", "", "fail_closed"] {
@@ -1828,6 +1897,7 @@ mod tests {
             HookKind::OnTurnPost,
             HookKind::OnToolResult,
             HookKind::OnTurnReply,
+            HookKind::OnToolCall,
         ];
         for k in &kinds {
             match k {
@@ -1835,7 +1905,8 @@ mod tests {
                 | HookKind::OnTurnPre
                 | HookKind::OnTurnPost
                 | HookKind::OnToolResult
-                | HookKind::OnTurnReply => {}
+                | HookKind::OnTurnReply
+                | HookKind::OnToolCall => {}
             }
         }
         let events = [
@@ -1863,13 +1934,13 @@ mod tests {
         }
         assert_eq!(crate::task::events::TASK_COMPLETE_HOOK, hn::HookKind::OnTaskComplete);
         seen.insert(crate::task::events::TASK_COMPLETE_HOOK);
-        assert_eq!(seen.len(), 9);
+        assert_eq!(seen.len(), 10);
         assert_eq!(seen, hn::HookKind::ALL.into_iter().collect());
     }
 
-    /// The JSON schema's hooks enum lists all eighteen names and equals the Rust list.
+    /// The JSON schema's hooks enum lists all twenty names and equals the Rust list.
     #[test]
-    fn manifest_schema_hooks_enum_equals_the_eighteen_names() {
+    fn manifest_schema_hooks_enum_equals_the_twenty_names() {
         let schema: serde_json::Value = serde_json::from_str(include_str!(
             "../../../proto/schemas/manifest-capability.schema.json"
         ))
@@ -1880,12 +1951,19 @@ mod tests {
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
-        assert_eq!(in_schema.len(), 18);
+        assert_eq!(in_schema.len(), 20);
         let in_schema: std::collections::BTreeSet<&str> = in_schema.into_iter().collect();
         let known: std::collections::BTreeSet<&str> = kubeclaw_store::hook_names::all_names()
             .into_iter()
             .collect();
         assert_eq!(in_schema, known);
+        let in_config: std::collections::BTreeSet<&str> = schema["properties"]["hook_config"]["propertyNames"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(in_config, known, "hook_config propertyNames lists the same twenty names");
         for h in &known {
             let m = serde_json::json!({
                 "name": "c", "image": format!("r.example/c@sha256:{}", "0".repeat(64)),
@@ -2479,11 +2557,11 @@ mod tests {
         );
         one(
             serde_json::json!({"kubeclaw.on_attachment": {"on_error": "open"}}),
-            "hook_config on_error is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply and kubeclaw.on_tool_result, not kubeclaw.on_attachment",
+            "hook_config on_error is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply, kubeclaw.on_tool_result and kubeclaw.on_tool_call, not kubeclaw.on_attachment",
         );
         one(
             serde_json::json!({"kubeclaw/on_turn_post": {"on_error": "open"}}),
-            "hook_config on_error is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply and kubeclaw.on_tool_result, not kubeclaw.on_turn_post",
+            "hook_config on_error is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply, kubeclaw.on_tool_result and kubeclaw.on_tool_call, not kubeclaw.on_turn_post",
         );
         for (hook, shown) in [
             ("kubeclaw.on_turn_pre", "kubeclaw.on_turn_pre"),

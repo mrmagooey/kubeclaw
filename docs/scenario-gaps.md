@@ -1,0 +1,249 @@
+# Scenario gap analysis
+
+**Date:** 2026-10-30. **Tree:** `v2` @ `ab2faf76`. **Scenarios:** `docs/scenarios.md` #1-#10.
+
+One read-only Sonnet subagent traced each scenario through the code and docs. Nothing was built or run, so
+"supported" below means implemented and documented, not runtime-verified. The email analysis (#6) was done from specs
+and guides only, without reading the Rust paths. The high-severity claims marked ✔ were spot-checked against the
+source by the coordinator.
+
+Findings are classified per `foundations-not-features`: an **interface gap** is something KubeClaw core must provide; a
+**documentation gap** is an existing interface that is undocumented or hard to find; an **external system** is content
+a third party builds on KubeClaw's interfaces (reference adapters are vehicles, not products).
+
+## Summary
+
+| # | Scenario | Verdict | Top interface gap |
+|---|---|---|---|
+| 1 | Web chat, username/password | Supported via an OIDC IdP | Local accounts cannot sign in to a channel (medium; may be docs-only) |
+| 2 | Remember across sessions | Supported via a capability | Capabilities cannot see DM vs group (medium) |
+| 3 | Web search with subagents | Partial | Sequential tool calls ✔; no join for parallel tasks (medium) |
+| 4 | PDF summary | Supported ≤ native budget | Hook-derived text not retained across turns (medium) |
+| 5 | Safety review hook | Supported (`on_turn_reply`) | Guard coverage depends on grants; cannot be made mandatory (medium) |
+| 6 | Send an email | Supported via HTTP mail APIs | No credential injection for SMTP AUTH ✔ (high if SMTP is in scope) |
+| 7 | Signal | Core side done; adapter unbuilt | No retract/edit/disappearing-message events (medium) |
+| 8 | nmap scan | Partial | No argument-aware authorization ✔ (high) |
+| 9 | Failure notification | Model-only | No typed tool-failure event on the channel protocol ✔ (high) |
+| 10 | Register an MCP server | Supported for in-cluster HTTP | No OAuth for remote MCP; no stdio; no tool-drift control (medium-high) |
+
+## Cross-cutting interface gaps
+
+These recur across scenarios and are the strongest candidates for core work.
+
+1. **Argument-aware pre-call authorization (high; #8, #6).** Grants stop at `tool:<name>` /
+   `capability:<c>/<tool>`, and guard hooks never received tool arguments ✔ (`docs/specs/2026-10-22-v2-guard-hooks.md:182`; superseded by `kubeclaw.on_tool_call`, see below).
+   Core cannot enforce "this user may scan only 10.20.0.0/16" or "mail only to @example.com"; today the tool must
+   self-police and a human approver is the only platform check. Shape: an `on_tool_call` guard receiving validated
+   arguments (allow/deny/rewrite, fail-closed, before approval and spawn), or declarative manifest `arg_constraints`.
+   delivered: `kubeclaw.on_tool_call` (docs/specs/2026-10-30-v2-tool-call-guard.md; plan docs/plans/2026-10-30-v2-tool-call-guard.md)
+2. **Typed, safe failure signalling (high; #9, also #3, #8).** `CoordinatorMsg` has no tool-event frame ✔
+   (`channel.proto:288-299`); tool failures reach only the model, raw `stderr_tail` included ✔ (`turn/mod.rs:545-559`);
+   an unreachable capability silently vanishes from the tool list ✔ (`turn/tools.rs:673`); one JobRunner error kills
+   the whole turn into a generic `turn_error`. Shape: `ToolEvent{turn_id, tool, status, code, safe_message}` behind
+   `Features.tool_events`, a closed `FailureCode` vocabulary (with #142 `ToolError{UserFacing, Internal}`), and a
+   fixed context note when a granted capability is omitted for health.
+3. **Hooks cannot reach the user (medium; #9, #5, #8).** `on_tool_result`, `on_task_complete` and `on_turn_post` can
+   observe failures and outcomes but have no "notify" verdict and there is no principal-to-channel routing. Shape: a
+   `notice{text}` verdict delivered as an `ORIGIN_UNSOLICITED` End.
+4. **OAuth connect and refresh in the broker (medium-high; #6, #10).** Per-user Gmail/Graph mailboxes and remote OAuth
+   MCP servers both need a broker-held refresh token minting access tokens per request. Deferred in
+   `docs/specs/2026-10-10-v2-secret-backends.md:34,46`. Shape: an OAuth credential kind usable by catalog entries and
+   capability `upstream`.
+5. **Background work: progress, output spill, join (medium; #3, #8).** Tool Jobs have no progress channel; output over
+   8 MiB fails the task; N parallel tasks yield N follow-up turns with no barrier. Shape: a Job-side gateway endpoint for
+   progress/partial results, output spill to an attachment handle, and a `task_group` id whose follow-up fires once.
+6. **Mandatory hook coverage (medium; #5, also #8 approval).** Guards apply only to principals holding
+   `invoke capability:<name>`; a new role without it is silently unreviewed. Shape: registry `scope: "all_principals"`
+   for guard hooks, or an admin coverage report.
+7. **Conversation context for capabilities (medium; #2, #7).** `conversation_kind` is not in identity claims or hook
+   args, so a memory capability may recall private facts in group rooms. Signal-style message retraction is likewise
+   absent. Shape: an opt-in `conversation_kind` claim; an inbound `MessageRetracted{native_message_id}` that redacts the
+   stored transcript entry.
+
+## Per-scenario findings
+
+### 1. Web chat with username and password login
+
+- **Path today:** a third-party web adapter does OIDC Authorization Code + PKCE against an IdP; the ID token rides
+  `Inbound.signed_payload` and is verified on every message (`docs/channel-adapter-guide.md` §8a,
+  `reference/channel-web`). Users are auto-provisioned with no grants. Chat, streaming, history, cancel, attachments and
+  durable ack are all supported.
+- **Interface gaps:**
+  - (medium) Local accounts authenticate only to the admin API (`crates/coordinator/src/auth/local.rs:56`); no channel
+    verification scheme accepts them. Shape: a `local_session` scheme, or a supported "coordinator as OIDC issuer". If
+    an external IdP with password login (Dex, Keycloak) is the intended answer, this is a docs gap.
+  - (low) `History`/`DeleteConversation` are scoped to the adapter, not the verified principal (risk 280).
+  - (low) No per-token revoke for channel identities on logout.
+- **Docs:** no end-to-end "password web chat" recipe; nothing states that seeded local-account passwords cannot sign in
+  to a channel; §13 `adapter_attested` is written device-first.
+- **External systems:** web front end (login, sessions, refresh, logout, conversation list); OIDC IdP with password
+  login; operator role bindings and registration mode.
+
+### 2. Remembering something across sessions
+
+- **Path today:** a memory capability exposes `remember`/`forget` tools, learns the caller from the identity token
+  (`sub` is the user UUID, so memory follows linked channels), stores in its own DB/PVC (KubeClaw manages no capability
+  storage by design), recalls via `on_turn_pre` with `first_turn`, can capture via `on_turn_post`, and erases on
+  `kubeclaw/on_principal_erased`.
+- **Interface gaps:**
+  - (medium) No `conversation_kind` for capabilities (`crates/broker/src/token.rs:353-364`); see cross-cutting #7.
+  - (low) No user-initiated "forget me" that fans out `on_principal_erased`; erase is operator-only.
+  - (low) No per-principal storage quota for capabilities.
+- **Docs:** no worked memory-capability recipe (pieces across author guide §5b/5c/5h/5m); no warning that `on_turn_pre`
+  runs in group rooms; cross-channel `sub` behaviour and unlink semantics unstated.
+- **External systems:** the memory capability itself (store, tools, hooks, retention, erasure handling).
+
+### 3. Web search with subagents
+
+- **Path today:** "subagents" are a third-party orchestrator capability calling gateway `/v1/messages` and `/mcp` under
+  delegation tokens (depth cap 3, shared nested-call budget), or background tasks. Search egress via `public` catalog
+  entries or a keyed entry with a credential position. Results cite via `resource_link` → `consulted_links`.
+- **Interface gaps:**
+  - (medium) Tool calls in a turn run sequentially ✔ (`turn/mod.rs:2434-2441`). Shape: `parallel_safe` per tool plus a
+    bounded `KUBECLAW_TURN_TOOL_CONCURRENCY`, results in call order.
+  - (medium) No join for background tasks; see cross-cutting #5.
+  - (low-medium) Tool Jobs are not `/mcp` targets (risk 114), so a subagent capability cannot reuse registry tools.
+  - (low) No foreground Job concurrency cap; quotas count calls not tokens (risk 115) and per-turn counters are
+    per-replica (risk 111); no parent/child lineage in audit (risk 112).
+- **Docs:** no "subagent pattern" guide; sequential dispatch is only a code comment; no keyed-search-API recipe.
+- **External systems:** search capability or tool; researcher/orchestrator capability (copy `reference/capability-summarise`);
+  optional prompt-injection guard over search results.
+
+### 4. PDF summary
+
+- **Path today:** `application/pdf` is allow-listed (`crates/coordinator/src/blob.rs:73`); ≤ 5 MiB PDFs go natively to
+  the model if within budget (`context_window/4 − 2048`, else `DocumentTooLargeForModel`); 5-64 MiB needs a
+  `by_handle` `on_attachment` capability that fetches via `GET /v1/attachments/:handle`. Small PDFs need no external
+  system.
+- **Interface gaps:**
+  - (medium) Text returned by an `on_attachment` hook is not kept for later turns; follow-up questions lose it and a
+    large PDF is unrecoverable. Shape: `_meta["kubeclaw/retain"]` persisting capped derived text against the handle,
+    returned by `read_attachment`.
+  - (medium) The model cannot route an earlier large attachment to a by-handle capability (`read_attachment` refuses
+    large items). Shape: document handle-as-argument, or let `read_attachment` route to a by-handle capability.
+  - (low, unverified) No explicit cap or typed error on hook-returned text size.
+  - (low) No upload quota (risk 84) or resumable upload.
+- **Docs:** handle-as-tool-argument flow undocumented; recipe pieces across four specs; the two "too large" errors not
+  tied together; the 413 text names an "extraction capability" the install docs do not.
+- **External systems:** PDF extraction/OCR/summarisation capability; operator size and token configuration.
+
+### 5. Safety review stage on all chat output
+
+- **Path today:** a capability serving `kubeclaw.on_turn_reply` can deny or replace the whole reply before delivery.
+  Covered turns stream no chunks; fail-closed by default; covers inbound, scheduled and task-result turns; tool results
+  are separately guarded by `on_tool_result`; audited as `guard:<cap>` rows.
+- **Interface gaps:**
+  - (medium) Coverage depends on grants; see cross-cutting #6.
+  - (medium) Rich output (attachments, links) is not reviewed; `reply` is `""` for rich-only replies. Shape: opt-in
+    `include_rich`.
+  - (low) No ordered rewrite pipeline; two replacers yield "withheld".
+  - (low) No incremental/chunk-level review; full-reply latency is inherent.
+- **Docs:** stale "three reserved hooks" (author guide ~:1584); no admin recipe for "review all output" (wildcard
+  binding, fail-closed impact, latency); `hook_config` keys not tied to `on_turn_reply` in ADMIN-API.md.
+- **External systems:** the safety-review capability (classifier, LLM judge or rules); admin role bindings; optional
+  escalation and coverage monitoring.
+
+### 6. Sending an email
+
+*Analysed from specs and guides only.*
+
+- **Path today:** a mail tool or MCP capability wrapping an HTTP mail API (SendGrid, Gmail API, Graph) with the key
+  stamped by the broker; `requires_approval` / `approval_tools` shows the user the full args and is fail-closed;
+  per-tool grants; inbound attachments by handle; audited.
+- **Interface gaps:**
+  - (high if SMTP is in scope, else low) The broker's `tcp` entries carry no credential and do no TLS origination ✔
+    (`docs/specs/2026-10-26-v2-tcp-entries.md:30`), so SMTP AUTH puts the password in the tool. Shape: a narrow
+    `smtp` entry kind, or an explicit "mail goes via HTTP APIs" stance.
+  - (medium-high) No OAuth connect/refresh for per-user mailboxes; see cross-cutting #4.
+  - (medium) No enforced recipient restriction; see cross-cutting #1.
+  - (low-medium) Approval prompt shows handles, not what they resolve to; scheduled sends of a gated tool auto-deny
+    (`no_user`) with no queued approval.
+- **Docs:** no "send mail" recipe; tool guide tcp section does not say no credential is injected.
+- **External systems:** mail tool/capability; per-user OAuth linking service; operator SMTP relay (if SMTP); recipient
+  policy enforcement until #1 lands.
+
+### 7. Connecting via Signal
+
+- **Path today:** verified that the core side is built: `adapter_attested` (G7 option A) with fingerprints and
+  `needs_relink` on key change, link codes via `kubeclaw/link_device`, CONNECT tunnel with `credential_mode: local`,
+  `dm_only` groups, attachments both ways, presence, durable ack, `/secret` redaction, conformance suite with
+  `--scheme adapter_attested`.
+- **Interface gaps:**
+  - (medium) No inbound edit/delete/reaction/disappearing-timer events; deleted messages stay in transcript and model
+    context. See cross-cutting #7.
+  - (low) `identity relink-instance` deferred; `group_policy: members` deferred; tunnel idle (300 s) and cap (8) not
+    configurable; IPv4 only by decision.
+- **Docs:** no Signal operator walkthrough; no Signal host list for tunnel entries; retention vs deleted/disappearing
+  messages undiscussed; voice notes (`audio/aac`) undiscussed.
+- **External systems:** the Signal adapter (libsignal or signal-cli with CONNECT support); its PVC and single-writer
+  deployment; account registration; a first verified channel for link codes; optional speech-to-text capability.
+
+### 8. nmap scan of an IP range
+
+- **Path today:** operator registers the tool with `run_as`; an egress profile binds `{name, image}` to `NET_RAW`,
+  `requires_approval` and an operator-written NetworkPolicy `ipBlock`; runs as a background Job (≤ 7 days) with
+  list/cancel; follow-up turn frames output as untrusted.
+- **Interface gaps:**
+  - (high) No argument-aware authorization; see cross-cutting #1.
+  - (high) Target argument not tied to the network control: out-of-CIDR targets are silently dropped by the network,
+    not refused. Shape: #1's hook plus one profile per authorised range, or per-grant CIDR parameters.
+  - (medium) No audit of target/arguments at Job spawn; profile-bound traffic bypasses broker audit.
+  - (medium) No Job progress; 8 MiB output ceiling; see cross-cutting #5.
+  - (medium) `NET_RAW` needs a PSA `privileged` (or exempt) namespace; only `NET_RAW` allowed.
+  - (low) Profile bindings load at startup only; runtime `NET_RAW`/ping untested in e2e.
+- **Docs:** no "authorised scan" recipe; whether tool arguments are audited is unstated; PSA implication missing from the
+  tool author walkthrough.
+- **External systems:** nmap image and wrapper with target validation; scope/engagement record; operator NetworkPolicy
+  and CNI flow logs; findings store; range chunking.
+
+### 9. Notification of a failed tool or capability call
+
+- **Path today:** every tool/capability failure becomes an `isError` tool result for the model; the user learns of it
+  only from model text, or a generic `turn_error` if the turn dies. Turn-level quota refusals and fail-closed hook
+  failures are shown verbatim. Background failures are worded by a follow-up LLM turn.
+- **Interface gaps:**
+  - (high) No typed failure event; see cross-cutting #2.
+  - (high) Failure detail is unfiltered: `stderr_tail` ✔ and capability errors that may name the endpoint
+    (`capability/mod.rs:70`); #142 still open.
+  - (medium) Circuit-breaker outage is invisible ✔.
+  - (medium) One JobRunner error discards the whole batch into a generic `turn_error` (`turn/mod.rs:2480-2500`). Shape:
+    convert to a coded per-call `isError` result and continue.
+  - (medium) No stable codes for user-actionable cases (#279); hooks cannot notify (cross-cutting #3).
+  - (low-medium) Background failure wording delegated to the LLM and costs `llm_turn` quota.
+- **Docs:** adapter guide §10 does not say tool failures are model-only; no failure-mode → model-sees → user-sees
+  table; hook guides do not mention failure-observer use or its limits.
+- **External systems:** failure-notifier capability on the observer hooks; adapters rendering a tool-event frame (after
+  #2); operator alerting from `GET /admin/registry/capabilities` health and metrics.
+
+### 10. Registering a new MCP server
+
+- **Path today:** `PUT /admin/registry/capabilities/:name` (grant `admin:capabilities`); streamable HTTP client
+  (`capability/mcp.rs`), tools only, listed each turn (≤ 20 pages / 1000 tools), exposed as `<cap>__<tool>` and via
+  aggregated `/mcp`; per-tool grants and `approval_tools`; health probe and circuit breaker; unmodified servers fronted
+  by the auth sidecar (`reference/capability-auth-proxy`, no published image).
+- **Interface gaps:**
+  - (medium-high) No OAuth for remote MCP servers; see cross-cutting #4. Shape: manifest `upstream: {url, credential}`
+    with the broker supplying `Authorization`, no pod or sidecar.
+  - (medium) Per-user upstream identity for unmodified servers (#118).
+  - (medium) No stdio transport. Shape: document a stdio→HTTP bridge sidecar convention.
+  - (medium) No tool-surface change control: a server that adds or changes tools is consumed live. Shape: admin-pinned
+    `tools_allow` or listing digest with a drift event.
+  - (low) No dry-run/probe on registration; no MCP resources/prompts; per-tool grants drop hooks and the `/mcp` route.
+- **Docs:** no "register an existing MCP server" quickstart; whether `endpoint` may be an internet URL is unaddressed,
+  and doing so would send the KubeClaw identity token to a third party; unsupported transports unstated; deletion
+  ordering and stale per-tool grants unstated; tool/page caps only in code.
+- **External systems:** the MCP server and its auth sidecar; stdio bridge if needed; OAuth broker until the gap closes;
+  per-namespace NetworkPolicy; admin/CI registration tooling.
+
+## Documentation gaps common to all scenarios
+
+Every scenario lacked a single worked recipe; the needed facts are spread across `docs/capability-author-guide.md`,
+`docs/channel-adapter-guide.md`, `docs/tool-author-guide.md`, `docs/INSTALL.md`, `docs/ADMIN-API.md` and several specs.
+A "scenario recipes" section linking each scenario in `docs/scenarios.md` to its manifest fields, grants, hooks and
+operator configuration would close most of them.
+
+## Notable risks surfaced
+
+- Pointing a capability `endpoint` at an internet MCP server sends the KubeClaw identity token to that host (#10).
+- Raw tool `stderr_tail` and capability error text reach the model and may surface internals (#9).
+- A user or role created without a guard's grant silently bypasses safety review (#5).

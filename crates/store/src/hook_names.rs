@@ -2,13 +2,14 @@
 //! `kubeclaw.on_x` (the dotted alias); a manifest's `hooks[]` may declare either. Coordinator, store and the outbox all go
 //! through this module so the two spellings cannot drift apart.
 
-/// One of the eighteen-name hook family's nine hooks, independent of spelling.
+/// One of the twenty-name hook family's ten hooks, independent of spelling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum HookKind {
     OnTurnPre,
     OnTurnPost,
     OnAttachment,
     OnToolResult,
+    OnToolCall,
     OnTurnReply,
     OnPrincipalDisabled,
     OnPrincipalEnabled,
@@ -22,11 +23,12 @@ pub const SLASH_PREFIX: &str = "kubeclaw/";
 pub const DOTTED_PREFIX: &str = "kubeclaw.";
 
 impl HookKind {
-    pub const ALL: [HookKind; 9] = [
+    pub const ALL: [HookKind; 10] = [
         HookKind::OnTurnPre,
         HookKind::OnTurnPost,
         HookKind::OnAttachment,
         HookKind::OnToolResult,
+        HookKind::OnToolCall,
         HookKind::OnTurnReply,
         HookKind::OnPrincipalDisabled,
         HookKind::OnPrincipalEnabled,
@@ -41,6 +43,7 @@ impl HookKind {
             HookKind::OnTurnPost => "kubeclaw/on_turn_post",
             HookKind::OnAttachment => "kubeclaw/on_attachment",
             HookKind::OnToolResult => "kubeclaw/on_tool_result",
+            HookKind::OnToolCall => "kubeclaw/on_tool_call",
             HookKind::OnTurnReply => "kubeclaw/on_turn_reply",
             HookKind::OnPrincipalDisabled => "kubeclaw/on_principal_disabled",
             HookKind::OnPrincipalEnabled => "kubeclaw/on_principal_enabled",
@@ -56,6 +59,7 @@ impl HookKind {
             HookKind::OnTurnPost => "kubeclaw.on_turn_post",
             HookKind::OnAttachment => "kubeclaw.on_attachment",
             HookKind::OnToolResult => "kubeclaw.on_tool_result",
+            HookKind::OnToolCall => "kubeclaw.on_tool_call",
             HookKind::OnTurnReply => "kubeclaw.on_turn_reply",
             HookKind::OnPrincipalDisabled => "kubeclaw.on_principal_disabled",
             HookKind::OnPrincipalEnabled => "kubeclaw.on_principal_enabled",
@@ -87,7 +91,7 @@ pub fn canonical(name: &str) -> Option<HookKind> {
         .find(|k| k.slash() == name || k.dotted() == name)
 }
 
-/// All eighteen accepted names (dotted and slash, per kind).
+/// All twenty accepted names (dotted and slash, per kind).
 pub fn all_names() -> Vec<&'static str> {
     HookKind::ALL
         .into_iter()
@@ -95,7 +99,7 @@ pub fn all_names() -> Vec<&'static str> {
         .collect()
 }
 
-/// True for any name under either reserved prefix, whether or not it is one of the nine hooks. Used by every guard that keeps
+/// True for any name under either reserved prefix, whether or not it is one of the ten hooks. Used by every guard that keeps
 /// `kubeclaw/…` and `kubeclaw.…` tool names away from the model and the gateway.
 pub fn is_reserved_hook_prefix(name: &str) -> bool {
     name.starts_with(SLASH_PREFIX) || name.starts_with(DOTTED_PREFIX)
@@ -127,6 +131,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn on_tool_call_has_both_spellings_and_resolves_like_every_other_kind() {
+        let k = HookKind::OnToolCall;
+        assert_eq!(k.slash(), "kubeclaw/on_tool_call");
+        assert_eq!(k.dotted(), "kubeclaw.on_tool_call");
+        assert_eq!(k.spellings(), ["kubeclaw.on_tool_call", "kubeclaw/on_tool_call"]);
+        assert_eq!(canonical("kubeclaw/on_tool_call"), Some(k));
+        assert_eq!(canonical("kubeclaw.on_tool_call"), Some(k));
+        assert_eq!(canonical("kubeclaw.on_tool_calls"), None);
+        assert_eq!(canonical("on_tool_call"), None);
+        assert!(HookKind::ALL.contains(&k));
+        assert!(all_names().contains(&"kubeclaw.on_tool_call") && all_names().contains(&"kubeclaw/on_tool_call"));
+        assert!(is_reserved_hook_prefix("kubeclaw.on_tool_call"));
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(declared_spelling(&s(&["kubeclaw/on_tool_call"]), k), Some("kubeclaw/on_tool_call"));
+        assert_eq!(
+            declared_spelling(&s(&["kubeclaw/on_tool_call", "kubeclaw.on_tool_call"]), k),
+            Some("kubeclaw.on_tool_call"),
+            "dotted preferred"
+        );
+        assert_eq!(declared_spelling(&s(&["kubeclaw/on_tool_result"]), k), None, "a lookalike is not it");
+        assert_eq!(doubly_declared(&s(&["kubeclaw/on_tool_call", "kubeclaw.on_tool_call"])), vec![k]);
+        for e in ["disabled", "enabled", "erased", "tool_call", "call"] {
+            assert_ne!(HookKind::for_lifecycle_event(e), Some(k), "{e}");
+        }
+    }
+
+    #[test]
     fn canonical_maps_both_spellings_and_nothing_else() {
         for k in HookKind::ALL {
             assert_eq!(canonical(k.slash()), Some(k));
@@ -147,14 +178,14 @@ mod tests {
 
     #[test]
     fn spellings_are_the_two_prefixes_of_one_suffix() {
-        assert_eq!(all_names().len(), 18);
+        assert_eq!(all_names().len(), 20);
         for k in HookKind::ALL {
             let slash = k.slash().strip_prefix(SLASH_PREFIX).unwrap();
             let dotted = k.dotted().strip_prefix(DOTTED_PREFIX).unwrap();
             assert_eq!(slash, dotted);
         }
         let unique: std::collections::BTreeSet<_> = all_names().into_iter().collect();
-        assert_eq!(unique.len(), 18);
+        assert_eq!(unique.len(), 20);
     }
 
     #[test]
@@ -292,8 +323,8 @@ mod tests {
         );
         assert_eq!(HookKind::OnTurnReply.dotted(), "kubeclaw.on_turn_reply");
         assert_eq!(HookKind::OnTurnReply.slash(), "kubeclaw/on_turn_reply");
-        assert_eq!(HookKind::ALL.len(), 9);
-        assert_eq!(all_names().len(), 18);
+        assert_eq!(HookKind::ALL.len(), 10);
+        assert_eq!(all_names().len(), 20);
         for event in ["disabled", "enabled", "erased", "reply"] {
             assert_ne!(
                 HookKind::for_lifecycle_event(event),

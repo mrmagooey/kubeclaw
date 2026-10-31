@@ -143,15 +143,25 @@ pub fn canonical_args(args: &Value) -> String {
     out
 }
 
-pub fn render_prompt(
+pub fn render_prompt(tool: &str, canonical_args: &str, code: &str, expires_at: DateTime<Utc>, seconds: u64) -> String {
+    render_prompt_noted(tool, canonical_args, code, expires_at, seconds, None)
+}
+
+/// [`render_prompt`] plus, when a guard rewrote the arguments shown, the line `arguments were modified by guard <cap>` directly
+/// under them (docs/specs/2026-10-30-v2-tool-call-guard.md 4.6). `rewritten_by` is a validated capability name.
+pub fn render_prompt_noted(
     tool: &str,
     canonical_args: &str,
     code: &str,
     expires_at: DateTime<Utc>,
     seconds: u64,
+    rewritten_by: Option<&str>,
 ) -> String {
+    let note = rewritten_by
+        .map(|c| format!("\n{}", super::hooks::arguments_modified_note(c)))
+        .unwrap_or_default();
     format!(
-        "Approval needed: the assistant wants to run the tool {tool} with these arguments:\n{canonical_args}\n\n\
+        "Approval needed: the assistant wants to run the tool {tool} with these arguments:\n{canonical_args}{note}\n\n\
          To allow it, reply: /approve {code}\nTo refuse it, reply: /deny {code}\n\
          This request expires at {} UTC (in {seconds} seconds).",
         expires_at.format("%H:%M:%S")
@@ -525,6 +535,19 @@ mod tests {
         let want = "Approval needed: the assistant wants to run the tool mail__send with these arguments:\n{\"to\":\"a\"}\n\nTo allow it, reply: /approve AB2CD3\nTo refuse it, reply: /deny AB2CD3\nThis request expires at 03:04:05 UTC (in 120 seconds).";
         assert_eq!(got, want);
         assert!(!got.ends_with('\n'));
+    }
+
+    #[test]
+    fn a_rewrite_note_is_its_own_line_under_the_arguments() {
+        let t = chrono::DateTime::parse_from_rfc3339("2026-10-22T03:04:05Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let plain = render_prompt("mail__send", r#"{"to":"a"}"#, "AB2CD3", t, 120);
+        assert_eq!(render_prompt_noted("mail__send", r#"{"to":"a"}"#, "AB2CD3", t, 120, None), plain);
+        let noted = render_prompt_noted("mail__send", r#"{"to":"a"}"#, "AB2CD3", t, 120, Some("ga"));
+        let want = plain.replacen("{\"to\":\"a\"}\n\n", "{\"to\":\"a\"}\narguments were modified by guard ga\n\n", 1);
+        assert_ne!(want, plain, "positive control: the replacement applied");
+        assert_eq!(noted, want);
     }
 
     #[test]

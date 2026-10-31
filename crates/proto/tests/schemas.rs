@@ -2135,3 +2135,45 @@ fn uses_attachments_is_a_boolean_on_tools_and_capabilities() {
         }
     }
 }
+
+#[test]
+fn on_tool_call_args_accept_the_documented_shapes_and_refuse_drift() {
+    let ok = |v: serde_json::Value| validate(SchemaKind::HookOnToolCallArgs, &v).is_ok();
+    let base = |source: &str| json!({"tool": "t", "source": source, "turn_kind": "inbound", "arguments": {"a": 1}});
+    let with = |mut v: serde_json::Value, k: &str, val: serde_json::Value| {
+        v[k] = val;
+        v
+    };
+    assert!(ok(base("builtin")));
+    assert!(ok(base("registry")));
+    let cap = with(with(base("capability"), "capability", json!("c")), "raw_tool", json!("r"));
+    assert!(ok(cap.clone()));
+    for kind in ["inbound", "scheduled", "task_result"] {
+        assert!(ok(with(base("builtin"), "turn_kind", json!(kind))), "{kind}");
+    }
+    // each required key
+    for k in ["tool", "source", "turn_kind", "arguments"] {
+        let mut v = base("builtin");
+        v.as_object_mut().unwrap().remove(k);
+        assert!(!ok(v), "{k} is required");
+    }
+    assert!(!ok(with(base("builtin"), "source", json!("task"))), "bad source");
+    assert!(!ok(with(base("builtin"), "turn_kind", json!("nope"))), "bad turn_kind");
+    // capability / raw_tool come together, and only for source capability
+    let mut no_raw = cap.clone();
+    no_raw.as_object_mut().unwrap().remove("raw_tool");
+    assert!(!ok(no_raw), "capability without raw_tool");
+    let mut no_cap = cap;
+    no_cap.as_object_mut().unwrap().remove("capability");
+    assert!(!ok(no_cap), "raw_tool without capability");
+    assert!(!ok(base("capability")), "capability source without either");
+    for source in ["builtin", "registry"] {
+        assert!(!ok(with(base(source), "capability", json!("c"))), "{source} + capability");
+        assert!(!ok(with(base(source), "raw_tool", json!("r"))), "{source} + raw_tool");
+    }
+    assert!(!ok(with(base("builtin"), "extra", json!(1))), "extra key");
+    // `arguments` is unconstrained (clarification 2)
+    for a in [json!("s"), json!([1]), json!(null)] {
+        assert!(ok(with(base("builtin"), "arguments", a.clone())), "{a}");
+    }
+}

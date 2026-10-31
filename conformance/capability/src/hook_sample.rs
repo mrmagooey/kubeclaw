@@ -108,13 +108,26 @@ pub fn check_hook_result(r: &Value) -> Result<String, String> {
     Ok(format!("{} content block(s)", content.len()))
 }
 
-/// `check_hook_result` plus the guard verdict rules: `_meta["kubeclaw/verdict"]`, when present, is the string "deny" or "replace";
-/// "replace" only on `on_tool_result` and `on_turn_reply` and only with a non-empty text block; a valid verdict wins over `isError`.
+/// The arguments of the C17 `tools/call` for an `on_tool_call` hook: a pass-case call to a capability tool.
+pub fn sample_tool_call_arguments() -> Value {
+    json!({"tool": "echo__echo", "source": "capability", "turn_kind": "inbound",
+           "arguments": {"text": "conformance sample call"}, "capability": "echo", "raw_tool": "echo"})
+}
+
+/// Either spelling of the tool-call hook.
+pub fn is_tool_call_hook(name: &str) -> bool {
+    matches!(name, "kubeclaw/on_tool_call" | "kubeclaw.on_tool_call")
+}
+
+/// `check_hook_result` plus the guard verdict rules: `_meta["kubeclaw/verdict"]`, when present, is the string "deny", "replace" or
+/// "rewrite"; "replace" only on `on_tool_result` and `on_turn_reply` and only with a non-empty text block; "rewrite" only on
+/// `on_tool_call` and only with an object in `_meta["kubeclaw/arguments"]`; a valid verdict wins over `isError`.
 pub fn check_hook_result_for(hook: &str, r: &Value) -> Result<String, String> {
+    let guard_hook = is_turn_pre_hook(hook) || is_tool_result_hook(hook) || is_turn_reply_hook(hook) || is_tool_call_hook(hook);
     match r["_meta"].get("kubeclaw/verdict") {
         None => check_hook_result(r),
         // on a hook whose core ignores verdicts (on_attachment, on_turn_post) the key is not interpreted: the plain check applies
-        Some(_) if !(is_turn_pre_hook(hook) || is_tool_result_hook(hook) || is_turn_reply_hook(hook)) => check_hook_result(r),
+        Some(_) if !guard_hook => check_hook_result(r),
         Some(Value::String(v)) if v == "deny" => Ok("a deny verdict".to_string()),
         Some(Value::String(v)) if v == "replace" => {
             if !(is_tool_result_hook(hook) || is_turn_reply_hook(hook)) {
@@ -130,8 +143,18 @@ pub fn check_hook_result_for(hook: &str, r: &Value) -> Result<String, String> {
                 Err("`replace` needs a non-empty text block".into())
             }
         }
+        Some(Value::String(v)) if v == "rewrite" => {
+            if !is_tool_call_hook(hook) {
+                return Err("`rewrite` is valid only on kubeclaw.on_tool_call".into());
+            }
+            if r["_meta"]["kubeclaw/arguments"].is_object() {
+                Ok("a rewrite verdict with replacement arguments".to_string())
+            } else {
+                Err("`rewrite` needs an object in `_meta[\"kubeclaw/arguments\"]`".into())
+            }
+        }
         Some(other) => Err(format!(
-            "`_meta[\"kubeclaw/verdict\"]` must be \"deny\" or \"replace\", got {other}"
+            "`_meta[\"kubeclaw/verdict\"]` must be \"deny\", \"replace\" or \"rewrite\", got {other}"
         )),
     }
 }
@@ -236,6 +259,40 @@ mod tests {
         let a = sample_tool_result_arguments();
         kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnToolResultArgs, &a).unwrap();
         assert_eq!(a["source"], "capability");
+    }
+
+    #[test]
+    fn the_tool_call_sample_matches_its_args_schema_and_the_names_are_exact() {
+        let a = sample_tool_call_arguments();
+        kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnToolCallArgs, &a).unwrap();
+        assert_eq!((a["source"].as_str(), a["capability"].as_str(), a["raw_tool"].as_str()), (Some("capability"), Some("echo"), Some("echo")));
+        assert!(is_tool_call_hook("kubeclaw/on_tool_call") && is_tool_call_hook("kubeclaw.on_tool_call"));
+        for n in ["on_tool_call", "kubeclaw/on_tool_result", "kubeclaw.on_tool_calls", ""] {
+            assert!(!is_tool_call_hook(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn c17_verdict_rules_for_the_tool_call_hook() {
+        let hook = "kubeclaw.on_tool_call";
+        let meta = |m: Value| json!({"content": [], "isError": false, "_meta": m});
+        assert!(check_hook_result_for(hook, &json!({"content": []})).is_ok(), "pass");
+        assert!(check_hook_result_for(hook, &meta(json!({"kubeclaw/verdict": "deny"}))).is_ok());
+        assert!(check_hook_result_for(hook, &json!({"content": [], "isError": true, "_meta": {"kubeclaw/verdict": "deny"}})).is_ok(), "deny may accompany isError");
+        assert!(check_hook_result_for(hook, &meta(json!({"kubeclaw/verdict": "rewrite", "kubeclaw/arguments": {"text": "x"}}))).is_ok());
+        for bad in [
+            json!({"kubeclaw/verdict": "rewrite"}),
+            json!({"kubeclaw/verdict": "rewrite", "kubeclaw/arguments": ["x"]}),
+            json!({"kubeclaw/verdict": "rewrite", "kubeclaw/arguments": "x"}),
+            json!({"kubeclaw/verdict": "replace"}),
+            json!({"kubeclaw/verdict": "allow"}),
+        ] {
+            assert!(check_hook_result_for(hook, &meta(bad.clone())).is_err(), "{bad}");
+        }
+        // rewrite is invalid on every other hook, including the guards that accept deny/replace
+        for other in ["kubeclaw.on_tool_result", "kubeclaw.on_turn_reply", "kubeclaw.on_turn_pre"] {
+            assert!(check_hook_result_for(other, &meta(json!({"kubeclaw/verdict": "rewrite", "kubeclaw/arguments": {}}))).is_err(), "{other}");
+        }
     }
 
     #[test]

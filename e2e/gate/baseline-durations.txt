@@ -18,6 +18,7 @@
 109.00 attachments 10
 98.00 egress_profiles 5
 98.00 conversation_ownership 4
+96.00 guard_hooks 5
 91.00 range_egress 10
 90.00 tool_approval 6
 88.00 signed_webhook 1
@@ -30,7 +31,6 @@
 66.00 admin_port_policy 3
 62.00 egress 4
 58.00 public_egress 9
-58.00 guard_hooks 4
 57.00 netpol_probe 1
 56.00 tool_pod_small 3
 55.00 matrix 1
@@ -38,7 +38,7 @@
 54.00 capability_auth_proxy 4
 54.00 attachment_hook_contract 5
 49.00 unverified_ceiling 1
-49.00 capability_conformance 1
+49.00 capability_conformance 2
 48.00 oidc_cancel 2
 46.00 https_proxy 6
 45.00 tcp_entries 5
@@ -98,7 +98,7 @@
 1.00 docs_inbound_documents 5
 1.00 docs_https_proxy 4
 1.00 docs_hook_extensions 7
-1.00 docs_guard_hooks 4
+1.00 docs_guard_hooks 6
 1.00 docs_egress_profiles 5
 1.00 docs_document_followups 3
 1.00 docs_deferred_adapter_issues 5

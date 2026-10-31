@@ -18,6 +18,9 @@ fn assert_mentions(name: &str, doc: &str, needles: &[&str]) {
 const INCLUDE_TEXT_ERROR: &str =
     "hook_config include_text is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply and kubeclaw.on_turn_post, not {hook}";
 const ON_ERROR_ERROR: &str =
+    "hook_config on_error is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply, kubeclaw.on_tool_result and kubeclaw.on_tool_call, not {hook}";
+/// The message as the 0.1.0 reply-hook changelog entry recorded it, before `on_tool_call` joined the list.
+const ON_ERROR_ERROR_AT_REPLY_HOOK: &str =
     "hook_config on_error is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply and kubeclaw.on_tool_result, not {hook}";
 const INCLUDE_METADATA_ERROR: &str = "hook_config include_metadata is only allowed on kubeclaw.on_turn_post, not {hook}";
 const SUPERSEDED: &str = "Superseded: pre-send reply veto is `kubeclaw.on_turn_reply` (2026-10-23-v2-hook-extensions.md); covered turns do not stream.";
@@ -56,7 +59,7 @@ fn the_author_guide_documents_reply_hooks_metadata_and_the_credential_header() {
             "`kubeclaw/unknown_tool`",
             "input tokens count the repeated prefix of every call",
             "compaction summaries are not counted",
-            "the five turn-path hooks",
+            "the six turn-path hooks",
             "also receives, on a direct turn only and best effort, the user's credential token in the `x-kubeclaw-user-credentials` header",
             "`_meta[\"kubeclaw/user_services\"]`",
         ],
@@ -82,11 +85,11 @@ fn the_server_guide_has_the_hook_row_the_keys_the_policy_and_the_covered_turn_pa
             "x-kubeclaw-user-credentials",
             "`tools`, `usage` (and `tools_truncated`) only when it sets `include_metadata`",
             "`include_metadata` (boolean, default false) is for `on_turn_post` only",
-            "`budget_secs` (1 to 30) is for six hooks: the five turn-path hooks and `on_task_complete`",
+            "`budget_secs` (1 to 30) is for seven hooks: the six turn-path hooks and `on_task_complete`",
             INCLUDE_TEXT_ERROR,
             INCLUDE_METADATA_ERROR,
-            "The failure policy is fixed per hook kind except for the three guard hooks.",
-            "`on_turn_pre` (default open), `on_tool_result` (default closed) and `on_turn_reply` (default closed) take a per-capability `hook_config` `on_error`",
+            "The failure policy is fixed per hook kind except for the four guard hooks.",
+            "`on_turn_pre` (default open), `on_tool_result` (default closed), `on_turn_reply` (default closed) and `on_tool_call` (default closed) take a per-capability `hook_config` `on_error`",
             "**Covered turns.**",
             "the turn sends no `OutboundChunk` at all",
             "a principal revoked mid-turn still has its reply sent to the snapshotted reply hook",
@@ -94,6 +97,7 @@ fn the_server_guide_has_the_hook_row_the_keys_the_policy_and_the_covered_turn_pa
     );
     for stale in [
         "The failure policy is fixed per hook kind except for the two guard hooks.",
+        "except for the three guard hooks.",
         "is for the four turn-path hooks only",
     ] {
         assert!(!doc.contains(stale), "capability-server-guide.md still says: {stale}");
@@ -112,7 +116,7 @@ fn install_documents_what_hooks_can_see_and_the_covered_turn_behaviour() {
             "### Reply hooks",
             "Covered turns do not stream.",
             "a down reply guard withholds every covered reply",
-            "`on_error` is allowed on those two hooks and on `kubeclaw.on_turn_reply` only",
+            "`on_error` is allowed on those two hooks, on `kubeclaw.on_turn_reply` and on `kubeclaw.on_tool_call` only",
             "Register a manifest carrying `kubeclaw.on_turn_reply` or `include_metadata` only after the coordinator upgrade.",
         ],
     );
@@ -153,7 +157,7 @@ fn the_changelog_records_the_hook_the_keys_and_the_behaviour_changes() {
             "A turn covered by a reply hook no longer streams",
             "`StreamEvent::Usage` has a new field `output_tokens`",
             INCLUDE_TEXT_ERROR,
-            ON_ERROR_ERROR,
+            ON_ERROR_ERROR_AT_REPLY_HOOK,
             INCLUDE_METADATA_ERROR,
         ],
     );
@@ -166,8 +170,8 @@ fn the_conformance_hook_flag_accepts_on_turn_reply_in_both_spellings() {
         "capability-author-guide.md",
         &doc,
         &[
-            "[--hook kubeclaw.on_attachment|kubeclaw.on_turn_pre|kubeclaw.on_turn_post|kubeclaw.on_tool_result|kubeclaw.on_turn_reply|kubeclaw.on_task_complete]",
-            "`kubeclaw.on_tool_result`, `kubeclaw/on_tool_result`, `kubeclaw.on_turn_reply`, `kubeclaw/on_turn_reply`, `kubeclaw.on_task_complete` or `kubeclaw/on_task_complete` (nothing else; a usage error otherwise)",
+            "[--hook kubeclaw.on_attachment|kubeclaw.on_turn_pre|kubeclaw.on_turn_post|kubeclaw.on_tool_result|kubeclaw.on_turn_reply|kubeclaw.on_tool_call|kubeclaw.on_task_complete]",
+            "`kubeclaw.on_tool_result`, `kubeclaw/on_tool_result`, `kubeclaw.on_turn_reply`, `kubeclaw/on_turn_reply`, `kubeclaw.on_tool_call`, `kubeclaw/on_tool_call`, `kubeclaw.on_task_complete` or `kubeclaw/on_task_complete` (nothing else; a usage error otherwise)",
             "for `on_turn_reply` `{\"turn_kind\":\"inbound\",\"reply\":...,\"text\":...}`",
         ],
     );

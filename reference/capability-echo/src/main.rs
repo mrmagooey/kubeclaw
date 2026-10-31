@@ -195,6 +195,15 @@ const REPLY_DENY_MESSAGE: &str = "the echo guard declined this reply";
 /// never read into the tool layer; the TOKEN is never exposed, only its presence).
 const CREDENTIALS_HEADER_KEY: &str = "_echo_user_credentials_header";
 
+/// `on_tool_call` triggers (docs/specs/2026-10-30-v2-tool-call-guard.md 5): matched against every string anywhere in `arguments.arguments`.
+const GUARD_CALL_DENY: &str = "guard-call-deny";
+const GUARD_CALL_REWRITE: &str = "guard-call-rewrite";
+const GUARD_CALL_REWRITTEN: &str = "guard-call-rewritten";
+const GUARD_CALL_BAD_REWRITE: &str = "guard-call-bad-rewrite";
+const GUARD_CALL_FAIL: &str = "guard-call-fail";
+const GUARD_CALL_SLEEP: &str = "guard-call-sleep";
+const GUARD_CALL_DENY_MESSAGE: &str = "the echo call guard declined this call";
+
 /// The text a guard trigger is matched against: `on_turn_pre` -> `arguments.text`; `on_tool_result` -> every `content[].text`.
 fn guard_haystack(tool: &str, arguments: &Value) -> String {
     match tool {
@@ -208,12 +217,60 @@ fn guard_haystack(tool: &str, arguments: &Value) -> String {
             .filter_map(|b| b["text"].as_str())
             .collect::<Vec<_>>()
             .join("\n"),
+        "kubeclaw/on_tool_call" => {
+            let mut out = Vec::new();
+            strings_in(&arguments["arguments"], &mut out);
+            out.join("\n")
+        }
         _ => String::new(),
     }
 }
 
+fn strings_in(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(a) => a.iter().for_each(|x| strings_in(x, out)),
+        Value::Object(o) => o.values().for_each(|x| strings_in(x, out)),
+        _ => {}
+    }
+}
+
+/// `v` with every occurrence of the rewrite trigger inside a string replaced; keys and non-strings untouched.
+/// Not idempotent (the replacement contains the trigger), which is fine: the coordinator runs the guard once, on the model's
+/// original arguments, so rewritten text is never fed back to it.
+fn rewrite_strings(v: &Value) -> Value {
+    match v {
+        Value::String(s) => Value::String(s.replace(GUARD_CALL_REWRITE, GUARD_CALL_REWRITTEN)),
+        Value::Array(a) => Value::Array(a.iter().map(rewrite_strings).collect()),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (k.clone(), rewrite_strings(x))).collect()),
+        other => other.clone(),
+    }
+}
+
+/// `kubeclaw/on_tool_call`: a vehicle for the interface, not a policy engine. Order matters: `guard-call-bad-rewrite` does not contain
+/// `guard-call-rewrite`, and deny is checked first.
+fn on_tool_call_result(arguments: &Value) -> Value {
+    let h = guard_haystack("kubeclaw/on_tool_call", arguments);
+    if h.contains(GUARD_CALL_DENY) {
+        json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "deny", "kubeclaw/user_message": GUARD_CALL_DENY_MESSAGE}})
+    } else if h.contains(GUARD_CALL_BAD_REWRITE) {
+        // `{}` lacks every required property: schema-invalid for echo (`text` is required)
+        json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "rewrite", "kubeclaw/arguments": {}}})
+    } else if h.contains(GUARD_CALL_REWRITE) {
+        json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "rewrite", "kubeclaw/arguments": rewrite_strings(&arguments["arguments"])}})
+    } else if h.contains(GUARD_CALL_FAIL) {
+        error_result("on_tool_call: guard-call-fail requested".into())
+    } else {
+        json!({"content": [], "isError": false})
+    }
+}
+
 fn guard_sleep(tool: &str, arguments: &Value) -> Option<Duration> {
-    let needle = if tool == "kubeclaw/on_turn_reply" { REPLY_SLEEP } else { GUARD_SLEEP };
+    let needle = match tool {
+        "kubeclaw/on_turn_reply" => REPLY_SLEEP,
+        "kubeclaw/on_tool_call" => GUARD_CALL_SLEEP,
+        _ => GUARD_SLEEP,
+    };
     guard_haystack(tool, arguments)
         .contains(needle)
         .then(|| Duration::from_secs(GUARD_SLEEP_SECS))
@@ -645,6 +702,11 @@ fn slash_tools_list() -> Value {
                 "inputSchema": {"type": "object"}
             },
             {
+                "name": "kubeclaw/on_tool_call",
+                "description": "Reserved hook (tool-call guard): sees a tool call's validated arguments before the approval prompt and may pass, deny or rewrite them through `_meta[\"kubeclaw/verdict\"]`. Triggers (anywhere in the arguments): guard-call-deny (deny with a message), guard-call-rewrite (rewrite, replacing each occurrence with guard-call-rewritten), guard-call-bad-rewrite (a schema-invalid rewrite), guard-call-fail (isError, no verdict), guard-call-sleep (outlasts the budget). Never offered to the model as a callable tool.",
+                "inputSchema": {"type": "object"}
+            },
+            {
                 "name": "kubeclaw/on_turn_reply",
                 "description": "Reserved hook (hook extensions): sees the model's whole reply before the user does and may pass, deny or replace it through `_meta[\"kubeclaw/verdict\"]`. Triggers (matched against `reply`): reply-deny (deny with a message), reply-redact (replace with `[redacted by echo]`), reply-fail (isError, no verdict), reply-sleep (outlasts the budget). Never offered to the model as a callable tool.",
                 "inputSchema": {"type": "object"}
@@ -790,6 +852,7 @@ fn handle_tools_call_for(
         "kubeclaw/on_attachment" => Ok(on_attachment_result(&arguments)),
         "kubeclaw/on_tool_result" => Ok(on_tool_result_result(&arguments)),
         "kubeclaw/on_turn_reply" => Ok(on_turn_reply_result(&arguments)),
+        "kubeclaw/on_tool_call" => Ok(on_tool_call_result(&arguments)),
         other => Err(format!("unknown tool: {other}")),
     }
 }
@@ -1218,7 +1281,7 @@ async fn mcp_handler(
             return reply(StatusCode::OK, None, jsonrpc_result(id, on_attachment_by_handle(&state, delegation, &arguments).await));
         }
     }
-    if method == "tools/call" && matches!(tool, "kubeclaw/on_turn_pre" | "kubeclaw/on_tool_result" | "kubeclaw/on_turn_reply") {
+    if method == "tools/call" && matches!(tool, "kubeclaw/on_turn_pre" | "kubeclaw/on_tool_result" | "kubeclaw/on_turn_reply" | "kubeclaw/on_tool_call") {
         if let Some(d) = guard_sleep(tool, &params.get("arguments").cloned().unwrap_or(json!({}))) {
             tokio::time::sleep(d).await;
         }
@@ -1622,7 +1685,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
-        for h in ["on_turn_pre", "on_turn_post", "on_attachment", "on_tool_result", "on_principal_erased"] {
+        for h in ["on_turn_pre", "on_turn_post", "on_attachment", "on_tool_result", "on_tool_call", "on_principal_erased"] {
             for p in ["kubeclaw/", "kubeclaw."] {
                 assert!(names.contains(&format!("{p}{h}")), "{p}{h} in {names:?}");
             }
@@ -2829,6 +2892,47 @@ mod tests {
                 assert_eq!((p["isError"].as_bool(), p.get("_meta").is_none()), (Some(false), true));
             }
         }
+    }
+
+    #[test]
+    fn on_tool_call_guard_triggers_in_both_spellings() {
+        for name in ["kubeclaw/on_tool_call", "kubeclaw.on_tool_call"] {
+            let args = |t: Value| json!({"tool": "echo__echo", "source": "capability", "turn_kind": "inbound", "arguments": t, "capability": "echo", "raw_tool": "echo"});
+            let deny = call(name, args(json!({"text": "x guard-call-deny y"})));
+            assert_eq!(deny["_meta"]["kubeclaw/verdict"], "deny", "{name}");
+            assert_eq!(deny["_meta"]["kubeclaw/user_message"], "the echo call guard declined this call");
+            // the trigger is found anywhere in the arguments, nested too
+            let nested = call(name, args(json!({"a": [{"b": "guard-call-deny"}]})));
+            assert_eq!(nested["_meta"]["kubeclaw/verdict"], "deny");
+            let rw = call(name, args(json!({"text": "say guard-call-rewrite now", "n": 1, "deep": ["guard-call-rewrite"]})));
+            assert_eq!(rw["_meta"]["kubeclaw/verdict"], "rewrite");
+            assert_eq!(
+                rw["_meta"]["kubeclaw/arguments"],
+                json!({"text": "say guard-call-rewritten now", "n": 1, "deep": ["guard-call-rewritten"]}),
+                "each occurrence replaced, non-strings untouched"
+            );
+            assert_eq!(rw["isError"], false);
+            let bad = call(name, args(json!({"text": "guard-call-bad-rewrite"})));
+            assert_eq!(bad["_meta"]["kubeclaw/verdict"], "rewrite");
+            assert_eq!(bad["_meta"]["kubeclaw/arguments"], json!({}), "schema-invalid for echo (text is required)");
+            let fail = call(name, args(json!({"text": "guard-call-fail"})));
+            assert_eq!((fail["isError"].as_bool(), fail.get("_meta").is_none()), (Some(true), true));
+            for plain in [json!({"text": "harmless"}), json!({})] {
+                let p = call(name, args(plain));
+                assert_eq!((p["isError"].as_bool(), p.get("_meta").is_none()), (Some(false), true));
+            }
+            // the other hooks' triggers do not fire here
+            let other = call(name, args(json!({"text": "guard-deny guard-withhold reply-deny"})));
+            assert!(other.get("_meta").is_none());
+        }
+    }
+
+    #[test]
+    fn on_tool_call_sleep_outlasts_a_budget_and_only_for_this_hook() {
+        let a = |t: &str| json!({"arguments": {"text": t}});
+        assert_eq!(guard_sleep("kubeclaw/on_tool_call", &a("guard-call-sleep")), Some(Duration::from_secs(3)));
+        assert_eq!(guard_sleep("kubeclaw/on_tool_call", &a("nap")), None);
+        assert_eq!(guard_sleep("kubeclaw/on_turn_pre", &json!({"text": "guard-call-sleep"})), None);
     }
 
     #[test]

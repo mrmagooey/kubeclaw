@@ -87,6 +87,8 @@ async fn echo_passes_the_opt_in_hook_check_with_either_spelling() {
         "kubeclaw/on_attachment",
         "kubeclaw.on_tool_result",
         "kubeclaw/on_tool_result",
+        "kubeclaw.on_tool_call",
+        "kubeclaw/on_tool_call",
         "kubeclaw.on_turn_pre",
         "kubeclaw.on_turn_reply",
         "kubeclaw/on_turn_reply",

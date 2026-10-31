@@ -882,6 +882,61 @@ async fn a_capability_put_with_an_http_endpoint_warns_and_an_https_one_does_not(
     );
 }
 
+/// The PUT that newly declares `kubeclaw.on_tool_call` warns (response and log); a re-PUT and a respelling do not.
+/// Mutation that must make this fail: drop the `on_tool_call_warnings` extend in `put_capability_route`.
+#[tokio::test]
+async fn a_capability_put_that_newly_declares_on_tool_call_warns_and_logs_once() {
+    let log = shared_log_buf();
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:capabilities").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let put = |name: &'static str, hooks: serde_json::Value| {
+        let mut m = capability_json(name, &[]);
+        m["endpoint"] = serde_json::json!("https://tc.caps.svc.cluster.local:8443/mcp");
+        m["hooks"] = hooks;
+        client
+            .put(format!("http://{addr}/admin/registry/capabilities/{name}"))
+            .bearer_auth(&token)
+            .json(&m)
+            .send()
+    };
+    let want = serde_json::json!(["capability tcg now receives tool arguments: kubeclaw.on_tool_call sees every tool call's validated arguments before the approval prompt"]);
+    let r = put("tcg", serde_json::json!(["kubeclaw.on_tool_call"])).await.unwrap();
+    assert_eq!(r.status(), 201);
+    assert_eq!(r.json::<serde_json::Value>().await.unwrap()["warnings"], want);
+    let widened = |l: &str| l.contains("admin registry hook on_tool_call widened") && l.contains("name=tcg");
+    let lines = |log: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>| {
+        String::from_utf8_lossy(&log.lock().unwrap()).lines().filter(|l| widened(l)).count()
+    };
+    assert_eq!(lines(&log), 1, "positive control: the widening is logged on the first put");
+    // an identical re-put and a respelling are not events
+    for hooks in [serde_json::json!(["kubeclaw.on_tool_call"]), serde_json::json!(["kubeclaw/on_tool_call"])] {
+        let r = put("tcg", hooks).await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(r.json::<serde_json::Value>().await.unwrap().get("warnings").is_none());
+    }
+    assert_eq!(lines(&log), 1, "no further widening line");
+    // removing it and declaring it again IS a new declaration
+    assert_eq!(put("tcg", serde_json::json!([])).await.unwrap().status(), 200);
+    let r = put("tcg", serde_json::json!(["kubeclaw.on_tool_call"])).await.unwrap();
+    assert_eq!(r.json::<serde_json::Value>().await.unwrap()["warnings"], want);
+    assert_eq!(lines(&log), 2);
+    // hook_config members are validated through the real route
+    let mut m = capability_json("tcg2", &[]);
+    m["endpoint"] = serde_json::json!("https://tc.caps.svc.cluster.local:8443/mcp");
+    m["hooks"] = serde_json::json!(["kubeclaw.on_tool_call"]);
+    m["hook_config"] = serde_json::json!({"kubeclaw.on_tool_call": {"budget_secs": 5, "on_error": "open"}});
+    let ok = client.put(format!("http://{addr}/admin/registry/capabilities/tcg2")).bearer_auth(&token).json(&m).send().await.unwrap();
+    assert_eq!(ok.status(), 201);
+    m["name"] = serde_json::json!("tcg3");
+    m["hook_config"] = serde_json::json!({"kubeclaw.on_tool_call": {"include_text": true}});
+    let bad = client.put(format!("http://{addr}/admin/registry/capabilities/tcg3")).bearer_auth(&token).json(&m).send().await.unwrap();
+    assert_eq!(bad.status(), 400);
+}
+
 /// R3, the catalog credential-id check applied to a capability manifest --
 /// the same `validation::unknown_credential_ids` call site as the tool
 /// credential-id test above, but `validate_capability_manifest`'s own call
@@ -3318,7 +3373,7 @@ async fn capability_guard_hook_config_round_trips_and_each_violation_is_a_400() 
     };
     refused(
         put(json!(["kubeclaw.on_attachment"]), json!({"kubeclaw.on_attachment": {"on_error": "open"}})).await.unwrap(),
-        "hook_config on_error is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply and kubeclaw.on_tool_result, not kubeclaw.on_attachment",
+        "hook_config on_error is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply, kubeclaw.on_tool_result and kubeclaw.on_tool_call, not kubeclaw.on_attachment",
     ).await;
     refused(
         put(

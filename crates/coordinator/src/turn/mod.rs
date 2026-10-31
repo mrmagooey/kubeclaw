@@ -647,6 +647,7 @@ async fn approval_gate(
     name: &str,
     arguments: &serde_json::Value,
     approvals: &approval::TurnApprovals,
+    rewritten_by: Option<&str>,
 ) -> Option<serde_json::Value> {
     use approval::{Decision, Refusal};
     let via = format!("channel:{}", ctx.channel_instance);
@@ -698,7 +699,7 @@ async fn approval_gate(
     else {
         return refuse(Refusal::PromptFailed).await;
     };
-    let prompt = approval::render_prompt(name, &canon, &code, expires_at, timeout.as_secs());
+    let prompt = approval::render_prompt_noted(name, &canon, &code, expires_at, timeout.as_secs(), rewritten_by);
     let fresh = uuid::Uuid::new_v4().to_string();
     let outcome = deps
         .outbound
@@ -730,8 +731,9 @@ async fn approval_gate(
 
 /// What `run_one_tool_call` produced.
 pub(crate) enum ToolCallOutcome {
-    /// A refusal made BEFORE dispatch (task-result marker, quota, unknown tool, re-authorization, argument schema, approval):
-    /// a fixed core string with no external input, never guarded.
+    /// A refusal made BEFORE dispatch (task-result marker, quota, unknown tool, re-authorization, argument schema, `on_tool_call`
+    /// guard, approval): a fixed core string, except that an `on_tool_call` deny may append one sanitised guard message
+    /// (docs/specs/2026-10-30-v2-tool-call-guard.md 4.5). Never passed through `on_tool_result`.
     Refused(metrics::RefusalKind, serde_json::Value),
     /// Whatever dispatch returned, builtin / registry / capability results and their error mappings alike: guarded.
     Dispatched {
@@ -740,16 +742,27 @@ pub(crate) enum ToolCallOutcome {
     },
 }
 
+/// What `admit_tool_call` hands to dispatch: the tool, the arguments to dispatch with (the model's, or the one guard's rewrite of
+/// them) and the guard that rewrote them, if any.
+struct Admitted<'a> {
+    tool: &'a VisibleTool,
+    arguments: serde_json::Value,
+    rewritten_by: Option<String>,
+}
+
 /// Everything from the `TASK_RESULT_TOOL` check through the approval gate. `Ok(Err((kind, value)))` is a pre-dispatch refusal:
 /// `Platform` for the platform's own rules, `Policy` for a decision about this principal (re-authorization, the approval gate).
+#[allow(clippy::too_many_arguments)]
 async fn admit_tool_call<'a>(
     deps: &TurnDeps,
     ctx: &TurnContext,
     visible: &'a [VisibleTool],
     name: &str,
-    arguments: &serde_json::Value,
+    mut arguments: serde_json::Value,
+    tool_use_id: &str,
     approvals: &approval::TurnApprovals,
-) -> anyhow::Result<Result<&'a VisibleTool, (metrics::RefusalKind, serde_json::Value)>> {
+    guard_authz: &hooks::GuardAuthz,
+) -> anyhow::Result<Result<Admitted<'a>, (metrics::RefusalKind, serde_json::Value)>> {
     // The inert definition of the delivered-result marker (see the request build): never callable, never charged.
     if name == crate::task::TASK_RESULT_TOOL {
         return Ok(Err((
@@ -831,7 +844,7 @@ async fn admit_tool_call<'a>(
     // that satisfy its declared schema; a violation goes back to the model as a retryable tool error. Built-ins
     // validate their own arguments in `call`.
     if !matches!(tool.source, ToolSource::Builtin(_)) {
-        if let Err(message) = tool.args_check.check(name, &tool.input_schema, arguments) {
+        if let Err(message) = tool.args_check.check(name, &tool.input_schema, &arguments) {
             return Ok(Err((
                 metrics::RefusalKind::Platform,
                 serde_json::json!({
@@ -839,6 +852,45 @@ async fn admit_tool_call<'a>(
                     "isError": true,
                 }),
             )));
+        }
+    }
+
+    // docs/specs/2026-10-30-v2-tool-call-guard.md 4.2: the argument guards see the VALIDATED arguments, before the egress gate and
+    // the approval prompt. The quota above was already consumed (D15). An `Err` is infrastructure (manifest load / policy query)
+    // and fails the call like a quota DB error would.
+    let verdict = {
+        let (source, capability, raw_tool) = match &tool.source {
+            ToolSource::Builtin(_) => (hooks::ToolCallSource::Builtin, None, None),
+            ToolSource::Registry(_) => (hooks::ToolCallSource::Registry, None, None),
+            ToolSource::Capability { capability, raw_tool_name } => (
+                hooks::ToolCallSource::Capability,
+                Some(capability.name.as_str()),
+                Some(raw_tool_name.as_str()),
+            ),
+        };
+        // A guard's rewrite is untrusted: it must satisfy the tool's own input schema, and a builtin (no admission-time schema)
+        // cannot be rewritten at all. The text is never shown to anyone; the row just fails.
+        let rewrite_ok = |new: &serde_json::Value| -> Result<(), String> {
+            if matches!(tool.source, ToolSource::Builtin(_)) {
+                return Err("rewrite is not valid for a builtin tool".to_string());
+            }
+            tool.args_check
+                .check(name, &tool.input_schema, new)
+                .map_err(|_| "the rewritten arguments do not satisfy the tool's input schema".to_string())
+        };
+        let request = hooks::ToolCallRequest { tool: name, source, capability, raw_tool, tool_use_id, arguments: &arguments };
+        hooks::run_tool_call_hooks(deps, ctx, &request, guard_authz, &rewrite_ok).await?
+    };
+    let mut rewritten_by = None;
+    match verdict {
+        hooks::ToolCallVerdict::Pass => {}
+        // Fixed core text, except that a deny may carry one sanitised guard message.
+        hooks::ToolCallVerdict::Refused(text) => {
+            return Ok(Err((metrics::RefusalKind::Policy, error_result(&text))));
+        }
+        hooks::ToolCallVerdict::Rewritten { arguments: new, by } => {
+            arguments = new;
+            rewritten_by = Some(by);
         }
     }
 
@@ -865,11 +917,11 @@ async fn admit_tool_call<'a>(
         }
     }
     if approval::gated_with(&tool.source, profile_requires_approval) {
-        if let Some(blocked) = approval_gate(deps, ctx, name, arguments, approvals).await {
+        if let Some(blocked) = approval_gate(deps, ctx, name, &arguments, approvals, rewritten_by.as_deref()).await {
             return Ok(Err((metrics::RefusalKind::Policy, blocked)));
         }
     }
-    Ok(Ok(tool))
+    Ok(Ok(Admitted { tool, arguments, rewritten_by }))
 }
 
 /// The dispatch itself: returns the raw MCP result of a dispatched call (builtin, registry or capability).
@@ -1221,9 +1273,11 @@ async fn run_one_tool_call(
     resolved: &HashMap<String, String>,
     approvals: &approval::TurnApprovals,
     rich: &mut rich::TurnRichState,
+    guard_authz: &hooks::GuardAuthz,
 ) -> anyhow::Result<ToolCallOutcome> {
-    let tool = match admit_tool_call(deps, ctx, visible, name, &arguments, approvals).await? {
-        Ok(tool) => tool,
+    let Admitted { tool, arguments, rewritten_by } =
+        match admit_tool_call(deps, ctx, visible, name, arguments, tool_use_id, approvals, guard_authz).await? {
+        Ok(admitted) => admitted,
         Err((kind, refusal)) => return Ok(ToolCallOutcome::Refused(kind, refusal)),
     };
     let source = match &tool.source {
@@ -1231,7 +1285,7 @@ async fn run_one_tool_call(
         ToolSource::Registry(_) => hooks::ToolResultSource::Registry,
         ToolSource::Capability { .. } => hooks::ToolResultSource::Capability,
     };
-    let result = dispatch_tool_call(
+    let mut result = dispatch_tool_call(
         deps,
         ctx,
         tool,
@@ -1244,6 +1298,11 @@ async fn run_one_tool_call(
         rich,
     )
     .await?;
+    // The note is part of the RAW result: it leads the content before rich normalisation and before `on_tool_result` runs, so a
+    // result guard sees it. History keeps the model's original `tool_use` (it was appended before the loop).
+    if let Some(by) = &rewritten_by {
+        hooks::prepend_modified_note(&mut result, by);
+    }
     Ok(ToolCallOutcome::Dispatched { result, source })
 }
 
@@ -1277,6 +1336,7 @@ async fn call_and_guard_tool(
         resolved,
         approvals,
         &mut *rich,
+        guard_authz,
     )
     .await?
     {

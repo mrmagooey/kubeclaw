@@ -594,7 +594,7 @@ impl Ctx {
         self.fence("C18", t, "task_event", true).await
     }
 
-    /// C17 (opt-in `--hook`): the attachment, turn-pre, turn-post, tool-result, turn-reply or task-complete hook answers its built-in sample payload with a valid, non-error hook result.
+    /// C17 (opt-in `--hook`): the attachment, turn-pre, turn-post, tool-result, tool-call, turn-reply or task-complete hook answers its built-in sample payload with a valid, non-error hook result.
     pub async fn c17(&self) -> CheckResult {
         let Some(hook) = &self.hook else {
             return skip("C17", "no --hook given");
@@ -618,6 +618,8 @@ impl Ctx {
             crate::hook_sample::sample_turn_post_arguments()
         } else if crate::hook_sample::is_tool_result_hook(hook) {
             crate::hook_sample::sample_tool_result_arguments()
+        } else if crate::hook_sample::is_tool_call_hook(hook) {
+            crate::hook_sample::sample_tool_call_arguments()
         } else if crate::hook_sample::is_turn_reply_hook(hook) {
             crate::hook_sample::sample_turn_reply_arguments()
         } else {

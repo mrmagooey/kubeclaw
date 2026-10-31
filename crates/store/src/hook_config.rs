@@ -146,7 +146,7 @@ pub fn hook_config_from_db(
                 "on_error" => {
                     if !matches!(
                         canonical(&k),
-                        Some(HookKind::OnTurnPre | HookKind::OnToolResult | HookKind::OnTurnReply)
+                        Some(HookKind::OnTurnPre | HookKind::OnToolResult | HookKind::OnTurnReply | HookKind::OnToolCall)
                     ) {
                         tracing::warn!(kind, name, hook = %k, "stored hook_config on_error is not allowed on this hook; ignored");
                     } else if let serde_json::Value::String(s) = &mv {
@@ -215,6 +215,7 @@ pub fn budget_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> Dura
             | HookKind::OnTurnPost
             | HookKind::OnAttachment
             | HookKind::OnToolResult
+            | HookKind::OnToolCall
             | HookKind::OnTurnReply
             | HookKind::OnTaskComplete
     );
@@ -248,16 +249,18 @@ pub fn include_text_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -
 }
 
 /// The failure policy of `kind`'s hook (spec 3.4). `on_attachment` is fixed closed and `on_turn_post` / lifecycle hooks fixed
-/// open (a seeded value is ignored); `on_turn_pre` defaults open, `on_tool_result` and `on_turn_reply` closed. A configured value that is not
+/// open (a seeded value is ignored); `on_turn_pre` defaults open, `on_tool_result`, `on_turn_reply` and `on_tool_call` closed. A configured value that is not
 /// exactly "open" reads as closed.
 pub fn on_error_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> OnError {
     let default = match kind {
-        HookKind::OnToolResult | HookKind::OnAttachment | HookKind::OnTurnReply => OnError::Closed,
+        HookKind::OnToolResult | HookKind::OnToolCall | HookKind::OnAttachment | HookKind::OnTurnReply => {
+            OnError::Closed
+        }
         _ => OnError::Open,
     };
     if !matches!(
         kind,
-        HookKind::OnTurnPre | HookKind::OnToolResult | HookKind::OnTurnReply
+        HookKind::OnTurnPre | HookKind::OnToolResult | HookKind::OnTurnReply | HookKind::OnToolCall
     ) {
         return default;
     }
@@ -725,5 +728,32 @@ mod tests {
                 .as_deref(),
             Some("open")
         );
+    }
+
+    #[test]
+    fn on_tool_call_budget_and_on_error_follow_the_guard_rules() {
+        let c = cfg(json!({}));
+        assert_eq!(budget_for(&c, HookKind::OnToolCall), Duration::from_secs(10));
+        assert_eq!(on_error_for(&c, HookKind::OnToolCall), OnError::Closed, "closed is the default");
+        let c = cfg(json!({"kubeclaw/on_tool_call": {"budget_secs": 30, "on_error": "open"}}));
+        assert_eq!(budget_for(&c, HookKind::OnToolCall), Duration::from_secs(30));
+        assert_eq!(on_error_for(&c, HookKind::OnToolCall), OnError::Open);
+        for (stored, want) in [(99, 30), (0, 1), (-5, 1)] {
+            let c = cfg(json!({"kubeclaw.on_tool_call": {"budget_secs": stored}}));
+            assert_eq!(budget_for(&c, HookKind::OnToolCall), Duration::from_secs(want), "{stored}");
+        }
+        for bad in [json!("bogus"), json!("OPEN"), json!(true), json!(null)] {
+            let c = cfg(json!({"kubeclaw.on_tool_call": {"on_error": bad}}));
+            assert_eq!(
+                on_error_for(&c, HookKind::OnToolCall),
+                OnError::Closed,
+                "{bad}: anything but exactly open reads closed"
+            );
+        }
+        // the other members mean nothing on this hook
+        let c = cfg(json!({"kubeclaw.on_tool_call": {"include_text": true, "include_content": true, "by_handle": true}}));
+        assert!(!include_text_for(&c, HookKind::OnToolCall));
+        assert!(!include_content_for(&c, HookKind::OnToolCall));
+        assert!(!by_handle_for(&c, HookKind::OnToolCall));
     }
 }

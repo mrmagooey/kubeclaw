@@ -272,9 +272,10 @@ pub async fn insert_approval_audit(
     Ok(())
 }
 
-/// One non-pass guard outcome (guard-hooks spec 8): `allow` only for `result_replaced` and `reply_replaced`, `deny` for every other reason. The
-/// resource prefix `guard:` differs from `capability:` so no authorization-denial query misreads these rows. The hook arguments,
-/// content, message and replacement text are never written.
+/// One non-pass guard outcome (guard-hooks spec 8): `allow` only for `result_replaced`, `reply_replaced` and
+/// `call_rewritten`, `deny` for every other reason. The resource prefix `guard:` differs from `capability:` so no
+/// authorization-denial query misreads these rows. The hook arguments, content, message and replacement text are never
+/// written.
 pub async fn insert_guard_audit(
     pool: &PgPool,
     principal: Uuid,
@@ -283,7 +284,7 @@ pub async fn insert_guard_audit(
     turn_id: &str,
     via: &str,
 ) -> anyhow::Result<()> {
-    let verdict = if matches!(reason, "result_replaced" | "reply_replaced") {
+    let verdict = if matches!(reason, "result_replaced" | "reply_replaced" | "call_rewritten") {
         "allow"
     } else {
         "deny"
