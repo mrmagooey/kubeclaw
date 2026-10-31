@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use common::{
     done, grant_both, insert_channel, insert_user, result_text, seed_service, seed_user_secret,
-    tool, tool_call, turn_ctx, NoopSink, SeedService,
+    tool, tool_call, turn_ctx, NoopSink, RecordingSink, SeedService,
 };
 use kubeclaw_broker::KeyRing;
 use kubeclaw_coordinator::capability::health::{system_clock, CapabilityHealth};
@@ -143,6 +143,7 @@ async fn world(endpoint: &str, declared: &[&str], keyed: bool, grant_credential:
 struct Turn {
     deps: TurnDeps,
     llm: Arc<FakeLlm>,
+    sink: Arc<RecordingSink>,
 }
 
 fn turn(w: &World, caps: Arc<dyn kubeclaw_coordinator::CapabilityClient>) -> Turn {
@@ -150,12 +151,13 @@ fn turn(w: &World, caps: Arc<dyn kubeclaw_coordinator::CapabilityClient>) -> Tur
         tool_call("c1", "gh__lookup", json!({})),
         done(),
     ]));
-    let mut deps = common::rich_deps(w.pool.clone(), llm.clone(), caps, Arc::new(NoopSink));
+    let sink = Arc::new(RecordingSink::default());
+    let mut deps = common::rich_deps(w.pool.clone(), llm.clone(), caps, sink.clone());
     deps.services = Arc::new(ServiceContext {
         broker_base_url: BROKER.to_string(),
         ..Default::default()
     });
-    Turn { deps, llm }
+    Turn { deps, llm, sink }
 }
 
 async fn run(t: &Turn, w: &World, direct: bool) -> String {
@@ -172,6 +174,11 @@ async fn run(t: &Turn, w: &World, direct: bool) -> String {
     .expect("run_turn must not hang")
     .expect("run_turn itself must not error");
     turn_id
+}
+
+/// The typed failure codes the turn's End carried.
+fn failure_codes(t: &Turn) -> Vec<String> {
+    t.sink.last_end().rich.tool_failures.iter().map(|f| f.code.clone()).collect()
 }
 
 fn tool_text(t: &Turn) -> String {
@@ -274,6 +281,7 @@ async fn a_group_turn_never_reaches_the_capability_and_the_model_sees_needs_a_di
         "no request reaches the server"
     );
     assert_eq!(tool_text(&t), "github needs a direct conversation");
+    assert_eq!(failure_codes(&t), ["credential_required"]);
 }
 
 #[tokio::test]
@@ -290,6 +298,7 @@ async fn a_user_who_has_not_keyed_gets_the_secret_message_and_no_request() {
         tool_text(&t),
         "This needs your key for github \u{2014} in a direct message send `/secret github`"
     );
+    assert_eq!(failure_codes(&t), ["credential_required"]);
 }
 
 #[tokio::test]
@@ -303,6 +312,7 @@ async fn a_d0_deny_audits_and_sends_nothing() {
     run(&t, &w, true).await;
     assert!(requests(&server, "tools/call").await.is_empty());
     assert_eq!(tool_text(&t), "capability tool gh__lookup is not permitted to use credential(s) github for this principal");
+    assert_eq!(failure_codes(&t), ["not_permitted"], "capability D0 deny");
     let denied: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = 'credential:github' AND verdict = 'deny'")
         .fetch_one(&w.pool)
         .await
@@ -333,6 +343,7 @@ async fn a_capability_without_user_credentials_sends_no_header_and_no_meta_key()
         .get("kubeclaw/user_services")
         .is_none());
     assert_eq!(tool_text(&t), "plain");
+    assert!(failure_codes(&t).is_empty(), "positive control: a plain capability call records no failure");
 }
 
 #[tokio::test]
@@ -347,6 +358,7 @@ async fn no_broker_origin_refuses_with_not_available_and_mints_nothing() {
     run(&t, &w, true).await;
     assert!(requests(&server, "tools/call").await.is_empty());
     assert_eq!(tool_text(&t), "github is not available");
+    assert_eq!(failure_codes(&t), ["credential_required"], "no broker origin");
 }
 
 #[tokio::test]
@@ -407,6 +419,7 @@ async fn a_broker_secret_missing_body_from_the_capability_gains_the_secret_hint(
         "{}",
         tool_text(&t)
     );
+    assert_eq!(failure_codes(&t), ["credential_required"], "the broker secret_missing hint");
 }
 
 /// Review Focus 1. A fake whose every CALL fails before the capability answers: a call that reaches the client advances the
@@ -549,7 +562,7 @@ async fn hook_turn(
         broker_base_url: BROKER.to_string(),
         ..Default::default()
     });
-    let t = Turn { deps, llm };
+    let t = Turn { deps, llm, sink: Arc::new(RecordingSink::default()) };
     let mut ctx = turn_ctx(&w.pool, w.alice, CHAN, "thread-1").await;
     ctx.kind = kind;
     if direct {
