@@ -107,25 +107,41 @@ fn a_local_account_authenticates_against_the_admin_rest_surface() -> Result<()> 
     // this session can actually use the admin surface, not merely that it
     // holds a token: `GET /admin/users` is authorization-gated
     // (`require_admin_grant`), unlike `/admin/whoami`.
-    let users = client
-        .get(format!("{admin_addr}/admin/users"))
-        .bearer_auth(&token)
-        .send()
-        .context("GET /admin/users failed")?;
+    // The list is keyset-paged (`{items, next_cursor}`) and the shared
+    // cluster accumulates users, so follow the cursor rather than reading
+    // only the first page.
+    let mut usernames: Vec<String> = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..500 {
+        let mut url = format!("{admin_addr}/admin/users");
+        if let Some(c) = &cursor {
+            url.push_str(&format!("?cursor={c}"));
+        }
+        let users = client
+            .get(url)
+            .bearer_auth(&token)
+            .send()
+            .context("GET /admin/users failed")?;
+        assert!(
+            users.status().is_success(),
+            "GET /admin/users returned {} -- the seeded admin's admin:* grant must cover it",
+            users.status()
+        );
+        let users_body: serde_json::Value = users.json()?;
+        usernames.extend(
+            users_body["items"]
+                .as_array()
+                .unwrap_or_else(|| panic!("GET /admin/users did not return an items array: {users_body:?}"))
+                .iter()
+                .filter_map(|u| u["username"].as_str().map(str::to_string)),
+        );
+        match users_body["next_cursor"].as_str() {
+            Some(c) => cursor = Some(c.to_string()),
+            None => break,
+        }
+    }
     assert!(
-        users.status().is_success(),
-        "GET /admin/users returned {} -- the seeded admin's admin:* grant must cover it",
-        users.status()
-    );
-    let users_body: serde_json::Value = users.json()?;
-    let usernames: Vec<&str> = users_body["items"]
-        .as_array()
-        .unwrap_or_else(|| panic!("GET /admin/users did not return an items array: {users_body:?}"))
-        .iter()
-        .filter_map(|u| u["username"].as_str())
-        .collect();
-    assert!(
-        usernames.contains(&"e2e-local-admin"),
+        usernames.iter().any(|u| u == "e2e-local-admin"),
         "the seeded admin must appear in its own GET /admin/users: {usernames:?}"
     );
 

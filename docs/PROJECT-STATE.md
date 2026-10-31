@@ -2249,6 +2249,8 @@ Shipped: the `kubeclaw.on_tool_call` hook (both spellings), a guard that sees ev
 - A guard adds up to the largest guard budget to every tool call it guards.
 - A capability whose input schema does not compile has its arguments, and rewrites, unvalidated.
 
+Follow-up: the guard path re-loads capability manifests from the store on every tool call (final-review finding); caching or sharing one load per call would trim the latency.
+
 ## 5. What to do next
 
 ### 5a. Finish M2c (small)
