@@ -149,6 +149,16 @@ fn log_by_handle_widening(
     }
 }
 
+/// One `info` audit line per PUT that newly declares `kubeclaw.on_tool_call` (the capability starts receiving tool arguments).
+fn log_on_tool_call_widening(principal: &PrincipalId, name: &str, old_hooks: Option<&[String]>, new_hooks: &[String]) {
+    if validation::newly_declares_on_tool_call(old_hooks, new_hooks) {
+        tracing::info!(
+            admin = %principal.0, kind = "capability", name = %name, hook = "kubeclaw.on_tool_call",
+            "admin registry hook on_tool_call widened"
+        );
+    }
+}
+
 // ---------- tools ----------
 
 /// Spec §4.2: every capability a manifest's `uses` names must be registered.
@@ -676,6 +686,16 @@ pub async fn put_capability_route(
 
     guard_workload_change(&state, principal, &manifest).await?;
 
+    // The old `hooks` decide whether this PUT newly declares `kubeclaw.on_tool_call`; informational only, so a failed read is
+    // logged and read as "no old manifest" (a spurious warning is harmless, a 500 here would not be).
+    let old_hooks: Option<Vec<String>> = match registry::get_capability(&state.pool, &manifest.name).await {
+        Ok(m) => m.map(|m| m.hooks),
+        Err(e) => {
+            tracing::error!(error = ?e, capability = ?manifest.name, "reading the stored hooks for the on_tool_call warning failed");
+            None
+        }
+    };
+
     let (outcome, svc_id) =
         match registry::put_capability_with_principal(&state.pool, &manifest).await {
             Ok(o) => o,
@@ -703,8 +723,10 @@ pub async fn put_capability_route(
         state.health.reset(&manifest.name);
     }
     log_capability_put(&principal, &manifest, &outcome);
+    log_on_tool_call_widening(&principal, &manifest.name, old_hooks.as_deref(), &manifest.hooks);
     let mut warnings = validation::identity_claims_warnings(manifest.identity_claims.as_ref());
     warnings.extend(validation::endpoint_warnings(&manifest.endpoint));
+    warnings.extend(validation::on_tool_call_warnings(&manifest.name, old_hooks.as_deref(), &manifest.hooks));
     if let Some(svc_id) = svc_id {
         // The principal was created (or found) by the put itself; the default buckets are (re)ensured here (spec
         // §6.4): no bucket = unmetered. A failure is a 500 with the manifest stored, and an idempotent re-put repairs it.
