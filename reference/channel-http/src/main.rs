@@ -1338,7 +1338,6 @@ async fn post_message(
                     tool_failures,
                 } => {
                     // An error turn carries no attachments or links (it keeps its tool failures).
-                    // carries no rich extras.
                     let (attachments, consulted_links) = if error.is_some() {
                         (vec![], vec![])
                     } else {
@@ -2765,8 +2764,8 @@ mod tests {
                 Declared {
                     attachments: false,
                     consulted_links: false,
- tool_events: false,
-},
+                    tool_events: false,
+                },
                 0,
                 0,
             ),
@@ -2774,8 +2773,8 @@ mod tests {
                 Declared {
                     attachments: true,
                     consulted_links: false,
- tool_events: false,
-},
+                    tool_events: false,
+                },
                 1,
                 0,
             ),
@@ -2783,8 +2782,8 @@ mod tests {
                 Declared {
                     attachments: false,
                     consulted_links: true,
- tool_events: false,
-},
+                    tool_events: false,
+                },
                 0,
                 1,
             ),
@@ -2792,8 +2791,8 @@ mod tests {
                 Declared {
                     attachments: true,
                     consulted_links: true,
- tool_events: false,
-},
+                    tool_events: false,
+                },
                 1,
                 1,
             ),
@@ -3009,8 +3008,8 @@ mod tests {
         let declared = Declared {
             attachments: true,
             consulted_links: true,
- tool_events: false,
-};
+            tool_events: false,
+        };
         let binder = TurnBinder::default();
         // No waiter: a task follow-up (or a scheduled turn). Recorded.
         dispatch(
@@ -3114,8 +3113,8 @@ mod tests {
         let declared = Declared {
             attachments: false,
             consulted_links: false,
- tool_events: false,
-};
+            tool_events: false,
+        };
         let binder = TurnBinder::default();
         let (tx_a, mut rx_a) = mpsc::channel(4);
         let (tx_b, mut rx_b) = mpsc::channel(4);
@@ -3144,8 +3143,8 @@ mod tests {
         let declared = Declared {
             attachments: false,
             consulted_links: false,
- tool_events: false,
-};
+            tool_events: false,
+        };
         let binder = TurnBinder::default();
         let (tx_1, mut rx_1) = mpsc::channel(4);
         let (tx_2, mut rx_2) = mpsc::channel(4);
@@ -3198,8 +3197,8 @@ mod tests {
         let declared = Declared {
             attachments: false,
             consulted_links: false,
- tool_events: false,
-};
+            tool_events: false,
+        };
         let binder = TurnBinder::default();
         let (tx, mut rx) = mpsc::channel(4);
         binder.register_waiter("", "key-a", tx);
@@ -3235,8 +3234,8 @@ mod tests {
         let declared = Declared {
             attachments: false,
             consulted_links: false,
- tool_events: false,
-};
+            tool_events: false,
+        };
         let binder = TurnBinder::default();
         let (tx, mut rx) = mpsc::channel(4);
         binder.register_waiter("", "replayed", tx.clone());
@@ -3314,8 +3313,8 @@ mod tests {
         Declared {
             attachments: true,
             consulted_links: true,
- tool_events: false,
-}
+            tool_events: false,
+        }
     }
 
     fn end_in(turn: &str, conv: &str, text: &str) -> CoordinatorMsg {
