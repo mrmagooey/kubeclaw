@@ -649,7 +649,7 @@ fn classify<'a>(
     replace_ceiling: usize,
     denied: GuardReason,
     failed: GuardReason,
-    rewrite_ok: &dyn Fn(&serde_json::Value) -> Result<(), String>,
+    rewrite_ok: &(dyn Fn(&serde_json::Value) -> Result<(), String> + Sync),
 ) -> Classified<'a> {
     let mut out = Classified::default();
     for r in records {
@@ -776,7 +776,7 @@ pub enum ToolCallVerdict {
 /// against the tool's input schema (and refuses it for a builtin).
 pub fn combine_tool_call(
     records: &[HookRecord],
-    rewrite_ok: &dyn Fn(&serde_json::Value) -> Result<(), String>,
+    rewrite_ok: &(dyn Fn(&serde_json::Value) -> Result<(), String> + Sync),
 ) -> (ToolCallVerdict, Vec<GuardAudit>) {
     let mut c = classify(
         HookKind::OnToolCall,
@@ -1107,7 +1107,7 @@ pub async fn run_tool_call_hooks(
     ctx: &TurnContext,
     call: &ToolCallRequest<'_>,
     authz: &GuardAuthz,
-    rewrite_ok: &dyn Fn(&serde_json::Value) -> Result<(), String>,
+    rewrite_ok: &(dyn Fn(&serde_json::Value) -> Result<(), String> + Sync),
 ) -> anyhow::Result<ToolCallVerdict> {
     let records = run_phase(
         deps,
@@ -3740,7 +3740,7 @@ mod tests {
 
     #[test]
     fn a_rewrite_the_callback_rejects_is_that_rows_failure() {
-        let reject: &dyn Fn(&serde_json::Value) -> Result<(), String> = &|_| Err("schema".to_string());
+        let reject: &(dyn Fn(&serde_json::Value) -> Result<(), String> + Sync) = &|_| Err("schema".to_string());
         let rows = |on_error| [cr("a", HookOutcome::Ok, rw(serde_json::json!({"to": 1})), on_error)];
         let (v, a) = combine_tool_call(&rows(OnError::Closed), reject);
         assert_eq!(v, ToolCallVerdict::Refused("tool call refused: guard a unavailable".into()));
