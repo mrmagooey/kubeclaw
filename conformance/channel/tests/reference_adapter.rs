@@ -124,7 +124,11 @@ struct Seen {
 /// two `#[tokio::test]` functions below so both feature-negotiation branches
 /// of check 3 run against a real adapter process, each on its own ephemeral
 /// ports.
-async fn run_reference_adapter_conformance(declare_streaming: &str, declare_rich: &str) {
+async fn run_reference_adapter_conformance(
+    declare_streaming: &str,
+    declare_rich: &str,
+    declare_tool_events: &str,
+) {
     let adapter_bin = reference_adapter_binary();
 
     // Bound once, here, and handed straight to the suite -- never closed
@@ -287,6 +291,7 @@ async fn run_reference_adapter_conformance(declare_streaming: &str, declare_rich
         .env("KUBECLAW_CHANNEL_DECLARE_STREAMING", declare_streaming)
         .env("KUBECLAW_CHANNEL_DECLARE_ATTACHMENTS", declare_rich)
         .env("KUBECLAW_CHANNEL_DECLARE_CONSULTED_LINKS", declare_rich)
+        .env("KUBECLAW_CHANNEL_DECLARE_TOOL_EVENTS", declare_tool_events)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .kill_on_drop(true)
@@ -402,6 +407,29 @@ async fn run_reference_adapter_conformance(declare_streaming: &str, declare_rich
         );
     }
 
+    if declare_tool_events == "true" {
+        let f = done_event["tool_failures"].as_array().expect("a declared tool_events feature must render the harness's failures");
+        assert_eq!(f.len(), 2, "{done_event:#?}");
+        assert_eq!(f[0], serde_json::json!({"tool": "harness_tool", "code": "tool_error", "message": "the tool reported an error"}));
+        assert_eq!(f[1]["code"], "future_code", "an unknown code is passed through verbatim");
+        assert!(!f[1]["message"].as_str().unwrap_or_default().is_empty());
+        assert!(
+            report.passed.iter().any(|p| p == kubeclaw_conformance_channel::TOOL_EVENTS_NEGOTIATION),
+            "the advisory passes when the reply was delivered: {report:#?}"
+        );
+        assert!(
+            !report.warnings.iter().any(|w| w.check == kubeclaw_conformance_channel::TOOL_EVENTS_NEGOTIATION),
+            "no advisory warning when the reply was delivered: {report:#?}"
+        );
+    } else {
+        assert!(done_event.get("tool_failures").is_none(), "not declared: nothing rendered");
+        assert!(
+            !report.passed.iter().any(|p| p == kubeclaw_conformance_channel::TOOL_EVENTS_NEGOTIATION)
+                && !report.warnings.iter().any(|w| w.check == kubeclaw_conformance_channel::TOOL_EVENTS_NEGOTIATION),
+            "the advisory is absent when the feature is not declared"
+        );
+    }
+
     assert!(
         seen.dup_statuses.len() == 2 && seen.dup_statuses.iter().all(|s| s.is_success()),
         "{:?}",
@@ -455,7 +483,7 @@ async fn run_reference_adapter_conformance(declare_streaming: &str, declare_rich
 /// `OutboundEnd`.
 #[tokio::test(flavor = "multi_thread")]
 async fn reference_http_adapter_conforms_streaming_true() {
-    run_reference_adapter_conformance("true", "true").await;
+    run_reference_adapter_conformance("true", "true", "false").await;
 }
 
 /// Check 3, non-streaming half: the adapter declares `streaming: false`, so
@@ -464,12 +492,19 @@ async fn reference_http_adapter_conforms_streaming_true() {
 /// final message from that single message.
 #[tokio::test(flavor = "multi_thread")]
 async fn reference_http_adapter_conforms_streaming_false() {
-    run_reference_adapter_conformance("false", "true").await;
+    run_reference_adapter_conformance("false", "true", "false").await;
 }
 
 /// The old-adapter case: neither rich feature declared. The harness must send
 /// none (`rich_extras_for`), and the adapter must render none.
 #[tokio::test(flavor = "multi_thread")]
 async fn reference_http_adapter_conforms_with_the_rich_features_undeclared() {
-    run_reference_adapter_conformance("true", "false").await;
+    run_reference_adapter_conformance("true", "false", "false").await;
+}
+
+/// The typed-tool-failures vehicle: the adapter declares `tool_events`, the harness's reply End carries two failures (one
+/// with an unknown code), the adapter renders them verbatim and the advisory passes.
+#[tokio::test(flavor = "multi_thread")]
+async fn reference_http_adapter_conforms_with_tool_events_declared() {
+    run_reference_adapter_conformance("true", "true", "true").await;
 }

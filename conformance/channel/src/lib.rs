@@ -234,6 +234,32 @@ pub fn scheme_violation(scheme: Scheme, inb: &Inbound) -> Option<String> {
 pub const HARNESS_ATTACHMENT_SHA256: &str =
     "abababababababababababababababababababababababababababababababab";
 
+/// OPTIONAL advisory (not in `ALL_CHECKS`): decided only if the adapter declared `Features.tool_events`. PASSIVE like the other
+/// feature checks (the harness could still deliver a reply whose End carried `tool_failures`); it warns, never fails.
+pub const TOOL_EVENTS_NEGOTIATION: &str = "tool_events_feature_honoured";
+/// The tool name on the harness's fixture failures.
+pub const HARNESS_TOOL_NAME: &str = "harness_tool";
+
+/// The failures the harness puts on a reply's `OutboundEnd`: none unless the adapter declared `tool_events`; then one with the
+/// known code `tool_error` and one with an unknown code, which a conformant adapter renders by its message.
+pub fn tool_failures_for(f: &Features) -> Vec<kubeclaw_proto::channel::ToolFailure> {
+    if !f.tool_events {
+        return Vec::new();
+    }
+    vec![
+        kubeclaw_proto::channel::ToolFailure {
+            tool: HARNESS_TOOL_NAME.to_string(),
+            code: "tool_error".to_string(),
+            message: "the tool reported an error".to_string(),
+        },
+        kubeclaw_proto::channel::ToolFailure {
+            tool: HARNESS_TOOL_NAME.to_string(),
+            code: "future_code".to_string(),
+            message: "a message for a code this adapter does not know".to_string(),
+        },
+    ]
+}
+
 /// The extras the harness puts on a reply's `OutboundEnd`: ONLY what the
 /// adapter declared at `Register` (a conformant coordinator never sends an
 /// undeclared extra), pure so its own unit test pins that.
@@ -1063,7 +1089,7 @@ async fn handle_inbound(
             error: None,
             consulted_links,
             conversation_ref: inb.conversation_ref.clone(),
-            tool_failures: Vec::new(),
+            tool_failures: tool_failures_for(declared),
             inbound_consumed_secret: false,
         }))))
         .await
@@ -1083,6 +1109,16 @@ async fn handle_inbound(
             s.report.fail(
                 check,
                 "the coordinator->channel stream closed while delivering the reply",
+            );
+        }
+    }
+    if declared.tool_events {
+        if ok {
+            s.report.pass(TOOL_EVENTS_NEGOTIATION);
+        } else {
+            s.report.warn(
+                TOOL_EVENTS_NEGOTIATION,
+                "the coordinator->channel stream closed while delivering a reply that carried tool_failures",
             );
         }
     }
@@ -1872,5 +1908,16 @@ mod rich_tests {
             CONSULTED_LINKS_NEGOTIATION,
             "consulted_links_feature_honoured"
         );
+    }
+
+    #[test]
+    fn the_harness_sends_tool_failures_only_to_an_adapter_that_declared_tool_events() {
+        assert!(tool_failures_for(&Features::default()).is_empty());
+        let f = tool_failures_for(&Features { tool_events: true, ..Default::default() });
+        assert_eq!(f.len(), 2);
+        assert_eq!((f[0].tool.as_str(), f[0].code.as_str(), f[0].message.as_str()), (HARNESS_TOOL_NAME, "tool_error", "the tool reported an error"));
+        assert_eq!((f[1].tool.as_str(), f[1].code.as_str()), (HARNESS_TOOL_NAME, "future_code"), "an unknown code, on purpose");
+        assert!(!f[1].message.is_empty());
+        assert_eq!(TOOL_EVENTS_NEGOTIATION, "tool_events_feature_honoured");
     }
 }
