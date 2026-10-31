@@ -436,8 +436,9 @@ impl RegistryOutboundSink {
         })
     }
 
-    /// (spec §6.3); it keeps `tool_failures`. The declared `Features` gate (`apply_features`) is applied separately, at send time.
-    /// (spec §6.3). The declared `Features` gate (`apply_features`) is applied separately, at send time.
+    /// Builds the End with its rich content intact. An error end drops attachments and links whatever the caller passed
+    /// (spec §6.3) but keeps `tool_failures`. The declared `Features` gate (`apply_features`) is applied separately, at
+    /// send time.
     fn shape_end(
         turn_id: &str,
         text: &str,
