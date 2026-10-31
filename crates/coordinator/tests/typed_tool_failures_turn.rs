@@ -11,7 +11,7 @@ use common::{done, grant_both, insert_channel, insert_tool, insert_user, rich_de
 use kubeclaw_coordinator::capability::ErrorClass;
 use kubeclaw_coordinator::jobs::JobResult;
 use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
-use kubeclaw_coordinator::turn::tools::{BuiltinTool, CallMeta};
+use kubeclaw_coordinator::turn::tools::{BuiltinTool, CallMeta, ToolError};
 use kubeclaw_coordinator::{run_turn, CallResult, FakeCapability, FakeJobRunner, McpTool, RouteOutcome, TurnContext, TurnDeps};
 use kubeclaw_store::PrincipalId;
 use serde_json::{json, Value};
@@ -601,4 +601,113 @@ async fn a_turn_whose_tool_result_row_cannot_be_persisted_still_carries_the_fail
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM message WHERE role = 'tool'").fetch_one(&w.pool).await.unwrap();
     assert_eq!(rows, 0, "control: no tool row was persisted, so the fault really hit the insert");
     assert_eq!(wire_pairs(&end), vec![p("reg", "tool_error")], "the failure recorded before the persist survives the error End");
+}
+
+// ---------- model-facing text ----------
+
+/// A builtin that returns a marked (user-facing) error, and one that returns an internal one.
+struct Faulty(&'static str);
+#[async_trait::async_trait]
+impl BuiltinTool for Faulty {
+    fn name(&self) -> &'static str {
+        self.0
+    }
+    fn description(&self) -> &'static str {
+        "faulty"
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+    async fn call(&self, _c: &TurnContext, _a: Value, _m: CallMeta) -> anyhow::Result<Value> {
+        match self.0 {
+            "marked" => Err(ToolError::user_facing("no such schedule in this conversation")),
+            // an internal error whose text must never reach the model
+            _ => Err(anyhow::anyhow!("error returned from database: password authentication failed for user \"kubeclaw_secret\"")),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_builtins_marked_error_is_kept_and_an_internal_one_is_opaque_logged_and_classified() {
+    let log = common::shared_log_buf();
+    let script = vec![batch(vec![call("c1", "marked", json!({})), call("c2", "internal", json!({}))]), done()];
+    let w = world_with(script, empty_cap(), HashMap::new(), |d| {
+        d.builtins = vec![Arc::new(Faulty("marked")), Arc::new(Faulty("internal"))];
+    })
+    .await;
+    for t in ["tool:marked", "tool:internal"] {
+        grant_both(&w.pool, &w.alice, CHAN, t).await;
+    }
+    run(&w).await.unwrap();
+    let req = &w.llm.requests()[1];
+    assert_eq!(common::result_text(req, "c1"), "no such schedule in this conversation", "a marked error stays visible");
+    assert_eq!(common::result_text(req, "c2"), "built-in tool internal failed: internal error", "an unmarked one is opaque");
+    assert!(!common::result_text(req, "c2").contains("kubeclaw_secret"));
+    assert_eq!(pairs(&w.sink.last_end()), vec![p("marked", "tool_error"), p("internal", "internal_error")]);
+    let logged = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+    assert!(
+        logged.contains("built-in tool call failed") && logged.contains("kubeclaw_secret"),
+        "the full internal error stays in the log (positive control that the probe sees it)"
+    );
+}
+
+#[tokio::test]
+async fn a_capability_error_reaches_the_model_as_a_code_and_never_names_the_endpoint() {
+    // The fake's own error text names its endpoint (`http://mail.test/mcp`): the probe for "never the endpoint".
+    for (class, status, token) in [
+        (ErrorClass::ConnectRefused, None, "connect_refused"),
+        (ErrorClass::Http5xx, Some(503), "http_503"),
+        (ErrorClass::Http4xx, Some(403), "http_403"),
+        (ErrorClass::McpError, None, "mcp_error"),
+    ] {
+        let cap = FakeCapability::new(vec![peek_tool()], HashMap::new());
+        cap.set_call_error(Some((class, status)));
+        let w = world(vec![batch(vec![call("c1", "mail__peek", json!({}))]), done()], cap, HashMap::new()).await;
+        run(&w).await.unwrap();
+        let text = common::result_text(&w.llm.requests()[1], "c1");
+        assert_eq!(text, format!("capability tool mail__peek failed: {token}"), "{class:?}");
+        assert!(!text.contains("mail.test") && !text.contains("http://"), "no endpoint: {text}");
+    }
+    // an untyped error is `error`
+    let cap = FakeCapability::new(vec![peek_tool()], HashMap::new()); // no canned result: an untyped transport error
+    let w = world(vec![batch(vec![call("c1", "mail__peek", json!({}))]), done()], cap, HashMap::new()).await;
+    run(&w).await.unwrap();
+    assert_eq!(common::result_text(&w.llm.requests()[1], "c1"), "capability tool mail__peek failed: error");
+}
+
+#[tokio::test]
+async fn a_capabilitys_own_jsonrpc_error_message_is_kept_but_never_the_endpoint() {
+    for (class, status, token) in [
+        (ErrorClass::McpError, None, "mcp_error"),
+        (ErrorClass::Http4xx, Some(403), "http_403"),
+    ] {
+        let cap = FakeCapability::new(vec![peek_tool()], HashMap::new());
+        cap.set_call_error(Some((class, status)));
+        cap.set_call_rpc_message(Some("forbidden for this user"));
+        let w = world(vec![batch(vec![call("c1", "mail__peek", json!({}))]), done()], cap, HashMap::new()).await;
+        run(&w).await.unwrap();
+        let text = common::result_text(&w.llm.requests()[1], "c1");
+        assert_eq!(text, format!("capability tool mail__peek failed: {token}: forbidden for this user"), "{class:?}");
+        assert!(!text.contains("mail.test") && !text.contains("http://"), "no endpoint: {text}");
+    }
+}
+
+// ---------- the per-call JobRunner error ----------
+
+#[tokio::test]
+async fn a_job_runner_err_mid_batch_fails_only_that_call_and_the_turn_continues() {
+    // `reg` has no canned result, so `FakeJobRunner::run` returns `Err` for it; `victim` is canned ok and comes AFTER it.
+    let canned = HashMap::from([("victim".to_string(), ok_job())]);
+    let script = vec![batch(vec![call("c1", "reg", json!({})), call("c2", "victim", json!({}))]), done()];
+    let w = world(script, empty_cap(), canned).await;
+    run(&w).await.unwrap();
+    let end = w.sink.last_end();
+    assert_eq!(end.error, None, "the turn ends successfully");
+    assert_eq!(end.text, "done");
+    let req = &w.llm.requests()[1];
+    let failed = common::result_block(req, "c1");
+    assert_eq!(failed["content"], "the tool could not be run");
+    assert_eq!(failed["is_error"], true);
+    assert!(common::result_text(req, "c2").contains("job-ok"), "the other call's REAL result was persisted");
+    assert_eq!(pairs(&end), vec![p("reg", "tool_unavailable")]);
 }

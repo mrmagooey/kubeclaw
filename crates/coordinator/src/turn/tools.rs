@@ -59,6 +59,45 @@ pub struct MediaCtx<'a> {
     pub window: u32,
 }
 
+/// A built-in tool error whose message is meant for the MODEL (an argument or permission message, `no such schedule in this
+/// conversation`). The built-in `Err` arm in `dispatch_tool_call` detects it by downcast and shows it; every other error a
+/// built-in returns (sqlx text and the like) becomes `built-in tool {name} failed: internal error` and is logged
+/// (PROJECT-STATE #142, docs/specs/2026-10-30-v2-typed-tool-failures.md D7). The trait signature is unchanged.
+#[derive(Debug)]
+pub struct ToolError(String);
+
+impl ToolError {
+    /// The marked error to return (as `anyhow::Error`) from `BuiltinTool::call`.
+    pub fn user_facing(message: impl Into<String>) -> anyhow::Error {
+        anyhow::Error::new(ToolError(message.into()))
+    }
+}
+
+impl std::fmt::Display for ToolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ToolError {}
+
+/// A marked `anyhow::Error`: `user_err!("x {y}")` (format literal) or `user_err!(EXPR)` (anything `Into<String>`).
+macro_rules! user_err {
+    ($fmt:literal $(, $($arg:tt)*)?) => {
+        $crate::turn::tools::ToolError::user_facing(format!($fmt $(, $($arg)*)?))
+    };
+    ($msg:expr $(,)?) => {
+        $crate::turn::tools::ToolError::user_facing($msg)
+    };
+}
+/// `anyhow::bail!` for a model-facing built-in error.
+macro_rules! user_bail {
+    ($($t:tt)*) => {
+        return Err($crate::turn::tools::user_err!($($t)*))
+    };
+}
+pub(crate) use {user_bail, user_err};
+
 /// A coordinator built-in tool (architecture §7 step 6 amendment):
 /// `kubeclaw/schedule_turn` is never a `tool_manifest` row -- that schema
 /// rejects `/` in names -- but the model must still be able to see and call
@@ -1290,6 +1329,31 @@ mod tool_name_tests {
     fn length_counts_bytes_but_only_ascii_passes_so_it_equals_chars() {
         // A multi-byte char is rejected on the charset, never admitted by a char-vs-byte miscount.
         assert!(!ok(&"\u{e9}".repeat(10)));
+    }
+}
+
+#[cfg(test)]
+mod tool_error_tests {
+    #[test]
+    fn tool_error_is_marked_by_downcast_even_through_context_and_plain_errors_are_not() {
+        use super::ToolError;
+        let marked = ToolError::user_facing("no such schedule in this conversation");
+        assert_eq!(marked.to_string(), "no such schedule in this conversation");
+        assert!(marked.downcast_ref::<ToolError>().is_some());
+        let wrapped = marked.context("while cancelling");
+        assert!(wrapped.downcast_ref::<ToolError>().is_some(), "the marker survives .context()");
+        let plain = anyhow::anyhow!("no such schedule in this conversation");
+        assert!(plain.downcast_ref::<ToolError>().is_none(), "the same text WITHOUT the marker is opaque");
+        let sqlx_err = anyhow::Error::new(sqlx::Error::PoolClosed);
+        assert!(sqlx_err.downcast_ref::<ToolError>().is_none());
+        // the macros
+        fn lit(y: u32) -> anyhow::Result<()> {
+            super::user_bail!("bad value {y}")
+        }
+        assert_eq!(lit(7).unwrap_err().to_string(), "bad value 7");
+        const FIXED: &str = "fixed text";
+        let e = super::user_err!(FIXED);
+        assert!(e.downcast_ref::<ToolError>().is_some() && e.to_string() == "fixed text");
     }
 }
 

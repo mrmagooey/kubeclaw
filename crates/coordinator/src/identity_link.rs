@@ -9,6 +9,7 @@ use kubeclaw_store::{ChannelInstanceId, PrincipalId, Verification};
 use sqlx::PgPool;
 use std::sync::Arc;
 use uuid::Uuid;
+use crate::turn::tools::user_bail;
 
 pub const LINK_DEVICE_TOOL: &str = "kubeclaw/link_device";
 const GENERIC_REFUSAL: &str = "this device identity cannot be linked";
@@ -125,7 +126,7 @@ impl BuiltinTool for LinkDeviceBuiltin {
                 &via,
             )
             .await;
-            anyhow::bail!("this tool is not available on this channel");
+            user_bail!("this tool is not available on this channel");
         }
         // Only a human requester may link a device (a service principal is refused like a missing grant).
         let human: bool = sqlx::query_scalar(
@@ -143,7 +144,7 @@ impl BuiltinTool for LinkDeviceBuiltin {
                 &via,
             )
             .await;
-            anyhow::bail!("not permitted");
+            user_bail!("not permitted");
         }
         // (2) The CALLING channel's ceiling applies.
         let allowed = self
@@ -165,7 +166,7 @@ impl BuiltinTool for LinkDeviceBuiltin {
                 &via,
             )
             .await;
-            anyhow::bail!("not permitted");
+            user_bail!("not permitted");
         }
         // (3) Arguments. Every malformed / unknown / ineligible case shares ONE message (no oracle).
         let instance = arguments
@@ -177,27 +178,27 @@ impl BuiltinTool for LinkDeviceBuiltin {
             .and_then(|v| v.as_str())
             .unwrap_or("");
         if !declared_identity_ok(native) {
-            anyhow::bail!(GENERIC_REFUSAL);
+            user_bail!(GENERIC_REFUSAL);
         }
         if !matches!(
             kubeclaw_store::channel_verification(&self.pool, instance).await,
             Ok(Verification::None | Verification::AdapterAttested)
         ) {
-            anyhow::bail!(GENERIC_REFUSAL);
+            user_bail!(GENERIC_REFUSAL);
         }
         // Caps first: a cap refusal must not depend on link state (no oracle).
         if link_code::caps_exceeded(&self.pool, requester)
             .await?
             .is_some()
         {
-            anyhow::bail!(TOO_MANY_MESSAGE);
+            user_bail!(TOO_MANY_MESSAGE);
         }
         // (4) Already linked (other than the requester's own flagged row): the same generic refusal.
         match kubeclaw_store::identity::get_row(&self.pool, &format!("channel:{instance}"), native)
             .await?
         {
             Some(row) if !(row.needs_relink && row.user_id == requester) => {
-                anyhow::bail!(GENERIC_REFUSAL)
+                user_bail!(GENERIC_REFUSAL)
             }
             _ => {}
         }
@@ -213,7 +214,7 @@ impl BuiltinTool for LinkDeviceBuiltin {
         {
             Ok(c) => c,
             Err(IssueError::TooManyLive | IssueError::RateLimited) => {
-                anyhow::bail!(TOO_MANY_MESSAGE)
+                user_bail!(TOO_MANY_MESSAGE)
             }
         };
         // (6) Audit (never the code) and reply.

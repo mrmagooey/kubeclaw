@@ -15,6 +15,7 @@ pub const LIST_TASKS_TOOL: &str = "kubeclaw/list_tasks";
 pub const CANCEL_TASK_TOOL: &str = "kubeclaw/cancel_task";
 // One limit and one clipper for every model-facing list (G2's schedule tools and these).
 use crate::schedule::lifecycle::clip;
+use crate::turn::tools::{user_bail, user_err};
 pub use crate::schedule::lifecycle::{MODEL_LIST_MAX, MODEL_TEXT_MAX_CHARS};
 
 const LIST_DESCRIPTION: &str = "List the background tasks (capability tasks and background tool Jobs) started in THIS conversation (at most 50; running ones first, \
@@ -133,9 +134,9 @@ impl BuiltinTool for CancelTaskBuiltin {
         _meta: CallMeta,
     ) -> anyhow::Result<serde_json::Value> {
         let args: CancelArgs = serde_json::from_value(arguments)
-            .map_err(|e| anyhow::anyhow!("{CANCEL_TASK_TOOL}: invalid arguments: {e}"))?;
+            .map_err(|e| user_err!("{CANCEL_TASK_TOOL}: invalid arguments: {e}"))?;
         let id = TaskId(uuid::Uuid::parse_str(&args.task_id).map_err(|_| {
-            anyhow::anyhow!("{CANCEL_TASK_TOOL}: invalid arguments: task_id must be a UUID")
+            user_err!("{CANCEL_TASK_TOOL}: invalid arguments: task_id must be a UUID")
         })?);
         let outcome = task::cancel_owned_task(
             &self.pool,
@@ -167,7 +168,7 @@ impl BuiltinTool for CancelTaskBuiltin {
             CancelTaskOutcome::AlreadyFinished(status) => Ok(serde_json::json!({
                 "task_id": id.0.to_string(), "status": status.as_str(), "already_finished": true,
             })),
-            CancelTaskOutcome::NotFound => anyhow::bail!(NO_SUCH_TASK),
+            CancelTaskOutcome::NotFound => user_bail!(NO_SUCH_TASK),
         }
     }
 }

@@ -30,6 +30,7 @@ use super::writer::{SecretWriteError, SecretWriter};
 use super::BackendKind;
 use crate::turn::tools::{BuiltinTool, CallMeta};
 use crate::turn::TurnContext;
+use crate::turn::tools::{user_bail, user_err};
 
 pub const SERVICES_LIST_TOOL: &str = "kubeclaw/services_list";
 pub const SERVICE_ADD_TOOL: &str = "kubeclaw/service_add";
@@ -59,7 +60,7 @@ impl<T, E: std::fmt::Display> Fixed<T> for Result<T, E> {
     fn fixed(self, what: &'static str) -> anyhow::Result<T> {
         self.map_err(|e| {
             tracing::error!(error = %e, what, "service tool failed");
-            anyhow::anyhow!(TEMP_UNAVAILABLE)
+            user_err!(TEMP_UNAVAILABLE)
         })
     }
 }
@@ -166,7 +167,7 @@ impl ServiceDeleter for LifecycleDeleter {
             }
             Err(LifecycleError::Store(m)) => {
                 tracing::error!(error = %m, service = %id, "deleting a service failed before it was marked");
-                anyhow::bail!("deleting the service failed")
+                user_bail!("deleting the service failed")
             }
         }
     }
@@ -247,13 +248,13 @@ impl UserServicesCtx {
     /// DIRECT and an enabled human; every tool starts here.
     async fn gate(&self, ctx: &TurnContext) -> anyhow::Result<()> {
         if !turn_is_direct(ctx) {
-            anyhow::bail!(NEEDS_DIRECT);
+            user_bail!(NEEDS_DIRECT);
         }
         if !user_is_enabled_human(&self.pool, ctx.principal.0)
             .await
             .fixed("checking the user")?
         {
-            anyhow::bail!(NOT_PERMITTED);
+            user_bail!(NOT_PERMITTED);
         }
         Ok(())
     }
@@ -406,13 +407,13 @@ this direct chat to see where the key would go, then send it; never ask them to 
         let c = &self.0;
         c.gate(ctx).await?;
         let args: AddArgs =
-            serde_json::from_value(arguments).map_err(|_| anyhow::anyhow!(BAD_ARGS))?;
+            serde_json::from_value(arguments).map_err(|_| user_err!(BAD_ARGS))?;
         let user = ctx.principal.0;
         // P10: no boundary policy, no user-created services, whatever the grants say.
         let Some(sp) = c.service_policy.as_deref() else {
             c.audit(ctx, "deny", "service:add", "refused;reason=policy_absent")
                 .await;
-            anyhow::bail!(POLICY_ABSENT);
+            user_bail!(POLICY_ABSENT);
         };
         // The key for a user service can only live in a writable backend; on `file` it could never be stored.
         if c.backend == BackendKind::File {
@@ -423,7 +424,7 @@ this direct chat to see where the key would go, then send it; never ask them to 
                 "refused;reason=backend_read_only",
             )
             .await;
-            anyhow::bail!(CANNOT_STORE_KEYS);
+            user_bail!(CANNOT_STORE_KEYS);
         }
         let create = c.holds(ctx, "services:create_own").await?;
         let propose = if create {
@@ -434,25 +435,25 @@ this direct chat to see where the key would go, then send it; never ask them to 
         let Some(mode) = mode_for(create, propose, true) else {
             c.audit(ctx, "deny", "service:add", "refused;reason=no_mode_grant")
                 .await;
-            anyhow::bail!(NOT_PERMITTED);
+            user_bail!(NOT_PERMITTED);
         };
         match names::user_name_refusal(&c.pool, &c.catalog, user, &args.name)
             .await
             .fixed("checking the service name")?
         {
             None => {}
-            Some(NameRefusal::Invalid) => anyhow::bail!(BAD_NAME),
-            Some(_) => anyhow::bail!(NAME_TAKEN),
+            Some(NameRefusal::Invalid) => user_bail!(BAD_NAME),
+            Some(_) => user_bail!(NAME_TAKEN),
         }
-        let target = parse_user_service_url(&args.url, sp).map_err(|m| anyhow::anyhow!(m))?;
-        let position = service_spec::parse_auth(&args.auth).map_err(|m| anyhow::anyhow!(m))?;
+        let target = parse_user_service_url(&args.url, sp).map_err(|m| user_err!(m))?;
+        let position = service_spec::parse_auth(&args.auth).map_err(|m| user_err!(m))?;
         let max = i64::from(sp.max_services_per_user);
         if service::count_user_services(&c.pool, user)
             .await
             .fixed("counting services")?
             >= max
         {
-            anyhow::bail!(TOO_MANY);
+            user_bail!(TOO_MANY);
         }
         let new = build_new_service(user, ctx, &args.name, &target, &position, mode)
             .fixed("building the service")?;
@@ -462,11 +463,11 @@ this direct chat to see where the key would go, then send it; never ask them to 
         let row = match service::insert_service(&c.pool, &new).await {
             Ok(r) => r,
             // Unique (owner, name) or the operator/user exclusion trigger (migration 0035): the same friendly refusal.
-            Err(StoreError::Conflict) => anyhow::bail!(NAME_TAKEN),
-            Err(StoreError::UnknownOwner) => anyhow::bail!(NOT_PERMITTED),
+            Err(StoreError::Conflict) => user_bail!(NAME_TAKEN),
+            Err(StoreError::UnknownOwner) => user_bail!(NOT_PERMITTED),
             Err(e) => {
                 tracing::error!(error = %e, "creating a user service failed");
-                anyhow::bail!("creating the service failed");
+                user_bail!("creating the service failed");
             }
         };
         // Concurrent adds could both pass the count above. Re-count after the insert; over the cap, remove THIS call's own row only
@@ -480,9 +481,9 @@ this direct chat to see where the key would go, then send it; never ask them to 
         {
             if let Err(e) = service::delete_service_row(&c.pool, row.id).await {
                 tracing::error!(error = %e, service = %row.id, "removing a service that exceeded the per-user maximum failed");
-                anyhow::bail!(TEMP_UNAVAILABLE);
+                user_bail!(TEMP_UNAVAILABLE);
             }
-            anyhow::bail!(TOO_MANY);
+            user_bail!(TOO_MANY);
         }
         c.audit(
             ctx,
@@ -556,9 +557,9 @@ user's stored key for it. Argument: name."
         let c = &self.0;
         c.gate(ctx).await?;
         let args: RemoveArgs = serde_json::from_value(arguments)
-            .map_err(|_| anyhow::anyhow!("invalid arguments: expected {{name}}"))?;
+            .map_err(|_| user_err!("invalid arguments: expected {{name}}"))?;
         if !valid_service_name(&args.name) {
-            anyhow::bail!(BAD_NAME);
+            user_bail!(BAD_NAME);
         }
         let user = ctx.principal.0;
         // Own service first.
@@ -567,7 +568,7 @@ user's stored key for it. Argument: name."
             .fixed("looking up the service")?
         {
             if own.owner_user_id != Some(user) {
-                anyhow::bail!(NO_SUCH);
+                user_bail!(NO_SUCH);
             }
             let outcome = c
                 .deleter
@@ -609,7 +610,7 @@ user's stored key for it. Argument: name."
                 // `ReadOnlyBackend` (file backend) means nothing can be stored there: nothing to delete, carry on.
                 match c.writer.delete(Some(user), &key).await {
                     Ok(()) | Err(SecretWriteError::ReadOnlyBackend) => {}
-                    Err(_) => anyhow::bail!("removing the key failed; try again later"),
+                    Err(_) => user_bail!("removing the key failed; try again later"),
                 }
                 secret_meta::delete_secret_meta(&c.pool, Some(user), &key)
                     .await
@@ -626,7 +627,7 @@ user's stored key for it. Argument: name."
                 }));
             }
         }
-        anyhow::bail!(NO_SUCH)
+        user_bail!(NO_SUCH)
     }
 }
 

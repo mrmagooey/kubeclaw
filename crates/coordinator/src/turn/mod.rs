@@ -599,7 +599,7 @@ pub(crate) fn tool_result_block(
 /// erroring mid-batch, or a real result's own persist subsequently failing
 /// (see the tool loop in `run_turn_body` below) -- never the triggering
 /// error's own text: an internal failure (quota DB, authorization, a
-/// JobRunner error, a capability client, a DB write) must not reach the
+/// capability client, a DB write) must not reach the
 /// model, same rule `TURN_ERROR_MESSAGE` already enforces for the channel.
 /// `pub` so tests can assert against this exact string rather than
 /// duplicating the literal (mirrors `TURN_ERROR_MESSAGE`'s own doc comment).
@@ -998,15 +998,21 @@ async fn dispatch_tool_call(
             match b.call_with_media(ctx, arguments, meta, &mut media).await {
                 Ok(v) => Ok(DispatchResult::ok(rich::wrap_non_mcp(v))),
                 Err(e) => {
-                    // The model still sees the raw text (accepted risk 142);
-                    // log it so an internal error (e.g. sqlx) is not invisible.
+                    // Full detail to the log; the model sees only a marked (user-facing) message, else an opaque one.
                     tracing::warn!(
                         error = ?e,
                         tool = %name,
                         principal = ?ctx.principal,
                         "built-in tool call failed"
                     );
-                    Ok(DispatchResult::failed(failure::FailureCode::InternalError, error_result(&format!("{e}"))))
+                    let (code, text) = match e.downcast_ref::<tools::ToolError>() {
+                        Some(marked) => (failure::FailureCode::ToolError, marked.to_string()),
+                        None => (
+                            failure::FailureCode::InternalError,
+                            format!("built-in tool {name} failed: internal error"),
+                        ),
+                    };
+                    Ok(DispatchResult::failed(code, error_result(&text)))
                 }
             }
         }
@@ -1124,19 +1130,13 @@ async fn dispatch_tool_call(
                 Ok(i) => i,
                 Err(failed) => return Ok(DispatchResult::failed(failure::FailureCode::InternalError, failed)),
             };
-            // Logged here, not just propagated: an unexpected JobRunner
-            // error (as opposed to a JobResult::Error/Timeout, both handled
-            // above) ends the whole turn via `?` -- after the tool loop in
-            // `run_turn_body` persists a synthetic `isError` result for
-            // this and every not-yet-run `tool_use` id in the batch, so no
-            // `tool_use` is left orphaned (follow-up #18) -- and
-            // `anyhow::Error`'s `Display` (what the channel and `send_end`
-            // ultimately see) only shows the outermost `.context(...)`
-            // message, dropping the underlying cause. This is the one place
-            // that cause is still available, so it goes to the server log
-            // before it's lost -- exactly what made a real cluster failure
-            // here (Task 10) take multiple rebuild cycles to diagnose.
-            let result = deps
+            // A `JobRunner` `Err` (an infrastructure failure, as opposed to a `JobResult::Error` / `Timeout`, both handled
+            // below) fails ONLY this call: it is logged here (the one place the cause is still available; the channel and the
+            // model see only the fixed text), and the batch and the turn go on (docs/specs/2026-10-30-v2-typed-tool-failures.md
+            // D8). The pre-Job bail sites in `jobs/k8s.rs` (gateway base-URL fold, egress mismatch, reserved env, keyring mint,
+            // credential ids, `build_job_spec`) return `Err` too and take this same path. A DB failure persisting a real result
+            // elsewhere in the loop stays turn-ending and still uses `persist_synthetic_error_results`.
+            let result = match deps
                 .jobs
                 .run_with_services(
                     manifest,
@@ -1148,9 +1148,16 @@ async fn dispatch_tool_call(
                     &grant,
                 )
                 .await
-                .inspect_err(|e| {
+            {
+                Ok(result) => result,
+                Err(e) => {
                     tracing::error!(error = ?e, tool = name, "tool Job run failed");
-                })?;
+                    return Ok(DispatchResult::failed(
+                        failure::FailureCode::ToolUnavailable,
+                        error_result(crate::task::background_text::TOOL_COULD_NOT_BE_RUN),
+                    ));
+                }
+            };
             let mut failure = failure::from_job_result(&result);
             let content = job_result_to_content(result);
             if failure.is_some()
@@ -1296,11 +1303,14 @@ async fn dispatch_tool_call(
                 }
                 Err(e) => {
                     tracing::warn!(error = ?e, capability = %capability.name, tool = %raw_tool_name, "capability tool call failed");
-                    let (code, _token) = failure::from_capability_error(&e);
-                    Ok(DispatchResult::failed(
-                        code,
-                        error_result(&format!("capability tool {name} failed: {e}")),
-                    ))
+                    let (code, token) = failure::from_capability_error(&e);
+                    // The code only, never the transport detail (it may name the endpoint); the one exception is the
+                    // capability's own JSON-RPC `error.message`, text it authored for the model.
+                    let text = match crate::capability::rpc_message(&e) {
+                        Some(m) => format!("capability tool {name} failed: {token}: {m}"),
+                        None => format!("capability tool {name} failed: {token}"),
+                    };
+                    Ok(DispatchResult::failed(code, error_result(&text)))
                 }
             }
         }
