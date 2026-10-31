@@ -2986,7 +2986,12 @@ async fn run_turn_inner(
             tracing::error!(error = %e, reason = refusal_reason(&e), turn_id = %ctx.turn_id.0, "run_turn_body failed");
             let wire = wire_error_text(&e);
             deps.outbound
-                .send_end(&ctx.turn_id.0, "", Some(wire), OutboundRich::default())
+                .send_end(
+                    &ctx.turn_id.0,
+                    "",
+                    Some(wire),
+                    OutboundRich { tool_failures: trail.failures(), ..Default::default() },
+                )
                 .await
         }
         Ending::Interrupted(why) => end_interrupted(deps, &ctx, why, &trail).await,
@@ -3013,7 +3018,7 @@ async fn run_turn_inner(
 }
 
 /// The single cleanup for a turn whose body was dropped (spec §4.4), in this order: close the
-/// history, send exactly ONE coded End (never rich content), audit. `on_turn_post` runs in
+/// history, send exactly ONE coded End (never rich content, but the failures recorded before the stop), audit. `on_turn_post` runs in
 /// `run_turn` afterwards, as after any End.
 async fn end_interrupted(
     deps: &TurnDeps,
@@ -3040,7 +3045,7 @@ async fn end_interrupted(
     };
     let outcome = deps
         .outbound
-        .send_end_coded(&ctx.turn_id.0, code, message)
+        .send_end_coded_with_failures(&ctx.turn_id.0, code, message, trail.failures())
         .await;
     // (3) Audit (spec R8): a cancel names its canceller; a deadline stop is a warn line.
     match &why {
