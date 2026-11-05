@@ -2539,6 +2539,16 @@ a third-party capability (author guide section 5o). Design: `docs/specs/2026-10-
 - **Rollout.** Upgrade every coordinator before registering a manifest that declares the hook or sets `include_result`: an older coordinator's manifest schema refuses the hook name at `PUT`, and it never delivers outbox rows. Migration `0058` is not reverted by a rollback; the table is then inert.
 - Existing installs need no change: nothing is sent until an operator registers a capability that declares the hook and grants it.
 
+### Hook notices
+
+A capability hook (`kubeclaw.on_tool_result`, `kubeclaw.on_turn_post`, `kubeclaw.on_task_complete`) can tell the user something with `_meta["kubeclaw/notice"]` (author guide, section 5o-1). Operating facts:
+
+- **Limits.** At most one notice per hook per turn or task event from a capability, and at most 20 notices per user per capability per rolling hour across hooks and conversations. Both are fixed constants (`NOTICE_HOURLY_LIMIT = 20`), not configurable. The text is cut to 500 characters before the capability-name prefix.
+- **Audit.** Each queued notice writes an `authz_audit` row with resource `notice:<capability>`, verb `invoke`, verdict `allow` and reason `notice_queued`; a notice dropped by the hourly limit writes verdict `deny` and reason `notice_rate_limited`. The text is never audited, and a repeated delivery of the same event writes nothing.
+- **Delivery and retention.** Notices are rows of the `hook_notice` table (migration `0060`), sent by a worker every 10 seconds to the conversation the hook ran for, only while that channel's adapter has a live session. Rows are kept after sending (they count toward the hourly limit) and are pruned 24 hours after creation, sent or not; a notice for a deleted channel, an erased conversation or a disabled user is dropped. Delivery is at least once.
+- **Erasure.** Erasing a conversation deletes its queued notices; erasing a principal deletes theirs.
+- **Upgrade.** No manifest change is needed. Upgrade the coordinator before a capability starts returning notices; an older coordinator ignores the key.
+
 ## Operating attachment handles
 
 Every attachment the model sees carries a handle (`att_` + the first 12 hex characters of the file's sha256), and tools can fetch an earlier attachment by it. Design: `docs/specs/2026-10-28-v2-attachment-handles.md`. Author-facing description: the capability author guide, section 5e.

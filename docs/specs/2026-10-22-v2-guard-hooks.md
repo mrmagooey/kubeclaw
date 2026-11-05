@@ -459,3 +459,7 @@ in two chunks.
 3. One audit row per non-pass guard whose record was examined (records are examined in capability-name order), not only for
    the deciding one: every deny and every closed Failure is audited. A `replace` that did not take effect (outranked by a deny
    or a closed Failure) writes no `result_replaced` row, because that row's `allow` verdict would be false evidence.
+
+## Addendum (2026-10-30): notices
+
+`_meta["kubeclaw/notice"]` (`docs/specs/2026-10-30-v2-hook-notices.md`) is read from `on_tool_result` independently of the verdict. A notice never passes through `on_turn_reply` (decision D14): this is a deliberate carve-out that gap 6 (mandatory hook coverage) must honour.

@@ -300,3 +300,7 @@ Reference `capability-echo` declares `kubeclaw.on_task_complete` (with `identity
 - **Snapshot recipients.** A capability registered between task start and end receives the event (snapshot is at END, T3); one registered after does not. Documented.
 - **Token visibility.** The notifier sees the principal UUID, channel instance and declared claims in the token and payload; it already sees them for in-turn calls. The conversation reference is not exposed.
 - **CTE write for the sweeper** adds a join per overdue task against `capability_manifest` (small table, GIN-free `hooks &&` scan); if the manifest table grows large, add a GIN index on `hooks` in a later migration. The sweeper batch size bounds it.
+
+## Addendum (2026-10-30): result notices
+
+The result's `_meta["kubeclaw/notice"]` is now honoured (`docs/specs/2026-10-30-v2-hook-notices.md`): a string notice on an ok or an `isError` result is queued for the task's conversation and delivered to the user; the delivery outcome is judged exactly as before. The "ignored" of the result in this spec is superseded for that one key.
