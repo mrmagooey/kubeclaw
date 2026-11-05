@@ -1,5 +1,9 @@
 # KubeClaw v2 — capability health and readiness (interface gap G6c)
 
+> Amended by `docs/specs/2026-10-30-v2-typed-tool-failures.md`: a capability granted whole and omitted for health now produces a model-visible health note (4.11), and a failed
+> capability call reaches the model as `capability tool {name} failed: {code}`, not `{e}` (4.7), keeping only the capability's own JSON-RPC message (`failed: {code}: {message}`) (4.7). The statements below that an unreachable capability
+> is silently dropped and that the model sees `failed: {e}` describe the behaviour before that change.
+
 STATUS: APPROVED — auto-develop round 2 (round 1 rejected, round 2 approved,
 2026-10-08). Base: `v2` @ `0fdad60b` (G6b merged). Roadmap:
 `docs/plans/2026-10-04-v2-interface-gaps-roadmap.md` (G6 row, split by G6a's spec and

@@ -83,6 +83,7 @@
 1.00 harness_decisions 12
 1.00 docs_turn_post_text 3
 1.00 docs_triage_batch_a 6
+1.00 docs_typed_tool_failures 6
 1.00 docs_tool_scratch 3
 1.00 docs_tool_grants_task_progress 5
 1.00 docs_tool_call_meta 6

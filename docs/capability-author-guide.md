@@ -1306,6 +1306,14 @@ usual (`aud` = your capability name, `typ`, expiry; its lifetime is 10 s). What 
   5xx or a timeout on a `tools/call` or a hook (the arguments are the user's, so it is not evidence you are down); only a
   refused or broken connection on a call does.
 - **Unreachable capabilities are still probed every tick**, so recovery needs nothing from you beyond answering a probe.
+- **What the model and the user see.** While you are `unreachable`, your tools are absent from the turn's tool list and the model is told once, in
+  its context, `capability <name> is currently unavailable; its tools are not offered in this turn` (only for a principal granted the whole
+  capability); no `tool_failures` entry is recorded, because no call happened. A call that fails reaches the model as
+  `capability tool <name> failed: <code>`, where `<code>` is one of `connect_refused`, `dns`, `timeout`, `tls`, `connection`,
+  `http_<status>` (for example `http_503`), `http_error`, `invalid_response`, `mcp_error`, `error`; when you answer with a JSON-RPC error the model sees
+  `capability tool <name> failed: <code>: <message>`, keeping your own JSON-RPC `error.message`, so write it for the model. The endpoint and transport detail never
+  appear (they stay in the coordinator log). An adapter that declared `tool_events` is told `capability_unavailable` (a connect, DNS, TLS, connection, timeout or 5xx
+  failure) or `capability_error` (a 4xx, an MCP error, an invalid response, or a result with `isError: true`).
 - **Return tool errors as 200 with `isError: true`** (or as a 4xx with a JSON-RPC error body). The coordinator does not read the
   body of a 5xx, so the model sees only "answered HTTP 500", not your message; a 200 with `isError: true` reaches the model
   verbatim and also counts as a healthy answer.
