@@ -25,6 +25,7 @@
 85.00 attachment_handles 3
 84.00 tool_scratch 2
 83.00 turn_post_text 1
+80.00 typed_tool_failures 3
 75.00 registration_policy 1
 71.00 capability 5
 69.00 channel_delivery_ack 2
