@@ -74,6 +74,12 @@ pub fn build_injection(mut row: TaskRow) -> anyhow::Result<TaskInjection> {
     } else {
         TASK_TIMEOUT_RESULT_TEXT
     };
+    let failure = match (row.status, row.source.as_str()) {
+        (TaskStatus::TimedOut, _) => Some(crate::turn::failure::FailureCode::ToolTimedOut),
+        (TaskStatus::Failed, "job") => Some(crate::turn::failure::FailureCode::ToolError),
+        (TaskStatus::Failed, _) => Some(crate::turn::failure::FailureCode::CapabilityError),
+        _ => None,
+    };
     let (status, raw, core_text) = match row.status {
         TaskStatus::TimedOut => (
             "timed_out",
@@ -107,6 +113,7 @@ pub fn build_injection(mut row: TaskRow) -> anyhow::Result<TaskInjection> {
         header: task_header(&row.id.0.to_string(), &row.source, &row.capability, status),
         raw,
         core_text,
+        failure,
     })
 }
 
@@ -729,6 +736,33 @@ mod tests {
         assert!(t.core_text);
         assert_eq!(t.raw["content"][0]["text"], TASK_TIMEOUT_RESULT_TEXT);
         assert_eq!(t.raw["isError"], true);
+    }
+
+    #[test]
+    fn build_injection_sets_the_failure_per_status_and_source() {
+        use crate::turn::failure::FailureCode as F;
+        let cap = |s, c: Option<serde_json::Value>, e: Option<bool>| {
+            build_injection(row(s, c, e)).unwrap().failure
+        };
+        assert_eq!(cap(TaskStatus::Completed, Some(json!([])), Some(false)), None);
+        assert_eq!(cap(TaskStatus::Failed, Some(json!([])), Some(true)), Some(F::CapabilityError));
+        assert_eq!(cap(TaskStatus::TimedOut, None, None), Some(F::ToolTimedOut));
+        let job = |s, c: Option<serde_json::Value>, e: Option<bool>| {
+            build_injection(TaskRow {
+                source: "job".into(),
+                capability: "scan_site".into(),
+                ..row(s, c, e)
+            })
+            .unwrap()
+            .failure
+        };
+        assert_eq!(job(TaskStatus::Failed, Some(json!([])), Some(true)), Some(F::ToolError));
+        assert_eq!(job(TaskStatus::TimedOut, None, None), Some(F::ToolTimedOut));
+        assert_eq!(
+            job(TaskStatus::Completed, Some(json!([])), Some(true)),
+            None,
+            "a Completed task whose result is isError produces no failure entry (spec 8)"
+        );
     }
 
     #[test]

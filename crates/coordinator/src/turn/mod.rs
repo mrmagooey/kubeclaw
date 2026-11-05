@@ -2203,6 +2203,7 @@ async fn run_turn_body(
             hooks::run_tool_result_hooks(deps, ctx, &call, &guard_authz).await?
         };
         let task_id = inj.task_id;
+        let (task_failure, task_tool) = (inj.failure, inj.tool.clone());
         let done =
             crate::task::delivery::finish_injection(inj, deps.llm.supports_images(), verdict);
         match kubeclaw_store::task::inject_result(
@@ -2214,7 +2215,12 @@ async fn run_turn_body(
         )
         .await?
         {
-            kubeclaw_store::task::InjectOutcome::Injected { .. } => {}
+            kubeclaw_store::task::InjectOutcome::Injected { .. } => {
+                // Rides this follow-up's End, first in the log, so the user is told even if the model's prose is silent.
+                if let Some(code) = task_failure {
+                    trail.record_failure(&task_tool, code);
+                }
+            }
             kubeclaw_store::task::InjectOutcome::AlreadyHandled => {
                 anyhow::bail!("task result already delivered")
             }
@@ -3395,6 +3401,10 @@ pub struct TaskInjection {
     pub raw: serde_json::Value,
     /// True for a timed-out task: the core timeout text, never guarded.
     pub core_text: bool,
+    /// The typed failure to report with this follow-up's End: `tool_timed_out` for a timed-out task, `tool_error` for a
+    /// failed job, `capability_error` for a failed capability task, none for a completed one
+    /// (docs/specs/2026-10-30-v2-typed-tool-failures.md 4.8).
+    pub failure: Option<failure::FailureCode>,
 }
 
 /// A `TaskInjection` after the guard's verdict: what `inject_result` persists and the rich state the turn keeps.
