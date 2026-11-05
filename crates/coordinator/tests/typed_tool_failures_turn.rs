@@ -8,7 +8,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use common::{done, grant_both, insert_channel, insert_tool, insert_user, rich_deps, seed_capability, turn_ctx, EndRecord, RecordingSink};
+use kubeclaw_broker::KeyRing;
+use kubeclaw_coordinator::capability::health::{system_clock, CapabilityHealth, Observation};
 use kubeclaw_coordinator::capability::ErrorClass;
+use kubeclaw_coordinator::turn::tools::visible_tool_list_with_health;
+use kubeclaw_coordinator::CapabilityClient;
+use kubeclaw_policy::SqlPolicyEngine;
 use kubeclaw_coordinator::jobs::JobResult;
 use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
 use kubeclaw_coordinator::turn::tools::{BuiltinTool, CallMeta, ToolError};
@@ -757,4 +762,132 @@ async fn the_real_builtins_marked_refusals_reach_the_model_verbatim_and_record_t
     assert!(!common::result_text(&req, "x").contains("internal error"));
     let codes: Vec<_> = pairs(&w.sink.last_end()).into_iter().map(|(_, c)| c).collect();
     assert_eq!(codes, vec!["tool_error"; 5]);
+}
+
+// ---------- the health note ----------
+
+/// alice with capabilities `up` and `down` (granted whole), `hidden` (NOT granted) and `partial` (only `capability:partial/peek`).
+async fn health_world() -> (PgPool, kubeclaw_test_support::Guard, TurnContext, SqlPolicyEngine, KeyRing) {
+    let (pool, g) = kubeclaw_test_support::fresh_db().await;
+    let alice = insert_user(&pool, "alice").await;
+    insert_channel(&pool, CHAN).await;
+    for name in ["up", "down", "hidden", "partial"] {
+        seed_capability(&pool, name, &format!("http://{name}.test/mcp"), &[]).await;
+    }
+    for res in ["capability:up", "capability:down", "capability:partial/peek"] {
+        grant_both(&pool, &alice, CHAN, res).await;
+    }
+    let ctx = turn_ctx(&pool, alice, CHAN, "c1").await;
+    let policy = SqlPolicyEngine::new(pool.clone());
+    (pool, g, ctx, policy, KeyRing::generate("k1"))
+}
+
+fn mark_unreachable(health: &CapabilityHealth, names: &[&str]) {
+    for n in names {
+        let e = health.epoch(n);
+        for _ in 0..3 {
+            health.record(n, e, Observation::Failure(ErrorClass::Timeout, None));
+        }
+        assert!(health.is_unreachable(n), "control: {n} is unreachable");
+    }
+}
+
+async fn listed(
+    pool: &PgPool,
+    policy: &SqlPolicyEngine,
+    ctx: &TurnContext,
+    client: &dyn CapabilityClient,
+    ring: &KeyRing,
+    health: &CapabilityHealth,
+) -> (Vec<String>, Vec<String>) {
+    let v = visible_tool_list_with_health(pool, policy, ctx, &[], client, Some(ring), Duration::from_secs(60), health)
+        .await
+        .expect("a capability outage never fails the listing");
+    let mut names: Vec<String> = v.tools.into_iter().map(|t| t.name).collect();
+    names.sort();
+    (names, v.unavailable)
+}
+
+#[tokio::test]
+async fn health_collection_follows_authorization_and_covers_the_breaker_and_a_listing_error() {
+    let (pool, _g, ctx, policy, ring) = health_world().await;
+    // Phase 1: the breaker. `hidden` (ungranted) and `partial` (only a per-tool grant, Ruling 6) are unreachable too.
+    let health = CapabilityHealth::in_memory(system_clock());
+    mark_unreachable(&health, &["down", "hidden", "partial"]);
+    let fake = FakeCapability::new(vec![peek_tool()], HashMap::new());
+    let (names, unavailable) = listed(&pool, &policy, &ctx, &fake, &ring, &health).await;
+    assert_eq!(names, vec!["up__peek"], "control: the healthy granted capability is listed");
+    assert_eq!(unavailable, vec!["down"], "only the granted, whole-capability, unreachable one is collected");
+
+    // Phase 2: a listing error. Every dialled capability fails; the ungranted one is never dialled, the per-tool one is not named.
+    let health = CapabilityHealth::in_memory(system_clock());
+    let failing = FakeCapability::new(vec![peek_tool()], HashMap::new());
+    failing.set_list_error(Some((ErrorClass::Http5xx, Some(503))));
+    let (names, mut unavailable) = listed(&pool, &policy, &ctx, &failing, &ring, &health).await;
+    unavailable.sort();
+    assert!(names.is_empty());
+    assert_eq!(unavailable, vec!["down", "up"]);
+}
+
+/// Hangs for every endpoint: the whole listing phase overruns its 10 s budget (a real wait, as in `capability_health.rs`).
+struct BlackHole;
+#[async_trait::async_trait]
+impl CapabilityClient for BlackHole {
+    async fn list_tools(&self, _endpoint: &str, _token: &str) -> anyhow::Result<Vec<McpTool>> {
+        std::future::pending::<()>().await;
+        Ok(vec![])
+    }
+    async fn call_tool(
+        &self,
+        _e: &str,
+        _t: &str,
+        _tool: &str,
+        _a: Value,
+        _d: Option<&str>,
+        _c: &kubeclaw_coordinator::CallContext,
+    ) -> anyhow::Result<CallResult> {
+        anyhow::bail!("not scripted")
+    }
+}
+
+#[tokio::test]
+async fn a_listing_budget_overrun_marks_every_granted_whole_capability_unavailable() {
+    let (pool, _g, ctx, policy, ring) = health_world().await;
+    let health = CapabilityHealth::in_memory(system_clock());
+    let (names, mut unavailable) = tokio::time::timeout(
+        Duration::from_secs(60),
+        listed(&pool, &policy, &ctx, &BlackHole, &ring, &health),
+    )
+    .await
+    .expect("the budget bounds the phase");
+    unavailable.sort();
+    assert!(names.is_empty(), "unchanged: an overrun drops all capability tools");
+    assert_eq!(unavailable, vec!["down", "up"]);
+}
+
+#[tokio::test]
+async fn the_model_is_told_once_per_turn_the_note_is_never_persisted_and_no_failure_is_recorded() {
+    let health = CapabilityHealth::in_memory(system_clock());
+    let h = health.clone();
+    let cap = FakeCapability::new(vec![peek_tool()], HashMap::new());
+    let w = world_with(vec![done(), done()], cap, HashMap::new(), move |d| d.health = h).await;
+    seed_capability(&w.pool, "ghost", "http://ghost.test/mcp", &[]).await; // NOT granted to alice
+    mark_unreachable(&health, &["mail", "ghost"]);
+    let note = "capability mail is currently unavailable; its tools are not offered in this turn";
+    run(&w).await.unwrap();
+    let first = serde_json::to_string(&w.llm.requests()[0].messages).unwrap();
+    assert!(first.contains(note), "the model is told: {first}");
+    assert!(!first.contains("ghost"), "an ungranted capability produces no note");
+    assert!(w.sink.last_end().rich.tool_failures.is_empty(), "no call happened: no ToolFailure");
+    let persisted: i64 = sqlx::query_scalar("SELECT count(*) FROM message WHERE content::text LIKE '%is currently unavailable%'")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(persisted, 0, "the note is per turn and never persisted");
+    // Positive control: once the capability is healthy again the next turn carries no note.
+    health.record("mail", health.epoch("mail"), Observation::Success);
+    assert!(!health.is_unreachable("mail"));
+    run(&w).await.unwrap();
+    let second = serde_json::to_string(&w.llm.requests()[1].messages).unwrap();
+    assert!(!second.contains("is currently unavailable"), "not in the next turn's history or prompt: {second}");
 }

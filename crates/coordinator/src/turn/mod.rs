@@ -41,7 +41,7 @@ use kubeclaw_store::PrincipalId;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use tools::{
-    authorize_capability_tool, authorize_credential, authorize_tool, visible_tool_list, BuiltinTool,
+    authorize_capability_tool, authorize_credential, authorize_tool, visible_tool_list_with_health, BuiltinTool,
     ToolSource, VisibleTool,
 };
 
@@ -2223,7 +2223,7 @@ async fn run_turn_body(
     }
 
     // Step 6: visible tool list.
-    let visible = visible_tool_list(
+    let visible_tools = visible_tool_list_with_health(
         &deps.pool,
         deps.policy.as_ref(),
         ctx,
@@ -2234,6 +2234,7 @@ async fn run_turn_body(
         &deps.health,
     )
     .await?;
+    let (visible, unavailable) = (visible_tools.tools, visible_tools.unavailable);
 
     // Step 7: on_attachment (A9), then on_turn_pre (architecture §6.3).
     //
@@ -2328,6 +2329,8 @@ async fn run_turn_body(
         .await?,
     );
     injected_context.extend(pre_injected);
+    // The health note goes AFTER every hook contribution so a hook cannot reorder it; it is per turn and never persisted.
+    injected_context.extend(tools::unavailable_notes(&unavailable));
     hook_links.extend(pre_links);
     // The user row is persisted only now: a message refused by a closed on_attachment, the audio check or a guard deny / closed
     // failure above never reaches the history (spec 7.2), and `load_context` below still sees it LAST.
