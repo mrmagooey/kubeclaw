@@ -2251,6 +2251,8 @@ Accepted risks and follow-ups:
 - The 20-per-hour limit is per (principal, capability), not configurable; a skipped duplicate does not count.
 - Notices bypass `on_turn_reply` (D14); gap 6 must honour the carve-out.
 - Plain text only; no severity, structure, links or attachments.
+- An `isError` `on_task_complete` result that is retried while its capability is over the limit writes a `notice_rate_limited` audit row on every retry (a refused notice inserts no row, so the dedupe key cannot suppress the repeat).
+- The delivery worker's task is not stopped on graceful shutdown (as with the service-notice worker); a pass cut short leaves its row unsent and it is redelivered.
 
 ### From the small interface items, `docs/specs/2026-10-29-v2-small-interface-items.md`
 
