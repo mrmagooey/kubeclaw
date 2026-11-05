@@ -1396,6 +1396,7 @@ async fn call_and_guard_tool(
     approvals: &approval::TurnApprovals,
     rich: &mut rich::TurnRichState,
     guard_authz: &hooks::GuardAuthz,
+    trail: &TurnTrail,
 ) -> anyhow::Result<(serde_json::Value, metrics::ToolRecord, bool, Option<failure::FailureCode>)> {
     let (_, tool_source) = metrics::tool_identity(visible, name);
     let group_size = meta.group_size;
@@ -1436,7 +1437,10 @@ async fn call_and_guard_tool(
                 ),
             };
             let original_is_error = hooks::result_is_error(&result);
-            let verdict = hooks::run_tool_result_hooks(deps, ctx, &call, guard_authz).await?.verdict;
+            let guarded = hooks::run_tool_result_hooks(deps, ctx, &call, guard_authz).await?;
+            // Buffered on the trail so a notice survives a cancel or deadline that drops the rest of the body.
+            trail.add_notices(guarded.notices);
+            let verdict = guarded.verdict;
             let withheld = matches!(verdict, hooks::ToolResultVerdict::Withheld(_));
             let outcome = metrics::outcome_label(metrics::ToolPath::Dispatched {
                 original_is_error,
@@ -2214,7 +2218,9 @@ async fn run_turn_body(
                 result: &inj.raw,
                 max_response_bytes: context::response_budget_bytes(deps.context_window_tokens, 1),
             };
-            hooks::run_tool_result_hooks(deps, ctx, &call, &guard_authz).await?.verdict
+            let guarded = hooks::run_tool_result_hooks(deps, ctx, &call, &guard_authz).await?;
+            trail.add_notices(guarded.notices);
+            guarded.verdict
         };
         let task_id = inj.task_id;
         let (task_failure, task_tool) = (inj.failure, inj.tool.clone());
@@ -2625,6 +2631,7 @@ async fn run_turn_body(
                 &approvals,
                 &mut turn_rich,
                 &guard_authz,
+                trail,
             )
             .await;
             let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -3037,11 +3044,11 @@ async fn run_turn_inner(
         Ending::Interrupted(why) => end_interrupted(deps, &ctx, why, &trail).await,
     };
 
-    // Step 10: on_turn_post, after send_end, never before -- and its
-    // result is discarded entirely, success or failure, so nothing that
-    // runs after the turn's terminal message went out can change what the
-    // turn reported.
-    if let Err(e) = hooks::run_turn_post_hooks(
+    // Step 10: on_turn_post, after send_end, never before. Its result cannot change what the turn reported; the only thing read from
+    // it is an optional `_meta["kubeclaw/notice"]`, which is buffered with the tool-result notices and queued for the user below
+    // (docs/specs/2026-10-30-v2-hook-notices.md 4.5). This runs on EVERY ending path (completed, errored, cancelled, timed out,
+    // guard-refused, reply denied or replaced), so each of them delivers its notices.
+    match hooks::run_turn_post_hooks(
         deps,
         &ctx,
         hooks::turn_post_args(ctx.kind, end_outcome),
@@ -3051,8 +3058,10 @@ async fn run_turn_inner(
     )
     .await
     {
-        tracing::warn!(error = %e, turn_id = %ctx.turn_id.0, "on_turn_post hook failed");
+        Ok(records) => trail.add_notices(hooks::notices_from(&records, hooks::HookKind::OnTurnPost)),
+        Err(e) => tracing::warn!(error = %e, turn_id = %ctx.turn_id.0, "on_turn_post hook failed"),
     }
+    notice::enqueue_buffered(deps, &ctx, &trail.notices).await;
 
     outcome
 }
@@ -3445,9 +3454,17 @@ struct TurnTrail {
     metrics: std::sync::Mutex<metrics::TurnMetrics>,
     /// The typed tool failures of this turn (capped log; outlives a dropped body).
     failures: failure::FailureLog,
+    /// Hook notices read from `on_tool_result` and `on_turn_post` (docs/specs/2026-10-30-v2-hook-notices.md 4.5): first per (hook,
+    /// capability) wins; enqueued once, after `run_turn_post_hooks`. Outlives a dropped body.
+    notices: notice::NoticeBuffer,
 }
 
 impl TurnTrail {
+    fn add_notices(&self, notices: Vec<hooks::Notice>) {
+        for n in notices {
+            self.notices.add(n);
+        }
+    }
     fn record_failure(&self, tool: &str, code: failure::FailureCode) {
         self.failures.record(tool, code);
     }

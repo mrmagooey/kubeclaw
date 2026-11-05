@@ -5,7 +5,10 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
+use kubeclaw_store::hook_notice::{self as store, NewNotice};
+
 use super::hooks::Notice;
+use super::{TurnContext, TurnDeps};
 
 /// At most one notice per (hook, capability); the first wins. Ordered by (hook, capability) so a drain is deterministic.
 #[derive(Default)]
@@ -27,6 +30,45 @@ impl NoticeBuffer {
             .into_iter()
             .map(|((hook, capability), text)| Notice { capability, hook, text })
             .collect()
+    }
+}
+
+/// The rows for one turn's buffered notices: one dedupe key per (turn, hook, capability), `turn_ref` the turn id as the
+/// coordinator knows it (the store writes the `turn_id` column only when it is a UUID and audits the raw string).
+pub fn to_new_notices(
+    principal: uuid::Uuid,
+    channel_instance: &str,
+    conversation_ref: &str,
+    turn_id: &str,
+    notices: Vec<Notice>,
+) -> Vec<NewNotice> {
+    notices
+        .into_iter()
+        .map(|n| {
+            let dedupe_key = store::turn_dedupe_key(turn_id, n.hook, &n.capability);
+            NewNotice {
+                principal,
+                capability: n.capability,
+                hook: n.hook.to_string(),
+                channel_instance: channel_instance.to_string(),
+                conversation_ref: conversation_ref.to_string(),
+                turn_ref: Some(turn_id.to_string()),
+                text: n.text,
+                dedupe_key,
+            }
+        })
+        .collect()
+}
+
+/// Inserts the buffer's notices in ONE transaction (dedupe, rate limit and audit are the store's). A store failure is logged with
+/// ids and reason only, never the text, and loses this batch; it never changes the turn's outcome.
+pub async fn enqueue_buffered(deps: &TurnDeps, ctx: &TurnContext, buf: &NoticeBuffer) {
+    let batch = to_new_notices(ctx.principal.0, &ctx.channel_instance, &ctx.conversation_ref, &ctx.turn_id.0, buf.drain());
+    if batch.is_empty() {
+        return;
+    }
+    if let Err(e) = store::enqueue(&deps.pool, &batch).await {
+        tracing::error!(error = ?e, turn_id = %ctx.turn_id.0, notices = batch.len(), "queueing hook notices failed; they are lost");
     }
 }
 
@@ -73,5 +115,27 @@ mod tests {
         assert!(b.drain().is_empty(), "drained");
         b.add(n("echo", "kubeclaw/on_turn_post", "b"));
         assert_eq!(b.drain()[0].text, "b");
+    }
+
+    #[test]
+    fn to_new_notices_builds_the_documented_rows_and_keys() {
+        let principal = uuid::Uuid::new_v4();
+        let got = to_new_notices(
+            principal,
+            "chan-1",
+            "room",
+            "turn-7",
+            vec![n("echo", "kubeclaw/on_tool_result", "seen"), n("echo", "kubeclaw/on_turn_post", "done")],
+        );
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].dedupe_key, "turn:turn-7:kubeclaw/on_tool_result:echo");
+        assert_eq!(got[1].dedupe_key, "turn:turn-7:kubeclaw/on_turn_post:echo");
+        assert_ne!(got[0].dedupe_key, got[1].dedupe_key, "on_tool_result and on_turn_post of one capability are distinct keys");
+        for g in &got {
+            assert_eq!((g.principal, g.channel_instance.as_str(), g.conversation_ref.as_str()), (principal, "chan-1", "room"));
+            assert_eq!(g.turn_ref.as_deref(), Some("turn-7"));
+            assert_eq!(g.capability, "echo");
+        }
+        assert_eq!((got[0].hook.as_str(), got[0].text.as_str()), ("kubeclaw/on_tool_result", "seen"));
     }
 }
