@@ -25,14 +25,12 @@ use support::kubectl_cmd;
 
 use std::io::Write;
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use kubeclaw_broker::{CredentialId, KeyRing};
 
 const NAMESPACE: &str = "kubeclaw-e2e";
-const SIGNING_KID: &str = "e2e-kid-1";
 const RANGE_ENTRY: &str = "range-probe";
 const RANGE_PORT: u16 = 18080;
 const RANGE_TARGET_CONTAINER: &str = "range-target-ext";
@@ -46,116 +44,10 @@ fn kubectl(args: &[&str]) -> Result<String> {
     support::kubectl(args)
 }
 
-fn write_temp_file(bytes: &[u8]) -> Result<std::path::PathBuf> {
-    let path = std::env::temp_dir().join(format!(
-        "kubeclaw-e2e-range-keyring-{}.json",
-        std::process::id()
-    ));
-    std::fs::write(&path, bytes).context("failed to write the keyring to a temp file")?;
-    Ok(path)
-}
-
-fn pid_is_alive(pid: u32) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-/// Same cross-process guard as `egress.rs`'s own `bring_up_broker` -- same
-/// fixed lock file path, so the two files correctly serialise against each
-/// other even when `cargo test` runs their binaries concurrently.
-fn acquire_bringup_lock() -> Result<()> {
-    static LOCK: OnceLock<std::fs::File> = OnceLock::new();
-    if LOCK.get().is_some() {
-        return Ok(());
-    }
-    let path = std::env::temp_dir().join("kubeclaw-e2e-bringup.lock");
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-    {
-        Ok(mut f) => {
-            let _ = write!(f, "{}", std::process::id());
-            let _ = LOCK.set(f);
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let holder = std::fs::read_to_string(&path).unwrap_or_default();
-            let holder_pid = holder.trim();
-            let stale = holder_pid
-                .parse::<u32>()
-                .map(|pid| !pid_is_alive(pid))
-                .unwrap_or(false);
-            if stale {
-                let _ = std::fs::remove_file(&path);
-                return acquire_bringup_lock();
-            }
-            bail!(
-                "HARNESS_BROKEN: another e2e test process (pid {holder_pid}) already holds the \
-                 bring-up lock at {path} - see egress.rs's identical guard for the full explanation.",
-                path = path.display()
-            );
-        }
-        Err(e) => Err(e).context("failed to create the e2e bring-up lock file"),
-    }
-}
-
-fn bring_up_broker() -> Result<KeyRing> {
-    acquire_bringup_lock()?;
-    let keyring = KeyRing::generate(SIGNING_KID);
-    let keyring_json = keyring
-        .to_json()
-        .context("failed to serialise the freshly generated KeyRing")?;
-    let path = write_temp_file(keyring_json.as_bytes())?;
-    let _ = kubectl_cmd()
-        .args([
-            "delete",
-            "secret",
-            "broker-signing-key",
-            "-n",
-            NAMESPACE,
-            "--ignore-not-found",
-        ])
-        .output();
-    let status = kubectl_cmd()
-        .args([
-            "create",
-            "secret",
-            "generic",
-            "broker-signing-key",
-            "-n",
-            NAMESPACE,
-            "--from-file",
-            &format!("keyring.json={}", path.display()),
-        ])
-        .status()
-        .context("failed to spawn kubectl create secret")?;
-    let _ = std::fs::remove_file(&path);
-    if !status.success() {
-        bail!("kubectl create secret broker-signing-key failed");
-    }
-    kubectl(&["-n", NAMESPACE, "rollout", "restart", "deployment/broker"])
-        .context("failed to restart the broker Deployment after reseeding its signing key")?;
-    kubectl(&[
-        "-n",
-        NAMESPACE,
-        "rollout",
-        "status",
-        "deployment/broker",
-        "--timeout=120s",
-    ])
-    .context("broker never became ready after its signing-key Secret was seeded")?;
-    Ok(keyring)
-}
-
+/// The shared ring (`support::shared_ring`): adopted when broker and coordinator already run from the Secret's key, otherwise reseeded
+/// with BOTH restarted. A private reseed that restarted only the broker left the coordinator on the old key for the next binary.
 fn keyring() -> &'static KeyRing {
-    static KEYRING: OnceLock<KeyRing> = OnceLock::new();
-    KEYRING.get_or_init(|| {
-        bring_up_broker().expect("failed to bring up the broker for range_egress.rs")
-    })
+    support::shared_ring()
 }
 
 fn mint(credentials: &[&str]) -> Result<String> {

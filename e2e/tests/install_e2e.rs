@@ -15,9 +15,7 @@
 // broker-dns, and the external-echo/rebind-probe catalog entries in
 // e2e/manifests/broker-catalog-patch.yaml), and must run with
 // `--test-threads=1` -- the same per-file `OnceLock`-cached bring-up
-// pattern `turn.rs`/`capability.rs` use (not `egress.rs`'s stronger
-// cross-process `acquire_bringup_lock`, which this file does not need or
-// replicate): this suite's setup restarts shared broker/coordinator
+// pattern `turn.rs`/`capability.rs` use: this suite's setup restarts shared broker/coordinator
 // Deployments and assumes serial execution against one shared cluster,
 // per the documented assumption at `e2e/cluster-up.sh:392`.
 mod support;
