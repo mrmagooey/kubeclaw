@@ -13,6 +13,8 @@ pub struct PrincipalEraseCounts {
     pub tasks_cancelled: u64,
     /// Undelivered `task_event_outbox` rows deleted for the principal.
     pub task_events_removed: u64,
+    /// Rows deleted from `hook_notice` for the principal (sent or not).
+    pub hook_notices_removed: u64,
     pub role_bindings_removed: u64,
     pub api_keys_removed: u64,
     pub link_codes_removed: u64,
@@ -96,6 +98,10 @@ pub async fn erase_principal_rows(
         crate::task_event_outbox::delete_undelivered_for_principal(&mut tx, user)
             .await
             .map_err(PrincipalEraseError::Db)?;
+    // docs/specs/2026-10-30-v2-hook-notices.md 4.8: the principal's queued notices hold capability text for them.
+    c.hook_notices_removed = crate::hook_notice::delete_for_principal(&mut tx, user)
+        .await
+        .map_err(PrincipalEraseError::Db)?;
     c.schedules_removed = sqlx::query("DELETE FROM schedule WHERE principal = $1")
         .bind(user)
         .execute(&mut *tx)

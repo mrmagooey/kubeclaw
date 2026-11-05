@@ -766,6 +766,8 @@ pub struct EraseCounts {
     pub blobs: u64,
     pub tasks_scrubbed: u64,
     pub schedules_cancelled: u64,
+    /// Queued `hook_notice` rows deleted for the conversation.
+    pub hook_notices: u64,
 }
 
 /// Erases the conversation `(instance, conversation_ref)` and everything derived from it, in ONE transaction
@@ -968,6 +970,12 @@ async fn erase_core(
         .await
         .context("erase: delete queued channel ends")?;
 
+    // Hook notices queued for this conversation hold capability text for it (docs/specs/2026-10-30-v2-hook-notices.md 4.8): drop them
+    // before the ref is gone, so a conversation re-created under the same ref never receives them.
+    let hook_notices = crate::hook_notice::delete_for_conversation(&mut *tx, instance, conversation_ref)
+        .await
+        .context("erase: delete queued hook notices")?;
+
     // The conversation: cascades message (-> message_attachment) and conversation_summary; the trigger cancels running
     // tasks; task.conversation_id becomes NULL.
     sqlx::query("DELETE FROM conversation WHERE id = $1")
@@ -1009,6 +1017,7 @@ async fn erase_core(
         blobs,
         tasks_scrubbed,
         schedules_cancelled: schedules_cancelled as u64,
+        hook_notices,
     };
     // The fact of the erasure, not its content: the uuid and counts, never the ref. principal is NULL (a channel instance
     // is not a principal); the instance rides in `via`, which the admin audit view already shows.
