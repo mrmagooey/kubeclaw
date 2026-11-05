@@ -81,6 +81,7 @@ fn tool_and_capability_guides_document_failure_behaviour() {
         &read_norm("docs/capability-author-guide.md"),
         &[
             "is currently unavailable; its tools are not offered in this turn",
+            "the model is told once, in the turn's system prompt, `capability <name> is currently unavailable;",
             "capability tool <name> failed: <code>",
             "`capability_unavailable`",
             "no `tool_failures` entry",
