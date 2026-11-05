@@ -39,6 +39,7 @@ fn rich() -> OutboundRich {
             sha256: "a".repeat(64),
         }],
         consulted_links: vec![],
+        ..Default::default()
     }
 }
 

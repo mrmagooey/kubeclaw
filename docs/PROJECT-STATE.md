@@ -424,15 +424,21 @@ bugs** — they were decided deliberately.
     row's `tool_use` block(s) with no matching `tool_result` row —
     pre-existing, not introduced by the context-window milestone, but
     exactly the shape `context::safe_cuts` has to reason about. The tool
-    loop in `run_turn_body` now persists a synthetic `isError` `tool_result`
+    loop in `run_turn_body` persists a synthetic `isError` `tool_result`
     for the failed call AND every remaining, not-yet-run call in the same
     batch (model-visible text is the fixed, generic
     `"tool call failed before completing"`, never the triggering error's
-    own text) before re-raising, so the turn still fails today exactly as
-    before, just without leaving an orphaned `tool_use` behind. Covered by
-    `crates/coordinator/tests/context_window.rs`
-    (`an_orphaned_tool_use_gets_synthetic_error_results_and_the_turn_errors`
-    plus a positive control). **Residual, narrower risk:** a process
+    own text) before re-raising, so no orphaned `tool_use` is left behind.
+    Since typed tool failures a `JobRunner` `Err` no longer takes this
+    path: it is a per-call `isError` result (`the tool could not be run`,
+    code `tool_unavailable`) and the batch and turn continue; capability
+    and built-in errors are likewise per-call results. The synthetic-row
+    guard now covers the remaining turn-ending case, a real result that
+    cannot be persisted. Covered by `crates/coordinator/tests/context_window.rs`:
+    `a_job_runner_err_is_a_per_call_result_and_the_turn_completes` (the
+    per-call behaviour) and
+    `a_real_result_that_cannot_be_persisted_gets_synthetic_error_results_for_every_pending_id`
+    (the wedge guard, with a positive control). **Residual, narrower risk:** a process
     *crash* between persisting the assistant row and its tool_result rows
     (as opposed to an `Err` the loop can still catch and clean up after)
     can still orphan a `tool_use` — this fix closes the in-process error
@@ -444,8 +450,9 @@ bugs** — they were decided deliberately.
     (a transient DB error, pool exhaustion, a constraint violation) lost
     that id (and any later one) with no synthetic row either. Fixed by
     extracting the shared cleanup into `persist_synthetic_error_results`,
-    called from both the `Err` arm above and this success-path persist
-    failure (`tool_calls[idx..]` in both cases — on this path the real
+    called from both the `Err` arm (`run_turn_body`, now reached only by
+    DB, policy or manifest-load errors, no longer by a `JobRunner` `Err`)
+    and this success-path persist failure (`tool_calls[idx..]` in both cases — on this path the real
     result for `id` never made it in either, so it needs the synthetic row
     too). The trigger that exercised this in an integration test at the
     time — a tool result containing a raw NUL byte, which PostgreSQL's
@@ -454,9 +461,11 @@ bugs** — they were decided deliberately.
     deterministic integration trigger this success-path guard had. The
     guard is unchanged and stays in place; it was mutation-verified
     (removed, confirmed the then-current test failed for the right reason,
-    restored byte-identically) before that trigger closed. It now shares
-    full code-path coverage with the already-tested `Err` arm but has no
-    known deterministic way to fail on its own in this harness — a
+    restored byte-identically) before that trigger closed. Its coverage is
+    now `a_real_result_that_cannot_be_persisted_gets_synthetic_error_results_for_every_pending_id`,
+    which drives the shared cleanup; the `Err` arm itself has no
+    deterministic integration trigger now that a `JobRunner` `Err` is a
+    per-call result, and the guard has no known deterministic way to fail on its own in this harness — a
     genuinely different DB failure (pool exhaustion, a different
     constraint) would be needed, and none tried were both deterministic
     and independent of the rest of the turn (see
@@ -1716,6 +1725,14 @@ ids, and no Job (hence no broker token) is created.
      `no such schedule in this conversation`, invalid-arguments messages) stay visible while internal
      errors become an opaque message; touches `schedule_turn`, `read_message` and the schedule
      lifecycle built-ins.
+     RESOLVED by typed tool failures (`docs/specs/2026-10-30-v2-typed-tool-failures.md` D7): `ToolError::user_facing` marks the errors meant for the
+     model; every other built-in error becomes `built-in tool {name} failed: internal error` and is logged.
+     Follow-up (typed tool failures): a turn that panics ends with an empty `OutboundRich` (channel/mod.rs
+     panic recovery), so failures recorded before the panic are not reported.
+     Follow-up (typed tool failures): a non-acks End buffered while no session is live is drained to a
+     re-registered session without re-applying that session's features (channel/registry.rs `drain_pending`).
+     Same pre-existing pattern as consulted_links/attachments; it matters only if an adapter downgrades
+     `tool_events` between sessions.
 143. **A registry tool result that is not MCP-shaped renders as `null` to the model.**
      `job_result_to_content` (crates/coordinator/src/turn/mod.rs) passes `JobResult::Ok(v)` through
      verbatim; built-ins are now MCP-wrapped (G2) but registry tools are not. The tool contract
@@ -2160,7 +2177,7 @@ Accepted residuals of the fixes and docs of that round. Do not rediscover these 
 276. **A revoked JWKS key is trusted for up to 10 minutes, or 30 minutes with the IdP unreachable (#62).** The cached key set is refetched lazily on the first verification after 10 minutes; if that fetch fails the stale set serves for at most 30 minutes after the last successful fetch, then verification fails closed (`identity_unavailable` for channels, `401` for admin). An unknown `kid` refetches at most once per 30 seconds, so a rotated `kid` can wait up to the 10-minute TTL under unknown-`kid` traffic. Applies to channel and admin OIDC alike.
 277. **Operator tools are not shipped in an image (#55).** `kubeclaw-admin` and `kubeclaw-store` are built from a checkout and used through `kubectl port-forward` (a port-forward bypasses the NetworkPolicies); only the keyring command runs from the broker image. A packaged operator image was a larger decision and was not made.
 278. **The e2e harness subnet and container names are fixed (#56).** The minikube subnet `192.168.58.0/24` and the host container names (`range-target-ext`, `tcp-echo-ext`, `ergo-ext`, `acme-https-ext`) are not parameterised; the harness refuses to delete a profile holding foreign namespaces or a container without its label, and the profile and namespace are configurable, but two harnesses on one host still collide on those names and that subnet.
-279. **The error-code set is open, and quota and attachment failures are `turn_error` text (#65).** The guide states that adapters must render an unknown code by its `message` and must not match on `turn_error` text. No `quota_exceeded` or `attachment_unavailable` code was added (a wire and product decision, and a distinct disabled-account code would conflict with the deliberate non-disclosure at `identity_*`), so adapters that want to react to those cases still match text. A swept or foreign blob answers `attachment not found for this channel`, deliberately the same for both so it is no existence oracle.
+279. **The error-code set is open, and quota and attachment failures are `turn_error` text (#65).** The guide states that adapters must render an unknown code by its `message` and must not match on `turn_error` text. No `quota_exceeded` or `attachment_unavailable` code was added (a wire and product decision, and a distinct disabled-account code would conflict with the deliberate non-disclosure at `identity_*`), so adapters that want to react to those cases still match text. A swept or foreign blob answers `attachment not found for this channel`, deliberately the same for both so it is no existence oracle. Typed tool failures did not add a `turn_error` code: a turn that errors after failed tool calls still carries the single `turn_error` code, with the failed calls in `OutboundEnd.tool_failures`; stable End codes for quota and attachment failures remain open.
 280. **channel-web does no conversation-ownership check (#79).** The reference web adapter takes the conversation from the request body and passes it unchecked, and omits session and refresh handling, `conversation_kind` and attachments. It is a protocol vehicle for the `oidc_jwt` path, labelled so in its module docs and the guide, not a production pattern; production adapters are third-party. Narrowed by #51: the coordinator now enforces ownership for `oidc_jwt` conversations created after the upgrade (`conversation_not_owned`); `channel-web` itself remains a vehicle, and `History` and `DeleteConversation` stay scoped to the adapter, so an adapter must check its own users on them.
 281. **Legacy NULL-owner conversations stay shared; ownership is for new conversations only (#51).** Conversations that existed at the upgrade have no owner and stay open to any verified user of the instance until an operator binds them (`kubeclaw-admin conversation ls --unowned`, `conversation set-owner`). Conversations on schemes other than `oidc_jwt` are never owned. An `oidc_jwt` adapter that hosts rooms must send `conversation_kind` GROUP, or its rooms become single-owner conversations.
 282. **Shared-room content and NULL-owner messages survive a principal erase (#52).** `user erase` removes the conversations the user owns; messages the user wrote in shared-room conversations and in NULL-owner conversations are retained (room content, risk 34), and only their `message.native_identity` label is scrubbed, by equality with the user's linked subjects (the label is adapter-asserted). An operator can erase or bind the NULL-owner ones with `conversation ls --unowned`.
@@ -2960,8 +2977,10 @@ altogether.
   `capability_user_credentials`) set backend and policy per test and restore once in
   `zz_restore_default_cluster`; every other binary entering through `ensure_control_plane` or
   `adopt_or_bring_up` heals a drifted cluster back to backend `file` with the policy present
-  (`egress` and `range_egress` keep their own `bring_up_broker()` and so neither heal nor sweep;
-  the next file in a gate run does both). The sweep deletes every labelled probe pod, the current
+  (`egress` and `range_egress` mint from `shared_ring()` too: their old private `bring_up_broker()`
+  reseeded the Secret and restarted only the broker, leaving the coordinator on the old key, and the
+  next binary that entered through `ensure_control_plane` (guard_hooks, after egress in the smoke
+  tier) failed every turn). The sweep deletes every labelled probe pod, the current
   process's included, so probe pods assume serial runs (`--test-threads=1`, as the gate runs). **Host seeding and probes:** fixtures are seeded on
   the host over a port-forward to Postgres (`KUBECLAW_ALLOW_SEED_FIXTURE=1` on the child only); the
   in-pod seed path stays as a canary (`seed_e2e_fixture_in_pod`, used by `audit_admin`). Curl probes

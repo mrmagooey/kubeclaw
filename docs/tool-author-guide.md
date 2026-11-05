@@ -517,3 +517,20 @@ Walkthrough, a port scan as a background tool:
 2. Register it as a background tool with `background.deadline_seconds` set in the manifest (a long scan is a background Job; see the `background` subsection of section 2 above for its lifetime and follow-up). The operator may also set `requires_approval` on the profile, so every scan is held for the user's `/approve`.
 3. There is no progress channel: the user sees nothing until the task completes. The result is the completion follow-up, capped by the 8 MiB log cap; above that the task fails with `tool output too large`. A deadline expiry yields no partial result, so chunk the work (a few hosts or a port range per call) to fit the deadline.
 4. Emit a compact summary, not raw tool output: run `nmap -oX -`, parse it in the wrapper, and print one JSON object with the open ports per host as the MCP result.
+
+## 12. Failures: what the model sees and what the user is told
+
+A failed call is an `isError` tool result to the model. The user is told separately, by a typed `tool_failures` entry on the turn's End
+(channel adapter guide section 6a), when their adapter declared `tool_events`. The entry carries only a fixed message chosen by a closed
+code, never your output.
+
+- **stderr is unchanged and still model-visible.** Your stderr tail is your channel to the model (`tool exited <code>: <last 50 lines>`); it is
+  not removed and it is not shown in the typed entry. Anything you print can be relayed by the model in prose.
+- **What your exit becomes.** A non-zero exit, or exit 0 with output that is not a valid result, is `tool_error`; a valid result with
+  `"isError": true` is `tool_error`; a call that outlives `timeout_seconds` is `tool_timed_out`; a tail that starts `killed: OOMKilled` or
+  `killed: evicted` is `tool_resource_limit`; the platform's own could-not-run texts (`the tool could not be run`, `the tool's pod was lost`, `the tool's workspace could
+  not be prepared`, `tool output too large`, `tool output was not valid UTF-8`, `tool execution is disabled: ...`) are `tool_unavailable`.
+- A tool that prints one of the platform's fixed texts on stderr can choose among `tool_error`, `tool_resource_limit` and `tool_unavailable`
+  for its own tool. The effect is the label only.
+- **A runner failure is per call.** If the Job runner itself fails for a call (for example the cluster refuses the Job), only that call fails: the
+  model gets the tool result `the tool could not be run` (`tool_unavailable`) and the turn carries on with the other calls.

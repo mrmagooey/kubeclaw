@@ -148,6 +148,7 @@ ignore any it receives anyway.
 | `consulted_links` | render `OutboundEnd.consulted_links` (field 6) |
 | `redaction` | can remove a user's message from the conversation when the coordinator sends `Redact` (`Features.redaction`, field 7) |
 | `presence` | render a typing indicator, declared as `presence` (field 8) in `Features`; the coordinator sends `Presence` only to an adapter that declared it |
+| `tool_events` | render `OutboundEnd.tool_failures` (field 8), declared as `tool_events` (field 10) in `Features`; the coordinator sends tool failures only to an adapter that declared it (section 6a) |
 
 An old adapter that never heard of field 6 simply does not declare it.
 
@@ -192,6 +193,8 @@ the secret backends, for anything sensitive). An instance may carry an optional
   streamed it, so an adapter that declared no streaming renders `text` from the
   end alone, and a streaming adapter should reconcile its rendered chunks with
   `text` at the end. A reply the model's provider cut off at the output limit ends with `[reply cut off: output limit reached]`; render it as ordinary text.
+- `OutboundEnd.tool_failures` (field 8) lists the tool or capability calls that failed during the turn, at most 32, in call order, and is
+  empty unless you declared `Features.tool_events`; section 6a. It rides on every kind of End.
 - Exactly one `OutboundEnd` closes the turn. If it carries `error`
   (`{code, message}`; the code says why, see section 10), the turn failed: `text` is empty and
   no attachments or links are present. Show the user the error message, EXCEPT for the codes
@@ -466,6 +469,46 @@ includes neutralising its markup and mention syntax (for example `@everyone`,
 backticks, link syntax) in titles. NEVER auto-fetch, auto-open or unfurl them;
 show the host so a user can judge.
 
+## 6a. Tool failures
+
+Spec: `docs/specs/2026-10-30-v2-typed-tool-failures.md`. `OutboundEnd.tool_failures` (field 8) is a list of
+`ToolFailure { tool, code, message }`, one per tool or capability call that failed during the turn, in call order. It is sent
+only to a session that declared `Features.tool_events` (field 10, echoed in `Registered.effective_features`); for any other
+session the field is empty on the wire. It rides on every kind of End: a completed turn, a `turn_error` End, the coded Ends
+`turn_cancelled` and `turn_timed_out` (which carry what failed before the stop), and the End of a background-task follow-up
+turn (section 11). Under `acks` the End is stored with the field intact and gated per session when it is replayed, so a failure
+notice survives an adapter restart. An older coordinator sends none; an older adapter ignores the field.
+
+- `tool` is the model-visible tool name (empty on the `more_failures` entry). `code` is one of the closed set below and always
+  matches `^[a-z_]+$`. `message` is a fixed English text chosen by `code`: it never carries tool, capability, user or model text,
+  so it is safe to show.
+- At most 32 entries. When more than 31 calls failed, entry 32 is `{tool: "", code: "more_failures", message: "further tool calls failed"}`
+  and later failures are dropped. Failures are not de-duplicated: one entry per failed call.
+- **Render an unknown code by its `message`.** The set may grow. Never drop an entry because you do not know its code, and do not
+  match on `message` text for any other purpose.
+
+| code | message | when |
+|---|---|---|
+| `tool_error` | the tool reported an error | a tool exited non-zero, printed output that is not a valid result, or returned `isError`; a built-in refused with a message meant for the model |
+| `tool_timed_out` | the tool did not finish in time | a tool Job outlived its `timeout_seconds`, or a background task passed its deadline |
+| `tool_resource_limit` | the tool was stopped for exceeding a resource limit | the tool was OOM-killed or evicted (memory or scratch limit) |
+| `tool_unavailable` | the tool could not be run | the platform could not run the tool: workspace, Job or runner failure, or unusable output |
+| `capability_unavailable` | a service this tool depends on is not reachable | a capability call failed to connect, resolve, handshake, finish in time, or answered 5xx |
+| `capability_error` | a service this tool depends on reported an error | a capability answered 4xx, an MCP error, an invalid response, or a result with `isError` |
+| `not_permitted` | this tool call is not permitted | a grant, a guard hook, a credential rule or an egress rule refused the call |
+| `approval_declined` | this tool call was not approved | the call needed approval and the user declined, did not answer in time, was absent, or could not be asked; a later call to the same tool in the same turn, after a refusal, is reported as `approval_declined` (even if the first refusal was for an oversized argument) |
+| `quota_exceeded` | a usage limit was reached for this tool | a usage limit (tool invocations, background capacity) was reached, or an anonymous sender is refused |
+| `credential_required` | a credential is needed for this tool | the call needs a credential the user has not provided or that is not available to them |
+| `invalid_call` | the tool call was not valid | the arguments did not satisfy the schema, the tool does not exist, the arguments named an unknown service, the arguments could not be reviewed, or the call was to the inert task-result marker tool |
+| `internal_error` | the tool call failed unexpectedly | a platform fault: a delegation or identity token could not be minted, the keyring is missing, an approval audit row could not be written, a background task could not be started for an internal reason, or a built-in tool returned an error it did not mark as user-facing |
+| `more_failures` | further tool calls failed | more than 31 calls failed; this entry stands for the rest |
+
+What this is not. The carrier is the End, not a live per-tool frame: the original proposal in `docs/scenario-gaps.md` was a
+`ToolEvent` frame sent as each call finished, and a live frame remains possible later work, so a streaming adapter learns of failures at
+the end of the turn, not as they happen. Successful calls are not reported. No tool stderr is removed from the model's view: it is the
+tool author's channel to the model, and the model may relay a tool's stderr or a capability's own error text in prose; an
+`on_tool_result` guard is the control for that prose. The typed field is the part that is safe by construction.
+
 ## 7. Multiple sessions and routing
 
 An instance may have several live sessions (replicas, rolling updates). A reply to an Inbound goes to the session that sent that Inbound: every frame of that turn (Start, Chunks, Presence, End, including the flagged ones) targets it while it is live. Features are taken from the session that sent the Inbound (risk 148), so replicas of one instance should still declare the same features. If the session that sent the Inbound ends mid-turn, the Start and End go to the current session and the Chunks and Presence for the rest of that turn are dropped (they are live-only). Redact goes to the session that sent the Inbound (that session holds the stored copy), is live-only, and falls back to the current session if that session is gone. A duplicate Inbound is always answered, on the session the duplicate arrived on: with a Start and an End carrying `duplicate_delivery`, or with an End alone when the Start already went out; a replayed CANCEL is answered `nothing_to_cancel` instead. A revoked or cancelled session is never routed to. Multi-replica adapters are supported for solicited replies: reply routing no longer forces a single replica.
@@ -636,6 +679,7 @@ pass, and the report names what it needs:
 | `native_identity_unnamespaced` | no `Inbound.native_identity` starts with `channel:` | at least one `Inbound` |
 | `feature_negotiation_honoured` | the harness could still deliver its reply (streaming per your `Features`) | a message after the forced drop |
 | `attachments_feature_honoured`, `consulted_links_feature_honoured` | the same reply carried an attachment ref / consulted link, only if you declared the feature | a message after the forced drop |
+| `tool_events_feature_honoured` | advisory: the same reply carried two `tool_failures` (the known code `tool_error` and the unknown code `future_code`), only if you declared `tool_events`; reported as a warning, never a failure | a message after the forced drop |
 | `idempotency_dedup` | the first message came back with the same key exactly once; a second copy of it, or a repeated fresh key, fails; FAILS at the end of the run if it was never resent | the first message, then its resend |
 | `reconnect_after_drop` | a `Register` on the same instance within 5 s of the drop | the first message, then a reconnect |
 | `max_message_bytes_respected` | fails if an `Inbound` over your declared limit arrives; passes only after the harness offered an oversize message and none arrived | a declared `Register.features.max_message_bytes` above 0 and an oversize offer (library trigger only; the CLI lists it as not exercisable) |
@@ -718,6 +762,9 @@ delays later messages of the same session from being accepted, at most 30 s, aft
   (the secret and link-code flows, for example, already use their own). Handle a code you do not know by rendering the
   `message`, never by failing, and treat an unknown code as an error End like any other. The `message` of `turn_error` is
   free text and **not a contract**: show it, do not match on it.
+
+  `turn_error` is unchanged by tool failures: a turn that fails after some tool calls failed still carries the single `turn_error` code, with the
+  failed calls in `tool_failures` (section 6a). Stable codes for quota and attachment failures remain future work.
 
 **A hook's message in `turn_error`.** When an attachment hook (or any fail-closed hook) refuses a turn and supplies its own explanation, the `turn_error` `message` is
 `<capability name>: <text>`. That text is third-party plain text: the coordinator strips control and format characters and caps it at 300 characters, but the
@@ -861,6 +908,9 @@ The undeliverable notice below has the same three-frame shape (Start, then one E
   whole time), the coordinator sends ONE generic error End, code `task_undeliverable`, text
   `a background task result could not be delivered`, with no task content, on a fresh `turn_id` after a Start.
   Render it like any error End. It is sent once; nothing retries it.
+- **A follow-up can report a failed task.** When the task ended `failed` or `timed_out`, the follow-up's End carries one `tool_failures`
+  entry for it (`tool_error` for a failed tool Job, `capability_error` for a failed capability task, `tool_timed_out` for a timeout), if you
+  declared `tool_events`, even when the model's reply does not mention the failure. For a background capability task the entry's `tool` is the capability name. A delivery that is deferred or given up reports nothing.
 - **Nothing is sent when access was lost** (the user was disabled, or lost the right to use the capability) or
   when the conversation or channel no longer exists.
 - Your verification scheme does not matter here: a follow-up is coordinator-originated, like a schedule. A
@@ -1255,6 +1305,7 @@ work with your adapter unchanged.
 | `KUBECLAW_BLOB_BASE_URL` | base URL of the coordinator's blob listener (9001), for attachments | channel-http: yes | channel-http |
 | `KUBECLAW_BROKER_CONNECT_ADDR` | `host:port` of the broker's CONNECT tunnel listener, e.g. `broker.kubeclaw.svc.cluster.local:8443` (section 16a) | channels that tunnel to a third-party host | channel-irc, channel-local |
 | `KUBECLAW_BROKER_TOKEN_FILE` | file holding the tunnel/broker token (section 16), re-read on use | channels that reach a third-party system | channel-irc, channel-matrix, channel-web |
+| `KUBECLAW_CHANNEL_DECLARE_TOOL_EVENTS`, `KUBECLAW_CHANNEL_DECLARE_PRESENCE` | declare `tool_events` / `presence`; only the exact value `true` declares them (default off). channel-http renders the End's `tool_failures` in the SSE `done` event as `"tool_failures": [{"tool","code","message"}]` (absent when empty) | no | channel-http |
 | `KUBECLAW_CHANNEL_DECLARE_STREAMING`, `_ATTACHMENTS`, `_CONSULTED_LINKS`, `KUBECLAW_MAX_MESSAGE_BYTES` | what `Register.features` declares; only the exact value `false` turns a feature off | no | channel-http (streaming also channel-web) |
 
 The adapter-specific variables (`KUBECLAW_IRC_*`, `MATRIX_*`, `KUBECLAW_OIDC_*`, ...) are documented in each adapter's `main.rs`.

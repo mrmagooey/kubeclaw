@@ -761,6 +761,11 @@ pub fn normalize_tool_content(
     Normalized { text, is_error }
 }
 
+/// An MCP-shaped result: an object whose `content` is an array.
+pub fn is_mcp_shaped(v: &Value) -> bool {
+    v.get("content").is_some_and(|c| c.is_array())
+}
+
 /// A non-MCP-shaped value (an object whose `content` is not an array) becomes
 /// one compact-JSON text block; an already MCP-shaped result passes through.
 /// Moved from `turn/mod.rs::mcp_wrap_builtin_result` (G2), behaviour unchanged.
@@ -769,7 +774,7 @@ pub fn normalize_tool_content(
 /// `BuiltinTool::call`). A Job result of that shape is likewise passed through
 /// unwrapped, so its `content` array is rendered as MCP blocks.
 pub fn wrap_non_mcp(v: Value) -> Value {
-    if v.get("content").is_some_and(|c| c.is_array()) {
+    if is_mcp_shaped(&v) {
         return v;
     }
     serde_json::json!({

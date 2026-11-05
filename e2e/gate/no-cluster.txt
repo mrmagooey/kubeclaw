@@ -28,6 +28,7 @@ docs_tool_grants_task_progress
 docs_tool_pod_small
 docs_tool_scratch
 docs_triage_batch_a
+docs_typed_tool_failures
 docs_turn_post_text
 deploy_ops_render
 install_render

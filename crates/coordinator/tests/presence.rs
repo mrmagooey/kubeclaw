@@ -606,6 +606,16 @@ impl kubeclaw_coordinator::turn::OutboundSink for OrderSink {
         self.log.lock().unwrap().push((t.to_string(), "end"));
         self.inner.send_end_coded(t, code, message).await
     }
+    async fn send_end_coded_with_failures(
+        &self,
+        t: &str,
+        code: &str,
+        message: &str,
+        tool_failures: Vec<kubeclaw_proto::channel::ToolFailure>,
+    ) -> anyhow::Result<kubeclaw_coordinator::RouteOutcome> {
+        self.log.lock().unwrap().push((t.to_string(), "end"));
+        self.inner.send_end_coded_with_failures(t, code, message, tool_failures).await
+    }
 }
 
 #[tokio::test]

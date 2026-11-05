@@ -12,6 +12,7 @@ use kubeclaw_store::conversation::Role as StoreRole;
 use super::context;
 use super::tools::{authorize_capability_tool, authorize_tool, BuiltinTool, CallMeta};
 use super::TurnContext;
+use crate::turn::tools::user_bail;
 
 pub const READ_MESSAGE_TOOL: &str = "kubeclaw/read_message";
 
@@ -225,11 +226,11 @@ impl BuiltinTool for ReadMessageBuiltin {
         // nothing about whether `message_id` exists.
         let max_page = max_page_chars(self.window, meta.group_size);
         if max_page == 0 {
-            anyhow::bail!(TOO_MANY_TOOL_CALLS_TO_PAGE);
+            user_bail!(TOO_MANY_TOOL_CALLS_TO_PAGE);
         }
 
         let Some(message_id) = arguments["message_id"].as_i64() else {
-            anyhow::bail!("message_id is required");
+            user_bail!("message_id is required");
         };
         let offset = arguments["offset"].as_u64().unwrap_or(0) as usize;
         let length = effective_length(arguments["length"].as_u64(), max_page);
@@ -243,7 +244,7 @@ impl BuiltinTool for ReadMessageBuiltin {
                 conversation = %ctx.conversation.0,
                 "read_message: no such row in this conversation"
             );
-            anyhow::bail!(NO_SUCH_MESSAGE);
+            user_bail!(NO_SUCH_MESSAGE);
         };
 
         if row.role == StoreRole::Tool {
@@ -279,12 +280,12 @@ impl BuiltinTool for ReadMessageBuiltin {
                     conversation = %ctx.conversation.0,
                     "read_message: producing tool is no longer authorized"
                 );
-                anyhow::bail!(NO_SUCH_MESSAGE);
+                user_bail!(NO_SUCH_MESSAGE);
             }
         }
 
         let Some(text) = context::extract_text(&row) else {
-            anyhow::bail!(NO_SUCH_MESSAGE);
+            user_bail!(NO_SUCH_MESSAGE);
         };
         let total = text.chars().count();
         let (page, end) = page_of(&text, offset, length);

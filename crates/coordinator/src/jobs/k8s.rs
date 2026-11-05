@@ -10,6 +10,7 @@
 use super::{
     credential_ids_skipping, tail, BackgroundStart, BgObservation, DeleteOutcome, JobResult,
     JobRunner, ServiceGrant, StartOutcome, ToolInvocation, ToolManifestRow, WorkspaceAttachment,
+    KILLED_EVICTED_PREFIX, OOM_KILLED_REASON, TOOL_OUTPUT_NOT_UTF8, WORKSPACE_NOT_PREPARED,
     TOOL_DELEGATION_MOUNT_PATH, TOOL_IDENTITY_MOUNT_PATH, TOOL_TOKEN_MOUNT_PATH,
 };
 use anyhow::Context;
@@ -282,7 +283,7 @@ fn interpret_pod_exit(exit: PodExit, output: &str) -> JobResult {
         }
         PodExit::Evicted { exit_code, message } => JobResult::Error {
             exit_code,
-            stderr_tail: format!("killed: evicted ({message})\n{}", tail(output, 50)),
+            stderr_tail: format!("{KILLED_EVICTED_PREFIX} ({message})\n{}", tail(output, 50)),
         },
     }
 }
@@ -1133,16 +1134,11 @@ pub(crate) fn log_read_to_result(
         }
         Err(kube::Error::FromUtf8(_)) => Ok(JobResult::Error {
             exit_code,
-            stderr_tail: "tool output was not valid UTF-8".to_string(),
+            stderr_tail: TOOL_OUTPUT_NOT_UTF8.to_string(),
         }),
         Err(e) => Err(anyhow::Error::new(e).context("reading the background Job's log")),
     }
 }
-
-/// The container's `reason` (`ContainerStateTerminated.reason`) that means
-/// the kubelet killed it for exceeding its memory limit -- architecture
-/// spec §7.2's "Job timeout / OOM" failure mode.
-const OOM_KILLED_REASON: &str = "OOMKilled";
 
 /// Turns a finished attempt's raw exit code, termination reason, and
 /// captured stdio into the `JobResult` the turn loop sees. Never called for
@@ -1208,7 +1204,7 @@ fn workspace_failed(
     );
     JobResult::Error {
         exit_code: 1,
-        stderr_tail: "the tool's workspace could not be prepared".to_string(),
+        stderr_tail: WORKSPACE_NOT_PREPARED.to_string(),
     }
 }
 
@@ -5023,6 +5019,29 @@ mod tool_job_failed_tests {
             turn_id: "turn-00000001".to_string(),
             workspace: "/workspace/turn-00000001".to_string(),
         }
+    }
+
+    /// The drift test of spec 4.3: every platform failure text is classified, and each text is built through its REAL
+    /// producer, so renaming a text in one place cannot silently turn `tool_unavailable` into `tool_error`.
+    #[test]
+    fn every_platform_failure_text_is_classified_through_its_real_producer() {
+        use crate::turn::failure::{from_job_result, FailureCode as F};
+        let cause = || anyhow::anyhow!("cause");
+        assert_eq!(from_job_result(&tool_job_failed("j", &tool(), &invocation(), cause())), Some(F::ToolUnavailable));
+        assert_eq!(from_job_result(&workspace_failed("j", &tool(), &invocation(), cause())), Some(F::ToolUnavailable));
+        let too_large = log_read_to_result(0, None, Ok("x".repeat(BACKGROUND_LOG_LIMIT_BYTES + 1))).unwrap();
+        assert_eq!(from_job_result(&too_large), Some(F::ToolUnavailable));
+        let bad = kube::Error::FromUtf8(String::from_utf8(vec![b'o', b'k', 0xFF]).unwrap_err());
+        assert_eq!(from_job_result(&log_read_to_result(0, None, Err(bad)).unwrap()), Some(F::ToolUnavailable));
+        let oom = interpret_completion(137, Some("OOMKilled"), "", "tail");
+        assert_eq!(from_job_result(&oom), Some(F::ToolResourceLimit));
+        let evicted = interpret_pod_exit(PodExit::Evicted { exit_code: 137, message: "Usage of EmptyDir".into() }, "log");
+        assert_eq!(from_job_result(&evicted), Some(F::ToolResourceLimit));
+        // positive controls: a plain non-zero exit and a bad-output exit 0 are the tool's own error
+        assert_eq!(from_job_result(&interpret_completion(2, None, "", "disk full")), Some(F::ToolError));
+        assert_eq!(from_job_result(&interpret_completion(0, None, "not json", "boom")), Some(F::ToolError));
+        // a kill WITHOUT the OOM reason is not a resource limit (`kill -9` by the tool itself)
+        assert_eq!(from_job_result(&interpret_completion(137, None, "", "")), Some(F::ToolError));
     }
 
     /// Task 1: ANY main-container infrastructure failure (not a real

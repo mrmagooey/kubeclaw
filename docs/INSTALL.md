@@ -2792,6 +2792,9 @@ probes". Spec: [2026-10-08-v2-capability-health.md](specs/2026-10-08-v2-capabili
 Any success returns a capability to `healthy` (failures reset to 0), from any state. A re-`put` that changes nothing (the
 idempotent helm re-apply) does not reset the state.
 
+When a capability granted whole is `unreachable`, its listing fails, or the tool-listing phase exceeds its 10 s budget, the turn tells the model once, in the turn's system prompt, with `capability <name> is currently unavailable; its tools are not offered in this turn`, so it can say the service is down; its tools are
+not offered in this turn. A capability granted only per tool gets no note. Nothing is shown to the user from this (no call was made). The note is per turn and never stored (it is part of that turn's system prompt, so it never displaces the user's message or a task result as the newest input).
+
 ```bash
 kubeclaw-admin registry list capability --token "$T"                  # JSON; every entry carries a "health" object
 kubeclaw-admin registry get capability --name docs_index --token "$T" # the same object for one capability

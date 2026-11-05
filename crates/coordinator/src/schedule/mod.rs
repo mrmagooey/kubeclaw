@@ -29,6 +29,7 @@ use kubeclaw_store::conversation::load_conversation;
 use kubeclaw_store::schedule::{ScheduleId, ScheduleRow, Trigger};
 use kubeclaw_store::ChannelInstanceId;
 use serde::Deserialize;
+use crate::turn::tools::{user_bail, user_err};
 
 pub mod lifecycle;
 pub use lifecycle::{
@@ -111,7 +112,7 @@ pub async fn handle_schedule_turn(
     {
         QuotaDecision::Allow => {}
         QuotaDecision::Exceeded { retry_after_secs } => {
-            anyhow::bail!(
+            user_bail!(
                 "{SCHEDULE_TURN_TOOL}: quota exceeded for schedule_create; retry after {retry_after_secs}s"
             );
         }
@@ -119,28 +120,33 @@ pub async fn handle_schedule_turn(
         // case -- see `quota::ANONYMOUS_DENIED_MESSAGE`'s own doc comment.
         QuotaDecision::AnonymousDenied => {
             tracing::warn!(reason = crate::turn::ANONYMOUS_NO_BUCKET_REASON, instance_id = %ctx.channel_instance, "schedule_create refused: anonymous sender with no schedule_create bucket");
-            anyhow::bail!("{SCHEDULE_TURN_TOOL}: {}", quota::ANONYMOUS_DENIED_MESSAGE);
+            user_bail!("{SCHEDULE_TURN_TOOL}: {}", quota::ANONYMOUS_DENIED_MESSAGE);
         }
     }
 
     let args: ScheduleTurnArgs = serde_json::from_value(arguments)
-        .map_err(|e| anyhow::anyhow!("{SCHEDULE_TURN_TOOL}: invalid arguments: {e}"))?;
+        .map_err(|e| user_err!("{SCHEDULE_TURN_TOOL}: invalid arguments: {e}"))?;
 
     let trigger = match (args.cron, args.at) {
         (Some(cron), None) => Trigger::Cron(cron),
         (None, Some(at)) => {
             let at = chrono::DateTime::parse_from_rfc3339(&at)
-                .map_err(|e| anyhow::anyhow!("{SCHEDULE_TURN_TOOL}: invalid `at`: {e}"))?
+                .map_err(|e| user_err!("{SCHEDULE_TURN_TOOL}: invalid `at`: {e}"))?
                 .with_timezone(&chrono::Utc);
             Trigger::OneShot(at)
         }
         (None, None) => {
-            anyhow::bail!("{SCHEDULE_TURN_TOOL}: one of `cron` or `at` is required")
+            user_bail!("{SCHEDULE_TURN_TOOL}: one of `cron` or `at` is required")
         }
         (Some(_), Some(_)) => {
-            anyhow::bail!("{SCHEDULE_TURN_TOOL}: `cron` and `at` are mutually exclusive")
+            user_bail!("{SCHEDULE_TURN_TOOL}: `cron` and `at` are mutually exclusive")
         }
     };
+
+    // A bad cron expression is the model's own input: say so in text it can act on, rather than
+    // letting the store's plain error become an opaque internal one.
+    kubeclaw_store::schedule::validate_trigger(&trigger)
+        .map_err(|e| user_err!("{SCHEDULE_TURN_TOOL}: {e}"))?;
 
     // The pin: principal, channel_instance and conversation_ref come from
     // `ctx`, never from `args`. `args` contributed nothing but `payload` and

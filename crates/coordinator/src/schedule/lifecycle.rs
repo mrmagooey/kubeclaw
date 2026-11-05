@@ -16,6 +16,7 @@ use serde::Deserialize;
 
 use crate::turn::tools::{BuiltinTool, CallMeta};
 use crate::turn::TurnContext;
+use crate::turn::tools::{user_bail, user_err};
 
 pub const LIST_SCHEDULES_TOOL: &str = "kubeclaw/list_schedules";
 pub const CANCEL_SCHEDULE_TOOL: &str = "kubeclaw/cancel_schedule";
@@ -172,9 +173,9 @@ impl BuiltinTool for CancelScheduleBuiltin {
         _meta: CallMeta,
     ) -> anyhow::Result<serde_json::Value> {
         let args: CancelArgs = serde_json::from_value(arguments)
-            .map_err(|e| anyhow::anyhow!("{CANCEL_SCHEDULE_TOOL}: invalid arguments: {e}"))?;
+            .map_err(|e| user_err!("{CANCEL_SCHEDULE_TOOL}: invalid arguments: {e}"))?;
         let id = ScheduleId(uuid::Uuid::parse_str(&args.schedule_id).map_err(|_| {
-            anyhow::anyhow!("{CANCEL_SCHEDULE_TOOL}: invalid arguments: schedule_id must be a UUID")
+            user_err!("{CANCEL_SCHEDULE_TOOL}: invalid arguments: schedule_id must be a UUID")
         })?);
         let outcome = schedule::cancel_owned_schedule(
             &self.pool,
@@ -193,7 +194,7 @@ impl BuiltinTool for CancelScheduleBuiltin {
                 false
             }
             CancelOutcome::AlreadyCancelled => true,
-            CancelOutcome::NotFound => anyhow::bail!(NO_SUCH_SCHEDULE),
+            CancelOutcome::NotFound => user_bail!(NO_SUCH_SCHEDULE),
         };
         Ok(serde_json::json!({
             "schedule_id": id.0.to_string(),

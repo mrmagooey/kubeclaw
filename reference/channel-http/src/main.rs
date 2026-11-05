@@ -19,7 +19,7 @@ use kubeclaw_proto::channel::{
     channel_msg, channel_service_client::ChannelServiceClient, coordinator_msg, Ack, ChannelMsg,
     CoordinatorMsg, Features, Inbound, Register,
 };
-use kubeclaw_proto::channel::{AttachmentRef, Link};
+use kubeclaw_proto::channel::{AttachmentRef, Link, ToolFailure};
 
 const CRED_HEADER: &str = "x-kubeclaw-channel-credential";
 /// Names the instance whose credential is presented on the unary `History` rpc.
@@ -58,6 +58,7 @@ struct Config {
     declare_attachments: bool,
     declare_consulted_links: bool,
     declare_presence: bool,
+    declare_tool_events: bool,
     /// A12: the coordinator's blob upload origin (e.g.
     /// `http://127.0.0.1:<port-forwarded-9001>` in e2e, or the in-cluster
     /// Service DNS name in a real deployment) -- a second address from
@@ -112,6 +113,10 @@ impl Config {
             declare_presence: std::env::var("KUBECLAW_CHANNEL_DECLARE_PRESENCE")
                 .map(|v| v == "true")
                 .unwrap_or(false),
+            // TEST VEHICLE: default off; only the exact value "true" declares tool_events.
+            declare_tool_events: std::env::var("KUBECLAW_CHANNEL_DECLARE_TOOL_EVENTS")
+                .map(|v| v == "true")
+                .unwrap_or(false),
             blob_base_url: std::env::var("KUBECLAW_BLOB_BASE_URL")
                 .expect("KUBECLAW_BLOB_BASE_URL must be set"),
         }
@@ -132,6 +137,7 @@ impl Config {
                 threads: false,
                 reactions: false,
                 max_message_bytes: self.max_message_bytes,
+                tool_events: self.declare_tool_events,
             }),
         }
     }
@@ -338,6 +344,7 @@ struct DonePayload {
     text: String,
     attachments: Vec<AttachmentRef>,
     consulted_links: Vec<Link>,
+    tool_failures: Vec<ToolFailure>,
 }
 
 enum IdemState {
@@ -475,6 +482,7 @@ enum TurnEvent {
         error: Option<String>,
         attachments: Vec<AttachmentRef>,
         consulted_links: Vec<Link>,
+        tool_failures: Vec<ToolFailure>,
     },
 }
 
@@ -482,6 +490,7 @@ enum TurnEvent {
 struct Declared {
     attachments: bool,
     consulted_links: bool,
+    tool_events: bool,
 }
 
 impl From<&Config> for Declared {
@@ -489,6 +498,7 @@ impl From<&Config> for Declared {
         Declared {
             attachments: c.declare_attachments,
             consulted_links: c.declare_consulted_links,
+            tool_events: c.declare_tool_events,
         }
     }
 }
@@ -946,6 +956,7 @@ fn render_done(
     text: &str,
     attachments: &[AttachmentRef],
     consulted_links: &[Link],
+    tool_failures: &[ToolFailure],
 ) -> serde_json::Value {
     let mut v = serde_json::json!({ "done": true, "text": text });
     if !attachments.is_empty() {
@@ -960,12 +971,19 @@ fn render_done(
             .map(|l| serde_json::json!({"uri": l.uri, "title": l.title}))
             .collect();
     }
+    if !tool_failures.is_empty() {
+        // Codes and messages are passed through verbatim: an unknown code is rendered by its message (the guide's rule).
+        v["tool_failures"] = tool_failures
+            .iter()
+            .map(|f| serde_json::json!({"tool": f.tool, "code": f.code, "message": f.message}))
+            .collect();
+    }
     v
 }
 
 fn final_only_stream(p: DonePayload) -> Sse<EventStream> {
     let event =
-        Event::default().data(render_done(&p.text, &p.attachments, &p.consulted_links).to_string());
+        Event::default().data(render_done(&p.text, &p.attachments, &p.consulted_links, &p.tool_failures).to_string());
     Sse::new(Box::pin(stream::once(async move { Ok(event) })))
 }
 
@@ -1317,8 +1335,9 @@ async fn post_message(
                     error,
                     attachments,
                     consulted_links,
+                    tool_failures,
                 } => {
-                    // An error turn carries no rich extras.
+                    // An error turn carries no attachments or links (it keeps its tool failures).
                     let (attachments, consulted_links) = if error.is_some() {
                         (vec![], vec![])
                     } else {
@@ -1331,6 +1350,7 @@ async fn post_message(
                             text: shown.clone(),
                             attachments: attachments.clone(),
                             consulted_links: consulted_links.clone(),
+                            tool_failures: tool_failures.clone(),
                         },
                     );
                     // The client that asked has gone away (its SSE response was dropped): the End reached nobody.
@@ -1355,6 +1375,7 @@ async fn post_message(
                             error: None,
                             attachments,
                             consulted_links,
+                            tool_failures,
                         })
                         .await;
                     break;
@@ -1372,8 +1393,8 @@ async fn post_message(
                 TurnEvent::Typing { conversation, typing } => {
                     yield Ok(Event::default().event("typing").data(render_typing(&conversation, typing).to_string()));
                 }
-                TurnEvent::Done { text, attachments, consulted_links, .. } => {
-                    yield Ok(Event::default().data(render_done(&text, &attachments, &consulted_links).to_string()));
+                TurnEvent::Done { text, attachments, consulted_links, tool_failures, .. } => {
+                    yield Ok(Event::default().data(render_done(&text, &attachments, &consulted_links, &tool_failures).to_string()));
                     break;
                 }
             }
@@ -1450,6 +1471,11 @@ async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder, declared: &Declared) 
                         },
                         consulted_links: if declared.consulted_links {
                             e.consulted_links
+                        } else {
+                            vec![]
+                        },
+                        tool_failures: if declared.tool_events {
+                            e.tool_failures
                         } else {
                             vec![]
                         },
@@ -1918,6 +1944,7 @@ mod tests {
             error: None,
             attachments: vec![],
             consulted_links: vec![],
+            tool_failures: vec![],
         })
         .await
         .unwrap();
@@ -2203,6 +2230,7 @@ mod tests {
             declare_attachments: true,
             declare_consulted_links: true,
             declare_presence: false,
+            declare_tool_events: false,
             blob_base_url,
         }
     }
@@ -2580,7 +2608,7 @@ mod tests {
         // by sending only OutboundEnd, no OutboundStart/OutboundChunk. The
         // renderer must still produce exactly one correct final-message JSON
         // object, with no dependency on any chunk having rendered first.
-        let rendered = render_done("final answer", &[], &[]);
+        let rendered = render_done("final answer", &[], &[], &[]);
         assert_eq!(rendered["done"], true);
         assert_eq!(rendered["text"], "final answer");
         assert!(rendered.get("delta").is_none());
@@ -2609,7 +2637,7 @@ mod tests {
     #[test]
     fn rendered_done_and_history_include_the_attachment_name() {
         let a = AttachmentRef { uri: "u".into(), mime: "m".into(), size: 1, sha256: "s".into(), name: "n.txt".into() };
-        assert_eq!(render_done("t", &[a.clone()], &[])["attachments"][0]["name"], "n.txt");
+        assert_eq!(render_done("t", &[a.clone()], &[], &[])["attachments"][0]["name"], "n.txt");
         let h = history_json(kubeclaw_proto::channel::HistoryResponse {
             messages: vec![kubeclaw_proto::channel::HistoryMessage { attachments: vec![a], ..Default::default() }],
             ..Default::default()
@@ -2631,7 +2659,7 @@ mod tests {
     #[tokio::test]
     async fn dispatch_deletes_the_stored_copy_on_a_flagged_start_and_on_a_flagged_end() {
         use kubeclaw_proto::channel::{OutboundEnd, OutboundStart};
-        let declared = Declared { attachments: false, consulted_links: false };
+        let declared = Declared { attachments: false, consulted_links: false, tool_events: false };
         let turns = TurnBinder::default();
         turns.store_sent("c", "k1", "/secret a b");
         turns.store_sent("c", "k2", "/secret c d");
@@ -2681,7 +2709,7 @@ mod tests {
 
     #[test]
     fn done_carries_attachments_and_links_only_when_present() {
-        let none = render_done("t", &[], &[]);
+        let none = render_done("t", &[], &[], &[]);
         assert!(none.get("attachments").is_none() && none.get("consulted_links").is_none());
         let rich = render_done(
             "t",
@@ -2690,6 +2718,7 @@ mod tests {
                 uri: "https://example.com/s".into(),
                 title: "S".into(),
             }],
+            &[],
         );
         assert_eq!(rich["attachments"][0]["mime"], "image/png");
         assert_eq!(rich["attachments"][0]["size"], 70);
@@ -2706,6 +2735,7 @@ mod tests {
                 uri: "https://e.com".into(),
                 title: String::new(),
             }],
+            &[],
         );
         assert!(only_links.get("attachments").is_none());
     }
@@ -2723,6 +2753,7 @@ mod tests {
                         uri: "https://example.com/s".into(),
                         title: "S".into(),
                     }],
+                    tool_failures: Vec::new(),
                     conversation_ref: String::new(),
                     inbound_consumed_secret: false,
                 },
@@ -2733,6 +2764,7 @@ mod tests {
                 Declared {
                     attachments: false,
                     consulted_links: false,
+                    tool_events: false,
                 },
                 0,
                 0,
@@ -2741,6 +2773,7 @@ mod tests {
                 Declared {
                     attachments: true,
                     consulted_links: false,
+                    tool_events: false,
                 },
                 1,
                 0,
@@ -2749,6 +2782,7 @@ mod tests {
                 Declared {
                     attachments: false,
                     consulted_links: true,
+                    tool_events: false,
                 },
                 0,
                 1,
@@ -2757,6 +2791,7 @@ mod tests {
                 Declared {
                     attachments: true,
                     consulted_links: true,
+                    tool_events: false,
                 },
                 1,
                 1,
@@ -2792,12 +2827,74 @@ mod tests {
                 text: "t".into(),
                 attachments: vec![att()],
                 consulted_links: vec![],
+                tool_failures: vec![],
             },
         );
         match cache.check_or_reserve("k") {
             IdemState::Done(p) => assert_eq!((p.text.as_str(), p.attachments.len()), ("t", 1)),
             _ => panic!("expected the cached terminal payload"),
         }
+    }
+
+    fn tf(tool: &str, code: &str, message: &str) -> ToolFailure {
+        ToolFailure { tool: tool.into(), code: code.into(), message: message.into() }
+    }
+
+    #[test]
+    fn done_carries_tool_failures_only_when_present_and_passes_unknown_codes_through_verbatim() {
+        let none = render_done("t", &[], &[], &[]);
+        assert!(none.get("tool_failures").is_none(), "absent when empty");
+        let v = render_done(
+            "t",
+            &[],
+            &[],
+            &[
+                tf("mail__peek", "tool_error", "the tool reported an error"),
+                tf("x", "future_code", "a message for a code this adapter does not know"),
+            ],
+        );
+        assert_eq!(
+            v["tool_failures"][0],
+            serde_json::json!({"tool": "mail__peek", "code": "tool_error", "message": "the tool reported an error"})
+        );
+        assert_eq!(
+            v["tool_failures"][1],
+            serde_json::json!({"tool": "x", "code": "future_code", "message": "a message for a code this adapter does not know"}),
+            "an unknown code is rendered by its message, never mapped or dropped"
+        );
+        assert_eq!(v["tool_failures"].as_array().map(Vec::len), Some(2));
+    }
+
+    #[tokio::test]
+    async fn dispatch_ignores_tool_failures_unless_tool_events_was_declared() {
+        let end = || CoordinatorMsg {
+            payload: Some(coordinator_msg::Payload::OutboundEnd(kubeclaw_proto::channel::OutboundEnd {
+                turn_id: "t1".into(),
+                text: "hi".into(),
+                tool_failures: vec![tf("a", "tool_error", "the tool reported an error")],
+                ..Default::default()
+            })),
+        };
+        for (declared, want) in [(false, 0usize), (true, 1usize)] {
+            let d = Declared { attachments: false, consulted_links: false, tool_events: declared };
+            let binder = TurnBinder::default();
+            let (tx, mut rx) = mpsc::channel(4);
+            binder.register_waiter("", "k", tx);
+            dispatch(end(), &binder, &d).await;
+            match rx.recv().await {
+                Some(TurnEvent::Done { tool_failures, .. }) => assert_eq!(tool_failures.len(), want, "declared={declared}"),
+                _ => panic!("expected Done"),
+            }
+        }
+    }
+
+    #[test]
+    fn register_declares_tool_events_only_when_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = test_config("http-te", &dir.path().join("cred"), "http://127.0.0.1:1".into());
+        assert!(!cfg.register().features.unwrap().tool_events, "default off");
+        cfg.declare_tool_events = true;
+        assert!(cfg.register().features.unwrap().tool_events);
     }
 
     #[test]
@@ -2815,7 +2912,7 @@ mod tests {
         let turns = TurnBinder::default();
         let (tx, mut rx) = mpsc::channel(4);
         turns.register_waiter("conv-1", "k1", tx);
-        let declared = Declared { attachments: true, consulted_links: true };
+        let declared = Declared { attachments: true, consulted_links: true, tool_events: false };
         dispatch(
             CoordinatorMsg {
                 payload: Some(coordinator_msg::Payload::Presence(
@@ -2854,7 +2951,7 @@ mod tests {
             "k1",
             kubeclaw_proto::channel::OutboundOrigin::OriginReply as i32,
         );
-        let declared = Declared { attachments: true, consulted_links: true };
+        let declared = Declared { attachments: true, consulted_links: true, tool_events: false };
         dispatch(
             CoordinatorMsg {
                 payload: Some(coordinator_msg::Payload::Presence(
@@ -2900,6 +2997,7 @@ mod tests {
                     consulted_links: vec![],
                     conversation_ref: String::new(),
                     inbound_consumed_secret: false,
+                    tool_failures: Vec::new(),
                 },
             )),
         }
@@ -2910,6 +3008,7 @@ mod tests {
         let declared = Declared {
             attachments: true,
             consulted_links: true,
+            tool_events: false,
         };
         let binder = TurnBinder::default();
         // No waiter: a task follow-up (or a scheduled turn). Recorded.
@@ -3014,6 +3113,7 @@ mod tests {
         let declared = Declared {
             attachments: false,
             consulted_links: false,
+            tool_events: false,
         };
         let binder = TurnBinder::default();
         let (tx_a, mut rx_a) = mpsc::channel(4);
@@ -3043,6 +3143,7 @@ mod tests {
         let declared = Declared {
             attachments: false,
             consulted_links: false,
+            tool_events: false,
         };
         let binder = TurnBinder::default();
         let (tx_1, mut rx_1) = mpsc::channel(4);
@@ -3077,6 +3178,7 @@ mod tests {
                 text: "alice's reply".into(),
                 attachments: vec![],
                 consulted_links: vec![],
+                tool_failures: vec![],
             },
         );
         assert!(
@@ -3095,6 +3197,7 @@ mod tests {
         let declared = Declared {
             attachments: false,
             consulted_links: false,
+            tool_events: false,
         };
         let binder = TurnBinder::default();
         let (tx, mut rx) = mpsc::channel(4);
@@ -3131,6 +3234,7 @@ mod tests {
         let declared = Declared {
             attachments: false,
             consulted_links: false,
+            tool_events: false,
         };
         let binder = TurnBinder::default();
         let (tx, mut rx) = mpsc::channel(4);
@@ -3209,6 +3313,7 @@ mod tests {
         Declared {
             attachments: true,
             consulted_links: true,
+            tool_events: false,
         }
     }
 

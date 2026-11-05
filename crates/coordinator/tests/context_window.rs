@@ -850,22 +850,14 @@ async fn a_multi_tool_group_is_present_whole_when_never_compacted() {
     assert_tool_results_are_paired(&last.messages);
 }
 
-/// Coordinator follow-up #18: an `Err` out of `run_one_tool_call` (a real
-/// infra failure -- quota DB, authorization, a JobRunner error, a
-/// capability client error -- as opposed to a `JobResult::Error`, which is
-/// already an `isError` result) used to propagate straight out of the tool
-/// loop via `?`, AFTER the assistant row carrying every `tool_use` block of
-/// this response was already persisted but BEFORE any of their
-/// `tool_result` rows were. A later turn's `load_context` then hands the
-/// LLM an assistant `tool_use` with no paired `tool_result`, which the
-/// Anthropic API rejects -- the conversation is wedged permanently.
+/// A `JobRunner` `Err` used to end the turn after persisting synthetic results (follow-up #18); it is now a per-call
+/// `isError` result (docs/specs/2026-10-30-v2-typed-tool-failures.md D8). The synthetic-result path remains for a DB error
+/// persisting a real result (`a_real_result_that_cannot_be_persisted_gets_synthetic_error_results_for_every_pending_id`).
 ///
-/// `tool_bad` has no canned result, so `FakeJobRunner::run` returns `Err`
-/// for it (`crates/coordinator/src/jobs/fake.rs`) -- it goes FIRST so
-/// `tool_ok` (which IS canned, and would otherwise succeed) is the
-/// "remaining, not-yet-run" id the fix must also cover.
+/// `tool_bad` has no canned result, so `FakeJobRunner::run` returns `Err` for it
+/// (`crates/coordinator/src/jobs/fake.rs`); it goes FIRST so `tool_ok` (canned) proves the batch continues.
 #[tokio::test]
-async fn an_orphaned_tool_use_gets_synthetic_error_results_and_the_turn_errors() {
+async fn a_job_runner_err_is_a_per_call_result_and_the_turn_completes() {
     let (pool, _container) = test_pool().await;
     let (pat, conv) = setup_conv(&pool, "chan-orphan").await;
     insert_tool(&pool, "tool_ok").await;
@@ -881,6 +873,98 @@ async fn an_orphaned_tool_use_gets_synthetic_error_results_and_the_turn_errors()
         ),
     );
     let jobs = Arc::new(FakeJobRunner::new(canned));
+
+    let fake = Arc::new(FakeLlm::scripted(vec![
+        vec![
+            StreamEvent::ToolCall {
+                id: "c1".to_string(),
+                name: "tool_bad".to_string(),
+                arguments: serde_json::json!({}),
+            },
+            StreamEvent::ToolCall {
+                id: "c2".to_string(),
+                name: "tool_ok".to_string(),
+                arguments: serde_json::json!({}),
+            },
+            StreamEvent::End {
+                stop_reason: "tool_use".into(),
+            },
+        ],
+        reply("recovered", 10),
+    ]));
+    let sink = Arc::new(RecordingSink::default());
+    let mut deps = deps_with(&pool, fake.clone(), sink.clone());
+    deps.jobs = jobs;
+    run(&deps, turn_ctx(conv, pat, "chan-orphan", "t-1"), "go").await;
+
+    let (text, error) = sink.ended.lock().unwrap().clone().expect("send_end was called");
+    assert_eq!(error, None, "a JobRunner Err no longer ends the turn");
+    assert_eq!(text, "recovered");
+    let rows: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT content FROM message WHERE conversation_id = $1 AND role = 'tool' ORDER BY id",
+    )
+    .bind(conv.0)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2, "both c1 and c2 have a tool_result row");
+    let (bad, ok) = (&rows[0][0], &rows[1][0]);
+    assert_eq!((bad["tool_use_id"].as_str(), bad["is_error"].as_bool()), (Some("c1"), Some(true)));
+    assert_eq!(
+        bad["content"], "the tool could not be run",
+        "the fixed per-call text, never FakeJobRunner's own 'no canned result' text"
+    );
+    assert_eq!((ok["tool_use_id"].as_str(), ok["is_error"].as_bool()), (Some("c2"), Some(false)));
+    assert_eq!(ok["content"], "ok-result", "the other call's real result was persisted");
+    assert_tool_results_are_paired(&fake.requests().last().expect("a request was sent").messages);
+}
+
+/// Coordinator follow-up #18, wedge guard: a DB failure persisting a REAL `tool_result` (injected with a trigger that
+/// refuses real tool rows but lets the synthetic ones through) ends the turn AFTER the assistant row carrying every
+/// `tool_use` block was persisted. Without `persist_synthetic_error_results` a later turn's `load_context` would hand the
+/// LLM an unpaired `tool_use`, which the Anthropic API rejects: the conversation would be wedged permanently. (Originally
+/// forced by a `JobRunner` `Err`, which is now a per-call result: see the test above.)
+#[tokio::test]
+async fn a_real_result_that_cannot_be_persisted_gets_synthetic_error_results_for_every_pending_id() {
+    let (pool, _container) = test_pool().await;
+    let (pat, conv) = setup_conv(&pool, "chan-orphan").await;
+    insert_tool(&pool, "tool_ok").await;
+    insert_tool(&pool, "tool_bad").await;
+    grant(&pool, &pat, "chan-orphan", "tool:tool_ok").await;
+    grant(&pool, &pat, "chan-orphan", "tool:tool_bad").await;
+
+    let mut canned = HashMap::new();
+    canned.insert(
+        "tool_ok".to_string(),
+        JobResult::Ok(
+            serde_json::json!({"content": [{"type": "text", "text": "ok-result"}], "isError": false}),
+        ),
+    );
+    // `tool_bad` is canned too: the turn-ending fault is injected at the DB instead (a JobRunner Err no longer ends it).
+    canned.insert(
+        "tool_bad".to_string(),
+        JobResult::Ok(
+            serde_json::json!({"content": [{"type": "text", "text": "bad-but-ok"}], "isError": false}),
+        ),
+    );
+    let jobs = Arc::new(FakeJobRunner::new(canned));
+    // Refuse every REAL tool row; let the synthetic rows through (they carry TOOL_CALL_FAILED_MESSAGE), so the guard's
+    // own persist can succeed while the real insert fails.
+    sqlx::query(
+        "CREATE FUNCTION refuse_real_tool_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+         RAISE EXCEPTION 'injected tool-result persist fault'; END $$",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(&format!(
+        "CREATE TRIGGER refuse_real_tool_row BEFORE INSERT ON message FOR EACH ROW \
+         WHEN (NEW.role = 'tool' AND NEW.content::text NOT LIKE '%{TOOL_CALL_FAILED_MESSAGE}%') \
+         EXECUTE FUNCTION refuse_real_tool_row()"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
 
     let fake = Arc::new(FakeLlm::scripted(vec![
         vec![
@@ -937,9 +1021,10 @@ async fn an_orphaned_tool_use_gets_synthetic_error_results_and_the_turn_errors()
         assert_eq!(block["content"], TOOL_CALL_FAILED_MESSAGE);
     }
 
-    // Turn 2 on the same conversation: its LLM request must satisfy the
+    // Turn 2 on the same conversation (the injected fault is lifted): its LLM request must satisfy the
     // pairing invariant `assert_tool_results_are_paired` enforces, and the
     // turn must actually complete -- not still be wedged.
+    sqlx::query("DROP TRIGGER refuse_real_tool_row ON message").execute(&pool).await.unwrap();
     run(&deps, turn_ctx(conv, pat, "chan-orphan", "t-2"), "again").await;
     let (text, error) = sink
         .ended
@@ -967,7 +1052,7 @@ async fn an_orphaned_tool_use_gets_synthetic_error_results_and_the_turn_errors()
 /// `a_persist_failure_on_the_success_path_also_gets_a_synthetic_error_result`,
 /// see git history). That guard is UNCHANGED and stays in place -- it
 /// shares `persist_synthetic_error_results` with the `Err`-arm path
-/// `an_orphaned_tool_use_gets_synthetic_error_results_and_the_turn_errors`
+/// `a_real_result_that_cannot_be_persisted_gets_synthetic_error_results_for_every_pending_id`
 /// above already exercises end-to-end, and it was itself mutation-verified
 /// (removed, confirmed the prior version of this test failed for the right
 /// reason, restored byte-identically) before NUL scrubbing closed off its

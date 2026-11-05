@@ -855,10 +855,7 @@ async fn builtin_registry_and_capability_dispatch_errors_are_all_guarded_and_pre
     let cap_call = by_tool("mail__peek");
     assert_eq!(cap_call["source"], "capability");
     assert!(
-        cap_call["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .starts_with("capability tool mail__peek failed"),
+        cap_call["content"][0]["text"].as_str().unwrap() == "capability tool mail__peek failed: error",
         "{cap_call}"
     );
     // NOT guarded: an unknown tool and an argument-schema violation (fixed core strings)

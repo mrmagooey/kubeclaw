@@ -3222,6 +3222,18 @@ mod registered_tests {
         assert_eq!(l.max_inbound_text_bytes, 262_144);
         assert_eq!(l.max_conversation_ref_bytes, 512);
     }
+
+    #[test]
+    fn registered_echoes_tool_events() {
+        for declared in [false, true] {
+            let features = kubeclaw_proto::channel::Features { tool_events: declared, ..Default::default() };
+            let msg = build_registered("i1", "oidc_jwt", features, &serde_json::json!({}), 1);
+            let Some(kubeclaw_proto::channel::coordinator_msg::Payload::Registered(r)) = msg.payload else {
+                panic!("expected Registered");
+            };
+            assert_eq!(r.effective_features.unwrap().tool_events, declared);
+        }
+    }
 }
 
 #[cfg(test)]

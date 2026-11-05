@@ -101,6 +101,13 @@ fn initial_next_fire_at(trigger: &Trigger) -> anyhow::Result<DateTime<Utc>> {
     }
 }
 
+/// Checks that `trigger` can produce a first `next_fire_at` -- the same check `create_schedule`
+/// makes (one notion of validity). The error text is meant for the model (an invalid or
+/// never-firing cron expression); a one-shot instant is always accepted.
+pub fn validate_trigger(trigger: &Trigger) -> anyhow::Result<()> {
+    initial_next_fire_at(trigger).map(|_| ())
+}
+
 /// Creates a schedule row. `principal`, `channel_instance` and
 /// `conversation_ref` are direct parameters, pinned from the creating
 /// turn's own resolved context -- never parsed out of `payload`, which is

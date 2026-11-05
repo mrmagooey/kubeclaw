@@ -59,6 +59,45 @@ pub struct MediaCtx<'a> {
     pub window: u32,
 }
 
+/// A built-in tool error whose message is meant for the MODEL (an argument or permission message, `no such schedule in this
+/// conversation`). The built-in `Err` arm in `dispatch_tool_call` detects it by downcast and shows it; every other error a
+/// built-in returns (sqlx text and the like) becomes `built-in tool {name} failed: internal error` and is logged
+/// (PROJECT-STATE #142, docs/specs/2026-10-30-v2-typed-tool-failures.md D7). The trait signature is unchanged.
+#[derive(Debug)]
+pub struct ToolError(String);
+
+impl ToolError {
+    /// The marked error to return (as `anyhow::Error`) from `BuiltinTool::call`.
+    pub fn user_facing(message: impl Into<String>) -> anyhow::Error {
+        anyhow::Error::new(ToolError(message.into()))
+    }
+}
+
+impl std::fmt::Display for ToolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ToolError {}
+
+/// A marked `anyhow::Error`: `user_err!("x {y}")` (format literal) or `user_err!(EXPR)` (anything `Into<String>`).
+macro_rules! user_err {
+    ($fmt:literal $(, $($arg:tt)*)?) => {
+        $crate::turn::tools::ToolError::user_facing(format!($fmt $(, $($arg)*)?))
+    };
+    ($msg:expr $(,)?) => {
+        $crate::turn::tools::ToolError::user_facing($msg)
+    };
+}
+/// `anyhow::bail!` for a model-facing built-in error.
+macro_rules! user_bail {
+    ($($t:tt)*) => {
+        return Err($crate::turn::tools::user_err!($($t)*))
+    };
+}
+pub(crate) use {user_bail, user_err};
+
 /// A coordinator built-in tool (architecture §7 step 6 amendment):
 /// `kubeclaw/schedule_turn` is never a `tool_manifest` row -- that schema
 /// rejects `/` in names -- but the model must still be able to see and call
@@ -514,6 +553,31 @@ fn base_tool_description(row: &ToolManifestRow) -> String {
     }
 }
 
+/// The step-6 result plus the granted capabilities omitted for health (docs/specs/2026-10-30-v2-typed-tool-failures.md 4.11).
+pub struct VisibleTools {
+    pub tools: Vec<VisibleTool>,
+    /// Registered names, in the order the omissions occurred; the turn sorts and de-duplicates them (`unavailable_notes_text`).
+    pub unavailable: Vec<String>,
+}
+
+/// The fixed health note for one omitted capability.
+pub fn unavailable_note(name: &str) -> String {
+    format!("capability {name} is currently unavailable; its tools are not offered in this turn")
+}
+
+/// The health notes as ONE text for the turn's system prompt: one `unavailable_note` per omitted capability, sorted and
+/// de-duplicated, one per line. `None` when nothing was omitted. (Not `injected_context`: that is spliced after the newest
+/// message and would displace the user's message or a task's tool_result as the model's last input.)
+pub fn unavailable_notes_text(names: &[String]) -> Option<String> {
+    let mut sorted: Vec<&str> = names.iter().map(String::as_str).collect();
+    sorted.sort();
+    sorted.dedup();
+    if sorted.is_empty() {
+        return None;
+    }
+    Some(sorted.into_iter().map(unavailable_note).collect::<Vec<_>>().join("\n"))
+}
+
 /// Architecture spec §7 step 6: `(registry ∪ coordinator built-ins ∪
 /// capability tools) ∩ principal grants ∩ channel ceiling`. Unauthorized
 /// tools are simply absent from the returned list -- invisible to the
@@ -526,6 +590,8 @@ fn base_tool_description(row: &ToolManifestRow) -> String {
 /// unaffected either way.
 ///
 /// `health` is the circuit breaker's handle (G6c): an `unreachable` capability is not dialled.
+///
+/// The nine existing call sites keep this signature; the turn reads the omissions through `visible_tool_list_with_health`.
 #[allow(clippy::too_many_arguments)]
 pub async fn visible_tool_list(
     pool: &sqlx::PgPool,
@@ -537,6 +603,23 @@ pub async fn visible_tool_list(
     capability_token_ttl: Duration,
     health: &CapabilityHealth,
 ) -> anyhow::Result<Vec<VisibleTool>> {
+    Ok(visible_tool_list_with_health(pool, policy, ctx, builtins, capabilities, keyring, capability_token_ttl, health)
+        .await?
+        .tools)
+}
+
+/// `visible_tool_list` plus the granted capabilities that were omitted because they are unavailable.
+#[allow(clippy::too_many_arguments)]
+pub async fn visible_tool_list_with_health(
+    pool: &sqlx::PgPool,
+    policy: &dyn PolicyEngine,
+    ctx: &TurnContext,
+    builtins: &[Arc<dyn BuiltinTool>],
+    capabilities: &dyn CapabilityClient,
+    keyring: Option<&KeyRing>,
+    capability_token_ttl: Duration,
+    health: &CapabilityHealth,
+) -> anyhow::Result<VisibleTools> {
     let mut visible = Vec::new();
 
     for row in load_all_tool_manifests(pool).await? {
@@ -563,22 +646,15 @@ pub async fn visible_tool_list(
         }
     }
 
+    let mut unavailable = Vec::new();
     if let Some(keyring) = keyring {
-        visible.extend(
-            visible_capability_tools(
-                pool,
-                policy,
-                ctx,
-                capabilities,
-                keyring,
-                capability_token_ttl,
-                health,
-            )
-            .await?,
-        );
+        let (tools, omitted) =
+            visible_capability_tools(pool, policy, ctx, capabilities, keyring, capability_token_ttl, health).await?;
+        visible.extend(tools);
+        unavailable = omitted;
     }
 
-    Ok(visible)
+    Ok(VisibleTools { tools: visible, unavailable })
 }
 
 /// Claim-free listing token (spec D7): the principal and pinned context only, minted
@@ -632,7 +708,7 @@ async fn visible_capability_tools(
     keyring: &KeyRing,
     capability_token_ttl: Duration,
     health: &CapabilityHealth,
-) -> anyhow::Result<Vec<VisibleTool>> {
+) -> anyhow::Result<(Vec<VisibleTool>, Vec<String>)> {
     // qualified name -> every (capability, raw tool name, tool) that
     // produced it. Collected in full before any decision is made, so
     // collision detection cannot be defeated by insert order (last-writer-
@@ -642,6 +718,8 @@ async fn visible_capability_tools(
     // collision detection cannot be defeated by insert order (last-writer-
     // wins would silently offer one of the two colliding tools).
     let mut producers: HashMap<String, Vec<(CapabilityRow, String, McpToolInfo)>> = HashMap::new();
+    // Granted whole capabilities omitted for health (Ruling 6: `ListMode::Full` only).
+    let mut unavailable: Vec<String> = Vec::new();
 
     // Authorize and mint FIRST, serially: both are local (a policy query and an EdDSA signature), and a capability for which
     // the principal holds no grant at any level must never be dialled at all, so this cannot be folded into the fan-out below.
@@ -672,6 +750,9 @@ async fn visible_capability_tools(
         // the prober's job (<= ~36 s); there is no half-open dial from here.
         if health.is_unreachable(&row.name) {
             tracing::debug!(capability = ?row.name, "capability health is unreachable; not listed this turn");
+            if mode == ListMode::Full {
+                unavailable.push(row.name.clone());
+            }
             continue;
         }
         // Listing is additive: a capability whose identity cannot be minted is
@@ -731,6 +812,12 @@ async fn visible_capability_tools(
                     }
                 }
             }
+            unavailable.extend(
+                to_list
+                    .iter()
+                    .filter(|(_, _, _, mode)| *mode == ListMode::Full)
+                    .map(|(row, _, _, _)| row.name.clone()),
+            );
             // Fail open, exactly as an individual unreachable capability
             // does (§7.2): the turn proceeds with no capability tools rather
             // than failing. Loud, because a turn silently losing every
@@ -740,7 +827,7 @@ async fn visible_capability_tools(
                 capabilities = to_list.len(),
                 "capability listing exceeded its overall budget; omitting all capability tools for this turn"
             );
-            return Ok(Vec::new());
+            return Ok((Vec::new(), unavailable));
         }
     };
 
@@ -778,6 +865,9 @@ async fn visible_capability_tools(
                     endpoint = %row.endpoint,
                     "capability unreachable while listing tools; omitting its tools for this turn"
                 );
+                if mode == ListMode::Full {
+                    unavailable.push(row.name.clone());
+                }
             }
         }
     }
@@ -809,7 +899,7 @@ async fn visible_capability_tools(
         }
     }
 
-    Ok(out)
+    Ok((out, unavailable))
 }
 
 /// `approval_tools` items that are not `"*"` and name no tool of `listed` (a typo here silently gates nothing).
@@ -1294,6 +1384,31 @@ mod tool_name_tests {
 }
 
 #[cfg(test)]
+mod tool_error_tests {
+    #[test]
+    fn tool_error_is_marked_by_downcast_even_through_context_and_plain_errors_are_not() {
+        use super::ToolError;
+        let marked = ToolError::user_facing("no such schedule in this conversation");
+        assert_eq!(marked.to_string(), "no such schedule in this conversation");
+        assert!(marked.downcast_ref::<ToolError>().is_some());
+        let wrapped = marked.context("while cancelling");
+        assert!(wrapped.downcast_ref::<ToolError>().is_some(), "the marker survives .context()");
+        let plain = anyhow::anyhow!("no such schedule in this conversation");
+        assert!(plain.downcast_ref::<ToolError>().is_none(), "the same text WITHOUT the marker is opaque");
+        let sqlx_err = anyhow::Error::new(sqlx::Error::PoolClosed);
+        assert!(sqlx_err.downcast_ref::<ToolError>().is_none());
+        // the macros
+        fn lit(y: u32) -> anyhow::Result<()> {
+            super::user_bail!("bad value {y}")
+        }
+        assert_eq!(lit(7).unwrap_err().to_string(), "bad value 7");
+        const FIXED: &str = "fixed text";
+        let e = super::user_err!(FIXED);
+        assert!(e.downcast_ref::<ToolError>().is_some() && e.to_string() == "fixed text");
+    }
+}
+
+#[cfg(test)]
 mod args_check_tests {
     use super::*;
 
@@ -1397,5 +1512,22 @@ mod unmatched_approval_tests {
         assert_eq!(unmatched_approval_items(&r, &listed(&["send", "read"])), vec!["ghost", "Read"]);
         assert!(unmatched_approval_items(&row(&["*"]), &listed(&[])).is_empty());
         assert!(unmatched_approval_items(&row(&[]), &listed(&["a"])).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod health_note_tests {
+    use super::*;
+
+    #[test]
+    fn the_health_note_text_is_exact_sorted_and_deduplicated() {
+        let line = |n: &str| format!("capability {n} is currently unavailable; its tools are not offered in this turn");
+        let text = unavailable_notes_text(&["zeta".to_string(), "alpha".to_string(), "alpha".to_string()]);
+        assert_eq!(text, Some(format!("{}\n{}", line("alpha"), line("zeta"))));
+        assert_eq!(
+            unavailable_note("mail"),
+            "capability mail is currently unavailable; its tools are not offered in this turn"
+        );
+        assert_eq!(unavailable_notes_text(&[]), None);
     }
 }

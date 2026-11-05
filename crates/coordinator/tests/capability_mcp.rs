@@ -2404,3 +2404,25 @@ async fn exactly_the_cap_with_no_further_page_does_not_warn_but_one_more_tool_do
     assert_eq!(got.len(), max);
     assert!(logs.text().contains("tool cap"), "{}", logs.text());
 }
+
+#[tokio::test]
+async fn rpc_message_exposes_only_the_capabilitys_own_text_never_the_endpoint() {
+    use kubeclaw_coordinator::capability::rpc_message;
+    let rpc = |s: &wiremock::MockServer| {
+        let uri = s.uri();
+        async move { client().list_tools(&uri, "tok").await.expect_err("fixture fails") }
+    };
+    // 2xx JSON-RPC error: McpError
+    let s = mock_with(200, r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"bad params"}}"#).await;
+    let e = rpc(&s).await;
+    assert_eq!(rpc_message(&e), Some("bad params"));
+    assert!(!rpc_message(&e).unwrap().contains(&s.uri()));
+    // 4xx carrying a JSON-RPC error: Http4xx
+    let s = mock_with(403, r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"forbidden for this user"}}"#).await;
+    assert_eq!(rpc_message(&rpc(&s).await), Some("forbidden for this user"));
+    // positive controls: failures with no JSON-RPC error have none (4xx without a body, 5xx, invalid JSON)
+    for (status, body) in [(403u16, "no json here"), (503, "x"), (200, "<html>")] {
+        let s = mock_with(status, body).await;
+        assert_eq!(rpc_message(&rpc(&s).await), None, "{status}");
+    }
+}

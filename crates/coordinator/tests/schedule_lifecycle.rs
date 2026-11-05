@@ -836,3 +836,35 @@ async fn schedule_create_by_an_anonymous_sender_logs_the_anonymous_no_bucket_rea
         "log names the reason: {text}"
     );
 }
+
+#[tokio::test]
+async fn schedule_builtin_refusals_are_marked_user_facing() {
+    use kubeclaw_coordinator::schedule::ScheduleTurnBuiltin;
+    use kubeclaw_coordinator::turn::tools::ToolError;
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let w = world(&pool).await;
+    let ctx = turn_ctx(&pool, w.p, &w.channel, "conv-1").await;
+    // cancel_schedule: unknown id (lifecycle.rs)
+    let e = CancelScheduleBuiltin::new(pool.clone())
+        .call(&ctx, serde_json::json!({ "schedule_id": uuid::Uuid::new_v4().to_string() }), META)
+        .await
+        .unwrap_err();
+    assert_eq!(e.to_string(), NO_SUCH_SCHEDULE);
+    assert!(e.downcast_ref::<ToolError>().is_some());
+    // schedule_turn: invalid arguments (mod.rs)
+    let e = ScheduleTurnBuiltin::new(pool.clone())
+        .call(&ctx, serde_json::json!({ "cron": 5 }), META)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("invalid arguments"), "{e}");
+    assert!(e.downcast_ref::<ToolError>().is_some());
+    // schedule_turn: a bad cron expression (validated before the store, so the model can correct it)
+    let e = ScheduleTurnBuiltin::new(pool.clone())
+        .call(&ctx, serde_json::json!({ "cron": "not a cron", "payload": "p" }), META)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("invalid cron expression"), "{e}");
+    assert!(e.downcast_ref::<ToolError>().is_some(), "{e}");
+    // control: a plain anyhow error with the same text is NOT marked
+    assert!(anyhow::anyhow!(NO_SUCH_SCHEDULE).downcast_ref::<ToolError>().is_none());
+}

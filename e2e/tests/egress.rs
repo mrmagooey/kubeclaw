@@ -1,8 +1,7 @@
 mod support;
 
 use std::io::Write;
-use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -12,7 +11,6 @@ use kubeclaw_broker::{CredentialId, KeyRing};
 use support::kubectl_cmd;
 
 const NAMESPACE: &str = "kubeclaw-e2e";
-const SIGNING_KID: &str = "e2e-kid-1";
 const REAL_SECRET: &str = "upstream-secret-abc123";
 // Matches `reference/tool-http-get/src/main.rs`'s `BASE_URL_ENV` exactly -
 // the brief's original `TOOL_BASE_URL` doesn't exist in the shipped tool.
@@ -232,167 +230,14 @@ fn parse_result(logs: &str) -> Result<CallToolResult> {
         .with_context(|| format!("job stdout was not a CallToolResult: {last_line}"))
 }
 
-// ---------- broker signing key: generated here, never minted over HTTP ----------
+// ---------- broker signing key: the shared ring, never minted over HTTP ----------
 //
-// The broker is the one component in the system holding every plaintext
-// secret, so it must not grow an HTTP route whose only job is minting
-// tokens for tests - that is exactly the kind of route that survives into
-// production behind a misconfigured env var. Instead this test process is
-// the origin of the signing key: it generates the KeyRing, seeds it into
-// the Secret the broker Deployment mounts (`e2e/manifests/broker.yaml`),
-// and mints tokens from that same in-memory KeyRing afterwards. The
-// deployed broker and this test share a key by construction, not by a
-// runtime handoff.
-
-fn write_temp_file(bytes: &[u8]) -> Result<std::path::PathBuf> {
-    let path =
-        std::env::temp_dir().join(format!("kubeclaw-e2e-keyring-{}.json", std::process::id()));
-    std::fs::write(&path, bytes)
-        .context("failed to write the keyring to a temp file for `kubectl create secret`")?;
-    Ok(path)
-}
-
-fn create_binary_secret(secret_name: &str, key: &str, bytes: &[u8]) -> Result<()> {
-    delete_if_exists("secret", secret_name);
-    let path = write_temp_file(bytes)?;
-    let status = kubectl_cmd()
-        .args([
-            "create",
-            "secret",
-            "generic",
-            secret_name,
-            "-n",
-            NAMESPACE,
-            "--from-file",
-            &format!("{key}={}", path.display()),
-        ])
-        .status()
-        .context("failed to spawn kubectl create secret")?;
-    let _ = std::fs::remove_file(&path);
-    if !status.success() {
-        bail!("kubectl create secret {secret_name} failed");
-    }
-    Ok(())
-}
-
-/// Generates the KeyRing exactly once per test binary run (all four tests
-/// share one process and one `OnceLock`, so ordinary `--test-threads`
-/// concurrency within this process can never cause two seeds/rollout-waits -
-/// `OnceLock::get_or_init` blocks every other caller until the first
-/// finishes). What it can't see is a *second process* - e.g. an orphaned
-/// test binary left running from a previous, interrupted `cargo test`
-/// (killing the `cargo test` wrapper does not kill its child test binary).
-/// Two such processes both reseeding `broker-signing-key` and restarting
-/// the broker Deployment underneath each other's `rollout status` wait is
-/// exactly the failure mode `acquire_bringup_lock` guards against.
+// The broker must not grow an HTTP route whose only job is minting tokens for tests. This process mints from the shared ring
+// (`support::shared_ring`): it adopts the Secret's key when broker and coordinator already run from it, and otherwise reseeds the
+// Secret and restarts BOTH. A private reseed that restarted only the broker left the coordinator on the old key, and every later
+// binary that skipped the marker check (guard_hooks, in the smoke order) saw its turns fail.
 fn keyring() -> &'static KeyRing {
-    static KEYRING: OnceLock<KeyRing> = OnceLock::new();
-    KEYRING.get_or_init(|| {
-        bring_up_broker().expect("failed to seed the broker's signing key and bring it up")
-    })
-}
-
-fn pid_is_alive(pid: u32) -> bool {
-    // `kill -0` sends no signal; it only checks whether the pid exists and
-    // is signalable by us - the standard portable liveness check.
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-/// Cross-process guard for the concurrency failure mode above. A `OnceLock`
-/// only serialises calls *within* one process; this file-based lock extends
-/// that to "only one e2e bring-up across the whole host at a time", and
-/// fails fast with an actionable message instead of a confusing 120s
-/// `rollout status` timeout when it detects a second one. Held for the
-/// life of the process (leaked into a `'static` slot) rather than released
-/// once bring-up finishes, since the actual incident this defends against
-/// was a second process staying alive and colliding for the *entire* test
-/// run, not just during the initial seed.
-fn acquire_bringup_lock() -> Result<()> {
-    static LOCK: OnceLock<std::fs::File> = OnceLock::new();
-    if LOCK.get().is_some() {
-        return Ok(()); // already held by this process
-    }
-    let path = std::env::temp_dir().join("kubeclaw-e2e-bringup.lock");
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-    {
-        Ok(mut f) => {
-            let _ = write!(f, "{}", std::process::id());
-            let _ = LOCK.set(f);
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let holder = std::fs::read_to_string(&path).unwrap_or_default();
-            let holder_pid = holder.trim();
-            let stale = holder_pid
-                .parse::<u32>()
-                .map(|pid| !pid_is_alive(pid))
-                .unwrap_or(false);
-            if stale {
-                // The previous holder crashed or was killed without cleanup
-                // (exactly the orphaned-process scenario this guards
-                // against) - safe to reclaim, not a real concurrent run.
-                let _ = std::fs::remove_file(&path);
-                return acquire_bringup_lock();
-            }
-            bail!(
-                "HARNESS_BROKEN: another e2e test process (pid {holder_pid}) already holds the \
-                 bring-up lock at {path} - it is either genuinely running concurrently (never run \
-                 two `cargo test` invocations against the same cluster at once) or was killed \
-                 without cleanup and left an orphaned child process behind (killing `cargo test` \
-                 does not kill its child `.../deps/egress-*` binary - `pkill -f deps/egress-` \
-                 catches it). Confirm pid {holder_pid} is not a live e2e run, then remove {path}.",
-                path = path.display()
-            );
-        }
-        Err(e) => Err(e).context("failed to create the e2e bring-up lock file"),
-    }
-}
-
-fn bring_up_broker() -> Result<KeyRing> {
-    acquire_bringup_lock()?;
-    let keyring = KeyRing::generate(SIGNING_KID);
-    // `KeyRing` is deliberately not `Serialize` (see `token.rs`'s doc
-    // comment on `KeyRingFile`) - `to_json()` is the one supported
-    // serialisation path, shaped for on-disk/on-wire storage rather than
-    // the in-memory representation.
-    let keyring_json = keyring.to_json().context(
-        "failed to serialise the freshly generated KeyRing - the broker deserialises this exact \
-         format from the mounted file at startup",
-    )?;
-    create_binary_secret(
-        "broker-signing-key",
-        "keyring.json",
-        keyring_json.as_bytes(),
-    )?;
-    // Task 10 fix (same root cause as `support::bring_up_broker_and_coordinator`,
-    // whose doc comment explains it in full): the Secret above is mounted via
-    // `subPath`, which kubelet never live-refreshes for an already-Running
-    // Pod, so merely waiting on `rollout status` is a no-op success against a
-    // broker that never re-reads the new key -- it keeps verifying tokens
-    // against its old one and every mint from this fresh `keyring` fails with
-    // `InvalidSignature`. This was invisible only when this function ran
-    // against a truly fresh `cluster-up.sh` cluster, whose broker Pod is
-    // still `ContainerCreating` the first time this runs. `rollout restart`
-    // forces an actual new Pod every time, regardless of prior state.
-    kubectl(&["-n", NAMESPACE, "rollout", "restart", "deployment/broker"])
-        .context("failed to restart the broker Deployment after reseeding its signing key")?;
-    kubectl(&[
-        "-n",
-        NAMESPACE,
-        "rollout",
-        "status",
-        "deployment/broker",
-        "--timeout=120s",
-    ])
-    .context("broker never became ready after its signing-key Secret was seeded")?;
-    Ok(keyring)
+    support::shared_ring()
 }
 
 /// `credentials` names must equal the catalog entry `id` they authorize

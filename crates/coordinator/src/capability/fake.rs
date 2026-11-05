@@ -32,6 +32,7 @@ pub struct FakeCapability {
     notices_failing: std::sync::atomic::AtomicBool,
     list_error: Mutex<Option<(ErrorClass, Option<u16>)>>,
     call_error: Mutex<Option<(ErrorClass, Option<u16>)>>,
+    call_rpc_message: Mutex<Option<String>>,
 }
 
 /// (endpoint, token, tool) of one recorded call.
@@ -54,6 +55,7 @@ impl FakeCapability {
             notices_failing: std::sync::atomic::AtomicBool::new(false),
             list_error: Mutex::new(None),
             call_error: Mutex::new(None),
+            call_rpc_message: Mutex::new(None),
         }
     }
 
@@ -76,6 +78,7 @@ impl FakeCapability {
             notices_failing: std::sync::atomic::AtomicBool::new(false),
             list_error: Mutex::new(None),
             call_error: Mutex::new(None),
+            call_rpc_message: Mutex::new(None),
         }
     }
 
@@ -104,14 +107,37 @@ impl FakeCapability {
             .expect("FakeCapability call_error mutex poisoned") = e;
     }
 
+    /// The injected `call_tool` error carries this JSON-RPC `error.message` (the capability answered with one).
+    pub fn set_call_rpc_message(&self, m: Option<&str>) {
+        *self
+            .call_rpc_message
+            .lock()
+            .expect("FakeCapability call_rpc_message mutex poisoned") = m.map(str::to_string);
+    }
+
     fn typed(e: Option<(ErrorClass, Option<u16>)>, endpoint: &str) -> Option<anyhow::Error> {
+        Self::typed_with(e, endpoint, None)
+    }
+
+    fn typed_with(
+        e: Option<(ErrorClass, Option<u16>)>,
+        endpoint: &str,
+        rpc: Option<String>,
+    ) -> Option<anyhow::Error> {
         e.map(|(class, status)| {
-            CapabilityError::err(
-                class,
-                status,
-                format!("FakeCapability: endpoint {endpoint} failed ({class:?})"),
-            )
+            let message = format!("FakeCapability: endpoint {endpoint} failed ({class:?})");
+            match rpc {
+                Some(m) => CapabilityError::err_with_rpc_message(class, status, message, m),
+                None => CapabilityError::err(class, status, message),
+            }
         })
+    }
+
+    fn call_rpc(&self) -> Option<String> {
+        self.call_rpc_message
+            .lock()
+            .expect("FakeCapability call_rpc_message mutex poisoned")
+            .clone()
     }
 
     /// The result of `tool` carries this `_meta` object when called through `call_tool_with_meta`.
@@ -261,7 +287,7 @@ impl CapabilityClient for FakeCapability {
             .call_error
             .lock()
             .expect("FakeCapability call_error mutex poisoned");
-        if let Some(e) = Self::typed(injected, endpoint) {
+        if let Some(e) = Self::typed_with(injected, endpoint, self.call_rpc()) {
             return Err(e);
         }
         if let Some((r, _)) = self

@@ -74,6 +74,9 @@ pub struct CapabilityError {
     pub class: ErrorClass,
     pub status: Option<u16>,
     message: String,
+    /// The capability's own JSON-RPC `error.message`, when it answered with one. Capability-authored text for the model
+    /// (unlike `message`, which may name the endpoint); the only part of a failure the model sees besides the code.
+    rpc_message: Option<String>,
 }
 
 impl CapabilityError {
@@ -86,8 +89,30 @@ impl CapabilityError {
             class,
             status,
             message: message.into(),
+            rpc_message: None,
         })
     }
+
+    /// Like `err`, for an answer carrying a JSON-RPC error: `rpc_message` is that error's own `message`.
+    pub fn err_with_rpc_message(
+        class: ErrorClass,
+        status: Option<u16>,
+        message: impl Into<String>,
+        rpc_message: impl Into<String>,
+    ) -> anyhow::Error {
+        anyhow::Error::new(CapabilityError {
+            class,
+            status,
+            message: message.into(),
+            rpc_message: Some(rpc_message.into()),
+        })
+    }
+}
+
+/// The capability's own JSON-RPC `error.message`, if the failure carries one anywhere in its context chain.
+pub fn rpc_message(e: &anyhow::Error) -> Option<&str> {
+    e.downcast_ref::<CapabilityError>()
+        .and_then(|c| c.rpc_message.as_deref())
 }
 
 impl std::fmt::Display for CapabilityError {

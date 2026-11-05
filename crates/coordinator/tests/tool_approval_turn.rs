@@ -35,6 +35,8 @@ struct Sink {
     prompts: Mutex<Vec<(String, String, String, String)>>,
     outcome: Mutex<RouteOutcome>,
     ends: Mutex<Vec<(String, Option<String>)>>,
+    /// The typed failure codes of every `send_end`, in order.
+    failures: Mutex<Vec<Vec<String>>>,
 }
 
 impl Sink {
@@ -43,10 +45,14 @@ impl Sink {
             prompts: Default::default(),
             outcome: Mutex::new(RouteOutcome::Delivered),
             ends: Default::default(),
+            failures: Default::default(),
         })
     }
     fn set_outcome(&self, o: RouteOutcome) {
         *self.outcome.lock().unwrap() = o;
+    }
+    fn last_failure_codes(&self) -> Vec<String> {
+        self.failures.lock().unwrap().last().cloned().expect("the turn never reached send_end")
     }
     fn prompts(&self) -> Vec<(String, String, String, String)> {
         self.prompts.lock().unwrap().clone()
@@ -62,7 +68,8 @@ impl OutboundSink for Sink {
     async fn send_chunk(&self, _t: &str, _d: &str) -> anyhow::Result<()> {
         Ok(())
     }
-    async fn send_end(&self, t: &str, _text: &str, _e: Option<String>, _r: OutboundRich) -> anyhow::Result<RouteOutcome> {
+    async fn send_end(&self, t: &str, _text: &str, _e: Option<String>, r: OutboundRich) -> anyhow::Result<RouteOutcome> {
+        self.failures.lock().unwrap().push(r.tool_failures.iter().map(|f| f.code.clone()).collect());
         self.ends.lock().unwrap().push((t.to_string(), None));
         Ok(RouteOutcome::Delivered)
     }
@@ -377,6 +384,7 @@ async fn deny_refuses_with_the_declined_text_and_does_not_call() {
     assert!(is_error_of(&w, 1, "c1"));
     let rows = approval_audit(&w.pool).await;
     assert_eq!((reasons(&rows), rows[0].2.as_str()), (vec!["declined"], "deny"));
+    assert_eq!(w.sink.last_failure_codes(), ["approval_declined"]);
 }
 
 #[tokio::test]
@@ -456,6 +464,7 @@ async fn scheduled_and_task_result_turns_auto_deny() {
         assert!(w.jobs.started().is_empty(), "{kind:?}: no Job was started");
         let rows = approval_audit(&w.pool).await;
         assert_eq!(reasons(&rows), vec!["no_user", "no_user"], "{kind:?}");
+        assert_eq!(w.sink.last_failure_codes(), ["approval_declined", "approval_declined"], "{kind:?}");
     }
 }
 
@@ -491,6 +500,7 @@ async fn oversized_args_refused_without_a_prompt() {
     assert_eq!(text_of(&w, 1, "c1"), TOO_LARGE);
     assert!(text_of(&w, 1, "c2").contains("reg_gated-out"));
     assert_eq!(reasons(&approval_audit(&w.pool).await), vec!["args_too_large", "approved"]);
+    assert_eq!(w.sink.last_failure_codes(), ["invalid_call"], "only the oversized call failed (Ruling 4)");
 }
 
 #[tokio::test]
@@ -774,6 +784,7 @@ async fn an_image_mismatch_fails_before_any_prompt_and_runs_nothing() {
         "tool 'plain' is bound to egress profile 'scan2' but its registered image differs from the operator's binding"
     );
     assert!(is_error_of(&w, 1, "c1") && is_error_of(&w, 1, "c2"));
+    assert_eq!(w.sink.last_failure_codes(), ["not_permitted", "not_permitted"]);
     assert!(w.sink.prompts().is_empty(), "no approval prompt for a mismatched image");
     assert!(w.jobs.received().is_empty(), "no Job ran");
     assert!(approval_audit(&w.pool).await.is_empty(), "a mismatch is not an approval decision");
@@ -793,6 +804,7 @@ async fn an_image_mismatch_fails_before_any_prompt_and_runs_nothing() {
     let r = spawn_turn(&ok, TurnKind::Inbound, "c1").await;
     finish(&ok, r).await;
     assert_eq!(ok.jobs.received().len(), 1, "a matching image runs");
+    assert!(ok.sink.last_failure_codes().is_empty(), "positive control: a matched image records no failure");
 }
 
 /// Review Focus 1: a mismatched BACKGROUND tool creates no task row, no start and no prompt.

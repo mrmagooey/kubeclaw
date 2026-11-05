@@ -1660,3 +1660,113 @@ async fn a_row_with_null_origin_tool_falls_back_to_the_capability_resource() {
         vec![(legacy.id, DeliveryOutcome::Refused("authorization"))]
     );
 }
+
+fn failure_pairs(d: &D) -> Vec<(String, String)> {
+    d.sink
+        .ends()
+        .pop()
+        .expect("an End")
+        .rich
+        .tool_failures
+        .into_iter()
+        .map(|f| (f.tool, f.code))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_followup_end_reports_a_failed_job_a_timed_out_job_and_a_failed_capability_task_but_not_a_completed_one() {
+    let d = world(5).await;
+    insert_background_tool(&d.pool, "scan_site", 60, json!({})).await;
+    grant_both(&d.pool, &d.principal, "chan-1", "tool:scan_site").await;
+    // a Failed capability task
+    let bad = completed(&d, "bad", text("boom"), true).await;
+    assert_eq!(tick(&d).await, vec![(bad.id, DeliveryOutcome::Started)]);
+    assert_eq!(d.sink.ends().len(), 1, "exactly one more End");
+    assert_eq!(failure_pairs(&d), vec![("echo".to_string(), "capability_error".to_string())]);
+    // a Failed job
+    let job = completed_job(&d.pool, d.principal, "c1", "scan_site", text("boom"), true).await;
+    assert_eq!(tick(&d).await, vec![(job.id, DeliveryOutcome::Started)]);
+    assert_eq!(d.sink.ends().len(), 2, "exactly one more End");
+    assert_eq!(failure_pairs(&d), vec![("scan_site".to_string(), "tool_error".to_string())]);
+    // a TimedOut job
+    let running = create_job_row(&d.pool, d.principal, "chan-1", "c1", "scan_site", None).await;
+    sqlx::query("UPDATE task SET deadline_at = now() - interval '1 second' WHERE id = $1")
+        .bind(running.id.0)
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    let ids = task::timeout_overdue(&d.pool, 10).await.unwrap();
+    assert_eq!(tick(&d).await, vec![(ids[0], DeliveryOutcome::Started)]);
+    assert_eq!(d.sink.ends().len(), 3, "exactly one more End");
+    assert_eq!(failure_pairs(&d), vec![("scan_site".to_string(), "tool_timed_out".to_string())]);
+    // a Completed capability task: none (the three Ends above are the positive control)
+    let fine = completed(&d, "fine", text("all good"), false).await;
+    assert_eq!(tick(&d).await, vec![(fine.id, DeliveryOutcome::Started)]);
+    assert_eq!(d.sink.ends().len(), 4, "exactly one more End");
+    assert!(failure_pairs(&d).is_empty());
+}
+
+#[tokio::test]
+async fn a_followup_failure_entry_is_first_and_counts_toward_the_cap() {
+    let calls: Vec<StreamEvent> = (0..35)
+        .map(|i| StreamEvent::ToolCall {
+            id: format!("n{i}"),
+            name: "nope".into(),
+            arguments: json!({}),
+        })
+        .collect();
+    let mut tool_round = calls;
+    tool_round.push(StreamEvent::End {
+        stop_reason: "tool_use".into(),
+    });
+    let reply = vec![
+        StreamEvent::TextDelta("noted".into()),
+        StreamEvent::End {
+            stop_reason: "end_turn".into(),
+        },
+    ];
+    let d = world_scripted(vec![tool_round, reply]).await;
+    let bad = completed(&d, "bad", text("boom"), true).await;
+    assert_eq!(tick(&d).await, vec![(bad.id, DeliveryOutcome::Started)]);
+    let f = d.sink.ends().pop().unwrap().rich.tool_failures;
+    assert_eq!(f.len(), 32);
+    assert_eq!((f[0].tool.as_str(), f[0].code.as_str()), ("echo", "capability_error"), "the task's entry comes first");
+    assert!(f[1..31].iter().all(|x| x.code == "invalid_call"), "30 real call failures follow");
+    assert_eq!(f[31].code, "more_failures", "and the 32nd record is the sentinel");
+}
+
+/// Gap 2 placement: a health note must never become the newest prompt input of a task follow-up turn.
+#[tokio::test]
+async fn a_follow_up_while_a_granted_capability_is_unavailable_keeps_the_tool_result_last_and_notes_in_the_system_prompt() {
+    use kubeclaw_coordinator::capability::health::{system_clock, CapabilityHealth, Observation};
+    use kubeclaw_coordinator::capability::ErrorClass;
+    let mut d = world(1).await;
+    let health = CapabilityHealth::in_memory(system_clock());
+    let epoch = health.epoch("echo");
+    for _ in 0..3 {
+        health.record("echo", epoch, Observation::Failure(ErrorClass::Timeout, None));
+    }
+    assert!(health.is_unreachable("echo"), "control: echo is unreachable");
+    let mut deps = rich_deps(
+        d.pool.clone(),
+        d.llm.clone(),
+        Arc::new(FakeCapability::new(vec![], HashMap::new())),
+        d.sink.clone(),
+    );
+    deps.health = health;
+    d.deps = Arc::new(deps);
+    let row = completed(&d, "scan-1", text("scan found 3 issues"), false).await;
+    assert_eq!(tick(&d).await, vec![(row.id, DeliveryOutcome::Started)]);
+    let req = &d.llm.requests()[0];
+    assert_eq!(
+        req.system.as_deref(),
+        Some("capability echo is currently unavailable; its tools are not offered in this turn"),
+        "the note rides the system prompt"
+    );
+    let last = req.messages.last().unwrap();
+    assert_eq!(last.content[0]["type"], "tool_result", "the tool_result is still the newest message: {last:?}");
+    assert!(
+        !serde_json::to_string(&req.messages).unwrap().contains("is currently unavailable"),
+        "the note is in no message"
+    );
+}

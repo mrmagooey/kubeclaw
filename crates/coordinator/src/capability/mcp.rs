@@ -380,15 +380,19 @@ impl HttpMcpClient {
                 .ok()
                 .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
                 .and_then(|v| rpc_error_message(&v));
-            let message = match rpc_message {
-                Some(m) => format!("capability {endpoint} returned a JSON-RPC error: {m}"),
-                None => format!("capability at {endpoint} answered HTTP {status}"),
-            };
-            return Err(CapabilityError::err(
-                ErrorClass::Http4xx,
-                Some(status.as_u16()),
-                message,
-            ));
+            return Err(match rpc_message {
+                Some(m) => CapabilityError::err_with_rpc_message(
+                    ErrorClass::Http4xx,
+                    Some(status.as_u16()),
+                    format!("capability {endpoint} returned a JSON-RPC error: {m}"),
+                    m,
+                ),
+                None => CapabilityError::err(
+                    ErrorClass::Http4xx,
+                    Some(status.as_u16()),
+                    format!("capability at {endpoint} answered HTTP {status}"),
+                ),
+            });
         }
 
         // Prefer the declared content-type, but a real SSE body is also
@@ -425,10 +429,11 @@ impl HttpMcpClient {
         };
 
         if let Some(message) = rpc_error_message(&envelope) {
-            return Err(CapabilityError::err(
+            return Err(CapabilityError::err_with_rpc_message(
                 ErrorClass::McpError,
                 None,
                 format!("capability {endpoint} returned a JSON-RPC error: {message}"),
+                message,
             ));
         }
 

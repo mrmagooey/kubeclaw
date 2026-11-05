@@ -2,7 +2,7 @@ use kubeclaw_proto::channel::{
     channel_msg, coordinator_msg, Ack, AttachmentRef, ChannelMsg, Control, ConversationKind,
     CoordinatorMsg, DeleteConversationRequest, DeleteConversationResponse, Error, Features, IdentityEvent,
     IdentityEventKind, Inbound, Link, OutboundEnd, OutboundOrigin, OutboundStart, Presence, Redact,
-    SignedRequest,
+    SignedRequest, ToolFailure,
 };
 use prost::Message;
 use std::collections::HashMap;
@@ -149,6 +149,7 @@ fn outbound_end_with_links_and_attachments_survives_a_roundtrip() {
             ],
             conversation_ref: "conv-9".into(),
             inbound_consumed_secret: false,
+            tool_failures: Vec::new(),
         })),
     };
     let back = CoordinatorMsg::decode(&msg.encode_to_vec()[..]).expect("decode");
@@ -633,4 +634,42 @@ fn features_with_acks_decode_in_an_old_adapter_shape_ignoring_field_9() {
     };
     let old = OldFeatures::decode(&new.encode_to_vec()[..]).unwrap();
     assert!(old.streaming && old.attachments);
+}
+
+#[test]
+fn tool_failures_use_field_8_and_tool_events_field_10_and_old_peers_ignore_them() {
+    let f = Features { tool_events: true, ..Default::default() };
+    assert_eq!(f.encode_to_vec(), vec![0x50, 0x01], "field 10, varint");
+    assert!(Features::decode(&f.encode_to_vec()[..]).unwrap().tool_events);
+    assert!(!Features::default().tool_events, "an undeclared feature reads false");
+
+    let only = OutboundEnd {
+        tool_failures: vec![ToolFailure { tool: "t".into(), code: "c".into(), message: "m".into() }],
+        ..Default::default()
+    };
+    assert_eq!(
+        only.encode_to_vec(),
+        vec![0x42, 0x09, 0x0a, 1, b't', 0x12, 1, b'c', 0x1a, 1, b'm'],
+        "field 8, length-delimited, with ToolFailure fields 1, 2, 3"
+    );
+    let e = OutboundEnd {
+        turn_id: "t".into(),
+        text: "x".into(),
+        tool_failures: vec![
+            ToolFailure { tool: "mail__peek".into(), code: "capability_error".into(), message: "m".into() },
+            ToolFailure { tool: String::new(), code: "more_failures".into(), message: "n".into() },
+        ],
+        ..Default::default()
+    };
+    assert_eq!(OutboundEnd::decode(&e.encode_to_vec()[..]).unwrap(), e);
+    // an older peer (fields 1-2 only) ignores field 8
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct OldEnd {
+        #[prost(string, tag = "1")]
+        turn_id: String,
+        #[prost(string, tag = "2")]
+        text: String,
+    }
+    let old = OldEnd::decode(&e.encode_to_vec()[..]).unwrap();
+    assert_eq!((old.turn_id.as_str(), old.text.as_str()), ("t", "x"));
 }
