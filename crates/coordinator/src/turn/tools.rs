@@ -556,7 +556,7 @@ fn base_tool_description(row: &ToolManifestRow) -> String {
 /// The step-6 result plus the granted capabilities omitted for health (docs/specs/2026-10-30-v2-typed-tool-failures.md 4.11).
 pub struct VisibleTools {
     pub tools: Vec<VisibleTool>,
-    /// Registered names, in the order the omissions occurred; the turn sorts and de-duplicates them (`unavailable_notes`).
+    /// Registered names, in the order the omissions occurred; the turn sorts and de-duplicates them (`unavailable_notes_text`).
     pub unavailable: Vec<String>,
 }
 
@@ -565,15 +565,17 @@ pub fn unavailable_note(name: &str) -> String {
     format!("capability {name} is currently unavailable; its tools are not offered in this turn")
 }
 
-/// One `injected_context` value (a user-role content array) per omitted capability, sorted and de-duplicated.
-pub fn unavailable_notes(names: &[String]) -> Vec<serde_json::Value> {
+/// The health notes as ONE text for the turn's system prompt: one `unavailable_note` per omitted capability, sorted and
+/// de-duplicated, one per line. `None` when nothing was omitted. (Not `injected_context`: that is spliced after the newest
+/// message and would displace the user's message or a task's tool_result as the model's last input.)
+pub fn unavailable_notes_text(names: &[String]) -> Option<String> {
     let mut sorted: Vec<&str> = names.iter().map(String::as_str).collect();
     sorted.sort();
     sorted.dedup();
-    sorted
-        .into_iter()
-        .map(|n| serde_json::json!([{"type": "text", "text": unavailable_note(n)}]))
-        .collect()
+    if sorted.is_empty() {
+        return None;
+    }
+    Some(sorted.into_iter().map(unavailable_note).collect::<Vec<_>>().join("\n"))
 }
 
 /// Architecture spec §7 step 6: `(registry ∪ coordinator built-ins ∪
@@ -1519,15 +1521,13 @@ mod health_note_tests {
 
     #[test]
     fn the_health_note_text_is_exact_sorted_and_deduplicated() {
-        let note = |n: &str| {
-            serde_json::json!([{"type": "text", "text": format!("capability {n} is currently unavailable; its tools are not offered in this turn")}])
-        };
-        let notes = unavailable_notes(&["zeta".to_string(), "alpha".to_string(), "alpha".to_string()]);
-        assert_eq!(notes, vec![note("alpha"), note("zeta")]);
+        let line = |n: &str| format!("capability {n} is currently unavailable; its tools are not offered in this turn");
+        let text = unavailable_notes_text(&["zeta".to_string(), "alpha".to_string(), "alpha".to_string()]);
+        assert_eq!(text, Some(format!("{}\n{}", line("alpha"), line("zeta"))));
         assert_eq!(
             unavailable_note("mail"),
             "capability mail is currently unavailable; its tools are not offered in this turn"
         );
-        assert!(unavailable_notes(&[]).is_empty());
+        assert_eq!(unavailable_notes_text(&[]), None);
     }
 }

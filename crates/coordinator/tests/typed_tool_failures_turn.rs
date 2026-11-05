@@ -893,9 +893,12 @@ async fn the_model_is_told_once_per_turn_the_note_is_never_persisted_and_no_fail
     mark_unreachable(&health, &["mail", "ghost"]);
     let note = "capability mail is currently unavailable; its tools are not offered in this turn";
     run(&w).await.unwrap();
-    let first = serde_json::to_string(&w.llm.requests()[0].messages).unwrap();
-    assert!(first.contains(note), "the model is told: {first}");
-    assert!(!first.contains("ghost"), "an ungranted capability produces no note");
+    let req = &w.llm.requests()[0];
+    let first = serde_json::to_string(&req.messages).unwrap();
+    assert_eq!(req.system.as_deref(), Some(note), "the note is the system prompt (no operator prompt configured)");
+    assert!(!first.contains("is currently unavailable"), "the note is in no message: {first}");
+    assert_eq!(req.messages.last().unwrap().content.to_string(), json!("go").to_string(), "the user's message stays the newest input");
+    assert!(!req.system.as_deref().unwrap().contains("ghost"), "an ungranted capability produces no note");
     assert!(w.sink.last_end().rich.tool_failures.is_empty(), "no call happened: no ToolFailure");
     let persisted: i64 = sqlx::query_scalar("SELECT count(*) FROM message WHERE content::text LIKE '%is currently unavailable%'")
         .fetch_one(&w.pool)
@@ -906,6 +909,35 @@ async fn the_model_is_told_once_per_turn_the_note_is_never_persisted_and_no_fail
     health.record("mail", health.epoch("mail"), Observation::Success);
     assert!(!health.is_unreachable("mail"));
     run(&w).await.unwrap();
-    let second = serde_json::to_string(&w.llm.requests()[1].messages).unwrap();
+    let req2 = &w.llm.requests()[1];
+    let second = serde_json::to_string(&req2.messages).unwrap();
     assert!(!second.contains("is currently unavailable"), "not in the next turn's history or prompt: {second}");
+    assert_eq!(req2.system, None, "no unavailable capability: the system prompt is unchanged (none here)");
+}
+
+#[tokio::test]
+async fn notes_are_appended_to_an_operator_prompt_after_a_blank_line_sorted_and_deduplicated() {
+    let health = CapabilityHealth::in_memory(system_clock());
+    let h = health.clone();
+    let cap = FakeCapability::new(vec![peek_tool()], HashMap::new());
+    let w = world_with(vec![done()], cap, HashMap::new(), move |d| {
+        d.health = h;
+        d.default_system_prompt = Some("Be brief.".into());
+    })
+    .await;
+    mark_unreachable(&health, &["mail"]);
+    run(&w).await.unwrap();
+    let sys = w.llm.requests()[0].system.clone().unwrap();
+    assert_eq!(
+        sys,
+        "Be brief.\n\ncapability mail is currently unavailable; its tools are not offered in this turn"
+    );
+}
+
+#[tokio::test]
+async fn a_healthy_turn_leaves_the_operator_prompt_byte_for_byte_unchanged() {
+    let cap = FakeCapability::new(vec![peek_tool()], HashMap::new());
+    let w = world_with(vec![done()], cap, HashMap::new(), |d| d.default_system_prompt = Some("Be brief.".into())).await;
+    run(&w).await.unwrap();
+    assert_eq!(w.llm.requests()[0].system.as_deref(), Some("Be brief."));
 }

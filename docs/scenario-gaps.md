@@ -41,7 +41,7 @@ These recur across scenarios and are the strongest candidates for core work.
    an unreachable capability silently vanishes from the tool list ✔ (`turn/tools.rs:673`); one JobRunner error kills
    the whole turn into a generic `turn_error`. Shape: `ToolEvent{turn_id, tool, status, code, safe_message}` behind
    `Features.tool_events`, a closed `FailureCode` vocabulary (with #142 `ToolError{UserFacing, Internal}`), and a
-   fixed context note when a granted capability is omitted for health.
+   fixed health note (in the system prompt) when a granted capability is omitted for health.
    delivered: typed tool failures (docs/specs/2026-10-30-v2-typed-tool-failures.md; plan docs/plans/2026-10-30-v2-typed-tool-failures.md), with one
    documented deviation from the shape above: the carrier is `OutboundEnd.tool_failures` (`ToolFailure{tool, code, message}`) behind
    `Features.tool_events`, not a live `ToolEvent` frame, and no stderr is removed from the model's view (spec 4.9).

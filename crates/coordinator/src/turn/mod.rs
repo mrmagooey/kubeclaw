@@ -2348,8 +2348,6 @@ async fn run_turn_body(
         .await?,
     );
     injected_context.extend(pre_injected);
-    // The health note goes AFTER every hook contribution so a hook cannot reorder it; it is per turn and never persisted.
-    injected_context.extend(tools::unavailable_notes(&unavailable));
     hook_links.extend(pre_links);
     // The user row is persisted only now: a message refused by a closed on_attachment, the audio check or a guard deny / closed
     // failure above never reaches the history (spec 7.2), and `load_context` below still sees it LAST.
@@ -2373,6 +2371,15 @@ async fn run_turn_body(
             .as_deref(),
         deps.default_system_prompt.as_deref(),
     );
+    // The health notes ride the SYSTEM prompt (per turn, never persisted): `injected_context` is spliced after the newest
+    // message, which would make an operational note the model's last input instead of the user's message / task result.
+    let system = match tools::unavailable_notes_text(&unavailable) {
+        None => system,
+        Some(notes) => Some(match system {
+            Some(base) => format!("{base}\n\n{notes}"),
+            None => notes,
+        }),
+    };
     // Pinned once, before this turn's loop appends anything -- see
     // `splice_prompt`'s doc comment for why injected hook context is
     // spliced at this point rather than the end of a growing tail.

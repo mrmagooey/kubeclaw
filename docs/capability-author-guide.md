@@ -1307,7 +1307,7 @@ usual (`aud` = your capability name, `typ`, expiry; its lifetime is 10 s). What 
   refused or broken connection on a call does.
 - **Unreachable capabilities are still probed every tick**, so recovery needs nothing from you beyond answering a probe.
 - **What the model and the user see.** While you are `unreachable`, your tools are absent from the turn's tool list and the model is told once, in
-  its context, `capability <name> is currently unavailable; its tools are not offered in this turn` (only for a principal granted the whole
+  the turn's system prompt, `capability <name> is currently unavailable; its tools are not offered in this turn` (only for a principal granted the whole
   capability); no `tool_failures` entry is recorded, because no call happened. A call that fails reaches the model as
   `capability tool <name> failed: <code>`, where `<code>` is one of `connect_refused`, `dns`, `timeout`, `tls`, `connection`,
   `http_<status>` (for example `http_503`), `http_error`, `invalid_response`, `mcp_error`, `error`; when you answer with a JSON-RPC error the model sees

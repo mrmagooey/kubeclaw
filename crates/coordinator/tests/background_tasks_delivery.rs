@@ -1734,3 +1734,39 @@ async fn a_followup_failure_entry_is_first_and_counts_toward_the_cap() {
     assert!(f[1..31].iter().all(|x| x.code == "invalid_call"), "30 real call failures follow");
     assert_eq!(f[31].code, "more_failures", "and the 32nd record is the sentinel");
 }
+
+/// Gap 2 placement: a health note must never become the newest prompt input of a task follow-up turn.
+#[tokio::test]
+async fn a_follow_up_while_a_granted_capability_is_unavailable_keeps_the_tool_result_last_and_notes_in_the_system_prompt() {
+    use kubeclaw_coordinator::capability::health::{system_clock, CapabilityHealth, Observation};
+    use kubeclaw_coordinator::capability::ErrorClass;
+    let mut d = world(1).await;
+    let health = CapabilityHealth::in_memory(system_clock());
+    let epoch = health.epoch("echo");
+    for _ in 0..3 {
+        health.record("echo", epoch, Observation::Failure(ErrorClass::Timeout, None));
+    }
+    assert!(health.is_unreachable("echo"), "control: echo is unreachable");
+    let mut deps = rich_deps(
+        d.pool.clone(),
+        d.llm.clone(),
+        Arc::new(FakeCapability::new(vec![], HashMap::new())),
+        d.sink.clone(),
+    );
+    deps.health = health;
+    d.deps = Arc::new(deps);
+    let row = completed(&d, "scan-1", text("scan found 3 issues"), false).await;
+    assert_eq!(tick(&d).await, vec![(row.id, DeliveryOutcome::Started)]);
+    let req = &d.llm.requests()[0];
+    assert_eq!(
+        req.system.as_deref(),
+        Some("capability echo is currently unavailable; its tools are not offered in this turn"),
+        "the note rides the system prompt"
+    );
+    let last = req.messages.last().unwrap();
+    assert_eq!(last.content[0]["type"], "tool_result", "the tool_result is still the newest message: {last:?}");
+    assert!(
+        !serde_json::to_string(&req.messages).unwrap().contains("is currently unavailable"),
+        "the note is in no message"
+    );
+}

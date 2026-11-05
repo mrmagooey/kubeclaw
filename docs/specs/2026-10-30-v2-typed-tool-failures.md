@@ -29,7 +29,7 @@ Goals:
   End path (completed, failed, cancelled, timed out), durable under `acks`.
 - Platform internals removed from model-visible text (capability errors, built-in internal errors).
 - A `JobRunner` `Err` becomes a per-call error result; the batch and the turn continue.
-- A fixed context note when a granted capability is omitted for health.
+- A fixed system-prompt health note when a granted capability is omitted for health.
 - A task follow-up End reports a failed or timed-out background task.
 - Reference vehicle (`reference/channel-http`), conformance check, docs, tests at all three levels.
 
@@ -279,17 +279,23 @@ the principal's grant decision (the existing `continue` points are after authori
 - every capability in `to_list` when the whole-phase `CAPABILITY_LISTING_BUDGET` (10 s) is exceeded.
 
 An identity-mint skip is not included (a platform fault, not health). The turn appends one entry per name, sorted and
-deduplicated, to `injected_context` (a user-role content value), exactly:
+deduplicated, one per line, to the turn's system prompt (after any operator prompt, separated by a blank line; with no operator
+prompt the system prompt is just the note lines), exactly:
 
 `capability <name> is currently unavailable; its tools are not offered in this turn`
 
-where `<name>` is the registered capability name. The note is per turn and never persisted, and is added after the hook
-contributions so a hook cannot reorder it (spec decision: why: keeps the note's position stable and independent of
-third-party hook output). A capability the principal is not granted produces no note. No `ToolFailure` is recorded.
+where `<name>` is the registered capability name. The note is per turn and never persisted. It rides the system prompt and not `injected_context` because injected context
+is spliced as user-role messages after the newest message, which made the note the model's last input: in a task follow-up
+turn it came after the `kubeclaw/task_result` tool_result, and a model answered the note instead of the user (spec decision:
+why: the note is a fact about which tools exist this turn, and must never displace the user's message or the tool result as
+the newest input). With no unavailable capability the system prompt is byte-for-byte unchanged. A capability the principal is not granted produces no note. No `ToolFailure` is recorded.
 
 Amended at plan time: the note covers only a capability the principal holds in full (`ListMode::Full`). A capability
 listed per tool (some tools granted, or the grant is under a channel ceiling) gets no note, so a note never names a
 capability whose tools the principal cannot use.
+
+Amended after the e2e gate: the note was first appended to `injected_context` after the hook contributions; five
+`background_jobs` e2e tests showed the placement made it the newest message, so it moved to the system prompt (above).
 
 ### 4.12 Covered turns
 
