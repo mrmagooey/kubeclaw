@@ -8,8 +8,12 @@
 // Requires a cluster from `cd e2e && ./cluster-up.sh` with the coordinator, channel-http and capability-echo images built from
 // this branch, and must run with `--test-threads=1`.
 //
-// Integration-only by decision (no deterministic breaker or cancel timing on the cluster): the capability-health note, the
-// interrupted/cancelled End and the error End are pinned in the coordinator integration tests, not here. No background-job
+// The capability-health note is covered end to end by the last test: a registered-but-unlistable capability (`ghost`: the echo
+// server checks the token audience against its own name `echo`, so listing `ghost` fails) shows up as the exact note line at the
+// end of the turn's system prompt (fake-llm records `system`), never displaces the user's message (the reply is still the plain
+// echo of it) and is not persisted (a second turn gets it again, per turn, and the echo is unchanged). The absence of the note from
+// every message is pinned by the coordinator integration tests. The interrupted/cancelled End and the error End are likewise
+// integration-only (no deterministic breaker or cancel timing on the cluster). No background-job
 // follow-up case: the only background tool fixture (`tool-slow`) has no failing mode, and its deadline test is a timed_out/failed
 // race, so a deterministic failed-job `tool_error` follow-up is N/A on the cluster (pinned by the task integration tests).
 //
@@ -32,6 +36,48 @@ const NATIVE_USER: &str = "e2e-user";
 struct Env {
     adapter: ChannelHttpProcess,
     _coord_pf: PortForward,
+}
+
+struct HealthEnv {
+    env: Env,
+    fake_llm_pf: PortForward,
+}
+
+/// A fresh instance whose principal holds `capability:echo` (healthy) and `capability:ghost` (registered at the echo endpoint,
+/// whose listing fails the audience check, so it is unavailable) whole.
+fn health_env(instance: &str) -> Result<HealthEnv> {
+    support::ensure_control_plane()?;
+    if wait_for_deployment("capability-echo", Duration::from_secs(120)) != RolloutOutcome::Ready {
+        bail!("HARNESS_BROKEN: deployment/capability-echo never became Ready");
+    }
+    let credential = seed_e2e_fixture_with_capability_and(
+        instance,
+        USER,
+        &["capability:echo", "capability:ghost"],
+        &[("echo", ECHO_ENDPOINT, &[]), ("ghost", ECHO_ENDPOINT, &[])],
+        &[],
+    )?;
+    let credential_file = write_temp_credential(instance, &credential);
+    let binary = channel_http_binary()?;
+    let coord_pf = PortForward::start("coordinator", 9000)?;
+    let adapter = ChannelHttpProcess::start_with_env(
+        &binary,
+        &format!("http://127.0.0.1:{}", coord_pf.local_port),
+        instance,
+        &credential_file,
+        &[("KUBECLAW_CHANNEL_DECLARE_TOOL_EVENTS", "false")],
+    )?;
+    Ok(HealthEnv {
+        env: Env { adapter, _coord_pf: coord_pf },
+        fake_llm_pf: PortForward::start("fake-llm", 8080)?,
+    })
+}
+
+fn messages_calls(port: u16) -> Result<Vec<Value>> {
+    Ok(fake_llm_call_list(port)?
+        .into_iter()
+        .filter(|c| c["path"].as_str() == Some("/v1/messages"))
+        .collect())
 }
 
 fn env(instance: &str, declare_tool_events: bool) -> Result<Env> {
@@ -146,5 +192,47 @@ fn a_tool_whose_job_cannot_be_set_up_is_tool_unavailable_for_that_call_and_the_t
         failures(&done),
         json!([{"tool": "badcred", "code": "tool_unavailable", "message": "the tool could not be run"}])
     );
+    Ok(())
+}
+
+const GHOST_NOTE: &str = "capability ghost is currently unavailable; its tools are not offered in this turn";
+
+#[test]
+fn an_unavailable_capability_is_noted_in_the_system_prompt_only_never_in_a_message_and_never_persisted() -> Result<()> {
+    let h = health_env("tf-health")?;
+    let port = h.fake_llm_pf.local_port;
+    let conversation = unique("tf-conv");
+
+    // One turn: the LLM calls it made are the /v1/messages calls recorded after `before`.
+    let turn = |text: &str| -> Result<(Value, Vec<Value>)> {
+        let before = messages_calls(port)?.len();
+        let done = h
+            .env
+            .adapter
+            .say_done(NATIVE_USER, &conversation, text, &unique("tf-key"))
+            .with_context(|| format!("turn for {text:?}"))?;
+        let calls: Vec<Value> = messages_calls(port)?.into_iter().skip(before).collect();
+        assert!(!calls.is_empty(), "the turn made no recorded LLM call: {done}");
+        Ok((done, calls))
+    };
+    let check = |label: &str, text: &str, done: &Value, calls: &[Value]| {
+        // The user's message is still the newest input: the fake LLM echoes the trailing user message, so a note placed in
+        // (or after) the messages would change this reply.
+        assert_eq!(done["text"].as_str(), Some(format!("echo: {text}").as_str()), "{label}: {done}");
+        for c in calls {
+            let system = c["system"].as_str().unwrap_or_default();
+            assert!(system.ends_with(GHOST_NOTE), "{label}: the system prompt ends with the ghost note: {c}");
+            assert!(!system.contains("capability echo is currently unavailable"), "{label}: a healthy capability gets no note: {c}");
+        }
+    };
+
+    let first = format!("hello health {}", unique("m"));
+    let (done, calls) = turn(&first)?;
+    check("first turn", &first, &done, &calls);
+
+    // Not persisted: the second turn (same conversation) echoes only its own text, and the note is there again because it is per turn.
+    let second = format!("hello again {}", unique("m"));
+    let (done, calls) = turn(&second)?;
+    check("second turn", &second, &done, &calls);
     Ok(())
 }

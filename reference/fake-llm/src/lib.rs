@@ -932,6 +932,8 @@ async fn messages(
         "path": "/v1/messages",
         "headers": headers_json(&headers),
         "max_tokens": req.max_tokens,
+        // the request's `system` verbatim (null when absent); `messages` are deliberately NOT recorded (the list is unbounded)
+        "system": req.system,
     }));
     *state.last_headers.lock().unwrap() = headers
         .iter()
@@ -1246,6 +1248,37 @@ mod tests {
         assert_eq!(v["calls"][0]["path"], "/v1/messages");
         assert_eq!(v["calls"][0]["headers"]["x-api-key"], "first");
         assert_eq!(v["calls"][1]["headers"]["x-api-key"], "second");
+        // `system` is recorded verbatim, null when absent; `messages` are not recorded
+        assert!(v["calls"][0]["system"].is_null());
+        assert!(v["calls"][0].get("messages").is_none());
+    }
+
+    #[tokio::test]
+    async fn debug_calls_records_the_request_system_verbatim() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let app = app();
+        let post_system = |app: Router| async move {
+            app.oneshot(
+                Request::post("/v1/messages")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"m","system":"be brief\n\nnote","messages":[{"role":"user","content":"hi"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        };
+        assert_eq!(post_system(app.clone()).await.status(), 200);
+        let resp = app
+            .oneshot(Request::get("/debug/calls").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let bytes = http_body_util::BodyExt::collect(resp.into_body()).await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["calls"][0]["system"], "be brief\n\nnote");
     }
 
     #[tokio::test]

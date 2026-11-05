@@ -15,6 +15,7 @@
 122.00 turn 7
 118.00 tunnel 6
 117.00 turn_control 6
+110.00 typed_tool_failures 4
 109.00 attachments 10
 98.00 egress_profiles 5
 98.00 conversation_ownership 4
@@ -25,7 +26,6 @@
 85.00 attachment_handles 3
 84.00 tool_scratch 2
 83.00 turn_post_text 1
-80.00 typed_tool_failures 3
 75.00 registration_policy 1
 71.00 capability 5
 69.00 channel_delivery_ack 2
