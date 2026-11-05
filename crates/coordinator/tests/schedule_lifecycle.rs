@@ -858,6 +858,13 @@ async fn schedule_builtin_refusals_are_marked_user_facing() {
         .unwrap_err();
     assert!(e.to_string().contains("invalid arguments"), "{e}");
     assert!(e.downcast_ref::<ToolError>().is_some());
+    // schedule_turn: a bad cron expression (validated before the store, so the model can correct it)
+    let e = ScheduleTurnBuiltin::new(pool.clone())
+        .call(&ctx, serde_json::json!({ "cron": "not a cron", "payload": "p" }), META)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("invalid cron expression"), "{e}");
+    assert!(e.downcast_ref::<ToolError>().is_some(), "{e}");
     // control: a plain anyhow error with the same text is NOT marked
     assert!(anyhow::anyhow!(NO_SUCH_SCHEDULE).downcast_ref::<ToolError>().is_none());
 }

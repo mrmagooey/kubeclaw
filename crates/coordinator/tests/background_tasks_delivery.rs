@@ -1681,10 +1681,12 @@ async fn a_followup_end_reports_a_failed_job_a_timed_out_job_and_a_failed_capabi
     // a Failed capability task
     let bad = completed(&d, "bad", text("boom"), true).await;
     assert_eq!(tick(&d).await, vec![(bad.id, DeliveryOutcome::Started)]);
+    assert_eq!(d.sink.ends().len(), 1, "exactly one more End");
     assert_eq!(failure_pairs(&d), vec![("echo".to_string(), "capability_error".to_string())]);
     // a Failed job
     let job = completed_job(&d.pool, d.principal, "c1", "scan_site", text("boom"), true).await;
     assert_eq!(tick(&d).await, vec![(job.id, DeliveryOutcome::Started)]);
+    assert_eq!(d.sink.ends().len(), 2, "exactly one more End");
     assert_eq!(failure_pairs(&d), vec![("scan_site".to_string(), "tool_error".to_string())]);
     // a TimedOut job
     let running = create_job_row(&d.pool, d.principal, "chan-1", "c1", "scan_site", None).await;
@@ -1695,10 +1697,12 @@ async fn a_followup_end_reports_a_failed_job_a_timed_out_job_and_a_failed_capabi
         .unwrap();
     let ids = task::timeout_overdue(&d.pool, 10).await.unwrap();
     assert_eq!(tick(&d).await, vec![(ids[0], DeliveryOutcome::Started)]);
+    assert_eq!(d.sink.ends().len(), 3, "exactly one more End");
     assert_eq!(failure_pairs(&d), vec![("scan_site".to_string(), "tool_timed_out".to_string())]);
     // a Completed capability task: none (the three Ends above are the positive control)
     let fine = completed(&d, "fine", text("all good"), false).await;
     assert_eq!(tick(&d).await, vec![(fine.id, DeliveryOutcome::Started)]);
+    assert_eq!(d.sink.ends().len(), 4, "exactly one more End");
     assert!(failure_pairs(&d).is_empty());
 }
 

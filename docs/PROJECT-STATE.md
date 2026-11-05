@@ -1727,6 +1727,12 @@ ids, and no Job (hence no broker token) is created.
      lifecycle built-ins.
      RESOLVED by typed tool failures (`docs/specs/2026-10-30-v2-typed-tool-failures.md` D7): `ToolError::user_facing` marks the errors meant for the
      model; every other built-in error becomes `built-in tool {name} failed: internal error` and is logged.
+     Follow-up (typed tool failures): a turn that panics ends with an empty `OutboundRich` (channel/mod.rs
+     panic recovery), so failures recorded before the panic are not reported.
+     Follow-up (typed tool failures): a non-acks End buffered while no session is live is drained to a
+     re-registered session without re-applying that session's features (channel/registry.rs `drain_pending`).
+     Same pre-existing pattern as consulted_links/attachments; it matters only if an adapter downgrades
+     `tool_events` between sessions.
 143. **A registry tool result that is not MCP-shaped renders as `null` to the model.**
      `job_result_to_content` (crates/coordinator/src/turn/mod.rs) passes `JobResult::Ok(v)` through
      verbatim; built-ins are now MCP-wrapped (G2) but registry tools are not. The tool contract

@@ -1307,7 +1307,7 @@ async fn dispatch_tool_call(
                     // The code only, never the transport detail (it may name the endpoint); the one exception is the
                     // capability's own JSON-RPC `error.message`, text it authored for the model.
                     let text = match crate::capability::rpc_message(&e) {
-                        Some(m) => format!("capability tool {name} failed: {token}: {m}"),
+                        Some(m) => format!("capability tool {name} failed: {token}: {}", clip_rpc_message(&m)),
                         None => format!("capability tool {name} failed: {token}"),
                     };
                     Ok(DispatchResult::failed(code, error_result(&text)))
@@ -1315,6 +1315,19 @@ async fn dispatch_tool_call(
             }
         }
     }
+}
+
+/// The capability's own JSON-RPC message as model text: control characters (`\x00`-`\x1f`, `\x7f`) become
+/// spaces, and it is at most `RPC_MESSAGE_MAX_CHARS` characters (the last is `…` when clipped).
+const RPC_MESSAGE_MAX_CHARS: usize = 2_000;
+fn clip_rpc_message(m: &str) -> String {
+    let clean = |c: char| if c.is_ascii_control() { ' ' } else { c };
+    if m.chars().count() <= RPC_MESSAGE_MAX_CHARS {
+        return m.chars().map(clean).collect();
+    }
+    let mut out: String = m.chars().take(RPC_MESSAGE_MAX_CHARS - 1).map(clean).collect();
+    out.push('…');
+    out
 }
 
 // ponytail: 8 positional args is the honest shape of "every distinct

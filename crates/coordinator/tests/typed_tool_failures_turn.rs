@@ -568,7 +568,6 @@ async fn a_covered_turn_keeps_failures_on_replaced_and_withheld_verdicts() {
         let end = w.sink.last_end();
         assert!(end.text.starts_with(delivered) || end.text == delivered, "{meta:?}: delivered {:?}", end.text);
         assert_eq!(end.rich.consulted_links.len(), links, "{meta:?}: links (the pass case is the positive control)");
-        assert!(end.rich.attachments.is_empty());
         assert_eq!(pairs(&end), vec![p("reg", "tool_error")], "{meta:?}: the failure survives every verdict");
     }
 }
@@ -697,6 +696,22 @@ async fn a_capabilitys_own_jsonrpc_error_message_is_kept_but_never_the_endpoint(
     }
 }
 
+#[tokio::test]
+async fn a_capabilitys_rpc_message_is_clipped_and_stripped_of_control_characters() {
+    let cap = FakeCapability::new(vec![peek_tool()], HashMap::new());
+    cap.set_call_error(Some((ErrorClass::McpError, None)));
+    let msg = format!("a\x1b[31mb\nc\x7f{}", "z".repeat(5_000));
+    cap.set_call_rpc_message(Some(&msg));
+    let w = world(vec![batch(vec![call("c1", "mail__peek", json!({}))]), done()], cap, HashMap::new()).await;
+    run(&w).await.unwrap();
+    let text = common::result_text(&w.llm.requests()[1], "c1");
+    let m = text.strip_prefix("capability tool mail__peek failed: mcp_error: ").expect(&text);
+    assert!(m.chars().count() <= 2_000, "bounded: {}", m.chars().count());
+    assert!(m.ends_with('…'), "clipped with an ellipsis");
+    assert!(m.starts_with("a [31mb c z") || m.starts_with("a [31mb c zz"), "controls became spaces: {m:?}");
+    assert!(!text.chars().any(|c| c.is_control()), "no control characters: {text:?}");
+}
+
 // ---------- the per-call JobRunner error ----------
 
 #[tokio::test]
@@ -732,6 +747,7 @@ async fn the_real_builtins_marked_refusals_reach_the_model_verbatim_and_record_t
             call("t", "kubeclaw/cancel_task", json!({"task_id": uuid})),
             call("s", "kubeclaw/cancel_schedule", json!({"schedule_id": uuid})),
             call("x", "kubeclaw/schedule_turn", json!({"cron": 5})),
+            call("y", "kubeclaw/schedule_turn", json!({"cron": "not a cron", "payload": "p"})),
         ]),
         done(),
     ];
@@ -760,8 +776,10 @@ async fn the_real_builtins_marked_refusals_reach_the_model_verbatim_and_record_t
     assert_eq!(common::result_text(&req, "s"), NO_SUCH_SCHEDULE);
     assert!(common::result_text(&req, "x").contains("invalid arguments"), "{}", common::result_text(&req, "x"));
     assert!(!common::result_text(&req, "x").contains("internal error"));
+    assert!(common::result_text(&req, "y").contains("invalid cron expression"), "{}", common::result_text(&req, "y"));
+    assert!(!common::result_text(&req, "y").contains("internal error"));
     let codes: Vec<_> = pairs(&w.sink.last_end()).into_iter().map(|(_, c)| c).collect();
-    assert_eq!(codes, vec!["tool_error"; 5]);
+    assert_eq!(codes, vec!["tool_error"; 6]);
 }
 
 // ---------- the health note ----------

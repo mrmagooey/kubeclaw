@@ -143,6 +143,11 @@ pub async fn handle_schedule_turn(
         }
     };
 
+    // A bad cron expression is the model's own input: say so in text it can act on, rather than
+    // letting the store's plain error become an opaque internal one.
+    kubeclaw_store::schedule::validate_trigger(&trigger)
+        .map_err(|e| user_err!("{SCHEDULE_TURN_TOOL}: {e}"))?;
+
     // The pin: principal, channel_instance and conversation_ref come from
     // `ctx`, never from `args`. `args` contributed nothing but `payload` and
     // the trigger above -- there was never an opportunity for the model's
