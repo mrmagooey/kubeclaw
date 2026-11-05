@@ -496,11 +496,11 @@ notice survives an adapter restart. An older coordinator sends none; an older ad
 | `capability_unavailable` | a service this tool depends on is not reachable | a capability call failed to connect, resolve, handshake, finish in time, or answered 5xx |
 | `capability_error` | a service this tool depends on reported an error | a capability answered 4xx, an MCP error, an invalid response, or a result with `isError` |
 | `not_permitted` | this tool call is not permitted | a grant, a guard hook, a credential rule or an egress rule refused the call |
-| `approval_declined` | this tool call was not approved | the call needed approval and the user declined, did not answer in time, was absent, or could not be asked; a repeated refusal of the same call is reported as `approval_declined`, even if the first refusal was for an oversized argument |
+| `approval_declined` | this tool call was not approved | the call needed approval and the user declined, did not answer in time, was absent, or could not be asked; a later call to the same tool in the same turn, after a refusal, is reported as `approval_declined` (even if the first refusal was for an oversized argument) |
 | `quota_exceeded` | a usage limit was reached for this tool | a usage limit (tool invocations, background capacity) was reached, or an anonymous sender is refused |
 | `credential_required` | a credential is needed for this tool | the call needs a credential the user has not provided or that is not available to them |
-| `invalid_call` | the tool call was not valid | the arguments did not satisfy the schema, the tool does not exist, or the arguments could not be reviewed |
-| `internal_error` | the tool call failed unexpectedly | anything the platform could not classify, including a built-in's internal error |
+| `invalid_call` | the tool call was not valid | the arguments did not satisfy the schema, the tool does not exist, the arguments named an unknown service, the arguments could not be reviewed, or the call was to the inert task-result marker tool |
+| `internal_error` | the tool call failed unexpectedly | a platform fault: a delegation or identity token could not be minted, the keyring is missing, an approval audit row could not be written, a background task could not be started for an internal reason, or a built-in tool returned an error it did not mark as user-facing |
 | `more_failures` | further tool calls failed | more than 31 calls failed; this entry stands for the rest |
 
 What this is not. The carrier is the End, not a live per-tool frame: the original proposal in `docs/scenario-gaps.md` was a

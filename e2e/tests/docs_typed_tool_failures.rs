@@ -51,7 +51,13 @@ fn adapter_guide_documents_tool_failures() {
             "`turn_error` is unchanged",
             "A follow-up can report a failed task.",
             "KUBECLAW_CHANNEL_DECLARE_TOOL_EVENTS",
-            "even if the first refusal was for an oversized argument",
+            "a later call to the same tool in the same turn, after a refusal, is reported as `approval_declined` (even if the first refusal was for an oversized argument)",
+            "the arguments named an unknown service",
+            "the inert task-result marker tool",
+            "a delegation or identity token could not be minted, the keyring is missing, an approval audit row could not be written",
+            "a built-in tool returned an error it did not mark as user-facing",
+            "only the exact value `true` declares them",
+            "(`tool_error` for a failed tool Job, `capability_error` for a failed capability task, `tool_timed_out` for a timeout)",
             "the entry's `tool` is the capability name",
         ],
     );
@@ -66,6 +72,7 @@ fn tool_and_capability_guides_document_failure_behaviour() {
             "## 12. Failures: what the model sees and what the user is told",
             "stderr is unchanged and still model-visible",
             "`tool_resource_limit`",
+            "`the tool's pod was lost`",
             "only that call fails",
         ],
     );
@@ -78,6 +85,7 @@ fn tool_and_capability_guides_document_failure_behaviour() {
             "`capability_unavailable`",
             "no `tool_failures` entry",
             "keeping your own JSON-RPC `error.message`",
+            "`capability tool <name> failed: <code>: <message>`",
             "only for a principal granted the whole capability",
         ],
     );
@@ -88,7 +96,7 @@ fn operator_docs_and_status_files_record_the_change() {
     assert_mentions(
         "INSTALL.md",
         &read_norm("docs/INSTALL.md"),
-        &["its tools are not offered in this turn"],
+        &["its tools are not offered in this turn", "A capability granted only per tool gets no note."],
     );
     assert_mentions(
         "capability health spec",
@@ -98,7 +106,7 @@ fn operator_docs_and_status_files_record_the_change() {
     assert_mentions(
         "PROJECT-STATE.md",
         &read_norm("docs/PROJECT-STATE.md"),
-        &["RESOLVED by typed tool failures", "Typed tool failures did not add a `turn_error` code"],
+        &["RESOLVED by typed tool failures", "`a_job_runner_err_is_a_per_call_result_and_the_turn_completes`", "`a_real_result_that_cannot_be_persisted_gets_synthetic_error_results_for_every_pending_id`", "per-call `isError` result", "Typed tool failures did not add a `turn_error` code"],
     );
     assert_mentions(
         "scenario-gaps.md",

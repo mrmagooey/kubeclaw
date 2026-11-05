@@ -450,8 +450,9 @@ bugs** — they were decided deliberately.
     (a transient DB error, pool exhaustion, a constraint violation) lost
     that id (and any later one) with no synthetic row either. Fixed by
     extracting the shared cleanup into `persist_synthetic_error_results`,
-    called from both the `Err` arm above and this success-path persist
-    failure (`tool_calls[idx..]` in both cases — on this path the real
+    called from both the `Err` arm (`run_turn_body`, now reached only by
+    DB, policy or manifest-load errors, no longer by a `JobRunner` `Err`)
+    and this success-path persist failure (`tool_calls[idx..]` in both cases — on this path the real
     result for `id` never made it in either, so it needs the synthetic row
     too). The trigger that exercised this in an integration test at the
     time — a tool result containing a raw NUL byte, which PostgreSQL's
@@ -460,9 +461,11 @@ bugs** — they were decided deliberately.
     deterministic integration trigger this success-path guard had. The
     guard is unchanged and stays in place; it was mutation-verified
     (removed, confirmed the then-current test failed for the right reason,
-    restored byte-identically) before that trigger closed. It now shares
-    full code-path coverage with the already-tested `Err` arm but has no
-    known deterministic way to fail on its own in this harness — a
+    restored byte-identically) before that trigger closed. Its coverage is
+    now `a_real_result_that_cannot_be_persisted_gets_synthetic_error_results_for_every_pending_id`,
+    which drives the shared cleanup; the `Err` arm itself has no
+    deterministic integration trigger now that a `JobRunner` `Err` is a
+    per-call result, and the guard has no known deterministic way to fail on its own in this harness — a
     genuinely different DB failure (pool exhaustion, a different
     constraint) would be needed, and none tried were both deterministic
     and independent of the rest of the turn (see

@@ -528,7 +528,7 @@ code, never your output.
   not removed and it is not shown in the typed entry. Anything you print can be relayed by the model in prose.
 - **What your exit becomes.** A non-zero exit, or exit 0 with output that is not a valid result, is `tool_error`; a valid result with
   `"isError": true` is `tool_error`; a call that outlives `timeout_seconds` is `tool_timed_out`; a tail that starts `killed: OOMKilled` or
-  `killed: evicted` is `tool_resource_limit`; the platform's own could-not-run texts (`the tool could not be run`, `the tool's workspace could
+  `killed: evicted` is `tool_resource_limit`; the platform's own could-not-run texts (`the tool could not be run`, `the tool's pod was lost`, `the tool's workspace could
   not be prepared`, `tool output too large`, `tool output was not valid UTF-8`, `tool execution is disabled: ...`) are `tool_unavailable`.
 - A tool that prints one of the platform's fixed texts on stderr can choose among `tool_error`, `tool_resource_limit` and `tool_unavailable`
   for its own tool. The effect is the label only.
