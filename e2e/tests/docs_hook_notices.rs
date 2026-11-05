@@ -97,9 +97,9 @@ fn server_adapter_and_install_guides_document_notices() {
 #[test]
 fn specs_state_project_and_changelog_point_at_notices() {
     for (rel, needles) in [
-        ("docs/specs/2026-10-28-v2-task-complete-hook.md", &["result notices", "is now honoured"][..]),
-        ("docs/specs/2026-10-22-v2-guard-hooks.md", &["notice", "on_turn_reply", "gap 6"][..]),
-        ("docs/specs/2026-10-30-v2-tool-call-guard.md", &["on_tool_call cannot notify", "gap 6"][..]),
+        ("docs/specs/2026-10-28-v2-task-complete-hook.md", &["## Addendum (2026-10-30): result notices", "The result's `_meta[\"kubeclaw/notice\"]` is now honoured"][..]),
+        ("docs/specs/2026-10-22-v2-guard-hooks.md", &["## Addendum (2026-10-30): notices", "A notice never passes through `on_turn_reply` (decision D14)"][..]),
+        ("docs/specs/2026-10-30-v2-tool-call-guard.md", &["on_tool_call cannot notify", "A notice also bypasses `on_turn_reply` by design, which gap 6 must honour"][..]),
         ("docs/PROJECT-STATE.md", &["docs/specs/2026-10-30-v2-hook-notices.md", "reaches the conversation the task was started in"][..]),
         ("docs/scenario-gaps.md", &["delivered: hook notices"][..]),
         ("CHANGELOG.md", &["Hook notices:", "migration `0060`", "`notice_rate_limited`"][..]),
@@ -119,4 +119,16 @@ fn the_changelog_entry_is_under_0_1_0_and_the_gate_files_list_the_new_stems() {
     assert!(no_cluster.lines().any(|l| l.trim() == "docs_hook_notices"));
     let baseline = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("gate/baseline-durations.txt")).unwrap();
     assert!(baseline.lines().any(|l| l.split_whitespace().nth(1) == Some("docs_hook_notices")));
+}
+
+#[test]
+fn the_notice_sentence_sits_on_the_task_complete_row_and_not_on_the_principal_rows() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().expect("parent").to_path_buf();
+    let raw = std::fs::read_to_string(root.join("docs/capability-server-guide.md")).expect("server guide");
+    let row = |hook: &str| raw.lines().find(|l| l.starts_with(&format!("| `{hook}`"))).unwrap_or_else(|| panic!("row {hook}"));
+    let needle = "honoured on an ok and an `isError` result";
+    assert!(row("kubeclaw.on_task_complete").contains(needle), "on_task_complete row carries the notice sentence");
+    for other in ["kubeclaw.on_principal_disabled", "kubeclaw.on_principal_enabled", "kubeclaw.on_principal_erased"] {
+        assert!(!row(other).contains("kubeclaw/notice"), "{other} row must not mention notices");
+    }
 }
