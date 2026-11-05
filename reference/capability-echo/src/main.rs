@@ -128,7 +128,9 @@ fn record_task_complete(log: &Mutex<Vec<Value>>, arguments: &Value, purpose: Opt
         g.remove(0);
     }
     g.push(entry);
-    json!({"content": [{"type": "text", "text": "ok"}], "isError": false})
+    // The description (and the result, present only with `include_result`) is the haystack for the notice trigger.
+    let haystack = format!("{}\n{}", arguments.get("description").and_then(Value::as_str).unwrap_or(""), arguments.get("result").and_then(Value::as_str).unwrap_or(""));
+    with_notice(json!({"content": [{"type": "text", "text": "ok"}], "isError": false}), notice_for(&haystack, NOTICE_TASK_COMPLETE))
 }
 
 /// Appends `{event, principal, event_id}` and acknowledges; a malformed call is an `isError` result (so the coordinator retries).
@@ -203,6 +205,39 @@ const GUARD_CALL_BAD_REWRITE: &str = "guard-call-bad-rewrite";
 const GUARD_CALL_FAIL: &str = "guard-call-fail";
 const GUARD_CALL_SLEEP: &str = "guard-call-sleep";
 const GUARD_CALL_DENY_MESSAGE: &str = "the echo call guard declined this call";
+
+/// Hook-notice triggers (docs/specs/2026-10-30-v2-hook-notices.md section 5): a haystack containing `notice-me` makes the observer hooks
+/// (`on_tool_result`, `on_turn_post`, `on_task_complete`) return `_meta["kubeclaw/notice"]` with a fixed text per hook, so an e2e
+/// assertion is exact and the notice never echoes user content back; `notice-me-long` returns 600 characters to exercise the cap.
+/// A vehicle for the interface: it never changes a verdict, and the `on_tool_call` guard ignores both triggers.
+const NOTICE_ME: &str = "notice-me";
+const NOTICE_ME_LONG: &str = "notice-me-long";
+const NOTICE_LONG_CHARS: usize = 600;
+const NOTICE_TOOL_RESULT: &str = "echo noticed a tool result";
+const NOTICE_TURN_POST: &str = "echo noticed a finished turn";
+const NOTICE_TASK_COMPLETE: &str = "echo noticed a finished task";
+
+/// The notice text for `haystack`, if it carries a trigger. `notice-me-long` contains `notice-me`, so it is checked first.
+fn notice_for(haystack: &str, fixed: &str) -> Option<String> {
+    if haystack.contains(NOTICE_ME_LONG) {
+        Some("n".repeat(NOTICE_LONG_CHARS))
+    } else if haystack.contains(NOTICE_ME) {
+        Some(fixed.to_string())
+    } else {
+        None
+    }
+}
+
+/// `result` with `_meta["kubeclaw/notice"]` set (other `_meta` keys, the verdict among them, are kept).
+fn with_notice(mut result: Value, notice: Option<String>) -> Value {
+    if let Some(n) = notice {
+        if !result["_meta"].is_object() {
+            result["_meta"] = json!({});
+        }
+        result["_meta"]["kubeclaw/notice"] = json!(n);
+    }
+    result
+}
 
 /// The text a guard trigger is matched against: `on_turn_pre` -> `arguments.text`; `on_tool_result` -> every `content[].text`.
 fn guard_haystack(tool: &str, arguments: &Value) -> String {
@@ -302,7 +337,7 @@ fn credentials_report(params: &Value) -> Option<Value> {
 
 fn on_tool_result_result(arguments: &Value) -> Value {
     let h = guard_haystack("kubeclaw/on_tool_result", arguments);
-    if h.contains(GUARD_WITHHOLD) {
+    let result = if h.contains(GUARD_WITHHOLD) {
         json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "deny"}})
     } else if h.contains(GUARD_REDACT) {
         json!({"content": [{"type": "text", "text": REDACTED_TEXT}], "isError": false, "_meta": {"kubeclaw/verdict": "replace"}})
@@ -310,7 +345,8 @@ fn on_tool_result_result(arguments: &Value) -> Value {
         error_result("on_tool_result: guard-fail requested".into())
     } else {
         json!({"content": [], "isError": false})
-    }
+    };
+    with_notice(result, notice_for(&h, NOTICE_TOOL_RESULT))
 }
 
 /// The slash spelling of a reserved hook name (`kubeclaw.on_x` -> `kubeclaw/on_x`); anything else unchanged. The vehicle
@@ -688,7 +724,7 @@ fn slash_tools_list() -> Value {
             },
             {
                 "name": "kubeclaw/on_turn_post",
-                "description": "Reserved hook: called after a turn ends; records its arguments, which the next on_turn_pre reports. Never offered to the model as a callable tool.",
+                "description": "Reserved hook: called after a turn ends; records its arguments, which the next on_turn_pre reports. Trigger: text containing `notice-me` also returns _meta[\"kubeclaw/notice\"] (a fixed text; `notice-me-long` returns 600 characters), never changing a verdict. Never offered to the model as a callable tool.",
                 "inputSchema": {"type": "object"}
             },
             {
@@ -698,7 +734,7 @@ fn slash_tools_list() -> Value {
             },
             {
                 "name": "kubeclaw/on_tool_result",
-                "description": "Reserved hook (guard hooks): sees a tool result before the model does and may pass, deny or replace it through `_meta[\"kubeclaw/verdict\"]`. Triggers: content containing guard-withhold (deny), guard-redact (replace with `[redacted by echo]`), guard-fail (isError, no verdict), guard-sleep (outlasts the budget). Never offered to the model as a callable tool.",
+                "description": "Reserved hook (guard hooks): sees a tool result before the model does and may pass, deny or replace it through `_meta[\"kubeclaw/verdict\"]`. Triggers: content containing guard-withhold (deny), guard-redact (replace with `[redacted by echo]`), guard-fail (isError, no verdict), guard-sleep (outlasts the budget). Trigger: text containing `notice-me` also returns _meta[\"kubeclaw/notice\"] (a fixed text; `notice-me-long` returns 600 characters), never changing a verdict. Never offered to the model as a callable tool.",
                 "inputSchema": {"type": "object"}
             },
             {
@@ -728,7 +764,7 @@ fn slash_tools_list() -> Value {
             },
             {
                 "name": "kubeclaw/on_task_complete",
-                "description": "Reserved hook (task completion): a background task ended (completed, failed or timed_out; never cancelled). Needs a task_event token. This vehicle only records what it is told. Never offered to the model.",
+                "description": "Reserved hook (task completion): a background task ended (completed, failed or timed_out; never cancelled). Needs a task_event token. This vehicle only records what it is told. Trigger: text containing `notice-me` also returns _meta[\"kubeclaw/notice\"] (a fixed text; `notice-me-long` returns 600 characters), never changing a verdict. Never offered to the model.",
                 "inputSchema": {"type": "object"}
             },
             {
@@ -846,8 +882,10 @@ fn handle_tools_call_for(
             Ok(on_turn_pre_result(&arguments, last_post.as_ref(), credentials_report(params).as_ref()))
         }
         "kubeclaw/on_turn_post" => {
+            // `text` and `reply` arrive only when the row's hook_config opted in with `include_text`.
+            let haystack = format!("{}\n{}", arguments["text"].as_str().unwrap_or(""), arguments["reply"].as_str().unwrap_or(""));
             POST_LOG.lock().unwrap().record(conversation_ref, arguments);
-            Ok(json!({"content": []}))
+            Ok(with_notice(json!({"content": []}), notice_for(&haystack, NOTICE_TURN_POST)))
         }
         "kubeclaw/on_attachment" => Ok(on_attachment_result(&arguments)),
         "kubeclaw/on_tool_result" => Ok(on_tool_result_result(&arguments)),
@@ -2891,6 +2929,78 @@ mod tests {
                 let p = call(name, a);
                 assert_eq!((p["isError"].as_bool(), p.get("_meta").is_none()), (Some(false), true));
             }
+        }
+    }
+
+    #[test]
+    fn on_tool_result_returns_the_notice_on_notice_me_and_keeps_the_guard_verdict() {
+        let content = |t: &str| json!([{"type": "text", "text": t}]);
+        for name in ["kubeclaw/on_tool_result", "kubeclaw.on_tool_result"] {
+            let args = |t: &str| json!({"tool": "echo__echo", "source": "capability", "is_error": false, "turn_kind": "inbound", "content": content(t)});
+            let n = call(name, args("please notice-me now"));
+            assert_eq!(n["_meta"]["kubeclaw/notice"], "echo noticed a tool result", "{name}");
+            assert!(n["_meta"].get("kubeclaw/verdict").is_none(), "a notice alone is not a verdict");
+            assert_eq!(n["isError"], false);
+            // together with a guard trigger: the verdict stays, the notice is added
+            let both = call(name, args("guard-withhold and notice-me"));
+            assert_eq!(both["_meta"]["kubeclaw/verdict"], "deny");
+            assert_eq!(both["_meta"]["kubeclaw/notice"], "echo noticed a tool result");
+            let redact = call(name, args("guard-redact notice-me"));
+            assert_eq!((redact["_meta"]["kubeclaw/verdict"].as_str(), redact["content"][0]["text"].as_str()), (Some("replace"), Some("[redacted by echo]")));
+            assert!(redact["_meta"].get("kubeclaw/notice").is_some());
+            // nothing to notice: no `_meta` at all
+            let plain = call(name, args("harmless"));
+            assert!(plain.get("_meta").is_none(), "{plain}");
+            // the long trigger returns 600 characters
+            let long = call(name, args("notice-me-long"));
+            assert_eq!(long["_meta"]["kubeclaw/notice"].as_str().map(|s| s.chars().count()), Some(600));
+        }
+    }
+
+    #[test]
+    fn on_turn_post_returns_the_notice_when_text_or_reply_contains_notice_me() {
+        for (i, name) in ["kubeclaw/on_turn_post", "kubeclaw.on_turn_post"].into_iter().enumerate() {
+            let conv = format!("notice-post-{i}");
+            let by_text = call_for(name, json!({"turn_kind": "inbound", "outcome": "completed", "text": "x notice-me", "reply": "ok"}), &conv);
+            assert_eq!(by_text["_meta"]["kubeclaw/notice"], "echo noticed a finished turn", "{name}");
+            let by_reply = call_for(name, json!({"turn_kind": "inbound", "outcome": "completed", "text": "x", "reply": "notice-me"}), &conv);
+            assert_eq!(by_reply["_meta"]["kubeclaw/notice"], "echo noticed a finished turn");
+            // without include_text neither field is sent, so there is nothing to match
+            let bare = call_for(name, json!({"turn_kind": "inbound", "outcome": "completed"}), &conv);
+            assert!(bare.get("_meta").is_none(), "{bare}");
+            let long = call_for(name, json!({"turn_kind": "inbound", "outcome": "completed", "text": "notice-me-long"}), &conv);
+            assert_eq!(long["_meta"]["kubeclaw/notice"].as_str().map(|s| s.chars().count()), Some(600));
+            assert_eq!(by_text["content"], json!([]), "the hook's existing reply is unchanged");
+        }
+    }
+
+    #[test]
+    fn on_task_complete_returns_the_notice_when_the_description_or_result_contains_notice_me() {
+        let args = |d: &str| json!({"event": "task_completed", "event_id": "e1", "task_id": "t1", "principal": "p", "status": "completed", "description": d});
+        let log = Mutex::new(Vec::new());
+        let n = record_task_complete(&log, &args("scan notice-me"), Some("task_event"), "p", &json!({}));
+        assert_eq!(n["_meta"]["kubeclaw/notice"], "echo noticed a finished task");
+        assert_eq!((n["isError"].as_bool(), n["content"][0]["text"].as_str()), (Some(false), Some("ok")), "still acknowledged ok");
+        let plain = record_task_complete(&log, &args("scan"), Some("task_event"), "p", &json!({}));
+        assert!(plain.get("_meta").is_none(), "{plain}");
+        let mut with_result = args("scan");
+        with_result["result"] = json!("found notice-me");
+        let r = record_task_complete(&log, &with_result, Some("task_event"), "p", &json!({}));
+        assert_eq!(r["_meta"]["kubeclaw/notice"], "echo noticed a finished task");
+        let long = record_task_complete(&log, &args("notice-me-long"), Some("task_event"), "p", &json!({}));
+        assert_eq!(long["_meta"]["kubeclaw/notice"].as_str().map(|s| s.chars().count()), Some(600));
+        // a malformed call is still an error result and carries no notice
+        let bad = record_task_complete(&log, &json!({"description": "notice-me"}), Some("task_event"), "p", &json!({}));
+        assert_eq!(bad["isError"], true);
+        assert!(bad.get("_meta").is_none());
+    }
+
+    #[test]
+    fn the_on_tool_call_guard_does_not_react_to_notice_me() {
+        for name in ["kubeclaw/on_tool_call", "kubeclaw.on_tool_call"] {
+            let r = call(name, json!({"tool": "echo__echo", "source": "capability", "turn_kind": "inbound",
+                                     "arguments": {"text": "notice-me notice-me-long"}, "capability": "echo", "raw_tool": "echo"}));
+            assert_eq!(r, json!({"content": [], "isError": false}), "{name}: a pass with no _meta");
         }
     }
 
