@@ -56,12 +56,12 @@ fn temp_file(name: &str, contents: &str) -> std::path::PathBuf {
     path
 }
 
-/// `kubeclaw-admin <args> --token <token>` with `--file <body>`; the temp file is removed afterwards.
-fn admin_put(admin: &AdminSession, args: &[&str], body: &Value) -> Result<()> {
+/// `kubeclaw-admin <args> --file <body> --token <token>`; the temp file is removed afterwards.
+fn put_manifest(binary: &std::path::Path, addr: &str, token: &str, args: &[&str], body: &Value) -> Result<()> {
     let file = temp_file("body", &body.to_string());
     let mut full: Vec<&str> = args.to_vec();
-    full.extend(["--file", file.to_str().unwrap(), "--token", &admin.token]);
-    let result = run_admin_cli(&admin.binary, &admin.addr, &full, None);
+    full.extend(["--file", file.to_str().unwrap(), "--token", token]);
+    let result = run_admin_cli(binary, addr, &full, None);
     let _ = std::fs::remove_file(&file);
     let (ok, _out, stderr) = result?;
     if !ok {
@@ -70,9 +70,16 @@ fn admin_put(admin: &AdminSession, args: &[&str], body: &Value) -> Result<()> {
     Ok(())
 }
 
-/// On drop, puts the shared `echo` registration back as it was before this file touched it.
-struct RestoreEcho<'a> {
-    admin: &'a AdminSession,
+fn admin_put(admin: &AdminSession, args: &[&str], body: &Value) -> Result<()> {
+    put_manifest(&admin.binary, &admin.addr, &admin.token, args, body)
+}
+
+/// On drop, puts the shared `echo` registration back as it was before this file touched it. Owns what it needs (no borrow), so
+/// `TaskEnv` can hold it from the moment of the snapshot.
+struct RestoreEcho {
+    binary: std::path::PathBuf,
+    addr: String,
+    token: String,
     /// `Some(None)` = confirmed absent (delete on drop); `Some(Some(m))` = put `m` back; `None` = the snapshot failed, restore nothing.
     original: Option<Option<Value>>,
 }
@@ -93,21 +100,26 @@ fn snapshot_echo(admin: &AdminSession) -> Option<Option<Value>> {
     }
 }
 
-impl<'a> RestoreEcho<'a> {
-    fn snapshot(admin: &'a AdminSession) -> Self {
-        RestoreEcho { admin, original: snapshot_echo(admin) }
+impl RestoreEcho {
+    fn snapshot(admin: &AdminSession) -> Self {
+        RestoreEcho {
+            binary: admin.binary.clone(),
+            addr: admin.addr.clone(),
+            token: admin.token.clone(),
+            original: snapshot_echo(admin),
+        }
     }
 }
 
-impl Drop for RestoreEcho<'_> {
+impl Drop for RestoreEcho {
     fn drop(&mut self) {
         let result = match &self.original {
             None => return,
-            Some(Some(m)) => admin_put(self.admin, &["registry", "put", "capability"], m),
+            Some(Some(m)) => put_manifest(&self.binary, &self.addr, &self.token, &["registry", "put", "capability"], m),
             Some(None) => run_admin_cli(
-                &self.admin.binary,
-                &self.admin.addr,
-                &["registry", "delete", "capability", "--name", "echo", "--token", &self.admin.token],
+                &self.binary,
+                &self.addr,
+                &["registry", "delete", "capability", "--name", "echo", "--token", &self.token],
                 None,
             )
             .map(|_| ()),
@@ -164,7 +176,10 @@ fn wait_for_hook_config(admin: &AdminSession, expected: &Value) -> Result<()> {
         Duration::from_millis(500),
         || {
             let got = admin.json(&["registry", "get", "capability", "--name", "echo"])?;
-            Ok((&got["hook_config"] == expected).then_some(()))
+            // `registry get` omits an empty hook_config (Null), which is the same registration as `{}`
+            let empty = |v: &Value| v.is_null() || v.as_object().is_some_and(|o| o.is_empty());
+            let same = &got["hook_config"] == expected || (empty(&got["hook_config"]) && empty(expected));
+            Ok(same.then_some(()))
         },
         || format!("{:?}", admin.json(&["registry", "get", "capability", "--name", "echo"]).map(|v| v["hook_config"].clone())),
     )
@@ -218,7 +233,7 @@ fn an_on_tool_result_notice_reaches_the_conversation_once_and_never_the_model_or
     echo_ready()?;
     let admin = admin_session("hn-admin-res", ADMIN_PASSWORD)?;
     let _restore = RestoreEcho::snapshot(&admin);
-    let (adapter, _pf) = register(&admin, "res", json!({}))?;
+    let (adapter, _pf) = register(&admin, "res", json!({RES: {"include_content": true}}))?;
     let hw = audit_high_water()?;
     let conv = unique("hn-conv");
 
@@ -272,7 +287,7 @@ fn twenty_one_triggering_turns_deliver_twenty_notices_and_audit_one_refusal() ->
     echo_ready()?;
     let admin = admin_session("hn-admin-rate", ADMIN_PASSWORD)?;
     let _restore = RestoreEcho::snapshot(&admin);
-    let (adapter, _pf) = register(&admin, "rate", json!({}))?;
+    let (adapter, _pf) = register(&admin, "rate", json!({RES: {"include_content": true}}))?;
     let hw = audit_high_water()?;
     for _ in 0..21 {
         adapter.say_done(USER, &unique("hn-conv"), CALL_NOTICE, &unique("k"))?;
@@ -295,13 +310,14 @@ const TASK_ADMIN: &str = "hn-task-admin";
 /// `uses.tasks`, and a `svc:echo` token to play the capability's background worker (as `task_complete_hook.rs` does).
 struct TaskEnv {
     adapter: Option<ChannelHttpProcess>,
+    /// Declared before `admin`: fields drop in order, and the restore needs admin's port-forward still alive.
+    _restore: RestoreEcho,
     admin: AdminSession,
     svc_echo: String,
     broker_pf: PortForward,
     coord_pf: PortForward,
     credential_file: std::path::PathBuf,
     binary: std::path::PathBuf,
-    echo_snapshot: Option<Option<Value>>,
     _serial: std::sync::MutexGuard<'static, ()>,
 }
 
@@ -326,7 +342,7 @@ impl TaskEnv {
         background_jobs_configured(&admin)?;
         let _ = kubectl(&["-n", NAMESPACE, "scale", "deployment/capability-echo", "--replicas=1"]);
         echo_ready()?;
-        let echo_snapshot = snapshot_echo(&admin);
+        let restore = RestoreEcho::snapshot(&admin); // before the seed CLI changes echo, so any later `?` still restores it
         // The registration goes through the seed CLI BEFORE the test (never SQL-seeded into a running pod).
         let credential = seed_e2e_fixture_with_capability_and(
             CHANNEL,
@@ -342,13 +358,13 @@ impl TaskEnv {
         let svc_echo = mint_service_token(&admin, "echo")?;
         let env = TaskEnv {
             adapter: Some(adapter),
+            _restore: restore,
             admin,
             svc_echo,
             broker_pf: PortForward::start("broker", 8443)?,
             coord_pf,
             credential_file,
             binary,
-            echo_snapshot,
             _serial: serial,
         };
         env.sweep();
@@ -361,6 +377,9 @@ impl TaskEnv {
 
     fn stop_adapter(&mut self) {
         self.adapter = None; // Drop kills the process
+        // Give the coordinator time to see the stream close (there is no admin surface for "has a session"), so the worker
+        // cannot hand the notice to a session that is already dead and mark it sent.
+        std::thread::sleep(Duration::from_secs(3));
     }
 
     fn restart_adapter(&mut self) -> Result<()> {
@@ -410,7 +429,6 @@ impl Drop for TaskEnv {
     fn drop(&mut self) {
         self.adapter = None;
         self.sweep();
-        let _restore = RestoreEcho { admin: &self.admin, original: self.echo_snapshot.take() };
     }
 }
 
