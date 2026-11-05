@@ -13,6 +13,7 @@ mod held;
 pub mod hooks;
 pub mod live;
 mod metrics;
+pub mod notice;
 pub mod presence;
 pub mod read_message;
 pub mod rich;
@@ -1435,7 +1436,7 @@ async fn call_and_guard_tool(
                 ),
             };
             let original_is_error = hooks::result_is_error(&result);
-            let verdict = hooks::run_tool_result_hooks(deps, ctx, &call, guard_authz).await?;
+            let verdict = hooks::run_tool_result_hooks(deps, ctx, &call, guard_authz).await?.verdict;
             let withheld = matches!(verdict, hooks::ToolResultVerdict::Withheld(_));
             let outcome = metrics::outcome_label(metrics::ToolPath::Dispatched {
                 original_is_error,
@@ -2213,7 +2214,7 @@ async fn run_turn_body(
                 result: &inj.raw,
                 max_response_bytes: context::response_budget_bytes(deps.context_window_tokens, 1),
             };
-            hooks::run_tool_result_hooks(deps, ctx, &call, &guard_authz).await?
+            hooks::run_tool_result_hooks(deps, ctx, &call, &guard_authz).await?.verdict
         };
         let task_id = inj.task_id;
         let (task_failure, task_tool) = (inj.failure, inj.tool.clone());

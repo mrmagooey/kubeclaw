@@ -333,9 +333,9 @@ pub const USER_MESSAGE_MAX_CHARS: usize = 300;
 pub const USER_MESSAGE_META_KEY: &str = "kubeclaw/user_message";
 
 /// NFC-normalise, turn whitespace (including newlines and tabs) into single spaces, drop control (Cc) and format
-/// (Cf: bidi overrides, zero-width) characters, trim, then truncate to [`USER_MESSAGE_MAX_CHARS`] characters.
-/// `None` when nothing is left.
-pub fn sanitize_user_message(raw: &str) -> Option<String> {
+/// (Cf: bidi overrides, zero-width) characters, trim, then truncate to `max_chars` characters (`USER_MESSAGE_MAX_CHARS` for a
+/// `user_message`, `NOTICE_MAX_CHARS` for a notice). `None` when nothing is left.
+pub fn sanitize_user_message(raw: &str, max_chars: usize) -> Option<String> {
     // Control and format characters go BEFORE normalisation so a base and its combining mark separated by a
     // zero-width character still compose. Whitespace (also Cc: \n, \t) is kept for the collapse below.
     let kept = raw
@@ -354,9 +354,71 @@ pub fn sanitize_user_message(raw: &str) -> Option<String> {
             out.push(c);
         }
     }
-    let out: String = out.chars().take(USER_MESSAGE_MAX_CHARS).collect();
+    let out: String = out.chars().take(max_chars).collect();
     let out = out.trim_end().to_string();
     (!out.is_empty()).then_some(out)
+}
+
+/// Maximum characters of a hook notice's capability text, before the `<cap>: ` prefix (docs/specs/2026-10-30-v2-hook-notices.md 4.2).
+pub const NOTICE_MAX_CHARS: usize = 500;
+/// The `_meta` key an observer hook (`on_tool_result`, `on_turn_post`, `on_task_complete`) sets to a string to tell the user something.
+/// Not a verdict: it is read independently of [`VERDICT_META_KEY`].
+pub const NOTICE_META_KEY: &str = "kubeclaw/notice";
+
+/// Reads `_meta["kubeclaw/notice"]`: `None` when absent, when not a string (with a warning that names neither capability nor value:
+/// use [`read_notice_for`] to name them) and when nothing is left after [`sanitize_user_message`] at [`NOTICE_MAX_CHARS`].
+pub fn read_notice(meta: Option<&serde_json::Value>) -> Option<String> {
+    match meta?.get(NOTICE_META_KEY)? {
+        serde_json::Value::String(raw) => {
+            // Third-party text: DEBUG only, never above.
+            tracing::debug!(raw_notice = %raw, "hook notice");
+            sanitize_user_message(raw, NOTICE_MAX_CHARS)
+        }
+        _ => {
+            tracing::warn!("hook notice ignored: _meta[\"kubeclaw/notice\"] is not a string");
+            None
+        }
+    }
+}
+
+/// [`read_notice`] for a known capability and hook: a non-string value is warned about WITH the names (never the value).
+pub fn read_notice_for(capability: &str, hook: &str, meta: Option<&serde_json::Value>) -> Option<String> {
+    match meta.and_then(|m| m.get(NOTICE_META_KEY)) {
+        None => None,
+        Some(serde_json::Value::String(_)) => read_notice(meta),
+        Some(_) => {
+            tracing::warn!(capability, hook, "hook notice ignored: _meta[\"kubeclaw/notice\"] is not a string");
+            None
+        }
+    }
+}
+
+/// One sanitised notice read from a hook record. `hook` is the canonical slash spelling whichever spelling the manifest declared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub capability: String,
+    pub hook: &'static str,
+    /// Sanitised, at most [`NOTICE_MAX_CHARS`] characters, WITHOUT the `<cap>: ` prefix.
+    pub text: String,
+}
+
+/// The notices of `records`, in record order. Only `on_tool_result` and `on_turn_post` yield any here (`on_task_complete` is read in
+/// `task::events`); every other kind returns nothing, so `on_tool_call`, `on_turn_pre`, `on_turn_reply` and `on_attachment` cannot
+/// notify. A record that carries a result (ok or `isError`) is read whatever its verdict.
+pub fn notices_from(records: &[HookRecord], kind: HookKind) -> Vec<Notice> {
+    if !matches!(kind, HookKind::OnToolResult | HookKind::OnTurnPost) {
+        return Vec::new();
+    }
+    records
+        .iter()
+        .filter_map(|r| {
+            read_notice_for(&r.capability, r.hook, r.meta.as_ref()).map(|text| Notice {
+                capability: r.capability.clone(),
+                hook: kind.reserved_name(),
+                text,
+            })
+        })
+        .collect()
 }
 
 /// The `_meta` key an `on_attachment` hook sets to `true` to say it handled every attachment it received without producing text
@@ -478,7 +540,7 @@ fn deny_user_message(r: &HookRecord) -> Option<String> {
     let raw = r.meta.as_ref()?.get(USER_MESSAGE_META_KEY)?.as_str()?;
     // Third-party text: DEBUG only, never above.
     tracing::debug!(capability = %r.capability, raw_user_message = %raw, "hook user_message");
-    sanitize_user_message(raw)
+    sanitize_user_message(raw, USER_MESSAGE_MAX_CHARS)
 }
 
 /// The text blocks of `content` joined with `"\n"`; `None` when no block carries non-empty text.
@@ -1023,14 +1085,21 @@ impl GuardAuthz {
     }
 }
 
+/// What `run_tool_result_hooks` hands back: the combined verdict and the notices the same records carried.
+pub struct ToolResultHooks {
+    pub verdict: ToolResultVerdict,
+    pub notices: Vec<Notice>,
+}
+
 /// `on_tool_result`: runs every authorized guard over one result and returns the combined verdict. The guard audit rows are
 /// written here. `authz` is the turn's guard-authorization memo. `Err` only for infrastructure failures (a manifest-load error).
+/// Also returns the notices the records carried (docs/specs/2026-10-30-v2-hook-notices.md 4.5); the caller buffers them.
 pub async fn run_tool_result_hooks(
     deps: &TurnDeps,
     ctx: &TurnContext,
     call: &ToolResultCall<'_>,
     authz: &GuardAuthz,
-) -> anyhow::Result<ToolResultVerdict> {
+) -> anyhow::Result<ToolResultHooks> {
     let records = run_phase(
         deps,
         ctx,
@@ -1043,9 +1112,10 @@ pub async fn run_tool_result_hooks(
         },
     )
     .await?;
+    let notices = notices_from(&records, HookKind::OnToolResult);
     let (verdict, audits) = combine_tool_result(&records, call.max_response_bytes);
     write_guard_audits(deps, ctx, &audits).await;
-    Ok(verdict)
+    Ok(ToolResultHooks { verdict, notices })
 }
 
 /// Where a guarded tool call's tool comes from (the `source` argument of `on_tool_call`).
@@ -1830,7 +1900,7 @@ async fn run_phase(
                                 .and_then(|raw| {
                                     // Third-party text: DEBUG only, never above.
                                     tracing::debug!(capability = %name, raw_user_message = %raw, "hook user_message");
-                                    sanitize_user_message(raw)
+                                    sanitize_user_message(raw, USER_MESSAGE_MAX_CHARS)
                                 })
                         } else {
                             None
@@ -2416,7 +2486,7 @@ mod tests {
     fn sanitize_strips_bidi_and_zero_width_and_collapses_whitespace() {
         let raw = "  Too\u{202E}  big\u{200B}\n\tfile\u{FEFF} \u{2066}x\u{2069} ";
         assert_eq!(
-            sanitize_user_message(raw).as_deref(),
+            sanitize_user_message(raw, USER_MESSAGE_MAX_CHARS).as_deref(),
             Some("Too big file x")
         );
     }
@@ -2424,7 +2494,7 @@ mod tests {
     #[test]
     fn sanitize_composes_across_a_stripped_format_character() {
         assert_eq!(
-            sanitize_user_message("e\u{200B}\u{301}").as_deref(),
+            sanitize_user_message("e\u{200B}\u{301}", USER_MESSAGE_MAX_CHARS).as_deref(),
             Some("\u{e9}")
         );
     }
@@ -2432,21 +2502,21 @@ mod tests {
     #[test]
     fn sanitize_nfc_normalises() {
         // e + combining acute -> precomposed U+00E9
-        assert_eq!(sanitize_user_message("e\u{301}").as_deref(), Some("\u{e9}"));
+        assert_eq!(sanitize_user_message("e\u{301}", USER_MESSAGE_MAX_CHARS).as_deref(), Some("\u{e9}"));
     }
 
     #[test]
     fn sanitize_truncates_by_characters_not_bytes() {
         let raw = "\u{e9}".repeat(500); // 2 bytes each
-        let out = sanitize_user_message(&raw).unwrap();
+        let out = sanitize_user_message(&raw, USER_MESSAGE_MAX_CHARS).unwrap();
         assert_eq!(out.chars().count(), USER_MESSAGE_MAX_CHARS);
     }
 
     #[test]
     fn sanitize_blank_after_stripping_is_none() {
-        assert_eq!(sanitize_user_message(""), None);
+        assert_eq!(sanitize_user_message("", USER_MESSAGE_MAX_CHARS), None);
         assert_eq!(
-            sanitize_user_message(" \n\t\u{200B}\u{202E}\u{0007} "),
+            sanitize_user_message(" \n\t\u{200B}\u{202E}\u{0007} ", USER_MESSAGE_MAX_CHARS),
             None
         );
     }
@@ -2454,9 +2524,129 @@ mod tests {
     #[test]
     fn sanitize_drops_other_control_characters() {
         assert_eq!(
-            sanitize_user_message("a\u{0000}b\u{001B}[31mc").as_deref(),
+            sanitize_user_message("a\u{0000}b\u{001B}[31mc", USER_MESSAGE_MAX_CHARS).as_deref(),
             Some("ab[31mc")
         );
+    }
+
+    fn rec_meta(cap: &str, hook: &'static str, meta: Option<serde_json::Value>, outcome: HookOutcome) -> HookRecord {
+        HookRecord {
+            capability: cap.into(),
+            hook,
+            received_audio: false,
+            received: vec![],
+            content: serde_json::json!([]),
+            meta,
+            outcome,
+            on_error: OnError::Open,
+        }
+    }
+
+    fn notice_meta(v: serde_json::Value) -> Option<serde_json::Value> {
+        Some(serde_json::json!({ NOTICE_META_KEY: v }))
+    }
+
+    #[test]
+    fn the_notice_cap_is_500_and_the_user_message_cap_is_still_300() {
+        assert_eq!((NOTICE_MAX_CHARS, USER_MESSAGE_MAX_CHARS), (500, 300));
+        assert_eq!(NOTICE_META_KEY, "kubeclaw/notice");
+    }
+
+    #[test]
+    fn sanitize_follows_its_cap_argument_300_at_the_old_sites_500_for_notices() {
+        let raw = "a".repeat(400);
+        assert_eq!(sanitize_user_message(&raw, USER_MESSAGE_MAX_CHARS).unwrap().chars().count(), 300);
+        assert_eq!(sanitize_user_message(&raw, NOTICE_MAX_CHARS).unwrap().chars().count(), 400);
+        assert_eq!(sanitize_user_message(&"a".repeat(700), NOTICE_MAX_CHARS).unwrap().chars().count(), 500);
+    }
+
+    #[test]
+    fn read_notice_returns_the_sanitised_string() {
+        let m = notice_meta(serde_json::json!("  Scan\u{202E}  found\u{200B}\n\t3 issues  "));
+        assert_eq!(read_notice(m.as_ref()).as_deref(), Some("Scan found 3 issues"));
+    }
+
+    #[test]
+    fn read_notice_with_no_key_is_none() {
+        assert_eq!(read_notice(None), None);
+        assert_eq!(read_notice(Some(&serde_json::json!({}))), None);
+        assert_eq!(read_notice(Some(&serde_json::json!({"kubeclaw/user_message": "x"}))), None);
+        assert_eq!(read_notice(Some(&serde_json::json!("not an object"))), None);
+    }
+
+    #[test]
+    fn read_notice_ignores_every_non_string_value() {
+        for v in [serde_json::json!(5), serde_json::Value::Null, serde_json::json!({}), serde_json::json!(true), serde_json::json!([])] {
+            assert_eq!(read_notice(notice_meta(v.clone()).as_ref()), None, "{v}");
+            assert_eq!(read_notice_for("echo", "kubeclaw/on_tool_result", notice_meta(v.clone()).as_ref()), None, "{v}");
+        }
+        // positive control: the same shape with a string is read
+        assert_eq!(read_notice(notice_meta(serde_json::json!("ok")).as_ref()).as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn read_notice_ignores_text_that_is_empty_after_sanitising() {
+        for raw in ["", "   \n\t", "\u{200B}\u{202E}\u{0007}", "\u{FEFF} \u{2066}\u{2069}"] {
+            assert_eq!(read_notice(notice_meta(serde_json::json!(raw)).as_ref()), None, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn read_notice_truncates_to_exactly_500_characters_by_chars_not_bytes() {
+        let out = read_notice(notice_meta(serde_json::json!("\u{e9}".repeat(700))).as_ref()).unwrap();
+        assert_eq!(out.chars().count(), 500);
+        let hostile = format!("\u{202E} a\u{0007}b\n\n c {}", "x".repeat(600));
+        let out = read_notice(notice_meta(serde_json::json!(hostile)).as_ref()).unwrap();
+        assert_eq!(out, format!("ab c {}", "x".repeat(495)));
+    }
+
+    #[test]
+    fn a_notice_is_read_independently_of_the_verdict() {
+        let meta = Some(serde_json::json!({VERDICT_META_KEY: "deny", NOTICE_META_KEY: "escalated"}));
+        assert_eq!(read_notice(meta.as_ref()).as_deref(), Some("escalated"));
+        assert!(matches!(read_verdict(meta.as_ref()), VerdictRead::Valid(Verdict::Deny)), "the verdict is unchanged by the notice");
+    }
+
+    #[test]
+    fn notices_from_reads_both_observer_hooks_with_the_canonical_hook_name() {
+        let post = rec_meta("echo", "kubeclaw.on_turn_post", notice_meta(serde_json::json!("done")), HookOutcome::Ok);
+        let silent = rec_meta("quiet", "kubeclaw.on_turn_post", None, HookOutcome::Ok);
+        assert_eq!(
+            notices_from(&[post.clone(), silent.clone()], HookKind::OnTurnPost),
+            vec![Notice { capability: "echo".into(), hook: "kubeclaw/on_turn_post", text: "done".into() }]
+        );
+        let res = rec_meta("echo", "kubeclaw/on_tool_result", notice_meta(serde_json::json!("seen")), HookOutcome::Ok);
+        assert_eq!(
+            notices_from(&[res, silent], HookKind::OnToolResult),
+            vec![Notice { capability: "echo".into(), hook: "kubeclaw/on_tool_result", text: "seen".into() }]
+        );
+    }
+
+    #[test]
+    fn notices_from_ignores_every_other_hook_kind() {
+        let r = rec_meta("echo", "kubeclaw.on_x", notice_meta(serde_json::json!("sneaky")), HookOutcome::Ok);
+        for kind in [HookKind::OnAttachment, HookKind::OnTurnPre, HookKind::OnTurnReply, HookKind::OnToolCall] {
+            assert!(notices_from(std::slice::from_ref(&r), kind).is_empty(), "{kind:?}");
+        }
+        // positive control: the same record under an observer kind is read
+        assert_eq!(notices_from(std::slice::from_ref(&r), HookKind::OnToolResult).len(), 1);
+    }
+
+    #[test]
+    fn notices_from_reads_a_notice_beside_is_error_and_a_verdict_but_not_from_a_record_with_no_meta() {
+        let is_error = rec_meta("a", "kubeclaw.on_tool_result", notice_meta(serde_json::json!("n1")), HookOutcome::IsError);
+        let verdict = rec_meta(
+            "b",
+            "kubeclaw.on_tool_result",
+            Some(serde_json::json!({VERDICT_META_KEY: "replace", NOTICE_META_KEY: "n2"})),
+            HookOutcome::Ok,
+        );
+        let timed_out = rec_meta("c", "kubeclaw.on_tool_result", None, HookOutcome::Timeout);
+        let got: Vec<String> = notices_from(&[is_error, verdict, timed_out], HookKind::OnToolResult)
+            .into_iter()
+            .map(|n| n.text)
+            .collect();
+        assert_eq!(got, ["n1", "n2"]);
     }
 
     #[test]
