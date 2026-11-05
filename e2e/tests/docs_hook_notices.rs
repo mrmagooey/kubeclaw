@@ -46,6 +46,10 @@ fn author_guide_documents_notices_and_cross_links_them() {
             "`echo noticed a finished turn`",
             "`echo noticed a finished task`",
             "`notice-me-long`",
+            "The notice itself needs no manifest declaration or `hook_config` key",
+            "`include_content` for `on_tool_result` (otherwise no `content` arrives)",
+            "`include_text` for `on_turn_post`",
+            "`include_result` for `on_task_complete`",
             // cross-links
             "section 5o-1",
             "a string `_meta[\"kubeclaw/notice\"]` is accepted on `on_tool_result`, `on_turn_post` and `on_task_complete`",

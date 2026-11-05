@@ -724,7 +724,7 @@ fn slash_tools_list() -> Value {
             },
             {
                 "name": "kubeclaw/on_turn_post",
-                "description": "Reserved hook: called after a turn ends; records its arguments, which the next on_turn_pre reports. Trigger: text containing `notice-me` also returns _meta[\"kubeclaw/notice\"] (a fixed text; `notice-me-long` returns 600 characters), never changing a verdict. Never offered to the model as a callable tool.",
+                "description": "Reserved hook: called after a turn ends; records its arguments, which the next on_turn_pre reports. Trigger (needs include_text in hook_config, else text and reply are not sent): text containing `notice-me` also returns _meta[\"kubeclaw/notice\"] (a fixed text; `notice-me-long` returns 600 characters), never changing a verdict. Never offered to the model as a callable tool.",
                 "inputSchema": {"type": "object"}
             },
             {
@@ -734,7 +734,7 @@ fn slash_tools_list() -> Value {
             },
             {
                 "name": "kubeclaw/on_tool_result",
-                "description": "Reserved hook (guard hooks): sees a tool result before the model does and may pass, deny or replace it through `_meta[\"kubeclaw/verdict\"]`. Triggers: content containing guard-withhold (deny), guard-redact (replace with `[redacted by echo]`), guard-fail (isError, no verdict), guard-sleep (outlasts the budget). Trigger: text containing `notice-me` also returns _meta[\"kubeclaw/notice\"] (a fixed text; `notice-me-long` returns 600 characters), never changing a verdict. Never offered to the model as a callable tool.",
+                "description": "Reserved hook (guard hooks): sees a tool result before the model does and may pass, deny or replace it through `_meta[\"kubeclaw/verdict\"]`. Triggers: content containing guard-withhold (deny), guard-redact (replace with `[redacted by echo]`), guard-fail (isError, no verdict), guard-sleep (outlasts the budget). Trigger (needs include_content in hook_config, else the result content is not sent): text containing `notice-me` also returns _meta[\"kubeclaw/notice\"] (a fixed text; `notice-me-long` returns 600 characters), never changing a verdict. Never offered to the model as a callable tool.",
                 "inputSchema": {"type": "object"}
             },
             {
@@ -764,7 +764,7 @@ fn slash_tools_list() -> Value {
             },
             {
                 "name": "kubeclaw/on_task_complete",
-                "description": "Reserved hook (task completion): a background task ended (completed, failed or timed_out; never cancelled). Needs a task_event token. This vehicle only records what it is told. Trigger: text containing `notice-me` also returns _meta[\"kubeclaw/notice\"] (a fixed text; `notice-me-long` returns 600 characters), never changing a verdict. Never offered to the model.",
+                "description": "Reserved hook (task completion): a background task ended (completed, failed or timed_out; never cancelled). Needs a task_event token. This vehicle only records what it is told. Trigger (the description always matches; the result only with include_result in hook_config): text containing `notice-me` also returns _meta[\"kubeclaw/notice\"] (a fixed text; `notice-me-long` returns 600 characters), never changing a verdict. Never offered to the model.",
                 "inputSchema": {"type": "object"}
             },
             {
