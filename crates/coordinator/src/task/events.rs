@@ -10,6 +10,7 @@ use crate::lifecycle::{
 use crate::principal_claims::{
     mint_workload_identity, ClaimsContext, ClaimsMintError, WorkloadIdentityRequest,
 };
+use crate::turn::hooks::read_notice_for;
 use crate::turn::tools::authorize_capability_for;
 use chrono::{DateTime, Utc};
 use futures::{FutureExt, StreamExt};
@@ -17,6 +18,7 @@ use kubeclaw_broker::{KeyRing, TASK_EVENT_PURPOSE};
 use kubeclaw_policy::PolicyEngine;
 use kubeclaw_store::hook_config::include_result_for;
 use kubeclaw_store::hook_names::{declared_spelling, HookKind};
+use kubeclaw_store::hook_notice::{self as notice_store, NewNotice};
 use kubeclaw_store::task::{self, TaskId, TaskRow, TaskStatus};
 use kubeclaw_store::task_event_outbox::{self, OutboxRow};
 use sqlx::PgPool;
@@ -273,12 +275,24 @@ async fn deliver_one(deps: &TaskEventDeps, row: OutboxRow) -> Outcome {
         }
     };
     let (payload, result_included) = build_payload(&row, &p.task, p.include_result);
-    // No delegation, no `_meta`, no user-credential header: the call is out of band and never affects the task row.
+    // No delegation, no user-credential header and no request `_meta`: the call is out of band and never affects the task row. It goes
+    // through `call_tool_with_meta` (byte-identical to `call_tool` on the wire) only so the RESULT's `_meta` can be read.
     let call = tokio::time::timeout(
         p.budget,
-        deps.client.call_tool(&p.endpoint, &p.token, p.hook_name, payload, None, &CallContext::default()),
+        deps.client.call_tool_with_meta(&p.endpoint, &p.token, p.hook_name, payload, None, None, &CallContext::default()),
     )
     .await;
+    let (call, meta) = match call {
+        Ok(Ok(outcome)) => (Ok(Ok(outcome.result)), outcome.meta),
+        Ok(Err(e)) => (Ok(Err(e)), None),
+        Err(elapsed) => (Err(elapsed), None),
+    };
+    // Hook notices (docs/specs/2026-10-30-v2-hook-notices.md 4.5): read from a result the capability RETURNED, ok or `isError`; `meta`
+    // is None on a timeout or a transport error. Queued BEFORE the outbox row is finished: a crash in between redelivers the event and
+    // the `event:<id>:<cap>` dedupe key absorbs the duplicate. The delivery outcome below is judged exactly as before.
+    if let Some(text) = read_notice_for(&row.capability, p.hook_name, meta.as_ref()) {
+        queue_notice(deps, &row, &p.task, text).await;
+    }
     let outcome = match call {
         Err(_elapsed) => Err("timeout".to_string()),
         Ok(r) => delivery_outcome(&r),
@@ -296,6 +310,28 @@ async fn deliver_one(deps: &TaskEventDeps, row: OutboxRow) -> Outcome {
             }
         },
         Err(token) => failed(deps, &row, &token).await,
+    }
+}
+
+/// Queues the capability's notice for the task's own conversation. A task whose conversation was erased (the `erased:` placeholder
+/// `store::conversation::erase` leaves in `conversation_ref`) gets none: the worker would drop it. A store failure is logged with ids
+/// only (never the text) and changes nothing else: the event is delivered and recorded as usual.
+async fn queue_notice(deps: &TaskEventDeps, row: &OutboxRow, task: &TaskRow, text: String) {
+    if task.conversation_ref.starts_with("erased:") {
+        return;
+    }
+    let notice = NewNotice {
+        principal: task.principal.0,
+        capability: row.capability.clone(),
+        hook: TASK_COMPLETE_HOOK.slash().to_string(),
+        channel_instance: task.channel_instance.clone(),
+        conversation_ref: task.conversation_ref.clone(),
+        turn_ref: None,
+        text,
+        dedupe_key: notice_store::event_dedupe_key(row.event_id, &row.capability),
+    };
+    if let Err(e) = notice_store::enqueue(&deps.pool, &[notice]).await {
+        tracing::error!(error = ?e, id = row.id, event_id = %row.event_id, "queueing a task-complete notice failed; it is lost");
     }
 }
 
