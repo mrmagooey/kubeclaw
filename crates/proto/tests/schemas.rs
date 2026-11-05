@@ -1892,6 +1892,29 @@ fn hook_result_documents_the_verdict_key() {
 }
 
 #[test]
+fn hook_result_documents_the_notice_key_and_stays_open() {
+    let ok = json!({"content": [], "_meta": {"kubeclaw/notice": "echo noticed a tool result"}});
+    assert!(validate(SchemaKind::HookResult, &ok).is_ok());
+    let all = json!({"content": [], "isError": true, "_meta": {
+        "kubeclaw/verdict": "deny", "kubeclaw/user_message": "no", "kubeclaw/notice": "n", "kubeclaw/consumed": true,
+        "kubeclaw/arguments": {}, "vendor": 1}});
+    assert!(validate(SchemaKind::HookResult, &all).is_ok(), "the pinned _meta keys together, plus an unknown one");
+    for bad in [json!(5), json!(null), json!({}), json!(true), json!([])] {
+        assert!(
+            validate(SchemaKind::HookResult, &json!({"content": [], "_meta": {"kubeclaw/notice": bad}})).is_err(),
+            "{bad}"
+        );
+    }
+    let raw = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/schemas/hook-result.schema.json")).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let d = doc["description"].as_str().unwrap();
+    for needle in ["kubeclaw/notice", "on_tool_result", "on_turn_post", "on_task_complete"] {
+        assert!(d.contains(needle), "the description names {needle}");
+    }
+    assert!(doc.get("additionalProperties").is_none(), "the schema stays open");
+}
+
+#[test]
 fn on_turn_reply_args_accept_the_documented_shapes_and_refuse_drift() {
     let ok = |v: serde_json::Value| validate(SchemaKind::HookOnTurnReplyArgs, &v).is_ok();
     for kind in ["inbound", "scheduled", "task_result"] {

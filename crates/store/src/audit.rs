@@ -304,6 +304,34 @@ pub async fn insert_guard_audit(
     Ok(())
 }
 
+/// One hook-notice outcome (hook-notices spec 4.7), written on the ENQUEUE transaction's connection so "a row was inserted" and
+/// "its audit row exists" cannot diverge. `allow` only for `notice_queued`; `notice_rate_limited` is a `deny`. The resource prefix
+/// `notice:` differs from `capability:` and `guard:` so no authorization-denial query misreads these rows. The notice text is never
+/// written.
+pub async fn insert_notice_audit(
+    conn: &mut sqlx::PgConnection,
+    principal: Uuid,
+    capability: &str,
+    reason: &str,
+    turn_id: Option<&str>,
+    channel_instance: &str,
+) -> anyhow::Result<()> {
+    let verdict = if reason == "notice_queued" { "allow" } else { "deny" };
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, resource, verb, verdict, reason, turn_id, via, created_at) \
+         VALUES ($1, $2, 'invoke', $3, $4, $5, $6, now())",
+    )
+    .bind(principal)
+    .bind(format!("notice:{capability}"))
+    .bind(verdict)
+    .bind(reason)
+    .bind(turn_id)
+    .bind(format!("channel:{channel_instance}"))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod scrub_tests {
     use super::scrub_audit_text;

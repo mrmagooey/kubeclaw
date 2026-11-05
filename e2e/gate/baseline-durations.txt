@@ -16,6 +16,7 @@
 118.00 tunnel 6
 117.00 turn_control 6
 110.00 typed_tool_failures 4
+330.00 hook_notices 6
 109.00 attachments 10
 98.00 egress_profiles 5
 98.00 conversation_ownership 4
@@ -113,3 +114,4 @@
 1.00 docs_attachment_hook_contract 7
 1.00 docs_attachment_handles 6
 1.00 docs_small_interface_items 4
+1.00 docs_hook_notices 5

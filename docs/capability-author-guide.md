@@ -1557,7 +1557,7 @@ qualified-name pattern and the `inputSchema` check.
 | C14 | no redirects (5i) | none of the suite's requests got a 3xx |
 | C15 | probe token refused on tools/call (5m) | with `--tool`: a `purpose` = `probe` token is rejected on `tools/call` of that tool (it stays accepted on initialize and tools/list, C11); SKIP otherwise |
 | C16 | lifecycle token refused on tools/call (5m) | with `--tool`: a `purpose` = `lifecycle` token is rejected on `tools/call` of that tool; SKIP otherwise |
-| C17 | hook call (5n / server guide hooks) | with `--hook`: `tools/call` of that hook with the suite's built-in sample payload (for `on_attachment` a 1x1 PNG and a short WAV, every field of section 5n; for `on_turn_pre` `{"turn_kind":"inbound","first_turn":true,"text":...}`; for `on_turn_post` `{"turn_kind":"inbound","outcome":"completed","text":...,"reply":...}`; for `on_tool_result` `{"tool":...,"source":"capability","is_error":false,"turn_kind":"inbound","content":[...]}`; for `on_turn_reply` `{"turn_kind":"inbound","reply":...,"text":...}`; for `on_tool_call` `{"tool":...,"source":"capability","turn_kind":"inbound","arguments":{...},"capability":...,"raw_tool":...}`; for `on_task_complete` the sample payload of section 5o, sent with a `task_event` token; a valid `_meta["kubeclaw/verdict"]` of `deny` or `replace` is accepted, and `rewrite` is valid on `on_tool_call` only, with an object in `_meta["kubeclaw/arguments"]`) returns a result with a `content` array of MCP blocks (a `text` block has a string `text`; an empty array is allowed) and `isError` absent or `false`; SKIP without `--hook` |
+| C17 | hook call (5n / server guide hooks) | with `--hook`: `tools/call` of that hook with the suite's built-in sample payload (for `on_attachment` a 1x1 PNG and a short WAV, every field of section 5n; for `on_turn_pre` `{"turn_kind":"inbound","first_turn":true,"text":...}`; for `on_turn_post` `{"turn_kind":"inbound","outcome":"completed","text":...,"reply":...}`; for `on_tool_result` `{"tool":...,"source":"capability","is_error":false,"turn_kind":"inbound","content":[...]}`; for `on_turn_reply` `{"turn_kind":"inbound","reply":...,"text":...}`; for `on_tool_call` `{"tool":...,"source":"capability","turn_kind":"inbound","arguments":{...},"capability":...,"raw_tool":...}`; for `on_task_complete` the sample payload of section 5o, sent with a `task_event` token; a valid `_meta["kubeclaw/verdict"]` of `deny` or `replace` is accepted, and `rewrite` is valid on `on_tool_call` only, with an object in `_meta["kubeclaw/arguments"]`; a string `_meta["kubeclaw/notice"]` is accepted on `on_tool_result`, `on_turn_post` and `on_task_complete`) returns a result with a `content` array of MCP blocks (a `text` block has a string `text`; an empty array is allowed) and `isError` absent or `false`; SKIP without `--hook` |
 | C18 | task_event token refused on tools/call (5o) | with `--tool`: a `purpose` = `task_event` token is rejected on `tools/call` of that tool (a refusal at initialize is tolerated); SKIP otherwise |
 
 C15 and C16 test the purpose fence. C18 tests it for `task_event` tokens. `verify_identity` accepts any `purpose`, so only your capability can enforce it: nothing else in the
@@ -1692,7 +1692,7 @@ briefing only once. Injected context is per turn and is not stored: the next tur
 with `include_text: true` it also carries `text` (the user's words; absent for a task result) and `reply` (the final assistant text as sent; present
 only when `outcome` is `completed`, possibly `""`). No tool calls or tool results are sent (the separate `include_metadata` opt-in adds tool names, outcomes and durations, never arguments or results), but `reply` is model-authored and may quote tool output.
 The result is ignored and the hook fails open, so keep it quick; it is not retried. If you store `text`, `reply` or the `tools`/`usage` metadata, declare
-`kubeclaw/on_principal_erased` and delete that user's rows. A strict `inputSchema` must allow these properties; otherwise the call fails and is logged as a WARN each turn.
+`kubeclaw/on_principal_erased` and delete that user's rows. A strict `inputSchema` must allow these properties; otherwise the call fails and is logged as a WARN each turn. Its result is ignored except for an optional string `_meta["kubeclaw/notice"]`, which tells the user something (section 5o-1).
 
 With `include_metadata: true` the same call also carries `tools` and `usage` on every outcome, and never any text. `tools` lists, in call order and capped at 64 entries (`tools_truncated: true` when more ran), `{name, source, outcome, duration_ms}`: `name` is the name the model used (`kubeclaw/unknown_tool` for a call whose name was not offered), `source` is `capability`, `registry`, `builtin` or `unknown`, and `outcome` is `ok`, `error` (the tool failed), `refused` (the platform refused the call: unknown tool, bad arguments, quota), `denied` (a policy refused it: the principal lost access, or an approval was declined, expired or impossible) or `withheld` (a guard withheld the result); `duration_ms` covers admission, any wait for approval, the call and the result guard. `usage` is `{input_tokens?, output_tokens?, model_calls}`: sums over the turn's model calls, where input tokens count the repeated prefix of every call, a figure no call reported is absent, and compaction summaries are not counted. Schema `crates/proto/schemas/hook-on-turn-post-args.schema.json`.
 
@@ -1832,6 +1832,8 @@ with a `kubeclaw/user_message`), `guard-fail` (an `isError` with no verdict) or 
 containing `guard-withhold` (deny), `guard-redact` (replace with `[redacted by echo]`), `guard-fail` or `guard-sleep`. The conformance kit takes `--hook kubeclaw.on_tool_result`
 and C17 checks it.
 
+**Notices.** `kubeclaw.on_tool_result` may also tell the user something with `_meta["kubeclaw/notice"]`, independently of the verdict: see section 5o-1.
+
 **Compatibility.** An older coordinator refuses a manifest carrying `kubeclaw.on_tool_result`, `on_error` or `include_content`: register them only after the coordinator upgrade.
 
 ## 5n-2. Reply hooks: vetoing or rewriting the reply
@@ -1927,6 +1929,8 @@ def on_tool_call(req):                      # req = tools/call arguments
 
 **Reference vehicle and conformance.** `reference/capability-echo` serves this hook and reacts to trigger strings matched anywhere in the arguments: `guard-call-deny` (deny with a user message), `guard-call-rewrite` (replace each occurrence with `guard-call-rewritten`), `guard-call-bad-rewrite` (rewrite to a schema-invalid object), `guard-call-fail` (`isError` without a verdict) and `guard-call-sleep` (outlasts the budget). The conformance kit takes `--hook kubeclaw.on_tool_call` and C17 checks it.
 
+**Notices.** An argument guard cannot notify the user: `_meta["kubeclaw/notice"]` is ignored on `kubeclaw.on_tool_call` (a refusal reaches the user through `kubeclaw/user_message`). See section 5o-1.
+
 **Compatibility.** An older coordinator refuses a manifest carrying `kubeclaw.on_tool_call`: register it only after the coordinator upgrade.
 
 ## 5o. Task completion hook (out-of-band notification)
@@ -2018,6 +2022,28 @@ users the capability the usual way.
 
 The reference capability `reference/capability-echo` records the events it receives (and fences tokens as above) so you can see a real call. Not built: routing to the
 user's other chat channels, a notification on cancel, and any relaxation of the unverified-channel rule (the follow-ups are listed in `docs/PROJECT-STATE.md`).
+
+The hook's result can also tell the user something, in the conversation the task was started in: see section 5o-1.
+
+## 5o-1. Notices: telling the user
+
+Spec: `docs/specs/2026-10-30-v2-hook-notices.md`. A hook can tell the user something, in the conversation the hook ran for. Set `_meta["kubeclaw/notice"]` to a string in the result of `kubeclaw.on_tool_result`, `kubeclaw.on_turn_post` or `kubeclaw.on_task_complete` (either spelling). It is not a verdict: it is read independently of `_meta["kubeclaw/verdict"]` and composes with `pass`, `replace` and `deny`, with a guard failure and with an `isError` result. The notice itself needs no manifest declaration or `hook_config` key; declaring the hook is enough. A hook that decides to notify from content needs that hook's existing opt-in to be sent it: `include_content` for `on_tool_result` (otherwise no `content` arrives), `include_text` for `on_turn_post` (otherwise no `text` or `reply`) and `include_result` for `on_task_complete` (otherwise no `result`). The key is ignored on every other hook, `kubeclaw.on_tool_call` included (an argument guard refuses with `kubeclaw/user_message`; it cannot notify), and a value that is not a string is ignored with a warning.
+
+**What the user sees.** The coordinator sanitises the text (control and format characters such as bidi overrides and zero-width characters are dropped, whitespace is collapsed, the result is cut to 500 characters; nothing left means no notice), prefixes it with your capability name and sends `<capability>: <text>` as a plain unsolicited message to the conversation the hook ran for. It is third-party plain text: adapters render it as text, never markup.
+
+**Limits.** At most one notice per hook per turn, and one per task event, from your capability (the first wins). At most 20 notices per user per capability per rolling hour, across hooks and conversations; the rest are dropped and audited (`notice_rate_limited`). Both limits are fixed, not configurable. A redelivered event does not count twice.
+
+**Delivery.** A notice is queued in the database and sent by a worker after the turn's own End (the worker ticks every 10 seconds). It survives an offline adapter and a coordinator restart (it is sent once the adapter reattaches), and is dropped after 24 hours, or when the channel, the conversation or the user is gone. Delivery is at least once. It costs no model call and no quota. Each queued notice writes an audit row (`notice:<capability>`, reason `notice_queued`), never the text.
+
+**Lost notices.** A notice from an `on_tool_result` call that is mid-flight when the turn is cancelled or times out is lost, and a coordinator crash before the turn finishes loses that turn's buffered notices. A notice from an `on_tool_result` call that had already returned survives.
+
+**`on_task_complete`.** The notice is honoured from an ok result and from an `isError` result (the failure-notifier case); the event's delivery is still judged as in section 5o, so an `isError` result still retries while the notice is queued once. It goes to the conversation the task was started in; a task whose conversation was erased notifies no one.
+
+**What it does not do.** A notice is never shown to the model and never stored in the conversation history. It does not pass through `kubeclaw.on_turn_reply` (that hook reviews model output; a notice is capability-authored, attributed and capped), which is deliberate. It is separate from the typed `tool_failures` on the End (channel adapter guide, section 6a): a failed tool with a notifying hook produces both.
+
+**Accepted limits.** Same conversation only: a notice cannot reach the user on another channel or conversation, because there is no principal-to-channel routing. A crash between sending and recording the send can repeat a notice, and without adapter `acks` the 256-frame in-memory buffer for an offline instance can drop the oldest frames, as for every unsolicited End. A notice may arrive between messages of a following turn in the same conversation; it is a self-contained message with its own turn id. A notice carries plain text only: no severity, structure, links or attachments. A notice from the `on_tool_result` guard of a background task's result is delivered after that follow-up turn's End.
+
+**Reference vehicle and conformance.** `reference/capability-echo` returns the notice when the text it is shown contains `notice-me`, so its triggers need the opt-ins above (`include_content`, `include_text`, and for the result `include_result`): `echo noticed a tool result` from `on_tool_result` (matched against the result's text), `echo noticed a finished turn` from `on_turn_post` (matched against `text` and `reply`, which it receives only with `include_text`) and `echo noticed a finished task` from `on_task_complete` (matched against the description and the result). `notice-me-long` returns 600 characters to exercise the cap. The conformance kit has no check for it: C17 accepts the extra `_meta` key.
 
 ## 6. What to expect
 

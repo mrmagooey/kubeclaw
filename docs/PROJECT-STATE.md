@@ -2230,7 +2230,7 @@ Accepted risks:
 
 Accepted risks and follow-ups:
 
-- No principal-to-channel routing: a user cannot be notified on their other chat channels; the hook only reaches a third-party notifier capability.
+- No principal-to-channel routing: a user cannot be notified on their other chat channels. The hook reaches a third-party notifier capability and, since `docs/specs/2026-10-30-v2-hook-notices.md`, its `_meta["kubeclaw/notice"]` reaches the conversation the task was started in.
 - A cancel is not notified (cancelled tasks write no event), so a notifier cannot tell a cancelled task from a running one.
 - Follow-up, relaxing D4 for self-notification: a user cannot email themselves from an unverified channel, because the hook token withholds `email` there.
 - Delivered and given-up `task_event_outbox` rows are kept with no pruning job (shared with the lifecycle outbox).
@@ -2239,6 +2239,20 @@ Accepted risks and follow-ups:
 - Snapshot recipients: a capability registered before a task ends gets its event; one registered after does not.
 - The sweeper's timeout statement joins `capability_manifest` on `hooks`; add a GIN index on `hooks` if the table grows.
 - Transient internal errors during delivery count as failed attempts (`internal_error`) and wait for the 24-hour `max_age`; identity mint errors (including `identity_too_large`) also retry rather than give up.
+
+### From hook notices, `docs/specs/2026-10-30-v2-hook-notices.md`
+
+Accepted risks and follow-ups:
+
+- Same conversation only; principal-to-channel routing is a separate product decision.
+- A notice from an `on_tool_result` mid-flight at cancel or timeout is lost; a crash before Step 10 loses that turn's buffered notices.
+- At-least-once delivery: a crash between send and `sent_at` can repeat a notice; without adapter `acks` the 256-frame sink buffer can drop the oldest frames.
+- A notice may interleave with a following turn; it has its own `turn_id`.
+- The 20-per-hour limit is per (principal, capability), not configurable; a skipped duplicate does not count.
+- Notices bypass `on_turn_reply` (D14); gap 6 must honour the carve-out.
+- Plain text only; no severity, structure, links or attachments.
+- An `isError` `on_task_complete` result that is retried while its capability is over the limit writes a `notice_rate_limited` audit row on every retry (a refused notice inserts no row, so the dedupe key cannot suppress the repeat).
+- The delivery worker's task is not stopped on graceful shutdown (as with the service-notice worker); a pass cut short leaves its row unsent and it is redelivered.
 
 ### From the small interface items, `docs/specs/2026-10-29-v2-small-interface-items.md`
 

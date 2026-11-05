@@ -868,6 +868,9 @@ async fn run_server_inner(
         pool.clone(),
         sink.clone(),
     );
+    // docs/specs/2026-10-30-v2-hook-notices.md 4.6: capability notices queued by a hook's `_meta["kubeclaw/notice"]`, delivered to the
+    // conversation the hook ran for (deferred while the adapter is offline, pruned after 24 h).
+    let _hook_notice_worker = kubeclaw_coordinator::hook_notice::spawn_hook_notice_worker(pool.clone(), sink.clone());
     let deps = Arc::new(TurnDeps {
         services: service_ctx.clone(),
         background: Arc::new(BackgroundJobs::new(config.background.clone())),

@@ -610,3 +610,163 @@ async fn a_persistent_internal_error_progresses_the_row_and_reaches_max_age_drop
     assert!(a[0].3.contains("outcome=gave_up:max_age attempts=2 result_included=false last_error=internal_error"), "{}", a[0].3);
     assert!(tool_calls(&server).await.is_empty());
 }
+
+fn reply_with_notice(is_error: bool, notice: serde_json::Value) -> EchoId {
+    reply(json!({"content": [{"type": "text", "text": "ok"}], "isError": is_error, "_meta": {"kubeclaw/notice": notice}}))
+}
+
+/// (capability, hook, channel_instance, conversation_ref, text, dedupe_key) of every queued notice.
+type NoticeRow = (String, String, String, String, String, String);
+async fn queued(pool: &PgPool) -> Vec<NoticeRow> {
+    sqlx::query_as("SELECT capability, hook, channel_instance, conversation_ref, text, dedupe_key FROM hook_notice ORDER BY created_at, id")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+async fn notice_audits(pool: &PgPool) -> Vec<(String, String, String, Option<String>, Option<String>)> {
+    sqlx::query_as("SELECT resource, verdict, reason, turn_id, via FROM authz_audit WHERE resource LIKE 'notice:%' ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_notice_from_an_ok_result_is_queued_for_the_tasks_conversation_and_the_delivery_is_judged_as_before() {
+    let w = world().await;
+    let server = mcp_server_with(reply_with_notice(false, json!("scan found 3 issues"))).await;
+    register(&w.pool, "notifier", &server.uri(), &[HOOK], None, json!({})).await;
+    grant(&w, "chan").await;
+    finished(&w, "chan", "ext-1", "scan found 3 issues", false).await;
+    assert_eq!(deliver_pass(&w.deps).await.unwrap(), only(1, 0, 0), "an ok result is delivered exactly as without a notice");
+    let (event_id,): (Uuid,) = sqlx::query_as("SELECT event_id FROM task_event_outbox").fetch_one(&w.pool).await.unwrap();
+    assert_eq!(
+        queued(&w.pool).await,
+        vec![(
+            "notifier".to_string(),
+            "kubeclaw/on_task_complete".to_string(),
+            "chan".to_string(),
+            "conv-1".to_string(),
+            "scan found 3 issues".to_string(),
+            format!("event:{event_id}:notifier"),
+        )]
+    );
+    assert_eq!(
+        notice_audits(&w.pool).await,
+        vec![("notice:notifier".to_string(), "allow".to_string(), "notice_queued".to_string(), None, Some("channel:chan".to_string()))]
+    );
+}
+
+#[tokio::test]
+async fn a_failed_task_notifies_too() {
+    let w = world().await;
+    let server = mcp_server_with(reply_with_notice(false, json!("task failed"))).await;
+    register(&w.pool, "notifier", &server.uri(), &[HOOK], None, json!({})).await;
+    grant(&w, "chan").await;
+    finished(&w, "chan", "ext-bad", "boom", true).await; // the TASK's own result is an error: event status `failed`
+    assert_eq!(deliver_pass(&w.deps).await.unwrap(), only(1, 0, 0));
+    assert_eq!(queued(&w.pool).await.len(), 1);
+}
+
+#[tokio::test]
+async fn an_iserror_result_queues_its_notice_once_and_still_retries() {
+    let w = world().await;
+    let server = mcp_server_with(reply_with_notice(true, json!("could not notify"))).await;
+    register(&w.pool, "notifier", &server.uri(), &[HOOK], None, json!({})).await;
+    grant(&w, "chan").await;
+    finished(&w, "chan", "ext-1", "x", false).await;
+    assert_eq!(deliver_pass(&w.deps).await.unwrap(), only(0, 1, 0), "an isError hook result retries exactly as before");
+    assert_eq!(queued(&w.pool).await.len(), 1, "the notice is honoured on an isError result (D11)");
+    make_due(&w.pool).await;
+    assert_eq!(deliver_pass(&w.deps).await.unwrap(), only(0, 1, 0), "retried again");
+    make_due(&w.pool).await;
+    assert_eq!(deliver_pass(&w.deps).await.unwrap(), only(0, 1, 0));
+    assert_eq!(queued(&w.pool).await.len(), 1, "the redelivery's dedupe key absorbs the repeats");
+    assert_eq!(notice_audits(&w.pool).await.len(), 1, "and writes no further audit row");
+    let (attempts, ..) = row_state(&w.pool).await;
+    assert_eq!(attempts, 3, "positive control: three attempts were made");
+    assert_eq!(tool_calls(&server).await.len(), 3);
+}
+
+#[tokio::test]
+async fn non_string_and_empty_notices_are_ignored() {
+    for v in [json!(5), serde_json::Value::Null, json!({}), json!(true), json!([]), json!(""), json!("  \u{200B}\n")] {
+        let w = world().await;
+        let server = mcp_server_with(reply_with_notice(false, v.clone())).await;
+        register(&w.pool, "notifier", &server.uri(), &[HOOK], None, json!({})).await;
+        grant(&w, "chan").await;
+        finished(&w, "chan", "ext-1", "x", false).await;
+        assert_eq!(deliver_pass(&w.deps).await.unwrap(), only(1, 0, 0), "{v}");
+        assert!(queued(&w.pool).await.is_empty(), "{v}");
+    }
+}
+
+#[tokio::test]
+async fn a_transport_error_or_a_timeout_queues_no_notice() {
+    let w = world().await;
+    let server = mcp_server_with(wiremock::ResponseTemplate::new(500)).await;
+    register(&w.pool, "notifier", &server.uri(), &[HOOK], None, json!({"kubeclaw.on_task_complete": {"budget_secs": 1}})).await;
+    grant(&w, "chan").await;
+    finished(&w, "chan", "ext-1", "x", false).await;
+    assert_eq!(deliver_pass(&w.deps).await.unwrap(), only(0, 1, 0), "a 500 is a retry");
+    assert_eq!(row_state(&w.pool).await.1.as_deref(), Some("http_500"));
+    assert!(queued(&w.pool).await.is_empty(), "no result came back, so there is no notice");
+    // a timeout: the notice-carrying answer arrives after the 1 s budget
+    let slow = mcp_server_with(Delayed(reply_with_notice(false, json!("too late")), Duration::from_secs(3))).await;
+    sqlx::query("UPDATE capability_manifest SET endpoint = $1 WHERE name = 'notifier'").bind(slow.uri()).execute(&w.pool).await.unwrap();
+    make_due(&w.pool).await;
+    assert_eq!(deliver_pass(&w.deps).await.unwrap(), only(0, 1, 0), "a timeout is a retry");
+    assert_eq!(row_state(&w.pool).await.1.as_deref(), Some("timeout"));
+    assert!(queued(&w.pool).await.is_empty(), "a timed-out call yields no notice");
+    // positive control: the same world with a healthy notifier does queue
+    let ok = mcp_server_with(reply_with_notice(false, json!("n"))).await;
+    sqlx::query("UPDATE capability_manifest SET endpoint = $1 WHERE name = 'notifier'").bind(ok.uri()).execute(&w.pool).await.unwrap();
+    make_due(&w.pool).await;
+    assert_eq!(deliver_pass(&w.deps).await.unwrap(), only(1, 0, 0));
+    assert_eq!(queued(&w.pool).await.len(), 1);
+}
+
+#[tokio::test]
+async fn an_iserror_result_that_is_given_up_on_still_queued_its_notice_exactly_once() {
+    let w = world().await;
+    let server = mcp_server_with(reply_with_notice(true, json!("could not notify"))).await;
+    register(&w.pool, "notifier", &server.uri(), &[HOOK], None, json!({})).await;
+    grant(&w, "chan").await;
+    finished(&w, "chan", "ext-1", "x", false).await;
+    assert_eq!(deliver_pass(&w.deps).await.unwrap(), only(0, 1, 0));
+    sqlx::query("UPDATE task_event_outbox SET occurred_at = now() - interval '25 hours'").execute(&w.pool).await.unwrap();
+    make_due(&w.pool).await;
+    assert_eq!(deliver_pass(&w.deps).await.unwrap(), only(0, 0, 1), "past the window the event is given up, as without a notice");
+    assert_eq!(row_state(&w.pool).await.1.as_deref(), Some("max_age"));
+    assert_eq!(queued(&w.pool).await.len(), 1, "the notice was queued once across both attempts");
+    assert_eq!(tool_calls(&server).await.len(), 2, "positive control: two attempts reached the capability");
+}
+
+#[tokio::test]
+async fn a_task_whose_conversation_was_erased_enqueues_no_notice() {
+    let w = world().await;
+    let server = mcp_server_with(reply_with_notice(false, json!("n"))).await;
+    register(&w.pool, "notifier", &server.uri(), &[HOOK], None, json!({})).await;
+    grant(&w, "chan").await;
+    finished(&w, "chan", "ext-1", "x", false).await;
+    sqlx::query("UPDATE task SET conversation_ref = 'erased:5f0f0c52-2a3a-4a54-9f3e-0a52c0a8d9a1'").execute(&w.pool).await.unwrap();
+    assert_eq!(deliver_pass(&w.deps).await.unwrap(), only(1, 0, 0), "the event is still delivered");
+    assert!(queued(&w.pool).await.is_empty(), "the placeholder conversation gets no notice");
+    // positive control: an intact conversation does
+    finished(&w, "chan", "ext-2", "x", false).await;
+    assert_eq!(deliver_pass(&w.deps).await.unwrap(), only(1, 0, 0));
+    assert_eq!(queued(&w.pool).await.len(), 1);
+}
+
+#[tokio::test]
+async fn an_enqueue_failure_does_not_change_the_delivery_outcome() {
+    let w = world().await;
+    let server = mcp_server_with(reply_with_notice(false, json!("n"))).await;
+    register(&w.pool, "notifier", &server.uri(), &[HOOK], None, json!({})).await;
+    grant(&w, "chan").await;
+    finished(&w, "chan", "ext-1", "x", false).await;
+    sqlx::query("DROP TABLE hook_notice").execute(&w.pool).await.unwrap();
+    assert_eq!(deliver_pass(&w.deps).await.unwrap(), only(1, 0, 0), "delivered despite the failed enqueue");
+    let (_, err, delivered, gave_up, ..) = row_state(&w.pool).await;
+    assert!((err, gave_up) == (None, None) && delivered.is_some());
+}

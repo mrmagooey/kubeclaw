@@ -48,6 +48,7 @@ These recur across scenarios and are the strongest candidates for core work.
 3. **Hooks cannot reach the user (medium; #9, #5, #8).** `on_tool_result`, `on_task_complete` and `on_turn_post` can
    observe failures and outcomes but have no "notify" verdict and there is no principal-to-channel routing. Shape: a
    `notice{text}` verdict delivered as an `ORIGIN_UNSOLICITED` End.
+   delivered: hook notices (docs/specs/2026-10-30-v2-hook-notices.md; plan docs/plans/2026-10-30-v2-hook-notices.md), with one documented deviation from the shape above: the carrier is `_meta["kubeclaw/notice"]` on the three observer hooks, not a `notice{text}` verdict, delivered to the conversation the hook ran for (no principal-to-channel routing).
 4. **OAuth connect and refresh in the broker (medium-high; #6, #10).** Per-user Gmail/Graph mailboxes and remote OAuth
    MCP servers both need a broker-held refresh token minting access tokens per request. Deferred in
    `docs/specs/2026-10-10-v2-secret-backends.md:34,46`. Shape: an OAuth credential kind usable by catalog entries and

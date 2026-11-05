@@ -163,3 +163,7 @@ and extends C17 to accept `rewrite` with an object in `kubeclaw/arguments`.
 - **e2e:** extend `e2e/tests/guard_hooks.rs`: echo guard deny/rewrite/fail through a real turn driven by fake-llm
   `CALL_TOOL`, `guard:` audit rows, no tool Job created on deny; docs pin in `e2e/tests/docs_guard_hooks.rs`;
   `capability_conformance` covers the new sample. New or changed e2e files mapped in `e2e/gate/affected.map`.
+
+## Addendum (2026-10-30): notices
+
+Note: on_tool_call cannot notify. `_meta["kubeclaw/notice"]` is ignored there (`docs/specs/2026-10-30-v2-hook-notices.md`, D1); a refusal reaches the user through `user_message`. A notice also bypasses `on_turn_reply` by design, which gap 6 must honour.

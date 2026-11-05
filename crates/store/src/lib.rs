@@ -12,6 +12,7 @@ pub mod channel_outbound;
 pub mod conversation;
 pub mod hook_config;
 pub mod hook_names;
+pub mod hook_notice;
 pub mod identity;
 pub mod inbound;
 pub mod lifecycle_outbox;
