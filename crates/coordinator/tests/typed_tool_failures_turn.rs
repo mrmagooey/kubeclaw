@@ -711,3 +711,50 @@ async fn a_job_runner_err_mid_batch_fails_only_that_call_and_the_turn_continues(
     assert!(common::result_text(req, "c2").contains("job-ok"), "the other call's REAL result was persisted");
     assert_eq!(pairs(&end), vec![p("reg", "tool_unavailable")]);
 }
+
+#[tokio::test]
+async fn the_real_builtins_marked_refusals_reach_the_model_verbatim_and_record_tool_error() {
+    use kubeclaw_coordinator::schedule::lifecycle::NO_SUCH_SCHEDULE;
+    use kubeclaw_coordinator::task::NO_SUCH_TASK;
+    use kubeclaw_coordinator::turn::attachment_tools::NOT_FOUND_TEXT;
+    use kubeclaw_coordinator::turn::read_message::NO_SUCH_MESSAGE;
+    use kubeclaw_coordinator::{CancelScheduleBuiltin, CancelTaskBuiltin, ReadAttachmentBuiltin, ScheduleTurnBuiltin};
+    let uuid = uuid::Uuid::new_v4().to_string();
+    let script = vec![
+        batch(vec![
+            call("m", "kubeclaw/read_message", json!({"message_id": 999_999_999})),
+            call("a", "kubeclaw/read_attachment", json!({"handle": "att_XYZ"})),
+            call("t", "kubeclaw/cancel_task", json!({"task_id": uuid})),
+            call("s", "kubeclaw/cancel_schedule", json!({"schedule_id": uuid})),
+            call("x", "kubeclaw/schedule_turn", json!({"cron": 5})),
+        ]),
+        done(),
+    ];
+    let w = world_with(script, empty_cap(), HashMap::new(), |d| {
+        d.builtins = vec![
+            Arc::new(kubeclaw_coordinator::turn::read_message::ReadMessageBuiltin::new(
+                d.pool.clone(),
+                Arc::new(kubeclaw_policy::SqlPolicyEngine::new(d.pool.clone())),
+                64_000,
+            )),
+            Arc::new(ReadAttachmentBuiltin::new(d.pool.clone())),
+            Arc::new(CancelTaskBuiltin::new(d.pool.clone())),
+            Arc::new(CancelScheduleBuiltin::new(d.pool.clone())),
+            Arc::new(ScheduleTurnBuiltin::new(d.pool.clone())),
+        ];
+    })
+    .await;
+    for t in ["read_message", "read_attachment", "cancel_task", "cancel_schedule", "schedule_turn"] {
+        grant_both(&w.pool, &w.alice, CHAN, &format!("tool:kubeclaw/{t}")).await;
+    }
+    run(&w).await.unwrap();
+    let req = w.llm.requests().last().unwrap().clone();
+    assert_eq!(common::result_text(&req, "m"), NO_SUCH_MESSAGE);
+    assert_eq!(common::result_text(&req, "a"), NOT_FOUND_TEXT);
+    assert_eq!(common::result_text(&req, "t"), NO_SUCH_TASK);
+    assert_eq!(common::result_text(&req, "s"), NO_SUCH_SCHEDULE);
+    assert!(common::result_text(&req, "x").contains("invalid arguments"), "{}", common::result_text(&req, "x"));
+    assert!(!common::result_text(&req, "x").contains("internal error"));
+    let codes: Vec<_> = pairs(&w.sink.last_end()).into_iter().map(|(_, c)| c).collect();
+    assert_eq!(codes, vec!["tool_error"; 5]);
+}

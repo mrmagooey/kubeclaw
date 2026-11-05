@@ -3,13 +3,21 @@
 //! files would silently turn a model-facing message into the opaque `internal error`; this test makes that a decision.
 //! The allowlist is the internal errors that must stay unmarked.
 
+/// The production part of a file: everything before its `#[cfg(test)]` test module (a `#[cfg(test)]` on a single item
+/// earlier in the file does not end the scan).
 fn code_part(src: &str) -> &str {
-    src.split("#[cfg(test)]").next().unwrap()
+    src.split("#[cfg(test)]\nmod ").next().unwrap()
 }
 
+/// Every way an unmarked `anyhow::Error` is built: `anyhow::bail!`/`bail!` (not `user_bail!`), `anyhow!`, `ensure!`,
+/// `Error::msg`, `format_err!`.
 fn count(src: &str) -> usize {
     let c = code_part(src);
-    c.matches("anyhow::bail!(").count() + c.matches("anyhow::anyhow!(").count()
+    let bail = c.matches("bail!(").count() - c.matches("user_bail!(").count();
+    bail + c.matches("anyhow!(").count()
+        + c.matches("ensure!(").count()
+        + c.matches("Error::msg(").count()
+        + c.matches("format_err!(").count()
 }
 
 #[test]
@@ -31,4 +39,23 @@ fn builtin_files_mark_every_model_facing_error() {
             assert!(code_part(src).contains("user_bail!") || code_part(src).contains("user_err!"), "{name} uses the marker (positive control)");
         }
     }
+}
+
+#[test]
+fn the_scan_counts_every_unmarked_form_and_ignores_the_marked_ones_and_the_test_module() {
+    for unmarked in [
+        "anyhow::bail!(X)",
+        "bail!(X)",
+        "anyhow::anyhow!(X)",
+        "anyhow!(X)",
+        "anyhow::ensure!(a, X)",
+        "ensure!(a, X)",
+        "anyhow::Error::msg(X)",
+        "format_err!(X)",
+    ] {
+        assert_eq!(count(unmarked), 1, "{unmarked}");
+    }
+    assert_eq!(count("user_bail!(X); user_err!(X)"), 0);
+    assert_eq!(count("fn a() {}\n#[cfg(test)]\nmod tests { anyhow::bail!(X) }"), 0, "the test module is cut");
+    assert_eq!(count("#[cfg(test)]\nfn helper() {}\nanyhow::bail!(X)"), 1, "a cfg(test) item does not end the scan");
 }

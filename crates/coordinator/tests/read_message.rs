@@ -9,7 +9,7 @@ use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
 use kubeclaw_coordinator::turn::read_message::{
     ReadMessageBuiltin, NO_SUCH_MESSAGE, TOO_MANY_TOOL_CALLS_TO_PAGE,
 };
-use kubeclaw_coordinator::turn::tools::{visible_tool_list, BuiltinTool, CallMeta};
+use kubeclaw_coordinator::turn::tools::{visible_tool_list, BuiltinTool, CallMeta, ToolError};
 use kubeclaw_coordinator::turn::{run_turn, OutboundSink, TurnContext, TurnDeps};
 use kubeclaw_coordinator::{FakeCapability, RouteOutcome};
 use kubeclaw_store::conversation::{append_message, load_or_create_conversation};
@@ -284,6 +284,7 @@ async fn a_row_in_another_conversation_is_the_generic_error_the_same_row_in_its_
         .await
         .expect_err("a row from another conversation must be the generic error");
     assert_eq!(err.to_string(), NO_SUCH_MESSAGE);
+    assert!(err.downcast_ref::<ToolError>().is_some(), "marked user-facing, so the model sees it (not `internal error`)");
 
     // Control: the SAME row, read by its own conversation, returns content.
     let ctx_alice = turn_ctx(conv_a, alice, "chan-a", "t-2");
@@ -499,6 +500,7 @@ async fn a_batch_too_large_to_leave_any_page_budget_is_rejected_before_touching_
         .await
         .expect_err("a batch this large must be rejected before any DB lookup");
     assert_eq!(err.to_string(), TOO_MANY_TOOL_CALLS_TO_PAGE);
+    assert!(err.downcast_ref::<ToolError>().is_some(), "marked user-facing");
 
     // Control: the SAME builtin, a REAL row, group_size 1 -- succeeds.
     let row_id = append_message(

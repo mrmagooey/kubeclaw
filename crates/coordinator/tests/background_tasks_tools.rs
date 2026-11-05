@@ -174,6 +174,10 @@ async fn cancel_task_is_scoped_idempotent_and_a_noop_that_keeps_a_pending_delive
             .status,
         TaskStatus::Running
     );
+    // The refusal is marked user-facing (the model sees it, not `internal error`); control: a plain error is not.
+    let marked = cancel.call(&ctx, json!({"task_id": uuid::Uuid::new_v4()}), META).await.unwrap_err();
+    assert!(marked.downcast_ref::<kubeclaw_coordinator::turn::tools::ToolError>().is_some());
+    assert!(anyhow::anyhow!(NO_SUCH_TASK).downcast_ref::<kubeclaw_coordinator::turn::tools::ToolError>().is_none());
     // A malformed id is a distinct argument error.
     assert!(err(cancel
         .call(&ctx, json!({"task_id": "nope"}), META)

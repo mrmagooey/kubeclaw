@@ -1848,6 +1848,7 @@ async fn link_device_refuses_a_service_principal() {
         .await
         .unwrap_err();
     assert_eq!(e.to_string(), "not permitted");
+    assert!(e.downcast_ref::<kubeclaw_coordinator::turn::tools::ToolError>().is_some(), "marked user-facing");
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM link_code")
         .fetch_one(&h.pool)
         .await

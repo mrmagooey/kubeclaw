@@ -327,19 +327,22 @@ async fn all_three_tools_refuse_a_call_outside_a_direct_conversation() {
     let add = ServiceAddBuiltin::new(c.clone())
         .call(&ctx, add_args("acme"), meta())
         .await;
-    assert!(add.unwrap_err().to_string().contains("direct conversation"));
+    let add_err = add.unwrap_err();
+    assert!(add_err.to_string().contains("direct conversation"));
+    assert!(add_err.downcast_ref::<kubeclaw_coordinator::turn::tools::ToolError>().is_some(), "marked user-facing");
     assert_eq!(w.count(w.alice.0).await, 0);
     let list = ServicesListBuiltin::new(c.clone())
         .call(&ctx, serde_json::json!({}), meta())
         .await;
-    assert!(list
-        .unwrap_err()
-        .to_string()
-        .contains("direct conversation"));
+    let list_err = list.unwrap_err();
+    assert!(list_err.to_string().contains("direct conversation"));
+    assert!(list_err.downcast_ref::<kubeclaw_coordinator::turn::tools::ToolError>().is_some(), "marked user-facing");
     let rm = ServiceRemoveBuiltin::new(c.clone())
         .call(&ctx, serde_json::json!({"name": "x"}), meta())
         .await;
-    assert!(rm.unwrap_err().to_string().contains("direct conversation"));
+    let rm_err = rm.unwrap_err();
+    assert!(rm_err.to_string().contains("direct conversation"));
+    assert!(rm_err.downcast_ref::<kubeclaw_coordinator::turn::tools::ToolError>().is_some(), "marked user-facing");
 }
 
 #[tokio::test]
