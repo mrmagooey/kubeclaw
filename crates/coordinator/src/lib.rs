@@ -11,6 +11,7 @@ pub mod channel;
 pub mod config;
 pub mod egress;
 pub mod gateway;
+pub mod hook_notice;
 pub mod identity_link;
 pub mod ids;
 pub mod jobs;
