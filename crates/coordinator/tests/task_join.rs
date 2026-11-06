@@ -80,8 +80,23 @@ async fn join_tasks_groups_the_callers_running_tasks_and_answers_the_exact_text(
     let (c, d) = (running_task(&t.pool, t.alice, "c1", "c").await, running_task(&t.pool, t.alice, "c1", "d").await);
     let out = join.call(&ctx_for(t.alice, "c1", t.conv), json!({"task_ids": id_strings(&[c, d])}), META).await.unwrap();
     assert!(out["content"][0]["text"].as_str().unwrap().contains("after 3600 seconds;"));
-    // no audit row for the join itself (spec 4.11) and no join-specific quota bucket was created
-    assert_eq!(count(&t.pool, "SELECT count(*) FROM authz_audit WHERE resource LIKE 'task_group%'").await, 0);
+    // no audit row for the join itself (spec 4.11) and no quota is consumed by the builtin (the turn loop charges the ordinary
+    // tool_invocation bucket; a bucket kind is CHECK-constrained to llm_turn / tool_invocation, so there is no join-specific one)
+    let (e, f) = (running_task(&t.pool, t.alice, "c1", "e").await, running_task(&t.pool, t.alice, "c1", "f").await);
+    let audit = "SELECT count(*) FROM authz_audit";
+    let buckets = "SELECT count(*) FROM quota_bucket";
+    let (audit_before, buckets_before) = (count(&t.pool, audit).await, count(&t.pool, buckets).await);
+    join.call(&ctx_for(t.alice, "c1", t.conv), json!({"task_ids": id_strings(&[e, f])}), META).await.unwrap();
+    assert_eq!(count(&t.pool, audit).await, audit_before, "the join writes no audit row of any resource");
+    assert_eq!(count(&t.pool, buckets).await, buckets_before, "the join touches no quota bucket");
+    // positive control: cancelling a task does write a `task:` audit row through the same table, so the counter can move
+    let audit_task_rows = count(&t.pool, "SELECT count(*) FROM authz_audit WHERE resource LIKE 'task:%'").await;
+    let g = running_task(&t.pool, t.alice, "c1", "g").await;
+    kubeclaw_coordinator::task::tools::CancelTaskBuiltin::new(t.pool.clone())
+        .call(&ctx_for(t.alice, "c1", t.conv), json!({"task_id": g.id.0.to_string()}), META)
+        .await
+        .unwrap();
+    assert_eq!(count(&t.pool, "SELECT count(*) FROM authz_audit WHERE resource LIKE 'task:%'").await, audit_task_rows + 1);
 }
 
 #[tokio::test]
@@ -173,7 +188,7 @@ async fn join_tool_is_guarded_but_not_rewritable() {
     for (meta, want) in [
         (json!({"kubeclaw/verdict": "deny"}), "tool call refused by ga"),
         (
-            json!({"kubeclaw/verdict": "rewrite", "kubeclaw/arguments": {"task_ids": []}}),
+            json!({"kubeclaw/verdict": "rewrite"}),
             "tool call refused: guard ga unavailable",
         ),
     ] {
@@ -186,7 +201,7 @@ async fn join_tool_is_guarded_but_not_rewritable() {
         // the rewrite verdict would turn the model's pair [a, b] into [c, d] if it were applied
         let meta = {
             let mut m = meta;
-            if m["kubeclaw/verdict"] == "rewrite" {
+            if m["kubeclaw/verdict"] == "rewrite" {  // args are filled in here: they need task ids that exist
                 m["kubeclaw/arguments"] = json!({"task_ids": id_strings(&[c.clone(), d.clone()])});
             }
             m
@@ -238,4 +253,20 @@ async fn join_tasks_is_gated_like_list_tasks_by_user_and_channel_grants() {
     grant_role(&t.pool, "channel_instance", "chan-1", "invoke", "tool:kubeclaw/join_tasks").await;
     assert!(authorize_tool(&policy, &ctx_carol, JOIN_TASKS_TOOL).await.unwrap(), "user AND channel allows");
     assert!(!authorize_tool(&policy, &ctx_alice, JOIN_TASKS_TOOL).await.unwrap(), "alice still has no user grant");
+}
+
+#[tokio::test]
+async fn a_task_of_the_same_principal_in_another_conversation_is_refused_like_a_missing_one() {
+    let t = world().await;
+    let join = JoinTasksBuiltin::new(t.pool.clone());
+    let ctx = ctx_for(t.alice, "c1", t.conv);
+    let (mine, other_conv) = (running_task(&t.pool, t.alice, "c1", "mine").await, running_task(&t.pool, t.alice, "c2", "elsewhere").await);
+    let err = join.call(&ctx, json!({"task_ids": id_strings(&[mine.clone(), other_conv.clone()])}), META).await.unwrap_err().to_string();
+    assert_eq!(err, format!("task {}: no such task in this conversation", other_conv.id.0));
+    assert_eq!(count(&t.pool, "SELECT count(*) FROM task_group").await, 0);
+    assert_eq!(count(&t.pool, "SELECT count(*) FROM task WHERE group_id IS NOT NULL").await, 0);
+    // positive control: two tasks of the same conversation join
+    let also = running_task(&t.pool, t.alice, "c1", "also").await;
+    join.call(&ctx, json!({"task_ids": id_strings(&[mine, also])}), META).await.unwrap();
+    assert_eq!(count(&t.pool, "SELECT count(*) FROM task_group").await, 1);
 }
