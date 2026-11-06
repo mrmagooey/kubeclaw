@@ -804,7 +804,7 @@ Return your normal result, plus the MCP `_meta` member (only on a SUCCESSFUL res
 | `description` | 1 to 200 characters after leading and trailing whitespace is trimmed, no control characters, newlines or U+2028/U+2029. The model sees it, so write it for the model. |
 
 A malformed `_meta` is ignored: the call behaves as a normal result and the coordinator logs one warning (it
-never logs your description). The model sees your content plus `task <id> started: <description>`; `<id>` is
+never logs your description). The model sees your content plus `task <id> started: <description>; to receive several tasks' results in one reply, call kubeclaw/join_tasks with their ids`; `<id>` is
 the coordinator's id for the task (a UUID), not yours.
 
 - **A retried `tools/call` is safe.** The same `external_id` from the same conversation returns the task's
@@ -995,6 +995,10 @@ already in flight may complete, so make them idempotent or compensating.
 A task is not a schedule: your capability still cannot create or manage schedules (section 5d).
 
 A task ending can also be announced to a capability out of band, so a user who is offline can be reached: see section 5o.
+
+### Grouping several tasks' results (`kubeclaw/join_tasks`)
+
+The model can ask for the results of several of its tasks in ONE follow-up reply with the built-in `kubeclaw/join_tasks {task_ids, wait_seconds}`: 2 to 20 tasks of the current conversation, `wait_seconds` (60 to 86400, default 3600) the longest to wait. Nothing changes for your capability: you report and complete tasks exactly as in this section, and your `on_task_complete` hook is unchanged (it fires per task, with no group field). What changes is delivery. When every task of a group is finished (cancelled counts), or when `wait_seconds` has passed, ONE follow-up turn delivers one `kubeclaw/task_result` pair per member that has a result, in creation order. The first result starts with `results of task group <group> (<k> of <n> tasks)`, followed by `; cancelled: <id1>, <id2>` when members were cancelled; each result keeps its own `[background task <id> from capability <name> finished: <status>; ...]` header, so a failed or timed-out member says so. Each member is authorized on its own at delivery (the per-tool resource `capability:<c>/<tool>` as for a single task); a member the user may no longer use is refused and left out. A member still running when the wait is over leaves the group and is delivered alone later, as an ordinary task. The model text of a group is bounded: each member gets at most the smaller of 16 000 and 64 000 / n characters.
 
 ## 5h. Deploying your capability with its own chart
 

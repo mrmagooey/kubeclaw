@@ -53,8 +53,8 @@ These recur across scenarios and are the strongest candidates for core work.
    MCP servers both need a broker-held refresh token minting access tokens per request. Deferred in
    `docs/specs/2026-10-10-v2-secret-backends.md:34,46`. Shape: an OAuth credential kind usable by catalog entries and
    capability `upstream`.
-5. **Background work: progress, output spill, join (medium; #3, #8).** Progress notes + final-output spill delivered; partial-result streaming is not built; the join is cycle 5b
-   (N parallel tasks yield N follow-up turns with no barrier; shape: a `task_group` id whose follow-up fires once).
+5. **Background work: progress, output spill, join (medium; #3, #8).** Progress notes + final-output spill delivered; the join delivered (cycle 5b, `kubeclaw/join_tasks`); partial-result streaming is not built.
+   (A joined group of 2 to 20 tasks yields ONE follow-up turn when every member is finished or the wait has passed, `docs/specs/2026-10-30-v2-task-join.md`; ungrouped tasks still yield one follow-up each.)
    delivered: task progress notes and output spill (docs/specs/2026-10-30-v2-task-progress-and-output.md; plan docs/plans/2026-10-30-v2-task-progress-and-output.md), with one documented deviation from the shape above: a gateway self route (`POST /v1/tasks/self/progress`) and a chunked upload (`/v1/tasks/self/output`) behind a `background.reporting` manifest flag, not "partial results".
 6. **Mandatory hook coverage (medium; #5, also #8 approval).** Guards apply only to principals holding
    `invoke capability:<name>`; a new role without it is silently unreviewed. Shape: registry `scope: "all_principals"`

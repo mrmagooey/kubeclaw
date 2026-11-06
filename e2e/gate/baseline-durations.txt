@@ -117,3 +117,4 @@
 1.00 docs_small_interface_items 4
 1.00 docs_hook_notices 5
 1.00 docs_task_progress_output 4
+1.00 docs_task_join 5
