@@ -548,11 +548,12 @@ const INBOX_CAP: usize = 32;
 /// `MAX_UNSOLICITED`, oldest dropped first.
 const MAX_UNSOLICITED: usize = 64;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Unsolicited {
     turn_id: String,
     text: String,
     error: Option<String>,
+    attachments: Vec<AttachmentRef>,
 }
 
 /// Replay buffer bounds (see `TurnBinder::track_inflight` / `expire_inflight`).
@@ -813,7 +814,7 @@ impl TurnBinder {
         self.unclaimed.lock().unwrap().remove(turn_id);
     }
 
-    fn record_unsolicited(&self, turn_id: String, text: String, error: Option<String>) {
+    fn record_unsolicited(&self, turn_id: String, text: String, error: Option<String>, attachments: Vec<AttachmentRef>) {
         let mut ring = self.unsolicited.lock().unwrap();
         if ring.len() == MAX_UNSOLICITED {
             ring.pop_front();
@@ -822,6 +823,7 @@ impl TurnBinder {
             turn_id,
             text,
             error,
+            attachments,
         });
     }
 
@@ -952,6 +954,12 @@ fn render_chunk(delta: &str) -> serde_json::Value {
 /// Attachments are echoed as refs; the adapter does not fetch them (a client
 /// fetches `GET <blob base>/v1/blobs/<sha256>` with the instance credential).
 /// Links are rendered as data, never fetched. Absent keys when empty.
+fn render_attachments(a: &[AttachmentRef]) -> serde_json::Value {
+    a.iter()
+        .map(|a| serde_json::json!({"uri": a.uri, "mime": a.mime, "size": a.size, "sha256": a.sha256, "name": a.name}))
+        .collect()
+}
+
 fn render_done(
     text: &str,
     attachments: &[AttachmentRef],
@@ -960,10 +968,7 @@ fn render_done(
 ) -> serde_json::Value {
     let mut v = serde_json::json!({ "done": true, "text": text });
     if !attachments.is_empty() {
-        v["attachments"] = attachments
-            .iter()
-            .map(|a| serde_json::json!({"uri": a.uri, "mime": a.mime, "size": a.size, "sha256": a.sha256, "name": a.name}))
-            .collect();
+        v["attachments"] = render_attachments(attachments);
     }
     if !consulted_links.is_empty() {
         v["consulted_links"] = consulted_links
@@ -1024,7 +1029,13 @@ async fn get_unsolicited(State(state): State<Arc<AppState>>) -> Json<serde_json:
         .turns
         .unsolicited_snapshot()
         .into_iter()
-        .map(|u| serde_json::json!({"turn_id": u.turn_id, "text": u.text, "error": u.error}))
+        .map(|u| {
+            let mut v = serde_json::json!({"turn_id": u.turn_id, "text": u.text, "error": u.error});
+            if !u.attachments.is_empty() {
+                v["attachments"] = render_attachments(&u.attachments);
+            }
+            v
+        })
         .collect();
     Json(serde_json::json!({ "ends": ends }))
 }
@@ -1494,8 +1505,9 @@ async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder, declared: &Declared) 
                     turn_id: e.turn_id.clone(),
                     text: e.text,
                     error,
+                    attachments: if declared.attachments { e.attachments } else { vec![] },
                 };
-                turns.record_unsolicited(end.turn_id.clone(), end.text.clone(), end.error.clone());
+                turns.record_unsolicited(end.turn_id.clone(), end.text.clone(), end.error.clone(), end.attachments.clone());
                 turns.inbox_push(&conversation, end);
                 turns
                     .ack(&e.turn_id, format!("http:inbox:{}", e.turn_id), None)
@@ -3044,7 +3056,7 @@ mod tests {
     fn the_unsolicited_ring_keeps_the_last_64() {
         let binder = TurnBinder::default();
         for i in 0..70 {
-            binder.record_unsolicited(format!("t-{i}"), format!("text-{i}"), None);
+            binder.record_unsolicited(format!("t-{i}"), format!("text-{i}"), None, Vec::new());
         }
         let seen = binder.unsolicited_snapshot();
         assert_eq!(seen.len(), 64);
@@ -3059,7 +3071,7 @@ mod tests {
         let (state, _rx) = test_state("http://127.0.0.1:1".to_string(), &dir);
         state
             .turns
-            .record_unsolicited("t-1".into(), "hello".into(), Some("boom".into()));
+            .record_unsolicited("t-1".into(), "hello".into(), Some("boom".into()), Vec::new());
         let resp = build_router(state)
             .oneshot(
                 axum::http::Request::builder()
@@ -3579,5 +3591,52 @@ mod tests {
             "not stored for the inbox"
         );
         assert!(binder.unsolicited_snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_unsolicited_shows_the_attachment_refs_of_an_end_only_when_there_are_some() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _rx) = test_state("http://127.0.0.1:1".to_string(), &dir);
+        let a = AttachmentRef { uri: "blob:sha256:ab".into(), name: "output.txt".into(), mime: "text/plain".into(), size: 9, sha256: "ab".into() };
+        state.turns.record_unsolicited("t-1".into(), "with file".into(), None, vec![a]);
+        state.turns.record_unsolicited("t-2".into(), "plain".into(), None, Vec::new());
+        let resp = build_router(state)
+            .oneshot(axum::http::Request::builder().uri("/unsolicited").body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"ends": [
+                {"turn_id": "t-1", "text": "with file", "error": null,
+                 "attachments": [{"uri": "blob:sha256:ab", "mime": "text/plain", "size": 9, "sha256": "ab", "name": "output.txt"}]},
+                {"turn_id": "t-2", "text": "plain", "error": null}
+            ]})
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unsolicited_end_keeps_its_attachment_refs_when_the_instance_declared_attachments_and_drops_them_when_not() {
+        let end = |attachments| CoordinatorMsg {
+            payload: Some(coordinator_msg::Payload::OutboundEnd(kubeclaw_proto::channel::OutboundEnd {
+                turn_id: "t-x".into(),
+                text: "result".into(),
+                attachments,
+                error: None,
+                consulted_links: vec![],
+                conversation_ref: String::new(),
+                inbound_consumed_secret: false,
+                tool_failures: Vec::new(),
+            })),
+        };
+        let a = AttachmentRef { uri: "blob:sha256:ab".into(), name: "output.txt".into(), mime: "text/plain".into(), size: 9, sha256: "ab".into() };
+        for (declared_attachments, want) in [(true, 1usize), (false, 0)] {
+            let declared = Declared { attachments: declared_attachments, consulted_links: true, tool_events: false };
+            let binder = TurnBinder::default();
+            dispatch(end(vec![a.clone()]), &binder, &declared).await;
+            assert_eq!(binder.unsolicited_snapshot()[0].attachments.len(), want, "declared = {declared_attachments}");
+        }
     }
 }
