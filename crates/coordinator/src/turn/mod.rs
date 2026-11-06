@@ -268,7 +268,7 @@ async fn finish_turn(
     final_text: String,
     state: rich::TurnRichState,
 ) -> anyhow::Result<TurnOutput> {
-    let (blobs, links) = state.into_parts();
+    let (blobs, links, bound) = state.into_parts();
     let names: HashMap<String, String> = blobs
         .iter()
         .filter_map(|b| Some((b.sha256.clone(), b.name.clone()?)))
@@ -288,54 +288,74 @@ async fn finish_turn(
             title: l.title,
         })
         .collect();
-    let rows = match kubeclaw_store::attachment::store_outbound_attachments(
+    let stored = kubeclaw_store::attachment::store_outbound_attachments(
         &deps.pool,
         &ctx.channel_instance,
         assistant_id,
         &new,
     )
-    .await
-    {
-        Ok(rows) => rows,
-        Err(e) => {
-            // The assistant message is already persisted, so an error end would
-            // contradict history: deliver the text with no refs and the fixed
-            // note (appended HERE, so the sink -- which sees no attachments --
-            // never doubles it). Links are still delivered per features.
-            tracing::warn!(error = %e, turn_id = %ctx.turn_id.0, "storing outbound attachments failed; delivering text with the undeliverable note");
-            let note = rich::attachments_undeliverable_note(new.len());
+    .await;
+    if let Err(e) = &stored {
+        tracing::warn!(error = %e, turn_id = %ctx.turn_id.0, "storing outbound attachments failed; delivering text with the undeliverable note");
+    }
+    Ok(turn_output_after_store(
+        stored,
+        final_text,
+        bound,
+        consulted_links,
+        &names,
+        new.len(),
+    ))
+}
+
+/// The turn's output once the store call for its deliveries has answered (spec 4.7 item 6). Success: the BOUND refs (by reference
+/// to blobs already bound to the conversation, such as a task's output) come FIRST, then the stored deliveries. Failure: the
+/// assistant message is already persisted, so an error end would contradict history: the text goes out with the fixed note
+/// appended HERE (the sink sees no attachments and never doubles it) and no delivery refs, but the bound refs hold no bytes and
+/// need no store call, so they are kept. Links are still delivered per features.
+fn turn_output_after_store(
+    stored: anyhow::Result<Vec<kubeclaw_store::attachment::BlobRow>>,
+    final_text: String,
+    bound: Vec<AttachmentRef>,
+    consulted_links: Vec<kubeclaw_proto::channel::Link>,
+    names: &HashMap<String, String>,
+    delivery_count: usize,
+) -> TurnOutput {
+    match stored {
+        Err(_) => {
+            let note = rich::attachments_undeliverable_note(delivery_count);
             let text = if final_text.is_empty() {
                 note
             } else {
                 format!("{final_text}\n\n{note}")
             };
-            return Ok(TurnOutput {
+            TurnOutput {
                 text,
                 rich: OutboundRich {
-                    attachments: Vec::new(),
+                    attachments: bound,
                     consulted_links,
                     ..Default::default()
                 },
-            });
+            }
         }
-    };
-    Ok(TurnOutput {
-        text: final_text,
-        rich: OutboundRich {
-            attachments: rows
-                .iter()
-                .map(|r| AttachmentRef {
-                    uri: format!("blob:sha256:{}", r.sha256),
-                    name: names.get(&r.sha256).cloned().unwrap_or_default(),
-                    mime: r.mime.clone(),
-                    size: r.size as u64,
-                    sha256: r.sha256.clone(),
-                })
-                .collect(),
-            consulted_links,
-            ..Default::default()
+        Ok(rows) => TurnOutput {
+            text: final_text,
+            rich: OutboundRich {
+                attachments: bound
+                    .into_iter()
+                    .chain(rows.iter().map(|r| AttachmentRef {
+                        uri: format!("blob:sha256:{}", r.sha256),
+                        name: names.get(&r.sha256).cloned().unwrap_or_default(),
+                        mime: r.mime.clone(),
+                        size: r.size as u64,
+                        sha256: r.sha256.clone(),
+                    }))
+                    .collect(),
+                consulted_links,
+                ..Default::default()
+            },
         },
-    })
+    }
 }
 
 /// The `kubeclaw_attachment` reference block stored in a user message. The name is
@@ -2226,13 +2246,20 @@ async fn run_turn_body(
         let (task_failure, task_tool) = (inj.failure, inj.tool.clone());
         let done =
             crate::task::delivery::finish_injection(inj, deps.llm.supports_images(), verdict);
+        let flip = done
+            .output
+            .as_ref()
+            .map(|p| kubeclaw_store::task::OutputFlip {
+                sha256: &p.sha256,
+                bind: p.bind,
+            });
         match kubeclaw_store::task::inject_result(
             &deps.pool,
             task_id,
             ctx.conversation,
             &done.assistant_content,
             &done.tool_content,
-            None, // Task 5 passes the plan
+            flip,
         )
         .await?
         {
@@ -2242,6 +2269,9 @@ async fn run_turn_body(
                     trail.record_failure(&task_tool, code);
                 }
             }
+            // Two meanings (see `inject_result`): already delivered, or the output changed and the row is STILL pending. Either
+            // way this turn adds nothing; `run_followup` re-reads the row and defers it only if it is still pending, so the
+            // output is never dropped or marked delivered here.
             kubeclaw_store::task::InjectOutcome::AlreadyHandled => {
                 anyhow::bail!("task result already delivered")
             }
@@ -3436,6 +3466,32 @@ pub struct TaskInjection {
     /// failed job, `capability_error` for a failed capability task, none for a completed one
     /// (docs/specs/2026-10-30-v2-typed-tool-failures.md 4.8).
     pub failure: Option<failure::FailureCode>,
+    /// The task's finished output, read by `run_followup` (never by `build_injection`, which stays pure); `None` for every task
+    /// without one.
+    pub output: Option<OutputPreview>,
+}
+
+/// A task's finished output as the follow-up turn sees it (docs/specs/2026-10-30-v2-task-progress-and-output.md 4.7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputPreview {
+    pub sha256: String,
+    pub size: i64,
+    /// `att_` + 12 hex of `sha256`: what the model and a later tool address the file by.
+    pub handle: String,
+    /// The stored mime when allowed, else `application/octet-stream` (`task::delivery::output_mime`).
+    pub mime: String,
+    /// The first at most 16 000 characters; `None` = the blob could not be read (the task is delivered without its output).
+    pub text: Option<String>,
+    /// The task failed or timed out: the block and the attachment name say so.
+    pub failed: bool,
+}
+
+/// What `store::task::inject_result` must compare, clear and (when `bind`) bind for the output (spec 4.7 item 5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlipPlan {
+    pub sha256: String,
+    /// False under D15 (a guard withheld or replaced the Job's result) and for a missing blob.
+    pub bind: bool,
 }
 
 /// A `TaskInjection` after the guard's verdict: what `inject_result` persists and the rich state the turn keeps.
@@ -3443,6 +3499,7 @@ pub struct FinishedInjection {
     pub assistant_content: serde_json::Value,
     pub tool_content: serde_json::Value,
     pub rich: rich::TurnRichState,
+    pub output: Option<FlipPlan>,
 }
 
 /// The assistant rows THIS turn persisted, so the interrupted-turn cleanup closes only its own
@@ -4550,6 +4607,34 @@ mod ending_outcome_tests {
 
 #[cfg(test)]
 mod tests {
+
+    fn out_ref(name: &str, sha: &str) -> AttachmentRef {
+        AttachmentRef { uri: format!("blob:sha256:{sha}"), name: name.into(), mime: "text/plain".into(), size: 9, sha256: sha.into() }
+    }
+
+    #[test]
+    fn bound_refs_come_first_on_success_and_survive_a_store_failure() {
+        let bound = vec![out_ref("output.txt", "aa")];
+        let rows = vec![kubeclaw_store::attachment::BlobRow {
+            channel_instance_id: "chan-1".into(),
+            sha256: "bb".into(),
+            mime: "image/png".into(),
+            size: 3,
+        }];
+        let names: HashMap<String, String> = HashMap::from([("bb".to_string(), "chart.png".to_string())]);
+        // success: the bound ref first, then the stored delivery, named from `names`
+        let ok = turn_output_after_store(Ok(rows), "reply".into(), bound.clone(), vec![], &names, 1);
+        let order: Vec<&str> = ok.rich.attachments.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(order, vec!["output.txt", "chart.png"], "bound refs first");
+        assert_eq!(ok.text, "reply");
+        // the store failed: the bound ref (no bytes, no store call) is still delivered, with the fixed note on the text
+        let failed = turn_output_after_store(Err(anyhow::anyhow!("db down")), "reply".into(), bound.clone(), vec![], &names, 1);
+        assert_eq!(failed.rich.attachments, bound, "the store-failure branch keeps the bound refs");
+        assert!(failed.text.starts_with("reply\n\n") && failed.text.len() > "reply\n\n".len(), "{}", failed.text);
+        // positive control: nothing bound and a failed store delivers no refs at all (the old behaviour)
+        let none = turn_output_after_store(Err(anyhow::anyhow!("db down")), String::new(), vec![], vec![], &names, 2);
+        assert!(none.rich.attachments.is_empty());
+    }
     use super::*;
 
     #[test]

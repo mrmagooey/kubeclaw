@@ -577,6 +577,23 @@ fn append_note(text: &str, note: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_task_output_ref_becomes_the_not_shown_note_when_the_channel_does_not_declare_attachments() {
+        let r = kubeclaw_proto::channel::AttachmentRef {
+            uri: "blob:sha256:aa".into(),
+            name: "output.txt".into(),
+            mime: "text/plain".into(),
+            size: 9,
+            sha256: "aa".into(),
+        };
+        let end = OutboundEnd { turn_id: "t".into(), text: "scan done".into(), attachments: vec![r.clone()], ..Default::default() };
+        let stripped = apply_features(end.clone(), &features()); // attachments: false
+        assert!(stripped.attachments.is_empty());
+        assert!(stripped.text.starts_with("scan done\n\n") && stripped.text.ends_with(&no_attachments_note(1)), "{}", stripped.text);
+        let kept = apply_features(end, &Features { attachments: true, ..features() });
+        assert_eq!(kept.attachments, vec![r], "positive control: a declaring channel gets the ref");
+    }
     use super::*;
     use kubeclaw_proto::channel::{coordinator_msg::Payload as CoordinatorPayload, Features};
     use tokio::sync::mpsc;

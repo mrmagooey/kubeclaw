@@ -1155,6 +1155,11 @@ pub struct OutputFlip<'a> {
 /// wrong conversation inserts nothing. `output` is the sha the caller read; `None` means the caller saw no output, and a row that
 /// has one is then `AlreadyHandled`. A `Some` with `bind` also binds the blob to the synthetic assistant message, in the same
 /// transaction.
+///
+/// `AlreadyHandled` has TWO meanings and the caller must not treat it as final delivery: the row was already delivered (or is
+/// not this conversation's), OR the row is still `pending` but its output differs from `output.sha256` (finished, erased or
+/// replaced since the read). Nothing is persisted in either case; the caller re-reads the row and defers it only if it is
+/// still pending.
 pub async fn inject_result(
     pool: &PgPool,
     id: TaskId,

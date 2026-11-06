@@ -13,6 +13,7 @@ use std::collections::{BTreeSet, HashMap};
 use unicode_normalization::UnicodeNormalization;
 
 use base64::Engine;
+use kubeclaw_proto::channel::AttachmentRef;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -111,6 +112,9 @@ pub struct TurnRichState {
     inbound_documents: Vec<(String, u64)>,
     attachment_reads: usize,
     links: Vec<ConsultedLink>,
+    /// Refs to blobs ALREADY bound to the conversation (a task's finished output): sent by reference, first on the End. They take
+    /// attachment slots but hold no bytes, so they do not count against `MAX_TURN_ATTACHMENT_BYTES`.
+    bound: Vec<AttachmentRef>,
     /// Name of the resource block being normalised; consumed by the next delivery, cleared after the block.
     name_hint: Option<String>,
 }
@@ -137,8 +141,14 @@ impl TurnRichState {
     pub fn attachment_reads(&self) -> usize {
         self.attachment_reads
     }
-    pub fn into_parts(self) -> (Vec<OutboundBlob>, Vec<ConsultedLink>) {
-        (self.deliveries, self.links)
+    pub fn bound(&self) -> &[AttachmentRef] {
+        &self.bound
+    }
+    pub fn set_bound(&mut self, bound: Vec<AttachmentRef>) {
+        self.bound = bound;
+    }
+    pub fn into_parts(self) -> (Vec<OutboundBlob>, Vec<ConsultedLink>, Vec<AttachmentRef>) {
+        (self.deliveries, self.links, self.bound)
     }
 
     /// `false` = refused by a cap (state unchanged). A repeat of bytes already
@@ -149,7 +159,7 @@ impl TurnRichState {
         if self.deliveries.iter().any(|d| d.sha256 == sha256) {
             return true;
         }
-        if self.deliveries.len() >= MAX_TURN_ATTACHMENTS
+        if self.deliveries.len() + self.bound.len() >= MAX_TURN_ATTACHMENTS
             || self.delivery_bytes + bytes.len() > MAX_TURN_ATTACHMENT_BYTES
         {
             return false;
@@ -785,6 +795,38 @@ pub fn wrap_non_mcp(v: Value) -> Value {
 
 #[cfg(test)]
 mod tests {
+
+    fn bound_ref(name: &str) -> kubeclaw_proto::channel::AttachmentRef {
+        kubeclaw_proto::channel::AttachmentRef {
+            uri: "blob:sha256:aa".into(),
+            name: name.into(),
+            mime: "text/plain".into(),
+            size: 9,
+            sha256: "aa".into(),
+        }
+    }
+
+    #[test]
+    fn a_bound_ref_takes_one_attachment_slot_and_no_bytes_and_comes_back_from_into_parts() {
+        let mut s = TurnRichState::default();
+        s.set_bound(vec![bound_ref("output.txt")]);
+        // nine more fit (ten slots in all), the tenth delivery does not
+        for i in 0..MAX_TURN_ATTACHMENTS - 1 {
+            assert!(s.add_delivery("image/png", &[i as u8, 1, 2]), "delivery {i}");
+        }
+        assert!(!s.add_delivery("image/png", &[250, 251]), "the bound ref counted against the slots");
+        // positive control: without a bound ref the same tenth delivery is accepted
+        let mut free = TurnRichState::default();
+        for i in 0..MAX_TURN_ATTACHMENTS {
+            assert!(free.add_delivery("image/png", &[i as u8, 1, 2]));
+        }
+        // a bound ref holds no bytes: one delivery of the whole 10 MiB byte budget still fits
+        let mut big = TurnRichState::default();
+        big.set_bound(vec![bound_ref("output.txt")]);
+        assert!(big.add_delivery("application/pdf", &vec![7u8; MAX_TURN_ATTACHMENT_BYTES]));
+        let (blobs, _links, bound) = s.into_parts();
+        assert_eq!((blobs.len(), bound.len(), bound[0].name.as_str()), (MAX_TURN_ATTACHMENTS - 1, 1, "output.txt"));
+    }
     #[test]
     fn is_format_char_covers_the_less_common_cf_ranges() {
         for cp in [0x0890u32, 0x0891, 0x110CD, 0x13430, 0x1343F, 0x200B, 0x202E] {
