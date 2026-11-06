@@ -3,6 +3,7 @@
 330.00 capability_composition 27
 310.00 identity 6
 295.00 task_complete_hook 9
+286.00 task_progress_output 6
 231.00 device_identity 10
 209.00 hook_extensions 4
 196.00 workload_identity 8
@@ -115,3 +116,4 @@
 1.00 docs_attachment_handles 6
 1.00 docs_small_interface_items 4
 1.00 docs_hook_notices 5
+1.00 docs_task_progress_output 4

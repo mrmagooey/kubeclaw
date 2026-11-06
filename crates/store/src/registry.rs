@@ -167,11 +167,34 @@ pub fn identity_claims_from_db(
     }
 }
 
-/// A tool's `background: { deadline_seconds }` declaration (G5c): the tool always runs as a detached Job.
+/// A tool's `background: { deadline_seconds, reporting? }` declaration (G5c; `reporting`:
+/// docs/specs/2026-10-30-v2-task-progress-and-output.md 4.1): the tool always runs as a detached Job. `reporting` lets the Job post
+/// progress notes and spill a large final output through the workload gateway; it is omitted from JSON when false so a plain
+/// declaration serialises exactly as before.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct BackgroundDecl {
     pub deadline_seconds: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reporting: bool,
+}
+
+/// The folded `background` column (`{"deadline_seconds": n, "reporting": bool}` or NULL; see `TOOL_COLUMNS`). A deadline outside
+/// `u32` (a hand edit past the table CHECK) is loud and ignores the whole declaration, never "foreground by luck".
+pub fn background_from_db(tool: &str, v: Option<serde_json::Value>) -> Option<BackgroundDecl> {
+    let v = v?;
+    let reporting = v.get("reporting").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    let deadline = v
+        .get("deadline_seconds")
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|d| u32::try_from(d).ok());
+    match deadline {
+        Some(deadline_seconds) => Some(BackgroundDecl { deadline_seconds, reporting }),
+        None => {
+            tracing::warn!(tool = ?tool, value = %v, "a tool row carries an out-of-range background declaration; ignoring it");
+            None
+        }
+    }
 }
 
 /// A tool's `run_as: { uid, gid }` declaration (docs/specs/2026-10-27-v2-tool-pod-small.md M1): the non-root ids the
@@ -455,8 +478,8 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
             .await?;
     sqlx::query(
         "INSERT INTO tool_manifest
-            (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds, user_services, requires_approval, scratch_mib, run_as_uid, run_as_gid, shm_mib)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+            (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds, user_services, requires_approval, scratch_mib, run_as_uid, run_as_gid, shm_mib, background_reporting)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
          ON CONFLICT (name) DO UPDATE SET
             image = EXCLUDED.image, description = EXCLUDED.description,
             args_json_schema = EXCLUDED.args_json_schema, credentials = EXCLUDED.credentials,
@@ -466,7 +489,8 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
             background_deadline_seconds = EXCLUDED.background_deadline_seconds,
             user_services = EXCLUDED.user_services, requires_approval = EXCLUDED.requires_approval,
             scratch_mib = EXCLUDED.scratch_mib, run_as_uid = EXCLUDED.run_as_uid,
-            run_as_gid = EXCLUDED.run_as_gid, shm_mib = EXCLUDED.shm_mib",
+            run_as_gid = EXCLUDED.run_as_gid, shm_mib = EXCLUDED.shm_mib,
+            background_reporting = EXCLUDED.background_reporting",
     )
     .bind(&m.name)
     .bind(&m.image)
@@ -485,6 +509,7 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
     .bind(m.run_as.map(|r| i32::try_from(r.uid)).transpose()?)
     .bind(m.run_as.map(|r| i32::try_from(r.gid)).transpose()?)
     .bind(m.shm_mib.map(i32::try_from).transpose()?)
+    .bind(m.background.map(|b| b.reporting).unwrap_or(false))
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -511,7 +536,7 @@ type ToolRow = (
     bool,
     serde_json::Value,
     Option<serde_json::Value>,
-    Option<i32>,
+    Option<serde_json::Value>,
     bool,
     bool,
     Option<i32>,
@@ -531,7 +556,7 @@ fn tool_from_row(row: ToolRow) -> ToolManifest {
         needs_workspace,
         uses,
         identity_claims,
-        background_deadline_seconds,
+        background,
         user_services,
         requires_approval,
         scratch_mib,
@@ -540,14 +565,7 @@ fn tool_from_row(row: ToolRow) -> ToolManifest {
     ) = row;
     let uses = uses_from_db("tool", &name, uses);
     let identity_claims = identity_claims_from_db("tool", &name, identity_claims);
-    // The table CHECK keeps this in range; a value that is not (a hand edit) is loud, never silently "foreground".
-    let background = background_deadline_seconds.and_then(|d| match u32::try_from(d) {
-        Ok(deadline_seconds) => Some(BackgroundDecl { deadline_seconds }),
-        Err(_) => {
-            tracing::warn!(tool = ?name, value = d, "a tool row carries an out-of-range background_deadline_seconds; ignoring the declaration");
-            None
-        }
-    });
+    let background = background_from_db(&name, background);
     // The table CHECK keeps this in 1..=65536; a value that is not (a hand edit) is loud, never silently the default.
     let scratch_mib = scratch_mib.and_then(|n| match u32::try_from(n) {
         Ok(v) => Some(v),
@@ -585,10 +603,11 @@ fn tool_from_row(row: ToolRow) -> ToolManifest {
     }
 }
 
-// run_as_uid and run_as_gid are folded into one jsonb value: the 14 existing columns plus 2 would reach sqlx's 16-tuple
-// limit, so the fold keeps `ToolRow` at 16.
+// run_as_uid and run_as_gid are folded into one jsonb value, as are the background pair: 14 columns plus the two extra ones
+// reach sqlx's 16-tuple limit, so the folds keep `ToolRow` at 16.
 const TOOL_COLUMNS: &str =
-    "name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds, user_services, requires_approval, scratch_mib, \
+    "name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, \
+     CASE WHEN background_deadline_seconds IS NULL THEN NULL ELSE jsonb_build_object('deadline_seconds', background_deadline_seconds, 'reporting', background_reporting) END AS background, user_services, requires_approval, scratch_mib, \
      CASE WHEN run_as_uid IS NULL THEN NULL ELSE jsonb_build_object('uid', run_as_uid, 'gid', run_as_gid) END AS run_as, shm_mib";
 
 pub async fn get_tool(pool: &PgPool, name: &str) -> anyhow::Result<Option<ToolManifest>> {

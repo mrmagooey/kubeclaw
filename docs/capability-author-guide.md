@@ -852,7 +852,7 @@ POST <gateway route>/v1/tasks/<external_id>/progress
 {"note": "indexing 3 of 12"}
 ```
 
-The note is free text of 1 to 200 characters after trimming, with no control characters (no newline, tab or ANSI) and no line or paragraph separators. The latest note replaces the previous one; there is no history, percentage, stage or partial result. At most one update is accepted per task every 10 seconds, and the body may not exceed 4 KiB (a larger body is 413). The note is kept after the task ends. The coordinator checks your token BEFORE it reads the body. There is no progress for tool Jobs: a Job has no reporting channel.
+The note is free text of 1 to 200 characters after trimming, with no control characters (no newline, tab or ANSI) and no line or paragraph separators. The latest note replaces the previous one; there is no history, percentage, stage or partial result. At most one update is accepted per task every 10 seconds, and the body may not exceed 4 KiB (a larger body is 413). The note is kept after the task ends. The coordinator checks your token BEFORE it reads the body. A tool Job reports through `background.reporting` instead: see the [tool author guide](tool-author-guide.md#reporting-progress-and-large-output-backgroundreporting) (capability progress is unchanged).
 
 | Answer | Meaning | What to do |
 |---|---|---|
@@ -879,7 +879,7 @@ reaches the model), then the model's text is cut to 16 000 characters (`[truncat
 Attachments with the `user` audience are delivered with the follow-up reply under the usual rules (section 5e).
 Treat your own output as untrusted: do not put secrets in it.
 
-`kubeclaw/list_tasks` shows the model `progress` and `progress_at` for each task: your last note and when you wrote it (`null` if you never did, and always `null` for a tool Job). It is shown unframed and clipped, like the task description: treat it as text you are placing in front of the model, and never put secrets or instructions in it. A note never wakes the model or the user; it is read only when the model lists tasks.
+`kubeclaw/list_tasks` shows the model `progress` and `progress_at` for each task: your last note and when you wrote it (`null` if you never did, and `null` for a tool Job unless the tool declares `background.reporting`: see the [tool author guide](tool-author-guide.md#reporting-progress-and-large-output-backgroundreporting)). It is shown unframed and clipped, like the task description: treat it as text you are placing in front of the model, and never put secrets or instructions in it. A note never wakes the model or the user; it is read only when the model lists tasks.
 
 ### LLM access during a task, as the user
 

@@ -41,3 +41,4 @@ harness_decisions
 standing_probe_pods
 docs_test_speed
 docs_hook_notices
+docs_task_progress_output

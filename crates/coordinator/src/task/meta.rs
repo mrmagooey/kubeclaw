@@ -19,6 +19,7 @@ pub enum MetaError {
     Deadline,
     Description,
     ReservedPrefix,
+    ReservedId,
 }
 
 impl MetaError {
@@ -29,6 +30,7 @@ impl MetaError {
             MetaError::Deadline => "deadline_seconds",
             MetaError::Description => "description",
             MetaError::ReservedPrefix => "external_id (the job: prefix is reserved)",
+            MetaError::ReservedId => "external_id (the self id is reserved)",
         }
     }
 }
@@ -53,6 +55,10 @@ pub fn parse_task_meta(meta: &Value) -> Result<Option<TaskMeta>, MetaError> {
         .starts_with(kubeclaw_store::task::JOB_KEY_PREFIX)
     {
         return Err(MetaError::ReservedPrefix);
+    }
+    // `self` is the Job-side route segment (POST /v1/tasks/self/...): a capability task with that id could never report progress.
+    if external_id.eq_ignore_ascii_case("self") {
+        return Err(MetaError::ReservedId);
     }
     // `as_u64` is None for a float (even `60.0`), a string, a negative number and null.
     let deadline_seconds = obj
@@ -155,6 +161,23 @@ mod tests {
             MetaError::ReservedPrefix.rule(),
             "external_id (the job: prefix is reserved)"
         );
+    }
+
+    #[test]
+    fn parse_task_meta_reserves_self_case_insensitively_and_keeps_near_misses() {
+        for bad in ["self", "SELF", "Self", "sElF"] {
+            assert_eq!(
+                parse_task_meta(&meta(json!(bad), json!(60), json!("d"))),
+                Err(MetaError::ReservedId),
+                "{bad}"
+            );
+        }
+        for ok in ["selfie", "self-1", "myself", "self.x", "self:1", "elf", "sel", "1self"] {
+            assert!(parse_task_meta(&meta(json!(ok), json!(60), json!("d"))).unwrap().is_some(), "{ok}");
+        }
+        assert_eq!(MetaError::ReservedId.rule(), "external_id (the self id is reserved)");
+        // an id invalid for another reason keeps its own rule (the reserved check runs after validity)
+        assert_eq!(parse_task_meta(&meta(json!("self x"), json!(60), json!("d"))), Err(MetaError::ExternalId));
     }
 
     #[test]

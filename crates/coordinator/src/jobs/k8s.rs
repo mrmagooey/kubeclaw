@@ -524,7 +524,8 @@ const LLM_DELEGATION_ENV: &str = "ANTHROPIC_API_KEY";
 const OPERATION_DELEGATION_ENV: &str = "KUBECLAW_DELEGATION_TOKEN";
 const EMBEDDINGS_BASE_URL_ENV: &str = "KUBECLAW_EMBEDDINGS_BASE_URL";
 const CHAT_BASE_URL_ENV: &str = "KUBECLAW_CHAT_BASE_URL";
-/// The gateway root for a `uses.attachments` tool (`GET /v1/attachments/:handle`).
+/// The gateway root for a tool that declares uses.attachments or background.reporting (GET /v1/attachments/:handle,
+/// POST /v1/tasks/self/*).
 const GATEWAY_URL_ENV: &str = "KUBECLAW_GATEWAY_URL";
 /// The gateway entry's `base_url_envs` key whose value is the gateway base URL (spec R2).
 const GATEWAY_BASE_URL_KEY: &str = "ANTHROPIC_BASE_URL";
@@ -537,16 +538,16 @@ fn delegation_env(name: &str, secret: &str) -> serde_json::Value {
     })
 }
 
-/// The gateway base URL for a tool declaring `uses.<uses_key>` (embeddings or chat), WITHOUT
+/// The gateway base URL for a tool declaring `declared` (the full label: `uses.embeddings`, `background.reporting`, ...), WITHOUT
 /// folding the entry's other env keys (an embeddings- or chat-only tool must not receive
 /// `ANTHROPIC_BASE_URL`).
-fn gateway_operation_base_url(catalog: &Catalog, uses_key: &str) -> anyhow::Result<String> {
+fn gateway_operation_base_url(catalog: &Catalog, declared: &str) -> anyhow::Result<String> {
     catalog
         .entries
         .iter()
         .find(|e| e.id == GATEWAY_CATALOG_ID)
         .with_context(|| {
-            format!("tool declares uses.{uses_key} but the catalog has no 'kubeclaw-gateway' entry")
+            format!("tool declares {declared} but the catalog has no 'kubeclaw-gateway' entry")
         })?
         .base_url_envs
         .get(GATEWAY_BASE_URL_KEY)
@@ -788,7 +789,7 @@ pub fn build_job_spec_with(
         if tool.uses.llm {
             env.push(delegation_env(LLM_DELEGATION_ENV, token_secret_name));
         }
-        if tool.uses.embeddings || tool.uses.chat || tool.uses.attachments {
+        if tool.uses.embeddings || tool.uses.chat || tool.uses.attachments || tool.background_reporting {
             env.push(delegation_env(OPERATION_DELEGATION_ENV, token_secret_name));
         }
     }
@@ -1115,8 +1116,9 @@ pub(crate) fn log_read_to_result(
     read: Result<String, kube::Error>,
 ) -> anyhow::Result<JobResult> {
     use crate::task::background_text::{TOOL_COULD_NOT_BE_RUN, TOOL_OUTPUT_TOO_LARGE};
+    // The process's own exit code, so exit 0 with an unusable log can be told from a crash (spec 4.6).
     let too_large = || JobResult::Error {
-        exit_code: 1,
+        exit_code,
         stderr_tail: TOOL_OUTPUT_TOO_LARGE.to_string(),
     };
     match read {
@@ -1408,16 +1410,20 @@ impl K8sJobRunner {
                 "env var '{reserved}' is reserved for the delegation token or the gateway URL but a catalog entry's base_url_envs sets it"
             );
         }
-        // A `uses.embeddings` / `uses.chat` / `uses.attachments` tool gets the gateway base URL (computed, not folded).
-        for (declared, key, env_name) in [
-            (tool.uses.embeddings, "embeddings", EMBEDDINGS_BASE_URL_ENV),
-            (tool.uses.chat, "chat", CHAT_BASE_URL_ENV),
-            (tool.uses.attachments, "attachments", GATEWAY_URL_ENV),
+        // A `uses.embeddings` / `uses.chat` / `uses.attachments` tool, or one declaring `background.reporting`, gets the gateway
+        // base URL (computed, not folded). The labels are the declaration as the author wrote it; the first missing-entry text
+        // wins, so a tool declaring both attachments and reporting reads the `uses.attachments` text, and its single URL is
+        // inserted once.
+        for (declared, label, env_name) in [
+            (tool.uses.embeddings, "uses.embeddings", EMBEDDINGS_BASE_URL_ENV),
+            (tool.uses.chat, "uses.chat", CHAT_BASE_URL_ENV),
+            (tool.uses.attachments, "uses.attachments", GATEWAY_URL_ENV),
+            (tool.background_reporting, "background.reporting", GATEWAY_URL_ENV),
         ] {
             if declared {
                 base_url_envs.insert(
                     env_name.to_string(),
-                    gateway_operation_base_url(&self.catalog, key)?,
+                    gateway_operation_base_url(&self.catalog, label)?,
                 );
             }
         }
@@ -2367,6 +2373,7 @@ mod spec_tests {
             needs_workspace: false,
             identity_claims: None,
             background_deadline_seconds: None,
+            background_reporting: false,
             scratch_mib: None,
             run_as: None,
             shm_mib: None,
@@ -2473,6 +2480,33 @@ mod spec_tests {
             ..Default::default()
         };
         t
+    }
+
+    #[test]
+    fn a_reporting_only_tool_gets_the_delegation_token_by_secret_ref_and_a_plain_tool_with_a_mounted_token_does_not() {
+        let env_of = |t: &ToolManifestRow| {
+            spec_json(t, &BTreeMap::new(), true, false)["spec"]["template"]["spec"]["containers"][0]["env"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let mut reporting = tool();
+        reporting.background_deadline_seconds = Some(60);
+        reporting.background_reporting = true;
+        let env = env_of(&reporting);
+        let tok: Vec<_> = env.iter().filter(|e| e["name"] == "KUBECLAW_DELEGATION_TOKEN").collect();
+        assert_eq!(tok.len(), 1, "exactly one token entry: {env:?}");
+        assert_eq!(tok[0]["valueFrom"]["secretKeyRef"]["key"], "delegation");
+        assert!(tok[0].get("value").is_none(), "never a literal");
+        assert!(!env.iter().any(|e| e["name"] == "ANTHROPIC_API_KEY"), "no LLM env for a reporting-only tool");
+        // control: the same tool WITHOUT reporting (and no uses) has no token entry even with a mounted file
+        let mut plain = reporting.clone();
+        plain.background_reporting = false;
+        assert!(!env_of(&plain).iter().any(|e| e["name"] == "KUBECLAW_DELEGATION_TOKEN"));
+        // with uses.attachments too: still ONE entry
+        let mut both = reporting.clone();
+        both.uses.attachments = true;
+        assert_eq!(env_of(&both).iter().filter(|e| e["name"] == "KUBECLAW_DELEGATION_TOKEN").count(), 1);
     }
 
     /// Spec §3.9 (embeddings and chat alike): `uses.<op>` => KUBECLAW_DELEGATION_TOKEN by
@@ -4940,6 +4974,7 @@ mod workspace_failed_tests {
             needs_workspace: true,
             identity_claims: None,
             background_deadline_seconds: None,
+            background_reporting: false,
             scratch_mib: None,
             run_as: None,
             shm_mib: None,
@@ -5006,6 +5041,7 @@ mod tool_job_failed_tests {
             needs_workspace: false,
             identity_claims: None,
             background_deadline_seconds: None,
+            background_reporting: false,
             scratch_mib: None,
             run_as: None,
             shm_mib: None,
@@ -5120,6 +5156,7 @@ mod mock_apiserver_tests {
             needs_workspace: false,
             identity_claims: None,
             background_deadline_seconds: None,
+            background_reporting: false,
             scratch_mib: None,
             run_as: None,
             shm_mib: None,
@@ -5734,12 +5771,12 @@ mod mock_apiserver_tests {
                         .await,
                 );
                 assert_eq!(calls.load(Ordering::SeqCst), 0, "{op}: no Secret create");
-                let err = gateway_operation_base_url(&catalog, op)
+                let err = gateway_operation_base_url(&catalog, &format!("uses.{op}"))
                     .unwrap_err()
                     .to_string();
                 assert!(err.contains("kubeclaw-gateway"), "{err}");
             }
-            let err = gateway_operation_base_url(&Catalog { entries: vec![] }, op)
+            let err = gateway_operation_base_url(&Catalog { entries: vec![] }, &format!("uses.{op}"))
                 .unwrap_err()
                 .to_string();
             assert!(err.contains(&format!("uses.{op}")), "{err}");
@@ -5764,10 +5801,38 @@ mod mock_apiserver_tests {
                 "{op}: control reaches Job create"
             );
             assert_eq!(
-                gateway_operation_base_url(&gateway_catalog(), op).unwrap(),
+                gateway_operation_base_url(&gateway_catalog(), &format!("uses.{op}")).unwrap(),
                 "http://b/kubeclaw-gateway"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn background_reporting_adds_the_gateway_url_only_and_names_itself_when_the_entry_is_missing() {
+        let (client, _) = mock_client(vec![]);
+        let runner = runner_with_catalog(client, gateway_catalog());
+        let mut t = tool();
+        t.background_deadline_seconds = Some(60);
+        t.background_reporting = true;
+        let envs = runner.resolved_envs(&t, &ServiceGrant::default()).unwrap();
+        assert_eq!(envs.get("KUBECLAW_GATEWAY_URL").map(String::as_str), Some("http://b/kubeclaw-gateway"));
+        for other in ["KUBECLAW_EMBEDDINGS_BASE_URL", "KUBECLAW_CHAT_BASE_URL", "ANTHROPIC_BASE_URL"] {
+            assert!(!envs.contains_key(other), "{other}: reporting alone adds only the gateway URL");
+        }
+        // control: a plain tool gets none
+        assert!(!runner.resolved_envs(&tool(), &ServiceGrant::default()).unwrap().contains_key("KUBECLAW_GATEWAY_URL"));
+        // missing entry: the reporting text; with uses.attachments declared too, the attachments text wins (checked first)
+        let (client, _) = mock_client(vec![]);
+        let empty = runner_with_catalog(client, Catalog { entries: vec![] });
+        let err = empty.resolved_envs(&t, &ServiceGrant::default()).unwrap_err().to_string();
+        assert_eq!(err, "tool declares background.reporting but the catalog has no 'kubeclaw-gateway' entry");
+        t.uses.attachments = true;
+        let err = empty.resolved_envs(&t, &ServiceGrant::default()).unwrap_err().to_string();
+        assert!(err.contains("uses.attachments"), "{err}");
+        // both declared with the entry present: ONE url (the map insert is idempotent)
+        let (client, _) = mock_client(vec![]);
+        let both = runner_with_catalog(client, gateway_catalog()).resolved_envs(&t, &ServiceGrant::default()).unwrap();
+        assert_eq!(both.get("KUBECLAW_GATEWAY_URL").map(String::as_str), Some("http://b/kubeclaw-gateway"));
     }
 
     /// A9: the Job env wires `ANTHROPIC_API_KEY` to the delegation Secret by
@@ -5972,6 +6037,7 @@ mod background_tests {
             needs_workspace: false,
             identity_claims: None,
             background_deadline_seconds: Some(14_400),
+            background_reporting: false,
             scratch_mib: None,
             run_as: None,
             shm_mib: None,
@@ -6729,7 +6795,7 @@ mod background_tests {
         assert_eq!(
             log_read_to_result(0, Some("Completed"), Ok(over)).unwrap(),
             JobResult::Error {
-                exit_code: 1,
+                exit_code: 0,
                 stderr_tail: "tool output too large".into()
             },
             "8 MiB + 1 byte"
@@ -6740,7 +6806,7 @@ mod background_tests {
         let e = kube::Error::FromUtf8(String::from_utf8(cut).unwrap_err());
         assert_eq!(
             log_read_to_result(0, None, Err(e)).unwrap(),
-            JobResult::Error { exit_code: 1, stderr_tail: "tool output too large".into() },
+            JobResult::Error { exit_code: 0, stderr_tail: "tool output too large".into() },
             "a truncated oversized log is too large, never an 'invalid UTF-8' success-looking error"
         );
         // A genuinely invalid short log is a definitive error carrying the container's own exit code.
@@ -6752,6 +6818,24 @@ mod background_tests {
                 stderr_tail: "tool output was not valid UTF-8".into()
             }
         );
+        // A non-zero exit keeps its real code in the too-large arms (spec 4.6): `tool exited 3: tool output too large`.
+        let over = "x".repeat(BACKGROUND_LOG_LIMIT_BYTES + 1);
+        assert_eq!(
+            log_read_to_result(3, None, Ok(over)).unwrap(),
+            JobResult::Error { exit_code: 3, stderr_tail: "tool output too large".into() }
+        );
+        let mut cut = vec![b'x'; BACKGROUND_LOG_LIMIT_BYTES];
+        cut.push(0xC3);
+        let e = kube::Error::FromUtf8(String::from_utf8(cut).unwrap_err());
+        assert_eq!(
+            log_read_to_result(137, Some("OOMKilled"), Err(e)).unwrap(),
+            JobResult::Error { exit_code: 137, stderr_tail: "tool output too large".into() }
+        );
+        // the 404 arm is NOT a process result: it keeps the fixed placeholder 1
+        assert!(matches!(
+            log_read_to_result(0, None, Err(api_err(404))).unwrap(),
+            JobResult::Error { exit_code: 1, .. }
+        ));
     }
 
     #[test]

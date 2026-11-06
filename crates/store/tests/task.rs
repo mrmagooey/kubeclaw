@@ -756,7 +756,7 @@ async fn inject_result_is_atomic_exactly_once_and_nulls_the_content() {
     assert!(row.result_content.is_some());
     let asst = json!([{"type":"tool_use","id":"toolu_task_x","name":"kubeclaw/task_result","input":{"task_id": row.id.0}}]);
     let tool = json!([{"type":"tool_result","tool_use_id":"toolu_task_x","content":"framed","is_error":false}]);
-    match task::inject_result(&w.pool, row.id, w.conv, &asst, &tool)
+    match task::inject_result(&w.pool, row.id, w.conv, &asst, &tool, None)
         .await
         .unwrap()
     {
@@ -787,7 +787,7 @@ async fn inject_result_is_atomic_exactly_once_and_nulls_the_content() {
     );
     // Exactly once: the second attempt adds nothing.
     assert!(matches!(
-        task::inject_result(&w.pool, row.id, w.conv, &asst, &tool)
+        task::inject_result(&w.pool, row.id, w.conv, &asst, &tool, None)
             .await
             .unwrap(),
         InjectOutcome::AlreadyHandled
@@ -810,7 +810,7 @@ async fn inject_result_is_atomic_exactly_once_and_nulls_the_content() {
         .id;
     let wrong = ConversationId(uuid::Uuid::new_v4());
     assert!(matches!(
-        task::inject_result(&w.pool, id2, wrong, &asst, &tool)
+        task::inject_result(&w.pool, id2, wrong, &asst, &tool, None)
             .await
             .unwrap(),
         InjectOutcome::AlreadyHandled
@@ -1187,7 +1187,7 @@ async fn the_delivery_queue_read_carries_no_result_content_and_the_content_is_lo
     let a = json!([{"type": "tool_use", "id": "t", "name": "n", "input": {}}]);
     let t = json!([{"type": "tool_result", "tool_use_id": "t", "content": "r"}]);
     assert!(matches!(
-        task::inject_result(&w.pool, row.id, w.conv, &a, &t)
+        task::inject_result(&w.pool, row.id, w.conv, &a, &t, None)
             .await
             .unwrap(),
         InjectOutcome::Injected { .. }

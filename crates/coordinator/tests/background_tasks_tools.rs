@@ -641,3 +641,32 @@ async fn list_tasks_does_not_show_another_conversations_progress() {
     assert!(!v.to_string().contains("SECRET NOTE"), "{v}");
     assert_eq!(v["tasks"].as_array().unwrap().len(), 1);
 }
+#[tokio::test]
+async fn list_tasks_shows_a_job_tasks_progress_note_as_the_self_route_records_it() {
+    let t = world().await;
+    let job_id = uuid::Uuid::new_v4();
+    let ext = task::job_external_id(job_id);
+    match task::create_task(
+        &t.pool,
+        &task::NewTask {
+            source: "job", id: Some(job_id), global_cap: Some(100), capability: "scan", external_id: &ext, principal: t.alice,
+            channel_instance: "chan-1", conversation_ref: "c1", conversation_id: t.conv.0, origin_turn_id: "turn-1",
+            description: "background tool scan", deadline_seconds: 3600, refuse: None, origin_tool: None,
+        },
+    )
+    .await
+    .unwrap()
+    {
+        task::CreateOutcome::Created(_) => {}
+        other => panic!("{other:?}"),
+    }
+    // exactly the call `POST /v1/tasks/self/progress` makes (source "job", the tool name, the job's external id)
+    match task::record_progress(&t.pool, "job", "scan", &ext, "scanned 3 of 12").await.unwrap() {
+        task::ProgressOutcome::Recorded(_) => {}
+        other => panic!("{other:?}"),
+    }
+    let v = ListTasksBuiltin::new(t.pool.clone()).call(&ctx_for(t.alice, "c1", t.conv), json!({}), META).await.unwrap();
+    let x = v["tasks"].as_array().unwrap().iter().find(|x| x["id"] == job_id.to_string()).expect("the job is listed").clone();
+    assert_eq!(x["progress"], "scanned 3 of 12", "{x}");
+    assert!(x["progress_at"].as_str().is_some(), "{x}");
+}

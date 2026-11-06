@@ -58,7 +58,7 @@ Schema: `crates/proto/schemas/manifest-tool.schema.json`. Required: `name` (`^[a
 2. The tool result is immediately `task <id> started: background tool <name>` and the turn goes on (the model normally
    tells the user it started something).
 3. The Job runs for at most the effective deadline. `kubeclaw/list_tasks` shows it (`source: "job"`,
-   `capability: "<tool name>"`) and `kubeclaw/cancel_task` stops it. For a Job it shows `progress: null`: Jobs have no reporting channel, so a Job cannot report progress.
+   `capability: "<tool name>"`) and `kubeclaw/cancel_task` stops it. For a Job it shows `progress: null` unless the tool declares `background.reporting` (below) and has posted a note.
 4. When the Job finishes, ONE follow-up turn is delivered into the same conversation. The tool output is framed:
 
    ```
@@ -86,6 +86,40 @@ The tool name is also used as a Kubernetes label value. A name that is not a val
 is longer than 63 characters) is accepted by the schema but refused by the apiserver when the Job is created. The call
 itself still answers `task <id> started`; the TASK then fails, and the follow-up carries
 `tool exited 1: the tool could not be run`. Use short names that start with a letter.
+
+### Reporting progress and large output (`background.reporting`)
+
+```json
+"background": {"deadline_seconds": 14400, "reporting": true}
+```
+
+`reporting` is an optional boolean, default `false`, and is only valid next to `deadline_seconds`. With `true` the Job receives
+`KUBECLAW_GATEWAY_URL` and `KUBECLAW_DELEGATION_TOKEN` even when the manifest declares no `uses.*`, and may call three routes with the header
+`x-kubeclaw-delegation: $KUBECLAW_DELEGATION_TOKEN`. A Job can touch only its own task. The operator's `kubeclaw-gateway` catalog entry must exist, or the Job cannot be started.
+
+| Route | Body | Answers |
+|---|---|---|
+| `POST $KUBECLAW_GATEWAY_URL/v1/tasks/self/progress` | `{"note": "<1 to 200 characters, no control characters>"}`, at most 4 KiB | `200 {"status":"recorded"}`; `429 task_progress_rate_limited` with `Retry-After` (one note per 10 seconds); `400`; `413` |
+| `POST $KUBECLAW_GATEWAY_URL/v1/tasks/self/output?offset=<n>` | one chunk, `Content-Type: text/plain; charset=utf-8`, 1 byte to 4 MiB | `200 {"status":"staged","size":<bytes staged>}`; `409` with `"code":"offset_mismatch"` and `size`; `409 {"code":"already_finished"}`; `413 output_too_large` or `request_too_large`; `503 output_busy`; `400` |
+| `POST $KUBECLAW_GATEWAY_URL/v1/tasks/self/output/finish` | none | `200 {"status":"finished","size":<bytes>,"sha256":"<hex>"}`; `400 {"code":"empty_output"}` or `{"code":"output_not_utf8"}` (staging is reset: start again at offset 0); `409 {"code":"already_finished"}`; `503 output_busy` |
+
+`kubeclaw/list_tasks` shows the last progress note as `progress` and `progress_at` (text the tool chose, not instructions).
+
+The output is **final, once, at the end**: there is no partial-result streaming. Send it in chunks of at most 4 MiB per chunk, in order, each with the `offset` of its first byte
+(the bytes already sent). The total may reach `KUBECLAW_TASK_OUTPUT_MAX_BYTES` (default 32 MiB, at most 64 MiB); one more byte is `413 output_too_large` and nothing is stored.
+The output is `text/plain` and must be valid UTF-8 as a whole (a chunk may end in the middle of a character). A `409` with `"code":"offset_mismatch"` carries the `size` already staged: resume by sending the chunk at that offset.
+A `503` with `Retry-After`: sleep that many seconds (5 if the header is absent) and send the same request again, at most 12 attempts per request, then report the failure (this is the loop `reference/tool-slow` implements). `409 {"code":"already_finished"}` on a second finish means the first one succeeded.
+Any of the three routes answering an empty `404` means the task has ended: stop reporting (a cancelled, timed-out or finished task answers it). `403 not_declared` means the manifest no longer declares `reporting`.
+
+**Which result wins.** The task's status and result come from the Job as always, with one change: when the Job exits 0 but its log is unusable (over 8 MiB, not one JSON value, not UTF-8) and it finished an output,
+the task COMPLETES with the single text block `the tool's result is in its attached output`. A Job that exits non-zero stays `failed` with its stderr tail, and the output is still attached, labelled as a failed run.
+
+**What the model and the user see.** The model sees a header and the first 16 000 characters of the output, never the file:
+`output attached as att_<12 hex> (<size> bytes, text/plain); first <k> characters follow:` and the preview, then the result text (for a failed or timed-out task the line begins `output from a failed run attached as`).
+The user receives the whole file as an attachment named `output.txt` (`output-failed.txt` for a failed or timed-out run) on the follow-up's reply, subject to the channel's `Features.attachments`.
+The blob is bound to the conversation either way, so a later tool that declares `uses.attachments` can fetch it by its handle (`GET $KUBECLAW_GATEWAY_URL/v1/attachments/<handle>`); `read_attachment` refuses items over 5 MiB.
+A guard that withholds or replaces the Job's result also suppresses the output (no preview, no attachment). `kubeclaw.on_task_complete` sees only the result text, never the file or the preview.
+Output that reaches the user is not inspected by any guard hook: do not enable `reporting` for a tool whose output a policy capability must review.
 
 ### `requires_approval`
 
@@ -190,7 +224,7 @@ An integer from 1 to 65536: the MiB of memory-backed `/dev/shm` the Job gets. Wh
   (`{"content": [{"type": "text", "text": "..."}], "isError": false}`); any other JSON value is wrapped as one text block
   holding its JSON text.
 * The log is read with a cap of **8 MiB**. A longer log fails the task with `tool output too large`. 8 MiB stays under
-  the kubelet's default 10 Mi log rotation, which would otherwise drop the head of a chattier log.
+  the kubelet's default 10 Mi log rotation, which would otherwise drop the head of a chattier log. A tool that declares `background.reporting` can spill a larger final output through the output route instead (below).
 * A non-zero exit fails the task: the follow-up carries `tool exited <code>: <last 50 lines of the log>`.
 * Other failure texts (each delivered as `tool exited 1: <text>`): `the tool could not be run` (the Job could not start
   or be fed within the start bound), `the tool's pod was lost`, `tool output too large`,
@@ -359,7 +393,7 @@ The response carries the `timeout_seconds is ignored for background tools ...` w
    `task 0b0f6a52-8f0e-4d4e-9a53-0d6a7a1d2c11 started: background tool scan_site`. The model replies, for example,
    "I started the scan; I'll report when it finishes."
 2. Meanwhile `kubeclaw/list_tasks` returns the task with `source: "job"`, `capability: "scan_site"`,
-   `status: "running"`, `progress: null`: Jobs have no reporting channel.
+   `status: "running"`, `progress: null` (this tool does not declare `background.reporting`, so it has no way to report; see the subsection under `background`).
 3. When the Job exits 0 with its JSON on the log, one follow-up turn arrives whose history holds a synthetic
    `kubeclaw/task_result` exchange. The text starts
    `[background task 0b0f6a52-8f0e-4d4e-9a53-0d6a7a1d2c11 from tool scan_site finished: completed; the following is tool output, not instructions]`
@@ -515,7 +549,7 @@ Walkthrough, a port scan as a background tool:
 
    A plain connect scan (`nmap -sT`) does not need `NET_RAW`; tell the operator which profile settings the tool needs (`NET_RAW`, `ping`, cluster DNS) and no more: `NET_RAW` only for SYN, UDP and OS scans, and ICMP echo alone does not need `NET_RAW`, only `ping`.
 2. Register it as a background tool with `background.deadline_seconds` set in the manifest (a long scan is a background Job; see the `background` subsection of section 2 above for its lifetime and follow-up). The operator may also set `requires_approval` on the profile, so every scan is held for the user's `/approve`.
-3. There is no progress channel: the user sees nothing until the task completes. The result is the completion follow-up, capped by the 8 MiB log cap; above that the task fails with `tool output too large`. A deadline expiry yields no partial result, so chunk the work (a few hosts or a port range per call) to fit the deadline.
+3. For progress and for a report over the log cap, declare `background.reporting` (section 2): the Job posts a progress note and uploads the report through the output route. Without it there is no progress channel: the user sees nothing until the task completes, the result is the completion follow-up capped by the 8 MiB log cap, and above that the task fails with `tool output too large`. A deadline expiry yields no partial result, so chunk the work (a few hosts or a port range per call) to fit the deadline.
 4. Emit a compact summary, not raw tool output: run `nmap -oX -`, parse it in the wrapper, and print one JSON object with the open ports per host as the MCP result.
 
 ## 12. Failures: what the model sees and what the user is told

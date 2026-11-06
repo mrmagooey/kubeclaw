@@ -2638,6 +2638,90 @@ async fn migration_0030_the_conversation_trigger_audits_the_row_s_source_label()
     );
 }
 
+// ---------- migration 0061: task progress notes and output spill ----------
+
+#[tokio::test]
+async fn migration_0061_reporting_needs_a_background_deadline_and_the_task_output_columns_are_shaped() {
+    let (pool, _g) = test_pool().await;
+    let ins = |name: &'static str, deadline: Option<i32>, reporting: bool| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, \
+                 timeout_seconds, needs_workspace, background_deadline_seconds, background_reporting) \
+                 VALUES ($1, $2, 'd', '{}'::jsonb, '{}', '{}'::jsonb, 30, false, $3, $4)",
+            )
+            .bind(name)
+            .bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64)))
+            .bind(deadline)
+            .bind(reporting)
+            .execute(&pool)
+            .await
+        }
+    };
+    assert!(ins("rep_no_deadline", None, true).await.is_err(), "reporting without background is refused");
+    assert!(ins("rep_ok", Some(60), true).await.is_ok());
+    assert!(ins("rep_off", Some(60), false).await.is_ok());
+    assert!(ins("plain", None, false).await.is_ok(), "positive control: a plain tool");
+    let default: bool = sqlx::query_scalar("SELECT background_reporting FROM tool_manifest WHERE name = 'plain'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(!default, "NOT NULL DEFAULT false");
+
+    let (user, conv) = task_world(&pool).await;
+    let cap = raw_task(&pool, user, Some(conv), "echo", "cap-1", "d").await.unwrap();
+    let job = job_ok(&pool, user, Some(conv), "rep_ok").await;
+    let sha = "a".repeat(64);
+    let exec = |sql: &'static str, id: uuid::Uuid, sha: Option<String>, n: i64| {
+        let pool = pool.clone();
+        async move { sqlx::query(sql).bind(id).bind(sha).bind(n).execute(&pool).await }
+    };
+    // output_staged: 0..=64 MiB, job rows only
+    assert!(exec("UPDATE task SET output_staged = $3 WHERE id = $1", job, None, 5).await.is_ok());
+    assert!(exec("UPDATE task SET output_staged = $3 WHERE id = $1", job, None, -1).await.is_err());
+    assert!(exec("UPDATE task SET output_staged = $3 WHERE id = $1", job, None, 67_108_865).await.is_err());
+    assert!(exec("UPDATE task SET output_staged = $3 WHERE id = $1", job, None, 67_108_864).await.is_ok());
+    assert!(exec("UPDATE task SET output_staged = $3 WHERE id = $1", cap, None, 1).await.is_err(), "a capability row cannot stage");
+    // output_sha256 and output_size: both or neither, a 64 hex digest, 1..=64 MiB
+    assert!(exec("UPDATE task SET output_sha256 = $2 WHERE id = $1", job, Some(sha.clone()), 0).await.is_err(), "sha without size");
+    assert!(exec("UPDATE task SET output_size = $3 WHERE id = $1", job, None, 10).await.is_err(), "size without sha");
+    assert!(exec("UPDATE task SET output_sha256 = $2, output_size = $3 WHERE id = $1", job, Some("XYZ".into()), 10).await.is_err());
+    assert!(exec("UPDATE task SET output_sha256 = $2, output_size = $3 WHERE id = $1", job, Some(sha.clone()), 0).await.is_err());
+    assert!(exec("UPDATE task SET output_sha256 = $2, output_size = $3 WHERE id = $1", job, Some(sha.clone()), 67_108_865).await.is_err());
+    assert!(exec("UPDATE task SET output_sha256 = $2, output_size = $3 WHERE id = $1", cap, Some(sha.clone()), 10).await.is_err(), "capability row");
+    assert!(exec("UPDATE task SET output_sha256 = $2, output_size = $3 WHERE id = $1", job, Some(sha.clone()), 10).await.is_ok());
+    // task_output_chunk: seq >= 0, 1..=4 MiB, primary key (task_id, seq), cascade with the task
+    let chunk = |seq: i64, bytes: Vec<u8>| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query("INSERT INTO task_output_chunk (task_id, seq, bytes) VALUES ($1, $2, $3)")
+                .bind(job)
+                .bind(seq)
+                .bind(bytes)
+                .execute(&pool)
+                .await
+        }
+    };
+    assert!(chunk(0, vec![b'x'; 10]).await.is_ok());
+    assert!(chunk(0, vec![b'x'; 10]).await.is_err(), "(task_id, seq) is the primary key");
+    assert!(chunk(-1, vec![b'x']).await.is_err());
+    assert!(chunk(10, Vec::new()).await.is_err(), "empty chunk");
+    assert!(chunk(10, vec![b'x'; 4_194_305]).await.is_err(), "over 4 MiB");
+    assert!(chunk(10, vec![b'x'; 4_194_304]).await.is_ok(), "exactly 4 MiB");
+    sqlx::query("DELETE FROM task WHERE id = $1").bind(job).execute(&pool).await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM task_output_chunk").fetch_one(&pool).await.unwrap();
+    assert_eq!(left, 0, "ON DELETE CASCADE");
+    // the two partial indexes exist
+    let idx: Vec<String> = sqlx::query_scalar("SELECT indexname FROM pg_indexes WHERE tablename = 'task' ORDER BY indexname")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    for want in ["task_output_cleanup_idx", "task_output_sha256_idx"] {
+        assert!(idx.iter().any(|i| i == want), "{want} in {idx:?}");
+    }
+}
+
 // ---------- migration 0031 (G6a): workload identity ----------
 
 async fn raw_capability(

@@ -170,6 +170,14 @@ pub async fn finish(pool: &PgPool, row: &TaskRow, result: JobResult) -> bool {
     finish_with(pool, row, result, &FINISH_BACKOFFS).await
 }
 
+/// The replacement result of a row with a finished output (spec 4.6): only when the process exited 0 and its log was unusable
+/// (too large, not one JSON value, not UTF-8). Every other result, including every failed-start result (exit code 1) and a
+/// timeout, is the Job's own.
+pub fn output_replacement(result: &JobResult) -> Option<serde_json::Value> {
+    matches!(result, JobResult::Error { exit_code: 0, .. })
+        .then(|| serde_json::json!([{"type": "text", "text": super::background_text::OUTPUT_RESULT_TEXT}]))
+}
+
 #[doc(hidden)]
 pub async fn finish_with(
     pool: &PgPool,
@@ -177,6 +185,8 @@ pub async fn finish_with(
     result: JobResult,
     backoffs: &[Duration],
 ) -> bool {
+    // Before `job_result_to_content` consumes the result: the replacement a finished output earns (spec 4.6).
+    let replacement = output_replacement(&result);
     // job_result_to_content is MCP-shaped; the task row stores the block ARRAY and the flag separately (as G5b's completion does).
     let wrapped = job_result_to_content(result);
     let is_error = wrapped
@@ -188,13 +198,14 @@ pub async fn finish_with(
         .cloned()
         .unwrap_or_else(|| serde_json::json!([]));
     for attempt in 0..=backoffs.len() {
-        match task::complete_task(
+        match task::complete_task_preferring_output(
             pool,
             "job",
             &row.capability,
             &row.external_id,
             &content,
             is_error,
+            replacement.as_ref(),
         )
         .await
         {
@@ -555,7 +566,7 @@ async fn start_inner(
     // 1. Tokens BEFORE the row (SD2): a mint failure is a tool error with no row, no cap slot and no follow-up.
     let delegation = match deps.keyring.as_ref() {
         Some(keyring) => {
-            match delegation::job_task_delegation(keyring, ctx, task_id, name, &manifest.uses, ttl)
+            match delegation::job_task_delegation(keyring, ctx, task_id, name, &manifest.uses, manifest.background_reporting, ttl)
             {
                 Ok(d) => d,
                 Err(e) => {

@@ -13,7 +13,10 @@ use super::{
 use crate::ids::{ConversationId, TurnId};
 use crate::quota::{self, QuotaDecision, QuotaKind};
 use crate::turn::control::{Admission, Owner, SlotGuard, SlotKey};
-use crate::turn::{hooks, rich, FinishedInjection, TaskInjection, TurnContext, TurnDeps};
+use crate::turn::{
+    hooks, rich, FinishedInjection, FlipPlan, OutputPreview, TaskInjection, TurnContext, TurnDeps,
+};
+use kubeclaw_proto::channel::AttachmentRef;
 use chrono::{DateTime, Utc};
 use futures::FutureExt;
 use kubeclaw_policy::{AuthzRequest, Decision, ResourceRef, Verb};
@@ -48,6 +51,89 @@ pub enum DeliveryOutcome {
 /// `toolu_task_<32 lowercase hex of the task id>`.
 pub fn tool_use_id(id: TaskId) -> String {
     format!("toolu_task_{}", id.0.simple())
+}
+
+/// Bytes read from the blob for the model's preview: 16 000 characters need at most 64 000 UTF-8 bytes (4 bytes each).
+pub const OUTPUT_PREFIX_BYTES: i32 = 64_000;
+
+/// The first `MODEL_RESULT_MAX_CHARS` characters of a blob prefix, never splitting a character: a trailing partial one (the read
+/// cut inside it) is dropped. The blob is valid UTF-8 as a whole (checked at finish), so only the END of a prefix can be invalid.
+pub fn preview_from_prefix(prefix: &[u8]) -> String {
+    let valid = match std::str::from_utf8(prefix) {
+        Ok(s) => s,
+        Err(e) => std::str::from_utf8(&prefix[..e.valid_up_to()]).unwrap_or(""),
+    };
+    valid.chars().take(MODEL_RESULT_MAX_CHARS).collect()
+}
+
+/// The mime a stored output is sent under: its own when it is an allowed attachment type (a deduped blob may have been stored by an
+/// adapter under another), else `application/octet-stream` (the rule of `store_outbound_attachments`).
+pub fn output_mime(stored: &str) -> String {
+    if kubeclaw_store::attachment::ALLOWED_MIME.contains(&stored) {
+        stored.to_string()
+    } else {
+        "application/octet-stream".to_string()
+    }
+}
+
+/// The output block of the model text (spec 4.7 item 3); `None` when the blob could not be read.
+pub fn output_block(o: &OutputPreview) -> Option<String> {
+    let text = o.text.as_deref()?;
+    let lead = if o.failed {
+        "output from a failed run attached as"
+    } else {
+        "output attached as"
+    };
+    Some(format!(
+        "{lead} {} ({} bytes, text/plain); first {} characters follow:\n{text}",
+        o.handle,
+        o.size,
+        text.chars().count()
+    ))
+}
+
+/// The attachment ref the user's End carries, by reference to the bound blob.
+pub fn output_ref(o: &OutputPreview) -> AttachmentRef {
+    AttachmentRef {
+        uri: format!("blob:sha256:{}", o.sha256),
+        name: if o.failed { "output-failed.txt" } else { "output.txt" }.to_string(),
+        mime: o.mime.clone(),
+        size: o.size as u64,
+        sha256: o.sha256.clone(),
+    }
+}
+
+/// `task_output::load_output`, then the blob's first bytes (never the whole blob) and its stored mime. A missing blob is a warning,
+/// not a failure: the task is delivered without its output and the flip still clears the columns.
+async fn load_output_preview(
+    pool: &sqlx::PgPool,
+    id: TaskId,
+    instance: &str,
+    failed: bool,
+) -> anyhow::Result<Option<OutputPreview>> {
+    let Some(pending) = kubeclaw_store::task_output::load_output(pool, id).await? else {
+        return Ok(None);
+    };
+    let prefix = kubeclaw_store::attachment::fetch_blob_prefix(
+        pool,
+        instance,
+        &pending.sha256,
+        OUTPUT_PREFIX_BYTES,
+    )
+    .await?;
+    if prefix.is_none() {
+        tracing::warn!(task = %id.0, "a task's finished output has no blob; delivering the task without it");
+    }
+    Ok(Some(OutputPreview {
+        handle: kubeclaw_store::attachment_handle::handle_for(&pending.sha256),
+        size: pending.size,
+        mime: prefix
+            .as_ref()
+            .map_or_else(|| "text/plain".to_string(), |p| output_mime(&p.mime)),
+        text: prefix.map(|p| preview_from_prefix(&p.bytes)),
+        sha256: pending.sha256,
+        failed,
+    }))
 }
 
 /// The first `MODEL_RESULT_MAX_CHARS` CHARACTERS (never bytes, never inside a character); the rest becomes
@@ -114,6 +200,7 @@ pub fn build_injection(mut row: TaskRow) -> anyhow::Result<TaskInjection> {
         raw,
         core_text,
         failure,
+        output: None,
     })
 }
 
@@ -130,14 +217,38 @@ pub fn finish_injection(
         tool_use_id: id,
         header,
         raw,
+        output,
         ..
     } = inj;
+    let pass = matches!(verdict, hooks::ToolResultVerdict::Pass);
     let raw = hooks::apply_verdict(raw, verdict);
     let mut state = rich::TurnRichState::default();
     let normalized = rich::normalize_tool_content(&id, &raw, &mut state, images_enabled);
     // The raw result (up to 16 MiB) is not needed past this point: free it before the truncation copy is made.
     drop(raw);
-    let framed = format!("{header}\n{}", truncate_model_text(&normalized.text));
+    // D15: a verdict other than pass suppresses the output (no block, no ref, no binding) and an unreadable blob has nothing to
+    // show; either way the flip still compares and clears the columns.
+    let (block, flip) = match output {
+        None => (None, None),
+        Some(o) => {
+            let usable = pass && o.text.is_some();
+            if usable {
+                state.set_bound(vec![output_ref(&o)]);
+            }
+            (
+                usable.then(|| output_block(&o)).flatten(),
+                Some(FlipPlan {
+                    sha256: o.sha256,
+                    bind: usable,
+                }),
+            )
+        }
+    };
+    let result_text = truncate_model_text(&normalized.text);
+    let framed = match block {
+        Some(b) => format!("{header}\n{b}\n{result_text}"),
+        None => format!("{header}\n{result_text}"),
+    };
     FinishedInjection {
         assistant_content: json!([{
             "type": "tool_use", "id": id, "name": TASK_RESULT_TOOL,
@@ -149,6 +260,7 @@ pub fn finish_injection(
             normalized.is_error
         )]),
         rich: state,
+        output: flip,
     }
 }
 
@@ -431,7 +543,13 @@ async fn run_followup(deps: Arc<TurnDeps>, f: FollowUp) {
         if matches!(row.status, TaskStatus::Completed | TaskStatus::Failed) {
             row.result_content = task::load_result_content(&deps.pool, id).await?;
         }
-        let injection = build_injection(row)?;
+        let (instance, is_job) = (row.channel_instance.clone(), row.source == "job");
+        let mut injection = build_injection(row)?;
+        if is_job {
+            // Only a Job has an output (the table CHECK); a failed or timed-out task attaches it as a failed run (D17).
+            injection.output =
+                load_output_preview(&deps.pool, id, &instance, injection.failure.is_some()).await?;
+        }
         // Bound before the turn's first `send_*`, like a scheduled turn: an originated turn has no wire connection.
         deps.outbound
             .bind_turn(&ctx.turn_id.0, &ctx.channel_instance);
@@ -497,6 +615,142 @@ async fn run_followup(deps: Arc<TurnDeps>, f: FollowUp) {
 
 #[cfg(test)]
 mod tests {
+    use crate::turn::{FlipPlan, OutputPreview};
+    use kubeclaw_proto::channel::AttachmentRef;
+    fn preview(text: Option<&str>, failed: bool) -> OutputPreview {
+        OutputPreview {
+            sha256: "ab".repeat(32),
+            size: 9_437_184,
+            handle: "att_abababababab".into(),
+            mime: "text/plain".into(),
+            text: text.map(str::to_string),
+            failed,
+        }
+    }
+
+    fn job_row(status: TaskStatus, content: serde_json::Value, is_error: bool) -> TaskRow {
+        let mut r = row(status, Some(content), Some(is_error));
+        r.source = "job".into();
+        r.capability = "scan".into();
+        r
+    }
+
+    fn with_output(row: TaskRow, o: OutputPreview, verdict: hooks::ToolResultVerdict) -> FinishedInjection {
+        let mut inj = build_injection(row).unwrap();
+        inj.output = Some(o);
+        finish_injection(inj, true, verdict)
+    }
+
+    #[test]
+    fn preview_from_prefix_never_splits_a_character() {
+        // 3-byte characters: 64 000 bytes is 21 333 whole characters and one dangling byte pair; the cut keeps whole characters only
+        let euro = "\u{20ac}".repeat(30_000);
+        let prefix = &euro.as_bytes()[..64_000];
+        let p = preview_from_prefix(prefix);
+        assert_eq!(p.chars().count(), 16_000, "capped at 16 000 characters");
+        assert!(p.chars().all(|c| c == '\u{20ac}'));
+        // a prefix that ends inside a character: the partial one is dropped
+        let cut = &"a\u{1F600}".as_bytes()[..3];
+        assert_eq!(preview_from_prefix(cut), "a");
+        // 4-byte characters, 16 000 of them need 64 000 bytes exactly
+        let emoji = "\u{1F600}".repeat(20_000);
+        assert_eq!(preview_from_prefix(&emoji.as_bytes()[..64_000]).chars().count(), 16_000);
+        assert_eq!(preview_from_prefix(&emoji.as_bytes()[..63_999]).chars().count(), 15_999, "the partial last character is dropped");
+        assert_eq!(preview_from_prefix(b""), "");
+        assert_eq!(preview_from_prefix(b"short"), "short");
+    }
+
+    #[test]
+    fn output_mime_keeps_an_allowed_stored_mime_and_maps_anything_else_to_octet_stream() {
+        assert_eq!(output_mime("text/plain"), "text/plain");
+        assert_eq!(output_mime("application/pdf"), "application/pdf");
+        assert_eq!(output_mime("application/x-weird"), "application/octet-stream");
+        assert_eq!(output_mime(""), "application/octet-stream");
+    }
+
+    #[test]
+    fn a_completed_task_text_is_header_then_output_block_then_the_result_and_the_ref_is_bound() {
+        let done = with_output(
+            job_row(TaskStatus::Completed, json!([{"type": "text", "text": "the JSON result"}]), false),
+            preview(Some("line one\nline two"), false),
+            hooks::ToolResultVerdict::Pass,
+        );
+        let text = done.tool_content[0]["content"].as_str().unwrap().to_string();
+        let header = task_header(&row(TaskStatus::Completed, None, Some(false)).id.0.to_string(), "job", "scan", "completed");
+        assert_eq!(
+            text,
+            format!(
+                "{header}\noutput attached as att_abababababab (9437184 bytes, text/plain); first 17 characters follow:\nline one\nline two\nthe JSON result"
+            )
+        );
+        assert_eq!(
+            done.rich.bound(),
+            &[AttachmentRef {
+                uri: format!("blob:sha256:{}", "ab".repeat(32)),
+                name: "output.txt".into(),
+                mime: "text/plain".into(),
+                size: 9_437_184,
+                sha256: "ab".repeat(32),
+            }]
+        );
+        assert_eq!(done.output, Some(FlipPlan { sha256: "ab".repeat(32), bind: true }));
+    }
+
+    #[test]
+    fn a_failed_or_timed_out_task_uses_the_failed_run_wording_and_name() {
+        for status in [TaskStatus::Failed, TaskStatus::TimedOut] {
+            let content = json!([{"type": "text", "text": "tool exited 3: boom"}]);
+            let done = with_output(job_row(status, content, true), preview(Some("partial"), true), hooks::ToolResultVerdict::Pass);
+            let text = done.tool_content[0]["content"].as_str().unwrap();
+            assert!(
+                text.contains("\noutput from a failed run attached as att_abababababab (9437184 bytes, text/plain); first 7 characters follow:\npartial\n"),
+                "{status:?}: {text}"
+            );
+            assert_eq!(done.rich.bound()[0].name, "output-failed.txt", "{status:?}");
+        }
+    }
+
+    #[test]
+    fn the_output_block_sits_outside_the_16000_character_result_budget() {
+        let long = "x".repeat(20_000);
+        let done = with_output(
+            job_row(TaskStatus::Completed, json!([{"type": "text", "text": long}]), false),
+            preview(Some("p"), false),
+            hooks::ToolResultVerdict::Pass,
+        );
+        let text = done.tool_content[0]["content"].as_str().unwrap();
+        assert!(text.contains("output attached as att_abababababab"), "the handle survives a long result");
+        assert!(text.contains(&truncation_marker(4_000)), "the result is still truncated at 16 000");
+        assert!(text.find("output attached").unwrap() < text.find("xxxx").unwrap(), "the block precedes the result");
+    }
+
+    #[test]
+    fn first_k_counts_characters_not_bytes() {
+        let done = with_output(
+            job_row(TaskStatus::Completed, json!([{"type": "text", "text": "r"}]), false),
+            preview(Some("\u{20ac}\u{20ac}\u{20ac}"), false),
+            hooks::ToolResultVerdict::Pass,
+        );
+        assert!(done.tool_content[0]["content"].as_str().unwrap().contains("first 3 characters follow:"));
+    }
+
+    #[test]
+    fn a_withheld_or_replaced_verdict_and_a_missing_blob_write_no_block_and_no_ref_but_still_flip() {
+        for (why, o, verdict) in [
+            ("withheld", preview(Some("secret"), false), hooks::ToolResultVerdict::Withheld("tool result withheld by ga".into())),
+            ("replaced", preview(Some("secret"), false), hooks::ToolResultVerdict::Replaced("a safe text".into())),
+            ("missing blob", preview(None, false), hooks::ToolResultVerdict::Pass),
+        ] {
+            let done = with_output(job_row(TaskStatus::Completed, json!([{"type": "text", "text": "r"}]), false), o, verdict);
+            let text = done.tool_content[0]["content"].as_str().unwrap();
+            assert!(!text.contains("output attached") && !text.contains("secret"), "{why}: {text}");
+            assert!(done.rich.bound().is_empty(), "{why}");
+            assert_eq!(done.output, Some(FlipPlan { sha256: "ab".repeat(32), bind: false }), "{why}: the flip still clears the columns");
+        }
+        // positive control: no output at all is byte-identical to before
+        let plain = finished(row(TaskStatus::Completed, Some(json!([{"type": "text", "text": "r"}])), Some(false)));
+        assert!(plain.output.is_none() && plain.rich.bound().is_empty());
+    }
     use super::*;
     use kubeclaw_store::task::{DeliveryStatus, TaskId};
     use kubeclaw_store::PrincipalId;

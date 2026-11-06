@@ -14,6 +14,9 @@
 //! container's manifest, did my token reach the broker).
 //! `arguments.fetch_attachment: "<handle>"` adds `attachment: {status, mime, size, sha256}` (or `{status, error}`): one GET of
 //! `$KUBECLAW_GATEWAY_URL/v1/attachments/<handle>` with the Job's delegation (the manifest must declare `uses.attachments`).
+//! `arguments.report = {note?, output_bytes?, print_oversize?}` (docs/specs/2026-10-30-v2-task-progress-and-output.md 5): one
+//! progress POST, deterministic UTF-8 output uploaded in 4 MiB chunks and finished; every request retries on `503` per the
+//! published rule; the output gains `report: {progress_status, chunks, finish_status, finish_ok, retries_503, resumed}`.
 //! SIGTERM ends the sleep at once (the Job is deleted on cancel / timeout). Like every reference tool this crate stands
 //! in for a THIRD-PARTY tool: it depends on nothing of kubeclaw's.
 use serde::Deserialize;
@@ -222,6 +225,182 @@ async fn fetch_attachment(env: &Env, handle: &str) -> Value {
     json!({"status": status, "error": code})
 }
 
+/// One chunk of the upload (the published limit: the coordinator refuses a body over 4 MiB).
+const OUTPUT_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+/// The most `report.output_bytes` honoured (the operator cap's hard maximum).
+const MAX_OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
+/// The published retry rule for `503` (and the reference for every tool author): sleep `Retry-After` (5 s when absent), at most
+/// this many attempts per request, then report the failure.
+const MAX_ATTEMPTS: u32 = 12;
+const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(5);
+/// A `409 offset_mismatch` is resumed at the returned size at most this often (a protocol bug must not loop).
+const MAX_RESUMES: u32 = 3;
+
+type Pause = std::sync::Arc<dyn Fn(Duration) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
+
+fn real_pause() -> Pause {
+    std::sync::Arc::new(|d| Box::pin(tokio::time::sleep(d)))
+}
+
+/// Deterministic UTF-8 (ASCII) output: line `n` is `format!("{n:015}\n")` (16 bytes), so any cut is valid UTF-8 and any slice is
+/// computable from its offset alone.
+pub(crate) fn output_slice(offset: u64, len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut pos = offset;
+    while out.len() < len {
+        let line = format!("{:015}\n", pos / 16);
+        let skip = (pos % 16) as usize;
+        let take = (len - out.len()).min(16 - skip);
+        out.extend_from_slice(&line.as_bytes()[skip..skip + take]);
+        pos += take as u64;
+    }
+    out
+}
+
+#[derive(Default)]
+struct ReportStats {
+    retries_503: u32,
+    chunks: u32,
+    resumed: u32,
+}
+
+struct Reply {
+    status: u16,
+    retry_after: Option<Duration>,
+    body: Value,
+}
+
+/// One POST with the 503 retry loop (spec D13, a requirement): `Err` only for a transport failure.
+async fn post_retrying(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    content_type: &str,
+    body: Vec<u8>,
+    pause: &Pause,
+    stats: &mut ReportStats,
+) -> Result<Reply, String> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let resp = client
+            .post(url)
+            .header(DELEGATION_HEADER, token)
+            .header("content-type", content_type)
+            .body(body.clone())
+            .send()
+            .await
+            .map_err(|_| "transport".to_string())?;
+        let status = resp.status().as_u16();
+        let retry_after = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(Duration::from_secs);
+        let text = resp.text().await.unwrap_or_default();
+        if status == 503 && attempt < MAX_ATTEMPTS {
+            stats.retries_503 += 1;
+            pause(retry_after.unwrap_or(DEFAULT_RETRY_AFTER)).await;
+            continue;
+        }
+        return Ok(Reply { status, retry_after, body: serde_json::from_str(&text).unwrap_or(Value::Null) });
+    }
+}
+
+/// `arguments.report`: the progress note, then the output upload. Never panics and never hides a refusal: every status is reported.
+async fn report(env: &Env, spec: &Value, pause: &Pause) -> Value {
+    let (Some(base), Some(token)) = (&env.gateway_url, &env.delegation) else {
+        return json!({"error": "no gateway env"});
+    };
+    let client = match reqwest::Client::builder().timeout(Duration::from_secs(60)).build() {
+        Ok(c) => c,
+        Err(e) => return json!({"error": e.to_string()}),
+    };
+    let mut stats = ReportStats::default();
+    let mut error: Option<String> = None;
+    let mut progress_status = Value::Null;
+    let mut finish_status = Value::Null;
+    let mut finish_ok = false;
+    if let Some(note) = spec["note"].as_str() {
+        let url = format!("{base}/v1/tasks/self/progress");
+        let body = json!({"note": note}).to_string().into_bytes();
+        let mut status = 0;
+        match post_retrying(&client, &url, token, "application/json", body.clone(), pause, &mut stats).await {
+            Ok(first) if first.status == 429 => {
+                // the published rule: sleep Retry-After and retry ONCE
+                pause(first.retry_after.unwrap_or(Duration::from_secs(1))).await;
+                status = match post_retrying(&client, &url, token, "application/json", body, pause, &mut stats).await {
+                    Ok(second) => second.status,
+                    Err(_) => 0,
+                };
+            }
+            Ok(first) => status = first.status,
+            Err(_) => {}
+        }
+        progress_status = json!(status);
+    }
+    if let Some(total) = spec["output_bytes"].as_u64().map(|n| n.min(MAX_OUTPUT_BYTES)) {
+        let mut offset = 0u64;
+        let mut failed = false;
+        while offset < total && !failed {
+            let len = (total - offset).min(OUTPUT_CHUNK_BYTES as u64) as usize;
+            let url = format!("{base}/v1/tasks/self/output?offset={offset}");
+            match post_retrying(&client, &url, token, "text/plain; charset=utf-8", output_slice(offset, len), pause, &mut stats).await {
+                Ok(r) if r.status == 200 => {
+                    offset += len as u64;
+                    stats.chunks += 1;
+                }
+                Ok(r) if r.status == 409 && r.body["code"] == "offset_mismatch" && stats.resumed < MAX_RESUMES => {
+                    match r.body["size"].as_u64().filter(|s| *s <= total) {
+                        Some(size) => {
+                            offset = size;
+                            stats.resumed += 1;
+                        }
+                        None => {
+                            error = Some("offset_mismatch with a size beyond the output".into());
+                            failed = true;
+                        }
+                    }
+                }
+                Ok(r) => {
+                    error = Some(format!("chunk at {offset} answered {}", r.status));
+                    failed = true;
+                }
+                Err(e) => {
+                    error = Some(format!("chunk at {offset}: {e}"));
+                    failed = true;
+                }
+            }
+        }
+        if !failed {
+            let url = format!("{base}/v1/tasks/self/output/finish");
+            match post_retrying(&client, &url, token, "application/json", Vec::new(), pause, &mut stats).await {
+                Ok(r) => {
+                    finish_status = json!(r.status);
+                    // a second finish (the first response was lost) is success
+                    finish_ok = r.status == 200 || (r.status == 409 && r.body["code"] == "already_finished");
+                    if !finish_ok {
+                        error = Some(format!("finish answered {}", r.status));
+                    }
+                }
+                Err(e) => {
+                    finish_status = json!(0);
+                    error = Some(format!("finish: {e}"));
+                }
+            }
+        }
+    }
+    let mut out = json!({
+        "progress_status": progress_status, "chunks": stats.chunks, "finish_status": finish_status, "finish_ok": finish_ok,
+        "retries_503": stats.retries_503, "resumed": stats.resumed,
+    });
+    if let Some(e) = error {
+        out["error"] = json!(e);
+    }
+    out
+}
+
 /// `tick` is awaited once per loop turn (1 s, or 250 ms in `llm` mode, in `main`; instant in tests); it returns `true` on SIGTERM.
 async fn run(inv: Invocation, env: Env, mut tick: impl FnMut() -> Tick) -> Value {
     let seconds = cap_seconds(inv.arguments["seconds"].as_u64().unwrap_or(0));
@@ -269,6 +448,13 @@ async fn run(inv: Invocation, env: Env, mut tick: impl FnMut() -> Tick) -> Value
     if let Some(handle) = inv.arguments["fetch_attachment"].as_str() {
         out["attachment"] = fetch_attachment(&env, handle).await;
     }
+    if let Some(spec) = inv.arguments.get("report").filter(|v| v.is_object()) {
+        out["report"] = report(&env, spec, &real_pause()).await;
+        if spec["print_oversize"].as_bool().unwrap_or(false) {
+            // a JSON value over the 8 MiB log cap: exercises the platform's result precedence (spec 4.6)
+            out["pad"] = json!("x".repeat(8 * 1024 * 1024 + 1));
+        }
+    }
     out
 }
 
@@ -311,6 +497,7 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
 
     fn no_wait() -> impl FnMut() -> Tick {
         || Box::pin(async { false })
@@ -627,5 +814,169 @@ mod tests {
         assert_eq!(out["attachment"]["status"], 0);
         let out = run(inv("../x"), env(), no_wait()).await;
         assert_eq!(out["attachment"]["status"], 0, "a path-like handle is never sent");
+    }
+
+    fn recording_pause() -> (Pause, Arc<Mutex<Vec<Duration>>>) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let l = log.clone();
+        let pause: Pause = Arc::new(move |d| {
+            l.lock().unwrap().push(d);
+            Box::pin(async {})
+        });
+        (pause, log)
+    }
+
+    fn env_for(server: &wiremock::MockServer) -> Env {
+        Env { gateway_url: Some(server.uri()), delegation: Some("tok".into()), ..Env::default() }
+    }
+
+    fn ok_json(status: u16, body: Value) -> wiremock::ResponseTemplate {
+        wiremock::ResponseTemplate::new(status).set_body_json(body)
+    }
+
+    const MIB: usize = 1024 * 1024;
+
+    #[test]
+    fn output_slice_is_deterministic_ascii_and_concatenates_at_any_cut() {
+        let whole = output_slice(0, 100);
+        assert_eq!(&whole[..16], b"000000000000000\n");
+        assert_eq!(&whole[16..32], b"000000000000001\n");
+        assert!(whole.iter().all(u8::is_ascii));
+        for cut in [1usize, 15, 16, 17, 50, 99] {
+            let joined = [output_slice(0, cut), output_slice(cut as u64, 100 - cut)].concat();
+            assert_eq!(joined, whole, "cut at {cut}");
+        }
+        assert_eq!(output_slice(4 * MIB as u64, 16), b"000000000262144\n".to_vec(), "line 262144 starts at 4 MiB");
+    }
+
+    #[tokio::test]
+    async fn progress_429_sleeps_retry_after_and_retries_once() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/tasks/self/progress"))
+            .and(wiremock::matchers::header("x-kubeclaw-delegation", "tok"))
+            .respond_with(ok_json(429, json!({"error": {"message": "task_progress_rate_limited: x"}})).insert_header("retry-after", "3"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/tasks/self/progress"))
+            .respond_with(ok_json(200, json!({"status": "recorded", "task_id": "t"})))
+            .mount(&server)
+            .await;
+        let (pause, log) = recording_pause();
+        let r = report(&env_for(&server), &json!({"note": "scanned 3 of 12"}), &pause).await;
+        assert_eq!((r["progress_status"].clone(), r["chunks"].clone(), r["finish_status"].clone()), (json!(200), json!(0), Value::Null));
+        assert_eq!(*log.lock().unwrap(), vec![Duration::from_secs(3)]);
+        let bodies: Vec<Value> = server.received_requests().await.unwrap().iter().map(|q| serde_json::from_slice(&q.body).unwrap()).collect();
+        assert_eq!(bodies, vec![json!({"note": "scanned 3 of 12"}); 2], "the same note, twice");
+        // a refusal is reported, never hidden (the e2e not_declared case): 403 once, no retry
+        let refused = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any()).respond_with(ok_json(403, json!({"error": {"message": "not_declared: x"}}))).mount(&refused).await;
+        let r = report(&env_for(&refused), &json!({"note": "n"}), &recording_pause().0).await;
+        assert_eq!(r["progress_status"], 403);
+        assert_eq!(refused.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn output_is_uploaded_in_4_mib_chunks_in_order_then_finished() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/tasks/self/output"))
+            .respond_with(ok_json(200, json!({"status": "staged"})))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/tasks/self/output/finish"))
+            .respond_with(ok_json(200, json!({"status": "finished"})))
+            .mount(&server)
+            .await;
+        let r = report(&env_for(&server), &json!({"output_bytes": 9 * MIB}), &recording_pause().0).await;
+        assert_eq!((r["chunks"].clone(), r["finish_status"].clone(), r["finish_ok"].clone(), r["retries_503"].clone()), (json!(3), json!(200), json!(true), json!(0)));
+        let reqs = server.received_requests().await.unwrap();
+        let chunks: Vec<_> = reqs.iter().filter(|q| q.url.path() == "/v1/tasks/self/output").collect();
+        assert_eq!(chunks.iter().map(|q| q.url.query().unwrap().to_string()).collect::<Vec<_>>(), ["offset=0", "offset=4194304", "offset=8388608"]);
+        assert_eq!(chunks.iter().map(|q| q.body.len()).collect::<Vec<_>>(), [4 * MIB, 4 * MIB, MIB]);
+        assert!(chunks.iter().all(|q| q.headers.get("content-type").unwrap().to_str().unwrap() == "text/plain; charset=utf-8"));
+        let all: Vec<u8> = chunks.iter().flat_map(|q| q.body.clone()).collect();
+        assert_eq!(all, output_slice(0, 9 * MIB), "the bytes are the deterministic text");
+        assert_eq!(reqs.last().unwrap().url.path(), "/v1/tasks/self/output/finish");
+        // the cap: 100 MiB is clamped to 64 MiB (16 chunks)
+        let big = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any()).respond_with(ok_json(200, json!({}))).mount(&big).await;
+        let r = report(&env_for(&big), &json!({"output_bytes": 100 * MIB}), &recording_pause().0).await;
+        assert_eq!(r["chunks"], 16);
+    }
+
+    #[tokio::test]
+    async fn a_503_on_a_chunk_and_on_finish_is_retried_after_retry_after_and_succeeds() {
+        let server = wiremock::MockServer::start().await;
+        for (path, retry) in [("/v1/tasks/self/output", Some("7")), ("/v1/tasks/self/output/finish", None)] {
+            let mut busy = ok_json(503, json!({"error": {"message": "output_busy: x"}}));
+            if let Some(r) = retry {
+                busy = busy.insert_header("retry-after", r);
+            }
+            wiremock::Mock::given(wiremock::matchers::path(path)).respond_with(busy).up_to_n_times(1).mount(&server).await;
+            wiremock::Mock::given(wiremock::matchers::path(path)).respond_with(ok_json(200, json!({"status": "ok"}))).mount(&server).await;
+        }
+        let (pause, log) = recording_pause();
+        let r = report(&env_for(&server), &json!({"output_bytes": 1000}), &pause).await;
+        assert_eq!((r["chunks"].clone(), r["finish_ok"].clone(), r["retries_503"].clone()), (json!(1), json!(true), json!(2)));
+        assert_eq!(*log.lock().unwrap(), vec![Duration::from_secs(7), Duration::from_secs(5)], "Retry-After, then the 5 s default when absent");
+    }
+
+    #[tokio::test]
+    async fn twelve_consecutive_503s_report_the_failure_and_stop() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any()).respond_with(ok_json(503, json!({}))).mount(&server).await;
+        let (pause, log) = recording_pause();
+        let r = report(&env_for(&server), &json!({"output_bytes": 1000}), &pause).await;
+        assert_eq!(server.received_requests().await.unwrap().len(), 12, "12 attempts, no 13th");
+        assert_eq!((r["chunks"].clone(), r["finish_status"].clone(), r["finish_ok"].clone()), (json!(0), Value::Null, json!(false)));
+        assert_eq!(r["retries_503"], 11);
+        assert_eq!(log.lock().unwrap().len(), 11);
+        assert!(r["error"].is_string(), "the failure is reported: {r}");
+    }
+
+    #[tokio::test]
+    async fn offset_mismatch_resumes_from_the_returned_size_and_already_finished_on_finish_is_success() {
+        let server = wiremock::MockServer::start().await;
+        // the first chunk's response was lost: the coordinator already holds the first 4 MiB and says so
+        wiremock::Mock::given(wiremock::matchers::path("/v1/tasks/self/output"))
+            .and(wiremock::matchers::query_param("offset", "0"))
+            .respond_with(ok_json(409, json!({"code": "offset_mismatch", "size": 4 * MIB})))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path("/v1/tasks/self/output"))
+            .and(wiremock::matchers::query_param("offset", "4194304"))
+            .respond_with(ok_json(200, json!({"status": "staged"})))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path("/v1/tasks/self/output/finish"))
+            .respond_with(ok_json(409, json!({"code": "already_finished"})))
+            .mount(&server)
+            .await;
+        let r = report(&env_for(&server), &json!({"output_bytes": 5 * MIB}), &recording_pause().0).await;
+        assert_eq!((r["resumed"].clone(), r["chunks"].clone(), r["finish_ok"].clone()), (json!(1), json!(1), json!(true)));
+        let reqs = server.received_requests().await.unwrap();
+        let second = reqs.iter().find(|q| q.url.query() == Some("offset=4194304")).unwrap();
+        assert_eq!(second.body, output_slice(4 * MIB as u64, MIB), "resumed with the bytes at the returned size");
+        // a nonsensical size (beyond the total) is a failure, not a loop
+        let bad = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any()).respond_with(ok_json(409, json!({"code": "offset_mismatch", "size": 99 * MIB}))).mount(&bad).await;
+        let r = report(&env_for(&bad), &json!({"output_bytes": MIB}), &recording_pause().0).await;
+        assert_eq!(r["finish_ok"], false);
+        assert!(bad.received_requests().await.unwrap().len() <= 2);
+    }
+
+    #[tokio::test]
+    async fn run_adds_the_report_and_print_oversize_makes_the_value_larger_than_the_log_cap() {
+        let inv: Invocation = serde_json::from_value(json!({"arguments": {"seconds": 0, "echo": 1, "report": {"print_oversize": true}}})).unwrap();
+        let out = run(inv, Env::default(), no_wait()).await;
+        assert!(out["pad"].as_str().unwrap().len() > 8 * MIB, "over the 8 MiB log cap");
+        assert_eq!(out["report"]["error"], "no gateway env", "no gateway env is reported, not a panic");
+        // positive control: without `report` nothing changes
+        let inv: Invocation = serde_json::from_value(json!({"arguments": {"seconds": 1, "echo": {"a": 1}}})).unwrap();
+        assert_eq!(run(inv, Env::default(), no_wait()).await, json!({"echoed": {"a": 1}, "slept": 1, "llm": null}));
     }
 }

@@ -239,7 +239,7 @@ async fn list_shape_filters_pagination_get_with_content_and_delete() {
         404
     );
     // After delivery the raw content is gone and the preview stays.
-    task::inject_result(&pool, a2.id, conv, &json!([]), &json!([]))
+    task::inject_result(&pool, a2.id, conv, &json!([]), &json!([]), None)
         .await
         .unwrap();
     let (_, v) = get(format!("/admin/tasks/{}", a2.id.0)).await;

@@ -56,6 +56,11 @@ pub struct ToolManifestRow {
     /// Job; the value is the manifest's requested lifetime (the operator ceiling is applied at start).
     #[serde(default)]
     pub background_deadline_seconds: Option<i32>,
+    /// `tool_manifest.background_reporting` (docs/specs/2026-10-30-v2-task-progress-and-output.md 4.1): the Job gets a task-mode
+    /// delegation and `KUBECLAW_GATEWAY_URL` even with an empty `uses`, so it can post progress notes and spill a large output. Only
+    /// meaningful together with `background_deadline_seconds` (the table CHECK).
+    #[serde(default)]
+    pub background_reporting: bool,
     /// `tool_manifest.user_services` (spec 5.1): the tool picks one of the caller's own services (or a template it does not
     /// already name) through its `service` argument.
     #[serde(default)]
@@ -440,6 +445,7 @@ mod tests {
             needs_workspace: false,
             identity_claims: None,
             background_deadline_seconds: None,
+            background_reporting: false,
             scratch_mib: None,
             run_as: None,
             shm_mib: None,
@@ -619,15 +625,21 @@ mod tests {
         let back: ToolManifestRow =
             serde_json::from_value(serde_json::to_value(&row).unwrap()).unwrap();
         assert_eq!(back.background_deadline_seconds, Some(14_400));
+        assert!(!back.background_reporting, "default false");
+        row.background_reporting = true;
+        let back: ToolManifestRow = serde_json::from_value(serde_json::to_value(&row).unwrap()).unwrap();
+        assert!(back.background_reporting);
         let mut v = serde_json::to_value(manifest("scan_site", vec![])).unwrap();
         v.as_object_mut()
             .unwrap()
             .remove("background_deadline_seconds");
+        v.as_object_mut().unwrap().remove("background_reporting");
         let old: ToolManifestRow = serde_json::from_value(v).unwrap();
         assert_eq!(
             old.background_deadline_seconds, None,
             "a row serialized before this field existed still parses"
         );
+        assert!(!old.background_reporting, "a row serialized before this field existed parses with reporting false");
     }
 
     #[test]

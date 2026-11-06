@@ -2254,6 +2254,24 @@ Accepted risks and follow-ups:
 - An `isError` `on_task_complete` result that is retried while its capability is over the limit writes a `notice_rate_limited` audit row on every retry (a refused notice inserts no row, so the dedupe key cannot suppress the repeat).
 - The delivery worker's task is not stopped on graceful shutdown (as with the service-notice worker); a pass cut short leaves its row unsent and it is redelivered.
 
+### From task progress notes and output spill, `docs/specs/2026-10-30-v2-task-progress-and-output.md`
+
+Accepted risks and follow-ups:
+
+- No partial results: progress is one 200-character note; nothing streams to the channel.
+- Guards do not see the output: `kubeclaw.on_tool_result` guards run on the raw Job result, not the preview or the file; a guard can only suppress the whole output by withholding or replacing the result. Do not enable `reporting` for a tool whose output a policy capability must review. `on_task_complete` sees only the result text.
+- Chunk bytes live in Postgres: worst case `KUBECLAW_BACKGROUND_JOBS_MAX` x cap staged (1 GiB at defaults), plus finished outputs awaiting delivery; there is no global staged cap.
+- Finish memory is two to three times the cap per finish, with two output permits (192 MiB at the default cap, 384 MiB at 64 MiB).
+- Orphan reclaim is opportunistic: the blob of a cancelled, erased, guard-suppressed or never-delivered output is reclaimed only by a later adapter blob upload after the 1 hour grace.
+- Delivery failures lose the file for the user, not for the conversation: after the flip the blob is bound (the handle works) even if the channel never got the ref.
+- Text only, one output per task; binary output is not supported.
+- `self` is a reserved capability task external id; a capability task already stored with it loses its `complete` / `delegation` routes (none known).
+- An over-cap log now reports the real exit code instead of a fixed one.
+- An output-changed race on delivery can re-run the `on_tool_result` guard under a new turn id and queue a second hook notice.
+- When a Job result already has 10 attachment blocks plus the output ref, the model text still describes the dropped block as a user-facing attachment.
+- Staged chunks and the cancelled-output clear depend on the sweeper tick; there is no age-based backstop if the sweeper is down (bounded by the cap and the sweeper's own timeout step).
+- `graceful_shutdown::restarting_the_broker_terminates_the_old_pod_promptly` (8 s budget) fails whenever channel-matrix is running: the broker drains in-flight HTTP exchanges for up to `DRAIN_DEADLINE` (20 s), and channel-matrix's 30 s `/sync` long-poll to conduit is almost always one of them (measured 9.6-21.5 s with it, 2.1-2.4 s with it scaled to 0, 2026-11-06). Either the broker should sever idle long-polls on SIGTERM or the test should stop the long-poll first.
+
 ### From the small interface items, `docs/specs/2026-10-29-v2-small-interface-items.md`
 
 Accepted risks and follow-ups:

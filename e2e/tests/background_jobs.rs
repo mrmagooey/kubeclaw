@@ -411,7 +411,7 @@ fn progress_is_refused_for_a_tool_job_task() -> Result<()> {
     // must get the same empty 404 as for any id that is not a capability task.
     let token = mint_service_token(&env.admin, "slow")?;
     let (s, b) = gateway_post_via_broker(env.broker_pf.local_port, &format!("/v1/tasks/job:{id}/progress"), &token, &json!({"note": "x"}))?;
-    assert_eq!((s, b.as_str()), (404, ""), "a Job has no reporting channel");
+    assert_eq!((s, b.as_str()), (404, ""), "a capability token has no route to a Job's progress");
     assert_eq!(env.column(&id, "progress_note")?, "");
     // The model sees `progress: null` for it.
     let listed = env.adapter.say(NATIVE_USER, &conv, "CALL_TOOL:kubeclaw/list_tasks:{}", &unique("k"))?;

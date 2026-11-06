@@ -770,3 +770,29 @@ async fn an_enqueue_failure_does_not_change_the_delivery_outcome() {
     let (_, err, delivered, gave_up, ..) = row_state(&w.pool).await;
     assert!((err, gave_up) == (None, None) && delivered.is_some());
 }
+
+#[tokio::test]
+async fn a_job_completed_by_its_output_sends_the_replacement_text_to_an_include_result_hook() {
+    let w = world().await;
+    let server = mcp_server_with(ok_reply()).await;
+    register(&w.pool, "notifier", &server.uri(), &[HOOK], None, json!({"kubeclaw.on_task_complete": {"include_result": true}})).await;
+    grant(&w, "chan").await;
+    let conv = load_or_create_conversation(&w.pool, "chan", "conv-1").await.unwrap();
+    let id = Uuid::new_v4();
+    let ext = task::job_external_id(id);
+    let CreateOutcome::Created(row) = task::create_task(&w.pool, &NewTask {
+        source: "job", id: Some(id), global_cap: Some(1000), capability: "slow", external_id: &ext, principal: w.alice,
+        channel_instance: "chan", conversation_ref: "conv-1", conversation_id: conv.0, origin_turn_id: "t1",
+        description: "background tool slow", deadline_seconds: 3600, refuse: None, origin_tool: None,
+    }).await.unwrap() else { panic!("created") };
+    kubeclaw_store::task_output::stage_chunk(&w.pool, row.id, 0, b"THE SPILLED FILE CONTENT", 1 << 20).await.unwrap();
+    kubeclaw_store::task_output::finish_output(&w.pool, row.id).await.unwrap();
+    let replacement = json!([{"type": "text", "text": kubeclaw_coordinator::task::background_text::OUTPUT_RESULT_TEXT}]);
+    let too_large = json!([{"type": "text", "text": "tool exited 0: tool output too large"}]);
+    task::complete_task_preferring_output(&w.pool, "job", "slow", &ext, &too_large, true, Some(&replacement)).await.unwrap();
+    assert_eq!(deliver_pass(&w.deps).await.unwrap(), only(1, 0, 0));
+    let args = tool_calls(&server).await[0].0["params"]["arguments"].clone();
+    assert_eq!(args["status"], "completed", "the replacement made the task completed");
+    assert_eq!(args["result"], kubeclaw_coordinator::task::background_text::OUTPUT_RESULT_TEXT);
+    assert!(!args.to_string().contains("SPILLED"), "the file's bytes never reach the hook: {args}");
+}

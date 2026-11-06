@@ -563,6 +563,23 @@ pub async fn complete_task(
     content: &serde_json::Value,
     is_error: bool,
 ) -> anyhow::Result<CompleteOutcome> {
+    complete_task_preferring_output(pool, source, capability, external_id, content, is_error, None).await
+}
+
+/// `complete_task` for a background Job whose log result was unusable but whose process exited 0
+/// (docs/specs/2026-10-30-v2-task-progress-and-output.md 4.6). `output_content` is the replacement block array: when `Some` AND the
+/// locked row has a finished output (`output_sha256 IS NOT NULL`), the row completes with THAT content and `is_error = false`
+/// instead of `content` / `is_error`; the preview, the stored content and the outbox event text all use it (the spilled file never
+/// reaches a hook). In every other case, and always for `None`, it is `complete_task`.
+pub async fn complete_task_preferring_output(
+    pool: &PgPool,
+    source: &str,
+    capability: &str,
+    external_id: &str,
+    content: &serde_json::Value,
+    is_error: bool,
+    output_content: Option<&serde_json::Value>,
+) -> anyhow::Result<CompleteOutcome> {
     let scrubbed;
     let content = if contains_nul(content) {
         let mut owned = content.clone();
@@ -572,7 +589,6 @@ pub async fn complete_task(
     } else {
         content
     };
-    let preview = preview_of(content);
     let mut tx = pool.begin().await?;
     let locked: Option<TaskRowRaw> = sqlx::query_as(&format!(
         "SELECT {COLS} FROM task WHERE source = $1 AND capability = $2 AND external_key = $3 FOR UPDATE"
@@ -619,6 +635,16 @@ pub async fn complete_task(
         tx.commit().await?;
         return Ok(CompleteOutcome::NotRunning);
     }
+    // The replacement (spec 4.6): decided under the row lock, so a concurrent erase or sweep cannot change the answer.
+    let has_output: bool = sqlx::query_scalar("SELECT output_sha256 IS NOT NULL FROM task WHERE id = $1")
+        .bind(row.id.0)
+        .fetch_one(&mut *tx)
+        .await?;
+    let (content, is_error) = match output_content {
+        Some(replacement) if has_output => (replacement, false),
+        _ => (content, is_error),
+    };
+    let preview = preview_of(content);
     let done: TaskRowRaw = sqlx::query_as(&format!(
         "UPDATE task SET status = CASE WHEN $2 THEN 'failed' ELSE 'completed' END, \
                 ended_at = now(), delivery_status = 'pending', next_attempt_at = now(), \
@@ -1083,8 +1109,10 @@ async fn end_delivery(
     status: &str,
     reason: &str,
 ) -> anyhow::Result<bool> {
+    // The finished output of a row that will never be delivered is cleared here; `output_staged` is deliberately left for
+    // `task_output::sweep_task_output`, which is what drops the chunk rows.
     Ok(sqlx::query(
-        "UPDATE task SET delivery_status = $2, delivery_reason = $3 \
+        "UPDATE task SET delivery_status = $2, delivery_reason = $3, output_sha256 = NULL, output_size = NULL \
          WHERE id = $1 AND delivery_status = 'pending'",
     )
     .bind(id.0)
@@ -1110,30 +1138,52 @@ pub enum InjectOutcome {
     AlreadyHandled,
 }
 
+/// What a delivery expects of the task's finished output and whether to bind it (spec 4.7, item 5).
+#[derive(Debug, Clone, Copy)]
+pub struct OutputFlip<'a> {
+    /// The sha256 the follow-up's preview was built from (`task_output::load_output`). The flip compares it with the column, so an
+    /// output erased or replaced between the read and the flip is `AlreadyHandled` and the next attempt reads fresh state.
+    pub sha256: &'a str,
+    /// False under D15 (a guard withheld or replaced the Job's result) and when the blob could not be read: the columns are still
+    /// compared and cleared, nothing is bound.
+    pub bind: bool,
+}
+
 /// Delivery (R8): in ONE transaction flip `pending → delivered` (and drop `result_content`) and insert the
 /// synthetic assistant `tool_use` row and its `tool` result row. The flip is conditional on
 /// `delivery_status = 'pending'` and on the row's own `conversation_id`, so a second worker, a replay or a
-/// wrong conversation inserts nothing.
+/// wrong conversation inserts nothing. `output` is the sha the caller read; `None` means the caller saw no output, and a row that
+/// has one is then `AlreadyHandled`. A `Some` with `bind` also binds the blob to the synthetic assistant message, in the same
+/// transaction.
+///
+/// `AlreadyHandled` has TWO meanings and the caller must not treat it as final delivery: the row was already delivered (or is
+/// not this conversation's), OR the row is still `pending` but its output differs from `output.sha256` (finished, erased or
+/// replaced since the read). Nothing is persisted in either case; the caller re-reads the row and defers it only if it is
+/// still pending.
 pub async fn inject_result(
     pool: &PgPool,
     id: TaskId,
     conversation: ConversationId,
     assistant_content: &serde_json::Value,
     tool_content: &serde_json::Value,
+    output: Option<OutputFlip<'_>>,
 ) -> anyhow::Result<InjectOutcome> {
     let mut tx = pool.begin().await?;
-    let flipped: Option<uuid::Uuid> = sqlx::query_scalar(
-        "UPDATE task SET delivery_status = 'delivered', delivered_at = now(), result_content = NULL \
+    let flipped: Option<String> = sqlx::query_scalar(
+        "UPDATE task SET delivery_status = 'delivered', delivered_at = now(), result_content = NULL, \
+                output_sha256 = NULL, output_size = NULL \
          WHERE id = $1 AND delivery_status = 'pending' AND conversation_id = $2 \
-         RETURNING id",
+           AND output_sha256 IS NOT DISTINCT FROM $3 \
+         RETURNING channel_instance_id",
     )
     .bind(id.0)
     .bind(conversation.0)
+    .bind(output.map(|o| o.sha256))
     .fetch_optional(&mut *tx)
     .await?;
-    if flipped.is_none() {
+    let Some(channel_instance_id) = flipped else {
         return Ok(InjectOutcome::AlreadyHandled);
-    }
+    };
     let mut ids = [0i64; 2];
     for (slot, (role, content)) in [("assistant", assistant_content), ("tool", tool_content)]
         .into_iter()
@@ -1157,6 +1207,11 @@ pub async fn inject_result(
         .bind(content)
         .fetch_one(&mut *tx)
         .await?;
+    }
+    // The binding rides the SAME transaction as the flip (spec 4.7): both or neither. `BlobGone` (cannot happen in production: the
+    // orphan sweep exempts a pending output) rolls the whole transaction back when `tx` drops.
+    if let Some(o) = output.filter(|o| o.bind) {
+        crate::attachment::bind_attachments(&mut tx, ids[0], &channel_instance_id, &[o.sha256.to_string()]).await?;
     }
     tx.commit().await?;
     Ok(InjectOutcome::Injected {

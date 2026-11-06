@@ -913,12 +913,40 @@ async fn erase_core(
     .await
     .context("erase: null task event result snapshots")?;
 
+    // Staged task output of the tasks scrubbed below: the chunks go first (the scrub overwrites the conversation_ref this subquery
+    // matches on). Task rows are scrubbed in place, never deleted, so the FK cascade of task_output_chunk never fires.
+    // The rows are locked FOR UPDATE first: an in-flight `stage_chunk` (counter UPDATE done, chunk INSERT uncommitted) holds
+    // its row lock, so this waits for it to commit; the DELETE below then runs as a new READ COMMITTED statement and sees its
+    // chunk. A stage that starts after our lock blocks on the row until this tx ends, when the conversation DELETE has
+    // cancelled the task (trigger), so it answers NotRunning. No chunk can survive the scrub's `output_staged = 0`.
+    sqlx::query(
+        "SELECT id FROM task WHERE (channel_instance_id = $1 AND conversation_ref = $2) OR conversation_id = $3 \
+         ORDER BY id FOR UPDATE",
+    )
+    .bind(instance)
+    .bind(conversation_ref)
+    .bind(conv)
+    .execute(&mut *tx)
+    .await
+    .context("erase: lock tasks")?;
+    sqlx::query(
+        "DELETE FROM task_output_chunk WHERE task_id IN ( \
+             SELECT id FROM task WHERE (channel_instance_id = $1 AND conversation_ref = $2) OR conversation_id = $3)",
+    )
+    .bind(instance)
+    .bind(conversation_ref)
+    .bind(conv)
+    .execute(&mut *tx)
+    .await
+    .context("erase: delete staged task output")?;
+
     // Tasks: content out, shape kept. Must not touch status / ended_at / cancelled_by / delivery_status (CHECKs),
     // keeps result_preview NULL-ness (task_result_shape), and leaves conversation_id for the trigger.
     let tasks_scrubbed = sqlx::query(
         "UPDATE task SET description = '[erased]', \
                 result_preview = CASE WHEN result_preview IS NULL THEN NULL ELSE '[erased]' END, \
-                result_content = NULL, progress_note = NULL, conversation_ref = $3 \
+                result_content = NULL, progress_note = NULL, output_sha256 = NULL, output_size = NULL, \
+                output_staged = 0, conversation_ref = $3 \
          WHERE (channel_instance_id = $1 AND conversation_ref = $2) OR conversation_id = $4",
     )
     .bind(instance)
@@ -997,11 +1025,15 @@ async fn erase_core(
         .fetch_all(&mut *tx)
         .await
     .context("erase: lock blobs")?;
-        sqlx::query(
+        // Also keep a blob another conversation's task still holds as its pending output (this conversation's own tasks
+        // were scrubbed above, so they no longer count).
+        sqlx::query(&format!(
             "DELETE FROM blob b WHERE b.channel_instance_id = $1 AND b.sha256 = ANY($2) AND NOT EXISTS ( \
                  SELECT 1 FROM message_attachment ma \
-                 WHERE ma.channel_instance_id = b.channel_instance_id AND ma.sha256 = b.sha256)",
-        )
+                 WHERE ma.channel_instance_id = b.channel_instance_id AND ma.sha256 = b.sha256) \
+             AND {}",
+            crate::attachment::NOT_HELD_BY_TASK_OUTPUT
+        ))
         .bind(instance)
         .bind(&shas)
         .execute(&mut *tx)
