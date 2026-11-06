@@ -231,6 +231,7 @@ mod tests {
             progress_note: None,
             progress_at: None,
             origin_tool: None,
+            group_id: None,
             username: None,
         }
     }

@@ -213,6 +213,9 @@ pub struct TaskRow {
     pub progress_at: Option<DateTime<Utc>>,
     /// Raw name of the capability tool whose call started the task (safe names only); NULL for jobs and for older rows.
     pub origin_tool: Option<String>,
+    /// The task group this row belongs to (`kubeclaw/join_tasks`); `None` for an ungrouped row and after a detach. Kept on a
+    /// delivered member so `list_tasks` still shows it.
+    pub group_id: Option<uuid::Uuid>,
     /// Filled by the admin list only (a join); `None` everywhere else.
     pub username: Option<String>,
 }
@@ -250,6 +253,7 @@ struct TaskRowRaw {
     progress_note: Option<String>,
     progress_at: Option<DateTime<Utc>>,
     origin_tool: Option<String>,
+    group_id: Option<uuid::Uuid>,
     #[sqlx(default)]
     username: Option<String>,
 }
@@ -292,6 +296,7 @@ impl TryFrom<TaskRowRaw> for TaskRow {
             progress_note: r.progress_note,
             progress_at: r.progress_at,
             origin_tool: r.origin_tool,
+            group_id: r.group_id,
             username: r.username,
         })
     }
@@ -302,7 +307,7 @@ const COLS: &str = "id, source, capability, external_id, principal, channel_inst
     delivery_attempts, delivery_reason, next_attempt_at, created_at, deadline_at, ended_at, \
     delivered_at, cancelled_by, cancel_reason, result_is_error, result_preview, result_content, \
     nested_calls, cap_notified_at, cap_notify_attempts, notice_sent_at, \
-    progress_note, progress_at, origin_tool";
+    progress_note, progress_at, origin_tool, group_id";
 
 fn rows(raw: Vec<TaskRowRaw>) -> anyhow::Result<Vec<TaskRow>> {
     raw.into_iter().map(TaskRow::try_from).collect()
