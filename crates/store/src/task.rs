@@ -221,7 +221,7 @@ pub struct TaskRow {
 }
 
 #[derive(sqlx::FromRow)]
-struct TaskRowRaw {
+pub(crate) struct TaskRowRaw {
     id: uuid::Uuid,
     source: String,
     capability: String,
@@ -309,7 +309,7 @@ const COLS: &str = "id, source, capability, external_id, principal, channel_inst
     nested_calls, cap_notified_at, cap_notify_attempts, notice_sent_at, \
     progress_note, progress_at, origin_tool, group_id";
 
-fn rows(raw: Vec<TaskRowRaw>) -> anyhow::Result<Vec<TaskRow>> {
+pub(crate) fn rows(raw: Vec<TaskRowRaw>) -> anyhow::Result<Vec<TaskRow>> {
     raw.into_iter().map(TaskRow::try_from).collect()
 }
 
@@ -1021,17 +1021,17 @@ pub async fn principal_is_active(pool: &PgPool, principal: PrincipalId) -> anyho
 
 /// `COLS` without the (up to 16 MiB) result: the same columns, `result_content` selected as NULL. A batch of due
 /// rows must never hold more than one result in memory (`load_result_content` fetches it per row, at injection).
-fn cols_without_content() -> String {
+pub(crate) fn cols_without_content() -> String {
     COLS.replace("result_content,", "NULL::jsonb AS result_content,")
 }
 
 /// Rows whose delivery is due: `pending AND next_attempt_at <= now()`, oldest result first. METADATA ONLY:
 /// `result_content` is `None` on every returned row (spec G5b final B); the worker loads it for the one row it
-/// injects with `load_result_content`.
+/// injects with `load_result_content`. A grouped row is delivered by its group (task_group), never alone: D5.
 pub async fn pending_deliveries(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<TaskRow>> {
     let raw: Vec<TaskRowRaw> = sqlx::query_as(&format!(
         "SELECT {} FROM task \
-         WHERE delivery_status = 'pending' AND next_attempt_at <= now() \
+         WHERE delivery_status = 'pending' AND next_attempt_at <= now() AND group_id IS NULL \
          ORDER BY ended_at, id LIMIT $1",
         cols_without_content()
     ))
@@ -1098,7 +1098,7 @@ pub async fn lease_delivery(pool: &PgPool, id: TaskId, secs: i64) -> anyhow::Res
     Ok(sqlx::query(
         "UPDATE task SET next_attempt_at = now() + $2::bigint * interval '1 second' \
          WHERE id = $1 AND delivery_status = 'pending' AND next_attempt_at <= now() \
-               AND conversation_id IS NOT NULL",
+               AND conversation_id IS NOT NULL AND group_id IS NULL",
     )
     .bind(id.0)
     .bind(secs)

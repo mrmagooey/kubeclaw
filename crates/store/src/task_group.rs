@@ -5,6 +5,7 @@
 use crate::conversation::ConversationId;
 use crate::task::TaskId;
 use crate::PrincipalId;
+use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 
 pub const GROUP_MIN_TASKS: usize = 2;
@@ -126,4 +127,148 @@ async fn classify(
         }
     }
     Ok((ids[0], JoinRefusal::Retry))
+}
+
+#[derive(sqlx::FromRow, Debug, Clone)]
+pub struct GroupRow {
+    pub id: uuid::Uuid,
+    pub principal: uuid::Uuid,
+    pub conversation_id: uuid::Uuid,
+    pub channel_instance_id: String,
+    pub conversation_ref: String,
+    pub size: i16,
+    pub wait_until: DateTime<Utc>,
+    pub ready_at: Option<DateTime<Utc>>,
+    pub status: String,
+    pub delivery_attempts: i32,
+    pub next_attempt_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+const GROUP_COLS: &str = "id, principal, conversation_id, channel_instance_id, conversation_ref, size, wait_until, ready_at, \
+                          status, delivery_attempts, next_attempt_at, created_at";
+
+pub async fn get_group(pool: &PgPool, id: uuid::Uuid) -> anyhow::Result<Option<GroupRow>> {
+    Ok(sqlx::query_as(&format!("SELECT {GROUP_COLS} FROM task_group WHERE id = $1"))
+        .bind(id)
+        .fetch_optional(pool)
+        .await?)
+}
+
+/// The group's members, METADATA ONLY (`result_content` selected as NULL), oldest first. "Included" members are the ones with
+/// `delivery_status = 'pending'`; "cancelled" ones have `status = 'cancelled'`.
+pub async fn group_members(pool: &PgPool, group: uuid::Uuid) -> anyhow::Result<Vec<crate::task::TaskRow>> {
+    let raw: Vec<crate::task::TaskRowRaw> = sqlx::query_as(&format!(
+        "SELECT {} FROM task WHERE group_id = $1 ORDER BY created_at, id",
+        crate::task::cols_without_content()
+    ))
+    .bind(group)
+    .fetch_all(pool)
+    .await?;
+    crate::task::rows(raw)
+}
+
+/// Readiness and detach (spec 4.4). Selects open, unready groups whose members are all terminal or whose `wait_until` has passed
+/// (`FOR UPDATE SKIP LOCKED`, so two workers never ready one group); for each: `ready_at = next_attempt_at = now()`, then ONE
+/// detach UPDATE `group_id = NULL WHERE group_id = $g AND status = 'running'`. The detach is filtered on `status = 'running'` and a
+/// completion locks the task row, so a member completing concurrently either completes first and stays grouped or is detached and
+/// delivers alone later; it can never be both. One transaction per batch. Returns the ids made ready.
+pub async fn mark_ready_groups(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<uuid::Uuid>> {
+    let mut tx = pool.begin().await?;
+    let due: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT g.id FROM task_group g \
+         WHERE g.status = 'open' AND g.ready_at IS NULL \
+           AND (g.wait_until <= now() \
+                OR NOT EXISTS (SELECT 1 FROM task t WHERE t.group_id = g.id AND t.status = 'running')) \
+         ORDER BY g.wait_until, g.id LIMIT $1 FOR UPDATE OF g SKIP LOCKED",
+    )
+    .bind(limit)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut made_ready = Vec::with_capacity(due.len());
+    for id in due {
+        let flipped = sqlx::query(
+            "UPDATE task_group SET ready_at = now(), next_attempt_at = now() WHERE id = $1 AND ready_at IS NULL",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if flipped == 1 {
+            sqlx::query("UPDATE task SET group_id = NULL WHERE group_id = $1 AND status = 'running'")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            made_ready.push(id);
+        }
+    }
+    tx.commit().await?;
+    Ok(made_ready)
+}
+
+/// Ready groups whose lease or backoff has run out, oldest ready first.
+pub async fn due_groups(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<GroupRow>> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT {GROUP_COLS} FROM task_group \
+         WHERE status = 'open' AND ready_at IS NOT NULL AND next_attempt_at <= now() \
+         ORDER BY ready_at, id LIMIT $1"
+    ))
+    .bind(limit)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// One failed attempt: `delivery_attempts += 1`, `next_attempt_at` backs off exactly like a row (`task::delivery_backoff_secs`).
+/// `None` = the group is no longer open (someone else finished it).
+pub async fn defer_group(pool: &PgPool, id: uuid::Uuid) -> anyhow::Result<Option<i32>> {
+    let mut tx = pool.begin().await?;
+    let attempts: Option<i32> = sqlx::query_scalar(
+        "SELECT delivery_attempts FROM task_group WHERE id = $1 AND status = 'open' FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(before) = attempts else {
+        return Ok(None);
+    };
+    sqlx::query(
+        "UPDATE task_group SET delivery_attempts = delivery_attempts + 1, \
+                next_attempt_at = now() + $2::bigint * interval '1 second' WHERE id = $1",
+    )
+    .bind(id)
+    .bind(crate::task::delivery_backoff_secs(before))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some(before + 1))
+}
+
+/// The lease of a follow-up that was just STARTED (not an attempt). A compare-and-set on a group that is still due, so a worker
+/// holding a stale batch cannot lease a group another worker already leased.
+pub async fn lease_group(pool: &PgPool, id: uuid::Uuid, secs: i64) -> anyhow::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE task_group SET next_attempt_at = now() + $2::bigint * interval '1 second' \
+         WHERE id = $1 AND status = 'open' AND ready_at IS NOT NULL AND next_attempt_at <= now()",
+    )
+    .bind(id)
+    .bind(secs)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Ends an OPEN group as `empty`, `refused` or `undeliverable`; true iff this call ended it.
+pub async fn end_group(pool: &PgPool, id: uuid::Uuid, status: &str) -> anyhow::Result<bool> {
+    anyhow::ensure!(
+        matches!(status, "empty" | "refused" | "undeliverable"),
+        "end_group takes empty, refused or undeliverable, not {status:?}"
+    );
+    Ok(sqlx::query("UPDATE task_group SET status = $2 WHERE id = $1 AND status = 'open'")
+        .bind(id)
+        .bind(status)
+        .execute(pool)
+        .await?
+        .rows_affected()
+        == 1)
 }

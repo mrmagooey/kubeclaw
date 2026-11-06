@@ -338,3 +338,167 @@ async fn two_overlapping_joins_race_and_exactly_one_wins() {
     assert_eq!(joined, 1, "{r1:?} / {r2:?}");
     assert_eq!((group_count(&w).await, grouped_count(&w).await), (1, 2), "one group, two members, the loser left no trace");
 }
+
+async fn joined(w: &World, ids: &[TaskId]) -> uuid::Uuid {
+    match join(w, ids).await {
+        JoinOutcome::Joined { group } => group,
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn rewind_wait(w: &World, group: uuid::Uuid) {
+    // `wait_until` may move backwards freely: the 24 h CHECK is an upper bound
+    sqlx::query("UPDATE task_group SET wait_until = now() - interval '1 second' WHERE id = $1")
+        .bind(group)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_group_is_ready_only_when_every_member_is_terminal_and_cancelled_counts() {
+    let w = world().await;
+    let (a, b) = (job(&w, "scan").await, job(&w, "scan").await);
+    let g = joined(&w, &[a, b]).await;
+    assert!(task_group::mark_ready_groups(&w.pool, 20).await.unwrap().is_empty(), "two running members: not ready");
+    end_with(&w, a, "completed").await;
+    assert!(task_group::mark_ready_groups(&w.pool, 20).await.unwrap().is_empty(), "one still running: not ready");
+    assert!(task_group::due_groups(&w.pool, 20).await.unwrap().is_empty(), "an unready group is never due");
+    end_with(&w, b, "cancelled").await;
+    assert_eq!(task_group::mark_ready_groups(&w.pool, 20).await.unwrap(), vec![g], "completed + cancelled: ready");
+    let row = task_group::get_group(&w.pool, g).await.unwrap().unwrap();
+    assert!(row.ready_at.is_some() && row.next_attempt_at.is_some() && row.status == "open");
+    assert!(task_group::mark_ready_groups(&w.pool, 20).await.unwrap().is_empty(), "ready once");
+    let due = task_group::due_groups(&w.pool, 20).await.unwrap();
+    assert_eq!(due.iter().map(|d| d.id).collect::<Vec<_>>(), vec![g]);
+    // both members stay grouped (a cancelled one keeps its group id for the header's `cancelled:` list)
+    assert_eq!(task::get_task(&w.pool, b).await.unwrap().unwrap().group_id, Some(g));
+}
+
+#[tokio::test]
+async fn wait_expiry_makes_the_group_ready_and_detaches_only_the_running_members() {
+    let w = world().await;
+    let (done, running) = (job(&w, "scan").await, job(&w, "scan").await);
+    let g = joined(&w, &[done, running]).await;
+    end_with(&w, done, "completed").await;
+    assert!(task_group::mark_ready_groups(&w.pool, 20).await.unwrap().is_empty(), "wait not over, one running");
+    rewind_wait(&w, g).await;
+    assert_eq!(task_group::mark_ready_groups(&w.pool, 20).await.unwrap(), vec![g]);
+    assert_eq!(task::get_task(&w.pool, done).await.unwrap().unwrap().group_id, Some(g), "the finished member stays");
+    assert_eq!(task::get_task(&w.pool, running).await.unwrap().unwrap().group_id, None, "the running member leaves");
+    // the detached member is an ordinary row again: it completes into the per-row queue
+    end_with(&w, running, "completed").await;
+    let queue: Vec<TaskId> = task::pending_deliveries(&w.pool, 20).await.unwrap().into_iter().map(|r| r.id).collect();
+    assert_eq!(queue, vec![running], "only the detached row is in the per-row queue; the grouped one waits for its group");
+}
+
+#[tokio::test]
+async fn detach_never_leaves_a_running_member_grouped_whatever_the_interleaving() {
+    // The detach is ONE statement filtered on status = 'running' and the completion locks the row: whichever commits first, a
+    // ready group never holds a running member and a member is never both detached and completed-into-the-group.
+    let w = world().await;
+    for round in 0..15 {
+        let (a, b) = (job(&w, "scan").await, job(&w, "scan").await);
+        let g = joined(&w, &[a, b]).await;
+        end_with(&w, a, "completed").await;
+        rewind_wait(&w, g).await;
+        let (p1, p2) = (w.pool.clone(), w.pool.clone());
+        let finishing = tokio::spawn(async move {
+            sqlx::query(
+                "UPDATE task SET status = 'completed', ended_at = now(), delivery_status = 'pending', next_attempt_at = now(), \
+                        result_is_error = false, result_preview = 'ok', result_content = '[]'::jsonb WHERE id = $1 AND status = 'running'",
+            )
+            .bind(b.0)
+            .execute(&p1)
+            .await
+            .unwrap();
+        });
+        let readying = tokio::spawn(async move { task_group::mark_ready_groups(&p2, 20).await.unwrap() });
+        finishing.await.unwrap();
+        assert_eq!(readying.await.unwrap(), vec![g], "round {round}");
+        let (running_grouped,): (i64,) = sqlx::query_as("SELECT count(*) FROM task WHERE group_id IS NOT NULL AND status = 'running'")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+        assert_eq!(running_grouped, 0, "round {round}: no running member stays grouped");
+        // The two outcomes are each internally consistent, and only one of them is possible per round:
+        //  - detach committed first: b has group_id NULL, completed afterwards as an ordinary row, so it IS in the per-row queue;
+        //  - completion committed first: b is terminal, keeps group_id = g and is NOT in the per-row queue (it waits for its group).
+        let rb = task::get_task(&w.pool, b).await.unwrap().unwrap();
+        let ra = task::get_task(&w.pool, a).await.unwrap().unwrap();
+        let queue: Vec<TaskId> = task::pending_deliveries(&w.pool, 100).await.unwrap().into_iter().map(|r| r.id).collect();
+        assert_eq!(ra.group_id, Some(g), "round {round}: the member that was terminal at readiness keeps the group id");
+        assert!(!queue.contains(&a), "round {round}: a terminal grouped member never appears in the per-row queue");
+        match rb.group_id {
+            None => assert!(queue.contains(&b), "round {round}: detached first, so b delivers alone and is queued"),
+            Some(grp) => {
+                assert_eq!(grp, g, "round {round}");
+                assert!(!queue.contains(&b), "round {round}: completed into the group, so b is not queued alone");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_grouped_row_never_delivers_alone_and_its_stale_lease_fails() {
+    let w = world().await;
+    let (a, b) = (pending_job(&w, "scan").await, pending_job(&w, "scan").await);
+    let free = pending_job(&w, "scan").await;
+    let _g = joined(&w, &[a, b]).await;
+    let queue: Vec<TaskId> = task::pending_deliveries(&w.pool, 20).await.unwrap().into_iter().map(|r| r.id).collect();
+    assert_eq!(queue, vec![free], "positive control: the ungrouped row is queued, the grouped ones are not");
+    assert!(!task::lease_delivery(&w.pool, a, 600).await.unwrap(), "a stale batch cannot lease a grouped row");
+    assert!(task::lease_delivery(&w.pool, free, 600).await.unwrap(), "positive control: the ungrouped row leases");
+}
+
+#[tokio::test]
+async fn a_join_that_loses_the_lease_race_is_refused_and_one_that_wins_fails_the_stale_lease() {
+    let w = world().await;
+    let (a, b) = (pending_job(&w, "scan").await, pending_job(&w, "scan").await);
+    // the per-row path leased `a` first
+    assert!(task::lease_delivery(&w.pool, a, 600).await.unwrap());
+    assert_eq!(join(&w, &[a, b]).await, JoinOutcome::Refused { id: a, reason: JoinRefusal::InProgress });
+    assert_eq!(group_count(&w).await, 0);
+    // a due pending row joins; its stale per-row lease then fails
+    let (c, d) = (pending_job(&w, "scan").await, pending_job(&w, "scan").await);
+    assert!(matches!(join(&w, &[c, d]).await, JoinOutcome::Joined { .. }));
+    assert!(!task::lease_delivery(&w.pool, c, 600).await.unwrap());
+}
+
+#[tokio::test]
+async fn group_members_come_back_in_creation_order_without_result_content() {
+    let w = world().await;
+    let (a, b, c) = (pending_job(&w, "scan").await, pending_job(&w, "scan").await, pending_job(&w, "scan").await);
+    let g = joined(&w, &[c, a, b]).await; // argument order is not creation order
+    let rows = task_group::group_members(&w.pool, g).await.unwrap();
+    assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![a, b, c]);
+    assert!(rows.iter().all(|r| r.result_content.is_none() && r.group_id == Some(g)), "metadata only");
+}
+
+#[tokio::test]
+async fn defer_lease_and_end_are_conditional_cas_steps() {
+    let w = world().await;
+    let (a, b) = (pending_job(&w, "scan").await, pending_job(&w, "scan").await);
+    let g = joined(&w, &[a, b]).await;
+    assert_eq!(task_group::defer_group(&w.pool, g).await.unwrap(), Some(1), "defer works on an open group (it counts an attempt)");
+    assert!(!task_group::lease_group(&w.pool, g, 600).await.unwrap(), "an unready group cannot be leased");
+    task_group::mark_ready_groups(&w.pool, 20).await.unwrap();
+    let ready = task_group::get_group(&w.pool, g).await.unwrap().unwrap();
+    assert_eq!(ready.delivery_attempts, 1);
+    assert!(task_group::lease_group(&w.pool, g, 600).await.unwrap(), "a due ready group leases");
+    assert!(!task_group::lease_group(&w.pool, g, 600).await.unwrap(), "the second lease is not due: exactly one worker wins");
+    let leased = task_group::get_group(&w.pool, g).await.unwrap().unwrap();
+    assert_eq!(leased.delivery_attempts, 1, "a lease is not an attempt");
+    assert!(leased.next_attempt_at.unwrap() > chrono::Utc::now() + chrono::Duration::seconds(590));
+    assert!(task_group::due_groups(&w.pool, 20).await.unwrap().is_empty(), "a leased group is not due");
+    // backoff doubles: 5 s, then 10 s
+    assert_eq!(task_group::defer_group(&w.pool, g).await.unwrap(), Some(2));
+    let d = task_group::get_group(&w.pool, g).await.unwrap().unwrap();
+    let wait = (d.next_attempt_at.unwrap() - chrono::Utc::now()).num_seconds();
+    assert!((8..=10).contains(&wait), "5 s * 2^1 = 10 s, got {wait}");
+    // end: conditional on open; a second end and a stale defer are no-ops
+    assert!(task_group::end_group(&w.pool, g, "empty").await.unwrap());
+    assert!(!task_group::end_group(&w.pool, g, "refused").await.unwrap());
+    assert_eq!(task_group::defer_group(&w.pool, g).await.unwrap(), None);
+    assert_eq!(task_group::get_group(&w.pool, g).await.unwrap().unwrap().status, "empty");
+}
