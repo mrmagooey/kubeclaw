@@ -367,7 +367,7 @@ async fn every_pre_job_gate_refuses_with_no_row_and_no_runner_call_and_its_contr
     // CONTROL: the same call with every gate satisfied starts a job.
     let (t, n, s, codes) = gate_case(|_| "SELECT 1".into(), |_| {}, false).await;
     assert!(
-        t.starts_with("task ") && t.ends_with("started: background tool slow"),
+        t.starts_with("task ") && t.ends_with(&format!("started: background tool slow{}", kubeclaw_coordinator::task::JOIN_HINT)),
         "{t}"
     );
     assert_eq!((n, s), (1, 1));

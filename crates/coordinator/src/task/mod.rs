@@ -60,6 +60,9 @@ pub fn truncation_marker(n: usize) -> String {
 }
 
 /// The follow-up text of a timed-out JOB row (spec §14): the capability text would name the wrong party.
+/// Appended to the two "started" texts so the model learns the tool exists (docs/specs/2026-10-30-v2-task-join.md 4.1). One fixed
+/// text for every principal, even one without the grant: the tool is then simply not offered.
+pub const JOIN_HINT: &str = "; to receive several tasks' results in one reply, call kubeclaw/join_tasks with their ids";
 pub const JOB_TIMEOUT_RESULT_TEXT: &str = "the tool did not finish before the task's deadline";
 
 /// Fixed texts of the background start sequence and of a Job's failure results (spec §17). Tests assert against these.
@@ -80,7 +83,7 @@ pub mod background_text {
     pub const OUTPUT_RESULT_TEXT: &str = "the tool's result is in its attached output";
     /// What the model reads the moment a background tool starts (D3).
     pub fn job_started(task_id: &str, tool: &str) -> String {
-        format!("task {task_id} started: background tool {tool}")
+        format!("task {task_id} started: background tool {tool}{}", super::JOIN_HINT)
     }
 }
 
@@ -292,7 +295,7 @@ mod tests {
         );
         assert_eq!(
             job_started("0b0f", "scan_site"),
-            "task 0b0f started: background tool scan_site"
+            "task 0b0f started: background tool scan_site; to receive several tasks' results in one reply, call kubeclaw/join_tasks with their ids"
         );
     }
 
@@ -325,5 +328,19 @@ mod tests {
             "task could not be created: external_id already in use"
         );
         assert_eq!(MODEL_RESULT_MAX_CHARS, 16_000);
+    }
+
+    #[test]
+    fn task_start_texts_gain_the_join_sentence_and_existing_texts_do_not() {
+        assert_eq!(JOIN_HINT, "; to receive several tasks' results in one reply, call kubeclaw/join_tasks with their ids");
+        assert!(background_text::job_started("1", "t").ends_with(JOIN_HINT));
+        // none of the refusal / error texts of the start sequences carries the sentence
+        for t in [
+            background_text::JOB_CAPACITY_TEXT, background_text::JOB_QUOTA_TEXT, background_text::JOB_LIMIT_TEXT,
+            background_text::JOB_ANONYMOUS_TEXT, background_text::JOB_REGISTRATION_FAILED_TEXT,
+            TASK_ID_IN_USE_TEXT, TASK_QUOTA_TEXT, TASK_LIMIT_TEXT, TASK_ANONYMOUS_TEXT, TASK_REGISTRATION_FAILED_TEXT,
+        ] {
+            assert!(!t.contains("join_tasks"), "{t}");
+        }
     }
 }

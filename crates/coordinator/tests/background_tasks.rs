@@ -109,7 +109,7 @@ async fn a_valid_meta_creates_a_task_bound_to_the_pinned_context_and_the_model_s
         .expect("a task row");
     assert_eq!(
         seen,
-        format!("scan started\ntask {} started: full scan", row.id.0)
+        format!("scan started\ntask {} started: full scan{}", row.id.0, kubeclaw_coordinator::task::JOIN_HINT)
     );
     assert_eq!(row.status, TaskStatus::Running);
     // Bound to the PINNED context: the original principal, never the service principal.
@@ -273,7 +273,7 @@ async fn a_retried_tools_call_returns_the_current_state_and_never_a_second_row()
         .unwrap()
         .unwrap()
         .id;
-    assert!(first.ends_with(&format!("task {} started: scan", id.0)));
+    assert!(first.ends_with(&format!("task {} started: scan{}", id.0, kubeclaw_coordinator::task::JOIN_HINT)));
     // Same conversation, same id (case-folded): the CURRENT state, one row.
     let again = call(
         &w,

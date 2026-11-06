@@ -301,3 +301,30 @@ async fn list_shape_filters_pagination_get_with_content_and_delete() {
     .unwrap();
     assert_eq!(audit, 1);
 }
+
+#[tokio::test]
+async fn the_admin_task_json_shows_the_group_or_null() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let alice = insert_user(&pool, "alice", None, "active").await;
+    insert_channel(&pool, "chan-a", "none").await;
+    let conv = load_or_create_conversation(&pool, "chan-a", "c1").await.unwrap();
+    let a = task_for(&pool, alice, "c1", "g-1").await;
+    let b = task_for(&pool, alice, "c1", "g-2").await;
+    let lone = task_for(&pool, alice, "c1", "g-3").await;
+    let out = kubeclaw_store::task_group::join_group(&pool, PrincipalId(alice), "chan-a", "c1", conv, &[a.id, b.id], 3600)
+        .await
+        .unwrap();
+    let kubeclaw_store::task_group::JoinOutcome::Joined { group } = out else { panic!("{out:?}") };
+    seed_admin(&pool, "root", "pw-root-admin-1").await.unwrap();
+    let addr = spawn_admin_server(pool.clone()).await;
+    let tok = http_login(addr, "root", "pw-root-admin-1").await;
+    let get = |id: uuid::Uuid| {
+        let (tok, c) = (tok.clone(), reqwest::Client::new());
+        async move {
+            c.get(format!("http://{addr}/admin/tasks/{id}")).bearer_auth(tok).send().await.unwrap().json::<Value>().await.unwrap()
+        }
+    };
+    assert_eq!(get(a.id.0).await["group"], group.to_string());
+    assert_eq!(get(b.id.0).await["group"], group.to_string());
+    assert!(get(lone.id.0).await["group"].is_null(), "positive control: an ungrouped task shows null");
+}
