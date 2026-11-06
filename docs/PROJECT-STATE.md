@@ -2270,6 +2270,7 @@ Accepted risks and follow-ups:
 - An output-changed race on delivery can re-run the `on_tool_result` guard under a new turn id and queue a second hook notice.
 - When a Job result already has 10 attachment blocks plus the output ref, the model text still describes the dropped block as a user-facing attachment.
 - Staged chunks and the cancelled-output clear depend on the sweeper tick; there is no age-based backstop if the sweeper is down (bounded by the cap and the sweeper's own timeout step).
+- `graceful_shutdown::restarting_the_broker_terminates_the_old_pod_promptly` (8 s budget) fails whenever channel-matrix is running: the broker drains in-flight HTTP exchanges for up to `DRAIN_DEADLINE` (20 s), and channel-matrix's 30 s `/sync` long-poll to conduit is almost always one of them (measured 9.6-21.5 s with it, 2.1-2.4 s with it scaled to 0, 2026-11-06). Either the broker should sever idle long-polls on SIGTERM or the test should stop the long-poll first.
 
 ### From the small interface items, `docs/specs/2026-10-29-v2-small-interface-items.md`
 

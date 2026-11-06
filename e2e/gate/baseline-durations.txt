@@ -1,9 +1,9 @@
 762.00 secret_backends 15
 442.00 background_jobs 9
-420.00 task_progress_output 6
 330.00 capability_composition 27
 310.00 identity 6
 295.00 task_complete_hook 9
+286.00 task_progress_output 6
 231.00 device_identity 10
 209.00 hook_extensions 4
 196.00 workload_identity 8
