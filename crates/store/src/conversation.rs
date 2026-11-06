@@ -1025,11 +1025,15 @@ async fn erase_core(
         .fetch_all(&mut *tx)
         .await
     .context("erase: lock blobs")?;
-        sqlx::query(
+        // Also keep a blob another conversation's task still holds as its pending output (this conversation's own tasks
+        // were scrubbed above, so they no longer count).
+        sqlx::query(&format!(
             "DELETE FROM blob b WHERE b.channel_instance_id = $1 AND b.sha256 = ANY($2) AND NOT EXISTS ( \
                  SELECT 1 FROM message_attachment ma \
-                 WHERE ma.channel_instance_id = b.channel_instance_id AND ma.sha256 = b.sha256)",
-        )
+                 WHERE ma.channel_instance_id = b.channel_instance_id AND ma.sha256 = b.sha256) \
+             AND {}",
+            crate::attachment::NOT_HELD_BY_TASK_OUTPUT
+        ))
         .bind(instance)
         .bind(&shas)
         .execute(&mut *tx)

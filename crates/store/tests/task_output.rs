@@ -481,6 +481,64 @@ async fn conversation_erase_clears_output_columns_deletes_chunks_and_lifts_the_o
     assert_eq!((staged, chunks), (5, 1), "positive control: the other conversation is untouched");
 }
 
+/// Conversation A (`c1`) references blob `bytes` through a message attachment; returns its sha.
+async fn attach_to_c1(w: &World, bytes: &[u8]) -> String {
+    let x = sha(bytes);
+    attachment::insert_blob(&w.pool, "chan-1", &x, "text/plain", bytes.len() as i64, bytes).await.unwrap();
+    let msg = kubeclaw_store::conversation::append_message(&w.pool, w.conv, "user", &json!([{"type": "text", "text": "hi"}]), None)
+        .await
+        .unwrap();
+    let mut tx = w.pool.begin().await.unwrap();
+    attachment::bind_attachments(&mut tx, msg, "chan-1", &[x.clone()]).await.unwrap();
+    tx.commit().await.unwrap();
+    x
+}
+
+async fn blob_count(w: &World, x: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM blob WHERE channel_instance_id = 'chan-1' AND sha256 = $1")
+        .bind(x)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn conversation_erase_keeps_a_blob_another_conversations_pending_task_output_holds() {
+    let w = world().await;
+    let bytes = b"shared bytes".to_vec();
+    let x = attach_to_c1(&w, &bytes).await;
+    // conversation B (c2, same instance): a completed job whose finished output is the same content, delivery pending
+    let conv2 = load_or_create_conversation(&w.pool, "chan-1", "c2").await.unwrap();
+    let id = uuid::Uuid::new_v4();
+    let ext = task::job_external_id(id);
+    let b = match task::create_task(&w.pool, &NewTask {
+        source: "job", id: Some(id), global_cap: Some(1000), capability: "scan", external_id: &ext, principal: w.principal,
+        channel_instance: "chan-1", conversation_ref: "c2", conversation_id: conv2.0, origin_turn_id: "t", description: "d",
+        deadline_seconds: 3600, refuse: None, origin_tool: None,
+    }).await.unwrap() { CreateOutcome::Created(r) => r.id, o => panic!("{o:?}") };
+    stage(&w, b, 0, &bytes).await;
+    let FinishOutcome::Finished { sha256, .. } = out::finish_output(&w.pool, b).await.unwrap() else { panic!("finish") };
+    assert_eq!(sha256, x, "same content, same instance: one content-addressed blob");
+    let done = complete_job(&w, b, "scan", json!([{"type": "text", "text": "done"}]), false, None).await;
+    assert!(matches!(done, CompleteOutcome::Completed(_)));
+    assert!(out::load_output(&w.pool, b).await.unwrap().is_some(), "precondition: B's output is loadable");
+    // erase A
+    erase(&w.pool, "chan-1", "c1").await.unwrap().expect("existed");
+    assert_eq!(blob_count(&w, &x).await, 1, "the blob B's pending output holds survives A's erase");
+    assert!(out::load_output(&w.pool, b).await.unwrap().is_some(), "B's output still loads");
+    assert!(attachment::fetch_blob_prefix(&w.pool, "chan-1", &x, 64).await.unwrap().is_some(), "and its bytes are readable");
+}
+
+#[tokio::test]
+async fn conversation_erase_deletes_a_blob_nothing_else_holds() {
+    // positive control for the test above: with no pending task output, the same erase reclaims the blob
+    let w = world().await;
+    let x = attach_to_c1(&w, b"shared bytes").await;
+    assert_eq!(blob_count(&w, &x).await, 1);
+    erase(&w.pool, "chan-1", "c1").await.unwrap().expect("existed");
+    assert_eq!(blob_count(&w, &x).await, 0);
+}
+
 #[tokio::test]
 async fn principal_erase_clears_output_columns_and_deletes_chunks_of_every_task_of_the_principal() {
     let w = world().await;

@@ -363,6 +363,14 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", sha2::Sha256::digest(bytes))
 }
 
+/// SQL predicate over a `blob b` row: no task still holds this blob as its finished output pending delivery (spec 4.8).
+/// Shared by the orphan sweep and the conversation erase's blob reclaim, so neither deletes an output another task will deliver.
+pub(crate) const NOT_HELD_BY_TASK_OUTPUT: &str = "NOT EXISTS ( \
+             SELECT 1 FROM task t \
+             WHERE t.output_sha256 = b.sha256 AND t.channel_instance_id = b.channel_instance_id \
+               AND t.delivery_status IN ('none', 'pending') \
+         )";
+
 /// A7: deletes every blob older than the 1 hour orphan grace with no
 /// surviving `message_attachment` reference. One `DELETE`, run
 /// opportunistically on each upload (`crates/coordinator/src/blob.rs`) --
@@ -372,18 +380,14 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// risk R5), and message deletion still does not exist.
 /// A finished task output survives while the task runs and until delivery (spec 4.8): the second NOT EXISTS below.
 pub async fn sweep_orphaned_blobs(pool: &PgPool) -> anyhow::Result<u64> {
-    let result = sqlx::query(
+    let result = sqlx::query(&format!(
         "DELETE FROM blob b WHERE b.created_at < now() - interval '1 hour' \
          AND NOT EXISTS ( \
              SELECT 1 FROM message_attachment ma \
              WHERE ma.channel_instance_id = b.channel_instance_id AND ma.sha256 = b.sha256 \
          ) \
-         AND NOT EXISTS ( \
-             SELECT 1 FROM task t \
-             WHERE t.output_sha256 = b.sha256 AND t.channel_instance_id = b.channel_instance_id \
-               AND t.delivery_status IN ('none', 'pending') \
-         )",
-    )
+         AND {NOT_HELD_BY_TASK_OUTPUT}"
+    ))
     .execute(pool)
     .await?;
     Ok(result.rows_affected())
