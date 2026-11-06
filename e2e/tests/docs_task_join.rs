@@ -38,9 +38,10 @@ fn the_author_guides_document_join_tasks() {
         &[
             "`task <id> started: background tool <name>; to receive several tasks' results in one reply, call kubeclaw/join_tasks with their ids`",
             "### Several Jobs, one reply (`kubeclaw/join_tasks`)",
-            "a task still running when the wait is over leaves the group and delivers alone",
-            "the group's model text is bounded at 64 000 characters",
+            "A task still running when the wait is over leaves the group and delivers alone",
+            "The group's model text is bounded at 64 000 characters",
             "`output attached as att_<12 hex> (...)`",
+            "only for a member whose `on_tool_result` verdict is Pass and whose blob is readable",
         ],
     );
 }
@@ -77,7 +78,7 @@ fn the_older_specs_point_at_the_join_and_the_state_docs_record_it() {
             "docs/specs/2026-10-30-v2-task-progress-and-output.md",
             &["a joined group delivers all members' outputs in one follow-up per `2026-10-30-v2-task-join.md` section 4.7"][..],
         ),
-        ("docs/scenario-gaps.md", &["Progress notes + final-output spill delivered", "the join delivered (cycle 5b, `kubeclaw/join_tasks`)", "partial-result streaming is not built"][..]),
+        ("docs/scenario-gaps.md", &["the join delivered (cycle 5b, `kubeclaw/join_tasks`); partial-result streaming is not built.", "ungrouped tasks still yield one follow-up each"][..]),
         (
             "docs/PROJECT-STATE.md",
             &[
