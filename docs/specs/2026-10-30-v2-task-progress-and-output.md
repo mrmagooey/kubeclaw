@@ -161,19 +161,22 @@ The gateway router (`gateway/mod.rs:1025`, `router(state)`) registers the three 
 raw `Body` and read it with `read_capped_body_with(state, headers, body, cap)` (`gateway/wire.rs:157`), so the route body limit
 IS the explicit cap of each handler (chunk route: 4 MiB + 1024, see below); no layer needs raising.
 
-**Overlap with the capability routes (spec decision, code-verified risk).** `/v1/tasks/:external_id/{complete,delegation,
-progress}` already exist, and `self` satisfies `valid_external_id`. axum 0.7.9 / matchit 0.7.3 give a static segment
-priority over `:external_id` but do not backtrack, so a capability task whose external id is `self` could no longer reach
-`complete` or `delegation`. Therefore `self` is a reserved external id: `parse_task_meta` returns a new
-`MetaError::ReservedId` for `self` (ASCII case-insensitive), alongside the existing `job:` prefix refusal, and the task is
-born cancelled like any refused creation. **Requirement carried to the plan:** confirm matchit's behaviour with a router build test before anything else is built on it.
-One unit test builds `gateway::router(state)` with the three new routes beside the three `:external_id` routes (a route conflict
-panics at build; `router` takes a `GatewayState`, so the test uses the existing `GatewayState::try_new` test construction in
-`gateway/mod.rs` tests), and a second sends a request through the built router asserting that `POST /v1/tasks/<id>/complete`,
-`/delegation` and `/progress` still reach the capability handlers while `/v1/tasks/self/...` reaches the self handlers. If
-matchit 0.7.3 refused the overlap, the fallback is the `self` segment moved under a distinct prefix (`/v1/task-self/...`), decided
-at plan time, with this section amended. Why: removes an ambiguity the design did not cover without moving the
-approved paths.
+**Overlap with the capability routes (verified at plan time).** `/v1/tasks/:external_id/{complete,delegation,progress}` already exist,
+and `self` satisfies `valid_external_id`. axum 0.7.9 / matchit 0.7.3 give a static segment priority over `:external_id` AND
+backtrack from it (verified with a scratch crate on the repo's `Cargo.lock`, and again in the plan's pre-flight scan):
+`/v1/tasks/self/progress`, `/self/output` and `/self/output/finish` reach the self handlers, while `/v1/tasks/self/complete`,
+`/self/delegation`, `/v1/tasks/SELF/progress` and `/v1/tasks/selfie/progress` still reach the `:external_id` (capability) handlers.
+The router builds without a conflict panic. The earlier draft of this section said matchit does not backtrack, so a capability
+task whose external id is `self` would also lose `complete` and `delegation`; that premise was wrong. `self` is still a reserved
+external id, but the reservation protects `progress` only: a capability task named `self` could never report progress, because
+`/v1/tasks/self/progress` is routed to the self handler. `parse_task_meta` therefore returns the new `MetaError::ReservedId` for `self`
+(ASCII case-insensitive), alongside the existing `job:` prefix refusal, and the task is born cancelled like any refused creation.
+The `/v1/task-self/...` fallback is moot and not used. The router test builds `gateway::router(state)` with the three new routes
+beside the three `:external_id` routes (a route conflict panics at build; `router` takes a `GatewayState`, so the test uses the existing
+`GatewayState::try_new` test construction in `gateway/mod.rs` tests), and an integration test sends requests through the built router
+asserting that `/v1/tasks/<id>/complete`, `/delegation`, `/progress`, `/self/complete`, `/self/delegation`, `/SELF/progress` and
+`/selfie/progress` reach the capability handlers while `/v1/tasks/self/progress|output|output/finish` reach the self handlers.
+Why: removes an ambiguity the design did not cover without moving the approved paths.
 
 **Common errors** (gateway Anthropic-shape body, `Reason`): `401 invalid_token`, `400
 invalid_request_error`, `403` as in 4.2, `413 request_too_large`, `408 request_timeout` (slowloris, `body_read_timeout`),
