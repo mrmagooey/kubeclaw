@@ -527,6 +527,7 @@ mod tests {
             uses: Default::default(),
             identity_claims: None,
             background_deadline_seconds: None,
+            background_reporting: false,
             scratch_mib: None,
             run_as: None,
             shm_mib: None,

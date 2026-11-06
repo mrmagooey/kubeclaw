@@ -1044,6 +1044,31 @@ fn the_background_declaration_accepts_exactly_one_integer_deadline_in_range() {
 }
 
 #[test]
+fn the_background_declaration_accepts_an_optional_boolean_reporting_and_nothing_else_new() {
+    for ok in [
+        json!({"deadline_seconds": 60, "reporting": true}),
+        json!({"deadline_seconds": 60, "reporting": false}),
+        json!({"deadline_seconds": 60}),
+    ] {
+        assert!(validate(SchemaKind::ManifestTool, &bg_tool_with(json!({"background": ok.clone()}))).is_ok(), "{ok}");
+    }
+    for bad in [
+        json!({"reporting": true}),
+        json!({"deadline_seconds": 60, "reporting": "yes"}),
+        json!({"deadline_seconds": 60, "reporting": null}),
+        json!({"deadline_seconds": 60, "reporting": 1}),
+        json!({"deadline_seconds": 60, "reporting": true, "extra": 1}),
+    ] {
+        assert!(
+            validate(SchemaKind::ManifestTool, &bg_tool_with(json!({"background": bad.clone()}))).is_err(),
+            "{bad}"
+        );
+    }
+    // `reporting` is only expressible inside `background`: a top-level key stays refused.
+    assert!(validate(SchemaKind::ManifestTool, &bg_tool_with(json!({"reporting": true}))).is_err());
+}
+
+#[test]
 fn timeout_seconds_stays_required_for_a_background_tool_and_uses_tasks_stays_impossible() {
     let mut v = bg_tool_with(json!({"background": {"deadline_seconds": 60}}));
     v.as_object_mut().unwrap().remove("timeout_seconds");

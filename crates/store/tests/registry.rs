@@ -1046,6 +1046,7 @@ async fn a_tool_s_background_declaration_round_trips_through_the_column_and_is_o
     let mut m = a_tool("scan_site", vec![]);
     m.background = Some(BackgroundDecl {
         deadline_seconds: 14400,
+        reporting: false,
     });
     put_tool(&pool, &m).await.unwrap();
     assert_eq!(
@@ -1055,7 +1056,8 @@ async fn a_tool_s_background_declaration_round_trips_through_the_column_and_is_o
             .unwrap()
             .background,
         Some(BackgroundDecl {
-            deadline_seconds: 14400
+            deadline_seconds: 14400,
+            reporting: false,
         })
     );
     let col: Option<i32> = sqlx::query_scalar(
@@ -1089,6 +1091,7 @@ async fn a_tool_s_background_declaration_round_trips_through_the_column_and_is_o
         let mut b = a_tool(name, vec![]);
         b.background = Some(BackgroundDecl {
             deadline_seconds: d,
+            reporting: false,
         });
         put_tool(&pool, &b).await.unwrap();
     }
@@ -1116,6 +1119,7 @@ async fn a_tool_s_background_declaration_round_trips_through_the_column_and_is_o
     let mut bad = a_tool("bg_bad", vec![]);
     bad.background = Some(BackgroundDecl {
         deadline_seconds: 604801,
+        reporting: false,
     });
     assert!(put_tool(&pool, &bad).await.is_err());
 }
@@ -1611,4 +1615,65 @@ fn channel_instance_debug_never_prints_the_system_prompt() {
     assert!(shown.contains("system_prompt: Some(\"<17 bytes>\")"), "{shown}");
     ci.system_prompt = None;
     assert!(format!("{ci:?}").contains("system_prompt: None"));
+}
+
+#[tokio::test]
+async fn a_tool_s_reporting_flag_round_trips_through_the_folded_background_value_and_a_plain_declaration_serialises_as_before() {
+    use kubeclaw_store::registry::{background_from_db, BackgroundDecl};
+    use serde_json::json;
+    let (pool, _c) = test_pool().await;
+    let mut m = a_tool("scan_site", vec![]);
+    m.background = Some(BackgroundDecl { deadline_seconds: 14400, reporting: true });
+    put_tool(&pool, &m).await.unwrap();
+    let want = Some(BackgroundDecl { deadline_seconds: 14400, reporting: true });
+    assert_eq!(get_tool(&pool, "scan_site").await.unwrap().unwrap().background, want);
+    assert_eq!(
+        list_tools(&pool).await.unwrap().iter().find(|t| t.name == "scan_site").unwrap().background,
+        want,
+        "list reads the same folded column"
+    );
+    let col: bool = sqlx::query_scalar("SELECT background_reporting FROM tool_manifest WHERE name = 'scan_site'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(col);
+    // Re-registering with reporting false clears it; without `background` clears both columns (never sticky).
+    m.background = Some(BackgroundDecl { deadline_seconds: 14400, reporting: false });
+    put_tool(&pool, &m).await.unwrap();
+    assert_eq!(get_tool(&pool, "scan_site").await.unwrap().unwrap().background, m.background);
+    m.background = None;
+    put_tool(&pool, &m).await.unwrap();
+    let (d, r): (Option<i32>, bool) = sqlx::query_as(
+        "SELECT background_deadline_seconds, background_reporting FROM tool_manifest WHERE name = 'scan_site'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((d, r), (None, false));
+    assert_eq!(get_tool(&pool, "scan_site").await.unwrap().unwrap().background, None);
+    // Serialisation: a plain declaration is byte-identical to before; reporting appears only when true; unknown keys and a
+    // non-boolean reporting are refused.
+    assert_eq!(
+        serde_json::to_value(BackgroundDecl { deadline_seconds: 60, reporting: false }).unwrap(),
+        json!({"deadline_seconds": 60})
+    );
+    assert_eq!(
+        serde_json::to_value(BackgroundDecl { deadline_seconds: 60, reporting: true }).unwrap(),
+        json!({"deadline_seconds": 60, "reporting": true})
+    );
+    assert!(!serde_json::from_value::<BackgroundDecl>(json!({"deadline_seconds": 60})).unwrap().reporting);
+    assert!(serde_json::from_value::<BackgroundDecl>(json!({"deadline_seconds": 60, "reporting": "x"})).is_err());
+    assert!(serde_json::from_value::<BackgroundDecl>(json!({"deadline_seconds": 60, "x": 1})).is_err());
+    // The folded value's reader: NULL, a plain value, reporting, and an out-of-range deadline (ignored, never "foreground by luck").
+    assert_eq!(background_from_db("t", None), None);
+    assert_eq!(
+        background_from_db("t", Some(json!({"deadline_seconds": 30}))),
+        Some(BackgroundDecl { deadline_seconds: 30, reporting: false })
+    );
+    assert_eq!(
+        background_from_db("t", Some(json!({"deadline_seconds": 30, "reporting": true}))),
+        Some(BackgroundDecl { deadline_seconds: 30, reporting: true })
+    );
+    assert_eq!(background_from_db("t", Some(json!({"deadline_seconds": -5, "reporting": true}))), None);
+    assert_eq!(background_from_db("t", Some(json!({"reporting": true}))), None);
 }

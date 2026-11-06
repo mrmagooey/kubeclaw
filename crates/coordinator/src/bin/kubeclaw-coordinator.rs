@@ -1871,13 +1871,16 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
         // name; this debug session's own `tool_workspace_read`/`_plain`
         // rows needed a manual `UPDATE` to clear exactly because of this
         // gap.
+        // the seed never declares reporting (a test sets it directly); resetting it on conflict keeps a re-seed valid after a
+        // killed run (P18)
         sqlx::query(
             "INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds) \
              VALUES ($1, $2, $3, '{}'::jsonb, $4, $5::jsonb, 30, $6, $7, $8, $9) \
              ON CONFLICT (name) DO UPDATE SET needs_workspace = EXCLUDED.needs_workspace, \
              credentials = EXCLUDED.credentials, uses = EXCLUDED.uses, \
              identity_claims = EXCLUDED.identity_claims, \
-             background_deadline_seconds = EXCLUDED.background_deadline_seconds",
+             background_deadline_seconds = EXCLUDED.background_deadline_seconds, \
+             background_reporting = false",
         )
         .bind(&tool.name)
         .bind(&tool.image)

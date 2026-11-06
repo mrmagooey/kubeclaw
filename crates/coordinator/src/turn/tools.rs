@@ -425,7 +425,7 @@ type ToolManifestSqlRow = (
     bool,
     String,
     Option<String>,
-    Option<i32>,
+    Option<String>,
     bool,
     bool,
     Option<i32>,
@@ -440,6 +440,18 @@ fn run_as_from_db(tool: &str, text: &str) -> Option<kubeclaw_store::registry::Ru
     kubeclaw_store::registry::run_as_from_db(tool, Some(v))
 }
 
+/// The text form of the folded `background` column -> `(deadline, reporting)`. Text that is not JSON, or a deadline that is not an
+/// `i32`, reads as "not background" (as an out-of-range deadline always did), and `reporting` is never true without a deadline.
+fn background_pair(text: &str) -> (Option<i32>, bool) {
+    let v = serde_json::from_str::<serde_json::Value>(text).unwrap_or(serde_json::Value::Null);
+    let deadline = v
+        .get("deadline_seconds")
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|d| i32::try_from(d).ok());
+    let reporting = deadline.is_some() && v.get("reporting").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    (deadline, reporting)
+}
+
 /// JSONB columns are fetched cast to `::text` and parsed with `serde_json`
 /// here, rather than via sqlx's `Json<T>` support, so this module needs no
 /// extra sqlx cargo feature beyond what Tasks 1-4 already enabled.
@@ -447,7 +459,12 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
     let rows: Vec<ToolManifestSqlRow> = sqlx::query_as(
         r#"SELECT name, image, description, args_json_schema::text, credentials,
                   resources::text, timeout_seconds, needs_workspace, uses::text,
-                  identity_claims::text, background_deadline_seconds, user_services, requires_approval, scratch_mib,
+                  identity_claims::text,
+                  -- the background pair is folded for the same reason as run_as below.
+                  (CASE WHEN background_deadline_seconds IS NULL THEN NULL
+                        ELSE jsonb_build_object('deadline_seconds', background_deadline_seconds,
+                                                'reporting', background_reporting) END)::text,
+                  user_services, requires_approval, scratch_mib,
                   -- run_as_uid/gid are folded into one value: the 14 existing columns plus 2 reach sqlx's 16-tuple limit.
                   (CASE WHEN run_as_uid IS NULL THEN NULL
                         ELSE jsonb_build_object('uid', run_as_uid, 'gid', run_as_gid) END)::text,
@@ -470,7 +487,7 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                 needs_workspace,
                 uses_text,
                 identity_claims_text,
-                background_deadline_seconds,
+                background_text,
                 user_services,
                 requires_approval,
                 scratch_mib,
@@ -490,6 +507,8 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                         .transpose()?,
                 );
                 let run_as = run_as_text.as_deref().and_then(|t| run_as_from_db(&name, t));
+                let (background_deadline_seconds, background_reporting) =
+                    background_text.as_deref().map(background_pair).unwrap_or((None, false));
                 Ok(ToolManifestRow {
                     user_services,
                     requires_approval,
@@ -507,6 +526,7 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                     uses,
                     identity_claims,
                     background_deadline_seconds,
+                    background_reporting,
                 })
             },
         )
@@ -933,6 +953,18 @@ mod description_tests {
     use super::*;
     use crate::jobs::ToolManifestRow;
 
+    #[test]
+    fn background_pair_reads_the_folded_text_and_never_invents_a_reporting_flag() {
+        assert_eq!(background_pair(r#"{"deadline_seconds": 60, "reporting": true}"#), (Some(60), true));
+        assert_eq!(background_pair(r#"{"deadline_seconds": 60, "reporting": false}"#), (Some(60), false));
+        assert_eq!(background_pair(r#"{"deadline_seconds": 60}"#), (Some(60), false));
+        // out of i32 range, not JSON, not an object: "not background", and reporting is never true without a deadline
+        assert_eq!(background_pair(r#"{"deadline_seconds": 4294967296, "reporting": true}"#), (None, false));
+        assert_eq!(background_pair("not json"), (None, false));
+        assert_eq!(background_pair(r#"{"reporting": true}"#), (None, false));
+        assert_eq!(background_pair("null"), (None, false));
+    }
+
     fn tool(needs_workspace: bool) -> ToolManifestRow {
         tool_with_description("does a thing", needs_workspace)
     }
@@ -952,6 +984,7 @@ mod description_tests {
             needs_workspace,
             identity_claims: None,
             background_deadline_seconds: None,
+            background_reporting: false,
             scratch_mib: None,
             run_as: None,
             shm_mib: None,
@@ -1202,6 +1235,27 @@ mod loader_tests {
             run_as: None,
             shm_mib: None,
         }
+    }
+
+    #[tokio::test]
+    async fn load_all_tool_manifests_carries_the_folded_background_pair() {
+        // P16: the SQL fold itself (`CASE ... jsonb_build_object(...)::text`), end to end through put_tool and the coordinator reader.
+        let (pool, _db) = kubeclaw_test_support::fresh_db().await;
+        let mut reporter = manifest("reporter", Uses::default());
+        reporter.background = Some(kubeclaw_store::registry::BackgroundDecl { deadline_seconds: 90, reporting: true });
+        let mut plain_bg = manifest("plainbg", Uses::default());
+        plain_bg.background = Some(kubeclaw_store::registry::BackgroundDecl { deadline_seconds: 120, reporting: false });
+        for m in [&reporter, &plain_bg, &manifest("fg", Uses::default())] {
+            put_tool(&pool, m).await.unwrap();
+        }
+        let rows = load_all_tool_manifests(&pool).await.unwrap();
+        let pair = |n: &str| {
+            let r = rows.iter().find(|r| r.name == n).unwrap();
+            (r.background_deadline_seconds, r.background_reporting)
+        };
+        assert_eq!(pair("reporter"), (Some(90), true));
+        assert_eq!(pair("plainbg"), (Some(120), false), "positive control: a background tool without reporting");
+        assert_eq!(pair("fg"), (None, false), "positive control: a foreground tool");
     }
 
     #[tokio::test]

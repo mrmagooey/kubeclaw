@@ -2408,6 +2408,7 @@ mod tests {
         let bg = |d| {
             Some(BackgroundDecl {
                 deadline_seconds: d,
+                reporting: false,
             })
         };
         assert!(
