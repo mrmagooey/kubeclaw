@@ -272,3 +272,92 @@ pub async fn end_group(pool: &PgPool, id: uuid::Uuid, status: &str) -> anyhow::R
         .rows_affected()
         == 1)
 }
+
+use crate::task::{InjectOutcome, OutputFlip};
+use crate::text::{contains_nul, scrub_nul};
+
+/// The group's delivery (spec 4.6 item 5; Ruling 1: one Tool row per result). ONE transaction:
+/// 1. for each member in order, `inject_result`'s flip plus `group_id = $g` must return a row;
+/// 2. the group flips `open -> delivered` and must affect one row;
+/// 3. the assistant row, then one `tool` row per entry of `tool_contents` (NUL-scrubbed, `prompt_tokens` NULL);
+/// 4. ONE `bind_attachments` of `bind_shas` (distinct, in order) to the assistant row.
+/// Any mismatch drops the transaction (rolled back) and returns `AlreadyHandled`, which has the two meanings of `inject_result`'s,
+/// now for the whole group: nothing is cleared, nothing is bound, no message row exists.
+pub async fn inject_group_results(
+    pool: &PgPool,
+    group: uuid::Uuid,
+    conversation: ConversationId,
+    members: &[(TaskId, Option<OutputFlip<'_>>)],
+    bind_shas: &[String],
+    assistant_content: &serde_json::Value,
+    tool_contents: &[serde_json::Value],
+) -> anyhow::Result<InjectOutcome> {
+    anyhow::ensure!(!members.is_empty(), "a group injection needs at least one member");
+    let mut tx = pool.begin().await?;
+    let mut instance: Option<String> = None;
+    for (id, output) in members {
+        let flipped: Option<String> = sqlx::query_scalar(
+            "UPDATE task SET delivery_status = 'delivered', delivered_at = now(), result_content = NULL, \
+                    output_sha256 = NULL, output_size = NULL \
+             WHERE id = $1 AND delivery_status = 'pending' AND conversation_id = $2 AND group_id = $3 \
+               AND output_sha256 IS NOT DISTINCT FROM $4 \
+             RETURNING channel_instance_id",
+        )
+        .bind(id.0)
+        .bind(conversation.0)
+        .bind(group)
+        .bind(output.map(|o| o.sha256))
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(channel_instance_id) = flipped else {
+            return Ok(InjectOutcome::AlreadyHandled);
+        };
+        instance.get_or_insert(channel_instance_id);
+    }
+    let group_flip = sqlx::query("UPDATE task_group SET status = 'delivered' WHERE id = $1 AND status = 'open'")
+        .bind(group)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if group_flip != 1 {
+        return Ok(InjectOutcome::AlreadyHandled);
+    }
+    // NUL bytes are scrubbed exactly as `inject_result` does (Postgres text cannot hold them).
+    let prepared = |role: &'static str, content: &serde_json::Value| {
+        let mut owned = content.clone();
+        if contains_nul(&owned) {
+            scrub_nul(&mut owned);
+        }
+        (role, owned)
+    };
+    let mut rows = vec![prepared("assistant", assistant_content)];
+    rows.extend(tool_contents.iter().map(|c| prepared("tool", c)));
+    let mut ids = Vec::with_capacity(rows.len());
+    for (role, content) in rows {
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO message (conversation_id, role, content, prompt_tokens) VALUES ($1, $2, $3, NULL) RETURNING id",
+        )
+        .bind(conversation.0)
+        .bind(role)
+        .bind(&content)
+        .fetch_one(&mut *tx)
+        .await?;
+        ids.push(id);
+    }
+    // Distinct shas only (identical bytes are one blob and one `ord`), order preserved.
+    let mut shas: Vec<String> = Vec::with_capacity(bind_shas.len());
+    for s in bind_shas {
+        if !shas.contains(s) {
+            shas.push(s.clone());
+        }
+    }
+    if !shas.is_empty() {
+        let instance = instance.expect("at least one member flipped");
+        crate::attachment::bind_attachments(&mut tx, ids[0], &instance, &shas).await?;
+    }
+    tx.commit().await?;
+    Ok(InjectOutcome::Injected {
+        assistant_id: ids[0],
+        tool_id: ids.get(1).copied().unwrap_or(ids[0]),
+    })
+}

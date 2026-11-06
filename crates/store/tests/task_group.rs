@@ -533,3 +533,221 @@ async fn an_expired_group_lease_is_retakeable() {
         .unwrap();
     assert!(task_group::lease_group(&w.pool, g, 600).await.unwrap(), "expired lease: retaken");
 }
+
+use kubeclaw_store::task::{InjectOutcome, OutputFlip};
+use kubeclaw_store::task_output as out;
+use serde_json::json;
+use sha2::Digest;
+
+fn sha_of(bytes: &[u8]) -> String {
+    format!("{:x}", sha2::Sha256::digest(bytes))
+}
+
+/// A running job that uploaded and FINISHED `bytes`, then ended `completed` (delivery pending, due).
+async fn job_with_output(w: &World, bytes: &[u8]) -> (TaskId, String) {
+    let id = job(w, "scan").await;
+    out::stage_chunk(&w.pool, id, 0, bytes, 32 * 1024 * 1024).await.unwrap();
+    assert!(matches!(out::finish_output(&w.pool, id).await.unwrap(), out::FinishOutcome::Finished { .. }));
+    end_with(w, id, "completed").await;
+    (id, sha_of(bytes))
+}
+
+fn contents(ids: &[TaskId]) -> (serde_json::Value, Vec<serde_json::Value>) {
+    let uses: Vec<_> = ids
+        .iter()
+        .map(|i| json!({"type": "tool_use", "id": format!("toolu_task_{}", i.0.simple()), "name": "kubeclaw/task_result", "input": {"task_id": i.0.to_string()}}))
+        .collect();
+    let results: Vec<_> = ids
+        .iter()
+        .map(|i| json!([{"type": "tool_result", "tool_use_id": format!("toolu_task_{}", i.0.simple()), "content": format!("framed {}", i.0), "is_error": false}]))
+        .collect();
+    (json!(uses), results)
+}
+
+async fn roles(w: &World) -> Vec<String> {
+    sqlx::query_scalar("SELECT role FROM message WHERE conversation_id = $1 ORDER BY id")
+        .bind(w.conv.0)
+        .fetch_all(&w.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn inject_group_results_persists_one_assistant_row_and_one_tool_row_per_member() {
+    let w = world().await;
+    let ids = [pending_job(&w, "scan").await, pending_job(&w, "scan").await, pending_job(&w, "scan").await];
+    let g = joined(&w, &ids).await;
+    task_group::mark_ready_groups(&w.pool, 20).await.unwrap();
+    let (asst, tools) = contents(&ids);
+    let members: Vec<_> = ids.iter().map(|i| (*i, None)).collect();
+    let InjectOutcome::Injected { assistant_id, tool_id } =
+        task_group::inject_group_results(&w.pool, g, w.conv, &members, &[], &asst, &tools).await.unwrap()
+    else {
+        panic!("expected Injected")
+    };
+    assert_eq!(roles(&w).await, vec!["assistant", "tool", "tool", "tool"], "one assistant, one Tool row per result (Ruling 1)");
+    let rows: Vec<(i64, String, serde_json::Value)> =
+        sqlx::query_as("SELECT id, role, content FROM message WHERE conversation_id = $1 ORDER BY id")
+            .bind(w.conv.0)
+            .fetch_all(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(rows[0].0, assistant_id);
+    assert_eq!(rows[1].0, tool_id, "tool_id is the first tool row");
+    assert_eq!(rows[0].2.as_array().unwrap().len(), 3, "the assistant row holds all three tool_use blocks, in creation order");
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(rows[0].2[i]["input"]["task_id"], id.0.to_string());
+        let block = &rows[i + 1].2[0];
+        assert_eq!(rows[i + 1].2.as_array().unwrap().len(), 1, "exactly one tool_result per Tool row");
+        assert_eq!(block["tool_use_id"], rows[0].2[i]["id"], "each result pairs with its own tool_use");
+    }
+    let delivered: i64 = sqlx::query_scalar("SELECT count(*) FROM task WHERE group_id = $1 AND delivery_status = 'delivered' AND result_content IS NULL")
+        .bind(g)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(delivered, 3);
+    assert_eq!(task_group::get_group(&w.pool, g).await.unwrap().unwrap().status, "delivered");
+    // exactly once: the second call adds nothing
+    assert_eq!(
+        task_group::inject_group_results(&w.pool, g, w.conv, &members, &[], &asst, &tools).await.unwrap(),
+        InjectOutcome::AlreadyHandled
+    );
+    assert_eq!(roles(&w).await.len(), 4);
+}
+
+#[tokio::test]
+async fn one_member_that_cannot_flip_rolls_back_the_whole_group() {
+    let w = world().await;
+    let ids = [pending_job(&w, "scan").await, pending_job(&w, "scan").await];
+    let g = joined(&w, &ids).await;
+    task_group::mark_ready_groups(&w.pool, 20).await.unwrap();
+    // the SECOND member was delivered alone behind our back (cannot happen through the API; the flip must still hold)
+    sqlx::query("UPDATE task SET delivery_status = 'delivered', delivered_at = now(), result_content = NULL WHERE id = $1")
+        .bind(ids[1].0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let (asst, tools) = contents(&ids);
+    let members: Vec<_> = ids.iter().map(|i| (*i, None)).collect();
+    assert_eq!(
+        task_group::inject_group_results(&w.pool, g, w.conv, &members, &[], &asst, &tools).await.unwrap(),
+        InjectOutcome::AlreadyHandled
+    );
+    assert!(roles(&w).await.is_empty(), "no message row");
+    let first = task::get_task(&w.pool, ids[0]).await.unwrap().unwrap();
+    assert_eq!(first.delivery, task::DeliveryStatus::Pending, "the first member's flip rolled back");
+    assert!(task::load_result_content(&w.pool, ids[0]).await.unwrap().is_some(), "and its content is intact");
+    assert_eq!(task_group::get_group(&w.pool, g).await.unwrap().unwrap().status, "open");
+}
+
+#[tokio::test]
+async fn a_member_of_another_group_or_conversation_never_flips() {
+    let w = world().await;
+    let ids = [pending_job(&w, "scan").await, pending_job(&w, "scan").await];
+    let g = joined(&w, &ids).await;
+    let stranger = pending_job(&w, "scan").await; // ungrouped
+    task_group::mark_ready_groups(&w.pool, 20).await.unwrap();
+    let (asst, tools) = contents(&[ids[0], stranger]);
+    let members = vec![(ids[0], None), (stranger, None)];
+    assert_eq!(
+        task_group::inject_group_results(&w.pool, g, w.conv, &members, &[], &asst, &tools).await.unwrap(),
+        InjectOutcome::AlreadyHandled,
+        "an ungrouped row is not this group's member"
+    );
+    let other = load_or_create_conversation(&w.pool, "chan-1", "c2").await.unwrap();
+    let (asst, tools) = contents(&ids);
+    let members: Vec<_> = ids.iter().map(|i| (*i, None)).collect();
+    assert_eq!(
+        task_group::inject_group_results(&w.pool, g, other, &members, &[], &asst, &tools).await.unwrap(),
+        InjectOutcome::AlreadyHandled,
+        "a wrong conversation inserts nothing"
+    );
+    assert!(roles(&w).await.is_empty());
+    // positive control
+    assert!(matches!(
+        task_group::inject_group_results(&w.pool, g, w.conv, &members, &[], &asst, &tools).await.unwrap(),
+        InjectOutcome::Injected { .. }
+    ));
+}
+
+#[tokio::test]
+async fn outputs_flip_per_member_and_bind_distinct_blobs_to_the_assistant_row_in_order() {
+    let w = world().await;
+    let (a, sha_a) = job_with_output(&w, b"first report").await;
+    let (b, sha_b) = job_with_output(&w, b"second report").await;
+    let (c, sha_c) = job_with_output(&w, b"first report").await; // identical bytes: one blob, one ord
+    let plain = pending_job(&w, "scan").await;
+    assert_eq!(sha_a, sha_c);
+    let ids = [a, b, c, plain];
+    let g = joined(&w, &ids).await;
+    task_group::mark_ready_groups(&w.pool, 20).await.unwrap();
+    let (asst, tools) = contents(&ids);
+    let members = vec![
+        (a, Some(OutputFlip { sha256: &sha_a, bind: true })),
+        (b, Some(OutputFlip { sha256: &sha_b, bind: true })),
+        (c, Some(OutputFlip { sha256: &sha_c, bind: true })),
+        (plain, None),
+    ];
+    let bind = vec![sha_a.clone(), sha_b.clone()];
+    let InjectOutcome::Injected { assistant_id, .. } =
+        task_group::inject_group_results(&w.pool, g, w.conv, &members, &bind, &asst, &tools).await.unwrap()
+    else {
+        panic!("expected Injected")
+    };
+    let bound: Vec<(i64, String, i32)> = sqlx::query_as("SELECT message_id, sha256, ord FROM message_attachment ORDER BY ord")
+        .fetch_all(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(bound, vec![(assistant_id, sha_a.clone(), 0), (assistant_id, sha_b.clone(), 1)], "distinct shas in creation order");
+    let cleared: i64 = sqlx::query_scalar("SELECT count(*) FROM task WHERE group_id = $1 AND output_sha256 IS NULL AND output_size IS NULL")
+        .bind(g)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(cleared, 4, "every member's output columns are cleared");
+}
+
+#[tokio::test]
+async fn an_output_that_changed_since_the_read_makes_the_whole_group_already_handled_and_clears_nothing() {
+    let w = world().await;
+    let (a, sha_a) = job_with_output(&w, b"report a").await;
+    let (b, sha_b) = job_with_output(&w, b"report b").await;
+    let g = joined(&w, &[a, b]).await;
+    task_group::mark_ready_groups(&w.pool, 20).await.unwrap();
+    // member b's output was replaced after the preview was read: the flip compares the sha and finds another
+    sqlx::query("UPDATE task SET output_sha256 = $2 WHERE id = $1").bind(b.0).bind("e".repeat(64)).execute(&w.pool).await.unwrap();
+    let (asst, tools) = contents(&[a, b]);
+    let members = vec![(a, Some(OutputFlip { sha256: &sha_a, bind: true })), (b, Some(OutputFlip { sha256: &sha_b, bind: true }))];
+    let bind = vec![sha_a.clone(), sha_b.clone()];
+    assert_eq!(
+        task_group::inject_group_results(&w.pool, g, w.conv, &members, &bind, &asst, &tools).await.unwrap(),
+        InjectOutcome::AlreadyHandled
+    );
+    assert!(roles(&w).await.is_empty());
+    let still: Option<String> = sqlx::query_scalar("SELECT output_sha256 FROM task WHERE id = $1").bind(a.0).fetch_one(&w.pool).await.unwrap();
+    assert_eq!(still.as_deref(), Some(sha_a.as_str()), "member a's output is NOT cleared or marked delivered by a failed group injection");
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM message_attachment").fetch_one(&w.pool).await.unwrap(), 0);
+    assert_eq!(task::get_task(&w.pool, a).await.unwrap().unwrap().delivery, task::DeliveryStatus::Pending);
+}
+
+#[tokio::test]
+async fn nul_bytes_in_the_framed_text_are_scrubbed_like_inject_result() {
+    let w = world().await;
+    let ids = [pending_job(&w, "scan").await, pending_job(&w, "scan").await];
+    let g = joined(&w, &ids).await;
+    task_group::mark_ready_groups(&w.pool, 20).await.unwrap();
+    let (asst, mut tools) = contents(&ids);
+    tools[0][0]["content"] = json!("a\u{0}b");
+    let members: Vec<_> = ids.iter().map(|i| (*i, None)).collect();
+    assert!(matches!(
+        task_group::inject_group_results(&w.pool, g, w.conv, &members, &[], &asst, &tools).await.unwrap(),
+        InjectOutcome::Injected { .. }
+    ));
+    let text: String = sqlx::query_scalar("SELECT content->0->>'content' FROM message WHERE role = 'tool' ORDER BY id LIMIT 1")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    // `scrub_nul` (crates/store/src/text.rs, the fn `inject_result` uses) REPLACES each NUL with U+FFFD; it does not drop it
+    assert_eq!(text, "a\u{FFFD}b");
+}
