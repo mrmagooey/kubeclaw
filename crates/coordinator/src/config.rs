@@ -571,6 +571,11 @@ pub const DEFAULT_TOOL_SCRATCH_MAX_MIB: u32 = 2048;
 /// (docs/specs/2026-10-27-v2-tool-pod-small.md M7).
 pub const DEFAULT_TOOL_SHM_MAX_MIB: u32 = 1024;
 
+/// Default for KUBECLAW_TASK_OUTPUT_MAX_BYTES (docs/specs/2026-10-30-v2-task-progress-and-output.md 4.4): the largest final
+/// output one background tool Job may upload through the gateway, 32 MiB; accepted `1 MiB ..= 64 MiB` (the table CHECKs'
+/// hard ceiling).
+pub const DEFAULT_TASK_OUTPUT_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
 /// G5c knobs (spec §16). `poll_interval` is not an environment variable: it exists so a test can run a supervisor at 10 ms.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackgroundConfig {
@@ -585,6 +590,10 @@ pub struct BackgroundConfig {
     /// memory-backed `/dev/shm`, `1..=65536` MiB. Applies to every tool Job; it lives here beside `scratch_max_mib`
     /// because the background settings are the one strict-digits range table.
     pub shm_max_mib: u32,
+    /// `KUBECLAW_TASK_OUTPUT_MAX_BYTES`: the cap on the final output one background Job uploads through the gateway,
+    /// `1 MiB ..= 64 MiB`. It lives here beside `scratch_max_mib` because the background settings are the one
+    /// strict-digits range table; the gateway reads it through `GatewayState`.
+    pub task_output_max_bytes: u64,
     pub poll_interval: std::time::Duration,
     pub bounds: RunnerBounds,
 }
@@ -597,6 +606,7 @@ impl Default for BackgroundConfig {
             max_deadline_seconds: 86_400,
             scratch_max_mib: DEFAULT_TOOL_SCRATCH_MAX_MIB,
             shm_max_mib: DEFAULT_TOOL_SHM_MAX_MIB,
+            task_output_max_bytes: DEFAULT_TASK_OUTPUT_MAX_BYTES,
             poll_interval: BACKGROUND_POLL_INTERVAL,
             bounds: RunnerBounds::default(),
         }
@@ -635,6 +645,12 @@ impl BackgroundConfig {
                 1,
                 65_536,
             )? as u32,
+            task_output_max_bytes: read(
+                "KUBECLAW_TASK_OUTPUT_MAX_BYTES",
+                d.task_output_max_bytes,
+                1_048_576,
+                67_108_864,
+            )?,
             poll_interval: d.poll_interval,
             bounds: d.bounds,
         })
@@ -744,6 +760,7 @@ mod tests {
         "KUBECLAW_BACKGROUND_JOB_START_SECONDS",
         "KUBECLAW_TOOL_SCRATCH_MAX_MIB",
         "KUBECLAW_TOOL_SHM_MAX_MIB",
+        "KUBECLAW_TASK_OUTPUT_MAX_BYTES",
         "KUBECLAW_BROKER_PROXY_URL",
         "KUBECLAW_EGRESS_PROFILES_PATH",
     ];
@@ -1585,6 +1602,7 @@ mod tests {
                 max_deadline_seconds: 86_400,
                 scratch_max_mib: 2048,
                 shm_max_mib: 1024,
+                task_output_max_bytes: 33_554_432,
                 poll_interval: BACKGROUND_POLL_INTERVAL,
                 bounds: RunnerBounds::default()
             }
@@ -1596,6 +1614,7 @@ mod tests {
             ("KUBECLAW_BACKGROUND_JOB_MAX_SECONDS", "1", "604800"),
             ("KUBECLAW_TOOL_SCRATCH_MAX_MIB", "1", "65536"),
             ("KUBECLAW_TOOL_SHM_MAX_MIB", "1", "65536"),
+            ("KUBECLAW_TASK_OUTPUT_MAX_BYTES", "1048576", "67108864"),
         ] {
             for ok in [lo, hi] {
                 let got = BackgroundConfig::from_lookup(|k| (k == var).then(|| ok.into()));
@@ -1641,6 +1660,13 @@ mod tests {
             (c.max_jobs, c.max_deadline_seconds, c.start_seconds, c.scratch_max_mib, c.shm_max_mib),
             (2, 60, 300, 512, 2048)
         );
+        for bad in ["32MiB", "32 MiB", "0x2000000", "33554432.0"] {
+            let err = BackgroundConfig::from_lookup(|k| (k == "KUBECLAW_TASK_OUTPUT_MAX_BYTES").then(|| bad.into()))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("KUBECLAW_TASK_OUTPUT_MAX_BYTES"), "{bad}: {err}");
+        }
+        assert_eq!(DEFAULT_TASK_OUTPUT_MAX_BYTES, 32 * 1024 * 1024);
     }
 
     #[test]

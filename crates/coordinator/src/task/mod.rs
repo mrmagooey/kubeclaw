@@ -73,6 +73,8 @@ pub mod background_text {
     pub const TOOL_COULD_NOT_BE_RUN: &str = "the tool could not be run";
     pub const TOOL_POD_LOST: &str = "the tool's pod was lost";
     pub const TOOL_OUTPUT_TOO_LARGE: &str = "tool output too large";
+    /// The result of a task whose Job exited 0 with an unusable log but uploaded a finished output (spec 4.6).
+    pub const OUTPUT_RESULT_TEXT: &str = "the tool's result is in its attached output";
     /// What the model reads the moment a background tool starts (D3).
     pub fn job_started(task_id: &str, tool: &str) -> String {
         format!("task {task_id} started: background tool {tool}")
@@ -280,6 +282,7 @@ mod tests {
         assert_eq!(TOOL_COULD_NOT_BE_RUN, "the tool could not be run");
         assert_eq!(TOOL_POD_LOST, "the tool's pod was lost");
         assert_eq!(TOOL_OUTPUT_TOO_LARGE, "tool output too large");
+        assert_eq!(OUTPUT_RESULT_TEXT, "the tool's result is in its attached output");
         assert_eq!(
             JOB_TIMEOUT_RESULT_TEXT,
             "the tool did not finish before the task's deadline"

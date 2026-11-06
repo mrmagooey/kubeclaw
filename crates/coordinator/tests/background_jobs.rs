@@ -4,6 +4,7 @@
 mod common;
 
 use common::*;
+use kubeclaw_broker::DelegationMode;
 use kubeclaw_coordinator::config::BackgroundConfig;
 use kubeclaw_coordinator::jobs::{BgObservation, JobResult};
 use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
@@ -792,4 +793,26 @@ async fn a_background_tools_start_ack_reaches_the_on_tool_result_guard_and_a_den
     assert_eq!(args.len(), 1, "the ack reached the guard exactly once");
     assert_eq!(args[0]["tool"], "slow");
     finish_all(&w, &d).await;
+}
+
+#[tokio::test]
+async fn a_reporting_only_background_tool_is_started_with_a_task_delegation_and_a_plain_one_without() {
+    let w = world().await;
+    insert_background_tool(&w.pool, "reporter", 3600, json!({})).await; // EMPTY uses
+    sqlx::query("UPDATE tool_manifest SET background_reporting = true WHERE name = 'reporter'").execute(&w.pool).await.unwrap();
+    grant_both(&w.pool, &w.principal, "chan-1", "tool:reporter").await;
+    let calls = [("c-rep", "reporter", json!({})), ("c-slow", "slow", json!({}))];
+    let llm = script(&calls);
+    let d = deps(&w, llm.clone(), cfg(32, 86_400));
+    turn(&w, &d, &llm, "c1", &calls).await;
+    finish_all(&w, &d).await;
+    let started = w.fake.started();
+    assert_eq!(started.len(), 2);
+    let by = |n: &str| started.iter().find(|s| s.tool.as_str() == n).unwrap();
+    let row = rows(&w.pool).await.into_iter().find(|r| r.capability == "reporter").unwrap();
+    let tok = by("reporter").delegation.clone().expect("background.reporting alone mints the task delegation");
+    let claims = d.keyring.as_ref().unwrap().verify_delegation(&tok).unwrap();
+    assert_eq!((claims.via.as_str(), claims.depth, claims.mode), ("tool:reporter", 1, DelegationMode::Task));
+    assert_eq!(claims.task_id, Some(row.id.0.to_string()));
+    assert_eq!(by("slow").delegation, None, "positive control: empty uses without reporting gets no delegation");
 }

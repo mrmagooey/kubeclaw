@@ -39,15 +39,18 @@ pub(crate) fn turn_delegation(
 /// tool:<name>` at depth 1, the task id bound; `epoch: Some(0)` is a placeholder the shape rule requires and job-source
 /// admission ignores (a job task has no service principal whose epoch it could track). `ttl` is the effective deadline
 /// + 60 s: the Job cannot refresh it, so it lives as long as the task; every request re-checks the row (spec §12).
+/// `reporting` (the manifest's `background.reporting`) mints for an empty `uses` too: the Job needs the token for the
+/// `tasks/self` routes.
 pub(crate) fn job_task_delegation(
     keyring: &KeyRing,
     ctx: &TurnContext,
     task: TaskId,
     tool: &str,
     uses: &Uses,
+    reporting: bool,
     ttl: Duration,
 ) -> anyhow::Result<Option<String>> {
-    if uses.is_empty() {
+    if uses.is_empty() && !reporting {
         return Ok(None);
     }
     keyring
@@ -158,6 +161,7 @@ mod tests {
                 task,
                 "scan",
                 &Uses::default(),
+                false,
                 Duration::from_secs(60)
             )
             .unwrap(),
@@ -170,7 +174,7 @@ mod tests {
         };
         for deadline in [1u64, 86_400, 604_800] {
             let ttl = Duration::from_secs(deadline) + crate::config::BACKGROUND_TOKEN_SLACK;
-            let tok = job_task_delegation(&ring, &ctx, task, "scan", &uses, ttl)
+            let tok = job_task_delegation(&ring, &ctx, task, "scan", &uses, false, ttl)
                 .unwrap()
                 .expect("non-empty uses -> token");
             let c = ring
@@ -200,7 +204,24 @@ mod tests {
         let mut bad = self::ctx();
         bad.conversation_ref = String::new();
         assert!(
-            job_task_delegation(&ring, &bad, task, "scan", &uses, Duration::from_secs(60)).is_err()
+            job_task_delegation(&ring, &bad, task, "scan", &uses, false, Duration::from_secs(60)).is_err()
         );
+    }
+
+    #[test]
+    fn reporting_mints_the_task_delegation_for_an_empty_uses_and_a_plain_empty_uses_still_gets_none() {
+        use kubeclaw_store::task::TaskId;
+        let ring = KeyRing::generate("k1");
+        let ctx = ctx();
+        let task = TaskId(uuid::Uuid::new_v4());
+        let ttl = Duration::from_secs(3600) + crate::config::BACKGROUND_TOKEN_SLACK;
+        assert_eq!(job_task_delegation(&ring, &ctx, task, "scan", &Uses::default(), false, ttl).unwrap(), None);
+        let tok = job_task_delegation(&ring, &ctx, task, "scan", &Uses::default(), true, ttl)
+            .unwrap()
+            .expect("reporting alone mints");
+        let c = ring.verify_delegation(&tok).unwrap();
+        assert_eq!((c.mode, c.via.as_str(), c.depth, c.epoch), (kubeclaw_broker::DelegationMode::Task, "tool:scan", 1, Some(0)));
+        assert_eq!(c.task_id, Some(task.0.to_string()));
+        assert_eq!((c.channel_instance.as_deref(), c.conversation_ref.as_deref()), (Some("chan-1"), Some("conv-1")));
     }
 }

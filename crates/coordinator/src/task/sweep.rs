@@ -1,6 +1,7 @@
 //! The task sweeper (spec §10), run by `task::task_tick` BEFORE delivery so a timeout's follow-up is delivered
-//! in the same tick. Four steps, each its own statement(s): time out overdue running tasks, cancel the
-//! running tasks of a removed capability, cancel the running Jobs of removed tools and of disabled users, and tell capabilities about tasks that ended without their
+//! in the same tick. Five steps, each its own statement(s): time out overdue running tasks, cancel the
+//! running tasks of a removed capability, cancel the running Jobs of removed tools and of disabled users, drop the staged
+//! output of ended tasks, and tell capabilities about tasks that ended without their
 //! completion (best effort: three attempts, five seconds each).
 
 use crate::turn::TurnDeps;
@@ -19,6 +20,8 @@ pub struct SweepReport {
     pub capability_removed: u64,
     pub tool_removed: u64,
     pub principal_disabled: u64,
+    pub output_chunks_dropped: u64,
+    pub outputs_cleared: u64,
     pub notified: usize,
 }
 
@@ -48,12 +51,22 @@ pub async fn sweep(deps: &TurnDeps) -> anyhow::Result<SweepReport> {
             "cancelled the running background Jobs of disabled users"
         );
     }
+    let output = kubeclaw_store::task_output::sweep_task_output(&deps.pool, SWEEP_BATCH).await?;
+    if output.chunks_dropped + output.outputs_cleared > 0 {
+        tracing::info!(
+            chunks_dropped = output.chunks_dropped,
+            outputs_cleared = output.outputs_cleared,
+            "dropped staged task output of ended tasks"
+        );
+    }
     let notified = notify_capabilities(deps).await?;
     Ok(SweepReport {
         timed_out: timed_out.len(),
         capability_removed,
         tool_removed,
         principal_disabled,
+        output_chunks_dropped: output.chunks_dropped,
+        outputs_cleared: output.outputs_cleared,
         notified,
     })
 }
