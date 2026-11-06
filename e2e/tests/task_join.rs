@@ -177,6 +177,27 @@ impl Env {
     }
 
     /// Every unsolicited End after `skip` (a follow-up is an End with no model turn of the test's own).
+    /// Waits until at least `n` follow-up Ends (text carries the task header) reached the adapter after `skip`: the DB says
+    /// `delivered` at persist time, before the model call and before the End arrives.
+    fn wait_ends(&self, skip: usize, n: usize) -> Result<Vec<Value>> {
+        wait_for("the follow-up End(s) at the adapter", || format!("{} ends so far", self.followups(skip).map(|v| v.len()).unwrap_or(0)), || {
+            let v = self.followups(skip)?;
+            Ok((v.len() >= n).then_some(v))
+        })
+    }
+
+    fn followups(&self, skip: usize) -> Result<Vec<Value>> {
+        Ok(self.new_ends(skip)?.into_iter().filter(|e| e["text"].as_str().is_some_and(|t| t.contains("[background task "))).collect())
+    }
+
+    /// After an idle period (two scheduler ticks) no further follow-up appeared.
+    fn assert_ends_stay(&self, skip: usize, n: usize) -> Result<()> {
+        std::thread::sleep(Duration::from_secs(12));
+        let again = self.followups(skip)?;
+        ensure!(again.len() == n, "expected {n} follow-up(s) after the idle period: {again:?}");
+        Ok(())
+    }
+
     fn new_ends(&self, skip: usize) -> Result<Vec<Value>> {
         Ok(self.unsolicited()?.into_iter().skip(skip).collect())
     }
@@ -211,7 +232,7 @@ fn model_starts_two_background_jobs_and_joins_them() -> Result<()> {
     wait_for("the group follow-up", || format!("{} | {}", env.describe(&a), env.describe(&b)), || {
         Ok((psql_scalar(&format!("SELECT status FROM task_group WHERE id = '{group}'"))? == "delivered").then_some(()))
     })?;
-    let ends: Vec<Value> = env.new_ends(before)?.into_iter().filter(|e| e["text"].as_str().is_some_and(|t| t.contains("[background task "))).collect();
+    let ends = env.wait_ends(before, 1)?;
     assert_eq!(ends.len(), 1, "ONE follow-up, not one per task: {ends:?}");
     let rows = env.tool_rows(&conv)?;
     assert_eq!(rows.len(), 2, "one tool row per member: {rows:?}");
@@ -223,9 +244,7 @@ fn model_starts_two_background_jobs_and_joins_them() -> Result<()> {
         assert_eq!(env.column(id, "group_id")?, group);
     }
     // a second tick adds nothing
-    std::thread::sleep(Duration::from_secs(12));
-    let again: Vec<Value> = env.new_ends(before)?.into_iter().filter(|e| e["text"].as_str().is_some_and(|t| t.contains("[background task "))).collect();
-    assert_eq!(again.len(), 1, "no second follow-up: {again:?}");
+    env.assert_ends_stay(before, 1)?;
     Ok(())
 }
 
@@ -234,7 +253,7 @@ fn join_wait_expiry_splits_delivery() -> Result<()> {
     let env = env(false)?;
     let conv = unique("tj-conv");
     let before = env.unsolicited()?.len();
-    let fast = env.start_job(&conv, json!({"seconds": 10, "echo": "fast-result"}))?;
+    let fast = env.start_job(&conv, json!({"seconds": 25, "echo": "fast-result"}))?;
     let slow = env.start_job(&conv, json!({"seconds": 70, "echo": "slow-result"}))?;
     env.join(&conv, &[&fast, &slow], Some(60))?;
     let group = env.column(&fast, "group_id")?;
@@ -247,7 +266,7 @@ fn join_wait_expiry_splits_delivery() -> Result<()> {
     assert!(rows.len() == 1 && rows[0].starts_with(&format!("results of task group {group} (1 of 2 tasks)")) && rows[0].contains("fast-result"), "{rows:?}");
     // later: the other one delivers alone in its own follow-up
     wait_for("the second follow-up", || env.describe(&slow), || Ok((env.column(&slow, "delivery_status")? == "delivered").then_some(())))?;
-    let ends: Vec<Value> = env.new_ends(before)?.into_iter().filter(|e| e["text"].as_str().is_some_and(|t| t.contains("[background task "))).collect();
+    let ends = env.wait_ends(before, 2)?;
     assert_eq!(ends.len(), 2, "two follow-ups after an expired wait: {ends:?}");
     let rows = env.tool_rows(&conv)?;
     assert!(rows.len() == 2 && rows[1].contains("slow-result") && !rows[1].contains("task group"), "{rows:?}");
@@ -259,7 +278,7 @@ fn cancelled_member_is_left_out() -> Result<()> {
     let env = env(false)?;
     let conv = unique("tj-conv");
     let before = env.unsolicited()?.len();
-    let keep = env.start_job(&conv, json!({"seconds": 15, "echo": "kept-result"}))?;
+    let keep = env.start_job(&conv, json!({"seconds": 25, "echo": "kept-result"}))?;
     let drop_me = env.start_job(&conv, json!({"seconds": 300}))?;
     env.join(&conv, &[&keep, &drop_me], None)?;
     let group = env.column(&keep, "group_id")?;
@@ -277,8 +296,9 @@ fn cancelled_member_is_left_out() -> Result<()> {
     );
     assert!(rows[0].contains("kept-result"));
     assert_eq!(env.column(&drop_me, "delivery_status")?, "none", "a cancelled task never delivers");
-    let ends: Vec<Value> = env.new_ends(before)?.into_iter().filter(|e| e["text"].as_str().is_some_and(|t| t.contains("[background task "))).collect();
+    let ends = env.wait_ends(before, 1)?;
     assert_eq!(ends.len(), 1, "{ends:?}");
+    env.assert_ends_stay(before, 1)?;
     Ok(())
 }
 
@@ -287,15 +307,16 @@ fn joined_reporting_jobs_deliver_outputs_in_one_followup() -> Result<()> {
     let env = env(true)?;
     let conv = unique("tj-conv");
     let before = env.unsolicited()?.len();
-    let a = env.start_job(&conv, json!({"seconds": 10, "report": {"output_bytes": MIB}}))?;
-    let b = env.start_job(&conv, json!({"seconds": 20, "report": {"output_bytes": 2 * MIB}}))?;
+    let a = env.start_job(&conv, json!({"seconds": 25, "report": {"output_bytes": MIB}}))?;
+    let b = env.start_job(&conv, json!({"seconds": 40, "report": {"output_bytes": 2 * MIB}}))?;
     env.join(&conv, &[&a, &b], None)?;
     let group = env.column(&a, "group_id")?;
     wait_for("the group follow-up", || format!("{} | {}", env.describe(&a), env.describe(&b)), || {
         Ok((psql_scalar(&format!("SELECT status FROM task_group WHERE id = '{group}'"))? == "delivered").then_some(()))
     })?;
-    let ends: Vec<Value> = env.new_ends(before)?.into_iter().filter(|e| e["text"].as_str().is_some_and(|t| t.contains("[background task "))).collect();
+    let ends = env.wait_ends(before, 1)?;
     assert_eq!(ends.len(), 1, "{ends:?}");
+    env.assert_ends_stay(before, 1)?;
     // both blobs are attached to the ONE End and bound to the ONE assistant message; both outputs' handles are in the stored rows
     let atts = ends[0]["attachments"].as_array().ok_or_else(|| anyhow!("no attachments in {}", ends[0]))?;
     assert_eq!(atts.len(), 2, "{}", ends[0]);
@@ -331,7 +352,8 @@ fn operator_list_shows_group() -> Result<()> {
     assert_eq!(group_of(&lone), Some(Value::Null), "positive control: an ungrouped task lists null");
     // the model's own list shows it too
     let model_list = env.adapter.say(NATIVE_USER, &conv, "CALL_TOOL:kubeclaw/list_tasks:{}", &unique("tj-key"))?;
-    assert!(model_list.contains(&format!("\"group\":\"{group}\"")), "{model_list}");
+    let compact = model_list.replace(' ', "");
+    assert!(compact.contains(&format!("\"group\":\"{group}\"")), "{model_list}");
     for id in [&a, &b, &lone] {
         env.admin.json(&["task", "cancel", id])?;
     }
@@ -347,7 +369,7 @@ fn ungrouped_jobs_still_deliver_separately() -> Result<()> {
     wait_for("both follow-ups", || format!("{} | {}", env.describe(&a), env.describe(&b)), || {
         Ok((env.column(&a, "delivery_status")? == "delivered" && env.column(&b, "delivery_status")? == "delivered").then_some(()))
     })?;
-    let ends: Vec<Value> = env.new_ends(before)?.into_iter().filter(|e| e["text"].as_str().is_some_and(|t| t.contains("[background task "))).collect();
+    let ends = env.wait_ends(before, 2)?;
     assert_eq!(ends.len(), 2, "no join: one follow-up per task: {ends:?}");
     assert_eq!(psql_scalar("SELECT count(*) FROM task_group")?, "0");
     Ok(())
