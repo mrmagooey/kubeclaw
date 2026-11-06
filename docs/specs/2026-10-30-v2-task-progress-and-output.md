@@ -295,8 +295,8 @@ The `blob.size` CHECK (64 MiB, migration 0059) is the hard ceiling the 64 MiB ma
 is `MAX_RUNNING_TASKS_PER_PRINCIPAL` = 20 running tasks x cap). This is the stated global bound; no separate global staged-bytes
 counter is built (below). Finished outputs awaiting delivery are `blob` rows of the same sizes. Memory: at most 2 chunk
 bodies of 4 MiB (the permits) and at most 2 finish assemblies, each holding the chunks plus the assembled copy (about 2 x
-cap, so 128 MiB at the default cap, 256 MiB at 64 MiB). A finish may transiently hold a third copy while the driver encodes the `INSERT` parameter; the figure is documented as "about
-twice the cap". There is no extra global staged cap (spec decision: the permit bounds memory, the job cap bounds disk, and a third
+cap, so 128 MiB at the default cap, 256 MiB at 64 MiB). A finish may transiently hold a third copy while the driver encodes the `INSERT` parameter; the figure is documented as "two to
+three times the cap". There is no extra global staged cap (spec decision: the permit bounds memory, the job cap bounds disk, and a third
 knob has no use case yet).
 
 ### 4.5 Table and migration
@@ -735,7 +735,7 @@ Requirements carried to the plan (stated here so they cannot be dropped):
 1. Confirm matchit/axum routing of `/v1/tasks/self/...` against `/v1/tasks/:external_id/...` with the router build test (4.3).
 2. `log_read_to_result` keeps the real exit code in both "too large" arms (4.6).
 3. Chunk cleanup is the status sweep, covering every terminal transition including the SQL trigger (4.6).
-4. A finish holds about twice the cap in memory; documented, bounded by two permits (4.4).
+4. A finish holds two to three times the cap in memory; documented, bounded by two permits (4.4).
 5. Orphan blob reclaim happens only on a later adapter upload; accepted and documented (section 8).
 6. The reference tool's 503 retry loop and its tests (5, 7), and the adapter guide's "a `GET /v1/blobs/:sha` may return 503; retry"
    sentence (6).

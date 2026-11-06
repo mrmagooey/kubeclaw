@@ -92,7 +92,7 @@ pub enum FinishOutcome {
 /// Assembles the staged chunks of a RUNNING task into one blob. ONE transaction, the task row locked `FOR UPDATE`. An `Err` means the
 /// chunk rows do not add up to `output_staged` (contiguous `seq`, summing to the counter): nothing is changed (the handler answers
 /// 500 and logs). Memory: the `for` consumes the chunk Vec, so each chunk is freed as it is appended (peak about the cap while
-/// assembling); the sqlx bind then copies the assembled bytes, so the peak is about twice the cap (documented in INSTALL).
+/// assembling); the sqlx bind then copies the assembled bytes, so the peak is two to three times the cap (documented in INSTALL).
 pub async fn finish_output(pool: &PgPool, task: TaskId) -> anyhow::Result<FinishOutcome> {
     let mut tx = pool.begin().await?;
     let row: Option<(bool, bool, i64, String, String, uuid::Uuid, String)> = sqlx::query_as(
