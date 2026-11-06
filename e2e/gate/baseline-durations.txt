@@ -2,6 +2,7 @@
 442.00 background_jobs 9
 330.00 capability_composition 27
 310.00 identity 6
+300.00 task_join 6
 295.00 task_complete_hook 9
 286.00 task_progress_output 6
 231.00 device_identity 10

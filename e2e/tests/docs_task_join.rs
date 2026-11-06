@@ -104,7 +104,7 @@ fn the_changelog_entry_is_under_0_1_0_and_the_gate_files_list_the_new_stems() {
     let no_cluster = std::fs::read_to_string(gate.join("no-cluster.txt")).unwrap();
     assert!(no_cluster.lines().any(|l| l.trim() == "docs_task_join"));
     let baseline = std::fs::read_to_string(gate.join("baseline-durations.txt")).unwrap();
-    for stem in ["docs_task_join"] {
+    for stem in ["docs_task_join", "task_join"] {
         assert!(baseline.lines().any(|l| l.split_whitespace().nth(1) == Some(stem)), "{stem} has a baseline line");
     }
 }
