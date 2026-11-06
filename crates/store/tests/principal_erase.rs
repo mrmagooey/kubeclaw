@@ -325,3 +325,34 @@ async fn a_pending_user_cannot_be_erased_until_rejected() {
         .await
         .expect("control: once rejected (disabled) the same call succeeds");
 }
+
+use kubeclaw_store::conversation::ConversationId;
+use kubeclaw_store::task_group::{self, JoinOutcome};
+
+#[tokio::test]
+async fn principal_erase_deletes_task_group_where_principal_and_spares_another_principals_group() {
+    let (pool, _g, victim, bystander, shared) = populated().await;
+    let mut groups = Vec::new();
+    for (who, tag) in [(victim, "v"), (bystander, "b")] {
+        let ids: Vec<task::TaskId> = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM task WHERE external_id = ANY($1) ORDER BY external_id",
+        )
+        .bind(vec![format!("{tag}-run-1"), format!("{tag}-done-1")])
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(task::TaskId)
+        .collect();
+        assert_eq!(ids.len(), 2);
+        let out = task_group::join_group(&pool, PrincipalId(who), "c1", "room", ConversationId(shared), &ids, 3600).await.unwrap();
+        let JoinOutcome::Joined { group } = out else { panic!("{out:?}") };
+        groups.push(group);
+    }
+    let c = erase_principal_rows(&pool, victim, PrincipalId(bystander)).await.unwrap();
+    assert_eq!(c.task_groups_removed, 1);
+    let left: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM task_group ORDER BY id").fetch_all(&pool).await.unwrap();
+    assert_eq!(left, vec![groups[1]], "the bystander's group survives, the victim's is gone");
+    let again = erase_principal_rows(&pool, victim, PrincipalId(bystander)).await.unwrap();
+    assert_eq!(again.task_groups_removed, 0, "idempotent");
+}

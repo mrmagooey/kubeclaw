@@ -25,3 +25,22 @@ CREATE INDEX task_group_due_idx ON task_group (next_attempt_at) WHERE status = '
 CREATE INDEX task_group_unready_idx ON task_group (wait_until) WHERE status = 'open' AND ready_at IS NULL;
 CREATE INDEX task_group_conversation_idx ON task_group (conversation_id);
 CREATE INDEX task_group_principal_idx ON task_group (principal);
+
+-- Deleting a conversation cascades its task_group rows AND runs 0029's cancel trigger. The trigger's UPDATE makes a task row version
+-- inside the deleting transaction, so the later `conversation_id` SET NULL update re-checks the `group_id` FK against an already
+-- deleted group (23503). The trigger therefore also clears `group_id` on the running members it cancels (otherwise 0030's definition, verbatim).
+CREATE OR REPLACE FUNCTION cancel_tasks_of_conversation() RETURNS trigger AS $$
+BEGIN
+  WITH upd AS (
+    UPDATE task SET status = 'cancelled', ended_at = now(),
+                    cancelled_by = 'system:conversation_deleted',
+                    cancel_reason = 'conversation_deleted',
+                    group_id = NULL
+     WHERE conversation_id = OLD.id AND status = 'running'
+     RETURNING id, capability, source)
+  INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via)
+  SELECT NULL::uuid, 'invoke', 'task:' || id::text, 'allow',
+         'task cancelled by system: conversation_deleted',
+         CASE WHEN source = 'job' THEN 'tool:' ELSE 'capability:' END || capability FROM upd;
+  RETURN OLD;
+END $$ LANGUAGE plpgsql;

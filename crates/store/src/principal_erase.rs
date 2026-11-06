@@ -11,6 +11,8 @@ pub struct PrincipalEraseCounts {
     pub schedules_removed: u64,
     pub tasks_scrubbed: u64,
     pub tasks_cancelled: u64,
+    /// `task_group` rows deleted for the principal.
+    pub task_groups_removed: u64,
     /// Undelivered `task_event_outbox` rows deleted for the principal.
     pub task_events_removed: u64,
     /// Rows deleted from `hook_notice` for the principal (sent or not).
@@ -98,6 +100,12 @@ pub async fn erase_principal_rows(
     .execute(&mut *tx)
     .await?
     .rows_affected();
+    // docs/specs/2026-10-30-v2-task-join.md 4.10: the principal's groups (the conversation_ref copy goes with the row).
+    c.task_groups_removed = sqlx::query("DELETE FROM task_group WHERE principal = $1")
+        .bind(user)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
     // docs/specs/2026-10-28-v2-task-complete-hook.md T11: tasks are scrubbed in place, never deleted, so the outbox's FK cascade
     // never fires; delete the principal's undelivered events (and with them any snapshotted result text) here.
     c.task_events_removed =

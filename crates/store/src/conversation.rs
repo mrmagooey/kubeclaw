@@ -768,6 +768,8 @@ pub struct EraseCounts {
     pub schedules_cancelled: u64,
     /// Queued `hook_notice` rows deleted for the conversation.
     pub hook_notices: u64,
+    /// `task_group` rows deleted for the conversation (docs/specs/2026-10-30-v2-task-join.md 4.10).
+    pub task_groups_removed: u64,
 }
 
 /// Erases the conversation `(instance, conversation_ref)` and everything derived from it, in ONE transaction
@@ -940,6 +942,19 @@ async fn erase_core(
     .await
     .context("erase: delete staged task output")?;
 
+    // Task groups (docs/specs/2026-10-30-v2-task-join.md 4.10): deleted before the task scrub, which rewrites the conversation_ref
+    // the second predicate matches on. The FK `ON DELETE SET NULL` clears the members' group_id (it is the safety net, not the plan).
+    let task_groups_removed = sqlx::query(
+        "DELETE FROM task_group WHERE conversation_id = $1 OR (channel_instance_id = $2 AND conversation_ref = $3)",
+    )
+    .bind(conv)
+    .bind(instance)
+    .bind(conversation_ref)
+    .execute(&mut *tx)
+    .await
+    .context("erase: delete task groups")?
+    .rows_affected();
+
     // Tasks: content out, shape kept. Must not touch status / ended_at / cancelled_by / delivery_status (CHECKs),
     // keeps result_preview NULL-ness (task_result_shape), and leaves conversation_id for the trigger.
     let tasks_scrubbed = sqlx::query(
@@ -1050,6 +1065,7 @@ async fn erase_core(
         tasks_scrubbed,
         schedules_cancelled: schedules_cancelled as u64,
         hook_notices,
+        task_groups_removed,
     };
     // The fact of the erasure, not its content: the uuid and counts, never the ref. principal is NULL (a channel instance
     // is not a principal); the instance rides in `via`, which the admin audit view already shows.

@@ -81,7 +81,8 @@ pub async fn delete_conversation(
             tracing::info!(
                 instance_id = ?instance, conversation_id = %c.conversation_id, messages = c.messages,
                 attachments = c.attachments, blobs = c.blobs, tasks_scrubbed = c.tasks_scrubbed,
-                schedules_cancelled = c.schedules_cancelled, "conversation erased"
+                schedules_cancelled = c.schedules_cancelled, task_groups_removed = c.task_groups_removed,
+                "conversation erased"
             );
             Ok(Response::new(DeleteConversationResponse {}))
         }
