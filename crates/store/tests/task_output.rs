@@ -498,3 +498,34 @@ async fn principal_erase_clears_output_columns_and_deletes_chunks_of_every_task_
         assert_eq!((staged, s, chunks), (0, None, 0));
     }
 }
+
+#[tokio::test]
+async fn conversation_erase_waits_for_an_in_flight_stage_and_leaves_no_chunk_behind() {
+    let w = world().await;
+    let id = job(&w, "scan").await;
+    // A stage in flight: counter UPDATE done, chunk INSERT done, nothing committed (holds the task row lock).
+    let mut tx = w.pool.begin().await.unwrap();
+    sqlx::query("UPDATE task SET output_staged = output_staged + 3 WHERE id = $1").bind(id.0).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO task_output_chunk (task_id, seq, bytes) VALUES ($1, 0, $2)").bind(id.0).bind(&b"abc"[..]).execute(&mut *tx).await.unwrap();
+    let pool = w.pool.clone();
+    let eraser = tokio::spawn(async move { erase(&pool, "chan-1", "c1").await.unwrap().expect("existed") });
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    assert!(!eraser.is_finished(), "erase must wait for the staging transaction's row lock");
+    tx.commit().await.unwrap();
+    eraser.await.unwrap();
+    assert_eq!(scalar::<i64>(&w.pool, "SELECT count(*) FROM task_output_chunk").await, 0, "no orphaned chunk survives the erase");
+    assert_eq!(scalar::<i64>(&w.pool, "SELECT output_staged FROM task").await, 0);
+    // positive control: a stage after the erase is refused
+    assert_eq!(stage(&w, id, 0, b"late").await, StageOutcome::NotRunning);
+}
+
+#[tokio::test]
+async fn a_cap_above_the_hard_ceiling_is_clamped_to_too_large_not_a_check_error() {
+    let w = world().await;
+    let id = job(&w, "scan").await;
+    let hard = out::OUTPUT_HARD_MAX_BYTES;
+    // Fill to 4 bytes under the ceiling by direct counter write (no 64 MiB upload), then stage 5 bytes with an absurd cap.
+    sqlx::query("UPDATE task SET output_staged = $2 WHERE id = $1").bind(id.0).bind(hard - 4).execute(&w.pool).await.unwrap();
+    assert_eq!(out::stage_chunk(&w.pool, id, hard - 4, b"12345", i64::MAX).await.unwrap(), StageOutcome::TooLarge);
+    assert_eq!(out::stage_chunk(&w.pool, id, hard - 4, b"1234", i64::MAX).await.unwrap(), StageOutcome::Staged { size: hard }, "boundary control");
+}

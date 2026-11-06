@@ -915,6 +915,20 @@ async fn erase_core(
 
     // Staged task output of the tasks scrubbed below: the chunks go first (the scrub overwrites the conversation_ref this subquery
     // matches on). Task rows are scrubbed in place, never deleted, so the FK cascade of task_output_chunk never fires.
+    // The rows are locked FOR UPDATE first: an in-flight `stage_chunk` (counter UPDATE done, chunk INSERT uncommitted) holds
+    // its row lock, so this waits for it to commit; the DELETE below then runs as a new READ COMMITTED statement and sees its
+    // chunk. A stage that starts after our lock blocks on the row until this tx ends, when the conversation DELETE has
+    // cancelled the task (trigger), so it answers NotRunning. No chunk can survive the scrub's `output_staged = 0`.
+    sqlx::query(
+        "SELECT id FROM task WHERE (channel_instance_id = $1 AND conversation_ref = $2) OR conversation_id = $3 \
+         ORDER BY id FOR UPDATE",
+    )
+    .bind(instance)
+    .bind(conversation_ref)
+    .bind(conv)
+    .execute(&mut *tx)
+    .await
+    .context("erase: lock tasks")?;
     sqlx::query(
         "DELETE FROM task_output_chunk WHERE task_id IN ( \
              SELECT id FROM task WHERE (channel_instance_id = $1 AND conversation_ref = $2) OR conversation_id = $3)",
