@@ -258,13 +258,13 @@ pub async fn lease_group(pool: &PgPool, id: uuid::Uuid, secs: i64) -> anyhow::Re
         == 1)
 }
 
-/// Ends an OPEN group as `empty`, `refused` or `undeliverable`; true iff this call ended it.
+/// Ends an OPEN, READY group as `empty`, `refused` or `undeliverable`; true iff this call ended it (an unready group is a no-op).
 pub async fn end_group(pool: &PgPool, id: uuid::Uuid, status: &str) -> anyhow::Result<bool> {
     anyhow::ensure!(
         matches!(status, "empty" | "refused" | "undeliverable"),
         "end_group takes empty, refused or undeliverable, not {status:?}"
     );
-    Ok(sqlx::query("UPDATE task_group SET status = $2 WHERE id = $1 AND status = 'open'")
+    Ok(sqlx::query("UPDATE task_group SET status = $2 WHERE id = $1 AND status = 'open' AND ready_at IS NOT NULL")
         .bind(id)
         .bind(status)
         .execute(pool)

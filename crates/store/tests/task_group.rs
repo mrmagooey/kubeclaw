@@ -502,3 +502,34 @@ async fn defer_lease_and_end_are_conditional_cas_steps() {
     assert_eq!(task_group::defer_group(&w.pool, g).await.unwrap(), None);
     assert_eq!(task_group::get_group(&w.pool, g).await.unwrap().unwrap().status, "empty");
 }
+
+#[tokio::test]
+async fn end_group_on_an_unready_group_is_a_no_op() {
+    let w = world().await;
+    let (a, b) = (job(&w, "scan").await, job(&w, "scan").await);
+    let g = joined(&w, &[a, b]).await;
+    assert!(!task_group::end_group(&w.pool, g, "empty").await.unwrap(), "never ready: nothing to end, no CHECK error");
+    let row = task_group::get_group(&w.pool, g).await.unwrap().unwrap();
+    assert!(row.status == "open" && row.ready_at.is_none());
+    // positive control: once ready, the same call ends it
+    end_with(&w, a, "completed").await;
+    end_with(&w, b, "completed").await;
+    task_group::mark_ready_groups(&w.pool, 20).await.unwrap();
+    assert!(task_group::end_group(&w.pool, g, "empty").await.unwrap());
+}
+
+#[tokio::test]
+async fn an_expired_group_lease_is_retakeable() {
+    let w = world().await;
+    let (a, b) = (pending_job(&w, "scan").await, pending_job(&w, "scan").await);
+    let g = joined(&w, &[a, b]).await;
+    task_group::mark_ready_groups(&w.pool, 20).await.unwrap();
+    assert!(task_group::lease_group(&w.pool, g, 600).await.unwrap());
+    assert!(!task_group::lease_group(&w.pool, g, 600).await.unwrap(), "live lease: second worker loses");
+    sqlx::query("UPDATE task_group SET next_attempt_at = now() - interval '1 second' WHERE id = $1")
+        .bind(g)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert!(task_group::lease_group(&w.pool, g, 600).await.unwrap(), "expired lease: retaken");
+}
