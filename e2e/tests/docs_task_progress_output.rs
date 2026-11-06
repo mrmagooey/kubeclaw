@@ -123,8 +123,7 @@ fn the_changelog_entry_is_under_0_1_0_and_the_gate_files_list_the_new_stems() {
     let no_cluster = std::fs::read_to_string(gate.join("no-cluster.txt")).unwrap();
     assert!(no_cluster.lines().any(|l| l.trim() == "docs_task_progress_output"));
     let baseline = std::fs::read_to_string(gate.join("baseline-durations.txt")).unwrap();
-    // Task 9 adds `task_progress_output` to this list together with its baseline line (P12): the stem's file does not exist yet
-    for stem in ["docs_task_progress_output"] {
+    for stem in ["docs_task_progress_output", "task_progress_output"] {
         assert!(baseline.lines().any(|l| l.split_whitespace().nth(1) == Some(stem)), "{stem} has a baseline line");
     }
 }
