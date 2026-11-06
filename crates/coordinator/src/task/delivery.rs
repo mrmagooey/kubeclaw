@@ -613,7 +613,7 @@ async fn run_followup(deps: Arc<TurnDeps>, f: FollowUp) {
         // Bound before the turn's first `send_*`, like a scheduled turn: an originated turn has no wire connection.
         deps.outbound
             .bind_turn(&ctx.turn_id.0, &ctx.channel_instance);
-        let outcome = crate::turn::run_followup_turn(&deps, ctx, injection).await?;
+        let outcome = crate::turn::run_followup_turn(&deps, ctx, vec![injection]).await?;
         // `attempt` checked for a live session, and the registry never forgets an instance, so `UnknownInstance` here
         // is a wiring bug. The injection is already committed (the row is `delivered` and a retry would be a second
         // LLM call), so it cannot be turned into a deferral: make it loud instead of silent.

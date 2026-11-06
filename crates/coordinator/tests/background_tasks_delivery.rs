@@ -376,7 +376,7 @@ async fn a_stale_worker_cannot_inject_a_second_pair() {
         turn_id: TurnId(uuid::Uuid::new_v4().to_string()),
     };
     let injection = build_injection(stale).unwrap();
-    tokio::time::timeout(HANG, run_followup_turn(&deps2, ctx, injection))
+    tokio::time::timeout(HANG, run_followup_turn(&deps2, ctx, vec![injection]))
         .await
         .expect("no hang")
         .unwrap();
@@ -1414,7 +1414,7 @@ async fn a_stale_worker_after_a_guard_persists_nothing_but_the_audit_rows_stand(
     ));
     tokio::time::timeout(
         HANG,
-        run_followup_turn(&deps2, stale_ctx(&d), build_injection(stale).unwrap()),
+        run_followup_turn(&deps2, stale_ctx(&d), vec![build_injection(stale).unwrap()]),
     )
     .await
     .expect("no hang")
@@ -1769,4 +1769,30 @@ async fn a_follow_up_while_a_granted_capability_is_unavailable_keeps_the_tool_re
         !serde_json::to_string(&req.messages).unwrap().contains("is currently unavailable"),
         "the note is in no message"
     );
+}
+
+#[tokio::test]
+async fn a_follow_up_with_several_injections_and_no_group_is_refused_before_anything_persists() {
+    let d = world(1).await;
+    let a = completed(&d, "m-a", text("one"), false).await;
+    let b = completed(&d, "m-b", text("two"), false).await;
+    let deps2 = deps_on(&d.pool, d.llm.clone(), d.sink.clone());
+    let injections = vec![build_injection(a.clone()).unwrap(), build_injection(b.clone()).unwrap()];
+    tokio::time::timeout(HANG, run_followup_turn(&deps2, stale_ctx(&d), injections))
+        .await
+        .expect("no hang")
+        .unwrap();
+    // the turn ended with the fixed generic error: no message row, both tasks still pending, no model call
+    assert_eq!(roles(&d).await.iter().filter(|r| *r == "tool").count(), 0);
+    for r in [&a, &b] {
+        assert_eq!(fresh(&d, r.id).await.delivery, DeliveryStatus::Pending);
+    }
+    assert!(d.llm.requests().is_empty());
+    assert_eq!(d.sink.ends().iter().map(|e| e.error.as_deref()).collect::<Vec<_>>(), vec![Some(TURN_ERROR_MESSAGE)]);
+    // positive control: ONE injection delivers through the very same entry
+    let llm = Arc::new(FakeLlm::scripted(replies(1)));
+    let deps3 = deps_on(&d.pool, llm.clone(), Arc::new(RecordingSink::default()));
+    run_followup_turn(&deps3, stale_ctx(&d), vec![build_injection(a.clone()).unwrap()]).await.unwrap();
+    assert_eq!(fresh(&d, a.id).await.delivery, DeliveryStatus::Delivered);
+    assert_eq!(fresh(&d, b.id).await.delivery, DeliveryStatus::Pending);
 }

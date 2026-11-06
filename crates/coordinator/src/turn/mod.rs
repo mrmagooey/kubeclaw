@@ -2048,7 +2048,7 @@ async fn run_turn_body(
     user_message: Option<String>,
     attachments: Vec<AttachmentRef>,
     trail: &TurnTrail,
-    injection: Option<TaskInjection>,
+    injections: Vec<TaskInjection>,
 ) -> anyhow::Result<TurnOutput> {
     // `send_start` first, before every other fallible step including the
     // quota check right below -- every channel adapter's own `turn_id ->
@@ -2224,28 +2224,44 @@ async fn run_turn_body(
     // The guard-authorization memo for this turn: the task result guard and every tool-result guard below share it.
     let guard_authz = hooks::GuardAuthz::default();
     let mut seeded_rich = None;
-    if let Some(inj) = injection {
-        // Spec 6.3: the result guard runs on the RAW result, inside this turn, BEFORE inject_result persists the pair. A core
-        // timeout text skips it. An Err here (infrastructure) fails the turn before anything is persisted: the row stays
-        // pending, the worker defers it, and the redelivery is guarded again.
-        let verdict = if inj.core_text {
-            hooks::ToolResultVerdict::Pass
-        } else {
-            let call = hooks::ToolResultCall {
-                tool: &inj.tool,
-                source: hooks::ToolResultSource::Task,
-                tool_use_id: &inj.tool_use_id,
-                result: &inj.raw,
-                max_response_bytes: context::response_budget_bytes(deps.context_window_tokens, 1),
+    if !injections.is_empty() {
+        // Until the group path lands (task 10) only the ungrouped shape is accepted: a follow-up of several members must carry its group.
+        anyhow::ensure!(injections.len() == 1, "a follow-up of several tasks needs its task group");
+        let n = injections.len();
+        let images_enabled = deps.llm.supports_images();
+        // ONE rich state for the whole turn; each member is guarded, framed and then DROPPED before the next (peak raw memory: one).
+        let mut state = rich::TurnRichState::default();
+        let mut finished = Vec::with_capacity(n);
+        for inj in injections {
+            // Spec 6.3: the result guard runs on the RAW result, inside this turn, BEFORE inject_result persists the pair. A core
+            // timeout text skips it. An Err here (infrastructure) fails the turn before anything is persisted: the row stays
+            // pending, the worker defers it, and the redelivery is guarded again.
+            let verdict = if inj.core_text {
+                hooks::ToolResultVerdict::Pass
+            } else {
+                let call = hooks::ToolResultCall {
+                    tool: &inj.tool,
+                    source: hooks::ToolResultSource::Task,
+                    tool_use_id: &inj.tool_use_id,
+                    result: &inj.raw,
+                    max_response_bytes: context::response_budget_bytes(deps.context_window_tokens, n),
+                };
+                let guarded = hooks::run_tool_result_hooks(deps, ctx, &call, &guard_authz).await?;
+                trail.add_notices(guarded.notices);
+                guarded.verdict
             };
-            let guarded = hooks::run_tool_result_hooks(deps, ctx, &call, &guard_authz).await?;
-            trail.add_notices(guarded.notices);
-            guarded.verdict
-        };
-        let task_id = inj.task_id;
-        let (task_failure, task_tool) = (inj.failure, inj.tool.clone());
-        let done =
-            crate::task::delivery::finish_injection(inj, deps.llm.supports_images(), verdict);
+            let (task_id, task_failure, task_tool) = (inj.task_id, inj.failure, inj.tool.clone());
+            let done = crate::task::delivery::finish_member(
+                inj,
+                images_enabled,
+                verdict,
+                &mut state,
+                crate::task::delivery::Framing::Single,
+            );
+            finished.push((task_id, task_failure, task_tool, done));
+        }
+        // n == 1 here: the ungrouped delivery, exactly as before.
+        let (task_id, task_failure, task_tool, done) = finished.pop().expect("one member");
         let flip = done
             .output
             .as_ref()
@@ -2276,7 +2292,7 @@ async fn run_turn_body(
                 anyhow::bail!("task result already delivered")
             }
         }
-        seeded_rich = Some(done.rich);
+        seeded_rich = Some(state);
     }
 
     // Step 6: visible tool list.
@@ -2910,18 +2926,18 @@ pub async fn run_turn(
     user_message: Option<String>,
     attachments: Vec<AttachmentRef>,
 ) -> anyhow::Result<RouteOutcome> {
-    run_turn_inner(deps, ctx, user_message, attachments, None).await
+    run_turn_inner(deps, ctx, user_message, attachments, Vec::new()).await
 }
 
 /// A background task's follow-up turn (G5b): `run_turn` with NO user message and the task's synthetic
-/// `tool_use`/`tool_result` pair injected where a user message would go. Everything else -- the quota
+/// `tool_use`/`tool_result` pair injected where a user message would go (one pair per entry; an ungrouped task is a Vec of one). Everything else -- the quota
 /// check, the single end path, the G5a cancel and deadline race, the hooks -- is the ordinary turn.
 pub async fn run_followup_turn(
     deps: &TurnDeps,
     ctx: TurnContext,
-    injection: TaskInjection,
+    injections: Vec<TaskInjection>,
 ) -> anyhow::Result<RouteOutcome> {
-    run_turn_inner(deps, ctx, None, Vec::new(), Some(injection)).await
+    run_turn_inner(deps, ctx, None, Vec::new(), injections).await
 }
 
 /// The `(outcome, refusal reason)` of an ending, for the "turn finished" log and `on_turn_post`.
@@ -2940,7 +2956,7 @@ async fn run_turn_inner(
     ctx: TurnContext,
     user_message: Option<String>,
     attachments: Vec<AttachmentRef>,
-    injection: Option<TaskInjection>,
+    injections: Vec<TaskInjection>,
 ) -> anyhow::Result<RouteOutcome> {
     // Issue #71 (Decision 19): one info line at start and one at end; ids only, never a token, name or text.
     let started = std::time::Instant::now();
@@ -2993,7 +3009,7 @@ async fn run_turn_inner(
         _ => user_message.clone(),
     };
     let raced = std::panic::AssertUnwindSafe(async {
-        let body = run_turn_body(deps, &ctx, user_message, attachments, &trail, injection);
+        let body = run_turn_body(deps, &ctx, user_message, attachments, &trail, injections);
         tokio::pin!(body);
         let cancelled = async {
             match &cancel {
