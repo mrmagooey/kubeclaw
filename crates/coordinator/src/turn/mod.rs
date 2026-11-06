@@ -2232,6 +2232,7 @@ async fn run_turn_body(
             ctx.conversation,
             &done.assistant_content,
             &done.tool_content,
+            None, // Task 5 passes the plan
         )
         .await?
         {

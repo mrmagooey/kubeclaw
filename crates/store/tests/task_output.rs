@@ -1,12 +1,14 @@
 //! Chunked task output (docs/specs/2026-10-30-v2-task-progress-and-output.md 4.3, 4.6, 4.8, 4.9): staging with a conditional UPDATE,
 //! finish (assemble, UTF-8, blob, audit), the status sweep, the orphan-sweep exemption and erasure.
 use kubeclaw_store::attachment;
+use kubeclaw_store::attachment_handle;
 use kubeclaw_store::conversation::{erase, load_or_create_conversation, ConversationId};
 use kubeclaw_store::principal_erase::erase_principal_rows;
-use kubeclaw_store::task::{self, CreateOutcome, NewTask, TaskId};
+use kubeclaw_store::task::{self, CompleteOutcome, CreateOutcome, InjectOutcome, NewTask, OutputFlip, TaskId};
 use kubeclaw_store::task_output::{self as out, FinishOutcome, StageOutcome};
 use kubeclaw_store::PrincipalId;
 use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
+use serde_json::json;
 use sha2::Digest;
 use sqlx::PgPool;
 
@@ -528,4 +530,198 @@ async fn a_cap_above_the_hard_ceiling_is_clamped_to_too_large_not_a_check_error(
     sqlx::query("UPDATE task SET output_staged = $2 WHERE id = $1").bind(id.0).bind(hard - 4).execute(&w.pool).await.unwrap();
     assert_eq!(out::stage_chunk(&w.pool, id, hard - 4, b"12345", i64::MAX).await.unwrap(), StageOutcome::TooLarge);
     assert_eq!(out::stage_chunk(&w.pool, id, hard - 4, b"1234", i64::MAX).await.unwrap(), StageOutcome::Staged { size: hard }, "boundary control");
+}
+
+const REPLACEMENT: &str = "the tool's result is in its attached output";
+
+fn replacement() -> serde_json::Value {
+    json!([{"type": "text", "text": REPLACEMENT}])
+}
+
+fn ext(id: TaskId) -> String {
+    task::job_external_id(id.0)
+}
+
+async fn with_output(w: &World, tool: &str, bytes: &[u8]) -> (TaskId, String) {
+    let id = job(w, tool).await;
+    stage(w, id, 0, bytes).await;
+    let FinishOutcome::Finished { sha256, .. } = out::finish_output(&w.pool, id).await.unwrap() else { panic!("finish") };
+    (id, sha256)
+}
+
+async fn complete_job(w: &World, id: TaskId, tool: &str, content: serde_json::Value, is_error: bool, repl: Option<&serde_json::Value>) -> CompleteOutcome {
+    task::complete_task_preferring_output(&w.pool, "job", tool, &ext(id), &content, is_error, repl).await.unwrap()
+}
+
+#[tokio::test]
+async fn the_replacement_result_applies_only_to_a_row_with_a_finished_output() {
+    let w = world().await;
+    let too_large = json!([{"type": "text", "text": "tool exited 0: tool output too large"}]);
+    // Two on_task_complete hooks. Only `observer` opted in with `include_result: true`, so only its outbox row snapshots the result
+    // text (D16, P4); `plain` did not opt in and is the positive control: its snapshot stays NULL.
+    for (name, cfg) in [("observer", r#"{"kubeclaw.on_task_complete": {"include_result": true}}"#), ("plain", "{}")] {
+        sqlx::query(
+            "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, hook_config) \
+             VALUES ($1, $2, $3, '{}'::text[], ARRAY['kubeclaw.on_task_complete'], $4::jsonb)",
+        )
+        .bind(name)
+        .bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64)))
+        .bind(format!("http://{name}:8080/mcp"))
+        .bind(cfg)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    }
+
+    // 1. a finished output: the replacement is stored, is_error false, status completed; the preview, content and outbox text agree
+    let (a, _) = with_output(&w, "scan", b"report").await;
+    let CompleteOutcome::Completed(row) = complete_job(&w, a, "scan", too_large.clone(), true, Some(&replacement())).await else { panic!() };
+    assert_eq!((row.status, row.result_is_error), (task::TaskStatus::Completed, Some(false)));
+    assert_eq!(row.result_preview.as_deref(), Some(REPLACEMENT));
+    assert_eq!(row.result_content, Some(replacement()));
+    let events: Vec<(String, String, Option<String>)> =
+        sqlx::query_as("SELECT capability, status, result_text FROM task_event_outbox WHERE task_id = $1 ORDER BY capability")
+            .bind(a.0)
+            .fetch_all(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        events,
+        vec![
+            ("observer".into(), "completed".into(), Some(REPLACEMENT.into())),
+            ("plain".into(), "completed".into(), None),
+        ],
+        "the opted-in hook's snapshot is the replacement text, never the file; the hook that did not opt in has none"
+    );
+    // 2. no output on the row: the replacement is IGNORED and the Job's own failure stands (positive control for 1)
+    let b = job(&w, "scan").await;
+    let CompleteOutcome::Completed(row) = complete_job(&w, b, "scan", too_large.clone(), true, Some(&replacement())).await else { panic!() };
+    assert_eq!((row.status, row.result_is_error), (task::TaskStatus::Failed, Some(true)));
+    assert_eq!(row.result_content, Some(too_large.clone()));
+    // 3. the plain wrapper never replaces, even with an output
+    let (c, _) = with_output(&w, "scan", b"report2").await;
+    let CompleteOutcome::Completed(row) =
+        task::complete_task(&w.pool, "job", "scan", &ext(c), &too_large, true).await.unwrap() else { panic!() };
+    assert_eq!((row.status, row.result_content), (task::TaskStatus::Failed, Some(too_large.clone())));
+    // 4. an output and a result with exit code != 0 (the caller passes no replacement): failed, output kept for the failed-run label
+    let (d, _) = with_output(&w, "scan", b"report3").await;
+    let CompleteOutcome::Completed(row) = complete_job(&w, d, "scan", json!([{"type":"text","text":"tool exited 3: boom"}]), true, None).await else { panic!() };
+    assert_eq!(row.status, task::TaskStatus::Failed);
+    assert!(out::load_output(&w.pool, d).await.unwrap().is_some());
+    // 5. an inline deadline timeout: NotRunning, the row is timed_out and KEEPS its output
+    let (e, _) = with_output(&w, "scan", b"report4").await;
+    sqlx::query("UPDATE task SET deadline_at = now() - interval '1 second' WHERE id = $1").bind(e.0).execute(&w.pool).await.unwrap();
+    assert!(matches!(complete_job(&w, e, "scan", too_large, true, Some(&replacement())).await, CompleteOutcome::NotRunning));
+    let after = task::get_task(&w.pool, e).await.unwrap().unwrap();
+    assert_eq!(after.status, task::TaskStatus::TimedOut);
+    assert!(out::load_output(&w.pool, e).await.unwrap().is_some(), "the timeout statement does not touch the output columns");
+}
+
+async fn completed_with_output(w: &World, bytes: &[u8]) -> (task::TaskRow, String) {
+    let (id, sha256) = with_output(w, "scan", bytes).await;
+    let CompleteOutcome::Completed(row) =
+        complete_job(w, id, "scan", json!([{"type": "text", "text": "done"}]), false, None).await else { panic!() };
+    (row, sha256)
+}
+
+fn pair() -> (serde_json::Value, serde_json::Value) {
+    (
+        json!([{"type":"tool_use","id":"toolu_task_x","name":"kubeclaw/task_result","input":{"task_id":"t"}}]),
+        json!([{"type":"tool_result","tool_use_id":"toolu_task_x","content":"framed","is_error":false}]),
+    )
+}
+
+#[tokio::test]
+async fn the_flip_clears_the_columns_and_binds_the_blob_to_the_assistant_message_in_one_transaction() {
+    let w = world().await;
+    let (row, sha256) = completed_with_output(&w, b"the whole report").await;
+    let (asst, tool) = pair();
+    let InjectOutcome::Injected { assistant_id, tool_id } =
+        task::inject_result(&w.pool, row.id, w.conv, &asst, &tool, Some(OutputFlip { sha256: &sha256, bind: true })).await.unwrap()
+    else { panic!() };
+    let (s, n): (Option<String>, Option<i64>) = sqlx::query_as("SELECT output_sha256, output_size FROM task WHERE id = $1")
+        .bind(row.id.0)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!((s, n), (None, None), "the columns are cleared by the flip");
+    let bound: Vec<(i64, i32)> = sqlx::query_as("SELECT message_id, ord FROM message_attachment WHERE sha256 = $1")
+        .bind(&sha256)
+        .fetch_all(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(bound, vec![(assistant_id, 0)], "bound to the synthetic ASSISTANT message, ord 0");
+    assert!(tool_id > assistant_id);
+    // (c) the prompt builder reads message.content, not message_attachment: the bound row's content is the bare tool_use
+    let content: serde_json::Value = sqlx::query_scalar("SELECT content FROM message WHERE id = $1").bind(assistant_id).fetch_one(&w.pool).await.unwrap();
+    assert_eq!(content, asst);
+    assert!(!content.to_string().contains("kubeclaw_attachment"));
+    // the handle resolves inside the conversation, with the file's size
+    let handle = attachment_handle::handle_for(&sha256);
+    let got = attachment_handle::resolve(&w.pool, w.conv, &handle).await.unwrap();
+    assert_eq!((got.summary.size, got.summary.mime.as_str(), got.bytes.as_slice()), (16, "text/plain", &b"the whole report"[..]));
+    // exactly once: the second flip adds nothing
+    assert!(matches!(
+        task::inject_result(&w.pool, row.id, w.conv, &asst, &tool, Some(OutputFlip { sha256: &sha256, bind: true })).await.unwrap(),
+        InjectOutcome::AlreadyHandled
+    ));
+}
+
+#[tokio::test]
+async fn bind_false_clears_the_columns_and_binds_nothing_and_a_row_without_output_flips_with_none() {
+    let w = world().await;
+    let (row, sha256) = completed_with_output(&w, b"suppressed by a guard").await;
+    let (asst, tool) = pair();
+    assert!(matches!(
+        task::inject_result(&w.pool, row.id, w.conv, &asst, &tool, Some(OutputFlip { sha256: &sha256, bind: false })).await.unwrap(),
+        InjectOutcome::Injected { .. }
+    ));
+    assert_eq!(scalar::<i64>(&w.pool, "SELECT count(*) FROM message_attachment").await, 0, "D15: no binding");
+    assert!(scalar::<Option<String>>(&w.pool, &format!("SELECT output_sha256 FROM task WHERE id = '{}'", row.id.0)).await.is_none());
+    assert_eq!(scalar::<i64>(&w.pool, "SELECT count(*) FROM blob").await, 1, "the blob stays; the orphan sweep reclaims it later");
+    // a row that never had an output flips with None (positive control: the existing behaviour)
+    let plain = job(&w, "scan").await;
+    complete_job(&w, plain, "scan", json!([{"type":"text","text":"x"}]), false, None).await;
+    assert!(matches!(task::inject_result(&w.pool, plain, w.conv, &asst, &tool, None).await.unwrap(), InjectOutcome::Injected { .. }));
+}
+
+#[tokio::test]
+async fn a_flip_with_a_changed_output_is_already_handled_and_leaves_the_row_pending() {
+    let w = world().await;
+    let (row, sha256) = completed_with_output(&w, b"report").await;
+    let (asst, tool) = pair();
+    let wrong = "b".repeat(64);
+    for (why, flip) in [
+        ("another sha", Some(OutputFlip { sha256: wrong.as_str(), bind: true })),
+        ("none, but the row has an output", None),
+    ] {
+        assert!(
+            matches!(task::inject_result(&w.pool, row.id, w.conv, &asst, &tool, flip).await.unwrap(), InjectOutcome::AlreadyHandled),
+            "{why}"
+        );
+    }
+    let after = task::get_task(&w.pool, row.id).await.unwrap().unwrap();
+    assert_eq!(after.delivery, task::DeliveryStatus::Pending, "the row stays pending and is deferred");
+    assert_eq!(scalar::<i64>(&w.pool, "SELECT count(*) FROM message").await, 0, "no message rows");
+    assert!(out::load_output(&w.pool, row.id).await.unwrap().is_some(), "the output is intact");
+    // the output erased between the follow-up's read and the flip: the expected sha no longer matches
+    sqlx::query("UPDATE task SET output_sha256 = NULL, output_size = NULL WHERE id = $1").bind(row.id.0).execute(&w.pool).await.unwrap();
+    assert!(matches!(
+        task::inject_result(&w.pool, row.id, w.conv, &asst, &tool, Some(OutputFlip { sha256: &sha256, bind: true })).await.unwrap(),
+        InjectOutcome::AlreadyHandled
+    ));
+}
+
+#[tokio::test]
+async fn a_blob_that_vanished_rolls_the_whole_flip_back() {
+    let w = world().await;
+    let (row, sha256) = completed_with_output(&w, b"report").await;
+    let (asst, tool) = pair();
+    sqlx::query("DELETE FROM blob").execute(&w.pool).await.unwrap(); // BlobGone cannot happen in production (the orphan sweep exempts it)
+    let err = task::inject_result(&w.pool, row.id, w.conv, &asst, &tool, Some(OutputFlip { sha256: &sha256, bind: true })).await.unwrap_err();
+    assert!(err.downcast_ref::<attachment::BlobGone>().is_some(), "{err:#}");
+    let after = task::get_task(&w.pool, row.id).await.unwrap().unwrap();
+    assert_eq!(after.delivery, task::DeliveryStatus::Pending, "both or neither: the flip is rolled back");
+    assert_eq!(scalar::<i64>(&w.pool, "SELECT count(*) FROM message").await, 0);
+    assert!(scalar::<Option<String>>(&w.pool, &format!("SELECT output_sha256 FROM task WHERE id = '{}'", row.id.0)).await.is_some());
 }
