@@ -144,8 +144,13 @@ impl TurnRichState {
     pub fn bound(&self) -> &[AttachmentRef] {
         &self.bound
     }
+    /// Bound refs win their slots: if the result's own deliveries already fill the cap, the excess is dropped from the TAIL.
+    /// The spec names no overflow wording, so this reuses the existing cap behaviour (`add_delivery` refusing past the cap, with
+    /// no extra note to the user).
     pub fn set_bound(&mut self, bound: Vec<AttachmentRef>) {
         self.bound = bound;
+        self.deliveries.truncate(MAX_TURN_ATTACHMENTS.saturating_sub(self.bound.len()));
+        self.delivery_bytes = self.deliveries.iter().map(|d| d.bytes.len()).sum();
     }
     pub fn into_parts(self) -> (Vec<OutboundBlob>, Vec<ConsultedLink>, Vec<AttachmentRef>) {
         (self.deliveries, self.links, self.bound)
@@ -804,6 +809,19 @@ mod tests {
             size: 9,
             sha256: "aa".into(),
         }
+    }
+
+    #[test]
+    fn a_bound_ref_wins_its_slot_over_ten_binary_blocks_and_the_tail_is_dropped() {
+        let mut s = TurnRichState::default();
+        for i in 0..MAX_TURN_ATTACHMENTS {
+            assert!(s.add_delivery("image/png", &[i as u8, 9, 9]));
+        }
+        s.set_bound(vec![bound_ref("output.txt")]);
+        let (blobs, _links, bound) = s.into_parts();
+        assert_eq!((blobs.len(), bound.len()), (MAX_TURN_ATTACHMENTS - 1, 1), "10 slots in all");
+        assert_eq!(blobs[0].bytes, vec![0, 9, 9], "the head is kept");
+        assert_eq!(blobs.last().unwrap().bytes, vec![8, 9, 9], "the last block was dropped");
     }
 
     #[test]
