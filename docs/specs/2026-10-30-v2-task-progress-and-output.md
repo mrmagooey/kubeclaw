@@ -294,8 +294,8 @@ The `blob.size` CHECK (64 MiB, migration 0059) is the hard ceiling the 64 MiB ma
 `KUBECLAW_BACKGROUND_JOBS_MAX` (default 32, `1..=1000`) times the cap: 32 jobs x 32 MiB = 1 GiB at defaults (a per-user bound
 is `MAX_RUNNING_TASKS_PER_PRINCIPAL` = 20 running tasks x cap). This is the stated global bound; no separate global staged-bytes
 counter is built (below). Finished outputs awaiting delivery are `blob` rows of the same sizes. Memory: at most 2 chunk
-bodies of 4 MiB (the permits) and at most 2 finish assemblies, each holding the chunks plus the assembled copy (about 2 x
-cap, so 128 MiB at the default cap, 256 MiB at 64 MiB). A finish may transiently hold a third copy while the driver encodes the `INSERT` parameter; the figure is documented as "two to
+bodies of 4 MiB (the permits) and at most 2 finish assemblies, each holding the chunks plus the assembled copy (two to
+three times the cap, so up to 192 MiB at the default cap, 384 MiB at 64 MiB). A finish may transiently hold a third copy while the driver encodes the `INSERT` parameter; the figure is documented as "two to
 three times the cap". There is no extra global staged cap (spec decision: the permit bounds memory, the job cap bounds disk, and a third
 knob has no use case yet).
 
@@ -676,8 +676,8 @@ Tests at all three levels; changed behaviour updates existing tests.
   (D15). Operators who need inspection should not enable `reporting` for the tool. The same holds for `on_task_complete` (D16).
 - **Chunk bytes live in Postgres.** Worst case `KUBECLAW_BACKGROUND_JOBS_MAX` x cap staged (1 GiB at defaults), plus finished
   outputs awaiting delivery; there is no global staged cap (4.4).
-- **Finish memory** is about 2 x cap per finish (the chunks plus the assembled copy), two permits, so about 128 MiB at the default
-  cap and 256 MiB at 64 MiB; documented in INSTALL (4.4).
+- **Finish memory** is two to three times the cap per finish (the chunks or the assembled copy plus the sqlx bind copy), two permits, so up to 192 MiB at the default
+  cap and 384 MiB at 64 MiB; documented in INSTALL (4.4).
 - **Orphan reclaim is opportunistic.** `sweep_orphaned_blobs` runs only when a channel adapter uploads a blob; the blob of a
   cancelled, erased, guard-suppressed or never-delivered task output is reclaimed on the next upload after the 1 hour grace
   (existing behaviour, risk R5 of the attachments spec). On an install whose adapters never upload, such blobs persist; accepted.
