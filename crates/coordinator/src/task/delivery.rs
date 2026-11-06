@@ -414,12 +414,18 @@ pub async fn deliver_pending_and_wait_groups(
 
 async fn deliver_inner(deps: &Arc<TurnDeps>, now: DateTime<Utc>) -> anyhow::Result<Pass> {
     let mut pass = Pass { rows: Vec::new(), groups: Vec::new(), turns: Vec::new() };
-    // The GROUP pass runs first (spec 4.4): readiness and detach, then the due groups. A failed read is an Err, never "no groups".
-    let readied = task_group::mark_ready_groups(&deps.pool, GROUP_BATCH).await?;
-    if !readied.is_empty() {
-        tracing::info!(groups = readied.len(), "task groups ready");
+    // The GROUP pass runs first (spec 4.4): readiness and detach, then the due groups. A failed group read is logged and the pass
+    // moves on: it must never stop the ungrouped per-row deliveries of this tick (the next tick retries the groups).
+    match task_group::mark_ready_groups(&deps.pool, GROUP_BATCH).await {
+        Ok(readied) if !readied.is_empty() => tracing::info!(groups = readied.len(), "task groups ready"),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = ?e, "marking task groups ready failed; continuing with the delivery pass"),
     }
-    for group in task_group::due_groups(&deps.pool, GROUP_BATCH).await? {
+    let due = task_group::due_groups(&deps.pool, GROUP_BATCH).await.unwrap_or_else(|e| {
+        tracing::warn!(error = ?e, "listing due task groups failed; continuing with the delivery pass");
+        Vec::new()
+    });
+    for group in due {
         let gid = group.id;
         // One bad group must never stop the rest of the batch; every failure is logged with its group id and COUNTS as an attempt.
         match attempt_group(deps, group, now).await {
