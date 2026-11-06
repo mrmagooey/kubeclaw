@@ -254,7 +254,7 @@ impl Env {
 fn a_reporting_job_posts_progress_that_list_tasks_shows() -> Result<()> {
     let env = env()?;
     let conv = unique("tpo-conv");
-    let id = Env::handle(&env.start_tool("slow", &conv, json!({"seconds": 120, "report": {"note": "scanned 3 of 12"}}))?)?;
+    let id = Env::handle(&env.start_tool("slow", &conv, json!({"seconds": 1, "report": {"note": "scanned 3 of 12"}}))?)?;
     wait_for("the progress note", || env.describe(&id), || {
         let note = env.column(&id, "progress_note")?;
         Ok((note == "scanned 3 of 12").then_some(()))
@@ -264,8 +264,8 @@ fn a_reporting_job_posts_progress_that_list_tasks_shows() -> Result<()> {
     let entry = tasks_of(&listed)?.into_iter().find(|t| t["id"] == id.as_str()).ok_or_else(|| anyhow!("task {id} not listed in {listed}"))?;
     assert_eq!(entry["progress"], "scanned 3 of 12", "{entry}");
     assert!(entry["progress_at"].as_str().is_some(), "{entry}");
-    // the Job's own result reports what the route answered, once it finishes
-    env.adapter.say(NATIVE_USER, &conv, &format!("CALL_TOOL:kubeclaw/cancel_task:{{\"task_id\":\"{id}\"}}"), &unique("k"))?;
+    // tool-slow posts its note after its sleep, so a 1 s sleep keeps the test short; the note outlives the run
+    // (list_tasks keeps showing it on the finished task)
     Ok(())
 }
 

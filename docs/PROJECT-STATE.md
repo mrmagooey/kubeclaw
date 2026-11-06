@@ -2269,6 +2269,7 @@ Accepted risks and follow-ups:
 - An over-cap log now reports the real exit code instead of a fixed one.
 - An output-changed race on delivery can re-run the `on_tool_result` guard under a new turn id and queue a second hook notice.
 - When a Job result already has 10 attachment blocks plus the output ref, the model text still describes the dropped block as a user-facing attachment.
+- Staged chunks and the cancelled-output clear depend on the sweeper tick; there is no age-based backstop if the sweeper is down (bounded by the cap and the sweeper's own timeout step).
 
 ### From the small interface items, `docs/specs/2026-10-29-v2-small-interface-items.md`
 
