@@ -72,7 +72,7 @@ fn the_capability_adapter_install_and_admin_docs_are_updated() {
         &read_norm("docs/channel-adapter-guide.md"),
         &[
             "A `GET /v1/blobs/:sha` fetch may return `503` and should be retried with backoff",
-            "task output can be up to 64 MiB and so always takes a large-download permit",
+            "a task output above 5 MiB (`MAX_ATTACHMENT_BYTES`; the check is size strictly greater than 5 MiB) takes a large-download permit",
         ],
     );
     assert_mentions(
@@ -86,6 +86,7 @@ fn the_capability_adapter_install_and_admin_docs_are_updated() {
             "a reporting Job needs the `kubeclaw-gateway` catalog entry",
             "migration `0061`",
             "`tool_manifest_reporting_needs_background`",
+            "up to the gateway body-read timeout (`BODY_READ_TIMEOUT`, 30 seconds)",
         ],
     );
     assert_mentions(
@@ -103,7 +104,7 @@ fn the_old_claims_are_gone_from_the_shipped_docs_and_the_specs_point_at_the_new_
         ("docs/specs/2026-10-24-v2-tool-grants-and-task-progress.md", &["superseded for tools declaring `background.reporting`: `2026-10-30-v2-task-progress-and-output.md`"][..]),
         ("docs/specs/2026-10-28-v2-attachment-handles.md", &["a background tool Job can now spill its final output as a blob: see `2026-10-30-v2-task-progress-and-output.md`"][..]),
         ("docs/scenario-gaps.md", &["Progress notes + final-output spill delivered", "delivered: task progress notes and output spill", "partial-result streaming is not built"][..]),
-        ("docs/PROJECT-STATE.md", &["### From task progress notes and output spill, `docs/specs/2026-10-30-v2-task-progress-and-output.md`"][..]),
+        ("docs/PROJECT-STATE.md", &["### From task progress notes and output spill, `docs/specs/2026-10-30-v2-task-progress-and-output.md`", "can re-run the `on_tool_result` guard under a new turn id and queue a second hook notice", "the model text still describes the dropped block as a user-facing attachment"][..]),
         ("CHANGELOG.md", &["Task progress and output spill:", "migration `0061`", "`background.reporting`"][..]),
     ] {
         assert_mentions(rel, &read_norm(rel), needles);

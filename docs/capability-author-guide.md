@@ -879,7 +879,7 @@ reaches the model), then the model's text is cut to 16 000 characters (`[truncat
 Attachments with the `user` audience are delivered with the follow-up reply under the usual rules (section 5e).
 Treat your own output as untrusted: do not put secrets in it.
 
-`kubeclaw/list_tasks` shows the model `progress` and `progress_at` for each task: your last note and when you wrote it (`null` if you never did, and always `null` for a tool Job). It is shown unframed and clipped, like the task description: treat it as text you are placing in front of the model, and never put secrets or instructions in it. A note never wakes the model or the user; it is read only when the model lists tasks.
+`kubeclaw/list_tasks` shows the model `progress` and `progress_at` for each task: your last note and when you wrote it (`null` if you never did, and `null` for a tool Job unless the tool declares `background.reporting`: see the [tool author guide](tool-author-guide.md#reporting-progress-and-large-output-backgroundreporting)). It is shown unframed and clipped, like the task description: treat it as text you are placing in front of the model, and never put secrets or instructions in it. A note never wakes the model or the user; it is read only when the model lists tasks.
 
 ### LLM access during a task, as the user
 

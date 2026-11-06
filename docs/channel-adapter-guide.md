@@ -412,7 +412,7 @@ costs the coordinator nothing.
 | `500` | the coordinator failed to verify the credential or store the blob; retry |
 | `503` | more than 16 requests are already in flight on the blob listener (uploads and fetches alike), or two large uploads are already running (`too many concurrent large uploads`); retry with backoff. A `GET /v1/blobs/:sha` of a blob above 5 MiB gets the same `503` with the text `too many concurrent large downloads` when 4 large downloads are already running |
 
-A `GET /v1/blobs/:sha` fetch may return `503` and should be retried with backoff. A delivered task output can be up to 64 MiB and so always takes a large-download permit (it is a background tool Job's spilled report, sent as an attachment ref); when the 4 permits are taken the answer is `503 too many concurrent large downloads`.
+A `GET /v1/blobs/:sha` fetch may return `503` and should be retried with backoff. A delivered task output can be up to 64 MiB; a task output above 5 MiB (`MAX_ATTACHMENT_BYTES`; the check is size strictly greater than 5 MiB) takes a large-download permit, a smaller one does not (it is a background tool Job's spilled report, sent as an attachment ref); when the 4 permits are taken the answer is `503 too many concurrent large downloads`.
 
 **Retention: upload at send time.** A blob that no message references is eligible for removal one hour after it was uploaded.
 The reclaim runs when a later upload arrives (any instance's), so an orphan can outlive the hour, but you must not rely on it.

@@ -558,7 +558,8 @@ schema count/shape tests are updated (4.1). If a tool-manifest conformance sampl
 - `docs/capability-author-guide.md` line 855 ("There is no progress for tool Jobs: a Job has no reporting channel."): replace with a
   pointer to the tool author guide (capability progress is unchanged).
 - `docs/channel-adapter-guide.md` (blob section; the `503` row is at line 413): add that a `GET /v1/blobs/:sha` fetch may return
-  `503` and **should be retried with backoff**, noting that a delivered task output can be up to 64 MiB and so always takes a
+  `503` and **should be retried with backoff**, noting that a delivered task output can be up to 64 MiB and a task output above 5 MiB (size strictly greater than
+  `MAX_ATTACHMENT_BYTES`) takes a
   large-download permit; the `503` row already lists the cause.
 - `docs/INSTALL.md`: an env row for `KUBECLAW_TASK_OUTPUT_MAX_BYTES` in the "Operating background tool Jobs (G5c)" configuration table
   (line 2578 on; the variable list there says "Three coordinator variables" and becomes four) and beside `KUBECLAW_BACKGROUND_JOBS_MAX`

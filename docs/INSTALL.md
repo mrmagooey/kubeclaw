@@ -2469,7 +2469,7 @@ capability can make LLM calls as the original user. Migration `0029_background_t
   `{"verb":"invoke","resource":"tool:kubeclaw/list_tasks"}` and `tool:kubeclaw/cancel_task` in the roles of the
   users who should have them (and, for an unverified channel, widen `unverified-ceiling` deliberately). A user
   without them still gets the follow-up turns; they just cannot list or cancel.
-- **Progress notes.** A capability may leave one short note on a running task (`POST /v1/tasks/<external_id>/progress`, author guide section 5g); the model sees it as `progress` and `progress_at` in `kubeclaw/list_tasks`. At most one update per task every 10 seconds, no audit row per update, kept after the task ends, and not available for tool Jobs. The admin task views do not show it.
+- **Progress notes.** A capability may leave one short note on a running task (`POST /v1/tasks/<external_id>/progress`, author guide section 5g); the model sees it as `progress` and `progress_at` in `kubeclaw/list_tasks`. At most one update per task every 10 seconds, no audit row per update, kept after the task ends. A tool Job has no such route unless its tool declares `background.reporting` (tool author guide, "Reporting progress and large output"; see "Reporting Jobs" under "Operating background tool Jobs (G5c)"). The admin task views do not show it.
 - **The task-mode LLM calls run as the user.** The user must hold the target grants (`invoke llm:messages`,
   `llm:chat`, `llm:embeddings`, `capability:<Y>`), the channel's ceiling must allow them, and the capability's
   manifest must declare them in `uses`. The service principal needs NO LLM grant for a task's calls.
