@@ -47,7 +47,7 @@ fn the_author_guide_documents_per_tool_grants_and_the_progress_note() {
             "409 `task_not_running` | finished, cancelled, timed out or past its deadline",
             "429 `task_progress_rate_limited` with `Retry-After: <seconds>`",
             "`note must be a string`",
-            "There is no progress for tool Jobs",
+            "A tool Job reports through `background.reporting` instead",
         ],
     );
     for stale in [
@@ -93,7 +93,7 @@ fn the_server_and_tool_guides_are_amended() {
     assert_mentions(
         "tool-author-guide.md",
         &read_norm("docs/tool-author-guide.md"),
-        &["`progress: null`", "Jobs have no reporting channel"],
+        &["`progress: null`", "unless the tool declares `background.reporting`"],
     );
 }
 

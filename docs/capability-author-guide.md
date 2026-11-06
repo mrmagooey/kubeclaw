@@ -852,7 +852,7 @@ POST <gateway route>/v1/tasks/<external_id>/progress
 {"note": "indexing 3 of 12"}
 ```
 
-The note is free text of 1 to 200 characters after trimming, with no control characters (no newline, tab or ANSI) and no line or paragraph separators. The latest note replaces the previous one; there is no history, percentage, stage or partial result. At most one update is accepted per task every 10 seconds, and the body may not exceed 4 KiB (a larger body is 413). The note is kept after the task ends. The coordinator checks your token BEFORE it reads the body. There is no progress for tool Jobs: a Job has no reporting channel.
+The note is free text of 1 to 200 characters after trimming, with no control characters (no newline, tab or ANSI) and no line or paragraph separators. The latest note replaces the previous one; there is no history, percentage, stage or partial result. At most one update is accepted per task every 10 seconds, and the body may not exceed 4 KiB (a larger body is 413). The note is kept after the task ends. The coordinator checks your token BEFORE it reads the body. A tool Job reports through `background.reporting` instead: see the [tool author guide](tool-author-guide.md#reporting-progress-and-large-output-backgroundreporting) (capability progress is unchanged).
 
 | Answer | Meaning | What to do |
 |---|---|---|

@@ -46,7 +46,7 @@ Non-goals:
 - Per-tool grants for guard hooks, lifecycle hooks, credential exchange or the gateway `/mcp` route (G2). They stay capability-level.
 - Per-tool grants for capability tools whose raw name falls outside the safe resource charset (G5).
 - Hierarchy for any other kind. `tool:*` and `tool:kubeclaw/x` behave exactly as today.
-- Progress for tool Jobs (`source = job`): no reporting channel (G6). A Job's `progress` and `progress_at` always render `null`.
+- Progress for tool Jobs (`source = job`): no reporting channel (G6). A Job's `progress` and `progress_at` always render `null`. (superseded for tools declaring `background.reporting`: `2026-10-30-v2-task-progress-and-output.md`)
 - Structured progress (percent, stage, partial results), a progress history, progress events pushed to the channel, or a progress note
   in the admin API's task views.
 - A progress note that wakes the model or the user. It is read when the model calls `kubeclaw/list_tasks`, and only then.
@@ -61,7 +61,7 @@ Non-goals:
 | G3 | **D7 is not needed.** The question was whether `tools/list` needs identity claims to filter per user. It does not: listing already runs per user per turn and the filter is grant-based. D7 (`docs/specs/2026-10-04-v2-principal-claims.md:40`) concerns claims in identity tokens, not authorization. Section 4.4 has the evidence. |
 | G4 | **Audit volume.** Listing first checks `capability:<c>` (one row, as today). Only if that is denied AND the principal's raw grants name some `capability:<c>/...` or cover `capability:<c>` (a channel ceiling or trust cap may have removed the latter) are per-tool checks made. The pre-check is only an optimisation; the per-tool check is the authority. |
 | G5 | **Charset.** A per-tool grant can name only tools whose raw name matches the existing safe resource charset. Other tools need the capability-level grant. Documented. Resource validation (`valid_resource_string`) is unchanged. |
-| G6 | **Writer.** Capability tasks only, via `POST /v1/tasks/:external_id/progress {"note": "..."}`, behind the same authentication pipeline as `complete`. Tool Jobs are not covered. |
+| G6 | **Writer.** Capability tasks only, via `POST /v1/tasks/:external_id/progress {"note": "..."}`, behind the same authentication pipeline as `complete`. Tool Jobs are not covered. (superseded for tools declaring `background.reporting`: `2026-10-30-v2-task-progress-and-output.md`) |
 | G7 | **Rules.** 1..200 characters, no control characters (the task description rule); running tasks only (409 otherwise); latest wins; at most one update per task per 10 s (429); body cap 4 KiB; no audit row per update (an unknown id reuses the probe audit path of `complete`); migration adds `progress_note` and `progress_at`; the note is kept after the task ends. |
 | G8 | **Model visibility.** `list_tasks` shows `progress` and `progress_at` for any status. The text is clipped and untrusted, with the same treatment as `description`. |
 | G9 | **Ruling:** a tool whose raw name is outside the safe charset has no per-tool resource, so its call re-authorization evaluates `capability:<c>`. A principal with only per-tool grants therefore never sees such a tool (section 4.3). |

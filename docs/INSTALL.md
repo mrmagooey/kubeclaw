@@ -2269,7 +2269,7 @@ Running Jobs keep the posture they were spawned with, and in-flight Jobs run to 
 - `dns: cluster` reopens DNS tunnelling and lets the pod enumerate cluster Services by name.
 - Tag bindings are only as strong as the registry's tag immutability; pin a digest.
 - An `admin:tools` holder who registers the exact bound `{name, image}` pair can still change that tool's `credentials`, `resources`, `timeout_seconds` and `background.deadline_seconds`, so a profiled pod can be given more broker credentials. Bind only images whose behaviour is fully fixed by their arguments.
-- Long scans use the background Jobs (set `background.deadline_seconds` in the manifest, up to the operator cap). There is no progress channel: the user sees nothing until the task completes, the result is the completion follow-up capped by the 8 MiB log cap (`tool output too large` above that), and a deadline expiry yields no partial result. A `requires_approval` profile on a scheduled or task-result turn is auto-denied, so such a tool is not usable from a scheduled turn.
+- Long scans use the background Jobs (set `background.deadline_seconds` in the manifest, up to the operator cap). A tool that declares `background.reporting` can post progress notes and spill a large report; without it there is no progress channel: the user sees nothing until the task completes, the result is the completion follow-up capped by the 8 MiB log cap (`tool output too large` above that), and a deadline expiry yields no partial result. A `requires_approval` profile on a scheduled or task-result turn is auto-denied, so such a tool is not usable from a scheduled turn.
 
 ## Operating schedules (migration 0027)
 
@@ -2585,7 +2585,7 @@ Tool authors: `docs/tool-author-guide.md`. Spec: `docs/specs/2026-10-07-v2-backg
 
 ### Configuration
 
-Three coordinator variables, all optional. They are strict digits-only integers; a value outside its range stops the
+Four coordinator variables, all optional. They are strict digits-only integers; a value outside its range stops the
 coordinator at startup with an error naming the variable (there is no silent default).
 
 | Variable | Default | Range | Meaning |
@@ -2593,10 +2593,36 @@ coordinator at startup with an error naming the variable (there is no silent def
 | `KUBECLAW_BACKGROUND_JOBS_MAX` | 32 | 1..=1000 | Global cap on RUNNING background Jobs (counted from the database when a Job is created). |
 | `KUBECLAW_BACKGROUND_JOB_START_SECONDS` | 300 | 10..=3600 | Start bound: the pod must be running and fed its invocation within this time of the task row's creation; image pull and scheduling count. Also the age at which the reconciler fails a Job that was never fed. |
 | `KUBECLAW_BACKGROUND_JOB_MAX_SECONDS` | 86400 | 1..=604800 | Operator ceiling on a background task's effective deadline (the smaller of the manifest's `deadline_seconds` and this). |
+| `KUBECLAW_TASK_OUTPUT_MAX_BYTES` | 33554432 | 1048576..=67108864 | Cap on the final output one background tool Job may upload through the gateway (`background.reporting`). The hard maximum is the `blob.size` CHECK (64 MiB). |
 
 The per-user limit (20 running tasks, shared with capability tasks) and `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK`
 (256) also apply. `kubeclaw-admin quota set --kind task_create` governs background starts like capability tasks; the
 kind is not seeded. A capacity refusal (the global cap) still spends a `task_create` token.
+
+### Reporting Jobs (migration `0061`)
+
+A tool that declares `background.reporting` can post progress notes and upload one final `text/plain` output through the workload
+gateway (tool author guide: `docs/tool-author-guide.md`, "Reporting progress and large output"). Migration `0061` is applied by the
+coordinator's normal migration run. The `tool_manifest` table gains `background_reporting`
+(`tool_manifest_reporting_needs_background` CHECK), the `task` table gains `output_staged`, `output_sha256` and `output_size`, and the
+new `task_output_chunk` table holds the staged chunks. Note that a reporting Job needs the `kubeclaw-gateway` catalog entry like
+`uses.attachments`; a missing entry fails only that task start with
+`tool declares background.reporting but the catalog has no 'kubeclaw-gateway' entry`.
+
+Worst cases:
+
+* Staged bytes in Postgres are bounded per task by `KUBECLAW_TASK_OUTPUT_MAX_BYTES` and globally by `KUBECLAW_BACKGROUND_JOBS_MAX`
+  times the cap (32 jobs x 32 MiB = 1 GiB at defaults; a per-user bound is 20 running tasks x cap). Finished outputs awaiting
+  delivery are `blob` rows of the same sizes.
+* Memory is at most two chunk bodies of 4 MiB and two finish assemblies, each holding the chunks plus the assembled copy (two to
+  three times the cap: the chunks or the assembled copy plus the sqlx bind copy; up to 192 MiB at the default cap, 384 MiB at 64 MiB).
+* While a chunk or finish request's body is being read, it holds one of the 2 output permits, up to the gateway body-read timeout
+  (`BODY_READ_TIMEOUT`, 30 seconds). A Job that sends its body slowly can therefore make other reporting Jobs receive
+  `503 output_busy`, which they retry.
+* Staged chunks of an ended task are dropped by the sweeper within one tick (5 s).
+* The blob of a cancelled, erased, guard-suppressed or never-delivered output is reclaimed by the next adapter blob upload after the
+  1 hour grace (accepted).
+* Each finished output writes an audit row `task output finished: <n> bytes` (resource `task:<id>`, via `tool:<name>`).
 
 ### RBAC
 

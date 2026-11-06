@@ -36,7 +36,7 @@ Goals:
 
 Non-goals:
 - A schema migration. Handles are derived from existing rows (A1).
-- Uploads above 5 MiB, and the `on_attachment` "consume" flag. Both are cycle 4.
+- Uploads above 5 MiB, and the `on_attachment` "consume" flag. Both are cycle 4. (a background tool Job can now spill its final output as a blob: see `2026-10-30-v2-task-progress-and-output.md`)
 - Changing the `needs_workspace` frame (A11), retention (A12), or the adapter blob route.
 - Per-sender filtering inside group conversations (A8).
 - Any summariser, chunker, RAG or PDF-parsing logic. Platform interfaces only.
@@ -295,7 +295,7 @@ The built-in `read_attachment` and `list_attachments` calls are audited by the e
 - **Service-mode refusal.** Service-mode delegations carry no conversation, so a service-mode workload cannot fetch attachments
   (403 `no_conversation`). That is deliberate scoping.
 - **5 MiB cap until cycle 4.** Blobs are limited to 5 MiB and served in one response with no range support. Larger uploads and
-  streaming arrive with cycle 4.
+  streaming arrive with cycle 4. (a background tool Job can now spill its final output as a blob: see `2026-10-30-v2-task-progress-and-output.md`)
 - **Hook coverage.** Gateway downloads by capabilities and Jobs are not seen by `on_tool_result` or guard hooks; the audit row is
   the only record.
 - **Handle collisions.** A 12-hex prefix could collide within one conversation; the result is a refusal (`ambiguous_handle`) and

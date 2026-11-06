@@ -53,9 +53,9 @@ These recur across scenarios and are the strongest candidates for core work.
    MCP servers both need a broker-held refresh token minting access tokens per request. Deferred in
    `docs/specs/2026-10-10-v2-secret-backends.md:34,46`. Shape: an OAuth credential kind usable by catalog entries and
    capability `upstream`.
-5. **Background work: progress, output spill, join (medium; #3, #8).** Tool Jobs have no progress channel; output over
-   8 MiB fails the task; N parallel tasks yield N follow-up turns with no barrier. Shape: a Job-side gateway endpoint for
-   progress/partial results, output spill to an attachment handle, and a `task_group` id whose follow-up fires once.
+5. **Background work: progress, output spill, join (medium; #3, #8).** Progress notes + final-output spill delivered; partial-result streaming is not built; the join is cycle 5b
+   (N parallel tasks yield N follow-up turns with no barrier; shape: a `task_group` id whose follow-up fires once).
+   delivered: task progress notes and output spill (docs/specs/2026-10-30-v2-task-progress-and-output.md; plan docs/plans/2026-10-30-v2-task-progress-and-output.md), with one documented deviation from the shape above: a gateway self route (`POST /v1/tasks/self/progress`) and a chunked upload (`/v1/tasks/self/output`) behind a `background.reporting` manifest flag, not "partial results".
 6. **Mandatory hook coverage (medium; #5, also #8 approval).** Guards apply only to principals holding
    `invoke capability:<name>`; a new role without it is silently unreviewed. Shape: registry `scope: "all_principals"`
    for guard hooks, or an admin coverage report.
@@ -192,7 +192,7 @@ These recur across scenarios and are the strongest candidates for core work.
   - (high) Target argument not tied to the network control: out-of-CIDR targets are silently dropped by the network,
     not refused. Shape: #1's hook plus one profile per authorised range, or per-grant CIDR parameters.
   - (medium) No audit of target/arguments at Job spawn; profile-bound traffic bypasses broker audit.
-  - (medium) No Job progress; 8 MiB output ceiling; see cross-cutting #5.
+  - (medium) Job progress notes and the output spill exist (cross-cutting #5, `background.reporting`); no partial results.
   - (medium) `NET_RAW` needs a PSA `privileged` (or exempt) namespace; only `NET_RAW` allowed.
   - (low) Profile bindings load at startup only; runtime `NET_RAW`/ping untested in e2e.
 - **Docs:** no "authorised scan" recipe; whether tool arguments are audited is unstated; PSA implication missing from the

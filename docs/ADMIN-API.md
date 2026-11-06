@@ -364,7 +364,7 @@ Grant `admin:tools`, read. List of tool manifests.
 
 ### PUT /admin/registry/tools/:name
 
-Grant `admin:tools`, admin. Body: the tool manifest (its `name` must equal `:name`). Returns the manifest. The optional boolean `requires_approval` (default `false`) holds every call of the tool until the user who started the turn answers `/approve <code>` ([tool author guide](tool-author-guide.md#requires_approval)); a non-boolean `requires_approval` is refused with `400`.
+Grant `admin:tools`, admin. Body: the tool manifest (its `name` must equal `:name`). Returns the manifest. The optional boolean `requires_approval` (default `false`) holds every call of the tool until the user who started the turn answers `/approve <code>` ([tool author guide](tool-author-guide.md#requires_approval)); a non-boolean `requires_approval` is refused with `400`. Inside `background`, `background.reporting` (optional boolean, default false; only valid next to `deadline_seconds`) lets the Job post progress notes and spill a large final output through the workload gateway; it adds no field to the task shape.
 
 ### GET /admin/registry/tools/:name
 
