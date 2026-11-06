@@ -6,7 +6,12 @@ use common::*;
 use kubeclaw_coordinator::llm::FakeLlm;
 use kubeclaw_coordinator::llm::StreamEvent;
 use kubeclaw_coordinator::task::delivery::build_group_injection;
-use kubeclaw_coordinator::task::{group_header, task_header};
+use kubeclaw_coordinator::task::delivery::DeliveryOutcome;
+use kubeclaw_coordinator::task::{
+    group_header, task_header, task_tick_groups_and_wait, TASK_UNDELIVERABLE_CODE, TASK_UNDELIVERABLE_MESSAGE,
+};
+use kubeclaw_coordinator::turn::control::{Admission, Owner, SlotKey};
+use kubeclaw_store::ANONYMOUS_PRINCIPAL;
 use kubeclaw_coordinator::turn::{run_group_followup_turn, GroupInjection, TurnDeps, TURN_ERROR_MESSAGE};
 use kubeclaw_coordinator::TurnId;
 use kubeclaw_store::task::{DeliveryStatus, TaskRow};
@@ -564,4 +569,364 @@ async fn group_failed_members_record_typed_failures_in_creation_order() {
     let req = &d.llm.requests()[0];
     assert!(result_text(req, &tool_use_id_of(&failed)).contains("finished: failed;"));
     assert!(result_text(req, &tool_use_id_of(&slow)).contains("finished: timed_out;"));
+}
+
+async fn gtick(d: &D) -> (Vec<(TaskId, DeliveryOutcome)>, Vec<(uuid::Uuid, DeliveryOutcome)>) {
+    tokio::time::timeout(HANG, task_tick_groups_and_wait(&d.deps)).await.expect("a tick must not hang")
+}
+
+async fn make_due(d: &D, group: uuid::Uuid) {
+    sqlx::query("UPDATE task_group SET next_attempt_at = now() - interval '1 second' WHERE id = $1")
+        .bind(group)
+        .execute(&d.pool)
+        .await
+        .unwrap();
+}
+
+/// `n` completed tasks joined into one group, NOT yet ready: the tick's own readiness pass does that.
+async fn joined_group(d: &D, exts: &[&str]) -> (uuid::Uuid, Vec<TaskRow>) {
+    let mut rows = Vec::new();
+    for e in exts {
+        rows.push(completed(d, e).await);
+    }
+    let ids: Vec<TaskId> = rows.iter().map(|r| r.id).collect();
+    (join_ids(d, &ids).await, rows)
+}
+
+async fn llm_turn_tokens(d: &D) -> f64 {
+    sqlx::query_scalar("SELECT tokens::float8 FROM quota_bucket WHERE principal = $1 AND kind = 'llm_turn'")
+        .bind(d.principal.0)
+        .fetch_one(&d.pool)
+        .await
+        .unwrap()
+}
+
+async fn llm_turn_bucket(d: &D, tokens: i32) {
+    sqlx::query("INSERT INTO quota_bucket (principal, channel_instance_id, kind, tokens, capacity, refill_per_second, updated_at) VALUES ($1, NULL, 'llm_turn', $2, 5, 0.0, now())")
+        .bind(d.principal.0)
+        .bind(tokens)
+        .execute(&d.pool)
+        .await
+        .unwrap();
+}
+
+async fn group_status(d: &D, g: uuid::Uuid) -> String {
+    task_group::get_group(&d.pool, g).await.unwrap().unwrap().status
+}
+
+async fn audit_count(d: &D, like: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE verdict = 'deny' AND resource LIKE 'task:%' AND reason LIKE $1")
+        .bind(like)
+        .fetch_one(&d.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_tick_readies_and_delivers_a_group_as_one_follow_up_spending_one_llm_turn_and_a_second_tick_adds_nothing() {
+    let d = world_d(1).await;
+    llm_turn_bucket(&d, 5).await;
+    let (g, rows) = joined_group(&d, &["a", "b"]).await;
+    let (per_row, per_group) = gtick(&d).await;
+    assert_eq!((per_row, per_group), (vec![], vec![(g, DeliveryOutcome::Started)]), "the group, not its rows");
+    assert_eq!(llm_turn_tokens(&d).await, 4.0, "ONE llm_turn token for the group");
+    assert_eq!(d.llm.requests().len(), 1);
+    assert_eq!(roles(&d).await, vec!["assistant", "tool", "tool", "assistant"]);
+    let first = result_text(&d.llm.requests()[0], &tool_use_id_of(&rows[0]));
+    assert!(first.starts_with(&format!("results of task group {g} (2 of 2 tasks)\n[background task {} from capability echo finished: completed;", rows[0].id.0)), "{first}");
+    assert_eq!(group_status(&d, g).await, "delivered");
+    let (per_row, per_group) = gtick(&d).await;
+    assert!(per_row.is_empty() && per_group.is_empty(), "a delivered group is never due again");
+    assert_eq!((d.llm.requests().len(), llm_turn_tokens(&d).await), (1, 4.0));
+}
+
+#[tokio::test]
+async fn a_group_waits_for_the_slowest_member_and_delivers_on_the_tick_after_it_completes() {
+    let d = world_d(1).await;
+    let done = completed(&d, "done").await;
+    let slow = running_task(&d.pool, d.principal, "c1", "slow").await;
+    let g = join_ids(&d, &[done.id, slow.id]).await;
+    let (per_row, per_group) = gtick(&d).await;
+    assert!(per_row.is_empty() && per_group.is_empty(), "one member still runs: nothing is delivered, not even the finished one");
+    assert!(d.llm.requests().is_empty());
+    assert_eq!(fresh(&d, done.id).await.delivery, DeliveryStatus::Pending);
+    task::complete_task(&d.pool, "capability", "echo", "slow", &text("result of slow"), false).await.unwrap();
+    let (_, per_group) = gtick(&d).await;
+    assert_eq!(per_group, vec![(g, DeliveryOutcome::Started)]);
+    assert_eq!(roles(&d).await, vec!["assistant", "tool", "tool", "assistant"]);
+}
+
+#[tokio::test]
+async fn wait_expiry_delivers_the_finished_members_and_the_runner_delivers_alone_later() {
+    let d = world_d(2).await;
+    let done = completed(&d, "done").await;
+    let slow = running_task(&d.pool, d.principal, "c1", "slow").await;
+    let g = join_ids(&d, &[done.id, slow.id]).await;
+    sqlx::query("UPDATE task_group SET wait_until = now() - interval '1 second' WHERE id = $1").bind(g).execute(&d.pool).await.unwrap();
+    let (_, per_group) = gtick(&d).await;
+    assert_eq!(per_group, vec![(g, DeliveryOutcome::Started)]);
+    let first = result_text(&d.llm.requests()[0], &tool_use_id_of(&done));
+    assert!(first.starts_with(&format!("results of task group {g} (1 of 2 tasks)\n")), "k is the included count, n the joined size: {first}");
+    assert_eq!(fresh(&d, slow.id).await.group_id, None, "the running member left the group");
+    assert_eq!(roles(&d).await, vec!["assistant", "tool", "assistant"], "a group with one survivor still uses the group path");
+    // later: the runner completes and delivers ALONE with its own turn (positive control for "two replies")
+    task::complete_task(&d.pool, "capability", "echo", "slow", &text("result of slow"), false).await.unwrap();
+    let (per_row, per_group) = gtick(&d).await;
+    assert_eq!((per_row, per_group), (vec![(slow.id, DeliveryOutcome::Started)], vec![]));
+    assert_eq!(d.llm.requests().len(), 2);
+    let alone = result_text(&d.llm.requests()[1], &tool_use_id_of(&slow));
+    assert!(!alone.contains("task group"), "an ungrouped result carries no header: {alone}");
+}
+
+#[tokio::test]
+async fn wait_expiry_with_every_member_still_running_empties_the_group_and_each_member_delivers_alone_later() {
+    let d = world_d(2).await;
+    llm_turn_bucket(&d, 5).await;
+    let (a, b) = (running_task(&d.pool, d.principal, "c1", "a").await, running_task(&d.pool, d.principal, "c1", "b").await);
+    let g = join_ids(&d, &[a.id, b.id]).await;
+    sqlx::query("UPDATE task_group SET wait_until = now() - interval '1 second' WHERE id = $1").bind(g).execute(&d.pool).await.unwrap();
+    // D8 "left": the expiry readies the group and detaches BOTH running members, so no member is included
+    let (per_row, per_group) = gtick(&d).await;
+    assert_eq!((per_row, per_group), (vec![], vec![(g, DeliveryOutcome::Empty)]));
+    assert_eq!(group_status(&d, g).await, "empty");
+    assert_eq!((fresh(&d, a.id).await.group_id, fresh(&d, b.id).await.group_id), (None, None), "both left the group");
+    assert_eq!((d.llm.requests().len(), d.sink.starts().len(), d.sink.ends().len()), (0, 0, 0), "no follow-up turn");
+    assert_eq!(llm_turn_tokens(&d).await, 5.0, "no quota spend");
+    // each member later delivers INDIVIDUALLY, one turn each (completed one at a time so the two ordinary rows never race a slot)
+    task::complete_task(&d.pool, "capability", "echo", "a", &text("result of a"), false).await.unwrap();
+    let (per_row, per_group) = gtick(&d).await;
+    assert_eq!((per_row, per_group), (vec![(a.id, DeliveryOutcome::Started)], vec![]));
+    task::complete_task(&d.pool, "capability", "echo", "b", &text("result of b"), false).await.unwrap();
+    let (per_row, per_group) = gtick(&d).await;
+    assert_eq!((per_row, per_group), (vec![(b.id, DeliveryOutcome::Started)], vec![]));
+    assert_eq!(d.llm.requests().len(), 2, "two separate turns, positive control for 'no follow-up for the group'");
+    let alone = result_text(&d.llm.requests()[0], &tool_use_id_of(&a));
+    assert!(!alone.contains("task group"), "an ungrouped result carries no group header: {alone}");
+}
+
+#[tokio::test]
+async fn an_all_cancelled_group_ends_empty_before_any_gate_with_no_turn_no_quota_spend_and_no_audit() {
+    let d = world_d(0).await;
+    llm_turn_bucket(&d, 1).await;
+    let (a, b) = (running_task(&d.pool, d.principal, "c1", "a").await, running_task(&d.pool, d.principal, "c1", "b").await);
+    let g = join_ids(&d, &[a.id, b.id]).await;
+    for t in [&a, &b] {
+        assert!(matches!(
+            task::cancel_owned_task(&d.pool, d.principal, "chan-1", "c1", t.id).await.unwrap(),
+            task::CancelTaskOutcome::Cancelled
+        ));
+    }
+    // EVERY gate would refuse or defer: a disabled principal. Empty is checked first, so none of them runs.
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(d.principal.0).execute(&d.pool).await.unwrap();
+    let (per_row, per_group) = gtick(&d).await;
+    assert_eq!((per_row, per_group), (vec![], vec![(g, DeliveryOutcome::Empty)]));
+    assert_eq!(group_status(&d, g).await, "empty");
+    assert_eq!((d.llm.requests().len(), d.sink.starts().len(), d.sink.ends().len()), (0, 0, 0));
+    assert_eq!(llm_turn_tokens(&d).await, 1.0, "no quota spend");
+    assert_eq!(audit_count(&d, "task result%").await, 0, "the cancelled list is never shown and nothing is audited");
+    assert_eq!(fresh(&d, a.id).await.delivery, DeliveryStatus::None, "cancelled members keep delivery none");
+}
+
+#[tokio::test]
+async fn a_disabled_principal_refuses_every_member_with_an_audit_row_each_and_no_notice() {
+    let d = world_d(0).await;
+    let (g, rows) = joined_group(&d, &["a", "b"]).await;
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(d.principal.0).execute(&d.pool).await.unwrap();
+    let (_, per_group) = gtick(&d).await;
+    assert_eq!(per_group, vec![(g, DeliveryOutcome::Refused("principal_disabled"))]);
+    for r in &rows {
+        assert_eq!(fresh(&d, r.id).await.delivery, DeliveryStatus::Refused);
+    }
+    assert_eq!(group_status(&d, g).await, "refused");
+    assert_eq!(audit_count(&d, "task result refused: principal_disabled").await, 2, "one audit row per member");
+    assert!(d.sink.starts().is_empty() && d.sink.ends().is_empty() && d.llm.requests().is_empty(), "no notice, no turn");
+}
+
+#[tokio::test]
+async fn a_group_whose_channel_is_gone_ends_its_members_undeliverable_without_a_notice() {
+    let d = world_d(0).await;
+    let (g, rows) = joined_group(&d, &["a", "b"]).await;
+    // the group's `channel_instance_id` is a plain copy (no FK): a copy naming a missing instance is the channel-gone state
+    sqlx::query("UPDATE task_group SET channel_instance_id = 'ghost-chan' WHERE id = $1").bind(g).execute(&d.pool).await.unwrap();
+    let (_, per_group) = gtick(&d).await;
+    assert_eq!(per_group, vec![(g, DeliveryOutcome::Undeliverable("channel_gone"))]);
+    for r in &rows {
+        let f = fresh(&d, r.id).await;
+        assert_eq!((f.delivery, f.delivery_reason.as_deref()), (DeliveryStatus::Undeliverable, Some("channel_gone")));
+    }
+    assert_eq!(group_status(&d, g).await, "undeliverable");
+    assert_eq!(audit_count(&d, "task result undeliverable: channel_gone").await, 2);
+    assert!(d.sink.starts().is_empty() && d.sink.ends().is_empty(), "no notice for a gone channel");
+}
+
+#[tokio::test]
+async fn fifty_attempts_or_a_day_from_ready_at_gives_up_with_exactly_one_generic_notice() {
+    let d = world_d(1).await;
+    // by attempts
+    let (g1, rows1) = joined_group(&d, &["a", "b"]).await;
+    task_group::mark_ready_groups(&d.pool, 20).await.unwrap();
+    sqlx::query("UPDATE task_group SET delivery_attempts = 50 WHERE id = $1").bind(g1).execute(&d.pool).await.unwrap();
+    let (_, per_group) = gtick(&d).await;
+    assert_eq!(per_group, vec![(g1, DeliveryOutcome::GaveUp)]);
+    for r in &rows1 {
+        let f = fresh(&d, r.id).await;
+        assert_eq!((f.delivery, f.delivery_reason.as_deref()), (DeliveryStatus::Undeliverable, Some("deferred_too_long")));
+    }
+    assert_eq!(audit_count(&d, "task result undeliverable: deferred too long").await, 2, "an audit row per member");
+    let ends = d.sink.ends();
+    assert_eq!(ends.len(), 1, "exactly ONE notice for the group");
+    assert_eq!((ends[0].code.as_deref(), ends[0].error.as_deref()), (Some(TASK_UNDELIVERABLE_CODE), Some(TASK_UNDELIVERABLE_MESSAGE)));
+    let shown = format!("{:?}", ends[0]);
+    assert!(!shown.contains("result of a") && !shown.contains(&rows1[0].id.0.to_string()), "no task content or id: {shown}");
+    // the clock starts at ready_at, NOT at creation: a group created 30 h ago but ready just now is delivered (positive control)
+    let (g2, _) = joined_group(&d, &["c", "d"]).await;
+    sqlx::query("UPDATE task_group SET created_at = now() - interval '30 hours', wait_until = now() - interval '29 hours' WHERE id = $1")
+        .bind(g2)
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    let (_, per_group) = gtick(&d).await;
+    assert_eq!(per_group, vec![(g2, DeliveryOutcome::Started)], "not given up: its ready_at is fresh");
+    // and by age counted from ready_at
+    let (g3, _) = joined_group(&d, &["e", "f"]).await;
+    task_group::mark_ready_groups(&d.pool, 20).await.unwrap();
+    sqlx::query("UPDATE task_group SET ready_at = now() - interval '25 hours' WHERE id = $1").bind(g3).execute(&d.pool).await.unwrap();
+    let (_, per_group) = gtick(&d).await;
+    assert_eq!(per_group, vec![(g3, DeliveryOutcome::GaveUp)]);
+    assert_eq!(d.sink.ends().iter().filter(|e| e.code.as_deref() == Some(TASK_UNDELIVERABLE_CODE)).count(), 2, "one notice per given-up group, none retried");
+}
+
+#[tokio::test]
+async fn no_adapter_session_or_an_exhausted_llm_turn_quota_defers_the_group_with_nothing_sent() {
+    let d = world_d(1).await;
+    // quota exhausted
+    llm_turn_bucket(&d, 0).await;
+    let (g, _) = joined_group(&d, &["a", "b"]).await;
+    let (_, per_group) = gtick(&d).await;
+    assert_eq!(per_group, vec![(g, DeliveryOutcome::Deferred)]);
+    let row = task_group::get_group(&d.pool, g).await.unwrap().unwrap();
+    assert_eq!(row.delivery_attempts, 1);
+    assert!(row.next_attempt_at.unwrap() > chrono::Utc::now(), "backed off");
+    assert!(d.sink.starts().is_empty() && d.sink.ends().is_empty(), "no Start, no End, no error text");
+    // positive control: a token and the group is delivered once it is due again
+    sqlx::query("UPDATE quota_bucket SET tokens = 1 WHERE principal = $1 AND kind = 'llm_turn'").bind(d.principal.0).execute(&d.pool).await.unwrap();
+    make_due(&d, g).await;
+    assert_eq!(gtick(&d).await.1, vec![(g, DeliveryOutcome::Started)]);
+    // no live adapter session: a registry with no connection. The first half spent the bucket's one token, so reset it to 1 FIRST:
+    // with a token available, only the missing session can defer the group, and the untouched token proves the session gate runs
+    // BEFORE the quota peek and the slot.
+    // (an UPDATE: `llm_turn_bucket` INSERTs and the bucket row already exists)
+    sqlx::query("UPDATE quota_bucket SET tokens = 1 WHERE principal = $1 AND kind = 'llm_turn'").bind(d.principal.0).execute(&d.pool).await.unwrap();
+    let registry = Arc::new(kubeclaw_coordinator::ConnectionRegistry::new());
+    let mut deps = rich_deps(
+        d.pool.clone(),
+        d.llm.clone(),
+        Arc::new(FakeCapability::new(vec![], HashMap::new())),
+        Arc::new(kubeclaw_coordinator::RegistryOutboundSink::new(registry)),
+    );
+    deps.turn_control = d.deps.turn_control.clone();
+    let deps = Arc::new(deps);
+    let (g2, _) = joined_group(&d, &["c", "d"]).await;
+    let (_, per_group) = tokio::time::timeout(HANG, task_tick_groups_and_wait(&deps)).await.unwrap();
+    assert_eq!(per_group, vec![(g2, DeliveryOutcome::Deferred)], "deferred BEFORE the quota peek and the slot");
+    assert_eq!(llm_turn_tokens(&d).await, 1.0, "the token is untouched: the session gate fired before quota");
+    let row2 = task_group::get_group(&d.pool, g2).await.unwrap().unwrap();
+    assert_eq!(row2.delivery_attempts, 1);
+    assert!(row2.next_attempt_at.unwrap() > chrono::Utc::now(), "backed off");
+    let requests_before = d.llm.requests().len();
+    // positive control: the same group, the same single token, but `d.deps` (a sink with a live session) once it is due again
+    make_due(&d, g2).await;
+    assert_eq!(gtick(&d).await.1, vec![(g2, DeliveryOutcome::Started)], "only the missing session deferred it");
+    assert_eq!(d.llm.requests().len(), requests_before + 1);
+    assert_eq!(llm_turn_tokens(&d).await, 0.0, "delivery spent the token");
+}
+
+#[tokio::test]
+async fn an_anonymous_owner_without_an_llm_turn_bucket_has_every_member_refused() {
+    let d = world_d(0).await;
+    let anon = PrincipalId(ANONYMOUS_PRINCIPAL);
+    let (a, b) = (
+        create_task_row(&d.pool, anon, "chan-1", "c1", "echo", "anon-a", None).await,
+        create_task_row(&d.pool, anon, "chan-1", "c1", "echo", "anon-b", None).await,
+    );
+    for e in ["anon-a", "anon-b"] {
+        task::complete_task(&d.pool, "capability", "echo", e, &text("r"), false).await.unwrap();
+    }
+    let out = task_group::join_group(&d.pool, anon, "chan-1", "c1", d.conv, &[a.id, b.id], 3600).await.unwrap();
+    let JoinOutcome::Joined { group } = out else { panic!("{out:?}") };
+    let (_, per_group) = gtick(&d).await;
+    assert_eq!(per_group, vec![(group, DeliveryOutcome::Refused("anonymous"))]);
+    assert_eq!(group_status(&d, group).await, "refused");
+    assert_eq!(audit_count(&d, "task result refused: anonymous").await, 2);
+    assert!(d.sink.ends().is_empty() && d.llm.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_busy_conversation_defers_the_group_and_it_is_delivered_when_the_slot_frees() {
+    let d = world_d(1).await;
+    let (g, _) = joined_group(&d, &["a", "b"]).await;
+    let busy = d
+        .deps
+        .turn_control
+        .try_start(
+            SlotKey::new("chan-1", "c1"),
+            Admission { turn_id: "user-turn".into(), owner: Owner::new(d.principal, ""), idempotency_key: None },
+        )
+        .expect("the conversation starts idle");
+    assert_eq!(gtick(&d).await.1, vec![(g, DeliveryOutcome::Deferred)]);
+    assert_eq!(task_group::get_group(&d.pool, g).await.unwrap().unwrap().delivery_attempts, 1);
+    assert_eq!((d.llm.requests().len(), d.sink.ends().len()), (0, 0), "nothing ran");
+    assert!(gtick(&d).await.1.is_empty(), "not due yet: the next tick does not even look at it");
+    drop(busy);
+    make_due(&d, g).await;
+    assert_eq!(gtick(&d).await.1, vec![(g, DeliveryOutcome::Started)]);
+}
+
+#[tokio::test]
+async fn a_revoked_grant_refuses_every_member_and_the_group_ends_empty_with_the_slot_released() {
+    let d = world_d(1).await;
+    let (g, rows) = joined_group(&d, &["a", "b"]).await;
+    sqlx::query("DELETE FROM role_binding WHERE subject_kind = 'user' AND subject_id = $1").bind(d.principal.0.to_string()).execute(&d.pool).await.unwrap();
+    let (_, per_group) = gtick(&d).await;
+    assert_eq!(per_group, vec![(g, DeliveryOutcome::Empty)], "every member denied: nothing left to deliver");
+    for r in &rows {
+        let f = fresh(&d, r.id).await;
+        assert_eq!((f.delivery, f.delivery_reason.as_deref()), (DeliveryStatus::Refused, Some("authorization")));
+    }
+    assert_eq!(group_status(&d, g).await, "empty");
+    assert_eq!(audit_count(&d, "task result refused: authorization").await, 2);
+    assert!(d.sink.ends().is_empty() && d.llm.requests().is_empty());
+    // positive control: the slot was released, so with the grant back a new group is delivered
+    grant_both(&d.pool, &d.principal, "chan-1", "capability:echo").await;
+    let (g2, _) = joined_group(&d, &["c", "d"]).await;
+    assert_eq!(gtick(&d).await.1, vec![(g2, DeliveryOutcome::Started)]);
+}
+
+#[tokio::test]
+async fn a_follow_up_that_errors_counts_as_an_attempt_and_the_group_is_eventually_given_up() {
+    let d = world_d(2).await;
+    let (g, rows) = joined_group(&d, &["a", "b"]).await;
+    // a member whose stored content is permanently gone: the follow-up returns Err on every retry
+    sqlx::query("UPDATE task SET result_content = NULL WHERE id = $1").bind(rows[1].id.0).execute(&d.pool).await.unwrap();
+    let (_, per_group) = gtick(&d).await;
+    assert_eq!(per_group, vec![(g, DeliveryOutcome::Started)]);
+    let row = task_group::get_group(&d.pool, g).await.unwrap().unwrap();
+    assert_eq!((row.status.as_str(), row.delivery_attempts), ("open", 1), "the Err follow-up counted as an attempt");
+    assert!(row.next_attempt_at.unwrap() > chrono::Utc::now(), "and backed off");
+    assert_eq!(fresh(&d, rows[0].id).await.delivery, DeliveryStatus::Pending);
+    // a second failing retry counts again (positive control that it is not a one-off)
+    make_due(&d, g).await;
+    assert_eq!(gtick(&d).await.1, vec![(g, DeliveryOutcome::Started)]);
+    assert_eq!(task_group::get_group(&d.pool, g).await.unwrap().unwrap().delivery_attempts, 2);
+    // near the cap, the next failure reaches it and the following pass gives the group up
+    sqlx::query("UPDATE task_group SET delivery_attempts = 49 WHERE id = $1").bind(g).execute(&d.pool).await.unwrap();
+    make_due(&d, g).await;
+    assert_eq!(gtick(&d).await.1, vec![(g, DeliveryOutcome::Started)]);
+    assert_eq!(task_group::get_group(&d.pool, g).await.unwrap().unwrap().delivery_attempts, 50);
+    make_due(&d, g).await;
+    assert_eq!(gtick(&d).await.1, vec![(g, DeliveryOutcome::GaveUp)]);
+    assert_eq!(group_status(&d, g).await, "undeliverable");
+    for r in &rows {
+        assert_eq!(fresh(&d, r.id).await.delivery, DeliveryStatus::Undeliverable);
+    }
 }

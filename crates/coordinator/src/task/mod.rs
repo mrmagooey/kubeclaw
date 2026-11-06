@@ -208,14 +208,26 @@ pub async fn task_tick(deps: &std::sync::Arc<crate::turn::TurnDeps>) {
 pub async fn task_tick_and_wait(
     deps: &std::sync::Arc<crate::turn::TurnDeps>,
 ) -> Vec<(kubeclaw_store::task::TaskId, delivery::DeliveryOutcome)> {
+    task_tick_groups_and_wait(deps).await.0
+}
+
+/// `task_tick_and_wait` that also returns the group outcomes: the sweeper, the group pass and the row pass (awaiting every follow-up
+/// started), then the Job reconcile and reap.
+#[doc(hidden)]
+pub async fn task_tick_groups_and_wait(
+    deps: &std::sync::Arc<crate::turn::TurnDeps>,
+) -> (
+    Vec<(kubeclaw_store::task::TaskId, delivery::DeliveryOutcome)>,
+    Vec<(uuid::Uuid, delivery::DeliveryOutcome)>,
+) {
     if let Err(e) = sweep::sweep(deps).await {
         tracing::error!(error = %e, "task sweep failed");
     }
-    let outcomes = match delivery::deliver_pending_and_wait(deps, chrono::Utc::now()).await {
+    let outcomes = match delivery::deliver_pending_and_wait_groups(deps, chrono::Utc::now()).await {
         Ok(outcomes) => outcomes,
         Err(e) => {
             tracing::error!(error = %e, "task delivery tick failed");
-            Vec::new()
+            (Vec::new(), Vec::new())
         }
     };
     let deadline = tokio::time::Instant::now() + deps.background.config.bounds.tick_budget;
