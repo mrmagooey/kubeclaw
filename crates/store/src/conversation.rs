@@ -877,6 +877,21 @@ async fn erase_core(
     let conversation_ref = conversation_ref.as_str();
     let placeholder = format!("erased:{conv}");
 
+    // Task groups (docs/specs/2026-10-30-v2-task-join.md 4.10). Lock order conversation -> task_group -> task, the order
+    // `mark_ready_groups` takes (group row, then its member tasks): deleting the groups BEFORE any task-row lock below lets the FK
+    // `ON DELETE SET NULL` clear the members' group_id in that order (the reverse order could deadlock, 40P01). Also before the task
+    // scrub, which rewrites the conversation_ref the second predicate matches on.
+    let task_groups_removed = sqlx::query(
+        "DELETE FROM task_group WHERE conversation_id = $1 OR (channel_instance_id = $2 AND conversation_ref = $3)",
+    )
+    .bind(conv)
+    .bind(instance)
+    .bind(conversation_ref)
+    .execute(&mut *tx)
+    .await
+    .context("erase: delete task groups")?
+    .rows_affected();
+
     let messages: i64 =
         sqlx::query_scalar("SELECT count(*) FROM message WHERE conversation_id = $1")
             .bind(conv)
@@ -941,19 +956,6 @@ async fn erase_core(
     .execute(&mut *tx)
     .await
     .context("erase: delete staged task output")?;
-
-    // Task groups (docs/specs/2026-10-30-v2-task-join.md 4.10): deleted before the task scrub, which rewrites the conversation_ref
-    // the second predicate matches on. The FK `ON DELETE SET NULL` clears the members' group_id (it is the safety net, not the plan).
-    let task_groups_removed = sqlx::query(
-        "DELETE FROM task_group WHERE conversation_id = $1 OR (channel_instance_id = $2 AND conversation_ref = $3)",
-    )
-    .bind(conv)
-    .bind(instance)
-    .bind(conversation_ref)
-    .execute(&mut *tx)
-    .await
-    .context("erase: delete task groups")?
-    .rows_affected();
 
     // Tasks: content out, shape kept. Must not touch status / ended_at / cancelled_by / delivery_status (CHECKs),
     // keeps result_preview NULL-ness (task_result_shape), and leaves conversation_id for the trigger.

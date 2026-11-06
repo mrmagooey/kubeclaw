@@ -704,8 +704,13 @@ async fn conversation_erase_leaves_no_task_group_row_or_ref_copy_and_spares_othe
         let gid: Option<Uuid> = sqlx::query_scalar("SELECT group_id FROM task WHERE id = $1").bind(id.0).fetch_one(&pool).await.unwrap();
         assert_eq!(gid, None, "members leave their group");
     }
-    // positive control: an erase of a conversation without groups reports zero
+    // positive control: a group in ANOTHER conversation (a different ref and conversation id) survives the erase above
+    let third = conv_with_attachment(&pool, "chan-a", "third-room", b"z").await.0;
+    let (g_third, third_ids) = group_for(&pool, "chan-a", "third-room", third, ["t-a", "t-b"]).await;
     assert_eq!(erase(&pool, "chan-a", "other-room").await.unwrap().unwrap().task_groups_removed, 0);
+    assert_eq!(count(&pool, &format!("SELECT count(*) FROM task_group WHERE id = '{g_third}'")).await, 1, "unrelated group survives");
+    let gid: Option<Uuid> = sqlx::query_scalar("SELECT group_id FROM task WHERE id = $1").bind(third_ids[0].0).fetch_one(&pool).await.unwrap();
+    assert_eq!(gid, Some(g_third), "its members stay grouped");
 }
 
 #[tokio::test]
@@ -719,4 +724,6 @@ async fn plain_conversation_delete_cascades_the_group_and_cancels_running_member
     let (status, gid, cid): (String, Option<Uuid>, Option<Uuid>) =
         sqlx::query_as("SELECT status, group_id, conversation_id FROM task WHERE id = $1").bind(ids[0].0).fetch_one(&pool).await.unwrap();
     assert_eq!((status.as_str(), gid, cid), ("cancelled", None, None), "the conversation_cancels_tasks trigger still runs");
+    let completed_gid: Option<Uuid> = sqlx::query_scalar("SELECT group_id FROM task WHERE id = $1").bind(ids[1].0).fetch_one(&pool).await.unwrap();
+    assert_eq!(completed_gid, None, "the completed member leaves the deleted group too");
 }
