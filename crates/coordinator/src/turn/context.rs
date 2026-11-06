@@ -1954,4 +1954,18 @@ mod attachment_tests {
         let shell_tokens = shell.to_string().chars().count().div_ceil(CHARS_PER_TOKEN) as u64;
         assert_eq!(tokens_of(&content), shell_tokens + 2 * PDF_TOKENS_PER_KIB);
     }
+
+    #[test]
+    fn the_group_guard_budget_is_the_render_budget_over_n_and_never_above_the_response_cap() {
+        let window = 200_000u32;
+        assert_eq!(response_budget_bytes(window, 1), render_budget_chars(window).min(crate::capability::MAX_RESPONSE_BYTES));
+        for n in [2usize, 5, 20] {
+            assert_eq!(
+                response_budget_bytes(window, n),
+                (render_budget_chars(window) / n).min(crate::capability::MAX_RESPONSE_BYTES),
+                "n = {n}"
+            );
+        }
+        assert_eq!(response_budget_bytes(window, 0), response_budget_bytes(window, 1), "a zero group size is treated as one");
+    }
 }

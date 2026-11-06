@@ -4,14 +4,22 @@ mod common;
 
 use common::*;
 use kubeclaw_coordinator::llm::FakeLlm;
+use kubeclaw_coordinator::llm::StreamEvent;
+use kubeclaw_coordinator::task::delivery::build_group_injection;
+use kubeclaw_coordinator::task::{group_header, task_header};
+use kubeclaw_coordinator::turn::{run_group_followup_turn, GroupInjection, TurnDeps, TURN_ERROR_MESSAGE};
+use kubeclaw_coordinator::TurnId;
+use kubeclaw_store::task::{DeliveryStatus, TaskRow};
+use kubeclaw_store::task_group::{self, JoinOutcome};
+use std::time::Duration;
 use kubeclaw_coordinator::task::tools::{JoinTasksBuiltin, JOIN_TASKS_TOOL};
 use kubeclaw_coordinator::turn::tools::{authorize_tool, BuiltinTool, CallMeta};
 use kubeclaw_coordinator::{run_turn, FakeCapability, TurnContext};
 use kubeclaw_policy::SqlPolicyEngine;
 use kubeclaw_store::conversation::ConversationId;
-use kubeclaw_store::task;
+use kubeclaw_store::task::{self, TaskId};
 use kubeclaw_store::PrincipalId;
-use serde_json::json;
+use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -269,4 +277,291 @@ async fn a_task_of_the_same_principal_in_another_conversation_is_refused_like_a_
     let also = running_task(&t.pool, t.alice, "c1", "also").await;
     join.call(&ctx, json!({"task_ids": id_strings(&[mine, also])}), META).await.unwrap();
     assert_eq!(count(&t.pool, "SELECT count(*) FROM task_group").await, 1);
+}
+
+const HANG: Duration = Duration::from_secs(30);
+
+fn replies(n: usize) -> Vec<Vec<StreamEvent>> {
+    (0..n)
+        .map(|i| vec![StreamEvent::TextDelta(format!("reply {i}")), StreamEvent::End { stop_reason: "end_turn".into() }])
+        .collect()
+}
+
+struct D {
+    pool: PgPool,
+    _g: kubeclaw_test_support::Guard,
+    principal: PrincipalId,
+    deps: Arc<TurnDeps>,
+    llm: Arc<FakeLlm>,
+    sink: Arc<RecordingSink>,
+    conv: ConversationId,
+}
+
+/// alice (granted `capability:echo`), channel `chan-1`, conversation `c1`, capability `echo` with tasks, an LLM scripted with `n`
+/// text replies.
+async fn world_d(n: usize) -> D {
+    let (pool, g) = kubeclaw_test_support::fresh_db().await;
+    let t = task_world(&pool, json!({"tasks": true}), true).await;
+    let llm = Arc::new(FakeLlm::scripted(replies(n)));
+    let sink = Arc::new(RecordingSink::default());
+    let deps = Arc::new(rich_deps(
+        pool.clone(),
+        llm.clone(),
+        Arc::new(FakeCapability::new(vec![], HashMap::new())),
+        sink.clone(),
+    ));
+    D { pool, _g: g, principal: t.principal, deps, llm, sink, conv: t.conv }
+}
+
+fn text(t: &str) -> Value {
+    json!([{"type": "text", "text": t}])
+}
+
+/// A completed capability task of `echo` (delivery pending, due now) whose result reads `result of <ext>`.
+async fn completed(d: &D, ext: &str) -> TaskRow {
+    completed_task(&d.pool, d.principal, "c1", ext, text(&format!("result of {ext}")), false).await
+}
+
+/// Joins `ids` (3600 s) and returns the group id.
+async fn join_ids(d: &D, ids: &[TaskId]) -> uuid::Uuid {
+    match task_group::join_group(&d.pool, d.principal, "chan-1", "c1", d.conv, ids, 3600).await.unwrap() {
+        JoinOutcome::Joined { group } => group,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// `n` completed tasks joined into one group and made ready; returns the group and the rows in creation order.
+async fn group_of(d: &D, exts: &[&str]) -> (uuid::Uuid, Vec<TaskRow>) {
+    let mut rows = Vec::new();
+    for e in exts {
+        rows.push(completed(d, e).await);
+    }
+    let ids: Vec<TaskId> = rows.iter().map(|r| r.id).collect();
+    let g = join_ids(d, &ids).await;
+    assert_eq!(task_group::mark_ready_groups(&d.pool, 20).await.unwrap(), vec![g]);
+    (g, rows)
+}
+
+fn turn_ctx_for(d: &D) -> TurnContext {
+    TurnContext {
+        kind: kubeclaw_coordinator::turn::TurnKind::TaskResult,
+        native_identity: None,
+        origin: Default::default(),
+        conversation: d.conv,
+        principal: d.principal,
+        channel_instance: "chan-1".into(),
+        conversation_ref: "c1".into(),
+        turn_id: TurnId(uuid::Uuid::new_v4().to_string()),
+    }
+}
+
+/// Runs the group follow-up directly (no delivery pass): the members' metadata rows become lazy injections, exactly as
+/// `run_group_followup` builds them.
+async fn run_group(d: &D, deps: &Arc<TurnDeps>, group: uuid::Uuid, header: &str) {
+    let members: Vec<TaskRow> = task_group::group_members(&d.pool, group).await.unwrap().into_iter().filter(|m| m.delivery == DeliveryStatus::Pending).collect();
+    let injections = members.iter().map(|m| build_group_injection(m).unwrap()).collect();
+    tokio::time::timeout(HANG, run_group_followup_turn(deps, turn_ctx_for(d), GroupInjection { group_id: group, header: header.into() }, injections))
+        .await
+        .expect("no hang")
+        .unwrap();
+}
+
+async fn roles(d: &D) -> Vec<String> {
+    sqlx::query_scalar("SELECT role FROM message WHERE conversation_id = $1 ORDER BY id").bind(d.conv.0).fetch_all(&d.pool).await.unwrap()
+}
+
+async fn fresh(d: &D, id: TaskId) -> TaskRow {
+    task::get_task(&d.pool, id).await.unwrap().unwrap()
+}
+
+fn tool_use_id_of(row: &TaskRow) -> String {
+    format!("toolu_task_{}", row.id.0.simple())
+}
+
+#[tokio::test]
+async fn two_members_become_one_followup_one_assistant_message_and_one_tool_row_each_in_creation_order() {
+    let d = world_d(1).await;
+    let (g, rows) = group_of(&d, &["a", "b"]).await;
+    let header = group_header(g, 2, 2, &[]);
+    run_group(&d, &d.deps, g, &header).await;
+    // ONE llm call; the stored shape is the parallel-tool-call shape (Ruling 1)
+    assert_eq!(d.llm.requests().len(), 1, "one follow-up turn for the group");
+    assert_eq!(roles(&d).await, vec!["assistant", "tool", "tool", "assistant"]);
+    let asst: Value = sqlx::query_scalar("SELECT content FROM message WHERE role = 'assistant' ORDER BY id LIMIT 1").fetch_one(&d.pool).await.unwrap();
+    let uses = asst.as_array().unwrap();
+    assert_eq!(uses.len(), 2);
+    for (i, r) in rows.iter().enumerate() {
+        assert_eq!((uses[i]["name"].as_str(), uses[i]["id"].as_str()), (Some("kubeclaw/task_result"), Some(tool_use_id_of(r).as_str())));
+        assert_eq!(uses[i]["input"]["task_id"], r.id.0.to_string());
+    }
+    // the header is inside the FIRST tool_result only; each result is framed with its own task header
+    let req = &d.llm.requests()[0];
+    let first = result_text(req, &tool_use_id_of(&rows[0]));
+    let second = result_text(req, &tool_use_id_of(&rows[1]));
+    let h0 = task_header(&rows[0].id.0.to_string(), "capability", "echo", "completed");
+    let h1 = task_header(&rows[1].id.0.to_string(), "capability", "echo", "completed");
+    assert_eq!(first, format!("{header}\n{h0}\nresult of a"));
+    assert_eq!(second, format!("{h1}\nresult of b"), "no header on the second result");
+    // every member and the group flipped together
+    for r in &rows {
+        let f = fresh(&d, r.id).await;
+        assert_eq!(f.delivery, DeliveryStatus::Delivered);
+        assert!(task::load_result_content(&d.pool, r.id).await.unwrap().is_none(), "content cleared");
+    }
+    assert_eq!(task_group::get_group(&d.pool, g).await.unwrap().unwrap().status, "delivered");
+    assert_eq!(d.sink.ends().len(), 1);
+}
+
+const GUARD_RES: &str = "kubeclaw.on_tool_result";
+
+/// `d.deps` plus a guard capability `ga` (hook `on_tool_result`, `include_content`, the default fail-closed policy) answering every
+/// call with `replace` and a replacement text that starts with `REPLACEMENT-START` and is `bytes` long.
+async fn replacing_guard(d: &D, bytes: usize) -> (Arc<TurnDeps>, Arc<FakeCapability>) {
+    seed_capability(&d.pool, "ga", "http://ga.test/mcp", &[GUARD_RES]).await;
+    sqlx::query("UPDATE capability_manifest SET hook_config = $1 WHERE name = 'ga'")
+        .bind(json!({ GUARD_RES: {"include_content": true} }))
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    grant_both(&d.pool, &d.principal, "chan-1", "capability:ga").await;
+    let replacement = format!("REPLACEMENT-START {}", "x".repeat(bytes - "REPLACEMENT-START ".len()));
+    let cap = Arc::new(FakeCapability::new(vec![], HashMap::new()).with_endpoint_answer(
+        "http://ga.test/mcp",
+        GUARD_RES,
+        kubeclaw_coordinator::CallResult { content: json!([{"type": "text", "text": replacement}]), is_error: false },
+        Some(json!({"kubeclaw/verdict": "replace"})),
+    ));
+    let deps = rich_deps(d.pool.clone(), d.llm.clone(), cap.clone(), d.sink.clone());
+    (Arc::new(deps), cap)
+}
+
+#[tokio::test]
+async fn the_guard_replace_ceiling_is_split_across_the_group_by_the_real_n() {
+    // ceiling = min(render_budget_chars(window) / n, MAX_RESPONSE_BYTES) (hooks.rs `combine_tool_result(records, replace_ceiling)`,
+    // `judge`: a replacement over it is a Failure, which the guard's default `on_error: closed` turns into a withheld result).
+    // At window 200 000 tokens the render budget is 100 000: n = 5 gives 20 000 and n = 2 gives 50 000. A 30 000-byte
+    // replacement is therefore over the ceiling for 5 members and under it for 2.
+    let five = world_d(1).await;
+    assert_eq!(five.deps.context_window_tokens, 200_000, "the arithmetic above assumes the harness window");
+    let (deps5, cap5) = replacing_guard(&five, 30_000).await;
+    let (g5, _) = group_of(&five, &["a", "b", "c", "d", "e"]).await;
+    run_group(&five, &deps5, g5, &group_header(g5, 5, 5, &[])).await;
+    let members5 = task_group::group_members(&five.pool, g5).await.unwrap();
+    assert_eq!(cap5.contexts().len(), 5, "the guard ran once per member");
+    for m in &members5 {
+        let text = result_text(&five.llm.requests()[0], &tool_use_id_of(m));
+        assert!(!text.contains("REPLACEMENT-START"), "30 000 bytes is over the 20 000 ceiling at n = 5: {text}");
+        assert!(text.contains("tool result withheld: guard ga unavailable"), "an over-ceiling replace fails closed: {text}");
+    }
+    // positive control: the SAME guard and the SAME 30 000-byte replacement at n = 2 (ceiling 50 000) is applied to both members
+    let two = world_d(1).await;
+    let (deps2, cap2) = replacing_guard(&two, 30_000).await;
+    let (g2, _) = group_of(&two, &["a", "b"]).await;
+    run_group(&two, &deps2, g2, &group_header(g2, 2, 2, &[])).await;
+    assert_eq!(cap2.contexts().len(), 2);
+    for m in task_group::group_members(&two.pool, g2).await.unwrap() {
+        let text = result_text(&two.llm.requests()[0], &tool_use_id_of(&m));
+        assert!(text.contains("REPLACEMENT-START"), "under the ceiling at n = 2 the replacement is the shown text: {text}");
+        assert!(!text.contains("withheld"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn group_history_renders_each_member_result_distinctly_on_this_turn_and_on_a_later_one() {
+    // Review Focus 1: `context::render` treats ONE tool_result per Tool row as an invariant; a single multi-block row would show the
+    // model N copies of the first result. A LATER ordinary turn must still read each member's own text.
+    let d = world_d(2).await;
+    let (g, rows) = group_of(&d, &["a", "b", "c"]).await;
+    run_group(&d, &d.deps, g, &group_header(g, 3, 3, &[])).await;
+    run_turn(&d.deps, ctx_for(d.principal, "c1", d.conv), Some("thanks".into()), Vec::new()).await.unwrap();
+    for (i, req) in d.llm.requests().iter().enumerate() {
+        for (r, want) in rows.iter().zip(["result of a", "result of b", "result of c"]) {
+            let t = result_text(req, &tool_use_id_of(r));
+            assert!(t.ends_with(want), "request {i}: {} must end with {want:?}, got {t:?}", r.id.0);
+            for other in ["result of a", "result of b", "result of c"].iter().filter(|o| **o != want) {
+                assert!(!t.contains(*other), "request {i}: {} shows another member's text {other:?}: {t:?}", r.id.0);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_member_is_named_in_the_header_and_never_shown() {
+    let d = world_d(1).await;
+    let (a, b) = (completed(&d, "a").await, completed(&d, "b").await);
+    let running = running_task(&d.pool, d.principal, "c1", "gone").await;
+    let g = join_ids(&d, &[a.id, running.id, b.id]).await;
+    assert!(matches!(
+        task::cancel_owned_task(&d.pool, d.principal, "chan-1", "c1", running.id).await.unwrap(),
+        task::CancelTaskOutcome::Cancelled
+    ));
+    assert_eq!(task_group::mark_ready_groups(&d.pool, 20).await.unwrap(), vec![g]);
+    run_group(&d, &d.deps, g, &group_header(g, 2, 3, &[running.id])).await;
+    let first = result_text(&d.llm.requests()[0], &tool_use_id_of(&a));
+    assert!(first.starts_with(&format!("results of task group {g} (2 of 3 tasks); cancelled: {}\n", running.id.0)), "{first}");
+    assert_eq!(roles(&d).await, vec!["assistant", "tool", "tool", "assistant"], "the cancelled member has no pair");
+    assert_eq!(fresh(&d, running.id).await.delivery, DeliveryStatus::None, "a cancelled member is never re-marked");
+}
+
+#[tokio::test]
+async fn a_member_without_content_fails_the_turn_before_anything_persists_and_the_retry_reinjects_all() {
+    let d = world_d(1).await;
+    let (g, rows) = group_of(&d, &["a", "b"]).await;
+    // the SECOND member's content vanished (erased): the lazy load fails after the first member was guarded and framed
+    sqlx::query("UPDATE task SET result_content = NULL WHERE id = $1").bind(rows[1].id.0).execute(&d.pool).await.unwrap();
+    run_group(&d, &d.deps, g, &group_header(g, 2, 2, &[])).await;
+    assert!(roles(&d).await.is_empty(), "nothing was persisted");
+    for r in &rows {
+        assert_eq!(fresh(&d, r.id).await.delivery, DeliveryStatus::Pending, "every member stays pending");
+    }
+    assert_eq!(task_group::get_group(&d.pool, g).await.unwrap().unwrap().status, "open");
+    assert!(d.llm.requests().is_empty());
+    assert_eq!(d.sink.ends().iter().map(|e| e.error.as_deref()).collect::<Vec<_>>(), vec![Some(TURN_ERROR_MESSAGE)]);
+    // repaired: the retry injects BOTH members (positive control)
+    sqlx::query("UPDATE task SET result_content = $2 WHERE id = $1").bind(rows[1].id.0).bind(text("result of b")).execute(&d.pool).await.unwrap();
+    run_group(&d, &d.deps, g, &group_header(g, 2, 2, &[])).await;
+    assert_eq!(roles(&d).await, vec!["assistant", "tool", "tool", "assistant"]);
+    assert_eq!(task_group::get_group(&d.pool, g).await.unwrap().unwrap().status, "delivered");
+}
+
+#[tokio::test]
+async fn a_member_already_delivered_behind_the_groups_back_is_already_handled_for_the_whole_group() {
+    let d = world_d(1).await;
+    let (g, rows) = group_of(&d, &["a", "b"]).await;
+    let members: Vec<TaskRow> = task_group::group_members(&d.pool, g).await.unwrap();
+    let injections: Vec<_> = members.iter().map(|m| build_group_injection(m).unwrap()).collect();
+    // after the batch was read, the second member is delivered by someone else
+    sqlx::query("UPDATE task SET delivery_status = 'delivered', delivered_at = now() WHERE id = $1").bind(rows[1].id.0).execute(&d.pool).await.unwrap();
+    tokio::time::timeout(HANG, run_group_followup_turn(&d.deps, turn_ctx_for(&d), GroupInjection { group_id: g, header: "h".into() }, injections))
+        .await
+        .expect("no hang")
+        .unwrap();
+    assert!(roles(&d).await.is_empty(), "no message row");
+    assert_eq!(fresh(&d, rows[0].id).await.delivery, DeliveryStatus::Pending, "the first member's flip rolled back");
+    assert_eq!(task_group::get_group(&d.pool, g).await.unwrap().unwrap().status, "open");
+    assert_eq!(d.sink.ends().iter().map(|e| e.error.as_deref()).collect::<Vec<_>>(), vec![Some(TURN_ERROR_MESSAGE)]);
+}
+
+#[tokio::test]
+async fn group_failed_members_record_typed_failures_in_creation_order() {
+    let d = world_d(1).await;
+    let ok = completed(&d, "ok").await;
+    let failed = completed_task(&d.pool, d.principal, "c1", "bad", text("boom"), true).await;
+    let slow = running_task(&d.pool, d.principal, "c1", "slow").await;
+    sqlx::query("UPDATE task SET deadline_at = now() - interval '1 second' WHERE id = $1").bind(slow.id.0).execute(&d.pool).await.unwrap();
+    assert_eq!(task::timeout_overdue(&d.pool, 10).await.unwrap(), vec![slow.id]);
+    let g = join_ids(&d, &[ok.id, failed.id, slow.id]).await;
+    task_group::mark_ready_groups(&d.pool, 20).await.unwrap();
+    run_group(&d, &d.deps, g, &group_header(g, 3, 3, &[])).await;
+    let end = d.sink.last_end();
+    let codes: Vec<(String, String)> = end.rich.tool_failures.iter().map(|f| (f.tool.clone(), f.code.clone())).collect();
+    assert_eq!(
+        codes,
+        vec![("echo".to_string(), "capability_error".to_string()), ("echo".to_string(), "tool_timed_out".to_string())],
+        "one typed failure per failed or timed_out member, creation order, none for the completed one"
+    );
+    // each member's own header still states its status
+    let req = &d.llm.requests()[0];
+    assert!(result_text(req, &tool_use_id_of(&failed)).contains("finished: failed;"));
+    assert!(result_text(req, &tool_use_id_of(&slow)).contains("finished: timed_out;"));
 }

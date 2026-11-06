@@ -231,6 +231,34 @@ pub fn build_group_injection(row: &TaskRow) -> anyhow::Result<TaskInjection> {
     })
 }
 
+/// Fills a group member's content and output preview in the turn body, ONE member at a time (spec 4.6 item 1): the queue read is
+/// metadata only, so the group never holds more than one raw result. A completed or failed member whose content is gone is an `Err`
+/// that fails the turn BEFORE anything is persisted: the group stays open, the retry re-injects every member.
+pub(crate) async fn load_lazy(deps: &TurnDeps, inj: &mut TaskInjection) -> anyhow::Result<()> {
+    if inj.lazy_raw {
+        let content = task::load_result_content(&deps.pool, inj.task_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("task {} has no result content to deliver", inj.task_id.0))?;
+        inj.raw = json!({"content": content, "isError": inj.raw_is_error});
+        inj.lazy_raw = false;
+    }
+    if let Some(instance) = inj.lazy_output.take() {
+        // Only a Job has an output (the table CHECK); a failed or timed-out member attaches it as a failed run (D17).
+        inj.output = load_output_preview(&deps.pool, inj.task_id, &instance, inj.failure.is_some()).await?;
+    }
+    Ok(())
+}
+
+/// The group header line goes INSIDE the first member's `tool_result` text (never a separate block: the provider pairs every
+/// `tool_use` with one `tool_result`), in front of that member's own task header.
+pub(crate) fn prefix_group_header(tool_content: &mut serde_json::Value, header: &str) {
+    if let Some(text) = tool_content.get_mut(0).and_then(|b| b.get_mut("content")) {
+        if let Some(s) = text.as_str() {
+            *text = serde_json::Value::String(format!("{header}\n{s}"));
+        }
+    }
+}
+
 /// How a member's text is capped and its output ref is kept (spec 4.6 item 3, 4.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Framing {
