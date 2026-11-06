@@ -1161,6 +1161,43 @@ async fn a_group_follow_up_cancelled_before_its_injection_refuses_every_member_a
 }
 
 #[tokio::test]
+async fn a_cancelled_group_follow_up_whose_member_cannot_be_refused_stays_open_so_the_member_is_not_lost() {
+    let (pool, g0) = kubeclaw_test_support::fresh_db().await;
+    let t = task_world(&pool, json!({"tasks": true}), true).await;
+    let llm = Arc::new(FakeLlm::scripted(replies(1)));
+    let sink = Arc::new(RecordingSink::default());
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let gate = Arc::new(StartGate { inner: sink.clone(), started: started_tx, release });
+    let deps = Arc::new(rich_deps(pool.clone(), llm.clone(), Arc::new(FakeCapability::new(vec![], HashMap::new())), gate));
+    let d = D { pool, _g: g0, principal: t.principal, deps, llm, sink, conv: t.conv };
+    let (g, rows) = joined_group(&d, &["a", "b"]).await;
+    // a trigger makes refusing the second member fail (a stand-in for any DB error on that write)
+    sqlx::query("CREATE FUNCTION refuse_blocked() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'refuse blocked'; END $$ LANGUAGE plpgsql")
+        .execute(&d.pool).await.unwrap();
+    sqlx::query(&format!(
+        "CREATE TRIGGER refuse_blocked BEFORE UPDATE ON task FOR EACH ROW \
+         WHEN (NEW.id = '{}' AND NEW.delivery_status = 'refused') EXECUTE FUNCTION refuse_blocked()",
+        rows[1].id.0
+    ))
+    .execute(&d.pool).await.unwrap();
+    let (_, _, turns) = deliver_pending_collect(&d.deps, chrono::Utc::now()).await.unwrap();
+    tokio::time::timeout(HANG, started.recv()).await.expect("the follow-up is parked at its Start").unwrap();
+    let running = d.deps.turn_control.snapshot();
+    assert!(matches!(
+        d.deps.turn_control.cancel_turn(&running[0].turn_id, Canceller::Principal(d.principal)),
+        kubeclaw_coordinator::turn::control::TurnCancel::Running
+    ));
+    for t in turns {
+        tokio::time::timeout(HANG, t).await.unwrap().unwrap();
+    }
+    until_idle(&d).await;
+    assert_eq!(fresh(&d, rows[0].id).await.delivery, DeliveryStatus::Refused);
+    assert_eq!(fresh(&d, rows[1].id).await.delivery, DeliveryStatus::Pending, "the unrefusable member is still pending");
+    assert_eq!(group_status(&d, g).await, "open", "the group is not closed over a pending member");
+}
+
+#[tokio::test]
 async fn a_deleted_conversation_removes_the_group_and_its_members_end_conversation_gone() {
     let d = world_d(0).await;
     let (g, rows) = joined_group(&d, &["a", "b"]).await;

@@ -71,6 +71,12 @@ pub async fn join_group(
     .bind(wait_secs)
     .fetch_one(&mut *tx)
     .await?;
+    // Lock the candidate rows in id order first: two overlapping joins naming the same ids in different orders would otherwise
+    // take the UPDATE's row locks in argument order and deadlock (40P01).
+    sqlx::query("SELECT id FROM task WHERE id = ANY($1) ORDER BY id FOR UPDATE")
+        .bind(&uuids)
+        .fetch_all(&mut *tx)
+        .await?;
     let joined = sqlx::query(
         "UPDATE task SET group_id = $1 \
          WHERE id = ANY($2) AND principal = $3 AND conversation_id = $4 AND group_id IS NULL \

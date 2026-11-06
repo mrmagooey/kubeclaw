@@ -928,13 +928,22 @@ async fn run_group_followup(deps: Arc<TurnDeps>, f: GroupFollowUp) {
             if cancelled {
                 match task_group::group_members(&deps.pool, gid).await {
                     Ok(rows) => {
+                        let mut all_refused = true;
                         for row in rows.iter().filter(|r| r.delivery == DeliveryStatus::Pending) {
                             if let Err(e) = refuse_member(&deps, row, "followup_cancelled").await {
+                                all_refused = false;
                                 tracing::error!(task = %row.id.0, error = ?e, "refusing a cancelled group follow-up member failed");
                             }
                         }
-                        if let Err(e) = task_group::end_group(&deps.pool, gid, "refused").await {
-                            tracing::error!(group = %gid, error = ?e, "refusing a cancelled task group follow-up failed");
+                        // Close the group only once every pending member is refused: a pending member of a closed group is selected
+                        // by neither `pending_deliveries` nor `due_groups`, so its result would never be delivered. An open group is
+                        // retried by the next tick.
+                        if all_refused {
+                            if let Err(e) = task_group::end_group(&deps.pool, gid, "refused").await {
+                                tracing::error!(group = %gid, error = ?e, "refusing a cancelled task group follow-up failed");
+                            }
+                        } else {
+                            tracing::error!(group = %gid, "a cancelled task group follow-up stays open: a member could not be refused; the next tick retries");
                         }
                     }
                     Err(e) => tracing::error!(group = %gid, error = ?e, "reading a cancelled task group's members failed"),
