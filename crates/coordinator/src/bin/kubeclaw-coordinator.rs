@@ -916,6 +916,7 @@ async fn run_server_inner(
         .with_services(service_ctx.clone())
         .with_pending_attachments(pending_attachments.clone())
         .with_large_reads(large_reads.clone())
+        .with_task_output_max_bytes(config.background.task_output_max_bytes)
         .with_token_reviewer(token_reviewer),
     );
     // Bound inline: a bind failure aborts startup rather than leaving a

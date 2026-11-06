@@ -72,6 +72,10 @@ pub enum Reason {
     AttachmentNotFound,
     /// Attachment handles: the 12-hex prefix matches two different blobs of the conversation.
     AmbiguousHandle,
+    /// Task output spill: `size + len` would exceed `KUBECLAW_TASK_OUTPUT_MAX_BYTES`; nothing was stored.
+    OutputTooLarge,
+    /// Task output spill: both output permits are taken; `Retry-After: 5` is rendered.
+    OutputBusy,
 }
 
 impl Reason {
@@ -242,6 +246,16 @@ impl Reason {
                 S::CONFLICT, "invalid_request_error",
                 "ambiguous_handle: more than one attachment of this conversation matches this handle",
             ),
+            Reason::OutputTooLarge => (
+                S::PAYLOAD_TOO_LARGE,
+                "request_too_large",
+                "output_too_large: the task's output would exceed the operator limit",
+            ),
+            Reason::OutputBusy => (
+                S::SERVICE_UNAVAILABLE,
+                "api_error",
+                "output_busy: too many output uploads are in progress; retry after 5 seconds",
+            ),
             Reason::ConcurrencyCap => (
                 S::TOO_MANY_REQUESTS,
                 "rate_limit_error",
@@ -304,6 +318,7 @@ impl Reason {
             | MethodNotAllowed
             | BodyReadTimeout
             | BodyTooLarge
+            | OutputTooLarge
             | TaskNotRunning
             | AmbiguousHandle => "invalid_request_error",
             DepthExceeded | PrincipalDisabled | ViaUnknown | NotDeclared | NotPermitted
@@ -323,7 +338,8 @@ impl Reason {
             | GatewayTimeout
             | Internal
             | TokenReviewUnavailable
-            | CredentialCheckUnavailable => "server_error",
+            | CredentialCheckUnavailable
+            | OutputBusy => "server_error",
         }
     }
 
@@ -356,6 +372,9 @@ impl Reason {
         {
             resp.headers_mut()
                 .insert(RETRY_AFTER, HeaderValue::from(retry_after_secs));
+        }
+        if matches!(self, Reason::OutputBusy) {
+            resp.headers_mut().insert(RETRY_AFTER, HeaderValue::from(5u64));
         }
         resp
     }
@@ -463,6 +482,8 @@ mod tests {
             (Reason::TurnEnded, S::UNAUTHORIZED, "authentication_error"),
             (Reason::TaskEnded, S::UNAUTHORIZED, "authentication_error"),
             (Reason::TaskNotRunning, S::CONFLICT, "invalid_request_error"),
+            (Reason::OutputTooLarge, S::PAYLOAD_TOO_LARGE, "request_too_large"),
+            (Reason::OutputBusy, S::SERVICE_UNAVAILABLE, "api_error"),
             (
                 Reason::TaskBudgetExceeded,
                 S::TOO_MANY_REQUESTS,
@@ -828,6 +849,8 @@ mod tests {
             (Reason::NoConversation, S::FORBIDDEN, "permission_error", "no_conversation"),
             (Reason::AttachmentNotFound, S::NOT_FOUND, "not_found_error", "attachment_not_found"),
             (Reason::AmbiguousHandle, S::CONFLICT, "invalid_request_error", "ambiguous_handle"),
+            (Reason::OutputTooLarge, S::PAYLOAD_TOO_LARGE, "invalid_request_error", "output_too_large"),
+            (Reason::OutputBusy, S::SERVICE_UNAVAILABLE, "server_error", "output_busy"),
         ];
         // Exhaustiveness guard: this `match` has no wildcard, so a new `Reason` variant fails to
         // compile here until it is given an index AND a row in the table above.
@@ -872,12 +895,14 @@ mod tests {
             Reason::NoConversation => 37,
             Reason::AttachmentNotFound => 38,
             Reason::AmbiguousHandle => 39,
+            Reason::OutputTooLarge => 40,
+            Reason::OutputBusy => 41,
         };
         let mut covered: Vec<usize> = rows.iter().map(|r| index(&r.0)).collect();
         covered.sort_unstable();
         assert_eq!(
             covered,
-            (0..40).collect::<Vec<_>>(),
+            (0..42).collect::<Vec<_>>(),
             "every Reason has exactly one row"
         );
         for (reason, status, ty, code) in rows {
@@ -891,6 +916,7 @@ mod tests {
                     Reason::QuotaExceeded { .. }
                         | Reason::ExchangeRateLimited { .. }
                         | Reason::TaskProgressRateLimited { .. }
+                        | Reason::OutputBusy
                 ),
                 "{reason:?}"
             );
@@ -975,10 +1001,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_output_reasons_render_413_and_503_with_retry_after_only_on_busy_in_both_envelopes() {
+        for shape in [ErrorShape::Anthropic, ErrorShape::OpenAi] {
+            let big = Reason::OutputTooLarge.render(shape);
+            assert_eq!(big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            assert!(big.headers().get("retry-after").is_none());
+            let bytes = axum::body::to_bytes(big.into_body(), 4096).await.unwrap();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            assert!(text.contains("output_too_large: the task's output would exceed the operator limit"), "{shape:?}: {text}");
+            let busy = Reason::OutputBusy.render(shape);
+            assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(busy.headers().get("retry-after").unwrap(), "5", "{shape:?}");
+            let bytes = axum::body::to_bytes(busy.into_body(), 4096).await.unwrap();
+            assert!(String::from_utf8(bytes.to_vec()).unwrap().contains("output_busy:"), "{shape:?}");
+        }
+        assert_eq!((Reason::OutputTooLarge.error_type(), Reason::OutputTooLarge.code()), ("request_too_large", "output_too_large"));
+        assert_eq!((Reason::OutputBusy.error_type(), Reason::OutputBusy.code()), ("api_error", "output_busy"));
+    }
+
+    #[tokio::test]
     async fn the_attachment_reasons_have_fixed_codes_statuses_and_types_in_both_shapes() {
         use StatusCode as S;
         for (reason, status, ty, code, openai) in [
             (Reason::NoConversation, S::FORBIDDEN, "permission_error", "no_conversation", "permission_error"),
+            (Reason::OutputTooLarge, S::PAYLOAD_TOO_LARGE, "request_too_large", "output_too_large", "invalid_request_error"),
+            (Reason::OutputBusy, S::SERVICE_UNAVAILABLE, "api_error", "output_busy", "server_error"),
             (Reason::AttachmentNotFound, S::NOT_FOUND, "not_found_error", "attachment_not_found", "not_found_error"),
             (Reason::AmbiguousHandle, S::CONFLICT, "invalid_request_error", "ambiguous_handle", "invalid_request_error"),
         ] {

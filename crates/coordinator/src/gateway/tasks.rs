@@ -361,7 +361,7 @@ async fn complete_run(
 
 /// Spec 4.5 validation, in memory, before any database access: the trimmed note, which must satisfy the description rule.
 /// Error order (plan ruling 12): not JSON, not an object, duplicate top-level key, then the note itself.
-fn parse_progress(body: &[u8]) -> Result<String, Reason> {
+pub(super) fn parse_progress(body: &[u8]) -> Result<String, Reason> {
     // Order mirrors `messages.rs`, NOT `parse_completion`: `has_duplicate_top_level_key` returns true for non-JSON and for
     // non-objects (it fails to deserialize them as a map), so it must run only after both have been ruled out, or the
     // "not valid JSON" / "must be a JSON object" texts would be unreachable.

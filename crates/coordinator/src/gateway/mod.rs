@@ -15,6 +15,7 @@ pub mod exchange;
 pub mod mcp;
 pub mod messages;
 pub mod operation;
+pub mod task_self;
 pub mod tasks;
 pub mod token_review;
 pub(crate) mod wire;
@@ -398,6 +399,10 @@ pub struct GatewayState {
     pub health: crate::capability::health::CapabilityHealth,
     pub(crate) permits: Arc<Semaphore>,
     pub(crate) completion_permits: Arc<Semaphore>,
+    /// Output uploads in flight (`task_self::OUTPUT_PERMITS`); `try_acquire`d, never queued.
+    pub(crate) output_permits: Arc<Semaphore>,
+    /// The operator cap on one task's staged output (`KUBECLAW_TASK_OUTPUT_MAX_BYTES`).
+    pub(crate) task_output_max_bytes: u64,
     pub(crate) probe_limiter: tasks::ProbeLimiter,
     pub(crate) body_read_timeout: std::time::Duration,
     pub(crate) mcp_deadline: std::time::Duration,
@@ -444,6 +449,8 @@ impl GatewayState {
             health: crate::capability::health::CapabilityHealth::disabled(),
             permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
             completion_permits: Arc::new(Semaphore::new(tasks::MAX_CONCURRENT_COMPLETIONS)),
+            output_permits: Arc::new(Semaphore::new(task_self::OUTPUT_PERMITS)),
+            task_output_max_bytes: crate::config::DEFAULT_TASK_OUTPUT_MAX_BYTES,
             probe_limiter: tasks::ProbeLimiter::default(),
             body_read_timeout: BODY_READ_TIMEOUT,
             mcp_deadline: MCP_REQUEST_DEADLINE,
@@ -552,6 +559,25 @@ impl GatewayState {
     #[doc(hidden)]
     pub fn completion_permits_available(&self) -> usize {
         self.completion_permits.available_permits()
+    }
+
+    /// The operator cap on one task's staged output (production: `BackgroundConfig.task_output_max_bytes`, wired in `main`).
+    pub fn with_task_output_max_bytes(mut self, n: u64) -> Self {
+        self.task_output_max_bytes = n;
+        self
+    }
+
+    /// Test hook (the fixed production value is `task_self::OUTPUT_PERMITS`).
+    #[doc(hidden)]
+    pub fn with_output_permits(mut self, n: usize) -> Self {
+        self.output_permits = Arc::new(Semaphore::new(n));
+        self
+    }
+
+    /// Test hook: free output permits right now.
+    #[doc(hidden)]
+    pub fn output_permits_available(&self) -> usize {
+        self.output_permits.available_permits()
     }
 }
 
@@ -1018,7 +1044,12 @@ async fn method_not_allowed() -> Response {
 
 /// Routes exactly `POST /v1/messages`, `POST /v1/embeddings`, `POST /v1/chat/completions`,
 /// `GET /healthz`, `POST /mcp`, `POST /v1/tasks/:external_id/complete` and
-/// `POST /v1/tasks/:external_id/delegation`, `POST /v1/tasks/:external_id/progress`, and
+/// `POST /v1/tasks/:external_id/delegation`, `POST /v1/tasks/:external_id/progress`, the Job-side routes
+/// `POST /v1/tasks/self/progress`, `POST /v1/tasks/self/output` and `POST /v1/tasks/self/output/finish`
+/// (keyed by the delegation's own task id; the static `self` segment wins for these three paths only: matchit
+/// backtracks to `:external_id` for `/v1/tasks/self/complete` and `/self/delegation`. `self` is still a reserved
+/// external id, because a capability task named `self` could never report progress through
+/// `/v1/tasks/self/progress`), and
 /// `GET /v1/attachments/:handle`, and `POST /v1/service-token` (the workload-identity exchange of a
 /// ServiceAccount token for a service delegation; it is NOT behind `authenticate`);
 /// anything else is a 404/405 in the Anthropic error shape.
@@ -1048,6 +1079,18 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route(
             "/v1/tasks/:external_id/progress",
             post(tasks::progress_handler).fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/tasks/self/progress",
+            post(task_self::progress_handler).fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/tasks/self/output",
+            post(task_self::output_handler).fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/tasks/self/output/finish",
+            post(task_self::finish_handler).fallback(method_not_allowed),
         )
         .route(
             "/v1/attachments/:handle",
@@ -1528,6 +1571,19 @@ mod tests {
         let (e, ch) = (c.embeddings.unwrap(), c.chat.unwrap());
         assert_eq!(e.upstream, ch.upstream);
         assert_ne!(e.path, ch.path, "the path selects the route");
+    }
+
+    #[tokio::test]
+    async fn the_router_builds_with_the_self_routes_beside_the_external_id_routes_and_the_output_limits_have_their_defaults() {
+        // matchit panics at build on a conflicting route: building is the assertion (plan-time check (a): it does not; the dispatch
+        // half is the integration test `a_reporting_only_token_is_refused_by_every_other_route`, whose `/v1/tasks/self/complete`,
+        // `/v1/tasks/SELF/progress` and `/v1/tasks/selfie/progress` rows prove matchit backtracks to `:external_id`).
+        let state = Arc::new(bare_state().await);
+        assert_eq!(state.output_permits.available_permits(), 2);
+        assert_eq!(state.task_output_max_bytes, 32 * 1024 * 1024);
+        let _router = router(state);
+        let tuned = bare_state().await.with_task_output_max_bytes(1_048_576).with_output_permits(0);
+        assert_eq!((tuned.task_output_max_bytes, tuned.output_permits_available()), (1_048_576, 0));
     }
 }
 
