@@ -12,6 +12,9 @@ pub mod sweep;
 pub mod tools;
 
 pub use create::attach_task;
+pub use kubeclaw_store::task_group::{
+    GROUP_DEFAULT_WAIT_SECS, GROUP_MAX_TASKS, GROUP_MAX_WAIT_SECS, GROUP_MIN_TASKS, GROUP_MIN_WAIT_SECS,
+};
 pub use meta::{parse_task_meta, MetaError, TaskMeta, META_KEY};
 
 /// `task_header` = `[background task <id> from capability <name> finished: <status>` + this.

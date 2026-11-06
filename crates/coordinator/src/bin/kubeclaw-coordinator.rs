@@ -10,7 +10,7 @@ use kubeclaw_coordinator::config::JobRunnerKind;
 use kubeclaw_coordinator::{
     admin_router, AdminState, AnthropicProvider, BlobState, CancelScheduleBuiltin,
     CancelTaskBuiltin, CapabilityClient, ConnectionRegistry, CoordinatorConfig, HttpMcpClient,
-    JobRunner, K8sJobRunner, ListAttachmentsBuiltin, ListSchedulesBuiltin, ListTasksBuiltin,
+    JobRunner, JoinTasksBuiltin, K8sJobRunner, ListAttachmentsBuiltin, ListSchedulesBuiltin, ListTasksBuiltin,
     LlmProvider, ReadAttachmentBuiltin,
     LocalAuthenticator, MatrixVerifier, ReadMessageBuiltin, RegistryOutboundSink,
     ScheduleTurnBuiltin, TurnDeps,
@@ -649,6 +649,7 @@ async fn run_server_inner(
         Arc::new(CancelScheduleBuiltin::new(pool.clone())),
         Arc::new(ListTasksBuiltin::new(pool.clone())),
         Arc::new(CancelTaskBuiltin::new(pool.clone())),
+        Arc::new(JoinTasksBuiltin::new(pool.clone())),
         Arc::new(ReadMessageBuiltin::new(
             pool.clone(),
             policy.clone(),
@@ -2628,6 +2629,7 @@ mod tests {
         for needle in [
             "Arc::new(ListTasksBuiltin::new(pool.clone()))",
             "Arc::new(CancelTaskBuiltin::new(pool.clone()))",
+            "Arc::new(JoinTasksBuiltin::new(pool.clone()))",
             "tokio::spawn(kubeclaw_coordinator::schedule::run_scheduler(deps))",
         ] {
             assert!(main_src.contains(needle), "main lost: {needle}");
