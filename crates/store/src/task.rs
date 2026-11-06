@@ -1174,6 +1174,14 @@ pub async fn inject_result(
     output: Option<OutputFlip<'_>>,
 ) -> anyhow::Result<InjectOutcome> {
     let mut tx = pool.begin().await?;
+    // Lock order matches `erase_core` (conversation, then tasks), so a concurrent erase cannot deadlock the message INSERT below.
+    let live: Option<i32> = sqlx::query_scalar("SELECT 1 FROM conversation WHERE id = $1 FOR SHARE")
+        .bind(conversation.0)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if live.is_none() {
+        return Ok(InjectOutcome::AlreadyHandled);
+    }
     let flipped: Option<String> = sqlx::query_scalar(
         "UPDATE task SET delivery_status = 'delivered', delivered_at = now(), result_content = NULL, \
                 output_sha256 = NULL, output_size = NULL \

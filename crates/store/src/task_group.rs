@@ -293,7 +293,21 @@ pub async fn inject_group_results(
     tool_contents: &[serde_json::Value],
 ) -> anyhow::Result<InjectOutcome> {
     anyhow::ensure!(!members.is_empty(), "a group injection needs at least one member");
+    anyhow::ensure!(tool_contents.len() == members.len(), "one tool row per member");
+    anyhow::ensure!(
+        assistant_content.as_array().is_some_and(|a| a.len() == members.len()),
+        "the assistant row carries one tool_use block per member"
+    );
     let mut tx = pool.begin().await?;
+    // Lock order matches `erase_core` (conversation, then tasks): a concurrent erase either finishes first (the row is gone, nothing
+    // flips) or waits for us. Without it the later message INSERT's KEY SHARE on the conversation can deadlock against the erase.
+    let live: Option<i32> = sqlx::query_scalar("SELECT 1 FROM conversation WHERE id = $1 FOR SHARE")
+        .bind(conversation.0)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if live.is_none() {
+        return Ok(InjectOutcome::AlreadyHandled);
+    }
     let mut instance: Option<String> = None;
     for (id, output) in members {
         let flipped: Option<String> = sqlx::query_scalar(
@@ -314,6 +328,12 @@ pub async fn inject_group_results(
         };
         instance.get_or_insert(channel_instance_id);
     }
+    // `members` must be the group's whole pending set; a leftover would be orphaned by the group flip below.
+    let orphans: i64 = sqlx::query_scalar("SELECT count(*) FROM task WHERE group_id = $1 AND delivery_status = 'pending'")
+        .bind(group)
+        .fetch_one(&mut *tx)
+        .await?;
+    anyhow::ensure!(orphans == 0, "group injection left {orphans} pending member(s) behind");
     let group_flip = sqlx::query("UPDATE task_group SET status = 'delivered' WHERE id = $1 AND status = 'open'")
         .bind(group)
         .execute(&mut *tx)
@@ -358,6 +378,6 @@ pub async fn inject_group_results(
     tx.commit().await?;
     Ok(InjectOutcome::Injected {
         assistant_id: ids[0],
-        tool_id: ids.get(1).copied().unwrap_or(ids[0]),
+        tool_id: ids[1],
     })
 }

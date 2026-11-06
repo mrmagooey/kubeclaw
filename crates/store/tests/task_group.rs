@@ -751,3 +751,110 @@ async fn nul_bytes_in_the_framed_text_are_scrubbed_like_inject_result() {
     // `scrub_nul` (crates/store/src/text.rs, the fn `inject_result` uses) REPLACES each NUL with U+FFFD; it does not drop it
     assert_eq!(text, "a\u{FFFD}b");
 }
+
+#[tokio::test]
+async fn duplicate_bind_shas_bind_once_and_a_bind_false_member_still_clears_its_columns() {
+    let w = world().await;
+    let (a, sha_a) = job_with_output(&w, b"same bytes").await;
+    let (b, _) = job_with_output(&w, b"same bytes").await;
+    let (c, sha_c) = job_with_output(&w, b"withheld").await;
+    let ids = [a, b, c];
+    let g = joined(&w, &ids).await;
+    task_group::mark_ready_groups(&w.pool, 20).await.unwrap();
+    let (asst, tools) = contents(&ids);
+    let members = vec![
+        (a, Some(OutputFlip { sha256: &sha_a, bind: true })),
+        (b, Some(OutputFlip { sha256: &sha_a, bind: true })),
+        (c, Some(OutputFlip { sha256: &sha_c, bind: false })),
+    ];
+    let bind = vec![sha_a.clone(), sha_a.clone()]; // not distinct on purpose: the function de-duplicates
+    assert!(matches!(
+        task_group::inject_group_results(&w.pool, g, w.conv, &members, &bind, &asst, &tools).await.unwrap(),
+        InjectOutcome::Injected { .. }
+    ));
+    let bound: Vec<(String, i32)> = sqlx::query_as("SELECT sha256, ord FROM message_attachment ORDER BY ord")
+        .fetch_all(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(bound, vec![(sha_a.clone(), 0)], "one binding; the bind=false member's blob is not bound");
+    let cleared: i64 = sqlx::query_scalar("SELECT count(*) FROM task WHERE group_id = $1 AND output_sha256 IS NULL AND output_size IS NULL")
+        .bind(g)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(cleared, 3, "bind=false still clears the columns");
+}
+
+#[tokio::test]
+async fn a_missing_blob_rolls_back_the_whole_injection() {
+    let w = world().await;
+    let ids = [pending_job(&w, "scan").await, pending_job(&w, "scan").await];
+    let g = joined(&w, &ids).await;
+    task_group::mark_ready_groups(&w.pool, 20).await.unwrap();
+    let (asst, tools) = contents(&ids);
+    let members: Vec<_> = ids.iter().map(|i| (*i, None)).collect();
+    let err = task_group::inject_group_results(&w.pool, g, w.conv, &members, &["f".repeat(64)], &asst, &tools).await.unwrap_err();
+    assert!(err.downcast_ref::<kubeclaw_store::attachment::BlobGone>().is_some(), "{err:#}");
+    assert!(roles(&w).await.is_empty());
+    assert_eq!(task::get_task(&w.pool, ids[0]).await.unwrap().unwrap().delivery, task::DeliveryStatus::Pending);
+    assert_eq!(task_group::get_group(&w.pool, g).await.unwrap().unwrap().status, "open");
+    // positive control
+    assert!(matches!(
+        task_group::inject_group_results(&w.pool, g, w.conv, &members, &[], &asst, &tools).await.unwrap(),
+        InjectOutcome::Injected { .. }
+    ));
+}
+
+#[tokio::test]
+async fn shape_mismatches_and_orphaned_members_are_errors_that_write_nothing() {
+    let w = world().await;
+    let ids = [pending_job(&w, "scan").await, pending_job(&w, "scan").await, pending_job(&w, "scan").await];
+    let g = joined(&w, &ids).await;
+    task_group::mark_ready_groups(&w.pool, 20).await.unwrap();
+    let (asst, tools) = contents(&ids);
+    let all: Vec<_> = ids.iter().map(|i| (*i, None)).collect();
+    // too few tool rows
+    assert!(task_group::inject_group_results(&w.pool, g, w.conv, &all, &[], &asst, &tools[..2]).await.is_err());
+    // assistant row with the wrong number of tool_use blocks
+    let (short_asst, _) = contents(&ids[..2]);
+    assert!(task_group::inject_group_results(&w.pool, g, w.conv, &all, &[], &short_asst, &tools).await.is_err());
+    // no members
+    assert!(task_group::inject_group_results(&w.pool, g, w.conv, &[], &[], &asst, &[]).await.is_err());
+    // a strict subset leaves a pending member behind
+    let (sub_asst, sub_tools) = contents(&ids[..2]);
+    assert!(task_group::inject_group_results(&w.pool, g, w.conv, &all[..2], &[], &sub_asst, &sub_tools).await.is_err());
+    assert!(roles(&w).await.is_empty());
+    assert_eq!(task::get_task(&w.pool, ids[0]).await.unwrap().unwrap().delivery, task::DeliveryStatus::Pending);
+    assert_eq!(task_group::get_group(&w.pool, g).await.unwrap().unwrap().status, "open");
+    // positive control
+    assert!(matches!(
+        task_group::inject_group_results(&w.pool, g, w.conv, &all, &[], &asst, &tools).await.unwrap(),
+        InjectOutcome::Injected { .. }
+    ));
+}
+
+#[tokio::test]
+async fn an_erase_holding_the_conversation_lock_cannot_deadlock_the_flip() {
+    let w = world().await;
+    let ids = [pending_job(&w, "scan").await, pending_job(&w, "scan").await];
+    let g = joined(&w, &ids).await;
+    task_group::mark_ready_groups(&w.pool, 20).await.unwrap();
+    // the erase side: conversation FOR UPDATE first, as `erase_core` does
+    let mut erase_tx = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM conversation WHERE id = $1 FOR UPDATE").bind(w.conv.0).execute(&mut *erase_tx).await.unwrap();
+    let (pool, conv) = (w.pool.clone(), w.conv);
+    let (asst, tools) = contents(&ids);
+    let members: Vec<_> = ids.iter().map(|i| (*i, None)).collect();
+    let flip = tokio::spawn(async move { task_group::inject_group_results(&pool, g, conv, &members, &[], &asst, &tools).await });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!flip.is_finished(), "the flip waits for the conversation lock instead of taking task locks first");
+    // the erase locks the tasks (what would deadlock if the flip already held them), deletes the conversation and commits
+    sqlx::query("SELECT id FROM task WHERE conversation_id = $1 ORDER BY id FOR UPDATE").bind(w.conv.0).execute(&mut *erase_tx).await.unwrap();
+    sqlx::query("DELETE FROM task_group WHERE conversation_id = $1").bind(w.conv.0).execute(&mut *erase_tx).await.unwrap();
+    sqlx::query("DELETE FROM task WHERE conversation_id = $1").bind(w.conv.0).execute(&mut *erase_tx).await.unwrap();
+    sqlx::query("DELETE FROM conversation WHERE id = $1").bind(w.conv.0).execute(&mut *erase_tx).await.unwrap();
+    erase_tx.commit().await.unwrap();
+    assert_eq!(flip.await.unwrap().unwrap(), InjectOutcome::AlreadyHandled);
+    let msgs: i64 = sqlx::query_scalar("SELECT count(*) FROM message").fetch_one(&w.pool).await.unwrap();
+    assert_eq!(msgs, 0);
+}
