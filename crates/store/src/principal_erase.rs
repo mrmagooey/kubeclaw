@@ -82,11 +82,17 @@ pub async fn erase_principal_rows(
         tasks_cancelled,
         ..Default::default()
     };
+    sqlx::query("DELETE FROM task_output_chunk WHERE task_id IN (SELECT id FROM task WHERE principal = $1)")
+        .bind(user)
+        .execute(&mut *tx)
+        .await?;
     c.tasks_scrubbed = sqlx::query(
         "UPDATE task SET description = '[erased]', \
                 result_preview = CASE WHEN result_preview IS NULL THEN NULL ELSE '[erased]' END, \
-                result_content = NULL, progress_note = NULL, conversation_ref = 'erased:principal' \
-         WHERE principal = $1 AND (description <> '[erased]' OR result_content IS NOT NULL OR progress_note IS NOT NULL OR conversation_ref <> 'erased:principal')",
+                result_content = NULL, progress_note = NULL, output_sha256 = NULL, output_size = NULL, \
+                output_staged = 0, conversation_ref = 'erased:principal' \
+         WHERE principal = $1 AND (description <> '[erased]' OR result_content IS NOT NULL OR progress_note IS NOT NULL OR output_sha256 IS NOT NULL OR output_staged > 0 \
+                OR conversation_ref <> 'erased:principal')",
     )
     .bind(user)
     .execute(&mut *tx)

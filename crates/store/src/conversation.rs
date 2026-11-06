@@ -913,12 +913,26 @@ async fn erase_core(
     .await
     .context("erase: null task event result snapshots")?;
 
+    // Staged task output of the tasks scrubbed below: the chunks go first (the scrub overwrites the conversation_ref this subquery
+    // matches on). Task rows are scrubbed in place, never deleted, so the FK cascade of task_output_chunk never fires.
+    sqlx::query(
+        "DELETE FROM task_output_chunk WHERE task_id IN ( \
+             SELECT id FROM task WHERE (channel_instance_id = $1 AND conversation_ref = $2) OR conversation_id = $3)",
+    )
+    .bind(instance)
+    .bind(conversation_ref)
+    .bind(conv)
+    .execute(&mut *tx)
+    .await
+    .context("erase: delete staged task output")?;
+
     // Tasks: content out, shape kept. Must not touch status / ended_at / cancelled_by / delivery_status (CHECKs),
     // keeps result_preview NULL-ness (task_result_shape), and leaves conversation_id for the trigger.
     let tasks_scrubbed = sqlx::query(
         "UPDATE task SET description = '[erased]', \
                 result_preview = CASE WHEN result_preview IS NULL THEN NULL ELSE '[erased]' END, \
-                result_content = NULL, progress_note = NULL, conversation_ref = $3 \
+                result_content = NULL, progress_note = NULL, output_sha256 = NULL, output_size = NULL, \
+                output_staged = 0, conversation_ref = $3 \
          WHERE (channel_instance_id = $1 AND conversation_ref = $2) OR conversation_id = $4",
     )
     .bind(instance)

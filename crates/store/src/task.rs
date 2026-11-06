@@ -1083,8 +1083,10 @@ async fn end_delivery(
     status: &str,
     reason: &str,
 ) -> anyhow::Result<bool> {
+    // The finished output of a row that will never be delivered is cleared here; `output_staged` is deliberately left for
+    // `task_output::sweep_task_output`, which is what drops the chunk rows.
     Ok(sqlx::query(
-        "UPDATE task SET delivery_status = $2, delivery_reason = $3 \
+        "UPDATE task SET delivery_status = $2, delivery_reason = $3, output_sha256 = NULL, output_size = NULL \
          WHERE id = $1 AND delivery_status = 'pending'",
     )
     .bind(id.0)

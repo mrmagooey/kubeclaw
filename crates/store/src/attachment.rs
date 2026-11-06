@@ -123,6 +123,30 @@ pub async fn fetch_blob_bytes(
     Ok(row.map(|(bytes,)| bytes))
 }
 
+/// The first bytes of a blob and its stored mime (`substring`, so a 64 MiB blob is never loaded for a preview).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobPrefix {
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
+pub async fn fetch_blob_prefix(
+    pool: &PgPool,
+    channel_instance_id: &str,
+    sha256: &str,
+    max_bytes: i32,
+) -> anyhow::Result<Option<BlobPrefix>> {
+    let row: Option<(String, Vec<u8>)> = sqlx::query_as(
+        "SELECT mime, substring(bytes from 1 for $3) FROM blob WHERE channel_instance_id = $1 AND sha256 = $2",
+    )
+    .bind(channel_instance_id)
+    .bind(sha256)
+    .bind(max_bytes)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(mime, bytes)| BlobPrefix { mime, bytes }))
+}
+
 /// Fix round 1 (code-quality review): `bind_attachments` raced
 /// `sweep_orphaned_blobs` -- between the caller's ownership check
 /// (`fetch_owned_blob`, a bare `SELECT`) and this function's own
@@ -346,12 +370,18 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// blobs this conversation referenced that nothing else references now, in the erase transaction; this sweep
 /// remains the only reclaim path for blobs orphaned any other way (accepted
 /// risk R5), and message deletion still does not exist.
+/// A finished task output survives while the task runs and until delivery (spec 4.8): the second NOT EXISTS below.
 pub async fn sweep_orphaned_blobs(pool: &PgPool) -> anyhow::Result<u64> {
     let result = sqlx::query(
         "DELETE FROM blob b WHERE b.created_at < now() - interval '1 hour' \
          AND NOT EXISTS ( \
              SELECT 1 FROM message_attachment ma \
              WHERE ma.channel_instance_id = b.channel_instance_id AND ma.sha256 = b.sha256 \
+         ) \
+         AND NOT EXISTS ( \
+             SELECT 1 FROM task t \
+             WHERE t.output_sha256 = b.sha256 AND t.channel_instance_id = b.channel_instance_id \
+               AND t.delivery_status IN ('none', 'pending') \
          )",
     )
     .execute(pool)
