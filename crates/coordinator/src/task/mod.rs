@@ -54,6 +54,33 @@ pub const TASK_REGISTRATION_FAILED_TEXT: &str = "task could not be registered";
 /// Model-visible text limit (characters) of a delivered result.
 pub const MODEL_RESULT_MAX_CHARS: usize = 16_000;
 
+/// The model text of ALL members of one group follow-up is bounded by this many characters (spec D11): each member gets
+/// `member_cap(n)`.
+pub const GROUP_TOTAL_TEXT_CHARS: usize = 64_000;
+
+/// Per-member model text cap in characters: `min(16000, 64000 / n)` (integer division; n = 1 is `MODEL_RESULT_MAX_CHARS`).
+pub fn member_cap(n: usize) -> usize {
+    MODEL_RESULT_MAX_CHARS.min(GROUP_TOTAL_TEXT_CHARS / n.max(1))
+}
+
+/// The line the FIRST `tool_result` of a group follow-up starts with (spec 4.6 item 4): `included` members delivered of `total`
+/// joined, and the ids of the cancelled ones in creation order. Refused members are omitted silently; a member that left the
+/// group is not mentioned.
+pub fn group_header(
+    group: uuid::Uuid,
+    included: usize,
+    total: i16,
+    cancelled: &[kubeclaw_store::task::TaskId],
+) -> String {
+    let mut h = format!("results of task group {group} ({included} of {total} tasks)");
+    if !cancelled.is_empty() {
+        let ids: Vec<String> = cancelled.iter().map(|t| t.0.to_string()).collect();
+        h.push_str("; cancelled: ");
+        h.push_str(&ids.join(", "));
+    }
+    h
+}
+
 /// The model-visible truncation marker (spec §13): `n` characters were omitted.
 pub fn truncation_marker(n: usize) -> String {
     format!("\n[truncated: {n} more characters omitted]")
@@ -231,6 +258,26 @@ pub(crate) async fn audit_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_cap_is_min_16000_over_n() {
+        assert_eq!(GROUP_TOTAL_TEXT_CHARS, 64_000);
+        for (n, want) in [(0usize, 16_000usize), (1, 16_000), (2, 16_000), (4, 16_000), (5, 12_800), (7, 9_142), (20, 3_200)] {
+            assert_eq!(member_cap(n), want, "n = {n}");
+        }
+        assert_eq!(member_cap(1), MODEL_RESULT_MAX_CHARS, "n = 1 is today's cap");
+    }
+
+    #[test]
+    fn group_header_text() {
+        let g = uuid::Uuid::from_u128(1);
+        let (a, b) = (kubeclaw_store::task::TaskId(uuid::Uuid::from_u128(2)), kubeclaw_store::task::TaskId(uuid::Uuid::from_u128(3)));
+        assert_eq!(group_header(g, 3, 3, &[]), format!("results of task group {g} (3 of 3 tasks)"));
+        assert_eq!(
+            group_header(g, 1, 3, &[a, b]),
+            format!("results of task group {g} (1 of 3 tasks); cancelled: {}, {}", a.0, b.0)
+        );
+    }
 
     #[test]
     fn the_header_is_exactly_the_spec_string_for_both_sources() {

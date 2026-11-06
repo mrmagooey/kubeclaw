@@ -152,6 +152,19 @@ impl TurnRichState {
         self.deliveries.truncate(MAX_TURN_ATTACHMENTS.saturating_sub(self.bound.len()));
         self.delivery_bytes = self.deliveries.iter().map(|d| d.bytes.len()).sum();
     }
+    /// The group form of `set_bound` (docs/specs/2026-10-30-v2-task-join.md 4.7): appends one ref, in call order. Refused when the
+    /// ten slots are taken or the sha is already present (an identical blob takes no second slot); after each accepted push the
+    /// ordinary deliveries are truncated to the slots the bound refs leave, exactly `set_bound`'s rule applied incrementally. A
+    /// refused ref still has its block and its DB binding; it only gets no ref on the End (no extra note, like 5a's overflow).
+    pub fn push_bound(&mut self, r: AttachmentRef) -> bool {
+        if self.bound.len() >= MAX_TURN_ATTACHMENTS || self.bound.iter().any(|b| b.sha256 == r.sha256) {
+            return false;
+        }
+        self.bound.push(r);
+        self.deliveries.truncate(MAX_TURN_ATTACHMENTS.saturating_sub(self.bound.len()));
+        self.delivery_bytes = self.deliveries.iter().map(|d| d.bytes.len()).sum();
+        true
+    }
     pub fn into_parts(self) -> (Vec<OutboundBlob>, Vec<ConsultedLink>, Vec<AttachmentRef>) {
         (self.deliveries, self.links, self.bound)
     }
@@ -800,6 +813,32 @@ pub fn wrap_non_mcp(v: Value) -> Value {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn push_bound_orders_dedups_and_caps_at_ten() {
+        let r = |n: usize| kubeclaw_proto::channel::AttachmentRef {
+            uri: format!("blob:sha256:{n:064x}"), name: format!("output-{n}.txt"), mime: "text/plain".into(), size: 9, sha256: format!("{n:064x}"),
+        };
+        let mut s = TurnRichState::default();
+        // two ordinary deliveries first: bound refs win their slots, the delivery TAIL is dropped
+        for i in 0..MAX_TURN_ATTACHMENTS {
+            assert!(s.add_delivery("text/plain", format!("body {i}").as_bytes()));
+        }
+        assert!(s.push_bound(r(1)));
+        assert_eq!((s.deliveries().len(), s.bound().len()), (MAX_TURN_ATTACHMENTS - 1, 1));
+        assert!(!s.push_bound(r(1)), "a repeated sha takes no slot");
+        assert_eq!(s.bound().len(), 1);
+        for n in 2..=12 {
+            let took = s.push_bound(r(n));
+            assert_eq!(took, n <= MAX_TURN_ATTACHMENTS, "ref {n}");
+        }
+        let names: Vec<&str> = s.bound().iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, (1..=10).map(|n| format!("output-{n}.txt")).collect::<Vec<_>>(), "the first 10 in order");
+        assert_eq!(s.deliveries().len(), 0, "deliveries truncated to 10 - bound.len()");
+        // set_bound is unchanged: it REPLACES
+        s.set_bound(vec![r(99)]);
+        assert_eq!(s.bound().len(), 1);
+    }
 
     fn bound_ref(name: &str) -> kubeclaw_proto::channel::AttachmentRef {
         kubeclaw_proto::channel::AttachmentRef {

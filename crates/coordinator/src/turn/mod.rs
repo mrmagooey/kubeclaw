@@ -3469,6 +3469,13 @@ pub struct TaskInjection {
     /// The task's finished output, read by `run_followup` (never by `build_injection`, which stays pure); `None` for every task
     /// without one.
     pub output: Option<OutputPreview>,
+    /// True for a group member whose content is NOT in `raw` (`raw` is `Value::Null`): the turn body loads it with
+    /// `task::load_result_content` one member at a time, so a group never holds more than one raw result.
+    pub lazy_raw: bool,
+    /// The stored `isError` of a `lazy_raw` result (known from the metadata read); unused otherwise.
+    pub raw_is_error: bool,
+    /// `Some(channel instance)` for a group Job member: the turn body loads its 5a output preview (`load_output_preview`).
+    pub lazy_output: Option<String>,
 }
 
 /// A task's finished output as the follow-up turn sees it (docs/specs/2026-10-30-v2-task-progress-and-output.md 4.7).
@@ -3499,6 +3506,13 @@ pub struct FinishedInjection {
     pub assistant_content: serde_json::Value,
     pub tool_content: serde_json::Value,
     pub rich: rich::TurnRichState,
+    pub output: Option<FlipPlan>,
+}
+
+/// What one member contributes to the follow-up: the persisted blocks and the output flip. The rich state is the turn's shared one.
+pub struct FinishedMember {
+    pub assistant_content: serde_json::Value,
+    pub tool_content: serde_json::Value,
     pub output: Option<FlipPlan>,
 }
 

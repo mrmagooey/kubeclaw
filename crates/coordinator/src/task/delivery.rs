@@ -14,7 +14,7 @@ use crate::ids::{ConversationId, TurnId};
 use crate::quota::{self, QuotaDecision, QuotaKind};
 use crate::turn::control::{Admission, Owner, SlotGuard, SlotKey};
 use crate::turn::{
-    hooks, rich, FinishedInjection, FlipPlan, OutputPreview, TaskInjection, TurnContext, TurnDeps,
+    hooks, rich, FinishedInjection, FinishedMember, FlipPlan, OutputPreview, TaskInjection, TurnContext, TurnDeps,
 };
 use kubeclaw_proto::channel::AttachmentRef;
 use chrono::{DateTime, Utc};
@@ -105,7 +105,7 @@ pub fn output_ref(o: &OutputPreview) -> AttachmentRef {
 
 /// `task_output::load_output`, then the blob's first bytes (never the whole blob) and its stored mime. A missing blob is a warning,
 /// not a failure: the task is delivered without its output and the flip still clears the columns.
-async fn load_output_preview(
+pub(crate) async fn load_output_preview(
     pool: &sqlx::PgPool,
     id: TaskId,
     instance: &str,
@@ -136,18 +136,38 @@ async fn load_output_preview(
     }))
 }
 
-/// The first `MODEL_RESULT_MAX_CHARS` CHARACTERS (never bytes, never inside a character); the rest becomes
+/// `(status word, typed failure, core_text)` of a deliverable row; an `Err` for a row that is running or cancelled.
+fn injection_parts(row: &TaskRow) -> anyhow::Result<(&'static str, Option<crate::turn::failure::FailureCode>, bool)> {
+    use crate::turn::failure::FailureCode;
+    let failure = match (row.status, row.source.as_str()) {
+        (TaskStatus::TimedOut, _) => Some(FailureCode::ToolTimedOut),
+        (TaskStatus::Failed, "job") => Some(FailureCode::ToolError),
+        (TaskStatus::Failed, _) => Some(FailureCode::CapabilityError),
+        _ => None,
+    };
+    match row.status {
+        TaskStatus::TimedOut => Ok(("timed_out", failure, true)),
+        TaskStatus::Completed => Ok(("completed", failure, false)),
+        TaskStatus::Failed => Ok(("failed", failure, false)),
+        other => anyhow::bail!("task {} is {other:?}: nothing to deliver", row.id.0),
+    }
+}
+
+/// The fixed core result of a timed-out row (never guarded).
+fn timeout_raw(row: &TaskRow) -> serde_json::Value {
+    let text = if row.source == "job" { JOB_TIMEOUT_RESULT_TEXT } else { TASK_TIMEOUT_RESULT_TEXT };
+    json!({"content": [{"type": "text", "text": text}], "isError": true})
+}
+
+/// The first `cap` CHARACTERS (never bytes, never inside a character); the rest becomes
 /// `truncation_marker(n)`, which is not counted against the limit.
-pub fn truncate_model_text(text: &str) -> String {
+pub fn truncate_model_text(text: &str, cap: usize) -> String {
     let total = text.chars().count();
-    if total <= MODEL_RESULT_MAX_CHARS {
+    if total <= cap {
         return text.to_string();
     }
-    let kept: String = text.chars().take(MODEL_RESULT_MAX_CHARS).collect();
-    format!(
-        "{kept}{}",
-        truncation_marker(total - MODEL_RESULT_MAX_CHARS)
-    )
+    let kept: String = text.chars().take(cap).collect();
+    format!("{kept}{}", truncation_marker(total - cap))
 }
 
 /// The follow-up turn's input for a pending row (spec §9.1-§9.2). Pure: no database. Takes the row BY VALUE and
@@ -155,42 +175,18 @@ pub fn truncate_model_text(text: &str) -> String {
 /// injected (not a deliverable status, or its content is absent/already gone): the worker defers, it never
 /// invents an empty result.
 pub fn build_injection(mut row: TaskRow) -> anyhow::Result<TaskInjection> {
-    let timeout_text = if row.source == "job" {
-        JOB_TIMEOUT_RESULT_TEXT
+    let (status, failure, core_text) = injection_parts(&row)?;
+    let raw = if core_text {
+        timeout_raw(&row)
     } else {
-        TASK_TIMEOUT_RESULT_TEXT
-    };
-    let failure = match (row.status, row.source.as_str()) {
-        (TaskStatus::TimedOut, _) => Some(crate::turn::failure::FailureCode::ToolTimedOut),
-        (TaskStatus::Failed, "job") => Some(crate::turn::failure::FailureCode::ToolError),
-        (TaskStatus::Failed, _) => Some(crate::turn::failure::FailureCode::CapabilityError),
-        _ => None,
-    };
-    let (status, raw, core_text) = match row.status {
-        TaskStatus::TimedOut => (
-            "timed_out",
-            json!({"content": [{"type": "text", "text": timeout_text}], "isError": true}),
-            true,
-        ),
-        TaskStatus::Completed | TaskStatus::Failed => {
-            let content = row.result_content.take().ok_or_else(|| {
-                anyhow::anyhow!("task {} has no result content to deliver", row.id.0)
-            })?;
-            let is_error = row
-                .result_is_error
-                .ok_or_else(|| anyhow::anyhow!("task {} has no result flag", row.id.0))?;
-            let word = if row.status == TaskStatus::Failed {
-                "failed"
-            } else {
-                "completed"
-            };
-            (
-                word,
-                json!({"content": content, "isError": is_error}),
-                false,
-            )
-        }
-        other => anyhow::bail!("task {} is {other:?}: nothing to deliver", row.id.0),
+        let content = row
+            .result_content
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("task {} has no result content to deliver", row.id.0))?;
+        let is_error = row
+            .result_is_error
+            .ok_or_else(|| anyhow::anyhow!("task {} has no result flag", row.id.0))?;
+        json!({"content": content, "isError": is_error})
     };
     Ok(TaskInjection {
         task_id: row.id,
@@ -201,66 +197,130 @@ pub fn build_injection(mut row: TaskRow) -> anyhow::Result<TaskInjection> {
         core_text,
         failure,
         output: None,
+        lazy_raw: false,
+        raw_is_error: false,
+        lazy_output: None,
     })
 }
 
-/// The in-turn half (spec 6.3), after the guard's verdict: apply it, then AUDIENCE FIRST (G3: user-only blocks become
-/// placeholders, model text stays, binaries and links land in the rich state), TRUNCATE SECOND, then frame (the header is
-/// not part of the budget). Nothing is staged for a withheld result.
+/// A group member's injection from its METADATA row (no content): completed and failed members load their content in the turn body
+/// (`lazy_raw`, `raw` is Null); a timed-out member carries the fixed timeout text eagerly; a Job member names the instance its
+/// output preview is read from.
+pub fn build_group_injection(row: &TaskRow) -> anyhow::Result<TaskInjection> {
+    let (status, failure, core_text) = injection_parts(row)?;
+    let (raw, lazy_raw, raw_is_error) = if core_text {
+        (timeout_raw(row), false, true)
+    } else {
+        let is_error = row
+            .result_is_error
+            .ok_or_else(|| anyhow::anyhow!("task {} has no result flag", row.id.0))?;
+        (serde_json::Value::Null, true, is_error)
+    };
+    Ok(TaskInjection {
+        task_id: row.id,
+        tool_use_id: tool_use_id(row.id),
+        tool: row.capability.clone(),
+        header: task_header(&row.id.0.to_string(), &row.source, &row.capability, status),
+        raw,
+        core_text,
+        failure,
+        output: None,
+        lazy_raw,
+        raw_is_error,
+        lazy_output: (row.source == "job").then(|| row.channel_instance.clone()),
+    })
+}
+
+/// How a member's text is capped and its output ref is kept (spec 4.6 item 3, 4.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Framing {
+    /// One ungrouped task: the result text and the output preview each keep their own 16 000-character cap; the ref REPLACES the
+    /// bound set (`set_bound`). Byte-identical to the pre-group behaviour.
+    Single,
+    /// A member of a group: the result text is capped at `member_cap` characters first, then the preview is clipped to what is left
+    /// (saturating); the ref is appended (`push_bound`: distinct, the first ten).
+    Group { member_cap: usize },
+}
+
+fn clip_chars(s: &str, n: usize) -> &str {
+    match s.char_indices().nth(n) {
+        Some((i, _)) => &s[..i],
+        None => s,
+    }
+}
+
+/// The in-turn half (spec 6.3), after the guard's verdict, for ONE member into the turn's SHARED rich state: apply the verdict,
+/// AUDIENCE FIRST (user-only blocks become placeholders, binaries and links land in `state`), TRUNCATE SECOND at the framing's cap,
+/// then frame (the header is not part of the budget). Nothing is staged for a withheld result. D15 per member: a verdict other
+/// than pass suppresses THIS member's output (no block, no ref, no binding) and an unreadable blob has nothing to show; either way
+/// the flip still compares and clears the columns.
+pub fn finish_member(
+    inj: TaskInjection,
+    images_enabled: bool,
+    verdict: hooks::ToolResultVerdict,
+    state: &mut rich::TurnRichState,
+    framing: Framing,
+) -> FinishedMember {
+    let TaskInjection { task_id, tool_use_id: id, header, raw, output, .. } = inj;
+    let pass = matches!(verdict, hooks::ToolResultVerdict::Pass);
+    let raw = hooks::apply_verdict(raw, verdict);
+    let normalized = rich::normalize_tool_content(&id, &raw, state, images_enabled);
+    // The raw result (up to 16 MiB) is not needed past this point: free it before the truncation copy is made.
+    drop(raw);
+    let (cap, grouped) = match framing {
+        Framing::Single => (MODEL_RESULT_MAX_CHARS, false),
+        Framing::Group { member_cap } => (member_cap, true),
+    };
+    let result_chars = normalized.text.chars().count().min(cap);
+    let (block, flip) = match output {
+        None => (None, None),
+        Some(mut o) => {
+            let usable = pass && o.text.is_some();
+            if usable {
+                if grouped {
+                    if let Some(t) = o.text.as_mut() {
+                        let clipped = clip_chars(t, cap.saturating_sub(result_chars)).to_string();
+                        *t = clipped;
+                    }
+                    let _ = state.push_bound(output_ref(&o));
+                } else {
+                    state.set_bound(vec![output_ref(&o)]);
+                }
+            }
+            (
+                usable.then(|| output_block(&o)).flatten(),
+                Some(FlipPlan { sha256: o.sha256, bind: usable }),
+            )
+        }
+    };
+    let result_text = truncate_model_text(&normalized.text, cap);
+    let framed = match block {
+        Some(b) => format!("{header}\n{b}\n{result_text}"),
+        None => format!("{header}\n{result_text}"),
+    };
+    FinishedMember {
+        assistant_content: json!([{
+            "type": "tool_use", "id": id, "name": TASK_RESULT_TOOL,
+            "input": {"task_id": task_id.0.to_string()},
+        }]),
+        tool_content: json!([crate::turn::tool_result_block(&id, &framed, normalized.is_error)]),
+        output: flip,
+    }
+}
+
+/// `finish_member` for one ungrouped task with its own fresh state (the single-task unit tests and any one-shot caller).
 pub fn finish_injection(
     inj: TaskInjection,
     images_enabled: bool,
     verdict: hooks::ToolResultVerdict,
 ) -> FinishedInjection {
-    let TaskInjection {
-        task_id,
-        tool_use_id: id,
-        header,
-        raw,
-        output,
-        ..
-    } = inj;
-    let pass = matches!(verdict, hooks::ToolResultVerdict::Pass);
-    let raw = hooks::apply_verdict(raw, verdict);
     let mut state = rich::TurnRichState::default();
-    let normalized = rich::normalize_tool_content(&id, &raw, &mut state, images_enabled);
-    // The raw result (up to 16 MiB) is not needed past this point: free it before the truncation copy is made.
-    drop(raw);
-    // D15: a verdict other than pass suppresses the output (no block, no ref, no binding) and an unreadable blob has nothing to
-    // show; either way the flip still compares and clears the columns.
-    let (block, flip) = match output {
-        None => (None, None),
-        Some(o) => {
-            let usable = pass && o.text.is_some();
-            if usable {
-                state.set_bound(vec![output_ref(&o)]);
-            }
-            (
-                usable.then(|| output_block(&o)).flatten(),
-                Some(FlipPlan {
-                    sha256: o.sha256,
-                    bind: usable,
-                }),
-            )
-        }
-    };
-    let result_text = truncate_model_text(&normalized.text);
-    let framed = match block {
-        Some(b) => format!("{header}\n{b}\n{result_text}"),
-        None => format!("{header}\n{result_text}"),
-    };
+    let m = finish_member(inj, images_enabled, verdict, &mut state, Framing::Single);
     FinishedInjection {
-        assistant_content: json!([{
-            "type": "tool_use", "id": id, "name": TASK_RESULT_TOOL,
-            "input": {"task_id": task_id.0.to_string()},
-        }]),
-        tool_content: json!([crate::turn::tool_result_block(
-            &id,
-            &framed,
-            normalized.is_error
-        )]),
+        assistant_content: m.assistant_content,
+        tool_content: m.tool_content,
         rich: state,
-        output: flip,
+        output: m.output,
     }
 }
 
@@ -752,6 +812,7 @@ mod tests {
         assert!(plain.output.is_none() && plain.rich.bound().is_empty());
     }
     use super::*;
+    use crate::task::member_cap;
     use kubeclaw_store::task::{DeliveryStatus, TaskId};
     use kubeclaw_store::PrincipalId;
     use serde_json::json;
@@ -821,18 +882,18 @@ mod tests {
     #[test]
     fn truncation_is_at_exactly_16000_characters_never_bytes_and_counts_the_rest() {
         assert_eq!(
-            truncate_model_text(&"a".repeat(16_000)),
+            truncate_model_text(&"a".repeat(16_000), MODEL_RESULT_MAX_CHARS),
             "a".repeat(16_000),
             "exactly the limit is untouched"
         );
-        let t = truncate_model_text(&"a".repeat(16_001));
+        let t = truncate_model_text(&"a".repeat(16_001), MODEL_RESULT_MAX_CHARS);
         assert_eq!(t, format!("{}{}", "a".repeat(16_000), truncation_marker(1)));
         assert!(t.ends_with("\n[truncated: 1 more characters omitted]"));
         // Characters, not bytes: 16 001 two-byte characters keep 16 000 of them and never split one.
-        let m = truncate_model_text(&"é".repeat(16_001));
+        let m = truncate_model_text(&"é".repeat(16_001), MODEL_RESULT_MAX_CHARS);
         assert_eq!(m.chars().take_while(|c| *c == 'é').count(), 16_000);
         assert!(m.ends_with(&truncation_marker(1)));
-        assert_eq!(truncate_model_text("short"), "short");
+        assert_eq!(truncate_model_text("short", MODEL_RESULT_MAX_CHARS), "short");
     }
 
     #[test]
@@ -1101,5 +1162,122 @@ mod tests {
             "capability:echo",
             "an unsafe name falls back to the capability"
         );
+    }
+
+    fn grouped(row: TaskRow, o: Option<OutputPreview>, verdict: hooks::ToolResultVerdict, cap: usize, state: &mut rich::TurnRichState) -> crate::turn::FinishedMember {
+        let mut inj = build_injection(row).unwrap();
+        inj.output = o;
+        finish_member(inj, true, verdict, state, Framing::Group { member_cap: cap })
+    }
+
+    #[test]
+    fn truncate_model_text_cap_boundary_is_in_characters() {
+        for cap in [16_000usize, 12_800, 3_200] {
+            let exact = "\u{1F600}".repeat(cap); // 4-byte characters: bytes are 4x the characters
+            assert_eq!(truncate_model_text(&exact, cap), exact, "cap {cap}: exactly cap characters is untouched");
+            let over = format!("{exact}z");
+            let t = truncate_model_text(&over, cap);
+            assert_eq!(t, format!("{exact}{}", truncation_marker(1)), "cap {cap}: one over keeps cap characters and a marker for 1");
+            assert_eq!(t.chars().count(), cap + truncation_marker(1).chars().count(), "the marker is not counted against the cap");
+        }
+        assert_eq!(truncate_model_text("short", 3_200), "short");
+    }
+
+    #[test]
+    fn preview_and_result_text_share_member_cap() {
+        let o = || preview(Some(&"p".repeat(16_000)), false);
+        // n = 5: cap 12 800; a 2 000-character result leaves 10 800 for the preview
+        let mut state = rich::TurnRichState::default();
+        let done = grouped(
+            job_row(TaskStatus::Completed, json!([{"type": "text", "text": "r".repeat(2_000)}]), false),
+            Some(o()), hooks::ToolResultVerdict::Pass, member_cap(5), &mut state,
+        );
+        let text = done.tool_content[0]["content"].as_str().unwrap();
+        assert!(text.contains("first 10800 characters follow:\n"), "{}", &text[..300]);
+        let body = text.split("follow:\n").nth(1).unwrap();
+        assert_eq!(body.matches('p').count(), 10_800);
+        assert_eq!(body.matches('r').count(), 2_000);
+        assert_eq!(state.bound().len(), 1, "the ref is bound whatever the clip");
+        // a result of 12 800+ characters leaves a 0-character preview block; the ref is still there
+        let mut state = rich::TurnRichState::default();
+        let done = grouped(
+            job_row(TaskStatus::Completed, json!([{"type": "text", "text": "r".repeat(13_000)}]), false),
+            Some(o()), hooks::ToolResultVerdict::Pass, member_cap(5), &mut state,
+        );
+        let text = done.tool_content[0]["content"].as_str().unwrap();
+        assert!(text.contains("first 0 characters follow:\n"), "{}", &text[..300]);
+        let body = text.split("follow:\n").nth(1).unwrap();
+        assert_eq!(body.matches('p').count(), 0, "no preview character after the block line");
+        assert_eq!(
+            body.trim_start_matches('\n').chars().take_while(|c| *c == 'r').count(),
+            12_800,
+            "the result is capped at the member cap, the marker is not counted"
+        );
+        assert_eq!(state.bound().len(), 1);
+        assert_eq!(done.output, Some(FlipPlan { sha256: "ab".repeat(32), bind: true }));
+        // the UNGROUPED path is unchanged: independent caps, the full 16 000-character preview whatever the result length
+        let single = with_output(
+            job_row(TaskStatus::Completed, json!([{"type": "text", "text": "r".repeat(13_000)}]), false),
+            o(), hooks::ToolResultVerdict::Pass,
+        );
+        assert!(single.tool_content[0]["content"].as_str().unwrap().contains("first 16000 characters follow:\n"));
+    }
+
+    #[test]
+    fn group_members_push_distinct_refs_and_a_withheld_member_suppresses_only_itself() {
+        let mut state = rich::TurnRichState::default();
+        let mut p2 = preview(Some("two"), false);
+        p2.sha256 = "cd".repeat(32);
+        let a = grouped(job_row(TaskStatus::Completed, json!([{"type": "text", "text": "a"}]), false), Some(preview(Some("one"), false)), hooks::ToolResultVerdict::Pass, 3_200, &mut state);
+        let b = grouped(job_row(TaskStatus::Completed, json!([{"type": "text", "text": "b"}]), false), Some(p2.clone()), hooks::ToolResultVerdict::Withheld("withheld".into()), 3_200, &mut state);
+        assert_eq!(state.bound().len(), 1, "the withheld member added no ref");
+        assert_eq!(a.output, Some(FlipPlan { sha256: "ab".repeat(32), bind: true }));
+        assert_eq!(b.output, Some(FlipPlan { sha256: "cd".repeat(32), bind: false }), "its flip still compares and clears");
+        let c = grouped(job_row(TaskStatus::Completed, json!([{"type": "text", "text": "c"}]), false), Some(p2), hooks::ToolResultVerdict::Pass, 3_200, &mut state);
+        assert_eq!(state.bound().len(), 2, "the next member's distinct ref is pushed after the first");
+        assert!(c.output.unwrap().bind);
+    }
+
+    #[test]
+    fn finish_injection_is_finish_member_with_a_fresh_state_and_the_single_framing() {
+        let mk = || job_row(TaskStatus::Completed, json!([{"type": "text", "text": "r".repeat(20_000)}]), false);
+        let mut inj = build_injection(mk()).unwrap();
+        inj.output = Some(preview(Some("out"), false));
+        let wrapped = finish_injection(inj, true, hooks::ToolResultVerdict::Pass);
+        let mut inj = build_injection(mk()).unwrap();
+        inj.output = Some(preview(Some("out"), false));
+        let mut state = rich::TurnRichState::default();
+        let direct = finish_member(inj, true, hooks::ToolResultVerdict::Pass, &mut state, Framing::Single);
+        assert_eq!(wrapped.tool_content, direct.tool_content);
+        assert_eq!(wrapped.assistant_content, direct.assistant_content);
+        assert_eq!(wrapped.output, direct.output);
+        assert_eq!(wrapped.rich.bound(), state.bound());
+    }
+
+    #[test]
+    fn build_group_injections_lazy_raw() {
+        let mut completed = job_row(TaskStatus::Completed, json!([{"type": "text", "text": "big"}]), false);
+        completed.result_content = None; // the queue read is metadata only
+        let m = build_group_injection(&completed).unwrap();
+        assert!(m.lazy_raw && m.raw.is_null() && m.output.is_none() && !m.core_text);
+        assert_eq!((m.raw_is_error, m.lazy_output.as_deref()), (false, Some("chan")), "a Job member loads its output in the turn body");
+        assert_eq!(m.tool_use_id, tool_use_id(completed.id));
+        // a failed capability task: lazy content, typed failure, no output load
+        let mut failed = row(TaskStatus::Failed, None, Some(true));
+        failed.result_content = None;
+        let f = build_group_injection(&failed).unwrap();
+        assert!(f.lazy_raw && f.raw_is_error && f.lazy_output.is_none());
+        assert_eq!(f.failure, Some(crate::turn::failure::FailureCode::CapabilityError));
+        // a timed-out member carries its fixed core text eagerly, is never guarded, and a timed-out Job still loads its output
+        let t = build_group_injection(&job_row(TaskStatus::TimedOut, json!([]), true)).unwrap();
+        assert!(!t.lazy_raw && t.core_text && t.lazy_output.is_some());
+        assert_eq!(t.raw["content"][0]["text"], JOB_TIMEOUT_RESULT_TEXT);
+        assert_eq!(t.failure, Some(crate::turn::failure::FailureCode::ToolTimedOut));
+        // a running or cancelled row is not deliverable
+        assert!(build_group_injection(&row(TaskStatus::Running, None, None)).is_err());
+        assert!(build_group_injection(&row(TaskStatus::Cancelled, None, None)).is_err());
+        // the ungrouped constructor is unchanged
+        let u = build_injection(job_row(TaskStatus::Completed, json!([{"type": "text", "text": "r"}]), false)).unwrap();
+        assert!(!u.lazy_raw && !u.raw.is_null() && u.lazy_output.is_none());
     }
 }
