@@ -2289,6 +2289,8 @@ Accepted risks and follow-ups:
 - Two delivery workers racing for one ready group can both defer it (the loser's defer_group moves next_attempt_at before the winner's lease CAS), delaying it one backoff and counting one attempt; no double delivery. Unreachable with the required single coordinator replica.
 - A group follow-up that is retried (AlreadyHandled / Err after the guard ran) can queue an on_tool_result hook notice again on each retry (new turn id); a group multiplies the exposure of the single-task path's behaviour.
 - A member whose stored result content is gone makes every group follow-up fail; the group is given up after 50 attempts or 24 h from ready_at, each attempt spending one llm_turn quota token.
+- Closed `task_group` rows (delivered, undeliverable, refused, empty) are never purged; each keeps its `conversation_ref` copy until its conversation is deleted or its principal erased. A join racing a principal being disabled can still create a group, which the next delivery tick refuses.
+- Neither the join-order lock (`join_group` locks members `ORDER BY id`) nor the principal-erase conversation lock has a concurrent deadlock test; both follow the documented order conversation -> task_group -> task.
 
 ### From the small interface items, `docs/specs/2026-10-29-v2-small-interface-items.md`
 
