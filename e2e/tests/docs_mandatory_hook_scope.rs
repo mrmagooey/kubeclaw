@@ -21,7 +21,7 @@ fn assert_mentions(name: &str, doc: &str, needles: &[&str]) {
 const CARVE_OUT: &str = "A mandatory (`scope: \"all\"`) `kubeclaw.on_turn_reply` guard reviews every model reply. It does not review capability notices (`kubeclaw/notice`): those are capability-authored, sanitised and attributed text that does not pass through `on_turn_reply`.";
 /// The anonymous-quota limit and the service-principal limit (pre-flight P6 and P13), in those words in all three docs.
 const ANON_QUOTA: &str = "An anonymous sender reaches a guard only if an `llm_turn` quota bucket exists for the anonymous principal or the channel instance; otherwise the turn is refused before any hook runs.";
-const SVC_OFF: &str = "Disabling or retiring the service principal `svc:<capability>` makes an `all` guard that declares `uses` follow its `on_error`: an open guard is silently skipped, a closed guard refuses every covered operation.";
+const SVC_OFF: &str = "Disabling or retiring the service principal `svc:<capability>` makes an `all` guard that declares `uses` follow its `on_error`: an open guard is skipped (with a warning in the coordinator log, not visible to the user), a closed guard refuses every covered operation.";
 /// The remaining hole, in those words wherever the docs promise coverage (spec 4.10 item 1).
 const SERVICE_HOLE: &str = "Service-mode `/mcp` calls (a capability acting as itself) are not guarded by any hook, including `all` guards.";
 

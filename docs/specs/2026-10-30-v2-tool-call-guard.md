@@ -27,7 +27,7 @@ Non-goals:
 - Auditing or persisting arguments beyond what history already stores.
 - Rewriting arguments of builtin (`kubeclaw/*`) tools (§4.4).
 - **Guarding calls made through the workload gateway `/mcp`** (capability→capability, no turn). This is a known bypass
-  of an argument guard and is documented loudly as a turn-path-only control; it is handed to cycle 5 of this programme
+  of an argument guard and is documented loudly as a turn-path-only control (superseded for user-mode `/mcp` calls: `on_tool_call` now also runs there, see `2026-10-30-v2-mandatory-hook-coverage.md` section 4.7); it is handed to cycle 5 of this programme
   (gap 6, mandatory hook coverage), which must decide gateway coverage for all guards. Delivered for user-mode calls by `2026-10-30-v2-mandatory-hook-coverage.md` section 4.7; service-mode `/mcp` stays unguarded.
 - Mandatory scope (gap 6). Scope follows the existing guard rule.
 
@@ -141,7 +141,7 @@ and extends C17 to accept `rewrite` with an object in `kubeclaw/arguments`.
 ## 6. Docs
 
 - `docs/capability-author-guide.md`: new §5n-3 "Argument guard (`on_tool_call`)" (payload, verdicts, ordering vs approval,
-  the rewrite note, builtins, the `/mcp` turn-path-only warning, latency), hooks lists, conformance rows.
+  the rewrite note, builtins, the `/mcp` turn-path-only warning (superseded for user-mode calls, see `2026-10-30-v2-mandatory-hook-coverage.md`), latency), hooks lists, conformance rows.
 - `docs/capability-server-guide.md`: hooks table; the sentence that a `tools/call` carries the model's arguments only.
 - `docs/ADMIN-API.md`: ten reserved hooks; `hook_config` keys.
 - `docs/INSTALL.md`: guard section and the widening warning.
