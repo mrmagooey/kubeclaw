@@ -932,7 +932,7 @@ pub fn mandatory_scope_warnings(
         out.push(format!(
             "hook {hook} is mandatory for all principals, including anonymous and unverified-channel senders"
         ));
-        if identity_claims.is_some_and(|d| !d.is_empty()) {
+        if identity_claims.is_some_and(|d| d.reads_principal_attributes()) {
             out.push(format!(
                 "identity_claims disclose the declared username/email/groups of all principals on verified channels to capability {name} (hook {hook} has scope all)"
             ));
@@ -2787,6 +2787,24 @@ mod tests {
         assert_eq!(mandatory_scope_warnings("g", &hooks(&["kubeclaw.on_turn_reply"]), &one, Some(&empty), &uses).len(), 1);
         let granted = hc(serde_json::json!({"kubeclaw.on_turn_reply": {"scope": "granted"}}));
         assert!(mandatory_scope_warnings("g", &hooks(&["kubeclaw.on_turn_reply"]), &granted, Some(&claims), &llm).is_empty());
+    }
+
+    #[test]
+    fn kind_only_declaration_does_not_trigger_the_username_email_groups_warning() {
+        let h = hooks(&["kubeclaw.on_turn_reply"]);
+        let one = hc(serde_json::json!({"kubeclaw.on_turn_reply": {"scope": "all"}}));
+        let uses = kubeclaw_store::registry::Uses::default();
+        let kind_only: kubeclaw_store::registry::IdentityClaimsDecl =
+            serde_json::from_value(serde_json::json!({"conversation_kind": true})).unwrap();
+        assert_eq!(
+            mandatory_scope_warnings("g", &h, &one, Some(&kind_only), &uses),
+            vec!["hook kubeclaw.on_turn_reply is mandatory for all principals, including anonymous and unverified-channel senders".to_string()],
+            "no username/email/groups disclosure text for a kind-only declaration"
+        );
+        // positive control: the same declaration plus a username does print it
+        let with_user: kubeclaw_store::registry::IdentityClaimsDecl =
+            serde_json::from_value(serde_json::json!({"conversation_kind": true, "username": true})).unwrap();
+        assert_eq!(mandatory_scope_warnings("g", &h, &one, Some(&with_user), &uses).len(), 2);
     }
 
     #[test]

@@ -79,3 +79,35 @@ fn sql_null_declares_nothing_and_a_malformed_value_fails_closed() {
         None
     );
 }
+
+#[test]
+fn conversation_kind_parses_and_denies_unknown_keys_still() {
+    let d = decl(serde_json::json!({"conversation_kind": true}));
+    assert!(d.conversation_kind);
+    assert!(!decl(serde_json::json!({})).conversation_kind, "absent = false");
+    assert!(!decl(serde_json::json!({"conversation_kind": false})).conversation_kind);
+    // deny_unknown_fields still holds (positive control above, then the refusal)
+    assert!(serde_json::from_value::<IdentityClaimsDecl>(serde_json::json!({"conversation_kind": true, "status": true})).is_err());
+    // a TRUE value round-trips (and a false one is not written: the existing round-trip tests stay byte-identical)
+    let v = serde_json::json!({"username": false, "email": false, "conversation_kind": true});
+    assert_eq!(serde_json::to_value(decl(v.clone())).unwrap(), v);
+    let off = serde_json::to_value(decl(serde_json::json!({"username": true}))).unwrap();
+    assert!(off.get("conversation_kind").is_none(), "false is omitted, so stored declarations of existing manifests do not change: {off}");
+}
+
+#[test]
+fn is_empty_requires_no_conversation_kind() {
+    assert!(IdentityClaimsDecl::default().is_empty());
+    assert!(!decl(serde_json::json!({"conversation_kind": true})).is_empty(), "a kind-only declaration mints a token");
+}
+
+#[test]
+fn reads_principal_attributes_ignores_conversation_kind() {
+    assert!(!IdentityClaimsDecl::default().reads_principal_attributes());
+    assert!(!decl(serde_json::json!({"conversation_kind": true})).reads_principal_attributes(), "a conversation fact needs no principal lookup");
+    assert!(decl(serde_json::json!({"username": true})).reads_principal_attributes());
+    assert!(decl(serde_json::json!({"email": true, "conversation_kind": true})).reads_principal_attributes());
+    assert!(decl(serde_json::json!({"groups": true})).reads_principal_attributes());
+    assert!(!decl(serde_json::json!({"groups": false})).reads_principal_attributes());
+    assert!(!decl(serde_json::json!({"groups": {}})).reads_principal_attributes(), "an empty filter discloses nothing, so it reads nothing");
+}

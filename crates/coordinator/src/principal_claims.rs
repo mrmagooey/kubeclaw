@@ -178,7 +178,7 @@ pub fn channel_claims_for(trust: kubeclaw_policy::ChannelTrust) -> (bool, &'stat
 
 /// The one claim-carrying mint (spec §4.2). Reads the database on EVERY call (D9, never
 /// cached): the channel's verification in `ClaimsContext::Channel`, and the
-/// principal's attributes only when the declaration is non-empty.
+/// principal's attributes only when the declaration names username, email or groups.
 pub async fn mint_workload_identity(
     req: WorkloadIdentityRequest<'_>,
 ) -> Result<MintedIdentity, ClaimsMintError> {
@@ -200,13 +200,16 @@ pub async fn mint_workload_identity(
     };
     let declared = req.decl.filter(|d| !d.is_empty());
     let attrs = match declared {
-        // Nothing declared: nothing about the user is disclosed, so nothing is read.
-        None => PrincipalAttributes::default(),
-        Some(_) => match load_principal_attributes(req.pool, req.principal).await {
-            Ok(Some(a)) if a.is_active() => a,
-            Ok(_) => return Err(ClaimsMintError::PrincipalUnavailable),
-            Err(e) => return Err(ClaimsMintError::Internal(e)),
-        },
+        // Declared and it names user attributes: read them (an inactive principal is refused).
+        Some(d) if d.reads_principal_attributes() => {
+            match load_principal_attributes(req.pool, req.principal).await {
+                Ok(Some(a)) if a.is_active() => a,
+                Ok(_) => return Err(ClaimsMintError::PrincipalUnavailable),
+                Err(e) => return Err(ClaimsMintError::Internal(e)),
+            }
+        }
+        // Nothing declared, or only a conversation fact: nothing about the user is disclosed, so nothing is read.
+        _ => PrincipalAttributes::default(),
     };
     let mut claims = principal_claims(
         declared.unwrap_or(&IdentityClaimsDecl::default()),

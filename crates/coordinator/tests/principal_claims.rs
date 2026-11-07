@@ -837,3 +837,26 @@ async fn an_all_scope_guard_with_declared_identity_claims_mints_for_the_anonymou
     sqlx::query(r#"UPDATE "user" SET status = 'active' WHERE id = $1"#).bind(anon).execute(&pool).await.unwrap();
     assert!(mint(&pool, &ring, anon, "verified", Some(&all), 4096).await.is_ok());
 }
+
+/// A kind-only declaration is non-empty (it mints) but reads no principal attribute: an INACTIVE principal still gets a token
+/// (the claim is about the conversation), and no username/email/groups member appears. Control: a username declaration for the
+/// same disabled principal is still refused.
+#[tokio::test]
+async fn kind_only_declaration_does_not_load_the_principal() {
+    let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+    insert_channel(&pool, "chan", "oidc_jwt").await;
+    let ring = KeyRing::generate("k1");
+    let ghost = insert_user(&pool, "ghost", None, "disabled").await;
+    let kind_only = decl(serde_json::json!({"conversation_kind": true}));
+    let m = mint(&pool, &ring, ghost, "chan", Some(&kind_only), 4096)
+        .await
+        .expect("a kind-only mint never reads, and never fails on, the principal row");
+    let c = verify(&ring, &m);
+    assert_eq!((c.username, c.email, c.groups), (None, None, None));
+    assert_eq!(c.channel_verified, Some(true));
+    let user = decl(serde_json::json!({"username": true}));
+    assert!(matches!(
+        mint(&pool, &ring, ghost, "chan", Some(&user), 4096).await,
+        Err(ClaimsMintError::PrincipalUnavailable)
+    ));
+}
