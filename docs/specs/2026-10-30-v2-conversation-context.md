@@ -116,7 +116,7 @@ ALTER TABLE conversation ADD COLUMN kind smallint NULL CHECK (kind IN (1, 2));
 
 Written in `run_accepted` (`channel/mod.rs`; not `handle_inbound`, which only admits) right after `claim_or_load`
 (`store/src/conversation.rs`) returns `Claimed::Owned(row)` (the admitted-message path; Inbounds refused by `dm_only`,
-`/secret`, guards, ownership or an inactive principal never write it). `Accepted` (built in the admission path) gains
+`/secret`, ownership or an inactive principal never write it; an `on_turn_pre` guard refuses inside `run_turn`, AFTER this write, so a guard-refused first message still records the kind: the kind describes the conversation, not the message, and only moves toward group). `Accepted` (built in the admission path) gains
 `conversation_kind: i32` (the raw proto value) and `native_message_id: String`. One statement:
 
 ```sql
@@ -565,3 +565,4 @@ Applied after gaps 1-6 merged (base `c613d266`), from the staleness audit. Later
 | A23 | 7.5, 10.1 | Reader locations; handle resolution needs no change | `conversation.rs`, `attachment_handle.rs` |
 | A24 | 7.4, 10.3 | Group, output-bound and notice rows never targets; convergence bound unchanged | `task_group.rs`, `hook_notice` |
 | A25 | 16 | Existing named tests verified; new tests from A1, A3, A4, A7, A8, A9 and erase-vs-retract added | `context_window.rs`, `attachments_turn.rs` |
+| A26 | 4.4 | Kind recorded at `run_accepted`, before guards; a guard-refused first message still records it (controller sign-off) | plan ruling 5 |
