@@ -610,7 +610,7 @@ pub async fn erase_user_route(
         conversations_erased, services_removed, secrets_removed,
         native_identity_scrubbed = c.native_identity_scrubbed, schedules_removed = c.schedules_removed,
         tasks_scrubbed = c.tasks_scrubbed, role_bindings_removed = c.role_bindings_removed,
-        "admin user erase"
+        task_groups_removed = c.task_groups_removed, "admin user erase"
     );
     Ok(Json(serde_json::json!({
         "conversations_erased": conversations_erased,

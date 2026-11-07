@@ -660,3 +660,70 @@ async fn conversation_erase_nulls_the_progress_note_and_keeps_its_time() {
             .unwrap();
     assert_eq!((note, kept_time), (None, true));
 }
+
+use kubeclaw_store::conversation::ConversationId;
+use kubeclaw_store::task::TaskId;
+use kubeclaw_store::task_group::{self, JoinOutcome};
+
+async fn group_for(pool: &PgPool, instance: &str, conv_ref: &str, conv: Uuid, keys: [&str; 2]) -> (Uuid, [TaskId; 2]) {
+    let a = insert_task(pool, keys[0], instance, conv_ref, Some(conv), "running").await;
+    let b = insert_task(pool, keys[1], instance, conv_ref, Some(conv), "completed").await;
+    let ids = [TaskId(a), TaskId(b)];
+    let out = task_group::join_group(pool, PrincipalId(ANONYMOUS_PRINCIPAL), instance, conv_ref, ConversationId(conv), &ids, 3600)
+        .await
+        .unwrap();
+    let JoinOutcome::Joined { group } = out else { panic!("{out:?}") };
+    (group, ids)
+}
+
+#[tokio::test]
+async fn conversation_erase_leaves_no_task_group_row_or_ref_copy_and_spares_other_conversations() {
+    let (pool, _c) = db().await;
+    insert_channel(&pool, "chan-a").await;
+    let (conv, _) = conv_with_attachment(&pool, "chan-a", REF, b"x").await;
+    let (other, _) = conv_with_attachment(&pool, "chan-a", "other-room", b"y").await;
+    let (g, ids) = group_for(&pool, "chan-a", REF, conv, ["g-a", "g-b"]).await;
+    let (g_other, other_ids) = group_for(&pool, "chan-a", "other-room", other, ["o-a", "o-b"]).await;
+    // a second group whose conversation_id is ANOTHER conversation but whose ref copy names the erased one: the ref form catches it
+    sqlx::query("UPDATE task_group SET conversation_id = $2, conversation_ref = $3 WHERE id = $1")
+        .bind(g_other)
+        .bind(other)
+        .bind(REF)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let counts = erase(&pool, "chan-a", REF).await.unwrap().unwrap();
+    assert_eq!(counts.task_groups_removed, 2, "the group of the conversation and the group carrying its ref copy");
+    assert_eq!(count(&pool, &format!("SELECT count(*) FROM task_group WHERE id IN ('{g}', '{g_other}')")).await, 0);
+    assert_eq!(
+        count(&pool, &format!("SELECT count(*) FROM task_group WHERE conversation_ref = '{REF}'")).await,
+        0,
+        "no ref copy remains"
+    );
+    for id in ids.iter().chain(other_ids.iter()) {
+        let gid: Option<Uuid> = sqlx::query_scalar("SELECT group_id FROM task WHERE id = $1").bind(id.0).fetch_one(&pool).await.unwrap();
+        assert_eq!(gid, None, "members leave their group");
+    }
+    // positive control: a group in ANOTHER conversation (a different ref and conversation id) survives the erase above
+    let third = conv_with_attachment(&pool, "chan-a", "third-room", b"z").await.0;
+    let (g_third, third_ids) = group_for(&pool, "chan-a", "third-room", third, ["t-a", "t-b"]).await;
+    assert_eq!(erase(&pool, "chan-a", "other-room").await.unwrap().unwrap().task_groups_removed, 0);
+    assert_eq!(count(&pool, &format!("SELECT count(*) FROM task_group WHERE id = '{g_third}'")).await, 1, "unrelated group survives");
+    let gid: Option<Uuid> = sqlx::query_scalar("SELECT group_id FROM task WHERE id = $1").bind(third_ids[0].0).fetch_one(&pool).await.unwrap();
+    assert_eq!(gid, Some(g_third), "its members stay grouped");
+}
+
+#[tokio::test]
+async fn plain_conversation_delete_cascades_the_group_and_cancels_running_members() {
+    let (pool, _c) = db().await;
+    insert_channel(&pool, "chan-a").await;
+    let (conv, _) = conv_with_attachment(&pool, "chan-a", REF, b"x").await;
+    let (g, ids) = group_for(&pool, "chan-a", REF, conv, ["p-a", "p-b"]).await;
+    sqlx::query("DELETE FROM conversation WHERE id = $1").bind(conv).execute(&pool).await.unwrap();
+    assert_eq!(count(&pool, &format!("SELECT count(*) FROM task_group WHERE id = '{g}'")).await, 0);
+    let (status, gid, cid): (String, Option<Uuid>, Option<Uuid>) =
+        sqlx::query_as("SELECT status, group_id, conversation_id FROM task WHERE id = $1").bind(ids[0].0).fetch_one(&pool).await.unwrap();
+    assert_eq!((status.as_str(), gid, cid), ("cancelled", None, None), "the conversation_cancels_tasks trigger still runs");
+    let completed_gid: Option<Uuid> = sqlx::query_scalar("SELECT group_id FROM task WHERE id = $1").bind(ids[1].0).fetch_one(&pool).await.unwrap();
+    assert_eq!(completed_gid, None, "the completed member leaves the deleted group too");
+}

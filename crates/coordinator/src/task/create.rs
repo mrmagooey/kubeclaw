@@ -81,7 +81,7 @@ pub async fn attach_task(
     match run(deps, ctx, capability, parsed, origin_tool).await {
         Ok(Attach::Started(row)) => append_text(
             result,
-            format!("task {} started: {}", row.id.0, row.description),
+            format!("task {} started: {}{}", row.id.0, row.description, super::JOIN_HINT),
         ),
         Ok(Attach::Existing(row)) => append_text(
             result,

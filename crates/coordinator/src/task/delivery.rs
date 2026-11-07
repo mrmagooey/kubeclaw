@@ -6,7 +6,7 @@
 //! would actually run.
 
 use super::{
-    audit_task, delivery_resource, task_header, truncation_marker, JOB_TIMEOUT_RESULT_TEXT,
+    audit_task, delivery_resource, group_header, task_header, truncation_marker, JOB_TIMEOUT_RESULT_TEXT,
     MODEL_RESULT_MAX_CHARS, TASK_RESULT_TOOL, TASK_TIMEOUT_RESULT_TEXT, TASK_UNDELIVERABLE_CODE,
     TASK_UNDELIVERABLE_MESSAGE,
 };
@@ -14,19 +14,21 @@ use crate::ids::{ConversationId, TurnId};
 use crate::quota::{self, QuotaDecision, QuotaKind};
 use crate::turn::control::{Admission, Owner, SlotGuard, SlotKey};
 use crate::turn::{
-    hooks, rich, FinishedInjection, FlipPlan, OutputPreview, TaskInjection, TurnContext, TurnDeps,
+    hooks, rich, FinishedInjection, FinishedMember, FlipPlan, OutputPreview, TaskInjection, TurnContext, TurnDeps,
 };
 use kubeclaw_proto::channel::AttachmentRef;
 use chrono::{DateTime, Utc};
 use futures::FutureExt;
 use kubeclaw_policy::{AuthzRequest, Decision, ResourceRef, Verb};
-use kubeclaw_store::task::{self, TaskId, TaskRow, TaskStatus};
-use kubeclaw_store::ChannelInstanceId;
+use kubeclaw_store::task::{self, DeliveryStatus, TaskId, TaskRow, TaskStatus};
+use kubeclaw_store::task_group::{self, GroupRow};
+use kubeclaw_store::{ChannelInstanceId, PrincipalId};
 use serde_json::json;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 pub const DELIVERY_BATCH: i64 = 20;
+pub const GROUP_BATCH: i64 = DELIVERY_BATCH;
 pub const MAX_DELIVERY_ATTEMPTS: i32 = 50;
 /// How long a just-started follow-up keeps its row out of the queue (it defers the row itself if it fails first).
 pub const DELIVERY_LEASE_SECS: i64 = 600;
@@ -46,6 +48,8 @@ pub enum DeliveryOutcome {
     Refused(&'static str),
     /// The 24 h / 50 attempt cap: undeliverable, and one generic notice if the conversation still exists.
     GaveUp,
+    /// A group with no included member left (all cancelled, refused or left): no follow-up, no quota spend.
+    Empty,
 }
 
 /// `toolu_task_<32 lowercase hex of the task id>`.
@@ -105,7 +109,7 @@ pub fn output_ref(o: &OutputPreview) -> AttachmentRef {
 
 /// `task_output::load_output`, then the blob's first bytes (never the whole blob) and its stored mime. A missing blob is a warning,
 /// not a failure: the task is delivered without its output and the flip still clears the columns.
-async fn load_output_preview(
+pub(crate) async fn load_output_preview(
     pool: &sqlx::PgPool,
     id: TaskId,
     instance: &str,
@@ -136,18 +140,38 @@ async fn load_output_preview(
     }))
 }
 
-/// The first `MODEL_RESULT_MAX_CHARS` CHARACTERS (never bytes, never inside a character); the rest becomes
+/// `(status word, typed failure, core_text)` of a deliverable row; an `Err` for a row that is running or cancelled.
+fn injection_parts(row: &TaskRow) -> anyhow::Result<(&'static str, Option<crate::turn::failure::FailureCode>, bool)> {
+    use crate::turn::failure::FailureCode;
+    let failure = match (row.status, row.source.as_str()) {
+        (TaskStatus::TimedOut, _) => Some(FailureCode::ToolTimedOut),
+        (TaskStatus::Failed, "job") => Some(FailureCode::ToolError),
+        (TaskStatus::Failed, _) => Some(FailureCode::CapabilityError),
+        _ => None,
+    };
+    match row.status {
+        TaskStatus::TimedOut => Ok(("timed_out", failure, true)),
+        TaskStatus::Completed => Ok(("completed", failure, false)),
+        TaskStatus::Failed => Ok(("failed", failure, false)),
+        other => anyhow::bail!("task {} is {other:?}: nothing to deliver", row.id.0),
+    }
+}
+
+/// The fixed core result of a timed-out row (never guarded).
+fn timeout_raw(row: &TaskRow) -> serde_json::Value {
+    let text = if row.source == "job" { JOB_TIMEOUT_RESULT_TEXT } else { TASK_TIMEOUT_RESULT_TEXT };
+    json!({"content": [{"type": "text", "text": text}], "isError": true})
+}
+
+/// The first `cap` CHARACTERS (never bytes, never inside a character); the rest becomes
 /// `truncation_marker(n)`, which is not counted against the limit.
-pub fn truncate_model_text(text: &str) -> String {
+pub fn truncate_model_text(text: &str, cap: usize) -> String {
     let total = text.chars().count();
-    if total <= MODEL_RESULT_MAX_CHARS {
+    if total <= cap {
         return text.to_string();
     }
-    let kept: String = text.chars().take(MODEL_RESULT_MAX_CHARS).collect();
-    format!(
-        "{kept}{}",
-        truncation_marker(total - MODEL_RESULT_MAX_CHARS)
-    )
+    let kept: String = text.chars().take(cap).collect();
+    format!("{kept}{}", truncation_marker(total - cap))
 }
 
 /// The follow-up turn's input for a pending row (spec §9.1-§9.2). Pure: no database. Takes the row BY VALUE and
@@ -155,42 +179,18 @@ pub fn truncate_model_text(text: &str) -> String {
 /// injected (not a deliverable status, or its content is absent/already gone): the worker defers, it never
 /// invents an empty result.
 pub fn build_injection(mut row: TaskRow) -> anyhow::Result<TaskInjection> {
-    let timeout_text = if row.source == "job" {
-        JOB_TIMEOUT_RESULT_TEXT
+    let (status, failure, core_text) = injection_parts(&row)?;
+    let raw = if core_text {
+        timeout_raw(&row)
     } else {
-        TASK_TIMEOUT_RESULT_TEXT
-    };
-    let failure = match (row.status, row.source.as_str()) {
-        (TaskStatus::TimedOut, _) => Some(crate::turn::failure::FailureCode::ToolTimedOut),
-        (TaskStatus::Failed, "job") => Some(crate::turn::failure::FailureCode::ToolError),
-        (TaskStatus::Failed, _) => Some(crate::turn::failure::FailureCode::CapabilityError),
-        _ => None,
-    };
-    let (status, raw, core_text) = match row.status {
-        TaskStatus::TimedOut => (
-            "timed_out",
-            json!({"content": [{"type": "text", "text": timeout_text}], "isError": true}),
-            true,
-        ),
-        TaskStatus::Completed | TaskStatus::Failed => {
-            let content = row.result_content.take().ok_or_else(|| {
-                anyhow::anyhow!("task {} has no result content to deliver", row.id.0)
-            })?;
-            let is_error = row
-                .result_is_error
-                .ok_or_else(|| anyhow::anyhow!("task {} has no result flag", row.id.0))?;
-            let word = if row.status == TaskStatus::Failed {
-                "failed"
-            } else {
-                "completed"
-            };
-            (
-                word,
-                json!({"content": content, "isError": is_error}),
-                false,
-            )
-        }
-        other => anyhow::bail!("task {} is {other:?}: nothing to deliver", row.id.0),
+        let content = row
+            .result_content
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("task {} has no result content to deliver", row.id.0))?;
+        let is_error = row
+            .result_is_error
+            .ok_or_else(|| anyhow::anyhow!("task {} has no result flag", row.id.0))?;
+        json!({"content": content, "isError": is_error})
     };
     Ok(TaskInjection {
         task_id: row.id,
@@ -201,66 +201,158 @@ pub fn build_injection(mut row: TaskRow) -> anyhow::Result<TaskInjection> {
         core_text,
         failure,
         output: None,
+        lazy_raw: false,
+        raw_is_error: false,
+        lazy_output: None,
     })
 }
 
-/// The in-turn half (spec 6.3), after the guard's verdict: apply it, then AUDIENCE FIRST (G3: user-only blocks become
-/// placeholders, model text stays, binaries and links land in the rich state), TRUNCATE SECOND, then frame (the header is
-/// not part of the budget). Nothing is staged for a withheld result.
+/// A group member's injection from its METADATA row (no content): completed and failed members load their content in the turn body
+/// (`lazy_raw`, `raw` is Null); a timed-out member carries the fixed timeout text eagerly; a Job member names the instance its
+/// output preview is read from.
+pub fn build_group_injection(row: &TaskRow) -> anyhow::Result<TaskInjection> {
+    let (status, failure, core_text) = injection_parts(row)?;
+    let (raw, lazy_raw, raw_is_error) = if core_text {
+        (timeout_raw(row), false, true)
+    } else {
+        let is_error = row
+            .result_is_error
+            .ok_or_else(|| anyhow::anyhow!("task {} has no result flag", row.id.0))?;
+        (serde_json::Value::Null, true, is_error)
+    };
+    Ok(TaskInjection {
+        task_id: row.id,
+        tool_use_id: tool_use_id(row.id),
+        tool: row.capability.clone(),
+        header: task_header(&row.id.0.to_string(), &row.source, &row.capability, status),
+        raw,
+        core_text,
+        failure,
+        output: None,
+        lazy_raw,
+        raw_is_error,
+        lazy_output: (row.source == "job").then(|| row.channel_instance.clone()),
+    })
+}
+
+/// Fills a group member's content and output preview in the turn body, ONE member at a time (spec 4.6 item 1): the queue read is
+/// metadata only, so the group never holds more than one raw result. A completed or failed member whose content is gone is an `Err`
+/// that fails the turn BEFORE anything is persisted: the group stays open, the retry re-injects every member.
+pub(crate) async fn load_lazy(deps: &TurnDeps, inj: &mut TaskInjection) -> anyhow::Result<()> {
+    if inj.lazy_raw {
+        let content = task::load_result_content(&deps.pool, inj.task_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("task {} has no result content to deliver", inj.task_id.0))?;
+        inj.raw = json!({"content": content, "isError": inj.raw_is_error});
+        inj.lazy_raw = false;
+    }
+    if let Some(instance) = inj.lazy_output.take() {
+        // Only a Job has an output (the table CHECK); a failed or timed-out member attaches it as a failed run (D17).
+        inj.output = load_output_preview(&deps.pool, inj.task_id, &instance, inj.failure.is_some()).await?;
+    }
+    Ok(())
+}
+
+/// The group header line goes INSIDE the first member's `tool_result` text (never a separate block: the provider pairs every
+/// `tool_use` with one `tool_result`), in front of that member's own task header.
+pub(crate) fn prefix_group_header(tool_content: &mut serde_json::Value, header: &str) {
+    if let Some(text) = tool_content.get_mut(0).and_then(|b| b.get_mut("content")) {
+        if let Some(s) = text.as_str() {
+            *text = serde_json::Value::String(format!("{header}\n{s}"));
+        }
+    }
+}
+
+/// How a member's text is capped and its output ref is kept (spec 4.6 item 3, 4.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Framing {
+    /// One ungrouped task: the result text and the output preview each keep their own 16 000-character cap; the ref REPLACES the
+    /// bound set (`set_bound`). Byte-identical to the pre-group behaviour.
+    Single,
+    /// A member of a group: the result text is capped at `member_cap` characters first, then the preview is clipped to what is left
+    /// (saturating); the ref is appended (`push_bound`: distinct, the first ten).
+    Group { member_cap: usize },
+}
+
+fn clip_chars(s: &str, n: usize) -> &str {
+    match s.char_indices().nth(n) {
+        Some((i, _)) => &s[..i],
+        None => s,
+    }
+}
+
+/// The in-turn half (spec 6.3), after the guard's verdict, for ONE member into the turn's SHARED rich state: apply the verdict,
+/// AUDIENCE FIRST (user-only blocks become placeholders, binaries and links land in `state`), TRUNCATE SECOND at the framing's cap,
+/// then frame (the header is not part of the budget). Nothing is staged for a withheld result. D15 per member: a verdict other
+/// than pass suppresses THIS member's output (no block, no ref, no binding) and an unreadable blob has nothing to show; either way
+/// the flip still compares and clears the columns.
+pub fn finish_member(
+    inj: TaskInjection,
+    images_enabled: bool,
+    verdict: hooks::ToolResultVerdict,
+    state: &mut rich::TurnRichState,
+    framing: Framing,
+) -> FinishedMember {
+    let TaskInjection { task_id, tool_use_id: id, header, raw, output, .. } = inj;
+    let pass = matches!(verdict, hooks::ToolResultVerdict::Pass);
+    let raw = hooks::apply_verdict(raw, verdict);
+    let normalized = rich::normalize_tool_content(&id, &raw, state, images_enabled);
+    // The raw result (up to 16 MiB) is not needed past this point: free it before the truncation copy is made.
+    drop(raw);
+    let (cap, grouped) = match framing {
+        Framing::Single => (MODEL_RESULT_MAX_CHARS, false),
+        Framing::Group { member_cap } => (member_cap, true),
+    };
+    let result_chars = normalized.text.chars().count().min(cap);
+    let (block, flip) = match output {
+        None => (None, None),
+        Some(mut o) => {
+            let usable = pass && o.text.is_some();
+            if usable {
+                if grouped {
+                    if let Some(t) = o.text.as_mut() {
+                        let clipped = clip_chars(t, cap.saturating_sub(result_chars)).to_string();
+                        *t = clipped;
+                    }
+                    let _ = state.push_bound(output_ref(&o));
+                } else {
+                    state.set_bound(vec![output_ref(&o)]);
+                }
+            }
+            (
+                usable.then(|| output_block(&o)).flatten(),
+                Some(FlipPlan { sha256: o.sha256, bind: usable }),
+            )
+        }
+    };
+    let result_text = truncate_model_text(&normalized.text, cap);
+    let framed = match block {
+        Some(b) => format!("{header}\n{b}\n{result_text}"),
+        None => format!("{header}\n{result_text}"),
+    };
+    FinishedMember {
+        assistant_content: json!([{
+            "type": "tool_use", "id": id, "name": TASK_RESULT_TOOL,
+            "input": {"task_id": task_id.0.to_string()},
+        }]),
+        tool_content: json!([crate::turn::tool_result_block(&id, &framed, normalized.is_error)]),
+        output: flip,
+    }
+}
+
+/// `finish_member` for one ungrouped task with its own fresh state (the single-task unit tests and any one-shot caller).
 pub fn finish_injection(
     inj: TaskInjection,
     images_enabled: bool,
     verdict: hooks::ToolResultVerdict,
 ) -> FinishedInjection {
-    let TaskInjection {
-        task_id,
-        tool_use_id: id,
-        header,
-        raw,
-        output,
-        ..
-    } = inj;
-    let pass = matches!(verdict, hooks::ToolResultVerdict::Pass);
-    let raw = hooks::apply_verdict(raw, verdict);
     let mut state = rich::TurnRichState::default();
-    let normalized = rich::normalize_tool_content(&id, &raw, &mut state, images_enabled);
-    // The raw result (up to 16 MiB) is not needed past this point: free it before the truncation copy is made.
-    drop(raw);
-    // D15: a verdict other than pass suppresses the output (no block, no ref, no binding) and an unreadable blob has nothing to
-    // show; either way the flip still compares and clears the columns.
-    let (block, flip) = match output {
-        None => (None, None),
-        Some(o) => {
-            let usable = pass && o.text.is_some();
-            if usable {
-                state.set_bound(vec![output_ref(&o)]);
-            }
-            (
-                usable.then(|| output_block(&o)).flatten(),
-                Some(FlipPlan {
-                    sha256: o.sha256,
-                    bind: usable,
-                }),
-            )
-        }
-    };
-    let result_text = truncate_model_text(&normalized.text);
-    let framed = match block {
-        Some(b) => format!("{header}\n{b}\n{result_text}"),
-        None => format!("{header}\n{result_text}"),
-    };
+    let m = finish_member(inj, images_enabled, verdict, &mut state, Framing::Single);
     FinishedInjection {
-        assistant_content: json!([{
-            "type": "tool_use", "id": id, "name": TASK_RESULT_TOOL,
-            "input": {"task_id": task_id.0.to_string()},
-        }]),
-        tool_content: json!([crate::turn::tool_result_block(
-            &id,
-            &framed,
-            normalized.is_error
-        )]),
+        assistant_content: m.assistant_content,
+        tool_content: m.tool_content,
         rich: state,
-        output: flip,
+        output: m.output,
     }
 }
 
@@ -277,45 +369,94 @@ struct FollowUp {
     _slot: SlotGuard,
 }
 
-pub async fn deliver_pending(
-    deps: &Arc<TurnDeps>,
-    now: DateTime<Utc>,
-) -> anyhow::Result<Vec<(TaskId, DeliveryOutcome)>> {
-    deliver_inner(deps, now).await.map(|(outcomes, _)| outcomes)
+struct Pass {
+    rows: Vec<(TaskId, DeliveryOutcome)>,
+    groups: Vec<(uuid::Uuid, DeliveryOutcome)>,
+    turns: Vec<tokio::task::JoinHandle<()>>,
+}
+
+pub async fn deliver_pending(deps: &Arc<TurnDeps>, now: DateTime<Utc>) -> anyhow::Result<Vec<(TaskId, DeliveryOutcome)>> {
+    deliver_inner(deps, now).await.map(|p| p.rows)
 }
 
 /// `deliver_pending` that also awaits the follow-ups it started (tests).
 #[doc(hidden)]
-pub async fn deliver_pending_and_wait(
-    deps: &Arc<TurnDeps>,
-    now: DateTime<Utc>,
-) -> anyhow::Result<Vec<(TaskId, DeliveryOutcome)>> {
-    let (outcomes, turns) = deliver_inner(deps, now).await?;
-    for turn in turns {
-        let _ = turn.await;
-    }
-    Ok(outcomes)
+pub async fn deliver_pending_and_wait(deps: &Arc<TurnDeps>, now: DateTime<Utc>) -> anyhow::Result<Vec<(TaskId, DeliveryOutcome)>> {
+    deliver_pending_and_wait_groups(deps, now).await.map(|(rows, _)| rows)
 }
 
-async fn deliver_inner(
+/// One pass WITHOUT awaiting the follow-ups it started (tests that must observe the slot held by a parked turn).
+#[doc(hidden)]
+pub async fn deliver_pending_collect(
     deps: &Arc<TurnDeps>,
     now: DateTime<Utc>,
 ) -> anyhow::Result<(
     Vec<(TaskId, DeliveryOutcome)>,
+    Vec<(uuid::Uuid, DeliveryOutcome)>,
     Vec<tokio::task::JoinHandle<()>>,
 )> {
+    let pass = deliver_inner(deps, now).await?;
+    Ok((pass.rows, pass.groups, pass.turns))
+}
+
+/// `deliver_pending_and_wait` that also reports the group outcomes (tests).
+#[doc(hidden)]
+pub async fn deliver_pending_and_wait_groups(
+    deps: &Arc<TurnDeps>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<(Vec<(TaskId, DeliveryOutcome)>, Vec<(uuid::Uuid, DeliveryOutcome)>)> {
+    let (rows, groups, turns) = deliver_pending_collect(deps, now).await?;
+    for turn in turns {
+        let _ = turn.await;
+    }
+    Ok((rows, groups))
+}
+
+async fn deliver_inner(deps: &Arc<TurnDeps>, now: DateTime<Utc>) -> anyhow::Result<Pass> {
+    let mut pass = Pass { rows: Vec::new(), groups: Vec::new(), turns: Vec::new() };
+    // The GROUP pass runs first (spec 4.4): readiness and detach, then the due groups. A failed group read is logged and the pass
+    // moves on: it must never stop the ungrouped per-row deliveries of this tick (the next tick retries the groups).
+    match task_group::mark_ready_groups(&deps.pool, GROUP_BATCH).await {
+        Ok(readied) if !readied.is_empty() => tracing::info!(groups = readied.len(), "task groups ready"),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = ?e, "marking task groups ready failed; continuing with the delivery pass"),
+    }
+    let due = task_group::due_groups(&deps.pool, GROUP_BATCH).await.unwrap_or_else(|e| {
+        tracing::warn!(error = ?e, "listing due task groups failed; continuing with the delivery pass");
+        Vec::new()
+    });
+    for group in due {
+        let gid = group.id;
+        // One bad group must never stop the rest of the batch; every failure is logged with its group id and COUNTS as an attempt.
+        match attempt_group(deps, group, now).await {
+            Ok(GroupAttempt::Done(outcome)) => {
+                if outcome != DeliveryOutcome::Deferred {
+                    tracing::info!(group = %gid, outcome = ?outcome, "task group delivery");
+                }
+                pass.groups.push((gid, outcome));
+            }
+            Ok(GroupAttempt::Run(run)) => {
+                pass.turns.push(tokio::spawn(run_group_followup(deps.clone(), *run)));
+                pass.groups.push((gid, DeliveryOutcome::Started));
+            }
+            Err(e) => {
+                tracing::error!(group = %gid, error = ?e, "task group delivery attempt failed; deferring the group with backoff");
+                if let Err(e2) = task_group::defer_group(&deps.pool, gid).await {
+                    tracing::error!(group = %gid, error = ?e2, "deferring a failed task group delivery attempt failed");
+                }
+            }
+        }
+    }
     // A failed read is an Err (logged by the tick), never "no rows".
     let due = task::pending_deliveries(&deps.pool, DELIVERY_BATCH).await?;
-    let mut results = Vec::with_capacity(due.len());
-    let mut turns = Vec::new();
     for row in due {
         let id = row.id;
         // One bad row must never stop the rest of the batch; every failure is logged with its task id.
         match attempt(deps, row, now).await {
-            Ok(Attempt::Done(outcome)) => results.push((id, outcome)),
+            Ok(Attempt::Done(outcome)) => pass.rows.push((id, outcome)),
             Ok(Attempt::Run(run)) => {
-                turns.push(tokio::spawn(run_followup(deps.clone(), *run)));
-                results.push((id, DeliveryOutcome::Started));
+                pass.turns.push(tokio::spawn(run_followup(deps.clone(), *run)));
+                pass.rows.push((id, DeliveryOutcome::Started));
             }
             Err(e) => {
                 tracing::error!(task = %id.0, error = ?e, "task delivery attempt failed; deferring the row with backoff");
@@ -327,7 +468,7 @@ async fn deliver_inner(
             }
         }
     }
-    Ok((results, turns))
+    Ok(pass)
 }
 
 pub(crate) async fn channel_exists(pool: &sqlx::PgPool, id: &str) -> anyhow::Result<bool> {
@@ -339,38 +480,28 @@ pub(crate) async fn channel_exists(pool: &sqlx::PgPool, id: &str) -> anyhow::Res
     )
 }
 
-async fn end_undeliverable(
-    deps: &TurnDeps,
-    row: &TaskRow,
-    reason: &'static str,
-) -> anyhow::Result<Attempt> {
-    if task::mark_undeliverable(&deps.pool, row.id, reason).await? {
-        audit_task(
-            &deps.pool,
-            row,
-            "deny",
-            &format!("task result undeliverable: {reason}"),
-        )
-        .await;
+async fn refuse_member(deps: &TurnDeps, row: &TaskRow, reason: &'static str) -> anyhow::Result<()> {
+    // NO notice to the channel: access was lost, so the channel learns nothing (spec D8).
+    if task::mark_refused(&deps.pool, row.id, reason).await? {
+        audit_task(&deps.pool, row, "deny", &format!("task result refused: {reason}")).await;
     }
+    Ok(())
+}
+
+async fn undeliver_member(deps: &TurnDeps, row: &TaskRow, reason: &'static str) -> anyhow::Result<()> {
+    if task::mark_undeliverable(&deps.pool, row.id, reason).await? {
+        audit_task(&deps.pool, row, "deny", &format!("task result undeliverable: {reason}")).await;
+    }
+    Ok(())
+}
+
+async fn end_undeliverable(deps: &TurnDeps, row: &TaskRow, reason: &'static str) -> anyhow::Result<Attempt> {
+    undeliver_member(deps, row, reason).await?;
     Ok(Attempt::Done(DeliveryOutcome::Undeliverable(reason)))
 }
 
-async fn end_refused(
-    deps: &TurnDeps,
-    row: &TaskRow,
-    reason: &'static str,
-) -> anyhow::Result<Attempt> {
-    // NO notice to the channel: access was lost, so the channel learns nothing (spec D8).
-    if task::mark_refused(&deps.pool, row.id, reason).await? {
-        audit_task(
-            &deps.pool,
-            row,
-            "deny",
-            &format!("task result refused: {reason}"),
-        )
-        .await;
-    }
+async fn end_refused(deps: &TurnDeps, row: &TaskRow, reason: &'static str) -> anyhow::Result<Attempt> {
+    refuse_member(deps, row, reason).await?;
     Ok(Attempt::Done(DeliveryOutcome::Refused(reason)))
 }
 
@@ -553,7 +684,7 @@ async fn run_followup(deps: Arc<TurnDeps>, f: FollowUp) {
         // Bound before the turn's first `send_*`, like a scheduled turn: an originated turn has no wire connection.
         deps.outbound
             .bind_turn(&ctx.turn_id.0, &ctx.channel_instance);
-        let outcome = crate::turn::run_followup_turn(&deps, ctx, injection).await?;
+        let outcome = crate::turn::run_followup_turn(&deps, ctx, vec![injection]).await?;
         // `attempt` checked for a live session, and the registry never forgets an instance, so `UnknownInstance` here
         // is a wiring bug. The injection is already committed (the row is `delivered` and a retry would be a second
         // LLM call), so it cannot be turned into a deferral: make it loud instead of silent.
@@ -610,6 +741,219 @@ async fn run_followup(deps: Arc<TurnDeps>, f: FollowUp) {
         Err(e) => {
             tracing::error!(task = %id.0, error = ?e, "re-reading a task after its follow-up failed")
         }
+    }
+}
+
+enum GroupAttempt {
+    Done(DeliveryOutcome),
+    Run(Box<GroupFollowUp>),
+}
+
+/// Everything a started GROUP follow-up needs, owned so it can move into a spawned task. Dropping it releases the slot.
+struct GroupFollowUp {
+    ctx: TurnContext,
+    group: GroupRow,
+    /// The included members, metadata only, in creation order.
+    members: Vec<TaskRow>,
+    header: String,
+    _slot: SlotGuard,
+}
+
+async fn defer_group_attempt(deps: &TurnDeps, group: &GroupRow) -> anyhow::Result<GroupAttempt> {
+    if let Some(attempts) = task_group::defer_group(&deps.pool, group.id).await? {
+        if attempts == 1 {
+            tracing::info!(group = %group.id, "task group delivery deferred (conversation busy, no session or quota); retrying with backoff");
+        }
+    }
+    Ok(GroupAttempt::Done(DeliveryOutcome::Deferred))
+}
+
+async fn end_group_refused(deps: &TurnDeps, group: &GroupRow, included: &[TaskRow], reason: &'static str) -> anyhow::Result<GroupAttempt> {
+    for row in included {
+        refuse_member(deps, row, reason).await?;
+    }
+    task_group::end_group(&deps.pool, group.id, "refused").await?;
+    Ok(GroupAttempt::Done(DeliveryOutcome::Refused(reason)))
+}
+
+/// `attempt` at group level (spec 4.5, THE ORDER): the first matching step wins. Every member-level end is the per-row statement
+/// and audit string; there is no group-level audit row.
+async fn attempt_group(deps: &TurnDeps, group: GroupRow, now: DateTime<Utc>) -> anyhow::Result<GroupAttempt> {
+    let principal = PrincipalId(group.principal);
+    let members = task_group::group_members(&deps.pool, group.id).await?;
+    let cancelled: Vec<TaskId> = members.iter().filter(|m| m.status == TaskStatus::Cancelled).map(|m| m.id).collect();
+    let included: Vec<TaskRow> = members.into_iter().filter(|m| m.delivery == DeliveryStatus::Pending).collect();
+    // 1. Nothing to deliver: checked BEFORE every gate, so a group of cancelled members never sits deferring for a session or a quota.
+    if included.is_empty() {
+        task_group::end_group(&deps.pool, group.id, "empty").await?;
+        return Ok(GroupAttempt::Done(DeliveryOutcome::Empty));
+    }
+    // 2. The principal must still be active, before anything is sent (no notice: access was lost).
+    if !task::principal_is_active(&deps.pool, principal).await? {
+        return end_group_refused(deps, &group, &included, "principal_disabled").await;
+    }
+    // 3. Give up? The clock starts at `ready_at`, not at creation.
+    let age = now - group.ready_at.unwrap_or(now);
+    if age > MAX_DELIVERY_AGE || group.delivery_attempts >= MAX_DELIVERY_ATTEMPTS {
+        for row in &included {
+            if task::mark_undeliverable(&deps.pool, row.id, "deferred_too_long").await? {
+                audit_task(&deps.pool, row, "deny", "task result undeliverable: deferred too long").await;
+            }
+        }
+        // ONE generic notice, only if the group transition was ours and the channel still exists; claimed on the first member.
+        if task_group::end_group(&deps.pool, group.id, "undeliverable").await?
+            && channel_exists(&deps.pool, &group.channel_instance_id).await?
+        {
+            send_notice(deps, &included[0]).await;
+        }
+        return Ok(GroupAttempt::Done(DeliveryOutcome::GaveUp));
+    }
+    // 4. Gone? (audited per member, no notice). A conversation-gone variant is unreachable: the group cascades with its conversation.
+    if !channel_exists(&deps.pool, &group.channel_instance_id).await? {
+        for row in &included {
+            undeliver_member(deps, row, "channel_gone").await?;
+        }
+        task_group::end_group(&deps.pool, group.id, "undeliverable").await?;
+        return Ok(GroupAttempt::Done(DeliveryOutcome::Undeliverable("channel_gone")));
+    }
+    // 5. A live adapter session, then the llm_turn quota peek (one turn for the whole group).
+    if !deps.outbound.has_session(&group.channel_instance_id) {
+        return defer_group_attempt(deps, &group).await;
+    }
+    match quota::would_allow(&deps.pool, &principal, Some(&group.channel_instance_id), QuotaKind::LlmTurn).await {
+        Ok(QuotaDecision::Allow) => {}
+        Ok(QuotaDecision::Exceeded { .. }) => return defer_group_attempt(deps, &group).await,
+        Ok(QuotaDecision::AnonymousDenied) => {
+            tracing::warn!(reason = crate::turn::ANONYMOUS_NO_BUCKET_REASON, group = %group.id, "task group refused: anonymous sender with no llm_turn bucket");
+            return end_group_refused(deps, &group, &included, "anonymous").await;
+        }
+        Err(e) => {
+            tracing::warn!(group = %group.id, error = ?e, "the llm_turn quota peek failed; deferring the group");
+            return defer_group_attempt(deps, &group).await;
+        }
+    }
+    // 6. Try-acquire the conversation (G5a): a running turn or a queue defers; this NEVER waits.
+    let turn_id = TurnId(uuid::Uuid::new_v4().to_string());
+    let Some(slot) = deps.turn_control.try_start(
+        SlotKey::new(&group.channel_instance_id, &group.conversation_ref),
+        Admission { turn_id: turn_id.0.clone(), owner: Owner::new(principal, ""), idempotency_key: None },
+    ) else {
+        return defer_group_attempt(deps, &group).await;
+    };
+    // 7. Authorization per member (audited by `authorize` itself): a deny ends THAT member refused and omits it.
+    let mut authorized = Vec::with_capacity(included.len());
+    for row in included {
+        let decision = deps
+            .policy
+            .authorize(&AuthzRequest {
+                principal,
+                verb: Verb::Invoke,
+                resource: ResourceRef(delivery_resource(&row)),
+                channel: Some(ChannelInstanceId(group.channel_instance_id.clone())),
+                via: None,
+            })
+            .await?;
+        if let Decision::Deny { .. } = decision {
+            refuse_member(deps, &row, "authorization").await?;
+        } else {
+            authorized.push(row);
+        }
+    }
+    if authorized.is_empty() {
+        drop(slot);
+        task_group::end_group(&deps.pool, group.id, "empty").await?;
+        return Ok(GroupAttempt::Done(DeliveryOutcome::Empty));
+    }
+    // 8. Lease the group (a lease is not an attempt). A failed lease means another worker has it: nothing to do.
+    if !task_group::lease_group(&deps.pool, group.id, DELIVERY_LEASE_SECS).await? {
+        drop(slot);
+        return Ok(GroupAttempt::Done(DeliveryOutcome::Deferred));
+    }
+    // 9. Run.
+    let header = group_header(group.id, authorized.len(), group.size, &cancelled);
+    Ok(GroupAttempt::Run(Box::new(GroupFollowUp {
+        ctx: TurnContext {
+            kind: crate::turn::TurnKind::TaskResult,
+            native_identity: None,
+            origin: crate::secrets::resolve::TurnOrigin::not_direct(), // a task follow-up is never DIRECT (spec 5.1)
+            conversation: ConversationId(group.conversation_id),
+            principal,
+            channel_instance: group.channel_instance_id.clone(),
+            conversation_ref: group.conversation_ref.clone(),
+            turn_id,
+        },
+        group,
+        members: authorized,
+        header,
+        _slot: slot,
+    })))
+}
+
+/// The detached half of a group follow-up: contains an error or a panic and always releases the slot. A turn that fails before the
+/// injection committed leaves the group `open` and every included member `pending`: back off (counted) so the retry re-injects ALL.
+async fn run_group_followup(deps: Arc<TurnDeps>, f: GroupFollowUp) {
+    let GroupFollowUp { ctx, group, members, header, _slot } = f;
+    let gid = group.id;
+    let turn_id = ctx.turn_id.0.clone();
+    let ran = AssertUnwindSafe(async {
+        // Metadata-only injections: each member's content and output are loaded by the turn body, one at a time.
+        let injections = members.iter().map(build_group_injection).collect::<anyhow::Result<Vec<_>>>()?;
+        // Bound before the turn's first `send_*`, like a scheduled turn: an originated turn has no wire connection.
+        deps.outbound.bind_turn(&ctx.turn_id.0, &ctx.channel_instance);
+        let outcome = crate::turn::run_group_followup_turn(&deps, ctx, crate::turn::GroupInjection { group_id: gid, header }, injections).await?;
+        if outcome == crate::RouteOutcome::UnknownInstance {
+            tracing::error!(group = %gid, "a task group follow-up reached no channel instance (UnknownInstance) although a session was live at the check");
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .catch_unwind()
+    .await;
+    match ran {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::error!(group = %gid, error = ?e, "a task group follow-up turn failed"),
+        Err(panic) => tracing::error!(
+            group = %gid, panic = %crate::panic_message(&*panic),
+            "PANIC in a task group follow-up turn -- recovered; its conversation slot was released. \
+             This is an operational emergency: investigate the root cause."
+        ),
+    }
+    match task_group::get_group(&deps.pool, gid).await {
+        Ok(Some(g)) if g.status == "open" => {
+            // Cancelled (by the user's /cancel or an admin) before the injection: refuse every still-pending member (audited, no
+            // notice) instead of redelivering after the backoff. Any other failure defers with a counted backoff.
+            let cancelled = kubeclaw_store::audit::turn_was_cancelled(&deps.pool, &turn_id).await.unwrap_or_else(|e| {
+                tracing::error!(group = %gid, error = ?e, "reading whether a task group follow-up was cancelled failed");
+                false
+            });
+            if cancelled {
+                match task_group::group_members(&deps.pool, gid).await {
+                    Ok(rows) => {
+                        let mut all_refused = true;
+                        for row in rows.iter().filter(|r| r.delivery == DeliveryStatus::Pending) {
+                            if let Err(e) = refuse_member(&deps, row, "followup_cancelled").await {
+                                all_refused = false;
+                                tracing::error!(task = %row.id.0, error = ?e, "refusing a cancelled group follow-up member failed");
+                            }
+                        }
+                        // Close the group only once every pending member is refused: a pending member of a closed group is selected
+                        // by neither `pending_deliveries` nor `due_groups`, so its result would never be delivered. An open group is
+                        // retried by the next tick.
+                        if all_refused {
+                            if let Err(e) = task_group::end_group(&deps.pool, gid, "refused").await {
+                                tracing::error!(group = %gid, error = ?e, "refusing a cancelled task group follow-up failed");
+                            }
+                        } else {
+                            tracing::error!(group = %gid, "a cancelled task group follow-up stays open: a member could not be refused; the next tick retries");
+                        }
+                    }
+                    Err(e) => tracing::error!(group = %gid, error = ?e, "reading a cancelled task group's members failed"),
+                }
+            } else if let Err(e) = task_group::defer_group(&deps.pool, gid).await {
+                tracing::error!(group = %gid, error = ?e, "deferring a failed task group follow-up failed");
+            }
+        }
+        Ok(_) => {}
+        Err(e) => tracing::error!(group = %gid, error = ?e, "re-reading a task group after its follow-up failed"),
     }
 }
 
@@ -752,6 +1096,7 @@ mod tests {
         assert!(plain.output.is_none() && plain.rich.bound().is_empty());
     }
     use super::*;
+    use crate::task::member_cap;
     use kubeclaw_store::task::{DeliveryStatus, TaskId};
     use kubeclaw_store::PrincipalId;
     use serde_json::json;
@@ -793,6 +1138,7 @@ mod tests {
             progress_note: None,
             progress_at: None,
             origin_tool: None,
+            group_id: None,
             username: None,
         }
     }
@@ -820,18 +1166,18 @@ mod tests {
     #[test]
     fn truncation_is_at_exactly_16000_characters_never_bytes_and_counts_the_rest() {
         assert_eq!(
-            truncate_model_text(&"a".repeat(16_000)),
+            truncate_model_text(&"a".repeat(16_000), MODEL_RESULT_MAX_CHARS),
             "a".repeat(16_000),
             "exactly the limit is untouched"
         );
-        let t = truncate_model_text(&"a".repeat(16_001));
+        let t = truncate_model_text(&"a".repeat(16_001), MODEL_RESULT_MAX_CHARS);
         assert_eq!(t, format!("{}{}", "a".repeat(16_000), truncation_marker(1)));
         assert!(t.ends_with("\n[truncated: 1 more characters omitted]"));
         // Characters, not bytes: 16 001 two-byte characters keep 16 000 of them and never split one.
-        let m = truncate_model_text(&"é".repeat(16_001));
+        let m = truncate_model_text(&"é".repeat(16_001), MODEL_RESULT_MAX_CHARS);
         assert_eq!(m.chars().take_while(|c| *c == 'é').count(), 16_000);
         assert!(m.ends_with(&truncation_marker(1)));
-        assert_eq!(truncate_model_text("short"), "short");
+        assert_eq!(truncate_model_text("short", MODEL_RESULT_MAX_CHARS), "short");
     }
 
     #[test]
@@ -1100,5 +1446,122 @@ mod tests {
             "capability:echo",
             "an unsafe name falls back to the capability"
         );
+    }
+
+    fn grouped(row: TaskRow, o: Option<OutputPreview>, verdict: hooks::ToolResultVerdict, cap: usize, state: &mut rich::TurnRichState) -> crate::turn::FinishedMember {
+        let mut inj = build_injection(row).unwrap();
+        inj.output = o;
+        finish_member(inj, true, verdict, state, Framing::Group { member_cap: cap })
+    }
+
+    #[test]
+    fn truncate_model_text_cap_boundary_is_in_characters() {
+        for cap in [16_000usize, 12_800, 3_200] {
+            let exact = "\u{1F600}".repeat(cap); // 4-byte characters: bytes are 4x the characters
+            assert_eq!(truncate_model_text(&exact, cap), exact, "cap {cap}: exactly cap characters is untouched");
+            let over = format!("{exact}z");
+            let t = truncate_model_text(&over, cap);
+            assert_eq!(t, format!("{exact}{}", truncation_marker(1)), "cap {cap}: one over keeps cap characters and a marker for 1");
+            assert_eq!(t.chars().count(), cap + truncation_marker(1).chars().count(), "the marker is not counted against the cap");
+        }
+        assert_eq!(truncate_model_text("short", 3_200), "short");
+    }
+
+    #[test]
+    fn preview_and_result_text_share_member_cap() {
+        let o = || preview(Some(&"p".repeat(16_000)), false);
+        // n = 5: cap 12 800; a 2 000-character result leaves 10 800 for the preview
+        let mut state = rich::TurnRichState::default();
+        let done = grouped(
+            job_row(TaskStatus::Completed, json!([{"type": "text", "text": "r".repeat(2_000)}]), false),
+            Some(o()), hooks::ToolResultVerdict::Pass, member_cap(5), &mut state,
+        );
+        let text = done.tool_content[0]["content"].as_str().unwrap();
+        assert!(text.contains("first 10800 characters follow:\n"), "{}", &text[..300]);
+        let body = text.split("follow:\n").nth(1).unwrap();
+        assert_eq!(body.matches('p').count(), 10_800);
+        assert_eq!(body.matches('r').count(), 2_000);
+        assert_eq!(state.bound().len(), 1, "the ref is bound whatever the clip");
+        // a result of 12 800+ characters leaves a 0-character preview block; the ref is still there
+        let mut state = rich::TurnRichState::default();
+        let done = grouped(
+            job_row(TaskStatus::Completed, json!([{"type": "text", "text": "r".repeat(13_000)}]), false),
+            Some(o()), hooks::ToolResultVerdict::Pass, member_cap(5), &mut state,
+        );
+        let text = done.tool_content[0]["content"].as_str().unwrap();
+        assert!(text.contains("first 0 characters follow:\n"), "{}", &text[..300]);
+        let body = text.split("follow:\n").nth(1).unwrap();
+        assert_eq!(body.matches('p').count(), 0, "no preview character after the block line");
+        assert_eq!(
+            body.trim_start_matches('\n').chars().take_while(|c| *c == 'r').count(),
+            12_800,
+            "the result is capped at the member cap, the marker is not counted"
+        );
+        assert_eq!(state.bound().len(), 1);
+        assert_eq!(done.output, Some(FlipPlan { sha256: "ab".repeat(32), bind: true }));
+        // the UNGROUPED path is unchanged: independent caps, the full 16 000-character preview whatever the result length
+        let single = with_output(
+            job_row(TaskStatus::Completed, json!([{"type": "text", "text": "r".repeat(13_000)}]), false),
+            o(), hooks::ToolResultVerdict::Pass,
+        );
+        assert!(single.tool_content[0]["content"].as_str().unwrap().contains("first 16000 characters follow:\n"));
+    }
+
+    #[test]
+    fn group_members_push_distinct_refs_and_a_withheld_member_suppresses_only_itself() {
+        let mut state = rich::TurnRichState::default();
+        let mut p2 = preview(Some("two"), false);
+        p2.sha256 = "cd".repeat(32);
+        let a = grouped(job_row(TaskStatus::Completed, json!([{"type": "text", "text": "a"}]), false), Some(preview(Some("one"), false)), hooks::ToolResultVerdict::Pass, 3_200, &mut state);
+        let b = grouped(job_row(TaskStatus::Completed, json!([{"type": "text", "text": "b"}]), false), Some(p2.clone()), hooks::ToolResultVerdict::Withheld("withheld".into()), 3_200, &mut state);
+        assert_eq!(state.bound().len(), 1, "the withheld member added no ref");
+        assert_eq!(a.output, Some(FlipPlan { sha256: "ab".repeat(32), bind: true }));
+        assert_eq!(b.output, Some(FlipPlan { sha256: "cd".repeat(32), bind: false }), "its flip still compares and clears");
+        let c = grouped(job_row(TaskStatus::Completed, json!([{"type": "text", "text": "c"}]), false), Some(p2), hooks::ToolResultVerdict::Pass, 3_200, &mut state);
+        assert_eq!(state.bound().len(), 2, "the next member's distinct ref is pushed after the first");
+        assert!(c.output.unwrap().bind);
+    }
+
+    #[test]
+    fn finish_injection_is_finish_member_with_a_fresh_state_and_the_single_framing() {
+        let mk = || job_row(TaskStatus::Completed, json!([{"type": "text", "text": "r".repeat(20_000)}]), false);
+        let mut inj = build_injection(mk()).unwrap();
+        inj.output = Some(preview(Some("out"), false));
+        let wrapped = finish_injection(inj, true, hooks::ToolResultVerdict::Pass);
+        let mut inj = build_injection(mk()).unwrap();
+        inj.output = Some(preview(Some("out"), false));
+        let mut state = rich::TurnRichState::default();
+        let direct = finish_member(inj, true, hooks::ToolResultVerdict::Pass, &mut state, Framing::Single);
+        assert_eq!(wrapped.tool_content, direct.tool_content);
+        assert_eq!(wrapped.assistant_content, direct.assistant_content);
+        assert_eq!(wrapped.output, direct.output);
+        assert_eq!(wrapped.rich.bound(), state.bound());
+    }
+
+    #[test]
+    fn build_group_injections_lazy_raw() {
+        let mut completed = job_row(TaskStatus::Completed, json!([{"type": "text", "text": "big"}]), false);
+        completed.result_content = None; // the queue read is metadata only
+        let m = build_group_injection(&completed).unwrap();
+        assert!(m.lazy_raw && m.raw.is_null() && m.output.is_none() && !m.core_text);
+        assert_eq!((m.raw_is_error, m.lazy_output.as_deref()), (false, Some("chan")), "a Job member loads its output in the turn body");
+        assert_eq!(m.tool_use_id, tool_use_id(completed.id));
+        // a failed capability task: lazy content, typed failure, no output load
+        let mut failed = row(TaskStatus::Failed, None, Some(true));
+        failed.result_content = None;
+        let f = build_group_injection(&failed).unwrap();
+        assert!(f.lazy_raw && f.raw_is_error && f.lazy_output.is_none());
+        assert_eq!(f.failure, Some(crate::turn::failure::FailureCode::CapabilityError));
+        // a timed-out member carries its fixed core text eagerly, is never guarded, and a timed-out Job still loads its output
+        let t = build_group_injection(&job_row(TaskStatus::TimedOut, json!([]), true)).unwrap();
+        assert!(!t.lazy_raw && t.core_text && t.lazy_output.is_some());
+        assert_eq!(t.raw["content"][0]["text"], JOB_TIMEOUT_RESULT_TEXT);
+        assert_eq!(t.failure, Some(crate::turn::failure::FailureCode::ToolTimedOut));
+        // a running or cancelled row is not deliverable
+        assert!(build_group_injection(&row(TaskStatus::Running, None, None)).is_err());
+        assert!(build_group_injection(&row(TaskStatus::Cancelled, None, None)).is_err());
+        // the ungrouped constructor is unchanged
+        let u = build_injection(job_row(TaskStatus::Completed, json!([{"type": "text", "text": "r"}]), false)).unwrap();
+        assert!(!u.lazy_raw && !u.raw.is_null() && u.lazy_output.is_none());
     }
 }

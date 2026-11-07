@@ -57,6 +57,7 @@ fn task_json(row: &TaskRow) -> serde_json::Value {
         "deadline_at": row.deadline_at.to_rfc3339(),
         "ended_at": row.ended_at.map(|t| t.to_rfc3339()),
         "delivered_at": row.delivered_at.map(|t| t.to_rfc3339()),
+        "group": row.group_id.map(|g| g.to_string()),
         "cancelled_by": row.cancelled_by,
         "result_is_error": row.result_is_error,
         "result_preview": row.result_preview,

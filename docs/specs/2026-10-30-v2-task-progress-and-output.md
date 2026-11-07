@@ -401,6 +401,8 @@ Implementation:
 
 ### 4.7 Delivery: model preview, user attachment, binding
 
+Note: a joined group delivers all members' outputs in one follow-up per `2026-10-30-v2-task-join.md` section 4.7.
+
 Everything below runs in the existing follow-up path (`task/delivery.rs`: `run_followup` at 423, `build_injection` at 71,
 `finish_injection` at 123; `turn/mod.rs` `run_turn_body` around the `inject_result` call at ~2229).
 

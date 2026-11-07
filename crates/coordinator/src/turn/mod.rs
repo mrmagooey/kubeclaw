@@ -2048,7 +2048,8 @@ async fn run_turn_body(
     user_message: Option<String>,
     attachments: Vec<AttachmentRef>,
     trail: &TurnTrail,
-    injection: Option<TaskInjection>,
+    injections: Vec<TaskInjection>,
+    group: Option<GroupInjection>,
 ) -> anyhow::Result<TurnOutput> {
     // `send_start` first, before every other fallible step including the
     // quota check right below -- every channel adapter's own `turn_id ->
@@ -2224,59 +2225,43 @@ async fn run_turn_body(
     // The guard-authorization memo for this turn: the task result guard and every tool-result guard below share it.
     let guard_authz = hooks::GuardAuthz::default();
     let mut seeded_rich = None;
-    if let Some(inj) = injection {
-        // Spec 6.3: the result guard runs on the RAW result, inside this turn, BEFORE inject_result persists the pair. A core
-        // timeout text skips it. An Err here (infrastructure) fails the turn before anything is persisted: the row stays
-        // pending, the worker defers it, and the redelivery is guarded again.
-        let verdict = if inj.core_text {
-            hooks::ToolResultVerdict::Pass
-        } else {
-            let call = hooks::ToolResultCall {
-                tool: &inj.tool,
-                source: hooks::ToolResultSource::Task,
-                tool_use_id: &inj.tool_use_id,
-                result: &inj.raw,
-                max_response_bytes: context::response_budget_bytes(deps.context_window_tokens, 1),
-            };
-            let guarded = hooks::run_tool_result_hooks(deps, ctx, &call, &guard_authz).await?;
-            trail.add_notices(guarded.notices);
-            guarded.verdict
+    if !injections.is_empty() {
+        anyhow::ensure!(group.is_some() || injections.len() == 1, "a follow-up of several tasks needs its task group");
+        let n = injections.len();
+        let framing = match &group {
+            Some(_) => crate::task::delivery::Framing::Group { member_cap: crate::task::member_cap(n) },
+            None => crate::task::delivery::Framing::Single,
         };
-        let task_id = inj.task_id;
-        let (task_failure, task_tool) = (inj.failure, inj.tool.clone());
-        let done =
-            crate::task::delivery::finish_injection(inj, deps.llm.supports_images(), verdict);
-        let flip = done
-            .output
-            .as_ref()
-            .map(|p| kubeclaw_store::task::OutputFlip {
-                sha256: &p.sha256,
-                bind: p.bind,
-            });
-        match kubeclaw_store::task::inject_result(
-            &deps.pool,
-            task_id,
-            ctx.conversation,
-            &done.assistant_content,
-            &done.tool_content,
-            flip,
-        )
-        .await?
-        {
-            kubeclaw_store::task::InjectOutcome::Injected { .. } => {
-                // Rides this follow-up's End, first in the log, so the user is told even if the model's prose is silent.
-                if let Some(code) = task_failure {
-                    trail.record_failure(&task_tool, code);
-                }
-            }
-            // Two meanings (see `inject_result`): already delivered, or the output changed and the row is STILL pending. Either
-            // way this turn adds nothing; `run_followup` re-reads the row and defers it only if it is still pending, so the
-            // output is never dropped or marked delivered here.
-            kubeclaw_store::task::InjectOutcome::AlreadyHandled => {
-                anyhow::bail!("task result already delivered")
-            }
+        let images_enabled = deps.llm.supports_images();
+        // ONE rich state for the whole turn; each member is loaded, guarded and framed, then DROPPED before the next (peak raw
+        // memory: one member).
+        let mut state = rich::TurnRichState::default();
+        let mut finished: Vec<FinishedMemberEntry> = Vec::with_capacity(n);
+        for mut inj in injections {
+            crate::task::delivery::load_lazy(deps, &mut inj).await?;
+            // Spec 6.3: the result guard runs on the RAW result, inside this turn, BEFORE anything is persisted. A core
+            // timeout text skips it. An Err here (infrastructure) fails the turn before anything is persisted: the rows stay
+            // pending, the worker defers, and the redelivery is guarded again. The budget is split across the n members.
+            let verdict = if inj.core_text {
+                hooks::ToolResultVerdict::Pass
+            } else {
+                let call = hooks::ToolResultCall {
+                    tool: &inj.tool,
+                    source: hooks::ToolResultSource::Task,
+                    tool_use_id: &inj.tool_use_id,
+                    result: &inj.raw,
+                    max_response_bytes: context::response_budget_bytes(deps.context_window_tokens, n),
+                };
+                let guarded = hooks::run_tool_result_hooks(deps, ctx, &call, &guard_authz).await?;
+                trail.add_notices(guarded.notices); // at most one per (hook, capability) however many members triggered it
+                guarded.verdict
+            };
+            let (task_id, failure, tool) = (inj.task_id, inj.failure, inj.tool.clone());
+            let member = crate::task::delivery::finish_member(inj, images_enabled, verdict, &mut state, framing);
+            finished.push(FinishedMemberEntry { task_id, failure, tool, member });
         }
-        seeded_rich = Some(done.rich);
+        persist_followup(deps, ctx, trail, group.as_ref(), finished).await?;
+        seeded_rich = Some(state);
     }
 
     // Step 6: visible tool list.
@@ -2910,18 +2895,38 @@ pub async fn run_turn(
     user_message: Option<String>,
     attachments: Vec<AttachmentRef>,
 ) -> anyhow::Result<RouteOutcome> {
-    run_turn_inner(deps, ctx, user_message, attachments, None).await
+    run_turn_inner(deps, ctx, user_message, attachments, Vec::new(), None).await
 }
 
 /// A background task's follow-up turn (G5b): `run_turn` with NO user message and the task's synthetic
-/// `tool_use`/`tool_result` pair injected where a user message would go. Everything else -- the quota
+/// `tool_use`/`tool_result` pair injected where a user message would go (one pair per entry; an ungrouped task is a Vec of one). Everything else -- the quota
 /// check, the single end path, the G5a cancel and deadline race, the hooks -- is the ordinary turn.
 pub async fn run_followup_turn(
     deps: &TurnDeps,
     ctx: TurnContext,
-    injection: TaskInjection,
+    injections: Vec<TaskInjection>,
 ) -> anyhow::Result<RouteOutcome> {
-    run_turn_inner(deps, ctx, None, Vec::new(), Some(injection)).await
+    run_turn_inner(deps, ctx, None, Vec::new(), injections, None).await
+}
+
+/// What marks a follow-up as a task GROUP's (docs/specs/2026-10-30-v2-task-join.md 4.5, 4.6): the group the members flip with and the
+/// header line of the first `tool_result` (built by the delivery pass: it knows the included count, the group's size and the
+/// cancelled ids).
+#[derive(Debug, Clone)]
+pub struct GroupInjection {
+    pub group_id: uuid::Uuid,
+    pub header: String,
+}
+
+/// A task GROUP's follow-up turn: ONE assistant message with one `tool_use` per member and one result row per member, flipped
+/// together in one transaction. `injections` are the included members in creation order, normally `lazy_raw` metadata injections.
+pub async fn run_group_followup_turn(
+    deps: &TurnDeps,
+    ctx: TurnContext,
+    group: GroupInjection,
+    injections: Vec<TaskInjection>,
+) -> anyhow::Result<RouteOutcome> {
+    run_turn_inner(deps, ctx, None, Vec::new(), injections, Some(group)).await
 }
 
 /// The `(outcome, refusal reason)` of an ending, for the "turn finished" log and `on_turn_post`.
@@ -2940,7 +2945,8 @@ async fn run_turn_inner(
     ctx: TurnContext,
     user_message: Option<String>,
     attachments: Vec<AttachmentRef>,
-    injection: Option<TaskInjection>,
+    injections: Vec<TaskInjection>,
+    group: Option<GroupInjection>,
 ) -> anyhow::Result<RouteOutcome> {
     // Issue #71 (Decision 19): one info line at start and one at end; ids only, never a token, name or text.
     let started = std::time::Instant::now();
@@ -2993,7 +2999,7 @@ async fn run_turn_inner(
         _ => user_message.clone(),
     };
     let raced = std::panic::AssertUnwindSafe(async {
-        let body = run_turn_body(deps, &ctx, user_message, attachments, &trail, injection);
+        let body = run_turn_body(deps, &ctx, user_message, attachments, &trail, injections, group);
         tokio::pin!(body);
         let cancelled = async {
             match &cancel {
@@ -3469,6 +3475,13 @@ pub struct TaskInjection {
     /// The task's finished output, read by `run_followup` (never by `build_injection`, which stays pure); `None` for every task
     /// without one.
     pub output: Option<OutputPreview>,
+    /// True for a group member whose content is NOT in `raw` (`raw` is `Value::Null`): the turn body loads it with
+    /// `task::load_result_content` one member at a time, so a group never holds more than one raw result.
+    pub lazy_raw: bool,
+    /// The stored `isError` of a `lazy_raw` result (known from the metadata read); unused otherwise.
+    pub raw_is_error: bool,
+    /// `Some(channel instance)` for a group Job member: the turn body loads its 5a output preview (`load_output_preview`).
+    pub lazy_output: Option<String>,
 }
 
 /// A task's finished output as the follow-up turn sees it (docs/specs/2026-10-30-v2-task-progress-and-output.md 4.7).
@@ -3500,6 +3513,95 @@ pub struct FinishedInjection {
     pub tool_content: serde_json::Value,
     pub rich: rich::TurnRichState,
     pub output: Option<FlipPlan>,
+}
+
+/// What one member contributes to the follow-up: the persisted blocks and the output flip. The rich state is the turn's shared one.
+pub struct FinishedMember {
+    pub assistant_content: serde_json::Value,
+    pub tool_content: serde_json::Value,
+    pub output: Option<FlipPlan>,
+}
+
+/// One framed member waiting for the follow-up's single persist.
+struct FinishedMemberEntry {
+    task_id: kubeclaw_store::task::TaskId,
+    failure: Option<failure::FailureCode>,
+    tool: String,
+    member: FinishedMember,
+}
+
+/// The injection transaction (spec 4.6 item 5): an ungrouped task through `inject_result` (one pair), a group through
+/// `inject_group_results` (one assistant message, one Tool row per member, every member and the group flipped, the output blobs
+/// bound, all or nothing). `AlreadyHandled` has the two meanings of `inject_result`'s, for the whole group: this turn adds nothing,
+/// the caller re-reads and defers only what is still pending. Typed failures are recorded AFTER the commit, in member order.
+async fn persist_followup(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    trail: &TurnTrail,
+    group: Option<&GroupInjection>,
+    mut finished: Vec<FinishedMemberEntry>,
+) -> anyhow::Result<()> {
+    use kubeclaw_store::task::{InjectOutcome, OutputFlip};
+    let outcome = match group {
+        None => {
+            let f = finished.first().expect("one member");
+            let flip = f.member.output.as_ref().map(|p| OutputFlip { sha256: &p.sha256, bind: p.bind });
+            kubeclaw_store::task::inject_result(
+                &deps.pool,
+                f.task_id,
+                ctx.conversation,
+                &f.member.assistant_content,
+                &f.member.tool_content,
+                flip,
+            )
+            .await?
+        }
+        Some(g) => {
+            if let Some(first) = finished.first_mut() {
+                crate::task::delivery::prefix_group_header(&mut first.member.tool_content, &g.header);
+            }
+            let members: Vec<(kubeclaw_store::task::TaskId, Option<OutputFlip<'_>>)> = finished
+                .iter()
+                .map(|f| (f.task_id, f.member.output.as_ref().map(|p| OutputFlip { sha256: &p.sha256, bind: p.bind })))
+                .collect();
+            // Distinct shas of the members that bind, in creation order: identical bytes are one blob and one `ord`.
+            let mut bind_shas: Vec<String> = Vec::new();
+            for f in &finished {
+                if let Some(p) = f.member.output.as_ref().filter(|p| p.bind) {
+                    if !bind_shas.contains(&p.sha256) {
+                        bind_shas.push(p.sha256.clone());
+                    }
+                }
+            }
+            let assistant: Vec<serde_json::Value> = finished
+                .iter()
+                .flat_map(|f| f.member.assistant_content.as_array().cloned().unwrap_or_default())
+                .collect();
+            let tool_rows: Vec<serde_json::Value> = finished.iter().map(|f| f.member.tool_content.clone()).collect();
+            kubeclaw_store::task_group::inject_group_results(
+                &deps.pool,
+                g.group_id,
+                ctx.conversation,
+                &members,
+                &bind_shas,
+                &serde_json::Value::Array(assistant),
+                &tool_rows,
+            )
+            .await?
+        }
+    };
+    match outcome {
+        InjectOutcome::Injected { .. } => {
+            // Rides this follow-up's End, in member order, so the user is told even if the model's prose is silent.
+            for f in &finished {
+                if let Some(code) = f.failure {
+                    trail.record_failure(&f.tool, code);
+                }
+            }
+            Ok(())
+        }
+        InjectOutcome::AlreadyHandled => anyhow::bail!("task result already delivered"),
+    }
 }
 
 /// The assistant rows THIS turn persisted, so the interrupted-turn cleanup closes only its own

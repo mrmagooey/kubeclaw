@@ -55,7 +55,7 @@ Schema: `crates/proto/schemas/manifest-tool.schema.json`. Required: `name` (`^[a
 `deadline_seconds` is an integer from 1 to 604800 (7 days). A tool with `background` ALWAYS runs as a detached Job:
 
 1. The model calls the tool. Quota, authorization, credential and workspace checks run exactly as for a foreground tool.
-2. The tool result is immediately `task <id> started: background tool <name>` and the turn goes on (the model normally
+2. The tool result is immediately `task <id> started: background tool <name>; to receive several tasks' results in one reply, call kubeclaw/join_tasks with their ids` and the turn goes on (the model normally
    tells the user it started something).
 3. The Job runs for at most the effective deadline. `kubeclaw/list_tasks` shows it (`source: "job"`,
    `capability: "<tool name>"`) and `kubeclaw/cancel_task` stops it. For a Job it shows `progress: null` unless the tool declares `background.reporting` (below) and has posted a note.
@@ -120,6 +120,10 @@ The user receives the whole file as an attachment named `output.txt` (`output-fa
 The blob is bound to the conversation either way, so a later tool that declares `uses.attachments` can fetch it by its handle (`GET $KUBECLAW_GATEWAY_URL/v1/attachments/<handle>`); `read_attachment` refuses items over 5 MiB.
 A guard that withholds or replaces the Job's result also suppresses the output (no preview, no attachment). `kubeclaw.on_task_complete` sees only the result text, never the file or the preview.
 Output that reaches the user is not inspected by any guard hook: do not enable `reporting` for a tool whose output a policy capability must review.
+
+### Several Jobs, one reply (`kubeclaw/join_tasks`)
+
+When the model starts several background Jobs for one request it can group them with `kubeclaw/join_tasks` (2 to 20 task ids, `wait_seconds` 60 to 86400, default 3600) and gets ONE follow-up when every Job has finished or the wait is over. Your tool does nothing differently. In the follow-up each Job's result is framed with its own header, the first one prefixed `results of task group <group> (<k> of <n> tasks)`; a cancelled Job is named in that line and shows no result. A Job's output (`background.reporting`) is shown as `output attached as att_<12 hex> (...)` with a preview that shares the member's text budget; the output block of a failed or timed-out Job reads `output from a failed run attached as ...` instead. A task still running when the wait is over leaves the group and delivers alone. The group's model text is bounded at 64 000 characters (each member at most 16 000 and 64 000 / n characters, where n is the number of results delivered in the follow-up, which can be smaller than the number joined). An output blob is bound to the conversation (addressable by its handle) only for a member whose `on_tool_result` verdict is Pass and whose blob is readable; a withheld or replaced result has no output ref. The user's reply carries the first ten.
 
 ### `requires_approval`
 
@@ -390,7 +394,7 @@ The response carries the `timeout_seconds is ignored for background tools ...` w
 ### The conversation
 
 1. The model calls `scan_site {"url": "https://example.com"}`. The tool result:
-   `task 0b0f6a52-8f0e-4d4e-9a53-0d6a7a1d2c11 started: background tool scan_site`. The model replies, for example,
+   `task 0b0f6a52-8f0e-4d4e-9a53-0d6a7a1d2c11 started: background tool scan_site; to receive several tasks' results in one reply, call kubeclaw/join_tasks with their ids`. The model replies, for example,
    "I started the scan; I'll report when it finishes."
 2. Meanwhile `kubeclaw/list_tasks` returns the task with `source: "job"`, `capability: "scan_site"`,
    `status: "running"`, `progress: null` (this tool does not declare `background.reporting`, so it has no way to report; see the subsection under `background`).

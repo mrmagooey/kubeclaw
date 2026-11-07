@@ -213,12 +213,15 @@ pub struct TaskRow {
     pub progress_at: Option<DateTime<Utc>>,
     /// Raw name of the capability tool whose call started the task (safe names only); NULL for jobs and for older rows.
     pub origin_tool: Option<String>,
+    /// The task group this row belongs to (`kubeclaw/join_tasks`); `None` for an ungrouped row and after a detach. Kept on a
+    /// delivered member so `list_tasks` still shows it.
+    pub group_id: Option<uuid::Uuid>,
     /// Filled by the admin list only (a join); `None` everywhere else.
     pub username: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
-struct TaskRowRaw {
+pub(crate) struct TaskRowRaw {
     id: uuid::Uuid,
     source: String,
     capability: String,
@@ -250,6 +253,7 @@ struct TaskRowRaw {
     progress_note: Option<String>,
     progress_at: Option<DateTime<Utc>>,
     origin_tool: Option<String>,
+    group_id: Option<uuid::Uuid>,
     #[sqlx(default)]
     username: Option<String>,
 }
@@ -292,6 +296,7 @@ impl TryFrom<TaskRowRaw> for TaskRow {
             progress_note: r.progress_note,
             progress_at: r.progress_at,
             origin_tool: r.origin_tool,
+            group_id: r.group_id,
             username: r.username,
         })
     }
@@ -302,9 +307,9 @@ const COLS: &str = "id, source, capability, external_id, principal, channel_inst
     delivery_attempts, delivery_reason, next_attempt_at, created_at, deadline_at, ended_at, \
     delivered_at, cancelled_by, cancel_reason, result_is_error, result_preview, result_content, \
     nested_calls, cap_notified_at, cap_notify_attempts, notice_sent_at, \
-    progress_note, progress_at, origin_tool";
+    progress_note, progress_at, origin_tool, group_id";
 
-fn rows(raw: Vec<TaskRowRaw>) -> anyhow::Result<Vec<TaskRow>> {
+pub(crate) fn rows(raw: Vec<TaskRowRaw>) -> anyhow::Result<Vec<TaskRow>> {
     raw.into_iter().map(TaskRow::try_from).collect()
 }
 
@@ -1016,17 +1021,17 @@ pub async fn principal_is_active(pool: &PgPool, principal: PrincipalId) -> anyho
 
 /// `COLS` without the (up to 16 MiB) result: the same columns, `result_content` selected as NULL. A batch of due
 /// rows must never hold more than one result in memory (`load_result_content` fetches it per row, at injection).
-fn cols_without_content() -> String {
+pub(crate) fn cols_without_content() -> String {
     COLS.replace("result_content,", "NULL::jsonb AS result_content,")
 }
 
 /// Rows whose delivery is due: `pending AND next_attempt_at <= now()`, oldest result first. METADATA ONLY:
 /// `result_content` is `None` on every returned row (spec G5b final B); the worker loads it for the one row it
-/// injects with `load_result_content`.
+/// injects with `load_result_content`. A grouped row is delivered by its group (task_group), never alone: D5.
 pub async fn pending_deliveries(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<TaskRow>> {
     let raw: Vec<TaskRowRaw> = sqlx::query_as(&format!(
         "SELECT {} FROM task \
-         WHERE delivery_status = 'pending' AND next_attempt_at <= now() \
+         WHERE delivery_status = 'pending' AND next_attempt_at <= now() AND group_id IS NULL \
          ORDER BY ended_at, id LIMIT $1",
         cols_without_content()
     ))
@@ -1093,7 +1098,7 @@ pub async fn lease_delivery(pool: &PgPool, id: TaskId, secs: i64) -> anyhow::Res
     Ok(sqlx::query(
         "UPDATE task SET next_attempt_at = now() + $2::bigint * interval '1 second' \
          WHERE id = $1 AND delivery_status = 'pending' AND next_attempt_at <= now() \
-               AND conversation_id IS NOT NULL",
+               AND conversation_id IS NOT NULL AND group_id IS NULL",
     )
     .bind(id.0)
     .bind(secs)
@@ -1169,6 +1174,14 @@ pub async fn inject_result(
     output: Option<OutputFlip<'_>>,
 ) -> anyhow::Result<InjectOutcome> {
     let mut tx = pool.begin().await?;
+    // Lock order matches `erase_core` (conversation, then tasks), so a concurrent erase cannot deadlock the message INSERT below.
+    let live: Option<i32> = sqlx::query_scalar("SELECT 1 FROM conversation WHERE id = $1 FOR SHARE")
+        .bind(conversation.0)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if live.is_none() {
+        return Ok(InjectOutcome::AlreadyHandled);
+    }
     let flipped: Option<String> = sqlx::query_scalar(
         "UPDATE task SET delivery_status = 'delivered', delivered_at = now(), result_content = NULL, \
                 output_sha256 = NULL, output_size = NULL \

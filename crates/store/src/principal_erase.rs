@@ -11,6 +11,8 @@ pub struct PrincipalEraseCounts {
     pub schedules_removed: u64,
     pub tasks_scrubbed: u64,
     pub tasks_cancelled: u64,
+    /// `task_group` rows deleted for the principal.
+    pub task_groups_removed: u64,
     /// Undelivered `task_event_outbox` rows deleted for the principal.
     pub task_events_removed: u64,
     /// Rows deleted from `hook_notice` for the principal (sent or not).
@@ -70,6 +72,24 @@ pub async fn erase_principal_rows(
     if status != "disabled" {
         return Err(PrincipalEraseError::NotDisabled);
     }
+    // Lock order conversation -> task_group -> task, as `inject_group_results` (conversation FOR SHARE, task rows, then the group) and
+    // conversation erase take it: lock every conversation the principal's tasks or groups sit in first, in id order, so an in-flight
+    // injection serialises against this erase instead of deadlocking with the group/task locks below.
+    sqlx::query(
+        "SELECT id FROM conversation WHERE id IN (SELECT conversation_id FROM task WHERE principal = $1 \
+                                                  UNION SELECT conversation_id FROM task_group WHERE principal = $1) \
+         ORDER BY id FOR UPDATE",
+    )
+    .bind(user)
+    .fetch_all(&mut *tx)
+    .await?;
+    // docs/specs/2026-10-30-v2-task-join.md 4.10: the principal's groups (the conversation_ref copy goes with the row). First, before
+    // any task-row write: lock order task_group -> task, as `mark_ready_groups` takes it; the FK `ON DELETE SET NULL` clears group_id.
+    let task_groups_removed = sqlx::query("DELETE FROM task_group WHERE principal = $1")
+        .bind(user)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
     let tasks_cancelled = sqlx::query(
         "UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'system:principal_erased', \
                 cancel_reason = 'cancelled' WHERE principal = $1 AND status = 'running'",
@@ -80,6 +100,7 @@ pub async fn erase_principal_rows(
     .rows_affected();
     let mut c = PrincipalEraseCounts {
         tasks_cancelled,
+        task_groups_removed,
         ..Default::default()
     };
     sqlx::query("DELETE FROM task_output_chunk WHERE task_id IN (SELECT id FROM task WHERE principal = $1)")
