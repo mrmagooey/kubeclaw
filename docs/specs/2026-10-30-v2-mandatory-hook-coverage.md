@@ -629,7 +629,7 @@ In `crates/coordinator/tests/guard_hooks_turn.rs`, `tool_call_guard_turn.rs`, `c
 - `guard_hooks.rs`: `an_all_scope_guard_denies_a_principal_without_the_grant` (the paired flip of
   `a_principal_without_the_grant_is_not_guarded`; both stay); `an_all_scope_reply_guard_withholds_for_everyone`
   (scenario 5: user with no capability grants gets `reply withheld by echo`, audit row `reply_denied`);
-  `a_capabilities_only_admin_cannot_set_scope_all_and_a_bindings_admin_can` (403 `escalation_refused` via the real role
+  `a_capabilities_only_admin_cannot_set_scope_all_and_a_roles_admin_can` (403 `escalation_refused` via the real role
   and binding CLI to build the two admins).
 - A new `mandatory_hook_scope.rs` (not `capability_composition.rs`: its helpers register capabilities with `seed-e2e-fixture
   --capability-uses`, which resets `hook_config` to `{}` and cannot express `scope`): `an_on_tool_call_guard_guards_a_capability_to_capability_mcp_call`.
