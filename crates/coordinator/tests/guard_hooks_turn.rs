@@ -15,6 +15,8 @@ use kubeclaw_coordinator::turn::hooks::{write_guard_audits_to, GuardAudit, Guard
 use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
 use kubeclaw_coordinator::{run_turn, CallResult, FakeCapability, McpTool, RouteOutcome, TurnDeps};
 use kubeclaw_store::PrincipalId;
+use kubeclaw_broker::DelegationMode;
+use kubeclaw_coordinator::TurnOrigin;
 use serde_json::{json, Value};
 use sqlx::PgPool;
 
@@ -1162,4 +1164,312 @@ async fn write_guard_audits_to_records_the_given_principal_audit_id_and_via() {
          Some("gateway:capability:summarise".to_string()), alice.0)
     };
     assert_eq!(rows, vec![want("guard:ga", "deny", "call_denied"), want("guard:gb", "allow", "call_rewritten")]);
+}
+
+// ---------- mandatory scope: docs/specs/2026-10-30-v2-mandatory-hook-coverage.md 4.4-4.5 ----------
+
+const CALL: &str = "kubeclaw.on_tool_call";
+
+/// An UNGRANTED guard `name` serving `hook`, with `hook_config.<hook>.scope = scope` (None: the member absent).
+fn scoped(name: &'static str, hook: &'static str, scope: Option<&str>) -> GuardSpec {
+    let mut entry = json!({});
+    if let Some(s) = scope {
+        entry["scope"] = json!(s);
+    }
+    GuardSpec {
+        name,
+        hooks: match hook {
+            PRE => &[PRE],
+            RES => &[RES],
+            CALL => &[CALL],
+            _ => panic!("not a guard hook"),
+        },
+        hook_config: json!({ hook: entry }),
+        granted: false,
+    }
+}
+
+async fn say_as(w: &W, who: PrincipalId, conv: &str, turn: &str, msg: &str) -> anyhow::Result<RouteOutcome> {
+    let mut ctx = turn_ctx(&w.pool, who, CHAN, conv).await;
+    ctx.turn_id = TurnId(turn.to_string());
+    run_turn(&w.deps, ctx, Some(msg.to_string()), Vec::new()).await
+}
+
+fn deny_pre(cap: FakeCapability, guard: &str, msg: &str) -> FakeCapability {
+    cap.with_endpoint_answer(&ep(guard), PRE, ok(json!([])), Some(json!({"kubeclaw/verdict": "deny", "kubeclaw/user_message": msg})))
+}
+
+async fn authz_rows(w: &W, resource: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = $1").bind(resource).fetch_one(&w.pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn an_all_scope_pre_guard_denies_a_principal_without_the_grant_and_the_granted_scope_one_never_runs() {
+    let w = world(vec![done()], &[scoped("ga", PRE, Some("all"))], deny_pre(FakeCapability::new(vec![], HashMap::new()), "ga", "all-says-no")).await;
+    say(&w, "c1", "t-1", "hello").await.unwrap();
+    assert_eq!(w.sink.last_end().error.as_deref(), Some("ga: all-says-no"), "alice holds no grant for ga, yet it ran and denied");
+    assert!(rows(&w, "c1").await.is_empty() && w.llm.requests().is_empty());
+    assert_eq!(args_to(&w, &ep("ga")).len(), 1);
+    let a = guard_audit(&w).await;
+    assert_eq!((a[0].3.as_str(), a[0].5.as_deref()), ("turn_denied", Some("channel:chan-1")));
+    // the paired flip: the same guard with the scope member absent is not in scope for the ungranted principal
+    let w = world(vec![done()], &[scoped("gb", PRE, None)], deny_pre(FakeCapability::new(vec![], HashMap::new()), "gb", "all-says-no")).await;
+    say(&w, "c1", "t-1", "hello").await.unwrap();
+    assert!(w.sink.last_end().error.is_none() && !rows(&w, "c1").await.is_empty(), "the turn proceeded");
+    assert!(args_to(&w, &ep("gb")).is_empty(), "never called");
+}
+
+#[tokio::test]
+async fn an_all_scope_result_guard_withholds_for_a_principal_without_the_grant() {
+    let cap = |g: &str| peek_cap(text("TOP-SECRET"), false).with_endpoint_answer(&ep(g), RES, ok(json!([])), deny_meta());
+    let w = world(peek_script(), &[scoped("ga", RES, Some("all"))], cap("ga")).await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    assert_eq!(seen(&w).0, "tool result withheld by ga");
+    assert_eq!(res_calls(&w), 1);
+    let w = world(peek_script(), &[scoped("gb", RES, None)], cap("gb")).await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    assert_eq!((seen(&w).0.as_str(), res_calls(&w)), ("TOP-SECRET", 0), "scope absent: the grant rule, alice is not guarded");
+}
+
+#[tokio::test]
+async fn an_all_scope_call_guard_refuses_the_call_for_a_principal_without_the_grant() {
+    let peeks = |w: &W| w.cap.calls().iter().filter(|(_, _, t)| t == "peek").count();
+    let cap = |g: &str| peek_cap(text("peeked"), false).with_endpoint_answer(&ep(g), CALL, ok(json!([])), deny_meta());
+    let w = world(peek_script(), &[scoped("ga", CALL, Some("all"))], cap("ga")).await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    assert_eq!(seen(&w).0, "tool call refused by ga");
+    assert_eq!(peeks(&w), 0, "the tool was never dialled");
+    let w = world(peek_script(), &[scoped("gb", CALL, None)], cap("gb")).await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    assert_eq!((seen(&w).0.as_str(), peeks(&w)), ("peeked", 1), "scope absent: not guarded");
+}
+
+#[tokio::test]
+async fn a_channel_ceiling_without_the_grant_still_gets_the_all_scope_guard() {
+    let cap = peek_cap(text("TOP-SECRET"), false)
+        .with_endpoint_answer(&ep("ga"), RES, ok(json!([])), deny_meta())
+        .with_endpoint_answer(&ep("gb"), RES, ok(json!([])), deny_meta());
+    let w = world(peek_script(), &[scoped("ga", RES, Some("all")), scoped("gb", RES, None)], cap).await;
+    // alice holds both capabilities herself; the channel's ceiling lacks them (grants ∩ ceiling is empty)
+    for g in ["capability:ga", "capability:gb"] {
+        common::grant_role(&w.pool, "user", &w.alice.0.to_string(), "invoke", g).await;
+    }
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    assert_eq!(seen(&w).0, "tool result withheld by ga", "only the all-scope guard ran");
+    assert_eq!(args_to(&w, &ep("gb")).len(), 0, "the granted-scope guard is outside the ceiling");
+}
+
+#[tokio::test]
+async fn a_per_tool_only_principal_is_guarded_under_all_and_not_under_granted() {
+    let cap = peek_cap(text("TOP-SECRET"), false)
+        .with_endpoint_answer(&ep("ga"), RES, ok(json!([])), deny_meta())
+        .with_endpoint_answer(&ep("gb"), RES, ok(json!([])), deny_meta());
+    let w = world(peek_script(), &[scoped("ga", RES, Some("all")), scoped("gb", RES, None)], cap).await;
+    for g in ["capability:ga/peek", "capability:gb/peek"] {
+        common::grant_both(&w.pool, &w.alice, CHAN, g).await;
+    }
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    assert_eq!(seen(&w).0, "tool result withheld by ga");
+    assert_eq!(args_to(&w, &ep("gb")).len(), 0, "a per-tool grant never satisfied the capability-level rule, and still does not");
+}
+
+#[tokio::test]
+async fn the_all_scope_guard_writes_no_capability_authz_row_and_the_granted_one_does() {
+    let cap = peek_cap(text("body"), false)
+        .with_endpoint_answer(&ep("ga"), RES, ok(json!([])), None)
+        .with_endpoint_answer(&ep("gb"), RES, ok(json!([])), None);
+    let gb = GuardSpec { granted: true, ..scoped("gb", RES, None) };
+    let w = world(peek_script(), &[scoped("ga", RES, Some("all")), gb], cap).await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    assert_eq!(res_calls(&w), 2, "both guards ran");
+    // each capability also gets ONE pre-existing tool-listing authorization row per turn; the granted guard adds its own
+    assert_eq!(authz_rows(&w, "capability:ga").await, 1, "the listing check only: the all-scope guard asked the policy engine nothing");
+    assert_eq!(authz_rows(&w, "capability:gb").await, 2, "positive control: the granted guard adds its authorization row");
+}
+
+#[tokio::test]
+async fn on_turn_post_stays_grant_scoped_even_when_a_scope_is_seeded_on_it() {
+    let post_calls = |w: &W| w.cap.calls().iter().filter(|(_, _, t)| t == POST).count();
+    for (granted, want) in [(false, 0), (true, 1)] {
+        let cap = FakeCapability::new(vec![], HashMap::new()).with_endpoint_answer(&ep("gp"), POST, ok(json!([])), None);
+        let spec = GuardSpec { name: "gp", hooks: &[POST], hook_config: json!({POST: {"scope": "all"}}), granted };
+        let w = world(vec![done()], &[spec], cap).await;
+        say(&w, "c1", "t-1", "hello").await.unwrap();
+        assert_eq!(post_calls(&w), want, "granted={granted}: scope is a guard-only member, a seeded one is inert");
+    }
+}
+
+#[tokio::test]
+async fn an_all_guard_without_uses_gets_no_delegation_and_needs_no_service_principal() {
+    let cap = peek_cap(text("peeked"), false).with_endpoint_answer(&ep("ga"), RES, ok(json!([])), None);
+    let w = world(peek_script(), &[scoped("ga", RES, Some("all"))], cap).await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    let calls: Vec<_> = w.cap.calls_with_delegation().into_iter().filter(|((e, _, t), _)| e == &ep("ga") && t == RES).collect();
+    assert_eq!(calls.len(), 1, "the guard ran (no svc:ga principal exists)");
+    assert_eq!(calls[0].1, None, "and carried no delegation");
+    assert_eq!(seen(&w).0, "peeked");
+}
+
+#[tokio::test]
+async fn an_all_guard_with_uses_gets_a_service_delegation_never_the_users_while_a_granted_one_gets_the_users() {
+    let cap = peek_cap(text("peeked"), false)
+        .with_endpoint_answer(&ep("ga"), RES, ok(json!([])), None)
+        .with_endpoint_answer(&ep("gb"), RES, ok(json!([])), None);
+    let gb = GuardSpec { granted: true, ..scoped("gb", RES, None) };
+    let w = world(peek_script(), &[scoped("ga", RES, Some("all")), gb], cap).await;
+    sqlx::query(r#"UPDATE capability_manifest SET uses = '{"llm": true}'::jsonb WHERE name IN ('ga', 'gb')"#).execute(&w.pool).await.unwrap();
+    let svc = common::seed_service_principal(&w.pool, "ga").await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    let ring = w.deps.keyring.as_ref().unwrap();
+    let delegation = |name: &str| {
+        let d = w
+            .cap
+            .calls_with_delegation()
+            .into_iter()
+            .find(|((e, _, t), _)| e == &ep(name) && t == RES)
+            .and_then(|(_, d)| d)
+            .unwrap_or_else(|| panic!("{name} got no delegation"));
+        ring.verify_delegation(&d).unwrap()
+    };
+    let a = delegation("ga");
+    assert_eq!(a.mode, DelegationMode::Service);
+    assert_eq!(a.sub, svc.0.to_string(), "the guard's own service principal");
+    assert_ne!(a.sub, w.alice.0.to_string(), "never the user");
+    assert_eq!((a.via.as_str(), a.depth, a.epoch), ("capability:ga", 1, Some(0)));
+    assert!(a.turn_id.is_none() && a.channel_instance.is_none() && a.conversation_ref.is_none() && a.task_id.is_none());
+    let b = delegation("gb");
+    assert_eq!((b.mode, b.sub.as_str(), b.via.as_str()), (DelegationMode::Turn, w.alice.0.to_string().as_str(), "capability:gb"), "positive control: a granted guard still gets the user's turn delegation");
+}
+
+/// Spec 8.1/8.2 (delegation per hook: pre, result, call; the reply case is 1d): an UNGRANTED principal, an `all` guard.
+/// Without `uses` the guard is called with no delegation; with `uses` it is called with a service delegation as the guard's own principal.
+#[tokio::test]
+async fn an_all_guard_delegation_is_recorded_for_pre_result_and_call_and_is_never_the_users() {
+    for hook in [PRE, RES, CALL] {
+        for with_uses in [false, true] {
+            let base = if hook == PRE { FakeCapability::new(vec![], HashMap::new()) } else { peek_cap(text("peeked"), false) };
+            let cap = base.with_endpoint_answer(&ep("ga"), hook, ok(json!([])), None);
+            let script = if hook == PRE { vec![done()] } else { peek_script() };
+            let w = world(script, &[scoped("ga", hook, Some("all"))], cap).await;
+            let svc = if with_uses {
+                sqlx::query(r#"UPDATE capability_manifest SET uses = '{"llm": true}'::jsonb WHERE name = 'ga'"#).execute(&w.pool).await.unwrap();
+                Some(common::seed_service_principal(&w.pool, "ga").await)
+            } else {
+                None
+            };
+            say(&w, "c1", "t-1", "go").await.unwrap();
+            let calls: Vec<_> = w.cap.calls_with_delegation().into_iter().filter(|((e, _, t), _)| e == &ep("ga") && t == hook).collect();
+            assert_eq!(calls.len(), 1, "{hook} uses={with_uses}: the guard ran for an ungranted principal");
+            match (&calls[0].1, &svc) {
+                (None, None) => {}
+                (Some(d), Some(svc)) => {
+                    let c = w.deps.keyring.as_ref().unwrap().verify_delegation(d).unwrap();
+                    assert_eq!((c.mode, c.sub.as_str()), (DelegationMode::Service, svc.0.to_string().as_str()), "{hook}: svc:ga, never the user");
+                    assert_ne!(c.sub, w.alice.0.to_string(), "{hook}");
+                }
+                (got, want) => panic!("{hook} uses={with_uses}: delegation {got:?} does not match the principal {want:?}"),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_disabled_or_missing_service_principal_fails_a_closed_all_guard_and_skips_an_open_one() {
+    for (on_error, state) in [("closed", "missing"), ("closed", "disabled"), ("open", "missing"), ("open", "disabled"), ("closed", "active")] {
+        let cap = peek_cap(text("peeked"), false).with_endpoint_answer(&ep("ga"), RES, ok(json!([])), deny_meta());
+        let spec = GuardSpec { hook_config: json!({RES: {"scope": "all", "on_error": on_error}}), ..scoped("ga", RES, Some("all")) };
+        let w = world(peek_script(), &[spec], cap).await;
+        sqlx::query(r#"UPDATE capability_manifest SET uses = '{"llm": true}'::jsonb WHERE name = 'ga'"#).execute(&w.pool).await.unwrap();
+        if state != "missing" {
+            let id = common::seed_service_principal(&w.pool, "ga").await;
+            if state == "disabled" {
+                sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(id.0).execute(&w.pool).await.unwrap();
+            }
+        }
+        say(&w, "c1", "t-1", "go").await.unwrap();
+        let label = format!("{on_error}/{state}");
+        match (on_error, state) {
+            ("closed", "active") => assert_eq!(seen(&w).0, "tool result withheld by ga", "{label}: positive control, the guard is called and denies"),
+            ("closed", _) => {
+                assert_eq!(seen(&w).0, "tool result withheld: guard ga unavailable", "{label}");
+                assert_eq!(res_calls(&w), 0, "{label}: the guard is never dialled without a delegation it needs");
+                assert_eq!(guard_audit(&w).await[0].3, "result_guard_failed", "{label}");
+            }
+            _ => {
+                assert_eq!(seen(&w).0, "peeked", "{label}: an open row is skipped and the result passes");
+                assert_eq!(res_calls(&w), 0, "{label}");
+                assert!(guard_audit(&w).await.is_empty(), "{label}: an open failure writes no row");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn rotating_the_service_token_epoch_does_not_break_the_next_call() {
+    let cap = peek_cap(text("peeked"), false).with_endpoint_answer(&ep("ga"), RES, ok(json!([])), None);
+    let script = vec![
+        common::tool_call("c1", "mail__peek", json!({})),
+        done(),
+        common::tool_call("c2", "mail__peek", json!({})),
+        done(),
+    ];
+    let w = world(script, &[scoped("ga", RES, Some("all"))], cap).await;
+    sqlx::query(r#"UPDATE capability_manifest SET uses = '{"llm": true}'::jsonb WHERE name = 'ga'"#).execute(&w.pool).await.unwrap();
+    common::seed_service_principal(&w.pool, "ga").await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    kubeclaw_store::identity::rotate_service_token_epoch(&w.pool, "ga").await.unwrap().expect("rotated");
+    say(&w, "c2", "t-2", "go again").await.unwrap();
+    let ring = w.deps.keyring.as_ref().unwrap();
+    let epochs: Vec<Option<i32>> = w
+        .cap
+        .calls_with_delegation()
+        .into_iter()
+        .filter(|((e, _, t), _)| e == &ep("ga") && t == RES)
+        .map(|(_, d)| ring.verify_delegation(&d.expect("a delegation")).unwrap().epoch)
+        .collect();
+    assert_eq!(epochs, vec![Some(0), Some(1)], "a new mint per call reads the current epoch");
+    assert_eq!(res_calls(&w), 2, "and the guard was reached both times");
+}
+
+#[tokio::test]
+async fn an_all_guard_skips_user_credentials_while_a_granted_one_attempts_them() {
+    let cap = FakeCapability::new(vec![], HashMap::new())
+        .with_endpoint_answer(&ep("ga"), PRE, ok(json!([])), None)
+        .with_endpoint_answer(&ep("gb"), PRE, ok(json!([])), None);
+    let gb = GuardSpec { granted: true, ..scoped("gb", PRE, None) };
+    let w = world(vec![done()], &[scoped("ga", PRE, Some("all")), gb], cap).await;
+    // a row that predates or bypasses validation (seeding): both declare user_credentials
+    sqlx::query("UPDATE capability_manifest SET user_credentials = ARRAY['svc1'] WHERE name IN ('ga', 'gb')").execute(&w.pool).await.unwrap();
+    let mut ctx = turn_ctx(&w.pool, w.alice, CHAN, "c1").await;
+    ctx.origin = TurnOrigin::direct();
+    run_turn(&w.deps, ctx, Some("hello".into()), Vec::new()).await.unwrap();
+    assert_eq!((args_to(&w, &ep("ga")).len(), args_to(&w, &ep("gb")).len()), (1, 1), "both guards were called");
+    // the first thing a credential attempt does is authorize `credential:<name>` (one audit row per capability that tries)
+    assert_eq!(authz_rows(&w, "credential:svc1").await, 1, "only the granted guard attempted credentials; the all-scope guard did not");
+    assert!(w.cap.user_credential_tokens_for_tests().iter().all(|(_, t)| t.is_none()), "and nobody received a token");
+}
+
+#[tokio::test]
+async fn an_all_scope_guard_covers_the_anonymous_principal_through_a_real_turn() {
+    let cap = deny_pre(deny_pre(FakeCapability::new(vec![], HashMap::new()), "ga", "all-says-no"), "gb", "granted-says-no");
+    let w = world(vec![done()], &[scoped("ga", PRE, Some("all")), scoped("gb", PRE, None)], cap).await;
+    let anon = PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL);
+    // an anonymous sender's quota fails closed without a bucket (QuotaDecision::AnonymousDenied): provision one
+    sqlx::query(
+        "INSERT INTO quota_bucket (principal, channel_instance_id, kind, tokens, capacity, refill_per_second, updated_at) \
+         VALUES ($1, NULL, 'llm_turn', 100::numeric, 100::numeric, 0.0, now())",
+    )
+    .bind(anon.0)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    say_as(&w, anon, "anon-1", "t-a", "hi").await.unwrap();
+    assert_eq!(w.sink.last_end().error.as_deref(), Some("ga: all-says-no"), "the all-scope guard denied the anonymous principal");
+    assert!(w.llm.requests().is_empty(), "the model never ran");
+    assert_eq!(args_to(&w, &ep("gb")).len(), 0, "the granted-scope guard did not run for it (no grants, cannot be bound)");
+    // the guard received a WORKING identity token for the anonymous principal
+    let tokens: Vec<String> = w.cap.calls().into_iter().filter(|(e, _, t)| e == &ep("ga") && t == PRE).map(|(_, tok, _)| tok).collect();
+    assert_eq!(tokens.len(), 1);
+    let claims = w.deps.keyring.as_ref().unwrap().verifying_only().verify_identity(&tokens[0], "ga").expect("the token verifies");
+    assert_eq!(claims.principal, anon.0.to_string());
 }

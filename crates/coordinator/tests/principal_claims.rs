@@ -806,3 +806,34 @@ async fn a_task_event_mint_over_the_byte_budget_is_too_large_and_an_empty_channe
         "a purpose never turns an empty channel into service mode"
     );
 }
+
+/// BLOCKER (docs/specs/2026-10-30-v2-mandatory-hook-coverage.md 4.4a, D15): the anonymous principal holds no grants and cannot be
+/// bound, so it is exactly the principal an `all` guard exists for. Its identity token must mint with a non-empty claims declaration.
+#[tokio::test]
+async fn an_all_scope_guard_with_declared_identity_claims_mints_for_the_anonymous_principal() {
+    let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+    insert_channel(&pool, "verified", "oidc_jwt").await;
+    insert_channel(&pool, "unverified", "none").await;
+    let ring = KeyRing::generate("k1");
+    let anon = kubeclaw_store::ANONYMOUS_PRINCIPAL;
+    let all = decl(serde_json::json!({"username": true, "email": true, "groups": true}));
+    // a verified channel: the declaration is disclosed from the anonymous user row (username 'anonymous', no email, no groups)
+    let v = verify(&ring, &mint(&pool, &ring, anon, "verified", Some(&all), 4096).await.expect("mints on a verified channel"));
+    assert_eq!(v.principal, anon.to_string());
+    assert_eq!(v.channel_verified, Some(true));
+    assert_eq!(v.username.as_deref(), Some("anonymous"));
+    assert_eq!(v.email, Some(None), "declared, no email on record");
+    assert_eq!(v.groups, Some(vec![]), "declared, no memberships");
+    // an unverified channel (where an anonymous sender normally arrives): the D4 suppression leaves only the flag
+    let u = verify(&ring, &mint(&pool, &ring, anon, "unverified", Some(&all), 4096).await.expect("mints on an unverified channel"));
+    assert_eq!((u.channel_verified, u.username, u.email, u.groups), (Some(false), None, None, None));
+    // an operator who DISABLED the anonymous user gets PrincipalUnavailable, and enabling it again restores the mint (the control)
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(anon).execute(&pool).await.unwrap();
+    assert!(matches!(
+        mint(&pool, &ring, anon, "verified", Some(&all), 4096).await,
+        Err(ClaimsMintError::PrincipalUnavailable)
+    ));
+    assert!(mint(&pool, &ring, anon, "verified", None, 4096).await.is_ok(), "an empty declaration reads nothing about the principal");
+    sqlx::query(r#"UPDATE "user" SET status = 'active' WHERE id = $1"#).bind(anon).execute(&pool).await.unwrap();
+    assert!(mint(&pool, &ring, anon, "verified", Some(&all), 4096).await.is_ok());
+}

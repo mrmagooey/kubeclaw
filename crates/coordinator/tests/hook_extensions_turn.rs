@@ -27,6 +27,7 @@ use kubeclaw_coordinator::turn::{
 use kubeclaw_coordinator::turn::{TURN_CANCELLED_CODE, TURN_ERROR_MESSAGE, TURN_TIMED_OUT_CODE};
 use kubeclaw_coordinator::{CallResult, CapabilityClient, FakeCapability, McpTool, RouteOutcome};
 use kubeclaw_store::PrincipalId;
+use kubeclaw_broker::DelegationMode;
 use serde_json::{json, Value};
 use sqlx::PgPool;
 
@@ -2036,4 +2037,89 @@ async fn no_usage_events_at_all_report_only_model_calls() {
     .await;
     say(&w, "c1", "t-1", "go").await.unwrap();
     assert_eq!(post_args(&w, "gm")["usage"], json!({"model_calls": 1}));
+}
+
+// ---------- mandatory scope on the reply guard (docs/specs/2026-10-30-v2-mandatory-hook-coverage.md 4.5) ----------
+
+fn all_guard(name: &'static str) -> GuardSpec {
+    GuardSpec { granted: false, ..guard(name, json!({"scope": "all"})) }
+}
+
+async fn authz_rows(w: &W, resource: &str, verdict: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = $1 AND verdict = $2")
+        .bind(resource)
+        .bind(verdict)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_all_reply_guard_is_in_the_plan_for_an_ungranted_principal_and_writes_no_authz_row() {
+    let ungranted_default = GuardSpec { granted: false, ..guard("gb", json!({})) };
+    let w = world(vec![], &[all_guard("ga"), ungranted_default], mail_cap()).await;
+    let ctx = turn_ctx(&w.pool, w.alice, CHAN, "c1").await;
+    let plan = reply_hooks_in_scope(&w.deps, &ctx, &GuardAuthz::default()).await.unwrap().expect("ga is in scope");
+    assert_eq!(plan.capabilities(), vec!["ga"], "gb (granted scope, no grant) is not");
+    assert_eq!(authz_rows(&w, "capability:ga", "deny").await + authz_rows(&w, "capability:ga", "allow").await, 0, "no authorization for an all row");
+    assert_eq!(authz_rows(&w, "capability:gb", "deny").await, 1, "positive control: the granted-scope row was authorized (and denied)");
+}
+
+#[tokio::test]
+async fn an_all_reply_guard_covers_inbound_scheduled_and_task_result_turns_and_holds_the_reply() {
+    let script = vec![say_text("hello"), say_text("hello"), say_text("hello")];
+    let w = world(script, &[all_guard("ga")], deny_cap("ga", Some("not today"))).await;
+    // a task-result turn has no text (as in `scheduled_and_task_result_turns_are_covered_too`): pass `None` for it
+    for (i, (kind, text)) in [(TurnKind::Inbound, Some("go")), (TurnKind::Scheduled, Some("go")), (TurnKind::TaskResult, None)].into_iter().enumerate() {
+        let mut ctx = turn_ctx(&w.pool, w.alice, CHAN, &format!("c{i}")).await;
+        ctx.kind = kind;
+        ctx.native_identity = Some("alice-native".to_string());
+        run_turn(&w.deps, ctx, text.map(|t| t.to_string()), Vec::new()).await.unwrap();
+        assert_eq!(w.sink.last_end().0, "ga: not today", "{kind:?}: the reply was held and denied for an ungranted principal");
+    }
+    assert!(w.sink.chunks().is_empty(), "a covered turn never streams: not one OutboundChunk on any kind");
+    assert_eq!(args_to(&w, &ep("ga")).len(), 3);
+    let kinds: Vec<String> = args_to(&w, &ep("ga")).iter().map(|a| a["turn_kind"].as_str().unwrap().to_string()).collect();
+    assert_eq!(kinds, vec!["inbound", "scheduled", "task_result"]);
+}
+
+#[tokio::test]
+async fn the_reply_plan_is_snapshotted_so_a_mid_turn_scope_change_changes_nothing() {
+    let cap = mail_cap().with_endpoint_answer(&ep("ga"), REPLY, ok(json!([])), None);
+    let w = world(vec![], &[all_guard("ga")], cap).await;
+    let (ctx, plan) = plan_for(&w, "c1").await;
+    // the scope is removed after the plan was taken; alice still holds no grant
+    sqlx::query(r#"UPDATE capability_manifest SET hook_config = '{}'::jsonb WHERE name = 'ga'"#).execute(&w.pool).await.unwrap();
+    let v = run_turn_reply_hooks(&w.deps, &ctx, &plan, turn_reply_args(TurnKind::Inbound, "R"), None).await.unwrap();
+    assert_eq!(v, ReplyVerdict::Pass);
+    assert_eq!(args_to(&w, &ep("ga")).len(), 1, "the snapshotted all row was still called, and was not re-authorized");
+    assert_eq!(authz_rows(&w, "capability:ga", "deny").await, 0, "the reply phase asked the policy engine nothing");
+    // a fresh plan sees the change
+    assert!(reply_hooks_in_scope(&w.deps, &ctx, &GuardAuthz::default()).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn an_all_reply_guard_with_no_keyring_means_no_plan_and_no_calls() {
+    // spec D12: without a keyring no delegation or identity token can be minted, so `all` changes nothing: no hooks, no calls
+    let cap = mail_cap().with_endpoint_answer(&ep("ga"), REPLY, ok(json!([])), None);
+    let w = world_full(FakeLlm::scripted(vec![]), &[all_guard("ga")], Arc::new(cap), None, false, |d| d.keyring = None).await;
+    let ctx = turn_ctx(&w.pool, w.alice, CHAN, "c1").await;
+    assert!(
+        reply_hooks_in_scope(&w.deps, &ctx, &GuardAuthz::default()).await.unwrap().is_none(),
+        "no keyring, no hooks, whatever the scope"
+    );
+    assert!(args_to(&w, &ep("ga")).is_empty(), "and the guard was never called");
+}
+
+#[tokio::test]
+async fn an_all_reply_guard_with_uses_gets_a_service_delegation() {
+    let cap = mail_cap().with_endpoint_answer(&ep("ga"), REPLY, ok(json!([])), None);
+    let w = world(vec![], &[all_guard("ga")], cap).await;
+    sqlx::query(r#"UPDATE capability_manifest SET uses = '{"llm": true}'::jsonb WHERE name = 'ga'"#).execute(&w.pool).await.unwrap();
+    let svc = common::seed_service_principal(&w.pool, "ga").await;
+    let (ctx, plan) = plan_for(&w, "c1").await;
+    run_turn_reply_hooks(&w.deps, &ctx, &plan, turn_reply_args(TurnKind::Inbound, "R"), None).await.unwrap();
+    let d = w.cap.calls_with_delegation().into_iter().find(|((e, _, t), _)| e == &ep("ga") && t == REPLY).and_then(|(_, d)| d).expect("a delegation");
+    let c = w.deps.keyring.as_ref().unwrap().verify_delegation(&d).unwrap();
+    assert_eq!((c.mode, c.sub.as_str()), (DelegationMode::Service, svc.0.to_string().as_str()));
 }

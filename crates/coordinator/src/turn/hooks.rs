@@ -18,7 +18,7 @@ use crate::blob::{attachment_kind, AttachmentKind};
 use crate::capability::health::Source;
 use crate::capability::CallContext;
 use kubeclaw_store::capability::load_all_capability_manifests;
-use kubeclaw_store::hook_config::{mime_matches, OnError};
+use kubeclaw_store::hook_config::{mime_matches, HookScope, OnError};
 use unicode_normalization::UnicodeNormalization;
 
 /// Ceiling on bytes the coordinator will inline into an MCP call. Distinct
@@ -918,7 +918,13 @@ pub fn combine_reply(records: &[HookRecord]) -> (ReplyVerdict, Vec<GuardAudit>) 
 /// Writes the guard audit rows, best effort: a failed insert is logged (ids and reason only, never text) and never alters the
 /// verdict (spec 8).
 pub(super) async fn write_guard_audits(deps: &TurnDeps, ctx: &TurnContext, audits: &[GuardAudit]) {
-    write_guard_audits_to(&deps.pool, ctx.principal, &ctx.turn_id.0, &format!("channel:{}", ctx.channel_instance), audits).await;
+    let (audit_id, audit_via) = turn_audit_keys(ctx);
+    write_guard_audits_to(&deps.pool, ctx.principal, &audit_id, &audit_via, audits).await;
+}
+
+/// The `(audit_id, via)` a turn's guard rows carry: the one source for the wrapper's audit writes and `GuardSubject`.
+fn turn_audit_keys(ctx: &TurnContext) -> (String, String) {
+    (ctx.turn_id.0.clone(), format!("channel:{}", ctx.channel_instance))
 }
 
 /// The guard audit rows for `principal`, best effort (a failed insert is logged, ids and reason only, and never alters the verdict).
@@ -1445,8 +1451,8 @@ impl ReplyPlan {
     }
 }
 
-/// `Some` iff a keyring exists and at least one capability declares `on_turn_reply` and the principal holds
-/// `invoke capability:<name>` (the existing hook scope rule). `authz` memoises each decision, so it is audited once per turn. `Err`
+/// `Some` iff a keyring exists and at least one capability declares `on_turn_reply` that is in scope: `scope: "all"`, or the principal holds
+/// `invoke capability:<name>` (the existing rule; an `all` row asks nothing). `authz` memoises each decision, so it is audited once per turn. `Err`
 /// only for a manifest-load or policy failure, which fails the turn like the other guard phases.
 pub async fn reply_hooks_in_scope(
     deps: &TurnDeps,
@@ -1465,14 +1471,18 @@ pub async fn reply_hooks_in_scope(
         {
             continue;
         }
-        let allowed = match authz.get(&row.name) {
-            Some(a) => a,
-            None => {
-                let a = authorize_capability(deps.policy.as_ref(), ctx, &row.name).await?;
-                authz.set(&row.name, a);
-                a
+        // D14: THE place a reply guard's scope is decided; the reply phase reads the snapshotted row and never re-evaluates it.
+        let allowed = row_in_scope(row.hook_scope(HookKind::OnTurnReply.hook()), || async {
+            match authz.get(&row.name) {
+                Some(a) => Ok(a),
+                None => {
+                    let a = authorize_capability(deps.policy.as_ref(), ctx, &row.name).await?;
+                    authz.set(&row.name, a);
+                    Ok(a)
+                }
             }
-        };
+        })
+        .await?;
         if allowed {
             planned.push(row);
         }
@@ -1617,6 +1627,20 @@ fn skip_row(
     }
 }
 
+/// Whether a hook row is in scope for the guarded principal. `All` is in scope for everyone and NEVER asks `granted` (no
+/// `authorize` call, so no `capability:<guard>` authz row and no `GuardAuthz` entry); `Granted` asks it. The one place the two
+/// scope values differ.
+pub(crate) async fn row_in_scope<F, Fut>(scope: HookScope, granted: F) -> anyhow::Result<bool>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<bool>>,
+{
+    match scope {
+        HookScope::All => Ok(true),
+        HookScope::Granted => granted().await,
+    }
+}
+
 /// The turn's guard phase: a thin wrapper that builds the [`GuardEnv`] and [`GuardSubject`] from the turn and runs
 /// [`run_phase_in`].
 async fn run_phase(
@@ -1640,12 +1664,13 @@ async fn run_phase(
             crate::capability::delegation_ttl(),
         )
     };
+    let (audit_id, audit_via) = turn_audit_keys(ctx);
     let subject = GuardSubject {
         principal: ctx.principal,
         channel_instance: &ctx.channel_instance,
         conversation_ref: &ctx.conversation_ref,
-        audit_id: ctx.turn_id.0.clone(),
-        audit_via: format!("channel:{}", ctx.channel_instance),
+        audit_id,
+        audit_via,
         call_turn_id: Some(&ctx.turn_id.0),
         skip_capability: None,
         granted_delegation: &granted,
@@ -1684,6 +1709,10 @@ async fn run_phase_in(
         else {
             continue;
         };
+        // The caller's own guard never guards its own calls (`/mcp`); `None` on the turn path.
+        if subject.skip_capability == Some(row.name.as_str()) {
+            continue;
+        }
         // This capability's own payload: for `on_attachment` only the attachments its filter accepts.
         let (mut payload, received_audio, received) = match &source {
             Payload::Fixed(p) => (p.clone(), false, Vec::new()),
@@ -1737,20 +1766,26 @@ async fn run_phase_in(
                 )
             }
         };
-        let allowed = match &source {
-            // Authorized once, when the plan was taken (spec 4.1): a revocation mid-turn does not reach a planned row.
-            Payload::TurnReply { .. } => true,
-            // sequential within a turn, so a miss is decided (and audited) once and then reused
-            Payload::ToolResult { authz, .. } | Payload::ToolCall { authz, .. } => match authz.get(&row.name) {
-                Some(a) => a,
-                None => {
-                    let a = authorize_capability_for(env.policy, subject.principal, subject.channel_instance, &row.name).await?;
-                    authz.set(&row.name, a);
-                    a
-                }
-            },
-            _ => authorize_capability_for(env.policy, subject.principal, subject.channel_instance, &row.name).await?,
-        };
+        // D1-D3: scope is a per-hook setting of the GUARD kinds only (`scope_for` reads `Granted` for every other hook).
+        let scope = row.hook_scope(kind.hook());
+        let is_all = scope == HookScope::All;
+        let allowed = row_in_scope(scope, || async {
+            match &source {
+                // Authorized once, when the plan was taken (spec 4.1): a revocation mid-turn does not reach a planned row.
+                Payload::TurnReply { .. } => Ok(true),
+                // sequential within a turn, so a miss is decided (and audited) once and then reused
+                Payload::ToolResult { authz, .. } | Payload::ToolCall { authz, .. } => match authz.get(&row.name) {
+                    Some(a) => Ok(a),
+                    None => {
+                        let a = authorize_capability_for(env.policy, subject.principal, subject.channel_instance, &row.name).await?;
+                        authz.set(&row.name, a);
+                        Ok(a)
+                    }
+                },
+                _ => authorize_capability_for(env.policy, subject.principal, subject.channel_instance, &row.name).await,
+            }
+        })
+        .await?;
         if !allowed {
             continue;
         }
@@ -1827,7 +1862,14 @@ async fn run_phase_in(
                 continue;
             }
         };
-        let delegation = match (subject.granted_delegation)(&row) {
+        // An `all` guard never acts as the user it guards (D5): a service delegation as `svc:<capability>`, or none without `uses`.
+        // A missing or disabled principal or a mint error is this row's problem (`skip_row`, the row's own `on_error`).
+        let delegation = if is_all {
+            super::delegation::service_delegation(env.pool, keyring, &row.name, &row.uses).await
+        } else {
+            (subject.granted_delegation)(&row)
+        };
+        let delegation = match delegation {
             Ok(d) => d,
             Err(e) => {
                 let err = anyhow::anyhow!(
@@ -1844,7 +1886,7 @@ async fn run_phase_in(
         // credentials -- availability of a hook never depends on a user's keys. Nothing from the refusal text, the token or its
         // claims is logged.
         let user_creds = match subject.turn {
-            Some((deps, ctx)) if kind == HookKind::OnTurnPre && !row.user_credentials.is_empty() && ctx.origin.direct => {
+            Some((deps, ctx)) if kind == HookKind::OnTurnPre && !is_all && !row.user_credentials.is_empty() && ctx.origin.direct => {
                 match super::capability_user_credentials(deps, keyring, ctx, &row, declared).await {
                     Ok(c) => c,
                     Err(_refusal) => {
@@ -2020,6 +2062,35 @@ async fn run_phase_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn row_in_scope_never_asks_the_grant_for_all_and_follows_it_for_granted() {
+        use kubeclaw_store::hook_config::HookScope;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for answer in [true, false] {
+            let asked = AtomicUsize::new(0);
+            let all = row_in_scope(HookScope::All, || async {
+                asked.fetch_add(1, Ordering::SeqCst);
+                Ok(answer)
+            })
+            .await
+            .unwrap();
+            assert!(all, "all is in scope whatever the grant says");
+            assert_eq!(asked.load(Ordering::SeqCst), 0, "and the grant is never asked");
+            let granted = row_in_scope(HookScope::Granted, || async {
+                asked.fetch_add(1, Ordering::SeqCst);
+                Ok(answer)
+            })
+            .await
+            .unwrap();
+            assert_eq!(granted, answer);
+            assert_eq!(asked.load(Ordering::SeqCst), 1, "positive control: a granted row asks exactly once");
+        }
+        let down = || async { Err::<bool, _>(anyhow::anyhow!("policy down")) };
+        assert!(row_in_scope(HookScope::Granted, down).await.is_err(), "a policy failure on a granted row is an Err");
+        assert!(row_in_scope(HookScope::All, down).await.unwrap(), "an all row has no authorization error source");
+    }
+
 
     /// Drift pin (#131): the schema's `_meta` key is the constant the runtime reads.
     #[test]
