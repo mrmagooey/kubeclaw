@@ -2333,6 +2333,7 @@ Shipped: `hook_config.<guard>.scope: "granted" | "all"` on `on_turn_pre`, `on_to
 - Existing `all` hooks are not re-checked when the setter's grants change.
 - The `admin:roles` decision reads the stored manifest before the write lock, so the race above can only remove an `all` hook (a capabilities-only admin overwriting it), never add one.
 - `crates/coordinator/tests/capability_manifest_writers.rs` (the `capability_manifest` writer scan) is a tripwire with known blind spots: it scans `crates/*/src` (including `cfg(test)` modules), `deploy`, `scripts`, `reference` and `conformance` for the literal statements `insert into`/`update`/`delete from capability_manifest` (case and line breaks normalised). It misses migrations, `build.rs`, `e2e`, helm, quoted or schema-qualified table names, `TRUNCATE`/`COPY`, and table names built with `format!`.
+- A malformed stored `hook_config.<hook>.scope` (direct SQL only) is read as `granted` and logs a warning on every manifest load (not once); the hook silently stays non-mandatory.
 - Still outside `all` coverage: service-mode `/mcp` calls, the 5a output preview (never shown to the result guard) and the coordinator's own fixed texts.
 
 ## 5. What to do next
