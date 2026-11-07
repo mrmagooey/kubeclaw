@@ -371,6 +371,36 @@ pub(crate) const NOT_HELD_BY_TASK_OUTPUT: &str = "NOT EXISTS ( \
                AND t.delivery_status IN ('none', 'pending') \
          )";
 
+/// Deletes the blobs among `shas` (of `instance`) that no message references any more and no task still holds as its pending output.
+/// Locks the candidates first, sorted (`bind_attachments`' lock order, so no deadlock cycle; waits for a concurrent bind to commit), then
+/// deletes in a NEW statement so its snapshot sees that commit. Returns how many blobs went. Shared by the conversation erase and the
+/// message tombstone.
+pub(crate) async fn delete_unreferenced_blobs(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    instance: &str,
+    shas: &[String],
+) -> anyhow::Result<u64> {
+    if shas.is_empty() {
+        return Ok(0);
+    }
+    sqlx::query("SELECT sha256 FROM blob WHERE channel_instance_id = $1 AND sha256 = ANY($2) ORDER BY sha256 FOR UPDATE")
+        .bind(instance)
+        .bind(shas)
+        .fetch_all(&mut **tx)
+        .await?;
+    Ok(sqlx::query(&format!(
+        "DELETE FROM blob b WHERE b.channel_instance_id = $1 AND b.sha256 = ANY($2) AND NOT EXISTS ( \
+             SELECT 1 FROM message_attachment ma \
+             WHERE ma.channel_instance_id = b.channel_instance_id AND ma.sha256 = b.sha256) \
+         AND {NOT_HELD_BY_TASK_OUTPUT}"
+    ))
+    .bind(instance)
+    .bind(shas)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected())
+}
+
 /// A7: deletes every blob older than the 1 hour orphan grace with no
 /// surviving `message_attachment` reference. One `DELETE`, run
 /// opportunistically on each upload (`crates/coordinator/src/blob.rs`) --
