@@ -1740,4 +1740,37 @@ mod task_admission_tests {
             &claims(p, "tool:rag", 1, "chan")
         ));
     }
+
+    /// Spec 4.4 / D5: the delegation minted for an `all` guard (`service_delegation`) is admitted by the REAL service arm while
+    /// `svc:<capability>` is active, and refused (`TokenRevoked`) once its epoch is rotated.
+    #[tokio::test]
+    async fn an_all_guards_service_delegation_is_admitted_until_the_epoch_rotates() {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        let ring = KeyRing::generate("k1");
+        let state = GatewayState::try_new(
+            pool.clone(),
+            Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
+            Some(ring.clone()),
+            Arc::new(crate::turn::live::LiveTurns::default()),
+            GatewayConfig::from_lookup(|_| None).unwrap().with_default_model("m"),
+            "http://127.0.0.1:1",
+        )
+        .unwrap();
+        let id: uuid::Uuid = sqlx::query_scalar(r#"INSERT INTO "user" (username, kind, status) VALUES ('svc:g', 'service', 'active') RETURNING id"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let uses = kubeclaw_store::registry::Uses { llm: true, ..Default::default() };
+        let tok = crate::turn::delegation::service_delegation(&pool, &ring, "g", &uses).await.unwrap().expect("a token");
+        let claims = ring.verify_delegation(&tok).unwrap();
+        let (principal, channel) = admit_session(&state, &claims, "llm", false).await.expect("admitted while svc:g is active");
+        assert_eq!((principal.0, channel), (id, None));
+        kubeclaw_store::identity::rotate_service_token_epoch(&pool, "g").await.unwrap().expect("rotated");
+        assert!(
+            matches!(admit_session(&state, &claims, "llm", false).await, Err(Reason::TokenRevoked)),
+            "the outstanding delegation is revoked by the rotation"
+        );
+        let fresh = ring.verify_delegation(&crate::turn::delegation::service_delegation(&pool, &ring, "g", &uses).await.unwrap().unwrap()).unwrap();
+        assert!(admit_session(&state, &fresh, "llm", false).await.is_ok(), "control: a delegation minted after the rotation is admitted");
+    }
 }

@@ -1796,3 +1796,55 @@ async fn a_follow_up_with_several_injections_and_no_group_is_refused_before_anyt
     assert_eq!(fresh(&d, a.id).await.delivery, DeliveryStatus::Delivered);
     assert_eq!(fresh(&d, b.id).await.delivery, DeliveryStatus::Pending);
 }
+
+// ---------- mandatory scope: docs/specs/2026-10-30-v2-mandatory-hook-coverage.md 4.11, 8.2 ----------
+
+#[tokio::test]
+async fn an_all_on_tool_result_guard_covers_a_task_followup_for_an_owner_without_the_grant() {
+    for (cfg, guarded_run) in [(json!({"include_content": true, "scope": "all"}), true), (json!({"include_content": true}), false)] {
+        let d = world(1).await;
+        let (deps, cap) = guarded_with(&d, cfg.clone(), deny(), false).await; // the owner holds no capability:ga grant
+        let row = completed(&d, "scan-1", text("TOP-SECRET scan output"), false).await;
+        assert_eq!(tick_on(&deps).await, vec![(row.id, DeliveryOutcome::Started)]);
+        let seen_text = result_text(&d.llm.requests()[0], &tool_use_id(&row));
+        let ga_calls = cap.arguments().into_iter().filter(|(e, _)| e == "http://ga.test/mcp").count();
+        if guarded_run {
+            assert!(seen_text.ends_with("tool result withheld by ga"), "{cfg}: {seen_text}");
+            assert_eq!(ga_calls, 1);
+            assert_eq!(guard_rows(&d).await[0].2, "result_denied");
+        } else {
+            assert!(seen_text.contains("TOP-SECRET scan output"), "{cfg}: scope absent, no grant, no guard: {seen_text}");
+            assert_eq!(ga_calls, 0);
+            assert!(guard_rows(&d).await.is_empty());
+        }
+    }
+}
+
+/// Spec 8.2: the channel ceiling does not matter either: the owner holds `capability:ga` herself, but no channel-ceiling row grants it.
+#[tokio::test]
+async fn an_all_on_tool_result_guard_covers_a_task_followup_when_the_ceiling_lacks_the_grant() {
+    let d = world(1).await;
+    let (deps, cap) = guarded_with(&d, json!({"include_content": true, "scope": "all"}), deny(), false).await;
+    // `grant_role` is the user-level grant only
+    common::grant_role(&d.pool, "user", &d.principal.0.to_string(), "invoke", "capability:ga").await;
+    let row = completed(&d, "scan-1", text("TOP-SECRET scan output"), false).await;
+    assert_eq!(tick_on(&deps).await, vec![(row.id, DeliveryOutcome::Started)]);
+    assert!(result_text(&d.llm.requests()[0], &tool_use_id(&row)).ends_with("tool result withheld by ga"));
+    assert_eq!(cap.arguments().into_iter().filter(|(e, _)| e == "http://ga.test/mcp").count(), 1, "outside the ceiling, still guarded");
+}
+
+/// Spec 8.2: an `all` guard asks the policy engine nothing: it writes no `capability:ga` authz row. Positive control: the same guard
+/// under `granted` with the grant writes some (compared, so a listing row the world may also write cannot hide the difference).
+#[tokio::test]
+async fn an_all_task_result_guard_writes_no_capability_authz_row_and_the_granted_one_does() {
+    let mut rows = Vec::new();
+    for (cfg, granted) in [(json!({"include_content": true, "scope": "all"}), false), (json!({"include_content": true}), true)] {
+        let d = world(1).await;
+        let (deps, _cap) = guarded_with(&d, cfg, deny(), granted).await;
+        completed(&d, "scan-1", text("TOP-SECRET scan output"), false).await;
+        tick_on(&deps).await;
+        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = 'capability:ga'").fetch_one(&d.pool).await.unwrap();
+        rows.push(n);
+    }
+    assert!(rows[1] > rows[0], "the granted guard added authorization rows ({}) over the all-scope one ({})", rows[1], rows[0]);
+}

@@ -36,6 +36,47 @@ fn no_body(status: StatusCode) -> AdminError {
     AdminError::from(status)
 }
 
+/// The grant that guards `POST|DELETE /admin/bindings` (`binding_routes::GRANT`): whoever may bind a guard to every principal is who may
+/// make a guard apply to every principal (docs/specs/2026-10-30-v2-mandatory-hook-coverage.md 4.2). No new admin resource.
+const GRANT_ROLES: &str = "admin:roles";
+
+/// `admin admin:roles` for a request that sets, keeps, changes or removes a capability's mandatory (`scope: "all"`) guard hook. A
+/// missing grant is the 403 `escalation_refused` (and the escalation log line, `action` names which write path); an infrastructure
+/// failure stays what `require_admin_grant` made of it.
+async fn require_roles_for_mandatory_scope(
+    state: &AdminState,
+    actor: PrincipalId,
+    name: &str,
+    action: &'static str,
+) -> Result<(), AdminError> {
+    match require_admin_grant(state.policy.as_ref(), actor, GRANT_ROLES, Verb::Admin).await {
+        Ok(()) => Ok(()),
+        Err(e) if e.status == StatusCode::FORBIDDEN => {
+            let missing = escalation::NotDominated { missing_grant: "admin admin:roles".to_string() };
+            escalation::log_refusal(actor, "capability", name, action, &missing);
+            let mut err = AdminError::forbidden_because(
+                "escalation_refused",
+                "changing a capability with a mandatory (scope all) guard hook requires the `admin admin:roles` permission",
+            );
+            err.required_permission = Some(GRANT_ROLES.to_string());
+            err.required_verb = Some("admin".to_string());
+            Err(err)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// One `info` line per hook this PUT newly makes mandatory, in the style of `log_on_tool_call_widening`.
+fn log_mandatory_scope_set(principal: &PrincipalId, old: Option<&CapabilityManifest>, new: &CapabilityManifest) {
+    let before = old.map(|m| (m.hooks.as_slice(), &m.hook_config));
+    for hook in validation::newly_mandatory_hooks(before, &new.hooks, &new.hook_config) {
+        tracing::info!(
+            admin = %principal.0, kind = "capability", name = %new.name, hook = hook.dotted(),
+            "admin registry hook scope all set"
+        );
+    }
+}
+
 /// A PUT answers with the stored resource (the same body a GET returns); spec §4.6 `warnings` ride along as an extra field, omitted
 /// when there are none.
 fn put_response<T: serde::Serialize>(
@@ -682,19 +723,35 @@ pub async fn put_capability_route(
             .into());
     }
 
+    // D6 (before any 403, so malformed input is a 400 and never a permission probe): a mandatory guard never receives user credentials.
+    if let Some(message) = validation::mandatory_user_credentials_conflict(
+        &manifest.name,
+        &manifest.hooks,
+        &manifest.hook_config,
+        &manifest.user_credentials,
+    ) {
+        return Err(AdminError::bad_request("mandatory_guard_user_credentials", message).with_field("user_credentials"));
+    }
+
     refuse_unregistered_uses(&state.pool, &manifest.uses).await?;
 
     guard_workload_change(&state, principal, &manifest).await?;
 
-    // The old `hooks` decide whether this PUT newly declares `kubeclaw.on_tool_call`; informational only, so a failed read is
-    // logged and read as "no old manifest" (a spurious warning is harmless, a 500 here would not be).
-    let old_hooks: Option<Vec<String>> = match registry::get_capability(&state.pool, &manifest.name).await {
-        Ok(m) => m.map(|m| m.hooks),
-        Err(e) => {
-            tracing::error!(error = ?e, capability = ?manifest.name, "reading the stored hooks for the on_tool_call warning failed");
-            None
-        }
-    };
+    // docs/specs/2026-10-30-v2-mandatory-hook-coverage.md 4.2: this read DECIDES an authorization, so a failure is a 500 (fail closed). It
+    // also supplies the old `hooks` for the on_tool_call warning and the old `hook_config` for the scope log.
+    let stored_before = registry::get_capability(&state.pool, &manifest.name).await.map_err(|e| {
+        tracing::error!(error = ?e, capability = ?manifest.name, "reading the stored manifest for the mandatory-scope check failed");
+        no_body(StatusCode::INTERNAL_SERVER_ERROR)
+    })?;
+    let old_mandatory = stored_before
+        .as_ref()
+        .is_some_and(|m| !kubeclaw_store::hook_config::mandatory_guard_hooks(&m.hooks, &m.hook_config).is_empty());
+    let new_mandatory = !kubeclaw_store::hook_config::mandatory_guard_hooks(&manifest.hooks, &manifest.hook_config).is_empty();
+    if old_mandatory || new_mandatory {
+        let action = if old_mandatory { "replace_mandatory_scope" } else { "set_mandatory_scope" };
+        require_roles_for_mandatory_scope(&state, principal, &manifest.name, action).await?;
+    }
+    let old_hooks: Option<Vec<String>> = stored_before.as_ref().map(|m| m.hooks.clone());
 
     let (outcome, svc_id) =
         match registry::put_capability_with_principal(&state.pool, &manifest).await {
@@ -724,9 +781,17 @@ pub async fn put_capability_route(
     }
     log_capability_put(&principal, &manifest, &outcome);
     log_on_tool_call_widening(&principal, &manifest.name, old_hooks.as_deref(), &manifest.hooks);
+    log_mandatory_scope_set(&principal, stored_before.as_ref(), &manifest);
     let mut warnings = validation::identity_claims_warnings(manifest.identity_claims.as_ref());
     warnings.extend(validation::endpoint_warnings(&manifest.endpoint));
     warnings.extend(validation::on_tool_call_warnings(&manifest.name, old_hooks.as_deref(), &manifest.hooks));
+    warnings.extend(validation::mandatory_scope_warnings(
+        &manifest.name,
+        &manifest.hooks,
+        &manifest.hook_config,
+        manifest.identity_claims.as_ref(),
+        &manifest.uses,
+    ));
     if let Some(svc_id) = svc_id {
         // The principal was created (or found) by the put itself; the default buckets are (re)ensured here (spec
         // §6.4): no bucket = unmetered. A failure is a 500 with the manifest stored, and an idempotent re-put repairs it.
@@ -854,6 +919,18 @@ pub async fn delete_capability_route(
         Verb::Admin,
     )
     .await?;
+    // docs/specs/2026-10-30-v2-mandatory-hook-coverage.md 4.2: deleting a capability with a mandatory guard needs admin:roles too. Checked
+    // before the retirement, which is a side effect that must not happen on a refused delete.
+    let stored_before = registry::get_capability(&state.pool, &name).await.map_err(|e| {
+        tracing::error!(error = ?e, capability = ?name, "reading the stored manifest for the mandatory-scope check failed");
+        no_body(StatusCode::INTERNAL_SERVER_ERROR)
+    })?;
+    if stored_before
+        .as_ref()
+        .is_some_and(|m| !kubeclaw_store::hook_config::mandatory_guard_hooks(&m.hooks, &m.hook_config).is_empty())
+    {
+        require_roles_for_mandatory_scope(&state, principal, &name, "delete_mandatory_scope").await?;
+    }
     // Retire FIRST (idempotent; over-retiring is safe). If it fails, the
     // manifest stays in place and the operator can retry the delete -- a
     // retry after a manifest-only delete would 404 and never retire.

@@ -16,6 +16,7 @@ docs_https_proxy
 docs_inbound_documents
 docs_issues_51_90
 docs_issues_91_117
+docs_mandatory_hook_scope
 docs_principal_lifecycle
 docs_public_egress
 docs_small_interface_items

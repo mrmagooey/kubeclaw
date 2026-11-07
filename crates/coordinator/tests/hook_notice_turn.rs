@@ -504,3 +504,42 @@ async fn run_tool_result_hooks_returns_the_notice_it_read() {
     assert_eq!(got.notices, vec![Notice { capability: "nf".into(), hook: "kubeclaw/on_tool_result", text: "direct notice".into() }]);
     assert!(matches!(got.verdict, ToolResultVerdict::Pass), "the notice does not alter the verdict");
 }
+
+// ---------- mandatory scope: docs/specs/2026-10-30-v2-mandatory-hook-coverage.md 4.11, 8.2 ----------
+
+#[tokio::test]
+async fn an_all_on_tool_result_guard_notice_reaches_the_guarded_principal_without_the_grant() {
+    for (cfg, want) in [(json!({RES: {"scope": "all"}}), 1usize), (json!({}), 0usize)] {
+        let w = world(scripted(peek_script()), &[RES], cfg.clone(), fake(vec![notice_for(RES, json!("heads up"))]), |_| {}).await;
+        sqlx::query("DELETE FROM role_permission WHERE resource = 'capability:nf'").execute(&w.pool).await.unwrap(); // alice loses nf
+        say(&w, "c1", &turn_id(), "go").await.unwrap();
+        let rows = notices(&w).await;
+        assert_eq!(rows.len(), want, "{cfg}");
+        if want == 1 {
+            assert_eq!((rows[0].0.as_str(), rows[0].2.as_str()), ("nf", "heads up"), "buffered to the guarded principal's own conversation");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_all_reply_guard_notice_is_ignored_while_the_post_notice_beside_it_is_queued() {
+    // `rg`: an UNGRANTED mandatory reply guard that denies and also tries to notify; `nf` (granted) notifies from on_turn_post. The grant
+    // of `nf` stays (on_turn_post is grant-scoped); the reply guard runs only because it is `all`.
+    let cap = fake(vec![notice_for(POST, json!("from post"))]).with_endpoint_answer(
+        &ep("rg"),
+        REPLY,
+        CallResult { content: json!([]), is_error: false },
+        Some(json!({NOTICE: "from reply", "kubeclaw/verdict": "deny"})),
+    );
+    let w = world(scripted(vec![common::done()]), &[POST], json!({}), cap, |_| {}).await;
+    common::seed_capability(&w.pool, "rg", &ep("rg"), &[REPLY]).await;
+    sqlx::query("UPDATE capability_manifest SET hook_config = $1 WHERE name = 'rg'")
+        .bind(json!({REPLY: {"scope": "all"}}))
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    say(&w, "c1", &turn_id(), "hello").await.unwrap();
+    assert_eq!(w.sink.last_end().text, "rg: reply declined", "positive control: the ungranted all reply guard DID run and denied");
+    let texts: Vec<String> = notices(&w).await.into_iter().map(|r| format!("{}:{}", r.0, r.2)).collect();
+    assert_eq!(texts, vec!["nf:from post".to_string()], "the reply guard's notice is never read (gap 3 carve-out); the post notice is");
+}

@@ -71,6 +71,45 @@ pub(crate) fn job_task_delegation(
         .map(Some)
 }
 
+/// The delegation of an `all`-scope guard (docs/specs/2026-10-30-v2-mandatory-hook-coverage.md 4.4): service mode, `sub` the
+/// capability's SERVICE principal `svc:<capability>`, `via capability:<capability>`, depth 1, `epoch` that principal's CURRENT
+/// `token_epoch` (read at every mint, so a rotation takes effect on the next call and revokes outstanding tokens at the gateway), no
+/// turn, channel, conversation or task fields. A mandatory guard never acts as the user it guards. `Ok(None)` when the capability
+/// declares no `uses` (no gateway access, as `turn_delegation`); a missing, non-`active` or invalidly named principal is an `Err`
+/// (the caller's `skip_row` applies the row's `on_error`). The error text names the capability and the state, never a token.
+pub(crate) async fn service_delegation(
+    pool: &sqlx::PgPool,
+    keyring: &KeyRing,
+    capability: &str,
+    uses: &Uses,
+) -> anyhow::Result<Option<String>> {
+    if uses.is_empty() {
+        return Ok(None);
+    }
+    let none = || anyhow::anyhow!("capability {capability} has no service principal (svc:{capability})");
+    let id = kubeclaw_store::identity::service_principal_id(pool, capability).await?.ok_or_else(none)?;
+    let (status, epoch) = kubeclaw_store::task::service_principal_state(pool, capability).await?.ok_or_else(none)?;
+    if status != "active" {
+        anyhow::bail!("the service principal svc:{capability} is {status}, not active");
+    }
+    keyring
+        .mint_delegation(
+            &DelegationClaims {
+                sub: id.to_string(),
+                via: format!("capability:{capability}"),
+                mode: DelegationMode::Service,
+                turn_id: None,
+                channel_instance: None,
+                conversation_ref: None,
+                depth: 1,
+                epoch: Some(epoch),
+                task_id: None,
+            },
+            crate::capability::delegation_ttl(),
+        )
+        .map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,5 +262,89 @@ mod tests {
         assert_eq!((c.mode, c.via.as_str(), c.depth, c.epoch), (kubeclaw_broker::DelegationMode::Task, "tool:scan", 1, Some(0)));
         assert_eq!(c.task_id, Some(task.0.to_string()));
         assert_eq!((c.channel_instance.as_deref(), c.conversation_ref.as_deref()), (Some("chan-1"), Some("conv-1")));
+    }
+}
+
+#[cfg(test)]
+mod service_tests {
+    use super::*;
+    use kubeclaw_store::registry::Uses;
+
+    fn uses_llm() -> Uses {
+        Uses { llm: true, ..Default::default() }
+    }
+
+    async fn svc(pool: &sqlx::PgPool, capability: &str, status: &str) -> uuid::Uuid {
+        sqlx::query_scalar(r#"INSERT INTO "user" (username, kind, status) VALUES ($1, 'service', $2) RETURNING id"#)
+            .bind(format!("svc:{capability}"))
+            .bind(status)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    fn exp_of(token: &str) -> i64 {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        let payload = URL_SAFE_NO_PAD.decode(token.split('.').nth(1).unwrap()).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&payload).unwrap()["exp"].as_i64().unwrap()
+    }
+
+    #[tokio::test]
+    async fn service_delegation_has_the_service_shape() {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        let ring = KeyRing::generate("k1");
+        let id = svc(&pool, "guard", "active").await;
+        sqlx::query(r#"UPDATE "user" SET token_epoch = 4 WHERE id = $1"#).bind(id).execute(&pool).await.unwrap();
+        let tok = service_delegation(&pool, &ring, "guard", &uses_llm()).await.unwrap().expect("non-empty uses -> a token");
+        // verify_delegation applies check_delegation_shape: a service token without an epoch, or with turn fields, would not verify
+        let c = ring.verify_delegation(&tok).unwrap();
+        assert_eq!(c.mode, DelegationMode::Service);
+        assert_eq!(c.sub, id.to_string(), "the SERVICE principal, never a user");
+        assert_eq!(c.via, "capability:guard");
+        assert_eq!((c.depth, c.epoch), (1, Some(4)), "the principal's CURRENT token_epoch");
+        assert!(c.turn_id.is_none() && c.channel_instance.is_none() && c.conversation_ref.is_none() && c.task_id.is_none());
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let ttl = exp_of(&tok) - now;
+        assert!((30..=36).contains(&ttl), "ttl is delegation_ttl() (35 s), got {ttl}");
+    }
+
+    #[tokio::test]
+    async fn service_delegation_is_none_without_uses_even_with_no_principal() {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        let ring = KeyRing::generate("k1");
+        assert_eq!(service_delegation(&pool, &ring, "ghost", &Uses::default()).await.unwrap(), None, "empty uses needs no principal");
+        assert!(service_delegation(&pool, &ring, "ghost", &uses_llm()).await.is_err(), "control: the same capability with uses needs one");
+    }
+
+    #[tokio::test]
+    async fn service_delegation_errs_for_a_missing_or_disabled_principal() {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        let ring = KeyRing::generate("k1");
+        let e = service_delegation(&pool, &ring, "g", &uses_llm()).await.unwrap_err();
+        assert!(e.to_string().contains("no service principal"), "{e}");
+        let id = svc(&pool, "g", "disabled").await;
+        let e = service_delegation(&pool, &ring, "g", &uses_llm()).await.unwrap_err();
+        assert!(e.to_string().contains("disabled"), "{e}");
+        sqlx::query(r#"UPDATE "user" SET status = 'active' WHERE id = $1"#).bind(id).execute(&pool).await.unwrap();
+        assert!(service_delegation(&pool, &ring, "g", &uses_llm()).await.unwrap().is_some(), "positive control: active mints");
+    }
+
+    #[tokio::test]
+    async fn a_service_delegation_minted_before_a_rotation_carries_the_old_epoch() {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        let ring = KeyRing::generate("k1");
+        svc(&pool, "g", "active").await;
+        let before = service_delegation(&pool, &ring, "g", &uses_llm()).await.unwrap().unwrap();
+        kubeclaw_store::identity::rotate_service_token_epoch(&pool, "g").await.unwrap().expect("rotated");
+        let after = service_delegation(&pool, &ring, "g", &uses_llm()).await.unwrap().unwrap();
+        assert_eq!(ring.verify_delegation(&before).unwrap().epoch, Some(0), "the old token keeps the old epoch (the gateway refuses it)");
+        assert_eq!(ring.verify_delegation(&after).unwrap().epoch, Some(1), "a fresh mint reads the epoch again, so the next call works");
+    }
+
+    #[tokio::test]
+    async fn service_delegation_errs_for_an_invalid_capability_name() {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        let ring = KeyRing::generate("k1");
+        assert!(service_delegation(&pool, &ring, "Bad Name!", &uses_llm()).await.is_err());
     }
 }

@@ -1487,3 +1487,133 @@ async fn a_real_follow_up_that_loses_a_member_behind_its_back_defers_the_group_w
     assert_eq!(count(&d.pool, "SELECT count(*) FROM message_attachment").await, 1, "a's output is attached once");
     assert_eq!(d.sink.last_end().rich.tool_failures.len(), 1);
 }
+
+// ---------- mandatory scope: docs/specs/2026-10-30-v2-mandatory-hook-coverage.md 4.11, 8.2 ----------
+
+/// A guard `ga` the task owner does NOT hold (no `invoke capability:ga`), answering every call with `replace` and a replacement text that
+/// starts with `REPLACEMENT-START` and is `bytes` long; `scope` goes into its `hook_config` entry (None: the member absent).
+async fn ungranted_replacing_guard(d: &D, scope: Option<&str>, bytes: usize) -> (Arc<TurnDeps>, Arc<FakeCapability>) {
+    seed_capability(&d.pool, "ga", "http://ga.test/mcp", &[GUARD_RES]).await;
+    let mut entry = json!({"include_content": true});
+    if let Some(s) = scope {
+        entry["scope"] = json!(s);
+    }
+    sqlx::query("UPDATE capability_manifest SET hook_config = $1 WHERE name = 'ga'")
+        .bind(json!({ GUARD_RES: entry }))
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    let replacement = format!("REPLACEMENT-START {}", "x".repeat(bytes - "REPLACEMENT-START ".len()));
+    let cap = Arc::new(FakeCapability::new(vec![], HashMap::new()).with_endpoint_answer(
+        "http://ga.test/mcp",
+        GUARD_RES,
+        kubeclaw_coordinator::CallResult { content: json!([{"type": "text", "text": replacement}]), is_error: false },
+        Some(json!({"kubeclaw/verdict": "replace"})),
+    ));
+    (Arc::new(rich_deps(d.pool.clone(), d.llm.clone(), cap.clone(), d.sink.clone())), cap)
+}
+
+#[tokio::test]
+async fn an_all_on_tool_result_guard_runs_once_per_group_member_without_a_grant() {
+    for (scope, runs) in [(Some("all"), 2usize), (None, 0usize)] {
+        let d = world_d(1).await;
+        let (deps, cap) = ungranted_replacing_guard(&d, scope, 100).await;
+        let (g, _) = group_of(&d, &["a", "b"]).await;
+        run_group(&d, &deps, g, &group_header(g, 2, 2, &[])).await;
+        assert_eq!(cap.contexts().len(), runs, "scope={scope:?}: one guard call per member, or none");
+        for m in task_group::group_members(&d.pool, g).await.unwrap() {
+            let text = result_text(&d.llm.requests()[0], &tool_use_id_of(&m));
+            assert_eq!(text.contains("REPLACEMENT-START"), runs == 2, "scope={scope:?}: {text}");
+        }
+    }
+}
+
+/// Spec 8.2: the replace ceiling is split by the real group size for an `all` guard too, and an `all` guard asks the policy engine nothing.
+/// At window 200 000 tokens the render budget is 100 000: n = 5 gives 20 000 and n = 2 gives 50 000, so a 30 000-byte replacement is
+/// withheld (closed failure) for 5 members and applied for 2.
+#[tokio::test]
+async fn an_all_guard_splits_the_replace_ceiling_by_the_group_size_and_writes_no_capability_authz_row() {
+    let authz = |d: &D| {
+        let pool = d.pool.clone();
+        async move { sqlx::query_scalar::<_, i64>("SELECT count(*) FROM authz_audit WHERE resource = 'capability:ga'").fetch_one(&pool).await.unwrap() }
+    };
+    let five = world_d(1).await;
+    assert_eq!(five.deps.context_window_tokens, 200_000, "the arithmetic above assumes the harness window");
+    let (deps5, cap5) = ungranted_replacing_guard(&five, Some("all"), 30_000).await;
+    let (g5, _) = group_of(&five, &["a", "b", "c", "d", "e"]).await;
+    run_group(&five, &deps5, g5, &group_header(g5, 5, 5, &[])).await;
+    assert_eq!(cap5.contexts().len(), 5, "the guard ran once per member although the owner holds no grant");
+    for m in task_group::group_members(&five.pool, g5).await.unwrap() {
+        let text = result_text(&five.llm.requests()[0], &tool_use_id_of(&m));
+        assert!(text.contains("tool result withheld: guard ga unavailable") && !text.contains("REPLACEMENT-START"), "over the 20 000 ceiling: {text}");
+    }
+    let two = world_d(1).await;
+    let (deps2, cap2) = ungranted_replacing_guard(&two, Some("all"), 30_000).await;
+    let (g2, _) = group_of(&two, &["a", "b"]).await;
+    run_group(&two, &deps2, g2, &group_header(g2, 2, 2, &[])).await;
+    assert_eq!(cap2.contexts().len(), 2);
+    for m in task_group::group_members(&two.pool, g2).await.unwrap() {
+        let text = result_text(&two.llm.requests()[0], &tool_use_id_of(&m));
+        assert!(text.contains("REPLACEMENT-START") && !text.contains("withheld"), "under the 50 000 ceiling at n = 2: {text}");
+    }
+    // the follow-up turn's own tool listing authorizes `capability:ga` once whatever the scope, so compare with the SAME run under
+    // `granted` scope and no grant: that guard is authorized (denied, so it does not run) and writes one more row; the all-scope one writes none
+    let none = world_d(1).await;
+    let (deps_n, cap_n) = ungranted_replacing_guard(&none, None, 30_000).await;
+    let (gn, _) = group_of(&none, &["a", "b", "c", "d", "e"]).await;
+    run_group(&none, &deps_n, gn, &group_header(gn, 5, 5, &[])).await;
+    assert_eq!(cap_n.contexts().len(), 0, "control: the granted-scope guard does not run for an ungranted owner");
+    let (all5, none5) = (authz(&five).await, authz(&none).await);
+    assert!(all5 < none5, "the granted-scope guard is authorized ({none5} rows) and the all-scope one is not ({all5})");
+    assert_eq!(authz(&two).await, all5, "and an all-scope guard adds no row per member either");
+    // positive control: the SAME guard under `granted` with the grant (`replacing_guard`) does write authorization rows
+    let ctl = world_d(1).await;
+    let (depsc, _) = replacing_guard(&ctl, 30_000).await;
+    let (gc, _) = group_of(&ctl, &["a", "b"]).await;
+    run_group(&ctl, &depsc, gc, &group_header(gc, 2, 2, &[])).await;
+    assert!(authz(&ctl).await > all5, "a granted guard is authorized per call, so the equality above is not vacuous");
+}
+
+/// Spec 8.2: one withheld member does not suppress the others. Same shape as `a_withheld_member_suppresses_only_its_own_output_...`
+/// with an owner who holds no grant: under `all` the completed member is withheld while the timed-out member (core text, never
+/// guarded) still shows its failed-run output; under `granted` (positive control) nothing is withheld.
+#[tokio::test]
+async fn with_an_all_guard_a_withheld_member_suppresses_only_its_own_output_for_an_owner_without_the_grant() {
+    for (scope, guarded) in [(Some("all"), true), (None, false)] {
+        let d = world_jobs(1).await;
+        let ok = output_job(&d, b"output of the completed job").await;
+        let slow = create_job_row(&d.pool, d.principal, "chan-1", "c1", "slow", None).await;
+        out::stage_chunk(&d.pool, slow.id, 0, b"partial output of the timed-out job", 64 * 1024 * 1024).await.unwrap();
+        assert!(matches!(out::finish_output(&d.pool, slow.id).await.unwrap(), FinishOutcome::Finished { .. }));
+        sqlx::query("UPDATE task SET deadline_at = now() - interval '1 second' WHERE id = $1").bind(slow.id.0).execute(&d.pool).await.unwrap();
+        assert_eq!(task::timeout_overdue(&d.pool, 10).await.unwrap(), vec![slow.id]);
+        seed_capability(&d.pool, "ga", "http://ga.test/mcp", &[RES]).await;
+        let mut entry = json!({"include_content": true});
+        if let Some(s) = scope {
+            entry["scope"] = json!(s);
+        }
+        sqlx::query("UPDATE capability_manifest SET hook_config = $1 WHERE name = 'ga'").bind(json!({ RES: entry })).execute(&d.pool).await.unwrap();
+        // no grant_both: the owner does not hold capability:ga
+        let cap = FakeCapability::new(vec![], HashMap::new()).with_endpoint_answer(
+            "http://ga.test/mcp",
+            RES,
+            kubeclaw_coordinator::CallResult { content: json!([]), is_error: false },
+            Some(json!({"kubeclaw/verdict": "deny"})),
+        );
+        let mut deps = rich_deps(d.pool.clone(), d.llm.clone(), Arc::new(cap), d.sink.clone());
+        deps.background = d.deps.background.clone();
+        let deps = Arc::new(deps);
+        let g = join_ids(&d, &[ok.id, slow.id]).await;
+        task_group::mark_ready_groups(&d.pool, 20).await.unwrap();
+        run_group(&d, &deps, g, "h").await;
+        let req = &d.llm.requests()[0];
+        let first = result_text(req, &tool_use_id_of(&ok));
+        if guarded {
+            assert!(first.ends_with("tool result withheld by ga") && !first.contains("output attached"), "scope all: {first}");
+        } else {
+            assert!(!first.contains("withheld"), "scope absent, no grant: not guarded: {first}");
+        }
+        let failed_run = result_text(req, &tool_use_id_of(&slow));
+        assert!(failed_run.contains("output from a failed run attached as att_"), "the other member is unaffected either way: {failed_run}");
+    }
+}

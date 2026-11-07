@@ -796,3 +796,29 @@ async fn a_job_completed_by_its_output_sends_the_replacement_text_to_an_include_
     assert_eq!(args["result"], kubeclaw_coordinator::task::background_text::OUTPUT_RESULT_TEXT);
     assert!(!args.to_string().contains("SPILLED"), "the file's bytes never reach the hook: {args}");
 }
+
+// ---------- mandatory scope: docs/specs/2026-10-30-v2-mandatory-hook-coverage.md 4.11 ----------
+
+#[tokio::test]
+async fn on_task_complete_stays_grant_scoped_when_a_guard_hook_of_the_same_capability_is_all() {
+    let w = world().await;
+    let server = mcp_server_with(ok_reply()).await;
+    // the same capability serves a mandatory on_tool_result guard; a scope seeded on on_task_complete itself is inert
+    register(
+        &w.pool,
+        "notifier",
+        &server.uri(),
+        &[HOOK, "kubeclaw.on_tool_result"],
+        None,
+        json!({"kubeclaw.on_tool_result": {"scope": "all"}, HOOK: {"scope": "all"}}),
+    )
+    .await;
+    finished(&w, "chan", "n-1", "x", false).await;
+    assert_eq!(deliver_pass(&w.deps).await.unwrap(), only(0, 0, 1), "no grant: skipped, never called, whatever the sibling hook's scope");
+    assert!(tool_calls(&server).await.is_empty());
+    // positive control: with the exact grant the same capability is called
+    grant(&w, "chan").await;
+    finished(&w, "chan", "n-2", "x", false).await;
+    assert_eq!(deliver_pass(&w.deps).await.unwrap(), only(1, 0, 0));
+    assert_eq!(tool_calls(&server).await.len(), 1);
+}

@@ -27,8 +27,8 @@ Non-goals:
 - Auditing or persisting arguments beyond what history already stores.
 - Rewriting arguments of builtin (`kubeclaw/*`) tools (§4.4).
 - **Guarding calls made through the workload gateway `/mcp`** (capability→capability, no turn). This is a known bypass
-  of an argument guard and is documented loudly as a turn-path-only control; it is handed to cycle 5 of this programme
-  (gap 6, mandatory hook coverage), which must decide gateway coverage for all guards.
+  of an argument guard and is documented loudly as a turn-path-only control (superseded for user-mode `/mcp` calls: `on_tool_call` now also runs there, see `2026-10-30-v2-mandatory-hook-coverage.md` section 4.7); it is handed to cycle 5 of this programme
+  (gap 6, mandatory hook coverage), which must decide gateway coverage for all guards. Delivered for user-mode calls by `2026-10-30-v2-mandatory-hook-coverage.md` section 4.7; service-mode `/mcp` stays unguarded.
 - Mandatory scope (gap 6). Scope follows the existing guard rule.
 
 ## 3. Decisions
@@ -40,7 +40,7 @@ Non-goals:
 | D3 | Runs in `admit_tool_call` after argument schema validation, before the egress-profile gate and `approval_gate`. |
 | D4 | A rewrite is re-validated against the tool's input schema; invalid ⇒ that row's guard failure (follows `on_error`). |
 | D5 | Covers all tool sources (builtin, registry incl. background, capability); `rewrite` is invalid for builtins (§4.4). |
-| D6 | `/mcp` gateway calls are not guarded; documented as a turn-path-only control; handed to gap 6. |
+| D6 | `/mcp` gateway calls are not guarded; documented as a turn-path-only control; handed to gap 6 (delivered for user-mode calls by `2026-10-30-v2-mandatory-hook-coverage.md` section 4.7). |
 | D7 | Scope: the existing guard rule (`invoke capability:<name>` under the channel ceiling). |
 | D8 | `on_error` default `closed`; `budget_secs` default 10. Each guarded call can add up to the largest budget in latency. |
 | D9 | Several guards run concurrently: deny > closed failure > single rewrite > pass; two or more rewrites ⇒ refused (ambiguous). |
@@ -141,7 +141,7 @@ and extends C17 to accept `rewrite` with an object in `kubeclaw/arguments`.
 ## 6. Docs
 
 - `docs/capability-author-guide.md`: new §5n-3 "Argument guard (`on_tool_call`)" (payload, verdicts, ordering vs approval,
-  the rewrite note, builtins, the `/mcp` turn-path-only warning, latency), hooks lists, conformance rows.
+  the rewrite note, builtins, the `/mcp` turn-path-only warning (superseded for user-mode calls, see `2026-10-30-v2-mandatory-hook-coverage.md`), latency), hooks lists, conformance rows.
 - `docs/capability-server-guide.md`: hooks table; the sentence that a `tools/call` carries the model's arguments only.
 - `docs/ADMIN-API.md`: ten reserved hooks; `hook_config` keys.
 - `docs/INSTALL.md`: guard section and the widening warning.

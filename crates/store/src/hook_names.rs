@@ -82,6 +82,16 @@ impl HookKind {
             _ => None,
         }
     }
+
+    /// The four guard kinds: a malfunction is judged per row (`on_error`), a verdict can veto, and `hook_config.scope` may be
+    /// `"all"` (docs/specs/2026-10-30-v2-mandatory-hook-coverage.md D2). The one definition the validator, the admin permission
+    /// check and the coordinator share.
+    pub fn is_guard(self) -> bool {
+        matches!(
+            self,
+            HookKind::OnTurnPre | HookKind::OnToolResult | HookKind::OnTurnReply | HookKind::OnToolCall
+        )
+    }
 }
 
 /// The hook a name in either spelling denotes; `None` for anything else.
@@ -129,6 +139,26 @@ pub fn doubly_declared(hooks: &[String]) -> Vec<HookKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn is_guard_is_exactly_the_four_guard_kinds() {
+        let want = [
+            (HookKind::OnTurnPre, true),
+            (HookKind::OnTurnPost, false),
+            (HookKind::OnAttachment, false),
+            (HookKind::OnToolResult, true),
+            (HookKind::OnToolCall, true),
+            (HookKind::OnTurnReply, true),
+            (HookKind::OnPrincipalDisabled, false),
+            (HookKind::OnPrincipalEnabled, false),
+            (HookKind::OnPrincipalErased, false),
+            (HookKind::OnTaskComplete, false),
+        ];
+        assert_eq!(want.len(), HookKind::ALL.len(), "the table covers every kind");
+        for (k, guard) in want {
+            assert_eq!(k.is_guard(), guard, "{k:?}");
+        }
+    }
 
     #[test]
     fn on_tool_call_has_both_spellings_and_resolves_like_every_other_kind() {

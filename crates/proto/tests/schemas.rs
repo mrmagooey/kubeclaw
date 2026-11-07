@@ -2185,6 +2185,29 @@ fn uses_attachments_is_a_boolean_on_tools_and_capabilities() {
 }
 
 #[test]
+fn hook_config_scope_is_a_closed_enum_of_two_strings() {
+    let ok = |v: serde_json::Value| validate(SchemaKind::ManifestCapability, &cap_with(v)).is_ok();
+    assert!(ok(json!({"hook_config": {"kubeclaw.on_turn_pre": {"scope": "all"}}})));
+    assert!(ok(json!({"hook_config": {"kubeclaw/on_tool_call": {"scope": "granted", "on_error": "closed"}}})));
+    for bad in [json!("All"), json!("everyone"), json!(""), json!(true), json!(1), json!(null), json!(["all"])] {
+        assert!(!ok(json!({"hook_config": {"kubeclaw.on_turn_pre": {"scope": bad.clone()}}})), "{bad}");
+    }
+}
+
+#[test]
+fn on_tool_call_args_accept_turn_kind_gateway() {
+    let ok = |v: serde_json::Value| validate(SchemaKind::HookOnToolCallArgs, &v).is_ok();
+    let mut v = json!({"tool": "echo__echo", "source": "capability", "turn_kind": "gateway", "arguments": {"text": "x"},
+                       "capability": "echo", "raw_tool": "echo"});
+    assert!(ok(v.clone()));
+    v["turn_kind"] = json!("nope");
+    assert!(!ok(v), "control: a value outside the enum is still refused");
+    // the other hooks never run on /mcp, so their schemas do not gain the value
+    let pre = json!({"turn_kind": "gateway", "first_turn": true});
+    assert!(validate(SchemaKind::HookOnTurnPreArgs, &pre).is_err());
+}
+
+#[test]
 fn on_tool_call_args_accept_the_documented_shapes_and_refuse_drift() {
     let ok = |v: serde_json::Value| validate(SchemaKind::HookOnToolCallArgs, &v).is_ok();
     let base = |source: &str| json!({"tool": "t", "source": source, "turn_kind": "inbound", "arguments": {"a": 1}});

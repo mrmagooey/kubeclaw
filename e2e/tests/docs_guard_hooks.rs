@@ -136,8 +136,8 @@ fn author_guide_documents_the_tool_call_guard() {
             "tool call refused: guards disagree",
             "arguments were modified by guard <cap>",
             "a rewrite of a builtin tool is a failure",
-            "The workload gateway is not guarded by `on_tool_call`",
-            "a turn-path-only control",
+            "Service-mode `/mcp` calls (a capability acting as itself) are not guarded by any hook, including `all` guards.",
+            "is shown to the `on_tool_call` guards (5n-4)",
             "adds up to the largest guard budget to every tool call",
             "call_denied",
             "call_rewritten",
@@ -145,6 +145,7 @@ fn author_guide_documents_the_tool_call_guard() {
             "call_ambiguous",
             "guard-call-deny",
             "guard-call-rewrite",
+            "guard-call-tag",
             "guard-call-bad-rewrite",
             "guard-call-fail",
             "guard-call-sleep",
@@ -171,7 +172,7 @@ fn server_admin_install_and_changelog_document_the_tool_call_guard() {
     assert_mentions(
         "INSTALL.md",
         &read_norm("docs/INSTALL.md"),
-        &["kubeclaw.on_tool_call", "now receives tool arguments", "turn-path-only"],
+        &["kubeclaw.on_tool_call", "now receives tool arguments", "user-mode `/mcp` capability tool call is guarded too"],
     );
     assert_mentions(
         "CHANGELOG.md",

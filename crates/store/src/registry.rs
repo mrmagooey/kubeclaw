@@ -642,6 +642,9 @@ pub async fn delete_tool(pool: &PgPool, name: &str) -> anyhow::Result<bool> {
 
 // ---------- capability_manifest ----------
 
+/// Library entry point with no principal. It is NOT a place to enforce the `admin:roles` rule for a capability that holds a mandatory
+/// (`hook_config.<guard>.scope: "all"`) hook (docs/specs/2026-10-30-v2-mandatory-hook-coverage.md 4.2, 4.3): that rule lives in the
+/// admin routes (`put_capability_route`, `delete_capability_route`), the only production callers. A new caller must route through them.
 pub async fn put_capability(pool: &PgPool, m: &CapabilityManifest) -> anyhow::Result<PutOutcome> {
     put_capability_with_principal(pool, m)
         .await
