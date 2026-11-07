@@ -54,6 +54,11 @@ impl CapabilityRow {
         crate::hook_config::on_error_for(&self.hook_config, kind)
     }
 
+    /// Who this capability's `kind` guard hook runs for (`hook_config.scope`; `Granted` unless exactly `"all"` on a guard kind).
+    pub fn hook_scope(&self, kind: crate::hook_names::HookKind) -> crate::hook_config::HookScope {
+        crate::hook_config::scope_for(&self.hook_config, kind)
+    }
+
     /// Whether this capability's `on_tool_result` opted in to receiving the raw result content (`include_content`).
     pub fn hook_include_content(&self, kind: crate::hook_names::HookKind) -> bool {
         crate::hook_config::include_content_for(&self.hook_config, kind)
@@ -163,6 +168,24 @@ mod tests {
             hook_config: Default::default(),
             approval_tools: items.iter().map(|s| s.to_string()).collect(),
         }
+    }
+
+    #[test]
+    fn hook_scope_reads_the_stored_scope_per_kind() {
+        use crate::hook_config::HookScope;
+        use crate::hook_names::HookKind;
+        let row = into_row((
+            "g".to_string(),
+            "http://g/mcp".to_string(),
+            vec!["kubeclaw.on_turn_pre".to_string(), "kubeclaw.on_tool_call".to_string()],
+            vec![],
+            serde_json::json!({}),
+            None,
+            serde_json::json!({"kubeclaw.on_turn_pre": {"scope": "all"}}),
+            serde_json::json!([]),
+        ));
+        assert_eq!(row.hook_scope(HookKind::OnTurnPre), HookScope::All);
+        assert_eq!(row.hook_scope(HookKind::OnToolCall), HookScope::Granted, "a hook without an entry is granted");
     }
 
     #[test]

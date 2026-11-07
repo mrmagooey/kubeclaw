@@ -64,10 +64,7 @@ impl HookKind {
     /// The four guard kinds: a malfunction is judged per row (`on_error`), a verdict can veto. Policy is fixed `Closed` for
     /// `on_attachment` and fixed `Open` for `on_turn_post` (`row_policy`).
     pub fn is_guard(&self) -> bool {
-        matches!(
-            self,
-            HookKind::OnTurnPre | HookKind::OnToolResult | HookKind::OnTurnReply | HookKind::OnToolCall
-        )
+        self.hook().is_guard()
     }
 }
 
@@ -2701,6 +2698,22 @@ mod tests {
         assert_eq!(VERDICT_META_KEY, "kubeclaw/verdict");
         let r = serde_json::json!({"content": [], "_meta": {VERDICT_META_KEY: "deny"}});
         kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookResult, &r).unwrap();
+    }
+
+    #[test]
+    fn the_coordinator_kind_is_guard_matches_the_literal_table_and_the_store_kind() {
+        let want = [
+            (HookKind::OnAttachment, false),
+            (HookKind::OnTurnPre, true),
+            (HookKind::OnTurnPost, false),
+            (HookKind::OnToolResult, true),
+            (HookKind::OnTurnReply, true),
+            (HookKind::OnToolCall, true),
+        ];
+        for (k, guard) in want {
+            assert_eq!(k.is_guard(), guard, "{k:?}");
+            assert_eq!(k.hook().is_guard(), guard, "{k:?}: the store kind agrees");
+        }
     }
 
     #[test]
