@@ -11,6 +11,7 @@ use common::{
     done, grant_both, insert_user, result_text, rich_deps, tool_call, turn_ctx, RecordingSink,
 };
 use kubeclaw_coordinator::ids::TurnId;
+use kubeclaw_coordinator::turn::hooks::{write_guard_audits_to, GuardAudit, GuardReason};
 use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
 use kubeclaw_coordinator::{run_turn, CallResult, FakeCapability, McpTool, RouteOutcome, TurnDeps};
 use kubeclaw_store::PrincipalId;
@@ -1133,4 +1134,32 @@ async fn a_guard_is_authorized_once_per_turn_however_many_tool_results_it_sees()
             "one guard authorization per turn, not one per tool result (granted={granted})"
         );
     }
+}
+
+#[tokio::test]
+async fn write_guard_audits_to_records_the_given_principal_audit_id_and_via() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let alice = insert_user(&pool, "alice").await;
+    write_guard_audits_to(
+        &pool,
+        alice,
+        "task:7c1d",
+        "gateway:capability:summarise",
+        &[
+            GuardAudit { capability: "ga".into(), reason: GuardReason::CallDenied },
+            GuardAudit { capability: "gb".into(), reason: GuardReason::CallRewritten },
+        ],
+    )
+    .await;
+    let rows: Vec<(String, String, String, String, Option<String>, Option<String>, uuid::Uuid)> = sqlx::query_as(
+        "SELECT resource, verb, verdict, reason, turn_id, via, principal FROM authz_audit WHERE resource LIKE 'guard:%' ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let want = |res: &str, verdict: &str, reason: &str| {
+        (res.to_string(), "invoke".to_string(), verdict.to_string(), reason.to_string(), Some("task:7c1d".to_string()),
+         Some("gateway:capability:summarise".to_string()), alice.0)
+    };
+    assert_eq!(rows, vec![want("guard:ga", "deny", "call_denied"), want("guard:gb", "allow", "call_rewritten")]);
 }

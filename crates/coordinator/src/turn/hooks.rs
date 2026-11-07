@@ -12,7 +12,7 @@
 //! empty audio message is worse than an error" -- and `on_turn_post` is additive, so a broken one fails open (`row_policy`).
 
 use super::rich::is_format_char;
-use super::tools::authorize_capability;
+use super::tools::{authorize_capability, authorize_capability_for};
 use super::{TurnContext, TurnDeps, TurnKind};
 use crate::blob::{attachment_kind, AttachmentKind};
 use crate::capability::health::Source;
@@ -918,24 +918,79 @@ pub fn combine_reply(records: &[HookRecord]) -> (ReplyVerdict, Vec<GuardAudit>) 
 /// Writes the guard audit rows, best effort: a failed insert is logged (ids and reason only, never text) and never alters the
 /// verdict (spec 8).
 pub(super) async fn write_guard_audits(deps: &TurnDeps, ctx: &TurnContext, audits: &[GuardAudit]) {
-    let via = format!("channel:{}", ctx.channel_instance);
+    write_guard_audits_to(&deps.pool, ctx.principal, &ctx.turn_id.0, &format!("channel:{}", ctx.channel_instance), audits).await;
+}
+
+/// The guard audit rows for `principal`, best effort (a failed insert is logged, ids and reason only, and never alters the verdict).
+/// `audit_id` is the turn id (or `task:<id>` on `/mcp`), `via` says which path wrote the row.
+pub async fn write_guard_audits_to(
+    pool: &sqlx::PgPool,
+    principal: kubeclaw_store::PrincipalId,
+    audit_id: &str,
+    via: &str,
+    audits: &[GuardAudit],
+) {
     for a in audits {
-        if let Err(e) = kubeclaw_store::audit::insert_guard_audit(
-            &deps.pool,
-            ctx.principal.0,
-            &a.capability,
-            a.reason.as_str(),
-            &ctx.turn_id.0,
-            &via,
-        )
-        .await
+        if let Err(e) =
+            kubeclaw_store::audit::insert_guard_audit(pool, principal.0, &a.capability, a.reason.as_str(), audit_id, via).await
         {
             tracing::error!(
-                error = ?e, turn_id = %ctx.turn_id.0, capability = %a.capability, reason = a.reason.as_str(),
+                error = ?e, turn_id = %audit_id, capability = %a.capability, reason = a.reason.as_str(),
                 "guard audit insert failed; the guard action stands"
             );
         }
     }
+}
+
+/// What a guard phase needs from its host (docs/specs/2026-10-30-v2-mandatory-hook-coverage.md 4.7): the turn builds it from
+/// `TurnDeps`, the workload gateway from `GatewayState`. Borrowed and cheap, built once per phase.
+pub(crate) struct GuardEnv<'a> {
+    pub pool: &'a sqlx::PgPool,
+    pub policy: &'a dyn kubeclaw_policy::PolicyEngine,
+    pub keyring: &'a kubeclaw_broker::KeyRing,
+    pub capabilities: &'a dyn crate::capability::CapabilityClient,
+    pub health: &'a crate::capability::health::CapabilityHealth,
+    /// Lifetime of the identity token minted for each guard call.
+    pub token_ttl: std::time::Duration,
+    pub identity_token_max_bytes: usize,
+}
+
+impl<'a> GuardEnv<'a> {
+    /// `None` when the turn has no keyring: such a coordinator cannot mint an identity token, so no capability (and no hook) is
+    /// ever called anonymously (the early return `run_phase` always had).
+    pub(crate) fn from_turn(deps: &'a TurnDeps) -> Option<GuardEnv<'a>> {
+        Some(GuardEnv {
+            pool: &deps.pool,
+            policy: deps.policy.as_ref(),
+            keyring: deps.keyring.as_ref()?,
+            capabilities: deps.capabilities.as_ref(),
+            health: &deps.health,
+            token_ttl: deps.capability_token_ttl,
+            identity_token_max_bytes: deps.identity_token_max_bytes,
+        })
+    }
+}
+
+/// Who a guard phase runs for and how its rows are identified. The turn path and `/mcp` each build one; `granted_delegation` is
+/// the only place the two differ for a `granted` row.
+pub(crate) struct GuardSubject<'a> {
+    /// The GUARDED principal: scope is decided for it, its identity token is minted, its audit rows are written.
+    pub principal: kubeclaw_store::PrincipalId,
+    pub channel_instance: &'a str,
+    pub conversation_ref: &'a str,
+    /// `authz_audit.turn_id`: the turn id, or `task:<task_id>` on `/mcp` under a task delegation.
+    pub audit_id: String,
+    /// `authz_audit.via`: `channel:<instance>` on the turn path, `gateway:<claims.via>` on `/mcp`.
+    pub audit_via: String,
+    /// The `kubeclaw/turn_id` the guard call's `CallContext` carries.
+    pub call_turn_id: Option<&'a str>,
+    /// A capability whose hook rows are skipped (the caller's own guard on `/mcp`); `None` on the turn path.
+    pub skip_capability: Option<&'a str>,
+    /// The delegation of a `granted` row (turn path: `turn_delegation`; `/mcp`: the child user-mode delegation).
+    pub granted_delegation:
+        &'a (dyn Fn(&kubeclaw_store::capability::CapabilityRow) -> anyhow::Result<Option<String>> + Sync),
+    /// Turn-only parts (`on_turn_pre` user credentials read the deps and the context): `None` on `/mcp`.
+    pub turn: Option<(&'a TurnDeps, &'a TurnContext)>,
 }
 
 /// A guard denied the turn's input (`on_turn_pre`). `message` is the sanitised third-party text (or [`MESSAGE_DECLINED`]); it is
@@ -1150,10 +1205,15 @@ pub struct ToolCallRequest<'a> {
 
 /// The `on_tool_call` arguments (pinned to `hook-on-tool-call-args.schema.json`).
 pub fn tool_call_args(call: &ToolCallRequest<'_>, kind: TurnKind) -> serde_json::Value {
+    tool_call_args_for(call, kind.as_str())
+}
+
+/// [`tool_call_args`] with the `turn_kind` spelled by the caller (the `/mcp` gateway has no turn kind: it passes `"gateway"`).
+pub fn tool_call_args_for(call: &ToolCallRequest<'_>, turn_kind: &str) -> serde_json::Value {
     let mut v = serde_json::json!({
         "tool": call.tool,
         "source": call.source.as_str(),
-        "turn_kind": kind.as_str(),
+        "turn_kind": turn_kind,
         "arguments": call.arguments,
     });
     debug_assert!(
@@ -1180,7 +1240,7 @@ pub async fn run_tool_call_hooks(
         deps,
         ctx,
         HookKind::OnToolCall,
-        Payload::ToolCall { args: tool_call_args(call, ctx.kind), tool_use_id: call.tool_use_id, authz },
+        Payload::ToolCall { args: tool_call_args(call, ctx.kind), tool_use_id: Some(call.tool_use_id), authz },
     )
     .await?;
     let (verdict, audits) = combine_tool_call(&records, rewrite_ok);
@@ -1480,7 +1540,7 @@ enum Payload<'a> {
     },
     /// Built once and shared by every row (the arguments reach every guard that declares the hook). `tool_use_id` is the request's
     /// `_meta["kubeclaw/tool_use_id"]`.
-    ToolCall { args: serde_json::Value, tool_use_id: &'a str, authz: &'a GuardAuthz },
+    ToolCall { args: serde_json::Value, tool_use_id: Option<&'a str>, authz: &'a GuardAuthz },
 }
 
 struct Planned {
@@ -1512,12 +1572,12 @@ impl std::fmt::Debug for Planned {
 
 /// One row's call context: `user_services` lists exactly what that row's token includes (never the token itself).
 fn row_call_context(
-    turn_id: &str,
+    turn_id: Option<&str>,
     tool_use_id: Option<&str>,
     creds: Option<&super::CapabilityUserCredentials>,
 ) -> CallContext {
     CallContext {
-        turn_id: Some(turn_id.to_string()),
+        turn_id: turn_id.map(str::to_string),
         tool_use_id: tool_use_id.map(str::to_string),
         user_services: creds.map(|u| u.services.clone()).unwrap_or_default(),
         ..Default::default()
@@ -1557,6 +1617,8 @@ fn skip_row(
     }
 }
 
+/// The turn's guard phase: a thin wrapper that builds the [`GuardEnv`] and [`GuardSubject`] from the turn and runs
+/// [`run_phase_in`].
 async fn run_phase(
     deps: &TurnDeps,
     ctx: &TurnContext,
@@ -1566,14 +1628,45 @@ async fn run_phase(
     // Same binding constraint as `tools::visible_tool_list`: no keyring
     // means this coordinator cannot mint an identity token, so no
     // capability -- and thus no hook -- is ever called anonymously.
-    let Some(keyring) = deps.keyring.as_ref() else {
+    let Some(env) = GuardEnv::from_turn(deps) else {
         return Ok(Vec::new());
     };
+    let granted = |row: &kubeclaw_store::capability::CapabilityRow| {
+        super::delegation::turn_delegation(
+            env.keyring,
+            ctx,
+            format!("capability:{}", row.name),
+            &row.uses,
+            crate::capability::delegation_ttl(),
+        )
+    };
+    let subject = GuardSubject {
+        principal: ctx.principal,
+        channel_instance: &ctx.channel_instance,
+        conversation_ref: &ctx.conversation_ref,
+        audit_id: ctx.turn_id.0.clone(),
+        audit_via: format!("channel:{}", ctx.channel_instance),
+        call_turn_id: Some(&ctx.turn_id.0),
+        skip_capability: None,
+        granted_delegation: &granted,
+        turn: Some((deps, ctx)),
+    };
+    run_phase_in(&env, &subject, kind, source).await
+}
+
+/// The shared guard-phase core, host-independent: everything the turn and the `/mcp` gateway have in common.
+async fn run_phase_in(
+    env: &GuardEnv<'_>,
+    subject: &GuardSubject<'_>,
+    kind: HookKind,
+    source: Payload<'_>,
+) -> anyhow::Result<Vec<HookRecord>> {
+    let keyring = env.keyring;
 
     // A reply phase calls the plan's snapshot; every other phase reads the manifests now.
     let mut rows = match &source {
         Payload::TurnReply { plan, .. } => plan.rows.clone(),
-        _ => load_all_capability_manifests(&deps.pool).await?,
+        _ => load_all_capability_manifests(env.pool).await?,
     };
     rows.sort_by(|a, b| a.name.cmp(&b.name));
 
@@ -1651,12 +1744,12 @@ async fn run_phase(
             Payload::ToolResult { authz, .. } | Payload::ToolCall { authz, .. } => match authz.get(&row.name) {
                 Some(a) => a,
                 None => {
-                    let a = authorize_capability(deps.policy.as_ref(), ctx, &row.name).await?;
+                    let a = authorize_capability_for(env.policy, subject.principal, subject.channel_instance, &row.name).await?;
                     authz.set(&row.name, a);
                     a
                 }
             },
-            _ => authorize_capability(deps.policy.as_ref(), ctx, &row.name).await?,
+            _ => authorize_capability_for(env.policy, subject.principal, subject.channel_instance, &row.name).await?,
         };
         if !allowed {
             continue;
@@ -1708,15 +1801,15 @@ async fn run_phase(
         let workload = format!("hook:{}", row.name);
         let token = match crate::principal_claims::mint_workload_identity(
             crate::principal_claims::WorkloadIdentityRequest {
-                pool: &deps.pool,
+                pool: env.pool,
                 keyring,
-                principal: ctx.principal,
-                context: crate::principal_claims::ClaimsContext::Channel(&ctx.channel_instance),
-                conversation_ref: &ctx.conversation_ref,
+                principal: subject.principal,
+                context: crate::principal_claims::ClaimsContext::Channel(subject.channel_instance),
+                conversation_ref: subject.conversation_ref,
                 audience: &row.name,
                 decl: row.identity_claims.as_ref(),
-                ttl: deps.capability_token_ttl,
-                max_bytes: deps.identity_token_max_bytes,
+                ttl: env.token_ttl,
+                max_bytes: env.identity_token_max_bytes,
                 workload: &workload,
                 purpose: None,
             },
@@ -1734,13 +1827,7 @@ async fn run_phase(
                 continue;
             }
         };
-        let delegation = match super::delegation::turn_delegation(
-            keyring,
-            ctx,
-            format!("capability:{}", row.name),
-            &row.uses,
-            crate::capability::delegation_ttl(),
-        ) {
+        let delegation = match (subject.granted_delegation)(&row) {
             Ok(d) => d,
             Err(e) => {
                 let err = anyhow::anyhow!(
@@ -1756,21 +1843,19 @@ async fn run_phase(
         // refusal (D0 denied, not keyed, pending, disabled, no broker origin, mint failure) is dropped and the hook runs without
         // credentials -- availability of a hook never depends on a user's keys. Nothing from the refusal text, the token or its
         // claims is logged.
-        let user_creds = if kind == HookKind::OnTurnPre
-            && !row.user_credentials.is_empty()
-            && ctx.origin.direct
-        {
-            match super::capability_user_credentials(deps, keyring, ctx, &row, declared).await {
-                Ok(c) => c,
-                Err(_refusal) => {
-                    tracing::debug!(capability = %row.name, "on_turn_pre user credentials unavailable; calling without");
-                    None
+        let user_creds = match subject.turn {
+            Some((deps, ctx)) if kind == HookKind::OnTurnPre && !row.user_credentials.is_empty() && ctx.origin.direct => {
+                match super::capability_user_credentials(deps, keyring, ctx, &row, declared).await {
+                    Ok(c) => c,
+                    Err(_refusal) => {
+                        tracing::debug!(capability = %row.name, "on_turn_pre user credentials unavailable; calling without");
+                        None
+                    }
                 }
             }
-        } else {
-            None
+            _ => None,
         };
-        let epoch = deps.health.epoch(&row.name);
+        let epoch = env.health.epoch(&row.name);
         let budget = row.hook_budget(kind.hook());
         let on_error = row_policy(kind, &row);
         to_call.push(Planned {
@@ -1795,21 +1880,22 @@ async fn run_phase(
     // the called capabilities, and a fail-open hook that times out loses only
     // its own contribution, not those of capabilities that answered in time.
     let tool_use_id: Option<String> = match &source {
-        Payload::ToolResult { tool_use_id, .. } | Payload::ToolCall { tool_use_id, .. } => Some((*tool_use_id).to_string()),
+        Payload::ToolResult { tool_use_id, .. } => Some((*tool_use_id).to_string()),
+        Payload::ToolCall { tool_use_id, .. } => tool_use_id.map(str::to_string),
         _ => None,
     };
     // `call_tool_with_meta` so the result's `_meta` is readable. It cannot start a task: nothing here calls the task-meta parser.
     // The context is per row: `user_services` lists exactly what that row's token includes.
     let results = futures::future::join_all(to_call.iter().map(|p| {
         let call_ctx = row_call_context(
-            &ctx.turn_id.0,
+            subject.call_turn_id,
             tool_use_id.as_deref(),
             p.user_creds.as_ref(),
         );
         async move {
             tokio::time::timeout(
                 p.budget,
-                deps.capabilities.call_tool_with_meta(
+                env.capabilities.call_tool_with_meta(
                     &p.row.endpoint,
                     &p.token,
                     p.declared,
@@ -1850,7 +1936,7 @@ async fn run_phase(
             Ok(call) => {
                 // Spec 9.1 site 3: an `Ok` with `is_error` is still a success signal (the server answered), although
                 // the hook itself is treated as failed below.
-                deps.health
+                env.health
                     .record_outcome(name, p.epoch, Source::Call, &call);
                 match call {
                     Err(e) => {
@@ -3698,13 +3784,13 @@ mod tests {
                 "http://broker/s/1".to_string(),
             )]),
         );
-        let call_ctx = row_call_context("turn-1", None, Some(&creds));
+        let call_ctx = row_call_context(Some("turn-1"), None, Some(&creds));
         assert_eq!(call_ctx.user_services.len(), 1);
         for shown in [format!("{call_ctx:?}"), format!("{call_ctx:#?}")] {
             assert!(!shown.contains("SECRET"), "{shown}");
             assert!(shown.contains("http://broker/s/1"), "{shown}");
         }
-        assert!(row_call_context("turn-1", None, None)
+        assert!(row_call_context(Some("turn-1"), None, None)
             .user_services
             .is_empty());
     }
