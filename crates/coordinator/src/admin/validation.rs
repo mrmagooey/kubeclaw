@@ -731,7 +731,8 @@ pub fn user_credentials_errors(names: &[String]) -> Vec<String> {
 /// `on_task_complete`; `on_error` (open|closed) only on `on_turn_pre`,
 /// `on_turn_reply` and `on_tool_result`; `include_content` only on `on_tool_result`; `include_metadata` only on `on_turn_post`; `by_handle` only on
 /// `on_attachment`; `mime` only on `on_attachment`, each entry `type/*` or `type/subtype` (lowercase, no whitespace, no
-/// parameters, not `*/*`). Duplicate MIME entries are accepted (see `dedupe_hook_mime`).
+/// parameters, not `*/*`); `scope` (`granted`|`all`) only on the four guard hooks (`on_turn_pre`, `on_turn_reply`, `on_tool_result`,
+/// `on_tool_call`). Duplicate MIME entries are accepted (see `dedupe_hook_mime`).
 pub fn hook_config_errors(
     hooks: &[String],
     config: &std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>,
@@ -821,6 +822,20 @@ pub fn hook_config_errors(
                 errs.push("hook_config on_error must be \"open\" or \"closed\"".to_string());
             }
         }
+        if let Some(scope) = &c.scope {
+            if !kind.is_guard() {
+                errs.push(format!(
+                    "hook_config scope is only allowed on {}, {}, {} and {}, not {}",
+                    HookKind::OnTurnPre.dotted(),
+                    HookKind::OnTurnReply.dotted(),
+                    HookKind::OnToolResult.dotted(),
+                    HookKind::OnToolCall.dotted(),
+                    kind.dotted()
+                ));
+            } else if !matches!(scope.as_str(), "granted" | "all") {
+                errs.push("hook_config scope must be \"granted\" or \"all\"".to_string());
+            }
+        }
         if c.include_metadata.is_some() && kind != HookKind::OnTurnPost {
             errs.push(format!(
                 "hook_config include_metadata is only allowed on {}, not {}",
@@ -883,6 +898,64 @@ pub fn dedupe_hook_mime(
             m.retain(|e| seen.insert(e.clone()));
         }
     }
+}
+
+/// D6 (docs/specs/2026-10-30-v2-mandatory-hook-coverage.md): a manifest that declares `user_credentials` together with ANY effective
+/// `all` guard hook is refused (400 `mandatory_guard_user_credentials`, field `user_credentials`): a mandatory guard never receives
+/// user credentials. Returns the message.
+pub fn mandatory_user_credentials_conflict(
+    name: &str,
+    hooks: &[String],
+    config: &std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>,
+    user_credentials: &[String],
+) -> Option<String> {
+    (!user_credentials.is_empty() && !kubeclaw_store::hook_config::mandatory_guard_hooks(hooks, config).is_empty()).then(|| {
+        format!(
+            "capability {name} declares user_credentials and a mandatory (scope all) guard hook; a mandatory guard never receives user credentials"
+        )
+    })
+}
+
+/// The PUT warnings for a manifest with effective `all` guard hooks (dotted names; emitted on every PUT, they describe a standing
+/// condition and never block): the coverage line per hook, the identity-claims disclosure line when `identity_claims` declares
+/// anything, and the service-principal line when `uses` is non-empty.
+pub fn mandatory_scope_warnings(
+    name: &str,
+    hooks: &[String],
+    config: &std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>,
+    identity_claims: Option<&kubeclaw_store::registry::IdentityClaimsDecl>,
+    uses: &kubeclaw_store::registry::Uses,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for hook in kubeclaw_store::hook_config::mandatory_guard_hooks(hooks, config) {
+        let hook = hook.dotted();
+        out.push(format!(
+            "hook {hook} is mandatory for all principals, including anonymous and unverified-channel senders"
+        ));
+        if identity_claims.is_some_and(|d| !d.is_empty()) {
+            out.push(format!(
+                "identity_claims disclose the declared username/email/groups of all principals on verified channels to capability {name} (hook {hook} has scope all)"
+            ));
+        }
+        if !uses.is_empty() {
+            out.push(format!(
+                "hook {hook} is mandatory and capability {name} declares uses: its own gateway calls run as svc:{name}, which must exist and be active or the guard fails per its on_error"
+            ));
+        }
+    }
+    out
+}
+
+/// The hooks a PUT newly makes mandatory (effective `all` now, not before): the `admin registry hook scope all set` log events.
+/// `old` is the stored manifest's `(hooks, hook_config)`, if any. Respelling, an identical re-put and narrowing are not events.
+pub fn newly_mandatory_hooks(
+    old: Option<(&[String], &std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>)>,
+    new_hooks: &[String],
+    new_config: &std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>,
+) -> Vec<kubeclaw_store::hook_names::HookKind> {
+    use kubeclaw_store::hook_config::mandatory_guard_hooks;
+    let before = old.map(|(h, c)| mandatory_guard_hooks(h, c)).unwrap_or_default();
+    mandatory_guard_hooks(new_hooks, new_config).into_iter().filter(|k| !before.contains(k)).collect()
 }
 
 #[cfg(test)]
@@ -2629,6 +2702,120 @@ mod tests {
             "kubeclaw/on_turn_reply"
         ]))
         .is_empty());
+    }
+
+    #[test]
+    fn hook_config_errors_scope_is_allowed_only_on_the_four_guards() {
+        for h in [
+            "kubeclaw.on_attachment",
+            "kubeclaw.on_turn_post",
+            "kubeclaw.on_task_complete",
+            "kubeclaw.on_principal_disabled",
+            "kubeclaw.on_principal_enabled",
+            "kubeclaw.on_principal_erased",
+        ] {
+            let errs = hook_config_errors(&hooks(&[h]), &hc(serde_json::json!({ h: {"scope": "all"} })));
+            assert_eq!(
+                errs,
+                vec![format!("hook_config scope is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply, kubeclaw.on_tool_result and kubeclaw.on_tool_call, not {h}")],
+                "{h}"
+            );
+            // "granted" is refused there too: the member itself is not allowed on a non-guard hook
+            assert_eq!(hook_config_errors(&hooks(&[h]), &hc(serde_json::json!({ h: {"scope": "granted"} }))).len(), 1, "{h}");
+        }
+        for h in ["kubeclaw.on_turn_pre", "kubeclaw.on_tool_result", "kubeclaw.on_turn_reply", "kubeclaw.on_tool_call", "kubeclaw/on_turn_reply"] {
+            for v in ["all", "granted"] {
+                assert!(hook_config_errors(&hooks(&[h]), &hc(serde_json::json!({ h: {"scope": v} }))).is_empty(), "{h} {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn hook_config_errors_scope_values() {
+        for bad in ["All", "everyone", "", " all", "ALL"] {
+            let errs = hook_config_errors(
+                &hooks(&["kubeclaw.on_turn_pre"]),
+                &hc(serde_json::json!({"kubeclaw.on_turn_pre": {"scope": bad}})),
+            );
+            assert_eq!(errs, vec!["hook_config scope must be \"granted\" or \"all\"".to_string()], "{bad:?}");
+        }
+        // a scope entry for an undeclared hook is the existing "does not declare" error, nothing more
+        let errs = hook_config_errors(&hooks(&[]), &hc(serde_json::json!({"kubeclaw.on_turn_pre": {"scope": "all"}})));
+        assert_eq!(errs, vec!["hook_config configures kubeclaw.on_turn_pre, which `hooks` does not declare".to_string()]);
+    }
+
+    #[test]
+    fn mandatory_guard_user_credentials_conflict_message_and_code() {
+        let h = hooks(&["kubeclaw.on_tool_call"]);
+        let all = hc(serde_json::json!({"kubeclaw.on_tool_call": {"scope": "all"}}));
+        let want = "capability g declares user_credentials and a mandatory (scope all) guard hook; a mandatory guard never receives user credentials";
+        assert_eq!(mandatory_user_credentials_conflict("g", &h, &all, &["gh".to_string()]).as_deref(), Some(want), "ANY effective all guard conflicts");
+        assert_eq!(mandatory_user_credentials_conflict("g", &h, &all, &[]), None, "no user_credentials, no conflict");
+        let granted = hc(serde_json::json!({"kubeclaw.on_tool_call": {"scope": "granted"}}));
+        assert_eq!(mandatory_user_credentials_conflict("g", &h, &granted, &["gh".to_string()]), None);
+        // an all entry for a hook the manifest does not declare is not effective
+        assert_eq!(mandatory_user_credentials_conflict("g", &hooks(&["kubeclaw.on_turn_pre"]), &all, &["gh".to_string()]), None);
+    }
+
+    #[test]
+    fn mandatory_scope_warnings_exact_text() {
+        let h = hooks(&["kubeclaw.on_turn_reply", "kubeclaw/on_tool_call"]);
+        let both = hc(serde_json::json!({"kubeclaw.on_turn_reply": {"scope": "all"}, "kubeclaw.on_tool_call": {"scope": "all"}}));
+        let none: Option<&kubeclaw_store::registry::IdentityClaimsDecl> = None;
+        let uses = kubeclaw_store::registry::Uses::default();
+        assert_eq!(
+            mandatory_scope_warnings("g", &h, &both, none, &uses),
+            vec![
+                "hook kubeclaw.on_tool_call is mandatory for all principals, including anonymous and unverified-channel senders".to_string(),
+                "hook kubeclaw.on_turn_reply is mandatory for all principals, including anonymous and unverified-channel senders".to_string(),
+            ],
+            "one per effective all hook, in HookKind::ALL order, dotted names even for a slash-declared hook"
+        );
+        let claims: kubeclaw_store::registry::IdentityClaimsDecl = serde_json::from_value(serde_json::json!({"username": true})).unwrap();
+        let llm = kubeclaw_store::registry::Uses { llm: true, ..Default::default() };
+        let one = hc(serde_json::json!({"kubeclaw.on_turn_reply": {"scope": "all"}}));
+        assert_eq!(
+            mandatory_scope_warnings("g", &hooks(&["kubeclaw.on_turn_reply"]), &one, Some(&claims), &llm),
+            vec![
+                "hook kubeclaw.on_turn_reply is mandatory for all principals, including anonymous and unverified-channel senders".to_string(),
+                "identity_claims disclose the declared username/email/groups of all principals on verified channels to capability g (hook kubeclaw.on_turn_reply has scope all)".to_string(),
+                "hook kubeclaw.on_turn_reply is mandatory and capability g declares uses: its own gateway calls run as svc:g, which must exist and be active or the guard fails per its on_error".to_string(),
+            ]
+        );
+        // an empty identity_claims declaration discloses nothing, so it adds no line; granted adds none at all
+        let empty: kubeclaw_store::registry::IdentityClaimsDecl = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(mandatory_scope_warnings("g", &hooks(&["kubeclaw.on_turn_reply"]), &one, Some(&empty), &uses).len(), 1);
+        let granted = hc(serde_json::json!({"kubeclaw.on_turn_reply": {"scope": "granted"}}));
+        assert!(mandatory_scope_warnings("g", &hooks(&["kubeclaw.on_turn_reply"]), &granted, Some(&claims), &llm).is_empty());
+    }
+
+    #[test]
+    fn newly_mandatory_hooks_is_an_event_only_when_a_hook_becomes_all() {
+        use kubeclaw_store::hook_names::HookKind;
+        let h = hooks(&["kubeclaw.on_turn_reply"]);
+        let all = hc(serde_json::json!({"kubeclaw.on_turn_reply": {"scope": "all"}}));
+        let granted = hc(serde_json::json!({"kubeclaw.on_turn_reply": {"scope": "granted"}}));
+        assert_eq!(newly_mandatory_hooks(None, &h, &all), vec![HookKind::OnTurnReply], "a new capability");
+        assert_eq!(newly_mandatory_hooks(Some((&h, &granted)), &h, &all), vec![HookKind::OnTurnReply], "granted -> all");
+        assert!(newly_mandatory_hooks(Some((&h, &all)), &h, &all).is_empty(), "an identical re-put is not an event");
+        let slash = hooks(&["kubeclaw/on_turn_reply"]);
+        assert!(newly_mandatory_hooks(Some((&h, &all)), &slash, &all).is_empty(), "a respelling is not an event");
+        assert!(newly_mandatory_hooks(Some((&h, &all)), &h, &granted).is_empty(), "narrowing is not an event");
+        assert!(newly_mandatory_hooks(None, &h, &granted).is_empty());
+    }
+
+    #[test]
+    fn hook_config_errors_scope_on_observer_checks_kind_before_value_and_both_spellings_stop_at_twice() {
+        // an unknown value on an observer hook reports only the kind error (kind is checked first)
+        let errs = hook_config_errors(&hooks(&["kubeclaw.on_attachment"]), &hc(serde_json::json!({"kubeclaw.on_attachment": {"scope": "everyone"}})));
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].starts_with("hook_config scope is only allowed on"), "{errs:?}");
+        // both spellings of one hook: the second is refused as "twice" before any per-field check, so its scope is never judged
+        let errs = hook_config_errors(
+            &hooks(&["kubeclaw.on_turn_pre"]),
+            &hc(serde_json::json!({"kubeclaw.on_turn_pre": {"scope": "all"}, "kubeclaw/on_turn_pre": {"scope": "bogus"}})),
+        );
+        assert_eq!(errs, vec!["hook_config configures kubeclaw.on_turn_pre twice (once per spelling); configure each hook once".to_string()]);
     }
 }
 
