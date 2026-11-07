@@ -225,6 +225,23 @@ pub async fn claim_or_load(
     )
 }
 
+/// Records what the adapter said about the conversation, monotonically (spec 4.4): GROUP absorbs, and anything that is not an
+/// explicit DIRECT (UNSPECIFIED, GROUP, an unknown number) counts as GROUP, the same fail-closed rule `dm_only` and `/secret` use.
+/// One statement, so concurrent Inbounds cannot interleave a read and a write. A missing conversation matches nothing.
+pub async fn record_kind(pool: &PgPool, conv: ConversationId, raw_kind: i32) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE conversation \
+            SET kind = CASE WHEN $2 = 1 AND kind IS DISTINCT FROM 2 THEN 1 ELSE 2 END \
+          WHERE id = $1",
+    )
+    .bind(conv.0)
+    .bind(raw_kind)
+    .execute(pool)
+    .await
+    .context("record_kind")?;
+    Ok(())
+}
+
 /// Read-only owner lookup for the admission fast path. `None` = no such conversation, or a shared (NULL-owner) one.
 pub async fn conversation_owner(
     pool: &PgPool,
