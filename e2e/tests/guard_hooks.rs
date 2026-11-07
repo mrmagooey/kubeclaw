@@ -397,3 +397,157 @@ fn on_tool_call_guard_denies_rewrites_fails_closed_and_passes() -> Result<()> {
     assert_eq!(audit_count(hw, "call_guard_failed", "deny")?, 1);
     Ok(())
 }
+
+const REPLY: &str = "kubeclaw.on_turn_reply";
+
+/// echo declaring only the reply guard, with the given `hook_config` (a PUT is a full replace).
+fn echo_reply_manifest(hook_config: Value) -> Value {
+    json!({"name": "echo", "image": format!("ghcr.io/kubeclaw/echo@sha256:{DIGEST}"), "endpoint": ECHO_ENDPOINT,
+           "credentials": [], "hooks": [REPLY], "hook_config": hook_config})
+}
+
+/// The paired flip of `a_principal_without_the_grant_is_not_guarded`: the SAME principal (no grants at all) and the SAME message,
+/// but the hook is `scope: "all"`, so the guard runs and vetoes. The control flips the scope back to `granted` and the turn passes.
+#[test]
+fn an_all_scope_guard_denies_a_principal_without_the_grant() -> Result<()> {
+    ensure_control_plane()?;
+    echo_ready()?;
+    let admin = admin_session("gh-admin-allpre", ADMIN_PASSWORD)?;
+    let _restore = RestoreEcho::snapshot(&admin);
+    let (adapter, _pf) =
+        register(&admin, "allpre", &[], json!({PRE: {"include_text": true, "budget_secs": 10, "scope": "all"}}))?;
+    let hw = audit_high_water()?;
+    let conv = unique("gh-all");
+    let done = adapter.say_done(USER, &conv, "guard-deny please", &unique("k"))?;
+    assert_eq!(turn_error_text(&done).as_deref(), Some("echo: the echo guard declined this message"), "{done}");
+    assert_eq!(user_rows(&conv)?, 0, "the vetoed message is not stored");
+    assert_eq!(audit_count(hw, "turn_denied", "deny")?, 1);
+
+    // control: the same principal under `granted` is not guarded
+    admin_put(&admin, &["registry", "put", "capability"], &echo_guard_manifest(json!({PRE: {"include_text": true, "budget_secs": 10}})))?;
+    let (conv, hw2) = (unique("gh-all-ctl"), audit_high_water()?);
+    let done = adapter.say_done(USER, &conv, "guard-deny please", &unique("k"))?;
+    assert!(turn_error_text(&done).is_none(), "scope granted and no grant: not guarded: {done}");
+    assert_eq!(user_rows(&conv)?, 1);
+    assert_eq!(guard_audit_total(hw2)?, 0);
+    Ok(())
+}
+
+/// Scenario 5: a user with NO capability grants has the reply withheld by an `all` reply guard; the control (`granted`) delivers it.
+#[test]
+fn an_all_scope_reply_guard_withholds_for_everyone() -> Result<()> {
+    ensure_control_plane()?;
+    echo_ready()?;
+    let admin = admin_session("gh-admin-allreply", ADMIN_PASSWORD)?;
+    let _restore = RestoreEcho::snapshot(&admin);
+    let instance = "http-e2e-gh-allreply";
+    let credential = seed_e2e_fixture_with_capability(instance, "gh-allreply-user", &[], &[("echo", ECHO_ENDPOINT, &[REPLY])])?;
+    admin_put(&admin, &["registry", "put", "capability"], &echo_reply_manifest(json!({REPLY: {"budget_secs": 10, "scope": "all"}})))?;
+    let (adapter, _pf) = start_adapter(instance, &credential)?;
+    let hw = audit_high_water()?;
+    let conv = unique("gh-ar");
+    let done = adapter.say_done(USER, &conv, "please reply-deny this", &unique("k"))?;
+    assert_eq!(done["text"], "echo: the echo guard declined this reply", "{done}");
+    assert_eq!(audit_count(hw, "reply_denied", "deny")?, 1);
+    assert_eq!(rows_containing(&conv, "assistant", "reply-deny")?, 0, "the original reply is not in history");
+
+    // control: under `granted` the same ungranted principal gets the model's reply
+    admin_put(&admin, &["registry", "put", "capability"], &echo_reply_manifest(json!({REPLY: {"budget_secs": 10}})))?;
+    let (conv, hw2) = (unique("gh-ar-ctl"), audit_high_water()?);
+    let done = adapter.say_done(USER, &conv, "please reply-deny this", &unique("k"))?;
+    assert!(done["text"].as_str().is_some_and(|t| t.contains("reply-deny")), "an uncovered principal sees the reply: {done}");
+    assert_eq!(guard_audit_total(hw2)?, 0);
+    Ok(())
+}
+
+/// A capabilities-only operator (`admin admin:capabilities`) is refused `403 escalation_refused` setting `scope: "all"`, and
+/// replacing a capability that holds one; an operator who also holds `admin admin:roles` may. Both operators are built through
+/// the real role and binding CLI, like `admin_read_only.rs`.
+#[test]
+fn a_capabilities_only_admin_cannot_set_scope_all_and_a_roles_admin_can() -> Result<()> {
+    ensure_control_plane()?;
+    echo_ready()?;
+    let admin = admin_session("gh-admin-roles", ADMIN_PASSWORD)?;
+    let _restore = RestoreEcho::snapshot(&admin);
+    let cli = |args: &[&str], stdin: Option<&str>| run_admin_cli(&admin.binary, &admin.addr, args, stdin);
+    let tok = admin.token.as_str();
+    let operators = [("gh-caps-operator", "gh-caps-role", vec![json!({"verb": "admin", "resource": "admin:capabilities"})]),
+                     ("gh-both-operator", "gh-both-role", vec![json!({"verb": "admin", "resource": "admin:capabilities"}), json!({"verb": "admin", "resource": "admin:roles"})])];
+    let mut tokens = Vec::new();
+    let _cleanup = OperatorCleanup { admin: &admin, operators: operators.iter().map(|(u, r, _)| (*u, *r)).collect() };
+    for (user, role, perms) in &operators {
+        // idempotent re-run
+        let _ = cli(&["binding", "delete", "--role", role, "--subject-kind", "user", "--subject", user, "--token", tok], None);
+        let _ = cli(&["role", "delete", role, "--token", tok], None);
+        let _ = psql_scalar(&format!(r#"DELETE FROM "user" WHERE username = '{user}'"#));
+        let file = temp_file(&format!("{role}-body"), &json!({"permissions": perms}).to_string());
+        let (ok, _o, err) = cli(&["role", "put", role, "--file", file.to_str().unwrap(), "--token", tok], None)?;
+        let _ = std::fs::remove_file(&file);
+        ensure_ok(ok, "role put", &err)?;
+        let password = format!("{user}-password-1");
+        let (ok, _o, err) = cli(&["user", "create", "--username", user, "--password-stdin", "--token", tok], Some(&format!("{password}\n")))?;
+        ensure_ok(ok, "user create", &err)?;
+        let (ok, _o, err) = cli(&["binding", "create", "--role", role, "--subject-kind", "user", "--subject", user, "--token", tok], None)?;
+        ensure_ok(ok, "binding create", &err)?;
+        let (ok, token, err) = cli(&["login", "--username", user, "--password-stdin"], Some(&format!("{password}\n")))?;
+        ensure_ok(ok, "login", &err)?;
+        tokens.push(token.trim().to_string());
+    }
+    let put_as = |token: &str, body: &Value| -> Result<(bool, String)> {
+        let file = temp_file("op-body", &body.to_string());
+        let r = run_admin_cli(&admin.binary, &admin.addr, &["registry", "put", "capability", "--file", file.to_str().unwrap(), "--token", token], None);
+        let _ = std::fs::remove_file(&file);
+        let (ok, _o, err) = r?;
+        Ok((ok, err))
+    };
+    let all = echo_guard_manifest(json!({PRE: {"include_text": true, "budget_secs": 10, "scope": "all"}}));
+    let granted = echo_guard_manifest(json!({PRE: {"include_text": true, "budget_secs": 10}}));
+
+    // positive control: the capabilities-only operator can register the SAME manifest without `all`
+    let (ok, err) = put_as(&tokens[0], &granted)?;
+    assert!(ok, "a capabilities-only operator may register a grant-scoped guard: {err}");
+    // setting `all` is refused, and the stored manifest is unchanged
+    let (ok, err) = put_as(&tokens[0], &all)?;
+    assert!(!ok, "a capabilities-only operator must not set scope all");
+    assert!(err.contains("admin admin:roles"), "the refusal names the verb and grant: {err}");
+    let stored = admin.json(&["registry", "get", "capability", "--name", "echo"])?;
+    assert!(stored["hook_config"][PRE].get("scope").is_none(), "nothing was written: {stored}");
+
+    // the roles admin may
+    let (ok, err) = put_as(&tokens[1], &all)?;
+    assert!(ok, "an operator holding admin:roles may set scope all: {err}");
+    // and now the capabilities-only operator cannot even replace it with a harmless manifest, or delete it
+    let (ok, err) = put_as(&tokens[0], &granted)?;
+    assert!(!ok && err.contains("admin admin:roles"), "replacing a capability that has an all hook needs roles: {ok} {err}");
+    let (ok, _o, err) = cli(&["registry", "delete", "capability", "--name", "echo", "--token", &tokens[0]], None)?;
+    assert!(!ok && err.contains("admin admin:roles"), "deleting it needs roles too: {err}");
+    let stored = admin.json(&["registry", "get", "capability", "--name", "echo"])?;
+    assert_eq!(stored["hook_config"][PRE]["scope"], "all", "still mandatory: {stored}");
+
+    Ok(())
+}
+
+/// Removes the two operators, their roles and bindings on drop (also when an assertion fails).
+struct OperatorCleanup<'a> {
+    admin: &'a AdminSession,
+    operators: Vec<(&'static str, &'static str)>,
+}
+
+impl Drop for OperatorCleanup<'_> {
+    fn drop(&mut self) {
+        for (user, role) in &self.operators {
+            let tok = self.admin.token.as_str();
+            let (b, a) = (&self.admin.binary, &self.admin.addr);
+            let _ = run_admin_cli(b, a, &["binding", "delete", "--role", role, "--subject-kind", "user", "--subject", user, "--token", tok], None);
+            let _ = run_admin_cli(b, a, &["role", "delete", role, "--token", tok], None);
+            let _ = psql_scalar(&format!(r#"DELETE FROM "user" WHERE username = '{user}'"#));
+        }
+    }
+}
+
+fn ensure_ok(ok: bool, what: &str, stderr: &str) -> Result<()> {
+    if !ok {
+        bail!("{what} failed: {stderr}");
+    }
+    Ok(())
+}

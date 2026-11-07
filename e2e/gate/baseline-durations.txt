@@ -3,6 +3,7 @@
 442.00 background_jobs 9
 330.00 capability_composition 27
 310.00 identity 6
+300.00 mandatory_hook_scope 2
 295.00 task_complete_hook 9
 286.00 task_progress_output 6
 231.00 device_identity 10
@@ -22,7 +23,7 @@
 109.00 attachments 10
 98.00 egress_profiles 5
 98.00 conversation_ownership 4
-96.00 guard_hooks 5
+96.00 guard_hooks 8
 91.00 range_egress 10
 90.00 tool_approval 6
 88.00 signed_webhook 1
