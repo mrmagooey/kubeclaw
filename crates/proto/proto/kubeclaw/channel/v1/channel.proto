@@ -98,6 +98,9 @@ message Features {
   // The adapter can render `OutboundEnd.tool_failures`. A coordinator never sends tool failures to a session that did not
   // declare this (the field is empty on the wire). Echoed in `Registered.effective_features`.
   bool tool_events = 10;
+  // The adapter may send `MessageRetracted`. The coordinator processes the frame whether or not this is declared (the
+  // declaration is informational, echoed in `Registered.effective_features`, and checked passively by conformance).
+  bool retractions = 11;
 }
 
 message Register {
@@ -162,6 +165,13 @@ message IdentityEvent {
   string fingerprint = 3;       // the NEW fingerprint, when the kind has one (never stored: a re-link pins the trusted one)
 }
 
+// ADAPTER-ASSERTED. The sender (or a disappearing-message timer) removed a message the adapter relayed. NOT a message: never
+// creates a turn. Scoped to the session's instance. Empty or over-long (>256 bytes) `native_message_id` is ignored.
+message MessageRetracted {
+  string conversation_ref = 1;
+  string native_message_id = 2;   // the Inbound.native_message_id of the message to retract, verbatim
+}
+
 message Inbound {
   string conversation_ref = 1;
   string native_identity = 2;
@@ -179,7 +189,8 @@ message Inbound {
   // asserting one for this message". Read only on weak schemes (none, adapter_attested); at most 256 bytes.
   string attested_fingerprint = 12;
   // The platform's own id for THIS message (e.g. a Matrix event id). Empty = not provided. Used only so the coordinator
-  // can ask the adapter to redact a consumed `/secret` message; never used for dedupe or routing.
+  // can ask the adapter to redact a consumed `/secret` message, and as the target of MessageRetracted; never used for
+  // dedupe or routing.
   string native_message_id = 13;
 }
 
@@ -208,6 +219,7 @@ message ChannelMsg {
     Ack ack = 3;
     Error error = 4;
     IdentityEvent identity_event = 5;
+    MessageRetracted message_retracted = 6;
   }
 }
 

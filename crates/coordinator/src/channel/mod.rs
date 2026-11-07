@@ -3234,6 +3234,18 @@ mod registered_tests {
             assert_eq!(r.effective_features.unwrap().tool_events, declared);
         }
     }
+
+    #[test]
+    fn registered_echoes_retractions() {
+        for declared in [false, true] {
+            let features = kubeclaw_proto::channel::Features { retractions: declared, ..Default::default() };
+            let msg = build_registered("i1", "oidc_jwt", features, &serde_json::json!({}), 1);
+            let Some(kubeclaw_proto::channel::coordinator_msg::Payload::Registered(r)) = msg.payload else {
+                panic!("expected Registered");
+            };
+            assert_eq!(r.effective_features.unwrap().retractions, declared);
+        }
+    }
 }
 
 #[cfg(test)]

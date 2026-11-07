@@ -66,6 +66,7 @@ impl Config {
                 threads: false,
                 reactions: false,
                 tool_events: false,
+                retractions: false,
                 max_message_bytes: MAX_MESSAGE_BYTES,
                 acks: false,
             }),
