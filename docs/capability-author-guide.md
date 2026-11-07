@@ -1931,7 +1931,7 @@ def on_tool_call(req):                      # req = tools/call arguments
     return {"content": []}
 ```
 
-**Reference vehicle and conformance.** `reference/capability-echo` serves this hook and reacts to trigger strings matched anywhere in the arguments: `guard-call-deny` (deny with a user message), `guard-call-rewrite` (replace each occurrence with `guard-call-rewritten`), `guard-call-bad-rewrite` (rewrite to a schema-invalid object), `guard-call-fail` (`isError` without a verdict) and `guard-call-sleep` (outlasts the budget). The conformance kit takes `--hook kubeclaw.on_tool_call` and C17 checks it.
+**Reference vehicle and conformance.** `reference/capability-echo` serves this hook and reacts to trigger strings matched anywhere in the arguments: `guard-call-deny` (deny with a user message), `guard-call-rewrite` (replace each occurrence with `guard-call-rewritten`), `guard-call-tag` (append ` [tagged]` to each string containing it; the trigger survives, so a second guard pass rewrites again), `guard-call-bad-rewrite` (rewrite to a schema-invalid object), `guard-call-fail` (`isError` without a verdict) and `guard-call-sleep` (outlasts the budget). The conformance kit takes `--hook kubeclaw.on_tool_call` and C17 checks it.
 
 **Notices.** An argument guard cannot notify the user: `_meta["kubeclaw/notice"]` is ignored on `kubeclaw.on_tool_call` (a refusal reaches the user through `kubeclaw/user_message`). See section 5o-1.
 

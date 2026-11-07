@@ -32,7 +32,8 @@ const PRE: &str = "kubeclaw.on_turn_pre";
 const CALL: &str = "kubeclaw.on_tool_call";
 const USER: &str = "e2e-user";
 /// echo's rewrite trigger; its rewrite (`guard-call-rewritten`) still contains it, so the gateway pass rewrites again.
-const TRIGGER: &str = "guard-call-rewrite";
+/// echo appends " [tagged]" to a string carrying this and KEEPS the trigger, so every guard pass (turn path, then `/mcp`) rewrites again.
+const TRIGGER: &str = "guard-call-tag";
 
 fn temp_file(name: &str, contents: &str) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!("kubeclaw-e2e-mhs-{name}-{}", std::process::id()));
@@ -258,13 +259,13 @@ fn an_on_tool_call_guard_guards_a_capability_to_capability_mcp_call() -> Result<
     let hw = audit_high_water()?;
     let conv1 = relay_turn(&adapter, "mhs-mcp")?;
     assert_eq!(guard_rows(hw, &principal, "call_rewritten", &format!("channel:{instance}"))?, 1, "the turn-path pass guarded the call to summarise");
-    // The echo guard rewrites TRIGGER to "guard-call-rewritten", which no longer matches, so the /mcp pass legitimately PASSES, and a
-    // pass writes no audit row (only non-pass verdicts do). The turn-path rewrite reached the callee, so the nested call ran
-    // on the rewritten text. The /mcp row itself is asserted in the integration test crates/coordinator/tests/mcp_tool_call_guard.rs:
-    // a trigger that survives to /mcp cannot be built here, because any trigger that blocks (deny/fail) also blocks the turn path.
-    assert_eq!(guard_rows(hw, &principal, "call_rewritten", "gateway:capability:summarise")?, 0, "the rewritten arguments no longer carry the trigger");
-    assert_eq!(guard_rows_total(hw, &principal)?, 1, "exactly the turn-path row");
-    assert!(rows_containing(&conv1, "tool", "guard-call-rewritten")? >= 1, "the nested echo call ran on the rewritten text: {conv1}");
+    assert_eq!(
+        guard_rows(hw, &principal, "call_rewritten", "gateway:capability:summarise")?,
+        1,
+        "the /mcp pass guarded summarise's call to echo (the tag keeps the trigger, so it fires again)"
+    );
+    assert_eq!(guard_rows_total(hw, &principal)?, 2, "exactly the turn-path row and the gateway row");
+    assert!(rows_containing(&conv1, "tool", "[tagged] [tagged]")? >= 1, "the nested echo call ran on text tagged by both passes: {conv1}");
 
     // 2. Control: no guard declared. The same turn writes no guard row at all, and the nested echo call really happens (the
     //    callee's own text is in history), so "no gateway row" cannot mean "the nested call never ran".

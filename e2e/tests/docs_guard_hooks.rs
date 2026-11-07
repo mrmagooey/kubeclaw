@@ -145,6 +145,7 @@ fn author_guide_documents_the_tool_call_guard() {
             "call_ambiguous",
             "guard-call-deny",
             "guard-call-rewrite",
+            "guard-call-tag",
             "guard-call-bad-rewrite",
             "guard-call-fail",
             "guard-call-sleep",

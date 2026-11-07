@@ -202,6 +202,8 @@ const GUARD_CALL_DENY: &str = "guard-call-deny";
 const GUARD_CALL_REWRITE: &str = "guard-call-rewrite";
 const GUARD_CALL_REWRITTEN: &str = "guard-call-rewritten";
 const GUARD_CALL_BAD_REWRITE: &str = "guard-call-bad-rewrite";
+const GUARD_CALL_TAG: &str = "guard-call-tag";
+const GUARD_CALL_TAG_SUFFIX: &str = " [tagged]";
 const GUARD_CALL_FAIL: &str = "guard-call-fail";
 const GUARD_CALL_SLEEP: &str = "guard-call-sleep";
 const GUARD_CALL_DENY_MESSAGE: &str = "the echo call guard declined this call";
@@ -270,20 +272,32 @@ fn strings_in(v: &Value, out: &mut Vec<String>) {
     }
 }
 
-/// `v` with every occurrence of the rewrite trigger inside a string replaced; keys and non-strings untouched.
-/// Not idempotent (the replacement contains the trigger), which is fine: the coordinator runs the guard once, on the model's
-/// original arguments, so rewritten text is never fed back to it.
-fn rewrite_strings(v: &Value) -> Value {
+/// `v` with `f` applied to every string anywhere in it; keys and non-strings untouched.
+fn map_strings(v: &Value, f: &dyn Fn(&str) -> String) -> Value {
     match v {
-        Value::String(s) => Value::String(s.replace(GUARD_CALL_REWRITE, GUARD_CALL_REWRITTEN)),
-        Value::Array(a) => Value::Array(a.iter().map(rewrite_strings).collect()),
-        Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (k.clone(), rewrite_strings(x))).collect()),
+        Value::String(s) => Value::String(f(s)),
+        Value::Array(a) => Value::Array(a.iter().map(|x| map_strings(x, f)).collect()),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (k.clone(), map_strings(x, f))).collect()),
         other => other.clone(),
     }
 }
 
-/// `kubeclaw/on_tool_call`: a vehicle for the interface, not a policy engine. Order matters: `guard-call-bad-rewrite` does not contain
-/// `guard-call-rewrite`, and deny is checked first.
+/// `guard-call-rewrite`: every occurrence is replaced by `guard-call-rewritten`, which no longer matches, so a second guard pass
+/// (the `/mcp` pass behind a rewritten turn-path call) passes silently.
+fn rewrite_strings(v: &Value) -> Value {
+    map_strings(v, &|s| s.replace(GUARD_CALL_REWRITE, GUARD_CALL_REWRITTEN))
+}
+
+/// `guard-call-tag`: every string containing the trigger gets ` [tagged]` appended ONCE per guard pass. The trigger survives, so a
+/// later pass over the same call (the `/mcp` pass) rewrites again and leaves its own audit row; the tag count shows the pass count.
+fn tag_strings(v: &Value) -> Value {
+    map_strings(v, &|s| if s.contains(GUARD_CALL_TAG) { format!("{s}{GUARD_CALL_TAG_SUFFIX}") } else { s.to_string() })
+}
+
+/// `kubeclaw/on_tool_call`: a vehicle for the interface, not a policy engine. Triggers: `guard-call-deny` (deny), `guard-call-bad-rewrite`
+/// (schema-invalid rewrite), `guard-call-rewrite` (replace with `guard-call-rewritten`, a one-shot), `guard-call-tag` (append ` [tagged]`,
+/// the trigger survives so every pass rewrites again), `guard-call-fail` (isError). Order matters: `guard-call-bad-rewrite` does not
+/// contain `guard-call-rewrite`, and deny is checked first.
 fn on_tool_call_result(arguments: &Value) -> Value {
     let h = guard_haystack("kubeclaw/on_tool_call", arguments);
     if h.contains(GUARD_CALL_DENY) {
@@ -293,6 +307,8 @@ fn on_tool_call_result(arguments: &Value) -> Value {
         json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "rewrite", "kubeclaw/arguments": {}}})
     } else if h.contains(GUARD_CALL_REWRITE) {
         json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "rewrite", "kubeclaw/arguments": rewrite_strings(&arguments["arguments"])}})
+    } else if h.contains(GUARD_CALL_TAG) {
+        json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "rewrite", "kubeclaw/arguments": tag_strings(&arguments["arguments"])}})
     } else if h.contains(GUARD_CALL_FAIL) {
         error_result("on_tool_call: guard-call-fail requested".into())
     } else {
@@ -739,7 +755,7 @@ fn slash_tools_list() -> Value {
             },
             {
                 "name": "kubeclaw/on_tool_call",
-                "description": "Reserved hook (tool-call guard): sees a tool call's validated arguments before the approval prompt and may pass, deny or rewrite them through `_meta[\"kubeclaw/verdict\"]`. Triggers (anywhere in the arguments): guard-call-deny (deny with a message), guard-call-rewrite (rewrite, replacing each occurrence with guard-call-rewritten), guard-call-bad-rewrite (a schema-invalid rewrite), guard-call-fail (isError, no verdict), guard-call-sleep (outlasts the budget). Never offered to the model as a callable tool.",
+                "description": "Reserved hook (tool-call guard): sees a tool call's validated arguments before the approval prompt and may pass, deny or rewrite them through `_meta[\"kubeclaw/verdict\"]`. Triggers (anywhere in the arguments): guard-call-deny (deny with a message), guard-call-rewrite (rewrite, replacing each occurrence with guard-call-rewritten), guard-call-tag (rewrite, appending \" [tagged]\" to each string containing it; the trigger survives), guard-call-bad-rewrite (a schema-invalid rewrite), guard-call-fail (isError, no verdict), guard-call-sleep (outlasts the budget). Never offered to the model as a callable tool.",
                 "inputSchema": {"type": "object"}
             },
             {
@@ -3022,6 +3038,13 @@ mod tests {
                 "each occurrence replaced, non-strings untouched"
             );
             assert_eq!(rw["isError"], false);
+            let tag = call(name, args(json!({"text": "a guard-call-tag b", "n": 1, "deep": ["x", "guard-call-tag"]})));
+            assert_eq!(tag["_meta"]["kubeclaw/verdict"], "rewrite");
+            assert_eq!(
+                tag["_meta"]["kubeclaw/arguments"],
+                json!({"text": "a guard-call-tag b [tagged]", "n": 1, "deep": ["x", "guard-call-tag [tagged]"]}),
+                "only strings carrying the trigger are tagged, and the trigger survives"
+            );
             let bad = call(name, args(json!({"text": "guard-call-bad-rewrite"})));
             assert_eq!(bad["_meta"]["kubeclaw/verdict"], "rewrite");
             assert_eq!(bad["_meta"]["kubeclaw/arguments"], json!({}), "schema-invalid for echo (text is required)");
