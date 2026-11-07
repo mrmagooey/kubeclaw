@@ -46,6 +46,24 @@ async fn user_row(pool: &PgPool, conv: ConversationId, text: &str, nid: &str) ->
     .unwrap()
 }
 
+/// Polls (20 ms, 10 s bound) until at least `n` other backends are waiting on a lock, so an `is_finished` assertion that follows
+/// is made while the task is really blocked and not merely slow. Panics when the bound passes.
+async fn wait_blocked(pool: &PgPool, n: i64) {
+    for _ in 0..500 {
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND pid <> pg_backend_pid() AND datname = current_database()",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if blocked >= n {
+            return;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    panic!("fewer than {n} backends ever blocked on a lock");
+}
+
 fn sqlstate(e: &sqlx::Error) -> Option<String> {
     e.as_database_error().and_then(|d| d.code()).map(|c| c.to_string())
 }
@@ -75,7 +93,7 @@ async fn retract_and_persist_share_one_advisory_key_and_other_refs_do_not() {
     let (p1, p2) = (pool.clone(), pool.clone());
     let retract = tokio::spawn(async move { retract_message(&p1, "chan", "ref-1", "n1").await });
     let append = tokio::spawn(async move { persist(&p2, conv, "with id", Some("n2")).await });
-    sleep(Duration::from_millis(500)).await;
+    wait_blocked(&pool, 2).await;
     assert!(!retract.is_finished(), "retract_message waits for the key");
     assert!(!append.is_finished(), "an append with a native id waits for the key");
     holder.commit().await.unwrap();
@@ -131,7 +149,7 @@ async fn the_wrong_order_really_deadlocks_so_the_test_below_can_fail() {
         let r = sqlx::query("SELECT sha256 FROM blob WHERE channel_instance_id = 'chan' AND sha256 = $1 FOR UPDATE").bind(&s2).fetch_all(&mut *b).await;
         (b, r)
     });
-    sleep(Duration::from_millis(400)).await;
+    wait_blocked(&pool, 1).await;
     // A now wants the conversation FOR UPDATE: it waits on B's FOR SHARE, B waits on A's blob: a cycle
     let ra = timeout(Duration::from_secs(20), sqlx::query("SELECT 1 FROM conversation WHERE id = $1 FOR UPDATE").bind(conv.0).fetch_one(&mut *a))
         .await
@@ -171,7 +189,7 @@ async fn persist_matching_pending_vs_a_share_locker_on_a_shared_blob_does_not_de
         )
         .await
     });
-    sleep(Duration::from_millis(500)).await;
+    wait_blocked(&pool, 1).await;
     assert!(!a.is_finished(), "A consumed the pending row and now waits for the conversation FOR UPDATE behind B's FOR SHARE");
     // The discriminating assertion: B takes the blob lock at once. Under the wrong order A would already hold it.
     timeout(
@@ -255,7 +273,7 @@ async fn a_retraction_queued_behind_a_summary_insert_deletes_the_summary_it_comm
     sqlx::query("SELECT id FROM conversation WHERE id = $1 FOR UPDATE").bind(conv.0).fetch_one(&mut *insert_tx).await.unwrap();
     let p = pool.clone();
     let retract = tokio::spawn(async move { retract_message(&p, "chan", "ref-1", "n2").await });
-    sleep(Duration::from_millis(500)).await;
+    wait_blocked(&pool, 1).await;
     assert!(!retract.is_finished(), "the retraction found its row and waits for the conversation row");
     sqlx::query(
         "INSERT INTO conversation_summary (conversation_id, content, covers_through_message_id, inserted_after_message_id, trigger_estimate_tokens) \
@@ -272,4 +290,28 @@ async fn a_retraction_queued_behind_a_summary_insert_deletes_the_summary_it_comm
     assert!(matches!(out, RetractOutcome::Tombstoned { summaries_deleted: 1, .. }), "{out:?}");
     let left: i64 = sqlx::query_scalar("SELECT count(*) FROM conversation_summary").fetch_one(&pool).await.unwrap();
     assert_eq!(left, 0);
+}
+
+/// The epoch bump happens under the conversation row lock, never before it: a holder that only conflicts with `FOR UPDATE`
+/// (`FOR KEY SHARE`; a plain `UPDATE` would queue behind `FOR UPDATE` too and hide an early bump) keeps the retraction waiting
+/// for the row, and during that wait the committed epoch must not have moved.
+#[tokio::test]
+async fn a_retraction_bumps_the_epoch_only_under_the_conversation_row_lock() {
+    let (pool, _g, conv) = world().await;
+    user_row(&pool, conv, "row", "n1").await;
+    let epoch = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, i32>("SELECT retraction_epoch FROM conversation WHERE id = $1").bind(conv.0).fetch_one(&pool).await.unwrap()
+    };
+    let before = epoch(pool.clone()).await;
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM conversation WHERE id = $1 FOR KEY SHARE").bind(conv.0).fetch_one(&mut *holder).await.unwrap();
+    let p = pool.clone();
+    let retract = tokio::spawn(async move { retract_message(&p, "chan", "ref-1", "n1").await });
+    wait_blocked(&pool, 1).await;
+    assert!(!retract.is_finished(), "the retraction waits for the conversation row");
+    assert_eq!(epoch(pool.clone()).await, before, "the epoch must not move while the retraction waits for the row lock");
+    holder.commit().await.unwrap();
+    let out = timeout(Duration::from_secs(10), retract).await.expect("no hang").unwrap().unwrap();
+    assert!(matches!(out, RetractOutcome::Tombstoned { .. }), "{out:?}");
+    assert_eq!(epoch(pool.clone()).await, before + 1, "exactly one bump");
 }
