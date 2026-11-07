@@ -220,7 +220,7 @@ under the session's own instance.
 3. Find the conversation by `(instance, ref)`. If a conversation exists, find the target: the most recent
    (highest `id`) `role = 'user'` row of that conversation with this `native_message_id` and `retracted_at IS NULL`
    (adapter id reuse: the newest non-retracted wins).
-4. Not found (no conversation, or no matching row): insert `pending_retraction` (`ON CONFLICT DO NOTHING`), audit
+4. Not found (no conversation, or no matching row): insert `pending_retraction` (`ON CONFLICT ... DO UPDATE SET created_at = now()`, so a resent retraction refreshes the 24 h window), audit
    `retraction_pending`, return `Pending`.
 5. Found: `SELECT id FROM conversation WHERE id = $1 FOR UPDATE`; if that returns no row (a concurrent `erase_core` or
    admin delete, which does not take the `conversation_messages` advisory lock, removed it after step 3's lookup) the
