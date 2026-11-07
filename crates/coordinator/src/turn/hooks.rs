@@ -1254,6 +1254,41 @@ pub async fn run_tool_call_hooks(
     Ok(verdict)
 }
 
+/// `on_tool_call` for a `/mcp` capability tool call made under a user-mode delegation (docs/specs/2026-10-30-v2-mandatory-hook-coverage.md
+/// 4.7). Same row selection, verdicts, `on_error`, budget and audit reasons as the turn path (`run_phase_in`, `combine_tool_call`); the
+/// payload's `turn_kind` is `"gateway"`, there is no `kubeclaw/tool_use_id`, and the audit rows are written under `subject.audit_id` /
+/// `subject.audit_via`. `judge` already refuses a rewrite that is not a JSON object or is over the size ceiling, so the schema-free gateway
+/// accepts every rewrite that survives it (the callee validates its own input). `Err` only for infrastructure failures.
+pub(crate) async fn run_gateway_tool_call_hooks(
+    env: &GuardEnv<'_>,
+    subject: &GuardSubject<'_>,
+    tool: &str,
+    capability: &str,
+    raw_tool: &str,
+    arguments: &serde_json::Value,
+) -> anyhow::Result<ToolCallVerdict> {
+    let request = ToolCallRequest {
+        tool,
+        source: ToolCallSource::Capability,
+        capability: Some(capability),
+        raw_tool: Some(raw_tool),
+        tool_use_id: "",
+        arguments,
+    };
+    // A fresh memo per call: there is no turn on /mcp, so a granted guard is authorized (and audited) once per guarded call.
+    let authz = GuardAuthz::default();
+    let records = run_phase_in(
+        env,
+        subject,
+        HookKind::OnToolCall,
+        Payload::ToolCall { args: tool_call_args_for(&request, "gateway"), tool_use_id: None, authz: &authz },
+    )
+    .await?;
+    let (verdict, audits) = combine_tool_call(&records, &|_| Ok(()));
+    write_guard_audits_to(env.pool, subject.principal, &subject.audit_id, &subject.audit_via, &audits).await;
+    Ok(verdict)
+}
+
 /// Prepends the `arguments were modified by guard <cap>` text block to a dispatched result's `content` (spec 4.6). A result that
 /// is not an object is left alone.
 pub fn prepend_modified_note(result: &mut serde_json::Value, capability: &str) {

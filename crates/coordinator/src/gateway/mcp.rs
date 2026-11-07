@@ -15,12 +15,14 @@ use crate::principal_claims::{
     mint_workload_identity, ClaimsContext, ClaimsMintError, WorkloadIdentityRequest,
 };
 use crate::quota::QuotaKind;
+use crate::turn::hooks::{self, GuardEnv, GuardSubject, ToolCallVerdict};
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kubeclaw_broker::{DelegationClaims, DelegationMode};
+use kubeclaw_store::capability::CapabilityRow;
 use kubeclaw_store::registry::IdentityClaimsDecl;
 use kubeclaw_store::{registry, PrincipalId};
 use serde_json::{json, Value};
@@ -415,6 +417,75 @@ async fn tools_list(
     Ok(jsonrpc_result(id, json!({"tools": tools})))
 }
 
+/// The audit identity and the self-skip of a `/mcp` guard pass (docs/specs/2026-10-30-v2-mandatory-hook-coverage.md 4.7).
+pub(crate) struct GatewayGuardIds {
+    /// `authz_audit.turn_id`: `task:<task_id>` under a task delegation, else the delegation's turn id.
+    pub audit_id: String,
+    /// `authz_audit.via`: `gateway:<claims.via>`, so a gateway row is told apart from a `channel:<instance>` row.
+    pub audit_via: String,
+    /// The calling capability, whose own guard never guards its own call (an exact name, not a prefix); `None` for a `tool:` caller.
+    pub skip_capability: Option<String>,
+}
+
+pub(crate) fn gateway_guard_ids(claims: &DelegationClaims) -> GatewayGuardIds {
+    GatewayGuardIds {
+        audit_id: match (&claims.task_id, &claims.turn_id) {
+            (Some(task), _) => format!("task:{task}"),
+            (None, Some(turn)) => turn.clone(),
+            (None, None) => String::new(), // unreachable for a turn or task delegation (the shape rules require one)
+        },
+        audit_via: format!("gateway:{}", claims.via),
+        skip_capability: claims.via.strip_prefix("capability:").map(str::to_string),
+    }
+}
+
+/// Shows a user-mode `/mcp` call to every `on_tool_call` guard in scope (see `hooks::run_gateway_tool_call_hooks`).
+#[allow(clippy::too_many_arguments)]
+async fn run_mcp_guards(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    claims: &DelegationClaims,
+    principal: PrincipalId,
+    name: &str,
+    capability: &str,
+    raw_tool: &str,
+    arguments: &Value,
+) -> anyhow::Result<ToolCallVerdict> {
+    let GatewayGuardIds { audit_id, audit_via, skip_capability } = gateway_guard_ids(claims);
+    let parent = extract_token(headers).unwrap_or_default();
+    let child_depth = claims.depth.checked_add(1);
+    // A granted guard gets a child of the caller's delegation (same user and context, `via` the guard, depth + 1); a depth overflow or a
+    // mint error is that row's failure (`skip_row`).
+    let granted = |row: &CapabilityRow| -> anyhow::Result<Option<String>> {
+        if row.uses.is_empty() {
+            return Ok(None);
+        }
+        let depth = child_depth.ok_or_else(|| anyhow::anyhow!("delegation depth overflow"))?;
+        mint_child(state, claims, &row.name, depth, &parent).map(Some)
+    };
+    let env = GuardEnv {
+        pool: &state.pool,
+        policy: state.policy.as_ref(),
+        keyring: &state.keyring,
+        capabilities: state.capabilities.as_ref(),
+        health: &state.health,
+        token_ttl: delegation_ttl(),
+        identity_token_max_bytes: state.config.identity_token_max_bytes,
+    };
+    let subject = GuardSubject {
+        principal,
+        channel_instance: claims.channel_instance.as_deref().unwrap_or(""),
+        conversation_ref: claims.conversation_ref.as_deref().unwrap_or(""),
+        audit_id,
+        audit_via,
+        call_turn_id: claims.turn_id.as_deref(),
+        skip_capability: skip_capability.as_deref(),
+        granted_delegation: &granted,
+        turn: None,
+    };
+    hooks::run_gateway_tool_call_hooks(&env, &subject, name, capability, raw_tool, arguments).await
+}
+
 async fn tools_call(
     state: &Arc<GatewayState>,
     claims: DelegationClaims,
@@ -442,7 +513,7 @@ async fn tools_call(
         .ok_or(Reason::InvalidRequest(
             "invalid_request_error: params.name must be a string",
         ))?;
-    let arguments = req
+    let mut arguments = req
         .params
         .get("arguments")
         .cloned()
@@ -519,6 +590,25 @@ async fn tools_call(
     )
     .await?;
 
+    // docs/specs/2026-10-30-v2-mandatory-hook-coverage.md 4.7: an end user is behind a turn or task delegation, so the argument guards
+    // see the call (authorization, the approval gate and the `tool_invocation` quota have already passed). A service-mode call is a
+    // capability acting as itself: no user, no turn, not guarded (a documented hole).
+    let mut guard_note: Option<String> = None;
+    if matches!(claims.mode, DelegationMode::Turn | DelegationMode::Task) {
+        match run_mcp_guards(state, headers, &claims, principal, name, y, raw, &arguments).await {
+            Ok(ToolCallVerdict::Pass) => {}
+            Ok(ToolCallVerdict::Rewritten { arguments: new, by }) => {
+                arguments = new;
+                guard_note = Some(by);
+            }
+            Ok(ToolCallVerdict::Refused(text)) => return Ok(jsonrpc_result(req.id, is_error_result(&text))),
+            Err(e) => {
+                tracing::error!(error = ?e, capability = ?y, "gateway on_tool_call guard phase failed");
+                return Err(Reason::Internal);
+            }
+        }
+    }
+
     let identity = match callee_identity(state, &claims, y, cap.identity_claims.as_ref()).await {
         Ok(token) => token,
         Err(ClaimsMintError::TooLarge(_)) => {
@@ -572,7 +662,13 @@ async fn tools_call(
         .await;
     state.health.record_outcome(y, epoch, Source::Call, &called); // spec 9.1 site 5
     let value = match called {
-        Ok(r) => json!({"content": r.content, "isError": r.is_error}),
+        Ok(r) => {
+            let mut v = json!({"content": r.content, "isError": r.is_error});
+            if let Some(by) = &guard_note {
+                hooks::prepend_modified_note(&mut v, by);
+            }
+            v
+        }
         Err(e) => {
             tracing::warn!(error = ?e, capability = ?y, "gateway tools/call: the callee failed");
             is_error_result("capability call failed")
@@ -762,5 +858,39 @@ mod tests {
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
         let past = format!("h.{}.s", URL_SAFE_NO_PAD.encode(br#"{"exp":1}"#));
         assert!(mint_child(&st, &c, "b", 2, &past).is_err());
+    }
+
+    #[test]
+    fn gateway_guard_ids_name_the_audit_row_and_the_callers_own_guard() {
+        let turn = DelegationClaims {
+            sub: "s".into(),
+            via: "capability:summarise".into(),
+            mode: DelegationMode::Turn,
+            turn_id: Some("t1".into()),
+            channel_instance: Some("c".into()),
+            conversation_ref: Some("r".into()),
+            depth: 1,
+            epoch: None,
+            task_id: None,
+        };
+        let ids = gateway_guard_ids(&turn);
+        assert_eq!(
+            (ids.audit_id.as_str(), ids.audit_via.as_str(), ids.skip_capability.as_deref()),
+            ("t1", "gateway:capability:summarise", Some("summarise"))
+        );
+        let task = DelegationClaims {
+            via: "tool:scan".into(),
+            mode: DelegationMode::Task,
+            turn_id: None,
+            task_id: Some("abc".into()),
+            epoch: Some(0),
+            ..turn
+        };
+        let ids = gateway_guard_ids(&task);
+        assert_eq!(
+            (ids.audit_id.as_str(), ids.audit_via.as_str(), ids.skip_capability),
+            ("task:abc", "gateway:tool:scan", None),
+            "a tool Job caller has no guard capability of its own to skip"
+        );
     }
 }
