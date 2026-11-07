@@ -275,6 +275,8 @@ pub struct PrincipalClaims {
     pub email: Option<Option<String>>,
     /// `None` = not disclosed; `Some(vec![])` = declared, no memberships.
     pub groups: Option<Vec<GroupClaim>>,
+    /// `"direct"` / `"group"`; `None` = not declared. Set by the coordinator's mint after `principal_claims()` returns.
+    pub conversation_kind: Option<String>,
 }
 
 impl PrincipalClaims {
@@ -295,6 +297,9 @@ impl PrincipalClaims {
         }
         if self.groups.is_some() {
             names.push("groups");
+        }
+        if self.conversation_kind.is_some() {
+            names.push("conversation_kind");
         }
         names
     }
@@ -338,6 +343,8 @@ struct IdentityTokenClaims {
     email: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     groups: Option<Vec<GroupClaim>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conversation_kind: Option<String>,
     /// G6c: `probe` on health-probe tokens, absent on every other identity token; older verifiers ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     purpose: Option<String>,
@@ -360,6 +367,8 @@ pub struct IdentityClaims {
     /// `None` = not disclosed; `Some(None)` = declared, no email on record.
     pub email: Option<Option<String>>,
     pub groups: Option<Vec<GroupClaim>>,
+    /// `"direct"` or `"group"`; `None` = the capability did not declare it.
+    pub conversation_kind: Option<String>,
     /// `Some("probe")` for the coordinator's health probes.
     pub purpose: Option<String>,
 }
@@ -639,6 +648,7 @@ impl VerifyingKeyRing {
             username: claims.username,
             email: claims.email,
             groups: claims.groups,
+            conversation_kind: claims.conversation_kind,
             purpose: claims.purpose,
         })
     }
@@ -1054,6 +1064,7 @@ impl KeyRing {
             username: None,
             email: None,
             groups: None,
+            conversation_kind: None,
             purpose: None,
         };
         self.sign(&wire)
@@ -1084,6 +1095,7 @@ impl KeyRing {
             username: claims.username.clone(),
             email: claims.email.clone(),
             groups: claims.groups.clone(),
+            conversation_kind: claims.conversation_kind.clone(),
             purpose: purpose.map(str::to_string),
         };
         self.sign(&wire)
@@ -1783,6 +1795,7 @@ mod tests {
                 username: None,
                 email: None,
                 groups: None,
+                conversation_kind: None,
                 purpose: None,
             })
             .unwrap();
@@ -2411,6 +2424,7 @@ mod tests {
                 username: None,
                 email: None,
                 groups: None,
+                conversation_kind: None,
                 purpose: None,
             })
             .unwrap();
@@ -2592,6 +2606,46 @@ mod tests {
     }
 
     #[test]
+    fn identity_token_conversation_kind_roundtrips_and_is_absent_when_not_declared() {
+        let ring = KeyRing::generate("k1");
+        for kind in ["direct", "group"] {
+            let with = PrincipalClaims {
+                channel_verified: Some(true),
+                conversation_kind: Some(kind.into()),
+                ..Default::default()
+            };
+            let tok = ring
+                .mint_identity_with("p", "chan", "conv", "echo", &with, Duration::from_secs(60))
+                .unwrap();
+            assert_eq!(payload_json(&tok)["conversation_kind"], kind);
+            let c = ring.verifying_only().verify_identity(&tok, "echo").unwrap();
+            assert_eq!(c.conversation_kind.as_deref(), Some(kind));
+        }
+        // Positive control above; now: not declared = not serialised at all, and reads back None.
+        let without = PrincipalClaims { channel_verified: Some(true), ..Default::default() };
+        let tok = ring
+            .mint_identity_with("p", "chan", "conv", "echo", &without, Duration::from_secs(60))
+            .unwrap();
+        assert!(payload_json(&tok).get("conversation_kind").is_none());
+        assert_eq!(ring.verifying_only().verify_identity(&tok, "echo").unwrap().conversation_kind, None);
+    }
+
+    #[test]
+    fn names_lists_conversation_kind_after_groups() {
+        let c = PrincipalClaims {
+            channel_verified: Some(true),
+            groups: Some(vec![]),
+            conversation_kind: Some("group".into()),
+            ..Default::default()
+        };
+        assert_eq!(c.names(), vec!["channel_verified", "groups", "conversation_kind"]);
+        assert_eq!(
+            PrincipalClaims { conversation_kind: Some("direct".into()), ..Default::default() }.names(),
+            vec!["conversation_kind"]
+        );
+    }
+
+    #[test]
     fn channel_trust_round_trips_and_is_absent_from_the_payload_when_none() {
         let ring = KeyRing::generate("k1");
         let with = PrincipalClaims {
@@ -2665,6 +2719,7 @@ mod tests {
                 GroupClaim::new("authors", "local"),
                 GroupClaim::new("authors", "oidc:https://idp.example"),
             ]),
+            conversation_kind: None,
         }
     }
 
@@ -2708,6 +2763,7 @@ mod tests {
             username: None,
             email: Some(None),
             groups: Some(vec![]),
+            conversation_kind: None,
         };
         let tok = ring
             .mint_identity_with(
@@ -2751,6 +2807,7 @@ mod tests {
             "username",
             "email",
             "groups",
+            "conversation_kind",
         ] {
             assert!(
                 wire.get(k).is_none(),
@@ -2777,6 +2834,7 @@ mod tests {
             "username",
             "email",
             "groups",
+            "conversation_kind",
         ] {
             assert!(
                 wire.get(k).is_none(),
@@ -4392,6 +4450,7 @@ mod tests {
             username: Some("alice".into()),
             email: Some(Some("alice@example.com".into())),
             groups: Some(vec![GroupClaim::new("staff", "local")]),
+            conversation_kind: Some("direct".into()),
             purpose: Some("probe".into()),
         }
     }
@@ -4414,6 +4473,7 @@ mod tests {
         minimal.username = None;
         minimal.email = None;
         minimal.groups = None;
+        minimal.conversation_kind = None;
         minimal.purpose = None;
         let required = keys_of(&minimal);
         let all = keys_of(&wire_claims_full());

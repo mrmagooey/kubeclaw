@@ -463,6 +463,7 @@ these claims. Unknown claims must be ignored, because optional claims may be add
 | `username` | string | no | See section 5c. |
 | `email` | string or `null` | no | See section 5c. `null` means declared and not on record. |
 | `groups` | array of `{name, source}` | no | See section 5c. |
+| `conversation_kind` | string | no | `"direct"` or `"group"`; see section 5c. Present only when your manifest declares `identity_claims.conversation_kind`. |
 | `purpose` | string | no | `"probe"` on the coordinator's health probes (see "Health probes"), `"lifecycle"` on principal-lifecycle deliveries ([section 5m](#5m-principal-lifecycle-hooks)), `"task_event"` on task-completion deliveries ([section 5o](#5o-task-completion-hook-out-of-band-notification)); absent on every other token. |
 
 There is no `iat`, `nbf` or `jti`. The only time bound is `exp` (about 60 seconds for a call token), and a token is replayable until then. A claim that is absent is not the same as an empty one: see section 5c.

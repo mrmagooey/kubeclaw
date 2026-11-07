@@ -1853,6 +1853,7 @@ mod tests {
             username: None,
             email: Some(None),
             groups: Some(vec![]),
+            conversation_kind: None,
         };
         let tok = ring
             .mint_identity_with(
@@ -1884,6 +1885,7 @@ mod tests {
             username: Some("alice".into()),
             email: Some(Some("a@example.com".into())),
             groups: Some(vec![GroupClaim::new("authors", "local")]),
+            conversation_kind: None,
         };
         let tok = ring
             .mint_identity_with("p", "c", "r", "echo", &full, Duration::from_secs(60))
