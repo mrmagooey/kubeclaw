@@ -356,3 +356,19 @@ async fn principal_erase_deletes_task_group_where_principal_and_spares_another_p
     let again = erase_principal_rows(&pool, victim, PrincipalId(bystander)).await.unwrap();
     assert_eq!(again.task_groups_removed, 0, "idempotent");
 }
+
+/// Principal erasure never deletes conversations and `pending_retraction` holds no principal data, so it leaves the table alone.
+/// An INVARIANT PIN: green before this task by design (nothing in principal erasure touches the table). It turns RED under the
+/// plausible wrong implementation "clean pending rows while erasing" (mutation 2 in Step 6 adds a blanket DELETE to
+/// `erase_principal_rows`).
+#[tokio::test]
+async fn principal_erase_leaves_pending_retraction_alone() {
+    let (pool, _g, victim, bystander, _shared) = populated().await;
+    sqlx::query("INSERT INTO pending_retraction (channel_instance_id, conversation_ref, native_message_id) VALUES ('c1', 'room', 'n-1')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    erase_principal_rows(&pool, victim, PrincipalId(bystander)).await.unwrap();
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM pending_retraction").fetch_one(&pool).await.unwrap();
+    assert_eq!(n, 1);
+}

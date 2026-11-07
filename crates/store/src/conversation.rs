@@ -534,27 +534,100 @@ pub async fn append_user_message_with_attachments(
     attachment_shas: &[String],
     native_identity: Option<&str>,
 ) -> anyhow::Result<i64> {
+    // No native id: no advisory lock and no pending lookup, so the conversation ref is never read.
+    append_user_row(
+        pool,
+        NewUserRow {
+            conversation: conv,
+            instance: channel_instance_id,
+            conversation_ref: "",
+            content,
+            attachment_shas,
+            native_identity,
+            native_message_id: None,
+        },
+    )
+    .await
+}
+
+/// One USER row to append (spec 6, 7.3, 8). The only user-row append `persist_user_row` uses, with or without attachments and
+/// with or without the adapter's native id; `append_message_from` and `append_user_message_with_attachments` stay for assistant,
+/// tool and test callers.
+pub struct NewUserRow<'a> {
+    pub conversation: ConversationId,
+    pub instance: &'a str,
+    pub conversation_ref: &'a str,
+    pub content: &'a serde_json::Value,
+    /// The sha256 of each `kubeclaw_attachment` block, in block order (`ord`); empty for a plain-text row.
+    pub attachment_shas: &'a [String],
+    pub native_identity: Option<&'a str>,
+    /// Stored only when [`valid_native_message_id`] (else NULL, the row is still stored); matched against `pending_retraction` only
+    /// when `conversation_ref` is also [`valid_retraction_ref`] (an invalid ref can never have a pending row).
+    pub native_message_id: Option<&'a str>,
+}
+
+/// Appends the user row in ONE transaction and returns its id. With a valid native id AND a valid ref the transaction first takes
+/// the messages advisory lock (the same key `retract_message` takes, validated before the lock for the same reason) and consumes a
+/// matching, unexpired `pending_retraction` row; when one matched it takes the conversation row `FOR UPDATE` BEFORE inserting the
+/// row or locking any blob (the order `inject_result` and `inject_group_results` use: conversation, then blobs; locking it after
+/// the insert and the blob binding would upgrade KEY SHARE while holding blob locks and deadlock with them), inserts, binds, then
+/// runs the tombstone routine on the new row: the message is stored already retracted, the caller still gets its id and the
+/// in-flight turn continues. Otherwise it is a plain insert that never takes a conversation lock stronger than the FK's KEY SHARE.
+pub async fn append_user_row(pool: &PgPool, row: NewUserRow<'_>) -> anyhow::Result<i64> {
     let scrubbed;
-    let content = if contains_nul(content) {
-        let mut owned = content.clone();
+    let content = if contains_nul(row.content) {
+        let mut owned = row.content.clone();
         scrub_nul(&mut owned);
         scrubbed = owned;
         &scrubbed
     } else {
-        content
+        row.content
     };
-    let mut tx = pool.begin().await?;
+    let native_id = row.native_message_id.filter(|id| valid_native_message_id(id));
+    let conv = row.conversation.0;
+    let mut tx = pool.begin().await.context("append_user_row: begin")?;
+    let mut matched = false;
+    if let Some(nid) = native_id.filter(|_| valid_retraction_ref(row.conversation_ref)) {
+        lock_messages(&mut tx, row.instance, row.conversation_ref).await?;
+        matched = sqlx::query_scalar::<_, i32>(
+            "DELETE FROM pending_retraction \
+              WHERE channel_instance_id = $1 AND conversation_ref = $2 AND native_message_id = $3 \
+                AND created_at > now() - interval '24 hours' RETURNING 1",
+        )
+        .bind(row.instance)
+        .bind(row.conversation_ref)
+        .bind(nid)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("append_user_row: consume the pending retraction")?
+        .is_some();
+        if matched {
+            sqlx::query("SELECT 1 FROM conversation WHERE id = $1 FOR UPDATE")
+                .bind(conv)
+                .fetch_one(&mut *tx)
+                .await
+                .context("append_user_row: lock the conversation")?;
+        }
+    }
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO message (conversation_id, role, content, prompt_tokens, native_identity) \
-         VALUES ($1, 'user', $2, NULL, $3) RETURNING id",
+        "INSERT INTO message (conversation_id, role, content, prompt_tokens, native_identity, native_message_id) \
+         VALUES ($1, 'user', $2, NULL, $3, $4) RETURNING id",
     )
-    .bind(conv.0)
+    .bind(conv)
     .bind(content)
-    .bind(native_identity)
+    .bind(row.native_identity)
+    .bind(native_id)
     .fetch_one(&mut *tx)
     .await?;
-    crate::attachment::bind_attachments(&mut tx, id, channel_instance_id, attachment_shas).await?;
-    tx.commit().await?;
+    if !row.attachment_shas.is_empty() {
+        // not wrapped in `.context(..)`: a `BlobGone` must still downcast at the caller
+        crate::attachment::bind_attachments(&mut tx, id, row.instance, row.attachment_shas).await?;
+    }
+    if matched {
+        tombstone_row(&mut tx, row.instance, conv, id).await?;
+        audit_retraction(&mut tx, row.instance, format!("conversation:{conv}"), "message_retracted").await?;
+    }
+    tx.commit().await.context("append_user_row: commit")?;
     Ok(id)
 }
 
@@ -961,6 +1034,16 @@ pub async fn retract_message(
     })
 }
 
+/// Deletes the pending retractions older than the 24 h TTL; run by the sweep tick. The 24 h predicate of the consume query makes an
+/// unswept expired row inert, so this is housekeeping, not a correctness step. Returns how many rows went.
+pub async fn purge_pending_retractions(pool: &PgPool) -> anyhow::Result<u64> {
+    Ok(sqlx::query("DELETE FROM pending_retraction WHERE created_at <= now() - interval '24 hours'")
+        .execute(pool)
+        .await
+        .context("purge_pending_retractions")?
+        .rows_affected())
+}
+
 /// One `History` row: a user or assistant message in the store's own shape.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryRow {
@@ -1027,6 +1110,8 @@ pub struct EraseCounts {
     pub hook_notices: u64,
     /// `task_group` rows deleted for the conversation (docs/specs/2026-10-30-v2-task-join.md 4.10).
     pub task_groups_removed: u64,
+    /// `pending_retraction` rows deleted for the conversation's ref (docs/specs/2026-10-30-v2-conversation-context.md 7.3).
+    pub pending_retractions: u64,
 }
 
 /// Erases the conversation `(instance, conversation_ref)` and everything derived from it, in ONE transaction
@@ -1084,6 +1169,7 @@ pub async fn owned_conversation_ids(
         .context("owned_conversation_ids")
 }
 
+#[derive(Clone, Copy)]
 enum EraseTarget<'a> {
     Ref(&'a str),
     Id(uuid::Uuid),
@@ -1129,7 +1215,18 @@ async fn erase_core(
     }
     .context("erase: look up conversation")?;
     let Some((conv, conversation_ref)) = found else {
-        return Ok(None); // dropping `tx` rolls back; nothing was written
+        // A ref with no conversation row can still have pending retractions (a retraction that never found its message): remove
+        // them and COMMIT (nothing else was written, so the transaction holds only this delete). By id there is no ref to clean.
+        if let EraseTarget::Ref(r) = target {
+            sqlx::query("DELETE FROM pending_retraction WHERE channel_instance_id = $1 AND conversation_ref = $2")
+                .bind(instance)
+                .bind(r)
+                .execute(&mut *tx)
+                .await
+                .context("erase: delete pending retractions of an absent conversation")?;
+            tx.commit().await.context("erase: commit")?;
+        }
+        return Ok(None); // by id: dropping `tx` rolls back; nothing was written
     };
     let conversation_ref = conversation_ref.as_str();
     let placeholder = format!("erased:{conv}");
@@ -1278,6 +1375,17 @@ async fn erase_core(
         .await
         .context("erase: delete queued hook notices")?;
 
+    // Retractions waiting for a message of this ref must not outlive it: a conversation re-created under the same ref would
+    // otherwise tombstone its first message that reuses the id. Not order-sensitive. (Both targets: the ref is known either way.)
+    let pending_retractions =
+        sqlx::query("DELETE FROM pending_retraction WHERE channel_instance_id = $1 AND conversation_ref = $2")
+            .bind(instance)
+            .bind(conversation_ref)
+            .execute(&mut *tx)
+            .await
+            .context("erase: delete pending retractions")?
+            .rows_affected();
+
     // The conversation: cascades message (-> message_attachment) and conversation_summary; the trigger cancels running
     // tasks; task.conversation_id becomes NULL.
     sqlx::query("DELETE FROM conversation WHERE id = $1")
@@ -1298,6 +1406,7 @@ async fn erase_core(
         schedules_cancelled: schedules_cancelled as u64,
         hook_notices,
         task_groups_removed,
+        pending_retractions,
     };
     // The fact of the erasure, not its content: the uuid and counts, never the ref. principal is NULL (a channel instance
     // is not a principal); the instance rides in `via`, which the admin audit view already shows.

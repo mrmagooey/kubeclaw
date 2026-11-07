@@ -2,8 +2,9 @@
 //! retractions, the placeholder readers and erasure. Real Postgres via the shared fixture.
 use kubeclaw_store::attachment::insert_blob;
 use kubeclaw_store::conversation::{
-    append_message, history_page, insert_summary_if_newer, load_context, load_message, load_or_create_conversation,
-    record_kind, retract_message, valid_native_message_id, valid_retraction_ref, ConversationId, RetractOutcome,
+    append_message, append_user_row, erase, erase_by_id, history_page, insert_summary_if_newer, load_context, load_message,
+    load_or_create_conversation, purge_pending_retractions, record_kind, retract_message, valid_native_message_id,
+    valid_retraction_ref, ConversationId, NewUserRow, RetractOutcome,
     MAX_NATIVE_MESSAGE_ID_BYTES, MAX_RETRACTION_REF_BYTES, RETRACTED_PLACEHOLDER,
 };
 use kubeclaw_store::task::{self, CreateOutcome, NewTask};
@@ -513,4 +514,184 @@ async fn retract_never_targets_a_non_user_row_even_with_the_same_native_id() {
     let out = retract_message(&pool, "chan", "ref-1", "dup").await.unwrap();
     assert!(matches!(out, RetractOutcome::Tombstoned { message_id, .. } if message_id == user), "{out:?}");
     assert!(!row_state(&pool, asst).await.1 && !row_state(&pool, tool).await.1);
+}
+
+// ---------- the append path ----------
+
+pub(crate) async fn persist(pool: &PgPool, conv: ConversationId, text: &str, nid: Option<&str>) -> i64 {
+    append_user_row(
+        pool,
+        NewUserRow {
+            conversation: conv,
+            instance: "chan",
+            conversation_ref: "ref-1",
+            content: &serde_json::json!(text),
+            attachment_shas: &[],
+            native_identity: Some("U1"),
+            native_message_id: nid,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn persist_stores_the_native_id_and_an_invalid_one_as_null() {
+    let (pool, _g, conv) = world().await;
+    let a = persist(&pool, conv, "with id", Some("n1")).await;
+    let b = persist(&pool, conv, "no id", None).await;
+    let c = persist(&pool, conv, "empty id", Some("")).await;
+    let d = persist(&pool, conv, "oversize id", Some(&"x".repeat(257))).await;
+    let e = persist(&pool, conv, "nul id", Some("a\0b")).await;
+    assert_eq!(row_state(&pool, a).await, (serde_json::json!("with id"), false, Some("n1".to_string())));
+    for id in [b, c, d, e] {
+        let (content, retracted, nid) = row_state(&pool, id).await;
+        assert!(!retracted && nid.is_none(), "row {id}: stored with a NULL id, message kept: {content}");
+    }
+    let who: Option<String> = sqlx::query_scalar("SELECT native_identity FROM message WHERE id = $1").bind(a).fetch_one(&pool).await.unwrap();
+    assert_eq!(who.as_deref(), Some("U1"), "native_identity is still recorded beside it");
+    let role: String = sqlx::query_scalar("SELECT role FROM message WHERE id = $1").bind(a).fetch_one(&pool).await.unwrap();
+    assert_eq!(role, "user");
+}
+
+#[tokio::test]
+async fn a_valid_id_with_an_invalid_ref_stores_the_id_and_takes_no_lock_and_consumes_nothing() {
+    let (pool, _g, conv) = world().await;
+    retract_message(&pool, "chan", "ref-1", "n1").await.unwrap();
+    // A NUL in the ref would make the advisory-lock key statement fail if it were taken: success proves no lock was attempted.
+    for bad_ref in ["", "a\0b", &"r".repeat(513)] {
+        let id = append_user_row(
+            &pool,
+            NewUserRow {
+                conversation: conv,
+                instance: "chan",
+                conversation_ref: bad_ref,
+                content: &serde_json::json!("kept"),
+                attachment_shas: &[],
+                native_identity: None,
+                native_message_id: Some("n1"),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(row_state(&pool, id).await, (serde_json::json!("kept"), false, Some("n1".to_string())), "id stored, not tombstoned");
+    }
+    assert_eq!(count(&pool, "SELECT count(*) FROM pending_retraction").await, 1, "the pending row was not consumed");
+    assert_eq!(epoch(&pool, conv).await, 0);
+}
+
+#[tokio::test]
+async fn retract_before_the_message_records_a_pending_row_and_persist_consumes_it_once() {
+    let (pool, _g, conv) = world().await;
+    assert_eq!(retract_message(&pool, "chan", "ref-1", "n1").await.unwrap(), RetractOutcome::Pending);
+    let id = persist(&pool, conv, "arrives after its own retraction", Some("n1")).await;
+    let (content, retracted, nid) = row_state(&pool, id).await;
+    assert_eq!((content, retracted, nid.as_deref()), (serde_json::json!(""), true, Some("n1")), "stored already tombstoned");
+    assert_eq!(count(&pool, "SELECT count(*) FROM pending_retraction").await, 0, "consumed");
+    assert_eq!(epoch(&pool, conv).await, 1, "the matched persist bumped the epoch like any tombstone");
+    let reasons: Vec<String> = audit(&pool).await.into_iter().map(|r| r.2).collect();
+    assert_eq!(reasons, vec!["retraction_pending", "message_retracted"]);
+    let rows = audit(&pool).await;
+    assert_eq!(rows[1].0, format!("conversation:{}", conv.0));
+    // exactly one match: a later message that reuses the id is a plain insert
+    let again = persist(&pool, conv, "a reused id", Some("n1")).await;
+    assert_eq!(row_state(&pool, again).await.1, false, "the pending row was consumed by the first match only");
+}
+
+#[tokio::test]
+async fn a_matched_pending_persist_deletes_attachment_bindings_and_unreferenced_blobs() {
+    let (pool, _g, conv) = world().await;
+    let s = sha('c');
+    retract_message(&pool, "chan", "ref-1", "n1").await.unwrap();
+    insert_blob(&pool, "chan", &s, "image/png", 3, b"abc").await.unwrap();
+    let content = serde_json::json!([{"type": "text", "text": "see"}, {"type": "kubeclaw_attachment", "sha256": s, "mime": "image/png", "size": 3}]);
+    let id = append_user_row(
+        &pool,
+        NewUserRow {
+            conversation: conv,
+            instance: "chan",
+            conversation_ref: "ref-1",
+            content: &content,
+            attachment_shas: &[s.clone()],
+            native_identity: None,
+            native_message_id: Some("n1"),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(row_state(&pool, id).await.1);
+    assert_eq!(count(&pool, "SELECT count(*) FROM message_attachment").await, 0, "bindings deleted in the same transaction");
+    assert_eq!(count(&pool, "SELECT count(*) FROM blob").await, 0, "the unreferenced blob went with it");
+}
+
+#[tokio::test]
+async fn persist_leaves_unrelated_pending_rows_alone() {
+    let (pool, _g, conv) = world().await;
+    retract_message(&pool, "chan", "ref-1", "other").await.unwrap();
+    retract_message(&pool, "chan", "ref-9", "n1").await.unwrap(); // same id, different conversation
+    let id = persist(&pool, conv, "plain", Some("n1")).await;
+    assert!(!row_state(&pool, id).await.1, "no pending row for (chan, ref-1, n1): a plain insert");
+    assert_eq!(count(&pool, "SELECT count(*) FROM pending_retraction").await, 2);
+    assert_eq!(epoch(&pool, conv).await, 0);
+}
+
+#[tokio::test]
+async fn an_expired_pending_row_is_inert_and_purged() {
+    let (pool, _g, conv) = world().await;
+    sqlx::query("INSERT INTO pending_retraction (channel_instance_id, conversation_ref, native_message_id, created_at) VALUES ('chan', 'ref-1', 'n1', now() - interval '25 hours')")
+        .execute(&pool).await.unwrap();
+    let id = persist(&pool, conv, "too late", Some("n1")).await;
+    assert!(!row_state(&pool, id).await.1, "an expired row never matches, even before the sweep ran");
+    assert_eq!(count(&pool, "SELECT count(*) FROM pending_retraction").await, 1, "the inert row is still there until purged");
+    // a fresh row must survive the purge
+    retract_message(&pool, "chan", "ref-1", "fresh").await.unwrap();
+    assert_eq!(purge_pending_retractions(&pool).await.unwrap(), 1, "only the 25 h old row");
+    let left: Vec<String> = sqlx::query_scalar("SELECT native_message_id FROM pending_retraction").fetch_all(&pool).await.unwrap();
+    assert_eq!(left, vec!["fresh".to_string()]);
+    assert_eq!(purge_pending_retractions(&pool).await.unwrap(), 0, "idempotent");
+}
+
+#[tokio::test]
+async fn a_resent_retraction_refreshes_an_expired_pending_row() {
+    let (pool, _g, conv) = world().await;
+    sqlx::query("INSERT INTO pending_retraction (channel_instance_id, conversation_ref, native_message_id, created_at) VALUES ('chan', 'ref-1', 'n1', now() - interval '25 hours')")
+        .execute(&pool).await.unwrap();
+    assert_eq!(retract_message(&pool, "chan", "ref-1", "n1").await.unwrap(), RetractOutcome::Pending);
+    let fresh: bool = sqlx::query_scalar("SELECT created_at > now() - interval '1 minute' FROM pending_retraction").fetch_one(&pool).await.unwrap();
+    assert!(fresh, "ON CONFLICT refreshed the clock: the same frame is no longer inert");
+    assert_eq!(count(&pool, "SELECT count(*) FROM pending_retraction").await, 1, "still one row");
+    let id = persist(&pool, conv, "now it matches", Some("n1")).await;
+    assert!(row_state(&pool, id).await.1);
+}
+
+// ---------- erasure ----------
+
+#[tokio::test]
+async fn erase_removes_pending_retractions_even_without_a_conversation_row() {
+    let (pool, _g, conv) = world().await;
+    retract_message(&pool, "chan", "no-such-conversation", "n1").await.unwrap();
+    insert_channel(&pool, "chan2", "none").await;
+    retract_message(&pool, "chan2", "no-such-conversation", "n1").await.unwrap();
+    assert_eq!(count(&pool, "SELECT count(*) FROM pending_retraction").await, 2);
+    // the Ok(None) branch ("no such conversation") must still COMMIT the pending delete
+    assert!(erase(&pool, "chan", "no-such-conversation").await.unwrap().is_none());
+    let left: Vec<String> = sqlx::query_scalar("SELECT channel_instance_id FROM pending_retraction").fetch_all(&pool).await.unwrap();
+    assert_eq!(left, vec!["chan2".to_string()], "scoped to the erasing instance");
+    // with a conversation: counted, and removed together with it
+    user_row(&pool, conv, "x", Some("n1")).await;
+    retract_message(&pool, "chan", "ref-1", "later").await.unwrap();
+    let counts = erase(&pool, "chan", "ref-1").await.unwrap().expect("erased");
+    assert_eq!(counts.pending_retractions, 1);
+    assert_eq!(count(&pool, "SELECT count(*) FROM pending_retraction WHERE channel_instance_id = 'chan'").await, 0);
+    assert_eq!(count(&pool, "SELECT count(*) FROM conversation").await, 0);
+}
+
+#[tokio::test]
+async fn an_admin_erase_by_id_removes_the_pending_rows_of_that_ref_too() {
+    let (pool, _g, conv) = world().await;
+    let admin = kubeclaw_test_support::fixtures::insert_user(&pool, "admin", None, "active").await;
+    retract_message(&pool, "chan", "ref-1", "n1").await.unwrap();
+    let counts = erase_by_id(&pool, conv.0, kubeclaw_store::PrincipalId(admin)).await.unwrap().expect("erased");
+    assert_eq!(counts.pending_retractions, 1);
+    assert_eq!(count(&pool, "SELECT count(*) FROM pending_retraction").await, 0);
 }
