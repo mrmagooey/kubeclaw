@@ -1962,6 +1962,9 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
         .zip(&capability_identity_claims)
         .zip(&capability_approval_tools)
     {
+        // The env-gated (`KUBECLAW_ALLOW_SEED_FIXTURE=1`), TEST-ONLY, operator-trusted writer of `capability_manifest`: it is exempt from
+        // the `admin:roles` check that guards every admin write path to a mandatory (`scope: "all"`) hook, and its `ON CONFLICT` resets
+        // `hook_config` (so it can clear an `all` scope). docs/specs/2026-10-30-v2-mandatory-hook-coverage.md 4.3.
         sqlx::query(
             "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses, identity_claims, approval_tools) \
              VALUES ($1, $2, $3, '{}'::text[], $4, $5, $6, $7) \

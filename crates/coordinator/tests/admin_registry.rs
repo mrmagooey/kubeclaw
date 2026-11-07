@@ -3828,3 +3828,224 @@ async fn approval_fields_round_trip_default_explicitly_and_refuse_hook_names() {
         serde_json::json!(["send", "*"])
     );
 }
+
+// ---------- mandatory (scope all) guard hooks: docs/specs/2026-10-30-v2-mandatory-hook-coverage.md 4.1-4.3 ----------
+
+/// Two operators: `capsadmin` holds only `admin:capabilities`, `rolesadmin` holds `admin:capabilities` AND `admin:roles`.
+async fn two_admins() -> (PgPool, kubeclaw_test_support::Guard, std::net::SocketAddr, reqwest::Client, String, String) {
+    let (pool, g) = test_pool().await;
+    let caps = seed_local_user(&pool, "capsadmin", "capsadmin password 1").await;
+    grant(&pool, &caps, "admin", "admin:capabilities").await;
+    let both = seed_local_user(&pool, "rolesadmin", "rolesadmin password 1").await;
+    grant(&pool, &both, "admin", "admin:capabilities").await;
+    grant(&pool, &both, "admin", "admin:roles").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let caps_token = login(&client, addr, "capsadmin", "capsadmin password 1").await;
+    let both_token = login(&client, addr, "rolesadmin", "rolesadmin password 1").await;
+    (pool, g, addr, client, caps_token, both_token)
+}
+
+/// A reply-guard manifest; `scope` is the value of `hook_config.<hook>.scope` (None = member absent).
+fn reply_guard(name: &str, scope: Option<&str>) -> serde_json::Value {
+    let mut m = capability_json(name, &[]);
+    m["endpoint"] = serde_json::json!("https://tc.caps.svc.cluster.local:8443/mcp");
+    m["hooks"] = serde_json::json!(["kubeclaw.on_turn_reply"]);
+    let mut entry = serde_json::json!({"on_error": "closed"});
+    if let Some(s) = scope {
+        entry["scope"] = serde_json::json!(s);
+    }
+    m["hook_config"] = serde_json::json!({"kubeclaw.on_turn_reply": entry});
+    m
+}
+
+async fn put_cap(c: &reqwest::Client, addr: std::net::SocketAddr, token: &str, name: &str, body: &serde_json::Value) -> reqwest::Response {
+    c.put(format!("http://{addr}/admin/registry/capabilities/{name}")).bearer_auth(token).json(body).send().await.unwrap()
+}
+
+async fn stored(c: &reqwest::Client, addr: std::net::SocketAddr, token: &str, name: &str) -> reqwest::Response {
+    c.get(format!("http://{addr}/admin/registry/capabilities/{name}")).bearer_auth(token).send().await.unwrap()
+}
+
+const ROLES_REFUSAL: &str = "changing a capability with a mandatory (scope all) guard hook requires the `admin admin:roles` permission";
+
+#[tokio::test]
+async fn put_all_scope_without_admin_roles_is_403_escalation_refused() {
+    let log = shared_log_buf();
+    let (_pool, _g, addr, c, caps, _both) = two_admins().await;
+    let r = put_cap(&c, addr, &caps, "rgref", &reply_guard("rgref", Some("all"))).await;
+    assert_eq!(r.status(), 403);
+    let body = r.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(body["code"], "escalation_refused", "{body}");
+    assert_eq!(body["message"], ROLES_REFUSAL);
+    assert_eq!(body["required_permission"], "admin:roles");
+    assert_eq!(stored(&c, addr, &caps, "rgref").await.status(), 404, "nothing was stored");
+    let refusals = |log: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>| {
+        String::from_utf8_lossy(&log.lock().unwrap())
+            .lines()
+            .filter(|l| l.contains("admin escalation guard refused") && l.contains("set_mandatory_scope") && l.contains("rgref") && l.contains("admin admin:roles"))
+            .count()
+    };
+    assert_eq!(refusals(&log), 1, "the refusal is logged with the action and the missing grant");
+    // positive control: the same admin registers the same guard with scope granted (and with the member absent)
+    assert_eq!(put_cap(&c, addr, &caps, "rgref", &reply_guard("rgref", Some("granted"))).await.status(), 201);
+    assert_eq!(put_cap(&c, addr, &caps, "rgref2", &reply_guard("rgref2", None)).await.status(), 201);
+}
+
+#[tokio::test]
+async fn put_all_scope_with_admin_roles_succeeds_warns_and_logs_once() {
+    let log = shared_log_buf();
+    let (_pool, _g, addr, c, _caps, both) = two_admins().await;
+    let want = serde_json::json!(["hook kubeclaw.on_turn_reply is mandatory for all principals, including anonymous and unverified-channel senders"]);
+    let r = put_cap(&c, addr, &both, "rglog", &reply_guard("rglog", Some("all"))).await;
+    assert_eq!(r.status(), 201);
+    let body = r.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(body["warnings"], want);
+    assert_eq!(body["hook_config"]["kubeclaw.on_turn_reply"]["scope"], "all", "the PUT response shows scope");
+    let got = stored(&c, addr, &both, "rglog").await.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(got["hook_config"]["kubeclaw.on_turn_reply"]["scope"], "all", "GET shows scope");
+    let set = |l: &str| l.contains("admin registry hook scope all set") && l.contains("name=rglog") && l.contains("kubeclaw.on_turn_reply");
+    let count = |log: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>| String::from_utf8_lossy(&log.lock().unwrap()).lines().filter(|l| set(l)).count();
+    assert_eq!(count(&log), 1, "positive control: the first PUT logs the event");
+    // an identical re-put keeps the warnings (a standing condition) but is not a new event
+    let r = put_cap(&c, addr, &both, "rglog", &reply_guard("rglog", Some("all"))).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.json::<serde_json::Value>().await.unwrap()["warnings"], want);
+    assert_eq!(count(&log), 1);
+    // identity_claims and uses add their lines
+    let mut m = reply_guard("rglog", Some("all"));
+    m["identity_claims"] = serde_json::json!({"username": true});
+    m["uses"] = serde_json::json!({"llm": true});
+    let w = put_cap(&c, addr, &both, "rglog", &m).await.json::<serde_json::Value>().await.unwrap()["warnings"].clone();
+    assert_eq!(w.as_array().unwrap().len(), 3, "{w}");
+    assert_eq!(w[1], "identity_claims disclose the declared username/email/groups of all principals on verified channels to capability rglog (hook kubeclaw.on_turn_reply has scope all)");
+    assert_eq!(w[2], "hook kubeclaw.on_turn_reply is mandatory and capability rglog declares uses: its own gateway calls run as svc:rglog, which must exist and be active or the guard fails per its on_error");
+}
+
+#[tokio::test]
+async fn replacing_a_capability_that_has_an_all_hook_needs_admin_roles_for_any_field() {
+    let (_pool, _g, addr, c, caps, both) = two_admins().await;
+    assert_eq!(put_cap(&c, addr, &both, "rg", &reply_guard("rg", Some("all"))).await.status(), 201);
+    let original = stored(&c, addr, &both, "rg").await.json::<serde_json::Value>().await.unwrap();
+    type Tweak = fn(&mut serde_json::Value);
+    let tweaks: [(&str, Tweak); 7] = [
+        ("image", |m| m["image"] = serde_json::json!(format!("ghcr.io/kubeclaw/other@sha256:{REAL_DIGEST}"))),
+        ("endpoint", |m| m["endpoint"] = serde_json::json!("https://other.caps.svc.cluster.local:8443/mcp")),
+        ("include_text", |m| m["hook_config"]["kubeclaw.on_turn_reply"]["include_text"] = serde_json::json!(true)),
+        ("hooks", |m| m["hooks"] = serde_json::json!(["kubeclaw.on_turn_reply", "kubeclaw.on_turn_pre"])),
+        ("on_error", |m| m["hook_config"]["kubeclaw.on_turn_reply"]["on_error"] = serde_json::json!("open")),
+        ("identity_claims", |m| m["identity_claims"] = serde_json::json!({"username": true})),
+        ("uses", |m| m["uses"] = serde_json::json!({"llm": true})),
+    ];
+    for (field, tweak) in tweaks {
+        let mut m = reply_guard("rg", Some("all"));
+        tweak(&mut m);
+        let r = put_cap(&c, addr, &caps, "rg", &m).await;
+        assert_eq!(r.status(), 403, "{field}: a capabilities-only admin may not replace a capability holding an all hook");
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap()["code"], "escalation_refused", "{field}");
+        let now = stored(&c, addr, &both, "rg").await.json::<serde_json::Value>().await.unwrap();
+        assert_eq!(now["image"], original["image"], "{field}: nothing was stored");
+        assert_eq!(now["hooks"], original["hooks"], "{field}");
+        // positive control per field: the roles admin makes the same change
+        assert_eq!(put_cap(&c, addr, &both, "rg", &m).await.status(), 200, "{field}");
+        assert_eq!(put_cap(&c, addr, &both, "rg", &reply_guard("rg", Some("all"))).await.status(), 200, "{field}: reset");
+    }
+}
+
+#[tokio::test]
+async fn changing_all_to_granted_and_dropping_the_hook_need_admin_roles() {
+    let (_pool, _g, addr, c, caps, both) = two_admins().await;
+    assert_eq!(put_cap(&c, addr, &both, "rg", &reply_guard("rg", Some("all"))).await.status(), 201);
+    let mut dropped = capability_json("rg", &[]);
+    dropped["endpoint"] = serde_json::json!("https://tc.caps.svc.cluster.local:8443/mcp");
+    for (label, m) in [("all -> granted", reply_guard("rg", Some("granted"))), ("hook dropped", dropped), ("scope member removed", reply_guard("rg", None))] {
+        let r = put_cap(&c, addr, &caps, "rg", &m).await;
+        assert_eq!(r.status(), 403, "{label}");
+    }
+    assert_eq!(
+        stored(&c, addr, &both, "rg").await.json::<serde_json::Value>().await.unwrap()["hook_config"]["kubeclaw.on_turn_reply"]["scope"],
+        "all",
+        "still mandatory after every refused attempt"
+    );
+    assert_eq!(put_cap(&c, addr, &both, "rg", &reply_guard("rg", Some("granted"))).await.status(), 200, "the roles admin may narrow it");
+    // positive control: once it is no longer mandatory, the capabilities-only admin is enough again
+    assert_eq!(put_cap(&c, addr, &caps, "rg", &reply_guard("rg", None)).await.status(), 200);
+}
+
+#[tokio::test]
+async fn a_slash_declared_all_hook_keyed_by_the_dotted_name_needs_admin_roles_and_an_undeclared_one_does_not() {
+    let (_pool, _g, addr, c, caps, both) = two_admins().await;
+    // declared with the slash spelling, configured with the dotted key: still effective all
+    let mut slash = reply_guard("sg", Some("all"));
+    slash["hooks"] = serde_json::json!(["kubeclaw/on_turn_reply"]);
+    assert_eq!(put_cap(&c, addr, &caps, "sg", &slash).await.status(), 403);
+    assert_eq!(put_cap(&c, addr, &both, "sg", &slash).await.status(), 201);
+    // an all entry for a hook the manifest does not declare is refused as malformed (400), never a 403 and never stored
+    let mut undeclared = reply_guard("ug", Some("all"));
+    undeclared["hooks"] = serde_json::json!([]);
+    let r = put_cap(&c, addr, &caps, "ug", &undeclared).await;
+    assert_eq!(r.status(), 400);
+    assert!(r.json::<serde_json::Value>().await.unwrap()["message"].as_str().unwrap().contains("which `hooks` does not declare"));
+    // a non-guard hook with scope is a 400 for both admins
+    let mut ng = capability_json("ng", &[]);
+    ng["hooks"] = serde_json::json!(["kubeclaw.on_attachment"]);
+    ng["hook_config"] = serde_json::json!({"kubeclaw.on_attachment": {"scope": "all"}});
+    for tok in [&caps, &both] {
+        let r = put_cap(&c, addr, tok, "ng", &ng).await;
+        assert_eq!(r.status(), 400);
+        assert!(r.json::<serde_json::Value>().await.unwrap()["message"].as_str().unwrap().contains("hook_config scope is only allowed on"));
+    }
+}
+
+#[tokio::test]
+async fn a_malformed_all_put_is_a_400_for_an_admin_without_roles_not_a_403() {
+    let (_pool, _g, addr, c, caps, _both) = two_admins().await;
+    // scope all + user_credentials -> mandatory_guard_user_credentials, field user_credentials, for the capabilities-only admin
+    let mut m = reply_guard("uc", Some("all"));
+    m["user_credentials"] = serde_json::json!(["gh"]);
+    let r = put_cap(&c, addr, &caps, "uc", &m).await;
+    assert_eq!(r.status(), 400);
+    let body = r.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(body["code"], "mandatory_guard_user_credentials", "{body}");
+    assert_eq!(body["field"], "user_credentials");
+    assert_eq!(body["message"], "capability uc declares user_credentials and a mandatory (scope all) guard hook; a mandatory guard never receives user credentials");
+    // the URL name != manifest name check also comes first
+    let r = put_cap(&c, addr, &caps, "other-name", &reply_guard("rg", Some("all"))).await;
+    assert_eq!(r.status(), 400);
+    // positive controls: user_credentials with scope granted is fine, and the well-formed all PUT is the 403 of the first test
+    let mut ok = reply_guard("uc", Some("granted"));
+    ok["user_credentials"] = serde_json::json!(["gh"]);
+    assert_eq!(put_cap(&c, addr, &caps, "uc", &ok).await.status(), 201);
+    assert_eq!(put_cap(&c, addr, &caps, "rg", &reply_guard("rg", Some("all"))).await.status(), 403);
+}
+
+#[tokio::test]
+async fn deleting_a_capability_with_an_all_hook_needs_admin_roles_and_a_refused_delete_does_not_retire_the_service_principal() {
+    let (pool, _g, addr, c, caps, both) = two_admins().await;
+    assert_eq!(put_cap(&c, addr, &both, "rg", &reply_guard("rg", Some("all"))).await.status(), 201);
+    sqlx::query(r#"INSERT INTO "user" (username, kind, status) VALUES ('svc:rg', 'service', 'active')"#).execute(&pool).await.unwrap();
+    let svc = || sqlx::query_as::<_, (String, i32)>(r#"SELECT status, token_epoch FROM "user" WHERE username = 'svc:rg'"#).fetch_one(&pool);
+    let url = format!("http://{addr}/admin/registry/capabilities/rg");
+    let r = c.delete(&url).bearer_auth(&caps).send().await.unwrap();
+    assert_eq!(r.status(), 403);
+    assert_eq!(r.json::<serde_json::Value>().await.unwrap()["code"], "escalation_refused");
+    assert_eq!(svc().await.unwrap(), ("active".to_string(), 0), "a refused delete must not retire the principal");
+    assert_eq!(stored(&c, addr, &both, "rg").await.status(), 200, "and must not delete the manifest");
+    // a capability WITHOUT an all hook is still deletable by the capabilities-only admin (retiring its principal)
+    assert_eq!(put_cap(&c, addr, &both, "plain", &reply_guard("plain", Some("granted"))).await.status(), 201);
+    assert_eq!(c.delete(format!("http://{addr}/admin/registry/capabilities/plain")).bearer_auth(&caps).send().await.unwrap().status(), 204);
+    // the roles admin deletes the mandatory one, and the principal is retired
+    assert_eq!(c.delete(&url).bearer_auth(&both).send().await.unwrap().status(), 204);
+    assert_eq!(svc().await.unwrap(), ("disabled".to_string(), 1), "retired by the allowed delete");
+}
+
+#[tokio::test]
+async fn an_existing_all_hook_stays_in_force_after_the_setter_loses_admin_roles() {
+    let (pool, _g, addr, c, _caps, both) = two_admins().await;
+    assert_eq!(put_cap(&c, addr, &both, "rg", &reply_guard("rg", Some("all"))).await.status(), 201);
+    sqlx::query("DELETE FROM role_permission WHERE resource = 'admin:roles'").execute(&pool).await.unwrap();
+    let got = stored(&c, addr, &both, "rg").await.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(got["hook_config"]["kubeclaw.on_turn_reply"]["scope"], "all", "nothing re-evaluates past writes");
+    // and removing it now needs the grant the setter no longer has
+    assert_eq!(put_cap(&c, addr, &both, "rg", &reply_guard("rg", Some("granted"))).await.status(), 403);
+}
