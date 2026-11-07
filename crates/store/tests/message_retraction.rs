@@ -1,7 +1,7 @@
 //! Conversation context, store half (docs/specs/2026-10-30-v2-conversation-context.md): the persisted kind, retraction, pending
 //! retractions, the placeholder readers and erasure. Real Postgres via the shared fixture.
 use kubeclaw_store::conversation::{
-    append_message, load_or_create_conversation, record_kind, ConversationId,
+    append_message, insert_summary_if_newer, load_context, load_or_create_conversation, record_kind, ConversationId,
 };
 use kubeclaw_test_support::fixtures::insert_channel;
 use sqlx::postgres::PgPoolOptions;
@@ -90,4 +90,38 @@ async fn record_kind_is_monotonic_group_absorbs_and_unspecified_counts_as_group(
     }
     // a missing conversation is not an error (the UPDATE matches nothing)
     record_kind(&pool, ConversationId(uuid::Uuid::new_v4()), 1).await.unwrap();
+}
+
+#[tokio::test]
+async fn load_context_reads_the_retraction_epoch() {
+    let (pool, _g, conv) = world().await;
+    append_message(&pool, conv, "user", &serde_json::json!("a"), None).await.unwrap();
+    assert_eq!(load_context(&pool, conv).await.unwrap().retraction_epoch, 0);
+    sqlx::query("UPDATE conversation SET retraction_epoch = 3 WHERE id = $1").bind(conv.0).execute(&pool).await.unwrap();
+    assert_eq!(load_context(&pool, conv).await.unwrap().retraction_epoch, 3);
+    // a conversation that does not exist loads an empty context at epoch 0, as it always loaded an empty context
+    let ghost = load_context(&pool, ConversationId(uuid::Uuid::new_v4())).await.unwrap();
+    assert_eq!((ghost.retraction_epoch, ghost.messages.len()), (0, 0));
+}
+
+#[tokio::test]
+async fn insert_summary_if_newer_discards_when_the_epoch_moved() {
+    let (pool, _g, conv) = world().await;
+    let a = append_message(&pool, conv, "user", &serde_json::json!("a"), None).await.unwrap();
+    let b = append_message(&pool, conv, "user", &serde_json::json!("b"), None).await.unwrap();
+    // control: the epoch the caller read is current, so the summary lands
+    assert!(insert_summary_if_newer(&pool, conv, "S1", a, 1, &[], 0).await.unwrap());
+    // a tombstone elsewhere bumped the epoch after the caller read it
+    sqlx::query("UPDATE conversation SET retraction_epoch = retraction_epoch + 1 WHERE id = $1").bind(conv.0).execute(&pool).await.unwrap();
+    assert!(
+        !insert_summary_if_newer(&pool, conv, "S2-stale", b, 1, &[], 0).await.unwrap(),
+        "computed at epoch 0 but the conversation is at epoch 1: discarded, not an error"
+    );
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM conversation_summary WHERE conversation_id = $1").bind(conv.0).fetch_one(&pool).await.unwrap();
+    assert_eq!(n, 1, "the stale summary was not written");
+    assert!(insert_summary_if_newer(&pool, conv, "S2", b, 1, &[], 1).await.unwrap(), "recomputed at epoch 1 it lands");
+    // a caller bug (a covers_through from another conversation) is still an Err, never masked by the epoch discard
+    let other = load_or_create_conversation(&pool, "chan", "ref-2").await.unwrap();
+    let foreign = append_message(&pool, other, "user", &serde_json::json!("x"), None).await.unwrap();
+    assert!(insert_summary_if_newer(&pool, conv, "bad", foreign, 1, &[], 99).await.is_err());
 }

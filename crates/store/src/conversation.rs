@@ -46,7 +46,8 @@ impl Role {
 
 /// The latest compaction of a conversation's history (spec §3). Only ever
 /// the single row with the highest `covers_through_message_id` -- older
-/// summaries stay in `conversation_summary` for audit but are never loaded.
+/// summaries stay in `conversation_summary` for audit but are never loaded; a retraction (docs/specs/2026-10-30-v2-conversation-context.md
+/// section 9) DELETES every summary that covers the retracted row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Summary {
     pub content: String,
@@ -78,6 +79,9 @@ pub struct StoredMessage {
 pub struct LoadedContext {
     pub summary: Option<Summary>,
     pub messages: Vec<StoredMessage>,
+    /// `conversation.retraction_epoch` read BEFORE the messages (so it can only be older than the rows, which makes a racing
+    /// summary discard itself, never accept stale content). `insert_summary_if_newer` re-checks it under the row lock.
+    pub retraction_epoch: i32,
 }
 
 /// Step 4 of the turn loop for an **inbound** turn (architecture spec §7):
@@ -559,6 +563,12 @@ pub async fn append_user_message_with_attachments(
 /// summary yet, that point is message id 0, so every message comes back --
 /// `load_context_without_a_summary_returns_every_message_in_id_order`.
 pub async fn load_context(pool: &PgPool, conv: ConversationId) -> anyhow::Result<LoadedContext> {
+    // The epoch FIRST (spec 8): reading it before the rows can only make it older than what the rows show.
+    let retraction_epoch: i32 = sqlx::query_scalar("SELECT retraction_epoch FROM conversation WHERE id = $1")
+        .bind(conv.0)
+        .fetch_optional(pool)
+        .await?
+        .unwrap_or(0);
     let summary: Option<(String, i64, i64, Vec<i64>)> = sqlx::query_as(
         "SELECT content, covers_through_message_id, inserted_after_message_id, \
                 retained_message_ids \
@@ -598,6 +608,7 @@ pub async fn load_context(pool: &PgPool, conv: ConversationId) -> anyhow::Result
             },
         ),
         messages,
+        retraction_epoch,
     })
 }
 
@@ -660,7 +671,8 @@ pub async fn find_tool_use_name(
     }))
 }
 
-/// `false` means another turn already compacted at least this far --
+/// `false` means another turn already compacted at least this far, or the retraction epoch moved since `expected_epoch` was
+/// read (the summary is stale) --
 /// never conflated with `Err`, which means the caller itself is wrong:
 /// `covers_through` isn't a message of `conv` at all (e.g. an id from a
 /// different conversation). A caller bug must not look like a merely-lost
@@ -679,9 +691,10 @@ pub async fn insert_summary_if_newer(
     covers_through: i64,
     trigger_estimate: i32,
     retained_message_ids: &[i64],
+    expected_epoch: i32,
 ) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
-    sqlx::query("SELECT id FROM conversation WHERE id = $1 FOR UPDATE")
+    let epoch: i32 = sqlx::query_scalar("SELECT retraction_epoch FROM conversation WHERE id = $1 FOR UPDATE")
         .bind(conv.0)
         .fetch_one(&mut *tx)
         .await?;
@@ -696,6 +709,11 @@ pub async fn insert_summary_if_newer(
              refusing to summarize past a message from another conversation",
             conv.0
         );
+    }
+    if epoch != expected_epoch {
+        // A tombstone committed after the caller read the context: its covering summaries are already deleted and this one was
+        // computed from the pre-retraction text. Dropping `tx` rolls back; nothing was written.
+        return Ok(false);
     }
     // See `scrub_nul`'s doc comment: `content` is a TEXT column, same NUL
     // restriction as jsonb.

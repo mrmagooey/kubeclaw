@@ -1944,6 +1944,7 @@ async fn compact(
         covers_through,
         i32::try_from(estimate).unwrap_or(i32::MAX),
         &retained,
+        ctxw.retraction_epoch,
     )
     .await?;
     if won {
