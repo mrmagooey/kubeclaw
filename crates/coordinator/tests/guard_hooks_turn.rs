@@ -1473,3 +1473,61 @@ async fn an_all_scope_guard_covers_the_anonymous_principal_through_a_real_turn()
     let claims = w.deps.keyring.as_ref().unwrap().verifying_only().verify_identity(&tokens[0], "ga").expect("the token verifies");
     assert_eq!(claims.principal, anon.0.to_string());
 }
+
+// ---------- interaction with gaps 2 and the join builtin: spec 4.11, 8.2 ----------
+
+#[tokio::test]
+async fn a_closed_all_guard_with_a_missing_service_principal_refuses_the_call_as_not_permitted() {
+    for (with_svc, refused) in [(false, true), (true, false)] {
+        let cap = peek_cap(text("peeked"), false).with_endpoint_answer(&ep("ga"), CALL, ok(json!([])), None);
+        let w = world(peek_script(), &[scoped("ga", CALL, Some("all"))], cap).await;
+        sqlx::query(r#"UPDATE capability_manifest SET uses = '{"llm": true}'::jsonb WHERE name = 'ga'"#).execute(&w.pool).await.unwrap();
+        if with_svc {
+            common::seed_service_principal(&w.pool, "ga").await;
+        }
+        say(&w, "c1", "t-1", "go").await.unwrap();
+        let codes: Vec<String> = w.sink.last_end().rich.tool_failures.iter().map(|f| f.code.clone()).collect();
+        if refused {
+            assert_eq!(seen(&w).0, "tool call refused: guard ga unavailable", "the model-visible text says the guard is unavailable");
+            assert_eq!(codes, vec!["not_permitted".to_string()], "gap 2: the typed code does not distinguish refused from unavailable");
+            assert_eq!(guard_audit(&w).await[0].3, "call_guard_failed");
+        } else {
+            assert_eq!(seen(&w).0, "peeked", "positive control: with the principal the guard runs and passes");
+            assert!(codes.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_all_on_tool_call_guard_sees_join_tasks_as_a_builtin_with_unvalidated_arguments_and_cannot_rewrite_it() {
+    let garbage = json!({"task_ids": "not-an-array"});
+    let script = || vec![common::tool_call("c1", "kubeclaw/join_tasks", garbage.clone()), done()];
+    for (label, meta) in [
+        ("deny", Some(json!({"kubeclaw/verdict": "deny"}))),
+        ("rewrite", Some(json!({"kubeclaw/verdict": "rewrite", "kubeclaw/arguments": {"task_ids": []}}))),
+        ("pass", None),
+    ] {
+        let cap = FakeCapability::new(vec![], HashMap::new()).with_endpoint_answer(&ep("ga"), CALL, ok(json!([])), meta);
+        let w = world_with(script(), &[scoped("ga", CALL, Some("all"))], cap, |d| {
+            let pool = d.pool.clone();
+            d.builtins.push(Arc::new(kubeclaw_coordinator::JoinTasksBuiltin::new(pool)));
+        })
+        .await;
+        common::grant_both(&w.pool, &w.alice, CHAN, "tool:kubeclaw/join_tasks").await;
+        say(&w, "c1", "t-1", "go").await.unwrap();
+        assert_eq!(
+            args_to(&w, &ep("ga")),
+            vec![json!({"tool": "kubeclaw/join_tasks", "source": "builtin", "turn_kind": "inbound", "arguments": garbage})],
+            "{label}: the guard sees the model's arguments verbatim, not a well-formed object, and no capability keys"
+        );
+        let text = seen(&w).0;
+        match label {
+            "deny" => assert_eq!(text, "tool call refused by ga"),
+            "rewrite" => {
+                assert_eq!(text, "tool call refused: guard ga unavailable", "a rewrite of a builtin is a (closed) guard failure");
+                assert_eq!(guard_audit(&w).await[0].3, "call_guard_failed");
+            }
+            _ => assert!(text.contains("task_ids must hold 2 to 20 task ids"), "positive control: the builtin ran with the ORIGINAL arguments and validated them itself: {text}"),
+        }
+    }
+}
