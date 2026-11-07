@@ -463,3 +463,7 @@ in two chunks.
 ## Addendum (2026-10-30): notices
 
 `_meta["kubeclaw/notice"]` (`docs/specs/2026-10-30-v2-hook-notices.md`) is read from `on_tool_result` independently of the verdict. A notice never passes through `on_turn_reply` (decision D14): this is a deliberate carve-out that gap 6 (mandatory hook coverage) must honour.
+
+## Addendum (2026-10-30): mandatory scope
+
+The scope rule above (coverage equals the grant) is superseded for a guard whose `hook_config.<hook>.scope` is `"all"`: that guard runs for every principal. See `docs/specs/2026-10-30-v2-mandatory-hook-coverage.md`.

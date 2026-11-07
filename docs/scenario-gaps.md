@@ -19,7 +19,7 @@ a third party builds on KubeClaw's interfaces (reference adapters are vehicles, 
 | 2 | Remember across sessions | Supported via a capability | Capabilities cannot see DM vs group (medium) |
 | 3 | Web search with subagents | Partial | Sequential tool calls ✔; no join for parallel tasks (medium) |
 | 4 | PDF summary | Supported ≤ native budget | Hook-derived text not retained across turns (medium) |
-| 5 | Safety review hook | Supported (`on_turn_reply`) | Guard coverage depends on grants; cannot be made mandatory (medium) |
+| 5 | Safety review hook | Supported (`on_turn_reply`) | Guard coverage is grant-scoped by default and mandatory with `hook_config.<guard>.scope: "all"` (delivered: mandatory hook coverage); service-mode `/mcp` stays unguarded (low) |
 | 6 | Send an email | Supported via HTTP mail APIs | No credential injection for SMTP AUTH ✔ (high if SMTP is in scope) |
 | 7 | Signal | Core side done; adapter unbuilt | No retract/edit/disappearing-message events (medium) |
 | 8 | nmap scan | Partial | No argument-aware authorization ✔ (high) |
@@ -59,6 +59,7 @@ These recur across scenarios and are the strongest candidates for core work.
 6. **Mandatory hook coverage (medium; #5, also #8 approval).** Guards apply only to principals holding
    `invoke capability:<name>`; a new role without it is silently unreviewed. Shape: registry `scope: "all_principals"`
    for guard hooks, or an admin coverage report.
+   delivered: mandatory hook coverage (docs/specs/2026-10-30-v2-mandatory-hook-coverage.md; plan docs/plans/2026-10-30-v2-mandatory-hook-coverage.md): per-hook `hook_config.<guard>.scope: "all"` on the four guard hooks, `admin:roles` to set or change it, a service delegation (never the user's) for the guard, and `on_tool_call` on user-mode `/mcp` calls. The coverage-report option was not built (a mandatory scope removes the failure mode instead of reporting it); service-mode `/mcp` stays unguarded.
 7. **Conversation context for capabilities (medium; #2, #7).** `conversation_kind` is not in identity claims or hook
    args, so a memory capability may recall private facts in group rooms. Signal-style message retraction is likewise
    absent. Shape: an opt-in `conversation_kind` claim; an inbound `MessageRetracted{native_message_id}` that redacts the
@@ -137,7 +138,7 @@ These recur across scenarios and are the strongest candidates for core work.
   Covered turns stream no chunks; fail-closed by default; covers inbound, scheduled and task-result turns; tool results
   are separately guarded by `on_tool_result`; audited as `guard:<cap>` rows.
 - **Interface gaps:**
-  - (medium) Coverage depends on grants; see cross-cutting #6.
+  - (delivered) Coverage is mandatory with `scope: "all"`; see cross-cutting #6.
   - (medium) Rich output (attachments, links) is not reviewed; `reply` is `""` for rich-only replies. Shape: opt-in
     `include_rich`.
   - (low) No ordered rewrite pipeline; two replacers yield "withheld".

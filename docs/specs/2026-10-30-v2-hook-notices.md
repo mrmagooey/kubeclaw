@@ -386,3 +386,7 @@ Base moved from `ab2faf76` to `bba700e8` (gap 1 merge `a1706946`, gap 2 merge `b
 - Docs: author guide now has 5n-3 (`on_tool_call`) and C17 covers `on_tool_call`; 5o-1 stays after 5o (next is 5p); the
   tool-call-guard spec gets the same pointer as the guard-hooks spec. `affected.map` lines named for the new e2e test.
 - Migration number confirmed: latest on disk is `0059_blob_size_large.sql`, so `0060_hook_notice.sql` stands.
+
+## Addendum (2026-10-30): mandatory scope
+
+The carve-out of this section is honoured by `docs/specs/2026-10-30-v2-mandatory-hook-coverage.md` (decision D13): a mandatory `on_turn_reply` guard does not review notices.

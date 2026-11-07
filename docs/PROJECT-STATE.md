@@ -2312,13 +2312,28 @@ Accepted risks and follow-ups:
 
 Shipped: the `kubeclaw.on_tool_call` hook (both spellings), a guard that sees every tool call's validated arguments after schema validation and before the egress gate and approval prompt, and may deny or rewrite them (65,536-byte rewrite ceiling, re-validated, builtins not rewritable); `closed` by default; `guard:<cap>` audit rows `call_denied`, `call_rewritten`, `call_guard_failed`, `call_ambiguous`. Accepted limits:
 
-- It is a turn-path-only control: the workload gateway (`/mcp`) is not guarded, a known bypass handed to gap 6 (mandatory coverage).
+- It also runs on user-mode `/mcp` capability tool calls (`turn_kind: "gateway"`, delivered by the mandatory-hook-coverage cycle); service-mode `/mcp` calls are not guarded.
 - A rewrite is audited even if a later gate (approval, egress) refuses the call.
 - Approval's own 4,000-byte argument ceiling is independent: a large rewrite of a gated tool is refused with the existing "too large to review" text.
 - A guard adds up to the largest guard budget to every tool call it guards.
 - A capability whose input schema does not compile has its arguments, and rewrites, unvalidated.
 
 Follow-up: the guard path re-loads capability manifests from the store on every tool call (final-review finding); caching or sharing one load per call would trim the latency.
+
+### From mandatory hook coverage, `docs/specs/2026-10-30-v2-mandatory-hook-coverage.md`
+
+Shipped: `hook_config.<guard>.scope: "granted" | "all"` on `on_turn_pre`, `on_tool_result`, `on_turn_reply` and `on_tool_call`. `all` runs the guard for every principal (ceiling ignored, anonymous and unverified-channel senders included) with the guarded principal's identity token and, only if the guard declares `uses`, a service delegation as `svc:<capability>` (`turn/delegation.rs::service_delegation`); never user credentials (`400 mandatory_guard_user_credentials`). Setting, changing or removing an `all` hook, or replacing or deleting a capability that has one, needs `admin:roles` as well as `admin:capabilities` (`403 escalation_refused`). `on_tool_call` also runs on user-mode `/mcp` capability tool calls (`GuardEnv`/`GuardSubject` in `turn/hooks.rs`, `gateway/mcp.rs::run_mcp_guards`). No migration.
+
+- Service-mode `/mcp` calls remain an unguarded path (a capability acting as itself has no user to guard).
+- Between the `admin:roles` check and the write there is a read-then-write window (two concurrent PUTs): a capabilities-only admin racing a roles admin can overwrite an `all` hook with a manifest lacking it (never the reverse). The existing registry PUT has the same shape (`guard_workload_change`); an in-transaction check is the follow-up.
+- An `all` guard that needs conversation-scoped gateway routes (for example attachments) gets only what a service-mode delegation gets.
+- `/mcp` rewrites are not re-validated against the callee's schema (the gateway holds none).
+- An `all` reply guard turns streaming off for every user; there is no per-channel or per-principal opt-out.
+- No coverage report or `all_principals` alias; a report, if wanted later, is a read-only admin route over `effective_grants`.
+- Existing `all` hooks are not re-checked when the setter's grants change.
+- The `admin:roles` decision reads the stored manifest before the write lock, so the race above can only remove an `all` hook (a capabilities-only admin overwriting it), never add one.
+- `crates/coordinator/tests/capability_manifest_writers.rs` (the `capability_manifest` writer scan) is a tripwire with known blind spots: it matches the literal statements `insert into`/`update`/`delete from capability_manifest` in non-test source, so a writer built with a different spelling, a macro or a path outside the scanned tree is not seen.
+- Still outside `all` coverage: service-mode `/mcp` calls, the 5a output preview (never shown to the result guard) and the coordinator's own fixed texts.
 
 ## 5. What to do next
 

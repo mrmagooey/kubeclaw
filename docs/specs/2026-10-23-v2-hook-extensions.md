@@ -450,3 +450,7 @@ header and `user_services` when present. `conformance/capability` `--hook` accep
 - Compaction summary calls in `usage`.
 - Credentials on `on_turn_post`, `on_turn_reply`, `on_tool_result` or `on_attachment`.
 - Reply text that the model produced for requests made through the workload gateway by a capability's own sub-loops.
+
+## Addendum (2026-10-30): mandatory scope
+
+The reply-guard scope rule (the principal must hold `invoke capability:<name>`) is superseded for an `on_turn_reply` guard whose `hook_config` scope is `"all"`: the plan then includes it for every principal without authorizing. See `docs/specs/2026-10-30-v2-mandatory-hook-coverage.md`.

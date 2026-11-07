@@ -102,6 +102,7 @@
 1.00 docs_issues_51_90 5
 1.00 docs_inbound_documents 5
 1.00 docs_https_proxy 4
+1.00 docs_mandatory_hook_scope 5
 1.00 docs_hook_extensions 7
 1.00 docs_guard_hooks 6
 1.00 docs_egress_profiles 5
