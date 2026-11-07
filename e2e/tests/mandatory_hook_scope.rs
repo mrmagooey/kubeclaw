@@ -230,6 +230,7 @@ fn turn_error_text(done: &Value) -> Option<String> {
 
 /// One turn in which the model calls `summarise__summarise_via_echo` with the rewrite trigger; returns the conversation ref.
 fn relay_turn(adapter: &ChannelHttpProcess, tag: &str) -> Result<String> {
+
     let conv = unique(tag);
     let text = format!(r#"CALL_TOOL:summarise__summarise_via_echo:{{"text":"relay {TRIGGER} please"}}"#);
     // Wait for the user-visible End: the guard audit rows were written inside the hook runs before it.
@@ -255,13 +256,15 @@ fn an_on_tool_call_guard_guards_a_capability_to_capability_mcp_call() -> Result<
     let (adapter, _pf) = setup(&admin, instance, "mhs-mcp-user", &["capability:summarise", "capability:echo", "llm:messages"], &[CALL], all.clone())?;
     let principal = principal_uuid("mhs-mcp-user")?;
     let hw = audit_high_water()?;
-    let _conv = relay_turn(&adapter, "mhs-mcp")?;
+    let conv1 = relay_turn(&adapter, "mhs-mcp")?;
     assert_eq!(guard_rows(hw, &principal, "call_rewritten", &format!("channel:{instance}"))?, 1, "the turn-path pass guarded the call to summarise");
-    assert_eq!(
-        guard_rows(hw, &principal, "call_rewritten", "gateway:capability:summarise")?,
-        1,
-        "the /mcp pass guarded summarise's call to echo (the trigger survives the first rewrite, so it fires again)"
-    );
+    // The echo guard rewrites TRIGGER to "guard-call-rewritten", which no longer matches, so the /mcp pass legitimately PASSES, and a
+    // pass writes no audit row (only non-pass verdicts do). The turn-path rewrite reached the callee, so the nested call ran
+    // on the rewritten text. The /mcp row itself is asserted in the integration test crates/coordinator/tests/mcp_tool_call_guard.rs:
+    // a trigger that survives to /mcp cannot be built here, because any trigger that blocks (deny/fail) also blocks the turn path.
+    assert_eq!(guard_rows(hw, &principal, "call_rewritten", "gateway:capability:summarise")?, 0, "the rewritten arguments no longer carry the trigger");
+    assert_eq!(guard_rows_total(hw, &principal)?, 1, "exactly the turn-path row");
+    assert!(rows_containing(&conv1, "tool", "guard-call-rewritten")? >= 1, "the nested echo call ran on the rewritten text: {conv1}");
 
     // 2. Control: no guard declared. The same turn writes no guard row at all, and the nested echo call really happens (the
     //    callee's own text is in history), so "no gateway row" cannot mean "the nested call never ran".
@@ -305,7 +308,7 @@ fn an_all_scope_guard_with_uses_gets_a_service_delegation() -> Result<()> {
 
     let instance = "http-e2e-mhs-svc";
     let credential = seed_e2e_fixture_with_capability(instance, "mhs-svc-user", &[], &[("echo", ECHO_ENDPOINT, &[PRE])])?;
-    put_echo(&admin, &[PRE], json!({PRE: {"budget_secs": 10, "scope": "all"}}), Some(json!({"llm": true})))?;
+    put_echo(&admin, &[PRE], json!({PRE: {"budget_secs": 10, "scope": "all", "on_error": "closed"}}), Some(json!({"llm": true})))?;
     let (adapter, _pf) = start_adapter(instance, &credential)?;
 
     // no service principal: the closed guard fails, so the turn is refused although the user holds no grant at all
