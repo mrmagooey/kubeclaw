@@ -117,7 +117,9 @@ fn jsonrpc_error(id: Value, code: i64, message: &str) -> Response {
     Json(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}))
         .into_response()
 }
-/// A fixed `isError` result: nothing about the failure leaks to the caller.
+/// An `isError` result with a fixed text. Failures carry only a fixed string; the one deliberate exception is a guard refusal
+/// (`tool call refused by <guard>[: <user_message>]`), whose guard name and sanitised `user_message` reach the calling capability,
+/// as the model sees them on the turn path.
 fn is_error_result(text: &str) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": true})
 }
@@ -594,17 +596,21 @@ async fn tools_call(
     // see the call (authorization, the approval gate and the `tool_invocation` quota have already passed). A service-mode call is a
     // capability acting as itself: no user, no turn, not guarded (a documented hole).
     let mut guard_note: Option<String> = None;
-    if matches!(claims.mode, DelegationMode::Turn | DelegationMode::Task) {
-        match run_mcp_guards(state, headers, &claims, principal, name, y, raw, &arguments).await {
-            Ok(ToolCallVerdict::Pass) => {}
-            Ok(ToolCallVerdict::Rewritten { arguments: new, by }) => {
-                arguments = new;
-                guard_note = Some(by);
-            }
-            Ok(ToolCallVerdict::Refused(text)) => return Ok(jsonrpc_result(req.id, is_error_result(&text))),
-            Err(e) => {
-                tracing::error!(error = ?e, capability = ?y, "gateway on_tool_call guard phase failed");
-                return Err(Reason::Internal);
+    // Exhaustive on purpose: a new delegation mode must choose guarded or not here (compile error), never fall open.
+    match claims.mode {
+        DelegationMode::Service => {}
+        DelegationMode::Turn | DelegationMode::Task => {
+            match run_mcp_guards(state, headers, &claims, principal, name, y, raw, &arguments).await {
+                Ok(ToolCallVerdict::Pass) => {}
+                Ok(ToolCallVerdict::Rewritten { arguments: new, by }) => {
+                    arguments = new;
+                    guard_note = Some(by);
+                }
+                Ok(ToolCallVerdict::Refused(text)) => return Ok(jsonrpc_result(req.id, is_error_result(&text))),
+                Err(e) => {
+                    tracing::error!(error = ?e, capability = ?y, "gateway on_tool_call guard phase failed");
+                    return Err(Reason::Internal);
+                }
             }
         }
     }
