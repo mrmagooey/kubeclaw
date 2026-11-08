@@ -746,6 +746,7 @@ mod tests {
                 identity_claims: None,
                 hook_config: Default::default(),
                 approval_tools: items.iter().map(|s| s.to_string()).collect(),
+                parallel_tools: Vec::new(),
             },
             raw_tool_name: raw.to_string(),
         }

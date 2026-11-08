@@ -3850,6 +3850,7 @@ mod tests {
         );
         let row = kubeclaw_store::capability::CapabilityRow {
             approval_tools: Vec::new(),
+            parallel_tools: Vec::new(),
             name: "gh".into(),
             endpoint: "http://gh/mcp".into(),
             hooks: vec![],

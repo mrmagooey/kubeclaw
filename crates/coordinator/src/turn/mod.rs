@@ -4190,6 +4190,7 @@ mod claims_site_tests {
         let d = deps(&pool, &ring);
         let capability = kubeclaw_store::capability::CapabilityRow {
             approval_tools: Vec::new(),
+            parallel_tools: Vec::new(),
             name: "echo".into(),
             endpoint: "http://echo:8080/mcp".into(),
             hooks: vec![],
@@ -4229,6 +4230,7 @@ mod claims_site_tests {
         let ring = KeyRing::generate("k1");
         let capability = kubeclaw_store::capability::CapabilityRow {
             approval_tools: Vec::new(),
+            parallel_tools: Vec::new(),
             name: "rag".into(),
             endpoint: "http://rag:8080/mcp".into(),
             hooks: vec![],

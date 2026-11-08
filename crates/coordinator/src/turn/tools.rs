@@ -1220,6 +1220,7 @@ mod loader_tests {
     fn manifest(name: &str, uses: Uses) -> ToolManifest {
         ToolManifest {
             requires_approval: false,
+            parallel_safe: false,
             user_services: false,
             name: name.to_string(),
             image: format!("ex.com/{name}@sha256:{}", "0".repeat(64)),
@@ -1349,6 +1350,7 @@ mod loader_tests {
             hooks: vec![],
             hook_config: Default::default(),
             approval_tools: vec!["send".into()],
+            parallel_tools: Vec::new(),
             uses: Uses::default(),
             identity_claims: None,
             workload: None,
@@ -1547,6 +1549,7 @@ mod unmatched_approval_tests {
             identity_claims: None,
             hook_config: Default::default(),
             approval_tools: items.iter().map(|s| s.to_string()).collect(),
+            parallel_tools: Vec::new(),
         }
     }
 

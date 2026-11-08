@@ -298,6 +298,7 @@ mod tests {
     fn cap_row() -> kubeclaw_store::capability::CapabilityRow {
         kubeclaw_store::capability::CapabilityRow {
             approval_tools: Vec::new(),
+            parallel_tools: Vec::new(),
             name: "echo".into(),
             endpoint: "http://echo/mcp".into(),
             hooks: vec![],
