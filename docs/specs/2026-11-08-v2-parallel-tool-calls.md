@@ -70,7 +70,7 @@ Non-goals (recorded in section 15):
 | D14 | Synthetic texts: the call that raised the error and every call that never started get `TOOL_CALL_FAILED_MESSAGE`; every sibling that was dispatched gets the new `TOOL_CALL_BATCH_INTERRUPTED_MESSAGE` (section 8.2). |
 | D15 | Cancel and the turn deadline are unchanged: the body drop drops every in-flight call; `reconcile_unanswered_tool_uses` closes the history from the database. |
 | D16 | Per-call budgets (`group_size`, `max_response_bytes`, the nested-call budget) are unchanged. `group_size` is already the batch size. |
-| D17 | `duration_ms` is measured inside the `execute` future (dispatch start to the end of the result guard), never across queueing. A refused call (no execute) reports its admit time. |
+| D17 | `duration_ms` keeps today's meaning: from the start of the call's own admission (quota, guards, any approval wait) to the end of its result guard. The instant is taken when `admit_call` starts for that call and carried in `Prepared`, so time spent queued behind earlier calls' admission, the `buffered(n)` limit or the ordered post phase is never counted. A refused call reports its admit time. |
 | D18 | `attach_task` stays inside dispatch (R1). A parallel tool whose results start tasks creates them in completion order; `tool_result` rows stay in call order. |
 | D19 | Admin PUT warnings, not errors (section 11); the runtime rule (D5) is the enforcement. A `parallel_tools` typo is a WARN at listing time, not a PUT warning. |
 | D20 | Observability: nothing new but one `tracing` debug line per parallel segment of two or more calls (size, concurrency). No new audit, metric or label. |
@@ -263,10 +263,13 @@ The serial path is literally admit, execute, post with a segment of one. `admit_
 
 ### 7.5 Duration
 
-`duration_ms` in `ToolEntry` (`turn/metrics.rs`) is measured inside `execute_call` from its first statement to the end of the
-result guard. For a call refused in admit it is the admit time. This is a change for dispatched calls: today the loop measured
-across `call_and_guard_tool`, which included admission (quota, guards, and for a gated call the approval wait). The CHANGELOG
-entry says so. Unit-level assertion with a fake whose delay is known (section 14).
+`duration_ms` in `ToolEntry` (`turn/metrics.rs`) keeps today's meaning. Today the loop measures across `call_and_guard_tool`,
+which covers admission (quota, guards, and for a gated call the approval wait) plus dispatch and the result guard. The new code
+takes the instant at the start of `admit_call` for that call, carries it in `Prepared`, and stops it at the end of
+`execute_call`'s result guard. For a call refused in admit, it is the admit time. Time a call spends waiting for its admission
+to begin (behind earlier calls' admission or the `buffered(n)` limit), and time its result waits for the ordered post phase,
+is excluded, so a serial batch reports exactly what it reports today. Unit-level assertion with a fake whose delay is known
+(section 14).
 
 ## 8. Errors and cancellation
 
@@ -484,7 +487,7 @@ Every file below changes; each change is one or two sentences, pinned by `e2e/te
   marked delivered: "Tool calls in a turn run concurrently for opted-in tools ✔ (`parallel_safe`, `parallel_tools`,
   `KUBECLAW_TURN_TOOL_CONCURRENCY`, results in call order)"; the "sequential dispatch is only a code comment" docs line (~117) updated.
 - `CHANGELOG.md` `[0.1.0]` (the tag does not exist): an Added entry for the two flags, the env var, migration `0064`, the
-  `CALL_TOOLS` and echo `sleep` vehicles; a behaviour note that `duration_ms` of a dispatched call no longer includes admission; the
+  `CALL_TOOLS` and echo `sleep` vehicles; the
   upgrade note of section 11.
 - `docs/PROJECT-STATE.md`: state and the deferred follow-ups of section 15.
 - Code comments made true: the "Step 9: sequential within a turn" comment in `turn/mod.rs`; the `JobRunner::run` doc comment
@@ -554,7 +557,7 @@ fakes of 12.3; deterministic latches, no wall-clock thresholds):
 - `two_parallel_calls_that_start_tasks_each_get_their_own_handle` (R1a: both tasks exist, each `tool_result` carries its own
   handle, the `tool_result` rows are in call order; nothing is asserted about task creation order);
 - `duration_ms_is_measured_inside_execute` (a fake with a known delay, a second call queued behind admission: its `duration_ms`
-  excludes the wait; read through an opted-in `on_turn_post` metadata);
+  covers its own admission and execution but excludes the wait for the earlier call; read through an opted-in `on_turn_post` metadata);
 - `a_slow_persist_does_not_break_ordering` (R2a; a fake delay on persist);
 - `a_background_tool_with_parallel_safe_set_by_hand_is_a_barrier`;
 - `typed_failures_are_recorded_in_call_order`;
@@ -604,7 +607,6 @@ Accepted:
 - **Metrics and typed failures are recorded in the post phase**, so a cancel loses those of finished-but-unyielded calls.
 - **Tasks started by overlapping parallel calls are created in completion order** (9.3); which of two overlapping calls gets a
   quota or task-cap refusal is completion order.
-- **`duration_ms` semantics changed** for dispatched calls (7.5).
 - **A parallel segment's calls to one capability each open a fresh MCP session** (stateless client); a capability must tolerate
   concurrent `tools/call` requests for one user and conversation (author guide).
 - **Typos in `parallel_tools` fail safe** (the tool stays serial) and are logged as a WARN on each listing.
@@ -637,7 +639,7 @@ The approved design assumed several things the code does not match; the spec's r
 | C9 | R4: dispatched siblings get the new text, never-started get "failed before completing" | Does not say which text the failing call itself gets | The failing call keeps `TOOL_CALL_FAILED_MESSAGE`, as today (8.2) |
 | C10 | R7: the barrier in a mixed e2e batch is "echo tool not listed" and its start/end are asserted | The existing `echo` tool returns no timestamps | capability-echo gains a second timestamped tool `sleep_serial` (12.2) |
 | C11 | `execute` takes no `&mut`; `discard_tool_media` moves to post | `dispatch_tool_call` takes `&mut TurnRichState` for its built-in arm only; `call_and_guard_tool` calls `discard_tool_media` for `read_attachment` | Registry/capability arms move to a rich-free `dispatch_external_tool_call`; builtins keep the old signature in serial segments; discard moves to post (7.3) |
-| C12 | D17 duration: "per-call duration metrics still measured per call" | Today the loop times `call_and_guard_tool`, which includes admission and any approval wait | Measured inside execute; a deliberate change, documented (7.5) |
+| C12 | D17 duration: "per-call duration metrics still measured per call" | Today the loop times `call_and_guard_tool`, which includes admission and any approval wait | Kept: measured from the start of the call's own admission to the end of its result guard; queueing excluded (7.5) |
 | C13 | Line refs `T/mod.rs ~2623-2744` | The Step 9 comment and loop start near line 2621 and end near 2745 at this base | Cited by function and comment, not line |
 | C14 | Store `CapabilityRow` | There are two: the public struct (`store/src/capability.rs`) and a private tuple alias of the same name in `registry.rs` | Both get the column; named explicitly (4.3) |
 
