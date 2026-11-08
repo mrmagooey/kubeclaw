@@ -123,3 +123,4 @@
 1.00 docs_task_progress_output 4
 1.00 docs_task_join 5
 1.00 docs_conversation_context 3
+1.00 docs_parallel_tool_calls 4

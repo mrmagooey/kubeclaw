@@ -44,7 +44,7 @@ Declare `uses.attachments: true`. The model writes the `att_...` handle it sees 
 Schema: `crates/proto/schemas/manifest-tool.schema.json`. Required: `name` (`^[a-z0-9_]+$`), `image`
 (`...@sha256:<64 hex>`), `description`, `args_json_schema`, `credentials`, `timeout_seconds` (1..3600) and
 `needs_workspace`. Optional: `resources`, `identity_claims`, `uses` (`llm`, `embeddings`, `chat`, `attachments`, `capabilities`),
-`background`, `requires_approval`, `scratch_mib`, `run_as`, `shm_mib` and `user_services` (section 9).
+`background`, `requires_approval`, `parallel_safe`, `scratch_mib`, `run_as`, `shm_mib` and `user_services` (section 9).
 
 ### `background`
 
@@ -193,6 +193,14 @@ What the model sees when the call does not run (an error tool result, the turn c
 * **Audit.** Every decision writes one audit row (resource `approval:<tool>`, reasons `approved`, `declined`, `expired`,
   `no_user`, `args_too_large`, `prompt_failed`, `repeat_declined`); arguments and codes are never recorded.
 * **Not a grant.** Approval never widens what the user may call; it is checked after authorization.
+
+### `parallel_safe`
+
+```json
+{"parallel_safe": true}
+```
+
+Optional boolean, default `false`. The operator sets it to say concurrent calls of this tool, for the same user and conversation, are safe; your tool must tolerate that, and a retry is a separate call. It is ignored for a background or approval-gated tool: registering one of those with `parallel_safe` succeeds and returns a warning. Calls of one model reply that are all opted in run at the same time, up to `KUBECLAW_TURN_TOOL_CONCURRENCY`; their results are shown to the model in call order.
 
 ### `scratch_mib`
 

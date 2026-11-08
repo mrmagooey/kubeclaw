@@ -114,7 +114,7 @@ fn install_documents_the_shm_ceiling_the_aggregate_bound_and_the_two_limitations
             "The worst case is the ceiling times the number of tool Jobs running at once",
             "`KUBECLAW_BACKGROUND_JOBS_MAX` (default 32)",
             "20 running tasks per user",
-            "foreground tool Jobs have no cap",
+            "foreground tool Jobs have no coordinator-wide cap",
             "ResourceQuota",
         ],
     );

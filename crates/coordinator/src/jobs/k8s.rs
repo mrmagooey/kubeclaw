@@ -563,8 +563,8 @@ fn gateway_operation_base_url(catalog: &Catalog, declared: &str) -> anyhow::Resu
 /// `manifest-tool.schema.json`, so the only translation needed there is
 /// underscore-to-hyphen.
 ///
-/// `job_id` must be folded in: the stated concurrency model runs a model's
-/// parallel tool-call batch concurrently (Task 4's "Interfaces" note), so
+/// `job_id` must be folded in: opted-in (`parallel_safe`) calls of one
+/// model reply run concurrently, so
 /// two calls to the same tool within one turn are routine, not an edge
 /// case. A name derived from `tool_name` + `turn_id` alone is identical for
 /// both, and the second `jobs.create()` fails `AlreadyExists` — silently
@@ -1740,7 +1740,7 @@ impl K8sJobRunner {
     ///
     /// Before this fix, the timeout/feed-error path propagated via a
     /// bare `?`/`??`, which `run_and_collect`'s caller chain
-    /// (`attempt` -> `run()` -> `run_one_tool_call`'s own `?`) turned
+    /// (`attempt` -> `run()` -> `execute_call`'s own `?`) turned
     /// into a TURN-ending error -- directly against A6's "fails that
     /// tool call" requirement. Returning `Ok(failure)` here instead
     /// means the caller never sees an `Err` for this step at all: the
@@ -4488,8 +4488,8 @@ mod spec_tests {
 
     #[test]
     fn two_parallel_calls_to_the_same_tool_in_the_same_turn_get_different_job_names() {
-        // The concurrency model runs a model's parallel tool-call batch
-        // concurrently (Task 4's "Interfaces" note) — two `http_get` calls
+        // Opted-in (`parallel_safe`) calls of one model reply run
+        // concurrently — two `http_get` calls
         // in one turn are routine, not an edge case. A name derived from
         // `tool.name` + `turn_id` alone (ignoring the per-attempt `job_id`)
         // is identical for both, so the second `jobs.create()` would fail

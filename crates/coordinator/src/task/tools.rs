@@ -2,7 +2,7 @@
 //! mirroring G2's schedule tools. `principal`, `channel_instance` and `conversation_ref` come ONLY from the
 //! calling turn's pinned `TurnContext`; neither argument struct has a field for them, so a model- or
 //! injection-supplied value is dropped by serde before the body runs. Authorization is not reimplemented
-//! here: `visible_tool_list` and `run_one_tool_call` already gate every `BuiltinTool` through `authorize_tool`
+//! here: `visible_tool_list` and `admit_tool_call` already gate every `BuiltinTool` through `authorize_tool`
 //! (grants ∩ channel ceiling ∩ the trust cap: unverified-ceiling or attested-ceiling).
 
 use super::NO_SUCH_TASK;

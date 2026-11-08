@@ -55,7 +55,7 @@ impl ToolOutcomeLabel {
     }
 }
 
-/// What `call_and_guard_tool` reports about one call.
+/// What the execute phase of a call (`execute_call` / `execute_external` in `turn/mod.rs`) reports about it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ToolRecord {
     pub source: ToolSourceLabel,

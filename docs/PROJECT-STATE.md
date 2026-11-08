@@ -403,6 +403,10 @@ bugs** — they were decided deliberately.
     ruling M2c-1 explains why the alternative (a coordinator that provisions
     Deployments) is a controller this system deliberately does not have.
 
+### From parallel tool calls, `docs/specs/2026-11-08-v2-parallel-tool-calls.md` section 15
+
+Built: `parallel_safe` (registry tools), `parallel_tools` (capability tools), `KUBECLAW_TURN_TOOL_CONCURRENCY` (per turn, default 4, 1 to 8), segments of consecutive opted-in calls, call-order persistence, `TOOL_CALL_BATCH_INTERRUPTED_MESSAGE`, the atomic `GuardAuthz` memo and position-ordered notices. Accepted limits: the bound is per turn, not global; admission of a later call sees the state from before an earlier overlapping call ran; sibling progress pauses during each ordered post step; a finished-but-unyielded result is lost on cancel (its guard notice survives); an infrastructure error waits behind earlier calls; guard audit rows are written in completion order; tasks started by overlapping calls are created in completion order. Follow-ups, none built: (1) a coordinator-wide cap on concurrent foreground tool Jobs; (2) parallel read-only built-ins; (3) MCP `readOnlyHint` as an advisory input; (4) overlapping the `on_tool_call` guard with admission, partial-result streaming; (5) the workload gateway `/mcp` path.
+
 ### Project-wide
 16. **There is no CI.** Every tier — unit, testcontainers, live-cluster e2e —
     runs only when a human or agent chooses to. This is the single largest

@@ -790,6 +790,22 @@ the user who started the turn:
   stays in `tools/list`.
 * Register the field only after the coordinator is upgraded: an older coordinator refuses the unknown property.
 
+## 5f-2. Parallel calls (`parallel_tools`)
+
+Spec: `docs/specs/2026-11-08-v2-parallel-tool-calls.md`. A manifest can list the tools whose calls may run at the same time when the model asks for several in one reply:
+
+```json
+"parallel_tools": ["search", "fetch"]
+```
+
+* The list has the same shape as `approval_tools`: `"*"` or your own unqualified tool names (exact, case-sensitive, 1 to 64 characters), at most 64 items, no duplicates; absent or `[]` opts nothing in, and `GET` always returns an array.
+* Your server may receive concurrent `tools/call` requests for the same user and conversation from one turn, but never two concurrent turns for one conversation. Each request opens its own MCP session.
+* A tool in both `parallel_tools` and `approval_tools` is gated: gated wins, the call runs alone and PUT returns a warning.
+* The list is not checked against `tools/list`. An item that is not `"*"` and names no listed tool logs a WARN, "parallel_tools item matches no tool in this listing", on each listing, and the tool stays serial.
+* A tool whose results start tasks may be listed in `parallel_tools`, but tasks started by overlapping calls are created in completion order.
+* Admission of a call (quota, authorization, argument schema, `kubeclaw.on_tool_call` guards) runs in call order but sees the state from before the earlier overlapping calls ran.
+* Register the field only after the coordinator is upgraded: an older coordinator refuses the unknown property.
+
 ## 5g. Background tasks
 
 Spec: `docs/specs/2026-10-06-v2-background-tasks.md`. Use a task when your work outlives a turn (a multi-hour
@@ -1864,6 +1880,8 @@ and C17 checks it.
 **Notices.** `kubeclaw.on_tool_result` may also tell the user something with `_meta["kubeclaw/notice"]`, independently of the verdict: see section 5o-1.
 
 **Compatibility.** An older coordinator refuses a manifest carrying `kubeclaw.on_tool_result`, `on_error` or `include_content`: register them only after the coordinator upgrade.
+
+**Concurrent calls.** `kubeclaw.on_tool_result` guard capabilities may receive overlapping `tools/call` hook requests from one turn when the tools that produced the results run in parallel (5f-2), and their `hook` audit rows are written in completion order.
 
 ## 5n-2. Reply hooks: vetoing or rewriting the reply
 

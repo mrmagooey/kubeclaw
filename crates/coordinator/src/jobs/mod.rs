@@ -238,12 +238,11 @@ pub enum DeleteOutcome {
 #[async_trait]
 pub trait JobRunner: Send + Sync {
     /// A plain `async fn`, not something that reserves a thread: the
-    /// architecture spec's concurrency model (§5 here, §7.1 of the
-    /// architecture spec) is sequential tool calls within a turn but
-    /// parallel across a model's parallel tool-call batch, achieved by
-    /// whichever caller in `turn/mod.rs` awaits multiple `run()` futures
-    /// concurrently (e.g. `futures::future::join_all`) rather than anything
-    /// in this trait managing a pool.
+    /// concurrency model is that the calls of a turn run one after another
+    /// unless the operator opted them in (`parallel_safe`), in which case
+    /// `drive_parallel_segment` in `turn/mod.rs` polls several `run()`
+    /// futures at once (bounded by `KUBECLAW_TURN_TOOL_CONCURRENCY`), with
+    /// nothing in this trait managing a pool.
     async fn run(
         &self,
         tool: &ToolManifestRow,

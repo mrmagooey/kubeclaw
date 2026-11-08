@@ -203,8 +203,8 @@ background Job after a restart does not re-dispatch, so it needs no second gate.
 ### 4.2 The pending registry (`crates/coordinator/src/turn/approval.rs`, new)
 
 `ApprovalRegistry` is in memory, owned by the coordinator, keyed by `SlotKey { channel_instance, conversation_ref }`
-(`crates/coordinator/src/turn/control.rs`). At most one pending entry per key (turns are sequential per slot, calls
-within a turn are sequential). An entry holds: code, `Owner`, qualified tool name, `expires_at`, and a
+(`crates/coordinator/src/turn/control.rs`). At most one pending entry per key (turns are sequential per slot; approval-gated calls
+never overlap any other call, they are barriers in the parallel schedule, `2026-11-08-v2-parallel-tool-calls.md`). An entry holds: code, `Owner`, qualified tool name, `expires_at`, and a
 `oneshot::Sender<Decision>`.
 
 - `register(key, owner, tool, timeout) -> (code, Receiver, Guard)`. The `Guard` removes the entry on drop (cancel, deadline,

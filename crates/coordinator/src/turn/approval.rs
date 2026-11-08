@@ -195,7 +195,8 @@ struct Entry {
     tx: Option<oneshot::Sender<Decision>>,
 }
 
-/// At most one pending approval per conversation slot (calls within a turn, and turns per slot, are sequential).
+/// At most one pending approval per conversation slot (turns per slot are sequential, and an approval-gated call is a barrier in the
+/// parallel schedule: it never overlaps any other call of its turn).
 #[derive(Default)]
 pub struct ApprovalRegistry {
     inner: Mutex<HashMap<SlotKey, Entry>>,

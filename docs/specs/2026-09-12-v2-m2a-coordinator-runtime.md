@@ -115,8 +115,9 @@ silently retried.
 The coordinator mints a capability token naming exactly the credentials the tool
 manifest declares, creates a Job, awaits its result, and reaps it.
 
-Concurrency: async, **sequential within a turn, parallel when the model emits
-parallel tool calls**. That matches how models actually request work, and pins no
+Concurrency: async, **sequential within a turn by default; the calls of one model reply that the operator marked
+`parallel_safe` or listed in `parallel_tools` run concurrently up to `KUBECLAW_TURN_TOOL_CONCURRENCY`
+(`docs/specs/2026-11-08-v2-parallel-tool-calls.md`)**. That pins no
 thread per multi-second Job.
 
 No warm pod pool. Architecture spec §7.1 accepts 2-5s warm / 10s+ cold and names

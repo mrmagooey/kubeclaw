@@ -572,8 +572,8 @@ mod tests {
 
     #[test]
     fn job_runner_trait_object_is_send_and_sync() {
-        // The concurrency model (Task 4's "Interfaces" note, architecture
-        // spec §7.1) depends on `run()`'s future never pinning a thread and
+        // The concurrency model (opted-in `parallel_safe` calls of one model
+        // reply run concurrently) depends on `run()`'s future never pinning a thread and
         // being safely awaited from wherever the turn loop fans out
         // parallel tool calls — both require the trait object itself to be
         // `Send + Sync`. A compile failure here is the check; there's
