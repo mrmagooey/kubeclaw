@@ -1746,6 +1746,8 @@ fn execute_stage<'a>(
 /// everything lives in this future, so dropping it (a failure here, or a cancel dropping the whole turn body) drops every in-flight call,
 /// which deletes its Job and sends MCP `notifications/cancelled`. The stages capture only the `Copy` `env` and shared slices, never `ctxw`
 /// or `rich`, so `settle` takes them mutably between polls while the in-flight set is alive.
+///
+/// In-flight calls are not polled while a `settle` (the post phase) awaits: that is by design, since there is no spawn to keep them running.
 #[allow(clippy::too_many_arguments)]
 async fn drive_parallel_segment(
     env: CallEnv<'_>,
@@ -2989,7 +2991,8 @@ async fn run_turn_body(
         };
         for segment in schedule::partition_segments(&eligible) {
             let range = segment.start..segment.end;
-            let driven = if segment.parallel {
+            // a run of one behaves serially (spec 7): it takes the plain serial path
+            let driven = if segment.parallel && range.len() > 1 {
                 drive_parallel_segment(env, &tool_calls, range, concurrency, &dispatched, &mut ctxw, &mut turn_rich, images_enabled).await
             } else {
                 drive_serial_segment(env, &tool_calls, range, &dispatched, &mut ctxw, &mut turn_rich, images_enabled).await
