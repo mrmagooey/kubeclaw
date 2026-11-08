@@ -1421,6 +1421,7 @@ async fn call_and_guard_tool(
     rich: &mut rich::TurnRichState,
     guard_authz: &hooks::GuardAuthz,
     trail: &TurnTrail,
+    pos: notice::NoticePos,
 ) -> anyhow::Result<(serde_json::Value, metrics::ToolRecord, bool, Option<failure::FailureCode>)> {
     let (_, tool_source) = metrics::tool_identity(visible, name);
     let group_size = meta.group_size;
@@ -1463,7 +1464,7 @@ async fn call_and_guard_tool(
             let original_is_error = hooks::result_is_error(&result);
             let guarded = hooks::run_tool_result_hooks(deps, ctx, &call, guard_authz).await?;
             // Buffered on the trail so a notice survives a cancel or deadline that drops the rest of the body.
-            trail.add_notices(guarded.notices);
+            trail.add_notices(guarded.notices, pos);
             let verdict = guarded.verdict;
             let withheld = matches!(verdict, hooks::ToolResultVerdict::Withheld(_));
             let outcome = metrics::outcome_label(metrics::ToolPath::Dispatched {
@@ -2247,7 +2248,7 @@ async fn run_turn_body(
                     max_response_bytes: context::response_budget_bytes(deps.context_window_tokens, n),
                 };
                 let guarded = hooks::run_tool_result_hooks(deps, ctx, &call, &guard_authz).await?;
-                trail.add_notices(guarded.notices); // at most one per (hook, capability) however many members triggered it
+                trail.add_notices(guarded.notices, notice::DELIVERY_POS); // at most one per (hook, capability) however many members triggered it
                 guarded.verdict
             };
             let (task_id, failure, tool) = (inj.task_id, inj.failure, inj.tool.clone());
@@ -2452,7 +2453,9 @@ async fn run_turn_body(
     };
     let mut final_text = String::new();
     let approvals = approval::TurnApprovals::default(); // outlives the iterations: a refusal holds for the whole turn
-    for _ in 0..MAX_TURN_ITERATIONS {
+    for iteration in 0..MAX_TURN_ITERATIONS {
+        // Tool batches are numbered from 1: the iteration that produced the batch (notice positions, 9.2 of the parallel tool calls spec).
+        let batch_no = u32::try_from(iteration + 1).unwrap_or(u32::MAX - 1);
         // Step 8: LLM call via `LlmProvider`. Credentials are stamped by
         // the broker inside the provider impl (Task 3); this loop never
         // sees a provider API key. `build_prompt` compacts inline, before
@@ -2642,6 +2645,7 @@ async fn run_turn_body(
                 &mut turn_rich,
                 &guard_authz,
                 trail,
+                (batch_no, u32::try_from(idx).unwrap_or(u32::MAX)),
             )
             .await;
             let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -3089,7 +3093,7 @@ async fn run_turn_inner(
     )
     .await
     {
-        Ok(records) => trail.add_notices(hooks::notices_from(&records, hooks::HookKind::OnTurnPost)),
+        Ok(records) => trail.add_notices(hooks::notices_from(&records, hooks::HookKind::OnTurnPost), notice::POST_POS),
         Err(e) => tracing::warn!(error = %e, turn_id = %ctx.turn_id.0, "on_turn_post hook failed"),
     }
     notice::enqueue_buffered(deps, &ctx, &trail.notices).await;
@@ -3614,9 +3618,9 @@ struct TurnTrail {
 }
 
 impl TurnTrail {
-    fn add_notices(&self, notices: Vec<hooks::Notice>) {
+    fn add_notices(&self, notices: Vec<hooks::Notice>, pos: notice::NoticePos) {
         for n in notices {
-            self.notices.add(n);
+            self.notices.add_at(n, pos);
         }
     }
     fn record_failure(&self, tool: &str, code: failure::FailureCode) {
