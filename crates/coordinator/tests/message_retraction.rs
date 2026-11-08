@@ -3,15 +3,18 @@
 //! the real session path, a pending retraction consumed by a real turn, the `MessageRetracted` frame (Task 12), the sweep purge
 //! (Task 12) and the interactions with compaction, attachments and hooks (Task 14). Real Postgres, `FakeLlm`, the real
 //! in-process `ChannelServiceImpl`.
+mod common;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use kubeclaw_broker::KeyRing;
 use kubeclaw_coordinator::channel::auth::CRED_HEADER;
 use kubeclaw_coordinator::channel::ChannelServiceImpl;
 use kubeclaw_coordinator::ids::TurnId;
-use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
+use kubeclaw_coordinator::llm::{CompletionRequest, CompletionStream, FakeLlm, StreamEvent};
 use kubeclaw_coordinator::task::sweep::{sweep, SweepReport};
 use kubeclaw_coordinator::turn::{run_turn, OutboundRich, OutboundSink, TurnContext, TurnDeps, TurnKind};
 use kubeclaw_coordinator::{ConnectionRegistry, FakeCapability, FakeJobRunner, LlmProvider, RegistryOutboundSink, RouteOutcome};
@@ -21,7 +24,11 @@ use kubeclaw_proto::channel::{
     channel_msg, coordinator_msg, ChannelMsg, CoordinatorMsg, Features, IdentityEvent, Inbound, MessageRetracted, OutboundEnd,
     Register,
 };
-use kubeclaw_store::conversation::{load_or_create_conversation, retract_message, ConversationId, RetractOutcome};
+use kubeclaw_store::attachment::insert_blob;
+use kubeclaw_store::attachment_handle;
+use kubeclaw_store::conversation::{
+    append_user_row, insert_summary_if_newer, load_or_create_conversation, retract_message, ConversationId, NewUserRow, RetractOutcome,
+};
 use kubeclaw_store::PrincipalId;
 use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
 use sqlx::PgPool;
@@ -671,4 +678,183 @@ async fn the_sweep_purges_expired_pending_rows_and_reports_them() {
     let left: Vec<String> = sqlx::query_scalar("SELECT native_message_id FROM pending_retraction").fetch_all(&w.pool).await.unwrap();
     assert_eq!(left, vec!["fresh"]);
     assert_eq!(sweep(&deps).await.unwrap(), SweepReport::default(), "idempotent: the next tick reports nothing");
+}
+
+// ---------- interactions (Task 14) ----------
+
+/// A retraction takes the message's attachment handle with it: the `read_attachment` / `list_attachments` lookups
+/// (`attachment_handle::resolve` / `list`, their only store access) stop finding it, the blob bytes are deleted, and a blob the
+/// conversation ALSO attached to another message keeps resolving.
+#[tokio::test]
+async fn a_retracted_attachment_message_loses_its_blob_and_its_handle() {
+    let w = world().await;
+    let (only, shared) = ("a".repeat(64), "b".repeat(64));
+    for s in [&only, &shared] {
+        insert_blob(&w.pool, "chan", s, "image/png", 3, b"abc").await.unwrap();
+    }
+    let content = |shas: &[&String]| {
+        serde_json::json!(shas.iter().map(|s| serde_json::json!({"type": "kubeclaw_attachment", "sha256": s, "mime": "image/png", "size": 3})).collect::<Vec<_>>())
+    };
+    let persist = |c: serde_json::Value, shas: Vec<String>, nid: &'static str| {
+        let (pool, conv) = (w.pool.clone(), w.conv);
+        async move {
+            append_user_row(
+                &pool,
+                NewUserRow {
+                    conversation: conv,
+                    instance: "chan",
+                    conversation_ref: "ref-1",
+                    content: &c,
+                    attachment_shas: &shas,
+                    native_identity: None,
+                    native_message_id: Some(nid),
+                },
+            )
+            .await
+            .unwrap()
+        }
+    };
+    persist(content(&[&only, &shared]), vec![only.clone(), shared.clone()], "m-1").await;
+    persist(content(&[&shared]), vec![shared.clone()], "m-2").await;
+    let (h_only, h_shared) = (attachment_handle::handle_for(&only), attachment_handle::handle_for(&shared));
+    assert!(attachment_handle::resolve(&w.pool, w.conv, &h_only).await.is_ok(), "control: resolves before the retraction");
+    assert_eq!(attachment_handle::list(&w.pool, w.conv, 50).await.unwrap().len(), 2);
+
+    let out = retract_message(&w.pool, "chan", "ref-1", "m-1").await.unwrap();
+    assert!(matches!(out, RetractOutcome::Tombstoned { blobs_deleted: 1, .. }), "only the unshared blob is deleted: {out:?}");
+    assert!(matches!(attachment_handle::resolve(&w.pool, w.conv, &h_only).await, Err(attachment_handle::ResolveError::NotFound)));
+    let left = attachment_handle::list(&w.pool, w.conv, 50).await.unwrap();
+    assert_eq!(left.iter().map(|s| s.handle.clone()).collect::<Vec<_>>(), vec![h_shared.clone()]);
+    assert!(attachment_handle::resolve(&w.pool, w.conv, &h_shared).await.is_ok(), "m-2 still carries the shared blob");
+    let bytes = kubeclaw_store::attachment::fetch_blob_bytes(&w.pool, "chan", &only).await.unwrap();
+    assert!(bytes.is_none(), "the bytes are gone, not just unreachable");
+}
+
+/// A summary covering the retracted message is deleted, and the next turn's prompt neither contains the summary nor the text.
+#[tokio::test]
+async fn a_retraction_deletes_the_summary_that_covered_the_message_and_the_next_turn_runs_without_it() {
+    let w = world().await;
+    let sink = Arc::new(RecordingSink::default());
+    let llm = Arc::new(FakeLlm::scripted(replies(2)));
+    let deps = turn_deps(&w.pool, llm.clone(), sink.clone());
+    run(&deps, turn_ctx(&w, "t-1", Some("m-1")), "SECRET-SUM-77").await;
+    let last: i64 = sqlx::query_scalar("SELECT max(id) FROM message WHERE conversation_id = $1").bind(w.conv.0).fetch_one(&w.pool).await.unwrap();
+    assert!(insert_summary_if_newer(&w.pool, w.conv, "SUMMARY mentions SECRET-SUM-77", last, 1, &[], 0).await.unwrap());
+    let out = retract_message(&w.pool, "chan", "ref-1", "m-1").await.unwrap();
+    assert!(matches!(out, RetractOutcome::Tombstoned { summaries_deleted: 1, .. }), "{out:?}");
+    run(&deps, turn_ctx(&w, "t-2", Some("m-2")), "next").await;
+    let prompt = serde_json::to_string(&llm.requests().last().unwrap().messages).unwrap();
+    assert!(!prompt.contains("SECRET-SUM-77") && !prompt.contains("SUMMARY"), "neither the text nor the summary that quoted it: {prompt}");
+    assert!(prompt.contains("[message retracted by the sender]"));
+}
+
+/// Holds the FIRST model call open so a retraction can land while the turn is running.
+struct GateFirstCall {
+    inner: FakeLlm,
+    entered: mpsc::UnboundedSender<()>,
+    release: Arc<tokio::sync::Semaphore>,
+    first: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for GateFirstCall {
+    async fn complete(&self, req: CompletionRequest) -> anyhow::Result<CompletionStream> {
+        if self.first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let _ = self.entered.send(());
+            self.release.acquire().await.unwrap().forget();
+        }
+        self.inner.complete(req).await
+    }
+}
+
+/// Spec 17 (accepted limit), pinned so a change is deliberate: a retraction landing while the turn that read the message is
+/// running does not change THAT turn (it already holds the text) and does not fail it; the next turn sees the placeholder.
+#[tokio::test]
+async fn a_retraction_during_a_running_turn_leaves_that_turn_alone_and_hides_the_message_from_the_next() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db_with(sqlx::postgres::PgPoolOptions::new().max_connections(8)).await;
+    insert_session_channel(&pool, "chan-s", "none").await;
+    link_identity(&pool, "chan-s", "alice-native").await;
+    let (entered_tx, mut entered) = mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let llm = Arc::new(GateFirstCall {
+        inner: FakeLlm::scripted(replies(2)),
+        entered: entered_tx,
+        release: release.clone(),
+        first: std::sync::atomic::AtomicBool::new(true),
+    });
+    let (_deps, _reg, addr) = spawn_server(pool.clone(), llm.clone(), |_| {}).await;
+    let mut s = connect(addr, "chan-s").await;
+    s.send_inbound(inbound("conv-f", "k1", "m-1", 1, "SECRET-FLIGHT")).await;
+    tokio::time::timeout(Duration::from_secs(10), entered.recv()).await.expect("the model call started").unwrap();
+    s.send_retraction("conv-f", "m-1").await;
+    eventually("tombstoned while the turn runs", || async { row(&pool, "conv-f", "m-1").await == Some((serde_json::json!(""), true)) }).await;
+    release.add_permits(1);
+    let end = s.end().await;
+    assert!(end.error.is_none(), "the in-flight turn is not failed by a retraction: {end:?}");
+    let first_prompt = serde_json::to_string(&llm.inner.requests()[0].messages).unwrap();
+    assert!(first_prompt.contains("SECRET-FLIGHT"), "the running turn already read the text (accepted limit, spec 17)");
+    // the assistant reply row was stored normally
+    let roles: Vec<String> = sqlx::query_scalar("SELECT m.role FROM message m JOIN conversation c ON c.id = m.conversation_id WHERE c.conversation_ref = 'conv-f' ORDER BY m.id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(roles, vec!["user", "assistant"]);
+    s.send_inbound(inbound("conv-f", "k2", "m-2", 1, "again")).await;
+    assert!(s.end().await.error.is_none());
+    let second = serde_json::to_string(&llm.inner.requests()[1].messages).unwrap();
+    assert!(second.contains("[message retracted by the sender]") && !second.contains("SECRET-FLIGHT"), "{second}");
+}
+
+/// Replaying the same retraction is harmless: the second finds no non-retracted row and records a pending row that the sweep
+/// purges after 24 h (it could only tombstone a LATER message that reuses the same id within 24 h; adapters must not reuse ids, docs say so).
+#[tokio::test]
+async fn a_replayed_retraction_changes_nothing_further() {
+    let (pool, _g, _deps, mut s, _llm) = session_world(1, "none").await;
+    s.send_inbound(inbound("conv-rp", "k1", "m-1", 1, "SECRET-RP")).await;
+    assert!(s.end().await.error.is_none());
+    s.send_retraction("conv-rp", "m-1").await;
+    eventually("first retraction applied", || async { row(&pool, "conv-rp", "m-1").await == Some((serde_json::json!(""), true)) }).await;
+    let epoch_after_first: i32 = sqlx::query_scalar("SELECT retraction_epoch FROM conversation WHERE conversation_ref = 'conv-rp'").fetch_one(&pool).await.unwrap();
+    s.send_retraction("conv-rp", "m-1").await;
+    eventually("second retraction parked", || async { audit_reasons(&pool).await == vec!["message_retracted", "retraction_pending"] }).await;
+    let epoch_after_second: i32 = sqlx::query_scalar("SELECT retraction_epoch FROM conversation WHERE conversation_ref = 'conv-rp'").fetch_one(&pool).await.unwrap();
+    assert_eq!(epoch_after_second, epoch_after_first, "a parked replay does not bump the epoch");
+    assert_eq!(row(&pool, "conv-rp", "m-1").await, Some((serde_json::json!(""), true)));
+}
+
+/// Spec A26 (the channel is `adapter_attested`: an unverified channel's ceiling would stop the guard from being called at all): the conversation kind is recorded at `run_accepted`, BEFORE the guards run. A FIRST message that an `on_turn_pre`
+/// guard denies therefore still leaves `conversation.kind` set (the claim for the conversation is not lost to a veto), while no
+/// message row is persisted and the model never runs.
+#[tokio::test]
+async fn a_first_message_denied_by_an_on_turn_pre_guard_still_records_the_conversation_kind() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db_with(sqlx::postgres::PgPoolOptions::new().max_connections(8)).await;
+    insert_session_channel(&pool, "chan-s", "adapter_attested").await;
+    let user = link_identity(&pool, "chan-s", "alice-native").await;
+    common::seed_capability(&pool, "ga", "http://ga.test/mcp", &["kubeclaw.on_turn_pre"]).await;
+    common::grant_both(&pool, &PrincipalId(user), "chan-s", "capability:ga").await;
+    // the channel is not strongly verified, so its ceiling role must also reach the guard
+    sqlx::query("INSERT INTO role_permission (role_id, verb, resource) SELECT id, 'invoke', 'capability:ga' FROM role WHERE name = 'attested-ceiling'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let guard = FakeCapability::new(vec![], HashMap::new()).with_endpoint_answer(
+        "http://ga.test/mcp",
+        "kubeclaw.on_turn_pre",
+        kubeclaw_coordinator::CallResult { content: serde_json::json!([]), is_error: false },
+        Some(serde_json::json!({"kubeclaw/verdict": "deny", "kubeclaw/user_message": "no"})),
+    );
+    let llm = Arc::new(FakeLlm::scripted(replies(1)));
+    let guard = Arc::new(guard);
+    let (_deps, _reg, addr) = spawn_server(pool.clone(), llm.clone(), |d| {
+        d.capabilities = guard;
+        d.keyring = Some(KeyRing::generate("rich")); // the guard call mints an identity token
+    })
+    .await;
+    let mut s = connect(addr, "chan-s").await;
+    s.send_inbound(inbound("conv-deny", "k1", "m-1", 1, "VETO-ME")).await;
+    let end = s.end().await;
+    assert_eq!(end.error.as_ref().map(|e| e.message.as_str()), Some("ga: no"), "control: the guard really denied the turn: {end:?}");
+    assert!(llm.requests().is_empty(), "the model never ran");
+    assert_eq!(user_native_id(&pool, "conv-deny").await, Vec::<Option<String>>::new(), "nothing persisted for the vetoed message");
+    assert_eq!(kind_of(&pool, "conv-deny").await, Some(Some(1)), "kind recorded at run_accepted, before the guard");
 }

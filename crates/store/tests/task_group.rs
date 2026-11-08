@@ -858,3 +858,122 @@ async fn an_erase_holding_the_conversation_lock_cannot_deadlock_the_flip() {
     let msgs: i64 = sqlx::query_scalar("SELECT count(*) FROM message").fetch_one(&w.pool).await.unwrap();
     assert_eq!(msgs, 0);
 }
+
+// ---------- retraction interactions (gap 7, Task 14) ----------
+
+/// Blocks (bounded) until at least `n` backends of this database wait on a lock (the pattern of `retraction_locking.rs`).
+async fn wait_blocked(pool: &PgPool, n: i64) {
+    for _ in 0..500 {
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND pid <> pg_backend_pid() AND datname = current_database()",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if blocked >= n {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("fewer than {n} backends ever blocked on a lock");
+}
+
+/// Spec 5b / A1 with the REAL functions, deterministic: the injection is paused right after its `conversation FOR SHARE` (its
+/// first member's task row is held), the matched-pending persist then runs while sharing that member's output blob, and the
+/// pause is released. Under the specified order (pending consumed, conversation FOR UPDATE, only THEN insert and blob lock) the
+/// persist waits for the conversation holding no blob, the injection binds the blob and commits, the persist finishes. Under the
+/// forbidden order (insert + blob lock first) the persist holds the blob while it waits for the conversation, the injection then
+/// wants that blob: a 40P01 (the wrong-order control lives in `retraction_locking.rs`).
+#[tokio::test]
+async fn persist_matching_pending_vs_inject_group_results_on_a_shared_blob_does_not_deadlock() {
+    use kubeclaw_store::conversation::{append_user_row, retract_message, NewUserRow, RetractOutcome};
+    use std::time::Duration;
+    use tokio::time::timeout;
+    let w = world().await;
+    let (a, sha_a) = job_with_output(&w, b"shared report").await;
+    let b = pending_job(&w, "scan").await; // a group needs at least 2 members (GROUP_MIN_TASKS); the second has no output
+    let ids = [a, b];
+    let g = joined(&w, &ids).await;
+    task_group::mark_ready_groups(&w.pool, 20).await.unwrap();
+    assert_eq!(retract_message(&w.pool, "chan-1", "c1", "n1").await.unwrap(), RetractOutcome::Pending);
+
+    // pause the injection after its conversation FOR SHARE: it blocks on its first statement over the member's task row
+    let mut hold = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM task WHERE id = $1 FOR UPDATE").bind(a.0).fetch_one(&mut *hold).await.unwrap();
+    let (asst, tools) = contents(&ids);
+    let (pool, conv, sha) = (w.pool.clone(), w.conv, sha_a.clone());
+    let inject = tokio::spawn(async move {
+        let members = vec![(a, Some(OutputFlip { sha256: &sha, bind: true })), (b, None)];
+        task_group::inject_group_results(&pool, g, conv, &members, &[sha.clone()], &asst, &tools).await
+    });
+    wait_blocked(&w.pool, 1).await;
+    assert!(!inject.is_finished(), "precondition: the injection holds the conversation FOR SHARE and waits for the task row");
+
+    let (pool, shas) = (w.pool.clone(), vec![sha_a.clone()]);
+    let content = json!([{"type": "text", "text": "report?"}, {"type": "kubeclaw_attachment", "sha256": sha_a, "mime": "text/plain", "size": 13}]);
+    let persist = tokio::spawn(async move {
+        append_user_row(
+            &pool,
+            NewUserRow {
+                conversation: conv,
+                instance: "chan-1",
+                conversation_ref: "c1",
+                content: &content,
+                attachment_shas: &shas,
+                native_identity: None,
+                native_message_id: Some("n1"),
+            },
+        )
+        .await
+    });
+    wait_blocked(&w.pool, 2).await;
+    assert!(!persist.is_finished(), "the persist consumed the pending row and waits for conversation FOR UPDATE, holding no blob lock");
+
+    hold.commit().await.unwrap();
+    let outcome = timeout(Duration::from_secs(20), inject).await.expect("the injection must finish (no deadlock)").unwrap().unwrap();
+    assert!(matches!(outcome, InjectOutcome::Injected { .. }), "{outcome:?}");
+    let user_id = timeout(Duration::from_secs(20), persist).await.expect("the persist must finish (no deadlock)").unwrap().unwrap();
+
+    let (content, retracted): (serde_json::Value, bool) =
+        sqlx::query_as("SELECT content, retracted_at IS NOT NULL FROM message WHERE id = $1").bind(user_id).fetch_one(&w.pool).await.unwrap();
+    assert_eq!((content, retracted), (json!(""), true), "stored already tombstoned");
+    let bound: Vec<(String, String)> =
+        sqlx::query_as("SELECT m.role, ma.sha256 FROM message_attachment ma JOIN message m ON m.id = ma.message_id").fetch_all(&w.pool).await.unwrap();
+    assert_eq!(bound, vec![("assistant".to_string(), sha_a.clone())], "only the injection's binding remains");
+    let blob: i64 = sqlx::query_scalar("SELECT count(*) FROM blob WHERE sha256 = $1").bind(&sha_a).fetch_one(&w.pool).await.unwrap();
+    assert_eq!(blob, 1, "the blob survives: the assistant row still references it");
+}
+
+/// Spec 7.4: the rows a group injection writes (one assistant row with N tool_use blocks, one tool row per result, an output blob bound
+/// to the assistant row) are never retraction targets, even if an adapter-supplied id collides with them. A retraction naming such an
+/// id parks as pending and changes nothing. RED if `retract_message` stops filtering on `role = 'user'`.
+#[tokio::test]
+async fn group_injection_rows_are_never_retraction_targets() {
+    use kubeclaw_store::conversation::{retract_message, RetractOutcome};
+    let w = world().await;
+    let (a, sha_a) = job_with_output(&w, b"group report").await;
+    let b = pending_job(&w, "scan").await;
+    let ids = [a, b];
+    let g = joined(&w, &ids).await;
+    task_group::mark_ready_groups(&w.pool, 20).await.unwrap();
+    let (asst, tools) = contents(&ids);
+    let members = vec![(a, Some(OutputFlip { sha256: &sha_a, bind: true })), (b, None)];
+    let InjectOutcome::Injected { .. } =
+        task_group::inject_group_results(&w.pool, g, w.conv, &members, &[sha_a.clone()], &asst, &tools).await.unwrap()
+    else {
+        panic!("expected Injected")
+    };
+    // simulate an id collision: the injected rows carry the id a (hostile or buggy) adapter later retracts
+    sqlx::query("UPDATE message SET native_message_id = 'grp-n' WHERE conversation_id = $1 AND role IN ('assistant', 'tool')")
+        .bind(w.conv.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(retract_message(&w.pool, "chan-1", "c1", "grp-n").await.unwrap(), RetractOutcome::Pending, "no USER row matches");
+    let retracted: i64 = sqlx::query_scalar("SELECT count(*) FROM message WHERE retracted_at IS NOT NULL").fetch_one(&w.pool).await.unwrap();
+    assert_eq!(retracted, 0, "no assistant or tool row was tombstoned");
+    let bound: i64 = sqlx::query_scalar("SELECT count(*) FROM message_attachment").fetch_one(&w.pool).await.unwrap();
+    assert_eq!(bound, 1, "the output blob stays bound to the assistant row");
+    let epoch: i32 = sqlx::query_scalar("SELECT retraction_epoch FROM conversation WHERE id = $1").bind(w.conv.0).fetch_one(&w.pool).await.unwrap();
+    assert_eq!(epoch, 0, "nothing was tombstoned, so the epoch did not move");
+}
