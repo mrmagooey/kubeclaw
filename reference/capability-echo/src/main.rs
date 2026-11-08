@@ -717,6 +717,16 @@ fn slash_tools_list() -> Value {
                 "inputSchema": {"type":"object","properties":{"handle":{"type":"string"}},"required":["handle"]}
             },
             {
+                "name": "sleep",
+                "description": "Waits `ms` milliseconds (an async sleep, so concurrent calls overlap in this one process) and returns {\"start_ms\":<u64>,\"end_ms\":<u64>}, the wall clock in ms since the Unix epoch at entry and at exit. A vehicle for parallel tool calls (docs/specs/2026-11-08-v2-parallel-tool-calls.md 12.2).",
+                "inputSchema": {"type": "object", "properties": {"ms": {"type": "integer", "minimum": 0, "maximum": 10000}}, "required": ["ms"]}
+            },
+            {
+                "name": "sleep_serial",
+                "description": "Exactly `sleep` under another name, so a batch can hold a timestamped call the capability's parallel_tools does not list.",
+                "inputSchema": {"type": "object", "properties": {"ms": {"type": "integer", "minimum": 0, "maximum": 10000}}, "required": ["ms"]}
+            },
+            {
                 "name": "whoami",
                 "description": "Returns, as JSON, the principal claims this call's identity token carried (whatever this capability's manifest declared and the channel allowed).",
                 "inputSchema": {"type": "object"}
@@ -1106,6 +1116,28 @@ async fn embed(state: &AppState, delegation: Option<String>, arguments: &Value) 
     })
 }
 
+/// The largest `ms` a `sleep` call accepts.
+const MAX_SLEEP_MS: u64 = 10_000;
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// `sleep` and `sleep_serial` (the same behaviour under two names): waits `ms` with an ASYNC sleep, never a blocking one, so concurrent
+/// calls overlap in this process, and reports the wall clock at entry and exit as compact JSON with exactly those two integer members.
+/// A missing, non-integer or out-of-range `ms` is an `isError` result.
+async fn sleep_tool(arguments: &Value) -> Value {
+    let Some(ms) = arguments.get("ms").and_then(Value::as_u64).filter(|m| *m <= MAX_SLEEP_MS) else {
+        return error_result(format!("ms is required: an integer from 0 to {MAX_SLEEP_MS}"));
+    };
+    let start_ms = unix_ms();
+    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+    let end_ms = unix_ms();
+    json!({"content": [{"type": "text", "text": format!("{{\"start_ms\":{start_ms},\"end_ms\":{end_ms}}}")}], "isError": false})
+}
+
 /// `fetch_attachment`: GETs the gateway's `/v1/attachments/:handle` with this call's delegation and reports what arrived
 /// (`fetched <content-type> <len> sha256=<hex>`). A vehicle for the interface only: no parsing, no summarising.
 async fn fetch_attachment(state: &AppState, delegation: Option<String>, arguments: &Value) -> Value {
@@ -1290,6 +1322,11 @@ async fn mcp_handler(
                 jsonrpc_result(id, events_result(&LIFECYCLE_LOG)),
             );
         }
+    }
+
+    if method == "tools/call" && (tool == "sleep" || tool == "sleep_serial") {
+        let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
+        return reply(StatusCode::OK, None, jsonrpc_result(id, sleep_tool(&arguments).await));
     }
 
     if method == "tools/call" && (tool == "embed" || tool == "chat" || tool == "fetch_attachment") {
@@ -1977,6 +2014,46 @@ mod tests {
     }
 
     #[test]
+    fn tools_list_offers_sleep_and_sleep_serial_with_a_bounded_ms() {
+        let list = tools_list_result();
+        for name in ["sleep", "sleep_serial"] {
+            let t = list["tools"].as_array().unwrap().iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("{name} is listed"));
+            assert_eq!(t["inputSchema"]["properties"]["ms"], json!({"type": "integer", "minimum": 0, "maximum": 10000}));
+            assert_eq!(t["inputSchema"]["required"], json!(["ms"]));
+        }
+    }
+
+    fn sleep_span(r: &Value) -> (u64, u64) {
+        assert_eq!(r["isError"], false, "{r}");
+        let text = r["content"][0]["text"].as_str().unwrap();
+        let v: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(v.as_object().unwrap().len(), 2, "exactly start_ms and end_ms: {text}");
+        assert!(!text.contains(' '), "compact JSON: {text}");
+        (v["start_ms"].as_u64().unwrap(), v["end_ms"].as_u64().unwrap())
+    }
+
+    #[tokio::test]
+    async fn sleep_reports_its_span_and_two_concurrent_calls_overlap() {
+        let args = json!({"ms": 200});
+        let (a, b) = tokio::join!(sleep_tool(&args), sleep_tool(&args));
+        let ((sa, ea), (sb, eb)) = (sleep_span(&a), sleep_span(&b));
+        assert!(ea - sa >= 200 && eb - sb >= 200, "each call waited its ms: {sa}..{ea} {sb}..{eb}");
+        assert!(sa.max(sb) < ea.min(eb), "the two spans overlap (an async sleep, not a blocking one): {sa}..{ea} {sb}..{eb}");
+        // zero is allowed
+        let (s, e) = sleep_span(&sleep_tool(&json!({"ms": 0})).await);
+        assert!(e >= s);
+    }
+
+    #[tokio::test]
+    async fn sleep_refuses_a_missing_non_integer_or_out_of_range_ms() {
+        for bad in [json!({}), json!({"ms": 1.5}), json!({"ms": -1}), json!({"ms": "5"}), json!({"ms": 10001}), json!({"ms": null}), json!(null)] {
+            let r = sleep_tool(&bad).await;
+            assert_eq!(r["isError"], true, "{bad}: {r}");
+            assert!(r["content"][0]["text"].as_str().unwrap().contains("ms is required"), "{bad}");
+        }
+    }
+
+    #[test]
     fn tools_list_offers_rich() {
         let names: Vec<String> = tools_list_result()["tools"]
             .as_array()
@@ -2535,6 +2612,26 @@ mod tests {
     fn call_echo() -> Value {
         json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                "params": {"name": "echo", "arguments": {"text": "hi"}}})
+    }
+
+    #[tokio::test]
+    async fn sleep_serial_matches_sleep() {
+        let (state, token) = strict_state();
+        let sid = open_session(&state, &token).await;
+        assert_eq!(mark_initialized(&state, &token, &sid).await, StatusCode::ACCEPTED);
+        for tool in ["sleep", "sleep_serial"] {
+            let req = json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                             "params": {"name": tool, "arguments": {"ms": 5}}});
+            let (st, _, body) = rpc(&state, &token, Some(&sid), req).await;
+            assert_eq!(st, StatusCode::OK, "{tool}");
+            let (s, e) = sleep_span(&body["result"]);
+            assert!(e >= s && e - s >= 5, "{tool}: {s}..{e}");
+        }
+        // ms = 10000 is the ceiling and 10001 is refused (not run at 10000: it would wait ten seconds)
+        let (st, _, body) = rpc(&state, &token, Some(&sid), json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": {"name": "sleep_serial", "arguments": {"ms": 10001}}})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["result"]["isError"], true);
     }
 
     #[tokio::test]

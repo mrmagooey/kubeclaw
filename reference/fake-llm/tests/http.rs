@@ -307,3 +307,53 @@ async fn cut_at_limit_streams_a_max_tokens_stop_and_the_call_recorder_keeps_max_
     assert_eq!(v["calls"][0]["max_tokens"], 3000, "the recorded limit");
     assert!(v["calls"][1]["max_tokens"].is_null(), "absent when the request had none (control)");
 }
+
+/// docs/specs/2026-11-08-v2-parallel-tool-calls.md 12.1: `CALL_TOOLS:` over HTTP, non-streaming and streaming.
+#[tokio::test]
+async fn call_tools_returns_one_tool_use_block_per_element_over_both_wire_shapes() {
+    let directive = r#"CALL_TOOLS:[{"name":"echo__sleep","input":{"ms":40}},{"name":"echo__sleep_serial","input":{"ms":1}}]"#;
+    let post = |stream: bool| {
+        let body = serde_json::json!({"stream": stream, "messages": [{"role": "user", "content": directive}]});
+        Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let resp = app().oneshot(post(false)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(v["stop_reason"], "tool_use");
+    let blocks = v["content"].as_array().unwrap();
+    assert_eq!(blocks.len(), 2);
+    assert_eq!((blocks[0]["id"].as_str(), blocks[0]["name"].as_str()), (Some("toolu_fake_01"), Some("echo__sleep")));
+    assert_eq!((blocks[1]["id"].as_str(), blocks[1]["input"]["ms"].as_u64()), (Some("toolu_fake_02"), Some(1)));
+
+    let resp = app().oneshot(post(true)).await.unwrap();
+    let text = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    let starts: Vec<serde_json::Value> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|d| serde_json::from_str::<serde_json::Value>(d).ok())
+        .filter(|v| v["type"] == "content_block_start")
+        .collect();
+    assert_eq!(starts.iter().map(|s| s["index"].as_u64().unwrap()).collect::<Vec<_>>(), vec![0, 1], "{text}");
+    assert_eq!(text.matches("event: content_block_stop").count(), 2, "one stop per block: {text}");
+    assert!(text.contains("\"stop_reason\":\"tool_use\""), "{text}");
+    assert!(input_json_delta_fragments(&text).len() >= 4, "each call's arguments are fragmented: {text}");
+}
+
+#[tokio::test]
+async fn a_malformed_call_tools_directive_is_rejected_with_400() {
+    for directive in ["CALL_TOOLS:[]", "CALL_TOOLS:nope", r#"CALL_TOOLS:[{"name":"t"}]"#] {
+        let body = serde_json::json!({"stream": false, "messages": [{"role": "user", "content": directive}]});
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        assert_eq!(app().oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST, "{directive}");
+    }
+}
