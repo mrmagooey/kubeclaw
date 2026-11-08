@@ -1369,3 +1369,112 @@ async fn a_tool_job_identity_audience_is_prefixed_so_a_same_named_capability_rej
         .verify_identity(&tok, "echo")
         .is_err());
 }
+
+// ---------- conversation_kind through the real turn loop ----------
+
+async fn set_kind(w: &World, conv: kubeclaw_store::conversation::ConversationId, raw: i32) {
+    kubeclaw_store::conversation::record_kind(&w.pool, conv, raw).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_memory_style_capability_sees_direct_in_a_dm_and_group_in_a_group() {
+    let w = world("oidc_jwt").await;
+    let u = user(&w.pool, "ursula", None, "chan-ic", &["mem"], &[]).await;
+    register_capability(&w.pool, "mem", &[], Some(serde_json::json!({"conversation_kind": true}))).await;
+    for (thread, raw, turn) in [("dm-1", 1, "turn-dm"), ("room-1", 2, "turn-room")] {
+        let c = ctx(&w, u, thread, turn).await;
+        set_kind(&w, c.conversation, raw).await;
+        run_turn(&deps(&w, call_script(&["mem"]), DEFAULT_IDENTITY_TOKEN_MAX_BYTES), c, Some("go".into()), vec![]).await.unwrap();
+    }
+    let kinds: Vec<Option<String>> = call_claims(&w, "mem", "echo").into_iter().map(|c| c.conversation_kind).collect();
+    assert_eq!(kinds, vec![Some("direct".to_string()), Some("group".to_string())]);
+    // a kind-only declaration discloses nothing about the user
+    let c = &call_claims(&w, "mem", "echo")[0];
+    assert_eq!((c.username.clone(), c.email.clone(), c.groups.clone()), (None, None, None));
+}
+
+#[tokio::test]
+async fn an_undeclared_capability_receives_no_conversation_kind() {
+    let w = world("oidc_jwt").await;
+    let u = user(&w.pool, "ursula", None, "chan-ic", &["plain"], &[]).await;
+    register_capability(&w.pool, "plain", &[], None).await;
+    let c = ctx(&w, u, "dm-1", "turn-1").await;
+    set_kind(&w, c.conversation, 1).await;
+    run_turn(&deps(&w, call_script(&["plain"]), DEFAULT_IDENTITY_TOKEN_MAX_BYTES), c, Some("go".into()), vec![]).await.unwrap();
+    assert_eq!(call_claims(&w, "plain", "echo")[0].conversation_kind, None, "opt-in: nothing declared, nothing sent");
+}
+
+/// Scheduled and task-result turns of a conversation read the STORED kind: a group stays "group", and a DM now reads "direct"
+/// (before this change the capability could not know either way).
+#[tokio::test]
+async fn a_scheduled_turn_reads_the_stored_kind_of_its_conversation() {
+    let w = world("oidc_jwt").await;
+    let u = user(&w.pool, "ursula", None, "chan-ic", &["mem"], &[]).await;
+    register_capability(&w.pool, "mem", &[], Some(serde_json::json!({"conversation_kind": true}))).await;
+    for (thread, raw, turn) in [("sched-group", 2, "turn-g"), ("sched-dm", 1, "turn-d")] {
+        let mut c = ctx(&w, u, thread, turn).await;
+        c.kind = kubeclaw_coordinator::turn::TurnKind::Scheduled;
+        set_kind(&w, c.conversation, raw).await;
+        run_turn(&deps(&w, call_script(&["mem"]), DEFAULT_IDENTITY_TOKEN_MAX_BYTES), c, Some("go".into()), vec![]).await.unwrap();
+    }
+    let kinds: Vec<Option<String>> = call_claims(&w, "mem", "echo").into_iter().map(|c| c.conversation_kind).collect();
+    assert_eq!(kinds, vec![Some("group".to_string()), Some("direct".to_string())]);
+}
+
+#[tokio::test]
+async fn a_hook_and_a_tool_job_carry_the_claim_when_declared() {
+    let w = world("oidc_jwt").await;
+    let u = user(&w.pool, "ursula", None, "chan-ic", &["hooky"], &[]).await;
+    register_capability(&w.pool, "hooky", &["kubeclaw/on_turn_pre"], Some(serde_json::json!({"conversation_kind": true}))).await;
+    register_tool(&w.pool, "kind_tool", 40, Some(serde_json::json!({"conversation_kind": true}))).await;
+    register_tool(&w.pool, "plain_tool", 40, None).await;
+    grant_tool(&w.pool, u, "chan-ic", "kind_tool").await;
+    grant_tool(&w.pool, u, "chan-ic", "plain_tool").await;
+    let c = ctx(&w, u, "dm-1", "turn-1").await;
+    set_kind(&w, c.conversation, 1).await;
+    // the hook (a different TurnContext on the same conversation)
+    let hook_ctx = ctx(&w, u, "dm-1", "turn-hook").await;
+    run_hooks(
+        &deps(&w, vec![], DEFAULT_IDENTITY_TOKEN_MAX_BYTES),
+        &hook_ctx,
+        HookKind::OnTurnPre,
+        serde_json::json!({}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(call_claims(&w, "hooky", "kubeclaw/on_turn_pre")[0].conversation_kind.as_deref(), Some("direct"));
+    // the tool Job: a kind-ONLY declaration is non-empty, so the Job is handed an identity (positive control: plain_tool gets none)
+    let mut canned = HashMap::new();
+    canned.insert("kind_tool".to_string(), ok_job());
+    canned.insert("plain_tool".to_string(), ok_job());
+    let jobs = Arc::new(FakeJobRunner::new(canned));
+    let mut d = deps(&w, tool_script(&["kind_tool", "plain_tool"]), DEFAULT_IDENTITY_TOKEN_MAX_BYTES);
+    d.jobs = jobs.clone();
+    run_turn(&d, c, Some("go".into()), vec![]).await.unwrap();
+    assert_eq!(jobs.identities_for("plain_tool"), vec![None]);
+    let tok = jobs.identities_for("kind_tool")[0].clone().expect("a kind-only declaration mints for a tool Job");
+    let claims = w.ring.verifying_only().verify_identity(&tok, "tool:kind_tool").unwrap();
+    assert_eq!(claims.conversation_kind.as_deref(), Some("direct"));
+    assert_eq!((claims.username, claims.email, claims.groups), (None, None, None));
+}
+
+/// D7 again: tool-LISTING tokens carry no claims, `conversation_kind` included.
+#[tokio::test]
+async fn listing_tokens_carry_no_conversation_kind_but_the_call_token_does() {
+    let w = world("oidc_jwt").await;
+    let u = user(&w.pool, "ursula", None, "chan-ic", &["mem"], &[]).await;
+    register_capability(&w.pool, "mem", &[], Some(serde_json::json!({"conversation_kind": true}))).await;
+    let c = ctx(&w, u, "dm-1", "turn-1").await;
+    set_kind(&w, c.conversation, 1).await;
+    run_turn(&deps(&w, call_script(&["mem"]), DEFAULT_IDENTITY_TOKEN_MAX_BYTES), c, Some("go".into()), vec![]).await.unwrap();
+    let listing: Vec<IdentityClaims> = w
+        .fake
+        .calls()
+        .into_iter()
+        .filter(|(_, _, t)| t.is_empty())
+        .map(|(_, token, _)| w.ring.verifying_only().verify_identity(&token, "mem").unwrap())
+        .collect();
+    assert!(!listing.is_empty(), "the turn listed the capability's tools");
+    assert!(listing.iter().all(|c| c.conversation_kind.is_none()), "{listing:?}");
+    assert_eq!(call_claims(&w, "mem", "echo")[0].conversation_kind.as_deref(), Some("direct"), "positive control");
+}

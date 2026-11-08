@@ -4,6 +4,7 @@
 //! database, signs, enforces the byte budget and logs the claim NAMES. Every
 //! claim-carrying mint site (capability call, hook, gateway callee, tool Job)
 //! goes through it; tool-LISTING tokens deliberately do not (D7).
+//! When `conversation_kind` is declared the mint also reads `conversation.kind` (spec 4.3); `principal_claims` stays pure.
 //! `WorkloadIdentityRequest.purpose` is `None` for every site above; only a task-completion
 //! delivery (`kubeclaw_broker::TASK_EVENT_PURPOSE`) sets it, and then the token carries a `purpose` member.
 
@@ -176,6 +177,41 @@ pub fn channel_claims_for(trust: kubeclaw_policy::ChannelTrust) -> (bool, &'stat
     )
 }
 
+/// The two values of the `conversation_kind` claim. Only these are ever emitted.
+pub const CONVERSATION_KIND_DIRECT: &str = "direct";
+pub const CONVERSATION_KIND_GROUP: &str = "group";
+
+/// What the claim says about the conversation (spec 4.3, D4): `"direct"` ONLY when the stored kind is 1. A NULL kind (pre-migration
+/// row), 2, no conversation row, service mode and an empty ref are all `"group"`. A lookup error is an `Internal` error (no token):
+/// never a fallback to `"direct"`, and never a silent `"group"` that would hide an outage from the operator.
+async fn conversation_kind_claim(
+    pool: &PgPool,
+    context: ClaimsContext<'_>,
+    conversation_ref: &str,
+) -> Result<&'static str, ClaimsMintError> {
+    let ClaimsContext::Channel(instance) = context else {
+        return Ok(CONVERSATION_KIND_GROUP);
+    };
+    if conversation_ref.is_empty() {
+        return Ok(CONVERSATION_KIND_GROUP);
+    }
+    let kind: Option<Option<i16>> = sqlx::query_scalar(
+        "SELECT kind FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $2",
+    )
+    .bind(instance)
+    .bind(conversation_ref)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| {
+        ClaimsMintError::Internal(anyhow::Error::new(e).context("conversation kind lookup failed"))
+    })?;
+    Ok(if kind.flatten() == Some(1) {
+        CONVERSATION_KIND_DIRECT
+    } else {
+        CONVERSATION_KIND_GROUP
+    })
+}
+
 /// The one claim-carrying mint (spec §4.2). Reads the database on EVERY call (D9, never
 /// cached): the channel's verification in `ClaimsContext::Channel`, and the
 /// principal's attributes only when the declaration names username, email or groups.
@@ -217,6 +253,15 @@ pub async fn mint_workload_identity(
         channel_verified,
     );
     claims.channel_trust = channel_trust.map(str::to_string);
+    // After principal_claims() (which returns early on an unverified channel): the kind describes the conversation, not the
+    // principal, so it is disclosed on any channel (D5).
+    if declared.is_some_and(|d| d.conversation_kind) {
+        claims.conversation_kind = Some(
+            conversation_kind_claim(req.pool, req.context, req.conversation_ref)
+                .await?
+                .to_string(),
+        );
+    }
     let token = req
         .keyring
         .mint_identity_with_purpose(
