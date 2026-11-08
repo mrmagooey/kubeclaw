@@ -70,49 +70,46 @@ struct RestoreEcho {
     binary: std::path::PathBuf,
     addr: String,
     token: String,
-    /// `Some(None)` = confirmed absent (delete on drop); `Some(Some(m))` = put `m` back; `None` = the snapshot failed, restore nothing.
-    original: Option<Option<Value>>,
+    /// `None` = confirmed absent (delete on drop); `Some(m)` = put `m` back.
+    original: Option<Value>,
 }
 
 impl RestoreEcho {
-    fn snapshot(admin: &AdminSession) -> Self {
+    fn snapshot(admin: &AdminSession) -> Result<Self> {
         let original = match admin.json(&["registry", "get", "capability", "--name", "echo"]) {
             Ok(mut v) => {
                 if let Some(o) = v.as_object_mut() {
                     o.remove("health"); // served, not part of the manifest
                 }
-                Some(Some(v))
+                Some(v)
             }
-            Err(e) if format!("{e:#}").contains("not found:") => Some(None),
-            Err(e) => {
-                eprintln!("parallel_tool_calls: snapshot of echo's registration failed, it will not be restored: {e:#}");
-                None
-            }
+            Err(e) if format!("{e:#}").contains("not found:") => None,
+            Err(e) => bail!("snapshot of echo's registration failed; refusing to modify it without a way back: {e:#}"),
         };
-        RestoreEcho { binary: admin.binary.clone(), addr: admin.addr.clone(), token: admin.token.clone(), original }
+        Ok(RestoreEcho { binary: admin.binary.clone(), addr: admin.addr.clone(), token: admin.token.clone(), original })
     }
 }
 
 impl Drop for RestoreEcho {
     fn drop(&mut self) {
         let result = match &self.original {
-            None => return,
-            Some(Some(m)) => {
+            Some(m) => {
                 let file = temp_file("restore", &m.to_string());
                 let r = run_admin_cli(
                     &self.binary,
                     &self.addr,
                     &["registry", "put", "capability", "--file", file.to_str().unwrap(), "--token", &self.token],
                     None,
-                )
-                .map(|_| ());
+                );
                 let _ = std::fs::remove_file(&file);
                 r
             }
-            Some(None) => run_admin_cli(&self.binary, &self.addr, &["registry", "delete", "capability", "--name", "echo", "--token", &self.token], None).map(|_| ()),
+            None => run_admin_cli(&self.binary, &self.addr, &["registry", "delete", "capability", "--name", "echo", "--token", &self.token], None),
         };
-        if let Err(e) = result {
-            eprintln!("parallel_tool_calls: restoring echo's registration failed: {e:#}");
+        match result {
+            Ok((true, _, _)) => {}
+            Ok((false, _, stderr)) => eprintln!("parallel_tool_calls: RESTORING echo's registration was REJECTED, echo may be left modified: {stderr}"),
+            Err(e) => eprintln!("parallel_tool_calls: restoring echo's registration failed, echo may be left modified: {e:#}"),
         }
     }
 }
@@ -194,7 +191,7 @@ fn two_sleep_calls_overlap_only_when_the_capability_lists_the_tool() -> Result<(
     ensure_control_plane()?;
     echo_ready()?;
     let admin = admin_session("pt-admin-overlap", ADMIN_PASSWORD)?;
-    let _restore = RestoreEcho::snapshot(&admin);
+    let _restore = RestoreEcho::snapshot(&admin)?;
     let batch = directive(&[("echo__sleep", 4000), ("echo__sleep", 4000)]);
 
     let (adapter, _pf) = register(&admin, json!([]))?;
@@ -222,7 +219,7 @@ fn a_mixed_batch_serialises_around_the_barrier_and_keeps_call_order() -> Result<
     ensure_control_plane()?;
     echo_ready()?;
     let admin = admin_session("pt-admin-mixed", ADMIN_PASSWORD)?;
-    let _restore = RestoreEcho::snapshot(&admin);
+    let _restore = RestoreEcho::snapshot(&admin)?;
     let (adapter, _pf) = register(&admin, json!(["sleep"]))?;
     let conv = unique("pt-conv-mixed");
     adapter.say_done(USER, &conv, &directive(&[("echo__sleep", 1500), ("echo__sleep_serial", 1500), ("echo__sleep", 1500)]), &unique("k"))?;
