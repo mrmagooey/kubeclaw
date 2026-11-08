@@ -333,16 +333,17 @@ impl CapabilityClient for FakeCapability {
             .lock()
             .expect("FakeCapability args mutex poisoned")
             .push((endpoint.to_string(), arguments));
-        if let Some(d) = self.delays.get(endpoint) {
-            tokio::time::sleep(*d).await;
-        }
-        // dropped unfinished (the call's future was cancelled) each entry counts as `cancelled`
+        // The calls are "in flight" from here, so an endpoint delay below is spent INSIDE the window the rendezvous observes. Dropped
+        // unfinished (the call's future was cancelled) each entry counts as `cancelled`.
         let mut in_flight = Vec::new();
         for rv in self.rendezvous.get(tool).into_iter().flatten() {
             in_flight.push(rv.enter().await);
         }
         if let Some(gate) = self.waits.get(tool) {
             gate.wait().await;
+        }
+        if let Some(d) = self.delays.get(endpoint) {
+            tokio::time::sleep(*d).await;
         }
         self.ctxs
             .lock()

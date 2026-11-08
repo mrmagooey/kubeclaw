@@ -228,7 +228,7 @@ fn tracker() -> Arc<Rendezvous> {
 
 /// A call's wall time inside the fake, so calls that WRONGLY overlap do so inside the tracker's window. A mutant that ignores the
 /// schedule is thereby caught; a correct run never depends on it (it only widens a window that must stay empty).
-const SPREAD: Duration = Duration::from_millis(100);
+const SPREAD: Duration = Duration::from_millis(250);
 
 /// Makes the real result of `tool_use_id` unpersistable: a trigger refuses the one `tool` row that names it. The injected persist fault.
 async fn inject_persist_fault(pool: &PgPool, tool_use_id: &str) {
@@ -336,6 +336,7 @@ async fn parallel_safe_registry_tools_overlap_and_a_plain_one_is_a_barrier() {
         .with_rendezvous("plain", all.clone())
         .with_rendezvous("r1", pair.clone())
         .with_rendezvous("r2", pair.clone());
+    let jobs = ["r1", "r2", "plain"].iter().fold(jobs, |j, t| j.with_hold(t, SPREAD));
     let script = vec![batch(vec![call("c1", "r1", json!({})), call("c2", "r2", json!({})), call("c3", "plain", json!({}))]), done()];
     let w = world(script, echo_cap(&[]), jobs).await;
     run(&w).await.unwrap();

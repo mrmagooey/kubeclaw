@@ -116,6 +116,8 @@ pub struct FakeJobRunner {
     waits: HashMap<String, Arc<Gate>>,
     /// Per tool name: the gate opens right after `run` answered.
     opens: HashMap<String, Arc<Gate>>,
+    /// Per tool name: `run` stays in flight this long (after its rendezvous and gate) before it answers.
+    holds: HashMap<String, std::time::Duration>,
 }
 
 impl FakeJobRunner {
@@ -131,7 +133,15 @@ impl FakeJobRunner {
             rendezvous: HashMap::new(),
             waits: HashMap::new(),
             opens: HashMap::new(),
+            holds: HashMap::new(),
         }
+    }
+
+    /// `run` of `tool` stays in flight for `hold` before it answers: calls that wrongly overlap then do so inside the window a
+    /// rendezvous tracker observes. A correct schedule never depends on it.
+    pub fn with_hold(mut self, tool: &str, hold: std::time::Duration) -> Self {
+        self.holds.insert(tool.to_string(), hold);
+        self
     }
 
     /// `run` of `tool` registers with `rv` and waits until its target number of Jobs are in flight at once (or its timeout elapses).
@@ -316,6 +326,9 @@ impl JobRunner for FakeJobRunner {
         }
         if let Some(gate) = self.waits.get(&tool.name) {
             gate.wait().await;
+        }
+        if let Some(hold) = self.holds.get(&tool.name) {
+            tokio::time::sleep(*hold).await;
         }
         let answer = self.canned.get(&tool.name).cloned().ok_or_else(|| {
             anyhow::anyhow!("FakeJobRunner: no canned result for tool '{}'", tool.name)
