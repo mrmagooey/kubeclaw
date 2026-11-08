@@ -896,11 +896,11 @@ async fn the_deadline_mid_run_reconciles() {
 #[tokio::test]
 async fn cancel_keeps_a_persisted_result_and_reconciles_the_rest() {
     const RES: &str = "kubeclaw.on_tool_result";
-    let (done_a, done_c, guard) = (tracker(), tracker(), tracker());
+    let (done_a, done_c, guard, rvb) = (tracker(), tracker(), tracker(), rv(1));
     let held = Arc::new(Gate::new());
     let cap = echo_cap(&["a", "b", "c"])
         .with_rendezvous("a", done_a.clone())
-        .with_rendezvous("b", rv(1))
+        .with_rendezvous("b", rvb.clone())
         .with_rendezvous("c", done_c.clone())
         .with_wait_for("b", held.clone())
         .with_endpoint_answer("http://nf.test/mcp", RES, text_result(""), None)
@@ -922,7 +922,7 @@ async fn cancel_keeps_a_persisted_result_and_reconciles_the_rest() {
     })
     .await;
     tokio::time::timeout(Duration::from_secs(20), async {
-        while tool_rows(&w).await.len() < 1 {
+        while tool_rows(&w).await.is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -933,6 +933,7 @@ async fn cancel_keeps_a_persisted_result_and_reconciles_the_rest() {
     let report = w.deps.turn_control.cancel_for_owner(&key(), &Owner::new(w.alice, NATIVE), Canceller::Principal(w.alice));
     assert!(report.running);
     finish(r).await;
+    assert_eq!((rvb.cancelled(), rvb.in_flight()), (1, 0), "b, held in flight, was dropped by the cancel");
     assert_eq!(
         tool_rows(&w).await,
         vec![
