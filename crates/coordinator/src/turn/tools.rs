@@ -219,6 +219,33 @@ pub struct VisibleTool {
     pub args_check: ToolArgsCheck,
 }
 
+impl VisibleTool {
+    /// Whether a call to this tool may run concurrently with the other eligible calls of its model reply
+    /// (docs/specs/2026-11-08-v2-parallel-tool-calls.md 6). Conservative: everything not explicitly opted in stays a barrier.
+    ///
+    /// * A built-in is never eligible (D4).
+    /// * A registry tool needs `parallel_safe`, must not be background or `requires_approval`, and its operator egress gate must be
+    ///   `Unbound` or `Bound` without `requires_approval`: an `ImageMismatch` refuses in place, so it is a barrier too.
+    /// * A capability tool needs its raw name in the capability's `parallel_tools` and must not be in `approval_tools` (gated wins).
+    ///
+    /// Together these imply that no approval gate can fire (`approval::gated_with`), which admission still checks.
+    pub fn parallel_eligible(&self, egress: &crate::egress::EgressGate) -> bool {
+        use crate::egress::EgressGate;
+        match &self.source {
+            ToolSource::Builtin(_) => false,
+            ToolSource::Registry(manifest) => {
+                manifest.parallel_safe
+                    && manifest.background_deadline_seconds.is_none()
+                    && !manifest.requires_approval
+                    && matches!(egress, EgressGate::Unbound | EgressGate::Bound { requires_approval: false, .. })
+            }
+            ToolSource::Capability { capability, raw_tool_name } => {
+                capability.parallel_allowed(raw_tool_name) && !capability.approval_gated(raw_tool_name)
+            }
+        }
+    }
+}
+
 /// The longest validation message handed back to the model, in bytes.
 const ARG_ERROR_MAX_BYTES: usize = 1024;
 /// How many violations a validation message lists before summarising the rest.
@@ -1596,6 +1623,145 @@ mod args_check_tests {
         assert!(msg.contains("p"), "{msg}");
         let short = arguments_error_message("t", &vec!["e".to_string(); 7]);
         assert!(short.ends_with("(and 2 more)"), "{short}");
+    }
+}
+
+#[cfg(test)]
+mod parallel_eligible_tests {
+    use super::*;
+    use crate::egress::EgressGate;
+
+    fn registry(parallel_safe: bool, background: bool, requires_approval: bool) -> VisibleTool {
+        VisibleTool {
+            name: "t".to_string(),
+            description: "d".to_string(),
+            input_schema: serde_json::json!({}),
+            source: ToolSource::Registry(ToolManifestRow {
+                requires_approval,
+                parallel_safe,
+                user_services: false,
+                uses: Default::default(),
+                name: "t".to_string(),
+                image: format!("registry.example/t@sha256:{}", "0".repeat(64)),
+                description: "d".to_string(),
+                args_json_schema: serde_json::json!({}),
+                credentials: vec![],
+                resources: serde_json::json!({}),
+                timeout_seconds: 30,
+                needs_workspace: false,
+                identity_claims: None,
+                background_deadline_seconds: background.then_some(60),
+                background_reporting: false,
+                scratch_mib: None,
+                run_as: None,
+                shm_mib: None,
+            }),
+            args_check: ToolArgsCheck::default(),
+        }
+    }
+
+    fn capability(parallel: &[&str], approval: &[&str], raw: &str) -> VisibleTool {
+        VisibleTool {
+            name: format!("echo__{raw}"),
+            description: "d".to_string(),
+            input_schema: serde_json::json!({}),
+            source: ToolSource::Capability {
+                capability: CapabilityRow {
+                    name: "echo".into(),
+                    endpoint: "http://echo".into(),
+                    hooks: vec![],
+                    user_credentials: vec![],
+                    uses: Default::default(),
+                    identity_claims: None,
+                    hook_config: Default::default(),
+                    approval_tools: approval.iter().map(|s| s.to_string()).collect(),
+                    parallel_tools: parallel.iter().map(|s| s.to_string()).collect(),
+                },
+                raw_tool_name: raw.to_string(),
+            },
+            args_check: ToolArgsCheck::default(),
+        }
+    }
+
+    struct Ping;
+    #[async_trait::async_trait]
+    impl BuiltinTool for Ping {
+        fn name(&self) -> &'static str {
+            "ping"
+        }
+        fn description(&self) -> &'static str {
+            "ping"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        async fn call(&self, _c: &TurnContext, _a: serde_json::Value, _m: CallMeta) -> anyhow::Result<serde_json::Value> {
+            Ok(serde_json::json!({}))
+        }
+    }
+
+    fn gates() -> Vec<(EgressGate, bool)> {
+        // (gate, whether this gate lets an otherwise eligible registry call through)
+        vec![
+            (EgressGate::Unbound, true),
+            (EgressGate::Bound { profile: "p".into(), requires_approval: false }, true),
+            (EgressGate::Bound { profile: "p".into(), requires_approval: true }, false),
+            (EgressGate::ImageMismatch { profile: "p".into() }, false),
+        ]
+    }
+
+    #[test]
+    fn a_registry_call_is_eligible_only_when_every_condition_holds() {
+        for parallel_safe in [false, true] {
+            for background in [false, true] {
+                for requires_approval in [false, true] {
+                    for (gate, gate_ok) in gates() {
+                        let want = parallel_safe && !background && !requires_approval && gate_ok;
+                        assert_eq!(
+                            registry(parallel_safe, background, requires_approval).parallel_eligible(&gate),
+                            want,
+                            "parallel_safe={parallel_safe} background={background} requires_approval={requires_approval} gate={gate:?}"
+                        );
+                    }
+                }
+            }
+        }
+        // the one all-true row, stated on its own so a broken matrix cannot hide it
+        assert!(registry(true, false, false).parallel_eligible(&EgressGate::Unbound));
+        assert!(!registry(false, false, false).parallel_eligible(&EgressGate::Unbound), "not opted in");
+    }
+
+    #[test]
+    fn a_capability_call_needs_its_raw_name_in_parallel_tools_and_no_approval_gate() {
+        let un = EgressGate::Unbound;
+        assert!(capability(&["sleep"], &[], "sleep").parallel_eligible(&un), "exact name");
+        assert!(capability(&["*"], &[], "anything").parallel_eligible(&un), "star");
+        assert!(!capability(&["sleep"], &[], "sleep_serial").parallel_eligible(&un), "a near miss is a barrier");
+        assert!(!capability(&["Sleep"], &[], "sleep").parallel_eligible(&un), "case-sensitive");
+        assert!(!capability(&[], &[], "sleep").parallel_eligible(&un), "empty opts nothing in");
+        // gated wins when both lists match, by name or by star
+        assert!(!capability(&["sleep"], &["sleep"], "sleep").parallel_eligible(&un));
+        assert!(!capability(&["sleep"], &["*"], "sleep").parallel_eligible(&un));
+        assert!(!capability(&["*"], &["*"], "sleep").parallel_eligible(&un));
+        // "*" beside a specific approval item: only the named tool is a barrier
+        assert!(capability(&["*"], &["send"], "sleep").parallel_eligible(&un));
+        assert!(!capability(&["*"], &["send"], "send").parallel_eligible(&un));
+        // a capability call ignores the egress gate (it only ever applies to registry tools)
+        assert!(capability(&["sleep"], &[], "sleep").parallel_eligible(&EgressGate::ImageMismatch { profile: "p".into() }));
+    }
+
+    #[test]
+    fn a_builtin_is_never_eligible() {
+        let tool = VisibleTool {
+            name: "ping".to_string(),
+            description: "d".to_string(),
+            input_schema: serde_json::json!({}),
+            source: ToolSource::Builtin(Arc::new(Ping)),
+            args_check: ToolArgsCheck::default(),
+        };
+        for (gate, _) in gates() {
+            assert!(!tool.parallel_eligible(&gate), "{gate:?}");
+        }
     }
 }
 
