@@ -621,7 +621,7 @@ pub(crate) fn tool_result_block(
 }
 
 /// The fixed, generic text put in a synthetic `tool_result` when a tool
-/// call's batch leaves an id unanswered -- either `call_and_guard_tool`
+/// call's batch leaves an id unanswered -- either `execute_call`
 /// erroring mid-batch, or a real result's own persist subsequently failing
 /// (see the tool loop in `run_turn_body` below) -- never the triggering
 /// error's own text: an internal failure (quota DB, authorization, a
@@ -636,7 +636,7 @@ pub const TOOL_CALL_FAILED_MESSAGE: &str = "tool call failed before completing";
 /// each onto `ctxw.messages` on success exactly like the real-result
 /// success path in `run_turn_body`'s tool loop does. The single place
 /// BOTH of that loop's failure arms funnel through (follow-up #18 and its
-/// addendum): `call_and_guard_tool` erroring outright, where none of
+/// addendum): `admit_call` or `execute_call` erroring outright, where none of
 /// `remaining` has a real result yet, and a real result's own persist
 /// failing, where `remaining` still includes that same id -- its real
 /// result never made it into the database, so it needs a synthetic row
@@ -773,22 +773,95 @@ async fn approval_gate(
     }
 }
 
-/// What `run_one_tool_call` produced.
-pub(crate) enum ToolCallOutcome {
-    /// A refusal made BEFORE dispatch (task-result marker, quota, unknown tool, re-authorization, argument schema, `on_tool_call`
-    /// guard, approval): a fixed core string, except that an `on_tool_call` deny may append one sanitised guard message
-    /// (docs/specs/2026-10-30-v2-tool-call-guard.md 4.5). Never passed through `on_tool_result`. The third field is the typed
-    /// classification (always `Some`).
-    Refused(metrics::RefusalKind, serde_json::Value, Option<failure::FailureCode>),
-    /// Whatever dispatch returned, builtin / registry / capability results and their error mappings alike: guarded. `failure`
-    /// is the classification of the UNDERLYING outcome; an `on_tool_result` verdict never changes it.
-    Dispatched {
-        result: serde_json::Value,
-        source: hooks::ToolResultSource,
-        failure: Option<failure::FailureCode>,
-    },
+/// One call of a model reply's batch, borrowed from `tool_calls` (`(tool_use_id, name, arguments)`).
+#[derive(Clone, Copy)]
+struct CallRef<'a> {
+    idx: usize,
+    id: &'a str,
+    name: &'a str,
+    arguments: &'a serde_json::Value,
 }
 
+impl<'a> CallRef<'a> {
+    fn of(calls: &'a [(String, String, serde_json::Value)], idx: usize) -> Self {
+        let (id, name, arguments) = &calls[idx];
+        CallRef { idx, id, name, arguments }
+    }
+}
+
+/// Everything the three phases of a call (`admit_call`, `execute_call` / `execute_external`, `post_call`) only READ. `Copy`, so a closure
+/// in the parallel segment driver captures it by value and never borrows the turn's `&mut` state (`LoadedContext`, `TurnRichState`).
+#[derive(Clone, Copy)]
+struct CallEnv<'a> {
+    deps: &'a TurnDeps,
+    ctx: &'a TurnContext,
+    visible: &'a [VisibleTool],
+    owned_blobs: &'a [kubeclaw_store::attachment::BlobRow],
+    resolved: &'a HashMap<String, String>,
+    approvals: &'a approval::TurnApprovals,
+    guard_authz: &'a hooks::GuardAuthz,
+    trail: &'a TurnTrail,
+    /// The batch's size, for the per-call response budget (`context::response_budget_bytes`).
+    meta: tools::CallMeta,
+    /// This batch's number, from 1 (the position of a result-guard notice is `(batch, call index)`).
+    batch: u32,
+}
+
+/// What `admit_call` hands to execute.
+enum Prepared<'a> {
+    /// Admitted: dispatch it. `started` is when its own admission began (the duration of the call is measured from here).
+    Admitted { call: CallRef<'a>, admitted: Admitted<'a>, tool_source: metrics::ToolSourceLabel, started: std::time::Instant },
+    /// Refused before dispatch (task-result marker, quota, unknown tool, re-authorization, argument schema, `on_tool_call` guard, egress
+    /// mismatch, approval): its ready result. Never passed through `on_tool_result`. `duration_ms` is the admit time.
+    Refused {
+        call: CallRef<'a>,
+        kind: metrics::RefusalKind,
+        result: serde_json::Value,
+        code: failure::FailureCode,
+        tool_source: metrics::ToolSourceLabel,
+        duration_ms: u64,
+    },
+    /// An infrastructure `Err` from admission (quota or policy query).
+    Failed { call: CallRef<'a>, error: anyhow::Error, duration_ms: u64 },
+    /// Never admitted: an earlier admission of the same segment failed (nothing was consumed, guarded or started for it).
+    Skipped { call: CallRef<'a> },
+}
+
+impl Prepared<'_> {
+    #[allow(dead_code)] // used by the parallel segment driver (Task 8)
+    fn idx(&self) -> usize {
+        match self {
+            Prepared::Admitted { call, .. }
+            | Prepared::Refused { call, .. }
+            | Prepared::Failed { call, .. }
+            | Prepared::Skipped { call } => call.idx,
+        }
+    }
+}
+
+/// One call's finished result, ready for the post phase.
+struct Executed {
+    idx: usize,
+    /// The model-visible result AFTER the `on_tool_result` verdict (a refused call's result is its refusal text).
+    result: serde_json::Value,
+    record: metrics::ToolRecord,
+    /// Whether the result guard passed the result untouched (a refused call is `false`).
+    passed: bool,
+    /// The typed classification of the UNDERLYING outcome; a result-guard verdict never changes it.
+    failure: Option<failure::FailureCode>,
+    /// From the start of the call's own admission to the end of its result guard (docs/specs/2026-11-08-v2-parallel-tool-calls.md 7.5).
+    duration_ms: u64,
+    /// A guard withheld or replaced a dispatched `read_attachment` result: the post phase also withholds its staged bytes.
+    withheld_read: bool,
+}
+
+/// What execute yields for one call.
+enum CallDone {
+    Ready(Executed),
+    /// An infrastructure `Err` from admission, dispatch or the result guard.
+    Failed { idx: usize, error: anyhow::Error, duration_ms: u64 },
+    Skipped { idx: usize },
+}
 /// What `dispatch_tool_call` returns: the raw MCP result and its typed classification (never inferred from the text).
 pub(crate) struct DispatchResult {
     pub result: serde_json::Value,
@@ -1042,6 +1115,29 @@ async fn dispatch_tool_call(
                 }
             }
         }
+        ToolSource::Registry(_) | ToolSource::Capability { .. } => {
+            dispatch_external_tool_call(deps, ctx, tool, name, arguments, meta, tool_use_id, owned_blobs, resolved).await
+        }
+    }
+}
+
+/// The registry and capability arms of the dispatch. They never touch the turn's `TurnRichState`, so this takes no `&mut`: the form the
+/// parallel segment's stream can hold (docs/specs/2026-11-08-v2-parallel-tool-calls.md D10). Returns the raw MCP result of a dispatched
+/// call and its typed classification. A built-in is not dispatched here.
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_external_tool_call(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    tool: &VisibleTool,
+    name: &str,
+    arguments: serde_json::Value,
+    meta: tools::CallMeta,
+    tool_use_id: &str,
+    owned_blobs: &[kubeclaw_store::attachment::BlobRow],
+    resolved: &HashMap<String, String>,
+) -> anyhow::Result<DispatchResult> {
+    match &tool.source {
+        ToolSource::Builtin(_) => anyhow::bail!("dispatch_external_tool_call was handed the built-in tool {name}"),
         ToolSource::Registry(manifest) => {
             // D0 (spec §5): refuse BEFORE any Job is created. Every declared
             // credential is checked (so every decision is audited); any deny
@@ -1356,141 +1452,289 @@ fn clip_rpc_message(m: &str) -> String {
     out
 }
 
-// ponytail: 8 positional args is the honest shape of "every distinct
-// per-call input this needs" -- mirrors `build_job_spec`'s own
-// `#[allow(clippy::too_many_arguments)]` for the same reason; revisit if
-// a ninth shows up.
-#[allow(clippy::too_many_arguments)]
-async fn run_one_tool_call(
-    deps: &TurnDeps,
-    ctx: &TurnContext,
-    visible: &[VisibleTool],
-    name: &str,
-    arguments: serde_json::Value,
-    meta: tools::CallMeta,
-    tool_use_id: &str,
-    owned_blobs: &[kubeclaw_store::attachment::BlobRow],
-    resolved: &HashMap<String, String>,
-    approvals: &approval::TurnApprovals,
-    rich: &mut rich::TurnRichState,
-    guard_authz: &hooks::GuardAuthz,
-) -> anyhow::Result<ToolCallOutcome> {
-    let Admitted { tool, arguments, rewritten_by } =
-        match admit_tool_call(deps, ctx, visible, name, arguments, tool_use_id, approvals, guard_authz).await? {
-        Ok(admitted) => admitted,
-        Err((kind, refusal, code)) => return Ok(ToolCallOutcome::Refused(kind, refusal, Some(code))),
-    };
-    let source = match &tool.source {
-        ToolSource::Builtin(_) => hooks::ToolResultSource::Builtin,
-        ToolSource::Registry(_) => hooks::ToolResultSource::Registry,
-        ToolSource::Capability { .. } => hooks::ToolResultSource::Capability,
-    };
-    let DispatchResult { mut result, failure } = dispatch_tool_call(
-        deps,
-        ctx,
-        tool,
-        name,
-        arguments,
-        meta,
-        tool_use_id,
-        owned_blobs,
-        resolved,
-        rich,
+fn elapsed_ms(started: std::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Phase 1 of a call: everything from the `TASK_RESULT_TOOL` check through the approval gate (`admit_tool_call`), as a `Prepared`.
+/// `failed` is the segment's short-circuit flag: once any admission has returned `Err` it is set, and every later admission of the
+/// segment yields `Skipped` without consuming quota, running a guard or starting anything. The clock of the call's `duration_ms` starts
+/// here, so time spent queued behind earlier admissions is never counted.
+async fn admit_call<'a>(env: CallEnv<'a>, failed: &std::sync::atomic::AtomicBool, call: CallRef<'a>) -> Prepared<'a> {
+    use std::sync::atomic::Ordering;
+    if failed.load(Ordering::SeqCst) {
+        return Prepared::Skipped { call };
+    }
+    let started = std::time::Instant::now();
+    let (_, tool_source) = metrics::tool_identity(env.visible, call.name);
+    let admitted = admit_tool_call(
+        env.deps,
+        env.ctx,
+        env.visible,
+        call.name,
+        call.arguments.clone(),
+        call.id,
+        env.approvals,
+        env.guard_authz,
     )
-    .await?;
+    .await;
+    match admitted {
+        Ok(Ok(admitted)) => Prepared::Admitted { call, admitted, tool_source, started },
+        Ok(Err((kind, result, code))) => {
+            Prepared::Refused { call, kind, result, code, tool_source, duration_ms: elapsed_ms(started) }
+        }
+        Err(error) => {
+            failed.store(true, Ordering::SeqCst);
+            Prepared::Failed { call, error, duration_ms: elapsed_ms(started) }
+        }
+    }
+}
+
+/// Phase 2 of a call, any source: dispatch (`dispatch_tool_call`, which keeps the built-in's `&mut TurnRichState`), then the result
+/// guard. A serial segment awaits this directly.
+async fn execute_call<'a>(
+    env: CallEnv<'a>,
+    rich: &mut rich::TurnRichState,
+    prepared: Prepared<'a>,
+    dispatched: &std::sync::atomic::AtomicBool,
+) -> CallDone {
+    execute_with(env, prepared, dispatched, |tool, arguments, call| {
+        dispatch_tool_call(
+            env.deps,
+            env.ctx,
+            tool,
+            call.name,
+            arguments,
+            env.meta,
+            call.id,
+            env.owned_blobs,
+            env.resolved,
+            rich,
+        )
+    })
+    .await
+}
+
+/// Phase 2 for a registry or capability call: the same body as `execute_call`, but it takes no `&mut` turn state, so it can sit inside
+/// the parallel segment's stream. A built-in reaching it is an internal error (a built-in is never eligible).
+#[allow(dead_code)] // used by the parallel segment driver (Task 8)
+async fn execute_external<'a>(env: CallEnv<'a>, prepared: Prepared<'a>, dispatched: &std::sync::atomic::AtomicBool) -> CallDone {
+    execute_with(env, prepared, dispatched, |tool, arguments, call| {
+        dispatch_external_tool_call(
+            env.deps,
+            env.ctx,
+            tool,
+            call.name,
+            arguments,
+            env.meta,
+            call.id,
+            env.owned_blobs,
+            env.resolved,
+        )
+    })
+    .await
+}
+
+/// The body both entry points share. For an `Admitted` call only, `dispatched` is set first (the failure path tells a sibling that was
+/// dispatched from one that never started); a `Refused`, `Failed` or `Skipped` item sets nothing and dispatches nothing.
+async fn execute_with<'a, F, Fut>(
+    env: CallEnv<'a>,
+    prepared: Prepared<'a>,
+    dispatched: &std::sync::atomic::AtomicBool,
+    dispatch: F,
+) -> CallDone
+where
+    F: FnOnce(&'a VisibleTool, serde_json::Value, CallRef<'a>) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<DispatchResult>>,
+{
+    match prepared {
+        Prepared::Admitted { call, admitted, tool_source, started } => {
+            dispatched.store(true, std::sync::atomic::Ordering::SeqCst);
+            let Admitted { tool, arguments, rewritten_by } = admitted;
+            let dispatch_result = dispatch(tool, arguments, call).await;
+            finish_call(env, call, tool, tool_source, rewritten_by, started, dispatch_result).await
+        }
+        Prepared::Refused { call, kind, result, code, tool_source, duration_ms } => CallDone::Ready(Executed {
+            idx: call.idx,
+            result,
+            record: metrics::ToolRecord {
+                source: tool_source,
+                outcome: metrics::outcome_label(metrics::ToolPath::Refused(kind)),
+            },
+            passed: false,
+            failure: Some(code),
+            duration_ms,
+            withheld_read: false,
+        }),
+        Prepared::Failed { call, error, duration_ms } => CallDone::Failed { idx: call.idx, error, duration_ms },
+        Prepared::Skipped { call } => CallDone::Skipped { idx: call.idx },
+    }
+}
+
+/// After dispatch: the rewrite note, then the result guard (it sees the RAW result, before `normalize_tool_content` stages any rich
+/// content). Its notices go straight to the trail at this call's position, so they survive a cancel that drops the rest of the body.
+async fn finish_call(
+    env: CallEnv<'_>,
+    call: CallRef<'_>,
+    tool: &VisibleTool,
+    tool_source: metrics::ToolSourceLabel,
+    rewritten_by: Option<String>,
+    started: std::time::Instant,
+    dispatched: anyhow::Result<DispatchResult>,
+) -> CallDone {
+    let DispatchResult { mut result, failure } = match dispatched {
+        Ok(d) => d,
+        Err(error) => return CallDone::Failed { idx: call.idx, error, duration_ms: elapsed_ms(started) },
+    };
     // The note is part of the RAW result: it leads the content before rich normalisation and before `on_tool_result` runs, so a
     // result guard sees it. History keeps the model's original `tool_use` (it was appended before the loop).
     if let Some(by) = &rewritten_by {
         hooks::prepend_modified_note(&mut result, by);
     }
-    Ok(ToolCallOutcome::Dispatched { result, source, failure })
+    let source = match &tool.source {
+        ToolSource::Builtin(_) => hooks::ToolResultSource::Builtin,
+        ToolSource::Registry(_) => hooks::ToolResultSource::Registry,
+        ToolSource::Capability { .. } => hooks::ToolResultSource::Capability,
+    };
+    let hook_call = hooks::ToolResultCall {
+        tool: call.name,
+        source,
+        tool_use_id: call.id,
+        result: &result,
+        max_response_bytes: context::response_budget_bytes(env.deps.context_window_tokens, env.meta.group_size),
+    };
+    let original_is_error = hooks::result_is_error(&result);
+    let guarded = match hooks::run_tool_result_hooks(env.deps, env.ctx, &hook_call, env.guard_authz).await {
+        Ok(g) => g,
+        Err(error) => return CallDone::Failed { idx: call.idx, error, duration_ms: elapsed_ms(started) },
+    };
+    env.trail.add_notices(guarded.notices, (env.batch, u32::try_from(call.idx).unwrap_or(u32::MAX)));
+    let verdict = guarded.verdict;
+    let withheld = matches!(verdict, hooks::ToolResultVerdict::Withheld(_));
+    let outcome = metrics::outcome_label(metrics::ToolPath::Dispatched { original_is_error, withheld });
+    let passed = matches!(verdict, hooks::ToolResultVerdict::Pass);
+    CallDone::Ready(Executed {
+        idx: call.idx,
+        result: hooks::apply_verdict(result, verdict),
+        record: metrics::ToolRecord { source: tool_source, outcome },
+        passed,
+        failure,
+        duration_ms: elapsed_ms(started),
+        // A guard that withheld or replaced a read_attachment result also withholds its bytes (clarification 5). Only that built-in's
+        // own tool_use_id: a capability's result never staged attachment media, so there is nothing to refund.
+        withheld_read: call.name == attachment_tools::READ_ATTACHMENT_TOOL && !passed,
+    })
 }
 
-/// Dispatch + the result guard: the guard sees the RAW result before `normalize_tool_content` stages any rich content.
-#[allow(clippy::too_many_arguments)]
-async fn call_and_guard_tool(
-    deps: &TurnDeps,
-    ctx: &TurnContext,
-    visible: &[VisibleTool],
-    name: &str,
-    arguments: serde_json::Value,
-    meta: tools::CallMeta,
-    tool_use_id: &str,
-    owned_blobs: &[kubeclaw_store::attachment::BlobRow],
-    resolved: &HashMap<String, String>,
-    approvals: &approval::TurnApprovals,
+/// Phase 3 of a call, serial and in call order: the metric and typed failure (recorded BEFORE the row is persisted, so a persist
+/// failure still carries them), the withheld media, `normalize_tool_content` (which mutates the turn's deliveries and links), the
+/// `read_attachment` label, then the `tool` row. An `Err` is the failed persist of the real result.
+async fn post_call(
+    env: CallEnv<'_>,
+    call: CallRef<'_>,
+    done: Executed,
+    ctxw: &mut LoadedContext,
     rich: &mut rich::TurnRichState,
-    guard_authz: &hooks::GuardAuthz,
-    trail: &TurnTrail,
-    pos: notice::NoticePos,
-) -> anyhow::Result<(serde_json::Value, metrics::ToolRecord, bool, Option<failure::FailureCode>)> {
-    let (_, tool_source) = metrics::tool_identity(visible, name);
-    let group_size = meta.group_size;
-    match run_one_tool_call(
-        deps,
-        ctx,
-        visible,
-        name,
-        arguments,
-        meta,
-        tool_use_id,
-        owned_blobs,
-        resolved,
-        approvals,
-        &mut *rich,
-        guard_authz,
-    )
-    .await?
-    {
-        ToolCallOutcome::Refused(kind, v, code) => Ok((
-            v,
-            metrics::ToolRecord {
-                source: tool_source,
-                outcome: metrics::outcome_label(metrics::ToolPath::Refused(kind)),
-            },
-            false,
-            code,
-        )),
-        ToolCallOutcome::Dispatched { result, source, failure } => {
-            let call = hooks::ToolResultCall {
-                tool: name,
-                source,
-                tool_use_id,
-                result: &result,
-                max_response_bytes: context::response_budget_bytes(
-                    deps.context_window_tokens,
-                    group_size,
-                ),
-            };
-            let original_is_error = hooks::result_is_error(&result);
-            let guarded = hooks::run_tool_result_hooks(deps, ctx, &call, guard_authz).await?;
-            // Buffered on the trail so a notice survives a cancel or deadline that drops the rest of the body.
-            trail.add_notices(guarded.notices, pos);
-            let verdict = guarded.verdict;
-            let withheld = matches!(verdict, hooks::ToolResultVerdict::Withheld(_));
-            let outcome = metrics::outcome_label(metrics::ToolPath::Dispatched {
-                original_is_error,
-                withheld,
-            });
-            let passed = matches!(verdict, hooks::ToolResultVerdict::Pass);
-            // A guard that withheld or replaced a read_attachment result also withholds its bytes (clarification 5). Only that
-            // built-in's own tool_use_id: a capability's result never staged attachment media, so there is nothing to refund.
-            if name == attachment_tools::READ_ATTACHMENT_TOOL && !passed {
-                rich.discard_tool_media(tool_use_id);
-            }
-            Ok((
-                hooks::apply_verdict(result, verdict),
-                metrics::ToolRecord {
-                    source: tool_source,
-                    outcome,
-                },
-                passed,
-                failure,
-            ))
+    images_enabled: bool,
+) -> anyhow::Result<()> {
+    let (reported_name, _) = metrics::tool_identity(env.visible, call.name);
+    // The typed `tool` is the empty string unless the name is in this turn's visible list (a model-invented name is model text).
+    let typed_tool = if matches!(done.record.source, metrics::ToolSourceLabel::Unknown) { "" } else { call.name };
+    env.trail.metrics().record_tool(reported_name, done.record.source, done.record.outcome, done.duration_ms);
+    if let Some(code) = done.failure {
+        env.trail.record_failure(typed_tool, code);
+    }
+    if done.withheld_read {
+        rich.discard_tool_media(call.id);
+    }
+    // Anthropic's real content-block array for a tool result: a `tool_result` block naming the `tool_use_id` it answers. `wire_role`
+    // (llm/anthropic.rs) already collapses `Role::Tool` to `"user"` on the wire.
+    let mut normalized = rich::normalize_tool_content(call.id, &done.result, rich, images_enabled);
+    // A5: the stored row for a read that attached media is the neutral label, never the JSON or any bytes.
+    if call.name == attachment_tools::READ_ATTACHMENT_TOOL && done.passed {
+        if let Some(label) = attachment_tools::persisted_label(&done.result) {
+            normalized.text = label;
         }
+    }
+    let tool_content = serde_json::json!([tool_result_block(call.id, &normalized.text, normalized.is_error)]);
+    let tool_id = append_message(&env.deps.pool, env.ctx.conversation, "tool", &tool_content, None).await?;
+    ctxw.messages.push(StoredMessage { id: tool_id, role: StoreRole::Tool, content: tool_content, prompt_tokens: None });
+    Ok(())
+}
+
+/// A call that ended in an infrastructure `Err`: one `Error` tool metric for it, with the duration from the start of its own admission.
+fn record_failed_call(env: CallEnv<'_>, name: &str, duration_ms: u64) {
+    let (reported_name, tool_source) = metrics::tool_identity(env.visible, name);
+    env.trail.metrics().record_tool(reported_name, tool_source, metrics::ToolOutcomeLabel::Error, duration_ms);
+}
+
+/// Takes one finished call through the post phase, or turns its failure into `(index, error)` for `end_batch_on_failure`.
+async fn settle(
+    env: CallEnv<'_>,
+    calls: &[(String, String, serde_json::Value)],
+    done: CallDone,
+    ctxw: &mut LoadedContext,
+    rich: &mut rich::TurnRichState,
+    images_enabled: bool,
+) -> Result<(), (usize, anyhow::Error)> {
+    match done {
+        CallDone::Ready(executed) => {
+            let call = CallRef::of(calls, executed.idx);
+            post_call(env, call, executed, ctxw, rich, images_enabled).await.map_err(|e| (call.idx, e))
+        }
+        CallDone::Failed { idx, error, duration_ms } => {
+            record_failed_call(env, &calls[idx].1, duration_ms);
+            Err((idx, error))
+        }
+        CallDone::Skipped { idx } => Err((idx, anyhow::anyhow!("tool call {idx} was skipped although no earlier call failed"))),
     }
 }
 
+/// A serial segment: any non-eligible call, every built-in, every gated call, and every segment when the concurrency is 1. No stream:
+/// each call awaits `admit_call`, `execute_call` and `post_call` in turn, so no borrow overlaps and the built-in's `&mut rich` and the
+/// post phase's `&mut rich` do not conflict.
+async fn drive_serial_segment(
+    env: CallEnv<'_>,
+    calls: &[(String, String, serde_json::Value)],
+    range: std::ops::Range<usize>,
+    dispatched: &[std::sync::atomic::AtomicBool],
+    ctxw: &mut LoadedContext,
+    rich: &mut rich::TurnRichState,
+    images_enabled: bool,
+) -> Result<(), (usize, anyhow::Error)> {
+    for idx in range {
+        let call = CallRef::of(calls, idx);
+        let never_failed = std::sync::atomic::AtomicBool::new(false);
+        let prepared = admit_call(env, &never_failed, call).await;
+        let done = execute_call(env, rich, prepared, &dispatched[idx]).await;
+        settle(env, calls, done, ctxw, rich, images_enabled).await?;
+    }
+    Ok(())
+}
+
+/// A call failed (admission, dispatch or result-guard `Err`, or its real result could not be persisted): this batch is over. Give the
+/// failing call and every call after it a synthetic result, so history never holds an unanswered `tool_use`, and hand back the error.
+async fn end_batch_on_failure(
+    env: CallEnv<'_>,
+    ctxw: &mut LoadedContext,
+    calls: &[(String, String, serde_json::Value)],
+    failing: usize,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    let (id, name, _) = &calls[failing];
+    // Follow-up #18: the assistant row is already persisted with a `tool_use` block for every id in `calls`. Left bare, this id and
+    // every later one would have no paired `tool_result`, every later turn's `load_context` would hand the model an unanswered
+    // `tool_use`, the Anthropic API rejects that, and the conversation would be wedged. The turn still fails, without a corpse.
+    tracing::error!(
+        error = ?error,
+        turn_id = %env.ctx.turn_id.0,
+        tool = %name,
+        tool_use_id = %id,
+        "tool call failed before completing its batch; persisting synthetic error results for this and any remaining tool_use ids"
+    );
+    persist_synthetic_error_results(env.deps, env.ctx, ctxw, &calls[failing..]).await;
+    error
+}
 /// A SUCCESSFUL result the capability reports truncated (`_meta["kubeclaw/truncated"]`) gets one appended
 /// text block saying so; an error result, a malformed marker or non-array `content` is left untouched.
 fn apply_truncation_marker(value: &mut serde_json::Value, meta: Option<&serde_json::Value>) {
@@ -2419,7 +2663,7 @@ async fn run_turn_body(
         .collect();
     // A delivered background task result is a synthetic `tool_use` named `kubeclaw/task_result` in the history. The
     // real Messages API expects every `tool_use` name in history to be a defined tool, so a request whose history
-    // holds one also carries an inert definition (a model that calls it is refused, `run_one_tool_call`).
+    // holds one also carries an inert definition (a model that calls it is refused, `admit_call`).
     if ctxw.messages.iter().any(|m| {
         m.role == StoreRole::Assistant && crate::task::has_task_result_tool_use(&m.content)
     }) {
@@ -2624,130 +2868,35 @@ async fn run_turn_body(
             return finish_turn(deps, ctx, assistant_id, final_text, turn_rich).await;
         }
 
-        // Step 9: sequential within a turn (architecture spec §5) -- a
-        // model emitting parallel tool calls is a stated but unbuilt
-        // upgrade path, not something either JobRunner impl exercises yet.
-        let meta = tools::CallMeta {
-            group_size: tool_calls.len(),
+        // Step 9: the calls of this reply, in call order. Each goes through `admit_call`, `execute_call` and `post_call`; the segments of
+        // docs/specs/2026-11-08-v2-parallel-tool-calls.md (which let opted-in calls overlap) replace this single serial segment.
+        let env = CallEnv {
+            deps,
+            ctx,
+            visible: &visible,
+            owned_blobs: &owned_blobs,
+            resolved: &resolved,
+            approvals: &approvals,
+            guard_authz: &guard_authz,
+            trail,
+            meta: tools::CallMeta { group_size: tool_calls.len() },
+            batch: batch_no,
         };
-        for (idx, (id, name, arguments)) in tool_calls.iter().enumerate() {
-            let started = std::time::Instant::now();
-            let called = call_and_guard_tool(
-                deps,
-                ctx,
-                &visible,
-                name,
-                arguments.clone(),
-                meta,
-                id,
-                &owned_blobs,
-                &resolved,
-                &approvals,
-                &mut turn_rich,
-                &guard_authz,
-                trail,
-                (batch_no, u32::try_from(idx).unwrap_or(u32::MAX)),
-            )
-            .await;
-            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let (reported_name, tool_source) = metrics::tool_identity(&visible, name);
-            // F7: whether the result guard passed this call untouched (a replaced/withheld result is the guard's text, never a label).
-            let (result, guard_passed) = match called {
-                Ok((result, rec, passed, failure)) => {
-                    // The typed `tool` is the empty string unless the name is in this turn's visible list (a model-invented name
-                    // is model text); `reported_name` is already masked for an unknown tool, so it is read before the move.
-                    let typed_tool = if matches!(rec.source, metrics::ToolSourceLabel::Unknown) { "" } else { name.as_str() };
-                    trail.metrics().record_tool(
-                        reported_name,
-                        rec.source,
-                        rec.outcome,
-                        duration_ms,
-                    );
-                    // Recorded BEFORE the result row is persisted below: a persist failure ends the turn with `Finished(Err)`,
-                    // which must still carry this failure.
-                    if let Some(code) = failure {
-                        trail.record_failure(typed_tool, code);
-                    }
-                    (result, passed)
-                }
-                Err(e) => {
-                    trail.metrics().record_tool(
-                        reported_name,
-                        tool_source,
-                        metrics::ToolOutcomeLabel::Error,
-                        duration_ms,
-                    );
-                    // Follow-up #18: the assistant row above is already
-                    // persisted with a `tool_use` block for every id in
-                    // `tool_calls` -- if this `?` were allowed to propagate
-                    // bare, this id and any others not yet reached in this
-                    // loop would have no paired `tool_result` in the
-                    // database. Every later turn's `load_context` would
-                    // still hand the model that unanswered `tool_use`, and
-                    // the Anthropic API rejects that -- the conversation
-                    // would be wedged permanently. So before re-raising,
-                    // give this id AND every remaining, not-yet-run id in
-                    // the batch a synthetic `isError` result, exactly as
-                    // the success path below would have, then still return
-                    // the original error -- the turn still fails today,
-                    // same as before this fix, just without leaving a
-                    // corpse behind.
-                    tracing::error!(
-                        error = ?e,
-                        turn_id = %ctx.turn_id.0,
-                        tool = %name,
-                        tool_use_id = %id,
-                        "tool call failed before completing its batch; persisting synthetic \
-                         error results for this and any remaining tool_use ids"
-                    );
-                    persist_synthetic_error_results(deps, ctx, &mut ctxw, &tool_calls[idx..]).await;
-                    return Err(e);
-                }
-            };
-            // Anthropic's real content-block array for a tool result (Task
-            // 10 fix): a `tool_result` block naming the `tool_use_id` it
-            // answers, never the ad-hoc `{"tool_call_id":..., "name":...,
-            // "result":...}` object this used to build. `wire_role`
-            // (llm/anthropic.rs) already collapses `Role::Tool` to `"user"`
-            // on the wire, matching Anthropic's convention that a tool
-            // result is itself sent as a user-role message.
-            let mut normalized =
-                rich::normalize_tool_content(id, &result, &mut turn_rich, images_enabled);
-            // A5: the stored row for a read that attached media is the neutral label, never the JSON or any bytes.
-            if name == attachment_tools::READ_ATTACHMENT_TOOL && guard_passed {
-                if let Some(label) = attachment_tools::persisted_label(&result) {
-                    normalized.text = label;
-                }
-            }
-            let tool_content =
-                serde_json::json!([tool_result_block(id, &normalized.text, normalized.is_error)]);
-            match append_message(&deps.pool, ctx.conversation, "tool", &tool_content, None).await {
-                Ok(tool_id) => ctxw.messages.push(StoredMessage {
-                    id: tool_id,
-                    role: StoreRole::Tool,
-                    content: tool_content,
-                    prompt_tokens: None,
-                }),
-                Err(e) => {
-                    // Same orphan as the `Err` arm above, just triggered by
-                    // a DB failure instead of a tool failure: the real
-                    // result for `id` never made it in, so `id` (still
-                    // included in `tool_calls[idx..]`) needs a synthetic
-                    // row exactly like every id after it.
-                    tracing::error!(
-                        error = ?e,
-                        turn_id = %ctx.turn_id.0,
-                        tool = %name,
-                        tool_use_id = %id,
-                        "persisting a real tool_result failed; persisting synthetic error \
-                         results for this and any remaining tool_use ids"
-                    );
-                    persist_synthetic_error_results(deps, ctx, &mut ctxw, &tool_calls[idx..]).await;
-                    return Err(e);
-                }
-            }
-        }
-    }
+        let dispatched: Vec<std::sync::atomic::AtomicBool> =
+            tool_calls.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+        if let Err((idx, error)) = drive_serial_segment(
+            env,
+            &tool_calls,
+            0..tool_calls.len(),
+            &dispatched,
+            &mut ctxw,
+            &mut turn_rich,
+            images_enabled,
+        )
+        .await
+        {
+            return Err(end_batch_on_failure(env, &mut ctxw, &tool_calls, idx, error).await);
+        }    }
 
     anyhow::bail!(
         "turn exceeded the maximum of {MAX_TURN_ITERATIONS} LLM/tool round trips without completing"
