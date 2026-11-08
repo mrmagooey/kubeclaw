@@ -4,6 +4,7 @@
 330.00 capability_composition 27
 319.00 guard_hooks 8
 310.00 identity 6
+300.00 conversation_context 4
 295.00 task_complete_hook 9
 286.00 task_progress_output 6
 231.00 device_identity 10
@@ -121,3 +122,4 @@
 1.00 docs_hook_notices 5
 1.00 docs_task_progress_output 4
 1.00 docs_task_join 5
+1.00 docs_conversation_context 3
