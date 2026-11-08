@@ -51,6 +51,7 @@ async fn schedule_turn_pins_principal_conversation_and_channel_from_turn_context
 
         kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
+        native_message_id: None,
         origin: Default::default(),
         conversation,
         principal: real_principal,
@@ -121,6 +122,7 @@ async fn schedule_create_is_denied_once_quota_is_exhausted_with_a_positive_contr
 
         kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
+        native_message_id: None,
         origin: Default::default(),
         conversation,
         principal,
@@ -1002,6 +1004,7 @@ async fn schedule_turn_builtin_is_visible_only_to_an_authorized_principal() {
 
         kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
+        native_message_id: None,
         origin: Default::default(),
         conversation,
         principal: authorized,
@@ -1033,6 +1036,7 @@ async fn schedule_turn_builtin_is_visible_only_to_an_authorized_principal() {
 
         kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
+        native_message_id: None,
         origin: Default::default(),
         conversation,
         principal: unauthorized,

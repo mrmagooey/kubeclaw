@@ -1,0 +1,362 @@
+#![allow(dead_code)] // the harness below is shared by the tests Tasks 12 and 14 append
+//! Conversation context, coordinator half (docs/specs/2026-10-30-v2-conversation-context.md): the native message id and the kind on
+//! the real session path, a pending retraction consumed by a real turn, the `MessageRetracted` frame (Task 12), the sweep purge
+//! (Task 12) and the interactions with compaction, attachments and hooks (Task 14). Real Postgres, `FakeLlm`, the real
+//! in-process `ChannelServiceImpl`.
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use kubeclaw_coordinator::channel::auth::CRED_HEADER;
+use kubeclaw_coordinator::channel::ChannelServiceImpl;
+use kubeclaw_coordinator::ids::TurnId;
+use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
+use kubeclaw_coordinator::turn::{run_turn, OutboundRich, OutboundSink, TurnContext, TurnDeps, TurnKind};
+use kubeclaw_coordinator::{ConnectionRegistry, FakeCapability, FakeJobRunner, LlmProvider, RegistryOutboundSink, RouteOutcome};
+use kubeclaw_proto::channel::channel_service_client::ChannelServiceClient;
+use kubeclaw_proto::channel::channel_service_server::ChannelServiceServer;
+use kubeclaw_proto::channel::{
+    channel_msg, coordinator_msg, ChannelMsg, CoordinatorMsg, Features, Inbound, OutboundEnd, Register,
+};
+use kubeclaw_store::conversation::{load_or_create_conversation, retract_message, ConversationId, RetractOutcome};
+use kubeclaw_store::PrincipalId;
+use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
+use sqlx::PgPool;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::metadata::MetadataValue;
+use tonic::transport::Server;
+use tonic::Request;
+
+// ---------- harness ----------
+
+pub const CRED: &str = "cred";
+
+#[derive(Default)]
+pub struct RecordingSink {
+    pub ended: Mutex<Option<(String, Option<String>)>>,
+}
+#[async_trait::async_trait]
+impl OutboundSink for RecordingSink {
+    fn bind_turn(&self, _t: &str, _i: &str) {}
+    async fn send_start(&self, _t: &str, _c: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn send_chunk(&self, _t: &str, _d: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn send_end(&self, _t: &str, text: &str, error: Option<String>, _rich: OutboundRich) -> anyhow::Result<RouteOutcome> {
+        *self.ended.lock().unwrap() = Some((text.to_string(), error));
+        Ok(RouteOutcome::Delivered)
+    }
+}
+
+pub fn turn_deps(pool: &PgPool, llm: Arc<dyn LlmProvider>, outbound: Arc<dyn OutboundSink>) -> TurnDeps {
+    TurnDeps {
+        services: Default::default(),
+        background: Arc::new(kubeclaw_coordinator::task::background::BackgroundJobs::new(
+            kubeclaw_coordinator::config::BackgroundConfig::default(),
+        )),
+        pool: pool.clone(),
+        policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
+        llm,
+        jobs: Arc::new(FakeJobRunner::new(HashMap::new())),
+        outbound,
+        builtins: vec![],
+        capabilities: Arc::new(FakeCapability::new(vec![], HashMap::new())),
+        keyring: None,
+        capability_token_ttl: Duration::from_secs(60),
+        identity_token_max_bytes: kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
+        model: "test-model".to_string(),
+        context_window_tokens: 64_000,
+        max_output_tokens: 4096,
+        large_attachment_max_bytes: 5_242_880,
+        pending_attachments: Default::default(),
+        default_system_prompt: None,
+        live_turns: Default::default(),
+        turn_control: Default::default(),
+        oidc: None,
+        admin_oidc_audience: None,
+        matrix: None,
+        signed_webhook: None,
+        health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
+    }
+}
+
+pub fn replies(n: usize) -> Vec<Vec<StreamEvent>> {
+    (0..n)
+        .map(|i| vec![StreamEvent::TextDelta(format!("reply {i}")), StreamEvent::End { stop_reason: "end_turn".into() }])
+        .collect()
+}
+
+/// A world for direct `run_turn` calls: channel `chan` (verification `none`), user alice, conversation `ref-1`.
+pub struct World {
+    pub pool: PgPool,
+    pub conv: ConversationId,
+    pub alice: PrincipalId,
+    pub _g: kubeclaw_test_support::Guard,
+}
+pub async fn world() -> World {
+    let (pool, g) = kubeclaw_test_support::fresh_db_with(sqlx::postgres::PgPoolOptions::new().max_connections(8)).await;
+    insert_channel(&pool, "chan", "none").await;
+    let alice = PrincipalId(insert_user(&pool, "alice", None, "active").await);
+    let conv = load_or_create_conversation(&pool, "chan", "ref-1").await.unwrap();
+    World { pool, conv, alice, _g: g }
+}
+
+pub fn turn_ctx(w: &World, turn: &str, native_message_id: Option<&str>) -> TurnContext {
+    TurnContext {
+        kind: TurnKind::Inbound,
+        native_identity: Some("U1".into()),
+        native_message_id: native_message_id.map(str::to_string),
+        origin: Default::default(),
+        conversation: w.conv,
+        principal: w.alice,
+        channel_instance: "chan".into(),
+        conversation_ref: "ref-1".into(),
+        turn_id: TurnId(turn.into()),
+    }
+}
+
+pub async fn run(deps: &TurnDeps, ctx: TurnContext, text: &str) {
+    tokio::time::timeout(Duration::from_secs(20), run_turn(deps, ctx, Some(text.to_string()), Vec::new()))
+        .await
+        .expect("run_turn must not hang")
+        .expect("run_turn's own delivery must not fail");
+}
+
+// ---------- session harness (copied from channel_service.rs: this repo's per-file test convention) ----------
+
+pub async fn insert_session_channel(pool: &PgPool, id: &str, verification: &str) {
+    let ty = format!("{id}-type");
+    sqlx::query(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) VALUES ($1, $2, 'brokered', $3, '{}'::jsonb)",
+    )
+    .bind(&ty)
+    .bind(format!("registry.example/chan@sha256:{}", "0".repeat(64)))
+    .bind(verification)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO channel_instance (id, type, config, credential_ref) VALUES ($1, $2, '{}'::jsonb, $3)")
+        .bind(id)
+        .bind(&ty)
+        .bind(kubeclaw_store::registry::hash_credential(CRED))
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// A fresh active user linked to `native` on `chan` (no grants: these tests call no tool).
+pub async fn link_identity(pool: &PgPool, chan: &str, native: &str) -> uuid::Uuid {
+    let user = insert_user(pool, &format!("u-{native}"), None, "active").await;
+    sqlx::query("INSERT INTO identity (provider, subject, user_id) VALUES ($1, $2, $3)")
+        .bind(format!("channel:{chan}"))
+        .bind(native)
+        .bind(user)
+        .execute(pool)
+        .await
+        .unwrap();
+    user
+}
+
+pub async fn spawn_server(
+    pool: PgPool,
+    llm: Arc<dyn LlmProvider>,
+    configure: impl FnOnce(&mut TurnDeps),
+) -> (Arc<TurnDeps>, Arc<ConnectionRegistry>, SocketAddr) {
+    let registry = Arc::new(ConnectionRegistry::new());
+    let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
+    let mut deps = turn_deps(&pool, llm, sink.clone());
+    configure(&mut deps);
+    let deps = Arc::new(deps);
+    let service = ChannelServiceImpl::new(registry.clone(), deps.clone(), sink);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        Server::builder()
+            .add_service(ChannelServiceServer::new(service))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+    (deps, registry, addr)
+}
+
+pub struct Session {
+    pub tx: mpsc::Sender<ChannelMsg>,
+    pub stream: tonic::Streaming<CoordinatorMsg>,
+}
+
+/// A session that declares `Features.retractions` (the normal adapter).
+pub async fn connect(addr: SocketAddr, instance: &str) -> Session {
+    connect_with(addr, instance, true).await
+}
+
+/// `retractions` is the declared flag; the coordinator must process a `MessageRetracted` either way (D6).
+pub async fn connect_with(addr: SocketAddr, instance: &str, retractions: bool) -> Session {
+    let mut client = ChannelServiceClient::connect(format!("http://{addr}")).await.unwrap();
+    let (tx, rx) = mpsc::channel(32);
+    tx.send(ChannelMsg {
+        payload: Some(channel_msg::Payload::Register(Register {
+            instance_id: instance.to_string(),
+            channel_type: format!("{instance}-type"),
+            version: "0.0.0".into(),
+            features: Some(Features { max_message_bytes: 65_536, retractions, ..Default::default() }),
+        })),
+    })
+    .await
+    .unwrap();
+    let mut req = Request::new(ReceiverStream::new(rx));
+    req.metadata_mut().insert(CRED_HEADER, MetadataValue::try_from(CRED).unwrap());
+    let mut stream = client.session(req).await.unwrap().into_inner();
+    let first = tokio::time::timeout(Duration::from_secs(5), stream.message()).await.expect("Registered promptly").unwrap().unwrap();
+    assert!(matches!(first.payload, Some(coordinator_msg::Payload::Registered(_))), "Registered comes first");
+    Session { tx, stream }
+}
+
+pub fn inbound(conv_ref: &str, key: &str, native_message_id: &str, kind: i32, text: &str) -> Inbound {
+    Inbound {
+        conversation_ref: conv_ref.into(),
+        native_identity: "alice-native".into(),
+        text: text.into(),
+        idempotency_key: key.into(),
+        conversation_kind: kind,
+        native_message_id: native_message_id.into(),
+        ..Default::default()
+    }
+}
+
+impl Session {
+    pub async fn send_inbound(&self, i: Inbound) {
+        self.tx.send(ChannelMsg { payload: Some(channel_msg::Payload::Inbound(i)) }).await.unwrap();
+    }
+    /// The next terminal `OutboundEnd`, within a 10 s hang guard.
+    pub async fn end(&mut self) -> OutboundEnd {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let msg = self.stream.message().await.expect("stream must not error").expect("stream must not end");
+                if let Some(coordinator_msg::Payload::OutboundEnd(e)) = msg.payload {
+                    return e;
+                }
+            }
+        })
+        .await
+        .expect("the OutboundEnd never arrived")
+    }
+}
+
+async fn user_native_id(pool: &PgPool, conv_ref: &str) -> Vec<Option<String>> {
+    sqlx::query_scalar(
+        "SELECT m.native_message_id FROM message m JOIN conversation c ON c.id = m.conversation_id \
+         WHERE c.conversation_ref = $1 AND m.role = 'user' ORDER BY m.id",
+    )
+    .bind(conv_ref)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+async fn kind_of(pool: &PgPool, conv_ref: &str) -> Option<Option<i16>> {
+    sqlx::query_scalar("SELECT kind FROM conversation WHERE conversation_ref = $1").bind(conv_ref).fetch_optional(pool).await.unwrap()
+}
+
+// ---------- tests ----------
+
+#[tokio::test]
+async fn a_turn_with_a_native_id_stores_it_on_the_user_row_and_one_without_stores_null() {
+    let w = world().await;
+    let sink = Arc::new(RecordingSink::default());
+    let deps = turn_deps(&w.pool, Arc::new(FakeLlm::scripted(replies(2))), sink.clone());
+    run(&deps, turn_ctx(&w, "t-1", Some("m-1")), "with id").await;
+    run(&deps, turn_ctx(&w, "t-2", None), "without id").await;
+    assert_eq!(user_native_id(&w.pool, "ref-1").await, vec![Some("m-1".to_string()), None]);
+    assert!(sink.ended.lock().unwrap().as_ref().unwrap().1.is_none());
+}
+
+/// The retraction arrived first (pending). The turn persists its message already tombstoned and continues: no error, a reply, and
+/// the prompt it builds from the stored row carries the placeholder, never the text.
+#[tokio::test]
+async fn a_pending_retraction_is_consumed_when_the_turn_persists_its_message() {
+    let w = world().await;
+    assert_eq!(retract_message(&w.pool, "chan", "ref-1", "m-1").await.unwrap(), RetractOutcome::Pending);
+    let sink = Arc::new(RecordingSink::default());
+    let llm = Arc::new(FakeLlm::scripted(replies(1)));
+    let deps = turn_deps(&w.pool, llm.clone(), sink.clone());
+    run(&deps, turn_ctx(&w, "t-1", Some("m-1")), "SECRET-TEXT-9d1c").await;
+    let (text, error) = sink.ended.lock().unwrap().clone().expect("the turn ended");
+    assert_eq!((text.as_str(), error), ("reply 0", None), "the in-flight turn continues normally");
+    let (content, retracted): (serde_json::Value, bool) =
+        sqlx::query_as("SELECT content, retracted_at IS NOT NULL FROM message WHERE conversation_id = $1 AND role = 'user'")
+            .bind(w.conv.0)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!((content, retracted), (serde_json::json!(""), true), "stored already tombstoned");
+    let prompt = serde_json::to_string(&llm.requests()[0].messages).unwrap();
+    assert!(
+        prompt.contains("[message retracted by the sender]") && !prompt.contains("SECRET-TEXT-9d1c"),
+        "the model sees the placeholder (run_turn_body loads the context after persisting). If the text appears, some path \
+         re-injects `user_message`: report it, do not weaken this assertion: {prompt}"
+    );
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM pending_retraction").fetch_one(&w.pool).await.unwrap();
+    assert_eq!(n, 0);
+}
+
+#[tokio::test]
+async fn an_oversize_native_message_id_inbound_is_stored_null_and_the_turn_runs() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db_with(sqlx::postgres::PgPoolOptions::new().max_connections(8)).await;
+    insert_session_channel(&pool, "chan-s", "none").await;
+    link_identity(&pool, "chan-s", "alice-native").await;
+    let (_deps, _reg, addr) = spawn_server(pool.clone(), Arc::new(FakeLlm::scripted(replies(3))), |_| {}).await;
+    let mut s = connect(addr, "chan-s").await;
+    s.send_inbound(inbound("conv-o", "k1", &"n".repeat(300), 1, "hello")).await;
+    let end = s.end().await;
+    assert!(end.error.is_none(), "an over-long adapter id must not fail the turn: {end:?}");
+    s.send_inbound(inbound("conv-o", "k2", "ok-id", 1, "again")).await;
+    assert!(s.end().await.error.is_none());
+    s.send_inbound(inbound("conv-o", "k3", "a\0b", 1, "nul")).await;
+    assert!(s.end().await.error.is_none(), "a NUL in the id must not fail the INSERT either");
+    assert_eq!(
+        user_native_id(&pool, "conv-o").await,
+        vec![None, Some("ok-id".to_string()), None],
+        "the oversize and the NUL id are stored NULL, the valid one verbatim; every message was stored"
+    );
+}
+
+#[tokio::test]
+async fn a_group_inbound_after_a_direct_one_flips_the_stored_kind_to_group_for_good() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db_with(sqlx::postgres::PgPoolOptions::new().max_connections(8)).await;
+    insert_session_channel(&pool, "chan-s", "none").await;
+    link_identity(&pool, "chan-s", "alice-native").await;
+    let (_deps, _reg, addr) = spawn_server(pool.clone(), Arc::new(FakeLlm::scripted(replies(6))), |_| {}).await;
+    let mut s = connect(addr, "chan-s").await;
+    for (key, kind, want) in [("k1", 1, Some(1i16)), ("k2", 1, Some(1)), ("k3", 2, Some(2)), ("k4", 1, Some(2))] {
+        s.send_inbound(inbound("conv-k", key, "", kind, "hi")).await;
+        s.end().await;
+        assert_eq!(kind_of(&pool, "conv-k").await, Some(want), "after {key} (kind {kind})");
+    }
+    // UNSPECIFIED is group
+    s.send_inbound(inbound("conv-u", "k5", "", 0, "hi")).await;
+    s.end().await;
+    assert_eq!(kind_of(&pool, "conv-u").await, Some(Some(2)));
+}
+
+/// `dm_only` refuses a non-DIRECT message BEFORE `run_accepted`: no conversation row, so no kind is written. Control: a DIRECT
+/// message on the same instance creates the conversation and records kind 1.
+#[tokio::test]
+async fn a_message_refused_by_dm_only_never_writes_the_kind() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db_with(sqlx::postgres::PgPoolOptions::new().max_connections(8)).await;
+    insert_session_channel(&pool, "chan-a", "adapter_attested").await;
+    link_identity(&pool, "chan-a", "alice-native").await;
+    let (_deps, _reg, addr) = spawn_server(pool.clone(), Arc::new(FakeLlm::scripted(replies(2))), |_| {}).await;
+    let mut s = connect(addr, "chan-a").await;
+    s.send_inbound(inbound("conv-g", "k1", "", 2, "hi group")).await;
+    let end = s.end().await;
+    assert!(end.error.is_some(), "a GROUP message on an adapter_attested instance is refused: {end:?}");
+    assert_eq!(kind_of(&pool, "conv-g").await, None, "refused before run_accepted: no conversation row at all");
+    s.send_inbound(inbound("conv-d", "k2", "", 1, "hi direct")).await;
+    assert!(s.end().await.error.is_none());
+    assert_eq!(kind_of(&pool, "conv-d").await, Some(Some(1)));
+}

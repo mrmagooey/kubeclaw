@@ -252,6 +252,7 @@ fn turn_ctx(
     TurnContext {
         kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
+        native_message_id: None,
         origin: Default::default(),
         conversation: conv,
         principal,

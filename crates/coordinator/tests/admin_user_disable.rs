@@ -763,6 +763,7 @@ async fn a_disabled_principals_turn_is_refused_not_permitted_and_never_reaches_t
     let ctx = TurnContext {
         kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
+        native_message_id: None,
         origin: Default::default(),
         conversation: conv,
         principal: alice,
@@ -811,6 +812,7 @@ async fn a_disabled_principals_turn_is_refused_not_permitted_and_never_reaches_t
     let ctx2 = TurnContext {
         kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
+        native_message_id: None,
         origin: Default::default(),
         conversation: conv,
         principal: alice,

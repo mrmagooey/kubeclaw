@@ -1156,6 +1156,10 @@ struct Accepted {
     direct: bool,
     /// The Inbound's `native_identity` verbatim; becomes `TurnContext::native_identity` (what `History` reports).
     native_identity: String,
+    /// The Inbound's raw `conversation_kind` (the proto value); `record_kind` writes it in `run_accepted`.
+    conversation_kind: i32,
+    /// The Inbound's `native_message_id` verbatim; becomes `TurnContext::native_message_id` when storable.
+    native_message_id: String,
     /// D7: may create a NEW conversation owned by `principal` (`may_claim`).
     claim: bool,
 }
@@ -1173,6 +1177,13 @@ impl Admit {
 /// passes the one native-identity rule (non-empty, <= 256 chars, no control character) is stored; anything else is stored as absent.
 fn storable_native_identity(native: String) -> Option<String> {
     device::valid_native(&native).then_some(native)
+}
+
+/// What a retraction can later find by: `Inbound.native_message_id` is adapter-supplied and unbounded, and it becomes a btree key
+/// (`message_native_message_idx`, the `pending_retraction` primary key), so only a value that passes the one store rule
+/// (non-empty, at most 256 BYTES, no NUL) is stored; anything else is stored as absent and the message still runs.
+fn storable_native_message_id(native: String) -> Option<String> {
+    kubeclaw_store::conversation::valid_native_message_id(&native).then_some(native)
 }
 
 /// The turn origin an admitted Inbound produces: DIRECT only when the adapter declared the conversation DIRECT (spec 5.1; the same
@@ -1419,6 +1430,8 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
         weak_sender: verified.weak_sender,
         direct: origin_for_conversation_kind(inbound.conversation_kind).direct,
         native_identity: inbound.native_identity.clone(),
+        conversation_kind: inbound.conversation_kind,
+        native_message_id: inbound.native_message_id.clone(),
         claim: may_claim(verification, inbound.conversation_kind),
     })
 }
@@ -2105,7 +2118,18 @@ async fn run_accepted(
     )
     .await
     {
-        Ok(kubeclaw_store::conversation::Claimed::Owned(row)) => row.id,
+        Ok(kubeclaw_store::conversation::Claimed::Owned(row)) => {
+            // The admitted-message path only (an Inbound refused by dm_only, /secret, ownership or an inactive principal never gets
+            // here). A failed write is logged and the turn proceeds: a missing write only makes the claim more conservative or
+            // stale, never `direct` by mistake. NB: a guard that refuses INSIDE `run_turn` runs after this write, so such a
+            // message still records the kind (the conversation row already exists by now).
+            if let Err(e) =
+                kubeclaw_store::conversation::record_kind(&deps.pool, row.id, m.conversation_kind).await
+            {
+                tracing::warn!(error = %e, instance_id = %instance_id, "recording the conversation kind failed; the claim stays conservative");
+            }
+            row.id
+        }
         Ok(claimed @ (kubeclaw_store::conversation::Claimed::NotOwned
         | kubeclaw_store::conversation::Claimed::PrincipalInactive)) => {
             // Authoritative (the admission fast path can lose a race): the turn never started, so release the key and refuse.
@@ -2166,6 +2190,7 @@ async fn run_accepted(
         conversation_ref,
         turn_id: TurnId(turn_id.to_string()),
         native_identity: storable_native_identity(m.native_identity),
+        native_message_id: storable_native_message_id(m.native_message_id),
     };
     if let Err(e) = run_turn(deps, ctx, Some(m.text), m.attachments).await {
         // `run_turn` only returns Err if its own terminal `send_end` failed to send.
@@ -3423,7 +3448,19 @@ mod verify_error_tests {
 
 #[cfg(test)]
 mod storable_native_identity_tests {
-    use super::storable_native_identity;
+    use super::{storable_native_identity, storable_native_message_id};
+
+    #[test]
+    fn storable_native_message_id_accepts_a_valid_id_and_bounds_the_rest() {
+        assert_eq!(storable_native_message_id("m-1".into()).as_deref(), Some("m-1"));
+        assert_eq!(storable_native_message_id("x".repeat(256)).map(|s| s.len()), Some(256), "256 bytes is the boundary");
+        assert_eq!(storable_native_message_id("x".repeat(257)), None);
+        assert_eq!(storable_native_message_id(String::new()), None, "empty = not provided");
+        assert_eq!(storable_native_message_id("a\0b".into()), None, "a NUL would fail the INSERT");
+        // the bound is BYTES: a euro sign is 3 bytes
+        assert!(storable_native_message_id("€".repeat(85)).is_some());
+        assert_eq!(storable_native_message_id("€".repeat(86)), None);
+    }
 
     #[test]
     fn only_a_bounded_control_free_identity_is_stored() {

@@ -81,6 +81,10 @@ pub struct TurnContext {
     /// The admitting Inbound's `native_identity`, as the adapter supplied it; stored on the user message row for `History`.
     /// `None` for turns no Inbound started (schedules, task follow-ups).
     pub native_identity: Option<String>,
+    /// The admitting Inbound's `native_message_id` when it is storable (`channel::storable_native_message_id`: non-empty, at most 256
+    /// bytes, no NUL); recorded on the user row so a later `MessageRetracted` can find it. `None` for turns no Inbound started
+    /// (schedules, task follow-ups) and for an id that is not storable (the message is still stored).
+    pub native_message_id: Option<String>,
     /// What started this turn (inbound message, schedule, or task result).
     pub kind: TurnKind,
 }
@@ -1968,73 +1972,48 @@ async fn persist_user_row(
     owned_blobs: &[kubeclaw_store::attachment::BlobRow],
     names: &HashMap<String, String>,
 ) -> anyhow::Result<i64> {
-    if owned_blobs.is_empty() {
-        // Bare string, not `{"text": text}` (Task 10 fix): `Message.content`
-        // is documented (crates/coordinator/src/llm/mod.rs) as "exactly
-        // the JSON shape that has to go out over HTTP" -- `AnthropicProvider`
-        // forwards it verbatim as the wire `content` field, and Anthropic's
-        // Messages API takes a plain string or an array of content blocks
-        // for user turns, never an arbitrary object. `FakeLlm` (used by
-        // this crate's own integration tests) never inspects request
-        // content at all, so this only ever surfaced once a shape-checking
-        // fake (this task's `reference/fake-llm`) sat on the other end of
-        // a real `AnthropicProvider` call.
-        let id = kubeclaw_store::conversation::append_message_from(
-            &deps.pool,
-            ctx.conversation,
-            "user",
-            &serde_json::json!(text),
-            None,
-            ctx.native_identity.as_deref(),
-        )
-        .await?;
-        Ok(id)
+    // Bare string, not `{"text": text}` (Task 10 fix): `Message.content` is the exact JSON that goes out over HTTP, and
+    // Anthropic takes a plain string or an array of content blocks for user turns. With attachments (A6): reference blocks,
+    // never bytes, bound to the row via `message_attachment` in the same transaction (`bind_attachments`, blob rows locked sorted).
+    let (content, shas): (serde_json::Value, Vec<String>) = if owned_blobs.is_empty() {
+        (serde_json::json!(text), Vec::new())
     } else {
-        // A6: reference blocks, never bytes -- `content` never carries
-        // raw attachment bytes, only `sha256`/`mime`/`size`, bound to
-        // the message row via `message_attachment` in the same
-        // transaction (`bind_attachments`, locked in sorted order to
-        // avoid a deadlock across concurrent binds).
         let mut blocks: Vec<serde_json::Value> = Vec::new();
         if !text.is_empty() {
             blocks.push(serde_json::json!({"type": "text", "text": text}));
         }
         for blob in owned_blobs {
-            blocks.push(attachment_block(
-                blob,
-                names.get(&blob.sha256).map(String::as_str),
-            ));
+            blocks.push(attachment_block(blob, names.get(&blob.sha256).map(String::as_str)));
         }
-        let shas: Vec<String> = owned_blobs.iter().map(|b| b.sha256.clone()).collect();
-        let id = kubeclaw_store::conversation::append_user_message_with_attachments(
-            &deps.pool,
-            ctx.conversation,
-            &serde_json::json!(blocks),
-            &ctx.channel_instance,
-            &shas,
-            ctx.native_identity.as_deref(),
-        )
-        .await
-        .map_err(|e| {
-            // `BlobGone` -> a clean turn error, never a raw sqlx/FK
-            // error surfaced through the generic `?` path below.
-            // Logged here (needs `ctx`, so stays a side effect at the
-            // call site); the actual conversion is the pure
-            // `map_attachment_append_error` below, factored out so
-            // fix round 2's unit tests can drive it directly without
-            // forcing the real sweep/bind race that produces
-            // `BlobGone` in production.
-            if let Some(gone) = e.downcast_ref::<kubeclaw_store::attachment::BlobGone>() {
-                tracing::warn!(
-                    channel_instance = ?ctx.channel_instance,
-                    sha256 = ?gone.0,
-                    "rejecting turn: attachment blob is gone (swept or never uploaded)"
-                );
-            }
-            map_attachment_append_error(e)
-        })?;
-        Ok(id)
+        (serde_json::json!(blocks), owned_blobs.iter().map(|b| b.sha256.clone()).collect())
+    };
+    let appended = kubeclaw_store::conversation::append_user_row(
+        &deps.pool,
+        kubeclaw_store::conversation::NewUserRow {
+            conversation: ctx.conversation,
+            instance: &ctx.channel_instance,
+            conversation_ref: &ctx.conversation_ref,
+            content: &content,
+            attachment_shas: &shas,
+            native_identity: ctx.native_identity.as_deref(),
+            native_message_id: ctx.native_message_id.as_deref(),
+        },
+    )
+    .await;
+    if owned_blobs.is_empty() {
+        return appended;
     }
+    appended.map_err(|e| {
+        // `BlobGone` -> a clean turn error, never a raw sqlx/FK error (the pure conversion is `map_attachment_append_error`).
+        if let Some(gone) = e.downcast_ref::<kubeclaw_store::attachment::BlobGone>() {
+            tracing::warn!(
+                channel_instance = ?ctx.channel_instance,
+                sha256 = ?gone.0,
+                "rejecting turn: attachment blob is gone (swept or never uploaded)"
+            );
+        }
+        map_attachment_append_error(e)
+    })
 }
 
 /// The body of a turn (architecture §7 steps 5-10), returning the final
@@ -4171,6 +4150,7 @@ mod claims_site_tests {
         TurnContext {
             kind: TurnKind::Inbound,
             native_identity: None,
+            native_message_id: None,
             origin: Default::default(),
             conversation: crate::ids::ConversationId(uuid::Uuid::new_v4()),
             principal: kubeclaw_store::PrincipalId(principal),

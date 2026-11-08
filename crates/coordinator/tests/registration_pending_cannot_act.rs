@@ -143,6 +143,7 @@ fn inbound_ctx(conv: kubeclaw_store::conversation::ConversationId, u: Uuid, turn
     TurnContext {
         kind: TurnKind::Inbound,
         native_identity: None,
+        native_message_id: None,
         origin: Default::default(),
         conversation: conv,
         principal: PrincipalId(u),

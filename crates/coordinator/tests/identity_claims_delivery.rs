@@ -203,6 +203,7 @@ async fn ctx(w: &World, user: PrincipalId, thread: &str, turn: &str) -> TurnCont
     TurnContext {
         kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
+        native_message_id: None,
         origin: Default::default(),
         conversation: load_or_create_conversation(&w.pool, "chan-ic", thread)
             .await

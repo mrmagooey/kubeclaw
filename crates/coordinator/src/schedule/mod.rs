@@ -570,6 +570,7 @@ async fn prepare_fire(
     let ctx = TurnContext {
         kind: crate::turn::TurnKind::Scheduled,
         native_identity: None,
+        native_message_id: None,
         origin: crate::secrets::resolve::TurnOrigin::not_direct(), // a scheduled turn is never DIRECT (spec 5.1)
         conversation,
         principal: row.principal,
