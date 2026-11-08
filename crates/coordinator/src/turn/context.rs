@@ -746,6 +746,29 @@ pub fn choose_cut(messages: &[StoredMessage], rendered: &[Message], window: u32)
         .or_else(|| cuts.last().copied())
 }
 
+/// The front-chunk cap (spec 10.2): the largest safe cut whose folded prefix fits the summariser's input budget
+/// `B = W/2 - prev_summary_tokens - tokens(SUMMARIZE_INSTRUCTION)` (saturating; `prev_summary_tokens` is the framed previous summary).
+/// If not even the first safe cut fits, the first safe cut (progress is mandatory; defensive, never taken at supported settings:
+/// spec 10.3). `None` = no safe cut at all. Bounds every summariser request at about W/2 however long the unsummarised history is.
+pub fn front_cut(messages: &[StoredMessage], rendered: &[Message], window: u32, prev_summary_tokens: u64) -> Option<usize> {
+    assert_eq!(rendered.len(), messages.len(), "rendered must be index-aligned 1:1 with messages");
+    let cuts = safe_cuts(messages);
+    let first = *cuts.first()?;
+    let instruction = tokens_of(&serde_json::json!(SUMMARIZE_INSTRUCTION));
+    let budget = (window as u64 / 2).saturating_sub(prev_summary_tokens).saturating_sub(instruction);
+    let prefix = |i: usize| -> u64 { rendered[..i].iter().map(|m| tokens_of(&m.content)).sum() };
+    // `cuts` ascends and `prefix` is monotonic, so the take_while ends at the largest cut that fits
+    Some(cuts.iter().copied().take_while(|&i| prefix(i) <= budget).last().unwrap_or(first))
+}
+
+/// What `compact` folds: `min(choose_cut, front_cut)`. The W/4 tail rule keeps the kept tail from shrinking below what it allows;
+/// the front cap keeps the summariser input from exceeding `max(W/2, first safe cut)`.
+pub fn compaction_cut(messages: &[StoredMessage], rendered: &[Message], window: u32, prev_summary_tokens: u64) -> Option<usize> {
+    let tail_rule = choose_cut(messages, rendered, window)?;
+    let front = front_cut(messages, rendered, window, prev_summary_tokens)?;
+    Some(tail_rule.min(front))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1386,6 +1409,102 @@ mod tests {
         let messages = vec![user(1, "q"), user(2, "r")];
         let mismatched: Vec<Message> = vec![];
         choose_cut(&messages, &mismatched, W);
+    }
+
+    /// `n` user rows of 20 000 chars each: `tokens_of` of the stored JSON string is (20 000 + 2) / 4 rounded up = 5 001 tokens.
+    fn big_rows(n: usize) -> Vec<StoredMessage> {
+        (1..=n as i64).map(|i| user(i, &"x".repeat(20_000))).collect()
+    }
+    const ROW: u64 = 5_001;
+
+    #[test]
+    fn front_cut_respects_half_the_window_including_the_previous_summary() {
+        let tail = big_rows(8);
+        let (r, _) = render(&tail, W);
+        // B = W/2 - 0 - tokens(SUMMARIZE_INSTRUCTION) = 32 000 - 8 = 31 992: six rows (30 006) fit, seven (35 007) do not
+        assert_eq!(front_cut(&tail, &r, W, 0), Some(6));
+        // a previous summary of the maximum size (2 048) is counted: B = 29 944, so five rows
+        assert_eq!(front_cut(&tail, &r, W, SUMMARY_MAX_TOKENS as u64), Some(5));
+        assert_eq!(6 * ROW, 30_006, "the arithmetic the two assertions rest on");
+    }
+
+    #[test]
+    fn front_cut_falls_back_to_the_first_safe_cut_when_it_exceeds_the_budget() {
+        let tail = big_rows(4);
+        let (r, _) = render(&tail, W);
+        // a previous summary that leaves a budget of 2 tokens: not even one row fits, but progress is mandatory
+        assert_eq!(front_cut(&tail, &r, W, 31_990), Some(1), "defensive: never taken at supported settings (spec 10.3)");
+    }
+
+    #[test]
+    fn front_cut_is_none_without_a_safe_cut() {
+        let tail = vec![user(1, "only")];
+        assert_eq!(front_cut(&tail, &render(&tail, W).0, W, 0), None);
+        assert_eq!(compaction_cut(&tail, &render(&tail, W).0, W, 0), None);
+    }
+
+    #[test]
+    fn front_cut_is_always_one_of_the_safe_cuts_whatever_the_budget() {
+        // a tool pair in the middle: cutting between the tool_use (index 1) and its result (index 2) is never safe
+        let tail = vec![
+            user(1, &"a".repeat(20_000)),
+            asst_tools(2, &["c1"], None),
+            tool(3, "c1", &"b".repeat(20_000)),
+            user(4, &"c".repeat(20_000)),
+            asst_text(5, "ok", None),
+            user(6, &"d".repeat(20_000)),
+        ];
+        let (r, _) = render(&tail, W);
+        let safe = safe_cuts(&tail);
+        assert!(!safe.contains(&2), "precondition: index 2 splits the pair");
+        for prev in (0..=31_990u64).step_by(997) {
+            let cut = front_cut(&tail, &r, W, prev).expect("there are safe cuts");
+            assert!(safe.contains(&cut), "prev {prev}: cut {cut} is not safe");
+        }
+    }
+
+    #[test]
+    fn compaction_cut_is_min_of_choose_cut_and_front_cut() {
+        // 8 big rows + one short: the W/4 tail rule (rows 6..9 = 15 006 tokens) says 5, the front cap says 6: the tail rule wins
+        let mut a = big_rows(8);
+        a.push(user(9, "go"));
+        let (ra, _) = render(&a, W);
+        assert_eq!((choose_cut(&a, &ra, W), front_cut(&a, &ra, W, 0)), (Some(5), Some(6)));
+        assert_eq!(compaction_cut(&a, &ra, W, 0), Some(5), "the kept tail never shrinks below what choose_cut allows");
+        // 12 big rows + one short: choose_cut says 9, the front cap says 6: the front cap wins
+        let mut b = big_rows(12);
+        b.push(user(13, "go"));
+        let (rb, _) = render(&b, W);
+        assert_eq!((choose_cut(&b, &rb, W), front_cut(&b, &rb, W, 0)), (Some(9), Some(6)));
+        assert_eq!(compaction_cut(&b, &rb, W, 0), Some(6), "the summariser input never exceeds the cap");
+    }
+
+    /// The convergence argument of spec 10.3 as a pure simulation (no LLM): each pass folds `compaction_cut` rows into a summary of
+    /// at most 2 048 tokens; the unsummarised length falls every pass and the loop ends under the threshold.
+    #[test]
+    fn a_multi_pass_simulation_terminates_and_every_pass_makes_progress() {
+        let simulate = |n_big: usize| -> Vec<usize> {
+            let mut rows = big_rows(n_big);
+            rows.push(user(n_big as i64 + 1, "go"));
+            let mut summary_tokens = 0u64;
+            let mut cuts = Vec::new();
+            loop {
+                let total: u64 = summary_tokens + rows.iter().map(|m| tokens_of(&m.content)).sum::<u64>();
+                if total <= threshold(W) || cuts.len() > 40 {
+                    return cuts;
+                }
+                let (r, _) = render(&rows, W);
+                let cut = compaction_cut(&rows, &r, W, summary_tokens).expect("a safe cut exists while more than one row remains");
+                assert!(cut >= 1, "every pass folds at least one row");
+                cuts.push(cut);
+                rows.drain(..cut);
+                summary_tokens = SUMMARY_MAX_TOKENS as u64; // the worst case: every summary at its cap
+            }
+        };
+        assert_eq!(simulate(24).len(), 3, "24 big rows: 3 passes (the integration test below uses these numbers)");
+        let long = simulate(60);
+        assert!(long.len() > 8, "60 big rows need more passes than one turn may run, so the cap is reachable: {long:?}");
+        assert!(long.len() <= 40, "but the simulation ends: every pass strictly shortens the unsummarised tail");
     }
 
     #[test]

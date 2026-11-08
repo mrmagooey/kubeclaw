@@ -1752,6 +1752,11 @@ pub(crate) async fn tool_job_identity(
 /// practice; hitting it is a turn error to the channel, never a silent cutoff
 /// of the model's output.
 pub const MAX_TURN_ITERATIONS: usize = 25;
+/// The most compaction passes one `build_prompt` call may run (spec 10.1). A tombstone deletes every summary covering the row, so a
+/// long conversation may need `N / (W/2)` passes to rebuild its summary; each successful pass persists, so a turn that hits the cap
+/// ends with `context::IRREDUCIBLE_ERROR` and the next turn resumes. A pass `compact` loses (`insert_summary_if_newer` returned
+/// false: the epoch moved, or another turn compacted at least as far) still counts.
+pub const MAX_COMPACTION_PASSES: u32 = 8;
 /// Appended to a reply the provider cut off at the output limit (docs/specs/2026-10-29-v2-small-interface-items.md B4). Appended
 /// verbatim, leading blank lines included, BEFORE any reply guard sees the text; stored in history and replayed (documented).
 pub const OUTPUT_LIMIT_MARKER: &str = "\n\n[reply cut off: output limit reached]";
@@ -1800,17 +1805,18 @@ fn splice_prompt(
 }
 
 /// Builds this iteration's prompt and enforces the compaction rule (spec
-/// §7) before every LLM call: if the estimated size is over
-/// `context::threshold(window)`, compact once and rebuild from a freshly
-/// reloaded `ctxw` -- never drifting from what a later turn will load --
-/// then fail the turn if it is STILL over threshold
-/// (`context::IRREDUCIBLE_ERROR`, D11b) rather than silently truncating.
-/// At most one compaction attempt per call: `compact` itself already folds
-/// as much as `context::choose_cut` can safely cut, so a prompt that is
-/// still over threshold right after a fresh compaction is a genuine
-/// anomaly (pathological hook context or tool catalog, spec §7), not
-/// something a second attempt would fix. In a covered turn the summariser is given
-/// `held::summary_source` (unvetted text stripped) and the held rows' full content is put back in `ctxw` after the reload.
+/// §7) before every LLM call: while the estimated size is over
+/// `context::threshold(window)`, compact and rebuild from a freshly
+/// reloaded `ctxw` (new summary, new retraction epoch, `restore_held` for a
+/// covered turn) -- never drifting from what a later turn will load -- up to
+/// [`MAX_COMPACTION_PASSES`] times, then fail the turn if it is STILL over
+/// threshold (`context::IRREDUCIBLE_ERROR`, D11b) rather than silently
+/// truncating. Each pass summarises at most about W/2 tokens
+/// (`context::compaction_cut`), so the loop converges even when the whole
+/// history is unsummarised, which is what a tombstone that deleted the
+/// latest summary leaves behind (docs/specs/2026-10-30-v2-conversation-context.md
+/// 10.3). In a covered turn the summariser is given `held::summary_source`
+/// (unvetted text stripped, epoch carried) and the held rows' full content is put back in `ctxw` after each reload.
 #[allow(clippy::too_many_arguments)]
 async fn build_prompt(
     deps: &TurnDeps,
@@ -1828,7 +1834,8 @@ async fn build_prompt(
     model_documents: &HashMap<String, Vec<rich::ModelDocument>>,
     held_rows: &held::HeldRows,
 ) -> anyhow::Result<Vec<Message>> {
-    for pass in 0..2 {
+    let mut passes: u32 = 0;
+    loop {
         let source_messages = match current_message_id {
             Some(id) => context::resolve_attachment_blocks(
                 &ctxw.messages,
@@ -1863,15 +1870,15 @@ async fn build_prompt(
         if e <= context::threshold(window) {
             return Ok(splice_prompt(ctxw, &rendered, hook_mark, injected));
         }
-        if pass == 1 {
+        if passes == MAX_COMPACTION_PASSES {
             anyhow::bail!(context::IRREDUCIBLE_ERROR);
         }
         // A covered turn's unvetted text is stripped from what the summariser sees, and put back in memory after the reload.
         compact(deps, ctx, &held::summary_source(ctxw, held_rows), window, e).await?;
+        passes += 1;
         *ctxw = load_context(&deps.pool, ctx.conversation).await?;
         held::restore_held(&mut ctxw.messages, held_rows);
     }
-    unreachable!("the loop above always returns or bails on its second pass")
 }
 
 /// Folds the oldest safe-to-cut prefix of `ctxw.messages` into an updated,
@@ -1895,7 +1902,12 @@ async fn compact(
     let placeholders =
         context::resolve_attachment_blocks(&ctxw.messages, 0, &HashMap::new(), &HashSet::new());
     let (rendered, elided) = context::render(&placeholders, window);
-    let cut = context::choose_cut(&ctxw.messages, &rendered, window)
+    // The previous summary is part of the summariser's input: count it (framed, as it is sent) against the front-chunk budget.
+    let prev_summary_tokens = ctxw
+        .summary
+        .as_ref()
+        .map_or(0, |s| context::tokens_of(&context::frame_summary(&s.content, &s.retained_message_ids).content));
+    let cut = context::compaction_cut(&ctxw.messages, &rendered, window, prev_summary_tokens)
         .ok_or_else(|| anyhow::anyhow!(context::IRREDUCIBLE_ERROR))?;
     let mut messages: Vec<Message> = ctxw
         .summary
