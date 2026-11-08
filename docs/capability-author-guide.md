@@ -522,6 +522,9 @@ unknown key under it is rejected at `put`.
   (the group name must start with one of them) and/or `sources` (the membership's source must
   equal one of them; `oidc:*` matches any `oidc:` source). An object with neither key is
   refused: use `true`. Matching is case-sensitive and byte-wise.
+- `conversation_kind`: boolean. `true` asks for the `conversation_kind` claim ("Direct or group", below). It describes the conversation, not the user, so it needs no
+  username, email or group lookup, and a declaration of only this claim does not count as reading user attributes (an `all`-scope guard that declares only it gets no
+  identity-disclosure warning).
 - Not declarable: status (a disabled user never gets a token that carries claims; a workload that declares nothing still receives the flag-only token) and a display name (not stored).
 - Declare the least you need. `groups: true` makes the admin `put` return a warning
   (`identity_claims.groups is unfiltered; principals in many groups may exceed the token budget`)
@@ -539,12 +542,13 @@ unknown key under it is rejected at `put`.
 | `username` | string | The user's username (`svc:<capability>` for a service principal). |
 | `email` | string or `null` | `null` means you declared it and the user has no email on record. |
 | `groups` | array of `{name, source}` | Sorted by `(name, source)`; `[]` means you declared it and nothing matched. |
+| `conversation_kind` | string | Present only if you declared it, on every call token that has a conversation (capability calls, hooks, gateway callee calls, the tool-Job file): `"direct"` or `"group"`. See "Direct or group" below. |
 
 Three states are distinct and a verifier must keep them so: **absent** (not declared, or not
 disclosed), **`[]`** (a group list that is declared and empty) and **`null`** (an email that is
 declared and not on record). In Rust, `kubeclaw-broker` exports `IdentityClaims`, which is `#[non_exhaustive]` with `channel_verified: Option<bool>`, `channel_trust: Option<String>`,
 `username: Option<String>`, `email: Option<Option<String>>` and
-`groups: Option<Vec<GroupClaim>>`, where `GroupClaim { name, source }`.
+`groups: Option<Vec<GroupClaim>>` and `conversation_kind: Option<String>`, where `GroupClaim { name, source }`.
 
 ### Unverified channels disclose nothing
 
@@ -552,6 +556,23 @@ When `channel_verified` is `false` you receive ONLY `channel_verified: false` an
 (`"unverified"` or `"attested"`): no username, no email, no groups, whatever you declared. Never authorize on a missing claim as if it were an
 empty one: a missing `groups` on an unverified channel does NOT mean "the user is in no
 groups". Check `channel_verified` first and refuse or degrade.
+
+### Direct or group: `conversation_kind`
+
+Authority: `docs/specs/2026-10-30-v2-conversation-context.md`. Declare `"conversation_kind": true` and every identity token you receive for a call that belongs to a
+conversation says whether that conversation is one-to-one. A memory capability uses it to avoid recalling private facts in a group room.
+
+- `"direct"` only when the adapter marked the conversation DIRECT on every message it has sent in it. A conversation that has ever carried a GROUP or an UNSPECIFIED
+  message reads `"group"` for good: the kind never goes back to direct. Anything not known to be direct is `"group"`: a conversation stored before this feature
+  existed (until its next DIRECT message) and a conversation with no stored row. A failed lookup fails the call; it never reads `"direct"`.
+- Treat any value other than `"direct"` as `"group"`.
+- The adapter asserts the kind. On `none` and `adapter_attested` channels the claim is exactly as honest as the adapter, and with a verified scheme it is still
+  adapter-asserted. A lying adapter can make a group read `"direct"`.
+- It is disclosed on every channel, unverified ones included: it describes the conversation, not the user, so the rule above ("Unverified channels disclose nothing")
+  does not remove it.
+- Scheduled turns and background-task follow-ups read the stored kind of their conversation. `kubeclaw.on_task_complete` always reads `"group"`: that delivery is about a
+  principal, not a conversation, so its token carries no conversation reference. A service-mode call (a capability acting as itself, including a service-mode `/mcp`
+  callee) reads `"group"` too. Tool-listing tokens carry no claims at all.
 
 ### How far to trust a group
 
@@ -1442,6 +1463,9 @@ These are limits of the contract, recorded so you design around them instead of 
 - **A task ending is announced, not delivered to the user.** A capability that declares `kubeclaw.on_task_complete` is told when a task completed, failed or timed out
   ([section 5o](#5o-task-completion-hook-out-of-band-notification)). KubeClaw sends nothing to the user itself: a notifier is a capability you write, and it is only
   called for users who hold the `capability:<name>` grant.
+- **A retraction is not propagated to you.** When a user retracts a message, KubeClaw tombstones its own stored copy: the model sees "[message retracted by the sender]",
+  `History` omits it, its attachments are deleted and the summaries that covered it are discarded. Copies you already hold (`on_turn_pre` text, `on_attachment` bytes,
+  `on_turn_post` `include_text`, tool arguments) are not recalled, and there is no retraction hook; if you keep message-derived data, give it your own retention policy.
 
 ## 5k. Fronting an unmodified MCP server
 

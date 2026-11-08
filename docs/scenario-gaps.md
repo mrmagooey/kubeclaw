@@ -21,7 +21,7 @@ a third party builds on KubeClaw's interfaces (reference adapters are vehicles, 
 | 4 | PDF summary | Supported ≤ native budget | Hook-derived text not retained across turns (medium) |
 | 5 | Safety review hook | Supported (`on_turn_reply`) | Guard coverage is grant-scoped by default and mandatory with `hook_config.<guard>.scope: "all"` (delivered: mandatory hook coverage); service-mode `/mcp` stays unguarded (low) |
 | 6 | Send an email | Supported via HTTP mail APIs | No credential injection for SMTP AUTH ✔ (high if SMTP is in scope) |
-| 7 | Signal | Core side done; adapter unbuilt | No retract/edit/disappearing-message events (medium) |
+| 7 | Signal | Core side done; adapter unbuilt | Retraction delivered (`MessageRetracted`, best effort); no edit event; no disappearing-message timer (low) |
 | 8 | nmap scan | Partial | No argument-aware authorization ✔ (high) |
 | 9 | Failure notification | Model-only | No typed tool-failure event on the channel protocol ✔ (high) |
 | 10 | Register an MCP server | Supported for in-cluster HTTP | No OAuth for remote MCP; no stdio; no tool-drift control (medium-high) |
@@ -64,6 +64,10 @@ These recur across scenarios and are the strongest candidates for core work.
    args, so a memory capability may recall private facts in group rooms. Signal-style message retraction is likewise
    absent. Shape: an opt-in `conversation_kind` claim; an inbound `MessageRetracted{native_message_id}` that redacts the
    stored transcript entry.
+   delivered: conversation context (docs/specs/2026-10-30-v2-conversation-context.md; plan docs/plans/2026-10-30-v2-conversation-context.md): the opt-in
+   `identity_claims.conversation_kind` claim (`"direct"` only for a conversation the adapter always marked DIRECT; `on_task_complete` and service mode read `"group"`) and the
+   adapter frame `MessageRetracted` (`ChannelMsg` field 6, `Features.retractions` field 11), which tombstones the stored message in place. Best effort: derived assistant and
+   tool rows and capability-held copies are not recalled, and no `on_message_retracted` hook exists.
 
 ## Per-scenario findings
 
@@ -91,7 +95,7 @@ These recur across scenarios and are the strongest candidates for core work.
   storage by design), recalls via `on_turn_pre` with `first_turn`, can capture via `on_turn_post`, and erases on
   `kubeclaw/on_principal_erased`.
 - **Interface gaps:**
-  - (medium) No `conversation_kind` for capabilities (`crates/broker/src/token.rs:353-364`); see cross-cutting #7.
+  - (delivered) `conversation_kind` identity claim for capabilities; see cross-cutting #7.
   - (low) No user-initiated "forget me" that fans out `on_principal_erased`; erase is operator-only.
   - (low) No per-principal storage quota for capabilities.
 - **Docs:** no worked memory-capability recipe (pieces across author guide §5b/5c/5h/5m); no warning that `on_turn_pre`

@@ -2336,6 +2336,19 @@ Shipped: `hook_config.<guard>.scope: "granted" | "all"` on `on_turn_pre`, `on_to
 - A malformed stored `hook_config.<hook>.scope` (direct SQL only) is read as `granted` and logs a warning on every manifest load (not once); the hook silently stays non-mandatory.
 - Still outside `all` coverage: service-mode `/mcp` calls, the 5a output preview (never shown to the result guard) and the coordinator's own fixed texts.
 
+### From conversation context, `docs/specs/2026-10-30-v2-conversation-context.md`
+
+Shipped (migration `0063`): the opt-in `identity_claims.conversation_kind` claim (`"direct"` only for a stored kind of DIRECT; `conversation.kind` is monotonic, group absorbs) on every claim-bearing token, and the adapter frame `MessageRetracted` (`ChannelMsg` field 6, `Features.retractions` field 11) that tombstones a stored user message in place, with a 24 h `pending_retraction` for a frame that overtakes its message, a `retraction_epoch` that discards in-flight summaries, a per-(instance, ref) advisory lock, multi-pass compaction (cap 8, W/2 front chunk) and a session-loop gate slot.
+
+- A retraction arriving more than 24 h before its message is stored is lost.
+- Best effort only: the assistant's replies and `tool_use`/`tool_result` rows that quoted the message, capability-held copies, and content a turn already running used are not recalled.
+- A continuous stream of retractions can keep discarding in-flight compaction passes; a turn may end with the irreducible-prompt error until the stream pauses (bounded at 8 passes).
+- `on_task_complete` and service-mode mints read `"group"` (they carry no conversation reference); pre-migration conversations read `"group"` until their next DIRECT message.
+- A guard that refuses a first message inside `run_turn` still records the conversation kind (the write precedes the guard).
+- No sender check on a retraction (an adapter can already delete a conversation).
+- Follow-ups, none built: (1) an `on_message_retracted` notification hook for capability-held copies; (2) tombstoning or redacting derived assistant and tool rows; (3) edits as a first-class event, Matrix `m.room.redaction` translation, a Signal adapter; (4) an optional `native_message_id` on `HistoryMessage` (proto field 7).
+- Test levels: unit, `crates/store/tests/message_retraction.rs` and `retraction_locking.rs`, `crates/coordinator/tests/message_retraction.rs`, e2e `conversation_context` and `docs_conversation_context`.
+
 ## 5. What to do next
 
 ### 5a. Finish M2c (small)

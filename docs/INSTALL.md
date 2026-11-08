@@ -897,7 +897,8 @@ independent: widening one never widens the other.
   relied on a widened `unverified-ceiling`. **Upgrade the adapter first** (it must send
   `conversation_kind`, see `docs/channel-adapter-guide.md` section 13), or every message is refused.
 - **Instances are DM-only.** An `adapter_attested` instance is `dm_only`: a message whose `conversation_kind` is not DIRECT ends with
-  `group_tools_disabled`, and the bot sends no model reply and runs no tools in groups (`group_tools_disabled`).
+  `group_tools_disabled`, and the bot sends no model reply and runs no tools in groups (`group_tools_disabled`). The conversation kind the adapter sends is also what a capability's
+  `conversation_kind` claim reports (`docs/capability-author-guide.md` section 5c).
 - **Anonymous senders need a quota bucket.** A sender who is not linked to a user is the anonymous principal, and it is refused unless a
   `channel_instance` `llm_turn` quota bucket exists for the instance. Anonymous senders need a `channel_instance` `llm_turn` quota bucket:
   `kubeclaw-admin quota set --channel-instance <instance id> --kind llm_turn --capacity 20 --refill-per-second 0.05` (the same as
