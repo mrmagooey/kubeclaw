@@ -27,6 +27,12 @@
       "uniqueItems": true,
       "items": { "type": "string", "pattern": "^(\\*|[A-Za-z0-9_-]{1,64})$" }
     },
+    "parallel_tools": {
+      "type": "array",
+      "maxItems": 64,
+      "uniqueItems": true,
+      "items": { "type": "string", "pattern": "^(\\*|[A-Za-z0-9_-]{1,64})$" }
+    },
     "hook_config": {
       "type": "object",
       "propertyNames": { "enum": ["kubeclaw/on_turn_pre", "kubeclaw/on_attachment", "kubeclaw/on_tool_result",
