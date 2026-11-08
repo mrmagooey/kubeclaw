@@ -19,13 +19,16 @@
 //! `nonconforming-identity-stub http://127.0.0.1:9000`. Driven by
 //! `conformance/channel/tests/nonconforming_stub.rs`.
 //!
+//! With `bad-retraction` it sends a `MessageRetracted` with an EMPTY id, then a well-formed Inbound from a Register that did not
+//! declare `retractions` (the retraction advisory must warn on both).
+//!
 //! With the optional `malformed-cancel` mode it instead sends two CONTROL inbounds (G5a): a CANCEL
 //! that carries an attachment (violates `cancel_control_wellformed`) and a well-formed CANCEL whose
 //! `native_identity` is pre-namespaced (violates check 2 on a control inbound too).
 
 use kubeclaw_proto::channel::{
     channel_msg, channel_service_client::ChannelServiceClient, AttachmentRef, ChannelMsg, Control,
-    Features, Inbound, Register,
+    Features, Inbound, MessageRetracted, Register,
 };
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -76,7 +79,17 @@ async fn main() -> anyhow::Result<()> {
         native_message_id: String::new(),
     };
 
-    let inbounds = if std::env::args().nth(2).as_deref() == Some("malformed-cancel") {
+    // `bad-retraction`: a MessageRetracted with an EMPTY id, then a well-formed Inbound, from a Register that did not declare
+    // `retractions` (the retraction advisory must WARN on both, and must never fail the run).
+    let bad_retraction = std::env::args().nth(2).as_deref() == Some("bad-retraction");
+
+    let inbounds = if bad_retraction {
+        // a conforming identity, so check 2 passes
+        vec![Inbound {
+            native_identity: "U1".into(),
+            ..bad_inbound.clone()
+        }]
+    } else if std::env::args().nth(2).as_deref() == Some("malformed-cancel") {
         let cancel = Inbound {
             text: String::new(),
             idempotency_key: String::new(),
@@ -108,6 +121,17 @@ async fn main() -> anyhow::Result<()> {
         payload: Some(channel_msg::Payload::Register(register)),
     })
     .await?;
+    // Sent BEFORE the Inbound: the harness cuts the session off after the first message (the forced drop of check 5).
+    if bad_retraction {
+        tx.send(ChannelMsg {
+            payload: Some(channel_msg::Payload::MessageRetracted(MessageRetracted {
+                conversation_ref: "C-stub".into(),
+                native_message_id: String::new(),
+            })),
+        })
+        .await?;
+    }
+
     for inbound in inbounds {
         tx.send(ChannelMsg {
             payload: Some(channel_msg::Payload::Inbound(inbound)),

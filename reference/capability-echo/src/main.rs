@@ -848,6 +848,9 @@ fn claims_json(claims: &IdentityClaims) -> Value {
             .collect();
         m.insert("groups".into(), Value::Array(groups));
     }
+    if let Some(k) = &claims.conversation_kind {
+        m.insert("conversation_kind".into(), json!(k));
+    }
     Value::Object(m)
 }
 
@@ -1885,7 +1888,7 @@ mod tests {
             username: Some("alice".into()),
             email: Some(Some("a@example.com".into())),
             groups: Some(vec![GroupClaim::new("authors", "local")]),
-            conversation_kind: None,
+            conversation_kind: Some("group".into()),
         };
         let tok = ring
             .mint_identity_with("p", "c", "r", "echo", &full, Duration::from_secs(60))
@@ -1896,9 +1899,23 @@ mod tests {
             json!({
                 "channel_verified": false, "channel_trust": "attested", "username": "alice",
                 "email": "a@example.com",
-                "groups": [{"name": "authors", "source": "local"}]
+                "groups": [{"name": "authors", "source": "local"}],
+                "conversation_kind": "group"
             })
         );
+    }
+
+    #[test]
+    fn claims_json_reflects_conversation_kind_only_when_present() {
+        let ring = KeyRing::generate("k1");
+        let only_kind = PrincipalClaims { conversation_kind: Some("direct".into()), ..Default::default() };
+        let tok = ring.mint_identity_with("p", "c", "r", "echo", &only_kind, Duration::from_secs(60)).unwrap();
+        let v = claims_json(&ring.verifying_only().verify_identity(&tok, "echo").unwrap());
+        assert_eq!(v, json!({"conversation_kind": "direct"}), "{v}");
+        let none = PrincipalClaims::default();
+        let tok = ring.mint_identity_with("p", "c", "r", "echo", &none, Duration::from_secs(60)).unwrap();
+        let v = claims_json(&ring.verifying_only().verify_identity(&tok, "echo").unwrap());
+        assert_eq!(v, json!({}), "absent when not declared: {v}");
     }
 
     #[test]

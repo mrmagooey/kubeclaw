@@ -2,7 +2,7 @@
 //!
 //! It implements no cryptography, no transport and no Signal. It exists only to let the e2e harness make "an adapter" send an
 //! `Inbound` with a chosen un-namespaced `native_identity` (an ACI-shaped UUID), `attested_fingerprint`, `conversation_kind`
-//! and message id (the idempotency key), and an `IdentityEvent`, and to read back what the coordinator replied. Production
+//! and message id (the idempotency key), an `IdentityEvent`, and a `MessageRetracted`, and to read back what the coordinator replied. Production
 //! device adapters are third party.
 use axum::{
     extract::{Query, State},
@@ -21,7 +21,7 @@ use tonic::Request;
 use kubeclaw_proto::channel::{
     channel_msg, channel_service_client::ChannelServiceClient, coordinator_msg, ChannelMsg,
     Control, ConversationKind, CoordinatorMsg, Features, IdentityEvent, IdentityEventKind, Inbound,
-    Register,
+    MessageRetracted, Register,
 };
 
 const CRED_HEADER: &str = "x-kubeclaw-channel-credential";
@@ -66,7 +66,7 @@ impl Config {
                 threads: false,
                 reactions: false,
                 tool_events: false,
-                retractions: false,
+                retractions: true,
                 max_message_bytes: MAX_MESSAGE_BYTES,
                 acks: false,
             }),
@@ -95,6 +95,9 @@ struct InboundRequest {
     /// Send even if `message_id` was already sent (the e2e tests of redelivery need the SAME key to reach the coordinator twice).
     #[serde(default)]
     redeliver: bool,
+    /// The adapter-native id of this message; what a later `/retract` names.
+    #[serde(default)]
+    native_message_id: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -104,6 +107,13 @@ struct IdentityEventRequest {
     kind: String,
     #[serde(default)]
     fingerprint: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetractRequest {
+    conversation_ref: String,
+    native_message_id: String,
 }
 
 /// `"direct" | "group" | "unspecified" | ""` or a raw integer (so a test can send a value the coordinator does not know).
@@ -158,7 +168,7 @@ fn build_inbound(req: &InboundRequest, now_ms: i64) -> Result<Inbound, String> {
         control: parse_control(&req.control)?,
         conversation_kind: parse_conversation_kind(&req.kind)?,
         attested_fingerprint: req.fingerprint.clone(),
-        native_message_id: String::new(),
+        native_message_id: req.native_message_id.clone(),
     })
 }
 
@@ -173,6 +183,16 @@ fn build_identity_event(req: &IdentityEventRequest) -> Result<ChannelMsg, String
             fingerprint: req.fingerprint.clone(),
         })),
     })
+}
+
+/// Forwards exactly what it is given (an empty or over-long id included): the e2e and conformance tests send malformed ids on purpose.
+fn build_retraction(req: &RetractRequest) -> ChannelMsg {
+    ChannelMsg {
+        payload: Some(channel_msg::Payload::MessageRetracted(MessageRetracted {
+            conversation_ref: req.conversation_ref.clone(),
+            native_message_id: req.native_message_id.clone(),
+        })),
+    }
 }
 
 fn now_millis() -> i64 {
@@ -272,6 +292,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/healthz", get(|| async { "ok" }))
         .route("/inbound", post(post_inbound))
         .route("/identity-event", post(post_identity_event))
+        .route("/retract", post(post_retract))
         .route("/replies", get(get_replies))
         .with_state(state)
 }
@@ -330,6 +351,17 @@ async fn post_identity_event(
             Json(serde_json::json!({"error": e})),
         ),
     }
+}
+
+async fn post_retract(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<RetractRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let _ = s.outbox.send(build_retraction(&req)).await;
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({"sent": true})),
+    )
 }
 
 #[derive(Deserialize)]
@@ -655,5 +687,75 @@ mod tests {
             rx.try_recv().is_err(),
             "an oversized message never reaches the wire"
         );
+    }
+
+    #[test]
+    fn inbound_request_passes_native_message_id_through() {
+        let r = InboundRequest { native_message_id: "nm-1".into(), ..req("n") };
+        assert_eq!(build_inbound(&r, 0).unwrap().native_message_id, "nm-1");
+        // absent = empty, as before
+        assert_eq!(build_inbound(&req("n"), 0).unwrap().native_message_id, "");
+        let parsed: InboundRequest = serde_json::from_str(r#"{"native_identity":"n","native_message_id":"x"}"#).unwrap();
+        assert_eq!(parsed.native_message_id, "x");
+    }
+
+    #[test]
+    fn retract_endpoint_builds_a_message_retracted_frame() {
+        let m = build_retraction(&RetractRequest { conversation_ref: "C1".into(), native_message_id: "nm-1".into() });
+        match m.payload {
+            Some(channel_msg::Payload::MessageRetracted(r)) => {
+                assert_eq!((r.conversation_ref.as_str(), r.native_message_id.as_str()), ("C1", "nm-1"));
+            }
+            other => panic!("{other:?}"),
+        }
+        // the vehicle forwards whatever it is given (the e2e and conformance tests send malformed ids on purpose)
+        let empty = build_retraction(&RetractRequest { conversation_ref: String::new(), native_message_id: String::new() });
+        assert!(matches!(empty.payload, Some(channel_msg::Payload::MessageRetracted(_))));
+        assert!(serde_json::from_str::<RetractRequest>(r#"{"conversation_ref":"c","native_message_id":"m","bogus":1}"#).is_err());
+    }
+
+    #[test]
+    fn register_declares_retractions() {
+        let cfg = Config {
+            coordinator_addr: "http://x".into(),
+            instance_id: "i".into(),
+            credential_file: "/dev/null".into(),
+            http_bind: "127.0.0.1:0".into(),
+        };
+        let f = cfg.register().features.unwrap();
+        assert!(f.retractions);
+        assert!(!f.tool_events && !f.attachments, "nothing else changed");
+    }
+
+    #[tokio::test]
+    async fn the_retract_route_sends_the_frame_on_the_outbox() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let app = build_router(Arc::new(AppState {
+            outbox: tx,
+            replies: Arc::new(Mutex::new(Replies::default())),
+            seen: Mutex::new(HashSet::new()),
+        }));
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::post("/retract")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"conversation_ref":"C1","native_message_id":"nm-1"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        match rx.try_recv().unwrap().payload {
+            Some(channel_msg::Payload::MessageRetracted(r)) => assert_eq!(r.native_message_id, "nm-1"),
+            other => panic!("{other:?}"),
+        }
+        // a malformed body is a 4xx and sends nothing (control)
+        let bad = app
+            .oneshot(HttpRequest::post("/retract").header("content-type", "application/json").body(Body::from(r#"{"bogus":1}"#)).unwrap())
+            .await
+            .unwrap();
+        assert!(bad.status().is_client_error());
+        assert!(rx.try_recv().is_err());
     }
 }
