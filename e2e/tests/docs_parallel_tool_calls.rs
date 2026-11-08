@@ -56,6 +56,8 @@ fn install_and_admin_docs_describe_the_bound_the_flags_and_the_warnings() {
             "### Parallel tool calls",
             "a coordinator-wide cap on concurrent tool Jobs is a known limit, so use a ResourceQuota",
             "migration `0064_parallel_tool_calls.sql`",
+            "or a registry tool whose bound egress profile requires approval or does not match its image",
+            "had their `on_tool_call` guards run, even though they receive the failure/interrupted text instead of a result",
         ],
     );
     assert_mentions(
