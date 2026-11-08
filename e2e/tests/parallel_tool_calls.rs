@@ -22,6 +22,9 @@ const ECHO_ENDPOINT: &str = "http://capability-echo.kubeclaw-e2e.svc.cluster.loc
 const DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const ADMIN_PASSWORD: &str = "correct-horse-battery-pt-e2e";
 const USER: &str = "pt-e2e-user";
+/// The native identity channel-http sends as: `seed-e2e-fixture` links only `e2e-user` to the seeded principal, so any other
+/// `user` resolves to anonymous and the turn is refused (`anonymous_no_bucket`).
+const NATIVE_USER: &str = "e2e-user";
 const INSTANCE: &str = "http-e2e-pt";
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -152,7 +155,7 @@ struct Span {
 }
 
 /// The `tool` rows of `conv` in row order, as spans; also asserts the assistant row carried exactly `n` `tool_use` blocks.
-fn spans(conv: &str, n: usize) -> Result<Vec<Span>> {
+fn spans(conv: &str, n: usize, end: &Value) -> Result<Vec<Span>> {
     let tool_rows: Value = serde_json::from_str(&psql_scalar(&format!(
         "SELECT coalesce(json_agg(m.content ORDER BY m.id), '[]'::json)::text FROM message m JOIN conversation c ON c.id = m.conversation_id \
          WHERE c.conversation_ref = '{conv}' AND m.role = 'tool'"
@@ -161,9 +164,9 @@ fn spans(conv: &str, n: usize) -> Result<Vec<Span>> {
         "SELECT coalesce(max(jsonb_array_length(m.content)), 0) FROM message m JOIN conversation c ON c.id = m.conversation_id \
          WHERE c.conversation_ref = '{conv}' AND m.role = 'assistant' AND m.content::text LIKE '%tool_use%'"
     ))?;
-    ensure!(uses.trim() == n.to_string(), "the assistant row should carry exactly {n} tool_use blocks, found {uses}");
+    ensure!(uses.trim() == n.to_string(), "the assistant row should carry exactly {n} tool_use blocks, found {uses}; the turn ended with {end}");
     let rows = tool_rows.as_array().ok_or_else(|| anyhow!("tool rows are not an array"))?;
-    ensure!(rows.len() == n, "expected {n} tool rows, found {}: {tool_rows}", rows.len());
+    ensure!(rows.len() == n, "expected {n} tool rows, found {}: {tool_rows}; the turn ended with {end}", rows.len());
     rows.iter()
         .map(|content| {
             let block = &content[0];
@@ -196,16 +199,16 @@ fn two_sleep_calls_overlap_only_when_the_capability_lists_the_tool() -> Result<(
 
     let (adapter, _pf) = register(&admin, json!([]))?;
     let conv = unique("pt-conv-serial");
-    adapter.say_done(USER, &conv, &batch, &unique("k"))?;
-    let s = spans(&conv, 2)?;
+    let end = adapter.say_done(NATIVE_USER, &conv, &batch, &unique("k"))?;
+    let s = spans(&conv, 2, &end)?;
     assert_eq!(s.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["toolu_fake_01", "toolu_fake_02"], "rows in call order");
     assert!(s[0].end_ms <= s[1].start_ms, "not listed: the second call starts after the first ended: {s:?}");
     drop(adapter);
 
     let (adapter, _pf) = register(&admin, json!(["sleep"]))?;
     let conv = unique("pt-conv-parallel");
-    adapter.say_done(USER, &conv, &batch, &unique("k"))?;
-    let s = spans(&conv, 2)?;
+    let end = adapter.say_done(NATIVE_USER, &conv, &batch, &unique("k"))?;
+    let s = spans(&conv, 2, &end)?;
     assert_eq!(s.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["toolu_fake_01", "toolu_fake_02"], "rows in call order");
     assert!(overlap(&s[0], &s[1]), "listed: the two calls overlapped: {s:?}");
     Ok(())
@@ -222,8 +225,8 @@ fn a_mixed_batch_serialises_around_the_barrier_and_keeps_call_order() -> Result<
     let _restore = RestoreEcho::snapshot(&admin)?;
     let (adapter, _pf) = register(&admin, json!(["sleep"]))?;
     let conv = unique("pt-conv-mixed");
-    adapter.say_done(USER, &conv, &directive(&[("echo__sleep", 1500), ("echo__sleep_serial", 1500), ("echo__sleep", 1500)]), &unique("k"))?;
-    let s = spans(&conv, 3)?;
+    let end = adapter.say_done(NATIVE_USER, &conv, &directive(&[("echo__sleep", 1500), ("echo__sleep_serial", 1500), ("echo__sleep", 1500)]), &unique("k"))?;
+    let s = spans(&conv, 3, &end)?;
     assert_eq!(s.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["toolu_fake_01", "toolu_fake_02", "toolu_fake_03"]);
     assert!(s[0].end_ms <= s[1].start_ms, "the barrier starts after call 1 ended: {s:?}");
     assert!(s[1].end_ms <= s[2].start_ms, "call 3 starts after the barrier ended: {s:?}");
