@@ -365,8 +365,8 @@ turn); an empty key means no dedupe. Generate one stable key per user message an
 Spec: `docs/specs/2026-10-30-v2-conversation-context.md`. When a user retracts or deletes a message on your surface, send `ChannelMsg.message_retracted` (field 6) with the
 `conversation_ref` you sent on the Inbound and the `native_message_id` you sent with it (`Inbound.native_message_id`, section 14). The coordinator then:
 
-- empties the stored user message in place (the row stays so the transcript keeps its shape): the model sees `[message retracted by the sender]` in its place, `History` and
-  the `read_message` built-in no longer return it, the attachment bytes that only that message referenced are deleted, and every summary that covered it is discarded so the
+- empties the stored user message in place (the row stays so the transcript keeps its shape): the model sees `[message retracted by the sender]` in its place, `History` omits it and
+  the `read_message` built-in returns that placeholder, the attachment bytes that only that message referenced are deleted, and every summary that covered it is discarded so the
   next turn re-summarises without it;
 - sends nothing back: no `OutboundStart`, no `Ack`, no turn and no idempotency row;
 - if the message is not stored yet (the frame overtook a slow admission), remembers the retraction for 24 hours and applies it when the message is stored; the turn that
