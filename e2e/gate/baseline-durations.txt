@@ -4,7 +4,6 @@
 330.00 capability_composition 27
 319.00 guard_hooks 8
 310.00 identity 6
-300.00 conversation_context 4
 295.00 task_complete_hook 9
 286.00 task_progress_output 6
 231.00 device_identity 10
@@ -36,6 +35,7 @@
 69.00 channel_delivery_ack 2
 66.00 admin_port_policy 3
 62.00 egress 4
+59.40 conversation_context 4
 58.00 public_egress 9
 57.00 netpol_probe 1
 56.00 tool_pod_small 3
