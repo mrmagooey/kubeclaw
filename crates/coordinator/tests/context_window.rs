@@ -274,9 +274,18 @@ async fn setup_conv(pool: &PgPool, chan: &str) -> (PrincipalId, ConversationId) 
 }
 
 async fn run(deps: &TurnDeps, ctx: TurnContext, user_message: &str) {
-    // Still bounded: the 8-pass tests run ~10 DB reloads and 8 summariser calls, which exceeds 10 s under a loaded full-suite run.
+    run_with(Duration::from_secs(10), deps, ctx, user_message).await
+}
+
+/// For the multi-pass compaction tests: up to 8 summariser calls and ~10 context reloads, which can exceed 10 s under a loaded
+/// full-suite run. Still bounded.
+async fn run_long(deps: &TurnDeps, ctx: TurnContext, user_message: &str) {
+    run_with(Duration::from_secs(60), deps, ctx, user_message).await
+}
+
+async fn run_with(limit: Duration, deps: &TurnDeps, ctx: TurnContext, user_message: &str) {
     tokio::time::timeout(
-        Duration::from_secs(60),
+        limit,
         run_turn(deps, ctx, Some(user_message.to_string()), Vec::new()),
     )
     .await
@@ -2078,7 +2087,7 @@ async fn after_summary_deletion_a_long_conversation_converges_over_multiple_pass
     let fake = Arc::new(FakeLlm::scripted(vec![summary("S1"), summary("S2"), summary("S3"), reply("done", 10)]));
     let sink = Arc::new(RecordingSink::default());
     let deps = deps_with(&pool, fake.clone(), sink.clone());
-    run(&deps, turn_ctx(conv, principal, "chan-m", "t-1"), "go").await;
+    run_long(&deps, turn_ctx(conv, principal, "chan-m", "t-1"), "go").await;
 
     let (text, error) = sink.ended.lock().unwrap().clone().expect("send_end was called");
     assert_eq!((text.as_str(), error), ("done", None), "the turn reached its main call: no wedge");
@@ -2114,7 +2123,7 @@ async fn a_conversation_that_exhausts_eight_passes_errors_and_the_next_turn_resu
     let fake = Arc::new(FakeLlm::scripted((1..=8).map(|i| summary(&format!("S{i}"))).collect()));
     let sink = Arc::new(RecordingSink::default());
     let deps = deps_with(&pool, fake.clone(), sink.clone());
-    run(&deps, turn_ctx(conv, principal, "chan-c", "t-1"), "go").await;
+    run_long(&deps, turn_ctx(conv, principal, "chan-c", "t-1"), "go").await;
     let (_, error) = sink.ended.lock().unwrap().clone().expect("send_end was called");
     assert_eq!(error.as_deref(), Some(TURN_ERROR_MESSAGE), "the cap ends the turn with the existing irreducible error");
     let reqs = fake.requests();
@@ -2125,7 +2134,7 @@ async fn a_conversation_that_exhausts_eight_passes_errors_and_the_next_turn_resu
     let fake2 = Arc::new(FakeLlm::scripted(vec![summary("S9"), reply("resumed", 10)]));
     let sink2 = Arc::new(RecordingSink::default());
     let deps2 = deps_with(&pool, fake2.clone(), sink2.clone());
-    run(&deps2, turn_ctx(conv, principal, "chan-c", "t-2"), "go again").await;
+    run_long(&deps2, turn_ctx(conv, principal, "chan-c", "t-2"), "go again").await;
     let (text, error) = sink2.ended.lock().unwrap().clone().expect("send_end was called");
     assert_eq!((text.as_str(), error), ("resumed", None), "the next turn resumes where this one stopped");
     assert_eq!(fake2.requests().len(), 2, "one more summariser pass and the main call");
@@ -2172,7 +2181,7 @@ async fn a_pass_lost_to_a_retraction_is_discarded_and_counts_against_the_cap() {
     let sink = Arc::new(RecordingSink::default());
     let mut deps = deps_with(&pool, Arc::new(FakeLlm::scripted(vec![])), sink.clone());
     deps.llm = llm.clone();
-    run(&deps, turn_ctx(conv, principal, "chan-r", "t-1"), "go").await;
+    run_long(&deps, turn_ctx(conv, principal, "chan-r", "t-1"), "go").await;
     let (text, error) = sink.ended.lock().unwrap().clone().expect("send_end was called");
     assert_eq!((text.as_str(), error), ("done", None));
     let reqs = llm.inner.requests();
@@ -2212,7 +2221,7 @@ async fn a_stream_of_retractions_that_loses_every_pass_ends_the_turn_at_the_cap(
     let sink = Arc::new(RecordingSink::default());
     let mut deps = deps_with(&pool, Arc::new(FakeLlm::scripted(vec![])), sink.clone());
     deps.llm = llm.clone();
-    run(&deps, turn_ctx(conv, principal, "chan-r", "t-1"), "go").await;
+    run_long(&deps, turn_ctx(conv, principal, "chan-r", "t-1"), "go").await;
     let (_, error) = sink.ended.lock().unwrap().clone().expect("send_end was called");
     assert_eq!(error.as_deref(), Some(TURN_ERROR_MESSAGE));
     assert_eq!(llm.inner.requests().len(), 8, "8 passes, all lost");
@@ -2223,7 +2232,7 @@ async fn a_stream_of_retractions_that_loses_every_pass_ends_the_turn_at_the_cap(
     // So EXACTLY two summariser requests and the main call are consumed.
     let fake = Arc::new(FakeLlm::scripted(vec![summary("A"), summary("B"), reply("done", 10)]));
     let sink2 = Arc::new(RecordingSink::default());
-    run(&deps_with(&pool, fake.clone(), sink2.clone()), turn_ctx(conv, principal, "chan-r", "t-2"), "go").await;
+    run_long(&deps_with(&pool, fake.clone(), sink2.clone()), turn_ctx(conv, principal, "chan-r", "t-2"), "go").await;
     assert_eq!(sink2.ended.lock().unwrap().clone().unwrap(), ("done".to_string(), None));
     let reqs = fake.requests();
     assert_eq!(reqs.len(), 3, "two passes and the main call");

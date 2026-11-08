@@ -1756,6 +1756,8 @@ pub const MAX_TURN_ITERATIONS: usize = 25;
 /// long conversation may need `N / (W/2)` passes to rebuild its summary; each successful pass persists, so a turn that hits the cap
 /// ends with `context::IRREDUCIBLE_ERROR` and the next turn resumes. A pass `compact` loses (`insert_summary_if_newer` returned
 /// false: the epoch moved, or another turn compacted at least as far) still counts.
+/// A turn may therefore make up to 8 summariser LLM calls, bounded by the turn deadline; passes already persisted survive a
+/// deadline, so the next turn resumes.
 pub const MAX_COMPACTION_PASSES: u32 = 8;
 /// Appended to a reply the provider cut off at the output limit (docs/specs/2026-10-29-v2-small-interface-items.md B4). Appended
 /// verbatim, leading blank lines included, BEFORE any reply guard sees the text; stored in history and replayed (documented).
