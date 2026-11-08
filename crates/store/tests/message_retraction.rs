@@ -288,7 +288,27 @@ async fn retract_picks_the_newest_non_retracted_row_when_an_id_is_reused() {
     let out = retract_message(&pool, "chan", "ref-1", "dup").await.unwrap();
     assert!(matches!(out, RetractOutcome::Tombstoned { message_id, .. } if message_id == first), "then the next newest: {out:?}");
     let out = retract_message(&pool, "chan", "ref-1", "dup").await.unwrap();
-    assert_eq!(out, RetractOutcome::Pending, "both are retracted: a third one waits for a future message");
+    assert_eq!(out, RetractOutcome::Ignored, "both are retracted: a third one is a resend and leaves no pending row");
+    assert_eq!(count(&pool, "SELECT count(*) FROM pending_retraction").await, 0);
+}
+
+#[tokio::test]
+async fn a_resent_retraction_of_a_tombstoned_message_is_ignored_and_leaves_no_pending_row() {
+    let (pool, _g, conv) = world().await;
+    user_row(&pool, conv, "hello", Some("m1")).await;
+    let out = retract_message(&pool, "chan", "ref-1", "m1").await.unwrap();
+    assert!(matches!(out, RetractOutcome::Tombstoned { .. }), "{out:?}");
+    assert_eq!(retract_message(&pool, "chan", "ref-1", "m1").await.unwrap(), RetractOutcome::Ignored);
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM pending_retraction WHERE channel_instance_id = 'chan' AND conversation_ref = 'ref-1' AND native_message_id = 'm1'").await,
+        0
+    );
+    let reasons: Vec<String> = audit(&pool).await.into_iter().map(|r| r.2).collect();
+    assert_eq!(reasons, vec!["message_retracted", "retraction_ignored"]);
+    // the regression: a later message that reuses the id must not be tombstoned by a pending row the resend armed
+    let again = persist(&pool, conv, "a reused id", Some("m1")).await;
+    let (content, retracted, _) = row_state(&pool, again).await;
+    assert_eq!((content, retracted), (serde_json::json!("a reused id"), false));
 }
 
 #[tokio::test]

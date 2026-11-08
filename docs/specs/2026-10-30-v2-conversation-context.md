@@ -220,7 +220,8 @@ under the session's own instance.
 3. Find the conversation by `(instance, ref)`. If a conversation exists, find the target: the most recent
    (highest `id`) `role = 'user'` row of that conversation with this `native_message_id` and `retracted_at IS NULL`
    (adapter id reuse: the newest non-retracted wins).
-4. Not found (no conversation, or no matching row): insert `pending_retraction` (`ON CONFLICT ... DO UPDATE SET created_at = now()`, so a resent retraction refreshes the 24 h window), audit
+4. A conversation whose only matching user rows are already retracted: audit `retraction_ignored`, no pending row, return `Ignored` (A27).
+   Not found (no conversation, or no matching row): insert `pending_retraction` (`ON CONFLICT ... DO UPDATE SET created_at = now()`, so a resent retraction refreshes the 24 h window), audit
    `retraction_pending`, return `Pending`.
 5. Found: `SELECT id FROM conversation WHERE id = $1 FOR UPDATE`; if that returns no row (a concurrent `erase_core` or
    admin delete, which does not take the `conversation_messages` advisory lock, removed it after step 3's lookup) the
@@ -566,3 +567,4 @@ Applied after gaps 1-6 merged (base `c613d266`), from the staleness audit. Later
 | A24 | 7.4, 10.3 | Group, output-bound and notice rows never targets; convergence bound unchanged | `task_group.rs`, `hook_notice` |
 | A25 | 16 | Existing named tests verified; new tests from A1, A3, A4, A7, A8, A9 and erase-vs-retract added | `context_window.rs`, `attachments_turn.rs` |
 | A26 | 4.4 | Kind recorded at `run_accepted`, before guards; a guard-refused first message still records it (controller sign-off) | plan ruling 5 |
+| A27 | 7.2 | A retraction whose only matching user rows are already retracted is Ignored, with no pending row (a resend must not arm a future id reuse) | final review |

@@ -948,14 +948,16 @@ pub enum RetractOutcome {
     Tombstoned { conversation: ConversationId, message_id: i64, summaries_deleted: u64, blobs_deleted: u64 },
     /// No such stored row yet: remembered for 24 h, consumed by the append of the matching message.
     Pending,
-    /// An invalid id or ref, or the conversation vanished mid-way. Audited, nothing stored.
+    /// An invalid id or ref, the conversation vanished mid-way, or the message was already retracted (a resent frame). Audited,
+    /// nothing stored.
     Ignored,
 }
 
 /// A `MessageRetracted` frame (spec 7.2), scoped to `(instance, conversation_ref, native_message_id)`; there is no sender check
 /// (an adapter can already delete the whole conversation, and a disappearing-message timer retracts everyone's messages). ONE
 /// transaction: advisory lock; validate; find the conversation and its newest non-retracted USER row with this id; not found ->
-/// `pending_retraction` (refreshing an expired unswept row) and `Pending`; found -> lock the conversation row `FOR UPDATE` (a
+/// `pending_retraction` (refreshing an expired unswept row) and `Pending`, unless the conversation has user rows with this id that
+/// are all already retracted (a resent frame): no pending row, audited, `Ignored` (A27); found -> lock the conversation row `FOR UPDATE` (a
 /// concurrent erase removes it -> `Ignored`), tombstone, audit.
 pub async fn retract_message(
     pool: &PgPool,
@@ -991,6 +993,22 @@ pub async fn retract_message(
         .context("retract_message: find the row")?,
         None => None,
     };
+    if let (Some(c), None) = (conv, target) {
+        let retracted: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM message WHERE conversation_id = $1 AND role = 'user' AND native_message_id = $2 \
+               AND retracted_at IS NOT NULL)",
+        )
+        .bind(c)
+        .bind(native_message_id)
+        .fetch_one(&mut *tx)
+        .await
+        .context("retract_message: find an already retracted row")?;
+        if retracted {
+            audit_retraction(&mut tx, instance, format!("conversation:{c}"), "retraction_ignored").await?;
+            tx.commit().await.context("retract_message: commit")?;
+            return Ok(RetractOutcome::Ignored);
+        }
+    }
     let (Some(conv), Some(message_id)) = (conv, target) else {
         // ON CONFLICT refreshes the clock: an EXPIRED but unswept row must not make this fresh frame inert.
         sqlx::query(

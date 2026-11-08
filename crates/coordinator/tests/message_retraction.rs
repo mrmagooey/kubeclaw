@@ -805,8 +805,8 @@ async fn a_retraction_during_a_running_turn_leaves_that_turn_alone_and_hides_the
     assert!(second.contains("[message retracted by the sender]") && !second.contains("SECRET-FLIGHT"), "{second}");
 }
 
-/// Replaying the same retraction is harmless: the second finds no non-retracted row and records a pending row that the sweep
-/// purges after 24 h (it could only tombstone a LATER message that reuses the same id within 24 h; adapters must not reuse ids, docs say so).
+/// Replaying the same retraction is harmless: the second finds only a retracted row and is `Ignored` (A27), recording no pending
+/// row, so it cannot tombstone a LATER message that reuses the same id.
 #[tokio::test]
 async fn a_replayed_retraction_changes_nothing_further() {
     let (pool, _g, _deps, mut s, _llm) = session_world(1, "none").await;
@@ -816,9 +816,11 @@ async fn a_replayed_retraction_changes_nothing_further() {
     eventually("first retraction applied", || async { row(&pool, "conv-rp", "m-1").await == Some((serde_json::json!(""), true)) }).await;
     let epoch_after_first: i32 = sqlx::query_scalar("SELECT retraction_epoch FROM conversation WHERE conversation_ref = 'conv-rp'").fetch_one(&pool).await.unwrap();
     s.send_retraction("conv-rp", "m-1").await;
-    eventually("second retraction parked", || async { audit_reasons(&pool).await == vec!["message_retracted", "retraction_pending"] }).await;
+    eventually("second retraction ignored", || async { audit_reasons(&pool).await == vec!["message_retracted", "retraction_ignored"] }).await;
     let epoch_after_second: i32 = sqlx::query_scalar("SELECT retraction_epoch FROM conversation WHERE conversation_ref = 'conv-rp'").fetch_one(&pool).await.unwrap();
-    assert_eq!(epoch_after_second, epoch_after_first, "a parked replay does not bump the epoch");
+    assert_eq!(epoch_after_second, epoch_after_first, "an ignored replay does not bump the epoch");
+    let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM pending_retraction").fetch_one(&pool).await.unwrap();
+    assert_eq!(pending, 0, "a replay leaves no pending row");
     assert_eq!(row(&pool, "conv-rp", "m-1").await, Some((serde_json::json!(""), true)));
 }
 

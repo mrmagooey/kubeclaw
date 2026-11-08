@@ -373,6 +373,7 @@ Spec: `docs/specs/2026-10-30-v2-conversation-context.md`. When a user retracts o
   message started is not failed. A retraction that arrives more than 24 hours before its message is lost;
 - ignores a frame with an empty `conversation_ref`, an empty `native_message_id`, an id over 256 bytes or an id containing NUL (audited as `retraction_ignored`, never with
   the id). An Inbound whose `native_message_id` is over 256 bytes or contains NUL is still processed but stored without an id, so it cannot be retracted;
+- ignores a retraction of a message that is already retracted (audited as `retraction_ignored`, no pending record), so resending a retraction is safe;
 - scopes the match to your instance, the `conversation_ref` and the id. If you reuse an id, the newest not-yet-retracted message wins, so do not reuse ids. There is no
   sender check (an adapter can already delete a whole conversation);
 - is best effort, not a guarantee of erasure: the assistant's own replies, tool results that quoted the message, capability-held copies and anything a turn that was
