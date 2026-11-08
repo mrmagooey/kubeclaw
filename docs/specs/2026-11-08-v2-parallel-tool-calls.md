@@ -64,7 +64,7 @@ Non-goals (recorded in section 15):
 | D8 | `n` is `KUBECLAW_TURN_TOOL_CONCURRENCY`, per turn: default 4, range `1..=8`, strict parse, startup error otherwise. |
 | D9 | One code path serves serial and parallel segments: admit, then execute, then post. `call_and_guard_tool` is split into `admit` and `execute`; the old function disappears. |
 | D10 | `execute` takes no `&mut` turn state. `TurnRichState` is touched only in the serial post phase (and by built-ins, which are serial segments). |
-| D11 | Notices from `on_tool_result` guards are written to the trail as each `execute` completes, tagged with the call's batch index; `NoticeBuffer` keeps the lowest index per (hook, capability). |
+| D11 | Notices from `on_tool_result` guards are written to the trail as each `execute` completes, tagged with the position `(batch sequence, call index)`; `NoticeBuffer` keeps the lowest position per (hook, capability) (9.2). |
 | D12 | `GuardAuthz` becomes an atomic per-capability `tokio::sync::OnceCell` memo using `get_or_try_init`; an infrastructure `Err` is not cached. It serves the admit side, the result side and the reply-plan site. |
 | D13 | An infrastructure `Err` (quota DB, policy query, result-guard error) or a persist failure ends the turn as today: the stream is dropped (cancelling in-flight siblings), synthetic results are persisted for every id without a row, the `Err` is returned. |
 | D14 | Synthetic texts: the call that raised the error and every call that never started get `TOOL_CALL_FAILED_MESSAGE`; every sibling that was dispatched gets the new `TOOL_CALL_BATCH_INTERRUPTED_MESSAGE` (section 8.2). |
@@ -240,7 +240,7 @@ single-call path, including the approval prompt. An `Err` (quota or policy infra
    registry and capability arms, which never touch `rich` and take none (the registry and capability arms of today's
    `dispatch_tool_call` are moved into it; `attach_task` is inside the capability arm and stays there, D18);
 3. `hooks::prepend_modified_note` when a guard rewrote the arguments (as `run_one_tool_call` does today);
-4. the `on_tool_result` guard (`hooks::run_tool_result_hooks`); its notices go straight to the trail with the call's batch index
+4. the `on_tool_result` guard (`hooks::run_tool_result_hooks`); its notices go straight to the trail with the call's position `(batch, call)`
    (section 9.2), as today they go straight in, so they survive a cancel;
 5. return `Executed { idx, result, record: ToolRecord, passed: bool, failure: Option<FailureCode>, duration_ms }`.
 
@@ -277,7 +277,7 @@ is excluded, so a serial batch reports exactly what it reports today. Unit-level
 
 Unchanged policy, new mechanism. When a call's admit or execute yields `Err(e)`, or a result's `append_message` fails:
 1. stop consuming and drop the stream (in-flight siblings are cancelled: Jobs deleted, MCP calls cancelled);
-2. buffered notices whose batch index is above the failing index `k` are dropped (R3a), matching the "interrupted" results;
+2. buffered notices of THIS batch whose call position is above the failing position `k` are dropped (`drop_after(batch, k)`, R3a, 9.2), matching the "interrupted" results; earlier batches' and out-of-batch notices are untouched;
 3. persist synthetic error results for every id of the batch (all segments, from the failing call onward in call order) that has
    no row, with the texts of 8.2, pushing each onto `ctxw.messages` as `persist_synthetic_error_results` does today;
 4. return `Err(e)`.
@@ -328,15 +328,21 @@ turn however many concurrent calls consult it.
 
 ### 9.2 Notices
 
-`NoticeBuffer` (`turn/notice.rs`) stores `(index: u32, text)` per `(hook, capability)` key and keeps the LOWEST index:
-`add_at(n: Notice, index: u32)`; `add(n)` is `add_at(n, u32::MAX)`; `drop_above(k: u32)` removes entries with `index > k`;
-`drain` is unchanged (ordered by key). On an equal index the first added wins, so out-of-batch notices (`on_turn_post`, the task
-delivery path in `turn/mod.rs`, anything at turn level) keep today's "first wins". `TurnTrail::add_notices` takes the index.
+`NoticeBuffer` (`turn/notice.rs`, keyed by `(hook, capability)`) stores `(pos: NoticePos, text)` per key and keeps the LOWEST
+position, where `NoticePos = (batch: u32, call: u32)` compared lexicographically. `batch` is the turn's tool-batch sequence
+number (the loop iteration that produced the batch; it starts at 0 and grows by one per batch). `call` is the call's position in
+that batch's `tool_calls`. API: `add_at(n: Notice, pos: NoticePos)`; `add(n)` is `add_at(n, (u32::MAX, u32::MAX))`;
+`drop_after(batch: u32, call: u32)` removes only entries whose `pos.batch == batch` and `pos.call > call`; `drain` is unchanged
+(ordered by key). On an equal position the first added wins, so out-of-batch notices (`on_turn_post`, the task delivery path in
+`turn/mod.rs`, anything at turn level) keep today's "first wins". They never share a key with batch notices anyway, because the
+key includes the hook. An earlier batch's notice (lower `batch`) beats a later batch's notice for the same key, which matches
+the sequential "first wins" across iterations, and `drop_after` never touches an earlier batch or an out-of-batch notice.
+`TurnTrail::add_notices` takes the position.
 
 The batch index is the call's position in `tool_calls`. Only `on_tool_result` yields notices inside a batch: the "guard notice"
 and the notice carried in the record's `_meta["kubeclaw/notice"]` are one thing (`notices_from` over the hook records reads
 `NOTICE_META_KEY`); `on_tool_call` ignores notices. The outcome therefore equals the sequential outcome whatever the completion
-order. `drop_above(k)` is called on the failure path (8.1).
+order. `drop_after(batch, k)` is called on the failure path (8.1).
 
 ### 9.3 Tasks (R1, R1a)
 
@@ -516,8 +522,10 @@ Unit (no cluster, fakes):
   `"a.b"`, a 65-character name, a non-array).
 - `admin/validation.rs`: the warnings of section 11 with exact texts: neither, each, both for `parallel_safe`; overlap table for
   `parallel_tools` (`"*"` vs `["*"]`, `"*"` vs `["send"]`, `["send"]` vs `["send"]`, `["read"]` vs `["send"]`).
-- `turn/notice.rs`: `the_lowest_index_wins_whatever_the_order_added` (index 2 added first, then 1; 1 wins);
-  `an_equal_index_keeps_the_first`; `add_is_index_max`; `drop_above_removes_only_higher_indices`; the existing tests unchanged.
+- `turn/notice.rs`: `the_lowest_position_wins_whatever_the_order_added` ((0,2) added first, then (0,1); (0,1) wins);
+  `an_earlier_batch_beats_a_later_batch` ((0,3) beats (1,0)); `an_equal_position_keeps_the_first`; `add_is_position_max`;
+  `drop_after_removes_only_later_calls_of_that_batch` ((0,3) and (MAX,MAX) survive `drop_after(1, 0)`; (1,1) is removed, (1,0)
+  stays); the existing tests unchanged.
 - `turn/hooks.rs`: `guard_authz_runs_one_initialiser_for_concurrent_callers` (a latch inside the init), `guard_authz_does_not_cache_an_err`
   (first `Err`, second call retries and succeeds), `guard_authz_caches_a_false_decision`, `guard_authz_is_per_capability`.
 - `turn/mod.rs`: `persist_synthetic_error_results_uses_the_interrupted_text_only_for_ids_in_the_set`; the two constants' exact text.
@@ -632,7 +640,7 @@ The approved design assumed several things the code does not match; the spec's r
 | C2 | The `load_all_tool_manifests` SELECT is at the 16-tuple limit, fold the new column | True, and the store's `ToolRow`/`TOOL_COLUMNS` (`get_tool`, `list_tools`) are at 16 too; the existing folds are `background` and `run_as` | Fold `requires_approval` and `parallel_safe` into one value in both readers (4.2) |
 | C3 | D16: reuse `unmatched_approval_items` for an admin PUT warning | `unmatched_approval_items` and `unmatched_items` are called only when listing capability tools (`turn/tools.rs`, `gateway/mcp.rs`), never from the admin routes | No PUT-time typo warning; a WARN at listing time; PUT warnings are the static ones (section 11) |
 | C4 | `GuardAuthz` is used by on_tool_call/on_tool_result | It is also used by `reply_hooks_in_scope` (`on_turn_reply` plan) | All three sites switch to `decide` (9.1) |
-| C5 | A call's `_meta["kubeclaw/notice"]` notice and a guard notice are two notice sources | One source: `notices_from` over the hook records reads `NOTICE_META_KEY`; `on_tool_call` ignores notices | One notice per call per (hook, capability), index = call position (9.2) |
+| C5 | A call's `_meta["kubeclaw/notice"]` notice and a guard notice are two notice sources | One source: `notices_from` over the hook records reads `NOTICE_META_KEY`; `on_tool_call` ignores notices | One notice per call per (hook, capability), position = (batch sequence, call index) (9.2) |
 | C6 | `docs_env_reference.rs` | It is `crates/coordinator/tests/docs_env_reference.rs`, not under `e2e/` | Cited with the real path (section 5) |
 | C7 | `parse_bounded_seconds`-style parse | `parse_bounded_seconds` is `u64`, seconds-named, but generic and already reused for non-time values (`parse_oidc_clock_skew`) | `parse_turn_tool_concurrency` wraps it (section 5) |
 | C8 | Docs "promise sequential execution": `jobs/mod.rs:235`, `k8s.rs:562` | Those two comments claim the OPPOSITE (a batch run by `join_all`, which no caller does); the Step 9 comment and INSTALL.md say sequential | All five are rewritten to the new truth (section 13) |
