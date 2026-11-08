@@ -613,7 +613,7 @@ async fn a_malformed_retraction_is_ignored_audited_and_does_not_end_the_session(
 /// Scoped to (instance, ref, id): the same ref and id on ANOTHER instance's conversation is untouched.
 #[tokio::test]
 async fn a_retraction_for_another_instances_conversation_changes_nothing() {
-    let (pool, _g, _deps, mut s, _llm) = session_world(1, "none").await;
+    let (pool, _g, _deps, s, _llm) = session_world(1, "none").await;
     insert_session_channel(&pool, "chan-t", "none").await;
     let other = load_or_create_conversation(&pool, "chan-t", "conv-z").await.unwrap();
     sqlx::query("INSERT INTO message (conversation_id, role, content, native_message_id) VALUES ($1, 'user', '\"keep me\"'::jsonb, 'm-1')")
