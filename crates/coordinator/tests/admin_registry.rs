@@ -882,6 +882,126 @@ async fn a_capability_put_with_an_http_endpoint_warns_and_an_https_one_does_not(
     );
 }
 
+/// `parallel_safe` (docs/specs/2026-11-08-v2-parallel-tool-calls.md 4.1, 11): accepted and returned, always present on GET, the schema
+/// refuses a non-boolean, and the two ineffective combinations warn with the exact texts.
+/// Mutation that must make this fail: drop the `parallel_safe_warnings` extend in `put_tool_route`.
+#[tokio::test]
+async fn parallel_safe_registers_round_trips_and_warns_only_where_it_cannot_take_effect() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:*").await;
+    let addr = spawn_admin_server_with_ceiling(pool.clone(), catalog_with(&[]), 600).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let url = format!("http://{addr}/admin/registry/tools/fanout");
+    let with = |ps: serde_json::Value, ra: bool, bg: bool| {
+        let mut t = tool_json("fanout", &[]);
+        t["parallel_safe"] = ps;
+        t["requires_approval"] = serde_json::json!(ra);
+        if bg {
+            t["background"] = serde_json::json!({"deadline_seconds": 60});
+        }
+        t
+    };
+    // parallel_safe alone: created, NO warnings key
+    let (s, text) = put_json(&client, url.clone(), &token, &with(serde_json::json!(true), false, false)).await;
+    assert_eq!(s, 201, "{text}");
+    let put: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(put.get("warnings").is_none(), "{text}");
+    assert_eq!(put["parallel_safe"], true);
+    let got: serde_json::Value = client.get(&url).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
+    assert_eq!(got["parallel_safe"], true);
+    // + requires_approval: the approval warning
+    let (s, text) = put_json(&client, url.clone(), &token, &with(serde_json::json!(true), true, false)).await;
+    assert_eq!(s, 200, "{text}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()["warnings"],
+        serde_json::json!(["parallel_safe has no effect while requires_approval is true (approval-gated calls run alone)"])
+    );
+    // + background (below the ceiling): the background tool's own timeout warning, then the parallel_safe one
+    let (s, text) = put_json(&client, url.clone(), &token, &with(serde_json::json!(true), false, true)).await;
+    assert_eq!(s, 200, "{text}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()["warnings"],
+        serde_json::json!([
+            "timeout_seconds is ignored for background tools (the Job runs for background.deadline_seconds)",
+            "parallel_safe has no effect for a background tool (its start returns at once and tasks are created in call order)"
+        ])
+    );
+    // both: approval first
+    let (_, text) = put_json(&client, url.clone(), &token, &with(serde_json::json!(true), true, true)).await;
+    let warnings = serde_json::from_str::<serde_json::Value>(&text).unwrap()["warnings"].clone();
+    assert_eq!(warnings.as_array().unwrap().len(), 3, "{warnings}");
+    assert_eq!(warnings[1], "parallel_safe has no effect while requires_approval is true (approval-gated calls run alone)");
+    // parallel_safe false, requires_approval true: nothing to ignore -> no parallel_safe warning
+    let (_, text) = put_json(&client, url.clone(), &token, &with(serde_json::json!(false), true, false)).await;
+    assert!(serde_json::from_str::<serde_json::Value>(&text).unwrap().get("warnings").is_none(), "{text}");
+    // GET always returns the field, false included
+    let got: serde_json::Value = client.get(&url).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
+    assert_eq!(got["parallel_safe"], false);
+    // the schema refuses a non-boolean
+    for bad in [serde_json::json!("yes"), serde_json::json!(null), serde_json::json!(1)] {
+        let (s, text) = put_json(&client, url.clone(), &token, &with(bad.clone(), false, false)).await;
+        assert_eq!(s, 400, "{bad}: {text}");
+    }
+}
+
+/// `parallel_tools` (4.3, 11): accepted and returned (always an array on GET), schema-refused spellings, and the overlap warnings.
+/// Mutation that must make this fail: drop the `parallel_tools_warnings` extend in `put_capability_route`.
+#[tokio::test]
+async fn parallel_tools_registers_round_trips_and_warns_on_overlap_with_approval_tools() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:capabilities").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let url = format!("http://{addr}/admin/registry/capabilities/pt");
+    let with = |parallel: serde_json::Value, approval: serde_json::Value| {
+        let mut m = capability_json("pt", &[]);
+        m["endpoint"] = serde_json::json!("https://pt.caps.svc.cluster.local:8443/mcp");
+        m["parallel_tools"] = parallel;
+        m["approval_tools"] = approval;
+        m
+    };
+    let (s, text) = put_json(&client, url.clone(), &token, &with(serde_json::json!(["sleep"]), serde_json::json!([]))).await;
+    assert_eq!(s, 201, "{text}");
+    let put: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(put.get("warnings").is_none(), "{text}");
+    assert_eq!(put["parallel_tools"], serde_json::json!(["sleep"]));
+    let got: serde_json::Value = client.get(&url).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
+    assert_eq!(got["parallel_tools"], serde_json::json!(["sleep"]));
+    // "*" beside a specific approval item is normal: no warning
+    let (_, text) = put_json(&client, url.clone(), &token, &with(serde_json::json!(["*"]), serde_json::json!(["send"]))).await;
+    assert!(serde_json::from_str::<serde_json::Value>(&text).unwrap().get("warnings").is_none(), "{text}");
+    // the same name in both lists warns, exactly
+    let (s, text) = put_json(&client, url.clone(), &token, &with(serde_json::json!(["send"]), serde_json::json!(["send"]))).await;
+    assert_eq!(s, 200, "{text}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()["warnings"],
+        serde_json::json!(["parallel_tools item send is also in approval_tools; gated calls run alone"])
+    );
+    // an absent field is returned as an explicit empty array
+    let mut bare = capability_json("pt", &[]);
+    bare["endpoint"] = serde_json::json!("https://pt.caps.svc.cluster.local:8443/mcp");
+    let (_, text) = put_json(&client, url.clone(), &token, &bare).await;
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["parallel_tools"], serde_json::json!([]));
+    // schema refusals
+    let many: Vec<String> = (0..65).map(|i| format!("t{i}")).collect();
+    for bad in [
+        serde_json::json!(["a", "a"]),
+        serde_json::json!(["kubeclaw/on_turn_pre"]),
+        serde_json::json!(["kubeclaw.on_turn_post"]),
+        serde_json::json!([""]),
+        serde_json::json!(["a".repeat(65)]),
+        serde_json::json!("*"),
+        serde_json::json!(many),
+    ] {
+        let (s, text) = put_json(&client, url.clone(), &token, &with(bad.clone(), serde_json::json!([]))).await;
+        assert_eq!(s, 400, "{bad}: {text}");
+    }
+}
+
 /// The PUT that newly declares `kubeclaw.on_tool_call` warns (response and log); a re-PUT and a respelling do not.
 /// Mutation that must make this fail: drop the `on_tool_call_warnings` extend in `put_capability_route`.
 #[tokio::test]

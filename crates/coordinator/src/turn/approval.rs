@@ -716,6 +716,7 @@ mod tests {
     fn manifest(requires_approval: bool) -> crate::jobs::ToolManifestRow {
         crate::jobs::ToolManifestRow {
             requires_approval,
+            parallel_safe: false,
             user_services: false,
             uses: Default::default(),
             name: "t".to_string(),

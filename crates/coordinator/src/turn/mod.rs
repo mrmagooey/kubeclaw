@@ -4264,6 +4264,7 @@ mod claims_site_tests {
     ) -> crate::jobs::ToolManifestRow {
         crate::jobs::ToolManifestRow {
             requires_approval: false,
+            parallel_safe: false,
             user_services: false,
             name: "probe".into(),
             image: format!("ex.com/probe@sha256:{}", "0".repeat(64)),

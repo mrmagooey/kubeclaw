@@ -69,6 +69,10 @@ pub struct ToolManifestRow {
     /// user's /approve.
     #[serde(default)]
     pub requires_approval: bool,
+    /// `tool_manifest.parallel_safe` (docs/specs/2026-11-08-v2-parallel-tool-calls.md 4.1): the operator vouches that concurrent calls
+    /// of this tool are safe. Read only by `VisibleTool::parallel_eligible`; ignored for a background or approval-gated tool.
+    #[serde(default)]
+    pub parallel_safe: bool,
     /// `tool_manifest.scratch_mib` (docs/specs/2026-10-25-v2-tool-scratch.md): MiB of writable `/tmp`; `None` = 256. The
     /// operator ceiling is applied when the Job spec is built.
     #[serde(default)]
@@ -433,6 +437,7 @@ mod tests {
     fn manifest(name: &str, credentials: Vec<&str>) -> ToolManifestRow {
         ToolManifestRow {
         requires_approval: false,
+        parallel_safe: false,
         user_services: false,
             uses: Default::default(),
             name: name.to_string(),

@@ -392,6 +392,7 @@ pub async fn put_tool_route(
         manifest.background.as_ref(),
         state.background_max_seconds,
     ));
+    warnings.extend(validation::parallel_safe_warnings(&manifest));
     warnings.extend(validation::scratch_warnings(
         manifest.scratch_mib,
         state.tool_scratch_max_mib,
@@ -785,6 +786,7 @@ pub async fn put_capability_route(
     let mut warnings = validation::identity_claims_warnings(manifest.identity_claims.as_ref());
     warnings.extend(validation::endpoint_warnings(&manifest.endpoint));
     warnings.extend(validation::on_tool_call_warnings(&manifest.name, old_hooks.as_deref(), &manifest.hooks));
+    warnings.extend(validation::parallel_tools_warnings(&manifest));
     warnings.extend(validation::mandatory_scope_warnings(
         &manifest.name,
         &manifest.hooks,
