@@ -1,7 +1,6 @@
 //! How one model reply's tool calls are scheduled (docs/specs/2026-11-08-v2-parallel-tool-calls.md 6, 7.1): which calls are eligible
 //! to run concurrently, and the split of the batch, in call order, into segments. Pure: no I/O, no turn state, so every rule here is
 //! unit-tested directly. The drivers that run the segments are in `turn/mod.rs`.
-#![allow(dead_code)] // wired in by the segment drivers (Task 8 of docs/plans/2026-11-08-v2-parallel-tool-calls.md), which removes this line
 use super::tools::{ToolSource, VisibleTool};
 use crate::egress::EgressGate;
 use crate::jobs::JobRunner;

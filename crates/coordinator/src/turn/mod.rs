@@ -631,6 +631,11 @@ pub(crate) fn tool_result_block(
 /// duplicating the literal (mirrors `TURN_ERROR_MESSAGE`'s own doc comment).
 pub const TOOL_CALL_FAILED_MESSAGE: &str = "tool call failed before completing";
 
+/// The synthetic result of a sibling that WAS dispatched when another call of its batch failed (docs/specs/2026-11-08-v2-parallel-tool-calls.md
+/// 8.2): in flight, or finished but not yet persisted. Unlike `TOOL_CALL_FAILED_MESSAGE` it does not claim the call never ran.
+pub const TOOL_CALL_BATCH_INTERRUPTED_MESSAGE: &str =
+    "tool call interrupted before its result was recorded (another call in the batch failed)";
+
 /// Persists a synthetic `isError` `tool_result` for every id in
 /// `remaining` -- a suffix of the current batch's `tool_calls` -- pushing
 /// each onto `ctxw.messages` on success exactly like the real-result
@@ -648,10 +653,11 @@ async fn persist_synthetic_error_results(
     ctx: &TurnContext,
     ctxw: &mut LoadedContext,
     remaining: &[(String, String, serde_json::Value)],
+    interrupted: &std::collections::HashSet<String>,
 ) {
     for (rem_id, _, _) in remaining {
-        let synthetic_content =
-            serde_json::json!([tool_result_block(rem_id, TOOL_CALL_FAILED_MESSAGE, true)]);
+        let text = if interrupted.contains(rem_id) { TOOL_CALL_BATCH_INTERRUPTED_MESSAGE } else { TOOL_CALL_FAILED_MESSAGE };
+        let synthetic_content = serde_json::json!([tool_result_block(rem_id, text, true)]);
         match append_message(
             &deps.pool,
             ctx.conversation,
@@ -828,7 +834,6 @@ enum Prepared<'a> {
 }
 
 impl Prepared<'_> {
-    #[allow(dead_code)] // used by the parallel segment driver (Task 8)
     fn idx(&self) -> usize {
         match self {
             Prepared::Admitted { call, .. }
@@ -1517,7 +1522,6 @@ async fn execute_call<'a>(
 
 /// Phase 2 for a registry or capability call: the same body as `execute_call`, but it takes no `&mut` turn state, so it can sit inside
 /// the parallel segment's stream. A built-in reaching it is an internal error (a built-in is never eligible).
-#[allow(dead_code)] // used by the parallel segment driver (Task 8)
 async fn execute_external<'a>(env: CallEnv<'a>, prepared: Prepared<'a>, dispatched: &std::sync::atomic::AtomicBool) -> CallDone {
     execute_with(env, prepared, dispatched, |tool, arguments, call| {
         dispatch_external_tool_call(
@@ -1657,7 +1661,10 @@ async fn post_call(
         }
     }
     let tool_content = serde_json::json!([tool_result_block(call.id, &normalized.text, normalized.is_error)]);
-    let tool_id = append_message(&env.deps.pool, env.ctx.conversation, "tool", &tool_content, None).await?;
+    use anyhow::Context as _;
+    let tool_id = append_message(&env.deps.pool, env.ctx.conversation, "tool", &tool_content, None)
+        .await
+        .context("persisting a real tool_result")?;
     ctxw.messages.push(StoredMessage { id: tool_id, role: StoreRole::Tool, content: tool_content, prompt_tokens: None });
     Ok(())
 }
@@ -1712,6 +1719,82 @@ async fn drive_serial_segment(
     Ok(())
 }
 
+/// The two stages of a parallel segment as named functions with ONE lifetime, boxed (`BoxFuture` is `Send` at a concrete lifetime).
+fn admit_stage<'a>(
+    env: CallEnv<'a>,
+    failed: &'a std::sync::atomic::AtomicBool,
+    calls: &'a [(String, String, serde_json::Value)],
+    idx: usize,
+) -> futures::future::BoxFuture<'a, Prepared<'a>> {
+    Box::pin(admit_call(env, failed, CallRef::of(calls, idx)))
+}
+
+fn execute_stage<'a>(
+    env: CallEnv<'a>,
+    dispatched: &'a [std::sync::atomic::AtomicBool],
+    prepared: Prepared<'a>,
+) -> futures::future::BoxFuture<'a, CallDone> {
+    let idx = prepared.idx();
+    Box::pin(execute_external(env, prepared, &dispatched[idx]))
+}
+
+/// A parallel segment (only eligible calls, so never a built-in): admission is serial in call order, execution is concurrent up to
+/// `concurrency` calls, and the post phase is serial in call order. It is the `iter.then(admit).map(execute).buffered(n)` pipeline of
+/// docs/specs/2026-11-08-v2-parallel-tool-calls.md 7.2 written out by hand over a `FuturesOrdered`, because rustc cannot prove a future
+/// holding those combinators `Send` inside the `tokio::spawn`ed `handle_inbound` ("implementation of `Send` is not general enough");
+/// the rule is the same: the next admission starts when none is in progress and fewer than `n` results are pending. No `tokio::spawn`:
+/// everything lives in this future, so dropping it (a failure here, or a cancel dropping the whole turn body) drops every in-flight call,
+/// which deletes its Job and sends MCP `notifications/cancelled`. The stages capture only the `Copy` `env` and shared slices, never `ctxw`
+/// or `rich`, so `settle` takes them mutably between polls while the in-flight set is alive.
+#[allow(clippy::too_many_arguments)]
+async fn drive_parallel_segment(
+    env: CallEnv<'_>,
+    calls: &[(String, String, serde_json::Value)],
+    range: std::ops::Range<usize>,
+    concurrency: usize,
+    dispatched: &[std::sync::atomic::AtomicBool],
+    ctxw: &mut LoadedContext,
+    rich: &mut rich::TurnRichState,
+    images_enabled: bool,
+) -> Result<(), (usize, anyhow::Error)> {
+    use futures::StreamExt;
+    let width = concurrency.min(range.len()).max(1);
+    if range.len() >= 2 {
+        tracing::debug!(size = range.len(), concurrency = width, "parallel tool segment");
+    }
+    // set when an admission returns `Err`: every later admission of this segment then admits nothing (8.1)
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let failed = &failed;
+    let mut next = range.start;
+    let mut admitting: Option<futures::future::BoxFuture<'_, Prepared<'_>>> = None;
+    let mut running: futures::stream::FuturesOrdered<futures::future::BoxFuture<'_, CallDone>> =
+        futures::stream::FuturesOrdered::new();
+    loop {
+        // admission is serial: the next call is admitted only when no admission is in progress and fewer than `width` results are
+        // pending (running, or finished and not yet yielded) -- exactly `buffered(width)`'s rule
+        if admitting.is_none() && next < range.end && running.len() < width {
+            admitting = Some(admit_stage(env, failed, calls, next));
+            next += 1;
+        }
+        if admitting.is_none() && running.is_empty() {
+            break;
+        }
+        tokio::select! {
+            // both branches are polled in the same pass, so call j executes while call j+1 is being admitted
+            prepared = async { admitting.as_mut().expect("guarded").await }, if admitting.is_some() => {
+                admitting = None;
+                running.push_back(execute_stage(env, dispatched, prepared));
+            }
+            Some(done) = running.next(), if !running.is_empty() => {
+                // results are yielded in call order, so this is the post phase of the lowest pending call; an `Err` returns here and
+                // drops `running` and `admitting`, which cancels every in-flight sibling
+                settle(env, calls, done, ctxw, rich, images_enabled).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A call failed (admission, dispatch or result-guard `Err`, or its real result could not be persisted): this batch is over. Give the
 /// failing call and every call after it a synthetic result, so history never holds an unanswered `tool_use`, and hand back the error.
 async fn end_batch_on_failure(
@@ -1720,8 +1803,20 @@ async fn end_batch_on_failure(
     calls: &[(String, String, serde_json::Value)],
     failing: usize,
     error: anyhow::Error,
+    dispatched: &[std::sync::atomic::AtomicBool],
 ) -> anyhow::Error {
     let (id, name, _) = &calls[failing];
+    // Siblings AFTER the failing call that were dispatched get the "interrupted" text; the failing call itself, a call that never started
+    // and every call of a later segment get the "failed" text. The notices of this batch above the failing position are dropped, matching
+    // the interrupted results (earlier batches, the delivery path and `on_turn_post` are untouched).
+    let interrupted: std::collections::HashSet<String> = calls
+        .iter()
+        .enumerate()
+        .skip(failing + 1)
+        .filter(|(i, _)| dispatched[*i].load(std::sync::atomic::Ordering::SeqCst))
+        .map(|(_, (sid, _, _))| sid.clone())
+        .collect();
+    env.trail.drop_notices_after(env.batch, u32::try_from(failing).unwrap_or(u32::MAX));
     // Follow-up #18: the assistant row is already persisted with a `tool_use` block for every id in `calls`. Left bare, this id and
     // every later one would have no paired `tool_result`, every later turn's `load_context` would hand the model an unanswered
     // `tool_use`, the Anthropic API rejects that, and the conversation would be wedged. The turn still fails, without a corpse.
@@ -1732,9 +1827,10 @@ async fn end_batch_on_failure(
         tool_use_id = %id,
         "tool call failed before completing its batch; persisting synthetic error results for this and any remaining tool_use ids"
     );
-    persist_synthetic_error_results(env.deps, env.ctx, ctxw, &calls[failing..]).await;
+    persist_synthetic_error_results(env.deps, env.ctx, ctxw, &calls[failing..], &interrupted).await;
     error
 }
+
 /// A SUCCESSFUL result the capability reports truncated (`_meta["kubeclaw/truncated"]`) gets one appended
 /// text block saying so; an error result, a malformed marker or non-array `content` is left untouched.
 fn apply_truncation_marker(value: &mut serde_json::Value, meta: Option<&serde_json::Value>) {
@@ -2868,8 +2964,9 @@ async fn run_turn_body(
             return finish_turn(deps, ctx, assistant_id, final_text, turn_rich).await;
         }
 
-        // Step 9: the calls of this reply, in call order. Each goes through `admit_call`, `execute_call` and `post_call`; the segments of
-        // docs/specs/2026-11-08-v2-parallel-tool-calls.md (which let opted-in calls overlap) replace this single serial segment.
+        // Step 9: the calls of this reply in call order, as segments (docs/specs/2026-11-08-v2-parallel-tool-calls.md 7): a maximal run of
+        // opted-in calls is a parallel segment, every other call is a serial segment of one. `KUBECLAW_TURN_TOOL_CONCURRENCY=1` makes
+        // every segment serial.
         let env = CallEnv {
             deps,
             ctx,
@@ -2884,19 +2981,24 @@ async fn run_turn_body(
         };
         let dispatched: Vec<std::sync::atomic::AtomicBool> =
             tool_calls.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
-        if let Err((idx, error)) = drive_serial_segment(
-            env,
-            &tool_calls,
-            0..tool_calls.len(),
-            &dispatched,
-            &mut ctxw,
-            &mut turn_rich,
-            images_enabled,
-        )
-        .await
-        {
-            return Err(end_batch_on_failure(env, &mut ctxw, &tool_calls, idx, error).await);
-        }    }
+        let concurrency = deps.turn_control.tool_concurrency();
+        let eligible = if concurrency > 1 {
+            schedule::eligibility(deps.jobs.as_ref(), &visible, tool_calls.iter().map(|(_, name, _)| name.as_str()))
+        } else {
+            vec![false; tool_calls.len()]
+        };
+        for segment in schedule::partition_segments(&eligible) {
+            let range = segment.start..segment.end;
+            let driven = if segment.parallel {
+                drive_parallel_segment(env, &tool_calls, range, concurrency, &dispatched, &mut ctxw, &mut turn_rich, images_enabled).await
+            } else {
+                drive_serial_segment(env, &tool_calls, range, &dispatched, &mut ctxw, &mut turn_rich, images_enabled).await
+            };
+            if let Err((idx, error)) = driven {
+                return Err(end_batch_on_failure(env, &mut ctxw, &tool_calls, idx, error, &dispatched).await);
+            }
+        }
+    }
 
     anyhow::bail!(
         "turn exceeded the maximum of {MAX_TURN_ITERATIONS} LLM/tool round trips without completing"
@@ -3768,6 +3870,10 @@ struct TurnTrail {
 }
 
 impl TurnTrail {
+    fn drop_notices_after(&self, batch: u32, call: u32) {
+        self.notices.drop_after(batch, call);
+    }
+
     fn add_notices(&self, notices: Vec<hooks::Notice>, pos: notice::NoticePos) {
         for n in notices {
             self.notices.add_at(n, pos);

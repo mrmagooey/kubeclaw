@@ -8,12 +8,13 @@ use super::{
     BackgroundStart, BgObservation, DeleteOutcome, JobResult, JobRunner, ServiceGrant,
     StartOutcome, ToolInvocation, ToolManifestRow, WorkspaceAttachment,
 };
+use crate::fake_sync::{Gate, Rendezvous};
 use async_trait::async_trait;
 use kubeclaw_store::task::TaskId;
 use kubeclaw_store::PrincipalId;
 use std::collections::HashMap;
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone)]
 pub enum FakeStart {
@@ -109,6 +110,12 @@ pub struct FakeJobRunner {
     grants: Mutex<Vec<(String, ServiceGrant)>>,
     /// The operator egress profiles this fake resolves tool calls against (default: none).
     egress: Mutex<std::sync::Arc<crate::egress::EgressProfiles>>,
+    /// Per tool name: `run` enters each rendezvous in registration order (a `target` of 1 is a pure tracker); the last waits for its target.
+    rendezvous: HashMap<String, Vec<Arc<Rendezvous>>>,
+    /// Per tool name: `run` answers only after the gate opened.
+    waits: HashMap<String, Arc<Gate>>,
+    /// Per tool name: the gate opens right after `run` answered.
+    opens: HashMap<String, Arc<Gate>>,
 }
 
 impl FakeJobRunner {
@@ -121,7 +128,33 @@ impl FakeJobRunner {
             identities: Mutex::new(Vec::new()),
             grants: Mutex::new(Vec::new()),
             egress: Mutex::new(Default::default()),
+            rendezvous: HashMap::new(),
+            waits: HashMap::new(),
+            opens: HashMap::new(),
         }
+    }
+
+    /// `run` of `tool` registers with `rv` and waits until its target number of Jobs are in flight at once (or its timeout elapses).
+    pub fn with_rendezvous(mut self, tool: &str, rv: Arc<Rendezvous>) -> Self {
+        self.rendezvous.entry(tool.to_string()).or_default().push(rv);
+        self
+    }
+
+    /// `run` of `tool` answers only after `gate` opened.
+    pub fn with_wait_for(mut self, tool: &str, gate: Arc<Gate>) -> Self {
+        self.waits.insert(tool.to_string(), gate);
+        self
+    }
+
+    /// `gate` opens right after `run` of `tool` answered.
+    pub fn with_opens(mut self, tool: &str, gate: Arc<Gate>) -> Self {
+        self.opens.insert(tool.to_string(), gate);
+        self
+    }
+
+    /// The highest number of Jobs of `tool` that were in flight together, by its first rendezvous (0 when none was set for it).
+    pub fn in_flight_peak(&self, tool: &str) -> usize {
+        self.rendezvous.get(tool).and_then(|v| v.first()).map_or(0, |rv| rv.peak())
     }
 
     /// Gives the fake operator egress profiles, so the turn loop's P9 gate sees them.
@@ -277,9 +310,23 @@ impl JobRunner for FakeJobRunner {
             .lock()
             .unwrap()
             .push((tool.name.clone(), attachments.to_vec()));
-        self.canned.get(&tool.name).cloned().ok_or_else(|| {
+        let mut in_flight = Vec::new();
+        for rv in self.rendezvous.get(&tool.name).into_iter().flatten() {
+            in_flight.push(rv.enter().await);
+        }
+        if let Some(gate) = self.waits.get(&tool.name) {
+            gate.wait().await;
+        }
+        let answer = self.canned.get(&tool.name).cloned().ok_or_else(|| {
             anyhow::anyhow!("FakeJobRunner: no canned result for tool '{}'", tool.name)
-        })
+        });
+        if let Some(gate) = self.opens.get(&tool.name) {
+            gate.open();
+        }
+        for entry in in_flight {
+            entry.finish();
+        }
+        answer
     }
 
     async fn run_with_services(
