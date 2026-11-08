@@ -18,7 +18,7 @@ use futures::FutureExt;
 use kubeclaw_proto::channel::{
     channel_msg::Payload as ChannelPayload, channel_service_server::ChannelService, AttachmentRef,
     ChannelMsg, Control, CoordinatorMsg, HistoryRequest, HistoryResponse, Inbound, Limits,
-    Registered,
+    MessageRetracted, Registered,
 };
 use registry::ConnectionRegistry;
 
@@ -823,6 +823,19 @@ async fn handle_connection_body(
                                 )
                                 .await;
                             }
+                            // Conversation context (spec 11): reserve-then-spawn like an Inbound. The slot keeps the frame behind every
+                            // earlier Inbound's ADMISSION (it never overtakes the message it retracts at admission); whether that
+                            // message is already STORED is exactly what `pending_retraction` closes. The read loop never blocks, and
+                            // the frame is not registered with `inflight`: it never sends on the session.
+                            Some(ChannelPayload::MessageRetracted(r)) => {
+                                let slot = gate.reserve();
+                                tokio::spawn(handle_retraction(
+                                    deps.clone(),
+                                    instance_id.clone(),
+                                    r,
+                                    slot,
+                                ));
+                            }
                             // #155: an `Ack` is honoured only from a session that declared `acks`;
                             // from any other it is read and discarded with no database call. The
                             // store call is spawned: this loop never blocks on the database.
@@ -1547,6 +1560,19 @@ async fn record_seen(deps: &TurnDeps, instance_id: &str, idem: &Option<String>) 
             Seen::Failed
         }
     }
+}
+
+/// A `MessageRetracted` frame: wait for the session's ordering turn, tombstone (or park) the message, release the slot. Emits
+/// nothing on the wire, creates no turn and no dedupe row. A store error is logged and dropped (the adapter may resend); the
+/// frame's content is an id, never message text, but the ref and id are still kept out of the log line (adapter-controlled).
+/// The slot is held through the store call (Ruling 9): the unwind of a panic drops it like any other.
+async fn handle_retraction(deps: Arc<TurnDeps>, instance_id: String, r: MessageRetracted, slot: gate::SeqSlot) {
+    slot.wait_turn().await;
+    match kubeclaw_store::conversation::retract_message(&deps.pool, &instance_id, &r.conversation_ref, &r.native_message_id).await {
+        Ok(outcome) => tracing::debug!(instance_id = %instance_id, outcome = ?outcome, "message retraction handled"),
+        Err(e) => tracing::warn!(instance_id = %instance_id, error = %e, "handling a message retraction failed; the adapter may resend it"),
+    }
+    drop(slot);
 }
 
 /// Task 10 fix (kept): wrapped in `catch_unwind`. If a panic happens after `accept` but
