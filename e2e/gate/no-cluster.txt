@@ -44,3 +44,4 @@ docs_test_speed
 docs_hook_notices
 docs_task_progress_output
 docs_task_join
+docs_conversation_context

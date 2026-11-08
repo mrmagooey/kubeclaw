@@ -55,6 +55,7 @@ fn ctx_for(who: PrincipalId, conv_ref: &str, conv: ConversationId) -> TurnContex
     TurnContext {
         kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
+        native_message_id: None,
         origin: Default::default(),
         conversation: conv,
         principal: who,
@@ -358,6 +359,7 @@ fn turn_ctx_for(d: &D) -> TurnContext {
     TurnContext {
         kind: kubeclaw_coordinator::turn::TurnKind::TaskResult,
         native_identity: None,
+        native_message_id: None,
         origin: Default::default(),
         conversation: d.conv,
         principal: d.principal,

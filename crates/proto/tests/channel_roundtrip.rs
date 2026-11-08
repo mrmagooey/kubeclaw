@@ -1,7 +1,7 @@
 use kubeclaw_proto::channel::{
     channel_msg, coordinator_msg, Ack, AttachmentRef, ChannelMsg, Control, ConversationKind,
     CoordinatorMsg, DeleteConversationRequest, DeleteConversationResponse, Error, Features, IdentityEvent,
-    IdentityEventKind, Inbound, Link, OutboundEnd, OutboundOrigin, OutboundStart, Presence, Redact,
+    IdentityEventKind, Inbound, Link, MessageRetracted, OutboundEnd, OutboundOrigin, OutboundStart, Presence, Redact,
     SignedRequest, ToolFailure,
 };
 use prost::Message;
@@ -672,4 +672,72 @@ fn tool_failures_use_field_8_and_tool_events_field_10_and_old_peers_ignore_them(
     }
     let old = OldEnd::decode(&e.encode_to_vec()[..]).unwrap();
     assert_eq!((old.turn_id.as_str(), old.text.as_str()), ("t", "x"));
+}
+
+#[test]
+fn message_retracted_survives_a_roundtrip_inside_a_channel_msg() {
+    let msg = ChannelMsg {
+        payload: Some(channel_msg::Payload::MessageRetracted(MessageRetracted {
+            conversation_ref: "C123/166.7".into(),
+            native_message_id: "1757000000.0001".into(),
+        })),
+    };
+    assert_eq!(msg, ChannelMsg::decode(&msg.encode_to_vec()[..]).unwrap());
+    // an empty retraction still round-trips: the coordinator, not the wire, decides to ignore it
+    let empty = ChannelMsg {
+        payload: Some(channel_msg::Payload::MessageRetracted(MessageRetracted::default())),
+    };
+    assert_eq!(empty, ChannelMsg::decode(&empty.encode_to_vec()[..]).unwrap());
+}
+
+#[test]
+fn features_retractions_defaults_to_false_and_survives_a_roundtrip() {
+    assert!(!Features::default().retractions, "an undeclared feature reads false");
+    let f = Features { retractions: true, streaming: true, ..Default::default() };
+    let back = Features::decode(&f.encode_to_vec()[..]).unwrap();
+    assert!(back.retractions && back.streaming);
+}
+
+/// The wire numbers are the contract: ChannelMsg tag 6 and Features tag 11 (gap 2 holds tool_events = 10; tags 1-5 are taken).
+#[test]
+fn the_retraction_field_numbers_are_pinned_to_6_and_11() {
+    let m = ChannelMsg {
+        payload: Some(channel_msg::Payload::MessageRetracted(MessageRetracted {
+            conversation_ref: "c".into(),
+            native_message_id: "m".into(),
+        })),
+    };
+    assert_eq!(
+        m.encode_to_vec(),
+        vec![0x32, 0x06, 0x0a, 1, b'c', 0x12, 1, b'm'],
+        "ChannelMsg field 6 length-delimited; MessageRetracted fields 1 and 2"
+    );
+    assert_eq!(
+        Features { retractions: true, ..Default::default() }.encode_to_vec(),
+        vec![0x58, 0x01],
+        "Features field 11, varint"
+    );
+}
+
+#[test]
+fn an_old_decoder_ignores_payload_6() {
+    // The shape of a coordinator that predates the frame: it knows the payload fields it knew, nothing else.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct OldEnvelope {
+        #[prost(message, optional, tag = "2")]
+        inbound: Option<Inbound>,
+    }
+    let retraction = ChannelMsg {
+        payload: Some(channel_msg::Payload::MessageRetracted(MessageRetracted {
+            conversation_ref: "c".into(),
+            native_message_id: "m".into(),
+        })),
+    };
+    let old = OldEnvelope::decode(&retraction.encode_to_vec()[..]).unwrap();
+    assert!(old.inbound.is_none(), "the unknown payload is skipped, never an error");
+    // positive control: the same old shape still reads a payload it knows
+    let inbound = ChannelMsg {
+        payload: Some(channel_msg::Payload::Inbound(Inbound { text: "hi".into(), ..Default::default() })),
+    };
+    assert_eq!(OldEnvelope::decode(&inbound.encode_to_vec()[..]).unwrap().inbound.unwrap().text, "hi");
 }

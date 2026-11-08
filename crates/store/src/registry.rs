@@ -109,6 +109,10 @@ pub struct IdentityClaimsDecl {
     pub email: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub groups: Option<GroupsDecl>,
+    /// Opt-in: the identity token carries `conversation_kind` (`"direct"` / `"group"`). A conversation fact, not user data:
+    /// it never makes the mint read the principal row (`reads_principal_attributes`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub conversation_kind: bool,
 }
 
 /// Spec §4.6 normal form of a groups declaration.
@@ -142,7 +146,12 @@ impl IdentityClaimsDecl {
     }
 
     pub fn is_empty(&self) -> bool {
-        !self.username && !self.email && self.groups_form() == GroupsForm::None
+        !self.username && !self.email && self.groups_form() == GroupsForm::None && !self.conversation_kind
+    }
+
+    /// Whether minting this declaration needs the principal's username, email or groups. `conversation_kind` does not.
+    pub fn reads_principal_attributes(&self) -> bool {
+        self.username || self.email || self.groups_form() != GroupsForm::None
     }
 }
 

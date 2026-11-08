@@ -22,6 +22,7 @@ pub struct SweepReport {
     pub principal_disabled: u64,
     pub output_chunks_dropped: u64,
     pub outputs_cleared: u64,
+    pub pending_retractions_purged: u64,
     pub notified: usize,
 }
 
@@ -59,6 +60,10 @@ pub async fn sweep(deps: &TurnDeps) -> anyhow::Result<SweepReport> {
             "dropped staged task output of ended tasks"
         );
     }
+    let pending_retractions_purged = kubeclaw_store::conversation::purge_pending_retractions(&deps.pool).await?;
+    if pending_retractions_purged > 0 {
+        tracing::info!(count = pending_retractions_purged, "purged expired pending message retractions");
+    }
     let notified = notify_capabilities(deps).await?;
     Ok(SweepReport {
         timed_out: timed_out.len(),
@@ -67,6 +72,7 @@ pub async fn sweep(deps: &TurnDeps) -> anyhow::Result<SweepReport> {
         principal_disabled,
         output_chunks_dropped: output.chunks_dropped,
         outputs_cleared: output.outputs_cleared,
+        pending_retractions_purged,
         notified,
     })
 }

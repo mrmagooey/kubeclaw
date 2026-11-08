@@ -69,6 +69,17 @@ impl Vehicle {
         Ok(r.status().as_u16())
     }
 
+    /// `POST /retract`: the vehicle sends a `MessageRetracted` frame with exactly these (possibly malformed) values. Returns the HTTP status.
+    pub fn post_retract(&self, conversation_ref: &str, native_message_id: &str) -> Result<u16> {
+        let r = self
+            .client
+            .post(format!("{}/retract", self.base))
+            .json(&serde_json::json!({"conversation_ref": conversation_ref, "native_message_id": native_message_id}))
+            .send()
+            .context("POST /retract")?;
+        Ok(r.status().as_u16())
+    }
+
     pub fn replies(&self, after: u64) -> Result<(Vec<Reply>, u64)> {
         let v: serde_json::Value = self
             .client

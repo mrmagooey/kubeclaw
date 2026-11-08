@@ -53,6 +53,8 @@ users tool access.
 - **Credentials pasted in chat (`/secret`): read section 14.** Send `conversation_kind` DIRECT only for a genuine 1:1
   conversation (a key is refused anywhere else), carry the platform message id in `native_message_id`, strip reply fallbacks and
   quotes before sending text, and, if your platform can delete a message, declare `redaction` and implement `Redact`.
+- **Retractions: read section 3.** Send `MessageRetracted` with the same `native_message_id` you sent on the Inbound, never reuse ids, and tell users that a retraction is
+  best effort.
 
 ### What an adapter may hold, and may serve
 
@@ -149,6 +151,7 @@ ignore any it receives anyway.
 | `redaction` | can remove a user's message from the conversation when the coordinator sends `Redact` (`Features.redaction`, field 7) |
 | `presence` | render a typing indicator, declared as `presence` (field 8) in `Features`; the coordinator sends `Presence` only to an adapter that declared it |
 | `tool_events` | render `OutboundEnd.tool_failures` (field 8), declared as `tool_events` (field 10) in `Features`; the coordinator sends tool failures only to an adapter that declared it (section 6a) |
+| `retractions` | send `MessageRetracted` when a user takes a message back (`Features.retractions`, field 11, echoed in `Registered.effective_features`); the coordinator processes the frame whether or not you declare it, so the declaration is advisory and conformance warns if you retract without it (section 3) |
 
 An old adapter that never heard of field 6 simply does not declare it.
 
@@ -356,6 +359,25 @@ turn); an empty key means no dedupe. Generate one stable key per user message an
   channel: a retry whose token has expired since the first attempt is answered `identity_expired`, not `duplicate_delivery`,
   and a refused attempt never burns the key. Refresh the token and resend the SAME key; if the first attempt did run, the fresh
   token's retry is answered `duplicate_delivery` (do not render it), and if it did not, it runs once.
+
+### Retracting a message (`MessageRetracted`)
+
+Spec: `docs/specs/2026-10-30-v2-conversation-context.md`. When a user retracts or deletes a message on your surface, send `ChannelMsg.message_retracted` (field 6) with the
+`conversation_ref` you sent on the Inbound and the `native_message_id` you sent with it (`Inbound.native_message_id`, section 14). The coordinator then:
+
+- empties the stored user message in place (the row stays so the transcript keeps its shape): the model sees `[message retracted by the sender]` in its place, `History` omits it and
+  the `read_message` built-in returns that placeholder, the attachment bytes that only that message referenced are deleted, and every summary that covered it is discarded so the
+  next turn re-summarises without it;
+- sends nothing back: no `OutboundStart`, no `Ack`, no turn and no idempotency row;
+- if the message is not stored yet (the frame overtook a slow admission), remembers the retraction for 24 hours and applies it when the message is stored; the turn that
+  message started is not failed. A retraction that arrives more than 24 hours before its message is lost;
+- ignores a frame with an empty `conversation_ref`, an empty `native_message_id`, an id over 256 bytes or an id containing NUL (audited as `retraction_ignored`, never with
+  the id). An Inbound whose `native_message_id` is over 256 bytes or contains NUL is still processed but stored without an id, so it cannot be retracted;
+- ignores a retraction of a message that is already retracted (audited as `retraction_ignored`, no pending record), so resending a retraction is safe;
+- scopes the match to your instance, the `conversation_ref` and the id. If you reuse an id, the newest not-yet-retracted message wins, so do not reuse ids. There is no
+  sender check (an adapter can already delete a whole conversation);
+- is best effort, not a guarantee of erasure: the assistant's own replies, tool results that quoted the message, capability-held copies and anything a turn that was
+  already running used are not recalled (section 15).
 
 ## 4. Inbound attachments
 
@@ -708,6 +730,9 @@ Three more OPTIONAL advisories (section 13) are reported as warnings and never f
 `WARN <check> — <detail>`; the exit code depends only on failures and undecided checks. An adapter that sent no
 message is not warned about.
 
+A further OPTIONAL advisory (after `cancel_control_wellformed`, the three above and `tool_events_feature_honoured`), `retraction_is_well_formed` (section 3), is decided only if your adapter sends a `MessageRetracted`: it warns when a frame carries an empty
+`native_message_id` or when you did not declare `Features.retractions`, and it never fails an adapter that does not retract.
+
 ## 10. Ordering, cancel and the turn deadline
 
 Spec: `docs/specs/2026-10-05-v2-turn-control.md`. Risks 169-181.
@@ -965,6 +990,9 @@ What you must do:
    `conversation_kind = 0` is refused under `dm_only` and cannot redeem link codes on any weak scheme.
 9. **State the model to your users**: the adapter verifies the sender; KubeClaw does not.
 10. **Cancel is honoured** on `adapter_attested` (section 10's table).
+11. **`conversation_kind` also reaches capabilities.** A capability that declares `identity_claims.conversation_kind` receives `"direct"` or `"group"` on its identity token,
+    derived from the kind you send. The stored kind is monotonic: once any message of a conversation arrives as GROUP or UNSPECIFIED, it reads `"group"` for good. Send DIRECT
+    only for a real one-to-one conversation, on every message of it; a lying adapter weakens the claim for every memory capability.
 
 ### Link codes
 
@@ -1065,6 +1093,9 @@ too because an End may be the only frame that carries it (the Start can fall out
 The flag is the reliable signal for your own stored copy. Redact stays live and best effort for the platform's visible
 message; the two are independent, so do both.
 
+**Retraction versus `Redact`.** `Redact` removes the platform's visible copy of a message KubeClaw itself consumed (a `/secret`). A retraction (section 3) tells KubeClaw that
+the user took a message back, and tombstones KubeClaw's stored copy of it, found by its `native_message_id`. They answer different questions; neither replaces the other.
+
 ## 15. Transcript ownership and `History`
 
 **Retention.** Nothing here expires on its own. Transcripts, summaries, attachment links and the attachment blobs they reference
@@ -1106,6 +1137,13 @@ that keeps nothing durable (a pod with no volume) loses nothing by restarting; i
   because tool-only rows are skipped, so page on `next_before`, never on the message count.
 - **Limit.** `limit` 0 means 50; more than 200 is clamped to 200 (never an error). A `before` this service did not issue is
   `INVALID_ARGUMENT`.
+
+### Retracted messages
+
+A message retracted with `MessageRetracted` (section 3) stays in the transcript as an empty row. `History` omits it (the query filters it out, so a tombstone never shortens a page; page on
+`next_before`, as always), the model sees `[message retracted by the sender]` in its place, and its attachment blobs are deleted unless another message of the conversation
+still references them. Best effort: the assistant's replies to it, tool results that quoted it, and copies held by capabilities, by your adapter or by the platform are not
+touched. Say so to users who ask for Signal-grade deletion.
 
 ### Deleting a conversation
 

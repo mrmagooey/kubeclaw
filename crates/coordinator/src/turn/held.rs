@@ -64,6 +64,7 @@ pub fn summary_source(ctxw: &LoadedContext, held: &HeldRows) -> LoadedContext {
     LoadedContext {
         summary: ctxw.summary.clone(),
         messages: strip_held(&ctxw.messages, held),
+        retraction_epoch: ctxw.retraction_epoch,
     }
 }
 
@@ -159,6 +160,7 @@ mod tests {
                 row(2, Role::Assistant, full("HELD-A")),
                 row(5, Role::Assistant, full("HELD-B")),
             ],
+            retraction_epoch: 0,
         };
         let mut h = held_with(2, "HELD-A");
         h.push(5, full("HELD-B"));
@@ -173,6 +175,16 @@ mod tests {
         assert!(
             format!("{:?}", ctxw.messages).contains("HELD-A"),
             "the in-memory context keeps the full rows"
+        );
+    }
+
+    #[test]
+    fn summary_source_keeps_the_epoch() {
+        let ctxw = LoadedContext { summary: None, messages: vec![], retraction_epoch: 7 };
+        assert_eq!(
+            summary_source(&ctxw, &HeldRows::default()).retraction_epoch,
+            7,
+            "dropping the epoch would make every covered-turn compaction look stale (discarded) or accept a stale one"
         );
     }
 }

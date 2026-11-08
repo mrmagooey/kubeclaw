@@ -2270,7 +2270,7 @@ Accepted risks and follow-ups:
 - An output-changed race on delivery can re-run the `on_tool_result` guard under a new turn id and queue a second hook notice.
 - When a Job result already has 10 attachment blocks plus the output ref, the model text still describes the dropped block as a user-facing attachment.
 - Staged chunks and the cancelled-output clear depend on the sweeper tick; there is no age-based backstop if the sweeper is down (bounded by the cap and the sweeper's own timeout step).
-- `graceful_shutdown::restarting_the_broker_terminates_the_old_pod_promptly` (8 s budget) fails whenever channel-matrix is running: the broker drains in-flight HTTP exchanges for up to `DRAIN_DEADLINE` (20 s), and channel-matrix's 30 s `/sync` long-poll to conduit is almost always one of them (measured 9.6-21.5 s with it, 2.1-2.4 s with it scaled to 0, 2026-11-06). Either the broker should sever idle long-polls on SIGTERM or the test should stop the long-poll first. Observed again in the gap 5b and gap 6 gates (22 s); in the gap 6 gate it passed on the --resume rerun, consistent with the drain only stalling when a /sync poll is in flight.
+- `graceful_shutdown::restarting_the_broker_terminates_the_old_pod_promptly` (8 s budget) fails whenever channel-matrix is running: the broker drains in-flight HTTP exchanges for up to `DRAIN_DEADLINE` (20 s), and channel-matrix's 30 s `/sync` long-poll to conduit is almost always one of them (measured 9.6-21.5 s with it, 2.1-2.4 s with it scaled to 0, 2026-11-06). Either the broker should sever idle long-polls on SIGTERM or the test should stop the long-poll first. Observed again in the gap 5b and gap 6 gates (22 s); in the gap 6 gate it passed on the --resume rerun, consistent with the drain only stalling when a /sync poll is in flight. In the gap 7 gate it failed on both attempts (21.9 s) and passed 2/2 with channel-matrix scaled to 0 (2026-11-08); the cheap fix is for the test to scale channel-matrix to 0 before restarting the broker.
 
 ### From task join, `docs/specs/2026-10-30-v2-task-join.md`
 
@@ -2335,6 +2335,19 @@ Shipped: `hook_config.<guard>.scope: "granted" | "all"` on `on_turn_pre`, `on_to
 - `crates/coordinator/tests/capability_manifest_writers.rs` (the `capability_manifest` writer scan) is a tripwire with known blind spots: it scans `crates/*/src` (including `cfg(test)` modules), `deploy`, `scripts`, `reference` and `conformance` for the literal statements `insert into`/`update`/`delete from capability_manifest` (case and line breaks normalised). It misses migrations, `build.rs`, `e2e`, helm, quoted or schema-qualified table names, `TRUNCATE`/`COPY`, and table names built with `format!`.
 - A malformed stored `hook_config.<hook>.scope` (direct SQL only) is read as `granted` and logs a warning on every manifest load (not once); the hook silently stays non-mandatory.
 - Still outside `all` coverage: service-mode `/mcp` calls, the 5a output preview (never shown to the result guard) and the coordinator's own fixed texts.
+
+### From conversation context, `docs/specs/2026-10-30-v2-conversation-context.md`
+
+Shipped (migration `0063`): the opt-in `identity_claims.conversation_kind` claim (`"direct"` only for a stored kind of DIRECT; `conversation.kind` is monotonic, group absorbs) on every claim-bearing token, and the adapter frame `MessageRetracted` (`ChannelMsg` field 6, `Features.retractions` field 11) that tombstones a stored user message in place, with a 24 h `pending_retraction` for a frame that overtakes its message, a `retraction_epoch` that discards in-flight summaries, a per-(instance, ref) advisory lock, multi-pass compaction (cap 8, W/2 front chunk) and a session-loop gate slot.
+
+- A retraction arriving more than 24 h before its message is stored is lost.
+- Best effort only: the assistant's replies and `tool_use`/`tool_result` rows that quoted the message, capability-held copies, and content a turn already running used are not recalled.
+- A continuous stream of retractions can keep discarding in-flight compaction passes; a turn may end with the irreducible-prompt error until the stream pauses (bounded at 8 passes).
+- `on_task_complete` and service-mode mints read `"group"` (they carry no conversation reference); pre-migration conversations read `"group"` until their next DIRECT message.
+- A guard that refuses a first message inside `run_turn` still records the conversation kind (the write precedes the guard).
+- No sender check on a retraction (an adapter can already delete a conversation).
+- Follow-ups, none built: (1) an `on_message_retracted` notification hook for capability-held copies; (2) tombstoning or redacting derived assistant and tool rows; (3) edits as a first-class event, Matrix `m.room.redaction` translation, a Signal adapter; (4) an optional `native_message_id` on `HistoryMessage` (proto field 7).
+- Test levels: unit, `crates/store/tests/message_retraction.rs` and `retraction_locking.rs`, `crates/coordinator/tests/message_retraction.rs`, e2e `conversation_context` and `docs_conversation_context`.
 
 ## 5. What to do next
 

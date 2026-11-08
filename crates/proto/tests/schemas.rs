@@ -861,6 +861,8 @@ fn identity_claims_valid_shapes_are_accepted_on_tools_and_capabilities() {
         json!({"groups": {"prefixes": ["team-"]}}),
         json!({"groups": {"sources": ["local", "oidc:*", "oidc:https://idp.example:8443"]}}),
         json!({"groups": {"prefixes": ["a", "b"], "sources": ["local"]}}),
+        json!({"conversation_kind": true}),
+        json!({"username": true, "conversation_kind": false}),
     ] {
         assert!(
             validate(SchemaKind::ManifestTool, &tool_with(ok.clone())).is_ok(),
@@ -879,6 +881,7 @@ fn identity_claims_invalid_shapes_are_refused_each_with_the_positive_control_abo
         (json!({"displayname": true}), "unknown claim"),
         (json!({"status": true}), "status is not declarable"),
         (json!({"username": "yes"}), "wrong type"),
+        (json!({"conversation_kind": "yes"}), "wrong type"),
         (json!({"groups": "all"}), "groups must be bool or object"),
         (json!({"groups": {"prefixes": []}}), "minItems 1"),
         (json!({"groups": {"prefixes": ["a", "a"]}}), "uniqueItems"),

@@ -650,6 +650,7 @@ async fn attempt(deps: &TurnDeps, row: TaskRow, now: DateTime<Utc>) -> anyhow::R
         ctx: TurnContext {
             kind: crate::turn::TurnKind::TaskResult,
             native_identity: None,
+            native_message_id: None,
             origin: crate::secrets::resolve::TurnOrigin::not_direct(), // a task follow-up is never DIRECT (spec 5.1)
             conversation: ConversationId(conversation),
             principal: row.principal,
@@ -875,6 +876,7 @@ async fn attempt_group(deps: &TurnDeps, group: GroupRow, now: DateTime<Utc>) -> 
         ctx: TurnContext {
             kind: crate::turn::TurnKind::TaskResult,
             native_identity: None,
+            native_message_id: None,
             origin: crate::secrets::resolve::TurnOrigin::not_direct(), // a task follow-up is never DIRECT (spec 5.1)
             conversation: ConversationId(group.conversation_id),
             principal,

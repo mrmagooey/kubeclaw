@@ -10,7 +10,7 @@
 use std::{path::PathBuf, process::Stdio, time::Duration};
 
 use kubeclaw_conformance_channel::{
-    run_channel_suite_with, Scheme, CANCEL_CONTROL, NATIVE_IDENTITY,
+    run_channel_suite_with, Scheme, CANCEL_CONTROL, NATIVE_IDENTITY, RETRACTION_WELL_FORMED,
 };
 use tokio::process::Command;
 
@@ -152,4 +152,18 @@ async fn a_malformed_cancel_and_a_prefixed_cancel_identity_are_reported() {
             panic!("a CANCEL with a pre-namespaced identity must fail check 2: {report:#?}")
         });
     assert!(identity.detail.contains("channel:U1"), "{identity:#?}");
+}
+
+/// The retraction advisory end to end (real harness, real gRPC): a stub that retracts with an empty id without declaring the
+/// feature earns a WARNING, and the run is not made non-conformant by it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_and_undeclared_retraction_warns_but_never_fails() {
+    let report = run_stub(Some("bad-retraction")).await;
+    let w = report
+        .warnings
+        .iter()
+        .find(|f| f.check == RETRACTION_WELL_FORMED)
+        .unwrap_or_else(|| panic!("expected a {RETRACTION_WELL_FORMED:?} warning: {report:#?}"));
+    assert!(w.detail.contains("empty native_message_id") && w.detail.contains("Features.retractions"), "{w:#?}");
+    assert!(report.failed.iter().all(|f| f.check != RETRACTION_WELL_FORMED), "a warning, never a failure: {report:#?}");
 }

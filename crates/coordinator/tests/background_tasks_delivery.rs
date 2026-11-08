@@ -258,6 +258,7 @@ async fn a_request_without_a_delivered_result_in_history_does_not_define_the_mar
     let ctx = TurnContext {
         kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
+        native_message_id: None,
         origin: Default::default(),
         conversation: d.conv,
         principal: d.principal,
@@ -368,6 +369,7 @@ async fn a_stale_worker_cannot_inject_a_second_pair() {
     let ctx = TurnContext {
         kind: kubeclaw_coordinator::turn::TurnKind::TaskResult,
         native_identity: None,
+        native_message_id: None,
         origin: Default::default(),
         conversation: d.conv,
         principal: d.principal,
@@ -1384,6 +1386,7 @@ fn stale_ctx(d: &D) -> TurnContext {
     TurnContext {
         kind: kubeclaw_coordinator::turn::TurnKind::TaskResult,
         native_identity: None,
+        native_message_id: None,
         origin: Default::default(),
         conversation: d.conv,
         principal: d.principal,

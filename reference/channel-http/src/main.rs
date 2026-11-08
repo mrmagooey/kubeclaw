@@ -138,6 +138,7 @@ impl Config {
                 reactions: false,
                 max_message_bytes: self.max_message_bytes,
                 tool_events: self.declare_tool_events,
+                retractions: false,
             }),
         }
     }

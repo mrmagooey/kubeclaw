@@ -10,14 +10,16 @@
 use kubeclaw_broker::KeyRing;
 use kubeclaw_coordinator::ids::{ConversationId, TurnId};
 use kubeclaw_coordinator::jobs::{FakeJobRunner, JobResult};
-use kubeclaw_coordinator::llm::{CompletionRequest, FakeLlm, Message, Role, StreamEvent};
-use kubeclaw_coordinator::turn::context::{SUMMARIZE_SYSTEM_PROMPT, SUMMARY_FRAME};
+use kubeclaw_coordinator::llm::{
+    CompletionRequest, CompletionStream, FakeLlm, LlmProvider, Message, Role, StreamEvent,
+};
+use kubeclaw_coordinator::turn::context::{SUMMARIZE_SYSTEM_PROMPT, SUMMARIZE_TAG, SUMMARY_FRAME};
 use kubeclaw_coordinator::turn::{
     run_turn, OutboundSink, TurnContext, TurnDeps, TOOL_CALL_FAILED_MESSAGE, TURN_ERROR_MESSAGE,
 };
 use kubeclaw_coordinator::{CallResult, FakeCapability, RouteOutcome};
 use kubeclaw_store::conversation::{
-    append_message, insert_summary_if_newer, load_or_create_conversation,
+    append_message, insert_summary_if_newer, load_or_create_conversation, retract_message,
 };
 use kubeclaw_store::PrincipalId;
 use sqlx::PgPool;
@@ -252,6 +254,7 @@ fn turn_ctx(
     TurnContext {
         kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
+        native_message_id: None,
         origin: Default::default(),
         conversation: conv,
         principal,
@@ -271,8 +274,18 @@ async fn setup_conv(pool: &PgPool, chan: &str) -> (PrincipalId, ConversationId) 
 }
 
 async fn run(deps: &TurnDeps, ctx: TurnContext, user_message: &str) {
+    run_with(Duration::from_secs(10), deps, ctx, user_message).await
+}
+
+/// For the multi-pass compaction tests: up to 8 summariser calls and ~10 context reloads, which can exceed 10 s under a loaded
+/// full-suite run. Still bounded.
+async fn run_long(deps: &TurnDeps, ctx: TurnContext, user_message: &str) {
+    run_with(Duration::from_secs(60), deps, ctx, user_message).await
+}
+
+async fn run_with(limit: Duration, deps: &TurnDeps, ctx: TurnContext, user_message: &str) {
     tokio::time::timeout(
-        Duration::from_secs(10),
+        limit,
         run_turn(deps, ctx, Some(user_message.to_string()), Vec::new()),
     )
     .await
@@ -1430,13 +1443,10 @@ async fn a_prompt_that_cannot_be_reduced_fails_without_calling_the_llm() {
         );
     }
 
-    // A third shape: a conversation with something safe to cut, so
-    // `compact` itself succeeds (one real summarize call, one persisted
-    // summary row) -- but the 200_000-char hook alone still keeps the
-    // post-compaction estimate over threshold. Spec §7 step 3's "genuine
-    // anomaly" path: the turn must still fail, but only AFTER that one
-    // real compaction, and it must not go on to attempt the main call on
-    // a prompt it already knows is still oversized.
+    // A third shape: a conversation with something safe to cut, so `compact` itself succeeds, but the 200_000-char hook alone keeps
+    // the estimate over threshold. With multi-pass compaction (cap 8) the turn folds what it can: [u0, a0, hi] -> fold u0 (pass 1)
+    // -> [a0, hi] -> fold a0 (pass 2) -> [hi] has no safe cut, so the NEXT pass fails inside `compact` before any LLM call. The
+    // turn still fails, never calls the model with the oversized prompt, and persisted exactly the two successful summaries.
     {
         let (rae, conv) = setup_conv(&pool, "chan-i").await;
         append_message(&pool, conv, "user", &serde_json::json!("u0"), None)
@@ -1471,11 +1481,8 @@ async fn a_prompt_that_cannot_be_reduced_fails_without_calling_the_llm() {
         );
         let capabilities = Arc::new(FakeCapability::new(vec![], results));
 
-        // Only the summarize call is scripted -- if the loop wrongly
-        // proceeded to a main call after a post-compaction recheck that
-        // should have failed the turn, FakeLlm's empty queue would still
-        // make it error, but with a SECOND request recorded first.
-        let fake = Arc::new(FakeLlm::scripted(vec![summary("S")]));
+        // Only the two summarise calls are scripted; a main call would find an empty queue (and be recorded first).
+        let fake = Arc::new(FakeLlm::scripted(vec![summary("S"), summary("S2")]));
         let sink = Arc::new(RecordingSink::default());
         let mut deps = deps_with(&pool, fake.clone(), sink.clone());
         deps.keyring = Some(keyring);
@@ -1489,16 +1496,12 @@ async fn a_prompt_that_cannot_be_reduced_fails_without_calling_the_llm() {
             .clone()
             .expect("send_end was called");
         assert_eq!(error.as_deref(), Some(TURN_ERROR_MESSAGE));
-        assert_eq!(
-            summary_count(&pool, conv).await,
-            1,
-            "the one real compaction attempt must still succeed and persist"
-        );
-        assert_eq!(
-            fake.requests().len(),
-            1,
-            "the post-compaction recheck must fail the turn itself, before ever attempting \
-             the main call on a prompt already known to still be oversized"
+        assert_eq!(summary_count(&pool, conv).await, 2, "both successful passes persisted before the third found no safe cut");
+        let reqs = fake.requests();
+        assert_eq!(reqs.len(), 2, "two summariser calls and never the main call on a prompt already known to be oversized");
+        assert!(
+            reqs.iter().all(|r| r.system.as_deref().is_some_and(|s| s.starts_with(kubeclaw_coordinator::turn::context::SUMMARIZE_TAG))),
+            "every request that reached the LLM was a summariser request"
         );
     }
 }
@@ -1524,7 +1527,7 @@ async fn a_racing_turns_stale_anchor_over_estimates_and_does_not_loop() {
     )
     .await
     .unwrap();
-    let won = insert_summary_if_newer(&pool, conv, "SUMMARY: u1", u1, 1_000, &[])
+    let won = insert_summary_if_newer(&pool, conv, "SUMMARY: u1", u1, 1_000, &[], 0)
         .await
         .unwrap();
     assert!(won, "the first summary insert must win");
@@ -2032,4 +2035,208 @@ async fn a_second_compaction_keeps_the_union_of_retained_ids() {
         latest_retained, tool_row_ids,
         "the second compaction's retained set must be the UNION, both rows present"
     );
+}
+
+// ---------- multi-pass compaction (docs/specs/2026-10-30-v2-conversation-context.md section 10) ----------
+
+/// A user row of exactly 20 000 chars (5 001 tokens) starting with `marker`, with the adapter's native id `nid`.
+async fn big_row(pool: &PgPool, conv: ConversationId, marker: &str, nid: &str) -> i64 {
+    let text = format!("{marker}{}", "x".repeat(20_000 - marker.len()));
+    sqlx::query_scalar(
+        "INSERT INTO message (conversation_id, role, content, native_message_id) VALUES ($1, 'user', $2, $3) RETURNING id",
+    )
+    .bind(conv.0)
+    .bind(serde_json::json!(text))
+    .bind(nid)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+fn is_summarise(req: &CompletionRequest) -> bool {
+    req.system.as_deref().is_some_and(|s| s.starts_with(SUMMARIZE_TAG))
+}
+
+fn request_tokens(req: &CompletionRequest) -> u64 {
+    req.messages.iter().map(|m| kubeclaw_coordinator::turn::context::tokens_of(&m.content)).sum()
+}
+
+async fn covers(pool: &PgPool, conv: ConversationId) -> Vec<i64> {
+    sqlx::query_scalar("SELECT covers_through_message_id FROM conversation_summary WHERE conversation_id = $1 ORDER BY id")
+        .bind(conv.0)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// THE wedge: a long conversation whose latest summary was just deleted by a retraction. Every summariser request stays within W/2,
+/// the cut strictly advances, and the turn reaches its main call.
+#[tokio::test]
+async fn after_summary_deletion_a_long_conversation_converges_over_multiple_passes() {
+    let (pool, _c) = test_pool().await;
+    let (principal, conv) = setup_conv(&pool, "chan-m").await;
+    let mut ids = Vec::new();
+    for i in 0..24 {
+        ids.push(big_row(&pool, conv, &format!("row{i:02}-"), &format!("m{i}")).await);
+    }
+    // a summary over the whole history, then a retraction of row 5 deletes it: no summary, 24 unsummarised rows (~115 000 tokens)
+    assert!(insert_summary_if_newer(&pool, conv, "S0", ids[23], 1, &[], 0).await.unwrap());
+    retract_message(&pool, "chan-m", "thread-1", "m5").await.unwrap();
+    assert_eq!(summary_count(&pool, conv).await, 0, "the retraction deleted the covering summary");
+
+    let fake = Arc::new(FakeLlm::scripted(vec![summary("S1"), summary("S2"), summary("S3"), reply("done", 10)]));
+    let sink = Arc::new(RecordingSink::default());
+    let deps = deps_with(&pool, fake.clone(), sink.clone());
+    run_long(&deps, turn_ctx(conv, principal, "chan-m", "t-1"), "go").await;
+
+    let (text, error) = sink.ended.lock().unwrap().clone().expect("send_end was called");
+    assert_eq!((text.as_str(), error), ("done", None), "the turn reached its main call: no wedge");
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 4, "three summariser passes and the main call");
+    for (i, r) in reqs[..3].iter().enumerate() {
+        assert!(is_summarise(r), "request {i} is a summariser request");
+        assert!(request_tokens(r) <= 32_000, "request {i}: {} tokens exceeds W/2", request_tokens(r));
+    }
+    assert!(!is_summarise(&reqs[3]), "the last request is the turn's own");
+    let c = covers(&pool, conv).await;
+    assert_eq!(c.len(), 3);
+    assert!(c.windows(2).all(|w| w[0] < w[1]), "covers_through strictly increases: {c:?}");
+    assert!(
+        reqs[1].messages[0].content.as_str().unwrap().starts_with(SUMMARY_FRAME) && first_text(&reqs[1]).contains("S1"),
+        "each pass starts from the previous pass's summary"
+    );
+    assert!(
+        reqs[0].messages.iter().any(|m| m.content.to_string().contains("[message retracted by the sender]")),
+        "row 5 sits inside pass 1's input (rows 0-5 are the first six) as the placeholder, never its text"
+    );
+}
+
+/// 60 big rows need 9 passes at 6 rows per pass: the turn stops at 8 with the irreducible error, every successful pass persisted
+/// its summary, and the NEXT turn resumes and finishes.
+#[tokio::test]
+async fn a_conversation_that_exhausts_eight_passes_errors_and_the_next_turn_resumes() {
+    let (pool, _c) = test_pool().await;
+    let (principal, conv) = setup_conv(&pool, "chan-c").await;
+    for i in 0..60 {
+        big_row(&pool, conv, &format!("row{i:02}-"), &format!("m{i}")).await;
+    }
+    let fake = Arc::new(FakeLlm::scripted((1..=8).map(|i| summary(&format!("S{i}"))).collect()));
+    let sink = Arc::new(RecordingSink::default());
+    let deps = deps_with(&pool, fake.clone(), sink.clone());
+    run_long(&deps, turn_ctx(conv, principal, "chan-c", "t-1"), "go").await;
+    let (_, error) = sink.ended.lock().unwrap().clone().expect("send_end was called");
+    assert_eq!(error.as_deref(), Some(TURN_ERROR_MESSAGE), "the cap ends the turn with the existing irreducible error");
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 8, "exactly the cap, and no main call: a 9th pass never calls the summariser");
+    assert!(reqs.iter().all(is_summarise));
+    assert_eq!(summary_count(&pool, conv).await, 8, "every successful pass persisted its summary");
+
+    let fake2 = Arc::new(FakeLlm::scripted(vec![summary("S9"), reply("resumed", 10)]));
+    let sink2 = Arc::new(RecordingSink::default());
+    let deps2 = deps_with(&pool, fake2.clone(), sink2.clone());
+    run_long(&deps2, turn_ctx(conv, principal, "chan-c", "t-2"), "go again").await;
+    let (text, error) = sink2.ended.lock().unwrap().clone().expect("send_end was called");
+    assert_eq!((text.as_str(), error), ("resumed", None), "the next turn resumes where this one stopped");
+    assert_eq!(fake2.requests().len(), 2, "one more summariser pass and the main call");
+    assert_eq!(summary_count(&pool, conv).await, 9);
+}
+
+/// Retracts one row (a different one each time) on every summariser call, BEFORE delegating: the summary the pass then computes is
+/// stale (it was built from the pre-retraction text).
+struct RetractDuringSummarise {
+    inner: FakeLlm,
+    pool: PgPool,
+    calls: std::sync::atomic::AtomicUsize,
+    /// how many summariser calls (from the first) retract a row
+    retract_first: usize,
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for RetractDuringSummarise {
+    async fn complete(&self, req: CompletionRequest) -> anyhow::Result<CompletionStream> {
+        if is_summarise(&req) {
+            let k = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if k < self.retract_first {
+                retract_message(&self.pool, "chan-r", "thread-1", &format!("m{}", 3 + k)).await?;
+            }
+        }
+        self.inner.complete(req).await
+    }
+}
+
+#[tokio::test]
+async fn a_pass_lost_to_a_retraction_is_discarded_and_counts_against_the_cap() {
+    let (pool, _c) = test_pool().await;
+    let (principal, conv) = setup_conv(&pool, "chan-r").await;
+    for i in 0..24 {
+        let marker = if i == 3 { "SECRET-3-".to_string() } else { format!("row{i:02}-") };
+        big_row(&pool, conv, &marker, &format!("m{i}")).await;
+    }
+    let llm = Arc::new(RetractDuringSummarise {
+        inner: FakeLlm::scripted(vec![summary("S1-stale"), summary("S1"), summary("S2"), summary("S3"), reply("done", 10)]),
+        pool: pool.clone(),
+        calls: Default::default(),
+        retract_first: 1,
+    });
+    let sink = Arc::new(RecordingSink::default());
+    let mut deps = deps_with(&pool, Arc::new(FakeLlm::scripted(vec![])), sink.clone());
+    deps.llm = llm.clone();
+    run_long(&deps, turn_ctx(conv, principal, "chan-r", "t-1"), "go").await;
+    let (text, error) = sink.ended.lock().unwrap().clone().expect("send_end was called");
+    assert_eq!((text.as_str(), error), ("done", None));
+    let reqs = llm.inner.requests();
+    assert_eq!(reqs.len(), 5, "pass 1 (lost), then three winning passes, then the main call");
+    assert!(first_text_all(&reqs[0]).contains("SECRET-3-"), "pass 1 summarised the pre-retraction text");
+    assert!(
+        !reqs[1].messages.iter().any(|m| m.content.to_string().contains("SECRET-3-")),
+        "pass 2 was rebuilt from the reloaded context: the retracted text is gone"
+    );
+    assert!(reqs[1].messages.iter().any(|m| m.content.to_string().contains("[message retracted by the sender]")));
+    assert_eq!(summary_count(&pool, conv).await, 3, "the stale pass-1 summary was discarded, never persisted");
+    let epoch: i32 = sqlx::query_scalar("SELECT retraction_epoch FROM conversation WHERE id = $1").bind(conv.0).fetch_one(&pool).await.unwrap();
+    assert_eq!(epoch, 1);
+    let stored: Vec<String> = sqlx::query_scalar("SELECT content FROM conversation_summary WHERE conversation_id = $1 ORDER BY id").bind(conv.0).fetch_all(&pool).await.unwrap();
+    assert!(!stored.contains(&"S1-stale".to_string()), "{stored:?}");
+}
+
+fn first_text_all(req: &CompletionRequest) -> String {
+    req.messages.iter().map(|m| m.content.to_string()).collect::<Vec<_>>().join("\n")
+}
+
+/// A retraction landing during EVERY pass loses every pass: 8 summariser calls, nothing persisted, the turn ends at the cap. The
+/// next turn (no more retractions) converges. Bounded, as spec 17 accepts.
+#[tokio::test]
+async fn a_stream_of_retractions_that_loses_every_pass_ends_the_turn_at_the_cap() {
+    let (pool, _c) = test_pool().await;
+    let (principal, conv) = setup_conv(&pool, "chan-r").await;
+    for i in 0..24 {
+        big_row(&pool, conv, &format!("row{i:02}-"), &format!("m{i}")).await;
+    }
+    let llm = Arc::new(RetractDuringSummarise {
+        inner: FakeLlm::scripted((1..=8).map(|i| summary(&format!("S{i}"))).collect()),
+        pool: pool.clone(),
+        calls: Default::default(),
+        retract_first: 8,
+    });
+    let sink = Arc::new(RecordingSink::default());
+    let mut deps = deps_with(&pool, Arc::new(FakeLlm::scripted(vec![])), sink.clone());
+    deps.llm = llm.clone();
+    run_long(&deps, turn_ctx(conv, principal, "chan-r", "t-1"), "go").await;
+    let (_, error) = sink.ended.lock().unwrap().clone().expect("send_end was called");
+    assert_eq!(error.as_deref(), Some(TURN_ERROR_MESSAGE));
+    assert_eq!(llm.inner.requests().len(), 8, "8 passes, all lost");
+    assert_eq!(summary_count(&pool, conv).await, 0, "nothing stale was persisted");
+    // Positive control: with the stream stopped the same conversation converges. Rows m3..m10 are placeholders by now (tiny), so the
+    // remaining history is 16 big rows + 8 tiny ones + two "go" rows: pass 1 folds rows 0..13 (3 big + 8 placeholders of 9 tokens + 3 big = 30 078 tokens,
+    // one more big row would make 35 079 > 31 992), leaving 10 big rows (50 010 > 48 000); pass 2 folds 6 more, leaving 4 (20 004).
+    // So EXACTLY two summariser requests and the main call are consumed.
+    let fake = Arc::new(FakeLlm::scripted(vec![summary("A"), summary("B"), reply("done", 10)]));
+    let sink2 = Arc::new(RecordingSink::default());
+    run_long(&deps_with(&pool, fake.clone(), sink2.clone()), turn_ctx(conv, principal, "chan-r", "t-2"), "go").await;
+    assert_eq!(sink2.ended.lock().unwrap().clone().unwrap(), ("done".to_string(), None));
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 3, "two passes and the main call");
+    assert!(is_summarise(&reqs[0]) && is_summarise(&reqs[1]) && !is_summarise(&reqs[2]));
+    assert_eq!(summary_count(&pool, conv).await, 2);
+    assert!(reqs[0].messages.iter().any(|m| m.content.to_string().contains("[message retracted by the sender]")), "the placeholders are inside pass 1's input");
 }

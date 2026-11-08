@@ -837,3 +837,144 @@ async fn an_all_scope_guard_with_declared_identity_claims_mints_for_the_anonymou
     sqlx::query(r#"UPDATE "user" SET status = 'active' WHERE id = $1"#).bind(anon).execute(&pool).await.unwrap();
     assert!(mint(&pool, &ring, anon, "verified", Some(&all), 4096).await.is_ok());
 }
+
+/// A kind-only declaration is non-empty (it mints) but reads no principal attribute: an INACTIVE principal still gets a token
+/// (the claim is about the conversation), and no username/email/groups member appears. Control: a username declaration for the
+/// same disabled principal is still refused.
+#[tokio::test]
+async fn kind_only_declaration_does_not_load_the_principal() {
+    let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+    insert_channel(&pool, "chan", "oidc_jwt").await;
+    let ring = KeyRing::generate("k1");
+    let ghost = insert_user(&pool, "ghost", None, "disabled").await;
+    let kind_only = decl(serde_json::json!({"conversation_kind": true}));
+    let m = mint(&pool, &ring, ghost, "chan", Some(&kind_only), 4096)
+        .await
+        .expect("a kind-only mint never reads, and never fails on, the principal row");
+    let c = verify(&ring, &m);
+    assert_eq!((c.username, c.email, c.groups), (None, None, None));
+    assert_eq!(c.channel_verified, Some(true));
+    let user = decl(serde_json::json!({"username": true}));
+    assert!(matches!(
+        mint(&pool, &ring, ghost, "chan", Some(&user), 4096).await,
+        Err(ClaimsMintError::PrincipalUnavailable)
+    ));
+}
+
+// ---------- conversation_kind (docs/specs/2026-10-30-v2-conversation-context.md 4.3) ----------
+
+async fn set_conversation(pool: &PgPool, chan: &str, conv_ref: &str, kind: Option<i16>) {
+    sqlx::query("INSERT INTO conversation (channel_instance_id, conversation_ref, kind) VALUES ($1, $2, $3)")
+        .bind(chan)
+        .bind(conv_ref)
+        .bind(kind)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn mint_kind(pool: &PgPool, ring: &KeyRing, principal: Uuid, context: ClaimsContext<'_>, conv_ref: &str) -> Result<MintedIdentity, ClaimsMintError> {
+    let d = decl(serde_json::json!({"conversation_kind": true}));
+    mint_workload_identity(WorkloadIdentityRequest {
+        pool,
+        keyring: ring,
+        principal: PrincipalId(principal),
+        context,
+        conversation_ref: conv_ref,
+        audience: "echo",
+        decl: Some(&d),
+        ttl: Duration::from_secs(60),
+        max_bytes: 4096,
+        workload: "capability:echo",
+        purpose: None,
+    })
+    .await
+}
+
+/// "direct" ONLY for a stored kind 1. NULL, 2, no row, service mode and an empty ref are all "group".
+#[tokio::test]
+async fn kind_claim_is_direct_only_for_stored_direct() {
+    let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+    insert_channel(&pool, "chan", "oidc_jwt").await;
+    let ring = KeyRing::generate("k1");
+    let u = insert_user(&pool, "alice", None, "active").await;
+    set_conversation(&pool, "chan", "direct-room", Some(1)).await;
+    set_conversation(&pool, "chan", "group-room", Some(2)).await;
+    set_conversation(&pool, "chan", "old-room", None).await;
+    set_conversation(&pool, "chan", "", Some(1)).await; // pathological: a row with an EMPTY ref must still not read direct
+    let channel = ClaimsContext::Channel("chan");
+    for (label, context, conv_ref, want) in [
+        ("stored DIRECT", channel, "direct-room", "direct"),
+        ("stored GROUP", channel, "group-room", "group"),
+        ("pre-migration NULL", channel, "old-room", "group"),
+        ("no conversation row", channel, "never-created", "group"),
+        ("service mode, even over a DIRECT row", ClaimsContext::Service, "direct-room", "group"),
+        ("an empty ref (task events, service mints)", channel, "", "group"),
+    ] {
+        let c = verify(&ring, &mint_kind(&pool, &ring, u, context, conv_ref).await.unwrap_or_else(|e| panic!("{label}: {e}")));
+        assert_eq!(c.conversation_kind.as_deref(), Some(want), "{label}");
+    }
+    // The ref is scoped to the channel instance: another instance's DIRECT room with the same ref is not this one's.
+    insert_channel(&pool, "other", "oidc_jwt").await;
+    let c = verify(&ring, &mint_kind(&pool, &ring, u, ClaimsContext::Channel("other"), "direct-room").await.unwrap());
+    assert_eq!(c.conversation_kind.as_deref(), Some("group"), "no row under THIS instance");
+    // An undeclared workload (and one declaring only other claims) gets no member at all
+    let none = verify(&ring, &mint(&pool, &ring, u, "chan", None, 4096).await.unwrap());
+    assert_eq!(none.conversation_kind, None);
+    let other = decl(serde_json::json!({"username": true}));
+    assert_eq!(verify(&ring, &mint(&pool, &ring, u, "chan", Some(&other), 4096).await.unwrap()).conversation_kind, None);
+}
+
+/// D5: the claim describes the conversation, not the principal, so an unverified channel still discloses it.
+#[tokio::test]
+async fn kind_is_disclosed_on_an_unverified_channel() {
+    let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+    insert_channel(&pool, "chan-u", "none").await;
+    let ring = KeyRing::generate("k1");
+    let u = insert_user(&pool, "alice", Some("a@example.com"), "active").await;
+    set_conversation(&pool, "chan-u", "conv-1", Some(1)).await;
+    let all = decl(serde_json::json!({"username": true, "email": true, "groups": true, "conversation_kind": true}));
+    let m = mint(&pool, &ring, u, "chan-u", Some(&all), 4096).await.unwrap();
+    let c = verify(&ring, &m);
+    assert_eq!((c.channel_verified, c.username.clone(), c.email.clone(), c.groups.clone()), (Some(false), None, None, None), "D4 still suppresses the user attributes");
+    assert_eq!(c.conversation_kind.as_deref(), Some("direct"));
+    assert_eq!(m.claim_names, vec!["channel_verified", "channel_trust", "conversation_kind"], "names, never values");
+}
+
+/// A lookup error is an Internal error (no token), never a fallback to "direct" (nor a silent "group").
+#[tokio::test]
+async fn a_lookup_error_is_an_internal_error_never_direct() {
+    let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+    insert_channel(&pool, "chan", "oidc_jwt").await;
+    let ring = KeyRing::generate("k1");
+    let u = insert_user(&pool, "alice", None, "active").await;
+    set_conversation(&pool, "chan", "conv-1", Some(1)).await;
+    // control first: it mints and reads direct
+    assert_eq!(verify(&ring, &mint_kind(&pool, &ring, u, ClaimsContext::Channel("chan"), "conv-1").await.unwrap()).conversation_kind.as_deref(), Some("direct"));
+    // break ONLY the kind lookup (the channel lookup reads other tables)
+    sqlx::query("ALTER TABLE conversation RENAME COLUMN kind TO kind_broken").execute(&pool).await.unwrap();
+    let err = mint_kind(&pool, &ring, u, ClaimsContext::Channel("chan"), "conv-1").await.unwrap_err();
+    assert!(matches!(err, ClaimsMintError::Internal(_)), "{err}");
+    assert_eq!(err.code(), "identity_unavailable");
+    // service mode and an empty ref never touch the table, so they still mint (as "group")
+    assert!(mint_kind(&pool, &ring, u, ClaimsContext::Service, "conv-1").await.is_ok());
+    sqlx::query("ALTER TABLE conversation RENAME COLUMN kind_broken TO kind").execute(&pool).await.unwrap();
+    assert!(mint_kind(&pool, &ring, u, ClaimsContext::Channel("chan"), "conv-1").await.is_ok(), "restored");
+}
+
+/// `task/events.rs` mints with `conversation_ref: ""` (the event is principal-level), so on_task_complete reads "group" even for a
+/// conversation the user only ever used directly. Accepted (spec 17); pinned so a change is deliberate.
+#[tokio::test]
+async fn on_task_complete_reads_group_even_for_a_direct_conversation() {
+    let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+    insert_channel(&pool, "chan", "oidc_jwt").await;
+    let ring = KeyRing::generate("k1");
+    let u = insert_user(&pool, "alice", None, "active").await;
+    set_conversation(&pool, "chan", "conv-1", Some(1)).await;
+    let d = decl(serde_json::json!({"conversation_kind": true}));
+    let c = verify(&ring, &mint_task_event(&pool, &ring, u, "chan", Some(&d), 4096).await.unwrap());
+    assert_eq!(c.purpose.as_deref(), Some("task_event"));
+    assert_eq!(c.conversation_kind.as_deref(), Some("group"));
+    // control: the same conversation read through a mint that carries its ref says direct
+    assert_eq!(verify(&ring, &mint_kind(&pool, &ring, u, ClaimsContext::Channel("chan"), "conv-1").await.unwrap()).conversation_kind.as_deref(), Some("direct"));
+}

@@ -57,6 +57,7 @@ fn ctx_for(who: PrincipalId, conv_ref: &str, conv: ConversationId) -> TurnContex
     TurnContext {
         kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
+        native_message_id: None,
         origin: Default::default(),
         conversation: conv,
         principal: who,
@@ -301,6 +302,7 @@ async fn the_tools_are_authorized_like_every_builtin_including_the_unverified_ce
             let ctx = TurnContext {
                 kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
                 native_identity: None,
+                native_message_id: None,
                 origin: Default::default(),
                 conversation: conv,
                 principal: alice,

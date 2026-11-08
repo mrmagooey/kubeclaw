@@ -52,6 +52,7 @@
       "properties": {
         "username": { "type": "boolean" },
         "email":    { "type": "boolean" },
+        "conversation_kind": { "type": "boolean" },
         "groups": {
           "oneOf": [
             { "type": "boolean" },

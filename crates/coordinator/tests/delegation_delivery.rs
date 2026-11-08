@@ -266,6 +266,7 @@ async fn rig(caps: &[(&str, &[&str], serde_json::Value)]) -> Rig {
     let ctx = TurnContext {
         kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
+        native_message_id: None,
         origin: Default::default(),
         conversation: conv,
         principal: user,
@@ -536,6 +537,7 @@ async fn a_delegation_mint_failure_follows_each_paths_failure_posture() {
     let bad_ctx = TurnContext {
         kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
+        native_message_id: None,
         origin: Default::default(),
         conversation: r.ctx.conversation,
         principal: r.ctx.principal,
@@ -813,6 +815,7 @@ async fn a_duplicate_turn_id_is_refused_without_doing_any_work() {
     let again = TurnContext {
         kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
+        native_message_id: None,
         origin: Default::default(),
         conversation: r.ctx.conversation,
         principal: r.ctx.principal,

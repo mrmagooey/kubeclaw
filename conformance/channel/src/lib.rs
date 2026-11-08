@@ -33,7 +33,7 @@ use kubeclaw_proto::channel::{
     channel_service_server::{ChannelService, ChannelServiceServer},
     coordinator_msg::Payload as CoordinatorPayload,
     AttachmentRef, ChannelMsg, Control, CoordinatorMsg, Error as WireError, Features, Inbound,
-    Limits, Link, OutboundChunk, OutboundEnd, OutboundOrigin, OutboundStart, Registered,
+    Limits, Link, MessageRetracted, OutboundChunk, OutboundEnd, OutboundOrigin, OutboundStart, Registered,
 };
 use tokio::sync::mpsc;
 use tokio_stream::{wrappers::ReceiverStream, Stream, StreamExt};
@@ -286,6 +286,59 @@ pub fn rich_extras_for(f: &Features) -> (Vec<AttachmentRef>, Vec<Link>) {
     (attachments, links)
 }
 
+/// OPTIONAL advisory (not in `ALL_CHECKS`): decided only if the adapter SENT a `MessageRetracted`. PASSIVE like the G7 advisories:
+/// it warns, never fails, and an adapter that never retracts is untouched.
+pub const RETRACTION_WELL_FORMED: &str = "retraction_is_well_formed";
+
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct RetractionEvidence {
+    pub frames: u32,
+    /// Frames with an empty `native_message_id` (the coordinator ignores them).
+    pub empty_id: u32,
+    /// Frames sent although the adapter did not declare `Features.retractions`.
+    pub undeclared: u32,
+}
+
+pub fn record_retraction(e: &mut RetractionEvidence, r: &MessageRetracted, declared: &Features) {
+    e.frames += 1;
+    if r.native_message_id.is_empty() {
+        e.empty_id += 1;
+    }
+    if !declared.retractions {
+        e.undeclared += 1;
+    }
+}
+
+pub fn retraction_verdicts(e: &RetractionEvidence) -> (Vec<&'static str>, Vec<(&'static str, String)>) {
+    if e.frames == 0 {
+        return (vec![], vec![]);
+    }
+    let mut problems = Vec::new();
+    if e.empty_id > 0 {
+        problems.push(format!(
+            "{} of {} MessageRetracted frame(s) carried an empty native_message_id (the coordinator ignores them)",
+            e.empty_id, e.frames
+        ));
+    }
+    if e.undeclared > 0 {
+        problems.push(format!(
+            "{} of {} MessageRetracted frame(s) were sent without declaring Features.retractions",
+            e.undeclared, e.frames
+        ));
+    }
+    if problems.is_empty() {
+        (vec![RETRACTION_WELL_FORMED], vec![])
+    } else {
+        (
+            vec![],
+            vec![(
+                RETRACTION_WELL_FORMED,
+                format!("{} (docs/channel-adapter-guide.md section 3)", problems.join("; ")),
+            )],
+        )
+    }
+}
+
 /// OPTIONAL G7 advisories (not in `ALL_CHECKS`): they warn, never fail.
 pub const NATIVE_IDENTITY_STABLE: &str = "native_identity_is_stable_account_id";
 pub const ATTESTED_FINGERPRINT: &str = "attested_fingerprint_present";
@@ -450,6 +503,7 @@ struct SessionState {
     report: ConformanceReport,
     scheme: Scheme,
     g7: G7Evidence,
+    retractions: RetractionEvidence,
     /// Number of good `Register`s seen across all connections.
     registrations: u32,
     registered_instance_id: Option<String>,
@@ -695,8 +749,14 @@ async fn handle_connection(
 
     // No per-message timeout: an idle, healthy session stays open until the run ends.
     while let Some(Ok(msg)) = inbound.next().await {
-        let Some(ChannelPayload::Inbound(inb)) = msg.payload else {
-            continue; // Ack/Error frames carry nothing this suite checks
+        let inb = match msg.payload {
+            Some(ChannelPayload::Inbound(inb)) => inb,
+            // Passive evidence only: the harness never answers a retraction (the real coordinator emits nothing either).
+            Some(ChannelPayload::MessageRetracted(r)) => {
+                record_retraction(&mut state.lock().unwrap().retractions, &r, &declared);
+                continue;
+            }
+            _ => continue, // Ack/Error frames carry nothing this suite checks
         };
         let should_drop = handle_inbound(&state, &tx, inb, streaming, &declared).await;
         if should_drop {
@@ -936,6 +996,13 @@ fn finalize(s: &SessionState) -> ConformanceReport {
         report.pass(p);
     }
     for (c, d) in g7_warns {
+        report.warn(c, d);
+    }
+    let (r_passed, r_warns) = retraction_verdicts(&s.retractions);
+    for p in r_passed {
+        report.pass(p);
+    }
+    for (c, d) in r_warns {
         report.warn(c, d);
     }
     for check in required_checks(s.scheme) {
@@ -1454,6 +1521,55 @@ mod tests {
                 "{scheme:?}"
             );
         }
+    }
+
+    #[test]
+    fn retraction_is_well_formed_warns_on_an_empty_id_and_on_an_undeclared_feature() {
+        // no frames: decides nothing (an adapter that never retracts is never touched)
+        assert_eq!(retraction_verdicts(&RetractionEvidence::default()), (vec![], vec![]));
+        let ok = RetractionEvidence { frames: 2, empty_id: 0, undeclared: 0 };
+        assert_eq!(retraction_verdicts(&ok), (vec![RETRACTION_WELL_FORMED], vec![]));
+        let empty = RetractionEvidence { frames: 2, empty_id: 1, undeclared: 0 };
+        let (passed, warns) = retraction_verdicts(&empty);
+        assert!(passed.is_empty());
+        assert_eq!(warns.len(), 1);
+        assert_eq!(warns[0].0, RETRACTION_WELL_FORMED);
+        assert!(warns[0].1.contains("empty native_message_id"), "{warns:?}");
+        let undeclared = RetractionEvidence { frames: 1, empty_id: 0, undeclared: 1 };
+        let (_, warns) = retraction_verdicts(&undeclared);
+        assert!(warns[0].1.contains("Features.retractions"), "{warns:?}");
+        // both problems: one warning naming both
+        let both = RetractionEvidence { frames: 2, empty_id: 1, undeclared: 2 };
+        let (_, warns) = retraction_verdicts(&both);
+        assert_eq!(warns.len(), 1);
+        assert!(warns[0].1.contains("empty native_message_id") && warns[0].1.contains("Features.retractions"));
+    }
+
+    #[test]
+    fn the_retraction_advisory_is_optional_and_never_a_required_check() {
+        assert_eq!(RETRACTION_WELL_FORMED, "retraction_is_well_formed");
+        assert!(!ALL_CHECKS.contains(&RETRACTION_WELL_FORMED));
+        let evidence = |e: RetractionEvidence| {
+            let mut r = ConformanceReport::default();
+            let (p, w) = retraction_verdicts(&e);
+            for c in p { r.pass(c); }
+            for (c, d) in w { r.warn(c, d); }
+            r
+        };
+        let r = evidence(RetractionEvidence { frames: 1, empty_id: 1, undeclared: 1 });
+        assert!(r.failed.is_empty() && r.undecided.is_empty() && r.warnings.len() == 1, "warn, never fail");
+    }
+
+    #[test]
+    fn record_retraction_counts_frames_empty_ids_and_undeclared_use() {
+        let mut e = RetractionEvidence::default();
+        let declared = Features { retractions: true, ..Default::default() };
+        let undeclared = Features::default();
+        let frame = |id: &str| MessageRetracted { conversation_ref: "c".into(), native_message_id: id.into() };
+        record_retraction(&mut e, &frame("m"), &declared);
+        record_retraction(&mut e, &frame(""), &declared);
+        record_retraction(&mut e, &frame("m"), &undeclared);
+        assert_eq!(e, RetractionEvidence { frames: 3, empty_id: 1, undeclared: 1 });
     }
 
     #[test]

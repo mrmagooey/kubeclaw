@@ -224,7 +224,7 @@ async fn an_on_tool_result_notice_is_queued_after_the_end_and_never_reaches_the_
     let conv: Uuid = sqlx::query_scalar("SELECT id FROM conversation LIMIT 1").fetch_one(&w.pool).await.unwrap();
     let last: i64 = sqlx::query_scalar("SELECT max(id) FROM message WHERE conversation_id = $1").bind(conv).fetch_one(&w.pool).await.unwrap();
     assert!(
-        kubeclaw_store::conversation::insert_summary_if_newer(&w.pool, kubeclaw_store::conversation::ConversationId(conv), "control summary mail body", last, 1, &[])
+        kubeclaw_store::conversation::insert_summary_if_newer(&w.pool, kubeclaw_store::conversation::ConversationId(conv), "control summary mail body", last, 1, &[], 0)
             .await
             .unwrap()
     );
