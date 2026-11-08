@@ -786,7 +786,7 @@ async fn a_task_result_turn_is_guarded() {
 }
 
 /// A guard refusal never runs `on_tool_result` (`Refused` bypasses it); a passing call does, which is the positive control.
-/// Expected failure under mutation (the Refused arm of `call_and_guard_tool` also calls `run_tool_result_hooks`): the `gr` call
+/// Expected failure under mutation (the Refused arm of `execute_call` also calls `run_tool_result_hooks`): the `gr` call
 /// count after the deny is 1, not 0.
 #[tokio::test]
 async fn a_guard_deny_skips_the_result_guard() {

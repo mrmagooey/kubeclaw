@@ -883,7 +883,7 @@ fn a_broken_workspace_init_container_fails_only_that_tool_call_and_the_turn_comp
         &call_tool_directive(WORKSPACE_TOOL_NAME),
         Some(("image/png", ONE_PIXEL_PNG)),
     )?;
-    // Exact trace: the broken init container makes `run_one_tool_call`
+    // Exact trace: the broken init container makes `execute_call`
     // return a `JobResult::Error{exit_code, stderr_tail}` (either
     // `workspace_failed`'s fixed placeholder or `interpret_completion`'s
     // real exit code/log -- see this test's own doc comment above for
