@@ -89,6 +89,9 @@ pub struct CoordinatorConfig {
     pub turn_max: std::time::Duration,
     /// `KUBECLAW_APPROVAL_TIMEOUT_SECONDS` (default 120, 10..=3600): how long a tool-approval request stays pending.
     pub approval_timeout: std::time::Duration,
+    /// `KUBECLAW_TURN_TOOL_CONCURRENCY` (default 4, `1..=8`, docs/specs/2026-11-08-v2-parallel-tool-calls.md section 5): how many
+    /// opted-in tool calls of ONE turn may run at once. Per turn, not global; `1` runs every call one after another as before.
+    pub turn_tool_concurrency: usize,
     /// The `iss` value `OidcVerifier` requires an ID token to carry
     /// (spec §2). `None` when this deployment has no OIDC IdP configured --
     /// unlike the vars above, OIDC is not a precondition for the
@@ -193,6 +196,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("workspace_init_image", &self.workspace_init_image)
             .field("turn_max", &self.turn_max)
             .field("approval_timeout", &self.approval_timeout)
+            .field("turn_tool_concurrency", &self.turn_tool_concurrency)
             .field("oidc_issuer", &self.oidc_issuer)
             .field("oidc_clock_skew_secs", &self.oidc_clock_skew_secs)
             .field("oidc_audience", &self.oidc_audience)
@@ -411,6 +415,8 @@ impl CoordinatorConfig {
         let broker_verify_base_url = std::env::var("KUBECLAW_BROKER_VERIFY_BASE_URL").ok();
         let turn_max = parse_turn_max(std::env::var_os("KUBECLAW_TURN_MAX_SECONDS").as_deref())?;
         let approval_timeout = parse_approval_timeout(std::env::var_os("KUBECLAW_APPROVAL_TIMEOUT_SECONDS").as_deref())?;
+        let turn_tool_concurrency =
+            parse_turn_tool_concurrency(std::env::var_os("KUBECLAW_TURN_TOOL_CONCURRENCY").as_deref())?;
         let background = BackgroundConfig::from_lookup(|k| std::env::var_os(k))?;
         let listener_tls = ListenerTlsFiles::from_lookup(|k| std::env::var(k).ok())?;
         let channel_token_max_ttl_secs = parse_channel_token_max_ttl(
@@ -435,6 +441,7 @@ impl CoordinatorConfig {
             workspace_init_image,
             turn_max,
             approval_timeout,
+            turn_tool_concurrency,
             oidc_issuer,
             oidc_clock_skew_secs,
             oidc_audience,
@@ -699,6 +706,23 @@ pub fn parse_approval_timeout(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<s
     parse_bounded_seconds("KUBECLAW_APPROVAL_TIMEOUT_SECONDS", raw, 120, 10, 3600).map(std::time::Duration::from_secs)
 }
 
+/// Default for `KUBECLAW_TURN_TOOL_CONCURRENCY`: up to this many opted-in tool calls of one turn run at once.
+pub const DEFAULT_TURN_TOOL_CONCURRENCY: usize = 4;
+
+/// Parses `KUBECLAW_TURN_TOOL_CONCURRENCY`: unset = 4; otherwise ASCII digits only (no sign, no whitespace, no non-UTF-8) within
+/// `1..=8`. Anything else is a startup error naming the variable (fail closed, never a default). `parse_bounded_seconds` is the
+/// repo's strict digits-only parser; it is reused here for a count (as `parse_oidc_clock_skew` already does for a leeway).
+pub fn parse_turn_tool_concurrency(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<usize> {
+    let n = parse_bounded_seconds(
+        "KUBECLAW_TURN_TOOL_CONCURRENCY",
+        raw,
+        DEFAULT_TURN_TOOL_CONCURRENCY as u64,
+        1,
+        crate::turn::control::MAX_TURN_TOOL_CONCURRENCY as u64,
+    )?;
+    Ok(usize::try_from(n)?)
+}
+
 /// Parses `KUBECLAW_TURN_MAX_SECONDS`: unset = 3600 s; otherwise ASCII digits only (no sign, no
 /// whitespace, no non-UTF-8: a lossy read would silently become the default or another number)
 /// with a value in `1..=604800`. Anything else is a startup error naming the variable
@@ -721,6 +745,7 @@ mod tests {
     const ALL_VARS: &[&str] = &[
         "KUBECLAW_JOB_RUNNER",
         "KUBECLAW_TURN_MAX_SECONDS",
+        "KUBECLAW_TURN_TOOL_CONCURRENCY",
         "KUBECLAW_OIDC_CLOCK_SKEW_SECS",
         "KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS",
         "KUBECLAW_GRPC_BIND",
@@ -918,6 +943,7 @@ mod tests {
             workspace_init_image: "kubeclaw-coordinator:e2e".to_string(),
             turn_max: std::time::Duration::from_secs(3600),
             approval_timeout: std::time::Duration::from_secs(120),
+            turn_tool_concurrency: DEFAULT_TURN_TOOL_CONCURRENCY,
             oidc_issuer: None,
             oidc_clock_skew_secs: 60,
             oidc_audience: None,
@@ -1498,6 +1524,50 @@ mod tests {
                 "{bad}: {err}"
             );
         }
+        clear_all();
+    }
+
+    #[test]
+    fn turn_tool_concurrency_parses_within_bounds() {
+        use std::ffi::OsStr;
+        let p = |s: Option<&str>| parse_turn_tool_concurrency(s.map(OsStr::new));
+        assert_eq!(p(None).unwrap(), 4, "unset is the default");
+        assert_eq!(p(Some("1")).unwrap(), 1);
+        assert_eq!(p(Some("4")).unwrap(), 4);
+        assert_eq!(p(Some("8")).unwrap(), 8);
+        for bad in ["0", "9", "", "-1", "+4", " 4", "4 ", "four", "4.0", "\u{664}", "\u{ff14}", "99999999999999999999"] {
+            let err = p(Some(bad)).unwrap_err().to_string();
+            assert!(err.contains("KUBECLAW_TURN_TOOL_CONCURRENCY"), "{bad:?}: {err}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let err = parse_turn_tool_concurrency(Some(OsStr::from_bytes(&[0x34, 0xff]))).unwrap_err().to_string();
+            assert!(err.contains("KUBECLAW_TURN_TOOL_CONCURRENCY"), "non-UTF-8: {err}");
+        }
+    }
+
+    #[test]
+    fn from_env_reads_turn_tool_concurrency_and_defaults_it() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_all();
+        for (k, v) in [
+            ("KUBECLAW_DATABASE_URL", "postgres://u:p@postgres:5432/k"),
+            ("KUBECLAW_NAMESPACE", "ns"),
+            ("KUBECLAW_CATALOG_PATH", "/c.json"),
+            ("KUBECLAW_KEYRING_PATH", "/k.json"),
+            ("KUBECLAW_BROKER_ANTHROPIC_BASE_URL", "http://b/anthropic"),
+            ("KUBECLAW_RESTRICTED_DNS_IP", "10.0.0.1"),
+            ("KUBECLAW_WORKSPACE_INIT_IMAGE", "img"),
+        ] {
+            std::env::set_var(k, v);
+        }
+        assert_eq!(CoordinatorConfig::from_env().unwrap().turn_tool_concurrency, DEFAULT_TURN_TOOL_CONCURRENCY, "unset");
+        std::env::set_var("KUBECLAW_TURN_TOOL_CONCURRENCY", "2");
+        assert_eq!(CoordinatorConfig::from_env().unwrap().turn_tool_concurrency, 2, "the variable reaches the config");
+        std::env::set_var("KUBECLAW_TURN_TOOL_CONCURRENCY", "9");
+        let err = CoordinatorConfig::from_env().unwrap_err().to_string();
+        assert!(err.contains("KUBECLAW_TURN_TOOL_CONCURRENCY"), "a bad value aborts startup naming the variable: {err}");
         clear_all();
     }
 

@@ -343,7 +343,13 @@ pub struct TurnControl {
     inbound_drain_timeout: Duration,
     approvals: super::approval::ApprovalRegistry,
     approval_timeout: Duration,
+    /// `KUBECLAW_TURN_TOOL_CONCURRENCY`: how many opted-in tool calls of one turn run at once (`1..=MAX_TURN_TOOL_CONCURRENCY`).
+    tool_concurrency: usize,
 }
+
+/// The ceiling of `KUBECLAW_TURN_TOOL_CONCURRENCY`; also what `with_tool_concurrency` clamps to. Eight in-flight calls of one turn
+/// against a database pool of ten is the bound docs/specs/2026-11-08-v2-parallel-tool-calls.md section 7.2 accepts.
+pub const MAX_TURN_TOOL_CONCURRENCY: usize = 8;
 
 impl Default for TurnControl {
     fn default() -> Self {
@@ -361,7 +367,16 @@ impl TurnControl {
             inbound_drain_timeout: DEFAULT_INBOUND_DRAIN_TIMEOUT,
             approvals: super::approval::ApprovalRegistry::new(),
             approval_timeout: Duration::from_secs(super::approval::DEFAULT_APPROVAL_TIMEOUT_SECS),
+            tool_concurrency: crate::config::DEFAULT_TURN_TOOL_CONCURRENCY,
         }
+    }
+
+    /// The registry the coordinator binary builds from its parsed configuration. One function, so a test can pin that every
+    /// configured bound reaches the registry (`tests/turn_tool_concurrency_wiring.rs`).
+    pub fn from_config(config: &crate::config::CoordinatorConfig) -> Self {
+        Self::new(config.turn_max)
+            .with_approval_timeout(config.approval_timeout)
+            .with_tool_concurrency(config.turn_tool_concurrency)
     }
 
     /// Sets how long a tool-approval request stays pending (`KUBECLAW_APPROVAL_TIMEOUT_SECONDS`).
@@ -372,6 +387,17 @@ impl TurnControl {
 
     pub fn approval_timeout(&self) -> Duration {
         self.approval_timeout
+    }
+
+    /// Sets how many opted-in tool calls of one turn run at once (`KUBECLAW_TURN_TOOL_CONCURRENCY`); clamped to
+    /// `1..=MAX_TURN_TOOL_CONCURRENCY`. The parser refuses an out-of-range value at startup, so the clamp only guards callers in code.
+    pub fn with_tool_concurrency(mut self, n: usize) -> Self {
+        self.tool_concurrency = n.clamp(1, MAX_TURN_TOOL_CONCURRENCY);
+        self
+    }
+
+    pub fn tool_concurrency(&self) -> usize {
+        self.tool_concurrency
     }
 
     /// The pending tool-approval entries, one per conversation slot.
@@ -840,6 +866,20 @@ impl TurnControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_concurrency_defaults_to_4_and_with_tool_concurrency_clamps() {
+        assert_eq!(TurnControl::default().tool_concurrency(), 4);
+        assert_eq!(MAX_TURN_TOOL_CONCURRENCY, 8);
+        assert_eq!(TurnControl::default().with_tool_concurrency(2).tool_concurrency(), 2);
+        assert_eq!(TurnControl::default().with_tool_concurrency(8).tool_concurrency(), 8);
+        assert_eq!(TurnControl::default().with_tool_concurrency(0).tool_concurrency(), 1, "clamped up to 1");
+        assert_eq!(TurnControl::default().with_tool_concurrency(9).tool_concurrency(), 8, "clamped down to 8");
+        assert_eq!(TurnControl::default().with_tool_concurrency(usize::MAX).tool_concurrency(), 8);
+        // the other bounds are untouched by it
+        let c = TurnControl::default().with_tool_concurrency(3);
+        assert_eq!(c.approval_timeout(), Duration::from_secs(super::super::approval::DEFAULT_APPROVAL_TIMEOUT_SECS));
+    }
 
     #[test]
     fn the_prepare_bound_defaults_to_thirty_seconds_and_can_be_overridden() {
