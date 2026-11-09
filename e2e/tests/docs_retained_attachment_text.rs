@@ -47,7 +47,8 @@ fn the_author_guide_documents_the_retain_shape_the_opt_in_the_cap_and_the_read_b
             "` — retained text available: call again with text: true`",
             "`retained_text_available: true`",
             "`no_retained_text: no text was retained for this attachment`",
-            "each with `retained: true` when a capability retained text for it",
+            "each with `retained` (`true` when a capability retained text for it, otherwise `false`)",
+            "Retaining is not coverage: for a document or audio file you must also inject non-blank text or return `kubeclaw/consumed: true`",
             "text a capability retained for its attachments is deleted with them",
         ],
     );
