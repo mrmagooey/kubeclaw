@@ -257,6 +257,11 @@ pub struct ToolManifest {
     /// Always serialized, so GET returns an explicit `false`.
     #[serde(default)]
     pub requires_approval: bool,
+    /// `parallel_safe: true` (docs/specs/2026-11-08-v2-parallel-tool-calls.md 4.1): the operator vouches that concurrent calls of this
+    /// tool are safe, so a call may run beside the other opted-in calls of one model reply. Always serialized, so GET returns an
+    /// explicit `false`. Ignored for a background or approval-gated tool.
+    #[serde(default)]
+    pub parallel_safe: bool,
     /// `scratch_mib` (docs/specs/2026-10-25-v2-tool-scratch.md 4.1): MiB of private writable disk at `/tmp`; absent = 256.
     /// Stored as submitted; the operator ceiling is applied at dispatch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -274,6 +279,16 @@ pub struct ToolManifest {
 /// Whether an `approval_tools` list gates the capability's own tool `raw`: `"*"` or an exact, case-sensitive item.
 /// The one copy of the predicate (the turn loop's `CapabilityRow` and the workload gateway both call it).
 pub fn approval_list_gates(items: &[String], raw: &str) -> bool {
+    list_matches(items, raw)
+}
+
+/// Whether a `parallel_tools` list opts the capability's own tool `raw` in to concurrent calls: `"*"` or an exact, case-sensitive item
+/// (docs/specs/2026-11-08-v2-parallel-tool-calls.md 4.3). Same shape as `approval_list_gates`; a call is still a barrier when it is also gated.
+pub fn parallel_list_allows(items: &[String], raw: &str) -> bool {
+    list_matches(items, raw)
+}
+
+fn list_matches(items: &[String], raw: &str) -> bool {
     items.iter().any(|i| i == "*" || i == raw)
 }
 
@@ -297,6 +312,10 @@ pub struct CapabilityManifest {
     /// Own tool names (or `"*"`) whose calls need the user's /approve (3.2). Always serialized.
     #[serde(default)]
     pub approval_tools: Vec<String>,
+    /// Own tool names (or `"*"`) whose calls may run concurrently with other opted-in calls of one model reply
+    /// (docs/specs/2026-11-08-v2-parallel-tool-calls.md 4.3). Always serialized.
+    #[serde(default)]
+    pub parallel_tools: Vec<String>,
     #[serde(default)]
     pub uses: Uses,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -487,8 +506,8 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
             .await?;
     sqlx::query(
         "INSERT INTO tool_manifest
-            (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds, user_services, requires_approval, scratch_mib, run_as_uid, run_as_gid, shm_mib, background_reporting)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+            (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds, user_services, requires_approval, scratch_mib, run_as_uid, run_as_gid, shm_mib, background_reporting, parallel_safe)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
          ON CONFLICT (name) DO UPDATE SET
             image = EXCLUDED.image, description = EXCLUDED.description,
             args_json_schema = EXCLUDED.args_json_schema, credentials = EXCLUDED.credentials,
@@ -499,7 +518,7 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
             user_services = EXCLUDED.user_services, requires_approval = EXCLUDED.requires_approval,
             scratch_mib = EXCLUDED.scratch_mib, run_as_uid = EXCLUDED.run_as_uid,
             run_as_gid = EXCLUDED.run_as_gid, shm_mib = EXCLUDED.shm_mib,
-            background_reporting = EXCLUDED.background_reporting",
+            background_reporting = EXCLUDED.background_reporting, parallel_safe = EXCLUDED.parallel_safe",
     )
     .bind(&m.name)
     .bind(&m.image)
@@ -519,6 +538,7 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
     .bind(m.run_as.map(|r| i32::try_from(r.gid)).transpose()?)
     .bind(m.shm_mib.map(i32::try_from).transpose()?)
     .bind(m.background.map(|b| b.reporting).unwrap_or(false))
+    .bind(m.parallel_safe)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -547,7 +567,7 @@ type ToolRow = (
     Option<serde_json::Value>,
     Option<serde_json::Value>,
     bool,
-    bool,
+    serde_json::Value,
     Option<i32>,
     Option<serde_json::Value>,
     Option<i32>,
@@ -567,11 +587,12 @@ fn tool_from_row(row: ToolRow) -> ToolManifest {
         identity_claims,
         background,
         user_services,
-        requires_approval,
+        gates,
         scratch_mib,
         run_as,
         shm_mib,
     ) = row;
+    let (requires_approval, parallel_safe) = tool_gates_from_db(&name, gates);
     let uses = uses_from_db("tool", &name, uses);
     let identity_claims = identity_claims_from_db("tool", &name, identity_claims);
     let background = background_from_db(&name, background);
@@ -606,17 +627,46 @@ fn tool_from_row(row: ToolRow) -> ToolManifest {
         background,
         user_services,
         requires_approval,
+        parallel_safe,
         scratch_mib,
         run_as,
         shm_mib,
     }
 }
 
-// run_as_uid and run_as_gid are folded into one jsonb value, as are the background pair: 14 columns plus the two extra ones
-// reach sqlx's 16-tuple limit, so the folds keep `ToolRow` at 16.
+/// The folded `requires_approval` / `parallel_safe` column (`{"requires_approval": bool, "parallel_safe": bool}`; see `TOOL_COLUMNS`).
+/// Each member is read on its own and fails safe: a missing or malformed `requires_approval` reads `true` (gated), a missing or
+/// malformed `parallel_safe` reads `false` (serial), a valid member keeps its value, and a value that is not an object reads
+/// `(true, false)`. Each fallback logs a WARN naming the tool. The SQL builds the object from NOT NULL columns, so this guards a hand
+/// edit only. One copy: the coordinator's own tool reader calls it on the parsed text.
+pub fn tool_gates_from_db(tool: &str, value: serde_json::Value) -> (bool, bool) {
+    let serde_json::Value::Object(o) = value else {
+        tracing::warn!(tool = ?tool, "a tool row carries a malformed gates value; reading it as approval-gated and not parallel");
+        return (true, false);
+    };
+    let requires_approval = match o.get("requires_approval").and_then(serde_json::Value::as_bool) {
+        Some(b) => b,
+        None => {
+            tracing::warn!(tool = ?tool, "a tool row carries a missing or malformed requires_approval; reading it as true");
+            true
+        }
+    };
+    let parallel_safe = match o.get("parallel_safe").and_then(serde_json::Value::as_bool) {
+        Some(b) => b,
+        None => {
+            tracing::warn!(tool = ?tool, "a tool row carries a missing or malformed parallel_safe; reading it as false");
+            false
+        }
+    };
+    (requires_approval, parallel_safe)
+}
+
+// run_as_uid and run_as_gid are folded into one jsonb value, as are the background pair and the two boolean gates
+// (requires_approval, parallel_safe): the columns would otherwise pass sqlx's 16-tuple limit, so the folds keep `ToolRow` at 16.
 const TOOL_COLUMNS: &str =
     "name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, \
-     CASE WHEN background_deadline_seconds IS NULL THEN NULL ELSE jsonb_build_object('deadline_seconds', background_deadline_seconds, 'reporting', background_reporting) END AS background, user_services, requires_approval, scratch_mib, \
+     CASE WHEN background_deadline_seconds IS NULL THEN NULL ELSE jsonb_build_object('deadline_seconds', background_deadline_seconds, 'reporting', background_reporting) END AS background, user_services, \
+     jsonb_build_object('requires_approval', requires_approval, 'parallel_safe', parallel_safe) AS gates, scratch_mib, \
      CASE WHEN run_as_uid IS NULL THEN NULL ELSE jsonb_build_object('uid', run_as_uid, 'gid', run_as_gid) END AS run_as, shm_mib";
 
 pub async fn get_tool(pool: &PgPool, name: &str) -> anyhow::Result<Option<ToolManifest>> {
@@ -689,8 +739,8 @@ pub async fn put_capability_with_principal(
     // identical helm re-apply does NOT reset health. Casts keep the parameter types unambiguous.
     let changed: bool = if existing.is_some() {
         sqlx::query_scalar(
-            "SELECT (image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account, hook_config, approval_tools) \
-             IS DISTINCT FROM ($2::text, $3::text, $4::text[], $5::text[], $6::text[], $7::jsonb, $8::jsonb, $9::text, $10::text, $11::jsonb, $12::jsonb) \
+            "SELECT (image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account, hook_config, approval_tools, parallel_tools) \
+             IS DISTINCT FROM ($2::text, $3::text, $4::text[], $5::text[], $6::text[], $7::jsonb, $8::jsonb, $9::text, $10::text, $11::jsonb, $12::jsonb, $13::jsonb) \
              FROM capability_manifest WHERE name = $1",
         )
         .bind(&m.name)
@@ -705,21 +755,23 @@ pub async fn put_capability_with_principal(
         .bind(m.workload.as_ref().map(|w| w.service_account.as_str()))
         .bind(serde_json::to_value(&m.hook_config)?)
         .bind(serde_json::json!(m.approval_tools))
+        .bind(serde_json::json!(m.parallel_tools))
         .fetch_one(&mut *tx)
         .await?
     } else {
         false
     };
     let upserted = sqlx::query(
-        "INSERT INTO capability_manifest (name, image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account, hook_config, approval_tools)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        "INSERT INTO capability_manifest (name, image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account, hook_config, approval_tools, parallel_tools)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
          ON CONFLICT (name) DO UPDATE SET
             image = EXCLUDED.image, endpoint = EXCLUDED.endpoint,
             credentials = EXCLUDED.credentials, user_credentials = EXCLUDED.user_credentials, hooks = EXCLUDED.hooks,
             uses = EXCLUDED.uses, identity_claims = EXCLUDED.identity_claims,
             workload_namespace = EXCLUDED.workload_namespace,
             workload_service_account = EXCLUDED.workload_service_account,
-            hook_config = EXCLUDED.hook_config, approval_tools = EXCLUDED.approval_tools",
+            hook_config = EXCLUDED.hook_config, approval_tools = EXCLUDED.approval_tools,
+            parallel_tools = EXCLUDED.parallel_tools",
     )
     .bind(&m.name)
     .bind(&m.image)
@@ -733,6 +785,7 @@ pub async fn put_capability_with_principal(
     .bind(m.workload.as_ref().map(|w| w.service_account.as_str()))
     .bind(serde_json::to_value(&m.hook_config)?)
     .bind(serde_json::json!(m.approval_tools))
+    .bind(serde_json::json!(m.parallel_tools))
     .execute(&mut *tx)
     .await;
     if let Err(e) = upserted {
@@ -815,6 +868,7 @@ type CapabilityRow = (
     Option<String>,
     serde_json::Value,
     serde_json::Value,
+    serde_json::Value,
 );
 
 fn capability_from_row(row: CapabilityRow) -> CapabilityManifest {
@@ -831,11 +885,13 @@ fn capability_from_row(row: CapabilityRow) -> CapabilityManifest {
         workload_service_account,
         hook_config,
         approval_tools,
+        parallel_tools,
     ) = row;
     let uses = uses_from_db("capability", &name, uses);
     let identity_claims = identity_claims_from_db("capability", &name, identity_claims);
     let hook_config = crate::hook_config::hook_config_from_db("capability", &name, hook_config);
     let approval_tools = approval_tools_from_db(&name, approval_tools);
+    let parallel_tools = parallel_tools_from_db(&name, parallel_tools);
     CapabilityManifest {
         name,
         image,
@@ -845,6 +901,7 @@ fn capability_from_row(row: CapabilityRow) -> CapabilityManifest {
         hooks,
         hook_config,
         approval_tools,
+        parallel_tools,
         uses,
         identity_claims,
         workload: workload_from_columns(workload_namespace, workload_service_account),
@@ -854,8 +911,17 @@ fn capability_from_row(row: CapabilityRow) -> CapabilityManifest {
 /// Tolerant read of `capability_manifest.approval_tools` (spec 3.3): a non-array is empty, a non-string member is skipped,
 /// each with a WARN naming the capability; never panics.
 pub fn approval_tools_from_db(capability: &str, value: serde_json::Value) -> Vec<String> {
+    string_list_from_db("approval_tools", capability, value)
+}
+
+/// The same tolerant read for `capability_manifest.parallel_tools` (docs/specs/2026-11-08-v2-parallel-tool-calls.md 4.3).
+pub fn parallel_tools_from_db(capability: &str, value: serde_json::Value) -> Vec<String> {
+    string_list_from_db("parallel_tools", capability, value)
+}
+
+fn string_list_from_db(field: &'static str, capability: &str, value: serde_json::Value) -> Vec<String> {
     let serde_json::Value::Array(items) = value else {
-        tracing::warn!(capability, "approval_tools is not an array; treating it as empty");
+        tracing::warn!(capability, field, "{field} is not an array; treating it as empty");
         return Vec::new();
     };
     items
@@ -863,14 +929,14 @@ pub fn approval_tools_from_db(capability: &str, value: serde_json::Value) -> Vec
         .filter_map(|v| match v {
             serde_json::Value::String(s) => Some(s),
             other => {
-                tracing::warn!(capability, member = %other, "approval_tools member is not a string; ignored");
+                tracing::warn!(capability, field, member = %other, "{field} member is not a string; ignored");
                 None
             }
         })
         .collect()
 }
 
-const CAPABILITY_COLUMNS: &str = "name, image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account, hook_config, approval_tools";
+const CAPABILITY_COLUMNS: &str = "name, image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account, hook_config, approval_tools, parallel_tools";
 
 /// One `capability_manifest` x `"user"` row of the exchange mapping (spec §7.7). `principal`/`status`/`token_epoch`
 /// are `None` when the capability's `svc:<name>` principal does not exist.

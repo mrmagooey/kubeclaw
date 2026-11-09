@@ -6,7 +6,7 @@
 //! neither arguments struct has a field for them, so a model- or
 //! injection-supplied value is dropped by serde before the body runs.
 //! Authorization is not reimplemented here: `visible_tool_list` and
-//! `run_one_tool_call` already gate every `BuiltinTool` through
+//! `admit_tool_call` already gate every `BuiltinTool` through
 //! `authorize_tool` (grants ∩ channel ceiling ∩ unverified-ceiling).
 
 use kubeclaw_store::schedule::{

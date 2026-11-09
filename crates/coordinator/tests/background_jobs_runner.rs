@@ -131,6 +131,7 @@ fn finished() -> BgObservation {
 fn tool_row() -> ToolManifestRow {
     ToolManifestRow {
         requires_approval: false,
+        parallel_safe: false,
         user_services: false,
         uses: Default::default(),
         name: "slow".into(),

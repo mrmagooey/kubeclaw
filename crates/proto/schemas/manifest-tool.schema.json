@@ -38,6 +38,10 @@
       "type": "boolean",
       "description": "Every call to this tool is held until the user who started the turn answers /approve or /deny. Default false."
     },
+    "parallel_safe": {
+      "type": "boolean",
+      "description": "Calls to this tool may run concurrently with other opted-in calls of the same model reply (up to KUBECLAW_TURN_TOOL_CONCURRENCY per turn). Ignored for a tool that is background or approval-gated. Default false."
+    },
     "background": {
       "type": "object", "additionalProperties": false,
       "required": ["deadline_seconds"],

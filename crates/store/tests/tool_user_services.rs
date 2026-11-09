@@ -7,6 +7,7 @@ const DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b78
 fn tool(name: &str, user_services: bool) -> ToolManifest {
     ToolManifest {
         requires_approval: false,
+        parallel_safe: false,
         uses: Default::default(),
         name: name.to_string(),
         image: format!("ghcr.io/kubeclaw/{name}@sha256:{DIGEST}"),

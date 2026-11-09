@@ -547,6 +547,34 @@ pub fn background_warnings(
     warnings
 }
 
+pub const PARALLEL_SAFE_APPROVAL_WARNING: &str =
+    "parallel_safe has no effect while requires_approval is true (approval-gated calls run alone)";
+pub const PARALLEL_SAFE_BACKGROUND_WARNING: &str =
+    "parallel_safe has no effect for a background tool (its start returns at once and tasks are created in call order)";
+
+/// `parallel_safe` next to `requires_approval` or `background` is stored as submitted but never takes effect: the runtime rule
+/// (docs/specs/2026-11-08-v2-parallel-tool-calls.md D5) keeps such a call a barrier. Both warnings can appear, approval first.
+pub fn parallel_safe_warnings(m: &kubeclaw_store::registry::ToolManifest) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if m.parallel_safe && m.requires_approval {
+        warnings.push(PARALLEL_SAFE_APPROVAL_WARNING.to_string());
+    }
+    if m.parallel_safe && m.background.is_some() {
+        warnings.push(PARALLEL_SAFE_BACKGROUND_WARNING.to_string());
+    }
+    warnings
+}
+
+/// One warning per `parallel_tools` item that `approval_tools` also gates: `"*"` in `approval_tools` gates every item; a named
+/// `approval_tools` item gates the same named item only. An item `"*"` beside specific `approval_tools` items is a normal pattern.
+pub fn parallel_tools_warnings(m: &kubeclaw_store::registry::CapabilityManifest) -> Vec<String> {
+    m.parallel_tools
+        .iter()
+        .filter(|p| kubeclaw_store::registry::approval_list_gates(&m.approval_tools, p))
+        .map(|p| format!("parallel_tools item {p} is also in approval_tools; gated calls run alone"))
+        .collect()
+}
+
 /// `scratch_mib` above the operator ceiling is stored as submitted and clamped at dispatch (spec S6).
 pub fn scratch_warnings(scratch_mib: Option<u32>, ceiling: u32) -> Vec<String> {
     match scratch_mib {
@@ -2475,6 +2503,84 @@ mod tests {
         );
         assert!(identity_claims_warnings(None).is_empty());
     }
+    fn parallel_tool(requires_approval: bool, background: bool, parallel_safe: bool) -> kubeclaw_store::registry::ToolManifest {
+        kubeclaw_store::registry::ToolManifest {
+            name: "t".into(),
+            image: format!("ex.com/t@sha256:{}", "0".repeat(64)),
+            description: "d".into(),
+            args_json_schema: serde_json::json!({"type": "object"}),
+            credentials: vec![],
+            resources: serde_json::json!({}),
+            timeout_seconds: 30,
+            needs_workspace: false,
+            uses: Default::default(),
+            identity_claims: None,
+            background: background
+                .then_some(kubeclaw_store::registry::BackgroundDecl { deadline_seconds: 60, reporting: false }),
+            user_services: false,
+            requires_approval,
+            parallel_safe,
+            scratch_mib: None,
+            run_as: None,
+            shm_mib: None,
+        }
+    }
+
+    #[test]
+    fn parallel_safe_warnings_have_exact_texts_and_appear_only_for_the_ineffective_combinations() {
+        assert!(parallel_safe_warnings(&parallel_tool(false, false, true)).is_empty(), "neither: parallel_safe takes effect");
+        assert!(parallel_safe_warnings(&parallel_tool(true, true, false)).is_empty(), "not parallel_safe: nothing to ignore");
+        assert_eq!(
+            parallel_safe_warnings(&parallel_tool(true, false, true)),
+            vec!["parallel_safe has no effect while requires_approval is true (approval-gated calls run alone)".to_string()]
+        );
+        assert_eq!(
+            parallel_safe_warnings(&parallel_tool(false, true, true)),
+            vec!["parallel_safe has no effect for a background tool (its start returns at once and tasks are created in call order)".to_string()]
+        );
+        assert_eq!(
+            parallel_safe_warnings(&parallel_tool(true, true, true)),
+            vec![PARALLEL_SAFE_APPROVAL_WARNING.to_string(), PARALLEL_SAFE_BACKGROUND_WARNING.to_string()],
+            "both can appear, approval first"
+        );
+    }
+
+    fn parallel_cap(parallel: &[&str], approval: &[&str]) -> kubeclaw_store::registry::CapabilityManifest {
+        kubeclaw_store::registry::CapabilityManifest {
+            name: "c".into(),
+            image: format!("ex.com/c@sha256:{}", "0".repeat(64)),
+            endpoint: "https://c.caps.svc.cluster.local:8443/mcp".into(),
+            credentials: vec![],
+            user_credentials: vec![],
+            hooks: vec![],
+            hook_config: Default::default(),
+            approval_tools: approval.iter().map(|s| s.to_string()).collect(),
+            parallel_tools: parallel.iter().map(|s| s.to_string()).collect(),
+            uses: Default::default(),
+            identity_claims: None,
+            workload: None,
+        }
+    }
+
+    #[test]
+    fn parallel_tools_warnings_follow_the_overlap_table() {
+        let w = |p: &[&str], a: &[&str]| parallel_tools_warnings(&parallel_cap(p, a));
+        assert_eq!(w(&["*"], &["*"]), vec!["parallel_tools item * is also in approval_tools; gated calls run alone".to_string()]);
+        assert!(w(&["*"], &["send"]).is_empty(), "\"*\" beside specific approval items is a normal pattern");
+        assert_eq!(w(&["send"], &["send"]), vec!["parallel_tools item send is also in approval_tools; gated calls run alone".to_string()]);
+        assert_eq!(w(&["send"], &["*"]), vec!["parallel_tools item send is also in approval_tools; gated calls run alone".to_string()]);
+        assert!(w(&["read"], &["send"]).is_empty());
+        assert!(w(&[], &["*"]).is_empty() && w(&["a"], &[]).is_empty());
+        assert_eq!(
+            w(&["a", "b"], &["a", "b"]),
+            vec![
+                "parallel_tools item a is also in approval_tools; gated calls run alone".to_string(),
+                "parallel_tools item b is also in approval_tools; gated calls run alone".to_string(),
+            ],
+            "one warning per overlapping item, in list order"
+        );
+    }
+
     #[test]
     fn background_warnings_name_the_ignored_timeout_and_the_ceiling_only_above_it() {
         use kubeclaw_store::registry::BackgroundDecl;

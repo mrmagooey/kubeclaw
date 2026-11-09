@@ -10,6 +10,7 @@ const DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b78
 fn tool(requires_approval: bool) -> ToolManifest {
     ToolManifest {
         requires_approval,
+        parallel_safe: false,
         uses: Default::default(),
         name: "t".to_string(),
         image: format!("ghcr.io/kubeclaw/t@sha256:{DIGEST}"),
@@ -31,6 +32,7 @@ fn tool(requires_approval: bool) -> ToolManifest {
 fn cap(approval_tools: Vec<String>) -> CapabilityManifest {
     CapabilityManifest {
         approval_tools,
+        parallel_tools: Vec::new(),
         uses: Default::default(),
         name: "echo".to_string(),
         image: format!("ghcr.io/kubeclaw/echo@sha256:{DIGEST}"),

@@ -7,9 +7,10 @@ use super::{
     CallContext, CallResult, CapabilityClient, CapabilityError, ErrorClass, McpTool,
     UserCredentialToken,
 };
+use crate::fake_sync::{Gate, Rendezvous};
 use async_trait::async_trait;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub struct FakeCapability {
     tools: Vec<McpTool>,
@@ -19,6 +20,17 @@ pub struct FakeCapability {
     /// Per-(endpoint, tool) canned answers; they win over `results`/`metas` keyed by tool alone.
     endpoint_answers: HashMap<(String, String), (CallResult, Option<serde_json::Value>)>,
     delays: HashMap<String, std::time::Duration>,
+    /// Per tool: every `tools/call` enters each rendezvous in registration order (a `target` of 1 is a pure in-flight tracker) and the
+    /// last one waits until its target number are in flight at once.
+    rendezvous: HashMap<String, Vec<Arc<Rendezvous>>>,
+    /// Per tool: the call answers only after the gate opened.
+    waits: HashMap<String, Arc<Gate>>,
+    /// Per tool: the gate opens right after the call answered.
+    opens: HashMap<String, Arc<Gate>>,
+    /// Per (endpoint, tool): the result's `_meta["kubeclaw/notice"]` is `<prefix><the call's tool_use_id>`.
+    notice_prefixes: HashMap<(String, String), String>,
+    /// When set, the notice above is added only for these `tool_use_id`s.
+    notice_only_for: Option<std::collections::HashSet<String>>,
     args: Mutex<Vec<(String, serde_json::Value)>>,
     /// Every call this fake saw: ((endpoint, token, tool), delegation),
     /// recorded as ONE tuple under ONE lock so a call and the delegation it
@@ -47,6 +59,11 @@ impl FakeCapability {
             metas: HashMap::new(),
             endpoint_answers: HashMap::new(),
             delays: HashMap::new(),
+            rendezvous: HashMap::new(),
+            waits: HashMap::new(),
+            opens: HashMap::new(),
+            notice_prefixes: HashMap::new(),
+            notice_only_for: None,
             args: Mutex::new(Vec::new()),
             records: Mutex::new(Vec::new()),
             ctxs: Mutex::new(Vec::new()),
@@ -70,6 +87,11 @@ impl FakeCapability {
             metas: HashMap::new(),
             endpoint_answers: HashMap::new(),
             delays: HashMap::new(),
+            rendezvous: HashMap::new(),
+            waits: HashMap::new(),
+            opens: HashMap::new(),
+            notice_prefixes: HashMap::new(),
+            notice_only_for: None,
             args: Mutex::new(Vec::new()),
             records: Mutex::new(Vec::new()),
             ctxs: Mutex::new(Vec::new()),
@@ -164,6 +186,44 @@ impl FakeCapability {
     pub fn with_delay(mut self, endpoint: &str, delay: std::time::Duration) -> Self {
         self.delays.insert(endpoint.to_string(), delay);
         self
+    }
+
+    /// Every `tools/call` of `tool` registers with `rv`; the call waits until its target number of calls are in flight at once (or its
+    /// timeout elapses): the proof that calls overlapped. Registering several rendezvous on one tool enters them in registration order
+    /// (register a never-waiting tracker first). Assert `in_flight_peak(tool)` after the run.
+    pub fn with_rendezvous(mut self, tool: &str, rv: Arc<Rendezvous>) -> Self {
+        self.rendezvous.entry(tool.to_string()).or_default().push(rv);
+        self
+    }
+
+    /// The call of `tool` answers only after `gate` opened (fixes the order in which calls finish).
+    pub fn with_wait_for(mut self, tool: &str, gate: Arc<Gate>) -> Self {
+        self.waits.insert(tool.to_string(), gate);
+        self
+    }
+
+    /// `gate` opens right after the call of `tool` answered.
+    pub fn with_opens(mut self, tool: &str, gate: Arc<Gate>) -> Self {
+        self.opens.insert(tool.to_string(), gate);
+        self
+    }
+
+    /// `tool` called at `endpoint` answers with `_meta["kubeclaw/notice"] = <prefix><tool_use_id>`: one DIFFERENT notice per call of a
+    /// guard hook that every call reaches. Wins over the meta of `with_endpoint_answer`.
+    pub fn with_notice_per_tool_use(mut self, endpoint: &str, tool: &str, prefix: &str) -> Self {
+        self.notice_prefixes.insert((endpoint.to_string(), tool.to_string()), prefix.to_string());
+        self
+    }
+
+    /// Restricts `with_notice_per_tool_use` to calls with these `tool_use_id`s (other calls answer without a notice).
+    pub fn with_notice_only_for(mut self, ids: &[&str]) -> Self {
+        self.notice_only_for = Some(ids.iter().map(|s| s.to_string()).collect());
+        self
+    }
+
+    /// The highest number of calls of `tool` that were in flight together, by its first rendezvous (0 when none was set for it).
+    pub fn in_flight_peak(&self, tool: &str) -> usize {
+        self.rendezvous.get(tool).and_then(|v| v.first()).map_or(0, |rv| rv.peak())
     }
 
     /// The (endpoint, arguments) of every `call_tool` / `call_tool_with_meta`, in call order.
@@ -273,6 +333,15 @@ impl CapabilityClient for FakeCapability {
             .lock()
             .expect("FakeCapability args mutex poisoned")
             .push((endpoint.to_string(), arguments));
+        // The calls are "in flight" from here, so an endpoint delay below is spent INSIDE the window the rendezvous observes. Dropped
+        // unfinished (the call's future was cancelled) each entry counts as `cancelled`.
+        let mut in_flight = Vec::new();
+        for rv in self.rendezvous.get(tool).into_iter().flatten() {
+            in_flight.push(rv.enter().await);
+        }
+        if let Some(gate) = self.waits.get(tool) {
+            gate.wait().await;
+        }
         if let Some(d) = self.delays.get(endpoint) {
             tokio::time::sleep(*d).await;
         }
@@ -280,26 +349,36 @@ impl CapabilityClient for FakeCapability {
             .lock()
             .expect("FakeCapability ctxs mutex poisoned")
             .push((tool.to_string(), call.clone()));
-        if self.unreachable {
-            anyhow::bail!("FakeCapability: endpoint {endpoint} is unreachable");
+        // the canned answer, as a closure so the gate and the rendezvous below see every early return
+        let answer = (|| -> anyhow::Result<CallResult> {
+            if self.unreachable {
+                anyhow::bail!("FakeCapability: endpoint {endpoint} is unreachable");
+            }
+            let injected = *self
+                .call_error
+                .lock()
+                .expect("FakeCapability call_error mutex poisoned");
+            if let Some(e) = Self::typed_with(injected, endpoint, self.call_rpc()) {
+                return Err(e);
+            }
+            if let Some((r, _)) = self
+                .endpoint_answers
+                .get(&(endpoint.to_string(), tool.to_string()))
+            {
+                return Ok(r.clone());
+            }
+            self.results
+                .get(tool)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("FakeCapability: no canned result for tool '{tool}'"))
+        })();
+        if let Some(gate) = self.opens.get(tool) {
+            gate.open();
         }
-        let injected = *self
-            .call_error
-            .lock()
-            .expect("FakeCapability call_error mutex poisoned");
-        if let Some(e) = Self::typed_with(injected, endpoint, self.call_rpc()) {
-            return Err(e);
+        for entry in in_flight {
+            entry.finish();
         }
-        if let Some((r, _)) = self
-            .endpoint_answers
-            .get(&(endpoint.to_string(), tool.to_string()))
-        {
-            return Ok(r.clone());
-        }
-        self.results
-            .get(tool)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("FakeCapability: no canned result for tool '{tool}'"))
+        answer
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -325,12 +404,18 @@ impl CapabilityClient for FakeCapability {
             .await?;
         Ok(crate::capability::CallOutcome {
             result,
-            meta: match self
-                .endpoint_answers
-                .get(&(endpoint.to_string(), tool.to_string()))
-            {
-                Some((_, m)) => m.clone(),
-                None => self.metas.get(tool).cloned(),
+            meta: match self.notice_prefixes.get(&(endpoint.to_string(), tool.to_string())) {
+                Some(prefix) => {
+                    let id = call.tool_use_id.clone().unwrap_or_default();
+                    match &self.notice_only_for {
+                        Some(only) if !only.contains(&id) => None,
+                        _ => Some(serde_json::json!({"kubeclaw/notice": format!("{prefix}{id}")})),
+                    }
+                }
+                None => match self.endpoint_answers.get(&(endpoint.to_string(), tool.to_string())) {
+                    Some((_, m)) => m.clone(),
+                    None => self.metas.get(tool).cloned(),
+                },
             },
         })
     }

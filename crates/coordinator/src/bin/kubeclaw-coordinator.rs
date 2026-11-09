@@ -774,10 +774,7 @@ async fn run_server_inner(
     ));
     // G5a: one registry per process for per-conversation ordering, cancellation and the turn
     // deadline; shared with the channel service (via `deps`) and the admin surface.
-    let turn_control = Arc::new(kubeclaw_coordinator::turn::control::TurnControl::new(
-        config.turn_max,
-    )
-    .with_approval_timeout(config.approval_timeout));
+    let turn_control = Arc::new(kubeclaw_coordinator::turn::control::TurnControl::from_config(&config));
     // G6c: the capability health handle. Loaded BEFORE any listener serves (SD11): an `unreachable` capability stays hidden
     // from the first turn after a restart. ONE handle is shared by the turn loop, the workload gateway, the admin surface
     // and the prober.

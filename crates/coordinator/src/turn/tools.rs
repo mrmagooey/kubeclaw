@@ -219,6 +219,33 @@ pub struct VisibleTool {
     pub args_check: ToolArgsCheck,
 }
 
+impl VisibleTool {
+    /// Whether a call to this tool may run concurrently with the other eligible calls of its model reply
+    /// (docs/specs/2026-11-08-v2-parallel-tool-calls.md 6). Conservative: everything not explicitly opted in stays a barrier.
+    ///
+    /// * A built-in is never eligible (D4).
+    /// * A registry tool needs `parallel_safe`, must not be background or `requires_approval`, and its operator egress gate must be
+    ///   `Unbound` or `Bound` without `requires_approval`: an `ImageMismatch` refuses in place, so it is a barrier too.
+    /// * A capability tool needs its raw name in the capability's `parallel_tools` and must not be in `approval_tools` (gated wins).
+    ///
+    /// Together these imply that no approval gate can fire (`approval::gated_with`), which admission still checks.
+    pub fn parallel_eligible(&self, egress: &crate::egress::EgressGate) -> bool {
+        use crate::egress::EgressGate;
+        match &self.source {
+            ToolSource::Builtin(_) => false,
+            ToolSource::Registry(manifest) => {
+                manifest.parallel_safe
+                    && manifest.background_deadline_seconds.is_none()
+                    && !manifest.requires_approval
+                    && matches!(egress, EgressGate::Unbound | EgressGate::Bound { requires_approval: false, .. })
+            }
+            ToolSource::Capability { capability, raw_tool_name } => {
+                capability.parallel_allowed(raw_tool_name) && !capability.approval_gated(raw_tool_name)
+            }
+        }
+    }
+}
+
 /// The longest validation message handed back to the model, in bytes.
 const ARG_ERROR_MAX_BYTES: usize = 1024;
 /// How many violations a validation message lists before summarising the rest.
@@ -427,7 +454,7 @@ type ToolManifestSqlRow = (
     Option<String>,
     Option<String>,
     bool,
-    bool,
+    String,
     Option<i32>,
     Option<String>,
     Option<i32>,
@@ -464,7 +491,10 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                   (CASE WHEN background_deadline_seconds IS NULL THEN NULL
                         ELSE jsonb_build_object('deadline_seconds', background_deadline_seconds,
                                                 'reporting', background_reporting) END)::text,
-                  user_services, requires_approval, scratch_mib,
+                  user_services,
+                  -- requires_approval and parallel_safe are folded into one value for the same reason (the tuple would pass 16).
+                  jsonb_build_object('requires_approval', requires_approval, 'parallel_safe', parallel_safe)::text,
+                  scratch_mib,
                   -- run_as_uid/gid are folded into one value: the 14 existing columns plus 2 reach sqlx's 16-tuple limit.
                   (CASE WHEN run_as_uid IS NULL THEN NULL
                         ELSE jsonb_build_object('uid', run_as_uid, 'gid', run_as_gid) END)::text,
@@ -489,11 +519,16 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                 identity_claims_text,
                 background_text,
                 user_services,
-                requires_approval,
+                gates_text,
                 scratch_mib,
                 run_as_text,
                 shm_mib,
             )| {
+                // A value that is not JSON reads as Null, which `tool_gates_from_db` turns into (gated, serial) with a WARN.
+                let (requires_approval, parallel_safe) = kubeclaw_store::registry::tool_gates_from_db(
+                    &name,
+                    serde_json::from_str(&gates_text).unwrap_or(serde_json::Value::Null),
+                );
                 let uses = kubeclaw_store::registry::uses_from_db(
                     "tool",
                     &name,
@@ -512,6 +547,7 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                 Ok(ToolManifestRow {
                     user_services,
                     requires_approval,
+                    parallel_safe,
                     scratch_mib,
                     run_as,
                     shm_mib,
@@ -857,6 +893,9 @@ async fn visible_capability_tools(
                 for item in unmatched_approval_items(&row, &tools) {
                     tracing::warn!(capability = %row.name, item = %item, "approval_tools item matches no tool in this listing");
                 }
+                for item in unmatched_parallel_items(&row, &tools) {
+                    tracing::warn!(capability = %row.name, item = %item, "parallel_tools item matches no tool in this listing");
+                }
                 for (qualified, tool) in admit_capability_tools(&row.name, tools) {
                     if mode == ListMode::PerTool {
                         // G9: no per-tool resource, so the step-1 `capability:<c>` deny row already stands for it; a second
@@ -927,6 +966,11 @@ pub fn unmatched_approval_items<'a>(row: &'a CapabilityRow, listed: &[crate::cap
     unmatched_items(&row.approval_tools, listed)
 }
 
+/// `parallel_tools` items that are not `"*"` and name no tool of `listed` (a typo fails safe: the tool stays serial).
+pub fn unmatched_parallel_items<'a>(row: &'a CapabilityRow, listed: &[crate::capability::McpTool]) -> Vec<&'a str> {
+    unmatched_items(&row.parallel_tools, listed)
+}
+
 /// `unmatched_approval_items` over a bare list (the gateway reads the registry manifest, not a `CapabilityRow`).
 pub fn unmatched_items<'a>(
     items: &'a [String],
@@ -972,6 +1016,7 @@ mod description_tests {
     fn tool_with_description(description: &str, needs_workspace: bool) -> ToolManifestRow {
         ToolManifestRow {
         requires_approval: false,
+        parallel_safe: false,
         user_services: false,
             uses: Default::default(),
             name: "t".to_string(),
@@ -1220,6 +1265,7 @@ mod loader_tests {
     fn manifest(name: &str, uses: Uses) -> ToolManifest {
         ToolManifest {
             requires_approval: false,
+            parallel_safe: false,
             user_services: false,
             name: name.to_string(),
             image: format!("ex.com/{name}@sha256:{}", "0".repeat(64)),
@@ -1308,6 +1354,52 @@ mod loader_tests {
     }
 
     #[tokio::test]
+    async fn load_all_tool_manifests_carries_parallel_safe_and_requires_approval() {
+        // The fold itself (`jsonb_build_object(...)::text`), end to end through put_tool and the coordinator reader: every
+        // combination, so neither bit can be read from the other's column.
+        let (pool, _db) = kubeclaw_test_support::fresh_db().await;
+        for (name, ra, ps) in [("neither", false, false), ("approval", true, false), ("parallel", false, true), ("both", true, true)] {
+            let mut m = manifest(name, Uses::default());
+            m.requires_approval = ra;
+            m.parallel_safe = ps;
+            put_tool(&pool, &m).await.unwrap();
+        }
+        let rows = load_all_tool_manifests(&pool).await.unwrap();
+        let bits = |n: &str| {
+            let r = rows.iter().find(|r| r.name == n).unwrap();
+            (r.requires_approval, r.parallel_safe)
+        };
+        assert_eq!(bits("neither"), (false, false), "default control");
+        assert_eq!(bits("approval"), (true, false));
+        assert_eq!(bits("parallel"), (false, true));
+        assert_eq!(bits("both"), (true, true));
+    }
+
+    #[tokio::test]
+    async fn load_all_capability_manifests_carries_parallel_tools() {
+        let (pool, _db) = kubeclaw_test_support::fresh_db().await;
+        let m = kubeclaw_store::registry::CapabilityManifest {
+            name: "echo".into(),
+            image: format!("ex.com/echo@sha256:{}", "0".repeat(64)),
+            endpoint: "http://capability-echo:8080/mcp".into(),
+            credentials: vec![],
+            user_credentials: vec![],
+            hooks: vec![],
+            hook_config: Default::default(),
+            approval_tools: vec!["send".into()],
+            parallel_tools: vec!["sleep".into()],
+            uses: Uses::default(),
+            identity_claims: None,
+            workload: None,
+        };
+        kubeclaw_store::registry::put_capability(&pool, &m).await.unwrap();
+        let rows = kubeclaw_store::capability::load_all_capability_manifests(&pool).await.unwrap();
+        assert_eq!(rows[0].parallel_tools, vec!["sleep".to_string()]);
+        assert!(rows[0].parallel_allowed("sleep") && !rows[0].parallel_allowed("other"));
+        assert!(rows[0].approval_gated("send") && !rows[0].approval_gated("sleep"), "the two lists are independent");
+    }
+
+    #[tokio::test]
     async fn load_all_tool_manifests_carries_run_as_and_shm_mib() {
         let (pool, _db) = kubeclaw_test_support::fresh_db().await;
         let mut m = manifest("browser", Uses::default());
@@ -1349,6 +1441,7 @@ mod loader_tests {
             hooks: vec![],
             hook_config: Default::default(),
             approval_tools: vec!["send".into()],
+            parallel_tools: Vec::new(),
             uses: Uses::default(),
             identity_claims: None,
             workload: None,
@@ -1534,6 +1627,145 @@ mod args_check_tests {
 }
 
 #[cfg(test)]
+mod parallel_eligible_tests {
+    use super::*;
+    use crate::egress::EgressGate;
+
+    fn registry(parallel_safe: bool, background: bool, requires_approval: bool) -> VisibleTool {
+        VisibleTool {
+            name: "t".to_string(),
+            description: "d".to_string(),
+            input_schema: serde_json::json!({}),
+            source: ToolSource::Registry(ToolManifestRow {
+                requires_approval,
+                parallel_safe,
+                user_services: false,
+                uses: Default::default(),
+                name: "t".to_string(),
+                image: format!("registry.example/t@sha256:{}", "0".repeat(64)),
+                description: "d".to_string(),
+                args_json_schema: serde_json::json!({}),
+                credentials: vec![],
+                resources: serde_json::json!({}),
+                timeout_seconds: 30,
+                needs_workspace: false,
+                identity_claims: None,
+                background_deadline_seconds: background.then_some(60),
+                background_reporting: false,
+                scratch_mib: None,
+                run_as: None,
+                shm_mib: None,
+            }),
+            args_check: ToolArgsCheck::default(),
+        }
+    }
+
+    fn capability(parallel: &[&str], approval: &[&str], raw: &str) -> VisibleTool {
+        VisibleTool {
+            name: format!("echo__{raw}"),
+            description: "d".to_string(),
+            input_schema: serde_json::json!({}),
+            source: ToolSource::Capability {
+                capability: CapabilityRow {
+                    name: "echo".into(),
+                    endpoint: "http://echo".into(),
+                    hooks: vec![],
+                    user_credentials: vec![],
+                    uses: Default::default(),
+                    identity_claims: None,
+                    hook_config: Default::default(),
+                    approval_tools: approval.iter().map(|s| s.to_string()).collect(),
+                    parallel_tools: parallel.iter().map(|s| s.to_string()).collect(),
+                },
+                raw_tool_name: raw.to_string(),
+            },
+            args_check: ToolArgsCheck::default(),
+        }
+    }
+
+    struct Ping;
+    #[async_trait::async_trait]
+    impl BuiltinTool for Ping {
+        fn name(&self) -> &'static str {
+            "ping"
+        }
+        fn description(&self) -> &'static str {
+            "ping"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        async fn call(&self, _c: &TurnContext, _a: serde_json::Value, _m: CallMeta) -> anyhow::Result<serde_json::Value> {
+            Ok(serde_json::json!({}))
+        }
+    }
+
+    fn gates() -> Vec<(EgressGate, bool)> {
+        // (gate, whether this gate lets an otherwise eligible registry call through)
+        vec![
+            (EgressGate::Unbound, true),
+            (EgressGate::Bound { profile: "p".into(), requires_approval: false }, true),
+            (EgressGate::Bound { profile: "p".into(), requires_approval: true }, false),
+            (EgressGate::ImageMismatch { profile: "p".into() }, false),
+        ]
+    }
+
+    #[test]
+    fn a_registry_call_is_eligible_only_when_every_condition_holds() {
+        for parallel_safe in [false, true] {
+            for background in [false, true] {
+                for requires_approval in [false, true] {
+                    for (gate, gate_ok) in gates() {
+                        let want = parallel_safe && !background && !requires_approval && gate_ok;
+                        assert_eq!(
+                            registry(parallel_safe, background, requires_approval).parallel_eligible(&gate),
+                            want,
+                            "parallel_safe={parallel_safe} background={background} requires_approval={requires_approval} gate={gate:?}"
+                        );
+                    }
+                }
+            }
+        }
+        // the one all-true row, stated on its own so a broken matrix cannot hide it
+        assert!(registry(true, false, false).parallel_eligible(&EgressGate::Unbound));
+        assert!(!registry(false, false, false).parallel_eligible(&EgressGate::Unbound), "not opted in");
+    }
+
+    #[test]
+    fn a_capability_call_needs_its_raw_name_in_parallel_tools_and_no_approval_gate() {
+        let un = EgressGate::Unbound;
+        assert!(capability(&["sleep"], &[], "sleep").parallel_eligible(&un), "exact name");
+        assert!(capability(&["*"], &[], "anything").parallel_eligible(&un), "star");
+        assert!(!capability(&["sleep"], &[], "sleep_serial").parallel_eligible(&un), "a near miss is a barrier");
+        assert!(!capability(&["Sleep"], &[], "sleep").parallel_eligible(&un), "case-sensitive");
+        assert!(!capability(&[], &[], "sleep").parallel_eligible(&un), "empty opts nothing in");
+        // gated wins when both lists match, by name or by star
+        assert!(!capability(&["sleep"], &["sleep"], "sleep").parallel_eligible(&un));
+        assert!(!capability(&["sleep"], &["*"], "sleep").parallel_eligible(&un));
+        assert!(!capability(&["*"], &["*"], "sleep").parallel_eligible(&un));
+        // "*" beside a specific approval item: only the named tool is a barrier
+        assert!(capability(&["*"], &["send"], "sleep").parallel_eligible(&un));
+        assert!(!capability(&["*"], &["send"], "send").parallel_eligible(&un));
+        // a capability call ignores the egress gate (it only ever applies to registry tools)
+        assert!(capability(&["sleep"], &[], "sleep").parallel_eligible(&EgressGate::ImageMismatch { profile: "p".into() }));
+    }
+
+    #[test]
+    fn a_builtin_is_never_eligible() {
+        let tool = VisibleTool {
+            name: "ping".to_string(),
+            description: "d".to_string(),
+            input_schema: serde_json::json!({}),
+            source: ToolSource::Builtin(Arc::new(Ping)),
+            args_check: ToolArgsCheck::default(),
+        };
+        for (gate, _) in gates() {
+            assert!(!tool.parallel_eligible(&gate), "{gate:?}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod unmatched_approval_tests {
     use super::*;
 
@@ -1547,6 +1779,7 @@ mod unmatched_approval_tests {
             identity_claims: None,
             hook_config: Default::default(),
             approval_tools: items.iter().map(|s| s.to_string()).collect(),
+            parallel_tools: Vec::new(),
         }
     }
 
@@ -1567,6 +1800,18 @@ mod unmatched_approval_tests {
         assert_eq!(unmatched_approval_items(&r, &listed(&["send", "read"])), vec!["ghost", "Read"]);
         assert!(unmatched_approval_items(&row(&["*"]), &listed(&[])).is_empty());
         assert!(unmatched_approval_items(&row(&[]), &listed(&["a"])).is_empty());
+    }
+
+    #[test]
+    fn unmatched_parallel_items_use_the_same_rules_on_parallel_tools() {
+        let with = |items: &[&str]| CapabilityRow { parallel_tools: items.iter().map(|s| s.to_string()).collect(), ..row(&[]) };
+        let r = with(&["sleep", "ghost", "*", "Read"]);
+        assert_eq!(unmatched_parallel_items(&r, &listed(&["sleep", "read"])), vec!["ghost", "Read"]);
+        assert!(unmatched_parallel_items(&with(&["*"]), &listed(&[])).is_empty());
+        assert!(unmatched_parallel_items(&with(&[]), &listed(&["a"])).is_empty());
+        // approval_tools is not consulted: a typo in one list says nothing about the other
+        let only_approval = CapabilityRow { approval_tools: vec!["ghost".into()], ..row(&[]) };
+        assert!(unmatched_parallel_items(&only_approval, &listed(&[])).is_empty());
     }
 }
 

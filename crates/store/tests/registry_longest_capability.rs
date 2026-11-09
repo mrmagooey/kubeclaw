@@ -3,6 +3,7 @@ use kubeclaw_store::registry::{self, CapabilityManifest, Uses};
 fn cap(name: &str) -> CapabilityManifest {
     CapabilityManifest {
         approval_tools: Vec::new(),
+        parallel_tools: Vec::new(),
         name: name.into(),
         image: format!("registry.example/{name}@sha256:{}", "0".repeat(64)),
         endpoint: format!("http://{name}:8080/mcp"),

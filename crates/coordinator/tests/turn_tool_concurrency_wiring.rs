@@ -1,0 +1,38 @@
+//! `KUBECLAW_TURN_TOOL_CONCURRENCY` reaches the turn registry the way the binary builds it
+//! (docs/specs/2026-11-08-v2-parallel-tool-calls.md 14, `the_binary_wires_turn_tool_concurrency`). This file holds ONE test because it
+//! sets process environment variables.
+
+use kubeclaw_coordinator::turn::control::TurnControl;
+use kubeclaw_coordinator::CoordinatorConfig;
+
+#[test]
+fn the_binary_wires_turn_tool_concurrency() {
+    for (k, v) in [
+        ("KUBECLAW_DATABASE_URL", "postgres://u:p@postgres:5432/k"),
+        ("KUBECLAW_NAMESPACE", "ns"),
+        ("KUBECLAW_CATALOG_PATH", "/c.json"),
+        ("KUBECLAW_KEYRING_PATH", "/k.json"),
+        ("KUBECLAW_BROKER_ANTHROPIC_BASE_URL", "http://b/anthropic"),
+        ("KUBECLAW_RESTRICTED_DNS_IP", "10.0.0.1"),
+        ("KUBECLAW_WORKSPACE_INIT_IMAGE", "img"),
+    ] {
+        std::env::set_var(k, v);
+    }
+    // a NON-default value, so a forgotten `.with_tool_concurrency(..)` in the chain cannot pass by coincidence
+    std::env::set_var("KUBECLAW_TURN_TOOL_CONCURRENCY", "2");
+    let config = CoordinatorConfig::from_env().expect("the required variables are set");
+    assert_eq!(config.turn_tool_concurrency, 2);
+    assert_eq!(TurnControl::from_config(&config).tool_concurrency(), 2, "from_config carries the bound");
+    // positive control: the default when the variable is unset
+    std::env::remove_var("KUBECLAW_TURN_TOOL_CONCURRENCY");
+    let config = CoordinatorConfig::from_env().unwrap();
+    assert_eq!(TurnControl::from_config(&config).tool_concurrency(), 4);
+    // the bounds the registry already carried still come through the same function
+    assert_eq!(TurnControl::from_config(&config).approval_timeout(), config.approval_timeout);
+    // and the binary builds its registry through it
+    let bin = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/bin/kubeclaw-coordinator.rs")).unwrap();
+    assert!(
+        bin.contains("TurnControl::from_config(&config)"),
+        "kubeclaw-coordinator.rs must build its TurnControl with TurnControl::from_config(&config)"
+    );
+}

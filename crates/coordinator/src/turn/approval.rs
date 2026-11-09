@@ -195,7 +195,8 @@ struct Entry {
     tx: Option<oneshot::Sender<Decision>>,
 }
 
-/// At most one pending approval per conversation slot (calls within a turn, and turns per slot, are sequential).
+/// At most one pending approval per conversation slot (turns per slot are sequential, and an approval-gated call is a barrier in the
+/// parallel schedule: it never overlaps any other call of its turn).
 #[derive(Default)]
 pub struct ApprovalRegistry {
     inner: Mutex<HashMap<SlotKey, Entry>>,
@@ -716,6 +717,7 @@ mod tests {
     fn manifest(requires_approval: bool) -> crate::jobs::ToolManifestRow {
         crate::jobs::ToolManifestRow {
             requires_approval,
+            parallel_safe: false,
             user_services: false,
             uses: Default::default(),
             name: "t".to_string(),
@@ -746,6 +748,7 @@ mod tests {
                 identity_claims: None,
                 hook_config: Default::default(),
                 approval_tools: items.iter().map(|s| s.to_string()).collect(),
+                parallel_tools: Vec::new(),
             },
             raw_tool_name: raw.to_string(),
         }

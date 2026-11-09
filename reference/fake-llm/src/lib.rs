@@ -24,6 +24,11 @@
 //!
 //! - `CALL_TOOL:<name>:<json args>` -- the reply is a `tool_use` block for that
 //!   tool instead of text (needs a real tool Job to answer it).
+//! - `CALL_TOOLS:<json array>` -- one reply with several `tool_use` blocks, in order (ids `toolu_fake_01`, `toolu_fake_02`, ...):
+//!   `CALL_TOOLS:[{"name":"echo__sleep","input":{"ms":4000}},{"name":"echo__sleep","input":{"ms":4000}}]`. 1 to 8 elements, each an
+//!   object with a non-empty string `name` and an object `input`; anything else is the same `400` as a malformed `CALL_TOOL:`. A
+//!   single element is equivalent to `CALL_TOOL`. Like `CALL_TOOL`, the directive wins over the image echo. After the results
+//!   arrive the ordinary tool-result rule answers, so the turn ends (docs/specs/2026-11-08-v2-parallel-tool-calls.md 12.1).
 //! - `DELAY_MS:<n>` -- anywhere in the LAST user message, holds the response
 //!   for `n` ms (cap 600000) before the normal reply, so a turn can be kept
 //!   open (e.g. to cancel it) without a cluster tool. The wait is an async
@@ -542,9 +547,43 @@ pub enum ScriptedReply {
         name: String,
         input: Value,
     },
+    /// Several `tool_use` blocks in one reply (`CALL_TOOLS:`), in order.
+    ToolUses(Vec<ToolUseCall>),
+}
+
+/// One element of a `CALL_TOOLS:` reply.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolUseCall {
+    pub id: String,
+    pub name: String,
+    pub input: Value,
 }
 
 const TOOL_TRIGGER_PREFIX: &str = "CALL_TOOL:";
+const TOOLS_TRIGGER_PREFIX: &str = "CALL_TOOLS:";
+/// The most elements one `CALL_TOOLS:` directive may carry (the coordinator's `KUBECLAW_TURN_TOOL_CONCURRENCY` ceiling).
+const MAX_CALL_TOOLS: usize = 8;
+
+/// Parses the JSON array after `CALL_TOOLS:` into one reply, or the message of the `400` for a malformed directive.
+fn parse_call_tools(rest: &str) -> Result<ScriptedReply, String> {
+    let bad = |why: &str| format!("malformed {TOOLS_TRIGGER_PREFIX} directive, {why}: {rest:?}");
+    let parsed: Value = serde_json::from_str(rest).map_err(|e| bad(&format!("not valid JSON ({e})")))?;
+    let items = parsed.as_array().ok_or_else(|| bad("not a JSON array"))?;
+    if items.is_empty() || items.len() > MAX_CALL_TOOLS {
+        return Err(bad(&format!("needs 1 to {MAX_CALL_TOOLS} elements, got {}", items.len())));
+    }
+    let mut calls = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| bad(&format!("element {i} has no non-empty string \"name\"")))?;
+        let input = item.get("input").filter(|v| v.is_object()).ok_or_else(|| bad(&format!("element {i} has no object \"input\"")))?;
+        calls.push(ToolUseCall { id: format!("toolu_fake_{:02}", i + 1), name: name.to_string(), input: input.clone() });
+    }
+    Ok(ScriptedReply::ToolUses(calls))
+}
 const CUT_AT_LIMIT_TRIGGER: &str = "CUT_AT_LIMIT";
 const CUT_AT_LIMIT_TEXT: &str = "partial reply that stopped at the output limit";
 const COUNT_IMAGES_TRIGGER: &str = "COUNT_IMAGES";
@@ -669,6 +708,11 @@ pub fn decide_reply(
             .sum();
         return Ok(ScriptedReply::Text(format!("images in this turn: {n}")));
     }
+    // `CALL_TOOLS:` does not start with `CALL_TOOL:` (the seventh character is `S`, not `:`), so the find below would never select it:
+    // it has its own find, first, and like `CALL_TOOL:` it wins over the image echo.
+    if let Some(rest) = trailing_user_texts.iter().find_map(|t| t.strip_prefix(TOOLS_TRIGGER_PREFIX)) {
+        return parse_call_tools(rest);
+    }
     let text_to_parse = trailing_user_texts
         .iter()
         .find(|t| t.starts_with(TOOL_TRIGGER_PREFIX))
@@ -750,12 +794,16 @@ pub fn decide_reply(
     Ok(ScriptedReply::Text(format!("echo: {echoed}")))
 }
 
-fn content_block(reply: &ScriptedReply) -> Value {
+fn content_blocks(reply: &ScriptedReply) -> Vec<Value> {
     match reply {
-        ScriptedReply::Text(t) | ScriptedReply::CutAtLimit(t) => json!({ "type": "text", "text": t }),
+        ScriptedReply::Text(t) | ScriptedReply::CutAtLimit(t) => vec![json!({ "type": "text", "text": t })],
         ScriptedReply::ToolUse { id, name, input } => {
-            json!({ "type": "tool_use", "id": id, "name": name, "input": input })
+            vec![json!({ "type": "tool_use", "id": id, "name": name, "input": input })]
         }
+        ScriptedReply::ToolUses(calls) => calls
+            .iter()
+            .map(|c| json!({ "type": "tool_use", "id": c.id, "name": c.name, "input": c.input }))
+            .collect(),
     }
 }
 
@@ -763,7 +811,7 @@ fn stop_reason(reply: &ScriptedReply) -> &'static str {
     match reply {
         ScriptedReply::Text(_) => "end_turn",
         ScriptedReply::CutAtLimit(_) => "max_tokens",
-        ScriptedReply::ToolUse { .. } => "tool_use",
+        ScriptedReply::ToolUse { .. } | ScriptedReply::ToolUses(_) => "tool_use",
     }
 }
 
@@ -773,7 +821,7 @@ fn non_streaming_body(model: &str, reply: &ScriptedReply, input_tokens: u32) -> 
         "type": "message",
         "role": "assistant",
         "model": model,
-        "content": [content_block(reply)],
+        "content": content_blocks(reply),
         "stop_reason": stop_reason(reply),
         "stop_sequence": Value::Null,
         "usage": { "input_tokens": input_tokens, "output_tokens": 1 },
@@ -796,6 +844,26 @@ fn split_into_fragments(json: &str) -> Vec<String> {
     }
     let mid = chars.len() / 2;
     vec![chars[..mid].iter().collect(), chars[mid..].iter().collect()]
+}
+
+/// One streamed `tool_use` block at content index `index`: start, the arguments split across >=2 `input_json_delta` events, stop.
+/// Split across >=2 events, never emitted whole: a real provider streams a tool call's JSON input as fragments, and
+/// `AnthropicProvider::decode_sse_event` reassembles them from `json_buf` before parsing (with its own unit test proving exactly that).
+/// Emitting the whole string in one event would let an e2e run pass while only ever exercising the trivial single-fragment case.
+fn push_tool_use(push: &mut impl FnMut(&'static str, Value), index: usize, id: &str, name: &str, input: &Value) {
+    push(
+        "content_block_start",
+        json!({ "type": "content_block_start", "index": index,
+                "content_block": { "type": "tool_use", "id": id, "name": name, "input": {} } }),
+    );
+    for fragment in split_into_fragments(&input.to_string()) {
+        push(
+            "content_block_delta",
+            json!({ "type": "content_block_delta", "index": index,
+                    "delta": { "type": "input_json_delta", "partial_json": fragment } }),
+        );
+    }
+    push("content_block_stop", json!({ "type": "content_block_stop", "index": index }));
 }
 
 /// Builds the full SSE event sequence for a streamed reply. The whole reply
@@ -833,34 +901,15 @@ fn streaming_events(model: &str, reply: &ScriptedReply, input_tokens: u32) -> Ve
                 json!({ "type": "content_block_delta", "index": 0,
                         "delta": { "type": "text_delta", "text": t } }),
             );
+            push("content_block_stop", json!({ "type": "content_block_stop", "index": 0 }));
         }
-        ScriptedReply::ToolUse { id, name, input } => {
-            push(
-                "content_block_start",
-                json!({ "type": "content_block_start", "index": 0,
-                        "content_block": { "type": "tool_use", "id": id, "name": name, "input": {} } }),
-            );
-            // Split across >=2 `input_json_delta` events, never emitted
-            // whole: a real provider streams a tool call's JSON input as
-            // fragments, and `AnthropicProvider::decode_sse_event`
-            // reassembles them from `json_buf` before parsing (with its
-            // own unit test proving exactly that). Emitting the whole
-            // string in one event would let an e2e run pass while only
-            // ever exercising the trivial single-fragment case -- see
-            // `split_into_fragments` below.
-            for fragment in split_into_fragments(&input.to_string()) {
-                push(
-                    "content_block_delta",
-                    json!({ "type": "content_block_delta", "index": 0,
-                            "delta": { "type": "input_json_delta", "partial_json": fragment } }),
-                );
+        ScriptedReply::ToolUse { id, name, input } => push_tool_use(&mut push, 0, id, name, input),
+        ScriptedReply::ToolUses(calls) => {
+            for (i, c) in calls.iter().enumerate() {
+                push_tool_use(&mut push, i, &c.id, &c.name, &c.input);
             }
         }
     }
-    push(
-        "content_block_stop",
-        json!({ "type": "content_block_stop", "index": 0 }),
-    );
     push(
         "message_delta",
         json!({ "type": "message_delta",
@@ -1362,6 +1411,76 @@ mod tests {
         // the directive rather than from every request failing once.
         let plain = vec![msg("user", json!("please retry me"))];
         assert!(maybe_retry_once_429(&state, &plain).is_none());
+    }
+
+    fn call_tools_reply(text: &str) -> Result<ScriptedReply, String> {
+        decide_reply(None, &[msg("user", json!(text))])
+    }
+
+    #[test]
+    fn call_tools_replies_with_one_tool_use_per_element_in_order_and_two_digit_ids() {
+        let got = call_tools_reply(r#"CALL_TOOLS:[{"name":"echo__sleep","input":{"ms":40}},{"name":"echo__sleep_serial","input":{"ms":1}}]"#).unwrap();
+        assert_eq!(
+            got,
+            ScriptedReply::ToolUses(vec![
+                ToolUseCall { id: "toolu_fake_01".into(), name: "echo__sleep".into(), input: json!({"ms": 40}) },
+                ToolUseCall { id: "toolu_fake_02".into(), name: "echo__sleep_serial".into(), input: json!({"ms": 1}) },
+            ])
+        );
+        assert_eq!(stop_reason(&got), "tool_use");
+        let blocks = content_blocks(&got);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!((blocks[0]["type"].as_str(), blocks[1]["id"].as_str()), (Some("tool_use"), Some("toolu_fake_02")));
+    }
+
+    #[test]
+    fn call_tools_accepts_one_to_eight_elements_and_nothing_else() {
+        let elem = r#"{"name":"t","input":{}}"#;
+        let n = |k: usize| format!("CALL_TOOLS:[{}]", vec![elem; k].join(","));
+        assert!(matches!(call_tools_reply(&n(1)), Ok(ScriptedReply::ToolUses(c)) if c.len() == 1));
+        assert!(matches!(call_tools_reply(&n(8)), Ok(ScriptedReply::ToolUses(c)) if c.len() == 8));
+        for bad in [
+            n(0),
+            n(9),
+            "CALL_TOOLS:not json".to_string(),
+            r#"CALL_TOOLS:{"name":"t","input":{}}"#.to_string(),
+            r#"CALL_TOOLS:[{"input":{}}]"#.to_string(),
+            r#"CALL_TOOLS:[{"name":"","input":{}}]"#.to_string(),
+            r#"CALL_TOOLS:[{"name":7,"input":{}}]"#.to_string(),
+            r#"CALL_TOOLS:[{"name":"t"}]"#.to_string(),
+            r#"CALL_TOOLS:[{"name":"t","input":[1]}]"#.to_string(),
+            r#"CALL_TOOLS:[{"name":"t","input":{}},{"name":"u"}]"#.to_string(),
+        ] {
+            let err = call_tools_reply(&bad).expect_err(&bad);
+            assert!(err.contains("malformed CALL_TOOLS: directive"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn call_tools_wins_over_an_image_and_is_not_mistaken_for_call_tool() {
+        let with_image = WireMessage {
+            role: "user".into(),
+            content: json!([
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+                {"type": "text", "text": r#"CALL_TOOLS:[{"name":"x__y","input":{}}]"#}
+            ]),
+        };
+        assert!(matches!(decide_reply(None, &[with_image]), Ok(ScriptedReply::ToolUses(_))));
+        // the single-tool directive is untouched
+        assert!(matches!(call_tools_reply(r#"CALL_TOOL:x__y:{}"#), Ok(ScriptedReply::ToolUse { .. })));
+    }
+
+    #[test]
+    fn a_streamed_call_tools_reply_has_one_start_fragments_and_stop_per_index() {
+        let reply = call_tools_reply(r#"CALL_TOOLS:[{"name":"a","input":{"ms":1000}},{"name":"b","input":{"ms":2000}}]"#).unwrap();
+        let events = streaming_events("m", &reply, 1);
+        let text = format!("{events:?}").replace('\\', ""); // Debug escapes the quotes of the payload; drop the backslashes
+        for i in 0..2 {
+            assert_eq!(text.matches(&format!("\"index\":{i}")).count(), 1 + 2 + 1, "index {i}: one start, >=2 fragments (here 2), one stop: {text}");
+        }
+        assert_eq!(text.matches("event: content_block_stop").count(), 2);
+        assert_eq!(text.matches("event: message_delta").count(), 1);
+        assert!(text.contains("tool_use"));
     }
 
     #[test]
@@ -2374,7 +2493,7 @@ mod tests {
         let r = decide_reply(None, &[msg("user", json!("CUT_AT_LIMIT"))]).unwrap();
         assert_eq!(r, ScriptedReply::CutAtLimit("partial reply that stopped at the output limit".into()));
         assert_eq!(stop_reason(&r), "max_tokens");
-        assert_eq!(content_block(&r)["type"], "text");
+        assert_eq!(content_blocks(&r)[0]["type"], "text");
         // the directive is found anywhere in the trailing user run (a hook may append its own message after it)
         let r = decide_reply(None, &[msg("user", json!("CUT_AT_LIMIT")), msg("user", json!("hook context"))]).unwrap();
         assert!(matches!(r, ScriptedReply::CutAtLimit(_)));

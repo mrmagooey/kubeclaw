@@ -8,12 +8,13 @@ use super::{
     BackgroundStart, BgObservation, DeleteOutcome, JobResult, JobRunner, ServiceGrant,
     StartOutcome, ToolInvocation, ToolManifestRow, WorkspaceAttachment,
 };
+use crate::fake_sync::{Gate, Rendezvous};
 use async_trait::async_trait;
 use kubeclaw_store::task::TaskId;
 use kubeclaw_store::PrincipalId;
 use std::collections::HashMap;
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone)]
 pub enum FakeStart {
@@ -109,6 +110,14 @@ pub struct FakeJobRunner {
     grants: Mutex<Vec<(String, ServiceGrant)>>,
     /// The operator egress profiles this fake resolves tool calls against (default: none).
     egress: Mutex<std::sync::Arc<crate::egress::EgressProfiles>>,
+    /// Per tool name: `run` enters each rendezvous in registration order (a `target` of 1 is a pure tracker); the last waits for its target.
+    rendezvous: HashMap<String, Vec<Arc<Rendezvous>>>,
+    /// Per tool name: `run` answers only after the gate opened.
+    waits: HashMap<String, Arc<Gate>>,
+    /// Per tool name: the gate opens right after `run` answered.
+    opens: HashMap<String, Arc<Gate>>,
+    /// Per tool name: `run` stays in flight this long (after its rendezvous and gate) before it answers.
+    holds: HashMap<String, std::time::Duration>,
 }
 
 impl FakeJobRunner {
@@ -121,7 +130,41 @@ impl FakeJobRunner {
             identities: Mutex::new(Vec::new()),
             grants: Mutex::new(Vec::new()),
             egress: Mutex::new(Default::default()),
+            rendezvous: HashMap::new(),
+            waits: HashMap::new(),
+            opens: HashMap::new(),
+            holds: HashMap::new(),
         }
+    }
+
+    /// `run` of `tool` stays in flight for `hold` before it answers: calls that wrongly overlap then do so inside the window a
+    /// rendezvous tracker observes. A correct schedule never depends on it.
+    pub fn with_hold(mut self, tool: &str, hold: std::time::Duration) -> Self {
+        self.holds.insert(tool.to_string(), hold);
+        self
+    }
+
+    /// `run` of `tool` registers with `rv` and waits until its target number of Jobs are in flight at once (or its timeout elapses).
+    pub fn with_rendezvous(mut self, tool: &str, rv: Arc<Rendezvous>) -> Self {
+        self.rendezvous.entry(tool.to_string()).or_default().push(rv);
+        self
+    }
+
+    /// `run` of `tool` answers only after `gate` opened.
+    pub fn with_wait_for(mut self, tool: &str, gate: Arc<Gate>) -> Self {
+        self.waits.insert(tool.to_string(), gate);
+        self
+    }
+
+    /// `gate` opens right after `run` of `tool` answered.
+    pub fn with_opens(mut self, tool: &str, gate: Arc<Gate>) -> Self {
+        self.opens.insert(tool.to_string(), gate);
+        self
+    }
+
+    /// The highest number of Jobs of `tool` that were in flight together, by its first rendezvous (0 when none was set for it).
+    pub fn in_flight_peak(&self, tool: &str) -> usize {
+        self.rendezvous.get(tool).and_then(|v| v.first()).map_or(0, |rv| rv.peak())
     }
 
     /// Gives the fake operator egress profiles, so the turn loop's P9 gate sees them.
@@ -277,9 +320,26 @@ impl JobRunner for FakeJobRunner {
             .lock()
             .unwrap()
             .push((tool.name.clone(), attachments.to_vec()));
-        self.canned.get(&tool.name).cloned().ok_or_else(|| {
+        let mut in_flight = Vec::new();
+        for rv in self.rendezvous.get(&tool.name).into_iter().flatten() {
+            in_flight.push(rv.enter().await);
+        }
+        if let Some(gate) = self.waits.get(&tool.name) {
+            gate.wait().await;
+        }
+        if let Some(hold) = self.holds.get(&tool.name) {
+            tokio::time::sleep(*hold).await;
+        }
+        let answer = self.canned.get(&tool.name).cloned().ok_or_else(|| {
             anyhow::anyhow!("FakeJobRunner: no canned result for tool '{}'", tool.name)
-        })
+        });
+        if let Some(gate) = self.opens.get(&tool.name) {
+            gate.open();
+        }
+        for entry in in_flight {
+            entry.finish();
+        }
+        answer
     }
 
     async fn run_with_services(
@@ -392,6 +452,7 @@ mod tests {
     fn tool(name: &str) -> ToolManifestRow {
         ToolManifestRow {
         requires_approval: false,
+        parallel_safe: false,
         user_services: false,
             uses: Default::default(),
             name: name.to_string(),
@@ -511,8 +572,8 @@ mod tests {
 
     #[test]
     fn job_runner_trait_object_is_send_and_sync() {
-        // The concurrency model (Task 4's "Interfaces" note, architecture
-        // spec §7.1) depends on `run()`'s future never pinning a thread and
+        // The concurrency model (opted-in `parallel_safe` calls of one model
+        // reply run concurrently) depends on `run()`'s future never pinning a thread and
         // being safely awaited from wherever the turn loop fans out
         // parallel tool calls — both require the trait object itself to be
         // `Send + Sync`. A compile failure here is the check; there's

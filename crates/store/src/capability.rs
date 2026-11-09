@@ -23,6 +23,9 @@ pub struct CapabilityRow {
     pub hook_config: std::collections::BTreeMap<String, crate::hook_config::HookConfig>,
     /// Own tool names (or `"*"`) whose calls need the user's /approve (spec 3.2); read leniently.
     pub approval_tools: Vec<String>,
+    /// Own tool names (or `"*"`) whose calls may run concurrently with other opted-in calls of one model reply
+    /// (docs/specs/2026-11-08-v2-parallel-tool-calls.md 4.3); read leniently.
+    pub parallel_tools: Vec<String>,
 }
 
 impl CapabilityRow {
@@ -30,6 +33,12 @@ impl CapabilityRow {
     /// case-sensitive item. Hooks never reach this (they are not model-visible).
     pub fn approval_gated(&self, raw_tool: &str) -> bool {
         crate::registry::approval_list_gates(&self.approval_tools, raw_tool)
+    }
+
+    /// Whether a call to this capability's own tool `raw_tool` is opted in to concurrent execution (`"*"` or an exact,
+    /// case-sensitive item of `parallel_tools`). A gated call is still a barrier: see `approval_gated`.
+    pub fn parallel_allowed(&self, raw_tool: &str) -> bool {
+        crate::registry::parallel_list_allows(&self.parallel_tools, raw_tool)
     }
 
     /// The time budget of this capability's `kind` hook: its configured `budget_secs` clamped to 1..=30 s, else 10 s.
@@ -75,7 +84,7 @@ impl CapabilityRow {
     }
 }
 
-/// (name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config, approval_tools)
+/// (name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config, approval_tools, parallel_tools)
 type CapabilitySqlRow = (
     String,
     String,
@@ -85,16 +94,18 @@ type CapabilitySqlRow = (
     Option<serde_json::Value>,
     serde_json::Value,
     serde_json::Value,
+    serde_json::Value,
 );
 
 fn into_row(
-    (name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config, approval_tools): CapabilitySqlRow,
+    (name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config, approval_tools, parallel_tools): CapabilitySqlRow,
 ) -> CapabilityRow {
     let uses = crate::registry::uses_from_db("capability", &name, uses);
     let identity_claims =
         crate::registry::identity_claims_from_db("capability", &name, identity_claims);
     let hook_config = crate::hook_config::hook_config_from_db("capability", &name, hook_config);
     let approval_tools = crate::registry::approval_tools_from_db(&name, approval_tools);
+    let parallel_tools = crate::registry::parallel_tools_from_db(&name, parallel_tools);
     CapabilityRow {
         name,
         endpoint,
@@ -104,6 +115,7 @@ fn into_row(
         identity_claims,
         hook_config,
         approval_tools,
+        parallel_tools,
     }
 }
 
@@ -111,7 +123,7 @@ pub async fn load_all_capability_manifests(
     pool: &sqlx::PgPool,
 ) -> anyhow::Result<Vec<CapabilityRow>> {
     let rows: Vec<CapabilitySqlRow> = sqlx::query_as(
-        "SELECT name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config, approval_tools FROM capability_manifest",
+        "SELECT name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config, approval_tools, parallel_tools FROM capability_manifest",
     )
     .fetch_all(pool)
     .await?;
@@ -124,7 +136,7 @@ pub async fn load_capability_manifest(
     name: &str,
 ) -> anyhow::Result<Option<CapabilityRow>> {
     let row: Option<CapabilitySqlRow> = sqlx::query_as(
-        "SELECT name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config, approval_tools FROM capability_manifest WHERE name = $1",
+        "SELECT name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config, approval_tools, parallel_tools FROM capability_manifest WHERE name = $1",
     )
     .bind(name)
     .fetch_optional(pool)
@@ -167,6 +179,7 @@ mod tests {
             identity_claims: None,
             hook_config: Default::default(),
             approval_tools: items.iter().map(|s| s.to_string()).collect(),
+            parallel_tools: Vec::new(),
         }
     }
 
@@ -183,6 +196,7 @@ mod tests {
             None,
             serde_json::json!({"kubeclaw.on_turn_pre": {"scope": "all"}}),
             serde_json::json!([]),
+            serde_json::json!([]),
         ));
         assert_eq!(row.hook_scope(HookKind::OnTurnPre), HookScope::All);
         assert_eq!(row.hook_scope(HookKind::OnToolCall), HookScope::Granted, "a hook without an entry is granted");
@@ -196,6 +210,19 @@ mod tests {
         assert!(!row(&["Echo"]).approval_gated("echo"));
         assert!(!row(&["echo"]).approval_gated("Echo"));
         assert!(!row(&[]).approval_gated("echo"));
+    }
+
+    #[test]
+    fn parallel_allowed_matches_exact_names_and_star_case_sensitively() {
+        let with = |items: &[&str]| CapabilityRow { parallel_tools: items.iter().map(|s| s.to_string()).collect(), ..row(&[]) };
+        assert!(with(&["sleep"]).parallel_allowed("sleep"));
+        assert!(with(&["*"]).parallel_allowed("anything"));
+        assert!(!with(&["sleep"]).parallel_allowed("other"));
+        assert!(!with(&["Sleep"]).parallel_allowed("sleep"));
+        assert!(!with(&[]).parallel_allowed("sleep"));
+        // "gated wins" is the caller's rule: the two predicates are independent here
+        let both = CapabilityRow { parallel_tools: vec!["send".into()], approval_tools: vec!["send".into()], ..row(&[]) };
+        assert!(both.parallel_allowed("send") && both.approval_gated("send"));
     }
 
     #[test]

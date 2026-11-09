@@ -69,6 +69,10 @@ pub struct ToolManifestRow {
     /// user's /approve.
     #[serde(default)]
     pub requires_approval: bool,
+    /// `tool_manifest.parallel_safe` (docs/specs/2026-11-08-v2-parallel-tool-calls.md 4.1): the operator vouches that concurrent calls
+    /// of this tool are safe. Read only by `VisibleTool::parallel_eligible`; ignored for a background or approval-gated tool.
+    #[serde(default)]
+    pub parallel_safe: bool,
     /// `tool_manifest.scratch_mib` (docs/specs/2026-10-25-v2-tool-scratch.md): MiB of writable `/tmp`; `None` = 256. The
     /// operator ceiling is applied when the Job spec is built.
     #[serde(default)]
@@ -234,12 +238,11 @@ pub enum DeleteOutcome {
 #[async_trait]
 pub trait JobRunner: Send + Sync {
     /// A plain `async fn`, not something that reserves a thread: the
-    /// architecture spec's concurrency model (§5 here, §7.1 of the
-    /// architecture spec) is sequential tool calls within a turn but
-    /// parallel across a model's parallel tool-call batch, achieved by
-    /// whichever caller in `turn/mod.rs` awaits multiple `run()` futures
-    /// concurrently (e.g. `futures::future::join_all`) rather than anything
-    /// in this trait managing a pool.
+    /// concurrency model is that the calls of a turn run one after another
+    /// unless the operator opted them in (`parallel_safe`), in which case
+    /// `drive_parallel_segment` in `turn/mod.rs` polls several `run()`
+    /// futures at once (bounded by `KUBECLAW_TURN_TOOL_CONCURRENCY`), with
+    /// nothing in this trait managing a pool.
     async fn run(
         &self,
         tool: &ToolManifestRow,
@@ -433,6 +436,7 @@ mod tests {
     fn manifest(name: &str, credentials: Vec<&str>) -> ToolManifestRow {
         ToolManifestRow {
         requires_approval: false,
+        parallel_safe: false,
         user_services: false,
             uses: Default::default(),
             name: name.to_string(),

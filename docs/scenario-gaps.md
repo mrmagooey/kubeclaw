@@ -17,7 +17,7 @@ a third party builds on KubeClaw's interfaces (reference adapters are vehicles, 
 |---|---|---|---|
 | 1 | Web chat, username/password | Supported via an OIDC IdP | Local accounts cannot sign in to a channel (medium; may be docs-only) |
 | 2 | Remember across sessions | Supported via a capability | Capabilities cannot see DM vs group (medium) |
-| 3 | Web search with subagents | Partial | Sequential tool calls ✔; no join for parallel tasks (medium) |
+| 3 | Web search with subagents | Partial | Tool calls in a turn run concurrently for opted-in tools ✔ (`parallel_safe`, `parallel_tools`, `KUBECLAW_TURN_TOOL_CONCURRENCY`, results in call order); no join for parallel tasks (medium) |
 | 4 | PDF summary | Supported ≤ native budget | Hook-derived text not retained across turns (medium) |
 | 5 | Safety review hook | Supported (`on_turn_reply`) | Guard coverage is grant-scoped by default and mandatory with `hook_config.<guard>.scope: "all"` (delivered: mandatory hook coverage); service-mode `/mcp` stays unguarded (low) |
 | 6 | Send an email | Supported via HTTP mail APIs | No credential injection for SMTP AUTH ✔ (high if SMTP is in scope) |
@@ -108,13 +108,13 @@ These recur across scenarios and are the strongest candidates for core work.
   delegation tokens (depth cap 3, shared nested-call budget), or background tasks. Search egress via `public` catalog
   entries or a keyed entry with a credential position. Results cite via `resource_link` → `consulted_links`.
 - **Interface gaps:**
-  - (medium) Tool calls in a turn run sequentially ✔ (`turn/mod.rs:2434-2441`). Shape: `parallel_safe` per tool plus a
-    bounded `KUBECLAW_TURN_TOOL_CONCURRENCY`, results in call order.
+  - (medium) Tool calls in a turn run concurrently for opted-in tools ✔ (`parallel_safe`, `parallel_tools`,
+    `KUBECLAW_TURN_TOOL_CONCURRENCY`, results in call order).
   - (medium) No join for background tasks; see cross-cutting #5.
   - (low-medium) Tool Jobs are not `/mcp` targets (risk 114), so a subagent capability cannot reuse registry tools.
   - (low) No foreground Job concurrency cap; quotas count calls not tokens (risk 115) and per-turn counters are
     per-replica (risk 111); no parent/child lineage in audit (risk 112).
-- **Docs:** no "subagent pattern" guide; sequential dispatch is only a code comment; no keyed-search-API recipe.
+- **Docs:** no "subagent pattern" guide; parallel tool calls are documented in the tool and capability author guides; no keyed-search-API recipe.
 - **External systems:** search capability or tool; researcher/orchestrator capability (copy `reference/capability-summarise`);
   optional prompt-injection guard over search results.
 

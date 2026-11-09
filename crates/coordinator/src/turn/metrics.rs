@@ -55,7 +55,7 @@ impl ToolOutcomeLabel {
     }
 }
 
-/// What `call_and_guard_tool` reports about one call.
+/// What the execute phase of a call (`execute_call` / `execute_external` in `turn/mod.rs`) reports about it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ToolRecord {
     pub source: ToolSourceLabel,
@@ -298,6 +298,7 @@ mod tests {
     fn cap_row() -> kubeclaw_store::capability::CapabilityRow {
         kubeclaw_store::capability::CapabilityRow {
             approval_tools: Vec::new(),
+            parallel_tools: Vec::new(),
             name: "echo".into(),
             endpoint: "http://echo/mcp".into(),
             hooks: vec![],

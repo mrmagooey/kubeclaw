@@ -1122,24 +1122,26 @@ pub(super) fn tool_result_row_payload(
 /// Per-turn memo of the `invoke capability:<guard>` decision, so a guard is authorized (and so audited in `authz_audit`) once
 /// per turn rather than once per tool result. The decision itself is unchanged: only its repetition is dropped.
 #[derive(Default)]
+///
+/// Atomic per capability (docs/specs/2026-11-08-v2-parallel-tool-calls.md 9.1): the tool calls of one turn may now consult it
+/// concurrently, so the check-then-set of an earlier revision (a `get`, an `.await`, then a `set`) could authorize a guard twice.
 pub struct GuardAuthz {
-    decided: std::sync::Mutex<std::collections::HashMap<String, bool>>,
+    decided: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::OnceCell<bool>>>>,
 }
 
 impl GuardAuthz {
-    fn get(&self, capability: &str) -> Option<bool> {
-        self.decided
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(capability)
-            .copied()
-    }
-
-    fn set(&self, capability: &str, allowed: bool) {
-        self.decided
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(capability.to_string(), allowed);
+    /// The memoised decision for `capability`, running `init` (the authorization) for the first caller only. Concurrent callers wait for
+    /// that initialiser. An `Err` is NOT cached: the next waiter runs its own initialiser, as an `Err` propagated before any `set`
+    /// did. A `false` decision is cached like a `true`. The map lock is held only to fetch or insert the cell, never across an `.await`.
+    async fn decide<F>(&self, capability: &str, init: F) -> anyhow::Result<bool>
+    where
+        F: std::future::Future<Output = anyhow::Result<bool>>,
+    {
+        let cell = {
+            let mut map = self.decided.lock().unwrap_or_else(|e| e.into_inner());
+            map.entry(capability.to_string()).or_default().clone()
+        };
+        cell.get_or_try_init(|| init).await.copied()
     }
 }
 
@@ -1507,15 +1509,8 @@ pub async fn reply_hooks_in_scope(
             continue;
         }
         // D14: THE place a reply guard's scope is decided; the reply phase reads the snapshotted row and never re-evaluates it.
-        let allowed = row_in_scope(row.hook_scope(HookKind::OnTurnReply.hook()), || async {
-            match authz.get(&row.name) {
-                Some(a) => Ok(a),
-                None => {
-                    let a = authorize_capability(deps.policy.as_ref(), ctx, &row.name).await?;
-                    authz.set(&row.name, a);
-                    Ok(a)
-                }
-            }
+        let allowed = row_in_scope(row.hook_scope(HookKind::OnTurnReply.hook()), || {
+            authz.decide(&row.name, authorize_capability(deps.policy.as_ref(), ctx, &row.name))
         })
         .await?;
         if allowed {
@@ -1808,15 +1803,15 @@ async fn run_phase_in(
             match &source {
                 // Authorized once, when the plan was taken (spec 4.1): a revocation mid-turn does not reach a planned row.
                 Payload::TurnReply { .. } => Ok(true),
-                // sequential within a turn, so a miss is decided (and audited) once and then reused
-                Payload::ToolResult { authz, .. } | Payload::ToolCall { authz, .. } => match authz.get(&row.name) {
-                    Some(a) => Ok(a),
-                    None => {
-                        let a = authorize_capability_for(env.policy, subject.principal, subject.channel_instance, &row.name).await?;
-                        authz.set(&row.name, a);
-                        Ok(a)
-                    }
-                },
+                // decided (and audited) once per turn, however many concurrent calls ask: `decide` runs one initialiser at a time
+                Payload::ToolResult { authz, .. } | Payload::ToolCall { authz, .. } => {
+                    authz
+                        .decide(
+                            &row.name,
+                            authorize_capability_for(env.policy, subject.principal, subject.channel_instance, &row.name),
+                        )
+                        .await
+                }
                 _ => authorize_capability_for(env.policy, subject.principal, subject.channel_instance, &row.name).await,
             }
         })
@@ -2097,6 +2092,83 @@ async fn run_phase_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn guard_authz_runs_one_initialiser_for_concurrent_callers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let authz = GuardAuthz::default();
+        let inits = AtomicUsize::new(0);
+        let release = tokio::sync::Semaphore::new(0);
+        let ask = || {
+            authz.decide("ga", async {
+                inits.fetch_add(1, Ordering::SeqCst);
+                release.acquire().await.unwrap().forget();
+                Ok(true)
+            })
+        };
+        // Both callers poll once (the first starts the initialiser, the second waits for it) before the latch opens.
+        let opener = async {
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            release.add_permits(2);
+        };
+        let (a, b, _) = tokio::join!(ask(), ask(), opener);
+        assert!(a.unwrap() && b.unwrap());
+        assert_eq!(inits.load(Ordering::SeqCst), 1, "exactly one initialiser ran for two concurrent callers");
+    }
+
+    #[tokio::test]
+    async fn guard_authz_does_not_cache_an_err() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let authz = GuardAuthz::default();
+        let inits = AtomicUsize::new(0);
+        let first = authz
+            .decide("ga", async {
+                inits.fetch_add(1, Ordering::SeqCst);
+                Err(anyhow::anyhow!("policy down"))
+            })
+            .await;
+        assert!(first.is_err());
+        let second = authz
+            .decide("ga", async {
+                inits.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            })
+            .await;
+        assert!(second.unwrap(), "the next caller retried and succeeded");
+        assert_eq!(inits.load(Ordering::SeqCst), 2);
+        // and now it IS cached
+        let third = authz.decide("ga", async { Err(anyhow::anyhow!("must not run")) }).await;
+        assert!(third.unwrap(), "positive control: a successful decision is memoised");
+    }
+
+    #[tokio::test]
+    async fn guard_authz_caches_a_false_decision() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let authz = GuardAuthz::default();
+        let inits = AtomicUsize::new(0);
+        for _ in 0..3 {
+            let got = authz
+                .decide("ga", async {
+                    inits.fetch_add(1, Ordering::SeqCst);
+                    Ok(false)
+                })
+                .await
+                .unwrap();
+            assert!(!got);
+        }
+        assert_eq!(inits.load(Ordering::SeqCst), 1, "a deny is memoised like an allow");
+    }
+
+    #[tokio::test]
+    async fn guard_authz_is_per_capability() {
+        let authz = GuardAuthz::default();
+        assert!(authz.decide("ga", async { Ok(true) }).await.unwrap());
+        assert!(!authz.decide("gb", async { Ok(false) }).await.unwrap(), "another capability is decided on its own");
+        assert!(authz.decide("ga", async { Err(anyhow::anyhow!("not asked again")) }).await.unwrap());
+        assert!(!authz.decide("gb", async { Err(anyhow::anyhow!("not asked again")) }).await.unwrap());
+    }
 
     #[tokio::test]
     async fn row_in_scope_never_asks_the_grant_for_all_and_follows_it_for_granted() {
@@ -3850,6 +3922,7 @@ mod tests {
         );
         let row = kubeclaw_store::capability::CapabilityRow {
             approval_tools: Vec::new(),
+            parallel_tools: Vec::new(),
             name: "gh".into(),
             endpoint: "http://gh/mcp".into(),
             hooks: vec![],
