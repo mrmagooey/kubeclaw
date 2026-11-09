@@ -2327,7 +2327,7 @@ Shipped: the `kubeclaw.on_tool_call` hook (both spellings), a guard that sees ev
 
 - It also runs on user-mode `/mcp` capability tool calls (`turn_kind: "gateway"`, delivered by the mandatory-hook-coverage cycle); service-mode `/mcp` calls are not guarded.
 - A rewrite is audited even if a later gate (approval, egress) refuses the call.
-- Approval's own 4,000-byte argument ceiling is independent: a large rewrite of a gated tool is refused with the existing "too large to review" text.
+- Approval's own argument ceiling (`KUBECLAW_APPROVAL_MAX_ARGS_BYTES`, default 4,000 bytes) is independent: a large rewrite of a gated tool is refused with the existing "too large to review" text.
 - A guard adds up to the largest guard budget to every tool call it guards.
 - A capability whose input schema does not compile has its arguments, and rewrites, unvalidated.
 
