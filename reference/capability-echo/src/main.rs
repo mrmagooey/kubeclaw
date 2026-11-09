@@ -171,6 +171,10 @@ const FAIL_USER_MESSAGE_NAME: &str = "fail-user-message";
 /// Name of the attachment that makes `on_attachment` consume what it received: no content, `_meta["kubeclaw/consumed"] = true`
 /// (docs/specs/2026-10-29-v2-small-interface-items.md D). A vehicle trigger, like `fail-user-message`.
 const CONSUME_NAME: &str = "consume-me";
+/// Names that make `on_attachment` return `_meta["kubeclaw/retain"]` (docs/specs/2026-11-08-v2-retained-attachment-text.md D15): vehicle
+/// triggers, like `consume-me`. `retain-me` retains `retained <name> <size>`; `retain-big` retains 40 000 characters (past the 24 000 cap).
+const RETAIN_NAME: &str = "retain-me";
+const RETAIN_BIG_NAME: &str = "retain-big";
 /// `on_turn_pre` text trigger: append one `resource_link` block (spec A). Only the user text is matched, and only when the manifest's
 /// `hook_config` opted in with `include_text`.
 const EMIT_LINK: &str = "emit-link";
@@ -397,6 +401,34 @@ fn attachment_sleep(arguments: &Value) -> Option<Duration> {
         .map(Duration::from_secs)
 }
 
+/// The descriptor's `size`; for a block with no `size` the decoded length of its `data` (0 when neither is usable).
+fn descriptor_size(a: &Value) -> u64 {
+    a["size"].as_u64().unwrap_or_else(|| {
+        a["data"].as_str().map_or(0, |d| {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.decode(d).map(|b| b.len() as u64).unwrap_or(0)
+        })
+    })
+}
+
+/// The `_meta["kubeclaw/retain"]` entries for the received attachments named `retain-me` / `retain-big`: one per such attachment, by the
+/// block's own `index` (its position in this call when absent); none for any other name.
+fn retain_entries(atts: &[Value]) -> Vec<Value> {
+    atts.iter()
+        .enumerate()
+        .filter_map(|(i, a)| {
+            let name = a["name"].as_str()?;
+            let index = a["index"].as_u64().unwrap_or(i as u64);
+            let text = match name {
+                RETAIN_NAME => format!("retained {name} {}", descriptor_size(a)),
+                RETAIN_BIG_NAME => "r".repeat(40_000),
+                _ => return None,
+            };
+            Some(json!({"index": index, "text": text}))
+        })
+        .collect()
+}
+
 /// `kubeclaw/on_attachment`: proves real bytes arrived. The first line names the FIRST attachment (mimeType + decoded byte
 /// length), then the count and, per block, `index`, `name` (only when present) and `mimeType`. Nothing image, audio or document in the
 /// call -> empty content. An attachment named `fail-user-message` -> `isError` with `_meta["kubeclaw/user_message"]`.
@@ -442,7 +474,12 @@ fn on_attachment_result(arguments: &Value) -> Value {
             a["mimeType"].as_str().unwrap_or("unknown")
         ));
     }
-    json!({"content": [{"type": "text", "text": text}], "isError": false})
+    let mut result = json!({"content": [{"type": "text", "text": text}], "isError": false});
+    let retain = retain_entries(atts);
+    if !retain.is_empty() {
+        result["_meta"] = json!({"kubeclaw/retain": retain});
+    }
+    result
 }
 
 struct Config {
@@ -755,7 +792,7 @@ fn slash_tools_list() -> Value {
             },
             {
                 "name": "kubeclaw/on_attachment",
-                "description": "Reserved hook (architecture spec S6.3): receives inline attachment content. Triggers: an attachment named `consume-me` is consumed (no content, `_meta[\"kubeclaw/consumed\"]: true`); a block carrying a `handle` is fetched from the gateway during the call and its sha256 reported. Never offered to the model as a callable tool.",
+                "description": "Reserved hook (architecture spec S6.3): receives inline attachment content. Triggers: an attachment named `consume-me` is consumed (no content, `_meta[\"kubeclaw/consumed\"]: true`); an attachment named `retain-me` returns `_meta[\"kubeclaw/retain\"]` with the text `retained <name> <size>` and one named `retain-big` returns 40000 characters (the manifest needs `hook_config.retain` for either to be stored); a block carrying a `handle` is fetched from the gateway during the call and its sha256 reported. Never offered to the model as a callable tool.",
                 "inputSchema": {"type": "object"}
             },
             {
@@ -3289,6 +3326,67 @@ mod tests {
         let plain = att_call("kubeclaw/on_attachment", json!([{"type": "image", "data": b64(b"x"), "mimeType": "image/png", "name": "plain.png"}]));
         assert!(plain["content"][0]["text"].as_str().unwrap().starts_with("echo attachment image/png 1"));
         assert!(plain.get("_meta").is_none());
+    }
+
+    #[test]
+    fn an_attachment_named_retain_me_returns_the_retain_meta() {
+        let r = att_call(
+            "kubeclaw/on_attachment",
+            json!([
+                {"type": "image", "data": b64(b"abc"), "mimeType": "image/png", "name": "plain.png", "index": 0, "size": 3},
+                {"type": "document", "data": b64(b"abcd"), "mimeType": "application/pdf", "name": "retain-me", "index": 3, "size": 77}
+            ]),
+        );
+        assert_eq!(r["_meta"]["kubeclaw/retain"], json!([{"index": 3, "text": "retained retain-me 77"}]), "one entry, by the block's own index, for the named one only");
+        assert!(r["content"][0]["text"].as_str().unwrap().starts_with("echo attachment"), "the usual echo text is kept");
+        // no `size` in the descriptor: the decoded length stands in; no `index`: the position in this call
+        let bare = att_call("kubeclaw.on_attachment", json!([{"type": "image", "data": b64(b"abcde"), "mimeType": "image/png", "name": "retain-me"}]));
+        assert_eq!(bare["_meta"]["kubeclaw/retain"], json!([{"index": 0, "text": "retained retain-me 5"}]));
+        // control: no trigger name, no _meta at all
+        let plain = att_call("kubeclaw/on_attachment", json!([{"type": "image", "data": b64(b"x"), "mimeType": "image/png", "name": "plain.png"}]));
+        assert!(plain.get("_meta").is_none());
+    }
+
+    #[test]
+    fn retain_big_returns_40000_chars() {
+        let r = att_call("kubeclaw/on_attachment", json!([{"type": "document", "data": b64(b"hello"), "mimeType": "text/plain", "name": "retain-big", "index": 1, "size": 5}]));
+        let entries = r["_meta"]["kubeclaw/retain"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["index"], 1);
+        assert_eq!(entries[0]["text"].as_str().unwrap(), "r".repeat(40_000));
+    }
+
+    #[test]
+    fn consume_me_is_unaffected_by_the_retain_triggers() {
+        let r = att_call("kubeclaw/on_attachment", json!([{"type": "image", "data": b64(b"x"), "mimeType": "image/png", "name": "consume-me"}]));
+        assert_eq!(r["_meta"], json!({"kubeclaw/consumed": true}), "consuming adds no retain key");
+        assert_eq!(r["content"], json!([]));
+    }
+
+    #[test]
+    fn the_on_attachment_tool_description_lists_the_retain_names() {
+        let list = tools_list_result();
+        for name in ["kubeclaw/on_attachment", "kubeclaw.on_attachment"] {
+            let d = list["tools"].as_array().unwrap().iter().find(|t| t["name"] == name).unwrap()["description"].as_str().unwrap().to_string();
+            assert!(d.contains("`retain-me`") && d.contains("`retain-big`") && d.contains("consume-me"), "{name}: {d}");
+        }
+    }
+
+    #[tokio::test]
+    async fn retain_me_by_handle_also_retains() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/v1/attachments/att_0123456789ab"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_raw(vec![7u8; 16], "application/pdf"))
+            .mount(&server)
+            .await;
+        let args = json!({"attachments": [
+            {"type": "document", "handle": "att_0123456789ab", "mimeType": "application/pdf", "index": 0, "size": 5767168, "sha256": "a".repeat(64), "name": "retain-me"}
+        ]});
+        let r = on_attachment_by_handle(&embed_state(&server.uri()), Some("TOK".into()), &args).await;
+        assert_eq!(r["isError"], false);
+        assert_eq!(r["_meta"]["kubeclaw/retain"], json!([{"index": 0, "text": "retained retain-me 5767168"}]), "the size is the descriptor's, not the fetched length");
+        assert!(r["content"][0]["text"].as_str().unwrap().contains("fetched-by-hook att_0123456789ab 16"), "the fetch report is kept");
     }
 
     #[test]
