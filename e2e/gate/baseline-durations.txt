@@ -6,13 +6,13 @@
 310.00 identity 6
 295.00 task_complete_hook 9
 286.00 task_progress_output 6
+250.80 retained_attachment_text 5
 231.00 device_identity 10
 209.00 hook_extensions 4
 196.00 workload_identity 8
 193.00 capability_user_credentials 6
 174.00 background_tasks 8
 150.00 schedule_lifecycle 1
-150.00 retained_attachment_text 5
 145.00 small_interface_items 9
 144.10 mandatory_hook_scope 2
 137.00 admin_api_keys 1
