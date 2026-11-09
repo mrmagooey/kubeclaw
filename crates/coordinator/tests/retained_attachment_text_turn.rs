@@ -501,6 +501,8 @@ async fn text_true_returns_the_text_of_a_small_readable_item_and_without_it_the_
     assert!(!wire(&reqs[1]).contains("kubeclaw_document"), "a text read stages no media");
     // bytes-first: the same item without text: true attaches as today, and says text is available
     assert!(!is_error(&reqs[2], "a1") && result_text(&reqs[2], "a1").contains("read in an earlier step"));
+    // the model sees only the label, so the label carries the hint
+    assert!(result_text(&reqs[2], "a1").ends_with(" — retained text available: call again with text: true"), "{}", result_text(&reqs[2], "a1"));
     let saw = guard_saw(&w);
     assert_eq!(saw.len(), 2, "{saw:?}");
     assert!(saw[1].contains("\\\"status\\\":\\\"attached\\\"") && saw[1].contains("retained_text_available\\\":true"), "the attached result says text is available: {}", saw[1]);
@@ -520,6 +522,7 @@ async fn text_true_with_nothing_retained_is_the_fixed_error_not_the_bytes() {
     assert!(!wire(&reqs[1]).contains("kubeclaw_document"), "an explicit text request never falls through to the bytes");
     // control: the same item without text: true does attach, so the probe above can see a document
     assert!(!is_error(&reqs[2], "a1") && result_text(&reqs[2], "a1").contains("read in an earlier step"));
+    assert!(!result_text(&reqs[2], "a1").contains("retained text available"), "control: no hint when nothing is retained");
     assert!(wire(&reqs[2]).contains("kubeclaw_document"));
     // and with nothing retained the attached result does not claim text is available (same guard as the positive test above)
     let saw = guard_saw(&w);
@@ -740,4 +743,21 @@ async fn reads_in_a_group_conversation_return_another_participants_retained_text
     }
     let llm = turn_as(&w, bob, FakeLlm::scripted(vec![read_call("b1", &handle(&sha), false), done()]).with_documents(), "room", "bob reads").await;
     assert_retained(&llm.requests()[1], "b1", "too_large", "ALICES-DERIVED-TEXT");
+}
+
+#[tokio::test]
+async fn a_failed_retained_lookup_does_not_fail_a_bytes_read_but_does_fail_a_text_read() {
+    let w = read_world().await;
+    let sha = seed(&w, "room", "application/pdf", b"%PDF-1.7 degrade", "report.pdf", &[(EX, "TEXT")]).await;
+    let h = handle(&sha);
+    // make only the retained-text lookup fail: the bindings, blobs and manifests stay readable
+    sqlx::query("ALTER TABLE message_attachment RENAME COLUMN retained TO retained_gone").execute(&w.pool).await.unwrap();
+    let llm = turn(&w, FakeLlm::scripted(vec![read_call("b1", &h, false), read_call("t1", &h, true), done()]).with_documents(), "room", "read").await;
+    let reqs = llm.requests();
+    assert!(!is_error(&reqs[1], "b1") && result_text(&reqs[1], "b1").contains("read in an earlier step"), "{}", result_text(&reqs[1], "b1"));
+    assert!(!result_text(&reqs[1], "b1").contains("retained text available"), "degraded: no hint");
+    assert!(wire(&reqs[1]).contains("kubeclaw_document"), "the file still attaches");
+    // the text path must not turn the failure into 'no text'
+    let t = result_text(&reqs[2], "t1");
+    assert!(t != NO_RETAINED_TEXT, "a load failure is never reported as 'no text': {t}");
 }

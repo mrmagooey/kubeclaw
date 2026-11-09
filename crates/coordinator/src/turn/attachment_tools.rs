@@ -22,6 +22,8 @@ pub const TOO_LARGE_TO_READ_TEXT: &str = "attachment_too_large_to_read";
 /// `text: true` on an attachment nothing was (visibly) retained for: an explicit request never falls through to the bytes.
 pub const NO_RETAINED_TEXT: &str = "no_retained_text: no text was retained for this attachment";
 /// Appended (before the closing bracket) to the persisted label of a read.
+/// Appended to the label of a bytes read when visible retained text exists, so the model (which sees only the label) knows.
+const TEXT_AVAILABLE_SUFFIX: &str = " — retained text available: call again with text: true";
 const READ_SUFFIX: &str = " — read in an earlier step]";
 
 /// The text a model gets when it cannot read `mime` natively (A7). The `…` is U+2026.
@@ -184,39 +186,43 @@ impl BuiltinTool for ReadAttachmentBuiltin {
             Err(ResolveError::Ambiguous) => user_bail!(AMBIGUOUS_TEXT),
             Err(ResolveError::Db(e)) => return Err(e),
         };
-        // What a capability retained for this attachment, through the D19 gate; `None` when nothing (visible) was.
-        let parts = retained_for_read(&self.pool, ctx.conversation, &summary.sha256).await?;
         let s = &summary;
         let name = s.name.as_deref().and_then(rich::sanitise_attachment_name);
         let is_image = s.mime.starts_with("image/");
         // Whether the model could read the file natively: the summary's MIME is enough, no bytes needed.
         let readable = if is_image { media.llm.supports_images() } else { media.llm.supports_document(&s.mime) };
-        if text_requested(&arguments) {
-            // An explicit request never falls through to the bytes. `original: "available"` means exactly "asked for with text: true",
-            // whatever the item's size or type; `too_large` and `unreadable` are reserved for the fall-backs below.
-            let Some(p) = &parts else {
-                user_bail!(NO_RETAINED_TEXT);
-            };
-            return retained_reply(media, s, name, "available", p);
-        }
-        if s.size > crate::blob::MAX_ATTACHMENT_BYTES as i64 {
-            let Some(p) = &parts else {
-                user_bail!(TOO_LARGE_TO_READ_TEXT);
-            };
-            return retained_reply(media, s, name, "too_large", p);
+        let too_large = s.size > crate::blob::MAX_ATTACHMENT_BYTES as i64;
+        let wants_text = text_requested(&arguments);
+        if wants_text || too_large || !readable {
+            // A text path: what a capability retained, through the D19 gate. A manifest load failure is an Err, never "no text".
+            let parts = retained_for_read(&self.pool, ctx.conversation, &s.sha256).await?;
+            if wants_text {
+                // An explicit request never falls through to the bytes. `original: "available"` means exactly "asked for with
+                // text: true", whatever the item's size or type.
+                let Some(p) = &parts else {
+                    user_bail!(NO_RETAINED_TEXT);
+                };
+                return retained_reply(media, s, name, "available", p);
+            }
+            if too_large {
+                let Some(p) = &parts else {
+                    user_bail!(TOO_LARGE_TO_READ_TEXT);
+                };
+                return retained_reply(media, s, name, "too_large", p);
+            }
+            if let Some(p) = &parts {
+                // Visible text and an unreadable type: no need to fetch the bytes.
+                return retained_reply(media, s, name, "unreadable", p);
+            }
         }
         // Only a normal-size item's bytes are ever loaded, by the summary's own (instance, sha); a blob erased meanwhile is not found.
-        // The fetch stays before the `unreadable` refusal, which keeps today's error precedence when there is no retained text.
         let Some(bytes) =
             kubeclaw_store::attachment::fetch_blob_bytes(&self.pool, &summary.channel_instance_id, &summary.sha256).await?
         else {
             user_bail!(NOT_FOUND_TEXT);
         };
         if !readable {
-            let Some(p) = &parts else {
-                user_bail!(cannot_read_text(&s.mime));
-            };
-            return retained_reply(media, s, name, "unreadable", p);
+            user_bail!(cannot_read_text(&s.mime));
         }
         let staged = if is_image {
             media.rich.add_attachment_image(media.tool_use_id, &s.mime, &bytes)
@@ -226,16 +232,27 @@ impl BuiltinTool for ReadAttachmentBuiltin {
         if !staged {
             user_bail!(TOO_LARGE_TEXT);
         }
+        // The lookup here only annotates a read that already succeeded, so its failure must not fail the read.
+        let has_text = match retained_for_read(&self.pool, ctx.conversation, &s.sha256).await {
+            Ok(p) => p.is_some(),
+            Err(e) => {
+                tracing::warn!(error = %e, "read_attachment: retained-text lookup failed; reading without the hint");
+                false
+            }
+        };
+        let mut label = read_label(&s.sha256, name.as_deref(), &s.mime, s.size);
+        if has_text {
+            label.push_str(TEXT_AVAILABLE_SUFFIX);
+        }
         let mut attached = serde_json::json!({
             "handle": s.handle,
             "name": name,
             "mime": s.mime,
             "size": s.size,
             "status": "attached",
-            "label": read_label(&s.sha256, name.as_deref(), &s.mime, s.size),
+            "label": label,
         });
-        if parts.is_some() {
-            // Live only: `persisted_label` replaces the stored row with the label.
+        if has_text {
             attached["retained_text_available"] = serde_json::json!(true);
         }
         Ok(attached)
