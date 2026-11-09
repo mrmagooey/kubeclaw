@@ -7,6 +7,8 @@
 // Requires a cluster from `cd e2e && ./cluster-up.sh` built from this branch (coordinator + migration 0052; the echo
 // capability and `tool-http-get:e2e`) and `--test-threads=1`. Expiry is integration-only; this suite asserts the default
 // text `in 120 seconds` (KUBECLAW_APPROVAL_TIMEOUT_SECONDS unset on the cluster).
+// The cluster's coordinator runs KUBECLAW_APPROVAL_MAX_ARGS_BYTES=8000 (e2e/manifests/kustomization.yaml); the default-4000
+// boundary is integration-only.
 //
 // A registry tool is flagged with a direct UPDATE of `tool_manifest.requires_approval`: the admin API refuses the
 // `:e2e`-tagged image the fixture tool carries, so `registry put tool` cannot round-trip it. A Drop guard resets the flag
@@ -321,6 +323,54 @@ fn capability_path() -> Result<()> {
     .parse()
     .context("audit count")?;
     ensure!(any == 0, "an ungated tool must leave no approval audit row of any reason, found {any}");
+    Ok(())
+}
+
+/// Sends `CALL_TOOL:echo__echo` with `n` `a` characters as the text argument. The canonical arguments are
+/// `{"text":"<n a's>"}`, i.e. n + 11 bytes: 6011 for n = 6000 (under the cluster's 8000), 9011 for n = 9000 (over it).
+/// fake-llm splits the directive at the second `:` and parses the rest as JSON, so a long string needs no escaping.
+fn long_echo_call(n: usize) -> String {
+    format!("CALL_TOOL:echo__echo:{{\"text\":\"{}\"}}", "a".repeat(n))
+}
+
+#[test]
+fn a_long_gated_call_under_the_raised_ceiling_is_prompted_and_runs() -> Result<()> {
+    ensure_control_plane()?;
+    let env = Env::start("approval-long", "approval-long-user", Opts { echo_capabilities: true, ..Opts::default() })?;
+    let conv = unique("ap-conv");
+    let run = "a".repeat(6000);
+
+    let h = env.bg(&conv, &long_echo_call(6000));
+    let (prompt, _) = env.wait_prompt("echo__echo", 0)?;
+    ensure!(prompt.contains(&run), "the prompt does not carry the full 6000-character run: {prompt:?}");
+    let code = approval_prompt_code(&prompt);
+    ensure!(code.len() == 6, "no code in the prompt: {prompt:?}");
+    let reply = env.command(NATIVE_USER, &conv, &format!("/approve {code}"))?;
+    ensure!(reply.contains("Approved."), "approve reply: {reply:?}");
+    let out = join(h)?;
+    ensure!(out.contains(&run), "the echoed run is missing from the final reply: {out:?}");
+    Ok(())
+}
+
+#[test]
+fn a_gated_call_over_the_raised_ceiling_is_refused_without_a_prompt() -> Result<()> {
+    ensure_control_plane()?;
+    let ch = "approval-toolong";
+    let env = Env::start(ch, "approval-toolong-user", Opts { echo_capabilities: true, ..Opts::default() })?;
+    let conv = unique("ap-conv");
+    let hw = audit_high_water()?;
+    let before = env.prompts("echo__echo")?;
+
+    let reply = env.adapter.say(NATIVE_USER, &conv, &long_echo_call(9000), &unique("ap-key"))?;
+    ensure!(env.prompts("echo__echo")? == before, "an over-ceiling call must not prompt; final event: {reply:?}");
+    let refused = psql_scalar(&format!(
+        "SELECT count(*) FROM message m JOIN conversation c ON c.id = m.conversation_id \
+         WHERE c.channel_instance_id = '{ch}' AND c.conversation_ref = '{conv}' \
+         AND m.content::text LIKE '%This tool call needs approval but its arguments are too large to review.%'"
+    ))?;
+    ensure!(refused != "0", "no tool row carries the too-large refusal; final event: {reply:?}");
+    let n = audit_count(hw, "echo__echo", "args_too_large", "deny")?;
+    ensure!(n == 1, "expected exactly one args_too_large/deny audit row, found {n}; final event: {reply:?}");
     Ok(())
 }
 

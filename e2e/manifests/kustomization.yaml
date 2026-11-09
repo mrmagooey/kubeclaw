@@ -53,6 +53,12 @@ patches:
         value:
           name: KUBECLAW_GATEWAY_CHAT_MODELS
           value: "fake-chat-1,fake-chat-fail"
+      # docs/specs/2026-11-09-v2-approval-args-ceiling.md: e2e/tests/tool_approval.rs exercises a raised ceiling (default stays 4000; that boundary is integration-only).
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_APPROVAL_MAX_ARGS_BYTES
+          value: "8000"
       - op: add
         path: /spec/template/spec/containers/0/env/-
         value:
