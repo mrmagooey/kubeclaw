@@ -3863,6 +3863,94 @@ async fn capability_by_handle_is_validated_per_hook_and_round_trips() {
     }
 }
 
+/// A started admin server with a logged-in capability admin; the four retain tests below share this setup.
+async fn retain_env() -> (PgPool, kubeclaw_test_support::Guard, std::net::SocketAddr, reqwest::Client, String) {
+    let (pool, g) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:capabilities").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    (pool, g, addr, client, token)
+}
+
+/// `capability_json(name)` with `hooks` and `hook_config` replaced.
+fn retain_body(name: &str, hooks: serde_json::Value, hook_config: serde_json::Value) -> serde_json::Value {
+    let mut v = capability_json(name, &[]);
+    v["hooks"] = hooks;
+    v["hook_config"] = hook_config;
+    v
+}
+
+#[tokio::test]
+async fn put_accepts_retain_on_on_attachment_and_get_returns_it() {
+    let (pool, _g, addr, client, token) = retain_env().await;
+    let url = format!("http://{addr}/admin/registry/capabilities/echo");
+    // the first PUT creates the capability (201); the second replaces it (200); both spellings are accepted and stored as written
+    for (spelling, want) in [("kubeclaw.on_attachment", 201), ("kubeclaw/on_attachment", 200)] {
+        let body = retain_body("echo", serde_json::json!([spelling]), serde_json::json!({spelling: {"retain": true}}));
+        let r = client.put(&url).bearer_auth(&token).json(&body).send().await.unwrap();
+        assert_eq!(r.status(), want, "{spelling}");
+        let stored: serde_json::Value = sqlx::query_scalar("SELECT hook_config FROM capability_manifest WHERE name = 'echo'").fetch_one(&pool).await.unwrap();
+        assert_eq!(stored[spelling]["retain"], true, "{spelling}");
+        let got: serde_json::Value = client.get(&url).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
+        assert_eq!(got["hook_config"][spelling]["retain"], true, "GET returns it: {got}");
+    }
+    // retain false is accepted too, and stored
+    let body = retain_body("echo", serde_json::json!(["kubeclaw.on_attachment"]), serde_json::json!({"kubeclaw.on_attachment": {"retain": false}}));
+    assert_eq!(client.put(&url).bearer_auth(&token).json(&body).send().await.unwrap().status(), 200);
+}
+
+#[tokio::test]
+async fn put_refuses_retain_on_another_hook_with_the_exact_text() {
+    let (_pool, _g, addr, client, token) = retain_env().await;
+    let url = format!("http://{addr}/admin/registry/capabilities/echo");
+    let body = retain_body("echo", serde_json::json!(["kubeclaw.on_turn_pre"]), serde_json::json!({"kubeclaw.on_turn_pre": {"retain": true}}));
+    let r = client.put(&url).bearer_auth(&token).json(&body).send().await.unwrap();
+    assert_eq!(r.status(), 400);
+    let text = r.text().await.unwrap();
+    assert!(text.contains("hook_config retain is only allowed on kubeclaw.on_attachment, not kubeclaw.on_turn_pre"), "{text}");
+    // control: the same body on on_attachment is accepted, so the 400 above is the hook rule and nothing else
+    let ok = retain_body("echo", serde_json::json!(["kubeclaw.on_attachment"]), serde_json::json!({"kubeclaw.on_attachment": {"retain": true}}));
+    assert_eq!(client.put(&url).bearer_auth(&token).json(&ok).send().await.unwrap().status(), 201);
+}
+
+#[tokio::test]
+async fn put_refuses_a_non_boolean_retain() {
+    let (_pool, _g, addr, client, token) = retain_env().await;
+    let url = format!("http://{addr}/admin/registry/capabilities/echo");
+    for bad in [serde_json::json!("yes"), serde_json::json!(1), serde_json::json!(null)] {
+        let body = retain_body("echo", serde_json::json!(["kubeclaw.on_attachment"]), serde_json::json!({"kubeclaw.on_attachment": {"retain": bad.clone()}}));
+        assert_eq!(client.put(&url).bearer_auth(&token).json(&body).send().await.unwrap().status(), 400, "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn a_put_that_turns_retain_on_logs_the_widening_once() {
+    let log = shared_log_buf();
+    let (_pool, _g, addr, client, token) = retain_env().await;
+    let put = |retain: bool, spelling: &'static str| {
+        let body = retain_body("rtw", serde_json::json!([spelling]), serde_json::json!({spelling: {"retain": retain}}));
+        client.put(format!("http://{addr}/admin/registry/capabilities/rtw")).bearer_auth(&token).json(&body).send()
+    };
+    let count = |log: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>| {
+        String::from_utf8_lossy(&log.lock().unwrap())
+            .lines()
+            .filter(|l| l.contains("admin registry hook retain widened") && l.contains("name=rtw"))
+            .count()
+    };
+    assert_eq!(put(true, "kubeclaw.on_attachment").await.unwrap().status(), 201);
+    assert_eq!(count(&log), 1, "positive control: newly on is logged");
+    assert_eq!(put(true, "kubeclaw.on_attachment").await.unwrap().status(), 200);
+    assert_eq!(count(&log), 1, "an unchanged re-PUT is not an event");
+    assert_eq!(put(true, "kubeclaw/on_attachment").await.unwrap().status(), 200);
+    assert_eq!(count(&log), 1, "a respelling is not an event");
+    assert_eq!(put(false, "kubeclaw.on_attachment").await.unwrap().status(), 200);
+    assert_eq!(count(&log), 1, "narrowing is not an event");
+    assert_eq!(put(true, "kubeclaw.on_attachment").await.unwrap().status(), 200);
+    assert_eq!(count(&log), 2, "turning it on again is");
+}
+
 /// Tool approval (spec 3.1/3.2): the flag and the list round-trip through PUT/GET, GET is explicit when absent, and a
 /// reserved hook name in `approval_tools` is a 400.
 #[tokio::test]

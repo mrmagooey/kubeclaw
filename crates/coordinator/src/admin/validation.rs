@@ -290,6 +290,20 @@ pub fn widened_by_handle(
         .collect()
 }
 
+/// `[OnAttachment]` when `new` turns `retain` on where `old` had it off or absent (a new capability has no `old`). The write widens
+/// (the capability starts having text it derives stored in the database); turning it off or leaving it on is not an event.
+pub fn widened_retain(
+    old: Option<&std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>>,
+    new: &std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>,
+) -> Vec<kubeclaw_store::hook_names::HookKind> {
+    use kubeclaw_store::hook_config::retain_for;
+    use kubeclaw_store::hook_names::HookKind;
+    [HookKind::OnAttachment]
+        .into_iter()
+        .filter(|&k| retain_for(new, k) && !old.is_some_and(|o| retain_for(o, k)))
+        .collect()
+}
+
 /// `[OnTaskComplete]` when `new` turns `include_result` on where `old` had it off or absent (a new capability has no `old`). Disclosure
 /// only widens; turning it off or leaving it on is not an event.
 pub fn widened_include_result(
@@ -758,7 +772,7 @@ pub fn user_credentials_errors(names: &[String]) -> Vec<String> {
 /// five turn-path hooks (pre, post, attachment, tool_result, reply) and `on_task_complete`; `include_result` only on
 /// `on_task_complete`; `on_error` (open|closed) only on `on_turn_pre`,
 /// `on_turn_reply` and `on_tool_result`; `include_content` only on `on_tool_result`; `include_metadata` only on `on_turn_post`; `by_handle` only on
-/// `on_attachment`; `mime` only on `on_attachment`, each entry `type/*` or `type/subtype` (lowercase, no whitespace, no
+/// `on_attachment`; `retain` only on `on_attachment`; `mime` only on `on_attachment`, each entry `type/*` or `type/subtype` (lowercase, no whitespace, no
 /// parameters, not `*/*`); `scope` (`granted`|`all`) only on the four guard hooks (`on_turn_pre`, `on_turn_reply`, `on_tool_result`,
 /// `on_tool_call`). Duplicate MIME entries are accepted (see `dedupe_hook_mime`).
 pub fn hook_config_errors(
@@ -888,6 +902,13 @@ pub fn hook_config_errors(
         if c.by_handle.is_some() && kind != HookKind::OnAttachment {
             errs.push(format!(
                 "hook_config by_handle is only allowed on {}, not {}",
+                HookKind::OnAttachment.dotted(),
+                kind.dotted()
+            ));
+        }
+        if c.retain.is_some() && kind != HookKind::OnAttachment {
+            errs.push(format!(
+                "hook_config retain is only allowed on {}, not {}",
                 HookKind::OnAttachment.dotted(),
                 kind.dotted()
             ));
@@ -1022,6 +1043,60 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn retain_is_only_allowed_on_on_attachment_with_the_exact_text() {
+        for key in [
+            "kubeclaw.on_turn_pre",
+            "kubeclaw.on_tool_result",
+            "kubeclaw.on_task_complete",
+            "kubeclaw.on_turn_post",
+            "kubeclaw.on_turn_reply",
+            "kubeclaw.on_tool_call",
+            "kubeclaw.on_principal_erased",
+        ] {
+            // present means refused, even `false`
+            for value in [serde_json::json!(true), serde_json::json!(false)] {
+                let errs = hook_config_errors(&hooks(&[key]), &hc(serde_json::json!({ key: {"retain": value} })));
+                let want = format!("hook_config retain is only allowed on kubeclaw.on_attachment, not {key}");
+                assert!(errs.iter().any(|e| e == &want), "{key} {value}: wanted {want:?} in {errs:?}");
+            }
+        }
+        for key in ["kubeclaw.on_attachment", "kubeclaw/on_attachment"] {
+            assert_eq!(
+                hook_config_errors(&hooks(&[key]), &hc(serde_json::json!({ key: {"retain": true} }))),
+                Vec::<String>::new(),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn retain_non_boolean_is_a_schema_error() {
+        use kubeclaw_store::hook_config::HookConfig;
+        for bad in [serde_json::json!("yes"), serde_json::json!(1), serde_json::json!([true]), serde_json::json!({})] {
+            assert!(serde_json::from_value::<HookConfig>(serde_json::json!({"retain": bad.clone()})).is_err(), "{bad}");
+        }
+        assert!(serde_json::from_value::<HookConfig>(serde_json::json!({"retain": true})).is_ok(), "control");
+    }
+
+    #[test]
+    fn widened_retain_only_when_newly_on() {
+        use kubeclaw_store::hook_names::HookKind::OnAttachment as A;
+        let on = hc(serde_json::json!({"kubeclaw.on_attachment": {"retain": true}}));
+        let on_slash = hc(serde_json::json!({"kubeclaw/on_attachment": {"retain": true}}));
+        let off = hc(serde_json::json!({"kubeclaw.on_attachment": {"retain": false}}));
+        let bare = hc(serde_json::json!({"kubeclaw.on_attachment": {"budget_secs": 5}}));
+        let none = hc(serde_json::json!({}));
+        assert_eq!(widened_retain(None, &on), vec![A]);
+        assert_eq!(widened_retain(Some(&none), &on), vec![A]);
+        assert_eq!(widened_retain(Some(&bare), &on), vec![A]);
+        assert_eq!(widened_retain(Some(&off), &on), vec![A]);
+        assert!(widened_retain(Some(&on), &on).is_empty());
+        assert!(widened_retain(Some(&on), &on_slash).is_empty(), "respelled, still on");
+        assert!(widened_retain(Some(&on), &off).is_empty(), "narrowing is not an event");
+        assert!(widened_retain(None, &off).is_empty() && widened_retain(None, &none).is_empty());
     }
 
     #[test]
