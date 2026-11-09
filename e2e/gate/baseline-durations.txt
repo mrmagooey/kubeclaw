@@ -12,6 +12,7 @@
 193.00 capability_user_credentials 6
 174.00 background_tasks 8
 150.00 schedule_lifecycle 1
+150.00 retained_attachment_text 5
 145.00 small_interface_items 9
 144.10 mandatory_hook_scope 2
 137.00 admin_api_keys 1
