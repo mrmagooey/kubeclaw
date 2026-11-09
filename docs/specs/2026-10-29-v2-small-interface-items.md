@@ -518,3 +518,5 @@ The first draft raised these questions; the coordinator ruled on each (2026-10-2
 13. **`FakeLlm`.** Accepted: only `reference/fake-llm` needs a directive.
 
 C14, C15 and C16 are accepted as written.
+
+> **Amended 2026-11-08** (`docs/specs/2026-11-08-v2-retained-attachment-text.md`): text an `on_attachment` hook returns in `_meta["kubeclaw/retain"]`, for a capability whose `hook_config.retain` is true, IS now stored with the attachment (`message_attachment.retained`, migration `0065`) and returned by `kubeclaw/read_attachment`; where this document says hook-derived text is not kept, that now holds for injected text only.

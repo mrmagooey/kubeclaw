@@ -119,3 +119,5 @@ provider that declares it can read them, or to a capability that opted in.
   - a small PDF with no document hook: fake-llm replies "saw document application/pdf <bytes>";
   - two ~5 MiB documents to the echo capability with an `application/*` filter: the static size text.
 - Docs: a pin file `e2e/tests/docs_document_followups.rs`. Run every `e2e/tests/docs_*.rs`.
+
+> **Amended 2026-11-08** (`docs/specs/2026-11-08-v2-retained-attachment-text.md`): text an `on_attachment` hook returns in `_meta["kubeclaw/retain"]`, for a capability whose `hook_config.retain` is true, IS now stored with the attachment (`message_attachment.retained`, migration `0065`) and returned by `kubeclaw/read_attachment`; where this document says hook-derived text is not kept, that now holds for injected text only.

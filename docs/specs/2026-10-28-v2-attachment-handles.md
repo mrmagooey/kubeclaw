@@ -304,3 +304,5 @@ The built-in `read_attachment` and `list_attachments` calls are audited by the e
 - **Model-copied handles.** A model can mistype a handle; `attachment_not_found` is the result and `list_attachments` is the recovery.
 - **`needs_workspace` unchanged.** A Job that needs an older attachment must declare `uses.attachments` and fetch it; the
   workspace frame does not include earlier turns.
+
+> **Amended 2026-11-08** (`docs/specs/2026-11-08-v2-retained-attachment-text.md`): text an `on_attachment` hook returns in `_meta["kubeclaw/retain"]`, for a capability whose `hook_config.retain` is true, IS now stored with the attachment (`message_attachment.retained`, migration `0065`) and returned by `kubeclaw/read_attachment`; where this document says hook-derived text is not kept, that now holds for injected text only.

@@ -46,3 +46,4 @@ docs_task_progress_output
 docs_task_join
 docs_conversation_context
 docs_parallel_tool_calls
+docs_retained_attachment_text

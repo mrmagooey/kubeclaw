@@ -258,3 +258,5 @@ One entry under `[0.1.0]`, "Added": inbound document attachments (the eight type
 per-kind coverage, the refusal text), noting the upgrade effect: a deployed `on_attachment` hook whose `hook_config.mime` filter
 is `text/*` or `application/*` starts receiving documents when the coordinator is upgraded, while an absent filter keeps meaning
 images and audio only. It also notes that the reference `capability-echo` now answers documents.
+
+> **Amended 2026-11-08** (`docs/specs/2026-11-08-v2-retained-attachment-text.md`): text an `on_attachment` hook returns in `_meta["kubeclaw/retain"]`, for a capability whose `hook_config.retain` is true, IS now stored with the attachment (`message_attachment.retained`, migration `0065`) and returned by `kubeclaw/read_attachment`; where this document says hook-derived text is not kept, that now holds for injected text only.
