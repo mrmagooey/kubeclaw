@@ -112,9 +112,14 @@ async fn user_rows(pool: &PgPool) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM message WHERE role = 'user'").fetch_one(pool).await.unwrap()
 }
 
-/// The formatted log lines that mention `needle` (a capability name unique to the test: the log buffer is shared by every test of the binary).
+/// The formatted log lines that mention the capability `needle` as a whole name: the log buffer is shared by every test of the binary, and
+/// a name that is a prefix of another (`rt-audio`, `rt-audio2`) must not match it, so an occurrence only counts when the next character
+/// cannot continue a name.
 fn log_lines(log: &Arc<Mutex<Vec<u8>>>, needle: &str) -> Vec<String> {
-    String::from_utf8_lossy(&log.lock().unwrap()).lines().filter(|l| l.contains(needle)).map(str::to_string).collect()
+    let whole_name = |l: &str| {
+        l.match_indices(needle).any(|(at, _)| !l[at + needle.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'))
+    };
+    String::from_utf8_lossy(&log.lock().unwrap()).lines().filter(|l| whole_name(l)).map(str::to_string).collect()
 }
 
 fn opted_in() -> Value {
@@ -211,7 +216,10 @@ async fn assert_refused_and_nothing_stored(w: &W, log: &Arc<Mutex<Vec<u8>>>, who
     assert_eq!((user_rows(&w.pool).await, bindings(&w.pool).await), (0, vec![]), "no user row, no binding, no text");
     let lines = log_lines(log, who);
     assert!(!lines.is_empty(), "the capture must hold a line for {who} (the turn ran), or the absence check below is vacuous");
-    assert!(lines.iter().all(|l| !l.contains("retained text stored") && !l.contains("SECRET-REFUSED")), "{who}: {lines:?}");
+    assert!(lines.iter().all(|l| !l.contains("retained text stored")), "{who}: {lines:?}");
+    // the whole buffer, not only this capability's lines: the text must be nowhere
+    let all = String::from_utf8_lossy(&log.lock().unwrap()).to_string();
+    assert!(!all.contains("SECRET-REFUSED"), "the retained text is in no log line");
 }
 
 fn refused_retain() -> Option<Value> {
@@ -259,6 +267,21 @@ async fn uncovered_audio_stores_nothing() {
     say(&w, "c1", "listen", vec![a]).await.unwrap();
     assert!(w.sink.last_end().error.is_some());
     assert_refused_and_nothing_stored(&w, &log, "rt-audio").await;
+}
+
+#[tokio::test]
+async fn a_guard_deny_after_retaining_stores_nothing() {
+    let log = shared_log_buf();
+    // rt-gret retains for the image; rt-guard (a separate on_turn_pre capability) then denies the turn, after retained_for_row ran
+    let fake = peek_cap()
+        .with_endpoint_answer(&ep("rt-gret"), ATT, ok(text("caption")), refused_retain())
+        .with_endpoint_answer(&ep("rt-guard"), "kubeclaw.on_turn_pre", ok(json!([])), Some(json!({"kubeclaw/verdict": "deny"})));
+    let guard = Cap { name: "rt-guard", hooks: &["kubeclaw.on_turn_pre"], hook_config: json!({}) };
+    let w = world(FakeLlm::scripted(vec![done()]), &[cap("rt-gret", opted_in()), guard], fake).await;
+    let a = store_blob(&w.pool, "image/png", b"\x89PNG\r\n\x1a\n-rt-gret", "photo.png").await;
+    say(&w, "c1", "look", vec![a]).await.unwrap();
+    assert!(w.sink.last_end().error.is_some(), "the guard denied the turn");
+    assert_refused_and_nothing_stored(&w, &log, "rt-gret").await;
 }
 
 #[tokio::test]
