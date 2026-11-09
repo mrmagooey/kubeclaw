@@ -2355,6 +2355,7 @@ async fn persist_user_row(
             attachment_shas: &shas,
             native_identity: ctx.native_identity.as_deref(),
             native_message_id: ctx.native_message_id.as_deref(),
+            retained: &[],
         },
     )
     .await;

@@ -191,6 +191,37 @@ pub async fn list(pool: &PgPool, conversation: ConversationId, limit: i64) -> an
         .collect())
 }
 
+/// The text capabilities retained for each of `shas` in `conversation` (docs/specs/2026-11-08-v2-retained-attachment-text.md D10, 7.1):
+/// per sha, the parts of the NEWEST binding in this conversation that has any (`ma.ord DESC` breaks a tie inside one message). A sha
+/// with no such binding is absent from the map; text bound only to another conversation is invisible, like the bytes. The caller applies
+/// the read-time gate (D19); this function only reads.
+pub async fn retained_for_shas(
+    pool: &PgPool,
+    conversation: ConversationId,
+    shas: &[String],
+) -> anyhow::Result<std::collections::HashMap<String, Vec<crate::attachment::RetainedPart>>> {
+    if shas.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(
+        "SELECT DISTINCT ON (ma.sha256) ma.sha256, ma.retained \
+         FROM message_attachment ma JOIN message m ON m.id = ma.message_id \
+         WHERE m.conversation_id = $1 AND ma.sha256 = ANY($2) AND ma.retained IS NOT NULL \
+         ORDER BY ma.sha256, m.created_at DESC, m.id DESC, ma.ord DESC",
+    )
+    .bind(conversation.0)
+    .bind(shas)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(sha, value)| {
+            let parts = crate::attachment::retained_from_db(&value);
+            (!parts.is_empty()).then_some((sha, parts))
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

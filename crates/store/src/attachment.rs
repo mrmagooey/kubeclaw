@@ -14,6 +14,41 @@ pub struct BlobRow {
     pub size: i64,
 }
 
+/// One capability's retained text for one attachment (docs/specs/2026-11-08-v2-retained-attachment-text.md D1, D5): stored in
+/// `message_attachment.retained` as an array of `{by, text}` in capability-name order.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RetainedPart {
+    pub by: String,
+    pub text: String,
+}
+
+/// The retained parts for the attachment at `ord`, the position in the sha list given to [`bind_attachments_retained`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetainedText {
+    pub ord: usize,
+    pub parts: Vec<RetainedPart>,
+}
+
+/// The tolerant reader of `message_attachment.retained` (the lenient-readers convention of `hook_config_from_db`): a non-array is
+/// empty and a member that is not an object with string `by` and `text` is skipped, each with a `warn` that never carries the value.
+/// The writer ([`bind_attachments_retained`]) never produces anything else.
+pub fn retained_from_db(value: &serde_json::Value) -> Vec<RetainedPart> {
+    let Some(items) = value.as_array() else {
+        tracing::warn!("stored message_attachment.retained is not an array; read as empty");
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| match (item["by"].as_str(), item["text"].as_str()) {
+            (Some(by), Some(text)) => Some(RetainedPart { by: by.to_string(), text: text.to_string() }),
+            _ => {
+                tracing::warn!("stored message_attachment.retained has a member without string by/text; skipped");
+                None
+            }
+        })
+        .collect()
+}
+
 /// A3/A5: computes nothing itself -- `mime`/`size`/`sha256`/`bytes` are
 /// already the server's own measurements by the time this is called
 /// (`crates/coordinator/src/blob.rs`'s streaming reader). Dedupes on
@@ -216,6 +251,24 @@ pub async fn bind_attachments(
     channel_instance_id: &str,
     sha256_list: &[String],
 ) -> anyhow::Result<()> {
+    bind_attachments_retained(tx, message_id, channel_instance_id, sha256_list, &[]).await
+}
+
+/// [`bind_attachments`] plus the text hooks retained for some of the attachments (docs/specs/2026-11-08-v2-retained-attachment-text.md
+/// D11, 6 step 4): each [`RetainedText`] whose `ord` matches a position of `sha256_list` is written to that binding's `retained` column
+/// by the SAME insert, in the caller's transaction; every other binding stores NULL. A `RetainedText` whose `ord` is not below the
+/// list length is ignored with a `warn` (it cannot happen through the turn loop), and one with no parts stores NULL; neither is an
+/// error. Blob locking, `ord` and the `BlobGone` outcome are exactly those of `bind_attachments`.
+pub async fn bind_attachments_retained(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    message_id: i64,
+    channel_instance_id: &str,
+    sha256_list: &[String],
+    retained: &[RetainedText],
+) -> anyhow::Result<()> {
+    for r in retained.iter().filter(|r| r.ord >= sha256_list.len()) {
+        tracing::warn!(ord = r.ord, attachments = sha256_list.len(), "retained text for an ord past the attachment list; ignored");
+    }
     let mut lock_order: Vec<&str> = sha256_list.iter().map(String::as_str).collect();
     lock_order.sort_unstable();
     lock_order.dedup();
@@ -233,14 +286,20 @@ pub async fn bind_attachments(
     }
 
     for (ord, sha256) in sha256_list.iter().enumerate() {
+        let text: Option<serde_json::Value> = retained
+            .iter()
+            .find(|r| r.ord == ord && !r.parts.is_empty())
+            .map(|r| serde_json::to_value(&r.parts))
+            .transpose()?;
         sqlx::query(
-            "INSERT INTO message_attachment (message_id, channel_instance_id, sha256, ord) \
-             VALUES ($1, $2, $3, $4)",
+            "INSERT INTO message_attachment (message_id, channel_instance_id, sha256, ord, retained) \
+             VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(message_id)
         .bind(channel_instance_id)
         .bind(sha256)
         .bind(ord as i32)
+        .bind(text)
         .execute(&mut **tx)
         .await?;
     }
@@ -421,4 +480,44 @@ pub async fn sweep_orphaned_blobs(pool: &PgPool) -> anyhow::Result<u64> {
     .execute(pool)
     .await?;
     Ok(result.rows_affected())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn retained_from_db_is_tolerant() {
+        assert!(retained_from_db(&json!(null)).is_empty());
+        assert!(retained_from_db(&json!({"by": "a", "text": "t"})).is_empty(), "an object is not an array");
+        assert!(retained_from_db(&json!("text")).is_empty());
+        let got = retained_from_db(&json!([
+            {"by": "a", "text": "one"},
+            {"by": "b"},
+            {"text": "x"},
+            {"by": 1, "text": "x"},
+            "junk",
+            {"by": "c", "text": 5},
+            {"by": "d", "text": "two", "extra": true}
+        ]));
+        assert_eq!(
+            got,
+            vec![
+                RetainedPart { by: "a".into(), text: "one".into() },
+                RetainedPart { by: "d".into(), text: "two".into() },
+            ]
+        );
+        let ordered = retained_from_db(&json!([{"by": "z", "text": "1"}, {"by": "a", "text": "2"}]));
+        assert_eq!(ordered.iter().map(|p| p.by.as_str()).collect::<Vec<_>>(), ["z", "a"], "stored order is kept, never re-sorted");
+    }
+
+    #[test]
+    fn a_part_round_trips_through_json() {
+        let parts = vec![RetainedPart { by: "x".into(), text: "t".into() }];
+        let v = serde_json::to_value(&parts).unwrap();
+        assert_eq!(v, json!([{"by": "x", "text": "t"}]));
+        assert_eq!(retained_from_db(&v), parts);
+    }
 }

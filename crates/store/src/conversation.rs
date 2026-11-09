@@ -545,6 +545,7 @@ pub async fn append_user_message_with_attachments(
             attachment_shas,
             native_identity,
             native_message_id: None,
+            retained: &[],
         },
     )
     .await
@@ -564,6 +565,9 @@ pub struct NewUserRow<'a> {
     /// Stored only when [`valid_native_message_id`] (else NULL, the row is still stored); matched against `pending_retraction` only
     /// when `conversation_ref` is also [`valid_retraction_ref`] (an invalid ref can never have a pending row).
     pub native_message_id: Option<&'a str>,
+    /// The text `on_attachment` hooks retained for some of the attachments, by `ord` (docs/specs/2026-11-08-v2-retained-attachment-text.md
+    /// D11): written by the same insert that binds the attachment, in this transaction. Empty for a plain-text row.
+    pub retained: &'a [crate::attachment::RetainedText],
 }
 
 /// Appends the user row in ONE transaction and returns its id. With a valid native id AND a valid ref the transaction first takes
@@ -621,7 +625,7 @@ pub async fn append_user_row(pool: &PgPool, row: NewUserRow<'_>) -> anyhow::Resu
     .await?;
     if !row.attachment_shas.is_empty() {
         // not wrapped in `.context(..)`: a `BlobGone` must still downcast at the caller
-        crate::attachment::bind_attachments(&mut tx, id, row.instance, row.attachment_shas).await?;
+        crate::attachment::bind_attachments_retained(&mut tx, id, row.instance, row.attachment_shas, row.retained).await?;
     }
     if matched {
         tombstone_row(&mut tx, row.instance, conv, id).await?;

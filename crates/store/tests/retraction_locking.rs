@@ -29,6 +29,7 @@ async fn persist(pool: &PgPool, conv: ConversationId, text: &str, nid: Option<&s
             attachment_shas: &[],
             native_identity: None,
             native_message_id: nid,
+            retained: &[],
         },
     )
     .await
@@ -174,6 +175,10 @@ async fn persist_matching_pending_vs_a_share_locker_on_a_shared_blob_does_not_de
     let p = pool.clone();
     let content = serde_json::json!([{"type": "text", "text": "see"}, {"type": "kubeclaw_attachment", "sha256": s, "mime": "image/png", "size": 3}]);
     let shas = vec![s.clone()];
+    let retained = vec![kubeclaw_store::attachment::RetainedText {
+        ord: 0,
+        parts: vec![kubeclaw_store::attachment::RetainedPart { by: "ex".into(), text: "populated, then tombstoned".into() }],
+    }];
     let a = tokio::spawn(async move {
         append_user_row(
             &p,
@@ -185,6 +190,7 @@ async fn persist_matching_pending_vs_a_share_locker_on_a_shared_blob_does_not_de
                 attachment_shas: &shas,
                 native_identity: None,
                 native_message_id: Some("n1"),
+                retained: &retained,
             },
         )
         .await
