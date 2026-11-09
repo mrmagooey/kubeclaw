@@ -55,7 +55,7 @@ Non-goals (recorded in sections 13 and 14):
 | D3 | A malformed value is ignored per entry, never an error: a non-array drops the whole value, a bad entry (not an object, `index` not a non-negative integer, `index` not one the hook received, `text` not a string) drops that entry, good entries stay. Each drop is a `tracing::warn!` naming the capability and the reason, never the text. |
 | D4 | Opt-in: `hook_config.retain`, exactly JSON `true`, on `kubeclaw/on_attachment` only (either spelling of the key). PUT rejects a non-boolean (schema) and any other hook (semantic check), and logs `admin registry hook retain widened` when a PUT newly turns it on. Without the opt-in the value is ignored with a `debug` log. Removing the opt-in later stops new retention and, through D19, reads. |
 | D5 | Several capabilities retaining the same item keep one part each, in capability-name order. At read time the surviving parts are joined, each headed `[retained by <capability>]`. |
-| D6 | `RETAIN_MAX_CHARS = 24_000` characters per item, counted over the sum of the stored parts' text (not the read-time headers, not the JSON envelope). Over the cap, parts are kept whole in name order until the budget runs out, the part where it runs out is cut at a char boundary, later parts are dropped, and the marker `\n[… N chars not retained …]` (U+2026, `N` the exact number of cut characters in decimal) is appended to the last kept part. The marker is not counted against the cap. One `warn` names the capability, the index and `N`. |
+| D6 | `RETAIN_MAX_CHARS = 24_000` characters per item, counted over the sum of the stored parts' text (not the read-time headers, not the JSON envelope). Over the cap, parts are kept whole in name order until the budget runs out, the part where it runs out is cut at a char boundary, later parts are dropped, and the marker `\n[… N chars not retained …]` (U+2026, `N` the exact number of cut characters in decimal) is appended to the last kept part. The marker is not counted against the cap. One `warn` (worded `retained text cut`) names the capability owning the last kept part, the index and `N`. |
 | D7 | Text hygiene: strip U+0000 only (Postgres JSONB and TEXT cannot hold it), keep everything else verbatim. A part whose text is empty after that is not stored. |
 | D8 | `read_attachment` stays bytes-first: a small readable item behaves exactly as today. Retained text is returned only when (a) the bytes path would refuse, a blob over 5 MiB (`original: "too_large"`) or a MIME the provider cannot read (`original: "unreadable"`), or (b) the call passes `"text": true` (`original: "available"`). When the model reads bytes and retained text exists, the existing `attached` result gains `"retained_text_available": true` (live only, never persisted: `persisted_label` already replaces the row with the label). |
 | D9 | A retained-text result is `{handle, name, mime, size, status: "retained_text", original, retained_by, text}` with `isError` false. `persisted_label` rewrites only `"attached"`, so this result is stored verbatim as an ordinary tool row, passes `on_tool_result` guards, and is subject to render capping, `read_message` paging, compaction and summarisation like any tool result. It takes one of the turn's `MAX_ATTACHMENT_READS_PER_TURN` (4) read slots, shared with media reads, through a new `TurnRichState` method (section 7.4). The fifth read of any kind returns the existing `attachment_too_large_for_this_turn`. |
@@ -65,7 +65,7 @@ Non-goals (recorded in sections 13 and 14):
 | D13 | Retraction, erase and GC rely on D1, with tests. Text already copied into a tool row (a `retained_text` read) or into a summary is not recalled: the existing best-effort rule of `docs/specs/2026-10-30-v2-conversation-context.md` D15, documented. Retracting one send of a file does not remove text retained under an earlier send of the same file in the same conversation (D10); INSTALL says so. |
 | D14 | Discoverability: `list_attachments` items gain `retained: bool`, true when at least one part passes D19. The tool descriptions gain the sentence about retained text. The label format is unchanged (strings pinned across many tests and docs). |
 | D15 | Vehicle: capability-echo returns `_meta["kubeclaw/retain"]` for an attachment named `retain-me` and a 40_000-character text for `retain-big` (section 10). |
-| D16 | Observability: one `tracing::info!` per stored item with the capabilities, the index, the character count and whether it was truncated; never the text, no audit row (the hook call is already audited). |
+| D16 | Observability: after the user row is persisted, one `tracing::info!` per stored item with the capabilities, the index, the character count and whether it was truncated; never the text, no audit row (the hook call is already audited). |
 | D17 | Schema: `hook-result.schema.json` `_meta.properties["kubeclaw/retain"]`, `manifest-capability.schema.json` `hook_config.retain`, `read_attachment`'s input schema gains `text`. Drift pins as for the other `_meta` keys. |
 | D18 | Docs: named in section 11. A docs pin `docs_retained_attachment_text` (no cluster). |
 | D19 | Read-time gate, applied to every part by both `read_attachment` and `list_attachments`: a part is returned only if its capability is currently registered, still declares `kubeclaw/on_attachment`, and that row still has `hook_config.retain` exactly `true`, read from a fresh `load_all_capability_manifests(pool)` at call time inside the builtin (the builtins hold a `PgPool`; there is no per-turn manifest set in them). Failing parts are skipped; if none survives, retained text is absent. Rows are not deleted, so re-registering restores reads; erase and retraction stay the deletion paths. Reads do not recheck `hook_scope` or the invoke grant. |
@@ -107,7 +107,7 @@ pub retain: Option<bool>,
 ### 4.2 The record carries the opt-in
 
 `HookRecord` (`turn/hooks.rs`) gains `pub retain: bool`, set where `run_phase_in` builds the record (the `HookRecord { .. }` at the
-"Declared spelling" site, ~line 1987) from the snapshotted row: `kind == HookKind::OnAttachment && row.hook_retain(kind.hook())`.
+"Declared spelling" site, ~line 1987) from the snapshotted row: `row.hook_retain(kubeclaw_store::hook_names::HookKind::OnAttachment)`. `hook_retain` already answers true only for `on_attachment`, so there is no separate `kind ==` test.
 The record built on the fail-closed policy path (~line 1640) and every test constructor take `retain: false`. Capturing it at call
 time (not at persist time) means a revocation between the hook call and the user-row insert cannot store text for a row that was
 opted in when called and is not now, and cannot lose text for one that was; the call-time snapshot is the authority for writes.
@@ -137,6 +137,11 @@ beside the existing "consumed ignored on this hook" line (`kind != HookKind::OnA
 
 `retained_texts` is pure apart from logging.
 
+Retained text rides the hook's own response, so it counts against the transport ceiling `capability::MAX_RESPONSE_BYTES` (1 MiB,
+`crates/coordinator/src/capability/mod.rs:199`, enforced in `capability/mcp.rs`), together with the injected `content`. An oversized
+hook response fails the turn, because `on_attachment` is fail-closed; retention is no exception. Hook authors should send only what
+they intend to keep (the author guide says so, section 11).
+
 ### 4.4 The cap
 
 ```rust
@@ -150,7 +155,7 @@ parts are walked in order with the remaining budget: a part that fits is kept wh
 remaining budget (which can be zero only if the previous part used it all, in which case the marker goes on that previous part and
 this part is dropped); every later part is dropped. `N = total - RETAIN_MAX_CHARS` counts every dropped character. The marker
 `\n[… N chars not retained …]` is appended to the last kept part. Stored text is therefore at most `RETAIN_MAX_CHARS` plus the
-marker. A `warn` names the capability whose part was cut, the index and `N`.
+marker. A `warn` worded `retained text cut` names the capability that owns the last kept part (the one carrying the marker), the index and `N`.
 
 ## 5. Data model and migration
 
@@ -182,12 +187,20 @@ string `by` and `text` is skipped, each with a `warn` (the lenient-readers conve
 
 ## 6. Write path
 
-1. `run_turn_body` declares `let mut retained: Vec<RetainedText> = Vec::new();` beside `consumed_shas`. Inside the
-   `if !owned_blobs.is_empty()` block, after every refusal check (the audio check, the unhandled large item, the document
-   decisions, `native_documents_fit`) and next to `injected_context.extend(attachment_injected)`, it fills it:
-   `retained_texts(&records)`, each index's parts through `cap_retained`, one `RetainedText { ord: index, parts }` per index in
-   ascending order, one `info` line per stored item (D16). The records and their `received` indices exist only inside that block,
-   which is why the value is hoisted.
+1. `run_turn_body` declares `let mut retained: Vec<RetainedText> = Vec::new();` and a small `retained_summary: Vec<RetainedLog>`
+   (capabilities, index, character count, truncated) beside `consumed_shas`. Inside the `if !owned_blobs.is_empty()` block, after
+   every refusal check (the audio check, the unhandled large item, the document decisions, `native_documents_fit`) and next to
+   `injected_context.extend(attachment_injected)`, it fills them: `retained_texts(&records)`, each index's parts through
+   `cap_retained`, one `RetainedText { ord: index, parts }` per index in ascending order. The records and their `received` indices
+   exist only inside that block, which is why the values are hoisted. `cap_retained`'s cut `warn` is emitted at this merge time and
+   reads `retained text cut` (capability, index, `N`), since nothing is stored yet. The per-item `info` line of D16 (`retained text
+   stored`) is emitted only after `persist_user_row` returns `Ok`, from `retained_summary`, so a turn refused between the merge and
+   the insert (an `on_turn_pre` deny, a quota or insert failure) logs no "stored" line.
+   With attachments `user_message` is always `Some`: the only caller that passes attachments is the channel path,
+   `run_turn(deps, ctx, Some(m.text), m.attachments)` (`crates/coordinator/src/channel/mod.rs:2221`; the other callers pass
+   `Vec::new()`), so the persist skip at `match &user_message { Some(text) => .., None => None }` (`turn/mod.rs`, "The user row is
+   persisted only now") cannot drop `retained`. If a future caller ever passed attachments with `None`, no user row would exist, hence
+   no binding to hold text, and dropping `retained` would be harmless; the code does not special-case it.
 2. `persist_user_row` gains a `retained: &[RetainedText]` argument and passes it as `NewUserRow.retained`. Its content and
    sha-list construction is factored into a pure `user_row_content(text, owned_blobs, names) -> (Value, Vec<String>)` so the
    `index == ord` mapping (D12) is testable without a database. The call site at "The user row is persisted only now" passes
@@ -248,7 +261,7 @@ read from the same fresh load.
 Input schema gains `"text": {"type": "boolean", "description": "Return the text a capability retained for this attachment instead of the file."}`;
 only JSON `true` counts, any other value is read as absent. The description gains: "If a capability retained text for the
 attachment, that text is returned when the file itself cannot be read (too large, or a type this model cannot read) or when you
-pass text: true. A text read counts toward the four reads per turn."
+pass text: true (`original` then says "available"). A text read counts toward the four reads per turn."
 
 Flow, replacing the body of `call_with_media` (every step not named is unchanged):
 
@@ -256,7 +269,9 @@ Flow, replacing the body of `call_with_media` (every step not named is unchanged
 2. `parts = visible_parts(retained_for_shas(conversation, [summary.sha256]))`, `None` when empty.
 3. Compute `too_large = summary.size > MAX_ATTACHMENT_BYTES`, and `unreadable` from the summary's MIME (image: `!llm.supports_images()`,
    else `!llm.supports_document(mime)`), which needs no bytes.
-4. `text == true`: with parts, return the retained result with `original: "available"`; without parts, a new fixed error
+4. `text == true`: with parts, return the retained result with `original: "available"` (this value means exactly "explicitly requested
+   with `text: true`", also for an item that is over 5 MiB or unreadable; `too_large` and `unreadable` are reserved for the fall-back
+   cases of steps 5 and 6); without parts, a new fixed error
    `no_retained_text: no text was retained for this attachment` (an explicit request never falls through to the bytes).
 5. `too_large`: with parts, the retained result with `original: "too_large"`; without, `TOO_LARGE_TO_READ_TEXT` as today.
 6. Otherwise fetch the bytes as today (a blob erased meanwhile is `NOT_FOUND_TEXT`); then if `unreadable`: with parts, the retained
@@ -319,7 +334,8 @@ capability retained text for each".
 
 ## 8. Errors
 
-Retention never fails a turn and never changes the `on_attachment` failure policy.
+Retain-specific handling never fails a turn and never changes the `on_attachment` failure policy. (A hook whose response is refused for
+other reasons, including the transport ceiling below, fails the turn as `on_attachment` always has.)
 - A malformed or unopted `kubeclaw/retain` value is ignored with a `warn` or `debug` (4.3). The hook's injected answer still reaches
   the turn.
 - A text over the cap is cut with a marker and a `warn` (4.4); it is not an error and not a refusal.
@@ -357,9 +373,11 @@ Retention never fails a turn and never changes the `on_attachment` failure polic
 ## 10. Test vehicles
 
 `reference/capability-echo/src/main.rs`, `on_attachment_result` (beside `CONSUME_NAME`, `consume-me`):
-- an attachment named `retain-me`: the normal echo text, plus `_meta["kubeclaw/retain"] = [{"index": <its index>, "text":
-  "retained <name> <size>"}]`, where `size` is the descriptor's `size`;
-- an attachment named `retain-big`: the same, with `text` equal to `"r".repeat(40_000)`;
+- the result's `_meta["kubeclaw/retain"]` holds one entry per received attachment whose `name` is `retain-me` or `retain-big`, each
+  with its own `index`; other attachments get none. A `retain-me` entry's `text` is `retained <name> <size>`, where `size` is the
+  descriptor's `size` (a change from the design's `<len>`, which was ambiguous between bytes and characters); a `retain-big` entry's
+  `text` is `"r".repeat(40_000)`;
+- `consume-me` is unchanged and does not retain; combining the two triggers is not in the vehicle;
 - both work in the inline mode and in `on_attachment_by_handle` (the large-item path), because the trigger is read from the
   descriptor `name` that both paths carry;
 - the tool description of the hook (the string near "Triggers: an attachment named `consume-me` is consumed ...") lists the two
@@ -381,7 +399,8 @@ new claim is pinned in the new docs test.
     `_meta[\"kubeclaw/retain\"]` is the exception: it is stored with the attachment."
   - "The hook results are not persisted with the conversation" (~L1781) becomes "... , except text you retain (see "Retaining text
     for later turns")."
-  - "Handling an attachment without describing it" (consumed) gains that retain works with consume;
+  - "Handling an attachment without describing it" (consumed) gains that retain works with consume; and, in the retain paragraph, that retained text counts against the 1 MiB response ceiling and an
+    oversized hook response fails the turn (`on_attachment` is fail-closed): send only what you intend to keep;
   - 5e "Attachment handles" (~L712-729): `read_attachment` semantics (`text: true`, the three `original` values, `retained_by`, the
     four-read counter, `retained_text_available`), and that a >5 MiB item is readable only as retained text;
   - L1467 retraction paragraph: the retained copy is deleted with the message, and a resend caveat.
@@ -410,7 +429,7 @@ new claim is pinned in the new docs test.
   ```
   The `_meta` description enumerating semantics gains the key. The schema is documentation and a pinned contract; runtime reading
   stays lenient (4.3).
-- Amendment notes (a dated "Amended 2026-11-08" line, not a rewrite) in the specs that say the text is never kept:
+- Amendment notes (a dated "Amended 2026-11-08" line, not a rewrite), added wherever a spec states that hook text is not kept; at least:
   `2026-10-23-v2-document-followups.md` 4.3 ("neither is any hook text"), `2026-10-22-v2-inbound-documents.md` 6.3,
   `2026-10-19-v2-attachment-hook-contract.md` section 8, `2026-10-28-v2-attachment-handles.md` A3, A5, A7, A11,
   `2026-10-29-v2-small-interface-items.md` C6, `2026-10-30-v2-conversation-context.md` D15.
@@ -492,6 +511,9 @@ Integration (real Postgres via `kubeclaw_test_support`):
   - `the_newest_binding_without_text_falls_back_to_an_older_one_that_has_text` (the D10 spec-time pin: `lookup` still reports the
     newest binding's name and size, `retained_for_shas` returns the older text);
   - `retained_text_in_another_conversation_is_invisible`;
+  - `migration_0065_adds_the_nullable_column_with_no_default` (`crates/store/tests/retained_attachment_text.rs`, mirroring
+    `migration_0064_adds_both_columns_with_the_documented_defaults` in `parallel_tool_calls.rs`: `information_schema.columns` shows
+    `retained`, `jsonb`, nullable, no default);
   - `rows_that_predate_migration_0065_read_no_text` (insert by raw SQL naming no new column).
 - Store erasure, `conversation_erase.rs`, `message_retraction.rs`, `retraction_locking.rs`, `principal_erase.rs`:
   - `erasing_a_conversation_removes_retained_text` (the column is gone with the rows; a second conversation holding the same blob
@@ -500,8 +522,9 @@ Integration (real Postgres via `kubeclaw_test_support`):
   - `retracting_a_message_removes_its_retained_text` (`tombstone_row`; the binding rows are gone, `retained_for_shas` is empty);
   - `a_message_stored_already_retracted_keeps_no_text` (`append_user_row` with a matching `pending_retraction` and retained parts);
   - `retraction_of_a_resend_leaves_text_retained_under_the_earlier_send` (D13 accepted limit pinned);
-  - `blob_gc_after_the_last_binding_leaves_no_text` (`delete_unreferenced_blobs` after a tombstone: no binding, no text, no blob;
-    and `sweep_orphaned_blobs` never removes a blob whose binding carries text);
+  - `blob_gc_after_the_last_binding_leaves_no_text` (`delete_unreferenced_blobs` is `pub(crate)`, so the test goes through the public
+    `retract_message`, which calls it: after the retraction no binding, no text and no blob remain; and a second blob whose binding
+    carries text is not removed by the public `sweep_orphaned_blobs`);
   - `retraction_locking` still passes with `retained` populated (lock order unchanged).
 - Coordinator, `crates/coordinator/tests/capability_hooks.rs` (hook level) and `read_attachment_turn.rs` (turn level), fake LLM
   and fake capabilities:
@@ -517,6 +540,8 @@ Integration (real Postgres via `kubeclaw_test_support`):
   - `read_attachment_returns_retained_text_for_a_large_item` (`original: "too_large"`, `retained_by`, `text` headed), and the same
     call before retention (a control turn without the opt-in) is `attachment_too_large_to_read`;
   - `read_attachment_returns_retained_text_for_an_unreadable_mime` (`original: "unreadable"`; with no text, `cannot_read_text`);
+  - `text_true_on_a_too_large_item_reports_original_available` (a >5 MiB item with retained text read with `text: true`:
+    `original` is `"available"`, not `"too_large"`; the same for an unreadable MIME);
   - `text_true_returns_the_text_of_a_small_readable_item` (`original: "available"`, no media staged) and
     `a_small_readable_item_without_text_true_still_attaches_and_reports_retained_text_available`;
   - `text_true_with_nothing_retained_is_the_fixed_error_not_the_bytes`;
@@ -551,8 +576,16 @@ with the large-attachment ceiling, capability-echo registered with `by_handle` a
     turn 2 sends `CALL_TOOL:kubeclaw/read_attachment:{"handle":…}`; the reply contains `retained_text`, `too_large` and
     `retained retain-me <size>` where `read_attachment_refuses_a_large_handle_by_size` today sees
     `attachment_too_large_to_read`;
-  - `retain_big_is_truncated_with_the_marker`: a `retain-big` item, `text: true`; the text ends with `\n[… 16000 chars not retained …]`
-    and contains 24_000 retained characters;
+  - `retain_big_is_truncated_with_the_marker`: a `text/plain` document named `retain-big` (inline: a document of a few bytes is
+    far below 5 MiB), the echo registered with `hook_config` `{"kubeclaw.on_attachment": {"mime": ["text/plain"], "retain": true}}`
+    (a document reaches a hook only through an explicit `mime` entry; the value mirrors `attachment_hook_contract.rs`'s
+    `{"kubeclaw.on_attachment": {"mime": ["audio/*"]}}`); turn 2 sends `CALL_TOOL:kubeclaw/read_attachment:{"handle":…,"text":true}`.
+    fake-llm replies `tool result received: <JSON>` (`reference/fake-llm/src/lib.rs`, "tool result received"), so the marker reaches the
+    test inside a JSON string, newline escaped as `\n`. The assertions are on `[… 16000 chars not retained …]` (no newline) and on
+    the escaped form `\n[… 16000 chars not retained …]`, plus the `original":"available"` fragment, and that the reply holds 24_000 `r`
+    characters. The e2e coordinator uses the default `KUBECLAW_CONTEXT_WINDOW_TOKENS` of 200000 (no override in the e2e cluster
+    configuration; INSTALL.md env table), so `render_budget_chars` is 200000 / 8 * 4 = 100_000 characters and the 24_000-character
+    result is not elided; the reply the test sees is the live tool result in any case, not a rendered history row;
   - `an_unopted_capability_retains_nothing`: the same upload without `retain`; turn 2 is `attachment_too_large_to_read`;
   - `de_opting_the_capability_hides_the_text`: store, then re-PUT the capability without `retain`; the same read is refused again.
 - `e2e/tests/docs_retained_attachment_text.rs` (no cluster): the section 11 sentences are pinned on each doc named there
@@ -614,7 +647,7 @@ None yet.
 |---|---|---|---|
 | C1 | D19: a capability must be "registered, enabled" | `capability_manifest` has no enabled flag (no migration adds one; only the runtime health breaker exists, which is not a registry fact) | "Registered" means the row exists and still declares the hook; "enabled" is dropped. The breaker is not consulted (7.2) |
 | C2 | `retained_texts(&records, &rows)` takes the manifest rows | `run_phase_in` loads the rows and drops them; `run_turn_body` holds only the `HookRecord`s | `HookRecord` gains `retain: bool`, set from the snapshotted row at call time; `retained_texts(&records)` (4.2, 4.3) |
-| C3 | D11: thread the text through `bind_attachments` | `bind_attachments` has eight callers (`conversation.rs`, `task.rs`, `task_group.rs`, `attachment.rs`, tests); only the user-row append needs text | New `bind_attachments_retained`; `bind_attachments` delegates with `&[]` (6) |
+| C3 | D11: thread the text through `bind_attachments` | `bind_attachments` has four production callers (`conversation.rs:624`, `task.rs:1227`, `task_group.rs:382`, `attachment.rs:356`) plus tests; only the user-row append needs text | New `bind_attachments_retained`; `bind_attachments` delegates with `&[]` (6) |
 | C4 | D12: `persist_user_row` mapping is testable | The content and sha construction is inline in an `async fn` that needs a database | Factored into a pure `user_row_content` (6) |
 | C5 | The records are available at `persist_user_row` | `records` and the descriptor indices live inside the `if !owned_blobs.is_empty()` block; `persist_user_row` runs after `on_turn_pre` | The result is hoisted into `retained`, filled at the end of that block, after every refusal (6) |
 | C6 | D10': `m.created_at DESC, m.id DESC` is a total order | Two bindings of one blob in the same message share both keys | A trailing `ma.ord DESC` is added; the first two keys are verbatim (D10, 7.1) |
@@ -624,4 +657,7 @@ None yet.
 | C10 | D18: GC removes text | Blob GC only collects blobs with no binding, so it never meets text; text leaves with the binding on erase and tombstone | Tests pin that a tombstone-then-GC leaves nothing and that the sweep never collects a blob whose binding carries text (12) |
 | C11 | D6'/D8': "marker appended to the part that was cut" for several parts | When the budget is spent exactly at a part boundary no part is "the one that was cut" | The marker goes on the last kept part; later parts are dropped and counted in `N` (4.4) |
 | C12 | D19 note: "ReadAttachmentBuiltin and ListAttachmentsBuiltin hold a PgPool" | True for both (`ReadAttachmentBuiltin::new(pool)`, `ListAttachmentsBuiltin::new(pool)`) | Used as written (7.2) |
+| C14 | D8' leaves open what `text: true` does with nothing retained | An explicit request must never fall back to the bytes | The fixed error `no_retained_text: no text was retained for this attachment` (7.3 step 4, 8) |
+| C15 | D3/D5 do not say what a repeated `index` from one capability means | Two parts for one (capability, index) would break the one-part-per-capability rule | Keep the first, `warn` `duplicate_index` (4.3 rule 5) |
+| C16 | D8' `original: "available"` could be read as "the bytes are readable" | A too-large or unreadable item can also be read with `text: true` | `"available"` means only "explicitly requested with `text: true`", whatever the item's size or type (7.3) |
 | C13 | Migration number 0064 (design text) | 0064 is `0064_parallel_tool_calls.sql` | `0065_retained_attachment_text.sql` |
