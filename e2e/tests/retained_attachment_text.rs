@@ -160,9 +160,9 @@ impl Suite {
         ensure_control_plane()?;
         let _ring = shared_ring();
         // Snapshot BEFORE the restore guard exists and before anything changes, then guard first so a failure below still restores.
+        ensure_large_tier()?;
         let admin = admin_session(ADMIN, ADMIN_PW)?;
         let restore = Restore::snapshot(&admin)?;
-        ensure_large_tier()?;
         if wait_for_deployment("capability-echo", Duration::from_secs(90)) != RolloutOutcome::Ready {
             bail!("HARNESS_BROKEN: deployment/capability-echo never became Ready (is e2e/manifests/capability-echo.yaml applied?)");
         }

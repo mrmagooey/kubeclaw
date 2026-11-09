@@ -2778,6 +2778,17 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_entry_after_nul_strip_still_claims_the_index_and_duplicates_are_ignored() {
+        let got = retained_texts(&[retain_rec(
+            "c",
+            &[0],
+            true,
+            serde_json::json!([entry(0, "\u{0}"), entry(0, "x")]),
+        )]);
+        assert!(got.is_empty(), "the first entry claimed index 0 but was empty; the duplicate is ignored");
+    }
+
+    #[test]
     fn a_record_of_another_phase_carrying_retain_meta_yields_nothing() {
         // run_phase_in sets `retain` from the row for the PHASE's own kind (kind.hook()), so a non-on_attachment record has retain=false
         let value = serde_json::json!([entry(0, "x")]);
@@ -2884,8 +2895,6 @@ mod tests {
         assert_eq!(chars(&got), 24_000 + marker(26_000).chars().count(), "the stored text is the cap plus the marker");
         assert_eq!(got[0].text.chars().take(24_000).collect::<String>(), "x".repeat(24_000));
     }
-
-    /// Drift pin: the schema documents the key the runtime reads, as a boolean.
 
     /// Drift pin: the schema documents the key the runtime reads, as a boolean.
     #[test]

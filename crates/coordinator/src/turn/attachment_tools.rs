@@ -21,9 +21,9 @@ pub const TOO_LARGE_TEXT: &str = "attachment_too_large_for_this_turn";
 pub const TOO_LARGE_TO_READ_TEXT: &str = "attachment_too_large_to_read";
 /// `text: true` on an attachment nothing was (visibly) retained for: an explicit request never falls through to the bytes.
 pub const NO_RETAINED_TEXT: &str = "no_retained_text: no text was retained for this attachment";
-/// Appended (before the closing bracket) to the persisted label of a read.
 /// Appended to the label of a bytes read when visible retained text exists, so the model (which sees only the label) knows.
 const TEXT_AVAILABLE_SUFFIX: &str = " — retained text available: call again with text: true";
+/// Appended (before the closing bracket) to the persisted label of a read.
 const READ_SUFFIX: &str = " — read in an earlier step]";
 
 /// The text a model gets when it cannot read `mime` natively (A7). The `…` is U+2026.
