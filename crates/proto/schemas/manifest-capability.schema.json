@@ -49,6 +49,7 @@
           "include_metadata": { "type": "boolean", "description": "on_turn_post only: send the turn's tool and usage metadata (names, outcomes, durations, token counts; never arguments, results or text) to the hook." },
           "include_result": { "type": "boolean", "description": "on_task_complete only: send the finished task's result text (at most 16,000 characters) to the hook. Checked at PUT by hook_config_errors." },
           "by_handle": { "type": "boolean", "description": "on_attachment only: also send attachments above 5 MiB, as a handle without data, so the capability fetches them from GET /v1/attachments/:handle. Checked at PUT by hook_config_errors." },
+          "retain": { "type": "boolean", "description": "on_attachment only: store the text this hook returns in _meta[\"kubeclaw/retain\"], per attachment, so kubeclaw/read_attachment can return it on a later turn (at most 24000 characters per attachment). Checked at PUT by hook_config_errors." },
           "scope": { "type": "string", "enum": ["granted", "all"], "description": "on_turn_pre, on_tool_result, on_turn_reply and on_tool_call only: \"granted\" (default) runs the guard for principals holding invoke capability:<name> under the channel ceiling; \"all\" runs it for every principal, including the anonymous principal and unverified-channel senders. Setting, changing or removing an \"all\" hook (or replacing or deleting a capability that has one) needs admin:roles as well as admin:capabilities. Checked at PUT by hook_config_errors." }
         }
       }
