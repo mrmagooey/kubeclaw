@@ -4103,6 +4103,7 @@ mod wire_error_tests {
             meta: None,
             outcome: hooks::HookOutcome::Ok,
             on_error: kubeclaw_store::hook_config::OnError::Closed,
+            retain: false,
         }
     }
 
@@ -4780,6 +4781,7 @@ mod attachment_block_tests {
             meta: Some(serde_json::json!({"kubeclaw/consumed": true})),
             outcome: hooks::HookOutcome::Ok,
             on_error: kubeclaw_store::hook_config::OnError::Closed,
+            retain: false,
         };
         // index 0 consumed; index 1 supported natively; without the flag index 0 would be refused
         let got = native_document_indices(&owned, std::slice::from_ref(&consumed), |m| {

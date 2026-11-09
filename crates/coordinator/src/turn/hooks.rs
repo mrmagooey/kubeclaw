@@ -111,6 +111,10 @@ pub struct HookRecord {
     pub outcome: HookOutcome,
     /// The row's failure policy for this hook (see [`row_policy`]).
     pub on_error: OnError,
+    /// Whether the row had `hook_config.retain` set when it was called (`on_attachment` only; `false` for every other phase). Captured at
+    /// call time, not at persist time, so a revocation between the hook call and the user-row insert cannot store text for a row that
+    /// was opted in when called and is not now, nor lose text for one that was (docs/specs/2026-11-08-v2-retained-attachment-text.md 4.2).
+    pub retain: bool,
 }
 
 /// The `content` of every record that succeeded and has something to say, in record order: what a turn splices into
@@ -216,6 +220,113 @@ pub fn consumed_by(records: &[HookRecord]) -> std::collections::HashSet<usize> {
         }
     }
     out
+}
+
+/// The `_meta` key an `on_attachment` hook returns text under to have it stored with the attachment
+/// (docs/specs/2026-11-08-v2-retained-attachment-text.md D2). Read only for a record whose capability opted in (`HookRecord::retain`).
+pub const RETAIN_META_KEY: &str = "kubeclaw/retain";
+/// The most characters retained per attachment, counted over the sum of the stored parts' text (not the marker, the read-time headers
+/// or the JSON envelope).
+pub const RETAIN_MAX_CHARS: usize = 24_000;
+
+/// One fixed-reason warn per dropped entry: the capability and a reason word, never the text.
+fn retain_entry_warn(capability: &str, reason: &'static str) {
+    tracing::warn!(capability = %capability, reason, "kubeclaw/retain entry ignored");
+}
+
+/// The text the `on_attachment` records retained, by descriptor index (docs/specs/2026-11-08-v2-retained-attachment-text.md 4.3).
+/// Per record, in order: only an `Ok` record is read; the key without the opt-in is ignored at `debug`; the value must be an array
+/// (else one `warn`); each entry must be an object with a non-negative integer `index` the record received and a string `text`
+/// (else a `warn` with a reason word, and the entry is skipped while later entries are still read); the FIRST valid entry for an
+/// index wins and a later one warns `duplicate_index`; NUL characters are removed and an empty result is skipped silently.
+/// `records` arrive in capability-name order (`run_phase_in` sorts the rows), so each index's parts already are.
+pub fn retained_texts(
+    records: &[HookRecord],
+) -> std::collections::BTreeMap<usize, Vec<kubeclaw_store::attachment::RetainedPart>> {
+    let mut out: std::collections::BTreeMap<usize, Vec<kubeclaw_store::attachment::RetainedPart>> = std::collections::BTreeMap::new();
+    for r in records {
+        if r.outcome != HookOutcome::Ok {
+            continue;
+        }
+        let Some(value) = r.meta.as_ref().and_then(|m| m.get(RETAIN_META_KEY)) else {
+            continue;
+        };
+        if !r.retain {
+            tracing::debug!(capability = %r.capability, hook = r.hook, "kubeclaw/retain ignored: hook_config.retain is not set");
+            continue;
+        }
+        let Some(entries) = value.as_array() else {
+            tracing::warn!(capability = %r.capability, "kubeclaw/retain is not an array; ignored");
+            continue;
+        };
+        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for entry in entries {
+            let Some(obj) = entry.as_object() else {
+                retain_entry_warn(&r.capability, "not_an_object");
+                continue;
+            };
+            // `as_u64` is `Some` only for a non-negative JSON integer: a float such as 1.0, a string or a negative number is bad.
+            let Some(index) = obj.get("index").and_then(serde_json::Value::as_u64).and_then(|n| usize::try_from(n).ok()) else {
+                retain_entry_warn(&r.capability, "bad_index");
+                continue;
+            };
+            if !r.received.contains(&index) {
+                retain_entry_warn(&r.capability, "index_not_received");
+                continue;
+            }
+            let Some(text) = obj.get("text").and_then(serde_json::Value::as_str) else {
+                retain_entry_warn(&r.capability, "bad_text");
+                continue;
+            };
+            if !seen.insert(index) {
+                retain_entry_warn(&r.capability, "duplicate_index");
+                continue;
+            }
+            let text: String = text.chars().filter(|c| *c != '\0').collect();
+            if text.is_empty() {
+                continue;
+            }
+            out.entry(index)
+                .or_default()
+                .push(kubeclaw_store::attachment::RetainedPart { by: r.capability.clone(), text });
+        }
+    }
+    out
+}
+
+/// Applies [`RETAIN_MAX_CHARS`] to one item's parts (docs/specs/2026-11-08-v2-retained-attachment-text.md 4.4). Counts `char`s, never bytes,
+/// so a cut cannot split a UTF-8 sequence. At or under the cap the parts come back unchanged with `0`. Over it, the parts are walked in
+/// order against the remaining budget: a part that fits is kept whole, the first part that does not is cut to the remaining budget, every
+/// later part is dropped, and the marker `\n[… N chars not retained …]` (`N` = every dropped character) is appended to the LAST kept part
+/// (when the budget is spent exactly at a part boundary that is the previous part). The marker is not counted against the cap. The second
+/// value is `N`; the caller emits the `retained text cut` warn, since it knows the index.
+pub fn cap_retained(
+    parts: Vec<kubeclaw_store::attachment::RetainedPart>,
+) -> (Vec<kubeclaw_store::attachment::RetainedPart>, usize) {
+    let total: usize = parts.iter().map(|p| p.text.chars().count()).sum();
+    if total <= RETAIN_MAX_CHARS {
+        return (parts, 0);
+    }
+    let cut = total - RETAIN_MAX_CHARS;
+    let mut budget = RETAIN_MAX_CHARS;
+    let mut kept: Vec<kubeclaw_store::attachment::RetainedPart> = Vec::new();
+    for mut p in parts {
+        if budget == 0 {
+            break;
+        }
+        let n = p.text.chars().count();
+        if n > budget {
+            p.text = p.text.chars().take(budget).collect();
+            budget = 0;
+        } else {
+            budget -= n;
+        }
+        kept.push(p);
+    }
+    if let Some(last) = kept.last_mut() {
+        last.text.push_str(&format!("\n[… {cut} chars not retained …]"));
+    }
+    (kept, cut)
 }
 
 /// The item at descriptor `index` is covered: some record that received it returned non-blank text or consumed. Text-or-consume
@@ -1646,6 +1757,7 @@ fn skip_row(
                 meta: None,
                 outcome: HookOutcome::NotCalled,
                 on_error: OnError::Closed,
+                retain: false,
             });
             Ok(())
         }
@@ -1993,6 +2105,8 @@ async fn run_phase_in(
             meta: None,
             outcome: HookOutcome::Ok,
             on_error: p.on_error,
+            // `kind.hook()` is the store kind: true only for an on_attachment phase whose row opted in
+            retain: p.row.hook_retain(kind.hook()),
         };
         // Named error, not a nested `anyhow` context: `anyhow::Error`'s `Display` shows only the outermost message,
         // so the specific failure is folded into this one message.
@@ -2035,6 +2149,15 @@ async fn run_phase_in(
                         {
                             // D: the flag means nothing on these hooks. Never the value, never above debug.
                             tracing::debug!(capability = %name, hook = p.declared, "kubeclaw/consumed ignored on this hook");
+                        }
+                        if kind != HookKind::OnAttachment
+                            && record
+                                .meta
+                                .as_ref()
+                                .is_some_and(|m| m.get(RETAIN_META_KEY).is_some())
+                        {
+                            // Retention exists for on_attachment only. Never the value, never above debug.
+                            tracing::debug!(capability = %name, hook = p.declared, "kubeclaw/retain ignored on this hook");
                         }
                         if !outcome.result.is_error {
                             records.push(record);
@@ -2408,6 +2531,7 @@ mod tests {
             meta: None,
             outcome,
             on_error: OnError::Open,
+            retain: false,
         }
     }
 
@@ -2533,6 +2657,235 @@ mod tests {
             4
         ));
     }
+
+    // ---- retained text (docs/specs/2026-11-08-v2-retained-attachment-text.md 4.3, 4.4) ----
+    //
+    // The log assertions of this feature (the warn per malformed entry, the debug for an unopted value) live in the integration
+    // tests (`crates/coordinator/tests/retained_attachment_text_turn.rs`), which install a capturing subscriber.
+
+    use kubeclaw_store::attachment::RetainedPart;
+
+    fn retain_rec(cap: &str, received: &[usize], retain: bool, value: serde_json::Value) -> HookRecord {
+        HookRecord {
+            received: received.to_vec(),
+            retain,
+            meta: Some(serde_json::json!({ RETAIN_META_KEY: value })),
+            ..rec_meta(cap, "kubeclaw.on_attachment", None, HookOutcome::Ok)
+        }
+    }
+    fn entry(index: usize, text: &str) -> serde_json::Value {
+        serde_json::json!({"index": index, "text": text})
+    }
+    fn part(by: &str, text: &str) -> RetainedPart {
+        RetainedPart { by: by.into(), text: text.into() }
+    }
+
+    #[test]
+    fn a_valid_array_is_read_per_index_in_capability_name_order() {
+        let recs = vec![
+            retain_rec("alpha", &[0, 1], true, serde_json::json!([entry(0, "a0"), entry(1, "a1")])),
+            retain_rec("beta", &[1], true, serde_json::json!([entry(1, "b1")])),
+        ];
+        let got = retained_texts(&recs);
+        assert_eq!(got.keys().copied().collect::<Vec<_>>(), vec![0, 1]);
+        assert_eq!(got[&0], vec![part("alpha", "a0")]);
+        assert_eq!(got[&1], vec![part("alpha", "a1"), part("beta", "b1")], "records arrive in name order; the parts keep it");
+        assert!(retained_texts(&[]).is_empty());
+    }
+
+    #[test]
+    fn no_opt_in_is_ignored() {
+        let value = serde_json::json!([entry(0, "x")]);
+        assert_eq!(retained_texts(&[retain_rec("c", &[0], true, value.clone())]).len(), 1, "positive control: the same value with the opt-in");
+        assert!(retained_texts(&[retain_rec("c", &[0], false, value)]).is_empty());
+        // a record whose _meta lacks the key is silent
+        let silent = HookRecord { retain: true, ..rec_meta("c", "kubeclaw.on_attachment", Some(serde_json::json!({})), HookOutcome::Ok) };
+        assert!(retained_texts(&[silent]).is_empty());
+    }
+
+    #[test]
+    fn a_non_ok_record_is_never_read() {
+        let value = serde_json::json!([entry(0, "x")]);
+        for outcome in [HookOutcome::IsError, HookOutcome::Timeout, HookOutcome::TransportError, HookOutcome::NotCalled] {
+            let r = HookRecord { outcome, ..retain_rec("c", &[0], true, value.clone()) };
+            assert!(retained_texts(&[r]).is_empty(), "{outcome:?}");
+        }
+        assert_eq!(retained_texts(&[retain_rec("c", &[0], true, value)]).len(), 1, "positive control: Ok");
+    }
+
+    #[test]
+    fn a_non_array_value_is_ignored() {
+        for bad in [serde_json::json!("text"), serde_json::json!({"index": 0, "text": "t"}), serde_json::json!(5), serde_json::json!(null), serde_json::json!(true)] {
+            assert!(retained_texts(&[retain_rec("c", &[0], true, bad.clone())]).is_empty(), "{bad}");
+        }
+        assert_eq!(retained_texts(&[retain_rec("c", &[0], true, serde_json::json!([entry(0, "t")]))]).len(), 1, "positive control");
+    }
+
+    #[test]
+    fn malformed_entries_are_ignored_and_good_entries_kept() {
+        let bad = [
+            serde_json::json!("not an object"),
+            serde_json::json!(7),
+            serde_json::json!(null),
+            serde_json::json!([0, "t"]),
+            serde_json::json!({"text": "index missing"}),
+            serde_json::json!({"index": "0", "text": "index is a string"}),
+            serde_json::json!({"index": 0.0, "text": "index is a float"}),
+            serde_json::json!({"index": 1.5, "text": "index is a float"}),
+            serde_json::json!({"index": -1, "text": "index is negative"}),
+            serde_json::json!({"index": 9, "text": "index not received"}),
+            serde_json::json!({"index": 18446744073709551615u64, "text": "index not received"}),
+            serde_json::json!({"index": 0}),
+            serde_json::json!({"index": 0, "text": 5}),
+            serde_json::json!({"index": 0, "text": null}),
+        ];
+        for b in bad {
+            // the bad entry first, a good one after it: the good one survives, and the bad one did not consume the index
+            let got = retained_texts(&[retain_rec("c", &[0], true, serde_json::json!([b.clone(), entry(0, "good")]))]);
+            assert_eq!(got.len(), 1, "{b}");
+            assert_eq!(got[&0], vec![part("c", "good")], "{b}");
+            // and on its own it stores nothing
+            assert!(retained_texts(&[retain_rec("c", &[0], true, serde_json::json!([b.clone()]))]).is_empty(), "{b}");
+        }
+    }
+
+    #[test]
+    fn a_duplicate_index_from_one_capability_keeps_the_first() {
+        let got = retained_texts(&[retain_rec("c", &[0, 1], true, serde_json::json!([entry(0, "first"), entry(1, "other"), entry(0, "second")]))]);
+        assert_eq!(got[&0], vec![part("c", "first")]);
+        assert_eq!(got[&1], vec![part("c", "other")], "another index is unaffected");
+        // two capabilities for one index are NOT duplicates: one part each
+        let two = retained_texts(&[
+            retain_rec("a", &[0], true, serde_json::json!([entry(0, "x")])),
+            retain_rec("b", &[0], true, serde_json::json!([entry(0, "y")])),
+        ]);
+        assert_eq!(two[&0].len(), 2);
+    }
+
+    #[test]
+    fn nul_is_stripped_and_an_empty_result_is_skipped() {
+        let got = retained_texts(&[retain_rec(
+            "c",
+            &[0, 1, 2],
+            true,
+            serde_json::json!([entry(0, "a\u{0}b\u{0}"), entry(1, "\u{0}\u{0}"), entry(2, "")]),
+        )]);
+        assert_eq!(got.keys().copied().collect::<Vec<_>>(), vec![0], "only the entry with text left is stored");
+        assert_eq!(got[&0], vec![part("c", "ab")]);
+        // everything else is kept verbatim: whitespace, newlines, control characters other than NUL
+        let verbatim = retained_texts(&[retain_rec("c", &[0], true, serde_json::json!([entry(0, "  line one\n\tline two \u{7} ")]))]);
+        assert_eq!(verbatim[&0], vec![part("c", "  line one\n\tline two \u{7} ")]);
+    }
+
+    #[test]
+    fn a_record_of_another_phase_carrying_retain_meta_yields_nothing() {
+        // run_phase_in sets `retain` from the row for the PHASE's own kind (kind.hook()), so a non-on_attachment record has retain=false
+        let value = serde_json::json!([entry(0, "x")]);
+        let pre = HookRecord { hook: "kubeclaw.on_turn_pre", ..retain_rec("c", &[0], false, value.clone()) };
+        assert!(retained_texts(&[pre]).is_empty());
+        assert_eq!(retained_texts(&[retain_rec("c", &[0], true, value)]).len(), 1, "positive control: on_attachment with the opt-in");
+    }
+
+    #[test]
+    fn retain_key_constant_matches_the_schema_and_the_runtime_string() {
+        assert_eq!(RETAIN_META_KEY, "kubeclaw/retain");
+        let raw: serde_json::Value =
+            serde_json::from_str(include_str!("../../../proto/schemas/hook-result.schema.json")).unwrap();
+        assert_eq!(raw["properties"]["_meta"]["properties"][RETAIN_META_KEY]["type"], "array");
+        let ok = serde_json::json!({"content": [], "_meta": {RETAIN_META_KEY: [{"index": 0, "text": "t"}]}});
+        kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookResult, &ok).unwrap();
+        let bad = serde_json::json!({"content": [], "_meta": {RETAIN_META_KEY: "t"}});
+        assert!(kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookResult, &bad).is_err(), "documented as an array");
+    }
+
+    fn chars(parts: &[RetainedPart]) -> usize {
+        parts.iter().map(|p| p.text.chars().count()).sum()
+    }
+    fn marker(n: usize) -> String {
+        format!("\n[… {n} chars not retained …]")
+    }
+
+    #[test]
+    fn exactly_24000_chars_is_unchanged_with_no_marker() {
+        assert_eq!(RETAIN_MAX_CHARS, 24_000);
+        let parts = vec![part("a", &"x".repeat(24_000))];
+        let (got, cut) = cap_retained(parts.clone());
+        assert_eq!((got, cut), (parts, 0));
+        // the sum over several parts is what counts
+        let two = vec![part("a", &"x".repeat(12_000)), part("b", &"y".repeat(12_000))];
+        assert_eq!(cap_retained(two.clone()), (two, 0));
+    }
+
+    #[test]
+    fn one_char_over_is_cut_and_marked_with_n_1() {
+        let (got, cut) = cap_retained(vec![part("a", &"x".repeat(24_001))]);
+        assert_eq!(cut, 1);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].text, format!("{}{}", "x".repeat(24_000), marker(1)));
+    }
+
+    #[test]
+    fn the_marker_text_is_exact() {
+        let (got, cut) = cap_retained(vec![part("a", &"r".repeat(40_000))]);
+        assert_eq!(cut, 16_000);
+        assert_eq!(marker(16_000), "\n[… 16000 chars not retained …]");
+        assert_eq!(got[0].text, format!("{}\n[… 16000 chars not retained …]", "r".repeat(24_000)));
+        assert!(got[0].text.contains('…') && !got[0].text.contains("..."), "U+2026, not three dots");
+    }
+
+    #[test]
+    fn a_cut_never_splits_a_multibyte_char() {
+        // 23_999 two-byte chars then a three-byte and a four-byte one: the cut falls between the last two
+        let text = format!("{}€😀", "é".repeat(23_999));
+        assert_eq!(text.chars().count(), 24_001);
+        let (got, cut) = cap_retained(vec![part("a", &text)]);
+        assert_eq!(cut, 1);
+        assert_eq!(got[0].text, format!("{}€{}", "é".repeat(23_999), marker(1)), "the 4-byte char is dropped whole");
+        // the boundary inside a run of four-byte chars
+        let emoji = format!("{}😀😀", "a".repeat(23_999));
+        let (got, cut) = cap_retained(vec![part("a", &emoji)]);
+        assert_eq!(cut, 1);
+        assert_eq!(got[0].text, format!("{}😀{}", "a".repeat(23_999), marker(1)));
+        // byte length is never what is counted: 24_000 four-byte chars are exactly at the cap
+        let all_emoji = "😀".repeat(24_000);
+        assert_eq!(cap_retained(vec![part("a", &all_emoji)]), (vec![part("a", &all_emoji)], 0));
+    }
+
+    #[test]
+    fn earlier_parts_are_kept_whole_and_the_last_is_cut() {
+        let (got, cut) = cap_retained(vec![part("a", &"a".repeat(20_000)), part("b", &"b".repeat(10_000))]);
+        assert_eq!(cut, 6_000, "N counts only the cut characters");
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].text, "a".repeat(20_000), "an earlier part is whole and unmarked");
+        assert_eq!(got[1].text, format!("{}{}", "b".repeat(4_000), marker(6_000)));
+    }
+
+    #[test]
+    fn later_parts_are_dropped_and_counted_in_n() {
+        let (got, cut) = cap_retained(vec![part("a", &"a".repeat(20_000)), part("b", &"b".repeat(5_000)), part("c", &"c".repeat(5_000))]);
+        assert_eq!(cut, 6_000, "1000 of b plus all of c");
+        assert_eq!(got.iter().map(|p| p.by.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(got[1].text, format!("{}{}", "b".repeat(4_000), marker(6_000)));
+    }
+
+    #[test]
+    fn a_budget_spent_exactly_at_a_part_boundary_marks_the_previous_part() {
+        let (got, cut) = cap_retained(vec![part("a", &"a".repeat(10_000)), part("b", &"b".repeat(14_000)), part("c", &"c".repeat(5_000))]);
+        assert_eq!(cut, 5_000);
+        assert_eq!(got.iter().map(|p| p.by.as_str()).collect::<Vec<_>>(), ["a", "b"], "c is dropped whole");
+        assert_eq!(got[0].text, "a".repeat(10_000));
+        assert_eq!(got[1].text, format!("{}{}", "b".repeat(14_000), marker(5_000)), "the marker goes on the last kept part");
+    }
+
+    #[test]
+    fn the_marker_is_not_counted_against_the_cap() {
+        let (got, cut) = cap_retained(vec![part("a", &"x".repeat(50_000))]);
+        assert_eq!(cut, 26_000);
+        assert_eq!(chars(&got), 24_000 + marker(26_000).chars().count(), "the stored text is the cap plus the marker");
+        assert_eq!(got[0].text.chars().take(24_000).collect::<String>(), "x".repeat(24_000));
+    }
+
+    /// Drift pin: the schema documents the key the runtime reads, as a boolean.
 
     /// Drift pin: the schema documents the key the runtime reads, as a boolean.
     #[test]
@@ -2800,6 +3153,7 @@ mod tests {
             meta,
             outcome,
             on_error: OnError::Open,
+            retain: false,
         }
     }
 
@@ -2940,6 +3294,7 @@ mod tests {
             meta,
             outcome,
             on_error,
+            retain: false,
         }
     }
     fn verdict(v: serde_json::Value) -> Option<serde_json::Value> {
@@ -3605,6 +3960,7 @@ mod tests {
             meta,
             outcome,
             on_error,
+            retain: false,
         }
     }
     fn pass_rec(cap: &str) -> HookRecord {
