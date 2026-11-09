@@ -645,7 +645,8 @@ fn log_capability_put(principal: &PrincipalId, m: &CapabilityManifest, outcome: 
         &m.name,
         old_hook_config,
         &m.hook_config,
-    );    log_retain_widening(
+    );
+    log_retain_widening(
         principal,
         "capability",
         &m.name,
