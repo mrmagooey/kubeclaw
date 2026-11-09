@@ -345,3 +345,399 @@ async fn the_retained_ord_is_the_attachments_position_when_a_blob_is_sent_twice(
         vec![(0, None), (1, Some(json!([{"by": "rt-dup", "text": "second copy"}])))]
     );
 }
+
+// ======================================================================= read path
+
+use common::{result_block, tool_call};
+use kubeclaw_coordinator::llm::{CompletionRequest, StreamEvent};
+use kubeclaw_coordinator::turn::attachment_tools::{cannot_read_text, NO_RETAINED_TEXT, TOO_LARGE_TEXT, TOO_LARGE_TO_READ_TEXT};
+use kubeclaw_store::attachment::{RetainedPart, RetainedText};
+
+const DOCX: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+/// The read-path capabilities: names that are neither a prefix nor a suffix of any `rt-` name above, so `log_lines` cannot confuse them.
+const EX: &str = "rd-ex";
+const GD: &str = "rd-gd";
+
+fn handle(sha: &str) -> String {
+    kubeclaw_store::attachment_handle::handle_for(sha)
+}
+
+/// A user row in `conv_ref` that carries `bytes` as one attachment, with `retained` parts for it (none when empty). Returns the sha256.
+async fn seed(w: &W, conv_ref: &str, mime: &str, bytes: &[u8], name: &str, retained: &[(&str, &str)]) -> String {
+    let a = store_blob(&w.pool, mime, bytes, name).await;
+    let conv = kubeclaw_store::conversation::load_or_create_conversation(&w.pool, CHAN, conv_ref).await.unwrap();
+    let content = json!([
+        {"type": "text", "text": "sending"},
+        {"type": "kubeclaw_attachment", "sha256": a.sha256, "mime": mime, "size": bytes.len(), "name": name}
+    ]);
+    let rt: Vec<RetainedText> = if retained.is_empty() {
+        vec![]
+    } else {
+        vec![RetainedText {
+            ord: 0,
+            parts: retained.iter().map(|(by, t)| RetainedPart { by: by.to_string(), text: t.to_string() }).collect(),
+        }]
+    };
+    kubeclaw_store::conversation::append_user_row(
+        &w.pool,
+        kubeclaw_store::conversation::NewUserRow {
+            conversation: conv,
+            instance: CHAN,
+            conversation_ref: conv_ref,
+            content: &content,
+            attachment_shas: &[a.sha256.clone()],
+            native_identity: None,
+            native_message_id: None,
+            retained: &rt,
+        },
+    )
+    .await
+    .unwrap();
+    a.sha256
+}
+
+/// alice on `CHAN`, capability `EX` registered, declaring `on_attachment` and opted in to `retain`.
+async fn read_world() -> W {
+    world(FakeLlm::scripted(vec![done()]), &[cap(EX, opted_in())], peek_cap()).await
+}
+
+/// One more turn over the same database as `principal`: a new model script, the same capabilities and built-ins.
+async fn turn_as(w: &W, principal: PrincipalId, llm: FakeLlm, conv: &str, msg: &str) -> Arc<FakeLlm> {
+    let llm = Arc::new(llm);
+    let mut d = rich_deps(w.pool.clone(), llm.clone(), w.fake.clone(), w.sink.clone());
+    d.builtins = w.deps.builtins.clone();
+    run_turn(&d, turn_ctx(&w.pool, principal, CHAN, conv).await, Some(msg.to_string()), vec![]).await.unwrap();
+    llm
+}
+async fn turn(w: &W, llm: FakeLlm, conv: &str, msg: &str) -> Arc<FakeLlm> {
+    turn_as(w, w.alice, llm, conv, msg).await
+}
+
+fn read_call(id: &str, handle: &str, text: bool) -> Vec<StreamEvent> {
+    let args = if text { json!({"handle": handle, "text": true}) } else { json!({"handle": handle}) };
+    tool_call(id, "kubeclaw/read_attachment", args)
+}
+fn result_text(req: &CompletionRequest, id: &str) -> String {
+    let c = &result_block(req, id)["content"];
+    match c.as_str() {
+        Some(s) => s.to_string(),
+        None => c[0]["text"].as_str().unwrap_or_default().to_string(),
+    }
+}
+fn result_json(req: &CompletionRequest, id: &str) -> Value {
+    serde_json::from_str(&result_text(req, id)).unwrap_or(Value::Null)
+}
+fn is_error(req: &CompletionRequest, id: &str) -> bool {
+    result_block(req, id)["is_error"].as_bool().unwrap_or(false)
+}
+fn wire(req: &CompletionRequest) -> String {
+    serde_json::to_string(&req.messages).unwrap()
+}
+/// The one refusal assertion: result `id` is an error whose text is exactly `expected`.
+fn assert_refused(req: &CompletionRequest, id: &str, expected: &str) {
+    assert!(is_error(req, id), "{id}: not an error: {}", result_text(req, id));
+    assert_eq!(result_text(req, id), expected, "{id}");
+}
+fn assert_retained(req: &CompletionRequest, id: &str, original: &str, text: &str) {
+    assert!(!is_error(req, id), "{id}: {}", result_text(req, id));
+    let got = result_json(req, id);
+    assert_eq!((got["status"].as_str(), got["original"].as_str()), (Some("retained_text"), Some(original)), "{id}: {got}");
+    assert_eq!(got["text"], format!("[retained by {EX}]\n{text}"), "{id}");
+}
+async fn tool_rows(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar("SELECT content::text FROM message WHERE role = 'tool' ORDER BY id").fetch_all(pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn read_attachment_returns_retained_text_for_a_large_item_and_the_control_is_still_refused() {
+    let w = read_world().await;
+    let big = seed(&w, "room", "application/pdf", &large_body(1), "big.pdf", &[(EX, "LARGE-ITEM-TEXT")]).await;
+    let plain = seed(&w, "room", "application/pdf", &large_body(2), "plain.pdf", &[]).await;
+    let llm = turn(&w, FakeLlm::scripted(vec![read_call("r1", &handle(&big), false), read_call("r2", &handle(&plain), false), done()]).with_documents(), "room", "read both").await;
+    let reqs = llm.requests();
+    assert_retained(&reqs[2], "r1", "too_large", "LARGE-ITEM-TEXT");
+    let got = result_json(&reqs[2], "r1");
+    assert_eq!(got["retained_by"], json!([EX]));
+    assert_eq!((got["name"].as_str(), got["mime"].as_str(), got["size"].as_u64()), (Some("big.pdf"), Some("application/pdf"), Some(large_body(1).len() as u64)));
+    assert_eq!(got["handle"], handle(&big));
+    // control: a large item with no retained text is still refused by size
+    assert_refused(&reqs[2], "r2", TOO_LARGE_TO_READ_TEXT);
+    // the result is stored verbatim as an ordinary tool row (no relabelling to "read in an earlier step")
+    let rows = tool_rows(&w.pool).await;
+    assert!(rows[0].contains("retained_text") && rows[0].contains("LARGE-ITEM-TEXT") && !rows[0].contains("read in an earlier step"), "{}", rows[0]);
+}
+
+#[tokio::test]
+async fn read_attachment_returns_retained_text_for_an_unreadable_mime_and_the_control_gets_cannot_read() {
+    let w = read_world().await;
+    let with_text = seed(&w, "room", DOCX, b"PK-docx-one", "memo.docx", &[(EX, "DOCX-TEXT")]).await;
+    let without = seed(&w, "room", DOCX, b"PK-docx-two", "other.docx", &[]).await;
+    let llm = turn(&w, FakeLlm::scripted(vec![read_call("r1", &handle(&with_text), false), read_call("r2", &handle(&without), false), done()]).with_documents(), "room", "read").await;
+    let reqs = llm.requests();
+    assert_retained(&reqs[2], "r1", "unreadable", "DOCX-TEXT");
+    assert_refused(&reqs[2], "r2", &cannot_read_text(DOCX));
+}
+
+#[tokio::test]
+async fn text_true_reports_original_available_whatever_the_items_size_or_type() {
+    let w = read_world().await;
+    let big = seed(&w, "room", "application/pdf", &large_body(3), "big.pdf", &[(EX, "BIG")]).await;
+    let docx = seed(&w, "room", DOCX, b"PK-docx", "memo.docx", &[(EX, "DOCX")]).await;
+    let llm = turn(&w, FakeLlm::scripted(vec![read_call("r1", &handle(&big), true), read_call("r2", &handle(&docx), true), done()]).with_documents(), "room", "read").await;
+    let reqs = llm.requests();
+    assert_retained(&reqs[2], "r1", "available", "BIG");
+    assert_retained(&reqs[2], "r2", "available", "DOCX");
+}
+
+#[tokio::test]
+async fn text_true_returns_the_text_of_a_small_readable_item_and_without_it_the_file_still_attaches() {
+    // the guard shows what the result JSON says: the model itself only ever sees the label of an attached read
+    let w = guard_world(None, None).await;
+    let sha = seed(&w, "room", "application/pdf", b"%PDF-1.7 small readable", "report.pdf", &[(EX, "SMALL-TEXT")]).await;
+    let llm = turn(&w, FakeLlm::scripted(vec![read_call("t1", &handle(&sha), true), read_call("a1", &handle(&sha), false), done()]).with_documents(), "room", "read").await;
+    let reqs = llm.requests();
+    // text: true -> the text, and NO document is staged for it
+    assert_retained(&reqs[1], "t1", "available", "SMALL-TEXT");
+    assert!(!wire(&reqs[1]).contains("kubeclaw_document"), "a text read stages no media");
+    // bytes-first: the same item without text: true attaches as today, and says text is available
+    assert!(!is_error(&reqs[2], "a1") && result_text(&reqs[2], "a1").contains("read in an earlier step"));
+    let saw = guard_saw(&w);
+    assert_eq!(saw.len(), 2, "{saw:?}");
+    assert!(saw[1].contains("\\\"status\\\":\\\"attached\\\"") && saw[1].contains("retained_text_available\\\":true"), "the attached result says text is available: {}", saw[1]);
+    assert!(wire(&reqs[2]).contains("kubeclaw_document"), "the document is nested in the tool result");
+    // the stored attached row is the label (retained_text_available is live only), the text row is verbatim
+    let rows = tool_rows(&w.pool).await;
+    assert!(rows[0].contains("SMALL-TEXT") && rows[1].contains("read in an earlier step") && !rows[1].contains("retained_text_available"), "{rows:?}");
+}
+
+#[tokio::test]
+async fn text_true_with_nothing_retained_is_the_fixed_error_not_the_bytes() {
+    let w = guard_world(None, None).await;
+    let sha = seed(&w, "room", "application/pdf", b"%PDF-1.7 no text", "report.pdf", &[]).await;
+    let llm = turn(&w, FakeLlm::scripted(vec![read_call("t1", &handle(&sha), true), read_call("a1", &handle(&sha), false), done()]).with_documents(), "room", "read").await;
+    let reqs = llm.requests();
+    assert_refused(&reqs[1], "t1", NO_RETAINED_TEXT);
+    assert!(!wire(&reqs[1]).contains("kubeclaw_document"), "an explicit text request never falls through to the bytes");
+    // control: the same item without text: true does attach, so the probe above can see a document
+    assert!(!is_error(&reqs[2], "a1") && result_text(&reqs[2], "a1").contains("read in an earlier step"));
+    assert!(wire(&reqs[2]).contains("kubeclaw_document"));
+    // and with nothing retained the attached result does not claim text is available (same guard as the positive test above)
+    let saw = guard_saw(&w);
+    assert!(saw.len() == 2 && saw[1].contains("attached") && !saw[1].contains("retained_text_available"), "{saw:?}");
+}
+
+#[tokio::test]
+async fn text_true_on_a_too_large_item_with_nothing_retained_is_the_fixed_error_never_the_size_refusal_or_bytes() {
+    let w = read_world().await;
+    let sha = seed(&w, "room", "application/pdf", &large_body(10), "big.pdf", &[]).await;
+    let llm = turn(&w, FakeLlm::scripted(vec![read_call("t1", &handle(&sha), true), done()]).with_documents(), "room", "read").await;
+    assert_refused(&llm.requests()[1], "t1", NO_RETAINED_TEXT);
+}
+
+#[tokio::test]
+async fn the_newest_binding_without_text_still_serves_the_older_text() {
+    let w = read_world().await;
+    let body = large_body(4);
+    let sha = seed(&w, "room", "application/pdf", &body, "old.pdf", &[(EX, "FROM-THE-FIRST-SEND")]).await;
+    seed(&w, "room", "application/pdf", &body, "new.pdf", &[]).await;
+    let llm = turn(&w, FakeLlm::scripted(vec![read_call("r1", &handle(&sha), false), done()]).with_documents(), "room", "read").await;
+    let got = result_json(&llm.requests()[1], "r1");
+    assert_eq!(got["name"], "new.pdf", "name and size come from the newest binding");
+    assert_eq!(got["text"], format!("[retained by {EX}]\nFROM-THE-FIRST-SEND"), "the text from the older one");
+}
+
+/// Reads `handle` plainly and with `text: true`, and lists, in one turn tagged `tag`: (plain result text, text:true result text, list).
+async fn probe(w: &W, tag: &str, handle: &str) -> (String, String, Value) {
+    let llm = turn(
+        w,
+        FakeLlm::scripted(vec![
+            read_call(&format!("{tag}-r"), handle, false),
+            read_call(&format!("{tag}-t"), handle, true),
+            tool_call(&format!("{tag}-l"), "kubeclaw/list_attachments", json!({})),
+            done(),
+        ])
+        .with_documents(),
+        "room",
+        "probe",
+    )
+    .await;
+    let reqs = llm.requests();
+    let last = reqs.last().unwrap();
+    (result_text(last, &format!("{tag}-r")), result_text(last, &format!("{tag}-t")), result_json(last, &format!("{tag}-l")))
+}
+
+fn listed_retained(list: &Value, handle: &str) -> Option<bool> {
+    list["attachments"].as_array()?.iter().find(|a| a["handle"] == handle)?["retained"].as_bool()
+}
+
+fn assert_visible(h: &str, (plain, texted, list): &(String, String, Value)) {
+    assert_eq!(serde_json::from_str::<Value>(plain).unwrap()["status"], "retained_text", "{plain}");
+    assert_eq!(serde_json::from_str::<Value>(texted).unwrap()["original"], "available", "{texted}");
+    assert_eq!(listed_retained(list, h), Some(true), "{list}");
+}
+fn assert_hidden(h: &str, (plain, texted, list): &(String, String, Value)) {
+    assert_eq!(plain, TOO_LARGE_TO_READ_TEXT, "back to the size refusal");
+    assert_eq!(texted, NO_RETAINED_TEXT);
+    assert_eq!(listed_retained(list, h), Some(false), "the key is always present, false: {list}");
+}
+
+/// A world with one large item retained by `EX` (control: visible before any revocation).
+async fn revocable(seed_byte: u8) -> (W, String) {
+    let w = read_world().await;
+    let sha = seed(&w, "room", "application/pdf", &large_body(seed_byte), "big.pdf", &[(EX, "REVOCABLE-TEXT")]).await;
+    let h = handle(&sha);
+    assert_visible(&h, &probe(&w, "ctl", &h).await);
+    (w, h)
+}
+
+#[tokio::test]
+async fn a_de_opted_capability_is_hidden_from_read_and_list() {
+    let (w, h) = revocable(5).await;
+    sqlx::query("UPDATE capability_manifest SET hook_config = '{}'::jsonb WHERE name = $1").bind(EX).execute(&w.pool).await.unwrap();
+    assert_hidden(&h, &probe(&w, "p1", &h).await);
+}
+
+#[tokio::test]
+async fn re_opting_in_restores_the_text_because_the_rows_were_never_touched() {
+    let (w, h) = revocable(6).await;
+    sqlx::query("UPDATE capability_manifest SET hook_config = '{}'::jsonb WHERE name = $1").bind(EX).execute(&w.pool).await.unwrap();
+    assert_hidden(&h, &probe(&w, "p1", &h).await);
+    sqlx::query("UPDATE capability_manifest SET hook_config = $2 WHERE name = $1").bind(EX).bind(opted_in()).execute(&w.pool).await.unwrap();
+    assert_visible(&h, &probe(&w, "p2", &h).await);
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM message_attachment WHERE retained IS NOT NULL").fetch_one(&w.pool).await.unwrap(), 1, "nothing was deleted");
+}
+
+#[tokio::test]
+async fn a_capability_that_no_longer_declares_on_attachment_is_hidden() {
+    let (w, h) = revocable(7).await;
+    sqlx::query("UPDATE capability_manifest SET hooks = '{}' WHERE name = $1").bind(EX).execute(&w.pool).await.unwrap();
+    assert_hidden(&h, &probe(&w, "p1", &h).await);
+    // control: declaring it again (still opted in) shows the text again
+    sqlx::query("UPDATE capability_manifest SET hooks = ARRAY['kubeclaw.on_attachment'] WHERE name = $1").bind(EX).execute(&w.pool).await.unwrap();
+    assert_visible(&h, &probe(&w, "p2", &h).await);
+}
+
+#[tokio::test]
+async fn a_removed_capability_is_hidden() {
+    let (w, h) = revocable(8).await;
+    sqlx::query("DELETE FROM capability_manifest WHERE name = $1").bind(EX).execute(&w.pool).await.unwrap();
+    assert_hidden(&h, &probe(&w, "p1", &h).await);
+}
+
+#[tokio::test]
+async fn revocation_does_not_scrub_history() {
+    let w = read_world().await;
+    let sha = seed(&w, "room", "application/pdf", &large_body(6), "big.pdf", &[(EX, "HISTORY-TEXT")]).await;
+    turn(&w, FakeLlm::scripted(vec![read_call("h1", &handle(&sha), false), done()]).with_documents(), "room", "read it").await;
+    sqlx::query("UPDATE capability_manifest SET hook_config = '{}'::jsonb WHERE name = $1").bind(EX).execute(&w.pool).await.unwrap();
+    // the persisted retained_text row is ordinary history: a later turn still sees it, though a new read would now be refused
+    let later = turn(&w, FakeLlm::scripted(vec![done()]), "room", "thanks").await;
+    assert!(wire(&later.requests()[0]).contains("HISTORY-TEXT"), "text already read stays in the conversation (D21)");
+    let (p, _t, _l) = probe(&w, "gone", &handle(&sha)).await;
+    assert_eq!(p, TOO_LARGE_TO_READ_TEXT, "control: the revocation did take effect for new reads");
+}
+
+#[tokio::test]
+async fn the_fifth_read_is_refused_and_text_reads_share_the_counter() {
+    let w = read_world().await;
+    let big = seed(&w, "room", "application/pdf", &large_body(7), "big.pdf", &[(EX, "COUNTED")]).await;
+    let png = seed(&w, "room", "image/png", b"\x89PNG\r\n\x1a\n-counted", "p.png", &[]).await;
+    let (hb, hp) = (handle(&big), handle(&png));
+    let llm = turn(
+        &w,
+        FakeLlm::scripted(vec![
+            read_call("t1", &hb, true),
+            read_call("t2", &hb, true),
+            read_call("i1", &hp, false),
+            read_call("i2", &hp, false),
+            read_call("t3", &hb, true), // the fifth read, text kind
+            read_call("i3", &hp, false), // and a sixth, media kind
+            done(),
+        ])
+        .with_documents(),
+        "room",
+        "count",
+    )
+    .await;
+    let last = llm.requests().pop().unwrap();
+    for id in ["t1", "t2"] {
+        assert_retained(&last, id, "available", "COUNTED");
+    }
+    for id in ["i1", "i2"] {
+        assert!(!is_error(&last, id), "{id}: the image reads fit in what is left of the four");
+    }
+    for id in ["t3", "i3"] {
+        assert_refused(&last, id, TOO_LARGE_TEXT);
+    }
+}
+
+/// A world with the guard capability `GD` (include_content) answering with `verdict` and `replacement`.
+async fn guard_world(verdict: Option<Value>, replacement: Option<&str>) -> W {
+    let guard = Cap { name: GD, hooks: &["kubeclaw.on_tool_result"], hook_config: json!({"kubeclaw.on_tool_result": {"include_content": true}}) };
+    let content = replacement.map(text).unwrap_or_else(|| json!([]));
+    let fake = peek_cap().with_endpoint_answer(&ep(GD), "kubeclaw.on_tool_result", ok(content), verdict);
+    world(FakeLlm::scripted(vec![done()]), &[cap(EX, opted_in()), guard], fake).await
+}
+/// What the guard `GD` was shown for each call, in order (the `content` of the result under review).
+fn guard_saw(w: &W) -> Vec<String> {
+    w.fake.arguments().into_iter().filter(|(e, _)| e == &ep(GD)).map(|(_, a)| a.to_string()).collect()
+}
+/// `guard_world` plus a retained large item.
+async fn guarded(verdict: Option<Value>, replacement: Option<&str>) -> (W, String) {
+    let w = guard_world(verdict, replacement).await;
+    let sha = seed(&w, "room", "application/pdf", &large_body(8), "big.pdf", &[(EX, "GUARD-SEES-THIS")]).await;
+    (w, handle(&sha))
+}
+
+#[tokio::test]
+async fn a_retained_text_result_reaches_on_tool_result_guards_as_text_and_a_pass_leaves_it_alone() {
+    let (w, h) = guarded(None, None).await;
+    let llm = turn(&w, FakeLlm::scripted(vec![read_call("g1", &h, false), done()]).with_documents(), "room", "read").await;
+    assert_retained(&llm.requests()[1], "g1", "too_large", "GUARD-SEES-THIS");
+    let seen: Vec<String> = w.fake.arguments().into_iter().filter(|(e, _)| e == &ep(GD)).map(|(_, a)| a.to_string()).collect();
+    assert!(seen.iter().any(|a| a.contains("GUARD-SEES-THIS")), "an include_content guard receives the retained text: {seen:?}");
+}
+
+#[tokio::test]
+async fn a_guard_replacement_is_what_is_stored_and_does_not_refund_the_read_slot() {
+    let (w, h) = guarded(Some(json!({"kubeclaw/verdict": "replace"})), Some("GUARD-REPLACEMENT")).await;
+    let reads: Vec<_> = (1..=5).map(|i| read_call(&format!("g{i}"), &h, false)).collect();
+    let mut script: Vec<Vec<StreamEvent>> = reads;
+    script.push(done());
+    let llm = turn(&w, FakeLlm::scripted(script).with_documents(), "room", "read five times").await;
+    let last = llm.requests().pop().unwrap();
+    for i in 1..=5 {
+        assert_eq!(result_text(&last, &format!("g{i}")), "GUARD-REPLACEMENT", "the model sees the replacement for g{i}");
+    }
+    // stored rows: the replacement, never the retained text
+    let rows = tool_rows(&w.pool).await.join("\n");
+    assert!(rows.contains("GUARD-REPLACEMENT") && !rows.contains("GUARD-SEES-THIS"), "{rows}");
+    // the slot is not refunded: the guard saw four retained_text results, then the fifth read's refusal (not a fifth retained_text)
+    let seen: Vec<String> = w.fake.arguments().into_iter().filter(|(e, _)| e == &ep(GD)).map(|(_, a)| a.to_string()).collect();
+    assert_eq!(seen.len(), 5, "{seen:?}");
+    assert_eq!(seen.iter().filter(|a| a.contains("GUARD-SEES-THIS")).count(), 4, "{seen:?}");
+    assert!(seen[4].contains(TOO_LARGE_TEXT), "the fifth read was refused: {}", seen[4]);
+}
+
+#[tokio::test]
+async fn list_attachments_reports_retained_per_item() {
+    let w = read_world().await;
+    let with = seed(&w, "room", "application/pdf", b"%PDF-with", "with.pdf", &[(EX, "T")]).await;
+    let without = seed(&w, "room", "application/pdf", b"%PDF-without", "without.pdf", &[]).await;
+    let llm = turn(&w, FakeLlm::scripted(vec![tool_call("l1", "kubeclaw/list_attachments", json!({})), done()]), "room", "list").await;
+    let list = result_json(&llm.requests()[1], "l1");
+    assert_eq!(listed_retained(&list, &handle(&with)), Some(true));
+    assert_eq!(listed_retained(&list, &handle(&without)), Some(false), "an item with no text reads false, the key is present");
+}
+
+#[tokio::test]
+async fn reads_in_a_group_conversation_return_another_participants_retained_text() {
+    let w = read_world().await;
+    let sha = seed(&w, "room", "application/pdf", &large_body(9), "alices.pdf", &[(EX, "ALICES-DERIVED-TEXT")]).await;
+    let bob = insert_user(&w.pool, "bob").await;
+    for res in ["tool:kubeclaw/read_attachment", "tool:kubeclaw/list_attachments"] {
+        grant_both(&w.pool, &bob, CHAN, res).await;
+    }
+    let llm = turn_as(&w, bob, FakeLlm::scripted(vec![read_call("b1", &handle(&sha), false), done()]).with_documents(), "room", "bob reads").await;
+    assert_retained(&llm.requests()[1], "b1", "too_large", "ALICES-DERIVED-TEXT");
+}
