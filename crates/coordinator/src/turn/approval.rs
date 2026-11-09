@@ -19,8 +19,12 @@ use crate::turn::tools::ToolSource;
 /// 31 characters: digits and capitals without the confusable `0 1 I L O`.
 pub const CODE_ALPHABET: &[u8; 31] = b"23456789ABCDEFGHJKMNPQRSTUVWXYZ";
 pub const CODE_LEN: usize = 6;
-/// Largest canonical-args size (bytes) a prompt may show; over it the call is refused.
-pub const MAX_ARGS_BYTES: usize = 4000;
+/// Default for `KUBECLAW_APPROVAL_MAX_ARGS_BYTES` (docs/specs/2026-11-09-v2-approval-args-ceiling.md): the largest
+/// canonical-args size (bytes) a prompt may show; over it the call is refused with `args_too_large`.
+pub const DEFAULT_APPROVAL_MAX_ARGS_BYTES: usize = 4000;
+/// The bounds `KUBECLAW_APPROVAL_MAX_ARGS_BYTES` accepts; also what `TurnControl::with_approval_max_args_bytes` clamps to.
+pub const MIN_APPROVAL_MAX_ARGS_BYTES: usize = 1000;
+pub const MAX_APPROVAL_MAX_ARGS_BYTES: usize = 32768;
 pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 120;
 
 /// A byte is accepted only below 248 = 31 * 8, so `% 31` is unbiased.
@@ -553,14 +557,14 @@ mod tests {
 
     #[test]
     fn args_size_boundary_is_on_the_canonical_bytes() {
-        let at = serde_json::json!({"k": "a".repeat(MAX_ARGS_BYTES - r#"{"k":""}"#.len())});
-        assert_eq!(canonical_args(&at).len(), MAX_ARGS_BYTES);
-        assert!(canonical_args(&at).len() <= MAX_ARGS_BYTES);
-        let over = serde_json::json!({"k": "a".repeat(MAX_ARGS_BYTES - r#"{"k":""}"#.len() + 1)});
-        assert!(canonical_args(&over).len() > MAX_ARGS_BYTES);
+        let at = serde_json::json!({"k": "a".repeat(DEFAULT_APPROVAL_MAX_ARGS_BYTES - r#"{"k":""}"#.len())});
+        assert_eq!(canonical_args(&at).len(), DEFAULT_APPROVAL_MAX_ARGS_BYTES);
+        assert!(canonical_args(&at).len() <= DEFAULT_APPROVAL_MAX_ARGS_BYTES);
+        let over = serde_json::json!({"k": "a".repeat(DEFAULT_APPROVAL_MAX_ARGS_BYTES - r#"{"k":""}"#.len() + 1)});
+        assert!(canonical_args(&over).len() > DEFAULT_APPROVAL_MAX_ARGS_BYTES);
         // multi-byte: 4000 bytes counts bytes, not chars
         let multi = serde_json::json!({"k": "€".repeat(1334)});
-        assert!(canonical_args(&multi).len() > MAX_ARGS_BYTES);
+        assert!(canonical_args(&multi).len() > DEFAULT_APPROVAL_MAX_ARGS_BYTES);
     }
 
     #[tokio::test]

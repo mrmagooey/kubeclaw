@@ -736,7 +736,7 @@ async fn approval_gate(
         return refuse(Refusal::NoUser).await;
     }
     let canon = approval::canonical_args(arguments);
-    if canon.len() > approval::MAX_ARGS_BYTES {
+    if canon.len() > deps.turn_control.approval_max_args_bytes() {
         return refuse(Refusal::ArgsTooLarge).await;
     }
     let key = control::SlotKey::new(&ctx.channel_instance, &ctx.conversation_ref);

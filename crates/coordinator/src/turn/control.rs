@@ -343,6 +343,8 @@ pub struct TurnControl {
     inbound_drain_timeout: Duration,
     approvals: super::approval::ApprovalRegistry,
     approval_timeout: Duration,
+    /// `KUBECLAW_APPROVAL_MAX_ARGS_BYTES`: the largest canonical arguments (bytes) an approval prompt may show.
+    approval_max_args_bytes: usize,
     /// `KUBECLAW_TURN_TOOL_CONCURRENCY`: how many opted-in tool calls of one turn run at once (`1..=MAX_TURN_TOOL_CONCURRENCY`).
     tool_concurrency: usize,
 }
@@ -367,6 +369,7 @@ impl TurnControl {
             inbound_drain_timeout: DEFAULT_INBOUND_DRAIN_TIMEOUT,
             approvals: super::approval::ApprovalRegistry::new(),
             approval_timeout: Duration::from_secs(super::approval::DEFAULT_APPROVAL_TIMEOUT_SECS),
+            approval_max_args_bytes: super::approval::DEFAULT_APPROVAL_MAX_ARGS_BYTES,
             tool_concurrency: crate::config::DEFAULT_TURN_TOOL_CONCURRENCY,
         }
     }
@@ -376,6 +379,7 @@ impl TurnControl {
     pub fn from_config(config: &crate::config::CoordinatorConfig) -> Self {
         Self::new(config.turn_max)
             .with_approval_timeout(config.approval_timeout)
+            .with_approval_max_args_bytes(config.approval_max_args_bytes)
             .with_tool_concurrency(config.turn_tool_concurrency)
     }
 
@@ -387,6 +391,19 @@ impl TurnControl {
 
     pub fn approval_timeout(&self) -> Duration {
         self.approval_timeout
+    }
+
+    /// Sets the approval argument ceiling (`KUBECLAW_APPROVAL_MAX_ARGS_BYTES`); clamped to
+    /// `MIN_APPROVAL_MAX_ARGS_BYTES..=MAX_APPROVAL_MAX_ARGS_BYTES`. The parser refuses an out-of-range value at startup, so the
+    /// clamp only guards callers in code.
+    pub fn with_approval_max_args_bytes(mut self, n: usize) -> Self {
+        use super::approval::{MAX_APPROVAL_MAX_ARGS_BYTES, MIN_APPROVAL_MAX_ARGS_BYTES};
+        self.approval_max_args_bytes = n.clamp(MIN_APPROVAL_MAX_ARGS_BYTES, MAX_APPROVAL_MAX_ARGS_BYTES);
+        self
+    }
+
+    pub fn approval_max_args_bytes(&self) -> usize {
+        self.approval_max_args_bytes
     }
 
     /// Sets how many opted-in tool calls of one turn run at once (`KUBECLAW_TURN_TOOL_CONCURRENCY`); clamped to
@@ -879,6 +896,14 @@ mod tests {
         // the other bounds are untouched by it
         let c = TurnControl::default().with_tool_concurrency(3);
         assert_eq!(c.approval_timeout(), Duration::from_secs(super::super::approval::DEFAULT_APPROVAL_TIMEOUT_SECS));
+    }
+
+    #[test]
+    fn approval_max_args_bytes_defaults_and_clamps() {
+        assert_eq!(TurnControl::default().approval_max_args_bytes(), 4000);
+        assert_eq!(TurnControl::default().with_approval_max_args_bytes(8000).approval_max_args_bytes(), 8000);
+        assert_eq!(TurnControl::default().with_approval_max_args_bytes(1).approval_max_args_bytes(), 1000);
+        assert_eq!(TurnControl::default().with_approval_max_args_bytes(1 << 20).approval_max_args_bytes(), 32768);
     }
 
     #[test]

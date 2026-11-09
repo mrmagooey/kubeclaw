@@ -14,7 +14,7 @@ use common::{
 };
 use kubeclaw_coordinator::jobs::JobResult;
 use kubeclaw_coordinator::llm::{CompletionRequest, CompletionStream, FakeLlm, StreamEvent};
-use kubeclaw_coordinator::turn::approval::{canonical_args, render_prompt, Decision};
+use kubeclaw_coordinator::turn::approval::{canonical_args, render_prompt, Decision, DEFAULT_APPROVAL_MAX_ARGS_BYTES};
 use kubeclaw_coordinator::turn::control::{Admission, Canceller, Entered, Owner, SlotKey, TurnControl};
 use kubeclaw_coordinator::turn::tools::{BuiltinTool, CallMeta};
 use kubeclaw_coordinator::turn::{OutboundRich, TurnKind, TURN_CANCELLED_CODE};
@@ -170,6 +170,15 @@ fn send_args() -> Value {
 /// alice on `chan-1` with: capability `mail` (`send` gated, `peek` not), registry tools `reg_gated` (requires_approval),
 /// `bg_gated` (background + requires_approval) and `plain`, and the builtin `ping`; all granted (grants ∩ ceiling).
 async fn world_with(script: Vec<Vec<StreamEvent>>, timeout: Duration, llm: Option<Arc<dyn LlmProvider>>) -> W {
+    world_built(script, timeout, llm, DEFAULT_APPROVAL_MAX_ARGS_BYTES).await
+}
+
+async fn world_built(
+    script: Vec<Vec<StreamEvent>>,
+    timeout: Duration,
+    llm: Option<Arc<dyn LlmProvider>>,
+    ceiling: usize,
+) -> W {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let t = task_world(&pool, json!({"tasks": true}), true).await;
     common::seed_capability(&pool, "mail", "http://mail.test/mcp", &[]).await;
@@ -213,7 +222,7 @@ async fn world_with(script: Vec<Vec<StreamEvent>>, timeout: Duration, llm: Optio
     let mut d = rich_deps(pool.clone(), provider, cap.clone(), sink.clone());
     d.jobs = jobs.clone();
     d.builtins = vec![Arc::new(Ping)];
-    d.turn_control = Arc::new(TurnControl::default().with_approval_timeout(timeout));
+    d.turn_control = Arc::new(TurnControl::default().with_approval_timeout(timeout).with_approval_max_args_bytes(ceiling));
     W {
         pool,
         _g: g,
@@ -228,6 +237,11 @@ async fn world_with(script: Vec<Vec<StreamEvent>>, timeout: Duration, llm: Optio
 
 async fn world(script: Vec<Vec<StreamEvent>>) -> W {
     world_with(script, Duration::from_secs(60), None).await
+}
+
+/// `world` with the `KUBECLAW_APPROVAL_MAX_ARGS_BYTES` ceiling set to `ceiling`.
+async fn world_with_ceiling(script: Vec<Vec<StreamEvent>>, ceiling: usize) -> W {
+    world_built(script, Duration::from_secs(60), None, ceiling).await
 }
 
 fn owner(w: &W) -> Owner {
@@ -501,6 +515,53 @@ async fn oversized_args_refused_without_a_prompt() {
     assert!(text_of(&w, 1, "c2").contains("reg_gated-out"));
     assert_eq!(reasons(&approval_audit(&w.pool).await), vec!["args_too_large", "approved"]);
     assert_eq!(w.sink.last_failure_codes(), ["invalid_call"], "only the oversized call failed (Ruling 4)");
+}
+
+#[tokio::test]
+async fn a_raised_ceiling_prompts_up_to_it_and_refuses_one_byte_over() {
+    // canonical `{"a":"<n x>"}` is n + 8 bytes
+    let at = json!({"a": "y".repeat(7992)});
+    let over = json!({"to": "x".repeat(7992)});
+    assert_eq!((canonical_args(&at).len(), canonical_args(&over).len()), (8000, 8001));
+    let w = world_with_ceiling(
+        vec![batch(vec![call("c1", "mail__send", over), call("c2", "reg_gated", at.clone())]), done()],
+        8000,
+    )
+    .await;
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    let (code, text) = prompt(&w, 1).await;
+    assert!(text.contains("reg_gated") && text.contains(&"y".repeat(7992)), "the 8000-byte call is prompted with its full arguments");
+    assert_eq!(decide(&w, "c1", &code, Decision::Approve), Ok(()));
+    finish(&w, r).await;
+    assert_eq!(w.sink.prompts().len(), 1, "no prompt for the call over the ceiling");
+    assert_eq!(text_of(&w, 1, "c1"), TOO_LARGE);
+    assert!(text_of(&w, 1, "c2").contains("reg_gated-out"), "the approved call ran");
+    assert_eq!(reasons(&approval_audit(&w.pool).await), vec!["args_too_large", "approved"]);
+    assert_eq!(w.sink.last_failure_codes(), ["invalid_call"]);
+}
+
+#[tokio::test]
+async fn the_ceiling_counts_bytes_not_characters() {
+    // 2667 three-byte characters: 8001 bytes of string, 8009 canonical
+    let multi = json!({"a": "€".repeat(2667)});
+    assert!(canonical_args(&multi).len() > 8000);
+    assert!(canonical_args(&multi).chars().count() < 8000);
+    let w = world_with_ceiling(vec![batch(vec![call("c1", "reg_gated", multi)]), done()], 8000).await;
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    finish(&w, r).await;
+    assert!(w.sink.prompts().is_empty());
+    assert_eq!(text_of(&w, 1, "c1"), TOO_LARGE);
+}
+
+#[tokio::test]
+async fn the_default_ceiling_still_refuses_what_a_raised_one_allows() {
+    let mid = json!({"a": "y".repeat(5992)}); // 6000 canonical bytes
+    let w = world(vec![batch(vec![call("c1", "reg_gated", mid)]), done()]).await;
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    finish(&w, r).await;
+    assert!(w.sink.prompts().is_empty(), "default 4000: no prompt");
+    assert_eq!(text_of(&w, 1, "c1"), TOO_LARGE);
+    assert_eq!(reasons(&approval_audit(&w.pool).await), vec!["args_too_large"]);
 }
 
 #[tokio::test]
