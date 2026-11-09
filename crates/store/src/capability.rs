@@ -82,6 +82,11 @@ impl CapabilityRow {
     pub fn hook_by_handle(&self, kind: crate::hook_names::HookKind) -> bool {
         crate::hook_config::by_handle_for(&self.hook_config, kind)
     }
+
+    /// Whether this capability's `on_attachment` opted in to having its `_meta["kubeclaw/retain"]` text stored (`retain`).
+    pub fn hook_retain(&self, kind: crate::hook_names::HookKind) -> bool {
+        crate::hook_config::retain_for(&self.hook_config, kind)
+    }
 }
 
 /// (name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config, approval_tools, parallel_tools)
@@ -223,6 +228,17 @@ mod tests {
         // "gated wins" is the caller's rule: the two predicates are independent here
         let both = CapabilityRow { parallel_tools: vec!["send".into()], approval_tools: vec!["send".into()], ..row(&[]) };
         assert!(both.parallel_allowed("send") && both.approval_gated("send"));
+    }
+
+    #[test]
+    fn hook_retain_reads_the_rows_own_on_attachment_entry() {
+        use crate::hook_names::HookKind;
+        let mut r = row(&[]);
+        assert!(!r.hook_retain(HookKind::OnAttachment));
+        r.hook_config = crate::hook_config::hook_config_from_db("capability", "c", serde_json::json!({"kubeclaw/on_attachment": {"retain": true}}));
+        assert!(r.hook_retain(HookKind::OnAttachment) && !r.hook_retain(HookKind::OnTurnPre));
+        r.hook_config = crate::hook_config::hook_config_from_db("capability", "c", serde_json::json!({"kubeclaw.on_attachment": {"retain": false}}));
+        assert!(!r.hook_retain(HookKind::OnAttachment));
     }
 
     #[test]

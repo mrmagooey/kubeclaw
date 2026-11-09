@@ -77,6 +77,10 @@ pub struct HookConfig {
     /// `on_attachment` only: also be sent attachments above 5 MiB, as a `handle` without `data` (docs/specs/2026-10-29-v2-small-interface-items.md C5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by_handle: Option<bool>,
+    /// `on_attachment` only: opt in to the coordinator storing the text this hook returns in `_meta["kubeclaw/retain"]`, per attachment, for
+    /// `kubeclaw/read_attachment` (docs/specs/2026-11-08-v2-retained-attachment-text.md D4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retain: Option<bool>,
     /// The four guard hooks only: `"granted"` (default) or `"all"` (the guard runs for every principal). A stored value other than
     /// exactly `"all"` reads as granted; PUT admits it only with the extra `admin:roles` grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -210,6 +214,13 @@ pub fn hook_config_from_db(
                         tracing::warn!(kind, name, hook = %k, "stored hook_config by_handle is not a boolean; read as false")
                     }
                 },
+                // Writing derived text to the database is opt-in and fails closed: a non-boolean reads as off.
+                "retain" => match mv {
+                    serde_json::Value::Bool(b) => c.retain = Some(b),
+                    _ => {
+                        tracing::warn!(kind, name, hook = %k, "stored hook_config retain is not a boolean; read as false")
+                    }
+                },
                 // Coverage fails toward the narrower rule: anything that is not exactly "all" or "granted" is dropped with a warning
                 // and reads as granted.
                 "scope" => match &mv {
@@ -266,6 +277,12 @@ pub fn include_result_for(config: &BTreeMap<String, HookConfig>, kind: HookKind)
 /// Whether `on_attachment` opted in to large items (`by_handle`): only that kind, only an exact `true`.
 pub fn by_handle_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> bool {
     kind == HookKind::OnAttachment && entry_for(config, kind).and_then(|c| c.by_handle) == Some(true)
+}
+
+/// Whether `on_attachment` opted in to having the text it returns in `_meta["kubeclaw/retain"]` stored (`retain`): only that kind, only an
+/// exact `true` (docs/specs/2026-11-08-v2-retained-attachment-text.md D4).
+pub fn retain_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> bool {
+    kind == HookKind::OnAttachment && entry_for(config, kind).and_then(|c| c.retain) == Some(true)
 }
 
 /// Whether `kind`'s hook opted in to receiving the turn's text: only `on_turn_pre`, `on_turn_post` and `on_turn_reply`
@@ -441,6 +458,69 @@ mod tests {
         let seeded = cfg(json!({"kubeclaw.on_turn_pre": {"by_handle": true}}));
         assert!(!by_handle_for(&seeded, HookKind::OnTurnPre));
         assert!(!by_handle_for(&on, HookKind::OnTurnPre), "the on_attachment entry does not leak to another kind");
+    }
+
+    #[test]
+    fn retain_for_reads_only_an_exact_true_on_on_attachment() {
+        let on = cfg(json!({"kubeclaw.on_attachment": {"retain": true}}));
+        assert!(retain_for(&on, HookKind::OnAttachment));
+        let slash = cfg(json!({"kubeclaw/on_attachment": {"retain": true}}));
+        assert!(retain_for(&slash, HookKind::OnAttachment), "either spelling keys the entry");
+        assert!(!retain_for(&cfg(json!({"kubeclaw.on_attachment": {"retain": false}})), HookKind::OnAttachment));
+        assert!(!retain_for(&cfg(json!({"kubeclaw.on_attachment": {"budget_secs": 5}})), HookKind::OnAttachment), "absent");
+        assert!(!retain_for(&cfg(json!({})), HookKind::OnAttachment));
+        // another kind never honours it, even when a seeded row carries it
+        for kind in [HookKind::OnTurnPre, HookKind::OnTurnPost, HookKind::OnToolResult, HookKind::OnToolCall, HookKind::OnTurnReply, HookKind::OnTaskComplete] {
+            let seeded = cfg(json!({ kind.dotted(): {"retain": true} }));
+            assert!(!retain_for(&seeded, kind), "{kind:?}");
+            assert!(!retain_for(&on, kind), "the on_attachment entry does not leak to {kind:?}");
+        }
+    }
+
+    #[test]
+    fn hook_config_from_db_drops_a_non_boolean_retain_with_a_warn() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf(Arc::new(Mutex::new(Vec::new())));
+        let sink = buf.clone();
+        let sub = tracing_subscriber::fmt().with_writer(move || sink.clone()).with_ansi(false).with_max_level(tracing::Level::WARN).finish();
+        tracing::subscriber::with_default(sub, || {
+            for bad in [json!("yes"), json!("true"), json!(1), json!(null), json!([true]), json!({})] {
+                let before = buf.0.lock().unwrap().len();
+                let c = cfg(json!({"kubeclaw.on_attachment": {"retain": bad.clone(), "budget_secs": 7}}));
+                let logged = String::from_utf8(buf.0.lock().unwrap()[before..].to_vec()).unwrap();
+                assert!(logged.contains("WARN") && logged.contains("retain is not a boolean"), "{bad}: warned, got {logged:?}");
+                assert!(!retain_for(&c, HookKind::OnAttachment), "{bad}: only an exact JSON true counts");
+                assert_eq!(budget_for(&c, HookKind::OnAttachment), Duration::from_secs(7), "{bad}: the other member survives");
+                assert_eq!(entry_for(&c, HookKind::OnAttachment).unwrap().retain, None, "{bad}: dropped, not stored as false");
+            }
+            // positive control: the reader does keep a well-formed value, without a warn
+            let before = buf.0.lock().unwrap().len();
+            let ok = cfg(json!({"kubeclaw.on_attachment": {"retain": true, "budget_secs": 7}}));
+            assert_eq!(entry_for(&ok, HookKind::OnAttachment).unwrap().retain, Some(true));
+            assert_eq!(buf.0.lock().unwrap().len(), before, "a well-formed value does not warn");
+        });
+    }
+
+    #[test]
+    fn retain_round_trips_through_serde_and_is_omitted_when_absent() {
+        let c: HookConfig = serde_json::from_value(json!({"retain": true, "mime": ["application/pdf"]})).unwrap();
+        assert_eq!(c.retain, Some(true));
+        assert_eq!(serde_json::to_value(&c).unwrap(), json!({"mime": ["application/pdf"], "retain": true}));
+        let none: HookConfig = serde_json::from_value(json!({"mime": ["application/pdf"]})).unwrap();
+        assert!(serde_json::to_value(&none).unwrap().get("retain").is_none(), "an absent member is not serialized");
+        assert!(serde_json::from_value::<HookConfig>(json!({"retain": "yes"})).is_err(), "a string is a type error");
+        assert!(serde_json::from_value::<HookConfig>(json!({"retain": null})).is_ok(), "null deserializes to None (the schema refuses it at PUT)");
     }
 
     #[test]
