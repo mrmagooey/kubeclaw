@@ -301,7 +301,7 @@ the original user, under the channel's ceiling.
 | internal registration error | | `background tool could not be started` |
 
 A tool with `requires_approval` adds the refusals of the `requires_approval` section above (declined, expired, no user,
-arguments over 4000 bytes, prompt not delivered); they happen before the Job exists and spend no `task_create` token.
+arguments over the configured approval limit, prompt not delivered); they happen before the Job exists and spend no `task_create` token.
 
 A capacity refusal still spends a `task_create` token and records nothing; the other refusals record an already
 cancelled task. Start failures after the task exists (the Job cannot be created, the pod does not run and take its
