@@ -178,12 +178,17 @@ What the model sees when the call does not run (an error tool result, the turn c
 | the user denied | `The user declined this tool call.` |
 | the request timed out | `This tool call was not approved before the approval request expired.` |
 | no user is present | `This tool requires approval but no user is present to approve it.` |
-| arguments over 4000 bytes | `This tool call needs approval but its arguments are too large to review.` |
+| arguments over the configured limit (default 4000 bytes) | `This tool call needs approval but its arguments are too large to review.` |
 | the prompt was not delivered | `The approval request could not be delivered to the user, so the tool call was not run.` |
 | the audit row could not be written | `The approval could not be recorded, so the tool call was not run.` |
 
 * **No user present.** Scheduled and task-result turns are denied automatically, because nobody is there to answer.
-* **Too large.** The canonical arguments must fit in 4000 bytes, because the user has to read them in full.
+* **Too large.** The canonical arguments must fit in the operator's limit, `KUBECLAW_APPROVAL_MAX_ARGS_BYTES` (default 4000,
+  1000 to 32768), because the user has to read them in full. The limit counts the canonical arguments in UTF-8 bytes, not
+  characters. A gated tool with long arguments needs it raised: an email tool whose bodies run to about 10 KB needs about
+  12000. A larger limit makes the prompt harder to review, and it must stay below what your channels deliver in one message:
+  a prompt the adapter cannot deliver makes the call `prompt_failed`, and an adapter that silently truncated a long message would defeat
+  "approve what you read" (the reference IRC adapter splits long text over several lines and never truncates).
 * **Faithful display.** Invisible formatting and bidirectional control characters in arguments are shown escaped as \uXXXX, so the text the user reads is the text that runs.
 * **Retries.** A second call to the same tool in the same turn after a refusal returns the same text at once, without a
   new prompt. The one exception is the audit-record-failed refusal (`The approval could not be recorded, ...`), which is not

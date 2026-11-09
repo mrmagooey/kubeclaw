@@ -151,6 +151,7 @@ This request expires at {expiry} UTC (in {seconds} seconds).
   configured approval timeout).
 
 If the canonical args exceed 4000 bytes, no prompt is sent and the call is refused (section 4.2, reason `args_too_large`).
+Amended by docs/specs/2026-11-09-v2-approval-args-ceiling.md: the ceiling is `KUBECLAW_APPROVAL_MAX_ARGS_BYTES` (default 4000, 1000 to 32768).
 The turn's own time limit may end the wait before the stated expiry; a later `/approve` then gets the no-match reply.
 
 ## 4. Behaviour
@@ -172,6 +173,7 @@ The gate, for a tool whose source is `Registry` with `requires_approval` or `Cap
    once, audit `repeat_declined`, no prompt.
 2. If `ctx.kind != TurnKind::Inbound` (Scheduled, TaskResult): refuse with reason `no_user`.
 3. Compute the canonical args; if over 4000 bytes: refuse with reason `args_too_large`.
+   Amended by docs/specs/2026-11-09-v2-approval-args-ceiling.md: the ceiling is `KUBECLAW_APPROVAL_MAX_ARGS_BYTES` (default 4000, 1000 to 32768).
 4. Register a pending entry (section 4.2) and send the prompt (section 4.4). A `RouteOutcome` other than `Delivered` (or an
    error) removes the entry and refuses with reason `prompt_failed`; no wait.
 5. Await the first of: the decision, the approval timeout, the turn being dropped (cancel or turn deadline).

@@ -35,7 +35,11 @@ fn tool_guide_documents_requires_approval() {
             "receives exactly the approved arguments",
             "Scheduled and task-result turns are denied automatically",
             "a coordinator restart drops a pending approval",
-            "4000 bytes",
+            "arguments over the configured limit (default 4000 bytes)",
+            "KUBECLAW_APPROVAL_MAX_ARGS_BYTES",
+            "1000 to 32768",
+            "counts the canonical arguments in UTF-8 bytes",
+            "an adapter that silently truncated a long message would defeat",
             "Invisible formatting and bidirectional control characters in arguments are shown escaped as \\uXXXX",
             "a flagged background tool is approved once, before the Job starts",
         ],
@@ -97,6 +101,16 @@ fn install_documents_the_timeout() {
         "INSTALL.md",
         &read_norm("docs/INSTALL.md"),
         &["| `KUBECLAW_APPROVAL_TIMEOUT_SECONDS` | `120` |", "`10..=3600`, digits only; anything else aborts startup"],
+    );
+}
+
+#[test]
+fn install_and_changelog_document_the_ceiling() {
+    assert_mentions("INSTALL.md", &read_norm("docs/INSTALL.md"), &["| `KUBECLAW_APPROVAL_MAX_ARGS_BYTES` | `4000` |"]);
+    assert_mentions(
+        "CHANGELOG.md",
+        &read_norm("CHANGELOG.md"),
+        &["`KUBECLAW_APPROVAL_MAX_ARGS_BYTES`", "the default stays 4000"],
     );
 }
 
