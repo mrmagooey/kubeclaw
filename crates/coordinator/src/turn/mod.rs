@@ -2329,22 +2329,12 @@ async fn persist_user_row(
     text: &str,
     owned_blobs: &[kubeclaw_store::attachment::BlobRow],
     names: &HashMap<String, String>,
+    retained: &[kubeclaw_store::attachment::RetainedText],
 ) -> anyhow::Result<i64> {
     // Bare string, not `{"text": text}` (Task 10 fix): `Message.content` is the exact JSON that goes out over HTTP, and
     // Anthropic takes a plain string or an array of content blocks for user turns. With attachments (A6): reference blocks,
     // never bytes, bound to the row via `message_attachment` in the same transaction (`bind_attachments`, blob rows locked sorted).
-    let (content, shas): (serde_json::Value, Vec<String>) = if owned_blobs.is_empty() {
-        (serde_json::json!(text), Vec::new())
-    } else {
-        let mut blocks: Vec<serde_json::Value> = Vec::new();
-        if !text.is_empty() {
-            blocks.push(serde_json::json!({"type": "text", "text": text}));
-        }
-        for blob in owned_blobs {
-            blocks.push(attachment_block(blob, names.get(&blob.sha256).map(String::as_str)));
-        }
-        (serde_json::json!(blocks), owned_blobs.iter().map(|b| b.sha256.clone()).collect())
-    };
+    let (content, shas) = user_row_content(text, owned_blobs, names);
     let appended = kubeclaw_store::conversation::append_user_row(
         &deps.pool,
         kubeclaw_store::conversation::NewUserRow {
@@ -2355,6 +2345,7 @@ async fn persist_user_row(
             attachment_shas: &shas,
             native_identity: ctx.native_identity.as_deref(),
             native_message_id: ctx.native_message_id.as_deref(),
+            retained,
         },
     )
     .await;
@@ -2372,6 +2363,65 @@ async fn persist_user_row(
         }
         map_attachment_append_error(e)
     })
+}
+
+/// The user row's content (a bare string, or the text plus one `kubeclaw_attachment` reference block per owned blob) and the sha256 of
+/// each owned blob in `ord` order. Factored out of `persist_user_row` so the `index == ord` mapping of docs/specs/2026-11-08-v2-retained-attachment-text.md
+/// D12 is testable without a database: `attachment_descriptors` numbers a hook's `index` by the position in `owned_blobs`, and the
+/// binding `ord` is the position in this sha list, which is the same order (a blob that appears twice appears twice).
+fn user_row_content(
+    text: &str,
+    owned_blobs: &[kubeclaw_store::attachment::BlobRow],
+    names: &HashMap<String, String>,
+) -> (serde_json::Value, Vec<String>) {
+    if owned_blobs.is_empty() {
+        (serde_json::json!(text), Vec::new())
+    } else {
+        let mut blocks: Vec<serde_json::Value> = Vec::new();
+        if !text.is_empty() {
+            blocks.push(serde_json::json!({"type": "text", "text": text}));
+        }
+        for blob in owned_blobs {
+            blocks.push(attachment_block(blob, names.get(&blob.sha256).map(String::as_str)));
+        }
+        (serde_json::json!(blocks), owned_blobs.iter().map(|b| b.sha256.clone()).collect())
+    }
+}
+
+/// What `run_turn_body` logs once the user row is stored, for one retained item (docs/specs/2026-11-08-v2-retained-attachment-text.md D16):
+/// the index, the capabilities that kept a part, the stored characters (the marker included) and whether the item was cut. Never the text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RetainedLog {
+    index: usize,
+    capabilities: Vec<String>,
+    chars: usize,
+    truncated: bool,
+}
+
+/// The hooks' retained text as the per-item rows the user row stores (spec 6 step 1): `retained_texts` (ascending by index), each
+/// item's parts through `cap_retained` with the `retained text cut` warn (capability, index and count, never the text), and the value
+/// the "stored" log line is written from AFTER the row is persisted. Pure apart from logging.
+fn retained_for_row(records: &[hooks::HookRecord]) -> (Vec<kubeclaw_store::attachment::RetainedText>, Vec<RetainedLog>) {
+    let mut rows = Vec::new();
+    let mut logs = Vec::new();
+    for (index, parts) in hooks::retained_texts(records) {
+        let (parts, cut) = hooks::cap_retained(parts);
+        if parts.is_empty() {
+            continue;
+        }
+        if cut > 0 {
+            let owner = parts.last().map(|p| p.by.as_str()).unwrap_or_default();
+            tracing::warn!(capability = %owner, index, chars_not_retained = cut, "retained text cut");
+        }
+        logs.push(RetainedLog {
+            index,
+            capabilities: parts.iter().map(|p| p.by.clone()).collect(),
+            chars: parts.iter().map(|p| p.text.chars().count()).sum(),
+            truncated: cut > 0,
+        });
+        rows.push(kubeclaw_store::attachment::RetainedText { ord: index, parts });
+    }
+    (rows, logs)
 }
 
 /// The body of a turn (architecture §7 steps 5-10), returning the final
@@ -2623,11 +2673,17 @@ async fn run_turn_body(
     // conversation history: a stale or since-revoked hook's output must
     // not leak into later turns. It is instead spliced into every prompt
     // this turn builds, by `splice_prompt` via `hook_mark` below.
+    // The one exception is text an opted-in `on_attachment` hook returns in `_meta["kubeclaw/retain"]`: it is stored with the
+    // attachment binding in the user-row transaction (docs/specs/2026-11-08-v2-retained-attachment-text.md) and only ever read
+    // back through `kubeclaw/read_attachment`; it is never spliced into a prompt.
     let mut native_documents: HashSet<String> = HashSet::new();
     let mut inbound_documents: Vec<(String, u64)> = Vec::new();
     let mut injected_context = Vec::new();
     let mut hook_links: Vec<rich::ConsultedLink> = Vec::new();
     let mut consumed_shas: HashSet<String> = HashSet::new();
+    // Filled at the end of the on_attachment block (after every refusal check) and stored by `persist_user_row`.
+    let mut retained: Vec<kubeclaw_store::attachment::RetainedText> = Vec::new();
+    let mut retained_log: Vec<RetainedLog> = Vec::new();
     if !owned_blobs.is_empty() {
         let descriptors = attachment_descriptors(&owned_blobs, &resolved, &names)?;
         let records = hooks::run_attachment_hooks(deps, ctx, &descriptors).await?;
@@ -2683,6 +2739,7 @@ async fn run_turn_body(
                 )
             })
             .collect();
+        (retained, retained_log) = retained_for_row(&records);
         injected_context.extend(attachment_injected);
         hook_links.extend(attachment_links);
     }
@@ -2713,7 +2770,14 @@ async fn run_turn_body(
     // The user row is persisted only now: a message refused by a closed on_attachment, the audio check or a guard deny / closed
     // failure above never reaches the history (spec 7.2), and `load_context` below still sees it LAST.
     let current_message_id = match &user_message {
-        Some(text) => Some(persist_user_row(deps, ctx, text, &owned_blobs, &names).await?),
+        Some(text) => {
+            let id = persist_user_row(deps, ctx, text, &owned_blobs, &names, &retained).await?;
+            // D16: one line per stored item, only now that the row exists; never the text
+            for r in &retained_log {
+                tracing::info!(index = r.index, capabilities = ?r.capabilities, chars = r.chars, truncated = r.truncated, "retained text stored");
+            }
+            Some(id)
+        }
         None => None,
     };
 
@@ -4102,6 +4166,7 @@ mod wire_error_tests {
             meta: None,
             outcome: hooks::HookOutcome::Ok,
             on_error: kubeclaw_store::hook_config::OnError::Closed,
+            retain: false,
         }
     }
 
@@ -4701,7 +4766,7 @@ mod end_path_tests {
 mod attachment_block_tests {
     use super::{
         attachment_block, attachment_descriptors, hooks, inbound_names, is_inline, native_document_indices,
-        wire_error_text, AttachmentRef, AttachmentTooLargeUnhandled,
+        retained_for_row, user_row_content, wire_error_text, AttachmentRef, AttachmentTooLargeUnhandled,
     };
     use std::collections::HashMap;
 
@@ -4779,6 +4844,7 @@ mod attachment_block_tests {
             meta: Some(serde_json::json!({"kubeclaw/consumed": true})),
             outcome: hooks::HookOutcome::Ok,
             on_error: kubeclaw_store::hook_config::OnError::Closed,
+            retain: false,
         };
         // index 0 consumed; index 1 supported natively; without the flag index 0 would be refused
         let got = native_document_indices(&owned, std::slice::from_ref(&consumed), |m| {
@@ -4923,6 +4989,69 @@ mod attachment_block_tests {
         };
         let names = inbound_names(&[r("\u{0}"), r("first.png"), r("../second.png")]);
         assert_eq!(names["ab"], "first.png");
+    }
+
+    fn retaining(cap: &str, received: &[usize], entries: serde_json::Value) -> hooks::HookRecord {
+        hooks::HookRecord {
+            capability: cap.into(),
+            hook: "kubeclaw/on_attachment",
+            received_audio: false,
+            received: received.to_vec(),
+            content: serde_json::json!([]),
+            meta: Some(serde_json::json!({"kubeclaw/retain": entries})),
+            outcome: hooks::HookOutcome::Ok,
+            on_error: kubeclaw_store::hook_config::OnError::Closed,
+            retain: true,
+        }
+    }
+
+    #[test]
+    fn retained_ord_equals_descriptor_index_for_duplicate_blobs() {
+        let (a, legacy, c) = ("ab".repeat(32), "cd".repeat(32), "ef".repeat(32));
+        let owned = vec![
+            blob(&a, "image/png", 3),
+            blob(&a, "image/png", 3), // the same blob twice
+            blob(&legacy, "application/x-legacy", 3), // no kind: skipped by the descriptors, but it keeps its position
+            blob(&c, "audio/wav", 3),
+        ];
+        let resolved = HashMap::from([(a.clone(), "QUJD".to_string()), (c.clone(), "QUJD".to_string())]);
+        let d = attachment_descriptors(&owned, &resolved, &HashMap::new()).unwrap();
+        assert_eq!(d.iter().map(|x| x.block["index"].as_u64().unwrap()).collect::<Vec<_>>(), vec![0, 1, 3], "the legacy row is not sent");
+        let (content, shas) = user_row_content("hi", &owned, &HashMap::new());
+        assert_eq!(shas, vec![a.clone(), a.clone(), legacy, c.clone()], "the sha list is owned_blobs order: position == ord");
+        for desc in &d {
+            let index = desc.block["index"].as_u64().unwrap() as usize;
+            assert_eq!(shas[index], desc.block["sha256"].as_str().unwrap(), "descriptor index {index} is the binding ord");
+        }
+        // the content blocks are the text plus one reference block per owned blob, in the same order
+        let blocks = content.as_array().unwrap();
+        assert_eq!(blocks.len(), 1 + owned.len());
+        assert_eq!(blocks[0]["type"], "text");
+        // a message with no attachments stays a bare string and binds nothing
+        assert_eq!(user_row_content("plain", &[], &HashMap::new()), (serde_json::json!("plain"), Vec::<String>::new()));
+        // an attachment-only message has no text block
+        let (only, _) = user_row_content("", &owned[..1], &HashMap::new());
+        assert_eq!(only.as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn retained_for_row_caps_each_item_orders_items_by_index_and_logs_without_the_text() {
+        let big = "r".repeat(30_000);
+        let recs = vec![
+            retaining("alpha", &[0, 2], serde_json::json!([{"index": 2, "text": "two"}, {"index": 0, "text": big}])),
+            retaining("beta", &[2], serde_json::json!([{"index": 2, "text": "beta two"}])),
+        ];
+        let (rows, logs) = retained_for_row(&recs);
+        assert_eq!(rows.iter().map(|r| r.ord).collect::<Vec<_>>(), vec![0, 2], "ascending by index");
+        let marker = "\n[… 6000 chars not retained …]";
+        assert_eq!(rows[0].parts[0].text.chars().count(), 24_000 + marker.chars().count());
+        assert!(rows[0].parts[0].text.ends_with(marker));
+        assert_eq!(rows[1].parts.iter().map(|p| p.by.as_str()).collect::<Vec<_>>(), vec!["alpha", "beta"]);
+        assert_eq!((logs[0].index, logs[0].truncated, logs[1].index, logs[1].truncated), (0, true, 2, false));
+        assert_eq!(logs[1].capabilities, vec!["alpha".to_string(), "beta".to_string()]);
+        assert_eq!(logs[1].chars, "two".len() + "beta two".len());
+        let (none_rows, none_logs) = retained_for_row(&[]);
+        assert!(none_rows.is_empty() && none_logs.is_empty());
     }
 
     #[test]

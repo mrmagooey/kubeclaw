@@ -708,6 +708,7 @@ async fn a_retracted_attachment_message_loses_its_blob_and_its_handle() {
                     attachment_shas: &shas,
                     native_identity: None,
                     native_message_id: Some(nid),
+                    retained: &[],
                 },
             )
             .await

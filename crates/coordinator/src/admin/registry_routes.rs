@@ -190,6 +190,22 @@ fn log_by_handle_widening(
     }
 }
 
+/// One `info` audit line per PUT that newly turns `retain` on (the capability starts having the text it derives stored in the database).
+fn log_retain_widening(
+    principal: &PrincipalId,
+    kind: &str,
+    name: &str,
+    old: Option<&std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>>,
+    new: &std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>,
+) {
+    for hook in validation::widened_retain(old, new) {
+        tracing::info!(
+            admin = %principal.0, kind, name = %name, hook = hook.dotted(),
+            "admin registry hook retain widened"
+        );
+    }
+}
+
 /// One `info` audit line per PUT that newly declares `kubeclaw.on_tool_call` (the capability starts receiving tool arguments).
 fn log_on_tool_call_widening(principal: &PrincipalId, name: &str, old_hooks: Option<&[String]>, new_hooks: &[String]) {
     if validation::newly_declares_on_tool_call(old_hooks, new_hooks) {
@@ -624,6 +640,13 @@ fn log_capability_put(principal: &PrincipalId, m: &CapabilityManifest, outcome: 
         &m.hook_config,
     );
     log_by_handle_widening(
+        principal,
+        "capability",
+        &m.name,
+        old_hook_config,
+        &m.hook_config,
+    );
+    log_retain_widening(
         principal,
         "capability",
         &m.name,

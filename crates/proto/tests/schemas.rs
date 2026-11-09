@@ -2251,3 +2251,40 @@ fn on_tool_call_args_accept_the_documented_shapes_and_refuse_drift() {
         assert!(ok(with(base("builtin"), "arguments", a.clone())), "{a}");
     }
 }
+
+#[test]
+fn capability_manifest_hook_config_retain_accepts_bool_refuses_string_and_null() {
+    let ok = |v: serde_json::Value| {
+        validate(SchemaKind::ManifestCapability, &cap_with(json!({"hook_config": {"kubeclaw.on_attachment": v}}))).is_ok()
+    };
+    assert!(ok(json!({"retain": true})) && ok(json!({"retain": false})));
+    for bad in [json!("yes"), json!(1), json!(null), json!([true])] {
+        assert!(!ok(json!({"retain": bad.clone()})), "{bad}");
+    }
+}
+
+#[test]
+fn hook_result_schema_describes_kubeclaw_retain() {
+    let ok = |v: serde_json::Value| {
+        validate(SchemaKind::HookResult, &json!({"content": [], "_meta": {"kubeclaw/retain": v}})).is_ok()
+    };
+    assert!(ok(json!([{"index": 0, "text": "extracted"}, {"index": 3, "text": ""}])));
+    assert!(ok(json!([])), "an empty array is valid");
+    for bad in [
+        json!("text"),
+        json!({"index": 0, "text": "t"}),
+        json!([{"index": 0}]),
+        json!([{"text": "t"}]),
+        json!([{"index": -1, "text": "t"}]),
+        json!([{"index": "0", "text": "t"}]),
+        json!([{"index": 0, "text": 5}]),
+        json!([5]),
+    ] {
+        assert!(!ok(bad.clone()), "{bad}");
+    }
+    let raw = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/schemas/hook-result.schema.json")).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(doc["properties"]["_meta"]["properties"]["kubeclaw/retain"]["type"], "array");
+    assert!(doc["description"].as_str().unwrap().contains("kubeclaw/retain"), "the description names the key");
+    assert!(doc.get("additionalProperties").is_none(), "the schema stays open");
+}

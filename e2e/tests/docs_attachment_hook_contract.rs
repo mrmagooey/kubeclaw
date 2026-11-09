@@ -71,7 +71,7 @@ fn the_author_guide_section_documents_the_attachment_hook() {
         "the error code on the wire stays `turn_error`",
         "third-party text shown to the user as plain text",
         "The raw message is never logged above DEBUG",
-        "The hook results are not persisted with the conversation",
+        "The hook results are not persisted with the conversation, except text you retain (see \"Retaining text for later turns\")",
     ]);
 }
 

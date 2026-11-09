@@ -155,3 +155,5 @@ table rows. CHANGELOG `[0.1.0]`.
   attachment, the audio, by `name` and `index`), a `fail-user-message` attachment surfacing
   `capability-echo: …` to the channel, a gateway `/mcp` call to `kubeclaw.on_turn_pre` refused like
   the existing `kubeclaw/on_turn_pre` case; a docs gate.
+
+> **Amended 2026-11-08** (`docs/specs/2026-11-08-v2-retained-attachment-text.md`): text an `on_attachment` hook returns in `_meta["kubeclaw/retain"]`, for a capability whose `hook_config.retain` is true, IS now stored with the attachment (`message_attachment.retained`, migration `0065`) and returned by `kubeclaw/read_attachment`; where this document says hook-derived text is not kept, that now holds for injected text only.

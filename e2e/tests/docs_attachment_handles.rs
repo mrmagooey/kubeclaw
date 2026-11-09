@@ -62,7 +62,7 @@ fn the_tool_author_guide_documents_the_gateway_fetch_and_keeps_the_workspace_cur
 fn the_server_guide_says_gateway_fetches_are_not_hooked_and_read_attachment_reaches_hooks_as_a_label() {
     assert_mentions("capability-server-guide.md", &read_norm("docs/capability-server-guide.md"), &[
         "Gateway attachment downloads are not hooked",
-        "`kubeclaw/read_attachment` results reach `on_tool_result` as a label, never the bytes",
+        "`kubeclaw/read_attachment` results reach `on_tool_result` as a label, never the bytes; a `retained_text` result reaches it as the retained text",
     ]);
 }
 

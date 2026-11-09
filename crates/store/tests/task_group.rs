@@ -922,6 +922,7 @@ async fn persist_matching_pending_vs_inject_group_results_on_a_shared_blob_does_
                 attachment_shas: &shas,
                 native_identity: None,
                 native_message_id: Some("n1"),
+                retained: &[],
             },
         )
         .await

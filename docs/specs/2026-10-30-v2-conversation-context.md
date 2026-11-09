@@ -568,3 +568,5 @@ Applied after gaps 1-6 merged (base `c613d266`), from the staleness audit. Later
 | A25 | 16 | Existing named tests verified; new tests from A1, A3, A4, A7, A8, A9 and erase-vs-retract added | `context_window.rs`, `attachments_turn.rs` |
 | A26 | 4.4 | Kind recorded at `run_accepted`, before guards; a guard-refused first message still records it (controller sign-off) | plan ruling 5 |
 | A27 | 7.2 | A retraction whose only matching user rows are already retracted is Ignored, with no pending row (a resend must not arm a future id reuse) | final review |
+
+> **Amended 2026-11-08** (`docs/specs/2026-11-08-v2-retained-attachment-text.md`): text an `on_attachment` hook returns in `_meta["kubeclaw/retain"]`, for a capability whose `hook_config.retain` is true, IS now stored with the attachment (`message_attachment.retained`, migration `0065`) and returned by `kubeclaw/read_attachment`; where this document says hook-derived text is not kept, that now holds for injected text only.

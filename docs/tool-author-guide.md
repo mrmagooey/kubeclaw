@@ -117,7 +117,7 @@ the task COMPLETES with the single text block `the tool's result is in its attac
 **What the model and the user see.** The model sees a header and the first 16 000 characters of the output, never the file:
 `output attached as att_<12 hex> (<size> bytes, text/plain); first <k> characters follow:` and the preview, then the result text (for a failed or timed-out task the line begins `output from a failed run attached as`).
 The user receives the whole file as an attachment named `output.txt` (`output-failed.txt` for a failed or timed-out run) on the follow-up's reply, subject to the channel's `Features.attachments`.
-The blob is bound to the conversation either way, so a later tool that declares `uses.attachments` can fetch it by its handle (`GET $KUBECLAW_GATEWAY_URL/v1/attachments/<handle>`); `read_attachment` refuses items over 5 MiB.
+The blob is bound to the conversation either way, so a later tool that declares `uses.attachments` can fetch it by its handle (`GET $KUBECLAW_GATEWAY_URL/v1/attachments/<handle>`); `read_attachment` refuses items over 5 MiB (text a capability retained for the attachment is still returned).
 A guard that withholds or replaces the Job's result also suppresses the output (no preview, no attachment). `kubeclaw.on_task_complete` sees only the result text, never the file or the preview.
 Output that reaches the user is not inspected by any guard hook: do not enable `reporting` for a tool whose output a policy capability must review.
 

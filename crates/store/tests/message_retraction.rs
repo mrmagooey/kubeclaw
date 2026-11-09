@@ -549,6 +549,7 @@ pub(crate) async fn persist(pool: &PgPool, conv: ConversationId, text: &str, nid
             attachment_shas: &[],
             native_identity: Some("U1"),
             native_message_id: nid,
+            retained: &[],
         },
     )
     .await
@@ -590,6 +591,7 @@ async fn a_valid_id_with_an_invalid_ref_stores_the_id_and_takes_no_lock_and_cons
                 attachment_shas: &[],
                 native_identity: None,
                 native_message_id: Some("n1"),
+                retained: &[],
             },
         )
         .await
@@ -635,6 +637,7 @@ async fn a_matched_pending_persist_deletes_attachment_bindings_and_unreferenced_
             attachment_shas: &[s.clone()],
             native_identity: None,
             native_message_id: Some("n1"),
+            retained: &[],
         },
     )
     .await

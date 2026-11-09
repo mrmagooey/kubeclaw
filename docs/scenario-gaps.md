@@ -18,7 +18,7 @@ a third party builds on KubeClaw's interfaces (reference adapters are vehicles, 
 | 1 | Web chat, username/password | Supported via an OIDC IdP | Local accounts cannot sign in to a channel (medium; may be docs-only) |
 | 2 | Remember across sessions | Supported via a capability | Capabilities cannot see DM vs group (medium) |
 | 3 | Web search with subagents | Partial | Tool calls in a turn run concurrently for opted-in tools ✔ (`parallel_safe`, `parallel_tools`, `KUBECLAW_TURN_TOOL_CONCURRENCY`, results in call order); no join for parallel tasks (medium) |
-| 4 | PDF summary | Supported ≤ native budget | Hook-derived text not retained across turns (medium) |
+| 4 | PDF summary | Supported ≤ native budget | Hook-derived text retained across turns ✔ (`hook_config.retain`, `_meta["kubeclaw/retain"]`, `read_attachment`); no cap on the text a hook injects into the current turn (low) |
 | 5 | Safety review hook | Supported (`on_turn_reply`) | Guard coverage is grant-scoped by default and mandatory with `hook_config.<guard>.scope: "all"` (delivered: mandatory hook coverage); service-mode `/mcp` stays unguarded (low) |
 | 6 | Send an email | Supported via HTTP mail APIs | No credential injection for SMTP AUTH ✔ (high if SMTP is in scope) |
 | 7 | Signal | Core side done; adapter unbuilt | Retraction delivered (`MessageRetracted`, best effort); no edit event; no disappearing-message timer (low) |
@@ -125,9 +125,10 @@ These recur across scenarios and are the strongest candidates for core work.
   `by_handle` `on_attachment` capability that fetches via `GET /v1/attachments/:handle`. Small PDFs need no external
   system.
 - **Interface gaps:**
-  - (medium) Text returned by an `on_attachment` hook is not kept for later turns; follow-up questions lose it and a
-    large PDF is unrecoverable. Shape: `_meta["kubeclaw/retain"]` persisting capped derived text against the handle,
-    returned by `read_attachment`.
+  - ~~(medium) Text returned by an `on_attachment` hook is not kept for later turns.~~ Closed (`docs/specs/2026-11-08-v2-retained-attachment-text.md`):
+    `hook_config.retain` plus `_meta["kubeclaw/retain"]` stores capped derived text (24000 characters) against the
+    attachment and `read_attachment` returns it, also for a blob above 5 MiB. Still open: no cap on the text a hook
+    injects into the current turn.
   - (medium) The model cannot route an earlier large attachment to a by-handle capability (`read_attachment` refuses
     large items). Shape: document handle-as-argument, or let `read_attachment` route to a by-handle capability.
   - (low, unverified) No explicit cap or typed error on hook-returned text size.

@@ -250,6 +250,18 @@ impl TurnRichState {
         true
     }
 
+    /// A retained-text read takes one of the turn's read slots without staging media (docs/specs/2026-11-08-v2-retained-attachment-text.md
+    /// 7.4): it shares `attachment_reads` with `add_attachment_document` and `add_attachment_image`. `false` = the fifth read of any
+    /// kind; the state is unchanged. A guard that withholds the result does not refund the slot (`discard_tool_media` refunds staged
+    /// media only; accepted, spec 13).
+    pub(crate) fn take_attachment_read_slot(&mut self) -> bool {
+        if self.attachment_reads >= MAX_ATTACHMENT_READS_PER_TURN {
+            return false;
+        }
+        self.attachment_reads += 1;
+        true
+    }
+
     /// Drops every staged medium of `tool_use_id` and refunds its caps. Used when a guard hook withholds or replaces a
     /// `read_attachment` result: bytes the guard refused must not reach the model.
     pub(crate) fn discard_tool_media(&mut self, tool_use_id: &str) {
@@ -1883,6 +1895,41 @@ mod tests {
             "images share the cap"
         );
         assert!(s.model_images().is_empty() && s.model_documents().len() == 4);
+    }
+
+    #[test]
+    fn take_attachment_read_slot_shares_the_counter_with_media_reads() {
+        let mut s = TurnRichState::default();
+        assert!(s.add_attachment_document("t1", 200_000, "a", "text/plain", b"hi", None));
+        assert!(s.add_attachment_image("t2", "image/png", PNG));
+        assert!(s.take_attachment_read_slot());
+        assert!(s.take_attachment_read_slot());
+        assert_eq!(s.attachment_reads(), 4);
+        assert!(!s.take_attachment_read_slot(), "the fifth read, of the text kind");
+        assert!(!s.add_attachment_image("t4", "image/png", PNG), "the fifth read, of a media kind");
+        assert!(!s.add_attachment_document("t3", 200_000, "a", "text/plain", b"hi", None));
+        assert_eq!(s.attachment_reads(), 4, "a refusal leaves the state unchanged");
+        assert!(s.model_images().len() == 1 && s.model_documents().len() == 1, "a text slot stages no media");
+        // and the other direction: text slots fill the counter, then media is refused
+        let mut t = TurnRichState::default();
+        for _ in 0..4 {
+            assert!(t.take_attachment_read_slot());
+        }
+        assert!(!t.add_attachment_image("t1", "image/png", PNG));
+        assert!(t.model_images().is_empty() && t.model_documents().is_empty());
+    }
+
+    #[test]
+    fn discard_tool_media_does_not_refund_a_text_slot() {
+        let mut s = TurnRichState::default();
+        assert!(s.take_attachment_read_slot());
+        s.discard_tool_media("t1"); // a guard withheld the text read: nothing is staged under the id, so nothing is refunded
+        assert_eq!(s.attachment_reads(), 1);
+        // control: a staged medium IS refunded
+        assert!(s.add_attachment_image("t2", "image/png", PNG));
+        assert_eq!(s.attachment_reads(), 2);
+        s.discard_tool_media("t2");
+        assert_eq!(s.attachment_reads(), 1);
     }
 
     #[test]
