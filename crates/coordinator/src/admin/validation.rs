@@ -257,6 +257,20 @@ pub fn widened_include_content(
         .collect()
 }
 
+/// Guard hooks: `[OnTurnReply]` when `new` turns `include_rich` on where `old` had it off or absent (a new capability has no `old`).
+/// Disclosure only widens; turning it off or leaving it on is not an event.
+pub fn widened_include_rich(
+    old: Option<&std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>>,
+    new: &std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>,
+) -> Vec<kubeclaw_store::hook_names::HookKind> {
+    use kubeclaw_store::hook_config::include_rich_for;
+    use kubeclaw_store::hook_names::HookKind;
+    [HookKind::OnTurnReply]
+        .into_iter()
+        .filter(|&k| include_rich_for(new, k) && !old.is_some_and(|o| include_rich_for(o, k)))
+        .collect()
+}
+
 /// True when `new_hooks` declares `kubeclaw.on_tool_call` (either spelling) and `old_hooks` (the stored manifest, if any) did
 /// not. Respelling, re-declaring and narrowing are not events: the capability only STARTS receiving tool arguments once.
 pub fn newly_declares_on_tool_call(old_hooks: Option<&[String]>, new_hooks: &[String]) -> bool {
@@ -940,7 +954,7 @@ pub fn user_credentials_errors(names: &[String]) -> Vec<String> {
 /// must canonicalise to a hook the manifest declares and no two keys may canonicalise to the same hook; `budget_secs` only on the
 /// five turn-path hooks (pre, post, attachment, tool_result, reply) and `on_task_complete`; `include_result` only on
 /// `on_task_complete`; `on_error` (open|closed) only on `on_turn_pre`,
-/// `on_turn_reply` and `on_tool_result`; `include_content` only on `on_tool_result`; `include_metadata` only on `on_turn_post`; `by_handle` only on
+/// `on_turn_reply` and `on_tool_result`; `include_content` only on `on_tool_result`; `include_metadata` only on `on_turn_post`; `include_rich` only on `on_turn_reply`; `by_handle` only on
 /// `on_attachment`; `retain` only on `on_attachment`; `mime` only on `on_attachment`, each entry `type/*` or `type/subtype` (lowercase, no whitespace, no
 /// parameters, not `*/*`); `scope` (`granted`|`all`) only on the four guard hooks (`on_turn_pre`, `on_turn_reply`, `on_tool_result`,
 /// `on_tool_call`). Duplicate MIME entries are accepted (see `dedupe_hook_mime`).
@@ -1061,6 +1075,13 @@ pub fn hook_config_errors(
                 kind.dotted()
             ));
         }
+        if c.include_rich.is_some() && kind != HookKind::OnTurnReply {
+            errs.push(format!(
+                "hook_config include_rich is only allowed on {}, not {}",
+                HookKind::OnTurnReply.dotted(),
+                kind.dotted()
+            ));
+        }
         if c.include_result.is_some() && kind != HookKind::OnTaskComplete {
             errs.push(format!(
                 "hook_config include_result is only allowed on {}, not {}",
@@ -1162,6 +1183,32 @@ pub fn mandatory_scope_warnings(
         }
     }
     out
+}
+
+/// The PUT warning for a reply guard whose attachments-and-links review is not switched on (docs/specs/2026-11-10-v2-reply-guard-rich.md
+/// section 3): emitted on every PUT of a manifest that declares `kubeclaw.on_turn_reply` without `include_rich: true`.
+pub const REPLY_RICH_UNREVIEWED_WARNING: &str =
+    "on_turn_reply without include_rich: attachments and links in replies are delivered without this guard's review";
+/// The same, for a mandatory (`scope: "all"`) reply guard.
+pub const REPLY_RICH_MANDATORY_UNREVIEWED_WARNING: &str =
+    "mandatory on_turn_reply without include_rich: attachments and links in replies bypass this mandatory review";
+
+/// Zero or one warning: see [`REPLY_RICH_UNREVIEWED_WARNING`]. A standing condition, so an identical re-put repeats it.
+pub fn reply_rich_warnings(
+    hooks: &[String],
+    config: &std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>,
+) -> Vec<String> {
+    use kubeclaw_store::hook_config::{include_rich_for, scope_for, HookScope};
+    use kubeclaw_store::hook_names::{declared_spelling, HookKind};
+    if declared_spelling(hooks, HookKind::OnTurnReply).is_none() || include_rich_for(config, HookKind::OnTurnReply) {
+        return Vec::new();
+    }
+    let text = if scope_for(config, HookKind::OnTurnReply) == HookScope::All {
+        REPLY_RICH_MANDATORY_UNREVIEWED_WARNING
+    } else {
+        REPLY_RICH_UNREVIEWED_WARNING
+    };
+    vec![text.to_string()]
 }
 
 /// The hooks a PUT newly makes mandatory (effective `all` now, not before): the `admin registry hook scope all set` log events.
@@ -1592,6 +1639,73 @@ mod tests {
         assert!(widened_include_content(Some(&on), &off).is_empty());
         assert!(widened_include_content(None, &off).is_empty());
         assert!(widened_include_content(None, &none).is_empty());
+    }
+
+    #[test]
+    fn include_rich_is_only_allowed_on_on_turn_reply_with_the_exact_text() {
+        for key in ["kubeclaw.on_turn_pre", "kubeclaw.on_turn_post", "kubeclaw.on_tool_result", "kubeclaw.on_attachment", "kubeclaw.on_tool_call", "kubeclaw.on_task_complete"] {
+            let c = hc(serde_json::json!({ key: {"include_rich": true} }));
+            let errs = hook_config_errors(&hooks(&[key]), &c);
+            assert!(
+                errs.contains(&format!("hook_config include_rich is only allowed on kubeclaw.on_turn_reply, not {key}")),
+                "{key}: {errs:?}"
+            );
+        }
+        for key in ["kubeclaw.on_turn_reply", "kubeclaw/on_turn_reply"] {
+            for v in [true, false] {
+                let c = hc(serde_json::json!({ key: {"include_rich": v} }));
+                assert!(hook_config_errors(&hooks(&[key]), &c).is_empty(), "{key} {v}");
+            }
+        }
+        // refused even when false: the member is not allowed on the hook at all
+        let c = hc(serde_json::json!({"kubeclaw.on_turn_pre": {"include_rich": false}}));
+        assert_eq!(hook_config_errors(&hooks(&["kubeclaw.on_turn_pre"]), &c).len(), 1);
+    }
+
+    #[test]
+    fn widened_include_rich_only_when_newly_on() {
+        use kubeclaw_store::hook_names::HookKind::OnTurnReply as Reply;
+        let on = hc(serde_json::json!({"kubeclaw.on_turn_reply": {"include_rich": true}}));
+        let on_slash = hc(serde_json::json!({"kubeclaw/on_turn_reply": {"include_rich": true}}));
+        let off = hc(serde_json::json!({"kubeclaw.on_turn_reply": {"include_rich": false}}));
+        let bare = hc(serde_json::json!({"kubeclaw.on_turn_reply": {"budget_secs": 5}}));
+        let none = hc(serde_json::json!({}));
+        assert_eq!(widened_include_rich(None, &on), vec![Reply]); // a new capability
+        assert_eq!(widened_include_rich(Some(&none), &on), vec![Reply]);
+        assert_eq!(widened_include_rich(Some(&bare), &on), vec![Reply]);
+        assert_eq!(widened_include_rich(Some(&off), &on), vec![Reply]);
+        assert!(widened_include_rich(Some(&on), &on).is_empty());
+        assert!(widened_include_rich(Some(&on), &on_slash).is_empty()); // respelled, still on
+        assert!(widened_include_rich(Some(&on), &off).is_empty()); // narrowing is not an event
+        assert!(widened_include_rich(None, &off).is_empty());
+        assert!(widened_include_rich(None, &none).is_empty());
+    }
+
+    #[test]
+    fn reply_rich_warnings_distinguish_mandatory_from_plain_and_stay_silent_when_opted_in() {
+        let reply = hooks(&["kubeclaw.on_turn_reply"]);
+        let plain = "on_turn_reply without include_rich: attachments and links in replies are delivered without this guard's review";
+        let mandatory = "mandatory on_turn_reply without include_rich: attachments and links in replies bypass this mandatory review";
+        assert_eq!(REPLY_RICH_UNREVIEWED_WARNING, plain);
+        assert_eq!(REPLY_RICH_MANDATORY_UNREVIEWED_WARNING, mandatory);
+        // declared, no entry / an entry without the member / false: the plain warning
+        for cfg in [serde_json::json!({}), serde_json::json!({"kubeclaw.on_turn_reply": {"on_error": "closed"}}), serde_json::json!({"kubeclaw.on_turn_reply": {"include_rich": false}}), serde_json::json!({"kubeclaw.on_turn_reply": {"scope": "granted"}})] {
+            assert_eq!(reply_rich_warnings(&reply, &hc(cfg.clone())), vec![plain.to_string()], "{cfg}");
+        }
+        // scope all: only the stronger one
+        for cfg in [serde_json::json!({"kubeclaw.on_turn_reply": {"scope": "all"}}), serde_json::json!({"kubeclaw.on_turn_reply": {"scope": "all", "include_rich": false}})] {
+            assert_eq!(reply_rich_warnings(&reply, &hc(cfg.clone())), vec![mandatory.to_string()], "{cfg}");
+        }
+        // opted in (either scope, either spelling): silent
+        for (decl, cfg) in [
+            ("kubeclaw.on_turn_reply", serde_json::json!({"kubeclaw.on_turn_reply": {"include_rich": true}})),
+            ("kubeclaw/on_turn_reply", serde_json::json!({"kubeclaw/on_turn_reply": {"include_rich": true, "scope": "all"}})),
+        ] {
+            assert!(reply_rich_warnings(&hooks(&[decl]), &hc(cfg)).is_empty(), "{decl}");
+        }
+        // not declared: silent, whatever the config says
+        assert!(reply_rich_warnings(&hooks(&["kubeclaw.on_turn_pre"]), &hc(serde_json::json!({}))).is_empty());
+        assert!(reply_rich_warnings(&hooks(&[]), &hc(serde_json::json!({}))).is_empty());
     }
 
     #[test]

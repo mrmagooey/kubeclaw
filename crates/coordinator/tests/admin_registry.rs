@@ -3863,6 +3863,78 @@ async fn capability_by_handle_is_validated_per_hook_and_round_trips() {
     }
 }
 
+const REPLY_RICH_PLAIN: &str = "on_turn_reply without include_rich: attachments and links in replies are delivered without this guard's review";
+const REPLY_RICH_MANDATORY: &str = "mandatory on_turn_reply without include_rich: attachments and links in replies bypass this mandatory review";
+
+/// include_rich: refused (exact text) on any other hook, a non-boolean is a 400, round-trips under both spellings, turning it on is logged
+/// once per widening, and a declared reply hook without it warns (plain for granted, stronger for scope all).
+#[tokio::test]
+async fn capability_include_rich_is_validated_warns_and_logs_the_widening() {
+    let log = shared_log_buf();
+    let (_pool, _g, addr, c, _caps, both) = two_admins().await;
+    let widened = |l: &str| l.contains("admin registry hook include_rich widened") && l.contains("name=rich ") && l.contains("kubeclaw.on_turn_reply");
+    let count = |log: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>| String::from_utf8_lossy(&log.lock().unwrap()).lines().filter(|l| widened(l)).count();
+    // 1. declared without the member: created with the plain warning, no widening
+    let r = put_cap(&c, addr, &both, "rich", &reply_guard("rich", None)).await;
+    assert_eq!(r.status(), 201);
+    assert_eq!(r.json::<serde_json::Value>().await.unwrap()["warnings"], serde_json::json!([REPLY_RICH_PLAIN]));
+    assert_eq!(count(&log), 0);
+    // 2. turning it on (dotted spelling): stored, round-trips, no warning, logged once
+    let mut on = reply_guard("rich", None);
+    on["hook_config"]["kubeclaw.on_turn_reply"]["include_rich"] = serde_json::json!(true);
+    let r = put_cap(&c, addr, &both, "rich", &on).await;
+    assert_eq!(r.status(), 200);
+    assert!(r.json::<serde_json::Value>().await.unwrap().get("warnings").is_none(), "opted in: no rich warning");
+    let got = stored(&c, addr, &both, "rich").await.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(got["hook_config"]["kubeclaw.on_turn_reply"]["include_rich"], true);
+    assert_eq!(count(&log), 1, "positive control: the widening is logged");
+    // an identical re-put and a respelling are not events
+    assert_eq!(put_cap(&c, addr, &both, "rich", &on).await.status(), 200);
+    let mut slash = reply_guard("rich", None);
+    slash["hooks"] = serde_json::json!(["kubeclaw/on_turn_reply"]);
+    slash["hook_config"] = serde_json::json!({"kubeclaw/on_turn_reply": {"on_error": "closed", "include_rich": true}});
+    assert_eq!(put_cap(&c, addr, &both, "rich", &slash).await.status(), 200);
+    assert_eq!(count(&log), 1);
+    // turning it off, then on again, is a second widening
+    let mut off = reply_guard("rich", None);
+    off["hook_config"]["kubeclaw.on_turn_reply"]["include_rich"] = serde_json::json!(false);
+    let r = put_cap(&c, addr, &both, "rich", &off).await;
+    assert_eq!(r.json::<serde_json::Value>().await.unwrap()["warnings"], serde_json::json!([REPLY_RICH_PLAIN]), "false warns like absent");
+    assert_eq!(count(&log), 1, "narrowing is not an event");
+    assert_eq!(put_cap(&c, addr, &both, "rich", &on).await.status(), 200);
+    assert_eq!(count(&log), 2);
+    // 3. a mandatory guard: the coverage line, then the stronger warning; opted in, only the coverage line
+    let r = put_cap(&c, addr, &both, "richall", &reply_guard("richall", Some("all"))).await;
+    let w = r.json::<serde_json::Value>().await.unwrap()["warnings"].clone();
+    assert_eq!(w.as_array().unwrap().len(), 2, "{w}");
+    assert_eq!(w[1], REPLY_RICH_MANDATORY);
+    assert!(!w.as_array().unwrap().iter().any(|x| x == REPLY_RICH_PLAIN), "{w}");
+    let mut all_on = reply_guard("richall", Some("all"));
+    all_on["hook_config"]["kubeclaw.on_turn_reply"]["include_rich"] = serde_json::json!(true);
+    let w = put_cap(&c, addr, &both, "richall", &all_on).await.json::<serde_json::Value>().await.unwrap()["warnings"].clone();
+    assert_eq!(w, serde_json::json!(["hook kubeclaw.on_turn_reply is mandatory for all principals, including anonymous and unverified-channel senders"]));
+    // 4. a hook that does not declare on_turn_reply gets no rich warning
+    let mut pre = capability_json("richpre", &[]);
+    pre["hooks"] = serde_json::json!(["kubeclaw.on_turn_pre"]);
+    let r = put_cap(&c, addr, &both, "richpre", &pre).await;
+    let body = r.json::<serde_json::Value>().await.unwrap();
+    assert!(!body["warnings"].to_string().contains("include_rich"), "{body}");
+    // 5. refused on any other hook, with the exact text; a non-boolean is a 400
+    let mut wrong = capability_json("richbad", &[]);
+    wrong["hooks"] = serde_json::json!(["kubeclaw.on_turn_pre"]);
+    wrong["hook_config"] = serde_json::json!({"kubeclaw.on_turn_pre": {"include_rich": true}});
+    let r = put_cap(&c, addr, &both, "richbad", &wrong).await;
+    assert_eq!(r.status(), 400);
+    let body = r.text().await.unwrap();
+    assert!(body.contains("hook_config include_rich is only allowed on kubeclaw.on_turn_reply, not kubeclaw.on_turn_pre"), "{body}");
+    for bad in [serde_json::json!("yes"), serde_json::json!(1), serde_json::json!(null)] {
+        let mut m = reply_guard("richbad", None);
+        m["hook_config"]["kubeclaw.on_turn_reply"]["include_rich"] = bad.clone();
+        assert_eq!(put_cap(&c, addr, &both, "richbad", &m).await.status(), 400, "{bad}");
+    }
+    assert_eq!(stored(&c, addr, &both, "richbad").await.status(), 404, "nothing was stored");
+}
+
 /// A started admin server with a logged-in capability admin; the four retain tests below share this setup.
 async fn retain_env() -> (PgPool, kubeclaw_test_support::Guard, std::net::SocketAddr, reqwest::Client, String) {
     let (pool, g) = test_pool().await;
@@ -4104,7 +4176,10 @@ async fn put_all_scope_without_admin_roles_is_403_escalation_refused() {
 async fn put_all_scope_with_admin_roles_succeeds_warns_and_logs_once() {
     let log = shared_log_buf();
     let (_pool, _g, addr, c, _caps, both) = two_admins().await;
-    let want = serde_json::json!(["hook kubeclaw.on_turn_reply is mandatory for all principals, including anonymous and unverified-channel senders"]);
+    let want = serde_json::json!([
+        "hook kubeclaw.on_turn_reply is mandatory for all principals, including anonymous and unverified-channel senders",
+        "mandatory on_turn_reply without include_rich: attachments and links in replies bypass this mandatory review"
+    ]);
     let r = put_cap(&c, addr, &both, "rglog", &reply_guard("rglog", Some("all"))).await;
     assert_eq!(r.status(), 201);
     let body = r.json::<serde_json::Value>().await.unwrap();
@@ -4125,9 +4200,10 @@ async fn put_all_scope_with_admin_roles_succeeds_warns_and_logs_once() {
     m["identity_claims"] = serde_json::json!({"username": true});
     m["uses"] = serde_json::json!({"llm": true});
     let w = put_cap(&c, addr, &both, "rglog", &m).await.json::<serde_json::Value>().await.unwrap()["warnings"].clone();
-    assert_eq!(w.as_array().unwrap().len(), 3, "{w}");
+    assert_eq!(w.as_array().unwrap().len(), 4, "{w}");
     assert_eq!(w[1], "identity_claims disclose the declared username/email/groups of all principals on verified channels to capability rglog (hook kubeclaw.on_turn_reply has scope all)");
     assert_eq!(w[2], "hook kubeclaw.on_turn_reply is mandatory and capability rglog declares uses: its own gateway calls run as svc:rglog, which must exist and be active or the guard fails per its on_error");
+    assert_eq!(w[3], "mandatory on_turn_reply without include_rich: attachments and links in replies bypass this mandatory review");
 }
 
 #[tokio::test]
