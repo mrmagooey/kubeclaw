@@ -425,6 +425,8 @@ Accepted limits: a warning, not a refusal, for non-cluster endpoints (existing d
 
 Follow-ups: per-user upstream keys (#118), OAuth for remote MCP servers, an `smtp` entry kind (mail goes through HTTP mail APIs today), a per-entry allow flag for which capabilities may bind a `Host` credential.
 
+Gate (2026-11-10): 127/131 files, 682/4/3 ignored, 8501 s against an 8839 s baseline. All four failures were harness or environment, passing on re-run: `docs_triage_batch_a` still pinned the endpoint-check sentence this cycle rewrote (pin updated); `admin_pagination` capped a `limit=1` walk at 500 pages while the shared cluster holds 520 users (cap raised to 20 000, still a loop guard); `irc` found no `e2e/.ergo-tls` in the new worktree (copied); `graceful_shutdown` is the channel-matrix `/sync` drain again (passed 2/2 with channel-matrix scaled to 0).
+
 ### Project-wide
 16. **There is no CI.** Every tier — unit, testcontainers, live-cluster e2e —
     runs only when a human or agent chooses to. This is the single largest
