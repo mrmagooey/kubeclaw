@@ -1,6 +1,6 @@
 //! `KUBECLAW_TURN_TOOL_CONCURRENCY` reaches the turn registry the way the binary builds it
 //! (docs/specs/2026-11-08-v2-parallel-tool-calls.md 14, `the_binary_wires_turn_tool_concurrency`). This file holds ONE test because it
-//! sets process environment variables.
+//! sets process environment variables. It also pins `KUBECLAW_APPROVAL_MAX_ARGS_BYTES` (docs/specs/2026-11-09-v2-approval-args-ceiling.md).
 
 use kubeclaw_coordinator::turn::control::TurnControl;
 use kubeclaw_coordinator::CoordinatorConfig;
@@ -20,13 +20,17 @@ fn the_binary_wires_turn_tool_concurrency() {
     }
     // a NON-default value, so a forgotten `.with_tool_concurrency(..)` in the chain cannot pass by coincidence
     std::env::set_var("KUBECLAW_TURN_TOOL_CONCURRENCY", "2");
+    std::env::set_var("KUBECLAW_APPROVAL_MAX_ARGS_BYTES", "8000");
     let config = CoordinatorConfig::from_env().expect("the required variables are set");
     assert_eq!(config.turn_tool_concurrency, 2);
     assert_eq!(TurnControl::from_config(&config).tool_concurrency(), 2, "from_config carries the bound");
+    assert_eq!(TurnControl::from_config(&config).approval_max_args_bytes(), 8000, "from_config carries the approval ceiling");
     // positive control: the default when the variable is unset
     std::env::remove_var("KUBECLAW_TURN_TOOL_CONCURRENCY");
+    std::env::remove_var("KUBECLAW_APPROVAL_MAX_ARGS_BYTES");
     let config = CoordinatorConfig::from_env().unwrap();
     assert_eq!(TurnControl::from_config(&config).tool_concurrency(), 4);
+    assert_eq!(TurnControl::from_config(&config).approval_max_args_bytes(), 4000);
     // the bounds the registry already carried still come through the same function
     assert_eq!(TurnControl::from_config(&config).approval_timeout(), config.approval_timeout);
     // and the binary builds its registry through it

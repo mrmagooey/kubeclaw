@@ -903,7 +903,7 @@ async fn hostile_arguments_reach_the_guard_verbatim_and_a_boundary_rewrite_dispa
 
 #[tokio::test]
 async fn a_large_rewrite_on_a_gated_tool_is_refused_by_the_approval_ceiling() {
-    // 4 001..=65 536 canonical bytes pass the guard but not approval_gate's own 4 000-byte ceiling
+    // 4 001..=65 536 canonical bytes pass the guard but not approval_gate's own ceiling (default 4 000 bytes, KUBECLAW_APPROVAL_MAX_ARGS_BYTES)
     let big = json!({"to": "x".repeat(4500)});
     let w = world(
         send_script(json!({"to": "a@example.com"})),

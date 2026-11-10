@@ -89,6 +89,9 @@ pub struct CoordinatorConfig {
     pub turn_max: std::time::Duration,
     /// `KUBECLAW_APPROVAL_TIMEOUT_SECONDS` (default 120, 10..=3600): how long a tool-approval request stays pending.
     pub approval_timeout: std::time::Duration,
+    /// `KUBECLAW_APPROVAL_MAX_ARGS_BYTES` (default 4000, `1000..=32768`, docs/specs/2026-11-09-v2-approval-args-ceiling.md): the
+    /// largest canonical arguments, in bytes, an approval prompt may show; a gated call over it is refused `args_too_large`.
+    pub approval_max_args_bytes: usize,
     /// `KUBECLAW_TURN_TOOL_CONCURRENCY` (default 4, `1..=8`, docs/specs/2026-11-08-v2-parallel-tool-calls.md section 5): how many
     /// opted-in tool calls of ONE turn may run at once. Per turn, not global; `1` runs every call one after another as before.
     pub turn_tool_concurrency: usize,
@@ -196,6 +199,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("workspace_init_image", &self.workspace_init_image)
             .field("turn_max", &self.turn_max)
             .field("approval_timeout", &self.approval_timeout)
+            .field("approval_max_args_bytes", &self.approval_max_args_bytes)
             .field("turn_tool_concurrency", &self.turn_tool_concurrency)
             .field("oidc_issuer", &self.oidc_issuer)
             .field("oidc_clock_skew_secs", &self.oidc_clock_skew_secs)
@@ -415,6 +419,7 @@ impl CoordinatorConfig {
         let broker_verify_base_url = std::env::var("KUBECLAW_BROKER_VERIFY_BASE_URL").ok();
         let turn_max = parse_turn_max(std::env::var_os("KUBECLAW_TURN_MAX_SECONDS").as_deref())?;
         let approval_timeout = parse_approval_timeout(std::env::var_os("KUBECLAW_APPROVAL_TIMEOUT_SECONDS").as_deref())?;
+        let approval_max_args_bytes = parse_approval_max_args_bytes(std::env::var_os("KUBECLAW_APPROVAL_MAX_ARGS_BYTES").as_deref())?;
         let turn_tool_concurrency =
             parse_turn_tool_concurrency(std::env::var_os("KUBECLAW_TURN_TOOL_CONCURRENCY").as_deref())?;
         let background = BackgroundConfig::from_lookup(|k| std::env::var_os(k))?;
@@ -441,6 +446,7 @@ impl CoordinatorConfig {
             workspace_init_image,
             turn_max,
             approval_timeout,
+            approval_max_args_bytes,
             turn_tool_concurrency,
             oidc_issuer,
             oidc_clock_skew_secs,
@@ -706,6 +712,13 @@ pub fn parse_approval_timeout(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<s
     parse_bounded_seconds("KUBECLAW_APPROVAL_TIMEOUT_SECONDS", raw, 120, 10, 3600).map(std::time::Duration::from_secs)
 }
 
+/// Parses `KUBECLAW_APPROVAL_MAX_ARGS_BYTES` (docs/specs/2026-11-09-v2-approval-args-ceiling.md section 3): unset = 4000;
+/// otherwise ASCII digits only within `1000..=32768`. Anything else is a startup error naming the variable.
+pub fn parse_approval_max_args_bytes(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<usize> {
+    use crate::turn::approval::{DEFAULT_APPROVAL_MAX_ARGS_BYTES as D, MAX_APPROVAL_MAX_ARGS_BYTES as MAX, MIN_APPROVAL_MAX_ARGS_BYTES as MIN};
+    parse_bounded_seconds("KUBECLAW_APPROVAL_MAX_ARGS_BYTES", raw, D as u64, MIN as u64, MAX as u64).map(|n| n as usize)
+}
+
 /// Default for `KUBECLAW_TURN_TOOL_CONCURRENCY`: up to this many opted-in tool calls of one turn run at once.
 pub const DEFAULT_TURN_TOOL_CONCURRENCY: usize = 4;
 
@@ -746,6 +759,7 @@ mod tests {
         "KUBECLAW_JOB_RUNNER",
         "KUBECLAW_TURN_MAX_SECONDS",
         "KUBECLAW_TURN_TOOL_CONCURRENCY",
+        "KUBECLAW_APPROVAL_MAX_ARGS_BYTES",
         "KUBECLAW_OIDC_CLOCK_SKEW_SECS",
         "KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS",
         "KUBECLAW_GRPC_BIND",
@@ -943,6 +957,7 @@ mod tests {
             workspace_init_image: "kubeclaw-coordinator:e2e".to_string(),
             turn_max: std::time::Duration::from_secs(3600),
             approval_timeout: std::time::Duration::from_secs(120),
+            approval_max_args_bytes: crate::turn::approval::DEFAULT_APPROVAL_MAX_ARGS_BYTES,
             turn_tool_concurrency: DEFAULT_TURN_TOOL_CONCURRENCY,
             oidc_issuer: None,
             oidc_clock_skew_secs: 60,
@@ -1568,7 +1583,31 @@ mod tests {
         std::env::set_var("KUBECLAW_TURN_TOOL_CONCURRENCY", "9");
         let err = CoordinatorConfig::from_env().unwrap_err().to_string();
         assert!(err.contains("KUBECLAW_TURN_TOOL_CONCURRENCY"), "a bad value aborts startup naming the variable: {err}");
+        std::env::remove_var("KUBECLAW_TURN_TOOL_CONCURRENCY");
+        assert_eq!(CoordinatorConfig::from_env().unwrap().approval_max_args_bytes, 4000, "unset");
+        std::env::set_var("KUBECLAW_APPROVAL_MAX_ARGS_BYTES", "8000");
+        assert_eq!(CoordinatorConfig::from_env().unwrap().approval_max_args_bytes, 8000, "the variable reaches the config");
+        std::env::set_var("KUBECLAW_APPROVAL_MAX_ARGS_BYTES", "40000");
+        let err = CoordinatorConfig::from_env().unwrap_err().to_string();
+        assert!(err.contains("KUBECLAW_APPROVAL_MAX_ARGS_BYTES"), "a bad value aborts startup naming the variable: {err}");
         clear_all();
+    }
+
+    #[test]
+    fn approval_max_args_bytes_parses_within_bounds() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let p = |s: Option<&str>| parse_approval_max_args_bytes(s.map(OsStr::new));
+        assert_eq!(p(None).unwrap(), 4000, "unset");
+        assert_eq!(p(Some("1000")).unwrap(), 1000);
+        assert_eq!(p(Some("32768")).unwrap(), 32768);
+        assert_eq!(p(Some("8000")).unwrap(), 8000);
+        for bad in ["999", "32769", "-1", " 8000", "8000 ", "", "4k", "+4000", "0"] {
+            let err = p(Some(bad)).unwrap_err().to_string();
+            assert!(err.contains("KUBECLAW_APPROVAL_MAX_ARGS_BYTES must be an integer between 1000 and 32768"), "{bad:?}: {err}");
+        }
+        let err = parse_approval_max_args_bytes(Some(OsStr::from_bytes(b"\xff"))).unwrap_err().to_string();
+        assert!(err.contains("KUBECLAW_APPROVAL_MAX_ARGS_BYTES"), "non-UTF-8: {err}");
     }
 
     #[test]
