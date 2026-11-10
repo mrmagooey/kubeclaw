@@ -663,10 +663,14 @@ async fn run_server_inner(
         )),
     ];
 
-    let capabilities: Arc<dyn CapabilityClient> = Arc::new(HttpMcpClient::with_extra_roots(
-        kubeclaw_coordinator::capability::CAPABILITY_CALL_TIMEOUT,
-        capability_roots,
-    ));
+    let capabilities: Arc<dyn CapabilityClient> = Arc::new(
+        HttpMcpClient::with_extra_roots(
+            kubeclaw_coordinator::capability::CAPABILITY_CALL_TIMEOUT,
+            capability_roots,
+        )
+        // The broker base the gateway's `UpstreamClient` uses; an upstream capability is reached through it.
+        .with_broker(broker_bare_base_url.clone(), keyring.clone()),
+    );
 
     // `oidc_issuer`/`oidc_audience`/`broker_oidc_jwks_url` are optional as a
     // group (`CoordinatorConfig::from_env`'s doc comment) -- a deployment

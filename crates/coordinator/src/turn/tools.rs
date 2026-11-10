@@ -6,7 +6,7 @@
 
 use super::TurnContext;
 use crate::capability::health::{CapabilityHealth, Observation, Source};
-use crate::capability::{CapabilityClient, ErrorClass};
+use crate::capability::{CapabilityClient, ErrorClass, McpTarget};
 use kubeclaw_broker::KeyRing;
 use kubeclaw_policy::{AuthzRequest, Decision, PermissionSet, PolicyEngine, ResourceRef, Verb};
 use kubeclaw_store::capability::CapabilityRow;
@@ -748,6 +748,16 @@ enum ListMode {
     PerTool,
 }
 
+/// One capability admitted to the listing pass: its row, how to reach it, the identity token (empty for a broker target, which
+/// needs none), the health epoch read before dialling and the admission mode.
+struct Listing {
+    row: CapabilityRow,
+    target: McpTarget,
+    token: String,
+    epoch: u64,
+    mode: ListMode,
+}
+
 /// Pass 1 of step 6's capability handling: for every `capability_manifest`
 /// row the principal is authorized for at capability level, or holds a
 /// per-tool grant for, list its tools and qualify each name
@@ -779,7 +789,7 @@ async fn visible_capability_tools(
 
     // Authorize and mint FIRST, serially: both are local (a policy query and an EdDSA signature), and a capability for which
     // the principal holds no grant at any level must never be dialled at all, so this cannot be folded into the fan-out below.
-    let mut to_list: Vec<(CapabilityRow, String, u64, ListMode)> = Vec::new();
+    let mut to_list: Vec<Listing> = Vec::new();
     // `effective_grants` is a read with no audit row; fetched at most once per listing pass, only if some capability is denied.
     let mut held: Option<PermissionSet> = None;
     for row in kubeclaw_store::capability::load_all_capability_manifests(pool).await? {
@@ -811,18 +821,34 @@ async fn visible_capability_tools(
             }
             continue;
         }
-        // Listing is additive: a capability whose identity cannot be minted is
-        // skipped (never dialled) rather than aborting the whole turn.
-        let token = match listing_identity(keyring, ctx, &row.name, capability_token_ttl) {
+        // One resolver for every caller (docs/specs/2026-11-09-v2-capability-upstream.md section 5). An upstream capability whose
+        // transport cannot be resolved is unavailable; it is never dialled directly as a fallback.
+        let target = match capabilities.target_for(&row.endpoint, row.upstream.as_ref()) {
             Ok(t) => t,
             Err(e) => {
-                tracing::warn!(error = ?e, capability = %row.name, "minting identity for tool listing failed; capability skipped");
+                tracing::warn!(error = ?e, capability = %row.name, "resolving the capability transport failed; capability skipped");
+                if mode == ListMode::Full {
+                    unavailable.push(row.name.clone());
+                }
                 continue;
+            }
+        };
+        // Listing is additive: a capability whose identity cannot be minted is skipped (never dialled). An upstream capability
+        // is sent no identity token at all.
+        let token = if target.is_broker() {
+            String::new()
+        } else {
+            match listing_identity(keyring, ctx, &row.name, capability_token_ttl) {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::warn!(error = ?e, capability = %row.name, "minting identity for tool listing failed; capability skipped");
+                    continue;
+                }
             }
         };
         // Read BEFORE dialling (SD5): a re-PUT during the listing drops this observation.
         let epoch = health.epoch(&row.name);
-        to_list.push((row, token, epoch, mode));
+        to_list.push(Listing { row, target, token, epoch, mode });
     }
 
     // The network calls run CONCURRENTLY under one overall budget (spec §2).
@@ -840,15 +866,16 @@ async fn visible_capability_tools(
     //
     // Each listing records its own outcome AS IT FINISHES, so a budget overrun can be blamed on the right capability.
     let finished = std::sync::Mutex::new(std::collections::HashSet::<String>::new());
-    let listings = futures::future::join_all(to_list.iter().map(|(row, token, epoch, _)| {
+    let listings = futures::future::join_all(to_list.iter().map(|l| {
         let finished = &finished;
         async move {
-            let listed = capabilities.list_tools(&row.endpoint, token).await;
-            health.record_outcome(&row.name, *epoch, Source::Listing, &listed);
-            finished
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(row.name.clone());
+            // Direct capabilities keep today's `list_tools` call EXACTLY; only a broker target uses the new surface.
+            let listed = match &l.target {
+                McpTarget::Direct { endpoint } => capabilities.list_tools(endpoint, &l.token).await,
+                McpTarget::Broker { .. } => capabilities.list_tools_at(&l.target, &l.token).await,
+            };
+            health.record_outcome(&l.row.name, l.epoch, Source::Listing, &listed);
+            finished.lock().unwrap_or_else(|p| p.into_inner()).insert(l.row.name.clone());
             listed
         }
     }));
@@ -858,22 +885,13 @@ async fn visible_capability_tools(
             // Spec 9.2: the capabilities that never completed are the timeouts. The budget behaviour itself is unchanged.
             {
                 let done = finished.lock().unwrap_or_else(|p| p.into_inner());
-                for (row, _, epoch, _) in &to_list {
-                    if !done.contains(&row.name) {
-                        health.record(
-                            &row.name,
-                            *epoch,
-                            Observation::Failure(ErrorClass::Timeout, None),
-                        );
+                for l in &to_list {
+                    if !done.contains(&l.row.name) {
+                        health.record(&l.row.name, l.epoch, Observation::Failure(ErrorClass::Timeout, None));
                     }
                 }
             }
-            unavailable.extend(
-                to_list
-                    .iter()
-                    .filter(|(_, _, _, mode)| *mode == ListMode::Full)
-                    .map(|(row, _, _, _)| row.name.clone()),
-            );
+            unavailable.extend(to_list.iter().filter(|l| l.mode == ListMode::Full).map(|l| l.row.name.clone()));
             // Fail open, exactly as an individual unreachable capability
             // does (§7.2): the turn proceeds with no capability tools rather
             // than failing. Loud, because a turn silently losing every
@@ -887,7 +905,7 @@ async fn visible_capability_tools(
         }
     };
 
-    for ((row, _token, _epoch, mode), listed) in to_list.into_iter().zip(results) {
+    for (Listing { row, mode, .. }, listed) in to_list.into_iter().zip(results) {
         match listed {
             Ok(tools) => {
                 for item in unmatched_approval_items(&row, &tools) {

@@ -6154,3 +6154,60 @@ async fn a_nested_mcp_call_under_a_task_delegation_carries_the_task_id_and_ends_
     assert_eq!(s, 401, "tools/list is refused after the task ended: {v}");
     assert!(msg(&v).starts_with("task_ended"));
 }
+
+/// Capability `upstream` through `/mcp` (docs/specs/2026-11-09-v2-capability-upstream.md section 5): the callee is listed and called by
+/// its broker target with no identity token, no delegation and an empty call context, even though its `uses` would make a Direct
+/// callee receive a child delegation.
+async fn make_upstream(pool: &PgPool, name: &str) {
+    sqlx::query("UPDATE capability_manifest SET endpoint = 'https://mcp.example.com/v1/mcp', upstream = '{\"credential\": \"mcp-static\"}'::jsonb WHERE name = $1")
+        .bind(name)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_upstream_callee_is_listed_and_called_by_its_broker_target_with_nothing_kubeclaw_minted() {
+    let broker_url = format!("{}/mcp-static/v1/mcp", kubeclaw_coordinator::capability::DEFAULT_TARGET_BROKER_BASE);
+    let rec = Recorder::default().with_tools(&broker_url, &["search"]).with_tools(&ep("direct"), &["search"]);
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(
+        &gw,
+        &["up", "direct"],
+        &[("up", json!({"llm": true})), ("direct", json!({"llm": true}))],
+        &["up", "direct"],
+    )
+    .await;
+    make_upstream(&gw.pool, "up").await;
+    let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    let names: Vec<&str> = v["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["direct__search", "up__search"], "{v}");
+    let listed = rec.list_identities.lock().unwrap().clone();
+    assert!(listed.contains(&(broker_url.clone(), String::new())), "the upstream callee is listed by its broker URL with no identity: {listed:?}");
+    assert!(listed.iter().any(|(e, t)| e == &ep("direct") && !t.is_empty()), "positive control: the Direct callee still gets an identity token");
+    let (s, v) = call(&gw, &tok, "up__search").await;
+    assert_eq!((s, v["result"]["content"][0]["text"].as_str()), (200, Some("called")), "{v}");
+    let (s, v) = call(&gw, &tok, "direct__search").await;
+    assert_eq!(s, 200, "{v}");
+    let calls = rec.calls();
+    let up = calls.iter().find(|c| c.endpoint == broker_url).expect("the upstream call");
+    assert_eq!((up.identity.as_str(), up.delegation.as_deref(), &up.call_ctx), ("", None, &kubeclaw_coordinator::CallContext::default()));
+    let direct = calls.iter().find(|c| c.endpoint == ep("direct")).expect("the direct call");
+    assert!(!direct.identity.is_empty() && direct.delegation.is_some(), "positive control: a Direct callee with uses gets identity and a child delegation");
+}
+
+#[tokio::test]
+async fn a_disabled_principal_cannot_call_an_upstream_callee_through_the_gateway() {
+    let broker_url = format!("{}/mcp-static/v1/mcp", kubeclaw_coordinator::capability::DEFAULT_TARGET_BROKER_BASE);
+    let (gw, rec) = start_mcp(cfg(), Recorder::default().with_tools(&broker_url, &["search"])).await;
+    let (svc, tok) = mcp_world(&gw, &["up"], &[("up", json!({}))], &["up"]).await;
+    make_upstream(&gw.pool, "up").await;
+    let (s, v) = call(&gw, &tok, "up__search").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(rec.calls().len(), 1, "positive control: the active principal's call reached the callee");
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(svc).execute(&gw.pool).await.unwrap();
+    let (s, v) = call(&gw, &tok, "up__search").await;
+    assert!(s != 200 || v.get("error").is_some() || v["result"]["isError"] == true, "refused: {s} {v}");
+    assert_eq!(rec.calls().len(), 1, "no further call reached the callee: {:?}", rec.calls());
+}
