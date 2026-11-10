@@ -403,6 +403,31 @@ mod tests {
     }
 
     #[test]
+    fn capability_manifest_upstream_shapes() {
+        use serde_json::json;
+        let with = |v: Value| {
+            let mut m = minimal_capability_manifest();
+            m["upstream"] = v;
+            validate(SchemaKind::ManifestCapability, &m)
+        };
+        assert!(validate(SchemaKind::ManifestCapability, &minimal_capability_manifest()).is_ok(), "absent is fine");
+        assert!(with(json!({"credential": "mcp-static"})).is_ok());
+        assert!(with(json!({"credential": "a"})).is_ok());
+        assert!(with(json!({"credential": "x".repeat(63)})).is_ok(), "63 is the limit");
+        for (bad, why) in [
+            (json!({}), "credential is required"),
+            (json!({"credential": ""}), "empty"),
+            (json!({"credential": "x".repeat(64)}), "over 63"),
+            (json!({"credential": "a", "url": "https://x"}), "unknown member"),
+            (json!({"credential": 7}), "non-string"),
+            (json!("mcp-static"), "not an object"),
+            (json!(null), "null"),
+        ] {
+            assert!(with(bad.clone()).is_err(), "{why}: {bad}");
+        }
+    }
+
+    #[test]
     fn capability_manifest_parallel_tools_items() {
         use serde_json::json;
         let with = |items: Value| {

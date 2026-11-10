@@ -83,6 +83,7 @@ async fn requests(server: &MockServer, method: &str) -> Vec<Request> {
 
 fn manifest(endpoint: &str, user_credentials: &[&str]) -> CapabilityManifest {
     CapabilityManifest {
+        upstream: None,
         approval_tools: Vec::new(),
         parallel_tools: Vec::new(),
         name: CAP.to_string(),

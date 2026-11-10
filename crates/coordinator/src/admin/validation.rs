@@ -2622,6 +2622,7 @@ mod tests {
 
     fn parallel_cap(parallel: &[&str], approval: &[&str]) -> kubeclaw_store::registry::CapabilityManifest {
         kubeclaw_store::registry::CapabilityManifest {
+            upstream: None,
             name: "c".into(),
             image: format!("ex.com/c@sha256:{}", "0".repeat(64)),
             endpoint: "https://c.caps.svc.cluster.local:8443/mcp".into(),

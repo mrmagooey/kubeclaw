@@ -292,6 +292,30 @@ fn list_matches(items: &[String], raw: &str) -> bool {
     items.iter().any(|i| i == "*" || i == raw)
 }
 
+/// Where a capability's MCP traffic goes when it is NOT dialled directly (docs/specs/2026-11-09-v2-capability-upstream.md section 3):
+/// the broker catalog `Host` entry whose credential the broker stamps. Validated at the admin route; read closed everywhere else
+/// (`upstream_from_db`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Upstream {
+    pub credential: String,
+}
+
+/// Reads `capability_manifest.upstream`. SQL NULL and JSON null are "no upstream". Any other value that is not exactly
+/// `{"credential": "<non-empty string>"}` is returned as an `Upstream` with an EMPTY credential, never as `None`: a damaged column
+/// must not turn an upstream-routed capability into a direct one (that would send the KubeClaw identity token to a third party).
+/// Consumers refuse an empty credential.
+pub fn upstream_from_db(capability: &str, value: Option<serde_json::Value>) -> Option<Upstream> {
+    let v = value.filter(|v| !v.is_null())?;
+    match serde_json::from_value::<Upstream>(v) {
+        Ok(u) if !u.credential.is_empty() => Some(u),
+        _ => {
+            tracing::error!(capability, "capability_manifest.upstream is malformed; the capability stays upstream-routed with no usable credential and every call is refused");
+            Some(Upstream { credential: String::new() })
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CapabilityManifest {
     pub name: String,
@@ -316,6 +340,9 @@ pub struct CapabilityManifest {
     /// (docs/specs/2026-11-08-v2-parallel-tool-calls.md 4.3). Always serialized.
     #[serde(default)]
     pub parallel_tools: Vec<String>,
+    /// Route this capability's MCP traffic through the broker (docs/specs/2026-11-09-v2-capability-upstream.md). Omitted from GET when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<Upstream>,
     #[serde(default)]
     pub uses: Uses,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -739,8 +766,8 @@ pub async fn put_capability_with_principal(
     // identical helm re-apply does NOT reset health. Casts keep the parameter types unambiguous.
     let changed: bool = if existing.is_some() {
         sqlx::query_scalar(
-            "SELECT (image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account, hook_config, approval_tools, parallel_tools) \
-             IS DISTINCT FROM ($2::text, $3::text, $4::text[], $5::text[], $6::text[], $7::jsonb, $8::jsonb, $9::text, $10::text, $11::jsonb, $12::jsonb, $13::jsonb) \
+            "SELECT (image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account, hook_config, approval_tools, parallel_tools, upstream) \
+             IS DISTINCT FROM ($2::text, $3::text, $4::text[], $5::text[], $6::text[], $7::jsonb, $8::jsonb, $9::text, $10::text, $11::jsonb, $12::jsonb, $13::jsonb, $14::jsonb) \
              FROM capability_manifest WHERE name = $1",
         )
         .bind(&m.name)
@@ -756,14 +783,15 @@ pub async fn put_capability_with_principal(
         .bind(serde_json::to_value(&m.hook_config)?)
         .bind(serde_json::json!(m.approval_tools))
         .bind(serde_json::json!(m.parallel_tools))
+        .bind(m.upstream.as_ref().map(serde_json::to_value).transpose()?)
         .fetch_one(&mut *tx)
         .await?
     } else {
         false
     };
     let upserted = sqlx::query(
-        "INSERT INTO capability_manifest (name, image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account, hook_config, approval_tools, parallel_tools)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+        "INSERT INTO capability_manifest (name, image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account, hook_config, approval_tools, parallel_tools, upstream)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
          ON CONFLICT (name) DO UPDATE SET
             image = EXCLUDED.image, endpoint = EXCLUDED.endpoint,
             credentials = EXCLUDED.credentials, user_credentials = EXCLUDED.user_credentials, hooks = EXCLUDED.hooks,
@@ -771,7 +799,7 @@ pub async fn put_capability_with_principal(
             workload_namespace = EXCLUDED.workload_namespace,
             workload_service_account = EXCLUDED.workload_service_account,
             hook_config = EXCLUDED.hook_config, approval_tools = EXCLUDED.approval_tools,
-            parallel_tools = EXCLUDED.parallel_tools",
+            parallel_tools = EXCLUDED.parallel_tools, upstream = EXCLUDED.upstream",
     )
     .bind(&m.name)
     .bind(&m.image)
@@ -786,6 +814,7 @@ pub async fn put_capability_with_principal(
     .bind(serde_json::to_value(&m.hook_config)?)
     .bind(serde_json::json!(m.approval_tools))
     .bind(serde_json::json!(m.parallel_tools))
+    .bind(m.upstream.as_ref().map(serde_json::to_value).transpose()?)
     .execute(&mut *tx)
     .await;
     if let Err(e) = upserted {
@@ -869,6 +898,7 @@ type CapabilityRow = (
     serde_json::Value,
     serde_json::Value,
     serde_json::Value,
+    Option<serde_json::Value>,
 );
 
 fn capability_from_row(row: CapabilityRow) -> CapabilityManifest {
@@ -886,12 +916,14 @@ fn capability_from_row(row: CapabilityRow) -> CapabilityManifest {
         hook_config,
         approval_tools,
         parallel_tools,
+        upstream,
     ) = row;
     let uses = uses_from_db("capability", &name, uses);
     let identity_claims = identity_claims_from_db("capability", &name, identity_claims);
     let hook_config = crate::hook_config::hook_config_from_db("capability", &name, hook_config);
     let approval_tools = approval_tools_from_db(&name, approval_tools);
     let parallel_tools = parallel_tools_from_db(&name, parallel_tools);
+    let upstream = upstream_from_db(&name, upstream);
     CapabilityManifest {
         name,
         image,
@@ -902,6 +934,7 @@ fn capability_from_row(row: CapabilityRow) -> CapabilityManifest {
         hook_config,
         approval_tools,
         parallel_tools,
+        upstream,
         uses,
         identity_claims,
         workload: workload_from_columns(workload_namespace, workload_service_account),
@@ -936,7 +969,7 @@ fn string_list_from_db(field: &'static str, capability: &str, value: serde_json:
         .collect()
 }
 
-const CAPABILITY_COLUMNS: &str = "name, image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account, hook_config, approval_tools, parallel_tools";
+const CAPABILITY_COLUMNS: &str = "name, image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account, hook_config, approval_tools, parallel_tools, upstream";
 
 /// One `capability_manifest` x `"user"` row of the exchange mapping (spec §7.7). `principal`/`status`/`token_epoch`
 /// are `None` when the capability's `svc:<name>` principal does not exist.

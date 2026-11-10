@@ -4517,6 +4517,7 @@ mod claims_site_tests {
         let ring = KeyRing::generate("k1");
         let d = deps(&pool, &ring);
         let capability = kubeclaw_store::capability::CapabilityRow {
+            upstream: None,
             approval_tools: Vec::new(),
             parallel_tools: Vec::new(),
             name: "echo".into(),
@@ -4557,6 +4558,7 @@ mod claims_site_tests {
         let (_off, on) = seed_users(&pool).await;
         let ring = KeyRing::generate("k1");
         let capability = kubeclaw_store::capability::CapabilityRow {
+            upstream: None,
             approval_tools: Vec::new(),
             parallel_tools: Vec::new(),
             name: "rag".into(),

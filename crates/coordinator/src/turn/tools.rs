@@ -1379,6 +1379,7 @@ mod loader_tests {
     async fn load_all_capability_manifests_carries_parallel_tools() {
         let (pool, _db) = kubeclaw_test_support::fresh_db().await;
         let m = kubeclaw_store::registry::CapabilityManifest {
+            upstream: None,
             name: "echo".into(),
             image: format!("ex.com/echo@sha256:{}", "0".repeat(64)),
             endpoint: "http://capability-echo:8080/mcp".into(),
@@ -1433,6 +1434,7 @@ mod loader_tests {
     async fn load_all_capability_manifests_carries_approval_tools() {
         let (pool, _db) = kubeclaw_test_support::fresh_db().await;
         let m = kubeclaw_store::registry::CapabilityManifest {
+            upstream: None,
             name: "echo".into(),
             image: format!("ex.com/echo@sha256:{}", "0".repeat(64)),
             endpoint: "http://capability-echo:8080/mcp".into(),
@@ -1667,6 +1669,7 @@ mod parallel_eligible_tests {
             input_schema: serde_json::json!({}),
             source: ToolSource::Capability {
                 capability: CapabilityRow {
+                    upstream: None,
                     name: "echo".into(),
                     endpoint: "http://echo".into(),
                     hooks: vec![],
@@ -1771,6 +1774,7 @@ mod unmatched_approval_tests {
 
     fn row(items: &[&str]) -> CapabilityRow {
         CapabilityRow {
+            upstream: None,
             name: "c".into(),
             endpoint: "http://c".into(),
             hooks: vec![],

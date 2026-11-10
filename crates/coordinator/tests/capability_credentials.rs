@@ -83,6 +83,7 @@ fn manifest(
     credentials: &[&str],
 ) -> CapabilityManifest {
     CapabilityManifest {
+        upstream: None,
         approval_tools: Vec::new(),
         parallel_tools: Vec::new(),
         name: name.to_string(),
