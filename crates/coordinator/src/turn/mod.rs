@@ -24,7 +24,7 @@ pub(crate) mod workspace;
 
 use crate::auth::matrix::MatrixVerifier;
 use crate::capability::health::Source;
-use crate::capability::{CallContext, CapabilityClient};
+use crate::capability::{CallContext, CapabilityClient, McpTarget};
 use crate::ids::{ConversationId, TurnId};
 use crate::jobs::{JobResult, JobRunner, ToolInvocation};
 use crate::llm::{CompletionRequest, LlmProvider, Message, Role, StreamEvent, ToolDef};
@@ -1317,79 +1317,127 @@ async fn dispatch_external_tool_call(
                 ));
             };
 
-            // Per-user credentials (forgejo #118): D0 -> resolve -> broker-origin check -> mint, BEFORE the identity and
-            // delegation mints; every refusal returns here, before `record_outcome`. Principal, turn id and origin come
-            // from the pinned `TurnContext`, never from `arguments`.
-            let user_creds =
-                match capability_user_credentials_coded(deps, keyring, ctx, capability, name).await {
-                    Ok(u) => u,
-                    Err((code, failed)) => return Ok(DispatchResult::failed(code, failed)),
-                };
-
-            // Identity comes from the pinned `TurnContext`, never from the
-            // model-supplied `arguments` -- a model-controlled principal or
-            // conversation_ref here would reopen the impersonation hole
-            // M2a closed.
-            let token = match capability_call_identity(deps, keyring, ctx, capability, name).await {
+            // One resolver for every caller. A transport that cannot be resolved fails only this call; there is no direct fallback.
+            let target = match deps.capabilities.target_for(&capability.endpoint, capability.upstream.as_ref()) {
                 Ok(t) => t,
-                Err(failed) => return Ok(DispatchResult::failed(failure::FailureCode::InternalError, failed)),
-            };
-
-            // A mint failure fails only this call, model-visibly, with a
-            // fixed message (no internals) -- like the credential-deny path.
-            let delegation = match delegation::turn_delegation(
-                keyring,
-                ctx,
-                format!("capability:{}", capability.name),
-                &capability.uses,
-                crate::capability::delegation_ttl(),
-            ) {
-                Ok(d) => d,
                 Err(e) => {
-                    tracing::error!(error = ?e, capability = %capability.name, "minting delegation token failed");
+                    tracing::error!(error = ?e, capability = %capability.name, "resolving the capability transport failed");
                     return Ok(DispatchResult::failed(
-                        failure::FailureCode::InternalError,
-                        error_result(&format!(
-                            "capability tool {name} could not be called: delegation unavailable for this turn"
-                        )),
+                        failure::FailureCode::CapabilityUnavailable,
+                        error_result(&format!("capability tool {name} could not be called: upstream unavailable")),
                     ));
                 }
             };
+            // An upstream capability receives nothing KubeClaw-minted (docs/specs/2026-11-09-v2-capability-upstream.md section 5):
+            // no per-user credentials, no identity token, no delegation, no `kubeclaw/*` request `_meta`.
+            let upstream = target.is_broker();
+            // The identity mint is also what refuses a disabled or erased principal (`principal_claims.rs`: `PrincipalUnavailable`).
+            // An upstream call mints no identity, so that refusal is made explicitly here instead.
+            if upstream {
+                match kubeclaw_store::task::principal_is_active(&deps.pool, ctx.principal).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Ok(DispatchResult::failed(
+                            failure::FailureCode::NotPermitted,
+                            error_result(&format!("capability tool {name} could not be called: identity unavailable for this turn")),
+                        ));
+                    }
+                    Err(e) => {
+                        tracing::error!(error = ?e, capability = %capability.name, "reading the principal state failed");
+                        return Ok(DispatchResult::failed(
+                            failure::FailureCode::InternalError,
+                            error_result(&format!("capability tool {name} could not be called: identity unavailable for this turn")),
+                        ));
+                    }
+                }
+            }
 
-            // A transport error becomes an `isError` result to the model,
-            // not a turn error -- the model can recover from a failed tool
-            // call, matching the Job path's behaviour above. Fail open per
-            // architecture §7.2: a capability outage must not fail the turn.
-            let epoch = deps.health.epoch(&capability.name);
-            let call_ctx = CallContext {
-                turn_id: Some(ctx.turn_id.0.clone()),
-                tool_use_id: Some(tool_use_id.to_string()),
-                max_response_bytes: Some(context::response_budget_bytes(
-                    deps.context_window_tokens,
-                    meta.group_size,
-                )),
-                user_services: user_creds
-                    .as_ref()
-                    .map(|u| u.services.clone())
-                    .unwrap_or_default(),
+            // Per-user credentials (forgejo #118): D0 -> resolve -> broker-origin check -> mint, BEFORE the identity and
+            // delegation mints; every refusal returns here, before `record_outcome`. Principal, turn id and origin come
+            // from the pinned `TurnContext`, never from `arguments`.
+            let user_creds = if upstream {
+                None
+            } else {
+                match capability_user_credentials_coded(deps, keyring, ctx, capability, name).await {
+                    Ok(u) => u,
+                    Err((code, failed)) => return Ok(DispatchResult::failed(code, failed)),
+                }
             };
-            let called = deps
-                .capabilities
-                .call_tool_with_meta(
-                    &capability.endpoint,
-                    &token,
-                    raw_tool_name,
-                    arguments,
-                    delegation.as_deref(),
-                    user_creds.as_ref().map(|u| &u.token),
-                    &call_ctx,
-                )
-                .await;
+
+            // Identity comes from the pinned `TurnContext`, never from the model-supplied `arguments`.
+            let token = if upstream {
+                String::new()
+            } else {
+                match capability_call_identity(deps, keyring, ctx, capability, name).await {
+                    Ok(t) => t,
+                    Err(failed) => return Ok(DispatchResult::failed(failure::FailureCode::InternalError, failed)),
+                }
+            };
+
+            // A mint failure fails only this call, model-visibly, with a fixed message (no internals).
+            let delegation = if upstream {
+                None
+            } else {
+                match delegation::turn_delegation(
+                    keyring,
+                    ctx,
+                    format!("capability:{}", capability.name),
+                    &capability.uses,
+                    crate::capability::delegation_ttl(),
+                ) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        tracing::error!(error = ?e, capability = %capability.name, "minting delegation token failed");
+                        return Ok(DispatchResult::failed(
+                            failure::FailureCode::InternalError,
+                            error_result(&format!(
+                                "capability tool {name} could not be called: delegation unavailable for this turn"
+                            )),
+                        ));
+                    }
+                }
+            };
+
+            // A transport error becomes an `isError` result to the model, not a turn error. Fail open per architecture §7.2.
+            let epoch = deps.health.epoch(&capability.name);
+            let call_ctx = if upstream {
+                CallContext::default()
+            } else {
+                CallContext {
+                    turn_id: Some(ctx.turn_id.0.clone()),
+                    tool_use_id: Some(tool_use_id.to_string()),
+                    max_response_bytes: Some(context::response_budget_bytes(deps.context_window_tokens, meta.group_size)),
+                    user_services: user_creds.as_ref().map(|u| u.services.clone()).unwrap_or_default(),
+                }
+            };
+            // Direct keeps today's `call_tool_with_meta` call EXACTLY; only a broker target uses the new surface (no delegation, no
+            // user credentials: `None, None`).
+            let called = match &target {
+                McpTarget::Direct { endpoint } => {
+                    deps.capabilities
+                        .call_tool_with_meta(
+                            endpoint,
+                            &token,
+                            raw_tool_name,
+                            arguments,
+                            delegation.as_deref(),
+                            user_creds.as_ref().map(|u| &u.token),
+                            &call_ctx,
+                        )
+                        .await
+                }
+                McpTarget::Broker { .. } => {
+                    deps.capabilities
+                        .call_tool_at(&target, &token, raw_tool_name, arguments, None, None, &call_ctx)
+                        .await
+                }
+            };
             // Spec 9.1 site 2: a response (even `isError: true`) is a success signal; user-specific errors are ignored.
             deps.health
                 .record_outcome(&capability.name, epoch, Source::Call, &called);
             match called {
                 Ok(outcome) => {
+                    let result_meta = if upstream { None } else { outcome.meta.as_ref() };
                     let mut failure = outcome.result.is_error.then_some(failure::FailureCode::CapabilityError);
                     let mut value = serde_json::json!({
                         "content": outcome.result.content,
@@ -1403,11 +1451,11 @@ async fn dispatch_external_tool_call(
                         ctx,
                         capability,
                         &mut value,
-                        outcome.meta.as_ref(),
+                        result_meta,
                         raw_tool_name,
                     )
                     .await;
-                    apply_truncation_marker(&mut value, outcome.meta.as_ref());
+                    apply_truncation_marker(&mut value, result_meta);
                     // A broker refusal the capability relayed (`secret_missing`, `binding_mismatch`) gains the same
                     // `/secret <name>` hint a tool Job result gets, and is `credential_required`.
                     let broker_refused = failure.is_some()
@@ -4517,6 +4565,7 @@ mod claims_site_tests {
         let ring = KeyRing::generate("k1");
         let d = deps(&pool, &ring);
         let capability = kubeclaw_store::capability::CapabilityRow {
+            upstream: None,
             approval_tools: Vec::new(),
             parallel_tools: Vec::new(),
             name: "echo".into(),
@@ -4557,6 +4606,7 @@ mod claims_site_tests {
         let (_off, on) = seed_users(&pool).await;
         let ring = KeyRing::generate("k1");
         let capability = kubeclaw_store::capability::CapabilityRow {
+            upstream: None,
             approval_tools: Vec::new(),
             parallel_tools: Vec::new(),
             name: "rag".into(),

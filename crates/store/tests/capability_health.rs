@@ -13,6 +13,7 @@ async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
 
 fn cap(name: &str) -> CapabilityManifest {
     CapabilityManifest {
+        upstream: None,
         approval_tools: Vec::new(),
         parallel_tools: Vec::new(),
         name: name.to_string(),

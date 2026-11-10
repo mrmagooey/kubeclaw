@@ -744,6 +744,7 @@ mod tests {
     fn cap(items: &[&str], raw: &str) -> ToolSource {
         ToolSource::Capability {
             capability: kubeclaw_store::capability::CapabilityRow {
+                upstream: None,
                 name: "c".into(),
                 endpoint: "http://c".into(),
                 hooks: vec![],

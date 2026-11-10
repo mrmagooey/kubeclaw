@@ -480,20 +480,24 @@ pub async fn delete_tool_route(
 
 pub const WORKLOAD_TAKEN_MSG: &str = "workload (namespace, service_account) is already declared by another capability; use a dedicated ServiceAccount per capability";
 
+fn parse_capability_manifest(body: &serde_json::Value) -> Result<CapabilityManifest, String> {
+    validate(SchemaKind::ManifestCapability, body).map_err(|e| e.to_string())?;
+    serde_json::from_value(body.clone())
+        .map_err(|e| format!("manifest passed schema validation but failed to parse: {e}"))
+}
+
 /// R3. `endpoint` is validated on PUT for the scheme (every manifest) and, for a manifest that declares `workload`
 /// (G6a), the host must be exactly `<svc>.<workload.namespace>.svc.cluster.local` and `workload.namespace` may not
 /// be the coordinator's own namespace. A LEGACY manifest's host is still not checked: its safety rests on the
 /// coordinator-egress `NetworkPolicy` (deploy/base/coordinator.yaml, selector `kubeclaw.io/role: capability`), which
 /// is what actually constrains where the coordinator can dial at runtime. Stored manifests are never re-validated (R216).
-fn validate_capability_manifest(
-    body: &serde_json::Value,
+/// A manifest with `upstream` has already passed `validation::upstream_errors` (host and port against the catalog entry).
+fn validate_parsed_capability(
+    mut manifest: CapabilityManifest,
     catalog: &kubeclaw_broker::Catalog,
     kubeclaw_namespace: &str,
     service_names: &std::collections::HashSet<String>,
 ) -> Result<CapabilityManifest, String> {
-    validate(SchemaKind::ManifestCapability, body).map_err(|e| e.to_string())?;
-    let mut manifest: CapabilityManifest = serde_json::from_value(body.clone())
-        .map_err(|e| format!("manifest passed schema validation but failed to parse: {e}"))?;
     if validation::is_reserved_name(&manifest.name) {
         return Err(format!(
             "{:?} uses the reserved 'kubeclaw' namespace",
@@ -729,13 +733,12 @@ pub async fn put_capability_route(
         }
     }
     let service_names = operator_service_names(&state.pool).await?;
-    let manifest = validate_capability_manifest(
-        &body,
-        &state.catalog,
-        &state.kubeclaw_namespace,
-        &service_names,
-    )
-    .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+    let manifest = parse_capability_manifest(&body).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+    if let Some(message) = validation::upstream_errors(&manifest, &state.catalog) {
+        return Err(AdminError::bad_request("invalid_manifest", message).with_field("upstream"));
+    }
+    let manifest = validate_parsed_capability(manifest, &state.catalog, &state.kubeclaw_namespace, &service_names)
+        .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
     if manifest.name != name {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -808,6 +811,11 @@ pub async fn put_capability_route(
     log_mandatory_scope_set(&principal, stored_before.as_ref(), &manifest);
     let mut warnings = validation::identity_claims_warnings(manifest.identity_claims.as_ref());
     warnings.extend(validation::endpoint_warnings(&manifest.endpoint));
+    warnings.extend(validation::external_endpoint_warnings(
+        &manifest.endpoint,
+        manifest.workload.as_ref(),
+        manifest.upstream.as_ref(),
+    ));
     warnings.extend(validation::on_tool_call_warnings(&manifest.name, old_hooks.as_deref(), &manifest.hooks));
     warnings.extend(validation::parallel_tools_warnings(&manifest));
     warnings.extend(validation::mandatory_scope_warnings(

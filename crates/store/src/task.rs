@@ -868,7 +868,7 @@ pub async fn timeout_overdue(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<Ta
          ins AS ( \
              INSERT INTO task_event_outbox (event_id, task_id, principal, capability, status, occurred_at) \
              SELECT ev.event_id, upd.id, upd.principal, m.name, 'timed_out', upd.ended_at \
-             FROM upd JOIN ev ON ev.id = upd.id JOIN capability_manifest m ON m.hooks && $2::text[]) \
+             FROM upd JOIN ev ON ev.id = upd.id JOIN capability_manifest m ON m.upstream IS NULL AND m.hooks && $2::text[]) \
          SELECT id FROM upd",
     )
     .bind(limit)

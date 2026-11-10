@@ -40,7 +40,7 @@ pub async fn enqueue_in_tx(
         hook_names(event).ok_or_else(|| anyhow::anyhow!("unknown lifecycle event {event:?}"))?;
     let res = sqlx::query(
         "INSERT INTO principal_lifecycle_outbox (event_id, principal, event, capability, occurred_at) \
-         SELECT $1, $2, $3, name, $4 FROM capability_manifest WHERE hooks && $5::text[]",
+         SELECT $1, $2, $3, name, $4 FROM capability_manifest WHERE upstream IS NULL AND hooks && $5::text[]",
     )
     .bind(Uuid::new_v4())
     .bind(principal)

@@ -10,7 +10,7 @@ use super::{
     admit_session, admit_target, authenticate, extract_token, refuse, GatewayState, Target,
 };
 use crate::capability::health::Source;
-use crate::capability::{delegation_ttl, mcp::MCP_PROTOCOL_VERSION, CallContext, McpTool};
+use crate::capability::{delegation_ttl, mcp::MCP_PROTOCOL_VERSION, CallContext, McpTarget, McpTool};
 use crate::principal_claims::{
     mint_workload_identity, ClaimsContext, ClaimsMintError, WorkloadIdentityRequest,
 };
@@ -373,19 +373,24 @@ async fn tools_list(
             tracing::debug!(capability = ?y, "gateway tools/list: capability health is unreachable; not dialled");
             continue;
         }
-        dials.push((
-            y.clone(),
-            cap.endpoint,
-            identity_for(state, &claims, y)?,
-            state.health.epoch(y),
-            cap.approval_tools,
-        ));
+        let target = match state.capabilities.target_for(&cap.endpoint, cap.upstream.as_ref()) {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!(error = ?e, capability = ?y, "gateway tools/list: the transport could not be resolved; capability skipped");
+                continue;
+            }
+        };
+        // An upstream callee is sent no identity token.
+        let identity = if target.is_broker() { String::new() } else { identity_for(state, &claims, y)? };
+        dials.push((y.clone(), target, identity, state.health.epoch(y), cap.approval_tools));
     }
-    let listed = futures::future::join_all(
-        dials
-            .iter()
-            .map(|(_, endpoint, identity, _, _)| state.capabilities.list_tools(endpoint, identity)),
-    )
+    // Direct callees keep today's `list_tools` call EXACTLY; only a broker target uses the new surface.
+    let listed = futures::future::join_all(dials.iter().map(|(_, target, identity, _, _)| async move {
+        match target {
+            McpTarget::Direct { endpoint } => state.capabilities.list_tools(endpoint, identity).await,
+            McpTarget::Broker { .. } => state.capabilities.list_tools_at(target, identity).await,
+        }
+    }))
     .await;
     for ((y, _, _, epoch, approval_tools), result) in dials.iter().zip(listed) {
         state
@@ -615,25 +620,47 @@ async fn tools_call(
         }
     }
 
-    let identity = match callee_identity(state, &claims, y, cap.identity_claims.as_ref()).await {
-        Ok(token) => token,
-        Err(ClaimsMintError::TooLarge(_)) => {
-            // Spec §3.4: this one call fails with the code; nothing is dialled.
-            return Ok(jsonrpc_result(
-                req.id,
-                is_error_result(kubeclaw_broker::IDENTITY_CLAIMS_TOO_LARGE),
-            ));
-        }
+    let target = match state.capabilities.target_for(&cap.endpoint, cap.upstream.as_ref()) {
+        Ok(t) => t,
         Err(e) => {
-            let reason = mint_failure_reason(&e);
-            if reason == Reason::PrincipalDisabled {
-                return Err(refuse(state, principal, &claims.via, &resource, reason).await);
-            }
-            tracing::error!(error = %e, capability = ?y, "minting the callee identity failed (fail closed)");
-            return Err(reason);
+            tracing::error!(error = ?e, capability = ?y, "gateway tools/call: the transport could not be resolved");
+            return Ok(jsonrpc_result(req.id, is_error_result("capability call failed")));
         }
     };
-    let delegation = if cap.uses.is_empty() {
+    let upstream = target.is_broker();
+    // The callee-identity mint is what refuses a no-longer-active principal (`ClaimsMintError::PrincipalUnavailable` ->
+    // `Reason::PrincipalDisabled`). An upstream call mints none, so make the same audited refusal explicitly.
+    if upstream {
+        match kubeclaw_store::task::principal_is_active(&state.pool, principal).await {
+            Ok(true) => {}
+            Ok(false) => return Err(refuse(state, principal, &claims.via, &resource, Reason::PrincipalDisabled).await),
+            Err(e) => {
+                tracing::error!(error = ?e, capability = ?y, "reading the principal state failed (fail closed)");
+                return Err(Reason::Internal);
+            }
+        }
+    }
+    // An upstream callee is sent no identity token, no delegation and no `_meta`.
+    let identity = if upstream {
+        String::new()
+    } else {
+        match callee_identity(state, &claims, y, cap.identity_claims.as_ref()).await {
+            Ok(token) => token,
+            Err(ClaimsMintError::TooLarge(_)) => {
+                // Spec §3.4: this one call fails with the code; nothing is dialled.
+                return Ok(jsonrpc_result(req.id, is_error_result(kubeclaw_broker::IDENTITY_CLAIMS_TOO_LARGE)));
+            }
+            Err(e) => {
+                let reason = mint_failure_reason(&e);
+                if reason == Reason::PrincipalDisabled {
+                    return Err(refuse(state, principal, &claims.via, &resource, reason).await);
+                }
+                tracing::error!(error = %e, capability = ?y, "minting the callee identity failed (fail closed)");
+                return Err(reason);
+            }
+        }
+    };
+    let delegation = if upstream || cap.uses.is_empty() {
         None
     } else {
         let parent = extract_token(headers).unwrap_or_default();
@@ -642,30 +669,24 @@ async fn tools_call(
             Err(e) => {
                 // The turn loop's per-call posture: a result the caller can recover from.
                 tracing::error!(error = ?e, capability = ?y, "minting a child delegation failed");
-                return Ok(jsonrpc_result(
-                    req.id,
-                    is_error_result("capability call failed: delegation unavailable"),
-                ));
+                return Ok(jsonrpc_result(req.id, is_error_result("capability call failed: delegation unavailable")));
             }
         }
     };
-    // Only the delegation's own turn id is forwarded; the caller's `_meta` never is.
-    let call = CallContext {
-        turn_id: claims.turn_id.clone(),
-        ..Default::default()
-    };
+    // Only the delegation's own turn id is forwarded; the caller's `_meta` never is; an upstream callee gets no context at all.
+    let call = if upstream { CallContext::default() } else { CallContext { turn_id: claims.turn_id.clone(), ..Default::default() } };
     let epoch = state.health.epoch(y);
-    let called = state
-        .capabilities
-        .call_tool(
-            &cap.endpoint,
-            &identity,
-            raw,
-            arguments,
-            delegation.as_deref(),
-            &call,
-        )
-        .await;
+    // Direct keeps today's `call_tool` call EXACTLY (it drops `_meta`); only a broker target uses the new surface.
+    let called = match &target {
+        McpTarget::Direct { endpoint } => {
+            state.capabilities.call_tool(endpoint, &identity, raw, arguments, delegation.as_deref(), &call).await
+        }
+        McpTarget::Broker { .. } => state
+            .capabilities
+            .call_tool_at(&target, &identity, raw, arguments, None, None, &call)
+            .await
+            .map(|o| o.result),
+    };
     state.health.record_outcome(y, epoch, Source::Call, &called); // spec 9.1 site 5
     let value = match called {
         Ok(r) => {

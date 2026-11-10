@@ -191,6 +191,7 @@ async fn find_catalog_drift_reports_only_credential_ids_absent_from_the_catalog(
     put_capability(
         &pool,
         &CapabilityManifest {
+            upstream: None,
             approval_tools: Vec::new(),
             parallel_tools: Vec::new(),
             uses: Default::default(),

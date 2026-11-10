@@ -443,3 +443,20 @@ async fn a_notification_whose_bookkeeping_fails_is_counted_and_does_not_block_th
         "the poison rows left the batch: the good row is notified"
     );
 }
+
+/// An upstream capability never learns of a task end: it cannot own a task, and a notification would need the KubeClaw identity
+/// token the upstream is never given. The row is marked notified so it is not retried.
+#[tokio::test]
+async fn an_overdue_task_of_an_upstream_capability_sends_no_notification() {
+    let s = world(1).await;
+    sqlx::query("UPDATE capability_manifest SET upstream = '{\"credential\": \"mcp-static\"}'::jsonb WHERE name = 'echo'")
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let late = running(&s, "late").await;
+    overdue(&s, late.id).await;
+    tick(&s).await;
+    assert_eq!(fresh(&s, late.id).await.status, TaskStatus::TimedOut);
+    assert!(s.cap.task_notices().is_empty(), "{:?}", s.cap.task_notices());
+    assert!(fresh(&s, late.id).await.cap_notified_at.is_some(), "marked notified, not left to retry");
+}

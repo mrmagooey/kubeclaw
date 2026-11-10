@@ -26,6 +26,9 @@ pub struct CapabilityRow {
     /// Own tool names (or `"*"`) whose calls may run concurrently with other opted-in calls of one model reply
     /// (docs/specs/2026-11-08-v2-parallel-tool-calls.md 4.3); read leniently.
     pub parallel_tools: Vec<String>,
+    /// Set = every dial of this capability goes through the broker (docs/specs/2026-11-09-v2-capability-upstream.md); `hooks` is
+    /// then always empty. An empty credential means the stored value was unusable: consumers refuse it.
+    pub upstream: Option<crate::registry::Upstream>,
 }
 
 impl CapabilityRow {
@@ -89,7 +92,7 @@ impl CapabilityRow {
     }
 }
 
-/// (name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config, approval_tools, parallel_tools)
+/// (name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config, approval_tools, parallel_tools, upstream)
 type CapabilitySqlRow = (
     String,
     String,
@@ -100,10 +103,11 @@ type CapabilitySqlRow = (
     serde_json::Value,
     serde_json::Value,
     serde_json::Value,
+    Option<serde_json::Value>,
 );
 
 fn into_row(
-    (name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config, approval_tools, parallel_tools): CapabilitySqlRow,
+    (name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config, approval_tools, parallel_tools, upstream): CapabilitySqlRow,
 ) -> CapabilityRow {
     let uses = crate::registry::uses_from_db("capability", &name, uses);
     let identity_claims =
@@ -111,6 +115,10 @@ fn into_row(
     let hook_config = crate::hook_config::hook_config_from_db("capability", &name, hook_config);
     let approval_tools = crate::registry::approval_tools_from_db(&name, approval_tools);
     let parallel_tools = crate::registry::parallel_tools_from_db(&name, parallel_tools);
+    let upstream = crate::registry::upstream_from_db(&name, upstream);
+    // An upstream capability is never a hook target (the admin route refuses the combination; a stored row is not re-validated),
+    // so no hook caller can dial it directly with the KubeClaw identity token.
+    let hooks = if upstream.is_some() { Vec::new() } else { hooks };
     CapabilityRow {
         name,
         endpoint,
@@ -121,6 +129,7 @@ fn into_row(
         hook_config,
         approval_tools,
         parallel_tools,
+        upstream,
     }
 }
 
@@ -128,7 +137,7 @@ pub async fn load_all_capability_manifests(
     pool: &sqlx::PgPool,
 ) -> anyhow::Result<Vec<CapabilityRow>> {
     let rows: Vec<CapabilitySqlRow> = sqlx::query_as(
-        "SELECT name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config, approval_tools, parallel_tools FROM capability_manifest",
+        "SELECT name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config, approval_tools, parallel_tools, upstream FROM capability_manifest",
     )
     .fetch_all(pool)
     .await?;
@@ -141,7 +150,7 @@ pub async fn load_capability_manifest(
     name: &str,
 ) -> anyhow::Result<Option<CapabilityRow>> {
     let row: Option<CapabilitySqlRow> = sqlx::query_as(
-        "SELECT name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config, approval_tools, parallel_tools FROM capability_manifest WHERE name = $1",
+        "SELECT name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config, approval_tools, parallel_tools, upstream FROM capability_manifest WHERE name = $1",
     )
     .bind(name)
     .fetch_optional(pool)
@@ -160,7 +169,7 @@ pub async fn any_by_handle_attachment_hook(pool: &sqlx::PgPool) -> anyhow::Resul
         .map(|s| s.to_string())
         .collect();
     let found: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM capability_manifest m WHERE m.hooks && $1::text[] AND ( \
+        "SELECT EXISTS (SELECT 1 FROM capability_manifest m WHERE m.upstream IS NULL AND m.hooks && $1::text[] AND ( \
              COALESCE((m.hook_config -> 'kubeclaw.on_attachment' -> 'by_handle') = 'true'::jsonb, false) \
              OR COALESCE((m.hook_config -> 'kubeclaw/on_attachment' -> 'by_handle') = 'true'::jsonb, false)))",
     )
@@ -185,6 +194,7 @@ mod tests {
             hook_config: Default::default(),
             approval_tools: items.iter().map(|s| s.to_string()).collect(),
             parallel_tools: Vec::new(),
+            upstream: None,
         }
     }
 
@@ -202,6 +212,7 @@ mod tests {
             serde_json::json!({"kubeclaw.on_turn_pre": {"scope": "all"}}),
             serde_json::json!([]),
             serde_json::json!([]),
+            None,
         ));
         assert_eq!(row.hook_scope(HookKind::OnTurnPre), HookScope::All);
         assert_eq!(row.hook_scope(HookKind::OnToolCall), HookScope::Granted, "a hook without an entry is granted");

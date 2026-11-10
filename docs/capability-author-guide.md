@@ -1554,6 +1554,46 @@ is a test fixture that stands in for an upstream in tests; it is not a server to
 `e2e/tests/capability_auth_proxy.rs`. Its upstream is a stand-in on localhost with no backend, so it does not exercise the
 upstream egress rule above; check that rule in your own cluster.
 
+## 5k-1. Registering a third-party MCP server (`upstream`)
+
+A third-party MCP server (a hosted service, anything outside the cluster) wants its own API key, not KubeClaw's identity token. Registering such an endpoint the plain way would send the server the KubeClaw identity token and identity claims. With `upstream`, the coordinator does not dial the server itself: it goes through the broker, which holds the key and stamps it on the request. The key never reaches the coordinator, and no pod or sidecar is needed.
+
+**1. The operator adds a catalog `Host` entry** for the server, with a `credential_ref` for its key and a `position` that says where the key goes (`header` for `Authorization: Bearer`, or `{"type": "header", "name": "X-Api-Key"}` for a named header):
+
+```json
+{ "id": "mcp-static", "host": "mcp.example.com", "port": 443, "scheme": "https", "position": "header",
+  "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "mcp-static-token" } }
+```
+
+The broker's egress `NetworkPolicy` must allow the host (INSTALL.md, "Remote MCP hosts"). A `Host` entry without a `credential_ref` is accepted too: the broker verifies no token and stamps nothing, so the server receives the request with no credential at all (fit only for a public, unauthenticated MCP server), and any workload that can reach the broker can use the route. The broker token is removed before the request leaves the broker. `range`, `tunnel`, `verify`, `public` and `tcp` entries are refused.
+
+**2. The admin registers the capability** with the entry's id:
+
+```json
+{ "name": "docs", "image": "registry.example/docs@sha256:<64 hex>", "endpoint": "https://mcp.example.com/v1/mcp",
+  "credentials": [], "hooks": [], "upstream": { "credential": "mcp-static" } }
+```
+
+`endpoint` stays a full URL. Its scheme, host and port (port defaulting by scheme: 80 for `http`, 443 for `https`) must equal the entry's, and it may carry no userinfo or fragment. Every MCP request goes to `<broker>/mcp-static/v1/mcp` (the endpoint's path and query), authenticated to the broker with a token minted for that entry for each request. The session id, streamed (SSE) answers and the session DELETE all work through the broker.
+
+**What the server receives:** the broker's stamped credential and the MCP request. **What it does not receive:** no `Authorization` identity bearer, no `x-kubeclaw-delegation`, no `x-kubeclaw-user-credentials`, no `kubeclaw/*` key in the request `_meta`. The coordinator ignores every `kubeclaw/*` key in a result's `_meta`, so an upstream capability starts no task, adds no notice and no truncation line; background tasks and joins do not apply. `approval_tools`, `parallel_tools` and per-tool grants work unchanged. The call timeout, the listing budget and the response caps are the same as for any capability. A broker refusal (for example the catalog entry was removed after registration; stored manifests are not re-validated) is the ordinary capability failure, and its logged message names the entry.
+
+**Health.** A refused request (the catalog entry was removed: broker 403; the key is wrong: server 401) is recorded as healthy with `last_error` `http_403` / `http_401`, because a 4xx answer counts as reachable; the tools just stop listing. When an upstream capability's tools vanish, read `last_error` on `GET /admin/registry/capabilities/<name>`.
+
+**Do not put a secret in the endpoint's query string:** the query is part of the URL logged on failures and shown in error text; the credential belongs in the catalog entry.
+
+**Refused together with `upstream`:** `hooks`, `user_credentials`, `credentials`, `uses`, `identity_claims` and `workload` (`upstream cannot be combined with <field>`). Hooks need the KubeClaw identity; the others describe a capability that talks back to KubeClaw.
+
+> **Trust.** The `admin:capabilities` right lets an admin bind any `Host` entry's credential to a capability (the same trust as `credentials` today). Grant it accordingly. A per-entry allow flag is a follow-up.
+
+> **Upgrade.** Register a capability with `upstream` only after every coordinator replica runs this release. An older replica ignores the stored member and would dial the endpoint directly with the KubeClaw identity token.
+
+> **One shared upstream account.** The key is one credential, so every KubeClaw user of the capability acts as that one account (see section 5k). Per-user upstream keys are not built; the sidecar of section 5k remains the route where the server must tell users apart, and per-user credentials (section 5h) the route for a capability you write yourself.
+
+**The warning.** A manifest with neither `workload` nor `upstream` whose endpoint host is not a cluster service name (`<svc>.<ns>.svc.cluster.local`, `<svc>.<ns>.svc`, `<svc>.<ns>` or one DNS label), or is an IP literal, is accepted with a warning: `endpoint host <host> is not a cluster service name: the KubeClaw identity token for this capability is sent to it; register a third-party server with upstream`. A two-label host such as `example.com` is read as `<svc>.<ns>` and draws no warning (an accepted limit of the rule as specified); register every third-party server with `upstream` regardless.
+
+**Mail.** By the project's stance, mail goes through an HTTP mail API on a catalog `Host` entry (a transactional mail provider's REST API, credentialed like any other `Host` entry). SMTP AUTH injection is not provided; an `smtp` entry kind is a tracked follow-up.
+
 ## 5l. Conformance suite
 
 `kubeclaw-conformance-capability` (crate `conformance/capability`) is an MCP client you point at your endpoint to prove it

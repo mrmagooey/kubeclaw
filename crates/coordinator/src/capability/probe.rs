@@ -1,8 +1,8 @@
 //! G6c: the background capability prober (docs/specs/2026-10-08-v2-capability-health.md section 7). Every tick it re-reads
 //! the manifest list and dials each capability with `initialize` + `tools/list` ONLY, carrying a probe identity token. There
-//! is no code path from here to `tools/call`: the prober holds the client as the trait object and calls `list_tools`.
+//! is no code path from here to `tools/call`: the prober holds the client as the trait object and calls `list_tools` / `list_tools_at`.
 use super::health::{observe, CapabilityHealth, Observation, Source};
-use super::{CapabilityClient, ErrorClass};
+use super::{CapabilityClient, ErrorClass, McpTarget};
 use futures::StreamExt;
 use kubeclaw_broker::shutdown::Shutdown;
 use kubeclaw_broker::KeyRing;
@@ -64,15 +64,36 @@ async fn probe_one(
 ) -> bool {
     // Read BEFORE dialling: a re-PUT during the probe bumps the epoch and this observation is dropped (SD5).
     let epoch = health.epoch(&row.name);
-    let token = match keyring.mint_probe_identity(&row.name, cfg.token_ttl()) {
+    let target = match client.target_for(&row.endpoint, row.upstream.as_ref()) {
         Ok(t) => t,
         Err(e) => {
-            // A skipped probe records NOTHING: a failed measurement must not return a plausible value.
-            tracing::warn!(error = ?e, capability = ?row.name, "minting the probe identity failed; probe skipped");
-            return false;
+            // A capability whose upstream cannot be resolved is unusable, deterministically: record it so the admin view shows
+            // why, rather than leaving it `unknown` for ever.
+            tracing::warn!(error = ?e, capability = ?row.name, "resolving the capability transport failed");
+            health.record(&row.name, epoch, Observation::Failure(ErrorClass::Unclassified, None));
+            return true;
         }
     };
-    let outcome = tokio::time::timeout(cfg.timeout, client.list_tools(&row.endpoint, &token)).await;
+    let token = if target.is_broker() {
+        String::new()
+    } else {
+        match keyring.mint_probe_identity(&row.name, cfg.token_ttl()) {
+            Ok(t) => t,
+            Err(e) => {
+                // A skipped probe records NOTHING: a failed measurement must not return a plausible value.
+                tracing::warn!(error = ?e, capability = ?row.name, "minting the probe identity failed; probe skipped");
+                return false;
+            }
+        }
+    };
+    // Direct keeps today's `list_tools` call EXACTLY; only a broker target uses the new surface.
+    let dial = async {
+        match &target {
+            McpTarget::Direct { endpoint } => client.list_tools(endpoint, &token).await,
+            McpTarget::Broker { .. } => client.list_tools_at(&target, &token).await,
+        }
+    };
+    let outcome = tokio::time::timeout(cfg.timeout, dial).await;
     let observation = match outcome {
         Ok(result) => observe(&result, Source::Probe),
         Err(_) => Some(Observation::Failure(ErrorClass::Timeout, None)),

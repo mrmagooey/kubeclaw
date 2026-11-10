@@ -28,6 +28,7 @@
 98.00 conversation_ownership 4
 91.00 range_egress 10
 88.00 signed_webhook 1
+85.80 capability_upstream 3
 85.00 attachment_handles 3
 84.00 tool_scratch 2
 83.00 turn_post_text 1
@@ -117,6 +118,7 @@
 1.00 docs_capability_user_credentials 6
 1.00 docs_capability_conformance 9
 1.00 docs_capability_auth_proxy 5
+1.00 docs_capability_upstream 6
 1.00 docs_tool_pod_small 4
 1.00 docs_attachment_hook_contract 7
 1.00 docs_attachment_handles 6

@@ -111,6 +111,12 @@ async fn notify_one(deps: &TurnDeps, keyring: &KeyRing, row: &TaskRow) -> anyhow
         task::mark_capability_notified(&deps.pool, row.id).await?;
         return Ok(false);
     };
+    // An upstream capability is never told of a task end: it cannot have started a task, and a notification would carry the
+    // KubeClaw identity token the upstream is never given. Marked notified so the row is not retried.
+    if cap.upstream.is_some() {
+        task::mark_capability_notified(&deps.pool, row.id).await?;
+        return Ok(false);
+    }
     // A claim-free identity token for the CAPABILITY's audience, naming the task's own principal and context.
     let token = keyring.mint_identity(
         &row.principal.0.to_string(),

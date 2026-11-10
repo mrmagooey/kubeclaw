@@ -4,6 +4,7 @@ docs_attachment_handles
 docs_attachment_hook_contract
 docs_capability_auth_proxy
 docs_capability_conformance
+docs_capability_upstream
 docs_capability_user_credentials
 docs_channel_delivery_ack
 docs_cred_positions

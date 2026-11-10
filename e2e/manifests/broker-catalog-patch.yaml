@@ -165,6 +165,12 @@
 # tcp-echo-ext (192.168.58.11:9000) or ergo-ext (192.168.58.12:6697): those are the `tunnel-echo` / `irc-ergo` Tunnel entries'
 # exact authorities, and a tcp entry admitting a Tunnel authority is refused at load (T6). `tcp-name` admits the name
 # x.tcp.acme.test (fake-public-dns, a SAN of the fixture leaf) on 8443 and dials 192.168.58.13 because its cidrs contain it.
+#
+# Capability upstream (docs/specs/2026-11-09-v2-capability-upstream.md section 7): `mcp-static` is the Host entry a capability's
+# `upstream: {credential: "mcp-static"}` names. It points at the `upstream-mcp` fixture (e2e/manifests/upstream-mcp.yaml), an MCP
+# server that requires a static bearer; the broker stamps broker-credentials/mcp-static-token (patched in by
+# e2e/tests/capability_upstream.rs, which restarts the broker afterwards) as `Authorization: Bearer`. The coordinator loads this
+# catalog at start for PUT validation, so applying this entry needs a broker AND coordinator restart.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -195,6 +201,7 @@ data:
         { "id": "irc-ergo", "tunnel_host": "192.168.58.12", "tunnel_port": 6697 },
         { "id": "external-echo", "host": "upstream.example.test", "port": 18080, "scheme": "http", "position": "header", "base_url_envs": {} },
         { "id": "rebind-probe", "host": "rebind.example.test", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": {} },
+        { "id": "mcp-static", "host": "upstream-mcp.kubeclaw-e2e.svc.cluster.local", "port": 9090, "scheme": "http", "position": "header", "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "mcp-static-token" } },
         { "id": "public-probe", "public": { "hosts": ["api.acme.test", "*.pub.acme.test"], "ports": [8443], "allow_private_cidrs": ["192.168.58.13/32"] } },
         { "id": "public-open", "public": { "any_public": true, "ports": [8443], "allow_private_cidrs": ["192.168.58.13/32"] } },
         { "id": "tcp-literal", "tcp": { "cidrs": ["192.168.58.10/32"], "ports": [18080] } },

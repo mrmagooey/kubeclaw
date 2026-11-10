@@ -39,6 +39,7 @@ struct W {
 
 fn manifest(name: &str, ns: &str, sa: &str) -> CapabilityManifest {
     CapabilityManifest {
+        upstream: None,
         approval_tools: Vec::new(),
         parallel_tools: Vec::new(),
         name: name.to_string(),

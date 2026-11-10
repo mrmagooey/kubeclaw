@@ -33,6 +33,11 @@
       "uniqueItems": true,
       "items": { "type": "string", "pattern": "^(\\*|[A-Za-z0-9_-]{1,64})$" }
     },
+    "upstream": {
+      "type": "object", "additionalProperties": false,
+      "required": ["credential"],
+      "properties": { "credential": { "type": "string", "minLength": 1, "maxLength": 63 } }
+    },
     "hook_config": {
       "type": "object",
       "propertyNames": { "enum": ["kubeclaw/on_turn_pre", "kubeclaw/on_attachment", "kubeclaw/on_tool_result",

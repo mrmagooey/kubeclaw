@@ -20,6 +20,8 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use uuid::Uuid;
 
+pub mod upstream_stub;
+
 /// A `tracing_subscriber::fmt::MakeWriter` that captures formatted log
 /// lines into a shared buffer instead of stdout -- copied from
 /// `tests/admin_channel_instances.rs`'s `CapturingWriter`/`shared_log_buf`,
