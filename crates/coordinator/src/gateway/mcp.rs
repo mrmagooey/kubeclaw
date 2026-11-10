@@ -10,6 +10,8 @@ use super::{
     admit_session, admit_target, authenticate, extract_token, refuse, GatewayState, Target,
 };
 use crate::capability::health::Source;
+use crate::capability::mcp::LIST_TOOLS_DEADLINE;
+use crate::capability::tool_policy::admit_capability_tools;
 use crate::capability::{delegation_ttl, mcp::MCP_PROTOCOL_VERSION, CallContext, McpTarget, McpTool};
 use crate::principal_claims::{
     mint_workload_identity, ClaimsContext, ClaimsMintError, WorkloadIdentityRequest,
@@ -495,6 +497,47 @@ async fn run_mcp_guards(
     hooks::run_gateway_tool_call_hooks(&env, &subject, name, capability, raw_tool, arguments).await
 }
 
+/// Lists the capability with the identity `tools/list` would use for its target and proceeds only if `raw` survives
+/// `admit_capability_tools` under the capability's own policy. Any failure, a timeout (`LIST_TOOLS_DEADLINE`, inside the outer MCP
+/// request deadline) or an absent or changed tool is `ToolPinUnverified`; nothing is dialled for the call and no health outcome is
+/// recorded. The quota unit was already taken by `admit_target_gated` (an accepted cost).
+async fn verify_pinned_tool(
+    state: &Arc<GatewayState>,
+    claims: &DelegationClaims,
+    principal: PrincipalId,
+    capability: &str,
+    cap: &registry::CapabilityManifest,
+    raw: &str,
+) -> Result<(), Reason> {
+    let resource = format!("capability:{capability}");
+    let target = match state.capabilities.target_for(&cap.endpoint, cap.upstream.as_ref()) {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::warn!(error = ?e, capability = ?capability, "gateway tools/call: the transport could not be resolved for the pin check");
+            return Err(refuse(state, principal, &claims.via, &resource, Reason::ToolPinUnverified).await);
+        }
+    };
+    // An upstream callee is sent no identity token (as in `tools/list`).
+    let identity = if target.is_broker() { String::new() } else { identity_for(state, claims, capability)? };
+    let tools = match tokio::time::timeout(LIST_TOOLS_DEADLINE, state.capabilities.list_tools_report_at(&target, &identity)).await {
+        Ok(Ok(report)) => report.tools,
+        Ok(Err(e)) => {
+            tracing::warn!(error = ?e, capability = ?capability, tool = %raw, "gateway tools/call: the pin-check listing failed");
+            return Err(refuse(state, principal, &claims.via, &resource, Reason::ToolPinUnverified).await);
+        }
+        Err(_) => {
+            tracing::warn!(capability = ?capability, tool = %raw, "gateway tools/call: the pin-check listing timed out");
+            return Err(refuse(state, principal, &claims.via, &resource, Reason::ToolPinUnverified).await);
+        }
+    };
+    let admitted = admit_capability_tools(capability, cap.tools.as_ref(), tools);
+    if admitted.kept.iter().any(|(_, t)| t.name == raw) {
+        Ok(())
+    } else {
+        Err(refuse(state, principal, &claims.via, &resource, Reason::ToolPinUnverified).await)
+    }
+}
+
 async fn tools_call(
     state: &Arc<GatewayState>,
     claims: DelegationClaims,
@@ -585,6 +628,13 @@ async fn tools_call(
         )
         .await);
     };
+    // docs/specs/2026-11-09-v2-capability-tools.md section 7: a tool outside the capability's `allow` is refused before the approval gate,
+    // the quota and any dial. Exact, case-sensitive match on the raw tool name.
+    if let Some(allow) = cap.tools.as_ref().and_then(|p| p.allow.as_ref()) {
+        if !allow.iter().any(|a| a == raw) {
+            return Err(refuse(state, principal, &claims.via, &resource, Reason::ToolNotAllowed).await);
+        }
+    }
     // A gated tool is refused inside admit_target_gated, after the policy authorize and before any quota.
     let gated = kubeclaw_store::registry::approval_list_gates(&cap.approval_tools, raw).then(|| format!("{y}__{raw}"));
     // Steps 6-9 for target `capability:Y` (`tool_invocation` quota against `sub`).
@@ -598,6 +648,11 @@ async fn tools_call(
         gated.as_deref(),
     )
     .await?;
+    // Section 7: a PINNED tool is checked against a fresh listing, because a pin binds what the server says now. Unpinned tools pay
+    // nothing.
+    if cap.tools.as_ref().is_some_and(|p| p.pins.contains_key(raw)) {
+        verify_pinned_tool(state, &claims, principal, y, &cap, raw).await?;
+    }
 
     // docs/specs/2026-10-30-v2-mandatory-hook-coverage.md 4.7: an end user is behind a turn or task delegation, so the argument guards
     // see the call (authorization, the approval gate and the `tool_invocation` quota have already passed). A service-mode call is a

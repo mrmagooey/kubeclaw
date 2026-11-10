@@ -18,6 +18,11 @@ pub enum Reason {
     NotDeclared,
     NotPermitted,
     HookNotCallable,
+    /// The capability's `tools.allow` does not list this tool (docs/specs/2026-11-09-v2-capability-tools.md section 7).
+    ToolNotAllowed,
+    /// The tool is pinned and the call-time listing could not confirm it still matches the pin (changed, absent, or the listing
+    /// failed or timed out).
+    ToolPinUnverified,
     /// The callee tool is covered by its capability's `approval_tools`; no human is present on the gateway.
     ApprovalRequired,
     WrongKind,
@@ -142,6 +147,16 @@ impl Reason {
                 S::FORBIDDEN,
                 "permission_error",
                 "hook_not_callable: reserved hook names cannot be called",
+            ),
+            Reason::ToolNotAllowed => (
+                S::FORBIDDEN,
+                "permission_error",
+                "tool_not_allowed: the capability does not expose this tool",
+            ),
+            Reason::ToolPinUnverified => (
+                S::FORBIDDEN,
+                "permission_error",
+                "tool_pin_unverified: the tool's listing could not be verified against its pin",
             ),
             Reason::ApprovalRequired => (
                 S::FORBIDDEN,
@@ -322,7 +337,7 @@ impl Reason {
             | TaskNotRunning
             | AmbiguousHandle => "invalid_request_error",
             DepthExceeded | PrincipalDisabled | ViaUnknown | NotDeclared | NotPermitted
-            | HookNotCallable | ApprovalRequired | WrongKind | AnonymousDenied | TargetUnknown
+            | HookNotCallable | ToolNotAllowed | ToolPinUnverified | ApprovalRequired | WrongKind | AnonymousDenied | TargetUnknown
             | NoConversation => {
                 "permission_error"
             }
@@ -515,6 +530,8 @@ mod tests {
             (Reason::NotDeclared, S::FORBIDDEN, "permission_error"),
             (Reason::NotPermitted, S::FORBIDDEN, "permission_error"),
             (Reason::HookNotCallable, S::FORBIDDEN, "permission_error"),
+            (Reason::ToolNotAllowed, S::FORBIDDEN, "permission_error"),
+            (Reason::ToolPinUnverified, S::FORBIDDEN, "permission_error"),
             (Reason::ApprovalRequired, S::FORBIDDEN, "permission_error"),
             (Reason::WrongKind, S::FORBIDDEN, "permission_error"),
             (Reason::AnonymousDenied, S::FORBIDDEN, "permission_error"),
@@ -733,6 +750,18 @@ mod tests {
                 "hook_not_callable",
             ),
             (
+                Reason::ToolNotAllowed,
+                S::FORBIDDEN,
+                "permission_error",
+                "tool_not_allowed",
+            ),
+            (
+                Reason::ToolPinUnverified,
+                S::FORBIDDEN,
+                "permission_error",
+                "tool_pin_unverified",
+            ),
+            (
                 Reason::ApprovalRequired,
                 S::FORBIDDEN,
                 "permission_error",
@@ -897,12 +926,14 @@ mod tests {
             Reason::AmbiguousHandle => 39,
             Reason::OutputTooLarge => 40,
             Reason::OutputBusy => 41,
+            Reason::ToolNotAllowed => 42,
+            Reason::ToolPinUnverified => 43,
         };
         let mut covered: Vec<usize> = rows.iter().map(|r| index(&r.0)).collect();
         covered.sort_unstable();
         assert_eq!(
             covered,
-            (0..42).collect::<Vec<_>>(),
+            (0..44).collect::<Vec<_>>(),
             "every Reason has exactly one row"
         );
         for (reason, status, ty, code) in rows {
