@@ -78,7 +78,7 @@ fn admin_api() {
             "containing `__`, starting or ending with `_`, or longer than 61 characters (`400 invalid_name`, `field: name`)",
             "more than 16 distinct names, or a name not matching `^[a-z0-9][a-z0-9-]{0,62}$`",
             "These are the checks at `PUT` time. They are not re-run later",
-            "A manifest with no `workload` gets only the scheme check on `endpoint`",
+            "A manifest with neither `workload` nor `upstream` gets the scheme check",
         ],
     );
     assert_absent("ADMIN-API.md", &d, &["this one has no `code`, so do not key on it"]);
