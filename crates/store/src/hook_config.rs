@@ -62,6 +62,10 @@ pub struct HookConfig {
     /// `on_turn_pre`, `on_turn_reply` and `on_turn_post` only: opt in to receiving the turn's text in the hook arguments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_text: Option<bool>,
+    /// `on_turn_reply` only: opt in to receiving the turn's attachments and links (`rich`) in the hook arguments
+    /// (docs/specs/2026-11-10-v2-reply-guard-rich.md section 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_rich: Option<bool>,
     /// `on_turn_pre`, `on_turn_reply` and `on_tool_result` only: `"open"` or `"closed"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_error: Option<String>,
@@ -164,6 +168,13 @@ pub fn hook_config_from_db(
                     serde_json::Value::Bool(b) => c.include_text = Some(b),
                     _ => {
                         tracing::warn!(kind, name, hook = %k, "stored hook_config include_text is not a boolean; read as false")
+                    }
+                },
+                // Disclosure fails closed, as include_text does.
+                "include_rich" => match mv {
+                    serde_json::Value::Bool(b) => c.include_rich = Some(b),
+                    _ => {
+                        tracing::warn!(kind, name, hook = %k, "stored hook_config include_rich is not a boolean; read as false")
                     }
                 },
                 // Policy fails toward safe: anything that is not exactly "open"/"closed" reads as "closed". Ignored (with a
@@ -292,6 +303,12 @@ pub fn include_text_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -
         kind,
         HookKind::OnTurnPre | HookKind::OnTurnPost | HookKind::OnTurnReply
     ) && entry_for(config, kind).and_then(|c| c.include_text) == Some(true)
+}
+
+/// Whether `on_turn_reply` opted in to receiving the turn's attachments and links (`include_rich`): only that kind, only an explicit
+/// `true`, from either spelling's entry.
+pub fn include_rich_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> bool {
+    kind == HookKind::OnTurnReply && entry_for(config, kind).and_then(|c| c.include_rich) == Some(true)
 }
 
 /// The failure policy of `kind`'s hook (spec 3.4). `on_attachment` is fixed closed and `on_turn_post` / lifecycle hooks fixed
@@ -654,6 +671,49 @@ mod tests {
             let c = cfg(json!({"kubeclaw.on_turn_pre": {"include_text": bad, "budget_secs": 5}}));
             assert!(!include_text_for(&c, HookKind::OnTurnPre), "{bad}");
             assert_eq!(budget_for(&c, HookKind::OnTurnPre), Duration::from_secs(5));
+        }
+    }
+
+    #[test]
+    fn include_rich_is_on_only_for_an_explicit_true_on_the_reply_hook() {
+        for spelling in ["kubeclaw.on_turn_reply", "kubeclaw/on_turn_reply"] {
+            let c = cfg(json!({ spelling: {"include_rich": true} }));
+            assert!(include_rich_for(&c, HookKind::OnTurnReply), "{spelling}");
+            let c = cfg(json!({ spelling: {"include_rich": false} }));
+            assert!(!include_rich_for(&c, HookKind::OnTurnReply), "{spelling}");
+        }
+        assert!(!include_rich_for(&cfg(json!({})), HookKind::OnTurnReply));
+        assert!(!include_rich_for(&cfg(json!({"kubeclaw.on_turn_reply": {}})), HookKind::OnTurnReply));
+        // a stored non-boolean reads as off and keeps the other member
+        for bad in [json!("yes"), json!(1), json!(null), json!([true]), json!({"x": true})] {
+            let c = cfg(json!({"kubeclaw.on_turn_reply": {"include_rich": bad, "budget_secs": 5}}));
+            assert!(!include_rich_for(&c, HookKind::OnTurnReply), "{bad}");
+            assert_eq!(budget_for(&c, HookKind::OnTurnReply), Duration::from_secs(5), "{bad}: the other member survives");
+        }
+        // a seeded include_rich on any other hook is never honoured, and the reply entry does not leak to other kinds
+        let c = cfg(json!({
+            "kubeclaw.on_turn_pre": {"include_rich": true},
+            "kubeclaw.on_turn_post": {"include_rich": true},
+            "kubeclaw.on_tool_result": {"include_rich": true},
+        }));
+        for k in [HookKind::OnTurnReply, HookKind::OnTurnPre, HookKind::OnTurnPost, HookKind::OnToolResult] {
+            assert!(!include_rich_for(&c, k), "{k:?}");
+        }
+        let c = cfg(json!({"kubeclaw.on_turn_reply": {"include_rich": true}}));
+        for k in [HookKind::OnTurnPre, HookKind::OnTurnPost, HookKind::OnToolResult, HookKind::OnAttachment] {
+            assert!(!include_rich_for(&c, k), "{k:?}");
+        }
+    }
+
+    #[test]
+    fn include_rich_serde_round_trips_and_refuses_a_non_boolean() {
+        let c = HookConfig { include_rich: Some(true), ..Default::default() };
+        assert_eq!(serde_json::to_value(&c).unwrap(), json!({"include_rich": true}));
+        assert_eq!(serde_json::to_value(HookConfig::default()).unwrap(), json!({}), "absent is not serialised");
+        assert_eq!(serde_json::from_value::<HookConfig>(json!({"include_rich": false})).unwrap().include_rich, Some(false));
+        assert_eq!(serde_json::from_value::<HookConfig>(json!({"include_rich": null})).unwrap().include_rich, None);
+        for bad in [json!("yes"), json!(1)] {
+            assert!(serde_json::from_value::<HookConfig>(json!({"include_rich": bad.clone()})).is_err(), "{bad}");
         }
     }
 
