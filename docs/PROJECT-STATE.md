@@ -321,6 +321,7 @@ re-authorize then dispatch (MCP call or Kubernetes Job) → 10 stream, run
 | Attachment handles (`att_` + 12 hex, `read_attachment`/`list_attachments`, gateway `GET /v1/attachments/:handle`) | `crates/store/src/attachment_handle.rs`, `crates/coordinator/src/turn/attachment_tools.rs`, `crates/coordinator/src/gateway/attachments.rs` |
 | Retained attachment text (`message_attachment.retained`, `hook_config.retain`, `_meta["kubeclaw/retain"]`, `read_attachment` text reads) | `crates/store/src/attachment.rs`, `crates/store/src/attachment_handle.rs`, `crates/coordinator/src/turn/hooks.rs`, `crates/coordinator/src/turn/attachment_tools.rs` |
 | Capability `upstream` (third-party MCP servers through the broker: `McpTarget`, `CapabilityClient::target_for`/`list_tools_at`/`call_tool_at`, per-request broker token, `kubeclaw/*` `_meta` stripping, admin `upstream_errors`) | `crates/coordinator/src/capability/mcp.rs`, `crates/coordinator/src/capability/mod.rs`, `crates/coordinator/src/admin/validation.rs`, `crates/store/src/registry.rs` |
+| Capability `tools` (allow-list, digest pins, description overrides; `admit_capability_tools`, `tool_digest`, surface record, drift audit, gateway `tool_not_allowed`/`tool_pin_unverified`) | `crates/coordinator/src/capability/tool_policy.rs`, `crates/coordinator/src/capability/probe.rs`, `crates/coordinator/src/gateway/mcp.rs`, `crates/coordinator/src/admin/tool_surface_routes.rs`, `crates/store/src/capability_health.rs` |
 | LLM provider (Anthropic), incl. bounded 429/503/529 retry with backoff before the turn error path | `crates/coordinator/src/llm/anthropic.rs` |
 | Tool list + capability qualification | `crates/coordinator/src/turn/tools.rs` |
 | Hooks | `crates/coordinator/src/turn/hooks.rs` |
@@ -440,6 +441,14 @@ Gate (2026-11-10): 127/131 files, 682/4/3 ignored, 8501 s against an 8839 s base
     the database layer, not just deferred to a schema nothing enforced.
     The admin registry routes additionally validate against that same
     schema before ever reaching the database.
+
+### From capability tools, `docs/specs/2026-11-09-v2-capability-tools.md`
+
+Built (migration `0067_capability_tools.sql`): the manifest member `tools`, the shared admission seam `admit_capability_tools`, the `kubeclaw.tool.v1` digest, the prober's surface record and `capability.tool_drift` audit, the gateway `tools/call` checks, admin PUT validation and warnings, `GET /admin/registry/capabilities/:name/tools` and `kubeclaw-admin registry tools`.
+
+Accepted limits: the admin view is the probe identity's listing; replicas racing within one probe interval may each emit a drift audit; pins hash name, description and `inputSchema` only; per-user grant drops are not shown; server description size is not capped; a tools-only PUT resets health (an `unreachable` capability is dialled again until the probe re-trips it); a pinned-tool gateway call refused `tool_pin_unverified` still spent its quota unit (quota precedes verification); the surface reflects a PUT only after the next probe (at most one probe interval); a second PUT before that probe gets no surface warnings; any manifest-changing PUT clears the surface, so the next probe re-audits a still-wrong pin once; the gateway pin check verifies the first entry of that name in the listing as fetched and does not distinguish an incomplete listing; the server can change between the verifying listing and the call (time-of-check to time-of-use); a failed drift audit write after the surface is stored loses that audit; collisions are not shown in the admin view (`reserved_name` entries are).
+
+Follow-ups: deny-list, description size cap, per-user listing views, hashing more fields (`v2` of the digest prefix with a documented migration).
 
 ### From context-window management
 18. **RESOLVED** (branch `fix/cw-followups`). A `JobRunner`/quota/

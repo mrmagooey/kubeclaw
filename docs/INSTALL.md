@@ -2860,6 +2860,7 @@ not offered in this turn. A capability granted only per tool gets no note. Nothi
 ```bash
 kubeclaw-admin registry list capability --token "$T"                  # JSON; every entry carries a "health" object
 kubeclaw-admin registry get capability --name docs_index --token "$T" # the same object for one capability
+kubeclaw-admin registry tools docs_index --token "$T"                  # the tools the prober last saw, with their sha256 (capability author guide 5k-2)
 ```
 
 ```json
