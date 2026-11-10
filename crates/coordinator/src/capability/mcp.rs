@@ -11,10 +11,13 @@
 //! keeping this small is what makes that switch cheap.
 
 use super::{
-    classify_status, CallContext, CallOutcome, CallResult, CapabilityClient, CapabilityError,
-    ErrorClass, McpTool, UserCredentialToken, MAX_RESPONSE_BYTES, USER_CREDENTIALS_HEADER,
+    broker_url, classify_status, delegation_ttl, CallContext, CallOutcome, CallResult,
+    CapabilityClient, CapabilityError, ErrorClass, McpTarget, McpTool, UserCredentialToken,
+    MAX_RESPONSE_BYTES, USER_CREDENTIALS_HEADER,
 };
 use async_trait::async_trait;
+use kubeclaw_broker::{CredentialId, KeyRing};
+use kubeclaw_store::registry::Upstream;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -38,6 +41,88 @@ fn negotiated_version(init_result: &serde_json::Value) -> String {
         .filter(|v| !v.is_empty() && v.len() <= 32 && v.bytes().all(|b| b.is_ascii_graphic()))
         .unwrap_or(MCP_PROTOCOL_VERSION)
         .to_string()
+}
+
+/// The broker an upstream capability is reached through: its base URL (the one the gateway's `UpstreamClient` uses) and the keyring
+/// that mints the per-request broker token.
+#[derive(Clone)]
+struct BrokerHop {
+    base: String,
+    keyring: KeyRing,
+}
+
+/// Where one operation goes: the URL and, for a broker route, the catalog entry whose credential the broker stamps.
+#[derive(Debug, Clone)]
+struct Route {
+    url: String,
+    entry: Option<String>,
+}
+
+impl Route {
+    fn direct(url: &str) -> Self {
+        Route { url: url.to_string(), entry: None }
+    }
+    /// The text error messages use: the URL, plus the entry for a broker route so a broker refusal names it.
+    fn label(&self) -> String {
+        match &self.entry {
+            None => self.url.clone(),
+            Some(e) => format!("{} (upstream credential {e})", self.url),
+        }
+    }
+}
+
+impl From<&McpTarget> for Route {
+    fn from(t: &McpTarget) -> Self {
+        Route { url: t.url().to_string(), entry: t.entry().map(str::to_string) }
+    }
+}
+
+/// Applies the request credential. Direct: the identity bearer, byte for byte as before. Broker: a broker token for the entry,
+/// minted NOW (one per HTTP request, never cached), in the broker's token header and marked sensitive; no `Authorization`. Minting
+/// failure or a missing hop is an error before any I/O.
+fn authorize(
+    req: reqwest::RequestBuilder,
+    route: &Route,
+    token: &str,
+    hop: Option<&BrokerHop>,
+) -> anyhow::Result<reqwest::RequestBuilder> {
+    let Some(entry) = &route.entry else {
+        return Ok(req.header("Authorization", format!("Bearer {token}")));
+    };
+    let hop = hop.ok_or_else(|| {
+        CapabilityError::err(
+            ErrorClass::Unclassified,
+            None,
+            format!("capability route for upstream credential {entry} has no broker configured on this client"),
+        )
+    })?;
+    let minted = hop
+        .keyring
+        .mint("coordinator", "coordinator", &[CredentialId(entry.clone())], delegation_ttl())
+        .map_err(|e| {
+            CapabilityError::err(
+                ErrorClass::Unclassified,
+                None,
+                format!("minting the broker token for upstream credential {entry} failed: {e}"),
+            )
+        })?;
+    let mut hv = reqwest::header::HeaderValue::from_str(&minted).map_err(|e| {
+        CapabilityError::err(ErrorClass::Unclassified, None, format!("the broker token is not a valid header value: {e}"))
+    })?;
+    hv.set_sensitive(true);
+    Ok(req.header(kubeclaw_proto::TOKEN_HEADER, hv))
+}
+
+/// `meta` without its `kubeclaw/` and `kubeclaw.` keys. `None` when an object has nothing left; a non-object passes through. Applied
+/// to the request and result `_meta` of an upstream capability, which neither sends nor honours KubeClaw's reserved keys.
+pub(crate) fn strip_kubeclaw_meta(meta: serde_json::Value) -> Option<serde_json::Value> {
+    match meta {
+        serde_json::Value::Object(mut m) => {
+            m.retain(|k, _| !(k.starts_with("kubeclaw/") || k.starts_with("kubeclaw.")));
+            (!m.is_empty()).then_some(serde_json::Value::Object(m))
+        }
+        other => Some(other),
+    }
 }
 
 /// A cancel notification is best-effort and must never hold anything up.
@@ -66,8 +151,9 @@ fn cancel_body(request_id: u64) -> serde_json::Value {
 /// bearer is the one the call used (in memory only); the delegation header is NOT sent.
 struct SessionGuard {
     http: reqwest::Client,
-    endpoint: String,
+    route: Route,
     token: String,
+    hop: Option<BrokerHop>,
     session_id: Option<String>,
     /// Negotiated `MCP-Protocol-Version` for every request after `initialize`.
     protocol_version: String,
@@ -104,35 +190,44 @@ impl Drop for SessionGuard {
             return;
         };
         let http = self.http.clone();
-        let endpoint = std::mem::take(&mut self.endpoint);
+        let route = self.route.clone();
+        let hop = self.hop.clone();
         let token = std::mem::take(&mut self.token);
         let version = std::mem::take(&mut self.protocol_version);
         handle.spawn(async move {
             if let Some(request_id) = cancel {
-                let mut req = http
-                    .post(&endpoint)
-                    .header("Authorization", format!("Bearer {token}"))
+                let req = http
+                    .post(&route.url)
                     .header("Accept", "application/json, text/event-stream")
                     .header(MCP_PROTOCOL_VERSION_HEADER, &version)
                     .timeout(CANCEL_NOTIFY_TIMEOUT)
                     .json(&cancel_body(request_id));
-                if let Some(sid) = &session {
-                    req = req.header(MCP_SESSION_HEADER, sid);
+                match authorize(req, &route, &token, hop.as_ref()) {
+                    Ok(mut req) => {
+                        if let Some(sid) = &session {
+                            req = req.header(MCP_SESSION_HEADER, sid);
+                        }
+                        // Best-effort: the result is discarded.
+                        let _ = req.send().await;
+                    }
+                    Err(e) => tracing::debug!(error = %e, "capability cancel notice not sent"),
                 }
-                // Best-effort: the result is discarded.
-                let _ = req.send().await;
             }
             let Some(session) = session else {
                 return;
             };
-            let sent = http
-                .delete(&endpoint)
-                .header("Authorization", format!("Bearer {token}"))
+            let req = http
+                .delete(&route.url)
                 .header(MCP_SESSION_HEADER, session)
                 .header(MCP_PROTOCOL_VERSION_HEADER, &version)
-                .timeout(CANCEL_NOTIFY_TIMEOUT)
-                .send()
-                .await;
+                .timeout(CANCEL_NOTIFY_TIMEOUT);
+            let sent = match authorize(req, &route, &token, hop.as_ref()) {
+                Ok(req) => req.send().await,
+                Err(e) => {
+                    tracing::debug!(error = %e, "capability session DELETE not sent");
+                    return;
+                }
+            };
             match sent {
                 Ok(resp) => tracing::debug!(status = %resp.status(), "capability session DELETE"),
                 Err(e) => tracing::debug!(error = %e, "capability session DELETE failed"),
@@ -192,6 +287,8 @@ pub struct HttpMcpClient {
     /// on the wire; an SSE answer is matched back to its request by this id
     /// (`decode_sse_response`), so a plain counter is enough.
     next_id: AtomicU64,
+    /// The broker `upstream` capabilities are reached through; `None` for a client that only dials directly.
+    broker: Option<BrokerHop>,
 }
 
 impl HttpMcpClient {
@@ -222,14 +319,22 @@ impl HttpMcpClient {
                 "reqwest client with only a timeout, a redirect policy and root certificates set cannot fail to build",
             ),
             next_id: AtomicU64::new(1),
+            broker: None,
         }
+    }
+
+    /// Gives the client the broker an `upstream` capability is reached through (the base is the one the gateway's `UpstreamClient`
+    /// uses; the keyring mints the per-request broker token). Without it, resolving an `upstream` capability is an error.
+    pub fn with_broker(mut self, broker_base: String, keyring: KeyRing) -> Self {
+        self.broker = Some(BrokerHop { base: broker_base.trim_end_matches('/').to_string(), keyring });
+        self
     }
 
     /// `send_with_id` with a freshly allocated request id.
     #[allow(clippy::too_many_arguments)]
     async fn send(
         &self,
-        endpoint: &str,
+        route: &Route,
         token: &str,
         method: &str,
         params: serde_json::Value,
@@ -240,7 +345,7 @@ impl HttpMcpClient {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.send_with_id(
             id,
-            endpoint,
+            route,
             token,
             method,
             params,
@@ -262,7 +367,7 @@ impl HttpMcpClient {
     async fn send_with_id(
         &self,
         id: u64,
-        endpoint: &str,
+        route: &Route,
         token: &str,
         method: &str,
         params: serde_json::Value,
@@ -270,6 +375,7 @@ impl HttpMcpClient {
         protocol_version: Option<&str>,
         sensitive: SensitiveHeaders<'_>,
     ) -> anyhow::Result<(serde_json::Value, Option<String>)> {
+        let endpoint = route.label();
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -277,10 +383,7 @@ impl HttpMcpClient {
             "params": params,
         });
 
-        let mut req = self
-            .http
-            .post(endpoint)
-            .header("Authorization", format!("Bearer {token}"))
+        let mut req = authorize(self.http.post(&route.url), route, token, self.broker.as_ref())?
             // Streamable HTTP requires the client to accept either wire
             // shape; the server picks which one it answers with.
             .header("Accept", "application/json, text/event-stream")
@@ -451,7 +554,8 @@ impl HttpMcpClient {
     /// across separate `list_tools`/`call_tool` calls, so each call establishes (and ends) its own. A transport
     /// failure sending the notification fails the operation like a failed `initialize`; an HTTP refusal is warned
     /// about and ignored (see below).
-    async fn initialize(&self, endpoint: &str, token: &str) -> anyhow::Result<SessionGuard> {
+    async fn initialize(&self, route: &Route, token: &str) -> anyhow::Result<SessionGuard> {
+        let endpoint = route.label();
         let params = serde_json::json!({
             "protocolVersion": MCP_PROTOCOL_VERSION,
             "capabilities": {},
@@ -462,7 +566,7 @@ impl HttpMcpClient {
         });
         let (init_result, session_id) = self
             .send(
-                endpoint,
+                route,
                 token,
                 "initialize",
                 params,
@@ -473,8 +577,9 @@ impl HttpMcpClient {
             .await?;
         let guard = SessionGuard {
             http: self.http.clone(),
-            endpoint: endpoint.to_string(),
+            route: route.clone(),
             token: token.to_string(),
+            hop: self.broker.clone(),
             session_id,
             protocol_version: negotiated_version(&init_result),
             cancel_request_id: None,
@@ -486,7 +591,7 @@ impl HttpMcpClient {
         // A transport failure fails the operation like a failed `initialize`. An HTTP refusal does not: compliant
         // servers answer 202, and failing hard would newly break lenient servers that never needed it.
         let status = self
-            .send_notification(endpoint, token, guard.id(), Some(guard.version()), &body)
+            .send_notification(route, token, guard.id(), Some(guard.version()), &body)
             .await?;
         if !status.is_success() {
             tracing::warn!(%endpoint, %status, "capability refused notifications/initialized; continuing");
@@ -498,15 +603,16 @@ impl HttpMcpClient {
     /// was received; anything else, or a transport failure, is an error classified like any other call.
     async fn post_notification(
         &self,
-        endpoint: &str,
+        route: &Route,
         token: &str,
         session_id: Option<&str>,
         protocol_version: Option<&str>,
         body: &serde_json::Value,
         what: &str,
     ) -> anyhow::Result<()> {
+        let endpoint = route.label();
         let status = self
-            .send_notification(endpoint, token, session_id, protocol_version, body)
+            .send_notification(route, token, session_id, protocol_version, body)
             .await?;
         if !status.is_success() {
             return Err(CapabilityError::err(
@@ -521,16 +627,14 @@ impl HttpMcpClient {
     /// POSTs a notification and returns the HTTP status; only a transport failure is an `Err`.
     async fn send_notification(
         &self,
-        endpoint: &str,
+        route: &Route,
         token: &str,
         session_id: Option<&str>,
         protocol_version: Option<&str>,
         body: &serde_json::Value,
     ) -> anyhow::Result<reqwest::StatusCode> {
-        let mut req = self
-            .http
-            .post(endpoint)
-            .header("Authorization", format!("Bearer {token}"))
+        let endpoint = route.label();
+        let mut req = authorize(self.http.post(&route.url), route, token, self.broker.as_ref())?
             .header("Accept", "application/json, text/event-stream")
             .json(body);
         if let Some(sid) = session_id {
@@ -686,11 +790,11 @@ fn decode_sse_response(body: &str, id: u64) -> anyhow::Result<serde_json::Value>
     anyhow::bail!("SSE stream ended without a JSON-RPC response object for request {id}")
 }
 
-#[async_trait]
-impl CapabilityClient for HttpMcpClient {
-    async fn list_tools(&self, endpoint: &str, token: &str) -> anyhow::Result<Vec<McpTool>> {
+impl HttpMcpClient {
+    async fn list_tools_route(&self, route: &Route, token: &str) -> anyhow::Result<Vec<McpTool>> {
+        let endpoint = route.label();
         let started = tokio::time::Instant::now();
-        let session = self.initialize(endpoint, token).await?;
+        let session = self.initialize(route, token).await?;
         let mut out: Vec<McpTool> = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen_cursors = std::collections::HashSet::new();
@@ -704,7 +808,7 @@ impl CapabilityClient for HttpMcpClient {
             // failure on one keeps the pages already gathered: only a failing FIRST page fails the listing.
             let sent = if page == 1 {
                 self.send(
-                    endpoint,
+                    route,
                     token,
                     "tools/list",
                     params,
@@ -722,7 +826,7 @@ impl CapabilityClient for HttpMcpClient {
                 match tokio::time::timeout(
                     remaining,
                     self.send(
-                        endpoint,
+                        route,
                         token,
                         "tools/list",
                         params,
@@ -809,9 +913,9 @@ impl CapabilityClient for HttpMcpClient {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn call_tool_with_meta(
+    async fn call_route(
         &self,
-        endpoint: &str,
+        route: &Route,
         token: &str,
         tool: &str,
         arguments: serde_json::Value,
@@ -819,13 +923,20 @@ impl CapabilityClient for HttpMcpClient {
         user_credentials: Option<&UserCredentialToken>,
         call: &CallContext,
     ) -> anyhow::Result<CallOutcome> {
-        let sensitive = SensitiveHeaders {
-            delegation,
-            user_credentials: user_credentials.map(UserCredentialToken::expose),
+        let upstream = route.entry.is_some();
+        // An upstream capability receives nothing KubeClaw-minted: no delegation, no user-credential header, no `kubeclaw/*` _meta.
+        let sensitive = if upstream {
+            SensitiveHeaders::default()
+        } else {
+            SensitiveHeaders {
+                delegation,
+                user_credentials: user_credentials.map(UserCredentialToken::expose),
+            }
         };
-        let mut session = self.initialize(endpoint, token).await?;
+        let mut session = self.initialize(route, token).await?;
         let mut params = serde_json::json!({ "name": tool, "arguments": arguments });
-        if let Some(meta) = call.meta() {
+        let request_meta = if upstream { call.meta().and_then(strip_kubeclaw_meta) } else { call.meta() };
+        if let Some(meta) = request_meta {
             params["_meta"] = meta;
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -834,7 +945,7 @@ impl CapabilityClient for HttpMcpClient {
         let sent = self
             .send_with_id(
                 id,
-                endpoint,
+                route,
                 token,
                 "tools/call",
                 params,
@@ -857,10 +968,70 @@ impl CapabilityClient for HttpMcpClient {
             result.get("isError"),
             None | Some(serde_json::Value::Bool(false))
         );
+        let result_meta = result.get("_meta").cloned();
+        // An upstream capability's result cannot start a task or add a notice or truncation line: its kubeclaw/* keys are ignored.
+        let meta = if upstream { result_meta.and_then(strip_kubeclaw_meta) } else { result_meta };
         Ok(CallOutcome {
             result: CallResult { content, is_error },
-            meta: result.get("_meta").cloned(),
+            meta,
         })
+    }
+}
+
+#[async_trait]
+impl CapabilityClient for HttpMcpClient {
+    fn target_for(&self, endpoint: &str, upstream: Option<&Upstream>) -> anyhow::Result<McpTarget> {
+        let Some(up) = upstream else {
+            return Ok(McpTarget::direct(endpoint));
+        };
+        let hop = self.broker.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "the capability declares upstream credential {:?} but this coordinator has no broker base configured",
+                up.credential
+            )
+        })?;
+        Ok(McpTarget::Broker {
+            url: broker_url(&hop.base, &up.credential, endpoint)?,
+            entry: up.credential.clone(),
+        })
+    }
+
+    async fn list_tools(&self, endpoint: &str, token: &str) -> anyhow::Result<Vec<McpTool>> {
+        self.list_tools_route(&Route::direct(endpoint), token).await
+    }
+
+    async fn list_tools_at(&self, target: &McpTarget, token: &str) -> anyhow::Result<Vec<McpTool>> {
+        self.list_tools_route(&Route::from(target), token).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_tool_with_meta(
+        &self,
+        endpoint: &str,
+        token: &str,
+        tool: &str,
+        arguments: serde_json::Value,
+        delegation: Option<&str>,
+        user_credentials: Option<&UserCredentialToken>,
+        call: &CallContext,
+    ) -> anyhow::Result<CallOutcome> {
+        self.call_route(&Route::direct(endpoint), token, tool, arguments, delegation, user_credentials, call)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_tool_at(
+        &self,
+        target: &McpTarget,
+        token: &str,
+        tool: &str,
+        arguments: serde_json::Value,
+        delegation: Option<&str>,
+        user_credentials: Option<&UserCredentialToken>,
+        call: &CallContext,
+    ) -> anyhow::Result<CallOutcome> {
+        self.call_route(&Route::from(target), token, tool, arguments, delegation, user_credentials, call)
+            .await
     }
 
     async fn call_tool(
@@ -884,9 +1055,10 @@ impl CapabilityClient for HttpMcpClient {
         external_id: &str,
         status: &str,
     ) -> anyhow::Result<()> {
-        let session = self.initialize(endpoint, token).await?;
+        let route = Route::direct(endpoint);
+        let session = self.initialize(&route, token).await?;
         self.post_notification(
-            endpoint,
+            &route,
             token,
             session.id(),
             Some(session.version()),
@@ -940,6 +1112,50 @@ mod tests {
             err.contains("user-credentials") && !err.contains("bad"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn strip_kubeclaw_meta_removes_only_reserved_keys() {
+        use serde_json::json;
+        assert_eq!(strip_kubeclaw_meta(json!({"kubeclaw/task": {}, "kubeclaw/truncated": {}, "kubeclaw.x": 1})), None, "nothing left -> None");
+        assert_eq!(strip_kubeclaw_meta(json!({"kubeclaw/turn_id": "t", "vendor/x": 1})), Some(json!({"vendor/x": 1})));
+        assert_eq!(strip_kubeclaw_meta(json!({"vendor/x": 1})), Some(json!({"vendor/x": 1})), "untouched");
+        assert_eq!(strip_kubeclaw_meta(json!("not an object")), Some(json!("not an object")));
+    }
+
+    #[test]
+    fn authorize_sends_the_identity_bearer_direct_and_a_sensitive_broker_token_via_the_hop() {
+        use kubeclaw_broker::KeyRing;
+        let build = |route: &Route, hop: Option<&BrokerHop>| {
+            authorize(reqwest::Client::new().post("http://x/"), route, "idtok", hop).map(|r| r.build().unwrap())
+        };
+        let direct = build(&Route::direct("http://x/"), None).unwrap();
+        assert_eq!(direct.headers().get("authorization").unwrap(), "Bearer idtok");
+        assert!(direct.headers().get(kubeclaw_proto::TOKEN_HEADER).is_none());
+
+        let ring = KeyRing::generate("k1");
+        let hop = BrokerHop { base: "http://broker".into(), keyring: ring.clone() };
+        let route = Route { url: "http://broker/mcp-static/mcp".into(), entry: Some("mcp-static".into()) };
+        let req = build(&route, Some(&hop)).unwrap();
+        assert!(req.headers().get("authorization").is_none(), "an upstream request never carries the identity bearer");
+        let tok = req.headers().get(kubeclaw_proto::TOKEN_HEADER).unwrap();
+        assert!(tok.is_sensitive());
+        let claims = ring.verify(tok.to_str().unwrap()).expect("a broker token");
+        assert_eq!((claims.workload.as_str(), claims.creds), ("coordinator", vec!["mcp-static".to_string()]));
+        // Minted per request with the call-sized TTL (35 s). Tokens carry no jti, so two requests in the same second legitimately get
+        // identical tokens: assert the TTL ceiling, not uniqueness.
+        assert!(claims.exp - chrono::Utc::now().timestamp() <= 36);
+        // No broker configured: refused before any I/O, with a typed (Unclassified) error that is not a "before response" class.
+        let err = build(&route, None).unwrap_err();
+        assert_eq!(crate::capability::classify(&err), Some((ErrorClass::Unclassified, None)));
+        assert!(!ErrorClass::Unclassified.before_response(), "a local configuration failure never advances the breaker from a call site");
+    }
+
+    #[test]
+    fn route_label_names_the_entry_only_for_a_broker_route() {
+        assert_eq!(Route::direct("http://c/mcp").label(), "http://c/mcp");
+        let r = Route { url: "http://b/e/mcp".into(), entry: Some("e".into()) };
+        assert_eq!(r.label(), "http://b/e/mcp (upstream credential e)");
     }
 
     #[test]

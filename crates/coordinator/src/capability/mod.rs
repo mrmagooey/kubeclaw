@@ -28,7 +28,10 @@ pub enum ErrorClass {
     InvalidResponse,
     Http4xx,
     McpError,
-    /// An error that carries no `CapabilityError` (a fake, a future client). Never produced by `HttpMcpClient`.
+    /// An error that carries no transport classification: a fake, or a local failure of `HttpMcpClient` before any I/O (no broker
+    /// configured for an upstream route, or the broker token could not be minted). It is not a `before_response` class, so a call
+    /// site never advances the breaker on it; an opportunistic listing observation does (the failure is deterministic and the
+    /// capability is unusable).
     Unclassified,
 }
 
@@ -154,6 +157,58 @@ pub const CAPABILITY_CALL_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// (spec §4.6): the call timeout + 5 s, so it outlives exactly the call.
 pub fn delegation_ttl() -> std::time::Duration {
     CAPABILITY_CALL_TIMEOUT + std::time::Duration::from_secs(5)
+}
+
+use kubeclaw_store::registry::Upstream;
+
+/// How one capability is reached (docs/specs/2026-11-09-v2-capability-upstream.md section 5). `Direct` is today's behaviour: dial
+/// `endpoint` with the KubeClaw identity bearer. `Broker` goes to `url` (`<broker base>/<entry><endpoint path and query>`) with a
+/// broker token for `entry`, and nothing KubeClaw-minted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpTarget {
+    Direct { endpoint: String },
+    Broker { url: String, entry: String },
+}
+
+impl McpTarget {
+    pub fn direct(endpoint: &str) -> Self {
+        McpTarget::Direct { endpoint: endpoint.to_string() }
+    }
+    pub fn url(&self) -> &str {
+        match self {
+            McpTarget::Direct { endpoint } => endpoint,
+            McpTarget::Broker { url, .. } => url,
+        }
+    }
+    pub fn is_broker(&self) -> bool {
+        matches!(self, McpTarget::Broker { .. })
+    }
+    pub fn entry(&self) -> Option<&str> {
+        match self {
+            McpTarget::Broker { entry, .. } => Some(entry),
+            McpTarget::Direct { .. } => None,
+        }
+    }
+}
+
+/// The broker base `CapabilityClient::target_for` resolves against when a client has no broker of its own (fakes): a fixed,
+/// unroutable name, so a test can assert the exact URL.
+pub const DEFAULT_TARGET_BROKER_BASE: &str = "http://broker.invalid";
+
+/// `<broker base>/<entry><endpoint path (default "/")><?query>`. Userinfo, port and fragment of `endpoint` never travel: the catalog
+/// entry owns the authority. An entry id that is empty (a damaged stored manifest) or could change the path (`/ ? #`, whitespace) is
+/// refused, so a hostile or damaged value can never address another broker route.
+pub fn broker_url(broker_base: &str, entry: &str, endpoint: &str) -> anyhow::Result<String> {
+    if entry.is_empty() || entry.chars().any(|c| matches!(c, '/' | '?' | '#') || c.is_whitespace()) {
+        anyhow::bail!("the capability's upstream credential is empty or not a catalog entry id");
+    }
+    let url = reqwest::Url::parse(endpoint).map_err(|_| anyhow::anyhow!("the capability's endpoint is not a valid URL"))?;
+    let mut out = format!("{}/{}{}", broker_base.trim_end_matches('/'), entry, url.path());
+    if let Some(q) = url.query() {
+        out.push('?');
+        out.push_str(q);
+    }
+    Ok(out)
 }
 
 /// One tool a capability exposes via `tools/list`, forwarded unchanged —
@@ -332,6 +387,41 @@ pub trait CapabilityClient: Send + Sync {
             .map(|result| CallOutcome { result, meta: None })
     }
 
+    /// The transport for a capability with this `endpoint` and (optional) `upstream`. Callers resolve once and then use the `_at`
+    /// methods; a `Broker` target needs NO identity token (callers pass `""`). Errors when the upstream cannot be resolved (a
+    /// damaged stored value, or a client with no broker): the caller treats the capability as unavailable and never falls back
+    /// to a direct dial.
+    fn target_for(&self, endpoint: &str, upstream: Option<&Upstream>) -> anyhow::Result<McpTarget> {
+        match upstream {
+            None => Ok(McpTarget::direct(endpoint)),
+            Some(u) => Ok(McpTarget::Broker {
+                url: broker_url(DEFAULT_TARGET_BROKER_BASE, &u.credential, endpoint)?,
+                entry: u.credential.clone(),
+            }),
+        }
+    }
+
+    /// `list_tools` against a resolved target. The default (fakes) calls `list_tools(target.url(), token)`.
+    async fn list_tools_at(&self, target: &McpTarget, token: &str) -> anyhow::Result<Vec<McpTool>> {
+        self.list_tools(target.url(), token).await
+    }
+
+    /// `call_tool_with_meta` against a resolved target. The default (fakes) calls it with `target.url()` and passes every argument
+    /// through unchanged, so a test fake sees exactly what the caller supplied.
+    #[allow(clippy::too_many_arguments)]
+    async fn call_tool_at(
+        &self,
+        target: &McpTarget,
+        token: &str,
+        tool: &str,
+        arguments: serde_json::Value,
+        delegation: Option<&str>,
+        user_credentials: Option<&UserCredentialToken>,
+        call: &CallContext,
+    ) -> anyhow::Result<CallOutcome> {
+        self.call_tool_with_meta(target.url(), token, tool, arguments, delegation, user_credentials, call).await
+    }
+
     /// Tells a capability that a task it reported ended WITHOUT its completion (`cancelled` or `timed_out`),
     /// best effort (spec R19). The capability learns the rest from the 409 of a late completion. The default
     /// does nothing.
@@ -391,6 +481,29 @@ pub type TaskNotice = (String, String, String, String);
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn broker_url_joins_the_base_the_entry_and_the_endpoint_path_and_query() {
+        let j = |base: &str, entry: &str, ep: &str| broker_url(base, entry, ep).unwrap();
+        assert_eq!(j("http://broker:8443", "mcp-static", "https://mcp.example.com/v1/mcp"), "http://broker:8443/mcp-static/v1/mcp");
+        assert_eq!(j("http://broker:8443/", "mcp-static", "https://mcp.example.com/v1/mcp"), "http://broker:8443/mcp-static/v1/mcp", "a trailing slash on the base");
+        assert_eq!(j("http://broker:8443", "e", "https://mcp.example.com"), "http://broker:8443/e/", "no path -> root");
+        assert_eq!(j("http://broker:8443", "e", "https://mcp.example.com/"), "http://broker:8443/e/");
+        assert_eq!(j("http://broker:8443", "e", "https://mcp.example.com/a/b?k=1&z=%20"), "http://broker:8443/e/a/b?k=1&z=%20");
+        assert_eq!(j("http://broker:8443", "e", "https://u:p@mcp.example.com:8443/m#frag"), "http://broker:8443/e/m", "userinfo, port and fragment never travel");
+        for bad in ["", "a/b", "a?b", "a#b", "a b", "a\tb"] {
+            assert!(broker_url("http://broker:8443", bad, "https://x/m").is_err(), "{bad:?}");
+        }
+        assert!(broker_url("http://broker:8443", "e", "not a url").is_err());
+    }
+
+    #[test]
+    fn mcp_target_accessors() {
+        let d = McpTarget::direct("http://c:8080/mcp");
+        assert_eq!((d.url(), d.is_broker(), d.entry()), ("http://c:8080/mcp", false, None));
+        let b = McpTarget::Broker { url: "http://broker/e/m".into(), entry: "e".into() };
+        assert_eq!((b.url(), b.is_broker(), b.entry()), ("http://broker/e/m", true, Some("e")));
+    }
 
     #[test]
     fn call_context_meta_renders_only_known_keys() {
