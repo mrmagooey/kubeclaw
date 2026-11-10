@@ -24,7 +24,7 @@ a third party builds on KubeClaw's interfaces (reference adapters are vehicles, 
 | 7 | Signal | Core side done; adapter unbuilt | Retraction delivered (`MessageRetracted`, best effort); no edit event; no disappearing-message timer (low) |
 | 8 | nmap scan | Partial | No argument-aware authorization ✔ (high) |
 | 9 | Failure notification | Model-only | No typed tool-failure event on the channel protocol ✔ (high) |
-| 10 | Register an MCP server | Supported for in-cluster HTTP | No OAuth for remote MCP; no stdio; no tool-drift control (medium-high) |
+| 10 | Register an MCP server | Supported for in-cluster HTTP | No OAuth for remote MCP; no stdio (tool-surface control: done, capability `tools`) (medium) |
 
 ## Cross-cutting interface gaps
 

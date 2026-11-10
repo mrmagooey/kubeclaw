@@ -428,6 +428,59 @@ mod tests {
     }
 
     #[test]
+    fn capability_manifest_tools_shapes() {
+        use serde_json::json;
+        let with = |v: Value| {
+            let mut m = minimal_capability_manifest();
+            m["tools"] = v;
+            validate(SchemaKind::ManifestCapability, &m)
+        };
+        let pin = "a".repeat(64);
+        for ok in [
+            json!({}),
+            json!({"allow": []}),
+            json!({"allow": ["echo", "a-b_C9"]}),
+            json!({"allow": ["x".repeat(64)]}),
+            json!({"pins": {"echo": pin.clone()}}),
+            json!({"descriptions": {"echo": "d"}}),
+            json!({"descriptions": {"echo": "x".repeat(2048)}}),
+            json!({"allow": ["echo"], "pins": {"echo": pin.clone()}, "descriptions": {"echo": "d"}}),
+        ] {
+            assert!(with(ok.clone()).is_ok(), "{ok}");
+        }
+        let many: Vec<String> = (0..257).map(|i| format!("t{i}")).collect();
+        let many_pins: serde_json::Map<String, Value> = (0..257).map(|i| (format!("t{i}"), json!(pin.clone()))).collect();
+        let many_desc: serde_json::Map<String, Value> = (0..257).map(|i| (format!("t{i}"), json!("d"))).collect();
+        for (bad, why) in [
+            (json!(null), "null"),
+            (json!([]), "not an object"),
+            (json!({"deny": ["x"]}), "unknown member"),
+            (json!({"allow": ["*"]}), "no wildcard"),
+            (json!({"allow": ["a b"]}), "space"),
+            (json!({"allow": ["a/b"]}), "slash"),
+            (json!({"allow": ["a.b"]}), "dot"),
+            (json!({"allow": [""]}), "empty name"),
+            (json!({"allow": ["x".repeat(65)]}), "name over 64"),
+            (json!({"allow": ["echo", "echo"]}), "duplicate allow entry"),
+            (json!({"allow": many}), "257 allow entries"),
+            (json!({"allow": "echo"}), "allow is not an array"),
+            (json!({"pins": {"echo": "A".repeat(64)}}), "upper-case hex"),
+            (json!({"pins": {"echo": "a".repeat(63)}}), "63 hex"),
+            (json!({"pins": {"echo": "a".repeat(65)}}), "65 hex"),
+            (json!({"pins": {"echo": "g".repeat(64)}}), "non-hex"),
+            (json!({"pins": {"a b": pin.clone()}}), "bad pin name"),
+            (json!({"pins": Value::Object(many_pins)}), "257 pins"),
+            (json!({"descriptions": {"echo": ""}}), "empty description"),
+            (json!({"descriptions": {"echo": "x".repeat(2049)}}), "description over 2048"),
+            (json!({"descriptions": {"a.b": "d"}}), "bad description name"),
+            (json!({"descriptions": Value::Object(many_desc)}), "257 descriptions"),
+        ] {
+            assert!(with(bad.clone()).is_err(), "{why}: {bad}");
+        }
+        assert!(validate(SchemaKind::ManifestCapability, &minimal_capability_manifest()).is_ok(), "absent is fine");
+    }
+
+    #[test]
     fn capability_manifest_parallel_tools_items() {
         use serde_json::json;
         let with = |items: Value| {

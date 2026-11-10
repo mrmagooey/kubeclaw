@@ -85,6 +85,7 @@ async fn world_with(credentials: &[&str], broker_origin: &str) -> W {
         &pool,
         &CapabilityManifest {
             upstream: None,
+            tools: None,
             approval_tools: Vec::new(),
             parallel_tools: Vec::new(),
             name: "ext".to_string(),

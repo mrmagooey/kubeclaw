@@ -589,6 +589,66 @@ pub fn parallel_tools_warnings(m: &kubeclaw_store::registry::CapabilityManifest)
         .collect()
 }
 
+/// Admin PUT checks for `tools` (docs/specs/2026-11-09-v2-capability-tools.md section 4): the FIRST problem in the spec's order, or
+/// `None`. Wire-shape violations (including duplicate `allow` entries) are the schema's. With an `allow` present, `pins` and
+/// `descriptions` may name only listed tools; with no `allow` the three members are orthogonal.
+pub fn tools_errors(manifest: &CapabilityManifest) -> Option<String> {
+    let policy = manifest.tools.as_ref()?;
+    let allow = policy.allow.as_ref()?;
+    if let Some(name) = policy.pins.keys().find(|n| !allow.contains(n)) {
+        return Some(format!("tools.pins names {name}, which tools.allow does not list"));
+    }
+    policy
+        .descriptions
+        .keys()
+        .find(|n| !allow.contains(n))
+        .map(|name| format!("tools.descriptions names {name}, which tools.allow does not list"))
+}
+
+/// Always-on warnings (no surface needed): an `approval_tools` or `parallel_tools` item that `allow` excludes can never apply.
+pub fn tools_allow_warnings(manifest: &CapabilityManifest) -> Vec<String> {
+    let Some(allow) = manifest.tools.as_ref().and_then(|p| p.allow.as_ref()) else { return Vec::new() };
+    let excluded = |items: &[String], field: &str| -> Vec<String> {
+        items
+            .iter()
+            .filter(|i| i.as_str() != "*" && !allow.contains(i))
+            .map(|i| format!("{field} item {i} names a tool that tools.allow excludes"))
+            .collect()
+    };
+    let mut out = excluded(&manifest.approval_tools, "approval_tools");
+    out.extend(excluded(&manifest.parallel_tools, "parallel_tools"));
+    out
+}
+
+/// Warnings computed against the surface stored BEFORE the put; none when the surface is absent or `partial` (a partial listing
+/// cannot prove a tool is missing). An entry of any status (a dropped one included) counts as contained.
+pub fn tools_surface_warnings(
+    policy: Option<&kubeclaw_store::registry::ToolPolicy>,
+    surface: Option<&crate::capability::tool_policy::ToolSurface>,
+) -> Vec<String> {
+    let (Some(policy), Some(surface)) = (policy, surface) else { return Vec::new() };
+    if surface.partial {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for name in policy.allow.iter().flatten().filter(|n| !surface.contains(n)) {
+        out.push(format!("tools.allow names {name}, which the last listing does not contain"));
+    }
+    for (name, pin) in &policy.pins {
+        if !surface.contains(name) {
+            out.push(format!("tools.pins.{name} names a tool the last listing does not contain"));
+        } else if let Some(entry) = surface.primary(name) {
+            if &entry.sha256 != pin {
+                out.push(format!("tools.pins.{name} does not match the last listing ({})", entry.sha256));
+            }
+        }
+    }
+    for name in policy.descriptions.keys().filter(|n| !surface.contains(n)) {
+        out.push(format!("tools.descriptions.{name} names a tool the last listing does not contain"));
+    }
+    out
+}
+
 /// `scratch_mib` above the operator ceiling is stored as submitted and clamped at dispatch (spec S6).
 pub fn scratch_warnings(scratch_mib: Option<u32>, ceiling: u32) -> Vec<String> {
     match scratch_mib {
@@ -1693,6 +1753,7 @@ mod tests {
     fn up_manifest(endpoint: &str, credential: Option<&str>) -> CapabilityManifest {
         CapabilityManifest {
             upstream: credential.map(|c| kubeclaw_store::registry::Upstream { credential: c.to_string() }),
+            tools: None,
             parallel_tools: Vec::new(),
             approval_tools: Vec::new(),
             uses: Default::default(),
@@ -2878,6 +2939,7 @@ mod tests {
     fn parallel_cap(parallel: &[&str], approval: &[&str]) -> kubeclaw_store::registry::CapabilityManifest {
         kubeclaw_store::registry::CapabilityManifest {
             upstream: None,
+            tools: None,
             name: "c".into(),
             image: format!("ex.com/c@sha256:{}", "0".repeat(64)),
             endpoint: "https://c.caps.svc.cluster.local:8443/mcp".into(),
@@ -3490,5 +3552,106 @@ mod workload_tests {
         ] {
             assert!(user_services_schema_error(&bad).is_some(), "{bad}");
         }
+    }
+
+    fn tools_manifest(allow: Option<&[&str]>, pins: &[(&str, &str)], descriptions: &[(&str, &str)], approval: &[&str], parallel: &[&str]) -> CapabilityManifest {
+        let mut m = CapabilityManifest {
+            name: "c".into(),
+            image: format!("ghcr.io/kubeclaw/c@sha256:{}", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+            endpoint: "http://c.test/mcp".into(),
+            credentials: vec![],
+            user_credentials: vec![],
+            hooks: vec![],
+            hook_config: Default::default(),
+            approval_tools: approval.iter().map(|s| s.to_string()).collect(),
+            parallel_tools: parallel.iter().map(|s| s.to_string()).collect(),
+            upstream: None,
+            tools: None,
+            uses: Default::default(),
+            identity_claims: None,
+            workload: None,
+        };
+        m.tools = Some(kubeclaw_store::registry::ToolPolicy {
+            allow: allow.map(|a| a.iter().map(|s| s.to_string()).collect()),
+            pins: pins.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            descriptions: descriptions.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        });
+        m
+    }
+
+    #[test]
+    fn tools_errors_name_the_first_offender_in_name_order_pins_before_descriptions() {
+        let p = "a".repeat(64);
+        let m = tools_manifest(Some(&["a"]), &[("zz", &p), ("b", &p), ("a", &p)], &[("c", "x")], &[], &[]);
+        assert_eq!(tools_errors(&m).unwrap(), "tools.pins names b, which tools.allow does not list");
+        let m = tools_manifest(Some(&["a"]), &[("a", &p)], &[("y", "x"), ("c", "x")], &[], &[]);
+        assert_eq!(tools_errors(&m).unwrap(), "tools.descriptions names c, which tools.allow does not list");
+        let m = tools_manifest(Some(&["a", "b"]), &[("a", &p)], &[("b", "x")], &[], &[]);
+        assert_eq!(tools_errors(&m), None, "positive control: both listed");
+        let m = tools_manifest(None, &[("anything", &p)], &[("else", "x")], &[], &[]);
+        assert_eq!(tools_errors(&m), None, "with no allow the knobs are orthogonal (pins alone admit unpinned tools)");
+        let m = tools_manifest(Some(&[]), &[("a", &p)], &[], &[], &[]);
+        assert_eq!(tools_errors(&m).unwrap(), "tools.pins names a, which tools.allow does not list", "allow: [] lists nothing");
+        let mut none = tools_manifest(None, &[], &[], &[], &[]);
+        none.tools = None;
+        assert_eq!(tools_errors(&none), None);
+    }
+
+    #[test]
+    fn allow_warnings_cover_approval_and_parallel_items_the_allow_list_excludes() {
+        let m = tools_manifest(Some(&["a"]), &[], &[], &["a", "b", "*"], &["c", "*", "a"]);
+        assert_eq!(
+            tools_allow_warnings(&m),
+            vec![
+                "approval_tools item b names a tool that tools.allow excludes".to_string(),
+                "parallel_tools item c names a tool that tools.allow excludes".to_string(),
+            ],
+            "`*` is not a name; listed names do not warn"
+        );
+        let m = tools_manifest(None, &[], &[], &["b"], &["c"]);
+        assert!(tools_allow_warnings(&m).is_empty(), "no allow, no warning");
+        let m = tools_manifest(Some(&[]), &[], &[], &["b"], &[]);
+        assert_eq!(tools_allow_warnings(&m), vec!["approval_tools item b names a tool that tools.allow excludes".to_string()]);
+    }
+
+    fn surface(partial: bool, entries: &[(&str, &str, &str, Option<&str>)]) -> crate::capability::tool_policy::ToolSurface {
+        crate::capability::tool_policy::ToolSurface {
+            partial,
+            tools: entries
+                .iter()
+                .map(|(n, sha, status, reason)| crate::capability::tool_policy::SurfaceEntry {
+                    name: n.to_string(),
+                    sha256: sha.to_string(),
+                    status: status.to_string(),
+                    reason: reason.map(str::to_string),
+                    description: String::new(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn surface_warnings_follow_the_spec_texts_and_skip_an_absent_or_partial_surface() {
+        let pin = "a".repeat(64);
+        let real = "b".repeat(64);
+        let m = tools_manifest(Some(&["echo", "gone"]), &[("echo", &pin), ("missing", &pin)], &[("echo", "t"), ("nope", "t")], &[], &[]);
+        let s = surface(false, &[("echo", &real, "admitted", None), ("rich", &real, "dropped", Some("not_allowed"))]);
+        assert_eq!(
+            tools_surface_warnings(m.tools.as_ref(), Some(&s)),
+            vec![
+                "tools.allow names gone, which the last listing does not contain".to_string(),
+                format!("tools.pins.echo does not match the last listing ({real})"),
+                "tools.pins.missing names a tool the last listing does not contain".to_string(),
+                "tools.descriptions.nope names a tool the last listing does not contain".to_string(),
+            ],
+            "allow, then pins in name order (echo before missing), then descriptions; the two pin warnings are mutually exclusive per name"
+        );
+        assert!(tools_surface_warnings(m.tools.as_ref(), None).is_empty(), "no surface: no warnings");
+        let partial = surface(true, &[]);
+        assert!(tools_surface_warnings(m.tools.as_ref(), Some(&partial)).is_empty(), "a partial surface: no warnings");
+        // A dropped entry still counts as contained; a matching pin does not warn.
+        let m2 = tools_manifest(Some(&["rich"]), &[("rich", &real)], &[], &[], &[]);
+        assert!(tools_surface_warnings(m2.tools.as_ref(), Some(&s)).is_empty());
+        assert!(tools_surface_warnings(None, Some(&s)).is_empty());
     }
 }

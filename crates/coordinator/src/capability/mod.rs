@@ -145,6 +145,7 @@ pub mod fake;
 pub mod health;
 pub mod mcp;
 pub mod probe;
+pub mod tool_policy;
 
 pub use fake::FakeCapability;
 pub use mcp::HttpMcpClient;
@@ -223,6 +224,16 @@ pub struct McpTool {
     pub name: String,
     pub description: String,
     pub input_schema: serde_json::Value,
+}
+
+/// A tools listing plus whether it is the server's WHOLE listing. `complete` is `false` when a later page failed, the listing
+/// deadline stopped it, the cursor was repeated or not a string, or the per-capability tool cap cut it off
+/// (docs/specs/2026-11-09-v2-capability-tools.md section 6). The prober marks the recorded surface `partial` from it; the gateway's pin
+/// check treats a missing tool as unverified.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListReport {
+    pub tools: Vec<McpTool>,
+    pub complete: bool,
 }
 
 /// The result of one `tools/call`. `content` is passed through unchanged —
@@ -404,6 +415,16 @@ pub trait CapabilityClient: Send + Sync {
     /// `list_tools` against a resolved target. The default (fakes) calls `list_tools(target.url(), token)`.
     async fn list_tools_at(&self, target: &McpTarget, token: &str) -> anyhow::Result<Vec<McpTool>> {
         self.list_tools(target.url(), token).await
+    }
+
+    /// `list_tools_at` plus completeness. The default (fakes that implement only `list_tools`) dispatches a Direct target through
+    /// `list_tools(endpoint, token)` and any other target through `list_tools_at`, and reports `complete: true`.
+    async fn list_tools_report_at(&self, target: &McpTarget, token: &str) -> anyhow::Result<ListReport> {
+        let tools = match target {
+            McpTarget::Direct { endpoint } => self.list_tools(endpoint, token).await?,
+            McpTarget::Broker { .. } => self.list_tools_at(target, token).await?,
+        };
+        Ok(ListReport { tools, complete: true })
     }
 
     /// `call_tool_with_meta` against a resolved target. The default (fakes) calls it with `target.url()` and passes every argument
@@ -856,5 +877,25 @@ mod ca_bundle_tests {
         // A PEM block that is not valid base64/DER is refused, not skipped.
         let broken = "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n";
         assert!(load_extra_roots(&write(&dir, "broken.pem", broken)).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_report_default_wraps_list_tools_for_a_fake_that_implements_only_that() {
+        // A fake with only `list_tools` (and the mandatory `call_tool`) keeps working: Direct goes through `list_tools(endpoint)`.
+        let fake = crate::capability::fake::FakeCapability::new(
+            vec![McpTool { name: "a".into(), description: "d".into(), input_schema: serde_json::json!({}) }],
+            std::collections::HashMap::new(),
+        );
+        let r = fake.list_tools_report_at(&McpTarget::direct("http://cap/mcp"), "tok").await.unwrap();
+        assert_eq!((r.tools.len(), r.complete), (1, true));
+        assert_eq!(fake.calls(), vec![("http://cap/mcp".to_string(), "tok".to_string(), String::new())], "dispatched through list_tools(endpoint, token)");
+        // A Broker target goes through `list_tools_at`, whose default calls `list_tools(target.url())`.
+        let broker = McpTarget::Broker { url: "http://broker.invalid/e/mcp".into(), entry: "e".into() };
+        let r = fake.list_tools_report_at(&broker, "").await.unwrap();
+        assert!(r.complete);
+        assert_eq!(fake.calls().last().unwrap().0, "http://broker.invalid/e/mcp");
+        // An error propagates.
+        let down = crate::capability::fake::FakeCapability::unreachable();
+        assert!(down.list_tools_report_at(&McpTarget::direct("http://x"), "t").await.is_err());
     }
 }

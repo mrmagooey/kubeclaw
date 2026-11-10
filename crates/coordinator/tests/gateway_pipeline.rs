@@ -2241,6 +2241,34 @@ async fn tools_list_shows_only_the_intersection_and_never_hooks() {
     );
 }
 
+#[tokio::test]
+async fn tools_list_applies_the_capability_tool_policy_like_the_turn_does() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list", "wipe"]);
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(&gw, &["mail"], &[("mail", json!({}))], &["mail"]).await;
+    let names = |v: &Value| -> Vec<String> {
+        let mut n: Vec<String> = v["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
+        n.sort();
+        n
+    };
+    let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!((s, names(&v)), (200, vec!["mail__list".to_string(), "mail__send".to_string(), "mail__wipe".to_string()]), "control: no policy");
+    let pin_wipe = kubeclaw_coordinator::capability::tool_policy::tool_digest(&Recorder::tool("wipe"));
+    let policy = json!({
+        "allow": ["send", "list", "wipe"],
+        "pins": {"send": "0".repeat(64), "wipe": pin_wipe},
+        "descriptions": {"list": "Operator list text."}
+    });
+    sqlx::query("UPDATE capability_manifest SET tools = $1 WHERE name = 'mail'").bind(policy).execute(&gw.pool).await.unwrap();
+    let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!((s, names(&v)), (200, vec!["mail__list".to_string(), "mail__wipe".to_string()]), "send fails its pin: {v}");
+    let list = v["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "mail__list").unwrap();
+    assert_eq!(list["description"], "Operator list text.");
+    sqlx::query("UPDATE capability_manifest SET tools = '{\"allow\": []}'::jsonb WHERE name = 'mail'").execute(&gw.pool).await.unwrap();
+    let (_, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert!(names(&v).is_empty(), "allow: [] lists nothing: {v}");
+}
+
 /// §4.9 tools/call: a FRESH identity token (sub = the charged principal; empty context strings
 /// in service mode), and a child delegation at depth+1 only when the callee's live `uses` is
 /// non-empty. F2/§13 C11: the child's exp is EXACTLY the parent's.
@@ -6210,4 +6238,134 @@ async fn a_disabled_principal_cannot_call_an_upstream_callee_through_the_gateway
     let (s, v) = call(&gw, &tok, "up__search").await;
     assert!(s != 200 || v.get("error").is_some() || v["result"]["isError"] == true, "refused: {s} {v}");
     assert_eq!(rec.calls().len(), 1, "no further call reached the callee: {:?}", rec.calls());
+}
+
+// ---------- capability tools policy on tools/call (docs/specs/2026-11-09-v2-capability-tools.md section 7) ----------
+
+async fn tool_world(gw: &Gw) -> (Uuid, String) {
+    insert_channel(&gw.pool, "chan", "oidc_jwt").await;
+    let user = insert_user(&gw.pool, "u", "human").await;
+    insert_capability(&gw.pool, "summarise", json!({"capabilities": ["mail"]})).await;
+    insert_capability(&gw.pool, "mail", json!({})).await;
+    grant(&gw.pool, "user", &user.to_string(), "capability:mail").await;
+    grant(&gw.pool, "channel_instance", "chan", "capability:mail").await;
+    sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'tool_invocation', 5, 5, 0)")
+        .bind(user).execute(&gw.pool).await.unwrap();
+    (user, mint(&gw.ring, &turn_claims(user, "capability:summarise", "t1", "chan")))
+}
+
+async fn set_tools(pool: &PgPool, tools: Value) {
+    sqlx::query("UPDATE capability_manifest SET tools = $1 WHERE name = 'mail'").bind(tools).execute(pool).await.unwrap();
+}
+
+async fn quota_tokens(pool: &PgPool, user: Uuid) -> f64 {
+    sqlx::query_scalar("SELECT tokens::float8 FROM quota_bucket WHERE principal = $1 AND kind = 'tool_invocation'").bind(user).fetch_one(pool).await.unwrap()
+}
+
+async fn deny_rows(pool: &PgPool, user: Uuid, code: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND verb = 'invoke' AND verdict = 'deny' AND resource = 'capability:mail' AND reason = $2 AND via = 'capability:summarise'")
+        .bind(user).bind(code).fetch_one(pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_tool_outside_allow_is_refused_before_quota_and_dial_with_one_deny_row_and_case_matters() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (user, tok) = tool_world(&gw).await;
+    let _g = gw.live.register("t1").unwrap();
+    set_tools(&gw.pool, json!({"allow": ["list"]})).await;
+    let before = quota_tokens(&gw.pool, user).await;
+    for refused in ["mail__send", "mail__List"] {
+        let (s, v) = call(&gw, &tok, refused).await;
+        assert_eq!(s, 403, "{refused}: {v}");
+        assert_eq!(msg(&v), "tool_not_allowed: the capability does not expose this tool");
+        assert_eq!(v["error"]["type"], "permission_error");
+    }
+    assert_eq!(rec.calls().len(), 0, "nothing dialled");
+    assert!(rec.list_identities.lock().unwrap().is_empty(), "nothing listed either");
+    assert_eq!(quota_tokens(&gw.pool, user).await, before, "no quota consumed");
+    assert_eq!(deny_rows(&gw.pool, user, "tool_not_allowed").await, 2, "one deny row per refusal");
+    let (s, v) = call(&gw, &tok, "mail__list").await;
+    assert_eq!(s, 200, "positive control: the allowed tool is called: {v}");
+    assert!(quota_tokens(&gw.pool, user).await < before);
+}
+
+#[tokio::test]
+async fn an_empty_allow_refuses_every_tool() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send"]);
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (_user, tok) = tool_world(&gw).await;
+    let _g = gw.live.register("t1").unwrap();
+    set_tools(&gw.pool, json!({"allow": []})).await;
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!((s, msg_code(&v).as_str()), (403, "tool_not_allowed"), "{v}");
+    assert_eq!(rec.calls().len(), 0);
+}
+
+#[tokio::test]
+async fn a_pinned_tool_that_still_matches_is_called_after_one_listing_and_an_unpinned_tool_pays_no_listing() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (_user, tok) = tool_world(&gw).await;
+    let _g = gw.live.register("t1").unwrap();
+    let pin = kubeclaw_coordinator::capability::tool_policy::tool_digest(&Recorder::tool("send"));
+    set_tools(&gw.pool, json!({"pins": {"send": pin}})).await;
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(rec.calls().len(), 1);
+    assert_eq!(rec.list_identities.lock().unwrap().len(), 1, "exactly one call-time listing for the pinned tool");
+    let (s, v) = call(&gw, &tok, "mail__list").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(rec.calls().len(), 2);
+    assert_eq!(rec.list_identities.lock().unwrap().len(), 1, "the unpinned tool paid no listing");
+}
+
+#[tokio::test]
+async fn a_pinned_tool_whose_listing_drifted_errored_or_omits_it_is_tool_pin_unverified_and_still_cost_a_unit() {
+    for case in ["drifted", "listing_error", "tool_missing"] {
+        let rec = match case {
+            "listing_error" => Recorder::default(), // no tools registered for the endpoint: the listing errors
+            "tool_missing" => Recorder::default().with_tools(&ep("mail"), &["list"]),
+            _ => Recorder::default().with_tools(&ep("mail"), &["send"]),
+        };
+        let (gw, rec) = start_mcp(cfg(), rec).await;
+        let (user, tok) = tool_world(&gw).await;
+        let _g = gw.live.register("t1").unwrap();
+        let pin = if case == "drifted" { "0".repeat(64) } else { kubeclaw_coordinator::capability::tool_policy::tool_digest(&Recorder::tool("send")) };
+        set_tools(&gw.pool, json!({"pins": {"send": pin}})).await;
+        let before = quota_tokens(&gw.pool, user).await;
+        let (s, v) = call(&gw, &tok, "mail__send").await;
+        assert_eq!(s, 403, "{case}: {v}");
+        assert_eq!(msg_code(&v), "tool_pin_unverified", "{case}: {v}");
+        assert_eq!(v["error"]["type"], "permission_error");
+        assert_eq!(rec.calls().len(), 0, "{case}: never dialled");
+        assert!(quota_tokens(&gw.pool, user).await < before, "{case}: quota precedes verification and was consumed");
+        assert_eq!(deny_rows(&gw.pool, user, "tool_pin_unverified").await, 1, "{case}: audited like every gateway refusal");
+    }
+}
+
+#[tokio::test]
+async fn a_listing_that_hangs_is_tool_pin_unverified_at_four_seconds_never_a_gateway_timeout() {
+    let rec = Recorder { hang: true, ..Recorder::default() };
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (_user, tok) = tool_world(&gw).await;
+    let _g = gw.live.register("t1").unwrap();
+    set_tools(&gw.pool, json!({"pins": {"send": "0".repeat(64)}})).await;
+    let started = std::time::Instant::now();
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    let took = started.elapsed();
+    assert_eq!((s, msg_code(&v).as_str()), (403, "tool_pin_unverified"), "{v}");
+    assert!(took >= Duration::from_secs(3) && took < Duration::from_secs(20), "bounded by the 4 s listing deadline: {took:?}");
+    assert_eq!(rec.calls().len(), 0);
+}
+
+#[tokio::test]
+async fn the_gateway_refusal_codes_do_not_disturb_hook_refusals() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send"]);
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (_user, tok) = tool_world(&gw).await;
+    let _g = gw.live.register("t1").unwrap();
+    set_tools(&gw.pool, json!({"allow": []})).await;
+    let (s, v) = call(&gw, &tok, "mail__kubeclaw/on_turn_pre").await;
+    assert_eq!((s, msg_code(&v).as_str()), (403, "hook_not_callable"), "a hook name is refused as before, not as not_allowed: {v}");
 }

@@ -9,6 +9,7 @@
 250.80 retained_attachment_text 5
 231.00 device_identity 10
 209.00 hook_extensions 4
+202.57 capability_tools 2
 196.00 workload_identity 8
 193.00 capability_user_credentials 6
 174.00 background_tasks 8
@@ -119,6 +120,7 @@
 1.00 docs_capability_conformance 9
 1.00 docs_capability_auth_proxy 5
 1.00 docs_capability_upstream 6
+1.00 docs_capability_tools 8
 1.00 docs_tool_pod_small 4
 1.00 docs_attachment_hook_contract 7
 1.00 docs_attachment_handles 6

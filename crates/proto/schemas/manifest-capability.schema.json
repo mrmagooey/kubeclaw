@@ -38,6 +38,25 @@
       "required": ["credential"],
       "properties": { "credential": { "type": "string", "minLength": 1, "maxLength": 63 } }
     },
+    "tools": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "allow": {
+          "type": "array", "maxItems": 256, "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" }
+        },
+        "pins": {
+          "type": "object", "maxProperties": 256,
+          "propertyNames": { "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+          "additionalProperties": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+        },
+        "descriptions": {
+          "type": "object", "maxProperties": 256,
+          "propertyNames": { "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+          "additionalProperties": { "type": "string", "minLength": 1, "maxLength": 2048 }
+        }
+      }
+    },
     "hook_config": {
       "type": "object",
       "propertyNames": { "enum": ["kubeclaw/on_turn_pre", "kubeclaw/on_attachment", "kubeclaw/on_tool_result",

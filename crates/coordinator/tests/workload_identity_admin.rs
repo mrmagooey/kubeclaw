@@ -846,6 +846,7 @@ async fn a_stored_over_cap_manifest_loads_but_must_be_trimmed_on_re_put() {
         &e.pool,
         &CapabilityManifest {
             upstream: None,
+            tools: None,
             approval_tools: Vec::new(),
             parallel_tools: Vec::new(),
             name: "docs_index".into(),

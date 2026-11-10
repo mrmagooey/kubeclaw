@@ -32,6 +32,7 @@ fn tool(requires_approval: bool) -> ToolManifest {
 fn cap(approval_tools: Vec<String>) -> CapabilityManifest {
     CapabilityManifest {
         upstream: None,
+        tools: None,
         approval_tools,
         parallel_tools: Vec::new(),
         uses: Default::default(),

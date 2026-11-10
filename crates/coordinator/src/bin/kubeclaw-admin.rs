@@ -213,6 +213,9 @@ enum RegistryAction {
     /// Remove a manifest by name/type. A channel manifest still referenced
     /// by a channel_instance is refused (409).
     Delete(RegistryIdArgs),
+    /// Show the tools a capability's server listed at its last health probe, with each tool's sha256 (the value `tools.pins`
+    /// takes), whether the capability's `tools` policy admits or drops it, and why. Capability-only.
+    Tools(RegistryToolsArgs),
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -250,6 +253,14 @@ struct RegistryPutArgs {
     /// Path to the manifest JSON file.
     #[arg(long)]
     file: std::path::PathBuf,
+    #[command(flatten)]
+    token: TokenArg,
+}
+
+#[derive(Args)]
+struct RegistryToolsArgs {
+    /// The capability's name.
+    name: String,
     #[command(flatten)]
     token: TokenArg,
 }
@@ -1779,6 +1790,53 @@ fn unlink_identity_error_message(status: reqwest::StatusCode, body: &str) -> Str
     }
 }
 
+/// Terminal-safe text: every control character (C0, DEL, C1: ESC and CSI included), bidi control, zero-width character and
+/// line/paragraph separator becomes `?`, so a hostile tool name or description cannot repaint or reorder the operator's screen.
+fn sanitize_terminal(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            let hostile = c.is_control()
+                || matches!(
+                    c,
+                    '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'
+                );
+            if hostile {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn render_tools_table(body: &serde_json::Value) -> String {
+    let cell = |v: &serde_json::Value| sanitize_terminal(v.as_str().unwrap_or("-"));
+    let mut out = format!(
+        "checked_at: {}\nchanged_at: {}\npartial: {}\n",
+        cell(&body["checked_at"]),
+        cell(&body["changed_at"]),
+        body["partial"].as_bool().unwrap_or(false)
+    );
+    let tools = body["tools"].as_array().cloned().unwrap_or_default();
+    if tools.is_empty() {
+        out.push_str("(no tools recorded: the surface appears after the next health probe)\n");
+        return out;
+    }
+    out.push_str(&format!("{:<32} {:<9} {:<13} {:<64}  {}\n", "NAME", "STATUS", "REASON", "SHA256", "DESCRIPTION"));
+    for t in &tools {
+        let desc: String = sanitize_terminal(t["description"].as_str().unwrap_or("")).chars().take(80).collect();
+        out.push_str(&format!(
+            "{:<32} {:<9} {:<13} {:<64}  {}\n",
+            cell(&t["name"]),
+            cell(&t["status"]),
+            cell(&t["reason"]),
+            cell(&t["sha256"]),
+            desc
+        ));
+    }
+    out
+}
+
 /// Maps a registry route's (non-2xx) response status to an exit message.
 /// 400's body IS the useful part (the schema/semantic validation failure
 /// naming exactly what was wrong with the manifest), unlike every other
@@ -2222,6 +2280,24 @@ async fn run() -> anyhow::Result<()> {
                     let response_body = resp.text().await.unwrap_or_default();
                     anyhow::bail!(registry_error_message(status, &response_body));
                 }
+            }
+            RegistryAction::Tools(RegistryToolsArgs {
+                name,
+                token: TokenArg { token },
+            }) => {
+                let resp = client
+                    .get(admin_url(&cli.url, &["registry", "capabilities", &name, "tools"])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let response_body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(registry_error_message(status, &response_body));
+                }
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&response_body).context("parsing the tools response")?;
+                print!("{}", render_tools_table(&parsed));
             }
         },
         Command::User(UserArgs { action }) => match action {
@@ -5174,5 +5250,53 @@ mod tests {
             server_error(S::BAD_REQUEST, hostile).unwrap(),
             "bad[2Jthing"
         );
+    }
+
+    #[test]
+    fn sanitize_terminal_replaces_controls_bidi_and_ansi_with_question_marks() {
+        assert_eq!(sanitize_terminal("plain text é"), "plain text é");
+        assert_eq!(sanitize_terminal("a\u{1b}[31mred\u{1b}[0m"), "a?[31mred?[0m", "ESC is replaced, so no escape sequence survives");
+        assert_eq!(sanitize_terminal("x\u{0}\u{7}\u{8}\r\n\ty"), "x??????y");
+        assert_eq!(sanitize_terminal("c1\u{85}\u{9b}"), "c1??", "C1 controls, including CSI");
+        assert_eq!(sanitize_terminal("\u{7f}"), "?");
+        assert_eq!(
+            sanitize_terminal("a\u{202e}b\u{2066}c\u{2069}d\u{200e}\u{200f}e\u{2028}\u{2029}"),
+            "a?b?c?d??e??",
+            "bidi controls and line separators"
+        );
+        assert_eq!(sanitize_terminal("a\u{61c}b\u{200b}c\u{200d}d\u{2060}e\u{feff}f"), "a?b?c?d?e?f", "Arabic letter mark, zero-width, word joiner, BOM");
+    }
+
+    #[test]
+    fn render_tools_table_prints_full_sha256_sanitised_cells_and_the_header_facts() {
+        let sha = "ab".repeat(32);
+        let body = serde_json::json!({
+            "checked_at": "2026-11-09T10:00:30Z", "changed_at": "2026-11-09T09:12:00Z", "partial": true,
+            "tools": [
+                {"name": "echo", "sha256": sha, "status": "admitted", "reason": null, "description": "Echo\u{1b}[31m the text."},
+                {"name": "ev\u{202e}il", "sha256": sha, "status": "dropped", "reason": "not_allowed", "description": "x".repeat(300)}
+            ]
+        });
+        let out = render_tools_table(&body);
+        assert!(out.contains("checked_at: 2026-11-09T10:00:30Z") && out.contains("changed_at: 2026-11-09T09:12:00Z"), "{out}");
+        assert!(out.contains("partial: true"), "{out}");
+        assert!(out.contains(&sha), "the full sha256 is printed so it can be pasted into pins: {out}");
+        assert!(out.contains("Echo?[31m the text."), "{out}");
+        assert!(out.contains("ev?il") && !out.contains('\u{202e}') && !out.contains('\u{1b}'), "{out}");
+        assert!(out.contains("not_allowed") && out.contains("admitted"), "{out}");
+        assert!(!out.contains(&"x".repeat(300)), "long descriptions are cut for display: {out}");
+        let empty = render_tools_table(&serde_json::json!({"checked_at": null, "changed_at": null, "partial": false, "tools": []}));
+        assert!(empty.contains("checked_at: -") && empty.contains("(no tools recorded"), "{empty}");
+    }
+
+    #[test]
+    fn the_tools_subcommand_is_capability_only_and_parses_a_positional_name() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "registry", "tools", "capability-echo", "--token", "T"]).expect("parses");
+        match cli.command {
+            Command::Registry(RegistryArgs { action: RegistryAction::Tools(a) }) => assert_eq!(a.name, "capability-echo"),
+            _ => panic!("expected registry tools"),
+        }
+        assert!(Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "registry", "tools", "--token", "T"]).is_err(), "the name is required");
     }
 }

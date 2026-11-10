@@ -48,3 +48,4 @@ docs_task_join
 docs_conversation_context
 docs_parallel_tool_calls
 docs_retained_attachment_text
+docs_capability_tools

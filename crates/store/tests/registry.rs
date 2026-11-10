@@ -115,6 +115,7 @@ async fn put_tool_replaces_an_existing_row_and_reports_the_old_credentials() {
 fn a_capability(name: &str) -> CapabilityManifest {
     CapabilityManifest {
         upstream: None,
+        tools: None,
         approval_tools: Vec::new(),
         parallel_tools: Vec::new(),
         uses: Default::default(),
@@ -1017,6 +1018,7 @@ async fn identity_claims_round_trip_and_put_reports_the_previous_declaration() {
     // capabilities carry it too
     let cap = kubeclaw_store::registry::CapabilityManifest {
         upstream: None,
+        tools: None,
         approval_tools: Vec::new(),
         parallel_tools: Vec::new(),
         name: "claims_cap".into(),

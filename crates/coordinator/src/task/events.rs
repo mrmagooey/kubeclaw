@@ -534,8 +534,8 @@ mod tests {
             .map(|n| crate::capability::McpTool { name: (*n).to_string(), description: String::new(), input_schema: serde_json::json!({"type": "object"}) })
             .collect();
         tools.push(crate::capability::McpTool { name: "task_complete_events".into(), description: String::new(), input_schema: serde_json::json!({"type": "object"}) });
-        let admitted = crate::turn::tools::admit_capability_tools("cap", tools);
-        let names: Vec<&str> = admitted.iter().map(|(q, _)| q.as_str()).collect();
+        let admitted = crate::capability::tool_policy::admit_capability_tools("cap", None, tools);
+        let names: Vec<&str> = admitted.kept.iter().map(|(q, _)| q.as_str()).collect();
         assert_eq!(names, vec!["cap__task_complete_events"], "control: the ordinary tool stays, both spellings of the hook are dropped");
     }
 }

@@ -2426,3 +2426,81 @@ async fn rpc_message_exposes_only_the_capabilitys_own_text_never_the_endpoint() 
         assert_eq!(rpc_message(&rpc(&s).await), None, "{status}");
     }
 }
+
+#[tokio::test]
+async fn the_report_is_complete_for_a_normal_listing_and_for_exactly_the_cap() {
+    use kubeclaw_coordinator::capability::McpTarget;
+    let max = kubeclaw_coordinator::capability::mcp::MAX_TOOLS_PER_CAPABILITY;
+    let server = two_page_server(
+        json!({"tools": [{"name": "a"}], "nextCursor": "c1"}),
+        json!({"tools": [{"name": "b"}]}),
+    )
+    .await;
+    let r = HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools_report_at(&McpTarget::direct(&server.uri()), "tok")
+        .await
+        .unwrap();
+    assert_eq!((names(&r.tools), r.complete), (vec!["a", "b"], true));
+    let tools: Vec<Value> = (0..max).map(|i| json!({"name": format!("t{i}")})).collect();
+    let server = two_page_server(json!({"tools": tools}), json!({})).await;
+    let r = HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools_report_at(&McpTarget::direct(&server.uri()), "tok")
+        .await
+        .unwrap();
+    assert_eq!((r.tools.len(), r.complete), (max, true), "exactly the cap with nothing more is complete");
+}
+
+#[tokio::test]
+async fn the_report_is_incomplete_when_the_cap_stopped_the_listing() {
+    use kubeclaw_coordinator::capability::McpTarget;
+    let max = kubeclaw_coordinator::capability::mcp::MAX_TOOLS_PER_CAPABILITY;
+    let tools: Vec<Value> = (0..max).map(|i| json!({"name": format!("t{i}")})).collect();
+    let server = two_page_server(json!({"tools": tools, "nextCursor": "c1"}), json!({"tools": [{"name": "extra"}]})).await;
+    let r = HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools_report_at(&McpTarget::direct(&server.uri()), "tok")
+        .await
+        .unwrap();
+    assert_eq!((r.tools.len(), r.complete), (max, false));
+}
+
+#[tokio::test]
+async fn the_report_is_incomplete_after_a_later_page_error_and_a_non_string_cursor() {
+    use kubeclaw_coordinator::capability::McpTarget;
+    let (url, _s) = spawn_lifecycle(LifecycleMcp {
+        pages: vec![vec!["a"], vec!["b"]],
+        fail_page: Some(1),
+        ..lifecycle_defaults()
+    })
+    .await;
+    let r = HttpMcpClient::new(Duration::from_secs(5)).list_tools_report_at(&McpTarget::direct(&url), "tok").await.unwrap();
+    assert_eq!((names(&r.tools), r.complete), (vec!["a"], false), "a later page failed");
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(method("POST"))
+        .respond_with(EchoId(json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "only"}], "nextCursor": 5}})))
+        .mount(&server)
+        .await;
+    let r = HttpMcpClient::new(Duration::from_secs(5)).list_tools_report_at(&McpTarget::direct(&server.uri()), "tok").await.unwrap();
+    assert_eq!((names(&r.tools), r.complete), (vec!["only"], false), "a non-string cursor stops the listing");
+}
+
+#[tokio::test]
+async fn the_report_is_incomplete_when_the_four_second_deadline_stopped_a_later_page() {
+    use kubeclaw_coordinator::capability::McpTarget;
+    let (url, _s) = spawn_lifecycle(LifecycleMcp {
+        pages: vec![vec!["a"], vec!["b"]],
+        slow_page: Some(1),
+        ..lifecycle_defaults()
+    })
+    .await;
+    let started = std::time::Instant::now();
+    let r = HttpMcpClient::new(Duration::from_secs(30)).list_tools_report_at(&McpTarget::direct(&url), "tok").await.unwrap();
+    assert_eq!((names(&r.tools), r.complete), (vec!["a"], false));
+    assert!(started.elapsed() < Duration::from_secs(15), "bounded by LIST_TOOLS_DEADLINE, not the slow page: {:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn a_first_page_error_is_still_an_error_in_the_report() {
+    use kubeclaw_coordinator::capability::McpTarget;
+    let s = mock_with(200, r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"bad"}}"#).await;
+    assert!(client().list_tools_report_at(&McpTarget::direct(&s.uri()), "tok").await.is_err());
+}

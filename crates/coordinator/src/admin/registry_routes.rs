@@ -569,7 +569,7 @@ fn log_capability_put(principal: &PrincipalId, m: &CapabilityManifest, outcome: 
     };
     tracing::info!(
         admin = %principal.0, kind = "capability", name = %m.name, action = "put",
-        outcome = outcome_str, image = %m.image, workload = ?m.workload,
+        outcome = outcome_str, image = %m.image, workload = ?m.workload, tools = m.tools.is_some(),
         "admin registry put"
     );
     if let PutOutcome::Updated {
@@ -737,6 +737,11 @@ pub async fn put_capability_route(
     if let Some(message) = validation::upstream_errors(&manifest, &state.catalog) {
         return Err(AdminError::bad_request("invalid_manifest", message).with_field("upstream"));
     }
+    let mut manifest = manifest;
+    manifest.tools = registry::normalize_tools(manifest.tools.take());
+    if let Some(message) = validation::tools_errors(&manifest) {
+        return Err(AdminError::bad_request("invalid_manifest", message).with_field("tools"));
+    }
     let manifest = validate_parsed_capability(manifest, &state.catalog, &state.kubeclaw_namespace, &service_names)
         .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
     if manifest.name != name {
@@ -780,6 +785,17 @@ pub async fn put_capability_route(
     }
     let old_hooks: Option<Vec<String>> = stored_before.as_ref().map(|m| m.hooks.clone());
 
+    // Warnings are computed against the surface stored BEFORE the put: a changed manifest clears it. A failed read only costs the
+    // (informational) surface warnings.
+    let prior_surface: Option<crate::capability::tool_policy::ToolSurface> =
+        match kubeclaw_store::capability_health::get_tool_surface(&state.pool, &manifest.name).await {
+            Ok(row) => row.and_then(|r| r.tool_surface).and_then(|v| serde_json::from_value(v).ok()),
+            Err(e) => {
+                tracing::warn!(error = ?e, capability = ?manifest.name, "reading the tool surface for PUT warnings failed");
+                None
+            }
+        };
+
     let (outcome, svc_id) =
         match registry::put_capability_with_principal(&state.pool, &manifest).await {
             Ok(o) => o,
@@ -818,6 +834,8 @@ pub async fn put_capability_route(
     ));
     warnings.extend(validation::on_tool_call_warnings(&manifest.name, old_hooks.as_deref(), &manifest.hooks));
     warnings.extend(validation::parallel_tools_warnings(&manifest));
+    warnings.extend(validation::tools_allow_warnings(&manifest));
+    warnings.extend(validation::tools_surface_warnings(manifest.tools.as_ref(), prior_surface.as_ref()));
     warnings.extend(validation::mandatory_scope_warnings(
         &manifest.name,
         &manifest.hooks,

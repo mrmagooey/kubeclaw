@@ -1594,6 +1594,79 @@ The broker's egress `NetworkPolicy` must allow the host (INSTALL.md, "Remote MCP
 
 **Mail.** By the project's stance, mail goes through an HTTP mail API on a catalog `Host` entry (a transactional mail provider's REST API, credentialed like any other `Host` entry). SMTP AUTH injection is not provided; an `smtp` entry kind is a tracked follow-up.
 
+## 5k-2. Controlling a server's tool surface (`tools`)
+
+A capability's tools are listed live: by default every tool the server lists reaches the model with the description and input schema the
+server wrote. The optional manifest member `tools` lets the admin decide what the model may see and call, and notice when a tool
+changes. It applies to every capability, including those registered with `upstream` ([section 5k-1](#5k-1-registering-a-third-party-mcp-server-upstream)).
+
+```json
+"tools": {
+  "allow": ["echo", "search"],
+  "pins": { "echo": "<64 lowercase hex: the tool's sha256>" },
+  "descriptions": { "search": "Search the company wiki. Takes a query string." }
+}
+```
+
+- `allow`: at most 256 unique names. Present means only these tools are offered and callable; `[]` means no tool (allow nothing); absent
+  means every tool. There is no wildcard and no deny-list. A reserved hook name is never governed by `allow`.
+- `pins`: tool name to its `sha256`, defined below. A listed tool whose digest differs is dropped (that tool only, fail closed) and a
+  `pin_mismatch` is recorded.
+- `descriptions`: tool name to the text the model reads instead of the server's (1 to 2048 characters). Applied after the pin check,
+  and the pin hashes the server's original text, so an override never hides a server-side change.
+- `pins` and `descriptions` may name only tools in `allow` when `allow` is present. With only `pins` set, new unpinned tools are still
+  admitted; set `allow` to freeze the surface.
+- A PUT replaces the whole manifest, so a manifest without `tools` has no policy. `tools: {}` and `{"pins": {}}` equal absent (normalised
+  before storing and comparing); `allow: []` is kept. Any manifest-changing PUT (not only one that touches `tools`) resets the
+  capability's health to `unknown` and clears its recorded surface; re-applying an identical manifest does not.
+- A PUT also warns, for each `approval_tools` or `parallel_tools` item other than `*` that `allow` lacks, that the item names a tool `allow` excludes.
+
+**The digest.** `tool_digest = hex(sha256("kubeclaw.tool.v1\n" + canonical))`, where `canonical` is the compact JSON of
+`{"name", "description", "inputSchema"}` only (what the model is shown): object keys sorted recursively, array order kept, no
+whitespace, strings and numbers exactly as serde_json writes them. A missing description is `""` and a missing `inputSchema` is `{}`.
+Annotations and `outputSchema` are not hashed. Test vector:
+
+```
+tool       {"name":"echo","description":"Echo the text back.","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}
+canonical  {"description":"Echo the text back.","inputSchema":{"properties":{"text":{"type":"string"}},"required":["text"],"type":"object"},"name":"echo"}
+sha256     a5aef6b946c4ada7c105d6e333d355c06583cc04a6810a6d64563949d4406a93
+```
+
+**Workflow.** (1) Register the capability without `tools`. (2) Wait one probe interval (30 seconds plus jitter), then
+`kubeclaw-admin registry tools <name> --token "$T"` (or `GET /admin/registry/capabilities/<name>/tools`): it prints each listed tool with
+its full sha256, whether it is admitted or dropped, and why. (3) Pin the tools you reviewed by pasting their sha256 into `pins`. (4) Set
+`allow` to the tools you want, to freeze the surface. A tool that later changes shows `pin_mismatch` with its real sha256; re-PUT with
+that sha256 once you have reviewed the change.
+
+**Admission order** (fixed, the same in the turn, the gateway `/mcp` `tools/list` and the prober): reserved hook name, invalid model name
+(the qualified `<capability>__<tool>` must match `^[a-zA-Z0-9_-]{1,64}$`), duplicate (the first of a repeated name is judged, later ones are
+dropped before policy), `allow`, pin, description override. Drop reasons in the admin view: `reserved_name`, `invalid_name`, `duplicate`,
+`not_allowed`, `pin_mismatch`. A name collision between two capabilities still drops both tools and is not shown in the admin view.
+
+**Where it is enforced.** Pins and `allow` are enforced at listing time, on every listing: each turn's per-user listing, the gateway `/mcp`
+`tools/list`, and the prober. A successful listing is healthy whatever was dropped. The gateway `/mcp` `tools/call` refuses a tool outside
+`allow` with `403` `tool_not_allowed` (audited, before the approval gate, no quota consumed); for a tool named in `pins` it makes one extra listing with the caller's
+identity and refuses `403` `tool_pin_unverified` unless the tool still matches. A failed listing, and a listing that takes longer than 4 seconds
+(a pinned call to an unreachable capability, for example), is also `tool_pin_unverified`; the quota unit was already spent. Unpinned tools pay
+nothing. A turn needs no call-time check: it calls only tools it listed under the policy that turn.
+
+**The admin view** is the prober's record (the probe identity's listing; a server that lists different tools per user may differ),
+as fresh as the last successful probe. It is never used for enforcement. A drift in a pinned tool writes a `capability.tool_drift` audit
+row (`resource` `capability:<name>`, reason `capability.tool_drift tool=<name> expected=<pin> seen=<sha256>`). KubeClaw does not cap the
+size of a server's descriptions (the admin view cuts them to 2048 characters) and does not show per-user grant drops. Register `tools` only after every coordinator replica runs
+this release, because an older replica ignores the stored member and would offer every tool.
+
+**Accepted limits.**
+
+- Any manifest-changing PUT clears the recorded surface, so the next probe re-audits a still-wrong pin once (a second `capability.tool_drift` row for the same drift).
+- The gateway pin check verifies the first entry of that name in the listing as fetched; an incomplete (partial) listing is not distinguished.
+- The server can change between the verifying listing and the call (time-of-check to time-of-use).
+- A `tool_pin_unverified` refusal still consumes one unit of quota, because quota is taken before verification.
+- If writing the drift audit row fails after the surface is stored, that audit is lost (failures only log).
+- Collisions between capabilities are not shown in the admin view; `reserved_name` entries are.
+- During a rolling upgrade or with several coordinator replicas, another coordinator replica may write a surface judged under the previous policy for up to one probe interval after a PUT, which can cause one spurious drift audit.
+- A partial listing that drops a still-wrong pinned tool and a later listing that restores it re-audits once.
+
 ## 5l. Conformance suite
 
 `kubeclaw-conformance-capability` (crate `conformance/capability`) is an MCP client you point at your endpoint to prove it
@@ -2213,6 +2286,8 @@ Common causes:
 | 403 `not_declared` on `/mcp` | a registered capability that is not in the caller's `uses.capabilities`: add it (audit `--resource capability:<Y>`) |
 | 403 `hook_not_callable` on `/mcp` | the call named a `kubeclaw/` tool: hooks are not callable, do not call them (audit `--resource capability:<Y>`) |
 | 403 `target_unknown` on `/mcp` | a declared capability has been deleted: re-register it or drop it from `uses` (audit `--resource capability:<Y>`) |
+| 403 `tool_not_allowed` on `/mcp` | the capability's `tools.allow` omits the tool (audit `--resource capability:<Y>`; no quota consumed) |
+| 403 `tool_pin_unverified` on `/mcp` | the tool is pinned and a fresh listing did not match it, could not be fetched or took over 4 s; the quota unit was spent (audit `--resource capability:<Y>`) |
 | 400 unknown or ambiguous `/mcp` tool name | the name matches no declared `<Y>__` prefix, or more than one. **Not audited**: there is no audit row to find |
 | `identity_claims_too_large` | the identity token would exceed `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES`: narrow the manifest's `identity_claims` filter (see [The budget](#the-budget)) |
 | 504 on `/mcp` | the callee was too slow; the whole-request deadline is 35 s |
