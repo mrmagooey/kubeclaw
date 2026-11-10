@@ -33,7 +33,8 @@ fn a_paged_list_visits_every_row_once_and_the_cli_follows_the_cursor() -> Result
         ensure!(items.len() == 1, "limit=1 returns one row per page: {body}");
         seen.push(items[0]["username"].as_str().unwrap().to_string());
         pages += 1;
-        ensure!(pages < 500, "runaway paging");
+        // A cursor loop, not a row count: the shared e2e cluster accumulates users across runs (520 by 2026-11-09).
+        ensure!(pages < 20_000, "runaway paging after {pages} pages");
         match body["next_cursor"].as_str() {
             Some(c) => cursor = Some(c.to_string()),
             None => break,
