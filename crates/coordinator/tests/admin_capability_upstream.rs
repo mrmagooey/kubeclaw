@@ -124,6 +124,8 @@ async fn each_invalid_upstream_is_a_400_invalid_manifest_with_the_exact_message(
         (manifest("bad", "http://mcp.example.com/mcp", Some(json!({"credential": "mcp-static"}))), "endpoint http://mcp.example.com:80 does not match upstream credential mcp-static (https://mcp.example.com:443)".into()),
         (manifest("bad", "https://mcp.example.com:8443/mcp", Some(json!({"credential": "mcp-static"}))), "endpoint https://mcp.example.com:8443 does not match upstream credential mcp-static (https://mcp.example.com:443)".into()),
         (manifest("bad", "https://u:p@mcp.example.com/mcp", Some(json!({"credential": "mcp-static"}))), "endpoint must not contain userinfo".into()),
+        (manifest("bad", "https://mcp.example.com/mcp#f", Some(json!({"credential": "mcp-static"}))), "endpoint must not contain a fragment".into()),
+        (manifest("bad", "not a url", Some(json!({"credential": "mcp-static"}))), "endpoint is not a valid URL".into()),
     ];
     for (body, want) in cases {
         let (s, v) = put(&a, "bad", &body).await;

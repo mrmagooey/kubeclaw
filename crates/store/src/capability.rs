@@ -169,7 +169,7 @@ pub async fn any_by_handle_attachment_hook(pool: &sqlx::PgPool) -> anyhow::Resul
         .map(|s| s.to_string())
         .collect();
     let found: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM capability_manifest m WHERE m.hooks && $1::text[] AND ( \
+        "SELECT EXISTS (SELECT 1 FROM capability_manifest m WHERE m.upstream IS NULL AND m.hooks && $1::text[] AND ( \
              COALESCE((m.hook_config -> 'kubeclaw.on_attachment' -> 'by_handle') = 'true'::jsonb, false) \
              OR COALESCE((m.hook_config -> 'kubeclaw/on_attachment' -> 'by_handle') = 'true'::jsonb, false)))",
     )

@@ -20,7 +20,7 @@ sends the KubeClaw identity token and identity claims to that host. Admin PUT ch
 | D1 | New optional manifest object `upstream: {"credential": "<catalog entry id>"}`, `additionalProperties: false` |
 | D2 | For a capability with `upstream`, every MCP request goes to `<broker base>/<entry id><path and query of endpoint>` with a broker token minted for the entry in `kubeclaw_proto::TOKEN_HEADER` (the `llm/upstream.rs` `UpstreamClient` pattern); the broker strips the caller's `Authorization` and stamps the entry's `credential_ref`; the key never reaches the coordinator |
 | D3 | `endpoint` stays a full URL; with `upstream` its scheme, host and port must equal the entry's (port defaulting by scheme) and it must carry no userinfo or fragment |
-| D4 | The entry must be a catalog `Host` entry, with or without `credential_ref` (a passthrough entry still keeps the KubeClaw token in the cluster); `range`, `tunnel`, `verify`, `public` and `tcp` entries are refused |
+| D4 | The entry must be a catalog `Host` entry, with or without `credential_ref` (a passthrough entry stamps nothing: the server sees no credential, and the broker does not verify the token); `range`, `tunnel`, `verify`, `public` and `tcp` entries are refused |
 | D5 | An upstream capability receives nothing KubeClaw-minted: no identity bearer, no `x-kubeclaw-*` header, no `kubeclaw/*` key in request `_meta` |
 | D6 | `upstream` is refused together with a non-empty `hooks`, `user_credentials`, `credentials`, `uses`, or a present `identity_claims` or `workload` |
 | D7 | `approval_tools`, `parallel_tools` and per-tool grants apply unchanged |
@@ -78,7 +78,7 @@ capability is sent to it; register a third-party server with upstream`.
 - `docs/capability-author-guide.md`: a section "Registering a third-party MCP server (`upstream`)": the catalog Host entry
   (operator, with `credential_ref` and `position`), the manifest, what is sent and not sent, the refused companions, R2's
   trust statement, R4's consequences, the sidecar remaining the route for per-user keys, and the D8 warning.
-- `docs/ADMIN-API.md`: field row, the five refusals, the warning.
+- `docs/ADMIN-API.md`: field row, the seven refusals, the warning.
 - `docs/INSTALL.md`: broker egress for remote MCP hosts.
 - Email: in the place the docs describe sending mail (tool-author-guide tcp section / capability guide), state that mail
   goes through an HTTP mail API on a Host entry and SMTP AUTH injection is not provided.
@@ -102,4 +102,4 @@ capability is sent to it; register a third-party server with upstream`.
   namespace, bound `0.0.0.0`, requiring a static bearer from a Secret; a catalog Host entry `mcp-static` with that
   Secret as `credential_ref`. Register a capability with `upstream: {credential: "mcp-static"}`: a turn calls its tool and
   the reply carries the tool output. The same server registered WITHOUT `upstream` is refused by the server (the KubeClaw
-  token is not its key) and the capability goes unavailable. A PUT with a non-cluster endpoint returns the D8 warning.
+  token is not its key) : it answers 401 to every probe and listing, so the capability shows health healthy with last_error http_401 (a 4xx answer counts as reachable) and its tools are never listed to the model. A PUT with a non-cluster endpoint returns the D8 warning.

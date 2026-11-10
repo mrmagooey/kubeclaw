@@ -1565,7 +1565,7 @@ A third-party MCP server (a hosted service, anything outside the cluster) wants 
   "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "mcp-static-token" } }
 ```
 
-The broker's egress `NetworkPolicy` must allow the host (INSTALL.md, "Remote MCP hosts"). A `Host` entry without a `credential_ref` is accepted too (a passthrough route keeps the KubeClaw token inside the cluster). `range`, `tunnel`, `verify`, `public` and `tcp` entries are refused.
+The broker's egress `NetworkPolicy` must allow the host (INSTALL.md, "Remote MCP hosts"). A `Host` entry without a `credential_ref` is accepted too: the broker verifies no token and stamps nothing, so the server receives the request with no credential at all (fit only for a public, unauthenticated MCP server), and any workload that can reach the broker can use the route. The broker token is removed before the request leaves the broker. `range`, `tunnel`, `verify`, `public` and `tcp` entries are refused.
 
 **2. The admin registers the capability** with the entry's id:
 
@@ -1578,9 +1578,15 @@ The broker's egress `NetworkPolicy` must allow the host (INSTALL.md, "Remote MCP
 
 **What the server receives:** the broker's stamped credential and the MCP request. **What it does not receive:** no `Authorization` identity bearer, no `x-kubeclaw-delegation`, no `x-kubeclaw-user-credentials`, no `kubeclaw/*` key in the request `_meta`. The coordinator ignores every `kubeclaw/*` key in a result's `_meta`, so an upstream capability starts no task, adds no notice and no truncation line; background tasks and joins do not apply. `approval_tools`, `parallel_tools` and per-tool grants work unchanged. The call timeout, the listing budget and the response caps are the same as for any capability. A broker refusal (for example the catalog entry was removed after registration; stored manifests are not re-validated) is the ordinary capability failure, and its logged message names the entry.
 
+**Health.** A refused request (the catalog entry was removed: broker 403; the key is wrong: server 401) is recorded as healthy with `last_error` `http_403` / `http_401`, because a 4xx answer counts as reachable; the tools just stop listing. When an upstream capability's tools vanish, read `last_error` on `GET /admin/registry/capabilities/<name>`.
+
+**Do not put a secret in the endpoint's query string:** the query is part of the URL logged on failures and shown in error text; the credential belongs in the catalog entry.
+
 **Refused together with `upstream`:** `hooks`, `user_credentials`, `credentials`, `uses`, `identity_claims` and `workload` (`upstream cannot be combined with <field>`). Hooks need the KubeClaw identity; the others describe a capability that talks back to KubeClaw.
 
 > **Trust.** The `admin:capabilities` right lets an admin bind any `Host` entry's credential to a capability (the same trust as `credentials` today). Grant it accordingly. A per-entry allow flag is a follow-up.
+
+> **Upgrade.** Register a capability with `upstream` only after every coordinator replica runs this release. An older replica ignores the stored member and would dial the endpoint directly with the KubeClaw identity token.
 
 > **One shared upstream account.** The key is one credential, so every KubeClaw user of the capability acts as that one account (see section 5k). Per-user upstream keys are not built; the sidecar of section 5k remains the route where the server must tell users apart, and per-user credentials (section 5h) the route for a capability you write yourself.
 

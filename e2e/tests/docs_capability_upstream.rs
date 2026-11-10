@@ -1,5 +1,5 @@
 //! Docs gate for capability `upstream` (docs/specs/2026-11-09-v2-capability-upstream.md section 6). No cluster: string presence in the
-//! shipped docs, whitespace-normalised, plus the five refusal templates and the warning compared with the validation source.
+//! shipped docs, whitespace-normalised, plus the seven refusal templates and the warning compared with the validation source.
 use std::path::PathBuf;
 
 fn repo_root() -> PathBuf {
@@ -44,21 +44,25 @@ fn section() -> String {
     rest[..HEADING.len() + tail.find("## ").expect("a heading follows 5k-1")].to_string()
 }
 
-/// The five refusals and the warning as users read them (`<id>` placeholders), and as the source formats them.
-const DOC_TEXTS: [&str; 7] = [
+/// The seven refusals and the warning as users read them (`<id>` placeholders), and as the source formats them.
+const DOC_TEXTS: [&str; 9] = [
     "upstream credential <id> is not in the broker catalog",
     "upstream credential <id> is a <kind> entry; upstream needs a host entry",
     "endpoint <scheme>://<host>:<port> does not match upstream credential <id> (<scheme>://<host>:<port>)",
+    "endpoint is not a valid URL",
     "endpoint must not contain userinfo",
+    "endpoint must not contain a fragment",
     "upstream cannot be combined with <field>",
     "invalid_manifest",
     "endpoint host <host> is not a cluster service name: the KubeClaw identity token for this capability is sent to it; register a third-party server with upstream",
 ];
-const SOURCE_TEXTS: [&str; 6] = [
+const SOURCE_TEXTS: [&str; 8] = [
     "upstream credential {id} is not in the broker catalog",
     "upstream credential {id} is a {} entry; upstream needs a host entry",
     "endpoint {e_scheme}://{e_host}:{e_port} does not match upstream credential {id} ({entry_scheme}://{host}:{port})",
+    "endpoint is not a valid URL",
     "endpoint must not contain userinfo",
+    "endpoint must not contain a fragment",
     "upstream cannot be combined with {field}",
     "endpoint host {host} is not a cluster service name: the KubeClaw identity token for this capability is sent to it; register a third-party server with upstream",
 ];
@@ -88,7 +92,7 @@ fn the_guide_states_the_trust_model_the_task_consequences_and_the_mail_stance() 
         &[
             "`admin:capabilities`", "any `Host` entry", "the same trust as `credentials`",
             "starts no task", "no notice", "no truncation line", "background tasks and joins do not apply",
-            "broker refusal", "names the entry",
+            "broker refusal", "names the entry", "last_error", "Do not put a secret in the endpoint's query string", "Register a capability with `upstream` only after every coordinator replica",
             "mail goes through an HTTP mail API", "SMTP AUTH", "is not provided",
             "not a cluster service name", "register a third-party server with upstream", "two-label host",
         ],
@@ -96,11 +100,23 @@ fn the_guide_states_the_trust_model_the_task_consequences_and_the_mail_stance() 
 }
 
 #[test]
-fn the_admin_api_documents_the_field_the_five_refusals_and_the_warning() {
+fn the_admin_api_documents_the_field_the_seven_refusals_in_order_and_the_warning() {
     let admin = read_norm(ADMIN);
     let mut needles: Vec<&str> = vec!["| `upstream` |"];
     needles.extend(DOC_TEXTS);
     assert_mentions("ADMIN-API.md", &admin, &needles);
+    // The refusals appear in the implementation's order, searching from the `upstream` row so earlier prose cannot satisfy it.
+    let row = &admin[admin.find("| `upstream` |").unwrap()..];
+    let order = [
+        "is not in the broker catalog", "needs a host entry", "endpoint is not a valid URL", "does not match upstream credential",
+        "endpoint must not contain userinfo", "endpoint must not contain a fragment", "upstream cannot be combined with",
+    ];
+    let mut last = 0;
+    for (i, t) in order.iter().enumerate() {
+        let at = row.find(t).unwrap_or_else(|| panic!("ADMIN-API.md upstream row lacks {t:?}"));
+        assert!(i == 0 || at > last, "ADMIN-API.md lists {t:?} out of the implementation's order");
+        last = at;
+    }
     assert!(admin.contains(&format!("capability-author-guide.md#{ANCHOR}")), "ADMIN-API.md must link the guide section");
 }
 
@@ -114,7 +130,7 @@ fn install_and_the_tool_guide_cover_broker_egress_for_remote_mcp_hosts_and_the_m
 fn changelog_state_and_code_map_record_the_feature() {
     let changelog = read_norm("CHANGELOG.md");
     let released = &changelog[changelog.find("## [0.1.0]").expect("a 0.1.0 section")..];
-    assert_mentions("CHANGELOG.md [0.1.0]", released, &["`upstream`", "migration `0066`", "capability-author-guide.md"]);
+    assert_mentions("CHANGELOG.md [0.1.0]", released, &["`upstream`", "migration `0066`", "capability-author-guide.md", "Upgrade note: register a capability with upstream only after every coordinator replica"]);
     let state = read_norm("docs/PROJECT-STATE.md");
     assert_mentions(
         "PROJECT-STATE.md",
@@ -124,6 +140,7 @@ fn changelog_state_and_code_map_record_the_feature() {
             "admin PUT implies use of any `Host` credential", "no tasks or notices from upstream capabilities",
             "per-user upstream keys", "OAuth", "`smtp` entry kind", "per-entry allow flag",
             "crates/coordinator/src/capability/mcp.rs", "two-label host",
+            "register `upstream` only after every coordinator replica runs this release", "names the principal `coordinator`, not the user", "do not put a secret in the endpoint query string",
         ],
     );
 }

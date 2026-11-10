@@ -145,3 +145,30 @@ async fn the_loader_hides_hooks_of_an_upstream_capability_but_the_admin_view_kee
     assert!(load_capability_manifest(&pool, "hk").await.unwrap().unwrap().hooks.is_empty());
     assert_eq!(get_capability(&pool, "hk").await.unwrap().unwrap().hooks, vec!["kubeclaw.on_turn_pre".to_string()]);
 }
+
+#[tokio::test]
+async fn a_stored_upstream_row_with_hooks_gets_no_lifecycle_outbox_rows_and_is_not_a_by_handle_hook() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let user = kubeclaw_test_support::fixtures::insert_user(&pool, "u-upstream", None, "active").await;
+    let hooks = "'{kubeclaw.on_principal_disabled,kubeclaw.on_attachment}'";
+    let cfg = "'{\"kubeclaw.on_attachment\": {\"by_handle\": true}}'::jsonb";
+    for (name, upstream) in [("hk", "'{\"credential\": \"mcp-static\"}'::jsonb"), ("plain", "NULL")] {
+        sqlx::query(&format!(
+            "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, hook_config, upstream) \
+             VALUES ('{name}', $1, 'https://mcp.example.com/mcp', '{{}}', {hooks}, {cfg}, {upstream})"
+        ))
+        .bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64)))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let mut tx = pool.begin().await.unwrap();
+    let n = kubeclaw_store::lifecycle_outbox::enqueue_in_tx(&mut tx, user, "disabled", chrono::Utc::now()).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(n, 1, "only the plain row is a hook target");
+    let caps: Vec<String> = sqlx::query_scalar("SELECT capability FROM principal_lifecycle_outbox").fetch_all(&pool).await.unwrap();
+    assert_eq!(caps, vec!["plain".to_string()]);
+    assert!(kubeclaw_store::capability::any_by_handle_attachment_hook(&pool).await.unwrap(), "positive control: the plain row");
+    sqlx::query("DELETE FROM capability_manifest WHERE name = 'plain'").execute(&pool).await.unwrap();
+    assert!(!kubeclaw_store::capability::any_by_handle_attachment_hook(&pool).await.unwrap(), "an upstream row never runs hooks");
+}

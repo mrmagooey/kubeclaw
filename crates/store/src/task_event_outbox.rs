@@ -97,7 +97,7 @@ pub async fn enqueue_in_tx(
          SELECT $2, t.id, t.principal, m.name, t.status, t.ended_at, \
                 CASE WHEN inc.v THEN $3::text END, CASE WHEN inc.v THEN $4::boolean END \
          FROM task t \
-         JOIN capability_manifest m ON m.hooks && $5::text[] \
+         JOIN capability_manifest m ON m.upstream IS NULL AND m.hooks && $5::text[] \
          CROSS JOIN LATERAL (SELECT \
              COALESCE((m.hook_config -> 'kubeclaw.on_task_complete' -> 'include_result') = 'true'::jsonb, false) \
              OR COALESCE((m.hook_config -> 'kubeclaw/on_task_complete' -> 'include_result') = 'true'::jsonb, false) AS v) inc \

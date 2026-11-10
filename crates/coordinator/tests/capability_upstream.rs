@@ -68,6 +68,8 @@ async fn tasks(pool: &PgPool) -> i64 {
 #[tokio::test]
 async fn a_turn_lists_and_calls_an_upstream_capability_by_its_broker_target_with_nothing_kubeclaw_minted() {
     let (pool, _g, w) = upstream_world().await;
+    // Declare a delegable use, as the control test does: a Direct path would then carry a delegation, so `[None, None]` discriminates.
+    sqlx::query("UPDATE capability_manifest SET uses = $1 WHERE name = 'echo'").bind(json!({"tasks": true, "llm": true})).execute(&pool).await.unwrap();
     let fake = search_fake(Some(slow_task_meta("Scan-1", 3600, "full scan")));
     let seen = run_search(&pool, &w, fake.clone(), "c1", "tu-1").await;
     assert_eq!(seen, "found it", "no task handle line: the kubeclaw/task result key is ignored");
