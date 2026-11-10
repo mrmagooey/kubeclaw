@@ -142,18 +142,23 @@ fn tools_endpoint(env: &Env) -> Result<Value> {
     r.json::<Value>().context("tools body")
 }
 
-/// Polls the endpoint (bounded) until `pred` holds on a non-empty recorded surface.
+/// Polls the endpoint (bounded) until `pred` holds on a non-empty recorded surface. Prints elapsed seconds and attempts per wait.
 fn wait_surface(env: &Env, what: &str, pred: impl Fn(&Value) -> bool) -> Result<Value> {
-    wait_until(
+    let start = std::time::Instant::now();
+    let attempts = std::cell::Cell::new(0u32);
+    let r = wait_until(
         what,
         Duration::from_secs(90),
         Duration::from_secs(3),
         || {
+            attempts.set(attempts.get() + 1);
             let v = tools_endpoint(env)?;
             Ok((!v["changed_at"].is_null() && v["tools"].as_array().is_some_and(|t| !t.is_empty()) && pred(&v)).then_some(v))
         },
         || format!("{:?}", tools_endpoint(env)),
-    )
+    );
+    eprintln!("WAIT_SURFACE {what}: {}s, {} attempts, ok={}", start.elapsed().as_secs(), attempts.get(), r.is_ok());
+    r
 }
 
 fn entry<'a>(surface: &'a Value, name: &str) -> Option<&'a Value> {
@@ -171,81 +176,6 @@ fn model_visible(env: &Env) -> Result<Vec<(String, String)>> {
         .iter()
         .map(|t| (t["name"].as_str().unwrap_or("").to_string(), t["description"].as_str().unwrap_or("").to_string()))
         .collect())
-}
-
-#[test]
-fn allow_hides_a_tool_from_the_model_and_the_surface_shows_why() -> Result<()> {
-    let env = env()?;
-    let (s, body) = put_echo(&env, None)?;
-    ensure!(s == 200 || s == 201, "PUT: {s} {body}");
-    let before = model_visible(&env)?;
-    ensure!(before.iter().any(|(n, _)| n == "echo__rich") && before.iter().any(|(n, _)| n == "echo__echo"), "control: with no policy both are offered: {before:?}");
-    let (s, body) = put_echo(&env, Some(json!({"allow": ["echo"]})))?;
-    ensure!(s == 200, "PUT: {s} {body}");
-    let surface = wait_surface(&env, "surface shows rich not_allowed", |v| entry(v, "rich").is_some_and(|e| e["reason"] == "not_allowed"))?;
-    ensure!(entry(&surface, "echo").is_some_and(|e| e["status"] == "admitted"), "echo admitted: {surface}");
-    ensure!(
-        entry(&surface, "kubeclaw/on_turn_pre").is_some_and(|e| e["reason"] == "reserved_name"),
-        "a hook-named tool appears as reserved_name (previously a silent drop): {surface}"
-    );
-    let visible = model_visible(&env)?;
-    ensure!(visible.iter().any(|(n, _)| n == "echo__echo"), "echo stays offered: {visible:?}");
-    ensure!(!visible.iter().any(|(n, _)| n == "echo__rich"), "rich is no longer model-visible: {visible:?}");
-    Ok(())
-}
-
-#[test]
-fn a_wrong_pin_drops_the_tool_and_the_endpoint_shows_the_real_sha256_which_then_admits_it() -> Result<()> {
-    let env = env()?;
-    let wrong = "0".repeat(64);
-    let (s, body) = put_echo(&env, Some(json!({"allow": ["echo"], "pins": {"echo": wrong}})))?;
-    ensure!(s == 200 || s == 201, "PUT: {s} {body}");
-    let surface = wait_surface(&env, "echo pin_mismatch", |v| entry(v, "echo").is_some_and(|e| e["reason"] == "pin_mismatch"))?;
-    let real = entry(&surface, "echo").unwrap()["sha256"].as_str().context("sha256")?.to_string();
-    ensure!(real.len() == 64 && real != wrong, "the endpoint shows the real digest: {surface}");
-    ensure!(!model_visible(&env)?.iter().any(|(n, _)| n == "echo__echo"), "a pin mismatch drops the tool");
-    let (s, body) = put_echo(&env, Some(json!({"allow": ["echo"], "pins": {"echo": real}})))?;
-    ensure!(s == 200, "PUT: {s} {body}");
-    wait_surface(&env, "echo admitted again", |v| entry(v, "echo").is_some_and(|e| e["status"] == "admitted"))?;
-    ensure!(model_visible(&env)?.iter().any(|(n, _)| n == "echo__echo"), "re-PUT with the real sha256 admits it");
-    Ok(())
-}
-
-#[test]
-fn a_description_override_is_what_the_model_sees_and_the_surface_keeps_the_servers_text() -> Result<()> {
-    let env = env()?;
-    let text = "Operator-approved echo. Repeats the text argument.";
-    let (s, body) = put_echo(&env, Some(json!({"allow": ["echo"], "descriptions": {"echo": text}})))?;
-    ensure!(s == 200 || s == 201, "PUT: {s} {body}");
-    let surface = wait_surface(&env, "echo recorded and the override live at the gateway", |v| {
-        entry(v, "echo").is_some() && model_visible(&env).is_ok_and(|l| l.iter().any(|(n, d)| n == "echo__echo" && d == text))
-    })?;
-    ensure!(entry(&surface, "echo").unwrap()["description"] != text, "the surface records the SERVER's description, not the override: {surface}");
-    let visible = model_visible(&env)?;
-    let seen = visible.iter().find(|(n, _)| n == "echo__echo").map(|(_, d)| d.as_str());
-    ensure!(seen == Some(text), "the model-visible description is the override: {visible:?}");
-    Ok(())
-}
-
-#[test]
-fn the_admin_cli_prints_the_table_with_the_full_sha256() -> Result<()> {
-    let env = env()?;
-    let (s, body) = put_echo(&env, Some(json!({"allow": ["echo"]})))?;
-    ensure!(s == 200 || s == 201, "PUT: {s} {body}");
-    let surface = wait_surface(&env, "echo admitted and rich not_allowed", |v| {
-        entry(v, "echo").is_some_and(|e| e["status"] == "admitted") && entry(v, "rich").is_some_and(|e| e["reason"] == "not_allowed")
-    })?;
-    let sha = entry(&surface, "echo").unwrap()["sha256"].as_str().unwrap().to_string();
-    let out = cli(&env.admin, &["registry", "tools", ECHO])?;
-    ensure!(out.contains("NAME") && out.contains("SHA256"), "table header: {out}");
-    ensure!(out.lines().any(|l| l.starts_with("echo") && l.contains("admitted") && l.contains(&sha)), "echo row with its full sha256: {out}");
-    ensure!(out.lines().any(|l| l.starts_with("rich") && l.contains("not_allowed")), "rich row: {out}");
-    let (ok, _, err) = run_admin_cli(&env.admin.binary, &env.admin.addr, &["registry", "tools", "no-such-capability", "--token", &env.admin.token], None)?;
-    if ok {
-        bail!("an unknown capability must fail");
-    }
-    ensure!(err.contains("404") || err.contains("no capability named"), "{err}");
-    Ok(())
 }
 
 /// `tools/call` over the real gateway path: the call-time admission (allow-list, then pin) answers with the fixed refusal bodies.
@@ -272,27 +202,72 @@ fn drift_rows(env: &Env, pin: &str) -> Result<usize> {
 }
 
 #[test]
-fn tools_call_is_refused_outside_allow_or_on_an_unverified_pin_and_succeeds_with_the_real_pin() -> Result<()> {
+fn allow_and_description_policy_shape_what_the_model_sees_and_the_surface_and_cli_show_why() -> Result<()> {
     let env = env()?;
-    let (s, body) = put_echo(&env, Some(json!({"allow": ["echo"]})))?;
+    // control: no policy, both tools offered.
+    let (s, body) = put_echo(&env, None)?;
     ensure!(s == 200 || s == 201, "PUT: {s} {body}");
-    wait_surface(&env, "rich not_allowed", |v| entry(v, "rich").is_some_and(|e| e["reason"] == "not_allowed"))?;
+    let before = model_visible(&env)?;
+    ensure!(before.iter().any(|(n, _)| n == "echo__rich") && before.iter().any(|(n, _)| n == "echo__echo"), "control: with no policy both are offered: {before:?}");
+    // One PUT carries allow and the description override; one wait covers every assertion on this policy state.
+    let text = "Operator-approved echo. Repeats the text argument.";
+    let (s, body) = put_echo(&env, Some(json!({"allow": ["echo"], "descriptions": {"echo": text}})))?;
+    ensure!(s == 200, "PUT: {s} {body}");
+    let surface = wait_surface(&env, "echo admitted, rich not_allowed, override live at the gateway", |v| {
+        entry(v, "echo").is_some_and(|e| e["status"] == "admitted")
+            && entry(v, "rich").is_some_and(|e| e["reason"] == "not_allowed")
+            && model_visible(&env).is_ok_and(|l| l.iter().any(|(n, d)| n == "echo__echo" && d == text))
+    })?;
+    ensure!(
+        entry(&surface, "kubeclaw/on_turn_pre").is_some_and(|e| e["reason"] == "reserved_name"),
+        "a hook-named tool appears as reserved_name (previously a silent drop): {surface}"
+    );
+    ensure!(entry(&surface, "echo").unwrap()["description"] != text, "the surface records the SERVER's description, not the override: {surface}");
+    let visible = model_visible(&env)?;
+    ensure!(visible.iter().any(|(n, _)| n == "echo__echo"), "echo stays offered: {visible:?}");
+    ensure!(!visible.iter().any(|(n, _)| n == "echo__rich"), "rich is no longer model-visible: {visible:?}");
+    let seen = visible.iter().find(|(n, _)| n == "echo__echo").map(|(_, d)| d.as_str());
+    ensure!(seen == Some(text), "the model-visible description is the override: {visible:?}");
+    // CLI table.
+    let sha = entry(&surface, "echo").unwrap()["sha256"].as_str().unwrap().to_string();
+    let out = cli(&env.admin, &["registry", "tools", ECHO])?;
+    ensure!(out.contains("NAME") && out.contains("SHA256"), "table header: {out}");
+    ensure!(out.lines().any(|l| l.starts_with("echo") && l.contains("admitted") && l.contains(&sha)), "echo row with its full sha256: {out}");
+    ensure!(out.lines().any(|l| l.starts_with("rich") && l.contains("not_allowed")), "rich row: {out}");
+    let (ok, _, err) = run_admin_cli(&env.admin.binary, &env.admin.addr, &["registry", "tools", "no-such-capability", "--token", &env.admin.token], None)?;
+    if ok {
+        bail!("an unknown capability must fail");
+    }
+    ensure!(err.contains("404") || err.contains("no capability named"), "{err}");
+    // tools/call outside allow.
     let (s, v) = call_tool(&env, "echo__rich", json!({}))?;
     ensure!(s == 403 && refusal(&v, "tool_not_allowed"), "a tool outside allow: {s} {v}");
-    // A pin value unique to this run, so the drift row count is not polluted by earlier runs on the shared cluster.
-    let wrong = format!("{:x}{}", std::process::id(), "1".repeat(64)).chars().take(64).collect::<String>();
+    Ok(())
+}
+
+#[test]
+fn a_wrong_pin_drops_and_refuses_the_tool_with_one_drift_row_and_the_real_sha256_then_admits_it() -> Result<()> {
+    let env = env()?;
+    // A pin value unique to this run (nanos, so a recycled pid cannot collide), so the drift row count is not polluted by earlier runs.
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    let wrong = format!("{nanos:x}{}", "1".repeat(64)).chars().take(64).collect::<String>();
     let (s, body) = put_echo(&env, Some(json!({"allow": ["echo"], "pins": {"echo": wrong}})))?;
-    ensure!(s == 200, "PUT: {s} {body}");
-    wait_surface(&env, "echo pin_mismatch", |v| entry(v, "echo").is_some_and(|e| e["reason"] == "pin_mismatch"))?;
+    ensure!(s == 200 || s == 201, "PUT: {s} {body}");
+    let surface = wait_surface(&env, "echo pin_mismatch", |v| entry(v, "echo").is_some_and(|e| e["reason"] == "pin_mismatch"))?;
+    let real = entry(&surface, "echo").unwrap()["sha256"].as_str().context("sha256")?.to_string();
+    ensure!(real.len() == 64 && real != wrong, "the endpoint shows the real digest: {surface}");
+    ensure!(!model_visible(&env)?.iter().any(|(n, _)| n == "echo__echo"), "a pin mismatch drops the tool");
     let (s, v) = call_tool(&env, "echo__echo", json!({"text": "hi"}))?;
     ensure!(s == 403 && refusal(&v, "tool_pin_unverified"), "a wrong pin: {s} {v}");
     wait_until("one tool_drift audit row", Duration::from_secs(30), Duration::from_secs(2), || Ok((drift_rows(&env, &wrong)? >= 1).then_some(())), || format!("rows={:?}", drift_rows(&env, &wrong)))?;
     ensure!(drift_rows(&env, &wrong)? == 1, "exactly one capability.tool_drift row for the wrong pin");
-    let real = entry(&wait_surface(&env, "echo surface", |v| entry(v, "echo").is_some())?, "echo").unwrap()["sha256"].as_str().context("sha256")?.to_string();
     let (s, body) = put_echo(&env, Some(json!({"allow": ["echo"], "pins": {"echo": real}})))?;
     ensure!(s == 200, "PUT: {s} {body}");
     wait_surface(&env, "echo admitted again", |v| entry(v, "echo").is_some_and(|e| e["status"] == "admitted"))?;
+    ensure!(model_visible(&env)?.iter().any(|(n, _)| n == "echo__echo"), "re-PUT with the real sha256 admits it");
     let (s, v) = call_tool(&env, "echo__echo", json!({"text": "hi"}))?;
     ensure!(s == 200 && v["error"].is_null(), "the real pin: {s} {v}");
+    ensure!(v["result"].as_object().is_some_and(|r| !r.is_empty()), "the real-pin call returns a non-empty result: {v}");
+    ensure!(drift_rows(&env, &wrong)? == 1, "the real-pin PUT and probe cycle added no further drift row");
     Ok(())
 }
