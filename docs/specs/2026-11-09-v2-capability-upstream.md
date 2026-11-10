@@ -102,4 +102,4 @@ capability is sent to it; register a third-party server with upstream`.
   namespace, bound `0.0.0.0`, requiring a static bearer from a Secret; a catalog Host entry `mcp-static` with that
   Secret as `credential_ref`. Register a capability with `upstream: {credential: "mcp-static"}`: a turn calls its tool and
   the reply carries the tool output. The same server registered WITHOUT `upstream` is refused by the server (the KubeClaw
-  token is not its key) : it answers 401 to every probe and listing, so the capability shows health healthy with last_error http_401 (a 4xx answer counts as reachable) and its tools are never listed to the model. A PUT with a non-cluster endpoint returns the D8 warning.
+  token is not its key): it answers 401 to every probe and listing, so the capability shows health healthy with last_error http_401 (a 4xx answer counts as reachable) and its tools are never listed to the model. A PUT with a non-cluster endpoint returns the D8 warning.
