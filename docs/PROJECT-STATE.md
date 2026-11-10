@@ -454,6 +454,16 @@ Follow-ups: deny-list, description size cap, per-user listing views, hashing mor
 
 Gate (2026-11-10): 131/133 files, 694/2/3 ignored, 9064 s against a 9042 s baseline. Both failures passed on re-run: `admin_login` timed out reading `/admin/audit/authz?resource=admin:login` against the shared cluster's ~1.18M audit rows (`authz_audit` had no `resource` index; added as a follow-up); `graceful_shutdown` is the channel-matrix `/sync` drain again (passed 2/2 with channel-matrix scaled to 0).
 
+### From the reply-guard rich review, `docs/specs/2026-11-10-v2-reply-guard-rich.md`
+
+Built (no migration): `hook_config.include_rich` on `kubeclaw.on_turn_reply`, the `rich` argument (`crates/coordinator/src/turn/reply_rich.rs`: the view, the per-row budget, the bound-blob read), `_meta["kubeclaw/drop_rich"]` with the `DropRich` verdict and `reply_rich_dropped` audit, the two PUT warnings and the widening log, the `capability-echo` triggers.
+
+Accepted limits: a guard cannot see the bytes of an item the budget omitted (a strict guard denies or drops); the budget is per row, so a row with a large reply or text sees fewer bytes; a guard cannot drop one item and keep the others; at most 8 MiB is read per turn for finished task output files (two walks of at most 4 MiB, each blob once); a fail-open guard whose bound blob could not be read lets the original reply and its rich output through; the guard sees a superset of what a channel delivers; core never inspects the bytes.
+
+Follow-ups: handles for over-budget items (a fetch route, grants, and pre-verdict storage of staged blobs), a per-item drop verdict, chunk-level review, an ordered rewrite pipeline.
+
+Gate: to be recorded by the controller after the full gate.
+
 ### From context-window management
 18. **RESOLVED** (branch `fix/cw-followups`). A `JobRunner`/quota/
     authorization/capability `Err` out of `run_one_tool_call` mid-tool-loop
