@@ -15,6 +15,7 @@
 150.00 schedule_lifecycle 1
 145.00 small_interface_items 9
 144.10 mandatory_hook_scope 2
+137.50 tool_approval 8
 137.00 admin_api_keys 1
 132.00 capability_health 4
 122.00 turn 7
@@ -26,7 +27,6 @@
 98.00 egress_profiles 5
 98.00 conversation_ownership 4
 91.00 range_egress 10
-90.00 tool_approval 6
 88.00 signed_webhook 1
 85.00 attachment_handles 3
 84.00 tool_scratch 2
