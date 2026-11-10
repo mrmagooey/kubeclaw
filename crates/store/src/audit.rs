@@ -44,11 +44,15 @@ pub struct AuditRow {
 /// (exact match), `since` (inclusive lower bound on `created_at`), and
 /// `before_id` (keyset pagination: rows with `id < before_id`, no offset --
 /// simple and index-friendly, per the S3-T3 brief). Newest first
-/// (`ORDER BY id DESC`, satisfied by the primary key's own btree -- no
-/// filter here needs a new index: `principal` alone is already covered by
-/// `authz_audit_principal_idx`, and `verdict`/`resource`/`since` are
-/// admin-only, low-volume, ad-hoc filters over a table this install's audit
-/// trail keeps append-only-but-modest; add one if that stops being true).
+/// (`ORDER BY id DESC`). `principal` is covered by `authz_audit_principal_idx`
+/// and `resource` by `authz_audit_resource_idx (resource, id)` (migration
+/// 0068); `verdict`/`since` are low-volume ad-hoc filters.
+///
+/// The WHERE clause is built dynamically so that only present filters appear:
+/// a static `($n IS NULL OR col = $n)` shape hides the condition from the
+/// planner, and once Postgres switches a cached prepared statement to its
+/// generic plan it can no longer use any index (measured: 0.8 ms with the
+/// index, ~800 ms without, on 1.18M rows). Every value is still bound.
 pub async fn list_authz_audit(
     pool: &PgPool,
     principal: Option<Uuid>,
@@ -58,28 +62,48 @@ pub async fn list_authz_audit(
     before_id: Option<i64>,
     limit: i64,
 ) -> anyhow::Result<Vec<AuditRow>> {
-    let rows = sqlx::query_as(
+    let rows = build_list_authz_audit(principal, verdict, resource, since, before_id, limit)
+        .build_query_as()
+        .fetch_all(pool)
+        .await?;
+    Ok(rows)
+}
+
+/// The query `list_authz_audit` runs, unexecuted. Public only so the plan
+/// test explains the exact SQL the code produces.
+#[doc(hidden)]
+pub fn build_list_authz_audit<'a>(
+    principal: Option<Uuid>,
+    verdict: Option<&'a str>,
+    resource: Option<&'a str>,
+    since: Option<DateTime<Utc>>,
+    before_id: Option<i64>,
+    limit: i64,
+) -> sqlx::QueryBuilder<'a, sqlx::Postgres> {
+    let mut q = sqlx::QueryBuilder::new(
         r#"SELECT a.id, a.principal, u.username AS principal_username, a.resource, a.verb,
                   a.verdict, a.reason, a.turn_id, a.via, a.created_at
            FROM authz_audit a
            LEFT JOIN "user" u ON u.id = a.principal
-           WHERE ($1::uuid IS NULL OR a.principal = $1)
-             AND ($2::text IS NULL OR a.verdict = $2)
-             AND ($3::text IS NULL OR a.resource = $3)
-             AND ($4::timestamptz IS NULL OR a.created_at >= $4)
-             AND ($5::bigint IS NULL OR a.id < $5)
-           ORDER BY a.id DESC
-           LIMIT $6"#,
-    )
-    .bind(principal)
-    .bind(verdict)
-    .bind(resource)
-    .bind(since)
-    .bind(before_id)
-    .bind(limit)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows)
+           WHERE TRUE"#,
+    );
+    if let Some(p) = principal {
+        q.push(" AND a.principal = ").push_bind(p);
+    }
+    if let Some(v) = verdict {
+        q.push(" AND a.verdict = ").push_bind(v);
+    }
+    if let Some(r) = resource {
+        q.push(" AND a.resource = ").push_bind(r);
+    }
+    if let Some(s) = since {
+        q.push(" AND a.created_at >= ").push_bind(s);
+    }
+    if let Some(b) = before_id {
+        q.push(" AND a.id < ").push_bind(b);
+    }
+    q.push(" ORDER BY a.id DESC LIMIT ").push_bind(limit);
+    q
 }
 
 /// The one `INSERT INTO authz_audit`. `via` must come only from a verified
