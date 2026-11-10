@@ -1619,6 +1619,7 @@ changes. It applies to every capability, including those registered with `upstre
 - A PUT replaces the whole manifest, so a manifest without `tools` has no policy. `tools: {}` and `{"pins": {}}` equal absent (normalised
   before storing and comparing); `allow: []` is kept. Any manifest-changing PUT (not only one that touches `tools`) resets the
   capability's health to `unknown` and clears its recorded surface; re-applying an identical manifest does not.
+- A PUT also warns, for each `approval_tools` or `parallel_tools` item other than `*` that `allow` lacks, that the item names a tool `allow` excludes.
 
 **The digest.** `tool_digest = hex(sha256("kubeclaw.tool.v1\n" + canonical))`, where `canonical` is the compact JSON of
 `{"name", "description", "inputSchema"}` only (what the model is shown): object keys sorted recursively, array order kept, no

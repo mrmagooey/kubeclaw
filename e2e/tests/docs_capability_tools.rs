@@ -24,11 +24,12 @@ const VECTOR_DIGEST: &str = "a5aef6b946c4ada7c105d6e333d355c06583cc04a6810a6d645
 const VECTOR_CANONICAL: &str = r#"{"description":"Echo the text back.","inputSchema":{"properties":{"text":{"type":"string"}},"required":["text"],"type":"object"},"name":"echo"}"#;
 
 fn section() -> String {
-    let guide = read_norm(GUIDE);
+    // Cut on the raw text (a real level-2 heading starts a line), then normalise whitespace.
+    let guide = read_raw(GUIDE);
     let start = guide.find(HEADING).expect("the guide has no section 5k-2");
     let rest = &guide[start..];
     let tail = &rest[HEADING.len()..];
-    rest[..HEADING.len() + tail.find("## ").expect("a heading follows 5k-2")].to_string()
+    rest[..HEADING.len() + tail.find("\n## ").expect("a level-2 heading follows 5k-2")].split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The refusal and warning templates as users read them (`<name>` placeholders), and as the source formats them.
@@ -93,6 +94,11 @@ fn the_documented_templates_match_the_validation_and_gateway_sources() {
     let src = read_raw("crates/coordinator/src/admin/validation.rs");
     let missing: Vec<&&str> = SOURCE_TEXTS.iter().filter(|t| !src.contains(**t)).collect();
     assert!(missing.is_empty(), "validation.rs no longer formats: {missing:?}");
+    // Each documented template is derived mechanically into the source format string, so a doc-only rename fails.
+    for doc in DOC_TEXTS.iter().filter(|d| d.contains(' ')) {
+        let derived = doc.replace("<sha256>", "{}").replace("approval_tools item <name>", "{field} item {i}").replace("parallel_tools item <name>", "{field} item {i}").replace("<name>", "{name}");
+        assert!(src.contains(&derived), "documented text `{doc}` has no source format `{derived}` in validation.rs");
+    }
     let gw = read_raw("crates/coordinator/src/gateway/error.rs");
     assert!(gw.contains("tool_not_allowed: the capability does not expose this tool"), "gateway/error.rs message for ToolNotAllowed changed");
     assert!(gw.contains("tool_pin_unverified:"), "gateway/error.rs ToolPinUnverified message changed");
@@ -131,4 +137,61 @@ fn changelog_state_and_scenario_gaps_record_the_feature() {
 fn the_install_guide_lists_the_registry_tools_command() {
     let install = read_norm("docs/INSTALL.md");
     assert!(install.contains("registry tools"), "INSTALL.md lists the admin commands; add `registry tools <name>`");
+}
+
+fn between<'a>(src: &'a str, start: &str) -> &'a str {
+    let i = src.find(start).unwrap_or_else(|| panic!("source no longer has `{start}`"));
+    &src[i + start.len()..]
+}
+fn leading_number(s: &str) -> u64 {
+    s.trim_start().chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().expect("a number")
+}
+
+#[test]
+fn documented_numbers_and_formats_match_the_code() {
+    let s = section();
+    let admin = read_norm(ADMIN);
+    // The pin-check listing bound.
+    let mcp = read_raw("crates/coordinator/src/capability/mcp.rs");
+    let secs = leading_number(between(&mcp, "pub const LIST_TOOLS_DEADLINE: Duration = Duration::from_secs("));
+    let phrase = format!("longer than {secs} seconds");
+    assert!(s.contains(&phrase), "guide 5k-2 must say `{phrase}` (LIST_TOOLS_DEADLINE)");
+    assert!(admin.contains(&format!("took over {secs} seconds")), "ADMIN-API.md must say `took over {secs} seconds` (LIST_TOOLS_DEADLINE)");
+    // The description length: schema maxLength, the surface cut, and both docs.
+    let schema = read_raw("crates/proto/schemas/manifest-capability.schema.json");
+    let max_len = leading_number(between(between(&schema, "\"descriptions\": {"), "\"maxLength\":"));
+    let policy = read_raw("crates/coordinator/src/capability/tool_policy.rs");
+    let cut = leading_number(between(&policy, "pub const SURFACE_DESCRIPTION_MAX_CHARS: usize ="));
+    assert_eq!(max_len, cut, "schema maxLength and the surface cut differ");
+    assert!(s.contains(&format!("1 to {max_len} characters")) && s.contains(&format!("cuts them to {cut} characters")), "guide 5k-2 description length");
+    assert!(admin.contains(&format!("cut to {cut} characters")), "ADMIN-API.md description cut");
+    // The allow cap.
+    let allow = between(&schema, "\"allow\": {");
+    let max_items = leading_number(between(allow, "\"maxItems\":"));
+    assert!(s.contains(&format!("at most {max_items} unique names")), "guide 5k-2 allow cap");
+    // The drift reason format.
+    let probe = read_raw("crates/coordinator/src/capability/probe.rs");
+    assert!(probe.contains("\"capability.tool_drift tool={} expected={} seen={}\""), "probe.rs drift reason format changed");
+    let doc_fmt = "capability.tool_drift tool=<name> expected=<pin> seen=<sha256>";
+    assert!(s.contains(doc_fmt) && admin.contains(doc_fmt), "docs must show `{doc_fmt}`");
+}
+
+#[test]
+fn the_accepted_limits_are_stated_in_the_guide_and_the_admin_api() {
+    let s = section();
+    let admin = read_norm(ADMIN);
+    for (name, phrase) in [
+        ("surface cleared by any PUT", "re-audits a still-wrong pin once"),
+        ("first entry verified", "verifies the first entry of that name in the listing as fetched"),
+        ("time of check", "time-of-check to time-of-use"),
+        ("quota before verification", "quota is taken before verification"),
+        ("audit write loss", "that audit is lost"),
+        ("collisions not shown", "not shown in the admin view"),
+    ] {
+        assert!(s.contains(phrase), "guide 5k-2 limit `{name}` missing: {phrase}");
+        assert!(admin.contains(phrase), "ADMIN-API.md limit `{name}` missing: {phrase}");
+    }
+    for doc in [&s, &admin] {
+        assert!(doc.contains("other than `*`"), "the approval/parallel warning skips `*`");
+    }
 }
