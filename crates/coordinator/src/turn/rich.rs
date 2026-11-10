@@ -144,6 +144,10 @@ impl TurnRichState {
     pub fn bound(&self) -> &[AttachmentRef] {
         &self.bound
     }
+    /// Whether the turn staged anything for the user: a delivery, a link or a bound ref. The reply phase's `drop_rich` only applies then.
+    pub fn has_output(&self) -> bool {
+        !self.deliveries.is_empty() || !self.links.is_empty() || !self.bound.is_empty()
+    }
     /// Bound refs win their slots: if the result's own deliveries already fill the cap, the excess is dropped from the TAIL.
     /// The spec names no overflow wording, so this reuses the existing cap behaviour (`add_delivery` refusing past the cap, with
     /// no extra note to the user).
@@ -2071,5 +2075,26 @@ mod tests {
         assert_eq!(s.links().len(), MAX_CONSULTED_LINKS);
         assert_eq!(s.links()[14].uri, "https://x.test/14");
         assert_eq!(s.links()[15].uri, "https://x.test/100");
+    }
+
+    #[test]
+    fn has_output_is_true_for_a_delivery_a_link_or_a_bound_ref_and_false_for_nothing() {
+        assert!(!TurnRichState::default().has_output());
+        let (_, s) = norm(&res(vec![bin("image", "image/png", PNG, Some(json!(["user"])))]));
+        assert!(s.has_output(), "a staged delivery");
+        let (_, s) = norm(&res(vec![json!({"type": "resource_link", "uri": "https://example.com/a", "title": "A"})]));
+        assert!(s.has_output(), "a link");
+        let mut s = TurnRichState::default();
+        s.set_bound(vec![AttachmentRef {
+            uri: format!("blob:sha256:{}", "a".repeat(64)),
+            name: "output.txt".into(),
+            mime: "text/plain".into(),
+            size: 3,
+            sha256: "a".repeat(64),
+        }]);
+        assert!(s.has_output(), "a bound ref");
+        // model-only output stages nothing
+        let (_, s) = norm(&res(vec![bin("image", "image/png", PNG, Some(json!(["assistant"])))]));
+        assert!(!s.has_output());
     }
 }

@@ -16,6 +16,7 @@ mod metrics;
 pub mod notice;
 pub mod presence;
 pub mod read_message;
+pub mod reply_rich;
 pub mod rich;
 mod schedule;
 pub mod system_prompt;
