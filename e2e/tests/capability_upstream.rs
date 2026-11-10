@@ -53,10 +53,11 @@ fn fixture_ready() -> Result<()> {
         .map_err(|e| anyhow::anyhow!(e))
 }
 
+/// Field order is drop order: `_registered` must drop BEFORE `admin` (whose port-forward the deregistration goes through).
 struct Env {
+    _registered: Registered,
     admin: AdminSession,
     credential: String,
-    _registered: Registered,
     _serial: std::sync::MutexGuard<'static, ()>,
 }
 

@@ -27,8 +27,8 @@
 98.00 egress_profiles 5
 98.00 conversation_ownership 4
 91.00 range_egress 10
-90.00 capability_upstream 3
 88.00 signed_webhook 1
+85.80 capability_upstream 3
 85.00 attachment_handles 3
 84.00 tool_scratch 2
 83.00 turn_post_text 1
