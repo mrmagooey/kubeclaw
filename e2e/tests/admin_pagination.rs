@@ -23,6 +23,7 @@ fn a_paged_list_visits_every_row_once_and_the_cli_follows_the_cursor() -> Result
     let mut seen: Vec<String> = Vec::new();
     let mut cursor: Option<String> = None;
     let mut pages = 0;
+    let mut cursors = std::collections::HashSet::new();
     loop {
         let mut url = format!("{}/admin/users?limit=1", admin.addr);
         if let Some(c) = &cursor {
@@ -36,7 +37,10 @@ fn a_paged_list_visits_every_row_once_and_the_cli_follows_the_cursor() -> Result
         // A cursor loop, not a row count: the shared e2e cluster accumulates users across runs (520 by 2026-11-09).
         ensure!(pages < 20_000, "runaway paging after {pages} pages");
         match body["next_cursor"].as_str() {
-            Some(c) => cursor = Some(c.to_string()),
+            Some(c) => {
+                ensure!(cursors.insert(c.to_string()), "next_cursor {c} repeated after {pages} pages: a cursor loop");
+                cursor = Some(c.to_string())
+            }
             None => break,
         }
     }
