@@ -85,6 +85,7 @@ First tagged release. One repo-wide tag covers the proto and the harness built f
   `POST /admin/users/:username/erase` (principal-level erasure; keeps a disabled tombstone), the grant `admin:conversations`, and the
   `kubeclaw-admin` verbs `conversation ls|rm|set-owner` and `user erase`.
 - In multi-session instances replies are routed to the session that sent the Inbound (was: the most recently attached session), so multi-replica adapters work for solicited replies; unsolicited turns still go to the most recently attached session (guide section 7, #54).
+- A resent or redelivered durable reply now goes to the session it was first sent to while that session is live: a resend tick before the origin session's ack no longer hands the reply to a newer session, and a newly attached session is not sent an end another live session holds (#54).
 
 ### Changed
 - **A reply cut off at the output limit now says so.** The reply ends with `[reply cut off: output limit reached]` (also stored in history and replayed to the model), every tool call of that response is dropped, and the turn ends. A tool call cut mid-argument used to end the turn with a generic stream error. `hook-on-attachment-args.schema.json` no longer requires `data` (exactly one of `data` and `handle`); `Registered.limits.max_attachment_bytes` is the configured large ceiling when the tier is on.
