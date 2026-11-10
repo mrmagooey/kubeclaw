@@ -117,6 +117,7 @@
 1.00 docs_capability_user_credentials 6
 1.00 docs_capability_conformance 9
 1.00 docs_capability_auth_proxy 5
+1.00 docs_capability_upstream 6
 1.00 docs_tool_pod_small 4
 1.00 docs_attachment_hook_contract 7
 1.00 docs_attachment_handles 6

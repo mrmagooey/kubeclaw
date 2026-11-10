@@ -542,6 +542,10 @@ Do not print the environment or enable verbose proxy logging: the proxy URL and 
 
 **Idle timeout.** The broker closes a pipe that carries no bytes for 300 seconds, and the timeout is fixed. A long-idle session must send application traffic or reconnect: ssh `ServerAliveInterval=60`, libpq `keepalives_idle` (which only helps when the client sends app-level traffic; a TCP keepalive is not application data and does not reset the timer).
 
+### Mail
+
+Per the project's stance, mail goes through an HTTP mail API on a catalog `Host` entry (a transactional mail provider's REST endpoint, credentialed like any other `Host` entry; name it in your manifest's `credentials`). SMTP AUTH injection is not provided: a `tcp` entry carries no credential and the broker does no TLS origination on it, so an SMTP password would have to live in your tool. An `smtp` entry kind is a tracked follow-up.
+
 ### Known limits: IPv6 and plain HTTP
 
 - The broker dials IPv4 only. A destination whose every answer is IPv6 is refused (audit reason `not_ipv4`); an IPv6 literal is refused as a malformed host; a mixed answer uses its IPv4 half.

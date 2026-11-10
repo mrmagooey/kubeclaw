@@ -266,6 +266,8 @@ For each real upstream:
    ConfigMap change (there is no hot reload; kubelet's own periodic
    ConfigMap refresh is not fast enough to rely on).
 
+**Remote MCP hosts (capability `upstream`).** A third-party MCP server outside the cluster is reached through the broker: add a `Host` entry for it to the catalog (with a `credential_ref` for its API key), and a `broker-egress` clause for the remote MCP host's addresses (the catalog and the NetworkPolicy compose by intersection, as for any other entry). The coordinator then needs no egress to the remote MCP host at all. Register the capability with `upstream: {"credential": "<entry id>"}` ([capability author guide](capability-author-guide.md#5k-1-registering-a-third-party-mcp-server-upstream)). The broker is the only component that holds the key.
+
 ### Several hosts for one `local` channel (#149)
 
 A Tunnel catalog entry names exactly one `tunnel_host` and `tunnel_port`, and the broker matches the CONNECT authority against it exactly. A

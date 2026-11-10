@@ -320,6 +320,7 @@ re-authorize then dispatch (MCP call or Kubernetes Job) → 10 stream, run
 | Turn loop | `crates/coordinator/src/turn/mod.rs` |
 | Attachment handles (`att_` + 12 hex, `read_attachment`/`list_attachments`, gateway `GET /v1/attachments/:handle`) | `crates/store/src/attachment_handle.rs`, `crates/coordinator/src/turn/attachment_tools.rs`, `crates/coordinator/src/gateway/attachments.rs` |
 | Retained attachment text (`message_attachment.retained`, `hook_config.retain`, `_meta["kubeclaw/retain"]`, `read_attachment` text reads) | `crates/store/src/attachment.rs`, `crates/store/src/attachment_handle.rs`, `crates/coordinator/src/turn/hooks.rs`, `crates/coordinator/src/turn/attachment_tools.rs` |
+| Capability `upstream` (third-party MCP servers through the broker: `McpTarget`, `CapabilityClient::target_for`/`list_tools_at`/`call_tool_at`, per-request broker token, `kubeclaw/*` `_meta` stripping, admin `upstream_errors`) | `crates/coordinator/src/capability/mcp.rs`, `crates/coordinator/src/capability/mod.rs`, `crates/coordinator/src/admin/validation.rs`, `crates/store/src/registry.rs` |
 | LLM provider (Anthropic), incl. bounded 429/503/529 retry with backoff before the turn error path | `crates/coordinator/src/llm/anthropic.rs` |
 | Tool list + capability qualification | `crates/coordinator/src/turn/tools.rs` |
 | Hooks | `crates/coordinator/src/turn/hooks.rs` |
@@ -415,6 +416,14 @@ Built (migration `0065_retained_attachment_text.sql`): `hook_config.retain` on `
 ### From approval argument ceiling, `docs/specs/2026-11-09-v2-approval-args-ceiling.md`
 
 Built: `KUBECLAW_APPROVAL_MAX_ARGS_BYTES` (default 4000, 1000 to 32768) carried by `TurnControl` to the approval gate; prompt, refusal text, typed code and audit unchanged. Accepted limits: one deployment-wide value, not per tool; a long prompt is one message the user must read through; matching the channels' delivery limits is the operator's job. Follow-ups, none built: (1) a per-tool ceiling; (2) over-ceiling arguments delivered as an attached file. Gate (2026-11-09): 126/129 files, 674/3/3 ignored; `graceful_shutdown` is the channel-matrix `/sync` drain again (passed 2/2 with channel-matrix scaled to 0), `secret_backends` failed once on "unable to retrieve container logs" under load (passed 15/15 on re-run), and `session_pin` exposed a pre-existing #54 defect (the resend worker and attach redelivery send a stored end to the newest `acks` session, not the pinned one; passed 3/3 on re-run, fixed separately on fix/resend-session-pin).
+
+### From capability upstream, `docs/specs/2026-11-09-v2-capability-upstream.md`
+
+Built (migration `0066_capability_upstream.sql`): the manifest member `upstream`, admin validation (`upstream_errors`) and the external-endpoint warning, the transport resolver used by turn listing, turn calls, the workload gateway `/mcp` and the health prober, and the broker hop in `HttpMcpClient`.
+
+Accepted limits: a warning, not a refusal, for non-cluster endpoints (existing deployments keep working); admin PUT implies use of any `Host` credential (the same trust as `credentials`); no tasks or notices from upstream capabilities; a two-label host such as `example.com` is read as `<svc>.<ns>` and draws no warning; stored manifests are not re-validated, so a catalog entry removed after registration is an ordinary capability failure naming the entry, and a damaged stored `upstream` value fails closed (empty credential, never a direct dial); the store loader empties `hooks` of an upstream row as defence in depth.
+
+Follow-ups: per-user upstream keys (#118), OAuth for remote MCP servers, an `smtp` entry kind (mail goes through HTTP mail APIs today), a per-entry allow flag for which capabilities may bind a `Host` credential.
 
 ### Project-wide
 16. **There is no CI.** Every tier — unit, testcontainers, live-cluster e2e —
