@@ -298,6 +298,7 @@ mod tests {
     fn cap_row() -> kubeclaw_store::capability::CapabilityRow {
         kubeclaw_store::capability::CapabilityRow {
             upstream: None,
+            tools: None,
             approval_tools: Vec::new(),
             parallel_tools: Vec::new(),
             name: "echo".into(),

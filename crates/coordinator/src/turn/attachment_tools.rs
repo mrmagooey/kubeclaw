@@ -361,6 +361,7 @@ mod tests {
     fn cap_row(name: &str, hooks: &[&str], hook_config: serde_json::Value) -> CapabilityRow {
         CapabilityRow {
             upstream: None,
+            tools: None,
             name: name.into(),
             endpoint: "http://c".into(),
             hooks: hooks.iter().map(|h| h.to_string()).collect(),

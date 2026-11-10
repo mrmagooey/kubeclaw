@@ -1693,6 +1693,7 @@ mod tests {
     fn up_manifest(endpoint: &str, credential: Option<&str>) -> CapabilityManifest {
         CapabilityManifest {
             upstream: credential.map(|c| kubeclaw_store::registry::Upstream { credential: c.to_string() }),
+            tools: None,
             parallel_tools: Vec::new(),
             approval_tools: Vec::new(),
             uses: Default::default(),
@@ -2878,6 +2879,7 @@ mod tests {
     fn parallel_cap(parallel: &[&str], approval: &[&str]) -> kubeclaw_store::registry::CapabilityManifest {
         kubeclaw_store::registry::CapabilityManifest {
             upstream: None,
+            tools: None,
             name: "c".into(),
             image: format!("ex.com/c@sha256:{}", "0".repeat(64)),
             endpoint: "https://c.caps.svc.cluster.local:8443/mcp".into(),

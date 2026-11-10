@@ -10,6 +10,7 @@ const DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b78
 fn cap(upstream: Option<&str>) -> CapabilityManifest {
     CapabilityManifest {
         upstream: upstream.map(|c| Upstream { credential: c.to_string() }),
+        tools: None,
         parallel_tools: Vec::new(),
         approval_tools: Vec::new(),
         uses: Default::default(),

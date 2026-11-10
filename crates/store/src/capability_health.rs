@@ -128,3 +128,45 @@ pub async fn delete(pool: &PgPool, name: &str) -> anyhow::Result<bool> {
         .await?;
     Ok(res.rows_affected() == 1)
 }
+
+/// What the prober last recorded about a capability's listed tools (docs/specs/2026-11-09-v2-capability-tools.md section 6) plus the
+/// advisory `last_ok_at`. Kept apart from `HealthRow` so the breaker's row type is untouched.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolSurfaceRow {
+    pub tool_surface: Option<serde_json::Value>,
+    pub changed_at: Option<DateTime<Utc>>,
+    pub last_ok_at: Option<DateTime<Utc>>,
+}
+
+/// `None` when the capability has no health row (never probed since its last change).
+pub async fn get_tool_surface(pool: &PgPool, name: &str) -> anyhow::Result<Option<ToolSurfaceRow>> {
+    let row: Option<(Option<serde_json::Value>, Option<DateTime<Utc>>, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "SELECT tool_surface, tool_surface_changed_at, last_ok_at FROM capability_health WHERE name = $1",
+    )
+    .bind(name)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(tool_surface, changed_at, last_ok_at)| ToolSurfaceRow { tool_surface, changed_at, last_ok_at }))
+}
+
+/// One statement: the UPDATE only changes a row whose value differs (so two replicas probing the same surface cause zero row changes
+/// and `changed_at` moves only on change), and `RETURNING` hands back the prior value taken from the same snapshot.
+const WRITE_SURFACE_SQL: &str = "\
+WITH prior AS (SELECT tool_surface FROM capability_health WHERE name = $2)
+UPDATE capability_health SET tool_surface = $1::jsonb, tool_surface_changed_at = now()
+WHERE name = $2 AND tool_surface IS DISTINCT FROM $1::jsonb
+RETURNING (SELECT tool_surface FROM prior)";
+
+/// `None`: nothing changed (no health row, or the same value). `Some(prior)`: the row changed; `prior` is the previous value.
+pub async fn write_tool_surface(
+    pool: &PgPool,
+    name: &str,
+    surface: &serde_json::Value,
+) -> anyhow::Result<Option<Option<serde_json::Value>>> {
+    let row: Option<(Option<serde_json::Value>,)> = sqlx::query_as(WRITE_SURFACE_SQL)
+        .bind(surface)
+        .bind(name)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.map(|(prior,)| prior))
+}

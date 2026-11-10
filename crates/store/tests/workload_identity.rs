@@ -24,6 +24,7 @@ fn wl(ns: &str, sa: &str) -> WorkloadDecl {
 fn cap(name: &str, workload: Option<WorkloadDecl>) -> CapabilityManifest {
     CapabilityManifest {
         upstream: None,
+        tools: None,
         approval_tools: Vec::new(),
         parallel_tools: Vec::new(),
         name: name.to_string(),
