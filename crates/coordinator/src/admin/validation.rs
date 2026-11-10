@@ -8,7 +8,7 @@ use crate::gateway::credentials::CREDENTIAL_CAP;
 use kubeclaw_broker::{Catalog, Destination};
 use kubeclaw_policy::{PermissionSet, Verb};
 use kubeclaw_proto::GATEWAY_CATALOG_ID;
-use kubeclaw_store::registry::{GroupsForm, IdentityClaimsDecl, Uses, WorkloadDecl};
+use kubeclaw_store::registry::{CapabilityManifest, GroupsForm, IdentityClaimsDecl, Upstream, Uses, WorkloadDecl};
 
 /// Names/types reserved for the coordinator's own namespace. Ruling
 /// (docs/plans/2026-09-24-v2-registry-manifests.md): the manifest name
@@ -705,6 +705,115 @@ pub fn endpoint_warnings(endpoint: &str) -> Vec<String> {
         ],
         _ => Vec::new(),
     }
+}
+
+/// The kind word in "is a <kind> entry" for the refusal of a non-`Host` catalog entry.
+fn destination_kind(d: &Destination) -> &'static str {
+    match d {
+        Destination::Host { .. } => "host",
+        Destination::Range { .. } => "range",
+        Destination::Tunnel { .. } => "tunnel",
+        Destination::Verify { .. } => "verify",
+        Destination::Public { .. } => "public",
+        Destination::Tcp { .. } => "tcp",
+    }
+}
+
+/// Admin PUT checks for `upstream` (docs/specs/2026-11-09-v2-capability-upstream.md section 4): the FIRST problem, in the spec's
+/// order, or `None`. `None` also when the manifest declares no `upstream`. The endpoint must name exactly the catalog Host entry's
+/// scheme, host and port (port defaulting by scheme), so the broker route `<entry>/<endpoint path>` reaches the server the
+/// endpoint names and the stamped credential can only go where the operator pointed it.
+pub fn upstream_errors(manifest: &CapabilityManifest, catalog: &Catalog) -> Option<String> {
+    let up = manifest.upstream.as_ref()?;
+    let id = &up.credential;
+    let Some(entry) = catalog.entries.iter().find(|e| &e.id == id) else {
+        return Some(format!("upstream credential {id} is not in the broker catalog"));
+    };
+    let Destination::Host { host, port } = &entry.destination else {
+        return Some(format!(
+            "upstream credential {id} is a {} entry; upstream needs a host entry",
+            destination_kind(&entry.destination)
+        ));
+    };
+    let Ok(url) = reqwest::Url::parse(&manifest.endpoint) else {
+        return Some("endpoint is not a valid URL".to_string());
+    };
+    let (e_scheme, e_host, e_port) = (
+        url.scheme(),
+        url.host_str().unwrap_or(""),
+        url.port_or_known_default().unwrap_or(0),
+    );
+    let entry_scheme = entry.scheme.to_string();
+    if e_scheme != entry_scheme || !e_host.eq_ignore_ascii_case(host) || e_port != *port {
+        return Some(format!(
+            "endpoint {e_scheme}://{e_host}:{e_port} does not match upstream credential {id} ({entry_scheme}://{host}:{port})"
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Some("endpoint must not contain userinfo".to_string());
+    }
+    if url.fragment().is_some() {
+        return Some("endpoint must not contain a fragment".to_string());
+    }
+    let companions: [(&str, bool); 6] = [
+        ("hooks", !manifest.hooks.is_empty()),
+        ("user_credentials", !manifest.user_credentials.is_empty()),
+        ("credentials", !manifest.credentials.is_empty()),
+        ("uses", !manifest.uses.is_empty()),
+        ("identity_claims", manifest.identity_claims.is_some()),
+        ("workload", manifest.workload.is_some()),
+    ];
+    companions
+        .iter()
+        .find(|(_, present)| *present)
+        .map(|(field, _)| format!("upstream cannot be combined with {field}"))
+}
+
+fn is_dns_label_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 63
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+        && b[0] != b'-'
+        && b[b.len() - 1] != b'-'
+}
+
+/// A host the coordinator reaches as an in-cluster Service: `<svc>.<ns>.svc.cluster.local`, `<svc>.<ns>.svc`, `<svc>.<ns>` or one DNS label.
+fn is_cluster_service_name(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    match labels.as_slice() {
+        [one] => is_dns_label_name(one),
+        [a, b] => is_dns_label_name(a) && is_dns_label_name(b),
+        [a, b, "svc"] => is_dns_label_name(a) && is_dns_label_name(b),
+        _ => kubeclaw_broker::cluster_local_service_parts(host).is_some(),
+    }
+}
+
+/// The warning for a capability with neither `workload` nor `upstream` whose endpoint host is not a cluster service name or is an
+/// IP literal: the coordinator sends it the KubeClaw identity token. A warning, not a refusal (existing deployments). An
+/// unparsable URL is `endpoint_errors`' business.
+pub fn external_endpoint_warnings(
+    endpoint: &str,
+    workload: Option<&WorkloadDecl>,
+    upstream: Option<&Upstream>,
+) -> Vec<String> {
+    if workload.is_some() || upstream.is_some() {
+        return Vec::new();
+    }
+    let Ok(url) = reqwest::Url::parse(endpoint) else {
+        return Vec::new();
+    };
+    let Some(host) = url.host_str() else {
+        return Vec::new();
+    };
+    // `domain()` is None for an IP literal (IPv4 or bracketed IPv6), which is never a cluster service name.
+    let cluster = url.domain().is_some_and(is_cluster_service_name);
+    if cluster {
+        return Vec::new();
+    }
+    vec![format!(
+        "endpoint host {host} is not a cluster service name: the KubeClaw identity token for this capability is sent to it; register a third-party server with upstream"
+    )]
 }
 
 /// G6a SD8: a put never re-enables a principal; a `disabled` one (e.g. retired by an earlier capability delete) is
@@ -1565,6 +1674,152 @@ mod tests {
                 "{name:?}"
             );
         }
+    }
+
+    fn upstream_catalog() -> Catalog {
+        serde_json::from_value(serde_json::json!({ "entries": [
+            {"id": "mcp-static", "host": "mcp.example.com", "port": 443, "scheme": "https", "position": "header", "base_url_envs": {},
+             "credential_ref": {"kind": "Secret", "name": "broker-credentials", "key": "mcp-static-token"}},
+            {"id": "mcp-pass", "host": "mcp.example.com", "port": 443, "scheme": "https", "position": "header", "base_url_envs": {}},
+            {"id": "mcp-plain", "host": "plain.example.com", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": {}},
+            {"id": "rng", "cidr": "10.0.0.0/8", "ports": [80]},
+            {"id": "tun", "tunnel_host": "tcp-echo", "tunnel_port": 9000},
+            {"id": "ver", "algorithm": "hmac_sha256", "credential_ref": {"kind": "Secret", "name": "s", "key": "k"}},
+            {"id": "pub", "public": {"any_public": true}},
+            {"id": "tcpe", "tcp": {"hosts": ["x.example"], "ports": [25]}}
+        ]})).expect("test catalog")
+    }
+
+    fn up_manifest(endpoint: &str, credential: Option<&str>) -> CapabilityManifest {
+        CapabilityManifest {
+            upstream: credential.map(|c| kubeclaw_store::registry::Upstream { credential: c.to_string() }),
+            parallel_tools: Vec::new(),
+            approval_tools: Vec::new(),
+            uses: Default::default(),
+            name: "mcpx".into(),
+            image: format!("ghcr.io/kubeclaw/mcpx@sha256:{}", "0".repeat(64)),
+            endpoint: endpoint.into(),
+            credentials: vec![],
+            user_credentials: vec![],
+            hooks: vec![],
+            hook_config: Default::default(),
+            identity_claims: None,
+            workload: None,
+        }
+    }
+
+    #[test]
+    fn upstream_errors_follow_the_spec_order_and_texts() {
+        let cat = upstream_catalog();
+        let err = |m: &CapabilityManifest| upstream_errors(m, &cat);
+        // No upstream: nothing to say. A passthrough Host entry is accepted (control for the refusals below).
+        assert_eq!(err(&up_manifest("https://anything.example/mcp", None)), None);
+        assert_eq!(err(&up_manifest("https://mcp.example.com/v1/mcp", Some("mcp-static"))), None);
+        assert_eq!(err(&up_manifest("https://mcp.example.com/mcp", Some("mcp-pass"))), None, "a passthrough Host entry is allowed");
+        // 1. unknown id
+        assert_eq!(
+            err(&up_manifest("https://mcp.example.com/mcp", Some("nope"))).as_deref(),
+            Some("upstream credential nope is not in the broker catalog")
+        );
+        // 2. each non-Host kind
+        for (id, kind) in [("rng", "range"), ("tun", "tunnel"), ("ver", "verify"), ("pub", "public"), ("tcpe", "tcp")] {
+            assert_eq!(
+                err(&up_manifest("https://mcp.example.com/mcp", Some(id))).as_deref(),
+                Some(format!("upstream credential {id} is a {kind} entry; upstream needs a host entry").as_str()),
+                "{id}"
+            );
+        }
+        // 3. scheme / host / port mismatch, default ports and host case
+        assert_eq!(
+            err(&up_manifest("http://mcp.example.com/mcp", Some("mcp-static"))).as_deref(),
+            Some("endpoint http://mcp.example.com:80 does not match upstream credential mcp-static (https://mcp.example.com:443)")
+        );
+        assert_eq!(
+            err(&up_manifest("https://other.example.com/mcp", Some("mcp-static"))).as_deref(),
+            Some("endpoint https://other.example.com:443 does not match upstream credential mcp-static (https://mcp.example.com:443)")
+        );
+        assert_eq!(
+            err(&up_manifest("https://mcp.example.com:8443/mcp", Some("mcp-static"))).as_deref(),
+            Some("endpoint https://mcp.example.com:8443 does not match upstream credential mcp-static (https://mcp.example.com:443)")
+        );
+        assert_eq!(err(&up_manifest("https://MCP.Example.COM:443/mcp", Some("mcp-static"))), None, "host case and explicit default port");
+        assert_eq!(err(&up_manifest("http://plain.example.com:8080/mcp", Some("mcp-plain"))), None);
+        // 4. userinfo (and a fragment, which the broker route can never carry)
+        assert_eq!(
+            err(&up_manifest("https://u:p@mcp.example.com/mcp", Some("mcp-static"))).as_deref(),
+            Some("endpoint must not contain userinfo")
+        );
+        assert_eq!(
+            err(&up_manifest("https://mcp.example.com/mcp#frag", Some("mcp-static"))).as_deref(),
+            Some("endpoint must not contain a fragment")
+        );
+        // The order: a mismatch is reported before userinfo.
+        assert!(err(&up_manifest("https://u:p@other.example.com/mcp", Some("mcp-static"))).unwrap().starts_with("endpoint https://other.example.com:443 does not match"));
+    }
+
+    #[test]
+    fn upstream_refuses_each_companion_field_first_offender_in_order() {
+        let cat = upstream_catalog();
+        let base = || up_manifest("https://mcp.example.com/mcp", Some("mcp-static"));
+        let msg = |m: CapabilityManifest| upstream_errors(&m, &cat).unwrap();
+        let mut m = base();
+        m.hooks = vec!["kubeclaw.on_turn_pre".into()];
+        assert_eq!(msg(m), "upstream cannot be combined with hooks");
+        let mut m = base();
+        m.user_credentials = vec!["svc".into()];
+        assert_eq!(msg(m), "upstream cannot be combined with user_credentials");
+        let mut m = base();
+        m.credentials = vec!["mcp-static".into()];
+        assert_eq!(msg(m), "upstream cannot be combined with credentials");
+        let mut m = base();
+        m.uses = serde_json::from_value(serde_json::json!({"llm": true})).unwrap();
+        assert_eq!(msg(m), "upstream cannot be combined with uses");
+        let mut m = base();
+        m.identity_claims = Some(Default::default());
+        assert_eq!(msg(m), "upstream cannot be combined with identity_claims");
+        let mut m = base();
+        m.workload = Some(WorkloadDecl { namespace: "ns".into(), service_account: "sa".into() });
+        assert_eq!(msg(m), "upstream cannot be combined with workload");
+        // First offender wins when several are present.
+        let mut m = base();
+        m.workload = Some(WorkloadDecl { namespace: "ns".into(), service_account: "sa".into() });
+        m.hooks = vec!["kubeclaw.on_turn_pre".into()];
+        assert_eq!(msg(m), "upstream cannot be combined with hooks");
+        assert_eq!(upstream_errors(&base(), &cat), None, "control: the clean manifest passes");
+    }
+
+    #[test]
+    fn external_endpoint_warnings_flag_only_non_cluster_hosts_without_workload_or_upstream() {
+        let up = kubeclaw_store::registry::Upstream { credential: "mcp-static".into() };
+        let wl = WorkloadDecl { namespace: "ns".into(), service_account: "sa".into() };
+        let warn = |e: &str| external_endpoint_warnings(e, None, None);
+        for ok in [
+            "http://a.b.svc.cluster.local:8080/mcp",
+            "http://a.b.svc/mcp",
+            "http://a.b/mcp",
+            "http://echo:8080/mcp",
+            "https://capability-echo/mcp",
+            // Accepted limit (spec D8 as written): two labels read as `<svc>.<ns>`, so an ordinary two-label public name draws no warning.
+            "https://example.com/mcp",
+        ] {
+            assert!(warn(ok).is_empty(), "{ok}");
+        }
+        for (bad, host) in [
+            ("https://mcp.example.com/mcp", "mcp.example.com"),
+            ("http://10.0.0.5:8080/mcp", "10.0.0.5"),
+            ("http://[::1]:8080/mcp", "[::1]"),
+            ("http://a.b.svc.cluster.local.evil.example/mcp", "a.b.svc.cluster.local.evil.example"),
+            ("http://a.b.c/mcp", "a.b.c"),
+        ] {
+            assert_eq!(
+                warn(bad),
+                vec![format!("endpoint host {host} is not a cluster service name: the KubeClaw identity token for this capability is sent to it; register a third-party server with upstream")],
+                "{bad}"
+            );
+        }
+        assert!(external_endpoint_warnings("https://mcp.example.com/mcp", Some(&wl), None).is_empty(), "workload: endpoint_errors owns the host");
+        assert!(external_endpoint_warnings("https://mcp.example.com/mcp", None, Some(&up)).is_empty(), "upstream: routed through the broker");
+        assert!(warn("not a url").is_empty(), "an unparsable URL is endpoint_errors' business");
     }
 
     #[test]
