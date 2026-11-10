@@ -127,6 +127,8 @@ fn changelog_state_and_scenario_gaps_record_the_feature() {
             "a pinned-tool gateway call refused `tool_pin_unverified` still spent its quota unit",
             "the surface reflects a PUT only after the next probe", "a tools-only PUT resets health",
             "Follow-ups: deny-list", "description size cap",
+            "another coordinator replica may write a surface judged under the previous policy", "a later listing that restores it re-audits once",
+            "Upgrade note: register `tools` only after every coordinator replica runs this release",
         ],
     );
     let gaps = read_norm("docs/scenario-gaps.md");
@@ -187,6 +189,8 @@ fn the_accepted_limits_are_stated_in_the_guide_and_the_admin_api() {
         ("quota before verification", "quota is taken before verification"),
         ("audit write loss", "that audit is lost"),
         ("collisions not shown", "not shown in the admin view"),
+        ("replica writes under the previous policy", "another coordinator replica may write a surface judged under the previous policy"),
+        ("partial listing re-audit", "a later listing that restores it re-audits once"),
     ] {
         assert!(s.contains(phrase), "guide 5k-2 limit `{name}` missing: {phrase}");
         assert!(admin.contains(phrase), "ADMIN-API.md limit `{name}` missing: {phrase}");

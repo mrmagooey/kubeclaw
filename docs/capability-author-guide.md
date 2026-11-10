@@ -1664,6 +1664,8 @@ this release, because an older replica ignores the stored member and would offer
 - A `tool_pin_unverified` refusal still consumes one unit of quota, because quota is taken before verification.
 - If writing the drift audit row fails after the surface is stored, that audit is lost (failures only log).
 - Collisions between capabilities are not shown in the admin view; `reserved_name` entries are.
+- During a rolling upgrade or with several coordinator replicas, another coordinator replica may write a surface judged under the previous policy for up to one probe interval after a PUT, which can cause one spurious drift audit.
+- A partial listing that drops a still-wrong pinned tool and a later listing that restores it re-audits once.
 
 ## 5l. Conformance suite
 
