@@ -3,6 +3,7 @@
 442.00 background_jobs 9
 330.00 capability_composition 27
 319.00 guard_hooks 8
+314.41 capability_tools 4
 310.00 identity 6
 295.00 task_complete_hook 9
 286.00 task_progress_output 6
