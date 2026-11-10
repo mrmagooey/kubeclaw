@@ -103,6 +103,9 @@ async fn generic_plan(pool: &PgPool, sql: &str, execute_args: &str) -> String {
         .fetch_all(&mut *c)
         .await
         .unwrap();
+    // Leave the pooled connection as found.
+    c.execute("DEALLOCATE p").await.unwrap();
+    c.execute("RESET plan_cache_mode").await.unwrap();
     rows.join("\n")
 }
 
@@ -110,7 +113,7 @@ async fn generic_plan(pool: &PgPool, sql: &str, execute_args: &str) -> String {
 async fn a_generic_plan_for_the_resource_filter_uses_the_index_but_the_old_shape_does_not() {
     let (pool, _c) = test_pool().await;
     let p = user(&pool, "bulk").await;
-    sqlx::query("INSERT INTO authz_audit (principal, verb, resource, verdict, reason) SELECT $1, 'invoke', 'bulk', 'allow', 'r' FROM generate_series(1, 20000)")
+    sqlx::query("INSERT INTO authz_audit (principal, verb, resource, verdict, reason) SELECT $1, 'invoke', 'bulk' || (g % 200), 'allow', 'r' FROM generate_series(1, 20000) g")
         .bind(p).execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO authz_audit (principal, verb, resource, verdict, reason) SELECT $1, 'invoke', 'rare', 'allow', 'r' FROM generate_series(1, 10)")
         .bind(p).execute(&pool).await.unwrap();
