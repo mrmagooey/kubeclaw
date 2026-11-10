@@ -40,7 +40,7 @@ fn the_reply_hook_section_documents_the_member_the_payload_the_budget_and_the_ve
         "guide 5n-2",
         &s,
         &[
-            "`include_rich`", "`rich`", "`source`", "`\"tool\"`", "`\"task\"`", "`mimeType`", "`sha256`", "lowercase hex", "standard base64",
+            "sets `include_rich: true` on its `hook_config` entry", "Its arguments then gain a `rich` member", "`source`", "`\"tool\"`", "`\"task\"`", "`mimeType`", "`sha256`", "lowercase hex", "standard base64",
             "`data_omitted: true`", "both arrays", "bound task files, then tool attachments, then links", "not the position on the delivered message",
             "superset", "4 MiB", "64 KiB", "three quarters", "the walk continues", "A partial item is never sent",
             "_meta[\"kubeclaw/drop_rich\"]", "accepted from any reply guard", FIXED, "`reply_rich_dropped`", "one row per guard that set `drop_rich`",
@@ -65,13 +65,13 @@ fn the_capability_server_guide_lists_the_member_the_argument_and_drop_rich() {
 #[test]
 fn the_mandatory_section_and_install_guide_recommend_include_rich() {
     let m = section(MANDATORY_HEADING);
-    assert_mentions("guide 5n-4", &m, &["`include_rich`", "attachments and links", "unreviewed", MANDATORY]);
+    assert_mentions("guide 5n-4", &m, &["Set `include_rich` to `true` so the guard also reviews attachments and links", "unreviewed", MANDATORY]);
     let install = read_norm("docs/INSTALL.md");
     assert_mentions(
         "INSTALL.md",
         &install,
         &[
-            "\"include_rich\": true", "unreviewed by design", "admin registry hook include_rich widened", "`rich`", "drop_rich",
+            "\"include_rich\": true", "unreviewed by design", "admin registry hook include_rich widened", "(it then receives `rich`;", "a guard may answer `_meta[\"kubeclaw/drop_rich\"]: true` to deliver the text",
             "hook_config: {\"kubeclaw.on_turn_reply\": {\"scope\": \"all\", \"on_error\": \"closed\", \"include_rich\": true, \"budget_secs\": 10}}",
         ],
     );

@@ -656,8 +656,10 @@ fn an_include_rich_guard_sees_the_link_and_drop_rich_delivers_the_text_without_r
     ensure!(only_done(&events), "{events:?}");
     ensure!(rich_counts(&events[0]) == (1, 1), "both are delivered without include_rich: {events:?}");
     ensure!(events[0]["consulted_links"][0]["uri"] == "https://example.com/source", "{events:?}");
-    ensure!(guard_audit_total(hw)? == 0, "a pass writes nothing");
-    ensure!(attachment_links(&ctl)? == "1", "control: the delivered attachment is stored and linked");
+    ensure!(guard_audit_total(hw)? == 0, "a pass writes nothing: {events:?}");
+    ensure!(attachment_links(&ctl)? == "1", "control: the delivered attachment is stored and linked: {events:?}");
+    let control_text = events[0]["text"].as_str().unwrap_or("").to_string();
+    ensure!(!control_text.is_empty(), "control: the model's text: {events:?}");
 
     // opted in: echo sees the link, answers drop_rich
     admin_put(
@@ -668,15 +670,14 @@ fn an_include_rich_guard_sees_the_link_and_drop_rich_delivers_the_text_without_r
     let (hw, conv) = (audit_high_water()?, unique("hx-rich-drop"));
     let events = sse(&adapter, &conv, IMAGE_AND_LINK)?;
     ensure!(only_done(&events), "{events:?}");
-    let shown = events[0]["text"].as_str().unwrap_or("");
     ensure!(
-        !shown.is_empty() && !shown.contains("attachments and links withheld"),
-        "the model's own text is delivered unchanged: {events:?}"
+        events[0]["text"].as_str() == Some(control_text.as_str()),
+        "the model's own text is delivered unchanged (equal to the control turn's): {events:?}"
     );
     ensure!(rich_counts(&events[0]) == (0, 0), "no attachment and no link: {events:?}");
-    ensure!(attachment_links(&conv)? == "0", "the staged attachment was never stored");
-    ensure!(audit_count(hw, "reply_rich_dropped", "allow")? == 1, "one allow row");
-    ensure!(guard_audit_total(hw)? == 1, "and nothing else");
+    ensure!(attachment_links(&conv)? == "0", "the staged attachment was never stored: {events:?}");
+    ensure!(audit_count(hw, "reply_rich_dropped", "allow")? == 1, "one allow row: {events:?}");
+    ensure!(guard_audit_total(hw)? == 1, "and nothing else: {events:?}");
     Ok(())
 }
 
@@ -703,8 +704,8 @@ fn an_include_rich_guard_sees_the_image_bytes_and_denies_while_a_guard_without_i
         "the guard saw the bytes and denied: {events:?}"
     );
     ensure!(rich_counts(&events[0]) == (0, 0), "{events:?}");
-    ensure!(attachment_links(&conv)? == "0", "a denied attachment is never stored");
-    ensure!(audit_count(hw, "reply_denied", "deny")? == 1);
+    ensure!(attachment_links(&conv)? == "0", "a denied attachment is never stored: {events:?}");
+    ensure!(audit_count(hw, "reply_denied", "deny")? == 1, "{events:?}");
 
     // control: the same turn with a guard that did not opt in delivers the image
     admin_put(
@@ -720,7 +721,7 @@ fn an_include_rich_guard_sees_the_image_bytes_and_denies_while_a_guard_without_i
         events[0]["text"].as_str().is_some_and(|t| t.contains("[user-facing attachment: image/png, 70 bytes]")),
         "{events:?}"
     );
-    ensure!(attachment_links(&conv)? == "1");
-    ensure!(guard_audit_total(hw)? == 0);
+    ensure!(attachment_links(&conv)? == "1", "{events:?}");
+    ensure!(guard_audit_total(hw)? == 0, "{events:?}");
     Ok(())
 }

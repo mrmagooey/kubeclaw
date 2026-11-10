@@ -2329,6 +2329,36 @@ async fn drop_rich_on_a_rich_only_reply_delivers_the_fixed_text() {
 }
 
 #[tokio::test]
+async fn on_turn_post_receives_the_delivered_text_after_a_drop_rich() {
+    let flag = Some(json!({"kubeclaw/drop_rich": true}));
+    let spec = || {
+        [GuardSpec {
+            name: "ga",
+            hooks: &[REPLY, POST],
+            hook_config: json!({REPLY: {"include_rich": true}, POST: {"include_text": true}}),
+            granted: true,
+        }]
+    };
+    let post_reply = |w: &W| {
+        let sent = args_to(w, &ep("ga"));
+        assert_eq!(sent.len(), 2, "one reply call and one post call: {sent:?}");
+        sent[1]["reply"].clone()
+    };
+    let answer = |c: FakeCapability| {
+        c.with_endpoint_answer(&ep("ga"), REPLY, ok(json!([])), flag.clone())
+            .with_endpoint_answer(&ep("ga"), POST, ok(json!([])), None)
+    };
+    // a reply with text: the model text is what was delivered, and what the post hook sees
+    let w = rich_case(&spec(), image_and_link(), standard_script(), answer).await;
+    assert_eq!(w.sink.last_end().0, BOTH);
+    assert_eq!(post_reply(&w), json!(BOTH), "on_turn_post.reply is the delivered model text");
+    // a rich-only reply: the fixed text
+    let w = rich_case(&spec(), image_and_link(), rich_only_script(), answer).await;
+    assert_eq!(w.sink.last_end().0, "ga: attachments and links withheld");
+    assert_eq!(post_reply(&w), json!("ga: attachments and links withheld"), "on_turn_post.reply is the fixed text");
+}
+
+#[tokio::test]
 async fn drop_rich_ranks_below_replace_and_closed_failure_and_two_droppers_name_the_first() {
     let flag = || Some(json!({"kubeclaw/drop_rich": true}));
     let ga_flag = |c: FakeCapability| c.with_endpoint_answer(&ep("ga"), REPLY, ok(json!([])), flag());

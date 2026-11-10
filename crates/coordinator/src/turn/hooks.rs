@@ -1003,6 +1003,7 @@ pub enum ReplyVerdict {
 }
 
 /// Combines the `on_turn_reply` records (given in capability-name order), for a turn that HAS rich output. See [`combine_reply_for`].
+#[cfg(test)]
 pub fn combine_reply(records: &[HookRecord]) -> (ReplyVerdict, Vec<GuardAudit>) {
     combine_reply_for(records, true)
 }

@@ -140,6 +140,7 @@ These recur across scenarios and are the strongest candidates for core work.
 ### 5. Safety review stage on all chat output
 
 - **Path today:** a capability serving `kubeclaw.on_turn_reply` can deny or replace the whole reply before delivery.
+  A guard can opt in to `include_rich` to review attachments and links and answer `drop_rich` to deliver the text without them.
   Covered turns stream no chunks; fail-closed by default; covers inbound, scheduled and task-result turns; tool results
   are separately guarded by `on_tool_result`; audited as `guard:<cap>` rows.
 - **Interface gaps:**
