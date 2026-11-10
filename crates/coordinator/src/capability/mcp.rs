@@ -12,7 +12,7 @@
 
 use super::{
     broker_url, classify_status, delegation_ttl, CallContext, CallOutcome, CallResult,
-    CapabilityClient, CapabilityError, ErrorClass, McpTarget, McpTool, UserCredentialToken,
+    CapabilityClient, CapabilityError, ErrorClass, ListReport, McpTarget, McpTool, UserCredentialToken,
     MAX_RESPONSE_BYTES, USER_CREDENTIALS_HEADER,
 };
 use async_trait::async_trait;
@@ -792,6 +792,10 @@ fn decode_sse_response(body: &str, id: u64) -> anyhow::Result<serde_json::Value>
 
 impl HttpMcpClient {
     async fn list_tools_route(&self, route: &Route, token: &str) -> anyhow::Result<Vec<McpTool>> {
+        self.list_report_route(route, token).await.map(|r| r.tools)
+    }
+
+    async fn list_report_route(&self, route: &Route, token: &str) -> anyhow::Result<ListReport> {
         let endpoint = route.label();
         let started = tokio::time::Instant::now();
         let session = self.initialize(route, token).await?;
@@ -821,7 +825,7 @@ impl HttpMcpClient {
                 let remaining = LIST_TOOLS_DEADLINE.saturating_sub(started.elapsed());
                 if remaining.is_zero() {
                     tracing::warn!(%endpoint, page, "tools/list deadline reached; using the tools gathered so far");
-                    return Ok(out);
+                    return Ok(ListReport { tools: out, complete: false });
                 }
                 match tokio::time::timeout(
                     remaining,
@@ -840,7 +844,7 @@ impl HttpMcpClient {
                     Ok(r) => r,
                     Err(_) => {
                         tracing::warn!(%endpoint, page, "tools/list deadline reached; using the tools gathered so far");
-                        return Ok(out);
+                        return Ok(ListReport { tools: out, complete: false });
                     }
                 }
             };
@@ -848,7 +852,7 @@ impl HttpMcpClient {
                 Ok(r) => r,
                 Err(e) if page > 1 => {
                     tracing::warn!(%endpoint, page, error = ?e, "tools/list page failed; using the tools gathered so far");
-                    return Ok(out);
+                    return Ok(ListReport { tools: out, complete: false });
                 }
                 Err(e) => return Err(e),
             };
@@ -856,7 +860,7 @@ impl HttpMcpClient {
             let Some(tools) = result.get("tools").and_then(|v| v.as_array()) else {
                 if page > 1 {
                     tracing::warn!(%endpoint, page, "tools/list page is missing a 'tools' array; using the tools gathered so far");
-                    return Ok(out);
+                    return Ok(ListReport { tools: out, complete: false });
                 }
                 return Err(invalid(format!(
                     "tools/list result at {endpoint} is missing a 'tools' array"
@@ -871,7 +875,7 @@ impl HttpMcpClient {
                 // Checked before pushing, so exactly the cap with nothing more to come is not a truncation.
                 if out.len() >= MAX_TOOLS_PER_CAPABILITY {
                     tracing::warn!(%endpoint, max = MAX_TOOLS_PER_CAPABILITY, "tools/list reached the per-capability tool cap; using the tools gathered so far");
-                    return Ok(out);
+                    return Ok(ListReport { tools: out, complete: false });
                 }
                 let description = t
                     .get("description")
@@ -891,12 +895,12 @@ impl HttpMcpClient {
 
             // The cursor value is server-controlled (up to MAX_RESPONSE_BYTES), so it is never logged.
             match result.get("nextCursor") {
-                None | Some(serde_json::Value::Null) => return Ok(out),
-                Some(serde_json::Value::String(c)) if c.is_empty() => return Ok(out),
+                None | Some(serde_json::Value::Null) => return Ok(ListReport { tools: out, complete: true }),
+                Some(serde_json::Value::String(c)) if c.is_empty() => return Ok(ListReport { tools: out, complete: true }),
                 Some(serde_json::Value::String(next)) => {
                     if !seen_cursors.insert(next.clone()) {
                         tracing::warn!(%endpoint, cursor_len = next.len(), "tools/list repeated a cursor; using the tools gathered so far");
-                        return Ok(out);
+                        return Ok(ListReport { tools: out, complete: false });
                     }
                     if page == MAX_LIST_PAGES {
                         tracing::warn!(%endpoint, pages = MAX_LIST_PAGES, "tools/list still had more pages at the page cap; using the tools gathered so far");
@@ -905,11 +909,11 @@ impl HttpMcpClient {
                 }
                 Some(_) => {
                     tracing::warn!(%endpoint, "tools/list nextCursor is not a string; using the tools gathered so far");
-                    return Ok(out);
+                    return Ok(ListReport { tools: out, complete: false });
                 }
             }
         }
-        Ok(out)
+        Ok(ListReport { tools: out, complete: false })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1002,6 +1006,10 @@ impl CapabilityClient for HttpMcpClient {
 
     async fn list_tools_at(&self, target: &McpTarget, token: &str) -> anyhow::Result<Vec<McpTool>> {
         self.list_tools_route(&Route::from(target), token).await
+    }
+
+    async fn list_tools_report_at(&self, target: &McpTarget, token: &str) -> anyhow::Result<ListReport> {
+        self.list_report_route(&Route::from(target), token).await
     }
 
     #[allow(clippy::too_many_arguments)]
