@@ -18,9 +18,11 @@ use kubeclaw_coordinator::turn::control::{
     Admission, Canceller, Entered, Owner, SlotKey, TurnControl,
 };
 use kubeclaw_coordinator::turn::hooks::{
-    reply_hooks_in_scope, run_turn_reply_hooks, turn_reply_args, GuardAuthz, ReplyPlan,
-    ReplyVerdict, MAX_INLINE_CONTENT_BYTES,
+    reply_hooks_in_scope, run_turn_reply_hooks, run_turn_reply_hooks_rich, turn_reply_args,
+    GuardAuthz, ReplyPlan, ReplyRich, ReplyVerdict, MAX_INLINE_CONTENT_BYTES,
 };
+use kubeclaw_coordinator::turn::reply_rich::RichReview;
+use kubeclaw_coordinator::turn::rich::{normalize_tool_content, TurnRichState};
 use kubeclaw_coordinator::turn::{
     run_turn, OutboundRich, OutboundSink, TurnContext, TurnDeps, TurnKind,
 };
@@ -2122,4 +2124,325 @@ async fn an_all_reply_guard_with_uses_gets_a_service_delegation() {
     let d = w.cap.calls_with_delegation().into_iter().find(|((e, _, t), _)| e == &ep("ga") && t == REPLY).and_then(|(_, d)| d).expect("a delegation");
     let c = w.deps.keyring.as_ref().unwrap().verify_delegation(&d).unwrap();
     assert_eq!((c.mode, c.sub.as_str()), (DelegationMode::Service, svc.0.to_string().as_str()));
+}
+
+// ------------------------------------------------------------------ rich output (docs/specs/2026-11-10-v2-reply-guard-rich.md)
+
+/// One covered turn like `covered_case`, with a caller-supplied tool result and script.
+async fn rich_case(
+    guards: &[GuardSpec],
+    content: Value,
+    script: Vec<Vec<StreamEvent>>,
+    edit: impl FnOnce(FakeCapability) -> FakeCapability,
+) -> W {
+    let cap = edit(FakeCapability::new(
+        vec![peek_tool()],
+        HashMap::from([("peek".to_string(), ok(content))]),
+    ));
+    let w = world(script, guards, cap).await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    w
+}
+
+fn image_and_link() -> Value {
+    json!([{"type": "text", "text": "see attached"},
+        {"type": "image", "data": b64(PNG), "mimeType": "image/png", "annotations": {"audience": ["user"]}},
+        {"type": "resource_link", "uri": "https://example.com/a", "title": "A"}])
+}
+fn standard_script() -> Vec<Vec<StreamEvent>> {
+    vec![text_then_call("ORIGINAL-EARLY ", "c1"), say_text("ORIGINAL-LATE"), done()]
+}
+/// A reply with no text of its own: the model only calls the tool, then says nothing.
+fn rich_only_script() -> Vec<Vec<StreamEvent>> {
+    let call_only = vec![
+        StreamEvent::ToolCall { id: "c1".into(), name: "mail__peek".into(), arguments: json!({}) },
+        StreamEvent::End { stop_reason: "tool_use".into() },
+    ];
+    vec![call_only, end_only(), done()]
+}
+fn png_sha() -> String {
+    use sha2::Digest;
+    format!("{:x}", sha2::Sha256::digest(PNG))
+}
+fn rich_json() -> Value {
+    json!({"attachments": [{"source": "tool", "mimeType": "image/png", "size": PNG.len(), "sha256": png_sha(), "data": b64(PNG)}],
+           "links": [{"uri": "https://example.com/a", "title": "A"}]})
+}
+const BOTH: &str = "ORIGINAL-EARLY ORIGINAL-LATE";
+fn pass(c: FakeCapability, name: &str) -> FakeCapability {
+    c.with_endpoint_answer(&ep(name), REPLY, ok(json!([])), None)
+}
+async fn blob_count(w: &W) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM blob").fetch_one(&w.pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn an_include_rich_guard_receives_the_image_and_the_link_and_a_pass_delivers_both() {
+    let w = rich_case(&[guard("ga", json!({"include_rich": true}))], image_and_link(), standard_script(), |c| pass(c, "ga")).await;
+    let sent = args_to(&w, &ep("ga"));
+    assert_eq!(sent, vec![json!({"turn_kind": "inbound", "reply": BOTH, "rich": rich_json()})]);
+    let (shown, error, code, rich) = w.sink.last_end();
+    assert_eq!((shown.as_str(), error, code), (BOTH, None, None));
+    assert_eq!((rich.attachments.len(), rich.consulted_links.len()), (1, 1), "a pass keeps the rich output");
+    assert_eq!(blob_count(&w).await, 1, "and stores the delivery");
+    assert!(guard_audit(&w).await.is_empty(), "pass writes nothing");
+}
+
+#[tokio::test]
+async fn deny_and_replace_drop_rich_output_for_an_include_rich_guard() {
+    let cases = [
+        (json!({"kubeclaw/verdict": "deny", "kubeclaw/user_message": "no"}), json!([]), "ga: no"),
+        (json!({"kubeclaw/verdict": "replace"}), text("[safe]"), "[safe]"),
+    ];
+    for (meta, content, want) in cases {
+        let w = rich_case(&[guard("ga", json!({"include_rich": true}))], image_and_link(), standard_script(), |c| {
+            c.with_endpoint_answer(&ep("ga"), REPLY, ok(content.clone()), Some(meta.clone()))
+        })
+        .await;
+        assert_eq!(args_to(&w, &ep("ga"))[0]["rich"], rich_json(), "control: the guard really received the view: {meta}");
+        let (shown, _, _, rich) = w.sink.last_end();
+        assert_eq!(shown, want);
+        assert!(rich.attachments.is_empty() && rich.consulted_links.is_empty(), "{meta}");
+        assert_eq!(blob_count(&w).await, 0, "staged attachments were never stored");
+    }
+}
+
+#[tokio::test]
+async fn a_guard_without_include_rich_gets_todays_payload_and_text_only_turns_get_no_rich() {
+    let w = rich_case(
+        &[guard("ga", json!({})), guard("gb", json!({"include_rich": false, "include_text": true}))],
+        image_and_link(),
+        standard_script(),
+        |c| pass(pass(c, "ga"), "gb"),
+    )
+    .await;
+    assert_eq!(args_to(&w, &ep("ga")), vec![json!({"turn_kind": "inbound", "reply": BOTH})], "no rich key at all");
+    assert_eq!(args_to(&w, &ep("gb")), vec![json!({"turn_kind": "inbound", "reply": BOTH, "text": "go"})]);
+    assert_eq!(w.sink.last_end().3.attachments.len(), 1, "their pass still delivers rich output unreviewed, by design");
+    // an opted-in guard on a text-only turn gets exactly today's payload
+    let w = world(
+        vec![text_then_call("A ", "c1"), say_text("B"), done()],
+        &[guard("gc", json!({"include_rich": true}))],
+        pass(mail_cap(), "gc"),
+    )
+    .await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    assert_eq!(args_to(&w, &ep("gc")), vec![json!({"turn_kind": "inbound", "reply": "A B"})]);
+    // a rich-only reply: `reply` is "" and rich carries the content
+    let w = rich_case(&[guard("gd", json!({"include_rich": true}))], image_and_link(), rich_only_script(), |c| pass(c, "gd")).await;
+    assert_eq!(args_to(&w, &ep("gd")), vec![json!({"turn_kind": "inbound", "reply": "", "rich": rich_json()})]);
+}
+
+#[tokio::test]
+async fn two_rows_only_the_opted_in_one_receives_rich() {
+    let w = rich_case(
+        &[guard("ga", json!({"include_rich": true})), guard("gb", json!({}))],
+        image_and_link(),
+        standard_script(),
+        |c| pass(pass(c, "ga"), "gb"),
+    )
+    .await;
+    assert_eq!(args_to(&w, &ep("ga"))[0]["rich"], rich_json());
+    assert!(args_to(&w, &ep("gb"))[0].get("rich").is_none());
+    assert_eq!(args_to(&w, &ep("ga"))[0]["reply"], args_to(&w, &ep("gb"))[0]["reply"]);
+}
+
+#[tokio::test]
+async fn every_built_rich_payload_validates_against_the_args_schema() {
+    let w = rich_case(
+        &[guard("ga", json!({"include_rich": true, "include_text": true})), guard("gb", json!({"include_rich": true}))],
+        image_and_link(),
+        standard_script(),
+        |c| pass(pass(c, "ga"), "gb"),
+    )
+    .await;
+    for name in ["ga", "gb"] {
+        for payload in args_to(&w, &ep(name)) {
+            kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnTurnReplyArgs, &payload).unwrap_or_else(|e| panic!("{name}: {e:?}: {payload}"));
+            assert!(payload["rich"].is_object(), "{name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn drop_rich_delivers_the_text_without_rich_keeps_history_and_audits_allow() {
+    let flag = Some(json!({"kubeclaw/drop_rich": true}));
+    let w = rich_case(&[guard("ga", json!({"include_rich": true}))], image_and_link(), standard_script(), |c| {
+        c.with_endpoint_answer(&ep("ga"), REPLY, ok(json!([])), flag.clone())
+    })
+    .await;
+    let (shown, error, code, rich) = w.sink.last_end();
+    assert_eq!((shown.as_str(), error, code), (BOTH, None, None), "the text is delivered unchanged");
+    assert!(rich.attachments.is_empty() && rich.consulted_links.is_empty(), "no attachment and no link");
+    assert!(w.sink.chunks().is_empty(), "still a covered turn");
+    assert_eq!(blob_count(&w).await, 0, "a staged delivery is never stored");
+    let r = rows(&w, "c1").await;
+    let a = assistant_rows(&r);
+    let last: Value = serde_json::from_str(a.last().unwrap()).unwrap();
+    assert_eq!(last, json!([{"type": "text", "text": "ORIGINAL-LATE"}]), "persisted as a pass: the model's own final row");
+    assert!(a[0].contains("ORIGINAL-EARLY"), "the held earlier row is restored with its text: {a:?}");
+    let audit = guard_audit(&w).await;
+    assert_eq!(audit.len(), 1, "{audit:?}");
+    assert_eq!(
+        (audit[0].0.as_str(), audit[0].1.as_str(), audit[0].2.as_str(), audit[0].3.as_str()),
+        ("guard:ga", "invoke", "allow", "reply_rich_dropped")
+    );
+    assert_eq!((audit[0].4.as_deref(), audit[0].5.as_deref()), (Some("t-1"), Some("channel:chan-1")));
+    // the next turn's prompt holds the model's text (history is unchanged by a drop)
+    say(&w, "c1", "t-2", "next").await.unwrap();
+    let prompt = format!("{:?}", w.llm.requests().last().unwrap().messages);
+    assert!(prompt.contains("ORIGINAL-LATE"), "{prompt}");
+}
+
+#[tokio::test]
+async fn drop_rich_from_a_row_that_did_not_opt_in_still_drops() {
+    let flag = Some(json!({"kubeclaw/drop_rich": true}));
+    let w = rich_case(&[guard("ga", json!({}))], image_and_link(), standard_script(), |c| {
+        c.with_endpoint_answer(&ep("ga"), REPLY, ok(json!([])), flag.clone())
+    })
+    .await;
+    assert!(args_to(&w, &ep("ga"))[0].get("rich").is_none(), "it never saw the view");
+    let (shown, _, _, rich) = w.sink.last_end();
+    assert_eq!(shown, BOTH);
+    assert!(rich.attachments.is_empty() && rich.consulted_links.is_empty(), "the flag only narrows, so any row may set it");
+    assert_eq!(guard_audit(&w).await[0].3, "reply_rich_dropped");
+}
+
+#[tokio::test]
+async fn drop_rich_on_a_rich_only_reply_delivers_the_fixed_text() {
+    let flag = Some(json!({"kubeclaw/drop_rich": true}));
+    let w = rich_case(&[guard("ga", json!({"include_rich": true}))], image_and_link(), rich_only_script(), |c| {
+        c.with_endpoint_answer(&ep("ga"), REPLY, ok(json!([])), flag.clone())
+    })
+    .await;
+    let (shown, error, code, rich) = w.sink.last_end();
+    assert_eq!((shown.as_str(), error, code), ("ga: attachments and links withheld", None, None));
+    assert!(rich.attachments.is_empty() && rich.consulted_links.is_empty());
+    let a = assistant_rows(&rows(&w, "c1").await);
+    assert_eq!(a.last().unwrap(), "[]", "storage stays a pass: the model said nothing");
+    assert_eq!(guard_audit(&w).await.len(), 1);
+    // a turn with nothing to drop: the flag is ignored, nothing is audited
+    let w = world(vec![text_then_call("A ", "c1"), say_text("B"), done()], &[guard("gb", json!({}))], mail_cap().with_endpoint_answer(&ep("gb"), REPLY, ok(json!([])), flag.clone())).await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    assert_eq!(w.sink.last_end().0, "A B");
+    assert!(guard_audit(&w).await.is_empty(), "nothing was dropped, so nothing is audited");
+}
+
+#[tokio::test]
+async fn drop_rich_ranks_below_replace_and_closed_failure_and_two_droppers_name_the_first() {
+    let flag = || Some(json!({"kubeclaw/drop_rich": true}));
+    let ga_flag = |c: FakeCapability| c.with_endpoint_answer(&ep("ga"), REPLY, ok(json!([])), flag());
+    // replace outranks the drop; only the replace is audited
+    let w = rich_case(&[guard("ga", json!({})), guard("gb", json!({}))], image_and_link(), standard_script(), |c| {
+        ga_flag(c).with_endpoint_answer(&ep("gb"), REPLY, ok(text("[safe]")), Some(json!({"kubeclaw/verdict": "replace"})))
+    })
+    .await;
+    assert_eq!(w.sink.last_end().0, "[safe]");
+    assert_eq!(guard_audit(&w).await.iter().map(|r| r.3.as_str()).collect::<Vec<_>>(), vec!["reply_replaced"]);
+    // a deny outranks it
+    let w = rich_case(&[guard("ga", json!({})), guard("gb", json!({}))], image_and_link(), standard_script(), |c| {
+        ga_flag(c).with_endpoint_answer(&ep("gb"), REPLY, ok(json!([])), Some(json!({"kubeclaw/verdict": "deny"})))
+    })
+    .await;
+    assert_eq!(w.sink.last_end().0, "gb: reply declined");
+    // a closed failure outranks it
+    let w = rich_case(&[guard("ga", json!({})), guard("gb", json!({}))], image_and_link(), standard_script(), |c| {
+        ga_flag(c).with_endpoint_answer(&ep("gb"), REPLY, CallResult { content: json!([]), is_error: true }, None)
+    })
+    .await;
+    assert_eq!(w.sink.last_end().0, "reply withheld: guard gb unavailable");
+    // an open failure beside a dropper does not stop the drop
+    let w = rich_case(&[guard("ga", json!({})), guard("gb", json!({"on_error": "open"}))], image_and_link(), standard_script(), |c| {
+        ga_flag(c).with_endpoint_answer(&ep("gb"), REPLY, CallResult { content: json!([]), is_error: true }, None)
+    })
+    .await;
+    assert_eq!(w.sink.last_end().0, BOTH);
+    assert!(w.sink.last_end().3.attachments.is_empty());
+    // two droppers on a rich-only reply: the first in name order is named, and each writes a row
+    let w = rich_case(&[guard("ga", json!({})), guard("gb", json!({}))], image_and_link(), rich_only_script(), |c| {
+        ga_flag(c).with_endpoint_answer(&ep("gb"), REPLY, ok(json!([])), flag())
+    })
+    .await;
+    assert_eq!(w.sink.last_end().0, "ga: attachments and links withheld");
+    assert_eq!(
+        guard_audit(&w).await.iter().map(|r| (r.0.as_str(), r.3.as_str())).collect::<Vec<_>>(),
+        vec![("guard:ga", "reply_rich_dropped"), ("guard:gb", "reply_rich_dropped")]
+    );
+    // a flag that is not exactly true changes nothing: the pass delivers everything
+    for bad in [json!("true"), json!(1), json!(false)] {
+        let w = rich_case(&[guard("ga", json!({}))], image_and_link(), standard_script(), |c| {
+            c.with_endpoint_answer(&ep("ga"), REPLY, ok(json!([])), Some(json!({"kubeclaw/drop_rich": bad.clone()})))
+        })
+        .await;
+        assert_eq!(w.sink.last_end().3.attachments.len(), 1, "{bad}");
+        assert!(guard_audit(&w).await.is_empty(), "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn an_over_budget_reply_omits_every_item_and_the_row_payload_stays_under_the_ceiling() {
+    let cap = pass(mail_cap(), "ga");
+    let w = world(vec![], &[guard("ga", json!({"include_rich": true}))], cap).await;
+    let (ctx, plan) = plan_for(&w, "c1").await;
+    let png = |n: usize| {
+        let mut v = PNG.to_vec();
+        v.resize(n, 7);
+        v
+    };
+    let blocks: Vec<Value> = [100 * 1024, 1024, 100 * 1024 + 1]
+        .iter()
+        .map(|n| json!({"type": "image", "data": b64(&png(*n)), "mimeType": "image/png", "annotations": {"audience": ["user"]}}))
+        .collect();
+    let mut state = TurnRichState::default();
+    normalize_tool_content("t1", &json!({"content": blocks, "isError": false}), &mut state, true);
+    let review = RichReview::from_state(&state);
+    let reply = "x".repeat(8_283_000);
+    let v = run_turn_reply_hooks_rich(&w.deps, &ctx, &plan, turn_reply_args(TurnKind::Inbound, &reply), None, ReplyRich::Review(&review))
+        .await
+        .unwrap();
+    assert_eq!(v, ReplyVerdict::Pass);
+    let sent = args_to(&w, &ep("ga"));
+    assert_eq!(sent.len(), 1, "the row WAS called: its payload did not trip the inline ceiling");
+    assert!(serde_json::to_vec(&sent[0]).unwrap().len() <= MAX_INLINE_CONTENT_BYTES);
+    let items = sent[0]["rich"]["attachments"].as_array().unwrap();
+    let omitted: Vec<bool> = items.iter().map(|i| i.get("data_omitted") == Some(&json!(true))).collect();
+    assert_eq!(omitted, vec![true, false, true], "the walk continues past a large item to a small one that fits");
+    assert!(items[1]["data"].is_string());
+    kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnTurnReplyArgs, &sent[0]).unwrap();
+}
+
+#[tokio::test]
+async fn unavailable_rich_fails_a_closed_row_and_skips_an_open_row() {
+    let cap = pass(pass(pass(mail_cap(), "ga"), "gb"), "gc");
+    let guards = [
+        guard("ga", json!({"include_rich": true})),
+        guard("gb", json!({"include_rich": true, "on_error": "open"})),
+        guard("gc", json!({})),
+    ];
+    let w = world(vec![], &guards, cap).await;
+    let (ctx, plan) = plan_for(&w, "c1").await;
+    let v = run_turn_reply_hooks_rich(&w.deps, &ctx, &plan, turn_reply_args(TurnKind::Inbound, "R"), None, ReplyRich::Unavailable("x".into()))
+        .await
+        .unwrap();
+    assert_eq!(v, ReplyVerdict::Withheld("reply withheld: guard ga unavailable".into()), "the closed opted-in row is a Failure");
+    assert!(args_to(&w, &ep("ga")).is_empty() && args_to(&w, &ep("gb")).is_empty(), "opted-in rows are never called with a partial view");
+    assert_eq!(args_to(&w, &ep("gc")), vec![json!({"turn_kind": "inbound", "reply": "R"})], "a row that did not opt in is called as before");
+    assert_eq!(guard_audit(&w).await.iter().map(|r| (r.0.as_str(), r.3.as_str())).collect::<Vec<_>>(), vec![("guard:ga", "reply_guard_failed")]);
+    // only the open row opted in: it contributes nothing and the original reply stands
+    let cap = pass(pass(mail_cap(), "gb"), "gc");
+    let w = world(vec![], &[guard("gb", json!({"include_rich": true, "on_error": "open"})), guard("gc", json!({}))], cap).await;
+    let (ctx, plan) = plan_for(&w, "c1").await;
+    let v = run_turn_reply_hooks_rich(&w.deps, &ctx, &plan, turn_reply_args(TurnKind::Inbound, "R"), None, ReplyRich::Unavailable("x".into()))
+        .await
+        .unwrap();
+    assert_eq!(v, ReplyVerdict::Pass);
+    assert!(args_to(&w, &ep("gb")).is_empty());
+    assert!(guard_audit(&w).await.is_empty(), "an open failure writes no row");
+    // `Unreviewed` and `NoRich` never skip a row and never add rich
+    for rich in [ReplyRich::Unreviewed, ReplyRich::NoRich] {
+        let w = world(vec![], &[guard("gb", json!({"include_rich": true}))], pass(mail_cap(), "gb")).await;
+        let (ctx, plan) = plan_for(&w, "c1").await;
+        run_turn_reply_hooks_rich(&w.deps, &ctx, &plan, turn_reply_args(TurnKind::Inbound, "R"), None, rich).await.unwrap();
+        assert_eq!(args_to(&w, &ep("gb")), vec![json!({"turn_kind": "inbound", "reply": "R"})]);
+    }
 }
