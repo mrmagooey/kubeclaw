@@ -452,6 +452,8 @@ Upgrade note: register `tools` only after every coordinator replica runs this re
 
 Follow-ups: deny-list, description size cap, per-user listing views, hashing more fields (`v2` of the digest prefix with a documented migration).
 
+Gate (2026-11-10): 131/133 files, 694/2/3 ignored, 9064 s against a 9042 s baseline. Both failures passed on re-run: `admin_login` timed out reading `/admin/audit/authz?resource=admin:login` against the shared cluster's ~1.18M audit rows (`authz_audit` had no `resource` index; added as a follow-up); `graceful_shutdown` is the channel-matrix `/sync` drain again (passed 2/2 with channel-matrix scaled to 0).
+
 ### From context-window management
 18. **RESOLVED** (branch `fix/cw-followups`). A `JobRunner`/quota/
     authorization/capability `Err` out of `run_one_tool_call` mid-tool-loop
