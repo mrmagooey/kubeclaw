@@ -252,7 +252,7 @@ impl ConnectionRegistry {
             .lock()
             .unwrap()
             .get(instance_id)
-            .is_some_and(|s| Self::acks_dest(s, None).is_some())
+            .is_some_and(|s| Self::acks_dest(s, None, "").is_some())
     }
 
     /// Instances that currently have a live `acks` session.
@@ -261,7 +261,7 @@ impl ConnectionRegistry {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(_, s)| Self::acks_dest(s, None).is_some())
+            .filter(|(_, s)| Self::acks_dest(s, None, "").is_some())
             .map(|(k, _)| k.clone())
             .collect()
     }
@@ -280,9 +280,14 @@ impl ConnectionRegistry {
     }
 
     /// The live `acks` session a stored end goes to: `session` when named (it must be live and have declared `acks`),
-    /// else the most recently attached one. Callers choose: the live send prefers the originating session
-    /// (#54), redelivery names the attaching session, resends take the most recent.
-    fn acks_dest(state: &InstanceState, session: Option<SessionId>) -> Option<&LiveSession> {
+    /// else (the resend) the most recently attached one that already holds a sent-mark for `turn_id`, so a resend
+    /// goes back to the session the end was first sent to (#54), else the most recently attached. Callers choose:
+    /// the live send prefers the originating session, redelivery names the attaching session.
+    fn acks_dest<'a>(
+        state: &'a InstanceState,
+        session: Option<SessionId>,
+        turn_id: &str,
+    ) -> Option<&'a LiveSession> {
         let live = |s: &&LiveSession| !s.sender.is_closed() && !s.token.is_cancelled();
         match session {
             Some(id) => state
@@ -291,12 +296,17 @@ impl ConnectionRegistry {
                 .find(|s| s.id == id)
                 .filter(live)
                 .filter(|s| s.features.acks),
-            None => state
-                .sessions
-                .iter()
-                .rev()
-                .filter(live)
-                .find(|s| s.features.acks),
+            None => {
+                let mut acking = state.sessions.iter().rev().filter(live).filter(|s| s.features.acks);
+                let mut first = None;
+                for s in acking.by_ref() {
+                    if state.stored_sent.contains(&(turn_id.to_string(), s.id)) {
+                        return Some(s);
+                    }
+                    first.get_or_insert(s);
+                }
+                first
+            }
         }
     }
 
@@ -307,16 +317,30 @@ impl ConnectionRegistry {
         session: Option<SessionId>,
         bypass_delivered: bool,
         fire_redelivered: bool,
+        defer_to_holder: bool,
     ) -> StoredSend {
         let mut instances = self.instances.lock().unwrap();
         let Some(state) = instances.get_mut(instance_id) else {
             return StoredSend::UnknownInstance;
         };
-        let Some(dest) = Self::acks_dest(state, session) else {
+        let Some(dest) = Self::acks_dest(state, session, &end.turn_id) else {
             return StoredSend::NoAcksSession;
         };
         let (dest_id, sender, features) = (dest.id, dest.sender.clone(), dest.features);
         let key = (end.turn_id.clone(), dest_id);
+        // Another live acks session already holds this end: it is that session's to ack and the resend worker resends
+        // there, so a newly attached session is not sent a second copy.
+        if defer_to_holder {
+            let live = |s: &&LiveSession| !s.sender.is_closed() && !s.token.is_cancelled();
+            let held = state.sessions.iter().filter(live).any(|s| {
+                s.id != dest_id
+                    && s.features.acks
+                    && state.stored_sent.contains(&(end.turn_id.clone(), s.id))
+            });
+            if held {
+                return StoredSend::Deduped;
+            }
+        }
         if !bypass_delivered && state.stored_sent.contains(&key) {
             return StoredSend::Deduped;
         }
@@ -373,9 +397,9 @@ impl ConnectionRegistry {
                 .lock()
                 .unwrap()
                 .get(instance_id)
-                .is_some_and(|s| Self::acks_dest(s, Some(*id)).is_some())
+                .is_some_and(|s| Self::acks_dest(s, Some(*id), "").is_some())
         });
-        match self.send_stored(instance_id, end, pinned, false, false) {
+        match self.send_stored(instance_id, end, pinned, false, false, false) {
             StoredSend::Sent => RouteOutcome::Delivered,
             StoredSend::Deduped => RouteOutcome::Deduped,
             StoredSend::Full | StoredSend::NoAcksSession | StoredSend::UnknownInstance => {
@@ -385,20 +409,24 @@ impl ConnectionRegistry {
     }
 
     /// Redelivery of a stored end to `session` (the `acks` session that just attached or was promoted), deduplicated
-    /// against ends this process already delivered. Fires `on_redelivered`, as a redelivered buffered end always has.
+    /// against ends this process already delivered, and `Deduped` while a DIFFERENT live `acks` session already holds
+    /// the sent-mark for the turn (#54: it is that session's to ack and the resend worker resends there; once that
+    /// session is gone `session` gets it). Fires `on_redelivered`, as a redelivered buffered end always has.
     pub fn redeliver_stored_end(
         &self,
         instance_id: &str,
         session: SessionId,
         end: OutboundEnd,
     ) -> StoredSend {
-        self.send_stored(instance_id, end, Some(session), false, true)
+        self.send_stored(instance_id, end, Some(session), false, true, true)
     }
 
-    /// Resend of a stored end to the instance's most recent live `acks` session, BYPASSING the `delivered` set (the
-    /// adapter did not ack the earlier send). Fires `on_redelivered`.
+    /// Resend of a stored end, BYPASSING the `delivered` set (the adapter did not ack the earlier send): to the live
+    /// `acks` session that already holds a sent-mark for the turn (the most recent such; #54, so a resend tick before
+    /// the ack never hands the reply to another session), else to the instance's most recent live `acks` session.
+    /// Fires `on_redelivered`.
     pub fn resend_stored_end(&self, instance_id: &str, end: OutboundEnd) -> StoredSend {
-        self.send_stored(instance_id, end, None, true, true)
+        self.send_stored(instance_id, end, None, true, true, false)
     }
 
     /// Like `route_end_to` but never buffers: a durable-incapable end (no conversation to store it under) is delivered
@@ -2274,6 +2302,48 @@ mod acks_tests {
     }
 
     #[test]
+    fn a_resend_keeps_a_stored_end_on_the_session_it_was_first_sent_to() {
+        let r = ConnectionRegistry::new();
+        let (tx_a, mut rx_a) = mpsc::channel(4);
+        let (tx_b, mut rx_b) = mpsc::channel(4);
+        let (_ta, a) = r.attach_session("chan".into(), acking(), tx_a, "h".into());
+        r.attach_session("chan".into(), acking(), tx_b, "h".into());
+        assert_eq!(r.route_stored_end("chan", end("t1"), Some(a)), RouteOutcome::Delivered);
+        assert_eq!(end_turn(rx_a.try_recv().unwrap()), "t1");
+        // The resend tick fires before A's ack: it goes to A again, not to the newer B.
+        assert_eq!(r.resend_stored_end("chan", end("t1")), StoredSend::Sent);
+        assert_eq!(end_turn(rx_a.try_recv().unwrap()), "t1");
+        assert!(rx_b.try_recv().is_err(), "the resend never reaches another session");
+    }
+
+    #[test]
+    fn redelivery_to_a_new_session_is_deduped_while_another_live_session_holds_the_end() {
+        let r = ConnectionRegistry::new();
+        let (tx_a, mut rx_a) = mpsc::channel(4);
+        let (tx_b, mut rx_b) = mpsc::channel(4);
+        let (_ta, a) = r.attach_session("chan".into(), acking(), tx_a, "h".into());
+        let (_tb, b) = r.attach_session("chan".into(), acking(), tx_b, "h".into());
+        assert_eq!(r.route_stored_end("chan", end("t1"), Some(a)), RouteOutcome::Delivered);
+        assert_eq!(end_turn(rx_a.try_recv().unwrap()), "t1");
+        assert_eq!(r.redeliver_stored_end("chan", b, end("t1")), StoredSend::Deduped);
+        assert!(rx_b.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_resend_falls_back_to_the_most_recent_session_when_the_holder_is_gone() {
+        let r = ConnectionRegistry::new();
+        let (tx_a, rx_a) = mpsc::channel(4);
+        let (tx_b, mut rx_b) = mpsc::channel(4);
+        let (ta, a) = r.attach_session("chan".into(), acking(), tx_a, "h".into());
+        r.attach_session("chan".into(), acking(), tx_b, "h".into());
+        assert_eq!(r.route_stored_end("chan", end("t1"), Some(a)), RouteOutcome::Delivered);
+        r.disconnect("chan", &ta);
+        drop(rx_a);
+        assert_eq!(r.resend_stored_end("chan", end("t1")), StoredSend::Sent);
+        assert_eq!(end_turn(rx_b.try_recv().unwrap()), "t1");
+    }
+
+    #[test]
     fn a_stored_end_live_send_falls_back_when_the_originating_session_is_gone_or_plain() {
         let r = ConnectionRegistry::new();
         let (tx_a, _rx_a) = mpsc::channel(4);
@@ -2556,7 +2626,8 @@ mod acks_tests {
         let got = only_end(&mut rx_no);
         assert!(got.attachments.is_empty() && got.consulted_links.is_empty());
         assert!(got.text.starts_with("see attached\n\n"), "the note is appended: {:?}", got.text);
-        // The same stored end to a session that declared attachments and links goes out whole.
+        // A stored end to a session that declared attachments and links goes out whole (another turn: a live session
+        // holding the first one would defer redelivery of the same turn, #54).
         let (tx_yes, mut rx_yes) = mpsc::channel(4);
         let full = Features {
             attachments: true,
@@ -2564,7 +2635,7 @@ mod acks_tests {
             ..acking()
         };
         let (_t2, yes) = r.attach_session("chan".into(), full, tx_yes, "h".into());
-        assert_eq!(r.redeliver_stored_end("chan", yes, end_with_attachment("t1")), StoredSend::Sent);
+        assert_eq!(r.redeliver_stored_end("chan", yes, end_with_attachment("t2")), StoredSend::Sent);
         let got = only_end(&mut rx_yes);
         assert_eq!(got.attachments.len(), 1);
         assert_eq!(got.consulted_links.len(), 1);

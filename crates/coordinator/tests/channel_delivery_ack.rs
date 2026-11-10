@@ -606,6 +606,36 @@ async fn an_end_sent_live_to_a_session_that_dropped_unacked_is_redelivered_once_
     );
 }
 
+#[tokio::test]
+async fn a_resend_before_the_ack_goes_to_the_pinned_session_not_the_newest() {
+    let w = world().await;
+    let (_ta, a, mut rx_a) = attach(&w.registry, "chan-a", acking(), 8);
+    let (_tb, _b, mut rx_b) = attach(&w.registry, "chan-a", acking(), 8);
+    w.sink.bind_turn("t1", "chan-a");
+    w.sink.pin_turn("t1", a);
+    w.sink.send_start("t1", REF).await.unwrap();
+    assert_eq!(
+        w.sink
+            .send_end("t1", "for A", None, OutboundRich::default())
+            .await
+            .unwrap(),
+        RouteOutcome::Delivered
+    );
+    assert_eq!(drain_ends(&mut rx_a).len(), 1);
+    // A resend tick falls due before A has acked.
+    let report = kubeclaw_coordinator::channel::outbox::resend_pass(&w.pool, &w.registry, later())
+        .await
+        .unwrap();
+    assert_eq!(report.resent, 1);
+    let got = drain_ends(&mut rx_a);
+    assert_eq!(got.len(), 1, "the resend goes back to A");
+    assert_eq!(got[0].text, "for A");
+    assert!(
+        drain_ends(&mut rx_b).is_empty(),
+        "B never holds A's reply"
+    );
+}
+
 // ---------------- part two: the real gRPC service ----------------
 
 struct Server_ {
