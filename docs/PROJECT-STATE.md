@@ -414,7 +414,7 @@ Built (migration `0065_retained_attachment_text.sql`): `hook_config.retain` on `
 
 ### From approval argument ceiling, `docs/specs/2026-11-09-v2-approval-args-ceiling.md`
 
-Built: `KUBECLAW_APPROVAL_MAX_ARGS_BYTES` (default 4000, 1000 to 32768) carried by `TurnControl` to the approval gate; prompt, refusal text, typed code and audit unchanged. Accepted limits: one deployment-wide value, not per tool; a long prompt is one message the user must read through; matching the channels' delivery limits is the operator's job. Follow-ups, none built: (1) a per-tool ceiling; (2) over-ceiling arguments delivered as an attached file.
+Built: `KUBECLAW_APPROVAL_MAX_ARGS_BYTES` (default 4000, 1000 to 32768) carried by `TurnControl` to the approval gate; prompt, refusal text, typed code and audit unchanged. Accepted limits: one deployment-wide value, not per tool; a long prompt is one message the user must read through; matching the channels' delivery limits is the operator's job. Follow-ups, none built: (1) a per-tool ceiling; (2) over-ceiling arguments delivered as an attached file. Gate (2026-11-09): 126/129 files, 674/3/3 ignored; `graceful_shutdown` is the channel-matrix `/sync` drain again (passed 2/2 with channel-matrix scaled to 0), `secret_backends` failed once on "unable to retrieve container logs" under load (passed 15/15 on re-run), and `session_pin` exposed a pre-existing #54 defect (the resend worker and attach redelivery send a stored end to the newest `acks` session, not the pinned one; passed 3/3 on re-run, fixed separately on fix/resend-session-pin).
 
 ### Project-wide
 16. **There is no CI.** Every tier — unit, testcontainers, live-cluster e2e —
