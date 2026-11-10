@@ -1,8 +1,11 @@
 //! G6c: the background capability prober (docs/specs/2026-10-08-v2-capability-health.md section 7). Every tick it re-reads
 //! the manifest list and dials each capability with `initialize` + `tools/list` ONLY, carrying a probe identity token. There
-//! is no code path from here to `tools/call`: the prober holds the client as the trait object and calls `list_tools` / `list_tools_at`.
+//! is no code path from here to `tools/call`: the prober holds the client as the trait object and calls `list_tools_report_at`.
+//! A successful listing is also recorded as the capability's tool surface, and drift of pinned tools is audited
+//! (docs/specs/2026-11-09-v2-capability-tools.md section 6); the surface is advisory and never affects health or enforcement.
 use super::health::{observe, CapabilityHealth, Observation, Source};
-use super::{CapabilityClient, ErrorClass, McpTarget};
+use super::tool_policy::{build_surface, drift_events, ToolSurface};
+use super::{CapabilityClient, ErrorClass, ListReport};
 use futures::StreamExt;
 use kubeclaw_broker::shutdown::Shutdown;
 use kubeclaw_broker::KeyRing;
@@ -56,6 +59,7 @@ pub fn first_delay(cfg: &ProbeConfig, unit: f64) -> Duration {
 }
 
 async fn probe_one(
+    pool: &PgPool,
     health: &CapabilityHealth,
     client: &dyn CapabilityClient,
     keyring: &KeyRing,
@@ -86,22 +90,55 @@ async fn probe_one(
             }
         }
     };
-    // Direct keeps today's `list_tools` call EXACTLY; only a broker target uses the new surface.
-    let dial = async {
-        match &target {
-            McpTarget::Direct { endpoint } => client.list_tools(endpoint, &token).await,
-            McpTarget::Broker { .. } => client.list_tools_at(&target, &token).await,
-        }
-    };
-    let outcome = tokio::time::timeout(cfg.timeout, dial).await;
-    let observation = match outcome {
-        Ok(result) => observe(&result, Source::Probe),
+    let outcome = tokio::time::timeout(cfg.timeout, client.list_tools_report_at(&target, &token)).await;
+    let observation = match &outcome {
+        Ok(result) => observe(result, Source::Probe),
         Err(_) => Some(Observation::Failure(ErrorClass::Timeout, None)),
     };
     if let Some(obs) = observation {
         health.record(&row.name, epoch, obs);
     }
+    // The surface is the admin's view of what the server listed (spec section 6): written only on a successful listing, and only
+    // if no re-PUT bumped the epoch since the manifest row was read. It is never used for enforcement.
+    if let Ok(Ok(report)) = &outcome {
+        if health.epoch(&row.name) == epoch {
+            record_surface(pool, &row, report).await;
+        }
+    }
     true
+}
+
+/// Stores the surface and, when the row changed, audits drift of pinned tools. Failures only log: the surface is advisory.
+async fn record_surface(pool: &PgPool, row: &CapabilityRow, report: &ListReport) {
+    let surface = build_surface(&row.name, row.tools.as_ref(), &report.tools, report.complete);
+    let value = match serde_json::to_value(&surface) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(error = ?e, capability = ?row.name, "serialising the tool surface failed");
+            return;
+        }
+    };
+    let prior = match kubeclaw_store::capability_health::write_tool_surface(pool, &row.name, &value).await {
+        Ok(None) => return, // identical, or no health row yet: nothing changed
+        Ok(Some(prior)) => prior,
+        Err(e) => {
+            tracing::warn!(error = ?e, capability = ?row.name, "writing the tool surface failed");
+            return;
+        }
+    };
+    let prior: Option<ToolSurface> = prior.and_then(|v| serde_json::from_value(v).ok());
+    for d in drift_events(row.tools.as_ref(), prior.as_ref(), &surface) {
+        let reason = format!(
+            "capability.tool_drift tool={} expected={} seen={}",
+            kubeclaw_store::audit::scrub_audit_text(&d.tool, 64),
+            d.expected,
+            d.seen
+        );
+        let resource = format!("capability:{}", row.name);
+        if let Err(e) = kubeclaw_store::audit::insert_system_audit(pool, &resource, &reason, None).await {
+            tracing::warn!(error = ?e, capability = ?row.name, "writing the tool drift audit row failed");
+        }
+    }
 }
 
 /// One tick: probes every registered capability (including the ones the breaker is hiding: that is how they recover) with
@@ -117,7 +154,7 @@ pub async fn probe_once(
     // Re-read every tick: a deleted name is never probed, a re-endpointed one is picked up at once.
     let rows = kubeclaw_store::capability::load_all_capability_manifests(pool).await?;
     let probed = futures::stream::iter(rows)
-        .map(|row| probe_one(health, client, keyring, cfg, row))
+        .map(|row| probe_one(pool, health, client, keyring, cfg, row))
         .buffer_unordered(cfg.concurrency.max(1))
         .filter(|dialled| futures::future::ready(*dialled))
         .count()
