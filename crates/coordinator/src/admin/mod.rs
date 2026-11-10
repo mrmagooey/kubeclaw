@@ -60,6 +60,7 @@ mod service_principal;
 mod service_routes;
 mod service_token_routes;
 mod task_routes;
+mod tool_surface_routes;
 mod turn_routes;
 mod user_routes;
 mod validation;
@@ -577,6 +578,10 @@ fn router_routes() -> Router<Arc<AdminState>> {
             put(registry_routes::put_capability_route)
                 .get(registry_routes::get_capability_route)
                 .delete(registry_routes::delete_capability_route),
+        )
+        .route(
+            "/admin/registry/capabilities/:name/tools",
+            get(tool_surface_routes::get_capability_tools_route),
         )
         .route(
             "/admin/registry/channels",
