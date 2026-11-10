@@ -106,9 +106,7 @@ async fn warnings_come_from_the_surface_stored_before_the_put_and_a_second_put_b
         {"name": "rich", "sha256": real, "status": "dropped", "reason": "not_allowed", "description": "Rich."}
     ]});
     capability_health::write_tool_surface(&a.pool, "toolcap", &surface).await.unwrap();
-    let t = json!({"allow": ["echo", "gone"], "pins": {"echo": "a".repeat(64), "missing": "a".repeat(64)}, "descriptions": {"nope": "x"}});
-    // `pins.missing` and `descriptions.nope` are not in `allow`, which is refused; list them in allow so the PUT reaches the warnings.
-    let t = json!({"allow": ["echo", "gone", "missing", "nope"], "pins": t["pins"].clone(), "descriptions": t["descriptions"].clone()});
+    let t = json!({"allow": ["echo", "gone", "missing", "nope"], "pins": {"echo": "a".repeat(64), "missing": "a".repeat(64)}, "descriptions": {"nope": "x"}});
     let (s, body) = put(&a, "toolcap", &manifest("toolcap", Some(t.clone()))).await;
     assert_eq!(s, 200, "{body}");
     assert_eq!(
@@ -135,9 +133,20 @@ async fn warnings_come_from_the_surface_stored_before_the_put_and_a_second_put_b
 async fn a_partial_surface_produces_no_warnings() {
     let a = admin().await;
     put(&a, "toolcap", &manifest("toolcap", None)).await;
+    let tools = Some(json!({"allow": ["gone"]}));
+    // Positive control: the same PUT against a complete surface that lacks `gone` warns. A changed PUT clears the surface, so each
+    // PUT is preceded by seeding the health row and the surface (write_tool_surface returns Some only when the row exists).
     capability_health::upsert(&a.pool, &health_row("toolcap")).await.unwrap();
-    capability_health::write_tool_surface(&a.pool, "toolcap", &json!({"partial": true, "tools": []})).await.unwrap();
-    let (s, body) = put(&a, "toolcap", &manifest("toolcap", Some(json!({"allow": ["gone"]})))).await;
+    let stored = capability_health::write_tool_surface(&a.pool, "toolcap", &json!({"partial": false, "tools": []})).await.unwrap();
+    assert!(stored.is_some(), "the surface was stored");
+    let (s, body) = put(&a, "toolcap", &manifest("toolcap", tools.clone())).await;
+    assert_eq!(s, 200, "{body}");
+    assert_eq!(warnings(&body), vec!["tools.allow names gone, which the last listing does not contain".to_string()], "{body}");
+    // Same PUT shape against a partial surface: no warnings. Change the manifest so the put is not an identical re-apply.
+    capability_health::upsert(&a.pool, &health_row("toolcap")).await.unwrap();
+    let stored = capability_health::write_tool_surface(&a.pool, "toolcap", &json!({"partial": true, "tools": []})).await.unwrap();
+    assert!(stored.is_some(), "the surface was stored");
+    let (s, body) = put(&a, "toolcap", &manifest("toolcap", Some(json!({"allow": ["gone", "other"]})))).await;
     assert_eq!(s, 200, "{body}");
     assert!(warnings(&body).is_empty(), "{body}");
 }
