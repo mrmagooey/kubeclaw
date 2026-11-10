@@ -2241,6 +2241,34 @@ async fn tools_list_shows_only_the_intersection_and_never_hooks() {
     );
 }
 
+#[tokio::test]
+async fn tools_list_applies_the_capability_tool_policy_like_the_turn_does() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list", "wipe"]);
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(&gw, &["mail"], &[("mail", json!({}))], &["mail"]).await;
+    let names = |v: &Value| -> Vec<String> {
+        let mut n: Vec<String> = v["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
+        n.sort();
+        n
+    };
+    let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!((s, names(&v)), (200, vec!["mail__list".to_string(), "mail__send".to_string(), "mail__wipe".to_string()]), "control: no policy");
+    let pin_wipe = kubeclaw_coordinator::capability::tool_policy::tool_digest(&Recorder::tool("wipe"));
+    let policy = json!({
+        "allow": ["send", "list", "wipe"],
+        "pins": {"send": "0".repeat(64), "wipe": pin_wipe},
+        "descriptions": {"list": "Operator list text."}
+    });
+    sqlx::query("UPDATE capability_manifest SET tools = $1 WHERE name = 'mail'").bind(policy).execute(&gw.pool).await.unwrap();
+    let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!((s, names(&v)), (200, vec!["mail__list".to_string(), "mail__wipe".to_string()]), "send fails its pin: {v}");
+    let list = v["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "mail__list").unwrap();
+    assert_eq!(list["description"], "Operator list text.");
+    sqlx::query("UPDATE capability_manifest SET tools = '{\"allow\": []}'::jsonb WHERE name = 'mail'").execute(&gw.pool).await.unwrap();
+    let (_, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert!(names(&v).is_empty(), "allow: [] lists nothing: {v}");
+}
+
 /// §4.9 tools/call: a FRESH identity token (sub = the charged principal; empty context strings
 /// in service mode), and a child delegation at depth+1 only when the callee's live `uses` is
 /// non-empty. F2/§13 C11: the child's exp is EXACTLY the parent's.

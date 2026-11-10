@@ -145,6 +145,7 @@ pub mod fake;
 pub mod health;
 pub mod mcp;
 pub mod probe;
+pub mod tool_policy;
 
 pub use fake::FakeCapability;
 pub use mcp::HttpMcpClient;

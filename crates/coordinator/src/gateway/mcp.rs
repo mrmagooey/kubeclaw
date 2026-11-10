@@ -382,17 +382,17 @@ async fn tools_list(
         };
         // An upstream callee is sent no identity token.
         let identity = if target.is_broker() { String::new() } else { identity_for(state, &claims, y)? };
-        dials.push((y.clone(), target, identity, state.health.epoch(y), cap.approval_tools));
+        dials.push((y.clone(), target, identity, state.health.epoch(y), cap.approval_tools, cap.tools));
     }
     // Direct callees keep today's `list_tools` call EXACTLY; only a broker target uses the new surface.
-    let listed = futures::future::join_all(dials.iter().map(|(_, target, identity, _, _)| async move {
+    let listed = futures::future::join_all(dials.iter().map(|(_, target, identity, _, _, _)| async move {
         match target {
             McpTarget::Direct { endpoint } => state.capabilities.list_tools(endpoint, identity).await,
             McpTarget::Broker { .. } => state.capabilities.list_tools_at(target, identity).await,
         }
     }))
     .await;
-    for ((y, _, _, epoch, approval_tools), result) in dials.iter().zip(listed) {
+    for ((y, _, _, epoch, approval_tools, policy), result) in dials.iter().zip(listed) {
         state
             .health
             .record_outcome(y, *epoch, Source::Listing, &result);
@@ -401,7 +401,9 @@ async fn tools_list(
                 for item in crate::turn::tools::unmatched_items(approval_tools, &tools) {
                     tracing::warn!(capability = %y, item = %item, "approval_tools item matches no tool in this listing");
                 }
-                for (qualified, t) in crate::turn::tools::admit_capability_tools(y, tools) {
+                for (qualified, t) in
+                    crate::capability::tool_policy::admit_capability_tools(y, policy.as_ref(), tools).kept
+                {
                     producers.entry(qualified).or_default().push(t);
                 }
             }

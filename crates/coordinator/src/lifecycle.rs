@@ -434,8 +434,8 @@ mod tests {
             description: String::new(),
             input_schema: serde_json::json!({"type": "object"}),
         });
-        let admitted = crate::turn::tools::admit_capability_tools("cap", tools);
-        let names: Vec<&str> = admitted.iter().map(|(q, _)| q.as_str()).collect();
+        let admitted = crate::capability::tool_policy::admit_capability_tools("cap", None, tools);
+        let names: Vec<&str> = admitted.kept.iter().map(|(q, _)| q.as_str()).collect();
         assert_eq!(
             names,
             vec!["cap__echo"],
