@@ -228,3 +228,50 @@ async fn a_probe_never_enforces_anything_and_health_is_unaffected_by_what_was_dr
     assert_eq!(health.snapshot("cap").unwrap().status.as_str(), "healthy", "everything dropped is still a healthy listing");
     assert_eq!(surface(&pool).await.unwrap().tools[0].reason.as_deref(), Some("not_allowed"));
 }
+
+#[tokio::test]
+async fn a_first_ever_probe_with_a_wrong_pin_audits_once_and_a_repeat_audits_nothing() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    seed(&pool, Some(json!({"pins": {"a": tool_digest(&t("a", "pinned"))}}))).await;
+    let sw = Switch::new(vec![t("a", "served")]);
+    let health = CapabilityHealth::new(pool.clone());
+    probe(&pool, &health, &sw).await;
+    let rows = drift_rows(&pool).await;
+    assert_eq!(rows.len(), 1, "no prior surface: the first mismatching digest is audited");
+    assert!(rows[0].4.starts_with("capability.tool_drift tool=a "));
+    probe(&pool, &health, &sw).await;
+    assert_eq!(drift_rows(&pool).await.len(), 1, "an identical second probe audits nothing more");
+}
+
+#[tokio::test]
+async fn drift_compares_the_first_non_duplicate_entry_of_a_name() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    seed(&pool, Some(json!({"pins": {"a": tool_digest(&t("a", "pinned"))}}))).await;
+    let sw = Switch::new(vec![t("a", "one"), t("a", "two")]);
+    let health = CapabilityHealth::new(pool.clone());
+    probe(&pool, &health, &sw).await;
+    assert_eq!(drift_rows(&pool).await.len(), 1);
+    sw.set(vec![t("a", "one"), t("a", "three")]);
+    probe(&pool, &health, &sw).await;
+    assert_eq!(drift_rows(&pool).await.len(), 1, "only the duplicate changed: the compared (first) entry is the same");
+    sw.set(vec![t("a", "uno"), t("a", "three")]);
+    probe(&pool, &health, &sw).await;
+    assert_eq!(drift_rows(&pool).await.len(), 2, "the first entry changed");
+}
+
+#[tokio::test]
+async fn a_partial_listing_missing_a_pinned_tool_is_stored_partial_without_a_drift_audit() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    seed(&pool, Some(json!({"pins": {"a": tool_digest(&t("a", "pinned"))}}))).await;
+    let sw = Switch::new(vec![t("a", "served"), t("b", "1")]);
+    let health = CapabilityHealth::new(pool.clone());
+    probe(&pool, &health, &sw).await;
+    assert_eq!(drift_rows(&pool).await.len(), 1);
+    *sw.complete.lock().unwrap() = false;
+    sw.set(vec![t("b", "1")]);
+    probe(&pool, &health, &sw).await;
+    let s = surface(&pool).await.unwrap();
+    assert!(s.partial);
+    assert!(!s.contains("a"), "the partial listing lacked the pinned tool");
+    assert_eq!(drift_rows(&pool).await.len(), 1, "a missing pinned tool in a partial listing is not drift");
+}
