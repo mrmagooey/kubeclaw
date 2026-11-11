@@ -462,7 +462,7 @@ Accepted limits: a guard cannot see the bytes of an item the budget omitted (a s
 
 Follow-ups: handles for over-budget items (a fetch route, grants, and pre-verdict storage of staged blobs), a per-item drop verdict, chunk-level review, an ordered rewrite pipeline.
 
-Gate: to be recorded by the controller after the full gate.
+Gate (2026-11-11): 134/134 files, 706/0/3 ignored, 9904 s against a 9201 s baseline. A first run (2026-11-10) was lost to a host reboot; the cluster, host fixtures and dev Vault auth were recovered before this run.
 
 ### From context-window management
 18. **RESOLVED** (branch `fix/cw-followups`). A `JobRunner`/quota/
