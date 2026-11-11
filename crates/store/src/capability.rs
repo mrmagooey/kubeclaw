@@ -64,6 +64,11 @@ impl CapabilityRow {
         crate::hook_config::include_text_for(&self.hook_config, hook)
     }
 
+    /// Whether this capability's `on_turn_reply` opted in to receiving the turn's attachments and links (`include_rich`).
+    pub fn hook_include_rich(&self, hook: crate::hook_names::HookKind) -> bool {
+        crate::hook_config::include_rich_for(&self.hook_config, hook)
+    }
+
     /// The failure policy of this capability's `kind` hook (`hook_config.on_error` or the kind's default).
     pub fn hook_on_error(&self, kind: crate::hook_names::HookKind) -> crate::hook_config::OnError {
         crate::hook_config::on_error_for(&self.hook_config, kind)

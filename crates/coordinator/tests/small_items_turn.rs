@@ -1219,3 +1219,24 @@ async fn a_panic_in_the_hook_phase_unwinds_the_turn_and_still_leaves_the_registr
     assert_eq!(w.deps.pending_attachments.len(), 0, "the guard dropped on the unwind");
 }
 
+
+#[tokio::test]
+async fn an_include_rich_guard_sees_an_on_turn_pre_hook_link() {
+    let cap = mail_cap()
+        .with_endpoint_answer(&ep("pre"), PRE, ok(json!([link_block("https://hook.example.com/a", "a")])), None)
+        .with_endpoint_answer(&ep("ga"), REPLY, ok(json!([])), None);
+    let w = world(
+        FakeLlm::scripted(vec![say_text("ok")]),
+        &[spec("pre", &[PRE], json!({})), spec("ga", &[REPLY], json!({REPLY: {"include_rich": true}}))],
+        cap,
+        |_| {},
+    )
+    .await;
+    say(&w, "c1", "t-1", "hi").await.unwrap();
+    assert_eq!(
+        args_to(&w, &ep("ga"))[0]["rich"],
+        json!({"attachments": [], "links": [{"uri": "https://hook.example.com/a", "title": "a"}]}),
+        "hook-supplied links are part of the reviewed set"
+    );
+    assert_eq!(w.sink.last_end().2.consulted_links.len(), 1, "a pass delivers it");
+}

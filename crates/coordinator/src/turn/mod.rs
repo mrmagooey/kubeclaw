@@ -16,6 +16,7 @@ mod metrics;
 pub mod notice;
 pub mod presence;
 pub mod read_message;
+pub mod reply_rich;
 pub mod rich;
 mod schedule;
 pub mod system_prompt;
@@ -224,7 +225,10 @@ struct CoveredFinal {
 
 /// Spec 4.3 steps 2-4: runs the reply guards, persists per the verdict in one transaction and builds the `TurnOutput`. `Pass`
 /// restores every held row and keeps the rich output (`finish_turn`); `Replaced` / `Withheld` leave the earlier rows text-free,
-/// store the delivered text as the final row and drop staged attachments and links (the hook judged text only).
+/// store the delivered text as the final row and drop staged attachments and links; `DropRich` persists exactly as a `Pass` (nothing
+/// staged is stored) and delivers the text without attachments or links (docs/specs/2026-11-10-v2-reply-guard-rich.md section 6).
+/// Rows that opted in with `include_rich` are handed the turn's attachments and links, with the bytes of any finished task's output
+/// file read once.
 async fn finish_covered_turn(
     deps: &TurnDeps,
     ctx: &TurnContext,
@@ -234,9 +238,37 @@ async fn finish_covered_turn(
     fin: CoveredFinal,
 ) -> anyhow::Result<TurnOutput> {
     let args = hooks::turn_reply_args(ctx.kind, &fin.final_text);
-    let verdict = hooks::run_turn_reply_hooks(deps, ctx, plan, args, fin.text).await?;
+    let has_rich = fin.rich.has_output();
+    let text = fin.text;
+    let verdict = {
+        // The view borrows the turn's rich state; it is dropped at the end of this block, before the state moves into `finish_turn`.
+        let mut review =
+            (has_rich && plan.wants_rich()).then(|| reply_rich::RichReview::from_state(&fin.rich));
+        let mut unavailable: Option<String> = None;
+        if let Some(r) = review.as_mut() {
+            let budgets = plan.rich_budgets(&args, text.as_deref(), r);
+            if let Err(e) =
+                reply_rich::load_bound_bytes(&deps.pool, &ctx.channel_instance, r, &budgets).await
+            {
+                tracing::warn!(error = %e, turn_id = %ctx.turn_id.0, "loading a bound attachment for the reply guard failed; opted-in guards fail per their on_error");
+                unavailable = Some("a bound attachment could not be read".to_string());
+            }
+        }
+        let rich_input = match (review.as_ref(), unavailable) {
+            (_, Some(why)) => hooks::ReplyRich::Unavailable(why),
+            (Some(r), None) => hooks::ReplyRich::Review(r),
+            (None, None) if has_rich => hooks::ReplyRich::Unreviewed,
+            (None, None) => hooks::ReplyRich::NoRich,
+        };
+        hooks::run_turn_reply_hooks_rich(deps, ctx, plan, args, text, rich_input).await?
+    };
+    let mut drop_text: Option<String> = None;
     let (restores, content, delivered) = match verdict {
         hooks::ReplyVerdict::Pass => (held_rows.rows().to_vec(), fin.full_content, None),
+        hooks::ReplyVerdict::DropRich(by) => {
+            drop_text = Some(hooks::reply_rich_dropped_text(&by));
+            (held_rows.rows().to_vec(), fin.full_content, None)
+        }
         hooks::ReplyVerdict::Replaced(t) | hooks::ReplyVerdict::Withheld(t) => (
             Vec::new(),
             serde_json::json!([{"type": "text", "text": t}]),
@@ -252,12 +284,18 @@ async fn finish_covered_turn(
     )
     .await?;
     trail.record(assistant_id);
-    match delivered {
-        None => finish_turn(deps, ctx, assistant_id, fin.final_text, fin.rich).await,
-        Some(text) => Ok(TurnOutput {
+    match (delivered, drop_text) {
+        (Some(text), _) => Ok(TurnOutput {
             text,
             rich: OutboundRich::default(),
         }),
+        // A drop: the model's own text goes out unchanged, or the fixed text when the reply was rich-only. Staged deliveries are never
+        // stored and a bound task ref stays bound to the conversation; neither reaches the End.
+        (None, Some(fixed)) => Ok(TurnOutput {
+            text: if fin.final_text.is_empty() { fixed } else { fin.final_text },
+            rich: OutboundRich::default(),
+        }),
+        (None, None) => finish_turn(deps, ctx, assistant_id, fin.final_text, fin.rich).await,
     }
 }
 

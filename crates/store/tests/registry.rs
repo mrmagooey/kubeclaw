@@ -1474,6 +1474,12 @@ async fn capability_hook_config_round_trips_is_change_detected_as_jsonb_and_read
         .unwrap();
     assert!(row.hook_include_text(HookKind::OnTurnPre));
     assert!(!row.hook_include_text(HookKind::OnTurnPost));
+    m.hook_config = serde_json::from_value(serde_json::json!({"kubeclaw/on_turn_reply": {"include_rich": true}})).unwrap();
+    assert!(matches!(put_capability(&pool, &m).await.unwrap(), PutOutcome::Updated { manifest_changed: true, .. }), "turning include_rich on is a manifest change");
+    let row = kubeclaw_store::capability::load_capability_manifest(&pool, "hookcap").await.unwrap().unwrap();
+    assert!(row.hook_include_rich(HookKind::OnTurnReply));
+    assert!(!row.hook_include_rich(HookKind::OnTurnPre));
+    assert!(!row.hook_include_text(HookKind::OnTurnReply), "the two opt-ins are independent");
     m.hook_config = serde_json::from_value(serde_json::json!({
         "kubeclaw.on_attachment": {"mime": ["image/*"]},
         "kubeclaw.on_turn_pre": {"budget_secs": 20}

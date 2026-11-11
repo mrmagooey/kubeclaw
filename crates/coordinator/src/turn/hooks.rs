@@ -559,6 +559,17 @@ pub fn reply_withheld_by(capability: &str) -> String {
     format!("reply withheld by {capability}")
 }
 
+/// The `_meta` key a reply guard sets to `true`, on an otherwise passing response, to drop the turn's attachments and links while the
+/// text is delivered unchanged (docs/specs/2026-11-10-v2-reply-guard-rich.md section 6). Only the exact JSON `true` counts.
+pub const DROP_RICH_META_KEY: &str = "kubeclaw/drop_rich";
+/// What the user is told, after `<capability>: `, when a guard dropped the attachments and links of a reply that has no text.
+pub const REPLY_RICH_WITHHELD: &str = "attachments and links withheld";
+
+/// The delivered text of a rich-only reply whose attachments and links a guard dropped (`capability` = the first dropping guard).
+pub fn reply_rich_dropped_text(capability: &str) -> String {
+    format!("{capability}: {REPLY_RICH_WITHHELD}")
+}
+
 /// Fixed model-visible text for a tool result a guard denied (names the guard, never third-party text).
 pub fn withheld_by(capability: &str) -> String {
     format!("tool result withheld by {capability}")
@@ -740,6 +751,7 @@ pub enum GuardReason {
     ReplyGuardFailed,
     ReplyReplaced,
     ReplyAmbiguous,
+    ReplyRichDropped,
     CallDenied,
     CallRewritten,
     CallGuardFailed,
@@ -759,6 +771,7 @@ impl GuardReason {
             GuardReason::ReplyGuardFailed => "reply_guard_failed",
             GuardReason::ReplyReplaced => "reply_replaced",
             GuardReason::ReplyAmbiguous => "reply_ambiguous",
+            GuardReason::ReplyRichDropped => "reply_rich_dropped",
             GuardReason::CallDenied => "call_denied",
             GuardReason::CallRewritten => "call_rewritten",
             GuardReason::CallGuardFailed => "call_guard_failed",
@@ -984,11 +997,29 @@ pub enum ReplyVerdict {
     Replaced(String),
     /// A fixed text stands in for the reply: the whole delivered text.
     Withheld(String),
+    /// Deliver the model's reply text as it is, with no attachments and no links (`_meta["kubeclaw/drop_rich"]`); the capability is the
+    /// first dropping guard in name order. Persisted exactly as a `Pass`.
+    DropRich(String),
 }
 
-/// Combines the `on_turn_reply` records (given in capability-name order). Precedence deny > closed Failure > replace; two or more
-/// valid replaces are ambiguous and withhold the reply. A replace outranked by a deny or closed Failure writes no row.
+/// Combines the `on_turn_reply` records (given in capability-name order), for a turn that HAS rich output. See [`combine_reply_for`].
+#[cfg(test)]
 pub fn combine_reply(records: &[HookRecord]) -> (ReplyVerdict, Vec<GuardAudit>) {
+    combine_reply_for(records, true)
+}
+
+/// Whether `r` is a passing reply record that set `_meta["kubeclaw/drop_rich"]` to exactly `true`. A flag on a deny, a replace or any
+/// Failure (a fail-open one included) is ignored: it only ever narrows an otherwise passing reply.
+fn drops_rich(r: &HookRecord) -> bool {
+    judge(HookKind::OnTurnReply, r, REPLY_REPLACE_MAX_BYTES) == Judgement::Pass
+        && r.meta.as_ref().and_then(|m| m.get(DROP_RICH_META_KEY)) == Some(&serde_json::Value::Bool(true))
+}
+
+/// Combines the `on_turn_reply` records (given in capability-name order). Precedence deny > closed Failure > replace > `drop_rich` > pass; two
+/// or more valid replaces are ambiguous and withhold the reply. A replace outranked by a deny or closed Failure writes no row. `has_rich` says
+/// whether the turn staged any attachment or link: without it a `drop_rich` has nothing to drop and is ignored (no verdict, no row). Each
+/// dropping row writes one `reply_rich_dropped` row, and only when the drop is the verdict.
+pub fn combine_reply_for(records: &[HookRecord], has_rich: bool) -> (ReplyVerdict, Vec<GuardAudit>) {
     let mut c = classify(
         HookKind::OnTurnReply,
         records,
@@ -1023,6 +1054,16 @@ pub fn combine_reply(records: &[HookRecord]) -> (ReplyVerdict, Vec<GuardAudit>) 
         1 => ReplyVerdict::Replaced(c.replaces.remove(0).1),
         _ => ReplyVerdict::Withheld(reply_withheld_by(&c.replaces[0].0.capability)),
     };
+    if verdict == ReplyVerdict::Pass && has_rich {
+        let droppers: Vec<&HookRecord> = records.iter().filter(|r| drops_rich(r)).collect();
+        if let Some(first) = droppers.first() {
+            c.audits.extend(droppers.iter().map(|r| GuardAudit {
+                capability: r.capability.clone(),
+                reason: GuardReason::ReplyRichDropped,
+            }));
+            return (ReplyVerdict::DropRich(first.capability.clone()), c.audits);
+        }
+    }
     (verdict, c.audits)
 }
 
@@ -1586,7 +1627,7 @@ pub(super) fn turn_reply_row_payload(
 /// The reply guards in scope for ONE turn, snapshotted before the first model delta (spec 4.1): the authorized
 /// `CapabilityRow`s that declare `on_turn_reply`, in name order. The reply phase calls exactly these rows and never reloads
 /// manifests or re-authorizes, so a hook registered, removed, re-configured or revoked mid-turn changes nothing for this turn.
-/// Declared spelling, budget, `on_error` and `include_text` are all read off the snapshotted row.
+/// Declared spelling, budget, `on_error`, `include_text` and `include_rich` are all read off the snapshotted row.
 #[derive(Clone)]
 pub struct ReplyPlan {
     rows: Vec<kubeclaw_store::capability::CapabilityRow>,
@@ -1596,6 +1637,31 @@ impl ReplyPlan {
     /// The planned capabilities, in name order.
     pub fn capabilities(&self) -> Vec<&str> {
         self.rows.iter().map(|r| r.name.as_str()).collect()
+    }
+
+    /// Whether any planned row opted in with `include_rich`.
+    pub fn wants_rich(&self) -> bool {
+        self.rows.iter().any(|r| r.hook_include_rich(HookKind::OnTurnReply.hook()))
+    }
+
+    /// The raw byte budget of every DISTINCT payload shape among the rows that opted in with `include_rich` (with and without `text`: at
+    /// most two), for `review`. The bound blobs any of them could inline are the ones worth reading.
+    pub fn rich_budgets(
+        &self,
+        args: &serde_json::Value,
+        text: Option<&str>,
+        review: &super::reply_rich::RichReview<'_>,
+    ) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::new();
+        for row in self.rows.iter().filter(|r| r.hook_include_rich(HookKind::OnTurnReply.hook())) {
+            let base = turn_reply_row_payload(args, text, row.hook_include_text(HookKind::OnTurnReply.hook()));
+            let len = serde_json::to_vec(&base).map(|v| v.len()).unwrap_or(MAX_INLINE_CONTENT_BYTES);
+            let budget = review.budget_for(len);
+            if !out.contains(&budget) {
+                out.push(budget);
+            }
+        }
+        out
     }
 }
 
@@ -1631,9 +1697,21 @@ pub async fn reply_hooks_in_scope(
     Ok((!planned.is_empty()).then_some(ReplyPlan { rows: planned }))
 }
 
-/// `on_turn_reply`: calls exactly the planned rows with `args` (`turn_kind`, `reply`) plus a per-row `text` for rows that opted in
-/// with `include_text`, combines the verdicts and writes the guard audit rows. `Err` only for infrastructure failures. A row's own
-/// malfunction is a record judged by `combine_reply`, never an `Err`.
+/// What the reply phase knows about the turn's rich output (docs/specs/2026-11-10-v2-reply-guard-rich.md sections 4 to 6).
+pub enum ReplyRich<'a> {
+    /// The turn staged no attachment and no link: `drop_rich` has nothing to drop.
+    NoRich,
+    /// It did, and no planned row opted in (nothing was built); a `drop_rich` response still applies.
+    Unreviewed,
+    /// It did: rows that opted in with `include_rich` get this view under their own budget.
+    Review(&'a super::reply_rich::RichReview<'a>),
+    /// It did, but a bound attachment could not be read: every opted-in row is skipped like a pre-call failure (a closed row is a
+    /// Failure, a fail-open row contributes nothing).
+    Unavailable(String),
+}
+
+/// `on_turn_reply` for a turn without rich output: [`run_turn_reply_hooks_rich`] with [`ReplyRich::NoRich`] (a `drop_rich` response is
+/// ignored). Kept for callers that have no rich output (the tests); the turn itself uses the `_rich` form.
 pub async fn run_turn_reply_hooks(
     deps: &TurnDeps,
     ctx: &TurnContext,
@@ -1641,14 +1719,29 @@ pub async fn run_turn_reply_hooks(
     args: serde_json::Value,
     text: Option<String>,
 ) -> anyhow::Result<ReplyVerdict> {
+    run_turn_reply_hooks_rich(deps, ctx, plan, args, text, ReplyRich::NoRich).await
+}
+
+/// `on_turn_reply`: calls exactly the planned rows with `args` (`turn_kind`, `reply`) plus a per-row `text` for rows that opted in
+/// with `include_text` and a per-row `rich` for rows that opted in with `include_rich`, combines the verdicts and writes the guard
+/// audit rows. `Err` only for infrastructure failures. A row's own malfunction is a record judged by `combine_reply_for`, never an `Err`.
+pub async fn run_turn_reply_hooks_rich(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    plan: &ReplyPlan,
+    args: serde_json::Value,
+    text: Option<String>,
+    rich: ReplyRich<'_>,
+) -> anyhow::Result<ReplyVerdict> {
+    let has_rich = !matches!(rich, ReplyRich::NoRich);
     let records = run_phase(
         deps,
         ctx,
         HookKind::OnTurnReply,
-        Payload::TurnReply { args, text, plan },
+        Payload::TurnReply { args, text, plan, rich },
     )
     .await?;
-    let (verdict, audits) = combine_reply(&records);
+    let (verdict, audits) = combine_reply_for(&records, has_rich);
     write_guard_audits(deps, ctx, &audits).await;
     Ok(verdict)
 }
@@ -1675,11 +1768,13 @@ enum Payload<'a> {
         reply: Option<String>,
         metadata: Option<serde_json::Value>,
     },
-    /// Built per row (never shared): `text` reaches only rows that opted in. The rows come from the plan, not from the manifests.
+    /// Built per row (never shared): `text` reaches only rows that opted in with `include_text`, `rich` only rows that opted in with
+    /// `include_rich`. The rows come from the plan, not from the manifests.
     TurnReply {
         args: serde_json::Value,
         text: Option<String>,
         plan: &'a ReplyPlan,
+        rich: ReplyRich<'a>,
     },
     /// Built per row (never shared): `content` reaches only rows that opted in with `include_content`. `tool_use_id` is the
     /// hook call's request `_meta["kubeclaw/tool_use_id"]`, shared by every row.
@@ -1863,11 +1958,30 @@ async fn run_phase_in(
                 false,
                 Vec::new(),
             ),
-            Payload::TurnReply { args, text, .. } => (
-                turn_reply_row_payload(args, text.as_deref(), row.hook_include_text(kind.hook())),
-                false,
-                Vec::new(),
-            ),
+            Payload::TurnReply { args, text, rich, .. } => {
+                let mut p = turn_reply_row_payload(args, text.as_deref(), row.hook_include_text(kind.hook()));
+                if row.hook_include_rich(kind.hook()) {
+                    match rich {
+                        ReplyRich::Review(review) => {
+                            // `attach` always adds the key: a text-only turn must get exactly the payload it always did.
+                            if !review.is_empty() {
+                                review.attach(&mut p)?;
+                            }
+                        }
+                        ReplyRich::Unavailable(why) => {
+                            // This row cannot be given the view it asked for: a pre-call problem under the row's own `on_error`.
+                            let err = anyhow::anyhow!(
+                                "hook {declared} on capability '{}': the turn's attachments could not be loaded for review: {why}",
+                                row.name
+                            );
+                            skip_row(kind, &row, declared, err, &mut records)?;
+                            continue;
+                        }
+                        ReplyRich::NoRich | ReplyRich::Unreviewed => {}
+                    }
+                }
+                (p, false, Vec::new())
+            }
             Payload::TurnPost {
                 args,
                 text,
@@ -4274,6 +4388,206 @@ mod tests {
         assert_eq!(GuardReason::ReplyGuardFailed.as_str(), "reply_guard_failed");
         assert_eq!(GuardReason::ReplyReplaced.as_str(), "reply_replaced");
         assert_eq!(GuardReason::ReplyAmbiguous.as_str(), "reply_ambiguous");
+    }
+
+    fn drop_flag(cap: &str) -> HookRecord {
+        reply_rec(
+            cap,
+            HookOutcome::Ok,
+            serde_json::json!([]),
+            Some(serde_json::json!({"kubeclaw/drop_rich": true})),
+            OnError::Closed,
+        )
+    }
+    fn audit_of(a: &[GuardAudit]) -> Vec<(&str, &'static str)> {
+        a.iter().map(|x| (x.capability.as_str(), x.reason.as_str())).collect()
+    }
+
+    #[test]
+    fn drop_rich_is_honoured_only_on_a_passing_row_and_ranks_below_replace() {
+        // a bare drop beside a pass
+        let (v, a) = combine_reply_for(&[pass_rec("a"), drop_flag("b")], true);
+        assert_eq!(v, ReplyVerdict::DropRich("b".into()));
+        assert_eq!(audit_of(&a), vec![("b", "reply_rich_dropped")]);
+        // `combine_reply` is the with-rich form
+        assert_eq!(combine_reply(&[pass_rec("a"), drop_flag("b")]), (v, a));
+        // a deny outranks it, and the denier's own flag is ignored: only the deny is audited
+        let denies_and_drops = reply_rec(
+            "b",
+            HookOutcome::Ok,
+            serde_json::json!([]),
+            Some(serde_json::json!({"kubeclaw/verdict": "deny", "kubeclaw/drop_rich": true})),
+            OnError::Closed,
+        );
+        let (v, a) = combine_reply_for(&[drop_flag("a"), denies_and_drops], true);
+        assert_eq!(v, ReplyVerdict::Withheld("b: reply declined".into()));
+        assert_eq!(audit_of(&a), vec![("b", "reply_denied")]);
+        // a closed failure outranks it
+        let (v, a) = combine_reply_for(&[drop_flag("a"), fail_rec("b", OnError::Closed)], true);
+        assert_eq!(v, ReplyVerdict::Withheld("reply withheld: guard b unavailable".into()));
+        assert_eq!(audit_of(&a), vec![("b", "reply_guard_failed")]);
+        // a replace outranks it (another row's, and the same row's own)
+        let (v, a) = combine_reply_for(&[drop_flag("a"), replace_rec("b", "[safe]")], true);
+        assert_eq!(v, ReplyVerdict::Replaced("[safe]".into()));
+        assert_eq!(audit_of(&a), vec![("b", "reply_replaced")]);
+        let both = reply_rec(
+            "a",
+            HookOutcome::Ok,
+            serde_json::json!([{"type": "text", "text": "x"}]),
+            Some(serde_json::json!({"kubeclaw/verdict": "replace", "kubeclaw/drop_rich": true})),
+            OnError::Closed,
+        );
+        let (v, a) = combine_reply_for(&[both], true);
+        assert_eq!((v, audit_of(&a)), (ReplyVerdict::Replaced("x".into()), vec![("a", "reply_replaced")]));
+        // two replaces are ambiguous and a drop beside them stays unrecorded
+        let (v, a) = combine_reply_for(&[drop_flag("a"), replace_rec("b", "x"), replace_rec("c", "y")], true);
+        assert_eq!(v, ReplyVerdict::Withheld("reply withheld by b".into()));
+        assert_eq!(audit_of(&a), vec![("b", "reply_ambiguous"), ("c", "reply_ambiguous")]);
+        // a record that failed is not a passing row: its flag is ignored, open or closed
+        let open_fail = reply_rec(
+            "a",
+            HookOutcome::Timeout,
+            serde_json::json!([]),
+            Some(serde_json::json!({"kubeclaw/drop_rich": true})),
+            OnError::Open,
+        );
+        assert_eq!(combine_reply_for(&[open_fail], true), (ReplyVerdict::Pass, vec![]));
+        let is_error = reply_rec(
+            "a",
+            HookOutcome::IsError,
+            serde_json::json!([]),
+            Some(serde_json::json!({"kubeclaw/drop_rich": true})),
+            OnError::Open,
+        );
+        assert_eq!(
+            combine_reply_for(&[is_error], true),
+            (ReplyVerdict::Pass, vec![]),
+            "isError without a verdict is a Failure, open here"
+        );
+        let bad_verdict = reply_rec(
+            "a",
+            HookOutcome::Ok,
+            serde_json::json!([]),
+            Some(serde_json::json!({"kubeclaw/verdict": "nope", "kubeclaw/drop_rich": true})),
+            OnError::Open,
+        );
+        assert_eq!(combine_reply_for(&[bad_verdict], true), (ReplyVerdict::Pass, vec![]));
+        // an open failure beside a dropper does not stop the drop
+        let (v, _) = combine_reply_for(&[fail_rec("a", OnError::Open), drop_flag("b")], true);
+        assert_eq!(v, ReplyVerdict::DropRich("b".into()));
+    }
+
+    #[test]
+    fn drop_rich_is_ignored_without_rich_output_and_needs_the_exact_true() {
+        // nothing to drop: the flag is ignored and writes no row
+        assert_eq!(combine_reply_for(&[drop_flag("a")], false), (ReplyVerdict::Pass, vec![]));
+        for bad in [
+            serde_json::json!("true"),
+            serde_json::json!(1),
+            serde_json::json!(null),
+            serde_json::json!(false),
+            serde_json::json!([true]),
+            serde_json::json!({"x": true}),
+        ] {
+            let r = reply_rec(
+                "a",
+                HookOutcome::Ok,
+                serde_json::json!([]),
+                Some(serde_json::json!({"kubeclaw/drop_rich": bad.clone()})),
+                OnError::Closed,
+            );
+            assert_eq!(combine_reply_for(&[r], true), (ReplyVerdict::Pass, vec![]), "{bad}");
+        }
+        // a meta without the key, and no meta at all
+        assert_eq!(combine_reply_for(&[pass_rec("a")], true), (ReplyVerdict::Pass, vec![]));
+        let other = reply_rec(
+            "a",
+            HookOutcome::Ok,
+            serde_json::json!([]),
+            Some(serde_json::json!({"kubeclaw/notice": "x"})),
+            OnError::Closed,
+        );
+        assert_eq!(combine_reply_for(&[other], true), (ReplyVerdict::Pass, vec![]));
+    }
+
+    fn row_with_hook_config(
+        name: &str,
+        include_text: bool,
+        include_rich: bool,
+    ) -> kubeclaw_store::capability::CapabilityRow {
+        let cfg = kubeclaw_store::hook_config::HookConfig {
+            include_text: Some(include_text),
+            include_rich: Some(include_rich),
+            ..Default::default()
+        };
+        kubeclaw_store::capability::CapabilityRow {
+            upstream: None,
+            tools: None,
+            approval_tools: Vec::new(),
+            parallel_tools: Vec::new(),
+            name: name.into(),
+            endpoint: format!("http://{name}/mcp"),
+            hooks: vec!["kubeclaw.on_turn_reply".into()],
+            user_credentials: vec![],
+            uses: Default::default(),
+            identity_claims: None,
+            hook_config: [("kubeclaw.on_turn_reply".to_string(), cfg)].into(),
+        }
+    }
+
+    #[test]
+    fn rich_budgets_are_the_distinct_budgets_of_the_opted_in_rows_only() {
+        use crate::turn::reply_rich::RichReview;
+        use crate::turn::rich::{normalize_tool_content, TurnRichState};
+        let mut state = TurnRichState::default();
+        normalize_tool_content(
+            "t1",
+            &serde_json::json!({"content": [{"type": "resource_link", "uri": "https://example.com/a"}], "isError": false}),
+            &mut state,
+            true,
+        );
+        let review = RichReview::from_state(&state);
+        let plan = ReplyPlan {
+            rows: vec![
+                row_with_hook_config("a", false, true),
+                row_with_hook_config("b", true, true),
+                row_with_hook_config("c", false, true),
+                // text but no rich: contributes no budget
+                row_with_hook_config("d", true, false),
+            ],
+        };
+        assert!(plan.wants_rich());
+        // big enough that the row that also receives `text` has a visibly smaller budget
+        let args = turn_reply_args(TurnKind::Inbound, &"x".repeat(3_000_000));
+        let text = "y".repeat(3_000_000);
+        let plain = review.budget_for(serde_json::to_vec(&args).unwrap().len());
+        let with_text = review.budget_for(
+            serde_json::to_vec(&turn_reply_row_payload(&args, Some(&text), true)).unwrap().len(),
+        );
+        assert!(with_text < plain, "{with_text} < {plain}");
+        // rows a and c share a payload shape; b's carries the text; d never opted in
+        assert_eq!(plan.rich_budgets(&args, Some(&text), &review), vec![plain, with_text]);
+        // without text to send, every opted-in row has the same shape: one budget
+        assert_eq!(plan.rich_budgets(&args, None, &review), vec![plain]);
+        // no row opted in
+        let none = ReplyPlan { rows: vec![row_with_hook_config("d", true, false)] };
+        assert!(!none.wants_rich());
+        assert!(none.rich_budgets(&args, Some(&text), &review).is_empty());
+    }
+
+    #[test]
+    fn two_droppers_write_two_rows_and_name_the_first() {
+        let (v, a) = combine_reply_for(&[drop_flag("alpha"), pass_rec("b"), drop_flag("beta")], true);
+        assert_eq!(v, ReplyVerdict::DropRich("alpha".into()));
+        assert_eq!(audit_of(&a), vec![("alpha", "reply_rich_dropped"), ("beta", "reply_rich_dropped")]);
+    }
+
+    #[test]
+    fn reply_rich_dropped_text_is_the_fixed_form() {
+        assert_eq!(REPLY_RICH_WITHHELD, "attachments and links withheld");
+        assert_eq!(reply_rich_dropped_text("echo"), "echo: attachments and links withheld");
+        assert_eq!(DROP_RICH_META_KEY, "kubeclaw/drop_rich");
+        assert_eq!(GuardReason::ReplyRichDropped.as_str(), "reply_rich_dropped");
     }
 
     #[test]

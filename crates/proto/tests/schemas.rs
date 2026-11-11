@@ -1850,6 +1850,20 @@ fn manifest_refuses_mistyped_guard_members() {
 }
 
 #[test]
+fn manifest_accepts_include_rich_and_refuses_a_non_boolean() {
+    for h in ["kubeclaw.on_turn_reply", "kubeclaw/on_turn_reply"] {
+        for v in [true, false] {
+            let m = cap_manifest(json!([h]), json!({ h: {"include_rich": v, "on_error": "closed"} }));
+            assert!(validate(SchemaKind::ManifestCapability, &m).is_ok(), "{h} {v}");
+        }
+    }
+    for bad in [json!("yes"), json!(1), json!(null), json!([true])] {
+        let m = cap_manifest(json!(["kubeclaw.on_turn_reply"]), json!({"kubeclaw.on_turn_reply": {"include_rich": bad.clone()}}));
+        assert!(validate(SchemaKind::ManifestCapability, &m).is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn on_tool_result_args_accept_all_four_sources_with_and_without_content() {
     for source in ["builtin", "registry", "capability", "task"] {
         let v = json!({"tool": "echo__echo", "source": source, "is_error": false, "turn_kind": "inbound"});
@@ -1969,6 +1983,75 @@ fn on_turn_reply_args_accept_the_documented_shapes_and_refuse_drift() {
     assert!(!ok(
         json!({"turn_kind": "inbound", "reply": "r", "text": null})
     ));
+}
+
+#[test]
+fn on_turn_reply_args_rich_is_optional_closed_and_exact() {
+    let ok = |v: serde_json::Value| validate(SchemaKind::HookOnTurnReplyArgs, &v).is_ok();
+    let with = |rich: serde_json::Value| json!({"turn_kind": "inbound", "reply": "r", "rich": rich});
+    let sha = "a".repeat(64);
+    let item = |extra: serde_json::Value| {
+        let mut i = json!({"source": "tool", "mimeType": "image/png", "size": 70, "sha256": sha.clone()});
+        for (k, v) in extra.as_object().unwrap() {
+            i[k] = v.clone();
+        }
+        i
+    };
+    // absent is today's shape; present needs both arrays
+    assert!(ok(json!({"turn_kind": "inbound", "reply": "r"})));
+    assert!(ok(with(json!({"attachments": [], "links": []}))));
+    assert!(ok(json!({"turn_kind": "inbound", "reply": "", "text": "t", "rich": {"attachments": [], "links": [{"uri": "https://example.com/a"}]}})));
+    assert!(!ok(with(json!({"attachments": []}))), "links is required inside rich");
+    assert!(!ok(with(json!({"links": []}))), "attachments is required inside rich");
+    assert!(!ok(with(json!({}))));
+    assert!(!ok(with(json!(null))));
+    assert!(!ok(with(json!([]))));
+    assert!(!ok(with(json!({"attachments": [], "links": [], "extra": 1}))), "rich is closed");
+    // attachments
+    assert!(ok(with(json!({"attachments": [item(json!({"data": "aGk="}))], "links": []}))));
+    assert!(ok(with(json!({"attachments": [item(json!({"data_omitted": true}))], "links": []}))));
+    assert!(ok(with(json!({"attachments": [item(json!({"source": "task", "name": "output.txt", "mimeType": "text/plain", "size": 0}))], "links": []}))));
+    assert!(ok(with(json!({"attachments": [item(json!({})), item(json!({}))], "links": []}))), "no bound on duplicates here: the turn dedupes");
+    for (bad, why) in [
+        (item(json!({"data": "aGk=", "data_omitted": true})), "data and data_omitted together"),
+        (item(json!({"data_omitted": false})), "data_omitted is only ever true"),
+        (item(json!({"data": 5})), "data is a string"),
+        (item(json!({"source": "other"})), "source enum"),
+        (item(json!({"size": -1})), "negative size"),
+        (item(json!({"size": 1.5})), "fractional size"),
+        (item(json!({"sha256": "A".repeat(64)})), "upper-case sha"),
+        (item(json!({"sha256": "a".repeat(63)})), "short sha"),
+        (item(json!({"name": ""})), "empty name"),
+        (item(json!({"name": "n".repeat(201)})), "long name"),
+        (item(json!({"mimeType": ""})), "empty mime"),
+        (item(json!({"index": 0})), "no index"),
+        (item(json!({"extra": 1})), "closed item"),
+    ] {
+        assert!(!ok(with(json!({"attachments": [bad.clone()], "links": []}))), "{why}: {bad}");
+    }
+    for field in ["source", "mimeType", "size", "sha256"] {
+        let mut i = item(json!({}));
+        i.as_object_mut().unwrap().remove(field);
+        assert!(!ok(with(json!({"attachments": [i], "links": []}))), "{field} is required");
+    }
+    let eleven: Vec<serde_json::Value> = (0..11).map(|_| item(json!({}))).collect();
+    assert!(!ok(with(json!({"attachments": eleven, "links": []}))), "at most 10 attachments");
+    let ten: Vec<serde_json::Value> = (0..10).map(|_| item(json!({}))).collect();
+    assert!(ok(with(json!({"attachments": ten, "links": []}))));
+    // links
+    assert!(ok(with(json!({"attachments": [], "links": [{"uri": "https://example.com/a", "title": "A"}]}))));
+    for (bad, why) in [
+        (json!({"title": "A"}), "uri is required"),
+        (json!({"uri": ""}), "empty uri"),
+        (json!({"uri": "u".repeat(2049)}), "long uri"),
+        (json!({"uri": "https://e.com", "title": ""}), "empty title"),
+        (json!({"uri": "https://e.com", "title": "t".repeat(201)}), "long title"),
+        (json!({"uri": "https://e.com", "extra": 1}), "closed link"),
+    ] {
+        assert!(!ok(with(json!({"attachments": [], "links": [bad.clone()]}))), "{why}: {bad}");
+    }
+    let twenty_one: Vec<serde_json::Value> = (0..21).map(|i| json!({"uri": format!("https://e.com/{i}")})).collect();
+    assert!(!ok(with(json!({"attachments": [], "links": twenty_one}))), "at most 20 links");
 }
 
 #[test]

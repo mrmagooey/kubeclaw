@@ -141,6 +141,22 @@ fn log_include_content_widening(
     }
 }
 
+/// One `info` audit line per PUT that newly turns `include_rich` on (the capability starts receiving the turn's attachments and links).
+fn log_include_rich_widening(
+    principal: &PrincipalId,
+    kind: &str,
+    name: &str,
+    old: Option<&std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>>,
+    new: &std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>,
+) {
+    for hook in validation::widened_include_rich(old, new) {
+        tracing::info!(
+            admin = %principal.0, kind, name = %name, hook = hook.dotted(),
+            "admin registry hook include_rich widened"
+        );
+    }
+}
+
 /// One `info` audit line per PUT that newly turns `include_metadata` on (the capability starts learning tool names, outcomes,
 /// durations and token counts).
 fn log_include_metadata_widening(
@@ -629,6 +645,13 @@ fn log_capability_put(principal: &PrincipalId, m: &CapabilityManifest, outcome: 
         old_hook_config,
         &m.hook_config,
     );
+    log_include_rich_widening(
+        principal,
+        "capability",
+        &m.name,
+        old_hook_config,
+        &m.hook_config,
+    );
     log_include_metadata_widening(
         principal,
         "capability",
@@ -843,6 +866,7 @@ pub async fn put_capability_route(
         manifest.identity_claims.as_ref(),
         &manifest.uses,
     ));
+    warnings.extend(validation::reply_rich_warnings(&manifest.hooks, &manifest.hook_config));
     if let Some(svc_id) = svc_id {
         // The principal was created (or found) by the put itself; the default buckets are (re)ensured here (spec
         // §6.4): no bucket = unmetered. A failure is a 500 with the manifest stored, and an idempotent re-put repairs it.

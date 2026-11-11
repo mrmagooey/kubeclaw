@@ -3,7 +3,8 @@
 // Hook extensions (docs/specs/2026-10-23-v2-hook-extensions.md): capability-echo, registered through the real admin
 // `registry put capability`, declares `kubeclaw.on_turn_reply` (triggers matched against the model's reply, which fake-llm builds
 // as `echo: <user text>`: `reply-deny`, `reply-redact`, `reply-fail`, `reply-sleep`) and, for the metadata tests,
-// `kubeclaw.on_turn_post` with `include_metadata` (echo reports the last recorded post arguments on the next `on_turn_pre`).
+// `kubeclaw.on_turn_post` with `include_metadata` (echo reports the last recorded post arguments on the next `on_turn_pre`),
+// and, with include_rich, its triggers over the turn's attachments and links (docs/specs/2026-11-10-v2-reply-guard-rich.md).
 // Asserts: a covered turn streams no chunk frame, the exact delivered texts, the database holds the delivered text and not the
 // original, the `guard:echo` audit rows, the metadata shape (no text), a scheduled covered turn, and a `denied` tool outcome.
 //
@@ -27,6 +28,11 @@ const REPLY: &str = "kubeclaw.on_turn_reply";
 const PRE: &str = "kubeclaw.on_turn_pre";
 const POST: &str = "kubeclaw.on_turn_post";
 const USER: &str = "e2e-user";
+/// One turn whose tool calls produce a user-audience image AND a link (echo's `rich` tool, fake-llm's parallel directive).
+const IMAGE_AND_LINK: &str =
+    r#"CALL_TOOLS:[{"name":"echo__rich","input":{"kind":"user_png"}},{"name":"echo__rich","input":{"kind":"link"}}]"#;
+/// One turn whose single tool call produces a user-audience image.
+const IMAGE_ONLY: &str = r#"CALL_TOOL:echo__rich:{"kind":"user_png"}"#;
 
 fn temp_file(name: &str, contents: &str) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!("kubeclaw-e2e-hx-{name}-{}", std::process::id()));
@@ -617,5 +623,105 @@ fn a_tool_refused_by_the_approval_gate_is_reported_as_denied() -> Result<()> {
         report["tools"][0]["name"] == "echo__echo" && report["tools"][0]["outcome"] == "denied",
         "an approval-gate refusal is `denied`: {report}"
     );
+    Ok(())
+}
+
+fn attachment_links(conv: &str) -> Result<String> {
+    psql_scalar(&format!(
+        "SELECT count(*) FROM message_attachment ma JOIN message m ON m.id = ma.message_id \
+         JOIN conversation c ON c.id = m.conversation_id WHERE c.conversation_ref = '{conv}'"
+    ))
+}
+
+fn rich_counts(done: &Value) -> (usize, usize) {
+    (
+        done["attachments"].as_array().map_or(0, Vec::len),
+        done["consulted_links"].as_array().map_or(0, Vec::len),
+    )
+}
+
+/// An opted-in guard sees the link and drops the rich output: the text is delivered, the attachment and link are not, and the attachment is
+/// never stored. Positive control: the same guard without include_rich delivers both.
+#[test]
+fn an_include_rich_guard_sees_the_link_and_drop_rich_delivers_the_text_without_rich() -> Result<()> {
+    ensure_control_plane()?;
+    echo_ready()?;
+    let admin = admin_session("hx-admin-rich-drop", ADMIN_PASSWORD)?;
+    let _restore = RestoreEcho::snapshot(&admin);
+    let (adapter, _pf, _cred) = register(&admin, "richdrop", &["capability:echo"], &[REPLY], json!({REPLY: {"budget_secs": 10}}))?;
+
+    // control: a reply guard that did not opt in leaves the image and the link in place, unreviewed
+    let (hw, ctl) = (audit_high_water()?, unique("hx-rich-ctl"));
+    let events = sse(&adapter, &ctl, IMAGE_AND_LINK)?;
+    ensure!(only_done(&events), "{events:?}");
+    ensure!(rich_counts(&events[0]) == (1, 1), "both are delivered without include_rich: {events:?}");
+    ensure!(events[0]["consulted_links"][0]["uri"] == "https://example.com/source", "{events:?}");
+    ensure!(guard_audit_total(hw)? == 0, "a pass writes nothing: {events:?}");
+    ensure!(attachment_links(&ctl)? == "1", "control: the delivered attachment is stored and linked: {events:?}");
+    let control_text = events[0]["text"].as_str().unwrap_or("").to_string();
+    ensure!(!control_text.is_empty(), "control: the model's text: {events:?}");
+
+    // opted in: echo sees the link, answers drop_rich
+    admin_put(
+        &admin,
+        &["registry", "put", "capability"],
+        &echo_manifest(&[REPLY], json!({REPLY: {"budget_secs": 10, "include_rich": true}})),
+    )?;
+    let (hw, conv) = (audit_high_water()?, unique("hx-rich-drop"));
+    let events = sse(&adapter, &conv, IMAGE_AND_LINK)?;
+    ensure!(only_done(&events), "{events:?}");
+    ensure!(
+        events[0]["text"].as_str() == Some(control_text.as_str()),
+        "the model's own text is delivered unchanged (equal to the control turn's): {events:?}"
+    );
+    ensure!(rich_counts(&events[0]) == (0, 0), "no attachment and no link: {events:?}");
+    ensure!(attachment_links(&conv)? == "0", "the staged attachment was never stored: {events:?}");
+    ensure!(audit_count(hw, "reply_rich_dropped", "allow")? == 1, "one allow row: {events:?}");
+    ensure!(guard_audit_total(hw)? == 1, "and nothing else: {events:?}");
+    Ok(())
+}
+
+/// An opted-in guard receives the image's bytes (echo compares them with its own PNG) and denies it; the user gets the deny text and no
+/// attachment. Positive control: without include_rich the same turn delivers the attachment.
+#[test]
+fn an_include_rich_guard_sees_the_image_bytes_and_denies_while_a_guard_without_include_rich_delivers_it() -> Result<()> {
+    ensure_control_plane()?;
+    echo_ready()?;
+    let admin = admin_session("hx-admin-rich-deny", ADMIN_PASSWORD)?;
+    let _restore = RestoreEcho::snapshot(&admin);
+    let (adapter, _pf, _cred) = register(
+        &admin,
+        "richdeny",
+        &["capability:echo"],
+        &[REPLY],
+        json!({REPLY: {"budget_secs": 10, "include_rich": true}}),
+    )?;
+    let (hw, conv) = (audit_high_water()?, unique("hx-rich-deny"));
+    let events = sse(&adapter, &conv, IMAGE_ONLY)?;
+    ensure!(only_done(&events), "{events:?}");
+    ensure!(
+        events[0]["text"] == "echo: the echo guard declined this attachment",
+        "the guard saw the bytes and denied: {events:?}"
+    );
+    ensure!(rich_counts(&events[0]) == (0, 0), "{events:?}");
+    ensure!(attachment_links(&conv)? == "0", "a denied attachment is never stored: {events:?}");
+    ensure!(audit_count(hw, "reply_denied", "deny")? == 1, "{events:?}");
+
+    // control: the same turn with a guard that did not opt in delivers the image
+    admin_put(
+        &admin,
+        &["registry", "put", "capability"],
+        &echo_manifest(&[REPLY], json!({REPLY: {"budget_secs": 10}})),
+    )?;
+    let (hw, conv) = (audit_high_water()?, unique("hx-rich-pass"));
+    let events = sse(&adapter, &conv, IMAGE_ONLY)?;
+    ensure!(only_done(&events), "{events:?}");
+    ensure!(rich_counts(&events[0]) == (1, 0), "the image is delivered: {events:?}");
+    ensure!(
+        events[0]["text"].as_str().is_some_and(|t| t.contains("[user-facing attachment: image/png, 70 bytes]")),
+        "{events:?}"
+    );
+    ensure!(attachment_links(&conv)? == "1", "{events:?}");
+    ensure!(guard_audit_total(hw)? == 0, "{events:?}");
     Ok(())
 }

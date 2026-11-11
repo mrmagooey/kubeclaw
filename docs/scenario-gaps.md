@@ -140,12 +140,14 @@ These recur across scenarios and are the strongest candidates for core work.
 ### 5. Safety review stage on all chat output
 
 - **Path today:** a capability serving `kubeclaw.on_turn_reply` can deny or replace the whole reply before delivery.
+  A guard can opt in to `include_rich` to review attachments and links and answer `drop_rich` to deliver the text without them.
   Covered turns stream no chunks; fail-closed by default; covers inbound, scheduled and task-result turns; tool results
   are separately guarded by `on_tool_result`; audited as `guard:<cap>` rows.
 - **Interface gaps:**
   - (delivered) Coverage is mandatory with `scope: "all"`; see cross-cutting #6.
-  - (medium) Rich output (attachments, links) is not reviewed; `reply` is `""` for rich-only replies. Shape: opt-in
-    `include_rich`.
+  - ~~(medium) Rich output (attachments, links) is not reviewed; `reply` is `""` for rich-only replies. Shape: opt-in
+    `include_rich`.~~ Closed (`docs/specs/2026-11-10-v2-reply-guard-rich.md`): `hook_config.include_rich` on `kubeclaw.on_turn_reply` sends
+    the turn's attachments and links, and `_meta["kubeclaw/drop_rich"]` drops them.
   - (low) No ordered rewrite pipeline; two replacers yield "withheld".
   - (low) No incremental/chunk-level review; full-reply latency is inherent.
 - **Docs:** stale "three reserved hooks" (author guide ~:1584); no admin recipe for "review all output" (wildcard

@@ -302,3 +302,127 @@ async fn a_task_without_output_is_delivered_exactly_as_before() {
     assert!(d.sink.last_end().rich.attachments.is_empty());
     assert_eq!(bound_count(&d).await, 0);
 }
+
+// ------------------------------------------------------------------ reply guard review of the output file
+
+const GA: &str = "http://ga.test/mcp";
+
+/// `world` plus a reply guard `ga` configured with `hook_cfg` (granted to alice on `chan-1`) that answers with `answer_meta` (None = pass); the capability fake is returned so the test can
+/// read the arguments the guard received.
+async fn world_guarded(n: usize, hook_cfg: Value, answer_meta: Option<Value>) -> (D, Arc<FakeCapability>) {
+    let (pool, g) = kubeclaw_test_support::fresh_db().await;
+    let t = task_world(&pool, json!({"tasks": true}), true).await;
+    insert_background_tool(&pool, "slow", 3600, json!({})).await;
+    grant_both(&pool, &t.principal, "chan-1", "tool:slow").await;
+    seed_capability(&pool, "ga", GA, &["kubeclaw.on_turn_reply"]).await;
+    sqlx::query("UPDATE capability_manifest SET hook_config = $2 WHERE name = $1")
+        .bind("ga")
+        .bind(hook_cfg)
+        .execute(&pool)
+        .await
+        .unwrap();
+    grant_both(&pool, &t.principal, "chan-1", "capability:ga").await;
+    let cap = Arc::new(
+        FakeCapability::new(vec![], HashMap::new()).with_endpoint_answer(GA, "kubeclaw.on_turn_reply", CallResult { content: json!([]), is_error: false }, answer_meta),
+    );
+    let llm = Arc::new(FakeLlm::scripted(replies(n)));
+    let sink = Arc::new(RecordingSink::default());
+    let deps = deps_for(&pool, llm.clone(), sink.clone(), cap.clone());
+    (D { pool, _g: g, principal: t.principal, deps, llm, sink, conv: t.conv }, cap)
+}
+
+/// The `reason` of every audit row the reply guard `ga` wrote, in order.
+async fn guard_audit_reasons(d: &D) -> Vec<String> {
+    sqlx::query_scalar("SELECT reason FROM authz_audit WHERE resource = 'guard:ga' ORDER BY id").fetch_all(&d.pool).await.unwrap()
+}
+
+fn guard_args(cap: &FakeCapability) -> Vec<Value> {
+    cap.arguments().into_iter().filter(|(e, _)| e == GA).map(|(_, a)| a).collect()
+}
+
+#[tokio::test]
+async fn an_include_rich_guard_on_a_task_result_turn_receives_the_output_bytes() {
+    use base64::Engine;
+    let (d, cap) = world_guarded(1, json!({"kubeclaw.on_turn_reply": {"include_rich": true}}), None).await;
+    let bytes = text_of(1024);
+    let row = ended_job(&d, Some(&bytes), ok_json("scan finished")).await;
+    assert_eq!(tick(&d).await, vec![(row.id, DeliveryOutcome::Started)]);
+    let args = guard_args(&cap);
+    assert_eq!(args.len(), 1, "the task follow-up is a covered turn: {args:?}");
+    assert_eq!(args[0]["turn_kind"], "task_result");
+    assert_eq!(
+        args[0]["rich"],
+        json!({"attachments": [{"source": "task", "name": "output.txt", "mimeType": "text/plain", "size": 1024, "sha256": sha(&bytes),
+                                 "data": base64::engine::general_purpose::STANDARD.encode(&bytes)}],
+               "links": []}),
+        "the whole file reaches the guard, not the 16 000-character preview"
+    );
+    kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnTurnReplyArgs, &args[0]).unwrap();
+    // a pass delivers the ref by reference, as before
+    assert_eq!(d.sink.last_end().rich.attachments.len(), 1);
+    assert_eq!(bound_count(&d).await, 1);
+}
+
+#[tokio::test]
+async fn an_over_budget_task_output_is_omitted_and_the_guard_still_passes() {
+    let (d, cap) = world_guarded(1, json!({"kubeclaw.on_turn_reply": {"include_rich": true}}), None).await;
+    let bytes = text_of(5 * 1024 * 1024);
+    let row = ended_job(&d, Some(&bytes), ok_json("scan finished")).await;
+    assert_eq!(tick(&d).await, vec![(row.id, DeliveryOutcome::Started)]);
+    let args = guard_args(&cap);
+    assert_eq!(args.len(), 1);
+    let item = &args[0]["rich"]["attachments"][0];
+    assert_eq!((item["source"].as_str(), item["size"].as_u64(), item["data_omitted"].as_bool()), (Some("task"), Some(5 * 1024 * 1024), Some(true)), "{item}");
+    assert!(item.get("data").is_none());
+    assert_eq!(item["sha256"], sha(&bytes), "metadata still identifies the file");
+    assert_eq!(d.sink.last_end().rich.attachments.len(), 1, "an omitted item is not a failure: the pass delivers the ref");
+}
+
+
+/// A bound output whose ref cannot be matched to its stored blob (the recorded size is off by one, so the fetched length differs) makes the
+/// view unavailable: a closed opted-in guard is a Failure (the reply is withheld and the guard was never called with a partial view), a
+/// fail-open one is skipped and the original reply and its attachment stand. (A MISSING blob is unreachable through a real task turn: the
+/// preview read that precedes the turn already drops a ref whose blob is absent; it is covered by `a_missing_bound_blob_is_an_error` and by
+/// the injected `ReplyRich::Unavailable` test.)
+#[tokio::test]
+async fn a_bound_output_that_cannot_be_read_fails_a_closed_reply_guard_and_an_open_one_passes() {
+    for (cfg, closed) in [
+        (json!({"kubeclaw.on_turn_reply": {"include_rich": true}}), true),
+        (json!({"kubeclaw.on_turn_reply": {"include_rich": true, "on_error": "open"}}), false),
+    ] {
+        let (d, cap) = world_guarded(1, cfg, None).await;
+        let bytes = text_of(1024);
+        let row = ended_job(&d, Some(&bytes), ok_json("scan finished")).await;
+        sqlx::query("UPDATE task SET output_size = output_size + 1 WHERE id = $1").bind(row.id.0).execute(&d.pool).await.unwrap();
+        assert_eq!(tick(&d).await, vec![(row.id, DeliveryOutcome::Started)]);
+        assert!(guard_args(&cap).is_empty(), "closed={closed}: the guard is never called with a partial view");
+        let end = d.sink.last_end();
+        let audit = guard_audit_reasons(&d).await;
+        if closed {
+            assert_eq!(end.text, "reply withheld: guard ga unavailable");
+            assert!(end.rich.attachments.is_empty(), "a withheld reply carries no rich output");
+            assert_eq!(audit, vec!["reply_guard_failed".to_string()]);
+        } else {
+            assert_eq!(end.text, "reply 0", "the original reply stands");
+            assert_eq!(end.rich.attachments.len(), 1, "and so does the attachment");
+            assert!(audit.is_empty(), "an open failure writes no row");
+        }
+    }
+}
+
+/// A drop on a task-result turn: the model's text is delivered, the End carries no attachment, and the output file STAYS bound to the
+/// conversation (it was stored before the turn; it is only left off the End).
+#[tokio::test]
+async fn drop_rich_on_a_task_result_turn_leaves_the_output_bound_but_off_the_end() {
+    let (d, cap) = world_guarded(1, json!({"kubeclaw.on_turn_reply": {"include_rich": true}}), Some(json!({"kubeclaw/drop_rich": true}))).await;
+    let bytes = text_of(1024);
+    let row = ended_job(&d, Some(&bytes), ok_json("scan finished")).await;
+    assert_eq!(tick(&d).await, vec![(row.id, DeliveryOutcome::Started)]);
+    assert_eq!(guard_args(&cap).len(), 1);
+    let end = d.sink.last_end();
+    assert_eq!(end.text, "reply 0", "the model's text, unchanged");
+    assert!(end.rich.attachments.is_empty());
+    assert_eq!(bound_count(&d).await, 1, "the output file stays bound to the conversation");
+    let audit = guard_audit_reasons(&d).await;
+    assert_eq!(audit, vec!["reply_rich_dropped".to_string()]);
+}

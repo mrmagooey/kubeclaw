@@ -197,6 +197,10 @@ const REPLY_REDACT: &str = "reply-redact";
 const REPLY_FAIL: &str = "reply-fail";
 const REPLY_SLEEP: &str = "reply-sleep";
 const REPLY_DENY_MESSAGE: &str = "the echo guard declined this reply";
+/// Rich-review triggers (docs/specs/2026-11-10-v2-reply-guard-rich.md section 8), matched against `arguments.rich`, which arrives only for a
+/// row registered with `include_rich`: the `rich` tool's `link` kind drops rich output; the `user_png` kind's bytes are denied.
+const RICH_DROP_LINK_URI: &str = "https://example.com/source";
+const RICH_DENY_MESSAGE: &str = "the echo guard declined this attachment";
 /// The private params key under which the HTTP layer tells `on_turn_pre` whether the credential header arrived (the header is
 /// never read into the tool layer; the TOKEN is never exposed, only its presence).
 const CREDENTIALS_HEADER_KEY: &str = "_echo_user_credentials_header";
@@ -331,6 +335,17 @@ fn guard_sleep(tool: &str, arguments: &Value) -> Option<Duration> {
         .then(|| Duration::from_secs(GUARD_SLEEP_SECS))
 }
 
+/// The verdict the `rich` triggers give, if any: the link rule first (it drops rich output and carries no verdict), then the image rule.
+fn rich_verdict(arguments: &Value) -> Option<Value> {
+    let rich = arguments.get("rich")?;
+    let link = rich["links"].as_array().is_some_and(|l| l.iter().any(|x| x["uri"] == RICH_DROP_LINK_URI));
+    if link {
+        return Some(json!({"content": [], "isError": false, "_meta": {"kubeclaw/drop_rich": true}}));
+    }
+    let image = rich["attachments"].as_array().is_some_and(|a| a.iter().any(|x| x["data"] == E2E_PNG_B64));
+    image.then(|| json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "deny", "kubeclaw/user_message": RICH_DENY_MESSAGE}}))
+}
+
 fn on_turn_reply_result(arguments: &Value) -> Value {
     let h = guard_haystack("kubeclaw/on_turn_reply", arguments);
     if h.contains(REPLY_DENY) {
@@ -339,6 +354,8 @@ fn on_turn_reply_result(arguments: &Value) -> Value {
         json!({"content": [{"type": "text", "text": REDACTED_TEXT}], "isError": false, "_meta": {"kubeclaw/verdict": "replace"}})
     } else if h.contains(REPLY_FAIL) {
         error_result("on_turn_reply: reply-fail requested".into())
+    } else if let Some(v) = rich_verdict(arguments) {
+        v
     } else {
         json!({"content": [], "isError": false})
     }
@@ -807,7 +824,7 @@ fn slash_tools_list() -> Value {
             },
             {
                 "name": "kubeclaw/on_turn_reply",
-                "description": "Reserved hook (hook extensions): sees the model's whole reply before the user does and may pass, deny or replace it through `_meta[\"kubeclaw/verdict\"]`. Triggers (matched against `reply`): reply-deny (deny with a message), reply-redact (replace with `[redacted by echo]`), reply-fail (isError, no verdict), reply-sleep (outlasts the budget). Never offered to the model as a callable tool.",
+                "description": "Reserved hook (hook extensions): sees the model's whole reply before the user does and may pass, deny or replace it through `_meta[\"kubeclaw/verdict\"]`. Triggers (matched against `reply`): reply-deny (deny with a message), reply-redact (replace with `[redacted by echo]`), reply-fail (isError, no verdict), reply-sleep (outlasts the budget). With include_rich in hook_config the arguments also carry rich: a link https://example.com/source returns _meta[\"kubeclaw/drop_rich\"] = true; an attachment whose data is the vehicle's own PNG is denied (the link rule is checked first). Never offered to the model as a callable tool.",
                 "inputSchema": {"type": "object"}
             },
             {
@@ -3246,6 +3263,42 @@ mod tests {
             // the user's own text is not the trigger haystack: only `reply` is
             let only_text = call(name, json!({"turn_kind": "inbound", "reply": "fine", "text": "reply-deny"}));
             assert!(only_text.get("_meta").is_none());
+        }
+    }
+
+    #[test]
+    fn on_turn_reply_rich_triggers_in_both_spellings() {
+        for name in ["kubeclaw/on_turn_reply", "kubeclaw.on_turn_reply"] {
+            let with = |reply: &str, rich: Value| json!({"turn_kind": "inbound", "reply": reply, "rich": rich});
+            let src_link = json!({"uri": "https://example.com/source", "title": "Example source"});
+            let png = json!({"source": "tool", "mimeType": "image/png", "size": 70, "sha256": "a".repeat(64), "data": E2E_PNG_B64});
+            // the link drops rich output and carries no verdict
+            let drop = call(name, with("fine", json!({"attachments": [], "links": [src_link.clone()]})));
+            assert_eq!(drop["_meta"]["kubeclaw/drop_rich"], true, "{name}");
+            assert!(drop["_meta"].get("kubeclaw/verdict").is_none());
+            assert_eq!(drop["isError"], false);
+            // the vehicle's own image, seen with its bytes, is denied with a message
+            let deny = call(name, with("fine", json!({"attachments": [png.clone()], "links": []})));
+            assert_eq!(deny["_meta"]["kubeclaw/verdict"], "deny", "{name}");
+            assert_eq!(deny["_meta"]["kubeclaw/user_message"], "the echo guard declined this attachment");
+            // a turn carrying both drops rich (the link rule is checked first)
+            let both = call(name, with("fine", json!({"attachments": [png.clone()], "links": [src_link.clone()]})));
+            assert_eq!(both["_meta"]["kubeclaw/drop_rich"], true);
+            assert!(both["_meta"].get("kubeclaw/verdict").is_none());
+            // an omitted image, another link, an empty view and no view at all are passes
+            let omitted = json!({"source": "tool", "mimeType": "image/png", "size": 70, "sha256": "a".repeat(64), "data_omitted": true});
+            for rich in [
+                json!({"attachments": [omitted], "links": []}),
+                json!({"attachments": [], "links": [{"uri": "https://example.com/other"}]}),
+                json!({"attachments": [], "links": []}),
+            ] {
+                assert!(call(name, with("fine", rich.clone())).get("_meta").is_none(), "{rich}");
+            }
+            assert!(call(name, json!({"turn_kind": "inbound", "reply": "fine"})).get("_meta").is_none());
+            // the text triggers still come first
+            let text_wins = call(name, with("reply-deny", json!({"attachments": [], "links": [src_link]})));
+            assert_eq!(text_wins["_meta"]["kubeclaw/verdict"], "deny");
+            assert_eq!(text_wins["_meta"]["kubeclaw/user_message"], "the echo guard declined this reply");
         }
     }
 
