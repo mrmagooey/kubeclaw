@@ -65,11 +65,11 @@ make_case() { # $1 = name -> sets C (case dir); builds fixture repo + bare remot
     printf '[package]\nname = "kubeclaw-conformance-channel"\nversion.workspace = true\n[dependencies]\nkubeclaw-proto = { path = "../../crates/proto", version = "0.1.0", default-features = false }\n' > conformance/channel/Cargo.toml
     printf '# Changelog\n\n## [0.1.0] - 2026-10-14\n\n### Added\n- first "release" with a \\ backslash\n- ctl: \ttab \r cr \001 soh\n\n## [0.0.1]\n- old\n' > CHANGELOG.md
     cp "$SCRIPT_DIR/../../.gitignore" .gitignore   # the REAL ignore file, so dist/ handling is tested
-    "$REAL_GIT" init -q -b v2 . && "$REAL_GIT" config user.email t@t && "$REAL_GIT" config user.name t
+    "$REAL_GIT" init -q -b main . && "$REAL_GIT" config user.email t@t && "$REAL_GIT" config user.name t
     "$REAL_GIT" add -A && "$REAL_GIT" commit -qm init
     "$REAL_GIT" init -q --bare "$C/remote.git"
     "$REAL_GIT" remote add forgejo "$C/remote.git"
-    "$REAL_GIT" push -q forgejo v2
+    "$REAL_GIT" push -q forgejo main
   )
   mkdir -p "$C/docker"; printf '{"auths":{"forgejo.test":{}}}' > "$C/docker/config.json"
   printf 'machine forgejo.test login u password p\n' > "$C/netrc"
@@ -180,7 +180,7 @@ grep -q "assets?name=.*sha256" "$C/log"; check "binary mismatch on resume: no ch
 # remote tag at another commit under --resume
 make_case remotetag
 (cd "$C/work" && first=$("$REAL_GIT" rev-parse HEAD) && echo x > f && "$REAL_GIT" add f && "$REAL_GIT" commit -qm two \
-  && "$REAL_GIT" push -q forgejo v2 && "$REAL_GIT" tag -a v0.1.0 -m t && "$REAL_GIT" push -q forgejo "$first:refs/tags/v0.1.0")
+  && "$REAL_GIT" push -q forgejo main && "$REAL_GIT" tag -a v0.1.0 -m t && "$REAL_GIT" push -q forgejo "$first:refs/tags/v0.1.0")
 run_release 0.1.0 --publish --resume; expect_abort "remote tag elsewhere" "remote tag"
 
 # --- 7. failure handling: non-201, push failure, release probe error; each names the resume command
