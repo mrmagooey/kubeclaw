@@ -57,6 +57,10 @@ echo "== waiting for Cilium to be ready =="
 # budget expires.
 kubectl -n kube-system rollout status daemonset/cilium --timeout=600s
 
+# A no-op on a kernel with the iptables CT target; on one without it, Cilium never installs its host-traffic mark rule and
+# kubelet probes to every NetworkPolicy-selected pod are dropped as WORLD (see the script's header).
+"${SCRIPT_DIR}/cilium-kernel-compat.sh"
+
 echo "== loading the e2e images (built on the HOST docker daemon, cached) into minikube's docker daemon =="
 "${SCRIPT_DIR}/build-images.sh" --load-only "${PROFILE}"
 # Capture first: `eval "$(cmd)"` returns 0 even when cmd fails, which would
