@@ -136,6 +136,8 @@ started the turn answers it. The model cannot answer for the user: the decision 
 intercepts before the model sees anything. It may be combined with `background`: a flagged background tool is approved once,
 before the Job starts, and the Job then runs unattended as usual.
 
+A `kubeclaw.on_tool_call` guard capability can also ask for the approval of one specific call, even for a tool without this flag (capability author guide 5n-3, spec `docs/specs/2026-11-12-v2-tool-call-ask.md`). The prompt then has the extra lines `approval requested by guard <cap>` and, when the guard gave a reason, `reason given by guard <cap>: "<reason>"` after the arguments; the `/approve`, `/deny` and expiry lines are unchanged and the refusal texts below apply as for any approval.
+
 The flow, for a turn the user started:
 
 1. Quota, authorization and the argument-schema check run first. A call any of them refuses never produces a prompt.
