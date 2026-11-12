@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ToolManifest",
+  "type": "object",
+  "required": ["name", "image", "description", "args_json_schema",
+               "credentials", "timeout_seconds", "needs_workspace"],
+  "additionalProperties": false,
+  "properties": {
+    "name": { "type": "string", "pattern": "^[a-z0-9_]+$" },
+    "image": { "type": "string", "pattern": "^[^\\s]+@sha256:[a-f0-9]{64}$" },
+    "description": { "type": "string", "minLength": 1 },
+    "args_json_schema": { "type": "object" },
+    "credentials": { "type": "array", "items": { "type": "string" } },
+    "resources": { "type": "object" },
+    "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 3600 },
+    "needs_workspace": { "type": "boolean" },
+    "scratch_mib": {
+      "type": "integer", "minimum": 1, "maximum": 65536,
+      "description": "MiB of private writable disk at /tmp (HOME and TMPDIR point there). Default 256; capped by the operator's KUBECLAW_TOOL_SCRATCH_MAX_MIB."
+    },
+    "run_as": {
+      "type": "object", "additionalProperties": false, "required": ["uid", "gid"],
+      "properties": {
+        "uid": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+        "gid": { "type": "integer", "minimum": 1, "maximum": 2147483647 }
+      },
+      "description": "Run the tool as this non-root uid and gid (fsGroup follows the gid). Default 65532:65532."
+    },
+    "shm_mib": {
+      "type": "integer", "minimum": 1, "maximum": 65536,
+      "description": "MiB of memory-backed /dev/shm. Default: the runtime's 64 MiB. Capped by the operator's KUBECLAW_TOOL_SHM_MAX_MIB."
+    },
+    "user_services": {
+      "type": "boolean",
+      "description": "The tool's own args_json_schema declares a string parameter `service`; at dispatch the coordinator resolves that name among the calling user's own services (and per-user templates the tool does not already name) and gives the Job one KUBECLAW_SERVICE_URL. Requires args_json_schema.properties.service.type == \"string\"."
+    },
+    "requires_approval": {
+      "type": "boolean",
+      "description": "Every call to this tool is held until the user who started the turn answers /approve or /deny. Default false."
+    },
+    "parallel_safe": {
+      "type": "boolean",
+      "description": "Calls to this tool may run concurrently with other opted-in calls of the same model reply (up to KUBECLAW_TURN_TOOL_CONCURRENCY per turn). Ignored for a tool that is background or approval-gated. Default false."
+    },
+    "background": {
+      "type": "object", "additionalProperties": false,
+      "required": ["deadline_seconds"],
+      "description": "Run this tool as a detached Job that outlives the turn (G5c). The model gets a task id at once and the result arrives later as one follow-up turn. timeout_seconds stays REQUIRED by this schema but is IGNORED for a background tool: the Job lives for deadline_seconds, capped by the operator's KUBECLAW_BACKGROUND_JOB_MAX_SECONDS. With reporting: true the Job may post progress notes and spill a large final output (see the tool author guide).",
+      "properties": {
+        "deadline_seconds": { "type": "integer", "minimum": 1, "maximum": 604800 },
+        "reporting": { "type": "boolean", "description": "Default false. Lets the Job post a short progress note (POST /v1/tasks/self/progress) and upload a large final output (POST /v1/tasks/self/output, then .../output/finish) through the workload gateway; the Job receives KUBECLAW_GATEWAY_URL and KUBECLAW_DELEGATION_TOKEN even when the manifest declares no uses.*. Only valid next to deadline_seconds." }
+      }
+    },
+    "identity_claims": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "username": { "type": "boolean" },
+        "email":    { "type": "boolean" },
+        "conversation_kind": { "type": "boolean" },
+        "groups": {
+          "oneOf": [
+            { "type": "boolean" },
+            { "type": "object", "additionalProperties": false,
+              "properties": {
+                "prefixes": { "type": "array", "uniqueItems": true, "minItems": 1,
+                              "items": { "type": "string", "minLength": 1, "maxLength": 128 } },
+                "sources":  { "type": "array", "uniqueItems": true, "minItems": 1,
+                              "items": { "type": "string",
+                                         "pattern": "^(local|oidc:\\*|oidc:.+)$" } }
+              } }
+          ]
+        }
+      }
+    },
+    "uses": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "llm": { "type": "boolean" },
+        "embeddings": { "type": "boolean" },
+        "chat": { "type": "boolean" },
+        "attachments": { "type": "boolean" },
+        "capabilities": { "type": "array", "uniqueItems": true,
+                          "items": { "type": "string", "pattern": "^[a-z0-9_]+$" } }
+      }
+    }
+  }
+}

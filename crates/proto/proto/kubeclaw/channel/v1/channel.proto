@@ -1,0 +1,351 @@
+syntax = "proto3";
+package kubeclaw.channel.v1;
+
+service ChannelService {
+  // Named Session, not Connect: tonic generates a `connect(dst)` client
+  // constructor, and an rpc named Connect collides with it (E0592).
+  rpc Session(stream ChannelMsg) returns (stream CoordinatorMsg);
+
+  // Reads one of this instance's conversation transcripts (user and assistant messages only). Unary. Metadata:
+  // `x-kubeclaw-channel-credential` AND `x-kubeclaw-channel-instance` (the instance the credential belongs to);
+  // either missing or not matching -> UNAUTHENTICATED. A conversation that does not exist for this instance, or that
+  // belongs to another instance, -> NOT_FOUND (the same status, so existence is not an oracle).
+  rpc History(HistoryRequest) returns (HistoryResponse);
+
+  // Erases one of this instance's conversations: the transcript, the attachment bytes no other message of this instance
+  // references, background-task and schedule content that points at it, and every surviving copy of `conversation_ref`.
+  // Unary. Metadata is exactly as for `History` (`x-kubeclaw-channel-credential` AND `x-kubeclaw-channel-instance`;
+  // missing or not matching -> UNAUTHENTICATED). A conversation that does not exist for this instance, or that belongs to
+  // another instance, -> NOT_FOUND with the same text (existence is not an oracle); a second call for the same ref is
+  // therefore NOT_FOUND, which an adapter treats as "already gone". Running and queued turns of the conversation are
+  // cancelled first; if the coordinator cannot take the conversation's turn slot within 10 seconds the call is ABORTED and
+  // nothing is erased (retry). A message that arrives afterwards starts a fresh conversation. An older coordinator
+  // answers UNIMPLEMENTED. Additive: no Features flag.
+  rpc DeleteConversation(DeleteConversationRequest) returns (DeleteConversationResponse);
+}
+
+// new, additive
+message DeleteConversationRequest {
+  // The adapter's own conversation_ref, as sent on `Inbound`. Must be non-empty (INVALID_ARGUMENT otherwise).
+  string conversation_ref = 1;
+}
+
+// new, additive. Empty on purpose: counts or a tombstone id can be added later without breaking callers.
+message DeleteConversationResponse {}
+
+message HistoryRequest {
+  // The adapter's own conversation_ref, as sent on `Inbound`.
+  string conversation_ref = 1;
+  // Opaque cursor: the `next_before` of a previous response. Empty = start from the newest message.
+  string before = 2;
+  // Page size. 0 = 50 (default); above 200 is clamped to 200.
+  uint32 limit = 3;
+}
+
+message HistoryResponse {
+  // Oldest first within the page. Pages walk backwards in time via `before`.
+  // A page may hold fewer than `limit` messages (tool-only rows are skipped): page on `next_before`, never on the count.
+  repeated HistoryMessage messages = 1;
+  // Pass as `before` for the next older page; empty when there are no older messages.
+  string next_before = 2;
+}
+
+message HistoryMessage {
+  // Stable per message; opaque to the adapter.
+  string id = 1;
+  // "user" or "assistant". A "user" row with an empty `native_identity` is NOT necessarily typed by a user: it is a scheduler- or
+  // system-originated prompt the model saw, or a row stored before this field existed.
+  string role = 2;
+  string text = 3;
+  // Unix epoch milliseconds, on the coordinator's clock.
+  int64 ts = 4;
+  // User messages: the sender's `Inbound.native_identity` as the adapter supplied it. Empty for assistant messages
+  // (and for user messages stored before this field existed).
+  string native_identity = 5;
+  repeated AttachmentRef attachments = 6;
+}
+
+message AttachmentRef {
+  string uri = 1;
+  string mime = 2;
+  uint64 size = 3;
+  string sha256 = 4;
+  // Optional filename, advisory only. The coordinator sanitises it on Inbound and on every outbound ref; it never trusts the wire value. May be empty. Sanitise it again before using it on disk.
+  string name = 5;
+}
+
+message Features {
+  bool streaming = 1;
+  bool attachments = 2;
+  // RESERVED: declaring it has no effect today; no message carries thread data, and the coordinator neither sends nor reads it.
+  bool threads = 3;
+  // RESERVED: declaring it has no effect today; no message carries reaction data, and the coordinator neither sends nor reads it.
+  bool reactions = 4;
+  uint32 max_message_bytes = 5;
+  // The adapter can render `OutboundEnd.consulted_links`. A coordinator
+  // never sends links to an adapter that did not declare this.
+  bool consulted_links = 6;
+  // The adapter can delete a message it relayed, by native id, when the coordinator sends `Redact`. A coordinator
+  // never sends `Redact` to an adapter that did not declare this.
+  bool redaction = 7;
+  // The adapter can render `Presence` (a typing indicator). A coordinator never sends `Presence` to an adapter that did not
+  // declare this.
+  bool presence = 8;
+  // The adapter acknowledges every `OutboundEnd` with an `Ack` (rendered, or `Ack.error` on terminal failure) and
+  // tolerates a redelivered end. A coordinator never expects an `Ack` from, and never stores ends for, a session that did
+  // not declare this. Echoed in `Registered.effective_features`.
+  bool acks = 9;
+  // The adapter can render `OutboundEnd.tool_failures`. A coordinator never sends tool failures to a session that did not
+  // declare this (the field is empty on the wire). Echoed in `Registered.effective_features`.
+  bool tool_events = 10;
+  // The adapter may send `MessageRetracted`. The coordinator processes the frame whether or not this is declared (the
+  // declaration is informational, echoed in `Registered.effective_features`, and checked passively by conformance).
+  bool retractions = 11;
+}
+
+message Register {
+  string instance_id = 1;
+  string channel_type = 2;
+  string version = 3;
+  Features features = 4;
+}
+
+message SignedRequest {
+  bytes body = 1;
+  // Header names already lower-cased by the adapter. `map<string, string>`
+  // means a duplicate name collapses to one entry, last-write-wins, with no
+  // record of the earlier value(s) ever having existed -- the adapter, not
+  // this wire type, decides what "duplicate" even means (e.g. whether to
+  // join repeated HTTP header lines with a comma before populating this
+  // map). Task 5 (the coordinator's verification pipeline, the only
+  // consumer of this field): do not trust "already lower-cased" blindly --
+  // a third-party adapter is not this codebase's code (see
+  // reference-adapters-are-vehicles), so look up
+  // `signature_header`/`timestamp_header` here defensively
+  // (`.to_ascii_lowercase()` on the configured header name before indexing,
+  // or an explicit case-insensitive lookup), not by trusting the sender's
+  // claim.
+  map<string, string> headers = 2;
+}
+
+// What an Inbound asks of the coordinator besides carrying a message.
+// proto3: an adapter that never sets `control` sends CONTROL_NONE (0), exactly
+// today's behaviour. A coordinator treats any value it does not know as a
+// refusal (fail closed), never as NONE.
+enum Control {
+  CONTROL_NONE = 0;
+  // Cancel the sender's running turn and queued messages in
+  // `conversation_ref`. `text` and `attachments` are ignored (send them empty).
+  // Honoured only for the same verified principal that owns the turn, and only
+  // on channels whose verification scheme covers this field (see the adapter
+  // guide); otherwise the coordinator answers with an error OutboundEnd.
+  CONTROL_CANCEL = 1;
+}
+
+// Whether the conversation is one-to-one. ADAPTER-ASSERTED. proto3: an adapter that never sets it sends UNSPECIFIED (0).
+// UNSPECIFIED (and every value the coordinator does not know) is treated as GROUP for `dm_only`, `/secret` and link redemption
+// (fail closed). For conversation ownership on an `oidc_jwt` channel it is treated as not-GROUP: the conversation gets an owner.
+enum ConversationKind {
+  CONVERSATION_KIND_UNSPECIFIED = 0;
+  CONVERSATION_KIND_DIRECT = 1;
+  CONVERSATION_KIND_GROUP = 2;
+}
+
+enum IdentityEventKind {
+  IDENTITY_EVENT_KIND_UNSPECIFIED = 0;  // refused (applies nothing)
+  IDENTITY_EVENT_KIND_KEY_CHANGED = 1;
+  IDENTITY_EVENT_KIND_DEVICE_ADDED = 2;
+  IDENTITY_EVENT_KIND_DEVICE_REMOVED = 3;
+}
+
+// A transport-level identity event for a sender. NOT a message: it never creates a turn. ADAPTER-ASSERTED.
+message IdentityEvent {
+  string native_identity = 1;   // un-namespaced, same rule as Inbound.native_identity
+  IdentityEventKind kind = 2;
+  string fingerprint = 3;       // the NEW fingerprint, when the kind has one (never stored: a re-link pins the trusted one)
+}
+
+// ADAPTER-ASSERTED. The sender (or a disappearing-message timer) removed a message the adapter relayed. NOT a message: never
+// creates a turn. Scoped to the session's instance. Empty or over-long (>256 bytes) `native_message_id` is ignored.
+message MessageRetracted {
+  string conversation_ref = 1;
+  string native_message_id = 2;   // the Inbound.native_message_id of the message to retract, verbatim
+}
+
+message Inbound {
+  string conversation_ref = 1;
+  string native_identity = 2;
+  string text = 3;
+  repeated AttachmentRef attachments = 4;
+  string reply_to = 5;
+  string idempotency_key = 6;
+  // Unix epoch milliseconds, on the adapter's clock. Carried on the wire but not read by the coordinator today.
+  int64 ts = 7;
+  bytes signed_payload = 8;
+  SignedRequest signed_request = 9;   // new, additive (proto3 field addition is wire-compatible)
+  Control control = 10;               // new, additive; 0 = a normal message
+  ConversationKind conversation_kind = 11;  // new, additive; 0 = unspecified (treated as GROUP)
+  // The sender's current transport key fingerprint (e.g. a Signal safety-number digest). Adapter-asserted. Empty = "not
+  // asserting one for this message". Read only on weak schemes (none, adapter_attested); at most 256 bytes.
+  string attested_fingerprint = 12;
+  // The platform's own id for THIS message (e.g. a Matrix event id). Empty = not provided. Used only so the coordinator
+  // can ask the adapter to redact a consumed `/secret` message, and as the target of MessageRetracted; never used for
+  // dedupe or routing.
+  string native_message_id = 13;
+}
+
+// Adapter to coordinator. Honoured only from a session that declared `Features.acks`; from any other session it is read and
+// discarded. `Ack{turn_id}` without `error` means that end was rendered (or handed to the platform successfully) and the
+// coordinator stops redelivering it. `Ack{turn_id, error}` means a terminal failure to render: the coordinator stops
+// redelivering and records the failure. An ack for an unknown, repeated or already-finished turn is a no-op.
+message Ack {
+  string turn_id = 1;
+  string native_message_id = 2;
+  Error error = 3;
+}
+
+// RESERVED as a top-level adapter-sent frame: the coordinator reads and discards it for every session. (The `Error` inside
+// `OutboundEnd` is a different use: coordinator to adapter, honoured by adapters. The `Error` inside `Ack` reports a
+// terminal rendering failure when the session declared `Features.acks`.)
+message Error {
+  string code = 1;
+  string message = 2;
+}
+
+message ChannelMsg {
+  oneof payload {
+    Register register = 1;
+    Inbound inbound = 2;
+    Ack ack = 3;
+    Error error = 4;
+    IdentityEvent identity_event = 5;
+    MessageRetracted message_retracted = 6;
+  }
+}
+
+// Where an `OutboundStart` came from.
+enum OutboundOrigin {
+  ORIGIN_UNSPECIFIED = 0;
+  // A reply to an Inbound this session sent; `idempotency_key` / `native_message_id` echo that Inbound's.
+  ORIGIN_REPLY = 1;
+  // Not a reply to any Inbound (a scheduled or background follow-up, a task delivery). Key and native id are empty.
+  ORIGIN_UNSOLICITED = 2;
+}
+
+// Sent when the coordinator ACCEPTS a message (including one that is queued behind a running turn), or starts an
+// unsolicited turn. It is NOT a "running" signal: a queued message gets its Start immediately and may later end with
+// an error (for example `duplicate_delivery` or `turn_cancelled`) without ever having run.
+//
+// Correlate a Start with its Inbound by `idempotency_key` (and `native_message_id`), never by arrival order.
+message OutboundStart {
+  string turn_id = 1;
+  string conversation_ref = 2;
+  // The originating Inbound's `idempotency_key`, verbatim, for ORIGIN_REPLY. Empty for ORIGIN_UNSOLICITED, and for a
+  // reply to an Inbound that carried no key.
+  string idempotency_key = 3;
+  // The originating Inbound's `native_message_id`, verbatim, for ORIGIN_REPLY. Empty otherwise.
+  string native_message_id = 4;
+  OutboundOrigin origin = 5;
+  // True when the message was accepted but is waiting behind a running turn on the same conversation.
+  bool queued = 6;
+  // True on the reply to an Inbound the coordinator consumed as a /secret command (the stored copy of that message must be deleted). Buffered and replayed with the frame; also set on the End in case the Start fell out of the outbound buffer. Redact is unchanged (live, best effort).
+  bool inbound_consumed_secret = 7;
+}
+message OutboundChunk { string turn_id = 1; string text_delta = 2; }
+// A web link a tool reported the turn consulted.
+//
+// TOOL-SUPPLIED and UNVERIFIED: the coordinator checks only that `uri` is a
+// well-formed http(s) URL (no whitespace, no userinfo, <= 2048 bytes) and
+// that `title` is at most 200 characters with control characters removed.
+// It does NOT fetch the URL, does NOT check that the page says what the
+// model claimed, and does NOT check that the model used it. A Link is
+// NOT a citation and NOT an endorsement: render it as "links the tools
+// consulted", never as proof of a statement. Adapters must treat `uri` and
+// `title` as untrusted input (escape for the target surface, never
+// auto-fetch, never auto-open, never unfurl without the user's action).
+message Link {
+  string uri = 1;
+  string title = 2;
+}
+
+// One tool or capability call that failed during the turn. Present only for an adapter that declared `Features.tool_events`.
+// `code` is from a closed set the coordinator may extend: render an unknown code by its `message`. `message` is a fixed English
+// text chosen by `code`: it never carries tool, capability, user or model text.
+message ToolFailure {
+  string tool = 1;     // the model-visible tool name; empty on the `more_failures` entry
+  string code = 2;     // ^[a-z_]+$
+  string message = 3;
+}
+
+message OutboundEnd {
+  string turn_id = 1;
+  string text = 2;
+  repeated AttachmentRef attachments = 3;
+  Error error = 4;
+  // Links the turn's successful tool calls reported as consulted, at most
+  // 20, deduplicated by uri. Present only for adapters that declared
+  // `Features.consulted_links`. See `Link`: tool-supplied, UNVERIFIED, not
+  // citations.
+  repeated Link consulted_links = 5;
+  // The conversation this turn belongs to (the same value as the turn's `OutboundStart.conversation_ref`), so an End can
+  // be routed without its Start (adapter restarted in between, or the Start fell out of the outbound buffer). Empty from
+  // a coordinator older than this field. `OutboundChunk` does not carry it: a chunk still needs its Start.
+  string conversation_ref = 6;
+  // True on the reply to an Inbound the coordinator consumed as a /secret command (the stored copy of that message must be deleted). Buffered and replayed with the frame; also set on the End in case the Start fell out of the outbound buffer. Redact is unchanged (live, best effort).
+  bool inbound_consumed_secret = 7;
+  // The turn's failed tool or capability calls, in call order, at most 32 (entry 32 is `more_failures` when more failed).
+  // Present only for an adapter that declared `Features.tool_events`; additive and ignorable by an older adapter.
+  repeated ToolFailure tool_failures = 8;
+}
+// A typing indicator for a running turn. Sent only to an adapter that declared `Features.presence`, live-only (never buffered
+// and never replayed after a reconnect: a stale typing frame would be wrong). `typing = true` when the turn starts running and
+// every 5 seconds while it runs; `typing = false` once when the turn ends, BEFORE its `OutboundEnd`. A `false` can be lost
+// (disconnect, failover): an adapter must expire a typing indicator locally (suggested: about 10 seconds without a refresh).
+// A turn queued behind another gets nothing until it runs. `turn_id` ties the frame to the turn (additive; empty from an older
+// coordinator).
+message Presence { string conversation_ref = 1; bool typing = 2; string turn_id = 3; }
+
+// Ask the adapter to delete one message it previously delivered as an Inbound. Best-effort; the coordinator never
+// waits for or depends on the outcome.
+message Redact {
+  string conversation_ref = 1;
+  string native_message_id = 2;
+}
+
+message CoordinatorMsg {
+  oneof payload {
+    OutboundStart outbound_start = 1;
+    OutboundChunk outbound_chunk = 2;
+    OutboundEnd outbound_end = 3;
+    Presence presence = 4;
+    Redact redact = 5;
+    // Sent exactly once, as the FIRST frame, after a good Register. Clients
+    // that do not know this variant can ignore it.
+    Registered registered = 6;
+  }
+}
+
+// The coordinator's acknowledgement of a Register.
+message Registered {
+  string instance_id = 1;
+  // The instance's verification scheme as stored ("none", "oidc_jwt",
+  // "adapter_attested", "signed_webhook", "matrix_event").
+  string verification = 2;
+  // The features the coordinator will use for this session (what Register declared).
+  Features effective_features = 3;
+  Limits limits = 4;
+  string server_version = 5;
+  // The instance's operator-supplied `config` object, serialized as JSON ("{}" when absent).
+  string config_json = 6;
+}
+
+message Limits {
+  uint32 max_attachment_bytes = 1;
+  uint32 max_pending_per_conversation = 2;
+  uint32 outbound_buffer_frames = 3;
+  // Largest `Inbound.text` in UTF-8 bytes (checked when `control` is NONE; CANCEL ignores text). Over it the turn is
+  // refused with `message_too_large`. 0 from a coordinator older than this field = not stated.
+  uint32 max_inbound_text_bytes = 4;
+  // Largest `conversation_ref` in bytes (1..=this, no NUL). Otherwise refused with `invalid_conversation_ref`.
+  uint32 max_conversation_ref_bytes = 5;
+}

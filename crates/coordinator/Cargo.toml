@@ -1,0 +1,158 @@
+[package]
+publish = false
+name = "kubeclaw-coordinator"
+edition.workspace = true
+version.workspace = true
+
+[features]
+# Test doubles that must never exist in a shipped binary (`FakeTokenReviewer`, which can trust an UNVERIFIED token).
+# Off by default; the integration suites get it through the self dev-dependency below.
+test-fakes = []
+
+[dependencies]
+kubeclaw-proto = { path = "../proto" }
+# Only used by src/ids.rs, which re-exports ConversationId/ScheduleId
+# defined in Task 2's crates/store. Declared now so this manifest is not
+# edited a second time.
+kubeclaw-store = { path = "../store" }
+kubeclaw-broker = { path = "../broker" }
+# Not used by this task's own code -- added here for Task 5's turn loop,
+# which authorizes every turn/tool-invocation via kubeclaw-policy alongside
+# this task's quota check. Declared now so this manifest is not edited a
+# second time for a dependency Task 5 already knows it needs.
+kubeclaw-policy = { path = "../policy" }
+tonic = { version = "0.12", features = ["tls"] }
+tonic-health = "0.12"
+tokio = { workspace = true }
+# "net" is needed by tests/channel_service.rs's TcpListenerStream, which
+# lets spawn_server serve a listener it bound itself instead of a
+# bind-then-close-then-rebind-by-port-number race.
+tokio-stream = { version = "0.1", features = ["net"] }
+# W2 (registry cycle 2 review follow-up): `CancellationToken` is what lets
+# a live channel `Session` be force-closed on credential rotation/instance
+# delete -- already present transitively (several other workspace crates
+# pull it in), this just names it directly for `channel::registry`.
+tokio-util = "0.7"
+anyhow = { workspace = true }
+uuid = { workspace = true }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+serde = { workspace = true }
+serde_json = { workspace = true }
+async-trait = { workspace = true }
+futures = "0.3"
+rand = "0.8"
+async-stream = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+bytes = "1"
+kube = { version = "0.95", default-features = false, features = ["client", "rustls-tls", "ws"] }
+k8s-openapi = { version = "0.23", features = ["latest"] }
+# The binary explicitly installs ring as the process-default CryptoProvider
+# (see `main` in kubeclaw-coordinator.rs). Exactly kubeclaw-broker's feature
+# set (ring only, no aws-lc-rs) so the shipped dependency graph is unchanged.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# Optional listener TLS (net.rs): same ring-only feature set as rustls above and tonic's own `tls` feature.
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12", "ring"] }
+sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio-rustls", "uuid", "macros"] }
+# Needed by src/schedule/mod.rs (Task 7) for `Trigger::OneShot`'s
+# `DateTime<Utc>` and the scheduler's `now: DateTime<Utc>` parameter --
+# not previously a coordinator dependency. Same version/features as
+# crates/store/Cargo.toml, which already speaks the same `chrono` types
+# across the `kubeclaw_store::schedule` boundary.
+chrono = { version = "0.4", features = ["clock"] }
+# Only used by src/bin/kubeclaw-coordinator.rs's `seed-e2e-fixture`
+# subcommand (Task 10) -- the same crate/feature set
+# crates/store/Cargo.toml already uses for its own admin-seeding CLI.
+clap = { version = "4", features = ["derive", "env"] }
+# The admin REST surface (Task 2, architecture §8) -- same version
+# reference/channel-http already uses for its own axum router.
+axum = "0.7"
+# F1 follow-up (att-f1-brief.md): src/net.rs's `serve_with_header_timeout`
+# bypasses `axum::serve` (which "doesn't support any configuration", per
+# its own doc comment) to reach hyper's HTTP/1 `header_read_timeout` --
+# axum's own `serve.rs` uses exactly this crate the same way internally.
+# Version pin matches what axum 0.7.9 already pulls transitively (see
+# Cargo.lock), so this adds no new version to resolve.
+hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
+# Only for naming the `hyper::body::Incoming` type `net.rs`'s adapter
+# service converts from -- hyper-util's own "server-auto" feature already
+# pulls in the hyper feature set (http1/http2) this needs.
+hyper = "1"
+# The `tower_service::Service` trait `net.rs` needs to drive an
+# `axum::Router` by hand (bypassing `axum::serve`) -- a zero-dependency
+# crate providing only the trait, already present transitively via axum.
+tower-service = "0.3"
+# Local-account password verification (Task 2, spec §2) -- same version
+# crates/store/Cargo.toml already uses for the M1 seed CLI's hashing, so
+# both sides of "hash on seed, verify on login" share one set of params.
+argon2 = "0.5"
+# OIDC ID-token verification (Task 3, spec §2/§3) -- RS256 in addition to
+# the EdDSA `crates/broker/src/token.rs` already speaks. Same version pin
+# as broker's own `jsonwebtoken = "9"` so the two crates' JWT semantics
+# never drift.
+jsonwebtoken = "9"
+# Streamed sha256 of an uploaded attachment (blob.rs, spec A3) -- same
+# version pin as kubeclaw-store's own credential hashing, so the two
+# crates never carry two different sha2 implementations.
+sha2 = "0.10"
+# Needed by src/blob.rs (`blob:sha256:...` refs never carry raw bytes) and,
+# from Task 3 on, the `on_attachment` hook payload and the resolved image
+# block -- non-test code, so it lives here rather than [dev-dependencies].
+base64 = "0.22"
+# `auth::signed_webhook::SignedWebhookVerifier::verify` percent-encodes the
+# admin-authored `verification_credential` path segment before building the
+# broker `/verify/{entry_id}` URL (risk 97 gap-closure) -- same reasoning,
+# and same already-resolved Cargo.lock entry (pulled in transitively via
+# kubeclaw-broker's own direct use), as `auth::matrix`'s identical encoding
+# of a homeserver-controlled room_id.
+percent-encoding = "2"
+# Secret values are held only as `Zeroizing<String>` (spec section 5.2 / plan Global Constraints). `serde` lets
+# `/admin/secrets/:name`'s request body deserialize straight into a `Zeroizing<String>`.
+zeroize = { version = "1", features = ["serde"] }
+unicode-normalization = "0.1"
+
+[dev-dependencies]
+# Enables `test-fakes` for tests/*.rs (they link the library without cfg(test)).
+kubeclaw-coordinator = { path = ".", features = ["test-fakes"] }
+# tests/capability_health.rs drives the prober loop on a paused clock (tokio::time::pause).
+tokio = { workspace = true, features = ["test-util"] }
+# graceful_shutdown.rs integration test: send SIGTERM to the spawned binary.
+libc = "0.2"
+kubeclaw-test-support = { path = "../test-support" }
+wiremock = "0.6"
+# Test-only: `tests/signed_webhook.rs`'s wiremock stand-in for the broker's
+# own `/verify/{entry_id}` route computes a REAL HMAC-SHA256 (not a canned
+# response) so a tampered-body test genuinely exercises a different code
+# path than the positive-control test. Both already resolved in Cargo.lock
+# (via kubeclaw-broker's own direct `hmac`/`sha2` use) -- this adds no new
+# package, same "promoted to direct" reasoning as that crate's own doc
+# comment for the same two crates.
+hmac = "0.12"
+hex = "0.4"
+# Temp-dir fixtures for workspace_frame.rs's/kubeclaw-coordinator.rs's
+# unpack_workspace tests (Task 1, A1/A4/A5) -- already pinned workspace-wide
+# via crates/broker/Cargo.toml's own test-only use, same version here.
+tempfile = "3"
+# G6a capability_tls.rs: a generated CA and an https fixture server. Dev-only; defaults off so no second CryptoProvider
+# feature is added to a test build either (the same posture as reference/channel-irc).
+rcgen = "0.13"
+# Test-only: generates the RSA keypairs Task 3's tests/oidc.rs signs RS256
+# tokens with and publishes as a JWKS. Never a runtime dependency -- the
+# coordinator only ever *verifies* against keys an IdP publishes.
+rsa = "0.9"
+# Fix round 1 (R-G1-2), gap/followups-g1b: lets jobs/k8s.rs's own
+# `#[cfg(test)]` module build a real `kube::Client` over a fake (non-
+# cluster) apiserver via `Client::new(service, ns)` (kube 0.95 accepts any
+# `tower::Service`), so `K8sJobRunner::attempt`/`run_and_collect` can be
+# exercised directly with an injected list/get/create failure -- no new
+# version to resolve: `tower` (incl. its "util" feature, for
+# `tower::util::service_fn`), `http`, and `http-body-util` are already
+# pulled in transitively by `kube`/`kube-client` at these exact versions
+# (see Cargo.lock); this only names them so test code can `use` them.
+tower = { version = "0.4", features = ["util"] }
+# tests/startup_modes.rs serves the reference fake LLM in-process as the coordinator's upstream.
+fake-llm = { path = "../../reference/fake-llm" }
+http = "1"
+http-body-util = "0.1"
+# jobs/k8s.rs stdin_delivery_tests: a fake attach websocket server (already locked via kube's `ws` feature).
+tokio-tungstenite = "0.24"

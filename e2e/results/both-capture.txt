@@ -1,3 +1,0 @@
-    138 "msg":"Failed to mirror capabilities to local DB — RAG provider may still resolve to NullRagProvider"
-    137 "msg":"MCP servers reconfigured from capabilities_update"
-DONE

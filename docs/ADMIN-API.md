@@ -1,0 +1,788 @@
+# KubeClaw admin REST API reference
+
+The coordinator serves its operator API on port 9002 (`KUBECLAW_ADMIN_BIND`). `kubeclaw-admin` is a thin client over
+it. This page lists every route: method, path, the grant and verb it needs, the request and response, and the errors.
+The blob listener (port 9001) is documented last because it takes channel credentials, not admin sessions.
+`crates/coordinator/tests/docs_admin_api.rs` fails if a route registered in the router is missing from this page.
+
+Paths use the router's own `:param` spelling. Percent-encode every path segment; a subject such as the Matrix id
+`@alice:example.org`, or one containing `/`, must be encoded.
+
+## Conventions
+
+### Authentication
+
+Log in with `POST /authenticate`, then send the returned token on every request as `Authorization: Bearer <token>`.
+
+- **Session bearer token.** Obtained from `/authenticate` with a local username and password, or an OIDC `id_token`.
+  A session lasts **one hour** from login (3600 s, fixed, not extended by use). Sessions live in the coordinator's
+  memory: a coordinator restart ends them all, and an expired or unknown token is a `401`. Log in again.
+- **API keys.** Non-interactive clients use a long-lived, revocable API key instead of a session: send
+  `Authorization: Bearer kcak_...`. A key authenticates as its owning user with exactly that user's grants, and stops
+  working when it is revoked, expires, or its owner is disabled (all answered with the same `401`). Keys are created
+  and managed with the `/admin/users/:username/api-keys` routes (see [API keys](#api-keys)); the plaintext is shown
+  once, at creation. A key cannot create keys, and `POST /admin/logout` does not apply to it. `kubeclaw-admin` takes a
+  key with `--api-key` or `KUBECLAW_ADMIN_API_KEY`.
+- A disabled user's sessions stop working at once, and re-enabling the user does not revive a session issued before.
+
+### Authorization: grants and verbs
+
+Every route except `POST /authenticate`, `POST /admin/logout`, `GET /admin/whoami` and `GET /healthz` needs one `admin:<resource>` grant. `GET` routes need
+the `read` verb on it; everything that changes state needs `admin`. A holder of `admin` on a resource also has `read`.
+`admin:*` covers every resource. The canonical resources are `admin:audit`, `admin:capabilities`,
+`admin:channel_instances`, `admin:channel_tokens`, `admin:channels`, `admin:groups`, `admin:quota`, `admin:registration`, `admin:roles`,
+`admin:schedules`, `admin:secrets`, `admin:services`, `admin:tasks`, `admin:tools`, `admin:turns` and `admin:users`
+(underscores, not hyphens). A role created with any other `admin:<x>` grant is refused with a `400`.
+
+Mutations that grant access (roles, bindings, group membership, password and identity changes) also refuse an actor
+who would gain or confer more than they hold: `403` with code `escalation_refused`.
+
+### Errors
+
+Every admin route answers failures with one JSON body, except the deliberate bodiless `401` of `POST /authenticate` (a credentials failure):
+
+```json
+{"code": "invalid_ttl", "message": "ttl_secs must be between 1 and 86400 inclusive, got 0",
+ "field": "ttl_secs"}
+```
+
+`code` is a stable `snake_case` string for programs; `message` is for people. `field` names the request field (or
+query parameter) the error is about, when there is one. A `403` for a missing grant adds `required_permission`
+(`admin:<x>`) and `required_verb` (`read` or `admin`). `kubeclaw-admin` prints the `message` followed by the `code` in
+parentheses, and starts a `404` with `not found: `.
+
+| Status | Typical `code` | Meaning |
+| --- | --- | --- |
+| 400 | `bad_request`, `invalid_body`, `invalid_json`, `invalid_limit`, `invalid_cursor`, `invalid_query`, `invalid_ttl`, `invalid_principal`, `unknown_workload`, `invalid_name`, `invalid_external_ref`, `invalid_kind`, `invalid_id`, `verifier_not_configured` | the request is malformed or names something that does not exist |
+| 401 | `unauthorized` | missing, unknown, expired or revoked credentials (one message for every cause); `POST /authenticate` answers a credentials failure with a `401` and no body |
+| 403 | `forbidden`, `escalation_refused` | the caller lacks the grant, or the change would exceed the caller's own grants |
+| 404 | `not_found` | no such resource |
+| 409 | `conflict`, `already_linked`, `external_name`, `backend_read_only`, `conversation_busy`, `conversation_already_owned`, `user_not_disabled`, `user_erased`, `cannot_disable_self`, `cannot_enable_self`, `cannot_erase_self` | the request conflicts with current state |
+| 422 | `owner_not_allowed`, `erase_not_allowed` | the target is syntactically fine but may not be used: see [Conversations](#conversations) and [POST /admin/users/:username/erase](#post-adminusersusernameerase) |
+| 501 | `admin_oidc_disabled` | `POST /authenticate` with `type: oidc` while admin OIDC login is not enabled (see [POST /authenticate](#post-authenticate)) |
+| other 5xx | `internal_error`, `unavailable`, `bad_gateway` | server side; the cause is in the coordinator log, never in the body |
+
+A body that is not valid JSON, lacks `Content-Type: application/json`, or has a mistyped or missing required field is a `400`. Unknown fields are rejected (`400`) only on the secret and service bodies (`POST /admin/secrets`, `PUT /admin/secrets/:name`, `POST /admin/services`); every other body silently ignores fields it does not know.
+Every request has a 30 second whole-request timeout.
+
+### Pagination
+
+Every list answers `{"items": [...], "next_cursor": <string|null>}` and takes `limit` (default 100, 1 to 500) and
+`cursor`. `next_cursor` is `null` on the last page; otherwise pass it back as `cursor` with the same filters. The
+cursor is opaque (keyset position, never an offset). A `limit` outside 1..=500 is a `400` naming `limit`; a cursor the
+server did not issue is a `400` naming `cursor`.
+
+### Filters, identifiers and mutations
+
+- Per-user filters are `user=<username>`; an unknown username is a `404` naming `user`.
+- Rows about a user carry both `user_id` (UUID) and `username`. Write routes take the username.
+- Every resource has an item URL with `GET`. `DELETE` never takes a body.
+- Mutations return the resource they changed.
+
+### No CORS: use a same-origin proxy
+
+The admin listener sets no CORS headers, on purpose: a browser page on another origin cannot call it. A browser
+admin UI must be served from, or reverse-proxied through, the same origin as the API (a same-origin proxy that
+forwards `/admin/*` and `/authenticate` to port 9002). Never open the API to other origins with a permissive proxy
+rule: the bearer token is all that protects it. The listener is plaintext HTTP unless listener TLS is configured; see
+INSTALL.md.
+
+### `external_ref` syntax
+
+`POST /admin/secrets` registers a pointer to a secret that lives outside KubeClaw. `external_ref` is a string whose
+prefix names the backend, and it must match the configured secret backend:
+
+- `k8s:<secret-name>#<key>`: a key of a Kubernetes Secret in the coordinator namespace (backend `kubernetes`).
+- `vault:<mount>/<path>#<field>`: a field of a Vault KV v2 secret (backend `vault`). It may not point into the
+  managed area (`<mount>/<prefix>/...`), where KubeClaw keeps secrets it writes itself.
+
+The `file` backend cannot hold managed secrets or services. A malformed value is a `400` with `field: "external_ref"`.
+
+## Session
+
+### POST /authenticate
+
+No grant. Body, local user: `{"type": "local", "username": "...", "password": "..."}`; OIDC (needs the admin OIDC
+verifier configured): `{"type": "oidc", "id_token": "..."}`. Response `200 {"token": "<bearer>"}`. Any credentials
+failure (unknown user, wrong password, a rejected `id_token`) is a `401` with no body at all, so an unknown user and a
+wrong password cannot be told apart.
+
+When admin OIDC login is not enabled on the coordinator (`KUBECLAW_ADMIN_OIDC_AUDIENCE` is not set), a `type: oidc`
+body is answered `501` with code `admin_oidc_disabled`, which is not a credentials failure:
+
+```json
+{"code": "admin_oidc_disabled", "message": "admin OIDC login is not enabled on this coordinator (KUBECLAW_ADMIN_OIDC_AUDIENCE is not set)"}
+```
+
+The `501` is decided before the login limiter runs, so it is not counted as a failed login and not audited. It does
+tell an unauthenticated caller whether admin OIDC is enabled (accepted, PROJECT-STATE risk 273).
+
+An OIDC login creates the user on first use. Its username is `oidc:<issuer>:<sub>` (the issuer URL and the token's
+`sub`), which is the name every `/admin/users/:username` route and the CLI show for that user.
+
+Too many failed logins are throttled: while the attempted username, or the TCP peer address, is backed off, the
+request is refused before any password is checked with `429` and code `login_throttled`, plus a `Retry-After` header
+(whole seconds). `X-Forwarded-For` is not consulted. The first four failures are free; from the fifth the backoff starts at one second and doubles with each further failure,
+capped at 15 minutes. A successful login clears the username's counter; the peer address's failures are not cleared by a success and only expire with time, so one valid account cannot reset a password-spraying address. Refusals and failures are audited (never the password).
+
+```json
+{"code": "login_throttled", "message": "too many failed login attempts; retry later"}
+```
+
+### POST /admin/logout
+
+No grant (any valid session token). No body. Revokes the bearer session token at once: `204`, and the same token is
+then a `401` everywhere. A missing, unknown or already-revoked token is `401 unauthorized`. An API key is not a session:
+`400 not_a_session` (revoke a key with `DELETE /admin/users/:username/api-keys/:id`).
+
+### GET /healthz
+
+No grant, no authentication, no body requirement. `200 ok` while the process serves requests. Answered on the admin
+listener (and on the blob listener) outside the request timeout and concurrency limits, so a busy server still answers
+probes. Use it for liveness and readiness checks.
+
+### GET /admin/whoami
+
+No grant (any valid session). Response `{"user_id": "<uuid>", "username": "..."}`. `kubeclaw-admin whoami` prints
+exactly that JSON body.
+
+## Users
+
+Grant `admin:users`.
+
+### GET /admin/users
+
+Read. List of `{user_id, username, status, created_at, status_changed_at}`, ordered by username. `status` is `active`,
+`disabled` or `pending` (an older CLI prints `pending` verbatim). `created_at` is `null` for users that pre-date
+registration policy (migration 0056 does not backfill); `status_changed_at` is the last status change. An OIDC user's
+`username` is `oidc:<issuer>:<sub>`.
+
+Query filters (compose with `limit`/`cursor`):
+
+- `status=active|disabled|pending`: only users in that status. Anything else (including an empty or differently cased value) is `400 invalid_status` (field `status`), never an unfiltered list.
+- `created_after=<RFC 3339>`: only users created strictly after that instant. Users with a `null` `created_at` never match. An unparseable value is `400 invalid_created_after` (field `created_after`). Percent-encode a `+` offset as `%2B` (a raw `+` arrives as a space and is refused), or use `Z`.
+
+The CLI's `kubeclaw-admin users` (and `users list [--status S] [--created-after T]`) prints this list as a bare JSON array of those
+items (all pages merged; it is JSON, not tab-separated text, so a script parses it with `jq`). `kubeclaw-admin users approve <username>` calls `POST /admin/users/:username/approve` and prints the returned user as JSON. Every other `kubeclaw-admin` list command prints JSON too.
+
+### POST /admin/users
+
+Admin. Body `{"username": "...", "password": "..."}` (`password` optional: a user with none cannot log in locally).
+`201` with the user. `409` when the username exists. An erased user's row stays as a disabled tombstone, so its username stays taken: a `POST` with it answers `409`.
+
+### GET /admin/users/:username
+
+Read. The user (same fields as the list items), or `404`.
+
+### POST /admin/users/:username/password
+
+Admin. Body `{"password": "..."}`. Sets the password. `403 escalation_refused` unless the caller dominates the target's
+grants. `404` for an unknown user.
+
+### POST /admin/users/:username/disable
+
+Admin. No body. Disables the user and ends their sessions. Idempotent. `409` when it would disable the last active
+administrator (`409`) or the caller themself (`409 cannot_disable_self`); `403 escalation_refused` as above. Returns the user. A real status change is announced to capabilities declaring `kubeclaw/on_principal_disabled` (capability author guide section 5m).
+
+On a **pending** user this is the reject: `200`, status `disabled`, no `kubeclaw/on_principal_disabled` (consumers never saw the user enabled), audit reason `disable;from=pending`. Rejecting never trips the last-administrator guard. A later `enable` of the rejected user is allowed and fires `kubeclaw/on_principal_enabled`.
+
+### POST /admin/users/:username/enable
+
+Admin. No body. Re-enables the user (sessions issued before are not revived). Idempotent. Enabling your own account returns `409 cannot_enable_self`. Returns the user. Enabling a **pending** user returns `409 user_pending` (approve it, or reject it with `disable`). Every real status change (`enable`, `disable`, `approve`) writes one `authz_audit` row with resource `user:<username>`, the acting admin as principal, and reason `enable` / `disable` / `approve`; an unchanged call writes none. Enabling a user that was erased returns `409` with code `user_erased` (an erased user stays a disabled tombstone; this applies to erases completed after #99 shipped, and re-running erase on an older tombstone marks it). Real status changes and the first complete erase are announced to capabilities declaring the `kubeclaw/on_principal_*` hooks (capability author guide section 5m).
+
+### POST /admin/users/:username/approve
+
+Grant `admin:users` Admin. No body. `pending` to `active` only (the only way a pending user becomes active). Returns the user. `409 user_not_pending` for a user in any other status, `409 cannot_approve_self`, `403 escalation_refused` as for `enable`, `404` for an unknown user. Writes no grants; group-derived roles reconcile on the user's first approved sign-in. Fires `kubeclaw/on_principal_enabled`. Writes one `authz_audit` row (resource `user:<username>`, the acting admin as principal, reason `approve`).
+
+### POST /admin/users/:username/erase
+
+Grant `admin:users` Admin. No body. Erases the data held for a user who is **already disabled** (a pending user must be rejected first: `disable`, then erase) and keeps the user row as a disabled
+tombstone (email and password hash cleared; identity rows kept so a re-login is refused, never re-provisioned). It cancels the
+user's running and queued turns and running tasks, erases each conversation the user owns (the `DeleteConversation` erase), deletes
+the user's schedules, API keys, link codes, quota buckets, group memberships, role bindings, per-user services and secret metadata
+and secret values, scrubs task content (rows kept), and nulls `message.native_identity` labels matching the user's identities.
+Retained: audit rows, shared-room and no-owner messages, identity rows, the username and task shells (see INSTALL, "Retention").
+Tombstones are permanent and usernames are not reusable: there is no user delete, and the retained row is what makes a re-login refuse. A harness that creates users (an e2e suite, say) should give each one a unique username or reset its own database. Idempotent and re-runnable. Exactly one `authz_audit` row is written per accepted request. The first complete erase is announced to capabilities declaring `kubeclaw/on_principal_erased` (capability author guide section 5m).
+
+`200` with the counts:
+
+```json
+{"conversations_erased": 2, "native_identity_scrubbed": 14, "schedules_removed": 1, "tasks_scrubbed": 3,
+ "services_removed": 1, "secrets_removed": 1, "role_bindings_removed": 2}
+```
+
+| Status | `code` | When |
+|---|---|---|
+| 404 | `not_found` | no such user (`field` `username`) |
+| 409 | `cannot_erase_self` | the caller is the target ("cannot erase your own account") |
+| 409 | `user_not_disabled` | the user is still active: `POST /admin/users/:username/disable` first |
+| 409 | `conversation_busy` | an owned conversation's turn slot could not be taken in time; nothing is lost, re-run the erase |
+| 403 | `escalation_refused` | the target holds grants the caller does not (as for every user change) |
+| 422 | `erase_not_allowed` | the target is the anonymous principal or a service principal |
+
+## Registration
+
+The install-wide policy for never-seen OIDC sign-ins (modes `open`, `closed`, `approval`, plus optional group and
+verified-email-domain gates). It takes effect on the next never-seen sign-in; existing users are never re-evaluated. `admin:registration` is a sensitive grant: setting `open` admits new active principals.
+
+### GET /admin/registration
+
+Grant `admin:registration`, read. Answers `{"mode", "allowed_groups", "allowed_email_domains", "pending_max", "updated_at", "updated_by"}`
+(`updated_by` is the acting admin's user id, or `null` for the seeded default `open` / `1000`).
+
+### PUT /admin/registration
+
+Grant `admin:registration`, admin. Body `{"mode": "open|closed|approval", "allowed_groups": [..], "allowed_email_domains": [..], "pending_max": N}`.
+`mode` and `pending_max` are required; unknown fields are refused. This is a full-document replace: omitted lists clear the gate.
+Answers the stored document (same shape as `GET`).
+
+Normalisation: lists are trimmed and de-duplicated (first occurrence wins) before the bound of 64 entries; each entry is 1 to 253 bytes.
+Groups keep their case and must be non-empty after trimming. Groups must not contain control characters. Domains are lowercased and may contain only `a-z`, `0-9`, `.` and `-` (punycode for IDNs), with no
+leading or trailing `.`; wildcards such as `*.corp.com` are refused (matching is exact). `pending_max` is
+`1..=100000` (any non-integer or out-of-range number is a `422` on `pending_max`); lowering it below the current pending count leaves existing pending users alone and only affects new arrivals.
+
+An invalid value is `422 {"code": "invalid_registration_policy", "field": "<field>", "message": "<field>: ..."}`:
+
+| `field` | Refused when |
+|---|---|
+| `mode` | not exactly `open`, `closed` or `approval` (case-sensitive) |
+| `allowed_groups` | an entry is empty after trimming, over 253 bytes or contains a control character, or more than 64 distinct entries |
+| `allowed_email_domains` | an entry is empty, over 253 bytes, has a character outside `a-z0-9.-` (after lowercasing; this covers `@`, wildcards and non-ASCII), starts or ends with `.`, or more than 64 distinct entries |
+| `pending_max` | outside `1..=100000` |
+
+A body that is not a JSON object of the right shape (missing `mode`, a non-numeric `pending_max`, an unknown field) is a `4xx` from the
+generic JSON rejection and nothing is applied. Writes one `authz_audit` row (resource `admin:registration`, verb `admin`, the acting admin
+as principal, reason `mode=..;groups=..;domains=..;pending_max=..`).
+
+## Conversations
+
+Grant `admin:conversations` (Read for the list, Admin for the changes). Conversations are created by channel adapters; these routes
+let an operator find them, bind legacy ones to a user, and erase them. The `ref` returned is the adapter's `conversation_ref` and is
+visible to admins only.
+
+### GET /admin/conversations
+
+Read. Query: `instance` (channel instance id), `owner` (a username, or the literal `none`), `ref` (exact `conversation_ref`), plus
+the usual `limit` and `cursor`. Returns a page of `{id, instance, ref, owner, created_at}`, where `owner` is a username or `null`.
+`owner=none` lists conversations with **no** owner (legacy ones, and those created on schemes other than `oidc_jwt`); consequently a
+user literally named `none` cannot be filtered by username. An unknown `owner` username returns an empty page, not an error.
+`kubeclaw-admin conversation ls [--instance ID] [--owner USER | --unowned] [--ref REF]`.
+
+### GET /admin/conversations/:id
+
+Read. Returns one `{id, instance, ref, owner, created_at}`, the same row the list shows. `400 invalid_id` (field `id`) if the id is
+not a UUID; `404 not_found` for an unknown id. `kubeclaw-admin conversation get <id>`.
+
+### DELETE /admin/conversations/:id
+
+Admin. `204` once the conversation is erased (the same erase as `ChannelService.DeleteConversation`: messages, summaries, attachment
+links, unreferenced blobs, conversation-derived task and schedule text), after cancelling its running and queued turns.
+`400 invalid_id` (field `id`) if the id is not a UUID; `404 not_found` for an unknown id; `409 conversation_busy` if the turn slot
+cannot be taken in 10 seconds (retry). `kubeclaw-admin conversation rm <id>`.
+
+### PUT /admin/conversations/:id/owner
+
+Admin. Body `{"username": "alice"}`. Binds a conversation that has **no owner** to that user; `204`. It is never a transfer:
+`409 conversation_already_owned` if the conversation already has an owner. `404 not_found` for an unknown conversation or username.
+`422 owner_not_allowed` if the target is the anonymous principal, a service principal, or any user that is not active (disabled, or
+an erased tombstone), and `422 owner_not_allowed` (field `id`) if the conversation's channel instance does not verify with
+`oidc_jwt`: ownership never binds elsewhere, where it would lock out every sender in the room. `kubeclaw-admin conversation set-owner <id> <username>`.
+
+## API keys
+
+Admin API keys (`kcak_` followed by 43 base64url characters). Authorization is per target user: the user themself may
+manage their own keys (session or key), anyone else needs `admin:users` (`read` for the `GET` routes, `admin` to create
+or revoke). The caller's right is decided before the target's existence is revealed, so a caller without it gets `403`
+for a user that does not exist too. Only human users have keys (`400 api_key_unsupported_user` otherwise).
+
+A key row is `{id, name, prefix, created_at, expires_at, last_used_at, revoked_at}`: `prefix` is the first 8
+characters of the random part, for recognising a key; the plaintext and its hash are never returned again.
+`last_used_at` is recorded at most once a minute.
+
+### POST /admin/users/:username/api-keys
+
+Admin. Body `{"name": "...", "expires_in_secs": 3600}`: `name` is 1 to 64 characters without control characters (unique
+per user, else `409 api_key_name_taken`); `expires_in_secs` is optional, 60 to 315360000 (ten years), absent = no
+expiry. `201 {id, name, prefix, key, created_at, expires_at}`; `key` is the plaintext, **shown only here**. Errors:
+`400 invalid_name` / `invalid_expiry` (naming the field), `403 api_key_cannot_mint` when the caller authenticated with
+an API key (authenticate with a session), `403 escalation_refused` when issuing a key for another user who holds grants
+the caller lacks, `409 user_pending` when the user is pending approval, `404 user_not_found`.
+
+### GET /admin/users/:username/api-keys
+
+Read. A page of key rows ordered by `(created_at, id)`; takes `limit` and `cursor` as every list does.
+
+### GET /admin/users/:username/api-keys/:id
+
+Read. One key row, or `404 api_key_not_found` (also for a key id that belongs to another user).
+
+### DELETE /admin/users/:username/api-keys/:id
+
+Admin (or the owner). Revokes the key: `revoked_at` is set and the row stays for audit. `204`; idempotent for an
+existing key; `404 api_key_not_found` otherwise. Creation and revocation are audited without the key.
+
+## Identities
+
+Grant `admin:users`. An identity links a `(provider, subject)` pair, such as a chat-channel sender, to a user.
+
+### GET /admin/identities
+
+Read. List of identity rows (`provider`, `subject`, `user_id`, `username`, `needs_relink`, ...), ordered by
+`(provider, subject)`. Filters: `needs_relink=true|false`, `instance=<channel instance id>`. All rows are listed
+unless filtered.
+
+### POST /admin/identities
+
+Admin. Body `{"provider": "channel:<instance>", "subject": "...", "username": "...", "fingerprint": "..."}`
+(`fingerprint` optional: pins the sender's key). `201` with the identity row. `409 already_linked` if it exists;
+`404` for an unknown username (`field: "username"`); `400 invalid_identity`; `403 escalation_refused` unless the
+caller dominates the target user.
+
+### GET /admin/identities/:provider/:subject
+
+Read. One identity row, or `404`.
+
+### DELETE /admin/identities/:provider/:subject
+
+Admin. Unlinks. `204`; `404` when not linked; `403 escalation_refused` as for linking.
+
+### POST /admin/identities/clear-relink
+
+Admin. Body `{"instance": "<channel instance id>", "native_identity": "..."}` (`native_identity` optional: omit it to
+clear a whole instance). Clears `needs_relink`, keeps fingerprints, writes one audit row.
+
+## Registry (tools, capabilities, channel types)
+
+Manifests are JSON documents validated against the manifest schemas; their fields are described in
+`docs/tool-author-guide.md`, `docs/capability-author-guide.md` and `docs/channel-adapter-guide.md`. `PUT` is an upsert: `201` when created, `200` when
+updated; the body may carry `warnings` (advisories that do not block the write). `DELETE` is `204`, or `409` while
+something still references the resource. Reads need `read`, writes `admin`, on the grant shown.
+
+### GET /admin/registry/tools
+
+Grant `admin:tools`, read. List of tool manifests.
+
+### PUT /admin/registry/tools/:name
+
+Grant `admin:tools`, admin. Body: the tool manifest (its `name` must equal `:name`). Returns the manifest. The optional boolean `requires_approval` (default `false`) holds every call of the tool until the user who started the turn answers `/approve <code>` ([tool author guide](tool-author-guide.md#requires_approval)); a non-boolean `requires_approval` is refused with `400`. The optional boolean `parallel_safe` (default `false`) lets calls of the tool run at the same time as other opted-in calls of one model reply ([tool author guide](tool-author-guide.md#parallel_safe)); a non-boolean is refused with `400`. A PUT returns the warnings `parallel_safe has no effect while requires_approval is true (approval-gated calls run alone)` and `parallel_safe has no effect for a background tool (its start returns at once and tasks are created in call order)` when it cannot take effect. Inside `background`, `background.reporting` (optional boolean, default false; only valid next to `deadline_seconds`) lets the Job post progress notes and spill a large final output through the workload gateway; it adds no field to the task shape.
+
+### GET /admin/registry/tools/:name
+
+Grant `admin:tools`, read. The manifest, or `404`. `requires_approval` and `parallel_safe` are always present: a stored `false` is returned as false, never omitted.
+
+### DELETE /admin/registry/tools/:name
+
+Grant `admin:tools`, admin. `204`.
+
+### GET /admin/registry/capabilities
+
+Grant `admin:capabilities`, read. List of capability manifests, each with a `health` view.
+
+### PUT /admin/registry/capabilities/:name
+
+Grant `admin:capabilities`, admin. Body: the capability manifest. Refused when a capability declares a
+`workload.namespace` equal to the coordinator's own namespace. An optional `user_credentials` array names operator per_user service templates (at most 16 distinct, valid service names; `400` otherwise).
+
+The manifest fields. The [capability author guide](capability-author-guide.md) is the authority on what each field means
+([`uses`](capability-author-guide.md#1-declare-uses), [`identity_claims`](capability-author-guide.md#5c-principal-claims-who-is-the-user),
+[`credentials`](capability-author-guide.md#third-party-credentials), [`user_credentials`](capability-author-guide.md#per-user-credentials),
+[`hooks`](capability-server-guide.md#6-hooks), [`endpoint` and `workload`](capability-author-guide.md#5h-deploying-your-capability-with-its-own-chart)); this table only lists what a `PUT` itself checks. Every refusal below is a `400` unless noted. The JSON schema is `crates/proto/schemas/manifest-capability.schema.json`,
+and an unknown field is refused.
+
+| Field | Type | Meaning | Refused with `400` when |
+|---|---|---|---|
+| `name` | string | the capability's name; the `aud` of its identity token | not `^[a-z0-9_]+$`, or `kubeclaw`, or starting `kubeclaw_` or `kubeclaw-`; also (a newly PUT name, including a re-PUT of a stored one) containing `__`, starting or ending with `_`, or longer than 61 characters (`400 invalid_name`, `field: name`) |
+| `image` | string | digest-pinned image reference (provenance only, never verified) | not `<ref>@sha256:<64 hex>` |
+| `endpoint` | string | the MCP URL the coordinator calls | not a valid URL, or a scheme other than `http`/`https`; with `workload`, see below |
+| `credentials` | array of strings | broker catalog ids the capability may be minted tokens for | more than 16 entries, an id absent from the catalog (unless it names an operator service), or an id naming a tunnel or verify-only entry |
+| `user_credentials` | array of strings | per-user service templates | more than 64 raw entries (schema `maxItems`), more than 16 distinct names, or a name not matching `^[a-z0-9][a-z0-9-]{0,62}$` |
+| `hooks` | array of strings | reserved hook names the capability serves | a name that is not one of the ten reserved hooks (each in its two spellings, including `kubeclaw.on_task_complete` and `kubeclaw.on_tool_call`), or both spellings of one hook |
+| `hook_config` | object | per-hook settings keyed by a declared hook name: `budget_secs` (1..=30; the turn hooks, `kubeclaw.on_tool_call` and `on_task_complete`), `mime` (`on_attachment`), `by_handle` (`on_attachment` only: also send attachments above 5 MiB, as a handle; default off; turning it on is logged as `admin registry hook by_handle widened`), `retain` (`on_attachment` only: store the text the hook returns in `_meta["kubeclaw/retain"]` so `kubeclaw/read_attachment` can return it later; default off; turning it on is logged as `admin registry hook retain widened`), `include_text`, `include_rich` (`on_turn_reply` only: send the turn's attachments and links, with the bytes that fit the payload budget; default off; turning it on is logged as `admin registry hook include_rich widened`; a PUT that declares `kubeclaw.on_turn_reply` without it returns the warning `on_turn_reply without include_rich: attachments and links in replies are delivered without this guard's review`, or for a `scope: "all"` hook `mandatory on_turn_reply without include_rich: attachments and links in replies bypass this mandatory review`), `on_error` (`on_turn_pre`, `on_turn_reply`, `on_tool_result` and `on_tool_call`; `on_tool_call` accepts only `budget_secs`, `on_error` and `scope`; declaring `kubeclaw.on_tool_call` makes the PUT return the warning `capability <name> now receives tool arguments: kubeclaw.on_tool_call sees every tool call's validated arguments before the approval prompt` and logs `admin registry hook on_tool_call widened`), `include_content`, `include_metadata`, and `include_result` (`on_task_complete` only: send the finished task's result text, at most 16,000 characters, to the hook; default off; turning it on is logged as `admin registry hook include_result widened`) | a key that is not a declared hook, the same hook keyed in both spellings, a member not allowed on that hook, or a non-boolean `include_result`, `include_rich` on a hook other than `kubeclaw.on_turn_reply` (`hook_config include_rich is only allowed on kubeclaw.on_turn_reply, not {hook}`), a non-boolean `include_rich`, or `by_handle` on a hook other than `kubeclaw.on_attachment` (`hook_config by_handle is only allowed on kubeclaw.on_attachment, not {hook}`), a non-boolean `retain`, or `retain` on a hook other than `kubeclaw.on_attachment` (`hook_config retain is only allowed on kubeclaw.on_attachment, not {hook}`) |
+| `approval_tools` | array of strings | tools whose every call needs the user's approval: `"*"` (all model-visible tools) or the capability's own tool names; absent or `[]` gates nothing; `GET` always returns an array ([capability author guide](capability-author-guide.md#5f-1-approval-for-sensitive-tools-approval_tools)) | more than 64 items, duplicates, or an item not matching `^(\*|[A-Za-z0-9_-]{1,64})$` (so no `kubeclaw/` or `kubeclaw.` hook name, no empty string) |
+| `parallel_tools` | array of strings | tools whose calls may run at the same time as other opted-in calls of one model reply: `"*"` or the capability's own tool names; absent or `[]` opts nothing in; `GET` always returns an array; a tool also in `approval_tools` runs alone, and a PUT then warns `parallel_tools item {item} is also in approval_tools; gated calls run alone` (not for `"*"` beside specific approval items). Tasks started by overlapping calls are created in completion order ([capability author guide](capability-author-guide.md#5f-2-parallel-calls-parallel_tools)) | more than 64 items, duplicates, or an item not matching `^(\*|[A-Za-z0-9_-]{1,64})$` |
+| `upstream` | object | `{"credential": "<catalog Host entry id>"}`: reach the server through the broker, which stamps that entry's credential; echoed by `GET` and `PUT` ([capability author guide](capability-author-guide.md#5k-1-registering-a-third-party-mcp-server-upstream)) | `400` with `code` `invalid_manifest` and `field` `upstream`, first match in this order: `upstream credential <id> is not in the broker catalog`; `upstream credential <id> is a <kind> entry; upstream needs a host entry` (anything but a `Host` entry); `endpoint is not a valid URL`; `endpoint <scheme>://<host>:<port> does not match upstream credential <id> (<scheme>://<host>:<port>)` (port defaulting by scheme); `endpoint must not contain userinfo`; `endpoint must not contain a fragment`; `upstream cannot be combined with <field>` for the first of `hooks`, `user_credentials`, `credentials`, `uses`, `identity_claims`, `workload` that is present. A schema violation (a missing, empty or over-63-character `credential`, or another member) is a plain `400` |
+| `tools` | object | `{"allow": [...], "pins": {tool: sha256}, "descriptions": {tool: text}}`: which of the server's tools the model may see and call, digest pins, description overrides; a PUT replaces the whole manifest, so absent means no policy, and `{}` equals absent after normalisation (`allow: []` is kept and allows nothing); echoed by `GET` and `PUT` ([capability author guide](capability-author-guide.md#5k-2-controlling-a-servers-tool-surface-tools)) | `400` with `code` `invalid_manifest` and `field` `tools`, first match in this order: `tools.pins names <name>, which tools.allow does not list` (first offender in name order); `tools.descriptions names <name>, which tools.allow does not list`. A schema violation (unknown member, bad name pattern, bad pin value, duplicate `allow` entry, description length) is a plain `400`. Warnings, computed from the last recorded surface read before the put and skipped when there is none or it is partial: `tools.allow names <name>, which the last listing does not contain`; `tools.pins.<name> names a tool the last listing does not contain`; `tools.descriptions.<name> names a tool the last listing does not contain`; `tools.pins.<name> does not match the last listing (<sha256>)`. Always: `approval_tools item <name> names a tool that tools.allow excludes` and `parallel_tools item <name> names a tool that tools.allow excludes` for each named item other than `*` when `allow` lacks it. A manifest-changing PUT clears the recorded surface, so a second PUT before the next probe gets no surface warnings |
+| `identity_claims` | object | which principal claims the identity token carries (`username`, `email`, `groups`) | `groups` is an object with neither `prefixes` nor `sources` |
+| `uses` | object | gateway access: `llm`, `embeddings`, `chat`, `attachments`, `tasks`, `capabilities` | `capabilities` names the manifest's own name, a reserved name (`kubeclaw` and anything starting `kubeclaw_` or `kubeclaw-`), or a capability that is not registered |
+| `workload` | object | `namespace` and `service_account` of a capability that exchanges a ServiceAccount token | the namespace is the coordinator's own; the endpoint host is not exactly `<service>.<namespace>.svc.cluster.local`, has userinfo, or is an IP address; the pair belongs to another capability (`409`); `403 escalation_refused` when the change would give a ServiceAccount the grants the caller does not hold |
+
+**`hook_config.scope` (mandatory guards).** `scope` is `"granted"` (the default) or `"all"` and is allowed only on `kubeclaw.on_turn_pre`, `kubeclaw.on_turn_reply`, `kubeclaw.on_tool_result` and `kubeclaw.on_tool_call` (`hook_config scope is only allowed on kubeclaw.on_turn_pre, kubeclaw.on_turn_reply, kubeclaw.on_tool_result and kubeclaw.on_tool_call, not {hook}`; any other value: `hook_config scope must be "granted" or "all"`). An `all` guard runs for every principal, including the anonymous principal and unverified-channel senders. Setting, keeping, changing or removing an `all` hook, replacing a capability that has one (any field) and `DELETE` of one require `admin admin:roles` as well as `admin:capabilities`, otherwise `403` with code `escalation_refused` ("changing a capability with a mandatory (scope all) guard hook requires the `admin admin:roles` permission"). A manifest that declares `user_credentials` together with an `all` guard is `400` with code `mandatory_guard_user_credentials` (field `user_credentials`). Every PUT of a manifest with an `all` hook returns the warnings (each emitted once per mandatory hook) `hook {hook} is mandatory for all principals, including anonymous and unverified-channel senders`, `identity_claims disclose the declared username/email/groups of all principals on verified channels to capability {name} (hook {hook} has scope all)` (only when `identity_claims` is declared non-empty) and `hook {hook} is mandatory and capability {name} declares uses: its own gateway calls run as svc:{name}, which must exist and be active or the guard fails per its on_error` (when `uses` is non-empty); a hook that newly becomes `all` is logged as `admin registry hook scope all set`. An existing `all` hook stays in force if the admin who set it later loses `admin:roles`. What mandatory does not cover: Service-mode `/mcp` calls (a capability acting as itself) are not guarded by any hook, including `all` guards. On `/mcp` only `on_tool_call` runs (with `turn_kind: "gateway"`). A mandatory (`scope: "all"`) `kubeclaw.on_turn_reply` guard reviews every model reply. It does not review capability notices (`kubeclaw/notice`): those are capability-authored, sanitised and attributed text that does not pass through `on_turn_reply`. An anonymous sender reaches a guard only if an `llm_turn` quota bucket exists for the anonymous principal or the channel instance; otherwise the turn is refused before any hook runs. Disabling or retiring the service principal `svc:<capability>` makes an `all` guard that declares `uses` follow its `on_error`: an open guard is skipped (with a warning in the coordinator log, not visible to the user), a closed guard refuses every covered operation. `on_attachment`, `on_turn_post` and `on_task_complete` stay grant-scoped, and `seed-e2e-fixture` (the env-gated test-only writer, exempt from the `admin:roles` check) and direct database edits are operator-trusted: `seed-e2e-fixture` resets `hook_config` to `{}` so it can clear an `all` scope (it never sets one), and a direct database edit can clear or set it.
+
+These are the checks at `PUT` time. They are not re-run later, so a Service renamed or a catalog entry removed after the `PUT` is not noticed here.
+A manifest with neither `workload` nor `upstream` gets the scheme check and, when the host is not a cluster service name or is an IP literal, the warning `endpoint host <host> is not a cluster service name: the KubeClaw identity token for this capability is sent to it; register a third-party server with upstream` (a warning, not a refusal, so existing deployments keep working); give it a fully qualified `<service>.<namespace>.svc.cluster.local` host anyway, because the coordinator's
+resolver has no search domains and a short name fails at call time.
+
+### GET /admin/registry/capabilities/:name
+
+Grant `admin:capabilities`, read. The manifest and its health, or `404`.
+
+### GET /admin/registry/capabilities/:name/tools
+
+Grant `admin:capabilities` (read). The tools the health prober last saw the capability's server list, as the probe identity listed them, with the
+policy's verdict for each. `404` `not_found` for an unknown capability; a known capability with no recorded surface answers
+`{"checked_at": null, "changed_at": null, "partial": false, "tools": []}`.
+
+```json
+{"checked_at": "2026-11-09T10:00:30Z", "changed_at": "2026-11-09T09:12:00Z", "partial": false,
+ "tools": [{"name": "echo", "sha256": "<64 hex>", "status": "admitted", "reason": null, "description": "Echo the text back."},
+           {"name": "sleep", "sha256": "<64 hex>", "status": "dropped", "reason": "not_allowed", "description": "..."}]}
+```
+
+`checked_at` is the health row's `last_ok_at` and is advisory (it may be non-null while the surface is null or older); `changed_at` is when the recorded
+surface last changed. `status` is `admitted` or `dropped`; `reason` is `reserved_name`, `invalid_name`, `duplicate`, `not_allowed` or `pin_mismatch`
+and null when admitted. `description` is the server's own text cut to 2048 characters. `partial` is true when the listing was not the server's whole listing. A cross-capability name `collision` is not recorded, so it
+does not appear; a hook-named tool (`kubeclaw/...`) DOES appear, as `dropped` / `reserved_name`. `kubeclaw-admin registry tools <name>` prints this as a table.
+
+A pin that no longer matches writes a `capability.tool_drift` audit row (verb `admin`, resource `capability:<name>`, reason `capability.tool_drift tool=<name> expected=<pin> seen=<sha256>`) when the prober stores the changed surface.
+
+Accepted limits: any manifest-changing PUT clears the recorded surface, so the next probe re-audits a still-wrong pin once; if writing the drift audit row fails after the surface is stored, that audit is lost (failures only log); collisions are not shown in the admin view, `reserved_name` entries are; another coordinator replica may write a surface judged under the previous policy for up to one probe interval after a PUT, which can cause one spurious drift audit; a partial listing that drops a still-wrong pinned tool and a later listing that restores it re-audits once.
+
+The workload gateway's `/mcp` `tools/call` adds two refusals (both `403`, `permission_error`, audited): `tool_not_allowed` (the capability's `tools.allow` omits the tool; no quota consumed) and `tool_pin_unverified` (the tool is pinned and a fresh listing did not match it, could not be fetched or took over 4 seconds, so a pinned call to an unreachable capability ends here; the quota unit was already spent, because quota is taken before verification). The check verifies the first entry of that name in the listing as fetched (an incomplete listing is not distinguished), and the server can change between the verifying listing and the call (time-of-check to time-of-use).
+
+### DELETE /admin/registry/capabilities/:name
+
+Grant `admin:capabilities`, admin. `204`.
+
+### GET /admin/registry/channels
+
+Grant `admin:channels`, read. List of channel type manifests.
+
+### PUT /admin/registry/channels/:name
+
+Grant `admin:channels`, admin. Body: the channel manifest (`type` equals `:name`; `credential_mode` is `local` or
+`brokered`; `allowed_entries` is the catalog entries instances of the type may be issued tokens for).
+
+### GET /admin/registry/channels/:name
+
+Grant `admin:channels`, read. The manifest, or `404`.
+
+### DELETE /admin/registry/channels/:name
+
+Grant `admin:channels`, admin. `204`; `409` while an instance of the type exists.
+
+## Channel instances
+
+Grant `admin:channel_instances`.
+
+### GET /admin/channel-instances
+
+Read. List of instances `{id, type, config, ...}`; an instance's `system_prompt` is included when set and omitted when
+unset (operator configuration, not a secret).
+
+### PUT /admin/channel-instances/:id
+
+Admin. Body: `{"id": "<:id>", "type": "<channel type>", "config": {...}}` plus optional `verification_credential` and
+`verification_namespace` (signed-webhook channels), and an optional `system_prompt` (the operator system prompt for the
+instance's turns): at most 32768 UTF-8 bytes, not whitespace-only, no NUL, otherwise `400` naming `system_prompt`. A `PUT`
+is a full replace, so a `PUT` without `system_prompt` clears it. `201` on create, with a one-time `credential` (the adapter's
+bearer secret; stored only as a hash and never shown again); `200` on update. `400` for an unknown `type`, a body
+`id` that differs from the URL, or a signing secret another instance already uses. A channel type whose
+verification scheme this coordinator has no verifier for (`oidc_jwt` without the OIDC settings and without an
+instance `oidc` override, `matrix_event` without the Matrix settings, `signed_webhook` without the signing
+settings) is `400` with code `verifier_not_configured` and `field: "verification"`; the message names the settings to
+configure. Configure the verifier first, then register the instance (an instance registered earlier keeps failing
+closed with `identity_unavailable` until the verifier is configured). Both `201` and `200` carry
+`"warnings": ["no role is bound to this channel instance: its users get no tools"]` while no binding with
+`subject_kind` `channel_instance` names the instance (the field is absent otherwise; the CLI prints it as `warning: ...` on stderr).
+
+### GET /admin/channel-instances/:id
+
+Read. The instance, or `404`.
+
+### DELETE /admin/channel-instances/:id
+
+Admin. `204`; `409` while a schedule still targets it. A live session of the instance is ended.
+
+### POST /admin/channel-instances/:id/credential
+
+Admin. No body. Rotates the credential: the response carries the new one-time `credential`; the old one stops working
+at once, including for an adapter that is connected (it is disconnected and must reconnect).
+
+## Roles, bindings, groups, quota
+
+### GET /admin/roles
+
+Grant `admin:roles`, read. List of `{name, permissions: [{verb, resource}]}`.
+
+### PUT /admin/roles/:name
+
+Grant `admin:roles`, admin. Body `{"permissions": [{"verb": "invoke|read|admin", "resource": "..."}]}`. `201` on
+create, `200` on update. `400` for an `admin:<x>` resource that is not canonical (the message lists them) and for a
+protected role name; `403 escalation_refused` unless the caller dominates the new permission set.
+
+### GET /admin/roles/:name
+
+Grant `admin:roles`, read. The role, or `404`.
+
+### DELETE /admin/roles/:name
+
+Grant `admin:roles`, admin. `204`; same dominance guard as `PUT`; protected roles are refused.
+
+### POST /admin/bindings
+
+Grant `admin:roles`, admin. Body `{"role": "...", "subject_kind": "user|group|channel_instance", "subject": "..."}`
+where `subject` is a username, a group name or a channel instance id. `201` with the binding
+`{role, subject_kind, subject, user_id?}` and, for a channel instance whose trust cap narrows the role, `warnings`
+and `ceiling`. `403 escalation_refused` unless the caller dominates the role.
+
+### GET /admin/bindings
+
+Grant `admin:roles`, read. List of bindings. Filters: `role=`, `subject=`.
+
+### GET /admin/bindings/:role/:subject_kind/:subject
+
+Grant `admin:roles`, read. One binding, or `404`.
+
+### DELETE /admin/bindings/:role/:subject_kind/:subject
+
+Grant `admin:roles`, admin. `204`. Same dominance guard as `POST`, plus a guard against removing the last
+administrator binding.
+
+### GET /admin/groups
+
+Grant `admin:groups`, read. List of groups with local and IdP member counts.
+
+### POST /admin/groups
+
+Grant `admin:groups`, admin. Body `{"name": "..."}`. `201` with the group; `409` if it exists.
+
+### GET /admin/groups/:name
+
+Grant `admin:groups`, read. The group, or `404`.
+
+### DELETE /admin/groups/:name
+
+Grant `admin:groups`, admin. `204`; `409` while a role is bound to it (the message names the roles).
+
+### GET /admin/groups/:name/members
+
+Grant `admin:groups`, read. List of `{username, source}` (`source` is `local` or an IdP issuer).
+
+### PUT /admin/groups/:name/members/:username
+
+Grant `admin:groups`, admin. No body. Adds a local member; `201` the first time, `200` if already a member. `404` for
+an unknown group or user; `403 escalation_refused` unless the caller dominates every role bound to the group.
+
+### DELETE /admin/groups/:name/members/:username
+
+Grant `admin:groups`, admin. Removes the local membership. `204`; `404` when not a member; `409` when the only
+membership is IdP-sourced (the message names the issuer); same dominance guard as `PUT`.
+
+### GET /admin/quota
+
+Grant `admin:quota`, read. List of buckets `{subject: {user}|{channel_instance}, kind, capacity, refill_per_second,
+tokens}`.
+
+### PUT /admin/quota
+
+Grant `admin:quota`, admin. Body `{"subject": {"user": "<username>"} | {"channel_instance": "<id>"}, "kind": "...",
+"capacity": <number > 0>, "refill_per_second": <number >= 0>}`. `201` on create, `200` on update, with the bucket.
+`400` for both or neither subject, an unknown kind or a bad number; `404` for an unknown subject.
+
+### GET /admin/quota/:subject_kind/:subject/:kind
+
+Grant `admin:quota`, read. One bucket. `subject_kind` is `user` or `channel_instance`. `400` for an unknown subject
+kind or quota kind; `404` when there is no bucket.
+
+### DELETE /admin/quota/:subject_kind/:subject/:kind
+
+Grant `admin:quota`, admin. `204`. Removing a named subject's bucket makes that kind unlimited again; removing the
+anonymous user's bucket makes it denied.
+
+## Tokens
+
+### POST /admin/channel-tokens
+
+Grant `admin:channel_tokens`, admin. Mints a tunnel token (channel type `credential_mode: local`) or a broker token
+(`brokered`) for a channel adapter. Body:
+
+| Field | Meaning |
+| --- | --- |
+| `channel_type` | a registered channel type |
+| `entries` | optional non-empty, duplicate-free subset (at most 64) of the type's `allowed_entries`; omitted means all of them |
+| `workload` | the id of an **existing channel instance**; the token is bound to it (`400`, `field: "workload"`, otherwise) |
+| `principal` | a free-form label of 1 to 128 printable characters. It becomes the token's `sub` claim and is what the broker logs as `principal=` in its tunnel audit lines. It grants nothing and is not looked up anywhere; pick something that identifies the adapter in logs (`400`, `field: "principal"`, otherwise) |
+| `ttl_secs` | optional lifetime, 1 to the configured maximum; omitted means the maximum |
+
+The maximum is `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS` (default 86400, minimum 60; an invalid value stops the
+coordinator at startup). A larger `ttl_secs` is refused, not clamped: `400`, `code: "invalid_ttl"`,
+`field: "ttl_secs"`. Response `{"token": "...", "expires_at": <unix seconds>}`. Entries unknown to the live catalog or
+of the wrong kind for the type's `credential_mode` are a `400`. The mint writes an `authz_audit` row
+(`resource = channel-token:<workload>`); the token itself is never logged or stored.
+
+A running adapter renews its own token without an admin: see `POST /v1/channel-token` below.
+
+### POST /admin/registry/capabilities/:name/service-token
+
+Grant `admin:capabilities`, admin. Body (optional, may be empty): `{"ttl_secs": n}` (default 30 days, maximum 90).
+Response `{"token": "..."}`. `404` for an unknown capability; `409` for a capability that declares `workload` (it
+obtains tokens by exchange) or whose service principal is disabled.
+
+### POST /admin/registry/capabilities/:name/service-token/rotate
+
+Grant `admin:capabilities`, admin. Same body. Rotates the capability's token epoch, which invalidates every earlier
+token. A legacy capability gets `{"token": "..."}`; a `workload` capability gets the new epoch and no token.
+
+## Secrets and services
+
+### GET /admin/secrets
+
+Grant `admin:secrets`, read. Metadata only, never a value: shared secrets (`kind: "shared"`, with `name`,
+`updated_at`, `updated_by`, and the external pointer if any) first, then one entry per user who holds per-user keys
+(`kind: "per_user"`, `user_id`, `username`, `count`).
+
+The two kinds have different fields (a per-user entry has no `name`), so **branch on `kind`** rather than on which
+fields are present. The optional query parameter `kind=shared` or `kind=per_user` keeps only that kind (no `kind`
+parameter is the mixed list above, unchanged); any other value is `400` with code `invalid_kind` and `field: "kind"`.
+`limit` and `cursor` apply as on every list. A cursor is a position in the one ordering (all shared entries, then the
+per-user ones), so it is not tied to the filter that produced it: it never returns an entry of the wrong kind, but
+a cursor taken from one filter and sent with another can skip or end the list. Keep the same `kind` for a whole paging
+run. The CLI is `kubeclaw-admin secret ls --kind shared|per_user`.
+
+### POST /admin/secrets
+
+Grant `admin:secrets`, admin. Body `{"name": "...", "external_ref": "..."}`. Registers (or updates) a pointer to a
+secret held elsewhere; KubeClaw never writes or deletes it. `name` matches `^[a-z0-9][a-z0-9_-]{0,62}$`. See
+`external_ref` syntax above. `201` when new, `200` when updated; `409 external_name` when the name is a managed secret.
+
+### GET /admin/secrets/:name
+
+Grant `admin:secrets`, read. One shared secret's metadata, or `404`.
+
+### PUT /admin/secrets/:name
+
+Grant `admin:secrets`, admin. Body `{"value": "..."}` (1 to 8192 bytes). Stores a managed secret in the backend.
+`409 external_name` if the name is an external pointer, `409 backend_read_only` on the `file` backend, `503
+secret_store_unavailable` when the store is unreachable. The value is never returned or logged.
+
+### DELETE /admin/secrets/:name
+
+Grant `admin:secrets`, admin. `204`. `404` unknown; `409` while a service references the secret.
+
+### GET /admin/services
+
+Grant `admin:services`, read. List of services. Filters: `user=<username>` or `operator=true` (not both),
+`status=pending|active|disabled|rejected`. Each row has `id`, `name`, `username`, `user_id`, `scope`, `url`,
+`status`, `shared_secret`, `keys` (count of user keys), `created_by`, `created_at`.
+
+### POST /admin/services
+
+Grant `admin:services`, admin. Body `{"name": "...", "url": "https://...", "auth": "bearer|header:<Name>|basic:<user>|body:<field>|query:<param>|json:<field>",
+"secret": "<shared secret name>", "per_user": false}`. Creates an operator service, active at once. The URL must be
+https with a DNS host. `201` with the service; `400` for a bad URL, `auth` or an unknown secret; `409` for a
+duplicate name.
+
+### GET /admin/services/:id
+
+Grant `admin:services`, read. The service, or `404`.
+
+### DELETE /admin/services/:id
+
+Grant `admin:services`, admin. `204` when deleted; `202 {"status": "deleting"}` when a backend failure left it for
+the reaper to retry (calling again also retries); `404` unknown.
+
+### POST /admin/services/:id/approve
+
+Grant `admin:services`, admin. `pending` or `disabled` to `active`. Returns the service; `409` from any other state.
+
+### POST /admin/services/:id/reject
+
+Grant `admin:services`, admin. `pending` to `rejected`. `409` from any other state.
+
+### POST /admin/services/:id/disable
+
+Grant `admin:services`, admin. `pending` or `active` to `disabled`. `409` from any other state.
+
+## Schedules, tasks and turns
+
+Cancels are soft and idempotent, and are recorded in the audit log with the operator.
+
+### GET /admin/schedules
+
+Grant `admin:schedules`, read. List of schedules (`trigger` is `{cron}` or `{at}`). Filters: `user=<username>`,
+`include_cancelled=true`.
+
+### GET /admin/schedules/:id
+
+Grant `admin:schedules`, read. One schedule (cancelled ones included). `400` for a non-UUID id; `404`.
+
+### DELETE /admin/schedules/:id
+
+Grant `admin:schedules`, admin. Cancels the schedule.
+
+### GET /admin/tasks
+
+Grant `admin:tasks`, read. List of background tasks (no `result_content`). Filters: `user=<username>`, `status=`. Each task carries `group` (the task group id from `kubeclaw/join_tasks`, or `null`).
+
+### GET /admin/tasks/:id
+
+Grant `admin:tasks`, read. One task, with its retained `result_content`. `400` for a non-UUID id. The same `group` key.
+
+### DELETE /admin/tasks/:id
+
+Grant `admin:tasks`, admin. Cancels a running task; any other status is reported unchanged.
+
+### GET /admin/turns
+
+Grant `admin:turns`, read. List of live turns (running or queued). Filter: `user=<username>`.
+
+### GET /admin/turns/:turn_id
+
+Grant `admin:turns`, read. One live turn; `404` when unknown or already ended.
+
+### DELETE /admin/turns/:turn_id
+
+Grant `admin:turns`, admin. Cancels a running turn or removes a queued one. `404` for an unknown or ending turn.
+
+## Audit
+
+### GET /admin/audit/authz
+
+Grant `admin:audit`, read. The authorization audit log, newest first (`id`, `user_id`, `username`, `resource`, `verb`,
+`verdict`, `reason`, `created_at`). Filters: `user=<username>`, `verdict=allow|deny`, `resource=`, `since=<RFC 3339>`.
+The cursor is keyset (the last id), so paging stays correct while new rows arrive.
+
+## Blob listener (port 9001)
+
+The blob listener is for channel adapters and is authenticated by a channel instance's own credential, not an admin
+session. It is reachable only from channel pods. Its errors use the same JSON body as above, except the two blob
+routes' plain-text refusals.
+
+### POST /v1/blobs
+
+Channel credential. Uploads an attachment: `x-kubeclaw-channel-instance: <instance id>` and
+`x-kubeclaw-channel-credential: <channel credential>` (the older `x-kubeclaw-instance` with `Authorization: Bearer` is
+still accepted when neither channel-prefixed header is present; never a mix), `Content-Type` an allowed image, `audio/*` or document type, raw bytes (at most 5 MiB) as the body. See
+`docs/channel-adapter-guide.md`.
+
+### GET /v1/blobs/:sha256
+
+Channel credential. Fetches a stored attachment by the SHA-256 hex digest the upload returned.
+
+### POST /v1/channel-token
+
+Renews a channel adapter's own tunnel (or broker) token, so a long-running adapter never needs an admin credential.
+
+Headers (the same credential check as the gRPC `Session`):
+
+- `x-kubeclaw-channel-credential: <the instance's channel credential>`
+- `x-kubeclaw-channel-instance: <the instance id>`
+
+Body (optional): `{"ttl_secs": n, "entries": ["..."]}`. `ttl_secs` is 1 to `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS`; omitted
+means the maximum. `entries` is a non-empty, duplicate-free subset of the channel type's `allowed_entries`; omitted means
+all of them. An entry outside the set is `400 invalid_entries` with `field: "entries"`. Renewal does not remember how the
+original token was minted: an adapter whose token was minted narrow must pass the same `entries` when it renews, or the
+renewed token names every allowed entry.
+
+Response `200 {"token": "...", "expires_at": <unix seconds>}`. The token is for **that instance only**
+(`workload` and `principal` are the instance id) and names the entries in its channel type's `allowed_entries`; the
+credential mode decides the token kind exactly as for the admin mint. A missing, wrong or foreign credential, or an
+unknown instance, is `401 unauthorized` and mints nothing. `400 invalid_ttl` (`field: "ttl_secs"`) when `ttl_secs` is
+above the maximum. Every renewal writes an `authz_audit` row (`resource = channel-token:<instance>`,
+`via = channel:<instance>`). There is no extra rate limit.
+
+An adapter should renew before expiry (for example at 80% of the token's lifetime) and re-read its token file or
+reload the token in memory; the old token stays valid until its own expiry, and a tunnel already open is not cut
+when its token expires (a token is checked when a tunnel is opened). The reference adapters re-read their token files
+(IRC on every connection, web on every request) but do not renew by themselves: see the channel adapter guide,
+section 16.

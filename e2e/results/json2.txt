@@ -1,2 +1,0 @@
-Executed 6/6 tests (4 passed, 2 failed, 0 skipped)
-JSON2_DONE

@@ -1,0 +1,112 @@
+# The M2b reference MCP capability (reference/capability-summarise). T2 per the
+# architecture spec's trust-tier table: egress broker-only, ingress only
+# from the coordinator.
+#
+# Labels are what make that real, not aspirational:
+#   - `kubeclaw.io/workload: "true"` is what `kubeclaw-workload-egress`
+#     (networkpolicy.yaml) selects -- without it this pod is matched by NO
+#     NetworkPolicy at all, which in Kubernetes means UNRESTRICTED egress
+#     (this exact bug has shipped in this repo before). That policy's
+#     egress clauses grant exactly broker:8443 and restricted-dns:53 -- T2,
+#     verbatim -- and its ingress clause grants `from: app=coordinator`.
+#   - `kubeclaw.io/role: capability` is what `coordinator-egress`
+#     (coordinator.yaml) selects on ITS OWN egress side: the coordinator's
+#     NetworkPolicy is a static allow-list, and without this label on the
+#     capability pod, the coordinator's own restrictive egress would block
+#     it from ever dialling this pod in the first place, regardless of
+#     what this pod's own ingress policy permits.
+#   - `kubeclaw.io/tier: "t2"` is not currently read by any NetworkPolicy
+#     selector (only T1's carve-out checks `tier`) -- carried for the same
+#     documentation reason `build_job_spec` (crates/coordinator/src/jobs/k8s.rs)
+#     stamps `tier: t3` on tool Job pods.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: capability-summarise
+  namespace: kubeclaw-e2e
+  labels:
+    app: capability-summarise
+    kubeclaw.io/workload: "true"
+    kubeclaw.io/role: capability
+    kubeclaw.io/tier: "t2"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: capability-summarise
+  template:
+    metadata:
+      labels:
+        app: capability-summarise
+        kubeclaw.io/workload: "true"
+        kubeclaw.io/role: capability
+        kubeclaw.io/tier: "t2"
+    spec:
+      automountServiceAccountToken: false
+      # Same reasoning as coordinator.yaml/broker.yaml/tool-job.yaml: the
+      # shared workload NetworkPolicy permits DNS egress only to
+      # restricted-dns, never the cluster's default kube-dns, so this pod
+      # cannot resolve broker.kubeclaw-e2e.svc.cluster.local at all without
+      # this override.
+      dnsPolicy: "None"
+      dnsConfig:
+        nameservers: ["10.96.0.53"]
+      containers:
+        - name: capability-summarise
+          image: capability-summarise:e2e
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 8080
+          env:
+            - name: KUBECLAW_BROKER_URL
+              value: "http://broker.kubeclaw-e2e.svc.cluster.local:8443"
+            - name: KUBECLAW_CAPABILITY_NAME
+              value: "summarise"
+            - name: KUBECLAW_HTTP_BIND
+              value: "0.0.0.0:8080"
+            - name: KUBECLAW_GATEWAY_URL
+              value: "http://broker.kubeclaw-e2e.svc.cluster.local:8443/kubeclaw-gateway"
+          # This pod does not bind its listener until it has fetched a key
+          # set from the broker at least once (main.rs's
+          # fetch_keys_at_startup) -- so a passing readiness/liveness probe
+          # here already proves the broker was reachable, not merely that
+          # the process started.
+          #
+          # Verified against this exact cluster (Task 8): with no
+          # startupProbe, the livenessProbe's own initialDelaySeconds is
+          # too short whenever the broker itself is mid-restart (e.g. a
+          # fresh signing-key rollout) -- kubelet kills the container for
+          # failing liveness while it is still legitimately retrying
+          # fetch_keys_at_startup, well before it has ever bound a
+          # listener. The startupProbe below gives that retry loop a long,
+          # separate allowance; livenessProbe/readinessProbe only start
+          # being evaluated once it succeeds once.
+          startupProbe:
+            tcpSocket:
+              port: 8080
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 3
+          livenessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: capability-summarise
+  namespace: kubeclaw-e2e
+  labels:
+    app: capability-summarise
+spec:
+  selector:
+    app: capability-summarise
+  ports:
+    - port: 8080
+      targetPort: 8080

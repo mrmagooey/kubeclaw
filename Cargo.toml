@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/proto",
+    "crates/store",
+    "crates/policy",
+    "crates/broker",
+    "crates/coordinator",
+    "crates/test-support",
+    "reference/tool-http-get",
+    "reference/tool-http-request",
+    "reference/tool-slow",
+    "reference/tool-workspace-read",
+    "conformance/tool",
+    "reference/channel-http",
+    "conformance/channel",
+    "conformance/capability",
+    "reference/fake-llm",
+    "reference/capability-echo",
+    "reference/capability-summarise",
+    "reference/capability-external",
+    "reference/capability-auth-proxy",
+    "reference/channel-web",
+    "reference/channel-matrix",
+    "reference/tcp-echo",
+    "reference/channel-local",
+    "reference/channel-irc",
+    "reference/channel-webhook",
+    "reference/channel-device",
+]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "MIT"
+repository = "https://github.com/mrmagooey/kubeclaw"
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+async-trait = "0.1"

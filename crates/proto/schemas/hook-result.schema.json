@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HookResult",
+  "description": "What a capability returns from a hook call: an MCP tool result plus optional `_meta[\"kubeclaw/user_message\"]` (an on_turn_pre deny) and `_meta[\"kubeclaw/verdict\"]`: `deny` (on_turn_pre, on_tool_result, on_turn_reply, on_tool_call), `replace` (on_tool_result and on_turn_reply only) or `rewrite` (on_tool_call only, with the replacement arguments as an object in `_meta[\"kubeclaw/arguments\"]`); no key means pass; any other string is a Failure at runtime; and `_meta[\"kubeclaw/consumed\"]` (on_attachment only): `true` means the hook handled every attachment it received without producing text. Unlike the arguments schemas, additionalProperties is NOT false here: the capability authors the object, MCP may add result fields, and a result carrying extra keys must not be rejected. Empty `content` is the documented 'not handled' reply. And `_meta[\"kubeclaw/notice\"]` (a string; read from on_tool_result, on_turn_post and on_task_complete only and ignored on every other hook, on_tool_call included): text the coordinator sanitises (at most 500 characters), prefixes with the capability name and delivers to the user in the conversation the hook ran for (docs/specs/2026-10-30-v2-hook-notices.md); it is never shown to the model. And `_meta[\"kubeclaw/retain\"]` (an array of {index, text}; on_attachment only, and only for a capability whose hook_config.retain is true): text the coordinator stores with each attachment, by descriptor index, so kubeclaw/read_attachment can return it on a later turn (at most 24000 characters per attachment, malformed entries ignored at runtime; docs/specs/2026-11-08-v2-retained-attachment-text.md).",
+  "type": "object",
+  "required": ["content"],
+  "properties": {
+    "isError": { "type": "boolean" },
+    "content": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["type"],
+        "properties": {
+          "type": { "type": "string" },
+          "text": { "type": "string" }
+        },
+        "allOf": [
+          { "if": { "properties": { "type": { "const": "text" } } },
+            "then": { "required": ["text"] } }
+        ]
+      }
+    },
+    "_meta": {
+      "type": "object",
+      "properties": {
+        "kubeclaw/user_message": { "type": "string" },
+        "kubeclaw/verdict": { "type": "string" },
+        "kubeclaw/consumed": { "type": "boolean" },
+        "kubeclaw/retain": { "type": "array", "items": { "type": "object", "required": ["index", "text"], "properties": { "index": { "type": "integer", "minimum": 0 }, "text": { "type": "string" } } }, "description": "kubeclaw/on_attachment only, and only for a capability whose hook_config.retain is true: text to store with each attachment (by descriptor index) for kubeclaw/read_attachment. Malformed entries are ignored." },
+        "kubeclaw/notice": { "type": "string" },
+        "kubeclaw/arguments": { "type": "object" }
+      }
+    }
+  }
+}

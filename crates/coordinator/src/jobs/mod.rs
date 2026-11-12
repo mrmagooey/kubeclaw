@@ -1,0 +1,724 @@
+//! `JobRunner`: mints a capability token naming exactly the credentials a
+//! tool manifest declares, runs the tool as a Kubernetes `Job`, and turns
+//! whatever came back into a `JobResult` the turn loop can hand to the
+//! model. `k8s.rs` is the real implementation; `fake.rs` is what
+//! integration tests use instead of a live cluster.
+
+use std::collections::BTreeMap;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use kubeclaw_broker::token::SvcDescriptor;
+use kubeclaw_broker::{Catalog, CredentialId, Destination};
+use kubeclaw_store::task::TaskId;
+use kubeclaw_store::PrincipalId;
+use serde::{Deserialize, Serialize};
+
+/// Env names the coordinator reserves on a tool Job (spec §3.9): the delegation token under
+/// its two names, the embeddings and chat gateway URLs and the attachments gateway URL. A resolved `base_url_envs` naming one
+/// is refused at run time and, for `uses.llm`/`uses.embeddings`/`uses.chat`/`uses.attachments` tools, at registration.
+pub const RESERVED_DELEGATION_ENVS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "KUBECLAW_DELEGATION_TOKEN",
+    "KUBECLAW_EMBEDDINGS_BASE_URL",
+    "KUBECLAW_CHAT_BASE_URL",
+    "KUBECLAW_GATEWAY_URL",
+];
+
+pub mod disabled;
+pub mod fake;
+pub mod k8s;
+
+pub use disabled::DisabledJobRunner;
+pub use fake::FakeJobRunner;
+pub use k8s::K8sJobRunner;
+
+/// Mirrors the `tool_manifest` row (`crates/store/migrations/0003_registry.sql`)
+/// and the shape it's validated against (`crates/proto/schemas/manifest-tool.schema.json`).
+/// Field names and types must stay in lockstep with both — `credentials` in
+/// particular is what `credential_ids` below turns into the exact token
+/// scope, so a drift here silently widens or narrows what a tool can spend.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolManifestRow {
+    pub name: String,
+    pub image: String,
+    pub description: String,
+    pub args_json_schema: serde_json::Value,
+    pub credentials: Vec<String>,
+    pub resources: serde_json::Value,
+    pub timeout_seconds: i32,
+    pub needs_workspace: bool,
+    #[serde(default)]
+    pub uses: kubeclaw_store::registry::Uses,
+    #[serde(default)]
+    pub identity_claims: Option<kubeclaw_store::registry::IdentityClaimsDecl>,
+    /// `tool_manifest.background_deadline_seconds` (G5c): `Some` = this tool ALWAYS runs as a detached background
+    /// Job; the value is the manifest's requested lifetime (the operator ceiling is applied at start).
+    #[serde(default)]
+    pub background_deadline_seconds: Option<i32>,
+    /// `tool_manifest.background_reporting` (docs/specs/2026-10-30-v2-task-progress-and-output.md 4.1): the Job gets a task-mode
+    /// delegation and `KUBECLAW_GATEWAY_URL` even with an empty `uses`, so it can post progress notes and spill a large output. Only
+    /// meaningful together with `background_deadline_seconds` (the table CHECK).
+    #[serde(default)]
+    pub background_reporting: bool,
+    /// `tool_manifest.user_services` (spec 5.1): the tool picks one of the caller's own services (or a template it does not
+    /// already name) through its `service` argument.
+    #[serde(default)]
+    pub user_services: bool,
+    /// `tool_manifest.requires_approval` (docs/specs/2026-10-22-v2-tool-approval.md 3.1): every call is held for the
+    /// user's /approve.
+    #[serde(default)]
+    pub requires_approval: bool,
+    /// `tool_manifest.parallel_safe` (docs/specs/2026-11-08-v2-parallel-tool-calls.md 4.1): the operator vouches that concurrent calls
+    /// of this tool are safe. Read only by `VisibleTool::parallel_eligible`; ignored for a background or approval-gated tool.
+    #[serde(default)]
+    pub parallel_safe: bool,
+    /// `tool_manifest.scratch_mib` (docs/specs/2026-10-25-v2-tool-scratch.md): MiB of writable `/tmp`; `None` = 256. The
+    /// operator ceiling is applied when the Job spec is built.
+    #[serde(default)]
+    pub scratch_mib: Option<i32>,
+    /// `tool_manifest.run_as_*` (docs/specs/2026-10-27-v2-tool-pod-small.md M1): the non-root ids the Job runs as;
+    /// `None` = 65532:65532.
+    #[serde(default)]
+    pub run_as: Option<kubeclaw_store::registry::RunAs>,
+    /// `tool_manifest.shm_mib` (same spec): MiB of memory-backed `/dev/shm`; `None` = no volume. The operator ceiling is
+    /// applied when the Job spec is built.
+    #[serde(default)]
+    pub shm_mib: Option<i32>,
+}
+
+/// The JSON piped to the tool's stdin — same shape as
+/// `crates/proto/schemas/tool-invocation.schema.json`, which
+/// `reference/tool-http-get` and `conformance/tool` already speak against.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolInvocation {
+    pub tool: String,
+    pub arguments: serde_json::Value,
+    pub turn_id: String,
+    pub workspace: String,
+}
+
+/// One owned attachment, decoded and ready to push into the tool Job's
+/// workspace (spec A3/A4) -- `sha256`/`mime` are the stored blob's own
+/// values (never a channel's claim), `bytes` are the raw, already
+/// base64-decoded file content. Never serialized to the tool's OWN
+/// stdin (`ToolInvocation` stays byte-for-byte unchanged, A4) -- this
+/// only ever reaches `workspace_frame::encode_frames` inside
+/// `K8sJobRunner`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkspaceAttachment {
+    pub sha256: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
+/// The main tool container's own name -- previously an inline literal
+/// in `build_job_spec`'s JSON and nowhere else; named now because
+/// Task 3's explicit `attach_and_feed_stdin` call needs to pass it
+/// alongside the new init-container name below, and two independent
+/// literals for "tool" would be a silent-drift risk the init
+/// container's name doesn't have (A11).
+pub(crate) const TOOL_CONTAINER_NAME: &str = "tool";
+
+/// A5's exact init-container name.
+pub(crate) const WORKSPACE_INIT_CONTAINER_NAME: &str = "kubeclaw-workspace-init";
+
+/// `Timeout` and `Error` are deliberately separate variants, not
+/// `Error { exit_code: Option<i32>, .. }` with `None` meaning "never
+/// started". M1 shipped that collapse once already — a Job that ran, failed,
+/// and exited non-zero, and a Job that never got scheduled at all, both
+/// became indistinguishable "it didn't work" states to whatever consumed
+/// the result, which is precisely the ambiguity this enum exists to rule
+/// out at the type level: a `match` that doesn't handle `Timeout`
+/// separately from `Error` fails to compile, it doesn't just fail to fire.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JobResult {
+    Ok(serde_json::Value),
+    Error { exit_code: i32, stderr_tail: String },
+    Timeout,
+}
+
+/// The container `reason` that means the kubelet killed it for exceeding its memory limit (architecture spec §7.2).
+pub const OOM_KILLED_REASON: &str = "OOMKilled";
+/// A `JobResult::Error` tail starting with one of these two is a resource-limit kill (`tool_resource_limit`). Typed tool
+/// failures classify by these named constants, never by literals; a drift test builds each text through its producer.
+pub const KILLED_OOM_PREFIX: &str = "killed: OOMKilled";
+pub const KILLED_EVICTED_PREFIX: &str = "killed: evicted";
+/// Fixed `JobResult::Error` tails of platform failures (the tool never ran, or its output was unusable).
+pub const WORKSPACE_NOT_PREPARED: &str = "the tool's workspace could not be prepared";
+pub const TOOL_OUTPUT_NOT_UTF8: &str = "tool output was not valid UTF-8";
+
+/// The error every defaulted background method returns (spec §7.1, SD3): a runner that only implements `run` must
+/// fail a background request loudly, never succeed vacuously.
+pub const BACKGROUND_NOT_SUPPORTED: &str = "background jobs are not supported by this runner";
+
+/// The typed form of [`BACKGROUND_NOT_SUPPORTED`]: `err.downcast_ref::<BackgroundNotSupported>()` tells a runner that
+/// cannot run background Jobs from a real infrastructure failure without comparing strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackgroundNotSupported;
+
+impl std::fmt::Display for BackgroundNotSupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(BACKGROUND_NOT_SUPPORTED)
+    }
+}
+
+impl std::error::Error for BackgroundNotSupported {}
+
+/// Everything `start_background` needs (spec §7.1). Deliberately no `Debug`: it holds tokens and attachment bytes.
+pub struct BackgroundStart {
+    pub task: TaskId,
+    pub tool: ToolManifestRow,
+    pub inv: ToolInvocation,
+    pub principal: PrincipalId,
+    pub attachments: Vec<WorkspaceAttachment>,
+    pub delegation: Option<String>,
+    pub identity: Option<String>,
+    pub deadline_seconds: u64,
+    pub created_at: DateTime<Utc>,
+    /// What dispatch resolved for the services this tool uses (spec 5.1).
+    pub services: ServiceGrant,
+}
+
+/// What one dispatch resolved for the services a tool uses (spec 5.1). `descriptors` are signed into the Job's broker token;
+/// `service_ids` are the manifest `credentials` entries those descriptors replace (they are NOT catalog ids and must not be
+/// resolved or minted as such); `envs` tell the tool where each service is (`<broker origin>/s/<uuid>`); `per_user_names` names the
+/// per-user (user-keyed) ones for the `secret_missing` / `binding_mismatch` hint. Holds no secret value.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ServiceGrant {
+    pub descriptors: Vec<SvcDescriptor>,
+    pub service_ids: Vec<String>,
+    pub envs: BTreeMap<String, String>,
+    pub per_user_names: Vec<String>,
+}
+
+impl ServiceGrant {
+    pub fn is_empty(&self) -> bool {
+        self.descriptors.is_empty() && self.service_ids.is_empty() && self.envs.is_empty()
+    }
+}
+
+/// How `start_background` ended without an infrastructure error: the invocation was fed, or the start failed with
+/// the opaque `tool_job_failed` / `workspace_failed` result.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StartOutcome {
+    Fed,
+    Failed(JobResult),
+}
+
+/// One inspection of a background Job (spec §7.1, §9.2). `fed` says whether the invocation was ever delivered
+/// (the Job's fed marker): a `Finished` that was never fed produced a result without input and must never be
+/// collected (SD9, plan note P1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BgObservation {
+    Missing,
+    Terminating,
+    Pending {
+        fed: bool,
+    },
+    Running {
+        fed: bool,
+    },
+    Finished {
+        exit_code: i32,
+        reason: Option<String>,
+        fed: bool,
+    },
+    DeadlineExceeded,
+    PodLost,
+}
+
+/// `delete_background`: a 404 is `NotFound`, not an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    Deleted,
+    NotFound,
+}
+
+#[async_trait]
+pub trait JobRunner: Send + Sync {
+    /// A plain `async fn`, not something that reserves a thread: the
+    /// concurrency model is that the calls of a turn run one after another
+    /// unless the operator opted them in (`parallel_safe`), in which case
+    /// `drive_parallel_segment` in `turn/mod.rs` polls several `run()`
+    /// futures at once (bounded by `KUBECLAW_TURN_TOOL_CONCURRENCY`), with
+    /// nothing in this trait managing a pool.
+    async fn run(
+        &self,
+        tool: &ToolManifestRow,
+        inv: &ToolInvocation,
+        principal: &PrincipalId,
+        attachments: &[WorkspaceAttachment],
+        // Spec §4.6: the gateway delegation token for a tool whose `uses`
+        // is non-empty; `None` otherwise.
+        delegation: Option<&str>,
+        // Spec §3.5: the identity token for a tool that declares `identity_claims`;
+        // `None` otherwise. Delivered as a file only.
+        identity: Option<&str>,
+    ) -> anyhow::Result<JobResult>;
+
+    /// P9: how the operator's egress profiles treat this registry tool, asked BEFORE the approval check and before a
+    /// background task is queued. It is a trait method, not a `TurnDeps` field, because the runner already owns the
+    /// loaded profiles and re-resolves them at spawn: one source of truth. Defaulted to `Unbound` (no profiles), so a
+    /// runner that holds profiles, as `K8sJobRunner` does, MUST override it or its profiles are silently ignored here.
+    fn egress_gate(&self, _tool: &ToolManifestRow) -> crate::egress::EgressGate {
+        crate::egress::EgressGate::Unbound
+    }
+
+    /// `run` for a tool whose dispatch resolved services (spec 5.1). The default delegates an EMPTY grant to `run` and refuses a
+    /// non-empty one: a runner that cannot mint descriptors must never run the tool without the credential it was granted.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_with_services(
+        &self,
+        tool: &ToolManifestRow,
+        inv: &ToolInvocation,
+        principal: &PrincipalId,
+        attachments: &[WorkspaceAttachment],
+        delegation: Option<&str>,
+        identity: Option<&str>,
+        services: &ServiceGrant,
+    ) -> anyhow::Result<JobResult> {
+        if services.is_empty() {
+            return self
+                .run(tool, inv, principal, attachments, delegation, identity)
+                .await;
+        }
+        anyhow::bail!("this job runner cannot run a tool with service credentials")
+    }
+
+    /// G5c: create the detached Job, wait for its pod, feed the invocation, mark it fed. `Failed` carries the opaque
+    /// `tool_job_failed` / `workspace_failed` result; an `Err` is an unexpected infrastructure error (the caller treats
+    /// both as a failed start). Defaulted so `run` and every other implementor stay valid (SD3).
+    async fn start_background(&self, _req: &BackgroundStart) -> anyhow::Result<StartOutcome> {
+        return Err(BackgroundNotSupported.into());
+    }
+    /// ONE inspection of the cluster. A non-404 API error is the `Err`: a failed measurement is never a state (SD4).
+    async fn observe_background(&self, _task: TaskId) -> anyhow::Result<BgObservation> {
+        return Err(BackgroundNotSupported.into());
+    }
+    /// Reads the main container's log and maps it to the result (exactly one JSON value, size-capped).
+    async fn collect_background(&self, _task: TaskId) -> anyhow::Result<JobResult> {
+        return Err(BackgroundNotSupported.into());
+    }
+    /// Deletes the Job by its deterministic name (`propagationPolicy: Background`); 404 is `NotFound`, not an error.
+    async fn delete_background(&self, _task: TaskId) -> anyhow::Result<DeleteOutcome> {
+        return Err(BackgroundNotSupported.into());
+    }
+}
+
+/// Where a tool's gateway delegation token lives inside the container
+/// (spec §4.6) -- a file, same reasoning as `TOOL_TOKEN_MOUNT_PATH`.
+pub(crate) const TOOL_DELEGATION_MOUNT_PATH: &str = "/var/run/kubeclaw/delegation";
+
+/// Where a tool's identity token lives inside the container (spec §3.5) -- a file,
+/// beside `TOOL_TOKEN_MOUNT_PATH` and `TOOL_DELEGATION_MOUNT_PATH`.
+pub(crate) const TOOL_IDENTITY_MOUNT_PATH: &str = "/var/run/kubeclaw/identity";
+
+/// Where the tool contract says the capability token lives inside the
+/// container (architecture spec §6.2) — a file, never an env var.
+pub(crate) const TOOL_TOKEN_MOUNT_PATH: &str = "/var/run/kubeclaw/token";
+
+/// The credential set a minted token must name for this tool: exactly
+/// `tool.credentials`, converted to the broker's `CredentialId` newtype,
+/// no more. This is the one function standing between "the registry row
+/// says what a tool may spend" and "the token actually says that" — every
+/// caller of `KeyRing::mint` for a tool Job must build its `creds` argument
+/// through this, not by hand, so there's a single place that could ever
+/// smuggle in an extra credential.
+///
+/// T13(i), second gate: independent of the registration-time check
+/// (`admin::validation::tunnel_or_verify_credential_ids`, Task 5). Every
+/// `tool.credentials` id must resolve to a catalog entry that is NOT a
+/// `Destination::Tunnel` -- a tool must never be minted a token naming one,
+/// however its row reached the database (a row that predates Task 5's
+/// check, or one that reached `tool_manifest` some other way). Risk 97
+/// gap-closure (signed_webhook, T3): the same refusal now also covers
+/// `Destination::Verify` -- a verify-only entry has no upstream either, and
+/// exists solely for the coordinator's own `/verify/{entry_id}` call
+/// (`claims.workload == "coordinator"`-gated there); a tool Job token must
+/// never be minted naming one.
+///
+/// Deliberately a small, self-contained check here rather than a call out
+/// to `admin::validation::tunnel_or_verify_credential_ids` (which classifies the same
+/// property): that module is private to `admin`, so reusing it would mean
+/// widening admin's own internals into a public surface for a dispatch
+/// concern that has nothing to do with the HTTP admin layer. More
+/// importantly, this is explicitly a *second, independent* gate against a
+/// row that already slipped past the first one -- sharing one
+/// implementation between "checked at registration" and "re-checked at
+/// dispatch" would mean a bug in that single function defeats both gates
+/// at once, which is exactly the common-mode failure defense-in-depth
+/// exists to avoid. The duplicated logic is three lines; that's cheaper
+/// than the coupling.
+#[cfg(test)]
+pub(crate) fn credential_ids(
+    tool: &ToolManifestRow,
+    catalog: &Catalog,
+) -> anyhow::Result<Vec<CredentialId>> {
+    credential_ids_skipping(tool, catalog, &[])
+}
+
+/// T11: true when at least one of the Job token's `creds` is a `Public` or `Tcp` catalog entry (a CONNECT target). An id with no
+/// catalog entry is not.
+pub(crate) fn has_connect_cred(creds: &[CredentialId], catalog: &Catalog) -> bool {
+    creds.iter().any(|c| {
+        catalog.entries.iter().any(|e| {
+            e.id == c.0 && matches!(e.destination, Destination::Public { .. } | Destination::Tcp { .. })
+        })
+    })
+}
+
+/// `credential_ids` for a dispatch that resolved some of the manifest's `credentials` to service descriptors: those NAMES are left
+/// out of the token's `creds` (a service is a descriptor, never a catalog credential), and every other id still goes through the
+/// second tunnel / verify gate above.
+pub(crate) fn credential_ids_skipping(
+    tool: &ToolManifestRow,
+    catalog: &Catalog,
+    skip: &[String],
+) -> anyhow::Result<Vec<CredentialId>> {
+    let wanted: Vec<&String> = tool
+        .credentials
+        .iter()
+        .filter(|id| !skip.contains(id))
+        .collect();
+    for id in &wanted {
+        if let Some(entry) = catalog.entries.iter().find(|e| &e.id == *id) {
+            if matches!(
+                entry.destination,
+                Destination::Tunnel { .. } | Destination::Verify { .. }
+            ) {
+                anyhow::bail!(
+                    "tool '{}' declares credential '{id}', which names a tunnel or verify-only \
+                     catalog entry -- a tool may never be minted a token naming one",
+                    tool.name
+                );
+            }
+        }
+        // An id with no catalog entry at all is `resolve_base_url_envs`'s
+        // concern (catalog drift, an existing operator-error path) --
+        // deliberately not duplicated here.
+    }
+    Ok(wanted.into_iter().cloned().map(CredentialId).collect())
+}
+
+/// Keep only the last `max_lines` lines. A misbehaving tool can log
+/// forever; the model only ever sees a bounded stderr tail (architecture
+/// spec §7.2). Mirrors `conformance/tool`'s `tail` — not shared as a
+/// dependency because that crate is a test harness, not a library this
+/// production code should depend on.
+pub(crate) fn tail(s: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = s.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
+}
+
+#[cfg(test)]
+mod tail_tests {
+    use super::tail;
+
+    #[test]
+    fn tail_keeps_only_the_last_n_lines_in_order() {
+        assert_eq!(tail("a\nb\nc\nd", 2), "c\nd");
+    }
+
+    #[test]
+    fn tail_returns_everything_when_shorter_than_the_limit() {
+        assert_eq!(tail("a\nb", 10), "a\nb");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kubeclaw_broker::KeyRing;
+    use std::time::Duration;
+
+    fn manifest(name: &str, credentials: Vec<&str>) -> ToolManifestRow {
+        ToolManifestRow {
+        requires_approval: false,
+        parallel_safe: false,
+        user_services: false,
+            uses: Default::default(),
+            name: name.to_string(),
+            image: "example.com/tool@sha256:0000000000000000000000000000000000000000000000000000000000000000".to_string(),
+            description: "test tool".to_string(),
+            args_json_schema: serde_json::json!({}),
+            credentials: credentials.into_iter().map(str::to_string).collect(),
+            resources: serde_json::json!({}),
+            timeout_seconds: 30,
+            needs_workspace: false,
+            identity_claims: None,
+            background_deadline_seconds: None,
+            background_reporting: false,
+            scratch_mib: None,
+            run_as: None,
+            shm_mib: None,
+        }
+    }
+
+    #[test]
+    fn a_minted_token_names_exactly_the_manifest_declared_credentials() {
+        let ring = KeyRing::generate("k1");
+        let tool = manifest("web_search", vec!["brave_search"]);
+        let creds = credential_ids(&tool, &Catalog::default()).unwrap();
+        let token = ring
+            .mint("job-abc", "user:alice", &creds, Duration::from_secs(60))
+            .expect("mint should succeed");
+        let claims = ring.verify(&token).expect("freshly minted token verifies");
+        assert_eq!(claims.creds, vec!["brave_search".to_string()]);
+    }
+
+    #[test]
+    fn a_tool_declaring_two_credentials_gets_a_token_naming_both_and_nothing_else() {
+        let ring = KeyRing::generate("k1");
+        let tool = manifest("multi", vec!["brave_search", "internal_rag"]);
+        let creds = credential_ids(&tool, &Catalog::default()).unwrap();
+        let token = ring
+            .mint("job-abc", "user:alice", &creds, Duration::from_secs(60))
+            .unwrap();
+        let claims = ring.verify(&token).unwrap();
+        let mut got = claims.creds.clone();
+        got.sort();
+        assert_eq!(
+            got,
+            vec!["brave_search".to_string(), "internal_rag".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_tool_declaring_no_credentials_still_gets_a_valid_empty_scoped_token() {
+        // The token file is always present at the fixed mount path (spec
+        // §6.2) — a credential-less tool is not a special case that skips
+        // minting; it's a token whose `creds` list happens to be empty.
+        let ring = KeyRing::generate("k1");
+        let tool = manifest("no_creds_tool", vec![]);
+        let creds = credential_ids(&tool, &Catalog::default()).unwrap();
+        let token = ring
+            .mint("job-abc", "user:alice", &creds, Duration::from_secs(60))
+            .unwrap();
+        let claims = ring.verify(&token).unwrap();
+        assert!(claims.creds.is_empty());
+    }
+
+    fn tunnel_catalog() -> kubeclaw_broker::Catalog {
+        kubeclaw_broker::Catalog {
+            entries: vec![kubeclaw_broker::CatalogEntry {
+                websocket: false,
+                id: "tunnel-echo".to_string(),
+                destination: kubeclaw_broker::Destination::Tunnel {
+                    tunnel_host: "tcp-echo".into(),
+                    tunnel_port: 9000,
+                },
+                scheme: Default::default(),
+                position: kubeclaw_broker::CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn credential_ids_refuses_a_tool_naming_a_tunnel_entry() {
+        // T13(i), second gate: a row that predates the registration check
+        // (Task 5) or reached the database some other way must still be
+        // refused HERE, at the last point before a token would be minted.
+        let tool = manifest("web_search", vec!["tunnel-echo"]);
+        let err = credential_ids(&tool, &tunnel_catalog())
+            .expect_err("must refuse a tunnel-destination credential");
+        assert!(err.to_string().contains("tunnel-echo"));
+        // Follow-up fix (fu-batch item 5): the offending tool's own name
+        // must be nameable from the error too, not just the credential id
+        // -- an operator debugging a refusal across many tools needs both.
+        assert!(err.to_string().contains("web_search"));
+    }
+
+    fn verify_catalog() -> kubeclaw_broker::Catalog {
+        kubeclaw_broker::Catalog {
+            entries: vec![kubeclaw_broker::CatalogEntry {
+                websocket: false,
+                id: "slack-verify".to_string(),
+                destination: kubeclaw_broker::Destination::Verify {
+                    algorithm: "hmac_sha256".into(),
+                },
+                scheme: Default::default(),
+                position: kubeclaw_broker::CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: Some(kubeclaw_broker::SecretRef {
+                    kind: "Secret".into(),
+                    name: "broker-credentials".into(),
+                    key: "slack-signing-secret".into(),
+                }),
+            }],
+        }
+    }
+
+    #[test]
+    fn credential_ids_refuses_a_tool_naming_a_verify_entry() {
+        // Risk 97 gap-closure (signed_webhook, T3): same shape as the
+        // tunnel refusal above -- a verify-only catalog entry has no
+        // upstream either, and a tool Job token must never name one.
+        let tool = manifest("web_search", vec!["slack-verify"]);
+        let err = credential_ids(&tool, &verify_catalog())
+            .expect_err("must refuse a verify-only catalog entry");
+        assert!(err.to_string().contains("slack-verify"));
+        assert!(err.to_string().contains("web_search"));
+    }
+
+    fn public_catalog() -> kubeclaw_broker::Catalog {
+        kubeclaw_broker::Catalog {
+            entries: vec![kubeclaw_broker::CatalogEntry {
+                websocket: false,
+                id: "web-public".to_string(),
+                destination: kubeclaw_broker::Destination::Public {
+                    public: kubeclaw_broker::PublicPolicy {
+                        hosts: vec!["example.org".into()],
+                        any_public: false,
+                        ports: vec![443],
+                        allow_private_cidrs: vec![],
+                    },
+                },
+                scheme: Default::default(),
+                position: kubeclaw_broker::CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn a_tool_manifest_naming_a_public_entry_gets_the_id_in_its_token_creds() {
+        // Pins the "refuse only Tunnel/Verify" rule: a later "allow only Host/Range" edit must fail here, loudly.
+        let ring = KeyRing::generate("k1");
+        let tool = manifest("web_fetch", vec!["web-public"]);
+        let creds = credential_ids(&tool, &public_catalog())
+            .expect("a public entry is a usable credential");
+        assert_eq!(creds, vec![CredentialId("web-public".to_string())]);
+        let token = ring
+            .mint("job-abc", "user:alice", &creds, Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(
+            ring.verify(&token).unwrap().creds,
+            vec!["web-public".to_string()]
+        );
+        // Control: in a catalog that also holds a tunnel entry, the tunnel is still refused and the public id still passes.
+        let mut mixed = public_catalog();
+        mixed.entries.extend(tunnel_catalog().entries);
+        assert!(credential_ids(&manifest("web_fetch", vec!["tunnel-echo"]), &mixed).is_err());
+        assert!(credential_ids(&manifest("web_fetch", vec!["web-public"]), &mixed).is_ok());
+    }
+
+    #[test]
+    fn credential_ids_still_succeeds_for_an_ordinary_credential() {
+        // Positive control.
+        let ring = KeyRing::generate("k1");
+        let tool = manifest("web_search", vec!["brave_search"]);
+        let creds = credential_ids(&tool, &Catalog::default())
+            .expect("an ordinary credential must still resolve");
+        let token = ring
+            .mint("job-abc", "user:alice", &creds, Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(
+            ring.verify(&token).unwrap().creds,
+            vec!["brave_search".to_string()]
+        );
+    }
+    #[test]
+    fn the_manifest_row_round_trips_the_background_column_and_defaults_when_absent() {
+        let mut row = manifest("scan_site", vec![]);
+        row.background_deadline_seconds = Some(14_400);
+        let back: ToolManifestRow =
+            serde_json::from_value(serde_json::to_value(&row).unwrap()).unwrap();
+        assert_eq!(back.background_deadline_seconds, Some(14_400));
+        assert!(!back.background_reporting, "default false");
+        row.background_reporting = true;
+        let back: ToolManifestRow = serde_json::from_value(serde_json::to_value(&row).unwrap()).unwrap();
+        assert!(back.background_reporting);
+        let mut v = serde_json::to_value(manifest("scan_site", vec![])).unwrap();
+        v.as_object_mut()
+            .unwrap()
+            .remove("background_deadline_seconds");
+        v.as_object_mut().unwrap().remove("background_reporting");
+        let old: ToolManifestRow = serde_json::from_value(v).unwrap();
+        assert_eq!(
+            old.background_deadline_seconds, None,
+            "a row serialized before this field existed still parses"
+        );
+        assert!(!old.background_reporting, "a row serialized before this field existed parses with reporting false");
+    }
+
+    #[test]
+    fn the_manifest_row_round_trips_scratch_mib_and_defaults_to_none_when_absent() {
+        let mut row = manifest("pandoc", vec![]);
+        row.scratch_mib = Some(512);
+        let back: ToolManifestRow =
+            serde_json::from_value(serde_json::to_value(&row).unwrap()).unwrap();
+        assert_eq!(back.scratch_mib, Some(512));
+        let mut v = serde_json::to_value(manifest("pandoc", vec![])).unwrap();
+        v.as_object_mut().unwrap().remove("scratch_mib");
+        let old: ToolManifestRow = serde_json::from_value(v).unwrap();
+        assert_eq!(
+            old.scratch_mib, None,
+            "a row serialized before this field existed (a persisted background start) still parses"
+        );
+    }
+
+    #[test]
+    fn the_manifest_row_round_trips_run_as_and_shm_mib_and_defaults_to_none_when_absent() {
+        let mut row = manifest("chromium", vec![]);
+        row.run_as = Some(kubeclaw_store::registry::RunAs { uid: 1000, gid: 2000 });
+        row.shm_mib = Some(512);
+        let back: ToolManifestRow =
+            serde_json::from_value(serde_json::to_value(&row).unwrap()).unwrap();
+        assert_eq!((back.run_as, back.shm_mib), (row.run_as, Some(512)));
+        let mut v = serde_json::to_value(manifest("chromium", vec![])).unwrap();
+        let o = v.as_object_mut().unwrap();
+        o.remove("run_as");
+        o.remove("shm_mib");
+        let old: ToolManifestRow = serde_json::from_value(v).unwrap();
+        assert_eq!(
+            (old.run_as, old.shm_mib),
+            (None, None),
+            "a row serialized before these fields existed (a persisted background start) still parses"
+        );
+    }
+
+    #[test]
+    fn has_connect_cred_is_true_only_for_a_public_or_tcp_catalog_entry_in_the_creds() {
+        let cat = Catalog::from_json(&serde_json::json!({ "entries": [
+            { "id": "web", "public": { "hosts": ["api.example.org"] } },
+            { "id": "db", "tcp": { "hosts": ["db.corp.example"], "ports": [5432] } },
+            { "id": "echo", "host": "echo", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": {} }
+        ]})).unwrap();
+        let ids = |v: &[&str]| v.iter().map(|s| CredentialId(s.to_string())).collect::<Vec<_>>();
+        assert!(has_connect_cred(&ids(&["echo", "web"]), &cat));
+        assert!(has_connect_cred(&ids(&["echo", "db"]), &cat), "a tcp entry alone triggers the injection");
+        assert!(!has_connect_cred(&ids(&["echo"]), &cat));
+        assert!(!has_connect_cred(&ids(&["unknown"]), &cat), "an id with no catalog entry is not a connect credential");
+        assert!(!has_connect_cred(&ids(&[]), &cat));
+    }
+
+    #[test]
+    fn credential_ids_skipping_leaves_service_names_out_of_the_token_but_keeps_the_gate_for_the_rest(
+    ) {
+        let tool = manifest("crm_lookup", vec!["crm", "brave_search"]);
+        let ids =
+            credential_ids_skipping(&tool, &Catalog::default(), &["crm".to_string()]).unwrap();
+        assert_eq!(ids, vec![CredentialId("brave_search".to_string())]);
+        // The tunnel / verify refusal still applies to every id that is NOT skipped.
+        let tunnel_tool = manifest("t", vec!["tunnel-echo", "crm"]);
+        assert!(
+            credential_ids_skipping(&tunnel_tool, &tunnel_catalog(), &["crm".to_string()]).is_err()
+        );
+        assert!(credential_ids_skipping(&tunnel_tool, &tunnel_catalog(), &[]).is_err());
+        assert_eq!(credential_ids(&tool, &Catalog::default()).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn an_empty_grant_is_empty_and_any_content_makes_it_not() {
+        assert!(ServiceGrant::default().is_empty());
+        let mut g = ServiceGrant::default();
+        g.envs
+            .insert("KUBECLAW_SERVICE_URL".into(), "http://b/s/x".into());
+        assert!(!g.is_empty());
+    }
+}

@@ -1,0 +1,51 @@
+# The broker ServiceAccount's ONLY Kubernetes permissions (spec §4.1): get/create/update/delete
+# Secrets in kubeclaw-secrets, get Secrets in kubeclaw-secrets-external. No list, no watch, no
+# patch, no deletecollection, nothing in any other namespace. The ServiceAccount itself and its
+# token mount come from deploy/components/secret-backend-kubernetes.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kubeclaw-broker-secrets
+  namespace: kubeclaw-secrets
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "create", "update", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kubeclaw-broker-secrets
+  namespace: kubeclaw-secrets
+subjects:
+  - kind: ServiceAccount
+    name: broker
+    namespace: kubeclaw
+roleRef:
+  kind: Role
+  name: kubeclaw-broker-secrets
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kubeclaw-broker-secrets-external
+  namespace: kubeclaw-secrets-external
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kubeclaw-broker-secrets-external
+  namespace: kubeclaw-secrets-external
+subjects:
+  - kind: ServiceAccount
+    name: broker
+    namespace: kubeclaw
+roleRef:
+  kind: Role
+  name: kubeclaw-broker-secrets-external
+  apiGroup: rbac.authorization.k8s.io

@@ -1,9 +1,0 @@
-{
-  "name": "kubeclaw-test-hook-mutate",
-  "version": "1.0.0",
-  "description": "Test container for the hook capability kind — mutates search_web's arguments at tool.pre and any result at tool.post",
-  "main": "src/index.js",
-  "scripts": {
-    "start": "node src/index.js"
-  }
-}

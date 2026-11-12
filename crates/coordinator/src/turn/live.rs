@@ -1,0 +1,362 @@
+//! The coordinator's live-turn set (docs/specs/2026-10-02-v2-capability-composition.md
+//! §4.7): a turn delegation token is valid only while its turn is registered
+//! here. The per-turn nested-call counter lives in the same entry and is
+//! dropped with it. In-memory by design (risk 111): a restart empties the set
+//! and every outstanding turn token dies (fail closed).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use kubeclaw_store::attachment_handle::ResolveError;
+use kubeclaw_store::conversation::ConversationId;
+
+#[derive(Default)]
+pub struct LiveTurns {
+    inner: Mutex<HashMap<String, u32>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetOutcome {
+    Allowed { used: u32 },
+    Exceeded,
+    NotLive,
+}
+
+/// The turn id is already registered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DuplicateTurn;
+
+impl std::fmt::Display for DuplicateTurn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("turn id is already live")
+    }
+}
+
+impl std::error::Error for DuplicateTurn {}
+
+impl LiveTurns {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, u32>> {
+        // A panic while holding the lock must not take the whole gateway down.
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Registers a live turn. A turn id that is ALREADY live is refused (in every
+    /// build): overwriting would reset the first turn's budget and let its guard's
+    /// drop revoke the second's registration. The existing entry is left untouched.
+    pub fn register(self: &Arc<Self>, turn_id: &str) -> Result<LiveTurnGuard, DuplicateTurn> {
+        match self.lock().entry(turn_id.to_string()) {
+            std::collections::hash_map::Entry::Occupied(_) => {
+                tracing::error!(
+                    turn_id,
+                    "live-turn registration refused: the id is already live"
+                );
+                Err(DuplicateTurn)
+            }
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(0);
+                Ok(LiveTurnGuard {
+                    turns: self.clone(),
+                    turn_id: turn_id.to_string(),
+                })
+            }
+        }
+    }
+
+    pub fn is_live(&self, turn_id: &str) -> bool {
+        self.lock().contains_key(turn_id)
+    }
+
+    /// Increments the turn's shared nested-call counter (spec §4.7 step 8) and reports it.
+    pub fn consume_budget(&self, turn_id: &str, max: u32) -> BudgetOutcome {
+        match self.lock().get_mut(turn_id) {
+            None => BudgetOutcome::NotLive,
+            Some(used) => {
+                *used = used.saturating_add(1);
+                if *used > max {
+                    BudgetOutcome::Exceeded
+                } else {
+                    BudgetOutcome::Allowed { used: *used }
+                }
+            }
+        }
+    }
+}
+
+/// Removes the turn on drop -- every exit path, including panic unwinding.
+pub struct LiveTurnGuard {
+    turns: Arc<LiveTurns>,
+    turn_id: String,
+}
+
+impl Drop for LiveTurnGuard {
+    fn drop(&mut self) {
+        self.turns.lock().remove(&self.turn_id);
+    }
+}
+
+/// One attachment of the current inbound message that is not persisted yet (docs/specs/2026-10-29-v2-small-interface-items.md C17).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingItem {
+    pub channel_instance_id: String,
+    pub sha256: String,
+    /// The stored blob row's mime; `name` is the sanitised inbound name (`inbound_names`).
+    pub mime: String,
+    pub name: Option<String>,
+}
+
+type PendingMap = HashMap<String, (ConversationId, Vec<PendingItem>)>;
+
+/// The current message's attachments per live turn: `on_attachment` (and `on_turn_pre`) run BEFORE the user row is persisted, so
+/// `attachment_handle::resolve` cannot find them yet; the gateway falls back to this. Same lifetime rules as `LiveTurns`: in memory by
+/// design, single replica (docs/INSTALL.md "Run exactly one coordinator replica"), lost on restart (which ends the turn anyway).
+#[derive(Default)]
+pub struct PendingAttachments {
+    inner: Mutex<PendingMap>,
+}
+
+impl PendingAttachments {
+    fn lock(&self) -> MutexGuard<'_, PendingMap> {
+        // A panic while holding the lock must not take the gateway down.
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Registers `items` for `turn_id`. A turn id that is already registered is refused and the existing entry is left untouched,
+    /// exactly like `LiveTurns::register`.
+    pub fn register(
+        self: &Arc<Self>,
+        turn_id: &str,
+        conversation: ConversationId,
+        items: Vec<PendingItem>,
+    ) -> Result<PendingGuard, DuplicateTurn> {
+        match self.lock().entry(turn_id.to_string()) {
+            std::collections::hash_map::Entry::Occupied(_) => {
+                tracing::error!(turn_id, "pending-attachment registration refused: the id is already registered");
+                Err(DuplicateTurn)
+            }
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert((conversation, items));
+                Ok(PendingGuard { pending: self.clone(), turn_id: turn_id.to_string() })
+            }
+        }
+    }
+
+    /// The one item of `turn_id` (in `conversation`) whose sha256 starts with the handle's 12 hex characters. Zero distinct matches, an
+    /// unknown turn, another conversation or a malformed handle are `NotFound`; two or more DIFFERENT shas are `Ambiguous`, exactly like
+    /// `attachment_handle::resolve`.
+    pub fn lookup(&self, turn_id: &str, conversation: ConversationId, handle: &str) -> Result<PendingItem, ResolveError> {
+        let prefix = kubeclaw_store::attachment_handle::parse_handle(handle).ok_or(ResolveError::NotFound)?;
+        let map = self.lock();
+        let Some((conv, items)) = map.get(turn_id) else {
+            return Err(ResolveError::NotFound);
+        };
+        if *conv != conversation {
+            return Err(ResolveError::NotFound);
+        }
+        let mut matched: Vec<&PendingItem> = Vec::new();
+        for i in items.iter().filter(|i| i.sha256.get(..kubeclaw_store::attachment_handle::HANDLE_HEX_LEN) == Some(prefix)) {
+            if !matched.iter().any(|m| m.sha256 == i.sha256) {
+                matched.push(i);
+            }
+        }
+        match matched.as_slice() {
+            [] => Err(ResolveError::NotFound),
+            [one] => Ok((*one).clone()),
+            _ => Err(ResolveError::Ambiguous),
+        }
+    }
+
+    /// Registered turns right now (tests assert it returns to zero).
+    pub fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Removes the turn's entry on drop: every exit path, including panic unwinding.
+pub struct PendingGuard {
+    pending: Arc<PendingAttachments>,
+    turn_id: String,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        self.pending.lock().remove(&self.turn_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_registered_turn_is_live_until_its_guard_drops() {
+        let turns = Arc::new(LiveTurns::default());
+        assert!(!turns.is_live("t1"), "never registered");
+        let g = turns.register("t1").unwrap();
+        assert!(turns.is_live("t1"));
+        assert!(!turns.is_live("t2"), "a different id is not live");
+        drop(g);
+        assert!(!turns.is_live("t1"));
+    }
+
+    #[test]
+    fn a_duplicate_turn_id_is_refused_and_leaves_the_first_registration_intact() {
+        let turns = Arc::new(LiveTurns::default());
+        // Positive control: distinct ids both register.
+        let first = turns.register("t").unwrap();
+        let _other = turns.register("u").unwrap();
+        assert_eq!(
+            turns.consume_budget("t", 5),
+            BudgetOutcome::Allowed { used: 1 }
+        );
+        assert!(turns.register("t").is_err(), "same id refused");
+        assert_eq!(
+            turns.consume_budget("t", 5),
+            BudgetOutcome::Allowed { used: 2 },
+            "the refused registration did not reset the counter"
+        );
+        drop(first);
+        assert!(!turns.is_live("t"));
+        assert!(
+            turns.register("t").is_ok(),
+            "free again after the guard drops"
+        );
+    }
+
+    #[test]
+    fn the_guard_removes_the_turn_even_on_panic() {
+        let turns = Arc::new(LiveTurns::default());
+        let t = turns.clone();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _g = t.register("t-panic").unwrap();
+            panic!("boom");
+        }));
+        assert!(r.is_err());
+        assert!(!turns.is_live("t-panic"));
+        // Positive control: a normal register still works afterwards (lock not poisoned for good).
+        let _g = turns.register("t-ok").unwrap();
+        assert!(turns.is_live("t-ok"));
+    }
+
+    #[test]
+    fn the_budget_is_per_turn_and_exceeds_strictly_after_max() {
+        let turns = Arc::new(LiveTurns::default());
+        let _a = turns.register("a").unwrap();
+        let _b = turns.register("b").unwrap();
+        for n in 1..=3 {
+            assert_eq!(
+                turns.consume_budget("a", 3),
+                BudgetOutcome::Allowed { used: n }
+            );
+        }
+        assert_eq!(
+            turns.consume_budget("a", 3),
+            BudgetOutcome::Exceeded,
+            "4th call over max=3"
+        );
+        assert_eq!(
+            turns.consume_budget("b", 3),
+            BudgetOutcome::Allowed { used: 1 },
+            "another turn has its own budget"
+        );
+        assert_eq!(turns.consume_budget("ghost", 3), BudgetOutcome::NotLive);
+    }
+
+    #[test]
+    fn concurrent_consumption_never_overshoots() {
+        let turns = Arc::new(LiveTurns::default());
+        let _g = turns.register("t").unwrap();
+        let allowed = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let handles: Vec<_> = (0..64)
+            .map(|_| {
+                let (turns, allowed) = (turns.clone(), allowed.clone());
+                std::thread::spawn(move || {
+                    if matches!(turns.consume_budget("t", 32), BudgetOutcome::Allowed { .. }) {
+                        allowed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                })
+            })
+            .collect();
+        handles.into_iter().for_each(|h| h.join().unwrap());
+        assert_eq!(allowed.load(std::sync::atomic::Ordering::SeqCst), 32);
+    }
+
+    fn item(sha: &str) -> PendingItem {
+        PendingItem { channel_instance_id: "chan".into(), sha256: sha.into(), mime: "application/pdf".into(), name: Some("r.pdf".into()) }
+    }
+    fn conv(n: u128) -> ConversationId {
+        ConversationId(uuid::Uuid::from_u128(n))
+    }
+    const A: &str = "0123456789abcccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+    #[test]
+    fn a_registered_turns_unique_prefix_is_found_and_the_entry_leaves_with_its_guard() {
+        let reg = Arc::new(PendingAttachments::default());
+        let g = reg.register("t1", conv(1), vec![item(A)]).unwrap();
+        assert_eq!(reg.len(), 1);
+        assert_eq!(reg.lookup("t1", conv(1), "att_0123456789ab").unwrap(), item(A));
+        drop(g);
+        assert_eq!(reg.len(), 0);
+        assert!(matches!(reg.lookup("t1", conv(1), "att_0123456789ab"), Err(ResolveError::NotFound)), "gone with the guard");
+    }
+
+    #[test]
+    fn the_entry_is_removed_when_the_registering_function_returns_an_error_or_panics() {
+        let reg = Arc::new(PendingAttachments::default());
+        let r2 = reg.clone();
+        let failing = move || -> anyhow::Result<()> {
+            let _g = r2.register("t1", conv(1), vec![item(A)])?;
+            anyhow::bail!("the turn failed after registering")
+        };
+        assert!(failing().is_err());
+        assert_eq!(reg.len(), 0, "an Err exit drops the guard");
+        let r3 = reg.clone();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _g = r3.register("t2", conv(1), vec![item(A)]).unwrap();
+            panic!("a panic unwinding the turn task");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(reg.len(), 0, "a panic drops the guard");
+        // and the mutex is not left poisoned for the next registration (control)
+        assert!(reg.register("t3", conv(1), vec![item(A)]).is_ok());
+    }
+
+    #[test]
+    fn a_duplicate_turn_id_is_refused_and_leaves_the_first_entry_intact() {
+        let reg = Arc::new(PendingAttachments::default());
+        let _first = reg.register("t1", conv(1), vec![item(A)]).unwrap();
+        assert!(reg.register("t1", conv(1), vec![item("ffffffffffff".repeat(5).as_str())]).is_err());
+        assert_eq!(reg.lookup("t1", conv(1), "att_0123456789ab").unwrap().sha256, A, "the first registration still answers");
+    }
+
+    #[test]
+    fn another_turn_another_conversation_and_a_malformed_handle_find_nothing() {
+        let reg = Arc::new(PendingAttachments::default());
+        let _g = reg.register("t1", conv(1), vec![item(A)]).unwrap();
+        assert!(reg.lookup("t1", conv(1), "att_0123456789ab").is_ok(), "control");
+        for (turn, c, h) in [
+            ("t2", conv(1), "att_0123456789ab"),
+            ("t1", conv(2), "att_0123456789ab"),
+            ("t1", conv(1), "att_000000000000"),
+            ("t1", conv(1), "att_0123456789a"),
+            ("t1", conv(1), "ATT_0123456789AB"),
+            ("t1", conv(1), ""),
+        ] {
+            assert!(matches!(reg.lookup(turn, c, h), Err(ResolveError::NotFound)), "{turn} {h}");
+        }
+    }
+
+    #[test]
+    fn two_shas_with_one_prefix_are_ambiguous_and_one_sha_registered_twice_is_one_match() {
+        let reg = Arc::new(PendingAttachments::default());
+        let b = format!("0123456789ab{}", "d".repeat(52));
+        let _g = reg.register("t1", conv(1), vec![item(A), item(&b)]).unwrap();
+        assert!(matches!(reg.lookup("t1", conv(1), "att_0123456789ab"), Err(ResolveError::Ambiguous)));
+        let reg = Arc::new(PendingAttachments::default());
+        let _g = reg.register("t1", conv(1), vec![item(A), item(A)]).unwrap();
+        assert_eq!(reg.lookup("t1", conv(1), "att_0123456789ab").unwrap().sha256, A);
+    }
+}

@@ -1,9 +1,0 @@
-{
-  "name": "kubeclaw-test-hook-hang",
-  "version": "1.0.0",
-  "description": "Test container for the hook capability kind — never responds to /hook, to exercise per-hook timeout/fail-closed behaviour",
-  "main": "src/index.js",
-  "scripts": {
-    "start": "node src/index.js"
-  }
-}

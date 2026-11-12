@@ -1,0 +1,40 @@
+[package]
+publish = false
+name = "kubeclaw-channel-web"
+edition.workspace = true
+version = "0.1.0"
+
+[[bin]]
+name = "kubeclaw-channel-web"
+path = "src/main.rs"
+
+[dependencies]
+# First-party crate (unlike reference/tool-http-get's deliberately-duplicated
+# TOKEN_HEADER literal, which models what a *third-party* tool author has to
+# do): this adapter lives in-tree like reference/capability-echo, so it
+# imports the broker's capability-token header from the crate both sides
+# already depend on rather than re-typing a string that could drift.
+kubeclaw-proto = { path = "../../crates/proto" }
+tokio = { version = "1", features = ["full"] }
+tonic = { version = "0.12", features = ["transport"] }
+axum = "0.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+futures = "0.3"
+async-stream = "0.3"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+anyhow = { workspace = true }
+form_urlencoded = "1"
+rand = "0.8"
+sha2 = "0.10"
+base64 = "0.22"
+
+[dev-dependencies]
+wiremock = "0.6"
+tempfile = "3"
+# The shared protocol conformance harness (spec §12): tests/conformance.rs
+# drives its run_channel_suite_on directly, the same way
+# channel-irc/channel-matrix do.
+kubeclaw-conformance-channel = { path = "../../conformance/channel" }

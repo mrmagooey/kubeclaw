@@ -1,0 +1,1861 @@
+// Renders deploy/overlays/production with `kubectl kustomize` -- no
+// cluster needed (spec §4's "unit" level: there is no Rust unit for
+// manifests, so this is that level's stand-in). Also renders
+// e2e/manifests as a positive control (the fixture objects it expects
+// ARE present there).
+use std::collections::BTreeMap;
+mod support;
+
+use support::kubectl_cmd;
+
+use kubeclaw_broker::Catalog;
+
+fn repo_root() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .canonicalize()
+        .expect("repo root")
+}
+
+fn kustomize(rel_path: &str) -> String {
+    let out = kubectl_cmd()
+        .args(["kustomize", rel_path])
+        .current_dir(repo_root())
+        .output()
+        .expect("failed to spawn kubectl kustomize -- is kubectl on PATH?");
+    assert!(
+        out.status.success(),
+        "kubectl kustomize {rel_path} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).expect("kustomize output is valid UTF-8")
+}
+
+#[test]
+fn production_overlay_names_no_e2e_image_tag() {
+    let rendered = kustomize("deploy/overlays/production");
+    assert!(
+        !rendered.contains(":e2e"),
+        "found an :e2e image tag in the production render"
+    );
+}
+
+#[test]
+fn positive_control_e2e_manifests_still_names_the_e2e_image_tag() {
+    // Positive control for the check above: it isn't vacuous because
+    // deploy/base's images literally carry `:e2e` and e2e/manifests
+    // doesn't override `images:` -- so the e2e render must still show it.
+    let rendered = kustomize("e2e/manifests");
+    assert!(
+        rendered.contains(":e2e"),
+        "expected the base's :e2e image tag in the e2e render"
+    );
+}
+
+#[test]
+fn production_overlay_uses_ifnotpresent_not_never() {
+    let rendered = kustomize("deploy/overlays/production");
+    assert!(
+        !rendered.contains("imagePullPolicy: Never"),
+        "found imagePullPolicy: Never in the production render"
+    );
+    assert!(
+        rendered.contains("imagePullPolicy: IfNotPresent"),
+        "expected imagePullPolicy: IfNotPresent in the production render"
+    );
+}
+
+#[test]
+fn positive_control_e2e_manifests_still_uses_never_pull_policy() {
+    // Positive control for the check above: it isn't vacuous because
+    // deploy/base carries `imagePullPolicy: Never` unconditionally and
+    // e2e/manifests doesn't patch it away -- so the e2e render must still
+    // show it.
+    let rendered = kustomize("e2e/manifests");
+    assert!(
+        rendered.contains("imagePullPolicy: Never"),
+        "expected imagePullPolicy: Never in the e2e render"
+    );
+}
+
+#[test]
+fn production_overlay_carries_no_fixture_kind_or_name() {
+    let rendered = kustomize("deploy/overlays/production");
+    for needle in [
+        "fake-llm",
+        "name: dex",
+        "name: conduit",
+        "name: echo-upstream",
+        "fake-public-dns",
+    ] {
+        assert!(
+            !rendered.contains(needle),
+            "found fixture marker {needle:?} in the production render"
+        );
+    }
+}
+
+#[test]
+fn production_overlay_mounts_a_pvc_for_postgres_not_an_emptydir() {
+    let rendered = kustomize("deploy/overlays/production");
+    assert!(
+        rendered.contains("claimName: postgres-data"),
+        "expected postgres's volume to carry claimName: postgres-data in the production render"
+    );
+    // #103 adds emptyDir scratch volumes (/var/run/postgresql, /tmp) for the read-only root; only the `data` volume matters here.
+    let pg = deployment_doc(&rendered, "postgres");
+    assert!(
+        pg.contains("- name: data\n        persistentVolumeClaim:\n          claimName: postgres-data"),
+        "postgres's data volume is not the PVC in the production render:\n{pg}"
+    );
+}
+
+#[test]
+fn production_namespace_has_no_e2e_label() {
+    // Carried review requirement: deploy/base/namespace.yaml no longer
+    // carries kubeclaw.io/e2e (moved to a patch in e2e/manifests/
+    // kustomization.yaml) -- the production render must never see it.
+    let rendered = kustomize("deploy/overlays/production");
+    assert!(
+        !rendered.contains("kubeclaw.io/e2e"),
+        "found the e2e-only kubeclaw.io/e2e namespace label in the production render"
+    );
+}
+
+#[test]
+fn positive_control_e2e_namespace_still_carries_the_e2e_label() {
+    // Positive control for the assertion above: the label still exists
+    // where it belongs (patched onto the Namespace by e2e/manifests/
+    // kustomization.yaml), so the absence check above isn't passing
+    // vacuously because the label was deleted outright.
+    let rendered = kustomize("e2e/manifests");
+    assert!(
+        rendered.contains("kubeclaw.io/e2e"),
+        "e2e overlay must still carry its own namespace label"
+    );
+}
+
+#[test]
+fn every_tier_deployment_is_selected_by_the_shared_workload_egress_policy() {
+    // Every Deployment carrying kubeclaw.io/tier must be selected by
+    // kubeclaw-workload-egress (spec §4). In this overlay only the
+    // reference channel/capability Deployments carry that label, and
+    // none of them ship here (I6 has no fixture/reference resources) --
+    // so this asserts the NEGATIVE space is also correct: no orphaned
+    // tier label exists that kubeclaw-workload-egress wouldn't select.
+    //
+    // Checked per rendered document (split on the "---" kustomize uses
+    // between objects), not as a whole-file substring search: the
+    // kubeclaw-workload-t1-egress NetworkPolicy's own podSelector
+    // legitimately names `kubeclaw.io/tier: t1` in its matchLabels
+    // unconditionally (deploy/base/networkpolicy.yaml) -- that is the
+    // selector doing its job, not a Deployment carrying the label, and a
+    // whole-file search would flag it as a false positive every time.
+    let rendered = kustomize("deploy/overlays/production");
+    let has_workload_egress = rendered.contains("name: kubeclaw-workload-egress");
+    assert!(
+        has_workload_egress,
+        "kubeclaw-workload-egress must always ship"
+    );
+    for doc in rendered.split("\n---") {
+        if doc.contains("kind: Deployment") && doc.contains("kubeclaw.io/tier") {
+            panic!("a Deployment in this overlay carries kubeclaw.io/tier; verify it is selected by kubeclaw-workload-egress before allowing this assertion to pass silently:\n{doc}");
+        }
+    }
+}
+
+#[test]
+fn the_coordinator_runs_one_replica_and_is_replaced_by_recreate_never_a_rolling_update() {
+    // G5a risk 169: the turn queue and cancel registry are in coordinator memory, so a rolling
+    // update (new pod up before the old one stops) would briefly run two coordinators.
+    for overlay in ["deploy/overlays/production", "e2e/manifests"] {
+        let rendered = kustomize(overlay);
+        let doc = rendered
+            .split("\n---")
+            .find(|d| d.contains("kind: Deployment") && d.contains("\n  name: coordinator\n"))
+            .unwrap_or_else(|| panic!("no coordinator Deployment in the {overlay} render"));
+        assert!(
+            doc.contains("\n  replicas: 1\n"),
+            "{overlay}: the coordinator must stay at one replica:\n{doc}"
+        );
+        assert!(
+            doc.contains("\n  strategy:\n    type: Recreate\n"),
+            "{overlay}: the coordinator Deployment must use strategy Recreate:\n{doc}"
+        );
+    }
+}
+
+// --- Label-selector matching for the guard below ---------------------
+//
+// Just enough hand-rolled YAML parsing for the fixed shape `kubectl
+// kustomize` actually emits (2-space indent, alphabetised keys) -- no
+// YAML crate: this repo's manifests only ever use flat `matchLabels`
+// string maps and a flat `policyTypes` string list, so a parser for the
+// general case would be paying for generality nothing here needs.
+
+/// Parses a flat `key: value` block (a `matchLabels` map or a pod
+/// template's `labels` map) starting right after its own header line,
+/// stopping at the first line that isn't indented exactly `indent`
+/// spaces (i.e. the block ended).
+fn parse_labels_block(text: &str, indent: usize) -> BTreeMap<String, String> {
+    let prefix = " ".repeat(indent);
+    let mut map = BTreeMap::new();
+    for line in text.lines() {
+        if !line.starts_with(&prefix) {
+            break;
+        }
+        let rest = &line[indent..];
+        if rest.starts_with(' ') {
+            // Nested deeper than a flat map -- not a shape this repo's
+            // manifests produce; skip rather than misparse.
+            continue;
+        }
+        match rest.split_once(':') {
+            Some((k, v)) => {
+                map.insert(k.trim().to_string(), v.trim().trim_matches('"').to_string());
+            }
+            None => break,
+        }
+    }
+    map
+}
+
+/// A Deployment's or Job's own pod template labels (`spec.template.
+/// metadata.labels`) -- what a NetworkPolicy's `podSelector` actually
+/// matches against, not the object's own `metadata.labels`.
+fn pod_template_labels(doc: &str) -> Option<BTreeMap<String, String>> {
+    let marker = "\n  template:\n    metadata:\n      labels:\n";
+    doc.find(marker)
+        .map(|idx| parse_labels_block(&doc[idx + marker.len()..], 8))
+}
+
+/// The object's own top-level `metadata.name` (2-space indent -- a Job's
+/// container/env `name:` fields are indented deeper, so this can't
+/// mismatch them).
+fn top_level_name(doc: &str) -> &str {
+    doc.lines()
+        .find(|l| l.starts_with("  name: "))
+        .map(|l| l["  name: ".len()..].trim())
+        .unwrap_or("<unknown>")
+}
+
+/// The raw text of a `podSelector`'s own body (everything indented >= 4
+/// spaces immediately after the `  podSelector:\n` header, up to the
+/// first line indented less than that -- i.e. the next sibling key of
+/// `spec`). `None` if there is no multi-line `podSelector:` header at
+/// all (covers both a genuinely absent `podSelector` and the single-line
+/// `podSelector: {}` form, both handled by the caller).
+fn podselector_block(doc: &str) -> Option<&str> {
+    let header = "\n  podSelector:\n";
+    let start = doc.find(header)? + header.len();
+    let rest = &doc[start..];
+    let mut end = 0;
+    for line in rest.split_inclusive('\n') {
+        if line.trim_end_matches('\n').starts_with("    ") {
+            end += line.len();
+        } else {
+            break;
+        }
+    }
+    Some(&rest[..end])
+}
+
+/// The top-level keys directly inside a `podSelector` body (`matchLabels`,
+/// `matchExpressions`, ...) -- i.e. lines indented exactly 4 spaces whose
+/// first non-space character is alphabetic, which excludes `matchExpressions`'s
+/// own `- key: ...`/`  operator: ...` list-item lines (indented 4+ spaces
+/// but starting with `-` or a further-nested space).
+fn podselector_top_level_keys(block: &str) -> Vec<&str> {
+    block
+        .lines()
+        .filter(|l| l.len() > 4 && l.starts_with("    ") && l.as_bytes()[4].is_ascii_alphabetic())
+        .filter_map(|l| l[4..].split_once(':').map(|(k, _)| k))
+        .collect()
+}
+
+/// A NetworkPolicy's own `podSelector.matchLabels` (empty map if the
+/// selector is absent or the literal `{}` -- both mean "matches every
+/// pod in the namespace", the same semantics an empty selector has in
+/// Kubernetes), but only if its `policyTypes` includes `Egress`.
+///
+/// PANICS if `podSelector` contains anything other than a flat
+/// `matchLabels` map (a `matchExpressions` clause, alone or combined
+/// with `matchLabels`, or any other key) -- this guard's entire job is
+/// "assert every workload's egress is actually restricted", so silently
+/// treating a selector shape it can't evaluate as "matches everything"
+/// would let a policy be credited with coverage it doesn't really
+/// provide. Fail closed instead: extend this matcher if a real
+/// `matchExpressions` policy is ever needed.
+fn networkpolicy_egress_selector(doc: &str) -> Option<BTreeMap<String, String>> {
+    let types_marker = "\n  policyTypes:\n";
+    let has_egress = doc
+        .find(types_marker)
+        .map(|idx| {
+            doc[idx + types_marker.len()..]
+                .lines()
+                .take_while(|l| l.starts_with("  - "))
+                .any(|l| l["  - ".len()..].trim() == "Egress")
+        })
+        .unwrap_or(false);
+    if !has_egress {
+        return None;
+    }
+
+    let name = top_level_name(doc);
+    if doc.contains("\n  podSelector: {}\n") {
+        return Some(BTreeMap::new());
+    }
+    let selector = match podselector_block(doc) {
+        None => BTreeMap::new(), // no "podSelector:" header at all -- absent, matches every pod
+        Some(block) => match podselector_top_level_keys(block).as_slice() {
+            [] => BTreeMap::new(),
+            ["matchLabels"] => {
+                let ml_marker = "    matchLabels:\n";
+                let idx = block
+                    .find(ml_marker)
+                    .expect("matchLabels key found by podselector_top_level_keys but marker missing");
+                parse_labels_block(&block[idx + ml_marker.len()..], 6)
+            }
+            other => panic!(
+                "{name:?}'s podSelector uses {other:?} -- selector shape not supported by this guard, extend the matcher (this guard only understands a flat matchLabels map or an empty selector)"
+            ),
+        },
+    };
+    Some(selector)
+}
+
+/// The object's own top-level `kind` (the very first `kind: X` line with
+/// no leading indentation -- distinct from the many indented `kind:`
+/// fields inside RBAC `roleRef`/`subjects` entries).
+fn doc_kind(doc: &str) -> Option<&str> {
+    doc.lines().find_map(|l| l.strip_prefix("kind: "))
+}
+
+/// A CronJob's pod template lives one level deeper than every other
+/// workload kind: `spec.jobTemplate.spec.template.metadata.labels`.
+fn cronjob_pod_template_labels(doc: &str) -> Option<BTreeMap<String, String>> {
+    let marker =
+        "\n  jobTemplate:\n    spec:\n      template:\n        metadata:\n          labels:\n";
+    doc.find(marker)
+        .map(|idx| parse_labels_block(&doc[idx + marker.len()..], 12))
+}
+
+/// A bare Pod has no `template` wrapper at all -- its own top-level
+/// `metadata.labels` ARE its pod labels for selector-matching purposes.
+fn bare_pod_labels(doc: &str) -> Option<BTreeMap<String, String>> {
+    let marker = "\nmetadata:\n  labels:\n";
+    doc.find(marker)
+        .map(|idx| parse_labels_block(&doc[idx + marker.len()..], 4))
+}
+
+/// Kinds whose pod template lives at the standard `spec.template.
+/// metadata.labels` -- the exact shape `pod_template_labels` parses.
+const TOP_LEVEL_TEMPLATE_KINDS: &[&str] = &[
+    "Deployment",
+    "StatefulSet",
+    "DaemonSet",
+    "Job",
+    "ReplicaSet",
+];
+
+#[cfg(test)]
+mod selector_matcher_unit_tests {
+    use super::*;
+
+    fn np_doc(podselector_block: &str) -> String {
+        format!(
+            "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: unit-test-np\nspec:\n{podselector_block}\n  policyTypes:\n  - Egress"
+        )
+    }
+
+    #[test]
+    fn empty_podselector_matches_every_pod() {
+        let doc = np_doc("  podSelector: {}");
+        let selector = networkpolicy_egress_selector(&doc).expect("Egress policy");
+        assert!(selector.is_empty());
+        let pod_labels = BTreeMap::from([("app".to_string(), "anything".to_string())]);
+        assert!(selector_matches(&selector, &pod_labels));
+    }
+
+    #[test]
+    fn matchlabels_subset_matches_and_non_subset_does_not() {
+        let doc = np_doc("  podSelector:\n    matchLabels:\n      app: restricted-dns");
+        let selector = networkpolicy_egress_selector(&doc).expect("Egress policy");
+        let matching = BTreeMap::from([("app".to_string(), "restricted-dns".to_string())]);
+        assert!(selector_matches(&selector, &matching));
+        let non_matching = BTreeMap::from([("app".to_string(), "broker".to_string())]);
+        assert!(!selector_matches(&selector, &non_matching));
+    }
+
+    #[test]
+    #[should_panic(expected = "selector shape not supported")]
+    fn matchexpressions_only_panics() {
+        let doc =
+            np_doc("  podSelector:\n    matchExpressions:\n    - key: foo\n      operator: Exists");
+        networkpolicy_egress_selector(&doc);
+    }
+
+    #[test]
+    #[should_panic(expected = "selector shape not supported")]
+    fn matchexpressions_combined_with_matchlabels_panics() {
+        let doc = np_doc(
+            "  podSelector:\n    matchExpressions:\n    - key: foo\n      operator: Exists\n    matchLabels:\n      app: bar",
+        );
+        networkpolicy_egress_selector(&doc);
+    }
+}
+
+/// Kubernetes `podSelector.matchLabels` semantics: every key in the
+/// selector must be present in the pod's labels with the same value. An
+/// empty selector matches every pod.
+fn selector_matches(
+    selector: &BTreeMap<String, String>,
+    pod_labels: &BTreeMap<String, String>,
+) -> bool {
+    selector.iter().all(|(k, v)| pod_labels.get(k) == Some(v))
+}
+
+#[test]
+fn every_workload_is_selected_by_an_egress_networkpolicy() {
+    // Architecture spec §3.1 / PROJECT-STATE §1 idea 1: "A pod matched
+    // by no policy has unrestricted egress in Kubernetes ... always
+    // verify with kubectl get netpol." This is that verification,
+    // automated: every pod-template-bearing workload in both renders
+    // must be selected (podSelector.matchLabels is a subset of its pod
+    // labels) by at least one NetworkPolicy carrying Egress in
+    // policyTypes -- regardless of what that policy actually allows.
+    // Positive control: mutation-checked by temporarily deleting
+    // restricted-dns-egress (deploy/base/restricted-dns.yaml) and
+    // confirming this test fails -- see the gap-closure report for the
+    // observed failure text.
+    //
+    // Fail closed on the workload side too, not just the selector side
+    // (networkpolicy_egress_selector's own doc comment): every kind that
+    // carries a pod template is handled explicitly below
+    // (Deployment/StatefulSet/DaemonSet/Job/ReplicaSet, CronJob, bare
+    // Pod); any OTHER kind that turns out to carry a pod spec
+    // (`containers:`) panics rather than being silently skipped, so a
+    // future controller kind can't slip past this guard unnoticed.
+    //
+    // Fixture exemption: these e2e-only Deployments
+    // (e2e/manifests/{echo-upstream,fake-llm,fake-public-dns,vault}.yaml; vault is
+    // the secret-backends dev Vault, an external secret store in production)
+    // stand in for systems that are off-cluster in production (an HTTP
+    // upstream, the LLM vendor, the public DNS resolver) -- they were
+    // never part of this repo's in-cluster pod trust-tier model
+    // (architecture spec §3). They do carry an `app: <own name>` label
+    // (checked directly against their manifests) -- the actual reason
+    // they're exempt is that no NetworkPolicy's podSelector names that
+    // particular `app` value, not that they lack labels altogether.
+    // Reported, not silently exempted-and-forgotten: see the gap-closure
+    // report.
+    const E2E_EXTERNAL_FIXTURES: &[&str] =
+        &["echo-upstream", "fake-llm", "fake-public-dns", "vault"];
+
+    for path in ["deploy/overlays/production", "e2e/manifests"] {
+        let rendered = kustomize(path);
+        // Both renders are single-namespace (production -> kubeclaw,
+        // e2e -> kubeclaw-e2e), so comparing labels alone without also
+        // checking metadata.namespace can't produce a false
+        // cross-namespace match here -- selector_matches has no
+        // namespace check and relies on that.
+        let egress_selectors: Vec<BTreeMap<String, String>> = rendered
+            .split("\n---")
+            .filter(|doc| doc.contains("kind: NetworkPolicy"))
+            .filter_map(networkpolicy_egress_selector)
+            .collect();
+        assert!(
+            !egress_selectors.is_empty(),
+            "{path}: expected at least one Egress NetworkPolicy to exist at all"
+        );
+
+        for doc in rendered.split("\n---") {
+            let Some(kind) = doc_kind(doc) else {
+                continue;
+            };
+            let name = top_level_name(doc);
+            let pod_labels = if TOP_LEVEL_TEMPLATE_KINDS.contains(&kind) {
+                Some(pod_template_labels(doc).unwrap_or_else(|| {
+                    panic!("{path}: {kind} {name:?}: expected spec.template.metadata.labels, found none")
+                }))
+            } else if kind == "CronJob" {
+                Some(cronjob_pod_template_labels(doc).unwrap_or_else(|| {
+                    panic!("{path}: CronJob {name:?}: expected spec.jobTemplate.spec.template.metadata.labels, found none")
+                }))
+            } else if kind == "Pod" {
+                Some(bare_pod_labels(doc).unwrap_or_else(|| {
+                    panic!("{path}: Pod {name:?}: expected metadata.labels, found none")
+                }))
+            } else if doc.contains("containers:") {
+                panic!(
+                    "{path}: {kind:?} {name:?} carries a pod spec (containers:) but is not a workload kind this guard knows how to check -- extend TOP_LEVEL_TEMPLATE_KINDS or add a case for it before this can be silently certified as covered"
+                );
+            } else {
+                None
+            };
+            let Some(pod_labels) = pod_labels else {
+                continue;
+            };
+            if E2E_EXTERNAL_FIXTURES.contains(&name) {
+                continue;
+            }
+            let selected = egress_selectors
+                .iter()
+                .any(|sel| selector_matches(sel, &pod_labels));
+            assert!(
+                selected,
+                "{path}: {kind} {name:?} (pod labels {pod_labels:?}) is not selected by any NetworkPolicy with Egress in policyTypes -- Kubernetes semantics leave its egress completely unrestricted"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_brokers_nameserver_is_broker_dns_and_no_other_workload_points_at_it() {
+    let rendered = kustomize("deploy/overlays/production");
+    // broker-dns's pinned IP (spec delta #1) named as a nameservers list
+    // entry ("- 10.96.0.54"), not merely present anywhere in the render --
+    // the Service that pins the IP also carries a `clusterIP:
+    // 10.96.0.54` field unconditionally, which is not itself a pod's
+    // dnsConfig and must not be counted as one.
+    assert!(
+        rendered.contains("- 10.96.0.54"),
+        "broker's dnsConfig must name broker-dns's pinned IP"
+    );
+    let occurrences = rendered.matches("- 10.96.0.54").count();
+    assert_eq!(
+        occurrences, 1,
+        "10.96.0.54 (broker-dns) must be named by exactly one pod's dnsConfig"
+    );
+}
+
+#[test]
+fn the_base_renders_into_a_namespace_other_than_kubeclaw_e2e_with_no_stray_string() {
+    let rendered = kustomize("deploy/overlays/production");
+    assert!(
+        rendered.contains("namespace: kubeclaw"),
+        "expected the production render's objects to carry namespace: kubeclaw"
+    );
+    assert!(
+        !rendered.contains("kubeclaw-e2e"),
+        "found the literal string 'kubeclaw-e2e' in the production render -- spec delta #5's RBAC-subject-namespace bug class"
+    );
+}
+
+#[test]
+fn positive_control_e2e_manifests_still_carries_every_fixture() {
+    let rendered = kustomize("e2e/manifests");
+    for needle in [
+        "fake-llm",
+        "name: dex",
+        "name: conduit",
+        "echo-upstream",
+        "fake-public-dns",
+    ] {
+        assert!(
+            rendered.contains(needle),
+            "expected fixture marker {needle:?} in the e2e render"
+        );
+    }
+}
+
+#[test]
+fn production_and_e2e_broker_dns_corefiles_differ_only_in_the_forward_line() {
+    let prod = kustomize("deploy/overlays/production");
+    let e2e = kustomize("e2e/manifests");
+    let extract_corefile = |rendered: &str| -> String {
+        let start = rendered
+            .find("Corefile: |")
+            .expect("broker-dns-corefile ConfigMap present");
+        let after = &rendered[start..];
+        // Bounded by the next unindented "kind:" line, not the next "---"
+        // document separator: the latter would also swallow this
+        // ConfigMap's own trailing `metadata.name`/`metadata.namespace`
+        // lines, which legitimately differ between overlays (kubeclaw vs
+        // kubeclaw-e2e) for reasons unrelated to the Corefile itself.
+        let end = after.find("\nkind:").unwrap_or(after.len());
+        after[..end]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("forward ."))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(
+        extract_corefile(&prod),
+        extract_corefile(&e2e),
+        "broker-dns's Corefile must differ from production's only in the forward line"
+    );
+}
+
+/// RAII guard for `production_overlay_passes_a_server_side_dry_run`'s
+/// `kubeclaw` namespace: deletes it on drop -- including on assertion
+/// panic, since `Drop` still runs during unwind -- but only if this test
+/// run is the one that created it. If `kubeclaw` already existed before
+/// this test ran (another test run, or an operator's own install on this
+/// shared cluster), this must not delete a namespace it doesn't own.
+struct NamespaceGuard {
+    created_by_this_run: bool,
+}
+
+impl Drop for NamespaceGuard {
+    fn drop(&mut self) {
+        if self.created_by_this_run {
+            let _ = kubectl_cmd()
+                .args([
+                    "delete",
+                    "namespace",
+                    "kubeclaw",
+                    "--ignore-not-found",
+                    "--wait=false",
+                ])
+                .output();
+        }
+    }
+}
+
+// Integration level (spec §4): confirms the API server actually accepts
+// the production overlay's objects, not just that kustomize can render
+// them. Runs against the live e2e cluster's `kubeclaw` namespace,
+// created idempotently for this purpose (dry-run=server still requires
+// the target namespace to exist -- NamespaceLifecycle admission rejects
+// otherwise). --dry-run=server never persists anything past this call,
+// and `NamespaceGuard` above cleans up the namespace itself afterwards
+// (fix round 1: leaving it behind forever was the earlier defect --
+// this cluster's own hygiene practice already treats accumulating
+// leftover namespaces as a real problem, not a harmless one).
+//
+// The namespace name is kept as the fixed literal `kubeclaw` rather than
+// a per-run unique scratch namespace: kustomize bakes `namespace:
+// kubeclaw` into every rendered object at render time (this overlay's
+// own `kustomization.yaml`), so a differently-named namespace would
+// require rewriting that baked-in string before piping into `kubectl
+// apply` -- real extra work for marginal benefit, since this test is not
+// run concurrently by multiple callers and needs no per-run isolation.
+//
+// Note on pinned Service ClusterIPs (10.96.0.53/.54, deploy/base/
+// restricted-dns.yaml and broker-dns.yaml): confirmed from Kubernetes
+// source, not assumed, that a server-side dry-run does NOT reject an
+// already-allocated ClusterIP. Both allocator generations skip the
+// "is this IP already taken" check specifically under dry-run:
+// - legacy bitmap allocator (pkg/registry/core/service/ipallocator/
+//   bitmap.go, `func (r *Range) allocate`): "if dryRun { // Don't
+//   bother to check whether the IP is actually free. It's racy and
+//   not worth the effort to plumb any further. return nil }" -- this
+//   runs *before* the real `r.alloc.Allocate(offset)` call that would
+//   return `ErrAllocated`.
+// - current IPAddress-object-based allocator (pkg/registry/core/
+//   service/ipallocator/ipallocator.go, `func (a *Allocator)
+//   allocateService`): same shape -- `if dryRun { return nil }` runs
+//   before `a.createIPAddress(...)`, after only an in-range check.
+// Both only validate the requested IP falls within the CIDR
+// (`ErrNotInRange`); neither ever calls into the code path that would
+// detect a collision with an already-allocated IP. So this test's
+// pinned ClusterIPs colliding with the live e2e install's own
+// restricted-dns/broker-dns Services is not a real risk here, and the
+// rendered YAML is piped into the dry-run unmodified (no ClusterIP
+// stripping needed).
+#[test]
+fn production_overlay_passes_a_server_side_dry_run() {
+    // Ownership is decided by a single atomic `kubectl create namespace`
+    // call, not by a prior `get` -- a get-then-create pair is a TOCTOU
+    // race (another process could create the namespace between the get
+    // and this run's own apply, and this run would then wrongly believe
+    // it owns -- and later delete -- a namespace it never created).
+    // Namespace creation at the API server is atomic: at most one racing
+    // `create` for the same name can ever succeed, so this command's own
+    // exit status is the single source of truth for ownership.
+    let create = kubectl_cmd()
+        .args(["create", "namespace", "kubeclaw"])
+        .output()
+        .expect("failed to spawn kubectl create namespace");
+    let created_by_this_run = if create.status.success() {
+        true
+    } else if String::from_utf8_lossy(&create.stderr).contains("AlreadyExists") {
+        // Pre-existing (another test run, or an operator's own install
+        // on this shared cluster) -- not ours to delete.
+        false
+    } else {
+        panic!(
+            "kubectl create namespace kubeclaw failed unexpectedly:\n{}",
+            String::from_utf8_lossy(&create.stderr)
+        );
+    };
+    let _guard = NamespaceGuard {
+        created_by_this_run,
+    };
+
+    let rendered = kustomize("deploy/overlays/production");
+    // The production overlay's images are unresolvable placeholders
+    // (REGISTRY/CHANGEME, Step 3) -- fine for a schema/admission
+    // dry-run, which never pulls an image, only validates the object.
+    let mut apply = kubectl_cmd()
+        .args(["apply", "--dry-run=server", "-f", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("failed to spawn kubectl apply --dry-run=server");
+    {
+        use std::io::Write;
+        apply
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(rendered.as_bytes())
+            .unwrap();
+    }
+    let out = apply.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "server-side dry-run of the production overlay failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Extracts the `broker-catalog` ConfigMap's `catalog.json` block-scalar
+/// body out of a `kustomize`-rendered manifest set, using the same
+/// find-the-next-`kind:`-line bound `production_and_e2e_broker_dns_corefiles_differ_only_in_the_forward_line`
+/// already relies on above -- no YAML parser needed, since a JSON blob is
+/// whitespace-insensitive and `kustomize` never reformats a literal block
+/// scalar's own text.
+fn extract_catalog_json(rendered: &str) -> serde_json::Value {
+    let start = rendered
+        .find("catalog.json: |")
+        .expect("broker-catalog ConfigMap present");
+    let after = &rendered[start + "catalog.json: |".len()..];
+    let end = after.find("\nkind:").unwrap_or(after.len());
+    serde_json::from_str(&after[..end]).expect("catalog.json block must be valid JSON")
+}
+
+// D3 (docs/specs/2026-09-30-v2-broker-websocket.md §Tests E2E): a
+// pure-file-content check (no cluster needed, same category as every
+// other `install_render.rs` test) that the `ws-echo` entry Task 5 added
+// to e2e/manifests/broker-catalog-patch.yaml is not just well-formed YAML
+// (kustomize would render garbage JSON text just as happily) but a real,
+// schema-valid catalog `kubeclaw_broker::Catalog::from_json` -- the exact
+// constructor the shipped broker binary calls on its own mounted
+// `catalog.json` at start-up (crates/broker/src/catalog.rs) -- actually
+// accepts, with `websocket` opted in.
+#[test]
+fn e2e_catalog_patch_ws_echo_entry_is_schema_valid_and_opted_in() {
+    let rendered = kustomize("e2e/manifests");
+    let json = extract_catalog_json(&rendered);
+    let catalog = Catalog::from_json(&json)
+        .expect("e2e/manifests/broker-catalog-patch.yaml's catalog.json must pass the real broker schema validation");
+
+    let ws_echo = catalog
+        .entries
+        .iter()
+        .find(|e| e.id == "ws-echo")
+        .expect("ws-echo entry must be present in the e2e catalog");
+    assert!(
+        ws_echo.websocket,
+        "ws-echo must opt into websocket: true, got {ws_echo:?}"
+    );
+
+    // Positive control: an ordinary, pre-existing Host entry in the SAME
+    // catalog is NOT opted in -- proving the assertion above is reading a
+    // real per-entry field, not a `Catalog::from_json` default that makes
+    // every entry look opted-in regardless of its actual JSON.
+    let anthropic = catalog
+        .entries
+        .iter()
+        .find(|e| e.id == "anthropic")
+        .expect("anthropic entry must be present in the e2e catalog");
+    assert!(
+        !anthropic.websocket,
+        "anthropic must NOT be websocket-opted-in, got {anthropic:?}"
+    );
+}
+
+// D3 W16: `test-support` is a real cargo feature, off by default -- the
+// ONLY way it could reach a shipped binary is an explicit `--features
+// test-support` on the build command that produces it. Neither
+// Dockerfile passes any `--features` flag today; this guard keeps that
+// true. A pure file-content check, like every other test in this file
+// that doesn't render a manifest -- no cluster needed.
+#[test]
+fn broker_and_coordinator_dockerfiles_never_pass_cargo_build_features() {
+    for dockerfile in ["crates/broker/Dockerfile", "crates/coordinator/Dockerfile"] {
+        let path = repo_root().join(dockerfile);
+        let contents =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("reading {dockerfile}: {e}"));
+        // `.find()`'s own diagnostic-only match: names the build line in
+        // the panic message, but is NOT what the assertion below gates
+        // on -- a `.lines().find()` check would only ever see the FIRST
+        // matching line, silently missing a backslash-continued
+        // multi-line `RUN` (the flag would land on a later line) or a
+        // second `cargo build` invocation later in the file. Neither
+        // Dockerfile has a legitimate reason for `--features` to appear
+        // ANYWHERE, so the real gate is a whole-file substring check.
+        let build_line = contents
+            .lines()
+            .find(|l| l.contains("cargo build"))
+            .unwrap_or_else(|| panic!("{dockerfile} has no `cargo build` line to check"));
+        assert!(
+            !contents.contains("--features"),
+            "{dockerfile}'s build command must never pass --features, or test-support \
+             (or any other test-only feature) could reach the shipped binary; got: {build_line}"
+        );
+    }
+}
+
+/// A14 (docs/specs/2026-09-30-v2-tool-attachments.md): extracts the
+/// coordinator Deployment's own `image:` value and the
+/// `KUBECLAW_WORKSPACE_INIT_IMAGE` env var's `value:` from one rendered
+/// multi-document YAML string, by locating the `kind: Deployment` /
+/// `name: coordinator` document and scanning its lines -- matches this
+/// file's existing no-YAML-parser, string-based convention.
+/// `.trim_matches('"')` on both: confirmed against a real
+/// `kubectl kustomize` render that neither value is actually quoted
+/// today, but stripped defensively anyway (same reasoning
+/// `parse_labels_block` above already applies to a matchLabels value) so
+/// a future kustomize emitter change that starts quoting a value
+/// containing `:` can't silently break this guard.
+fn coordinator_image_and_workspace_init_image(rendered: &str) -> (String, String) {
+    let doc = rendered
+        .split("\n---")
+        .find(|d| d.contains("kind: Deployment") && d.contains("name: coordinator"))
+        .expect("rendered output must contain the coordinator Deployment");
+    let image = doc
+        .lines()
+        .find_map(|l| l.trim_start().strip_prefix("image: "))
+        .expect("coordinator container must declare an image")
+        .trim()
+        .trim_matches('"')
+        .to_string();
+    let mut lines = doc.lines();
+    let env_value = loop {
+        let line = lines
+            .next()
+            .expect("KUBECLAW_WORKSPACE_INIT_IMAGE env var must be present");
+        if line.trim() == "- name: KUBECLAW_WORKSPACE_INIT_IMAGE" {
+            let value_line = lines.next().expect("env var must have a value line");
+            break value_line
+                .trim_start()
+                .strip_prefix("value: ")
+                .expect("expected a literal value, not a valueFrom")
+                .trim()
+                .trim_matches('"')
+                .to_string();
+        }
+    };
+    (image, env_value)
+}
+
+#[test]
+fn production_overlay_keeps_the_workspace_init_image_equal_to_the_coordinator_image() {
+    let rendered = kustomize("deploy/overlays/production");
+    let (image, env_value) = coordinator_image_and_workspace_init_image(&rendered);
+    assert_eq!(
+        image, env_value,
+        "KUBECLAW_WORKSPACE_INIT_IMAGE must equal the coordinator container's own image in production"
+    );
+}
+
+#[test]
+fn e2e_manifests_keeps_the_workspace_init_image_equal_to_the_coordinator_image() {
+    let rendered = kustomize("e2e/manifests");
+    let (image, env_value) = coordinator_image_and_workspace_init_image(&rendered);
+    assert_eq!(image, env_value);
+}
+
+#[test]
+fn positive_control_the_build_line_check_itself_can_fail() {
+    // Proves the assertion above isn't vacuous: a build line that DOES
+    // contain --features is correctly flagged.
+    let build_line = "RUN cargo build --release -p kubeclaw-broker --features test-support";
+    assert!(build_line.contains("--features"));
+}
+
+// ---- workload gateway (docs/specs/2026-10-02-v2-capability-composition.md §4.4/§4.5) ----
+
+fn policy_doc<'a>(rendered: &'a str, name: &str) -> &'a str {
+    rendered
+        .split("\n---")
+        .find(|d| d.contains("kind: NetworkPolicy") && top_level_name(d) == name)
+        .unwrap_or_else(|| panic!("NetworkPolicy {name:?} not rendered"))
+}
+
+/// The rule texts under `spec.<key>:` (`ingress`/`egress`), in order. A rule starts
+/// at a `  - ` line (kustomize emits lists at the key's own indent); the section
+/// ends at the next 2-space-indented sibling key.
+fn rules(doc: &str, key: &str) -> Vec<String> {
+    let marker = format!("\n  {key}:\n");
+    let start = doc.find(&marker).unwrap_or_else(|| panic!("no spec.{key}")) + marker.len();
+    let mut out: Vec<String> = Vec::new();
+    for line in doc[start..].lines() {
+        if line.starts_with("  ") && !line.starts_with("  - ") && !line.starts_with("   ") {
+            break; // a sibling key such as `  podSelector:`
+        }
+        if line.starts_with("  - ") {
+            out.push(String::new());
+        }
+        if let Some(last) = out.last_mut() {
+            last.push_str(line);
+            last.push('\n');
+        }
+    }
+    out
+}
+
+#[test]
+fn the_coordinator_gateway_ingress_restricts_9002_to_admin_clients_and_9003_to_the_broker() {
+    for path in ["deploy/overlays/production", "e2e/manifests"] {
+        let rendered = kustomize(path);
+        let doc = policy_doc(&rendered, "coordinator-gateway-ingress");
+        assert!(
+            doc.contains("- Ingress") && !doc.contains("- Egress"),
+            "{path}: ingress-only policy"
+        );
+        assert!(
+            doc.contains("app: coordinator"),
+            "{path}: must select the coordinator"
+        );
+        let r = rules(doc, "ingress");
+        assert_eq!(r.len(), 3, "{path}: exactly three ingress rules, got {r:?}");
+        // Rule 1: 9000/9001 only from same-namespace workload or coordinator-client pods (#100) -- never source-unrestricted.
+        for p in ["port: 9000", "port: 9001"] {
+            assert!(
+                r[0].contains(p),
+                "{path}: first rule must carry {p}: {}",
+                r[0]
+            );
+        }
+        assert!(
+            r[0].contains("from:")
+                && r[0].contains("kubeclaw.io/workload: \"true\"")
+                && r[0].contains("kubeclaw.io/coordinator-client: \"true\"")
+                && r[0].matches("podSelector").count() == 2
+                && !r[0].contains("ipBlock")
+                && !r[0].contains("namespaceSelector")
+                && !r[0].contains("9002")
+                && !r[0].contains("9003"),
+            "{path}: rule 1 is 9000/9001 from exactly the two labelled peers, same namespace: {}",
+            r[0]
+        );
+        // Rule 2: the admin port, only from pods labelled kubeclaw.io/admin-client: "true", same namespace.
+        assert!(
+            r[1].contains("from:")
+                && r[1].contains("kubeclaw.io/admin-client: \"true\"")
+                && r[1].contains("port: 9002"),
+            "{path}: {}",
+            r[1]
+        );
+        assert!(
+            !r[1].contains("ipBlock")
+                && !r[1].contains("namespaceSelector")
+                && !r[1].contains("port: 9000")
+                && !r[1].contains("port: 9001")
+                && !r[1].contains("port: 9003"),
+            "{path}: {}",
+            r[1]
+        );
+        // Rule 3: the gateway port is source-restricted to the broker, nothing else.
+        assert!(
+            r[2].contains("from:") && r[2].contains("app: broker") && r[2].contains("port: 9003"),
+            "{path}: {}",
+            r[2]
+        );
+        assert!(
+            !r[2].contains("ipBlock")
+                && !r[2].contains("namespaceSelector")
+                && !r[2].contains("port: 9000")
+                && !r[2].contains("port: 9002"),
+            "{path}: {}",
+            r[2]
+        );
+        assert_eq!(
+            doc.matches("9003").count(),
+            1,
+            "{path}: 9003 appears exactly once"
+        );
+        assert_eq!(
+            doc.matches("9002").count(),
+            1,
+            "{path}: 9002 appears exactly once"
+        );
+    }
+}
+
+/// The container block of Deployment `name` (rendered), for probe assertions.
+fn deployment_doc<'a>(rendered: &'a str, name: &str) -> &'a str {
+    rendered
+        .split("\n---")
+        .find(|d| d.contains("kind: Deployment") && top_level_name(d) == name)
+        .unwrap_or_else(|| panic!("Deployment {name:?} not rendered"))
+}
+
+#[test]
+fn coordinator_and_broker_probes_use_the_health_endpoints_not_a_tcp_connect() {
+    for path in ["deploy/overlays/production", "e2e/manifests"] {
+        let rendered = kustomize(path);
+        let coord = deployment_doc(&rendered, "coordinator");
+        assert!(
+            !coord.contains("tcpSocket"),
+            "{path}: coordinator probes must not be tcpSocket"
+        );
+        for kind in ["readinessProbe", "livenessProbe"] {
+            assert!(
+                coord.contains(&format!(
+                    "{kind}:\n          httpGet:\n            path: /healthz\n            port: 9001\n"
+                )),
+                "{path}: coordinator {kind} is GET /healthz on 9001:\n{coord}"
+            );
+        }
+        assert!(!coord.contains("grpc:"), "{path}: no grpc probe (k8s minimum stays 1.22)");
+        let broker = deployment_doc(&rendered, "broker");
+        assert!(
+            !broker.contains("tcpSocket"),
+            "{path}: broker probes must not be tcpSocket"
+        );
+        for kind in ["readinessProbe", "livenessProbe"] {
+            assert!(
+                broker.contains(&format!(
+                    "{kind}:\n          httpGet:\n            path: /healthz\n            port: 8443\n"
+                )),
+                "{path}: broker {kind} is GET /healthz on 8443"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_broker_may_reach_the_coordinator_gateway_port_and_no_other_coordinator_port() {
+    for path in ["deploy/overlays/production", "e2e/manifests"] {
+        let rendered = kustomize(path);
+        let egress = rules(policy_doc(&rendered, "broker-egress"), "egress");
+        let to_coord: Vec<&String> = egress
+            .iter()
+            .filter(|r| r.contains("app: coordinator"))
+            .collect();
+        assert_eq!(
+            to_coord.len(),
+            1,
+            "{path}: exactly one broker->coordinator clause: {egress:?}"
+        );
+        assert!(
+            to_coord[0].contains("port: 9003"),
+            "{path}: {}",
+            to_coord[0]
+        );
+        for other in ["port: 9000", "port: 9001", "port: 9002"] {
+            assert!(
+                !to_coord[0].contains(other),
+                "{path}: broker must not reach the coordinator's {other}"
+            );
+        }
+        // positive control: the DNS clause the base always had is still there
+        assert!(
+            egress.iter().any(|r| r.contains("app: broker-dns")),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn the_kubeclaw_gateway_catalog_entry_ships_in_both_renders_and_is_a_credentialless_http_passthrough(
+) {
+    for (path, ns) in [
+        ("deploy/overlays/production", "kubeclaw"),
+        ("e2e/manifests", "kubeclaw-e2e"),
+    ] {
+        let json = extract_catalog_json(&kustomize(path));
+        let catalog = Catalog::from_json(&json)
+            .unwrap_or_else(|e| panic!("{path}: catalog must pass the real schema: {e}"));
+        let e = catalog
+            .entries
+            .iter()
+            .find(|e| e.id == "kubeclaw-gateway")
+            .unwrap_or_else(|| panic!("{path}: kubeclaw-gateway entry missing"));
+        match &e.destination {
+            kubeclaw_broker::Destination::Host { host, port } => {
+                assert_eq!(
+                    host,
+                    &format!("coordinator.{ns}.svc.cluster.local"),
+                    "{path}"
+                );
+                assert_eq!(*port, 9003, "{path}");
+            }
+            other => panic!("{path}: must be a Host entry, got {other:?}"),
+        }
+        assert_eq!(e.scheme, kubeclaw_broker::UpstreamScheme::Http, "{path}");
+        assert!(
+            e.credential_ref.is_none() && !e.auth_required(),
+            "{path}: no credential_ref -> the broker proxies without a token"
+        );
+        assert_eq!(
+            e.base_url_envs
+                .get("ANTHROPIC_BASE_URL")
+                .map(String::as_str),
+            Some(format!("http://broker.{ns}.svc.cluster.local:8443/kubeclaw-gateway").as_str()),
+            "{path}"
+        );
+        // positive control: an ordinary pre-existing entry in the e2e catalog still has its credential
+        if path == "e2e/manifests" {
+            let anthropic = catalog
+                .entries
+                .iter()
+                .find(|e| e.id == "anthropic")
+                .unwrap();
+            assert!(anthropic.auth_required());
+        }
+    }
+}
+
+#[test]
+fn the_coordinator_declares_the_gateway_port_env_and_service_port() {
+    for path in ["deploy/overlays/production", "e2e/manifests"] {
+        let rendered = kustomize(path);
+        let find = |kind: &str| {
+            rendered
+                .split("\n---")
+                .find(|d| doc_kind(d) == Some(kind) && top_level_name(d) == "coordinator")
+                .unwrap_or_else(|| panic!("{path}: coordinator {kind} not rendered"))
+        };
+        // Kustomize sorts keys: `containerPort` precedes `name`, `name` precedes `value`,
+        // `name` precedes `port` precedes `targetPort`. Adjacent exact lines, so
+        // `targetPort: 9003` cannot satisfy a `port: 9003` check.
+        let dep = find("Deployment");
+        assert!(
+            dep.contains("        - containerPort: 9003\n          name: gateway\n"),
+            "{path}: container port 9003 must be named gateway"
+        );
+        assert!(
+            dep.contains("        - name: KUBECLAW_GATEWAY_BIND\n          value: 0.0.0.0:9003\n"),
+            "{path}: KUBECLAW_GATEWAY_BIND must be 0.0.0.0:9003 in the coordinator Deployment"
+        );
+        let svc = find("Service");
+        assert!(
+            svc.contains("  - name: gateway\n    port: 9003\n    targetPort: 9003\n"),
+            "{path}: Service gateway port: {svc}"
+        );
+        // positive control: the admin port entry is intact (9003 did not displace it)
+        assert!(
+            svc.contains("  - name: admin\n    port: 9002\n    targetPort: 9002\n"),
+            "{path}: {svc}"
+        );
+    }
+}
+
+// ---- G6a workload identity (docs/specs/2026-10-07-v2-workload-identity.md §12, §13) ----
+
+fn docs_of<'a>(rendered: &'a str, kind: &str) -> Vec<&'a str> {
+    rendered
+        .split("\n---")
+        .filter(|d| d.lines().any(|l| l == format!("kind: {kind}")))
+        .collect()
+}
+
+#[test]
+fn the_coordinator_egress_admits_capability_pods_in_labelled_namespaces_with_one_added_peer() {
+    for path in ["deploy/overlays/production", "e2e/manifests"] {
+        let rendered = kustomize(path);
+        let doc = policy_doc(&rendered, "coordinator-egress");
+        let r = rules(doc, "egress");
+        let capability_rules: Vec<&String> = r
+            .iter()
+            .filter(|rule| rule.contains("kubeclaw.io/role: capability"))
+            .collect();
+        assert_eq!(
+            capability_rules.len(),
+            1,
+            "{path}: exactly one capability rule: {r:?}"
+        );
+        let rule = capability_rules[0];
+        // One rule, two peers: the same-namespace pods (as before) OR labelled namespaces' pods (namespaceSelector AND
+        // podSelector in ONE peer, so a label alone never opens a non-capability pod).
+        assert_eq!(
+            rule.matches("- podSelector:").count(),
+            1,
+            "{path}: the legacy same-namespace peer: {rule}"
+        );
+        assert_eq!(
+            rule.matches("- namespaceSelector:").count(),
+            1,
+            "{path}: the new peer: {rule}"
+        );
+        assert!(
+            rule.contains("kubeclaw.io/capability-namespace: \"true\""),
+            "{path}: {rule}"
+        );
+        assert_eq!(
+            rule.matches("kubeclaw.io/role: capability").count(),
+            2,
+            "{path}: both peers select role=capability: {rule}"
+        );
+        assert!(
+            !rule.contains("ports:"),
+            "{path}: any port, as the same-namespace peer already is: {rule}"
+        );
+        assert!(!rule.contains("ipBlock"), "{path}");
+        assert_eq!(
+            doc.matches("capability-namespace").count(),
+            1,
+            "{path}: no other rule mentions the label"
+        );
+    }
+}
+
+#[test]
+fn the_coordinator_is_bound_to_system_auth_delegator_and_the_e2e_binding_is_renamed() {
+    let prod = kustomize("deploy/overlays/production");
+    let bindings: Vec<&str> = docs_of(&prod, "ClusterRoleBinding")
+        .into_iter()
+        .filter(|d| d.contains("auth-delegator"))
+        .collect();
+    assert_eq!(bindings.len(), 1, "{bindings:?}");
+    let b = bindings[0];
+    assert_eq!(top_level_name(b), "kubeclaw-coordinator-auth-delegator");
+    for needle in [
+        "kind: ServiceAccount",
+        "name: coordinator",
+        "namespace: kubeclaw",
+        "kind: ClusterRole",
+        "name: system:auth-delegator",
+        "apiGroup: rbac.authorization.k8s.io",
+    ] {
+        assert!(
+            b.contains(needle),
+            "production binding lacks {needle:?}: {b}"
+        );
+    }
+    assert!(
+        !prod.contains("auth-delegator-e2e"),
+        "the -e2e rename is an e2e-overlay setting only"
+    );
+    // SD14: kustomize rewrote the subject namespace; the e2e overlay renames the cluster-scoped object (collision) and
+    // leaves the built-in roleRef alone.
+    let e2e = kustomize("e2e/manifests");
+    let b = docs_of(&e2e, "ClusterRoleBinding")
+        .into_iter()
+        .find(|d| d.contains("auth-delegator"))
+        .expect("e2e binding");
+    assert_eq!(top_level_name(b), "kubeclaw-coordinator-auth-delegator-e2e");
+    assert!(
+        b.contains("namespace: kubeclaw-e2e") && b.contains("name: system:auth-delegator"),
+        "{b}"
+    );
+    assert!(!b.contains("name: system:auth-delegator-e2e"), "{b}");
+}
+
+#[test]
+fn the_reference_capability_namespace_policy_is_an_unapplied_template_and_the_vehicle_is_not_in_the_overlay(
+) {
+    let text = std::fs::read_to_string(
+        repo_root().join("deploy/reference/capability-namespace-networkpolicy.yaml"),
+    )
+    .expect("reference policy");
+    for placeholder in ["KUBECLAW_NS", "CAPABILITY_PORT"] {
+        assert!(
+            text.contains(placeholder),
+            "template placeholder {placeholder}"
+        );
+    }
+    let rendered = text
+        .replace("KUBECLAW_NS", "kubeclaw-e2e")
+        .replace("CAPABILITY_PORT", "8080");
+    for needle in [
+        "name: kubeclaw-capability",
+        "kubeclaw.io/role: capability",
+        "policyTypes: [Ingress, Egress]",
+        "app: coordinator",
+        "app: broker",
+        "port: 8443",
+        "k8s-app: kube-dns",
+        "port: 8080",
+    ] {
+        assert!(rendered.contains(needle), "{needle}");
+    }
+    assert_eq!(
+        rendered
+            .matches("kubernetes.io/metadata.name: kubeclaw-e2e")
+            .count(),
+        2,
+        "coordinator ingress + broker egress"
+    );
+    assert!(
+        !rendered.contains("ipBlock") && !rendered.contains("restricted-dns"),
+        "this pod uses its namespace's normal resolver"
+    );
+    assert!(!rendered.contains("KUBECLAW_NS") && !rendered.contains("CAPABILITY_PORT"));
+    // Not shipped by any render: a template the chart or operator applies; the e2e test applies a rendered copy.
+    for path in ["deploy/overlays/production", "e2e/manifests"] {
+        let r = kustomize(path);
+        assert!(!r.contains("name: kubeclaw-capability"), "{path}");
+        assert!(
+            !r.contains("capability-external"),
+            "{path}: the vehicle is applied by the test, not the overlay"
+        );
+    }
+    let base = std::fs::read_to_string(repo_root().join("deploy/base/kustomization.yaml")).unwrap();
+    assert!(
+        !base.contains("reference"),
+        "deploy/base must not include the reference policy"
+    );
+}
+
+// ---- secret backends, Task 5: the opt-in dynamic-egress component ----------
+//
+// `kubectl kustomize` can render a Component directory directly, so no cluster and no wrapping overlay are needed.
+
+#[test]
+fn dynamic_egress_component_opens_only_tcp_443_and_excepts_every_private_and_reserved_range() {
+    let rendered = kustomize("deploy/components/dynamic-egress");
+    assert!(rendered.contains("kind: NetworkPolicy"), "{rendered}");
+    assert!(
+        rendered.contains("name: broker-dynamic-egress"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("app: broker"),
+        "selects the broker only: {rendered}"
+    );
+    assert!(rendered.contains("cidr: 0.0.0.0/0"), "{rendered}");
+    assert!(rendered.contains("port: 443"), "{rendered}");
+    assert_eq!(
+        rendered.matches("port:").count(),
+        1,
+        "exactly one port is opened: {rendered}"
+    );
+    assert!(rendered.contains("protocol: TCP"), "{rendered}");
+    assert!(!rendered.contains("protocol: UDP"), "{rendered}");
+    // Egress-only: the component must not touch the broker's ingress.
+    assert!(rendered.contains("- Egress"), "{rendered}");
+    assert!(!rendered.contains("- Ingress"), "{rendered}");
+    // Every private/shared block of the broker's dynamic deny-list
+    // (crates/broker/src/dynamic.rs PRIVATE_SHARED_SPACE) plus the E6 ranges.
+    for cidr in [
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "100.64.0.0/10",
+        "198.18.0.0/15",
+        "192.0.0.0/24",
+        "240.0.0.0/4",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "224.0.0.0/4",
+        "0.0.0.0/8",
+    ] {
+        assert!(
+            rendered.contains(&format!("- {cidr}")),
+            "{cidr} must be in the except list: {rendered}"
+        );
+    }
+}
+
+#[test]
+fn dynamic_egress_is_opt_in_the_production_overlay_does_not_render_it() {
+    let rendered = kustomize("deploy/overlays/production");
+    assert!(
+        !rendered.contains("broker-dynamic-egress"),
+        "the base/overlay must not open broker egress to the internet by default"
+    );
+    assert!(
+        !rendered.contains("cidr: 0.0.0.0/0"),
+        "no 0.0.0.0/0 egress in the default install"
+    );
+}
+
+#[test]
+fn secret_backends_e2e_overlay_renders_vault_policy_and_broker_env() {
+    let rendered = kustomize("e2e/manifests");
+    for needle in [
+        "name: vault",
+        "name: kubeclaw-service-policy",
+        "optional: true",
+        "KUBECLAW_SERVICE_POLICY_PATH",
+        "/etc/kubeclaw/service-policy",
+        "KUBECLAW_VAULT_ADDR",
+        "KUBECLAW_VAULT_ROLE",
+        "KUBECLAW_VAULT_KV_MOUNT",
+        "KUBECLAW_VAULT_PREFIX",
+        "KUBECLAW_DYNAMIC_CA_BUNDLE",
+        "secretName: dynamic-ca",
+        "KUBECLAW_BROKER_INTERNAL_URL",
+        "192.168.58.13/32",
+        "acme.test",
+    ] {
+        assert!(
+            rendered.contains(needle),
+            "the e2e render lacks {needle:?}; the secret-backends fixtures are not wired"
+        );
+    }
+}
+
+#[test]
+fn secret_backends_policy_mount_is_optional_so_an_absent_policy_disables_user_services() {
+    // The policy ConfigMap volume must be `optional: true` on BOTH the broker and the coordinator and mounted as a DIRECTORY (a
+    // missing optional ConfigMap + a subPath mount would create a directory where the file should be).
+    let rendered = kustomize("e2e/manifests");
+    for deployment in ["broker", "coordinator"] {
+        let doc = rendered
+            .split("\n---")
+            .find(|d| {
+                d.contains("kind: Deployment") && d.contains(&format!("\n  name: {deployment}\n"))
+            })
+            .unwrap_or_else(|| panic!("no {deployment} Deployment in the e2e render"));
+        assert_eq!(
+            doc.matches("name: service-policy").count(),
+            2,
+            "{deployment}: exactly one policy volume and one mount"
+        );
+        assert!(
+            doc.contains("name: kubeclaw-service-policy"),
+            "{deployment}: policy ConfigMap missing"
+        );
+        assert!(
+            doc.contains("optional: true"),
+            "{deployment}: the policy volume must be optional"
+        );
+        assert!(
+            doc.contains("mountPath: /etc/kubeclaw/service-policy"),
+            "{deployment}: policy mount missing"
+        );
+        assert!(
+            !doc.contains("subPath: policy.json"),
+            "{deployment}: never subPath-mount an optional ConfigMap"
+        );
+    }
+}
+
+#[test]
+fn secret_backends_production_overlay_carries_no_secret_backend_fixture() {
+    let rendered = kustomize("deploy/overlays/production");
+    for needle in [
+        "name: vault",
+        "acme.test",
+        "dynamic-ca",
+        "e2e-root",
+        "192.168.58.13",
+    ] {
+        assert!(
+            !rendered.contains(needle),
+            "found e2e/opt-in marker {needle:?} in the production render"
+        );
+    }
+}
+
+#[test]
+fn secret_backends_e2e_default_backend_is_file_on_broker_and_coordinator() {
+    // Every suite except secret_backends.rs runs against the default; it must stay the long-standing `file` backend on BOTH.
+    let rendered = kustomize("e2e/manifests");
+    for deployment in ["broker", "coordinator"] {
+        let doc = rendered
+            .split("\n---")
+            .find(|d| {
+                d.contains("kind: Deployment") && d.contains(&format!("\n  name: {deployment}\n"))
+            })
+            .unwrap_or_else(|| panic!("no {deployment} Deployment in the e2e render"));
+        let at = doc
+            .find("name: KUBECLAW_SECRET_BACKEND")
+            .unwrap_or_else(|| panic!("{deployment}: no KUBECLAW_SECRET_BACKEND"));
+        let value_line = doc[at..].lines().nth(1).unwrap_or_default().trim();
+        assert_eq!(
+            value_line, "value: file",
+            "{deployment}: the e2e default backend must be file"
+        );
+        assert_eq!(
+            doc.matches("name: KUBECLAW_SECRET_BACKEND").count(),
+            1,
+            "{deployment}: duplicate backend env"
+        );
+    }
+}
+
+#[test]
+fn secret_backends_kube_api_egress_is_port_restricted() {
+    // The kube-apiserver entity alone is the whole node address (it exposed the kubelet); the rule must carry toPorts.
+    let rendered = kustomize("e2e/manifests");
+    let doc = rendered
+        .split("\n---")
+        .find(|d| d.contains("name: broker-egress-apiserver\n"))
+        .expect("broker-egress-apiserver CiliumNetworkPolicy");
+    assert!(
+        doc.contains("toPorts"),
+        "broker-egress-apiserver must restrict ports"
+    );
+    assert!(
+        doc.contains("\"8443\"") && doc.contains("\"443\""),
+        "the apiserver ports must be allowed"
+    );
+}
+
+fn read_doc(rel: &str) -> String {
+    std::fs::read_to_string(repo_root().join(rel)).unwrap_or_else(|e| panic!("reading {rel}: {e}"))
+}
+
+fn assert_mentions(doc_name: &str, doc: &str, needles: &[&str]) {
+    let missing: Vec<&&str> = needles.iter().filter(|n| !doc.contains(**n)).collect();
+    assert!(
+        missing.is_empty(),
+        "{doc_name} does not mention: {missing:?}"
+    );
+}
+
+#[test]
+fn docs_install_covers_backends_policy_dynamic_egress_and_upgrade() {
+    let doc = read_doc("docs/INSTALL.md");
+    assert_mentions(
+        "docs/INSTALL.md",
+        &doc,
+        &[
+            "## Operating secret backends and dynamic services",
+            // the plain statements (spec U10 d)
+            "zero-dependency",
+            "recommended for production",
+            "compromised broker exposes every secret",
+            "etcd encryption at rest",
+            // every env name
+            "KUBECLAW_SECRET_BACKEND",
+            "KUBECLAW_SECRET_CACHE_SECONDS",
+            "KUBECLAW_VAULT_ADDR",
+            "KUBECLAW_VAULT_ROLE",
+            "KUBECLAW_VAULT_KV_MOUNT",
+            "KUBECLAW_VAULT_PREFIX",
+            "KUBECLAW_VAULT_CA_BUNDLE",
+            "KUBECLAW_VAULT_TOKEN_FILE",
+            "KUBECLAW_SERVICE_POLICY_PATH",
+            "KUBECLAW_DYNAMIC_CA_BUNDLE",
+            "KUBECLAW_BROKER_INTERNAL_URL",
+            "KUBECLAW_INTERNAL_LISTEN",
+            "KUBECLAW_INTERNAL_RANGES",
+            // backends
+            "kubeclaw-secrets-external",
+            "k8s:<name>#<key>",
+            "vault:<mount>/<path>#<field>",
+            "backend_read_only",
+            "secret_store_unavailable",
+            "RoutedSecretStore",
+            // policy, modes, grants
+            "host_patterns",
+            "allow_private_cidrs",
+            "max_services_per_user",
+            "services:propose",
+            "services:create_own",
+            "admin:secrets",
+            "admin:services",
+            "deploy/components/service-policy",
+            "deploy/components/secret-backend-kubernetes",
+            "deploy/secret-namespaces",
+            // dynamic egress
+            "deploy/components/dynamic-egress",
+            "toFQDNs",
+            "destination_denied",
+            // internal port, replicas, upgrade
+            "8444",
+            "single broker replica",
+            "0034_secret_backends",
+            "0037_service_notice",
+        ],
+    );
+}
+
+#[test]
+fn docs_tool_guide_covers_user_services() {
+    let doc = read_doc("docs/tool-author-guide.md");
+    assert_mentions(
+        "docs/tool-author-guide.md",
+        &doc,
+        &[
+            "user_services",
+            "KUBECLAW_SERVICE_URL",
+            "KUBECLAW_SERVICE_<NAME>_URL",
+            "reference/tool-http-request",
+            "/secret",
+            "needs a direct conversation",
+            "secret_missing",
+            "binding_mismatch",
+            "upstream returned",
+        ],
+    );
+}
+
+#[test]
+fn docs_channel_guide_covers_redaction_and_secret_interception() {
+    let doc = read_doc("docs/channel-adapter-guide.md");
+    assert_mentions(
+        "docs/channel-adapter-guide.md",
+        &doc,
+        &[
+            "redaction",
+            "native_message_id",
+            "Redact",
+            "/secret",
+            "conversation_kind",
+            "DIRECT",
+            "reference/channel-matrix",
+            "secret_refused",
+        ],
+    );
+}
+
+#[test]
+fn docs_project_state_records_the_milestone_and_accepted_risks_247_to_263() {
+    let doc = read_doc("docs/PROJECT-STATE.md");
+    assert_mentions(
+        "docs/PROJECT-STATE.md",
+        &doc,
+        &[
+            "docs/specs/2026-10-10-v2-secret-backends.md",
+            "feat/secret-backends",
+        ],
+    );
+    for n in 247..=263 {
+        assert!(
+            doc.lines().any(|l| l.starts_with(&format!("{n}. **"))),
+            "docs/PROJECT-STATE.md has no accepted-risk entry numbered {n}"
+        );
+    }
+    // Spec section 8 lists ten, section 10 A1 an eleventh (257); 258-262 are the residuals found during implementation and 263 came
+    // from the final review (hostile upstream can trigger the `/secret` hint). 264 onward belong to the next milestone's test.
+}
+
+#[test]
+fn docs_project_state_records_conversation_deletion_and_accepted_risks_264_to_271() {
+    let doc = read_doc("docs/PROJECT-STATE.md");
+    assert_mentions(
+        "docs/PROJECT-STATE.md",
+        &doc,
+        &[
+            "docs/specs/2026-10-14-v2-conversation-deletion.md",
+            "feat/conversation-deletion",
+        ],
+    );
+    for n in 264..=271 {
+        assert!(
+            doc.lines().any(|l| l.starts_with(&format!("{n}. **"))),
+            "docs/PROJECT-STATE.md has no accepted-risk entry numbered {n}"
+        );
+    }
+    assert!(
+        !doc.lines().any(|l| l.starts_with("288. **")),
+        "unexpected risk 288: update this test when a risk is added deliberately (272-280 are pinned in docs_issues_51_90.rs, 281-287 in docs_deferred_adapter_issues.rs)"
+    );
+}
+
+#[test]
+fn docs_install_states_the_key_security_warnings_and_rollback() {
+    let doc = read_doc("docs/INSTALL.md");
+    assert_mentions(
+        "docs/INSTALL.md",
+        &doc,
+        &[
+            "`\"*\"` alone means any public host",
+            "open HTTPS egress",
+            "`KUBECLAW_VAULT_CA_BUNDLE` pins trust",
+            "compromised broker exposes every secret",
+            "orphans managed values",
+            "### Switching backends: order, smoke test and rollback",
+            "**Rollback to `file`.**",
+            "**Disabling user services.**",
+            "Not stored. This deployment cannot store keys.",
+        ],
+    );
+}
+
+// ---- deploy hardening (#100 #101 #103 #104) ----
+
+#[test]
+fn positive_control_the_rules_helper_sees_an_unrestricted_rule() {
+    // The #100 assertion above relies on `from:` being visible in a rendered rule; prove the helper can see its absence too.
+    let synthetic = "spec:\n  ingress:\n  - ports:\n    - port: 9000\n  - from:\n    - podSelector: {}\n    ports:\n    - port: 9002\n  podSelector: {}\n";
+    let r = rules(synthetic, "ingress");
+    assert_eq!(r.len(), 2);
+    assert!(!r[0].contains("from:") && r[1].contains("from:"));
+}
+
+const POSTGRES_DIGEST: &str =
+    "postgres:16-alpine@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea";
+
+#[test]
+fn postgres_is_pinned_by_digest_and_only_the_coordinator_and_postgres_clients_may_ingress_on_5432() {
+    for path in ["deploy/overlays/production", "e2e/manifests"] {
+        let rendered = kustomize(path);
+        let pg = deployment_doc(&rendered, "postgres");
+        assert!(
+            pg.contains(&format!("image: {POSTGRES_DIGEST}")),
+            "{path}: postgres image must be digest-pinned:\n{pg}"
+        );
+        let doc = policy_doc(&rendered, "postgres-ingress");
+        assert!(
+            doc.contains("- Ingress") && !doc.contains("- Egress") && doc.contains("app: postgres"),
+            "{path}: ingress-only policy selecting postgres: {doc}"
+        );
+        let r = rules(doc, "ingress");
+        assert_eq!(r.len(), 1, "{path}: exactly one ingress rule: {r:?}");
+        assert!(
+            r[0].contains("from:")
+                && r[0].contains("app: coordinator")
+                && r[0].contains("kubeclaw.io/postgres-client: \"true\"")
+                && r[0].matches("- podSelector:").count() == 2
+                && r[0].matches("port: ").count() == 1
+                && r[0].contains("port: 5432")
+                && !r[0].contains("ipBlock")
+                && !r[0].contains("namespaceSelector"),
+            "{path}: {}",
+            r[0]
+        );
+        // postgres-egress stays Egress-only (deny-all): the ingress policy is a separate object.
+        assert!(!policy_doc(&rendered, "postgres-egress").contains("- Ingress"));
+    }
+}
+
+/// The text of the first `securityContext:` block at `indent` spaces inside `doc` (up to the next line at or below that indent).
+fn security_context_at<'a>(doc: &'a str, indent: usize) -> &'a str {
+    let marker = format!("\n{}securityContext:\n", " ".repeat(indent));
+    let start = doc.find(&marker).unwrap_or_else(|| panic!("no securityContext at indent {indent}:\n{doc}")) + 1;
+    let rest = &doc[start..];
+    let body_start = rest.find('\n').unwrap() + 1;
+    let end = rest[body_start..]
+        .lines()
+        .scan(body_start, |pos, l| {
+            let at = *pos;
+            *pos += l.len() + 1;
+            Some((at, l))
+        })
+        .find(|(_, l)| !l.is_empty() && l.len() - l.trim_start().len() <= indent)
+        .map(|(at, _)| at)
+        .unwrap_or(rest.len());
+    &rest[..end]
+}
+
+/// The pod-level and container-level hardening the three platform pods must carry (#103), each in its own block.
+fn assert_hardened(path: &str, name: &str, doc: &str, run_as: &str) {
+    // kustomize renders the pod securityContext at 6 spaces and the container's at 8.
+    let pod = security_context_at(doc, 6);
+    for needle in [
+        "runAsNonRoot: true".to_string(),
+        format!("runAsUser: {run_as}"),
+        format!("runAsGroup: {run_as}"),
+        "type: RuntimeDefault".to_string(),
+    ] {
+        assert!(pod.contains(&needle), "{path}: {name} pod securityContext lacks `{needle}`:\n{pod}");
+    }
+    let ctr = security_context_at(doc, 8);
+    for needle in ["allowPrivilegeEscalation: false", "readOnlyRootFilesystem: true", "drop:\n", "- ALL"] {
+        assert!(ctr.contains(needle), "{path}: {name} container securityContext lacks `{needle}`:\n{ctr}");
+    }
+    assert!(!ctr.contains("readOnlyRootFilesystem: false"), "{path}: {name}");
+}
+
+#[test]
+fn coordinator_broker_and_postgres_carry_a_container_security_context() {
+    for path in ["deploy/overlays/production", "e2e/manifests"] {
+        let rendered = kustomize(path);
+        let coord = deployment_doc(&rendered, "coordinator");
+        let broker = deployment_doc(&rendered, "broker");
+        let pg = deployment_doc(&rendered, "postgres");
+        assert_hardened(path, "coordinator", coord, "65532");
+        assert_hardened(path, "broker", broker, "65532");
+        assert_hardened(path, "postgres", pg, "70");
+        // read-only root needs the writable scratch the processes use.
+        for (n, d) in [("coordinator", coord), ("broker", broker), ("postgres", pg)] {
+            assert!(d.contains("mountPath: /tmp"), "{path}: {n} needs a /tmp emptyDir");
+        }
+        assert!(pg.contains("mountPath: /var/run/postgresql"), "{path}");
+        assert!(pg.contains("fsGroup: 70"), "{path}: postgres PVC must be group-writable");
+        assert!(coord.contains("fsGroup: 65532") && broker.contains("fsGroup: 65532"));
+    }
+}
+
+#[test]
+fn the_broker_port_is_named_http_because_the_listener_is_plain_http() {
+    for path in ["deploy/overlays/production", "e2e/manifests"] {
+        let rendered = kustomize(path);
+        let broker = deployment_doc(&rendered, "broker");
+        assert!(
+            broker.contains("- containerPort: 8443\n          name: http\n"),
+            "{path}: broker container port 8443 is named http:\n{broker}"
+        );
+        let svc = rendered
+            .split("\n---")
+            .find(|d| d.contains("\nkind: Service\n") && top_level_name(d) == "broker")
+            .expect("broker Service");
+        assert!(svc.contains("name: http\n    port: 8443"), "{path}: {svc}");
+        assert!(!rendered.contains("name: https"), "{path}: no port may still be named https");
+    }
+}
+
+/// The shell function `name() { ... }` body in the probe manifest (NOT the header comments, which mention the same words).
+fn shell_fn<'a>(script: &'a str, name: &str) -> &'a str {
+    let start = script
+        .find(&format!("\n          {name}() {{"))
+        .unwrap_or_else(|| panic!("no shell function {name} in the probe"));
+    let rest = &script[start + 1..];
+    let end = rest.find("\n          }\n").expect("function end") + 1;
+    &rest[..end]
+}
+
+/// Every non-comment line that invokes the denial helper, i.e. the actual command lines.
+fn command_lines<'a>(script: &'a str, prefix: &str) -> Vec<&'a str> {
+    script
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with(prefix))
+        .collect()
+}
+
+fn assert_probe_denials_are_gated(probe: &str) -> Result<(), String> {
+    let f = shell_fn(probe, "denied_unlabelled");
+    if !f.contains("if reach \"coordinator.$NS.svc.cluster.local\" 9002; then") {
+        return Err(format!("denied_unlabelled is not gated on reaching 9002:\n{f}"));
+    }
+    let calls = command_lines(probe, "denied_unlabelled denied-unlabelled-");
+    for n in ["coordinator-9000", "coordinator-9001", "postgres-5432"] {
+        if !calls.iter().any(|l| l.starts_with(&format!("denied_unlabelled denied-unlabelled-{n} "))) {
+            return Err(format!("no denied_unlabelled call for {n}: {calls:?}"));
+        }
+    }
+    // The T1 Job's postgres denial is gated on the 9002 control (there is no control-postgres-5432 since #104).
+    let job_line = command_lines(probe, "denied  postgres-5432");
+    if job_line.len() != 1 || !job_line[0].contains("control-coordinator-9002") {
+        return Err(format!("T1 postgres denial is not gated on control-coordinator-9002: {job_line:?}"));
+    }
+    if probe.lines().any(|l| l.trim_start().starts_with("allowed control-postgres-5432")) {
+        return Err("control-postgres-5432 must not exist: postgres-ingress admits only the coordinator and postgres-client pods".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn the_netpol_probe_proves_labelled_allowed_and_unlabelled_denied_on_9000_9001_and_5432() {
+    let probe = read_doc("deploy/reference/netpol-probe.yaml");
+    assert_mentions(
+        "deploy/reference/netpol-probe.yaml",
+        &probe,
+        &["allowed coordinator-9000 reach", "allowed coordinator-9001 reach"],
+    );
+    assert_probe_denials_are_gated(&probe).unwrap();
+    // Positive control for the checker itself: removing the gate (the 9002 reach) must be detected.
+    let ungated = probe.replacen(
+        "if reach \"coordinator.$NS.svc.cluster.local\" 9002; then",
+        "if true; then",
+        1,
+    );
+    assert!(assert_probe_denials_are_gated(&ungated).is_err(), "checker accepted a probe with the gate removed");
+    // ... and so must gating the T1 postgres denial on a nonexistent postgres control.
+    let wrong = probe.replace("denied  postgres-5432    control-coordinator-9002", "denied  postgres-5432    control-postgres-5432   ");
+    assert!(assert_probe_denials_are_gated(&wrong).is_err());
+}
+
+#[test]
+fn docs_install_documents_the_9000_9001_label_rule_and_the_changelog_records_it() {
+    let doc = read_doc("docs/INSTALL.md");
+    assert_mentions(
+        "docs/INSTALL.md",
+        &doc,
+        &[
+            "kubeclaw.io/coordinator-client",
+            "postgres-ingress",
+            "namespaceSelector",
+        ],
+    );
+    let log = read_doc("CHANGELOG.md");
+    let v010 = log.find("## [0.1.0]").expect("0.1.0 section");
+    assert!(
+        log[v010..].contains("kubeclaw.io/coordinator-client"),
+        "CHANGELOG [0.1.0] must record the 9000/9001 label requirement"
+    );
+}

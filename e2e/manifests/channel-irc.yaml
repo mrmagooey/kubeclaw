@@ -1,0 +1,133 @@
+# IRC channel adapter (docs/specs/2026-09-26-v2-irc-channel.md), live
+# against the e2e Ergo server (ergo-ext, cluster-up.sh) through the M2e
+# local-credential tunnel. T1 per the architecture spec's trust-tier table,
+# same labels/egress reasoning as channel-matrix.yaml:
+#   - `kubeclaw.io/workload: "true"` is what `kubeclaw-workload-egress`
+#     (networkpolicy.yaml) selects, granting egress to broker:8443 and
+#     restricted-dns:53.
+#   - `kubeclaw.io/tier: "t1"` (with the label above) is what
+#     `kubeclaw-workload-t1-egress` selects, granting egress to
+#     coordinator:9000/9001.
+# Unlike channel-matrix (credential_mode: brokered, its bot token stamped
+# by the broker itself), this adapter's SASL password never touches the
+# broker -- only a tunnel token naming the `irc-ergo` catalog entry does
+# (broker.yaml); the broker just relays the raw, still-TLS-wrapped bytes
+# (`connect_through_tunnel`/`wrap_tls`, reference/channel-irc/src/lib.rs),
+# so this pod needs no direct egress to 192.168.58.12:6697 itself -- only
+# broker-egress carries that clause (networkpolicy.yaml).
+#
+# Env vars match `Config::from_env` (reference/channel-irc/src/main.rs)
+# exactly, verbatim, including `KUBECLAW_IRC_TARGET`/`KUBECLAW_IRC_SERVER_
+# NAME` (bare host:port / bare verification name, no scheme -- this is a
+# raw TCP dial through the tunnel, not an HTTP proxy route like
+# channel-matrix's KUBECLAW_BROKER_MATRIX_URL).
+#
+# cluster-up.sh does NOT apply this manifest: like channel-matrix-
+# credentials/channel-web-credentials, all four Secrets below are created
+# by the e2e test's own setup (Task 7, following matrix.rs's pattern), not
+# by cluster-up.sh -- this Pod sits in ContainerCreating until then.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: channel-irc
+  namespace: kubeclaw-e2e
+  labels:
+    app: channel-irc
+    kubeclaw.io/workload: "true"
+    kubeclaw.io/tier: "t1"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: channel-irc
+  template:
+    metadata:
+      labels:
+        app: channel-irc
+        kubeclaw.io/workload: "true"
+        kubeclaw.io/tier: "t1"
+    spec:
+      automountServiceAccountToken: false
+      # Same reasoning as channel-matrix.yaml/channel-web.yaml/broker.yaml:
+      # the shared workload NetworkPolicy permits DNS egress only to
+      # restricted-dns, never the cluster's default kube-dns.
+      dnsPolicy: "None"
+      dnsConfig:
+        nameservers: ["10.96.0.53"]
+      containers:
+        - name: channel-irc
+          image: kubeclaw-channel-irc:e2e
+          imagePullPolicy: Never
+          env:
+            - name: KUBECLAW_COORDINATOR_ADDR
+              value: "http://coordinator.kubeclaw-e2e.svc.cluster.local:9000"
+            - name: KUBECLAW_CHANNEL_INSTANCE_ID
+              value: "irc-e2e"
+            - name: KUBECLAW_CHANNEL_CREDENTIAL_FILE
+              value: /var/run/kubeclaw/channel/credential
+            # Bare host:port -- connect_through_tunnel dials this directly
+            # (TCP), it is not an HTTP base URL.
+            - name: KUBECLAW_BROKER_CONNECT_ADDR
+              value: "broker.kubeclaw-e2e.svc.cluster.local:8443"
+            - name: KUBECLAW_BROKER_TOKEN_FILE
+              value: /var/run/kubeclaw/tunnel/token
+            # I3: matched against the `irc-ergo` catalog entry's
+            # tunnel_host:tunnel_port (broker.yaml) verbatim.
+            - name: KUBECLAW_IRC_TARGET
+              value: "192.168.58.12:6697"
+            # TLS verification name -- the e2e Ergo cert's SAN is this IP,
+            # not a DNS name (cluster-up.sh's Step 2 cert generation).
+            - name: KUBECLAW_IRC_SERVER_NAME
+              value: "192.168.58.12"
+            - name: KUBECLAW_IRC_CA_FILE
+              value: /var/run/kubeclaw/irc-ca/ca.pem
+            - name: KUBECLAW_IRC_NICK
+              value: "kubeclaw"
+            - name: KUBECLAW_IRC_ACCOUNT
+              value: "kubeclaw"
+            - name: KUBECLAW_IRC_PASSWORD_FILE
+              value: /var/run/kubeclaw/irc/password
+            - name: KUBECLAW_IRC_CHANNELS
+              value: "#kubeclaw"
+          volumeMounts:
+            - name: channel-irc-credentials
+              mountPath: /var/run/kubeclaw/channel
+              readOnly: true
+            - name: channel-irc-tunnel-token
+              mountPath: /var/run/kubeclaw/tunnel
+              readOnly: true
+            - name: channel-irc-irc-password
+              mountPath: /var/run/kubeclaw/irc
+              readOnly: true
+            - name: channel-irc-ca
+              mountPath: /var/run/kubeclaw/irc-ca
+              readOnly: true
+      volumes:
+        - name: channel-irc-credentials
+          secret:
+            # Created by e2e/tests/irc.rs's test setup (kubeclaw-admin
+            # channel-instance create), not by cluster-up.sh -- same
+            # ordering gap as channel-matrix-credentials. Data key:
+            # "credential" (mounted file: .../channel/credential).
+            secretName: channel-irc-credentials
+        - name: channel-irc-tunnel-token
+          secret:
+            # Created by e2e/tests/irc.rs (kubeclaw-admin channel-token
+            # mint for channel type "irc", naming the `irc-ergo` catalog
+            # entry), re-created whenever the test re-mints. Data key:
+            # "token" (mounted file: .../tunnel/token).
+            secretName: channel-irc-tunnel-token
+        - name: channel-irc-irc-password
+          secret:
+            # Created by e2e/tests/irc.rs after registering the SASL
+            # account with Ergo via NickServ REGISTER (I12). Data key:
+            # "password" (mounted file: .../irc/password).
+            secretName: channel-irc-irc-password
+        - name: channel-irc-ca
+          secret:
+            # Created by e2e/tests/irc.rs's test setup by reading
+            # cluster-up.sh's git-ignored e2e/.ergo-tls/ca.pem (NOT created
+            # by cluster-up.sh itself -- controller ruling). Data key:
+            # "ca.pem" (mounted file: .../irc-ca/ca.pem), the same
+            # self-signed CA that signed the cert ergo-ext presents.
+            secretName: channel-irc-ca

@@ -1,0 +1,140 @@
+[package]
+publish = false
+name = "kubeclaw-broker"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+kubeclaw-proto = { path = "../proto" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+jsonwebtoken = "9"
+ed25519-dalek = { version = "2", features = ["alloc", "pkcs8", "rand_core"] }
+# Risk 97 gap-closure (docs/specs/2026-10-01-v2-signed-webhook.md):
+# HMAC-SHA256 for the new /verify/{entry_id} route. Both already resolved
+# transitively in Cargo.lock (sha2 0.10.9, hmac 0.12.1, via
+# jsonwebtoken/ed25519-dalek's own graph) -- promoted to direct
+# dependencies the same way webpki-roots/tokio-rustls/http-body-util
+# were promoted for D3; this adds no new Cargo.lock package.
+sha2 = "0.10"
+hmac = "0.12"
+rand = "0.8"
+base64 = "0.22"
+axum = "0.7"
+tokio = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+percent-encoding = "2"
+form_urlencoded = "1"
+ipnet = { version = "2", features = ["serde"] }
+uuid = { workspace = true }
+# T15: the CONNECT tunnel is a hand-rolled `tower::Service`, not an axum
+# route (`crates/broker/src/lib.rs`'s `BrokerService`) -- `tower` is what
+# both that dispatch and `axum::serve`'s own `MakeService` requirement
+# (`tower::make::Shared`) need directly, rather than only reaching it
+# transitively through axum. Pinned to the 0.4 line already resolved in
+# Cargo.lock (pulled in via kubeclaw-proto -> tonic) rather than adding a
+# second tower version: the actual `Service` trait both this crate's and
+# axum's code implement is `tower_service::Service`, a single crate with
+# one version workspace-wide, so `service_fn`/`Shared`/`ServiceExt` from
+# either tower line interoperate with axum's `Router` regardless of which
+# one builds them.
+tower = { version = "0.4", default-features = false, features = ["util", "make"] }
+# T9/T15: `hyper::upgrade::on` is the only way to take the raw TCP IO out
+# from under a CONNECT request once the 200 response has been sent --
+# axum has no equivalent, since its own body/extractor stack is built to
+# consume a request, not to hand its underlying connection back out.
+hyper = { version = "1", features = ["http1"] }
+# Adapts `hyper::upgrade::Upgraded` (hyper's own `rt::Read`/`Write` traits)
+# to `tokio::io::AsyncRead`/`AsyncWrite`, which the idle-aware byte-opaque
+# copy loop (T9) needs.
+hyper-util = { version = "0.1", features = ["tokio"] }
+# T4 fix round 1, item 3: the object-safe `connect::Resolver` seam (a
+# production impl over `tokio::net::lookup_host`, a test double returning a
+# canned answer) needs `#[async_trait::async_trait]` to be object-safe at
+# all -- an `async fn` in a plain trait isn't. Already a workspace
+# dependency (used by kubeclaw-coordinator/-store/-policy), just not
+# previously needed by this crate.
+async-trait = { workspace = true }
+# Task 1 (secret backends): secret values are held as Zeroizing<String>; SecretError derives thiserror::Error.
+# Both versions are already resolved in Cargo.lock (zeroize 1.9.0, thiserror 2.0.20).
+zeroize = { version = "1", features = ["serde"] }
+thiserror = "2"
+# D3 W16: production's WS-dialer TLS root store, identical to the set
+# reqwest's own `rustls-tls` feature already uses (confirmed: broker's
+# reqwest dependency below requests `rustls-tls` with
+# `default-features = false`, which resolves to `rustls-tls-webpki-roots`,
+# not native-roots) -- no new Cargo.lock entry, this crate was already
+# pulling webpki-roots in transitively via reqwest/kube-client.
+webpki-roots = "1"
+# D3 W13: originates the WS branch's own upstream TLS, the same way
+# tokio_rustls is already used as a dev-dependency for this crate's own
+# test TLS server (tests/proxy.rs). Promoted to a real dependency because
+# production now needs a TLS *client* connector, not just a test server.
+# Gate-6 fix: both crates default to the `aws_lc_rs` provider feature.
+# Left at defaults, that unions `aws_lc_rs` onto the single workspace-wide
+# `rustls` instance alongside the `ring` feature sqlx's
+# `runtime-tokio-rustls` already requests (coordinator depends on this
+# crate) -- two crypto backends compiled into one process, which makes
+# `rustls::ClientConfig::builder()`'s process-default lookup ambiguous and
+# panic (hit inside a dependency's own TLS setup -- most likely
+# kube-client's, possibly sqlx's -- right after migrations run). Pinned
+# to `ring` only -- the same provider `websocket.rs`'s
+# `client_config_from_roots` falls back to and sqlx already selects -- so
+# the graph resolves to exactly one provider again, as it did before this
+# crate had any non-dev rustls dependency. `logging`/`tls12` kept to match
+# both crates' previous default behavior (sqlx also requests `tls12` on
+# `rustls`); `std` is required for `RootCertStore`/`ClientConfig`.
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12", "ring"] }
+# D3: hyper::client::conn::http1::SendRequest needs an http::Request<B>
+# where B: hyper::body::Body; the WS handshake has no body, so Empty is
+# all that's needed. Already resolved transitively via hyper-util;
+# promoted to a direct dependency for the same reason as the three above.
+http-body-util = "0.1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# Task 2 (secret backends): the Kubernetes-Secrets backend talks to the apiserver with the
+# in-cluster ServiceAccount. Exactly the coordinator's feature set minus "ws": `rustls-tls`
+# pulls hyper-rustls with the `ring` provider only (kube-client's own `aws-lc-rs` feature stays
+# off), so the broker's normal dependency graph still links ONE crypto provider (see the
+# Gate-6 comment above `tokio-rustls`).
+kube = { version = "0.95", default-features = false, features = ["client", "rustls-tls"] }
+k8s-openapi = { version = "0.23", features = ["latest"] }
+futures-util = "0.3"
+
+[features]
+# D3 W16: gates the ONE constructor
+# (`websocket::client_config_with_roots`) that lets a test trust its own
+# throwaway CA. Off by default; crates/broker/Dockerfile's build command
+# never passes --features, so this can never reach the shipped binary --
+# guarded by e2e/tests/install_render.rs (Task 5).
+test-support = []
+
+[dev-dependencies]
+# graceful_shutdown.rs integration test: send SIGTERM to the spawned binary.
+libc = "0.2"
+# shutdown.rs unit tests use tokio's paused clock (no real 20 s waits).
+tokio = { workspace = true, features = ["test-util"] }
+tempfile = "3"
+# no-provider: the default `tls-rustls` feature adds aws-lc-rs, which unions onto rustls in test builds
+# and makes the spawned broker binary panic when kube builds its TLS config (Task 2 boot test).
+axum-server = { version = "0.7", default-features = false, features = ["tls-rustls-no-provider"] }
+rcgen = "0.13"
+# D3: tests/websocket.rs's own WS-echo upstream (axum::extract::ws) needs
+# axum's `ws` feature -- test-only, like the dev-dependency edges below:
+# the shipped binary target never pulls in dev-dependencies, so this never
+# reaches production. Resolves against the already-locked tokio-tungstenite
+# 0.24.0 (pulled in transitively via kube-client's own `ws` feature), so
+# this adds no new Cargo.lock package.
+axum = { version = "0.7", features = ["ws"] }
+# D3 W16: the self dev-dependency pattern that lets tests/websocket_dial.rs
+# and tests/websocket.rs (external test binaries, which link this crate
+# as a dependency like any other) reach client_config_with_roots. Safe
+# under the workspace's resolver = "2" (root Cargo.toml): dev-dependency
+# edges are exempt from the cycle check, and activating a feature only
+# through a dev-dependency edge does not leak into a normal (non-test)
+# build of the same package in the same cargo invocation -- confirmed by
+# the round-3 coherence review against this exact resolver version.
+kubeclaw-broker = { path = ".", features = ["test-support"] }
+# Task 3: real-Vault integration tests (tests/vault_dev.rs) use the shared Vault dev-server
+# fixture in test-support (the only crate allowed to start containers). Needs a local Docker daemon.
+kubeclaw-test-support = { path = "../test-support" }

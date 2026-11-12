@@ -1,0 +1,231 @@
+//! `LlmProvider`: the seam between the turn loop and whichever model API
+//! answers a turn. One implementation ships in M2a — Anthropic Messages,
+//! reached through the credential broker, never directly (`anthropic.rs`) —
+//! plus a scripted fake for tests that must not depend on a live provider
+//! or a live broker (`fake.rs`).
+//!
+//! The coordinator calls the broker like any other workload (architecture
+//! spec §5): it never holds a provider API key. See `anthropic.rs` for the
+//! full reasoning; this module only defines the shared vocabulary both
+//! implementations speak.
+
+use async_trait::async_trait;
+use std::pin::Pin;
+
+pub mod anthropic;
+pub mod fake;
+pub mod upstream;
+
+pub use anthropic::AnthropicProvider;
+pub use fake::FakeLlm;
+
+/// One tool the model may call this turn, in Anthropic's `tools` shape.
+/// `input_schema` is the tool's `args_json_schema` from its `tool_manifest`
+/// row, forwarded unchanged — the model sees exactly what the registry
+/// declares (architecture spec §6.4).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ToolDef {
+    pub name: String,
+    pub description: String,
+    pub input_schema: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    User,
+    Assistant,
+    Tool,
+}
+
+/// A turn-history entry. `content` is a raw JSON value, not a typed enum of
+/// content blocks: Anthropic's wire shape (text blocks, `tool_use` blocks,
+/// `tool_result` blocks, each with their own fields) is exactly what has to
+/// go out over HTTP, so typing it here would only be a lossy round trip
+/// through a second representation and back. Whatever later task builds the
+/// turn loop constructs these by building that same JSON shape directly.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Message {
+    pub role: Role,
+    pub content: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompletionRequest {
+    pub model: String,
+    pub system: Option<String>,
+    pub messages: Vec<Message>,
+    pub tools: Vec<ToolDef>,
+    pub max_tokens: u32,
+}
+
+/// One decoded event off the stream. `ToolCall` carries the tool's
+/// *complete, parsed* arguments — Anthropic's wire format streams a tool
+/// call's JSON input as string fragments (`input_json_delta`), but nothing
+/// downstream of this trait (the turn loop deciding whether to spawn a Job,
+/// `authorize()` checking the tool name) can act on a half-parsed call. The
+/// fragments are accumulated inside `anthropic.rs`; exactly one `ToolCall`
+/// comes out per tool-use block, once its JSON is complete and parses.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamEvent {
+    TextDelta(String),
+    ToolCall {
+        id: String,
+        name: String,
+        arguments: serde_json::Value,
+    },
+    End {
+        stop_reason: String,
+    },
+    /// The provider's own count of one call's usage. `input_tokens` is the prompt size read off `message_start.usage` -- `input_tokens`
+    /// plus both cache fields (creation and read), all tokens the provider charged against this turn's context window -- and is what
+    /// the context-window budget measures. `output_tokens` is the completion size when the provider reported it (`message_delta`);
+    /// `None` when it did not (a provider that never reports it sends `None`; a count of 0 is a real measurement and is `Some(0)`).
+    /// A call may send two `Usage` events: the later one's figures replace the earlier one's for that call.
+    Usage {
+        input_tokens: u32,
+        output_tokens: Option<u32>,
+    },
+}
+
+pub type CompletionStream =
+    Pin<Box<dyn futures::Stream<Item = anyhow::Result<StreamEvent>> + Send>>;
+
+/// One part of a tool result in the provider-neutral message model
+/// (docs/specs/2026-10-05-v2-rich-results.md §5.1). `Message.content` stays raw
+/// JSON; this is its typed form for the one part that is not Anthropic's wire
+/// shape, so a provider maps it explicitly and an unmapped one is a bug, not a
+/// silently forwarded block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContentPart {
+    Text(String),
+    Image { mime: String, data_b64: String },
+}
+
+impl ContentPart {
+    /// `{"type":"text","text":…}` or `{"type":"kubeclaw_image","mime":…,"data":…}`.
+    pub fn to_block(&self) -> serde_json::Value {
+        match self {
+            ContentPart::Text(t) => serde_json::json!({"type": "text", "text": t}),
+            ContentPart::Image { mime, data_b64 } => {
+                serde_json::json!({"type": "kubeclaw_image", "mime": mime, "data": data_b64})
+            }
+        }
+    }
+}
+
+/// The document types the shipped providers can read natively (spec 2.3): a PDF and the four plain-text types. The OOXML types
+/// are never on it. `AnthropicProvider::supports_document` and the fake's toggle both answer from this list.
+pub const READABLE_DOCUMENT_MIME: [&str; 5] = [
+    "application/pdf",
+    "text/plain",
+    "text/markdown",
+    "text/csv",
+    "application/json",
+];
+
+/// The provider-neutral document part (spec 2.2). Core emits it only at the top level of the CURRENT turn's user message; a
+/// provider maps it explicitly (`anthropic.rs`) and an unmapped one is a bug, not a silently forwarded block.
+pub fn neutral_document_block(mime: &str, data_b64: &str, name: Option<&str>) -> serde_json::Value {
+    let mut b = serde_json::json!({"type": "kubeclaw_document", "mime": mime, "data": data_b64});
+    if let Some(n) = name {
+        b["name"] = serde_json::json!(n);
+    }
+    b
+}
+
+#[async_trait]
+pub trait LlmProvider: Send + Sync {
+    async fn complete(&self, req: CompletionRequest) -> anyhow::Result<CompletionStream>;
+
+    /// Whether this provider can take `kubeclaw_image` parts. Default `false`:
+    /// a provider must opt in, so a new provider is never handed bytes it
+    /// cannot read (the turn loop then keeps only the text placeholder).
+    fn supports_images(&self) -> bool {
+        false
+    }
+
+    /// Whether this provider can read a `kubeclaw_document` part of `mime`. Default `false`: a provider must opt in, so a
+    /// document no hook covers is refused (`DocumentExtractionUnavailable`) rather than handed to a model that cannot read it.
+    fn supports_document(&self, _mime: &str) -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_parts_serialise_to_the_documented_blocks() {
+        assert_eq!(
+            ContentPart::Text("hi".into()).to_block(),
+            serde_json::json!({"type": "text", "text": "hi"})
+        );
+        assert_eq!(
+            ContentPart::Image {
+                mime: "image/png".into(),
+                data_b64: "QUJD".into()
+            }
+            .to_block(),
+            serde_json::json!({"type": "kubeclaw_image", "mime": "image/png", "data": "QUJD"})
+        );
+    }
+
+    #[test]
+    fn a_provider_does_not_support_images_unless_it_says_so() {
+        struct Bare;
+        #[async_trait]
+        impl LlmProvider for Bare {
+            async fn complete(&self, _: CompletionRequest) -> anyhow::Result<CompletionStream> {
+                anyhow::bail!("unused")
+            }
+        }
+        assert!(!Bare.supports_images(), "the default must be opt-in");
+    }
+
+    #[test]
+    fn a_provider_does_not_support_documents_unless_it_says_so() {
+        struct Bare;
+        #[async_trait]
+        impl LlmProvider for Bare {
+            async fn complete(&self, _: CompletionRequest) -> anyhow::Result<CompletionStream> {
+                anyhow::bail!("unused")
+            }
+        }
+        for m in READABLE_DOCUMENT_MIME {
+            assert!(
+                !Bare.supports_document(m),
+                "the default must be opt-in: {m}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_neutral_document_block_has_the_documented_shape() {
+        assert_eq!(
+            neutral_document_block("application/pdf", "QUJD", None),
+            serde_json::json!({"type": "kubeclaw_document", "mime": "application/pdf", "data": "QUJD"})
+        );
+        assert_eq!(
+            neutral_document_block("text/csv", "QUJD", Some("a.csv")),
+            serde_json::json!({"type": "kubeclaw_document", "mime": "text/csv", "data": "QUJD", "name": "a.csv"})
+        );
+    }
+
+    #[test]
+    fn the_readable_document_list_is_the_pdf_and_the_four_text_types() {
+        let mut got = READABLE_DOCUMENT_MIME.to_vec();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                "application/json",
+                "application/pdf",
+                "text/csv",
+                "text/markdown",
+                "text/plain"
+            ]
+        );
+    }
+}

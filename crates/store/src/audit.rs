@@ -1,0 +1,372 @@
+//! `authz_audit` access: the single writer (`insert_audit`, used by
+//! `crates/policy/src/sql.rs`'s `SqlPolicyEngine::write_audit` for every
+//! `authorize()` decision and by `write_gateway_refusal`) and the read
+//! side the coordinator's `GET /admin/audit/authz` route
+//! (`crates/coordinator/src/admin/audit_routes.rs`) calls (S3-T3,
+//! gap-closure audit finding N3). Architecture spec §4.3 frames the audit
+//! log as answering "why couldn't Bob use the browser tool?". Only authz
+//! decisions (and gateway refusals) write rows; quota refusals do not.
+
+use chrono::{DateTime, Utc};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+/// One `authz_audit` row, joined against `"user"` for a human-readable
+/// `principal_username` -- mirrors the coordinator's own `quota::
+/// list_buckets`'s `LEFT JOIN` pattern for the same reason:
+/// `authz_audit.principal` is deliberately NOT
+/// foreign-keyed to `"user"` (migration `0004_audit_quota.sql`'s own doc
+/// comment -- an audit row must never disappear just because the user it
+/// names was later deleted), so a row naming a since-deleted user must
+/// still resolve here, just with `principal_username: None` instead of
+/// failing the query. The built-in anonymous principal (`0010_anonymous_
+/// principal.sql`) is a real `"user"` row with `username = "anonymous"`,
+/// so it resolves to `Some("anonymous")` like any other principal -- `None`
+/// means "the user this row named no longer exists", not "anonymous".
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct AuditRow {
+    pub id: i64,
+    /// `None` for a row with no principal (e.g. a refused exchange of an unknown token).
+    pub principal: Option<Uuid>,
+    pub principal_username: Option<String>,
+    pub resource: String,
+    pub verb: String,
+    pub verdict: String,
+    pub reason: String,
+    pub turn_id: Option<String>,
+    pub via: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Every filter is optional and independently combinable: `principal`
+/// (already resolved from a `user` query param by the caller -- the 404 for
+/// an unknown username is handled there, not here), `verdict`, `resource`
+/// (exact match), `since` (inclusive lower bound on `created_at`), and
+/// `before_id` (keyset pagination: rows with `id < before_id`, no offset --
+/// simple and index-friendly, per the S3-T3 brief). Newest first
+/// (`ORDER BY id DESC`). `principal` is covered by `authz_audit_principal_idx`
+/// and `resource` by `authz_audit_resource_idx (resource, id)` (migration
+/// 0068); `verdict`/`since` are low-volume ad-hoc filters.
+///
+/// The WHERE clause is built dynamically so that only present filters appear:
+/// a static `($n IS NULL OR col = $n)` shape hides the condition from the
+/// planner, and once Postgres switches a cached prepared statement to its
+/// generic plan it can no longer use any index (measured: 0.8 ms with the
+/// index, ~800 ms without, on 1.18M rows). Every value is still bound.
+pub async fn list_authz_audit(
+    pool: &PgPool,
+    principal: Option<Uuid>,
+    verdict: Option<&str>,
+    resource: Option<&str>,
+    since: Option<DateTime<Utc>>,
+    before_id: Option<i64>,
+    limit: i64,
+) -> anyhow::Result<Vec<AuditRow>> {
+    let rows = build_list_authz_audit(principal, verdict, resource, since, before_id, limit)
+        .build_query_as()
+        .fetch_all(pool)
+        .await?;
+    Ok(rows)
+}
+
+/// The query `list_authz_audit` runs, unexecuted. Public only so the plan
+/// test explains the exact SQL the code produces.
+#[doc(hidden)]
+pub fn build_list_authz_audit<'a>(
+    principal: Option<Uuid>,
+    verdict: Option<&'a str>,
+    resource: Option<&'a str>,
+    since: Option<DateTime<Utc>>,
+    before_id: Option<i64>,
+    limit: i64,
+) -> sqlx::QueryBuilder<'a, sqlx::Postgres> {
+    let mut q = sqlx::QueryBuilder::new(
+        r#"SELECT a.id, a.principal, u.username AS principal_username, a.resource, a.verb,
+                  a.verdict, a.reason, a.turn_id, a.via, a.created_at
+           FROM authz_audit a
+           LEFT JOIN "user" u ON u.id = a.principal
+           WHERE TRUE"#,
+    );
+    if let Some(p) = principal {
+        q.push(" AND a.principal = ").push_bind(p);
+    }
+    if let Some(v) = verdict {
+        q.push(" AND a.verdict = ").push_bind(v);
+    }
+    if let Some(r) = resource {
+        q.push(" AND a.resource = ").push_bind(r);
+    }
+    if let Some(s) = since {
+        q.push(" AND a.created_at >= ").push_bind(s);
+    }
+    if let Some(b) = before_id {
+        q.push(" AND a.id < ").push_bind(b);
+    }
+    q.push(" ORDER BY a.id DESC LIMIT ").push_bind(limit);
+    q
+}
+
+/// The one `INSERT INTO authz_audit`. `via` must come only from a verified
+/// delegation token's `via` claim, never from request input.
+pub async fn insert_audit(
+    pool: impl sqlx::PgExecutor<'_>,
+    principal: Uuid,
+    verb: &str,
+    resource: &str,
+    verdict: &str,
+    reason: &str,
+    via: Option<&str>,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, now())",
+    )
+    .bind(principal)
+    .bind(verb)
+    .bind(resource)
+    .bind(verdict)
+    .bind(reason)
+    .bind(via)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// A failed or throttled `POST /authenticate` (forgejo #2). There is no
+/// verified principal, so `principal` is NULL and the attempted username goes
+/// in `reason` (control characters replaced, cut to 64 chars) beside the
+/// source IP; `class` is `bad_credentials` or `throttled`. Never the password.
+pub async fn insert_login_failure_audit(
+    pool: &PgPool,
+    class: &str,
+    username: &str,
+    ip: &str,
+) -> anyhow::Result<()> {
+    let username: String = username
+        .chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, created_at) \
+         VALUES (NULL, 'admin', 'admin:login', 'deny', $1, now())",
+    )
+    .bind(format!("{class} username={username} ip={ip}"))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The token-exchange audit writer (G6a, spec §14): like `insert_audit` but the principal and `via` are optional (a
+/// refusal before the ServiceAccount is verified names no principal, and `via` is only ever set from an
+/// apiserver-verified ServiceAccount). Verb is always `invoke`.
+pub async fn insert_exchange_audit(
+    pool: &PgPool,
+    principal: Option<Uuid>,
+    resource: &str,
+    verdict: &str,
+    reason: &str,
+    via: Option<&str>,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, created_at) \
+         VALUES ($1, 'invoke', $2, $3, $4, $5, now())",
+    )
+    .bind(principal)
+    .bind(resource)
+    .bind(verdict)
+    .bind(reason)
+    .bind(via)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// A system-originated event with no acting principal (`principal` NULL). Verb is `admin` (the verb CHECK allows only
+/// invoke/read/admin; `admin` is what the lifecycle worker's rows use), verdict `allow`. #155 uses it for
+/// `channel_delivery_failed`.
+pub async fn insert_system_audit(
+    db: impl sqlx::PgExecutor<'_>,
+    resource: &str,
+    reason: &str,
+    via: Option<&str>,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, created_at) \
+         VALUES (NULL, 'admin', $1, 'allow', $2, $3, now())",
+    )
+    .bind(resource)
+    .bind(reason)
+    .bind(via)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// G7 identity/key/link/scheme-change audit (spec section 12): like `insert_exchange_audit` (verb fixed `invoke`), `via` set by the
+/// coordinator (`channel:<instance>` for channel-originated events), never from request input.
+pub async fn insert_identity_audit(
+    pool: &PgPool,
+    principal: Option<Uuid>,
+    resource: &str,
+    verdict: &str,
+    reason: &str,
+    via: Option<&str>,
+) -> anyhow::Result<()> {
+    insert_exchange_audit(pool, principal, resource, verdict, reason, via).await
+}
+
+/// Makes untrusted text (an OIDC subject, a username, a group name) safe to put in an `authz_audit` reason/resource:
+/// every control character (NUL included, which Postgres rejects in TEXT), line/paragraph separator and bidi control becomes `_`,
+/// then the result is cut to `max_chars` characters.
+pub fn scrub_audit_text(s: &str, max_chars: usize) -> String {
+    s.chars()
+        .map(|c| {
+            let hostile = c.is_control()
+                || matches!(c, '\u{2028}' | '\u{2029}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+            if hostile { '_' } else { c }
+        })
+        .take(max_chars)
+        .collect()
+}
+
+/// Spec §4.7 step 7: a gateway refusal at steps 4-6 (depth, mode/liveness,
+/// declared) after a verified `sub` is never invisible -- it writes the
+/// same deny row `authorize()` would, carrying `via`. `via` must come only
+/// from a verified delegation token's `via` claim, never from request
+/// input. Quota refusals are NOT audited and never reach here.
+/// Whether a turn was cancelled by a principal or an admin (`turn:<id>` / `turn cancelled by ...`, written by
+/// `audit_turn_cancel` BEFORE the cancelled turn returns). The delivery worker uses it to tell a follow-up the user
+/// cancelled from one that merely failed.
+pub async fn turn_was_cancelled(pool: &PgPool, turn_id: &str) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM authz_audit WHERE resource = $1 AND reason LIKE 'turn cancelled by %')",
+    )
+    .bind(format!("turn:{turn_id}"))
+    .fetch_one(pool)
+    .await?)
+}
+
+pub async fn write_gateway_refusal(
+    pool: &PgPool,
+    principal: Uuid,
+    via: &str,
+    resource: &str,
+    reason: &str,
+) -> anyhow::Result<()> {
+    insert_audit(
+        pool,
+        principal,
+        "invoke",
+        resource,
+        "deny",
+        reason,
+        Some(via),
+    )
+    .await
+}
+
+/// One tool-approval decision (spec 5): `allow` only for `approved`, `deny` for every other reason. The arguments and
+/// the approval code are never written.
+pub async fn insert_approval_audit(
+    pool: &PgPool,
+    principal: Uuid,
+    qualified_tool: &str,
+    reason: &str,
+    turn_id: Option<&str>,
+    via: &str,
+) -> anyhow::Result<()> {
+    let verdict = if reason == "approved" {
+        "allow"
+    } else {
+        "deny"
+    };
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, resource, verb, verdict, reason, turn_id, via, created_at) \
+         VALUES ($1, $2, 'invoke', $3, $4, $5, $6, now())",
+    )
+    .bind(principal)
+    .bind(format!("approval:{qualified_tool}"))
+    .bind(verdict)
+    .bind(reason)
+    .bind(turn_id)
+    .bind(via)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// One non-pass guard outcome (guard-hooks spec 8): `allow` only for `result_replaced`, `reply_replaced`,
+/// `reply_rich_dropped` and `call_rewritten`, `deny` for every other reason. The resource prefix `guard:` differs from `capability:` so no
+/// authorization-denial query misreads these rows. The hook arguments, content, message and replacement text are never
+/// written.
+pub async fn insert_guard_audit(
+    pool: &PgPool,
+    principal: Uuid,
+    capability: &str,
+    reason: &str,
+    turn_id: &str,
+    via: &str,
+) -> anyhow::Result<()> {
+    let verdict = if matches!(reason, "result_replaced" | "reply_replaced" | "reply_rich_dropped" | "call_rewritten") {
+        "allow"
+    } else {
+        "deny"
+    };
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, resource, verb, verdict, reason, turn_id, via, created_at) \
+         VALUES ($1, $2, 'invoke', $3, $4, $5, $6, now())",
+    )
+    .bind(principal)
+    .bind(format!("guard:{capability}"))
+    .bind(verdict)
+    .bind(reason)
+    .bind(turn_id)
+    .bind(via)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// One hook-notice outcome (hook-notices spec 4.7), written on the ENQUEUE transaction's connection so "a row was inserted" and
+/// "its audit row exists" cannot diverge. `allow` only for `notice_queued`; `notice_rate_limited` is a `deny`. The resource prefix
+/// `notice:` differs from `capability:` and `guard:` so no authorization-denial query misreads these rows. The notice text is never
+/// written.
+pub async fn insert_notice_audit(
+    conn: &mut sqlx::PgConnection,
+    principal: Uuid,
+    capability: &str,
+    reason: &str,
+    turn_id: Option<&str>,
+    channel_instance: &str,
+) -> anyhow::Result<()> {
+    let verdict = if reason == "notice_queued" { "allow" } else { "deny" };
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, resource, verb, verdict, reason, turn_id, via, created_at) \
+         VALUES ($1, $2, 'invoke', $3, $4, $5, $6, now())",
+    )
+    .bind(principal)
+    .bind(format!("notice:{capability}"))
+    .bind(verdict)
+    .bind(reason)
+    .bind(turn_id)
+    .bind(format!("channel:{channel_instance}"))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod scrub_tests {
+    use super::scrub_audit_text;
+
+    #[test]
+    fn scrub_replaces_hostile_characters_and_truncates_on_char_boundaries() {
+        assert_eq!(scrub_audit_text("a\0b\nc\u{202E}d\u{2028}e\u{2066}f\u{200F}g", 100), "a_b_c_d_e_f_g");
+        assert_eq!(scrub_audit_text("x;user=y", 100), "x;user=y", "';' is ordinary text");
+        // Multi-byte chars count as one each; the cut never splits one.
+        assert_eq!(scrub_audit_text("ééé€", 3), "ééé");
+        assert_eq!(scrub_audit_text("ééé€", 4), "ééé€");
+        assert_eq!(scrub_audit_text("abc", 0), "");
+    }
+}

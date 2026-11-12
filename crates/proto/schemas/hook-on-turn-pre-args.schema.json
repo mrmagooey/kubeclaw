@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HookOnTurnPreArguments",
+  "description": "The `arguments` of a `kubeclaw/on_turn_pre` call. additionalProperties is false: this is the exact object the turn loop builds. `turn_kind` and `first_turn` are protocol metadata sent to every on_turn_pre capability; `text` is present only for a capability whose hook_config opted in with `include_text`, and only for an inbound or scheduled turn.",
+  "type": "object",
+  "required": ["turn_kind", "first_turn"],
+  "additionalProperties": false,
+  "properties": {
+    "turn_kind": { "enum": ["inbound", "scheduled", "task_result"] },
+    "first_turn": { "type": "boolean" },
+    "text": { "type": "string" }
+  }
+}

@@ -1,0 +1,16 @@
+[package]
+publish = false
+name = "kubeclaw-policy"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+kubeclaw-store = { path = "../store" }
+async-trait = "0.1"
+anyhow = "1"
+uuid = { version = "1", features = ["v4"] }
+sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio-rustls", "uuid", "macros"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[dev-dependencies]
+kubeclaw-test-support = { path = "../test-support" }

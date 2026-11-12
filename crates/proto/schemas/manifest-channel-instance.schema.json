@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ChannelInstance",
+  "type": "object",
+  "required": ["id", "type"],
+  "additionalProperties": false,
+  "properties": {
+    "id": { "type": "string", "pattern": "^[a-z0-9-]+$" },
+    "type": { "type": "string", "pattern": "^[a-z0-9-]+$" },
+    "config": { "type": "object" },
+    "oidc": {
+      "type": "object",
+      "required": ["issuer", "audience", "jwks_url"],
+      "additionalProperties": false,
+      "properties": {
+        "issuer": { "type": "string", "minLength": 1 },
+        "audience": { "type": "string", "minLength": 1 },
+        "jwks_url": { "type": "string", "minLength": 1 }
+      }
+    },
+    "ceiling_role": { "type": "string", "minLength": 1 },
+    "verification_credential": { "type": "string", "minLength": 1 },
+    "verification_namespace": { "type": "string", "minLength": 1 },
+    "system_prompt": { "type": "string", "minLength": 1 }
+  }
+}

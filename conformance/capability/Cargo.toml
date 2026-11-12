@@ -1,0 +1,36 @@
+[package]
+name = "kubeclaw-conformance-capability"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Conformance suite for KubeClaw capabilities (an MCP client with its own /keys server)"
+
+[[bin]]
+name = "kubeclaw-conformance-capability"
+path = "src/main.rs"
+
+# TEST FIXTURE, not a product: a minimal MCP server that accepts any bearer. Used by
+# tests/nonconforming_stub.rs to prove the auth checks (C6-C10, C15-C16) are a real guard.
+[[bin]]
+name = "nonconforming-any-token-stub"
+path = "src/bin/nonconforming_any_token_stub.rs"
+
+[dependencies]
+kubeclaw-broker = { path = "../../crates/broker", version = "0.1.0" }
+axum = "0.7"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde_json = "1"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+base64 = "0.22"
+
+[dev-dependencies]
+# Parity test only (tests/parity.rs): the coordinator's own MCP client.
+kubeclaw-coordinator = { path = "../../crates/coordinator", version = "0.1.0" }
+async-trait = "0.1"
+tempfile = "3"
+# hook_sample.rs unit tests: the C17 sample payload validates against the proto schema and its sha256 is real.
+kubeclaw-proto = { path = "../../crates/proto", version = "0.1.0" }
+sha2 = "0.10"

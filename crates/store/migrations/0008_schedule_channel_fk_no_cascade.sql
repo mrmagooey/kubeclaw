@@ -1,0 +1,21 @@
+-- crates/store/migrations/0008_schedule_channel_fk_no_cascade.sql
+
+-- Review fix (M2a Task 7): schedule.channel_instance_id was declared
+-- `REFERENCES channel_instance(id) ON DELETE CASCADE` (0006_schedule.sql).
+-- That meant deleting a channel_instance silently deleted its schedule
+-- rows too -- no audit row, before fire_one's own channel-existence check
+-- ever ran -- which is exactly the silent drop M2a spec §6.2 forbids. The
+-- explicit `channel_exists` check in fire_one
+-- (crates/coordinator/src/schedule/mod.rs) could only ever be exercised by
+-- a test that disabled constraint enforcement outright, because the real
+-- deletion path never reached it.
+--
+-- Dropping the FK constraint entirely -- not just the CASCADE -- makes an
+-- orphaned schedule row the deliberate, permanent state: deleting a
+-- channel_instance no longer touches the schedule table at all, so a
+-- schedule that outlives its channel is found by due_schedules, denied by
+-- the existing channel_exists check, and audited for real. This mirrors
+-- role_binding.subject_id's identical, already-established precedent
+-- (crates/store/migrations/0002_rbac.sql): a polymorphic/soft reference
+-- enforced by application code, not by the database.
+ALTER TABLE schedule DROP CONSTRAINT schedule_channel_instance_id_fkey;

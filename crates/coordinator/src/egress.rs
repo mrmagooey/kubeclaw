@@ -1,0 +1,434 @@
+//! Operator egress profiles (docs/specs/2026-10-26-v2-egress-profiles.md): the operator binds tool images, by exact
+//! `{name, image}`, to a named profile in a ConfigMap-mounted JSON file. A bound Job gains a label the operator's own
+//! NetworkPolicy selects, and optionally cluster DNS, ICMP echo, `NET_RAW` and a forced approval. KubeClaw never writes
+//! a NetworkPolicy (P2). The file is loaded once at startup (P3).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use anyhow::Context;
+use kubeclaw_proto::{validate, SchemaKind};
+use serde::Deserialize;
+
+/// Which resolver a bound pod uses (P5/P6). `Restricted` is today's pinned `restricted-dns`; `Cluster` is
+/// `ClusterFirst`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DnsMode {
+    #[default]
+    Restricted,
+    Cluster,
+}
+
+impl DnsMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            DnsMode::Restricted => "restricted",
+            DnsMode::Cluster => "cluster",
+        }
+    }
+}
+
+/// The only capability a profile can add (P5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum Capability {
+    #[serde(rename = "NET_RAW")]
+    NetRaw,
+}
+
+impl Capability {
+    fn as_str(self) -> &'static str {
+        match self {
+            Capability::NetRaw => "NET_RAW",
+        }
+    }
+}
+
+/// One `{name, image}` binding (P4): the registered manifest's `name` AND its exact `image` string.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Binding {
+    pub name: String,
+    pub image: String,
+}
+
+/// One named profile (P5). Defaults: `dns` restricted, no capabilities, no ping, no forced approval.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub name: String,
+    pub tools: Vec<Binding>,
+    #[serde(default)]
+    pub dns: DnsMode,
+    #[serde(default)]
+    pub capabilities: Vec<Capability>,
+    #[serde(default)]
+    pub ping: bool,
+    #[serde(default)]
+    pub requires_approval: bool,
+}
+
+impl Profile {
+    /// True when the profile lists `NET_RAW`: the only case that sets `allowPrivilegeEscalation: true` (P6).
+    pub fn net_raw(&self) -> bool {
+        self.capabilities.contains(&Capability::NetRaw)
+    }
+}
+
+/// True when the image ends in `@sha256:` plus exactly 64 hex characters.
+fn digest_pinned(image: &str) -> bool {
+    image
+        .rsplit_once("@sha256:")
+        .is_some_and(|(_, d)| d.len() == 64 && d.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    profiles: Vec<Profile>,
+}
+
+/// The outcome of binding a registered tool to the operator's file (P4).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Resolution<'a> {
+    /// Not bound: the Job spec is unchanged.
+    None,
+    /// Name and image both match.
+    Bound(&'a Profile),
+    /// The name is bound but the registered image differs: fail closed.
+    ImageMismatch(&'a Profile),
+}
+
+/// The owned form of a resolution, for the `JobRunner` trait and the tool-call path (no lifetime into the runner).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum EgressGate {
+    #[default]
+    Unbound,
+    Bound { profile: String, requires_approval: bool },
+    ImageMismatch { profile: String },
+}
+
+/// P9: the model-visible refusal for a bound name whose registered image differs from the operator's binding.
+pub fn mismatch_message(tool: &str, profile: &str) -> String {
+    format!(
+        "tool '{tool}' is bound to egress profile '{profile}' but its registered image differs from the operator's binding"
+    )
+}
+
+/// P11: the INFO text logged for every Job spawned under a profile.
+pub fn spawn_line(profile: &str, tool: &str, image: &str, job: &str) -> String {
+    format!("egress_profile={profile} tool={tool} image={image} job={job}")
+}
+
+/// The loaded, validated file. `Default` is "no profiles" (the variable unset).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EgressProfiles {
+    profiles: Vec<Profile>,
+}
+
+impl EgressProfiles {
+    /// Parses and validates the file text (P7): JSON, the schema, then the cross-profile rules. Every refusal names the
+    /// problem; the caller aborts startup.
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        let value: serde_json::Value =
+            serde_json::from_str(raw).context("the egress profiles file is not valid JSON")?;
+        validate(SchemaKind::EgressProfiles, &value)
+            .map_err(|e| anyhow::anyhow!("egress profiles file failed validation: {e}"))?;
+        let file: File = serde_json::from_value(value).context("egress profiles file failed validation")?;
+        let mut names = BTreeSet::new();
+        // tool name -> (profile, image) of its first binding.
+        let mut bound: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
+        for p in &file.profiles {
+            if !names.insert(p.name.as_str()) {
+                anyhow::bail!("egress profile name '{}' is listed twice", p.name);
+            }
+            for b in &p.tools {
+                if let Some((other, image)) = bound.insert(b.name.as_str(), (p.name.as_str(), b.image.as_str())) {
+                    if other != p.name {
+                        anyhow::bail!(
+                            "tool '{}' is bound by two egress profiles ('{other}' with image '{image}' and '{}' with \
+                             image '{}')",
+                            b.name,
+                            p.name,
+                            b.image
+                        );
+                    }
+                    if image == b.image {
+                        anyhow::bail!(
+                            "egress profile '{}' lists the binding {{name: '{}', image: '{}'}} twice",
+                            p.name,
+                            b.name,
+                            b.image
+                        );
+                    }
+                    anyhow::bail!(
+                        "egress profile '{}' binds tool '{}' to two images ('{image}' and '{}')",
+                        p.name,
+                        b.name,
+                        b.image
+                    );
+                }
+            }
+        }
+        Ok(EgressProfiles { profiles: file.profiles })
+    }
+
+    /// Reads and parses the file at `path`; an error names the path.
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("reading the egress profiles file {}", path.display()))?;
+        Self::parse(&raw).with_context(|| format!("loading the egress profiles file {}", path.display()))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.profiles.is_empty()
+    }
+
+    /// The binding of tool `name`, whatever image it names (used by the registry PUT warning and `resolve`).
+    pub fn binding_for(&self, tool: &str) -> Option<(&Profile, &Binding)> {
+        self.profiles
+            .iter()
+            .find_map(|p| p.tools.iter().find(|b| b.name == tool).map(|b| (p, b)))
+    }
+
+    /// P4/P9: the profile a tool call runs under. Binding is by name first; the image string must then be equal.
+    pub fn resolve(&self, name: &str, image: &str) -> Resolution<'_> {
+        match self.binding_for(name) {
+            None => Resolution::None,
+            Some((p, b)) if b.image == image => Resolution::Bound(p),
+            Some((p, _)) => Resolution::ImageMismatch(p),
+        }
+    }
+
+    /// P9: `resolve`, in the owned form the tool-call path carries.
+    pub fn gate(&self, name: &str, image: &str) -> EgressGate {
+        match self.resolve(name, image) {
+            Resolution::None => EgressGate::Unbound,
+            Resolution::Bound(p) => {
+                EgressGate::Bound { profile: p.name.clone(), requires_approval: p.requires_approval }
+            }
+            Resolution::ImageMismatch(p) => EgressGate::ImageMismatch { profile: p.name.clone() },
+        }
+    }
+
+    /// P8: one WARN text per binding whose image has no `@sha256:` digest, in file order.
+    pub fn digest_warnings(&self) -> Vec<String> {
+        self.profiles
+            .iter()
+            .flat_map(|p| p.tools.iter().map(move |b| (p, b)))
+            .filter(|(_, b)| !digest_pinned(&b.image))
+            .map(|(p, b)| {
+                format!(
+                    "egress profile '{}' binds tool '{}' to image '{}' which is not digest-pinned (no @sha256:): a \
+                     mutable tag can be repointed, and the binding then follows the new image",
+                    p.name, b.name, b.image
+                )
+            })
+            .collect()
+    }
+
+    /// P11: one startup INFO line per profile, in file order.
+    pub fn summary_lines(&self) -> Vec<String> {
+        self.profiles
+            .iter()
+            .map(|p| {
+                let tools: Vec<String> = p.tools.iter().map(|b| format!("{}={}", b.name, b.image)).collect();
+                let caps: Vec<&str> = p.capabilities.iter().map(|c| c.as_str()).collect();
+                format!(
+                    "egress profile name={} tools=[{}] dns={} capabilities=[{}] ping={} requires_approval={}",
+                    p.name,
+                    tools.join(","),
+                    p.dns.as_str(),
+                    caps.join(","),
+                    p.ping,
+                    p.requires_approval
+                )
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const DIGEST: &str = "ghcr.io/x/nmap@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+
+    fn file(profiles: serde_json::Value) -> String {
+        json!({ "profiles": profiles }).to_string()
+    }
+
+    fn nmap(profile: &str, tool: &str, image: &str) -> serde_json::Value {
+        json!({"name": profile, "tools": [{"name": tool, "image": image}]})
+    }
+
+    #[test]
+    fn parse_accepts_the_documented_shape_and_applies_the_defaults() {
+        let p = EgressProfiles::parse(&file(json!([nmap("scan", "nmap_scan", DIGEST)]))).unwrap();
+        let (profile, binding) = p.binding_for("nmap_scan").expect("bound");
+        assert_eq!(profile.name, "scan");
+        assert_eq!(binding.image, DIGEST);
+        assert_eq!(profile.dns, DnsMode::Restricted, "dns defaults to restricted");
+        assert!(profile.capabilities.is_empty() && !profile.ping && !profile.requires_approval && !profile.net_raw());
+        let full = EgressProfiles::parse(&file(json!([{
+            "name": "raw", "tools": [{"name": "nmap_raw", "image": DIGEST}], "dns": "cluster",
+            "capabilities": ["NET_RAW"], "ping": true, "requires_approval": true
+        }])))
+        .unwrap();
+        let (profile, _) = full.binding_for("nmap_raw").unwrap();
+        assert_eq!(profile.dns, DnsMode::Cluster);
+        assert!(profile.net_raw() && profile.ping && profile.requires_approval);
+        assert_eq!(full.binding_for("other"), None, "an unbound name has no binding");
+        assert!(EgressProfiles::parse(&file(json!([]))).unwrap().is_empty(), "an empty file is valid and empty");
+        assert!(!full.is_empty());
+    }
+
+    #[test]
+    fn parse_refuses_every_invalid_file_with_a_message_naming_the_problem() {
+        // (input, a substring the error must contain)
+        let two_tools = |a: &str, b: &str| {
+            json!([{"name": "p", "tools": [{"name": "t", "image": a}, {"name": "t", "image": b}]}])
+        };
+        let cases: Vec<(String, &str)> = vec![
+            ("not json".to_string(), "not valid JSON"),
+            ("{".to_string(), "not valid JSON"),
+            ("[]".to_string(), "is not of type \"object\""),
+            (json!({}).to_string(), "\"profiles\" is a required property"),
+            (file(json!([nmap("Bad", "t", "i")])), "\"Bad\" does not match"),
+            (file(json!([nmap("a".repeat(64).as_str(), "t", "i")])), "is longer than 63 characters"),
+            (file(json!([nmap("p", "T", "i")])), "\"T\" does not match"),
+            (file(json!([nmap("p", "t", "has space")])), "\"has space\" does not match"),
+            (file(json!([{"name": "p", "tools": []}])), "[] has less than 1 item"),
+            (file(json!([{"name": "p", "tools": [{"name": "t", "image": "i"}], "capabilities": ["NET_ADMIN"]}])),
+             "\"NET_ADMIN\" is not one of"),
+            (file(json!([{"name": "p", "tools": [{"name": "t", "image": "i"}],
+                          "capabilities": ["NET_RAW", "NET_RAW"]}])),
+             "has non-unique elements"),
+            (file(json!([{"name": "p", "tools": [{"name": "t", "image": "i"}], "dns": "public"}])),
+             "\"public\" is not one of"),
+            (file(json!([{"name": "p", "tools": [{"name": "t", "image": "i"}], "hostNetwork": true}])),
+             "('hostNetwork' was unexpected)"),
+            (file(json!([nmap("p", "t", "i"), nmap("p", "u", "j")])), "egress profile name 'p' is listed twice"),
+            (file(json!([nmap("p", "t", "i"), nmap("q", "t", "j")])),
+             "tool 't' is bound by two egress profiles ('p' with image 'i' and 'q' with image 'j')"),
+            (file(json!([nmap("p", "t", "i"), nmap("q", "t", "i")])),
+             "tool 't' is bound by two egress profiles ('p' with image 'i' and 'q' with image 'i')"),
+            (file(two_tools("i", "i")), "lists the binding {name: 't', image: 'i'} twice"),
+            (file(two_tools("i", "j")), "binds tool 't' to two images ('i' and 'j')"),
+        ];
+        for (raw, needle) in cases {
+            let err = EgressProfiles::parse(&raw).expect_err(&raw).to_string();
+            assert!(err.contains(needle), "{raw}\n  expected {needle:?}\n  got      {err:?}");
+        }
+        // Control: dropping the duplicate makes the same shape valid.
+        assert!(EgressProfiles::parse(&file(json!([nmap("p", "t", "i"), nmap("q", "u", "i")]))).is_ok());
+    }
+
+    #[test]
+    fn load_reads_a_file_and_names_the_path_when_it_is_unreadable_or_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = dir.path().join("profiles.json");
+        std::fs::write(&ok, file(json!([nmap("scan", "nmap_scan", DIGEST)]))).unwrap();
+        assert!(EgressProfiles::load(&ok).unwrap().binding_for("nmap_scan").is_some());
+        let missing = dir.path().join("absent.json");
+        let err = format!("{:#}", EgressProfiles::load(&missing).unwrap_err());
+        assert!(err.contains("absent.json") && err.contains("reading"), "{err}");
+        let bad = dir.path().join("bad.json");
+        std::fs::write(&bad, "{\"profiles\": 3}").unwrap();
+        let err = format!("{:#}", EgressProfiles::load(&bad).unwrap_err());
+        assert!(err.contains("bad.json") && err.contains("validation"), "{err}");
+    }
+
+    #[test]
+    fn digest_warnings_flag_only_unpinned_images() {
+        let p = EgressProfiles::parse(&file(json!([
+            nmap("pinned", "a", DIGEST),
+            nmap("tagged", "b", "ghcr.io/x/nmap:7.95"),
+            {"name": "mixed", "tools": [{"name": "c", "image": DIGEST}, {"name": "d", "image": "tool:e2e"}]}
+        ])))
+        .unwrap();
+        assert_eq!(
+            p.digest_warnings(),
+            vec![
+                "egress profile 'tagged' binds tool 'b' to image 'ghcr.io/x/nmap:7.95' which is not digest-pinned \
+                 (no @sha256:): a mutable tag can be repointed, and the binding then follows the new image"
+                    .to_string(),
+                "egress profile 'mixed' binds tool 'd' to image 'tool:e2e' which is not digest-pinned \
+                 (no @sha256:): a mutable tag can be repointed, and the binding then follows the new image"
+                    .to_string(),
+            ]
+        );
+        assert!(EgressProfiles::default().digest_warnings().is_empty());
+        // An empty or short digest is not a pin.
+        for bad in ["x/y@sha256:", "x/y@sha256:abc", &format!("x/y@sha256:{}", "g".repeat(64))] {
+            let p = EgressProfiles::parse(&file(json!([nmap("p", "t", bad)]))).unwrap();
+            assert_eq!(p.digest_warnings().len(), 1, "{bad}");
+        }
+    }
+
+    #[test]
+    fn summary_lines_name_every_field_of_every_profile() {
+        let p = EgressProfiles::parse(&file(json!([
+            {"name": "raw", "tools": [{"name": "nmap_raw", "image": "i1"}, {"name": "nmap_udp", "image": "i2"}],
+             "dns": "cluster", "capabilities": ["NET_RAW"], "ping": true, "requires_approval": true},
+            nmap("plain", "t", "i3")
+        ])))
+        .unwrap();
+        assert_eq!(
+            p.summary_lines(),
+            vec![
+                "egress profile name=raw tools=[nmap_raw=i1,nmap_udp=i2] dns=cluster capabilities=[NET_RAW] \
+                 ping=true requires_approval=true"
+                    .to_string(),
+                "egress profile name=plain tools=[t=i3] dns=restricted capabilities=[] ping=false \
+                 requires_approval=false"
+                    .to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_table() {
+        let p = EgressProfiles::parse(&file(json!([
+            nmap("scan", "nmap_scan", "img:1"),
+            {"name": "multi", "tools": [{"name": "a", "image": "img:a"}, {"name": "b", "image": "img:b"}]}
+        ])))
+        .unwrap();
+        assert_eq!(p.resolve("nmap_scan", "img:1"), Resolution::Bound(p.binding_for("nmap_scan").unwrap().0));
+        assert_eq!(p.resolve("a", "img:a"), Resolution::Bound(p.binding_for("a").unwrap().0));
+        assert_eq!(p.resolve("b", "img:b"), Resolution::Bound(p.binding_for("b").unwrap().0));
+        // Name matches, image differs by one character, by tag, by digest, by a trailing space and by case.
+        for image in ["img:2", "img:1 ", "IMG:1", "img", "img:1@sha256:00", ""] {
+            assert_eq!(
+                p.resolve("nmap_scan", image),
+                Resolution::ImageMismatch(p.binding_for("nmap_scan").unwrap().0),
+                "{image:?}"
+            );
+        }
+        // The image of ANOTHER binding does not bind this name; an unbound name never resolves, whatever the image.
+        assert_eq!(p.resolve("a", "img:b"), Resolution::ImageMismatch(p.binding_for("a").unwrap().0));
+        assert_eq!(p.resolve("other", "img:1"), Resolution::None, "binding is by name first");
+        assert_eq!(p.resolve("nmap_scan2", "img:1"), Resolution::None, "no prefix matching");
+        assert_eq!(p.binding_for("a").map(|(prof, _)| prof.name.as_str()), Some("multi"));
+        assert_eq!(EgressProfiles::default().resolve("nmap_scan", "img:1"), Resolution::None);
+    }
+
+    #[test]
+    fn gate_maps_resolution_to_the_owned_form() {
+        let p = EgressProfiles::parse(&file(json!([
+            {"name": "gated", "tools": [{"name": "a", "image": "i"}], "requires_approval": true},
+            nmap("open", "b", "j")
+        ])))
+        .unwrap();
+        assert_eq!(p.gate("a", "i"), EgressGate::Bound { profile: "gated".into(), requires_approval: true });
+        assert_eq!(p.gate("b", "j"), EgressGate::Bound { profile: "open".into(), requires_approval: false });
+        assert_eq!(p.gate("a", "x"), EgressGate::ImageMismatch { profile: "gated".into() });
+        assert_eq!(p.gate("zzz", "i"), EgressGate::Unbound);
+        assert_eq!(EgressGate::default(), EgressGate::Unbound);
+        assert_eq!(
+            mismatch_message("a", "gated"),
+            "tool 'a' is bound to egress profile 'gated' but its registered image differs from the operator's binding"
+        );
+    }
+}

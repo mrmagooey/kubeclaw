@@ -1,2 +1,0 @@
-Executed 6/6 tests (1 passed, 5 failed, 0 skipped)
-UPG_DONE

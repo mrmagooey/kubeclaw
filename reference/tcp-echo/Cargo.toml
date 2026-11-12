@@ -1,0 +1,13 @@
+[package]
+publish = false
+name = "kubeclaw-tcp-echo"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+tokio = { workspace = true }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[dev-dependencies]
+libc = "0.2"

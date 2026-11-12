@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ToolInvocation",
+  "type": "object",
+  "required": ["tool", "arguments", "turn_id", "workspace"],
+  "additionalProperties": false,
+  "properties": {
+    "tool": { "type": "string", "minLength": 1 },
+    "arguments": { "type": "object" },
+    "turn_id": { "type": "string", "minLength": 1 },
+    "workspace": { "type": "string", "minLength": 1 }
+  }
+}

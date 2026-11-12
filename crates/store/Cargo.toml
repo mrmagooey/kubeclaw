@@ -1,0 +1,51 @@
+[package]
+publish = false
+name = "kubeclaw-store"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tracing = "0.1"
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+uuid = { workspace = true, features = ["v4", "serde"] }
+async-trait = { workspace = true }
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls",
+    "postgres",
+    "uuid",
+    "chrono",
+    "json",
+    "macros",
+    "migrate",
+] }
+# argon2 and clap are only used by the seed CLI (Task 6). Declared now so
+# this manifest is not edited a second time.
+argon2 = "0.5"
+# Channel-instance credential hashing (Task 3, spec A3): a 256-bit
+# machine-generated bearer secret needs no slow hash (no argon2) -- SHA-256
+# is sufficient and is the ONE hashing primitive this crate adds.
+sha2 = "0.10"
+rand = "0.8"
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+chrono = { version = "0.4", features = ["clock"] }
+# The `cron` crate's expression format is 6 fields (seconds first), e.g.
+# "0 0 * * * *" for hourly -- not the 5-field unix crontab format.
+cron = "0.12"
+
+[dev-dependencies]
+# Integration tests (tests/) ONLY. #[cfg(test)] unit tests inside this crate must
+# not use it: test-support depends on kubeclaw-store, so a lib-test build would
+# link two copies of this crate.
+kubeclaw-test-support = { path = "../test-support" }
+# Fix round 1 (migration 0019's NOTICE-leak regression test): captures the
+# NOTICE sqlx relays through `tracing` (target "sqlx::postgres::notice")
+# into a buffer this crate's own test can assert on, instead of stdout.
+# Same version pin crates/coordinator/Cargo.toml already uses for the
+# identical capturing-subscriber pattern (tests/origination.rs).
+tracing-subscriber = "0.3"
+futures = "0.3"

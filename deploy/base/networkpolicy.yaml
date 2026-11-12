@@ -1,0 +1,197 @@
+# Amended 2026-10-26: this is the only egress policy KubeClaw ships for tool Jobs, and it is still broker:8443 plus
+# restricted-dns:53. A tool image the operator binds to an egress profile (docs/specs/2026-10-26-v2-egress-profiles.md)
+# additionally carries the label kubeclaw.io/egress-profile=<profile>; what that label may reach is decided by
+# the operator's own NetworkPolicy, never generated here. Unbound tools are unchanged.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kubeclaw-workload-egress
+spec:
+  podSelector:
+    matchLabels:
+      kubeclaw.io/workload: "true"
+  policyTypes:
+    - Egress
+    - Ingress
+  egress:
+    # broker + restricted DNS — every workload tier (T1, T2, T3).
+    - to:
+        - podSelector:
+            matchLabels:
+              app: broker
+      ports:
+        - protocol: TCP
+          port: 8443
+    - to:
+        - podSelector:
+            matchLabels:
+              app: restricted-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Final-review Fix B: the coordinator gRPC + blob-upload clause that used
+    # to live here (selected by `kubeclaw.io/workload: "true"` alone) is now
+    # its own policy below (`kubeclaw-workload-t1-egress`), gated on
+    # `kubeclaw.io/tier: "t1"`. `build_job_spec`
+    # (crates/coordinator/src/jobs/k8s.rs) puts `kubeclaw.io/workload: "true"`
+    # on EVERY tool Job pod, T3 included -- so as long as that clause lived
+    # on this selector, T3 (trust-tier table: egress broker-only) had a
+    # network path to the coordinator, the exact tier the architecture spec
+    # excludes. See the new policy below for the rest of this reasoning.
+  ingress:
+    # coordinator dialling a capability — T2 only. As of M2b,
+    # e2e/manifests/capability-echo.yaml carries `kubeclaw.io/workload:
+    # "true"` (this policy's selector) and is what this clause now
+    # actually matches — not a placeholder any more.
+    - from:
+        - podSelector:
+            matchLabels:
+              app: coordinator
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kubeclaw-workload-t1-egress
+spec:
+  # Final-review Fix B: split out of `kubeclaw-workload-egress` above. That
+  # policy's coordinator-egress clause is documented as "T1 (channel) only",
+  # but it was selected by `kubeclaw.io/workload: "true"` alone -- the same
+  # label `build_job_spec` sets on every T3 tool Job pod (alongside
+  # `kubeclaw.io/tier: "t3"`, never `"t1"`). So the only pods that clause
+  # actually matched were exactly the tier the architecture spec's
+  # trust-tier table excludes (T3 egress is broker-only,
+  # docs/specs/2026-09-12-v2-architecture-design.md). Gating this policy on
+  # `kubeclaw.io/tier: "t1"` -- a label T3 Jobs do not carry -- fixes that
+  # without touching the broker/DNS clause every tier still needs, which
+  # stays on the broad `kubeclaw-workload-egress` selector above.
+  #
+  # As of M2c Task 7, e2e/manifests/channel-web.yaml carries both labels
+  # this selector requires and is what this clause now actually matches --
+  # not a placeholder any more. (Previously: "There is no T1 pod in this
+  # repo today"; channels were external runtime adapters run as local
+  # subprocesses in e2e, per the channel-migration decision, until this
+  # milestone's OIDC web adapter needed to run in-cluster to prove the
+  # NetworkPolicy actually applies to it.)
+  podSelector:
+    matchLabels:
+      kubeclaw.io/workload: "true"
+      kubeclaw.io/tier: "t1"
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: coordinator
+      ports:
+        - protocol: TCP
+          port: 9000
+        - protocol: TCP
+          port: 9001
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-egress
+spec:
+  # Final-review Fix C: postgres was matched by no `podSelector` in this
+  # repo's NetworkPolicies at all -- in Kubernetes, no matching policy means
+  # allow-all, so postgres (architecture spec trust-tier table: egress
+  # "none") had unrestricted egress. Postgres never dials anything itself --
+  # its own health checks (postgres.yaml's `pg_isready` probes) are a local
+  # `exec`, not network calls, and it has no `dnsPolicy`/`dnsConfig`
+  # override needing DNS egress the way coordinator/tool-job pods do -- so
+  # this is a plain deny-all, no exceptions needed to keep it working.
+  # `policyTypes: [Egress]` only, deliberately: ingress is the separate
+  # `postgres-ingress` policy below (#104), so each object stays one concern.
+  podSelector:
+    matchLabels:
+      app: postgres
+  policyTypes:
+    - Egress
+  egress: []
+---
+# #104: the coordinator is the in-cluster client of the platform database (it runs its own
+# migrations; the broker and tool pods never connect). An operator or seed pod that must connect
+# opts in with `kubeclaw.io/postgres-client: "true"`. Port-forwards are not gated by NetworkPolicy.
+# Same-namespace podSelectors, 5432 only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app: postgres
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: coordinator
+        - podSelector:
+            matchLabels:
+              kubeclaw.io/postgres-client: "true"
+      ports:
+        - protocol: TCP
+          port: 5432
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: broker-egress
+spec:
+  podSelector:
+    matchLabels:
+      app: broker
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: broker-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Spec §4.5: the broker proxies the passthrough `kubeclaw-gateway` catalog
+    # entry to the coordinator's workload-gateway port, and ONLY that port.
+    - to:
+        - podSelector:
+            matchLabels:
+              app: coordinator
+      ports:
+        - protocol: TCP
+          port: 9003
+---
+# Secret-backends spec §4.6 / P7. The broker had NO ingress policy, so selecting it for Ingress
+# default-denies whatever is not listed: rule 1 deliberately RESTATES today's behaviour (any
+# source) for 8443, unchanged and not widened; only the new internal write port is
+# source-restricted, to the coordinator. Workload egress (kubeclaw-workload-egress) allows only
+# 8443 to the broker, so a tool pod is blocked on this side AND on its own egress side.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: broker-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app: broker
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8443
+    - from:
+        - podSelector:
+            matchLabels:
+              app: coordinator
+      ports:
+        - protocol: TCP
+          port: 8444

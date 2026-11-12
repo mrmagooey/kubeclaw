@@ -1,5 +1,0 @@
-combined-journey :: Executed 6/6 tests (6 passed, 0 failed, 0 skipped)
-failures :: Executed 7/7 tests (7 passed, 0 failed, 0 skipped)
-places-search :: Executed 1/1 tests (1 passed, 0 failed, 0 skipped)
-bash-echo :: Executed 1/1 tests (1 passed, 0 failed, 0 skipped)
-PVC2_DONE

@@ -1,0 +1,5259 @@
+//! The turn loop (architecture spec §7, steps 4-10) -- the single entry
+//! point both inbound and originated turns converge on. Step 4 (loading or
+//! creating/denying the conversation) is the caller's job; this module
+//! takes an already-resolved `TurnContext` and never sees a wire message.
+
+pub mod approval;
+pub mod attachment_tools;
+pub mod context;
+pub mod control;
+pub(crate) mod delegation;
+pub mod failure;
+mod held;
+pub mod hooks;
+pub mod live;
+mod metrics;
+pub mod notice;
+pub mod presence;
+pub mod read_message;
+pub mod reply_rich;
+pub mod rich;
+mod schedule;
+pub mod system_prompt;
+pub mod tools;
+pub(crate) mod workspace;
+
+use crate::auth::matrix::MatrixVerifier;
+use crate::capability::health::Source;
+use crate::capability::{CallContext, CapabilityClient, McpTarget};
+use crate::ids::{ConversationId, TurnId};
+use crate::jobs::{JobResult, JobRunner, ToolInvocation};
+use crate::llm::{CompletionRequest, LlmProvider, Message, Role, StreamEvent, ToolDef};
+use crate::quota::{self, QuotaDecision, QuotaKind};
+use crate::RouteOutcome;
+use base64::Engine;
+use futures::{FutureExt, StreamExt};
+use kubeclaw_broker::KeyRing;
+use kubeclaw_policy::PolicyEngine;
+use kubeclaw_proto::channel::AttachmentRef;
+use kubeclaw_store::conversation::{
+    append_message, insert_summary_if_newer, load_context, LoadedContext, Role as StoreRole,
+    StoredMessage,
+};
+use kubeclaw_store::PrincipalId;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use tools::{
+    authorize_capability_tool, authorize_credential, authorize_tool, visible_tool_list_with_health, BuiltinTool,
+    ToolSource, VisibleTool,
+};
+
+/// What started a turn; sent to `on_turn_pre` capabilities as `turn_kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnKind {
+    Inbound,
+    Scheduled,
+    TaskResult,
+}
+
+impl TurnKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TurnKind::Inbound => "inbound",
+            TurnKind::Scheduled => "scheduled",
+            TurnKind::TaskResult => "task_result",
+        }
+    }
+}
+
+/// An already-resolved turn: `conversation`, `principal`, `channel_instance`
+/// and `conversation_ref` are pinned before `run_turn` is ever called.
+/// Inbound turns resolve these from the wire message (architecture §7 steps
+/// 1-4); originated turns (Task 7) resolve them from a `ScheduleRow`. Either
+/// way `run_turn` itself never sees a wire message.
+pub struct TurnContext {
+    pub conversation: ConversationId,
+    pub principal: PrincipalId,
+    pub channel_instance: String,
+    pub conversation_ref: String,
+    pub turn_id: TurnId,
+    /// Spec 5.1: where this turn came from. `origin.direct` is true only for a turn built from an Inbound the adapter declared DIRECT;
+    /// scheduled turns and task follow-ups use the default (not direct). Per-user service credentials are minted only when it is true.
+    pub origin: crate::secrets::resolve::TurnOrigin,
+    /// The admitting Inbound's `native_identity`, as the adapter supplied it; stored on the user message row for `History`.
+    /// `None` for turns no Inbound started (schedules, task follow-ups).
+    pub native_identity: Option<String>,
+    /// The admitting Inbound's `native_message_id` when it is storable (`channel::storable_native_message_id`: non-empty, at most 256
+    /// bytes, no NUL); recorded on the user row so a later `MessageRetracted` can find it. `None` for turns no Inbound started
+    /// (schedules, task follow-ups) and for an id that is not storable (the message is still stored).
+    pub native_message_id: Option<String>,
+    /// What started this turn (inbound message, schedule, or task result).
+    pub kind: TurnKind,
+}
+
+/// Routes `OutboundStart`/`OutboundChunk`/`OutboundEnd` to wherever the
+/// conversation's channel actually is. Task 1's live gRPC connection
+/// registry implements this over the real `ChannelService` stream; the
+/// turn loop itself never touches gRPC, tonic, or a wire message.
+#[async_trait::async_trait]
+pub trait OutboundSink: Send + Sync {
+    /// Records that `turn_id` belongs to `instance_id`, before this turn's
+    /// first `send_*` call. An inbound turn resolves this from the wire
+    /// connection it arrived on (`channel::mod`'s `handle_inbound`); an
+    /// originated turn (Task 7) never had a wire connection at all, so
+    /// `schedule::fire_one` (Task 10 fix) is the other, equally required
+    /// caller -- without it, `send_end` below has no `instance_id` to route
+    /// through and can never report `RouteOutcome::Delivered`, which is
+    /// exactly the signal `fire_one` needs to clear `pending_delivery`.
+    fn bind_turn(&self, turn_id: &str, instance_id: &str);
+    /// Pins `turn_id` to the adapter session its Inbound arrived on (S6, #54); the default does nothing so test sinks need no change.
+    fn pin_turn(&self, turn_id: &str, session: crate::channel::registry::SessionId) {
+        let _ = (turn_id, session);
+    }
+    /// Whether `instance_id` has a live adapter session RIGHT NOW. Task follow-ups ask this before spending an LLM
+    /// call: with no session (a coordinator restart whose adapters have not re-attached) the reply would reach
+    /// nobody, so the delivery waits. The default is `true` (sinks that do not model sessions).
+    fn has_session(&self, instance_id: &str) -> bool {
+        let _ = instance_id;
+        true
+    }
+    async fn send_start(&self, turn_id: &str, conversation_ref: &str) -> anyhow::Result<()>;
+    async fn send_chunk(&self, turn_id: &str, text_delta: &str) -> anyhow::Result<()>;
+    /// A typing indicator for `turn_id` (S4, D27/D28): `true` = running, `false` = ended. Live-only and gated by the adapter's
+    /// declared `Features.presence`; the default does nothing so test sinks need no change.
+    async fn send_presence(&self, turn_id: &str, typing: bool) -> anyhow::Result<()> {
+        let _ = (turn_id, typing);
+        Ok(())
+    }
+    /// Would `send_presence` reach an adapter for this turn right now? Default `false`.
+    fn presence_enabled(&self, turn_id: &str) -> bool {
+        let _ = turn_id;
+        false
+    }
+    /// Returns the `RouteOutcome` of routing the turn's terminal message --
+    /// `Delivered` means a live channel connection actually received it;
+    /// anything else (`Buffered`, `Deduped`, `UnknownInstance`) means it did
+    /// not. Callers that care whether a result truly reached its channel
+    /// (currently only `schedule::fire_one`) read this instead of inventing
+    /// a second delivery-tracking mechanism.
+    ///
+    /// `rich` is gated by the sink (declared `Features`), not by the caller.
+    async fn send_end(
+        &self,
+        turn_id: &str,
+        text: &str,
+        error: Option<String>,
+        rich: OutboundRich,
+    ) -> anyhow::Result<RouteOutcome>;
+    /// The terminal message with an explicit error CODE (spec R12). `send_end`'s
+    /// `error: Option<String>` always renders the code `turn_error`; the turn-control
+    /// refusals and cancellations need their own. The default keeps every other sink
+    /// working (it drops the code); `RegistryOutboundSink` overrides it.
+    async fn send_end_coded(
+        &self,
+        turn_id: &str,
+        code: &str,
+        message: &str,
+    ) -> anyhow::Result<RouteOutcome> {
+        let _ = code;
+        self.send_end(
+            turn_id,
+            "",
+            Some(message.to_string()),
+            OutboundRich::default(),
+        )
+        .await
+    }
+    /// `send_end_coded` plus the turn's typed tool failures (docs/specs/2026-10-30-v2-typed-tool-failures.md 4.4). The default
+    /// drops the failures and calls `send_end_coded`, so every sink that overrides only the old method keeps working;
+    /// `RegistryOutboundSink` overrides this one.
+    async fn send_end_coded_with_failures(
+        &self,
+        turn_id: &str,
+        code: &str,
+        message: &str,
+        tool_failures: Vec<kubeclaw_proto::channel::ToolFailure>,
+    ) -> anyhow::Result<RouteOutcome> {
+        let _ = tool_failures;
+        self.send_end_coded(turn_id, code, message).await
+    }
+    /// A live-only one-shot reply on `fresh_turn_id` (Start + End), pinned to the session `running_turn_id` arrived on,
+    /// while the running turn keeps its own bindings. Never stored, never resent. Only `Delivered` means it reached a
+    /// session. The default fails closed (`Dropped`): a sink unaware of this cannot deliver an approval prompt.
+    async fn send_ephemeral_reply(
+        &self,
+        running_turn_id: &str,
+        fresh_turn_id: &str,
+        conversation_ref: &str,
+        text: &str,
+    ) -> RouteOutcome {
+        let _ = (running_turn_id, fresh_turn_id, conversation_ref, text);
+        RouteOutcome::Dropped
+    }
+}
+
+/// What a turn hands the channel besides its text (spec §6.3, R5): the
+/// attachments the turn produced (already stored and linked) and the links its
+/// successful tool calls reported. `RegistryOutboundSink::send_end` gates both
+/// by the channel's declared `Features`. `Default` = nothing extra, which is
+/// what every error path passes.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OutboundRich {
+    pub attachments: Vec<AttachmentRef>,
+    pub consulted_links: Vec<kubeclaw_proto::channel::Link>,
+    /// The turn's failed tool calls (`Features.tool_events`-gated by the sink); platform classification, not hook-judged content.
+    pub tool_failures: Vec<kubeclaw_proto::channel::ToolFailure>,
+}
+
+/// A successful turn's terminal content.
+pub struct TurnOutput {
+    pub text: String,
+    pub rich: OutboundRich,
+}
+
+/// What the final (tool-free) model response of a covered turn hands to the reply phase.
+struct CoveredFinal {
+    /// The original final-iteration content blocks (text first), persisted verbatim on a Pass.
+    full_content: serde_json::Value,
+    measured: Option<i32>,
+    /// The whole turn's model text (all iterations): the hook's `reply`.
+    final_text: String,
+    rich: rich::TurnRichState,
+    /// The row's `text` for an opted-in `on_turn_reply` (the `on_turn_pre` text rule).
+    text: Option<String>,
+}
+
+/// Spec 4.3 steps 2-4: runs the reply guards, persists per the verdict in one transaction and builds the `TurnOutput`. `Pass`
+/// restores every held row and keeps the rich output (`finish_turn`); `Replaced` / `Withheld` leave the earlier rows text-free,
+/// store the delivered text as the final row and drop staged attachments and links; `DropRich` persists exactly as a `Pass` (nothing
+/// staged is stored) and delivers the text without attachments or links (docs/specs/2026-11-10-v2-reply-guard-rich.md section 6).
+/// Rows that opted in with `include_rich` are handed the turn's attachments and links, with the bytes of any finished task's output
+/// file read once.
+async fn finish_covered_turn(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    trail: &TurnTrail,
+    plan: &hooks::ReplyPlan,
+    held_rows: &held::HeldRows,
+    fin: CoveredFinal,
+) -> anyhow::Result<TurnOutput> {
+    let args = hooks::turn_reply_args(ctx.kind, &fin.final_text);
+    let has_rich = fin.rich.has_output();
+    let text = fin.text;
+    let verdict = {
+        // The view borrows the turn's rich state; it is dropped at the end of this block, before the state moves into `finish_turn`.
+        let mut review =
+            (has_rich && plan.wants_rich()).then(|| reply_rich::RichReview::from_state(&fin.rich));
+        let mut unavailable: Option<String> = None;
+        if let Some(r) = review.as_mut() {
+            let budgets = plan.rich_budgets(&args, text.as_deref(), r);
+            if let Err(e) =
+                reply_rich::load_bound_bytes(&deps.pool, &ctx.channel_instance, r, &budgets).await
+            {
+                tracing::warn!(error = %e, turn_id = %ctx.turn_id.0, "loading a bound attachment for the reply guard failed; opted-in guards fail per their on_error");
+                unavailable = Some("a bound attachment could not be read".to_string());
+            }
+        }
+        let rich_input = match (review.as_ref(), unavailable) {
+            (_, Some(why)) => hooks::ReplyRich::Unavailable(why),
+            (Some(r), None) => hooks::ReplyRich::Review(r),
+            (None, None) if has_rich => hooks::ReplyRich::Unreviewed,
+            (None, None) => hooks::ReplyRich::NoRich,
+        };
+        hooks::run_turn_reply_hooks_rich(deps, ctx, plan, args, text, rich_input).await?
+    };
+    let mut drop_text: Option<String> = None;
+    let (restores, content, delivered) = match verdict {
+        hooks::ReplyVerdict::Pass => (held_rows.rows().to_vec(), fin.full_content, None),
+        hooks::ReplyVerdict::DropRich(by) => {
+            drop_text = Some(hooks::reply_rich_dropped_text(&by));
+            (held_rows.rows().to_vec(), fin.full_content, None)
+        }
+        hooks::ReplyVerdict::Replaced(t) | hooks::ReplyVerdict::Withheld(t) => (
+            Vec::new(),
+            serde_json::json!([{"type": "text", "text": t}]),
+            Some(t),
+        ),
+    };
+    let assistant_id = kubeclaw_store::conversation::finish_assistant_rows(
+        &deps.pool,
+        ctx.conversation,
+        &restores,
+        &content,
+        fin.measured,
+    )
+    .await?;
+    trail.record(assistant_id);
+    match (delivered, drop_text) {
+        (Some(text), _) => Ok(TurnOutput {
+            text,
+            rich: OutboundRich::default(),
+        }),
+        // A drop: the model's own text goes out unchanged, or the fixed text when the reply was rich-only. Staged deliveries are never
+        // stored and a bound task ref stays bound to the conversation; neither reaches the End.
+        (None, Some(fixed)) => Ok(TurnOutput {
+            text: if fin.final_text.is_empty() { fixed } else { fin.final_text },
+            rich: OutboundRich::default(),
+        }),
+        (None, None) => finish_turn(deps, ctx, assistant_id, fin.final_text, fin.rich).await,
+    }
+}
+
+/// Spec §6.1: stores the turn's user-audience blobs under the channel instance
+/// and links them to the final assistant message in ONE transaction, then
+/// builds the `OutboundRich`. Called only on the successful path, so an error
+/// or a dropped (cancelled) turn never reaches it and stores nothing. A store
+/// failure is NOT a turn error: text + the not-shown note, no refs (spec §6.1).
+async fn finish_turn(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    assistant_id: i64,
+    final_text: String,
+    state: rich::TurnRichState,
+) -> anyhow::Result<TurnOutput> {
+    let (blobs, links, bound) = state.into_parts();
+    let names: HashMap<String, String> = blobs
+        .iter()
+        .filter_map(|b| Some((b.sha256.clone(), b.name.clone()?)))
+        .collect();
+    let new: Vec<kubeclaw_store::attachment::NewOutboundBlob<'_>> = blobs
+        .iter()
+        .map(|b| kubeclaw_store::attachment::NewOutboundBlob {
+            sha256: &b.sha256,
+            mime: &b.mime,
+            bytes: &b.bytes,
+        })
+        .collect();
+    let consulted_links: Vec<kubeclaw_proto::channel::Link> = links
+        .into_iter()
+        .map(|l| kubeclaw_proto::channel::Link {
+            uri: l.uri,
+            title: l.title,
+        })
+        .collect();
+    let stored = kubeclaw_store::attachment::store_outbound_attachments(
+        &deps.pool,
+        &ctx.channel_instance,
+        assistant_id,
+        &new,
+    )
+    .await;
+    if let Err(e) = &stored {
+        tracing::warn!(error = %e, turn_id = %ctx.turn_id.0, "storing outbound attachments failed; delivering text with the undeliverable note");
+    }
+    Ok(turn_output_after_store(
+        stored,
+        final_text,
+        bound,
+        consulted_links,
+        &names,
+        new.len(),
+    ))
+}
+
+/// The turn's output once the store call for its deliveries has answered (spec 4.7 item 6). Success: the BOUND refs (by reference
+/// to blobs already bound to the conversation, such as a task's output) come FIRST, then the stored deliveries. Failure: the
+/// assistant message is already persisted, so an error end would contradict history: the text goes out with the fixed note
+/// appended HERE (the sink sees no attachments and never doubles it) and no delivery refs, but the bound refs hold no bytes and
+/// need no store call, so they are kept. Links are still delivered per features.
+fn turn_output_after_store(
+    stored: anyhow::Result<Vec<kubeclaw_store::attachment::BlobRow>>,
+    final_text: String,
+    bound: Vec<AttachmentRef>,
+    consulted_links: Vec<kubeclaw_proto::channel::Link>,
+    names: &HashMap<String, String>,
+    delivery_count: usize,
+) -> TurnOutput {
+    match stored {
+        Err(_) => {
+            let note = rich::attachments_undeliverable_note(delivery_count);
+            let text = if final_text.is_empty() {
+                note
+            } else {
+                format!("{final_text}\n\n{note}")
+            };
+            TurnOutput {
+                text,
+                rich: OutboundRich {
+                    attachments: bound,
+                    consulted_links,
+                    ..Default::default()
+                },
+            }
+        }
+        Ok(rows) => TurnOutput {
+            text: final_text,
+            rich: OutboundRich {
+                attachments: bound
+                    .into_iter()
+                    .chain(rows.iter().map(|r| AttachmentRef {
+                        uri: format!("blob:sha256:{}", r.sha256),
+                        name: names.get(&r.sha256).cloned().unwrap_or_default(),
+                        mime: r.mime.clone(),
+                        size: r.size as u64,
+                        sha256: r.sha256.clone(),
+                    }))
+                    .collect(),
+                consulted_links,
+                ..Default::default()
+            },
+        },
+    }
+}
+
+/// The `kubeclaw_attachment` reference block stored in a user message. The name is
+/// per-message (never on the content-addressed blob) and absent when there is none.
+pub(crate) fn attachment_block(
+    blob: &kubeclaw_store::attachment::BlobRow,
+    name: Option<&str>,
+) -> serde_json::Value {
+    let mut block = serde_json::json!({
+        "type": "kubeclaw_attachment", "sha256": blob.sha256, "mime": blob.mime, "size": blob.size,
+    });
+    if let Some(n) = name {
+        block["name"] = serde_json::json!(n);
+    }
+    block
+}
+
+/// Sanitised wire names keyed by sha256; the first name for a repeated sha wins (as outbound `add_delivery`).
+pub(crate) fn inbound_names(attachments: &[AttachmentRef]) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    for a in attachments {
+        let Some(sha) = a.uri.strip_prefix("blob:sha256:") else {
+            continue;
+        };
+        if let Some(n) = rich::sanitise_attachment_name(&a.name) {
+            names.entry(sha.to_string()).or_insert(n);
+        }
+    }
+    names
+}
+
+pub struct TurnDeps {
+    pub pool: sqlx::PgPool,
+    /// G5c: the in-flight set and the background knobs; shared with the reconciler.
+    pub background: Arc<crate::task::background::BackgroundJobs>,
+    pub policy: Arc<dyn PolicyEngine + Send + Sync>,
+    pub llm: Arc<dyn LlmProvider>,
+    pub jobs: Arc<dyn JobRunner>,
+    pub outbound: Arc<dyn OutboundSink>,
+    /// Coordinator built-ins (e.g. `kubeclaw/schedule_turn`, registered by
+    /// Task 7). Empty is valid -- a coordinator with no built-ins wired in
+    /// still runs a plain tool-calling turn.
+    pub builtins: Vec<Arc<dyn BuiltinTool>>,
+    /// The coordinator's only client for capability (MCP) servers -- sibling
+    /// to `jobs` and `llm` above. Always present; whether capability tools
+    /// are ever actually listed is gated by `keyring`, not by this.
+    pub capabilities: Arc<dyn CapabilityClient>,
+    /// `None` means this coordinator cannot mint an identity token, so
+    /// capability tools are never listed or called -- a coordinator that
+    /// cannot prove who it's calling on behalf of must not call a
+    /// capability anonymously (M2b Task 4 binding constraint).
+    pub keyring: Option<KeyRing>,
+    /// TTL stamped on every identity token minted for a capability call.
+    pub capability_token_ttl: std::time::Duration,
+    /// The full-token byte budget (`KUBECLAW_IDENTITY_TOKEN_MAX_BYTES`, spec §3.4)
+    /// every claim-carrying identity mint is checked against.
+    pub identity_token_max_bytes: usize,
+    /// The live-turn set (spec §4.7): `run_turn` registers its turn here for
+    /// its whole duration, through `on_turn_post`; the workload gateway
+    /// (shares this same `Arc`) honours a turn delegation only while live.
+    pub live_turns: Arc<live::LiveTurns>,
+    /// Per-conversation turn ordering, cancellation and the deadline
+    /// (docs/specs/2026-10-05-v2-turn-control.md). Shared with the channel service, the
+    /// scheduler and the admin surface (one registry per process).
+    pub turn_control: Arc<control::TurnControl>,
+    pub model: String,
+    /// `KUBECLAW_DEFAULT_SYSTEM_PROMPT`: sent as `system` on instances with no prompt of their own.
+    pub default_system_prompt: Option<String>,
+    /// The context window (in tokens) this turn's prompts are sized
+    /// against (spec §7/§8). Replaces the old fixed `history_cap`: instead
+    /// of erroring once history grows past a hard row count, the turn loop
+    /// now compacts older history into a persisted summary whenever the
+    /// estimated prompt size crosses `context::threshold(context_window_tokens)`,
+    /// so a long-running conversation never has to fail merely because it
+    /// is long. `context::parse_context_window` is the only validator --
+    /// refuses anything below `context::MIN_CONTEXT_WINDOW_TOKENS` -- so by
+    /// the time a `TurnDeps` exists this is already known-sane.
+    pub context_window_tokens: u32,
+    /// `KUBECLAW_MAX_OUTPUT_TOKENS` (`context::parse_max_output_tokens`): the `max_tokens` of every turn model call. The summary call
+    /// (`context::SUMMARY_MAX_TOKENS`) and gateway callers are separate.
+    pub max_output_tokens: u32,
+    /// `KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES` (`blob::parse_large_attachment_max_bytes`): 5 MiB when the large tier is off. The channel
+    /// service advertises it as `Registered.limits.max_attachment_bytes`; the blob server holds the same value.
+    pub large_attachment_max_bytes: usize,
+    /// C17: the current inbound message's attachments per live turn, registered before the first hook and removed when the turn ends.
+    /// The SAME `Arc` as the gateway's (`GatewayState::with_pending_attachments`), like `live_turns`.
+    pub pending_attachments: Arc<live::PendingAttachments>,
+    /// The verifier for `Inbound.signed_payload` when it carries an OIDC ID
+    /// token (spec §2/§5, M2c Task 6). `None` when this deployment has no
+    /// OIDC IdP configured (`CoordinatorConfig::oidc_issuer` etc. unset) --
+    /// a channel whose manifest demands verified identity is refused in
+    /// that case, and a `signed_payload` presented with no verifier
+    /// configured is treated as unverifiable, never as absent.
+    pub oidc: Option<Arc<crate::auth::OidcVerifier>>,
+    /// `KUBECLAW_ADMIN_OIDC_AUDIENCE`, when set. A per-instance `oidc` override carrying this audience would make
+    /// a channel ID token a valid admin login, so `oidc_verifier_for_instance` fails closed on one (the PUT refuses
+    /// it too; this catches a row written before the admin audience was configured).
+    pub admin_oidc_audience: Option<String>,
+    /// The verifier for `Inbound.signed_payload` when it carries a Matrix
+    /// event_id (spec §4, M2d Task 4). `None` when this deployment has no
+    /// `KUBECLAW_BROKER_MATRIX_VERIFY_URL` configured -- a channel whose
+    /// manifest declares `matrix_event` verification is refused in that
+    /// case, the same fail-closed rule `oidc: None` already enforces for
+    /// `oidc_jwt` channels.
+    pub matrix: Option<Arc<MatrixVerifier>>,
+    /// The verifier for `signed_webhook` channels (risk 97 gap-closure).
+    /// `None` when `KUBECLAW_BROKER_VERIFY_BASE_URL` is unset -- a channel
+    /// whose manifest declares `signed_webhook` is refused in that case,
+    /// the same fail-closed rule `oidc`/`matrix: None` already enforce.
+    pub signed_webhook: Option<Arc<crate::auth::SignedWebhookVerifier>>,
+    /// G6c: the capability health handle (circuit breaker + opportunistic signals). `CapabilityHealth::disabled()` in
+    /// tests and wherever no prober runs; the coordinator binary wires the live one (loaded from the table at startup).
+    pub health: crate::capability::health::CapabilityHealth,
+    /// Spec 5.1: the static catalog, the boundary policy and the broker origin that service resolution needs. `Default` (empty
+    /// catalog, no policy, no origin) in tests that use no services: every service-bearing dispatch then fails closed.
+    pub services: Arc<crate::secrets::resolve::ServiceContext>,
+}
+
+/// C13: whether a stored blob is inline-size. Large is a property of the ROW (`size > MAX_ATTACHMENT_BYTES`), not of the current setting:
+/// a blob stored while the large tier was on stays large if the tier is switched off.
+pub(crate) fn is_inline(b: &kubeclaw_store::attachment::BlobRow) -> bool {
+    b.size <= crate::blob::MAX_ATTACHMENT_BYTES as i64
+}
+
+/// G5a follow-up (spec 4.1): the documents this turn sends to the model natively, as indices into `owned`. A document some
+/// capability that RECEIVED it answered with non-blank text (`hooks::document_covered`) stays text; otherwise the provider
+/// must read its type (`supports`) or the whole message is refused. In index order, so the first unreadable one decides.
+fn native_document_indices(
+    owned: &[kubeclaw_store::attachment::BlobRow],
+    records: &[hooks::HookRecord],
+    supports: impl Fn(&str) -> bool,
+) -> Result<Vec<usize>, DocumentExtractionUnavailable> {
+    let mut native = Vec::new();
+    for (index, b) in owned.iter().enumerate() {
+        if crate::blob::attachment_kind(&b.mime) != Some(crate::blob::AttachmentKind::Document) {
+            continue;
+        }
+        if !is_inline(b) {
+            continue; // a large document is never native
+        }
+        if hooks::document_covered(records, index) {
+            continue;
+        }
+        if !supports(&b.mime) {
+            return Err(DocumentExtractionUnavailable);
+        }
+        native.push(index);
+    }
+    Ok(native)
+}
+
+/// A9: one MCP content block per attachment (image, audio or document), each paired with its MIME so `on_attachment` can filter per capability and
+/// wrap the survivors under an `"attachments"` key (a JSON-RPC `arguments` object, matching `on_turn_pre`'s own `{}`
+/// convention -- never a bare array). Pure: both inputs are already fully resolved by the caller.
+fn attachment_descriptors(
+    owned: &[kubeclaw_store::attachment::BlobRow],
+    resolved: &HashMap<String, String>,
+    names: &HashMap<String, String>,
+) -> anyhow::Result<Vec<hooks::AttachmentDescriptor>> {
+    let mut out = Vec::with_capacity(owned.len());
+    // `index` is the position in the inbound's own list (`owned` is 1:1 with it), so it stays stable however a
+    // capability's MIME filter later narrows what it receives.
+    for (index, b) in owned.iter().enumerate() {
+        let Some(kind) = crate::blob::attachment_kind(&b.mime) else {
+            tracing::warn!(index, mime = %b.mime, "attachment MIME has no kind (legacy row); not sent to hooks");
+            continue;
+        };
+        let large = !is_inline(b);
+        let mut block = if large {
+            serde_json::json!({
+                "type": kind.hook_type(),
+                "handle": kubeclaw_store::attachment_handle::handle_for(&b.sha256),
+                "mimeType": b.mime,
+                "index": index,
+                "sha256": b.sha256,
+                "size": b.size,
+            })
+        } else {
+            let data = resolved.get(&b.sha256).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "attachment sha256={} (index {index}) missing from the resolved set",
+                    b.sha256
+                )
+            })?;
+            serde_json::json!({
+                "type": kind.hook_type(),
+                "data": data,
+                "mimeType": b.mime,
+                "index": index,
+                "sha256": b.sha256,
+                "size": b.size,
+            })
+        };
+        if let Some(n) = names.get(&b.sha256) {
+            block["name"] = serde_json::json!(n);
+        }
+        out.push(hooks::AttachmentDescriptor {
+            mime: b.mime.clone(),
+            block,
+            large,
+        });
+    }
+    Ok(out)
+}
+
+/// (fix round 2) Converts `err` -- `append_user_message_with_attachments`'s
+/// `Result::Err`, unmodified -- into `AttachmentGone` when its chain
+/// carries `kubeclaw_store::attachment::BlobGone` (the referenced blob was
+/// swept or never uploaded between the ownership check and the bind);
+/// every other error passes through untouched. Pure and synchronous, no
+/// logging -- factored out of the call site's `.map_err` closure
+/// specifically so this conversion is directly unit-testable without
+/// forcing the real database race that produces `BlobGone` in production
+/// (`bind_attachments`'s own doc comment: a concurrent `sweep_orphaned_blobs`
+/// between the ownership check and the bind).
+fn map_attachment_append_error(err: anyhow::Error) -> anyhow::Error {
+    match err.downcast_ref::<kubeclaw_store::attachment::BlobGone>() {
+        Some(_) => AttachmentGone.into(),
+        None => err,
+    }
+}
+
+/// A Job's `Ok` value is MCP-wrapped when it is not already MCP-shaped
+/// (`rich::wrap_non_mcp`), so the model never sees `null`; errors and timeouts
+/// are built MCP-shaped here.
+pub(crate) fn job_result_to_content(result: JobResult) -> serde_json::Value {
+    match result {
+        JobResult::Ok(v) => rich::wrap_non_mcp(v),
+        JobResult::Error {
+            exit_code,
+            stderr_tail,
+        } => serde_json::json!({
+            "content": [{"type": "text", "text": format!("tool exited {exit_code}: {stderr_tail}")}],
+            "isError": true,
+        }),
+        JobResult::Timeout => serde_json::json!({
+            "content": [{"type": "text", "text": "tool timed out"}],
+            "isError": true,
+        }),
+    }
+}
+
+/// Builds one Anthropic `tool_result` block. `text` is the already-normalised
+/// model-visible string (`rich::normalize_tool_content`) -- the history row
+/// stores exactly this string, so it contains image PLACEHOLDERS, never image
+/// bytes (spec §5.2).
+pub(crate) fn tool_result_block(
+    tool_use_id: &str,
+    text: &str,
+    is_error: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "type": "tool_result",
+        "tool_use_id": tool_use_id,
+        "content": text,
+        "is_error": is_error,
+    })
+}
+
+/// The fixed, generic text put in a synthetic `tool_result` when a tool
+/// call's batch leaves an id unanswered -- either `execute_call`
+/// erroring mid-batch, or a real result's own persist subsequently failing
+/// (see the tool loop in `run_turn_body` below) -- never the triggering
+/// error's own text: an internal failure (quota DB, authorization, a
+/// capability client, a DB write) must not reach the
+/// model, same rule `TURN_ERROR_MESSAGE` already enforces for the channel.
+/// `pub` so tests can assert against this exact string rather than
+/// duplicating the literal (mirrors `TURN_ERROR_MESSAGE`'s own doc comment).
+pub const TOOL_CALL_FAILED_MESSAGE: &str = "tool call failed before completing";
+
+/// The synthetic result of a sibling that WAS dispatched when another call of its batch failed (docs/specs/2026-11-08-v2-parallel-tool-calls.md
+/// 8.2): in flight, or finished but not yet persisted. Unlike `TOOL_CALL_FAILED_MESSAGE` it does not claim the call never ran.
+pub const TOOL_CALL_BATCH_INTERRUPTED_MESSAGE: &str =
+    "tool call interrupted before its result was recorded (another call in the batch failed)";
+
+/// Persists a synthetic `isError` `tool_result` for every id in
+/// `remaining` -- a suffix of the current batch's `tool_calls` -- pushing
+/// each onto `ctxw.messages` on success exactly like the real-result
+/// success path in `run_turn_body`'s tool loop does. The single place
+/// BOTH of that loop's failure arms funnel through (follow-up #18 and its
+/// addendum): `admit_call` or `execute_call` erroring outright, where none of
+/// `remaining` has a real result yet, and a real result's own persist
+/// failing, where `remaining` still includes that same id -- its real
+/// result never made it into the database, so it needs a synthetic row
+/// exactly like everything after it. A failed synthetic persist is logged,
+/// not propagated: the caller is already mid-failure and this cleanup
+/// attempt must not mask (or panic on top of) the original error.
+async fn persist_synthetic_error_results(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    ctxw: &mut LoadedContext,
+    remaining: &[(String, String, serde_json::Value)],
+    interrupted: &std::collections::HashSet<String>,
+) {
+    for (rem_id, _, _) in remaining {
+        let text = if interrupted.contains(rem_id) { TOOL_CALL_BATCH_INTERRUPTED_MESSAGE } else { TOOL_CALL_FAILED_MESSAGE };
+        let synthetic_content = serde_json::json!([tool_result_block(rem_id, text, true)]);
+        match append_message(
+            &deps.pool,
+            ctx.conversation,
+            "tool",
+            &synthetic_content,
+            None,
+        )
+        .await
+        {
+            Ok(row_id) => ctxw.messages.push(StoredMessage {
+                id: row_id,
+                role: StoreRole::Tool,
+                content: synthetic_content,
+                prompt_tokens: None,
+            }),
+            Err(persist_err) => {
+                tracing::error!(
+                    error = ?persist_err,
+                    tool_use_id = %rem_id,
+                    "failed to persist synthetic tool_result after a tool call failure"
+                );
+            }
+        }
+    }
+}
+
+fn error_result(text: &str) -> serde_json::Value {
+    serde_json::json!({"content": [{"type": "text", "text": text}], "isError": true})
+}
+
+/// Spec 4.1: holds a gated call until the turn's owner answers `/approve` or `/deny`. `None` = proceed; `Some` = the
+/// model-visible refusal. Fail closed throughout. Cancel and deadline drop this future, and with it the registry guard.
+/// The arguments and the code are never logged or audited.
+async fn approval_gate(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    name: &str,
+    arguments: &serde_json::Value,
+    approvals: &approval::TurnApprovals,
+    rewritten_by: Option<&str>,
+) -> Option<(failure::FailureCode, serde_json::Value)> {
+    use approval::{Decision, Refusal};
+    let via = format!("channel:{}", ctx.channel_instance);
+    let audit = |reason: &'static str| {
+        let (pool, via) = (&deps.pool, &via);
+        async move {
+            kubeclaw_store::audit::insert_approval_audit(
+                pool,
+                ctx.principal.0,
+                name,
+                reason,
+                Some(&ctx.turn_id.0),
+                via,
+            )
+            .await
+        }
+    };
+    // Best-effort audit row plus the one per-decision log line (turn id, tool, reason only).
+    let note_refusal = |reason: &'static str| async move {
+        if let Err(e) = audit(reason).await {
+            tracing::error!(error = ?e, turn_id = %ctx.turn_id.0, tool = %name, "recording an approval refusal failed");
+        }
+        tracing::info!(turn_id = %ctx.turn_id.0, tool = %name, reason, "tool approval refused");
+    };
+    let refuse = |r: Refusal| async move {
+        note_refusal(r.reason()).await;
+        approvals.record(name, r);
+        Some((failure::from_approval_refusal(r), error_result(r.text())))
+    };
+
+    if let Some(text) = approvals.recorded(name) {
+        note_refusal("repeat_declined").await;
+        return Some((failure::FailureCode::ApprovalDeclined, error_result(text)));
+    }
+    if ctx.kind != TurnKind::Inbound {
+        return refuse(Refusal::NoUser).await;
+    }
+    let canon = approval::canonical_args(arguments);
+    if canon.len() > deps.turn_control.approval_max_args_bytes() {
+        return refuse(Refusal::ArgsTooLarge).await;
+    }
+    let key = control::SlotKey::new(&ctx.channel_instance, &ctx.conversation_ref);
+    let owner = control::Owner::new(ctx.principal, ctx.native_identity.as_deref().unwrap_or(""));
+    let timeout = deps.turn_control.approval_timeout();
+    let Ok((code, rx, _guard, expires_at)) = deps
+        .turn_control
+        .approvals()
+        .register(&key, owner, name, timeout)
+    else {
+        return refuse(Refusal::PromptFailed).await;
+    };
+    let prompt = approval::render_prompt_noted(name, &canon, &code, expires_at, timeout.as_secs(), rewritten_by);
+    let fresh = uuid::Uuid::new_v4().to_string();
+    let outcome = deps
+        .outbound
+        .send_ephemeral_reply(&ctx.turn_id.0, &fresh, &ctx.conversation_ref, &prompt)
+        .await;
+    if outcome != RouteOutcome::Delivered {
+        return refuse(Refusal::PromptFailed).await; // `_guard` drops here: no wait, no entry left
+    }
+    // A closed channel (the registry replaced or removed an expired entry) is an expiry, never a turn error.
+    let decision = tokio::select! {
+        d = rx => d.ok(),
+        _ = tokio::time::sleep(timeout) => None,
+    };
+    match decision {
+        Some(Decision::Approve) => match audit("approved").await {
+            Ok(()) => {
+                tracing::info!(turn_id = %ctx.turn_id.0, tool = %name, reason = "approved", "tool approval granted");
+                None
+            }
+            Err(e) => {
+                tracing::error!(error = ?e, turn_id = %ctx.turn_id.0, tool = %name, "recording an approval failed; the tool call is not run");
+                Some((failure::FailureCode::InternalError, error_result(approval::RECORD_FAILED_TEXT)))
+            }
+        },
+        Some(Decision::Deny) => refuse(Refusal::Declined).await,
+        None => refuse(Refusal::Expired).await,
+    }
+}
+
+/// One call of a model reply's batch, borrowed from `tool_calls` (`(tool_use_id, name, arguments)`).
+#[derive(Clone, Copy)]
+struct CallRef<'a> {
+    idx: usize,
+    id: &'a str,
+    name: &'a str,
+    arguments: &'a serde_json::Value,
+}
+
+impl<'a> CallRef<'a> {
+    fn of(calls: &'a [(String, String, serde_json::Value)], idx: usize) -> Self {
+        let (id, name, arguments) = &calls[idx];
+        CallRef { idx, id, name, arguments }
+    }
+}
+
+/// Everything the three phases of a call (`admit_call`, `execute_call` / `execute_external`, `post_call`) only READ. `Copy`, so a closure
+/// in the parallel segment driver captures it by value and never borrows the turn's `&mut` state (`LoadedContext`, `TurnRichState`).
+#[derive(Clone, Copy)]
+struct CallEnv<'a> {
+    deps: &'a TurnDeps,
+    ctx: &'a TurnContext,
+    visible: &'a [VisibleTool],
+    owned_blobs: &'a [kubeclaw_store::attachment::BlobRow],
+    resolved: &'a HashMap<String, String>,
+    approvals: &'a approval::TurnApprovals,
+    guard_authz: &'a hooks::GuardAuthz,
+    trail: &'a TurnTrail,
+    /// The batch's size, for the per-call response budget (`context::response_budget_bytes`).
+    meta: tools::CallMeta,
+    /// This batch's number, from 1 (the position of a result-guard notice is `(batch, call index)`).
+    batch: u32,
+}
+
+/// What `admit_call` hands to execute.
+enum Prepared<'a> {
+    /// Admitted: dispatch it. `started` is when its own admission began (the duration of the call is measured from here).
+    Admitted { call: CallRef<'a>, admitted: Admitted<'a>, tool_source: metrics::ToolSourceLabel, started: std::time::Instant },
+    /// Refused before dispatch (task-result marker, quota, unknown tool, re-authorization, argument schema, `on_tool_call` guard, egress
+    /// mismatch, approval): its ready result. Never passed through `on_tool_result`. `duration_ms` is the admit time.
+    Refused {
+        call: CallRef<'a>,
+        kind: metrics::RefusalKind,
+        result: serde_json::Value,
+        code: failure::FailureCode,
+        tool_source: metrics::ToolSourceLabel,
+        duration_ms: u64,
+    },
+    /// An infrastructure `Err` from admission (quota or policy query).
+    Failed { call: CallRef<'a>, error: anyhow::Error, duration_ms: u64 },
+    /// Never admitted: an earlier admission of the same segment failed (nothing was consumed, guarded or started for it).
+    Skipped { call: CallRef<'a> },
+}
+
+impl Prepared<'_> {
+    fn idx(&self) -> usize {
+        match self {
+            Prepared::Admitted { call, .. }
+            | Prepared::Refused { call, .. }
+            | Prepared::Failed { call, .. }
+            | Prepared::Skipped { call } => call.idx,
+        }
+    }
+}
+
+/// One call's finished result, ready for the post phase.
+struct Executed {
+    idx: usize,
+    /// The model-visible result AFTER the `on_tool_result` verdict (a refused call's result is its refusal text).
+    result: serde_json::Value,
+    record: metrics::ToolRecord,
+    /// Whether the result guard passed the result untouched (a refused call is `false`).
+    passed: bool,
+    /// The typed classification of the UNDERLYING outcome; a result-guard verdict never changes it.
+    failure: Option<failure::FailureCode>,
+    /// From the start of the call's own admission to the end of its result guard (docs/specs/2026-11-08-v2-parallel-tool-calls.md 7.5).
+    duration_ms: u64,
+    /// A guard withheld or replaced a dispatched `read_attachment` result: the post phase also withholds its staged bytes.
+    withheld_read: bool,
+}
+
+/// What execute yields for one call.
+enum CallDone {
+    Ready(Executed),
+    /// An infrastructure `Err` from admission, dispatch or the result guard.
+    Failed { idx: usize, error: anyhow::Error, duration_ms: u64 },
+    Skipped { idx: usize },
+}
+/// What `dispatch_tool_call` returns: the raw MCP result and its typed classification (never inferred from the text).
+pub(crate) struct DispatchResult {
+    pub result: serde_json::Value,
+    pub failure: Option<failure::FailureCode>,
+}
+
+impl DispatchResult {
+    /// A result with no typed failure.
+    fn ok(result: serde_json::Value) -> Self {
+        DispatchResult { result, failure: None }
+    }
+    /// A failed call: the model-visible `isError` result and its typed code.
+    fn failed(code: failure::FailureCode, result: serde_json::Value) -> Self {
+        DispatchResult { result, failure: Some(code) }
+    }
+}
+
+/// A pre-dispatch refusal as `admit_tool_call` returns it: metrics kind, model-visible result, typed code.
+type PreDispatchRefusal = (metrics::RefusalKind, serde_json::Value, failure::FailureCode);
+
+/// What `admit_tool_call` hands to dispatch: the tool, the arguments to dispatch with (the model's, or the one guard's rewrite of
+/// them) and the guard that rewrote them, if any.
+struct Admitted<'a> {
+    tool: &'a VisibleTool,
+    arguments: serde_json::Value,
+    rewritten_by: Option<String>,
+}
+
+/// Everything from the `TASK_RESULT_TOOL` check through the approval gate. `Ok(Err((kind, value)))` is a pre-dispatch refusal:
+/// `Platform` for the platform's own rules, `Policy` for a decision about this principal (re-authorization, the approval gate).
+#[allow(clippy::too_many_arguments)]
+async fn admit_tool_call<'a>(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    visible: &'a [VisibleTool],
+    name: &str,
+    mut arguments: serde_json::Value,
+    tool_use_id: &str,
+    approvals: &approval::TurnApprovals,
+    guard_authz: &hooks::GuardAuthz,
+) -> anyhow::Result<Result<Admitted<'a>, PreDispatchRefusal>> {
+    // The inert definition of the delivered-result marker (see the request build): never callable, never charged.
+    if name == crate::task::TASK_RESULT_TOOL {
+        return Ok(Err((
+            metrics::RefusalKind::Platform,
+            serde_json::json!({
+                "content": [{"type": "text", "text": crate::task::TASK_RESULT_TOOL_REFUSAL}],
+                "isError": true,
+            }),
+            failure::FailureCode::InvalidCall,
+        )));
+    }
+    match quota::check_and_consume(
+        &deps.pool,
+        &ctx.principal,
+        Some(&ctx.channel_instance),
+        QuotaKind::ToolInvocation,
+    )
+    .await?
+    {
+        QuotaDecision::Allow => {}
+        QuotaDecision::Exceeded { retry_after_secs } => {
+            return Ok(Err((
+                metrics::RefusalKind::Platform,
+                serde_json::json!({
+                    "content": [{"type": "text", "text": format!("quota exceeded for tool_invocation; retry after {retry_after_secs}s")}],
+                    "isError": true,
+                }),
+                failure::FailureCode::QuotaExceeded,
+            )));
+        }
+        // fu-11: never render this as a numeric retry-after -- see
+        // `quota::ANONYMOUS_DENIED_MESSAGE`'s own doc comment.
+        QuotaDecision::AnonymousDenied => {
+            tracing::warn!(reason = ANONYMOUS_NO_BUCKET_REASON, turn_id = %ctx.turn_id.0, instance_id = %ctx.channel_instance, "tool call refused: anonymous sender with no tool_invocation bucket");
+            return Ok(Err((
+                metrics::RefusalKind::Platform,
+                serde_json::json!({
+                    "content": [{"type": "text", "text": quota::ANONYMOUS_DENIED_MESSAGE}],
+                    "isError": true,
+                }),
+                failure::FailureCode::QuotaExceeded,
+            )));
+        }
+    }
+
+    let Some(tool) = visible.iter().find(|t| t.name == name) else {
+        // Reachable only if the model hallucinates a name it was never
+        // shown -- step 6 never put it in `visible` in the first place.
+        return Ok(Err((
+            metrics::RefusalKind::Platform,
+            serde_json::json!({
+                "content": [{"type": "text", "text": format!("unknown tool {name}")}],
+                "isError": true,
+            }),
+            failure::FailureCode::InvalidCall,
+        )));
+    };
+
+    // Step 9: re-authorize. Grants can change mid-conversation; step 6
+    // having shown this tool to the model does not make it still allowed.
+    // A capability tool is re-authorized per tool (`capability:<name>/<raw
+    // tool>`, G2/G10): a capability-level grant covers that resource through
+    // the grant hierarchy, so listing and calling are decided by the same code.
+    let still_authorized = match &tool.source {
+        ToolSource::Capability { capability, raw_tool_name } => {
+            authorize_capability_tool(deps.policy.as_ref(), ctx, &capability.name, raw_tool_name).await?
+        }
+        ToolSource::Registry(_) | ToolSource::Builtin(_) => {
+            authorize_tool(deps.policy.as_ref(), ctx, name).await?
+        }
+    };
+    if !still_authorized {
+        return Ok(Err((
+            metrics::RefusalKind::Policy,
+            serde_json::json!({
+                "content": [{"type": "text", "text": format!("tool {name} is no longer authorized for this principal")}],
+                "isError": true,
+            }),
+            failure::FailureCode::NotPermitted,
+        )));
+    }
+
+    // #102: the model's arguments are untrusted. A registry or capability tool is only dispatched with arguments
+    // that satisfy its declared schema; a violation goes back to the model as a retryable tool error. Built-ins
+    // validate their own arguments in `call`.
+    if !matches!(tool.source, ToolSource::Builtin(_)) {
+        if let Err(message) = tool.args_check.check(name, &tool.input_schema, &arguments) {
+            return Ok(Err((
+                metrics::RefusalKind::Platform,
+                serde_json::json!({
+                    "content": [{"type": "text", "text": message}],
+                    "isError": true,
+                }),
+                failure::FailureCode::InvalidCall,
+            )));
+        }
+    }
+
+    // docs/specs/2026-10-30-v2-tool-call-guard.md 4.2: the argument guards see the VALIDATED arguments, before the egress gate and
+    // the approval prompt. The quota above was already consumed (D15). An `Err` is infrastructure (manifest load / policy query)
+    // and fails the call like a quota DB error would.
+    let verdict = {
+        let (source, capability, raw_tool) = match &tool.source {
+            ToolSource::Builtin(_) => (hooks::ToolCallSource::Builtin, None, None),
+            ToolSource::Registry(_) => (hooks::ToolCallSource::Registry, None, None),
+            ToolSource::Capability { capability, raw_tool_name } => (
+                hooks::ToolCallSource::Capability,
+                Some(capability.name.as_str()),
+                Some(raw_tool_name.as_str()),
+            ),
+        };
+        // A guard's rewrite is untrusted: it must satisfy the tool's own input schema, and a builtin (no admission-time schema)
+        // cannot be rewritten at all. The text is never shown to anyone; the row just fails.
+        let rewrite_ok = |new: &serde_json::Value| -> Result<(), String> {
+            if matches!(tool.source, ToolSource::Builtin(_)) {
+                return Err("rewrite is not valid for a builtin tool".to_string());
+            }
+            tool.args_check
+                .check(name, &tool.input_schema, new)
+                .map_err(|_| "the rewritten arguments do not satisfy the tool's input schema".to_string())
+        };
+        let request = hooks::ToolCallRequest { tool: name, source, capability, raw_tool, tool_use_id, arguments: &arguments };
+        hooks::run_tool_call_hooks(deps, ctx, &request, guard_authz, &rewrite_ok).await?
+    };
+    let mut rewritten_by = None;
+    match verdict {
+        hooks::ToolCallVerdict::Pass => {}
+        // Fixed core text, except that a deny may carry one sanitised guard message.
+        hooks::ToolCallVerdict::Refused(text) => {
+            // call_denied, call_guard_failed and call_ambiguous alike (spec 4.3).
+            return Ok(Err((metrics::RefusalKind::Policy, error_result(&text), failure::FailureCode::NotPermitted)));
+        }
+        hooks::ToolCallVerdict::Rewritten { arguments: new, by } => {
+            arguments = new;
+            rewritten_by = Some(by);
+        }
+    }
+
+    // P9 (docs/specs/2026-10-26-v2-egress-profiles.md): resolve the operator's egress profile BEFORE the approval check
+    // (and so before a background task can be queued). A bound name whose registered image differs fails closed here:
+    // no prompt, no task, no Job.
+    let mut profile_requires_approval = false;
+    if let ToolSource::Registry(manifest) = &tool.source {
+        match deps.jobs.egress_gate(manifest) {
+            crate::egress::EgressGate::Unbound => {}
+            crate::egress::EgressGate::Bound { requires_approval, .. } => {
+                profile_requires_approval = requires_approval;
+            }
+            crate::egress::EgressGate::ImageMismatch { profile } => {
+                tracing::warn!(
+                    turn_id = %ctx.turn_id.0, tool = %name, profile = %profile,
+                    "egress profile image mismatch: tool call refused"
+                );
+                return Ok(Err((
+                    metrics::RefusalKind::Policy,
+                    error_result(&crate::egress::mismatch_message(name, &profile)),
+                    failure::FailureCode::NotPermitted,
+                )));
+            }
+        }
+    }
+    if approval::gated_with(&tool.source, profile_requires_approval) {
+        if let Some((code, blocked)) = approval_gate(deps, ctx, name, &arguments, approvals, rewritten_by.as_deref()).await {
+            return Ok(Err((metrics::RefusalKind::Policy, blocked, code)));
+        }
+    }
+    Ok(Ok(Admitted { tool, arguments, rewritten_by }))
+}
+
+/// The dispatch itself: returns the raw MCP result of a dispatched call (builtin, registry or capability).
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_tool_call(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    tool: &VisibleTool,
+    name: &str,
+    arguments: serde_json::Value,
+    meta: tools::CallMeta,
+    tool_use_id: &str,
+    owned_blobs: &[kubeclaw_store::attachment::BlobRow],
+    resolved: &HashMap<String, String>,
+    rich: &mut rich::TurnRichState,
+) -> anyhow::Result<DispatchResult> {
+    match &tool.source {
+        ToolSource::Builtin(b) => {
+            let mut media = tools::MediaCtx {
+                tool_use_id,
+                rich,
+                llm: deps.llm.as_ref(),
+                window: deps.context_window_tokens,
+            };
+            match b.call_with_media(ctx, arguments, meta, &mut media).await {
+                Ok(v) => Ok(DispatchResult::ok(rich::wrap_non_mcp(v))),
+                Err(e) => {
+                    // Full detail to the log; the model sees only a marked (user-facing) message, else an opaque one.
+                    tracing::warn!(
+                        error = ?e,
+                        tool = %name,
+                        principal = ?ctx.principal,
+                        "built-in tool call failed"
+                    );
+                    let (code, text) = match e.downcast_ref::<tools::ToolError>() {
+                        Some(marked) => (failure::FailureCode::ToolError, marked.to_string()),
+                        None => (
+                            failure::FailureCode::InternalError,
+                            format!("built-in tool {name} failed: internal error"),
+                        ),
+                    };
+                    Ok(DispatchResult::failed(code, error_result(&text)))
+                }
+            }
+        }
+        ToolSource::Registry(_) | ToolSource::Capability { .. } => {
+            dispatch_external_tool_call(deps, ctx, tool, name, arguments, meta, tool_use_id, owned_blobs, resolved).await
+        }
+    }
+}
+
+/// The registry and capability arms of the dispatch. They never touch the turn's `TurnRichState`, so this takes no `&mut`: the form the
+/// parallel segment's stream can hold (docs/specs/2026-11-08-v2-parallel-tool-calls.md D10). Returns the raw MCP result of a dispatched
+/// call and its typed classification. A built-in is not dispatched here.
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_external_tool_call(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    tool: &VisibleTool,
+    name: &str,
+    arguments: serde_json::Value,
+    meta: tools::CallMeta,
+    tool_use_id: &str,
+    owned_blobs: &[kubeclaw_store::attachment::BlobRow],
+    resolved: &HashMap<String, String>,
+) -> anyhow::Result<DispatchResult> {
+    match &tool.source {
+        ToolSource::Builtin(_) => anyhow::bail!("dispatch_external_tool_call was handed the built-in tool {name}"),
+        ToolSource::Registry(manifest) => {
+            // D0 (spec §5): refuse BEFORE any Job is created. Every declared
+            // credential is checked (so every decision is audited); any deny
+            // fails only this tool call with an isError naming the ids.
+            let mut denied_credentials: Vec<&str> = Vec::new();
+            let mut declared: Vec<&String> = manifest.credentials.iter().collect();
+            declared.sort();
+            declared.dedup(); // a duplicated id must not double-audit
+            for credential_id in declared {
+                if !authorize_credential(deps.policy.as_ref(), ctx, credential_id).await? {
+                    denied_credentials.push(credential_id.as_str());
+                }
+            }
+            if !denied_credentials.is_empty() {
+                return Ok(DispatchResult::failed(
+                    failure::FailureCode::NotPermitted,
+                    error_result(&format!(
+                        "tool {name} is not permitted to use credential(s) {} for this principal",
+                        denied_credentials.join(", ")
+                    )),
+                ));
+            }
+            // Spec 5.1: named operator services, per-user templates and `user_services`. Every refusal is a model-visible tool error and
+            // NO Job is created (the same shape as the D0 refusal above). Per-user credentials resolve only for a DIRECT turn (P8).
+            let grant = {
+                let rdeps = crate::secrets::resolve::ResolveDeps::new(&deps.pool, &deps.services);
+                match crate::secrets::resolve::resolve_tool_grant(
+                    &rdeps,
+                    ctx.principal.0,
+                    &ctx.origin,
+                    &manifest.credentials,
+                    manifest.user_services,
+                    &arguments,
+                )
+                .await
+                {
+                    Ok(grant) => grant,
+                    Err(refusal) => {
+                        return Ok(DispatchResult::failed(
+                            failure::from_resolve_error(&refusal),
+                            error_result(&refusal.user_message()),
+                        ));
+                    }
+                }
+            };
+            // A7: caps enforced BEFORE any Job is created -- a breach
+            // fails only this tool call with an opaque, model-visible
+            // message, never a raw `?`-propagated turn error. A
+            // `needs_workspace: false` tool never even attempts to build
+            // an attachment list, so it can never be affected by a cap
+            // breach on this turn's attachments.
+            let attachments = if manifest.needs_workspace {
+                match workspace::build_workspace_attachments(owned_blobs, resolved) {
+                    Ok(atts) => atts,
+                    Err(msg) => {
+                        return Ok(DispatchResult::failed(failure::FailureCode::ToolUnavailable, error_result(&msg)));
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            let invocation = ToolInvocation {
+                tool: name.to_string(),
+                arguments,
+                turn_id: ctx.turn_id.0.clone(),
+                workspace: format!("/workspace/{}", ctx.turn_id.0),
+            };
+            // G5c: a tool that declares `background` NEVER runs inside the turn. Every gate above already ran (tool_invocation
+            // quota, tool:<name>, D0 credentials, workspace caps). The row, the caps, the tokens and the detached supervisor are
+            // `start`'s; nothing there returns `Err`, so a background-start problem never ends the turn.
+            if manifest.background_deadline_seconds.is_some() {
+                let (result, failure) =
+                    crate::task::background::start(deps, ctx, manifest, invocation, attachments, grant).await;
+                return Ok(DispatchResult { result, failure });
+            }
+            // Spec §4.6: a tool with a non-empty `uses` gets a delegation
+            // (TTL covers the Job's full lifetime). A mint failure fails only
+            // this call, model-visibly, with a fixed message.
+            let delegation = match deps.keyring.as_ref() {
+                Some(keyring) => match delegation::turn_delegation(
+                    keyring,
+                    ctx,
+                    format!("tool:{}", manifest.name),
+                    &manifest.uses,
+                    std::time::Duration::from_secs(manifest.timeout_seconds as u64)
+                        + crate::jobs::k8s::TIMEOUT_SLACK,
+                ) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        tracing::error!(error = ?e, tool = name, "minting tool delegation token failed");
+                        return Ok(DispatchResult::failed(
+                            failure::FailureCode::InternalError,
+                            error_result(&format!("tool {name} could not be run: delegation unavailable for this turn")),
+                        ));
+                    }
+                },
+                // No keyring: this coordinator cannot sign one, so a tool simply gets none.
+                None => None,
+            };
+            // Spec §3.5: a tool that declares `identity_claims` gets an identity file.
+            // A mint failure (over budget, disabled principal, lookup failure) fails
+            // only this call and NO Job is created.
+            let identity = match tool_job_identity(
+                deps,
+                ctx,
+                manifest,
+                std::time::Duration::from_secs(manifest.timeout_seconds as u64)
+                    + crate::jobs::k8s::TIMEOUT_SLACK,
+            )
+            .await
+            {
+                Ok(i) => i,
+                Err(failed) => return Ok(DispatchResult::failed(failure::FailureCode::InternalError, failed)),
+            };
+            // A `JobRunner` `Err` (an infrastructure failure, as opposed to a `JobResult::Error` / `Timeout`, both handled
+            // below) fails ONLY this call: it is logged here (the one place the cause is still available; the channel and the
+            // model see only the fixed text), and the batch and the turn go on (docs/specs/2026-10-30-v2-typed-tool-failures.md
+            // D8). The pre-Job bail sites in `jobs/k8s.rs` (gateway base-URL fold, egress mismatch, reserved env, keyring mint,
+            // credential ids, `build_job_spec`) return `Err` too and take this same path. A DB failure persisting a real result
+            // elsewhere in the loop stays turn-ending and still uses `persist_synthetic_error_results`.
+            let result = match deps
+                .jobs
+                .run_with_services(
+                    manifest,
+                    &invocation,
+                    &ctx.principal,
+                    &attachments,
+                    delegation.as_deref(),
+                    identity.as_deref(),
+                    &grant,
+                )
+                .await
+            {
+                Ok(result) => result,
+                Err(e) => {
+                    tracing::error!(error = ?e, tool = name, "tool Job run failed");
+                    return Ok(DispatchResult::failed(
+                        failure::FailureCode::ToolUnavailable,
+                        error_result(crate::task::background_text::TOOL_COULD_NOT_BE_RUN),
+                    ));
+                }
+            };
+            let mut failure = failure::from_job_result(&result);
+            let content = job_result_to_content(result);
+            if failure.is_some()
+                && !grant.per_user_names.is_empty()
+                && crate::secrets::resolve::broker_refusal_code(&content).is_some()
+            {
+                failure = Some(failure::FailureCode::CredentialRequired);
+            }
+            Ok(DispatchResult {
+                result: crate::secrets::resolve::map_broker_codes(content, &grant),
+                failure,
+            })
+        }
+        ToolSource::Capability {
+            capability,
+            raw_tool_name,
+        } => {
+            // Unreachable in practice: `visible` only ever contains a
+            // `Capability` source when `visible_tool_list` was given
+            // `Some(keyring)` (see `tools::visible_tool_list`), and `deps`
+            // here is the very same `deps` that built `visible`. Checked
+            // anyway rather than `.expect()`-ing a keyring into existence --
+            // a coordinator that cannot mint identity must not call a
+            // capability anonymously, full stop, even on a path that
+            // "shouldn't" be reachable.
+            let Some(keyring) = deps.keyring.as_ref() else {
+                return Ok(DispatchResult::failed(
+                    failure::FailureCode::InternalError,
+                    error_result(&format!("capability {} has no identity keyring configured", capability.name)),
+                ));
+            };
+
+            // One resolver for every caller. A transport that cannot be resolved fails only this call; there is no direct fallback.
+            let target = match deps.capabilities.target_for(&capability.endpoint, capability.upstream.as_ref()) {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::error!(error = ?e, capability = %capability.name, "resolving the capability transport failed");
+                    return Ok(DispatchResult::failed(
+                        failure::FailureCode::CapabilityUnavailable,
+                        error_result(&format!("capability tool {name} could not be called: upstream unavailable")),
+                    ));
+                }
+            };
+            // An upstream capability receives nothing KubeClaw-minted (docs/specs/2026-11-09-v2-capability-upstream.md section 5):
+            // no per-user credentials, no identity token, no delegation, no `kubeclaw/*` request `_meta`.
+            let upstream = target.is_broker();
+            // The identity mint is also what refuses a disabled or erased principal (`principal_claims.rs`: `PrincipalUnavailable`).
+            // An upstream call mints no identity, so that refusal is made explicitly here instead.
+            if upstream {
+                match kubeclaw_store::task::principal_is_active(&deps.pool, ctx.principal).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Ok(DispatchResult::failed(
+                            failure::FailureCode::NotPermitted,
+                            error_result(&format!("capability tool {name} could not be called: identity unavailable for this turn")),
+                        ));
+                    }
+                    Err(e) => {
+                        tracing::error!(error = ?e, capability = %capability.name, "reading the principal state failed");
+                        return Ok(DispatchResult::failed(
+                            failure::FailureCode::InternalError,
+                            error_result(&format!("capability tool {name} could not be called: identity unavailable for this turn")),
+                        ));
+                    }
+                }
+            }
+
+            // Per-user credentials (forgejo #118): D0 -> resolve -> broker-origin check -> mint, BEFORE the identity and
+            // delegation mints; every refusal returns here, before `record_outcome`. Principal, turn id and origin come
+            // from the pinned `TurnContext`, never from `arguments`.
+            let user_creds = if upstream {
+                None
+            } else {
+                match capability_user_credentials_coded(deps, keyring, ctx, capability, name).await {
+                    Ok(u) => u,
+                    Err((code, failed)) => return Ok(DispatchResult::failed(code, failed)),
+                }
+            };
+
+            // Identity comes from the pinned `TurnContext`, never from the model-supplied `arguments`.
+            let token = if upstream {
+                String::new()
+            } else {
+                match capability_call_identity(deps, keyring, ctx, capability, name).await {
+                    Ok(t) => t,
+                    Err(failed) => return Ok(DispatchResult::failed(failure::FailureCode::InternalError, failed)),
+                }
+            };
+
+            // A mint failure fails only this call, model-visibly, with a fixed message (no internals).
+            let delegation = if upstream {
+                None
+            } else {
+                match delegation::turn_delegation(
+                    keyring,
+                    ctx,
+                    format!("capability:{}", capability.name),
+                    &capability.uses,
+                    crate::capability::delegation_ttl(),
+                ) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        tracing::error!(error = ?e, capability = %capability.name, "minting delegation token failed");
+                        return Ok(DispatchResult::failed(
+                            failure::FailureCode::InternalError,
+                            error_result(&format!(
+                                "capability tool {name} could not be called: delegation unavailable for this turn"
+                            )),
+                        ));
+                    }
+                }
+            };
+
+            // A transport error becomes an `isError` result to the model, not a turn error. Fail open per architecture §7.2.
+            let epoch = deps.health.epoch(&capability.name);
+            let call_ctx = if upstream {
+                CallContext::default()
+            } else {
+                CallContext {
+                    turn_id: Some(ctx.turn_id.0.clone()),
+                    tool_use_id: Some(tool_use_id.to_string()),
+                    max_response_bytes: Some(context::response_budget_bytes(deps.context_window_tokens, meta.group_size)),
+                    user_services: user_creds.as_ref().map(|u| u.services.clone()).unwrap_or_default(),
+                }
+            };
+            // Direct keeps today's `call_tool_with_meta` call EXACTLY; only a broker target uses the new surface (no delegation, no
+            // user credentials: `None, None`).
+            let called = match &target {
+                McpTarget::Direct { endpoint } => {
+                    deps.capabilities
+                        .call_tool_with_meta(
+                            endpoint,
+                            &token,
+                            raw_tool_name,
+                            arguments,
+                            delegation.as_deref(),
+                            user_creds.as_ref().map(|u| &u.token),
+                            &call_ctx,
+                        )
+                        .await
+                }
+                McpTarget::Broker { .. } => {
+                    deps.capabilities
+                        .call_tool_at(&target, &token, raw_tool_name, arguments, None, None, &call_ctx)
+                        .await
+                }
+            };
+            // Spec 9.1 site 2: a response (even `isError: true`) is a success signal; user-specific errors are ignored.
+            deps.health
+                .record_outcome(&capability.name, epoch, Source::Call, &called);
+            match called {
+                Ok(outcome) => {
+                    let result_meta = if upstream { None } else { outcome.meta.as_ref() };
+                    let mut failure = outcome.result.is_error.then_some(failure::FailureCode::CapabilityError);
+                    let mut value = serde_json::json!({
+                        "content": outcome.result.content,
+                        "isError": outcome.result.is_error,
+                    });
+                    // G5b: a SUCCESSFUL result may carry a task handle in `_meta`. Hooks
+                    // (`hooks.rs`) and the gateway's nested `/mcp` calls keep `call_tool`, which drops
+                    // it, so only this model-visible call can start a task (spec R2).
+                    crate::task::attach_task(
+                        deps,
+                        ctx,
+                        capability,
+                        &mut value,
+                        result_meta,
+                        raw_tool_name,
+                    )
+                    .await;
+                    apply_truncation_marker(&mut value, result_meta);
+                    // A broker refusal the capability relayed (`secret_missing`, `binding_mismatch`) gains the same
+                    // `/secret <name>` hint a tool Job result gets, and is `credential_required`.
+                    let broker_refused = failure.is_some()
+                        && user_creds.as_ref().is_some_and(|u| !u.names.is_empty())
+                        && crate::secrets::resolve::broker_refusal_code(&value).is_some();
+                    let value = match &user_creds {
+                        Some(u) => crate::secrets::resolve::map_broker_codes(
+                            value,
+                            &crate::jobs::ServiceGrant {
+                                per_user_names: u.names.clone(),
+                                ..Default::default()
+                            },
+                        ),
+                        None => value,
+                    };
+                    if broker_refused {
+                        failure = Some(failure::FailureCode::CredentialRequired);
+                    }
+                    Ok(DispatchResult { result: value, failure })
+                }
+                Err(e) => {
+                    tracing::warn!(error = ?e, capability = %capability.name, tool = %raw_tool_name, "capability tool call failed");
+                    let (code, token) = failure::from_capability_error(&e);
+                    // The code only, never the transport detail (it may name the endpoint); the one exception is the
+                    // capability's own JSON-RPC `error.message`, text it authored for the model.
+                    let text = match crate::capability::rpc_message(&e) {
+                        Some(m) => format!("capability tool {name} failed: {token}: {}", clip_rpc_message(&m)),
+                        None => format!("capability tool {name} failed: {token}"),
+                    };
+                    Ok(DispatchResult::failed(code, error_result(&text)))
+                }
+            }
+        }
+    }
+}
+
+/// The capability's own JSON-RPC message as model text: control characters (`\x00`-`\x1f`, `\x7f`) become
+/// spaces, and it is at most `RPC_MESSAGE_MAX_CHARS` characters (the last is `…` when clipped).
+const RPC_MESSAGE_MAX_CHARS: usize = 2_000;
+fn clip_rpc_message(m: &str) -> String {
+    let clean = |c: char| if c.is_ascii_control() { ' ' } else { c };
+    if m.chars().count() <= RPC_MESSAGE_MAX_CHARS {
+        return m.chars().map(clean).collect();
+    }
+    let mut out: String = m.chars().take(RPC_MESSAGE_MAX_CHARS - 1).map(clean).collect();
+    out.push('…');
+    out
+}
+
+fn elapsed_ms(started: std::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Phase 1 of a call: everything from the `TASK_RESULT_TOOL` check through the approval gate (`admit_tool_call`), as a `Prepared`.
+/// `failed` is the segment's short-circuit flag: once any admission has returned `Err` it is set, and every later admission of the
+/// segment yields `Skipped` without consuming quota, running a guard or starting anything. The clock of the call's `duration_ms` starts
+/// here, so time spent queued behind earlier admissions is never counted.
+async fn admit_call<'a>(env: CallEnv<'a>, failed: &std::sync::atomic::AtomicBool, call: CallRef<'a>) -> Prepared<'a> {
+    use std::sync::atomic::Ordering;
+    if failed.load(Ordering::SeqCst) {
+        return Prepared::Skipped { call };
+    }
+    let started = std::time::Instant::now();
+    let (_, tool_source) = metrics::tool_identity(env.visible, call.name);
+    let admitted = admit_tool_call(
+        env.deps,
+        env.ctx,
+        env.visible,
+        call.name,
+        call.arguments.clone(),
+        call.id,
+        env.approvals,
+        env.guard_authz,
+    )
+    .await;
+    match admitted {
+        Ok(Ok(admitted)) => Prepared::Admitted { call, admitted, tool_source, started },
+        Ok(Err((kind, result, code))) => {
+            Prepared::Refused { call, kind, result, code, tool_source, duration_ms: elapsed_ms(started) }
+        }
+        Err(error) => {
+            failed.store(true, Ordering::SeqCst);
+            Prepared::Failed { call, error, duration_ms: elapsed_ms(started) }
+        }
+    }
+}
+
+/// Phase 2 of a call, any source: dispatch (`dispatch_tool_call`, which keeps the built-in's `&mut TurnRichState`), then the result
+/// guard. A serial segment awaits this directly.
+async fn execute_call<'a>(
+    env: CallEnv<'a>,
+    rich: &mut rich::TurnRichState,
+    prepared: Prepared<'a>,
+    dispatched: &std::sync::atomic::AtomicBool,
+) -> CallDone {
+    execute_with(env, prepared, dispatched, |tool, arguments, call| {
+        dispatch_tool_call(
+            env.deps,
+            env.ctx,
+            tool,
+            call.name,
+            arguments,
+            env.meta,
+            call.id,
+            env.owned_blobs,
+            env.resolved,
+            rich,
+        )
+    })
+    .await
+}
+
+/// Phase 2 for a registry or capability call: the same body as `execute_call`, but it takes no `&mut` turn state, so it can sit inside
+/// the parallel segment's stream. A built-in reaching it is an internal error (a built-in is never eligible).
+async fn execute_external<'a>(env: CallEnv<'a>, prepared: Prepared<'a>, dispatched: &std::sync::atomic::AtomicBool) -> CallDone {
+    execute_with(env, prepared, dispatched, |tool, arguments, call| {
+        dispatch_external_tool_call(
+            env.deps,
+            env.ctx,
+            tool,
+            call.name,
+            arguments,
+            env.meta,
+            call.id,
+            env.owned_blobs,
+            env.resolved,
+        )
+    })
+    .await
+}
+
+/// The body both entry points share. For an `Admitted` call only, `dispatched` is set first (the failure path tells a sibling that was
+/// dispatched from one that never started); a `Refused`, `Failed` or `Skipped` item sets nothing and dispatches nothing.
+async fn execute_with<'a, F, Fut>(
+    env: CallEnv<'a>,
+    prepared: Prepared<'a>,
+    dispatched: &std::sync::atomic::AtomicBool,
+    dispatch: F,
+) -> CallDone
+where
+    F: FnOnce(&'a VisibleTool, serde_json::Value, CallRef<'a>) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<DispatchResult>>,
+{
+    match prepared {
+        Prepared::Admitted { call, admitted, tool_source, started } => {
+            dispatched.store(true, std::sync::atomic::Ordering::SeqCst);
+            let Admitted { tool, arguments, rewritten_by } = admitted;
+            let dispatch_result = dispatch(tool, arguments, call).await;
+            finish_call(env, call, tool, tool_source, rewritten_by, started, dispatch_result).await
+        }
+        Prepared::Refused { call, kind, result, code, tool_source, duration_ms } => CallDone::Ready(Executed {
+            idx: call.idx,
+            result,
+            record: metrics::ToolRecord {
+                source: tool_source,
+                outcome: metrics::outcome_label(metrics::ToolPath::Refused(kind)),
+            },
+            passed: false,
+            failure: Some(code),
+            duration_ms,
+            withheld_read: false,
+        }),
+        Prepared::Failed { call, error, duration_ms } => CallDone::Failed { idx: call.idx, error, duration_ms },
+        Prepared::Skipped { call } => CallDone::Skipped { idx: call.idx },
+    }
+}
+
+/// After dispatch: the rewrite note, then the result guard (it sees the RAW result, before `normalize_tool_content` stages any rich
+/// content). Its notices go straight to the trail at this call's position, so they survive a cancel that drops the rest of the body.
+async fn finish_call(
+    env: CallEnv<'_>,
+    call: CallRef<'_>,
+    tool: &VisibleTool,
+    tool_source: metrics::ToolSourceLabel,
+    rewritten_by: Option<String>,
+    started: std::time::Instant,
+    dispatched: anyhow::Result<DispatchResult>,
+) -> CallDone {
+    let DispatchResult { mut result, failure } = match dispatched {
+        Ok(d) => d,
+        Err(error) => return CallDone::Failed { idx: call.idx, error, duration_ms: elapsed_ms(started) },
+    };
+    // The note is part of the RAW result: it leads the content before rich normalisation and before `on_tool_result` runs, so a
+    // result guard sees it. History keeps the model's original `tool_use` (it was appended before the loop).
+    if let Some(by) = &rewritten_by {
+        hooks::prepend_modified_note(&mut result, by);
+    }
+    let source = match &tool.source {
+        ToolSource::Builtin(_) => hooks::ToolResultSource::Builtin,
+        ToolSource::Registry(_) => hooks::ToolResultSource::Registry,
+        ToolSource::Capability { .. } => hooks::ToolResultSource::Capability,
+    };
+    let hook_call = hooks::ToolResultCall {
+        tool: call.name,
+        source,
+        tool_use_id: call.id,
+        result: &result,
+        max_response_bytes: context::response_budget_bytes(env.deps.context_window_tokens, env.meta.group_size),
+    };
+    let original_is_error = hooks::result_is_error(&result);
+    let guarded = match hooks::run_tool_result_hooks(env.deps, env.ctx, &hook_call, env.guard_authz).await {
+        Ok(g) => g,
+        Err(error) => return CallDone::Failed { idx: call.idx, error, duration_ms: elapsed_ms(started) },
+    };
+    env.trail.add_notices(guarded.notices, (env.batch, u32::try_from(call.idx).unwrap_or(u32::MAX)));
+    let verdict = guarded.verdict;
+    let withheld = matches!(verdict, hooks::ToolResultVerdict::Withheld(_));
+    let outcome = metrics::outcome_label(metrics::ToolPath::Dispatched { original_is_error, withheld });
+    let passed = matches!(verdict, hooks::ToolResultVerdict::Pass);
+    CallDone::Ready(Executed {
+        idx: call.idx,
+        result: hooks::apply_verdict(result, verdict),
+        record: metrics::ToolRecord { source: tool_source, outcome },
+        passed,
+        failure,
+        duration_ms: elapsed_ms(started),
+        // A guard that withheld or replaced a read_attachment result also withholds its bytes (clarification 5). Only that built-in's
+        // own tool_use_id: a capability's result never staged attachment media, so there is nothing to refund.
+        withheld_read: call.name == attachment_tools::READ_ATTACHMENT_TOOL && !passed,
+    })
+}
+
+/// Phase 3 of a call, serial and in call order: the metric and typed failure (recorded BEFORE the row is persisted, so a persist
+/// failure still carries them), the withheld media, `normalize_tool_content` (which mutates the turn's deliveries and links), the
+/// `read_attachment` label, then the `tool` row. An `Err` is the failed persist of the real result.
+async fn post_call(
+    env: CallEnv<'_>,
+    call: CallRef<'_>,
+    done: Executed,
+    ctxw: &mut LoadedContext,
+    rich: &mut rich::TurnRichState,
+    images_enabled: bool,
+) -> anyhow::Result<()> {
+    let (reported_name, _) = metrics::tool_identity(env.visible, call.name);
+    // The typed `tool` is the empty string unless the name is in this turn's visible list (a model-invented name is model text).
+    let typed_tool = if matches!(done.record.source, metrics::ToolSourceLabel::Unknown) { "" } else { call.name };
+    env.trail.metrics().record_tool(reported_name, done.record.source, done.record.outcome, done.duration_ms);
+    if let Some(code) = done.failure {
+        env.trail.record_failure(typed_tool, code);
+    }
+    if done.withheld_read {
+        rich.discard_tool_media(call.id);
+    }
+    // Anthropic's real content-block array for a tool result: a `tool_result` block naming the `tool_use_id` it answers. `wire_role`
+    // (llm/anthropic.rs) already collapses `Role::Tool` to `"user"` on the wire.
+    let mut normalized = rich::normalize_tool_content(call.id, &done.result, rich, images_enabled);
+    // A5: the stored row for a read that attached media is the neutral label, never the JSON or any bytes.
+    if call.name == attachment_tools::READ_ATTACHMENT_TOOL && done.passed {
+        if let Some(label) = attachment_tools::persisted_label(&done.result) {
+            normalized.text = label;
+        }
+    }
+    let tool_content = serde_json::json!([tool_result_block(call.id, &normalized.text, normalized.is_error)]);
+    use anyhow::Context as _;
+    let tool_id = append_message(&env.deps.pool, env.ctx.conversation, "tool", &tool_content, None)
+        .await
+        .context("persisting a real tool_result")?;
+    ctxw.messages.push(StoredMessage { id: tool_id, role: StoreRole::Tool, content: tool_content, prompt_tokens: None });
+    Ok(())
+}
+
+/// A call that ended in an infrastructure `Err`: one `Error` tool metric for it, with the duration from the start of its own admission.
+fn record_failed_call(env: CallEnv<'_>, name: &str, duration_ms: u64) {
+    let (reported_name, tool_source) = metrics::tool_identity(env.visible, name);
+    env.trail.metrics().record_tool(reported_name, tool_source, metrics::ToolOutcomeLabel::Error, duration_ms);
+}
+
+/// Takes one finished call through the post phase, or turns its failure into `(index, error)` for `end_batch_on_failure`.
+async fn settle(
+    env: CallEnv<'_>,
+    calls: &[(String, String, serde_json::Value)],
+    done: CallDone,
+    ctxw: &mut LoadedContext,
+    rich: &mut rich::TurnRichState,
+    images_enabled: bool,
+) -> Result<(), (usize, anyhow::Error)> {
+    match done {
+        CallDone::Ready(executed) => {
+            let call = CallRef::of(calls, executed.idx);
+            post_call(env, call, executed, ctxw, rich, images_enabled).await.map_err(|e| (call.idx, e))
+        }
+        CallDone::Failed { idx, error, duration_ms } => {
+            record_failed_call(env, &calls[idx].1, duration_ms);
+            Err((idx, error))
+        }
+        CallDone::Skipped { idx } => Err((idx, anyhow::anyhow!("tool call {idx} was skipped although no earlier call failed"))),
+    }
+}
+
+/// A serial segment: any non-eligible call, every built-in, every gated call, and every segment when the concurrency is 1. No stream:
+/// each call awaits `admit_call`, `execute_call` and `post_call` in turn, so no borrow overlaps and the built-in's `&mut rich` and the
+/// post phase's `&mut rich` do not conflict.
+async fn drive_serial_segment(
+    env: CallEnv<'_>,
+    calls: &[(String, String, serde_json::Value)],
+    range: std::ops::Range<usize>,
+    dispatched: &[std::sync::atomic::AtomicBool],
+    ctxw: &mut LoadedContext,
+    rich: &mut rich::TurnRichState,
+    images_enabled: bool,
+) -> Result<(), (usize, anyhow::Error)> {
+    for idx in range {
+        let call = CallRef::of(calls, idx);
+        let never_failed = std::sync::atomic::AtomicBool::new(false);
+        let prepared = admit_call(env, &never_failed, call).await;
+        let done = execute_call(env, rich, prepared, &dispatched[idx]).await;
+        settle(env, calls, done, ctxw, rich, images_enabled).await?;
+    }
+    Ok(())
+}
+
+/// The two stages of a parallel segment as named functions with ONE lifetime, boxed (`BoxFuture` is `Send` at a concrete lifetime).
+fn admit_stage<'a>(
+    env: CallEnv<'a>,
+    failed: &'a std::sync::atomic::AtomicBool,
+    calls: &'a [(String, String, serde_json::Value)],
+    idx: usize,
+) -> futures::future::BoxFuture<'a, Prepared<'a>> {
+    Box::pin(admit_call(env, failed, CallRef::of(calls, idx)))
+}
+
+fn execute_stage<'a>(
+    env: CallEnv<'a>,
+    dispatched: &'a [std::sync::atomic::AtomicBool],
+    prepared: Prepared<'a>,
+) -> futures::future::BoxFuture<'a, CallDone> {
+    let idx = prepared.idx();
+    Box::pin(execute_external(env, prepared, &dispatched[idx]))
+}
+
+/// A parallel segment (only eligible calls, so never a built-in): admission is serial in call order, execution is concurrent up to
+/// `concurrency` calls, and the post phase is serial in call order. It is the `iter.then(admit).map(execute).buffered(n)` pipeline of
+/// docs/specs/2026-11-08-v2-parallel-tool-calls.md 7.2 written out by hand over a `FuturesOrdered`, because rustc cannot prove a future
+/// holding those combinators `Send` inside the `tokio::spawn`ed `handle_inbound` ("implementation of `Send` is not general enough");
+/// the rule is the same: the next admission starts when none is in progress and fewer than `n` results are pending. No `tokio::spawn`:
+/// everything lives in this future, so dropping it (a failure here, or a cancel dropping the whole turn body) drops every in-flight call,
+/// which deletes its Job and sends MCP `notifications/cancelled`. The stages capture only the `Copy` `env` and shared slices, never `ctxw`
+/// or `rich`, so `settle` takes them mutably between polls while the in-flight set is alive.
+///
+/// In-flight calls are not polled while a `settle` (the post phase) awaits: that is by design, since there is no spawn to keep them running.
+#[allow(clippy::too_many_arguments)]
+async fn drive_parallel_segment(
+    env: CallEnv<'_>,
+    calls: &[(String, String, serde_json::Value)],
+    range: std::ops::Range<usize>,
+    concurrency: usize,
+    dispatched: &[std::sync::atomic::AtomicBool],
+    ctxw: &mut LoadedContext,
+    rich: &mut rich::TurnRichState,
+    images_enabled: bool,
+) -> Result<(), (usize, anyhow::Error)> {
+    use futures::StreamExt;
+    let width = concurrency.min(range.len()).max(1);
+    if range.len() >= 2 {
+        tracing::debug!(size = range.len(), concurrency = width, "parallel tool segment");
+    }
+    // set when an admission returns `Err`: every later admission of this segment then admits nothing (8.1)
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let failed = &failed;
+    let mut next = range.start;
+    let mut admitting: Option<futures::future::BoxFuture<'_, Prepared<'_>>> = None;
+    let mut running: futures::stream::FuturesOrdered<futures::future::BoxFuture<'_, CallDone>> =
+        futures::stream::FuturesOrdered::new();
+    loop {
+        // admission is serial: the next call is admitted only when no admission is in progress and fewer than `width` results are
+        // pending (running, or finished and not yet yielded) -- exactly `buffered(width)`'s rule
+        if admitting.is_none() && next < range.end && running.len() < width {
+            admitting = Some(admit_stage(env, failed, calls, next));
+            next += 1;
+        }
+        if admitting.is_none() && running.is_empty() {
+            break;
+        }
+        tokio::select! {
+            // both branches are polled in the same pass, so call j executes while call j+1 is being admitted
+            prepared = async { admitting.as_mut().expect("guarded").await }, if admitting.is_some() => {
+                admitting = None;
+                running.push_back(execute_stage(env, dispatched, prepared));
+            }
+            Some(done) = running.next(), if !running.is_empty() => {
+                // results are yielded in call order, so this is the post phase of the lowest pending call; an `Err` returns here and
+                // drops `running` and `admitting`, which cancels every in-flight sibling
+                settle(env, calls, done, ctxw, rich, images_enabled).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A call failed (admission, dispatch or result-guard `Err`, or its real result could not be persisted): this batch is over. Give the
+/// failing call and every call after it a synthetic result, so history never holds an unanswered `tool_use`, and hand back the error.
+async fn end_batch_on_failure(
+    env: CallEnv<'_>,
+    ctxw: &mut LoadedContext,
+    calls: &[(String, String, serde_json::Value)],
+    failing: usize,
+    error: anyhow::Error,
+    dispatched: &[std::sync::atomic::AtomicBool],
+) -> anyhow::Error {
+    let (id, name, _) = &calls[failing];
+    // Siblings AFTER the failing call that were dispatched get the "interrupted" text; the failing call itself, a call that never started
+    // and every call of a later segment get the "failed" text. The notices of this batch above the failing position are dropped, matching
+    // the interrupted results (earlier batches, the delivery path and `on_turn_post` are untouched).
+    let interrupted: std::collections::HashSet<String> = calls
+        .iter()
+        .enumerate()
+        .skip(failing + 1)
+        .filter(|(i, _)| dispatched[*i].load(std::sync::atomic::Ordering::SeqCst))
+        .map(|(_, (sid, _, _))| sid.clone())
+        .collect();
+    env.trail.drop_notices_after(env.batch, u32::try_from(failing).unwrap_or(u32::MAX));
+    // Follow-up #18: the assistant row is already persisted with a `tool_use` block for every id in `calls`. Left bare, this id and
+    // every later one would have no paired `tool_result`, every later turn's `load_context` would hand the model an unanswered
+    // `tool_use`, the Anthropic API rejects that, and the conversation would be wedged. The turn still fails, without a corpse.
+    tracing::error!(
+        error = ?error,
+        turn_id = %env.ctx.turn_id.0,
+        tool = %name,
+        tool_use_id = %id,
+        "tool call failed before completing its batch; persisting synthetic error results for this and any remaining tool_use ids"
+    );
+    persist_synthetic_error_results(env.deps, env.ctx, ctxw, &calls[failing..], &interrupted).await;
+    error
+}
+
+/// A SUCCESSFUL result the capability reports truncated (`_meta["kubeclaw/truncated"]`) gets one appended
+/// text block saying so; an error result, a malformed marker or non-array `content` is left untouched.
+fn apply_truncation_marker(value: &mut serde_json::Value, meta: Option<&serde_json::Value>) {
+    if value["isError"] != serde_json::Value::Bool(false) {
+        return;
+    }
+    let Some(omitted) = meta.and_then(crate::capability::truncation_omitted_bytes) else {
+        return;
+    };
+    // `get_mut`, not `value["content"]`: indexing a missing key inserts a null.
+    if let Some(content) = value.get_mut("content").and_then(|c| c.as_array_mut()) {
+        content.push(serde_json::json!({
+            "type": "text",
+            "text": crate::capability::truncation_text(omitted),
+        }));
+    }
+}
+
+/// What a capability call sends when the capability declares `user_credentials`.
+struct CapabilityUserCredentials {
+    token: crate::capability::UserCredentialToken,
+    /// `<name> -> <broker origin>/s/<service uuid>`; the non-secret `_meta["kubeclaw/user_services"]`.
+    services: BTreeMap<String, String>,
+    /// The resolved names, for `map_broker_codes`.
+    names: Vec<String>,
+}
+
+impl CapabilityUserCredentials {
+    /// Test constructor (the token is wrapped, names are the map's keys).
+    #[cfg(test)]
+    pub(crate) fn for_tests(token: &str, services: BTreeMap<String, String>) -> Self {
+        let names = services.keys().cloned().collect();
+        CapabilityUserCredentials {
+            token: crate::capability::UserCredentialToken::new(token.to_string()),
+            services,
+            names,
+        }
+    }
+}
+
+// Manual Debug: the service names only. Nothing derived could ever print the token or a broker URL's path.
+impl std::fmt::Debug for CapabilityUserCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CapabilityUserCredentials")
+            .field("services", &self.names)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Spec 2026-10-18 section 4 steps 1-3: D0, resolve, broker-origin check, mint. `Ok(None)` = nothing declared (the capability
+/// behaves exactly as before: no query, no audit row). EVERY `Err` is a model-visible refusal and the caller returns it BEFORE
+/// `record_outcome`, so a user-specific refusal never touches capability health.
+async fn capability_user_credentials(
+    deps: &TurnDeps,
+    keyring: &KeyRing,
+    ctx: &TurnContext,
+    capability: &kubeclaw_store::capability::CapabilityRow,
+    tool: &str,
+) -> Result<Option<CapabilityUserCredentials>, serde_json::Value> {
+    capability_user_credentials_coded(deps, keyring, ctx, capability, tool)
+        .await
+        .map_err(|(_, refusal)| refusal)
+}
+
+/// `capability_user_credentials` with the typed classification of each refusal (spec 4.3): a D0 deny is `not_permitted`; a
+/// resolve refusal is `from_resolve_error`; "user credentials unavailable for this turn" is `credential_required`.
+async fn capability_user_credentials_coded(
+    deps: &TurnDeps,
+    keyring: &KeyRing,
+    ctx: &TurnContext,
+    capability: &kubeclaw_store::capability::CapabilityRow,
+    tool: &str,
+) -> Result<Option<CapabilityUserCredentials>, (failure::FailureCode, serde_json::Value)> {
+    use failure::FailureCode as F;
+    let refusal = |text: String| error_result(&text);
+    if capability.user_credentials.is_empty() {
+        return Ok(None);
+    }
+    let unavailable = || {
+        (
+            F::CredentialRequired,
+            refusal(format!(
+                "capability tool {tool} could not be called: user credentials unavailable for this turn"
+            )),
+        )
+    };
+    let mut declared: Vec<String> = capability.user_credentials.clone();
+    declared.sort();
+    declared.dedup(); // a duplicated name must not double-audit or double-resolve
+                      // 1. D0, as for tool Jobs: every distinct name is checked (so every decision is audited); any deny fails the call.
+    let mut denied: Vec<&str> = Vec::new();
+    for id in &declared {
+        match authorize_credential(deps.policy.as_ref(), ctx, id).await {
+            Ok(true) => {}
+            Ok(false) => denied.push(id.as_str()),
+            Err(e) => {
+                tracing::error!(error = ?e, capability = %capability.name, "credential authorization failed");
+                return Err(unavailable());
+            }
+        }
+    }
+    if !denied.is_empty() {
+        return Err((
+            F::NotPermitted,
+            refusal(format!(
+                "capability tool {tool} is not permitted to use credential(s) {} for this principal",
+                denied.join(", ")
+            )),
+        ));
+    }
+    // 2. Resolve with the tool-Job refusal rules; the first refusal fails the whole call.
+    let rdeps = crate::secrets::resolve::ResolveDeps::new(&deps.pool, &deps.services);
+    let resolved = crate::secrets::resolve::resolve_capability_user_credentials(
+        &rdeps,
+        ctx.principal.0,
+        &ctx.origin,
+        &declared,
+    )
+    .await
+    .map_err(|e| (failure::from_resolve_error(&e), refusal(e.user_message())))?;
+    // 3. A broker origin must be configured before anything is minted.
+    let mut services = BTreeMap::new();
+    for (name, d) in &resolved {
+        let Some(url) = deps.services.service_url(d.id) else {
+            let e = crate::secrets::resolve::ResolveError::Unavailable { name: name.clone() };
+            return Err((failure::from_resolve_error(&e), refusal(e.user_message())));
+        };
+        services.insert(name.clone(), url);
+    }
+    let descriptors: Vec<_> = resolved.iter().map(|(_, d)| d.clone()).collect();
+    let token = keyring
+        .mint_user_credentials(
+            &format!("capability:{}", capability.name),
+            &ctx.principal.0.to_string(),
+            &descriptors,
+            &ctx.turn_id.0,
+            kubeclaw_broker::USER_CREDENTIAL_TTL,
+        )
+        .map_err(|e| {
+            tracing::error!(error = ?e, capability = %capability.name, "minting user-credential token failed");
+            unavailable()
+        })?;
+    Ok(Some(CapabilityUserCredentials {
+        token: crate::capability::UserCredentialToken::new(token),
+        services,
+        names: resolved.into_iter().map(|(n, _)| n).collect(),
+    }))
+}
+
+/// The identity token for one capability tool call, minted from the pinned
+/// `TurnContext` plus the capability's declared claims (spec §4.3). A mint
+/// failure fails only this call, model-visibly, with a fixed message (no
+/// internals, never a claim value); an over-budget token names its code.
+async fn capability_call_identity(
+    deps: &TurnDeps,
+    keyring: &KeyRing,
+    ctx: &TurnContext,
+    capability: &kubeclaw_store::capability::CapabilityRow,
+    tool: &str,
+) -> Result<String, serde_json::Value> {
+    let workload = format!("capability:{}", capability.name);
+    crate::principal_claims::mint_workload_identity(
+        crate::principal_claims::WorkloadIdentityRequest {
+            pool: &deps.pool,
+            keyring,
+            principal: ctx.principal,
+            context: crate::principal_claims::ClaimsContext::Channel(&ctx.channel_instance),
+            conversation_ref: &ctx.conversation_ref,
+            audience: &capability.name,
+            decl: capability.identity_claims.as_ref(),
+            ttl: deps.capability_token_ttl,
+            max_bytes: deps.identity_token_max_bytes,
+            workload: &workload,
+            purpose: None,
+        },
+    )
+    .await
+    .map(|minted| minted.token)
+    .map_err(|e| {
+        tracing::error!(error = %e, capability = %capability.name, "minting capability identity token failed");
+        let reason = match &e {
+            crate::principal_claims::ClaimsMintError::TooLarge(_) => {
+                kubeclaw_broker::IDENTITY_CLAIMS_TOO_LARGE
+            }
+            _ => "identity unavailable for this turn",
+        };
+        serde_json::json!({
+            "content": [{"type": "text", "text": format!(
+                "capability tool {tool} could not be called: {reason}"
+            )}],
+            "isError": true,
+        })
+    })
+}
+
+/// The identity token for a tool Job (spec §3.5): minted iff the manifest declares a
+/// non-empty `identity_claims`, `aud` = `tool:<name>` (spec §12 C1), lifetime `ttl`
+/// (foreground: `timeout_seconds + TIMEOUT_SLACK`, the broker token's own formula, so they
+/// expire together; background: the effective deadline + 60 s, P2). `Ok(None)` = nothing declared (no mint, no file). Declared but
+/// unmintable (no signer, disabled principal, over budget, lookup failure) is an
+/// `Err` carrying the model-visible `isError` result; the caller creates no Job.
+pub(crate) async fn tool_job_identity(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    manifest: &crate::jobs::ToolManifestRow,
+    ttl: std::time::Duration,
+) -> Result<Option<String>, serde_json::Value> {
+    let Some(decl) = manifest.identity_claims.as_ref().filter(|d| !d.is_empty()) else {
+        return Ok(None);
+    };
+    let name = &manifest.name;
+    let failed = |reason: &str| {
+        serde_json::json!({
+            "content": [{"type": "text", "text": format!("tool {name} could not be run: {reason}")}],
+            "isError": true,
+        })
+    };
+    let Some(keyring) = deps.keyring.as_ref() else {
+        return Err(failed("identity unavailable for this turn"));
+    };
+    let workload = format!("tool:{name}");
+    // C1: kind-qualified audience; registered names match ^[a-z0-9_]+$, so no capability can expect it.
+    let aud = format!("tool:{name}");
+    crate::principal_claims::mint_workload_identity(
+        crate::principal_claims::WorkloadIdentityRequest {
+            pool: &deps.pool,
+            keyring,
+            principal: ctx.principal,
+            context: crate::principal_claims::ClaimsContext::Channel(&ctx.channel_instance),
+            conversation_ref: &ctx.conversation_ref,
+            audience: &aud,
+            decl: Some(decl),
+            ttl,
+            max_bytes: deps.identity_token_max_bytes,
+            workload: &workload,
+            purpose: None,
+        },
+    )
+    .await
+    .map(|minted| Some(minted.token))
+    .map_err(|e| {
+        tracing::error!(error = %e, tool = %name, "minting tool identity token failed");
+        match &e {
+            crate::principal_claims::ClaimsMintError::TooLarge(_) => {
+                failed(kubeclaw_broker::IDENTITY_CLAIMS_TOO_LARGE)
+            }
+            _ => failed("identity unavailable for this turn"),
+        }
+    })
+}
+
+/// Bounds how many LLM-call/tool-call round trips a single turn may make
+/// (architecture §7 steps 8-9). Without this, a model that keeps requesting
+/// a tool -- whether the tool succeeds, fails, or is denied at step 9 --
+/// drives an unbounded number of paid LLM calls and Kubernetes Job spawns:
+/// nothing else in the loop terminates it, since quota (step 5) is checked
+/// once per turn, a denial produces an `isError` *result* rather than
+/// stopping the turn, and a principal with no `quota_bucket` row is
+/// unrestricted by design (`quota.rs`'s own `ponytail:` note). Picked
+/// generously so a legitimate multi-step tool chain never hits it in
+/// practice; hitting it is a turn error to the channel, never a silent cutoff
+/// of the model's output.
+pub const MAX_TURN_ITERATIONS: usize = 25;
+/// The most compaction passes one `build_prompt` call may run (spec 10.1). A tombstone deletes every summary covering the row, so a
+/// long conversation may need `N / (W/2)` passes to rebuild its summary; each successful pass persists, so a turn that hits the cap
+/// ends with `context::IRREDUCIBLE_ERROR` and the next turn resumes. A pass `compact` loses (`insert_summary_if_newer` returned
+/// false: the epoch moved, or another turn compacted at least as far) still counts.
+/// A turn may therefore make up to 8 summariser LLM calls, bounded by the turn deadline; passes already persisted survive a
+/// deadline, so the next turn resumes.
+pub const MAX_COMPACTION_PASSES: u32 = 8;
+/// Appended to a reply the provider cut off at the output limit (docs/specs/2026-10-29-v2-small-interface-items.md B4). Appended
+/// verbatim, leading blank lines included, BEFORE any reply guard sees the text; stored in history and replayed (documented).
+pub const OUTPUT_LIMIT_MARKER: &str = "\n\n[reply cut off: output limit reached]";
+/// The only `StreamEvent::End` stop reason that counts as a truncation (B5); a future provider maps its own reason onto it.
+pub const MAX_TOKENS_STOP_REASON: &str = "max_tokens";
+/// Truncated responses since process start (B6). No metrics registry exists; the reserved exposition name, if one is ever added, is
+/// `kubeclaw_turn_output_truncated_total`.
+pub static OUTPUT_LIMIT_TRUNCATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn is_output_truncation(stop_reason: Option<&str>) -> bool {
+    stop_reason == Some(MAX_TOKENS_STOP_REASON)
+}
+
+/// Splices `injected` (role User, never persisted -- see `run_turn_body`'s
+/// step 7 comment) into `rendered` immediately before the first tail
+/// message whose id is greater than `hook_mark`, or at the end if there is
+/// none. `hook_mark` is captured once, right after this turn's on_turn_pre
+/// hooks ran and before its loop appends anything, so injected context
+/// always lands next to the turn it was gathered for -- pinned there on
+/// every prompt this turn builds, rather than drifting to the end of a
+/// tail that keeps growing as the tool-call loop appends more rows.
+/// `rendered` must be `context::render(&ctxw.messages, window)` for the
+/// same `ctxw` -- index-aligned 1:1, exactly what `render` guarantees.
+fn splice_prompt(
+    ctxw: &LoadedContext,
+    rendered: &[Message],
+    hook_mark: i64,
+    injected: &[serde_json::Value],
+) -> Vec<Message> {
+    let mut prompt = Vec::new();
+    if let Some(s) = &ctxw.summary {
+        prompt.push(context::frame_summary(&s.content, &s.retained_message_ids));
+    }
+    let split = ctxw
+        .messages
+        .iter()
+        .position(|m| m.id > hook_mark)
+        .unwrap_or(rendered.len());
+    prompt.extend(rendered[..split].iter().cloned());
+    prompt.extend(injected.iter().map(|v| Message {
+        role: Role::User,
+        content: v.clone(),
+    }));
+    prompt.extend(rendered[split..].iter().cloned());
+    prompt
+}
+
+/// Builds this iteration's prompt and enforces the compaction rule (spec
+/// §7) before every LLM call: while the estimated size is over
+/// `context::threshold(window)`, compact and rebuild from a freshly
+/// reloaded `ctxw` (new summary, new retraction epoch, `restore_held` for a
+/// covered turn) -- never drifting from what a later turn will load -- up to
+/// [`MAX_COMPACTION_PASSES`] times, then fail the turn if it is STILL over
+/// threshold (`context::IRREDUCIBLE_ERROR`, D11b) rather than silently
+/// truncating. Each pass summarises at most about W/2 tokens
+/// (`context::compaction_cut`), so the loop converges even when the whole
+/// history is unsummarised, which is what a tombstone that deleted the
+/// latest summary leaves behind (docs/specs/2026-10-30-v2-conversation-context.md
+/// 10.3). In a covered turn the summariser is given `held::summary_source`
+/// (unvetted text stripped, epoch carried) and the held rows' full content is put back in `ctxw` after each reload.
+#[allow(clippy::too_many_arguments)]
+async fn build_prompt(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    ctxw: &mut LoadedContext,
+    window: u32,
+    hook_mark: i64,
+    injected: &[serde_json::Value],
+    tool_defs: &[ToolDef],
+    system: Option<&str>,
+    current_message_id: Option<i64>,
+    resolved_images: &HashMap<String, String>,
+    native_documents: &HashSet<String>,
+    model_images: &HashMap<String, Vec<rich::ModelImage>>,
+    model_documents: &HashMap<String, Vec<rich::ModelDocument>>,
+    held_rows: &held::HeldRows,
+) -> anyhow::Result<Vec<Message>> {
+    let mut passes: u32 = 0;
+    loop {
+        let source_messages = match current_message_id {
+            Some(id) => context::resolve_attachment_blocks(
+                &ctxw.messages,
+                id,
+                resolved_images,
+                native_documents,
+            ),
+            None => ctxw.messages.clone(),
+        };
+        let (mut rendered, _elided) = context::render(&source_messages, window);
+        // Spec §5.2: this turn's tool images, attached AFTER render, BEFORE estimate.
+        context::attach_turn_media(
+            &mut rendered,
+            &ctxw.messages,
+            model_images,
+            model_documents,
+            hook_mark,
+        );
+        let summary_msg = ctxw
+            .summary
+            .as_ref()
+            .map(|s| context::frame_summary(&s.content, &s.retained_message_ids));
+        let e = context::estimate(
+            summary_msg.as_ref(),
+            &ctxw.messages,
+            &rendered,
+            ctxw.summary.as_ref().map(|s| s.inserted_after),
+            injected,
+            tool_defs,
+            system,
+        );
+        if e <= context::threshold(window) {
+            return Ok(splice_prompt(ctxw, &rendered, hook_mark, injected));
+        }
+        if passes == MAX_COMPACTION_PASSES {
+            anyhow::bail!(context::IRREDUCIBLE_ERROR);
+        }
+        // A covered turn's unvetted text is stripped from what the summariser sees, and put back in memory after the reload.
+        compact(deps, ctx, &held::summary_source(ctxw, held_rows), window, e).await?;
+        passes += 1;
+        *ctxw = load_context(&deps.pool, ctx.conversation).await?;
+        held::restore_held(&mut ctxw.messages, held_rows);
+    }
+}
+
+/// Folds the oldest safe-to-cut prefix of `ctxw.messages` into an updated,
+/// persisted summary (spec §7 step 2). Incremental by construction (D6):
+/// the summarize request is `[frame(previous summary)?] +
+/// render(tail[..cut], window)`, so its cost is proportional to the new
+/// content since the last compaction, never the whole history over again.
+/// `insert_summary_if_newer` returning `false` (another turn already
+/// compacted at least this far) is not an error here -- the caller reloads
+/// `ctxw` either way and re-estimates against whatever won the race.
+async fn compact(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    ctxw: &LoadedContext,
+    window: u32,
+    estimate: u64,
+) -> anyhow::Result<()> {
+    // A8: a summarization pass never re-sends real image bytes -- message
+    // id `0` never matches a real row, so every reference block becomes
+    // the historical placeholder.
+    let placeholders =
+        context::resolve_attachment_blocks(&ctxw.messages, 0, &HashMap::new(), &HashSet::new());
+    let (rendered, elided) = context::render(&placeholders, window);
+    // The previous summary is part of the summariser's input: count it (framed, as it is sent) against the front-chunk budget.
+    let prev_summary_tokens = ctxw
+        .summary
+        .as_ref()
+        .map_or(0, |s| context::tokens_of(&context::frame_summary(&s.content, &s.retained_message_ids).content));
+    let cut = context::compaction_cut(&ctxw.messages, &rendered, window, prev_summary_tokens)
+        .ok_or_else(|| anyhow::anyhow!(context::IRREDUCIBLE_ERROR))?;
+    let mut messages: Vec<Message> = ctxw
+        .summary
+        .iter()
+        .map(|s| context::frame_summary(&s.content, &s.retained_message_ids))
+        .collect();
+    messages.extend(rendered[..cut].iter().cloned());
+    messages.push(Message {
+        role: Role::User,
+        content: serde_json::json!(context::SUMMARIZE_INSTRUCTION),
+    });
+    let req = CompletionRequest {
+        model: deps.model.clone(),
+        system: Some(context::SUMMARIZE_SYSTEM_PROMPT.to_string()),
+        messages,
+        tools: vec![],
+        max_tokens: context::SUMMARY_MAX_TOKENS,
+    };
+    let mut stream = deps.llm.complete(req).await?;
+    let mut text = String::new();
+    while let Some(ev) = stream.next().await {
+        if let StreamEvent::TextDelta(d) = ev? {
+            text.push_str(&d);
+        }
+    }
+    anyhow::ensure!(!text.trim().is_empty(), "summarize call returned no text");
+    let covers_through = ctxw.messages[cut - 1].id;
+
+    // F14 (docs/specs/2026-09-24-v2-m2d-findings.md): the new retained set
+    // is the previous summary's own set, unioned with the ids `render`
+    // elided among the rows THIS compaction folds away (indices `[..cut]`
+    // -- exactly what the new summary covers). A row still in the kept
+    // tail (`[cut..]`) keeps reaching the model in full via render's own
+    // cap+marker on every later prompt regardless, so it is deliberately
+    // excluded even if `render` happened to cap it on THIS pass -- only
+    // "past the cut" makes a row worth recording here.
+    let mut retained: Vec<i64> = ctxw
+        .summary
+        .as_ref()
+        .map(|s| s.retained_message_ids.clone())
+        .unwrap_or_default();
+    retained.extend(elided[..cut].iter().flatten().copied());
+    retained.sort_unstable();
+    retained.dedup();
+
+    let won = insert_summary_if_newer(
+        &deps.pool,
+        ctx.conversation,
+        &text,
+        covers_through,
+        i32::try_from(estimate).unwrap_or(i32::MAX),
+        &retained,
+        ctxw.retraction_epoch,
+    )
+    .await?;
+    if won {
+        tracing::info!(
+            conversation = %ctx.conversation.0,
+            covers_through,
+            estimate,
+            retained_count = retained.len(),
+            "conversation compacted"
+        );
+    }
+    Ok(())
+}
+
+/// Persists the turn's user row (bare string, or reference blocks bound to the attachments) and returns its id. Called only
+/// after `on_attachment` and `on_turn_pre` pass, so a refused message never reaches the history (guard-hooks spec 7.2).
+async fn persist_user_row(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    text: &str,
+    owned_blobs: &[kubeclaw_store::attachment::BlobRow],
+    names: &HashMap<String, String>,
+    retained: &[kubeclaw_store::attachment::RetainedText],
+) -> anyhow::Result<i64> {
+    // Bare string, not `{"text": text}` (Task 10 fix): `Message.content` is the exact JSON that goes out over HTTP, and
+    // Anthropic takes a plain string or an array of content blocks for user turns. With attachments (A6): reference blocks,
+    // never bytes, bound to the row via `message_attachment` in the same transaction (`bind_attachments`, blob rows locked sorted).
+    let (content, shas) = user_row_content(text, owned_blobs, names);
+    let appended = kubeclaw_store::conversation::append_user_row(
+        &deps.pool,
+        kubeclaw_store::conversation::NewUserRow {
+            conversation: ctx.conversation,
+            instance: &ctx.channel_instance,
+            conversation_ref: &ctx.conversation_ref,
+            content: &content,
+            attachment_shas: &shas,
+            native_identity: ctx.native_identity.as_deref(),
+            native_message_id: ctx.native_message_id.as_deref(),
+            retained,
+        },
+    )
+    .await;
+    if owned_blobs.is_empty() {
+        return appended;
+    }
+    appended.map_err(|e| {
+        // `BlobGone` -> a clean turn error, never a raw sqlx/FK error (the pure conversion is `map_attachment_append_error`).
+        if let Some(gone) = e.downcast_ref::<kubeclaw_store::attachment::BlobGone>() {
+            tracing::warn!(
+                channel_instance = ?ctx.channel_instance,
+                sha256 = ?gone.0,
+                "rejecting turn: attachment blob is gone (swept or never uploaded)"
+            );
+        }
+        map_attachment_append_error(e)
+    })
+}
+
+/// The user row's content (a bare string, or the text plus one `kubeclaw_attachment` reference block per owned blob) and the sha256 of
+/// each owned blob in `ord` order. Factored out of `persist_user_row` so the `index == ord` mapping of docs/specs/2026-11-08-v2-retained-attachment-text.md
+/// D12 is testable without a database: `attachment_descriptors` numbers a hook's `index` by the position in `owned_blobs`, and the
+/// binding `ord` is the position in this sha list, which is the same order (a blob that appears twice appears twice).
+fn user_row_content(
+    text: &str,
+    owned_blobs: &[kubeclaw_store::attachment::BlobRow],
+    names: &HashMap<String, String>,
+) -> (serde_json::Value, Vec<String>) {
+    if owned_blobs.is_empty() {
+        (serde_json::json!(text), Vec::new())
+    } else {
+        let mut blocks: Vec<serde_json::Value> = Vec::new();
+        if !text.is_empty() {
+            blocks.push(serde_json::json!({"type": "text", "text": text}));
+        }
+        for blob in owned_blobs {
+            blocks.push(attachment_block(blob, names.get(&blob.sha256).map(String::as_str)));
+        }
+        (serde_json::json!(blocks), owned_blobs.iter().map(|b| b.sha256.clone()).collect())
+    }
+}
+
+/// What `run_turn_body` logs once the user row is stored, for one retained item (docs/specs/2026-11-08-v2-retained-attachment-text.md D16):
+/// the index, the capabilities that kept a part, the stored characters (the marker included) and whether the item was cut. Never the text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RetainedLog {
+    index: usize,
+    capabilities: Vec<String>,
+    chars: usize,
+    truncated: bool,
+}
+
+/// The hooks' retained text as the per-item rows the user row stores (spec 6 step 1): `retained_texts` (ascending by index), each
+/// item's parts through `cap_retained` with the `retained text cut` warn (capability, index and count, never the text), and the value
+/// the "stored" log line is written from AFTER the row is persisted. Pure apart from logging.
+fn retained_for_row(records: &[hooks::HookRecord]) -> (Vec<kubeclaw_store::attachment::RetainedText>, Vec<RetainedLog>) {
+    let mut rows = Vec::new();
+    let mut logs = Vec::new();
+    for (index, parts) in hooks::retained_texts(records) {
+        let (parts, cut) = hooks::cap_retained(parts);
+        if parts.is_empty() {
+            continue;
+        }
+        if cut > 0 {
+            let owner = parts.last().map(|p| p.by.as_str()).unwrap_or_default();
+            tracing::warn!(capability = %owner, index, chars_not_retained = cut, "retained text cut");
+        }
+        logs.push(RetainedLog {
+            index,
+            capabilities: parts.iter().map(|p| p.by.clone()).collect(),
+            chars: parts.iter().map(|p| p.text.chars().count()).sum(),
+            truncated: cut > 0,
+        });
+        rows.push(kubeclaw_store::attachment::RetainedText { ord: index, parts });
+    }
+    (rows, logs)
+}
+
+/// The body of a turn (architecture §7 steps 5-10), returning the final
+/// assistant text on success. Every fallible step propagates via `?` --
+/// `run_turn` below is the *only* place that turns an `Err` here into a
+/// terminal message, so there is exactly one place that decides what the
+/// channel is told and a future edit to this function cannot forget to call
+/// `send_end` on some new error path.
+async fn run_turn_body(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    user_message: Option<String>,
+    attachments: Vec<AttachmentRef>,
+    trail: &TurnTrail,
+    injections: Vec<TaskInjection>,
+    group: Option<GroupInjection>,
+) -> anyhow::Result<TurnOutput> {
+    // `send_start` first, before every other fallible step including the
+    // quota check right below -- every channel adapter's own `turn_id ->
+    // conversation_ref` binding (e.g. `reference/channel-matrix`'s
+    // `TurnRooms`, `reference/channel-irc`'s `TurnTargets`) is populated
+    // ONLY from `OutboundStart`, and `run_turn`'s wrapper sends a terminal
+    // `OutboundEnd` on EVERY exit path, success or `?`-propagated error
+    // alike (architecture §7.2: "a turn error to the channel", not
+    // silence). `send_start` used to run much later in this function (only
+    // once step 8's prompt was built), so any error on an earlier step --
+    // most notably `QuotaDecision::AnonymousDenied`/`Exceeded` below --
+    // produced an `OutboundEnd` with NO matching `OutboundStart`, which
+    // every channel's own binding map logs and drops as unroutable
+    // ("no known target ... dropping") -- silently discarding exactly the
+    // turn error spec §7 requires be delivered. Found live: an unlinked
+    // IRC user's turn denied by `check_and_consume`'s anonymous fail-closed
+    // rule never got the not-permitted refusal posted back at all.
+    // `reference/channel-matrix`'s own top-of-file doc comment already
+    // documented this as the intended contract ("`send_start` is called
+    // unconditionally for every turn, regardless of what a channel
+    // declared for `streaming`") -- this restores it.
+    deps.outbound
+        .send_start(&ctx.turn_id.0, &ctx.conversation_ref)
+        .await?;
+
+    // S3-T4: disabled principal. `authorize()` (`kubeclaw_policy::sql`)
+    // already denies every grant for a disabled user, but that alone would
+    // just leave the model talking with zero visible tools -- the same
+    // "conversation, zero tools" shape architecture §4.2 deliberately gives
+    // an UNRESOLVED (anonymous) identity. A disable is not that: it must
+    // refuse the turn outright, mirroring `QuotaDecision::AnonymousDenied`'s
+    // fail-closed rule immediately below, and -- like that check -- before
+    // the LLM is ever called. Covers both an inbound turn (`channel::mod::
+    // handle_inbound`) and an originated one (`schedule::fire_one`, which
+    // already checks status itself before ever calling `run_turn` -- this is
+    // redundant there, not a gap, and keeps a single second-line check for
+    // every caller of `run_turn` regardless of how future callers resolve
+    // `ctx.principal`).
+    let active: Option<bool> =
+        sqlx::query_scalar(r#"SELECT status = 'active' FROM "user" WHERE id = $1"#)
+            .bind(ctx.principal.0)
+            .fetch_optional(&deps.pool)
+            .await?;
+    if active != Some(true) {
+        return Err(PrincipalDisabled.into());
+    }
+
+    // Step 5: quota.
+    match quota::check_and_consume(
+        &deps.pool,
+        &ctx.principal,
+        Some(&ctx.channel_instance),
+        QuotaKind::LlmTurn,
+    )
+    .await?
+    {
+        QuotaDecision::Allow => {}
+        QuotaDecision::Exceeded { retry_after_secs } => {
+            return Err(QuotaExceeded { retry_after_secs }.into());
+        }
+        // fu-11: a distinct error type, not `QuotaExceeded { retry_after_secs:
+        // u64::MAX }` -- see `quota::ANONYMOUS_DENIED_MESSAGE`'s own doc
+        // comment for why that shape must never reach the wire.
+        QuotaDecision::AnonymousDenied => return Err(AnonymousQuotaDenied.into()),
+    }
+
+    // A5: every attachment this inbound named must belong to THIS channel
+    // instance. `AttachmentRef.uri` is `blob:sha256:<hex>` (A3); anything
+    // else, or any sha256 this instance never uploaded, fails the whole
+    // turn closed -- content addressing without an ownership check would
+    // let any channel probe for or reuse another channel's uploaded bytes
+    // by guessing a hash. Identity comes only from `ctx.channel_instance`
+    // (the verified turn context), never from a field on `attachments`
+    // itself -- a mismatched sha256/mime/size in the inbound's own
+    // `AttachmentRef` cannot override the stored row: `fetch_owned_blob`
+    // is looked up by `sha256` alone, and every value used from here on
+    // (`owned_blobs`) is the DATABASE's row, not the inbound's claim.
+    // D31/D32: advisory wire names, sanitised, keyed by sha256 (the stored blob row, not the wire, stays authoritative).
+    let names = inbound_names(&attachments);
+    let mut owned_blobs: Vec<kubeclaw_store::attachment::BlobRow> =
+        Vec::with_capacity(attachments.len());
+    for a in &attachments {
+        let Some(sha256) = a.uri.strip_prefix("blob:sha256:") else {
+            tracing::warn!(
+                channel_instance = ?ctx.channel_instance,
+                uri = ?a.uri,
+                "rejecting inbound: attachment uri is not a well-formed blob:sha256:<hex> reference"
+            );
+            anyhow::bail!("malformed attachment reference");
+        };
+        match kubeclaw_store::attachment::fetch_owned_blob(
+            &deps.pool,
+            &ctx.channel_instance,
+            sha256,
+        )
+        .await?
+        {
+            Some(row) => owned_blobs.push(row),
+            None => {
+                tracing::warn!(
+                    channel_instance = ?ctx.channel_instance,
+                    sha256 = ?sha256,
+                    "rejecting inbound: attachment not owned by this channel instance"
+                );
+                return Err(AttachmentNotOwned.into());
+            }
+        }
+    }
+
+    // A9: every owned attachment's bytes, base64-encoded, fetched once and
+    // reused for both the on_attachment hook payload (below) and A8's
+    // current-turn image resolution (in build_prompt) -- never read from
+    // the blob store twice for the same turn.
+    let mut resolved: HashMap<String, String> = HashMap::new();
+    // A large blob is never loaded: no entry in `resolved`, label and handle only (docs/specs/2026-10-29-v2-small-interface-items.md 6.3).
+    for blob in owned_blobs.iter().filter(|b| is_inline(b)) {
+        let bytes = kubeclaw_store::attachment::fetch_blob_bytes(
+            &deps.pool,
+            &ctx.channel_instance,
+            &blob.sha256,
+        )
+        .await?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "attachment sha256={} vanished between resolution and use in the same turn",
+                blob.sha256
+            )
+        })?;
+        resolved.insert(
+            blob.sha256.clone(),
+            base64::engine::general_purpose::STANDARD.encode(&bytes),
+        );
+    }
+
+    // C17: the gateway can serve this message's attachments by handle DURING the hooks, before the user row exists. Registered only when
+    // there are attachments (a text-only or task-result turn registers nothing); the guard lives to the end of this function, so it spans
+    // both hook phases and drops on every exit (Ok, Err, cancel, deadline, panic unwind). It authorises nothing new: `fetch_owned_blob`
+    // above already proved the channel instance owns each blob.
+    let _pending = if owned_blobs.is_empty() {
+        None
+    } else {
+        let items = owned_blobs
+            .iter()
+            .map(|b| live::PendingItem {
+                channel_instance_id: b.channel_instance_id.clone(),
+                sha256: b.sha256.clone(),
+                mime: b.mime.clone(),
+                name: names.get(&b.sha256).cloned(),
+            })
+            .collect();
+        Some(deps.pending_attachments.register(&ctx.turn_id.0, ctx.conversation, items)?)
+    };
+
+    // Before this turn's user message is appended (a synthetic result must directly follow its
+    // assistant row): heal a history an earlier dead turn left wedged (spec §14 C4).
+    // S4: the typing indicator starts only now -- every refusal above (disabled principal, quota, anonymous denial,
+    // attachment ownership) ends the turn without one. The guard lives in `trail` so the caller can `finish` it before the
+    // terminal message, and a panic or abort drops it (-> one spawned false).
+    let guard = presence::PresenceGuard::start_if_enabled(
+        &deps.outbound,
+        &ctx.turn_id.0,
+        &ctx.conversation_ref,
+    )
+    .await;
+    trail.set_presence(guard);
+
+    close_orphan_tool_uses(deps, ctx).await;
+
+    // G5b: a task follow-up injects its synthetic pair HERE, where a user message would go: after the
+    // quota check and the orphan heal, in ONE transaction that also flips the task `pending -> delivered`
+    // (spec §9.3, R8). `AlreadyHandled` = another worker or a restart delivered it first: this turn fails
+    // with the fixed generic error and adds nothing.
+    // The guard-authorization memo for this turn: the task result guard and every tool-result guard below share it.
+    let guard_authz = hooks::GuardAuthz::default();
+    let mut seeded_rich = None;
+    if !injections.is_empty() {
+        anyhow::ensure!(group.is_some() || injections.len() == 1, "a follow-up of several tasks needs its task group");
+        let n = injections.len();
+        let framing = match &group {
+            Some(_) => crate::task::delivery::Framing::Group { member_cap: crate::task::member_cap(n) },
+            None => crate::task::delivery::Framing::Single,
+        };
+        let images_enabled = deps.llm.supports_images();
+        // ONE rich state for the whole turn; each member is loaded, guarded and framed, then DROPPED before the next (peak raw
+        // memory: one member).
+        let mut state = rich::TurnRichState::default();
+        let mut finished: Vec<FinishedMemberEntry> = Vec::with_capacity(n);
+        for mut inj in injections {
+            crate::task::delivery::load_lazy(deps, &mut inj).await?;
+            // Spec 6.3: the result guard runs on the RAW result, inside this turn, BEFORE anything is persisted. A core
+            // timeout text skips it. An Err here (infrastructure) fails the turn before anything is persisted: the rows stay
+            // pending, the worker defers, and the redelivery is guarded again. The budget is split across the n members.
+            let verdict = if inj.core_text {
+                hooks::ToolResultVerdict::Pass
+            } else {
+                let call = hooks::ToolResultCall {
+                    tool: &inj.tool,
+                    source: hooks::ToolResultSource::Task,
+                    tool_use_id: &inj.tool_use_id,
+                    result: &inj.raw,
+                    max_response_bytes: context::response_budget_bytes(deps.context_window_tokens, n),
+                };
+                let guarded = hooks::run_tool_result_hooks(deps, ctx, &call, &guard_authz).await?;
+                trail.add_notices(guarded.notices, notice::DELIVERY_POS); // at most one per (hook, capability) however many members triggered it
+                guarded.verdict
+            };
+            let (task_id, failure, tool) = (inj.task_id, inj.failure, inj.tool.clone());
+            let member = crate::task::delivery::finish_member(inj, images_enabled, verdict, &mut state, framing);
+            finished.push(FinishedMemberEntry { task_id, failure, tool, member });
+        }
+        persist_followup(deps, ctx, trail, group.as_ref(), finished).await?;
+        seeded_rich = Some(state);
+    }
+
+    // Step 6: visible tool list.
+    let visible_tools = visible_tool_list_with_health(
+        &deps.pool,
+        deps.policy.as_ref(),
+        ctx,
+        &deps.builtins,
+        deps.capabilities.as_ref(),
+        deps.keyring.as_ref(),
+        deps.capability_token_ttl,
+        &deps.health,
+    )
+    .await?;
+    let (visible, unavailable) = (visible_tools.tools, visible_tools.unavailable);
+
+    // Step 7: on_attachment (A9), then on_turn_pre (architecture §6.3).
+    //
+    // Injected context is never persisted via `append_message` -- it is a
+    // per-turn contribution from the capability, not part of the stored
+    // conversation history: a stale or since-revoked hook's output must
+    // not leak into later turns. It is instead spliced into every prompt
+    // this turn builds, by `splice_prompt` via `hook_mark` below.
+    // The one exception is text an opted-in `on_attachment` hook returns in `_meta["kubeclaw/retain"]`: it is stored with the
+    // attachment binding in the user-row transaction (docs/specs/2026-11-08-v2-retained-attachment-text.md) and only ever read
+    // back through `kubeclaw/read_attachment`; it is never spliced into a prompt.
+    let mut native_documents: HashSet<String> = HashSet::new();
+    let mut inbound_documents: Vec<(String, u64)> = Vec::new();
+    let mut injected_context = Vec::new();
+    let mut hook_links: Vec<rich::ConsultedLink> = Vec::new();
+    let mut consumed_shas: HashSet<String> = HashSet::new();
+    // Filled at the end of the on_attachment block (after every refusal check) and stored by `persist_user_row`.
+    let mut retained: Vec<kubeclaw_store::attachment::RetainedText> = Vec::new();
+    let mut retained_log: Vec<RetainedLog> = Vec::new();
+    if !owned_blobs.is_empty() {
+        let descriptors = attachment_descriptors(&owned_blobs, &resolved, &names)?;
+        let records = hooks::run_attachment_hooks(deps, ctx, &descriptors).await?;
+        let (attachment_injected, attachment_links) = hooks::injected_content_with_links(&records);
+        // D: consumed shas, keyed by sha (the resolved map is keyed by sha). Images of a consumed item are not inlined below.
+        consumed_shas = hooks::consumed_by(&records)
+            .into_iter()
+            .filter_map(|i| owned_blobs.get(i))
+            .map(|b| b.sha256.clone())
+            .collect();
+        // #124: audio needs a capability that RECEIVED audio and answered with real text; an empty reply is the documented
+        // "not handled". Checked first (6.3), so when audio is uncovered its error wins over any document error.
+        let has_audio = owned_blobs.iter().any(|b| {
+            crate::blob::attachment_kind(&b.mime) == Some(crate::blob::AttachmentKind::Audio)
+        });
+        if has_audio && !hooks::audio_covered(&records) {
+            return Err(AudioTranscriptionUnavailable.into());
+        }
+        // C7 layer 2: a large item no hook handled (text or consume) fails the turn before the user row exists. Checked after audio
+        // so uncovered large audio reports the transcript error. The name and size never go to the log or the wire.
+        if let Some(index) = owned_blobs
+            .iter()
+            .enumerate()
+            .find(|(i, b)| !is_inline(b) && !hooks::item_covered(&records, *i))
+            .map(|(i, _)| i)
+        {
+            tracing::warn!(index, "large attachment not handled by any on_attachment hook");
+            return Err(AttachmentTooLargeUnhandled.into());
+        }
+        // G5a follow-up: per document. A covered document stays text; an uncovered one the provider can read goes to the
+        // model natively; any other refuses the whole message. Then the native budget (5.2). All before the user row.
+        let native =
+            native_document_indices(&owned_blobs, &records, |m| deps.llm.supports_document(m))?;
+        let sizes: Vec<(&str, u64)> = native
+            .iter()
+            .map(|&i| {
+                (
+                    owned_blobs[i].mime.as_str(),
+                    u64::try_from(owned_blobs[i].size).unwrap_or(u64::MAX),
+                )
+            })
+            .collect();
+        if !context::native_documents_fit(deps.context_window_tokens, &sizes) {
+            return Err(DocumentTooLargeForModel.into());
+        }
+        native_documents.extend(native.iter().map(|&i| owned_blobs[i].sha256.clone()));
+        inbound_documents = native
+            .iter()
+            .map(|&i| {
+                (
+                    owned_blobs[i].mime.clone(),
+                    u64::try_from(owned_blobs[i].size).unwrap_or(u64::MAX),
+                )
+            })
+            .collect();
+        (retained, retained_log) = retained_for_row(&records);
+        injected_context.extend(attachment_injected);
+        hook_links.extend(attachment_links);
+    }
+    // `first_turn` is "the conversation has no message rows", read BEFORE this turn's user row exists (spec 7.2); a task result
+    // or a turn with no user text is never first.
+    let first_turn = match &user_message {
+        Some(_) if ctx.kind != TurnKind::TaskResult => {
+            kubeclaw_store::conversation::has_no_messages(&deps.pool, ctx.conversation).await?
+        }
+        _ => false,
+    };
+    let pre_text = match ctx.kind {
+        TurnKind::TaskResult => None,
+        _ => user_message.clone(),
+    };
+    let reply_text = pre_text.clone(); // the same text an opted-in on_turn_reply row gets (spec 3.3)
+    let (pre_injected, pre_links) = hooks::injected_content_with_links(
+        &hooks::run_turn_pre_hooks(
+            deps,
+            ctx,
+            hooks::turn_pre_args(ctx.kind, first_turn),
+            pre_text,
+        )
+        .await?,
+    );
+    injected_context.extend(pre_injected);
+    hook_links.extend(pre_links);
+    // The user row is persisted only now: a message refused by a closed on_attachment, the audio check or a guard deny / closed
+    // failure above never reaches the history (spec 7.2), and `load_context` below still sees it LAST.
+    let current_message_id = match &user_message {
+        Some(text) => {
+            let id = persist_user_row(deps, ctx, text, &owned_blobs, &names, &retained).await?;
+            // D16: one line per stored item, only now that the row exists; never the text
+            for r in &retained_log {
+                tracing::info!(index = r.index, capabilities = ?r.capabilities, chars = r.chars, truncated = r.truncated, "retained text stored");
+            }
+            Some(id)
+        }
+        None => None,
+    };
+
+    // What this turn prompts with (spec §3/§7): the latest persisted
+    // summary, if any, plus every message after it. Kept in memory and
+    // pushed onto as the loop below appends rows, so ids and cut indices
+    // always refer to real, already-committed rows -- and reloaded wholesale
+    // after a compaction rather than patched in place, so it can never
+    // drift from what a later turn (or this one, on its next prompt) would
+    // load fresh from the database.
+    let mut ctxw = load_context(&deps.pool, ctx.conversation).await?;
+    // The operator system prompt, read once per turn; only the main loop's requests carry it.
+    let system = system_prompt::effective_system_prompt(
+        kubeclaw_store::registry::channel_instance_system_prompt(&deps.pool, &ctx.channel_instance)
+            .await?
+            .as_deref(),
+        deps.default_system_prompt.as_deref(),
+    );
+    // The health notes ride the SYSTEM prompt (per turn, never persisted): `injected_context` is spliced after the newest
+    // message, which would make an operational note the model's last input instead of the user's message / task result.
+    let system = match tools::unavailable_notes_text(&unavailable) {
+        None => system,
+        Some(notes) => Some(match system {
+            Some(base) => format!("{base}\n\n{notes}"),
+            None => notes,
+        }),
+    };
+    // Pinned once, before this turn's loop appends anything -- see
+    // `splice_prompt`'s doc comment for why injected hook context is
+    // spliced at this point rather than the end of a growing tail.
+    let hook_mark = ctxw.messages.last().map(|m| m.id).unwrap_or(0);
+    // Spec 4.1: the reply guards in scope, snapshotted once before the first delta. `Some` = a covered turn: no chunk is sent and
+    // no unvetted model text is persisted until the verdict. An Err (manifest load) fails the turn like the other guard phases.
+    let reply_plan = hooks::reply_hooks_in_scope(deps, ctx, &guard_authz).await?;
+    let covered = reply_plan.is_some();
+    let mut held_rows = held::HeldRows::default();
+
+    let mut tool_defs: Vec<ToolDef> = visible
+        .iter()
+        .map(|t| ToolDef {
+            name: t.name.clone(),
+            description: t.description.clone(),
+            input_schema: t.input_schema.clone(),
+        })
+        .collect();
+    // A delivered background task result is a synthetic `tool_use` named `kubeclaw/task_result` in the history. The
+    // real Messages API expects every `tool_use` name in history to be a defined tool, so a request whose history
+    // holds one also carries an inert definition (a model that calls it is refused, `admit_call`).
+    if ctxw.messages.iter().any(|m| {
+        m.role == StoreRole::Assistant && crate::task::has_task_result_tool_use(&m.content)
+    }) {
+        tool_defs.push(ToolDef {
+            name: crate::task::TASK_RESULT_TOOL.to_string(),
+            description: crate::task::TASK_RESULT_TOOL_DESCRIPTION.to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {"task_id": {"type": "string"}},
+                "required": ["task_id"],
+            }),
+        });
+    }
+
+    // Spec §4.1: the turn's rich side outputs. `images_enabled` is asked once.
+    let images_enabled = deps.llm.supports_images();
+    let mut turn_rich = seeded_rich.unwrap_or_default();
+    turn_rich.prepend_links(hook_links);
+    turn_rich.set_inbound_documents(inbound_documents);
+    // The images the PROMPT inlines: `resolved` minus anything a hook consumed. `resolved` itself is untouched (the workspace and
+    // the hooks already used it); a consumed image keeps its label and handle.
+    let prompt_images: std::borrow::Cow<'_, HashMap<String, String>> = if consumed_shas.is_empty() {
+        std::borrow::Cow::Borrowed(&resolved)
+    } else {
+        std::borrow::Cow::Owned(
+            resolved
+                .iter()
+                .filter(|(sha, _)| !consumed_shas.contains(*sha))
+                .map(|(sha, data)| (sha.clone(), data.clone()))
+                .collect(),
+        )
+    };
+    let mut final_text = String::new();
+    let approvals = approval::TurnApprovals::default(); // outlives the iterations: a refusal holds for the whole turn
+    for iteration in 0..MAX_TURN_ITERATIONS {
+        // Tool batches are numbered from 1: the iteration that produced the batch (notice positions, 9.2 of the parallel tool calls spec).
+        let batch_no = u32::try_from(iteration + 1).unwrap_or(u32::MAX - 1);
+        // Step 8: LLM call via `LlmProvider`. Credentials are stamped by
+        // the broker inside the provider impl (Task 3); this loop never
+        // sees a provider API key. `build_prompt` compacts inline, before
+        // this call, whenever the estimate crosses the threshold (spec §7).
+        let messages = build_prompt(
+            deps,
+            ctx,
+            &mut ctxw,
+            deps.context_window_tokens,
+            hook_mark,
+            &injected_context,
+            &tool_defs,
+            system.as_deref(),
+            current_message_id,
+            &prompt_images,
+            &native_documents,
+            turn_rich.model_images(),
+            turn_rich.model_documents(),
+            &held_rows,
+        )
+        .await?;
+        let req = CompletionRequest {
+            model: deps.model.clone(),
+            system: system.clone(),
+            messages,
+            tools: tool_defs.clone(),
+            max_tokens: deps.max_output_tokens,
+        };
+        let mut stream = deps.llm.complete(req).await?;
+        trail.metrics().begin_call();
+        // Folds this call's usage into the turn totals when it drops, however the call ends (spec 4.7).
+        let mut call_usage = metrics::CallUsage::new(&trail.metrics);
+
+        let mut turn_text = String::new();
+        let mut tool_calls: Vec<(String, String, serde_json::Value)> = Vec::new();
+        // The provider's own count of this call's prompt size (spec §7 step
+        // 4) -- `None` if the provider sent no `Usage` event (a malformed
+        // usage block, per T2), in which case `append_message` below stores
+        // `NULL` and the next `estimate` falls back to chars/4 for this row.
+        let mut measured: Option<i32> = None;
+        let mut stop_reason: Option<String> = None;
+        while let Some(event) = stream.next().await {
+            match event? {
+                StreamEvent::TextDelta(delta) => {
+                    turn_text.push_str(&delta);
+                    // A covered turn streams nothing: the verdict comes first (spec 4.2).
+                    if !covered {
+                        deps.outbound.send_chunk(&ctx.turn_id.0, &delta).await?;
+                    }
+                }
+                StreamEvent::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                } => {
+                    tool_calls.push((id, name, arguments));
+                }
+                StreamEvent::End { stop_reason: reason } => {
+                    stop_reason = Some(reason);
+                }
+                StreamEvent::Usage {
+                    input_tokens,
+                    output_tokens,
+                } => {
+                    // Saturating, not wrapping: `prompt_tokens` is `i32` in
+                    // the store (spec T1), and a `u32` input_tokens count
+                    // above `i32::MAX` must clamp rather than go negative.
+                    measured = Some(i32::try_from(input_tokens).unwrap_or(i32::MAX));
+                    call_usage.set(input_tokens, output_tokens);
+                }
+            }
+        }
+        drop(call_usage);
+        if is_output_truncation(stop_reason.as_deref()) {
+            // B4: EVERY tool call of this response is dropped, complete or not (a cut block whose JSON happens to parse is
+            // indistinguishable from a whole one). Clearing BEFORE `assistant_blocks` is built means the stored row, the in-memory tail
+            // and a covered turn's `full_content` carry no `tool_use`, and the existing empty-`tool_calls` branches end the turn.
+            tool_calls.clear();
+            // The marker joins the turn text BEFORE `final_text` and any reply guard see it; an uncovered turn also streams it.
+            turn_text.push_str(OUTPUT_LIMIT_MARKER);
+            if !covered {
+                deps.outbound.send_chunk(&ctx.turn_id.0, OUTPUT_LIMIT_MARKER).await?;
+            }
+            OUTPUT_LIMIT_TRUNCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::warn!(
+                turn_id = %ctx.turn_id.0, limit = deps.max_output_tokens,
+                "model reply cut off at the output limit; tool calls of this response dropped"
+            );
+        }
+        final_text.push_str(&turn_text);
+
+        // Anthropic's real content-block array for an assistant turn (Task
+        // 10 fix, same reasoning as the user message above): a `text`
+        // block (only if the model actually said something) followed by
+        // one `tool_use` block per call, never the ad-hoc
+        // `{"text":..., "tool_calls":[...]}` object this used to build --
+        // that shape is not valid `content` for a `role: "assistant"`
+        // message on the wire, and a real (or realistic fake) provider
+        // reading this back as history would see no text and no tool use
+        // at all.
+        let mut assistant_blocks: Vec<serde_json::Value> = Vec::new();
+        if !turn_text.is_empty() {
+            assistant_blocks.push(serde_json::json!({"type": "text", "text": turn_text}));
+        }
+        for (id, name, args) in &tool_calls {
+            assistant_blocks.push(
+                serde_json::json!({"type": "tool_use", "id": id, "name": name, "input": args}),
+            );
+        }
+        let full_content = serde_json::json!(assistant_blocks);
+        if tool_calls.is_empty() {
+            if let Some(plan) = &reply_plan {
+                // The final response of a covered turn: the reply phase decides what is persisted and delivered (spec 4.3). This
+                // runs inside the body, so a cancel or the deadline drops it with no model text sent or stored.
+                return finish_covered_turn(
+                    deps,
+                    ctx,
+                    trail,
+                    plan,
+                    &held_rows,
+                    CoveredFinal {
+                        full_content,
+                        measured,
+                        final_text,
+                        rich: turn_rich,
+                        text: reply_text.clone(),
+                    },
+                )
+                .await;
+            }
+        }
+        // A covered iteration that produced text persists its tool_use blocks only; the full row is held until the verdict
+        // (spec 4.4). The in-memory tail keeps the FULL content, so the model's own context in the turn is unaffected.
+        let held_text = covered && !turn_text.is_empty();
+        let stored_content = if held_text {
+            held::tool_use_only(&full_content)
+        } else {
+            full_content.clone()
+        };
+        let assistant_id = append_message(
+            &deps.pool,
+            ctx.conversation,
+            "assistant",
+            &stored_content,
+            measured,
+        )
+        .await?;
+        if held_text {
+            held_rows.push(assistant_id, full_content.clone());
+        }
+        // Pushed onto the in-memory tail with the row's real id and the
+        // measured usage that row was just persisted with -- `estimate`'s
+        // next call needs both: the id to know this row is a valid anchor
+        // (not measured against a now-stale, pre-compaction prompt), and
+        // the token count to use as that anchor.
+        trail.record(assistant_id);
+        ctxw.messages.push(StoredMessage {
+            id: assistant_id,
+            role: StoreRole::Assistant,
+            content: full_content,
+            prompt_tokens: measured,
+        });
+
+        if tool_calls.is_empty() {
+            return finish_turn(deps, ctx, assistant_id, final_text, turn_rich).await;
+        }
+
+        // Step 9: the calls of this reply in call order, as segments (docs/specs/2026-11-08-v2-parallel-tool-calls.md 7): a maximal run of
+        // opted-in calls is a parallel segment, every other call is a serial segment of one. `KUBECLAW_TURN_TOOL_CONCURRENCY=1` makes
+        // every segment serial.
+        let env = CallEnv {
+            deps,
+            ctx,
+            visible: &visible,
+            owned_blobs: &owned_blobs,
+            resolved: &resolved,
+            approvals: &approvals,
+            guard_authz: &guard_authz,
+            trail,
+            meta: tools::CallMeta { group_size: tool_calls.len() },
+            batch: batch_no,
+        };
+        let dispatched: Vec<std::sync::atomic::AtomicBool> =
+            tool_calls.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+        let concurrency = deps.turn_control.tool_concurrency();
+        let eligible = if concurrency > 1 {
+            schedule::eligibility(deps.jobs.as_ref(), &visible, tool_calls.iter().map(|(_, name, _)| name.as_str()))
+        } else {
+            vec![false; tool_calls.len()]
+        };
+        for segment in schedule::partition_segments(&eligible) {
+            let range = segment.start..segment.end;
+            // a run of one behaves serially (spec 7): it takes the plain serial path
+            let driven = if segment.parallel && range.len() > 1 {
+                drive_parallel_segment(env, &tool_calls, range, concurrency, &dispatched, &mut ctxw, &mut turn_rich, images_enabled).await
+            } else {
+                drive_serial_segment(env, &tool_calls, range, &dispatched, &mut ctxw, &mut turn_rich, images_enabled).await
+            };
+            if let Err((idx, error)) = driven {
+                return Err(end_batch_on_failure(env, &mut ctxw, &tool_calls, idx, error, &dispatched).await);
+            }
+        }
+    }
+
+    anyhow::bail!(
+        "turn exceeded the maximum of {MAX_TURN_ITERATIONS} LLM/tool round trips without completing"
+    )
+}
+
+/// A turn the policy layer declined to run (quota, anonymous, disabled principal), as opposed to one that broke.
+fn is_refusal(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<QuotaExceeded>().is_some()
+        || err.downcast_ref::<AnonymousQuotaDenied>().is_some()
+        || err.downcast_ref::<PrincipalDisabled>().is_some()
+        || err.downcast_ref::<hooks::GuardDenied>().is_some()
+}
+
+/// A guard ended the turn before the model ran: the vetoed text must not be handed to `on_turn_post` (spec 7.3).
+fn withholds_post_text(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<hooks::GuardDenied>().is_some()
+        || err
+            .downcast_ref::<hooks::HookFailed>()
+            .is_some_and(|h| h.guard)
+}
+
+/// The operator-facing cause of a refusal, for the log only (#151): the wire text stays the generic
+/// `ANONYMOUS_DENIED_MESSAGE` so it never reveals identity state, but an operator can tell "no `llm_turn` bucket exists
+/// for this anonymous sender" from a disabled principal, which share that text.
+pub const ANONYMOUS_NO_BUCKET_REASON: &str = "anonymous_no_bucket";
+
+fn refusal_reason(err: &anyhow::Error) -> Option<&'static str> {
+    err.downcast_ref::<AnonymousQuotaDenied>()
+        .map(|_| ANONYMOUS_NO_BUCKET_REASON)
+}
+
+/// (fix round 2, spec review round 2) The pure mapping from a
+/// `run_turn_body` error to what the channel is told -- factored out of
+/// `run_turn`'s `Err` branch below so every arm is directly unit-testable
+/// without driving a full turn end to end. That matters in particular for
+/// `AttachmentGone`: producing a real `BlobGone` requires racing a
+/// concurrent `sweep_orphaned_blobs` against `bind_attachments` (see that
+/// function's own doc comment in `kubeclaw_store::attachment`), and this
+/// task's constraints forbid adding a test-only seam to production code
+/// to force that race -- a unit test on this pure function is the only
+/// practical way to cover the arm at all.
+///
+/// Every named arm here is a type whose `Display` is safe to put on the
+/// wire (spec §7; `QuotaExceeded`'s own doc comment below states the
+/// general rule: user-actionable, no catalog/schema/infrastructure
+/// detail). Anything else stays `TURN_ERROR_MESSAGE` -- full detail goes
+/// to the log only, via `run_turn`'s `tracing::error!` immediately before
+/// this is called, never onto the wire.
+///
+/// The bare `kubeclaw_store::attachment::BlobGone` arm is defense in
+/// depth, not the primary path: production code never lets a raw
+/// `BlobGone` reach this function today -- `run_turn_body`'s
+/// attachment-append `.map_err` (`map_attachment_append_error`) already
+/// converts it to `AttachmentGone` before the `?` that propagates it here.
+/// Handled anyway so this function's own contract ("every attachment
+/// error gets a clear wire message, never `TURN_ERROR_MESSAGE`") holds
+/// regardless of which layer a `BlobGone` happens to surface at.
+fn wire_error_text(err: &anyhow::Error) -> String {
+    if let Some(q) = err.downcast_ref::<QuotaExceeded>() {
+        q.to_string()
+    } else if let Some(h) = err.downcast_ref::<hooks::HookFailed>() {
+        // #146: a fail-closed hook opted in to a user-visible message. Already sanitised and capped; the wire code
+        // stays `turn_error`. Third-party text: adapters must render it as plain text.
+        h.wire_text()
+    } else if let Some(d) = err.downcast_ref::<hooks::GuardDenied>() {
+        // A guard's deny: `<capability>: <sanitised message | "message declined">`, same plain-text rule as above.
+        d.wire_text()
+    } else if err.downcast_ref::<AnonymousQuotaDenied>().is_some() {
+        // fu-11: same distinguishability rule as `QuotaExceeded` above,
+        // for the anonymous fail-closed case specifically -- never a
+        // numeric retry-after that was never real.
+        AnonymousQuotaDenied.to_string()
+    } else if err.downcast_ref::<PrincipalDisabled>().is_some() {
+        // S3-T4: a disabled principal's own state, not an internal
+        // failure -- same distinguishability rule as the quota types.
+        PrincipalDisabled.to_string()
+    } else if err
+        .downcast_ref::<AudioTranscriptionUnavailable>()
+        .is_some()
+    {
+        // Fix round 1 (spec review finding #1): A10's exact wire text
+        // must reach the channel, same distinguishability rule as the
+        // quota types above -- it names no internal detail, only the
+        // caller's own missing capability.
+        AudioTranscriptionUnavailable.to_string()
+    } else if err
+        .downcast_ref::<DocumentExtractionUnavailable>()
+        .is_some()
+    {
+        // Static, actionable and free of user content: it names the missing opt-in filter, nothing else.
+        DocumentExtractionUnavailable.to_string()
+    } else if err.downcast_ref::<DocumentTooLargeForModel>().is_some() {
+        // Static, actionable, free of user content (no filename or size).
+        DocumentTooLargeForModel.to_string()
+    } else if err.downcast_ref::<AttachmentTooLargeUnhandled>().is_some() {
+        AttachmentTooLargeUnhandled.to_string()
+    } else if err.downcast_ref::<AttachmentsTooLarge>().is_some() {
+        AttachmentsTooLarge.to_string()
+    } else if err.downcast_ref::<AttachmentNotOwned>().is_some() {
+        // Fix round 1: A5's rejection, wire-safe and deliberately vague
+        // about which of "never uploaded" / "owned by another instance"
+        // it was -- the sha256 itself stays in the log line at the
+        // rejection site, never echoed here.
+        AttachmentNotOwned.to_string()
+    } else if err.downcast_ref::<AttachmentGone>().is_some() {
+        // Fix round 1: `BlobGone`, translated at the raise site -- same
+        // reasoning as `AttachmentNotOwned` above.
+        AttachmentGone.to_string()
+    } else if err
+        .downcast_ref::<kubeclaw_store::attachment::BlobGone>()
+        .is_some()
+    {
+        // Fix round 2: defense in depth -- see this function's own doc
+        // comment. Same wire text as `AttachmentGone`, never the sha256
+        // `BlobGone` itself carries.
+        AttachmentGone.to_string()
+    } else {
+        TURN_ERROR_MESSAGE.to_string()
+    }
+}
+
+/// The single entry point both inbound and originated turns converge on
+/// (architecture §7 step 4 onward). `ctx.conversation` is already loaded --
+/// this function realises steps 5-10 only; step 4 (load-or-create for an
+/// inbound turn, load-or-deny for an originated one) is the caller's job,
+/// because the two entry points resolve it differently (M2a spec §6.2).
+///
+/// Guarantees a terminal `OutboundEnd` on every exit path, success or
+/// failure (architecture §7.2: "a turn error to the channel", not silence).
+/// `run_turn_body` propagates every fallible step via `?`; this function is
+/// the one and only place that converts its `Result` into what the channel
+/// is told, so no future error path inside the body can bypass it.
+///
+/// Returns the terminal message's `RouteOutcome` (Task 10 fix) -- on
+/// *either* branch below, success or a turn error, since `fire_one` needs
+/// to know whether a failed turn's error message actually reached the
+/// channel just as much as it needs to know that for a successful one. A
+/// schedule that wedges on its first failed turn is the same bug in a
+/// different coat.
+pub async fn run_turn(
+    deps: &TurnDeps,
+    ctx: TurnContext,
+    user_message: Option<String>,
+    attachments: Vec<AttachmentRef>,
+) -> anyhow::Result<RouteOutcome> {
+    run_turn_inner(deps, ctx, user_message, attachments, Vec::new(), None).await
+}
+
+/// A background task's follow-up turn (G5b): `run_turn` with NO user message and the task's synthetic
+/// `tool_use`/`tool_result` pair injected where a user message would go (one pair per entry; an ungrouped task is a Vec of one). Everything else -- the quota
+/// check, the single end path, the G5a cancel and deadline race, the hooks -- is the ordinary turn.
+pub async fn run_followup_turn(
+    deps: &TurnDeps,
+    ctx: TurnContext,
+    injections: Vec<TaskInjection>,
+) -> anyhow::Result<RouteOutcome> {
+    run_turn_inner(deps, ctx, None, Vec::new(), injections, None).await
+}
+
+/// What marks a follow-up as a task GROUP's (docs/specs/2026-10-30-v2-task-join.md 4.5, 4.6): the group the members flip with and the
+/// header line of the first `tool_result` (built by the delivery pass: it knows the included count, the group's size and the
+/// cancelled ids).
+#[derive(Debug, Clone)]
+pub struct GroupInjection {
+    pub group_id: uuid::Uuid,
+    pub header: String,
+}
+
+/// A task GROUP's follow-up turn: ONE assistant message with one `tool_use` per member and one result row per member, flipped
+/// together in one transaction. `injections` are the included members in creation order, normally `lazy_raw` metadata injections.
+pub async fn run_group_followup_turn(
+    deps: &TurnDeps,
+    ctx: TurnContext,
+    group: GroupInjection,
+    injections: Vec<TaskInjection>,
+) -> anyhow::Result<RouteOutcome> {
+    run_turn_inner(deps, ctx, None, Vec::new(), injections, Some(group)).await
+}
+
+/// The `(outcome, refusal reason)` of an ending, for the "turn finished" log and `on_turn_post`.
+fn ending_outcome(ending: &Ending) -> (&'static str, Option<&'static str>) {
+    match ending {
+        Ending::Finished(Ok(_)) => ("completed", None),
+        Ending::Finished(Err(e)) if is_refusal(e) => ("refused", refusal_reason(e)),
+        Ending::Finished(Err(_)) => ("failed", None),
+        Ending::Interrupted(Interrupt::Cancelled(_)) => ("cancelled", None),
+        Ending::Interrupted(Interrupt::TimedOut) => ("failed", None),
+    }
+}
+
+async fn run_turn_inner(
+    deps: &TurnDeps,
+    ctx: TurnContext,
+    user_message: Option<String>,
+    attachments: Vec<AttachmentRef>,
+    injections: Vec<TaskInjection>,
+    group: Option<GroupInjection>,
+) -> anyhow::Result<RouteOutcome> {
+    // Issue #71 (Decision 19): one info line at start and one at end; ids only, never a token, name or text.
+    let started = std::time::Instant::now();
+    let log_finished = |outcome: &'static str, reason: Option<&'static str>| {
+        tracing::info!(
+            turn_id = %ctx.turn_id.0, instance_id = %ctx.channel_instance, principal_id = %ctx.principal.0,
+            outcome, reason, duration_ms = started.elapsed().as_millis() as u64,
+            "turn finished"
+        );
+    };
+    tracing::info!(
+        turn_id = %ctx.turn_id.0, instance_id = %ctx.channel_instance, principal_id = %ctx.principal.0,
+        "turn started"
+    );
+    // Spec §4.7: the turn is LIVE from here until `on_turn_post` returns
+    // (the guard drops at function end -- every exit path, incl. panic).
+    // A duplicate id (a bug upstream) is REFUSED: the gateway's liveness check is
+    // keyed by turn id alone, so a second run under the same id would pass it and
+    // spend the first turn's budget. No LLM/tool/hook work, no tokens minted; the
+    // channel still gets its terminal message, with the fixed generic error.
+    let _live = match deps.live_turns.register(&ctx.turn_id.0) {
+        Ok(g) => g,
+        Err(_) => {
+            tracing::error!(turn_id = %ctx.turn_id.0, "turn refused: its id is already live");
+            log_finished("refused", None);
+            return deps
+                .outbound
+                .send_end(
+                    &ctx.turn_id.0,
+                    "",
+                    Some(TURN_ERROR_MESSAGE.to_string()),
+                    OutboundRich::default(),
+                )
+                .await;
+        }
+    };
+
+    // No `?` anywhere in this match -- captured in `outcome` rather than
+    // returned directly -- so step 10's `on_turn_post` below always runs
+    // after `send_end`, on every exit path, and can never be skipped by a
+    // future edit adding an early return here.
+    // Spec §4.4: race the body against the cancel token and the deadline. `body` and
+    // everything it owns (tool Jobs, capability HTTP calls, the LLM stream) is DROPPED when
+    // this block ends, BEFORE the cleanup below runs.
+    let cancel = deps.turn_control.running_token(&ctx.turn_id.0);
+    let trail = TurnTrail::default();
+    // The same text `on_turn_pre` gets (none for a task result); cloned before `user_message` moves into the body.
+    let post_text = match ctx.kind {
+        TurnKind::TaskResult => None,
+        _ => user_message.clone(),
+    };
+    let raced = std::panic::AssertUnwindSafe(async {
+        let body = run_turn_body(deps, &ctx, user_message, attachments, &trail, injections, group);
+        tokio::pin!(body);
+        let cancelled = async {
+            match &cancel {
+                Some(token) => token.cancelled().await,
+                // No slot (a direct `run_turn` call): nothing can cancel this turn.
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(cancelled);
+        let deadline = tokio::time::sleep(deps.turn_control.max_turn());
+        tokio::pin!(deadline);
+        tokio::select! {
+            biased;
+            r = &mut body => Step::Finished(r),
+            _ = &mut cancelled => Step::Cancelled,
+            _ = &mut deadline => Step::TimedOut,
+        }
+    })
+    .catch_unwind()
+    .await;
+    // A body PANIC (not a cancel) may have persisted an assistant `tool_use` with no result (the
+    // follow-up #18 wedge): close this turn's own rows from the database, then let the panic
+    // continue to the channel's recovery handler (spec §14 C3). The body future is already dropped.
+    let step = match raced {
+        Ok(step) => step,
+        Err(panic) => {
+            log_finished("failed", None);
+            if let Err(e) =
+                reconcile_unanswered_tool_uses(&deps.pool, ctx.conversation, &trail.rows()).await
+            {
+                tracing::error!(
+                    error = ?e, turn_id = %ctx.turn_id.0,
+                    "turn panicked: reconciling unanswered tool_use rows failed"
+                );
+            }
+            std::panic::resume_unwind(panic)
+        }
+    };
+    // One point decides cancel-vs-completion (spec R7): marks the turn ending and reports a
+    // cancel that was recorded before this call.
+    let decision = deps.turn_control.begin_end(&ctx.turn_id.0);
+    let ending = resolve_end(step, decision);
+    let (end_outcome, reason) = ending_outcome(&ending);
+    log_finished(end_outcome, reason);
+    // The final assistant text, for an opted-in `on_turn_post`: present iff the turn completed.
+    let post_reply = match &ending {
+        Ending::Finished(Ok(out)) => Some(out.text.clone()),
+        _ => None,
+    };
+    // A guard that ended the turn before the model ran also keeps the vetoed text from `on_turn_post` (spec 7.3).
+    let withhold_post = matches!(&ending, Ending::Finished(Err(e)) if withholds_post_text(e));
+    let post_text = if withhold_post { None } else { post_text };
+    // typing=false goes out BEFORE the terminal message, on every ending (completed, failed, cancelled, timed out). A panic
+    // never reaches here: the guard's Drop sends it while the panic unwinds.
+    if let Some(p) = trail.take_presence() {
+        p.finish().await;
+    }
+    let outcome = match ending {
+        Ending::Finished(Ok(out)) => {
+            // Attached here, not inside `TurnOutput`: a covered turn's Replaced / Withheld verdicts drop staged rich content but
+            // keep the platform's classification of what failed (spec 4.4, 4.12).
+            let rich = OutboundRich { tool_failures: trail.failures(), ..out.rich };
+            deps.outbound.send_end(&ctx.turn_id.0, &out.text, None, rich).await
+        }
+        Ending::Finished(Err(e)) => {
+            // Never relay `e`'s text to the channel (unchanged rule): full detail to the log,
+            // a fixed generic message on the wire, chosen by the pure `wire_error_text`.
+            tracing::error!(error = %e, reason = refusal_reason(&e), turn_id = %ctx.turn_id.0, "run_turn_body failed");
+            let wire = wire_error_text(&e);
+            deps.outbound
+                .send_end(
+                    &ctx.turn_id.0,
+                    "",
+                    Some(wire),
+                    OutboundRich { tool_failures: trail.failures(), ..Default::default() },
+                )
+                .await
+        }
+        Ending::Interrupted(why) => end_interrupted(deps, &ctx, why, &trail).await,
+    };
+
+    // Step 10: on_turn_post, after send_end, never before. Its result cannot change what the turn reported; the only thing read from
+    // it is an optional `_meta["kubeclaw/notice"]`, which is buffered with the tool-result notices and queued for the user below
+    // (docs/specs/2026-10-30-v2-hook-notices.md 4.5). This runs on EVERY ending path (completed, errored, cancelled, timed out,
+    // guard-refused, reply denied or replaced), so each of them delivers its notices.
+    match hooks::run_turn_post_hooks(
+        deps,
+        &ctx,
+        hooks::turn_post_args(ctx.kind, end_outcome),
+        post_text,
+        post_reply,
+        Some(trail.metadata()),
+    )
+    .await
+    {
+        Ok(records) => trail.add_notices(hooks::notices_from(&records, hooks::HookKind::OnTurnPost), notice::POST_POS),
+        Err(e) => tracing::warn!(error = %e, turn_id = %ctx.turn_id.0, "on_turn_post hook failed"),
+    }
+    notice::enqueue_buffered(deps, &ctx, &trail.notices).await;
+
+    outcome
+}
+
+/// The single cleanup for a turn whose body was dropped (spec §4.4), in this order: close the
+/// history, send exactly ONE coded End (never rich content, but the failures recorded before the stop), audit. `on_turn_post` runs in
+/// `run_turn` afterwards, as after any End.
+async fn end_interrupted(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    why: Interrupt,
+    trail: &TurnTrail,
+) -> anyhow::Result<RouteOutcome> {
+    // (1) A persisted assistant `tool_use` with no `tool_result` would wedge the
+    // conversation (follow-up #18): the Anthropic API rejects it forever.
+    match reconcile_unanswered_tool_uses(&deps.pool, ctx.conversation, &trail.rows()).await {
+        Ok(n) => tracing::info!(
+            turn_id = %ctx.turn_id.0, synthetic_results = n,
+            "turn interrupted: history reconciled"
+        ),
+        Err(e) => tracing::error!(
+            error = ?e, turn_id = %ctx.turn_id.0,
+            "turn interrupted: reconciling unanswered tool_use rows failed"
+        ),
+    }
+    // (2) Exactly one End. No rich storage ran for this turn (it lives in the dropped body).
+    let (code, message) = match &why {
+        Interrupt::Cancelled(_) => (TURN_CANCELLED_CODE, TURN_CANCELLED_MESSAGE),
+        Interrupt::TimedOut => (TURN_TIMED_OUT_CODE, TURN_TIMED_OUT_MESSAGE),
+    };
+    let outcome = deps
+        .outbound
+        .send_end_coded_with_failures(&ctx.turn_id.0, code, message, trail.failures())
+        .await;
+    // (3) Audit (spec R8): a cancel names its canceller; a deadline stop is a warn line.
+    match &why {
+        Interrupt::Cancelled(Some(by)) => audit_turn_cancel(&deps.pool, &ctx.turn_id.0, by).await,
+        Interrupt::Cancelled(None) => tracing::warn!(
+            turn_id = %ctx.turn_id.0,
+            "turn cancelled with no recorded canceller"
+        ),
+        Interrupt::TimedOut => tracing::warn!(
+            turn_id = %ctx.turn_id.0,
+            max_seconds = deps.turn_control.max_turn().as_secs(),
+            "turn exceeded its deadline and was stopped"
+        ),
+    }
+    outcome
+}
+
+/// Assistant rows of `messages` with at least one `tool_use` that no later `tool` row answers.
+fn assistant_rows_with_unanswered_tool_use(messages: &[StoredMessage]) -> Vec<i64> {
+    messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == StoreRole::Assistant)
+        .filter(|(pos, m)| {
+            let answered: HashSet<&str> = messages[pos + 1..]
+                .iter()
+                .filter(|x| x.role == StoreRole::Tool)
+                .filter_map(|x| context::tool_result_id(&x.content))
+                .collect();
+            context::tool_use_ids(&m.content)
+                .into_iter()
+                .any(|id| !answered.contains(id))
+        })
+        .map(|(_, m)| m.id)
+        .collect()
+}
+
+/// Defence in depth for the dropped-INSERT window (spec risk 172): an assistant row whose INSERT
+/// was dropped in flight but committed anyway is in no turn's `TurnTrail`, so neither cleanup path
+/// reconciled it and every later prompt would carry an orphan `tool_use` (the follow-up #18 wedge).
+/// At the start of a turn the slot guarantees no other turn runs on this conversation, so every
+/// unanswered `tool_use` in the loaded history belongs to a dead turn: close it (persisted,
+/// idempotent, in `tool_use` order). Best-effort: a failure is logged and the turn proceeds
+/// exactly as it would have before.
+async fn close_orphan_tool_uses(deps: &TurnDeps, ctx: &TurnContext) {
+    let loaded = match load_context(&deps.pool, ctx.conversation).await {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!(error = ?e, turn_id = %ctx.turn_id.0, "checking history for orphan tool_use rows failed");
+            return;
+        }
+    };
+    let rows = assistant_rows_with_unanswered_tool_use(&loaded.messages);
+    if rows.is_empty() {
+        return;
+    }
+    match reconcile_unanswered_tool_uses(&deps.pool, ctx.conversation, &rows).await {
+        Ok(n) => tracing::warn!(
+            turn_id = %ctx.turn_id.0, assistant_rows = rows.len(), synthetic_results = n,
+            "closed orphan tool_use rows left by an earlier turn"
+        ),
+        Err(e) => tracing::error!(
+            error = ?e, turn_id = %ctx.turn_id.0,
+            "closing orphan tool_use rows left by an earlier turn failed"
+        ),
+    }
+}
+
+/// Closes the history of an interrupted turn (spec §4.4): for each of the turn's OWN assistant
+/// rows (`assistant_rows`, the ids it persisted; another turn's rows are never touched), every
+/// `tool_use` id not answered by a later `tool` row gets a synthetic erroring `tool_result`, in
+/// `tool_use` order. It reads the database, never the dropped body's memory, so it is correct
+/// however far the body got and idempotent. Each synthetic row is a single
+/// `INSERT .. WHERE NOT EXISTS` (a real result committed since the read is never doubled). Returns
+/// how many rows it wrote; a failed READ is an `Err`, never `Ok(0)`. A failed single write is
+/// logged and the rest still run. Residual window (spec risk): a body INSERT dropped in flight
+/// that commits only after this statement's snapshot still doubles.
+#[doc(hidden)]
+pub async fn reconcile_unanswered_tool_uses(
+    pool: &sqlx::PgPool,
+    conversation: ConversationId,
+    assistant_rows: &[i64],
+) -> anyhow::Result<usize> {
+    let loaded = load_context(pool, conversation).await?;
+    let mut written = 0;
+    for row in assistant_rows {
+        let Some(pos) = loaded.messages.iter().position(|m| m.id == *row) else {
+            continue;
+        };
+        let wanted: Vec<String> = context::tool_use_ids(&loaded.messages[pos].content)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let answered: HashSet<String> = loaded.messages[pos + 1..]
+            .iter()
+            .filter(|m| m.role == StoreRole::Tool)
+            .filter_map(|m| context::tool_result_id(&m.content).map(str::to_string))
+            .collect();
+        for id in wanted.iter().filter(|id| !answered.contains(*id)) {
+            let content =
+                serde_json::json!([tool_result_block(id, TOOL_CALL_INTERRUPTED_MESSAGE, true)]);
+            let res = sqlx::query(
+                "INSERT INTO message (conversation_id, role, content) \
+                 SELECT $1, 'tool', $2 WHERE NOT EXISTS ( \
+                   SELECT 1 FROM message WHERE conversation_id = $1 AND role = 'tool' \
+                     AND content->0->>'tool_use_id' = $3 AND id > $4)",
+            )
+            .bind(conversation.0)
+            .bind(&content)
+            .bind(id)
+            .bind(row)
+            .execute(pool)
+            .await;
+            match res {
+                Ok(r) => written += r.rows_affected() as usize,
+                Err(e) => tracing::error!(
+                    error = ?e, tool_use_id = %id,
+                    "persisting a synthetic interrupted tool_result failed"
+                ),
+            }
+        }
+    }
+    Ok(written)
+}
+
+/// The fixed, generic message `run_turn` puts on the wire for every
+/// `run_turn_body` error, in place of the error's own text -- same rule
+/// `channel::mod`'s identity/conversation failure paths and
+/// `broker::proxy`'s `opaque_error` already enforce. `pub` so tests can
+/// assert against this exact string rather than duplicating the literal.
+/// A quota denial, as a distinct type so `run_turn` can tell it apart from
+/// an internal failure without string-matching an error message.
+///
+/// Spec §7 requires quota denials be distinguishable on the wire. They were
+/// not: every `run_turn_body` error collapsed into `TURN_ERROR_MESSAGE`, so
+/// an operator who enabled anonymous access but forgot to provision a bucket
+/// saw exactly what a database outage produces. That makes a correctly
+/// denied turn look like a broken one, and sends them debugging the wrong
+/// thing.
+///
+/// Unlike the internal errors `TURN_ERROR_MESSAGE` exists to withhold, this
+/// one is safe to surface: it describes the caller's own quota state and
+/// leaks no catalog, schema or infrastructure detail.
+#[derive(Debug)]
+pub struct QuotaExceeded {
+    pub retry_after_secs: u64,
+}
+
+impl std::fmt::Display for QuotaExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "quota exceeded; retry after {}s", self.retry_after_secs)
+    }
+}
+
+impl std::error::Error for QuotaExceeded {}
+
+/// (fu-11, review follow-up) The anonymous-fail-closed quota denial
+/// (`quota::QuotaDecision::AnonymousDenied`), as its own type -- sibling to
+/// `QuotaExceeded` above, never folded into it. There is no
+/// `retry_after_secs` to carry: this principal was never going to be
+/// allowed regardless of how long it waited, so a caller must never
+/// render a numeric wait for it (the bug this follow-up fixes: rendering
+/// it as `QuotaExceeded { retry_after_secs: u64::MAX }` produced "retry
+/// after 18446744073709551615s").
+#[derive(Debug)]
+pub struct AnonymousQuotaDenied;
+
+impl std::fmt::Display for AnonymousQuotaDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", quota::ANONYMOUS_DENIED_MESSAGE)
+    }
+}
+
+impl std::error::Error for AnonymousQuotaDenied {}
+
+/// (fix round 1, spec review finding #1) A10's exact wire text (spec
+/// `docs/specs/2026-09-27-v2-attachments.md` A10) must reach the channel
+/// verbatim, not collapse into `TURN_ERROR_MESSAGE` -- same
+/// distinguishability rule `QuotaExceeded` already established for a
+/// caller-actionable, non-leaking condition. Raised in place of the bare
+/// `anyhow::bail!` this type replaces at the audio-no-hook check
+/// (`run_turn_body`, A10).
+#[derive(Debug)]
+pub struct AudioTranscriptionUnavailable;
+
+impl std::fmt::Display for AudioTranscriptionUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "audio attachments need a transcription capability; none is enabled"
+        )
+    }
+}
+
+impl std::error::Error for AudioTranscriptionUnavailable {}
+
+/// G5a (spec 6.2): a message carried a document attachment and no hook handled it. The text is static and names what to fix (the
+/// opt-in `mime` filter); it echoes no filename, MIME or capability. Raised in `run_turn_body` after the audio check and before
+/// the user row is persisted.
+#[derive(Debug)]
+pub struct DocumentExtractionUnavailable;
+
+impl std::fmt::Display for DocumentExtractionUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "document attachments need a capability whose on_attachment mime filter covers them; none is enabled"
+        )
+    }
+}
+
+impl std::error::Error for DocumentExtractionUnavailable {}
+
+/// G5a follow-up (spec 5.2): the documents this message would send natively exceed the budget. Static text, no filename or
+/// size. Raised in step 7 after the coverage and native marking, before the user row is persisted.
+#[derive(Debug)]
+pub struct DocumentTooLargeForModel;
+
+impl std::fmt::Display for DocumentTooLargeForModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the documents in this message are too large for the model to read directly; send a smaller document, or ask the \
+             operator to enable a capability that extracts them"
+        )
+    }
+}
+
+impl std::error::Error for DocumentTooLargeForModel {}
+
+/// C7 layer 2: a large attachment (above 5 MiB) that no `on_attachment` hook which received it covered (non-blank text) or consumed.
+/// The model never sees a large item's bytes and nothing else can process it, so the message is refused before it is persisted.
+/// Static, actionable and free of user content: no filename, no size.
+#[derive(Debug)]
+pub struct AttachmentTooLargeUnhandled;
+
+impl std::fmt::Display for AttachmentTooLargeUnhandled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "This file is too large to process here.")
+    }
+}
+
+impl std::error::Error for AttachmentTooLargeUnhandled {}
+
+/// G5a follow-up (spec 6.1): an `on_attachment` capability's payload exceeded `hooks::MAX_INLINE_CONTENT_BYTES`. `on_attachment`
+/// is always fail-closed, so this covers every kind. The capability name, hook spelling and byte count go to the log
+/// (`run_phase`), never the wire.
+#[derive(Debug)]
+pub struct AttachmentsTooLarge;
+
+impl std::fmt::Display for AttachmentsTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the attachments in this message are too large to send to a capability together; send them in separate messages"
+        )
+    }
+}
+
+impl std::error::Error for AttachmentsTooLarge {}
+
+/// (fix round 1) A5's ownership rejection, as its own type -- the channel
+/// gets a clear, actionable message instead of `TURN_ERROR_MESSAGE`, never
+/// the attacker-supplied sha256 itself (that stays in the `tracing::warn!`
+/// line at the rejection site, Debug-escaped, per `channel_instance =
+/// ?ctx.channel_instance, sha256 = ?sha256`). Deliberately vague about
+/// WHY -- "not found" covers both "never uploaded" and "uploaded by a
+/// different instance" -- the wire is not the place to teach a prober
+/// which case it hit.
+#[derive(Debug)]
+pub struct AttachmentNotOwned;
+
+impl std::fmt::Display for AttachmentNotOwned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "attachment not found for this channel")
+    }
+}
+
+impl std::error::Error for AttachmentNotOwned {}
+
+/// (fix round 1) `kubeclaw_store::attachment::BlobGone`, translated to a
+/// wire-safe, user-actionable message at the point it is caught -- sibling
+/// to `AttachmentNotOwned` above, same reasoning: never echoes the sha256
+/// on the wire (it is logged separately, Debug-escaped, at the catch
+/// site).
+#[derive(Debug)]
+pub struct AttachmentGone;
+
+impl std::fmt::Display for AttachmentGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "attachment no longer available; please re-upload")
+    }
+}
+
+impl std::error::Error for AttachmentGone {}
+
+/// (S3-T4) A turn for a principal whose `"user".status` is not `'active'`.
+/// Sibling to `AnonymousQuotaDenied` above -- same "not permitted" wording
+/// (`quota::ANONYMOUS_DENIED_MESSAGE`; a disabled account genuinely has no
+/// access, the same fact that message already states), its own type so
+/// `run_turn` can render it on the wire instead of collapsing it into
+/// `TURN_ERROR_MESSAGE`. This is the caller's own state, not an internal
+/// failure or a leak of anything sensitive: it says nothing `authenticated_
+/// principal`'s 401 for the same case doesn't already say on the admin
+/// surface.
+#[derive(Debug)]
+pub struct PrincipalDisabled;
+
+impl std::fmt::Display for PrincipalDisabled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", quota::ANONYMOUS_DENIED_MESSAGE)
+    }
+}
+
+impl std::error::Error for PrincipalDisabled {}
+
+/// The wire code every generic turn failure carries (`send_end`'s `error: Some(..)` renders it).
+pub const TURN_ERROR_CODE: &str = "turn_error";
+
+pub const TURN_ERROR_MESSAGE: &str = "an internal error occurred while processing this turn";
+
+/// What a task delivery adds to a follow-up turn (spec §9.3): the synthetic pair, persisted INSIDE the turn
+/// by `store::task::inject_result`, and the rich state (the user-audience blobs of the result) that the
+/// turn's own `finish_turn` stores and links to its final assistant message.
+pub struct TaskInjection {
+    pub task_id: kubeclaw_store::task::TaskId,
+    /// `toolu_task_<32 hex>`: the synthetic pair's tool_use id AND the guard's `kubeclaw/tool_use_id`.
+    pub tool_use_id: String,
+    /// `TaskRow.capability`: the guard's `tool`.
+    pub tool: String,
+    /// `task_header(..)` with the status already chosen; no result text.
+    pub header: String,
+    /// The RAW `{"content": [...], "isError": bool}`, moved out of the row, never copied.
+    pub raw: serde_json::Value,
+    /// True for a timed-out task: the core timeout text, never guarded.
+    pub core_text: bool,
+    /// The typed failure to report with this follow-up's End: `tool_timed_out` for a timed-out task, `tool_error` for a
+    /// failed job, `capability_error` for a failed capability task, none for a completed one
+    /// (docs/specs/2026-10-30-v2-typed-tool-failures.md 4.8).
+    pub failure: Option<failure::FailureCode>,
+    /// The task's finished output, read by `run_followup` (never by `build_injection`, which stays pure); `None` for every task
+    /// without one.
+    pub output: Option<OutputPreview>,
+    /// True for a group member whose content is NOT in `raw` (`raw` is `Value::Null`): the turn body loads it with
+    /// `task::load_result_content` one member at a time, so a group never holds more than one raw result.
+    pub lazy_raw: bool,
+    /// The stored `isError` of a `lazy_raw` result (known from the metadata read); unused otherwise.
+    pub raw_is_error: bool,
+    /// `Some(channel instance)` for a group Job member: the turn body loads its 5a output preview (`load_output_preview`).
+    pub lazy_output: Option<String>,
+}
+
+/// A task's finished output as the follow-up turn sees it (docs/specs/2026-10-30-v2-task-progress-and-output.md 4.7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputPreview {
+    pub sha256: String,
+    pub size: i64,
+    /// `att_` + 12 hex of `sha256`: what the model and a later tool address the file by.
+    pub handle: String,
+    /// The stored mime when allowed, else `application/octet-stream` (`task::delivery::output_mime`).
+    pub mime: String,
+    /// The first at most 16 000 characters; `None` = the blob could not be read (the task is delivered without its output).
+    pub text: Option<String>,
+    /// The task failed or timed out: the block and the attachment name say so.
+    pub failed: bool,
+}
+
+/// What `store::task::inject_result` must compare, clear and (when `bind`) bind for the output (spec 4.7 item 5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlipPlan {
+    pub sha256: String,
+    /// False under D15 (a guard withheld or replaced the Job's result) and for a missing blob.
+    pub bind: bool,
+}
+
+/// A `TaskInjection` after the guard's verdict: what `inject_result` persists and the rich state the turn keeps.
+pub struct FinishedInjection {
+    pub assistant_content: serde_json::Value,
+    pub tool_content: serde_json::Value,
+    pub rich: rich::TurnRichState,
+    pub output: Option<FlipPlan>,
+}
+
+/// What one member contributes to the follow-up: the persisted blocks and the output flip. The rich state is the turn's shared one.
+pub struct FinishedMember {
+    pub assistant_content: serde_json::Value,
+    pub tool_content: serde_json::Value,
+    pub output: Option<FlipPlan>,
+}
+
+/// One framed member waiting for the follow-up's single persist.
+struct FinishedMemberEntry {
+    task_id: kubeclaw_store::task::TaskId,
+    failure: Option<failure::FailureCode>,
+    tool: String,
+    member: FinishedMember,
+}
+
+/// The injection transaction (spec 4.6 item 5): an ungrouped task through `inject_result` (one pair), a group through
+/// `inject_group_results` (one assistant message, one Tool row per member, every member and the group flipped, the output blobs
+/// bound, all or nothing). `AlreadyHandled` has the two meanings of `inject_result`'s, for the whole group: this turn adds nothing,
+/// the caller re-reads and defers only what is still pending. Typed failures are recorded AFTER the commit, in member order.
+async fn persist_followup(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    trail: &TurnTrail,
+    group: Option<&GroupInjection>,
+    mut finished: Vec<FinishedMemberEntry>,
+) -> anyhow::Result<()> {
+    use kubeclaw_store::task::{InjectOutcome, OutputFlip};
+    let outcome = match group {
+        None => {
+            let f = finished.first().expect("one member");
+            let flip = f.member.output.as_ref().map(|p| OutputFlip { sha256: &p.sha256, bind: p.bind });
+            kubeclaw_store::task::inject_result(
+                &deps.pool,
+                f.task_id,
+                ctx.conversation,
+                &f.member.assistant_content,
+                &f.member.tool_content,
+                flip,
+            )
+            .await?
+        }
+        Some(g) => {
+            if let Some(first) = finished.first_mut() {
+                crate::task::delivery::prefix_group_header(&mut first.member.tool_content, &g.header);
+            }
+            let members: Vec<(kubeclaw_store::task::TaskId, Option<OutputFlip<'_>>)> = finished
+                .iter()
+                .map(|f| (f.task_id, f.member.output.as_ref().map(|p| OutputFlip { sha256: &p.sha256, bind: p.bind })))
+                .collect();
+            // Distinct shas of the members that bind, in creation order: identical bytes are one blob and one `ord`.
+            let mut bind_shas: Vec<String> = Vec::new();
+            for f in &finished {
+                if let Some(p) = f.member.output.as_ref().filter(|p| p.bind) {
+                    if !bind_shas.contains(&p.sha256) {
+                        bind_shas.push(p.sha256.clone());
+                    }
+                }
+            }
+            let assistant: Vec<serde_json::Value> = finished
+                .iter()
+                .flat_map(|f| f.member.assistant_content.as_array().cloned().unwrap_or_default())
+                .collect();
+            let tool_rows: Vec<serde_json::Value> = finished.iter().map(|f| f.member.tool_content.clone()).collect();
+            kubeclaw_store::task_group::inject_group_results(
+                &deps.pool,
+                g.group_id,
+                ctx.conversation,
+                &members,
+                &bind_shas,
+                &serde_json::Value::Array(assistant),
+                &tool_rows,
+            )
+            .await?
+        }
+    };
+    match outcome {
+        InjectOutcome::Injected { .. } => {
+            // Rides this follow-up's End, in member order, so the user is told even if the model's prose is silent.
+            for f in &finished {
+                if let Some(code) = f.failure {
+                    trail.record_failure(&f.tool, code);
+                }
+            }
+            Ok(())
+        }
+        InjectOutcome::AlreadyHandled => anyhow::bail!("task result already delivered"),
+    }
+}
+
+/// The assistant rows THIS turn persisted, so the interrupted-turn cleanup closes only its own
+/// `tool_use`s (never another turn's on the same conversation, e.g. a slot-less scheduled turn).
+#[derive(Default)]
+struct TurnTrail {
+    rows: std::sync::Mutex<Vec<i64>>,
+    presence: std::sync::Mutex<Option<presence::PresenceGuard>>,
+    /// Tool outcomes and usage for an opted-in `on_turn_post` (spec 4.6, 4.7). Outlives a dropped body.
+    metrics: std::sync::Mutex<metrics::TurnMetrics>,
+    /// The typed tool failures of this turn (capped log; outlives a dropped body).
+    failures: failure::FailureLog,
+    /// Hook notices read from `on_tool_result` and `on_turn_post` (docs/specs/2026-10-30-v2-hook-notices.md 4.5): first per (hook,
+    /// capability) wins; enqueued once, after `run_turn_post_hooks`. Outlives a dropped body.
+    notices: notice::NoticeBuffer,
+}
+
+impl TurnTrail {
+    fn drop_notices_after(&self, batch: u32, call: u32) {
+        self.notices.drop_after(batch, call);
+    }
+
+    fn add_notices(&self, notices: Vec<hooks::Notice>, pos: notice::NoticePos) {
+        for n in notices {
+            self.notices.add_at(n, pos);
+        }
+    }
+    fn record_failure(&self, tool: &str, code: failure::FailureCode) {
+        self.failures.record(tool, code);
+    }
+    fn failures(&self) -> Vec<kubeclaw_proto::channel::ToolFailure> {
+        self.failures.snapshot()
+    }
+    fn metrics(&self) -> std::sync::MutexGuard<'_, metrics::TurnMetrics> {
+        self.metrics.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    /// The `tools` / `usage` / `tools_truncated` members the opted-in `on_turn_post` rows get.
+    fn metadata(&self) -> serde_json::Value {
+        self.metrics().to_json()
+    }
+    fn set_presence(&self, g: Option<presence::PresenceGuard>) {
+        *self.presence.lock().unwrap_or_else(|p| p.into_inner()) = g;
+    }
+    fn take_presence(&self) -> Option<presence::PresenceGuard> {
+        self.presence
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+    }
+    fn record(&self, assistant_row: i64) {
+        self.rows
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(assistant_row);
+    }
+    fn rows(&self) -> Vec<i64> {
+        self.rows.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
+/// How `run_turn`'s race resolved (spec §4.4). The race is advisory: the registry decides
+/// (`TurnControl::begin_end`, spec R7).
+enum Step {
+    Finished(anyhow::Result<TurnOutput>),
+    Cancelled,
+    TimedOut,
+}
+
+/// How the turn ends once `begin_end` has been asked. Pure, so every combination is unit
+/// tested.
+enum Ending {
+    Interrupted(Interrupt),
+    Finished(anyhow::Result<TurnOutput>),
+}
+
+/// A cancel that was RECORDED before `begin_end` is always honoured, whichever arm won the
+/// race (the canceller was told "cancelled"); otherwise the arm decides.
+fn resolve_end(step: Step, decision: control::EndDecision) -> Ending {
+    match (decision, step) {
+        (control::EndDecision::Cancelled(by), _) => {
+            Ending::Interrupted(Interrupt::Cancelled(Some(by)))
+        }
+        (control::EndDecision::Natural, Step::Cancelled) => {
+            Ending::Interrupted(Interrupt::Cancelled(None))
+        }
+        (control::EndDecision::Natural, Step::TimedOut) => Ending::Interrupted(Interrupt::TimedOut),
+        (control::EndDecision::Natural, Step::Finished(r)) => Ending::Finished(r),
+    }
+}
+
+enum Interrupt {
+    /// `None`: the cancel arm fired but no canceller was recorded (cannot happen with a
+    /// real `TurnControl`; logged, never invented).
+    Cancelled(Option<control::Canceller>),
+    TimedOut,
+}
+
+/// Spec §5. Asserted against by name in tests, never by literal.
+pub const TURN_CANCELLED_CODE: &str = "turn_cancelled";
+pub const TURN_CANCELLED_MESSAGE: &str = "this turn was cancelled";
+pub const TURN_TIMED_OUT_CODE: &str = "turn_timed_out";
+pub const TURN_TIMED_OUT_MESSAGE: &str = "this turn exceeded its time limit and was stopped";
+/// The model-visible text of the synthetic `tool_result` a cancelled/timed-out turn
+/// persists for an unanswered `tool_use` (spec §4.4).
+pub const TOOL_CALL_INTERRUPTED_MESSAGE: &str =
+    "tool call interrupted before completing (the turn was cancelled or timed out)";
+
+/// One `authz_audit` row naming who cancelled a turn (spec R8). Best-effort: a failed
+/// insert is logged and never blocks the turn's End.
+pub async fn audit_turn_cancel(pool: &sqlx::PgPool, turn_id: &str, by: &control::Canceller) {
+    let verb = match by {
+        control::Canceller::Principal(_) | control::Canceller::Channel(_) => "invoke",
+        control::Canceller::Admin(_) => "admin",
+    };
+    let reason = match by {
+        control::Canceller::Channel(instance) => {
+            format!("turn cancelled by channel {instance} (conversation deleted)")
+        }
+        control::Canceller::Principal(p) | control::Canceller::Admin(p) => {
+            format!("turn cancelled by {} {}", by.kind(), p.0)
+        }
+    };
+    if let Err(e) = sqlx::query(
+        "INSERT INTO authz_audit (principal, resource, verb, verdict, reason, turn_id) \
+         VALUES ($1, $2, $3, 'allow', $4, $5)",
+    )
+    .bind(by.principal().map(|p| p.0))
+    .bind(format!("turn:{turn_id}"))
+    .bind(verb)
+    .bind(reason)
+    .bind(turn_id)
+    .execute(pool)
+    .await
+    {
+        tracing::error!(error = %e, turn_id = %turn_id, "writing the turn-cancel audit row failed");
+    }
+    tracing::info!(
+        turn_id = %turn_id, canceller = by.kind(), principal = ?by.principal().map(|p| p.0),
+        "turn cancelled"
+    );
+}
+
+#[cfg(test)]
+mod wire_error_tests {
+    use super::*;
+
+    /// A sha256 that must never appear in any wire-facing string this
+    /// module produces -- every attachment-related arm below is checked
+    /// against it, not just checked for the expected positive text.
+    const SHA: &str = "deadbeefcafef00d";
+
+    #[test]
+    fn quota_exceeded_carries_its_retry_after_onto_the_wire() {
+        let err: anyhow::Error = QuotaExceeded {
+            retry_after_secs: 42,
+        }
+        .into();
+        assert_eq!(wire_error_text(&err), "quota exceeded; retry after 42s");
+    }
+
+    #[test]
+    fn anonymous_quota_denied_uses_the_fixed_message_never_a_numeric_retry_after() {
+        let err: anyhow::Error = AnonymousQuotaDenied.into();
+        assert_eq!(wire_error_text(&err), quota::ANONYMOUS_DENIED_MESSAGE);
+    }
+
+    #[test]
+    fn only_the_anonymous_denial_carries_the_anonymous_no_bucket_reason() {
+        let anon: anyhow::Error = AnonymousQuotaDenied.into();
+        assert_eq!(refusal_reason(&anon), Some("anonymous_no_bucket"));
+        let disabled: anyhow::Error = PrincipalDisabled.into();
+        assert_eq!(refusal_reason(&disabled), None);
+        assert_eq!(refusal_reason(&anyhow::anyhow!("boom")), None);
+    }
+
+    #[test]
+    fn principal_disabled_uses_the_not_permitted_message_not_the_generic_error() {
+        let err: anyhow::Error = PrincipalDisabled.into();
+        assert_eq!(wire_error_text(&err), quota::ANONYMOUS_DENIED_MESSAGE);
+    }
+
+    #[test]
+    fn audio_transcription_unavailable_is_a10s_exact_text() {
+        let err: anyhow::Error = AudioTranscriptionUnavailable.into();
+        assert_eq!(
+            wire_error_text(&err),
+            "audio attachments need a transcription capability; none is enabled"
+        );
+    }
+
+    #[test]
+    fn document_extraction_unavailable_is_the_exact_static_text_and_not_a_refusal() {
+        let err: anyhow::Error = DocumentExtractionUnavailable.into();
+        assert_eq!(
+            wire_error_text(&err),
+            "document attachments need a capability whose on_attachment mime filter covers them; none is enabled"
+        );
+        assert!(!is_refusal(&err));
+        assert_ne!(
+            wire_error_text(&err),
+            AudioTranscriptionUnavailable.to_string()
+        );
+    }
+
+    #[test]
+    fn the_two_size_errors_are_their_exact_static_texts_and_not_refusals() {
+        let e: anyhow::Error = DocumentTooLargeForModel.into();
+        assert_eq!(
+            wire_error_text(&e),
+            "the documents in this message are too large for the model to read directly; send a smaller document, or ask the operator to enable a capability that extracts them"
+        );
+        assert!(!is_refusal(&e));
+        let e: anyhow::Error = AttachmentsTooLarge.into();
+        assert_eq!(
+            wire_error_text(&e),
+            "the attachments in this message are too large to send to a capability together; send them in separate messages"
+        );
+        assert!(!is_refusal(&e));
+        assert_ne!(
+            wire_error_text(&DocumentTooLargeForModel.into()),
+            DocumentExtractionUnavailable.to_string()
+        );
+    }
+
+    fn blob(mime: &str) -> kubeclaw_store::attachment::BlobRow {
+        kubeclaw_store::attachment::BlobRow {
+            channel_instance_id: "c".into(),
+            sha256: "0".repeat(64),
+            mime: mime.into(),
+            size: 3,
+        }
+    }
+
+    fn doc_rec(received: &[usize], text: &str) -> hooks::HookRecord {
+        hooks::HookRecord {
+            capability: "x".into(),
+            hook: "kubeclaw/on_attachment",
+            received_audio: false,
+            received: received.to_vec(),
+            content: if text.is_empty() {
+                serde_json::json!([])
+            } else {
+                serde_json::json!([{"type": "text", "text": text}])
+            },
+            meta: None,
+            outcome: hooks::HookOutcome::Ok,
+            on_error: kubeclaw_store::hook_config::OnError::Closed,
+            retain: false,
+        }
+    }
+
+    const DOCX: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+    #[test]
+    fn native_marking_skips_covered_documents_and_non_documents_and_keeps_index_order() {
+        let owned = [
+            blob("image/png"),
+            blob("application/pdf"),
+            blob("text/csv"),
+            blob("audio/wav"),
+        ];
+        let readable = |m: &str| m == "application/pdf" || m == "text/csv";
+        // Nothing covers: both documents are native, at their ORIGINAL indices.
+        assert_eq!(
+            native_document_indices(&owned, &[], readable).unwrap(),
+            vec![1, 2]
+        );
+        // A hook that received index 1 and answered covers it only.
+        let r = [doc_rec(&[1], "pdf text")];
+        assert_eq!(
+            native_document_indices(&owned, &r, readable).unwrap(),
+            vec![2]
+        );
+        // A blank answer does not cover.
+        let r = [doc_rec(&[1], "")];
+        assert_eq!(
+            native_document_indices(&owned, &r, readable).unwrap(),
+            vec![1, 2]
+        );
+    }
+
+    #[test]
+    fn a_kindless_legacy_blob_before_a_document_keeps_the_documents_owned_index() {
+        // Index 0 has no attachment kind (never sent to hooks); the document sits at index 1 of `owned`, the same index
+        // `attachment_descriptors` stamps, so a hook that received index 1 covers exactly it.
+        let owned = [
+            blob("application/x-legacy"),
+            blob("application/pdf"),
+            blob("text/csv"),
+        ];
+        let readable = |_: &str| true;
+        assert_eq!(
+            native_document_indices(&owned, &[], readable).unwrap(),
+            vec![1, 2]
+        );
+        let r = [doc_rec(&[1], "pdf text")];
+        assert_eq!(
+            native_document_indices(&owned, &r, readable).unwrap(),
+            vec![2]
+        );
+        // Index 0 is not a document, so a record naming only it covers nothing.
+        let r = [doc_rec(&[0], "x")];
+        assert_eq!(
+            native_document_indices(&owned, &r, readable).unwrap(),
+            vec![1, 2]
+        );
+    }
+
+    #[test]
+    fn an_unreadable_uncovered_document_refuses_even_when_another_is_covered() {
+        let owned = [blob("application/pdf"), blob(DOCX)];
+        let readable = |m: &str| m == "application/pdf";
+        let covered_pdf = [doc_rec(&[0], "pdf text")];
+        assert!(native_document_indices(&owned, &covered_pdf, readable).is_err());
+        // Once the docx is covered too, it passes and nothing is native.
+        let both = [doc_rec(&[0, 1], "text")];
+        assert_eq!(
+            native_document_indices(&owned, &both, readable).unwrap(),
+            Vec::<usize>::new()
+        );
+        // A provider that reads nothing refuses an uncovered PDF.
+        assert!(native_document_indices(&owned[..1], &[], |_| false).is_err());
+    }
+
+    #[test]
+    fn hook_failed_reaches_the_wire_as_capability_colon_message_only() {
+        let err: anyhow::Error = hooks::HookFailed::new(
+            "capability-echo".into(),
+            "file too big".into(),
+            "hook x on capability 'capability-echo' failed: isError".into(),
+        )
+        .into();
+        assert_eq!(wire_error_text(&err), "capability-echo: file too big");
+        assert!(!is_refusal(&err));
+    }
+
+    #[test]
+    fn guard_denied_reaches_the_wire_is_a_refusal_and_withholds_post_text() {
+        let denied: anyhow::Error =
+            hooks::GuardDenied::new("echo".into(), Some("not today".into())).into();
+        assert_eq!(wire_error_text(&denied), "echo: not today");
+        assert!(is_refusal(&denied));
+        assert_eq!(ending_outcome(&Ending::Finished(Err(denied))).0, "refused");
+        let denied: anyhow::Error = hooks::GuardDenied::new("echo".into(), None).into();
+        assert_eq!(wire_error_text(&denied), "echo: message declined");
+        assert!(withholds_post_text(&denied));
+
+        let failed = || -> anyhow::Error {
+            hooks::HookFailed::guard_unavailable("echo".into(), "timed out".into()).into()
+        };
+        assert_eq!(wire_error_text(&failed()), "echo: guard unavailable");
+        assert!(!is_refusal(&failed()));
+        assert_eq!(ending_outcome(&Ending::Finished(Err(failed()))).0, "failed");
+        assert!(withholds_post_text(&failed()));
+
+        // an on_attachment HookFailed is neither: its on_turn_post text is unchanged
+        let attach: anyhow::Error =
+            hooks::HookFailed::new("echo".into(), "bad audio".into(), "d".into()).into();
+        assert!(!withholds_post_text(&attach));
+        assert!(!withholds_post_text(&anyhow::anyhow!("boom")));
+    }
+
+    #[test]
+    fn attachment_not_owned_is_a5s_exact_text_and_never_contains_a_sha256() {
+        let err: anyhow::Error = AttachmentNotOwned.into();
+        let text = wire_error_text(&err);
+        assert_eq!(text, "attachment not found for this channel");
+        assert!(
+            !text.contains(SHA),
+            "the wire text must never echo a sha256: {text}"
+        );
+    }
+
+    #[test]
+    fn attachment_gone_is_the_reupload_text_and_never_contains_a_sha256() {
+        let err: anyhow::Error = AttachmentGone.into();
+        let text = wire_error_text(&err);
+        assert_eq!(text, "attachment no longer available; please re-upload");
+        assert!(
+            !text.contains(SHA),
+            "the wire text must never echo a sha256: {text}"
+        );
+    }
+
+    #[test]
+    fn a_bare_blob_gone_that_bypassed_the_map_err_conversion_still_gets_attachment_gones_text() {
+        // Defense in depth (see `wire_error_text`'s own doc comment): even
+        // if some future caller propagates a raw `BlobGone` without going
+        // through `map_attachment_append_error` first, the wire text must
+        // still be `AttachmentGone`'s, not `TURN_ERROR_MESSAGE`, and must
+        // never contain the sha256 `BlobGone` itself carries.
+        let err: anyhow::Error = kubeclaw_store::attachment::BlobGone(SHA.to_string()).into();
+        let text = wire_error_text(&err);
+        assert_eq!(text, AttachmentGone.to_string());
+        assert!(
+            !text.contains(SHA),
+            "the wire text must never echo a sha256: {text}"
+        );
+    }
+
+    #[test]
+    fn an_unrecognized_error_falls_back_to_the_generic_turn_error_message() {
+        let err = anyhow::anyhow!("some internal database failure with schema detail");
+        assert_eq!(wire_error_text(&err), TURN_ERROR_MESSAGE);
+    }
+
+    #[test]
+    fn map_attachment_append_error_converts_a_real_blob_gone_to_attachment_gone() {
+        // (fix round 2) Confirms the specific path the spec review round 2
+        // asked to be tested: `append_user_message_with_attachments`
+        // returning `BlobGone` is actually converted to `AttachmentGone`
+        // before it would ever reach `wire_error_text` above -- without
+        // needing to force the real sweep/bind race that produces
+        // `BlobGone` end to end.
+        let blob_gone: anyhow::Error = kubeclaw_store::attachment::BlobGone(SHA.to_string()).into();
+        let mapped = map_attachment_append_error(blob_gone);
+        assert!(
+            mapped.downcast_ref::<AttachmentGone>().is_some(),
+            "a BlobGone must be converted to AttachmentGone: {mapped}"
+        );
+        assert!(
+            mapped
+                .downcast_ref::<kubeclaw_store::attachment::BlobGone>()
+                .is_none(),
+            "the original BlobGone must not still be reachable by downcast after conversion"
+        );
+    }
+
+    #[test]
+    fn map_attachment_append_error_leaves_every_other_error_untouched() {
+        // Positive control for the test above: the conversion is
+        // SPECIFIC to `BlobGone`, not a blanket rewrite of every error
+        // this call site can produce.
+        let other = anyhow::anyhow!("some unrelated database failure");
+        let other_text = other.to_string();
+        let mapped = map_attachment_append_error(other);
+        assert_eq!(mapped.to_string(), other_text);
+        assert!(mapped.downcast_ref::<AttachmentGone>().is_none());
+    }
+}
+
+#[cfg(test)]
+mod truncation_marker_tests {
+    use super::apply_truncation_marker;
+    use serde_json::json;
+
+    fn meta(v: serde_json::Value) -> serde_json::Value {
+        json!({ "kubeclaw/truncated": v })
+    }
+    fn ok() -> serde_json::Value {
+        json!({"content": [{"type": "text", "text": "abc"}], "isError": false})
+    }
+
+    #[test]
+    fn a_valid_marker_appends_exactly_one_block() {
+        let mut v = ok();
+        apply_truncation_marker(&mut v, Some(&meta(json!({"omitted_bytes": 123}))));
+        assert_eq!(
+            v["content"],
+            json!([
+                {"type": "text", "text": "abc"},
+                {"type": "text", "text": "[output truncated by the capability: 123 bytes omitted]"}
+            ])
+        );
+    }
+
+    #[test]
+    fn a_marker_next_to_a_task_handle_still_appends() {
+        let mut v = ok();
+        let m = json!({"kubeclaw/task": {"id": "x"}, "kubeclaw/truncated": {"omitted_bytes": 1}});
+        apply_truncation_marker(&mut v, Some(&m));
+        assert_eq!(v["content"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn everything_else_leaves_the_value_unchanged() {
+        let valid = meta(json!({"omitted_bytes": 123}));
+        let mut err = json!({"content": [], "isError": true});
+        apply_truncation_marker(&mut err, Some(&valid));
+        assert_eq!(err, json!({"content": [], "isError": true}));
+
+        for bad in [
+            meta(json!({"omitted_bytes": -1})),
+            meta(json!(5)),
+            json!({}),
+        ] {
+            let mut v = ok();
+            apply_truncation_marker(&mut v, Some(&bad));
+            assert_eq!(v, ok());
+        }
+        let mut v = ok();
+        apply_truncation_marker(&mut v, None);
+        assert_eq!(v, ok());
+
+        for content in [json!("str"), serde_json::Value::Null] {
+            let mut v = json!({"content": content, "isError": false});
+            let before = v.clone();
+            apply_truncation_marker(&mut v, Some(&valid));
+            assert_eq!(v, before);
+        }
+        let mut v = json!({"isError": false});
+        apply_truncation_marker(&mut v, Some(&valid));
+        assert_eq!(v, json!({"isError": false}));
+    }
+}
+
+#[cfg(test)]
+mod claims_site_tests {
+    use super::*;
+    use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    struct NullSink;
+    #[async_trait::async_trait]
+    impl OutboundSink for NullSink {
+        fn bind_turn(&self, _t: &str, _i: &str) {}
+        async fn send_start(&self, _t: &str, _c: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn send_chunk(&self, _t: &str, _d: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn send_end(
+            &self,
+            _t: &str,
+            _text: &str,
+            _error: Option<String>,
+            _rich: crate::turn::OutboundRich,
+        ) -> anyhow::Result<crate::RouteOutcome> {
+            Ok(crate::RouteOutcome::Delivered)
+        }
+    }
+
+    fn deps(pool: &sqlx::PgPool, ring: &KeyRing) -> TurnDeps {
+        TurnDeps {
+            services: Default::default(),
+            background: Arc::new(crate::task::background::BackgroundJobs::new(
+                crate::config::BackgroundConfig::default(),
+            )),
+            pool: pool.clone(),
+            policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
+            llm: Arc::new(crate::llm::FakeLlm::scripted(vec![])),
+            jobs: Arc::new(crate::jobs::FakeJobRunner::new(HashMap::new())),
+            outbound: Arc::new(NullSink),
+            builtins: vec![],
+            capabilities: Arc::new(crate::capability::FakeCapability::new(
+                vec![],
+                HashMap::new(),
+            )),
+            keyring: Some(ring.clone()),
+            capability_token_ttl: std::time::Duration::from_secs(60),
+            identity_token_max_bytes: crate::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
+            model: "m".into(),
+            context_window_tokens: 200_000,
+            max_output_tokens: 4096,
+            large_attachment_max_bytes: 5_242_880,
+            pending_attachments: Default::default(),
+            default_system_prompt: None,
+            live_turns: Default::default(),
+            turn_control: Default::default(),
+            oidc: None,
+            admin_oidc_audience: None,
+            matrix: None,
+            signed_webhook: None,
+            health: crate::capability::health::CapabilityHealth::disabled(),
+        }
+    }
+
+    fn ctx_for(principal: uuid::Uuid) -> TurnContext {
+        TurnContext {
+            kind: TurnKind::Inbound,
+            native_identity: None,
+            native_message_id: None,
+            origin: Default::default(),
+            conversation: crate::ids::ConversationId(uuid::Uuid::new_v4()),
+            principal: kubeclaw_store::PrincipalId(principal),
+            channel_instance: "chan".into(),
+            conversation_ref: "conv".into(),
+            turn_id: crate::ids::TurnId("t".into()),
+        }
+    }
+
+    /// A verified channel `chan`, a disabled user `off` and an active user `on`.
+    async fn seed_users(pool: &sqlx::PgPool) -> (uuid::Uuid, uuid::Uuid) {
+        insert_channel(pool, "chan", "oidc_jwt").await;
+        let off = insert_user(pool, "off", None, "disabled").await;
+        let on = insert_user(pool, "on", None, "active").await;
+        (off, on)
+    }
+
+    #[tokio::test]
+    async fn a_disabled_principal_gets_no_capability_identity_and_an_active_one_does() {
+        let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+        let (off, on) = seed_users(&pool).await;
+        let ring = KeyRing::generate("k1");
+        let d = deps(&pool, &ring);
+        let capability = kubeclaw_store::capability::CapabilityRow {
+            upstream: None,
+            tools: None,
+            approval_tools: Vec::new(),
+            parallel_tools: Vec::new(),
+            name: "echo".into(),
+            endpoint: "http://echo:8080/mcp".into(),
+            hooks: vec![],
+            user_credentials: vec![],
+            uses: Default::default(),
+            identity_claims: Some(
+                serde_json::from_value(serde_json::json!({"username": true})).unwrap(),
+            ),
+            hook_config: Default::default(),
+        };
+        let refused = capability_call_identity(&d, &ring, &ctx_for(off), &capability, "echo")
+            .await
+            .unwrap_err();
+        assert_eq!(refused["isError"], true);
+        assert!(
+            refused["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("identity unavailable"),
+            "{refused}"
+        );
+        assert!(
+            capability_call_identity(&d, &ring, &ctx_for(on), &capability, "echo")
+                .await
+                .is_ok(),
+            "positive control"
+        );
+    }
+
+    /// Replaces `wire_error_tests::capability_call_identity_failure_is_a_fixed_iserror_and_success_is_a_token`
+    /// (same assertions, async signature): a sane TTL mints; an overflowing TTL fails with the
+    /// fixed, model-visible `isError` text and no internals.
+    #[tokio::test]
+    async fn capability_call_identity_failure_is_a_fixed_iserror_and_success_is_a_token() {
+        let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+        let (_off, on) = seed_users(&pool).await;
+        let ring = KeyRing::generate("k1");
+        let capability = kubeclaw_store::capability::CapabilityRow {
+            upstream: None,
+            tools: None,
+            approval_tools: Vec::new(),
+            parallel_tools: Vec::new(),
+            name: "rag".into(),
+            endpoint: "http://rag:8080/mcp".into(),
+            hooks: vec![],
+            user_credentials: vec![],
+            uses: Default::default(),
+            identity_claims: None,
+            hook_config: Default::default(),
+        };
+        let ok = deps(&pool, &ring);
+        assert!(
+            capability_call_identity(&ok, &ring, &ctx_for(on), &capability, "rag__echo")
+                .await
+                .is_ok()
+        );
+        let mut overflowing = deps(&pool, &ring);
+        overflowing.capability_token_ttl = std::time::Duration::MAX;
+        let err =
+            capability_call_identity(&overflowing, &ring, &ctx_for(on), &capability, "rag__echo")
+                .await
+                .expect_err("an overflowing ttl cannot be minted");
+        assert_eq!(err["isError"], true);
+        assert_eq!(
+            err["content"][0]["text"],
+            "capability tool rag__echo could not be called: identity unavailable for this turn"
+        );
+    }
+
+    fn manifest_with(
+        claims: Option<serde_json::Value>,
+        timeout: i32,
+    ) -> crate::jobs::ToolManifestRow {
+        crate::jobs::ToolManifestRow {
+            requires_approval: false,
+            parallel_safe: false,
+            user_services: false,
+            name: "probe".into(),
+            image: format!("ex.com/probe@sha256:{}", "0".repeat(64)),
+            description: "d".into(),
+            args_json_schema: serde_json::json!({"type": "object"}),
+            credentials: vec![],
+            resources: serde_json::json!({}),
+            timeout_seconds: timeout,
+            needs_workspace: false,
+            uses: Default::default(),
+            identity_claims: claims.map(|c| serde_json::from_value(c).unwrap()),
+            background_deadline_seconds: None,
+            background_reporting: false,
+            scratch_mib: None,
+            run_as: None,
+            shm_mib: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tool_job_identity_is_minted_only_for_a_non_empty_declaration_and_a_disabled_principal_gets_none(
+    ) {
+        let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+        let (off, on) = seed_users(&pool).await;
+        let ring = KeyRing::generate("k1");
+        let d = deps(&pool, &ring);
+        let declared = manifest_with(Some(serde_json::json!({"username": true})), 40);
+        // no declaration, and an all-false declaration, mean no mint and no file
+        assert_eq!(
+            tool_job_identity(
+                &d,
+                &ctx_for(on),
+                &manifest_with(None, 40),
+                std::time::Duration::from_secs(55)
+            )
+            .await
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            tool_job_identity(
+                &d,
+                &ctx_for(on),
+                &manifest_with(Some(serde_json::json!({"username": false})), 40),
+                std::time::Duration::from_secs(55)
+            )
+            .await
+            .unwrap(),
+            None
+        );
+        // declared + active: a token whose aud is `tool:<name>`
+        let tok = tool_job_identity(
+            &d,
+            &ctx_for(on),
+            &declared,
+            std::time::Duration::from_secs(55),
+        )
+        .await
+        .unwrap()
+        .expect("declared -> minted");
+        let c = ring
+            .verifying_only()
+            .verify_identity(&tok, "tool:probe")
+            .unwrap();
+        assert!(
+            ring.verifying_only()
+                .verify_identity(&tok, "probe")
+                .is_err(),
+            "the bare tool name is not its audience"
+        );
+        assert_eq!(c.username.as_deref(), Some("on"));
+        // declared + disabled: no token; the call is refused model-visibly (the Job is never created)
+        let refused = tool_job_identity(
+            &d,
+            &ctx_for(off),
+            &declared,
+            std::time::Duration::from_secs(55),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused["isError"], true);
+        assert!(
+            refused["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("identity unavailable"),
+            "{refused}"
+        );
+        // declared but this coordinator has no signer: fail closed, never a Job without its file
+        let mut no_keyring = deps(&pool, &ring);
+        no_keyring.keyring = None;
+        assert!(tool_job_identity(
+            &no_keyring,
+            &ctx_for(on),
+            &declared,
+            std::time::Duration::from_secs(55)
+        )
+        .await
+        .is_err());
+    }
+}
+
+#[cfg(test)]
+mod end_path_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_end_honours_a_recorded_cancel_whatever_arm_won_and_otherwise_follows_the_arm() {
+        use control::{Canceller, EndDecision};
+        let by = Canceller::Principal(PrincipalId(uuid::Uuid::from_u128(1)));
+        let ok = || {
+            Step::Finished(Ok(TurnOutput {
+                text: "t".into(),
+                rich: OutboundRich::default(),
+            }))
+        };
+        // A recorded cancel wins even when the body finished, errored, or hit the deadline.
+        assert!(matches!(
+            resolve_end(ok(), EndDecision::Cancelled(by.clone())),
+            Ending::Interrupted(Interrupt::Cancelled(Some(_)))
+        ));
+        assert!(matches!(
+            resolve_end(
+                Step::Finished(Err(anyhow::anyhow!("x"))),
+                EndDecision::Cancelled(by.clone())
+            ),
+            Ending::Interrupted(Interrupt::Cancelled(Some(_)))
+        ));
+        assert!(matches!(
+            resolve_end(Step::TimedOut, EndDecision::Cancelled(by.clone())),
+            Ending::Interrupted(Interrupt::Cancelled(Some(_)))
+        ));
+        // The common real path: the cancel arm won AND the cancel was recorded.
+        assert!(matches!(
+            resolve_end(Step::Cancelled, EndDecision::Cancelled(by.clone())),
+            Ending::Interrupted(Interrupt::Cancelled(Some(_)))
+        ));
+        // No recorded cancel: the arm decides (positive controls).
+        assert!(matches!(
+            resolve_end(ok(), EndDecision::Natural),
+            Ending::Finished(Ok(_))
+        ));
+        assert!(matches!(
+            resolve_end(Step::TimedOut, EndDecision::Natural),
+            Ending::Interrupted(Interrupt::TimedOut)
+        ));
+        // The cancel arm fired with nothing recorded: still a cancel, never invented.
+        assert!(matches!(
+            resolve_end(Step::Cancelled, EndDecision::Natural),
+            Ending::Interrupted(Interrupt::Cancelled(None))
+        ));
+    }
+
+    #[test]
+    fn the_fixed_texts_are_the_spec_five_ones() {
+        assert_eq!(TURN_CANCELLED_CODE, "turn_cancelled");
+        assert_eq!(TURN_CANCELLED_MESSAGE, "this turn was cancelled");
+        assert_eq!(TURN_TIMED_OUT_CODE, "turn_timed_out");
+        assert_eq!(
+            TURN_TIMED_OUT_MESSAGE,
+            "this turn exceeded its time limit and was stopped"
+        );
+        assert_eq!(
+            TOOL_CALL_INTERRUPTED_MESSAGE,
+            "tool call interrupted before completing (the turn was cancelled or timed out)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod attachment_block_tests {
+    use super::{
+        attachment_block, attachment_descriptors, hooks, inbound_names, is_inline, native_document_indices,
+        retained_for_row, user_row_content, wire_error_text, AttachmentRef, AttachmentTooLargeUnhandled,
+    };
+    use std::collections::HashMap;
+
+    fn blob(sha: &str, mime: &str, size: i64) -> kubeclaw_store::attachment::BlobRow {
+        kubeclaw_store::attachment::BlobRow {
+            channel_instance_id: "c".into(),
+            sha256: sha.into(),
+            mime: mime.into(),
+            size,
+        }
+    }
+
+    fn big(sha: &str, mime: &str) -> kubeclaw_store::attachment::BlobRow {
+        blob(sha, mime, crate::blob::MAX_ATTACHMENT_BYTES as i64 + 1)
+    }
+
+    #[test]
+    fn a_blob_is_inline_up_to_exactly_5_mib_and_large_by_its_row_above() {
+        let at = blob("aa", "image/png", crate::blob::MAX_ATTACHMENT_BYTES as i64);
+        assert!(is_inline(&at), "exactly 5 MiB is not large");
+        assert!(!is_inline(&big("bb", "application/pdf")), "one byte over is large, whatever the current setting is");
+        assert!(is_inline(&blob("cc", "image/png", 1)));
+    }
+
+    #[test]
+    fn a_large_descriptor_has_a_handle_and_no_data_and_a_small_one_keeps_data_and_has_no_handle() {
+        let sha_big = "0123456789ab".repeat(5) + "0123";
+        let sha_small = "ab".repeat(32);
+        let owned = vec![big(&sha_big, "application/pdf"), blob(&sha_small, "image/png", 3)];
+        // the large blob is deliberately ABSENT from `resolved` (the loop never loads it): descriptors must not error on that
+        let resolved = HashMap::from([(sha_small.clone(), "QUJD".to_string())]);
+        let names = HashMap::from([(sha_big.clone(), "big.pdf".to_string())]);
+        let d = attachment_descriptors(&owned, &resolved, &names).unwrap();
+        assert!(d[0].large && !d[1].large);
+        let mut keys: Vec<&str> = d[0].block.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["handle", "index", "mimeType", "name", "sha256", "size", "type"], "no `data`");
+        assert_eq!(d[0].block["handle"], kubeclaw_store::attachment_handle::handle_for(&sha_big));
+        assert_eq!((d[0].block["type"].as_str(), d[0].block["index"].as_u64()), (Some("document"), Some(0)));
+        assert_eq!(d[0].block["size"], crate::blob::MAX_ATTACHMENT_BYTES as i64 + 1);
+        assert_eq!((d[1].block["data"].as_str(), d[1].block.get("handle")), (Some("QUJD"), None));
+        // both validate against the schema, which now takes data XOR handle
+        for x in &d {
+            kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnAttachmentArgs, &serde_json::json!({"attachments": [x.block.clone()]})).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_unhandled_large_item_text_is_exact_and_reaches_the_wire_untouched() {
+        assert_eq!(AttachmentTooLargeUnhandled.to_string(), "This file is too large to process here.");
+        let err: anyhow::Error = AttachmentTooLargeUnhandled.into();
+        assert_eq!(wire_error_text(&err), "This file is too large to process here.");
+        assert_ne!(wire_error_text(&anyhow::anyhow!("boom")), AttachmentTooLargeUnhandled.to_string(), "control: other errors stay generic");
+    }
+
+    #[test]
+    fn a_large_document_is_never_a_native_document() {
+        let owned = vec![big("pdf1", "application/pdf"), blob("pdf2", "application/pdf", 10)];
+        let got = native_document_indices(&owned, &[], |m| m == "application/pdf").unwrap();
+        assert_eq!(got, vec![1], "only the inline PDF is sent natively");
+    }
+
+    #[test]
+    fn a_consumed_document_is_covered_so_an_unsupported_mime_is_not_refused_and_it_is_not_native() {
+        let owned = vec![
+            blob("pdf1", "application/pdf", 10),
+            blob("txt1", "text/plain", 10),
+        ];
+        let consumed = hooks::HookRecord {
+            capability: "c".into(),
+            hook: "kubeclaw/on_attachment",
+            received_audio: false,
+            received: vec![0],
+            content: serde_json::json!([]),
+            meta: Some(serde_json::json!({"kubeclaw/consumed": true})),
+            outcome: hooks::HookOutcome::Ok,
+            on_error: kubeclaw_store::hook_config::OnError::Closed,
+            retain: false,
+        };
+        // index 0 consumed; index 1 supported natively; without the flag index 0 would be refused
+        let got = native_document_indices(&owned, std::slice::from_ref(&consumed), |m| {
+            m == "text/plain"
+        })
+        .unwrap();
+        assert_eq!(got, vec![1]);
+        assert!(
+            native_document_indices(&owned, &[], |m| m == "text/plain").is_err(),
+            "control: without the flag index 0 is refused"
+        );
+    }
+
+    #[test]
+    fn descriptors_carry_identity_fields_and_the_original_index() {
+        let owned = [
+            blob("aa", "video/mp4", 1),
+            blob("bb", "image/png", 3),
+            blob("cc", "audio/wav", 5),
+        ];
+        let resolved = HashMap::from([
+            ("aa".to_string(), "AA".to_string()),
+            ("bb".to_string(), "BB".to_string()),
+            ("cc".to_string(), "CC".to_string()),
+        ]);
+        let names = HashMap::from([("bb".to_string(), "p.png".to_string())]);
+        let d = attachment_descriptors(&owned, &resolved, &names).unwrap();
+        // The unsupported MIME is dropped, but later indexes still count it.
+        assert_eq!(d.len(), 2);
+        assert_eq!(
+            d[0].block,
+            serde_json::json!({"type": "image", "data": "BB", "mimeType": "image/png",
+                "index": 1, "sha256": "bb", "size": 3, "name": "p.png"})
+        );
+        assert_eq!(d[1].block["type"], "audio");
+        assert_eq!(d[1].block["index"], 2);
+        assert_eq!(d[1].block["size"], 5);
+        assert!(d[1].block.get("name").is_none(), "name omitted when absent");
+    }
+
+    #[test]
+    fn an_admitted_document_becomes_a_document_block_and_nothing_admitted_is_skipped() {
+        let sha = |c: char| c.to_string().repeat(64);
+        let mimes = [
+            "image/png",
+            "audio/wav",
+            "application/pdf",
+            "text/plain",
+            "text/markdown",
+            "text/csv",
+            "application/json",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ];
+        let owned: Vec<_> = mimes
+            .iter()
+            .enumerate()
+            .map(|(i, m)| blob(&sha(char::from_digit(i as u32, 16).unwrap()), m, 4))
+            .collect();
+        let resolved: HashMap<String, String> = owned
+            .iter()
+            .map(|b| (b.sha256.clone(), "QQ==".to_string()))
+            .collect();
+        let d = attachment_descriptors(&owned, &resolved, &HashMap::new()).unwrap();
+        assert_eq!(
+            d.len(),
+            mimes.len(),
+            "every admitted type yields a descriptor"
+        );
+        assert_eq!(d[0].block["type"], "image");
+        assert_eq!(d[1].block["type"], "audio");
+        for (i, desc) in d.iter().enumerate().skip(2) {
+            assert_eq!(desc.block["type"], "document", "{}", mimes[i]);
+            assert_eq!(desc.block["mimeType"], mimes[i]);
+            assert_eq!(desc.block["index"], i);
+        }
+        // The real payload validates against the published schema (drift pin).
+        let refs: Vec<&super::hooks::AttachmentDescriptor> = d.iter().collect();
+        let payload = super::hooks::attachments_payload(&refs);
+        kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnAttachmentArgs, &payload)
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    /// Drift pin (#131): the real descriptors, wrapped by the real payload builder, validate against
+    /// `hook-on-attachment-args.schema.json` (named and nameless, image and audio, a skipped MIME in front).
+    #[test]
+    fn real_attachment_payload_validates_against_the_on_attachment_schema() {
+        let sha = |c: char| c.to_string().repeat(64);
+        let owned = [
+            blob(&sha('a'), "video/mp4", 1),
+            blob(&sha('b'), "image/png", 3),
+            blob(&sha('c'), "audio/wav", 0),
+        ];
+        let resolved =
+            HashMap::from([sha('a'), sha('b'), sha('c')].map(|h| (h, "QQ==".to_string())));
+        let names = HashMap::from([(sha('b'), "p.png".to_string())]);
+        let d = attachment_descriptors(&owned, &resolved, &names).unwrap();
+        let refs: Vec<&super::hooks::AttachmentDescriptor> = d.iter().collect();
+        let payload = super::hooks::attachments_payload(&refs);
+        assert_eq!(payload["attachments"].as_array().unwrap().len(), 2);
+        kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnAttachmentArgs, &payload)
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    #[test]
+    fn two_attachments_with_the_same_bytes_both_get_the_first_name() {
+        let r = |n: &str| AttachmentRef {
+            uri: "blob:sha256:aa".into(),
+            name: n.into(),
+            mime: "image/png".into(),
+            size: 1,
+            sha256: "aa".into(),
+        };
+        let names = inbound_names(&[r("first.png"), r("second.png")]);
+        let owned = [blob("aa", "image/png", 1), blob("aa", "image/png", 1)];
+        let resolved = HashMap::from([("aa".to_string(), "AA".to_string())]);
+        let d = attachment_descriptors(&owned, &resolved, &names).unwrap();
+        assert_eq!(d[0].block["name"], "first.png");
+        assert_eq!(d[1].block["name"], "first.png");
+        assert_eq!(
+            (d[0].block["index"].clone(), d[1].block["index"].clone()),
+            (0.into(), 1.into())
+        );
+    }
+
+    #[test]
+    fn a_blob_missing_from_the_resolved_set_is_an_error() {
+        let owned = [blob("aa", "image/png", 1)];
+        let err = attachment_descriptors(&owned, &HashMap::new(), &HashMap::new()).unwrap_err();
+        assert!(err.to_string().contains("missing from the resolved set"));
+    }
+
+    #[test]
+    fn a_repeated_sha_keeps_its_first_sanitised_name() {
+        let r = |n: &str| AttachmentRef {
+            uri: "blob:sha256:ab".into(),
+            name: n.into(),
+            mime: String::new(),
+            size: 0,
+            sha256: "ab".into(),
+        };
+        let names = inbound_names(&[r("\u{0}"), r("first.png"), r("../second.png")]);
+        assert_eq!(names["ab"], "first.png");
+    }
+
+    fn retaining(cap: &str, received: &[usize], entries: serde_json::Value) -> hooks::HookRecord {
+        hooks::HookRecord {
+            capability: cap.into(),
+            hook: "kubeclaw/on_attachment",
+            received_audio: false,
+            received: received.to_vec(),
+            content: serde_json::json!([]),
+            meta: Some(serde_json::json!({"kubeclaw/retain": entries})),
+            outcome: hooks::HookOutcome::Ok,
+            on_error: kubeclaw_store::hook_config::OnError::Closed,
+            retain: true,
+        }
+    }
+
+    #[test]
+    fn retained_ord_equals_descriptor_index_for_duplicate_blobs() {
+        let (a, legacy, c) = ("ab".repeat(32), "cd".repeat(32), "ef".repeat(32));
+        let owned = vec![
+            blob(&a, "image/png", 3),
+            blob(&a, "image/png", 3), // the same blob twice
+            blob(&legacy, "application/x-legacy", 3), // no kind: skipped by the descriptors, but it keeps its position
+            blob(&c, "audio/wav", 3),
+        ];
+        let resolved = HashMap::from([(a.clone(), "QUJD".to_string()), (c.clone(), "QUJD".to_string())]);
+        let d = attachment_descriptors(&owned, &resolved, &HashMap::new()).unwrap();
+        assert_eq!(d.iter().map(|x| x.block["index"].as_u64().unwrap()).collect::<Vec<_>>(), vec![0, 1, 3], "the legacy row is not sent");
+        let (content, shas) = user_row_content("hi", &owned, &HashMap::new());
+        assert_eq!(shas, vec![a.clone(), a.clone(), legacy, c.clone()], "the sha list is owned_blobs order: position == ord");
+        for desc in &d {
+            let index = desc.block["index"].as_u64().unwrap() as usize;
+            assert_eq!(shas[index], desc.block["sha256"].as_str().unwrap(), "descriptor index {index} is the binding ord");
+        }
+        // the content blocks are the text plus one reference block per owned blob, in the same order
+        let blocks = content.as_array().unwrap();
+        assert_eq!(blocks.len(), 1 + owned.len());
+        assert_eq!(blocks[0]["type"], "text");
+        // a message with no attachments stays a bare string and binds nothing
+        assert_eq!(user_row_content("plain", &[], &HashMap::new()), (serde_json::json!("plain"), Vec::<String>::new()));
+        // an attachment-only message has no text block
+        let (only, _) = user_row_content("", &owned[..1], &HashMap::new());
+        assert_eq!(only.as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn retained_for_row_caps_each_item_orders_items_by_index_and_logs_without_the_text() {
+        let big = "r".repeat(30_000);
+        let recs = vec![
+            retaining("alpha", &[0, 2], serde_json::json!([{"index": 2, "text": "two"}, {"index": 0, "text": big}])),
+            retaining("beta", &[2], serde_json::json!([{"index": 2, "text": "beta two"}])),
+        ];
+        let (rows, logs) = retained_for_row(&recs);
+        assert_eq!(rows.iter().map(|r| r.ord).collect::<Vec<_>>(), vec![0, 2], "ascending by index");
+        let marker = "\n[… 6000 chars not retained …]";
+        assert_eq!(rows[0].parts[0].text.chars().count(), 24_000 + marker.chars().count());
+        assert!(rows[0].parts[0].text.ends_with(marker));
+        assert_eq!(rows[1].parts.iter().map(|p| p.by.as_str()).collect::<Vec<_>>(), vec!["alpha", "beta"]);
+        assert_eq!((logs[0].index, logs[0].truncated, logs[1].index, logs[1].truncated), (0, true, 2, false));
+        assert_eq!(logs[1].capabilities, vec!["alpha".to_string(), "beta".to_string()]);
+        assert_eq!(logs[1].chars, "two".len() + "beta two".len());
+        let (none_rows, none_logs) = retained_for_row(&[]);
+        assert!(none_rows.is_empty() && none_logs.is_empty());
+    }
+
+    #[test]
+    fn the_attachment_block_carries_a_name_only_when_there_is_one() {
+        let blob = kubeclaw_store::attachment::BlobRow {
+            channel_instance_id: "c".into(),
+            sha256: "ab".into(),
+            mime: "image/png".into(),
+            size: 3,
+        };
+        let with = attachment_block(&blob, Some("photo.png"));
+        assert_eq!(with["name"], "photo.png");
+        assert_eq!(with["type"], "kubeclaw_attachment");
+        assert!(attachment_block(&blob, None).get("name").is_none());
+    }
+}
+
+#[cfg(test)]
+mod ending_outcome_tests {
+    use super::*;
+
+    #[test]
+    fn every_ending_maps_to_its_post_outcome() {
+        let out = || TurnOutput {
+            text: String::new(),
+            rich: OutboundRich::default(),
+        };
+        let o = |e| ending_outcome(&e).0;
+        assert_eq!(o(Ending::Finished(Ok(out()))), "completed");
+        assert_eq!(
+            o(Ending::Finished(Err(QuotaExceeded {
+                retry_after_secs: 1
+            }
+            .into()))),
+            "refused"
+        );
+        assert_eq!(o(Ending::Finished(Err(anyhow::anyhow!("boom")))), "failed");
+        assert_eq!(
+            o(Ending::Interrupted(Interrupt::Cancelled(None))),
+            "cancelled"
+        );
+        assert_eq!(o(Ending::Interrupted(Interrupt::TimedOut)), "failed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+
+    fn out_ref(name: &str, sha: &str) -> AttachmentRef {
+        AttachmentRef { uri: format!("blob:sha256:{sha}"), name: name.into(), mime: "text/plain".into(), size: 9, sha256: sha.into() }
+    }
+
+    #[test]
+    fn bound_refs_come_first_on_success_and_survive_a_store_failure() {
+        let bound = vec![out_ref("output.txt", "aa")];
+        let rows = vec![kubeclaw_store::attachment::BlobRow {
+            channel_instance_id: "chan-1".into(),
+            sha256: "bb".into(),
+            mime: "image/png".into(),
+            size: 3,
+        }];
+        let names: HashMap<String, String> = HashMap::from([("bb".to_string(), "chart.png".to_string())]);
+        // success: the bound ref first, then the stored delivery, named from `names`
+        let ok = turn_output_after_store(Ok(rows), "reply".into(), bound.clone(), vec![], &names, 1);
+        let order: Vec<&str> = ok.rich.attachments.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(order, vec!["output.txt", "chart.png"], "bound refs first");
+        assert_eq!(ok.text, "reply");
+        // the store failed: the bound ref (no bytes, no store call) is still delivered, with the fixed note on the text
+        let failed = turn_output_after_store(Err(anyhow::anyhow!("db down")), "reply".into(), bound.clone(), vec![], &names, 1);
+        assert_eq!(failed.rich.attachments, bound, "the store-failure branch keeps the bound refs");
+        assert!(failed.text.starts_with("reply\n\n") && failed.text.len() > "reply\n\n".len(), "{}", failed.text);
+        // positive control: nothing bound and a failed store delivers no refs at all (the old behaviour)
+        let none = turn_output_after_store(Err(anyhow::anyhow!("db down")), String::new(), vec![], vec![], &names, 2);
+        assert!(none.rich.attachments.is_empty());
+    }
+    use super::*;
+
+    #[test]
+    fn only_the_exact_max_tokens_stop_reason_counts_as_a_truncation() {
+        assert!(is_output_truncation(Some("max_tokens")));
+        for not in [None, Some("end_turn"), Some("tool_use"), Some("max_tokens "), Some("MAX_TOKENS"), Some("")] {
+            assert!(!is_output_truncation(not), "{not:?}");
+        }
+        assert_eq!(OUTPUT_LIMIT_MARKER, "\n\n[reply cut off: output limit reached]");
+    }
+
+    /// A sink that overrides only the old method: the default `send_end_coded_with_failures` must reach it.
+    struct OldSink(std::sync::Mutex<Vec<(String, String, String)>>);
+    #[async_trait::async_trait]
+    impl OutboundSink for OldSink {
+        fn bind_turn(&self, _t: &str, _i: &str) {}
+        async fn send_start(&self, _t: &str, _c: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn send_chunk(&self, _t: &str, _d: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn send_end(&self, _t: &str, _x: &str, _e: Option<String>, _r: OutboundRich) -> anyhow::Result<RouteOutcome> {
+            Ok(RouteOutcome::Delivered)
+        }
+        async fn send_end_coded(&self, t: &str, code: &str, message: &str) -> anyhow::Result<RouteOutcome> {
+            self.0.lock().unwrap().push((t.into(), code.into(), message.into()));
+            Ok(RouteOutcome::Delivered)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_default_send_end_coded_with_failures_delegates_and_drops_the_failures() {
+        let sink = OldSink(Default::default());
+        let failures = vec![failure::FailureCode::ToolError.to_wire("a")];
+        let outcome = sink.send_end_coded_with_failures("t", "turn_cancelled", "m", failures).await.unwrap();
+        assert_eq!(outcome, RouteOutcome::Delivered);
+        assert_eq!(*sink.0.lock().unwrap(), vec![("t".to_string(), "turn_cancelled".to_string(), "m".to_string())]);
+    }
+}

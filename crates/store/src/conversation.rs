@@ -1,0 +1,1459 @@
+use crate::text::{contains_nul, scrub_nul, scrub_nul_str};
+use anyhow::Context as _;
+use sqlx::PgPool;
+
+/// A conversation's identifier. `Copy` because `uuid::Uuid` is `Copy` and
+/// every consuming task (the M2a interface contract) passes this by value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ConversationId(pub uuid::Uuid);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationRow {
+    pub id: ConversationId,
+    pub channel_instance: String,
+    pub conversation_ref: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    User,
+    Assistant,
+    Tool,
+}
+
+impl Role {
+    /// The exact lowercase string `message.role` stores/accepts -- the
+    /// forward direction of `from_db_str`, needed by `read_message`'s
+    /// header line (F8, docs/specs/2026-09-24-v2-m2d-findings.md) so it can
+    /// name a row's role without re-deriving the mapping.
+    pub fn as_db_str(&self) -> &'static str {
+        match self {
+            Role::User => "user",
+            Role::Assistant => "assistant",
+            Role::Tool => "tool",
+        }
+    }
+
+    fn from_db_str(s: &str) -> anyhow::Result<Role> {
+        match s {
+            "user" => Ok(Role::User),
+            "assistant" => Ok(Role::Assistant),
+            "tool" => Ok(Role::Tool),
+            other => anyhow::bail!("unknown message role {other:?} in the database"),
+        }
+    }
+}
+
+/// The latest compaction of a conversation's history (spec §3). Only ever
+/// the single row with the highest `covers_through_message_id` -- older
+/// summaries stay in `conversation_summary` for audit but are never loaded; a retraction (docs/specs/2026-10-30-v2-conversation-context.md
+/// section 9) DELETES every summary that covers the retracted row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Summary {
+    pub content: String,
+    pub covers_through: i64,
+    pub inserted_after: i64,
+    /// F14: ids of rows this summary's own compaction (and every one
+    /// before it) elided -- still fully readable via `kubeclaw/read_message`
+    /// (M2d part 2) even though their content no longer reaches the model
+    /// verbatim. Sorted, deduplicated, append-only across compactions --
+    /// the caller (`turn::compact`) is responsible for both; this layer
+    /// stores exactly what it is given.
+    pub retained_message_ids: Vec<i64>,
+}
+
+/// A single stored `message` row, in the store's own shape (not
+/// `Message` -- that type carries no `id`/`prompt_tokens`, which
+/// `load_context`'s callers need for compaction bookkeeping).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredMessage {
+    pub id: i64,
+    pub role: Role,
+    pub content: serde_json::Value,
+    pub prompt_tokens: Option<i32>,
+}
+
+/// What a turn actually prompts with: the latest summary (if any) plus
+/// every message after it, per `load_context`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LoadedContext {
+    pub summary: Option<Summary>,
+    pub messages: Vec<StoredMessage>,
+    /// `conversation.retraction_epoch` read BEFORE the messages (so it can only be older than the rows, which makes a racing
+    /// summary discard itself, never accept stale content). `insert_summary_if_newer` re-checks it under the row lock.
+    pub retraction_epoch: i32,
+}
+
+/// Step 4 of the turn loop for an **inbound** turn (architecture spec §7):
+/// "load or create" is correct here because a user messaging fresh
+/// deserves a new conversation, and there is no prior premise to protect.
+///
+/// Idempotent under races: the unique `(channel_instance_id,
+/// conversation_ref)` index (migration 0005) plus `ON CONFLICT DO NOTHING`
+/// mean two inbound messages racing to create the same conversation both
+/// end up pointing at one row, never two.
+pub async fn load_or_create_conversation(
+    pool: &PgPool,
+    channel_instance: &str,
+    conversation_ref: &str,
+) -> anyhow::Result<ConversationId> {
+    let inserted: Option<uuid::Uuid> = sqlx::query_scalar(
+        r#"
+        INSERT INTO conversation (channel_instance_id, conversation_ref)
+        VALUES ($1, $2)
+        ON CONFLICT (channel_instance_id, conversation_ref) DO NOTHING
+        RETURNING id
+        "#,
+    )
+    .bind(channel_instance)
+    .bind(conversation_ref)
+    .fetch_optional(pool)
+    .await?;
+
+    let id = match inserted {
+        Some(id) => id,
+        None => sqlx::query_scalar(
+            "SELECT id FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $2",
+        )
+        .bind(channel_instance)
+        .bind(conversation_ref)
+        .fetch_one(pool)
+        .await?,
+    };
+    Ok(ConversationId(id))
+}
+
+/// Step 4 for an **originated** turn (M2a spec §6.2): a missing
+/// conversation is a deny, never a silent recreate -- a fare-watch with no
+/// history has lost the thing it was watching. Returns `Ok(None)`, never an
+/// error, for "no such conversation"; the caller (schedule firing, a later
+/// task) turns that into a fire-time deny and an audit row, per §6.2's
+/// "never a silent drop" rule.
+pub async fn load_conversation(
+    pool: &PgPool,
+    channel_instance: &str,
+    conversation_ref: &str,
+) -> anyhow::Result<Option<ConversationId>> {
+    let id: Option<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT id FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $2",
+    )
+    .bind(channel_instance)
+    .bind(conversation_ref)
+    .fetch_optional(pool)
+    .await?;
+    Ok(id.map(ConversationId))
+}
+
+/// Outcome of [`claim_or_load`]: the conversation, or a refusal because another principal owns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Claimed {
+    Owned(ConversationRow),
+    NotOwned,
+    /// `claim` was requested for a NEW conversation but the principal is not `active` (disabled/erased): nothing was inserted.
+    PrincipalInactive,
+}
+
+/// Atomic create-or-load that enforces ownership (spec D9). One transaction: `INSERT ... ON CONFLICT DO NOTHING
+/// RETURNING` with `owner_principal = principal` only when `claim`; if no row came back, `SELECT ... FOR SHARE` the
+/// existing row; then compare. It sets the owner ONLY on insert and never rewrites an existing row's owner. A non-NULL
+/// owner different from `principal` is `NotOwned` whether or not `claim` is set.
+pub async fn claim_or_load(
+    pool: &PgPool,
+    instance: &str,
+    conversation_ref: &str,
+    principal: uuid::Uuid,
+    claim: bool,
+) -> anyhow::Result<Claimed> {
+    // A concurrent erase can delete the row between our failed INSERT and our SELECT; retry the pair (bounded).
+    for _ in 0..3 {
+        let mut tx = pool.begin().await.context("claim_or_load: begin transaction")?;
+        // A claim may bind an owner only while the principal is active. FOR SHARE on the user row serialises with
+        // the erase's disable (UPDATE): the claim either commits first (and the erase's owned snapshot, taken after
+        // the disable, sees it) or sees a non-active user and inserts nothing.
+        let claim_ok = if claim {
+            let status: Option<String> =
+                sqlx::query_scalar(r#"SELECT status FROM "user" WHERE id = $1 FOR SHARE"#)
+                    .bind(principal)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .context("claim_or_load: check principal status")?;
+            status.as_deref() == Some("active")
+        } else {
+            true
+        };
+        let inserted: Option<uuid::Uuid> = if claim_ok {
+            sqlx::query_scalar(
+                "INSERT INTO conversation (channel_instance_id, conversation_ref, owner_principal) \
+                 VALUES ($1, $2, $3) ON CONFLICT (channel_instance_id, conversation_ref) DO NOTHING RETURNING id",
+            )
+            .bind(instance)
+            .bind(conversation_ref)
+            .bind(if claim { Some(principal) } else { None })
+            .fetch_optional(&mut *tx)
+            .await
+            .context("claim_or_load: insert conversation")?
+        } else {
+            None
+        };
+        let (id, owner) = match inserted {
+            Some(id) => (id, if claim { Some(principal) } else { None }),
+            None => {
+                let existing: Option<(uuid::Uuid, Option<uuid::Uuid>)> = sqlx::query_as(
+                    "SELECT id, owner_principal FROM conversation \
+                     WHERE channel_instance_id = $1 AND conversation_ref = $2 FOR SHARE",
+                )
+                .bind(instance)
+                .bind(conversation_ref)
+                .fetch_optional(&mut *tx)
+                .await
+                .context("claim_or_load: load existing conversation")?;
+                match existing {
+                    Some(x) => x,
+                    None if !claim_ok => return Ok(Claimed::PrincipalInactive),
+                    None => continue, // deleted in between: try the insert again
+                }
+            }
+        };
+        tx.commit().await.context("claim_or_load: commit")?;
+        return Ok(match owner {
+            Some(o) if o != principal => Claimed::NotOwned,
+            _ => Claimed::Owned(ConversationRow {
+                id: ConversationId(id),
+                channel_instance: instance.to_string(),
+                conversation_ref: conversation_ref.to_string(),
+            }),
+        });
+    }
+    anyhow::bail!(
+        "claim_or_load: gave up after 3 attempts: the conversation was deleted between the insert conflict and the lookup each time"
+    )
+}
+
+/// Records what the adapter said about the conversation, monotonically (spec 4.4): GROUP absorbs, and anything that is not an
+/// explicit DIRECT (UNSPECIFIED, GROUP, an unknown number) counts as GROUP, the same fail-closed rule `dm_only` and `/secret` use.
+/// One statement, so concurrent Inbounds cannot interleave a read and a write. A missing conversation matches nothing.
+pub async fn record_kind(pool: &PgPool, conv: ConversationId, raw_kind: i32) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE conversation \
+            SET kind = CASE WHEN $2 = 1 AND kind IS DISTINCT FROM 2 THEN 1 ELSE 2 END \
+          WHERE id = $1",
+    )
+    .bind(conv.0)
+    .bind(raw_kind)
+    .execute(pool)
+    .await
+    .context("record_kind")?;
+    Ok(())
+}
+
+/// Read-only owner lookup for the admission fast path. `None` = no such conversation, or a shared (NULL-owner) one.
+pub async fn conversation_owner(
+    pool: &PgPool,
+    instance: &str,
+    conversation_ref: &str,
+) -> anyhow::Result<Option<uuid::Uuid>> {
+    let owner: Option<Option<uuid::Uuid>> = sqlx::query_scalar(
+        "SELECT owner_principal FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $2",
+    )
+    .bind(instance)
+    .bind(conversation_ref)
+    .fetch_optional(pool)
+    .await?;
+    Ok(owner.flatten())
+}
+
+#[derive(Debug, Clone)]
+pub struct ConversationAdminRow {
+    pub id: uuid::Uuid,
+    pub instance: String,
+    pub conversation_ref: String,
+    pub owner_username: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnerFilter {
+    Any,
+    None,
+    User(uuid::Uuid),
+}
+
+/// Admin listing ordered `(created_at, id)` ascending; keyset-paged by `after`. Returns up to `limit` rows.
+pub async fn list_conversations(
+    pool: &PgPool,
+    instance: Option<&str>,
+    owner: &OwnerFilter,
+    conversation_ref: Option<&str>,
+    after: Option<(chrono::DateTime<chrono::Utc>, uuid::Uuid)>,
+    limit: i64,
+) -> anyhow::Result<Vec<ConversationAdminRow>> {
+    let (owner_null, owner_id) = match owner {
+        OwnerFilter::Any => (None, None),
+        OwnerFilter::None => (Some(true), None),
+        OwnerFilter::User(u) => (Some(false), Some(*u)),
+    };
+    let rows: Vec<(uuid::Uuid, String, String, Option<String>, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        r#"SELECT c.id, c.channel_instance_id, c.conversation_ref, u.username, c.created_at
+           FROM conversation c LEFT JOIN "user" u ON u.id = c.owner_principal
+           WHERE ($1::text IS NULL OR c.channel_instance_id = $1)
+             AND ($2::bool IS NULL OR (c.owner_principal IS NULL) = $2)
+             AND ($3::uuid IS NULL OR c.owner_principal = $3)
+             AND ($4::text IS NULL OR c.conversation_ref = $4)
+             AND ($5::timestamptz IS NULL OR (c.created_at, c.id) > ($5, $6))
+           ORDER BY c.created_at, c.id LIMIT $7"#,
+    )
+    .bind(instance)
+    .bind(owner_null)
+    .bind(owner_id)
+    .bind(conversation_ref)
+    .bind(after.map(|a| a.0))
+    .bind(after.map(|a| a.1))
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, instance, conversation_ref, owner_username, created_at)| ConversationAdminRow {
+            id,
+            instance,
+            conversation_ref,
+            owner_username,
+            created_at,
+        })
+        .collect())
+}
+
+/// One conversation as the admin list row shows it, or `None` when the id is unknown.
+pub async fn get_conversation_admin(
+    pool: &PgPool,
+    id: uuid::Uuid,
+) -> anyhow::Result<Option<ConversationAdminRow>> {
+    let row: Option<(
+        String,
+        String,
+        Option<String>,
+        chrono::DateTime<chrono::Utc>,
+    )> = sqlx::query_as(
+        r#"SELECT c.channel_instance_id, c.conversation_ref, u.username, c.created_at
+           FROM conversation c LEFT JOIN "user" u ON u.id = c.owner_principal
+           WHERE c.id = $1"#,
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(
+        |(instance, conversation_ref, owner_username, created_at)| ConversationAdminRow {
+            id,
+            instance,
+            conversation_ref,
+            owner_username,
+            created_at,
+        },
+    ))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOwner {
+    Set,
+    AlreadyOwned,
+    NotFound,
+    /// The conversation's channel instance does not verify with `oidc_jwt`: ownership never binds there.
+    NotOidc,
+    /// The target user is no longer `active` (disabled/erased between the route's check and the bind).
+    OwnerInactive,
+}
+
+/// Binds a NULL-owner conversation to `owner` (D16): never a transfer. Audited with the old (NULL) and new owner.
+pub async fn set_owner(pool: &PgPool, id: uuid::Uuid, owner: uuid::Uuid, actor: uuid::Uuid) -> anyhow::Result<SetOwner> {
+    let mut tx = pool.begin().await?;
+    let row: Option<(Option<uuid::Uuid>, String)> = sqlx::query_as(
+        "SELECT c.owner_principal, m.verification FROM conversation c \
+         JOIN channel_instance i ON i.id = c.channel_instance_id \
+         JOIN channel_manifest m ON m.type = i.type \
+         WHERE c.id = $1 FOR UPDATE OF c",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    match row {
+        None => return Ok(SetOwner::NotFound),
+        Some((Some(_), _)) => return Ok(SetOwner::AlreadyOwned),
+        Some((None, v)) if v != "oidc_jwt" => return Ok(SetOwner::NotOidc),
+        Some((None, _)) => {}
+    }
+    // Checked under FOR SHARE in this transaction so a concurrent disable+erase cannot slip between check and bind.
+    let status: Option<String> = sqlx::query_scalar(r#"SELECT status FROM "user" WHERE id = $1 FOR SHARE"#)
+        .bind(owner)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if status.as_deref() != Some("active") {
+        return Ok(SetOwner::OwnerInactive);
+    }
+    sqlx::query("UPDATE conversation SET owner_principal = $2 WHERE id = $1")
+        .bind(id)
+        .bind(owner)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, created_at) \
+         VALUES ($1, 'admin', $2, 'allow', $3, 'admin', now())",
+    )
+    .bind(actor)
+    .bind(format!("conversation:{id}"))
+    .bind(format!("conversation owner set: old=NULL new={owner}"))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(SetOwner::Set)
+}
+
+/// Whether `conversation` holds no message row yet: the pre-insert form of "this is the first turn" (guard-hooks spec 7.2).
+pub async fn has_no_messages(pool: &PgPool, conversation: ConversationId) -> anyhow::Result<bool> {
+    let empty: bool = sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM message WHERE conversation_id = $1)")
+        .bind(conversation.0)
+        .fetch_one(pool)
+        .await
+        .context("checking whether the conversation has no messages")?;
+    Ok(empty)
+}
+
+/// Appends a row with no inbound sender (assistant, tool, scheduled and injected rows); `append_message_from` adds one.
+///
+/// See `crate::text`'s module doc for why every one of these binds a
+/// scrubbed value: PostgreSQL rejects a NUL byte (U+0000) outright at
+/// INSERT time, in both this function's jsonb `content` and
+/// `insert_summary_if_newer`'s TEXT `content` below.
+///
+/// `contains_nul` is checked first, not `scrub_nul` unconditionally: the
+/// overwhelming majority of calls carry no NUL byte at all, and
+/// `contains_nul` is a non-allocating scan, so paying for `content`'s
+/// owned clone only in the rare case that actually needs one avoids
+/// deep-cloning every message this function ever persists.
+pub async fn append_message(
+    pool: &PgPool,
+    conv: ConversationId,
+    role: &str,
+    content: &serde_json::Value,
+    prompt_tokens: Option<i32>,
+) -> anyhow::Result<i64> {
+    append_message_from(pool, conv, role, content, prompt_tokens, None).await
+}
+
+/// `append_message`, recording the sender's adapter-supplied `Inbound.native_identity` on the row (what `History` returns).
+pub async fn append_message_from(
+    pool: &PgPool,
+    conv: ConversationId,
+    role: &str,
+    content: &serde_json::Value,
+    prompt_tokens: Option<i32>,
+    native_identity: Option<&str>,
+) -> anyhow::Result<i64> {
+    let scrubbed;
+    let content = if contains_nul(content) {
+        let mut owned = content.clone();
+        scrub_nul(&mut owned);
+        scrubbed = owned;
+        &scrubbed
+    } else {
+        content
+    };
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO message (conversation_id, role, content, prompt_tokens, native_identity) \
+         VALUES ($1, $2, $3, $4, $5) RETURNING id",
+    )
+    .bind(conv.0)
+    .bind(role)
+    .bind(content)
+    .bind(prompt_tokens)
+    .bind(native_identity)
+    .fetch_one(pool)
+    .await?;
+    Ok(id)
+}
+
+/// A covered turn's final step (hook-extensions spec 4.4), in ONE transaction: puts each held assistant row's full content back
+/// (`restores`: row id, content with its text block), then inserts the final assistant row and returns its id. A restore only
+/// touches an `assistant` row of `conv` (anything else, or a row erased meanwhile, updates zero rows and is not an error). Both
+/// steps scrub NUL like `append_message`; a failed insert rolls the restores back.
+pub async fn finish_assistant_rows(
+    pool: &PgPool,
+    conv: ConversationId,
+    restores: &[(i64, serde_json::Value)],
+    final_content: &serde_json::Value,
+    prompt_tokens: Option<i32>,
+) -> anyhow::Result<i64> {
+    fn scrubbed(v: &serde_json::Value) -> std::borrow::Cow<'_, serde_json::Value> {
+        if contains_nul(v) {
+            let mut owned = v.clone();
+            scrub_nul(&mut owned);
+            std::borrow::Cow::Owned(owned)
+        } else {
+            std::borrow::Cow::Borrowed(v)
+        }
+    }
+    let mut tx = pool.begin().await?;
+    for (id, content) in restores {
+        sqlx::query(
+            "UPDATE message SET content = $2 WHERE id = $1 AND conversation_id = $3 AND role = 'assistant'",
+        )
+        .bind(id)
+        .bind(&*scrubbed(content))
+        .bind(conv.0)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO message (conversation_id, role, content, prompt_tokens) \
+         VALUES ($1, 'assistant', $2, $3) RETURNING id",
+    )
+    .bind(conv.0)
+    .bind(&*scrubbed(final_content))
+    .bind(prompt_tokens)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// A6: appends a `user`-role message whose `content` carries at least one
+/// `kubeclaw_attachment` reference block, and binds every one of them to
+/// `message_attachment` in the SAME transaction as the message insert --
+/// the two rows a turn commits together can never be observed
+/// half-committed, and a crash between them cannot happen at all.
+/// `attachment_shas` lists each referenced blob's sha256 in the same
+/// order its reference block appears in `content` (`ord`, matching
+/// `message_attachment`'s PK). For an attachment-free user message, use
+/// `append_message` instead -- this function is specifically for the
+/// array-of-blocks shape A6 requires once at least one attachment is
+/// present.
+pub async fn append_user_message_with_attachments(
+    pool: &PgPool,
+    conv: ConversationId,
+    content: &serde_json::Value,
+    channel_instance_id: &str,
+    attachment_shas: &[String],
+    native_identity: Option<&str>,
+) -> anyhow::Result<i64> {
+    // No native id: no advisory lock and no pending lookup, so the conversation ref is never read.
+    append_user_row(
+        pool,
+        NewUserRow {
+            conversation: conv,
+            instance: channel_instance_id,
+            conversation_ref: "",
+            content,
+            attachment_shas,
+            native_identity,
+            native_message_id: None,
+            retained: &[],
+        },
+    )
+    .await
+}
+
+/// One USER row to append (spec 6, 7.3, 8). The only user-row append `persist_user_row` uses, with or without attachments and
+/// with or without the adapter's native id; `append_message_from` and `append_user_message_with_attachments` stay for assistant,
+/// tool and test callers.
+pub struct NewUserRow<'a> {
+    pub conversation: ConversationId,
+    pub instance: &'a str,
+    pub conversation_ref: &'a str,
+    pub content: &'a serde_json::Value,
+    /// The sha256 of each `kubeclaw_attachment` block, in block order (`ord`); empty for a plain-text row.
+    pub attachment_shas: &'a [String],
+    pub native_identity: Option<&'a str>,
+    /// Stored only when [`valid_native_message_id`] (else NULL, the row is still stored); matched against `pending_retraction` only
+    /// when `conversation_ref` is also [`valid_retraction_ref`] (an invalid ref can never have a pending row).
+    pub native_message_id: Option<&'a str>,
+    /// The text `on_attachment` hooks retained for some of the attachments, by `ord` (docs/specs/2026-11-08-v2-retained-attachment-text.md
+    /// D11): written by the same insert that binds the attachment, in this transaction. Empty for a plain-text row.
+    pub retained: &'a [crate::attachment::RetainedText],
+}
+
+/// Appends the user row in ONE transaction and returns its id. With a valid native id AND a valid ref the transaction first takes
+/// the messages advisory lock (the same key `retract_message` takes, validated before the lock for the same reason) and consumes a
+/// matching, unexpired `pending_retraction` row; when one matched it takes the conversation row `FOR UPDATE` BEFORE inserting the
+/// row or locking any blob (the order `inject_result` and `inject_group_results` use: conversation, then blobs; locking it after
+/// the insert and the blob binding would upgrade KEY SHARE while holding blob locks and deadlock with them), inserts, binds, then
+/// runs the tombstone routine on the new row: the message is stored already retracted, the caller still gets its id and the
+/// in-flight turn continues. Otherwise it is a plain insert that never takes a conversation lock stronger than the FK's KEY SHARE.
+pub async fn append_user_row(pool: &PgPool, row: NewUserRow<'_>) -> anyhow::Result<i64> {
+    let scrubbed;
+    let content = if contains_nul(row.content) {
+        let mut owned = row.content.clone();
+        scrub_nul(&mut owned);
+        scrubbed = owned;
+        &scrubbed
+    } else {
+        row.content
+    };
+    let native_id = row.native_message_id.filter(|id| valid_native_message_id(id));
+    let conv = row.conversation.0;
+    let mut tx = pool.begin().await.context("append_user_row: begin")?;
+    let mut matched = false;
+    if let Some(nid) = native_id.filter(|_| valid_retraction_ref(row.conversation_ref)) {
+        lock_messages(&mut tx, row.instance, row.conversation_ref).await?;
+        matched = sqlx::query_scalar::<_, i32>(
+            "DELETE FROM pending_retraction \
+              WHERE channel_instance_id = $1 AND conversation_ref = $2 AND native_message_id = $3 \
+                AND created_at > now() - interval '24 hours' RETURNING 1",
+        )
+        .bind(row.instance)
+        .bind(row.conversation_ref)
+        .bind(nid)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("append_user_row: consume the pending retraction")?
+        .is_some();
+        if matched {
+            sqlx::query("SELECT 1 FROM conversation WHERE id = $1 FOR UPDATE")
+                .bind(conv)
+                .fetch_one(&mut *tx)
+                .await
+                .context("append_user_row: lock the conversation")?;
+        }
+    }
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO message (conversation_id, role, content, prompt_tokens, native_identity, native_message_id) \
+         VALUES ($1, 'user', $2, NULL, $3, $4) RETURNING id",
+    )
+    .bind(conv)
+    .bind(content)
+    .bind(row.native_identity)
+    .bind(native_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !row.attachment_shas.is_empty() {
+        // not wrapped in `.context(..)`: a `BlobGone` must still downcast at the caller
+        crate::attachment::bind_attachments_retained(&mut tx, id, row.instance, row.attachment_shas, row.retained).await?;
+    }
+    if matched {
+        tombstone_row(&mut tx, row.instance, conv, id).await?;
+        audit_retraction(&mut tx, row.instance, format!("conversation:{conv}"), "message_retracted").await?;
+    }
+    tx.commit().await.context("append_user_row: commit")?;
+    Ok(id)
+}
+
+/// Loads what a turn actually prompts with (spec §3): the latest summary
+/// (if any) plus every message after the point it was inserted at. With no
+/// summary yet, that point is message id 0, so every message comes back --
+/// `load_context_without_a_summary_returns_every_message_in_id_order`.
+pub async fn load_context(pool: &PgPool, conv: ConversationId) -> anyhow::Result<LoadedContext> {
+    // The epoch FIRST (spec 8): reading it before the rows can only make it older than what the rows show.
+    let retraction_epoch: i32 = sqlx::query_scalar("SELECT retraction_epoch FROM conversation WHERE id = $1")
+        .bind(conv.0)
+        .fetch_optional(pool)
+        .await?
+        .unwrap_or(0);
+    let summary: Option<(String, i64, i64, Vec<i64>)> = sqlx::query_as(
+        "SELECT content, covers_through_message_id, inserted_after_message_id, \
+                retained_message_ids \
+         FROM conversation_summary WHERE conversation_id = $1 \
+         ORDER BY covers_through_message_id DESC LIMIT 1",
+    )
+    .bind(conv.0)
+    .fetch_optional(pool)
+    .await?;
+    let after = summary.as_ref().map_or(0, |s| s.1);
+    let rows: Vec<(i64, String, serde_json::Value, Option<i32>, bool)> = sqlx::query_as(
+        "SELECT id, role, content, prompt_tokens, retracted_at IS NOT NULL FROM message \
+         WHERE conversation_id = $1 AND id > $2 ORDER BY id",
+    )
+    .bind(conv.0)
+    .bind(after)
+    .fetch_all(pool)
+    .await?;
+    let messages = rows
+        .into_iter()
+        .map(|(id, role, content, prompt_tokens, retracted)| {
+            let role = Role::from_db_str(&role)?;
+            Ok(StoredMessage { id, role, content: placeholder_if(retracted, role, content), prompt_tokens })
+        })
+        .collect::<anyhow::Result<_>>()?;
+    Ok(LoadedContext {
+        summary: summary.map(
+            |(content, covers_through, inserted_after, retained_message_ids)| Summary {
+                content,
+                covers_through,
+                inserted_after,
+                retained_message_ids,
+            },
+        ),
+        messages,
+        retraction_epoch,
+    })
+}
+
+/// A single row, scoped to its own conversation (F4: a missing id and a
+/// row belonging to a DIFFERENT conversation both come back `None` --
+/// `read_message` turns either into the same generic error, never
+/// distinguishing "wrong conversation" from "never existed").
+pub async fn load_message(
+    pool: &PgPool,
+    conv: ConversationId,
+    message_id: i64,
+) -> anyhow::Result<Option<StoredMessage>> {
+    let row: Option<(i64, String, serde_json::Value, Option<i32>, bool)> = sqlx::query_as(
+        "SELECT id, role, content, prompt_tokens, retracted_at IS NOT NULL FROM message \
+         WHERE id = $1 AND conversation_id = $2",
+    )
+    .bind(message_id)
+    .bind(conv.0)
+    .fetch_optional(pool)
+    .await?;
+    row.map(|(id, role, content, prompt_tokens, retracted)| {
+        let role = Role::from_db_str(&role)?;
+        Ok(StoredMessage { id, role, content: placeholder_if(retracted, role, content), prompt_tokens })
+    })
+    .transpose()
+}
+
+/// A tombstoned USER row reads as the placeholder (D8); every other row is returned as stored.
+fn placeholder_if(retracted: bool, role: Role, content: serde_json::Value) -> serde_json::Value {
+    if retracted && role == Role::User {
+        serde_json::json!(RETRACTED_PLACEHOLDER)
+    } else {
+        content
+    }
+}
+
+/// The `name` field of the assistant `tool_use` block with this id, in
+/// THIS conversation -- what `read_message`'s producing-tool
+/// re-authorization (F6) resolves before deciding whether a `Tool`-role
+/// row is still readable. `content @> $2::jsonb` is jsonb array
+/// containment: it matches a `message` row whose `content` array has SOME
+/// element containing `{"type": "tool_use", "id": tool_use_id}` as a
+/// sub-object, without needing a GIN index for this call volume (scoped to
+/// one conversation's assistant rows).
+pub async fn find_tool_use_name(
+    pool: &PgPool,
+    conv: ConversationId,
+    tool_use_id: &str,
+) -> anyhow::Result<Option<String>> {
+    let probe = serde_json::json!([{"type": "tool_use", "id": tool_use_id}]);
+    let content: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT content FROM message WHERE conversation_id = $1 AND role = 'assistant' \
+         AND content @> $2::jsonb LIMIT 1",
+    )
+    .bind(conv.0)
+    .bind(&probe)
+    .fetch_optional(pool)
+    .await?;
+    Ok(content.and_then(|c| {
+        c.as_array()?
+            .iter()
+            .find(|b| b["type"] == "tool_use" && b["id"].as_str() == Some(tool_use_id))
+            .and_then(|b| b["name"].as_str())
+            .map(str::to_string)
+    }))
+}
+
+/// `false` means another turn already compacted at least this far, or the retraction epoch moved since `expected_epoch` was
+/// read (the summary is stale) --
+/// never conflated with `Err`, which means the caller itself is wrong:
+/// `covers_through` isn't a message of `conv` at all (e.g. an id from a
+/// different conversation). A caller bug must not look like a merely-lost
+/// race. The same membership check closes the `max(id)` NULL path: once
+/// `covers_through` is confirmed to belong to `conv`, that conversation
+/// has at least one message, so `(SELECT max(id) FROM message WHERE
+/// conversation_id = $1)` below can never be NULL.
+///
+/// The conversation row lock serialises concurrent inserts so NOT EXISTS
+/// cannot pass for both. It is held only for this statement, never across
+/// the summarize LLM call.
+pub async fn insert_summary_if_newer(
+    pool: &PgPool,
+    conv: ConversationId,
+    content: &str,
+    covers_through: i64,
+    trigger_estimate: i32,
+    retained_message_ids: &[i64],
+    expected_epoch: i32,
+) -> anyhow::Result<bool> {
+    let mut tx = pool.begin().await?;
+    let epoch: i32 = sqlx::query_scalar("SELECT retraction_epoch FROM conversation WHERE id = $1 FOR UPDATE")
+        .bind(conv.0)
+        .fetch_one(&mut *tx)
+        .await?;
+    let belongs = sqlx::query("SELECT 1 FROM message WHERE id = $1 AND conversation_id = $2")
+        .bind(covers_through)
+        .bind(conv.0)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if belongs.is_none() {
+        anyhow::bail!(
+            "covers_through message {covers_through} does not belong to conversation {} -- \
+             refusing to summarize past a message from another conversation",
+            conv.0
+        );
+    }
+    if epoch != expected_epoch {
+        // A tombstone committed after the caller read the context: its covering summaries are already deleted and this one was
+        // computed from the pre-retraction text. Dropping `tx` rolls back; nothing was written.
+        return Ok(false);
+    }
+    // See `scrub_nul`'s doc comment: `content` is a TEXT column, same NUL
+    // restriction as jsonb.
+    let content = scrub_nul_str(content);
+    let inserted = sqlx::query(
+        "INSERT INTO conversation_summary \
+           (conversation_id, content, covers_through_message_id, \
+            inserted_after_message_id, trigger_estimate_tokens, retained_message_ids) \
+         SELECT $1, $2, $3, (SELECT max(id) FROM message WHERE conversation_id = $1), $4, $5 \
+         WHERE NOT EXISTS (SELECT 1 FROM conversation_summary \
+                           WHERE conversation_id = $1 AND covers_through_message_id >= $3)",
+    )
+    .bind(conv.0)
+    .bind(content.as_ref())
+    .bind(covers_through)
+    .bind(trigger_estimate)
+    .bind(retained_message_ids)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    tx.commit().await?;
+    Ok(inserted)
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------
+// Message retraction (docs/specs/2026-10-30-v2-conversation-context.md sections 7-9)
+// ---------------------------------------------------------------------------------------------------------------------------
+
+/// What the model, `read_message` and `History` consumers see in place of a retracted user message (D8). The stored content of a
+/// tombstone is the empty JSON string; the placeholder is applied at read time by `load_context` and `load_message`.
+pub const RETRACTED_PLACEHOLDER: &str = "[message retracted by the sender]";
+
+/// A `native_message_id` is stored or matched only up to this many BYTES: it is a btree key in `message_native_message_idx` and in
+/// the `pending_retraction` primary key, so an unbounded adapter-supplied value must not be able to fail a turn.
+pub const MAX_NATIVE_MESSAGE_ID_BYTES: usize = 256;
+
+/// Non-empty, at most [`MAX_NATIVE_MESSAGE_ID_BYTES`] bytes, no NUL (Postgres `text` rejects U+0000, which would turn an adapter-
+/// supplied id into a failed INSERT).
+pub fn valid_native_message_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_NATIVE_MESSAGE_ID_BYTES && !id.contains('\0')
+}
+
+/// The bound the coordinator applies to `Inbound.conversation_ref` (`channel::MAX_CONVERSATION_REF_BYTES`, 512; `check_conversation_ref`:
+/// 1 to 512 bytes, no NUL). A retraction naming anything else cannot match a stored conversation, and an oversize ref in the
+/// `pending_retraction` primary key would fail the INSERT (a btree row limit), so it is `Ignored` and audited instead.
+pub const MAX_RETRACTION_REF_BYTES: usize = 512;
+
+pub fn valid_retraction_ref(conversation_ref: &str) -> bool {
+    !conversation_ref.is_empty() && conversation_ref.len() <= MAX_RETRACTION_REF_BYTES && !conversation_ref.contains('\0')
+}
+
+/// The advisory-lock key serialising `retract_message` and the append of a user row that carries a native id. The length prefix
+/// keeps `("a", "b:c")` and `("a:b", "c")` distinct. Keyed on `(instance, ref)`, not the conversation row, because a retraction can
+/// precede the first stored message (and so the conversation).
+pub fn conversation_messages_lock_key(instance: &str, conversation_ref: &str) -> String {
+    format!("conversation_messages:{}:{}:{}", instance.len(), instance, conversation_ref)
+}
+
+/// First statement of the retraction/persist transactions. Lock order everywhere: this advisory key, then the conversation row,
+/// `task_group`, `task`, message, `conversation_summary`, blob rows (sorted).
+pub(crate) async fn lock_messages(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    instance: &str,
+    conversation_ref: &str,
+) -> anyhow::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(conversation_messages_lock_key(instance, conversation_ref))
+        .execute(&mut **tx)
+        .await
+        .context("retraction: take the messages lock")?;
+    Ok(())
+}
+
+/// The audit row of a retraction event: `erase_core`'s pattern (verb `admin`, the `authz_audit.verb` CHECK allows no `retract`),
+/// `principal` NULL (a channel instance is not a principal), the instance in `via`. `resource` is `conversation:<uuid>` or
+/// `channel_instance:<instance>`; `reason` one of `message_retracted`, `retraction_pending`, `retraction_ignored`. Never the ref,
+/// the native id or any content.
+pub(crate) async fn audit_retraction(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    instance: &str,
+    resource: String,
+    reason: &str,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, created_at) \
+         VALUES (NULL, 'admin', $1, 'allow', $2, $3, now())",
+    )
+    .bind(resource)
+    .bind(reason)
+    .bind(format!("channel:{instance}"))
+    .execute(&mut **tx)
+    .await
+    .context("retraction: write audit row")?;
+    Ok(())
+}
+
+/// What one tombstone removed beyond the row's own content.
+pub(crate) struct TombstoneCounts {
+    pub summaries_deleted: u64,
+    pub blobs_deleted: u64,
+}
+
+/// The shared tombstone routine (spec 7.2 step 5 and 7.3): empties the row in place, bumps `retraction_epoch` (EVERY tombstone,
+/// covered or not), deletes every summary covering the row, deletes the row's attachment bindings and then the blobs nothing else
+/// references. The caller holds the messages advisory lock and the conversation row `FOR UPDATE`; the row is never deleted
+/// (tool pairing, token anchors and the `conversation_summary` FKs keep working).
+pub(crate) async fn tombstone_row(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    instance: &str,
+    conv: uuid::Uuid,
+    message_id: i64,
+) -> anyhow::Result<TombstoneCounts> {
+    sqlx::query("UPDATE message SET content = '\"\"'::jsonb, retracted_at = now() WHERE id = $1 AND conversation_id = $2")
+        .bind(message_id)
+        .bind(conv)
+        .execute(&mut **tx)
+        .await
+        .context("tombstone: empty the row")?;
+    sqlx::query("UPDATE conversation SET retraction_epoch = retraction_epoch + 1 WHERE id = $1")
+        .bind(conv)
+        .execute(&mut **tx)
+        .await
+        .context("tombstone: bump the epoch")?;
+    let summaries_deleted = sqlx::query(
+        "DELETE FROM conversation_summary WHERE conversation_id = $1 AND covers_through_message_id >= $2",
+    )
+    .bind(conv)
+    .bind(message_id)
+    .execute(&mut **tx)
+    .await
+    .context("tombstone: delete covering summaries")?
+    .rows_affected();
+    let shas: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT sha256 FROM message_attachment WHERE message_id = $1 AND channel_instance_id = $2 ORDER BY sha256",
+    )
+    .bind(message_id)
+    .bind(instance)
+    .fetch_all(&mut **tx)
+    .await
+    .context("tombstone: list attachment blobs")?;
+    sqlx::query("DELETE FROM message_attachment WHERE message_id = $1")
+        .bind(message_id)
+        .execute(&mut **tx)
+        .await
+        .context("tombstone: delete bindings")?;
+    // The shared rule (also `erase_core`'s): lock the candidates sorted, delete the unreferenced ones not held by a task output.
+    let blobs_deleted = crate::attachment::delete_unreferenced_blobs(tx, instance, &shas)
+        .await
+        .context("tombstone: delete unreferenced blobs")?;
+    Ok(TombstoneCounts { summaries_deleted, blobs_deleted })
+}
+
+/// What [`retract_message`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetractOutcome {
+    /// The stored user row was emptied in place.
+    Tombstoned { conversation: ConversationId, message_id: i64, summaries_deleted: u64, blobs_deleted: u64 },
+    /// No such stored row yet: remembered for 24 h, consumed by the append of the matching message.
+    Pending,
+    /// An invalid id or ref, the conversation vanished mid-way, or the message was already retracted (a resent frame). Audited,
+    /// nothing stored.
+    Ignored,
+}
+
+/// A `MessageRetracted` frame (spec 7.2), scoped to `(instance, conversation_ref, native_message_id)`; there is no sender check
+/// (an adapter can already delete the whole conversation, and a disappearing-message timer retracts everyone's messages). ONE
+/// transaction: advisory lock; validate; find the conversation and its newest non-retracted USER row with this id; not found ->
+/// `pending_retraction` (refreshing an expired unswept row) and `Pending`, unless the conversation has user rows with this id that
+/// are all already retracted (a resent frame): no pending row, audited, `Ignored` (A27); found -> lock the conversation row `FOR UPDATE` (a
+/// concurrent erase removes it -> `Ignored`), tombstone, audit.
+pub async fn retract_message(
+    pool: &PgPool,
+    instance: &str,
+    conversation_ref: &str,
+    native_message_id: &str,
+) -> anyhow::Result<RetractOutcome> {
+    let mut tx = pool.begin().await.context("retract_message: begin")?;
+    // Validate BEFORE the lock: the lock key embeds the ref, and Postgres `text` rejects a NUL in it. An invalid frame names nothing
+    // stored, so it needs no serialisation.
+    if !valid_retraction_ref(conversation_ref) || !valid_native_message_id(native_message_id) {
+        audit_retraction(&mut tx, instance, format!("channel_instance:{instance}"), "retraction_ignored").await?;
+        tx.commit().await.context("retract_message: commit")?;
+        return Ok(RetractOutcome::Ignored);
+    }
+    lock_messages(&mut tx, instance, conversation_ref).await?;
+    let conv: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT id FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $2")
+            .bind(instance)
+            .bind(conversation_ref)
+            .fetch_optional(&mut *tx)
+            .await
+            .context("retract_message: find the conversation")?;
+    let target: Option<i64> = match conv {
+        Some(c) => sqlx::query_scalar(
+            "SELECT id FROM message WHERE conversation_id = $1 AND role = 'user' AND native_message_id = $2 \
+               AND retracted_at IS NULL ORDER BY id DESC LIMIT 1",
+        )
+        .bind(c)
+        .bind(native_message_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("retract_message: find the row")?,
+        None => None,
+    };
+    if let (Some(c), None) = (conv, target) {
+        let retracted: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM message WHERE conversation_id = $1 AND role = 'user' AND native_message_id = $2 \
+               AND retracted_at IS NOT NULL)",
+        )
+        .bind(c)
+        .bind(native_message_id)
+        .fetch_one(&mut *tx)
+        .await
+        .context("retract_message: find an already retracted row")?;
+        if retracted {
+            audit_retraction(&mut tx, instance, format!("conversation:{c}"), "retraction_ignored").await?;
+            tx.commit().await.context("retract_message: commit")?;
+            return Ok(RetractOutcome::Ignored);
+        }
+    }
+    let (Some(conv), Some(message_id)) = (conv, target) else {
+        // ON CONFLICT refreshes the clock: an EXPIRED but unswept row must not make this fresh frame inert.
+        sqlx::query(
+            "INSERT INTO pending_retraction (channel_instance_id, conversation_ref, native_message_id) VALUES ($1, $2, $3) \
+             ON CONFLICT (channel_instance_id, conversation_ref, native_message_id) DO UPDATE SET created_at = now()",
+        )
+        .bind(instance)
+        .bind(conversation_ref)
+        .bind(native_message_id)
+        .execute(&mut *tx)
+        .await
+        .context("retract_message: record pending")?;
+        let resource = match conv {
+            Some(c) => format!("conversation:{c}"),
+            None => format!("channel_instance:{instance}"),
+        };
+        audit_retraction(&mut tx, instance, resource, "retraction_pending").await?;
+        tx.commit().await.context("retract_message: commit")?;
+        return Ok(RetractOutcome::Pending);
+    };
+    // A concurrent erase (which does not take the messages lock) may have removed the conversation after the lookup above: then
+    // no message is ever updated by id outside this lock.
+    let locked: Option<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM conversation WHERE id = $1 FOR UPDATE")
+        .bind(conv)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("retract_message: lock the conversation")?;
+    if locked.is_none() {
+        audit_retraction(&mut tx, instance, format!("channel_instance:{instance}"), "retraction_ignored").await?;
+        tx.commit().await.context("retract_message: commit")?;
+        return Ok(RetractOutcome::Ignored);
+    }
+    let t = tombstone_row(&mut tx, instance, conv, message_id).await?;
+    audit_retraction(&mut tx, instance, format!("conversation:{conv}"), "message_retracted").await?;
+    tx.commit().await.context("retract_message: commit")?;
+    Ok(RetractOutcome::Tombstoned {
+        conversation: ConversationId(conv),
+        message_id,
+        summaries_deleted: t.summaries_deleted,
+        blobs_deleted: t.blobs_deleted,
+    })
+}
+
+/// Deletes the pending retractions older than the 24 h TTL; run by the sweep tick. The 24 h predicate of the consume query makes an
+/// unswept expired row inert, so this is housekeeping, not a correctness step. Returns how many rows went.
+pub async fn purge_pending_retractions(pool: &PgPool) -> anyhow::Result<u64> {
+    Ok(sqlx::query("DELETE FROM pending_retraction WHERE created_at <= now() - interval '24 hours'")
+        .execute(pool)
+        .await
+        .context("purge_pending_retractions")?
+        .rows_affected())
+}
+
+/// One `History` row: a user or assistant message in the store's own shape.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryRow {
+    pub id: i64,
+    pub role: String,
+    pub content: serde_json::Value,
+    pub ts_ms: i64,
+    pub native_identity: Option<String>,
+}
+
+/// A page of user/assistant rows of the conversation `(channel_instance, conversation_ref)`, NEWEST first, strictly older than
+/// `before` (a message id) when given. `None` = no such conversation FOR THIS INSTANCE (another instance's conversation with the
+/// same ref is indistinguishable from a missing one). Returns at most `limit` rows plus whether older ones remain. Tool rows are
+/// never returned, nor are assistant rows with no text (a tool-call-only turn step).
+pub async fn history_page(
+    pool: &PgPool,
+    channel_instance: &str,
+    conversation_ref: &str,
+    before: Option<i64>,
+    limit: u32,
+) -> anyhow::Result<Option<(Vec<HistoryRow>, bool)>> {
+    let Some(conv) = load_conversation(pool, channel_instance, conversation_ref).await? else {
+        return Ok(None);
+    };
+    let rows: Vec<(i64, String, serde_json::Value, i64, Option<String>)> = sqlx::query_as(
+        "SELECT id, role, content, (extract(epoch FROM created_at) * 1000)::bigint, native_identity \
+         FROM message \
+         WHERE conversation_id = $1 AND ($2::bigint IS NULL OR id < $2) AND retracted_at IS NULL \
+           AND (role = 'user' \
+                OR (role = 'assistant' AND (jsonb_typeof(content) = 'string' \
+                                            OR content @> '[{\"type\": \"text\"}]'::jsonb))) \
+         ORDER BY id DESC LIMIT $3",
+    )
+    .bind(conv.0)
+    .bind(before)
+    .bind(i64::from(limit) + 1)
+    .fetch_all(pool)
+    .await?;
+    let more = rows.len() > limit as usize;
+    let out = rows
+        .into_iter()
+        .take(limit as usize)
+        .map(|(id, role, content, ts_ms, native_identity)| HistoryRow {
+            id,
+            role,
+            content,
+            ts_ms,
+            native_identity,
+        })
+        .collect();
+    Ok(Some((out, more)))
+}
+
+/// What one [`erase`] removed or rewrote (spec section 3.3). Counts only; never content or the ref.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EraseCounts {
+    pub conversation_id: uuid::Uuid,
+    pub messages: u64,
+    pub attachments: u64,
+    pub blobs: u64,
+    pub tasks_scrubbed: u64,
+    pub schedules_cancelled: u64,
+    /// Queued `hook_notice` rows deleted for the conversation.
+    pub hook_notices: u64,
+    /// `task_group` rows deleted for the conversation (docs/specs/2026-10-30-v2-task-join.md 4.10).
+    pub task_groups_removed: u64,
+    /// `pending_retraction` rows deleted for the conversation's ref (docs/specs/2026-10-30-v2-conversation-context.md 7.3).
+    pub pending_retractions: u64,
+}
+
+/// Erases the conversation `(instance, conversation_ref)` and everything derived from it, in ONE transaction
+/// (docs/specs/2026-10-14-v2-conversation-deletion.md section 3.3; issue #50). `Ok(None)` = no such conversation FOR THIS
+/// INSTANCE (another instance's conversation with the same ref is indistinguishable from a missing one) and nothing changed.
+///
+/// The caller must hold the conversation's turn slot (a running turn would otherwise keep appending to a deleted
+/// conversation, and a queued one would recreate it); this function cannot see in-memory turn state.
+///
+/// Order is load-bearing: the task scrub runs BEFORE the conversation DELETE because the `conversation_cancels_tasks`
+/// trigger (migrations 0029/0030) matches `conversation_id = OLD.id AND status = 'running'` and the scrub leaves
+/// `conversation_id` alone; the blobs are deleted AFTER it because the `message_attachment` references must already be gone.
+pub async fn erase(
+    pool: &PgPool,
+    instance: &str,
+    conversation_ref: &str,
+) -> anyhow::Result<Option<EraseCounts>> {
+    erase_core(pool, instance, EraseTarget::Ref(conversation_ref), EraseBy::Channel).await
+}
+
+/// `erase` for an operator: addresses the conversation by id and audits the admin actor (`principal = actor`,
+/// `via = 'admin'`), never the ref. `Ok(None)` = unknown id. Same turn-slot precondition as [`erase`].
+pub async fn erase_by_id(
+    pool: &PgPool,
+    id: uuid::Uuid,
+    actor: crate::PrincipalId,
+) -> anyhow::Result<Option<EraseCounts>> {
+    let Some((instance, _ref)) = conversation_slot(pool, id).await? else {
+        return Ok(None);
+    };
+    erase_core(pool, &instance, EraseTarget::Id(id), EraseBy::Admin(actor.0)).await
+}
+
+/// `(channel_instance_id, conversation_ref)` of a conversation id (the admin route needs it for the turn-slot key).
+pub async fn conversation_slot(
+    pool: &PgPool,
+    id: uuid::Uuid,
+) -> anyhow::Result<Option<(String, String)>> {
+    sqlx::query_as("SELECT channel_instance_id, conversation_ref FROM conversation WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .context("conversation_slot")
+}
+
+/// Ids of the conversations a principal owns, oldest first.
+pub async fn owned_conversation_ids(
+    pool: &PgPool,
+    owner: uuid::Uuid,
+) -> anyhow::Result<Vec<uuid::Uuid>> {
+    sqlx::query_scalar("SELECT id FROM conversation WHERE owner_principal = $1 ORDER BY created_at, id")
+        .bind(owner)
+        .fetch_all(pool)
+        .await
+        .context("owned_conversation_ids")
+}
+
+#[derive(Clone, Copy)]
+enum EraseTarget<'a> {
+    Ref(&'a str),
+    Id(uuid::Uuid),
+}
+
+enum EraseBy {
+    Channel,
+    Admin(uuid::Uuid),
+}
+
+async fn erase_core(
+    pool: &PgPool,
+    instance: &str,
+    target: EraseTarget<'_>,
+    by: EraseBy,
+) -> anyhow::Result<Option<EraseCounts>> {
+    let mut tx = pool.begin().await.context("erase: begin transaction")?;
+    // Same key as create_schedule / put / delete / rotate of a channel instance: no live schedule can appear mid-erase.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("channel_instance:{instance}"))
+        .execute(&mut *tx)
+        .await
+        .context("erase: take instance lock")?;
+    let found: Option<(uuid::Uuid, String)> = match target {
+        EraseTarget::Ref(r) => {
+            sqlx::query_as(
+                "SELECT id, conversation_ref FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $2 FOR UPDATE",
+            )
+            .bind(instance)
+            .bind(r)
+            .fetch_optional(&mut *tx)
+            .await
+        }
+        EraseTarget::Id(id) => {
+            sqlx::query_as(
+                "SELECT id, conversation_ref FROM conversation WHERE channel_instance_id = $1 AND id = $2 FOR UPDATE",
+            )
+            .bind(instance)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+        }
+    }
+    .context("erase: look up conversation")?;
+    let Some((conv, conversation_ref)) = found else {
+        // A ref with no conversation row can still have pending retractions (a retraction that never found its message): remove
+        // them and COMMIT (nothing else was written, so the transaction holds only this delete). By id there is no ref to clean.
+        if let EraseTarget::Ref(r) = target {
+            sqlx::query("DELETE FROM pending_retraction WHERE channel_instance_id = $1 AND conversation_ref = $2")
+                .bind(instance)
+                .bind(r)
+                .execute(&mut *tx)
+                .await
+                .context("erase: delete pending retractions of an absent conversation")?;
+            tx.commit().await.context("erase: commit")?;
+        }
+        return Ok(None); // by id: dropping `tx` rolls back; nothing was written
+    };
+    let conversation_ref = conversation_ref.as_str();
+    let placeholder = format!("erased:{conv}");
+
+    // Task groups (docs/specs/2026-10-30-v2-task-join.md 4.10). Lock order conversation -> task_group -> task, the order
+    // `mark_ready_groups` takes (group row, then its member tasks): deleting the groups BEFORE any task-row lock below lets the FK
+    // `ON DELETE SET NULL` clear the members' group_id in that order (the reverse order could deadlock, 40P01). Also before the task
+    // scrub, which rewrites the conversation_ref the second predicate matches on.
+    let task_groups_removed = sqlx::query(
+        "DELETE FROM task_group WHERE conversation_id = $1 OR (channel_instance_id = $2 AND conversation_ref = $3)",
+    )
+    .bind(conv)
+    .bind(instance)
+    .bind(conversation_ref)
+    .execute(&mut *tx)
+    .await
+    .context("erase: delete task groups")?
+    .rows_affected();
+
+    let messages: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM message WHERE conversation_id = $1")
+            .bind(conv)
+            .fetch_one(&mut *tx)
+            .await
+            .context("erase: count messages")?;
+    let attachments: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM message_attachment ma JOIN message m ON m.id = ma.message_id WHERE m.conversation_id = $1",
+    )
+    .bind(conv)
+    .fetch_one(&mut *tx)
+    .await
+    .context("erase: count attachments")?;
+    let shas: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT ma.sha256 FROM message_attachment ma JOIN message m ON m.id = ma.message_id \
+         WHERE m.conversation_id = $1 AND ma.channel_instance_id = $2 ORDER BY ma.sha256",
+    )
+    .bind(conv)
+    .bind(instance)
+    .fetch_all(&mut *tx)
+    .await
+    .context("erase: list attachment blobs")?;
+
+    // Result text snapshotted for a pending `on_task_complete` event must not outlive the conversation it came from. The event row
+    // itself stays (it is built from the scrubbed task row at delivery); only the snapshot goes. Runs BEFORE the task scrub below:
+    // the scrub overwrites the conversation_ref this subquery matches on.
+    sqlx::query(
+        "UPDATE task_event_outbox SET result_text = NULL, result_truncated = NULL \
+         WHERE result_text IS NOT NULL AND task_id IN ( \
+             SELECT id FROM task WHERE (channel_instance_id = $1 AND conversation_ref = $2) OR conversation_id = $3)",
+    )
+    .bind(instance)
+    .bind(conversation_ref)
+    .bind(conv)
+    .execute(&mut *tx)
+    .await
+    .context("erase: null task event result snapshots")?;
+
+    // Staged task output of the tasks scrubbed below: the chunks go first (the scrub overwrites the conversation_ref this subquery
+    // matches on). Task rows are scrubbed in place, never deleted, so the FK cascade of task_output_chunk never fires.
+    // The rows are locked FOR UPDATE first: an in-flight `stage_chunk` (counter UPDATE done, chunk INSERT uncommitted) holds
+    // its row lock, so this waits for it to commit; the DELETE below then runs as a new READ COMMITTED statement and sees its
+    // chunk. A stage that starts after our lock blocks on the row until this tx ends, when the conversation DELETE has
+    // cancelled the task (trigger), so it answers NotRunning. No chunk can survive the scrub's `output_staged = 0`.
+    sqlx::query(
+        "SELECT id FROM task WHERE (channel_instance_id = $1 AND conversation_ref = $2) OR conversation_id = $3 \
+         ORDER BY id FOR UPDATE",
+    )
+    .bind(instance)
+    .bind(conversation_ref)
+    .bind(conv)
+    .execute(&mut *tx)
+    .await
+    .context("erase: lock tasks")?;
+    sqlx::query(
+        "DELETE FROM task_output_chunk WHERE task_id IN ( \
+             SELECT id FROM task WHERE (channel_instance_id = $1 AND conversation_ref = $2) OR conversation_id = $3)",
+    )
+    .bind(instance)
+    .bind(conversation_ref)
+    .bind(conv)
+    .execute(&mut *tx)
+    .await
+    .context("erase: delete staged task output")?;
+
+    // Tasks: content out, shape kept. Must not touch status / ended_at / cancelled_by / delivery_status (CHECKs),
+    // keeps result_preview NULL-ness (task_result_shape), and leaves conversation_id for the trigger.
+    let tasks_scrubbed = sqlx::query(
+        "UPDATE task SET description = '[erased]', \
+                result_preview = CASE WHEN result_preview IS NULL THEN NULL ELSE '[erased]' END, \
+                result_content = NULL, progress_note = NULL, output_sha256 = NULL, output_size = NULL, \
+                output_staged = 0, conversation_ref = $3 \
+         WHERE (channel_instance_id = $1 AND conversation_ref = $2) OR conversation_id = $4",
+    )
+    .bind(instance)
+    .bind(conversation_ref)
+    .bind(&placeholder)
+    .bind(conv)
+    .execute(&mut *tx)
+    .await
+    .context("erase: scrub tasks")?
+    .rows_affected();
+
+    // Schedules: soft cancel (both columns together: schedule_cancel_pair), prompt text cleared, ref overwritten.
+    // One statement: lock the rows, then count exactly those this erase moved from live to cancelled.
+    let schedules_cancelled: i64 = sqlx::query_scalar(
+        "WITH t AS (SELECT id, cancelled_at IS NULL AS live FROM schedule \
+                    WHERE channel_instance_id = $1 AND conversation_ref = $2 FOR UPDATE), \
+              u AS (UPDATE schedule s SET payload = '', conversation_ref = $3, \
+                           cancelled_at = COALESCE(s.cancelled_at, now()), \
+                           cancelled_by = COALESCE(s.cancelled_by, 'system:conversation_deleted') \
+                    FROM t WHERE s.id = t.id RETURNING t.live) \
+         SELECT count(*) FILTER (WHERE live) FROM u",
+    )
+    .bind(instance)
+    .bind(conversation_ref)
+    .bind(&placeholder)
+    .fetch_one(&mut *tx)
+    .await
+    .context("erase: cancel schedules")?;
+
+    // Other plain refs. A NULL service origin means "no notice target"; a NULLed link code simply stops matching.
+    sqlx::query("UPDATE service SET origin_conversation = NULL WHERE origin_instance = $1 AND origin_conversation = $2")
+        .bind(instance)
+        .bind(conversation_ref)
+        .execute(&mut *tx)
+        .await
+    .context("erase: null service origin")?;
+    sqlx::query("UPDATE link_code SET pending_conversation_ref = NULL WHERE instance_id = $1 AND pending_conversation_ref = $2")
+        .bind(instance)
+        .bind(conversation_ref)
+        .execute(&mut *tx)
+        .await
+    .context("erase: null link code ref")?;
+
+    // #155: undelivered ends hold reply text for this conversation; drop them before the ref is gone.
+    sqlx::query("DELETE FROM channel_outbound WHERE channel_instance_id = $1 AND conversation_ref = $2")
+        .bind(instance)
+        .bind(conversation_ref)
+        .execute(&mut *tx)
+        .await
+        .context("erase: delete queued channel ends")?;
+
+    // Hook notices queued for this conversation hold capability text for it (docs/specs/2026-10-30-v2-hook-notices.md 4.8): drop them
+    // before the ref is gone, so a conversation re-created under the same ref never receives them.
+    let hook_notices = crate::hook_notice::delete_for_conversation(&mut *tx, instance, conversation_ref)
+        .await
+        .context("erase: delete queued hook notices")?;
+
+    // Retractions waiting for a message of this ref must not outlive it: a conversation re-created under the same ref would
+    // otherwise tombstone its first message that reuses the id. Not order-sensitive. (Both targets: the ref is known either way.)
+    let pending_retractions =
+        sqlx::query("DELETE FROM pending_retraction WHERE channel_instance_id = $1 AND conversation_ref = $2")
+            .bind(instance)
+            .bind(conversation_ref)
+            .execute(&mut *tx)
+            .await
+            .context("erase: delete pending retractions")?
+            .rows_affected();
+
+    // The conversation: cascades message (-> message_attachment) and conversation_summary; the trigger cancels running
+    // tasks; task.conversation_id becomes NULL.
+    sqlx::query("DELETE FROM conversation WHERE id = $1")
+        .bind(conv)
+        .execute(&mut *tx)
+        .await
+        .context("erase: delete conversation")?;
+
+    // Blobs nobody references any more (this conversation's own tasks were scrubbed above, so they no longer count as holders).
+    let blobs = crate::attachment::delete_unreferenced_blobs(&mut tx, instance, &shas).await.context("erase: delete blobs")?;
+
+    let counts = EraseCounts {
+        conversation_id: conv,
+        messages: messages as u64,
+        attachments: attachments as u64,
+        blobs,
+        tasks_scrubbed,
+        schedules_cancelled: schedules_cancelled as u64,
+        hook_notices,
+        task_groups_removed,
+        pending_retractions,
+    };
+    // The fact of the erasure, not its content: the uuid and counts, never the ref. principal is NULL (a channel instance
+    // is not a principal); the instance rides in `via`, which the admin audit view already shows.
+    let (principal, via, who): (Option<uuid::Uuid>, String, String) = match by {
+        EraseBy::Channel => (
+            None,
+            format!("channel:{instance}"),
+            format!("channel instance {instance}"),
+        ),
+        EraseBy::Admin(a) => (Some(a), "admin".to_string(), "admin".to_string()),
+    };
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, created_at) \
+         VALUES ($1, 'admin', $2, 'allow', $3, $4, now())",
+    )
+    .bind(principal)
+    .bind(format!("conversation:{conv}"))
+    .bind(format!(
+        "conversation erased by {who}: messages={} attachments={} blobs={} tasks_scrubbed={} schedules_cancelled={}",
+        counts.messages, counts.attachments, counts.blobs, counts.tasks_scrubbed, counts.schedules_cancelled
+    ))
+    .bind(via)
+    .execute(&mut *tx)
+    .await
+    .context("erase: write audit row")?;
+    tx.commit().await.context("erase: commit")?;
+    Ok(Some(counts))
+}

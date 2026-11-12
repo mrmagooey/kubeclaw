@@ -1,4 +1,0 @@
-browser :: Executed 4/4 tests (4 passed, 0 failed, 0 skipped) :: traps=0
-execute-agent :: Executed 2/2 tests (1 passed, 1 failed, 0 skipped) :: traps=0
-tool-pods :: Executed 2/2 tests (1 passed, 1 failed, 0 skipped) :: traps=0
-MODEL1_DONE

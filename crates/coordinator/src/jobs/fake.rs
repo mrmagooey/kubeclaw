@@ -1,0 +1,923 @@
+//! A `JobRunner` fake for integration tests (`tests/turn_loop.rs`, a later
+//! task) that must not depend on a live cluster. Results are canned by
+//! tool name, chosen up front by the test author, so a test can force any
+//! of `JobResult`'s three shapes — including `Timeout`, which is otherwise
+//! only reachable by actually waiting out a real deadline.
+
+use super::{
+    BackgroundStart, BgObservation, DeleteOutcome, JobResult, JobRunner, ServiceGrant,
+    StartOutcome, ToolInvocation, ToolManifestRow, WorkspaceAttachment,
+};
+use crate::fake_sync::{Gate, Rendezvous};
+use async_trait::async_trait;
+use kubeclaw_store::task::TaskId;
+use kubeclaw_store::PrincipalId;
+use std::collections::HashMap;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+#[derive(Debug, Clone)]
+pub enum FakeStart {
+    /// `start_background` returns `StartOutcome::Fed` (the default when nothing is scripted).
+    Fed,
+    /// `start_background` returns `StartOutcome::Failed(result)`: a definitive failed start.
+    Failed(JobResult),
+    /// `start_background` returns an `Err` (an unexpected infrastructure error).
+    Error(String),
+    /// Never resolves.
+    Hang,
+}
+
+#[derive(Debug, Clone)]
+pub enum FakeDelete {
+    /// `DeleteOutcome::Deleted` (the default when nothing is scripted).
+    Deleted,
+    /// `DeleteOutcome::NotFound`: the Job was never created or is already gone.
+    NotFound,
+    /// `delete_background` returns an `Err`; the reaper retries next tick.
+    Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StartRecord {
+    /// The task (= Job) id the request was made for.
+    pub task: TaskId,
+    /// The tool's manifest name.
+    pub tool: String,
+    /// The invocation the tool is fed on stdin.
+    pub inv: ToolInvocation,
+    /// The original principal (the user the Job runs for).
+    pub principal: PrincipalId,
+    /// How many workspace attachments were passed (their bytes are not kept).
+    pub attachments: usize,
+    /// The gateway delegation token, if one was minted.
+    pub delegation: Option<String>,
+    /// The identity token, if one was minted.
+    pub identity: Option<String>,
+    /// The effective deadline (declared value clamped to the operator ceiling).
+    pub deadline_seconds: u64,
+    /// The service grant the request carried.
+    pub services: ServiceGrant,
+}
+
+/// A queue whose last element repeats for ever.
+struct Script<T: Clone>(VecDeque<T>);
+impl<T: Clone> Script<T> {
+    fn next(&mut self) -> Option<T> {
+        if self.0.len() > 1 {
+            self.0.pop_front()
+        } else {
+            self.0.front().cloned()
+        }
+    }
+}
+
+#[derive(Default)]
+struct Bg {
+    start: HashMap<TaskId, FakeStart>,
+    observe: HashMap<TaskId, Script<Result<BgObservation, String>>>,
+    collect: HashMap<TaskId, Script<Result<JobResult, String>>>,
+    delete: HashMap<TaskId, Script<FakeDelete>>,
+    /// Tasks whose observe / collect / delete never returns (a degraded Kubernetes API).
+    hang_observe: std::collections::HashSet<TaskId>,
+    panic_observe: std::collections::HashSet<TaskId>,
+    hang_collect: std::collections::HashSet<TaskId>,
+    hang_delete: std::collections::HashSet<TaskId>,
+    started: Vec<StartRecord>,
+    observed: HashMap<TaskId, usize>,
+    collected: Vec<TaskId>,
+    deleted: Vec<TaskId>,
+}
+
+/// A scriptable in-memory `JobRunner`: `run` answers from `canned` results; the four background methods answer from
+/// per-task scripts (the LAST scripted value repeats) and record every call, so integration tests assert against what the
+/// turn loop handed the runner with no cluster. Unscripted: start `Fed`, observe `Running{fed:true}`, delete `Deleted`,
+/// collect an error. `hang_*` makes one call never return (a degraded API).
+pub struct FakeJobRunner {
+    /// Background-job scripts and recorders (G5c).
+    bg: Mutex<Bg>,
+    canned: HashMap<String, JobResult>,
+    /// (tool name, attachments) recorded on EVERY call, whether or not
+    /// a canned result exists for it -- integration tests (Task 3)
+    /// assert against this to prove the turn loop passed the right
+    /// bytes through, with no live cluster.
+    received: Mutex<Vec<(String, Vec<WorkspaceAttachment>)>>,
+    /// (tool name, delegation) recorded on every call.
+    delegations: Mutex<Vec<(String, Option<String>)>>,
+    /// (tool name, identity) recorded on every call.
+    identities: Mutex<Vec<(String, Option<String>)>>,
+    /// (tool name, grant) of every `run_with_services` call.
+    grants: Mutex<Vec<(String, ServiceGrant)>>,
+    /// The operator egress profiles this fake resolves tool calls against (default: none).
+    egress: Mutex<std::sync::Arc<crate::egress::EgressProfiles>>,
+    /// Per tool name: `run` enters each rendezvous in registration order (a `target` of 1 is a pure tracker); the last waits for its target.
+    rendezvous: HashMap<String, Vec<Arc<Rendezvous>>>,
+    /// Per tool name: `run` answers only after the gate opened.
+    waits: HashMap<String, Arc<Gate>>,
+    /// Per tool name: the gate opens right after `run` answered.
+    opens: HashMap<String, Arc<Gate>>,
+    /// Per tool name: `run` stays in flight this long (after its rendezvous and gate) before it answers.
+    holds: HashMap<String, std::time::Duration>,
+}
+
+impl FakeJobRunner {
+    pub fn new(canned: HashMap<String, JobResult>) -> Self {
+        FakeJobRunner {
+            bg: Mutex::new(Bg::default()),
+            canned,
+            received: Mutex::new(Vec::new()),
+            delegations: Mutex::new(Vec::new()),
+            identities: Mutex::new(Vec::new()),
+            grants: Mutex::new(Vec::new()),
+            egress: Mutex::new(Default::default()),
+            rendezvous: HashMap::new(),
+            waits: HashMap::new(),
+            opens: HashMap::new(),
+            holds: HashMap::new(),
+        }
+    }
+
+    /// `run` of `tool` stays in flight for `hold` before it answers: calls that wrongly overlap then do so inside the window a
+    /// rendezvous tracker observes. A correct schedule never depends on it.
+    pub fn with_hold(mut self, tool: &str, hold: std::time::Duration) -> Self {
+        self.holds.insert(tool.to_string(), hold);
+        self
+    }
+
+    /// `run` of `tool` registers with `rv` and waits until its target number of Jobs are in flight at once (or its timeout elapses).
+    pub fn with_rendezvous(mut self, tool: &str, rv: Arc<Rendezvous>) -> Self {
+        self.rendezvous.entry(tool.to_string()).or_default().push(rv);
+        self
+    }
+
+    /// `run` of `tool` answers only after `gate` opened.
+    pub fn with_wait_for(mut self, tool: &str, gate: Arc<Gate>) -> Self {
+        self.waits.insert(tool.to_string(), gate);
+        self
+    }
+
+    /// `gate` opens right after `run` of `tool` answered.
+    pub fn with_opens(mut self, tool: &str, gate: Arc<Gate>) -> Self {
+        self.opens.insert(tool.to_string(), gate);
+        self
+    }
+
+    /// The highest number of Jobs of `tool` that were in flight together, by its first rendezvous (0 when none was set for it).
+    pub fn in_flight_peak(&self, tool: &str) -> usize {
+        self.rendezvous.get(tool).and_then(|v| v.first()).map_or(0, |rv| rv.peak())
+    }
+
+    /// Gives the fake operator egress profiles, so the turn loop's P9 gate sees them.
+    pub fn set_egress_profiles(&self, p: std::sync::Arc<crate::egress::EgressProfiles>) {
+        *self.egress.lock().unwrap() = p;
+    }
+
+    /// `(tool name, grant)` of every `run_with_services` call (plain `run` calls are not recorded here).
+    pub fn service_grants(&self) -> Vec<(String, ServiceGrant)> {
+        self.grants.lock().unwrap().clone()
+    }
+
+    pub fn script_start(&self, task: TaskId, s: FakeStart) {
+        self.bg.lock().unwrap().start.insert(task, s);
+    }
+
+    /// The LAST value is sticky.
+    pub fn script_observations(&self, task: TaskId, seq: Vec<Result<BgObservation, String>>) {
+        self.bg
+            .lock()
+            .unwrap()
+            .observe
+            .insert(task, Script(seq.into()));
+    }
+
+    /// The last value is sticky.
+    pub fn script_collect(&self, task: TaskId, seq: Vec<Result<JobResult, String>>) {
+        self.bg
+            .lock()
+            .unwrap()
+            .collect
+            .insert(task, Script(seq.into()));
+    }
+
+    /// The last value is sticky.
+    pub fn script_delete(&self, task: TaskId, seq: Vec<FakeDelete>) {
+        self.bg
+            .lock()
+            .unwrap()
+            .delete
+            .insert(task, Script(seq.into()));
+    }
+
+    /// `observe_background(task)` never returns (it still counts as observed).
+    pub fn hang_observe(&self, task: TaskId) {
+        self.bg.lock().unwrap().hang_observe.insert(task);
+    }
+
+    /// `observe_background(task)` panics (a supervisor-crash test).
+    pub fn panic_on_observe(&self, task: TaskId) {
+        self.bg.lock().unwrap().panic_observe.insert(task);
+    }
+
+    /// `collect_background(task)` never returns (it is still recorded as collected).
+    pub fn hang_collect(&self, task: TaskId) {
+        self.bg.lock().unwrap().hang_collect.insert(task);
+    }
+
+    /// `delete_background(task)` never returns (it is still recorded as deleted).
+    pub fn hang_delete(&self, task: TaskId) {
+        self.bg.lock().unwrap().hang_delete.insert(task);
+    }
+
+    pub fn started(&self) -> Vec<StartRecord> {
+        self.bg.lock().unwrap().started.clone()
+    }
+
+    pub fn observed(&self, task: TaskId) -> usize {
+        self.bg
+            .lock()
+            .unwrap()
+            .observed
+            .get(&task)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn collected(&self) -> Vec<TaskId> {
+        self.bg.lock().unwrap().collected.clone()
+    }
+
+    /// One entry per delete CALL, including failing ones.
+    pub fn deleted(&self) -> Vec<TaskId> {
+        self.bg.lock().unwrap().deleted.clone()
+    }
+
+    /// The delegation tokens this runner was handed for `tool_name`, in
+    /// call order.
+    pub fn delegations_for(&self, tool_name: &str) -> Vec<Option<String>> {
+        self.delegations
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name == tool_name)
+            .map(|(_, d)| d.clone())
+            .collect()
+    }
+
+    /// The identity tokens this runner was handed for `tool_name`, in call order.
+    pub fn identities_for(&self, tool_name: &str) -> Vec<Option<String>> {
+        self.identities
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name == tool_name)
+            .map(|(_, i)| i.clone())
+            .collect()
+    }
+
+    /// Every `(tool_name, attachments)` this runner has observed via
+    /// `run()`, in call order.
+    pub fn received(&self) -> Vec<(String, Vec<WorkspaceAttachment>)> {
+        self.received.lock().unwrap().clone()
+    }
+
+    /// Convenience filter: just the attachment lists this runner saw
+    /// for calls to `tool_name`, in call order.
+    pub fn received_for(&self, tool_name: &str) -> Vec<Vec<WorkspaceAttachment>> {
+        self.received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name == tool_name)
+            .map(|(_, atts)| atts.clone())
+            .collect()
+    }
+}
+
+#[async_trait]
+impl JobRunner for FakeJobRunner {
+    fn egress_gate(&self, tool: &ToolManifestRow) -> crate::egress::EgressGate {
+        self.egress.lock().unwrap().gate(&tool.name, &tool.image)
+    }
+
+    async fn run(
+        &self,
+        tool: &ToolManifestRow,
+        _inv: &ToolInvocation,
+        _principal: &PrincipalId,
+        attachments: &[WorkspaceAttachment],
+        delegation: Option<&str>,
+        identity: Option<&str>,
+    ) -> anyhow::Result<JobResult> {
+        self.identities
+            .lock()
+            .unwrap()
+            .push((tool.name.clone(), identity.map(str::to_string)));
+        self.delegations
+            .lock()
+            .unwrap()
+            .push((tool.name.clone(), delegation.map(str::to_string)));
+        self.received
+            .lock()
+            .unwrap()
+            .push((tool.name.clone(), attachments.to_vec()));
+        let mut in_flight = Vec::new();
+        for rv in self.rendezvous.get(&tool.name).into_iter().flatten() {
+            in_flight.push(rv.enter().await);
+        }
+        if let Some(gate) = self.waits.get(&tool.name) {
+            gate.wait().await;
+        }
+        if let Some(hold) = self.holds.get(&tool.name) {
+            tokio::time::sleep(*hold).await;
+        }
+        let answer = self.canned.get(&tool.name).cloned().ok_or_else(|| {
+            anyhow::anyhow!("FakeJobRunner: no canned result for tool '{}'", tool.name)
+        });
+        if let Some(gate) = self.opens.get(&tool.name) {
+            gate.open();
+        }
+        for entry in in_flight {
+            entry.finish();
+        }
+        answer
+    }
+
+    async fn run_with_services(
+        &self,
+        tool: &ToolManifestRow,
+        inv: &ToolInvocation,
+        principal: &PrincipalId,
+        attachments: &[WorkspaceAttachment],
+        delegation: Option<&str>,
+        identity: Option<&str>,
+        services: &ServiceGrant,
+    ) -> anyhow::Result<JobResult> {
+        self.grants
+            .lock()
+            .unwrap()
+            .push((tool.name.clone(), services.clone()));
+        self.run(tool, inv, principal, attachments, delegation, identity)
+            .await
+    }
+
+    async fn start_background(&self, req: &BackgroundStart) -> anyhow::Result<StartOutcome> {
+        let script = {
+            let mut g = self.bg.lock().unwrap();
+            g.started.push(StartRecord {
+                task: req.task,
+                tool: req.tool.name.clone(),
+                inv: req.inv.clone(),
+                principal: req.principal,
+                attachments: req.attachments.len(),
+                delegation: req.delegation.clone(),
+                identity: req.identity.clone(),
+                deadline_seconds: req.deadline_seconds,
+                services: req.services.clone(),
+            });
+            g.start.get(&req.task).cloned().unwrap_or(FakeStart::Fed)
+        };
+        match script {
+            FakeStart::Fed => Ok(StartOutcome::Fed),
+            FakeStart::Failed(r) => Ok(StartOutcome::Failed(r)),
+            FakeStart::Error(m) => Err(anyhow::anyhow!(m)),
+            FakeStart::Hang => std::future::pending::<anyhow::Result<StartOutcome>>().await,
+        }
+    }
+
+    async fn observe_background(&self, task: TaskId) -> anyhow::Result<BgObservation> {
+        let (hang, panics) = {
+            let mut g = self.bg.lock().unwrap();
+            *g.observed.entry(task).or_default() += 1;
+            (
+                g.hang_observe.contains(&task),
+                g.panic_observe.contains(&task),
+            )
+        };
+        if panics {
+            panic!("FakeJobRunner: scripted observe panic");
+        }
+        if hang {
+            return std::future::pending().await;
+        }
+        let mut g = self.bg.lock().unwrap();
+        match g.observe.get_mut(&task).and_then(Script::next) {
+            Some(Ok(o)) => Ok(o),
+            Some(Err(m)) => Err(anyhow::anyhow!(m)),
+            None => Ok(BgObservation::Running { fed: true }),
+        }
+    }
+
+    async fn collect_background(&self, task: TaskId) -> anyhow::Result<JobResult> {
+        let hang = {
+            let mut g = self.bg.lock().unwrap();
+            g.collected.push(task);
+            g.hang_collect.contains(&task)
+        };
+        if hang {
+            return std::future::pending().await;
+        }
+        let mut g = self.bg.lock().unwrap();
+        match g.collect.get_mut(&task).and_then(Script::next) {
+            Some(Ok(r)) => Ok(r),
+            Some(Err(m)) => Err(anyhow::anyhow!(m)),
+            None => Err(anyhow::anyhow!("FakeJobRunner: no scripted collect")),
+        }
+    }
+
+    async fn delete_background(&self, task: TaskId) -> anyhow::Result<DeleteOutcome> {
+        let hang = {
+            let mut g = self.bg.lock().unwrap();
+            g.deleted.push(task);
+            g.hang_delete.contains(&task)
+        };
+        if hang {
+            return std::future::pending().await;
+        }
+        let mut g = self.bg.lock().unwrap();
+        match g.delete.get_mut(&task).and_then(Script::next) {
+            Some(FakeDelete::Deleted) | None => Ok(DeleteOutcome::Deleted),
+            Some(FakeDelete::NotFound) => Ok(DeleteOutcome::NotFound),
+            Some(FakeDelete::Error(m)) => Err(anyhow::anyhow!(m)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jobs::{JobResult, ToolInvocation, ToolManifestRow};
+    use kubeclaw_store::PrincipalId;
+    use std::collections::HashMap;
+
+    fn tool(name: &str) -> ToolManifestRow {
+        ToolManifestRow {
+        requires_approval: false,
+        parallel_safe: false,
+        user_services: false,
+            uses: Default::default(),
+            name: name.to_string(),
+            image: "example.com/x@sha256:2222222222222222222222222222222222222222222222222222222222222222".to_string(),
+            description: "test".to_string(),
+            args_json_schema: serde_json::json!({}),
+            credentials: vec![],
+            resources: serde_json::json!({}),
+            timeout_seconds: 10,
+            needs_workspace: false,
+            identity_claims: None,
+            background_deadline_seconds: None,
+            background_reporting: false,
+            scratch_mib: None,
+            run_as: None,
+            shm_mib: None,
+        }
+    }
+
+    fn invocation(name: &str) -> ToolInvocation {
+        ToolInvocation {
+            tool: name.to_string(),
+            arguments: serde_json::json!({}),
+            turn_id: "turn-1".to_string(),
+            workspace: "/workspace".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn returns_the_canned_result_for_a_known_tool_name() {
+        let mut canned = HashMap::new();
+        canned.insert(
+            "web_search".to_string(),
+            JobResult::Ok(serde_json::json!({"content": [], "isError": false})),
+        );
+        let runner = FakeJobRunner::new(canned);
+        let principal = PrincipalId(uuid::Uuid::new_v4());
+        let result = runner
+            .run(
+                &tool("web_search"),
+                &invocation("web_search"),
+                &principal,
+                &[],
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result,
+            JobResult::Ok(serde_json::json!({"content": [], "isError": false}))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_uncanned_tool_name_is_a_loud_error_not_a_default_success() {
+        let runner = FakeJobRunner::new(HashMap::new());
+        let principal = PrincipalId(uuid::Uuid::new_v4());
+        let err = runner
+            .run(
+                &tool("unmapped"),
+                &invocation("unmapped"),
+                &principal,
+                &[],
+                None,
+                None,
+            )
+            .await
+            .expect_err("no canned result should be a hard error, not a silent Ok");
+        assert!(err.to_string().contains("unmapped"));
+    }
+
+    #[tokio::test]
+    async fn timeout_and_error_are_distinct_even_when_error_carries_exit_code_zero() {
+        // The regression this pins: M1 once collapsed "never started" and
+        // "ran and failed" into the same observable state. A canned
+        // `Timeout` and a canned `Error { exit_code: 0, .. }` must not
+        // compare equal, and callers matching on the result must be able to
+        // tell them apart.
+        let mut canned = HashMap::new();
+        canned.insert("slow".to_string(), JobResult::Timeout);
+        canned.insert(
+            "broken".to_string(),
+            JobResult::Error {
+                exit_code: 0,
+                stderr_tail: String::new(),
+            },
+        );
+        let runner = FakeJobRunner::new(canned);
+        let principal = PrincipalId(uuid::Uuid::new_v4());
+        let slow = runner
+            .run(
+                &tool("slow"),
+                &invocation("slow"),
+                &principal,
+                &[],
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let broken = runner
+            .run(
+                &tool("broken"),
+                &invocation("broken"),
+                &principal,
+                &[],
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_ne!(slow, broken);
+        assert!(matches!(slow, JobResult::Timeout));
+        assert!(matches!(broken, JobResult::Error { exit_code: 0, .. }));
+    }
+
+    #[test]
+    fn job_runner_trait_object_is_send_and_sync() {
+        // The concurrency model (opted-in `parallel_safe` calls of one model
+        // reply run concurrently) depends on `run()`'s future never pinning a thread and
+        // being safely awaited from wherever the turn loop fans out
+        // parallel tool calls — both require the trait object itself to be
+        // `Send + Sync`. A compile failure here is the check; there's
+        // nothing to run at runtime.
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<std::sync::Arc<dyn JobRunner>>();
+    }
+
+    #[tokio::test]
+    async fn records_the_attachments_it_was_given_even_when_empty() {
+        let runner = FakeJobRunner::new(HashMap::from([(
+            "web_search".to_string(),
+            JobResult::Ok(serde_json::json!({"content": [], "isError": false})),
+        )]));
+        let principal = PrincipalId(uuid::Uuid::new_v4());
+        runner
+            .run(
+                &tool("web_search"),
+                &invocation("web_search"),
+                &principal,
+                &[],
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(runner.received_for("web_search"), vec![Vec::new()]);
+    }
+
+    #[tokio::test]
+    async fn records_non_empty_attachments_exactly() {
+        let runner = FakeJobRunner::new(HashMap::from([(
+            "workspace_tool".to_string(),
+            JobResult::Ok(serde_json::json!({"content": [], "isError": false})),
+        )]));
+        let principal = PrincipalId(uuid::Uuid::new_v4());
+        let atts = vec![WorkspaceAttachment {
+            sha256: "abc".to_string(),
+            mime: "image/png".to_string(),
+            bytes: vec![1, 2, 3],
+        }];
+        runner
+            .run(
+                &tool("workspace_tool"),
+                &invocation("workspace_tool"),
+                &principal,
+                &atts,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(runner.received_for("workspace_tool"), vec![atts]);
+    }
+
+    #[tokio::test]
+    async fn records_the_delegation_per_call() {
+        let mut canned = HashMap::new();
+        canned.insert(
+            "t".to_string(),
+            JobResult::Ok(serde_json::json!({"content": [], "isError": false})),
+        );
+        let runner = FakeJobRunner::new(canned);
+        let p = PrincipalId(uuid::Uuid::new_v4());
+        runner
+            .run(&tool("t"), &invocation("t"), &p, &[], Some("dtok"), None)
+            .await
+            .unwrap();
+        runner
+            .run(&tool("t"), &invocation("t"), &p, &[], None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            runner.delegations_for("t"),
+            vec![Some("dtok".to_string()), None]
+        );
+    }
+
+    #[tokio::test]
+    async fn records_the_identity_per_call() {
+        let mut canned = HashMap::new();
+        canned.insert(
+            "t".to_string(),
+            JobResult::Ok(serde_json::json!({"content": [], "isError": false})),
+        );
+        let runner = FakeJobRunner::new(canned);
+        let p = PrincipalId(uuid::Uuid::new_v4());
+        runner
+            .run(&tool("t"), &invocation("t"), &p, &[], None, Some("itok"))
+            .await
+            .unwrap();
+        runner
+            .run(&tool("t"), &invocation("t"), &p, &[], None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            runner.identities_for("t"),
+            vec![Some("itok".to_string()), None]
+        );
+    }
+
+    use crate::jobs::{BackgroundStart, BgObservation, DeleteOutcome, StartOutcome};
+    use kubeclaw_store::task::TaskId;
+
+    fn tid() -> TaskId {
+        TaskId(uuid::Uuid::new_v4())
+    }
+
+    fn start_req(task: TaskId, name: &str) -> BackgroundStart {
+        BackgroundStart {
+            services: Default::default(),
+            task,
+            tool: tool(name),
+            inv: invocation(name),
+            principal: PrincipalId(uuid::Uuid::new_v4()),
+            attachments: vec![],
+            delegation: Some("d".into()),
+            identity: None,
+            deadline_seconds: 60,
+            created_at: chrono::Utc::now(),
+        }
+    }
+
+    /// A runner that implements ONLY `run`: the four background methods must be the trait defaults.
+    struct Bare;
+    #[async_trait::async_trait]
+    impl JobRunner for Bare {
+        async fn run(
+            &self,
+            _: &ToolManifestRow,
+            _: &ToolInvocation,
+            _: &PrincipalId,
+            _: &[WorkspaceAttachment],
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> anyhow::Result<JobResult> {
+            Ok(JobResult::Timeout)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_four_background_methods_default_to_a_loud_not_supported_error() {
+        let b = Bare;
+        let t = tid();
+        for err in [
+            b.start_background(&start_req(t, "x"))
+                .await
+                .map(|_| ())
+                .unwrap_err(),
+            b.observe_background(t).await.map(|_| ()).unwrap_err(),
+            b.collect_background(t).await.map(|_| ()).unwrap_err(),
+            b.delete_background(t).await.map(|_| ()).unwrap_err(),
+        ] {
+            assert_eq!(err.to_string(), crate::jobs::BACKGROUND_NOT_SUPPORTED);
+            assert!(err
+                .downcast_ref::<crate::jobs::BackgroundNotSupported>()
+                .is_some());
+        }
+        // Positive control: `run` still works on the same runner (every existing implementor compiles unchanged).
+        assert_eq!(
+            b.run(
+                &tool("x"),
+                &invocation("x"),
+                &PrincipalId(uuid::Uuid::nil()),
+                &[],
+                None,
+                None
+            )
+            .await
+            .unwrap(),
+            JobResult::Timeout
+        );
+    }
+
+    #[tokio::test]
+    async fn the_fake_scripts_start_observe_collect_and_delete_and_records_every_call() {
+        let f = FakeJobRunner::new(HashMap::new());
+        let (a, b) = (tid(), tid());
+        // Defaults.
+        assert_eq!(
+            f.start_background(&start_req(a, "slow")).await.unwrap(),
+            StartOutcome::Fed
+        );
+        assert_eq!(
+            f.observe_background(a).await.unwrap(),
+            BgObservation::Running { fed: true }
+        );
+        assert!(f
+            .collect_background(a)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("no scripted collect"));
+        assert_eq!(
+            f.delete_background(a).await.unwrap(),
+            DeleteOutcome::Deleted
+        );
+        // Scripts: the last element is sticky; an Err element is an Err.
+        f.script_start(b, FakeStart::Failed(JobResult::Timeout));
+        assert_eq!(
+            f.start_background(&start_req(b, "slow")).await.unwrap(),
+            StartOutcome::Failed(JobResult::Timeout)
+        );
+        f.script_start(b, FakeStart::Error("boom".into()));
+        assert_eq!(
+            f.start_background(&start_req(b, "slow"))
+                .await
+                .unwrap_err()
+                .to_string(),
+            "boom"
+        );
+        f.script_observations(
+            b,
+            vec![
+                Ok(BgObservation::Missing),
+                Err("api".into()),
+                Ok(BgObservation::PodLost),
+            ],
+        );
+        assert_eq!(
+            f.observe_background(b).await.unwrap(),
+            BgObservation::Missing
+        );
+        assert_eq!(
+            f.observe_background(b).await.unwrap_err().to_string(),
+            "api"
+        );
+        assert_eq!(
+            f.observe_background(b).await.unwrap(),
+            BgObservation::PodLost
+        );
+        assert_eq!(
+            f.observe_background(b).await.unwrap(),
+            BgObservation::PodLost,
+            "sticky"
+        );
+        f.script_collect(b, vec![Ok(JobResult::Ok(serde_json::json!(1)))]);
+        assert_eq!(
+            f.collect_background(b).await.unwrap(),
+            JobResult::Ok(serde_json::json!(1))
+        );
+        f.script_delete(
+            b,
+            vec![FakeDelete::Error("500".into()), FakeDelete::NotFound],
+        );
+        assert!(f.delete_background(b).await.is_err());
+        assert_eq!(
+            f.delete_background(b).await.unwrap(),
+            DeleteOutcome::NotFound
+        );
+        // Recorders.
+        let started = f.started();
+        assert_eq!(started.len(), 3);
+        assert_eq!(
+            (
+                started[0].task,
+                started[0].tool.as_str(),
+                started[0].delegation.as_deref(),
+                started[0].deadline_seconds
+            ),
+            (a, "slow", Some("d"), 60)
+        );
+        assert_eq!(f.observed(b), 4);
+        assert_eq!(f.collected(), vec![a, b]);
+        assert_eq!(
+            f.deleted(),
+            vec![a, b, b],
+            "one entry per call, failing ones included"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hanging_start_never_resolves() {
+        let f = FakeJobRunner::new(HashMap::new());
+        let t = tid();
+        f.script_start(t, FakeStart::Hang);
+        let r = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            f.start_background(&start_req(t, "slow")),
+        )
+        .await;
+        assert!(
+            r.is_err(),
+            "Hang must stay pending (the start-bound tests rely on it)"
+        );
+        assert_eq!(f.started().len(), 1, "the call was still recorded");
+    }
+
+    #[tokio::test]
+    async fn the_default_run_with_services_delegates_an_empty_grant_and_refuses_a_non_empty_one() {
+        let b = Bare;
+        let p = PrincipalId(uuid::Uuid::nil());
+        assert_eq!(
+            b.run_with_services(
+                &tool("x"),
+                &invocation("x"),
+                &p,
+                &[],
+                None,
+                None,
+                &ServiceGrant::default()
+            )
+            .await
+            .unwrap(),
+            JobResult::Timeout,
+            "an empty grant is exactly `run`"
+        );
+        let mut grant = ServiceGrant::default();
+        grant.service_ids.push("crm".into());
+        grant
+            .envs
+            .insert("KUBECLAW_SERVICE_CRM_URL".into(), "http://b/s/x".into());
+        let err = b
+            .run_with_services(&tool("x"), &invocation("x"), &p, &[], None, None, &grant)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("service"),
+            "fail closed, never run without the credential: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_fake_records_the_grant_per_call() {
+        let mut canned = HashMap::new();
+        canned.insert(
+            "t".to_string(),
+            JobResult::Ok(serde_json::json!({"content": [], "isError": false})),
+        );
+        let runner = FakeJobRunner::new(canned);
+        let p = PrincipalId(uuid::Uuid::new_v4());
+        let mut grant = ServiceGrant::default();
+        grant.service_ids.push("crm".into());
+        runner
+            .run_with_services(&tool("t"), &invocation("t"), &p, &[], None, None, &grant)
+            .await
+            .unwrap();
+        runner
+            .run(&tool("t"), &invocation("t"), &p, &[], None, None)
+            .await
+            .unwrap();
+        let grants = runner.service_grants();
+        assert_eq!(grants.len(), 1, "only run_with_services records a grant");
+        assert_eq!(grants[0].0, "t");
+        assert_eq!(grants[0].1, grant);
+    }
+}

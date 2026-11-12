@@ -1,0 +1,92 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: broker-egress
+spec:
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: broker-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Spec §4.5: the broker proxies the passthrough `kubeclaw-gateway` catalog
+    # entry to the coordinator's workload-gateway port, and ONLY that port.
+    - to:
+        - podSelector:
+            matchLabels:
+              app: coordinator
+      ports:
+        - protocol: TCP
+          port: 9003
+    - to:
+        - podSelector:
+            matchLabels:
+              app: echo-upstream
+      ports:
+        - protocol: TCP
+          port: 8080
+    - to:
+        - podSelector:
+            matchLabels:
+              app: fake-llm
+      ports:
+        - protocol: TCP
+          port: 8080
+    - to:
+        - podSelector:
+            matchLabels:
+              app: dex
+      ports:
+        - protocol: TCP
+          port: 5556
+    - to:
+        - podSelector:
+            matchLabels:
+              app: conduit
+      ports:
+        - protocol: TCP
+          port: 6167
+    - to:
+        - podSelector:
+            matchLabels:
+              app: upstream-mcp
+      ports:
+        - protocol: TCP
+          port: 9090
+    - to:
+        - ipBlock:
+            cidr: 192.168.58.0/24
+      ports:
+        - protocol: TCP
+          port: 18080
+    - to:
+        - ipBlock:
+            cidr: 192.168.58.11/32
+      ports:
+        - protocol: TCP
+          port: 9000
+    - to:
+        - ipBlock:
+            cidr: 192.168.58.12/32
+      ports:
+        - protocol: TCP
+          port: 6697
+    # Secret backends (docs/specs/2026-10-10-v2-secret-backends.md §9.3): Vault, and the host-side HTTPS fixture
+    # acme-https-ext (a single /32 on the profile's docker bridge, port 8443 only).
+    - to:
+        - podSelector:
+            matchLabels:
+              app: vault
+      ports:
+        - protocol: TCP
+          port: 8200
+    - to:
+        - ipBlock:
+            cidr: 192.168.58.13/32
+      ports:
+        - protocol: TCP
+          port: 8443

@@ -1,0 +1,139 @@
+//! `GET /admin/audit/authz` (S3-T3, gap-closure audit finding N3): the
+//! coordinator writes one `authz_audit` row per `authorize()` decision --
+//! `crates/policy/src/sql.rs`'s own doc comment -- but until this task
+//! nothing read them back, undercutting architecture spec §4.3's framing
+//! (the audit answers "why couldn't Bob use the browser tool?"). Grant kind
+//! `admin:audit`; the bootstrap admin's `admin:*` already covers it via the
+//! same generic `kind:*` matcher every other `admin:<kind>` grant goes
+//! through (`kubeclaw_policy::resource::matches_pattern`) -- no new
+//! matcher-side code, verified by this file's own integration tests.
+//!
+//! Read-only: no escalation guard is needed the way `role_routes.rs`/
+//! `group_routes.rs` need one -- a read grants nothing to dominate. But
+//! unlike `list_roles_route`/`list_quota_route` (which only expose
+//! configuration state), this route exposes OTHER principals' activity, so
+//! it still MUST be gated behind its own grant, same as every other
+//! `admin:*` route -- there is no unauthenticated or ungated path here.
+
+use std::sync::Arc;
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::Json;
+use kubeclaw_store::audit;
+use serde::{Deserialize, Serialize};
+
+use super::error::AdminError;
+use super::pagination::{exactly, invalid_cursor, AdminQuery, Page, PageQuery};
+use super::validation;
+use super::{authenticated_principal, require_admin_grant, AdminState};
+use kubeclaw_policy::Verb;
+
+const GRANT: &str = "admin:audit";
+
+fn no_body(status: StatusCode) -> AdminError {
+    AdminError::from(status)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ListAuditQuery {
+    user: Option<String>,
+    verdict: Option<String>,
+    resource: Option<String>,
+    since: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct AuditRowResponse {
+    id: i64,
+    user_id: Option<String>,
+    username: Option<String>,
+    resource: String,
+    verb: String,
+    verdict: String,
+    reason: String,
+    turn_id: Option<String>,
+    via: Option<String>,
+    created_at: String,
+}
+
+impl From<audit::AuditRow> for AuditRowResponse {
+    fn from(row: audit::AuditRow) -> Self {
+        AuditRowResponse {
+            id: row.id,
+            user_id: row.principal.map(|p| p.to_string()),
+            username: row.principal_username,
+            resource: row.resource,
+            verb: row.verb,
+            verdict: row.verdict,
+            reason: row.reason,
+            turn_id: row.turn_id,
+            via: row.via,
+            created_at: row.created_at.to_rfc3339(),
+        }
+    }
+}
+
+/// `GET /admin/audit/authz[?user=&verdict=&resource=&since=&limit=&
+/// cursor=]` (S3-T3). Order: auth, grant, request-shape validation
+/// (`verdict` enum, `limit`/`cursor`, `since` parses as RFC3339 -- all 400 on
+/// failure, before any DB round trip beyond the grant check itself), `user`
+/// resolution (404 if unknown, same pattern as `quota_routes::
+/// resolve_subject`), then the query itself. Results newest-first
+/// (`ORDER BY id DESC`), keyset-paginated: the cursor holds the last id -- no offset.
+pub async fn list_authz_audit_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    AdminQuery(q): AdminQuery<ListAuditQuery>,
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<AuditRowResponse>>, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
+
+    if let Some(msg) = validation::audit_verdict_error(q.verdict.as_deref()) {
+        return Err((StatusCode::BAD_REQUEST, msg.to_string()).into());
+    }
+    let page = page.resolve()?;
+    let before_id = exactly::<1>(&page.after)?
+        .map(|[id]| id.parse::<i64>().map_err(|_| invalid_cursor()))
+        .transpose()?;
+    let since = q
+        .since
+        .as_deref()
+        .map(chrono::DateTime::parse_from_rfc3339)
+        .transpose()
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid `since`: {e}")))?
+        .map(|dt| dt.with_timezone(&chrono::Utc));
+
+    let user_id = match &q.user {
+        Some(username) => {
+            let id: Option<uuid::Uuid> =
+                sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
+                    .bind(username)
+                    .fetch_optional(&state.pool)
+                    .await
+                    .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+            Some(id.ok_or_else(|| {
+                AdminError::not_found(format!("no user named `{username}`")).with_field("user")
+            })?)
+        }
+        None => None,
+    };
+
+    let rows = audit::list_authz_audit(
+        &state.pool,
+        user_id,
+        q.verdict.as_deref(),
+        q.resource.as_deref(),
+        since,
+        before_id,
+        page.limit + 1,
+    )
+    .await
+    .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+
+    let rows: Vec<AuditRowResponse> = rows.into_iter().map(AuditRowResponse::from).collect();
+    Ok(Json(Page::from_probe(rows, page.limit, |r| {
+        vec![r.id.to_string()]
+    })))
+}

@@ -1,0 +1,98 @@
+# I8: a hermetic fixture CoreDNS, authoritative for the zone
+# example.test, with exactly two names -- so external-echo/rebind-probe
+# exercise the real forwarding chain (broker -> broker-dns -> here) with
+# no internet dependency, and a passing test proves the forwarder is
+# what made it work (these names resolve ONLY through broker-dns).
+#
+# acme.test (secret-backends e2e): api.acme.test/other.acme.test -> the HTTPS fixture (an address the policy's allow_private_cidrs
+# admits), private.acme.test -> a private address NOT admitted, cluster.acme.test -> echo-upstream's ClusterIP (inside
+# KUBECLAW_INTERNAL_RANGES). pub.acme.test / x.pub.acme.test / bad.pub.acme.test (public egress e2e) -> the same fixture
+# (bad.pub.acme.test is not in its certificate's SANs).
+# x.tcp.acme.test (tcp entries e2e) -> the same fixture. The hosts plugin matches exact names only, so every new name needs its own line.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fake-public-dns-corefile
+data:
+  Corefile: |
+    .:53 {
+        errors
+        health
+        ready
+    }
+
+    example.test:53 {
+        errors
+        hosts {
+            192.168.58.10 upstream.example.test
+            10.96.0.60 rebind.example.test
+        }
+    }
+
+    acme.test:53 {
+        errors
+        hosts {
+            192.168.58.13 api.acme.test other.acme.test
+            192.168.58.13 pub.acme.test x.pub.acme.test bad.pub.acme.test
+            192.168.58.13 x.tcp.acme.test
+            192.168.58.14 private.acme.test
+            10.96.0.60 cluster.acme.test
+        }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fake-public-dns
+  labels:
+    app: fake-public-dns
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: fake-public-dns
+  template:
+    metadata:
+      labels:
+        app: fake-public-dns
+    spec:
+      containers:
+        - name: coredns
+          image: coredns/coredns:1.11.3
+          args: ["-conf", "/etc/coredns/Corefile"]
+          ports:
+            - containerPort: 53
+              protocol: UDP
+            - containerPort: 53
+              protocol: TCP
+          volumeMounts:
+            - name: config
+              mountPath: /etc/coredns
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: fake-public-dns-corefile
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fake-public-dns
+  labels:
+    app: fake-public-dns
+spec:
+  # Pinned (spec delta #1: 10.96.0.61) so broker-dns's e2e-only Corefile
+  # patch (broker-dns-corefile-patch.yaml) can name it as a static
+  # `forward` upstream.
+  clusterIP: 10.96.0.61
+  selector:
+    app: fake-public-dns
+  ports:
+    - name: dns-udp
+      port: 53
+      targetPort: 53
+      protocol: UDP
+    - name: dns-tcp
+      port: 53
+      targetPort: 53
+      protocol: TCP

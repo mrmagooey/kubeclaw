@@ -1,0 +1,170 @@
+//! `uses_from_db` fails closed on a malformed JSONB and says so (warn!), and
+//! `Uses` rejects unknown keys so a typo'd key cannot silently read as
+//! "declares nothing" without a log line.
+
+use std::sync::{Arc, Mutex};
+
+use kubeclaw_store::registry::{uses_from_db, Uses};
+
+#[derive(Clone, Default)]
+struct CapturingWriter(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturingWriter {
+    type Writer = CapturingWriter;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Run `uses_from_db` under a capturing subscriber; return (result, log).
+fn decode(value: serde_json::Value) -> (Uses, String) {
+    let buf = CapturingWriter::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .finish();
+    let uses =
+        tracing::subscriber::with_default(subscriber, || uses_from_db("tool", "victim", value));
+    let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    (uses, log)
+}
+
+#[test]
+fn a_valid_value_decodes_without_a_warning() {
+    // Positive control: capture is live only if a bad value (below) logs;
+    // here the good value must log nothing and round-trip.
+    let (uses, log) = decode(serde_json::json!({"llm": true, "capabilities": ["x"]}));
+    assert_eq!(
+        uses,
+        Uses {
+            llm: true,
+            capabilities: vec!["x".to_string()],
+            ..Default::default()
+        }
+    );
+    assert!(!log.contains("malformed uses JSONB"), "{log}");
+}
+
+#[test]
+fn a_malformed_value_fails_closed_and_warns() {
+    let (uses, log) = decode(serde_json::json!("garbage"));
+    assert_eq!(uses, Uses::default(), "must fail closed");
+    assert!(
+        log.contains("WARN") && log.contains("malformed uses JSONB"),
+        "expected a warn!, got: {log:?}"
+    );
+    assert!(
+        log.contains("victim") && log.contains("manifest_kind"),
+        "the warn must identify the manifest: {log:?}"
+    );
+}
+
+#[test]
+fn an_unknown_key_is_malformed_not_silently_dropped() {
+    // `llm: true` alongside a typo'd key: without deny_unknown_fields this
+    // decodes to llm=true and the typo is invisible; with it the whole value
+    // is refused (fail closed, declares nothing) and logged.
+    let (uses, log) = decode(serde_json::json!({"llm": true, "capabilites": ["x"]}));
+    assert_eq!(uses, Uses::default());
+    assert!(
+        log.contains("malformed uses JSONB") && log.contains("capabilites"),
+        "the warn must name the unknown key: {log:?}"
+    );
+}
+
+#[test]
+fn embeddings_defaults_false_is_omitted_when_false_and_present_when_true() {
+    let (uses, log) = decode(serde_json::json!({"llm": false, "capabilities": []}));
+    assert!(
+        !uses.embeddings && uses.is_empty() && !log.contains("malformed"),
+        "{log}"
+    );
+    assert_eq!(
+        serde_json::to_value(&uses).unwrap(),
+        serde_json::json!({"llm": false, "capabilities": []}),
+        "an undeclared embeddings flag adds NOTHING to the serialised JSONB (R14)"
+    );
+    let (on, log) = decode(serde_json::json!({"embeddings": true}));
+    assert!(
+        on.embeddings && !on.llm && !on.is_empty() && !log.contains("malformed"),
+        "{log}"
+    );
+    assert_eq!(
+        serde_json::to_value(&on).unwrap(),
+        serde_json::json!({"llm": false, "embeddings": true, "capabilities": []})
+    );
+    // fail-closed posture is unchanged: an unknown key still declares nothing, with a warn
+    let (unknown, log) = decode(serde_json::json!({"embeddings": true, "image_generation": true}));
+    assert_eq!(unknown, Uses::default());
+    assert!(log.contains("malformed uses JSONB"), "{log}");
+}
+
+#[test]
+fn chat_defaults_false_is_omitted_when_false_and_present_when_true() {
+    let (uses, log) = decode(serde_json::json!({"llm": false, "capabilities": []}));
+    assert!(
+        !uses.chat && uses.is_empty() && !log.contains("malformed"),
+        "{log}"
+    );
+    assert_eq!(
+        serde_json::to_value(&uses).unwrap(),
+        serde_json::json!({"llm": false, "capabilities": []}),
+        "an undeclared chat flag adds NOTHING to the serialised JSONB"
+    );
+    let (on, log) = decode(serde_json::json!({"chat": true}));
+    assert!(
+        on.chat && !on.llm && !on.embeddings && !on.is_empty() && !log.contains("malformed"),
+        "{log}"
+    );
+    assert_eq!(
+        serde_json::to_value(&on).unwrap(),
+        serde_json::json!({"llm": false, "chat": true, "capabilities": []})
+    );
+    // an unknown key still declares nothing, with a warn (fail-closed posture unchanged)
+    let (unknown, log) = decode(serde_json::json!({"chat": true, "image_generation": true}));
+    assert_eq!(unknown, Uses::default());
+    assert!(log.contains("malformed uses JSONB"), "{log}");
+}
+
+#[test]
+fn uses_tasks_round_trips_is_omitted_when_false_and_does_not_make_uses_non_empty() {
+    let declared = Uses {
+        tasks: true,
+        ..Default::default()
+    };
+    let json = serde_json::to_value(&declared).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({"llm": false, "capabilities": [], "tasks": true})
+    );
+    assert_eq!(serde_json::from_value::<Uses>(json).unwrap(), declared);
+    assert_eq!(
+        serde_json::to_value(Uses::default()).unwrap(),
+        serde_json::json!({"llm": false, "capabilities": []}),
+        "an undeclared tasks is omitted: existing manifests serialise unchanged"
+    );
+    // R4: tasks is not a gateway target, so declaring it alone mints no turn delegation.
+    assert!(declared.is_empty());
+}
+
+#[test]
+fn uses_attachments_round_trips_is_omitted_when_false_and_makes_uses_non_empty() {
+    let declared = Uses { attachments: true, ..Default::default() };
+    let json = serde_json::to_value(&declared).unwrap();
+    assert_eq!(json, serde_json::json!({"llm": false, "capabilities": [], "attachments": true}));
+    assert_eq!(serde_json::from_value::<Uses>(json).unwrap(), declared);
+    assert!(!declared.is_empty(), "attachments alone mints a delegation (unlike tasks)");
+    let none = serde_json::to_value(Uses::default()).unwrap();
+    assert!(none.get("attachments").is_none(), "existing registrations are byte-identical: {none}");
+    assert!(!serde_json::from_value::<Uses>(serde_json::json!({"llm": false, "capabilities": []})).unwrap().attachments);
+}

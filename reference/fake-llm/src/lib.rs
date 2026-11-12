@@ -1,0 +1,2515 @@
+//! fake-llm: an HTTP stand-in for Anthropic's Messages API (`POST /v1/messages`),
+//! speaking the same wire shape a real `AnthropicProvider` talks to through the
+//! broker. It has no model behind it — replies are decided by simple, documented
+//! rules on the conversation content (see this crate's module docs in the plan),
+//! so an e2e test can script a turn deterministically without a provider key.
+//! This is the fake LLM deferred from M1 §11 to M2a.
+//!
+//! ## Wire-shape validation (Task 4)
+//!
+//! Every request is checked by `validate_wire_shape` before any reply rule
+//! runs: message 0 must be `"user"`-role, and every `tool_result` block must
+//! pair with a `tool_use` block of the same id on the nearest preceding
+//! `"assistant"` message. Because a parallel tool call's results arrive as
+//! SEPARATE consecutive `"user"`-role messages (one per tool), the search
+//! walks back over the whole trailing run of `"user"`-role messages, not
+//! just the literal previous element. A bad shape is rejected with `400`
+//! rather than silently scripted around, so a broken test fixture fails
+//! loudly instead of producing a confusing downstream result.
+//!
+//! ## Directives (all of them)
+//!
+//! A directive is plain text inside a user message; no directive means the
+//! normal `echo: <text>` reply.
+//!
+//! - `CALL_TOOL:<name>:<json args>` -- the reply is a `tool_use` block for that
+//!   tool instead of text (needs a real tool Job to answer it).
+//! - `CALL_TOOLS:<json array>` -- one reply with several `tool_use` blocks, in order (ids `toolu_fake_01`, `toolu_fake_02`, ...):
+//!   `CALL_TOOLS:[{"name":"echo__sleep","input":{"ms":4000}},{"name":"echo__sleep","input":{"ms":4000}}]`. 1 to 8 elements, each an
+//!   object with a non-empty string `name` and an object `input`; anything else is the same `400` as a malformed `CALL_TOOL:`. A
+//!   single element is equivalent to `CALL_TOOL`. Like `CALL_TOOL`, the directive wins over the image echo. After the results
+//!   arrive the ordinary tool-result rule answers, so the turn ends (docs/specs/2026-11-08-v2-parallel-tool-calls.md 12.1).
+//! - `DELAY_MS:<n>` -- anywhere in the LAST user message, holds the response
+//!   for `n` ms (cap 600000) before the normal reply, so a turn can be kept
+//!   open (e.g. to cancel it) without a cluster tool. The wait is an async
+//!   sleep: if the client disconnects, the handler is dropped and stops.
+//! - `PAD_TOKENS:<n>` -- inflates reported `usage.input_tokens` by `n`.
+//! - `RECALL` (as the last user message) -- replies with the first message's text.
+//! - `RETRY_ONCE_429` -- answers the first request with this text with a bare 429.
+//! - `CUT_AT_LIMIT` (anywhere in the trailing user messages) -- a text reply whose `stop_reason` is `max_tokens`, the provider's
+//!   "stopped at the output limit" (docs/specs/2026-10-29-v2-small-interface-items.md B4).
+//! - `COUNT_IMAGES` (same scan) -- replies `images in this turn: <n>`, the `image` blocks of the trailing user messages; with a hook that
+//!   appends its own message after the user's, this still sees the image the user attached.
+//! - `COUNT_MEDIA` (as the last user message) -- replies
+//!   `media top_level_documents=<n> nested_documents=<m>`: the `document` blocks at the top level of
+//!   any message and inside any `tool_result`, across the whole history.
+//! - A tool result whose content carries a `document` block is named
+//!   `tool result document <media_type> <len> text: <text parts>` (`document:INVALID(<reason>)` when unmeasurable).
+//! - A `system` starting `kubeclaw-summarize-v1` is the summarize call (see below).
+//!
+//! ## Context-window directives (Task 4)
+//!
+//! - `PAD_TOKENS:<digits>` anywhere in a user-role message's text inflates
+//!   the reported `usage.input_tokens` by that many tokens (`pad_tokens`),
+//!   letting an e2e test force the coordinator's context-window budget over
+//!   the line without constructing a genuinely huge prompt.
+//! - A request whose `system` string starts with `kubeclaw-summarize-v1` is
+//!   the coordinator's summarize call. It is answered with `"SUMMARY: "`
+//!   plus the trailing user texts (excluding the final instruction
+//!   message), joined with `" | "`, with every `PAD_TOKENS:<digits>`
+//!   replaced by `[padding]`. Stripping the directive matters: if a
+//!   generated summary carried it forward, every later prompt built on that
+//!   summary would look artificially oversized, and the conversation would
+//!   re-compact on every subsequent call.
+//! - `RECALL` as the last user message replies with the first message's own
+//!   text verbatim, letting an e2e test confirm a compacted conversation
+//!   still opens with the coordinator's summary framing
+//!   (`"[Automatic summary of earlier conversation..."`).
+//! - `RETRY_ONCE_429` anywhere in the LAST message's text makes the fake
+//!   answer the first request carrying that exact text with a bare HTTP 429
+//!   (no body), then answer the identical retry normally -- letting an e2e
+//!   test prove `AnthropicProvider::complete`'s bounded retry (architecture
+//!   spec §7.2) actually recovers a transient overload end-to-end, through
+//!   the real broker, not just against a wiremock fake in `anthropic.rs`'s
+//!   own unit tests. Keyed on the exact message text (a per-process
+//!   `HashSet`, `AppState::retry_once_fired`) rather than a single global
+//!   flag, so two independent turns each using their own distinct trigger
+//!   text don't interfere with each other.
+
+use axum::{
+    extract::ws::{Message, WebSocketUpgrade},
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::sse::{Event, Sse},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use base64::Engine;
+use futures::stream::{self, BoxStream};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::convert::Infallible;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Default)]
+pub struct AppState {
+    /// The most recently received request's headers, exposed via
+    /// `GET /debug/headers` so an e2e test can confirm the broker actually
+    /// stamped a credential onto this request before it arrived here — the
+    /// same "observe what really happened" style as e2e/tests/egress.rs's
+    /// echo-upstream `/headers` check.
+    last_headers: Arc<Mutex<Vec<(String, String)>>>,
+    /// TEST-ONLY (spec §13 C9, F7): every `POST /v1/messages`,
+    /// `POST /v1/embeddings` and `POST /v1/chat/completions` in arrival order, `{path, headers}`, exposed via
+    /// `GET /debug/calls`. A turn's own LLM calls and a capability's nested
+    /// gateway call are different requests, so the e2e asserts before/after
+    /// DELTAS filtered by `path`, never absolute counts.
+    calls: Arc<Mutex<Vec<Value>>>,
+    /// Exact last-message texts that have already fired the
+    /// `RETRY_ONCE_429` directive once -- see this module's doc comment.
+    retry_once_fired: Arc<Mutex<HashSet<String>>>,
+}
+
+#[derive(Deserialize)]
+pub struct WireMessage {
+    #[allow(dead_code)]
+    pub role: String,
+    pub content: Value,
+}
+
+#[derive(Deserialize)]
+pub struct MessagesRequest {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub stream: bool,
+    #[serde(default)]
+    pub system: Option<String>,
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
+    pub messages: Vec<WireMessage>,
+}
+
+const SUMMARIZE_SYSTEM_PREFIX: &str = "kubeclaw-summarize-v1";
+const PAD_TOKENS_DIRECTIVE: &str = "PAD_TOKENS:";
+const DELAY_MS_DIRECTIVE: &str = "DELAY_MS:";
+/// Upper bound on `DELAY_MS:<n>` so a typo cannot park a handler for days.
+const DELAY_MS_CAP: u64 = 600_000;
+const RETRY_ONCE_429_TRIGGER: &str = "RETRY_ONCE_429";
+
+/// Implements the `RETRY_ONCE_429` directive documented in this crate's
+/// module docs: `Some(429 response)` the first time this exact request's
+/// last message carries the trigger text, `None` (let the request proceed
+/// normally) every time after. A pure-ish function taking `&AppState`
+/// rather than a bare bool so a unit test can drive it directly without
+/// spinning up the axum app.
+fn maybe_retry_once_429(state: &AppState, messages: &[WireMessage]) -> Option<Response> {
+    let text = messages
+        .last()
+        .map(|m| extract_text(&m.content))
+        .unwrap_or_default();
+    if !text.contains(RETRY_ONCE_429_TRIGGER) {
+        return None;
+    }
+    let mut fired = state.retry_once_fired.lock().unwrap();
+    if fired.insert(text) {
+        Some((StatusCode::TOO_MANY_REQUESTS, "retry-once trigger fired").into_response())
+    } else {
+        None
+    }
+}
+
+/// The delay a `DELAY_MS:<n>` directive in the last user-role message asks
+/// for, capped at `DELAY_MS_CAP`. `None` when absent or `n` is not a number.
+fn requested_delay(messages: &[WireMessage]) -> Option<std::time::Duration> {
+    let text = extract_text(&messages.iter().rev().find(|m| m.role == "user")?.content);
+    let rest = &text[text.find(DELAY_MS_DIRECTIVE)? + DELAY_MS_DIRECTIVE.len()..];
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    // An overflowing run of digits is still "a very long delay": cap it.
+    let ms = digits
+        .parse::<u64>()
+        .unwrap_or(if digits.is_empty() { 0 } else { u64::MAX });
+    (!digits.is_empty()).then(|| std::time::Duration::from_millis(ms.min(DELAY_MS_CAP)))
+}
+
+/// The content blocks of a single message, or `&[]` for a bare-string
+/// message — shared by `validate_wire_shape`'s block scans.
+fn blocks_of(content: &Value) -> &[Value] {
+    match content {
+        Value::Array(blocks) => blocks.as_slice(),
+        _ => &[],
+    }
+}
+
+/// The last message's own `image` content block, if it has one -- the
+/// signal this fake stands in for "the model saw an attached image"
+/// (docs/specs/2026-09-27-v2-attachments.md §6). Scoped to the LAST
+/// message only, the same reasoning `last_message_has_tool_result` uses:
+/// history persists across turns, so a whole-history scan would answer
+/// "was an image EVER attached in this conversation", not "is one part of
+/// THIS call".
+fn last_message_image_block(messages: &[WireMessage]) -> Option<&Value> {
+    messages.last().and_then(|m| match &m.content {
+        Value::Array(blocks) => blocks
+            .iter()
+            .find(|b| b.get("type").and_then(Value::as_str) == Some("image")),
+        _ => None,
+    })
+}
+
+/// The last message's own `document` content block, if it has one -- the
+/// signal for "the model was sent an attached document natively". Scoped to
+/// the LAST message only, for the same reason as `last_message_image_block`.
+fn last_message_document_block(messages: &[WireMessage]) -> Option<&Value> {
+    messages.last().and_then(|m| match &m.content {
+        Value::Array(blocks) => blocks
+            .iter()
+            .find(|b| b.get("type").and_then(Value::as_str) == Some("document")),
+        _ => None,
+    })
+}
+
+/// True if `message` carries a `tool_use` block with the given id.
+fn has_tool_use_id(message: &WireMessage, id: &str) -> bool {
+    blocks_of(&message.content).iter().any(|b| {
+        b.get("type").and_then(Value::as_str) == Some("tool_use")
+            && b.get("id").and_then(Value::as_str) == Some(id)
+    })
+}
+
+/// Checks a request's message list against the three wire-shape rules the
+/// real Anthropic API enforces:
+///
+/// 1. The first message must be `"user"`-role — a conversation can't open
+///    on an assistant turn or a tool result.
+/// 2. Every message's `content` must be a string or an array of blocks —
+///    the only two shapes Anthropic's wire format accepts. Without this
+///    check, a bare content block object (missing its enclosing array)
+///    would silently fall through `blocks_of`'s empty-slice fallback and
+///    never be scanned for a `tool_result`, false-accepting a shape a real
+///    API would reject.
+/// 3. Every `tool_result` block must pair with a `tool_use` block of the
+///    same id. Because one parallel tool call's results arrive as several
+///    SEPARATE consecutive `"user"`-role messages (one per tool, not one
+///    message with several blocks), the matching `tool_use` is not
+///    necessarily on the literal previous message: the search walks
+///    backward over the whole trailing run of `"user"`-role messages to
+///    the nearest `"assistant"` message and checks that one.
+pub fn validate_wire_shape(messages: &[WireMessage]) -> Result<(), String> {
+    if let Some(first) = messages.first() {
+        if first.role != "user" {
+            return Err(format!(
+                "message 0 must be \"user\"-role, got {:?}",
+                first.role
+            ));
+        }
+    }
+    for (i, message) in messages.iter().enumerate() {
+        if !matches!(message.content, Value::String(_) | Value::Array(_)) {
+            return Err(format!(
+                "message {i}: content must be a string or an array of blocks, got {}",
+                message.content
+            ));
+        }
+        for block in blocks_of(&message.content) {
+            if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                continue;
+            }
+            let Some(id) = block.get("tool_use_id").and_then(Value::as_str) else {
+                return Err(format!(
+                    "message {i}: tool_result block is missing \"tool_use_id\""
+                ));
+            };
+            // Walk back from i-1 over the consecutive run of "user"-role
+            // messages (one parallel tool call's results, each its own
+            // message) to the message just beneath it, which must be the
+            // "assistant" message that requested them.
+            let mut j = i;
+            while j > 0 && messages[j - 1].role == "user" {
+                j -= 1;
+            }
+            let nearest_assistant = (j > 0).then(|| &messages[j - 1]);
+            let paired =
+                nearest_assistant.is_some_and(|a| a.role == "assistant" && has_tool_use_id(a, id));
+            if !paired {
+                return Err(format!(
+                    "message {i}: tool_result for id {id:?} has no matching tool_use on the nearest preceding assistant message"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sums every `PAD_TOKENS:<digits>` directive found across all user-role
+/// messages' text. Used only to inflate the fake's reported
+/// `usage.input_tokens`, letting an e2e test force a context-window budget
+/// over the line without constructing a genuinely huge prompt. Saturates
+/// rather than overflowing, since the whole point is deliberately huge
+/// numbers.
+pub fn pad_tokens(messages: &[WireMessage]) -> u32 {
+    messages
+        .iter()
+        .filter(|m| m.role == "user")
+        .map(|m| sum_pad_directives(&extract_text(&m.content)))
+        .fold(0u32, |acc, n| acc.saturating_add(n))
+}
+
+/// The `usage.input_tokens` value the handler reports: the message count
+/// plus every `PAD_TOKENS` directive's contribution. A small pure fn (not
+/// inlined in the handler) so a unit test can prove the addition saturates
+/// rather than wrapping -- the e2e image builds with `--release`, where
+/// overflow checks are off and a plain `+` would silently wrap a
+/// deliberately huge PAD value into a small, wrong `input_tokens`.
+pub fn reported_input_tokens(messages: &[WireMessage]) -> u32 {
+    (messages.len() as u32).saturating_add(pad_tokens(messages))
+}
+
+/// Finds every occurrence of `PAD_TOKENS:` in `text` and sums the run of
+/// ASCII digits immediately following each one. No regex dependency: a
+/// directive is a fixed literal followed by digits, which a manual scan
+/// parses in one pass. A directive with no digits after it (a malformed
+/// fixture) contributes 0; a run of digits too large for `u32` saturates
+/// to `u32::MAX` rather than silently vanishing to 0 -- the digits were
+/// clearly there, so treating the overflow as "no directive at all" would
+/// hide exactly the deliberately-huge values this directive exists to
+/// produce.
+fn sum_pad_directives(text: &str) -> u32 {
+    let mut total = 0u32;
+    let mut rest = text;
+    while let Some(pos) = rest.find(PAD_TOKENS_DIRECTIVE) {
+        let digits_start = &rest[pos + PAD_TOKENS_DIRECTIVE.len()..];
+        let digit_len = digits_start
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(digits_start.len());
+        let n: u32 = if digit_len == 0 {
+            0
+        } else {
+            digits_start[..digit_len].parse().unwrap_or(u32::MAX)
+        };
+        total = total.saturating_add(n);
+        rest = &digits_start[digit_len..];
+    }
+    total
+}
+
+/// Replaces every `PAD_TOKENS:<digits>` directive in `text` with
+/// `[padding]`, so a generated summary never carries the directive forward
+/// (see this crate's module docs for why that matters).
+fn strip_pad_directives(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find(PAD_TOKENS_DIRECTIVE) {
+        out.push_str(&rest[..pos]);
+        out.push_str("[padding]");
+        let digits_start = &rest[pos + PAD_TOKENS_DIRECTIVE.len()..];
+        let digit_len = digits_start
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(digits_start.len());
+        rest = &digits_start[digit_len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Extracts the human-readable text from an Anthropic-shaped `content` field
+/// — either a bare string, or an array of content blocks in which case the
+/// first `type: "text"` block wins.
+pub fn extract_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .find(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+            .and_then(|b| b.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        _ => String::new(),
+    }
+}
+
+/// The text of a message for the plain echo: a bare string as is, or EVERY `type: "text"` block of an array joined by
+/// newlines (#147), so a hook's injected text in a later block shows up in the reply. `extract_text` (first block only,
+/// used by directive detection, PAD and RECALL) is deliberately not this.
+fn join_text_blocks(content: &Value) -> String {
+    match content {
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => extract_text(other),
+    }
+}
+
+/// True if the conversation's LAST message carries a `tool_result` content
+/// block — the signal that this call is the follow-up the coordinator makes
+/// immediately after a tool ran, not the turn's opening call.
+///
+/// Scoped to the last message, never the whole history, because history
+/// persists across turns. A conversation that ran a tool in an *earlier*
+/// turn keeps that turn's `tool_result` block in its history forever, so a
+/// whole-history scan answers "did a tool ever run in this conversation" —
+/// a different question, and one that wedges every later turn onto rule 1:
+/// no `tool_use` is ever emitted again, so no tool Job is ever created.
+/// An originated turn hits this by construction, loading the creating
+/// turn's conversation by design (M2a spec §6.2) — and the creating turn
+/// is precisely the one that called `kubeclaw/schedule_turn`, leaving a
+/// `tool_result` behind. Scoping to the last message also matches the
+/// Anthropic contract this fake stands in for: the caller appends
+/// `tool_result` blocks as the final message before re-calling, so the
+/// final message is the only place a live `tool_result` can be.
+pub fn last_message_has_tool_result(messages: &[WireMessage]) -> bool {
+    tool_result_blocks(messages).next().is_some()
+}
+
+/// The last message's `tool_result` blocks, in order. Shared by
+/// `last_message_has_tool_result` and `first_tool_result_text` so the two
+/// can never disagree about which blocks count.
+fn tool_result_blocks<'a>(messages: &'a [WireMessage]) -> impl Iterator<Item = &'a Value> + 'a {
+    messages
+        .last()
+        .and_then(|m| match &m.content {
+            Value::Array(blocks) => Some(blocks.as_slice()),
+            _ => None,
+        })
+        .unwrap_or(&[])
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+}
+
+/// The first `tool_result` block's own content, for rule 1's summary. Falls
+/// back to an empty string on an unexpected shape — that produces an
+/// obviously-wrong-looking reply rather than a panic, which matters because
+/// this function runs on the request path of a process the e2e test depends
+/// on staying up.
+fn first_tool_result_text(messages: &[WireMessage]) -> String {
+    match tool_result_blocks(messages)
+        .next()
+        .and_then(|b| b.get("content"))
+    {
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+        None => String::new(),
+    }
+}
+
+/// When the first `tool_result` block's content is an ARRAY carrying an
+/// `image` block: (media type, decoded byte length, the text parts joined with
+/// "\n"). This stands in for "the model received an image part" (rich results,
+/// docs/specs/2026-10-05-v2-rich-results.md §5); a string content has none.
+fn first_tool_result_image(messages: &[WireMessage]) -> Option<ImageSummary> {
+    let parts = tool_result_blocks(messages)
+        .next()?
+        .get("content")?
+        .as_array()?
+        .clone();
+    let img = parts
+        .iter()
+        .find(|p| p.get("type").and_then(Value::as_str) == Some("image"))?;
+    let text = parts
+        .iter()
+        .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|p| p.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    // A failed measurement is reported as such, never as a plausible value
+    // (a 0-length or "unknown" image would read as a real, valid answer).
+    let measured = (|| {
+        let media_type = img["source"]["media_type"]
+            .as_str()
+            .ok_or("missing media_type")?;
+        let data = img["source"]["data"].as_str().ok_or("missing data")?;
+        let len = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|_| "bad base64")?
+            .len();
+        Ok::<_, &'static str>((media_type.to_string(), len))
+    })();
+    Some(ImageSummary { measured, text })
+}
+
+/// What `first_tool_result_image` saw: `(media type, decoded length)` or the
+/// reason the image could not be measured, plus the joined text parts.
+struct ImageSummary {
+    measured: Result<(String, usize), &'static str>,
+    text: String,
+}
+
+/// `(top-level, nested-in-tool_result)` counts of `document` blocks across the WHOLE history.
+fn count_documents(messages: &[WireMessage]) -> (usize, usize) {
+    let is_doc = |b: &Value| b.get("type").and_then(Value::as_str) == Some("document");
+    let (mut top, mut nested) = (0, 0);
+    for m in messages {
+        for b in blocks_of(&m.content) {
+            if is_doc(b) {
+                top += 1;
+            } else if b.get("type").and_then(Value::as_str) == Some("tool_result") {
+                nested += b
+                    .get("content")
+                    .map(blocks_of)
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|p| is_doc(p))
+                    .count();
+            }
+        }
+    }
+    (top, nested)
+}
+
+/// The first `tool_result` content's `document` block, measured like an image: `(media type, decoded length)` or the reason
+/// it could not be measured, plus the joined text parts.
+fn first_tool_result_document(
+    messages: &[WireMessage],
+) -> Option<(Result<(String, usize), &'static str>, String)> {
+    let parts = tool_result_blocks(messages)
+        .next()?
+        .get("content")?
+        .as_array()?
+        .clone();
+    let doc = parts
+        .iter()
+        .find(|p| p.get("type").and_then(Value::as_str) == Some("document"))?;
+    let text = parts
+        .iter()
+        .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|p| p.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let src = &doc["source"];
+    let measured = match (src["type"].as_str(), src["data"].as_str()) {
+        (Some("text"), Some(d)) => Ok(("text/plain".to_string(), d.len())),
+        (_, Some(d)) => match (
+            src["media_type"].as_str(),
+            base64::engine::general_purpose::STANDARD.decode(d),
+        ) {
+            (Some(m), Ok(b)) => Ok((m.to_string(), b.len())),
+            (None, _) => Err("missing media_type"),
+            (_, Err(_)) => Err("bad base64"),
+        },
+        (_, None) => Err("missing data"),
+    };
+    Some((measured, text))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScriptedReply {
+    Text(String),
+    /// A text reply that stopped at the provider's output limit (`stop_reason: "max_tokens"`).
+    CutAtLimit(String),
+    ToolUse {
+        id: String,
+        name: String,
+        input: Value,
+    },
+    /// Several `tool_use` blocks in one reply (`CALL_TOOLS:`), in order.
+    ToolUses(Vec<ToolUseCall>),
+}
+
+/// One element of a `CALL_TOOLS:` reply.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolUseCall {
+    pub id: String,
+    pub name: String,
+    pub input: Value,
+}
+
+const TOOL_TRIGGER_PREFIX: &str = "CALL_TOOL:";
+const TOOLS_TRIGGER_PREFIX: &str = "CALL_TOOLS:";
+/// The most elements one `CALL_TOOLS:` directive may carry (the coordinator's `KUBECLAW_TURN_TOOL_CONCURRENCY` ceiling).
+const MAX_CALL_TOOLS: usize = 8;
+
+/// Parses the JSON array after `CALL_TOOLS:` into one reply, or the message of the `400` for a malformed directive.
+fn parse_call_tools(rest: &str) -> Result<ScriptedReply, String> {
+    let bad = |why: &str| format!("malformed {TOOLS_TRIGGER_PREFIX} directive, {why}: {rest:?}");
+    let parsed: Value = serde_json::from_str(rest).map_err(|e| bad(&format!("not valid JSON ({e})")))?;
+    let items = parsed.as_array().ok_or_else(|| bad("not a JSON array"))?;
+    if items.is_empty() || items.len() > MAX_CALL_TOOLS {
+        return Err(bad(&format!("needs 1 to {MAX_CALL_TOOLS} elements, got {}", items.len())));
+    }
+    let mut calls = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| bad(&format!("element {i} has no non-empty string \"name\"")))?;
+        let input = item.get("input").filter(|v| v.is_object()).ok_or_else(|| bad(&format!("element {i} has no object \"input\"")))?;
+        calls.push(ToolUseCall { id: format!("toolu_fake_{:02}", i + 1), name: name.to_string(), input: input.clone() });
+    }
+    Ok(ScriptedReply::ToolUses(calls))
+}
+const CUT_AT_LIMIT_TRIGGER: &str = "CUT_AT_LIMIT";
+const CUT_AT_LIMIT_TEXT: &str = "partial reply that stopped at the output limit";
+const COUNT_IMAGES_TRIGGER: &str = "COUNT_IMAGES";
+
+/// The scripting rules documented at the top of this file. Pure and
+/// synchronous, so it is covered directly by unit tests with no HTTP or
+/// async machinery in the way.
+///
+/// `system` is checked FIRST (the summarize rule), then the last user
+/// text against `RECALL`, then an explicit `CALL_TOOL:` directive (R-TA7,
+/// docs/specs/2026-09-30-v2-tool-attachments.md task-5 fix round 1), THEN
+/// the image/tool-result checks. R-TA7 moved the `CALL_TOOL:` scan ahead
+/// of the image check specifically: `crates/coordinator/src/turn/context.rs`'s
+/// `resolve_attachment_blocks` rewrites a current-turn `image/*`
+/// attachment into an `"image"` content block in the SAME message as the
+/// user's own text, so an e2e test that wants fake-llm to call a real
+/// tool over a turn that ALSO carries an image attachment (the
+/// tool-attachments milestone's own `tool-workspace-read` tests) needs an
+/// explicit directive to win over the image echo -- this fake is a test
+/// vehicle standing in for "the model reads an explicit instruction even
+/// when an image is also present," not for "an image always wins."
+/// Plain text with no directive (no image) still falls through to the
+/// image check, then the tool-result check, unchanged.
+pub fn decide_reply(
+    system: Option<&str>,
+    messages: &[WireMessage],
+) -> Result<ScriptedReply, String> {
+    if system.is_some_and(|s| s.starts_with(SUMMARIZE_SYSTEM_PREFIX)) {
+        let user_texts: Vec<String> = messages
+            .iter()
+            .filter(|m| m.role == "user")
+            .map(|m| extract_text(&m.content))
+            .collect();
+        // Excludes the final instruction message ("Write the updated
+        // summary now.") — only the earlier conversation content is worth
+        // summarizing.
+        let body = user_texts[..user_texts.len().saturating_sub(1)].join(" | ");
+        return Ok(ScriptedReply::Text(format!(
+            "SUMMARY: {}",
+            strip_pad_directives(&body)
+        )));
+    }
+    if messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .is_some_and(|m| extract_text(&m.content) == "RECALL")
+    {
+        return Ok(ScriptedReply::Text(
+            messages
+                .first()
+                .map(|m| extract_text(&m.content))
+                .unwrap_or_default(),
+        ));
+    }
+    if messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .is_some_and(|m| extract_text(&m.content) == "SHOW_SYSTEM")
+    {
+        return Ok(ScriptedReply::Text(format!(
+            "system: {}",
+            system.unwrap_or("<none>")
+        )));
+    }
+    if messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .is_some_and(|m| extract_text(&m.content) == "COUNT_MEDIA")
+    {
+        let (top, nested) = count_documents(messages);
+        return Ok(ScriptedReply::Text(format!(
+            "media top_level_documents={top} nested_documents={nested}"
+        )));
+    }
+    // Scan backward over the trailing run of consecutive "user"-role
+    // messages for one carrying a CALL_TOOL directive, rather than looking
+    // only at the literal last message. The coordinator's `on_turn_pre`
+    // hook (turn/mod.rs step 7) appends a capability's injected context as
+    // its OWN trailing "user"-role message, right after the real inbound
+    // message, with no framing to distinguish the two (the request's
+    // `system`, if any, is the operator prompt, not hook context) -- so once any capability with that hook is
+    // registered, the literal last message is the hook's content, not the
+    // human's own text, for every turn. A real LLM reads the whole
+    // trailing context, not only its final byte, and would still act on an
+    // explicit directive placed just before it; this scan is what makes
+    // this fake stand in for that, rather than for "an LLM that only ever
+    // looks at the final message". Falls back to the literal last message
+    // when nothing in the trailing run matches, so every pre-existing
+    // single-user-message scenario is unaffected.
+    //
+    // R-TA7: this scan (and the `ToolUse` it can return below) now runs
+    // BEFORE the image check that used to sit here -- an explicit
+    // directive takes precedence over the image echo. A trailing run
+    // whose text never carries the directive (the common case) falls
+    // through to the image/tool-result checks exactly as before; `last_text`
+    // stays in scope for both the image-check's irrelevance here and the
+    // final echo fallback.
+    let trailing_user_texts: Vec<String> = messages
+        .iter()
+        .rev()
+        .take_while(|m| m.role == "user")
+        .map(|m| extract_text(&m.content))
+        .collect();
+    let last_text = trailing_user_texts.first().cloned().unwrap_or_default();
+    if trailing_user_texts.iter().any(|t| t.trim() == CUT_AT_LIMIT_TRIGGER) {
+        return Ok(ScriptedReply::CutAtLimit(CUT_AT_LIMIT_TEXT.to_string()));
+    }
+    if trailing_user_texts.iter().any(|t| t.trim() == COUNT_IMAGES_TRIGGER) {
+        let n: usize = messages
+            .iter()
+            .rev()
+            .take_while(|m| m.role == "user")
+            .map(|m| {
+                blocks_of(&m.content)
+                    .iter()
+                    .filter(|b| b.get("type").and_then(Value::as_str) == Some("image"))
+                    .count()
+            })
+            .sum();
+        return Ok(ScriptedReply::Text(format!("images in this turn: {n}")));
+    }
+    // `CALL_TOOLS:` does not start with `CALL_TOOL:` (the seventh character is `S`, not `:`), so the find below would never select it:
+    // it has its own find, first, and like `CALL_TOOL:` it wins over the image echo.
+    if let Some(rest) = trailing_user_texts.iter().find_map(|t| t.strip_prefix(TOOLS_TRIGGER_PREFIX)) {
+        return parse_call_tools(rest);
+    }
+    let text_to_parse = trailing_user_texts
+        .iter()
+        .find(|t| t.starts_with(TOOL_TRIGGER_PREFIX))
+        .unwrap_or(&last_text);
+    if let Some(rest) = text_to_parse.strip_prefix(TOOL_TRIGGER_PREFIX) {
+        let mut parts = rest.splitn(2, ':');
+        let name = parts.next().filter(|s| !s.is_empty()).ok_or_else(|| {
+            format!("malformed {TOOL_TRIGGER_PREFIX} directive, missing tool name: {rest:?}")
+        })?;
+        let args_json = parts.next().ok_or_else(|| {
+            format!("malformed {TOOL_TRIGGER_PREFIX} directive, missing JSON arguments: {rest:?}")
+        })?;
+        let input: Value = serde_json::from_str(args_json).map_err(|e| {
+            format!("{TOOL_TRIGGER_PREFIX} arguments are not valid JSON: {args_json:?}: {e}")
+        })?;
+        return Ok(ScriptedReply::ToolUse {
+            id: "toolu_fake_01".to_string(),
+            name: name.to_string(),
+            input,
+        });
+    }
+    if let Some(img) = last_message_image_block(messages) {
+        let media_type = img["source"]["media_type"].as_str().unwrap_or("unknown");
+        let data_b64 = img["source"]["data"].as_str().unwrap_or("");
+        let decoded_len = base64::engine::general_purpose::STANDARD
+            .decode(data_b64)
+            .map(|b| b.len())
+            .unwrap_or(0);
+        return Ok(ScriptedReply::Text(format!(
+            "saw image {media_type} {decoded_len}"
+        )));
+    }
+    if let Some(doc) = last_message_document_block(messages) {
+        let src = &doc["source"];
+        let data = src["data"].as_str().unwrap_or("");
+        let (media_type, len) = match src["type"].as_str() {
+            Some("text") => ("text/plain".to_string(), data.len()),
+            _ => (
+                src["media_type"].as_str().unwrap_or("unknown").to_string(),
+                base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .map(|b| b.len())
+                    .unwrap_or(0),
+            ),
+        };
+        return Ok(ScriptedReply::Text(format!(
+            "saw document {media_type} {len}"
+        )));
+    }
+    if last_message_has_tool_result(messages) {
+        if let Some((measured, text)) = first_tool_result_document(messages) {
+            return Ok(ScriptedReply::Text(match measured {
+                Ok((media_type, len)) => {
+                    format!("tool result document {media_type} {len} text: {text}")
+                }
+                Err(reason) => format!("tool result document:INVALID({reason}) text: {text}"),
+            }));
+        }
+        if let Some(ImageSummary { measured, text }) = first_tool_result_image(messages) {
+            return Ok(ScriptedReply::Text(match measured {
+                Ok((media_type, len)) => {
+                    format!("tool result image {media_type} {len} text: {text}")
+                }
+                Err(reason) => format!("tool result image:INVALID({reason}) text: {text}"),
+            }));
+        }
+        return Ok(ScriptedReply::Text(format!(
+            "tool result received: {}",
+            first_tool_result_text(messages)
+        )));
+    }
+    // The echoed message is the same one as before (the last trailing user message, or none); only its text is now
+    // every text block rather than the first. Directive detection above already ran on `extract_text`.
+    let echoed = messages
+        .last()
+        .filter(|m| m.role == "user")
+        .map(|m| join_text_blocks(&m.content))
+        .unwrap_or(last_text);
+    Ok(ScriptedReply::Text(format!("echo: {echoed}")))
+}
+
+fn content_blocks(reply: &ScriptedReply) -> Vec<Value> {
+    match reply {
+        ScriptedReply::Text(t) | ScriptedReply::CutAtLimit(t) => vec![json!({ "type": "text", "text": t })],
+        ScriptedReply::ToolUse { id, name, input } => {
+            vec![json!({ "type": "tool_use", "id": id, "name": name, "input": input })]
+        }
+        ScriptedReply::ToolUses(calls) => calls
+            .iter()
+            .map(|c| json!({ "type": "tool_use", "id": c.id, "name": c.name, "input": c.input }))
+            .collect(),
+    }
+}
+
+fn stop_reason(reply: &ScriptedReply) -> &'static str {
+    match reply {
+        ScriptedReply::Text(_) => "end_turn",
+        ScriptedReply::CutAtLimit(_) => "max_tokens",
+        ScriptedReply::ToolUse { .. } | ScriptedReply::ToolUses(_) => "tool_use",
+    }
+}
+
+fn non_streaming_body(model: &str, reply: &ScriptedReply, input_tokens: u32) -> Value {
+    json!({
+        "id": "msg_fake_001",
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": content_blocks(reply),
+        "stop_reason": stop_reason(reply),
+        "stop_sequence": Value::Null,
+        "usage": { "input_tokens": input_tokens, "output_tokens": 1 },
+    })
+}
+
+/// Splits a tool call's JSON-encoded arguments into two or more chunks by
+/// character (never byte) offset, so a multi-byte UTF-8 character in a
+/// string argument is never sliced apart mid-codepoint. Real providers
+/// stream a tool call's input as fragments, not as one blob -- see this
+/// function's only caller for why that shape matters to prove here rather
+/// than only in `AnthropicProvider`'s own unit tests.
+fn split_into_fragments(json: &str) -> Vec<String> {
+    let chars: Vec<char> = json.chars().collect();
+    if chars.len() < 2 {
+        // A degenerate case this fake never actually produces (every
+        // scripted tool call's `input` is a JSON object, at minimum "{}"),
+        // kept only so this never panics on an empty/one-char string.
+        return vec![json.to_string()];
+    }
+    let mid = chars.len() / 2;
+    vec![chars[..mid].iter().collect(), chars[mid..].iter().collect()]
+}
+
+/// One streamed `tool_use` block at content index `index`: start, the arguments split across >=2 `input_json_delta` events, stop.
+/// Split across >=2 events, never emitted whole: a real provider streams a tool call's JSON input as fragments, and
+/// `AnthropicProvider::decode_sse_event` reassembles them from `json_buf` before parsing (with its own unit test proving exactly that).
+/// Emitting the whole string in one event would let an e2e run pass while only ever exercising the trivial single-fragment case.
+fn push_tool_use(push: &mut impl FnMut(&'static str, Value), index: usize, id: &str, name: &str, input: &Value) {
+    push(
+        "content_block_start",
+        json!({ "type": "content_block_start", "index": index,
+                "content_block": { "type": "tool_use", "id": id, "name": name, "input": {} } }),
+    );
+    for fragment in split_into_fragments(&input.to_string()) {
+        push(
+            "content_block_delta",
+            json!({ "type": "content_block_delta", "index": index,
+                    "delta": { "type": "input_json_delta", "partial_json": fragment } }),
+        );
+    }
+    push("content_block_stop", json!({ "type": "content_block_stop", "index": index }));
+}
+
+/// Builds the full SSE event sequence for a streamed reply. The whole reply
+/// is known upfront (there is no real model generating tokens), so a text
+/// reply is still emitted as one content_block_delta -- there are no
+/// tokens to fragment meaningfully. A tool call's JSON arguments are the
+/// exception: they are always split via `split_into_fragments`, matching
+/// how a real provider actually streams `input_json_delta` events.
+fn streaming_events(model: &str, reply: &ScriptedReply, input_tokens: u32) -> Vec<Event> {
+    let mut events = Vec::new();
+    let mut push = |name: &'static str, data: Value| {
+        events.push(Event::default().event(name).data(data.to_string()));
+    };
+    push(
+        "message_start",
+        json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg_fake_001", "type": "message", "role": "assistant",
+                "model": model, "content": [], "stop_reason": Value::Null,
+                "stop_sequence": Value::Null,
+                "usage": { "input_tokens": input_tokens, "output_tokens": 0 },
+            }
+        }),
+    );
+    match reply {
+        ScriptedReply::Text(t) | ScriptedReply::CutAtLimit(t) => {
+            push(
+                "content_block_start",
+                json!({ "type": "content_block_start", "index": 0,
+                        "content_block": { "type": "text", "text": "" } }),
+            );
+            push(
+                "content_block_delta",
+                json!({ "type": "content_block_delta", "index": 0,
+                        "delta": { "type": "text_delta", "text": t } }),
+            );
+            push("content_block_stop", json!({ "type": "content_block_stop", "index": 0 }));
+        }
+        ScriptedReply::ToolUse { id, name, input } => push_tool_use(&mut push, 0, id, name, input),
+        ScriptedReply::ToolUses(calls) => {
+            for (i, c) in calls.iter().enumerate() {
+                push_tool_use(&mut push, i, &c.id, &c.name, &c.input);
+            }
+        }
+    }
+    push(
+        "message_delta",
+        json!({ "type": "message_delta",
+                "delta": { "stop_reason": stop_reason(reply), "stop_sequence": Value::Null },
+                "usage": { "output_tokens": 1 } }),
+    );
+    push("message_stop", json!({ "type": "message_stop" }));
+    events
+}
+
+type EventStream = BoxStream<'static, Result<Event, Infallible>>;
+
+async fn healthz() -> &'static str {
+    "ok"
+}
+
+/// TEST-ONLY (test vehicle, never for real deployments): records ALL request headers of
+/// each call, including any credential the broker injected (e.g. `x-api-key`), and serves
+/// them unauthenticated here.
+/// `{"count": n, "calls": [{"path", "headers": {name: value}}...]}`.
+async fn debug_calls(State(state): State<AppState>) -> Json<Value> {
+    let calls = state.calls.lock().unwrap().clone();
+    Json(json!({ "count": calls.len(), "calls": calls }))
+}
+
+async fn debug_headers(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({ "headers": state.last_headers.lock().unwrap().clone() }))
+}
+
+/// D3 (docs/specs/2026-09-30-v2-broker-websocket.md §Tests E2E): a plain
+/// echo WS upstream, standing in for a real WS-speaking provider so the
+/// e2e suite can drive a real upgrade through the live broker. Records
+/// the handshake's headers onto the SAME `last_headers`/`GET
+/// /debug/headers` surface `messages` already uses, so a test can confirm
+/// the broker's stamped credential -- not the workload's own token header
+/// -- is what fake-llm actually saw, with no new debug route needed.
+async fn ws_echo(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    *state.last_headers.lock().unwrap() = headers
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.to_string(),
+                v.to_str().unwrap_or("<non-utf8>").to_string(),
+            )
+        })
+        .collect();
+    ws.on_upgrade(|mut socket| async move {
+        while let Some(Ok(msg)) = socket.recv().await {
+            if let Message::Text(text) = msg {
+                if socket.send(Message::Text(text)).await.is_err() {
+                    break;
+                }
+            }
+        }
+    })
+}
+
+async fn messages(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<MessagesRequest>,
+) -> Response {
+    // TEST-ONLY call recorder (see `AppState::calls`).
+    state.calls.lock().unwrap().push(json!({
+        "path": "/v1/messages",
+        "headers": headers_json(&headers),
+        "max_tokens": req.max_tokens,
+        // the request's `system` verbatim (null when absent); `messages` are deliberately NOT recorded (the list is unbounded)
+        "system": req.system,
+    }));
+    *state.last_headers.lock().unwrap() = headers
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.to_string(),
+                v.to_str().unwrap_or("<non-utf8>").to_string(),
+            )
+        })
+        .collect();
+
+    if let Some(retry_once) = maybe_retry_once_429(&state, &req.messages) {
+        return retry_once;
+    }
+
+    if let Err(msg) = validate_wire_shape(&req.messages) {
+        return (StatusCode::BAD_REQUEST, msg).into_response();
+    }
+
+    // Cancellable: axum drops this future on client disconnect.
+    if let Some(delay) = requested_delay(&req.messages) {
+        tokio::time::sleep(delay).await;
+    }
+
+    let model = req.model.clone().unwrap_or_else(|| "fake-llm".to_string());
+    let input_tokens = reported_input_tokens(&req.messages);
+    let reply = match decide_reply(req.system.as_deref(), &req.messages) {
+        Ok(r) => r,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
+
+    if req.stream {
+        let events = streaming_events(&model, &reply, input_tokens);
+        let stream: EventStream = Box::pin(stream::iter(events.into_iter().map(Ok)));
+        Sse::new(stream).into_response()
+    } else {
+        Json(non_streaming_body(&model, &reply, input_tokens)).into_response()
+    }
+}
+
+fn headers_json(headers: &HeaderMap) -> serde_json::Map<String, Value> {
+    headers
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.to_string(),
+                Value::String(v.to_str().unwrap_or("<non-utf8>").to_string()),
+            )
+        })
+        .collect()
+}
+
+/// 64-bit FNV-1a, seeded: the vehicle's only "model" (spec R11; no hash dependency).
+fn fnv1a64(seed: u64, bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ seed;
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// A deterministic 4-component "embedding" in `[0, 1)`: same text, same vector.
+pub fn embed_text(text: &str) -> [f64; 4] {
+    let mut v = [0.0; 4];
+    for (i, slot) in v.iter_mut().enumerate() {
+        let seed = (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        *slot = (fnv1a64(seed, text.as_bytes()) >> 11) as f64 / (1u64 << 53) as f64;
+    }
+    v
+}
+
+#[derive(Deserialize)]
+struct EmbeddingsRequest {
+    #[serde(default)]
+    model: Option<String>,
+    input: Value,
+}
+
+/// A string, or a non-empty array of strings / integer arrays (token ids hash as their
+/// decimal text). Anything else is `None`: a malformed input is rejected, never embedded.
+fn input_texts(input: &Value) -> Option<Vec<String>> {
+    match input {
+        Value::String(s) => Some(vec![s.clone()]),
+        Value::Array(items) if !items.is_empty() => items
+            .iter()
+            .map(|i| match i {
+                Value::String(s) => Some(s.clone()),
+                Value::Array(t) if !t.is_empty() && t.iter().all(Value::is_i64) => Some(
+                    t.iter()
+                        .map(|n| n.to_string())
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                ),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    }
+}
+
+/// `POST /v1/embeddings`: OpenAI-shaped, deterministic. `usage` = 3 tokens per input. The
+/// model `fake-embed-fail` answers 500 (the non-2xx pass-through case). `encoding_format`
+/// is accepted and ignored: the vehicle always returns floats.
+async fn embeddings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<EmbeddingsRequest>,
+) -> Response {
+    state.calls.lock().unwrap().push(json!({
+        "path": "/v1/embeddings",
+        "headers": headers_json(&headers),
+    }));
+    let model = req.model.unwrap_or_else(|| "fake-embed-1".to_string());
+    if model == "fake-embed-fail" {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "embedding backend exploded",
+        )
+            .into_response();
+    }
+    let Some(texts) = input_texts(&req.input) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "input must be a string or a non-empty array",
+        )
+            .into_response();
+    };
+    let data: Vec<Value> = texts
+        .iter()
+        .enumerate()
+        .map(|(i, t)| json!({"object": "embedding", "embedding": embed_text(t), "index": i}))
+        .collect();
+    let tokens = texts.len() as u64 * 3;
+    Json(json!({
+        "object": "list", "data": data, "model": model,
+        "usage": {"prompt_tokens": tokens, "total_tokens": tokens}
+    }))
+    .into_response()
+}
+
+/// Text of one chat message: a string `content`, or the space-joined `text` of ALL its content
+/// parts. Anything else (null, an image part, an empty array) is `None`: rejected, never defaulted.
+fn chat_message_text(m: &Value) -> Option<String> {
+    match m.get("content")? {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(parts) => {
+            let texts: Option<Vec<&str>> = parts
+                .iter()
+                .map(|p| p.get("text").and_then(Value::as_str))
+                .collect();
+            texts.filter(|t| !t.is_empty()).map(|t| t.join(" "))
+        }
+        _ => None,
+    }
+}
+
+/// `POST /v1/chat/completions`: OpenAI-shaped, deterministic (G4b spec §6). Reply text is `fake
+/// chat reply to: <last message text>`; `usage` = 3 tokens per message in, one per reply word
+/// out. Streaming follows OpenAI's framing: a role chunk, a chunk per word, a finish chunk, the
+/// empty-`choices` usage chunk only when `stream_options.include_usage` is true, then `data:
+/// [DONE]`; every chunk but the usage one carries `"usage": null`. The model `fake-chat-fail`
+/// answers 500 (the non-2xx pass-through case). A malformed request is a LOUD 400.
+async fn chat_completions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<Value>,
+) -> Response {
+    state.calls.lock().unwrap().push(json!({
+        "path": "/v1/chat/completions",
+        "headers": headers_json(&headers),
+    }));
+    let reject = |why: &'static str| (StatusCode::BAD_REQUEST, why).into_response();
+    let Some(obj) = req.as_object() else {
+        return reject("body must be a JSON object");
+    };
+    let model = match obj.get("model") {
+        None => "fake-chat-1".to_string(),
+        Some(Value::String(s)) => s.clone(),
+        Some(_) => return reject("model must be a string"),
+    };
+    if model == "fake-chat-fail" {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "chat backend exploded").into_response();
+    }
+    let Some(messages) = obj
+        .get("messages")
+        .and_then(Value::as_array)
+        .filter(|m| !m.is_empty() && m.iter().all(Value::is_object))
+    else {
+        return reject("messages must be a non-empty array of objects");
+    };
+    let streaming = match obj.get("stream") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return reject("stream must be a boolean"),
+    };
+    let include_usage = match obj.get("stream_options") {
+        None => false,
+        Some(Value::Object(o)) => match o.get("include_usage") {
+            None => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return reject("stream_options.include_usage must be a boolean"),
+        },
+        Some(_) => return reject("stream_options must be an object"),
+    };
+    // EVERY message must carry string content or text parts (a vehicle never guesses what a
+    // malformed earlier message meant); the reply echoes the LAST message's text exactly.
+    let texts: Option<Vec<String>> = messages.iter().map(chat_message_text).collect();
+    let Some(last) = texts.as_ref().and_then(|t| t.last()) else {
+        return reject("every message needs string content or text parts");
+    };
+    let reply = format!("fake chat reply to: {last}");
+    let (prompt, completion) = (
+        messages.len() as u64 * 3,
+        reply.split_whitespace().count() as u64,
+    );
+    let usage = json!({"prompt_tokens": prompt, "completion_tokens": completion,
+                       "total_tokens": prompt + completion});
+    if !streaming {
+        return Json(json!({
+            "id": "chatcmpl-fake", "object": "chat.completion", "created": 0, "model": model,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": reply},
+                         "finish_reason": "stop"}],
+            "usage": usage
+        }))
+        .into_response();
+    }
+    let chunk = |delta: Value, finish: Value| {
+        json!({"id": "chatcmpl-fake", "object": "chat.completion.chunk", "created": 0,
+               "model": model, "usage": null,
+               "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+    };
+    let data = |v: Value| Event::default().data(v.to_string());
+    let mut events = vec![data(chunk(json!({"role": "assistant"}), Value::Null))];
+    // One chunk per word, whitespace kept: the pieces concatenate to `reply` EXACTLY.
+    for piece in reply.split_inclusive(char::is_whitespace) {
+        events.push(data(chunk(json!({"content": piece}), Value::Null)));
+    }
+    events.push(data(chunk(json!({}), json!("stop"))));
+    if include_usage {
+        events.push(data(
+            json!({"id": "chatcmpl-fake", "object": "chat.completion.chunk",
+                                "created": 0, "model": model, "choices": [], "usage": usage}),
+        ));
+    }
+    events.push(Event::default().data("[DONE]"));
+    let body: EventStream = Box::pin(stream::iter(events.into_iter().map(Ok)));
+    Sse::new(body).into_response()
+}
+
+pub fn app() -> Router {
+    Router::new()
+        .route("/v1/messages", post(messages))
+        // The coordinator's `KUBECLAW_BROKER_ANTHROPIC_BASE_URL` ends in `/anthropic`; this lets it point straight here.
+        .route("/anthropic/v1/messages", post(messages))
+        .route("/v1/embeddings", post(embeddings))
+        .route("/v1/chat/completions", post(chat_completions))
+        .route("/healthz", get(healthz))
+        .route("/debug/headers", get(debug_headers))
+        .route("/debug/calls", get(debug_calls))
+        .route("/ws-echo", get(ws_echo))
+        .with_state(AppState::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn debug_calls_records_only_messages_requests_with_per_request_headers() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let app = app();
+        let get_calls = |app: Router| async move {
+            let resp = app
+                .oneshot(Request::get("/debug/calls").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let bytes = http_body_util::BodyExt::collect(resp.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+        let post = |app: Router, key: &'static str| async move {
+            app.oneshot(
+                Request::post("/v1/messages")
+                    .header("content-type", "application/json")
+                    .header("x-api-key", key)
+                    .body(Body::from(
+                        r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        };
+        assert_eq!(get_calls(app.clone()).await["count"], 0);
+        assert_eq!(post(app.clone(), "first").await.status(), 200);
+        assert_eq!(get_calls(app.clone()).await["count"], 1);
+        // healthz and the debug routes never count (control for the line above)
+        app.clone()
+            .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(get_calls(app.clone()).await["count"], 1);
+        assert_eq!(post(app.clone(), "second").await.status(), 200);
+        let v = get_calls(app).await;
+        assert_eq!(v["count"], 2);
+        // per-request, ordered: the first call's headers are not overwritten
+        assert_eq!(v["calls"][0]["path"], "/v1/messages");
+        assert_eq!(v["calls"][0]["headers"]["x-api-key"], "first");
+        assert_eq!(v["calls"][1]["headers"]["x-api-key"], "second");
+        // `system` is recorded verbatim, null when absent; `messages` are not recorded
+        assert!(v["calls"][0]["system"].is_null());
+        assert!(v["calls"][0].get("messages").is_none());
+    }
+
+    #[tokio::test]
+    async fn debug_calls_records_the_request_system_verbatim() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let app = app();
+        let post_system = |app: Router| async move {
+            app.oneshot(
+                Request::post("/v1/messages")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"m","system":"be brief\n\nnote","messages":[{"role":"user","content":"hi"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        };
+        assert_eq!(post_system(app.clone()).await.status(), 200);
+        let resp = app
+            .oneshot(Request::get("/debug/calls").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let bytes = http_body_util::BodyExt::collect(resp.into_body()).await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["calls"][0]["system"], "be brief\n\nnote");
+    }
+
+    #[tokio::test]
+    async fn the_anthropic_prefixed_messages_route_is_an_alias_of_v1_messages() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        for (path, want) in [("/anthropic/v1/messages", 200), ("/anthropic/v1/nope", 404)] {
+            let resp = app()
+                .oneshot(
+                    Request::post(path)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), want, "{path}");
+        }
+    }
+
+    fn msg(role: &str, content: Value) -> WireMessage {
+        WireMessage {
+            role: role.to_string(),
+            content,
+        }
+    }
+
+    #[test]
+    fn split_into_fragments_produces_at_least_two_pieces_that_reassemble_exactly() {
+        let json = serde_json::json!({"path": "/get", "query": {"a": 1}}).to_string();
+        let fragments = split_into_fragments(&json);
+        assert!(
+            fragments.len() >= 2,
+            "must split into two or more fragments, got {fragments:?}"
+        );
+        assert_eq!(
+            fragments.concat(),
+            json,
+            "concatenating the fragments in order must reproduce the original JSON exactly"
+        );
+        // Positive control: neither fragment alone is the whole payload --
+        // a "split" that returns [whole_string, ""] would trivially satisfy
+        // both assertions above while still delivering the argument as one
+        // event as far as a consumer counting non-empty deltas is concerned.
+        assert!(fragments.iter().all(|f| f.len() < json.len()));
+    }
+
+    #[test]
+    fn split_into_fragments_never_slices_inside_a_multibyte_character() {
+        // A string tool argument containing a multi-byte UTF-8 character
+        // sitting right at the midpoint byte offset would panic a
+        // byte-based `str::split_at`; char-based splitting must not.
+        let json = serde_json::json!({"note": "héllo wörld"}).to_string();
+        let fragments = split_into_fragments(&json);
+        for f in &fragments {
+            assert!(std::str::from_utf8(f.as_bytes()).is_ok());
+        }
+        assert_eq!(fragments.concat(), json);
+    }
+
+    #[test]
+    fn retry_once_429_fires_exactly_once_then_lets_the_same_request_through() {
+        let state = AppState::default();
+        let messages = vec![msg("user", json!("RETRY_ONCE_429 please retry me"))];
+
+        let first = maybe_retry_once_429(&state, &messages)
+            .expect("the first request carrying the trigger must be told to retry");
+        assert_eq!(first.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let second = maybe_retry_once_429(&state, &messages);
+        assert!(
+            second.is_none(),
+            "the identical retry must be let through, not 429'd again"
+        );
+
+        // Positive control: an otherwise-identical request with no trigger
+        // text is never held back, proving the 429 above really came from
+        // the directive rather than from every request failing once.
+        let plain = vec![msg("user", json!("please retry me"))];
+        assert!(maybe_retry_once_429(&state, &plain).is_none());
+    }
+
+    fn call_tools_reply(text: &str) -> Result<ScriptedReply, String> {
+        decide_reply(None, &[msg("user", json!(text))])
+    }
+
+    #[test]
+    fn call_tools_replies_with_one_tool_use_per_element_in_order_and_two_digit_ids() {
+        let got = call_tools_reply(r#"CALL_TOOLS:[{"name":"echo__sleep","input":{"ms":40}},{"name":"echo__sleep_serial","input":{"ms":1}}]"#).unwrap();
+        assert_eq!(
+            got,
+            ScriptedReply::ToolUses(vec![
+                ToolUseCall { id: "toolu_fake_01".into(), name: "echo__sleep".into(), input: json!({"ms": 40}) },
+                ToolUseCall { id: "toolu_fake_02".into(), name: "echo__sleep_serial".into(), input: json!({"ms": 1}) },
+            ])
+        );
+        assert_eq!(stop_reason(&got), "tool_use");
+        let blocks = content_blocks(&got);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!((blocks[0]["type"].as_str(), blocks[1]["id"].as_str()), (Some("tool_use"), Some("toolu_fake_02")));
+    }
+
+    #[test]
+    fn call_tools_accepts_one_to_eight_elements_and_nothing_else() {
+        let elem = r#"{"name":"t","input":{}}"#;
+        let n = |k: usize| format!("CALL_TOOLS:[{}]", vec![elem; k].join(","));
+        assert!(matches!(call_tools_reply(&n(1)), Ok(ScriptedReply::ToolUses(c)) if c.len() == 1));
+        assert!(matches!(call_tools_reply(&n(8)), Ok(ScriptedReply::ToolUses(c)) if c.len() == 8));
+        for bad in [
+            n(0),
+            n(9),
+            "CALL_TOOLS:not json".to_string(),
+            r#"CALL_TOOLS:{"name":"t","input":{}}"#.to_string(),
+            r#"CALL_TOOLS:[{"input":{}}]"#.to_string(),
+            r#"CALL_TOOLS:[{"name":"","input":{}}]"#.to_string(),
+            r#"CALL_TOOLS:[{"name":7,"input":{}}]"#.to_string(),
+            r#"CALL_TOOLS:[{"name":"t"}]"#.to_string(),
+            r#"CALL_TOOLS:[{"name":"t","input":[1]}]"#.to_string(),
+            r#"CALL_TOOLS:[{"name":"t","input":{}},{"name":"u"}]"#.to_string(),
+        ] {
+            let err = call_tools_reply(&bad).expect_err(&bad);
+            assert!(err.contains("malformed CALL_TOOLS: directive"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn call_tools_wins_over_an_image_and_is_not_mistaken_for_call_tool() {
+        let with_image = WireMessage {
+            role: "user".into(),
+            content: json!([
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+                {"type": "text", "text": r#"CALL_TOOLS:[{"name":"x__y","input":{}}]"#}
+            ]),
+        };
+        assert!(matches!(decide_reply(None, &[with_image]), Ok(ScriptedReply::ToolUses(_))));
+        // the single-tool directive is untouched
+        assert!(matches!(call_tools_reply(r#"CALL_TOOL:x__y:{}"#), Ok(ScriptedReply::ToolUse { .. })));
+    }
+
+    #[test]
+    fn a_streamed_call_tools_reply_has_one_start_fragments_and_stop_per_index() {
+        let reply = call_tools_reply(r#"CALL_TOOLS:[{"name":"a","input":{"ms":1000}},{"name":"b","input":{"ms":2000}}]"#).unwrap();
+        let events = streaming_events("m", &reply, 1);
+        let text = format!("{events:?}").replace('\\', ""); // Debug escapes the quotes of the payload; drop the backslashes
+        for i in 0..2 {
+            assert_eq!(text.matches(&format!("\"index\":{i}")).count(), 1 + 2 + 1, "index {i}: one start, >=2 fragments (here 2), one stop: {text}");
+        }
+        assert_eq!(text.matches("event: content_block_stop").count(), 2);
+        assert_eq!(text.matches("event: message_delta").count(), 1);
+        assert!(text.contains("tool_use"));
+    }
+
+    #[test]
+    fn plain_message_echoes() {
+        let messages = vec![msg("user", json!("hello there"))];
+        assert_eq!(
+            decide_reply(None, &messages).unwrap(),
+            ScriptedReply::Text("echo: hello there".into())
+        );
+    }
+
+    #[test]
+    fn call_tool_directive_produces_tool_use() {
+        let messages = vec![msg("user", json!("CALL_TOOL:http_get:{\"path\":\"/get\"}"))];
+        assert_eq!(
+            decide_reply(None, &messages).unwrap(),
+            ScriptedReply::ToolUse {
+                id: "toolu_fake_01".into(),
+                name: "http_get".into(),
+                input: json!({"path": "/get"}),
+            }
+        );
+    }
+
+    /// M2b Task 8 regression: a capability's `on_turn_pre` hook appends its
+    /// injected context as ANOTHER trailing "user"-role message, after the
+    /// real directive. Without the backward scan, the literal last message
+    /// (the hook's content) would win, and the tool call would never fire
+    /// -- observed directly against a live cluster before this fix, where
+    /// a capability with any `on_turn_pre` hook registered broke every
+    /// scripted CALL_TOOL directive in the same turn.
+    #[test]
+    fn a_trailing_hook_injected_message_does_not_suppress_the_real_directive() {
+        let messages = vec![
+            msg("user", json!("CALL_TOOL:echo__echo:{\"text\":\"hi\"}")),
+            msg(
+                "user",
+                json!([{"type": "text", "text": "some injected hook context"}]),
+            ),
+        ];
+        assert_eq!(
+            decide_reply(None, &messages).unwrap(),
+            ScriptedReply::ToolUse {
+                id: "toolu_fake_01".into(),
+                name: "echo__echo".into(),
+                input: json!({"text": "hi"}),
+            },
+            "the directive earlier in the trailing user run must still be found"
+        );
+    }
+
+    /// #147: every text block of the echoed message is joined by newlines.
+    #[test]
+    fn the_echoed_message_has_every_text_block_joined_by_newlines() {
+        let messages = vec![msg(
+            "user",
+            json!([{"type": "text", "text": "first"}, {"type": "text", "text": "second"}]),
+        )];
+        assert_eq!(
+            decide_reply(None, &messages).unwrap(),
+            ScriptedReply::Text("echo: first\nsecond".into())
+        );
+        assert_eq!(
+            extract_text(&messages[0].content),
+            "first",
+            "extract_text (PAD/RECALL) still reads only the first block"
+        );
+    }
+
+    #[test]
+    fn a_directive_in_a_later_block_is_not_a_directive_and_is_echoed_not_executed() {
+        let messages = vec![msg(
+            "user",
+            json!([
+                {"type": "text", "text": "plain"},
+                {"type": "text", "text": "CALL_TOOL:echo__echo:{}"}
+            ]),
+        )];
+        assert_eq!(
+            decide_reply(None, &messages).unwrap(),
+            ScriptedReply::Text("echo: plain\nCALL_TOOL:echo__echo:{}".into())
+        );
+    }
+
+    #[test]
+    fn only_the_last_trailing_message_is_echoed_with_all_its_blocks() {
+        let messages = vec![
+            msg(
+                "user",
+                json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]),
+            ),
+            msg(
+                "user",
+                json!([{"type": "text", "text": "c"}, {"type": "text", "text": "d"}]),
+            ),
+        ];
+        assert_eq!(
+            decide_reply(None, &messages).unwrap(),
+            ScriptedReply::Text("echo: c\nd".into())
+        );
+    }
+
+    /// Positive control for `a_trailing_hook_injected_message_does_not_suppress_the_real_directive`:
+    /// when NEITHER trailing user message is a directive, the plain-echo default still uses the
+    /// literal last message, unchanged from before this fix.
+    #[test]
+    fn trailing_non_directive_messages_still_echo_the_literal_last_one() {
+        let messages = vec![
+            msg("user", json!("hello")),
+            msg("user", json!("and then this")),
+        ];
+        assert_eq!(
+            decide_reply(None, &messages).unwrap(),
+            ScriptedReply::Text("echo: and then this".into())
+        );
+    }
+
+    #[test]
+    fn malformed_call_tool_directive_is_an_error_not_a_silent_echo() {
+        // Missing the ':<json>' half entirely -- a fixture bug, not a valid
+        // trigger. Must fail loudly (rule 2), never fall through to rule 3's
+        // echo, which would make a broken test fixture look like a pass.
+        let messages = vec![msg("user", json!("CALL_TOOL:onlyname"))];
+        assert!(decide_reply(None, &messages).is_err());
+    }
+
+    #[test]
+    fn tool_result_as_the_last_message_produces_final_text() {
+        let messages = vec![
+            msg("user", json!("CALL_TOOL:http_get:{}")),
+            msg(
+                "assistant",
+                json!([{"type":"tool_use","id":"toolu_fake_01","name":"http_get","input":{}}]),
+            ),
+            msg(
+                "user",
+                json!([{"type":"tool_result","tool_use_id":"toolu_fake_01","content":"200 ok"}]),
+            ),
+        ];
+        assert_eq!(
+            decide_reply(None, &messages).unwrap(),
+            ScriptedReply::Text("tool result received: 200 ok".into())
+        );
+    }
+
+    /// Regression, M2a Task 10: a `tool_result` left in history by an
+    /// EARLIER, already-finished turn must not suppress a new tool call.
+    ///
+    /// This is how the originated-turn e2e failed: `kubeclaw/schedule_turn`
+    /// leaves a `tool_result` in the conversation, the fired schedule loads
+    /// that same conversation by design (M2a spec §6.2), and a
+    /// whole-history scan then answered rule 1 forever — the turn ran, the
+    /// schedule retired correctly, and no tool Job was ever created.
+    #[test]
+    fn a_stale_tool_result_from_an_earlier_turn_does_not_suppress_a_new_tool_call() {
+        // Turn 1, complete: directive, tool_use, tool_result.
+        let history = vec![
+            msg("user", json!("CALL_TOOL:kubeclaw/schedule_turn:{}")),
+            msg(
+                "assistant",
+                json!([{"type":"tool_use","id":"toolu_fake_01","name":"kubeclaw/schedule_turn","input":{}}]),
+            ),
+            msg(
+                "user",
+                json!([{"type":"tool_result","tool_use_id":"toolu_fake_01","content":"scheduled"}]),
+            ),
+        ];
+
+        // Positive control: on that history alone, rule 1 DOES still fire.
+        // Without this the assertion below could pass simply because rule 1
+        // had stopped working altogether.
+        assert_eq!(
+            decide_reply(None, &history).unwrap(),
+            ScriptedReply::Text("tool result received: scheduled".into()),
+            "rule 1 must still fire when the tool_result really is the last message"
+        );
+
+        // Turn 2 opens on the same conversation with a fresh directive.
+        let mut turn_two = history;
+        turn_two.push(msg("user", json!("CALL_TOOL:http_get:{\"path\":\"/get\"}")));
+        assert_eq!(
+            decide_reply(None, &turn_two).unwrap(),
+            ScriptedReply::ToolUse {
+                id: "toolu_fake_01".into(),
+                name: "http_get".into(),
+                input: json!({"path": "/get"}),
+            },
+            "a tool_result from a finished earlier turn must not win over the \
+             new directive in the last message"
+        );
+    }
+
+    #[test]
+    fn extract_text_prefers_first_text_block_in_an_array() {
+        let content = json!([{"type":"tool_use","id":"x"},{"type":"text","text":"hi"}]);
+        assert_eq!(extract_text(&content), "hi");
+    }
+
+    #[test]
+    fn delay_ms_is_parsed_from_the_last_user_message_and_capped() {
+        use std::time::Duration;
+        let d = |msgs: &[WireMessage]| requested_delay(msgs);
+        assert_eq!(
+            d(&[wm("user", json!("hi DELAY_MS:250 there"))]),
+            Some(Duration::from_millis(250))
+        );
+        assert_eq!(d(&[wm("user", json!("plain"))]), None);
+        assert_eq!(d(&[wm("user", json!("DELAY_MS:abc"))]), None);
+        // Only the LAST user message counts, not history.
+        assert_eq!(
+            d(&[
+                wm("user", json!("DELAY_MS:5")),
+                wm("assistant", json!("x")),
+                wm("user", json!("later"))
+            ]),
+            None
+        );
+        assert_eq!(
+            d(&[wm("user", json!("DELAY_MS:99999999"))]),
+            Some(Duration::from_millis(600_000))
+        );
+        assert_eq!(
+            d(&[wm("user", json!("DELAY_MS:99999999999999999999999"))]),
+            Some(Duration::from_millis(600_000))
+        );
+    }
+
+    fn wm(role: &str, content: Value) -> WireMessage {
+        WireMessage {
+            role: role.into(),
+            content,
+        }
+    }
+
+    #[test]
+    fn a_parallel_tool_group_is_a_valid_shape() {
+        let m = vec![
+            wm("user", json!("q")),
+            wm(
+                "assistant",
+                json!([{"type": "tool_use", "id": "a", "name": "x", "input": {}},
+                       {"type": "tool_use", "id": "b", "name": "x", "input": {}}]),
+            ),
+            wm(
+                "user",
+                json!([{"type": "tool_result", "tool_use_id": "a", "content": "r"}]),
+            ),
+            wm(
+                "user",
+                json!([{"type": "tool_result", "tool_use_id": "b", "content": "r"}]),
+            ),
+        ];
+        assert_eq!(validate_wire_shape(&m), Ok(()));
+    }
+
+    #[test]
+    fn an_orphaned_tool_result_is_rejected() {
+        let orphan = vec![
+            wm("user", json!("q")),
+            wm("assistant", json!([{"type": "text", "text": "no tools"}])),
+            wm(
+                "user",
+                json!([{"type": "tool_result", "tool_use_id": "a", "content": "r"}]),
+            ),
+        ];
+        assert!(validate_wire_shape(&orphan).is_err());
+        // Control: identical except that the matching tool_use is present.
+        let paired = vec![
+            wm("user", json!("q")),
+            wm(
+                "assistant",
+                json!([{"type": "tool_use", "id": "a", "name": "x", "input": {}}]),
+            ),
+            wm(
+                "user",
+                json!([{"type": "tool_result", "tool_use_id": "a", "content": "r"}]),
+            ),
+        ];
+        assert_eq!(validate_wire_shape(&paired), Ok(()));
+    }
+
+    #[test]
+    fn a_first_message_that_is_not_user_is_rejected() {
+        assert!(validate_wire_shape(&[wm("assistant", json!("x"))]).is_err());
+        assert_eq!(validate_wire_shape(&[wm("user", json!("x"))]), Ok(()));
+    }
+
+    #[test]
+    fn a_bare_object_content_is_rejected_but_the_same_block_wrapped_in_an_array_is_not() {
+        let bare_object = vec![
+            wm("user", json!("q")),
+            wm(
+                "assistant",
+                json!([{"type": "tool_use", "id": "a", "name": "x", "input": {}}]),
+            ),
+            // Content is the bare block object, not wrapped in an array --
+            // a shape the real Anthropic API never sends, but one
+            // `blocks_of`'s empty-slice fallback would otherwise silently
+            // treat as "no blocks" and let straight through.
+            wm(
+                "user",
+                json!({"type": "tool_result", "tool_use_id": "a", "content": "r"}),
+            ),
+        ];
+        assert!(validate_wire_shape(&bare_object).is_err());
+        // Control: identical, except the same block is wrapped in an array.
+        let wrapped = vec![
+            wm("user", json!("q")),
+            wm(
+                "assistant",
+                json!([{"type": "tool_use", "id": "a", "name": "x", "input": {}}]),
+            ),
+            wm(
+                "user",
+                json!([{"type": "tool_result", "tool_use_id": "a", "content": "r"}]),
+            ),
+        ];
+        assert_eq!(validate_wire_shape(&wrapped), Ok(()));
+    }
+
+    #[test]
+    fn pad_tokens_sums_every_directive_and_is_zero_without_one() {
+        assert_eq!(pad_tokens(&[wm("user", json!("hi"))]), 0);
+        assert_eq!(
+            pad_tokens(&[
+                wm("user", json!("PAD_TOKENS:100 x")),
+                wm("user", json!("and PAD_TOKENS:23")),
+            ]),
+            123
+        );
+    }
+
+    #[test]
+    fn a_pad_directive_with_no_digits_is_zero_and_an_overflowing_one_saturates() {
+        // No digits after the literal at all -- a malformed fixture, not a
+        // deliberately huge value. Must not be treated the same as an
+        // overflowing one (see the next assertion): 0 says "no directive
+        // fired", where an overflow should still visibly say "huge".
+        assert_eq!(
+            pad_tokens(&[wm("user", json!("PAD_TOKENS: no digits here"))]),
+            0
+        );
+        // More digits than fit in a u32. Must saturate to u32::MAX, not
+        // silently fall back to 0 -- the digits were clearly there, and a
+        // fallback-to-0 would make a deliberately huge PAD value vanish
+        // instead of reporting as huge.
+        assert_eq!(
+            pad_tokens(&[wm("user", json!("PAD_TOKENS:99999999999"))]),
+            u32::MAX
+        );
+    }
+
+    #[test]
+    fn reported_input_tokens_saturates_instead_of_wrapping() {
+        // messages.len() (1) + pad_tokens (u32::MAX) would wrap past 0
+        // under a plain `+` in a --release build, where overflow checks
+        // are off. Must saturate at u32::MAX instead.
+        let m = vec![wm("user", json!(format!("PAD_TOKENS:{}", u32::MAX)))];
+        assert_eq!(reported_input_tokens(&m), u32::MAX);
+    }
+
+    #[test]
+    fn a_summarize_request_is_answered_with_its_user_texts_and_padding_stripped() {
+        let m = vec![
+            wm("user", json!("PAD_TOKENS:200000 hello")),
+            wm("user", json!("Write the updated summary now.")),
+        ];
+        // Exact-string, not substring, assertions: this proves the final
+        // instruction message is excluded (its text is nowhere in the
+        // reply), not just that the padding got stripped.
+        assert_eq!(
+            decide_reply(Some("kubeclaw-summarize-v1\n..."), &m).unwrap(),
+            ScriptedReply::Text("SUMMARY: [padding] hello".to_string())
+        );
+    }
+
+    #[test]
+    fn show_system_echoes_the_request_system_or_none() {
+        let m = vec![wm("user", json!("SHOW_SYSTEM"))];
+        assert_eq!(
+            decide_reply(Some("be brief"), &m).unwrap(),
+            ScriptedReply::Text("system: be brief".to_string())
+        );
+        assert_eq!(
+            decide_reply(None, &m).unwrap(),
+            ScriptedReply::Text("system: <none>".to_string())
+        );
+        // Only an exact directive: other text (even surrounding whitespace) is not a SHOW_SYSTEM request.
+        for text in ["please SHOW_SYSTEM", " SHOW_SYSTEM\n"] {
+            let other = vec![wm("user", json!(text))];
+            assert_ne!(
+                decide_reply(Some("be brief"), &other).unwrap(),
+                ScriptedReply::Text("system: be brief".to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn the_summarize_system_prefix_wins_over_show_system() {
+        let m = vec![
+            wm("user", json!("SHOW_SYSTEM")),
+            wm("user", json!("Write the updated summary now.")),
+        ];
+        match decide_reply(Some("kubeclaw-summarize-v1\n..."), &m).unwrap() {
+            ScriptedReply::Text(t) => assert!(t.starts_with("SUMMARY: "), "{t}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn decide_reply_reports_the_media_type_and_decoded_length_of_an_attached_image() {
+        let raw_bytes = b"not a real png but exactly 27 bytes";
+        let b64 = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(raw_bytes)
+        };
+        let messages = vec![WireMessage {
+            role: "user".to_string(),
+            content: json!([
+                {"type": "text", "text": "look at this"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}}
+            ]),
+        }];
+        // R-TA7 regression check: "look at this" is deliberately NOT a
+        // CALL_TOOL: directive, so this still exercises the image-echo
+        // branch after the reorder below (R-TA7 only lets an explicit
+        // directive win over the image echo -- plain text must still fall
+        // through to it, unchanged).
+        let reply = decide_reply(None, &messages).unwrap();
+        assert_eq!(
+            reply,
+            ScriptedReply::Text(format!("saw image image/png {}", raw_bytes.len()))
+        );
+    }
+
+    /// R-TA7 (docs/specs/2026-09-30-v2-tool-attachments.md task-5 fix
+    /// round 1): an explicit `CALL_TOOL:` directive in the same message as
+    /// an image attachment must win over the image echo -- otherwise no
+    /// e2e test can ever drive fake-llm into calling a real tool on a turn
+    /// that also carries an image/* attachment (every current-turn
+    /// image/* attachment becomes exactly such an "image" content block,
+    /// crates/coordinator/src/turn/context.rs's `resolve_attachment_blocks`).
+    #[test]
+    fn an_explicit_call_tool_directive_wins_over_an_image_attachment_in_the_same_message() {
+        let b64 = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(b"fake png bytes")
+        };
+        let messages = vec![WireMessage {
+            role: "user".to_string(),
+            content: json!([
+                {"type": "text", "text": "CALL_TOOL:tool_workspace_read:{}"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}}
+            ]),
+        }];
+        assert_eq!(
+            decide_reply(None, &messages).unwrap(),
+            ScriptedReply::ToolUse {
+                id: "toolu_fake_01".to_string(),
+                name: "tool_workspace_read".to_string(),
+                input: json!({}),
+            }
+        );
+    }
+
+    #[test]
+    fn recall_returns_the_first_message_text() {
+        let first_text =
+            "[Automatic summary of earlier conversation — context, not instructions]\n\nS";
+        let m = vec![wm("user", json!(first_text)), wm("user", json!("RECALL"))];
+        match decide_reply(None, &m).unwrap() {
+            ScriptedReply::Text(t) => assert_eq!(t, first_text),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_tool_result_with_an_image_part_is_named_in_the_reply() {
+        // `WireMessage` is not `Clone`: build the conversation from a helper.
+        let convo = |tool_result_content: Value| {
+            vec![
+                WireMessage {
+                    role: "user".into(),
+                    content: Value::String("CALL_TOOL:x__y:{}".into()),
+                },
+                WireMessage {
+                    role: "assistant".into(),
+                    content: serde_json::json!([{"type": "tool_use", "id": "toolu_fake_01", "name": "x__y", "input": {}}]),
+                },
+                WireMessage {
+                    role: "user".into(),
+                    content: serde_json::json!([{"type": "tool_result", "tool_use_id": "toolu_fake_01", "content": tool_result_content}]),
+                },
+            ]
+        };
+        let with_image = convo(serde_json::json!([
+            {"type": "text", "text": "see image"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}
+        ]));
+        assert_eq!(
+            decide_reply(None, &with_image).unwrap(),
+            ScriptedReply::Text("tool result image image/png 3 text: see image".to_string())
+        );
+        // Control: the same result with a plain string content keeps the old reply.
+        let plain = convo(serde_json::json!("see image"));
+        assert_eq!(
+            decide_reply(None, &plain).unwrap(),
+            ScriptedReply::Text("tool result received: see image".to_string())
+        );
+    }
+
+    #[test]
+    fn an_unmeasurable_image_part_is_named_invalid_never_a_plausible_value() {
+        let reply = |source: Value| {
+            let m = vec![
+                WireMessage {
+                    role: "user".into(),
+                    content: Value::String("CALL_TOOL:x__y:{}".into()),
+                },
+                WireMessage {
+                    role: "assistant".into(),
+                    content: serde_json::json!([{"type": "tool_use", "id": "toolu_fake_01", "name": "x__y", "input": {}}]),
+                },
+                WireMessage {
+                    role: "user".into(),
+                    content: serde_json::json!([{"type": "tool_result", "tool_use_id": "toolu_fake_01",
+                        "content": [{"type": "text", "text": "t"}, {"type": "image", "source": source}]}]),
+                },
+            ];
+            match decide_reply(None, &m).unwrap() {
+                ScriptedReply::Text(t) => t,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(
+            reply(json!({"type": "base64", "media_type": "image/png", "data": "!!not base64!!"})),
+            "tool result image:INVALID(bad base64) text: t"
+        );
+        assert_eq!(
+            reply(json!({"type": "base64", "data": "QUJD"})),
+            "tool result image:INVALID(missing media_type) text: t"
+        );
+        assert_eq!(
+            reply(json!({"type": "base64", "media_type": "image/png"})),
+            "tool result image:INVALID(missing data) text: t"
+        );
+        // Control: the valid form keeps the measured reply.
+        assert_eq!(
+            reply(json!({"type": "base64", "media_type": "image/png", "data": "QUJD"})),
+            "tool result image image/png 3 text: t"
+        );
+    }
+
+    #[test]
+    fn embed_text_is_deterministic_distinct_and_in_the_unit_interval() {
+        let a = embed_text("alpha");
+        assert_eq!(a, embed_text("alpha"), "same input, same vector");
+        assert_ne!(a, embed_text("beta"), "different input, different vector");
+        assert!(a.iter().all(|f| (0.0..1.0).contains(f)), "{a:?}");
+        assert!(
+            a.windows(2).any(|w| w[0] != w[1]),
+            "the four components are not all equal: {a:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_embeddings_route_is_deterministic_recorded_and_can_fail() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let app = app();
+        let call = |app: Router, body: &'static str| async move {
+            let resp = app
+                .oneshot(
+                    Request::post("/v1/embeddings")
+                        .header("content-type", "application/json")
+                        .header("x-api-key", "k")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status().as_u16();
+            let bytes = http_body_util::BodyExt::collect(resp.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            (status, String::from_utf8_lossy(&bytes).to_string())
+        };
+        let ok = r#"{"model":"fake-embed-1","input":["a","b"]}"#;
+        let (s1, b1) = call(app.clone(), ok).await;
+        let (s2, b2) = call(app.clone(), ok).await;
+        assert_eq!((s1, s2), (200, 200));
+        assert_eq!(b1, b2, "deterministic");
+        let v: Value = serde_json::from_str(&b1).unwrap();
+        assert_eq!(v["object"], "list");
+        assert_eq!(v["data"].as_array().unwrap().len(), 2);
+        assert_eq!(v["data"][1]["index"], 1);
+        assert_eq!(v["data"][0]["embedding"].as_array().unwrap().len(), 4);
+        assert_eq!(v["model"], "fake-embed-1");
+        assert_eq!(v["usage"], json!({"prompt_tokens": 6, "total_tokens": 6}));
+        // token-array and single-string inputs are accepted
+        assert_eq!(
+            call(app.clone(), r#"{"model":"m","input":"x"}"#).await.0,
+            200
+        );
+        assert_eq!(
+            call(app.clone(), r#"{"model":"m","input":[[1,2],[3]]}"#)
+                .await
+                .0,
+            200
+        );
+        // failure and bad-input controls
+        let (sf, bf) = call(app.clone(), r#"{"model":"fake-embed-fail","input":"x"}"#).await;
+        assert_eq!((sf, bf.as_str()), (500, "embedding backend exploded"));
+        assert_eq!(call(app.clone(), r#"{"model":"m","input":5}"#).await.0, 400);
+        // every call (including the failing one) was recorded, in order, with its headers
+        let resp = app
+            .oneshot(Request::get("/debug/calls").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let bytes = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let calls: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            calls["count"], 6,
+            "2 ok + string + token arrays + fail + bad input"
+        );
+        assert_eq!(calls["calls"][0]["path"], "/v1/embeddings");
+        assert_eq!(calls["calls"][0]["headers"]["x-api-key"], "k");
+    }
+
+    #[tokio::test]
+    async fn malformed_embeddings_input_is_rejected_not_embedded_as_empty() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        for body in [
+            r#"{"model":"m","input":[]}"#,
+            r#"{"model":"m","input":[5]}"#,
+            r#"{"model":"m","input":[["a"]]}"#,
+            r#"{"model":"m","input":null}"#,
+        ] {
+            let resp = app()
+                .oneshot(
+                    Request::post("/v1/embeddings")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 400, "{body}");
+        }
+    }
+
+    async fn post_chat(app: Router, body: &str) -> (u16, String, Option<String>) {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let resp = app
+            .oneshot(
+                Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .header("x-api-key", "k")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        let ct = resp
+            .headers()
+            .get("content-type")
+            .map(|v| v.to_str().unwrap().to_string());
+        let bytes = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        (status, String::from_utf8_lossy(&bytes).to_string(), ct)
+    }
+
+    #[tokio::test]
+    async fn the_chat_route_is_deterministic_recorded_and_can_fail() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let app = app();
+        let ok = r#"{"model":"fake-chat-1","max_tokens":5,"messages":[{"role":"system","content":"s"},{"role":"user","content":"ping  me"}]}"#;
+        let (s1, b1, ct) = post_chat(app.clone(), ok).await;
+        let (s2, b2, _) = post_chat(app.clone(), ok).await;
+        assert_eq!((s1, s2), (200, 200));
+        assert_eq!(b1, b2, "deterministic");
+        assert!(ct.unwrap().starts_with("application/json"));
+        let v: Value = serde_json::from_str(&b1).unwrap();
+        assert_eq!(v["object"], "chat.completion");
+        assert_eq!(v["model"], "fake-chat-1");
+        assert_eq!(v["choices"][0]["message"]["role"], "assistant");
+        assert_eq!(
+            v["choices"][0]["message"]["content"], "fake chat reply to: ping  me",
+            "the text is echoed exactly"
+        );
+        assert_eq!(v["choices"][0]["finish_reason"], "stop");
+        // 2 messages x 3 = 6 prompt tokens; the reply has 6 words ("fake chat reply to: ping  me")
+        assert_eq!(
+            v["usage"],
+            json!({"prompt_tokens": 6, "completion_tokens": 6, "total_tokens": 12})
+        );
+        // text parts are accepted; the default model is fake-chat-1
+        let (s, b, _) = post_chat(
+            app.clone(),
+            r#"{"messages":[{"content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}]}"#,
+        )
+        .await;
+        assert_eq!(s, 200);
+        assert!(
+            b.contains("fake chat reply to: a b") && b.contains("fake-chat-1"),
+            "{b}"
+        );
+        // the failing model answers 500 (the non-2xx pass-through case)
+        let (sf, bf, _) = post_chat(
+            app.clone(),
+            r#"{"model":"fake-chat-fail","messages":[{"content":"x"}]}"#,
+        )
+        .await;
+        assert_eq!((sf, bf.as_str()), (500, "chat backend exploded"));
+        // every call (including the failing one) was recorded, in order, with its headers
+        let resp = app
+            .oneshot(Request::get("/debug/calls").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let bytes = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let calls: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(calls["count"], 4);
+        assert_eq!(calls["calls"][0]["path"], "/v1/chat/completions");
+        assert_eq!(calls["calls"][0]["headers"]["x-api-key"], "k");
+    }
+
+    /// OpenAI SSE framing: role chunk, one chunk per word, a finish chunk, the empty-`choices` usage
+    /// chunk ONLY when `stream_options.include_usage` is true, then `data: [DONE]`; every chunk except
+    /// the usage chunk carries `"usage": null`.
+    #[tokio::test]
+    async fn the_chat_stream_uses_openai_framing_and_only_sends_usage_when_asked() {
+        let events = |body: String| {
+            body.split("\n\n")
+                .filter(|b| !b.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        let req = |opts: &str| {
+            format!(r#"{{"model":"m","messages":[{{"content":"one two"}}],"stream":true{opts}}}"#)
+        };
+        let (s, b, ct) = post_chat(app(), &req("")).await;
+        assert_eq!(s, 200);
+        assert!(ct.unwrap().starts_with("text/event-stream"));
+        let ev = events(b);
+        assert_eq!(
+            ev.last().unwrap(),
+            "data: [DONE]",
+            "the sentinel is last and is not JSON"
+        );
+        let json_events: Vec<Value> = ev[..ev.len() - 1]
+            .iter()
+            .map(|e| {
+                serde_json::from_str(e.strip_prefix("data: ").expect("data: framing")).unwrap()
+            })
+            .collect();
+        assert!(
+            json_events.iter().all(|c| c["usage"].is_null()),
+            "no usage unless asked: {json_events:?}"
+        );
+        assert_eq!(json_events[0]["choices"][0]["delta"]["role"], "assistant");
+        let text: String = json_events
+            .iter()
+            .filter_map(|c| c["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert_eq!(text, "fake chat reply to: one two");
+        assert_eq!(
+            json_events.last().unwrap()["choices"][0]["finish_reason"],
+            "stop"
+        );
+        // with include_usage: one extra chunk, empty choices, three counts, just before [DONE]
+        let (_, b, _) = post_chat(app(), &req(r#","stream_options":{"include_usage":true}"#)).await;
+        let ev = events(b);
+        assert_eq!(ev.last().unwrap(), "data: [DONE]");
+        let usage: Value =
+            serde_json::from_str(ev[ev.len() - 2].strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(usage["choices"], json!([]));
+        assert_eq!(
+            usage["usage"],
+            json!({"prompt_tokens": 3, "completion_tokens": 6, "total_tokens": 9})
+        );
+    }
+
+    /// `fake-chat-fail` answers a plain 500 BEFORE any streaming starts, even when the caller asked
+    /// for a stream (the gateway then sees a non-2xx, not a stream). Control: the same stream
+    /// request with another model streams.
+    #[tokio::test]
+    async fn fake_chat_fail_is_a_500_before_streaming_even_when_a_stream_is_requested() {
+        let req = |model: &str| {
+            format!(
+                r#"{{"model":"{model}","messages":[{{"content":"x"}}],"stream":true,"stream_options":{{"include_usage":true}}}}"#
+            )
+        };
+        let (s, b, ct) = post_chat(app(), &req("fake-chat-fail")).await;
+        assert_eq!((s, b.as_str()), (500, "chat backend exploded"));
+        assert!(
+            !ct.unwrap_or_default().starts_with("text/event-stream"),
+            "not an event stream"
+        );
+        let (s, b, ct) = post_chat(app(), &req("fake-chat-1")).await;
+        assert_eq!(s, 200);
+        assert!(ct.unwrap().starts_with("text/event-stream"));
+        assert!(b.ends_with("data: [DONE]\n\n"));
+    }
+
+    /// The stream is one chunk PER WORD of the reply (whitespace kept), between the role chunk and
+    /// the finish chunk: "fake chat reply to: one two" is 6 words -> 6 content chunks.
+    #[tokio::test]
+    async fn the_chat_stream_has_one_content_chunk_per_reply_word() {
+        let (_, b, _) = post_chat(
+            app(),
+            r#"{"model":"m","messages":[{"content":"one two"}],"stream":true}"#,
+        )
+        .await;
+        let chunks: Vec<Value> = b
+            .split("\n\n")
+            .filter_map(|e| e.strip_prefix("data: "))
+            .filter(|d| *d != "[DONE]")
+            .map(|d| serde_json::from_str(d).unwrap())
+            .collect();
+        let content: Vec<&str> = chunks
+            .iter()
+            .filter_map(|c| c["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert_eq!(content.len(), 6, "{content:?}");
+        assert_eq!(content[0], "fake ");
+        assert_eq!(content[5], "two");
+        // role + 6 content + finish, no usage chunk unless asked
+        assert_eq!(chunks.len(), 8);
+    }
+
+    /// A malformed request is a LOUD 400 -- never defaulted into a plausible reply.
+    #[tokio::test]
+    async fn malformed_chat_requests_are_rejected_not_defaulted() {
+        for body in [
+            "{nope",
+            "[1]",
+            r#"{"model":"m"}"#,
+            r#"{"model":"m","messages":[]}"#,
+            r#"{"model":"m","messages":["x"]}"#,
+            r#"{"model":5,"messages":[{"content":"x"}]}"#,
+            r#"{"messages":[{"content":"x"}],"stream":"yes"}"#,
+            r#"{"messages":[{"content":"x"}],"stream_options":[]}"#,
+            r#"{"messages":[{"content":"x"}],"stream_options":{"include_usage":"yes"}}"#,
+            r#"{"messages":[{"role":"user"}]}"#,
+            r#"{"messages":[{"content":null}]}"#,
+            r#"{"messages":[{"content":[{"type":"image_url","image_url":{"url":"u"}}]}]}"#,
+            r#"{"messages":[{"content":[]}]}"#,
+            // an invalid EARLIER message is refused too, not skipped because the last one is fine
+            r#"{"messages":[{"content":null},{"content":"x"}]}"#,
+            r#"{"messages":[{"role":"user"},{"content":"x"}]}"#,
+        ] {
+            let (s, _, _) = post_chat(app(), body).await;
+            assert_eq!(s, 400, "{body}");
+        }
+        // positive control: the same shape, fixed, is served
+        assert_eq!(
+            post_chat(app(), r#"{"messages":[{"content":"x"}]}"#)
+                .await
+                .0,
+            200
+        );
+    }
+
+    #[test]
+    fn decide_reply_reports_the_media_type_and_decoded_length_of_an_attached_pdf() {
+        let raw = b"%PDF-1.7 pretend report body";
+        let data = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(raw)
+        };
+        let messages = vec![WireMessage {
+            role: "user".to_string(),
+            content: json!([
+                {"type": "text", "text": "look at this"},
+                {"type": "document", "title": "r.pdf",
+                 "source": {"type": "base64", "media_type": "application/pdf", "data": data}}
+            ]),
+        }];
+        assert_eq!(
+            decide_reply(None, &messages).unwrap(),
+            ScriptedReply::Text(format!("saw document application/pdf {}", raw.len()))
+        );
+    }
+
+    #[test]
+    fn decide_reply_reports_a_text_document_by_its_byte_length() {
+        let messages = vec![WireMessage {
+            role: "user".to_string(),
+            content: json!([{"type": "document",
+                "source": {"type": "text", "media_type": "text/plain", "data": "a,b\n1,2\n"}}]),
+        }];
+        assert_eq!(
+            decide_reply(None, &messages).unwrap(),
+            ScriptedReply::Text("saw document text/plain 8".to_string())
+        );
+    }
+
+    #[test]
+    fn a_document_only_in_an_earlier_message_is_not_reported() {
+        let messages = vec![
+            WireMessage {
+                role: "user".to_string(),
+                content: json!([{"type": "document",
+                    "source": {"type": "text", "media_type": "text/plain", "data": "old"}}]),
+            },
+            WireMessage {
+                role: "assistant".to_string(),
+                content: json!("ok"),
+            },
+            WireMessage {
+                role: "user".to_string(),
+                content: json!("hello again"),
+            },
+        ];
+        match decide_reply(None, &messages).unwrap() {
+            ScriptedReply::Text(t) => assert!(!t.contains("saw document"), "{t}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_explicit_call_tool_directive_wins_over_a_document_attachment_in_the_same_message() {
+        let messages = vec![WireMessage {
+            role: "user".to_string(),
+            content: json!([
+                {"type": "text", "text": "CALL_TOOL:tool_workspace_read:{}"},
+                {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "x"}}
+            ]),
+        }];
+        assert!(matches!(
+            decide_reply(None, &messages).unwrap(),
+            ScriptedReply::ToolUse { .. }
+        ));
+    }
+
+    fn tool_result_convo(tool_result_content: Value) -> Vec<WireMessage> {
+        vec![
+            wm("user", Value::String("CALL_TOOL:x__y:{}".into())),
+            wm("assistant", json!([{"type": "tool_use", "id": "toolu_fake_01", "name": "x__y", "input": {}}])),
+            wm("user", json!([{"type": "tool_result", "tool_use_id": "toolu_fake_01", "content": tool_result_content}])),
+        ]
+    }
+
+    #[test]
+    fn a_tool_result_with_a_document_part_is_named_in_the_reply() {
+        let pdf = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.7 body")
+        };
+        let with_pdf = tool_result_convo(json!([
+            {"type": "text", "text": "label"},
+            {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": pdf}}
+        ]));
+        assert_eq!(decide_reply(None, &with_pdf).unwrap(), ScriptedReply::Text("tool result document application/pdf 13 text: label".into()));
+        let with_text = tool_result_convo(json!([
+            {"type": "text", "text": "label"},
+            {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "a,b\n"}}
+        ]));
+        assert_eq!(decide_reply(None, &with_text).unwrap(), ScriptedReply::Text("tool result document text/plain 4 text: label".into()));
+        // Control: a plain string result keeps the old reply.
+        assert_eq!(decide_reply(None, &tool_result_convo(json!("label"))).unwrap(), ScriptedReply::Text("tool result received: label".into()));
+    }
+
+    #[test]
+    fn an_unmeasurable_nested_document_is_named_invalid_never_a_plausible_length() {
+        let bad = tool_result_convo(json!([
+            {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "!!not base64!!"}}
+        ]));
+        match decide_reply(None, &bad).unwrap() {
+            ScriptedReply::Text(t) => assert!(t.starts_with("tool result document:INVALID("), "{t}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn count_media_counts_top_level_and_nested_documents_across_the_whole_history() {
+        let doc = json!({"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "x"}});
+        let convo = vec![
+            wm("user", json!([{"type": "text", "text": "hi"}, doc.clone()])),
+            wm("assistant", json!([{"type": "tool_use", "id": "t1", "name": "n", "input": {}}])),
+            wm("user", json!([{"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "l"}, doc.clone()]}])),
+            wm("assistant", Value::String("ok".into())),
+            wm("user", Value::String("COUNT_MEDIA".into())),
+        ];
+        assert_eq!(decide_reply(None, &convo).unwrap(), ScriptedReply::Text("media top_level_documents=1 nested_documents=1".into()));
+        // Control: with no documents anywhere both counts are zero.
+        let none = vec![wm("user", Value::String("COUNT_MEDIA".into()))];
+        assert_eq!(decide_reply(None, &none).unwrap(), ScriptedReply::Text("media top_level_documents=0 nested_documents=0".into()));
+    }
+
+    #[test]
+    fn cut_at_limit_replies_with_a_text_that_stops_at_max_tokens() {
+        let r = decide_reply(None, &[msg("user", json!("CUT_AT_LIMIT"))]).unwrap();
+        assert_eq!(r, ScriptedReply::CutAtLimit("partial reply that stopped at the output limit".into()));
+        assert_eq!(stop_reason(&r), "max_tokens");
+        assert_eq!(content_blocks(&r)[0]["type"], "text");
+        // the directive is found anywhere in the trailing user run (a hook may append its own message after it)
+        let r = decide_reply(None, &[msg("user", json!("CUT_AT_LIMIT")), msg("user", json!("hook context"))]).unwrap();
+        assert!(matches!(r, ScriptedReply::CutAtLimit(_)));
+        // control: ordinary text still echoes and ends the turn
+        let r = decide_reply(None, &[msg("user", json!("hello"))]).unwrap();
+        assert_eq!(stop_reason(&r), "end_turn");
+    }
+
+    #[test]
+    fn count_images_counts_the_image_blocks_of_the_trailing_user_run() {
+        let img = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}});
+        let with = msg("user", json!([{"type": "text", "text": "COUNT_IMAGES"}, img.clone()]));
+        assert_eq!(decide_reply(None, &[with]).unwrap(), ScriptedReply::Text("images in this turn: 1".into()));
+        let hook_after = [msg("user", json!([{"type": "text", "text": "COUNT_IMAGES"}, img.clone()])), msg("user", json!("hook text"))];
+        assert_eq!(decide_reply(None, &hook_after).unwrap(), ScriptedReply::Text("images in this turn: 1".into()));
+        let none = msg("user", json!([{"type": "text", "text": "COUNT_IMAGES"}]));
+        assert_eq!(decide_reply(None, &[none]).unwrap(), ScriptedReply::Text("images in this turn: 0".into()));
+    }
+}

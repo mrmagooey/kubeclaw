@@ -1,0 +1,3487 @@
+# KubeClaw v2 — production install runbook
+
+Ordered operator steps for `kubectl apply -k deploy/overlays/production`.
+Every command below is a real CLI invocation this repository ships today —
+nothing here is automated. That is deliberate: spec §8 forbids a default
+admin credential, and `docs/specs/2026-09-27-v2-install.md` (I9) scopes
+bootstrap (`init-keyring`/`kubeclaw-store seed`/`channel-token mint`) as an
+operator CLI step, not a Job or a hook.
+
+**`deploy/base` is not installable on its own.** It carries the e2e cluster's values: `KUBECLAW_NAMESPACE=kubeclaw-e2e` and
+`*.kubeclaw-e2e.svc.cluster.local` service URLs in `deploy/base/coordinator.yaml`, while `deploy/base/namespace.yaml`
+declares `kubeclaw`. Always apply it through `deploy/overlays/production`, whose `replacements:` rewrite those values to the
+overlay's namespace (`KUBECLAW_NAMESPACE`, `KUBECLAW_BROKER_ANTHROPIC_BASE_URL`, `KUBECLAW_BROKER_MATRIX_VERIFY_URL`,
+`KUBECLAW_BROKER_VERIFY_BASE_URL`, `KUBECLAW_BROKER_INTERNAL_URL`, `KUBECLAW_OIDC_ISSUER`, `KUBECLAW_BROKER_OIDC_JWKS_URL`).
+The rewrite only swaps the namespace segment: the OIDC variables still name an in-cluster Dex service (`dex.<namespace>.svc.cluster.local`) that a production install does not have until you set your own IdP
+(see "OIDC sign-in through the broker"). The broker catalog's JSON is not rewritten; see section 8.
+
+**Upgrading an existing install to capability composition? Read [Upgrading to capability composition](#upgrading-to-capability-composition-migration-0025) first: it contains one behaviour-breaking change (D0, credential check).**
+
+**Upgrading an install that uses OIDC admin login? Admin OIDC login stops working until you set `KUBECLAW_ADMIN_OIDC_AUDIENCE`** (see [Admin OIDC login](#admin-oidc-login-and-per-channel-oidc) below). The coordinator logs once at startup, at info level, that admin OIDC login is disabled when it is unset.
+
+Binding authority: `docs/specs/2026-09-12-v2-architecture-design.md`.
+Background and accepted risks: `docs/specs/2026-09-27-v2-install.md` §5
+(R1-R5), mirrored in `docs/PROJECT-STATE.md` §4.
+
+## 0. Tooling
+
+`kubectl apply -k` needs the `replacements:` field this overlay uses
+(`deploy/overlays/production/kustomization.yaml`), which is newer than the
+bare `vars:` substitution kustomize shipped for years. This was tested and
+confirmed working on this host at **kubectl v1.36.2 / bundled kustomize
+v5.8.1** — treat that as the known-good floor. (The `replacements` field
+itself dates to the kustomize v4.5.x series; if you're on an older
+`kubectl`, run `kubectl version --client -o yaml | grep -i kustomize` first
+and upgrade if your bundled kustomize predates v4.5.5, or install a
+standalone `kustomize` binary at v5.8.1+ and use `kustomize build | kubectl
+apply -f -` instead of `kubectl apply -k`.)
+
+## 1. Build and push images to a real registry
+
+`crates/broker/Dockerfile` and `crates/coordinator/Dockerfile` are plain
+two-stage builds (rust:alpine builder, `gcr.io/distroless/static-debian12:
+nonroot` runtime — no shell, no package manager). Both path-depend on
+workspace-sibling crates, so the build context must be the **repo root**,
+not the crate directory:
+
+```bash
+docker build -t REGISTRY/kubeclaw-broker:VERSION -f crates/broker/Dockerfile .
+docker push REGISTRY/kubeclaw-broker:VERSION
+docker build -t REGISTRY/kubeclaw-coordinator:VERSION -f crates/coordinator/Dockerfile .
+docker push REGISTRY/kubeclaw-coordinator:VERSION
+```
+
+Tool images (anything `K8sJobRunner` — `crates/coordinator/src/jobs/k8s.rs`
+— spawns as a Job) must be **digest-pinned registry references**. The
+store's schema enforces this: `tool_manifest.image` and `capability_
+manifest.image` carry a `CHECK` constraint
+requiring `^[^\s]+@sha256:[a-f0-9]{64}$` (`crates/store/migrations/0018_
+tighten_manifest_image_checks.sql`) — PROJECT-STATE risk 44. A local
+`:tag`-only reference is accepted only in the e2e database seeded by the
+test harness; registering a tool manifest against production Postgres with
+anything other than a `repo@sha256:...` reference is rejected at insert
+time. Push each tool image and record its digest (`docker push` prints it,
+or `docker inspect --format '{{index .RepoDigests 0}}'`) before registering
+it via `kubeclaw-admin registry` (step 12).
+
+A **channel** manifest's `image` is different: nothing in the coordinator
+spawns a channel image (channel adapters run wherever you run them and
+connect over gRPC), so `image` is optional and purely informational. When
+you do set it, the same digest-pin shape check still applies
+(`channel_manifest.image` is `NULL` or `repo@sha256:...`; migration `0040`).
+A channel manifest's `features` is likewise optional and informational: the
+adapter's `Register` frame is authoritative for what it renders
+(`max_message_bytes: 0` means no limit).
+
+## 2. Set the image refs
+
+`deploy/overlays/production/kustomization.yaml` ships an `images:` block
+with placeholders:
+
+```yaml
+images:
+  - name: kubeclaw-broker
+    newName: REGISTRY/kubeclaw-broker   # operator sets this
+    newTag: CHANGEME                     # a real registry tag or digest — never :e2e
+  - name: kubeclaw-coordinator
+    newName: REGISTRY/kubeclaw-coordinator
+    newTag: CHANGEME
+```
+
+Edit this file in place (or layer your own overlay on top — see step 3) and
+replace both `REGISTRY/...` and `CHANGEME` with the values from step 1.
+
+## 3. If your cluster's Service CIDR differs from `10.96.0.0/12`
+
+Three pinned values must fall inside your cluster's real Service CIDR:
+
+- `restricted-dns`'s Service `clusterIP` (`10.96.0.53`,
+  `deploy/base/restricted-dns.yaml`) — every T1/T2/T3 workload pod's
+  `dnsConfig.nameservers` points at it by literal IP, and the coordinator
+  also passes it to every tool Job as `KUBECLAW_RESTRICTED_DNS_IP`.
+- `broker-dns`'s Service `clusterIP` (`10.96.0.54`,
+  `deploy/base/broker-dns.yaml`) — `deploy/base/broker.yaml`'s
+  `dnsConfig.nameservers` points at it the same way.
+- `KUBECLAW_INTERNAL_RANGES` (`deploy/base/broker.yaml`'s env var on the
+  `broker` container, currently `10.244.0.0/16,10.96.0.0/12` — minikube's
+  default pod and Service CIDRs). The broker refuses to start if this is
+  missing or malformed and any catalog entry is a `Range`
+  (`Catalog::validate_ranges`).
+
+All three must be patched **together**, in your own overlay layered on top
+of `deploy/overlays/production` (a `kustomization.yaml` with `resources: [
+../../deploy/overlays/production]` plus JSON6902 patches for the two
+Service `clusterIP` fields and the `KUBECLAW_INTERNAL_RANGES` env var). A
+mismatch fails closed — the broker refuses to start, or a request is
+refused — but is easy to misdiagnose, so check your cluster's real range
+first:
+
+```bash
+kubectl cluster-info dump | grep -i service-cluster-ip-range
+```
+
+## 4. Namespace
+
+```bash
+kubectl create namespace kubeclaw
+```
+
+(`deploy/base/namespace.yaml` also declares this `Namespace` object and the
+production overlay sets `namespace: kubeclaw` for every other resource, so
+this step is redundant with `kubectl apply -k` — but doing it first lets
+you create the two Secrets below before `apply -k` in one pass, without
+`--dry-run` ordering games.)
+
+## 5. Secrets the manifests reference but do not create
+
+```bash
+kubectl create secret generic postgres-credentials -n kubeclaw \
+  --from-literal=password="$(openssl rand -base64 32)" \
+  --from-literal=database-url="postgres://kubeclaw:<same-password>@postgres:5432/kubeclaw"
+```
+
+`broker-credentials` is a **single** Secret object — the broker's
+`FileSecretStore` reads `<KUBECLAW_SECRETS_DIR>/<credential_ref.name>/
+<credential_ref.key>`, and `deploy/base/broker.yaml` mounts exactly one
+Secret volume, named `broker-credentials`, at that base path. Every catalog
+entry's `credential_ref.name` must therefore be the literal string
+`"broker-credentials"`; `.key` selects one key within it:
+
+```bash
+kubectl create secret generic broker-credentials -n kubeclaw \
+  --from-literal=<key>=<value>   # one --from-literal per credential_ref.key your catalog will name
+```
+
+`broker-credentials` is the `file` secret backend, the default. To let operators and end users create, rotate and delete secrets
+without `kubectl`, and to let users add their own credentialed services, see "Operating secret backends and dynamic services"
+below.
+
+## 6. The broker's signing key
+
+```bash
+# Run once, offline, wherever you can protect the output file:
+kubeclaw-broker init-keyring /tmp/keyring.json
+kubectl create secret generic broker-signing-key -n kubeclaw \
+  --from-file=keyring.json=/tmp/keyring.json
+shred -u /tmp/keyring.json
+```
+
+No `kubeclaw-broker` binary on your workstation? Run it from the broker image: see [Operator tools](#operator-tools).
+
+`init-keyring` writes the file at mode 0400 itself; the Secret is
+re-mounted at mode 0440 (`deploy/base/broker.yaml`'s `defaultMode: 0440`),
+readable by the image's non-root user via the pod's `fsGroup: 65532` —
+`KeyRing::load` rejects a world-readable file but accepts group-readable.
+Both the broker and the coordinator mount the same Secret.
+
+## 7. Apply
+
+```bash
+kubectl apply -k deploy/overlays/production
+```
+
+This renders (in order) `deploy/base/`'s eight manifests — `namespace.yaml`,
+`broker.yaml` (broker Deployment/Service + the empty `broker-catalog`
+ConfigMap), `broker-dns.yaml`, `coordinator.yaml`, `coordinator-rbac.yaml`,
+`restricted-dns.yaml`, `networkpolicy.yaml`, `postgres.yaml` — plus the
+production overlay's own `postgres-pvc.yaml`, with the `imagePullPolicy:
+IfNotPresent` and PVC-instead-of-`emptyDir` patches applied and the
+`images:`/`replacements:` substitutions from steps 2-3 baked in.
+
+The coordinator runs its own Postgres migrations on boot
+(`run_migrations`, called from `kubeclaw-coordinator`'s normal server-mode
+`main` before it starts serving) — no separate migrate step is needed in
+this flow. (`kubeclaw-store migrate` does exist for flows where the
+coordinator has not run yet, and `kubeclaw-store seed` runs the same
+migrations first, so seeding an unmigrated database works.) Broker and coordinator Pods sit
+`Pending`/`ContainerCreating` until steps 5-6's three Secrets
+(`postgres-credentials`, `broker-credentials`, `broker-signing-key`) all
+exist.
+
+**Checkpoint — wait for everything to actually come up before continuing.**
+Steps 8, 10 and 11 below all implicitly depend on the coordinator having
+finished migrating and the broker having loaded its catalog/keyring, so
+confirm all five Deployments converge before moving on:
+
+```bash
+kubectl -n kubeclaw rollout status deployment/postgres --timeout=120s
+kubectl -n kubeclaw rollout status deployment/restricted-dns --timeout=60s
+kubectl -n kubeclaw rollout status deployment/broker-dns --timeout=60s
+kubectl -n kubeclaw rollout status deployment/broker --timeout=120s
+kubectl -n kubeclaw rollout status deployment/coordinator --timeout=120s
+```
+
+`postgres`, `restricted-dns` and `broker-dns` depend on nothing but the
+apply itself and should converge quickly. If `broker` or `coordinator`
+does not converge within its timeout, check, in order: (1) steps 5-6's
+three Secrets exist with the exact key names each manifest expects
+(`kubectl get secret -n kubeclaw`, `kubectl describe pod -n kubeclaw
+deploy/broker` for the specific mount error); (2) the pinned ClusterIPs
+(step 3) actually fall inside your cluster's real Service CIDR — a
+mismatch here is the classic fails-closed-but-hard-to-diagnose failure:
+the broker either refuses to start (bad `KUBECLAW_INTERNAL_RANGES`) or
+starts but can never resolve anything (a `dnsConfig.nameservers` IP that
+isn't actually `restricted-dns`/`broker-dns`'s real address on this
+cluster); (3) step 3's three values (`restricted-dns`'s IP, `broker-dns`'s
+IP, `KUBECLAW_INTERNAL_RANGES`) are self-consistent with each other and
+with the real cluster — `kubectl logs -n kubeclaw deploy/broker` names the
+first startup failure directly if there is one.
+
+## 8. Populate the catalog
+
+`deploy/base/broker.yaml`'s `broker-catalog` ConfigMap ships with ONE
+first-party entry, `kubeclaw-gateway` (the coordinator's workload gateway, no
+credential), and nothing else — populating it with your real upstreams is
+still the step you must not skip; nothing else proxies through the broker
+until you do. An install into a namespace other than `kubeclaw` must edit
+that entry's `host` AND its `ANTHROPIC_BASE_URL` to its own namespace (no
+kustomize transformer rewrites the ConfigMap's JSON). The matching
+`broker-egress` clause for `coordinator:9003` ships in
+`deploy/base/networkpolicy.yaml` (`broker-egress` is no longer DNS-only).
+(Upgrading an existing install: see [Upgrading to capability composition](#upgrading-to-capability-composition-migration-0025) for the entry's JSON and how to verify it.)
+For each real upstream:
+
+1. Add the entry to the `broker-catalog` ConfigMap (`kubectl edit configmap
+   broker-catalog -n kubeclaw`, or apply your own overlay layered on top of
+   `deploy/overlays/production`). A `Host` entry naming an in-cluster
+   upstream **must** use a `*.svc.cluster.local` name — see §9 below for
+   why literal internal IPs and non-`.svc.cluster.local` internal names are
+   refused, not silently proxied.
+2. Add a matching `to:` clause to `broker-egress`
+   (`deploy/base/networkpolicy.yaml`'s `NetworkPolicy/broker-egress`)
+   naming the *same* destination — by IP/CIDR for anything off-cluster, or
+   by `podSelector` for an in-cluster Service. Catalog and NetworkPolicy
+   compose by intersection (PROJECT-STATE risk 36): an entry with no
+   matching egress clause is refused at the network layer even though the
+   catalog says it's allowed. This three-way coupling (catalog /
+   `broker-egress` / `KUBECLAW_INTERNAL_RANGES`, next point) is accepted
+   risk R2 — kept in sync by hand, no generator exists yet.
+   For an in-cluster upstream that lives in another namespace (a capability, say), `deploy/reference/broker-egress-to-capability-namespace.yaml` is a
+   template for the extra clause, and the entry's host must be its `<service>.<namespace>.svc.cluster.local` name. A missing clause shows up as an opaque
+   `502 upstream request failed` (capability author guide, "Third-party credentials").
+3. For a `Range` or `public` entry, `KUBECLAW_INTERNAL_RANGES` (step 3)
+   must already be correct (and, for a `Range`, the new range must be disjoint from it), or
+   the broker refuses to start (`Catalog::validate_ranges`).
+4. `kubectl rollout restart deployment/broker -n kubeclaw` to pick up the
+   ConfigMap change (there is no hot reload; kubelet's own periodic
+   ConfigMap refresh is not fast enough to rely on).
+
+**Remote MCP hosts (capability `upstream`).** A third-party MCP server outside the cluster is reached through the broker: add a `Host` entry for it to the catalog (with a `credential_ref` for its API key), and a `broker-egress` clause for the remote MCP host's addresses (the catalog and the NetworkPolicy compose by intersection, as for any other entry). The coordinator then needs no egress to the remote MCP host at all. Register the capability with `upstream: {"credential": "<entry id>"}` ([capability author guide](capability-author-guide.md#5k-1-registering-a-third-party-mcp-server-upstream)). The broker is the only component that holds the key.
+
+### Several hosts for one `local` channel (#149)
+
+A Tunnel catalog entry names exactly one `tunnel_host` and `tunnel_port`, and the broker matches the CONNECT authority against it exactly. A
+`credential_mode: local` transport that talks to several hosts (an API host, a storage host, a websocket host) therefore needs one entry per
+host:port, all named in the channel type's `allowed_entries`, and one egress clause per entry in `broker-tunnel-egress`. Three pieces, kept in sync by hand:
+
+```jsonc
+// 1. broker-catalog ConfigMap: one Tunnel entry per host:port
+{ "id": "chat-api", "tunnel_host": "api.chat.example",     "tunnel_port": 443 },
+{ "id": "chat-cdn", "tunnel_host": "storage.chat.example", "tunnel_port": 443 }
+
+// 2. channel type manifest (registry put channel): list every entry
+{ "type": "chat", "credential_mode": "local", "allowed_entries": ["chat-api", "chat-cdn"], ... }
+```
+
+```bash
+# 3. mint one token naming both entries (omit --entry to mint every entry in allowed_entries)
+kubeclaw-admin channel-token mint --channel-type chat --entry chat-api --entry chat-cdn \
+  --workload chat-1 --principal chat-1 --credential-out token.txt
+```
+
+Then add one egress clause per entry in `broker-tunnel-egress`. `deploy/components/tunnel-egress/` is a template NetworkPolicy (`broker-tunnel-egress`) with
+placeholder IP/CIDR clauses; copy it into your overlay, replace the addresses and enable it as a component, like `dynamic-egress`.
+**A NetworkPolicy has no FQDN match.** It can only name an IP or CIDR, so you resolve each host yourself and update the clause when the
+addresses change; the broker's own resolve-and-check at connect time is the authoritative control, the policy is the second layer.
+The adapter side of the tunnel is the channel adapter guide, section 16a.
+
+If you don't need OIDC or Matrix, delete
+`KUBECLAW_OIDC_ISSUER`/`KUBECLAW_OIDC_AUDIENCE`/`KUBECLAW_BROKER_OIDC_JWKS_URL`/
+`KUBECLAW_BROKER_MATRIX_VERIFY_URL` from `deploy/base/coordinator.yaml`'s
+container env (they are read as `Option`s in `CoordinatorConfig::from_env`,
+`crates/coordinator/src/config.rs` — a coordinator with none of them set
+still starts) and skip the corresponding catalog entries.
+
+What breaks without each variable (all read in `CoordinatorConfig::from_env`; none stops the coordinator from starting):
+
+| Missing | What stops working |
+|---|---|
+| `KUBECLAW_OIDC_ISSUER`, `KUBECLAW_OIDC_AUDIENCE` or `KUBECLAW_BROKER_OIDC_JWKS_URL` (any one of the three) | The install-wide OIDC verifier is not built. A channel instance with `oidc_jwt` verification and no per-instance `oidc` override cannot verify identity: its turns are refused. Local-account login and API keys are unaffected. |
+| `KUBECLAW_ADMIN_OIDC_AUDIENCE` | Admin OIDC login is disabled (`501 admin_oidc_disabled`); there is no fallback to the channel verifier. Local admin login still works. |
+| `KUBECLAW_BROKER_MATRIX_VERIFY_URL` | No Matrix verifier: turns on a `matrix_event` channel are refused. |
+| `KUBECLAW_BROKER_VERIFY_BASE_URL` | No `signed_webhook` verifier: turns on a `signed_webhook` channel are refused. |
+
+Two mistakes with the admin variables do stop startup: setting `KUBECLAW_ADMIN_OIDC_AUDIENCE` with no admin or install-wide issuer and JWKS URL to fall back on, and setting it equal to `KUBECLAW_OIDC_AUDIENCE`. The broker catalog needs the entry your `KUBECLAW_BROKER_OIDC_JWKS_URL` points at (and the fixed `matrix-verify` entry for Matrix) only when you set the matching variable.
+
+If you want group-based RBAC to work over OIDC (a role bound to
+`--subject-kind group`, populated from your IdP's own group claim), set
+`KUBECLAW_OIDC_SCOPES` on `reference/channel-web`'s Deployment to a
+space-separated scope list that includes `groups` alongside `openid`
+(e.g. `"openid groups email profile"` — see `e2e/manifests/channel-web.yaml`).
+The coordinator's `groups` claim sync (`kubeclaw_store::identity::reconcile_groups`)
+has always run unconditionally on every verified turn, but until this scope
+is requested no ID token carries a `groups` claim at all, from any
+spec-compliant IdP — the default (`openid` alone, backward compatible) never
+requests it. `channel-web` refuses to start if `KUBECLAW_OIDC_SCOPES` is set
+without `openid` in it.
+
+A channel adapter such as `channel-web` may hold users' ID and refresh tokens and cached conversation history, but never the OIDC client secret (the broker injects it); see the "What an adapter may hold, and may serve" section of `docs/channel-adapter-guide.md`.
+
+### Admin OIDC login and per-channel OIDC
+
+The admin surface (`POST /authenticate` with `{"type":"oidc",...}`) has its **own
+verifier**, separate from the one `oidc_jwt` channels use. Before this change one
+verifier served both, so an ID token handed to a channel adapter was also a valid
+admin login. Now:
+
+| Variable | Meaning |
+| --- | --- |
+| `KUBECLAW_ADMIN_OIDC_AUDIENCE` | **Required to enable admin OIDC login.** The `aud` an admin ID token must carry. Register a separate client at your IdP for it. Unset: admin OIDC login is refused (fail closed; there is no fallback to the channel verifier). |
+| `KUBECLAW_ADMIN_OIDC_ISSUER` | Optional; defaults to `KUBECLAW_OIDC_ISSUER`. |
+| `KUBECLAW_ADMIN_OIDC_JWKS_URL` | Optional; defaults to `KUBECLAW_BROKER_OIDC_JWKS_URL`. |
+
+The coordinator refuses to start if `KUBECLAW_ADMIN_OIDC_AUDIENCE` equals
+`KUBECLAW_OIDC_AUDIENCE`. `deploy/base/coordinator.yaml` sets it to
+`kubeclaw-admin`.
+
+**Upgrade note.** An existing install that logs in to the admin API with an OIDC
+ID token loses that ability on upgrade until `KUBECLAW_ADMIN_OIDC_AUDIENCE` is set
+and the IdP issues tokens with that audience. Local-account login is unaffected.
+
+**Per-channel-instance override.** A channel instance (`PUT /admin/channel-instances/<id>`)
+may carry `"oidc": {"issuer": ..., "audience": ..., "jwks_url": ...}` (all three
+required). That instance's `oidc_jwt` tokens are then verified against it and
+install-wide-audience tokens are refused; an instance without `oidc` uses the
+install-wide `KUBECLAW_OIDC_*` verifier. A `PUT` is a full replace: a `PUT` without `oidc` clears an existing override. `jwks_url` must be an http(s) URL and its redirects are not followed; the override `audience` must not equal `KUBECLAW_ADMIN_OIDC_AUDIENCE`. The coordinator fetches an override `jwks_url` itself (not through the broker), so a holder of `admin:channel_instances` can make it issue GETs to that URL: point it at the broker or the IdP. Instances that share an issuer, audience
+and JWKS URL share one JWKS cache. The `jwks_url` must be reachable by the
+coordinator, i.e. a broker-fronted passthrough catalog entry, like
+`KUBECLAW_BROKER_OIDC_JWKS_URL`. The override is stored in migration 0038.
+
+### OIDC sign-in through the broker
+
+Neither the coordinator nor a channel adapter has internet egress, so OIDC reaches your IdP only through two broker catalog
+entries (section 8 covers catalog entries in general). The e2e cluster's versions (in-cluster Dex over plain HTTP) are in
+`e2e/manifests/broker-catalog-patch.yaml`; this is the production shape for an external IdP at `idp.example.com:443`.
+
+1. **Catalog entries.** Add both objects to the `entries` array in the `catalog.json` key of the `broker-catalog` ConfigMap
+   (`kubectl edit configmap broker-catalog -n kubeclaw`, or your overlay, section 8 step 1); the second holds the OIDC client secret, the first holds none:
+
+   ```json
+   { "id": "oidc-jwks", "host": "idp.example.com", "port": 443, "scheme": "https",
+     "position": "header", "base_url_envs": {} },
+   { "id": "oidc-token", "host": "idp.example.com", "port": 443, "scheme": "https",
+     "position": { "type": "body", "field": "client_secret" }, "base_url_envs": {},
+     "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "oidc-client-secret" } }
+   ```
+
+   `oidc-jwks` is a passthrough entry (no `credential_ref`): it needs no capability token, and the **coordinator** fetches the
+   IdP's signing keys through it. `oidc-token` is the credentialled entry: the broker stamps the client secret into the
+   `client_secret` form field of the token request, so the **adapter** never holds the secret. The adapter authorizes with a
+   broker token naming `oidc-token`: list `oidc-token` in the channel type's `allowed_entries` and mint it as in step 12
+   (`kubeclaw-admin channel-token mint --channel-type <type> --entry oidc-token ...`). The channel type must declare
+   `"credential_mode": "brokered"` in its manifest: a `local` type may name only Tunnel entries, and minting for a Host entry such as
+   `oidc-token` is refused with 400 (entries mismatched against credential_mode). Mint after step 5: minting is refused for an entry the running broker has not loaded.
+2. **The client secret** is the key `oidc-client-secret` of the `broker-credentials` Secret (every entry's `credential_ref.name`
+   is `broker-credentials`, section 5). Add it to the Secret you already created:
+
+   ```bash
+   kubectl patch secret broker-credentials -n kubeclaw --type merge \
+     -p '{"stringData": {"oidc-client-secret": "<client secret from your IdP>"}}'
+   ```
+
+3. **The coordinator's OIDC environment.** Set three variables on the coordinator container: `KUBECLAW_OIDC_ISSUER` (your IdP's
+   issuer, exactly as in its tokens, see "OIDC issuer reachability"), `KUBECLAW_OIDC_AUDIENCE` (the client id your channel's ID
+   tokens carry; it must differ from `KUBECLAW_ADMIN_OIDC_AUDIENCE`), and
+   `KUBECLAW_BROKER_OIDC_JWKS_URL=http://broker.<namespace>.svc.cluster.local:8443/oidc-jwks/<jwks path>` (the e2e value is
+   `.../oidc-jwks/keys`). Do this in **your own overlay layered on top of `deploy/overlays/production`**, not by editing the
+   production overlay or base: the production overlay's `replacements:` overwrite the second dot-separated segment of the issuer
+   and JWKS values (`https://idp.example.com` would become `https://idp.kubeclaw.com`). A strategic-merge patch in your overlay's
+   `kustomization.yaml` names the container and the env entries by `name`:
+
+   ```yaml
+   resources:
+     - ../../deploy/overlays/production      # adjust the relative path
+   patches:
+     - target: {kind: Deployment, name: coordinator}
+       patch: |-
+         apiVersion: apps/v1
+         kind: Deployment
+         metadata: {name: coordinator}
+         spec:
+           template:
+             spec:
+               containers:
+                 - name: coordinator
+                   env:
+                     - {name: KUBECLAW_OIDC_ISSUER, value: "https://idp.example.com"}
+                     - {name: KUBECLAW_OIDC_AUDIENCE, value: "<channel client id>"}
+                     - {name: KUBECLAW_BROKER_OIDC_JWKS_URL, value: "http://broker.kubeclaw.svc.cluster.local:8443/oidc-jwks/<jwks path>"}
+   ```
+
+   Together they enable the channel verifier.
+4. **A `broker-egress` clause** for the IdP, or the broker cannot connect (catalog and NetworkPolicy compose by
+   intersection, section 8). Add this clause under `spec.egress` of `NetworkPolicy/broker-egress`, `to:` an `ipBlock` for an
+   off-cluster IdP (for an in-cluster IdP use a `podSelector` instead, section 8 step 2), or layer your own overlay patch:
+
+   ```yaml
+       - to:
+           - ipBlock:
+               cidr: 203.0.113.10/32      # the IdP's address(es); resolve idp.example.com and list each
+         ports:
+           - protocol: TCP
+             port: 443
+   ```
+
+5. **Restart** the broker (`kubectl rollout restart deployment/broker -n kubeclaw`) and the coordinator.
+
+Catalog entry `position` values (the broker stamps the stored secret in one of six places):
+
+| `position` | What the broker stamps |
+|---|---|
+| `"header"` | `Authorization: Bearer <secret>` |
+| `{"type": "header", "name": "<Name>"}` | header `<Name>` with the raw secret, no prefix |
+| `{"type": "query", "param": "<name>"}` | query parameter `<name>` with the form-urlencoded secret (a space becomes `+`) |
+| `{"type": "json_body", "field": "<name>"}` | top-level JSON body member `<name>` with the secret as a string |
+| `{"type": "body", "field": "<name>"}` | form field `<name>` set to the secret; any value the caller sent for it is discarded |
+| `{"type": "basic", "username_field": "<name>"}` | reads the username from that form field and stamps `Authorization: Basic` |
+
+Note that the bare string "header" always means `Authorization: Bearer <secret>`; the object form names a header and sends the raw secret with
+no prefix.
+
+A `query` position removes every caller pair that an upstream could read as the parameter (ASCII case-insensitive,
+percent-decoded, `+` as space, `&` and `;` separators, duplicates and `no-=` forms) and appends `<param>=<form-urlencoded secret>` (a space becomes `+`).
+Query keys are matched ASCII case-insensitively, so an upstream that folds Unicode case in query keys could still see a caller-supplied value.
+
+A `json_body` position needs Content-Type `application/json` or a `+json` type (or none, in which case the broker sets
+`application/json`); an empty body is treated as `{}` for any method, including GET; any other body must be a JSON object or the
+broker answers 400 `request malformed`. It removes every top-level member named `field` (exact, case-sensitive) and appends the
+secret as a string; every other member keeps its exact text and order. Member names are matched exactly, so an upstream that matches JSON keys
+case-insensitively could still see a caller-supplied value.
+
+Names: `param` and `field` are 1 to 64 characters of `[A-Za-z0-9._-]`; a header `name` is 1 to 64 of `[A-Za-z0-9-]` and may not be
+a hop-by-hop header, `Host`, `Cookie`, `proxy-*` or `x-kubeclaw-*`. An invalid name stops the broker at start.
+
+`body`, `basic` and `json_body` do not combine with `"websocket": true`; header, named header and query do. Range entries accept
+the same positions as Host entries. Redirects are never followed, so a query secret is not forwarded to another host; the broker
+never logs the outbound URL or query.
+
+What the broker does and does not do to an OIDC request (`crates/broker/src/proxy.rs`):
+
+- **`Authorization` is always stripped** from what the caller sends, so an IdP endpoint that wants a bearer token from the
+  adapter, such as `userinfo`, cannot be called through the broker. Read the claims you need from the ID token instead.
+- **Stamping is form-only.** A `body` or `basic` entry parses the request body as `application/x-www-form-urlencoded` whatever
+  its `Content-Type`; a JSON token request is mangled (re-encoded as a form with the secret appended) and the IdP will refuse it.
+  Send the token request as a form.
+- **`grant_type=refresh_token` works** through the same `oidc-token` entry (a form with `grant_type`, `client_id` and
+  `refresh_token`; the secret is stamped). Refresh behaviour across sign-ins is the IdP's policy. With an IdP that keeps one
+  refresh token per user and client, a second sign-in ends the first session at its next refresh.
+  See [the channel adapter guide, `oidc_jwt` channels](channel-adapter-guide.md#oidc_jwt-channels).
+- **A passthrough entry forwards any path** on its `host:port`, not just the JWKS path, and needs no token, so every pod that
+  can reach the broker can reach the whole IdP origin through `oidc-jwks`. Limit the blast radius by pointing the entry at a
+  host and port that serve only what you are willing to expose (a dedicated JWKS host or a path-filtering proxy in front of the
+  IdP); do not reuse an entry for an origin that also serves an admin interface.
+
+### OIDC issuer reachability
+
+The coordinator compares a token's `iss` with `KUBECLAW_OIDC_ISSUER` (or the instance or admin issuer) as a **byte-exact
+string**: a trailing slash, a different host name or `http` versus `https` all fail. It never dials the issuer URL itself (it
+fetches keys from `KUBECLAW_BROKER_OIDC_JWKS_URL`), but the issuer URL your IdP puts in its tokens is the one the coordinator
+must be configured with, and for a channel whose users sign in from a browser two things must hold:
+
+- **the user's browser can reach the issuer URL** (the IdP's authorize and login pages live under it), and
+- **the broker can reach the IdP** through the `oidc-jwks` / `oidc-token` entries. The entry's `host` need not equal the issuer's
+  host: an in-cluster IdP may be named by its `<service>.<namespace>.svc.cluster.local` FQDN. A `host` that is the public name must
+  resolve (through broker-dns) to an address outside the internal ranges, or the broker refuses it (section 9).
+
+Two patterns work:
+
+- **Production: one public URL, or split-horizon DNS.** Give the IdP a public `https` URL and use it as the issuer. Browsers
+  resolve it publicly; the broker either dials the same public name (with the egress clause above) or, for an IdP inside the
+  cluster, a catalog entry naming its in-cluster FQDN, so that the cluster-side and browser-side names differ only in DNS, not in the issuer string.
+- **Development: an in-cluster issuer.** Use the in-cluster service name as the issuer (as the e2e Dex does,
+  `http://dex.kubeclaw-e2e.svc.cluster.local:5556`), `kubectl port-forward` the IdP on its real port, and map the in-cluster host name to
+  `127.0.0.1` on the client (an `/etc/hosts` line, curl's `--resolve`, or Chromium's `--host-resolver-rules`). This is for development only.
+
+### OIDC requirements
+
+What your IdP's ID tokens and JWKS must look like for the coordinator to
+accept them (`crates/coordinator/src/auth/oidc.rs`):
+
+- **Algorithms: RS256, PS256 and ES256 (P-256).** The algorithm comes from the
+  signing key in your JWKS (its `alg`, or if absent derived from `kty`/`crv`:
+  `RSA` is RS256, `EC` with `P-256` is ES256), never from the token header. A
+  token whose header `alg` differs from its key's is refused, as are
+  `HS*`, `none`, RS384/RS512 and any other algorithm. An RSA key with no
+  `alg` is treated as RS256, so an IdP that signs with **PS256 must publish
+  `"alg": "PS256"`** on its JWK or its tokens are refused.
+- **`kid`:** a token that names a `kid` must match a key in the JWKS with that
+  `kid`. A token with **no** `kid` is accepted only when the JWKS holds exactly
+  one signing key (keys marked `"use": "enc"` are not counted); with two or more
+  it is refused. If the IdP rotates its sole key, a keyless token that fails
+  against the cached key triggers one JWKS refetch and retry (at most one per
+  30 seconds). The JWKS has a lifetime; see "JWKS lifetime" below.
+- **Required claims:** `exp`, `iss`, `aud` and `sub`. `iss` must equal
+  the verifier's issuer and `aud` must contain its audience: `KUBECLAW_OIDC_ISSUER` /
+  `KUBECLAW_OIDC_AUDIENCE` for channels, the admin or per-instance values above
+  where those apply.
+- **JWKS lifetime.** The cached key set answers for **10 minutes** from its last fetch. The first verification after that
+  refetches it once (lazily, no background task), so a signing key the IdP revoked or rotated away stops verifying within
+  about 10 minutes, with no restart. If the refetch fails (IdP or broker down) the stale set keeps serving until **30 minutes**
+  after the last good fetch; after that verification fails closed with `identity_unavailable`. Failed refetches are throttled
+  to one per 30 seconds. A bad signature on a *known* `kid` never triggers a fetch. An unknown `kid` against a fresh cache
+  triggers at most **one refetch per 30 seconds** across all callers; other tokens naming an unknown key in that window are
+  refused as invalid without a fetch. Consequence: a key the IdP just rotated in can be refused for up to 30 seconds, and
+  under a steady stream of unknown-`kid` tokens for up to the 10-minute lifetime.
+- **`aud` may be an array.** A token is accepted when its `aud` (a string or an array) contains the verifier's audience, so each
+  verifier accepts a token that carries *its* audience among others. A token carrying both `KUBECLAW_OIDC_AUDIENCE` and
+  `KUBECLAW_ADMIN_OIDC_AUDIENCE` is therefore valid as an admin login **and** as a channel message, which defeats the
+  separation the two audiences exist for (an ID token handed to a channel adapter must not be an admin login). A product that
+  is both an admin UI and a channel adapter should use **two clients and two sign-ins**, one per audience. Issue a
+  multi-audience token only when the admin UI and the adapter are one trust domain by design, and accept that whoever can read
+  that token can use it for both. How to obtain one is IdP-specific; KubeClaw does not require it.
+- **Clock skew:** `exp` is checked with 60 seconds of leeway.
+- **Optional claims:** `email` and `groups` (the latter only appears if your
+  client requests the `groups` scope, see above).
+
+### First sign-in (auto-provisioning)
+
+The first verified ID token for an `(issuer, sub)` pair the coordinator has not seen creates a user automatically, in the same
+verification step (`kubeclaw_store::identity::resolve_or_provision_oidc`):
+
+- **Username `oidc:<issuer>:<sub>`**, with the issuer exactly as in the token, status `active`, **no role bindings and no
+  grants**. Such a user can hold a conversation, but no tool is available to them (see "Give a channel's users tool access").
+  Once they have grants, nothing else changes: the user is looked up by `(issuer, sub)` on every later token.
+- **Grant access by role.** Bind a role to the user (`kubeclaw-admin binding create --role <role> --subject-kind user --subject
+  'oidc:<issuer>:<sub>'`) or, better for a population, to an IdP group: with the `groups` scope requested (above) the
+  coordinator syncs the token's `groups` claim on every verified turn, and `--subject-kind group --subject <group-name>` binds a
+  role to everyone in it.
+- **An email match with an existing account is NOT linked.** A new `oidc:` user is created even if its `email` equals that of
+  a local or other-issuer account; the coordinator only logs a `warn` naming the existing user's id and the new `oidc:` provider and subject. Linking on an email claim would let one
+  issuer, or anyone able to set an email at an IdP, take over another account's grants. Linking two identities is a deliberate
+  administrator act.
+- **Find and disable a user.** `kubeclaw-admin users` prints a JSON array of `{user_id, username, status}`; filter it, for
+  example `kubeclaw-admin users | jq -r '.[] | select(.username | startswith("oidc:")) | .username'`. Disable one with
+  `kubeclaw-admin user disable 'oidc:<issuer>:<sub>'`: every grant is denied and the user's next turn is refused, while role
+  bindings are kept for `user enable`.
+
+This is the `open` mode; see Controlling registration to close it, gate it or hold new users for approval.
+
+### Controlling registration
+
+Only OIDC sign-ins create accounts. By default (mode `open`) any valid token from the configured issuer mints an `active`
+user, as described above. An administrator can close registration, gate it on IdP groups or verified email domains, or hold new
+users for approval. The policy is one install-wide row, changed live with no restart, and it applies to every issuer, including
+a per-channel-instance OIDC override. It is evaluated only for a never-seen `(issuer, sub)`.
+**Existing accounts are never re-evaluated.** An existing user resolves exactly as before and its status (`active`, `disabled`,
+`pending`) decides. Closing registration therefore never touches existing accounts.
+
+| Mode | A never-seen subject that passes the gate |
+|---|---|
+| `open` (default) | is provisioned `active` |
+| `closed` | the coordinator refuses a never-seen subject and writes no row |
+| `approval` | is provisioned `pending`: the coordinator holds the user as `pending` (no grants, cannot act) until `kubeclaw-admin users approve <username>` |
+
+In `approval` mode, `kubeclaw-admin users list --status pending` finds the held users. Approving moves `pending` to `active` (409
+`user_not_pending` from any other status); it writes no grants, and IdP groups reconcile on the first approved sign-in. Rejecting
+is `kubeclaw-admin user disable <username>` on a pending user; it does not fire `on_principal_disabled` (consumers never saw the
+user enabled). `user enable` on a pending user is refused (409 `user_pending`); use `users approve`. At most `pending_max` pending rows
+exist (default 1000, valid `1..=100000`); rejected rows do not count, and at the cap a new subject is refused with reason
+`pending_cap`. Lowering `pending_max` below the current pending count leaves the existing rows alone.
+
+**The gate.** Two optional lists apply in every mode, including `open`, before the mode is consulted:
+
+- `allowed_groups`: the token's `groups` claim must contain at least one listed group. The match is exact and case-sensitive,
+  and only the `groups` claim is read (it is not configurable). An IdP that emits group IDs rather than names (for example
+  Entra) needs the IDs listed.
+- `allowed_email_domains`: the token must carry a verified email (`email_verified: true`) whose domain, the part after the
+  last `@`, is listed. The comparison is case-insensitive and exact: entries are lowercased and may contain only `a-z`, `0-9`,
+  `.` and `-`, so wildcards such as `*.corp.com` and subdomain matching do not exist. **Warning:** an IdP that omits
+  `email_verified` (absent or non-boolean counts as false) refuses everyone once domains are set; gate on groups there.
+
+The lists combine with AND, and an entry matches with OR within one list. An empty list is no constraint. Each list holds at
+most 64 distinct entries of 1 to 253 bytes; entries are trimmed and de-duplicated.
+
+```
+kubeclaw-admin registration get
+kubeclaw-admin registration set --mode approval --allowed-group staff --allowed-email-domain corp.example --pending-max 500
+```
+
+`kubeclaw-admin registration set` sends the full document: any list you omit is cleared (including the gate), and `--pending-max`
+defaults to 1000. `get` first if you only mean to change one field. Reading needs the grant `admin:registration` (read), writing
+needs it with admin. `kubeclaw-admin users list --status pending --created-after 2026-10-27T00:00:00Z` filters the listing (`active`,
+`disabled` or `pending`; an RFC 3339 time). As with every subcommand here, the credential goes after the subcommand
+(`users list --token T`).
+
+**What the user sees and what you see.** Every refusal is the same generic `identity_invalid` on a channel and the generic 401 on
+an admin login, whatever the cause, so account status never leaks to the caller. The detail is in the audit log:
+`kubeclaw-admin audit authz --resource registration:oidc:<issuer>`. The reason is one of the codes below, followed by
+`;user=oidc:<issuer>:<sub>` (the pseudonymous subject; never the email), and `via` is `channel:<instance>` or `admin_login`.
+
+| Reason | Meaning |
+|---|---|
+| `registration_closed` | mode `closed` |
+| `group_mismatch` | `allowed_groups` set and no listed group in the token |
+| `domain_mismatch` | verified email, domain not listed |
+| `email_unverified` | `allowed_email_domains` set and the email is missing or not verified |
+| `pending_cap` | `approval` mode at `pending_max` |
+| `registration_pending` | a new `pending` row was just provisioned (verdict `allow`) |
+| `user_pending` | an existing pending user signed in again |
+| `user_disabled` | an existing disabled user signed in |
+| `user_status_unknown` | an existing user whose stored status is none of active, pending, disabled signed in (refused; should not happen) |
+
+To keep the log flood-safe there is at most one row per key (reason code, subject, `via`) per 60 seconds, per coordinator process,
+held in memory; treat the count as approximate. Every user status change also writes a `user:<username>` row with the
+acting admin as principal and reason `approve`, `enable` or `disable` (`disable;from=pending` for a reject), and a policy change
+writes an `admin:registration` row.
+
+Caveats:
+
+- The gate is not continuous authorisation. Removing someone from the IdP group does not disable their existing account; disable
+  it, or use the lifecycle hooks.
+- `created_at` is NULL for users that pre-date the upgrade (it is not backfilled), and `--created-after` excludes them. For OIDC
+  users it is the first sign-in.
+- Before closing registration, create a local break-glass admin (`kubeclaw-admin` local accounts). The PUT caller keeps access
+  through their existing identity, and closing never touches existing accounts, but a local account does not depend on the IdP.
+- Native channels (`none`, `adapter_attested`, `matrix_event`, `signed_webhook`) never provision users, and this policy does not
+  change them: an unknown sender is the anonymous principal, refused unless an operator provisions an anonymous or channel quota
+  bucket.
+- An old `kubeclaw-admin` prints the new status `pending` verbatim.
+- If the policy row is missing or unreadable, first sign-ins fail closed (`identity_unavailable` on a channel, the generic 401 on admin OIDC login) until it is restored; the
+  coordinator never falls back to `open`.
+
+### A `public` entry (open https egress)
+
+A `public` catalog entry lets a tool Job, a capability or a brokered channel that holds the grant `credential:<id>` fetch an https URL on a host the model chooses, through the broker, bounded by a host list you write. It has no `credential_ref`: the broker stamps nothing toward a public host, and the entry needs no secret.
+
+```json
+{"id": "web-public", "public": {"hosts": ["*.example.org", "docs.example.net"], "ports": [443], "allow_private_cidrs": []}, "base_url_envs": {"WEB_PUBLIC_BASE_URL": "http://broker.kubeclaw.svc.cluster.local:8443/web-public"}}
+```
+
+- Exactly one of `hosts` (a non-empty list of exact lower-case DNS names and `*.suffix` globs) or `"any_public": true` is required; neither, or both, refuses the catalog. A bare `*` in `hosts` is refused: write `"any_public": true` instead. `ports` defaults to `[443]`; a request without `:port` means 443, and 443 must then be listed. `base_url_envs` is optional but is the only way a Job learns its base URL (the coordinator injects exactly the variables it names); the entry carries only `id`, `public` and `base_url_envs` (any other destination field, such as `scheme`, `position` or `credential_ref`, is refused).
+- A request is `/<id>/<dns-name>[:port]/<rest>`. The broker always dials https and validates the certificate against the name. IP literals, upper-case names, single-label names, a trailing dot and backslashes are refused (`403 destination not allowed`), a redirect (3xx) is returned to the caller unfollowed, and IPv6-only hosts are not reachable.
+- A `public` entry requires `KUBECLAW_INTERNAL_RANGES`: the broker refuses to start with a public entry and no declared range (`catalog contains a Range, public or tcp entry but KUBECLAW_INTERNAL_RANGES is unset or empty`). It resolves every name itself, refuses any address in the cluster or internal ranges, loopback, link-local (the cloud metadata address), the API server and private or shared space, and dials only the address it validated.
+- `allow_private_cidrs` (default none) opens a sub-block of private or shared space for THIS entry only, for example `["192.168.58.13/32"]` for an in-network fixture. It never opens loopback, link-local, `KUBECLAW_INTERNAL_RANGES`, the API server or IPv6, and the entry does not inherit the dynamic boundary policy's `allow_private_cidrs`.
+- The broker's client trusts the usual web roots plus the extra roots in `KUBECLAW_DYNAMIC_CA_BUNDLE`, the same bundle dynamic services use. Leave it unset in production unless a private CA is needed: a CA placed there becomes valid for every host the entry admits.
+- Tool-supplied headers pass through unchanged, including `Cookie` and `X-Forwarded-*`. The broker strips only `Host`, the broker token, `Authorization`, `Proxy-Authorization`, hop-by-hop and `Sec-WebSocket-*` headers, and adds no header of its own beyond what an HTTP client needs (`Host`, framing).
+- Startup prints `kubeclaw-broker: accepted public entry '<id>' hosts=... any_public=... ports=... allow_private_cidrs=...` (compare it with your NetworkPolicy) and, for `any_public`, a `WARN public entry '<id>' has any_public=true` line. Each request logs one line `audit principal=... entry=<id> kind=public host=... port=... decision=allowed|denied|error status=...`; the path and query are never logged.
+- **Warning: an exfiltration channel.** A tool that uses a `public` entry can send any data it holds (the model's arguments, files it read, earlier tool results) to any host the entry allows, and under prompt injection the model chooses the host. Operators should prefer hosts over `any_public`, and keep the list to hosts they trust (a wildcard over a domain where anyone can claim a subdomain admits the attacker's subdomain too). The grant `credential:<id>` is the only gate on who may use the entry; grant it deliberately (add `{"verb":"invoke","resource":"credential:<id>"}` to the role; see the "Grant the credentials first" step under "Before you upgrade"). A content policy, if you want one, is a guard hook, not the broker's job.
+
+The broker's NetworkPolicy must allow the traffic too (a fourth place to keep in step, beside the catalog, `broker-egress` and `KUBECLAW_INTERNAL_RANGES`). Apply a second, additive policy. NetworkPolicies add up, so this widens `broker-egress` without editing it, and deleting it restores the default:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: broker-egress-public
+  namespace: kubeclaw
+spec:
+  podSelector:
+    matchLabels:
+      app: broker
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 0.0.0.0/8
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 169.254.0.0/16
+              - 172.16.0.0/12
+              - 192.0.0.0/24
+              - 192.168.0.0/16
+              - 198.18.0.0/15
+              - 224.0.0.0/4
+              - 240.0.0.0/4
+              - <pod-cidr>      # the values of KUBECLAW_INTERNAL_RANGES
+              - <service-cidr>
+      ports:
+        - protocol: TCP
+          port: 443
+```
+
+The first eleven `except` ranges are the broker's built-in deny-list; replace `<pod-cidr>` and `<service-cidr>` with your `KUBECLAW_INTERNAL_RANGES` values and keep the two in step. The broker's per-request check still refuses an internal address if this policy is looser. A port other than 443 needs its own `ports` entry.
+
+### Tool Job HTTPS_PROXY (CONNECT to public entries)
+
+Set `KUBECLAW_BROKER_PROXY_URL` on the coordinator to `http://<host>:<port>` of the broker (scheme `http`, a host, an explicit port, no userinfo, path empty or `/`, no query; anything else aborts startup). Unset means no injection. `deploy/base` sets it to `http://broker.<namespace>.svc.cluster.local:8443`, rewritten by the overlays like `KUBECLAW_BROKER_ANTHROPIC_BASE_URL`. When it is set, every foreground and background tool Job whose token names a `public` or `tcp` entry gets `HTTPS_PROXY`, `https_proxy`, `KUBECLAW_PROXY_TOKEN` (a `secretKeyRef` to the Job's token Secret) and `KUBECLAW_PROXY_HOSTPORT` (the broker's bare `host:port`, for clients that cannot read a proxy URL; it carries no secret). If the catalog has public or tcp entries and the variable is unset, the coordinator logs one WARN at startup (`KUBECLAW_BROKER_PROXY_URL is unset but the catalog has public or tcp entries [...]: tool Jobs get no HTTPS_PROXY and no KUBECLAW_PROXY_HOSTPORT ...`). There is no NetworkPolicy change for the Job: tool Jobs already reach the broker on 8443. The BROKER's own egress to a `tcp` entry's addresses does need one (see "A `tcp` entry" below). CONNECT to a public entry dials the same addresses and ports as path addressing, so the `broker-egress-public` policy above already covers it.
+
+The broker serves this on its existing listener: a `CONNECT host:port` is a Tunnel (channel adapters) when the authority matches a `Tunnel` entry, and otherwise a public or tcp CONNECT for any `typ: broker` token holder whose `creds` name a public or tcp entry that admits the authority. Limits: 32 concurrent tunnels per principal and entry (a fixed constant; concurrent Jobs of one principal share the cap), 10 s to dial, 300 s idle. Each connection writes an open and a close audit line (`kind=public` or `kind=tcp`, with the requested host).
+
+Accepted risks: the stream is opaque to the broker, so it cannot stop domain fronting (an SNI or Host header naming a different site on a CDN inside an admitted host), and with `any_public` a tool may tunnel any protocol, not only TLS, to any listed port of any public host; prefer `hosts` over `any_public`. The proxy URL in a Job's environment carries the Job's token and can be echoed by a tool into its output; it adds no authority (the token is already readable from the mounted file) and expires with the Job. A CONNECT with no credential now gets `407 Proxy Authentication Required` where it used to get 404.
+
+### A `tcp` entry (raw TCP CONNECT)
+
+A `tcp` entry approves raw TCP to named hosts and/or IPv4 CIDRs on explicit ports, for clients that are not HTTPS: a database, an SMTP relay, an LDAP server, an ssh jump host.
+
+```json
+{ "id": "corp-db", "tcp": { "hosts": ["db.corp.example"], "cidrs": ["198.51.100.0/24"], "ports": [5432] } }
+```
+
+- **CONNECT only.** The entry is reached by `CONNECT host:port` on the broker's listener with a broker token whose `creds` name it, exactly like a public CONNECT (the same `Proxy-Authorization: Basic` or `x-kubeclaw-token`, the same 407 challenge). A path-mode request naming the entry id is answered like an unknown id. Tool Jobs and capabilities with delegation-minted broker tokens can hold it; a tunnel token cannot.
+- **Fields.** `ports` is required (1..65535, no default). At least one of `hosts` and `cidrs` must be non-empty. `hosts` are the public patterns (an exact name or `*.suffix`; a bare `*` is refused). `cidrs` are IPv4 CIDRs; the entry carries no `credential_ref`, `position`, `websocket` or `base_url_envs`.
+- **Admission.** An authority is admitted when its port is in `ports` and either it is an IPv4 literal inside `cidrs`, or it is a DNS name matching `hosts`. A literal is parsed strictly as four decimal octets; `127.1`, `0x7f.1`, `010.0.0.1` and `2130706433` are never a literal and are refused.
+- **The dial filter.** The broker looks a name up once (a literal needs no lookup), filters the answers through the same deny-list as every other egress, and dials the first survivor, pinned. A private or shared-space address is dialled only inside `cidrs`; a public address is dialled. `cidrs` does not confine names: a `hosts` name that resolves to a public address outside `cidrs` is dialled, because naming the host is the grant. The non-overridable ranges (loopback, link-local, `0.0.0.0/8`, multicast, broadcast), `KUBECLAW_INTERNAL_RANGES` and the API server are never dialled.
+- **Startup validation.** A catalog with a `tcp` entry needs `KUBECLAW_INTERNAL_RANGES`, as `Range` and `public` entries do. A cidr that overlaps (contains or is contained in) any denied range is refused, as is a tcp entry that admits the authority of a `Tunnel` entry: CONNECT matches Tunnels first, so such an entry would be shadowed.
+- **Limits and audit.** 32 concurrent connections per principal and entry (literal and name connections of one entry share the count), 10 s to dial, 300 s idle. Each connection writes an open and a close line with `kind=tcp`; a denial of an IPv4 literal is `kind=tcp` even when no entry was chosen.
+- **Opaque to the broker.** The stream is not inspected, so an admitted `host:port` may carry any protocol: the operator's `hosts`, `cidrs` and `ports` are the whole bound.
+
+The broker can only dial what its own egress NetworkPolicy admits. Add one clause per entry as a NetworkPolicy such as `broker-egress-tcp` (additive, like `broker-egress-public`):
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: broker-egress-tcp
+  namespace: kubeclaw
+spec:
+  podSelector:
+    matchLabels:
+      app: broker
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 198.51.100.0/24     # the entry's cidrs; add the resolved addresses of its hosts
+      ports:
+        - protocol: TCP
+          port: 5432                  # the entry's ports
+```
+
+## 9. Catalog Host entries and internal addresses (I10)
+
+The broker checks every `Host` catalog entry's resolved address against the
+same internal-range deny-list `Range`/`Tunnel` entries already use
+(`crates/broker/src/dns_filter.rs`), both for names that resolve via DNS
+and for a literal-IP `Host` value dialled directly (hyper skips the
+resolver hook for an IP-literal host, so that path is checked before the
+dial instead, closing the same gap). **A Host entry whose destination
+resolves to (or names) an internal/cluster address is refused** — 403, an
+audit line with `decision=denied` — with one exemption: a hostname ending
+in `.svc.cluster.local` is answered authoritatively by broker-dns's own
+`kubernetes` plugin and can never be rebound from outside the cluster, so
+it is exempt.
+
+**Practical consequence for catalog authors:** always name an in-cluster
+upstream by its `<service>.<namespace>.svc.cluster.local` FQDN, never by
+its ClusterIP or by a bare/short in-cluster hostname. A `Host` entry naming
+a ClusterIP directly, or a name that happens to resolve into
+`KUBECLAW_INTERNAL_RANGES`, is refused by design — this is what stops a
+compromised or misconfigured broker-dns forward from being used to rebind
+a catalogued external name onto Postgres or the apiserver.
+
+**A `public` entry uses the dynamic deny-list, not the `Host` entry's.** It refuses private and shared space as well as the internal ranges, loopback, link-local and the API server, and the entry does not inherit the dynamic boundary policy's `allow_private_cidrs`: it may declare its own (see [A `public` entry](#a-public-entry-open-https-egress)).
+
+## 10. Seed the admin account (mandatory, no default — spec §8)
+
+`kubeclaw-store` talks to Postgres directly and has no in-cluster Service
+of its own to port-forward to other than Postgres itself:
+
+```bash
+kubectl port-forward -n kubeclaw svc/postgres 5432:5432 &
+DATABASE_URL="postgres://kubeclaw:<password from step 5>@localhost:5432/kubeclaw" \
+  kubeclaw-store seed --admin-username admin --admin-password-stdin <<<"$(openssl rand -base64 24)"
+```
+
+Do this first, before step 12's `kubeclaw-admin login` — there is no admin
+account (and no way to authenticate to the admin surface at all) until this
+runs. There is no default credential; skipping this step leaves the
+install with no way to administer it.
+
+`seed` applies any pending migrations first (idempotent), so it also works
+on a brand-new database before the coordinator has ever started. It never
+changes an existing admin's password. Exit codes:
+
+| Exit | Meaning |
+|------|---------|
+| 0 | Admin created, or (with `--if-missing`) the admin already existed and was left unchanged |
+| 3 | The admin username already exists; nothing was changed (stderr: `admin user '<name>' already exists; not changed`) |
+| 1 | Any other error (unreachable database, bad arguments, migration failure) |
+
+Pass `--if-missing` in init Jobs and compose entrypoints that run on every
+start, so a re-run is a no-op instead of a failure:
+
+```bash
+kubeclaw-store seed --admin-username admin --if-missing --admin-password-stdin <<<"$ADMIN_PASSWORD"
+```
+
+## 11. Widen `unverified-ceiling` for the unverified channels you register (D4)
+
+Every channel type whose manifest declares `"verification": "none"`
+(`docs/specs/2026-09-29-v2-unverified-ceiling.md`) has its ceiling capped
+by role `unverified-ceiling`, which ships **empty** (migration `0023`) —
+fail closed, so an unverified channel confers nothing until you widen it.
+`verification: "oidc_jwt"`/`"matrix_event"` channels are unaffected and
+need no action here.
+
+Decide what an unverified channel (e.g. IRC, whose sender identity is
+server-asserted — PROJECT-STATE risk 68) should be allowed to do at all,
+then widen the role the same way as any other role — logged in first via
+step 12's `kubeclaw-admin login` (you can run this step either before or
+after step 12's manifest registration; only the login/token export needs
+to happen first). `adapter_attested` channels use `attested-ceiling` instead (section 11a):
+
+```bash
+cat > /tmp/unverified-ceiling.json <<'EOF'
+{"permissions": [{"verb": "invoke", "resource": "tool:web_search"}]}
+EOF
+kubeclaw-admin role put unverified-ceiling --file /tmp/unverified-ceiling.json
+```
+
+This is a **desired-state** replace (`PUT`), not additive — if you widen
+it again later for a different reason, re-`GET` it first
+(`kubeclaw-admin role get unverified-ceiling`) and include every
+permission you want to keep in the new file, or you will silently narrow
+everything else back out. `unverified-ceiling` cannot itself be deleted
+or bound to a user/group/channel instance — it only ever acts as this
+one structural cap.
+
+### Per-tool grants for capability tools
+
+A user may hold `capability:<name>` (every tool of the capability) or `capability:<name>/<tool>` (exactly that tool, by the raw name the capability lists); the grant is `{"verb":"invoke","resource":"capability:echo/echo"}`, for example in a role:
+
+```bash
+cat > /tmp/echo-one-tool.json <<'EOF'
+{"permissions": [{"verb": "invoke", "resource": "capability:echo/echo"}]}
+EOF
+kubeclaw-admin role put echo-one-tool --file /tmp/echo-one-tool.json
+```
+
+`capability:<name>` covers `capability:<name>/<tool>`, and `capability:*` covers both; there is no per-tool wildcard (`capability:echo/*` is invalid), and no other kind has a hierarchy (`tool:kubeclaw` does not cover `tool:kubeclaw/x`). The tool name must match `^[a-z0-9_-]+$`; a tool outside it needs the capability-level grant. Channel ceilings narrow per-tool grants as they do any grant, and a role holding only `capability:<name>/<tool>` cannot grant `capability:<name>`.
+
+- Per-tool checks run only for principals that lack the capability-level grant (including one whose grant a channel ceiling or the unverified/attested trust cap removes): each such principal makes the capability be dialled every turn and costs one `capability:<name>` deny row plus one row per safe-named listed tool; a principal with the capability-level grant costs one row, as before. Every call writes one `capability:<name>/<tool>` row per call (before: `capability:<name>`; a tool whose name is outside `^[a-z0-9_-]+$` still audits as `capability:<name>`), so an audit query filtering on `capability:<name>` alone misses call rows.
+- Guard and lifecycle hooks and the gateway `/mcp` route are decided at capability level only. Narrowing a principal from `capability:<name>` to `capability:<name>/<tool>` removes that capability's guard and lifecycle hooks for them, including over its own tool output; bind guards at capability level. A principal narrowed to per-tool grants also cannot reach that capability through `/mcp`. Per-tool grants are enforced by the coordinator, not by the capability. A hook with `scope: all` is not affected by grants.
+
+### Per-instance ceiling role (`ceiling_role`)
+
+By default every `none` channel instance is capped by the install-wide
+`unverified-ceiling` role and every `adapter_attested` one by
+`attested-ceiling`. To give a single instance a different cap, put the name
+of an existing role in the instance's optional `ceiling_role`:
+
+```
+{"id": "irc-public", "type": "irc", "ceiling_role": "irc-public-cap"}
+```
+
+**Security note:** `ceiling_role` can *widen* a channel's ceiling beyond
+`unverified-ceiling` / `attested-ceiling`: the override role is whatever you
+make it, and the install-wide cap no longer applies to that instance. Only
+`admin:channel_instances` holders can set it, so grant that sparingly.
+There is **no dominance check**: nothing compares `ceiling_role` against the
+install-wide ceiling or anyone's grants. It only replaces the cap; a
+principal's own grants still apply (a user can never do more than their own
+grants allow, whatever the ceiling).
+
+That role replaces the install-wide cap **for that instance only** (an
+unknown role name is refused with 400, and deleting a role that an instance
+still names is refused with 409 naming the instance). Absent, the instance uses the install-wide role.
+The override applies only where the install-wide cap does: it is ignored for
+verified schemes (`oidc_jwt`, `matrix_event`, `signed_webhook`), which are
+never capped. A PUT is a full replace, so omitting `ceiling_role` on a later
+PUT clears it. An instance's `config` is optional too (stored as `{}`).
+
+## 11a. Device-bound channels: size `attested-ceiling` (G7)
+
+A channel type whose manifest declares `"verification": "adapter_attested"`
+(`docs/specs/2026-10-09-v2-device-bound-identity.md`, for Signal-style transports whose adapter holds
+the cryptographic session and is the verifier of sender identity) is capped by the protected role
+`attested-ceiling`; migration `0033` seeds it **empty**, so such a channel starts exactly as restricted
+as `none`; like `unverified-ceiling` it cannot be deleted or bound, only PUT. The two caps are
+independent: widening one never widens the other.
+
+- **Moving a type to `adapter_attested`** is a manifest PUT
+  (`kubeclaw-admin registry put channel --file ...` with `"verification": "adapter_attested"`). It is
+  audited, and the response lists warnings naming what the empty cap narrows. It can NARROW instances that
+  relied on a widened `unverified-ceiling`. **Upgrade the adapter first** (it must send
+  `conversation_kind`, see `docs/channel-adapter-guide.md` section 13), or every message is refused.
+- **Instances are DM-only.** An `adapter_attested` instance is `dm_only`: a message whose `conversation_kind` is not DIRECT ends with
+  `group_tools_disabled`, and the bot sends no model reply and runs no tools in groups (`group_tools_disabled`). The conversation kind the adapter sends is also what a capability's
+  `conversation_kind` claim reports (`docs/capability-author-guide.md` section 5c).
+- **Anonymous senders need a quota bucket.** A sender who is not linked to a user is the anonymous principal, and it is refused unless a
+  `channel_instance` `llm_turn` quota bucket exists for the instance. Anonymous senders need a `channel_instance` `llm_turn` quota bucket:
+  `kubeclaw-admin quota set --channel-instance <instance id> --kind llm_turn --capacity 20 --refill-per-second 0.05` (the same as
+  `PUT /admin/quota` with `{"subject": {"channel_instance": "<instance id>"}, "kind": "llm_turn", "capacity": 20, "refill_per_second": 0.05}`, see `docs/ADMIN-API.md`).
+  A `quota set --user anonymous --kind llm_turn` (principal) bucket also enables anonymous senders; the denial happens only when neither a principal nor a channel bucket exists. With neither, every unlinked sender gets `not permitted: this identity has no access on this channel`, whatever roles are bound. The wire text
+  is deliberately generic; the coordinator log names the cause (`reason="anonymous_no_bucket"`).
+- **Rolling back:** an older coordinator binary on the `0033` schema does not know `needs_relink` (it re-trusts
+  flagged identities in `resolve_principal`) or `adapter_attested` (it fails closed, but caps such a channel as
+  unverified). Do not roll back without first moving every `adapter_attested` channel type to `none` and clearing
+  or unlinking the flagged identities (`identity list --needs-relink`).
+- **Widening the cap:** `kubeclaw-admin role put attested-ceiling --file /tmp/attested-ceiling.json`.
+  Desired-state replace: `role get attested-ceiling` first and include every permission you want to keep.
+- **Letting users link devices:** grant `identity:link` and `tool:kubeclaw/link_device` to the roles whose
+  users may request link codes (nobody holds them by default, not even `admin` — an admin can grant them; the tool only works for a
+  human user on a channel where they are verified). The flow is in the adapter guide, section 13.
+- **Pinning a key at link time:** `kubeclaw-admin link-identity --provider channel:<instance> --subject <id>
+  --username <user> --fingerprint <fp>`. Without `--fingerprint` the first fingerprint seen is pinned
+  (trust on first use, risk 234).
+- **Key changes:** `kubeclaw-admin identity list --needs-relink [--instance <id>]` shows identities whose
+  fingerprint changed (without `--needs-relink` it lists every identity link); the user re-links with a fresh code, or
+  `kubeclaw-admin identity clear-relink --instance <id> [--native-identity <id>]` clears the flag
+  (fingerprints are kept). Warning: clear-relink re-trusts the identity, including one whose number or
+  device may really have been recycled; clear only after you have confirmed with the user out of band.
+  Omitting `--native-identity` clears the whole instance (one audit row, with the count).
+- **Audit:** link, refusal, key-change and clear events are audit rows. A lapsed consent (a link code the
+  user matched but never confirmed with `YES`) is audited by an hourly sweep, so that row may lag the actual
+  lapse by up to the pruner interval (one hour).
+- **Instance ids must be stable.** A rename or redeploy under a new instance id orphans every link
+  (`relink-instance` is not built). Two live instances on one transport account are unsupported.
+
+## 12. Register manifests and mint credentials
+
+Port-forward the coordinator's admin surface (`deploy/base/coordinator.yaml`
+only exposes it as a `ClusterIP` Service — there is no LoadBalancer/
+NodePort/Ingress, so it is not reachable from outside the cluster network
+at all; `kubectl port-forward` reaches it via the kubelet, not the pod
+network, so no external exposure is needed):
+
+```bash
+kubectl port-forward -n kubeclaw svc/coordinator 9002:9002 &
+```
+
+(Port-forward is not subject to NetworkPolicy, so it works whatever the admin-port policy says. An in-cluster admin
+client, such as a CI job or an operator pod, must carry the label `kubeclaw.io/admin-client: "true"`; see "Network
+exposure and listener TLS".)
+
+Log in once and export the session token (or pass `--token` per command):
+
+```bash
+export KUBECLAW_ADMIN_URL=http://127.0.0.1:9002
+kubeclaw-admin login --username admin --password-stdin <<<"<admin password from step 10>"
+export KUBECLAW_ADMIN_TOKEN=<token printed above>
+```
+
+Session lifetime, logout and brute-force protection:
+
+* A session token lives **1 hour** (fixed; there is no refresh -- log in again). Tokens are held in the coordinator
+  process's memory only, so a coordinator restart ends every session, and a second coordinator replica would not
+  recognise tokens issued by the first (admin sessions assume a single replica). Expired tokens are swept from memory
+  each time a new one is issued.
+* `kubeclaw-admin logout --token ...` (`POST /admin/logout` with the bearer token) revokes the token immediately
+  (204); using it again, or logging out twice, is 401. The CLI stores no session, so also unset
+  `KUBECLAW_ADMIN_TOKEN`.
+* `POST /authenticate` is throttled per attempted **username** and per source **IP** (the TCP peer address;
+  `X-Forwarded-For` is not trusted, so behind a proxy or port-forward all clients share one IP and the per-username
+  limit is the effective one). After **5 consecutive failures** the key is refused with `429`
+  (`{"code":"login_throttled",...}`) and a `Retry-After` header for **1 s**, doubling with each further failure up to
+  **15 min**. A successful login resets that username's counter only; the IP's failures decay by time alone (a valid account cannot be used to reset a spraying IP). While backed off the
+  password is not even checked, so the correct password is refused too. Attempts still being checked count as
+  provisional failures, so parallel guesses cannot beat the limit (at most 5 per key reach the password check at once).
+  OIDC logins have no username and count against the IP counter only. If the tracking table is full of backed-off
+  keys, a brand-new username or IP is refused (429) rather than evicting an active lockout. Counters are in memory (reset by a restart)
+  and bounded in size.
+* Trade-off: because the per-username counter is global, someone who keeps failing as `admin` from anywhere can keep
+  the real `admin` backed off from every IP -- but never for longer than the 15 min cap after their last failure, and
+  they must keep sending failures to extend it. Wait out `Retry-After`, or log in as another admin account.
+* Every failed login writes an `authz_audit` row (`resource` `admin:login`, verb `admin`, verdict `deny`,
+  no principal) whose `reason` is `bad_credentials` or `throttled` (the latter at most once per key per backoff window) plus `username=<attempted> ip=<peer>` -- never the
+  password. Read them with `kubeclaw-admin audit authz --resource admin:login`.
+  A failed credential check on `/authenticate` is a `401` with no body at all, so it cannot be used to tell unknown users from wrong passwords. (Every other admin route answers a bad token with a JSON `401`, `{"code":"unauthorized","message":"missing or invalid bearer token"}`; `type: oidc` when admin OIDC is not configured is `501 admin_oidc_disabled`, see "Upgrade notes".)
+
+### Operator system prompt
+
+Two places set the system prompt the model receives on a turn: the **channel instance's** `system_prompt` field and the
+deployment-wide default `KUBECLAW_DEFAULT_SYSTEM_PROMPT`. Precedence: instance prompt, else the deployment default, else none.
+The value is read on every turn, so a change applies to the next turn with no restart.
+
+- **Instance field.** `system_prompt` in the `channel-instance put` file: a non-blank string of at most `32768` UTF-8 bytes with no NUL
+  (otherwise the `PUT` is a `400`). A `PUT` is a full replace, so **a `PUT` without `system_prompt` clears it** and the instance falls back
+  to the default; read the current file with `channel-instance get` and send it back whole when you change another field.
+  `GET` and `list` return the field.
+- **Deployment default.** Set it on the coordinator in your own overlay (a blank value counts as unset):
+
+  ```yaml
+  patches:
+    - target: {kind: Deployment, name: coordinator}
+      patch: |-
+        - op: add
+          path: /spec/template/spec/containers/0/env/-
+          value: {name: KUBECLAW_DEFAULT_SYSTEM_PROMPT, value: "You are the support assistant for Example Corp."}
+  ```
+
+  A default longer than `32768` bytes stops the coordinator at startup with an error naming the variable; it is never truncated or ignored.
+- **Where it goes.** It is sent as the model request's `system` on conversation turns only; the compaction (summarising) request never carries
+  it. It is never passed to capabilities, hooks or channels and never logged (the audit and log lines carry only its byte length).
+- **Who can read it.** It is operator configuration, not a secret: anyone holding `admin:channel_instances` read access sees it through
+  `GET` and `list`, and the model can repeat it to a user who asks. Never put credentials in it.
+
+### What capabilities can see of a turn
+
+By default a capability's turn hooks receive only `turn_kind`, `first_turn` (`on_turn_pre`) and `outcome` (`on_turn_post`), never the user's words.
+A manifest `hook_config` `include_text: true` on `kubeclaw.on_turn_pre` adds the turn's user `text`; on `kubeclaw.on_turn_post` it adds `text` and `reply`
+(the final assistant text as sent, only for a completed turn). No tool calls or tool results are sent (the separate `include_metadata` opt-in adds tool names, outcomes and durations, never arguments or results), but `reply` is model-authored and may quote
+tool output, so treat opting in as letting that capability read what users write and what the assistant answers. Turning it on is logged
+("admin registry hook include_text widened"). A capability that stores them (or the `include_metadata` data below) should handle `on_principal_erased`.
+
+A `kubeclaw.on_turn_reply` hook is different: it always receives `reply`, the model's whole answer (which may quote the user and tool output), with no `include_text` opt-in, because declaring the hook is the opt-in. Its `text` field (the inbound user text) is still opt-in through `include_text`. Treat registering a reply hook as letting that capability read what the assistant answers. Attachments and links are not part of `reply`: a guard sees them only with the separate opt-in `include_rich: true` (it then receives `rich`; turning it on is logged ("admin registry hook include_rich widened")), and a guard without it leaves a turn's attachments and links unreviewed by design.
+
+A separate opt-in, `include_metadata: true` on `kubeclaw.on_turn_post`, adds the turn's tool names, outcomes, durations and token counts (`tools`, `usage`); it never carries arguments, results or any text. Turning it on is logged ("admin registry hook include_metadata widened"). On a direct turn, `kubeclaw.on_turn_pre` also receives the user's credential token and `_meta["kubeclaw/user_services"]` when the capability declares `user_credentials` (best effort: the hook runs without them when the user is not keyed or the credential is not granted). The capability must treat the token as a secret: never log, cache, forward it or put it in what it returns, since returned context reaches the model (author guide, "Rules for the token" under Per-user credentials).
+
+### Guard hooks
+
+A *guard* is a capability that serves `kubeclaw.on_turn_pre` (it may veto the user's message), `kubeclaw.on_tool_result` (it sees every tool result before the model and may withhold or replace it) or `kubeclaw.on_tool_call` (the argument guard: it sees every tool call's arguments and may deny or rewrite them); the author guide sections 5n-1 and 5n-3 have the contract.
+
+- **Scope and binding.** A guard runs only for principals that hold `invoke capability:<name>` (plus the channel ceiling): hooks are not outside authorization, so a principal without the grant is not guarded and its text is never sent to the guard. Hooks are decided at capability level only: a principal holding only `capability:<name>/<tool>` is not guarded. Always bind a guard capability to every principal (a group or wildcard binding), or set `scope: "all"` on it (the Mandatory scope bullet below); there is no startup warning. Install at most one redacting guard per principal.
+- **Failure policy.** `on_turn_pre` defaults to `on_error: "open"`, `on_tool_result` to `"closed"`: set `on_error` per capability in `hook_config` (a stored value that is neither reads as closed; `on_error` is allowed on those two hooks, on `kubeclaw.on_turn_reply` and on `kubeclaw.on_tool_call` only (the last defaults to `"closed"`), `include_content` on `on_tool_result` only). Enabling `include_content` (the guard receives raw tool results) is logged ("admin registry hook include_content widened").
+- **Argument guard.** A capability that serves `kubeclaw.on_tool_call` sees every tool call's validated arguments before the approval prompt, the egress gate and any dial or Job, and may deny the call or rewrite its arguments (author guide 5n-3); the arguments are validated against the tool's input schema except for builtin (`kubeclaw/*`) tools, which check their own later. A guard covers only principals granted `invoke capability:<guard>` (under the channel ceiling), so grant it to every principal the guard must cover; others are not guarded unless the guard sets `scope: "all"` (the Mandatory scope bullet below). Its default policy is `closed`: a down argument guard refuses every tool call it guards (`tool call refused: guard <name> unavailable`); set `on_error: "open"` to let the call proceed instead. Declaring it makes the capability receive every tool call's arguments: the registry PUT warns (`capability <name> now receives tool arguments`) and logs `admin registry hook on_tool_call widened`. A user-mode `/mcp` capability tool call is guarded too (`turn_kind: "gateway"`); a service-mode `/mcp` call (a capability acting as itself) is not guarded by any hook. Register a manifest carrying `kubeclaw.on_tool_call` only after the coordinator upgrade; an older coordinator refuses it.
+- **Audit.** Each non-pass guard writes one `authz_audit` row under the resource `guard:<capability>`.
+- **Background tasks.** Task results are guarded inside the follow-up turn; a timed-out task's core text is not. An infrastructure error in the guard runner (not the guard's own failure) leaves the result pending: it stays pending and is re-guarded on redelivery until the existing `deferred_too_long` path marks it undeliverable. The runner error itself writes no audit rows; a failure after the guard ran but before the result was injected can write them a second time. The guarded pair is persisted and the task marked delivered before the follow-up's `on_turn_pre` runs, so an `on_turn_pre` deny or closed failure on that turn does not withhold or redeliver the result.
+- **Authorization rows.** A guard's `invoke capability:<name>` decision is made once per turn and reused for every tool result in it, so a principal without the grant gets one `capability:<name>` deny row per turn (not one per tool result); these rows are separate from the `guard:<name>` rows. An `all` guard writes no `capability:<name>` row: it is not authorized.
+- **Keyring.** Without a capability keyring the coordinator runs no hooks at all, so no guards: a configured guard is silently not applied, the same as every capability tool is hidden.
+- **Mandatory scope.** Set `scope: "all"` in a guard's `hook_config` entry (`kubeclaw.on_turn_pre`, `kubeclaw.on_tool_result`, `kubeclaw.on_turn_reply` or `kubeclaw.on_tool_call`) to run it for every principal on every channel instance, including the anonymous principal and unverified-channel senders, whatever the grants and the channel ceiling say. Setting, changing or removing it, and replacing or deleting a capability that has one, requires `admin:roles` as well as `admin:capabilities` (`403 escalation_refused` otherwise), and the PUT warns. An `all` guard receives the guarded principal's identity token and, only if it declares `uses`, a service delegation as `svc:<name>` (that principal must exist and be active, or the guard fails per its `on_error`); it never receives user credentials (`400 mandatory_guard_user_credentials`). `kubeclaw.on_tool_call` also runs on `/mcp` capability tool calls under user-mode delegations (`turn_kind: "gateway"`).
+- **Recipe: review every reply.** PUT an `on_turn_reply` guard with `hook_config: {"kubeclaw.on_turn_reply": {"scope": "all", "on_error": "closed", "include_rich": true, "budget_secs": 10}}`, using an admin that holds `admin:roles`; every model reply of every user is then held until the guard answers: nothing streams, latency is the model time plus the guard's budget, and a down guard withholds every reply (`reply withheld: guard <name> unavailable`). Without `include_rich` the guard reviews the text only and the PUT warns that attachments and links bypass this mandatory review.
+- **What mandatory does not cover.** Service-mode `/mcp` calls (a capability acting as itself) are not guarded by any hook, including `all` guards. Only `on_tool_call` runs on `/mcp`, and a guard never guards its own calls. A mandatory (`scope: "all"`) `kubeclaw.on_turn_reply` guard reviews every model reply. It does not review capability notices (`kubeclaw/notice`): those are capability-authored, sanitised and attributed text that does not pass through `on_turn_reply`. Coordinator-authored fixed text is not reviewed. `on_attachment`, `on_turn_post` and `on_task_complete` stay grant-scoped. An `all` hook set by an admin who later loses `admin:roles` stays in force. `seed-e2e-fixture` (the env-gated test-only writer, exempt from the `admin:roles` check) and direct database edits are operator-trusted: `seed-e2e-fixture` resets `hook_config` to `{}` so it can clear an `all` scope (it never sets one), and a direct database edit can clear or set it. A background task result's output file is not shown to an `all` `on_tool_result` guard. An anonymous sender reaches a guard only if an `llm_turn` quota bucket exists for the anonymous principal or the channel instance; otherwise the turn is refused before any hook runs. Disabling or retiring the service principal `svc:<capability>` makes an `all` guard that declares `uses` follow its `on_error`: an open guard is skipped (with a warning in the coordinator log, not visible to the user), a closed guard refuses every covered operation. On `/mcp` a refusing guard's name and its `user_message` reach the calling capability in the `isError` text, as the model sees them on the turn path. A stored `scope` value other than `granted` or `all` (possible only by a direct database edit; the admin API refuses it) is read as `granted`, and the coordinator logs a warning each time the manifest is loaded.
+- **Upgrade.** Register a manifest carrying `kubeclaw.on_tool_result` only after the coordinator upgrade. Behaviour change: a message refused before the model (a guard veto, a fail-closed `on_attachment`, missing audio transcription) is no longer stored.
+
+### Reply hooks
+
+A *reply hook* is a capability that serves `kubeclaw.on_turn_reply`: it sees the model's whole reply before the user does and may pass, deny or replace it. The author guide, section 5n-2, has the contract.
+
+- **Covered turns do not stream.** When a capability the principal can invoke declares the hook, the turn is covered: no `OutboundChunk` is sent (the channel shows typing, if it declared presence, until the verdict), no model text is stored until the verdict, and the reply goes out once. Latency is the model time plus the largest hook budget. The guards are snapshotted before the first token; a principal revoked mid-turn still has its reply sent to the snapshotted reply hook.
+- **Scope and binding.** As for guards: only principals that hold `invoke capability:<name>` are covered, so bind a reply guard to every principal, and install at most one redacting guard per principal: a replacement is limited to 65536 bytes (a larger one counts as a guard failure), and when two or more guards replace the same reply the reply is withheld (`reply withheld by <name>`, audited `reply_ambiguous`). With `scope: "all"` every principal's turn is covered, so the streaming consequence above applies to every user (Mandatory scope under Guard hooks).
+- **Failure policy.** `on_error` defaults to `"closed"` for this hook: a down reply guard withholds every covered reply (`reply withheld: guard <name> unavailable`). Set `"open"` to deliver the original instead.
+- **History and audit.** After a deny or a replace the turn's earlier assistant rows keep only their tool calls and the final row holds the delivered text. Each non-pass outcome writes one `guard:<capability>` row (`reply_denied`, `reply_guard_failed`, `reply_replaced`, `reply_ambiguous`).
+- **Rich output.** `hook_config.include_rich: true` sends the turn's attachments (with the bytes that fit a per-row payload budget) and consulted links as `rich`; a guard may answer `_meta["kubeclaw/drop_rich"]: true` to deliver the text without any of them (`<cap>: attachments and links withheld` when the reply had no text, audited `reply_rich_dropped`). A guard without `include_rich` leaves them unreviewed by design (author guide 5n-2).
+- **Upgrade.** Register a manifest carrying `kubeclaw.on_turn_reply` or `include_metadata` only after the coordinator upgrade. An older coordinator refuses the new hook name and key. Likewise register `include_rich` only after every coordinator replica runs this release: an older coordinator refuses the member.
+
+### Create a channel instance and its session credential
+
+A channel *type* (`registry put channel`, a manifest) says what an adapter is; a channel *instance* is one deployed
+adapter of that type. Create it with `kubeclaw-admin channel-instance put` (a desired-state `PUT`; the file's `id` is the instance id and
+its `type` names an already registered channel type; `config` is optional):
+
+```bash
+echo '{"id": "irc-main", "type": "irc"}' > /tmp/irc-main.json
+kubeclaw-admin channel-instance put --file /tmp/irc-main.json --credential-out /tmp/irc-main.cred
+```
+
+The **channel session credential** (64 hex characters) is minted **once, on create**, and printed to stdout, or written
+(mode `0600`) to `--credential-out`. It is never stored in the clear and never shown again: a later `put` of the same id
+returns no credential. Lose it and you mint a replacement with `kubeclaw-admin channel-instance rotate-credential <id>
+--credential-out ...`, which also ends the adapter's live session and makes the old credential refuse immediately. Seed it into the
+Secret the adapter mounts (the reference adapters read `KUBECLAW_CHANNEL_CREDENTIAL_FILE`). The adapter sends it as the
+`x-kubeclaw-channel-credential` metadata on `ChannelService.Session` and `History`, and as the credential on the blob
+listener (9001).
+
+**Rotate on a schedule, and use TLS.** The session credential never expires and it can also mint broker tokens through renewal, so rotate it at
+least every 90 days and after any suspected leak (`channel-instance rotate-credential`, which refuses the old value at once and ends the live session).
+The coordinator's listeners are plaintext by default: turn on listener TLS or run adapters behind a service mesh (see "Network exposure and listener
+TLS") so the credential is never sent in the clear.
+
+Two different secrets belong to an instance; do not mix them up:
+
+| | channel session credential | tunnel / broker token |
+|---|---|---|
+| Minted by | `channel-instance put` (create) or `channel-instance rotate-credential` | `channel-token mint` (`POST /admin/channel-tokens`) |
+| Authenticates the adapter to | the coordinator (gRPC 9000, blob 9001) | the broker (CONNECT tunnel, or a brokered call) |
+| Lifetime | until rotated or the instance is deleted | at most `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS` |
+| Renewal | none needed | the adapter `POST`s its session credential to `/v1/channel-token` on 9001 |
+
+The `put` response also carries `warnings` (printed by the CLI as `warning: ...` on stderr) when no role is bound to the
+instance, which is the next subsection.
+
+### Give a channel's users tool access
+
+A new channel instance can chat but its users get **no tools**, and nothing errors: a tool the turn may not call is simply
+absent from the model's tool list. A tool call is allowed only when all three of these hold:
+
+1. **A user grant.** The user the sender is linked to (or the anonymous principal, for an unlinked sender on an
+   `adapter_attested` channel) holds `invoke` on the tool, directly or through a group.
+2. **A role bound to the instance.** The instance's own ceiling is the union of the roles bound to it with `--subject-kind
+   channel_instance`. An instance with no bound role has an empty ceiling and withholds everything.
+3. **The trust cap**, for channels that cannot prove who the sender is (`verification` `none` or `adapter_attested`):
+   the install-wide role `unverified-ceiling` or `attested-ceiling` (empty by default, steps 11 and 11a), or the instance's own
+   `ceiling_role` (see "Per-instance ceiling role"). Verified schemes (`oidc_jwt`, `matrix_event`, `signed_webhook`) have no cap.
+
+The effective permission is the **intersection** of user grants, the instance's bound roles and the cap. Example, letting the
+users of an unverified IRC instance `irc-main` use `tool:web_search` (all commands need `admin:roles`; widen the cap as in step 11):
+
+```bash
+# the cap: widen unverified-ceiling (or set the instance's ceiling_role) to include the tool (step 11)
+kubeclaw-admin role put unverified-ceiling --file /tmp/unverified-ceiling.json   # {"permissions":[{"verb":"invoke","resource":"tool:web_search"}]}
+
+# the channel side: a role holding the tools this channel may ever use, bound to the instance
+echo '{"permissions": [{"verb": "invoke", "resource": "tool:web_search"}]}' > /tmp/irc-tools.json
+kubeclaw-admin role put irc-tools --file /tmp/irc-tools.json
+kubeclaw-admin binding create --role irc-tools --subject-kind channel_instance --subject irc-main
+
+# the user side: the same role (or any role holding the grant) bound to the user the sender is linked to
+kubeclaw-admin binding create --role irc-tools --subject-kind user --subject dev-user
+```
+
+If a tool is still missing, ask the audit log why. Every decision is recorded, and a deny's `reason` names which of the three
+parts refused (`principal has no grant ...`, `channel ceiling does not permit ...`, or the trust-cap reason naming
+`unverified-ceiling`/`attested-ceiling`/your `ceiling_role`):
+
+```bash
+kubeclaw-admin audit authz --user dev-user --verdict deny --resource tool:web_search --since 2026-10-01T00:00:00Z
+```
+
+(`--user`, `--resource` and `--since` are optional filters; omit them to see every recent deny.)
+
+### Admin API keys
+
+For scripts and CI, which cannot sit through a 1-hour session, a user can mint an **admin API key**: a long-lived,
+revocable bearer credential that authenticates as that user, with exactly that user's grants (no separate scoping).
+Migration `0042` adds the `admin_api_key` table.
+
+```bash
+kubeclaw-admin api-key create --username ci-bot --name nightly [--expires-in-secs 7776000]   # key printed ONCE, on stdout
+kubeclaw-admin api-key list   --username ci-bot                                               # metadata only
+kubeclaw-admin api-key revoke --username ci-bot --id <uuid>
+
+export KUBECLAW_ADMIN_API_KEY=kcak_...        # or --api-key; works on every kubeclaw-admin command
+curl -H "Authorization: Bearer $KUBECLAW_ADMIN_API_KEY" $KUBECLAW_ADMIN_URL/admin/roles
+```
+
+* Format `kcak_` + 32 random bytes (base64url). Only the SHA-256 is stored; the plaintext is returned once at creation
+  (`201 {id, name, prefix, key, created_at, expires_at}`) and is never logged or returned by list/get. Treat it like a
+  password. `prefix` (the first 8 characters after `kcak_`) is shown to help you recognise a key.
+* Routes: `POST/GET /admin/users/:username/api-keys`, `GET/DELETE /admin/users/:username/api-keys/:id`. `DELETE`
+  revokes (204, idempotent; the row is kept). `name` is a label, unique per user. `expires_in_secs` is optional
+  (60 s to 10 years); omitted means the key never expires -- prefer an expiry.
+* Who may manage keys: the user themself (session or key), or a holder of `admin:users`. A key therefore cannot mint
+  a key for another user unless its owner holds `admin:users`; and minting a key for someone else is an impersonation
+  path, so the actor must already hold every grant the target holds (403 otherwise), as for `set-password`.
+  Only human users can own keys.
+* A key is refused (401 `unauthorized`, the same body as any bad token) when unknown, revoked, expired, or when its owner is
+  disabled. Unlike a session, it works again if the owner is re-enabled and the key has not been revoked. Revoke keys
+  of a departing user; deleting the user also deletes their keys.
+* `last_used_at` is updated at most once a minute per key. Key creation and revocation write `authz_audit` rows
+  (`resource` `admin:api_keys`). Failed bearer attempts are not throttled (a 256-bit key cannot be guessed) and are
+  not audited.
+* A key cannot create keys: `POST .../api-keys` authenticated by an API key is 403 `api_key_cannot_mint` (for any user,
+  including its own owner), so a leaked key cannot make itself persistent. Listing and revoking with a key are allowed;
+  create keys with a session. Malformed `kcak_` tokens are refused with 401 before any database lookup.
+* An API key is not a session: `POST /admin/logout` with one is 400.
+
+Register each tool/capability/channel manifest (digest-pinned images from
+step 1) via `kubeclaw-admin registry ...` (requires the matching
+`admin:{tools,capabilities,channels}` grant; see "Admin permissions" for the full list).
+
+A capability manifest's `image` is a provenance field: KubeClaw stores and logs it and never checks it against the pod that
+actually serves the endpoint (PROJECT-STATE risk 211). Pin by digest for your own records, and verify the deployment yourself.
+
+Per credentialled capability, mint its workload token offline against the
+keyring file (this subcommand opens no database connection):
+
+```bash
+kubeclaw-coordinator mint-workload-token \
+  --keyring-path /tmp/keyring.json \
+  --workload <capability-name> \
+  --principal <capability-name> \
+  --credential <catalog-entry-id> [--credential <catalog-entry-id> ...] \
+  --ttl-secs 3600
+```
+
+Seed the printed `TOKEN=...` into the Secret that capability's Deployment
+manifest expects.
+
+> **`mint-workload-token` is for legacy capabilities only.** A capability registered with `workload` (G6a) gets its broker
+> token from the exchange: grant `credential:<id>` to `svc:<capability>` instead (see "Operating externally-deployed
+> capabilities", "Third-party credentials for a workload capability (G6b)").
+
+Per channel instance that reaches a third-party system through the broker, mint its **tunnel/broker token** through the
+coordinator (this path enforces the channel type's `allowed_entries`, unlike `mint-workload-token`). This is **not** the
+channel session credential the adapter uses to authenticate to the coordinator; that one is minted when you create the
+instance (see "Create a channel instance and its session credential" above):
+
+```bash
+kubeclaw-admin channel-token mint \
+  --channel-type <type> \
+  --entry <catalog-entry-id> [--entry <catalog-entry-id> ...] \
+  --workload <instance-name> \
+  --principal <instance-name> \
+  --credential-out /tmp/channel-token.txt
+```
+
+(Omit `--entry` entirely to mint every entry the type's `allowed_entries`
+names.) Seed the token into the Secret that channel instance's manifest
+expects, the same way as `broker-signing-key`.
+
+**Lifetime and renewal.** A channel token lasts at most `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS` (default `86400`, 24 h;
+minimum `60`; anything else stops the coordinator at startup). `--ttl-secs` defaults to that maximum and a larger value is
+refused with a `400` naming `ttl_secs`, never clamped. `--workload` must be the id of an existing channel instance, and
+`--principal` is only a label (1 to 128 printable characters) that the broker logs as `principal=` in its tunnel audit lines.
+
+A running adapter renews its own token, so nobody re-mints by hand every day: it POSTs to the blob listener (port 9001)
+`/v1/channel-token` with its channel credential (`x-kubeclaw-channel-credential`, `x-kubeclaw-channel-instance`) and gets
+`{"token", "expires_at"}` for that instance only (see `docs/ADMIN-API.md` and the channel adapter guide). Renew at about 80% of the
+lifetime. Raise the maximum with the coordinator's environment (for example `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS=604800`); it is
+read at startup. Every mint and renewal writes an `authz_audit` row (`resource = channel-token:<instance>`).
+
+**Issued tokens cannot be revoked within their TTL.** The broker holds no deny list: a token that was already issued stays valid for opening new
+tunnels until it expires, even after `rotate-credential` or after the channel instance is deleted (accepted risk 58). Signing-key rotation is the
+revocation path: retire the key that signed the token (see "Keyring rotation" below). Retiring a signing key also invalidates every other live token it signed until that token is renewed. Keep `--ttl-secs` short, and rely on renewal, so the window is small.
+
+The admin REST API (every route, grant, body and error, the session lifetime, and why a browser needs a same-origin proxy)
+is documented in `docs/ADMIN-API.md`.
+
+> **`/mcp`.** The gateway's `/mcp` endpoint is served on the same listener and Service port as `/v1/messages`; it needs no extra catalog entry or NetworkPolicy. A capability only sees the capabilities its manifest's `uses.capabilities` names AND its user may use. Diagnose refusals with the author guide section 7 and `kubeclaw-admin audit authz`.
+
+### Deploying an out-of-tree adapter
+
+An adapter you build yourself (against `docs/channel-adapter-guide.md`) runs as an ordinary Deployment in the KubeClaw
+namespace. The network policies key on pod labels, so the pod must carry the right ones:
+
+- **`kubeclaw.io/workload: "true"` and `kubeclaw.io/tier: t1`**, on the **pod template** (labels on the Deployment object alone
+  do nothing). `kubeclaw-workload-egress` selects `workload=true` and allows egress to the broker (8443) and restricted DNS only,
+  and ingress from the coordinator only; `kubeclaw-workload-t1-egress` additionally selects `tier=t1` and allows the
+  coordinator's 9000 (gRPC) and 9001 (blob). **A pod without these labels is matched by no policy**, so these
+  restrictions do not apply to it at all: it keeps whatever egress the namespace otherwise allows. The coordinator's ingress
+  policy admits 9000/9001 from `workload=true` pods, or from pods carrying `kubeclaw.io/coordinator-client: "true"` instead.
+- **`automountServiceAccountToken: false`**: an adapter has no business talking to the Kubernetes API.
+- **`dnsPolicy: None` with `dnsConfig.nameservers: ["10.96.0.53"]`** (restricted DNS; use your patched IP from section 3). The
+  policy admits DNS only to `restricted-dns`, never to kube-dns, and `restricted-dns` resolves cluster names but forwards nothing.
+
+Order of operations (each step needs the one before):
+
+1. **Catalog entries first.** Add every entry the adapter will spend (for example `oidc-token`, `matrix-client`) to the catalog and
+   restart the broker (section 8).
+2. **Register the channel type**, naming those entries in `allowed_entries`:
+   `kubeclaw-admin registry put channel --file type.json`. `allowed_entries` must name entries that **exist in the current
+   catalog**; a type that names Host catalog entries (as `oidc-token` is) must set `"credential_mode": "brokered"`; minting a token for an unknown entry is refused with `400 entries unknown to the current catalog`.
+3. **Create the instance** and keep its session credential (section 12, "Create a channel instance and its session credential"):
+   `kubeclaw-admin channel-instance put --file instance.json --credential-out cred.txt`.
+4. **Mint the broker token** if the adapter spends catalog entries: `kubeclaw-admin channel-token mint --channel-type <type> --entry
+   <id> --workload <instance-id> --principal <instance-id> --credential-out token.txt`.
+5. **Create the Secret**, then apply the Deployment:
+
+   ```bash
+   kubectl create secret generic my-adapter-credentials -n kubeclaw \
+     --from-file=credential=cred.txt --from-file=token=token.txt   # omit token if the adapter spends no entries
+   ```
+
+Because replies to an Inbound are delivered to the session that sent it, reply routing no longer forces a single replica; unsolicited turns (schedules, task deliveries) still go to the most recently attached session. Run one replica of any adapter that keeps per-user state in process, with `strategy: Recreate`; the reference `channel-web` is one such adapter.
+
+A minimal Deployment (derived from `e2e/manifests/channel-web.yaml`; the environment variable names are those the reference
+adapters read, yours may differ; the image should be pinned by digest like every other image):
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: my-adapter
+  namespace: kubeclaw
+  labels: {app: my-adapter}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: my-adapter}
+  template:
+    metadata:
+      labels:
+        app: my-adapter
+        kubeclaw.io/workload: "true"
+        kubeclaw.io/tier: t1
+    spec:
+      automountServiceAccountToken: false
+      dnsPolicy: None
+      dnsConfig:
+        nameservers: ["10.96.0.53"]
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: RuntimeDefault}}   # 65532 = distroless nonroot; use your image's uid
+      containers:
+        - name: my-adapter
+          image: registry.example/my-adapter@sha256:<digest>
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          env:
+            - name: KUBECLAW_COORDINATOR_ADDR
+              value: "http://coordinator.kubeclaw.svc.cluster.local:9000"   # https:// if listener TLS is on
+            - name: KUBECLAW_CHANNEL_INSTANCE_ID
+              value: "my-adapter-1"
+            - name: KUBECLAW_CHANNEL_CREDENTIAL_FILE
+              value: /var/run/kubeclaw/secrets/credential
+            - name: KUBECLAW_BROKER_TOKEN_FILE
+              value: /var/run/kubeclaw/secrets/token
+          volumeMounts:
+            # Mount the Secret as a DIRECTORY. Never use `subPath` for a credential: kubelet does not update a subPath mount, so a
+            # rotated credential or a renewed token would never reach the running pod.
+            - {name: credentials, mountPath: /var/run/kubeclaw/secrets, readOnly: true}
+      volumes:
+        - name: credentials
+          secret: {secretName: my-adapter-credentials}
+```
+
+Mount the Secret as a directory, not with `subPath`, and point the two environment variables at the files inside it. Kubelet refreshes a
+directory mount of a Secret on its sync period, so a rotated credential or a renewed token reaches the running pod after a delay of up to about a
+minute, with no restart; an adapter that re-reads the file on each attempt (section 18 of the adapter guide) then picks it up. A `subPath` mount is never
+refreshed.
+
+The adapter reaches a catalog entry as `http://broker.kubeclaw.svc.cluster.local:8443/<entry-id>/<path>`, presenting its broker
+token (the e2e `channel-web` adapter reads it from `KUBECLAW_BROKER_TOKEN_FILE`).
+
+**Interactive channels (a web adapter that receives browser traffic).** The stock policies admit ingress to a T1 pod from the
+coordinator only. NetworkPolicies are additive, so add one more policy rather than editing the stock ones:
+`deploy/reference/interactive-channel-ingress.yaml`. Replace its two placeholders, `INGRESS_CONTROLLER_NS` (the namespace of your
+ingress controller) and `ADAPTER_PORT` (the TCP port the adapter listens on), and apply it in the KubeClaw namespace. It selects
+ingress only, so the adapter's egress stays exactly the stock set. Add a `podSelector` beside the `namespaceSelector` to narrow the source further.
+
+**Where adapter state belongs.** Keep conversation state in the coordinator (read it back with `History`; the adapter guide
+has the contract). Anything else the adapter must remember (sessions, cursors) goes on an adapter-local volume. For a `credential_mode: local` adapter that volume also holds the account's own device secret: it is account material, not a platform secret, so it may live there, but it needs a PersistentVolumeClaim, a pod `fsGroup`, encryption at rest and a backup, one replica with `strategy: Recreate`, and one live instance per account (adapter guide, "State of a `credential_mode: local` adapter"). A database or
+cache of the adapter's own is not reachable under the T1 egress policy, and the base policy is not widened for it: giving the
+adapter a route to one needs an operator-owned egress policy that deliberately weakens the T1 guarantee, which this repository does not ship.
+
+## 13. Verify
+
+```bash
+kubectl get netpol -n kubeclaw
+kubectl get pods -n kubeclaw   # broker, coordinator, postgres, restricted-dns, broker-dns all Running
+```
+
+The broker image is distroless with no shell (`gcr.io/distroless/
+static-debian12:nonroot`), so there's no `kubectl exec ... sh` to test
+resolution interactively from inside it. Instead:
+
+```bash
+# Confirms the catalog loaded and which Range entries it accepted at
+# startup (kubeclaw-broker prints one line per accepted Range):
+kubectl logs -n kubeclaw deploy/broker | grep -i 'accepted range\|listening'
+# Confirms broker-dns itself came up and is answering:
+kubectl logs -n kubeclaw deploy/broker-dns
+```
+
+A real end-to-end check needs a live catalog entry: issue a request
+through the broker for a Host entry you've registered and confirm it
+succeeds, and confirm a request for a Host entry that resolves internally
+(or any literal internal IP) is refused with `decision=denied` in the
+broker's audit log (§9 above).
+
+**The other half of the guarantee — a workload still cannot resolve an
+external name.** Everything above proves what the broker *can* do; it
+proves nothing about what a T1-T3 workload (or the coordinator) still
+*cannot* do, which is the actual property architecture spec §3.2 exists to
+guarantee, and the one most likely to silently regress (a Corefile typo, a
+NetworkPolicy edit that widens T1-T3 egress) without ever touching the
+broker's own logs. Prove it with a disposable probe pod, negative and
+positive control from the same pod (mirrors `e2e/tests/install_e2e.rs`'s
+own `a_t3_pod_cannot_resolve_upstream_example_test_but_can_resolve_the_broker`):
+
+```bash
+kubectl run install-dns-probe -n kubeclaw --rm -i --restart=Never \
+  --image=busybox:1.36 -- sh -c \
+  'echo PROBE-RAN; \
+   nslookup example.com 10.96.0.53; echo EXIT-EXTERNAL=$?; \
+   nslookup broker.kubeclaw.svc.cluster.local 10.96.0.53; echo EXIT-INTERNAL=$?'
+```
+
+Querying `restricted-dns` (`10.96.0.53`, or your patched value from step 3)
+directly, the same way every T1-T3 pod's `dnsConfig.nameservers` does: the
+`example.com` lookup must fail (non-zero exit, no `Name:` answer line) —
+`restricted-dns`'s Corefile has no `forward` clause at all — while the
+`broker.kubeclaw.svc.cluster.local` lookup from the *same* pod, *same*
+invocation, must succeed (its `kubernetes` plugin still answers
+cluster-internal names). If the external lookup instead succeeds, treat it
+as a hard failure: it means a workload pod has an exfiltration path this
+milestone's entire DNS-tier design exists to close.
+
+### Verifying the network policy
+
+Section 13's DNS probe checks one property. `deploy/reference/netpol-probe.yaml` checks what a T1 pod (labels
+`kubeclaw.io/workload=true`, `kubeclaw.io/tier=t1`) can and cannot reach, from inside the cluster, in two phases: a **control**
+pod first, then a T1 **Job**. It is not part of any kustomization.
+
+These commands create a Pod, a Job and a ConfigMap in `$NS` (all removed by the last line); nothing else in the cluster is changed.
+
+```bash
+NS=kubeclaw; F=deploy/reference/netpol-probe.yaml
+kubectl -n $NS apply -f $F -l kubeclaw.io/probe=control
+kubectl -n $NS wait --for=jsonpath='{.status.phase}'=Succeeded pod/kubeclaw-netpol-probe-control --timeout=120s
+kubectl -n $NS create configmap kubeclaw-netpol-probe-control \
+  --from-literal=log="$(kubectl -n $NS logs kubeclaw-netpol-probe-control)"
+kubectl -n $NS apply -f $F -l kubeclaw.io/probe=t1
+kubectl -n $NS wait --for=condition=complete job/kubeclaw-netpol-probe --timeout=300s
+kubectl -n $NS logs job/kubeclaw-netpol-probe
+kubectl -n $NS delete -f $F; kubectl -n $NS delete configmap kubeclaw-netpol-probe-control
+```
+
+If a control fails, the pod ends `Failed` and the `wait` times out: still create the ConfigMap from its log, and the probes that
+depend on it report `SKIP`. The Job's `dnsConfig` names `10.96.0.53`; change that one line if your restricted-dns IP differs (section 3).
+
+Each probe prints `PASS`, `FAIL` or `SKIP`, then a `SUMMARY` line; the Job exits non-zero on any `FAIL`. A `SKIP` is not a pass.
+Expected results:
+
+| Probe | Expected | What it shows |
+|---|---|---|
+| `broker-8443` | allowed | T1 reaches the broker |
+| `restricted-dns` | allowed | the pod's own nameserver resolves the broker's cluster name |
+| `coordinator-9000`, `coordinator-9001` | allowed | gRPC and blob (the Job carries `kubeclaw.io/workload`, which the coordinator's ingress policy admits) |
+| `denied-unlabelled-coordinator-9000`, `-9001` | denied | run by the control pod, which carries neither `kubeclaw.io/workload` nor `kubeclaw.io/coordinator-client`; reported only if the same pod reached 9002 |
+| `coordinator-9002` | denied | the admin API (control: `control-coordinator-9002`) |
+| `postgres-5432` | denied | the database (gated on `control-coordinator-9002`: the coordinator only listens once its migrations ran against postgres; there is no `control-postgres-5432` since `postgres-ingress` admits only the coordinator and `kubeclaw.io/postgres-client` pods) |
+| `denied-unlabelled-postgres-5432` | denied | run by the control pod: an unlabelled pod is refused by `postgres-ingress` |
+| `external-ip` | denied | `1.1.1.1:443` (control: `control-external-ip`) |
+| `internet` | denied | an HTTPS request to `example.com` pinned to `1.1.1.1` (egress, not name resolution) |
+| `kube-dns` | denied | the cluster DNS address (control: `control-kube-dns`) |
+| `coordinator-9003`, `broker-8444` | denied | the gateway and the broker's internal write port (no control: only the broker, or the coordinator, are admitted there) |
+
+The probe above tests a workload pod. The public clause is the broker's own egress: with `broker-egress-public` applied, request a host you listed through the broker with a token for the entry and look for `kind=public ... decision=allowed` in `kubectl logs deploy/broker`. Without the policy the same request logs `decision=error` (the network layer refuses the connection), and a name that resolves into your `except` list must still log `decision=denied`.
+
+**Why the control pod matters.** A "denied" result is only evidence if the same target is reachable to a pod that no policy
+restricts. Without that, a target that is merely down, or a mistyped host name, looks exactly like a successful denial and the probe
+passes vacuously. The control pod carries neither workload label, runs the same reachability checks first, and writes the result
+to the ConfigMap; the Job reports a denial as `PASS` only when its control `PASS`ed, otherwise `SKIP`. The control also carries
+`kubeclaw.io/admin-client: "true"`, because the coordinator's ingress policy admits only such pods to 9002; it therefore proves
+"the target is up and an unrestricted pod reaches it", not "no ingress policy applies". `control-external-ip` prints `SKIP`
+instead of `FAIL` on an egress-filtered cluster with no internet.
+
+## Operator tools
+
+The images you push in step 1 carry only the service binaries (both are distroless, entrypoint `kubeclaw-broker` or
+`kubeclaw-coordinator`, no shell): the admin and database tools are not in them.
+
+- **Keyring.** `init-keyring` is a subcommand of the broker image. It writes the file mode `0400`, owned by the image's
+  non-root user (uid 65532), so run it into a directory that user can write and read the result with `sudo` or `chown` it:
+
+  ```bash
+  mkdir -p /tmp/keyring-out && chmod 777 /tmp/keyring-out
+  docker run --rm -v /tmp/keyring-out:/out REGISTRY/kubeclaw-broker:TAG init-keyring /out/keyring.json
+  # wrote a fresh keyring (active kid "k1") to /out/keyring.json
+  sudo chown "$USER" /tmp/keyring-out/keyring.json   # then step 6's `kubectl create secret ... --from-file=keyring.json=...`
+  # after creating the Secret: shred -u /tmp/keyring-out/keyring.json && rmdir /tmp/keyring-out
+  ```
+
+- **`kubeclaw-admin` and `kubeclaw-store`** are built from a checkout of this repository (Rust toolchain required):
+
+  ```bash
+  cargo build --release -p kubeclaw-coordinator --bin kubeclaw-admin -p kubeclaw-store --bin kubeclaw-store
+  # binaries: target/release/kubeclaw-admin, target/release/kubeclaw-store
+  ```
+
+  Use them against `kubectl port-forward`: the admin API on 9002 (`kubectl port-forward -n kubeclaw svc/coordinator 9002:9002`,
+  then `KUBECLAW_ADMIN_URL=http://127.0.0.1:9002`) and Postgres for `kubeclaw-store seed` (`svc/postgres 5432:5432`, step 10). A
+  port-forward goes through the kubelet and is not subject to NetworkPolicy, so the `kubeclaw.io/admin-client` label is not needed.
+- **From a pod instead** (you must build your own image containing those binaries): `kubectl run` needs the label
+  `kubeclaw.io/admin-client=true` for the admin API and `kubeclaw.io/postgres-client=true` for the database (`postgres-ingress`
+  refuses an unlabelled pod on 5432), and `kubeclaw-store` needs `DATABASE_URL` from the `postgres-credentials`
+  Secret (key `database-url`), which the `--overrides` carries:
+
+  ```bash
+  kubectl run kc-tools -n kubeclaw --rm -it --restart=Never --labels=kubeclaw.io/admin-client=true,kubeclaw.io/postgres-client=true \
+    --image=REGISTRY/kc-tools:TAG --overrides='{"spec":{"containers":[{"name":"kc-tools","image":"REGISTRY/kc-tools:TAG",
+    "stdin":true,"tty":true,"command":["sh"],"env":[
+    {"name":"DATABASE_URL","valueFrom":{"secretKeyRef":{"name":"postgres-credentials","key":"database-url"}}},
+    {"name":"KUBECLAW_ADMIN_URL","value":"http://coordinator.kubeclaw.svc.cluster.local:9002"}]}]}}'
+  ```
+
+  There is no tools image or release entry yet; shipping one is open follow-up work.
+
+### Logs
+
+The per-turn log lines (`turn started`, `turn finished`, their fields and the refusal case) are described under "Operating turn control (G5a)", bullet "Turn logging (#71)".
+
+## Network exposure and listener TLS
+
+**The coordinator's listeners are plaintext by default.** 9000 (gRPC channel sessions), 9001 (blob upload and channel-token
+renewal) and 9002 (admin REST) carry admin passwords, session and API-key bearer tokens, channel credentials and ID
+tokens. The channel session credential on 9000 and 9001 never expires, so on a shared cluster use listener TLS or a mesh for it, and rotate it on a schedule (section 12). Nothing encrypts them unless you do one of the following (use at least one on a shared cluster):
+
+1. **NetworkPolicy (shipped).** `coordinator-gateway-ingress` (`deploy/base/coordinator.yaml`) admits 9000 and 9001 only from
+   pods **in the same namespace** labelled `kubeclaw.io/workload: "true"` (every channel adapter, capability and tool Job
+   already carries it) or `kubeclaw.io/coordinator-client: "true"` (the opt-in for a client that is neither),
+   **9002 only from pods labelled `kubeclaw.io/admin-client: "true"` in the same namespace**, and 9003 only from the broker. A pod without the label cannot open a connection to 9002. This needs a CNI that enforces NetworkPolicy
+   (the e2e cluster runs Cilium). Label an in-cluster admin client like this:
+
+   ```yaml
+   metadata:
+     labels:
+       kubeclaw.io/admin-client: "true"
+   ```
+
+   The shipped policies need no matching egress rule: the egress policies select only `kubeclaw.io/workload` pods (and
+   the coordinator, broker and database), so an admin client pod that carries none of those labels has unrestricted
+   egress. If your own namespace has a default-deny egress policy, give the admin-client pods an egress rule to
+   `app: coordinator` on TCP 9002 (and cluster DNS). `kubectl port-forward` reaches the pod through the kubelet, is not
+   subject to NetworkPolicy, and keeps working for operators. Anyone who can create a pod in the namespace can label it,
+   so keep pod-create permission in this namespace narrow.
+
+   **Third-party adapters (9000/9001).** An adapter that does not carry `kubeclaw.io/workload: "true"` (see "Deploying an
+   out-of-tree adapter") must carry `kubeclaw.io/coordinator-client: "true"` on its pod template, or the coordinator refuses its
+   connections; this is a change from earlier builds, which admitted any pod. An adapter running in **another namespace** is not
+   matched by either peer (a bare `podSelector` never crosses namespaces): add a peer to the 9000/9001 rule of
+   `coordinator-gateway-ingress`, for example
+
+   ```yaml
+   - from:
+       - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: my-adapters}}
+         podSelector: {matchLabels: {kubeclaw.io/coordinator-client: "true"}}
+     ports: [{protocol: TCP, port: 9000}, {protocol: TCP, port: 9001}]
+   ```
+
+   (as a kustomize patch on your overlay, not an edit of `deploy/base`). The platform database has its own policy,
+   `postgres-ingress`: 5432 is admitted only from `app: coordinator` and from same-namespace pods labelled
+   `kubeclaw.io/postgres-client: "true"` (the label an operator or seed pod needs; a port-forward needs none). Its image is pinned by the multi-arch **index** digest
+   (`postgres:16-alpine@sha256:...` in `deploy/base/postgres.yaml`); an air-gapped registry must mirror that exact digest. The
+   pod now starts as uid 70, not root, so on a storage class that ignores `fsGroup` (NFS, hostPath) a fresh PGDATA on a
+   root-owned volume fails to initialise: chown the volume to 70:70 first.
+2. **Service-mesh mTLS** (Istio, Linkerd, Cilium mutual auth): encrypts every pod-to-pod hop with no KubeClaw change.
+3. **Listener TLS (built in, optional).** Set both of these on the coordinator Deployment (mount the files from a Secret
+   yourself, readable by uid 65532):
+
+   | Variable | Meaning |
+   |---|---|
+   | `KUBECLAW_LISTENER_TLS_CERT_FILE` | PEM certificate chain served on 9000, 9001 and 9002 |
+   | `KUBECLAW_LISTENER_TLS_KEY_FILE` | PEM private key for it |
+
+   **Both or neither**: setting only one stops the coordinator at startup with an error, as does an unreadable file, a
+   file without a certificate or key, or a key that does not match the certificate. Unset (the default) the listeners
+   stay plaintext and the startup log says so. With TLS on, plaintext clients are refused (the handshake fails). The
+   gateway listener (9003) is not covered: it carries only broker-to-coordinator traffic inside the namespace.
+   Clients then use `https://` for the admin API (`KUBECLAW_ADMIN_URL=https://...`); `kubeclaw-admin` trusts the
+   built-in web roots, and a private CA is added with `KUBECLAW_ADMIN_CA_FILE=/path/ca.pem` (or `--ca-file`). **The reference channel adapters dial the coordinator in plaintext
+   (`http://` addresses only) and cannot yet trust a private CA**, so with listener TLS on, run adapters behind a mesh
+   or a TLS-terminating sidecar, or use an adapter of your own built on a gRPC client with TLS; adding `https://` and
+   a CA-file option to the reference adapters is tracked as follow-up work.
+
+   If you enable listener TLS, the only probe change is `scheme: HTTPS` on all three coordinator probes: startup, readiness
+   and liveness (kubelet does not verify the serving certificate). Patch, for example:
+
+   ```bash
+   kubectl -n kubeclaw patch deployment coordinator --type json -p '[
+     {"op":"add","path":"/spec/template/spec/containers/0/startupProbe/httpGet/scheme","value":"HTTPS"},
+     {"op":"add","path":"/spec/template/spec/containers/0/readinessProbe/httpGet/scheme","value":"HTTPS"},
+     {"op":"add","path":"/spec/template/spec/containers/0/livenessProbe/httpGet/scheme","value":"HTTPS"}]'
+   ```
+
+### Health endpoints
+
+| Where | Probe |
+|---|---|
+| Coordinator 9002 (admin), 9001 (blob) | `GET /healthz` returns 200 `ok`, no authentication |
+| Coordinator 9003 (gateway) | `GET /healthz` (unchanged) |
+| Coordinator 9000 (gRPC) | the standard `grpc.health.v1.Health/Check`, `SERVING` once the coordinator is up |
+| Broker 8443 | `GET /healthz` returns 200 `ok`, no authentication (served ahead of the proxy fallback) |
+
+`deploy/base` now uses them: both coordinator probes are `httpGet` `/healthz` on 9001 and the broker's are `httpGet`
+`/healthz` on 8443 (no Kubernetes version beyond 1.22 is needed). The gRPC health service on 9000 is for clients that want it.
+The 9002 (admin) and 9001 endpoints are the same handler. The endpoints report that the process is serving, not the state of Postgres or
+the broker.
+
+## Upgrade notes: verifier ordering, admin OIDC and the startup probe
+
+- **Configure a verifier before registering instances that need it.** A channel-instance `PUT` for a type whose
+  `verification` is `oidc_jwt`, `matrix_event` or `signed_webhook` is refused with `400` and code `verifier_not_configured`
+  (field `verification`) when the coordinator has no verifier for that scheme: `oidc_jwt` needs `KUBECLAW_OIDC_ISSUER`,
+  `KUBECLAW_OIDC_AUDIENCE` and `KUBECLAW_BROKER_OIDC_JWKS_URL` (or an `oidc` override on the instance), `matrix_event` needs
+  `KUBECLAW_BROKER_MATRIX_VERIFY_URL`, `signed_webhook` needs `KUBECLAW_BROKER_VERIFY_BASE_URL`. Order a fresh install as: set the
+  variables, restart the coordinator, register the instance. Instances that already exist on an install that lacks the verifier
+  are not removed; their messages keep failing closed with `identity_unavailable`. At startup the coordinator logs one `info`
+  line per verifier, so a missing one is visible without registering anything:
+  `channel OIDC verification: configured` or `channel OIDC verification: not configured (set KUBECLAW_OIDC_ISSUER, ...)`, and the
+  same for `matrix_event` and `signed_webhook`.
+- **Admin OIDC login that is off answers `501`.** `POST /authenticate` with `{"type":"oidc",...}` on a coordinator without
+  `KUBECLAW_ADMIN_OIDC_AUDIENCE` returns `501` with code `admin_oidc_disabled`, instead of a bare `401`. The check runs before the
+  login limiter, so it is neither counted as a failed login nor audited as one. The trade-off: anyone who can reach the admin
+  port can learn that admin OIDC login is disabled. The coordinator also logs this once at startup.
+- **The coordinator has a `startupProbe`.** Nothing listens on 9001 until the first-boot migrations have finished, because the
+  listeners bind after `run_migrations`; the liveness and readiness probes therefore start only after the `startupProbe`
+  (`GET /healthz` on 9001, every 5 s, 60 failures allowed) succeeds, a budget of 5 minutes so that a slow disk or a long migration is
+  not killed at about 30 seconds. With listener TLS on, add `scheme: HTTPS` to the `startupProbe` as well as to the readiness
+  and liveness probes (see "Network exposure and listener TLS").
+
+## Retention
+
+Nothing prunes conversation data. Transcripts (messages), summaries, attachment links and the attachment blobs they reference
+are kept **indefinitely** (PROJECT-STATE risk 33) until an adapter erases the conversation with `ChannelService.DeleteConversation`
+(see the channel adapter guide, "Deleting a conversation"), an operator erases it (below), or you delete the channel instance.
+
+**Conversation ownership.** On an `oidc_jwt` channel the coordinator records the verified user who creates a (non-room)
+conversation as its owner and refuses any other user with `conversation_not_owned`. This protects only conversations created after
+the upgrade: conversations that already existed have no owner and stay shared until you bind them. List them with
+`kubeclaw-admin conversation ls --unowned` (add `--instance <id>` or `--ref <ref>` to narrow), bind one with
+`kubeclaw-admin conversation set-owner <id> <username>` (only a conversation with no owner; there is no transfer), or erase one with
+`kubeclaw-admin conversation rm <id>`. `conversation ls` also takes `--owner <username>`, and `conversation get <id>` shows one. All need the grant
+`admin:conversations`: Read for `ls` and `get`, Admin for `rm` and `set-owner`.
+
+**Erasing a person.** `kubeclaw-admin user erase <username>` (needs `admin:users` Admin, and the user must already be disabled with
+`kubeclaw-admin user disable`; you cannot erase yourself, the anonymous principal or a service principal) cancels the user's running
+and queued turns and running tasks, then erases:
+
+- every conversation the user owns: transcript, summaries, attachment links, the text capabilities retained for attachments, blobs no one else references, and conversation-derived
+  text on tasks and schedules (the same erase as `DeleteConversation`);
+- the user's schedules, the content of the user's tasks (the rows are kept as shells; the progress note is erased with the task content), API keys, link codes, quota buckets, group
+  memberships and role bindings;
+- the user's per-user services, secret metadata and secret values in the backend;
+- the account's email address and password hash;
+- `message.native_identity` labels that match the user's linked identities (equality with the linked subjects; the label is
+  adapter-asserted).
+
+The erase keeps the account as a disabled tombstone, together with its identity rows, so the erased person's next sign-in resolves to
+the tombstone and is refused rather than provisioned afresh. It is re-runnable: if an owned conversation is busy the request answers
+`409 conversation_busy`; run it again. Each accepted request writes one `authz_audit` row. What is retained, by design:
+
+- authz_audit rows are retained (they hold a UUID, the security record);
+- messages in shared-room conversations are retained (room content belongs to the room);
+- messages in conversations with no owner are retained (legacy conversations and non-`oidc_jwt` schemes); only the
+  `native_identity` label is scrubbed there. Erase or bind them with `conversation ls --unowned`;
+- the identity rows and the username, and the tombstone itself (there is no supported purge);
+- task shells (status and timings; the content is scrubbed);
+- the turn already in flight when the erase starts is cancelled, but a delegation token it holds lives until that turn ends.
+
+A manual delete of the user row bypasses the erase path: it cascades to the conversations the user owns, but there is no turn-slot or
+in-flight turn cancel, and the blobs are reclaimed by the unreferenced-blob sweep rather than in the same transaction. Use
+`user erase`.
+
+The erase reaches KubeClaw's own data only. A capability that declares the principal-lifecycle hooks is told that a user was disabled or erased
+(`docs/capability-author-guide.md`, section 5m), but events are not retroactive: a capability that keeps per-user data (memory, an index, a workspace database)
+still needs its own retention policy or a periodic reconcile to cover users disabled or erased before it registered (section 5j).
+
+Other retention behaviour, unrelated to the erase lists above:
+
+- **Uploaded blobs that no message references** are swept after **1 hour**: each upload opportunistically deletes unreferenced blobs
+  older than that. A blob that has been attached to a message is not swept; it is removed with its conversation.
+- **Retained attachment text** (`message_attachment.retained`, written when an `on_attachment` hook that the operator opted in with `hook_config.retain` returns `_meta["kubeclaw/retain"]`) lives with the attachment binding row: conversation erase, `user erase` and message retraction delete it with the rows, and blob garbage collection never strands it. Not recalled: text already read into a tool row (a `retained_text` result) or folded into a summary, copies a capability keeps itself, and text retained under an earlier send of the same file (retracting a later send leaves it). Removing `retain`, or removing the capability, hides its text from later reads and from `list_attachments` without deleting it, and registering it again restores the reads. Group conversations share it as they share the bytes, and a read does not recheck the hook's `hook_scope` or the capability's invoke grant. Parts are matched to capabilities by name, so removing a capability and later registering a different one under the same name with retain on makes the old text readable again — erase the conversation (or retract the message) to remove it for good. At small context windows a read whose result shares its assistant message with other tool results may be shortened when the prompt is rendered (head and tail kept), and the model pages the rest with `kubeclaw/read_message`.
+- **Undeliverable task results** keep their existing behaviour (see "Operating background tasks"): there is no retention job, and
+  such rows keep their raw result until the conversation is deleted or the user is erased (`user erase` scrubs the content of all of the user's tasks, including undeliverable results).
+- The database is the only store, so its backup and disk-growth planning is yours: size the Postgres volume for unbounded growth.
+
+## Upgrading to capability composition (migration 0025)
+
+Capabilities and tool Jobs can now call the LLM (and, in cycle 2, other
+capabilities) through the coordinator's workload gateway. **The one
+behaviour-breaking change is D0: the credential check.**
+
+### What changes (read first)
+
+1. **D0 — credential check at tool dispatch (BREAKING).** Before this release
+   the coordinator checked only `tool:<name>` when a tool ran. It now also
+   checks `invoke credential:<id>` for EVERY credential the tool's manifest
+   declares, before any Job or broker token exists. A user who holds `tool:X`
+   but not `credential:<C>` now fails closed: the call returns a per-call
+   `isError` result naming the denied credential ids, and every decision
+   (allow or deny) is written to `authz_audit`. Denial starts the moment the
+   new coordinator runs, so grant first (see the checklist).
+2. **D9 — migration 0025 grants `invoke llm:messages`** to every role that
+   holds any `tool:`/`capability:` invoke (details below).
+3. `gateway_bind` defaults to `0.0.0.0:9003`; a new listener, a new catalog
+   entry and new NetworkPolicy pieces are required (existing-install
+   checklist below).
+
+### Before you upgrade
+
+Every `kubeclaw-admin` command below assumes step 12's environment
+(`KUBECLAW_ADMIN_URL` and `KUBECLAW_ADMIN_TOKEN` exported after `kubeclaw-admin
+login`); each command's `--token` flag is read from that variable.
+
+- [ ] **Find roles that would break under D0.** For every registered tool,
+  note its declared credentials (`kubeclaw-admin registry get tool --name <name>`, the
+  manifest's credential ids). For every role with `invoke tool:<name>`, the
+  role (or another role the same subjects hold) must also have `invoke
+  credential:<id>`. To list candidates from the database:
+
+  ```sql
+  SELECT r.name AS role,
+         array_agg(DISTINCT p.resource) FILTER (WHERE p.resource LIKE 'tool:%')       AS tools,
+         array_agg(DISTINCT p.resource) FILTER (WHERE p.resource LIKE 'credential:%') AS credentials
+  FROM role r JOIN role_permission p ON p.role_id = r.id AND p.verb = 'invoke'
+  GROUP BY r.name ORDER BY r.name;
+  ```
+
+  (`kubeclaw-admin role get <name>` shows the same per role.) Wildcards count:
+  `tool:*` is satisfied only by `credential:*` or the specific ids. A user's
+  authority is the union across all their roles and groups, so a role listed
+  here without credentials may be fine; treat the list as candidates.
+- [ ] **Grant the credentials first**: add `{"verb":"invoke","resource":
+  "credential:<id>"}` to the role (`kubeclaw-admin role put` is a
+  desired-state replace: `role get` first, keep every existing permission).
+- [ ] **Decide on the D9 `llm:messages` grant.** It is seeded for you (below);
+  if you do not want nested LLM spend for a role, plan to revoke it after the
+  migration, or accept it and review `uses` on every manifest.
+- [ ] **Prepare the new manifests/overlay pieces** (existing-install
+  checklist): catalog entry, `broker-egress` clause, coordinator Service and
+  container port, ingress NetworkPolicy, and any `uses` you intend to
+  declare.
+
+### Existing-install checklist (custom overlays)
+
+`deploy/base` ships all of these; an operator on a custom overlay that does
+not layer on `deploy/base` must add each. The gateway route is needed by
+capabilities AND by tool Jobs that declare `uses.llm`; without it the nested
+call cannot connect (the rest of the install is unaffected).
+
+1. **Catalog entry** `kubeclaw-gateway` in the `broker-catalog` ConfigMap
+   (copy from `deploy/base/broker.yaml`; shown for namespace `kubeclaw`):
+
+   ```json
+   { "id": "kubeclaw-gateway", "host": "coordinator.kubeclaw.svc.cluster.local", "port": 9003,
+     "scheme": "http", "position": "header",
+     "base_url_envs": { "ANTHROPIC_BASE_URL": "http://broker.kubeclaw.svc.cluster.local:8443/kubeclaw-gateway" } }
+   ```
+
+   In another namespace edit BOTH `host` and `ANTHROPIC_BASE_URL`. There is no
+   hot reload: `kubectl rollout restart deployment/broker -n <ns>`. Verify it
+   loaded (and the whole route works) with the check under "After you
+   upgrade".
+2. **`broker-egress` clause**: `to: podSelector app: coordinator` on TCP 9003
+   (`deploy/base/networkpolicy.yaml`). `broker-egress` previously admitted DNS
+   only, so without this clause the passthrough cannot connect.
+3. **Coordinator Service**: a `gateway` port 9003 -> targetPort 9003
+   (`deploy/base/coordinator.yaml`).
+4. **Coordinator container**: `containerPort: 9003` (name `gateway`) and env
+   `KUBECLAW_GATEWAY_BIND=0.0.0.0:9003`.
+5. **NetworkPolicy `coordinator-gateway-ingress`** (`deploy/base/coordinator.yaml`).
+   The coordinator previously had no ingress policy; adding any ingress policy
+   default-denies everything unlisted, so the policy admits 9000/9001
+   only from same-namespace `kubeclaw.io/workload` or `kubeclaw.io/coordinator-client` pods and admits 9003 only from `app: broker`. 9002 (the admin API) is admitted only from pods
+   labelled `kubeclaw.io/admin-client: "true"` (see "Network exposure and listener TLS").
+
+### After you upgrade
+
+- [ ] **Migration NOTICE lines.** Migrations run at coordinator startup
+  (`kubeclaw-coordinator.rs`, `run_migrations`). Each role that received the
+  D9 grant raises `D9: granted invoke llm:messages to role <name>`. The
+  **Postgres server log** is the certain place to see these lines. The
+  coordinator log may also show them as `sqlx::postgres::notice` entries, but
+  that depends on the log filter (the default filter with no `RUST_LOG` may
+  not surface them), so do not rely on it. Either way, review the result with
+  `kubeclaw-admin role get <name>`.
+- [ ] **Coordinator Ready**: `kubectl rollout status deployment/coordinator
+  -n <ns>`. Its log contains `workload gateway listening`.
+- [ ] **Gateway reachable through the broker route.** From a pod that can
+  reach the broker (a workload pod, or `kubectl run` with the right labels):
+  `curl -si -X POST http://broker.<ns>.svc.cluster.local:8443/kubeclaw-gateway/v1/messages
+  -d '{}'` must return `401` with an `authentication_error` body
+  (`no_token: a delegation token is required ...`). A broker error or timeout
+  instead means the catalog entry, `broker-egress` clause or ingress policy is
+  missing or wrong.
+- [ ] **Look for D0 denials**: `kubeclaw-admin audit authz --verdict deny
+  --since <upgrade time>`; rows whose `resource` starts `credential:` are
+  users who lost a tool. Grant the credential where intended.
+
+### Gateway bind failure
+
+If `KUBECLAW_GATEWAY_BIND` cannot be bound the coordinator aborts startup
+(it does not run without its gateway). Symptom: coordinator
+`CrashLoopBackOff`; the log shows `Error: binding workload gateway listener
+on 0.0.0.0:9003` followed by `Address already in use (os error 98)`
+(`kubeclaw-coordinator.rs`, the `TcpListener::bind` at the gateway). Remedies:
+free port 9003 (a sidecar or `hostNetwork` pod often holds it) or set
+`KUBECLAW_GATEWAY_BIND` to a free address, and point the Service
+`targetPort`, `containerPort` and the catalog entry's `port` at it.
+
+The same applies after startup: if the gateway listener later dies, the
+coordinator logs `workload gateway exited; terminating the coordinator` and
+exits non-zero, so Kubernetes restarts it.
+
+### D9 details
+
+Migration 0025 grants `invoke llm:messages` to every role that has any
+`tool:`/`capability:` invoke, logging one NOTICE per role. Operators can revoke
+it per role (`role get`, then `role put` without it). The default, empty
+`unverified-ceiling` role is not seeded, so nested LLM from `verification:
+none` channels is denied by default.
+
+- If you had **widened** `unverified-ceiling` with any `tool:`/`capability:`
+  invoke, it is seeded too, and unverified channels can now spend nested LLM
+  calls. Revoke: `kubeclaw-admin role get unverified-ceiling`, remove the
+  `llm:messages` permission, `kubeclaw-admin role put unverified-ceiling
+  --file <edited.json>`.
+
+### Operator reference
+
+1. **Service tokens (background, turn-less callers).**
+   `kubeclaw-admin capability service-token mint|rotate <capability>
+   [--ttl-secs N]` (default 30 d, max 90 d; larger is 400). The token is
+   printed once to stdout (or written to a file with `--credential-out <path>`); store it as a Secret and mount it into the capability's
+   Deployment yourself. `rotate` revokes every older token immediately;
+   `kubeclaw-admin user disable svc:<cap>` revokes without rotating (mint or
+   rotate on a disabled principal is refused with 409: enable it first). `mint` is also refused (409) for a
+   capability that declares `workload` (G6a): it obtains its token by exchange.
+   Deleting the capability retires `svc:<cap>` (epoch bump, disable, direct
+   role bindings deleted), so a re-registered capability of the same name
+   inherits neither tokens nor grants.
+2. **Grants for a service principal.** It has NO grants by default. Give it
+   what it needs as for a human, bound directly: `kubeclaw-admin role put
+   <role> --file ...` then `kubeclaw-admin binding create --role <role>
+   --subject-kind user --subject svc:<cap>`. It needs `invoke llm:messages`
+   and any `capability:<Y>` it calls. It ships with default 60/h `llm_call`,
+   `tool_invocation` and `embedding_call` buckets (ensured on every mint/rotate, never
+   overwriting values you tuned).
+3. **Gateway settings** (coordinator environment):
+
+   | Env var | Default |
+   |---|---|
+   | `KUBECLAW_GATEWAY_BIND` | `0.0.0.0:9003` |
+   | `KUBECLAW_GATEWAY_ALLOWED_MODELS` (comma list) | the coordinator's configured model |
+   | `KUBECLAW_GATEWAY_MAX_TOKENS_CAP` | 8192 |
+   | `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN` | 32 |
+   | `KUBECLAW_GATEWAY_MAX_DEPTH` | 3 |
+   | `KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM` | unset: `/v1/embeddings` answers `404 operation_not_configured` |
+   | `KUBECLAW_GATEWAY_EMBEDDINGS_PATH` | `/v1/embeddings` |
+   | `KUBECLAW_GATEWAY_EMBEDDINGS_MODELS` (comma list) | none: **required** when the upstream is set |
+   | `KUBECLAW_GATEWAY_EMBEDDINGS_MAX_RESPONSE_BYTES` | 8388608 (allowed 1024 to 16777216) |
+   | `KUBECLAW_GATEWAY_CHAT_UPSTREAM` | unset: `/v1/chat/completions` answers `404 operation_not_configured` |
+   | `KUBECLAW_GATEWAY_CHAT_PATH` | `/v1/chat/completions` |
+   | `KUBECLAW_GATEWAY_CHAT_MODELS` (comma list) | none: **required** when the upstream is set |
+   | `KUBECLAW_GATEWAY_CHAT_MAX_RESPONSE_BYTES` | 8388608 (allowed 1024 to 16777216) |
+   | `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES` | 4096 |
+
+   `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES` must be a positive integer; an invalid value
+   (0, negative, empty, non-numeric) aborts coordinator start. It bounds identity
+   token size to stay within the request header budget (~8 KiB).
+
+   Fixed (not configurable): 4 MiB request body cap, 64 in-flight requests.
+
+   **Embeddings and chat (`POST /v1/embeddings`, `POST /v1/chat/completions`).** Both are
+   OpenAI-shaped and configured the same way, in this order (the steps below name embeddings;
+   the **Chat** list after them gives the chat equivalents). Nothing is seeded and no grant
+   migration runs.
+
+   - **Catalog entry.** Add a broker catalog `Host` entry for the provider, following §8
+     ("Populate the catalog"): the `broker-catalog` ConfigMap entry, the matching `broker-egress`
+     NetworkPolicy clause for an external host (without it the broker's call is refused at the
+     network layer), a `broker-credentials` Secret that holds the key named by
+     `credential_ref.key` (§5), and a broker restart. `"position": "header"` makes the broker stamp
+     `Authorization: Bearer <key>` upstream. The entry id is lowercase letters, digits, `-` and `_`
+     (at most 63 characters), must not be `kubeclaw-gateway`, and is also the credential id the
+     coordinator mints into its own token. An entry without `credential_ref` is allowed (a local
+     provider) but logs a startup warning because every call goes out unauthenticated.
+     Example for an OpenAI-style upstream (catalog id `embeddings`):
+
+     ```json
+     { "id": "embeddings", "host": "api.openai.com", "port": 443, "scheme": "https", "position": "header",
+       "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "openai-key" } }
+     ```
+   - **Coordinator environment.** `KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM=embeddings` must equal that
+     catalog id exactly, and `KUBECLAW_GATEWAY_EMBEDDINGS_MODELS=<comma list>` is required. A bad
+     value, an id with no `Host` entry in the catalog, an empty model list, a bad `..._PATH` or
+     `..._MAX_RESPONSE_BYTES`, or any of the other three set without the upstream aborts coordinator
+     start.
+   - **Grant `invoke llm:embeddings`** to the people (and service principals) who may embed; it is
+     never on an existing role. For a human:
+
+     ```bash
+     cat > /tmp/embedders.json <<'EOF'
+     {"permissions": [{"verb": "invoke", "resource": "llm:embeddings"}]}
+     EOF
+     kubeclaw-admin role put embedders --file /tmp/embedders.json
+     kubeclaw-admin binding create --role embedders --subject-kind user --subject <username>
+     ```
+
+     For a service principal bind the role to `svc:<capability>` the same way (see item 2 above).
+     For an unverified channel add the permission to `unverified-ceiling` deliberately (§11).
+   - **Quota.** Service principals get a default 60/h `embedding_call` bucket (migration 0028
+     backfills existing ones; mint and rotate ensure it). 60/h is capacity 60 with
+     `refill_per_second` 0.01667. A named human without a bucket is **unrestricted** (anonymous is
+     denied), so provision the humans you want bounded: `kubeclaw-admin quota set --user <u>
+     --kind embedding_call --capacity N --refill-per-second R`. The quota counts calls, not tokens.
+   - **Rollout.** Roll all coordinators before registering a manifest with `uses.embeddings` (an
+     older coordinator treats it as declaring nothing).
+
+   **Chat** repeats those steps with chat names:
+
+   - **Catalog entry.** Add a `Host` entry for the chat provider as above (same `broker-catalog`
+     ConfigMap, `broker-credentials` Secret key and broker restart). The matching `broker-egress`
+     NetworkPolicy clause for an external host is required too: without it the broker's call is
+     refused at the network layer. Example for an OpenAI-style chat upstream (catalog id `chat`):
+
+     ```json
+     { "id": "chat", "host": "api.openai.com", "port": 443, "scheme": "https", "position": "header",
+       "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "openai-key" } }
+     ```
+
+     One entry id may serve both operations (the same `openai` entry, two paths): then set both
+     `..._UPSTREAM` variables to it.
+   - **Coordinator environment.** `KUBECLAW_GATEWAY_CHAT_UPSTREAM=chat` must equal the catalog id
+     and `KUBECLAW_GATEWAY_CHAT_MODELS=<comma list>` is required. A bad value, an id with no `Host`
+     entry, an empty model list, a bad `..._PATH` or `..._MAX_RESPONSE_BYTES`, or any of the other
+     three chat variables set without the upstream aborts coordinator start.
+   - **Grant `invoke llm:chat`.** It is never on an existing role and neither `llm:messages` nor
+     `llm:embeddings` opens it. For a human:
+
+     ```bash
+     cat > /tmp/chatters.json <<'EOF'
+     {"permissions": [{"verb": "invoke", "resource": "llm:chat"}]}
+     EOF
+     kubeclaw-admin role put chatters --file /tmp/chatters.json
+     kubeclaw-admin binding create --role chatters --subject-kind user --subject <username>
+     ```
+
+     For a service principal bind the role to `svc:<capability>` (item 2 above). For an unverified
+     channel widen `unverified-ceiling` deliberately (§11).
+   - **Quota.** Chat spends **`llm_call`, shared with `/v1/messages`**: no new bucket and no
+     migration. Service principals already have the default 60/h bucket (capacity 60,
+     `refill_per_second` 0.01667 = 60/3600). A named human without an `llm_call` bucket is
+     **unrestricted**, so provision the humans you want bounded: `kubeclaw-admin quota set --user <u>
+     --kind llm_call --capacity 60 --refill-per-second 0.01667` (size capacity and refill to the
+     calls per hour you will allow; the quota counts calls, not tokens, and a streamed call costs
+     one). `KUBECLAW_GATEWAY_MAX_TOKENS_CAP` bounds both `max_tokens` and `max_completion_tokens`
+     (callers must send one of them).
+   - **Rollout.** Roll all coordinators before registering a manifest with `uses.chat`.
+4. **Review `uses` at registration — granting `uses` is granting spend
+   authority.** A capability or tool that declares `uses.llm` can spend LLM
+   calls on its users' behalf, bounded by the user's `llm:messages` grant,
+   the per-turn nested-call budget and the `llm_call` quota.
+5. **Unverified channels.** A `verification: none` channel's ceiling is
+   capped by `unverified-ceiling` (§11), so nested LLM from such a channel is
+   denied until you add `invoke llm:messages` to that role. This is the
+   expected, fail-closed default.
+6. **Diagnosing denials**: see "Diagnosing a refusal" in
+   `docs/capability-author-guide.md`.
+
+Third-party authors: see `docs/capability-author-guide.md` and `docs/capability-server-guide.md`.
+
+## Environment variable reference
+
+Every `KUBECLAW_*` variable the coordinator and the broker read, taken from their parse sites
+(`crates/coordinator/src/config.rs`, `crates/coordinator/src/gateway/mod.rs`, `crates/coordinator/src/secrets/mod.rs`,
+`crates/broker/src/bin/kubeclaw-broker.rs` and the modules they call). A test (`crates/coordinator/tests/docs_env_reference.rs`)
+fails if a variable is read in the source and has no row here. "Mode" says when a variable matters: `all`, or only with
+`KUBECLAW_JOB_RUNNER=kubernetes` (the default) or `none` (see "Job runner modes" below). Values are read once at startup; a
+malformed value stops the process with an error naming the variable (there is no silent fallback to a default) unless the
+row says otherwise. The long-form sections linked from a row hold the semantics.
+
+### Coordinator
+
+| Variable | Required / default | Meaning | Mode |
+|---|---|---|---|
+| `KUBECLAW_DATABASE_URL` | **required** | Postgres DSN (it carries the password; it is redacted from debug output). Migrations run at startup. | all |
+| `KUBECLAW_CATALOG_PATH` | **required** | The broker catalog JSON, the same file the broker reads. Used to resolve a tool's credential ids to base-URL envs. | all |
+| `KUBECLAW_KEYRING_PATH` | **required** | The signing keyring JSON shared with the broker (`kubeclaw-broker init-keyring`). The coordinator mints its own workload and delegation tokens with it. | all |
+| `KUBECLAW_BROKER_ANTHROPIC_BASE_URL` | **required** | The broker's `anthropic` catalog entry, e.g. `http://broker:8443/anthropic`. It must be an `http`/`https` URL whose path ends in `/anthropic` (one trailing slash is trimmed; a query or fragment is refused). | all |
+| `KUBECLAW_JOB_RUNNER` | `kubernetes` | `kubernetes` or `none`; any other value aborts startup. See "Job runner modes". | all |
+| `KUBECLAW_NAMESPACE` | **required** with `kubernetes`; optional with `none` | The namespace the coordinator runs in and spawns tool Jobs into. | kubernetes |
+| `KUBECLAW_RESTRICTED_DNS_IP` | **required** with `kubernetes`; optional with `none` | ClusterIP of the restricted-DNS Service, pinned into every tool Job's `dnsConfig` (section 3). | kubernetes |
+| `KUBECLAW_WORKSPACE_INIT_IMAGE` | **required** with `kubernetes`; optional with `none` | The coordinator's own image reference, run as the init container that stages attachments for `needs_workspace` tools. | kubernetes |
+| `KUBECLAW_GRPC_BIND` | `0.0.0.0:9000` | Socket address of the channel gRPC service. | all |
+| `KUBECLAW_BLOB_BIND` | `0.0.0.0:9001` | Socket address of the attachment blob server. | all |
+| `KUBECLAW_ADMIN_BIND` | `0.0.0.0:9002` | Socket address of the admin REST API. | all |
+| `KUBECLAW_GATEWAY_BIND` | `0.0.0.0:9003` | Socket address of the workload gateway (reached through the broker's `kubeclaw-gateway` entry). | all |
+| `KUBECLAW_OIDC_ISSUER` | unset | `iss` an OIDC ID token must carry. The three OIDC variables are a group: an OIDC verifier is wired only when `KUBECLAW_OIDC_ISSUER`, `KUBECLAW_OIDC_AUDIENCE` and `KUBECLAW_BROKER_OIDC_JWKS_URL` are all set; otherwise OIDC credentials are refused (fail closed) and local accounts still work. | all |
+| `KUBECLAW_OIDC_CLOCK_SKEW_SECS` | `60` | Leeway, in seconds, applied to the `exp` of every OIDC ID token the coordinator verifies (channel-instance `oidc_jwt` and the admin OIDC login): a token is still accepted this long after its `exp`. `0..=300`, digits only; anything else aborts startup. A larger value lets an expired token stay usable longer; the e2e overlay sets 5 so expiry tests do not wait a minute. | all |
+| `KUBECLAW_OIDC_AUDIENCE` | unset | `aud` an OIDC ID token must carry (the web adapter's client id). Part of the OIDC group above. | all |
+| `KUBECLAW_BROKER_OIDC_JWKS_URL` | unset | Full broker-fronted URL of the IdP's JWKS (a passthrough catalog entry; the coordinator has no internet egress). Part of the OIDC group above. | all |
+| `KUBECLAW_BROKER_MATRIX_VERIFY_URL` | unset | Broker-fronted URL of the `matrix-verify` catalog entry. Unset: a channel manifest declaring `matrix_event` verification is refused. | all |
+| `KUBECLAW_ADMIN_OIDC_AUDIENCE` | unset | The `aud` an admin OIDC ID token must carry; setting it is what enables admin OIDC login (unset: `credentials.type = oidc` is refused, with no fallback to the channel verifier). Startup aborts if it equals `KUBECLAW_OIDC_AUDIENCE`; a channel-instance `oidc` override with this audience is refused. See "Admin OIDC login and per-channel OIDC". | all |
+| `KUBECLAW_ADMIN_OIDC_ISSUER` | `KUBECLAW_OIDC_ISSUER` | `iss` an admin ID token must carry. With `KUBECLAW_ADMIN_OIDC_AUDIENCE` set and neither this nor `KUBECLAW_OIDC_ISSUER` set, startup aborts. | all |
+| `KUBECLAW_ADMIN_OIDC_JWKS_URL` | `KUBECLAW_BROKER_OIDC_JWKS_URL` | Broker-fronted JWKS URL for admin ID tokens. With `KUBECLAW_ADMIN_OIDC_AUDIENCE` set and neither this nor `KUBECLAW_BROKER_OIDC_JWKS_URL` set, startup aborts. | all |
+| `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS` | `86400` | Longest lifetime of a channel tunnel/broker token, for both `POST /admin/channel-tokens` and renewal on `POST /v1/channel-token`. Digits only, `60..=4294967295`; anything else aborts startup. | all |
+| `KUBECLAW_LISTENER_TLS_CERT_FILE` | unset | PEM certificate chain served on the gRPC (9000), blob (9001) and admin (9002) listeners. Set together with `KUBECLAW_LISTENER_TLS_KEY_FILE` or not at all (one alone aborts startup). Unset: plaintext. See "Network exposure and listener TLS". | all |
+| `KUBECLAW_LISTENER_TLS_KEY_FILE` | unset | PEM private key matching `KUBECLAW_LISTENER_TLS_CERT_FILE`. Both or neither. | all |
+| `KUBECLAW_BROKER_VERIFY_BASE_URL` | unset | The broker's bare origin, used for `signed_webhook` verification (`/verify/{entry_id}`). Unset: a manifest declaring `signed_webhook` is refused. | all |
+| `KUBECLAW_BROKER_INTERNAL_URL` | `http://broker:8444` | Where the coordinator writes managed secrets: an `http(s)` origin, no path, query or fragment. The production overlay rewrites it to `broker.<overlay namespace>.svc.cluster.local:8444`; set it yourself only when you do not build on that overlay (see "Operating secret backends and dynamic services"). | all |
+| `KUBECLAW_SECRET_BACKEND` | `file` | `file`, `kubernetes` or `vault`; set identically on the broker. An unknown or empty value is a startup error. | all |
+| `KUBECLAW_VAULT_KV_MOUNT` | **required** when the backend is `vault` | KV v2 mount name (must match the broker's). | all |
+| `KUBECLAW_VAULT_PREFIX` | **required** when the backend is `vault` | Managed area under the mount (must match the broker's). | all |
+| `KUBECLAW_SERVICE_POLICY_PATH` | unset | The boundary policy file; unset means user-added services are disabled. | all |
+| `KUBECLAW_TURN_MAX_SECONDS` | `3600` | Wall-clock bound of one turn, `1..=604800`, digits only ("Operating turn control (G5a)"). | all |
+| `KUBECLAW_CONTEXT_WINDOW_TOKENS` | `200000` | Model context window the compaction trigger works from; minimum `64000`. | all |
+| `KUBECLAW_MAX_OUTPUT_TOKENS` | `4096` | Output limit per model call on a turn; minimum `256`, maximum the smaller of `128000` and a quarter of `KUBECLAW_CONTEXT_WINDOW_TOKENS`; anything else stops the coordinator at startup. The summary call and the gateway caps are separate. | all |
+| `KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES` | `5242880` | Opt-in large attachment tier: bodies above 5 MiB are accepted up to this many bytes (range `5242880..=67108864`; unset or `5242880` keeps the tier off). See "Large attachments". | all |
+| `KUBECLAW_DEFAULT_SYSTEM_PROMPT` | unset | System prompt sent on channel instances that have none of their own (precedence: instance prompt, else the deployment default, else none). Blank counts as unset; at most `32768` bytes, longer stops the coordinator at startup (it is never truncated). See "Operator system prompt". | all |
+| `KUBECLAW_MODEL` | `claude-3-5-sonnet-fake` | The model name sent on turns, and the default gateway allow-list. Set this to a real model name in production. | all |
+| `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES` | `4096` | Byte budget of one encoded identity token; positive integer. | all |
+| `KUBECLAW_CAPABILITY_CA_BUNDLE` | unset | PEM file of extra CA roots for `https` capability endpoints (built-in roots stay enabled). Unreadable or empty is an error. | all |
+| `KUBECLAW_GATEWAY_ALLOWED_MODELS` | the turn model | Comma list of models the gateway's `/v1/messages` accepts. | all |
+| `KUBECLAW_GATEWAY_MAX_TOKENS_CAP` | `8192` | Upper bound on `max_tokens` per gateway call; positive integer. | all |
+| `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN` | `32` | Nested gateway calls one turn may make. | all |
+| `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK` | `256` | Nested gateway calls one background task may make. | all |
+| `KUBECLAW_GATEWAY_MAX_DEPTH` | `3` | Maximum delegation depth. | all |
+| `KUBECLAW_GATEWAY_CHAT_UPSTREAM` | unset | Catalog id of the chat upstream; unset leaves `/v1/chat/completions` answering `404 operation_not_configured`. Setting any `CHAT_*` variable without it is a startup error. | all |
+| `KUBECLAW_GATEWAY_CHAT_PATH` | `/v1/chat/completions` | Upstream path. | all |
+| `KUBECLAW_GATEWAY_CHAT_MODELS` | **required** when the upstream is set | Comma list of models the chat operation allows. | all |
+| `KUBECLAW_GATEWAY_CHAT_MAX_RESPONSE_BYTES` | `8388608` | Cap on a buffered chat reply (allowed `1024` to `16777216`). | all |
+| `KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM` | unset | Catalog id of the embeddings upstream; unset leaves `/v1/embeddings` answering `404 operation_not_configured`. | all |
+| `KUBECLAW_GATEWAY_EMBEDDINGS_PATH` | `/v1/embeddings` | Upstream path. | all |
+| `KUBECLAW_GATEWAY_EMBEDDINGS_MODELS` | **required** when the upstream is set | Comma list of models the embeddings operation allows. | all |
+| `KUBECLAW_GATEWAY_EMBEDDINGS_MAX_RESPONSE_BYTES` | `8388608` | Cap on a buffered embeddings reply (allowed `1024` to `16777216`). | all |
+| `KUBECLAW_APPROVAL_TIMEOUT_SECONDS` | `120` | How long a tool call waits for the user's `/approve` or `/deny` (tools flagged `requires_approval`, capability tools in `approval_tools`), `10..=3600`, digits only; anything else aborts startup. Read once at startup. | all |
+| `KUBECLAW_APPROVAL_MAX_ARGS_BYTES` | `4000` | The largest canonical arguments, in UTF-8 bytes, an approval prompt shows (1000 to 32768); a gated call over it is refused without a prompt. Raise it for gated tools with long arguments (an email body); keep it below what your channels deliver in one message. A bad value aborts startup. | all |
+| `KUBECLAW_TURN_TOOL_CONCURRENCY` | `4` | Per turn: how many opted-in tool calls (registry tools with `parallel_safe`, capability tools in `parallel_tools`) of one model reply run at once, `1..=8`, digits only; `1` disables concurrency; anything else aborts startup. Turns of different users still run concurrently. | all |
+| `KUBECLAW_BACKGROUND_JOBS_MAX` | `32` | Global cap on running background Jobs, `1..=1000` ("Operating background tool Jobs (G5c)"). | all (parsed in every mode; used only with `kubernetes`) |
+| `KUBECLAW_BACKGROUND_JOB_START_SECONDS` | `300` | Start bound of a background Job, `10..=3600`. | all (parsed in every mode; used only with `kubernetes`) |
+| `KUBECLAW_BACKGROUND_JOB_MAX_SECONDS` | `86400` | Operator ceiling on a background task's deadline, `1..=604800`. | all (parsed in every mode; used only with `kubernetes`) |
+| `KUBECLAW_TASK_OUTPUT_MAX_BYTES` | `33554432` | Cap on the final output one background tool Job may upload through the gateway (`background.reporting`), `1048576..=67108864`, digits only; anything else aborts startup ("Operating background tool Jobs (G5c)"). | all (parsed in every mode; used only with `kubernetes`) |
+| `KUBECLAW_TOOL_SCRATCH_MAX_MIB` | `2048` | Operator ceiling on a tool Job's writable `/tmp` scratch, `1..=65536` MiB, digits only; anything else aborts startup. | all (parsed in every mode; used only with `kubernetes`) |
+| `KUBECLAW_TOOL_SHM_MAX_MIB` | `1024` | Operator ceiling on a tool Job's memory-backed `/dev/shm`, `1..=65536` MiB, digits only; anything else aborts startup. | all (parsed in every mode; used only with `kubernetes`) |
+| `KUBECLAW_BROKER_PROXY_URL` | unset | The broker's proxy listener, `http://<host>:<port>` (explicit port, no userinfo, path or query; anything else, including an empty value, aborts startup; leave it unset to disable). When set, tool Jobs that name a `public` or `tcp` catalog entry get `HTTPS_PROXY`, `https_proxy`, `KUBECLAW_PROXY_TOKEN` and `KUBECLAW_PROXY_HOSTPORT`. | all (used only with `kubernetes`) |
+| `KUBECLAW_EGRESS_PROFILES_PATH` | unset | Path of the ConfigMap-mounted egress profiles JSON file (see "Operating egress profiles"). Unset = no profiles. A set-but-empty value, an unreadable or invalid file, a duplicate profile name or a tool bound twice aborts startup. Read once at startup. | all (parsed in every mode; used only with `kubernetes`) |
+| `KUBECLAW_ALLOW_SEED_FIXTURE` | unset | Exactly `1` allows the test-only `kubeclaw-coordinator seed-e2e-fixture` subcommand. Never set it against a real database. | test only |
+
+**Output limit.** A reply the provider cuts off at `KUBECLAW_MAX_OUTPUT_TOKENS` ends with `[reply cut off: output limit reached]`. Every tool call of that response is dropped and not run, the turn ends, and the marker is stored in the conversation history (so the model sees it on later turns). A larger limit leaves less room before compaction: one reply must fit in the quarter of the context window left after the three-quarters trigger, which is why the maximum is a quarter of `KUBECLAW_CONTEXT_WINDOW_TOKENS`. The summary call and the gateway's own caps are separate. The value must not exceed the configured model's own maximum output tokens, or every turn fails at the provider: the coordinator cannot check this at startup.
+
+### Broker
+
+| Variable | Required / default | Meaning | Mode |
+|---|---|---|---|
+| `KUBECLAW_CATALOG_PATH` | `/etc/kubeclaw/catalog.json` | The catalog JSON (section 8). A missing or malformed file stops the broker. | all |
+| `KUBECLAW_KEYRING_PATH` | `/etc/kubeclaw/keyring.json` | The signing keyring; the broker loads it and never generates one. Overridable so it can run without root-owned paths. | all |
+| `KUBECLAW_SECRETS_DIR` | `/var/run/secrets/kubeclaw` | Directory the `file` backend reads `<credential_ref.name>/<key>` from. | all |
+| `KUBECLAW_BROKER_BIND` | `0.0.0.0:8443` | Socket address of the main listener. | all |
+| `KUBECLAW_INTERNAL_LISTEN` | `0.0.0.0:8444` | Coordinator-only write listener for managed secrets. | all |
+| `KUBECLAW_INTERNAL_RANGES` | empty | Comma list of your pod and service CIDRs (section 3). **Required** (non-empty) when the catalog has a `Range` or `public` entry, the backend is not `file`, or a boundary policy is present; the broker refuses to start without it. | all |
+| `KUBECLAW_SECRET_BACKEND` | `file` | `file`, `kubernetes` or `vault`. An unknown or empty value is a startup error. | all |
+| `KUBECLAW_SECRET_CACHE_SECONDS` | `60` | TTL cache for shared secret values; `0` disables it, more than `3600` is refused. | all |
+| `KUBECLAW_SERVICE_POLICY_PATH` | unset | The boundary policy file; unset means user-added services are disabled. | all |
+| `KUBECLAW_DYNAMIC_CA_BUNDLE` | built-in roots | Extra CA file for dynamic services (tests, private PKI). | all |
+| `KUBECLAW_VAULT_ADDR` | **required** when the backend is `vault` | Bare `scheme://host[:port]` of Vault; plain `http` only for loopback and in-cluster names. | all |
+| `KUBECLAW_VAULT_ROLE` | unset | Vault Kubernetes-auth role. Set exactly one of this and `KUBECLAW_VAULT_TOKEN_FILE`. | all |
+| `KUBECLAW_VAULT_TOKEN_FILE` | unset | Token-auth file (for example a Vault Agent sink); re-read on a 403. | all |
+| `KUBECLAW_VAULT_KV_MOUNT` | `secret` | KV v2 mount name. | all |
+| `KUBECLAW_VAULT_PREFIX` | `kubeclaw` | Managed area under the mount. | all |
+| `KUBECLAW_VAULT_CA_BUNDLE` | built-in roots | CA file for an `https` Vault; it pins trust (built-in roots are disabled when set). | all |
+| `KUBECLAW_DRAIN_DEADLINE_SECS` | `20` | Test-only: shortens the shutdown drain deadline. Clamped to at most 20; zero or unparseable falls back to 20. | test only |
+
+### Operator CLI
+
+| Variable | Required / default | Meaning | Mode |
+|---|---|---|---|
+| `KUBECLAW_ADMIN_URL` | **required** (or `--url`) | The coordinator's admin base URL for `kubeclaw-admin`, e.g. `http://127.0.0.1:9002`. | all |
+| `KUBECLAW_ADMIN_TOKEN` | **required** unless an API key is given (or `--token`) | Session token from `kubeclaw-admin login`; preferred over the flag, which leaks through `ps`. | all |
+| `KUBECLAW_ADMIN_API_KEY` | unset (or `--api-key`) | Admin API key (`kcak_...`, from `kubeclaw-admin api-key create`) used instead of a session token; same grants as its owner. Preferred over the flag, which leaks through `ps`. | all |
+| `KUBECLAW_ADMIN_CA_FILE` | unset (or `--ca-file`) | PEM file of an extra CA to trust for an `https://` admin URL (coordinator listener TLS with a private CA). Without it the built-in web roots apply. | all |
+
+### Job runner modes
+
+`kubernetes` builds a Kubernetes client (in-cluster config, or `KUBECONFIG`) and runs tools as Jobs;
+`KUBECLAW_NAMESPACE`, `KUBECLAW_RESTRICTED_DNS_IP` and `KUBECLAW_WORKSPACE_INIT_IMAGE` are required.
+
+`none` is for clusterless development (a laptop, Docker Compose, CI). The coordinator builds no Kubernetes client and
+needs no kubeconfig, and the three variables above become optional. Every tool call is refused with the tool error
+`tool execution is disabled: KUBECLAW_JOB_RUNNER=none`, which the model sees as an ordinary failed tool result, so
+conversations still work. The workload-identity exchange fails closed (every TokenReview is refused), so capabilities and
+tools cannot authenticate to the gateway. Postgres, the catalog and keyring files, and an Anthropic-shaped upstream at
+`KUBECLAW_BROKER_ANTHROPIC_BASE_URL` are still required. `reference/fake-llm` serves `/anthropic/v1/messages`, so a
+coordinator can point straight at it. The recipe below uses this mode.
+
+### Tool Job scratch
+
+Every tool Job gets a private `/tmp` emptyDir sized `min(scratch_mib, KUBECLAW_TOOL_SCRATCH_MAX_MIB)` MiB (default 256 when the manifest does not ask). The coordinator does not add an `ephemeral-storage` request, because `sizeLimit` is not a scheduler request: many Jobs at the ceiling can overcommit a node's disk, so size the ceiling to the node and let tool authors set `resources.requests.ephemeral-storage` where it matters. Overruns are enforced by kubelet eviction (10 to 70 seconds after the limit is passed). The coordinator also lists Events (`events: list` in Role `coordinator-jobs`, `deploy/base/coordinator-rbac.yaml`) to see the kubelet's `Evicted` Event; an install with its own Role must add it, and without it the coordinator logs a WARN and detects only evictions that leave the pod `Failed`. `HOME` and `TMPDIR` are reserved in a catalog entry's `base_url_envs`: the coordinator sets them to `/tmp` after every other variable, so a same-named entry is overridden. The tool author guide's "Scratch space" section (section 7) covers what the model sees on eviction, and the ENOSPC exception on clusters with `LocalStorageCapacityIsolationFSQuotaMonitoring`.
+
+### Parallel tool calls
+
+When the model asks for several tools in one reply, the calls run one after another unless the operator opted a tool in: a registry tool with `parallel_safe: true`, or a capability tool named in the capability's `parallel_tools`. A maximal run of consecutive opted-in calls runs at the same time, up to `KUBECLAW_TURN_TOOL_CONCURRENCY` (default 4, 1 to 8); any other call (a built-in, an approval-gated call, a background tool, a tool not opted in, or a registry tool whose bound egress profile requires approval or does not match its image) runs alone, after everything before it was saved and before anything after it starts. The results are saved and shown to the model in call order whatever order they finish in. When a call in a parallel segment fails, later calls of the batch that were already admitted have been charged their tool-invocation quota and had their `on_tool_call` guards run, even though they receive the failure/interrupted text instead of a result. The bound is per turn: a coordinator-wide cap on concurrent tool Jobs is a known limit, so use a ResourceQuota to bound the namespace. Register `parallel_safe` and `parallel_tools` only after every coordinator replica runs this release (migration `0064_parallel_tool_calls.sql` adds the columns; an older coordinator refuses the new fields).
+
+### Tool Job uid and shared memory
+
+A tool manifest may declare `run_as: {uid, gid}` (each `1..=2147483647`; uid 0 and gid 0 are refused) and `shm_mib`. The Job runs as that uid and gid and `fsGroup` is set to the gid, so the mode-0440 token Secret stays group-readable; nothing else in the security context changes. There is no operator restriction on uids: any non-root uid passes PSA `restricted`, and tool pods share no storage with each other, so a uid collision shares nothing. The workspace init container runs as the declared uid too.
+
+`shm_mib` becomes a memory-backed (`medium: Memory`) emptyDir at `/dev/shm`, sized `min(shm_mib, KUBECLAW_TOOL_SHM_MAX_MIB)` MiB (default 1024); a tool that declares none gets the runtime's 64 MiB. Registration stores the value as submitted and warns above the ceiling, and when `shm_mib` is set without `resources.limits.memory`.
+
+The pages are node memory, bounded per Job by `KUBECLAW_TOOL_SHM_MAX_MIB`. The worst case is the ceiling times the number of tool Jobs running at once. Background Jobs are capped by `KUBECLAW_BACKGROUND_JOBS_MAX` (default 32) and by 20 running tasks per user; foreground tool Jobs have no coordinator-wide cap; up to KUBECLAW_TURN_TOOL_CONCURRENCY Jobs of one turn run at once when the tools are parallel_safe, so the worst case is the ceiling times that number times the turns running at once (turns of different users run concurrently), and the `tool_invocation` quota is a rate, not a concurrency bound. So set a ceiling the node can afford, expect tool authors to set memory limits (registration warns when they do not), and bound the namespace with a ResourceQuota, which the platform does not enforce.
+
+### IPv6 and plain HTTP (not supported)
+
+Two limits of the broker are decisions, not gaps. The broker dials IPv4 only: a destination whose every DNS answer is IPv6 is refused (audit reason `not_ipv4`), an IPv6 literal is refused as a malformed host, and a mixed answer uses its IPv4 half. Plain HTTP is not proxied: a tool gets only `HTTPS_PROXY`, so an `http://` URL from a tool is not proxied, is dropped by the NetworkPolicy, and hangs until its own connect timeout with no clear error. Dual-stack and an absolute-form `HTTP_PROXY` interface were weighed and not built (no scenario needs them; each is a separate design).
+
+Workaround for a tool that truly needs either: an egress profile (see "Operating egress profiles") bound to that tool image, on a cluster whose NetworkPolicy allows the destination (on dual-stack, the operator's policy governs IPv6). This is a weaker posture: the traffic bypasses the broker, so there is no per-connection audit.
+
+## Running outside Kubernetes
+
+A development or test stack on one machine: no cluster, no broker, no tools. It exercises the real coordinator, the real
+admin API and channel protocol, and a reference channel adapter against a fake model. Nothing here is a production
+topology.
+
+What does **not** work without Kubernetes (`KUBECLAW_JOB_RUNNER=none`):
+
+- **Tools.** No tool Job ever runs; each tool call returns the tool error above to the model. Registering a tool still works,
+  it just cannot execute. Background tool Jobs (`KUBECLAW_BACKGROUND_*`) are likewise inert.
+- **Workload identity.** `POST /v1/service-token` (the ServiceAccount TokenReview exchange) always fails, so externally
+  deployed capabilities cannot obtain gateway tokens. The workload gateway (9003) still listens, but only a delegation the
+  coordinator mints for its own turns can call it.
+- **The broker's protections.** With the base URL pointed straight at a model server, no catalog policy, credential
+  injection, NetworkPolicy or egress filtering applies. To exercise the broker too, run `kubeclaw-broker` yourself
+  (`KUBECLAW_BROKER_BIND`, `KUBECLAW_CATALOG_PATH`, `KUBECLAW_KEYRING_PATH`, `KUBECLAW_SECRETS_DIR`, with an `anthropic`
+  catalog entry whose host is your upstream) and point `KUBECLAW_BROKER_ANTHROPIC_BASE_URL` at it.
+
+Conversations, the admin API, users, roles, bindings, channel instances, schedules and the turn loop all work.
+
+```bash
+# 1. Postgres (any 14+ instance; this one is disposable)
+docker run -d --name kc-pg -e POSTGRES_PASSWORD=dev -e POSTGRES_DB=kubeclaw -p 127.0.0.1:5432:5432 postgres:16
+export DATABASE_URL=postgres://postgres:dev@127.0.0.1:5432/kubeclaw
+# a fresh Postgres container restarts once during init: connecting too early fails with "Connection reset by peer"
+until docker exec kc-pg pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; do sleep 1; done
+
+# 2. The admin account. `seed` applies migrations first, so this works on an empty database;
+#    --if-missing makes a re-run a no-op (step 10 of the runbook has the exit codes).
+kubeclaw-store seed --admin-username admin --if-missing --admin-password-stdin <<<"dev-password"
+
+# 3. The two files the coordinator insists on. An empty catalog is valid; the keyring is generated
+#    by the broker binary (never by the coordinator) and must not be group/world readable.
+mkdir -p dev && echo '{"entries":[]}' > dev/catalog.json
+kubeclaw-broker init-keyring dev/keyring.json && chmod 0400 dev/keyring.json
+
+# 4. A model. fake-llm answers /anthropic/v1/messages with scripted replies (`DELAY_MS:<n>` in a
+#    user message holds the reply). For a real Anthropic-compatible upstream, run kubeclaw-broker
+#    instead (see above) and use its URL in step 5.
+KUBECLAW_FAKE_LLM_BIND=127.0.0.1:8080 fake-llm &
+
+# 5. The coordinator, with no Kubernetes client
+KUBECLAW_JOB_RUNNER=none \
+KUBECLAW_DATABASE_URL="$DATABASE_URL" \
+KUBECLAW_CATALOG_PATH=$PWD/dev/catalog.json \
+KUBECLAW_KEYRING_PATH=$PWD/dev/keyring.json \
+KUBECLAW_BROKER_ANTHROPIC_BASE_URL=http://127.0.0.1:8080/anthropic \
+KUBECLAW_GRPC_BIND=127.0.0.1:9000 KUBECLAW_BLOB_BIND=127.0.0.1:9001 \
+KUBECLAW_ADMIN_BIND=127.0.0.1:9002 KUBECLAW_GATEWAY_BIND=127.0.0.1:9003 \
+  kubeclaw-coordinator &
+```
+
+The coordinator is serving once port 9000 accepts connections. Then register a channel type and instance, link an identity to a user, and connect the reference HTTP adapter:
+
+```bash
+export KUBECLAW_ADMIN_URL=http://127.0.0.1:9002
+kubeclaw-admin login --username admin --password-stdin <<<"dev-password"   # prints the session token
+export KUBECLAW_ADMIN_TOKEN=<token printed above>
+
+# The type must be `http`: that is the channel_type the reference adapter sends in Register. The channel is
+# unverified ("none"); `image` is only shape-checked because no pod is ever started. `features` here mirrors the
+# adapter's defaults; the adapter's own Register is authoritative.
+cat > dev/channel-type.json <<'JSON'
+{"type": "http", "image": "registry.example/channel-http@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+ "credential_mode": "brokered", "verification": "none", "allowed_entries": [],
+ "features": {"streaming": true, "attachments": true, "threads": false, "reactions": false, "max_message_bytes": 65536}}
+JSON
+kubeclaw-admin registry put channel --file dev/channel-type.json
+
+echo '{"id": "http-dev-1", "type": "http", "config": {}}' > dev/instance.json
+kubeclaw-admin channel-instance put --file dev/instance.json --credential-out dev/channel.cred   # printed once
+
+# the user a chat turn runs as, and the channel-side name that maps to it
+kubeclaw-admin user create --username dev-user
+kubeclaw-admin link-identity --provider channel:http-dev-1 --subject me --username dev-user
+
+# the reference adapter (reference/channel-http); it connects to the coordinator over gRPC on 9000
+KUBECLAW_COORDINATOR_ADDR=http://127.0.0.1:9000 \
+KUBECLAW_CHANNEL_INSTANCE_ID=http-dev-1 \
+KUBECLAW_CHANNEL_CREDENTIAL_FILE=$PWD/dev/channel.cred \
+KUBECLAW_BLOB_BASE_URL=http://127.0.0.1:9001 \
+KUBECLAW_HTTP_BIND=127.0.0.1:8081 \
+  kubeclaw-channel-http &
+```
+
+Send a message. `user` is the `--subject` linked above; the reply streams back on the same response:
+
+```bash
+curl -s -X POST 127.0.0.1:8081/message -H 'content-type: application/json' \
+  -d '{"user":"me","conversation":"c1","text":"hello there","idempotency_key":"k1"}'
+# data: {"delta":"echo: hello there"}
+#
+# data: {"done":true,"text":"echo: hello there"}
+```
+
+A plain chat turn needs the registered type, the instance, and a linked identity: no role or binding (the `put` above prints
+`warning: no role is bound to this channel instance`, which only means its users get no *tools* yet). A `user` that is not
+linked is refused (`not permitted: this identity has no access on this channel`). Roles and bindings only matter for what a
+turn may call: a tool needs `invoke tool:<name>` bound to the user and, for an unverified channel, also to the channel
+instance as its ceiling; `llm:messages` is the workload gateway's resource, not the turn's own model call. The commands
+for those are in the runbook (step 12, "Give a channel's users tool access") and `e2e/tests/unverified_ceiling.rs`. The adapter's other endpoints are `/cancel`,
+`/unsolicited` and `/healthz`.
+
+To tear down: stop the background processes and `docker rm -f kc-pg`. To run the same stack under Docker Compose, give each
+process above its own service and replace `127.0.0.1` in the bind variables with `0.0.0.0` and in the URLs with the
+service names; the variables are identical.
+
+## Operating egress profiles
+
+By default a tool Job reaches only the broker (8443) and `restricted-dns` (53): the static `kubeclaw-workload-egress` policy, and a tool manifest cannot declare raw egress. An egress profile is the operator's explicit exception, for a tool that needs what the broker cannot carry: UDP (SNMP), ICMP, raw sockets (an nmap SYN or UDP scan), or normal DNS resolution of names outside the catalog. A profile binds specific tool images to a label, optional cluster DNS, optional ICMP echo, optional `NET_RAW` and an optional forced approval. KubeClaw never creates or edits a NetworkPolicy and the coordinator has no NetworkPolicy RBAC: you write the rule that selects the label.
+
+If your tool only needs TCP or HTTPS, use a `tcp` or `public` catalog entry first (INSTALL section 8): that traffic is broker-mediated and audited. Profiles are for what those cannot carry.
+
+Default off. With `KUBECLAW_EGRESS_PROFILES_PATH` unset, nothing in this section applies and every tool Job is exactly as before.
+
+### The file
+
+`KUBECLAW_EGRESS_PROFILES_PATH` names a ConfigMap-mounted JSON file, validated against `crates/proto/schemas/egress-profiles.schema.json`:
+
+```json
+{ "profiles": [
+  {
+    "name": "scan",
+    "tools": [{ "name": "nmap_scan", "image": "registry.example/nmap@sha256:<64 hex>" }],
+    "dns": "cluster",
+    "capabilities": ["NET_RAW"],
+    "ping": true,
+    "requires_approval": true
+  }
+] }
+```
+
+- `name` is a DNS label (1 to 63 characters). `tools` is a non-empty list of `{name, image}` bindings.
+- A profile applies to a tool call only when the registered manifest's `name` AND its `image` string are exactly equal to a binding. A tool manifest has no field to request or move a binding, so neither a tool author nor an `admin:tools` holder can grant themselves a profile.
+- `dns`: `restricted` (default) or `cluster`. `cluster` sets the pod's `dnsPolicy` to `ClusterFirst`, with no `dnsConfig`.
+- `ping` (default false) adds the pod sysctl `net.ipv4.ping_group_range` = `0 2147483647` (namespaced and Kubernetes-safe; the range covers gid 65532), so an unprivileged process can send ICMP echo.
+- `capabilities` (default empty) can list `NET_RAW`, the only supported capability: the tool container then gets `capabilities: {drop: [ALL], add: [NET_RAW]}` and `allowPrivilegeEscalation: true`. `allowPrivilegeEscalation` stays false for every other pod, including ping-only and dns-only ones.
+- `requires_approval` (default false) forces a per-call `/approve` for these tools, ORed with the manifest's own flag. A scheduled or task-result turn has no user, so it auto-denies such a call, exactly like a manifest-gated tool.
+- Never changed by a profile: the workspace init container, `runAsNonRoot`, uid/gid 65532, seccomp `RuntimeDefault`, `readOnlyRootFilesystem`, the volumes and the env.
+
+A bound pod keeps `kubeclaw.io/workload=true` (so it keeps the static policy) and gains the label `kubeclaw.io/egress-profile` (value: the profile name). NetworkPolicies are additive, so your policy adds to the static one.
+
+The coordinator fails closed at startup (and says why) when the path is set but empty, the file is unreadable or not valid JSON, it fails schema validation, a profile name is listed twice, or a tool name is bound more than once anywhere in the file (two profiles, two images, or the same pair twice). The file is read once at startup. For each binding whose image has no `@sha256:` it logs a WARN (`not digest-pinned`): a mutable tag can be repointed, and the binding then follows the new image. It also logs one INFO line per profile, and `egress_profile=<p> tool=<t> image=<i> job=<j>` for every profiled Job it spawns.
+
+### The NetworkPolicy you write
+
+Select the label and allow exactly what the profile is for. Example for a scan profile with `dns: cluster`: the kube-dns rule, plus one `ipBlock` rule in one of two forms. Every `except` entry must lie inside its `cidr`, or the API server rejects the policy. `e2e/manifests/egress-profiles.yaml` is a working policy of the same shape. All CIDRs below are placeholders: substitute yours.
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: egress-profile-scan
+  namespace: kubeclaw
+spec:
+  podSelector:
+    matchLabels:
+      kubeclaw.io/egress-profile: scan
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    # (a) PREFERRED, narrow: only the range the tool may scan.
+    - to:
+        - ipBlock:
+            cidr: 10.20.0.0/16               # PLACEHOLDER: the operator's target range
+            # If this range overlaps the cluster's pod, service or node CIDRs, list the overlapping
+            # sub-ranges here; each must lie inside the cidr above. Otherwise drop the except.
+            except:
+              - 10.20.64.0/18                # PLACEHOLDER: an overlapping pod/service/node sub-range
+    # (b) BROAD, e.g. internet-wide scanning: use INSTEAD of (a).
+    # - to:
+    #     - ipBlock:
+    #         cidr: 0.0.0.0/0
+    #         except:
+    #           - 10.244.0.0/16              # PLACEHOLDER: the cluster pod CIDR
+    #           - 10.96.0.0/12               # PLACEHOLDER: the cluster service CIDR
+    #           - 192.168.0.0/16             # PLACEHOLDER: the node range
+    #           - 169.254.0.0/16             # link-local, including cloud metadata (169.254.169.254/32)
+```
+
+An `ipBlock` that covers pod, service, node or metadata ranges bypasses the broker and reaches other workloads; with the broad form keep the whole `except` list, including `169.254.169.254/32` (here the full `169.254.0.0/16`).
+
+### NET_RAW, ping and Pod Security
+
+For `NET_RAW` the image must `setcap cap_net_raw+eip` its binary (for example `RUN setcap cap_net_raw+eip /usr/bin/nmap`) and must not live on a nosuid rootfs, which defeats file capabilities. The container's bounding set is then only `NET_RAW`, which is why `allowPrivilegeEscalation: true` is needed. Some nmap modes need capabilities beyond `NET_RAW`; those modes are unsupported. Ping needs no capability: use `ping: true` alone for an ICMP-echo-only tool.
+
+Pod Security Admission decides what a namespace may run. `ping: true` (the safe sysctl `net.ipv4.ping_group_range`) and `dns: cluster` are allowed under `baseline` and under `restricted`. `NET_RAW` is not: `baseline` only permits adding a short list of capabilities (`NET_BIND_SERVICE`, `SETUID` and similar) that does not include `NET_RAW`, and under Pod Security Admission `restricted` the `allowPrivilegeEscalation: true` it needs is rejected too. A profile with `NET_RAW` therefore needs the namespace at Pod Security Admission `privileged`, or a PSA exemption for it. KubeClaw's install sets no PSA labels today. Moving the shared namespace to `privileged` loosens the control plane's pods too; prefer a cluster where you can exempt this one workload class, and treat that as a deliberate loosening.
+
+### Updating a binding
+
+The file is loaded at startup only: edit the ConfigMap and restart the coordinator.
+
+Until then, calls from a tool whose registered image no longer equals its binding fail until the restart (or until the registration is moved back), with the image-mismatch refusal (`tool '<name>' is bound to egress profile '<profile>' but its registered image differs from the operator's binding`), before any approval prompt, task or Job.
+
+Running Jobs keep the posture they were spawned with, and in-flight Jobs run to their deadline.
+
+`PUT /admin/registry/tools/:name` for a bound name with another image is stored as submitted and returns a warning naming the profile and the bound image. A tool name can be bound to one image at a time, in one profile, so a digest rotation is a file edit plus a restart, never an overlap of the old and new image. The refusal the model sees names the tool and the profile, never the image.
+
+### Risks (read before enabling)
+
+- Traffic of a bound pod bypasses the broker: there is no per-connection audit. Correlate with your CNI flow logs.
+- `dns: cluster` reopens DNS tunnelling and lets the pod enumerate cluster Services by name.
+- Tag bindings are only as strong as the registry's tag immutability; pin a digest.
+- An `admin:tools` holder who registers the exact bound `{name, image}` pair can still change that tool's `credentials`, `resources`, `timeout_seconds` and `background.deadline_seconds`, so a profiled pod can be given more broker credentials. Bind only images whose behaviour is fully fixed by their arguments.
+- Long scans use the background Jobs (set `background.deadline_seconds` in the manifest, up to the operator cap). A tool that declares `background.reporting` can post progress notes and spill a large report; without it there is no progress channel: the user sees nothing until the task completes, the result is the completion follow-up capped by the 8 MiB log cap (`tool output too large` above that), and a deadline expiry yields no partial result. A `requires_approval` profile on a scheduled or task-result turn is auto-denied, so such a tool is not usable from a scheduled turn.
+
+## Operating schedules (migration 0027)
+
+A schedule is a deferred or recurring turn in one conversation, created by the
+model with `kubeclaw/schedule_turn`. It fires as its creator, authorized by two
+roles created with it, `schedule-invoke-<id>-user` and
+`schedule-invoke-<id>-channel_instance`, each granting `invoke schedule:<id>`.
+Cancelling deletes both roles, so any later fire fails its fire-time
+authorization. Model-side behavior is in `docs/capability-author-guide.md` §5d.
+
+Both admin verbs need `admin:schedules` (the bootstrap admin's `admin:*`
+already covers it; for a narrower role bind
+`{"verb":"admin","resource":"admin:schedules"}` with `kubeclaw-admin role put`).
+
+```bash
+kubeclaw-admin schedule list [--user <username>] [--include-cancelled] [--limit N]
+kubeclaw-admin schedule get <schedule-id>
+kubeclaw-admin schedule cancel <schedule-id>   # the `id` field of `list` output
+```
+
+- `list` prints every field (payload and failure reason untruncated), newest
+  first. `status` is `active`, `failed` (with `failed_reason`) or `cancelled`;
+  cancelled wins over failed. `next_fire_at: null` means a one-shot that has
+  already run. Cancelled schedules are hidden unless `--include-cancelled`.
+  The REST list is paginated (see "Admin API list responses"); the CLI follows
+  every page unless `--limit` caps the rows. An unknown
+  `--user` username, or an unknown schedule id on `get`/`cancel`, prints
+  `not found` on stderr (HTTP 404) and exits non-zero.
+- `cancel` is a **soft delete** and idempotent (`already_cancelled: true` in the
+  body when it was already cancelled). It deletes the schedule's two invoke
+  roles, so a fire already in flight is refused and the schedule is **not**
+  marked failed. A turn that had already started still finishes and delivers.
+  A fire that races a cancel can still spend one `schedule_fire` quota token and
+  leave one allow row in the audit log; no further occurrence fires.
+- **This is the only way to cancel a schedule whose conversation or channel no
+  longer exists** (the model can cancel only schedules of its own conversation).
+- **Deleting a channel instance.** The server returns 409 Conflict with
+  code `in_use` (the CLI prints `conflict: channel instance ... still has schedules`). Active and *failed* schedules block the
+  delete; cancelled ones do not. To unblock it:
+  1. `kubeclaw-admin schedule list --user <username>` and find the
+     schedules of that instance;
+  2. cancel each with `kubeclaw-admin schedule cancel <id>`;
+  3. retry the delete.
+  The cancelled rows stay in the database (harmless; they can never fire).
+- Cancelling refunds no quota. `schedule_create` and `schedule_fire` are
+  per-principal (and per-channel) rate-limit quota buckets (token buckets);
+  `schedule_create` is not an active-schedule count, so there is no slot to
+  return. Manage the buckets with `kubeclaw-admin quota set|list|delete` (see
+  PROJECT-STATE, "quota administration").
+- The model's tools are `kubeclaw/list_schedules` and `kubeclaw/cancel_schedule`.
+  What the model sees: at most 50 schedules of its own conversation (live
+  first, then cancelled; `truncated: true` if more), payloads clipped to 500
+  characters; an id from another conversation answers
+  `no such schedule in this conversation`.
+- To enable them, grant `invoke tool:kubeclaw/list_schedules` and
+  `tool:kubeclaw/cancel_schedule` to a user **and** the channel's ceiling like
+  any tool (an unverified channel additionally needs the `unverified-ceiling`
+  widened for each, see step 11). Existing installs do not get them
+  automatically.
+- Audit: each admin cancel logs `admin schedule cancel` naming the operator, and
+  stores `cancelled_by = 'admin:<operator-uuid>'`.
+
+## Operating turn control (G5a)
+
+Turns in one conversation run one at a time, in order; a message that arrives while the conversation
+is busy is queued (up to 8, at most 4 per sender, then `conversation_busy` for that sender); a running or queued turn can be cancelled; a
+turn that runs longer than the deadline is stopped. There is no migration. Spec:
+`docs/specs/2026-10-05-v2-turn-control.md`.
+
+- **Run exactly one coordinator replica** (`deploy/base/coordinator.yaml` keeps `replicas: 1`). The
+  ordering, the queue, the cancel registry and the per-turn pending-attachment registry are in memory; a second replica would run its own, so two
+  turns of one conversation could run at once and a cancel would only reach the replica that holds the turn.
+  Do not scale the coordinator Deployment. The Deployment also uses `strategy: Recreate` (not the default
+  rolling update, which would start the new pod before the old one stops and so run two coordinators at
+  once): an upgrade stops the old pod first, so expect a short gap in service while it restarts.
+- **`KUBECLAW_TURN_MAX_SECONDS`** (default `3600`, allowed `1` to `604800`): the wall-clock limit of one
+  turn, from when it starts running (queue wait is excluded). A stopped turn ends with `turn_timed_out`
+  and the coordinator logs `turn exceeded its deadline and was stopped` (a `warn` line with the turn id
+  and `max_seconds`). How to set it:
+  1. It is an environment variable of the `coordinator` Deployment's container. In the production
+     overlay add it with a patch; for a one-off, `kubectl -n kubeclaw set env deploy/coordinator
+     KUBECLAW_TURN_MAX_SECONDS=7200`. It is read once at startup, so changing it restarts the
+     coordinator (with `strategy: Recreate` there is a short gap while the pod restarts).
+  2. Choose a value comfortably above your slowest legitimate turn (a long tool call, a slow model),
+     and no higher: it is also the longest a stuck turn can hold its conversation. Multi-hour work is
+     not a turn (it is a background task, a later cycle).
+  3. It applies to schedule-fired turns too, and is global (one value for every conversation).
+  4. It bounds the turn itself, including `on_attachment` and `on_turn_pre`. `on_turn_post` runs after
+     the turn ends under its own budget of about 10 s, so a stopped turn holds its conversation up to
+     about 10 s past the deadline.
+  5. An invalid value (empty, non-numeric, signed, `0`, above `604800`) is not ignored: the coordinator
+     refuses to start and **crash-loops** with a message naming the variable. Check
+     `kubectl -n kubeclaw logs deploy/coordinator` after changing it.
+- **Grant `admin:turns`** for the operator verbs (the bootstrap admin's `admin:*` covers it; for a narrower
+  role bind `{"verb":"admin","resource":"admin:turns"}` with `kubeclaw-admin role put`):
+
+```bash
+kubeclaw-admin turn list                  # running and queued turns, oldest first
+kubeclaw-admin turn cancel <turn-id>      # the `turn_id` field of `list`
+```
+
+- `list` (optionally `--user <username>`) and `get <turn-id>` show `turn_id`, channel instance, conversation, `user_id` and `username`, `state`
+  (`running` or `queued`), `enqueued_at`, `started_at` and `cancelling`.
+- `cancel` stops a running turn (its channel receives `turn_cancelled`, its tool Jobs are deleted, the
+  conversation history is closed so the next turn works) or removes a queued one. A second cancel of a
+  turn that is already stopping answers `already_cancelling: true`; an unknown id is `not found`. It
+  writes an audit row (`resource turn:<id>`, `verb admin`) and logs `admin turn cancel` naming the operator.
+  **This is the recovery for a stuck conversation**, and the only way to cancel on a channel whose
+  verification scheme does not cover the CANCEL control (`matrix_event`, `signed_webhook`; `oidc_jwt` honours CANCEL after full verification, owner-scoped).
+  The route is `DELETE /admin/turns/<turn-id>`: a turn that is already past the point a cancel can win
+  (it is ending) or an unknown id answers `404` (a repeated cancel of a turn that is already stopping
+  answers `already_cancelling: true`, not 404); an id that is not a UUID answers `400`.
+- **Turn logging (#71).** At the default level the coordinator logs two `info` lines per turn: `turn started`
+  (`turn_id`, `instance_id`, `principal_id`) and `turn finished` (the same fields plus `outcome` =
+  `completed`, `failed`, `cancelled` or `refused`, and `duration_ms`). `principal_id` is the user's UUID; the
+  username, email, native identity, conversation ref and message text are never logged. A frame refused at
+  admission (`message_too_large`, `invalid_conversation_ref`, a verification failure) logs only
+  `turn finished` with `outcome="refused"` and a `refusal` code, with no principal. A successful identity
+  verification logs at `debug` (`inbound verified`: instance, scheme, principal id), visible with
+  `RUST_LOG=kubeclaw_coordinator=debug`. No log line ever carries a token or `signed_payload` content.
+- **User cancel** needs an adapter that sends `Inbound.control = CANCEL` (the reference `channel-http`
+  exposes `POST /cancel`; see `docs/channel-adapter-guide.md` section 10). It works on `none` and
+  `adapter_attested` channels and, after full token verification, on `oidc_jwt` channels (`matrix_event` and `signed_webhook` refuse it), for the same principal that owns the turn.
+- **Schedules** are serialised with the conversation's other turns and can be cancelled like them: a due
+  schedule whose conversation is busy is deferred (one `schedule fire deferred: conversation busy` log
+  line per episode, nothing consumed) and fires once the conversation is free, at most once per occurrence.
+  A cron schedule deferred across several occurrences fires once, not once per missed occurrence.
+  Cancelling a running scheduled turn does not cancel the schedule (use `kubeclaw-admin schedule cancel`).
+- A queued message is lost from memory if the coordinator restarts; the adapter's replay of unacknowledged
+  messages runs it. Adapters without replay lose it (risk 174).
+- A queued message ends `session_revoked` (no quota, no hooks) if the channel credential that sent it is
+  rotated or deleted before it gets its turn; a plain disconnect does not (it still runs, and its reply
+  is buffered for redelivery). Rotating a credential therefore discards that session's waiting messages
+  (risk 181).
+- **Shutdown and restarts.** On shutdown (a restart or upgrade) new messages are refused with `turn_error`
+  and queued ones end `turn_error`; a RUNNING turn, including a detached scheduled one, is cut when the
+  process exits with no `OutboundEnd`. Adapters replay what they never saw an End for. During the short
+  gRPC grace period (5 s) an incoming message is already refused with `turn_error`.
+- Existing installs need no change: adapters that never send `control` behave as before.
+
+## Operating background tasks (G5b)
+
+A capability that declares `uses.tasks` can report a long-running **background task** from `tools/call`; its
+completion delivers one follow-up turn into the originating conversation, and while the task runs the
+capability can make LLM calls as the original user. Migration `0029_background_tasks.sql` adds the `task` table
+(applied by the coordinator's normal migration run) and the `task_create` quota kind. Spec:
+`docs/specs/2026-10-06-v2-background-tasks.md`.
+
+### Enable background tasks for a capability: five steps
+
+1. **Declare it.** Put the capability's manifest with `uses.tasks` (capabilities only; the image must be
+   digest-pinned, see step 1 of this guide). For example `/tmp/echo.json`:
+
+   ```json
+   {"name": "echo",
+    "image": "ghcr.io/kubeclaw/echo@sha256:<64 hex digits>",
+    "endpoint": "http://capability-echo.<ns>.svc.cluster.local:8080/mcp",
+    "credentials": [], "hooks": [],
+    "uses": {"llm": true, "tasks": true}}
+   ```
+
+   Replace `<ns>` with the Service's namespace and keep the fully qualified `.svc.cluster.local` host: the coordinator's resolver has no search domains, so a short
+   name such as `capability-echo` registers fine and then fails at call time.
+
+   ```bash
+   kubeclaw-admin registry put capability --file /tmp/echo.json
+   ```
+
+2. **Mint its service token.** This also creates `svc:echo` and its default `llm_call`, `tool_invocation` and
+   `embedding_call` buckets (60 per hour, never overwriting tuned values):
+
+   ```bash
+   kubeclaw-admin capability service-token mint echo --credential-out /tmp/echo.token
+   kubectl -n <ns> create secret generic echo-service-token --from-file=token=/tmp/echo.token
+   ```
+
+   Mount the Secret into the capability's worker Deployment. The token lives 30 days by default (90 at most,
+   `--ttl-secs`); a task can live 7 days, so rotate or renew before long tasks.
+3. **Give the users the model tools** (optional): bind `invoke tool:kubeclaw/list_tasks` and
+   `tool:kubeclaw/cancel_task` in their roles.
+4. **Check the users' grants.** A task's LLM calls run as the user: they need `invoke llm:messages` (and
+   `llm:chat`, `llm:embeddings`, `capability:<Y>` as the capability uses them); `svc:echo` needs none of them
+   for tasks. Optionally provision `task_create` quotas (below).
+5. **Verify.** Ask the capability to start a task in a test conversation, then
+   `kubeclaw-admin task list --status running` shows it, and `kubeclaw-admin task get <id>` the result once
+   completed. Disabling or rotating `svc:echo`, or re-`put`ting the manifest without `uses.tasks`, stops its
+   tasks (the first two refuse outstanding task delegations at once; the last cancels its running tasks within
+   one tick).
+
+- **What a capability needs.** `uses.tasks: true` in its manifest (`kubeclaw-admin registry put capability`)
+  AND a service principal: `kubeclaw-admin capability service-token mint <capability>` (INSTALL section 12,
+  author guide section 5). A capability without an ACTIVE `svc:<capability>` cannot start tasks (its `_meta` is
+  ignored with a warning). The capability completes its tasks with that service token through the broker's
+  `kubeclaw-gateway` route (`/v1/tasks/...`); no new route or NetworkPolicy is needed (the existing broker
+  passthrough carries them; a completion body can be up to about 24 MiB).
+- **Grant the model tools.** Task listing and cancelling are model tools, authorized like every built-in: bind
+  `{"verb":"invoke","resource":"tool:kubeclaw/list_tasks"}` and `tool:kubeclaw/cancel_task` in the roles of the
+  users who should have them (and, for an unverified channel, widen `unverified-ceiling` deliberately). A user
+  without them still gets the follow-up turns; they just cannot list or cancel.
+- **Progress notes.** A capability may leave one short note on a running task (`POST /v1/tasks/<external_id>/progress`, author guide section 5g); the model sees it as `progress` and `progress_at` in `kubeclaw/list_tasks`. At most one update per task every 10 seconds, no audit row per update, kept after the task ends. A tool Job has no such route unless its tool declares `background.reporting` (tool author guide, "Reporting progress and large output"; see "Reporting Jobs" under "Operating background tool Jobs (G5c)"). The admin task views do not show it.
+- **Task groups (`kubeclaw/join_tasks`).** The model can group 2 to 20 of a conversation's background tasks so one follow-up turn delivers them all (`docs/specs/2026-10-30-v2-task-join.md`). `kubeclaw/join_tasks` is granted like `kubeclaw/list_tasks` (user AND channel, `invoke tool:kubeclaw/join_tasks`); it uses the ordinary `tool_invocation` quota and writes no join-specific audit row (the call gets the ordinary authorization audit row every built-in gets). A group waits at most 24 hours (`wait_seconds` is capped at 86400); when all members are finished or the wait is over it is delivered by one `llm_turn`. A group that cannot be delivered is given up after 24 hours from the moment the group became ready, or 50 attempts, with at most one generic notice, sent only if the conversation and channel still exist (members are marked undeliverable, an audit row each). Members still running when the wait is over deliver alone later. Requires migration `0062_task_group.sql` (table `task_group`, `task.group_id`); roll every coordinator before the model is told to call the tool (an old coordinator does not know the table). Erasing a conversation or a principal deletes its groups (the counts are logged as `task_groups_removed`).
+- **The task-mode LLM calls run as the user.** The user must hold the target grants (`invoke llm:messages`,
+  `llm:chat`, `llm:embeddings`, `capability:<Y>`), the channel's ceiling must allow them, and the capability's
+  manifest must declare them in `uses`. The service principal needs NO LLM grant for a task's calls.
+- **Quotas.** `task_create` is charged to the USER when a task starts (like `schedule_create`). No bucket is
+  seeded: a named user without one is unrestricted (the cap of 20 running tasks per user still applies);
+  an anonymous user is refused. Provision one with
+  `kubeclaw-admin quota set --user <name> --kind task_create --capacity N --refill-per-second S` (for example `--capacity 20 --refill-per-second 0.005`, 18 per hour). A task's nested
+  LLM calls spend the USER's `llm_call` (and the channel's) and are bounded by
+  `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK` (default 256, minimum 1; an environment variable of the
+  coordinator Deployment, read at startup; an invalid value refuses to start). The follow-up turn spends one
+  `llm_turn`; if that bucket is empty the delivery is deferred (backoff up to 30 minutes, a day at most, then
+  one generic notice to the channel).
+- **Operator verbs** (grant `admin:tasks`; the bootstrap admin's `admin:*` covers it; for a narrower role bind
+  `{"verb":"admin","resource":"admin:tasks"}`):
+
+```bash
+kubeclaw-admin task list [--user <username>] [--status running|completed|failed|cancelled|timed_out] [--limit N]
+kubeclaw-admin task get <task-id>      # includes the raw result while it is retained
+kubeclaw-admin task cancel <task-id>   # idempotent
+```
+
+  `list` shows, per task, the capability, the user, the conversation, `status`, `delivery` (`none`, `pending`,
+  `delivered`, `undeliverable`, `refused`), the attempts, the deadline and a 500-character result preview.
+  `cancel` stops a running task at once (its delegation tokens die, a completion is a final 409, the capability
+  is notified best-effort, three attempts); any other status is reported as it is and a pending delivery is not
+  touched. Every lifecycle event writes an `authz_audit` row with `resource = task:<id>` (system transitions — a timeout, a conversation or channel deletion, a removed capability — have no principal, shown as an empty user):
+  `kubeclaw-admin audit authz --resource task:<id>`. A capability's refusals before its task is found (probes of unknown or foreign ids, wrong token kind, undeclared `uses.tasks`, a disabled or revoked service principal) are audited under `resource = task-probe:<capability>` (never under a `task:<id>` the caller chose); the 404 of an unknown id writes at most one such row per capability per minute (an in-memory limit per coordinator replica).
+- **Stuck or lost results.** A result that cannot be delivered ends `undeliverable` (the conversation or channel
+  is gone, or a conversation stayed busy for a day: the channel got one generic notice) or `refused` (the user was
+  disabled or lost access: nobody is told); `task get` still shows the raw result for those. A task whose
+  capability was deleted, or whose manifest no longer declares `uses.tasks`, is cancelled by the coordinator within one tick (5 s) and the capability is notified.
+- **Deleting a conversation or a channel instance cancels its running tasks** (a database trigger). The task rows
+  stay (their `external_id` must stay unique for ever); `result_content` is dropped once a result is delivered.
+  There is no retention job: rows of undeliverable or refused results keep their raw result (up to 16 MiB each)
+  until the user is deleted (risk 185).
+  An adapter can now erase a conversation (`DeleteConversation`, #50): that cancels its running tasks and scrubs the
+  `description`, `result_preview`, `result_content` and `progress_note` of its tasks (the rows remain; risk 185 still holds for the shells).
+- **Run one coordinator replica** (as for turn control): the delivery worker and the conversation slots are in
+  memory. A second replica would run a second worker; the atomic delivery update prevents a double injection but
+  not interleaving with the other replica's turns (risk 189).
+- Existing installs need no change: nothing declares `uses.tasks` until an operator re-`put`s a manifest.
+
+### Task completion notifications
+
+A capability that declares `kubeclaw.on_task_complete` (or `kubeclaw/on_task_complete`) is told, from a durable outbox, when a task became
+`completed`, `failed` or `timed_out` (never on a cancelled task), even if the user is offline. KubeClaw sends nothing to the user: the notifier is
+a third-party capability (author guide section 5o). Design: `docs/specs/2026-10-28-v2-task-complete-hook.md`.
+
+- **Migration.** migration `0058_task_event_outbox.sql` creates `task_event_outbox`; no backfill (events before a capability registered are not replayed).
+  The coordinator's worker ticks every 5 seconds, takes up to 8 due rows per pass and leases each for 150 seconds.
+- **Grants.** The task's user must hold `capability:<name>` under the task channel's ceiling, like any capability call. Without it the event is
+  skipped: the audit row says `skipped:not_authorized` and nothing is sent. Each such skip also writes the policy check's ordinary `deny` row
+  (resource `capability:<name>`, no `via`), so a user without the grant adds two `authz_audit` rows per subscribing capability per finished
+  task. An alert on `verdict = 'deny'` will see these; they are expected, not an attack.
+- **Audit.** One `authz_audit` row per delivered or given-up event: `via = 'task_event'`, resource `capability:<name>`, reason
+  `task_event:<status> task=<id> event_id=<id> outcome=<delivered|gave_up:<reason>|skipped:not_authorized> attempts=<n> result_included=<bool>`,
+  followed by ` last_error=<token>` when an attempt had failed. Retries write no task_event row (the policy check still writes its usual allow row on every attempt).
+- **Retry.** A failing delivery is retried with backoff (5 s doubling, capped at 1 hour) for 24 hours after the task ended, then given up
+  (`max_age`, audited as `gave_up:max_age`). These all retry the same way and none gives up early: a failed call, a disabled user
+  (`principal_not_active`, until enabled again), an identity token that cannot be minted (`principal_unavailable`, `identity_unavailable`, `identity_too_large`) and a
+  transient internal error (`internal_error`, logged by the coordinator). A row is given up at once for `principal_erased`, `channel_missing` (the task's channel instance was
+  deleted), `capability_unregistered` (the notifier capability was deleted), `hook_not_declared` (its manifest no longer declares the hook) and `not_authorized`.
+  An erased user's pending events are deleted.
+- **What is pending.** `SELECT capability, status, attempts, last_error, next_attempt_at FROM task_event_outbox WHERE delivered_at IS NULL AND gave_up_at IS NULL ORDER BY id;`
+- **`include_result`.** A manifest `hook_config` entry `{"kubeclaw.on_task_complete": {"include_result": true}}` makes KubeClaw send the task's result
+  text (at most 16,000 characters) to that capability. Results can be sensitive, so it is off by default; turning it on is logged as
+  `admin registry hook include_result widened`. The text is held in the outbox until delivery or give-up and then deleted; deleting the conversation or erasing the user removes it earlier.
+- **Rollout.** Upgrade every coordinator before registering a manifest that declares the hook or sets `include_result`: an older coordinator's manifest schema refuses the hook name at `PUT`, and it never delivers outbox rows. Migration `0058` is not reverted by a rollback; the table is then inert.
+- Existing installs need no change: nothing is sent until an operator registers a capability that declares the hook and grants it.
+
+### Hook notices
+
+A capability hook (`kubeclaw.on_tool_result`, `kubeclaw.on_turn_post`, `kubeclaw.on_task_complete`) can tell the user something with `_meta["kubeclaw/notice"]` (author guide, section 5o-1). Operating facts:
+
+- **Limits.** At most one notice per hook per turn or task event from a capability, and at most 20 notices per user per capability per rolling hour across hooks and conversations. Both are fixed constants (`NOTICE_HOURLY_LIMIT = 20`), not configurable. The text is cut to 500 characters before the capability-name prefix.
+- **Audit.** Each queued notice writes an `authz_audit` row with resource `notice:<capability>`, verb `invoke`, verdict `allow` and reason `notice_queued`; a notice dropped by the hourly limit writes verdict `deny` and reason `notice_rate_limited`. The text is never audited, and a repeated delivery of the same event writes nothing.
+- **Delivery and retention.** Notices are rows of the `hook_notice` table (migration `0060`), sent by a worker every 10 seconds to the conversation the hook ran for, only while that channel's adapter has a live session. Rows are kept after sending (they count toward the hourly limit) and are pruned 24 hours after creation, sent or not; a notice for a deleted channel, an erased conversation or a disabled user is dropped. Delivery is at least once.
+- **Opt-ins.** A notice needs no `hook_config` key, but a capability that decides to notify from content must be registered with the matching opt-in: `include_content` for `on_tool_result`, `include_text` for `on_turn_post`, `include_result` for `on_task_complete`.
+- **Erasure.** Erasing a conversation deletes its queued notices; erasing a principal deletes theirs.
+- **Upgrade.** No manifest change is needed. Upgrade the coordinator before a capability starts returning notices; an older coordinator ignores the key.
+
+## Operating attachment handles
+
+Every attachment the model sees carries a handle (`att_` + the first 12 hex characters of the file's sha256), and tools can fetch an earlier attachment by it. Design: `docs/specs/2026-10-28-v2-attachment-handles.md`. Author-facing description: the capability author guide, section 5e.
+
+- **Migration.** migration `0057_quota_kind_attachment_fetch.sql` only widens the quota-kind CHECK constraint (no table, column or data change). Handles are derived from stored blobs, so there is no backfill.
+- **Grants.** The model-facing built-ins are `kubeclaw/read_attachment {handle}` and `kubeclaw/list_attachments {}`. A principal sees them only with `invoke` on `tool:kubeclaw/read_attachment` and `tool:kubeclaw/list_attachments`. No grant is seeded (as for `read_message`); grant them to the roles that should have them.
+- **Manifest flag.** `uses.attachments: true` on a tool or capability manifest lets it call `GET /v1/attachments/:handle` on the workload gateway. Existing registrations read as false. It needs a turn- or task-mode delegation: a service-mode token is refused with `no_conversation`. A tool Job with the flag gets `KUBECLAW_DELEGATION_TOKEN` and `KUBECLAW_GATEWAY_URL`; the latter is the `ANTHROPIC_BASE_URL` of the `kubeclaw-gateway` catalog entry (step 1 of the LLM gateway setup above, ~line 1696), so the Job cannot start without that entry.
+- **Quota.** Gateway fetches are charged to quota kind `attachment_fetch`: `kubeclaw-admin quota set --user <name> --kind attachment_fetch` with `--capacity N --refill-per-second S`. Because no bucket is seeded, a named principal is unrestricted until one is set, and the anonymous principal is refused unless a bucket exists. Service principals get no default. A refusal is `429 quota_exceeded` with `Retry-After`.
+- **Audit.** Each fetch writes an `authz_audit` row: resource `attachment:<channel_instance>:<conversation_ref>:<handle>`, verb `read`, via `capability:<n>` or `tool:<n>`, reason `message_id=` followed by the sending message's id on allow and the refusal code on deny. Query with `kubeclaw-admin audit authz --resource attachment:<channel_instance>:<conversation_ref>:<handle>`. The row is written before the bytes are returned; if the write fails the fetch fails with a 500 and serves nothing.
+- **Group exposure.** Handles resolve conversation-wide: in a group conversation every participant's capability can fetch any attachment posted to that conversation, whoever sent it. The audit row records the sending message id. Note that files the assistant delivered in the conversation are also reachable by handle (their name is null). A handle of another conversation behaves like an unknown one, even if the same blob is stored there.
+- **Rollout.** As for `uses.embeddings` and `uses.chat`: roll all coordinators before registering a manifest with `uses.attachments`. `Uses` has `deny_unknown_fields`, so an older coordinator reads the manifest as malformed and fails closed. Rollback: an older coordinator treats a manifest whose `uses` contains `attachments` as declaring nothing at all, so that tool or capability loses ALL its gateway access (llm, embeddings and chat too) until it is re-registered without the field. Quota buckets: an older coordinator does not know the `attachment_fetch` kind, but nothing there reads it at run time, so an existing `attachment_fetch` row is inert (migration `0057` is not reverted, so the row stays valid in the database). The admin quota list still shows it, with the kind as a plain string, while `PUT`, `GET` and `DELETE /admin/quota/...` with that kind answer `400 ... is not a valid quota kind`, so the row can no longer be changed or removed through the admin API until the coordinator is upgraded again.
+- **Behaviour change.** The label the model sees for an attachment is now `[attachment att_<12 hex>: <name>, <mime>, <n> bytes]`, and the placeholder for a binary file in a tool result is `[tool file: <mime>, <n> bytes]` (was `[attachment: ...]`). Anything that matches on the old text must change.
+- **Limitations.** Blobs are at most 5 MiB (64 MiB when the large tier is on, see "Large attachments"), returned in one response with no range support; `read_attachment` refuses a blob above 5 MiB (`attachment_too_large_to_read`) unless a capability retained text for it, in which case that text is returned ("Retained attachment text" below). Gateway downloads are not seen by `on_tool_result` or guard hooks (the audit row is the record). A document read by `read_attachment` is re-sent on every model iteration of its turn (bounded by the 4-read cap and the shared native document budget; nothing is persisted). Two different files of one conversation whose handles collide fail closed with `ambiguous_handle`.
+- Existing installs need no change: nothing uses handles until an operator grants the built-ins or registers a manifest with `uses.attachments`.
+
+### Large attachments
+
+By default an upload is limited to 5 MiB. Set `KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES` (between `5242880` and `67108864`; unset keeps the tier off) to accept larger files, which are never given to the model and are processed only by a capability that sets `hook_config.by_handle` on `kubeclaw.on_attachment` (author guide section 5n). Design: `docs/specs/2026-10-29-v2-small-interface-items.md`.
+
+- **Migration.** `0059_blob_size_large.sql` raises the `blob` size CHECK to 64 MiB. It rewrites no data; the coordinator enforces the configured limit. Rolling back leaves rows above 5 MiB valid; an older coordinator refuses new uploads above 5 MiB. Swapping the constraint validates the existing rows, which takes a brief lock on `blob` (`size` is an integer column, so every existing row passes). Once rows above 5 MiB exist, 0059 cannot be rolled back (the old 5 MiB CHECK cannot be restored) without deleting them first.
+- **What is checked at upload.** When a body passes 5 MiB the coordinator checks that the tier is on and that at least one registered capability sets `by_handle`, then takes one of 2 large-upload permits (no queueing: `503 too many concurrent large uploads`). The check is global, not per user: an upload accepted because some capability sets `by_handle` can still fail at turn time for a given user on grants, the `mime` filter or the per-principal ceiling (`This file is too large to process here.`); the orphaned blob is removed by the age-based sweep. See which capabilities opted in with `SELECT name FROM capability_manifest WHERE hooks && ARRAY['kubeclaw.on_attachment','kubeclaw/on_attachment'] AND (hook_config -> 'kubeclaw.on_attachment' -> 'by_handle' = 'true'::jsonb OR hook_config -> 'kubeclaw/on_attachment' -> 'by_handle' = 'true'::jsonb)` (only the JSON `true` counts, as in the upload check).
+- **Memory and time.** Up to 16 x 5 MiB + 2 x 64 MiB of upload buffers, plus growth: each large upload costs about 2-3x its body at worst (buffer growth plus the copy made when storing). This is one buffered request with a 120 second timeout (64 MiB needs about 4.5 Mbit/s), not a chunked or resumable protocol, and a slow client can hold one of the 2 large-upload permits for the whole timeout; ingress and proxy body limits are yours to raise. A reference HTTP adapter caps its JSON body at 8 MiB. Reads are bounded separately: a read of a blob above 5 MiB (`GET /v1/blobs/:sha` and the gateway's `GET /v1/attachments/:handle` share one pool) holds the whole blob in memory until its response body has been sent, so at most 4 large reads run at once (each up to 64 MiB); beyond that the answer is `503 too many concurrent large downloads`, not queued. Small blobs never take a permit.
+- **Exposure.** Enabling the tier raises the storage a channel instance can fill; no upload quota exists (project risk 84). Keep it off unless a registered capability needs it.
+- **Rollout.** Set the variable on the coordinator only after migration 0059 is applied, and register `by_handle` capabilities after the coordinators are updated (an older coordinator rejects an unknown `hook_config` member as malformed and reads it as nothing).
+
+### Retained attachment text
+
+An `on_attachment` hook can have the text it derives from an attachment (a PDF extraction, a transcript) stored with the attachment, so a later turn can read it with `kubeclaw/read_attachment` even for a file above 5 MiB or of a type the model cannot read. Design: `docs/specs/2026-11-08-v2-retained-attachment-text.md`. Author-facing description: the capability author guide, section 5n ("Retaining text for later turns").
+
+- **Migration.** `0065_retained_attachment_text.sql` adds the nullable column `message_attachment.retained` (JSONB, no default, no backfill, no index). An older coordinator reads and writes `message_attachment` by explicit column lists, so it runs against the new column and never writes it. Rolling back is `ALTER TABLE message_attachment DROP COLUMN retained`, which loses the retained text only.
+- **Opt-in.** `hook_config.retain: true` on `kubeclaw.on_attachment` (either spelling), set by the operator in the capability manifest. Any other hook refuses it at PUT, and a PUT that newly turns it on is logged as `admin registry hook retain widened`. Without it a capability's `_meta["kubeclaw/retain"]` is ignored.
+- **Size.** At most 24000 characters are kept per attachment, over all capabilities' parts together, with the marker `\n[… N chars not retained …]` when cut. There is no per-message or per-conversation total beyond that and the attachment count.
+- **Reads.** `read_attachment` returns `{status: "retained_text", original, retained_by, text}` where the file itself cannot be read (above 5 MiB, or a type the model cannot read) or when the model passes `text: true`. A plain bytes read whose capability-manifest lookup fails only loses the label suffix and still succeeds; a text read (above 5 MiB, unreadable, or `text: true`) fails with an error when the manifests cannot be loaded. It takes one of the four reads per turn, and the fifth read of any kind is `attachment_too_large_for_this_turn`: the string speaks of size, but it also covers a fifth text read.
+- **Rollout.** Set `retain` only after every coordinator replica runs this release: an older coordinator refuses the unknown `hook_config` member at the admin PUT (the schema allows no additional properties), and if one is already stored it ignores the member with a warning when reading.
+
+## Operating background tool Jobs (G5c)
+
+A registry tool whose manifest carries `background: {"deadline_seconds": N}` runs as a detached Kubernetes Job that
+outlives the turn; its result is delivered as one follow-up turn through the G5b task machinery (the same `task`
+table, `source = 'job'`). Migration `0030_background_jobs.sql` is applied by the coordinator's normal migration run.
+Tool authors: `docs/tool-author-guide.md`. Spec: `docs/specs/2026-10-07-v2-background-tool-jobs.md`.
+
+### Configuration
+
+Four coordinator variables, all optional. They are strict digits-only integers; a value outside its range stops the
+coordinator at startup with an error naming the variable (there is no silent default).
+
+| Variable | Default | Range | Meaning |
+|---|---|---|---|
+| `KUBECLAW_BACKGROUND_JOBS_MAX` | 32 | 1..=1000 | Global cap on RUNNING background Jobs (counted from the database when a Job is created). |
+| `KUBECLAW_BACKGROUND_JOB_START_SECONDS` | 300 | 10..=3600 | Start bound: the pod must be running and fed its invocation within this time of the task row's creation; image pull and scheduling count. Also the age at which the reconciler fails a Job that was never fed. |
+| `KUBECLAW_BACKGROUND_JOB_MAX_SECONDS` | 86400 | 1..=604800 | Operator ceiling on a background task's effective deadline (the smaller of the manifest's `deadline_seconds` and this). |
+| `KUBECLAW_TASK_OUTPUT_MAX_BYTES` | 33554432 | 1048576..=67108864 | Cap on the final output one background tool Job may upload through the gateway (`background.reporting`). The hard maximum is the `blob.size` CHECK (64 MiB). |
+
+The per-user limit (20 running tasks, shared with capability tasks) and `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK`
+(256) also apply. `kubeclaw-admin quota set --kind task_create` governs background starts like capability tasks; the
+kind is not seeded. A capacity refusal (the global cap) still spends a `task_create` token.
+
+### Reporting Jobs (migration `0061`)
+
+A tool that declares `background.reporting` can post progress notes and upload one final `text/plain` output through the workload
+gateway (tool author guide: `docs/tool-author-guide.md`, "Reporting progress and large output"). Migration `0061` is applied by the
+coordinator's normal migration run. The `tool_manifest` table gains `background_reporting`
+(`tool_manifest_reporting_needs_background` CHECK), the `task` table gains `output_staged`, `output_sha256` and `output_size`, and the
+new `task_output_chunk` table holds the staged chunks. Note that a reporting Job needs the `kubeclaw-gateway` catalog entry like
+`uses.attachments`; a missing entry fails only that task start with
+`tool declares background.reporting but the catalog has no 'kubeclaw-gateway' entry`.
+
+Worst cases:
+
+* Staged bytes in Postgres are bounded per task by `KUBECLAW_TASK_OUTPUT_MAX_BYTES` and globally by `KUBECLAW_BACKGROUND_JOBS_MAX`
+  times the cap (32 jobs x 32 MiB = 1 GiB at defaults; a per-user bound is 20 running tasks x cap). Finished outputs awaiting
+  delivery are `blob` rows of the same sizes.
+* Memory is at most two chunk bodies of 4 MiB and two finish assemblies, each holding the chunks plus the assembled copy (two to
+  three times the cap: the chunks or the assembled copy plus the sqlx bind copy; up to 192 MiB at the default cap, 384 MiB at 64 MiB).
+* While a chunk or finish request's body is being read, it holds one of the 2 output permits, up to the gateway body-read timeout
+  (`BODY_READ_TIMEOUT`, 30 seconds). A Job that sends its body slowly can therefore make other reporting Jobs receive
+  `503 output_busy`, which they retry.
+* Staged chunks of an ended task are dropped by the sweeper within one tick (5 s).
+* The blob of a cancelled, erased, guard-suppressed or never-delivered output is reclaimed by the next adapter blob upload after the
+  1 hour grace (accepted).
+* Each finished output writes an audit row `task output finished: <n> bytes` (resource `task:<id>`, via `tool:<name>`).
+
+### RBAC
+
+The coordinator's Role on `batch/jobs` gains the `patch` verb (`deploy/base/coordinator-rbac.yaml`; the coordinator
+marks a Job as fed with a PATCH). Installs that maintain their own Role must add it. Check:
+
+```bash
+kubectl auth can-i patch jobs --as=system:serviceaccount:<namespace>:coordinator
+# must answer: yes
+```
+
+### Capacity
+
+* The global cap bounds the NUMBER of running Jobs, not CPU or memory: the worst case is each tool's `resources` times
+  the cap times up to the ceiling. Set a namespace `ResourceQuota` to bound it (risk 200).
+* Image-pull-heavy tools (large images, cold nodes) need a larger `KUBECLAW_BACKGROUND_JOB_START_SECONDS`; a Job that is
+  not running and fed within the bound fails with `the tool could not be run`.
+* The Job is created before its token Secret, so the pod may sit in `ContainerCreating` until the kubelet's mount retry
+  sees the Secret (backoff up to about 2 minutes). All of that counts inside the start bound.
+* Up to the workspace attachment byte limit (20 MiB) per started Job is held in coordinator memory until the
+  invocation is fed, at most for the start bound, times the cap: about 640 MiB at the default cap of 32 (risk 208).
+* The bound is measured from the task row's database `created_at` against the coordinator's clock; a skewed host
+  shifts it by the skew (milliseconds in a single-cluster install).
+
+### Lifecycle, outages and reaping
+
+* Finished Jobs carry `ttlSecondsAfterFinished: 3600`. A coordinator outage longer than an hour after a Job finished
+  deletes the Job and its log, and the task then fails (the result is lost). Shorter outages lose nothing: the new
+  process adopts running Jobs and collects finished ones.
+* The coordinator's reaper is the only code that deletes background Jobs: within one 5 s tick of a task ending (done,
+  cancelled, timed out, failed) it deletes the Job; the token Secret goes with it. A delete that keeps failing (an RBAC
+  or API fault) is retried every tick with a `warn!` each time (risk 206). `kubeclaw-admin task list` does NOT show
+  reap state. The signal is an ENDED task whose Job still exists:
+
+  ```bash
+  kubectl get jobs -l kubeclaw.io/source=background        # a Job whose task is done / cancelled / failed is unreaped
+  kubectl -n <namespace> logs deploy/coordinator | grep 'deleting a background Job failed'   # one warn per attempt, with task=<id>
+  ```
+* **Disabled users.** Disabling a user cancels their running Jobs within a tick (`cancelled_by = 'system:principal_disabled'`,
+  audited); the reaper then deletes them. Their results are never delivered.
+* **Ticks are bounded.** Every Kubernetes call the scheduler tick makes for background Jobs has a timeout (observe and
+  delete 10 s, log collection 30 s) and reconcile plus reap share a 20 s budget; the rest wait for the next tick. A
+  degraded API therefore slows adoption and deletion but never delays a task delivery. A result completed by the
+  reconciler is delivered by the next tick (about 5 s later).
+* **After a restart.** Results wait (with the normal backoff, up to a day) until the channel's adapter has reconnected;
+  nothing is lost. A Job that was not yet fed its invocation when the coordinator died is failed once its row is older
+  than `KUBECLAW_BACKGROUND_JOB_START_SECONDS` (300 s by default; risk 210), so that user hears of it up to that long
+  after the restart.
+* **Run one coordinator replica.** The reconciler treats a running task that this process is not supervising as
+  orphaned; with two replicas one would fail or double-drive the other's Jobs (risk 203).
+* **Monitoring.** Besides the `warn!` above: `authz_audit` rows with `via = 'tool:<name>'` record each task's creation
+  (`task created`), completion (`task completed by tool <name>`), refusals (`task result refused: ...`) and system
+  cancellations (`task cancelled by system: tool_removed | background_undeclared | conversation_deleted |
+  principal_disabled`; these have a NULL principal). `kubeclaw-admin task list --status running` shows running rows.
+* A hard `DELETE FROM "user"` orphans that user's running Jobs (they die at their deadline, risk 209); disable users
+  instead.
+* Re-registering a tool does not cancel its running Jobs (risk 205); removing the tool, or removing `background` from it,
+  cancels them within a tick.
+* Existing installs need no change beyond the `patch` verb: nothing runs in the background until an operator registers
+  a tool with `background`.
+
+## Operating externally-deployed capabilities (G6a)
+
+### What it is and what it is not
+
+A capability may be installed by its OWN chart in its OWN namespace of the same cluster. KubeClaw manages no storage,
+no PVC and no Deployment for it; the chart brings whatever it needs. KubeClaw provides the reach (the coordinator dials
+the capability across namespaces) and the identity (the capability trades its ServiceAccount token for a gateway
+credential instead of holding a copied secret). Off-cluster and multi-cluster capabilities are not supported. Author
+view: [capability-author-guide.md section 5h](capability-author-guide.md#5h-deploying-your-capability-with-its-own-chart). Spec:
+[2026-10-07-v2-workload-identity.md](specs/2026-10-07-v2-workload-identity.md).
+
+### Per-capability steps
+
+```bash
+# 1. open the coordinator's egress to the capability namespace
+kubectl label namespace acme-docs kubeclaw.io/capability-namespace=true
+# 2. the capability's chart (or you) applies the reference policy in that namespace
+#    (replace KUBECLAW_NS and CAPABILITY_PORT, add the chart's own storage egress)
+kubectl -n acme-docs apply -f deploy/reference/capability-namespace-networkpolicy.yaml
+# 3. register the manifest; it carries "workload": {"namespace": "acme-docs", "service_account": "docs-index"}
+kubeclaw-admin registry put capability --file docs-index.json
+# 4. grant the service principal what it needs (it has no grants by default)
+kubeclaw-admin role put docs-index-role --file docs-index-role.json
+kubeclaw-admin binding create --role docs-index-role --subject-kind user --subject svc:docs_index
+# 5. after the capability pod has started, verify the exchange
+kubeclaw-admin audit authz --resource service-token:docs_index
+```
+
+A successful exchange is an `allow` row with reason `exchanged` and `via` `workload:<namespace>/<service-account>`.
+Registering the manifest creates `svc:<cap>` if it is missing (active, no grants). A put never re-enables a disabled
+principal; it reports a warning and you run `kubeclaw-admin user enable svc:<cap>`. The put refuses (400) an endpoint
+host other than `<service>.<namespace>.svc.cluster.local`, a `workload.namespace` equal to the kubeclaw namespace, and
+(409) a `(namespace, service_account)` pair another capability already declares. These checks run on put only.
+
+### Reading the exchange audit
+
+Every refusal of the exchange is one `401 invalid_workload_token` body; the cause is only in the audit
+(`kubeclaw-admin audit authz --verdict deny --resource service-token:<cap>`). Reasons to expect:
+
+- `precheck_malformed`, `precheck_audience`, `precheck_expired`, `precheck_subject`: the token was rejected before any
+  apiserver call.
+- `precheck_unregistered_workload`: the token names a ServiceAccount no manifest declares. It is recorded under the
+  resource `service-token:unknown`, because no capability could be named from an unverified claim.
+- `review_unauthenticated`, `review_audience`, `review_subject_mismatch`, `review_not_pod_bound`: the apiserver's
+  TokenReview refused it. These rows end in `(unverified claim)`, carry no `via` and no principal (the claim was not
+  verified), and are written at most once a minute per `(resource, reason)`.
+- `review_unavailable` (the apiserver could not answer, a 503), `rate_limited_failure`, `rate_limited_success`,
+  `rate_limited_global`: also unverified and deduplicated to one row a minute.
+- `mapping_missing`, `mapping_ambiguous`, `principal_disabled`: verified refusals, always written, with
+  `via` `workload:<namespace>/<service-account>`.
+
+The same table, from the author's side, is [author guide section 7](capability-author-guide.md#7-diagnosing-a-refusal). A
+flood of forged tokens that name a registered ServiceAccount can drain that pair's failure budget (10 a minute) and so
+429 its next cache-miss re-exchange until the flood stops (risk 214; a per-source limiter is planned for G6c).
+
+### Troubleshooting: the coordinator cannot dial the capability
+
+Symptoms: the capability's tools are missing from a turn, or a call fails with a transport error. Check in order:
+
+```bash
+# 1. the namespace carries the label the coordinator-egress policy selects on
+kubectl get ns -L kubeclaw.io/capability-namespace
+# 2. the capability's pods carry the role label (the label alone, on the namespace, opens nothing)
+kubectl -n acme-docs get pods -L kubeclaw.io/role
+# 3. the Service port and the endpoint in the manifest agree, and the pod is Ready
+kubectl -n acme-docs get svc,endpoints
+```
+
+The namespace must show `true` and the pods `capability`. Also check that your CNI enforces NetworkPolicy at all (a policy
+that is not enforced fails open, and a missing allow rule then looks like a working cluster until the policy is
+enforced), and that the capability's own ingress policy admits the coordinator on the port the endpoint names.
+
+### RBAC and Kubernetes version
+
+The exchange validates the capability's token with a TokenReview, so the coordinator's ServiceAccount needs `create` on
+`tokenreviews.authentication.k8s.io`. `deploy/base/coordinator-rbac.yaml` binds it to the built-in
+`system:auth-delegator` ClusterRole through the ClusterRoleBinding `kubeclaw-coordinator-auth-delegator`. An overlay of
+your own must add the binding. Check it:
+
+```bash
+kubectl auth can-i create tokenreviews.authentication.k8s.io --as=system:serviceaccount:<ns>:coordinator
+```
+
+`system:auth-delegator` is cluster-wide and also grants `subjectaccessreviews`, which the coordinator does not use.
+Without the binding, every exchange is `503 token_review_unavailable` (the coordinator starts normally and does not warn
+at startup).
+
+The minimum is Kubernetes 1.22 (bound ServiceAccount tokens, and the `authentication.kubernetes.io/pod-name` extra that
+proves a token is bound to a Pod). An apiserver that omits that claim FAILS CLOSED: workload identity is unavailable,
+and legacy manual service tokens keep working (risk 220).
+
+### The network contract
+
+`coordinator-egress` (`deploy/base/coordinator.yaml`) gains one peer: pods labelled `kubeclaw.io/role: capability` in
+any namespace labelled `kubeclaw.io/capability-namespace=true`, on any port. The label alone opens nothing; the pod must
+carry `kubeclaw.io/role: capability` too. The capability's own pod reaches the broker (`broker.<ns>.svc.cluster.local:8443`)
+and cluster DNS; `restricted-dns` already resolves every namespace's `*.svc.cluster.local`, so no DNS change is needed.
+
+- **The labelled namespace is a trust boundary.** Anyone who can patch namespaces, or can create a pod with
+  `kubeclaw.io/role: capability` in a labelled namespace, can put a pod there that the coordinator is allowed to dial
+  (risk 215).
+- **The reference policy is advisory unless applied.** Outside the kubeclaw namespace KubeClaw's workload egress policy
+  does not apply; the reference policy (`deploy/reference/capability-namespace-networkpolicy.yaml`) is what keeps the
+  capability from reaching model providers directly. Apply it (risk 215).
+- **The broker has no ingress policy**, so the exchange route is reachable by anything that can reach the broker
+  (risk 214).
+
+### TLS
+
+`http` endpoints are accepted; the identity and delegation tokens then cross the cluster in the clear (risk 212). For
+`https` endpoints, set `KUBECLAW_CAPABILITY_CA_BUNDLE` on the coordinator Deployment to the path of a PEM file of extra
+CA roots, and mount that file yourself (a Secret or ConfigMap volume). Unset, the client is exactly the one used before.
+A missing, unreadable or empty file, or one without a valid certificate, stops the coordinator at startup with an error
+naming the variable and the path. One bundle serves every capability, so any listed CA can vouch for any capability host.
+Hostname verification is always on, and the coordinator never follows a redirect from a capability.
+
+### Revocation
+
+- `kubeclaw-admin user disable svc:<cap>`: immediate for gateway use and for new exchanges.
+- Remove `workload` from the manifest (re-`put`): the exchange is refused and the epoch is bumped, so already exchanged
+  tokens die too. Deleting the capability retires `svc:<cap>` as before.
+- `kubeclaw-admin capability service-token rotate <cap>` bumps the epoch and ends every exchanged token and outstanding
+  task delegation, forcing a re-exchange. It is not revocation: a compromised workload simply re-exchanges. For a
+  workload capability it prints a one-line notice and no token.
+- `kubeclaw-admin capability service-token mint <cap>` is refused with 409 for a capability that declares `workload`.
+- A ServiceAccount token the apiserver already verified stays exchangeable until its own expiry, at most 10 minutes with
+  the documented projected-volume snippet (risk 213); the delegation it yields never outlives that token.
+
+### Capability health and the circuit breaker (G6c)
+
+The coordinator keeps a health state for every registered capability and uses it as a circuit breaker on tool listing, so a
+dead capability degrades predictably instead of stalling every turn for the 10 s listing budget. Nothing to configure: the
+migration (migration 0032, one small table) runs with the others and there is no operator action on upgrade. Author view:
+[capability-author-guide.md section 5h](capability-author-guide.md#5h-deploying-your-capability-with-its-own-chart), "Health
+probes". Spec: [2026-10-08-v2-capability-health.md](specs/2026-10-08-v2-capability-health.md).
+
+| State | Meaning | Dialled by turns? |
+|-------|---------|-------------------|
+| `unknown` | just registered, or a `registry put` changed the manifest (endpoint, workload, anything) | yes |
+| `healthy` | the last observation succeeded | yes |
+| `degraded` | one or two consecutive failures | yes |
+| `unreachable` | three consecutive failures | **no**: its tools are absent from the turn's tool list and from `/mcp` `tools/list` |
+
+Any success returns a capability to `healthy` (failures reset to 0), from any state. A re-`put` that changes nothing (the
+idempotent helm re-apply) does not reset the state.
+
+When a capability granted whole is `unreachable`, its listing fails, or the tool-listing phase exceeds its 10 s budget, the turn tells the model once, in the turn's system prompt, with `capability <name> is currently unavailable; its tools are not offered in this turn`, so it can say the service is down; its tools are
+not offered in this turn. A capability granted only per tool gets no note. Nothing is shown to the user from this (no call was made). The note is per turn and never stored (it is part of that turn's system prompt, so it never displaces the user's message or a task result as the newest input).
+
+```bash
+kubeclaw-admin registry list capability --token "$T"                  # JSON; every entry carries a "health" object
+kubeclaw-admin registry get capability --name docs_index --token "$T" # the same object for one capability
+kubeclaw-admin registry tools docs_index --token "$T"                  # the tools the prober last saw, with their sha256 (capability author guide 5k-2)
+```
+
+```json
+"health": { "status": "unreachable", "consecutive_failures": 7,
+            "last_ok_at": "2026-10-08T13:58:03Z", "last_checked_at": "2026-10-08T14:02:39Z", "last_error": "connect_refused" }
+```
+
+**What feeds it.** A background prober sends every registered capability an `initialize`, a `notifications/initialized` and a paginated `tools/list` (pages after the first bounded by the 4 s listing deadline; a partial listing counts as healthy) about every
+30 s (24-36 s, jittered; at most 8 at once, 5 s bound for the whole probe) carrying an identity token whose subject is `kubeclaw-probe` and
+whose `purpose` is `probe` (the capability must accept it: purpose=probe tokens are not real users, see the author guide).
+Real traffic adds evidence for free, and what counts depends on whether the request carried user input. A turn's tool listing
+and the `/mcp` listing count any transport-level failure (refused, DNS, TLS, timeout, 5xx, an invalid MCP response). A tool call
+and a hook carry arguments a user chose, so they count ONLY a failure before the capability answered (refused, DNS, TLS, a broken
+connection); a timeout, a 5xx or a malformed answer to a call can be the arguments' doing and is ignored. Any success from any
+source counts. A 401, 403 or other 4xx and an MCP application error never count, so one user cannot hide a capability from
+everyone. A dead capability is hidden after three consecutive failures: about three failed turns, or three failed probes, which
+is roughly 50 s to 2 minutes after it dies (the first failing probe lands within 36 s, the next two 24-36 s apart, each probe
+may take up to 5 s to time out), whichever comes first.
+
+**What the breaker does and does not do.** While `unreachable`, the capability is not dialled for listing: turns stay fast and
+the sibling capabilities' tools are not lost to the all-or-nothing budget. Tool calls to it, its hooks, tasks and `/mcp`
+`tools/call` are NOT blocked and fail on their own timeouts exactly as before; a successful call heals it. There is no half-open
+dial from the turn path: a recovered capability returns on the next successful probe, at most about 36 s after it accepts
+connections (plus the probe's own duration, at most 5 s).
+
+**A blocked NetworkPolicy shows as `unreachable`.** The probe uses the same endpoint, client, CA bundle and network path as real
+calls, so a namespace that lacks the `kubeclaw.io/capability-namespace=true` label or the reference NetworkPolicy is reported
+`unreachable` with `connect_refused` or `timeout`: that is the truth for the breaker.
+
+`last_error` is built from the failure class and the HTTP status only (never a URL, a body or a header):
+
+| `last_error` | Meaning and first thing to check |
+|--------------|----------------------------------|
+| `connect_refused` | nothing listens on the endpoint's port: the Deployment is scaled to zero or crashed, or the Service has no endpoints |
+| `dns` | the endpoint's host does not resolve: a typo in `registry put`, or the Service does not exist |
+| `timeout` | the connection or the answer exceeded the timeout: a NetworkPolicy drop, an overloaded pod |
+| `tls` | the certificate is not trusted or does not match the host: see `KUBECLAW_CAPABILITY_CA_BUNDLE` (G6a) |
+| `connection` | the connection broke mid-request (reset, closed early) |
+| `http_503` (any `http_5xx`) | the capability answered a server error |
+| `http_error` | an HTTP error answer with no usable status code (rare); treat as `http_5xx` |
+| `http_401` (any `http_4xx`) | the capability is reachable but rejects probe tokens: your capability rejects probe tokens (it must accept `sub = kubeclaw-probe`, `purpose=probe`); shown as `healthy` with this code |
+| `invalid_response` | HTTP 2xx but not a valid MCP answer (not JSON, oversize, no `tools` array); a 1xx or 3xx answer shows as `http_<status>` (redirects are never followed) |
+| `http_404` / `http_405` | shown as `healthy`, because the capability ANSWERED: but a 404 or 405 to the probe almost always means the registered endpoint path is wrong (the MCP endpoint lives elsewhere, for example `/mcp` versus `/`); real tool calls will fail too. Fix the `endpoint` in `registry put` |
+| `mcp_error` | the capability answered an MCP error to the probe: reachable, shown `healthy` with this code |
+| `error` | an error the coordinator could not classify (prober only) |
+
+**Triage: "a capability's tools vanished from my turns".**
+
+1. `kubeclaw-admin registry get capability --name <name>`: `health.status` of `unreachable` is the breaker. Read `last_error`
+   in the table above for the first thing to check, and `last_checked_at` to see that the prober is alive. `healthy` or
+   `degraded` means this is not the breaker: look at grants and the channel ceiling instead.
+2. The coordinator logs every state change as one line, `capability health changed`, with the capability name, `from`, `to` and
+   the `last_error` code: at `warn` when it degrades or becomes unreachable, at `info` when it recovers. Grep the coordinator
+   log for it to see WHEN it went down. The per-turn skip of an unreachable capability is logged at `debug` only (one line per
+   turn per capability would drown the log), so its absence at the default level is expected.
+3. A listing that fails while the capability is still `degraded` logs `capability unreachable while listing tools` at `warn`.
+4. Recovery needs no action: the first successful probe (or successful call) returns it to `healthy` and the next turn lists its
+   tools again.
+
+Limits to know (PROJECT-STATE risks): recovery is prober-bound, up to about 36 s (risk 227); the admin view can lag memory by up
+to 60 s for the timestamps, and a few races self-correct on the next probe (risk 228); the prober assumes ONE coordinator replica
+(risk 229); probing costs a capability `initialize` + `notifications/initialized` + one `tools/list` per page per ~30 s, and the seed-fixture path can leave stale state
+(risk 230); "reachable" is not "usable" (risk 231); health is the coordinator's own view, with no metrics export (risk 232).
+The cadence constants are not configurable; an environment variable can be added later compatibly.
+
+### Third-party credentials for a workload capability (G6b)
+
+A workload capability that calls a third-party API through the broker needs no copied secret: its exchange returns a
+short-lived broker token naming exactly the catalog entries that (a) its manifest declares (`credentials`, at most 16),
+(b) you granted to `svc:<capability>` as `credential:<id>`, and (c) are still `Host`, `Range` or `public` entries of the coordinator's
+catalog. Declaring a credential in a manifest confers nothing; your grant is the decision. Author view:
+[capability-author-guide.md section 5h](capability-author-guide.md#5h-deploying-your-capability-with-its-own-chart),
+"Third-party credentials". Spec: [2026-10-08-v2-capability-credentials.md](specs/2026-10-08-v2-capability-credentials.md).
+
+```bash
+# 1. the catalog entry exists (section 8; its credential_ref names a Secret the BROKER mounts) and the coordinator was
+#    restarted with the same catalog file (it filters against its startup copy)
+# 2. the manifest declares it ("credentials": ["github-api"]); the put warns for every id not yet granted
+kubeclaw-admin registry put capability --file docs-index.json
+# 3. grant it (the role file holds {"verb": "invoke", "resource": "credential:github-api"} among its permissions)
+kubeclaw-admin role put docs-index-role --file docs-index-role.json
+kubeclaw-admin binding create --role docs-index-role --subject-kind user --subject svc:docs_index
+# 4. after the pod exchanges, read the one summary row
+kubeclaw-admin audit authz --resource service-token:docs_index
+```
+
+The binding is escalation-guarded: you can bind a role granting `credential:github-api` only if your own effective grants
+dominate it. `admin:capabilities` writes the manifest (the ceiling) but cannot confer the grant.
+For the same reason, an `admin:capabilities` actor cannot set or change the `workload` of a capability whose principal already holds grants unless its own grants dominate them (403 `actor does not hold ...`, nothing stored); removing `workload` is always allowed, and deleting a capability removes its grants.
+
+**Reading the audit row.** `exchanged` (the manifest declares no credentials), `exchanged;creds=a,b` (all survived),
+`exchanged;creds=a;withheld=b:not_granted,c:not_in_catalog` and `exchanged;withheld=b:not_granted` (none survived: no
+broker token). Reasons: `not_granted` (no `credential:<id>` grant), `not_in_catalog` (not an entry of the coordinator's
+catalog), `mode_not_usable` (a tunnel or verify-only entry), `over_cap` (a stored manifest lists more than 16:
+`exchanged;withheld=*:over_cap`). The row is cut at 512 bytes at a whole item and ends `,+N` for N dropped items.
+`kubeclaw-admin audit authz --resource credential:github-api` shows the per-credential decisions the policy engine made
+(`via capability:docs_index`). Each exchange of a capability with N surviving ids writes N of them (N at most 16) plus the
+exchange row (risk 222). `over_cap` counts DISTINCT ids: a manifest that repeats an id is not over the cap until 17
+different ids are listed. A `503 credential_check_unavailable` means the authorization tables could not be read or
+written: the exchange returns no tokens (risk 223); capabilities that declare no credentials are unaffected. That
+refusal writes a verified `deny` row with reason `credential_check_unavailable`
+(`kubeclaw-admin audit authz --verdict deny --resource service-token:<cap>`); the row may be missing when the cause is
+that the database is down, so check the coordinator log (`credential check failed; refusing the exchange`) as well.
+
+**A broker `403 credential not authorized`.** The capability presented a valid broker token that does not name the
+catalog entry it called (a `401 invalid token` instead means a bad signature or an expired token, see Keyring rotation
+below). Read the capability's latest exchange row,
+`kubeclaw-admin audit authz --resource service-token:<cap>`, and look at `withheld=`: the entry's id with `not_granted`
+(grant `credential:<id>`), `not_in_catalog` (add the entry, restart broker and coordinator) or `mode_not_usable`. If the id
+is in `creds=`, the token the capability holds is older than your change: it works until its `exp`, and a new exchange
+returns the current set.
+
+**Revocation.** The broker is stateless: it checks a token's signature, expiry and entry list, never the database.
+
+| You do | New exchanges | A broker token already issued |
+|--------|---------------|-------------------------------|
+| remove the grant (unbind or edit the role) | omit the id from the next exchange, cached review included | valid until its `exp` (at most 15 minutes) |
+| re-`put` the manifest without the id | omit the id | same |
+| `user disable svc:<cap>` | refused (`principal_disabled`) | same; the delegation dies at once, the broker token does not |
+| remove `workload` / delete the capability | refused | same |
+| `service-token rotate <cap>` | forces a re-exchange (epoch) | **not revoked**: the broker never sees the epoch |
+| remove the entry from the catalog and restart BOTH broker and coordinator | `not_in_catalog` | refused by the broker at once (unknown entry) |
+
+The residual is at most 15 minutes (risk 221). **Keyring rotation:** the broker token is signed with the active key at
+exchange time, so retire an old key only 15 minutes or more after the last token it signed (add the new key as active,
+keep the old one verifying, remove it after the window); retiring earlier makes in-flight broker tokens fail at the broker
+(`401 invalid token`) until the capability exchanges again. This is the same overlap rule as the delegation token.
+
+Two capabilities granted one credential each get their own token naming it; the broker does not partition upstream quota by
+workload (risk 225). Define two catalog entries with two secrets if you need separate quotas. A manifest lists at most 16
+credentials; a re-put of a larger stored manifest is refused until trimmed (risk 226). The coordinator's catalog view is
+loaded at startup, so a broker restarted with a different catalog and a coordinator that was not can disagree until the
+coordinator restarts; the broker is the final authority (risk 224). `mint-workload-token` remains for legacy capabilities only.
+
+### Existing-install checklist
+
+1. The coordinator's normal migration run applies `0031_workload_identity.sql`.
+2. Apply the new ClusterRoleBinding (`kubeclaw-coordinator-auth-delegator`) and the updated `coordinator-egress`
+   policy (both are in `deploy/base`).
+3. Nothing changes for legacy capabilities: their `service-token mint` and `rotate` behave as before.
+4. Optional: `KUBECLAW_CAPABILITY_CA_BUNDLE`, only for `https` capability endpoints.
+5. No migration for G6b. Restart the coordinator (it reads the catalog at startup) and rebuild any capability image that should use the broker token.
+
+## Operating secret backends and dynamic services
+
+Spec: `docs/specs/2026-10-10-v2-secret-backends.md`. Plan: `docs/plans/2026-10-10-v2-secret-backends.md`. Migrations:
+`0034_secret_backends`, `0035_service_name_exclusion`, `0036_tool_user_services`, `0037_service_notice`. Accepted risks:
+PROJECT-STATE 247-263.
+
+### What this is, and the plain statements
+
+The broker is still the only holder of upstream secrets; what changed is WHERE it reads them from and that KubeClaw now has
+create/rotate/delete. The broker's `SecretStore` has three backends, selected by `KUBECLAW_SECRET_BACKEND`:
+
+| Backend | Values live in | Writable by KubeClaw | Use it when |
+|---|---|---|---|
+| `file` (default) | the mounted `broker-credentials` Secret | no | you only need the static catalog; nothing below applies |
+| `kubernetes` | Secrets in `kubeclaw-secrets` (managed) and `kubeclaw-secrets-external` (yours) | managed only | the zero-dependency choice for CRUD |
+| `vault` | HashiCorp Vault KV v2 | managed paths only | recommended for production |
+
+Say these three things to whoever approves the install:
+
+1. The `kubernetes` backend is the **zero-dependency** option: no new service to run, but the values sit in the cluster's etcd.
+   Turn on **etcd encryption at rest** for `secrets` and restrict RBAC on both secret namespaces. KubeClaw does no envelope
+   encryption of its own.
+2. **Vault is recommended for production**: separate audit, rotation and access policy that you already operate.
+3. A **compromised broker exposes every secret on the selected backend**, exactly as it always exposed the contents of
+   `broker-credentials`. Switching backends does not move values: re-enter them (there is no migration tool).
+
+Managed vs external. A **managed** secret is one KubeClaw writes (an operator's shared credential, or a user's own key). An
+**external** secret is a pointer to a value somebody else owns; KubeClaw reads it and never writes or deletes it. Managed and
+external storage are physically separate (different namespace on `kubernetes`, different path on `vault`).
+
+The static catalog keeps working on every backend. Catalog `credential_ref` values of kind `Secret`/`file` are served from the
+mounted `broker-credentials` Secret by the broker's `RoutedSecretStore` whatever backend is selected, so **keep the
+`broker-credentials` mount** for the LLM, OIDC and Matrix keys unless you move those entries to `k8s` (`{kind, name, key}`, read
+from `kubeclaw-secrets-external`) or `vault` (`{kind: "vault", path: "<mount>/<path>", field}`) references. Static entries never
+use managed secrets.
+
+### Environment
+
+| Variable | Process | Default | Meaning |
+|---|---|---|---|
+| `KUBECLAW_SECRET_BACKEND` | broker **and** coordinator | `file` | `file`, `kubernetes` or `vault`. An unknown value is a startup error, never `file`. Set it identically on both: the coordinator uses it to refuse external references the broker could not read |
+| `KUBECLAW_SECRET_CACHE_SECONDS` | broker | `60` (max `3600`, `0` = off) | TTL cache for shared managed and external values only; per-user values are read from the backend on every request; the broker's own writes invalidate |
+| `KUBECLAW_VAULT_ADDR` | broker | none (required for `vault`) | Vault address; use `https` in production (plain `http` is accepted only for loopback and in-cluster names) |
+| `KUBECLAW_VAULT_ROLE` | broker | none | Vault Kubernetes-auth role for the broker ServiceAccount; set exactly one of this and `KUBECLAW_VAULT_TOKEN_FILE` |
+| `KUBECLAW_VAULT_TOKEN_FILE` | broker | none | token auth instead of Kubernetes auth (for example a Vault Agent sink); re-read on a 403 |
+| `KUBECLAW_VAULT_KV_MOUNT` | broker, coordinator | broker `secret`; **coordinator: required for `vault`** | KV v2 mount name |
+| `KUBECLAW_VAULT_PREFIX` | broker, coordinator | broker `kubeclaw`; **coordinator: required for `vault`** | managed area under the mount: `<mount>/data/<prefix>/shared/<key>` and `<mount>/data/<prefix>/users/<uuid>/<key>` |
+| `KUBECLAW_VAULT_CA_BUNDLE` | broker | built-in roots | CA file for an `https` Vault. It **pins** trust: with it set the built-in roots are disabled, so do not set it if Vault presents a publicly-trusted certificate |
+| `KUBECLAW_SERVICE_POLICY_PATH` | broker, coordinator | none | the boundary policy file (below); absent file means user services are disabled |
+| `KUBECLAW_DYNAMIC_CA_BUNDLE` | broker | webpki roots | extra CA for dynamic services (tests, private PKI) |
+| `KUBECLAW_INTERNAL_LISTEN` | broker | `0.0.0.0:8444` | the coordinator-only write listener |
+| `KUBECLAW_BROKER_INTERNAL_URL` | coordinator | `http://broker:8444` | where the coordinator writes secrets (an `http(s)` origin, no path). **`deploy/base` carries the e2e namespace FQDN `broker.kubeclaw-e2e.svc.cluster.local` for it and for `KUBECLAW_BROKER_VERIFY_BASE_URL`; `deploy/overlays/production` rewrites both to the overlay's namespace. Only an install that does not use that overlay sets them to its own `broker.<ns>.svc.cluster.local`** |
+| `KUBECLAW_INTERNAL_RANGES` | broker | set in `deploy/base` | **required** at start when the backend is not `file` or the policy is present (your pod and service CIDRs, section 3); the broker refuses to start without it |
+
+Backend selection (`KUBECLAW_SECRET_BACKEND`, `KUBECLAW_VAULT_KV_MOUNT`, `KUBECLAW_VAULT_PREFIX`) must match on the broker AND the
+coordinator. Put the values in your overlay (`kubectl set env` below is for illustration) so they survive a re-apply.
+
+### The `kubernetes` backend
+
+The namespaces and the broker's Roles are NOT part of `deploy/base`; the broker's ServiceAccount, token mount and API egress are
+the opt-in component. Apply both, then select the backend:
+
+```bash
+kubectl apply -k deploy/secret-namespaces      # kubeclaw-secrets, kubeclaw-secrets-external and the broker Roles/RoleBindings
+# in your overlay's kustomization.yaml:
+#   components:
+#     - ../../deploy/components/secret-backend-kubernetes   # ServiceAccount `broker`, mounted API token, API-server egress
+# then change the backend on BOTH deployments (see "Switching backends: order, smoke test and rollback" below)
+kubectl -n kubeclaw set env deployment/broker KUBECLAW_SECRET_BACKEND=kubernetes
+kubectl -n kubeclaw set env deployment/coordinator KUBECLAW_SECRET_BACKEND=kubernetes
+```
+
+`deploy/secret-namespaces` binds the Roles to the ServiceAccount `broker` in namespace `kubeclaw`; edit the RoleBinding subject if
+your namespace differs. The component's NetworkPolicy and CiliumNetworkPolicy allow the broker to reach the API server on
+443/6443/8443 only (post-DNAT ports; add your distribution's port if it differs) and assume the default `kubernetes.default`
+address `10.96.0.1`.
+
+* Managed secrets are one Secret each in `kubeclaw-secrets`, named `kcs-<16 hex of sha256(owner 0x00 key)>` (owner is `shared`
+  or the user's uuid), labelled `kubeclaw.io/secret-owner`, with data keys `value` and, for user keys, `host` and `port` (the
+  binding). The names are hashed on purpose: use the label to find a user's objects. A user's key is stored under the service's
+  uuid.
+* External secrets live in `kubeclaw-secrets-external`, a namespace name that is fixed in the broker (never operator-supplied).
+  The broker's Role there is `get` only. Create one yourself and register a pointer:
+
+```bash
+kubectl -n kubeclaw-secrets-external create secret generic github-token --from-file=token=./github-token.txt   # no value on the command line
+kubeclaw-admin secret register github --ref 'k8s:github-token#token'          # k8s:<name>#<key>
+```
+
+* The broker's Roles grant nothing in any other namespace.
+
+### The `vault` backend
+
+KV v2, Kubernetes auth with the broker ServiceAccount (`broker`, so the `secret-backend-kubernetes` component is needed here too).
+Configure Vault once:
+
+```bash
+vault auth enable kubernetes
+vault write auth/kubernetes/config kubernetes_host="https://kubernetes.default.svc:443"   # plus reviewer JWT / CA as your Vault needs
+vault policy write kubeclaw-broker - <<'EOP'
+path "secret/data/kubeclaw/*"     { capabilities = ["create", "read", "update"] }
+path "secret/metadata/kubeclaw/*" { capabilities = ["read", "delete"] }
+path "secret/data/ext/*"          { capabilities = ["read"] }      # external values you own, OUTSIDE the managed prefix
+EOP
+vault write auth/kubernetes/role/kubeclaw-broker bound_service_account_names=broker \
+  bound_service_account_namespaces=kubeclaw policies=kubeclaw-broker ttl=15m
+kubectl -n kubeclaw set env deployment/broker KUBECLAW_SECRET_BACKEND=vault KUBECLAW_VAULT_ADDR=https://vault.example.internal:8200 \
+  KUBECLAW_VAULT_ROLE=kubeclaw-broker KUBECLAW_VAULT_KV_MOUNT=secret KUBECLAW_VAULT_PREFIX=kubeclaw \
+  KUBECLAW_VAULT_CA_BUNDLE=/etc/kubeclaw/vault-ca/ca.pem     # only for a private CA, see the pinning bullet; mount the file yourself
+kubectl -n kubeclaw set env deployment/coordinator KUBECLAW_SECRET_BACKEND=vault KUBECLAW_VAULT_KV_MOUNT=secret KUBECLAW_VAULT_PREFIX=kubeclaw
+```
+
+* An external reference is `vault:<mount>/<path>#<field>` (for example `vault:secret/ext/github#token`). It must NOT be under
+  `<mount>/<prefix>/`: the coordinator refuses it at registration and the broker refuses it at read, so a reference can never
+  address the managed area. Registration is also refused when the reference kind does not match the backend (`k8s:` needs
+  `kubernetes`, `vault:` needs `vault`); with `file` there is nothing to register.
+* `put` writes a new KV version; a managed `delete` removes the metadata (all versions); an external value is never touched.
+* **`KUBECLAW_VAULT_CA_BUNDLE` pins trust.** With it set the built-in roots are disabled and only that bundle is accepted, so set it
+  only when Vault uses a private CA; if Vault presents a publicly-trusted certificate, leave it unset or the broker will refuse Vault.
+* The broker re-logs in on a 403 or expiry. With `KUBECLAW_VAULT_TOKEN_FILE` it re-reads the file instead.
+* **When Vault is unreachable** requests answer 503 `secret_store_unavailable`, admin `secret set` answers an error, and nothing
+  falls back to a cached per-user value. Service resumes when Vault returns; no restart is needed.
+
+### Switching backends: order, smoke test and rollback
+
+**Order.** (1) Prepare the target first: for `kubernetes` apply `deploy/secret-namespaces` and the `secret-backend-kubernetes`
+component; for `vault` configure the auth role and policy and make Vault reachable from the broker. (2) Change
+`KUBECLAW_SECRET_BACKEND` (and for `vault` the `KUBECLAW_VAULT_*` variables) on the broker AND the coordinator together, in one
+overlay patch or one `kubectl set env` per deployment as shown above. (3) Restart both and wait for them to be ready.
+Until both have restarted the two processes disagree: admin and chat writes go to the broker's backend, while external-reference
+validation uses the coordinator's, so a `register` may be refused or accepted against the wrong backend. Do not create secrets in
+between. **Switching backends orphans managed values: nothing is migrated, so re-enter every managed secret (`secret set`) and
+ask users to re-send their keys with `/secret`.** External pointers are metadata only and must still be valid for the new backend.
+
+**Smoke test after switching.**
+
+```bash
+kubectl -n kubeclaw logs deploy/broker | grep 'kubeclaw-broker: secret backend'      # names the effective backend (kubernetes/vault)
+printf %s "smoke-test-value" | kubeclaw-admin secret set smoke --from-stdin           # prints: stored smoke version 1
+kubeclaw-admin secret ls                                                               # lists smoke with its version
+kubeclaw-admin secret rm smoke
+```
+
+A `backend_read_only` answer means the backend is still `file` on the coordinator or broker; `secret_store_unavailable` means the
+backend is unreachable (check the Vault address, role, and the component's API egress).
+
+**Smoke test after enabling modes B/C.** Check both startup lines, then exercise the path as an admin:
+
+```bash
+kubectl -n kubeclaw logs deploy/broker      | grep 'dynamic services:'      # ... user-owned services ENABLED host_patterns=[...]
+kubectl -n kubeclaw logs deploy/coordinator | grep 'boundary policy'        # ... boundary policy present: user services follow the grants
+printf %s "smoke-test-value" | kubeclaw-admin secret set smoke --from-stdin
+kubeclaw-admin service add smoke-svc --url https://api.example.com --auth bearer --secret smoke
+kubeclaw-admin service ls --operator
+kubeclaw-admin service rm <id>
+kubeclaw-admin secret rm smoke
+```
+
+"DISABLED" / "file absent" / "unset" in those lines means the ConfigMap or the `service-policy` component is missing, or a process
+was not restarted after it appeared.
+
+**Rollback to `file`.** Set `KUBECLAW_SECRET_BACKEND=file` on both deployments and restart. What breaks: managed secrets (shared
+secrets set with `secret set`, every user's keys) become unreadable, so services that use them answer `secret_missing`, and
+`secret set` and `/secret` answer `backend_read_only`. What keeps working: static catalog credentials from `broker-credentials`
+(they never left the file store) and operator services that point at nothing managed. Managed values stay in the old backend
+and are simply unused; switching forward again finds them. External pointers kind `k8s:`/`vault:` stop validating.
+
+**Disabling user services.** Delete the `kubeclaw-service-policy` ConfigMap (or remove the `service-policy` component from the
+overlay) and restart BOTH `coordinator` and `broker`. Existing user services stay in the database but nothing dispatches or is
+created: the broker refuses user-owned descriptors and the coordinator refuses creation. Operator services and per-user templates
+are unaffected. To remove the grants too, drop `services:propose` / `services:create_own` from the roles.
+
+### Operator CLI
+
+All of these need `admin:secrets` / `admin:services` (`admin:*` covers both) and the usual session token
+(`KUBECLAW_ADMIN_TOKEN`). Nothing here ever prints a value, and values are never taken from argv.
+
+```bash
+# shared managed secret (value on stdin or from a file; names match ^[a-z0-9][a-z0-9_-]{0,62}$)
+printf %s "$VALUE" | kubeclaw-admin secret set github-shared --from-stdin
+kubeclaw-admin secret set github-shared --from-file ./token.txt             # rotate = set again (the version rises)
+kubeclaw-admin secret register github --ref 'k8s:github-token#token'        # external pointer; never written or deleted by KubeClaw
+kubeclaw-admin secret ls                                                     # metadata only
+kubeclaw-admin secret get github-shared                                      # one secret's metadata, never the value
+kubeclaw-admin secret rm github-shared                                       # 409 while a service references it
+
+# an operator service: shared (one credential for everyone) or a per-user template (the host is fixed, each user supplies a key)
+kubeclaw-admin service add github --url https://api.github.com --auth bearer --secret github-shared
+kubeclaw-admin service add acme   --url https://api.acme.io/v1 --auth header:X-Api-Key --per-user
+kubeclaw-admin service ls --status pending                                   # also --user <username>, --operator
+kubeclaw-admin service get <id>
+kubeclaw-admin service approve <id>                                          # also reject | disable
+kubeclaw-admin service rm <id>                                               # deletes the backend keys first, then the rows
+```
+
+`--auth` is `bearer`, `header:<Name>`, `basic:<username>`, `body:<field>`, `query:<param>` or `json:<field>`. Service names match `^[a-z0-9][a-z0-9-]{0,62}$`, may
+not equal a static catalog id (the coordinator refuses to start on a collision; the id `s` is reserved) and are unique across
+operators and users. Host, port, path prefix and auth position of a service are **immutable**: change one by deleting and
+re-creating the service (every user key bound to it is deleted with it).
+
+Restrictions applied at creation, for operator and user services alike: the URL is `https`, its host is a lower-case DNS name of
+at least two labels whose last label starts with a letter (see "single-label hosts" below), the path may not contain dot segments
+(`.`, `..`, or their `%2e` spellings), the authority may not contain `@`, and control characters and whitespace are refused. The
+auth position is restricted too: a header name matches `[A-Za-z0-9-]{1,64}` (and is not a framing, hop-by-hop, `Host`,
+`Cookie`, `proxy-*` or `x-kubeclaw-*` header), a basic username `[A-Za-z0-9._@+-]{1,64}`, a body, query or json field `[A-Za-z0-9._-]{1,64}` (`body:<field>`, `query:<param>`, `json:<field>`).
+
+* **Single-label hosts and IP literals are refused for dynamic services.** `localhost`, `vault`, `db` and `10.1.2.3` cannot be
+  dynamic service hosts or `host_patterns` entries. For an internal address use a static catalog `Host` or `Range` entry instead.
+* `file` cannot hold managed secrets: `secret set` answers `backend_read_only` and a user's `/secret <name> <key>` is refused with "Not stored. This deployment cannot store keys." On `file` the services that need a managed key are refused up front with "this deployment cannot store keys": the `service_add` tool, `service add --per-user` and `service add --secret`. Deleting a service there needs no backend call.
+
+### Admin API error bodies
+
+Every failure from the admin REST API (port 9002) carries one JSON body, whatever the route:
+
+```json
+{"code": "forbidden", "message": "this operation requires the `admin admin:roles` permission", "required_permission": "admin:roles", "required_verb": "admin"}
+```
+
+`code` is a stable `snake_case` string for programs, `message` is for people (the `kubeclaw-admin` CLI prints it), `field` names the
+request field at fault when there is one (for a malformed body, the field serde reports; a value is never echoed back), and
+`required_permission` and `required_verb` (`read` or `admin`) appear on a 403 for a missing grant. The one deliberate exception is a failed credential check on `POST /authenticate`: a bare
+`401` with no body, so an unknown user and a wrong password cannot be told apart (an OIDC login on a coordinator without `KUBECLAW_ADMIN_OIDC_AUDIENCE` is the ordinary `501 admin_oidc_disabled`). `backend_read_only` (409) and
+`backend_cannot_store_keys` (409) messages name `KUBECLAW_SECRET_BACKEND`; a malformed external reference (400
+`invalid_external_ref`) carries the expected syntax (`k8s:<name>#<key>` or `vault:<mount>/<path>#<field>`).
+
+### Admin API list responses
+
+Every admin `GET` that returns a collection (users, identities, roles, groups and group members, bindings, quota, secrets, services,
+schedules, tasks, turns, audit rows, registry tools, capabilities and channels, channel instances) answers one envelope:
+
+```json
+{"items": [ ... ], "next_cursor": "eyJ..." }
+```
+
+`next_cursor` is `null` on the last page. Pass it back as `?cursor=<value>` to get the next page; it is opaque (base64url of the
+position of the last row returned); it carries no filter, so keep the same filters for every page of a walk. `?limit=N` sets the page size: 1 to 500, default 100; `0`, more than
+500 or a non-number is a 400 with `"field": "limit"`, and a cursor that is not one the server issued is a 400 with `"field": "cursor"`.
+Pages are keyset-paginated on a stable order (username, name, id or `(created_at, id)` per list), so a row that is neither added nor
+removed while you page appears exactly once. `GET /admin/secrets` lists shared secrets (`"kind": "shared"`) and one count per owner
+(`"kind": "per_user"`) in the same `items`, shared first. The `kubeclaw-admin` list commands fetch every page and print the
+concatenated `items` array; the global `--limit N` stops after N rows. `GET /admin/identities` lists every link (`needs_relink` is an
+optional `true`/`false` filter, `instance` an optional channel-instance filter). `POST .../service-token` and
+`.../service-token/rotate` take an optional JSON body: with no body (or an empty one) they use the defaults.
+
+### Admin API resources, keys and item URLs
+
+Every admin resource has an item URL that answers `GET` (the same body a list row has, or for a POST/PUT the body it returned).
+`DELETE` never takes a body: the whole key is in the path, and each path segment is percent-encoded (a Matrix id
+`@alice:example.org` or a subject containing `/` must be encoded; `kubeclaw-admin` does it for you). The old body-carrying
+`DELETE /admin/bindings`, `DELETE /admin/identities` and `DELETE /admin/quota` are gone (they answer `405`).
+
+| Resource | Key (the field a row carries) | Item URL |
+|---|---|---|
+| user | `username` (`user_id` is the UUID) | `/admin/users/:username` (`/password`, `/disable`, `/enable` below it) |
+| group | `name` | `/admin/groups/:name` (members: `/admin/groups/:name/members[/:username]`) |
+| role | `name` | `/admin/roles/:name` |
+| binding | `role` + `subject_kind` + `subject` (no id of its own) | `/admin/bindings/:role/:subject_kind/:subject` |
+| identity link | `provider` + `subject` | `/admin/identities/:provider/:subject` |
+| quota bucket | `subject` (`user` or `channel_instance`) + `kind` | `/admin/quota/:subject_kind/:subject/:kind`, `subject_kind` being `user` or `channel_instance` |
+| shared secret | `name` | `/admin/secrets/:name` (metadata only, never the value) |
+| service | `id` (UUID) | `/admin/services/:id` |
+| schedule | `id` (UUID) | `/admin/schedules/:id` |
+| task | `id` (UUID) | `/admin/tasks/:id` |
+| turn | `turn_id` (UUID) | `/admin/turns/:turn_id` |
+| registry tool, capability | `name` | `/admin/registry/tools/:name`, `/admin/registry/capabilities/:name` |
+| registry channel | `type` | `/admin/registry/channels/:type` |
+| channel instance | `id` | `/admin/channel-instances/:id` |
+
+Per-user secrets have no admin item URL: a user's keys belong to that user, and the admin sees only a count per owner in
+`GET /admin/secrets` (`"kind": "per_user"`, with `user_id` and `username`). A user binding's `subject` is the **username** (a list row
+also carries `user_id`), so a row's `subject` feeds straight back into the item path.
+
+One vocabulary for people: every filter is `user=<username>` (`/admin/tasks`, `/schedules`, `/turns`, `/audit/authz`, `/services`; an unknown
+username is a 404 with `"field": "user"`), and every row that names a person carries `user_id` (the UUID) and `username`. The older
+`principal`, `owner` and `owner_id` fields and the `principal`/`owner` filters were removed. `GET /admin/whoami` answers `user_id` and `username`.
+
+Mutations answer with the stored resource (200 or 201): `POST /admin/users` the user, `POST /admin/users/:username/password`, `/disable` and `/enable`
+the user (never the password), `POST /admin/groups` the group, `PUT /admin/groups/:name/members/:username` the member, `PUT /admin/roles/:name`
+the role, `POST /admin/bindings` the binding (plus its `warnings`/`ceiling` advisories when there are any), `POST /admin/identities` the link,
+`PUT /admin/quota` the bucket, `PUT`/`POST /admin/secrets` the secret's metadata, `PUT /admin/registry/...` the stored manifest (with `warnings`
+as an extra field only when there are any), `PUT /admin/channel-instances/:id` and its credential rotation the instance (plus the one-time
+`credential`). `DELETE /admin/services/:id` answers `204` when done and `202` with `{"status":"deleting"}` while the secret backend is
+unavailable and the reaper finishes it. Token mints (`channel-tokens`, `service-token`) answer the token itself.
+
+### Admin permissions
+
+Admin routes are authorised by a grant `<verb> admin:<resource>`. Every `GET` route needs `read`; every route that changes state needs `admin`,
+and `admin` on a resource implies `read` on it (not the other way round, and only for the same resource). A read-only operator therefore holds
+`read admin:roles` and can list and inspect roles but not change them. `admin:*` (the bootstrap admin's grant) covers every resource.
+
+Creating or updating a role with a `read` or `admin` grant on an `admin:<x>` that is not in the table is refused with a 400
+(`unknown_admin_resource`) whose message lists the names below, so a typo can no longer silently grant nothing.
+
+| Resource | Covers |
+|---|---|
+| `admin:audit` | the authorization audit log (`audit authz`) |
+| `admin:capabilities` | capability registry entries, and minting/rotating capability service tokens |
+| `admin:channel_instances` | channel instances: put, get, list, delete, credential rotation |
+| `admin:channel_tokens` | minting channel adapter tunnel/broker tokens (`channel-token mint`) |
+| `admin:channels` | channel manifests in the registry |
+| `admin:conversations` | listing, erasing and binding conversations (`conversation ls`, `rm`, `set-owner`) |
+| `admin:groups` | groups and their membership |
+| `admin:quota` | quota buckets |
+| `admin:registration` | the OIDC self-registration policy (`registration get`, `registration set`) |
+| `admin:roles` | roles and role bindings |
+| `admin:schedules` | listing and cancelling schedules |
+| `admin:secrets` | managed secrets and external secret references (metadata; values are never returned) |
+| `admin:services` | dynamic services: add, list, approve, reject, delete |
+| `admin:tasks` | background tasks: list, show, cancel |
+| `admin:tools` | tool registry entries |
+| `admin:turns` | listing and cancelling running/queued turns |
+| `admin:users` | local users, passwords, enable/disable, linked channel identities and re-link state |
+
+Upgrade note: `admin:channel-tokens` was renamed `admin:channel_tokens`. Migration `0039_admin_grant_names.sql` rewrites stored grants
+automatically; any role file you keep outside the database must use the new spelling.
+
+### Letting users add their own services: the boundary policy and modes A, B, C
+
+Users never touch the cluster. What a user can do is decided by grants, and what they may add by one file, the **boundary policy**.
+
+| Mode | Grant on the user (role permission, verb `invoke`) | Effect |
+|---|---|---|
+| A (default) | none | users use operator services and per-user templates; they cannot add services |
+| B | `services:propose` | `kubeclaw/service_add` creates a `pending` service; the user may key it, nothing dispatches until an admin approves; approval or rejection is announced in the conversation it was proposed from |
+| C | `services:create_own` | `service_add` creates an `active` service inside the boundary |
+
+The grants are ordinary role permissions, capped on a weak channel by that channel's ceiling like any other grant (section 11).
+Create the policy and turn the opt-in component on:
+
+```bash
+kubectl -n kubeclaw create configmap kubeclaw-service-policy --from-file=policy.json=./policy.json
+```
+
+```json
+{"host_patterns": ["*.example.com", "api.acme.io"], "ports": [443], "max_services_per_user": 20, "allow_private_cidrs": []}
+```
+
+```yaml
+# kustomization.yaml of your overlay
+components:
+  - ../../deploy/components/service-policy      # gives the BROKER the same optional ConfigMap mount and env the coordinator base already has
+```
+
+* `host_patterns` is required and has no default. `ports` defaults to `[443]`, `max_services_per_user` to `20`. `*.example.com`
+  matches `a.example.com` and `a.b.example.com`, not `example.com`; `*` is accepted only as a whole pattern or the whole leftmost
+  label. **`"*"` alone means any public host**: with the dynamic-egress component below it makes the broker an open HTTPS egress for
+  every granted user (accepted risk 253).
+* **No file means no user services**: the coordinator refuses creation and the broker refuses user-owned descriptors, even for a
+  user holding the grant. Both log the effective state at start. The ConfigMap is mounted as a directory with `optional: true`
+  and the component never uses `subPath`; do not add one.
+* Both processes read the file once at start: restart `coordinator` and `broker` after changing it. Without the `service-policy`
+  component the broker has no policy and refuses user-owned descriptors even though the coordinator would create them.
+* Operator services are not subject to `host_patterns` (you are trusted) but are subject to `https`, the DNS-name rule and the
+  deny-list below. Operator per-user templates are likewise usable with no policy file (mode A).
+* A user service name may not equal an operator service name or a static catalog id.
+
+How a user adds a key: in a **direct** message to the bot, `/secret <name>` (a preview of exactly where the key will be sent), then
+`/secret <name> <key>` within ten minutes. The message is consumed before the model, redacted where the adapter supports it, and
+never logged. In a group the key is refused and not stored. See `docs/channel-adapter-guide.md` section 14. A user may key a
+`pending` service before it is approved; a key can be set again at any time to rotate it.
+
+### Dynamic egress: what the broker may dial for a dynamic service
+
+Dynamic services use a separate HTTPS-only client with its own resolver: it drops every IPv6 or v4-mapped answer (an IPv6-only host
+is unreachable) and every denied IPv4, and refuses with `destination_denied` when nothing is left. The deny-list cannot be
+switched off. It is the built-in list (loopback, link-local including 169.254.169.254, unspecified, multicast, broadcast),
+`KUBECLAW_INTERNAL_RANGES`, the API server address, and **all private and shared space**: 10/8, 172.16/12, 192.168/16, 100.64/10,
+198.18/15, 192.0.0/24, 240/4.
+
+* The only exception is `allow_private_cidrs` in the policy (default empty), for a private service you deliberately want users to
+  reach. Every entry must lie inside the private set above and must neither contain nor sit inside any built-in range,
+  `KUBECLAW_INTERNAL_RANGES` entry or the API server address; the broker refuses to start otherwise. A CIDR you allow here also
+  needs its own NetworkPolicy `ipBlock` egress rule (the next bullet).
+* The component `deploy/components/dynamic-egress` adds a `broker-dynamic-egress` NetworkPolicy: TCP 443 to `0.0.0.0/0` **except**
+  the E6 ranges and the private and shared ranges listed above. It is opt-in: without it the NetworkPolicy blocks dynamic
+  services even though the broker would allow them. Its except-list covers only those ranges: **if your cluster's pod, service or
+  node ranges lie outside private space, patch them into the except-list** (accepted risk 259). It allows TCP 443 only; a policy
+  `ports` entry other than 443 is admitted by the broker but fails at the network layer.
+* Cilium alternative (documentation only, not shipped): replace the component by an FQDN policy that mirrors `host_patterns`, and
+  add the DNS rule Cilium needs to see the lookups.
+
+```yaml
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: broker-egress-dynamic-fqdn
+spec:
+  endpointSelector:
+    matchLabels: {app: broker}
+  egress:
+    - toEndpoints:
+        - matchLabels: {app: broker-dns}
+      toPorts:
+        - ports: [{port: "53", protocol: ANY}]
+          rules: {dns: [{matchPattern: "*"}]}
+    - toFQDNs:
+        - matchPattern: "*.example.com"
+        - matchName: api.acme.io
+      toPorts:
+        - ports: [{port: "443", protocol: TCP}]
+```
+
+* Redirects are never followed (a 3xx is returned to the tool unchanged), proxy environment variables are ignored, and the client
+  validates the certificate against the service hostname with SNI.
+
+### The internal write port (8444)
+
+Secret writes go from the coordinator to the broker on port **8444**, never on 8443. The coordinator signs a single-use token
+(`typ secret-admin`, audience `broker-internal`, at most 30 seconds, bound to the exact operation and the hash of the value);
+8443 refuses that type and 8444 refuses every other. The `broker-ingress` NetworkPolicy allows 8444 only from `app: coordinator`
+and the coordinator's egress policy allows it; workload pods cannot reach it. **8444 is plain HTTP inside the cluster**: its
+protection is that NetworkPolicy plus the single-use token. Keep the coordinator and broker clocks in step: a token's `iat` may
+be at most 10 seconds ahead of the broker's clock and it lives 20 seconds, so a coordinator clock more than about 10 s ahead of
+or 20 s behind the broker makes every write fail (closed). Verify after install:
+
+```bash
+kubectl -n kubeclaw run probe --rm -i --restart=Never --labels=kubeclaw.io/workload=true --image=curlimages/curl:8.10.1 -- \
+  curl -sS --max-time 5 -o /dev/null -w '%{http_code}\n' -X PUT http://broker:8444/internal/secrets      # must fail to connect (000)
+```
+
+### Operating notes
+
+* **One broker replica.** The shared-value cache is per process and invalidated only by that process's own writes; the broker is
+  deployed as a single broker replica. A second replica would serve a stale shared value for up to `KUBECLAW_SECRET_CACHE_SECONDS`.
+* **Deleting is backend first, then Postgres.** If the backend refuses, the service is marked `deleting` (never minted) and the
+  coordinator retries every 60 seconds until the key is gone, then removes the row. A deleted user's services and keys are removed
+  the same way, and a stray-key sweep removes keys with no owning service after a 10-minute grace, so a deleted user's keys are gone
+  within about 10 minutes plus a reaper tick. `kubeclaw-admin service ls --status deleting` shows what is waiting.
+* **Deleting a shared secret races with creating a service that uses it.** If a service is created while the backend value is
+  being deleted, the delete answers 409 ("the backend value was already deleted and must be set again") and the service gets
+  `secret_missing` until the secret is put again (accepted risk 260).
+* **Revocation lag.** Disabling a user, disabling or deleting a service, or rejecting one stops NEW tokens at once; a broker token
+  already issued keeps working for at most 15 minutes (accepted risk 250). The service descriptors in a token (`svc_exp`) stop
+  working after at most 15 minutes, so a tool Job (including a BACKGROUND tool Job) that uses a service credential for longer than that
+  has its service calls refused (403); the token itself and its catalog credentials last the Job's whole deadline.
+* **Per-user keys are only used in a direct conversation.** A scheduled turn mints no per-user credential (accepted risk 255): a
+  tool that needs one answers "needs a direct conversation".
+* **Approve/reject notices** are delivered to the originating conversation at least once (a rare duplicate is possible); a
+  `pending` service can already be keyed (accepted risk 261).
+* **Error codes** on the broker wire (a JSON refusal `{"error", "code"}`; uncoded refusals keep the plain-text body):
+  `secret_missing` (424), `binding_mismatch` (403), `secret_store_unavailable` (503), `destination_denied` (403),
+  `backend_read_only` (409). The coordinator turns the first two into a hint appended to a foreground tool result
+  ("your key for <name> is missing / no longer matches - send it again with `/secret <name>`"; see `docs/tool-author-guide.md`
+  section 9 for the shapes it recognises).
+* **Audit.** Every mutation is audited without values; no API or CLI path returns a value.
+
+### Existing-install checklist (secret backends)
+
+1. Apply the new coordinator and broker images; the coordinator's migration run applies `0034_secret_backends.sql` through
+   `0037_service_notice.sql`. Nothing else changes for an install that stays on `file` and never creates a service.
+2. Apply `deploy/base` again: the broker `8444` Service port and container port, the `broker-ingress` rule and the coordinator's
+   egress to 8444, and the optional policy mount and new env on the coordinator. The broker pod keeps
+   `automountServiceAccountToken: false` unless you add the `secret-backend-kubernetes` component.
+3. `credential_ref.kind` in the catalog schema is now `"Secret" | "file" | "k8s" | "vault"` (`vault` takes `path` and `field`);
+   `"Secret"` is unchanged and equals `"file"`. Existing catalogs need no edit unless an entry is named `s`, which is now reserved
+   (both processes refuse to start with it).
+4. Choose a backend (`KUBECLAW_SECRET_BACKEND`, on broker and coordinator), check `KUBECLAW_INTERNAL_RANGES` is set, restart.
+   For `kubernetes`: `kubectl apply -k deploy/secret-namespaces` and the `secret-backend-kubernetes` component. For `vault`:
+   the component as well, the Vault role, and `KUBECLAW_VAULT_KV_MOUNT` / `KUBECLAW_VAULT_PREFIX` on both processes.
+5. Optional: the policy ConfigMap and the `service-policy` component (modes B/C), then the `dynamic-egress` component.
+6. Grant `admin:secrets` / `admin:services` to the operators who need them (`admin:*` already covers them).
+7. Rollback: a **config** rollback to `file` needs no database change (see "Switching backends: order, smoke test and rollback"
+   above). A **binary** rollback does not work against the migrated schema: the store runs its migrations without ignoring
+   unknown ones, so an older coordinator refuses to start (`VersionMissing`) once `0034`-`0037` are applied. Restore the database
+   from a backup taken before the upgrade, or drop the four migrations' objects by hand and delete their rows from
+   `_sqlx_migrations`. Managed secrets stay in the backend and are simply unused.
+8. Postgres 15 or newer is required (`0034` uses `UNIQUE NULLS NOT DISTINCT`).
+
+## Open items carried from the design
+
+See `docs/PROJECT-STATE.md` §4 for the numbered accepted-risk entries.
+
+- Catalog / `broker-egress` / `KUBECLAW_INTERNAL_RANGES` must be kept in
+  sync by hand (R2, step 8).
+- Bootstrap (this whole document) is manual CLI, not automated (R3).
+- The pinned ClusterIPs must fall inside your cluster's real Service CIDR
+  (R4, step 3).
+- The production overlay is validated by render and server-side dry-run
+  only — it is never rolled out against a live cluster in CI (R5, no CI
+  cluster exists).

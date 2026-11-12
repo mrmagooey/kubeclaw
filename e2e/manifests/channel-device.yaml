@@ -1,0 +1,75 @@
+# G7 reference DEVICE vehicle (reference/channel-device): stands in for a third-party device-bound adapter (Signal and the like).
+# T1 per the architecture spec's trust-tier table; egress to coordinator:9000 only (kubeclaw-workload-t1-egress), no broker use.
+#   - `kubeclaw.io/workload: "true"` is what `kubeclaw-workload-egress` selects (without it the pod is matched by NO
+#     NetworkPolicy, i.e. unrestricted egress: this bug has shipped in this repo twice).
+#   - `kubeclaw.io/tier: "t1"` (with the label above) is what `kubeclaw-workload-t1-egress` selects: coordinator:9000/9001.
+# The Secret `channel-device-credentials` (key `credential`) is created by e2e/tests/support/device.rs from the credential
+# `seed-e2e-fixture` prints, NOT by cluster-up.sh: this Pod sits ContainerCreating until then (the channel-web.yaml precedent).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: channel-device
+  namespace: kubeclaw-e2e
+  labels:
+    app: channel-device
+    kubeclaw.io/workload: "true"
+    kubeclaw.io/tier: "t1"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: channel-device
+  template:
+    metadata:
+      labels:
+        app: channel-device
+        kubeclaw.io/workload: "true"
+        kubeclaw.io/tier: "t1"
+    spec:
+      automountServiceAccountToken: false
+      dnsPolicy: "None"
+      dnsConfig:
+        nameservers: ["10.96.0.53"]
+      containers:
+        - name: channel-device
+          image: kubeclaw-channel-device:e2e
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 8080
+          env:
+            - name: KUBECLAW_COORDINATOR_ADDR
+              value: "http://coordinator.kubeclaw-e2e.svc.cluster.local:9000"
+            - name: KUBECLAW_CHANNEL_INSTANCE_ID
+              value: "device-e2e"
+            - name: KUBECLAW_CHANNEL_CREDENTIAL_FILE
+              value: /var/run/kubeclaw/channel/credential
+            - name: KUBECLAW_HTTP_BIND
+              value: "0.0.0.0:8080"
+          volumeMounts:
+            - name: channel-device-credentials
+              mountPath: /var/run/kubeclaw/channel
+              readOnly: true
+          readinessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 3
+      volumes:
+        - name: channel-device-credentials
+          secret:
+            secretName: channel-device-credentials
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: channel-device
+  namespace: kubeclaw-e2e
+  labels:
+    app: channel-device
+spec:
+  selector:
+    app: channel-device
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080

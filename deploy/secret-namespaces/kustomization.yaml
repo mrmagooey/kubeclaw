@@ -1,0 +1,7 @@
+# Standalone: apply with `kubectl apply -k deploy/secret-namespaces`. Deliberately NOT part of
+# deploy/base or an overlay: a root `namespace:` field would overwrite the namespaces of the
+# Roles below. The only thing an operator edits is the RoleBinding subject namespace in
+# broker-rbac.yaml (default `kubeclaw`).
+resources:
+  - namespaces.yaml
+  - broker-rbac.yaml

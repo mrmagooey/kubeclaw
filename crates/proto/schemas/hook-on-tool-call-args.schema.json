@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HookOnToolCallArguments",
+  "description": "The `arguments` of a `kubeclaw/on_tool_call` call. additionalProperties is false: this is the exact object the turn loop builds. `tool` is the model-visible tool name; `source` says where the tool comes from; `arguments` is the JSON the model sent, validated against the tool's input schema, except for builtin (`kubeclaw/*`) tools, whose arguments the tool checks later (do not assume a builtin's arguments are a well-formed object); `capability` and `raw_tool` are present only for source `capability`. The tool_use id travels in the request `_meta[\"kubeclaw/tool_use_id\"]`, not here. turn_kind is \"gateway\" for a call a capability makes through the workload gateway's /mcp under a user-mode delegation (no model turn exists there). A guard answers through `_meta[\"kubeclaw/verdict\"]`: absent passes, `deny` refuses (optional `_meta[\"kubeclaw/user_message\"]`), `rewrite` replaces the arguments with the object in `_meta[\"kubeclaw/arguments\"]`.",
+  "type": "object",
+  "required": ["tool", "source", "turn_kind", "arguments"],
+  "additionalProperties": false,
+  "properties": {
+    "tool": { "type": "string" },
+    "source": { "enum": ["builtin", "registry", "capability"] },
+    "turn_kind": { "enum": ["inbound", "scheduled", "task_result", "gateway"] },
+    "arguments": {},
+    "capability": { "type": "string" },
+    "raw_tool": { "type": "string" }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "source": { "const": "capability" } }, "required": ["source"] },
+      "then": { "required": ["capability", "raw_tool"] },
+      "else": { "not": { "anyOf": [{ "required": ["capability"] }, { "required": ["raw_tool"] }] } }
+    }
+  ]
+}

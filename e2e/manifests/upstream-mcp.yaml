@@ -1,0 +1,71 @@
+# Capability `upstream` e2e (docs/specs/2026-11-09-v2-capability-upstream.md section 7): an UNMODIFIED third-party-style MCP server
+# (fake-upstream-mcp, which knows only a static bearer read from a file) as its own Deployment + Service in the e2e namespace,
+# bound on 0.0.0.0 so BOTH the broker (the `mcp-static` catalog entry) and, for the negative control, the coordinator can reach it.
+# NOT in kustomization.yaml: the test creates the `upstream-mcp-token` Secret (the same value it patches into
+# broker-credentials/mcp-static-token) and applies this file. The pod carries `kubeclaw.io/role: capability` (what the coordinator's
+# egress peer selects) and deliberately NOT `kubeclaw.io/workload`.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: upstream-mcp
+  namespace: kubeclaw-e2e
+  labels:
+    app: upstream-mcp
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: upstream-mcp
+  template:
+    metadata:
+      labels:
+        app: upstream-mcp
+        kubeclaw.io/role: capability
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532   # the distroless image user is the non-numeric `nonroot`: kubelet needs a numeric uid to verify
+      containers:
+        - name: upstream
+          image: capability-auth-proxy:e2e
+          imagePullPolicy: Never
+          command: ["/usr/local/bin/fake-upstream-mcp"]
+          ports:
+            - containerPort: 9090
+          env:
+            - name: FAKE_UPSTREAM_TOKEN_FILE
+              value: "/var/run/upstream/token"
+            - name: FAKE_UPSTREAM_BIND
+              value: "0.0.0.0:9090"
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+          volumeMounts:
+            - name: upstream-token
+              mountPath: /var/run/upstream
+              readOnly: true
+          readinessProbe:
+            tcpSocket:
+              port: 9090
+            initialDelaySeconds: 1
+            periodSeconds: 2
+      volumes:
+        - name: upstream-token
+          secret:
+            secretName: upstream-mcp-token
+            items:
+              - key: token
+                path: token
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: upstream-mcp
+  namespace: kubeclaw-e2e
+spec:
+  selector:
+    app: upstream-mcp
+  ports:
+    - port: 9090
+      targetPort: 9090

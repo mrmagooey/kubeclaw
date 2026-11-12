@@ -1,0 +1,63 @@
+# This is the one Job manifest checked into git; used verbatim by the
+# passthrough test. The credentialed, egress-denial and expired-token
+# scenarios need different env/stdin/labels per assertion, so the test
+# builds those three from a small Rust template instead of duplicating
+# near-identical YAML files.
+#
+# Env var is HTTP_GET_BASE_URL, matching `reference/tool-http-get/src/main.rs`
+# (`BASE_URL_ENV`) exactly — not the illustrative `TOOL_BASE_URL` this
+# manifest originally sketched, which doesn't exist in the shipped tool.
+#
+# No `command: ["/bin/sh", "-c", "echo ... | tool"]` here (as this manifest
+# originally sketched): `tool-http-get:e2e` is built `FROM
+# gcr.io/distroless/static-debian12:nonroot` (Task 11's deliberate choice -
+# "no shell, no package manager, non-root UID by default"), which has no
+# `/bin/sh` at all - verified directly against this cluster
+# ("exec: \"/bin/sh\": stat /bin/sh: no such file or directory"). The tool's
+# real contract reads JSON from stdin, so `stdin`/`stdinOnce` below plus the
+# image's own ENTRYPOINT is what feeds it: the test process attaches
+# (`kubectl attach -i`) once the pod is Running and writes the invocation
+# JSON itself, closing stdin to send EOF.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: tool-passthrough
+  namespace: kubeclaw-e2e
+  labels:
+    kubeclaw.io/workload: "true"
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 60
+  ttlSecondsAfterFinished: 300
+  template:
+    metadata:
+      labels:
+        kubeclaw.io/workload: "true"
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      dnsPolicy: "None"
+      dnsConfig:
+        nameservers:
+          - 10.96.0.53
+      containers:
+        - name: tool
+          image: tool-http-get:e2e
+          imagePullPolicy: Never
+          env:
+            - name: HTTP_GET_BASE_URL
+              value: "http://broker.kubeclaw-e2e.svc.cluster.local:8443/echo-passthrough"
+          stdin: true
+          stdinOnce: true
+          volumeMounts:
+            - name: token
+              mountPath: /var/run/kubeclaw
+              readOnly: true
+            - name: workspace
+              mountPath: /workspace
+      volumes:
+        - name: token
+          secret:
+            secretName: tool-passthrough-token
+        - name: workspace
+          emptyDir: {}

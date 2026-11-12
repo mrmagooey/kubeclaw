@@ -1,0 +1,174 @@
+# (No "# syntax=" directive: the built-in BuildKit frontend supports RUN --mount
+# cache mounts, and omitting it avoids a registry round trip on every build.)
+#
+# e2e-only image set: ONE shared cargo build per libc flavour, one
+# `--target <name>` runtime stage per image. Built on the HOST docker daemon
+# by e2e/build-images.sh (persistent BuildKit cache) and loaded into minikube.
+# Context is the repo root. Production images keep using the per-crate
+# Dockerfiles (crates/broker/Dockerfile, crates/coordinator/Dockerfile).
+#
+# Two builders because the old per-crate Dockerfiles used two flavours and the
+# runtime bases are kept exactly as they were:
+#   musl   (rust alpine)   -> distroless/static   (broker, coordinator, ...)
+#   glibc  (rust bookworm) -> distroless/cc       (channel-*, tcp-echo)
+# Rust version below must match rust-toolchain.toml (channel) and the per-crate
+# Dockerfiles (rust:1.98.1-*); bump them together.
+# Freshness: cargo fingerprints workspace crates by source mtime, and COPY'd mtimes come
+# from the host (older after a branch switch/merge), so a persistent target cache could
+# reuse a STALE workspace lib. e2e/cargo-fresh.sh makes freshness content-based: all
+# sources get a fixed old mtime, and only files whose sha256 changed since the last
+# successful build (list kept in the target cache) are touched. See that script.
+# The cache-mounted target dir makes a one-file change an incremental compile;
+# the binaries are copied out of it because cache mounts are not in the layer.
+
+FROM rust:1.98.1-alpine AS builder-musl
+RUN apk add --no-cache musl-dev
+WORKDIR /build
+COPY e2e/cargo-fresh.sh /usr/local/bin/cargo-fresh.sh
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY reference ./reference
+COPY conformance ./conformance
+RUN --mount=type=cache,id=kubeclaw-e2e-cargo-registry,sharing=locked,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=kubeclaw-e2e-cargo-git,sharing=locked,target=/usr/local/cargo/git \
+    --mount=type=cache,id=kubeclaw-e2e-target-musl,sharing=locked,target=/build/target \
+    cargo-fresh.sh prepare \
+ && cargo build --release \
+      -p kubeclaw-broker -p kubeclaw-coordinator \
+      -p capability-echo -p capability-summarise -p capability-external \
+      -p capability-auth-proxy \
+      -p tool-http-get -p tool-http-request -p tool-workspace-read -p tool-slow -p fake-llm \
+      -p kubeclaw-conformance-channel -p kubeclaw-conformance-capability \
+ && cargo-fresh.sh commit \
+ && mkdir /out \
+ && for b in kubeclaw-broker kubeclaw-coordinator capability-echo capability-summarise capability-external \
+             capability-auth-proxy fake-upstream-mcp \
+             tool-http-get tool-http-request tool-workspace-read tool-slow fake-llm \
+             kubeclaw-conformance-channel kubeclaw-conformance-capability; do \
+      cp "target/release/$b" /out/; \
+    done
+
+FROM rust:1.98.1-slim-bookworm AS builder-glibc
+WORKDIR /build
+COPY e2e/cargo-fresh.sh /usr/local/bin/cargo-fresh.sh
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY reference ./reference
+COPY conformance ./conformance
+RUN --mount=type=cache,id=kubeclaw-e2e-cargo-registry-glibc,sharing=locked,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=kubeclaw-e2e-cargo-git-glibc,sharing=locked,target=/usr/local/cargo/git \
+    --mount=type=cache,id=kubeclaw-e2e-target-glibc,sharing=locked,target=/build/target \
+    cargo-fresh.sh prepare \
+ && cargo build --release \
+      -p kubeclaw-channel-local -p kubeclaw-channel-web \
+      -p kubeclaw-channel-matrix -p kubeclaw-channel-irc -p kubeclaw-tcp-echo -p kubeclaw-channel-device \
+ && cargo-fresh.sh commit \
+ && mkdir /out \
+ && for b in kubeclaw-channel-local kubeclaw-channel-web kubeclaw-channel-matrix \
+             kubeclaw-channel-irc kubeclaw-tcp-echo kubeclaw-channel-device; do \
+      cp "target/release/$b" /out/; \
+    done
+
+# ---- runtime stages: distroless static (musl binaries) ----
+FROM gcr.io/distroless/static-debian12:nonroot AS broker
+COPY --from=builder-musl /out/kubeclaw-broker /usr/local/bin/kubeclaw-broker
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/kubeclaw-broker"]
+
+FROM gcr.io/distroless/static-debian12:nonroot AS coordinator
+COPY --from=builder-musl /out/kubeclaw-coordinator /usr/local/bin/kubeclaw-coordinator
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/kubeclaw-coordinator"]
+
+FROM gcr.io/distroless/static-debian12:nonroot AS capability-echo
+COPY --from=builder-musl /out/capability-echo /usr/local/bin/capability-echo
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/capability-echo"]
+
+FROM gcr.io/distroless/static-debian12:nonroot AS capability-summarise
+COPY --from=builder-musl /out/capability-summarise /usr/local/bin/capability-summarise
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/capability-summarise"]
+
+FROM gcr.io/distroless/static-debian12:nonroot AS capability-external
+COPY --from=builder-musl /out/capability-external /usr/local/bin/capability-external
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/capability-external"]
+
+FROM gcr.io/distroless/static-debian12:nonroot AS capability-auth-proxy
+COPY --from=builder-musl /out/capability-auth-proxy /usr/local/bin/capability-auth-proxy
+COPY --from=builder-musl /out/fake-upstream-mcp /usr/local/bin/fake-upstream-mcp
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/capability-auth-proxy"]
+
+FROM gcr.io/distroless/static-debian12:nonroot AS tool-http-get
+COPY --from=builder-musl /out/tool-http-get /usr/local/bin/tool-http-get
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/tool-http-get"]
+
+FROM gcr.io/distroless/static-debian12:nonroot AS tool-http-request
+COPY --from=builder-musl /out/tool-http-request /usr/local/bin/tool-http-request
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/tool-http-request"]
+
+FROM gcr.io/distroless/static-debian12:nonroot AS tool-workspace-read
+COPY --from=builder-musl /out/tool-workspace-read /usr/local/bin/tool-workspace-read
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/tool-workspace-read"]
+
+FROM gcr.io/distroless/static-debian12:nonroot AS tool-slow
+COPY --from=builder-musl /out/tool-slow /usr/local/bin/tool-slow
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/tool-slow"]
+
+FROM gcr.io/distroless/static-debian12:nonroot AS fake-llm
+COPY --from=builder-musl /out/fake-llm /usr/local/bin/fake-llm
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/fake-llm"]
+
+# Released conformance harness (scripts/release.sh builds this target; not part of the e2e image set).
+FROM gcr.io/distroless/static-debian12:nonroot AS conformance-channel
+COPY --from=builder-musl /out/kubeclaw-conformance-channel /usr/local/bin/kubeclaw-conformance-channel
+USER nonroot:nonroot
+EXPOSE 9000
+ENTRYPOINT ["/usr/local/bin/kubeclaw-conformance-channel"]
+CMD ["0.0.0.0:9000"]
+
+# Released capability conformance kit (scripts/release.sh builds this target; not part of the e2e image set).
+# It serves /keys and /keys.jwks on --keys-bind (default 127.0.0.1:9100); pass --keys-bind 0.0.0.0:9100 in a container.
+FROM gcr.io/distroless/static-debian12:nonroot AS conformance-capability
+COPY --from=builder-musl /out/kubeclaw-conformance-capability /usr/local/bin/kubeclaw-conformance-capability
+USER nonroot:nonroot
+EXPOSE 9100
+ENTRYPOINT ["/usr/local/bin/kubeclaw-conformance-capability"]
+
+# ---- runtime stages: distroless cc (glibc binaries) ----
+FROM gcr.io/distroless/cc-debian12:nonroot AS channel-local
+COPY --from=builder-glibc /out/kubeclaw-channel-local /usr/local/bin/kubeclaw-channel-local
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/kubeclaw-channel-local"]
+
+FROM gcr.io/distroless/cc-debian12:nonroot AS channel-web
+COPY --from=builder-glibc /out/kubeclaw-channel-web /usr/local/bin/kubeclaw-channel-web
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/kubeclaw-channel-web"]
+
+FROM gcr.io/distroless/cc-debian12:nonroot AS channel-device
+COPY --from=builder-glibc /out/kubeclaw-channel-device /usr/local/bin/kubeclaw-channel-device
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/kubeclaw-channel-device"]
+
+FROM gcr.io/distroless/cc-debian12:nonroot AS channel-matrix
+COPY --from=builder-glibc /out/kubeclaw-channel-matrix /usr/local/bin/kubeclaw-channel-matrix
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/kubeclaw-channel-matrix"]
+
+FROM gcr.io/distroless/cc-debian12:nonroot AS channel-irc
+COPY --from=builder-glibc /out/kubeclaw-channel-irc /usr/local/bin/kubeclaw-channel-irc
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/kubeclaw-channel-irc"]
+
+FROM gcr.io/distroless/cc-debian12:nonroot AS tcp-echo
+COPY --from=builder-glibc /out/kubeclaw-tcp-echo /usr/local/bin/kubeclaw-tcp-echo
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/kubeclaw-tcp-echo"]

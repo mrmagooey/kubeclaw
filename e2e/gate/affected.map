@@ -1,0 +1,76 @@
+# <glob> <token>...   tokens: a file stem, @full (every cluster file), @docs (the no-cluster set only), @none.
+# Globs match repo-relative paths with bash [[ == ]]: `*` matches across `/`. All matching rules are unioned; a rule whose glob starts with `~` is a
+# FALLBACK that applies only when no other rule matched the path. `e2e/tests/<x>.rs` (selects <x>) is built into gate.sh.
+# Anything under crates/ reference/ conformance/ deploy/ e2e/ that no rule matches selects @full.
+docs/* @docs
+CHANGELOG.md @docs
+README* @docs
+e2e/tests/support/* @full
+e2e/gate.sh @none
+e2e/gate/* @none
+~e2e/*.sh install_e2e harness_safety keyring_adoption
+e2e/images.Dockerfile install_e2e harness_safety
+e2e/manifests/* install_e2e harness_safety
+e2e/manifests/fake-llm.yaml turn context findings websocket
+e2e/manifests/capability-*.yaml capability capability_conformance capability_credentials hook_extensions guard_hooks mandatory_hook_scope capability_tools
+e2e/manifests/vault.yaml secret_backends
+e2e/manifests/service-policy.yaml secret_backends
+e2e/manifests/egress-profiles.yaml egress egress_profiles
+e2e/manifests/broker-egress-patch.yaml egress egress_profiles capability_upstream
+e2e/manifests/upstream-mcp.yaml capability_upstream
+e2e/manifests/broker-catalog-patch.yaml capability_upstream
+e2e/manifests/dex.yaml tool_approval identity conversation_ownership admin_login registration_policy
+e2e/manifests/channel-*.yaml irc matrix device_identity channel_delivery_ack channel_limits
+e2e/manifests/kustomization.yaml @full
+deploy/* keyring_adoption install_render deploy_ops_render secret_manifests_internal secret_manifests_k8s install_e2e admin_port_policy egress netpol_probe graceful_shutdown
+deploy/base/* @full
+crates/proto/* @full
+Cargo.toml @full
+Cargo.lock @full
+rust-toolchain.toml @full
+crates/store/migrations/* @full
+crates/coordinator/src/config.rs @full
+crates/coordinator/src/lib.rs @full
+crates/coordinator/src/bin/* @full
+crates/store/src/* registry registry_authz_dod identity principal_lifecycle audit_admin quota_admin user_disable conversation_ownership background_tasks schedule_lifecycle group_admin unverified_ceiling tool_approval triage_batch_a registration_policy attachment_handles task_complete_hook small_interface_items guard_hooks hook_notices task_progress_output task_join mandatory_hook_scope conversation_context parallel_tool_calls retained_attachment_text capability_upstream capability_tools hook_extensions
+crates/policy/* registry registry_authz_dod identity principal_lifecycle audit_admin quota_admin user_disable conversation_ownership background_tasks schedule_lifecycle group_admin unverified_ceiling tool_approval
+crates/broker/src/proxy* egress egress_profiles public_egress https_proxy tcp_entries range_egress tunnel websocket capability_upstream
+crates/broker/src/tcp* egress egress_profiles public_egress https_proxy tcp_entries range_egress tunnel websocket
+crates/broker/src/public* egress egress_profiles public_egress https_proxy tcp_entries range_egress tunnel websocket
+crates/broker/src/egress* egress egress_profiles public_egress https_proxy tcp_entries range_egress tunnel websocket
+~crates/broker/* cred_positions secret_backends capability_credentials capability_user_credentials capability_auth_proxy turn workload_identity triage_batch_a task_complete_hook conversation_context capability_upstream
+crates/coordinator/src/turn/* turn turn_control oidc_cancel context findings session_pin tool_argument_validation tool_call_meta rich_results websocket attachment_handles task_complete_hook small_interface_items guard_hooks typed_tool_failures hook_notices task_progress_output task_join mandatory_hook_scope conversation_context parallel_tool_calls retained_attachment_text capability_upstream capability_tools hook_extensions
+crates/coordinator/src/llm/* turn turn_control oidc_cancel context findings session_pin tool_argument_validation tool_call_meta rich_results websocket attachment_handles small_interface_items
+crates/coordinator/src/capability/* capability capability_conformance capability_credentials capability_health capability_composition capability_auth_proxy workload_identity hook_extensions guard_hooks system_prompt_turn_pre_args turn_post_text background_tasks typed_tool_failures mandatory_hook_scope parallel_tool_calls capability_upstream capability_tools
+crates/coordinator/src/gateway/* capability capability_conformance capability_credentials capability_health capability_composition capability_auth_proxy workload_identity hook_extensions guard_hooks system_prompt_turn_pre_args turn_post_text background_tasks attachment_handles task_complete_hook small_interface_items task_progress_output mandatory_hook_scope capability_upstream capability_tools
+crates/coordinator/src/jobs/* background_jobs background_tasks tool_scratch tool_pod_small graceful_shutdown oidc_cancel egress_profiles tool_approval attachment_handles typed_tool_failures task_progress_output task_join parallel_tool_calls
+crates/coordinator/src/task/* background_jobs background_tasks tool_scratch tool_pod_small graceful_shutdown oidc_cancel egress_profiles tool_approval task_complete_hook typed_tool_failures hook_notices task_progress_output task_join conversation_context
+crates/coordinator/src/admin/* admin_api_keys admin_errors admin_item_routes admin_login admin_pagination admin_read_only registry registry_addon identity conversation_ownership principal_lifecycle quota_admin audit_admin user_disable secret_backends signed_webhook unverified_ceiling triage_batch_a registration_policy task_complete_hook small_interface_items guard_hooks task_join mandatory_hook_scope parallel_tool_calls retained_attachment_text capability_upstream capability_tools hook_extensions
+crates/coordinator/src/auth/* admin_api_keys admin_login identity conversation_ownership signed_webhook oidc_cancel registration_policy
+crates/coordinator/src/identity* admin_login identity conversation_ownership principal_lifecycle user_disable registration_policy typed_tool_failures
+crates/coordinator/src/registration.rs registration_policy identity
+crates/coordinator/src/principal* identity principal_lifecycle user_disable audit_admin task_complete_hook conversation_context
+crates/coordinator/src/lifecycle.rs principal_lifecycle task_complete_hook
+crates/coordinator/src/hook_notice.rs hook_notices
+crates/coordinator/src/quota* quota_admin audit_admin attachment_handles
+crates/coordinator/src/secrets* secret_backends capability_user_credentials typed_tool_failures
+crates/coordinator/src/channel/* channel_delivery_ack channel_limits presence attachments attachment_names attachment_hook_contract irc matrix signed_webhook device_identity tunnel registration_policy small_interface_items typed_tool_failures conversation_context
+crates/coordinator/src/blob.rs attachments attachment_names attachment_hook_contract triage_batch_a small_interface_items
+crates/coordinator/src/schedule/* schedule_lifecycle turn_control typed_tool_failures
+reference/channel-http/* @full
+reference/channel-irc/* irc
+reference/channel-matrix/* matrix
+reference/channel-device/* device_identity conversation_context
+reference/channel-webhook/* signed_webhook
+reference/channel-web/* identity websocket registration_policy
+reference/capability-echo/* capability capability_conformance hook_extensions guard_hooks attachment_hook_contract background_tasks tool_approval attachment_handles task_complete_hook small_interface_items hook_notices mandatory_hook_scope conversation_context parallel_tool_calls retained_attachment_text capability_tools
+reference/capability-external/* capability_credentials capability_user_credentials capability_health workload_identity
+reference/capability-auth-proxy/* capability_auth_proxy capability_upstream
+reference/capability-summarise/* capability capability_conformance mandatory_hook_scope
+reference/tool-slow/* tool_scratch tool_pod_small background_jobs oidc_cancel attachment_handles task_progress_output task_join
+reference/tool-http-get/* turn egress cred_positions turn_control session_pin
+reference/tool-http-request/* secret_backends
+reference/tool-workspace-read/* attachments
+reference/tcp-echo/* tcp_entries tunnel
+reference/fake-llm/* turn context findings attachments websocket capability_composition attachment_handles small_interface_items parallel_tool_calls
+conformance/* capability capability_conformance hook_extensions task_complete_hook

@@ -1,0 +1,236 @@
+//! Integration: the real `kubeclaw-coordinator` binary drains and exits 0 on
+//! SIGTERM. As PID 1 in its container the coordinator gets no default signal
+//! action, so without a handler every rolling update waits out the grace
+//! period. Needs Postgres (shared fixture) but no cluster: the Kubernetes
+//! client is built from a fake kubeconfig and never dialled.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+struct Coordinator {
+    child: Child,
+    admin: String,
+    ports: Vec<String>,
+    stderr_path: std::path::PathBuf,
+    _dir: tempfile::TempDir,
+    _db: kubeclaw_test_support::Guard,
+}
+
+/// Never orphan a coordinator when an assertion fails mid-test.
+impl Drop for Coordinator {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn free_addr() -> String {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    format!("127.0.0.1:{}", l.local_addr().unwrap().port())
+}
+
+const FAKE_KUBECONFIG: &str = r#"apiVersion: v1
+kind: Config
+clusters:
+- name: c
+  cluster: {server: "http://127.0.0.1:1"}
+contexts:
+- name: x
+  context: {cluster: c, user: u}
+current-context: x
+users:
+- name: u
+  user: {token: t}
+"#;
+
+async fn start() -> Coordinator {
+    let (db_url, guard) = kubeclaw_test_support::fresh_db_url().await;
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = dir.path().join("catalog.json");
+    std::fs::write(&catalog, r#"{"entries":[]}"#).unwrap();
+    let keyring = dir.path().join("keyring.json");
+    std::fs::write(
+        &keyring,
+        kubeclaw_broker::KeyRing::generate("k1").to_json().unwrap(),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&keyring, std::fs::Permissions::from_mode(0o400)).unwrap();
+    }
+    let kubeconfig = dir.path().join("kubeconfig");
+    std::fs::write(&kubeconfig, FAKE_KUBECONFIG).unwrap();
+    let (grpc, blob, admin, gateway) = (free_addr(), free_addr(), free_addr(), free_addr());
+    // stderr goes to a file so a startup failure is diagnosable.
+    let stderr_path = dir.path().join("coordinator.stderr");
+    let stderr_file = std::fs::File::create(&stderr_path).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_kubeclaw-coordinator"))
+        .env("KUBECLAW_DATABASE_URL", &db_url)
+        .env("KUBECLAW_NAMESPACE", "ns")
+        .env("KUBECLAW_CATALOG_PATH", &catalog)
+        .env("KUBECLAW_KEYRING_PATH", &keyring)
+        .env(
+            "KUBECLAW_BROKER_ANTHROPIC_BASE_URL",
+            "http://127.0.0.1:1/anthropic",
+        )
+        .env("KUBECLAW_RESTRICTED_DNS_IP", "10.0.0.1")
+        .env("KUBECLAW_WORKSPACE_INIT_IMAGE", "img")
+        .env("KUBECLAW_IDENTITY_TOKEN_MAX_BYTES", "6144")
+        .env("KUBECLAW_GRPC_BIND", &grpc)
+        .env("KUBECLAW_BLOB_BIND", &blob)
+        .env("KUBECLAW_ADMIN_BIND", &admin)
+        .env("KUBECLAW_GATEWAY_BIND", &gateway)
+        .env("KUBECONFIG", &kubeconfig)
+        .env_remove("KUBERNETES_SERVICE_HOST")
+        .stdout(Stdio::null())
+        .stderr(stderr_file)
+        .spawn()
+        .expect("spawn kubeclaw-coordinator");
+    let mut c = Coordinator {
+        child,
+        admin: admin.clone(),
+        ports: vec![grpc, blob, admin, gateway],
+        stderr_path,
+        _dir: dir,
+        _db: guard,
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !c.ports.iter().all(|p| TcpStream::connect(p).is_ok()) {
+        if let Some(st) = c.child.try_wait().unwrap() {
+            let log = std::fs::read_to_string(&c.stderr_path).unwrap_or_default();
+            let tail: Vec<&str> = log.lines().rev().take(15).collect();
+            panic!(
+                "coordinator exited during startup: {st}\nstderr tail:\n{}",
+                tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "coordinator never started serving"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    c
+}
+
+fn sigterm(child: &Child) {
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+}
+
+fn wait_exit(child: &mut Child, within: Duration) -> std::process::ExitStatus {
+    let deadline = Instant::now() + within;
+    loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            return st;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("coordinator did not exit within {within:?} of SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_makes_an_idle_coordinator_exit_zero_promptly() {
+    let mut c = start().await;
+    sigterm(&c.child);
+    let st = wait_exit(&mut c.child, Duration::from_secs(5));
+    assert!(st.success(), "expected exit 0, got {st}");
+}
+
+/// A request still arriving on the admin listener when SIGTERM lands is
+/// answered before exit; the listeners stop accepting meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_lets_an_in_flight_admin_request_finish_before_exit() {
+    let mut c = start().await;
+    let mut s = TcpStream::connect(&c.admin).unwrap();
+    // `/authenticate` extracts its JSON body first: genuinely in flight
+    // until the body completes.
+    s.write_all(
+        b"POST /authenticate HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\
+          Content-Length: 2\r\nConnection: close\r\n\r\n{",
+    )
+    .unwrap();
+    // No production hook shows the server has begun the request, so give it a
+    // generous margin (>= 1 s); if it had not, the connection would be closed
+    // on shutdown and the response assertion fails (flaky, never a false pass).
+    std::thread::sleep(Duration::from_millis(1000));
+    sigterm(&c.child);
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(
+        c.child.try_wait().unwrap().is_none(),
+        "coordinator exited with a request still in flight"
+    );
+    assert!(
+        TcpStream::connect(&c.admin).is_err(),
+        "admin listener must stop accepting once draining"
+    );
+    s.write_all(b"}").unwrap();
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 "), "no response: {resp:?}");
+    let st = wait_exit(&mut c.child, Duration::from_secs(5));
+    assert!(st.success(), "expected exit 0, got {st}");
+}
+
+/// A SIGTERM delivered while the coordinator is still starting up (here:
+/// blocked connecting to a Postgres that accepts the TCP connection and then
+/// never answers) exits 0 promptly instead of being ignored.
+#[test]
+fn sigterm_during_startup_exits_zero_promptly() {
+    let fake_pg = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = fake_pg.local_addr().unwrap().port();
+    let dir = tempfile::tempdir().unwrap();
+    struct Kill(Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    // Guard built straight after spawn so no early panic leaks the child.
+    let mut k = Kill(
+        Command::new(env!("CARGO_BIN_EXE_kubeclaw-coordinator"))
+            .env(
+                "KUBECLAW_DATABASE_URL",
+                format!("postgres://u:p@127.0.0.1:{port}/db"),
+            )
+            .env("KUBECLAW_NAMESPACE", "ns")
+            .env("KUBECLAW_CATALOG_PATH", dir.path().join("c.json"))
+            .env("KUBECLAW_KEYRING_PATH", dir.path().join("k.json"))
+            .env(
+                "KUBECLAW_BROKER_ANTHROPIC_BASE_URL",
+                "http://127.0.0.1:1/anthropic",
+            )
+            .env("KUBECLAW_RESTRICTED_DNS_IP", "10.0.0.1")
+            .env("KUBECLAW_WORKSPACE_INIT_IMAGE", "img")
+            .env("KUBECLAW_IDENTITY_TOKEN_MAX_BYTES", "6144")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn kubeclaw-coordinator"),
+    );
+    // The coordinator reaching the DB connect (our listener sees the TCP
+    // connection) proves it is past the handler install and mid-startup.
+    fake_pg.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let _conn = loop {
+        match fake_pg.accept() {
+            Ok(c) => break c,
+            Err(_) => {
+                assert!(
+                    k.0.try_wait().unwrap().is_none(),
+                    "exited before connecting"
+                );
+                assert!(Instant::now() < deadline, "never reached the DB connect");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    };
+    sigterm(&k.0);
+    let st = wait_exit(&mut k.0, Duration::from_secs(5));
+    assert!(st.success(), "expected exit 0, got {st}");
+}

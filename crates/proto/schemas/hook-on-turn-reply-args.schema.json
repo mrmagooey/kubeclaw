@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HookOnTurnReplyArguments",
+  "description": "The `arguments` of a `kubeclaw/on_turn_reply` call. additionalProperties is false: this is the exact object the turn loop builds. `turn_kind` and `reply` (the whole turn's model text, exactly what OutboundEnd.text would carry; empty when the model produced only rich output) are sent to every on_turn_reply capability; `text` (the turn's user text, absent for a task-result turn) is present only for a capability whose hook_config opted in with `include_text`; `rich` (the turn's attachments, then its links, in that order; `data` is the standard base64 of the exact bytes and is replaced by `data_omitted: true` for an item that does not fit the row's payload budget) is present only for a capability whose hook_config opted in with `include_rich`, and only when the turn has at least one attachment or link, then with both arrays.",
+  "type": "object",
+  "required": ["turn_kind", "reply"],
+  "additionalProperties": false,
+  "properties": {
+    "turn_kind": { "enum": ["inbound", "scheduled", "task_result"] },
+    "reply": { "type": "string" },
+    "text": { "type": "string" },
+    "rich": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["attachments", "links"],
+      "properties": {
+        "attachments": {
+          "type": "array", "maxItems": 10,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["source", "mimeType", "size", "sha256"],
+            "properties": {
+              "source": { "enum": ["tool", "task"] },
+              "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+              "mimeType": { "type": "string", "minLength": 1 },
+              "size": { "type": "integer", "minimum": 0 },
+              "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+              "data": { "type": "string" },
+              "data_omitted": { "const": true }
+            },
+            "not": { "required": ["data", "data_omitted"] }
+          }
+        },
+        "links": {
+          "type": "array", "maxItems": 20,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["uri"],
+            "properties": {
+              "uri": { "type": "string", "minLength": 1, "maxLength": 2048 },
+              "title": { "type": "string", "minLength": 1, "maxLength": 200 }
+            }
+          }
+        }
+      }
+    }
+  }
+}

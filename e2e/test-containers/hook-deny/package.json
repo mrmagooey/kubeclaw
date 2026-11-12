@@ -1,9 +1,0 @@
-{
-  "name": "kubeclaw-test-hook-deny",
-  "version": "1.0.0",
-  "description": "Test container for the hook capability kind — denies search_web, allows everything else",
-  "main": "src/index.js",
-  "scripts": {
-    "start": "node src/index.js"
-  }
-}

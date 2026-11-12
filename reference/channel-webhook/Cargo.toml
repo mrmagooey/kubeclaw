@@ -1,0 +1,24 @@
+[package]
+publish = false
+name = "kubeclaw-channel-webhook"
+edition.workspace = true
+version = "0.1.0"
+
+[[bin]]
+name = "kubeclaw-channel-webhook"
+path = "src/main.rs"
+
+[dependencies]
+kubeclaw-proto = { path = "../../crates/proto" }
+tokio = { version = "1", features = ["full"] }
+tonic = { version = "0.12", features = ["transport"] }
+axum = "0.7"
+bytes = "1"
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+async-stream = "0.3"
+futures = "0.3"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

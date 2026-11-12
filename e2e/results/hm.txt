@@ -1,2 +1,0 @@
-Executed 5/5 tests (5 passed, 0 failed, 0 skipped)
-HM_DONE

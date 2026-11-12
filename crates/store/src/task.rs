@@ -1,0 +1,1360 @@
+//! `task` table access (docs/specs/2026-10-06-v2-background-tasks.md §4-§5). Every transition of the
+//! two state machines is ONE conditional statement (or a `FOR UPDATE` read followed by one), so no
+//! interleaving can complete a cancelled task, deliver twice or revive a terminal row. Rows are never
+//! deleted here: a terminal `(capability, external_id)` pair must stay unique forever (R3).
+
+use crate::conversation::ConversationId;
+use crate::text::{contains_nul, scrub_nul, scrub_nul_str};
+use crate::PrincipalId;
+use chrono::{DateTime, Utc};
+use sqlx::PgPool;
+
+pub const MAX_EXTERNAL_ID_LEN: usize = 128;
+pub const MAX_DESCRIPTION_CHARS: usize = 200;
+pub const MAX_DEADLINE_SECONDS: u64 = 604_800;
+pub const MAX_RUNNING_TASKS_PER_PRINCIPAL: i64 = 20;
+pub const DELIVERY_BACKOFF_BASE_SECS: i64 = 5;
+pub const DELIVERY_BACKOFF_MAX_SECS: i64 = 1800;
+/// Characters of the text blocks kept as `result_preview`.
+pub const PREVIEW_CHARS: usize = 500;
+/// A third failed notification stops the sweeper's attempts (spec R19).
+pub const MAX_CAP_NOTIFY_ATTEMPTS: i32 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TaskId(pub uuid::Uuid);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskStatus {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+    TimedOut,
+}
+
+impl TaskStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TaskStatus::Running => "running",
+            TaskStatus::Completed => "completed",
+            TaskStatus::Failed => "failed",
+            TaskStatus::Cancelled => "cancelled",
+            TaskStatus::TimedOut => "timed_out",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "running" => TaskStatus::Running,
+            "completed" => TaskStatus::Completed,
+            "failed" => TaskStatus::Failed,
+            "cancelled" => TaskStatus::Cancelled,
+            "timed_out" => TaskStatus::TimedOut,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryStatus {
+    None,
+    Pending,
+    Delivered,
+    Undeliverable,
+    Refused,
+}
+
+impl DeliveryStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeliveryStatus::None => "none",
+            DeliveryStatus::Pending => "pending",
+            DeliveryStatus::Delivered => "delivered",
+            DeliveryStatus::Undeliverable => "undeliverable",
+            DeliveryStatus::Refused => "refused",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "none" => DeliveryStatus::None,
+            "pending" => DeliveryStatus::Pending,
+            "delivered" => DeliveryStatus::Delivered,
+            "undeliverable" => DeliveryStatus::Undeliverable,
+            "refused" => DeliveryStatus::Refused,
+            _ => return None,
+        })
+    }
+}
+
+/// A `create_task` input the table CHECKs would refuse, caught first so callers can map it to a typed
+/// refusal (downcast the `anyhow::Error`) instead of an opaque constraint violation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskInputError {
+    /// Not 1..=200 characters, or contains a control character.
+    InvalidDescription,
+}
+
+impl std::fmt::Display for TaskInputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TaskInputError::InvalidDescription => f.write_str(
+                "task description must be 1..=200 characters without control characters",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TaskInputError {}
+
+/// A character a task description may not contain: a Unicode `Cc` control character (`char::is_control`) or a
+/// line/paragraph separator (U+2028/U+2029, `Zl`/`Zp`, which would break the `task <id> started: ...` line). The
+/// table CHECK spells the same set with explicit ranges (never the locale-dependent `[[:cntrl:]]`).
+pub fn is_forbidden_description_char(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+/// The ONE description rule (the table CHECK is the same: `char_length BETWEEN 1 AND 200` and no
+/// `is_forbidden_description_char`), checked after NUL scrubbing (a NUL becomes U+FFFD, which is allowed).
+pub fn valid_description(s: &str) -> bool {
+    let n = s.chars().count();
+    (1..=MAX_DESCRIPTION_CHARS).contains(&n) && !s.chars().any(is_forbidden_description_char)
+}
+
+/// The ONE `external_id` rule (spec §3.2): 1..=128 ASCII bytes of `[A-Za-z0-9._:-]`, first byte
+/// alphanumeric (so `.` and `..` can never be a URL path segment). The table CHECK is the same regex.
+pub fn valid_external_id(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= MAX_EXTERNAL_ID_LEN
+        && b[0].is_ascii_alphanumeric()
+        && b.iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b':' | b'-'))
+}
+
+/// The case-folded key of an `external_id`: Rust ASCII lowercasing (the charset is ASCII, so this is exact and
+/// independent of any database locale: SQL `lower()` is `LC_CTYPE` dependent). The table stores it in
+/// `external_key`; every lookup and the unique index use it, never `lower()` (spec R3).
+pub fn external_key(external_id: &str) -> String {
+    external_id.to_ascii_lowercase()
+}
+
+/// A job row's `external_id` is always `job:<task uuid>`; a capability-reported id may never start with it (D4).
+pub const JOB_KEY_PREFIX: &str = "job:";
+
+pub fn job_external_id(id: uuid::Uuid) -> String {
+    format!("{JOB_KEY_PREFIX}{id}")
+}
+
+/// The audit `via` of a task row: the TOOL for a job row, the CAPABILITY otherwise. The only Rust site that builds
+/// it; the two SQL sites (`timeout_overdue`, the 0030 trigger) use the same `CASE`.
+pub fn via_label(source: &str, name: &str) -> String {
+    if source == "job" {
+        format!("tool:{name}")
+    } else {
+        format!("capability:{name}")
+    }
+}
+
+/// Seconds to wait after `attempts_before` failed delivery attempts: 5 s doubling, capped at 1800 s (R7).
+pub fn delivery_backoff_secs(attempts_before: i32) -> i64 {
+    let shift = attempts_before.clamp(0, 20) as u32;
+    (DELIVERY_BACKOFF_BASE_SECS << shift).min(DELIVERY_BACKOFF_MAX_SECS)
+}
+
+/// The first `PREVIEW_CHARS` characters of the text blocks of an MCP `content` array, joined with
+/// "\n" (an image or a non-array yields nothing). Characters, never bytes.
+pub fn preview_of(content: &serde_json::Value) -> String {
+    let joined = content
+        .as_array()
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+                .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    joined.chars().take(PREVIEW_CHARS).collect()
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskRow {
+    pub id: TaskId,
+    pub source: String,
+    pub capability: String,
+    pub external_id: String,
+    pub principal: PrincipalId,
+    pub channel_instance: String,
+    pub conversation_ref: String,
+    pub conversation_id: Option<uuid::Uuid>,
+    pub origin_turn_id: String,
+    pub description: String,
+    pub status: TaskStatus,
+    pub delivery: DeliveryStatus,
+    pub delivery_attempts: i32,
+    pub delivery_reason: Option<String>,
+    pub next_attempt_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub deadline_at: DateTime<Utc>,
+    pub ended_at: Option<DateTime<Utc>>,
+    pub delivered_at: Option<DateTime<Utc>>,
+    pub cancelled_by: Option<String>,
+    pub cancel_reason: Option<String>,
+    pub result_is_error: Option<bool>,
+    pub result_preview: Option<String>,
+    pub result_content: Option<serde_json::Value>,
+    pub nested_calls: i32,
+    pub cap_notified_at: Option<DateTime<Utc>>,
+    pub cap_notify_attempts: i32,
+    pub notice_sent_at: Option<DateTime<Utc>>,
+    /// The capability's last progress note (<= 200 characters, untrusted text) and when it was written; NULL until the first
+    /// write, kept after the task ends, nulled (note only) by the erase paths. Always NULL for a `job` row.
+    pub progress_note: Option<String>,
+    pub progress_at: Option<DateTime<Utc>>,
+    /// Raw name of the capability tool whose call started the task (safe names only); NULL for jobs and for older rows.
+    pub origin_tool: Option<String>,
+    /// The task group this row belongs to (`kubeclaw/join_tasks`); `None` for an ungrouped row and after a detach. Kept on a
+    /// delivered member so `list_tasks` still shows it.
+    pub group_id: Option<uuid::Uuid>,
+    /// Filled by the admin list only (a join); `None` everywhere else.
+    pub username: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct TaskRowRaw {
+    id: uuid::Uuid,
+    source: String,
+    capability: String,
+    external_id: String,
+    principal: uuid::Uuid,
+    channel_instance_id: String,
+    conversation_ref: String,
+    conversation_id: Option<uuid::Uuid>,
+    origin_turn_id: String,
+    description: String,
+    status: String,
+    delivery_status: String,
+    delivery_attempts: i32,
+    delivery_reason: Option<String>,
+    next_attempt_at: Option<DateTime<Utc>>,
+    created_at: DateTime<Utc>,
+    deadline_at: DateTime<Utc>,
+    ended_at: Option<DateTime<Utc>>,
+    delivered_at: Option<DateTime<Utc>>,
+    cancelled_by: Option<String>,
+    cancel_reason: Option<String>,
+    result_is_error: Option<bool>,
+    result_preview: Option<String>,
+    result_content: Option<serde_json::Value>,
+    nested_calls: i32,
+    cap_notified_at: Option<DateTime<Utc>>,
+    cap_notify_attempts: i32,
+    notice_sent_at: Option<DateTime<Utc>>,
+    progress_note: Option<String>,
+    progress_at: Option<DateTime<Utc>>,
+    origin_tool: Option<String>,
+    group_id: Option<uuid::Uuid>,
+    #[sqlx(default)]
+    username: Option<String>,
+}
+
+impl TryFrom<TaskRowRaw> for TaskRow {
+    type Error = anyhow::Error;
+    fn try_from(r: TaskRowRaw) -> anyhow::Result<TaskRow> {
+        Ok(TaskRow {
+            id: TaskId(r.id),
+            source: r.source,
+            capability: r.capability,
+            external_id: r.external_id,
+            principal: PrincipalId(r.principal),
+            channel_instance: r.channel_instance_id,
+            conversation_ref: r.conversation_ref,
+            conversation_id: r.conversation_id,
+            origin_turn_id: r.origin_turn_id,
+            description: r.description,
+            status: TaskStatus::parse(&r.status)
+                .ok_or_else(|| anyhow::anyhow!("unknown task.status {:?}", r.status))?,
+            delivery: DeliveryStatus::parse(&r.delivery_status).ok_or_else(|| {
+                anyhow::anyhow!("unknown task.delivery_status {:?}", r.delivery_status)
+            })?,
+            delivery_attempts: r.delivery_attempts,
+            delivery_reason: r.delivery_reason,
+            next_attempt_at: r.next_attempt_at,
+            created_at: r.created_at,
+            deadline_at: r.deadline_at,
+            ended_at: r.ended_at,
+            delivered_at: r.delivered_at,
+            cancelled_by: r.cancelled_by,
+            cancel_reason: r.cancel_reason,
+            result_is_error: r.result_is_error,
+            result_preview: r.result_preview,
+            result_content: r.result_content,
+            nested_calls: r.nested_calls,
+            cap_notified_at: r.cap_notified_at,
+            cap_notify_attempts: r.cap_notify_attempts,
+            notice_sent_at: r.notice_sent_at,
+            progress_note: r.progress_note,
+            progress_at: r.progress_at,
+            origin_tool: r.origin_tool,
+            group_id: r.group_id,
+            username: r.username,
+        })
+    }
+}
+
+const COLS: &str = "id, source, capability, external_id, principal, channel_instance_id, \
+    conversation_ref, conversation_id, origin_turn_id, description, status, delivery_status, \
+    delivery_attempts, delivery_reason, next_attempt_at, created_at, deadline_at, ended_at, \
+    delivered_at, cancelled_by, cancel_reason, result_is_error, result_preview, result_content, \
+    nested_calls, cap_notified_at, cap_notify_attempts, notice_sent_at, \
+    progress_note, progress_at, origin_tool, group_id";
+
+pub(crate) fn rows(raw: Vec<TaskRowRaw>) -> anyhow::Result<Vec<TaskRow>> {
+    raw.into_iter().map(TaskRow::try_from).collect()
+}
+
+pub struct NewTask<'a> {
+    /// `"capability"` or `"job"`.
+    pub source: &'a str,
+    /// `Some` for jobs: the supervisor-set registration needs the id BEFORE the insert (SD1). `None` = DB default.
+    pub id: Option<uuid::Uuid>,
+    /// `Some(KUBECLAW_BACKGROUND_JOBS_MAX)` for jobs (D5); `None` for capability tasks.
+    pub global_cap: Option<i64>,
+    pub capability: &'a str,
+    pub external_id: &'a str,
+    pub principal: PrincipalId,
+    pub channel_instance: &'a str,
+    pub conversation_ref: &'a str,
+    pub conversation_id: uuid::Uuid,
+    pub origin_turn_id: &'a str,
+    pub description: &'a str,
+    pub deadline_seconds: u64,
+    /// `Some(reason)`: the coordinator refuses the task (R5). The row is inserted BORN CANCELLED
+    /// (`cancelled_by = system:<reason>`) so the capability's id is burned and its completion is a final 409.
+    pub refuse: Option<&'static str>,
+    /// `Some(raw tool name)` for a capability task started by a model-visible tool call; stored only when
+    /// `rbac::safe_tool_name` accepts it (else NULL). `None` for jobs.
+    pub origin_tool: Option<&'a str>,
+}
+
+#[derive(Debug)]
+pub enum CreateOutcome {
+    Created(TaskRow),
+    /// The id exists and belongs to the SAME `(principal, channel_instance, conversation_ref)`:
+    /// an idempotent retry; nothing was written.
+    Existing(TaskRow),
+    /// The id exists for another conversation or principal: no task, nothing written.
+    InUse,
+    /// Inserted born-cancelled: `reason` is `new.refuse` or `task_limit` (the running cap).
+    Refused {
+        row: TaskRow,
+        reason: &'static str,
+    },
+    /// source = 'job' only: the global cap is reached; NOTHING was written (the task_create token stays spent).
+    CapacityReached,
+}
+
+/// One transaction under the principal's advisory lock (so the running cap is exact under
+/// concurrent turns): cap check, then `INSERT … ON CONFLICT DO NOTHING`, then — on a conflict — the
+/// existing row decides `Existing` or `InUse`.
+pub async fn create_task(pool: &PgPool, new: &NewTask<'_>) -> anyhow::Result<CreateOutcome> {
+    anyhow::ensure!(
+        matches!(new.source, "capability" | "job"),
+        "invalid task source"
+    );
+    let is_job = new.source == "job";
+    if is_job {
+        anyhow::ensure!(
+            new.id.is_some() && new.global_cap.is_some(),
+            "a job task needs a pre-generated id and the global cap"
+        );
+    }
+    anyhow::ensure!(valid_external_id(new.external_id), "invalid external_id");
+    anyhow::ensure!(
+        (1..=MAX_DEADLINE_SECONDS).contains(&new.deadline_seconds),
+        "deadline_seconds out of range"
+    );
+    let description = scrub_nul_str(new.description);
+    if !valid_description(description.as_ref()) {
+        return Err(TaskInputError::InvalidDescription.into());
+    }
+    let mut tx = pool.begin().await?;
+    // Lock order is FIXED: the per-principal lock first, then (jobs only) the one global lock. No path takes
+    // them in the other order, and capability creates never take the global lock (spec §5.4).
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("task_principal:{}", new.principal.0))
+        .execute(&mut *tx)
+        .await?;
+    let mut refuse = new.refuse;
+    if refuse.is_none() {
+        let running: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM task WHERE principal = $1 AND status = 'running'",
+        )
+        .bind(new.principal.0)
+        .fetch_one(&mut *tx)
+        .await?;
+        if running >= MAX_RUNNING_TASKS_PER_PRINCIPAL {
+            refuse = Some("task_limit");
+        }
+    }
+    if refuse.is_none() && is_job {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('task_background_global', 0))")
+            .execute(&mut *tx)
+            .await?;
+        // Counted from the database, never an in-process counter: a restart or an adopted Job cannot skew it.
+        let running: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM task WHERE source = 'job' AND status = 'running'",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        let cap = new.global_cap.unwrap_or(0);
+        if running >= cap {
+            return Ok(CreateOutcome::CapacityReached); // the transaction rolls back on drop: nothing is written
+        }
+    }
+    let inserted: Option<TaskRowRaw> = sqlx::query_as(&format!(
+        "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, \
+            conversation_ref, conversation_id, origin_turn_id, description, deadline_at, \
+            status, ended_at, cancelled_by, cancel_reason, job_reaped_at, origin_tool) \
+         VALUES (COALESCE($12::uuid, gen_random_uuid()), $13::text, $1, $2, $11, $3, $4, $5, $6, $7, $8, \
+            now() + $9::bigint * interval '1 second', \
+            CASE WHEN $10::text IS NULL THEN 'running' ELSE 'cancelled' END, \
+            CASE WHEN $10::text IS NULL THEN NULL ELSE now() END, \
+            CASE WHEN $10::text IS NULL THEN NULL ELSE 'system:' || $10::text END, \
+            $10::text, \
+            CASE WHEN $13::text = 'job' AND $10::text IS NOT NULL THEN now() END, $14::text) \
+         ON CONFLICT (source, capability, external_key) DO NOTHING \
+         RETURNING {COLS}"
+    ))
+    .bind(new.capability)
+    .bind(new.external_id)
+    .bind(new.principal.0)
+    .bind(new.channel_instance)
+    .bind(new.conversation_ref)
+    .bind(new.conversation_id)
+    .bind(new.origin_turn_id)
+    .bind(description.as_ref())
+    .bind(new.deadline_seconds as i64)
+    .bind(refuse)
+    .bind(external_key(new.external_id))
+    .bind(new.id)
+    .bind(new.source)
+    .bind(new.origin_tool.filter(|t| crate::rbac::safe_tool_name(t)))
+    .fetch_optional(&mut *tx)
+    .await?;
+    let outcome = match inserted {
+        Some(raw) => {
+            let row = TaskRow::try_from(raw)?;
+            match refuse {
+                None => CreateOutcome::Created(row),
+                Some(reason) => CreateOutcome::Refused { row, reason },
+            }
+        }
+        None => {
+            let existing: TaskRowRaw = sqlx::query_as(&format!(
+                "SELECT {COLS} FROM task WHERE source = $3 AND capability = $1 AND external_key = $2"
+            ))
+            .bind(new.capability)
+            .bind(external_key(new.external_id))
+            .bind(new.source)
+            .fetch_one(&mut *tx)
+            .await?;
+            let row = TaskRow::try_from(existing)?;
+            if row.principal == new.principal
+                && row.channel_instance == new.channel_instance
+                && row.conversation_ref == new.conversation_ref
+            {
+                CreateOutcome::Existing(row)
+            } else {
+                CreateOutcome::InUse
+            }
+        }
+    };
+    tx.commit().await?;
+    Ok(outcome)
+}
+
+pub async fn get_task(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<TaskRow>> {
+    let raw: Option<TaskRowRaw> = sqlx::query_as(&format!("SELECT {COLS} FROM task WHERE id = $1"))
+        .bind(id.0)
+        .fetch_optional(pool)
+        .await?;
+    raw.map(TaskRow::try_from).transpose()
+}
+
+/// Lookup by the capability's own id: case-insensitive, scoped to the CALLER's capability. This lookup
+/// key is what makes another capability's id indistinguishable from an unknown one.
+pub async fn find_by_external_id(
+    pool: &PgPool,
+    source: &str,
+    capability: &str,
+    external_id: &str,
+) -> anyhow::Result<Option<TaskRow>> {
+    let raw: Option<TaskRowRaw> = sqlx::query_as(&format!(
+        "SELECT {COLS} FROM task WHERE source = $1 AND capability = $2 AND external_key = $3"
+    ))
+    .bind(source)
+    .bind(capability)
+    .bind(external_key(external_id))
+    .fetch_optional(pool)
+    .await?;
+    raw.map(TaskRow::try_from).transpose()
+}
+
+/// The tasks of ONE conversation (model view): running first, then ended, newest first within each.
+/// Every ownership field is a required parameter.
+pub async fn list_conversation_tasks(
+    pool: &PgPool,
+    principal: PrincipalId,
+    channel_instance: &str,
+    conversation_ref: &str,
+    limit: i64,
+) -> anyhow::Result<Vec<TaskRow>> {
+    let raw: Vec<TaskRowRaw> = sqlx::query_as(&format!(
+        "SELECT {COLS} FROM task \
+         WHERE principal = $1 AND channel_instance_id = $2 AND conversation_ref = $3 \
+         ORDER BY (status <> 'running'), created_at DESC, id DESC LIMIT $4"
+    ))
+    .bind(principal.0)
+    .bind(channel_instance)
+    .bind(conversation_ref)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    rows(raw)
+}
+
+/// Operator list, newest first, optionally filtered; `username` is joined in. Keyset-paginated: `after` is the
+/// `(created_at, id)` of the last row of the previous page.
+pub async fn list_tasks_admin(
+    pool: &PgPool,
+    principal: Option<PrincipalId>,
+    status: Option<TaskStatus>,
+    limit: i64,
+    after: Option<(chrono::DateTime<chrono::Utc>, uuid::Uuid)>,
+) -> anyhow::Result<Vec<TaskRow>> {
+    let raw: Vec<TaskRowRaw> = sqlx::query_as(
+        r#"SELECT t.*, u.username FROM task t LEFT JOIN "user" u ON u.id = t.principal
+           WHERE ($1::uuid IS NULL OR t.principal = $1) AND ($2::text IS NULL OR t.status = $2)
+             AND ($3::timestamptz IS NULL OR (t.created_at, t.id) < ($3, $4::uuid))
+           ORDER BY t.created_at DESC, t.id DESC LIMIT $5"#,
+    )
+    .bind(principal.map(|p| p.0))
+    .bind(status.map(|s| s.as_str()))
+    .bind(after.map(|a| a.0))
+    .bind(after.map(|a| a.1))
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    rows(raw)
+}
+
+#[derive(Debug)]
+pub enum CompleteOutcome {
+    Completed(TaskRow),
+    AlreadyCompleted(TaskRow),
+    /// Cancelled, timed out, or past its deadline (R12): FINAL for the capability.
+    NotRunning,
+    NotFound,
+}
+
+/// `isError` ⇒ `failed`. One transaction: lock the row by `(capability, external_key)`; a first
+/// result wins; a running row past its deadline becomes `timed_out` and the result is discarded (R12).
+pub async fn complete_task(
+    pool: &PgPool,
+    source: &str,
+    capability: &str,
+    external_id: &str,
+    content: &serde_json::Value,
+    is_error: bool,
+) -> anyhow::Result<CompleteOutcome> {
+    complete_task_preferring_output(pool, source, capability, external_id, content, is_error, None).await
+}
+
+/// `complete_task` for a background Job whose log result was unusable but whose process exited 0
+/// (docs/specs/2026-10-30-v2-task-progress-and-output.md 4.6). `output_content` is the replacement block array: when `Some` AND the
+/// locked row has a finished output (`output_sha256 IS NOT NULL`), the row completes with THAT content and `is_error = false`
+/// instead of `content` / `is_error`; the preview, the stored content and the outbox event text all use it (the spilled file never
+/// reaches a hook). In every other case, and always for `None`, it is `complete_task`.
+pub async fn complete_task_preferring_output(
+    pool: &PgPool,
+    source: &str,
+    capability: &str,
+    external_id: &str,
+    content: &serde_json::Value,
+    is_error: bool,
+    output_content: Option<&serde_json::Value>,
+) -> anyhow::Result<CompleteOutcome> {
+    let scrubbed;
+    let content = if contains_nul(content) {
+        let mut owned = content.clone();
+        scrub_nul(&mut owned);
+        scrubbed = owned;
+        &scrubbed
+    } else {
+        content
+    };
+    let mut tx = pool.begin().await?;
+    let locked: Option<TaskRowRaw> = sqlx::query_as(&format!(
+        "SELECT {COLS} FROM task WHERE source = $1 AND capability = $2 AND external_key = $3 FOR UPDATE"
+    ))
+    .bind(source)
+    .bind(capability)
+    .bind(external_key(external_id))
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(locked) = locked else {
+        return Ok(CompleteOutcome::NotFound);
+    };
+    let row = TaskRow::try_from(locked)?;
+    match row.status {
+        TaskStatus::Completed | TaskStatus::Failed => {
+            return Ok(CompleteOutcome::AlreadyCompleted(row));
+        }
+        TaskStatus::Cancelled | TaskStatus::TimedOut => return Ok(CompleteOutcome::NotRunning),
+        TaskStatus::Running => {}
+    }
+    // R12: the deadline is strict. The database clock decides, in the same transaction.
+    let timed_out = sqlx::query(
+        "UPDATE task SET status = 'timed_out', ended_at = now(), delivery_status = 'pending', \
+                next_attempt_at = now() \
+         WHERE id = $1 AND status = 'running' AND deadline_at <= now()",
+    )
+    .bind(row.id.0)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if timed_out == 1 {
+        // A system transition is audited too (spec R9): principal NULL = the coordinator itself.
+        sqlx::query(
+            "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via) \
+             VALUES (NULL, 'invoke', $1, 'allow', 'task timed out: deadline passed', $2)",
+        )
+        .bind(format!("task:{}", row.id.0))
+        .bind(via_label(&row.source, &row.capability))
+        .execute(&mut *tx)
+        .await?;
+        // docs/specs/2026-10-28-v2-task-complete-hook.md 3.2: the event is written in THIS transaction, before the early-returning
+        // commit below, or a timeout reported by the capability itself would lose it.
+        crate::task_event_outbox::enqueue_in_tx(&mut *tx, row.id.0, None).await?;
+        tx.commit().await?;
+        return Ok(CompleteOutcome::NotRunning);
+    }
+    // The replacement (spec 4.6): decided under the row lock, so a concurrent erase or sweep cannot change the answer.
+    let has_output: bool = sqlx::query_scalar("SELECT output_sha256 IS NOT NULL FROM task WHERE id = $1")
+        .bind(row.id.0)
+        .fetch_one(&mut *tx)
+        .await?;
+    let (content, is_error) = match output_content {
+        Some(replacement) if has_output => (replacement, false),
+        _ => (content, is_error),
+    };
+    let preview = preview_of(content);
+    let done: TaskRowRaw = sqlx::query_as(&format!(
+        "UPDATE task SET status = CASE WHEN $2 THEN 'failed' ELSE 'completed' END, \
+                ended_at = now(), delivery_status = 'pending', next_attempt_at = now(), \
+                result_is_error = $2, result_preview = $3, result_content = $4 \
+         WHERE id = $1 AND status = 'running' AND deadline_at > now() \
+         RETURNING {COLS}"
+    ))
+    .bind(row.id.0)
+    .bind(is_error)
+    .bind(scrub_nul_str(&preview).as_ref())
+    .bind(content)
+    .fetch_one(&mut *tx)
+    .await?;
+    let (result_text, result_truncated) = crate::task_event_outbox::result_text_of(
+        content,
+        crate::task_event_outbox::RESULT_MAX_CHARS,
+    );
+    crate::task_event_outbox::enqueue_in_tx(
+        &mut *tx,
+        row.id.0,
+        Some((&result_text, result_truncated)),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(CompleteOutcome::Completed(TaskRow::try_from(done)?))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CancelTaskOutcome {
+    Cancelled,
+    /// Not running: a no-op reporting the actual status. NEVER touches `delivery_status`.
+    AlreadyFinished(TaskStatus),
+    /// Unknown, or (for the scoped function) not owned: deliberately indistinguishable.
+    NotFound,
+}
+
+async fn finish_cancel(
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    id: TaskId,
+    status: TaskStatus,
+    cancelled_by: &str,
+) -> anyhow::Result<CancelTaskOutcome> {
+    if status != TaskStatus::Running {
+        tx.commit().await?;
+        return Ok(CancelTaskOutcome::AlreadyFinished(status));
+    }
+    sqlx::query(
+        "UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = $2, \
+                cancel_reason = 'cancelled' \
+         WHERE id = $1 AND status = 'running'",
+    )
+    .bind(id.0)
+    .bind(cancelled_by)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(CancelTaskOutcome::Cancelled)
+}
+
+/// Model-tool cancel: the full ownership tuple is ALWAYS part of the predicate. There is no variant
+/// without it (the unscoped operator path is `admin_cancel_task`).
+pub async fn cancel_owned_task(
+    pool: &PgPool,
+    principal: PrincipalId,
+    channel_instance: &str,
+    conversation_ref: &str,
+    id: TaskId,
+) -> anyhow::Result<CancelTaskOutcome> {
+    let mut tx = pool.begin().await?;
+    let status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM task \
+         WHERE id = $1 AND principal = $2 AND channel_instance_id = $3 AND conversation_ref = $4 \
+         FOR UPDATE",
+    )
+    .bind(id.0)
+    .bind(principal.0)
+    .bind(channel_instance)
+    .bind(conversation_ref)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(status) = status else {
+        return Ok(CancelTaskOutcome::NotFound);
+    };
+    let status = TaskStatus::parse(&status)
+        .ok_or_else(|| anyhow::anyhow!("unknown task.status {status:?}"))?;
+    finish_cancel(tx, id, status, &format!("tool:{}", principal.0)).await
+}
+
+pub async fn admin_cancel_task(
+    pool: &PgPool,
+    id: TaskId,
+    actor: PrincipalId,
+) -> anyhow::Result<CancelTaskOutcome> {
+    let mut tx = pool.begin().await?;
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM task WHERE id = $1 FOR UPDATE")
+            .bind(id.0)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(status) = status else {
+        return Ok(CancelTaskOutcome::NotFound);
+    };
+    let status = TaskStatus::parse(&status)
+        .ok_or_else(|| anyhow::anyhow!("unknown task.status {status:?}"))?;
+    finish_cancel(tx, id, status, &format!("admin:{}", actor.0)).await
+}
+
+/// What gateway admission needs about a LIVE task.
+#[derive(Debug, Clone)]
+pub struct RunningTask {
+    pub id: TaskId,
+    pub principal: PrincipalId,
+    pub capability: String,
+    pub source: String,
+    pub channel_instance: String,
+    pub conversation_ref: String,
+    pub deadline_at: DateTime<Utc>,
+}
+
+/// `Some` only while `status = running AND deadline_at > now()` (the database clock). A database
+/// failure is an `Err`, never `None`: the caller must not read it as "the task ended".
+pub async fn running_task(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<RunningTask>> {
+    let row: Option<(uuid::Uuid, String, String, String, String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT principal, capability, source, channel_instance_id, conversation_ref, deadline_at \
+         FROM task WHERE id = $1 AND status = 'running' AND deadline_at > now()",
+    )
+    .bind(id.0)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(
+        |(principal, capability, source, channel_instance, conversation_ref, deadline_at)| {
+            RunningTask {
+                id,
+                principal: PrincipalId(principal),
+                capability,
+                source,
+                channel_instance,
+                conversation_ref,
+                deadline_at,
+            }
+        },
+    ))
+}
+
+/// The capability's SERVICE principal `svc:<capability>`: `(status, token_epoch)`, `None` when it does not exist
+/// (the caller refuses: a task delegation whose service principal is gone must not be admitted).
+pub async fn service_principal_state(
+    pool: &PgPool,
+    capability: &str,
+) -> anyhow::Result<Option<(String, i32)>> {
+    Ok(sqlx::query_as(
+        r#"SELECT status, token_epoch FROM "user" WHERE kind = 'service' AND username = $1"#,
+    )
+    .bind(format!("svc:{capability}"))
+    .fetch_optional(pool)
+    .await?)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TaskBudget {
+    Allowed { used: i32 },
+    Exceeded,
+    NotRunning,
+}
+
+/// One atomic statement (R16): the liveness check and the budget increment are the same `UPDATE`.
+pub async fn consume_task_budget(
+    pool: &PgPool,
+    id: TaskId,
+    max: u32,
+) -> anyhow::Result<TaskBudget> {
+    let used: Option<i32> = sqlx::query_scalar(
+        "UPDATE task SET nested_calls = nested_calls + 1 \
+         WHERE id = $1 AND status = 'running' AND deadline_at > now() AND nested_calls < $2 \
+         RETURNING nested_calls",
+    )
+    .bind(id.0)
+    .bind(i64::from(max).min(i64::from(i32::MAX)) as i32)
+    .fetch_optional(pool)
+    .await?;
+    if let Some(used) = used {
+        return Ok(TaskBudget::Allowed { used });
+    }
+    // Refused: either the budget is used up or the task is not live. A failed read here is an `Err`.
+    let live: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM task WHERE id = $1 AND status = 'running' AND deadline_at > now())",
+    )
+    .bind(id.0)
+    .fetch_one(pool)
+    .await?;
+    Ok(if live {
+        TaskBudget::Exceeded
+    } else {
+        TaskBudget::NotRunning
+    })
+}
+
+/// Sweeper step 1: times out up to `limit` overdue running tasks (delivery `pending`, due now), auditing each and writing its
+/// `on_task_complete` outbox rows (one `event_id` per task, no result) in the same statement.
+pub async fn timeout_overdue(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<TaskId>> {
+    let hooks = crate::task_event_outbox::hook_names();
+    let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "WITH due AS ( \
+             SELECT id FROM task WHERE status = 'running' AND deadline_at <= now() \
+             ORDER BY deadline_at LIMIT $1 FOR UPDATE SKIP LOCKED), \
+         upd AS ( \
+             UPDATE task t SET status = 'timed_out', ended_at = now(), delivery_status = 'pending', \
+                    next_attempt_at = now() \
+             FROM due WHERE t.id = due.id RETURNING t.id, t.capability, t.source, t.principal, t.ended_at), \
+         aud AS ( \
+             INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via) \
+             SELECT NULL::uuid, 'invoke', 'task:' || id::text, 'allow', \
+                    'task timed out: deadline passed', \
+                    CASE WHEN source = 'job' THEN 'tool:' ELSE 'capability:' END || capability FROM upd), \
+         ev AS (SELECT id, gen_random_uuid() AS event_id FROM upd), \
+         ins AS ( \
+             INSERT INTO task_event_outbox (event_id, task_id, principal, capability, status, occurred_at) \
+             SELECT ev.event_id, upd.id, upd.principal, m.name, 'timed_out', upd.ended_at \
+             FROM upd JOIN ev ON ev.id = upd.id JOIN capability_manifest m ON m.upstream IS NULL AND m.hooks && $2::text[]) \
+         SELECT id FROM upd",
+    )
+    .bind(limit)
+    .bind(&hooks[..])
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.into_iter().map(TaskId).collect())
+}
+
+/// Sweeper step 2 (R18): up to `limit` running tasks whose capability manifest is gone, or no longer declares
+/// `uses.tasks` (final fix E), are cancelled (`system:capability_removed` / `system:tasks_undeclared`), audited
+/// with a NULL principal in the same statement. Batched and `SKIP LOCKED` like `timeout_overdue`: a row another
+/// transaction holds is left for the next tick, and a backlog is drained over several ticks.
+pub async fn cancel_removed_capabilities(pool: &PgPool, limit: i64) -> anyhow::Result<u64> {
+    let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "WITH due AS ( \
+             SELECT id FROM task \
+             WHERE status = 'running' AND source = 'capability' \
+               AND NOT EXISTS (SELECT 1 FROM capability_manifest m WHERE m.name = task.capability \
+                               AND m.uses->'tasks' = 'true'::jsonb) \
+             ORDER BY created_at, id LIMIT $1 FOR UPDATE SKIP LOCKED), \
+         upd AS ( \
+             UPDATE task SET status = 'cancelled', ended_at = now(), \
+                    cancelled_by = 'system:' || CASE WHEN EXISTS (SELECT 1 FROM capability_manifest m WHERE m.name = task.capability) \
+                                                     THEN 'tasks_undeclared' ELSE 'capability_removed' END, \
+                    cancel_reason = CASE WHEN EXISTS (SELECT 1 FROM capability_manifest m WHERE m.name = task.capability) \
+                                         THEN 'tasks_undeclared' ELSE 'capability_removed' END \
+             FROM due WHERE task.id = due.id \
+             RETURNING task.id, task.capability, task.cancel_reason), \
+         aud AS ( \
+             INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via) \
+             SELECT NULL::uuid, 'invoke', 'task:' || id::text, 'allow', \
+                    'task cancelled by system: ' || cancel_reason, 'capability:' || capability FROM upd) \
+         SELECT id FROM upd",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.len() as u64)
+}
+
+/// Reconciler input: running JOB rows, oldest first (served by `task_job_running_idx`). Metadata only.
+pub async fn running_job_rows(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<TaskRow>> {
+    let raw: Vec<TaskRowRaw> = sqlx::query_as(&format!(
+        "SELECT {} FROM task WHERE source = 'job' AND status = 'running' ORDER BY created_at, id LIMIT $1",
+        cols_without_content()
+    ))
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    rows(raw)
+}
+
+/// Reaper input: terminal JOB rows whose Kubernetes objects may still exist (served by `task_job_reap_idx`),
+/// oldest first. Metadata only: a result can be 16 MiB.
+pub async fn unreaped_job_rows(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<TaskRow>> {
+    let raw: Vec<TaskRowRaw> = sqlx::query_as(&format!(
+        "SELECT {} FROM task WHERE source = 'job' AND job_reaped_at IS NULL AND status <> 'running' \
+         ORDER BY ended_at, id LIMIT $1",
+        cols_without_content()
+    ))
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    rows(raw)
+}
+
+/// `true` when this call marked the row (the table CHECK refuses a running or capability row).
+pub async fn mark_job_reaped(pool: &PgPool, id: TaskId) -> anyhow::Result<bool> {
+    let n = sqlx::query(
+        "UPDATE task SET job_reaped_at = now() \
+         WHERE id = $1 AND source = 'job' AND status <> 'running' AND job_reaped_at IS NULL",
+    )
+    .bind(id.0)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(n == 1)
+}
+
+/// Sweeper step 2b: running JOB rows whose `tool_manifest` row is gone (`system:tool_removed`) or no longer
+/// declares `background` (`system:background_undeclared`). Batched, `SKIP LOCKED`, audited with a NULL principal in
+/// the same statement, exactly like `cancel_removed_capabilities`. A re-registration with a new digest or narrowed
+/// `uses` does NOT cancel (D7): only the declaration matters.
+pub async fn cancel_removed_tools(pool: &PgPool, limit: i64) -> anyhow::Result<u64> {
+    let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "WITH due AS ( \
+             SELECT id FROM task \
+             WHERE status = 'running' AND source = 'job' \
+               AND NOT EXISTS (SELECT 1 FROM tool_manifest m WHERE m.name = task.capability \
+                               AND m.background_deadline_seconds IS NOT NULL) \
+             ORDER BY created_at, id LIMIT $1 FOR UPDATE SKIP LOCKED), \
+         upd AS ( \
+             UPDATE task SET status = 'cancelled', ended_at = now(), \
+                    cancelled_by = 'system:' || CASE WHEN EXISTS (SELECT 1 FROM tool_manifest m WHERE m.name = task.capability) \
+                                                     THEN 'background_undeclared' ELSE 'tool_removed' END, \
+                    cancel_reason = CASE WHEN EXISTS (SELECT 1 FROM tool_manifest m WHERE m.name = task.capability) \
+                                         THEN 'background_undeclared' ELSE 'tool_removed' END \
+             FROM due WHERE task.id = due.id \
+             RETURNING task.id, task.capability, task.cancel_reason), \
+         aud AS ( \
+             INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via) \
+             SELECT NULL::uuid, 'invoke', 'task:' || id::text, 'allow', \
+                    'task cancelled by system: ' || cancel_reason, 'tool:' || capability FROM upd) \
+         SELECT id FROM upd",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.len() as u64)
+}
+
+/// Cancels the RUNNING `job` rows whose principal is no longer `active` (`system:principal_disabled`): the row ending
+/// is what lets the reaper delete the Job, so a disabled user's stdin-fed tool (and its broker token) stops with
+/// them instead of running to its deadline. Batched, `SKIP LOCKED`, audited with a NULL principal in the same
+/// statement, exactly like `cancel_removed_tools`. Capability rows are not touched (their delivery is refused).
+pub async fn cancel_disabled_principal_jobs(pool: &PgPool, limit: i64) -> anyhow::Result<u64> {
+    let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "WITH due AS ( \
+             SELECT t.id FROM task t \
+             WHERE t.status = 'running' AND t.source = 'job' \
+               AND NOT EXISTS (SELECT 1 FROM \"user\" u WHERE u.id = t.principal AND u.status = 'active') \
+             ORDER BY t.created_at, t.id LIMIT $1 FOR UPDATE OF t SKIP LOCKED), \
+         upd AS ( \
+             UPDATE task SET status = 'cancelled', ended_at = now(), \
+                    cancelled_by = 'system:principal_disabled', cancel_reason = 'principal_disabled' \
+             FROM due WHERE task.id = due.id \
+             RETURNING task.id, task.capability, task.cancel_reason), \
+         aud AS ( \
+             INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via) \
+             SELECT NULL::uuid, 'invoke', 'task:' || id::text, 'allow', \
+                    'task cancelled by system: ' || cancel_reason, 'tool:' || capability FROM upd) \
+         SELECT id FROM upd",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.len() as u64)
+}
+
+/// Whether the user exists and is `active` (the delivery worker's explicit principal check).
+pub async fn principal_is_active(pool: &PgPool, principal: PrincipalId) -> anyhow::Result<bool> {
+    let active: Option<bool> =
+        sqlx::query_scalar(r#"SELECT status = 'active' FROM "user" WHERE id = $1"#)
+            .bind(principal.0)
+            .fetch_optional(pool)
+            .await?;
+    Ok(active == Some(true))
+}
+
+/// `COLS` without the (up to 16 MiB) result: the same columns, `result_content` selected as NULL. A batch of due
+/// rows must never hold more than one result in memory (`load_result_content` fetches it per row, at injection).
+pub(crate) fn cols_without_content() -> String {
+    COLS.replace("result_content,", "NULL::jsonb AS result_content,")
+}
+
+/// Rows whose delivery is due: `pending AND next_attempt_at <= now()`, oldest result first. METADATA ONLY:
+/// `result_content` is `None` on every returned row (spec G5b final B); the worker loads it for the one row it
+/// injects with `load_result_content`. A grouped row is delivered by its group (task_group), never alone: D5.
+pub async fn pending_deliveries(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<TaskRow>> {
+    let raw: Vec<TaskRowRaw> = sqlx::query_as(&format!(
+        "SELECT {} FROM task \
+         WHERE delivery_status = 'pending' AND next_attempt_at <= now() AND group_id IS NULL \
+         ORDER BY ended_at, id LIMIT $1",
+        cols_without_content()
+    ))
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    rows(raw)
+}
+
+/// Counts `load_result_content` calls (a test observes that only the injected rows' content is fetched).
+#[doc(hidden)]
+pub static RESULT_CONTENT_LOADS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// The raw result of a row whose delivery is still `pending` (`None` = not pending any more, or no content).
+pub async fn load_result_content(
+    pool: &PgPool,
+    id: TaskId,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    RESULT_CONTENT_LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let content: Option<Option<serde_json::Value>> = sqlx::query_scalar(
+        "SELECT result_content FROM task WHERE id = $1 AND delivery_status = 'pending'",
+    )
+    .bind(id.0)
+    .fetch_optional(pool)
+    .await?;
+    Ok(content.flatten())
+}
+
+/// One failed attempt: `attempts += 1` and `next_attempt_at` backs off (R7). `None` = the row is no
+/// longer pending (someone else finished it).
+pub async fn defer_delivery(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<i32>> {
+    let mut tx = pool.begin().await?;
+    let attempts: Option<i32> = sqlx::query_scalar(
+        "SELECT delivery_attempts FROM task WHERE id = $1 AND delivery_status = 'pending' FOR UPDATE",
+    )
+    .bind(id.0)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(before) = attempts else {
+        return Ok(None);
+    };
+    sqlx::query(
+        "UPDATE task SET delivery_attempts = delivery_attempts + 1, \
+                next_attempt_at = now() + $2::bigint * interval '1 second' \
+         WHERE id = $1",
+    )
+    .bind(id.0)
+    .bind(delivery_backoff_secs(before))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some(before + 1))
+}
+
+/// The lease of a follow-up that was just STARTED: pushes `next_attempt_at` out by `secs` WITHOUT counting an
+/// attempt, so the next tick does not pick the still-pending row up again while its turn runs. A turn that
+/// fails before the injection defers the row itself (`defer_delivery`), which replaces this lease.
+/// A compare-and-set: it only takes a row that is STILL due (`next_attempt_at <= now()`), so a worker holding a
+/// stale batch cannot lease (and start a second follow-up for) a row another worker already leased.
+/// It also refuses a row whose conversation is gone (`conversation_id` NULL after an erase, #50): `attempt` ends such
+/// a row `conversation_gone` on the next tick instead of starting a follow-up into an erased conversation.
+pub async fn lease_delivery(pool: &PgPool, id: TaskId, secs: i64) -> anyhow::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE task SET next_attempt_at = now() + $2::bigint * interval '1 second' \
+         WHERE id = $1 AND delivery_status = 'pending' AND next_attempt_at <= now() \
+               AND conversation_id IS NOT NULL AND group_id IS NULL",
+    )
+    .bind(id.0)
+    .bind(secs)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+async fn end_delivery(
+    pool: &PgPool,
+    id: TaskId,
+    status: &str,
+    reason: &str,
+) -> anyhow::Result<bool> {
+    // The finished output of a row that will never be delivered is cleared here; `output_staged` is deliberately left for
+    // `task_output::sweep_task_output`, which is what drops the chunk rows.
+    Ok(sqlx::query(
+        "UPDATE task SET delivery_status = $2, delivery_reason = $3, output_sha256 = NULL, output_size = NULL \
+         WHERE id = $1 AND delivery_status = 'pending'",
+    )
+    .bind(id.0)
+    .bind(status)
+    .bind(reason)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+pub async fn mark_undeliverable(pool: &PgPool, id: TaskId, reason: &str) -> anyhow::Result<bool> {
+    end_delivery(pool, id, "undeliverable", reason).await
+}
+
+pub async fn mark_refused(pool: &PgPool, id: TaskId, reason: &str) -> anyhow::Result<bool> {
+    end_delivery(pool, id, "refused", reason).await
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum InjectOutcome {
+    Injected { assistant_id: i64, tool_id: i64 },
+    AlreadyHandled,
+}
+
+/// What a delivery expects of the task's finished output and whether to bind it (spec 4.7, item 5).
+#[derive(Debug, Clone, Copy)]
+pub struct OutputFlip<'a> {
+    /// The sha256 the follow-up's preview was built from (`task_output::load_output`). The flip compares it with the column, so an
+    /// output erased or replaced between the read and the flip is `AlreadyHandled` and the next attempt reads fresh state.
+    pub sha256: &'a str,
+    /// False under D15 (a guard withheld or replaced the Job's result) and when the blob could not be read: the columns are still
+    /// compared and cleared, nothing is bound.
+    pub bind: bool,
+}
+
+/// Delivery (R8): in ONE transaction flip `pending → delivered` (and drop `result_content`) and insert the
+/// synthetic assistant `tool_use` row and its `tool` result row. The flip is conditional on
+/// `delivery_status = 'pending'` and on the row's own `conversation_id`, so a second worker, a replay or a
+/// wrong conversation inserts nothing. `output` is the sha the caller read; `None` means the caller saw no output, and a row that
+/// has one is then `AlreadyHandled`. A `Some` with `bind` also binds the blob to the synthetic assistant message, in the same
+/// transaction.
+///
+/// `AlreadyHandled` has TWO meanings and the caller must not treat it as final delivery: the row was already delivered (or is
+/// not this conversation's), OR the row is still `pending` but its output differs from `output.sha256` (finished, erased or
+/// replaced since the read). Nothing is persisted in either case; the caller re-reads the row and defers it only if it is
+/// still pending.
+pub async fn inject_result(
+    pool: &PgPool,
+    id: TaskId,
+    conversation: ConversationId,
+    assistant_content: &serde_json::Value,
+    tool_content: &serde_json::Value,
+    output: Option<OutputFlip<'_>>,
+) -> anyhow::Result<InjectOutcome> {
+    let mut tx = pool.begin().await?;
+    // Lock order matches `erase_core` (conversation, then tasks), so a concurrent erase cannot deadlock the message INSERT below.
+    let live: Option<i32> = sqlx::query_scalar("SELECT 1 FROM conversation WHERE id = $1 FOR SHARE")
+        .bind(conversation.0)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if live.is_none() {
+        return Ok(InjectOutcome::AlreadyHandled);
+    }
+    let flipped: Option<String> = sqlx::query_scalar(
+        "UPDATE task SET delivery_status = 'delivered', delivered_at = now(), result_content = NULL, \
+                output_sha256 = NULL, output_size = NULL \
+         WHERE id = $1 AND delivery_status = 'pending' AND conversation_id = $2 \
+           AND output_sha256 IS NOT DISTINCT FROM $3 \
+         RETURNING channel_instance_id",
+    )
+    .bind(id.0)
+    .bind(conversation.0)
+    .bind(output.map(|o| o.sha256))
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(channel_instance_id) = flipped else {
+        return Ok(InjectOutcome::AlreadyHandled);
+    };
+    let mut ids = [0i64; 2];
+    for (slot, (role, content)) in [("assistant", assistant_content), ("tool", tool_content)]
+        .into_iter()
+        .enumerate()
+    {
+        let scrubbed;
+        let content = if contains_nul(content) {
+            let mut owned = content.clone();
+            scrub_nul(&mut owned);
+            scrubbed = owned;
+            &scrubbed
+        } else {
+            content
+        };
+        ids[slot] = sqlx::query_scalar(
+            "INSERT INTO message (conversation_id, role, content, prompt_tokens) \
+             VALUES ($1, $2, $3, NULL) RETURNING id",
+        )
+        .bind(conversation.0)
+        .bind(role)
+        .bind(content)
+        .fetch_one(&mut *tx)
+        .await?;
+    }
+    // The binding rides the SAME transaction as the flip (spec 4.7): both or neither. `BlobGone` (cannot happen in production: the
+    // orphan sweep exempts a pending output) rolls the whole transaction back when `tx` drops.
+    if let Some(o) = output.filter(|o| o.bind) {
+        crate::attachment::bind_attachments(&mut tx, ids[0], &channel_instance_id, &[o.sha256.to_string()]).await?;
+    }
+    tx.commit().await?;
+    Ok(InjectOutcome::Injected {
+        assistant_id: ids[0],
+        tool_id: ids[1],
+    })
+}
+
+/// Claims the one-shot undeliverable notice (spec §9.6): only the caller whose `UPDATE` matched sends it.
+pub async fn claim_notice(pool: &PgPool, id: TaskId) -> anyhow::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE task SET notice_sent_at = now() WHERE id = $1 AND notice_sent_at IS NULL",
+    )
+    .bind(id.0)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Capability notifications still owed: `source = capability`, `cancelled` or `timed_out`, not yet
+/// notified, fewer than `MAX_CAP_NOTIFY_ATTEMPTS` failures. A COMPLETED task is never in this set.
+pub async fn pending_capability_notices(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<TaskRow>> {
+    let raw: Vec<TaskRowRaw> = sqlx::query_as(&format!(
+        "SELECT {COLS} FROM task \
+         WHERE source = 'capability' AND status IN ('cancelled', 'timed_out') \
+           AND cap_notified_at IS NULL AND cap_notify_attempts < $2 \
+         ORDER BY ended_at, id LIMIT $1"
+    ))
+    .bind(limit)
+    .bind(MAX_CAP_NOTIFY_ATTEMPTS)
+    .fetch_all(pool)
+    .await?;
+    rows(raw)
+}
+
+pub async fn mark_capability_notified(pool: &PgPool, id: TaskId) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE task SET cap_notified_at = now() WHERE id = $1 AND cap_notified_at IS NULL",
+    )
+    .bind(id.0)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Records a failed notification; returns the new failure count.
+pub async fn record_capability_notify_failure(pool: &PgPool, id: TaskId) -> anyhow::Result<i32> {
+    Ok(sqlx::query_scalar(
+        "UPDATE task SET cap_notify_attempts = cap_notify_attempts + 1 WHERE id = $1 \
+         RETURNING cap_notify_attempts",
+    )
+    .bind(id.0)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// One progress update per task per this long (G7). The DATABASE clock decides, so two coordinators cannot disagree.
+pub const PROGRESS_MIN_INTERVAL_SECS: i64 = 10;
+
+#[derive(Debug)]
+pub enum ProgressOutcome {
+    Recorded(TaskRow),
+    /// The previous update on this task is younger than `PROGRESS_MIN_INTERVAL_SECS`; whole seconds, at least 1.
+    RateLimited {
+        retry_after_secs: u64,
+    },
+    /// Not `running`, or past its deadline (G14: the row is NOT transitioned here, the sweeper owns that).
+    NotRunning,
+    /// Unknown id, another capability's id, or a `source = job` row (the caller passes `source = "capability"`).
+    NotFound,
+}
+
+/// Stores the capability's progress note on a RUNNING task. One transaction shaped like `complete_task`: lock the row by
+/// `(source, capability, external_key)`; not running -> `NotRunning`; then ONE guarded `UPDATE` (still running, deadline in
+/// the future, previous note older than the interval). Zero rows means the guard failed: the deadline and the interval are read
+/// back from the locked row, deadline first (a past-deadline row with a fresh note is `NotRunning`, never `RateLimited`).
+/// The row lock serialises concurrent updates: one wins, the other is `RateLimited`. A NUL in `note` becomes U+FFFD.
+pub async fn record_progress(
+    pool: &PgPool,
+    source: &str,
+    capability: &str,
+    external_id: &str,
+    note: &str,
+) -> anyhow::Result<ProgressOutcome> {
+    let note = scrub_nul_str(note);
+    let mut tx = pool.begin().await?;
+    let locked: Option<TaskRowRaw> = sqlx::query_as(&format!(
+        "SELECT {COLS} FROM task WHERE source = $1 AND capability = $2 AND external_key = $3 FOR UPDATE"
+    ))
+    .bind(source)
+    .bind(capability)
+    .bind(external_key(external_id))
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(locked) = locked else {
+        return Ok(ProgressOutcome::NotFound);
+    };
+    let row = TaskRow::try_from(locked)?;
+    if row.status != TaskStatus::Running {
+        return Ok(ProgressOutcome::NotRunning);
+    }
+    let updated: Option<TaskRowRaw> = sqlx::query_as(&format!(
+        "UPDATE task SET progress_note = $2, progress_at = now() \
+         WHERE id = $1 AND status = 'running' AND deadline_at > now() \
+           AND (progress_at IS NULL OR progress_at <= now() - $3::bigint * interval '1 second') \
+         RETURNING {COLS}"
+    ))
+    .bind(row.id.0)
+    .bind(note.as_ref())
+    .bind(PROGRESS_MIN_INTERVAL_SECS)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(done) = updated {
+        tx.commit().await?;
+        return Ok(ProgressOutcome::Recorded(TaskRow::try_from(done)?));
+    }
+    let (past_deadline, wait): (bool, Option<i64>) = sqlx::query_as(
+        "SELECT deadline_at <= now(), \
+                CEIL(EXTRACT(EPOCH FROM (progress_at + $2::bigint * interval '1 second' - now())))::bigint \
+         FROM task WHERE id = $1",
+    )
+    .bind(row.id.0)
+    .bind(PROGRESS_MIN_INTERVAL_SECS)
+    .fetch_one(&mut *tx)
+    .await?;
+    if past_deadline {
+        return Ok(ProgressOutcome::NotRunning);
+    }
+    Ok(ProgressOutcome::RateLimited {
+        retry_after_secs: wait.unwrap_or(1).max(1) as u64,
+    })
+}

@@ -1,0 +1,20 @@
+# Opt-in TEMPLATE: lets the broker dial the off-cluster hosts that `credential_mode: local`
+# channel adapters reach through the CONNECT tunnel (docs/INSTALL.md section 8, "Several hosts
+# for one `local` channel (#149)"). NOT part of the base. Copy it into your own overlay, edit
+# the placeholder addresses, then enable it:
+#
+#   components:
+#     - ../../components/tunnel-egress
+#
+# One Tunnel catalog entry names exactly one `tunnel_host` and `tunnel_port`. A transport that
+# needs N hosts (a messaging service's API host, its storage host, its websocket host) therefore
+# needs N entries, all listed in the channel type's `allowed_entries`, and N clauses here.
+#
+# A NetworkPolicy has NO FQDN match: it can only name an IP or CIDR. Resolve each host yourself
+# and keep the addresses in sync with DNS by hand. The broker's own T4/T5 checks (resolve at
+# connect time, deny-list on every answer, dial the checked address) are the authoritative
+# control; this policy is the second, independent layer.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - broker-tunnel-egress.yaml

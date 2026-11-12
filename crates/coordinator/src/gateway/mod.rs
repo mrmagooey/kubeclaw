@@ -1,0 +1,1776 @@
+//! The workload gateway (docs/specs/2026-10-02-v2-capability-composition.md):
+//! a second HTTP listener, reachable by workloads only through the broker's
+//! `kubeclaw-gateway` passthrough route. Every request runs the ordered
+//! pipeline in `admit` (spec §4.7); any failure ends the request with an
+//! error rendered in the route's shape (Anthropic for `/v1/messages` and `/mcp`,
+//! OpenAI for `/v1/embeddings` and `/v1/chat/completions`, see `error::ErrorShape`)
+//! and NO later step runs.
+
+pub mod attachments;
+pub mod chat;
+pub mod credentials;
+pub mod embeddings;
+pub mod error;
+pub mod exchange;
+pub mod mcp;
+pub mod messages;
+pub mod operation;
+pub mod task_self;
+pub mod tasks;
+pub mod token_review;
+pub(crate) mod wire;
+
+use crate::capability::{CapabilityClient, HttpMcpClient};
+use crate::llm::upstream::UpstreamClient;
+use crate::quota::{self, QuotaDecision, QuotaKind};
+use crate::turn::live::{BudgetOutcome, LiveTurns};
+use axum::http::HeaderMap;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use error::Reason;
+use kubeclaw_broker::{DelegationClaims, DelegationMode, KeyRing};
+use kubeclaw_policy::{AuthzRequest, Decision, PolicyEngine, ResourceRef, Verb};
+use kubeclaw_store::{registry, ChannelInstanceId, PrincipalId};
+use sqlx::PgPool;
+use std::sync::Arc;
+use tokio::sync::Semaphore;
+
+pub const BODY_CAP_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_IN_FLIGHT: usize = 64;
+/// Pre-auth body read deadline: the in-flight permit is held while the body
+/// is read, so a stalled client must not pin it (slowloris). Deliberately NOT
+/// a whole-request timeout, which would kill SSE streams.
+pub const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Overall deadline of one `/mcp` request after its body is read (a callee call
+/// timeout plus slack): a hung callee must not pin an in-flight permit.
+pub const MCP_REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(35);
+
+pub const EMBEDDINGS_UPSTREAM_ENV: &str = "KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM";
+pub const EMBEDDINGS_PATH_ENV: &str = "KUBECLAW_GATEWAY_EMBEDDINGS_PATH";
+pub const EMBEDDINGS_MODELS_ENV: &str = "KUBECLAW_GATEWAY_EMBEDDINGS_MODELS";
+pub const EMBEDDINGS_MAX_RESPONSE_BYTES_ENV: &str =
+    "KUBECLAW_GATEWAY_EMBEDDINGS_MAX_RESPONSE_BYTES";
+pub const CHAT_UPSTREAM_ENV: &str = "KUBECLAW_GATEWAY_CHAT_UPSTREAM";
+pub const CHAT_PATH_ENV: &str = "KUBECLAW_GATEWAY_CHAT_PATH";
+pub const CHAT_MODELS_ENV: &str = "KUBECLAW_GATEWAY_CHAT_MODELS";
+pub const CHAT_MAX_RESPONSE_BYTES_ENV: &str = "KUBECLAW_GATEWAY_CHAT_MAX_RESPONSE_BYTES";
+pub const DEFAULT_EMBEDDINGS_PATH: &str = "/v1/embeddings";
+pub const DEFAULT_CHAT_PATH: &str = "/v1/chat/completions";
+/// Shared by every upstream-backed operation (was `DEFAULT_EMBEDDINGS_MAX_RESPONSE_BYTES`).
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// 64 in flight x 16 MiB bounds the worst-case buffered memory at 1 GiB (G4 R5, risk 158).
+pub const MAX_RESPONSE_BYTES_CEILING: usize = 16 * 1024 * 1024;
+const MAX_RESPONSE_BYTES_FLOOR: usize = 1024;
+
+/// One upstream-backed operation's settings (spec §3.6; G4 §3.6). Present only when its
+/// upstream is set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamConfig {
+    /// A broker catalog entry id; also the credential id minted into the coordinator token.
+    /// Operator-named, hence a credential the coordinator will spend (the operator is trusted).
+    pub upstream: String,
+    pub path: String,
+    /// Exact-match allow-list; never empty.
+    pub models: Vec<String>,
+    pub max_response_bytes: usize,
+}
+/// The embeddings operation's settings (the name G4 shipped; tests and callers keep it).
+pub type EmbeddingsConfig = UpstreamConfig;
+/// The chat operation's settings.
+pub type ChatConfig = UpstreamConfig;
+
+/// The environment names and display name of one operation: the ONLY thing that differs
+/// between the configuration of two upstream-backed operations.
+pub(crate) struct OperationEnv {
+    pub name: &'static str,
+    pub upstream: &'static str,
+    pub path: &'static str,
+    pub models: &'static str,
+    pub max_response_bytes: &'static str,
+    pub default_path: &'static str,
+}
+pub(crate) const EMBEDDINGS_ENV: OperationEnv = OperationEnv {
+    name: "embeddings",
+    upstream: EMBEDDINGS_UPSTREAM_ENV,
+    path: EMBEDDINGS_PATH_ENV,
+    models: EMBEDDINGS_MODELS_ENV,
+    max_response_bytes: EMBEDDINGS_MAX_RESPONSE_BYTES_ENV,
+    default_path: DEFAULT_EMBEDDINGS_PATH,
+};
+pub(crate) const CHAT_ENV: OperationEnv = OperationEnv {
+    name: "chat",
+    upstream: CHAT_UPSTREAM_ENV,
+    path: CHAT_PATH_ENV,
+    models: CHAT_MODELS_ENV,
+    max_response_bytes: CHAT_MAX_RESPONSE_BYTES_ENV,
+    default_path: DEFAULT_CHAT_PATH,
+};
+
+/// A conservative catalog id: lowercase ASCII letters, digits, `-` and `_`; 1..=63 characters.
+fn valid_catalog_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 63
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+/// Starts with exactly one `/`, at most 256 bytes, `[A-Za-z0-9/_.~-]` only (so no `?`, `#`,
+/// `\\`, whitespace or control character), and no `..` anywhere, no `//`, no empty or `.`
+/// segment. The path is appended to a credentialed upstream URL, so a typo must not escape it.
+fn valid_upstream_path(p: &str) -> bool {
+    p.len() > 1
+        && p.len() <= 256
+        && p.starts_with('/')
+        && !p.contains("..")
+        && p.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'.' | b'~' | b'-'))
+        && p[1..].split('/').all(|s| !s.is_empty() && s != ".")
+}
+
+fn upstream_from_lookup(
+    get: &impl Fn(&str) -> Option<String>,
+    env: &OperationEnv,
+) -> anyhow::Result<Option<UpstreamConfig>> {
+    let set = |k: &str| {
+        get(k)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let Some(upstream) = set(env.upstream) else {
+        // A typo in ONE of the names must not silently leave the operation disabled.
+        for stray in [env.path, env.models, env.max_response_bytes] {
+            if set(stray).is_some() {
+                anyhow::bail!(
+                    "{stray} is set but {} is not: the {} operation would stay disabled",
+                    env.upstream,
+                    env.name
+                );
+            }
+        }
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        valid_catalog_id(&upstream),
+        "{} must be a catalog entry id (lowercase letters, digits, '-' and '_', at most 63 characters)",
+        env.upstream
+    );
+    anyhow::ensure!(
+        upstream != kubeclaw_proto::GATEWAY_CATALOG_ID,
+        "{} must not be the gateway's own catalog entry (a request loop)",
+        env.upstream
+    );
+    let path = set(env.path).unwrap_or_else(|| env.default_path.to_string());
+    anyhow::ensure!(
+        valid_upstream_path(&path),
+        "{} must start with one '/', be at most 256 bytes of [A-Za-z0-9/_.~-] and have no '..', empty or '.' segment",
+        env.path
+    );
+    let models = parse_models(set(env.models));
+    anyhow::ensure!(
+        !models.is_empty(),
+        "{} must list at least one model when {} is set",
+        env.models,
+        env.upstream
+    );
+    let max_response_bytes = parse_num(
+        env.max_response_bytes,
+        set(env.max_response_bytes),
+        DEFAULT_MAX_RESPONSE_BYTES,
+        MAX_RESPONSE_BYTES_FLOOR,
+    )?;
+    anyhow::ensure!(
+        max_response_bytes <= MAX_RESPONSE_BYTES_CEILING,
+        "{} must be at most {MAX_RESPONSE_BYTES_CEILING}",
+        env.max_response_bytes
+    );
+    Ok(Some(UpstreamConfig {
+        upstream,
+        path,
+        models,
+        max_response_bytes,
+    }))
+}
+
+/// These take `&Option<UpstreamConfig>` on purpose: an unconfigured operation (`None`) must
+/// FAIL CLOSED (`OperationNotConfigured`, a zero response cap, no model admitted), so no caller
+/// can reach a default route, an unlimited cap or an allow-all model list by forgetting to check.
+impl UpstreamConfig {
+    /// The upstream route, or `OperationNotConfigured` (answered before any other step).
+    pub(crate) fn route(
+        cfg: &Option<UpstreamConfig>,
+    ) -> Result<crate::llm::upstream::UpstreamRoute, Reason> {
+        let c = cfg.as_ref().ok_or(Reason::OperationNotConfigured)?;
+        Ok(crate::llm::upstream::UpstreamRoute {
+            entry_id: c.upstream.clone(),
+            path: c.path.clone(),
+        })
+    }
+    /// The buffered-response cap: 0 (everything is over the cap) when unconfigured, never
+    /// "unlimited".
+    pub(crate) fn response_cap(cfg: &Option<UpstreamConfig>) -> usize {
+        cfg.as_ref().map_or(0, |c| c.max_response_bytes)
+    }
+    /// The request's `model` as an exact (no trim, no case-fold) member of the allow-list.
+    /// Not a string or absent: 400 `model must be a string`; not listed: `model_not_allowed`;
+    /// an unconfigured operation fails closed.
+    pub(crate) fn require_model<'a>(
+        cfg: &Option<UpstreamConfig>,
+        model: Option<&'a wire::Scalar>,
+    ) -> Result<&'a str, Reason> {
+        let Some(wire::Scalar::Str(model)) = model else {
+            return Err(Reason::InvalidRequest(
+                "invalid_request_error: model must be a string",
+            ));
+        };
+        let c = cfg.as_ref().ok_or(Reason::OperationNotConfigured)?;
+        if !c.models.iter().any(|m| m == model) {
+            return Err(Reason::ModelNotAllowed);
+        }
+        Ok(model)
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayConfig {
+    /// Empty means "default to the turn model" -- see `with_default_model`.
+    pub allowed_models: Vec<String>,
+    pub max_tokens_cap: u64,
+    pub max_nested_calls_per_turn: u32,
+    /// Per-task nested-call budget (a database counter, spec background-tasks §8 R16).
+    pub max_nested_calls_per_task: u32,
+    pub max_depth: u8,
+    /// `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES` (spec §3.4): the byte budget of one full
+    /// encoded identity token. Read here because this is where the coordinator's env
+    /// parsing lives; the turn loop gets the same value through `TurnDeps`.
+    pub identity_token_max_bytes: usize,
+    /// `None` = the embeddings operation is not configured (`404 operation_not_configured`).
+    pub embeddings: Option<UpstreamConfig>,
+    /// `None` = the chat operation is not configured (`404 operation_not_configured`).
+    pub chat: Option<UpstreamConfig>,
+}
+
+/// A comma-separated model list: trimmed, empty entries dropped.
+fn parse_models(raw: Option<String>) -> Vec<String> {
+    raw.map(|s| {
+        s.split(',')
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn parse_num<T: std::str::FromStr + PartialOrd + std::fmt::Display>(
+    name: &str,
+    raw: Option<String>,
+    default: T,
+    min: T,
+) -> anyhow::Result<T>
+where
+    T::Err: std::fmt::Display,
+{
+    match raw {
+        None => Ok(default),
+        Some(s) => {
+            let v: T = s
+                .trim()
+                .parse()
+                .map_err(|e| anyhow::anyhow!("{name} must be a positive integer: {e}"))?;
+            if v < min {
+                anyhow::bail!("{name} must be at least {min}");
+            }
+            Ok(v)
+        }
+    }
+}
+
+fn check_upstream_catalog(
+    catalog: &kubeclaw_broker::Catalog,
+    env: &OperationEnv,
+    cfg: Option<&UpstreamConfig>,
+) -> anyhow::Result<()> {
+    let Some(e) = cfg else {
+        return Ok(());
+    };
+    let entry = catalog
+        .entries
+        .iter()
+        .find(|c| c.id == e.upstream)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "{}={:?} names no entry of the broker catalog",
+                env.upstream,
+                e.upstream
+            )
+        })?;
+    // A `Public` entry is refused too: a model-provider URL is operator-fixed (4.8).
+    anyhow::ensure!(
+        matches!(entry.destination, kubeclaw_broker::Destination::Host { .. }),
+        "{}={:?} must name a Host catalog entry (not a Range, Public, Tunnel, Verify or Tcp entry)",
+        env.upstream,
+        e.upstream
+    );
+    // Not an error: an unauthenticated local provider is legitimate. But an operator who
+    // forgot the credential sends every call upstream with no key at all.
+    if entry.credential_ref.is_none() {
+        tracing::warn!(
+            upstream = %e.upstream,
+            operation = env.name,
+            "the {} upstream catalog entry has no credential_ref: calls are sent \
+             to the provider unauthenticated (fine for a local provider, a mistake for a hosted one)",
+            env.name
+        );
+    }
+    Ok(())
+}
+
+impl GatewayConfig {
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let allowed_models = parse_models(get("KUBECLAW_GATEWAY_ALLOWED_MODELS"));
+        Ok(GatewayConfig {
+            allowed_models,
+            max_tokens_cap: parse_num(
+                "KUBECLAW_GATEWAY_MAX_TOKENS_CAP",
+                get("KUBECLAW_GATEWAY_MAX_TOKENS_CAP"),
+                8192u64,
+                1,
+            )?,
+            max_nested_calls_per_turn: parse_num(
+                "KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN",
+                get("KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN"),
+                32u32,
+                1,
+            )?,
+            max_nested_calls_per_task: parse_num(
+                "KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK",
+                get("KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK"),
+                256u32,
+                1,
+            )?,
+            max_depth: parse_num(
+                "KUBECLAW_GATEWAY_MAX_DEPTH",
+                get("KUBECLAW_GATEWAY_MAX_DEPTH"),
+                3u8,
+                1,
+            )?,
+            identity_token_max_bytes: parse_num(
+                "KUBECLAW_IDENTITY_TOKEN_MAX_BYTES",
+                get("KUBECLAW_IDENTITY_TOKEN_MAX_BYTES"),
+                crate::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
+                1usize,
+            )?,
+            embeddings: upstream_from_lookup(&get, &EMBEDDINGS_ENV)?,
+            chat: upstream_from_lookup(&get, &CHAT_ENV)?,
+        })
+    }
+
+    pub fn from_env() -> anyhow::Result<Self> {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// Startup check (spec §3.6): each configured operation's upstream must name a `Host` entry of
+    /// the loaded broker catalog, or the operation could never work. A no-op for an operation that
+    /// is not configured.
+    pub fn check_catalog(&self, catalog: &kubeclaw_broker::Catalog) -> anyhow::Result<()> {
+        check_upstream_catalog(catalog, &EMBEDDINGS_ENV, self.embeddings.as_ref())?;
+        check_upstream_catalog(catalog, &CHAT_ENV, self.chat.as_ref())
+    }
+
+    /// The default allow-list is `[TurnDeps.model]` (spec §4.4).
+    pub fn with_default_model(mut self, model: &str) -> Self {
+        if self.allowed_models.is_empty() {
+            self.allowed_models.push(model.to_string());
+        }
+        self
+    }
+}
+
+pub struct GatewayState {
+    pub pool: PgPool,
+    pub policy: Arc<dyn PolicyEngine + Send + Sync>,
+    pub keyring: KeyRing,
+    pub live_turns: Arc<LiveTurns>,
+    pub config: GatewayConfig,
+    pub upstream: Arc<UpstreamClient>,
+    /// The client `/mcp tools/list` and `tools/call` dial capabilities with.
+    pub capabilities: Arc<dyn CapabilityClient>,
+    /// G6c: the capability health handle; `disabled()` unless `main` wires the live one.
+    pub health: crate::capability::health::CapabilityHealth,
+    pub(crate) permits: Arc<Semaphore>,
+    pub(crate) completion_permits: Arc<Semaphore>,
+    /// Output uploads in flight (`task_self::OUTPUT_PERMITS`); `try_acquire`d, never queued.
+    pub(crate) output_permits: Arc<Semaphore>,
+    /// The operator cap on one task's staged output (`KUBECLAW_TASK_OUTPUT_MAX_BYTES`).
+    pub(crate) task_output_max_bytes: u64,
+    pub(crate) probe_limiter: tasks::ProbeLimiter,
+    pub(crate) body_read_timeout: std::time::Duration,
+    pub(crate) mcp_deadline: std::time::Duration,
+    /// The workload-identity exchange's in-memory state (limiters, review cache, TokenReview client).
+    pub exchange: exchange::ExchangeState,
+    /// Spec 5.1: the broker origin (and catalog / policy) that the service URLs in an exchange response are rendered against.
+    pub services: Arc<crate::secrets::resolve::ServiceContext>,
+    /// C17: the SAME `Arc` the turn loop registers the current message's not-yet-persisted attachments into.
+    pub pending_attachments: Arc<crate::turn::live::PendingAttachments>,
+    /// The SAME `Arc` as `BlobState.large_reads` (`MAX_LARGE_READS` permits): a fetch of a blob above `MAX_ATTACHMENT_BYTES` holds one.
+    pub large_reads: Arc<Semaphore>,
+}
+
+impl GatewayState {
+    /// Fails closed (spec §4.4): no `KeyRing` or no broker base URL means the
+    /// listener must not start.
+    pub fn try_new(
+        pool: PgPool,
+        policy: Arc<dyn PolicyEngine + Send + Sync>,
+        keyring: Option<KeyRing>,
+        live_turns: Arc<LiveTurns>,
+        config: GatewayConfig,
+        broker_base_url: &str,
+    ) -> anyhow::Result<Self> {
+        let keyring = keyring
+            .ok_or_else(|| anyhow::anyhow!("the workload gateway requires a signing KeyRing"))?;
+        if broker_base_url.trim().is_empty() {
+            anyhow::bail!("the workload gateway requires a broker base URL");
+        }
+        let upstream = Arc::new(UpstreamClient::new(
+            broker_base_url.to_string(),
+            keyring.clone(),
+        ));
+        Ok(GatewayState {
+            pool,
+            policy,
+            keyring,
+            live_turns,
+            config,
+            upstream,
+            capabilities: Arc::new(HttpMcpClient::new(
+                crate::capability::CAPABILITY_CALL_TIMEOUT,
+            )),
+            health: crate::capability::health::CapabilityHealth::disabled(),
+            permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+            completion_permits: Arc::new(Semaphore::new(tasks::MAX_CONCURRENT_COMPLETIONS)),
+            output_permits: Arc::new(Semaphore::new(task_self::OUTPUT_PERMITS)),
+            task_output_max_bytes: crate::config::DEFAULT_TASK_OUTPUT_MAX_BYTES,
+            probe_limiter: tasks::ProbeLimiter::default(),
+            body_read_timeout: BODY_READ_TIMEOUT,
+            mcp_deadline: MCP_REQUEST_DEADLINE,
+            exchange: exchange::ExchangeState::new(exchange::system_clock()),
+            services: Arc::new(Default::default()),
+            pending_attachments: Default::default(),
+            large_reads: Arc::new(Semaphore::new(crate::blob::MAX_LARGE_READS)),
+        })
+    }
+
+    /// Wires the TokenReview client (production: `K8sTokenReviewer`). Without one the exchange route is a 404.
+    pub fn with_token_reviewer(mut self, reviewer: Arc<dyn token_review::TokenReviewer>) -> Self {
+        self.exchange.reviewer = Some(reviewer);
+        self
+    }
+
+    /// G6b SD3: the catalog the exchange filters a manifest's credentials against (production: the one `main` loaded).
+    pub fn with_catalog(mut self, catalog: Arc<kubeclaw_broker::Catalog>) -> Self {
+        self.exchange.catalog = catalog;
+        self
+    }
+
+    /// The pending-attachment registry (production: the SAME Arc as `TurnDeps.pending_attachments`). Without it a fresh, empty one
+    /// is used, which never matches: a pending handle is then a plain 404.
+    pub fn with_pending_attachments(mut self, pending: Arc<crate::turn::live::PendingAttachments>) -> Self {
+        self.pending_attachments = pending;
+        self
+    }
+
+    /// The large-read semaphore (production: the SAME Arc as `BlobState.large_reads`, so both listeners share one bound).
+    pub fn with_large_reads(mut self, large_reads: Arc<Semaphore>) -> Self {
+        self.large_reads = large_reads;
+        self
+    }
+
+    /// The service context (production: the one `main` builds for the turn loop).
+    pub fn with_services(mut self, services: Arc<crate::secrets::resolve::ServiceContext>) -> Self {
+        self.services = services;
+        self
+    }
+
+    /// Test hook: the clock every exchange limiter reads (keeps the reviewer).
+    pub fn with_exchange_clock(mut self, clock: exchange::Clock) -> Self {
+        let (reviewer, timeout, catalog) = (
+            self.exchange.reviewer.take(),
+            self.exchange.review_timeout,
+            self.exchange.catalog.clone(),
+        );
+        self.exchange = exchange::ExchangeState::new(clock);
+        self.exchange.reviewer = reviewer;
+        self.exchange.review_timeout = timeout; // order-independent with `with_review_timeout`
+        self.exchange.catalog = catalog; // order-independent with `with_catalog`
+        self
+    }
+
+    /// Test hook (the production value is `exchange::TOKEN_REVIEW_TIMEOUT`).
+    pub fn with_review_timeout(mut self, d: std::time::Duration) -> Self {
+        self.exchange.review_timeout = d;
+        self
+    }
+
+    /// Test hook: free in-flight permits right now (a test waits until the server holds one).
+    #[doc(hidden)]
+    pub fn permits_available(&self) -> usize {
+        self.permits.available_permits()
+    }
+
+    /// Replaces the capability client (default: `HttpMcpClient`, which `try_new` keeps for tests). `main` passes the
+    /// ONE client built from `KUBECLAW_CAPABILITY_CA_BUNDLE`, shared with the turn loop (G6a, SD12).
+    pub fn with_capabilities(mut self, c: Arc<dyn CapabilityClient>) -> Self {
+        self.capabilities = c;
+        self
+    }
+
+    /// G6c: the live capability health handle (production: the one `main` loaded and the prober feeds).
+    pub fn with_health(mut self, health: crate::capability::health::CapabilityHealth) -> Self {
+        self.health = health;
+        self
+    }
+
+    /// Test hook (the production value is `BODY_READ_TIMEOUT`).
+    pub fn with_body_read_timeout(mut self, d: std::time::Duration) -> Self {
+        self.body_read_timeout = d;
+        self
+    }
+
+    /// Test hook (the production value is `MCP_REQUEST_DEADLINE`).
+    pub fn with_mcp_deadline(mut self, d: std::time::Duration) -> Self {
+        self.mcp_deadline = d;
+        self
+    }
+
+    /// Test hook (the fixed production value is `MAX_IN_FLIGHT`).
+    pub fn with_max_in_flight(mut self, n: usize) -> Self {
+        self.permits = Arc::new(Semaphore::new(n));
+        self
+    }
+
+    /// Test hook (the production value is `tasks::MAX_CONCURRENT_COMPLETIONS`).
+    pub fn with_max_concurrent_completions(mut self, n: usize) -> Self {
+        self.completion_permits = Arc::new(Semaphore::new(n));
+        self
+    }
+
+    /// Test hook: free completion permits right now (a test waits until the server holds one).
+    #[doc(hidden)]
+    pub fn completion_permits_available(&self) -> usize {
+        self.completion_permits.available_permits()
+    }
+
+    /// The operator cap on one task's staged output (production: `BackgroundConfig.task_output_max_bytes`, wired in `main`).
+    pub fn with_task_output_max_bytes(mut self, n: u64) -> Self {
+        self.task_output_max_bytes = n;
+        self
+    }
+
+    /// Test hook (the fixed production value is `task_self::OUTPUT_PERMITS`).
+    #[doc(hidden)]
+    pub fn with_output_permits(mut self, n: usize) -> Self {
+        self.output_permits = Arc::new(Semaphore::new(n));
+        self
+    }
+
+    /// Test hook: free output permits right now.
+    #[doc(hidden)]
+    pub fn output_permits_available(&self) -> usize {
+        self.output_permits.available_permits()
+    }
+}
+
+/// §4.7 step 2: `x-api-key` (what the stock Anthropic SDK sends for `api_key`)
+/// OR `x-kubeclaw-delegation`; both present and different -> 400.
+pub(crate) fn extract_token(headers: &HeaderMap) -> Result<String, Reason> {
+    let get = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    match (get("x-api-key"), get("x-kubeclaw-delegation")) {
+        (Some(a), Some(b)) if a != b => Err(Reason::ConflictingCredentials),
+        (Some(a), _) => Ok(a),
+        (None, Some(b)) => Ok(b),
+        (None, None) => Err(Reason::NoToken),
+    }
+}
+
+/// Steps 2-3.
+pub(crate) fn authenticate(
+    state: &GatewayState,
+    headers: &HeaderMap,
+) -> Result<DelegationClaims, Reason> {
+    let token = extract_token(headers)?;
+    state.keyring.verify_delegation(&token).map_err(|e| {
+        // Debug-escaped (a `kid` is attacker-influenced); no token material in `e`.
+        tracing::warn!(error = ?e, "gateway refused a delegation token");
+        Reason::BadToken
+    })
+}
+
+pub(crate) enum Target {
+    Llm,
+    Embeddings,
+    Chat,
+    Capability(String),
+}
+
+impl Target {
+    pub(crate) fn resource(&self) -> String {
+        match self {
+            Target::Llm => "llm:messages".to_string(),
+            Target::Embeddings => "llm:embeddings".to_string(),
+            Target::Chat => "llm:chat".to_string(),
+            Target::Capability(y) => format!("capability:{y}"),
+        }
+    }
+}
+
+/// What an endpoint needs after steps 4-9 (the log line's `sub`/`mode`/`via`).
+pub(crate) struct Admitted {
+    pub claims: DelegationClaims,
+    pub via: String,
+}
+
+/// A refusal at steps 4-6 after a verified `sub` is never invisible: it writes
+/// the same deny row `authorize()` would, carrying `via` (spec §4.7 step 7).
+/// `via` is always `claims.via` from the verified token, never request input.
+/// If the audit write itself fails the request still fails closed, but as
+/// `Internal` (500): the refusal cannot be recorded, so it must not look like
+/// an ordinary audited 4xx.
+pub(crate) async fn refuse(
+    state: &GatewayState,
+    principal: PrincipalId,
+    via: &str,
+    resource: &str,
+    reason: Reason,
+) -> Reason {
+    match kubeclaw_store::audit::write_gateway_refusal(
+        &state.pool,
+        principal.0,
+        via,
+        resource,
+        reason.code(),
+    )
+    .await
+    {
+        Ok(()) => reason,
+        Err(e) => {
+            tracing::error!(error = ?e, "writing a gateway refusal audit row failed; failing closed");
+            Reason::Internal
+        }
+    }
+}
+
+/// The task id of a verified task-mode token (`admit_session` has already refused a malformed one).
+fn task_id_of(claims: &DelegationClaims) -> Option<kubeclaw_store::task::TaskId> {
+    claims
+        .task_id
+        .as_deref()
+        .and_then(|t| uuid::Uuid::parse_str(t).ok())
+        .map(kubeclaw_store::task::TaskId)
+}
+
+fn internal(what: &'static str) -> impl Fn(anyhow::Error) -> Reason {
+    move |e| {
+        tracing::error!(error = ?e, "{what}");
+        Reason::Internal
+    }
+}
+
+/// The signed claims must agree with the LIVE row. At depth 1 `via` is the task's own party: the CAPABILITY for a
+/// capability row, the TOOL for a job row (`via_label`); a nested child token (depth > 1) carries the CALLEE's `via`
+/// (G5b R15) and is exempt. Pure: no database.
+pub(crate) fn task_claims_consistent(
+    task: &kubeclaw_store::task::RunningTask,
+    principal: PrincipalId,
+    claims: &DelegationClaims,
+) -> bool {
+    task.principal == principal
+        && Some(task.channel_instance.as_str()) == claims.channel_instance.as_deref()
+        && (claims.depth != 1
+            || claims.via == kubeclaw_store::task::via_label(&task.source, &task.capability))
+}
+
+/// Steps 4-5: depth and the mode check. Split from steps 6-9 because `/mcp`'s
+/// target-less methods (`initialize`, `ping`, `notifications/*`) stop here and
+/// `tools/list` runs steps 6-7 once per listed capability. `audit_resource` is
+/// the resource named in a refusal's audit row. `needs_child_depth` is true for
+/// `/mcp tools/call` (the callee's token will be `depth + 1`).
+pub(crate) async fn admit_session(
+    state: &GatewayState,
+    claims: &DelegationClaims,
+    audit_resource: &str,
+    needs_child_depth: bool,
+) -> Result<(PrincipalId, Option<ChannelInstanceId>), Reason> {
+    let principal = uuid::Uuid::parse_str(&claims.sub)
+        .map(PrincipalId)
+        .map_err(|_| Reason::BadToken)?;
+    let via = claims.via.clone();
+    let channel = match claims.mode {
+        DelegationMode::Turn | DelegationMode::Task => {
+            claims.channel_instance.clone().map(ChannelInstanceId)
+        }
+        DelegationMode::Service => None,
+    };
+
+    // Step 4: depth.
+    let too_deep = claims.depth > state.config.max_depth
+        || (needs_child_depth && claims.depth >= state.config.max_depth);
+    if too_deep {
+        return Err(refuse(
+            state,
+            principal,
+            &via,
+            audit_resource,
+            Reason::DepthExceeded,
+        )
+        .await);
+    }
+
+    // Step 5: mode check.
+    match claims.mode {
+        DelegationMode::Turn => {
+            let turn_id = claims.turn_id.as_deref().unwrap_or_default();
+            if !state.live_turns.is_live(turn_id) {
+                return Err(
+                    refuse(state, principal, &via, audit_resource, Reason::TurnEnded).await,
+                );
+            }
+        }
+        DelegationMode::Task => {
+            // The LIVE row is the authority (spec §8.2): running AND not past its deadline. A database
+            // failure is Internal, never "ended" and never "running".
+            let task_id = task_id_of(claims).ok_or(Reason::BadToken)?;
+            let live = kubeclaw_store::task::running_task(&state.pool, task_id)
+                .await
+                .map_err(internal("gateway task mode check failed"))?;
+            let Some(task) = live else {
+                return Err(
+                    refuse(state, principal, &via, audit_resource, Reason::TaskEnded).await,
+                );
+            };
+            // Defence in depth: the signed claims must agree with the row (see `task_claims_consistent`).
+            if !task_claims_consistent(&task, principal, claims) {
+                return Err(refuse(state, principal, &via, audit_resource, Reason::BadToken).await);
+            }
+            if task.source == "job" {
+                // G5c: a job task has no service principal and no epoch; the authority is the row (checked above),
+                // the live tool manifest (re-read by `admit_target`) and the ORIGINAL principal being active.
+                // NEVER `svc:<name>`: a tool and a capability may share a name (round-3 (e)).
+                let active = kubeclaw_store::task::principal_is_active(&state.pool, principal)
+                    .await
+                    .map_err(internal("gateway job principal check failed"))?;
+                if !active {
+                    return Err(refuse(
+                        state,
+                        principal,
+                        &via,
+                        audit_resource,
+                        Reason::PrincipalDisabled,
+                    )
+                    .await);
+                }
+            } else {
+                // The capability's SERVICE principal must still be active and its epoch current (the task token carries
+                // the epoch it was minted under): disabling or rotating `svc:<capability>` stops its outstanding task
+                // delegations at once. Absent is refused (fail closed). The row's capability, not `via`, names it
+                // (a nested child token carries the callee's `via`).
+                let svc =
+                    kubeclaw_store::task::service_principal_state(&state.pool, &task.capability)
+                        .await
+                        .map_err(internal("gateway task service principal check failed"))?;
+                match svc {
+                    Some((status, epoch)) if status == "active" => {
+                        if claims.epoch.unwrap_or(-1) < epoch {
+                            return Err(refuse(
+                                state,
+                                principal,
+                                &via,
+                                audit_resource,
+                                Reason::TokenRevoked,
+                            )
+                            .await);
+                        }
+                    }
+                    _ => {
+                        return Err(refuse(
+                            state,
+                            principal,
+                            &via,
+                            audit_resource,
+                            Reason::PrincipalDisabled,
+                        )
+                        .await)
+                    }
+                }
+            }
+        }
+        DelegationMode::Service => {
+            let row: Option<(String, String, i32)> =
+                sqlx::query_as(r#"SELECT kind, status, token_epoch FROM "user" WHERE id = $1"#)
+                    .bind(principal.0)
+                    .fetch_optional(&state.pool)
+                    .await
+                    .map_err(|e| internal("gateway mode check failed")(e.into()))?;
+            let Some((kind, status, token_epoch)) = row else {
+                return Err(
+                    refuse(state, principal, &via, audit_resource, Reason::WrongKind).await,
+                );
+            };
+            if kind != "service" {
+                return Err(
+                    refuse(state, principal, &via, audit_resource, Reason::WrongKind).await,
+                );
+            }
+            if status != "active" {
+                return Err(refuse(
+                    state,
+                    principal,
+                    &via,
+                    audit_resource,
+                    Reason::PrincipalDisabled,
+                )
+                .await);
+            }
+            if claims.epoch.unwrap_or(-1) < token_epoch {
+                return Err(
+                    refuse(state, principal, &via, audit_resource, Reason::TokenRevoked).await,
+                );
+            }
+        }
+    }
+    Ok((principal, channel))
+}
+
+/// The LIVE `uses` of the workload a delegation names in `via` (`tool:<name>` / `capability:<name>`); `None` = not registered.
+/// No snapshot rides in the token: a manifest edit applies to the next request.
+pub(crate) async fn live_uses(
+    state: &GatewayState,
+    via: &str,
+) -> anyhow::Result<Option<kubeclaw_store::registry::Uses>> {
+    match via.split_once(':') {
+        Some(("tool", name)) => Ok(registry::get_tool(&state.pool, name).await?.map(|m| m.uses)),
+        Some(("capability", name)) => Ok(registry::get_capability(&state.pool, name).await?.map(|m| m.uses)),
+        _ => Ok(None),
+    }
+}
+
+/// Steps 6-9. `charge` is `None` for requests that stop after step 7
+/// (`/mcp` `tools/list`).
+pub(crate) async fn admit_target(
+    state: &GatewayState,
+    claims: &DelegationClaims,
+    principal: PrincipalId,
+    channel: &Option<ChannelInstanceId>,
+    target: &Target,
+    charge: Option<QuotaKind>,
+) -> Result<(), Reason> {
+    admit_target_gated(state, claims, principal, channel, target, charge, None).await
+}
+
+/// `admit_target`, plus an approval gate: with `approval_gated_tool` (the qualified tool) set, an AUTHORIZED caller is
+/// refused `ApprovalRequired` (audited `workload_call`) before any budget or quota is consumed. A caller the policy
+/// denies gets the ordinary `NotPermitted` first.
+pub(crate) async fn admit_target_gated(
+    state: &GatewayState,
+    claims: &DelegationClaims,
+    principal: PrincipalId,
+    channel: &Option<ChannelInstanceId>,
+    target: &Target,
+    charge: Option<QuotaKind>,
+    approval_gated_tool: Option<&str>,
+) -> Result<(), Reason> {
+    let resource = target.resource();
+    let via = claims.via.clone();
+
+    // Step 6: the declared check, against the LIVE manifest of `via` (no snapshot in the token).
+    let uses = live_uses(state, &via).await.map_err(internal("gateway manifest read failed"))?;
+    let Some(uses) = uses else {
+        return Err(refuse(state, principal, &via, &resource, Reason::ViaUnknown).await);
+    };
+    let declared = match target {
+        Target::Llm => uses.llm,
+        Target::Embeddings => uses.embeddings,
+        Target::Chat => uses.chat,
+        Target::Capability(y) => uses.capabilities.iter().any(|c| c == y),
+    };
+    if !declared {
+        return Err(refuse(state, principal, &via, &resource, Reason::NotDeclared).await);
+    }
+
+    // A declared capability that has since been deleted (spec §4.2, C5).
+    if let Target::Capability(y) = target {
+        let known = registry::get_capability(&state.pool, y)
+            .await
+            .map_err(internal("gateway target lookup failed"))?;
+        if known.is_none() {
+            return Err(refuse(state, principal, &via, &resource, Reason::TargetUnknown).await);
+        }
+    }
+
+    // Step 7: authorize (audits allow AND deny, with `via`; turn mode passes the channel ceiling).
+    let decision = state
+        .policy
+        .authorize(&AuthzRequest {
+            principal,
+            verb: Verb::Invoke,
+            resource: ResourceRef(resource.clone()),
+            channel: channel.clone(),
+            via: Some(via.clone()),
+        })
+        .await
+        .map_err(internal("gateway authorize failed"))?;
+    if !matches!(decision, Decision::Allow) {
+        return Err(Reason::NotPermitted);
+    }
+
+    // No human is present on this path (spec 4.7). If the audit row cannot be written the refusal still stands.
+    if let Some(tool) = approval_gated_tool {
+        if let Err(e) = kubeclaw_store::audit::insert_approval_audit(
+            &state.pool,
+            principal.0,
+            tool,
+            "workload_call",
+            claims.turn_id.as_deref(),
+            &via,
+        )
+        .await
+        {
+            tracing::error!(error = ?e, "writing the approval refusal audit row failed; refusing anyway");
+        }
+        return Err(Reason::ApprovalRequired);
+    }
+
+    // R9: an admitted task-mode call is audited under the task resource (`authorize()` has no task context).
+    if claims.mode == DelegationMode::Task {
+        if let Some(task_id) = task_id_of(claims) {
+            if let Err(e) = kubeclaw_store::audit::insert_audit(
+                &state.pool,
+                principal.0,
+                "invoke",
+                &format!("task:{}", task_id.0),
+                "allow",
+                &format!("task-mode call to {resource}"),
+                Some(&via),
+            )
+            .await
+            {
+                tracing::warn!(error = ?e, "writing a task-mode audit row failed");
+            }
+        }
+    }
+
+    // Step 8: per-turn nested budget (turn mode), shared across LLM and /mcp calls.
+    // The 8-then-9 order is deliberate (spec §4.7): a quota-refused call has
+    // already consumed nested budget, and its `allow` audit row from step 7
+    // means "authorized", not "served".
+    if claims.mode == DelegationMode::Turn && charge.is_some() {
+        let turn_id = claims.turn_id.as_deref().unwrap_or_default();
+        let max = state.config.max_nested_calls_per_turn;
+        let outcome = state.live_turns.consume_budget(turn_id, max);
+        match outcome {
+            BudgetOutcome::Allowed { .. } => {}
+            BudgetOutcome::Exceeded => return Err(Reason::BudgetExceeded),
+            BudgetOutcome::NotLive => return Err(Reason::TurnEnded),
+        }
+    }
+
+    // Step 8 for a task: the per-task counter is a database statement that is also the liveness check (R16).
+    if claims.mode == DelegationMode::Task && charge.is_some() {
+        let task_id = task_id_of(claims).ok_or(Reason::BadToken)?;
+        match kubeclaw_store::task::consume_task_budget(
+            &state.pool,
+            task_id,
+            state.config.max_nested_calls_per_task,
+        )
+        .await
+        .map_err(internal("gateway task budget failed"))?
+        {
+            kubeclaw_store::task::TaskBudget::Allowed { .. } => {}
+            kubeclaw_store::task::TaskBudget::Exceeded => return Err(Reason::TaskBudgetExceeded),
+            kubeclaw_store::task::TaskBudget::NotRunning => return Err(Reason::TaskEnded),
+        }
+    }
+
+    // Step 9: quota. LLM calls charge the principal AND (turn mode) the channel;
+    // `/mcp tools/call` charges `tool_invocation` against `sub` only.
+    if let Some(kind) = charge {
+        let ch = if kind.charges_channel() {
+            channel.as_ref().map(|c| c.0.as_str())
+        } else {
+            None
+        };
+        let decision = quota::check_and_consume(&state.pool, &principal, ch, kind).await;
+        match decision.map_err(internal("gateway quota check failed"))? {
+            QuotaDecision::Allow => {}
+            QuotaDecision::Exceeded { retry_after_secs } => {
+                return Err(Reason::QuotaExceeded { retry_after_secs })
+            }
+            QuotaDecision::AnonymousDenied => return Err(Reason::AnonymousDenied),
+        }
+    }
+    Ok(())
+}
+
+/// Steps 4-9 in one call (what `/v1/messages` uses).
+pub(crate) async fn admit(
+    state: &GatewayState,
+    claims: DelegationClaims,
+    target: Target,
+    charge: Option<QuotaKind>,
+    needs_child_depth: bool,
+) -> Result<Admitted, Reason> {
+    let (principal, channel) =
+        admit_session(state, &claims, &target.resource(), needs_child_depth).await?;
+    admit_target(state, &claims, principal, &channel, &target, charge).await?;
+    let via = claims.via.clone();
+    Ok(Admitted { claims, via })
+}
+async fn healthz() -> &'static str {
+    "ok"
+}
+async fn not_found() -> Response {
+    Reason::NotFound.into_response()
+}
+async fn method_not_allowed() -> Response {
+    Reason::MethodNotAllowed.into_response()
+}
+
+/// Routes exactly `POST /v1/messages`, `POST /v1/embeddings`, `POST /v1/chat/completions`,
+/// `GET /healthz`, `POST /mcp`, `POST /v1/tasks/:external_id/complete` and
+/// `POST /v1/tasks/:external_id/delegation`, `POST /v1/tasks/:external_id/progress`, the Job-side routes
+/// `POST /v1/tasks/self/progress`, `POST /v1/tasks/self/output` and `POST /v1/tasks/self/output/finish`
+/// (keyed by the delegation's own task id; the static `self` segment wins for these three paths only: matchit
+/// backtracks to `:external_id` for `/v1/tasks/self/complete` and `/self/delegation`. `self` is still a reserved
+/// external id, because a capability task named `self` could never report progress through
+/// `/v1/tasks/self/progress`), and
+/// `GET /v1/attachments/:handle`, and `POST /v1/service-token` (the workload-identity exchange of a
+/// ServiceAccount token for a service delegation; it is NOT behind `authenticate`);
+/// anything else is a 404/405 in the Anthropic error shape.
+pub fn router(state: Arc<GatewayState>) -> Router {
+    Router::new()
+        .route(
+            "/v1/messages",
+            post(operation::handler::<messages::Messages>).fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/embeddings",
+            post(operation::handler::<embeddings::Embeddings>).fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(operation::handler::<chat::Chat>).fallback(method_not_allowed),
+        )
+        .route("/mcp", post(mcp::handler).fallback(method_not_allowed))
+        .route(
+            "/v1/tasks/:external_id/complete",
+            post(tasks::complete_handler).fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/tasks/:external_id/delegation",
+            post(tasks::delegation_handler).fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/tasks/:external_id/progress",
+            post(tasks::progress_handler).fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/tasks/self/progress",
+            post(task_self::progress_handler).fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/tasks/self/output",
+            post(task_self::output_handler).fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/tasks/self/output/finish",
+            post(task_self::finish_handler).fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/attachments/:handle",
+            get(attachments::handler).fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/service-token",
+            post(exchange::handler).fallback(method_not_allowed),
+        )
+        .route("/healthz", get(healthz).fallback(method_not_allowed))
+        .fallback(not_found)
+        .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hdrs(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(
+                axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                v.parse().unwrap(),
+            );
+        }
+        h
+    }
+
+    fn entry(id: &str) -> kubeclaw_broker::CatalogEntry {
+        kubeclaw_broker::CatalogEntry {
+            websocket: false,
+            id: id.to_string(),
+            destination: kubeclaw_broker::Destination::Host {
+                host: "api.example.com".into(),
+                port: 443,
+            },
+            scheme: Default::default(),
+            position: kubeclaw_broker::CredentialPosition::Header,
+            base_url_envs: Default::default(),
+            credential_ref: None,
+        }
+    }
+
+    async fn bare_state() -> GatewayState {
+        let pool = sqlx::PgPool::connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
+        GatewayState::try_new(
+            pool.clone(),
+            Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool)),
+            Some(KeyRing::generate("k1")),
+            Arc::new(crate::turn::live::LiveTurns::default()),
+            GatewayConfig::from_lookup(|_| None)
+                .unwrap()
+                .with_default_model("m"),
+            "http://127.0.0.1:1",
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_catalog_survives_either_builder_order() {
+        let cat = Arc::new(kubeclaw_broker::Catalog {
+            entries: vec![entry("a")],
+        });
+        let clock = || exchange::ManualClock::default().clock();
+        // `with_exchange_clock` REBUILDS the exchange state: the catalog must be carried across it.
+        let s = bare_state()
+            .await
+            .with_catalog(cat.clone())
+            .with_exchange_clock(clock());
+        assert_eq!(s.exchange.catalog.entries.len(), 1, "catalog then clock");
+        let s = bare_state()
+            .await
+            .with_exchange_clock(clock())
+            .with_catalog(cat);
+        assert_eq!(s.exchange.catalog.entries.len(), 1, "clock then catalog");
+        assert!(
+            bare_state().await.exchange.catalog.entries.is_empty(),
+            "positive control: a gateway nobody wired a catalog into has an EMPTY view (fail closed)"
+        );
+    }
+
+    #[test]
+    fn a_public_entry_is_refused_as_a_model_provider_upstream_with_the_new_message() {
+        let public = kubeclaw_broker::CatalogEntry {
+            destination: kubeclaw_broker::Destination::Public {
+                public: kubeclaw_broker::PublicPolicy {
+                    hosts: vec!["example.org".into()],
+                    any_public: false,
+                    ports: vec![443],
+                    allow_private_cidrs: vec![],
+                },
+            },
+            ..entry("web-public")
+        };
+        let catalog = kubeclaw_broker::Catalog {
+            entries: vec![entry("openai"), public],
+        };
+        let refused =
+            GatewayConfig::from_lookup(env(&[(UP, "web-public"), (MODELS, "m")])).unwrap();
+        let err = refused.check_catalog(&catalog).unwrap_err().to_string();
+        assert!(
+            err.contains(
+                "must name a Host catalog entry (not a Range, Public, Tunnel, Verify or Tcp entry)"
+            ),
+            "{err}"
+        );
+        // Control: a Host entry of the same catalog is accepted.
+        let accepted = GatewayConfig::from_lookup(env(&[(UP, "openai"), (MODELS, "m")])).unwrap();
+        assert!(accepted.check_catalog(&catalog).is_ok());
+    }
+
+    #[test]
+    fn token_extraction_matrix() {
+        assert_eq!(extract_token(&hdrs(&[("x-api-key", "A")])), Ok("A".into()));
+        assert_eq!(
+            extract_token(&hdrs(&[("x-kubeclaw-delegation", "B")])),
+            Ok("B".into())
+        );
+        assert_eq!(
+            extract_token(&hdrs(&[("x-api-key", "A"), ("x-kubeclaw-delegation", "A")])),
+            Ok("A".into()),
+            "equal is fine"
+        );
+        assert_eq!(
+            extract_token(&hdrs(&[("x-api-key", "A"), ("x-kubeclaw-delegation", "B")])),
+            Err(Reason::ConflictingCredentials)
+        );
+        assert_eq!(extract_token(&hdrs(&[])), Err(Reason::NoToken));
+        assert_eq!(
+            extract_token(&hdrs(&[("x-api-key", "  ")])),
+            Err(Reason::NoToken),
+            "blank is absent"
+        );
+        // The stock SDK's other auth style is NOT accepted (Authorization is stripped by the broker anyway).
+        assert_eq!(
+            extract_token(&hdrs(&[("authorization", "Bearer A")])),
+            Err(Reason::NoToken)
+        );
+    }
+
+    #[test]
+    fn config_defaults_and_overrides() {
+        let d = GatewayConfig::from_lookup(|_| None).unwrap();
+        assert_eq!(
+            (d.max_tokens_cap, d.max_nested_calls_per_turn, d.max_depth),
+            (8192, 32, 3)
+        );
+        assert!(d.allowed_models.is_empty());
+        assert_eq!(
+            d.clone().with_default_model("m1").allowed_models,
+            vec!["m1".to_string()]
+        );
+        let env = |k: &str| match k {
+            "KUBECLAW_GATEWAY_ALLOWED_MODELS" => Some(" a , b,,c ".to_string()),
+            "KUBECLAW_GATEWAY_MAX_TOKENS_CAP" => Some("100".to_string()),
+            "KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN" => Some("5".to_string()),
+            "KUBECLAW_GATEWAY_MAX_DEPTH" => Some("2".to_string()),
+            _ => None,
+        };
+        let c = GatewayConfig::from_lookup(env).unwrap();
+        assert_eq!(c.allowed_models, vec!["a", "b", "c"]);
+        assert_eq!(
+            (c.max_tokens_cap, c.max_nested_calls_per_turn, c.max_depth),
+            (100, 5, 2)
+        );
+        assert_eq!(
+            c.clone().with_default_model("zzz").allowed_models,
+            vec!["a", "b", "c"],
+            "explicit list wins"
+        );
+    }
+
+    #[test]
+    fn the_per_task_nested_budget_defaults_to_256_overrides_and_rejects_zero() {
+        assert_eq!(
+            GatewayConfig::from_lookup(|_| None)
+                .unwrap()
+                .max_nested_calls_per_task,
+            256
+        );
+        let k = "KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK";
+        let set =
+            |v: &'static str| GatewayConfig::from_lookup(move |n| (n == k).then(|| v.to_string()));
+        assert_eq!(set("5").unwrap().max_nested_calls_per_task, 5);
+        assert!(
+            set("0").is_err(),
+            "a zero budget would refuse every task call"
+        );
+        assert!(set("lots").is_err());
+    }
+
+    #[test]
+    fn config_rejects_garbage_numbers_and_zero() {
+        let bad = |k: &'static str, v: &'static str| {
+            GatewayConfig::from_lookup(move |n| (n == k).then(|| v.to_string()))
+        };
+        assert!(bad("KUBECLAW_GATEWAY_MAX_TOKENS_CAP", "lots").is_err());
+        assert!(
+            bad("KUBECLAW_GATEWAY_MAX_DEPTH", "0").is_err(),
+            "depth 0 would refuse every call"
+        );
+        assert!(
+            bad("KUBECLAW_GATEWAY_MAX_DEPTH", "300").is_err(),
+            "depth is a u8"
+        );
+        assert!(bad("KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN", "0").is_err());
+    }
+
+    #[test]
+    fn authorization_is_ignored_beside_a_real_credential_and_alone_is_no_token() {
+        assert_eq!(
+            extract_token(&hdrs(&[("x-api-key", "a"), ("authorization", "Bearer b")])),
+            Ok("a".into()),
+            "ignored, not a conflict"
+        );
+        assert_eq!(
+            extract_token(&hdrs(&[
+                ("x-kubeclaw-delegation", "d"),
+                ("authorization", "Bearer b")
+            ])),
+            Ok("d".into())
+        );
+        assert_eq!(
+            extract_token(&hdrs(&[("authorization", "Bearer b")])),
+            Err(Reason::NoToken)
+        );
+    }
+
+    const UP: &str = "KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM";
+    const PATH: &str = "KUBECLAW_GATEWAY_EMBEDDINGS_PATH";
+    const MODELS: &str = "KUBECLAW_GATEWAY_EMBEDDINGS_MODELS";
+    const MAXB: &str = "KUBECLAW_GATEWAY_EMBEDDINGS_MAX_RESPONSE_BYTES";
+
+    fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |k| {
+            pairs
+                .iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+    fn emb(pairs: &[(&str, &str)]) -> anyhow::Result<Option<EmbeddingsConfig>> {
+        GatewayConfig::from_lookup(env(pairs)).map(|c| c.embeddings)
+    }
+
+    #[test]
+    fn embeddings_are_off_when_unset_and_have_defaults_when_set() {
+        assert_eq!(
+            GatewayConfig::from_lookup(|_| None).unwrap().embeddings,
+            None
+        );
+        assert_eq!(emb(&[(UP, "  ")]).unwrap(), None, "blank is unset");
+        let c = emb(&[(UP, "embeddings"), (MODELS, " m1 , m2,,")])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            c,
+            EmbeddingsConfig {
+                upstream: "embeddings".into(),
+                path: "/v1/embeddings".into(),
+                models: vec!["m1".into(), "m2".into()],
+                max_response_bytes: 8 * 1024 * 1024,
+            }
+        );
+        let o = emb(&[
+            (UP, "emb-2"),
+            (MODELS, "m"),
+            (PATH, "/openai/v1/embeddings"),
+            (MAXB, "4096"),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (o.upstream.as_str(), o.path.as_str(), o.max_response_bytes),
+            ("emb-2", "/openai/v1/embeddings", 4096)
+        );
+    }
+
+    #[test]
+    fn embeddings_upstream_requires_models_and_stray_settings_are_errors() {
+        assert!(
+            emb(&[(UP, "embeddings")]).is_err(),
+            "upstream without models"
+        );
+        assert!(emb(&[(UP, "embeddings"), (MODELS, " , ,")]).is_err());
+        for (k, v) in [(MODELS, "m"), (PATH, "/p"), (MAXB, "2048")] {
+            let e = emb(&[(k, v)]).unwrap_err().to_string();
+            assert!(e.contains(k) && e.contains(UP), "{e}");
+        }
+        // positive control: the same settings WITH the upstream are fine
+        assert!(emb(&[
+            (UP, "embeddings"),
+            (MODELS, "m"),
+            (PATH, "/p"),
+            (MAXB, "2048")
+        ])
+        .is_ok());
+    }
+
+    const CUP: &str = "KUBECLAW_GATEWAY_CHAT_UPSTREAM";
+    const CPATH: &str = "KUBECLAW_GATEWAY_CHAT_PATH";
+    const CMODELS: &str = "KUBECLAW_GATEWAY_CHAT_MODELS";
+    const CMAXB: &str = "KUBECLAW_GATEWAY_CHAT_MAX_RESPONSE_BYTES";
+
+    fn chat(pairs: &[(&str, &str)]) -> anyhow::Result<Option<ChatConfig>> {
+        GatewayConfig::from_lookup(env(pairs)).map(|c| c.chat)
+    }
+
+    #[test]
+    fn chat_is_off_when_unset_and_has_defaults_when_set() {
+        assert_eq!(GatewayConfig::from_lookup(|_| None).unwrap().chat, None);
+        assert_eq!(chat(&[(CUP, "  ")]).unwrap(), None, "blank is unset");
+        let c = chat(&[(CUP, "chat"), (CMODELS, " m1 , m2,,")])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            c,
+            ChatConfig {
+                upstream: "chat".into(),
+                path: "/v1/chat/completions".into(),
+                models: vec!["m1".into(), "m2".into()],
+                max_response_bytes: 8 * 1024 * 1024,
+            }
+        );
+        let o = chat(&[
+            (CUP, "oai"),
+            (CMODELS, "m"),
+            (CPATH, "/openai/v1/chat/completions"),
+            (CMAXB, "4096"),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (o.upstream.as_str(), o.path.as_str(), o.max_response_bytes),
+            ("oai", "/openai/v1/chat/completions", 4096)
+        );
+        // the operations are configured independently
+        let both = GatewayConfig::from_lookup(env(&[
+            (UP, "embeddings"),
+            (MODELS, "e"),
+            (CUP, "chat"),
+            (CMODELS, "c"),
+        ]))
+        .unwrap();
+        assert_eq!(both.embeddings.unwrap().models, vec!["e".to_string()]);
+        assert_eq!(both.chat.unwrap().models, vec!["c".to_string()]);
+        assert!(
+            emb(&[(CUP, "chat"), (CMODELS, "c")]).unwrap().is_none(),
+            "chat settings never configure embeddings"
+        );
+    }
+
+    #[test]
+    fn chat_upstream_requires_models_and_stray_settings_are_errors() {
+        assert!(chat(&[(CUP, "chat")]).is_err(), "upstream without models");
+        assert!(chat(&[(CUP, "chat"), (CMODELS, " , ,")]).is_err());
+        for (k, v) in [(CMODELS, "m"), (CPATH, "/p"), (CMAXB, "2048")] {
+            let e = chat(&[(k, v)]).unwrap_err().to_string();
+            assert!(
+                e.contains(k) && e.contains(CUP) && e.contains("chat operation"),
+                "{e}"
+            );
+        }
+        // positive control: the same settings WITH the upstream are fine
+        assert!(chat(&[
+            (CUP, "chat"),
+            (CMODELS, "m"),
+            (CPATH, "/p"),
+            (CMAXB, "2048")
+        ])
+        .is_ok());
+    }
+
+    /// The id, path and size rules are ONE implementation: run the identical matrix over both
+    /// operations so they cannot drift (mutation 15 skips the path rule for chat only).
+    #[test]
+    fn both_operations_enforce_the_same_id_path_and_size_rules() {
+        for opr in [&EMBEDDINGS_ENV, &CHAT_ENV] {
+            let cfg = |pairs: &[(&str, &str)]| {
+                GatewayConfig::from_lookup(env(pairs)).map(|c| {
+                    if opr.name == "chat" {
+                        c.chat
+                    } else {
+                        c.embeddings
+                    }
+                })
+            };
+            let with = |k: &str, v: &str| {
+                cfg(&[(opr.upstream, "up"), (opr.models, "m"), (k, v)]).map(|_| ())
+            };
+            let name = opr.name;
+            let long64 = "a".repeat(64);
+            for bad in [
+                "kubeclaw-gateway",
+                "Up",
+                "a/b",
+                "a b",
+                long64.as_str(),
+                "a.b",
+                "a?b",
+                "a#b",
+                "a\\b",
+                "a\nb",
+                "é",
+            ] {
+                assert!(
+                    cfg(&[(opr.upstream, bad), (opr.models, "m")]).is_err(),
+                    "{name}: id {bad:?}"
+                );
+            }
+            assert!(
+                cfg(&[(opr.upstream, "emb_2-x"), (opr.models, "m")]).is_ok(),
+                "{name}"
+            );
+            let long63 = "a".repeat(63);
+            assert!(
+                cfg(&[(opr.upstream, long63.as_str()), (opr.models, "m")]).is_ok(),
+                "{name}: 63 chars ok"
+            );
+            for bad in [
+                "v1/x",
+                "/",
+                "//a",
+                "/a//b",
+                "/a/./b",
+                "/a/../b",
+                "/a/",
+                "/a?x=1",
+                "/a#f",
+                "/a\\b",
+                "/a b",
+                "/a..b",
+                "/a..b/../c",
+                "/a\u{0}b",
+                "/a\tb",
+                "/a\u{7f}b",
+                "/\u{e9}",
+            ] {
+                assert!(with(opr.path, bad).is_err(), "{name}: path {bad:?}");
+            }
+            assert!(with(opr.path, "/openai/v1/x").is_ok(), "{name}");
+            assert!(
+                with(opr.path, format!("/{}", "a".repeat(256)).as_str()).is_err(),
+                "{name}: >256"
+            );
+            assert!(
+                with(opr.max_response_bytes, "1023")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("at least 1024"),
+                "{name}"
+            );
+            assert!(with(opr.max_response_bytes, "1024").is_ok(), "{name}");
+            assert!(with(opr.max_response_bytes, "16777216").is_ok(), "{name}");
+            assert!(with(opr.max_response_bytes, "16777217").is_err(), "{name}");
+            assert!(with(opr.max_response_bytes, "lots").is_err(), "{name}");
+            // the default path is the operation's own
+            let d = cfg(&[(opr.upstream, "up"), (opr.models, "m")])
+                .unwrap()
+                .unwrap();
+            assert_eq!(d.path, opr.default_path, "{name}");
+        }
+        assert_eq!(CHAT_ENV.default_path, "/v1/chat/completions");
+        assert_eq!(EMBEDDINGS_ENV.default_path, "/v1/embeddings");
+    }
+
+    /// R8: one catalog entry may serve both operations (one `openai` entry, two paths).
+    #[test]
+    fn one_entry_id_may_serve_both_operations() {
+        let c = GatewayConfig::from_lookup(env(&[
+            (UP, "openai"),
+            (MODELS, "text-embedding-3-small"),
+            (CUP, "openai"),
+            (CMODELS, "gpt-4o-mini"),
+        ]))
+        .unwrap();
+        let (e, ch) = (c.embeddings.unwrap(), c.chat.unwrap());
+        assert_eq!(e.upstream, ch.upstream);
+        assert_ne!(e.path, ch.path, "the path selects the route");
+    }
+
+    #[tokio::test]
+    async fn the_router_builds_with_the_self_routes_beside_the_external_id_routes_and_the_output_limits_have_their_defaults() {
+        // matchit panics at build on a conflicting route: building is the assertion (plan-time check (a): it does not; the dispatch
+        // half is the integration test `a_reporting_only_token_is_refused_by_every_other_route`, whose `/v1/tasks/self/complete`,
+        // `/v1/tasks/SELF/progress` and `/v1/tasks/selfie/progress` rows prove matchit backtracks to `:external_id`).
+        let state = Arc::new(bare_state().await);
+        assert_eq!(state.output_permits.available_permits(), 2);
+        assert_eq!(state.task_output_max_bytes, 32 * 1024 * 1024);
+        let _router = router(state);
+        let tuned = bare_state().await.with_task_output_max_bytes(1_048_576).with_output_permits(0);
+        assert_eq!((tuned.task_output_max_bytes, tuned.output_permits_available()), (1_048_576, 0));
+    }
+}
+
+#[cfg(test)]
+mod pipeline_unit_tests {
+    //! `target_unknown` (spec §13 C5) is pinned here against a real database
+    //! at the pipeline level (the HTTP-level `/mcp` cases live in `tests/gateway_pipeline.rs`).
+    use super::*;
+    use kubeclaw_policy::SqlPolicyEngine;
+
+    #[tokio::test]
+    async fn a_declared_but_deleted_capability_target_is_refused_target_unknown_and_audited() {
+        let (pool, _db) = kubeclaw_test_support::fresh_db().await;
+        let state = GatewayState::try_new(
+            pool.clone(),
+            Arc::new(SqlPolicyEngine::new(pool.clone())),
+            Some(KeyRing::generate("k1")),
+            Arc::new(LiveTurns::default()),
+            GatewayConfig::from_lookup(|_| None).unwrap(),
+            "http://b",
+        )
+        .unwrap();
+        let user: uuid::Uuid = sqlx::query_scalar(
+            r#"INSERT INTO "user" (username, kind) VALUES ('svc:a', 'service') RETURNING id"#,
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let img = format!("registry.example/x@sha256:{}", "0".repeat(64));
+        for (name, uses) in [("a", r#"{"llm":false,"capabilities":["b"]}"#), ("b", "{}")] {
+            sqlx::query("INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses) VALUES ($1, $2, $3, '{}', '{}', $4::jsonb)")
+                .bind(name).bind(&img).bind(format!("http://{name}:8080/mcp")).bind(uses).execute(&pool).await.unwrap();
+        }
+        let role = uuid::Uuid::new_v4();
+        sqlx::query("INSERT INTO role (id, name) VALUES ($1, 'r')")
+            .bind(role)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'invoke', 'capability:b')").bind(role).execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'user', $2)",
+        )
+        .bind(role)
+        .bind(user.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let claims = DelegationClaims {
+            sub: user.to_string(),
+            via: "capability:a".into(),
+            mode: DelegationMode::Service,
+            turn_id: None,
+            channel_instance: None,
+            conversation_ref: None,
+            depth: 1,
+            epoch: Some(0),
+            task_id: None,
+        };
+        let target = Target::Capability("b".into());
+        let principal = PrincipalId(user);
+        // Positive control: registered + declared + granted passes steps 6-7.
+        admit_target(&state, &claims, principal, &None, &target, None)
+            .await
+            .expect("registered target passes");
+        sqlx::query("DELETE FROM capability_manifest WHERE name = 'b'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let r = admit_target(&state, &claims, principal, &None, &target, None).await;
+        assert_eq!(r, Err(Reason::TargetUnknown));
+        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND verdict = 'deny' AND reason LIKE 'target_unknown%' AND via = 'capability:a'")
+            .bind(user).fetch_one(&pool).await.unwrap();
+        assert_eq!(n, 1);
+    }
+}
+
+#[cfg(test)]
+mod task_admission_tests {
+    use super::*;
+
+    fn running(
+        source: &str,
+        capability: &str,
+        principal: PrincipalId,
+    ) -> kubeclaw_store::task::RunningTask {
+        kubeclaw_store::task::RunningTask {
+            id: kubeclaw_store::task::TaskId(uuid::Uuid::new_v4()),
+            source: source.into(),
+            principal,
+            capability: capability.into(),
+            channel_instance: "chan".into(),
+            conversation_ref: "conv".into(),
+            deadline_at: chrono::Utc::now(),
+        }
+    }
+
+    fn claims(sub: PrincipalId, via: &str, depth: u8, channel: &str) -> DelegationClaims {
+        DelegationClaims {
+            sub: sub.0.to_string(),
+            via: via.into(),
+            mode: DelegationMode::Task,
+            turn_id: None,
+            channel_instance: Some(channel.into()),
+            conversation_ref: Some("conv".into()),
+            depth,
+            epoch: Some(0),
+            task_id: Some(uuid::Uuid::new_v4().to_string()),
+        }
+    }
+
+    #[test]
+    fn a_job_row_requires_the_tool_via_at_depth_one_and_a_capability_row_the_capability_via() {
+        let p = PrincipalId(uuid::Uuid::new_v4());
+        let job = running("job", "slow", p);
+        assert!(task_claims_consistent(
+            &job,
+            p,
+            &claims(p, "tool:slow", 1, "chan")
+        ));
+        assert!(
+            !task_claims_consistent(&job, p, &claims(p, "capability:slow", 1, "chan")),
+            "a capability via is not the job's"
+        );
+        assert!(!task_claims_consistent(
+            &job,
+            p,
+            &claims(p, "tool:other", 1, "chan")
+        ));
+        assert!(
+            task_claims_consistent(&job, p, &claims(p, "capability:y", 2, "chan")),
+            "a depth-2 child carries the callee's via"
+        );
+        let other = PrincipalId(uuid::Uuid::new_v4());
+        // The helper compares task.principal with its ARGUMENT principal (production passes the one parsed from claims.sub).
+        assert!(
+            !task_claims_consistent(&job, other, &claims(other, "tool:slow", 1, "chan")),
+            "wrong principal"
+        );
+        assert!(
+            !task_claims_consistent(&job, p, &claims(p, "tool:slow", 1, "other-chan")),
+            "wrong channel"
+        );
+        // Positive controls for the capability source (unchanged G5b behaviour).
+        let cap = running("capability", "rag", p);
+        assert!(task_claims_consistent(
+            &cap,
+            p,
+            &claims(p, "capability:rag", 1, "chan")
+        ));
+        assert!(!task_claims_consistent(
+            &cap,
+            p,
+            &claims(p, "tool:rag", 1, "chan")
+        ));
+    }
+
+    /// Spec 4.4 / D5: the delegation minted for an `all` guard (`service_delegation`) is admitted by the REAL service arm while
+    /// `svc:<capability>` is active, and refused (`TokenRevoked`) once its epoch is rotated.
+    #[tokio::test]
+    async fn an_all_guards_service_delegation_is_admitted_until_the_epoch_rotates() {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        let ring = KeyRing::generate("k1");
+        let state = GatewayState::try_new(
+            pool.clone(),
+            Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
+            Some(ring.clone()),
+            Arc::new(crate::turn::live::LiveTurns::default()),
+            GatewayConfig::from_lookup(|_| None).unwrap().with_default_model("m"),
+            "http://127.0.0.1:1",
+        )
+        .unwrap();
+        let id: uuid::Uuid = sqlx::query_scalar(r#"INSERT INTO "user" (username, kind, status) VALUES ('svc:g', 'service', 'active') RETURNING id"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let uses = kubeclaw_store::registry::Uses { llm: true, ..Default::default() };
+        let tok = crate::turn::delegation::service_delegation(&pool, &ring, "g", &uses).await.unwrap().expect("a token");
+        let claims = ring.verify_delegation(&tok).unwrap();
+        let (principal, channel) = admit_session(&state, &claims, "llm", false).await.expect("admitted while svc:g is active");
+        assert_eq!((principal.0, channel), (id, None));
+        kubeclaw_store::identity::rotate_service_token_epoch(&pool, "g").await.unwrap().expect("rotated");
+        assert!(
+            matches!(admit_session(&state, &claims, "llm", false).await, Err(Reason::TokenRevoked)),
+            "the outstanding delegation is revoked by the rotation"
+        );
+        let fresh = ring.verify_delegation(&crate::turn::delegation::service_delegation(&pool, &ring, "g", &uses).await.unwrap().unwrap()).unwrap();
+        assert!(admit_session(&state, &fresh, "llm", false).await.is_ok(), "control: a delegation minted after the rotation is admitted");
+    }
+}

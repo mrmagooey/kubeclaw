@@ -1,0 +1,69 @@
+[package]
+name = "kubeclaw-e2e"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Empty table, not a typo: this detaches the crate from the root workspace
+# so `cargo test --workspace` at the repo root never requires a live
+# cluster. It does not stop e2e from depending on a workspace crate - the
+# path dependency below still works fine across the workspace boundary.
+[workspace]
+
+[dependencies]
+# PortForward children must not inherit the test runner's flock fd (see support/mod.rs `spawn_detached_from_runner_fds`).
+libc = "0.2"
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# test-support: the secret-backends e2e signs tokens the real mint refuses (a descriptor owned by someone other than the token's
+# principal) to exercise the broker's own verify-side checks. This crate ships nothing.
+kubeclaw-broker = { path = "../crates/broker", features = ["test-support"] }
+# docs_public_egress.rs only: the broker's startup gate takes ipnet ranges.
+ipnet = "2"
+# blocking, not async: turn.rs stays in the same fully-synchronous style as
+# egress.rs (plain std::process::Command, no tokio runtime anywhere in this
+# crate) - there is no async work here that benefits from one.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+# irc.rs only: a bare TCP+TLS IRC client (host -> ergo-ext directly, never
+# through the tunnel) needs a genuinely bounded per-read timeout, which a
+# std::net::TcpStream read timeout can't express as cleanly as
+# `tokio::time::timeout` once TLS is layered on top. Reused from
+# reference/channel-irc rather than reimplemented: `parse_line`/
+# `serialize_line`/`wrap_tls`/`Registration` are its own pure/TLS/CAP-SASL
+# building blocks (I1/I2/I3), so irc.rs drives the exact same protocol
+# machinery the adapter itself does, instead of a second hand-rolled copy
+# that could silently drift from it. Path-depending on it here does not
+# pull it into the root workspace's own build graph -- this crate is
+# already detached (see this file's own `[workspace]` comment above).
+kubeclaw-channel-irc = { path = "../reference/channel-irc" }
+tokio = { version = "1", features = ["rt", "net", "time", "io-util"] }
+tokio-rustls = "0.26"
+# Only for formatting the one-shot schedule's `at` RFC3339 timestamp in
+# turn.rs - the same `chrono::DateTime<Utc>` type the Interface Contract
+# already uses for `Trigger::OneShot`.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# attachments.rs only: base64-encodes attachment bytes for the wire
+# (channel-http's MessageRequest.attachments[].data_base64), same version
+# crates/coordinator already pins.
+base64 = "0.22"
+# attachments.rs only (R-TA5/tool-workspace-read tests): computes the
+# expected sha256 of a fixture attachment's raw bytes locally, to assert
+# against the hex digest the reference tool reports back having read from
+# its own materialised workspace -- same crate/version crates/coordinator
+# and crates/store already pin for the identical hash.
+sha2 = "0.10"
+# signed_webhook.rs only: the fake Slack signer (support::sign_slack_event)
+# computes a real HMAC-SHA256 over a Slack-shaped basestring, the exact
+# same crate crates/coordinator/src/auth/signed_webhook.rs's own
+# `SignedWebhookVerifier` test coverage and the broker's `catalog.rs` tests
+# already pin for the identical primitive -- not reimplemented by hand.
+hmac = "0.12"
+# signed_webhook.rs only: hex-encodes the HMAC digest into Slack's own
+# `v0=<hex>` signature header shape. Already resolved transitively
+# (`grep '^name = "hex"$' Cargo.lock` confirms, via sqlx/jsonwebtoken), so
+# this adds no new lock entry.
+hex = "0.4"
+
+[dev-dependencies]
+serde_yaml = "0.9"

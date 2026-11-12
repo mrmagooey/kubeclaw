@@ -1,0 +1,419 @@
+# The coordinator is T0 but is not exempt from the egress model it enforces
+# (architecture §3.1, final line): it gets its own static egress policy
+# below — Postgres, the Kubernetes API, the broker, and capabilities —
+# instead of joining the shared kubeclaw-workload-egress policy that
+# T1/T2/T3 pods use (deploy/base/networkpolicy.yaml).
+#
+# Env var surface (KUBECLAW_GRPC_BIND, KUBECLAW_DATABASE_URL,
+# KUBECLAW_BLOB_BIND, KUBECLAW_NAMESPACE, KUBECLAW_CATALOG_PATH,
+# KUBECLAW_KEYRING_PATH, KUBECLAW_BROKER_ANTHROPIC_BASE_URL,
+# KUBECLAW_RESTRICTED_DNS_IP, KUBECLAW_WORKSPACE_INIT_IMAGE) matches
+# `CoordinatorConfig::from_env` (crates/coordinator/src/config.rs), fully
+# wired by Task 10 (KUBECLAW_WORKSPACE_INIT_IMAGE added by the
+# tool-attachments spec's Task 2, A14).
+#
+# M2c Task 8: KUBECLAW_OIDC_ISSUER/KUBECLAW_OIDC_AUDIENCE/
+# KUBECLAW_BROKER_OIDC_JWKS_URL wire the coordinator's `OidcVerifier`
+# against the in-cluster Dex deployment (dex.yaml) fronted by the broker's
+# passthrough `oidc-jwks` catalog entry -- optional as a group in
+# `CoordinatorConfig::from_env`, set here because this e2e cluster now
+# exercises the OIDC login path end to end.
+# All of these are optional in a real install; docs/INSTALL.md ("What breaks without each variable") lists what stops working when one is unset.
+# Deliberately absent: KUBECLAW_SIGNING_KID. KeyRing's serialised form
+# round-trips its own active kid, so the file is the single source of
+# truth and an env var could only disagree with it (the same reasoning
+# that removed this variable from the broker in M1).
+#
+# KUBECLAW_RESTRICTED_DNS_IP (added by Task 10's review): every tool Job
+# K8sJobRunner spawns needs the restricted-dns Service's ClusterIP pinned
+# into its own dnsConfig (build_job_spec) -- the shared workload
+# NetworkPolicy (networkpolicy.yaml) permits DNS egress only to that one
+# address, never to the cluster's default kube-dns, so a Job with no
+# explicit dnsConfig could never resolve TOOL_BASE_URL's hostname at all.
+# 10.96.0.53 matches restricted-dns.yaml's own pinned clusterIP.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: coordinator
+  labels:
+    app: coordinator
+spec:
+  # MUST stay 1: per-conversation turn ordering, the turn queue and turn cancellation are in
+  # coordinator memory (docs/specs/2026-10-05-v2-turn-control.md D14, PROJECT-STATE risk 169).
+  # A second replica would run its own queue and break the one-turn-per-conversation guarantee.
+  replicas: 1
+  # Recreate, never the default RollingUpdate: a rolling update starts the new pod BEFORE the old one
+  # stops, so two coordinators would briefly each hold their own (in-memory) turn queue and could run
+  # two turns of one conversation at once (risk 169). Recreate stops the old pod first; the cost is a
+  # short gap in service during an upgrade.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: coordinator
+  template:
+    metadata:
+      labels:
+        app: coordinator
+    spec:
+      serviceAccountName: coordinator
+      # Task 10 fix: this pod's own NetworkPolicy below (coordinator-egress)
+      # permits DNS egress only to restricted-dns, never to the cluster's
+      # default kube-dns -- with no dnsPolicy/dnsConfig override, the
+      # coordinator used the default "ClusterFirst" policy (kube-dns) and
+      # could not resolve `postgres.kubeclaw-e2e.svc.cluster.local` at all
+      # (observed directly against this cluster: "failed to lookup address
+      # information: Try again", the container crash-looping before ever
+      # reaching KUBECLAW_DATABASE_URL). Same fix and same pinned IP as
+      # e2e/manifests/tool-job.yaml and K8sJobRunner's own build_job_spec.
+      dnsPolicy: "None"
+      dnsConfig:
+        nameservers: ["10.96.0.53"]
+      # The one pod class in this system that legitimately needs Kubernetes
+      # API access at all (architecture §3 trust-tier table: "Jobs + pod
+      # status, own ns only"). Every other manifest in this system sets
+      # this to false.
+      automountServiceAccountToken: true
+      # Same reasoning as broker.yaml: the Secret volume below is
+      # root-owned; fsGroup is what lets the image's own non-root USER read
+      # it via the 0440 group-readable mode, without ever running as root.
+      #
+      # #103: the image's own USER is the distroless `nonroot` (65532); runAsUser/runAsGroup repeat
+      # it so runAsNonRoot is verifiable without the kubelet inspecting the image. The root
+      # filesystem is read-only: the process writes nothing outside the /tmp emptyDir below.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: coordinator
+          image: kubeclaw-coordinator:e2e
+          imagePullPolicy: Never
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: grpc
+              containerPort: 9000
+            - name: blob
+              containerPort: 9001
+            - name: admin
+              containerPort: 9002
+            - name: gateway
+              containerPort: 9003
+          env:
+            - name: KUBECLAW_GRPC_BIND
+              value: "0.0.0.0:9000"
+            - name: KUBECLAW_BLOB_BIND
+              value: "0.0.0.0:9001"
+            - name: KUBECLAW_ADMIN_BIND
+              value: "0.0.0.0:9002"
+            # Spec §4.4 (docs/specs/2026-10-02-v2-capability-composition.md): the workload
+            # gateway listener. 9003, NOT 9002 -- that is the admin API.
+            - name: KUBECLAW_GATEWAY_BIND
+              value: "0.0.0.0:9003"
+            - name: KUBECLAW_NAMESPACE
+              value: kubeclaw-e2e
+            - name: KUBECLAW_CATALOG_PATH
+              value: /etc/kubeclaw/catalog.json
+            - name: KUBECLAW_KEYRING_PATH
+              value: /etc/kubeclaw/keyring.json
+            - name: KUBECLAW_BROKER_ANTHROPIC_BASE_URL
+              value: "http://broker.kubeclaw-e2e.svc.cluster.local:8443/anthropic"
+            # docs/specs/2026-10-25-v2-https-proxy.md H12: the broker's proxy listener, injected as HTTPS_PROXY into tool Jobs
+            # that name a `public` catalog entry. The namespace segment is rewritten by the overlays like the URL above.
+            - name: KUBECLAW_BROKER_PROXY_URL
+              value: "http://broker.kubeclaw-e2e.svc.cluster.local:8443"
+            - name: KUBECLAW_RESTRICTED_DNS_IP
+              value: "10.96.0.53"
+            # A14 (docs/specs/2026-09-30-v2-tool-attachments.md): literally
+            # the same image reference as this container's own `image:`
+            # field above -- kept equal by construction in production via
+            # the `replacements` entry in
+            # deploy/overlays/production/kustomization.yaml (kustomize's
+            # `images:` transformer never rewrites an env var's value, only
+            # a container's `image:` field, so without that replacement
+            # the two would silently diverge the moment an operator sets a
+            # real registry/tag).
+            - name: KUBECLAW_WORKSPACE_INIT_IMAGE
+              value: kubeclaw-coordinator:e2e
+            - name: KUBECLAW_OIDC_ISSUER
+              value: "http://dex.kubeclaw-e2e.svc.cluster.local:5556"
+            - name: KUBECLAW_OIDC_AUDIENCE
+              value: "kubeclaw-web"
+            - name: KUBECLAW_BROKER_OIDC_JWKS_URL
+              value: "http://broker.kubeclaw-e2e.svc.cluster.local:8443/oidc-jwks/keys"
+            # Admin OIDC login has its own audience (#12): an ID token minted
+            # for a channel (KUBECLAW_OIDC_AUDIENCE above) is NOT an admin
+            # login. Unset = admin OIDC login disabled. Issuer and JWKS URL
+            # default to the install-wide ones above.
+            - name: KUBECLAW_ADMIN_OIDC_AUDIENCE
+              value: "kubeclaw-admin"
+            # M2d Task 7: wires `MatrixVerifier` (crates/coordinator/src/
+            # auth/matrix.rs) against the broker's `matrix-verify` catalog
+            # entry (broker.yaml), which fronts the real in-cluster Conduit
+            # deployment (conduit.yaml) -- the coordinator's own re-fetch of
+            # a claimed Matrix event goes through this, never straight at
+            # Conduit (this pod has no NetworkPolicy egress to it directly,
+            # only to the broker). Optional in `CoordinatorConfig::from_env`
+            # (config.rs): a deployment with no Matrix channel configured
+            # simply never wires a verifier and must still start.
+            - name: KUBECLAW_BROKER_MATRIX_VERIFY_URL
+              value: "http://broker.kubeclaw-e2e.svc.cluster.local:8443/matrix-verify"
+            # Task 6 (signed_webhook, docs/specs/2026-10-01-v2-signed-
+            # webhook.md): wires `SignedWebhookVerifier` (crates/
+            # coordinator/src/auth/signed_webhook.rs) against the broker's
+            # bare base URL, NOT a catalog-id-suffixed path like
+            # `KUBECLAW_BROKER_MATRIX_VERIFY_URL` above -- `entry_id`
+            # (`channel_instance.verification_credential`) varies per
+            # channel INSTANCE, unlike Matrix's one fixed `matrix-verify`
+            # id, so it cannot be baked into this URL and is appended by
+            # the verifier itself at call time (`POST /verify/{entry_id}`).
+            # Optional in `CoordinatorConfig::from_env` (config.rs): a
+            # deployment with no `signed_webhook` channel configured simply
+            # never wires a verifier and must still start.
+            - name: KUBECLAW_BROKER_VERIFY_BASE_URL
+              value: "http://broker.kubeclaw-e2e.svc.cluster.local:8443"
+            # Secret backends (docs/specs/2026-10-10-v2-secret-backends.md section 4.6): the broker's coordinator-only write
+            # listener. The broker-ingress / coordinator-egress NetworkPolicies are what restrict 8444 to this pod.
+            - name: KUBECLAW_BROKER_INTERNAL_URL
+              value: "http://broker.kubeclaw-e2e.svc.cluster.local:8444"
+            # Which backend the BROKER runs (file | kubernetes | vault). The coordinator reads it only to refuse external
+            # references the broker could not read; an overlay that switches the broker's backend must switch this too (and
+            # set KUBECLAW_VAULT_KV_MOUNT / KUBECLAW_VAULT_PREFIX here for vault).
+            - name: KUBECLAW_SECRET_BACKEND
+              value: "file"
+            # The user-service boundary policy (docs/specs/2026-10-10-v2-secret-backends.md section 4.4). The ConfigMap below is
+            # OPTIONAL: no file means user-owned services are disabled (operator services and templates need none); the coordinator
+            # logs the effective state at startup. The broker reads the same ConfigMap key.
+            - name: KUBECLAW_SERVICE_POLICY_PATH
+              value: /etc/kubeclaw/service-policy/policy.json
+            - name: KUBECLAW_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: database-url
+          volumeMounts:
+            # Scratch for the read-only root filesystem (#103); nothing in the process writes here today.
+            - name: tmp
+              mountPath: /tmp
+            - name: catalog
+              mountPath: /etc/kubeclaw/catalog.json
+              subPath: catalog.json
+              readOnly: true
+            - name: signing-key
+              mountPath: /etc/kubeclaw/keyring.json
+              subPath: keyring.json
+              readOnly: true
+            - name: service-policy
+              mountPath: /etc/kubeclaw/service-policy
+              readOnly: true
+          # #11: real health endpoints instead of a bare TCP connect. The blob listener's unauthenticated
+          # GET /healthz (9001) is the probe for both; httpGet needs no Kubernetes beyond 1.22. With
+          # KUBECLAW_LISTENER_TLS_* set, add `scheme: HTTPS` to both probes (docs/INSTALL.md). The gRPC
+          # listener also answers grpc.health.v1 for clients that want it.
+          # #57: nothing answers on 9001 until first-boot migrations finish (listeners bind after
+          # run_migrations). Liveness/readiness are held off until this succeeds; 60 x 5 s = 5 min
+          # budget so a slow disk or a long migration is not killed at ~30 s. Add `scheme: HTTPS`
+          # here too when listener TLS is on.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 9001
+            periodSeconds: 5
+            failureThreshold: 60
+            timeoutSeconds: 2
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 9001
+            initialDelaySeconds: 3
+            periodSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 9001
+            initialDelaySeconds: 10
+            periodSeconds: 10
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: catalog
+          configMap:
+            name: broker-catalog
+        - name: signing-key
+          secret:
+            secretName: broker-signing-key
+            defaultMode: 0440
+        - name: service-policy
+          configMap:
+            name: kubeclaw-service-policy
+            optional: true
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: coordinator
+  labels:
+    app: coordinator
+spec:
+  selector:
+    app: coordinator
+  ports:
+    - name: grpc
+      port: 9000
+      targetPort: 9000
+    - name: blob
+      port: 9001
+      targetPort: 9001
+    - name: admin
+      port: 9002
+      targetPort: 9002
+    - name: gateway
+      port: 9003
+      targetPort: 9003
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: coordinator-egress
+spec:
+  podSelector:
+    matchLabels:
+      app: coordinator
+  policyTypes:
+    - Egress
+  egress:
+    # Postgres: conversation, schedule and RBAC state.
+    - to:
+        - podSelector:
+            matchLabels:
+              app: postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    # The Kubernetes API server. It is not a pod, so it can't be reached via
+    # podSelector — the standard technique is an ipBlock naming the
+    # `kubernetes.default` Service's ClusterIP, which is always the first
+    # address in the cluster's service CIDR. minikube's default service CIDR
+    # is 10.96.0.0/12, so that address is 10.96.0.1 — the same subnet
+    # deploy/base/restricted-dns.yaml already pins its own Service's
+    # ClusterIP into (10.96.0.53).
+    #
+    # Task 10 finding: this ipBlock rule alone does NOT work under Cilium
+    # (verified directly against this cluster — a pod carrying only this
+    # rule got curl exit 28, Cilium's silent-default-deny signature, on
+    # both the ClusterIP and the apiserver's real backend IP, while an
+    # otherwise-identical pod selected by no NetworkPolicy at all reached
+    # both instantly). Cilium treats the API server as its own reserved
+    # `kube-apiserver` identity — a plain CIDR/ipBlock match against it is
+    # not enough, matching Cilium's own documented requirement to use
+    # `toEntities: kube-apiserver` instead. Kept here anyway (harmless) for
+    # portability to a non-Cilium CNI; the `CiliumNetworkPolicy` below is
+    # what actually grants this access on the cluster this e2e runs on.
+    - to:
+        - ipBlock:
+            cidr: 10.96.0.1/32
+      ports:
+        - protocol: TCP
+          port: 443
+    # The broker — every LLM call and every capability-token-carrying Job
+    # this coordinator mints ultimately spends its credentials here.
+    - to:
+        - podSelector:
+            matchLabels:
+              app: broker
+      ports:
+        - protocol: TCP
+          port: 8443
+        # Secret-backends spec section 4.6: the broker's internal write listener (secret-admin tokens).
+        - protocol: TCP
+          port: 8444
+    # Capabilities (architecture §3: "T2 low | capability-<name> | ... | ingress ALLOW <- coordinator"). ONE rule, two
+    # peers (peers under one `to` are an OR): capability pods in THIS namespace, and -- G6a -- capability pods in any
+    # namespace the operator labelled `kubeclaw.io/capability-namespace: "true"` (a capability installed by its own chart
+    # in its own namespace). The second peer is namespaceSelector AND podSelector, so the label alone opens nothing but
+    # pods that also carry `kubeclaw.io/role: capability`. The namespace is a trust boundary (docs/INSTALL.md). Any port,
+    # as the same-namespace peer already is.
+    - to:
+        - podSelector:
+            matchLabels:
+              kubeclaw.io/role: capability
+        - namespaceSelector:
+            matchLabels:
+              kubeclaw.io/capability-namespace: "true"
+          podSelector:
+            matchLabels:
+              kubeclaw.io/role: capability
+    # Restricted DNS: the coordinator is T0, so it does not inherit the
+    # shared kubeclaw-workload-egress policy's DNS clause — it needs its own
+    # to resolve postgres./broker.*.svc.cluster.local at all.
+    - to:
+        - podSelector:
+            matchLabels:
+              app: restricted-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+# Task 10 addition: grants the same "reach the Kubernetes API server"
+# access the plain NetworkPolicy above already states as intent, in the
+# form this cluster's actual CNI (Cilium) needs to honour it — see the
+# ipBlock rule's own comment above for how this was diagnosed. Adds
+# egress, never removes or replaces anything the plain NetworkPolicy
+# grants: Cilium unions every applicable policy's allow rules, so this is
+# strictly additive.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: coordinator-egress-apiserver
+spec:
+  endpointSelector:
+    matchLabels:
+      app: coordinator
+  egress:
+    - toEntities:
+        - kube-apiserver
+---
+# Spec §4.5 / R4: the coordinator had NO ingress policy, so adding any ingress
+# policy default-denies everything not listed. Rule 1 (#100) admits 9000/9001 only from
+# pods IN THIS NAMESPACE labelled `kubeclaw.io/workload: "true"` (the label every channel
+# adapter, capability and tool Job already carries) or `kubeclaw.io/coordinator-client:
+# "true"` (the opt-in for a client that is neither, e.g. a third-party adapter). An adapter
+# in another namespace needs a `namespaceSelector` peer added here (docs/INSTALL.md,
+# "Network exposure and listener TLS"). The kubelet's /healthz probe on 9001 is
+# host-originated and not subject to this policy. 9002 (the admin REST API,
+# #7) is source-restricted to pods labelled `kubeclaw.io/admin-client: "true"` IN
+# THIS NAMESPACE (a bare podSelector never matches other namespaces); `kubectl
+# port-forward` is not subject to NetworkPolicy and keeps working. The gateway
+# port 9003 is restricted to the broker. Workload egress is unchanged (broker +
+# DNS only), so a T2/T3 pod cannot name 9002 or 9003 at all (and the T1 egress
+# policy names only 9000/9001). Nothing here needs a matching egress policy: an
+# admin-client pod carries none of the `kubeclaw.io/workload` labels the egress
+# policies select, so its egress is not restricted by this install.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: coordinator-gateway-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app: coordinator
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector: {matchLabels: {kubeclaw.io/workload: "true"}}
+        - podSelector: {matchLabels: {kubeclaw.io/coordinator-client: "true"}}
+      ports: [{protocol: TCP, port: 9000}, {protocol: TCP, port: 9001}]
+    - from: [{podSelector: {matchLabels: {kubeclaw.io/admin-client: "true"}}}]
+      ports: [{protocol: TCP, port: 9002}]
+    - from: [{podSelector: {matchLabels: {app: broker}}}]
+      ports: [{protocol: TCP, port: 9003}]

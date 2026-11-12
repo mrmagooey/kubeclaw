@@ -1,4 +1,0 @@
-channel-upgrade :: Executed 0/6 tests (0 passed, 0 failed, 6 skipped)
-minikube-live :: Executed 7/7 tests (7 passed, 0 failed, 0 skipped)
-channel-irc-bootstrap :: Executed 6/6 tests (4 passed, 2 failed, 0 skipped)
-NX1_DONE

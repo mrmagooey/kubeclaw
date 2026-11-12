@@ -1,0 +1,3221 @@
+# KubeClaw v2 — project state and handoff
+
+**Written:** 2026-09-15, updated 2026-10-14. **Branch state:** `v2` holds M1,
+M2a, M2b, M2c, context-window management with its follow-up fixes, and all of
+M2d: part 1 (Matrix channel, merged at `9f90bfb`), part 2 (findings retention,
+merged at `7677b1b`) and part 3 (CIDR-scoped egress, merged at `ed63ee7`).
+The registry milestone (both cycles) is merged to `v2` (§5g). **M2e piece A
+(CONNECT tunnel + `credential_mode: local`) and piece B (`allowed_entries` on
+the channel manifest, centralized channel-token minting) are both merged to
+`v2`** (§5f), followed by the IRC channel, a reference vehicle for the
+tunnel path (§5h). The 2026-09-27 architecture gap audit's bounded fixes and the production install path (kustomize, broker-dns, I10) were merged 2026-09-28. **Capability composition cycles 1+2** (workload gateway, aggregated `/mcp`, delegation tokens, `uses` manifests, service principals, D0 credential check; `docs/specs/2026-10-02-v2-capability-composition.md`) is merged to `v2` at `c21dc2cb` (2026-10-03). The KubeClaw-side Signal identity interfaces (G7, option A, `adapter_attested`) are implemented and merged to `v2`; the Signal adapter itself is third party and not started.
+
+**Forgejo issues #1-#49** (admin API, channel protocol, auth, conformance, devex, docs) are merged to `v2` at `56606915` (2026-10-14); see the §2 row and the §4 risks. Open: #6 https on reference adapters, #41 (tag/publish: scripts/release.sh 0.1.0 --publish is the maintainer's step). #50 conversation deletion (`DeleteConversation`, the follow-up to #9) is merged to `v2` (2026-10-15). **Forgejo issues #51-#90** are fixed or documented on `fix/forgejo-issues-2` (not yet merged to `v2`); see the §2 row, risks 272-280 and the §4 deferred list (#54, #59, #60, #64, #67, #81).
+
+This document exists so someone picking the work up cold can continue without
+re-deriving decisions. It records what is built, what is deliberately not
+built, what is known-broken, and how this project works. Read it alongside
+`docs/specs/2026-09-12-v2-architecture-design.md`, which is the binding
+authority for everything below.
+
+---
+
+## 1. What KubeClaw v2 is
+
+The user's original request, verbatim — the alignment target every milestone
+is judged against:
+
+> "I want to build a secure agentic execution environment that leverages
+> kubernetes to provide much of the security and functionality. The
+> architecture I would like is a central coordinator that manages all
+> interactions between system components, underpinned by a pluggable and
+> modular architecture that allows for multiple different use cases. I want
+> the system to be multi-user, enabling both local user accounts and oidc
+> integration. I want multiple 'channels' that allow for users to interact
+> with the system using different interfaces (eg http, signal, telegram,
+> slack). I want agent tool usage to be safely enabled in this system using
+> kubernetes jobs, with the ability to restrict the tools used based on
+> user/group/channel, but to allow for arbitrary tool usage once authorised.
+> I want a set of 'capabilities' that are long running systems that augment
+> the agent conversation (eg rag, transcription, mcp). I want all of these
+> items to be backed by an rbac system that allows for multiple user types
+> with differing access to tools and capabilities."
+
+Plus a follow-up that shaped the whole security design:
+
+> "I want the same/similar system that v1 had where secrets could be hidden
+> from the agent (agents given a different token) and they would be live
+> injected at the network level when the request met certain conditions (eg
+> api token only injected when the request is to the correct service)"
+
+### The five ideas everything else follows from
+
+1. **One static NetworkPolicy is the only egress control.** Manifests cannot
+   declare egress hosts. Workloads reach the credential broker and restricted
+   DNS, nothing else. **A pod matched by no policy has unrestricted egress in
+   Kubernetes** — this bug has shipped here three times; always verify with
+   `kubectl get netpol`, never by reading labels.
+2. **The credential broker is the only component holding plaintext secrets.**
+   Workloads present short-lived EdDSA-signed tokens naming credential *ids*;
+   the broker stamps the real secret and originates TLS. The agent never sees
+   a secret.
+3. **Ceiling RBAC, allow-only.** `effective = (grants(user) ∪ grants(groups))
+   ∩ ceiling(channel_instance)`. A channel is a ceiling, never a grantor —
+   otherwise "add the bot to a channel" becomes privilege escalation. There is
+   no deny primitive.
+4. **Identity is pinned from turn context, never from tool arguments.**
+   `principal`, `conversation_ref`, `channel_instance` come from the verified
+   turn, never from anything a model can influence.
+5. **Trust tiers.** T0 coordinator (Postgres, K8s API, broker, capabilities),
+   T1 channel adapters, T2 capabilities (broker only), T3 tool Jobs (broker
+   only).
+
+---
+
+## 2. Milestone status
+
+| Milestone | Scope | State |
+|---|---|---|
+| **M1** | Contracts, registry, broker, conformance harnesses, egress e2e | **Merged to `v2`** |
+| **M2a** | Coordinator runtime: turn loop, LLM provider, Job runner, turn origination, quota | **Merged to `v2`** (`296146f`) |
+| **M2b** | Capabilities: MCP client, hooks, identity passing | **Merged to `v2`** (`6ab299f`) |
+| **M2c** | Identity: local accounts, OIDC, admin surface, web channel | **Merged to `v2`** |
+| **M2d part 1** | Matrix channel adapter: sender verification, inbound dedupe, operator linking (`docs/specs/2026-09-23-v2-m2d-matrix.md`) | **Merged to `v2`** (`9f90bfb`) |
+| **M2d part 2** | Findings retention (`docs/specs/2026-09-24-v2-m2d-findings.md`) | **Merged to `v2`** (`7677b1b`) |
+| **M2d part 3** | CIDR-scoped egress (`docs/specs/2026-09-24-v2-m2d-egress.md`) | **Merged to `v2`** at `ed63ee7` |
+| **Registry (cycles 1+2)** | Manifest registration + authorization administration (`docs/specs/2026-09-24-v2-registry-manifests.md`, `docs/specs/2026-09-25-v2-registry-authz.md`) | **Merged to `v2`** |
+| **M2e piece A** | CONNECT tunnel + `credential_mode: local` (`docs/specs/2026-09-24-v2-m2e-tunnel.md`) | **Merged to `v2`** |
+| **M2e piece B** | `allowed_entries` on the channel manifest, centralized channel-token minting (`docs/specs/2026-09-26-v2-m2e-allowed-entries.md`) | **Merged to `v2`** |
+| **IRC channel** | Reference-vehicle adapter over the CONNECT tunnel path, in place of Signal for now (`docs/specs/2026-09-26-v2-irc-channel.md`) | **Merged to `v2`** |
+| **Signal adapter** | The Signal adapter itself (libsignal or signal-cli) | **Not started** — third party; the KubeClaw-side identity interfaces are designed in `docs/specs/2026-10-09-v2-device-bound-identity.md` (G7: option A chosen and implemented, merged to `v2`) |
+| **Context-window management** | — | **Merged to `v2`** (with the follow-up fixes, items 18-21) |
+| **Production install path** | `deploy/base` + production/e2e kustomize overlays, broker-only forwarding resolver (`broker-dns`), I10 post-resolution/pre-dial deny-list on Host entries, `docs/INSTALL.md` operator runbook (`docs/specs/2026-09-27-v2-install.md`) | **Merged to `v2`** (gap closure, 2026-09-28) |
+| **Gap closure (bounded)** | LLM 429/overload retry, channel-web conformance + Job OOM coverage, quota administration, local group administration (from the 2026-09-27 architecture gap audit) | **Merged to `v2`** (2026-09-28) |
+| **Attachments** | Blob upload server on `blob_bind`/:9001, Postgres `bytea` storage + GC, `Inbound.attachments` threaded into the turn loop, `on_attachment` firing for real at step 7, `channel-http` as the uploading reference channel (`docs/specs/2026-09-27-v2-attachments.md`) | **Merged to `v2`** (2026-09-29) |
+| **Gap closure (admin batch 2)** | Authorization-audit read surface (`GET /admin/audit/authz`, `kubeclaw-admin audit authz`); user disable/enable enforced on every auth path (policy chokepoint, login refusal without an enumeration oracle, DB-anchored session revocation) | **Merged to `v2`** (2026-09-29) |
+| **Gap closure (unverified ceiling, D4)** | Architecture spec §4.5's "restricted ceiling" for `verification: 'none'` channels, enforced at `authorize()` via a new per-install `unverified-ceiling` role (`docs/specs/2026-09-29-v2-unverified-ceiling.md`) | **Merged to `v2`** (2026-09-29) |
+| **Gap closure (broker WebSocket, D3)** | Architecture spec §5.1's WebSocket upgrade stamping: an opt-in `websocket: true` Host catalog entry gets its credential stamped on the handshake, then becomes an idle-timed, per-entry-capped byte pipe (`docs/specs/2026-09-30-v2-broker-websocket.md`); the plain proxy path now strips hop-by-hop headers and refuses a leaked `101` | **Merged to `v2`** (2026-09-30) |
+| **Gap closure (tool attachments)** | `/workspace` materialisation for tool Jobs, closing PROJECT-STATE risk 83: a coordinator-owned `kubeclaw-workspace-init` container pushes the current turn's owned attachments over the same `Api::attach` primitive that feeds the main container's stdin, gated on the existing `needs_workspace` manifest flag, capped at 8 files / 20 MiB (`docs/specs/2026-09-30-v2-tool-attachments.md`) | **Merged to `v2`** (2026-09-30) |
+| **Gap closure (group 1 follow-ups)** | Broker: capability-token verification + header-strip deduped into shared helpers (behaviour-preserving), plus a closed Host-entry token-denial audit gap. Coordinator: main-container Kubernetes failures (`jobs.create`, `wait_for_pod`, `attach_and_feed_stdin`, `wait_for_exit_code`, `resolve_base_url_envs`, `secrets.create`) now fail only that tool call, matching the workspace-prep path (no spec file — `.superpowers/sdd/g1/progress.md`) | **Merged to `v2`** (2026-10-01) |
+| **Capability composition (cycles 1+2)** | Workload gateway (`gateway_bind` :9003) with delegation tokens, `uses` manifests, service principals, `POST /v1/messages`, aggregated stateless `POST /mcp` (`<Y>__<tool>`, child delegations, depth bound), D0 credential check at tool dispatch (`docs/specs/2026-10-02-v2-capability-composition.md`) | **Merged to `v2`** (`c21dc2cb`, 2026-10-03) |
+| **Principal claims (G1)** | Optional signed claims (channel_verified, username, email, groups with provenance) on capability, hook, gateway-callee identity tokens and a tool-Job identity file, declared per manifest (`docs/specs/2026-10-04-v2-principal-claims.md`) | **Implemented on branch `feat/principal-claims`** (plan `docs/plans/2026-10-04-v2-principal-claims.md`); gates and merge pending |
+| **Schedule lifecycle (G2)** | Model tools `kubeclaw/list_schedules` / `kubeclaw/cancel_schedule`, admin `GET /admin/schedules` + `DELETE /admin/schedules/:id` (`admin:schedules`), `kubeclaw-admin schedule list\|cancel`; soft cancel (migration 0027), cancelled wins over failed (`docs/specs/2026-10-05-v2-schedule-lifecycle.md`) | **Implemented on branch `feat/schedule-lifecycle`** (plan `docs/plans/2026-10-05-v2-schedule-lifecycle.md`); gates and merge pending. Resolved defect: built-in tool results were not MCP-wrapped, so the model saw `null` for schedule_turn (pre-existing) -- fixed by wrapping in the turn loop (`mcp_wrap_builtin_result`) |
+| **Turn control (G5a)** | One running turn per conversation with a FIFO queue (cap 8, at most 4 per owner, `conversation_busy`), `Inbound.control = CANCEL` (owner-only, refused on `matrix_event` and `signed_webhook`; honoured on `oidc_jwt` after full verification), admin `GET /admin/turns` + `DELETE /admin/turns/:id` (`admin:turns`) and `kubeclaw-admin turn list\|cancel`, wall-clock turn deadline `KUBECLAW_TURN_MAX_SECONDS`, best-effort MCP `notifications/cancelled`, schedules that never await a turn (`docs/specs/2026-10-05-v2-turn-control.md`) | **MERGED to v2 2026-10-06** (plan `docs/plans/2026-10-05-v2-turn-control.md`; workspace 2230/0/2, e2e 122/0/3) |
+| **Background tasks (G5b)** | A capability that declares `uses.tasks` reports a task from `tools/call` (`_meta["kubeclaw/task"]`), completes it later through the gateway with its service token (`POST /v1/tasks/:external_id/complete`), the completion delivers exactly one framed follow-up turn (a synthetic `kubeclaw/task_result` tool exchange, audience before truncation) and `POST /v1/tasks/:external_id/delegation` mints a task-mode delegation so its background LLM calls run as the original user under the channel ceiling; `task` table (migration 0029), sweeper, `kubeclaw/list_tasks` + `kubeclaw/cancel_task`, `GET/DELETE /admin/tasks` (`admin:tasks`), `kubeclaw-admin task list\|get\|cancel`, `task_create` quota (`docs/specs/2026-10-06-v2-background-tasks.md`) | **MERGED to v2 2026-10-07** (plan `docs/plans/2026-10-06-v2-background-tasks.md`; workspace 2369 passed + 1 load-only flake in store migrations 0019 NOTICE capture (passes 3/3 alone; pre-existing, follow-up), e2e 126/0/3) |
+| **Background tool Jobs (G5c)** | A registry tool whose manifest has `background: {deadline_seconds}` runs as a detached Job: the model gets `task <id> started: background tool <name>; to receive several tasks' results in one reply, call kubeclaw/join_tasks with their ids`, the result arrives as ONE follow-up turn through G5b's delivery worker, sweeper, model tools and admin API (same `task` table, `source = 'job'`; migration 0030); supervisor + reconciler adopt Jobs across coordinator restarts, the reaper is the only deleter; task-mode delegation for the Job's LLM calls (`via tool:<name>`); new env `KUBECLAW_BACKGROUND_JOBS_MAX` (32), `KUBECLAW_BACKGROUND_JOB_START_SECONDS` (300), `KUBECLAW_BACKGROUND_JOB_MAX_SECONDS` (86400); coordinator Role gains `jobs` `patch`; new vehicle `reference/tool-slow`; `docs/tool-author-guide.md` (`docs/specs/2026-10-07-v2-background-tool-jobs.md`; risks 198-210) | **MERGED 2026-10-07** (workspace 2463 passed, 0 failed, 2 ignored; one seed-fixture test failed once against a binary rebuilt mid-run and passed on its own re-run) |
+| **Workload identity (G6a)** | A capability installed by its OWN chart in its OWN namespace: manifest `workload: {namespace, service_account}` (migration 0031), `POST /v1/service-token` trades a projected ServiceAccount token (TokenReview: audience, pod-bound, subject equality) for a service-mode delegation (`exp = min(SA exp, 15 min)`), put-time FQDN/namespace/uniqueness validation, `mint` refused and `rotate` token-less for a workload capability, `KUBECLAW_CAPABILITY_CA_BUNDLE`, the coordinator-egress capability-namespace peer, the `system:auth-delegator` binding, the reference capability-namespace NetworkPolicy, `reference/capability-external` (`docs/specs/2026-10-07-v2-workload-identity.md`; risks 211-220) | **IMPLEMENTED on feat/workload-identity; gate pending** (2026-10-08) |
+| **Capability credentials (G6b)** | A workload capability's exchange also returns `broker_token` / `broker_expires_at`, naming manifest `credentials` (at most 16, schema `maxItems`) ∩ `credential:<id>` grants of `svc:<cap>` ∩ usable (`Host`/`Range`) coordinator-catalog entries, recomputed on every exchange (step 10b, `gateway/credentials.rs`), `KeyRing::mint_until`, one summary audit row (`exchanged;creds=...;withheld=...`), `503 credential_check_unavailable` on an authorizer error, a PUT warning for ungranted ids, `reference/capability-external` `third_party` (`docs/specs/2026-10-08-v2-capability-credentials.md`; risks 221-226) | **IMPLEMENTED on feat/capability-credentials; gate pending** (2026-10-08) |
+| **Capability health (G6c)** | A background prober (`initialize` + `tools/list` every ~30 s with a `kubeclaw-probe` identity, `purpose: probe`), transport-level evidence from real listings (calls and hooks count only pre-response failures, spec C4), a four-state machine (unknown/healthy/degraded/unreachable, 3 consecutive failures to unreachable), a circuit breaker on BOTH tool-listing paths, and `health` in `GET /admin/registry/capabilities[/:name]` and the CLI JSON; migration 0032; typed transport errors in `HttpMcpClient`; `KeyRing::mint_probe_identity` (`docs/specs/2026-10-08-v2-capability-health.md`, plan `docs/plans/2026-10-08-v2-capability-health.md`; risks 227-232) | **shipped on feat/capability-health; gate pending** |
+| **Device-bound channel identity (G7, option A)** | Verification scheme `adapter_attested` (migration `0033`): the adapter is the verifier, capped by the protected `attested-ceiling` role (seeded empty) via `kubeclaw_policy::channel_trust`; `Inbound.conversation_kind` + `attested_fingerprint` and `IdentityEvent` in the channel proto; fingerprint pinning with `needs_relink` (dequeue `identity_needs_relink`, `identity list --needs-relink` / `clear-relink`, `link-identity --fingerprint`); link codes `LINK-XXXX-XXXX-XXXX` via `kubeclaw/link_device` with two-step YES consent (2 min); `dm_only` (`group_tools_disabled`); `channel_trust` identity claim; identity audit rows; conformance advisories; vehicle `reference/channel-device` (`docs/specs/2026-10-09-v2-device-bound-identity.md`, plan `docs/plans/2026-10-09-v2-device-bound-identity.md`; risks 233-246) | **shipped on feat/device-bound-identity; gate pending** (2026-10-09) |
+| **External secret backends, dynamic services, per-user credentials** | The broker's `SecretStore` is async with three backends (`file` default, `kubernetes`, `vault` KV v2; static catalog file credentials keep working through `RoutedSecretStore`) and a coordinator-only write endpoint on :8444 (`secret-admin` tokens); operator and end-user secret CRUD (`kubeclaw-admin secret|service`, `/admin/secrets`, `/admin/services`, chat `/secret` consumed before the model with a host preview and group refusal, additive proto `Redact` / `Features.redaction` / `Inbound.native_message_id`, `reference/channel-matrix` redaction); services in Postgres (migrations `0034`-`0037`) with immutable host/port/path/position, shared or per-user scope, modes A/B/C by grants `services:propose` / `services:create_own` inside an operator boundary policy; the coordinator puts a signed descriptor in the broker token and the broker re-checks owner, host binding, boundary and a private-space deny-list on every request (`/s/<uuid>`, dynamic HTTPS client, no redirects); built-in tools `kubeclaw/services_list|service_add|service_remove`; manifest `user_services` with `KUBECLAW_SERVICE_URL` and named `KUBECLAW_SERVICE_<NAME>_URL`; reference tool `reference/tool-http-request`; opt-in components `secret-backend-kubernetes`, `service-policy` and `dynamic-egress` plus `deploy/secret-namespaces` (`docs/specs/2026-10-10-v2-secret-backends.md`, plan `docs/plans/2026-10-10-v2-secret-backends.md`; risks 247-263) | **MERGED to v2 2026-10-12** (plan `docs/plans/2026-10-10-v2-secret-backends.md`; workspace 3415 passed + 1 load-only flake, e2e 203/0/3) |
+| **Forgejo issues #1-#49 (admin UI and HTTP channel adapter feedback)** | 49 issues filed 2026-10-14 on forgejo `mrmagooey/kubeclaw-core` by authors building `kc-http-admin` and `kc-http-channel` against v2 @ `e683a1a2` (triage `docs/specs/2026-10-13-v2-forgejo-issue-triage.md`: 48 confirmed, #44 partial; plan `docs/plans/2026-10-13-v2-forgejo-issue-fixes.md`, Decisions 1-23, workstreams A auth, B admin API, C channel protocol, D conformance, E devex, F docs). Admin API conventions (JSON error body `{code,message}`, `{items,next_cursor}` pagination with `limit` default 100 max 500, item URLs, bodyless deletes); admin login throttling (per-username and per-IP, `429 login_throttled`, success resets the username counter only); admin API keys (migration `0042`; key-authenticated callers cannot mint keys); logout; read-only operator; `/healthz` on 9001/9002/broker plus tonic-health on 9000 (probes use httpGet `/healthz` on 9001); per-channel-instance OIDC (`0038`; RS256/PS256/ES256, alg from the JWK, kidless only with a single key, throttled refetch, override `jwks_url` http(s) with no redirects); admin grant names (`0039`); manifest relax (`0040`); channel instance overrides (`0041`); native identity on messages (`0043`); History; tunnel token renewal with an entries subset; conformance CLI (trigger-only checks reported not exercisable); new `docs/ADMIN-API.md`, `docs/INSTALL.md` and `docs/channel-adapter-guide.md` sections 9, 15, 16, 17, 18. Open: #6 (reference adapters lack https; gateway 9003 TLS), #9 (conversation deletion, follow-up issue), #41 (tag/publish: scripts/release.sh 0.1.0 --publish is the maintainer's step); risks in section 4 "From the forgejo issue fixes" | **MERGED to v2 2026-10-14** (merge `56606915`, doc fix `f6a5a52c`, pushed to forgejo; workspace 3692 passed / 0 failed / 2 ignored; full e2e green after 4 test-only harness fixes: admin_* tests bring up the control plane via `support::ensure_control_plane`, the mode_b reject-notice race, the turn_control user B quota bucket, the workload_identity assertion on the server message) |
+| **Release artifacts (#41)** | Packageable `kubeclaw-proto` (the conformance crate carries package metadata but packages only once proto is on a registry), `scripts/release.sh` (dry run by default, `--publish` is the maintainer's step), static harness binary + container image, `CHANGELOG.md`, guide section 17 for tagged releases; consumer-fetch gate result row 2, provisional (both cargo git modes fetched from a LAN host; rerun `scripts/verify-consumer.sh --tag v0.1.0` from an external network after publishing); specs `docs/specs/2026-10-14-v2-release-artifacts.md`, plan `docs/plans/2026-10-14-v2-release-artifacts.md` | **shipped on feat/release-artifacts; publish pending (maintainer)** |
+| **Conversation deletion (#50, follow-up to #9)** | Adapter-initiated `ChannelService.DeleteConversation{conversation_ref}` (auth like `History`; `NOT_FOUND` for missing or foreign, `ABORTED` after a 10 s busy wait, `UNIMPLEMENTED` on older coordinators): cancels running and queued turns, erases messages, summaries and attachment links, deletes unreferenced blobs, scrubs task text and the ref in tasks, schedules, services and link codes, one audit row without ref or content; migration `0044`; `channel-http` `POST /delete` vehicle; guide section 15 (`docs/specs/2026-10-14-v2-conversation-deletion.md`, plan `docs/plans/2026-10-14-v2-conversation-deletion.md`, decisions D1-D13; risks 264-271) | **MERGED to v2 2026-10-15** (branch `feat/conversation-deletion`; workspace 3721 passed, 0 failed; full e2e green) |
+| **Forgejo issues #51-#90 (second round of channel-adapter and admin-UI feedback)** | 40 issues filed 2026-10-15 by the authors of `kc-http-admin` and `kc-http-channel`; fixed or documented on `fix/forgejo-issues-2` (plan `docs/plans/2026-10-15-v2-forgejo-issues-51-90.md`, binding Decisions 1-20): channel idempotency keys scoped per conversation and principal (#66, #63 ordering documented), `Inbound` size limits (#68), `OutboundEnd.conversation_ref` (#58), registering a channel instance refuses a scheme with no verifier (`verifier_not_configured`, #61), bounded JWKS lifetime (10 min TTL, 30 min stale cap, #62), `GET /admin/secrets?kind=` (#88), `501 admin_oidc_disabled` (#89), `kubeclaw-admin users`/`whoami` print JSON (#72), `startupProbe` (#57), blob mime normalisation (#74), turn lifecycle logs (#71), e2e harness refusal to delete a foreign minikube profile or container (#56), channel-web labelled as a vehicle (#79), and docs for the rest (#52 retention, #53, #55, #65, #70, #73, #75-#78, #80, #82-#87, #90); risks 272-280, deferred issues in the §4 list below | **MERGED to `v2` @ 32f6621a** (2026-10-15; gate: workspace 3794 passed, e2e 252 passed + the 2 gate-run failures fixed and re-run green) |
+
+### Current numbers
+
+- **Latest merged gate (forgejo issues #1-#49, v2 @ `f6a5a52c`, 2026-10-14): 3692 workspace tests passed, 0 failed, 2 ignored; full e2e run green** after 4 test-only harness fixes (see the §2 row). The bullets below are historical.
+
+- **Last merged gate (signed_webhook, `feat/signed-webhook` @ `ba67c1a9`):
+  1556 workspace tests** (2 ignored), 0 failures across 100 binaries, and
+  **81 e2e tests** across 23 suites. This milestone's own gate numbers are
+  pending: see the "Gate: capability composition cycles 1+2" bullet below. The
+  older bullets that follow are historical, from earlier gates.
+- *Historical (M2e piece B era):* **1118 workspace tests** (2 ignored), 0 failures across 81 test binaries
+  (`scripts/test.sh --workspace --no-fail-fast -- --test-threads=4`, at
+  `bdbf978` — the last commit touching the workspace crates; was 976 at M2e
+  piece B). One of the ignored
+  tests is `reference/channel-local`'s TEST-NET-2 connect-timeout smoke test
+  (environment-dependent — see §5f).
+- *Historical:* **34 e2e tests** across 13 suites: `capability` (2), `context` (1), `egress` (4),
+  `findings` (1), `identity` (3), `irc` (1, tunnel_audit proof plus the I6
+  anonymous-denied negative alongside the linked-user positive, in one
+  `#[test]`), `matrix` (1), `range_egress` (8), `registry` (1),
+  `registry_addon` (3), `registry_authz_dod` (1), `tunnel` (5, +1 with M2e piece B:
+  the outside-`allowed_entries` refusal), `turn` (3); all 34 passed on
+  2026-09-27 against a freshly brought-up cluster at `bdbf978`
+- New with M2e piece A: the `tunnel` suite — the reference
+  adapter round-trips bytes through `tcp-echo`; a tool-shaped token naming
+  the same entry cannot open a tunnel; a tunnel to the database's real
+  ClusterIP is denied; a hostname resolving into a denied range is denied.
+- New with M2e piece B: `tunnel`'s own count grows by one — minting a
+  tunnel entry outside the channel type's `allowed_entries` is refused
+  through the CLI (control: the in-list mint still succeeds); `identity.rs`
+  and `matrix.rs` now mint their brokered channel tokens via `kubeclaw-admin
+  channel-token mint` instead of the offline CLI.
+- New with the IRC channel: the `irc` suite — a real Ergo server over the
+  CONNECT tunnel, SASL-linked `alice` addressing the bot in `#kubeclaw` gets
+  a reply (positive), unlinked `bob` addressing the bot gets the
+  not-permitted refusal posted back to the same channel (negative, I6), and
+  a `tunnel_audit` `decision=allowed` line for the `irc-ergo` entry.
+- **e2e prebuild list**: build `kubeclaw-coordinator`, `kubeclaw-store`,
+  `kubeclaw-channel-http` **and `kubeclaw-channel-web`** with
+  `CC=/usr/bin/x86_64-linux-gnu-gcc-14` before the test phase. Omitting
+  `channel-web` let cargo rebuild `ring` mid-test, which starved
+  `identity`'s OIDC test until its SSE read timed out; prebuilding it made
+  the same suite pass in 70s instead of failing at 198s. M2e piece A adds no
+  new entry to this list — `reference/channel-local` and
+  `reference/tcp-echo` are built as container images directly by
+  `e2e/cluster-up.sh`'s own `docker build` steps (`kubeclaw-channel-local:e2e`,
+  `kubeclaw-tcp-echo:e2e`), not as host binaries this harness needs to
+  prebuild. The IRC channel adds no new entry either — like
+  `channel-local`/`tcp-echo`/`channel-matrix`, `kubeclaw-channel-irc` is
+  built as a container image directly by `cluster-up.sh`, never a host
+  binary this harness prebuilds.
+- `cargo fmt --all` and `cargo clippy --all-targets -- -D warnings` clean
+- **Gap-closure gate (2026-09-28, `gap/final-integration` @ `43c891f2` +
+  the paired-DNS-probe parser fix `6f0097c4`):** **1187 workspace tests**, 0
+  failures, 2 ignored, across 84 binaries. **61 e2e tests** across 17 suites,
+  all passing: `capability` (2), `context` (1), `egress` (4), `findings` (1),
+  `group_admin` (1), `identity` (3), `install_e2e` (4, +3 `#[ignore]`d
+  documented mutation checks), `install_render` (19, one of them a live
+  `kubectl apply --dry-run=server`), `irc` (1), `matrix` (1), `quota_admin`
+  (1), `range_egress` (8), `registry` (1), `registry_addon` (3),
+  `registry_authz_dod` (1), `tunnel` (5), `turn` (5). The first full run gave
+  60/61. The one failure was an e2e harness bug: the paired DNS probe queried
+  the same FQDN twice and credited one query with the other's answer. After
+  the fix, `install_e2e` passed 4/4 on the same fresh cluster.
+  `range_egress::broker_refuses_to_start_without_declared_internal_ranges`
+  failed once under host load (~20) in the earlier bounded-integration run
+  and passed alone; it passed in this run.
+- **Install mutation checks run live (2026-09-28):**
+  - Deleting `broker-dns-ingress` makes the non-broker-query negative fail; it passes again after restore.
+  - Pointing the broker back at `restricted-dns` makes `external-echo` fail; it passes again after restore.
+  - The I10 resolver-filter mutation was run at integration level (`crates/broker/tests/proxy.rs`: removing the `dns_resolver` hook turns the `localhost` denial into 200), reproduced independently by three reviewers, and not rebuilt into a live broker image.
+- **Combined gate: attachments + admin batch 2 (2026-09-29, `gap/final-2`
+  @ `07edccea`):** **1274 workspace tests** pass across 92 binaries, 0
+  failing and 2 ignored. The first run gave 1270/4:
+  - Three failures were test-harness bugs the merge exposed. The channel
+    conformance harness didn't set the now-required
+    `KUBECLAW_BLOB_BASE_URL`. The admin-timeout positive control used a full
+    argon2 login under a 300ms budget.
+  - One failure was a full disk (Postgres "No space left on device").
+  - All four passed on rerun after the fixes (`7fa7c6a7`) and freeing disk
+    space.
+
+  **68 e2e tests** across 20 suites, all passing on a fresh cluster. Newly
+  added: `attachments` (4: image turn, audio via `on_attachment`, the A10
+  negative, T1-can/T3-cannot reach :9001), `audit_admin` (1), `user_disable`
+  (1). The first run gave 67/68. The A10 negative asserted exact equality
+  against channel-http's `Error { code, message }` rendering of a turn
+  error; the product behaviour was already correct. After fixing the
+  assertion, the suite passed 4/4.
+- **Combined gate: D4 unverified ceiling + D5 OIDC groups (2026-09-30,
+  `gap/final-3` @ `02e013da`):** **1300 workspace tests** pass across 92
+  binaries, 0 failing and 2 ignored. **69 e2e tests** across 21 suites (plus
+  the 3 `#[ignore]`d install mutation checks), all passing on a fresh
+  cluster. Newly added: `unverified_ceiling` (1) and `identity`'s OIDC
+  groups-claim test (1). The previous gate's own log shows 67 non-ignored
+  e2e tests, not the 68 its bullet states. The first run gave 65/69, with
+  4 failures. Three were D4 defects: the admin API rejected the built-in
+  `tool:kubeclaw/...` resource names (fixed: one `/` namespace separator is
+  now allowed), and the cap denied every scheduled turn on an unverified
+  channel (fixed with the U9 exemption, risk 91). The fourth was a D5 test
+  fixture that registered its capability under a name the shared
+  capability-echo's token audience rejects.
+- **Gate: D3 broker WebSocket (2026-09-30, `gap/d3-ws` @ `de72f3dc`):**
+  **1347 workspace tests** pass across 96 binaries, 0 failing and 2
+  ignored. **74 e2e tests** across 22 suites (plus the 3 `#[ignore]`d
+  install mutation checks), all passing on a fresh cluster. Newly added:
+  `websocket` (2: a real upgrade through the live broker with a stamped
+  credential, and a mis-scoped token refused before any dial) and 3
+  `install_render` guards (no `--features` in any Dockerfile; the e2e
+  `ws-echo` catalog entry is schema-valid and opted in; positive control).
+  The first gate failed: the coordinator crash-looped at startup on a
+  rustls "could not determine the process-level CryptoProvider" panic.
+  D3 had made rustls and tokio-rustls normal broker dependencies with
+  their default features, which pulled aws-lc-rs into the coordinator
+  next to sqlx's ring. The fix (`de72f3dc`) pins both to
+  `default-features = false` + ring and adds a coordinator test asserting
+  that exactly one provider reaches each release binary. Workspace tests
+  could not catch this, because every test installs a provider first.
+- **Gate: tool attachments (2026-10-01, `gap/tool-attachments` @ `b5771b86`):**
+  **1417 workspace tests** pass across 98 binaries, 0 failing and 2
+  ignored. **80 e2e tests** across 22 suites (plus the 3 `#[ignore]`d
+  install mutation checks), all passing on a fresh cluster. Newly added:
+  4 `attachments` workspace-tool tests (an exact sha256 round trip,
+  no-attachment and no-`needs_workspace` controls, and a broken init image
+  failing only that tool call) plus 2 `install_render` image-equality
+  guards. The first gate (`0ab70858`) failed 6 tests. The e2e-only
+  `seed-e2e-fixture` stored an empty credential id as `[""]`, so dispatch
+  failed with "no catalog entry", and it granted `credential:` into the
+  global `unverified-ceiling` role, which broke `registry_authz_dod` and
+  `unverified_ceiling`. Production was never affected, because the admin
+  API already rejects both inputs. The fix is `b5771b86`. Follow-up
+  `8ecd7643` makes the seed upsert refresh credentials. It was verified by
+  rerunning `attachments`, `registry_authz_dod`, `unverified_ceiling` and
+  `turn` on the gate cluster (all passed).
+- **Gate: group 1 follow-ups (2026-10-01, `gap/final-g1` @ `20616802`):**
+  **1433 workspace tests** pass across 98 binaries, 0 failing and 2
+  ignored; **80 e2e tests** across 22 suites (plus the 3 `#[ignore]`d install
+  mutation checks), all passing on a fresh cluster. The e2e set is unchanged
+  from the tool-attachments gate. The +16 workspace tests are:
+  - broker: the shared-helper unit tests (+7) and the Host-entry
+    token-denial audit integration test (+1);
+  - coordinator: the `tool_job_failed` unit tests (+3), the
+    `mock_apiserver_tests` (+4) and the `attachments_turn`
+    main-container-failure test (+1).
+- **Gate: signed_webhook verification (2026-10-02, `feat/signed-webhook` @
+  `ba67c1a9`):** **1556 workspace tests** pass across 100 binaries, 0
+  failing and 2 ignored; **81 e2e tests** across 23 suites (plus the 3
+  `#[ignore]`d install mutation checks), all passing on a fresh cluster on
+  the first run. The +123 workspace tests are all this milestone's:
+  - store: the migration and registry tests for 0024;
+  - policy: the `channel_trust` ceiling tests;
+  - broker: the `Verify` kind and `/verify` tests, plus refusals on the
+    proxy, WS, CONNECT and token paths;
+  - coordinator: the admin channel-instance, catalog-drift and
+    admin-registry `Verify` refusal tests, the `auth::signed_webhook`
+    unit tests and the `signed_webhook` integration suite.
+
+  The +1 e2e test is `signed_webhook_scheme_e2e`. It runs a real broker
+  HMAC through the host-process `reference/channel-webhook` vehicle, with a
+  positive round trip and the tamper, stale, foreign-team, bot and replay
+  refusals.
+
+- **Gate: capability composition cycles 1+2 (`feat/capability-composition`),
+  final commit `aa424d20`:**
+  - Workspace (`scripts/test.sh --workspace --no-fail-fast -- --test-threads=4`):
+    **1733 passed, 0 failed, 2 ignored, 109 test binaries** (last merged gate
+    1556 / 2 ignored / 100). An earlier branch run had one failure, the
+    conformance `reference_tool::conforming_image_produces_valid_json_and_exits_zero`
+    Docker timeout under a host-load spike in code this branch does not touch;
+    it passed 7/7 when re-run alone and passed in the final run.
+  - Full e2e against a cluster freshly built from `aa424d20`
+    (`cargo test --no-fail-fast -- --test-threads=1`): **100 passed, 0 failed,
+    3 ignored (the `#[ignore]`d install mutation checks), 26 suites** (last
+    merged gate 81). `capability_composition.rs` contributes 15 (10 cycle 1,
+    5 cycle 2 `/mcp`). An earlier run's one failure, `registry.rs`, was the
+    intended D0 behaviour change: the test registered a tool declaring
+    `credentials: ["echo-passthrough"]` without granting
+    `credential:echo-passthrough`; the fixture now grants it.
+  - `cargo fmt --check` and `clippy --all-targets -D warnings` clean (root and
+    `e2e/`); no mutation leftovers; `install_render` 28/28; the coordinator
+    binary starts with the gateway on 9003 (`/healthz` 200, unauthenticated
+    `POST /v1/messages` 401), and a taken gateway port aborts startup with exit 1.
+
+---
+
+## 3. What is built
+
+### Crates
+`crates/`: `broker`, `coordinator`, `policy`, `proto`, `store`
+`reference/`: `capability-echo`, `channel-http`, `channel-irc`, `channel-local`, `channel-matrix`, `channel-web`, `fake-llm`, `tcp-echo`, `tool-http-get`
+`conformance/`: `channel`, `tool`
+`e2e/`: its own Cargo workspace (`kubeclaw-e2e`), not a top-level member — manifests, cluster-up/down scripts, the live-cluster suite
+`deploy/`: not a crate — `base/` + `overlays/production/` kustomize, the packaged install path (§5's production install work)
+
+### The turn loop (architecture §7)
+1-3 inbound, signature verification, identity resolution → 4 load conversation
+→ 5 quota → 6 visible tool list `(registry ∪ built-ins ∪ capabilities) ∩ grants
+∩ ceiling` → 7 `on_attachment` then `on_turn_pre` hooks → 8 LLM call → 9
+re-authorize then dispatch (MCP call or Kubernetes Job) → 10 stream, run
+`on_turn_post`, persist, audit.
+
+### Key mechanisms and where they live
+
+| Mechanism | Location |
+|---|---|
+| Turn loop | `crates/coordinator/src/turn/mod.rs` |
+| Attachment handles (`att_` + 12 hex, `read_attachment`/`list_attachments`, gateway `GET /v1/attachments/:handle`) | `crates/store/src/attachment_handle.rs`, `crates/coordinator/src/turn/attachment_tools.rs`, `crates/coordinator/src/gateway/attachments.rs` |
+| Retained attachment text (`message_attachment.retained`, `hook_config.retain`, `_meta["kubeclaw/retain"]`, `read_attachment` text reads) | `crates/store/src/attachment.rs`, `crates/store/src/attachment_handle.rs`, `crates/coordinator/src/turn/hooks.rs`, `crates/coordinator/src/turn/attachment_tools.rs` |
+| Capability `upstream` (third-party MCP servers through the broker: `McpTarget`, `CapabilityClient::target_for`/`list_tools_at`/`call_tool_at`, per-request broker token, `kubeclaw/*` `_meta` stripping, admin `upstream_errors`) | `crates/coordinator/src/capability/mcp.rs`, `crates/coordinator/src/capability/mod.rs`, `crates/coordinator/src/admin/validation.rs`, `crates/store/src/registry.rs` |
+| Capability `tools` (allow-list, digest pins, description overrides; `admit_capability_tools`, `tool_digest`, surface record, drift audit, gateway `tool_not_allowed`/`tool_pin_unverified`) | `crates/coordinator/src/capability/tool_policy.rs`, `crates/coordinator/src/capability/probe.rs`, `crates/coordinator/src/gateway/mcp.rs`, `crates/coordinator/src/admin/tool_surface_routes.rs`, `crates/store/src/capability_health.rs` |
+| LLM provider (Anthropic), incl. bounded 429/503/529 retry with backoff before the turn error path | `crates/coordinator/src/llm/anthropic.rs` |
+| Tool list + capability qualification | `crates/coordinator/src/turn/tools.rs` |
+| Hooks | `crates/coordinator/src/turn/hooks.rs` |
+| Task completion hook (`kubeclaw.on_task_complete`, outbox worker) | `crates/coordinator/src/task/events.rs`, `crates/store/src/task_event_outbox.rs` |
+| Output limit and truncation (`KUBECLAW_MAX_OUTPUT_TOKENS`, `OUTPUT_LIMIT_MARKER`) | `crates/coordinator/src/turn/mod.rs`, `crates/coordinator/src/turn/context.rs`, `crates/coordinator/src/llm/anthropic.rs` |
+| Large attachments (upload tier, `by_handle`, pending registry, consume flag) | `crates/coordinator/src/blob.rs`, `crates/coordinator/src/turn/live.rs`, `crates/coordinator/src/turn/hooks.rs`, `crates/coordinator/src/gateway/attachments.rs` |
+| Turn origination (scheduled turns) | `crates/coordinator/src/schedule/mod.rs` |
+| Quota (token bucket) | `crates/coordinator/src/quota.rs` |
+| Job runner (T3 sandbox) | `crates/coordinator/src/jobs/k8s.rs` |
+| MCP capability client | `crates/coordinator/src/capability/` |
+| Local + OIDC auth | `crates/coordinator/src/auth/` |
+| Admin REST | `crates/coordinator/src/admin/` |
+| Broker proxy + credential stamping | `crates/broker/src/proxy.rs` |
+| Token minting/verification | `crates/broker/src/token.rs` |
+| Identity reconciliation | `crates/store/src/identity.rs` |
+| Registration policy (open / closed / approval, group and email-domain gate, pending users) | `crates/store/src/registration_policy.rs`, `crates/store/src/identity.rs`, `crates/coordinator/src/registration.rs` |
+| Attachment blob server + storage | `crates/coordinator/src/blob.rs`, `crates/store/src/attachment.rs` |
+| Attachment ownership check + prompt resolution (image block / historical placeholder / render cap) | `crates/coordinator/src/turn/mod.rs` (`AttachmentNotOwned`/`AttachmentGone`), `crates/coordinator/src/turn/context.rs` |
+
+---
+
+## 4. Accepted risks (carried, not forgotten)
+
+These are recorded in each milestone's spec. **Do not "discover" them as
+bugs** — they were decided deliberately.
+
+### From M2a
+1. A permanently-broken-but-undeleted channel wedges its schedules.
+2. A schedule's payload is model-supplied and therefore injectable, bounded by
+   fire-time re-authorization.
+3. No per-principal schedule count cap (rate is bounded by quota).
+
+### From M2b
+4. Capability-name collisions are detected per turn, not at registration.
+5. Capabilities depend on broker reachability to verify any identity token.
+6. Key *revocation* cannot propagate via refresh-on-unknown-kid (inherited —
+   `KeyRing` has no revoke operation at all).
+7. The hand-rolled MCP client may prove non-conformant against some
+   third-party server; the §2 bail-out to the `rmcp` SDK stands.
+8. **RESOLVED** (gap/attachments milestone, `docs/specs/2026-09-27-v2-attachments.md`).
+   The blob endpoint now exists (`crates/coordinator/src/blob.rs`, bound on
+   `blob_bind`/:9001); `Inbound.attachments` is threaded through
+   `run_turn`/`run_turn_body`, ownership-checked against the new `blob` table,
+   and `kubeclaw/on_attachment` now fires for real at step 7. Whoever built the
+   blob path (this milestone) also checked the fail-closed behavior end to end
+   against a real capability, closing this risk's own stated condition.
+9. The bail-out gate passed against the MCP project's own "Everything"
+   conformance server but **is not reproducible from this repo** — the image
+   was built locally and neither it nor the driving test is committed.
+
+### From M2c
+10. A user who never logs in again keeps stale IdP group grants indefinitely.
+11. An OIDC subject whose email matches a local account provisions a second,
+    unlinked user. Detected and logged; linking is manual and deliberate.
+12. A compromised web adapter can replay an ID token it legitimately received,
+    bounded by expiry. It cannot obtain new ones (client secret is broker-held).
+13. **RESOLVED** (M2d part 1, migration `0014_channel_verification.sql`).
+    `channel_manifest.verified_identity BOOLEAN` is replaced by
+    `verification TEXT CHECK (verification IN ('none','oidc_jwt',
+    'matrix_event'))` — an explicit, per-scheme field instead of a boolean
+    that could only say "verified or not", never "verified against what".
+    The coordinator (`crates/coordinator/src/channel/mod.rs`) dispatches on
+    this directly rather than inferring a scheme from whether a
+    `signed_payload` happens to be present; a payload presented on a `none`
+    channel is now rejected outright rather than guessed at. `matrix_event`
+    is the second concrete scheme this field was built for (see the M2d
+    entries below). This risk originally anticipated a Slack-shaped third
+    scheme; Slack was dropped from the M2d scope (M2d part 2 is now
+    findings retention, part 3 is CIDR-scoped egress — no new channel
+    adapter is currently planned), so no third scheme is scheduled. The
+    mechanism this risk asked for is in place regardless, ready for
+    whichever scheme (if any) needs it next.
+14. Token expiry vs long-running turns, clock skew, multiple issuers, logout
+    and session lifetime, and adapter↔gRPC session bridging are open.
+15. **Anonymous cannot complete any turn until an operator provisions a quota
+    bucket.** Correct fail-closed behaviour, but it makes "anonymous is
+    enabled" and "anonymous works" two separate operator actions.
+15a. A channel or capability Deployment's broker capability token is minted
+    once, offline, by `kubeclaw-coordinator mint-workload-token` and lives in a
+    Secret, so unlike a tool Job's per-turn token it never expires. Revoking it
+    means rotating the broker signing key. Recorded as architecture §9 risk 5;
+    ruling M2c-1 explains why the alternative (a coordinator that provisions
+    Deployments) is a controller this system deliberately does not have.
+
+### From parallel tool calls, `docs/specs/2026-11-08-v2-parallel-tool-calls.md` section 15
+
+Built: `parallel_safe` (registry tools), `parallel_tools` (capability tools), `KUBECLAW_TURN_TOOL_CONCURRENCY` (per turn, default 4, 1 to 8), segments of consecutive opted-in calls, call-order persistence, `TOOL_CALL_BATCH_INTERRUPTED_MESSAGE`, the atomic `GuardAuthz` memo and position-ordered notices. Accepted limits: the bound is per turn, not global; admission of a later call sees the state from before an earlier overlapping call ran; sibling progress pauses during each ordered post step; a finished-but-unyielded result is lost on cancel (its guard notice survives); an infrastructure error waits behind earlier calls; guard audit rows are written in completion order; tasks started by overlapping calls are created in completion order. Follow-ups, none built: (1) a coordinator-wide cap on concurrent foreground tool Jobs; (2) parallel read-only built-ins; (3) MCP `readOnlyHint` as an advisory input; (4) overlapping the `on_tool_call` guard with admission, partial-result streaming; (5) the workload gateway `/mcp` path. Gate (2026-11-08, two parts via `--resume`): 127/127 files, 663/0/3 ignored; `admin_login` failed once on an audit-read HTTP timeout at low load and passed on retry (2/0), unrelated to this branch: watch it in the next gates.
+
+### From retained attachment text, `docs/specs/2026-11-08-v2-retained-attachment-text.md` sections 13 and 14
+
+Built (migration `0065_retained_attachment_text.sql`): `hook_config.retain` on `kubeclaw.on_attachment`, `_meta["kubeclaw/retain"]` capped at 24000 characters per attachment, stored in `message_attachment.retained` in the user-row transaction, returned by `kubeclaw/read_attachment` (`status: "retained_text"`, `original` `too_large` / `unreadable` / `available`) through the D19 read-time gate, `list_attachments` `retained`, the capability-echo vehicles `retain-me` / `retain-big`. Accepted limits: hook text is capability-authored; revocation hides reads and deletes nothing, and text already read into a tool row or summary stays; A retraction of a resend does not remove text retained under an earlier send; if the newest binding with text has only parts that fail the gate the item has no text even when an older binding's parts would pass; group conversations share text as they share bytes; the fifth read is refused with a size-flavoured string; a guard-withheld text read keeps its slot; escape-heavy text and parallel batches are elided by `render` and paged with `read_message`; no cap on injected (non-retained) hook text; no per-message or per-conversation total; reads do not recheck `hook_scope` or the invoke grant. Follow-ups, none built: (1) a cap and typed error on the text a hook injects into the current turn; (2) a per-conversation total for retained text; (3) an `on_message_retracted` hook so a capability can drop its own copy; (4) retaining text for assistant-sent attachments or from `on_tool_result`; (5) routing an earlier attachment to a by-handle capability again. Gate (2026-11-08): 128/129 files, 673/1/3 ignored; the one failure is `graceful_shutdown` (20.6 s, the channel-matrix `/sync` drain noted under task progress notes and output spill), which passed 2/2 with channel-matrix scaled to 0; `admin_login` passed first time.
+
+### From approval argument ceiling, `docs/specs/2026-11-09-v2-approval-args-ceiling.md`
+
+Built: `KUBECLAW_APPROVAL_MAX_ARGS_BYTES` (default 4000, 1000 to 32768) carried by `TurnControl` to the approval gate; prompt, refusal text, typed code and audit unchanged. Accepted limits: one deployment-wide value, not per tool; a long prompt is one message the user must read through; matching the channels' delivery limits is the operator's job. Follow-ups, none built: (1) a per-tool ceiling; (2) over-ceiling arguments delivered as an attached file. Gate (2026-11-09): 126/129 files, 674/3/3 ignored; `graceful_shutdown` is the channel-matrix `/sync` drain again (passed 2/2 with channel-matrix scaled to 0), `secret_backends` failed once on "unable to retrieve container logs" under load (passed 15/15 on re-run), and `session_pin` exposed a pre-existing #54 defect (the resend worker and attach redelivery send a stored end to the newest `acks` session, not the pinned one; passed 3/3 on re-run, fixed separately on fix/resend-session-pin).
+
+### From capability upstream, `docs/specs/2026-11-09-v2-capability-upstream.md`
+
+Built (migration `0066_capability_upstream.sql`): the manifest member `upstream`, admin validation (`upstream_errors`) and the external-endpoint warning, the transport resolver used by turn listing, turn calls, the workload gateway `/mcp` and the health prober, and the broker hop in `HttpMcpClient`.
+
+Accepted limits: a warning, not a refusal, for non-cluster endpoints (existing deployments keep working); admin PUT implies use of any `Host` credential (the same trust as `credentials`); no tasks or notices from upstream capabilities; a two-label host such as `example.com` is read as `<svc>.<ns>` and draws no warning; stored manifests are not re-validated, so a catalog entry removed after registration is an ordinary capability failure naming the entry, and a damaged stored `upstream` value fails closed (empty credential, never a direct dial); the store loader empties `hooks` of an upstream row as defence in depth (and the raw `hooks` SQL of the lifecycle, task-event and by-handle paths skips upstream rows); register `upstream` only after every coordinator replica runs this release, because an older replica ignores the field and dials the endpoint directly with the identity token; a refused request (catalog entry removed: broker 403; wrong key: server 401) shows health healthy with `last_error` `http_403` / `http_401`; the broker's audit line for an upstream call names the principal `coordinator`, not the user; do not put a secret in the endpoint query string (it appears in logged URLs and error text).
+
+Follow-ups: per-user upstream keys (#118), OAuth for remote MCP servers, an `smtp` entry kind (mail goes through HTTP mail APIs today), a per-entry allow flag for which capabilities may bind a `Host` credential.
+
+Gate (2026-11-10): 127/131 files, 682/4/3 ignored, 8501 s against an 8839 s baseline. All four failures were harness or environment, passing on re-run: `docs_triage_batch_a` still pinned the endpoint-check sentence this cycle rewrote (pin updated); `admin_pagination` capped a `limit=1` walk at 500 pages while the shared cluster holds 520 users (cap raised to 20 000, still a loop guard); `irc` found no `e2e/.ergo-tls` in the new worktree (copied); `graceful_shutdown` is the channel-matrix `/sync` drain again (passed 2/2 with channel-matrix scaled to 0).
+
+### Project-wide
+16. **There is no CI.** Every tier — unit, testcontainers, live-cluster e2e —
+    runs only when a human or agent chooses to. This is the single largest
+    risk to the codebase and the reason several defects survived many tasks of
+    green tests. Turning it on requires the test-isolation work M2b Task 1
+    started (see §7).
+17. **RESOLVED** (registry cycle 1, `feat/v2-registry`). Migration 0018
+    tightens all three manifest tables' image CHECKs from a substring match
+    to `^[^\s]+@sha256:[a-f0-9]{64}$`, matching the JSON Schema's own
+    pattern — `foo@sha256:` and `foo@sha256:not-hex` are now rejected at
+    the database layer, not just deferred to a schema nothing enforced.
+    The admin registry routes additionally validate against that same
+    schema before ever reaching the database.
+
+### From capability tools, `docs/specs/2026-11-09-v2-capability-tools.md`
+
+Built (migration `0067_capability_tools.sql`): the manifest member `tools`, the shared admission seam `admit_capability_tools`, the `kubeclaw.tool.v1` digest, the prober's surface record and `capability.tool_drift` audit, the gateway `tools/call` checks, admin PUT validation and warnings, `GET /admin/registry/capabilities/:name/tools` and `kubeclaw-admin registry tools`.
+
+Accepted limits: the admin view is the probe identity's listing; replicas racing within one probe interval may each emit a drift audit; pins hash name, description and `inputSchema` only; per-user grant drops are not shown; server description size is not capped; a tools-only PUT resets health (an `unreachable` capability is dialled again until the probe re-trips it); a pinned-tool gateway call refused `tool_pin_unverified` still spent its quota unit (quota precedes verification); the surface reflects a PUT only after the next probe (at most one probe interval); a second PUT before that probe gets no surface warnings; any manifest-changing PUT clears the surface, so the next probe re-audits a still-wrong pin once; the gateway pin check verifies the first entry of that name in the listing as fetched and does not distinguish an incomplete listing; the server can change between the verifying listing and the call (time-of-check to time-of-use); a failed drift audit write after the surface is stored loses that audit; collisions are not shown in the admin view (`reserved_name` entries are); another coordinator replica may write a surface judged under the previous policy for up to one probe interval after a PUT, which can cause one spurious drift audit; a partial listing that drops a still-wrong pinned tool and a later listing that restores it re-audits once.
+
+Upgrade note: register `tools` only after every coordinator replica runs this release, because an older coordinator ignores the stored member and would offer every tool the server lists.
+
+Follow-ups: deny-list, description size cap, per-user listing views, hashing more fields (`v2` of the digest prefix with a documented migration).
+
+Gate (2026-11-10): 131/133 files, 694/2/3 ignored, 9064 s against a 9042 s baseline. Both failures passed on re-run: `admin_login` timed out reading `/admin/audit/authz?resource=admin:login` against the shared cluster's ~1.18M audit rows (`authz_audit` had no `resource` index; added as a follow-up); `graceful_shutdown` is the channel-matrix `/sync` drain again (passed 2/2 with channel-matrix scaled to 0).
+
+### From the reply-guard rich review, `docs/specs/2026-11-10-v2-reply-guard-rich.md`
+
+Built (no migration): `hook_config.include_rich` on `kubeclaw.on_turn_reply`, the `rich` argument (`crates/coordinator/src/turn/reply_rich.rs`: the view, the per-row budget, the bound-blob read), `_meta["kubeclaw/drop_rich"]` with the `DropRich` verdict and `reply_rich_dropped` audit, the two PUT warnings and the widening log, the `capability-echo` triggers.
+
+Accepted limits: a guard cannot see the bytes of an item the budget omitted (a strict guard denies or drops); the budget is per row, so a row with a large reply or text sees fewer bytes; a guard cannot drop one item and keep the others; each opted-in row's attachment bytes are base64-encoded separately (cost scales with the number of opted-in guards); bound task output blobs are read sequentially before the guards run (adds latency to covered task-result turns); at most 8 MiB is read per turn for finished task output files (two walks of at most 4 MiB, each blob once); a fail-open guard whose bound blob could not be read lets the original reply and its rich output through; the guard sees a superset of what a channel delivers; core never inspects the bytes.
+
+Follow-ups: handles for over-budget items (a fetch route, grants, and pre-verdict storage of staged blobs), a per-item drop verdict, chunk-level review, an ordered rewrite pipeline.
+
+Gate (2026-11-11): 134/134 files, 706/0/3 ignored, 9904 s against a 9201 s baseline. A first run (2026-11-10) was lost to a host reboot; the cluster, host fixtures and dev Vault auth were recovered before this run.
+
+### From context-window management
+18. **RESOLVED** (branch `fix/cw-followups`). A `JobRunner`/quota/
+    authorization/capability `Err` out of `run_one_tool_call` mid-tool-loop
+    (`crates/coordinator/src/turn/mod.rs`) used to leave the assistant
+    row's `tool_use` block(s) with no matching `tool_result` row —
+    pre-existing, not introduced by the context-window milestone, but
+    exactly the shape `context::safe_cuts` has to reason about. The tool
+    loop in `run_turn_body` persists a synthetic `isError` `tool_result`
+    for the failed call AND every remaining, not-yet-run call in the same
+    batch (model-visible text is the fixed, generic
+    `"tool call failed before completing"`, never the triggering error's
+    own text) before re-raising, so no orphaned `tool_use` is left behind.
+    Since typed tool failures a `JobRunner` `Err` no longer takes this
+    path: it is a per-call `isError` result (`the tool could not be run`,
+    code `tool_unavailable`) and the batch and turn continue; capability
+    and built-in errors are likewise per-call results. The synthetic-row
+    guard now covers the remaining turn-ending case, a real result that
+    cannot be persisted. Covered by `crates/coordinator/tests/context_window.rs`:
+    `a_job_runner_err_is_a_per_call_result_and_the_turn_completes` (the
+    per-call behaviour) and
+    `a_real_result_that_cannot_be_persisted_gets_synthetic_error_results_for_every_pending_id`
+    (the wedge guard, with a positive control). **Residual, narrower risk:** a process
+    *crash* between persisting the assistant row and its tool_result rows
+    (as opposed to an `Err` the loop can still catch and clean up after)
+    can still orphan a `tool_use` — this fix closes the in-process error
+    path, not a hard crash mid-batch.
+
+    A second review round found the SUCCESS path had the same gap: the
+    tool loop's `append_message(... "tool" ...)` for a REAL result was
+    still a bare `?`, so a persist failure *after* a successful tool call
+    (a transient DB error, pool exhaustion, a constraint violation) lost
+    that id (and any later one) with no synthetic row either. Fixed by
+    extracting the shared cleanup into `persist_synthetic_error_results`,
+    called from both the `Err` arm (`run_turn_body`, now reached only by
+    DB, policy or manifest-load errors, no longer by a `JobRunner` `Err`)
+    and this success-path persist failure (`tool_calls[idx..]` in both cases — on this path the real
+    result for `id` never made it in either, so it needs the synthetic row
+    too). The trigger that exercised this in an integration test at the
+    time — a tool result containing a raw NUL byte, which PostgreSQL's
+    jsonb input rejected at INSERT — was itself closed off one round later
+    by NUL-scrubbing (see the new item below), removing the only
+    deterministic integration trigger this success-path guard had. The
+    guard is unchanged and stays in place; it was mutation-verified
+    (removed, confirmed the then-current test failed for the right reason,
+    restored byte-identically) before that trigger closed. Its coverage is
+    now `a_real_result_that_cannot_be_persisted_gets_synthetic_error_results_for_every_pending_id`,
+    which drives the shared cleanup; the `Err` arm itself has no
+    deterministic integration trigger now that a `JobRunner` `Err` is a
+    per-call result, and the guard has no known deterministic way to fail on its own in this harness — a
+    genuinely different DB failure (pool exhaustion, a different
+    constraint) would be needed, and none tried were both deterministic
+    and independent of the rest of the turn (see
+    `crates/coordinator/tests/context_window.rs`'s comment where the old
+    test — `a_persist_failure_on_the_success_path_also_gets_a_synthetic_error_result`
+    — used to be, now
+    `a_tool_result_containing_nul_is_persisted_with_a_replacement_character`).
+
+    A NUL byte reaching `append_message`/`insert_summary_if_newer` is
+    itself now a non-issue: see the new item below (NUL scrubbing).
+19. **RESOLVED** (branch `fix/cw-followups`). `load_context` orders by `id`
+    alone, but `message`'s only index used to be
+    `message_conversation_idx(conversation_id, created_at, id)`
+    (`0005_conversation.sql`) — every load did a sequential-ish scan rather
+    than an index-only one. Added `0013_message_conversation_id_idx.sql`:
+    `CREATE INDEX message_conversation_id_idx ON message(conversation_id, id)`,
+    matching `load_context`'s `WHERE conversation_id = $1 AND id > $2 ORDER
+    BY id` exactly. `0012_context_window.sql` was left untouched, as
+    required — it is already applied on the e2e database and sqlx
+    checksums it. No dedicated test: every store and coordinator
+    integration test runs all migrations via `kubeclaw_store::run_migrations`,
+    so the new migration applying cleanly is already exercised there.
+20. Accepted risks 0-4 from `docs/specs/2026-09-22-v2-context-window.md` §11:
+    estimator bias from hook context (over-estimates only, self-corrects);
+    injected text can ride forward in a model-written summary, bounded by
+    the summary framing (D7) and re-authorization at dispatch; chars/4 can
+    undershoot dense JSON, covered by the 25% headroom and corrected by the
+    next measured usage; two racing turns can both summarize, one insert
+    wins and the other call is wasted cost; capped tool results and user
+    text are retrievable only from the database until M2d builds retrieval,
+    with no channel-side signal to the human whose own message was capped.
+21. **RESOLVED** (branch `fix/cw-followups`). Real product defect, found via
+    item 18's own NUL-byte test trigger: attacker- or model-supplied text
+    containing a raw NUL byte (U+0000) made an INSERT fail outright —
+    PostgreSQL's jsonb input rejects U+0000 (`unsupported Unicode escape
+    sequence`), and its TEXT columns reject it too (`invalid byte sequence
+    for encoding "UTF8": 0x00`) — so the entire value was lost, not just the
+    one character. The scrub helpers (`scrub_nul` for a `serde_json::Value`
+    tree — object values, array items, and keys, replaced with U+FFFD, the
+    visible Unicode replacement character, so the substitution is never
+    silent — plus `scrub_nul_str` for a plain TEXT column, and
+    `contains_nul`, a non-allocating pre-check) now live in one shared
+    module, `crates/store/src/text.rs`, used by every scrubbing call site
+    below rather than duplicated:
+    - `conversation::append_message` (jsonb `content` — a tool result or
+      user message). Checks `contains_nul` first and only clones+scrubs
+      when it's true, so the common NUL-free case pays no extra allocation.
+    - `conversation::insert_summary_if_newer` (TEXT `content` — a
+      conversation summary).
+    - `schedule::create_schedule` (TEXT `payload` — model-supplied per its
+      own doc comment; an unscrubbed NUL here silently meant the scheduled
+      turn was never created at all).
+    - `identity::resolve_or_provision_oidc` (TEXT `provider`/`subject` —
+      narrower trust boundary, a verified OIDC token, but the same
+      failure). Scrubbed ONCE up front and reused for both the
+      `resolve_principal` lookup and the `identity`/`user` INSERTs, not
+      just the INSERT alone — scrubbing only at INSERT would mean a
+      subject containing a NUL byte never matches its own
+      previously-provisioned row on a later sign-in, silently provisioning
+      a fresh duplicate principal every time. `resolve_principal` itself
+      (`lib.rs`) was deliberately left unchanged: its other caller
+      (`channel::mod`'s native-identity lookup, `crates/coordinator/src/
+      channel/mod.rs` ~line 329) is read-only — it never inserts into
+      `identity` — so there is no INSERT path for it to disagree with; a
+      NUL there still errors the lookup query itself, which the caller
+      already turns into a clean, logged turn rejection (`"looking up
+      identity failed"`), not silent data loss. Left as-is; flagged here in
+      case a future INSERT path is added on that identity kind.
+
+    Covered at all three levels: unit tests for `scrub_nul`/`scrub_nul_str`/
+    `contains_nul` (nested objects/arrays/keys, byte-identical positive
+    controls) in `crates/store/src/text.rs`; store integration tests in
+    `crates/store/tests/conversation.rs` (`append_message_scrubs_a_nul_byte_
+    to_the_replacement_character` + control,
+    `insert_summary_if_newer_scrubs_a_nul_byte_to_the_replacement_character`),
+    `crates/store/tests/schedule.rs`
+    (`create_schedule_scrubs_a_nul_byte_in_the_payload_to_the_replacement_character`
+    + control), and `crates/store/tests/identity.rs`
+    (`a_subject_containing_nul_provisions_once_and_resolves_consistently` —
+    presents the same NUL-containing identity twice and requires the SAME
+    principal back, directly proving lookup/insert consistency); coordinator
+    integration test
+    `a_tool_result_containing_nul_is_persisted_with_a_replacement_character`
+    in `crates/coordinator/tests/context_window.rs` (the turn completes
+    normally, the tool row holds the real text with U+FFFD, not a synthetic
+    error). e2e was judged impractical (would need a channel adapter test
+    harness that can put a raw NUL byte on the wire) and not attempted.
+    Mutation-verified per call site (`append_message`'s and
+    `create_schedule`'s scrub calls each independently removed, each time
+    confirming the relevant test(s) fail for the right reason — the same
+    Postgres rejection errors above — then restored byte-identically,
+    `md5sum` matched before/after each time).
+
+### From M2d part 1 (Matrix), `docs/specs/2026-09-23-v2-m2d-matrix.md` §9
+22. A compromised adapter can send as the bot, and can read every room the
+    bot is in.
+23. One extra broker round-trip per inbound message for verification.
+24. After adapter downtime, backlog recovery is bounded by the **tighter**
+    of the last-20-events window and the 1h freshness window. In practice,
+    an outage longer than about 1h loses that period's backlog.
+25. The adapter's workload token is long-lived (the same as risk 15a).
+26. A message redacted between forwarding and fetch fails verification (a
+    safe false negative).
+27. Clock skew between the coordinator and the homeserver beyond 1h rejects
+    legitimate messages.
+28. Per-user RBAC requires an operator to link each mxid. Until then,
+    unlinked users share the anonymous principal and its grants and quota.
+29. **e2e-only:** `e2e/tests/matrix.rs` registers a fresh, uniquely-named
+    Matrix account and room on the long-lived dev cluster's Conduit every
+    run (per-run pid+millis suffix), and never deletes them. No collision
+    risk (names never repeat), but they accumulate on that homeserver's own
+    storage indefinitely between `cluster-up.sh` runs — cleared only when
+    the `conduit` pod itself restarts (`emptyDir` data volume,
+    `conduit.yaml`), same as every other piece of this e2e cluster's
+    accumulated state.
+30. **RESOLVED** (M2d part 1 follow-up review). `identity::resolve_or_provision_oidc`
+    (`crates/store/src/identity.rs`) had a first-provision race: two
+    concurrent deliveries for the same brand-new OIDC subject could both
+    miss the initial resolve and both attempt to provision, and the loser
+    hard-failed on a unique-constraint violation instead of resolving to
+    the winner's principal. Fixed by doing both the `user` and `identity`
+    inserts in one transaction and rolling the whole thing back on either
+    insert's unique-violation (in practice `"user".username`'s constraint
+    trips first, since `username` is deterministic from `(provider,
+    subject)`; `identity`'s own primary key is handled the same way as a
+    second line of defense), then re-resolving to the winner's row — never
+    leaving an orphan `user` row for the loser to clean up separately.
+    Covered by `crates/store/tests/identity.rs`
+    (`concurrent_first_deliveries_for_a_fresh_subject_resolve_to_the_same_principal`:
+    twenty rounds of two concurrent calls per round for a fresh subject,
+    asserting both return the SAME principal and exactly one `user` row and
+    one `identity` row exist; control: a sequential second call still
+    resolves to the same id).
+31. **RESOLVED** (M2d part 1 follow-up review, fix round 1). `inbound_seen`
+    (risk 22-29's table) had no pruning — every verified, deduped inbound
+    delivery left a row forever. `kubeclaw_store::inbound::prune_inbound_seen`
+    is now run hourly by `channel::run_inbound_pruner`, spawned from
+    `bin/kubeclaw-coordinator.rs` the same way `schedule::run_scheduler` is.
+    Retention is a fixed 7 days (`channel::INBOUND_SEEN_RETENTION`, not a
+    config knob) — comfortably above both Matrix's 1h freshness window
+    (risk 27; a stale event is already rejected by verification before it
+    would ever reach the dedupe gate) and any realistic adapter redelivery
+    window. Deletes in batches of `PRUNE_BATCH_SIZE` (5000) rows via
+    `ctid IN (SELECT ctid ... LIMIT $2)`, looping until a batch deletes
+    fewer than that, rather than one unbounded `DELETE` over a potentially
+    huge backlog; `crates/store/migrations/0016_inbound_seen_seen_at_idx.sql`
+    adds the `seen_at` index this scan needs (0015 only indexed the primary
+    key). Covered by `crates/store/tests/inbound.rs`
+    (`prune_deletes_a_row_older_than_the_window_and_keeps_a_fresh_one` +
+    `prune_with_a_zero_window_deletes_every_existing_row` +
+    `prune_batches_across_more_than_one_batch_size_and_keeps_a_fresh_row`,
+    which seeds `PRUNE_BATCH_SIZE + 1` rows via a bulk `generate_series`
+    insert to force at least two loop iterations); the pruner loop itself
+    follows `run_scheduler`'s already-tested panic/error-recovery shape
+    (never crashes the loop; pruned count logged at `debug`, errors and
+    panics at `error`, matching `run_scheduler`'s own failure logging)
+    rather than repeating that coverage for a second loop with an identical
+    structure.
+32. **Deferred.** There is no per-turn principal record — `authz_audit`
+    (`crates/policy/src/sql.rs`'s `SqlPolicyEngine`) is written only when
+    `authorize()` is actually called, i.e. on a tool call, so there is no
+    durable record of who sent a turn that never invoked a tool. Closing
+    this needs a schema change reachable from every channel's turn path,
+    i.e. a new audit feature of its own scope, not a follow-up fix.
+
+### From M2d part 2 (findings retention), `docs/specs/2026-09-24-v2-m2d-findings.md` F15
+33. Message storage grows without bound -- retention is deliberately
+    indefinite (F10: the retained output IS the finding). Upgrade path is
+    an `inbound_seen`-style TTL pruner (see risk 31's `prune_inbound_seen`
+    for the shape) if this ever needs bounding.
+34. In a shared conversation, a principal holding both `read_message` and
+    the producing tool's own grant can read another principal's full
+    output of that tool. Intended: a shared conversation is shared: any
+    principal authorized for both tools involved already saw the render-
+    capped version of the same content. `read_message` returns the same
+    generic error for a missing row, another conversation's row, and an
+    unauthorized tool row, but the unauthorized-tool-row path does a few
+    more DB round trips (looking up the producing tool, then its grant)
+    before reaching that error, so there is a theoretical timing
+    difference between the three; accepted because it isn't practically
+    observable through an LLM tool call.
+35. Ids older than the most recent 50 in a summary's retained set are named
+    only by count (`"(and K older)"`) in the framed line, though
+    `kubeclaw/read_message` can still read any of them directly by id --
+    only the line's own display is bounded, never the tool's own reach.
+
+### From M2d part 3 (CIDR-scoped egress), `docs/specs/2026-09-24-v2-m2d-egress.md` §5
+36. The approved CIDR lives in two operator-managed places, the catalog and
+    `broker-egress`. They compose by intersection, so a mismatch fails
+    closed, but keeping them aligned is the operator's job. The broker logs
+    each accepted range at startup to make the comparison possible.
+37. An approved range is reachable by any principal granted the entry, not
+    by one named tool. The grant is the unit of authorization, as everywhere
+    else in the system.
+38. HTTP only. This is not a port scanner, and it cannot probe non-HTTP
+    services.
+39. A range containing a cluster node's own address cannot be reached, even when
+    approved. Under Cilium (and CNIs with the same identity model) a node's
+    own IP carries the `reserved:host` identity, which outranks any
+    CIDR-derived identity, so a NetworkPolicy `ipBlock` never matches traffic
+    to it. An operator who approves a range that happens to contain their
+    nodes' addresses will find those addresses silently unreachable while the
+    rest of the range works. This was found while building the e2e (from
+    inside the broker pod, a bridge address in the approved range was
+    reachable while the node's own address was not). It fails closed, so it is
+    a usability trap rather than a hole. The CNI-side remedy, Cilium's
+    `policy-cidr-match-mode=nodes`, is deliberately NOT used here: it changes
+    what every CIDR policy in the cluster means.
+40. An operator can still declare cluster ranges incorrectly. A wrong
+    `KUBECLAW_INTERNAL_RANGES` narrows the protection; the e2e proves the
+    deny-list against a real in-cluster address (the cluster's own Postgres
+    ClusterIP) to catch the common case, but it cannot prove the operator's
+    own value is complete.
+
+### From registry cycle 1, `docs/specs/2026-09-24-v2-registry-manifests.md` §6
+41. Cycle 1 alone is not usable in production; addressed by not merging to
+    `v2` until cycle 2 lands (see §5g) (resolved: both cycles merged to
+    `v2` together).
+42. `PUT` can widen an existing tool's credentials with the same grant that
+    registers one; mitigated by an old/new credential-set log line on
+    update.
+43. **Catalog drift:** a registered manifest can reference a credential id
+    that a later catalog edit removes. The coordinator warns at startup
+    (never refuses to start); the tool's broker call is refused. The
+    startup warning path is compile-checked only — no runtime test drives
+    a drifted restart, accepted as disproportionate for a warn-only path.
+44. The e2e database still relaxes `tool_manifest`'s image CHECK for
+    locally built `:e2e` images, confined to the throwaway e2e database;
+    the admin API never accepts them (proven in the registry e2e).
+45. A capability's `endpoint` is not validated at registration; its reach
+    rests entirely on the coordinator-egress NetworkPolicy (selector
+    `kubeclaw.io/role: capability`) — editing that policy widens what
+    `admin:capabilities` can point at.
+46. A channel manifest `PUT` changes `credential_mode`/`verification` for
+    every existing instance of that type on the next turn; logged as an
+    old/new "security posture changed" line, same grant (`admin:channels`).
+
+### From registry cycle 2, `docs/specs/2026-09-25-v2-registry-authz.md` §6
+47. **Link-then-grow (A15).** Dominance (A10) is checked only at the
+    moment a link or password is set. If a sufficiently privileged admin
+    later widens the target's grants, whoever controls the linked channel
+    identity or knows the password gains them too. Every widening is
+    itself guarded (A9) and audited.
+48. **Credential rotation as impersonation surface (A15).**
+    `admin:channel_instances` rotating an instance's credential lets the
+    rotator run its own adapter and impersonate that channel's users;
+    bounded by the instance's ceiling, the same shape as architecture §9
+    risk 2.
+49. **No user disable or delete (A16, A22).** `user.status` is enforced
+    only for schedules today, so a disable verb would enforce nothing on
+    local login, OIDC, or channel resolution unless those paths also
+    changed, which this cycle does not do. Removing bindings is the
+    available revocation mechanism.
+    **PARTIALLY RESOLVED (S3-T2).** Local group membership management now
+    exists (`POST/GET/DELETE /admin/groups`, `PUT/DELETE .../members/
+    :username`, grant `admin:groups` — see "From group administration,
+    S3-T2" below for the one residual risk it introduces) — the "no user
+    disable" half of A22 is unchanged, still tracked here.
+    **RESOLVED (S3-T4).** `"user".status` is now enforced on every
+    authentication and authorization path, not just schedules: the SQL
+    `PolicyEngine::authorize` chokepoint denies every decision for a
+    disabled principal unconditionally (tool/capability/hook/admin-route/
+    channel-access checks all route through it with no per-caller change);
+    local login and the admin OIDC authenticator both refuse a disabled
+    account with the same generic failure a wrong password gets (no
+    enumeration oracle); an admin session already issued to a
+    since-disabled principal is rejected on its next use; a channel turn
+    for a disabled principal is refused with the same "not permitted" text
+    `QuotaDecision::AnonymousDenied` uses, before the LLM is ever called.
+    `POST /admin/users/{username}/disable|enable` (grant `admin:users`)
+    add the verb itself — escalation-guarded (A10, self-disable refused,
+    last-active-`admin:*`-holder lockout mirroring A14), idempotent — and
+    `kubeclaw-admin user disable|enable`. See "From user disable/enable,
+    S3-T4" below for the one accepted residual risk this introduces.
+50. **Anonymous quota administration gap.** Anonymous identities on a
+    channel have no quota administration yet, so they are refused ("not
+    permitted: this identity has no access on this channel",
+    `QuotaDecision::AnonymousDenied`, fail-closed); anonymous conversation
+    in production needs a future quota-admin surface — next-milestone
+    candidate.
+    **RESOLVED (S3-T1).** `PUT|GET|DELETE /admin/quota`
+    (`crates/coordinator/src/admin/quota_routes.rs`, grant `admin:quota`)
+    and `kubeclaw-admin quota set|list|delete` let an operator provision a
+    `quota_bucket` row for any subject, including the anonymous principal
+    (`--user anonymous`, resolved through the same `"user"` table lookup as
+    any other username — `0010_anonymous_principal.sql`'s real row, no
+    special-casing needed). Once a bucket exists for it,
+    `check_and_consume` allows the anonymous principal instead of
+    fail-closed-denying it; deleting that bucket returns it to denied. See
+    risk 69 for the corresponding accepted risk on the named-principal
+    side.
+51. **`revoke_self` cross-session cancellation.** The post-attach
+    credential re-check can spuriously cancel a second session that also
+    holds the same stale (rotated-away) credential — acceptable, that
+    credential is revoked anyway.
+52. **In-flight frame after cancellation.** One frame already in flight
+    when a session is cancelled (rotation/instance delete) may still be
+    delivered.
+53. **`AdminJson` pre-auth body parse.** `AdminJson` parses the request
+    body before authentication (generic 400, never echoes input, logs
+    only the rejection kind), so an unauthenticated caller can distinguish
+    malformed-JSON from auth failure.
+54. **`catalog_drift` credential id logging.** `catalog_drift` logs
+    `credential_id` with `%` Display (not injectable: only ids matching
+    an operator-registered catalog row reach it).
+55. **Harness debt.** e2e `run_admin_cli` and kubectl helpers have no
+    timeout bound.
+
+### From M2e piece A, `docs/specs/2026-09-24-v2-m2e-tunnel.md` §5
+56. A tunnel is uninspectable by design — a compromised local-credential
+    adapter can send anything to its approved destination; bounded only by
+    the destination allow-list, the idle timeout, and the concurrency cap.
+57. Bytes and duration are the only audit once a tunnel is open.
+58. An open tunnel outlives its own token — revocation requires
+    signing-key rotation plus adapter restart (same shape as risk 15a/25).
+59. The idle timeout may cut an intentionally idle long-lived connection.
+60. A hostile OPERATOR is not defended against — the admin route requires
+    an authenticated admin session, and the same operator writes the
+    catalog and the deny-list. What this milestone closes is a tool
+    manifest or a coordinator code path obtaining a tunnel, not operator
+    misuse.
+61. Tunnel tokens need a live coordinator — the one workload token type
+    that cannot be minted offline (unlike every other, via
+    mint-workload-token).
+62. **RESOLVED** at merge (was spec risk 7, "rule (i) depends on a
+    registry with no production write path"): the registry milestone
+    (merged to `v2` at `2153ffb`, ahead of this one) gives tool/capability
+    registration a real production write path, so Task 5's registration
+    gate now holds in production, not only against e2e-seeded rows.
+63. Idle timeout (default 300s) and per-entry concurrency cap (fixed at 8)
+    are implementation choices this plan made, not spec-pinned numbers
+    (Spec deltas #5) — the idle timeout is operator-overridable
+    (`KUBECLAW_TUNNEL_IDLE_TIMEOUT_SECS`), the concurrency cap is not.
+
+Worth keeping in view, beyond the numbered risks above (from the final
+whole-branch review):
+- The tunnel byte counters (`bytes_sent`/`bytes_received` on the close
+  audit line) count only bytes actually forwarded, exact — a failed
+  forwarding write no longer inflates the count (fixed in the pre-merge
+  follow-up batch; upgrades spec §5's original "approximate" framing).
+- `reference/channel-local`'s TEST-NET-2 connect-timeout smoke test is
+  `#[ignore]` — environment-dependent (it dials a non-routable TEST-NET-2
+  address and asserts a connect timeout, which some sandboxed or
+  proxy-wrapped networks short-circuit); it is not part of the default
+  `cargo test` run and must be run explicitly
+  (`cargo test -p tcp-echo -- --ignored`) when validating that path.
+- `principal=anonymous` appears on a `tunnel_audit` line for an invalid- or
+  wrong-type token at CONNECT time — expected, not a gap: no claims are
+  available before the token verifies, so there is no `sub` to log yet.
+- A catalog change — including adding or removing a `Tunnel` entry — needs
+  a broker restart; there is no hot reload, same as every other catalog
+  edit.
+- The e2e Postgres Service's `clusterIP` is pinned at `10.100.200.10` and
+  immutable once set by Kubernetes; re-pinning it requires deleting and
+  recreating the Service object, not editing it in place.
+
+### From M2e piece B, `docs/specs/2026-09-26-v2-m2e-allowed-entries.md` §5
+64. Offline CLI bypass: a keyring holder can still mint any channel token
+    via `mint-workload-token`, bypassing `allowed_entries` entirely.
+    Mitigation is procedural (help text, B11) — the keyring file is
+    already the trust boundary (risk 61 and tunnel spec risk 5/PROJECT-
+    STATE risk 60 make the same point about a different surface).
+65. No revocation on narrowing `allowed_entries` (B12) — an already-minted
+    token remains valid until its TTL expires (≤24h), same shape as risk
+    58's "an open tunnel outlives its own token."
+66. `entries` omitted defaults to the WHOLE allow-list (B8) — an operator
+    minting for one workload gets everything the channel type is allowed,
+    not just what that one workload needs. A future per-instance
+    allow-list (spec non-goal) would close this; not built here.
+
+### From the IRC channel, docs/specs/2026-09-26-v2-irc-channel.md §4
+67. **No automatic token re-mint for the IRC channel (I15).** A reconnect
+    after the tunnel token expires (≤24h) fails until an operator re-mints;
+    the adapter logs a distinct, actionable line (`tunnel token rejected —
+    re-mint with kubeclaw-admin channel-token mint`) rather than retrying
+    silently. Same shape as risk 61 (tunnel tokens need a live coordinator)
+    — automatic re-minting needs an in-cluster admin credential, a
+    cross-channel gap this milestone does not close.
+68. **IRC sender identity is server-asserted, not cryptographic (I6).** The
+    coordinator trusts the adapter's SASL `account` IRCv3 tag
+    (`verification: none`); a compromised adapter or IRC server can assert
+    any account. Same risk class as risk 13 (verification is a per-scheme
+    field, not every scheme is cryptographically checkable). **Bounded
+    since D4** (`docs/specs/2026-09-29-v2-unverified-ceiling.md`):
+    whatever identity is impersonated is capped by role
+    `unverified-ceiling`, which is empty by default — the blast radius of
+    a forged SASL account is no longer "whatever the channel's own
+    ceiling grants," only "whatever an operator has deliberately widened
+    into `unverified-ceiling`."
+
+### From quota administration, S3-T1 (gap closure)
+69. **Named principals stay unmetered unless a bucket is provisioned
+    (by design).** `check_and_consume`'s existing ponytail (a missing
+    bucket for a named principal or channel instance means unrestricted,
+    not fail-closed) is unchanged by the new admin surface — provisioning
+    is opt-in per subject, there is still no bucket-provisioning hook on
+    user creation. The accepted mitigation is the same lever risk 50's
+    resolution describes for anonymous: a `channel_instance`-keyed bucket
+    bounds *every* principal on that channel independent of any
+    per-principal bucket, so an operator who wants an install-wide ceiling
+    sets one bucket per channel instance rather than one per user.
+
+### From group administration, S3-T2 (gap closure)
+
+70. **`delete_group` does not lock out a concurrent group-bind.** A role
+    can be bound to a group (`rbac::create_binding`, locked on
+    `role:<role_name>`) in the gap between `delete_group`'s own
+    "no bound roles" check and its `DELETE`, since the two take different
+    advisory-lock keys and `role_binding.subject_id` carries no foreign
+    key (0002_rbac.sql: referential integrity across subject kinds is an
+    application concern). Narrows an already-existing design tradeoff
+    rather than introducing a new one; upgrade path in
+    `kubeclaw_store::identity::delete_group`'s own doc comment.
+
+    (A prior draft of this section also carried a risk noting that
+    removing a group member was not dominance-guarded. Controller ruling:
+    that was a bug in this task's own brief, not an accepted risk — the
+    brief's cited precedent, `binding_routes.rs`'s `DELETE /admin/
+    bindings`, IS dominance-guarded, and the same "an actor who does not
+    dominate the role could otherwise strip a rival admin's access"
+    argument applies identically to group membership. `DELETE /admin/
+    groups/{name}/members/{username}` now carries the same escalation
+    guard as `PUT`, mirroring `add_member`'s lock discipline exactly —
+    see `kubeclaw_store::identity::remove_member`'s doc comment. No risk
+    remains from this; removed rather than left stale.)
+
+### From the audit read surface, S3-T3 (gap closure)
+
+`GET /admin/audit/authz` (grant `admin:audit`, covered by the bootstrap
+`admin:*` wildcard with no per-kind matcher code -- verified end to end)
+and `kubeclaw-admin audit authz` now read back the `authz_audit` rows
+`SqlPolicyEngine::authorize` has always written (audit finding N3):
+filters on `user` (resolved to a principal, 404 if unknown), `verdict`,
+`resource` (exact match) and `since` (RFC3339, inclusive lower bound),
+newest-first, keyset-paginated (`limit`, opaque `cursor`; answers `{items, next_cursor}`, no offset). Read-only, so
+no escalation guard -- but it IS gated behind its own admin grant, same as
+every other `admin:*` route, since a read here exposes other principals'
+activity, unlike a config-only list route.
+
+Worth knowing, not a risk: `require_admin_grant`'s own grant check is
+itself an `authorize()` call, so every `GET /admin/audit/authz` request
+writes one `resource = "admin:audit"` row before it reads anything back --
+the audit surface observes itself. This is not new to this task (every
+existing admin route already does the same thing); it just becomes visible
+here because this is the first route that reads `authz_audit` back.
+
+77. **No new index for `verdict`/`resource`/`since` filters.** `principal`
+    alone is covered by the existing `authz_audit_principal_idx`, and
+    `id DESC` ordering/pagination is PK-backed; a bare `verdict`,
+    `resource` or `since` filter with none of those still scans the whole
+    table. Accepted for now: this is an admin-only, low-volume, ad-hoc
+    query surface over a table gap audit N3 itself frames as "modest" for
+    a single install. Add a composite index (e.g. `(verdict, id)` /
+    `(resource, id)`) if that assumption stops holding.
+
+### From user disable/enable, S3-T4 (gap closure)
+
+`"user".status` (risk 49) is now enforced everywhere `authorize()` is --
+`SqlPolicyEngine::authorize` denies unconditionally for a disabled or
+nonexistent principal, before any grant is even loaded, so every caller
+(tool/capability/hook invocation, `require_admin_grant`, channel-access
+checks) fails closed with no per-caller change. `effective_grants` is
+DELIBERATELY left unfiltered by status (see its own doc comment in
+`crates/policy/src/sql.rs`): the admin surface's escalation guards
+(`set_password_route`, `/admin/identities` link/unlink, role/binding/group
+routes, and this task's own disable/enable routes) call it directly to
+reason about a target's NOMINAL grants regardless of current status --
+zeroing it would make every one of those guards trivially pass against a
+disabled target, which is exactly backwards for `/admin/users/:username/
+enable`: a narrow admin re-enabling a disabled superadmin must still fail
+dominance. Local login and the admin OIDC authenticator both refuse a
+disabled account (same generic failure a wrong password/an unresolvable
+credential already gets -- no new enumeration oracle); an admin session
+already issued to a since-disabled principal dies on its next use
+(`authenticated_principal` checks status on every lookup, not a
+session-sweep on disable), and re-`enable`ing the same principal does NOT
+resurrect that pre-disable session (fix round 2, code-quality review):
+`"user".status_changed_at` (migration `0022_user_status_changed_at.sql`)
+is stamped in the same `UPDATE` as every status transition, disable or
+enable either way, and `authenticated_principal` refuses any session
+whose own `issued_at` predates it -- DB-anchored rather than an in-memory
+`SessionStore` sweep, because a sweep would only ever reach whichever
+coordinator replica served the disable request, not every replica holding
+a copy of that session once more than one exists. `issued_at` itself is
+also read from Postgres's own `now()` at login time (fix round 3,
+code-quality review), not the coordinator process's wall clock -- both
+sides of the `issued_at >= status_changed_at` comparison are the SAME
+clock domain, so the comparison needs no skew margin and cannot be
+defeated by coordinator/database clock drift (a real risk on a topology
+where they run on different hosts). A channel turn for a
+disabled principal is
+refused before the LLM is ever called, with the same "not permitted" text
+`QuotaDecision::AnonymousDenied` renders (`turn::PrincipalDisabled`).
+`POST /admin/users/{username}/disable|enable` (grant `admin:users`):
+self-action refused (409), A10 dominance-guarded (403) against the
+target's real grants, idempotent (204 whether or not the target's status
+actually changed), and refuses (409) disabling the last
+ACTIVE user directly holding `(admin, admin:*)` (mirrors A14's binding-
+route lockout). `kubeclaw-admin user disable|enable`.
+
+78. **The last-active-admin lockout guard is unreachable through a single,
+    honest, sequential HTTP request.** Guard (a) (self-action refused) and
+    guard (b) (A10 dominance, which for an `admin:*`-holding target can
+    only be satisfied by an actor who ALSO holds `admin:*`, per
+    `kubeclaw_policy`'s `SUPERUSER` containment rule) together mean that
+    whenever a route call legitimately reaches `rbac::set_user_status`'s
+    lockout check, the actor is necessarily a DIFFERENT, still-active
+    `admin:*` holder -- so "at least one other active holder remains" is
+    always true. The guard is not dead code: it protects a direct
+    store-level caller (a future migration or bootstrap script bypassing
+    the route's dominance precondition) and closes a genuine race between
+    two DIFFERENT `admin:*` holders disabling each other at once (their
+    per-target `user:<username>` advisory locks don't serialize against
+    each other; `set_user_status` takes a second, fixed
+    `admin-lockout-guard` lock specifically to close this). Tested directly
+    at the store layer (`crates/coordinator/tests/admin_user_disable.rs`'s
+    `set_user_status_refuses_disabling_the_last_active_admin_holder`), not
+    provable through the HTTP route without an actual concurrent race.
+    Accepted: a route-level integration test would need genuine
+    thread-level synchronization to hit the race window deterministically,
+    disproportionate to what this defense-in-depth guard is protecting
+    against.
+79. **In-flight turns are not retroactively killed.** A turn already past
+    `run_turn_body`'s disabled-principal check (S3-T4's own chokepoint)
+    when a concurrent disable commits runs to completion for that one
+    turn -- the model can still produce a text-only reply. Any further
+    TOOL call inside that same turn IS caught (`run_one_tool_call`'s
+    step-9 re-authorize goes through the same gated `authorize()`), and
+    the principal's NEXT turn is refused outright. Same shape as the
+    pre-existing "revoked grant mid-conversation" risk `turn/mod.rs`'s own
+    step-9 comment already accepts; not a new risk category, just this
+    task's instance of it. A narrower instance of the identical shape lives
+    one layer further down the stack too (code-quality review, fix round
+    1): `SqlPolicyEngine::authorize`'s status read (`sql.rs`'s early-return
+    check) and its grant load (`effective_grants`, a separate query moments
+    later) are not in one transaction or snapshot, so a disable committing
+    in the gap between them could let that ONE `authorize()` call use a
+    status value that is at most microseconds stale -- bounded to a single
+    call, since the next one re-reads it fresh.
+
+### From the production install path, `docs/specs/2026-09-27-v2-install.md` §5
+
+71. **A compromised broker can use DNS as an exfiltration channel (R1).**
+    The broker can now resolve arbitrary external names via `broker-dns`.
+    A compromised broker already holds every secret (architecture spec §9 risk 1's class), so
+    this adds no new capability of consequence. T0-T3 are unchanged —
+    still on restricted-dns, still with no forward.
+72. **Catalog/policy/deny-list drift (R2).** `broker-catalog`,
+    `broker-egress`, and `KUBECLAW_INTERNAL_RANGES` must be kept in sync
+    by hand (same three-way coupling risk 36 already names). An omission
+    fails closed but is hard to debug. `docs/INSTALL.md` documents the
+    procedure; generating the policy from the catalog is future work.
+73. **Bootstrap remains manual CLI (R3).** `init-keyring`,
+    `kubeclaw-store seed`, `channel-token mint` are documented operator
+    steps, not automated — spec §8 forbids a default admin credential,
+    and automating the seed needs its own secret-delivery design this
+    milestone did not build.
+74. **Pinned ClusterIPs must fall inside the cluster's Service CIDR
+    (R4).** `restricted-dns` (`10.96.0.53`), `broker-dns` (`10.96.0.54`).
+    `docs/INSTALL.md` §3 documents the patch point for a cluster whose
+    CIDR differs.
+75. **The production overlay is never rolled out in CI (R5).** No CI
+    cluster exists (risk 16) to roll it out against; it is validated by
+    render (`e2e/tests/install_render.rs`'s unit-level assertions) and a
+    live server-side dry-run, never a real `kubectl apply` to a running
+    production-shaped cluster. e2e rolls out the same `deploy/base` with
+    a two-line diff from production (image refs, the Corefile's
+    `forward` upstream) as the closest available substitute.
+76. **RESOLVED** (gap-closure follow-up, branch `gap/install`).
+    `restricted-dns` has no egress NetworkPolicy of its own (found
+    during this review, not fixed here). Every `NetworkPolicy` in
+    `deploy/base/networkpolicy.yaml` that names `app: restricted-dns` does
+    so only as a destination in some other pod's egress rule
+    (`kubeclaw-workload-egress`, `coordinator-egress`) — no policy's
+    `podSelector` selects `restricted-dns` itself. Kubernetes' "no
+    matching NetworkPolicy means allow" semantics therefore leave
+    `restricted-dns`'s own egress completely unrestricted — the same shape
+    `deploy/base/networkpolicy.yaml`'s own `postgres-egress` policy
+    comment ("Final-review Fix C") already names and closed for
+    `postgres` in this same file, but `restricted-dns` was never given the
+    equivalent policy. `restricted-dns` needs egress only to the apiserver for its
+    `kubernetes` plugin (the same `ipBlock`/`CiliumNetworkPolicy` pairing
+    `coordinator-egress`/`coordinator-egress-apiserver` and
+    `broker-dns-egress`/`broker-dns-egress-apiserver` already use) — this
+    is accepted as an open item, not closed by this milestone.
+    Closed by adding `NetworkPolicy/restricted-dns-egress` +
+    `CiliumNetworkPolicy/restricted-dns-egress-apiserver`
+    (`deploy/base/restricted-dns.yaml`), scoped to the apiserver only (no
+    DNS/port-53 clause — `restricted-dns` forwards nothing). Guarded by a
+    new general assertion, `e2e/tests/install_render.rs`'s
+    `every_workload_is_selected_by_an_egress_networkpolicy`, which renders
+    both `deploy/overlays/production` and `e2e/manifests` and fails if
+    *any* Deployment/Job pod template is unselected by an Egress
+    NetworkPolicy (mutation-checked: deleting the new policy makes it
+    fail with exactly this pod). Three e2e-only fixture Deployments
+    (`echo-upstream`, `fake-llm`, `fake-public-dns` — off-cluster stand-ins
+    with no `kubeclaw.io/*` labels, never part of the trust-tier model)
+    are explicitly exempted in that test and were not touched.
+
+### From the attachments gap-closure milestone, F1 follow-up (att-f1-brief.md)
+
+Pre-merge follow-up on `gap/attachments`: the coordinator's three listeners
+(gRPC :9000, admin REST :9002, blob upload :9001) had no per-connection read
+timeout and no concurrency cap (Task 2 quality review finding) — a client
+trickling bytes could hold a connection indefinitely, and N concurrent blob
+uploads cost up to N × 5 MiB with nothing bounding N.
+
+Limits added, and where:
+- `crates/coordinator/src/blob.rs`: `BlobState::request_timeout` (default
+  `DEFAULT_REQUEST_TIMEOUT` = 120s, sized for a full 5 MiB upload on a slow
+  link) and `BlobState::max_concurrent_uploads` (default
+  `DEFAULT_MAX_CONCURRENT_UPLOADS` = 16, i.e. ≤80 MiB buffered at once) —
+  both `BlobState` fields with production consts as defaults, overridable via
+  `with_request_timeout`/`with_max_concurrent_uploads` (tests only). Over the
+  concurrency limit is refused immediately (503), never queued.
+- `crates/coordinator/src/admin/mod.rs`: `AdminState::request_timeout`
+  (default `DEFAULT_REQUEST_TIMEOUT` = 30s), same "state field with a
+  production-const default, test-only builder override" shape. No
+  concurrency cap (admin traffic is low-rate, operator-only, per the
+  controller design decision).
+- `crates/coordinator/src/bin/kubeclaw-coordinator.rs`: `HEADER_READ_TIMEOUT`
+  (10s, shared by the admin and blob listeners via
+  `kubeclaw_coordinator::net::serve_with_header_timeout`, which bypasses
+  `axum::serve` to reach hyper's HTTP/1 `header_read_timeout` and guard
+  against a slowloris client trickling the request line/headers themselves —
+  a whole-request timeout never sees that, since it only starts once hyper
+  has assembled a complete `Request`); `GRPC_HTTP2_KEEPALIVE_INTERVAL` (30s),
+  `GRPC_HTTP2_KEEPALIVE_TIMEOUT` (20s), `GRPC_TCP_KEEPALIVE` (60s) for the
+  gRPC listener.
+- The gRPC `ChannelService` (:9000) deliberately gets NO whole-request
+  timeout: channels hold long-lived bidirectional streams
+  (`ChannelService::Register` sessions), and tonic's `Server::timeout()`
+  applies to those streams too — it would silently end every live channel
+  session at that duration. HTTP2/TCP keepalive is the substitute: it reaps
+  a dead/stalled peer without touching a healthy long-lived stream.
+
+80. **A gRPC channel stream can still idle forever** even with keepalive
+    configured. Keepalive only reaps a peer that stops *acknowledging pings*
+    (dead connection, dropped network path); it does nothing for a peer
+    that's still connected and answering pings but simply never advances its
+    own session. Accepted: the alternative (a whole-request timeout) was
+    rejected outright for killing every channel session at that duration,
+    and there is no tonic-level "session has been idle N seconds with no
+    application traffic" primitive to fall back to instead.
+
+### From the attachments milestone, `docs/specs/2026-09-27-v2-attachments.md` §7
+
+81. **Postgres as blob store (R1).** Large binaries in `bytea` grow WAL and
+    backups. Mitigated by the 5 MiB ceiling and the image/audio-only mime
+    allow-list. Upgrade path: swap in object storage behind the same
+    `POST /v1/blobs` API.
+82. **Channel-declared mime is not sniffed (R2).** A channel can label bytes
+    wrongly; the consumers (Anthropic's API, the MCP capability) reject
+    malformed content themselves. Same trust boundary T1 already has for text.
+83. **RESOLVED.** `/workspace` materialisation for tool Jobs is now
+    built (`docs/specs/2026-09-30-v2-tool-attachments.md`): a
+    coordinator-owned init container pushes the current turn's owned
+    attachments over the same `Api::attach` primitive that feeds the
+    main container's stdin, gated on the existing `needs_workspace`
+    manifest flag, with no NetworkPolicy change. See risks 98-100 below
+    for what it accepts.
+84. **No upload quota (R4).** Uploads are size-capped, not quota-metered. A
+    misbehaving authenticated channel can fill the `blob` table until the
+    orphan sweep reclaims it an hour later.
+85. **Blob retention tracks message history, not "with the conversation" (R5).**
+    No code path deletes a `conversation` today, so a referenced blob lives
+    exactly as long as its message history does. If conversation-delete ever
+    lands, the `message` cascade frees the reference and the sweep reclaims
+    the bytes.
+86. **Several attachments can exceed the hook payload ceiling together (R6).**
+    One 5 MiB attachment fits `MAX_INLINE_CONTENT_BYTES` with headroom to
+    spare, but several on one message can still exceed it combined —
+    `on_attachment` then fails closed with a clear error; the user can resend
+    fewer.
+
+### From D5 (gap-closure, audit finding N4): OIDC group claims
+
+87. **RESOLVED.** `reference/channel-web` used to hardcode `scope=openid` in
+    its `/authorize` redirect with no config knob at all
+    (`build_authorize_url`, `main.rs`) — no spec-compliant IdP ever put a
+    `groups` claim in the resulting ID token, so the coordinator's
+    group-based RBAC sync (`kubeclaw_store::identity::reconcile_groups`,
+    unconditionally run on every verified `oidc_jwt` turn since M2c) could
+    never receive one in production, from any IdP, regardless of how many
+    groups an admin bound roles to. Fixed by a new `KUBECLAW_OIDC_SCOPES`
+    env var (space-separated, defaults to `"openid"` alone — backward
+    compatible, no group claim requested unless a deployer opts in;
+    refuses to start if set without `openid` in it). `e2e/manifests/
+    channel-web.yaml` now sets it to `"openid groups email profile"`,
+    proved end to end by `e2e/tests/identity.rs`'s
+    `an_oidc_logins_groups_claim_gates_a_tool_via_a_group_bound_role`
+    (compile-checked only, per this repo's e2e convention — not run by the
+    implementer). See risk 10 above: this does not change the "stale grant
+    until next login" shape, it only makes the claim reach the coordinator
+    at all.
+
+### From the unverified-ceiling gap closure, D4 (`docs/specs/2026-09-29-v2-unverified-ceiling.md`)
+
+88. **A bound role wider than `unverified-ceiling` sits in the database
+    looking wider than it acts (R1).** `GET /admin/bindings` shows the
+    full bound role; only `authorize()`'s effective decision (and the
+    distinct U6 audit reason) reveals the narrowing. Mitigated by
+    `POST /admin/bindings`'s `warnings` field (U5) at bind time and the
+    distinct `authz_audit` reason at decision time.
+89. **One install-wide cap for every unverified channel type (R2).**
+    `unverified-ceiling` is global, not per-channel-type — an install
+    running both IRC and a second, less-trusted unverified adapter cannot
+    give them different restricted ceilings. Per-type caps are future
+    work if that distinction becomes needed.
+90. **Existing installs get empty ceilings on unverified channels when
+    they upgrade (R3).** Intentional (fail closed, U3) — migration
+    `0023` seeds `unverified-ceiling` empty regardless of what an
+    upgrading install's unverified channels were doing before. An
+    operator must explicitly widen it post-upgrade (`docs/INSTALL.md`);
+    until then, every unverified channel's effective ceiling is nothing.
+91. **ACCEPTED, added 2026-09-30 (gate-4 fix, U9).** A schedule's own
+    fire-time re-authorization (`fire_one`, `crates/coordinator/src/
+    schedule/mod.rs`) is exempt from the unverified-ceiling cap: the
+    exemption fires only for a literal `schedule:<uuid>` resource backed
+    by an exact, non-wildcard grant on the raw channel ceiling
+    (`is_schedule_self_resource` + `has_exact_grant`,
+    `crates/policy/src/sql.rs`) — the one shape `grant_schedule_invoke`
+    ever writes, to exactly the schedule's own creating principal and
+    channel. Schedule creation (`tool:kubeclaw/schedule_turn`) and every
+    tool/capability call inside a fired turn stay fully capped. Accepted
+    because a schedule id is a UUID chosen at creation time and so can
+    never be pre-named in `unverified-ceiling` (U8(b)'s widening step is
+    impossible for it); without the exemption, every scheduled/
+    originated turn on every unverified channel was denied
+    unconditionally, which is worse than the narrow exception. See U9 in
+    `docs/specs/2026-09-29-v2-unverified-ceiling.md` for the full
+    reasoning and `.superpowers/sdd/gap-closure/gate4-debug-report.md`
+    for the evidence that surfaced it.
+
+### From the 2026-09-27 gap-closure audit, record-only items
+
+97. **The channel verification scheme is a closed enum, not an open
+    extension point.** `channel_manifest.verification` is
+    `CHECK (verification IN ('none','oidc_jwt','matrix_event'))`
+    (`crates/store/migrations/0014_channel_verification.sql`), dispatched
+    by an exhaustive `match` in `crates/coordinator/src/channel/mod.rs`.
+    A third party can ship a channel adapter today under
+    `verification: 'none'` (now bounded by the D4 unverified-ceiling,
+    risks 88-91 above, `docs/specs/2026-09-29-v2-unverified-ceiling.md`),
+    but a genuinely new cryptographically-verified scheme (e.g. an
+    HMAC-signing provider that is neither OIDC nor Matrix) needs a
+    coordinator code change plus a migration, not just a new adapter
+    image. "Pluggable" (architecture spec locked decision, §2) holds for
+    the trust-none case only. Accepted: the closed enum is what makes
+    each scheme's verification code auditable in one place rather than
+    adapter-supplied; widen it if and when a second real scheme is
+    needed. **RESOLVED 2026-10-01** for the shared-secret webhook family
+    (`docs/specs/2026-10-01-v2-signed-webhook.md`, `signed_webhook`
+    verification) — Slack/GitHub/Stripe-style vendors need a manifest, not
+    a coordinator code change. The residual half of this risk (a genuinely
+    new, non-HMAC-shaped cryptographic scheme still needs a coordinator
+    code change) stays open by design.
+
+### From the broker WebSocket milestone, docs/specs/2026-09-30-v2-broker-websocket.md §4
+
+92. **Token checked once, at the handshake (W4).** A WS pipe outlives its
+    token's later expiry or revocation -- mirrors risks 58/59 for the
+    identical reason (no clean point to re-check inside a byte-opaque
+    relay without moving toward frame-awareness).
+93. **Host-only (W3).** Range and Tunnel entries cannot opt into a
+    WebSocket upgrade even if an operator wanted one. Extend later if a
+    consumer needs it.
+94. **No maximum pipe lifetime (W4).** Only an idle timeout and a
+    per-entry concurrency cap bound it. Neither the upstream TCP dial
+    (`websocket::dial_upstream`) nor the HTTP/1 handshake that follows it
+    carries its own connect/handshake timeout -- matching the existing
+    CONNECT-tunnel precedent (`connect::handle`'s own `TcpStream::connect`
+    is equally bare): the idle timeout applies to the pipe once it is
+    open, and is what bounds a stalled dial or handshake in practice, not
+    a dedicated deadline on either step.
+95. **Frames/extensions never inspected once the pipe is open.**
+    Network-layer opaque egress, same class as the Tunnel's own byte
+    opacity; bounded by the destination allow-list, idle timeout, and
+    concurrency cap, not content inspection.
+96. **Handshake header size/count bounded only by the broker listener's
+    shared hyper 1.11 HTTP/1 defaults** (100 headers,
+    ~408 KiB read-buffer ceiling), not a WS-specific cap (W17).
+
+**Note — address policy is stricter than the HTTP path on a mixed DNS
+answer.** A WS upgrade on a `Host` entry resolves under the same
+deny-list and `.svc.cluster.local` exemption as that entry's ordinary
+HTTP requests (`dns_filter::is_cluster_local_exempt`, reused by both
+paths) -- but `connect::resolve_and_check` (the WS path's resolver, reused
+from the Tunnel) refuses the *whole* resolution if any address in a mixed
+DNS answer is denied or non-IPv4, where `dns_filter::FilteringResolver`
+(the ordinary HTTP path, via `reqwest`) keeps the surviving addresses and
+denies only the bad ones. Both are fail-closed; the WS path is simply the
+stricter of the two on this one edge case, which can only narrow what a
+WS-opted entry reaches relative to its own HTTP traffic, never widen it.
+
+**Note — W15 `proxy_handler` hardening is a behavior change for every
+Host entry, not just websocket-opted ones.** An upstream `101 Switching
+Protocols` reply on the plain HTTP path (`proxy_handler`) now becomes an
+opaque `502`, and the RFC 9110 hop-by-hop header set plus
+`Sec-WebSocket-*` are stripped from both the request and response legs,
+for every `Host` entry regardless of its `websocket` field. This closes a
+pre-existing latent gap (no upstream replied `101` there before this
+milestone, so it never fired in production) rather than only guarding the
+new branch.
+
+**Note — WS dialer crypto-provider fallback.**
+`websocket::production_client_config` (and its test-only sibling) builds
+its `rustls::ClientConfig` from whatever `CryptoProvider` is already
+installed as the process default, if one is, falling back to a fresh
+`ring` provider only if none is (`client_config_from_roots`) -- avoids a
+startup panic from calling `rustls::ClientConfig::builder()` directly in
+a workspace that links both `ring` and `aws-lc-rs` transitively.
+
+### From the tool attachments gap-closure milestone, `docs/specs/2026-09-30-v2-tool-attachments.md` §8
+
+98. **The new workspace caps can block a legitimate multi-file message
+    (R98).** `WORKSPACE_MAX_ATTACHMENTS = 8` / `WORKSPACE_MAX_BYTES = 20
+    MiB` mean a user sharing several full-resolution photos in one
+    message can exceed the byte cap with as few as 4-5 files, well under
+    the file-count cap — only the specific tool call fails; the LLM and
+    `on_attachment` paths for the same message are unaffected. A
+    deliberate, medium-confidence trade-off; tune later if real usage
+    shows this binds often.
+99. **The workspace init container's image is the coordinator's own
+    (R99).** It runs inside an untrusted-adjacent T3-labelled pod with no
+    secret, no service-account token, and no network reachability at
+    all. If its `args` were ever misconfigured to omit the
+    `unpack-workspace` subcommand, the full coordinator server binary
+    would attempt to start inside that pod — a hang/crash bounded by the
+    Job's own timeout, never a credential leak. Mitigated by a unit test
+    pinning the exact `args` the Job spec builder emits.
+100. **The init-container feed has its own timeout; a never-scheduled
+    pod does not (R100).** The new `WORKSPACE_FEED_TIMEOUT` bounds the
+    attach-and-feed step itself; a pod Kubernetes never schedules at all
+    is still bounded only by the existing per-attempt outer timeout, the
+    same as the main container's own wait today — no worse than existing
+    behavior, not independently tunable.
+
+**Note — `wait_for_pod`'s own error posture, UPDATED (fix round 1).** At
+the time this milestone shipped, the new per-call opaque-error handling
+(R-TA4, `docs/specs/2026-09-30-v2-tool-attachments.md` §11) applied only
+to the workspace-prep path (`wait_for_init_container`,
+`WORKSPACE_FEED_TIMEOUT`, the init-container feed); the main container's
+own `wait_for_pod`, `attach_and_feed_stdin`, and `wait_for_exit_code`
+still `?`-propagated an error out of the attempt as a turn-ending
+failure. Gap-closure follow-up `gap/followups-g1b` closed that
+inconsistency in two rounds:
+
+- Round 0: every main-container-path Kubernetes/apiserver failure from
+  the Job's own `create` onward (`jobs.create`, `wait_for_pod`,
+  `attach_and_feed_stdin` to the MAIN container, `wait_for_exit_code`) now
+  maps to the same fixed, opaque `JobResult::Error` shape via
+  `tool_job_failed` (`jobs::k8s`'s main-container analog of
+  `workspace_failed`) — fails only that tool call, never the whole turn,
+  consistently with the workspace path.
+- Round 1 (R-G1-2, a spec-review follow-up): converted two more of
+  `attempt`'s sites the same way. `resolve_base_url_envs` erroring (a
+  tool declaring a credential with no matching catalog entry) is a
+  per-tool catalog-consistency bug, not an authorization refusal —
+  unlike `credential_ids`'s tunnel-destination check right above it in
+  the same function, nothing is being *refused* here, just a dangling
+  reference resolved; this is the exact incident recorded earlier in
+  this document (the tool-attachments gate's empty-`credential_id` e2e
+  fixture, `b5771b86` above) that used to kill the whole turn. The
+  capability token Secret's own `create` is the same apiserver
+  Create class as `jobs.create` — ordinary cluster-mutation failure
+  modes (quota, rate-limit, apiserver blip), not identity-scoped just
+  because it happens to run first. `JobCleanupGuard` is now constructed
+  *before* that `create` call (previously just after a confirmed
+  success) so a cleanup attempt still fires even on the ambiguous
+  outcome where the client sees the call fail but the apiserver actually
+  processed it.
+
+`attempt`'s remaining pre-Job steps (`credential_ids`'s T13(i)
+tunnel-credential gate, `KeyRing::mint`, `build_job_spec`) are
+deliberately still unchanged — `credential_ids` is a genuine
+authorization refusal (explicitly out of scope both rounds);
+`KeyRing::mint` and `build_job_spec` are pure/local with no apiserver
+call and no real failure mode under validated input. No new e2e coverage
+was added for the apiserver-level sites (`jobs.create`, `wait_for_pod`,
+`attach_and_feed_stdin`, `wait_for_exit_code`, `secrets.create`): unlike
+the workspace path's forced-image-swap failure (deterministically
+triggerable, see the e2e note below), these are the Kubernetes API
+itself erroring (a `list`/`get`/`create` call), with no fault-injection
+harness in this repo to trigger them against a real cluster. Round 0
+covered the turn-loop-level contract via a `FakeJobRunner` integration
+test and unit tests on `tool_job_failed`'s pure mapping, but left the
+`K8sJobRunner` call sites themselves mutation-untested (confirmed
+empirically: reverting any one of the four to a bare `?` passed every
+test that existed at the time). Round 1 closed that specific gap instead
+of just documenting it: `jobs/k8s.rs`'s own `#[cfg(test)]` module now
+builds a real `K8sJobRunner` over a fake, non-cluster `kube::Client`
+(`kube::Client::new(service, ns)`, kube 0.95, accepts any
+`tower::Service` — `tower`/`http`/`http-body-util` added as coordinator
+dev-dependencies, no new versions resolved, all three already in the
+dependency graph via `kube`/`kube-client`) and calls the private
+`attempt` method directly with a scripted sequence of apiserver
+responses, asserting the opaque `JobResult::Error` at `resolve_base_url_
+envs`, `secrets.create`, `jobs.create`, and `wait_for_pod`'s failure
+points. Mutation-checked: reverting `jobs.create`'s conversion back to a
+bare `?` makes its new test fail. `attach_and_feed_stdin`'s success path
+(a WebSocket upgrade) remains unmocked — not attempted, per the same
+cost/benefit judgment the review itself made.
+
+**Note — the e2e forced-failure test adds wall-clock to the gate, not
+just a test count.** `e2e/tests/attachments.rs`'s
+`a_broken_workspace_init_container_fails_only_that_tool_call_and_the_turn_completes`
+forces its failure by swapping the cluster-wide
+`KUBECLAW_WORKSPACE_INIT_IMAGE` and restarting `deployment/coordinator`
+(`set_workspace_init_image`), then restores the real image and restarts
+again via a `Drop` guard (`WorkspaceInitImageGuard`) before any other
+test can observe the broken value — two full coordinator rollouts beyond
+what any other single test in the suite needs, each waited out to
+stability. Expect this one test to add noticeably more wall-clock to a
+full e2e run than its position in the test count would suggest.
+
+### Matrix bot provisioning runbook (M16)
+
+Decision M16 (spec §2) calls for an operator runbook rather than any
+automated provisioning; `e2e/tests/matrix.rs` runs exactly this sequence
+programmatically for a fresh bot account every test run, proved live
+against a real Conduit homeserver:
+
+1. Read the homeserver's registration token (in e2e, a Kubernetes Secret;
+   in production, whatever the homeserver operator issued):
+   `kubectl -n kubeclaw-e2e get secret conduit-registration -o
+   jsonpath='{.data.token}' | base64 -d`.
+2. Register the bot account directly against the homeserver's
+   client-server API (never through the broker — the broker's catalog
+   exists for the *adapter's* runtime traffic, not for operator
+   provisioning, which has its own network path to the homeserver):
+   `POST /_matrix/client/v3/register` with `{"username": "<bot>",
+   "password": "<bot-password>", "auth": {"type":
+   "m.login.registration_token", "token": "<token>"}}`.
+3. Log in as the bot to obtain a fresh access token and the bot's own
+   mxid: `POST /_matrix/client/v3/login` with `{"type":
+   "m.login.password", "identifier": {"type": "m.id.user", "user":
+   "<bot>"}, "password": "<bot-password>"}` → `{"user_id": "@<bot>:<server>",
+   "access_token": "..."}`.
+4. Store the access token as the broker's `matrix-bot-token` credential —
+   a **merge patch** using the Secret's `stringData` field (the API server
+   base64-encodes and merges it into `.data` server-side), not a full
+   recreate, so it never clobbers the *other* upstream credentials sharing
+   the same `broker-credentials` Secret:
+   `kubectl -n kubeclaw-e2e patch secret broker-credentials --type=merge
+   -p '{"stringData":{"matrix-bot-token":"<access_token>"}}'`. Both the
+   `matrix-client` and `matrix-verify` broker-catalog entries
+   (`e2e/manifests/broker.yaml`) reference this same key.
+5. Restart the broker so it re-mounts the updated Secret (a Secret mounted
+   as a whole directory, unlike the broker's `subPath`-mounted catalog and
+   signing key, is refreshed live by kubelet on a short delay — cluster-up
+   restarts it anyway, for a change to take effect immediately rather than
+   racing that refresh): `kubectl -n kubeclaw-e2e rollout restart
+   deployment/broker`.
+6. Set the adapter's `MATRIX_BOT_USER_ID` to the mxid step 3 returned, and
+   deploy. **Bake this into the manifest at apply time rather than
+   applying a placeholder and patching the live Deployment's env
+   afterward** — found live: `kubectl apply` (placeholder) followed by
+   `kubectl set env` (real value) is two rollouts, and Kubernetes' default
+   RollingUpdate strategy *surges* the new pod before terminating the old
+   one. During that overlap, the still-running placeholder-configured pod
+   never recognizes the bot's own replies as its own (`MATRIX_BOT_USER_ID`
+   never matches), and relays them straight back to the coordinator as new
+   inbound messages — a self-triggering echo loop (observed directly:
+   "hello" → "echo: hello" → "echo: echo: hello" → ... about a dozen turns
+   in under two seconds, until the seeded quota bucket cut it off).
+   `e2e/manifests/channel-matrix.yaml` also sets `strategy: {type:
+   Recreate}` on the Deployment as a second, independent guard: it
+   guarantees at most one generation of this adapter is ever polling a
+   room at a time, regardless of how its env changes.
+7. Confirm the `channel_manifest` row for `type = 'matrix'` has
+   `verification = 'matrix_event'`, and that the coordinator has
+   `KUBECLAW_BROKER_MATRIX_VERIFY_URL` pointed at the broker's
+   `matrix-verify` catalog path (`e2e/manifests/coordinator.yaml`).
+
+### From the group 1 follow-ups gap closure, `.superpowers/sdd/g1/progress.md`
+
+101. **A `Tunnel` entry that also sets `credential_ref` is not audited
+    on a token-verification denial reaching `proxy_handler` (R101).**
+    R-G1-1 (§5k) closed the audit gap for `Host`-entry denials; a
+    `Tunnel` entry only reaches that same denial path at all if it
+    unusually also sets `credential_ref`
+    (`crates/broker/src/proxy.rs`'s `verify_capability_token` call
+    site) — an ordinary `Tunnel` refusal goes through `connect::
+    handle`'s own `verify_tunnel`/`audit_tunnel` instead, already
+    audited there. Narrow: no shipped catalog entry uses this shape.
+    Fix: give that denial branch a `dest` (e.g. the entry's static
+    `Tunnel` target) instead of `None`, same as the `Host` and `Range`
+    cases right above it.
+102. **`K8sJobRunner::attach_and_feed_stdin`'s success path and
+    `wait_for_exit_code` are not covered by the `mock_apiserver_tests`
+    module (R102).** Fix round 1 (R-G1-2) added real-`K8sJobRunner`-
+    over-fake-apiserver tests for `resolve_base_url_envs`,
+    `secrets.create`, `jobs.create`, and `wait_for_pod`'s failure points
+    (`crates/coordinator/src/jobs/k8s.rs`), but `attach_and_feed_stdin`'s
+    success path is a real WebSocket upgrade (`Api::attach`), not
+    cheaply mockable over a plain `tower::Service`; it and
+    `wait_for_exit_code` remain covered only by e2e, not by a
+    mutation-checked workspace test.
+
+### From the `signed_webhook` scheme spec, `docs/specs/2026-10-01-v2-signed-webhook.md` §7
+
+103. **Shared-secret ceiling.** `signed_webhook`'s trust is only as strong
+     as the broker-held signing secret: anyone who can get the broker to
+     compute an HMAC against a given `Verify` credential on their behalf
+     can mint identities within that instance's namespace. This is
+     inherent to shared-secret webhook signing (Slack/GitHub/Stripe all
+     work this way) — there is no public-key alternative for this vendor
+     family. Scoped by the existing capability-token discipline: only the
+     coordinator itself (`workload == "coordinator"`) can ever call
+     `/verify/{entry_id}` at all.
+104. **JSON-only bodies.** A non-JSON signed webhook body (e.g. a Slack
+     slash-command's form-encoded body) is refused outright; no
+     form-encoded support in this milestone.
+105. **No attachments.** Any `signed_webhook` message carrying attachments
+     is refused outright with an explicit error; attachment support for
+     this scheme is deferred.
+106. **Flood cost before authentication.** Cheap pre-checks run before the
+     one broker round trip, but an already-authenticated adapter session
+     can still make the coordinator spend one HMAC round trip per
+     syntactically-plausible garbage POST. No new rate limiting is added
+     in this milestone beyond the existing per-channel-instance quota
+     (which runs inside the turn loop, after verification).
+107. **Socket Mode / no-per-request-proof transports stay unverified.**
+     A Slack Socket Mode (or any similar) adapter has no per-request
+     artifact to independently check, so it ships under `verification:
+     none`, fully D4-capped — this milestone adds no "weaker verified"
+     tier for it, and none is possible without a genuine per-request
+     proof.
+
+### From the `signed_webhook` e2e harness and implementation findings
+
+108. **Coordinator tracing output contains ANSI colour codes on non-TTY
+     output.** `tracing_subscriber::fmt::init()` emits ANSI escape sequences
+     even when stdout is not a TTY, so `kubectl logs` output contains escape
+     sequences between field names and values (found 2026-10-01 while writing
+     signed_webhook e2e; the e2e `wait_for_log_line` helper strips them).
+     Fix: `.with_ansi(std::io::stdout().is_terminal())` or an env toggle.
+109. **e2e `wait_for_log_line` swallows kubectl errors and reports only
+     recent logs on timeout.** `wait_for_log_line` (e2e/tests/support/mod.rs)
+     swallows a `kubectl logs` failure on each poll and on timeout reports
+     only the last observed logs, not the kubectl error — failure still
+     surfaces as a timeout (no false pass) but the diagnosis is misleading.
+110. **Signed webhook replay dedupe refusal is logged at debug level.**
+     The signed_webhook replay (dedupe) refusal is logged at `debug!`, which
+     the coordinator's default INFO level hides; the e2e replay case can
+     therefore only assert "no second reply", not the dedupe-specific reason
+     (deliberate — vendor retries are routine; integration tests assert the
+     inbound_seen row).
+
+### From the capability composition spec, `docs/specs/2026-10-02-v2-capability-composition.md` §9
+
+111. **`replicas: 1` assumption.** The per-turn budget counter and the
+     live-turn set are in coordinator memory. With more than one replica a
+     turn token could be presented to a replica that does not know the turn
+     (refused — fail closed) but the budget could be split across replicas.
+     The quota buckets (Postgres) remain the hard bound; the counter is
+     best-effort. Revisit with any multi-replica coordinator work.
+112. **`via` attribution is best-effort under workload collusion.** `via` is
+     the manifest the coordinator minted the token for; a capability that
+     hands its delegation token to another workload lets that workload act
+     "as" it until the turn ends or the token expires. The *charged
+     principal* is never forgeable; only the `via` label and the `uses`
+     declaration it implies can be lent.
+113. **Offline `mint-workload-token` has no allow-list for capability
+     Deployments** (pre-existing): an operator with the keyring can mint any
+     broker token; unchanged by this spec, noted because delegation makes a
+     capability's network position more valuable.
+114. **Tool Jobs are not `/mcp` targets** (D16). A tool Job can *call* the
+     gateway but cannot be called by another workload; future work.
+115. **Quota counts calls, not tokens.** One `llm_call` is one request
+     regardless of size; `max_tokens_cap` and the body cap bound a single
+     call's cost, and a named human with no `llm_call` bucket is
+     unrestricted by the existing missing-bucket rule (bounded only by the
+     per-turn budget and `llm_turn`).
+116. **Service tokens are bearer credentials until rotated or expired.**
+     Anyone holding one can act as `svc:<cap>` within that principal's
+     grants and buckets for up to 90 days; mitigations are rotate-on-demand,
+     disable, short `--ttl-secs`, and the default 60/h buckets.
+117. **The D9 migration grants nested-LLM spend broadly.** Every role that
+     could use any tool or capability can, after upgrade, let a *declared*
+     capability spend LLM calls on its users' behalf. It is explicit, visible
+     in `role get`, and removable per role; the alternative (no seeding)
+     would silently break every installed capability that later declares
+     `uses.llm`.
+118. **Delegation tokens traverse the broker and (for tool Jobs) the process
+     environment.** They are short-lived, audience-pinned to the gateway,
+     refused by the broker for credential spending, and die with the turn;
+     but a capability or tool that logs its `ANTHROPIC_API_KEY`/inbound header
+     leaks a token valid until turn end.
+
+### From the capability composition implementation (cycle 1 findings)
+
+119. **Admin-only race: capability delete concurrent with a first mint.**
+     `capability delete` retires `svc:<cap>` first; if no principal exists yet
+     that retirement is a no-op, and a `service-token mint` racing it can
+     create an active service principal for a capability that is then
+     deleted. Admin-only (both calls require `admin:capabilities`). Repair:
+     `kubeclaw-admin user disable svc:<cap>`.
+120. **Input cost is bounded only by the body cap; server tools pass
+     through uninspected.** `max_tokens` bounds output only; a request's
+     input size is bounded by the 4 MiB body cap (effectively 2 MiB via the
+     broker). Server-side tools in the request (e.g. `web_search`) are
+     forwarded to the upstream uninspected.
+121. **One principal can hold every gateway permit.** The 64-permit global
+     concurrency cap has no per-principal in-flight cap and streams have no
+     idle-gap timeout, so one authenticated principal can hold all 64 permits
+     with streams of up to 300 s.
+122. **`conversation_ref` emptiness is not validated at channel ingress.**
+     An empty ref makes turn-mode delegation minting fail (the shape rules
+     require it non-empty). Handled per path: fail-open hooks skip that hook,
+     tool calls (capability and Job) get a per-call `isError` result and the
+     turn continues, but `on_attachment` fails closed and aborts the turn.
+123. **`/mcp tools/list` is unmetered and audits per declared capability.**
+     It is not charged to quota or the nested budget and writes one
+     `authz_audit` row per declared capability per call, so an authenticated
+     workload can grow the audit table by polling. Suggested follow-up:
+     rate-limit or charge `tools/list`.
+124. **`/mcp` reveals capability-name existence (accepted).** A registered but
+     undeclared capability is an audited 403 `not_declared`; an unknown name
+     is a plain 400. Accepted: capability names are not secret, and auditing
+     unknown names would let callers write attacker-chosen audit rows.
+125. **Coverage gap: no live e2e for a tool Job with `uses.llm`.** Nothing
+     proves a tool Job receives its delegation env/file and reaches the
+     gateway (unit, mock-apiserver and integration tests only). Needs a
+     gateway-calling reference tool image.
+126. **Pre-auth gateway starvation.** The `kubeclaw-gateway` broker
+     passthrough needs no broker token, so any pod that can reach the broker
+     can hold all 64 gateway permits with slow or stalled requests (up to 30 s
+     each before authentication; authenticated SSE up to 300 s, see risk 121
+     for that half). Only nested calls are affected: the coordinator's own
+     LLM path bypasses the gateway. Follow-up: a per-peer or per-`sub`
+     in-flight limit, or a keyed pre-auth limiter.
+127. **Service-mode child delegations can be retained and replayed.** A callee
+     B receives a child token whose `exp` equals the parent's (spec §13 C11);
+     in service mode that can be days, so B may keep and replay it, bounded by
+     B's declared `uses` intersected with svc:A's grants, until svc:A's epoch
+     is bumped (`capability service-token rotate`). Follow-up: cap the child
+     TTL in service mode.
+128. **Session-guard tests don't drive the real panic/abort path.** The
+     channel `SessionGuard` (coordinator `channel/mod.rs`) is tested by
+     building the guard by hand; only the normal-exit path is covered
+     through `handle_connection_body` (channel_service). Follow-up: a test
+     that panics/aborts inside the real function.
+129. **A poisoned registry mutex aborts during unwind.** `disconnect` (called
+     from the guard's `Drop`) uses `lock().unwrap()`; if another task already
+     poisoned the `ConnectionRegistry` mutex, a panicking session aborts the
+     process. Pre-existing hazard class. Follow-up: `into_inner()` on poison.
+130. **Routing never falls back to an older live session.** RESOLVED by G8
+     (`docs/specs/2026-10-05-v2-rich-results.md` §8): when the current session
+     ends or is revoked the most recently attached SURVIVING session is promoted
+     and buffered replies are flushed to it; a revoked session is never promoted,
+     instance delete promotes nothing. Residual: features follow the session
+     current at send time (risk 148).
+131. **No per-instance upload quota (restates risk 84).** A channel
+     credential can upload unbounded distinct blobs (5 MiB each); a re-upload
+     of identical bytes now also refreshes the blob's GC clock.
+
+#### Follow-up wave before merge (groups A, B, C)
+
+Groups A and B were fixed with tests; Group C was docs and e2e changes only
+(e2e compile-checked, not run). The behaviour changes are documented in the
+spec (§4.6-§4.8, §4.12), the author guide and `docs/INSTALL.md`: shared capped
+body read for `/mcp` (400 vs 413, early `Content-Length` refusal);
+upstream `request-id` passthrough; coordinator exit when the gateway listener
+dies after startup; `ANTHROPIC_API_KEY` `base_url_envs` refusal and Secret
+created only after env config resolves; a duplicate live turn id is refused
+(no work, no tokens, generic terminal error, first turn untouched);
+identity-mint failures follow the per-path posture (see the author guide);
+migration 0025 NOTICE only on a real insert; `Uses` is `deny_unknown_fields`
+(see its doc comment for the rollout caveat); `valid_principal_name` removed.
+
+**Live e2e re-run at the merge gate: 100 passed, 0 failed, 3 ignored (see the gate bullet in §2).**
+
+**Deferred as significant (recorded, not fixed):**
+
+- No live e2e for a tool Job with `uses.llm` (needs a gateway-calling reference
+  tool image): risk 125.
+- Empty `conversation_ref` not validated at channel ingress (changes the
+  ingress contract for every adapter): risk 122.
+- The e2e harness's `run_admin_cli` and kubectl helpers have unbounded waits
+  (pre-existing, harness-wide change).
+- Per-peer/per-`sub` gateway in-flight limiter (risks 121, 126) and a child-TTL
+  cap for service mode (risk 127): new mechanisms needing their own design.
+- `uses.capabilities` has no `maxItems` (schema contract change; bounded by
+  the single ANY query).
+- `VerifyingKeyRing::verify_identity` has its own key lookup, separate from the
+  delegation path (different key storage; changing it would touch the
+  capability-facing verifier).
+
+#### D0 outcome and upgrade notes
+
+**D0 outcome (spec §5).** The survey was right — no runtime credential
+check existed (`turn/mod.rs` `run_one_tool_call` re-authorized `tool:<name>`
+only; `jobs/mod.rs` `credential_ids` checks tunnel/verify entries only). Test
+`a_tool_job_is_not_run_for_a_credential_the_principal_lacks_control_granted_runs`
+(`crates/coordinator/tests/turn_loop.rs`) failed before the fix (`jobs_run`
+was 1) and passes after; enforcement is `turn/tools.rs::authorize_credential`,
+called from the Registry arm once per declared credential. Every decision is
+audited; a denial is a per-call `isError` result naming the denied credential
+ids, and no Job (hence no broker token) is created.
+
+**Upgrade notes** (D0 is behaviour-changing; D9 grants `invoke llm:messages`; gateway pieces for custom overlays; bind-failure remedy) live in one place: `docs/INSTALL.md`, section "Upgrading to capability composition (migration 0025)".
+
+### From principal claims (G1), `docs/specs/2026-10-04-v2-principal-claims.md` §10
+
+132. **IdP group freshness is bounded by reconciliation.** `oidc:<issuer>` groups are
+     as fresh as the last OIDC login or verified inbound carrying an OIDC JWT; a removal at the
+     IdP is invisible until then and background turns use the last reconciled state (pinned by
+     `an_idp_group_removed_without_reconciliation_still_appears_until_reconciled`).
+     Follow-up: on-demand or periodic reconciliation for background turns.
+133. **Tool-Job claims are valid for the Job's lifetime.** The identity file is minted once at
+     Job creation (exp = timeout + 15 s) and not refreshed; a user suspended mid-Job keeps valid
+     claims until it expires.
+     Follow-up: none, accepted by design: the file is a bounded-lifetime token like every
+     other, and refreshing it would need a channel into a running Job.
+134. **A group is as trustworthy as its creation authority.** A KubeClaw admin can create a
+     `local` group with any name; `source` is the mitigation and workloads must filter on it.
+     Follow-up: none, accepted by design: group creation is an administrator privilege, and
+     the guide tells authors to filter on `source`.
+135. **Every claim-carrying mint reads the database, and `channel_verified` rides on every call
+     token.** By design (no claims cache) each capability call, hook call, callee call and Job
+     creation does one channel-verification read, plus one attribute read when claims are
+     declared; a channel-manifest read failure therefore fails the call for EVERY capability,
+     declared or not (fail closed). Measured: a typical 10-group token is 1419 bytes against the
+     4096 default. A disabled user never gets a claim-carrying token, but an undeclared
+     capability/hook still receives the flag-only token (spec §12 C3).
+     Follow-up: none, accepted by design: fresh reads are what keep the freshness bounds
+     short; a cache would be the change to revisit if load demands it.
+
+### From schedule lifecycle (G2), `docs/specs/2026-10-05-v2-schedule-lifecycle.md` §10
+
+136. **Cancel and create are not atomic (no update).** "Change the schedule" is create-then-cancel;
+     a failure between the steps leaves both active and the old one keeps firing until cancelled.
+     Create-first was chosen so a failure never loses the user's automation.
+     Follow-up: an update tool if a user need appears; it would be a single transaction.
+137. **Quota cannot be reclaimed by cancelling.** `ScheduleCreate` is a token-bucket rate limit, not
+     an active count; cancel refunds nothing and there is no slot to free.
+     Follow-up: none, accepted by design: a rate limit has no slot to return.
+138. **Cancel leaves an in-flight turn running.** A scheduled turn that has started completes and
+     delivers; only later occurrences are stopped. A fire racing a cancel can also spend one
+     `schedule_fire` quota token and leave one allow audit row.
+     Follow-up: delivered by G5a (risk 178): a running scheduled turn can now be cancelled by its principal or an operator (`kubeclaw-admin turn cancel`); `cancel_schedule` still does NOT cancel a running scheduled turn, and a turn cancel does not stop the schedule's later occurrences, so use both to stop a schedule fully.
+139. **Cancelled rows are retained.** The model list orders non-cancelled rows first, so cancelled rows
+     never crowd out live ones; with more than 50 live rows the oldest are omitted (`truncated: true`)
+     and the operator uses the admin list.
+     Follow-up: retention/GC of old cancelled rows if volume warrants.
+140. **Cancelled rows of a deleted channel instance are orphaned.** They reappear (after live ones) in
+     the model list if a new instance reuses the id and conversation.
+     Follow-up: none, accepted: they can never fire and sort after live rows.
+141. **A fire-time deny racing a cancel leaves one `authz_audit` deny row** written by `authorize()`
+     itself, with no failure recorded on the schedule.
+     Follow-up: none, accepted by design: the audit row is truthful about the deny.
+142. **Built-in tool errors reach the model as raw error text** (e.g. sqlx messages). They are now
+     logged at `warn` (tool, principal, error) but not sanitised.
+     Follow-up: a typed `ToolError { UserFacing(String), Internal(anyhow) }` so user-facing texts (e.g.
+     `no such schedule in this conversation`, invalid-arguments messages) stay visible while internal
+     errors become an opaque message; touches `schedule_turn`, `read_message` and the schedule
+     lifecycle built-ins.
+     RESOLVED by typed tool failures (`docs/specs/2026-10-30-v2-typed-tool-failures.md` D7): `ToolError::user_facing` marks the errors meant for the
+     model; every other built-in error becomes `built-in tool {name} failed: internal error` and is logged.
+     Follow-up (typed tool failures): a turn that panics ends with an empty `OutboundRich` (channel/mod.rs
+     panic recovery), so failures recorded before the panic are not reported.
+     Follow-up (typed tool failures): a non-acks End buffered while no session is live is drained to a
+     re-registered session without re-applying that session's features (channel/registry.rs `drain_pending`).
+     Same pre-existing pattern as consulted_links/attachments; it matters only if an adapter downgrades
+     `tool_events` between sessions.
+143. **A registry tool result that is not MCP-shaped renders as `null` to the model.**
+     `job_result_to_content` (crates/coordinator/src/turn/mod.rs) passes `JobResult::Ok(v)` through
+     verbatim; built-ins are now MCP-wrapped (G2) but registry tools are not. The tool contract
+     (`tool-result.schema.json`) requires MCP shape, so a conforming tool is unaffected.
+     Follow-up: validate or wrap non-conforming registry results the same way.
+     RESOLVED by G3 (spec §4.1): registry Job results go through `rich::wrap_non_mcp`.
+
+### From rich results and routing fallback (G3 + G8), `docs/specs/2026-10-05-v2-rich-results.md` §12
+
+Status: G3 + G8 MERGED to v2 (2026-10-05); gates: workspace 2012/0/2,
+live e2e 105 passed + rich_results 2/2 after the harness ANSI fix (5c170a89).
+
+144. **Consulted links are tool-supplied and unverified.** The coordinator
+     checks scheme/shape only; a tool can report any http(s) URL and title. A
+     link is not a citation and does not prove the model used it. Adapters
+     must render with that caveat. Follow-up: citation verification (out of
+     scope).
+145. **Outbound blobs share the missing upload quota (restates 84/131).**
+     Produced attachments are stored for the life of the conversation; storage
+     grows across turns bounded only by the per-turn caps (10 MiB, 10 files).
+     They will join the per-instance quota when it lands.
+146. **A tool-result image is visible to the model only in the turn that
+     produced it.** Replay shows a text placeholder; the model cannot
+     re-inspect the image in a later turn (it must call the tool again).
+     Conscious trade: bounds context-window cost.
+147. **Audience is tool-controlled.** A tool that marks a block `["user"]`
+     hides it from the model; a tool that marks text `["user"]` makes the user
+     receive a `text/plain` file. The coordinator enforces the matrix, not the
+     tool's honesty.
+148. **Features are evaluated at send time.** A buffered `OutboundEnd`
+     redelivered (reconnect or G8 promotion) to a session with different
+     features keeps the shape it was built with: an attachment the new session
+     cannot render is ignored by it, with no note. Likewise a buffered end keeps
+     the gating of the features known at send time: a reconnect with different
+     features gets the old gating.
+149. **Magic bytes are a prefix check.** A polyglot that starts with a valid
+     PNG header passes. Defence in depth is the adapter guide's
+     serve-as-attachment + `nosniff` rule and that images are never rendered
+     by the coordinator.
+150. **Blob fetch is instance-wide, not conversation-scoped.** Any live
+     session of an instance (and anyone holding its credential) can fetch every
+     blob of that instance by hash. An adapter serving several conversations
+     must authorize by conversation itself before handing bytes to a user.
+151. **`finish_turn` stores up to 10 MiB per turn even for channels that never
+     declared `Features.attachments`.** Blobs are stored and linked before the
+     features gate (which only drops the refs from the end), and there is no
+     per-principal storage quota yet (links risk 84), so any granted tool can
+     grow the database this way. Cheap follow-up: thread the features into
+     `finish_turn` and skip storage when the channel cannot render attachments.
+152. **A backlog behind a live-but-full session drains only on the next
+     route/attach/promotion.** There is no wake when the receiver drains, so
+     pending replies queued behind a full channel wait for the next event that
+     runs the drain loop.
+153. **Embedding inputs and vectors are not inspected.** The gateway
+     validates shape and size only; whatever text a granted capability embeds
+     goes to the operator-chosen upstream, and the vectors come back
+     uninspected (no content filtering, no dimension or NaN validation of the
+     response). Third-party data-handling is the operator's choice of upstream.
+154. **Embedding quota is count-based, not token-metered.** One call with 256
+     long inputs costs one `embedding_call`; bounded by the 4 MiB body cap and
+     the 256-item cap, not by tokens (restates 115). Usage is logged only.
+155. **A named human without an `embedding_call` bucket is unrestricted.** The
+     existing "missing bucket ⇒ unrestricted for a named principal" rule
+     applies; migration 0028 and the mint route provision service principals
+     only. Operators must `quota set --kind embedding_call` for humans they want
+     bounded; anonymous without a bucket is denied.
+156. **One upstream and one model allow-list per operation.** No per-model
+     routing, no fallback upstream; a model alias that the upstream rewrites is
+     matched on the name the caller sent. Out of scope here (G4b+).
+157. **`operation_not_configured` is visible before authentication.** Any
+     caller that can reach the gateway listener (workloads, only through the
+     broker) can learn whether the embeddings operation is enabled. The answer
+     is a property of the gateway, not of a principal, and no secret is involved.
+158. **The embeddings response is buffered up to the cap and not validated.**
+     Worst case memory is 64 in-flight × `…_MAX_RESPONSE_BYTES` (≤ 16 MiB ⇒ 1 GiB);
+     the default is 8 MiB (the same worst case as messages today). A 2xx body
+     that is not an embeddings response passes through unchanged. The 64-permit
+     in-flight pool is shared by `/v1/messages`, `/v1/embeddings` and `/mcp`, so an
+     embeddings burst (each call may hold a permit for up to 300 s) can starve LLM
+     calls and `/mcp`; there are no per-operation pools.
+159. **Rollout order.** An older coordinator that reads a manifest with
+     `uses.embeddings: true` treats it as declaring nothing (the existing
+     fail-closed `deny_unknown_fields` posture, with a `warn!`); roll all
+     coordinators before registering such a manifest. A rolled-back coordinator
+     also cannot serve `/v1/embeddings` (404 from the router).
+160. **Embeddings share the per-turn nested-call budget.** A capability that
+     embeds many chunks in one turn can exhaust the default budget of 32 and
+     starve its own LLM calls in that turn. Batch inputs (≤ 256 per call) or
+     raise `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN`; per-operation budgets
+     are not built. The same sharing holds for the 64-permit in-flight pool
+     across `/v1/messages`, `/v1/embeddings` and `/mcp` (see 158).
+161. **`/v1/messages` and `/mcp` validation parse the whole body into a
+     `serde_json::Value` (pre-existing).** A 4 MiB body of small integers becomes
+     far more as `Value` nodes; bounded by the 4 MiB body cap x 64 in-flight
+     permits. `/v1/embeddings` does NOT: its validation is typed and streaming
+     (serde visitors record only field shapes, the `input` walk stops at the 257th
+     item), so its memory cost is independent of the body's element count.
+162. **Provider non-2xx error bodies pass through verbatim.** An upstream
+     error (any non-2xx, buffered up to the cap) reaches the workload
+     unmodified, so it may carry masked key fragments (an OpenAI 401 echoes
+     `Incorrect API key provided: sk-...abcd`) or provider internals. The
+     gateway does not scrub provider text; an operator who cannot accept that
+     should not point the embeddings upstream at a provider that echoes it.
+     The same holds for chat: a provider non-2xx body passes through verbatim
+     on `/v1/chat/completions` as on `/v1/embeddings`.
+163. **Chat requests and responses are not inspected beyond §3.2.** `messages`
+     content, images, audio, `tools`, `tool_choice`, `response_format`,
+     `web_search_options`, `modalities`, `service_tier`, `store`, `metadata`,
+     `user` and every other field pass to the operator-chosen upstream untouched
+     and are priced there. A granted capability can therefore spend on provider
+     tools (search, code interpreter style features), ask the provider to store
+     the exchange (`store: true`), or stamp an end-user id of its choosing into
+     the provider's abuse monitoring (`user`). Completions come back
+     uninspected. Third-party data handling is the operator's choice of upstream.
+164. **Chat shares the `llm_call` budget and the per-turn nested budget.** The
+     quota is count-based, not token-metered (restates 115/154): one call with a
+     4 MiB prompt and the maximum `max_completion_tokens` costs one `llm_call`.
+     A capability that mixes Anthropic and OpenAI calls spends one bucket and one
+     per-turn budget of 32 (risk 160 restated); a named human without an
+     `llm_call` bucket is unrestricted (risk 155 restated). No separate
+     `chat_call` kind exists (R6).
+165. **Stream usage is best-effort and only as good as the upstream.** The
+     gateway does not inject `stream_options.include_usage` (the body is
+     forwarded verbatim), so a caller that does not request it produces no usage
+     line. An upstream that frames events with `\r\n\r\n`, or a stream whose
+     scan buffer exceeds `MAX_SSE_BUFFER_BYTES`, also yields none. Absent usage
+     is omitted, never invented or zeroed. Usage never meters anything.
+166. **The output-token cap is validated, not enforced.** The gateway proves a
+     bounded `max_tokens`/`max_completion_tokens` and `n = 1` were SENT; an
+     upstream that ignores the field, counts it differently (reasoning tokens),
+     or rejects the legacy spelling is not policed. `max_tokens: 0` passes the
+     gateway like it passes `/v1/messages`.
+167. **A stream holds an in-flight permit for its whole life.** The 64-permit
+     pool is shared by every route, and a chat stream may run until the 300 s
+     upstream client timeout (no byte cap on a 2xx stream, R9), so a burst of
+     long streams can starve messages, embeddings and `/mcp` (restates 158; there
+     are no per-operation pools).
+168. **Top-level key case folding is refused, nested keys are not inspected.**
+     Go-style upstreams match JSON keys case-insensitively (Unicode simple
+     folding, last wins), so `MODEL` / `MAX_TOKENS` beside the checked key would
+     bypass the allow-list and cap. The shared top-level duplicate-key guard
+     therefore refuses any two top-level keys equal under folding (U+017F and
+     U+212A included) on `/v1/messages`, `/v1/embeddings`, `/v1/chat/completions`
+     (and the `/mcp` envelope). The same differential on a NESTED field the
+     gateway never reads (e.g. inside `messages`) cannot change an authorization
+     decision. A top-level key that a folding upstream would treat as a checked
+     field but that is not a fold of its name (e.g. a provider alias) is not
+     detectable here.
+169. **Ordering and the queue are in memory and single-replica.** Two
+     coordinator replicas would each hold their own slots, so two turns of one
+     conversation could run at once and a CANCEL or admin cancel only reaches the
+     replica that holds the turn. `deploy/base/coordinator.yaml` stays at
+     `replicas: 1` and INSTALL says scaling the coordinator breaks the guarantee.
+170. **CANCEL is refused on `matrix_event` and `signed_webhook`; honoured on `oidc_jwt` after full verification, owner-scoped** (narrowed 2026-10-15, deferred adapter issues S3, #60).
+     `matrix_event` and `signed_webhook` authenticate identity (and for two of them
+     the text) but not `control`; honouring it would let a captured signed message
+     be replayed as a cancel. On those channels only the admin route cancels, until
+     a per-scheme binding exists. Residual on `oidc_jwt`: a captured unexpired ID
+     token can cancel the victim's own running turn for `exp` plus 60 s; there is no
+     `jti` replay cache.
+171. **Cancellation is cooperative toward the outside world.** Dropping a tool
+     future deletes the Job and drops capability HTTP, and a best-effort MCP
+     `notifications/cancelled` is sent, but a capability or tool may ignore it, and
+     a side effect already in flight (an upload, a purchase) may still complete. The
+     model sees only the synthetic "interrupted" result. Tools with side effects
+     must be idempotent or compensating; the capability author guide says so.
+172. **A dropped in-flight INSERT can commit after cleanup reads.** The body is
+     dropped mid-query; sqlx finishes the already-sent statement server-side. If
+     the interrupted statement is the assistant row or a tool row and it commits
+     after `reconcile` has read, an unanswered `tool_use` could remain (the
+     follow-up #18 wedge). The window is the cleanup's first read after the drop;
+     no mitigation beyond idempotent reconcile. Conversely a dropped in-flight tool
+     row that commits after the synthetic row's `INSERT .. WHERE NOT EXISTS`
+     snapshot yields a second `tool_result` for one id (the API rejects it); that
+     window is one statement wide. Reconcile closes only the assistant rows THIS turn
+     persisted (tracked in `run_turn`), so a slot-less scheduled turn timing out never
+     writes results for a concurrent user turn's `tool_use`s. Scoping by the trail
+     narrows one thing: an assistant INSERT dropped in flight that commits is in NO trail
+     (its id is only known when the INSERT returns), so neither cleanup closes it. Two
+     defences close the wedge: a panic in the turn body reconciles the turn's own rows,
+     and the NEXT turn's start closes any unanswered `tool_use` in the loaded history
+     (persisted synthetic result, `warn` log), so the wedge lasts at most until that next
+     turn begins (spec §14 C3, C4).
+173. **A schedule can be starved by a continuously busy conversation.** A
+     deferred schedule is retried every 5 s with no cap, and a freed slot goes to
+     the next queued message first. A conversation that is always busy never lets
+     its schedule fire; the operator sees the single deferral line and can cancel
+     the turn or the schedule.
+174. **Queued messages are lost from memory on restart.** They run again only
+     if the adapter replays unacknowledged messages (D4). An adapter without
+     replay loses them silently; this is the same loss as a crash before the turn
+     starts today, now for up to 8 more messages per conversation.
+175. **A cancelled turn's gateway tokens live a little longer.** The live-turn
+     guard drops after cleanup and `on_turn_post` (bounded by the 10 s hook
+     budget), so a cancelled turn's delegation token can still be used by a
+     straggling workload until then; the Job deletion has already been issued, so
+     the window is the Job's termination grace.
+176. **The deadline is one global value.** No per-conversation, per-channel or
+     per-tool deadline, and `on_turn_post` keeps its own 10 s budget and holds the
+     slot for it. A turn that needs more than the deadline is the G5b use case.
+177. **Arrival order is guaranteed per session only.** The sequencer orders one
+     session's `Inbound`s; an adapter that reconnects mid-burst can interleave the
+     old and new session's tasks. A slow verification (a broker verify call, up to
+     10 s) delays later messages of the same session from being accepted
+     (head-of-line); verification still runs in parallel. Each message's PREPARE phase
+     is bounded at 30 s (then refused `turn_setup_failed`, the session proceeds). A
+     message's owner is fixed when it is accepted: a message queued as anonymous stays
+     anonymous-owned if its identity is linked meanwhile, so the newly linked principal's
+     CANCEL does not reach it.
+178. **Cancelling a running scheduled turn does not stop the schedule.** A
+     scheduled turn's owner is the schedule's principal, so that principal's CANCEL
+     in the conversation (or an admin cancel) stops the running turn, but the
+     schedule's next occurrence still fires. A schedule fire does not queue, so
+     there is no queued fire to cancel. To stop the schedule itself use G2's
+     `cancel_schedule`. A cancelled, timed-out or errored scheduled turn's End clears
+     `pending_delivery` like any End (on delivery, or on redelivery when it was buffered),
+     so the schedule is not suppressed by a cancel; only a PANIC in the detached turn
+     (no End is ever sent) leaves it set.
+179. **`OutboundStart` no longer means "the turn is running".** It is emitted at
+     accept time (R2); a queued message's Start can precede its first token by the
+     whole queue wait. Adapters that start a typing indicator at Start should
+     expect that.
+180. **The per-owner queue cap is only as strong as the owner's identity.** One owner holds at most 4 of a
+     conversation's 8 queue slots, so one member cannot lock the others out of a busy conversation. On a
+     `none` channel the adapter's claimed identity decides who the owner is, and an adapter (or a user the
+     adapter lets mint many native identities, all anonymous) that presents many identities can still fill all
+     8; a group of linked principals can too. The cap bounds accidents and a single abusive member, not a
+     hostile adapter.
+181. **A queued message dies with the credential that admitted it, but a plain disconnect does not.**
+     Revoking, rotating or deleting a channel credential only ends the session's read loop; messages
+     already queued are re-checked at dequeue (`verified_hash_still_current`, fail closed) and end
+     `session_revoked` (no quota, no hooks, key not recorded). A plain disconnect leaves the credential
+     current, so queued messages still run and their replies buffer for redelivery. The re-check precedes
+     `run_turn` only: a credential revoked after it lets that one turn finish (bounded by the deadline).
+182. **"Delivered" means injected and started, not received.**
+     `delivery_status = delivered` is set when the pair is persisted inside the follow-up turn. The
+     reply End may be buffered by the connection registry (no live session) and redelivered on
+     reconnect, or lost if the coordinator crashes mid-turn; the history already holds the result,
+     so the next user message sees it. There is no end-to-end acknowledgement from the channel.
+183. **Task results are untrusted capability output.**
+     The framing header is a mitigation, not a boundary: it is a fixed prefix on text the model
+     reads as a tool result, exactly the trust of any tool output. There is no scanner (by design:
+     the product does not build content filtering). The `description` is capability-controlled text
+     shown to the model unframed in `task <id> started: <description>; to receive several tasks' results in one reply, call kubeclaw/join_tasks with their ids` and in `list_tasks`; it is length-limited
+     and control-character-free.
+184. **A task delegation lets the capability spend the original user's authority until the task ends.**
+     Bounded by: the user's grants ∩ the channel ceiling at every call, the user's quota, the
+     15-minute token life, the live `running` check, the per-task nested budget (256), the
+     20-task cap, and the capability's service principal staying active with a current epoch
+     (admission re-reads `svc:<capability>`: disabling or rotating it stops outstanding task
+     delegations at once; the token carries the epoch it was minted under). A malicious capability
+     can still burn up to 256 calls per task × 20 tasks of the user's `llm_call` quota while its
+     tasks run and its service principal is healthy; the operator's remedies are `kubeclaw-admin
+     task cancel` and disabling or rotating the service principal.
+185. **Rows are permanent.**
+     `(capability, external_id)` uniqueness must outlive the task, so terminal rows are never
+     deleted by this cycle (a user delete cascades). `result_content` is nulled after delivery, but
+     rows for `undeliverable` / `refused` results keep up to 16 MiB each until an operator removes
+     the user. No retention job exists.
+186. **A conversation that is busy for longer than 24 hours (or 50 backed-off attempts) loses the result.**
+     The row becomes `undeliverable` and the channel gets one generic notice; the result stays in
+     the row for `admin task get`. A conversation that is continuously busy starves its tasks'
+     follow-ups, as it starves schedules (risk 173).
+187. **Quota peek and consume are not atomic.**
+     `quota::would_allow` precedes the turn's own `llm_turn` consume; a bucket drained in between
+     makes the follow-up turn end with the normal quota error End (visible to the channel) while the
+     task stays `pending` and is retried with backoff.
+188. **Cancelling a task cannot stop the capability.**
+     The notification is best effort (3 attempts, 5 s each) and a capability may ignore it; side
+     effects already started may complete. Its completion is then a final 409. Capabilities with
+     side effects must be idempotent or compensating (the author guide says so).
+189. **Ordering and slots are in memory and single-replica**
+     (risk 169). Two coordinator replicas would each run a delivery worker and a `TurnControl`:
+     `inject_result`'s atomic update still prevents a double injection, but the loser's turn ends
+     with the fixed generic error and two follow-ups could interleave with a user turn of the other
+     replica.
+190. **The 404-race window.**
+     A completion that arrives before the coordinator has registered the task is an empty 404
+     indistinguishable from "unknown"; capabilities are told to retry a 404 for 30 s. A capability
+     that gives up sooner loses the result; a cancelled originating turn (the `tools/call` response
+     never processed) leaves the capability with a task that never existed — its completion stays
+     404 forever.
+191. **Audit volume.**
+     Every admitted task-mode gateway call writes one extra `authz_audit` row (R9) on top of
+     `authorize()`'s own, up to the per-task budget of 256 per task.
+192. **A refused or undeliverable follow-up is silent to the user.**
+     `refused` (access lost) deliberately sends no notice, and `undeliverable` for a vanished
+     conversation or channel has no one to tell; only the audit rows and `task list --status` show
+     it.
+193. **A `task_create` token is spent before the create, and is lost on a race.**
+     `attach_task` calls `quota::check_and_consume` before `create_task` (the decision selects the
+     `refuse` flag of the insert), so a simultaneous identical retry that wins the insert race, or
+     an insert that errors, still costs the user one token. A retry already visible is answered by
+     the duplicate lookup first and costs nothing. There is no refund API; the loss is one token per
+     lost race.
+194. **The task-mode "allow" audit row is written before the budget and quota steps, and a failed audit write only warns.**
+     `admit_session` records the admitted task-mode call under `task:<id>` before the per-task
+     nested budget and the quota charge, so a call that is then refused (`task_budget_exceeded`,
+     `429` quota) still has an `allow` row next to the later refusal. A failure to write that row
+     (or any `task:<id>` lifecycle row from `audit_task`) is logged as a warning and never blocks
+     the call or the transition: a database outage can leave a task transition without its audit
+     row.
+195. **The task-probe rate limit is per coordinator process.**
+     The "one `task-probe:<capability>` deny row per minute" gate is an in-memory, atomic limiter
+     (no audit-table read per probe; bounded to 1024 capability buckets, a full map refuses a new key
+     its row rather than growing). Each coordinator replica has its own map, so N replicas write up
+     to N rows per capability per minute, and a restart resets it. A failed row write releases the
+     slot.
+196. **Born-cancelled refusal rows are permanent and unbounded.**
+     A refused task (`task_create` quota, the 20-task cap, an anonymous user) is still recorded
+     as an already-cancelled row, because its `(capability, external_id)` must stay unique for
+     ever (risk 185). A capability that calls `tools/call` with a fresh `external_id` each time
+     therefore grows the table at the rate of its refused calls, with no retention job and no
+     per-capability cap. The rows are small (no result) and are removed only with the user. An
+     operator sees them as `cancelled` with `cancel_reason` `quota` / `task_limit`.
+197. **`list_conversation_tasks` sorts the whole conversation.**
+     `ORDER BY (status <> 'running'), created_at DESC` cannot use `task_conversation_idx`, and
+     rows are permanent, so a conversation that has started many tasks sorts an ever-growing set
+     on every `kubeclaw/list_tasks` call (`LIMIT 51` does not help). Negligible at expected sizes
+     (tens of tasks per conversation); revisit with a partial index on running rows if a
+     conversation reaches thousands.
+198. **Restart windows lose or fail a Job.** A crash after stdin is written but before the `fed` PATCH makes the reconciler treat a Job that may already have run as not fed and fail it (safe direction; a tool with side effects may have run); a restart before stdin is fed fails the task (workspace bytes and the invocation are RAM-only until then); a coordinator outage longer than `ttlSecondsAfterFinished` (1 h) after a Job finished deletes the Job and its log, so the task fails (the result is lost). A task cancelled while its result is being collected loses the log.
+199. **Broker credentials outlive a failed delete.** The broker token is stateless; if the Job delete keeps failing, a cancelled Job's broker credentials stay valid until `exp` = effective deadline + 60 s (about 24 h by default, up to 7 d + 60 s if the operator raises the ceiling). Bounded by `activeDeadlineSeconds` (the pod itself is gone at the deadline), by T3 broker-plus-DNS egress, and by the operator ceiling. LLM access is NOT affected (re-checked per request against the row). Disabling a user does not leave the Job running to its deadline: the sweeper cancels their running job rows (`system:principal_disabled`) and the reaper deletes the Jobs, so a disabled-user Job is in the same position as any cancelled one.
+200. **No compute-time or cost quota.** The global cap (32) and the per-principal cap (20) bound the NUMBER of running Jobs, not their CPU/memory (`tool.resources` is the manifest's, times cap, times up to the ceiling) or total runtime. The operator's namespace `ResourceQuota` is the control (INSTALL).
+201. **A model retry starts a second Job; capacity refusal spends a quota token.** Job ids are fresh UUIDs, so a retried call is not deduplicated (G5b capability tasks dedupe on the capability's id). `CapacityReached` writes no row but the `task_create` token is already consumed (unlike the per-principal limit, which writes a born-cancelled row).
+202. **The global advisory lock serialises background starts.** A count and one INSERT under one lock for every `source='job'` create across all principals: milliseconds, accepted; at very high start rates it is a contention point.
+203. **Single replica is relied on.** The reconciler's "not in the in-flight set means no supervisor" is exact only with one coordinator (G5a `Recreate`, risk 169). With two replicas, replica B would fail replica A's mid-start Jobs as not fed past the start bound, and could adopt (double-drive) A's running Jobs; `complete_task` first-result-wins keeps the row consistent, but the user could see spurious failures.
+204. **The one-JSON-value log contract is fragile for long Jobs.** `pods/log` interleaves stdout and stderr, so a stray stderr line fails a multi-hour Job at the very end; kubelet log rotation (default 10 Mi) can drop the head of an over-logging tool's output (the 8 MiB cap is chosen to stay under it). Unchanged from the foreground, documented prominently. A tool name that is not a valid Kubernetes label value (a leading `_`, or more than 63 characters; the schema's `^[a-z0-9_]+$` allows both) is refused by the apiserver with 422 when the Job is created; the start path maps this to a failed start (`the tool could not be run`), never an error that ends the turn (spec P6; the foreground pod template has the same limitation). For a background tool the TASK fails and the text is delivered in the follow-up, not as the call's result.
+205. **Re-registration does not cancel running Jobs.** Each Job pins its image digest and keeps running after the tool is re-registered; a re-registration that narrows `uses.*` makes that Job's later LLM calls fail at admission while it runs on (Kubernetes `DeadlineExceeded` also races the sweeper's `timed_out`; either terminal state is acceptable).
+206. **A persistently failing delete retries for ever.** The reaper retries a failed Job delete every tick (an RBAC or API fault); `job_reaped_at` stays NULL and a `warn!` is logged per attempt. The Job still dies by `activeDeadlineSeconds` and `ttlSecondsAfterFinished`; the reaper row is the operator's signal. Only RUNNING rows count against the global cap (`KUBECLAW_BACKGROUND_JOBS_MAX`), so while a delete keeps failing, Jobs of already-ended tasks still occupy the cluster and the cap can be exceeded in fact (bounded by `activeDeadlineSeconds`). Related: reconcile/reap share a 20 s per-tick budget processed in a fixed order, so rows whose runner calls time out on every tick can consume the budget and delay (not lose) later rows; their task deadline still ends them (rotation is a possible follow-up).
+207. **The per-task nested budget (256) is shared with long LLM-using Jobs.** A multi-hour Job making many LLM calls can exhaust `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK`; operators raise it. Every admitted call also writes one extra audit row (G5b risk 191).
+208. **Workspace bytes are held in RAM until fed.** Up to `WORKSPACE_MAX_BYTES` (20 MiB) per started Job for at most the start bound, times the cap (32): about 640 MiB in the worst case; bounded and short-lived.
+209. **A hard `DELETE FROM "user"` orphans running Jobs.** `task.principal` is `ON DELETE CASCADE`, so removing a user row outright (no application path does; seeds and tests only) deletes their running job rows, after which neither the reconciler nor the reaper can see the Jobs. They die at `activeDeadlineSeconds` and their broker tokens at `exp`. Disabling a user is the supported path and cancels their Jobs (spec P9).
+210. **An unfed Job nobody can feed waits out the start bound after a restart.** A Job found `Pending`/`Running` but not fed by the first reconcile after a restart (the invocation lived only in the old process's memory) is failed only once its row is older than `KUBECLAW_BACKGROUND_JOB_START_SECONDS` (300 s by default), so the user hears of it up to that long after the restart. Latency only; lower the variable to shorten it. A Job created and never fed because a create response was lost after its start future was dropped is idle (no stdin) and dies at `activeDeadlineSeconds`.
+211. **`image` is unverified for externally run images.** The manifest's digest-pinned `image` is a provenance field only; KubeClaw never runs or checks the externally deployed image. Round-2 (h).
+212. **Plain-http identity and delegation tokens in the cluster; one global CA bundle.** The identity JWT (60 s, audience = capability name) and delegation token (35 s, audience `kubeclaw-gateway`) cross the cluster in the clear over http endpoints; short TTLs and audience binding bound a captured token. With a CA bundle, any listed CA can vouch for any capability host. mTLS is G6c.
+213. **A deleted pod's ServiceAccount token stays exchangeable until its `exp`.** Pod-bound validity is cached (and TokenReview itself reflects pod deletion only after the apiserver sees it), so the window is at most the SA token lifetime (600 s with the documented snippet). The exchanged token never outlives the ServiceAccount token it came from (and lives at most 15 min). Cut-off is `user disable` (immediate for gateway use and new exchanges) or removing `workload`.
+214. **The exchange route is reachable by anything that can reach the broker, and a forged claim can delay a pair's re-exchange.** The broker has no ingress policy (adding one default-denies existing callers); the per-(ns,sa) failure bucket is keyed on an unverified `sub`, so a sustained forged flood naming a registered pair can 429 that pair's cache-miss exchanges (its success allowance is untouched, its already-exchanged token lasts 15 min, retries use `Retry-After`). The global TokenReview bucket bounds apiserver load but a flood can also delay OTHER pairs' cache-miss exchanges. Mitigation is a broker ingress policy (G6c).
+215. **The capability namespace is a trust boundary and the reference policy is advisory unless applied.** `patch namespaces` or pod-create in a labelled namespace can expose a dialable pod; outside the kubeclaw namespace KubeClaw's workload egress policy does not apply, so "LLM only through the gateway" holds only because the capability has no provider keys and the operator applied the reference policy. Admission-enforced variant: G6c. Round-2 (h).
+216. **Validation is put-only.** A later rename or deletion of the Service or namespace, or a stored legacy manifest with an arbitrary endpoint, is not re-checked; the coordinator-egress policy remains the runtime guard. Round-2 (h).
+217. **Broker workload tokens for catalog credentials stay hand-minted.** "No copied secrets" applies to gateway access only; a capability needing catalog-credentialed egress still needs a workload token seeded by hand (INSTALL.md). Declarative per-capability egress/credentials is G6b. **Resolved for workload capabilities by G6b** (the exchange returns the broker token; legacy capabilities keep `mint-workload-token`). Round-2 (h).
+218. **Rate limits and the review cache are per process.** A coordinator restart resets them (single replica is an existing invariant); benign.
+219. **Identity is per ServiceAccount, not per pod.** Anyone able to run a pod under the SA, or to `create serviceaccounts/token` for it, in the capability namespace acts as the capability; a dedicated SA per capability is a documented requirement the platform cannot verify. Re-pointing a granted capability's `workload` at another ServiceAccount hands that ServiceAccount the principal's grants, so a PUT that sets or changes `workload` on a capability whose principal holds grants needs an actor who dominates them (otherwise 403, nothing stored).
+220. **Clusters older than 1.22 (or any apiserver omitting the pod-bound extra) cannot use workload identity.** The check fails closed (an availability limit, not a security one); legacy manual tokens still work.
+221. **An issued broker token cannot be revoked within its life.** The broker is stateless: disabling the principal, removing the grant or the manifest entry stops NEW tokens only. The residual is at most 15 minutes (the same window as risk 213) and `service-token rotate` cannot shorten it. The token names catalog ids only, never a secret. Grants live on `svc:<cap>`, not on the manifest: a PUT that sets or changes `workload` while the principal holds grants is refused unless the actor dominates them (see risk 219); a deleted capability's grants are removed with its principal.
+222. **Each exchange of a capability with credentials writes up to 17 audit rows.** Up to 16 engine `authz_audit` rows (`resource credential:<id>`, `via capability:<cap>`) plus the one exchange row, bounded by the success bucket (20 per minute per pair): at most 340 rows a minute per capability. Retention is the operator's audit policy.
+223. **A database outage on the authz tables fails every exchange of capabilities that declare credentials** (fail closed, `503 credential_check_unavailable`, no tokens); capabilities declaring none are unaffected.
+224. **The coordinator's catalog view is startup-static.** A broker restarted with a different catalog and a coordinator that was not can disagree until the coordinator restarts; the broker is the final authority (it refuses an unknown id), the coordinator's filter is a second gate. A gateway built without a catalog withholds every credential (`not_in_catalog`).
+225. **Shared credentials share upstream quota.** The broker does not partition by workload; two capabilities granted one id contend for it. Separate quotas need two catalog entries.
+226. **`credentials[]` is capped at 16 for every capability manifest.** A re-put of a larger stored manifest is refused until trimmed; a stored over-cap manifest keeps loading but gets no broker token (`over_cap`).
+227. **Recovery is prober-bound, up to about 36 s.** There is no half-open dial from the turn path: an `unreachable` capability's tools are absent for up to one probe tick (plus the probe's duration) after it is back. Accepted for simplicity and bounded turn cost.
+228. **Admin health can lag memory by up to 60 s, and a few races self-correct on the next probe.** `last_ok_at`/`last_checked_at` persist at most once a minute (a status change is immediate); an in-flight write straddling a re-`PUT` reset can land after it; tool calls and hooks (whose arguments a user chooses) record only pre-response failures (connect refused, DNS, TLS, connection), so a user cannot hide a capability with arguments that make it time out or answer 5xx (spec correction C4). No data loss, no privilege effect.
+229. **The prober assumes a single coordinator replica.** Two replicas would each probe and write (idempotent, but the `seq` counters are per process, so the replicas' writes are not ordered against each other and the later arrival wins); no lock, no leader election.
+230. **Probing has side effects on the capability and the seed path can leave stale health.** A capability that charges or logs per `initialize` pays one per ~30 s (the author guide says to keep them free); `seed-fixture` upserts manifests without resetting health, so a reused name can show stale state until the next probe.
+231. **"Reachable" is not "usable".** A probe 4xx counts as reachable and the probe identity is not a real principal, so a capability that rejects every real user but accepts probes shows `healthy`; one that answers 5xx only to probe tokens is hidden although it would serve users. The admin `last_error` is the only hint.
+232. **Health is coordinator-local and unauthenticated by the capability.** The state is derived from the coordinator's own view; there is no readiness endpoint contract with the capability and no metrics export, so an operator needs the admin API or logs to see it.
+233. **A compromised adapter impersonates every LINKED identity on its instance, within `attested-ceiling`.** The adapter is the verifier; the cap is the boundary, the link is not. Same exposure as `none` today, now separately capped. Credential rotation ends sessions but links persist.
+234. **Trust-on-first-use window and fingerprint-less adapters.** A legacy NULL-fingerprint link pins the first fingerprint it sees (if the number was recycled earlier, the attacker's key is pinned); an adapter that never sends fingerprints has no key-change protection. Pin at redemption and with `--fingerprint` to avoid it.
+235. **Fingerprints and `IdentityEvent` are adapter-honest only.** They stop accidents (recycled number, safety-number change), not an attacker who controls the adapter.
+236. **A lying `conversation_kind`.** A compromised adapter can mark a group DIRECT and so bypass `dm_only` and redeem codes in a shared audience.
+237. **`needs_relink` does not revoke running turns, minted delegation tokens, background tasks or schedules** owned by the principal. Only new channel resolution and queued-message dequeue are affected. The operator disables the user to cut those off.
+238. **The link code is visible to the model and the strong-channel transcript** (it travels in a tool result) and to the LLM provider. It is bound to a declared native identity, single use and 10 minutes, so a leaked code is useless from another account.
+239. **Declared-identity social engineering and ACI discoverability.** A user can be talked into declaring someone else's id when requesting a code (linking that person to the user's principal; the converse direction, an attacker declaring a victim's id, is risk 246); a user may not know their own ACI.
+240. **One `attested-ceiling` per install.** Two attested adapters of different risk share it (as R2 for `unverified-ceiling`).
+241. **`dm_only` makes the bot unusable in groups by default** on an attested instance; opting in (`members`, optional) shows privileged output to the whole group.
+242. **Verification is per channel TYPE.** All instances of a type are attested or not together; a rename or redeploy with a new instance id orphans its links, and two live instances on one transport account double-deliver (documented as unsupported; `relink-instance` optional).
+243. **Replay detection is the adapter's.** The coordinator dedupes on the adapter-supplied message id and cannot see adapter-originated replay; `ts` stays unchecked.
+244. **Shape-based redemption interception can swallow a legitimate message, and nick-based binds are weak.** A user whose ordinary DM text matches the 60-bit code shape is intercepted (no reply unless a code matched); on IRC the declared identity is a spoofable nick, so a takeover inside the window can redeem (the confirmation step names the account but cannot prove the device).
+245. **Compromised-adapter mass relink.** A compromised or buggy adapter can mark every linked identity `needs_relink` with `KEY_CHANGED` events; the flag is durable and outlives the compromise and credential rotation. Bounded by the per-instance event rate limit, visible with `identity list --needs-relink`, recoverable with the audited bulk clear.
+246. **Link-code direction attack.** An attacker with `identity:link` can declare a victim's id and ask the victim to send the code; the device-side confirmation names the account but a victim who answers YES anyway is linked to the attacker's principal. Mitigated by `identity:link` being held by nobody by default.
+
+### From external secret backends, `docs/specs/2026-10-10-v2-secret-backends.md` §8, §10 and implementation review
+
+247. **Broker compromise exposes every secret on either backend.** Unchanged from `broker-credentials` today, now including users' own keys and every managed secret; there is no envelope encryption (rely on etcd encryption at rest, or Vault).
+248. **Coordinator compromise.** It observes future `/secret` pastes, can point a shared or external secret at any public host (the descriptor names the destination), and can use a stored user key only against the host it was bound to (the broker enforces the binding).
+249. **`conversation_kind` is adapter-asserted.** The "direct only" rule for pasting a key has the same trust as `dm_only` (risk 236): a lying adapter can have a key accepted from a group.
+250. **Broker tokens stay valid for up to 15 minutes** after a user is disabled or a service is disabled, rejected or deleted; only new tokens are stopped at once. The cap applies to the service descriptors only (`svc_exp`): a tool Job (including a background tool Job) that outlives 15 minutes keeps its catalog credentials, but its dynamic services are refused (403, as an unknown service) once the descriptors expire.
+251. **Third parties may retain the pasted message.** Platforms and third-party adapters can keep or log it; redaction is best effort and never gates storage. A key pasted in a chat is exposed to that platform. The adapter must also strip reply fallbacks and quotes, or a `/secret` that is not first in the text reaches the model as ordinary text.
+252. **A look-alike host the user approves in the preview.** Mitigated by showing the registrable domain (a display heuristic, not a public-suffix lookup); residual social engineering remains.
+253. **`host_patterns: ["*"]` with the dynamic-egress component makes the broker an open HTTPS egress** for every user holding `services:create_own` (or an approved `services:propose` service).
+254. **In-memory state resets on restart.** Preview records (the user re-sends `/secret <name>`) and the `secret-admin` jti seen-set (a replay of an identical, idempotent write is possible for at most 30 seconds).
+255. **Scheduled turns cannot use per-user credentials** (they are not direct): a scheduled tool call that needs a user's key fails with "needs a direct conversation".
+256. **Single broker replica assumed** for shared-value cache invalidation; a second replica serves a stale shared value for up to `KUBECLAW_SECRET_CACHE_SECONDS` (default 60). Per-user values are never cached.
+257. **A compromised coordinator can mark a user service as a template** (spec A1, `SvcDescriptor.template`) and so skip `host_patterns`; the host binding still pins every stored key to the host it was stored for, so a key can never go to a different host.
+258. **Port 8444 is plain HTTP inside the cluster.** Protected by the `broker-ingress` NetworkPolicy (only `app: coordinator`) and single-use tokens of at most 30 s bound to the exact write. A coordinator clock more than about 10 s ahead of, or 20 s behind, the broker makes every write fail (closed).
+259. **The `dynamic-egress` NetworkPolicy covers only the E6 ranges and private/shared space.** Operators whose pod, service or node ranges lie outside that must patch them into its except-list; it allows TCP 443 only, while the boundary policy may admit other ports (those fail at the network layer). The broker's own deny-list (which includes `KUBECLAW_INTERNAL_RANGES`) is the authoritative control. A Cilium `toFQDNs` alternative is documentation only.
+260. **Secret delete race.** If a service is created while a shared secret's backend value is being deleted, the delete answers 409 ("already deleted, set it again") and the service answers `secret_missing` until the secret is put again.
+261. **Approve/reject notices are at least once** (a rare duplicate after a crash between send and delete), and a `pending` service can already be keyed before approval.
+262. **The reaper's stray-key sweep has a 10-minute grace.** A deleted user's keys, or a key whose service row never committed, are removed within about 10 minutes plus a 60-second reaper tick.
+263. **A hostile upstream can make the coordinator append the `/secret <name>` hint.** A JSON body with `code` `secret_missing` or `binding_mismatch` from a user-chosen upstream is indistinguishable from the broker's own refusal in a foreground tool result, so the hint can be appended. The key stays bound to the already-bound host.
+
+### From the forgejo issue fixes, `docs/plans/2026-10-13-v2-forgejo-issue-fixes.md`
+
+Deliberate decisions and deferred minors from the 49-issue milestone (triage `docs/specs/2026-10-13-v2-forgejo-issue-triage.md`). Do not rediscover these as bugs.
+
+- **OIDC verifier cache never evicts.** The process-wide per-channel-instance verifier cache only grows with admin-created instances (admin-only growth).
+- **One DB read per OIDC inbound.** The instance config is read for every inbound message.
+- **The login limiter fails closed at full cap.** With the limiter at its cap and every key blocked, a new key is refused; a spray of more than 10k distinct keys can lock out new users.
+- **Shared-IP throttling.** In an office behind one IP, failing users can throttle others, because a successful login resets only the username counter, not the IP counter.
+- **Small admin sets are paged in memory.** Admin list endpoints with small result sets fetch everything and page in memory.
+- **Re-enabling a disabled user revives their API keys.** Disabling the owner stops their keys at once, but unlike sessions, unrevoked keys work again after re-enable.
+- **`last_used` update is non-atomic** (last writer wins; informational only).
+- **Override `jwks_url` can point at internal hosts.** Admin-only, http(s), no redirects; the admin is trusted for this.
+- **History cannot tell scheduled-prompt user rows from pre-migration rows** (native identity on messages, migration 0043).
+- **The conformance CLI gives a partial verdict.** Trigger-only checks are reported as not exercisable rather than passed.
+- **From the review ledger's deferred list:** channel-web FIFO binding, a `delete_role` race, and no TLS handshake-timeout test.
+- **Open from the issues themselves:** #6 reference adapters lack https (deferred, adapters are vehicles; mesh/sidecar documented) and the gateway's 9003 TLS is not covered; #9 conversation deletion moved to #50 (`DeleteConversation`, see the §2 row and risks 264-271); #41: release artifacts built; tag/publish pending (maintainer). #44 was only partly confirmed.
+
+### From the second forgejo round (#51-#90), `docs/plans/2026-10-15-v2-forgejo-issues-51-90.md`
+
+Issues of that round that are confirmed but deliberately not fixed. Each needs a spec (or a decision), not a patch. Do not rediscover them as bugs.
+
+- **#54 Replies go to one session only (resolved 2026-10-15, deferred adapter issues S6, risk 285).** Replies now go to the session that sent the Inbound, so a web adapter may run several replicas. Originally: a web adapter could not run more than one replica, because replies went to the most recently attached session (guide section 7, risk 148).
+- **#59 No tool, progress or usage information on the channel stream (deferred).** A chat UI can only show a generic "working" marker between Start and End. A feature-gated status frame (names only) and an optional usage figure need a spec, including what may cross to an unverified channel.
+- **#60 `oidc_jwt` CANCEL is honoured (resolved 2026-10-15, deferred adapter issues S3).** The full verifier runs for a CANCEL and only the verified principal's own turn is cancelled (risk 170 for the residual).
+- **#64 Attachments have no filename (deferred).** `AttachmentRef` carries `{uri, mime, size, sha256}`, so the model never sees the user's file name and produced files arrive nameless. An optional sanitised `name` touches the proto, the attachment link store, the prompt and `History`.
+- **#67 `Redact` has no delivery guarantee or acknowledgement (deferred).** It is sent to a live session only (replay after a reconnect could delete a legitimately re-sent message), so an adapter that was down keeps a pasted `/secret` key in plaintext without either side knowing (risk 251 applies). An acknowledgement frame or a field on `OutboundStart`/`OutboundEnd` needs a design.
+- **#81 What a third-party web adapter may hold and serve (deferred: needs a policy decision from the project owner).** The text "No web UI, ever" is about the coordinator's admin surface, and "holds nothing plaintext" is a manifest tier label; whether an adapter holding ID and refresh tokens and serving a UI is in scope is a trust-model statement that has to be decided before it is written.
+
+
+### From conversation deletion (#50), `docs/plans/2026-10-14-v2-conversation-deletion.md`
+
+Accepted residuals of `DeleteConversation` (spec `docs/specs/2026-10-14-v2-conversation-deletion.md`). Do not rediscover these as bugs.
+
+264. **Dedup-upload / erase blob race.** A deduplicated upload of identical bytes by the same instance racing the erase can later fail with the existing `BlobGone` error; the adapter re-uploads.
+265. **Free-text `cancel_reason` is kept.** Task rows keep system-written cancel reason text.
+266. **Task row shells remain.** Erased tasks keep status and timings (their `external_id` must stay unique); only description, result preview, result content and the ref are scrubbed. Risk 185 still holds for the shells.
+267. **Undelivered replies are not purged.** Buffered `OutboundEnd` replies for a disconnected adapter live in coordinator memory (bounded, lost on restart); already-delivered replies cannot be recalled. A conversation whose first turn is still running (not yet persisted) has that turn cancelled and answers `NOT_FOUND`.
+268. **No operator-initiated erasure (superseded by #51/#52: `conversation rm`, `user erase`).** Deletion is adapter-initiated only; an operator cannot erase a conversation on a user's behalf (short of deleting the channel instance) until an admin conversation listing exists. Stated in guide section 15.
+269. **The erase briefly holds the channel instance advisory lock.** Instance put/delete/rotate and schedule creation for that instance wait for the erase transaction (uploads do not take that lock).
+270. **A ref with no conversation row is not scrubbed.** If the first turn never persisted, the call answers `NOT_FOUND` and task, schedule and link-code rows mentioning the ref keep it.
+271. **Adapter copies and upstream retention are out of scope (spec R5, R6).** The adapter's own cache and the platform's copy are the adapter's to delete (guide section 15 "Adapter duties"); the LLM provider's retention of prompts already sent is not recalled. Turns can be cancelled even when the call answers `ABORTED` or `INTERNAL` (no data erased).
+
+### From the second forgejo round (#51-#90), `docs/plans/2026-10-15-v2-forgejo-issues-51-90.md`
+
+Accepted residuals of the fixes and docs of that round. Do not rediscover these as bugs.
+
+272. **A token carrying both audiences is accepted by both verifiers (#90).** The OIDC verifier accepts a token whose `aud` array contains its audience, so a multi-audience token (IdP audience mapper) is valid for admin login and for a channel instance alike. The separate admin audience (#12) is only as strong as the IdP's audience issuance; the coordinator cannot forbid a dual-audience token. The docs state this and recommend two clients unless one product deliberately signs a user in to both.
+273. **Whether admin OIDC is enabled is observable (#89).** `POST /authenticate` with `type: oidc` answers `501 admin_oidc_disabled` to an unauthenticated caller when the feature is off, and a `401` when it is on. It is decided before the login limiter, so it is neither counted nor audited. Hiding it would mean answering `401` for a disabled feature, which is the confusing behaviour the issue reported.
+274. **Passthrough catalog entries forward any path on their host:port (#70).** A broker-fronted JWKS entry (`oidc-jwks`) is a passthrough entry, so a compromised channel pod can reach any path on the IdP host and port with no credential. A per-entry `path_prefix` is a catalog-schema change for every passthrough entry and was not made; INSTALL recommends a dedicated host and port or an IdP-side path filter. The `Authorization` header is always stripped, so userinfo is unreachable, and a `body`-position credential is form-urlencoded only.
+275. **A one-time duplicate-run window at the dedupe-scoping upgrade (#66).** The dedupe key is now scoped by conversation and by principal (`oidc_jwt`) or `native_identity` (`none`, `adapter_attested`), with no migration. Rows holding the old unscoped keys no longer match and are pruned by the existing job, so a message first delivered before the upgrade and retried after it runs once more (then dedupes). Verification still runs before the key is consulted, so a retry with an expired token gets `identity_expired`, not `duplicate_delivery`, and adapters must refresh the token before retrying (#63).
+276. **A revoked JWKS key is trusted for up to 10 minutes, or 30 minutes with the IdP unreachable (#62).** The cached key set is refetched lazily on the first verification after 10 minutes; if that fetch fails the stale set serves for at most 30 minutes after the last successful fetch, then verification fails closed (`identity_unavailable` for channels, `401` for admin). An unknown `kid` refetches at most once per 30 seconds, so a rotated `kid` can wait up to the 10-minute TTL under unknown-`kid` traffic. Applies to channel and admin OIDC alike.
+277. **Operator tools are not shipped in an image (#55).** `kubeclaw-admin` and `kubeclaw-store` are built from a checkout and used through `kubectl port-forward` (a port-forward bypasses the NetworkPolicies); only the keyring command runs from the broker image. A packaged operator image was a larger decision and was not made.
+278. **The e2e harness subnet and container names are fixed (#56).** The minikube subnet `192.168.58.0/24` and the host container names (`range-target-ext`, `tcp-echo-ext`, `ergo-ext`, `acme-https-ext`) are not parameterised; the harness refuses to delete a profile holding foreign namespaces or a container without its label, and the profile and namespace are configurable, but two harnesses on one host still collide on those names and that subnet.
+279. **The error-code set is open, and quota and attachment failures are `turn_error` text (#65).** The guide states that adapters must render an unknown code by its `message` and must not match on `turn_error` text. No `quota_exceeded` or `attachment_unavailable` code was added (a wire and product decision, and a distinct disabled-account code would conflict with the deliberate non-disclosure at `identity_*`), so adapters that want to react to those cases still match text. A swept or foreign blob answers `attachment not found for this channel`, deliberately the same for both so it is no existence oracle. Typed tool failures did not add a `turn_error` code: a turn that errors after failed tool calls still carries the single `turn_error` code, with the failed calls in `OutboundEnd.tool_failures`; stable End codes for quota and attachment failures remain open.
+280. **channel-web does no conversation-ownership check (#79).** The reference web adapter takes the conversation from the request body and passes it unchecked, and omits session and refresh handling, `conversation_kind` and attachments. It is a protocol vehicle for the `oidc_jwt` path, labelled so in its module docs and the guide, not a production pattern; production adapters are third-party. Narrowed by #51: the coordinator now enforces ownership for `oidc_jwt` conversations created after the upgrade (`conversation_not_owned`); `channel-web` itself remains a vehicle, and `History` and `DeleteConversation` stay scoped to the adapter, so an adapter must check its own users on them.
+281. **Legacy NULL-owner conversations stay shared; ownership is for new conversations only (#51).** Conversations that existed at the upgrade have no owner and stay open to any verified user of the instance until an operator binds them (`kubeclaw-admin conversation ls --unowned`, `conversation set-owner`). Conversations on schemes other than `oidc_jwt` are never owned. An `oidc_jwt` adapter that hosts rooms must send `conversation_kind` GROUP, or its rooms become single-owner conversations.
+282. **Shared-room content and NULL-owner messages survive a principal erase (#52).** `user erase` removes the conversations the user owns; messages the user wrote in shared-room conversations and in NULL-owner conversations are retained (room content, risk 34), and only their `message.native_identity` label is scrubbed, by equality with the user's linked subjects (the label is adapter-asserted). An operator can erase or bind the NULL-owner ones with `conversation ls --unowned`.
+283. **Audit rows, identity rows, the username and task shells are retained; no supported tombstone purge (#52).** The erased user stays as a disabled tombstone (email and password hash cleared) so a re-login resolves to it and is refused. A manual `DELETE` of the user row cascades to owned conversations and bypasses the erase path (no turn-slot or in-flight turn cancel; orphan blobs are reclaimed by the sweep, not in the same transaction).
+284. **`cancel_principal` and the conversation slot loop are in-memory and single-replica (#52, risk 169).** The erase cancels the user's turns and takes each owned conversation's slot in the coordinator process; a second replica would not see them. Task 0 also found that a delegation token is signed and stateless (no `token_epoch` for humans), so a disabled or erased human's token survives until the in-flight turn ends; admission refuses the principal for every later turn on every scheme.
+285. **The session pin is in memory and is lost on a coordinator restart (#54).** Because the session pin is in memory and is lost on a coordinator restart (single-replica coordinator, risk 169), that restart also ends the in-flight turn itself, so no turn ever continues unpinned; the pin is lost along with the turn. Unsolicited turns still land on one replica. Replies otherwise go to the session that sent the Inbound (guide section 7).
+286. **A lost Presence `typing = false` leaves a stale typing indicator until the adapter's local expiry (#59).** Presence is opt-in (`Features.presence`, field 8), live-only (never buffered or replayed, dropped when the adapter channel is full) and follows the turn's originating session (dropped if that session ends), so the adapter must expire the indicator itself (about 10 seconds without a refresh).
+287. **Secret-message residuals and misleading names (#64, #67).** Platforms may keep the secret message regardless (risk 251, unchanged). `inbound_consumed_secret` is buffered in memory: the flag is lost if both Start and End fell out of the 256-frame buffer or the coordinator restarted (in-memory, risk 169). The End has no idempotency key (spec gap G2), so an adapter that only sees the End matches the stored message by conversation and arrival order only. A duplicate delivery of a `/secret` message is flagged too (a retry after a lost reply re-stores the text). A sanitised attachment name can still be misleading to the user, and the sanitiser does not handle platform rules (Windows trailing dots and spaces, reserved device names), so adapters writing to disk must do that themselves.
+
+### From the registration policy, `docs/specs/2026-10-27-v2-registration-policy.md`
+
+Accepted risks:
+
+- The audit limiter (one row per code, subject and `via` per 60 s) is per process and in memory, so its counts are approximate; the coordinator is single-replica.
+- The gate is evaluated only at self-registration. There is no continuous authorisation: leaving an IdP group does not disable an existing account.
+- An IdP that omits `email_verified` refuses everyone once `allowed_email_domains` is set; use groups there.
+- The pending cap's advisory lock serialises approval-mode first sign-ins (acceptable at expected sign-up rates).
+- The policy is read before the advisory lock, so a registration in flight during a concurrent PUT can apply the previous policy's cap once.
+- `created_at` is NULL for users that pre-date migration 0056; `created_after` excludes them.
+- Rejecting a pending user (`disable`) does not fire `on_principal_disabled`; a later `enable` fires `on_principal_enabled`.
+- A deleted or unreadable policy row makes first sign-ins fail closed (`identity_unavailable`) until it is restored.
+- `registration set` is a full-document replace, so omitting `--allowed-group` silently clears the gate.
+
+Deferred (one line each):
+
+- Bulk disable of users.
+- Per-instance or per-issuer registration policy.
+- A configurable groups claim.
+- Approval notifications (cycle 3 of the programme builds notifications).
+- The audit limiter is per process (a shared limiter would need external state).
+- Policy read before the advisory lock (see above); moving the read under the lock would close it.
+
+### From attachment handles, `docs/specs/2026-10-28-v2-attachment-handles.md`
+
+Accepted risks:
+
+- Group exposure: handles resolve conversation-wide, so every participant's capability can fetch any attachment of the conversation; the audit row records the sending message id.
+- A document read by `read_attachment` is re-sent on every model iteration of its turn (the per-iteration re-send), bounded by the 4-read cap and the shared native document budget; nothing is persisted.
+- A 12 hex handle collision between two files of one conversation fails closed with `ambiguous_handle`.
+- The 5 MiB cap and no range support stand until cycle 4.
+- Gateway downloads are unhooked (`on_tool_result` and guard hooks do not see them); the audit row is the only record.
+- A service-mode token cannot fetch (`no_conversation`).
+- Both built-ins are offered in every conversation to a principal granted them, which adds tool-list noise.
+- The route skips the nested-call budget; the `attachment_fetch` quota bucket is the bound (none seeded).
+- Outbound files are addressable by handle (they have no stored name).
+- A database error while resolving a handle returns 500 without a deny audit row (it is not a refusal; the coordinator logs it).
+- An older coordinator reads a manifest with `uses.attachments` as declaring nothing, so register such manifests only after every coordinator is upgraded.
+
+### From the task completion hook, `docs/specs/2026-10-28-v2-task-complete-hook.md`
+
+Accepted risks and follow-ups:
+
+- No principal-to-channel routing: a user cannot be notified on their other chat channels. The hook reaches a third-party notifier capability and, since `docs/specs/2026-10-30-v2-hook-notices.md`, its `_meta["kubeclaw/notice"]` reaches the conversation the task was started in.
+- A cancel is not notified (cancelled tasks write no event), so a notifier cannot tell a cancelled task from a running one.
+- Follow-up, relaxing D4 for self-notification: a user cannot email themselves from an unverified channel, because the hook token withholds `email` there.
+- Delivered and given-up `task_event_outbox` rows are kept with no pruning job (shared with the lifecycle outbox).
+- The allow audit line is repeated once per attempt by the policy check.
+- `description`, `progress_note` and `result` are untrusted text from a model or a capability.
+- Snapshot recipients: a capability registered before a task ends gets its event; one registered after does not.
+- The sweeper's timeout statement joins `capability_manifest` on `hooks`; add a GIN index on `hooks` if the table grows.
+- Transient internal errors during delivery count as failed attempts (`internal_error`) and wait for the 24-hour `max_age`; identity mint errors (including `identity_too_large`) also retry rather than give up.
+
+### From hook notices, `docs/specs/2026-10-30-v2-hook-notices.md`
+
+Accepted risks and follow-ups:
+
+- Same conversation only; principal-to-channel routing is a separate product decision.
+- A notice from an `on_tool_result` mid-flight at cancel or timeout is lost; a crash before Step 10 loses that turn's buffered notices.
+- At-least-once delivery: a crash between send and `sent_at` can repeat a notice; without adapter `acks` the 256-frame sink buffer can drop the oldest frames.
+- A notice may interleave with a following turn; it has its own `turn_id`.
+- The 20-per-hour limit is per (principal, capability), not configurable; a skipped duplicate does not count.
+- Notices bypass `on_turn_reply` (D14); gap 6 must honour the carve-out.
+- Plain text only; no severity, structure, links or attachments.
+- An `isError` `on_task_complete` result that is retried while its capability is over the limit writes a `notice_rate_limited` audit row on every retry (a refused notice inserts no row, so the dedupe key cannot suppress the repeat).
+- The delivery worker's task is not stopped on graceful shutdown (as with the service-notice worker); a pass cut short leaves its row unsent and it is redelivered.
+
+### From task progress notes and output spill, `docs/specs/2026-10-30-v2-task-progress-and-output.md`
+
+Accepted risks and follow-ups:
+
+- No partial results: progress is one 200-character note; nothing streams to the channel.
+- Guards do not see the output: `kubeclaw.on_tool_result` guards run on the raw Job result, not the preview or the file; a guard can only suppress the whole output by withholding or replacing the result. Do not enable `reporting` for a tool whose output a policy capability must review. `on_task_complete` sees only the result text.
+- Chunk bytes live in Postgres: worst case `KUBECLAW_BACKGROUND_JOBS_MAX` x cap staged (1 GiB at defaults), plus finished outputs awaiting delivery; there is no global staged cap.
+- Finish memory is two to three times the cap per finish, with two output permits (192 MiB at the default cap, 384 MiB at 64 MiB).
+- Orphan reclaim is opportunistic: the blob of a cancelled, erased, guard-suppressed or never-delivered output is reclaimed only by a later adapter blob upload after the 1 hour grace.
+- Delivery failures lose the file for the user, not for the conversation: after the flip the blob is bound (the handle works) even if the channel never got the ref.
+- Text only, one output per task; binary output is not supported.
+- `self` is a reserved capability task external id; a capability task already stored with it loses its `complete` / `delegation` routes (none known).
+- An over-cap log now reports the real exit code instead of a fixed one.
+- An output-changed race on delivery can re-run the `on_tool_result` guard under a new turn id and queue a second hook notice.
+- When a Job result already has 10 attachment blocks plus the output ref, the model text still describes the dropped block as a user-facing attachment.
+- Staged chunks and the cancelled-output clear depend on the sweeper tick; there is no age-based backstop if the sweeper is down (bounded by the cap and the sweeper's own timeout step).
+- `graceful_shutdown::restarting_the_broker_terminates_the_old_pod_promptly` (8 s budget) fails whenever channel-matrix is running: the broker drains in-flight HTTP exchanges for up to `DRAIN_DEADLINE` (20 s), and channel-matrix's 30 s `/sync` long-poll to conduit is almost always one of them (measured 9.6-21.5 s with it, 2.1-2.4 s with it scaled to 0, 2026-11-06). Either the broker should sever idle long-polls on SIGTERM or the test should stop the long-poll first. Observed again in the gap 5b and gap 6 gates (22 s); in the gap 6 gate it passed on the --resume rerun, consistent with the drain only stalling when a /sync poll is in flight. In the gap 7 gate it failed on both attempts (21.9 s) and passed 2/2 with channel-matrix scaled to 0 (2026-11-08); the cheap fix is for the test to scale channel-matrix to 0 before restarting the broker.
+
+### From task join, `docs/specs/2026-10-30-v2-task-join.md`
+
+Accepted risks and follow-ups:
+
+- The start-text sentence is unconditional: a principal without the `kubeclaw/join_tasks` grant still reads it, and the tool is then not offered.
+- A stale per-row batch can still refuse, undeliver or defer a row that was grouped after the batch was read; each such outcome mirrors what the group pass would do and `lease_delivery` (`group_id IS NULL`) guarantees it never starts a competing turn.
+- One `llm_turn` per group: a 20-member group spends one turn but the model reads up to 64 000 characters; operators cannot cap the group size below 20.
+- Output refs beyond the tenth distinct one of a group are not on the End (still bound to the message and addressable by handle); a member's preview gets only what its result text leaves of its cap, so a long result can leave a short or empty preview.
+- A model that joins late (after results were delivered) gets a refusal and cannot recover those tasks into a group; there is no regroup.
+- Only the first result of a group carries the group header; if its guard withholds the result the header still prefixes the withheld text.
+- A member that outlives `wait_until` delivers alone and the model sees two replies; there is no second group for it.
+- No metric or admin view of open groups beyond the `group` key on tasks; an admin cannot cancel or end a group as a unit (cancel its members).
+- The group is persisted as the parallel-tool-call shape (one assistant row, one Tool row per result), not one Tool row with N blocks, because `context::render` assumes one `tool_result` per Tool row (plan ruling 1).
+- `kubeclaw/join_tasks` consumes a `tool_invocation` quota token like every built-in and passes the `on_tool_call` guard, which cannot rewrite it.
+- Two delivery workers racing for one ready group can both defer it (the loser's defer_group moves next_attempt_at before the winner's lease CAS), delaying it one backoff and counting one attempt; no double delivery. Unreachable with the required single coordinator replica.
+- A group follow-up that is retried (AlreadyHandled / Err after the guard ran) can queue an on_tool_result hook notice again on each retry (new turn id); a group multiplies the exposure of the single-task path's behaviour.
+- A member whose stored result content is gone makes every group follow-up fail; the group is given up after 50 attempts or 24 h from ready_at, each attempt spending one llm_turn quota token.
+- Closed `task_group` rows (delivered, undeliverable, refused, empty) are never purged; each keeps its `conversation_ref` copy until its conversation is deleted or its principal erased. A join racing a principal being disabled can still create a group, which the next delivery tick refuses.
+- Neither the join-order lock (`join_group` locks members `ORDER BY id`) nor the principal-erase conversation lock has a concurrent deadlock test; both follow the documented order conversation -> task_group -> task.
+
+### From the small interface items, `docs/specs/2026-10-29-v2-small-interface-items.md`
+
+Accepted risks and follow-ups:
+
+- The large upload check (is a `by_handle` capability registered) is global, so an accepted upload can fail at turn time for one user; the blob is reclaimed by the age-based sweep. No upload quota exists (risk 84): enabling the tier raises storage exposure.
+- A large body is one buffered request; each large upload costs about 2-3x its body at worst (buffer growth plus the copy made when storing). Memory bound 16 x 5 MiB + 2 x 64 MiB (plus growth), and a slow client can hold one of the 2 large-upload permits for up to the 120 second timeout. Reads of a blob above 5 MiB load it whole: at most 4 run at once (one semaphore shared by `GET /v1/blobs/:sha` and the gateway fetch, `503 too many concurrent large downloads`), each holding its whole blob (up to 64 MiB) until the body is sent.
+- A reply cut off at the output limit has the marker stored in history and replayed to the model; a model may imitate it.
+- A 12-hex handle prefix that matches both a stored and a pending attachment serves the stored one (48-bit collision, accepted).
+- The pending registry is in memory (single replica, like the live-turn set); a restart ends the turn anyway.
+- A cut tool-call block whose JSON happens to parse is indistinguishable from a whole one: the turn drops every tool call of a `max_tokens` response instead.
+- `consumed` covers every item the hook received (the same limitation as text coverage). A per-index consume is a follow-up.
+- `OUTPUT_LIMIT_TRUNCATIONS` (`crates/coordinator/src/turn/mod.rs`) is an in-process counter with no metrics endpoint (reserved name `kubeclaw_turn_output_truncated_total`); exposing it is a follow-up. Today only the warn log shows a truncation.
+- A `ping` event between a cut tool block's stop and the `message_delta` is treated as a stream error (spec 5.3, pinned by a test), so a truncation becomes the pre-cycle generic error in that rare interleaving.
+
+---
+
+### From the tool-call guard, `docs/specs/2026-10-30-v2-tool-call-guard.md`
+
+Shipped: the `kubeclaw.on_tool_call` hook (both spellings), a guard that sees every tool call's validated arguments after schema validation and before the egress gate and approval prompt, and may deny or rewrite them (65,536-byte rewrite ceiling, re-validated, builtins not rewritable); `closed` by default; `guard:<cap>` audit rows `call_denied`, `call_rewritten`, `call_guard_failed`, `call_ambiguous`. Accepted limits:
+
+- It also runs on user-mode `/mcp` capability tool calls (`turn_kind: "gateway"`, delivered by the mandatory-hook-coverage cycle); service-mode `/mcp` calls are not guarded.
+- A rewrite is audited even if a later gate (approval, egress) refuses the call.
+- Approval's own argument ceiling (`KUBECLAW_APPROVAL_MAX_ARGS_BYTES`, default 4,000 bytes) is independent: a large rewrite of a gated tool is refused with the existing "too large to review" text.
+- A guard adds up to the largest guard budget to every tool call it guards.
+- A capability whose input schema does not compile has its arguments, and rewrites, unvalidated.
+
+Follow-up: the guard path re-loads capability manifests from the store on every tool call (final-review finding); caching or sharing one load per call would trim the latency.
+
+### From mandatory hook coverage, `docs/specs/2026-10-30-v2-mandatory-hook-coverage.md`
+
+Shipped: `hook_config.<guard>.scope: "granted" | "all"` on `on_turn_pre`, `on_tool_result`, `on_turn_reply` and `on_tool_call`. `all` runs the guard for every principal (ceiling ignored, anonymous and unverified-channel senders included) with the guarded principal's identity token and, only if the guard declares `uses`, a service delegation as `svc:<capability>` (`turn/delegation.rs::service_delegation`); never user credentials (`400 mandatory_guard_user_credentials`). Setting, changing or removing an `all` hook, or replacing or deleting a capability that has one, needs `admin:roles` as well as `admin:capabilities` (`403 escalation_refused`). `on_tool_call` also runs on user-mode `/mcp` capability tool calls (`GuardEnv`/`GuardSubject` in `turn/hooks.rs`, `gateway/mcp.rs::run_mcp_guards`). No migration.
+
+- Service-mode `/mcp` calls remain an unguarded path (a capability acting as itself has no user to guard).
+- Between the `admin:roles` check and the write there is a read-then-write window (two concurrent PUTs): a capabilities-only admin racing a roles admin can overwrite an `all` hook with a manifest lacking it (never the reverse). The existing registry PUT has the same shape (`guard_workload_change`); an in-transaction check is the follow-up.
+- An `all` guard that needs conversation-scoped gateway routes (for example attachments) gets only what a service-mode delegation gets.
+- `/mcp` rewrites are not re-validated against the callee's schema (the gateway holds none).
+- An `all` reply guard turns streaming off for every user; there is no per-channel or per-principal opt-out.
+- No coverage report or `all_principals` alias; a report, if wanted later, is a read-only admin route over `effective_grants`.
+- Existing `all` hooks are not re-checked when the setter's grants change.
+- The `admin:roles` decision reads the stored manifest before the write lock, so the race above can only remove an `all` hook (a capabilities-only admin overwriting it), never add one.
+- `crates/coordinator/tests/capability_manifest_writers.rs` (the `capability_manifest` writer scan) is a tripwire with known blind spots: it scans `crates/*/src` (including `cfg(test)` modules), `deploy`, `scripts`, `reference` and `conformance` for the literal statements `insert into`/`update`/`delete from capability_manifest` (case and line breaks normalised). It misses migrations, `build.rs`, `e2e`, helm, quoted or schema-qualified table names, `TRUNCATE`/`COPY`, and table names built with `format!`.
+- A malformed stored `hook_config.<hook>.scope` (direct SQL only) is read as `granted` and logs a warning on every manifest load (not once); the hook silently stays non-mandatory.
+- Still outside `all` coverage: service-mode `/mcp` calls, the 5a output preview (never shown to the result guard) and the coordinator's own fixed texts.
+
+### From conversation context, `docs/specs/2026-10-30-v2-conversation-context.md`
+
+Shipped (migration `0063`): the opt-in `identity_claims.conversation_kind` claim (`"direct"` only for a stored kind of DIRECT; `conversation.kind` is monotonic, group absorbs) on every claim-bearing token, and the adapter frame `MessageRetracted` (`ChannelMsg` field 6, `Features.retractions` field 11) that tombstones a stored user message in place, with a 24 h `pending_retraction` for a frame that overtakes its message, a `retraction_epoch` that discards in-flight summaries, a per-(instance, ref) advisory lock, multi-pass compaction (cap 8, W/2 front chunk) and a session-loop gate slot.
+
+- A retraction arriving more than 24 h before its message is stored is lost.
+- Best effort only: the assistant's replies and `tool_use`/`tool_result` rows that quoted the message, capability-held copies, and content a turn already running used are not recalled.
+- A continuous stream of retractions can keep discarding in-flight compaction passes; a turn may end with the irreducible-prompt error until the stream pauses (bounded at 8 passes).
+- `on_task_complete` and service-mode mints read `"group"` (they carry no conversation reference); pre-migration conversations read `"group"` until their next DIRECT message.
+- A guard that refuses a first message inside `run_turn` still records the conversation kind (the write precedes the guard).
+- No sender check on a retraction (an adapter can already delete a conversation).
+- Follow-ups, none built: (1) an `on_message_retracted` notification hook for capability-held copies; (2) tombstoning or redacting derived assistant and tool rows; (3) edits as a first-class event, Matrix `m.room.redaction` translation, a Signal adapter; (4) an optional `native_message_id` on `HistoryMessage` (proto field 7).
+- Test levels: unit, `crates/store/tests/message_retraction.rs` and `retraction_locking.rs`, `crates/coordinator/tests/message_retraction.rs`, e2e `conversation_context` and `docs_conversation_context`.
+
+## 5. What to do next
+
+### 5a. Finish M2c (small)
+- ~~**Second consecutive e2e run.**~~ **Done** (2026-09-23): two back-to-back
+  full e2e runs, both 13/13 across all 5 suites, at `ea0f37a`.
+- ~~**No admin CLI exists.**~~ **Done** (`7651ac0`). `kubeclaw-admin` is a
+  thin HTTP client over the three admin REST routes — `login`, `login-oidc`
+  (ID token from stdin only), `whoami`, `users` — with tests at all three
+  levels and both review stages passed. It opens no database connection and
+  re-implements no auth or authz, so there is still exactly one
+  implementation of each.
+- ~~Merge decision~~ **Merged to `v2`** on the user's instruction (2026-09-23).
+  The standing rule still holds: **do not merge without asking**.
+
+### 5b. Context-window management — merged to `v2`
+Both M2a §2 and M2b recorded this as a **hard pre-condition** for M2d and M2e.
+It shipped (merged to `v2`), spec at
+`docs/specs/2026-09-22-v2-context-window.md`. The fixed `HISTORY_CAP = 500`
+that used to fail the turn loudly once history grew too long is gone.
+
+What it does, in short:
+- **Summarize-and-keep compaction.** Before every LLM call, `run_turn_body`
+  (`crates/coordinator/src/turn/mod.rs`) estimates the prompt size; once it
+  crosses 0.75·W, `compact()` folds the oldest safe-to-cut prefix into a
+  persisted `conversation_summary` row via an LLM summarize call, and every
+  later prompt is `[framed summary] + [messages after its cut]`. The cut
+  (`context::choose_cut`) never separates a `tool_use` from its
+  `tool_result` — `context::safe_cuts` enforces that, including for a
+  parallel multi-tool-call group.
+- **Provider-measured estimate.** `context::estimate` prefers a real
+  provider-reported `prompt_tokens` anchor over the chars/4 fallback, with a
+  staleness check so an anchor measured before the current summary existed
+  is never used to over- or under-estimate a fresh prompt.
+- **Per-group and user-text render caps.** `context::render` caps an
+  oversized user message or an oversized parallel tool-result group at
+  `W/8` tokens (head + tail + an elision marker naming the message id), so
+  one pathological message or tool result can no longer blow the whole
+  window; the full, uncapped content stays in `message` regardless.
+- **`KUBECLAW_CONTEXT_WINDOW_TOKENS`** (default `200000`, minimum `64000`)
+  replaces `history_cap` in `TurnDeps`. The coordinator binary refuses to
+  start below the minimum (a config error, not a runtime failure).
+
+See the spec for the full design, the accepted risks (§4 below), and the
+test list.
+
+### 5c. M2d part 1 — Matrix channel: **complete**
+`docs/specs/2026-09-23-v2-m2d-matrix.md`, Tasks 1-7, merged to `v2` at `9f90bfb`.
+Explicit per-scheme `channel_manifest.verification`
+(resolves accepted risk 13), the coordinator's own homeserver-side
+verification of every Matrix sender (`auth/matrix.rs`), inbound dedupe
+(`inbound_seen`), the `reference/channel-matrix` T1 adapter, and operator
+identity linking (`kubeclaw-admin link-identity`/`unlink-identity`,
+`channel:`-scoped, create-only). Proved live against a real Conduit
+homeserver (`e2e/tests/matrix.rs`) — see §4's new "From M2d part 1" accepted
+risks and the bot provisioning runbook (M16) above.
+
+### 5d. M2d part 2 — findings retention: **complete**
+`docs/specs/2026-09-24-v2-m2d-findings.md`, all tasks, merged to `v2` at
+`7677b1b`. A new built-in,
+`kubeclaw/read_message`, pages back the full text of a stored row that
+`context::render`'s W/8 cap elided behind its own marker -- including a
+row that has since been folded into a `conversation_summary`, via a new
+`retained_message_ids BIGINT[]` column (migration `0017`) that `compact`
+unions on every pass and `frame_summary` surfaces as a bounded line (the
+most recent 50 ids, `RETAINED_IDS_SHOWN`). Offsets are Unicode-scalar-char
+counts over the exact text `render` caps from (`context::extract_text`,
+now shared between the two). A `Tool`-role row additionally requires the
+producing tool to still be currently authorized, re-derived from nothing
+but the database (no capability network listing) via an unambiguous
+qualified-name prefix match, falling through to `authorize_tool` on any
+ambiguity. The live e2e (e2e/tests/findings.rs) exercises retrieval of an
+oversized USER message. The tool-row path, including producing-tool
+re-authorization, is proven by in-process integration tests
+(crates/coordinator/tests/read_message.rs), because no e2e tool can emit
+more than 100k chars with a planted sentinel. See §4's new "From M2d part 2"
+accepted risks.
+
+### 5e. M2d part 3 — CIDR-scoped egress: **complete**
+`docs/specs/2026-09-24-v2-m2d-egress.md`, all tasks, on
+`feat/v2-m2d-egress`, merged to `v2` at `ed63ee7`. `CatalogEntry` gains a
+`destination` enum -- `Host{host,port}` (today's single-server shape,
+unchanged wire format) or `Range{cidr,ports}` -- enforced as a schema-level
+`oneOf` union so a mixed entry or a stray `auth_required` key is rejected
+before any Rust code runs. A `Range` always requires a verified capability
+token naming it (`CatalogEntry::auth_required()`, computed, never a JSON
+field), independent of whether it also stamps a secret. Every `Range`'s
+`cidr` is checked at load time against a mandatory, bidirectional-containment
+deny-list -- five non-overridable networks (loopback, link-local including
+the cloud metadata address, unspecified, multicast, broadcast) plus the
+operator's declared `KUBECLAW_INTERNAL_RANGES` -- and the broker refuses to
+start if any `Range` entry exists with that setting unset. The workload
+names its destination in the path (`/<id>/<ipv4>:<port>/<rest>`), IPv4-only
+by construction (`Ipv4Addr::from_str` simply doesn't parse an IPv6 literal),
+checked against the entry's port list before any dial is attempted. The
+broker's and `tool-http-get`'s outbound clients no longer follow redirects
+or trust proxy environment variables (spec E14) -- both close paths that
+bypass every destination check this feature added, and both also apply to
+today's single-host entries. Proved live against a real in-cluster address
+(the cluster's own Postgres ClusterIP, denied) and a real fail-to-start
+case (`e2e/tests/range_egress.rs`). See §4's new "From M2d part 3" accepted
+risks.
+
+### 5g. Registry milestone — both cycles complete, merged to `v2`
+`docs/specs/2026-09-24-v2-registry-manifests.md` (cycle 1, manifests) and
+`docs/specs/2026-09-25-v2-registry-authz.md` (cycle 2, authorization
+administration). The admin REST routes and `kubeclaw-admin` CLI now cover
+the full production write path: tool/capability/channel manifests (cycle
+1), plus channel instances with real enforced ceilings, roles,
+permissions, bindings and local-user creation (cycle 2).
+
+**The milestone's definition of done is MET.**
+`e2e/tests/registry_authz_dod.rs`'s
+`the_milestone_definition_of_done_runs_with_no_fixture_at_all` runs the
+whole production-shaped flow through `kubeclaw-admin` with no fixture at
+all: register a channel type and a narrow-ceiling instance, register a
+digest-pinned tool (via the minikube registry addon, A20 —
+`e2e/tests/registry_addon.rs` proves the addon path independently), grant
+`invoke` via a role, create and bind a user, link a channel identity, send
+a message, and see the tool dispatched to a Job that runs to success with
+the result in the reply — plus two negative controls: a tool the user's
+own role allows but the channel's ceiling does not is invisible, and an
+anonymous sender gets nothing. Both cycles are merged to `v2`.
+
+Verified at `fe03c9b`:
+- Full workspace gate
+  (`scripts/test.sh --workspace --no-fail-fast -- --test-threads=4`): 871
+  passed, 0 failed, 1 ignored, across 71 test binaries.
+- The DoD e2e itself
+  (`the_milestone_definition_of_done_runs_with_no_fixture_at_all`) passes
+  live at `fe03c9b`, controller-reproduced: 1 passed.
+- Full e2e suite: 28 passed, 0 failed across 11 suites at `27fcff3`
+  (2026-09-26). The first full run at `3237c66` failed the DoD's
+  anonymous-refusal step because `matrix.rs` leaked a global anonymous
+  `llm_turn` quota bucket into the shared Postgres. That was a harness
+  isolation bug, not a product defect: the sender was still refused, one
+  gate later, and no Job was dispatched. Fixed in `27fcff3`: matrix now
+  cleans up its seeded buckets, and the DoD asserts that no anonymous
+  bucket leaked before Step 7.
+- Cycle 2 scope: 52 commits since cycle 1's `ce2afff` (63 files changed,
+  +19859/-193); whole milestone vs `v2` (`ed63ee7`) before docs: 76
+  commits, 81 files changed, +27199/-275.
+
+Worth keeping in view, beyond cycle 1's own list above:
+- `channel_instance.ceiling_role_id` is dropped (migration 0019); a
+  channel's ceiling is the set of roles bound to it via `role_binding`,
+  and always was in the only code that enforced it.
+- **Migration 0019 operator note:** 0019 also adds a CHECK that
+  `credential_ref` is a 64-char lowercase SHA-256 hex digest, and NULLs
+  any non-conforming `credential_ref` (logging a NOTICE with instance ids
+  only, capped at 20) — operators must re-mint
+  (`kubeclaw-admin channel-instance rotate-credential`) credentials for those
+  instances after upgrading.
+- `channel_instance.credential_ref` is now a SHA-256 hex digest, compared
+  in constant time; a credential is minted once (on create) or via
+  explicit rotation, never re-returned by `GET`/`LIST`.
+- The privilege-escalation guard (`kubeclaw_policy::dominates`, with the
+  named `SUPERUSER` carve-out) guards role `PUT`, every binding
+  `subject_kind`, and the target-user checks on `set-password` and
+  `/admin/identities` link/unlink — without the carve-out, the bootstrap
+  admin could never mint the system's first `invoke` grant.
+- A superuser-equivalent role can only be bound to a direct user, never a
+  group (OIDC group sync is outside admin control).
+- No user disable/delete, no local group membership administration
+  (groups arrive only via OIDC sync or as binding subjects) — out of scope
+  for this milestone (A22).
+
+**Lessons from cycle 2:**
+- Dominance checks on a role's current permissions must run inside the
+  store's `role:<name>` advisory-locked transaction (check closures), not
+  against a pre-read — a pre-read races a concurrent widening.
+- Credential rotation needs both a hash-keyed revoke after commit AND a
+  post-attach re-check, to close both interleavings around the commit.
+- e2e negative controls that diff Jobs after the reply were vacuous
+  because `JobCleanupGuard` reaps finished Jobs first — poll concurrently
+  during the send instead.
+- Lock tests must assert via `pg_locks`, or they pass vacuously (the
+  operation under test can simply be fast enough to never contend).
+- e2e tests that seed global rows into the shared Postgres (e.g. quota
+  buckets for the built-in anonymous principal) must remove them in a
+  Drop guard. A leaked global row silently changed which gate refused a
+  later suite's anonymous sender. Only a full-suite run exposed it;
+  per-test runs on a fresh DB did not.
+
+**M2e piece A merged to `v2`** once the registry milestone (both cycles)
+landed and unblocked its rule (i) — see §1 of the registry spec for why it
+was pulled out, and §5f below for the merged state.
+
+### 5f. M2e — pieces A and B complete
+What followed M2e was not the Signal adapter but the IRC channel (§5h) — a
+reference vehicle proving the same tunnel/`credential_mode: local`/
+channel-token path against a real server the e2e can run live. Signal's own
+device registration and cryptographic sender identity remain undesigned
+(§2's milestone table); the notes below stay as design context for whenever
+that work starts.
+
+The scenario-1 channel. Disconnection is the normal case for a phone channel,
+so the `pending_delivery`/redelivery path matters more here than anywhere.
+
+Signal's transport needs architectural work first, split into two pieces.
+**Piece A — CONNECT tunnel + `credential_mode: local` — is complete and
+merged to `v2`**
+(`docs/specs/2026-09-24-v2-m2e-tunnel.md`, STATUS: IMPLEMENTED): an HTTP
+`CONNECT` tunnel on the existing 8443 listener, a `Destination::Tunnel`
+catalog entry kind (disjoint field names from `Host`, rejected as a CIDR
+target), a third `TYP_TUNNEL` token type mintable only through a new
+coordinator admin route (`admin:tunnel-tokens`, enforcing that only a
+`credential_mode: local` channel type gets a tunnel token, never a mix of
+tunnel and credentialled entries), a `tcp-echo` in-cluster e2e target, and a
+minimal `reference/channel-local` adapter that obtains a real token and
+round-trips bytes through it. A tool can never obtain or use a tunnel,
+enforced by two independent gates (registration-time validation plus an
+independent re-check at Job-dispatch time) and structurally by token-type
+disjointness (`connect::handle` requires `verify_tunnel`; `proxy_handler`
+always requires `verify`/`verify_identity` and 403s outright on a
+`Destination::Tunnel` entry). See §4's new "From M2e piece A" accepted
+risks (56-63) for what this does not close.
+
+**Superseded by piece B, below:** the `admin:tunnel-tokens` route and grant
+described in the paragraph above are historical — piece B removes
+`POST /admin/tunnel-tokens` and `admin:tunnel-tokens` and replaces them
+with `POST /admin/channel-tokens` and `admin:channel-tokens`. Kept here as
+a record of what piece A actually shipped at the time.
+
+**Operator note — tunnel audit line format** (`kubeclaw-broker` logs):
+establishment/denial: `tunnel_audit event=connect|close principal=…
+entry=… dest=… decision=allowed|denied|closed
+reason=deny_list|dns_failed|not_ipv4|-`; the close line additionally
+carries `bytes_sent= bytes_received= duration_ms=`.
+
+Verified before merge, at code tip `cf02847`: 950 passed, 0 failed, 2 ignored, across 74 test binaries
+(`scripts/test.sh --workspace --no-fail-fast -- --test-threads=4`).
+Full e2e suite on a fresh `cluster-up.sh`: 32 passed, 0 failed across 12 suites
+(2026-09-26); every pre-existing suite stayed green (plan Task 12's regression check).
+Scope: 33 commits since `v2` @ `2153ffb`, 44 files changed, +8797/-57.
+
+Deviations from the plan, and why:
+- `axum::serve` plus a CONNECT-dispatching `BrokerService` (a `tower`
+  `service_fn` that branches on `Method::CONNECT` before routing) replaces
+  the plan's hand-rolled TCP accept loop — zero change to existing routes'
+  body/streaming handling, and the production binary and the test harness
+  both exercise the identical wiring.
+- The e2e `tcp-echo` target runs as a docker-bridge container
+  (`tcp-echo-ext` at `192.168.58.11:9000`), not a Kubernetes Service —
+  every pod/Service CIDR in the cluster is denied by T5's mandatory
+  deny-list, so an in-cluster target could never be reached in the first
+  place.
+- The plan's `range-target-ext` denial fixture was replaced by the e2e's
+  own pinned Postgres ClusterIP and its in-cluster hostname (the plan's
+  proposed address fell outside `KUBECLAW_INTERNAL_RANGES` and would have
+  been silently allowed, not denied).
+- `e2e/cluster-up.sh` had a real, pre-existing bug: it never reverted
+  `DOCKER_HOST` after `eval $(minikube docker-env)`, so every `docker run`
+  after that point silently ran against the *nested* minikube Docker
+  daemon instead of the host one. `range-target-ext` had been silently
+  failing to start because of this the whole time it existed; fixed here
+  (`DOCKER_HOST` unset before any host-daemon `docker run`), and
+  `cluster-down.sh` now also removes `tcp-echo-ext` before `minikube
+  delete`.
+
+**Lessons (M2e piece A):**
+- A one-shot `tokio::time::timeout` wrapped around a whole copy loop is a
+  *max lifetime*, not an idle timeout — it fires even on a connection that
+  is actively, usefully transferring data, and T8 explicitly requires no
+  max lifetime. Fixed by resetting the timeout on every successful
+  read/write instead of arming it once outside the loop.
+- A DNS-resolution failure and a deny-list refusal sharing one `Err(String)`
+  branch made the hostname-denial e2e test vacuous — it could not
+  distinguish "correctly denied by the deny-list" from "failed to resolve
+  at all" — until the error type was split (`CheckError`) and the audit
+  line was made to record both a `reason=` and the resolved destination.
+- `eval $(minikube docker-env)` mutates `DOCKER_HOST` for the rest of the
+  *shell*, not just one command — a later `docker run --network
+  <minikube-profile>` in the same script silently targets the nested
+  minikube daemon, which has no such network, rather than the host
+  daemon that created it.
+- Piping a `cargo test` invocation through `| tail` hides its real exit
+  code — a report claiming "exit 0" from a piped run must be treated as
+  unverified until reproduced without the pipe.
+
+**Piece B — `allowed_entries` on the channel manifest and centralized
+channel-token minting — is complete and merged to `v2`**
+(`docs/specs/2026-09-26-v2-m2e-allowed-entries.md`, STATUS: IMPLEMENTED): a
+channel manifest type now declares `allowed_entries`, a `NOT NULL` array of
+unique catalog-id strings (migration 0020; existing rows backfill to
+`'{}'`, fail closed). `PUT` channel registration (`admin:channels`) refuses
+an unknown catalog id and a kind/mode mismatch — a `credential_mode: local`
+channel naming a non-`Tunnel` entry, or a `brokered` channel naming a
+`Tunnel` entry — via `unknown_allowed_entries` and
+`mode_mismatched_allowed_entries`, the same validators the mint route
+re-checks at mint time (B9), so there is one implementation of the rule,
+not two. `catalog_drift`'s startup check also warns when a registered
+channel manifest's `allowed_entries` names a catalog entry that has since
+gone missing (B10).
+
+**API change:** `POST /admin/tunnel-tokens`, `kubeclaw-admin tunnel-token
+mint` and the grant `admin:tunnel-tokens` are **removed**. They are
+replaced by one route and verb for every channel token: `POST
+/admin/channel-tokens`, `kubeclaw-admin channel-token mint`, grant
+`admin:channel-tokens`. The minted token's type now follows the channel
+type's own `credential_mode` (`brokered` → `TYP_BROKER` via
+`KeyRing::mint`; `local` → `TYP_TUNNEL` via `KeyRing::mint_tunnel`) instead
+of being named by the caller. `--entry`/`entries` is now optional: omitted,
+it defaults to the channel type's whole `allowed_entries`; given, it must
+be a non-empty subset of it (no duplicates). The bounds are otherwise
+unchanged from piece A: TTL `1..=86400` seconds (default `86400`), at most
+64 entries; minting with an empty effective entry list is refused. Every
+requested entry is re-checked against the *current* catalog at mint time
+(B9) — the catalog may have drifted since registration.
+
+See §4's new "From M2e piece B" accepted risks (64-66) below for what this
+does not close.
+
+**Operator action after this upgrade (migration 0020):** every existing
+channel type's `allowed_entries` backfills to an empty list. Until an
+operator re-`PUT`s each channel type with a real `allowed_entries` list
+(`kubeclaw-admin registry put channel ...`), `kubeclaw-admin channel-token
+mint` refuses to mint anything for it — fail closed, by design (B2).
+Already-minted tokens are unaffected until they expire.
+
+Verified before merge: workspace 976 passed, 0 failed, 2 ignored, across 75 test
+binaries at `c5c3f8a` (`scripts/test.sh --workspace --no-fail-fast --
+--test-threads=4`; the two later commits touch only the e2e crate). Full e2e
+suite on a fresh `cluster-up.sh` at `9923aaa`: 33 passed, 0 failed across 12
+suites (2026-09-26); every pre-existing suite stayed green.
+Scope: 17 commits since `v2` @ `7919e8e`, 29 files changed, +4956/-1093.
+
+Deviations and rulings from the ledger:
+- The mint route's B9 freshness re-check calls Task 2's own registration
+  validators (`unknown_allowed_entries`/`mode_mismatched_allowed_entries`)
+  directly rather than a second, independent implementation. Ruled
+  deliberately: unlike piece A's Task 6 tool-reachability gate (a genuinely
+  independent second gate against tools), mint and registration here are
+  the same admin layer, so B9 is a freshness re-check of the same rule,
+  not an independent defence.
+- An unknown `credential_mode` fails closed in both the registration
+  validator and the mint route's branch, rather than falling through to
+  either token type.
+- Every post-grant refusal (a channel-token mint request that fails
+  B8/B9) is logged at `info`, matching piece A's own logging convention.
+- `identity.rs` and `matrix.rs`'s e2e raw-SQL channel reseeds are kept, not
+  replaced with a JSON `PUT`, and documented in place:
+  `channel_manifest.allowed_entries` is `NOT NULL` with the schema itself
+  requiring the field on any JSON `PUT`, but a raw SQL `INSERT` can rely on
+  the column's own `DEFAULT '{}'`, which a schema-validated JSON fixture
+  cannot.
+- `admin_auth.rs`'s testcontainers suite flakes under `--test-threads=4`
+  (`RequestTimeoutError`) — passes reliably when run alone. Noted as
+  harness load (§7's existing testcontainers-under-load guidance), not
+  fixed.
+
+**Lessons (M2e piece B):**
+- A test that seeds an entry present in neither `allowed_entries` nor the
+  catalog exercises only the first check (B8, the allow-list check) — the
+  second (B9, the live-catalog re-check) needs its own seed: an entry
+  that's IN the allow-list but has since been removed from the catalog.
+- A default-all test (`entries` omitted) over a single-entry allow-list
+  can't distinguish "all of `allowed_entries`" from "just the first
+  entry" — it needs a two-entry list to be a real assertion.
+- A schema-required field breaks every existing JSON fixture that omits
+  it, but raw SQL can rely on the column's own `DEFAULT` — exactly why the
+  e2e reseeds above stayed raw SQL instead of moving to a JSON `PUT`.
+
+### 5h. IRC channel — reference vehicle, merged to `v2`
+`docs/specs/2026-09-26-v2-irc-channel.md`, all tasks, merged to `v2`.
+A hand-written IRC client (`reference/channel-irc`,
+no `irc` crate dependency) reaches a real Ergo server through the same
+CONNECT-tunnel path M2e built (`credential_mode: local`, a `TYP_TUNNEL`
+token minted per connect via `kubeclaw-admin channel-token mint` for a new
+`irc-ergo` Tunnel catalog entry), with sender identity taken from the SASL
+`account` IRCv3 tag (`verification: none`). In place of Signal for now (see
+§5f) — the adapter is a reference vehicle proving the tunnel/
+`credential_mode`/channel-token interfaces against a server the e2e can run
+live, not a product; a production IRC or Matrix adapter belongs in a
+third-party repo. See §4's new "From the IRC channel" accepted risks
+(67-68).
+
+**Core bug found by this milestone (fixed in `95ea349`):** `run_turn_body`
+sent `OutboundStart` only after the quota check, so every quota-denied
+turn's `OutboundEnd` was unroutable and silently dropped by any channel
+whose turn→target binding comes from `OutboundStart` (matrix, irc). Fixed
+by moving `send_start` to the top of `run_turn_body`; regression test
+`crates/coordinator/tests/turn_loop.rs`
+(`a_quota_denied_turn_still_gets_an_outbound_start_before_its_terminal_end`).
+
+Verified before merge: workspace 1118 passed, 0 failed,
+2 ignored, across 81 test
+binaries at `bdbf978`. Full e2e suite on a fresh
+`cluster-up.sh`: 34 passed, 0 failed across 13 suites at
+`bdbf978`; every pre-existing suite stayed green.
+
+### 5i. Broker WebSocket upgrade stamping — D3 gap closure
+
+`docs/specs/2026-09-30-v2-broker-websocket.md` (STATUS: IMPLEMENTED
+2026-09-30), closing gap D3 from the 2026-09-27 gap-closure audit
+(`broker-topology.md` §2): architecture spec §5.1 promised "WebSocket
+upgrades are stamped at the handshake, after which the connection is a
+byte pipe," but no code path produced that behavior — `proxy_handler` had
+no upgrade machinery and `reqwest` has no client-side upgrade API.
+
+Shipped as a third parallel branch in `BrokerService::call`
+(`crates/broker/src/lib.rs`), alongside the existing CONNECT branch,
+taken when `websocket::is_websocket_upgrade` recognizes a well-formed
+handshake ahead of axum's `Router`. A catalog entry must explicitly opt
+in (`websocket: bool`, `#[serde(default)] = false`, Host-only, header
+credential position only — `crates/broker/src/catalog.rs`); the broker
+authenticates, resolves and deny-list-checks the destination
+(`connect::resolve_and_check`, reused from the Tunnel, now taking an
+`exempt` parameter for the `.svc.cluster.local` case), stamps the
+credential once, dials the upstream itself over `hyper::client::conn::
+http1` (TLS via a dedicated `rustls::ClientConfig` for `wss`, hostname-
+rebuilt `Host`/SNI — `crates/broker/src/websocket.rs`), and on a `101`
+reply upgrades both sides and runs the existing `connect::
+copy_with_idle_timeout` under a new, independent `ws_concurrency` cap.
+Independently, `proxy_handler` (`crates/broker/src/proxy.rs`) was
+hardened to strip hop-by-hop and `Sec-WebSocket-*` headers and turn a
+leaked upstream `101` into an opaque `502`, so the opt-in gate holds even
+for a request that never reaches the new branch. See §4's new "From the
+broker WebSocket milestone" accepted risks (92-96) for what this does not
+close.
+
+Files touched: `crates/broker/src/{lib.rs,proxy.rs,catalog.rs,
+dns_filter.rs,websocket.rs}` (new), `crates/broker/tests/{proxy.rs,
+websocket.rs,websocket_dial.rs,websocket_tls_provider.rs}` (new),
+`crates/proto/schemas/catalog.schema.json`, a handful of coordinator
+call sites populating the new `CatalogEntry::websocket` field on their
+own literals, `reference/fake-llm` (new `/ws-echo` route),
+`e2e/manifests/broker-catalog-patch.yaml`, `e2e/tests/{websocket.rs,
+install_render.rs}`, plus this file and the two specs above.
+
+Deviations from the design, and why — see the D3 spec's own new
+"Implementation deltas" section (§6): a runtime Host re-check alongside
+the schema-level gate, a 5-header allow-list (not the full header set)
+relaying a `101` response, the `exempt` resolve-policy parameter, and
+test-only dial access moved behind a `websocket::test_support` wrapper
+module with `dial_upstream` staying `pub(crate)`.
+
+### 5j. Tool attachments — `/workspace` materialisation, gap closure
+
+`docs/specs/2026-09-30-v2-tool-attachments.md` (STATUS: IMPLEMENTED
+2026-09-30), closing PROJECT-STATE risk 83: architecture spec §6.5
+promised "Tools get their attachments materialised as files under
+`/workspace`," but nothing ever wrote into the `emptyDir`
+`K8sJobRunner::build_job_spec` already mounted there for a
+`needs_workspace: true` tool — a tool simply never received an attached
+file.
+
+Shipped as a new, coordinator-owned init container,
+`kubeclaw-workspace-init` (the coordinator's own release image, running
+a new `unpack-workspace` subcommand), added to a tool Job's
+`initContainers` only when `needs_workspace: true` *and* the current
+turn's `owned_blobs` is non-empty — the Job spec is byte-identical to
+today in every other case. The coordinator pushes the current turn's
+owned attachments into it over the same `Api::attach` primitive that
+already feeds the main "tool" container's stdin (never a network pull
+from inside the pod — no NetworkPolicy change), using a new shared wire
+format (`workspace_frame`, one frame per attachment, sha256-verified on
+decode) that both the encoder (`jobs::k8s`) and the decoder
+(`unpack-workspace`) import from a single module so the two ends cannot
+drift. The init container writes `<workspace>/attachments/<index>-
+<sha8>.<ext>` per file plus a `manifest.json` describing them, all mode
+`0444`, and either fails closed before a byte reaches the main container
+(Kubernetes guarantees init containers run to completion before any main
+container starts) or doesn't start the attempt at all. Capped at
+`WORKSPACE_MAX_ATTACHMENTS = 8` files / `WORKSPACE_MAX_BYTES = 20 MiB`,
+enforced in the coordinator before any Job is created, with a
+model-visible message naming the breached limit's own value. A
+workspace-prep failure (init-container error, feed timeout, a real
+non-zero exit) fails only that tool call with an opaque or ordinary tool
+error; the turn otherwise continues. A `needs_workspace: true` tool's
+description gains one fixed, model-facing sentence so the model knows it
+can read the current message's attachments. See §4's new "From the tool
+attachments gap-closure milestone" accepted risks (98-100) for what this
+does not close.
+
+Files touched: `crates/coordinator/src/workspace_frame.rs` (new),
+`crates/coordinator/src/turn/workspace.rs` (new), `crates/coordinator/
+src/jobs/{k8s.rs,fake.rs,mod.rs}`, `crates/coordinator/src/bin/
+kubeclaw-coordinator.rs` (new `unpack-workspace` subcommand),
+`crates/coordinator/src/turn/{mod.rs,tools.rs}`, `crates/coordinator/
+src/config.rs` (new `KUBECLAW_WORKSPACE_INIT_IMAGE`), `deploy/base/
+coordinator.yaml`, `deploy/overlays/production/kustomization.yaml` (A14's
+`replacements` entry), `reference/tool-workspace-read` (new),
+`reference/fake-llm` (CALL_TOOL precedence, R-TA7), `e2e/tests/
+{attachments.rs,install_render.rs}`, plus this file and the spec above.
+
+Deviations from the design, and why — see the spec's own
+"Implementation deltas" section (§11): the two caps are defined once in
+`workspace_frame` rather than `turn/workspace.rs` (R-TA2); the init
+container has an explicit, fixed `resources` stanza, `requests == limits`
+(R-TA3); a workspace-prep failure is a per-call opaque error, not a
+turn-ending one, and `wait_for_pod`'s own pre-existing turn-ending
+posture is unchanged (R-TA4 — **superseded 2026-10-01 by
+`gap/followups-g1b`**: main-container infrastructure failures now fail
+only that tool call — see the "`wait_for_pod`'s own error posture,
+UPDATED (fix round 1)" note earlier in this §5j); the e2e forced-failure test exercises the
+real-exit-code `"tool exited ..."` path rather than the literal opaque
+sentence, which is unit-covered instead (R-TA5/R-TA6); and `fake-llm`'s
+`CALL_TOOL:` directive now scans ahead of its image-echo shortcut
+(R-TA7).
+
+### 5k. Shared auth helpers + main-container failure isolation — gap closure, group 1
+
+No spec file — scoped directly from the whole-branch review of the tool
+attachments milestone; see the ledger, `.superpowers/sdd/g1/progress.md`.
+Two independent, disjoint-file halves (`gap/followups-g1` for the broker,
+`gap/followups-g1b` for the coordinator) integrated as `gap/final-g1`,
+2026-10-01.
+
+**Broker half.** `crates/broker/src/proxy.rs`'s capability-token
+verification and its request header-strip block — previously duplicated
+inline in `proxy_handler` and `websocket::handle` — are now two shared
+`pub(crate)` helpers, `verify_capability_token` and
+`strip_inbound_auth_headers`; behaviour is byte-for-byte unchanged
+(`connect::handle`'s `verify_tunnel` path is a structurally different
+token `typ` and was left alone). A follow-up to that refactor (R-G1-1)
+closed a pre-existing audit gap it surfaced: `proxy_handler` now writes
+a `decision=denied` audit line for a `Host` entry's token-verification
+denial, matching the line it already wrote for a `Range` entry's —
+previously only `Range` entries got one, the same as `websocket::handle`
+and the tunnel path already did. See §4's new risk 101 for the one case
+(`Tunnel` + `credential_ref`) this still doesn't audit.
+
+**Coordinator half.** `crates/coordinator/src/jobs/k8s.rs`'s
+main-container path now matches the workspace-prep path's error
+posture — see the updated "`wait_for_pod`'s own error posture, UPDATED
+(fix round 1)" note above in §5j for the full account, including the new
+`mock_apiserver_tests` module and risk 102's residual gap. Separately,
+`workspace_frame::encode_frames` now takes borrowed
+`&[(&str, &str, &[u8])]`, so `feed_workspace` no longer clones each
+attachment's bytes before framing them. This changes no behaviour.
+
+Files touched: `crates/broker/src/{proxy.rs,websocket.rs}`,
+`crates/broker/tests/proxy.rs`, `crates/coordinator/src/{jobs/k8s.rs,
+workspace_frame.rs,bin/kubeclaw-coordinator.rs}`,
+`crates/coordinator/tests/{attachments_turn.rs,unpack_workspace_cli.rs}`,
+`crates/coordinator/Cargo.toml` and `Cargo.lock` (the dev-deps `tower`,
+`http` and `http-body-util`, all already resolved), plus this file.
+
+### 5l. Rich results (G3) + routing fallback (G8) — MERGED 2026-10-05
+
+Shipped: tool-result normalisation (audience matrix, MIME allowlist with
+magic-byte checks, `resource_link`), outbound attachments stored and served via
+`GET /v1/blobs/:sha256`, consulted links gated on `Features.consulted_links`,
+turn-scoped model images, and promotion of the most recent surviving session
+when the current one ends or is revoked. Spec
+`docs/specs/2026-10-05-v2-rich-results.md`, plan
+`docs/plans/2026-10-05-v2-rich-results.md`, adapter guide
+`docs/channel-adapter-guide.md`; e2e is run by the controller at the gate.
+
+### 5m. Gateway embeddings + the operation shape (G4) — MERGED 2026-10-05
+
+Shipped: `POST /v1/embeddings` (OpenAI-compatible; resource `llm:embeddings`, manifest
+`uses.embeddings`, quota kind `embedding_call`, migration 0028), the gateway `Operation` trait
+and generic `UpstreamClient` (`/v1/messages` unchanged on the wire except that a failure to mint the upstream token is now 500, not 502; upstream extra headers are an
+allowlist, `anthropic-version` only), the OpenAI error shape and tool-Job
+`KUBECLAW_DELEGATION_TOKEN` / `KUBECLAW_EMBEDDINGS_BASE_URL`, fake-llm and capability-echo
+vehicles. `Authorization` is never read on any gateway route. Spec
+`docs/specs/2026-10-05-v2-gateway-embeddings.md`, plan
+`docs/plans/2026-10-05-v2-gateway-embeddings.md`; e2e is run by the controller at the gate.
+Follow-up: G4b (OpenAI-compatible chat) in the roadmap.
+
+### 5n. Gateway chat completions (G4b) — MERGED 2026-10-05
+
+Shipped: `POST /v1/chat/completions` (OpenAI-compatible; resource `llm:chat`, manifest `uses.chat`,
+quota `llm_call` shared with `/v1/messages`, an SSE usage scanner, a typed streaming validator that
+requires and caps `max_tokens`/`max_completion_tokens` and pins `n` to 1, tool-Job
+`KUBECLAW_CHAT_BASE_URL` plus the one shared `KUBECLAW_DELEGATION_TOKEN` entry). The shared
+plumbing is `gateway/wire.rs` and `UpstreamConfig`, so embeddings and chat are two configurations
+of one upstream abstraction. Authentication is `x-kubeclaw-delegation`, like embeddings: the broker
+`forward_authorization` flag the G4 spec named as a prerequisite was withdrawn. Vehicles:
+`reference/fake-llm` chat completions and `reference/capability-echo`'s `chat` tool. e2e tests
+cover turn and service mode, grants, declaration and the shared quota. Spec
+`docs/specs/2026-10-05-v2-gateway-chat.md`, plan `docs/plans/2026-10-05-v2-gateway-chat.md`; e2e
+is run by the controller at the gate.
+
+---
+
+## 6. How this project works (process that has proven to matter)
+
+### Spec → plan → subagent-driven implementation
+Each milestone gets a spec in `docs/specs/`, a task-by-task plan in
+`docs/plans/`, and an SDD ledger in `.superpowers/sdd/<plan-basename>/progress.md`
+(git-ignored). **Read the ledger first** — it records every ruling, every
+defect and why each decision was made.
+
+### The design gate is where defects originate
+M2c's design was rejected **three times** by independent coherence review, and
+every finding was a controller error, not an implementer error:
+- A decomposition that made the milestone unfalsifiable (OIDC with no consumer).
+- A claim the broker could stamp OIDC secrets "the same way as Anthropic" —
+  it returns a hard 501 for body-position stamping.
+- A group-sync rule that specified only its delete half.
+- Silently narrowing "both local accounts and OIDC" to OIDC-only.
+
+Keep that gate expensive. The implementers have been reliable; the *design* is
+where the mistakes are.
+
+### Mutation-test every security property
+**Ten-plus tests on this project have passed while verifying nothing.** Several
+were written by the controller, at security boundaries. Every one was caught by
+mutation, never by reading. The rule that generalises:
+
+> A rejection test proves nothing unless the **only** difference between the
+> accepted and rejected input is the property under test.
+
+Concrete instances worth internalising:
+- A token-confusion test satisfied by *shape mismatch*, not the `typ` check.
+- `starts_with("kubeclaw/")` — a leaked hook arrives *qualified*, so it never
+  starts with that prefix.
+- Every OIDC rejection test used a *wrong* `aud`; none used an *absent* one,
+  and `jsonwebtoken` only validates claims the token carries.
+- An SSE decoder test whose payload was empty, so a decoder that discarded its
+  input entirely passed.
+
+### Every "X did not happen" assertion needs a positive control
+In the same test. Otherwise it also passes when the mechanism stops working
+altogether.
+
+---
+
+## 7. Environment (this host specifically)
+
+- **`~/.local/bin/cc` is a clang-21 shim** shadowing gcc that cannot
+  parse its own target triple, breaking any crate that compiles C (`ring`).
+  **Always build with `CC=/usr/bin/gcc CXX=/usr/bin/g++`.**
+- **`cargo` is not on PATH** — use `~/.cargo/bin/cargo`.
+- **The machine is shared.** A neighbouring project's builds regularly drive
+  load past 20 and crash the e2e cluster's apiserver (etcd I/O starvation).
+  **Check `/proc/loadavg` and `pgrep -cf rustc` before believing any e2e
+  timing failure.** Never tune product timeouts to fit it.
+- **Postgres in workspace tests**: `kubeclaw-test-support` starts ONE
+  postgres:16-alpine per test-binary process and gives each test a database
+  cloned from a migrated template (`fresh_db()`); a guard test forbids
+  per-test testcontainers. Containers are removed at exit and orphans from
+  killed runs are reaped on the next start (labels
+  `kubeclaw.test-support.pid`/`…ns`), so a `TaskStop` no longer leaks for
+  long. Server-wide views (pg_locks, pg_stat_activity, roles) are shared
+  between tests in a binary — scope such queries to `current_database()`.
+  Workspace run: ~26-33 min (was 86).
+  **Never `docker rm -f $(docker ps -aq)`** — that kills the minikube node
+  (done once; the cluster had to be restarted).
+- **E2E cluster**: minikube profile `kubeclaw-v2`, namespace `kubeclaw-e2e`.
+  `e2e/cluster-up.sh` recreates the profile (~16 min; images come from
+  `e2e/build-images.sh` on the host daemon, whose BuildKit cache survives
+  the profile delete — an unchanged tree needs <1 min of image work, a
+  first build ~25 min). To pick up code changes without a bring-up:
+  `e2e/build-images.sh && e2e/build-images.sh --load-only kubeclaw-v2`, then
+  restart the affected Deployments. `cluster-up.sh` writes checkout-local
+  state (e.g. `e2e/.ergo-tls/`): run the e2e tests from the checkout that
+  brought the cluster up, or the IRC suite fails. Don't run cluster-up
+  to fix a transient failure. Use `--test-threads=1` for e2e. **The test
+  phase can be re-run on its own** against an already-up cluster
+  (`cd e2e && cargo test -- --test-threads=1`); the tests are re-runnable by
+  design, so a killed test phase does not cost you another bring-up.
+  **The gate runner** (`e2e/gate.sh`; spec `docs/specs/2026-10-27-v2-test-speed.md`):
+  - Tiers. `e2e/gate.sh --tier full` runs every file. `e2e/gate.sh --tier smoke` runs the ten files
+    in `e2e/gate/smoke.txt` plus the no-cluster set. `e2e/gate.sh --tier affected <base-ref>` runs
+    the files that `e2e/gate/affected.map` maps from the changed paths (the diff against the merge
+    base with `<base-ref>`, untracked files included); the smoke set is added only when the change
+    selects cluster files (a docs-only change, or an edit to a no-cluster file, selects no smoke),
+    and anything under `crates/ reference/ conformance/ deploy/ e2e/` that no rule matches selects
+    full. `e2e/gate.sh --tier files <stem>...` runs exactly the named files.
+  - Options. `--dry-run` prints the selection (`GATE_CHANGED_PATHS` overrides the diff). `--out DIR`
+    names the output directory. `--resume DIR` skips every file whose last `summary.txt` line is
+    `ok` or `FLAKY_LOAD`; repeat the same `--tier` and arguments with it. It exists to survive the 2 h
+    cap on an agent's shell tool (a limit of the tool, not of the script).
+  - Exit codes. 0 only when every selected file ended `ok` or `FLAKY_LOAD`; 1 otherwise; 2 for a
+    usage or preflight error (unknown stem, bad base-ref, no `cargo`, no `kubectl` when cluster files
+    are selected); 130 on Ctrl-C and 143 on TERM.
+  - Running. No-cluster files (`e2e/gate/no-cluster.txt`) run first with no probe; cluster files run
+    one at a time, in name order, after a readiness probe and one load sample. If the load average
+    is above `GATE_MAX_LOAD` (default 16, tuned for this host; `0` disables) the gate polls every
+    30 s for up to 20 min and then proceeds anyway. Statuses: `ok`; `OUTAGE` (the cluster was not
+    ready right after the failure; retried, 3 attempts); `NOT_READY` (the 10 min readiness wait
+    expired: that file and the remaining cluster files are skipped, re-run with `--resume`);
+    `NO_RESULT` (cargo produced no test result, e.g. a build failure; not retried); `FLAKY_LOAD`
+    (failed once with end-of-file load above `GATE_MAX_LOAD`, passed on the one retry: counted as
+    passed and NAMED in the totals and in any completion report); `REAL_FAIL`. A full run also
+    prints each file's seconds against `e2e/gate/baseline-durations.txt` (lines `<seconds> <stem>
+    <tests>`; refreshed from the measured run below, so a regression shows as a positive delta;
+    the pre-change figures are kept in the measurement paragraph and the spec).
+  - Adding a test file. A file that never contacts the cluster goes in `no-cluster.txt` in the same
+    commit (`gate_selection` fails otherwise); a cluster file must be in `smoke.txt` or named by an
+    `affected.map` rule. The runner never changes the kubectl context.
+  - Concurrency. The runner reaps every recorded `kubectl port-forward` before the first file and
+    after each file, and each test process deletes every pod labelled `kubeclaw.io/e2e-probe-pod`
+    at start, whichever process made it. Concurrent ad-hoc e2e runs on the same uid, context and
+    namespace are therefore unsupported while a gate runs (they lose port-forwards and probe pods).
+  - Which tier for which change. Per task, run the tests and lints of the changed package and its
+    reverse dependencies only; changes to shared foundations (schema/protocol crates, dependency
+    manifests or lockfiles, migrations, startup/wiring code) run the whole workspace. At the end of
+    a cycle, before reporting a feature complete: one full workspace unit+integration run, plus the
+    feature's own e2e, the e2e mapped to the changed paths and the smoke set, that is
+    `e2e/gate.sh --tier affected <base-ref>` (which adds smoke only when it selects cluster files;
+    add `e2e/gate.sh --tier smoke` when it does not and the change touched runtime code) plus `e2e/gate.sh --tier files <stem>...` for the
+    feature's own files if they are not already selected. The full gate (`e2e/gate.sh --tier full`)
+    is batched: run it on the integration branch after every few merges or nightly, always before a
+    release or tag, and before merging a feature that changed shared foundations. A failure there
+    is a real regression until disproven; bisect across the batch. A docs-only change
+    (`docs/`, `CHANGELOG.md`, `README*`) needs `--tier affected` (which selects only the no-cluster
+    docs tests) or none; a comment-only edit under `crates/` still maps to cluster files.
+  **Keyring adoption:** `shared_ring()` adopts the cluster's `broker-signing-key` instead of
+  reseeding when the annotation `kubeclaw.io/e2e-keyring-generation` on the Secret equals the one on
+  both pod templates and both rollouts are complete; otherwise (and via
+  `bring_up_broker_and_coordinator()`, the forcing call) it brings up and rewrites the marker.
+  **Secret backends:** the two owner binaries (`BACKEND_OWNER_BINARIES`: `secret_backends` and
+  `capability_user_credentials`) set backend and policy per test and restore once in
+  `zz_restore_default_cluster`; every other binary entering through `ensure_control_plane` or
+  `adopt_or_bring_up` heals a drifted cluster back to backend `file` with the policy present
+  (`egress` and `range_egress` mint from `shared_ring()` too: their old private `bring_up_broker()`
+  reseeded the Secret and restarted only the broker, leaving the coordinator on the old key, and the
+  next binary that entered through `ensure_control_plane` (guard_hooks, after egress in the smoke
+  tier) failed every turn). The sweep deletes every labelled probe pod, the current
+  process's included, so probe pods assume serial runs (`--test-threads=1`, as the gate runs). **Host seeding and probes:** fixtures are seeded on
+  the host over a port-forward to Postgres (`KUBECLAW_ALLOW_SEED_FIXTURE=1` on the child only); the
+  in-pod seed path stays as a canary (`seed_e2e_fixture_in_pod`, used by `audit_admin`). Curl probes
+  run by `exec` in standing pods labelled `kubeclaw.io/e2e-probe-pod`; each process keeps its first
+  probe on the Job path as the pod-creation and NetworkPolicy-admission canary. Five probe files
+  stay on Jobs on purpose: `egress` and `attachments` run concurrent Job pairs whose outcomes are
+  asserted, `cred_positions` and `secret_backends` run one probe per process, and `tunnel` is not a
+  curl image. **Clock skew:** `KUBECLAW_OIDC_CLOCK_SKEW_SECS` (default 60, `0..=300`) is the leeway
+  on an OIDC ID token's `exp`; the e2e overlay sets 5. With the 3m Dex lifetime kept, the
+  Dex-expiry saving is 55 s per waiting test (from the token lifetime plus leeway analysis: the
+  leeway cut only; it would be 115 s had the lifetime also been shortened). Measured single-file
+  gate runs (seconds, baseline to after): `secret_backends` 1412 to 772,
+  `capability_user_credentials` 460 to 196, `capability_composition` 471 to 303,
+  `workload_identity` 289 to 160, `public_egress` 206 to 65, `capability_health` 239 to 150,
+  `identity` 407 to 308-319 (455 once, right after an image rebuild under load), `attachments`
+  194 to 118. The `background_jobs` restart wait stays at 120 s (a 75 s trial saved nothing).
+  **Test speed, measured (v2 test-speed branch @ f5ef37a4, `e2e/gate.sh --tier full`):** baseline 8750 s
+  of test time (101 files, 484 passed / 0 failed / 3 ignored) plus at least 100 min of per-file
+  host-quiet waits in the old scratchpad runner; after: 5930 s of test time (106 files, 560 passed /
+  0 failed / 3 ignored) in 5981 s wall, with no per-file waits on a quiet host. Largest movers:
+  `secret_backends` 1412 -> 762 s, `capability_user_credentials` 460 -> 193, `identity` 407 -> 310,
+  `background_jobs` 530 -> 442, `capability_health` 239 -> 132. FLAKY_LOAD files of the run: none.
+- **Pre-build before the e2e test phase, with the right `CC`.** Several e2e
+  tests shell out to `cargo build -p kubeclaw-coordinator` *during the run*
+  (`support::coordinator_binary`/`store_binary`/`admin_cli_binary`), and that
+  compile is the single largest memory spike in the whole suite — it had three
+  runs killed by the host's low-memory guard. Build them first. But the
+  helpers set `CC=/usr/bin/x86_64-linux-gnu-gcc-14`, so **pre-building with
+  any other `CC` changes `ring`'s fingerprint and cargo rebuilds the entire
+  dependency tree mid-test anyway** — which is exactly the spike you were
+  avoiding. Use the same value they do.
+- **`scripts/test.sh`** wraps a workspace run in `flock`. It is load-bearing,
+  not belt-and-braces: two concurrent suites still exhaust Docker even though
+  M2b Task 1 fixed the port collisions. It also passes `--no-fail-fast` by
+  default (so a failing binary never hides the rest); passing the flag
+  yourself is harmless.
+- **Editing an already-applied migration** (allowed only before merge) makes
+  the live e2e Postgres fail sqlx's checksum; wipe it with `kubectl -n
+  kubeclaw-e2e rollout restart deployment/postgres` (`emptyDir`) before
+  restarting the coordinator.
+- **Known harness debt:** `e2e`'s `support::run_admin_cli` and the kubectl
+  helpers wait on a child process with no timeout, so a hung port-forward
+  can block a test process indefinitely — now also reachable from the
+  registry test's Drop-guard cleanup. A bounded wait is a harness-wide
+  change, not done.
+
+### Working with subagents here
+**Every implementer subagent dispatched on this project has stalled the same
+way**: it completes the work, backgrounds its final verification run, and waits
+for a notification only the *controller* receives. Consequences:
+- Tell them explicitly to run tests in the **foreground**. It does not fully
+  prevent it.
+- **Expect to take over roughly one task in one.** Check `git log` and
+  `git status`; the work is usually complete and merely uncommitted.
+- **`TaskStop` before taking over**, then **diff the working tree**. One agent
+  resumed itself and kept editing files concurrently. Another was interrupted
+  **mid-mutation and left a skipped constant-time check in the tree** — had it
+  been committed on the agent's word, a username-enumeration oracle would have
+  shipped.
+- Tell them to **measure the test baseline themselves**; a number quoted in a
+  brief is an assertion like any other (mine was wrong once: 302 vs 308).
+- **A `Bash` call longer than 120s is moved to the background by the harness
+  unless the tool's own `timeout` parameter is set** — a shell `timeout`
+  inside the command does not prevent this. Root-caused the recurring
+  "subagent waits on its own background run" stalls above; always set the
+  tool-level timeout, not a shell one.
+
+Note (2026-10-05): `kubectl apply -k e2e/manifests` always reports conduit-egress, dex-egress and postgres-egress as "configured" — they declare `egress: []`, which the API server drops on storage, so client-side apply re-patches every time. Benign (deny-all egress either way); not drift.
+
+Note (G5a merge, 2026-10-06): the e2e suite (e2e/tests/turn_control.rs) covers ordering, owner-only cancel, Job reaping and admin cancel live; two behaviours are pinned at integration level only — gateway turn tokens dying after a cancel (crates/coordinator/tests/turn_control.rs) and cancelling a schedule-fired turn (schedule_lifecycle cancel tests). Risk 172 addendum: the turn-start orphan heal appends a synthetic tool_result at the END of history; if later rows already follow the orphaned tool_use, the pair is not adjacent and a provider may still reject that history (rare: needs a dropped-but-committed assistant INSERT followed by further rows).
+
+Note (G5b merge, 2026-10-07): the gate e2e ran file-by-file because a neighbouring project's IO starved the minikube apiserver; five files were retried after an apiserver outage and each re-ran clean on a calm host. Deadline/sweeper paths are covered at integration level only. The synthetic `kubeclaw/task_result` exchange is tested against fake-llm, not a real provider (the tool definition is included whenever history holds the pair).
+
+Note (G5c merge, 2026-10-07): gate workspace 2476/0/2 (54 Docker CreateContainer timeouts under host load, all re-run green per binary), e2e 134/0/3 (per-file calm-gated driver; background_jobs re-run clean after three apiserver-outage attempts). The e2e support code calls kubectl without `--context` (the driver pinned a private KUBECONFIG after another project switched the shared context) — follow-up. The final wave also fixed a G5b defect: a follow-up produced while no adapter is attached (e.g. right after a coordinator restart) was dropped and marked delivered; delivery now defers until a live session exists.
+
+Note (G6a, 2026-10-08): `image` is unverified for externally run images (risk 211); broker workload tokens for catalog credentials stay hand-minted (risk 217, resolved for workload capabilities by G6b); validation of a manifest's endpoint and `workload` is put-only (risk 216); the reference NetworkPolicy is advisory unless applied (risk 215). Review-time changes to the design: the capability HTTP client never follows redirects; a positive review is cached for at most 15 minutes (never past the token's own `exp`); the limiter buckets are failure 10 per minute and success 20 per minute per ServiceAccount (burst equal to the rate) and a global 50 with 10 per second refill; a `503 token_review_unavailable` spends one token of the global bucket (it bounds apiserver load) and writes one unverified audit row, deduplicated per `(resource, reason)` per minute, but never touches the pair's failure bucket or the review cache; the mint/rotate vs put-`workload` race is closed by ordering (the epoch is read before the manifest is re-read on mint; rotate reads the manifest after the epoch bump). Harness: every e2e `kubectl` call is pinned to the `kubeclaw-v2` context, which resolves the G5c note above that said the e2e support code used no `--context`. The `R3` comment in `registry_routes.rs` now states the scheme rule for every manifest and the host rule for `workload` manifests; legacy manifests' hosts remain unvalidated. Final-review fixes: an unverified-claim refusal row is written with principal NULL (so a per-principal audit query shows only verified events), and `FakeTokenReviewer` exists only under `cfg(any(test, feature = "test-fakes"))`.
+
+Note (G6a merge, 2026-10-08): gate workspace 2577/0/2 (no Docker timeouts), e2e 150/0/3 (per-file calm-gated driver with a pinned private KUBECONFIG; workload_identity re-run 8/8 at the fix commit). The gate found a kubeclaw-admin CLI defect — every registry 409 was rewritten to the channel in-use text, hiding the coordinator's message (incl. the workload-taken conflict); now any non-empty 409 body is shown. G6c (health/readiness, mTLS, per-source exchange limiter, admission-enforced capability egress) is next; G6b (declarative credentials) shipped after it.
+
+Note (G6b, 2026-10-08): third-party credentials for externally-deployed capabilities are in (`docs/specs/2026-10-08-v2-capability-credentials.md`, plan `docs/plans/2026-10-08-v2-capability-credentials.md`; risks 221-226): no migration, one schema bound, one `Reason`, one `KeyRing` method, one added exchange step; a manifest alone confers nothing (the operator's `credential:<id>` grant does). G6c (capability health/readiness and registry status, mTLS, a broker ingress policy and per-source exchange limiter, an admission-enforced capability egress variant) is next.
+
+Note (G6b merge, 2026-10-08): gate workspace 2631/0/2, e2e 154/1/3 — capability_credentials 5/5; the one failure is a known flake in the G5c test background_jobs::a_background_job_reaches_the_llm_as_the_user_and_is_refused_after_a_cancel (the reaper can delete the Job before a refused call is observed; passed 8/8 twice alone). Follow-up: replay the Job's delegation from its token Secret after the cancel instead of relying on the pod, scope the deny count to a post-cancel high-water mark, and fail fast when the Job disappears. Final review also added a guard: setting/changing a capability's workload requires dominating its service principal's effective grants.
+
+Note (G6c, 2026-10-08): capability health and the circuit breaker are in (`docs/specs/2026-10-08-v2-capability-health.md`, plan `docs/plans/2026-10-08-v2-capability-health.md`; risks 227-232): one table (migration 0032), a typed `CapabilityError`, a prober, a probe identity, one breaker on both listing paths. What remains of G6c: mTLS coordinator-to-capability (risk 212), a broker ingress policy and per-source exchange limiter (risk 214), an admission-enforced capability egress variant (risk 215).
+
+Note (G6c merge, 2026-10-09): gate workspace 2720/0/2, e2e 159 total (157 passed at the gate commit; the 2 capability_health failures were a test setup error — turns sent as an unlinked native identity — fixed in a27f5ffb and re-run 4/4 three times). Final review raised call/hook-site health signals to pre-response connection failures only (user arguments can no longer hide a capability); accepted residual: a call that crashes the capability process before the status line still counts (risk 228).
+
+Note (G7, 2026-10-09): option A (`adapter_attested`) was chosen by the user and is implemented on `feat/device-bound-identity` (`docs/specs/2026-10-09-v2-device-bound-identity.md`, plan `docs/plans/2026-10-09-v2-device-bound-identity.md`; risks 233-246): migration 0033, a third trust class beside verified and unverified with its own protected cap `attested-ceiling`, fingerprint pinning and `needs_relink`, link codes with two-step consent, `dm_only`, identity audit rows, three conformance advisories. Deferred: `identity relink-instance` and `group_policy: members`. Gate pending. Changelog notes: `PUT /admin/registry/channels/:type` now answers with a JSON body (`{}` or `{"warnings":[...]}`) instead of an empty one (additive; the CLI reads it through `registry_put_warnings`); a manifest created directly as `adapter_attested` is audited as `verification:(new)->adapter_attested`; moving `adapter_attested` to `none` warns that the unverified ceiling may be wider. Rollback: an older binary on schema 0033 ignores `needs_relink`/`adapter_attested` (see INSTALL section 11a), so move types to `none` first.
+
+Note (secret backends, 2026-10-12): external secret backends, dynamic services and per-user credentials are implemented on `feat/secret-backends` (`docs/specs/2026-10-10-v2-secret-backends.md`, plan `docs/plans/2026-10-10-v2-secret-backends.md`; risks 247-263): migrations 0034-0037, async `SecretStore` with `file`/`kubernetes`/`vault` and a cache for shared and external values only, the coordinator-only :8444 write endpoint, descriptors in the broker token with owner/binding/boundary/deny-list checks on every request, `/secret` interception with preview, group refusal and `Redact`, modes A/B/C, the reaper (backend first, then Postgres), `reference/tool-http-request` and Matrix redaction. Operator docs: `docs/INSTALL.md` "Operating secret backends and dynamic services". Note for operators: with `KUBECLAW_SECRET_BACKEND=file` the CLI's `backend_read_only` message for `secret set` suggests `secret register`, but registration is refused unless the reference kind matches the backend (`k8s:` needs `kubernetes`, `vault:` needs `vault`). Deferred and out of scope: OAuth "connect account", per-user credentials for capabilities (shared services via G6b only), AWS/GCP backends, envelope encryption, services without a credential, a user HTTP API, migrating IRC `credential_mode: local` secrets, raw TCP, multi-replica cache coherence, backend-to-backend migration tooling. Gate pending.
+
+Note (secret backends merge, 2026-10-12): gate workspace 3415 passed / 2 failed: the repo guard caught the broker's real-Vault tests starting their own testcontainer (fixed: the Vault dev container now lives in `kubeclaw-test-support::vault`, with the pid labels the orphan reaper uses); `capability_health::the_prober_loop_probes_and_stops_on_shutdown` (G6c, untouched here) failed once under load and passed 3/3 alone. e2e 203/0/3 with `--test-threads=1`: `secret_backends` (13) re-run alone after a blanket `kubectl rollout restart` of the namespace had restarted the in-memory Vault dev server and wiped its Kubernetes auth (`e2e/secret-backends-up.sh post` restores it). Harness lesson: restart only broker and coordinator between runs; Vault (dev mode) and Conduit (`emptyDir`) lose state on restart. The kube-apiserver on the kubeclaw-v2 profile restarts roughly hourly (163 restarts in 8 days); a run that overlaps one fails whatever file is mid-setup.
+
+Note (public egress, 2026-10-24): a fifth catalog destination, `public` (`docs/specs/2026-10-24-v2-public-egress.md`, plan `docs/plans/2026-10-24-v2-public-egress.md`), lets a tool fetch an https URL on an operator-bounded host list through the broker; operator docs: `docs/INSTALL.md` section 8, "A `public` entry". The exfiltration channel it opens is documented there, not as a numbered risk.
+
+Note (tool grants and task progress, 2026-10-24): per-tool capability grants and the task progress note (`docs/specs/2026-10-24-v2-tool-grants-and-task-progress.md`, plan `docs/plans/2026-10-24-v2-tool-grants-and-task-progress.md`; migration 0053). Milestone row: per-tool capability grants and the task progress note, merged to `v2`. Risks, un-numbered: (1) a principal with only per-tool grants costs one audit row per safe-named listed tool per turn (a 40-tool capability is 41 rows a turn for that user); (2) a principal holding only `capability:<c>/<tool>` is not covered by that capability's guard or lifecycle hooks, and narrowing from `capability:<c>` silently drops them (no admin-time warning); (3) the listing pre-check dials a capability whenever the raw grants name or cover it, including a capability-level grant that a channel ceiling or trust cap removes (a dial every turn, then one deny row per safe-named tool where before it was one row and no dial). Call audit rows now name `capability:<c>/<tool>` even for capability-level grants, so an audit query filtering on `capability:<c>` alone misses them. A capability-written progress note is untrusted text shown to the model unframed, like the task description.
+
+Note (tool scratch, 2026-10-25): a writable `/tmp` for every tool Job (`docs/specs/2026-10-25-v2-tool-scratch.md`, plan `docs/plans/2026-10-25-v2-tool-scratch.md`; migration 0054), merged to `v2`. Risks, un-numbered: (1) no `ephemeral-storage` request is added, so many concurrent Jobs at the ceiling can overcommit node disk (the docs tell authors to set `resources.requests.ephemeral-storage`); (2) enforcement is the kubelet's eviction, 10 to 70 seconds after the overrun, and a cluster with `LocalStorageCapacityIsolationFSQuotaMonitoring` gives ENOSPC instead, which the tool must handle; (3) if the supervisor sees a real terminated state before the Evicted reason lands, a background task reads `tool exited 137: ...` instead of `the tool's pod was lost` (still an error, never a success); (4) `HOME` and `TMPDIR` are owned by the scratch volume: a same-named `base_url_envs` entry is not refused but is dropped from the Job's env, so each name appears once with `/tmp`; (5) `/tmp` is a writable `emptyDir` and an `emptyDir` cannot be `noexec`, so code that gets into a tool (for example via prompt-injected arguments to a CLI) can now write and execute a payload; egress (broker and restricted DNS only), dropped capabilities, no privilege escalation and no secrets are unchanged, so this is a small hardening regression, not a new reach. (6) an evicted tool that traps SIGTERM and exits 0 leaves its pod `Succeeded` with no reason (verified on v1.35), so eviction is also detected from the kubelet's `Evicted` Event, which needs `events: list` in Role `coordinator-jobs`; Events are best-effort (the apiserver may drop or rate-limit them; default TTL 1 h), so a lost Event on a tool that then exits 0 cleanly can still read as success, and without the RBAC rule the coordinator falls back to the pod status with a WARN. The scratch e2e eviction test is timing-sensitive.
+
+Note (HTTPS_PROXY, 2026-10-25): standard `CONNECT` proxying to `public` catalog entries (`docs/specs/2026-10-25-v2-https-proxy.md`, plan `docs/plans/2026-10-25-v2-https-proxy.md`), merged to `v2`. Risks, un-numbered: (1) opaque stream: the broker bounds the dialled address chosen from the CONNECT host but never sees the TLS stream, so it cannot stop SNI or Host domain fronting through a CDN inside an admitted host, and with `any_public` a tool may tunnel any protocol to any listed port of any public host (the operator's `hosts` and `ports` choice; docs recommend `hosts`); (2) token echo: the proxy URL in a tool's environment carries the Job's token and can be echoed by a verbose client or env dump into the model's context; no new authority (the token file is already readable) and it expires with the Job; (3) the per-principal cap of 32 is shared by concurrent Jobs of one principal; (4) a CONNECT with no credential to a non-Tunnel authority changed from 404 to 407; (5) an in-cluster `https://` name used with the proxy env is refused, since there is no `NO_PROXY`.
+
+Note (tcp entries, 2026-10-26): `tcp` catalog entries (`docs/specs/2026-10-26-v2-tcp-entries.md`, plan `docs/plans/2026-10-26-v2-tcp-entries.md`), merged to `v2` (tool-pod programme item 3 of 5). Risks, un-numbered: (1) opaque stream: an admitted `host:port` may carry any protocol, so the operator's `hosts`, `cidrs` and `ports` are the whole bound; (2) `cidrs` does not confine names: a `hosts` name resolving to a public address outside `cidrs` is dialled, by design (naming the host is the grant) and pinned by a test; (3) the 300 s idle timeout is fixed with no per-entry knob (follow-up: an optional per-entry field; ssh and libpq users need app-level keepalives meanwhile); (4) a tool image that needs a client without CONNECT support must ship socat or ncat (no in-product forwarder); (5) a strict IPv4 literal refused by every entry is now audited `kind=tcp, reason=not_admitted` where item 2 audited `kind=public, reason=bad_host`; (6) the e2e uses range-target-ext's plain-TCP port and the https fixture, not a banner-first fixture (the broker integration suite covers server-speaks-first).
+
+Note (egress profiles, 2026-10-26): operator egress profiles (`docs/specs/2026-10-26-v2-egress-profiles.md`, plan `docs/plans/2026-10-26-v2-egress-profiles.md`), merged to `v2` (tool-pod programme item 4 of 5). Risks: (1) traffic of a bound pod bypasses the broker, so there is no per-connection audit (correlate with CNI flow logs); (2) `dns: cluster` reopens DNS tunnelling and lets the pod enumerate cluster Services by name; (3) an operator `ipBlock` covering pod, service, node or metadata ranges bypasses the broker and reaches other workloads (the INSTALL example uses `except`); (4) `NET_RAW` needs `allowPrivilegeEscalation: true` on those pods; (5) a namespace enforcing PSA `restricted` rejects NET_RAW or escalation, `baseline` does not allow adding NET_RAW either, so a NET_RAW profile needs the namespace at `privileged` (or a PSA exemption), which loosens the control plane too (ping and `dns: cluster` work under `baseline` and `restricted`; the install sets no PSA labels); (6) some nmap modes need capabilities beyond `NET_RAW` and are unsupported; (7) tag bindings are only as strong as the registry's tag immutability (a WARN flags non-digest images); (8) no progress channel for long scans, results capped at 8 MiB, no partial result on a deadline; (9) the profiles file is read at startup only, so a binding change needs a coordinator restart and mismatched calls fail until then. Runtime NET_RAW and ping are not exercised in e2e (unit tests pin the Job spec); the e2e proves direct egress and cluster DNS against an unprofiled twin.
+
+Note (tool pod small items, 2026-10-27): declarable uid/gid and `/dev/shm` sizing (`docs/specs/2026-10-27-v2-tool-pod-small.md`, plan `docs/plans/2026-10-27-v2-tool-pod-small.md`; migration 0055), merged to `v2` (tool-pod programme item 5 of 5). Decided and recorded (M10, M11): IPv6 through the broker is not built (the broker is IPv4-only by type; dual-stack means a v6 SSRF blocklist and a dual-stack e2e cluster, with no scenario demanding it), and plain-HTTP through the broker is not built (it needs a new absolute-form `HTTP_PROXY` interface; an `http://` URL from a tool hangs until the connect timeout); the workaround for both is an egress profile (item 4), a weaker posture. Risks, un-numbered: (1) `/dev/shm` pages are node memory and foreground tool Jobs have no concurrency cap, so the aggregate worst case is the ceiling times the Jobs running at once (documented, not enforced; registration warns when a tool sets `shm_mib` without `resources.limits.memory`); (2) there is no operator restriction on declared uids (any non-root uid passes PSA `restricted`; pods share no storage); (3) gid 0 images (OpenShift-style root-group ownership) are unsupported and must be rebuilt with a non-zero group; (4) an image that cannot run as its declared uid fails like any tool error.
+
+Note (v2 test speed, 2026-10-27): a tiered e2e gate runner and five harness speed-ups (`docs/specs/2026-10-27-v2-test-speed.md`, plan `docs/plans/2026-10-27-v2-test-speed.md`), merged to `v2`. The only product change is the config knob `KUBECLAW_OIDC_CLOCK_SKEW_SECS`. Risks, un-numbered: (1) a heal that restores the wrong state could mask a backend-owner failure: it runs only in non-owner binaries and only when the observed state differs from the default (backend `file`, policy present); (2) a hand-edited Deployment (marker removed) forces a safe, slower bring-up; (3) host seeding needs a local `cargo build` of the coordinator and `kubectl port-forward`; (4) a standing probe pod shares network state across a file's probes (each probe opens a fresh connection and wipes `/tmp`; the per-process Job canary covers admission); (5) `FLAKY_LOAD` can hide a real intermittent failure, so it is counted and named; (6) the gate reaps recorded port-forwards, so a concurrent ad-hoc run on the same uid and context loses its forwards; (7) the Dex lifetime stays 3m, so only the leeway saving (55 s) applies. Not built: per-file env hoisting, merged workspace test binaries / nextest, a second cluster lane, a prober-interval knob.
+
+Note (task join, 2026-11): `kubeclaw/join_tasks` (`docs/specs/2026-10-30-v2-task-join.md`, plan `docs/plans/2026-10-30-v2-task-join.md`; migration `0062`), cycle 5b of the second scenario-gap programme: groups 2 to 20 tasks of one conversation so ONE follow-up turn delivers them (one assistant message with N `tool_use` blocks and one Tool row per result, every member and the group flipped in one transaction), per-member authorization, a group give-up clock from `ready_at`, erasure of groups with their conversation or principal. Test levels: unit, `crates/store/tests/task_group.rs`, `crates/coordinator/tests/task_join.rs`, e2e `task_join`.

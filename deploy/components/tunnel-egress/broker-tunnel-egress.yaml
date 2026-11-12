@@ -1,0 +1,35 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: broker-tunnel-egress
+spec:
+  # NetworkPolicies are additive: this ADDS egress rules to the broker; the existing
+  # `broker-egress` policy (broker-dns, coordinator gateway, any secret-backend rules) is
+  # untouched.
+  podSelector:
+    matchLabels:
+      app: broker
+  policyTypes:
+    - Egress
+  egress:
+    # One clause per Tunnel catalog entry. Replace the placeholder CIDR (RFC 5737 TEST-NET
+    # addresses, which route nowhere) with the address(es) the entry's `tunnel_host` resolves
+    # to, and the port with its `tunnel_port`. Add one clause per entry; delete the example
+    # you do not use.
+    #
+    # Catalog entry this clause pairs with (broker-catalog ConfigMap):
+    #   { "id": "chat-api", "tunnel_host": "api.chat.example", "tunnel_port": 443 }
+    - to:
+        - ipBlock:
+            cidr: 203.0.113.10/32
+      ports:
+        - protocol: TCP
+          port: 443
+    # Catalog entry: { "id": "chat-ws", "tunnel_host": "ws.chat.example", "tunnel_port": 443 }
+    # A host behind a provider with a published range can take a CIDR instead of a /32.
+    - to:
+        - ipBlock:
+            cidr: 198.51.100.0/28
+      ports:
+        - protocol: TCP
+          port: 443
