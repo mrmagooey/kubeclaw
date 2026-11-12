@@ -25,6 +25,7 @@ docs_system_prompt_turn_pre_args
 docs_task_complete_hook
 docs_tcp_entries
 docs_tool_approval
+docs_tool_call_ask
 docs_tool_call_meta
 docs_tool_grants_task_progress
 docs_tool_pod_small

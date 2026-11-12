@@ -6,6 +6,8 @@ search with subagents", the "(medium) Tool calls in a turn run sequentially" ite
 This is the authoritative spec; it states the reconciled decisions only (later revisions are folded in, section 17 lists
 code facts that differed from the design and how they were resolved).
 
+Amendment 2026-11-12 (`docs/specs/2026-11-12-v2-tool-call-ask.md`, section 3): the statement that an approval never overlaps another call holds for statically gated tools only. Eligibility is decided before the guards run, so a guard-asked call (a `kubeclaw.on_tool_call` guard answering `ask`) stays in its parallel segment and can prompt while earlier admitted siblings execute.
+
 ## 1. Problem
 
 A model may emit several `tool_use` blocks in one reply (the validator and the stored history already accept this), but the

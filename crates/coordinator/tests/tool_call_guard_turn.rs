@@ -938,3 +938,216 @@ async fn the_guard_authorization_is_memoised_across_a_turns_calls() {
     assert_eq!((calls1, calls3), (1, 3), "positive control: the guard was dialled once per call");
     assert_eq!(n1, n3, "one authorization decision per turn, however many calls it makes");
 }
+
+// ---------- ask (docs/specs/2026-11-12-v2-tool-call-ask.md 3, 4.2, 4.4) ----------
+
+fn ask_meta(reason: Option<&str>, args: Option<Value>) -> Option<Value> {
+    let mut m = json!({"kubeclaw/verdict": "ask"});
+    if let Some(t) = reason {
+        m["kubeclaw/user_message"] = json!(t);
+    }
+    if let Some(a) = args {
+        m["kubeclaw/arguments"] = a;
+    }
+    Some(m)
+}
+
+/// `(resource, verdict, reason)` of every approval audit row.
+async fn approval_audit(w: &W) -> Vec<(String, String, String)> {
+    sqlx::query_as("SELECT resource, verdict, reason FROM authz_audit WHERE resource LIKE 'approval:%' ORDER BY id")
+        .fetch_all(&w.pool)
+        .await
+        .unwrap()
+}
+
+fn peeks(w: &W) -> usize {
+    w.cap.calls().iter().filter(|(_, _, t)| t == "peek").count()
+}
+
+#[tokio::test]
+async fn an_ask_on_an_ungated_tool_prompts_and_approve_runs_it() {
+    let args = json!({"q": 1});
+    let w = world(peek_script(args.clone()), &[guard("ga", json!({}))], answer(mail_cap(), "ga", ask_meta(None, None))).await;
+    let r = spawn_turn(&w, "c1").await;
+    let (code, text) = prompt(&w, 1).await;
+    assert!(text.contains("approval requested by guard ga"), "{text}");
+    assert!(!text.contains("reason given by guard"), "{text}");
+    assert_eq!(peeks(&w), 0, "nothing ran before the decision");
+    decide(&w, "c1", &code, Decision::Approve);
+    finish(r).await;
+    assert_eq!(peeks(&w), 1, "dialled once");
+    assert_eq!(mail_args_seen(&w), vec![args]);
+    assert_eq!(seen(&w, 1, "c1").0, "peeked");
+    assert_eq!(reasons(&guard_audit(&w).await), vec![("guard:ga", "allow", "call_asked")]);
+    assert_eq!(reasons(&approval_audit(&w).await), vec![("approval:mail__peek", "allow", "approved")]);
+}
+
+#[tokio::test]
+async fn an_ask_with_a_reason_shows_it_in_the_prompt() {
+    let w = world(
+        peek_script(json!({})),
+        &[guard("ga", json!({}))],
+        answer(mail_cap(), "ga", ask_meta(Some("looks risky"), None)),
+    )
+    .await;
+    let r = spawn_turn(&w, "c1").await;
+    let (code, text) = prompt(&w, 1).await;
+    assert!(text.contains("\napproval requested by guard ga\n"), "{text}");
+    assert!(text.contains("reason given by guard ga: \"looks risky\""), "{text}");
+    decide(&w, "c1", &code, Decision::Deny);
+    finish(r).await;
+}
+
+#[tokio::test]
+async fn a_rewrite_and_ask_prompts_with_the_rewritten_arguments_and_both_lines() {
+    let rewritten = json!({"to": "safe@example.com"});
+    let w = world(
+        // the ungated `peek` takes free-form arguments, so the rewrite is accepted whatever its shape
+        peek_script(json!({"to": "evil@elsewhere.example"})),
+        &[guard("ga", json!({}))],
+        answer(mail_cap(), "ga", ask_meta(None, Some(rewritten.clone()))),
+    )
+    .await;
+    let r = spawn_turn(&w, "c1").await;
+    let (code, text) = prompt(&w, 1).await;
+    assert!(text.contains(&canonical_args(&rewritten)), "{text}");
+    assert!(!text.contains("evil@elsewhere"), "{text}");
+    let modified = text.find("arguments were modified by guard ga").expect(&text);
+    let asked = text.find("approval requested by guard ga").expect(&text);
+    assert!(modified < asked, "the rewrite line comes first: {text}");
+    decide(&w, "c1", &code, Decision::Approve);
+    finish(r).await;
+    assert_eq!(mail_args_seen(&w), vec![rewritten]);
+    assert_eq!(
+        reasons(&guard_audit(&w).await),
+        vec![("guard:ga", "allow", "call_rewritten"), ("guard:ga", "allow", "call_asked")]
+    );
+}
+
+#[tokio::test]
+async fn a_declined_ask_refuses_with_the_declined_text_and_no_dial() {
+    let w = world(peek_script(json!({})), &[guard("ga", json!({}))], answer(mail_cap(), "ga", ask_meta(None, None))).await;
+    let r = spawn_turn(&w, "c1").await;
+    let (code, _) = prompt(&w, 1).await;
+    decide(&w, "c1", &code, Decision::Deny);
+    finish(r).await;
+    let (text, is_error) = seen(&w, 1, "c1");
+    assert!(text.contains("declined") && is_error, "{text}");
+    assert_eq!(peeks(&w), 0);
+    assert_eq!(reasons(&approval_audit(&w).await), vec![("approval:mail__peek", "deny", "declined")]);
+}
+
+#[tokio::test]
+async fn after_declining_x_an_ask_on_y_prompts_and_x_again_repeats_without_a_prompt() {
+    let (x, y) = (json!({"q": "x"}), json!({"q": "y"}));
+    let script = vec![
+        batch(vec![call("c1", "mail__peek", x.clone())]),
+        batch(vec![call("c2", "mail__peek", y.clone())]),
+        batch(vec![call("c3", "mail__peek", x.clone())]),
+        done(),
+    ];
+    let w = world(script, &[guard("ga", json!({}))], answer(mail_cap(), "ga", ask_meta(None, None))).await;
+    let r = spawn_turn(&w, "c1").await;
+    let (code, text) = prompt(&w, 1).await;
+    assert!(text.contains(&canonical_args(&x)), "{text}");
+    decide(&w, "c1", &code, Decision::Deny);
+    let (code, text) = prompt(&w, 2).await;
+    assert!(text.contains(&canonical_args(&y)), "different arguments prompt again: {text}");
+    decide(&w, "c1", &code, Decision::Approve);
+    finish(r).await;
+    assert_eq!(w.sink.prompts().len(), 2, "the repeat of X did not prompt");
+    assert!(seen(&w, 1, "c1").0.contains("declined"));
+    assert_eq!(seen(&w, 2, "c2").0, "peeked");
+    assert!(seen(&w, 3, "c3").0.contains("declined"), "{:?}", seen(&w, 3, "c3"));
+    assert_eq!(peeks(&w), 1, "only Y ran");
+    let reasons_seen: Vec<String> = approval_audit(&w).await.into_iter().map(|r| r.2).collect();
+    assert_eq!(reasons_seen, vec!["declined", "approved", "repeat_declined"]);
+}
+
+#[tokio::test]
+async fn a_declined_statically_gated_tool_short_circuits_a_later_asked_call() {
+    let script = vec![
+        batch(vec![call("c1", "mail__send", json!({"to": "a@example.com"}))]),
+        batch(vec![call("c2", "mail__send", json!({"to": "b@example.com"}))]),
+        done(),
+    ];
+    let w = world(script, &[guard("ga", json!({}))], answer(mail_cap(), "ga", ask_meta(None, None))).await;
+    let r = spawn_turn(&w, "c1").await;
+    let (code, _) = prompt(&w, 1).await;
+    decide(&w, "c1", &code, Decision::Deny);
+    finish(r).await;
+    assert_eq!(w.sink.prompts().len(), 1, "the second call is declined without a prompt");
+    assert!(seen(&w, 2, "c2").0.contains("declined"), "{:?}", seen(&w, 2, "c2"));
+    assert_eq!(sends(&w), 0);
+}
+
+#[tokio::test]
+async fn an_ask_on_a_statically_gated_tool_prompts_once() {
+    let w = world(
+        send_script(json!({"to": "a@example.com"})),
+        &[guard("ga", json!({}))],
+        answer(mail_cap(), "ga", ask_meta(None, None)),
+    )
+    .await;
+    let r = spawn_turn(&w, "c1").await;
+    let (code, text) = prompt(&w, 1).await;
+    assert!(text.contains("approval requested by guard ga"), "{text}");
+    decide(&w, "c1", &code, Decision::Approve);
+    finish(r).await;
+    assert_eq!(w.sink.prompts().len(), 1, "one prompt, not one for the static gate and one for the ask");
+    assert_eq!(sends(&w), 1);
+}
+
+#[tokio::test]
+async fn a_scheduled_turn_ask_is_refused_no_user() {
+    let w = world(peek_script(json!({})), &[guard("ga", json!({}))], answer(mail_cap(), "ga", ask_meta(None, None))).await;
+    run_kind(&w, TurnKind::Scheduled, "c1").await;
+    assert_eq!(seen(&w, 1, "c1").0, "This tool requires approval but no user is present to approve it.");
+    assert!(w.sink.prompts().is_empty());
+    assert_eq!(peeks(&w), 0);
+}
+
+#[tokio::test]
+async fn a_builtin_can_be_asked() {
+    // `ping` is the harness's visible builtin
+    let w = world(
+        vec![batch(vec![call("c1", "ping", json!({}))]), done()],
+        &[guard("ga", json!({}))],
+        answer(mail_cap(), "ga", ask_meta(None, None)),
+    )
+    .await;
+    let r = spawn_turn(&w, "c1").await;
+    let (code, text) = prompt(&w, 1).await;
+    assert!(text.contains("approval requested by guard ga"), "{text}");
+    decide(&w, "c1", &code, Decision::Approve);
+    finish(r).await;
+    assert!(seen(&w, 1, "c1").0.contains("pong"), "{:?}", seen(&w, 1, "c1"));
+}
+
+#[tokio::test]
+async fn a_background_tool_is_asked_once_before_its_job_starts() {
+    let w = world(
+        vec![batch(vec![call("c1", "bg", json!({"x": 1}))]), done()],
+        &[guard("ga", json!({}))],
+        answer(mail_cap(), "ga", ask_meta(None, None)),
+    )
+    .await;
+    let r = spawn_turn(&w, "c1").await;
+    let (code, _) = prompt(&w, 1).await;
+    assert!(w.jobs.started().is_empty(), "no Job before the decision");
+    decide(&w, "c1", &code, Decision::Approve);
+    finish(r).await;
+    assert_eq!(w.jobs.started().len(), 1, "exactly one Job after approval");
+    assert_eq!(w.sink.prompts().len(), 1);
+    assert_eq!(guard_calls(&w, "ga"), 1);
+}
+
+#[tokio::test]
+async fn an_ask_from_an_open_guard_that_times_out_runs_without_a_prompt() {
+    let cap = answer(mail_cap(), "ga", ask_meta(None, None)).with_delay(&ep("ga"), Duration::from_secs(2));
+    let w = world(peek_script(json!({})), &[guard("ga", json!({"budget_secs": 1, "on_error": "open"}))], cap).await;
+    run(&w).await;
+    assert_eq!(seen(&w, 1, "c1").0, "peeked");
+    assert!(w.sink.prompts().is_empty());
+    assert!(guard_audit(&w).await.is_empty());
+}

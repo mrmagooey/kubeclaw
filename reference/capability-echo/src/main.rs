@@ -212,6 +212,11 @@ const GUARD_CALL_REWRITTEN: &str = "guard-call-rewritten";
 const GUARD_CALL_BAD_REWRITE: &str = "guard-call-bad-rewrite";
 const GUARD_CALL_TAG: &str = "guard-call-tag";
 const GUARD_CALL_TAG_SUFFIX: &str = " [tagged]";
+const GUARD_CALL_ASK: &str = "guard-call-ask";
+const GUARD_CALL_ASK_REASON: &str = "guard-call-ask-reason";
+const GUARD_CALL_ASK_REWRITE: &str = "guard-call-ask-rewrite";
+const GUARD_CALL_ASK_REWRITTEN: &str = "guard-call-ask-rewritten";
+const GUARD_CALL_ASK_REASON_TEXT: &str = "echo asks for confirmation";
 const GUARD_CALL_FAIL: &str = "guard-call-fail";
 const GUARD_CALL_SLEEP: &str = "guard-call-sleep";
 const GUARD_CALL_DENY_MESSAGE: &str = "the echo call guard declined this call";
@@ -302,10 +307,18 @@ fn tag_strings(v: &Value) -> Value {
     map_strings(v, &|s| if s.contains(GUARD_CALL_TAG) { format!("{s}{GUARD_CALL_TAG_SUFFIX}") } else { s.to_string() })
 }
 
+/// `guard-call-ask-rewrite`: like `rewrite_strings`, but for its own trigger: every occurrence becomes `guard-call-ask-rewritten`, which
+/// no longer matches the rewrite-and-ask trigger (a later pass over the call plain-asks).
+fn ask_rewrite_strings(v: &Value) -> Value {
+    map_strings(v, &|s| s.replace(GUARD_CALL_ASK_REWRITE, GUARD_CALL_ASK_REWRITTEN))
+}
+
 /// `kubeclaw/on_tool_call`: a vehicle for the interface, not a policy engine. Triggers: `guard-call-deny` (deny), `guard-call-bad-rewrite`
 /// (schema-invalid rewrite), `guard-call-rewrite` (replace with `guard-call-rewritten`, a one-shot), `guard-call-tag` (append ` [tagged]`,
 /// the trigger survives so every pass rewrites again), `guard-call-fail` (isError). Order matters: `guard-call-bad-rewrite` does not
-/// contain `guard-call-rewrite`, and deny is checked first.
+/// contain `guard-call-rewrite`, and deny is checked first. The ask triggers (docs/specs/2026-11-12-v2-tool-call-ask.md section 5) come
+/// next: `guard-call-ask-reason` and `guard-call-ask-rewrite` are checked before their prefix `guard-call-ask`, and all three before
+/// `guard-call-fail`.
 fn on_tool_call_result(arguments: &Value) -> Value {
     let h = guard_haystack("kubeclaw/on_tool_call", arguments);
     if h.contains(GUARD_CALL_DENY) {
@@ -317,6 +330,12 @@ fn on_tool_call_result(arguments: &Value) -> Value {
         json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "rewrite", "kubeclaw/arguments": rewrite_strings(&arguments["arguments"])}})
     } else if h.contains(GUARD_CALL_TAG) {
         json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "rewrite", "kubeclaw/arguments": tag_strings(&arguments["arguments"])}})
+    } else if h.contains(GUARD_CALL_ASK_REASON) {
+        json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "ask", "kubeclaw/user_message": GUARD_CALL_ASK_REASON_TEXT}})
+    } else if h.contains(GUARD_CALL_ASK_REWRITE) {
+        json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "ask", "kubeclaw/arguments": ask_rewrite_strings(&arguments["arguments"])}})
+    } else if h.contains(GUARD_CALL_ASK) {
+        json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "ask"}})
     } else if h.contains(GUARD_CALL_FAIL) {
         error_result("on_tool_call: guard-call-fail requested".into())
     } else {
@@ -819,7 +838,7 @@ fn slash_tools_list() -> Value {
             },
             {
                 "name": "kubeclaw/on_tool_call",
-                "description": "Reserved hook (tool-call guard): sees a tool call's validated arguments before the approval prompt and may pass, deny or rewrite them through `_meta[\"kubeclaw/verdict\"]`. Triggers (anywhere in the arguments): guard-call-deny (deny with a message), guard-call-rewrite (rewrite, replacing each occurrence with guard-call-rewritten), guard-call-tag (rewrite, appending \" [tagged]\" to each string containing it; the trigger survives), guard-call-bad-rewrite (a schema-invalid rewrite), guard-call-fail (isError, no verdict), guard-call-sleep (outlasts the budget). Never offered to the model as a callable tool.",
+                "description": "Reserved hook (tool-call guard): sees a tool call's validated arguments before the approval prompt and may pass, deny, rewrite or hold them for approval through `_meta[\"kubeclaw/verdict\"]`. Triggers (anywhere in the arguments): guard-call-deny (deny with a message), guard-call-rewrite (rewrite, replacing each occurrence with guard-call-rewritten), guard-call-tag (rewrite, appending \" [tagged]\" to each string containing it; the trigger survives), guard-call-bad-rewrite (a schema-invalid rewrite), guard-call-ask (hold the call for the turn sender's approval), guard-call-ask-reason (ask with the reason \"echo asks for confirmation\"), guard-call-ask-rewrite (rewrite and ask, replacing each occurrence with guard-call-ask-rewritten), guard-call-fail (isError, no verdict), guard-call-sleep (outlasts the budget). Never offered to the model as a callable tool.",
                 "inputSchema": {"type": "object"}
             },
             {
@@ -3187,6 +3206,23 @@ mod tests {
             let r = call(name, json!({"tool": "echo__echo", "source": "capability", "turn_kind": "inbound",
                                      "arguments": {"text": "notice-me notice-me-long"}, "capability": "echo", "raw_tool": "echo"}));
             assert_eq!(r, json!({"content": [], "isError": false}), "{name}: a pass with no _meta");
+        }
+    }
+
+    #[test]
+    fn on_tool_call_ask_triggers_answer_the_ask_verdict() {
+        for name in ["kubeclaw/on_tool_call", "kubeclaw.on_tool_call"] {
+            let args = |t: Value| json!({"tool": "echo__echo", "source": "capability", "turn_kind": "inbound", "arguments": t, "capability": "echo", "raw_tool": "echo"});
+            let ask = call(name, args(json!({"text": "x guard-call-ask y"})));
+            assert_eq!(ask, json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "ask"}}), "{name}");
+            let reason = call(name, args(json!({"text": "guard-call-ask-reason"})));
+            assert_eq!(reason["_meta"]["kubeclaw/verdict"], "ask");
+            assert_eq!(reason["_meta"]["kubeclaw/user_message"], "echo asks for confirmation");
+            assert!(reason["_meta"].get("kubeclaw/arguments").is_none());
+            let rw = call(name, args(json!({"text": "a guard-call-ask-rewrite b", "n": 1})));
+            assert_eq!(rw["_meta"]["kubeclaw/verdict"], "ask");
+            assert_eq!(rw["_meta"]["kubeclaw/arguments"], json!({"text": "a guard-call-ask-rewritten b", "n": 1}));
+            assert!(rw["_meta"].get("kubeclaw/user_message").is_none());
         }
     }
 

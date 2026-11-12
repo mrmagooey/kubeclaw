@@ -736,8 +736,17 @@ async fn approval_gate(
     arguments: &serde_json::Value,
     approvals: &approval::TurnApprovals,
     rewritten_by: Option<&str>,
+    asked_by: &[hooks::AskedGuard],
+    statically_gated: bool,
 ) -> Option<(failure::FailureCode, serde_json::Value)> {
     use approval::{Decision, Refusal};
+    let canon = approval::canonical_args(arguments);
+    // Spec 4.2: a statically gated tool keeps one decision per tool; an ask-only call is decided per exact arguments.
+    let key = if statically_gated {
+        approval::ApprovalKey::Tool(name.to_string())
+    } else {
+        approval::ApprovalKey::Call { tool: name.to_string(), canonical_args: canon.clone() }
+    };
     let via = format!("channel:{}", ctx.channel_instance);
     let audit = |reason: &'static str| {
         let (pool, via) = (&deps.pool, &via);
@@ -760,20 +769,20 @@ async fn approval_gate(
         }
         tracing::info!(turn_id = %ctx.turn_id.0, tool = %name, reason, "tool approval refused");
     };
+    let key = &key;
     let refuse = |r: Refusal| async move {
         note_refusal(r.reason()).await;
-        approvals.record(name, r);
+        approvals.record(key, r);
         Some((failure::from_approval_refusal(r), error_result(r.text())))
     };
 
-    if let Some(text) = approvals.recorded(name) {
+    if let Some(text) = approvals.recorded(key) {
         note_refusal("repeat_declined").await;
         return Some((failure::FailureCode::ApprovalDeclined, error_result(text)));
     }
     if ctx.kind != TurnKind::Inbound {
         return refuse(Refusal::NoUser).await;
     }
-    let canon = approval::canonical_args(arguments);
     if canon.len() > deps.turn_control.approval_max_args_bytes() {
         return refuse(Refusal::ArgsTooLarge).await;
     }
@@ -787,7 +796,9 @@ async fn approval_gate(
     else {
         return refuse(Refusal::PromptFailed).await;
     };
-    let prompt = approval::render_prompt_noted(name, &canon, &code, expires_at, timeout.as_secs(), rewritten_by);
+    let asked: Vec<(&str, Option<&str>)> =
+        asked_by.iter().map(|a| (a.capability.as_str(), a.reason.as_deref())).collect();
+    let prompt = approval::render_prompt_asked(name, &canon, &code, expires_at, timeout.as_secs(), rewritten_by, &asked);
     let fresh = uuid::Uuid::new_v4().to_string();
     let outcome = deps
         .outbound
@@ -1068,8 +1079,10 @@ async fn admit_tool_call<'a>(
                 .map_err(|_| "the rewritten arguments do not satisfy the tool's input schema".to_string())
         };
         let request = hooks::ToolCallRequest { tool: name, source, capability, raw_tool, tool_use_id, arguments: &arguments };
-        hooks::run_tool_call_hooks(deps, ctx, &request, guard_authz, &rewrite_ok).await?
+        let outcome = hooks::run_tool_call_hooks(deps, ctx, &request, guard_authz, &rewrite_ok).await?;
+        (outcome.verdict, outcome.asked_by)
     };
+    let (verdict, asked_by) = verdict;
     let mut rewritten_by = None;
     match verdict {
         hooks::ToolCallVerdict::Pass => {}
@@ -1107,8 +1120,11 @@ async fn admit_tool_call<'a>(
             }
         }
     }
-    if approval::gated_with(&tool.source, profile_requires_approval) {
-        if let Some((code, blocked)) = approval_gate(deps, ctx, name, &arguments, approvals, rewritten_by.as_deref()).await {
+    let statically_gated = approval::gated_with(&tool.source, profile_requires_approval);
+    if statically_gated || !asked_by.is_empty() {
+        if let Some((code, blocked)) =
+            approval_gate(deps, ctx, name, &arguments, approvals, rewritten_by.as_deref(), &asked_by, statically_gated).await
+        {
             return Ok(Err((metrics::RefusalKind::Policy, blocked, code)));
         }
     }
