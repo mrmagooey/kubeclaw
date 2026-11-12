@@ -1,5 +1,10 @@
 # KubeClaw v2 — project state and handoff
 
+**Branches (2026-11-12):** `main` is the integration branch. It took the v2 rewrite on 2026-11-12 (merge `3de70d6b`), and
+the `v2` branch is deprecated: start feature and fix branches from `main`, merge them back to `main`, and run the affected
+e2e tier against it (`e2e/gate.sh --tier affected main`). `scripts/release.sh` releases from `main` by default
+(`RELEASE_BRANCH`). "Merged to `v2`" below is history: each such merge is contained in `main`.
+
 **Written:** 2026-09-15, updated 2026-10-14. **Branch state:** `v2` holds M1,
 M2a, M2b, M2c, context-window management with its follow-up fixes, and all of
 M2d: part 1 (Matrix channel, merged at `9f90bfb`), part 2 (findings retention,
