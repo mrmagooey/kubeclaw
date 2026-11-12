@@ -45,7 +45,7 @@
 55.00 matrix 1
 55.00 capability_credentials 5
 54.00 capability_auth_proxy 4
-94.00 attachment_hook_contract 5
+94.00 attachment_hook_contract 6
 52.80 parallel_tool_calls 2
 49.00 unverified_ceiling 1
 49.00 capability_conformance 2
