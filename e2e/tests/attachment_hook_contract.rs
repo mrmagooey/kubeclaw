@@ -176,7 +176,7 @@ fn send_with(
             "idempotency_key": format!("{tag}-1"),
             "attachments": attachments,
         }))
-        .timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(120))
         .send()
         .context("POST /message failed")?;
     let status = resp.status();
@@ -232,6 +232,39 @@ fn a_dotted_on_attachment_with_an_audio_filter_receives_only_the_audio_by_name_a
     assert!(
         !text.contains("photo.png") && !text.contains("image/png"),
         "the filtered-out image must not reach echo, got: {text}"
+    );
+    Ok(())
+}
+
+/// Echo answers after 35 s, inside a 40 s `budget_secs`. Under the old 30 s capability call timeout the client cut the call
+/// and the turn failed; with the 120 s timeout the slow answer arrives and the turn completes
+/// (docs/specs/2026-11-12-v2-capability-call-timeout-120s.md section 4).
+#[test]
+fn a_hook_with_a_forty_second_budget_that_answers_after_thirty_five_seconds_completes_the_turn(
+) -> Result<()> {
+    ensure_control_plane()?;
+    echo_ready()?;
+    let admin = Admin::start("long-budget")?;
+    let _restore = RestoreEcho(&admin);
+    let started = std::time::Instant::now();
+    let text = send_with(
+        "hook-long-budget",
+        json!([{"mime": "audio/wav", "data_base64": b64(AUDIO_BYTES), "name": "sleep-35"}]),
+        || {
+            admin.put_echo(
+                json!(["kubeclaw.on_attachment"]),
+                Some(json!({"kubeclaw.on_attachment": {"mime": ["audio/*"], "budget_secs": 40}})),
+            )
+        },
+    )?;
+    let elapsed = started.elapsed();
+    assert!(
+        text.contains("attachments received: 1") && text.contains("name=sleep-35"),
+        "echo's slow answer must reach the turn, got: {text}"
+    );
+    assert!(
+        elapsed >= Duration::from_secs(35),
+        "the turn must have waited for echo's 35 s answer, took {elapsed:?}"
     );
     Ok(())
 }
