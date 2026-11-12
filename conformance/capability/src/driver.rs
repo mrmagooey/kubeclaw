@@ -6,7 +6,7 @@ use std::sync::{
 use std::time::Duration;
 
 pub const MAX_BODY: usize = 1_048_576;
-pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 
 #[derive(Debug, Clone)]
