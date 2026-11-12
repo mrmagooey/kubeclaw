@@ -60,8 +60,8 @@ impl LifecycleEvent {
 pub const LIFECYCLE_TICK: Duration = Duration::from_secs(5);
 /// Rows leased per pass.
 pub const LIFECYCLE_BATCH: i64 = 8;
-/// How long a lease holds a row: longer than the worst case initialize + initialized + tools/call at the client's 30 s per request.
-pub const LIFECYCLE_LEASE: Duration = Duration::from_secs(150);
+/// How long a lease holds a row: longer than the worst case initialize + initialized + tools/call at the client's per-request timeout (`CAPABILITY_CALL_TIMEOUT`).
+pub const LIFECYCLE_LEASE: Duration = Duration::from_secs(390);
 /// Concurrent deliveries within one leased batch (the ordering guard already limits it to one row per (principal, capability)).
 pub const DELIVERY_CONCURRENCY: usize = 8;
 pub const LIFECYCLE_TOKEN_TTL: Duration = Duration::from_secs(60);
@@ -629,11 +629,11 @@ mod tests {
     fn the_constants_are_the_specified_values() {
         assert_eq!(LIFECYCLE_TICK, std::time::Duration::from_secs(5));
         assert_eq!(LIFECYCLE_BATCH, 8);
-        assert_eq!(LIFECYCLE_LEASE, std::time::Duration::from_secs(150));
+        assert_eq!(LIFECYCLE_LEASE, std::time::Duration::from_secs(390));
         assert_eq!(DELIVERY_CONCURRENCY, 8);
         assert_eq!(LIFECYCLE_TOKEN_TTL, std::time::Duration::from_secs(60));
         assert_eq!(LIFECYCLE_MAX_AGE, Cd::days(7));
-        // a batch is one wave inside the lease: three client round trips at the client's 30 s each fit
+        // a batch is one wave inside the lease: three client round trips at `CAPABILITY_CALL_TIMEOUT` each fit
         assert!(
             LIFECYCLE_LEASE
                 >= 3 * crate::capability::CAPABILITY_CALL_TIMEOUT

@@ -1438,7 +1438,7 @@ fn hook_config_shape_is_checked_by_the_schema_and_semantics_are_left_to_the_admi
     assert!(ok(json!({"hook_config": {}})));
     assert!(ok(json!({"hook_config": {
         "kubeclaw.on_turn_pre": {"budget_secs": 1},
-        "kubeclaw/on_turn_post": {"budget_secs": 30},
+        "kubeclaw/on_turn_post": {"budget_secs": 120},
         "kubeclaw.on_attachment": {"mime": ["image/*", "application/pdf"]}
     }})));
     // Semantics per hook kind (budget on a lifecycle hook, mime on a turn hook) are the admin route's concern.
@@ -1451,7 +1451,7 @@ fn hook_config_shape_is_checked_by_the_schema_and_semantics_are_left_to_the_admi
         json!({"hook_config": {"on_turn_pre": {}}}),
         json!({"hook_config": {"kubeclaw.on_turn_pre": []}}),
         json!({"hook_config": {"kubeclaw.on_turn_pre": {"budget_secs": 0}}}),
-        json!({"hook_config": {"kubeclaw.on_turn_pre": {"budget_secs": 31}}}),
+        json!({"hook_config": {"kubeclaw.on_turn_pre": {"budget_secs": 121}}}),
         json!({"hook_config": {"kubeclaw.on_turn_pre": {"budget_secs": 1.5}}}),
         json!({"hook_config": {"kubeclaw.on_turn_pre": {"budget_secs": "5"}}}),
         json!({"hook_config": {"kubeclaw.on_turn_pre": {"timeout": 5}}}),

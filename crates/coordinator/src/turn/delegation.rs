@@ -306,7 +306,7 @@ mod service_tests {
         assert!(c.turn_id.is_none() && c.channel_instance.is_none() && c.conversation_ref.is_none() && c.task_id.is_none());
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
         let ttl = exp_of(&tok) - now;
-        assert!((30..=36).contains(&ttl), "ttl is delegation_ttl() (35 s), got {ttl}");
+        assert!((120..=126).contains(&ttl), "ttl is delegation_ttl() (125 s), got {ttl}");
     }
 
     #[tokio::test]

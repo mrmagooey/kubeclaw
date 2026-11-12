@@ -152,7 +152,7 @@ pub use mcp::HttpMcpClient;
 
 /// Request timeout for every capability (MCP) call. Moved here from the
 /// coordinator binary so `delegation_ttl` and the HTTP client share ONE value.
-pub const CAPABILITY_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub const CAPABILITY_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// TTL of a delegation token minted for one capability/hook call
 /// (spec §4.6): the call timeout + 5 s, so it outlives exactly the call.
@@ -794,8 +794,8 @@ mod tests {
 
     #[test]
     fn delegation_ttl_is_the_call_timeout_plus_five_seconds() {
-        assert_eq!(CAPABILITY_CALL_TIMEOUT, Duration::from_secs(30));
-        assert_eq!(delegation_ttl(), Duration::from_secs(35));
+        assert_eq!(CAPABILITY_CALL_TIMEOUT, Duration::from_secs(120));
+        assert_eq!(delegation_ttl(), Duration::from_secs(125));
     }
 }
 

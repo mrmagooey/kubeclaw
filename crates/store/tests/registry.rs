@@ -1526,7 +1526,7 @@ async fn capability_hook_config_round_trips_is_change_detected_as_jsonb_and_read
     );
     assert_eq!(
         row.hook_budget(HookKind::OnTurnPost),
-        std::time::Duration::from_secs(30)
+        std::time::Duration::from_secs(120)
     );
     assert_eq!(
         row.hook_mime_filter(HookKind::OnAttachment),

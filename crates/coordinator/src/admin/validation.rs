@@ -950,7 +950,7 @@ pub fn user_credentials_errors(names: &[String]) -> Vec<String> {
     errs
 }
 
-/// `hook_config` semantic validation (the schema checks the shape and the 1..=30 / 1..=16 bounds; forgejo #122 #123): every key
+/// `hook_config` semantic validation (the schema checks the shape and the 1..=120 / 1..=16 bounds; forgejo #122 #123): every key
 /// must canonicalise to a hook the manifest declares and no two keys may canonicalise to the same hook; `budget_secs` only on the
 /// five turn-path hooks (pre, post, attachment, tool_result, reply) and `on_task_complete`; `include_result` only on
 /// `on_task_complete`; `on_error` (open|closed) only on `on_turn_pre`,
@@ -1363,11 +1363,11 @@ mod tests {
         // budget bounds still apply on the new hook
         bad(
             serde_json::json!({"kubeclaw.on_task_complete": {"budget_secs": 0}}),
-            "must be 1..=30",
+            "must be 1..=120",
         );
         bad(
-            serde_json::json!({"kubeclaw.on_task_complete": {"budget_secs": 31}}),
-            "must be 1..=30",
+            serde_json::json!({"kubeclaw.on_task_complete": {"budget_secs": 121}}),
+            "must be 1..=120",
         );
         // every other member is refused on it
         bad(
@@ -1510,8 +1510,8 @@ mod tests {
             let errs = hook_config_errors(&h, &hc(v.clone()));
             assert!(errs.iter().any(|e| e.contains(needle)), "{v}: wanted {needle:?} in {errs:?}");
         };
-        bad(serde_json::json!({"kubeclaw.on_tool_call": {"budget_secs": 0}}), "must be 1..=30");
-        bad(serde_json::json!({"kubeclaw.on_tool_call": {"budget_secs": 31}}), "must be 1..=30");
+        bad(serde_json::json!({"kubeclaw.on_tool_call": {"budget_secs": 0}}), "must be 1..=120");
+        bad(serde_json::json!({"kubeclaw.on_tool_call": {"budget_secs": 121}}), "must be 1..=120");
         bad(serde_json::json!({"kubeclaw.on_tool_call": {"on_error": "close"}}), "hook_config on_error must be \"open\" or \"closed\"");
         bad(serde_json::json!({"kubeclaw.on_tool_call": {"include_text": true}}), "include_text is only allowed on");
         bad(serde_json::json!({"kubeclaw.on_tool_call": {"include_content": true}}), "include_content is only allowed on");
@@ -1607,8 +1607,8 @@ mod tests {
             );
         }
         one(
-            serde_json::json!({"kubeclaw.on_tool_result": {"budget_secs": 31}}),
-            "hook_config budget_secs for kubeclaw.on_tool_result must be 1..=30",
+            serde_json::json!({"kubeclaw.on_tool_result": {"budget_secs": 121}}),
+            "hook_config budget_secs for kubeclaw.on_tool_result must be 1..=120",
         );
     }
 
@@ -1743,12 +1743,12 @@ mod tests {
             "1..=16",
         );
         bad(
-            serde_json::json!({"kubeclaw.on_turn_pre": {"budget_secs": 31}}),
-            "must be 1..=30",
+            serde_json::json!({"kubeclaw.on_turn_pre": {"budget_secs": 121}}),
+            "must be 1..=120",
         );
         bad(
             serde_json::json!({"kubeclaw.on_turn_pre": {"budget_secs": 0}}),
-            "must be 1..=30",
+            "must be 1..=120",
         );
         bad(
             serde_json::json!({"kubeclaw.on_principal_enabled": {}}),
@@ -3266,10 +3266,10 @@ mod tests {
             serde_json::json!({"kubeclaw.on_turn_reply": {"on_error": "close"}}),
             "hook_config on_error must be \"open\" or \"closed\"",
         );
-        // the reply hook honours the 1..=30 budget rule
+        // the reply hook honours the 1..=120 budget rule
         one(
-            serde_json::json!({"kubeclaw.on_turn_reply": {"budget_secs": 31}}),
-            "hook_config budget_secs for kubeclaw.on_turn_reply must be 1..=30",
+            serde_json::json!({"kubeclaw.on_turn_reply": {"budget_secs": 121}}),
+            "hook_config budget_secs for kubeclaw.on_turn_reply must be 1..=120",
         );
     }
 
