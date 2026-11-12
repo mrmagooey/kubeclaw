@@ -1436,7 +1436,7 @@ thing.)
   matching it. Calls through `/mcp` are not checked.
 - **120 seconds per request, body included.** Every request to you (`initialize`, `tools/list` pages, `tools/call`) has a 120 s timeout
   that covers reading the whole response body (`CAPABILITY_CALL_TIMEOUT`, `crates/coordinator/src/capability/mod.rs`). There is no
-  per-capability setting. When it passes, the call fails with a timeout error. A capability that calls an upstream through a dynamic or public broker entry is also cut off by the broker when that upstream sends nothing for 60 s (`DYNAMIC_READ_TIMEOUT`), whatever the capability's own budget.
+  per-capability setting. When it passes, the call fails with a timeout error. A capability that calls an upstream through a dynamic or public broker entry is also cut off by the broker when that upstream sends nothing for 60 s (`DYNAMIC_READ_TIMEOUT`), even though the request timeout is 120 s.
 - **Cancellation is separate from the timeout.** `notifications/cancelled`, then the session `DELETE`, is sent only when the turn is
   cancelled or hits its own deadline while a `tools/call` is out ([section 5f](#5f-cancellation-the-turn-deadline-and-long-work)).
   Work that can take longer than 120 s belongs in a background task: return a handle and complete it later ([section 5g](#5g-background-tasks)).
