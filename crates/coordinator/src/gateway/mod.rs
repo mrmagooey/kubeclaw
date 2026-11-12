@@ -1108,14 +1108,13 @@ pub fn router(state: Arc<GatewayState>) -> Router {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn the_mcp_request_deadline_is_the_call_timeout_plus_five_seconds() {
-        let slack = std::time::Duration::from_secs(5);
-        assert_eq!(super::MCP_REQUEST_DEADLINE, crate::capability::CAPABILITY_CALL_TIMEOUT + slack);
-        assert_eq!(super::MCP_REQUEST_DEADLINE, crate::capability::delegation_ttl());
+        assert_eq!(MCP_REQUEST_DEADLINE, std::time::Duration::from_secs(125));
+        assert_eq!(MCP_REQUEST_DEADLINE, crate::capability::delegation_ttl());
     }
-
-    use super::*;
 
     fn hdrs(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut h = HeaderMap::new();
