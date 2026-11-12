@@ -391,6 +391,10 @@ impl Shim {
         std::fs::create_dir_all(&dir).unwrap();
         let cargo = r#"#!/bin/sh
 echo "cargo $*" >> "$SHIM_LOG"
+case "$*" in *"--example seed_signing_key"*)
+  [ -e "$SHIM_DIR/seed-fail" ] && { echo "error: seeding failed"; exit 1; }
+  rm -f "$SHIM_DIR/no-secret"; echo "seed_signing_key: BringUp(NoMarker)"; exit 0 ;;
+esac
 stem=""; prev=""
 for a in "$@"; do [ "$prev" = --test ] && stem="$a"; prev="$a"; done
 if [ -n "$KUBECLAW_E2E_RUN_DIR" ]; then
@@ -417,6 +421,10 @@ esac
 echo "@K@ $*" >> "$SHIM_LOG"
 case "$*" in *use-context*) echo "UNEXPECTED $*" >> "$SHIM_LOG"; exit 99 ;; esac
 if [ -e "$SHIM_DIR/api-down" ]; then echo "The connection to the server 127.0.0.1:8443 was refused" >&2; exit 1; fi
+case "$*" in *"get secret broker-signing-key"*)
+  [ -e "$SHIM_DIR/no-secret" ] && { echo 'Error from server (NotFound): secrets "broker-signing-key" not found' >&2; exit 1; }
+  [ -e "$SHIM_DIR/secret-forbidden" ] && { echo 'Error from server (Forbidden): secrets "broker-signing-key" is forbidden' >&2; exit 1; } ;;
+esac
 exit 0
 "#;
         for (name, body) in [("cargo", cargo.replace("@K@", K)), (K, kubectl.replace("@K@", K))] {
@@ -750,4 +758,73 @@ fn the_reap_runs_on_the_exit_path_with_no_file_run_and_a_dry_run_leaves_forwards
     assert_eq!(out.status.code(), Some(0));
     let _ = orphan.wait();
     assert!(!alive(orphan.id()));
+}
+
+// ---------- seeding the signing key on a fresh cluster ----------
+
+fn seed_runs(log: &str) -> usize {
+    log.lines().filter(|l| l.starts_with("cargo ") && l.contains("--example seed_signing_key")).count()
+}
+
+#[test]
+fn a_fresh_cluster_is_seeded_once_before_the_first_cluster_file() {
+    let s = Shim::new();
+    std::fs::write(s.dir.join("no-secret"), "").unwrap();
+    let out = s.run(&[], &["--tier", "files", "turn", "egress", "harness_safety"]);
+    let log = s.log();
+    assert_eq!(seed_runs(&log), 1, "{log}");
+    let seed = log.find("--example seed_signing_key").unwrap();
+    let first_cluster = log.find("cargo test --test egress").unwrap();
+    let no_cluster = log.find("cargo test --test harness_safety").unwrap();
+    assert!(no_cluster < seed && seed < first_cluster, "seed after the no-cluster files, before the first cluster file: {log}");
+    let (_, lines) = summary_of(&out);
+    assert_eq!(statuses(&lines, "egress"), ["ok"]);
+    assert_eq!(statuses(&lines, "turn"), ["ok"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stdout));
+}
+
+#[test]
+fn a_seeded_cluster_is_never_reseeded() {
+    let s = Shim::new();
+    let out = s.run(&[], &["--tier", "files", "turn", "egress"]);
+    assert_eq!(seed_runs(&s.log()), 0, "{}", s.log());
+    assert!(s.log().contains("get secret broker-signing-key"), "the check runs: {}", s.log());
+    assert_eq!(out.status.code(), Some(0));
+}
+
+#[test]
+fn a_no_cluster_run_or_a_dry_run_never_checks_or_seeds() {
+    let s = Shim::new();
+    std::fs::write(s.dir.join("no-secret"), "").unwrap();
+    let out = s.run(&[], &["--tier", "files", "harness_safety"]);
+    assert_eq!(out.status.code(), Some(0));
+    let dry = s.run(&["--dry-run"], &["--tier", "files", "turn"]);
+    assert_eq!(dry.status.code(), Some(0));
+    let log = s.log();
+    assert_eq!(seed_runs(&log), 0, "{log}");
+    assert!(!log.contains("get secret"), "{log}");
+}
+
+#[test]
+fn a_secret_error_other_than_not_found_never_seeds() {
+    let s = Shim::new();
+    std::fs::write(s.dir.join("secret-forbidden"), "").unwrap();
+    let out = s.run(&[], &["--tier", "files", "turn"]);
+    assert_eq!(seed_runs(&s.log()), 0, "{}", s.log());
+    let (_, lines) = summary_of(&out);
+    assert_eq!(statuses(&lines, "turn"), ["ok"], "the readiness probe still decides: {lines:?}");
+}
+
+#[test]
+fn a_failed_seed_is_reported_and_left_to_the_readiness_probe() {
+    let s = Shim::new();
+    std::fs::write(s.dir.join("no-secret"), "").unwrap();
+    std::fs::write(s.dir.join("seed-fail"), "").unwrap();
+    let out = s.run(&[], &["--tier", "files", "turn", "egress"]);
+    assert_eq!(seed_runs(&s.log()), 1, "tried once, not once per file: {}", s.log());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("seeding broker-signing-key failed"), "{stderr}");
+    let (_, lines) = summary_of(&out);
+    // The shim's readiness probe answers ready, so the files still run: a failed seed is never itself a verdict.
+    assert_eq!(statuses(&lines, "egress"), ["ok"], "{lines:?}");
 }
