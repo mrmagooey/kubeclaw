@@ -39,7 +39,7 @@ fn tool_author_guide_documents_guard_asked_prompts() {
     assert_mentions(
         "tool-author-guide.md",
         &read_norm("docs/tool-author-guide.md"),
-        &["approval requested by guard"],
+        &["approval requested by guard", "reason given by guard"],
     );
 }
 
@@ -53,7 +53,7 @@ fn changelog_records_the_ask_verdict_and_upgrade_note() {
     assert_mentions(
         "CHANGELOG.md",
         &read_norm("CHANGELOG.md"),
-        &["ask verdict", "Upgrade note"],
+        &["ask verdict", "an older coordinator reads `ask` as an unknown verdict"],
     );
 }
 
