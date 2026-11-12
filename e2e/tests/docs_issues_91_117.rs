@@ -130,7 +130,7 @@ fn the_coordinator_client_section_states_the_values_the_code_uses() {
 
     let hint = "docs/capability-author-guide.md section 5i";
     assert!(const_decl(MCP, "MCP_PROTOCOL_VERSION").contains("\"2025-06-18\""), "protocol version changed: update {hint}");
-    assert_const(const_number(CAP_MOD, "CAPABILITY_CALL_TIMEOUT"), 30, "CAPABILITY_CALL_TIMEOUT (s)", hint);
+    assert_const(const_number(CAP_MOD, "CAPABILITY_CALL_TIMEOUT"), 120, "CAPABILITY_CALL_TIMEOUT (s)", hint);
     assert_const(const_number(MCP, "MAX_LIST_PAGES"), 20, "MAX_LIST_PAGES", hint);
     assert_const(const_number(MCP, "LIST_TOOLS_DEADLINE"), 4, "LIST_TOOLS_DEADLINE (s)", hint);
     assert_const(const_number(MCP, "MAX_TOOLS_PER_CAPABILITY"), 1000, "MAX_TOOLS_PER_CAPABILITY", hint);
@@ -141,9 +141,10 @@ fn the_coordinator_client_section_states_the_values_the_code_uses() {
     assert_mentions(hint, section, &[
         "2025-06-18", "text/event-stream", "never followed", "notifications/initialized", "DELETE",
         "stateless", "matched by JSON-RPC id", "nextCursor", "20 pages", "4 s", "1000 tools",
-        "{1,64}", "30 seconds", "CAPABILITY_CALL_TIMEOUT", "no per-capability setting", "#5g-background-tasks",
+        "{1,64}", "120 seconds", "CAPABILITY_CALL_TIMEOUT", "no per-capability setting", "#5g-background-tasks",
         "1 MiB", "MAX_RESPONSE_BYTES", "cannot be compiled",
     ]);
+    assert_mentions(hint, &guide, &["each request has a 125 s deadline", "DYNAMIC_READ_TIMEOUT"]);
 }
 
 #[test]

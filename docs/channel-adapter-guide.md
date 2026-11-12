@@ -895,7 +895,7 @@ message whose session credential was revoked ends `session_revoked` and is not r
 **Deadline.** A turn is limited to `KUBECLAW_TURN_MAX_SECONDS` (default 3600), measured from when
 it starts running (queue time excluded); it then ends with `turn_timed_out`. Work that needs
 hours is not a turn. The operator sets the limit (INSTALL, "Operating turn control (G5a)"); it applies
-to schedule-fired turns too, and the turn's `on_turn_post` hook runs after it for up to its budget more (10 s by default, up to 30 s per capability).
+to schedule-fired turns too, and the turn's `on_turn_post` hook runs after it for up to its budget more (10 s by default, up to 120 s per capability).
 
 ## 11. Follow-up turns from background tasks
 
