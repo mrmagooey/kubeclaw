@@ -461,7 +461,7 @@ async fn run_mcp_guards(
     capability: &str,
     raw_tool: &str,
     arguments: &Value,
-) -> anyhow::Result<ToolCallVerdict> {
+) -> anyhow::Result<hooks::ToolCallOutcome> {
     let GatewayGuardIds { audit_id, audit_via, skip_capability } = gateway_guard_ids(claims);
     let parent = extract_token(headers).unwrap_or_default();
     let child_depth = claims.depth.checked_add(1);
@@ -494,7 +494,13 @@ async fn run_mcp_guards(
         granted_delegation: &granted,
         turn: None,
     };
-    hooks::run_gateway_tool_call_hooks(&env, &subject, name, capability, raw_tool, arguments).await.map(|o| o.verdict)
+    hooks::run_gateway_tool_call_hooks(&env, &subject, name, capability, raw_tool, arguments).await
+}
+
+/// The `/mcp` refusal for a call a guard asked to hold for the user's approval (docs/specs/2026-11-12-v2-tool-call-ask.md 4.5): a
+/// workload has no human to ask.
+pub fn workload_ask_refusal(capability: &str) -> String {
+    format!("tool call refused: guard {capability} requires user approval, which a workload cannot give")
 }
 
 /// Lists the capability with the identity `tools/list` would use for its target and proceeds only if `raw` survives
@@ -662,17 +668,38 @@ async fn tools_call(
     match claims.mode {
         DelegationMode::Service => {}
         DelegationMode::Turn | DelegationMode::Task => {
-            match run_mcp_guards(state, headers, &claims, principal, name, y, raw, &arguments).await {
-                Ok(ToolCallVerdict::Pass) => {}
-                Ok(ToolCallVerdict::Rewritten { arguments: new, by }) => {
-                    arguments = new;
-                    guard_note = Some(by);
-                }
-                Ok(ToolCallVerdict::Refused(text)) => return Ok(jsonrpc_result(req.id, is_error_result(&text))),
+            let outcome = match run_mcp_guards(state, headers, &claims, principal, name, y, raw, &arguments).await {
+                Ok(o) => o,
                 Err(e) => {
                     tracing::error!(error = ?e, capability = ?y, "gateway on_tool_call guard phase failed");
                     return Err(Reason::Internal);
                 }
+            };
+            match outcome.verdict {
+                ToolCallVerdict::Pass => {}
+                ToolCallVerdict::Rewritten { arguments: new, by } => {
+                    arguments = new;
+                    guard_note = Some(by);
+                }
+                ToolCallVerdict::Refused(text) => return Ok(jsonrpc_result(req.id, is_error_result(&text))),
+            }
+            // A guard asked for the user's approval and no human is present: refuse, audited like the static gate. The guard's own
+            // `call_asked` row was written by the guard runner. If the audit row cannot be written the refusal still stands.
+            if let Some(first) = outcome.asked_by.first() {
+                let tool = format!("{y}__{raw}");
+                if let Err(e) = kubeclaw_store::audit::insert_approval_audit(
+                    &state.pool,
+                    principal.0,
+                    &tool,
+                    "workload_call",
+                    Some(gateway_guard_ids(&claims).audit_id.as_str()),
+                    &claims.via,
+                )
+                .await
+                {
+                    tracing::error!(error = ?e, "writing the approval refusal audit row failed; refusing anyway");
+                }
+                return Ok(jsonrpc_result(req.id, is_error_result(&workload_ask_refusal(&first.capability))));
             }
         }
     }
@@ -778,6 +805,14 @@ mod tests {
 
     fn caps(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_workload_ask_refusal_names_the_guard() {
+        assert_eq!(
+            workload_ask_refusal("ga"),
+            "tool call refused: guard ga requires user approval, which a workload cannot give"
+        );
     }
 
     #[test]
