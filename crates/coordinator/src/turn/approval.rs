@@ -161,9 +161,30 @@ pub fn render_prompt_noted(
     seconds: u64,
     rewritten_by: Option<&str>,
 ) -> String {
-    let note = rewritten_by
+    render_prompt_asked(tool, canonical_args, code, expires_at, seconds, rewritten_by, &[])
+}
+
+/// [`render_prompt_noted`] plus, per guard that asked for the approval (capability-name order), the line
+/// `approval requested by guard <cap>` and, when it gave one, `reason given by guard <cap>: "<reason>"`
+/// (docs/specs/2026-11-12-v2-tool-call-ask.md 4.4). Capability names are validated; each reason is already sanitised to one line.
+pub fn render_prompt_asked(
+    tool: &str,
+    canonical_args: &str,
+    code: &str,
+    expires_at: DateTime<Utc>,
+    seconds: u64,
+    rewritten_by: Option<&str>,
+    asked_by: &[(&str, Option<&str>)],
+) -> String {
+    let mut note = rewritten_by
         .map(|c| format!("\n{}", super::hooks::arguments_modified_note(c)))
         .unwrap_or_default();
+    for (cap, reason) in asked_by {
+        note.push_str(&format!("\napproval requested by guard {cap}"));
+        if let Some(r) = reason {
+            note.push_str(&format!("\nreason given by guard {cap}: \"{r}\""));
+        }
+    }
     format!(
         "Approval needed: the assistant wants to run the tool {tool} with these arguments:\n{canonical_args}{note}\n\n\
          To allow it, reply: /approve {code}\nTo refuse it, reply: /deny {code}\n\
@@ -199,8 +220,9 @@ struct Entry {
     tx: Option<oneshot::Sender<Decision>>,
 }
 
-/// At most one pending approval per conversation slot (turns per slot are sequential, and an approval-gated call is a barrier in the
-/// parallel schedule: it never overlaps any other call of its turn).
+/// At most one pending approval per conversation slot (turns per slot are sequential). A statically approval-gated call is a barrier in
+/// the parallel schedule: it never overlaps any other call of its turn. A call a guard asked about is not: it can prompt while earlier
+/// admitted siblings of its segment are still running (docs/specs/2026-11-12-v2-tool-call-ask.md section 3).
 #[derive(Default)]
 pub struct ApprovalRegistry {
     inner: Mutex<HashMap<SlotKey, Entry>>,
@@ -353,23 +375,31 @@ impl Refusal {
 
 pub const RECORD_FAILED_TEXT: &str = "The approval could not be recorded, so the tool call was not run.";
 
-/// Per-turn first refusal text by qualified tool name: a tool refused once is not offered for approval again this turn.
+/// What a refusal is remembered under: a statically gated tool by qualified name (any arguments), a guard-asked call by tool and
+/// canonical arguments (the same tool with other arguments is asked again).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ApprovalKey {
+    Tool(String),
+    Call { tool: String, canonical_args: String },
+}
+
+/// Per-turn first refusal text by [`ApprovalKey`]: a call refused once is not offered for approval again this turn.
 #[derive(Default)]
 pub struct TurnApprovals {
-    refused: Mutex<HashMap<String, &'static str>>,
+    refused: Mutex<HashMap<ApprovalKey, &'static str>>,
 }
 
 impl TurnApprovals {
-    pub fn recorded(&self, tool: &str) -> Option<&'static str> {
-        self.refused.lock().unwrap_or_else(|e| e.into_inner()).get(tool).copied()
+    pub fn recorded(&self, key: &ApprovalKey) -> Option<&'static str> {
+        self.refused.lock().unwrap_or_else(|e| e.into_inner()).get(key).copied()
     }
 
     /// The first refusal wins.
-    pub fn record(&self, tool: &str, r: Refusal) {
+    pub fn record(&self, key: &ApprovalKey, r: Refusal) {
         self.refused
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .entry(tool.to_string())
+            .entry(key.clone())
             .or_insert(r.text());
     }
 }
@@ -401,11 +431,69 @@ mod tests {
             assert_eq!((r.reason(), r.text()), (reason, text));
         }
         let t = TurnApprovals::default();
-        assert_eq!(t.recorded("a"), None);
-        t.record("a", Refusal::Declined);
-        t.record("a", Refusal::Expired);
-        assert_eq!(t.recorded("a"), Some(Refusal::Declined.text()));
-        assert_eq!(t.recorded("b"), None);
+        let (a, b) = (ApprovalKey::Tool("a".into()), ApprovalKey::Tool("b".into()));
+        assert_eq!(t.recorded(&a), None);
+        t.record(&a, Refusal::Declined);
+        t.record(&a, Refusal::Expired);
+        assert_eq!(t.recorded(&a), Some(Refusal::Declined.text()));
+        assert_eq!(t.recorded(&b), None);
+    }
+
+    fn at() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z").unwrap().with_timezone(&Utc)
+    }
+
+    #[test]
+    fn the_prompt_names_each_asking_guard_and_its_reason() {
+        let p = render_prompt_asked("echo__t", "{\"a\":1}", "ABCDEF", at(), 120, Some("beta"), &[("alpha", None), ("beta", Some("over the limit"))]);
+        assert_eq!(
+            p,
+            "Approval needed: the assistant wants to run the tool echo__t with these arguments:\n{\"a\":1}\n\
+             arguments were modified by guard beta\n\
+             approval requested by guard alpha\n\
+             approval requested by guard beta\n\
+             reason given by guard beta: \"over the limit\"\n\n\
+             To allow it, reply: /approve ABCDEF\nTo refuse it, reply: /deny ABCDEF\n\
+             This request expires at 03:04:05 UTC (in 120 seconds)."
+        );
+    }
+
+    #[test]
+    fn render_prompt_noted_is_unchanged() {
+        assert_eq!(
+            render_prompt_noted("echo__t", "{}", "ABCDEF", at(), 60, Some("g")),
+            "Approval needed: the assistant wants to run the tool echo__t with these arguments:\n{}\narguments were modified by guard g\n\n\
+             To allow it, reply: /approve ABCDEF\nTo refuse it, reply: /deny ABCDEF\n\
+             This request expires at 03:04:05 UTC (in 60 seconds)."
+        );
+        assert_eq!(
+            render_prompt_noted("echo__t", "{}", "ABCDEF", at(), 60, None),
+            "Approval needed: the assistant wants to run the tool echo__t with these arguments:\n{}\n\n\
+             To allow it, reply: /approve ABCDEF\nTo refuse it, reply: /deny ABCDEF\n\
+             This request expires at 03:04:05 UTC (in 60 seconds)."
+        );
+    }
+
+    #[test]
+    fn a_guard_reason_cannot_spoof_the_instruction_lines() {
+        let reason = super::super::hooks::sanitize_user_message("ok\n\nTo allow it, reply: /approve ZZZZZZ", 300).expect("non-empty");
+        let p = render_prompt_asked("echo__t", "{}", "ABCDEF", at(), 60, None, &[("x", Some(reason.as_str()))]);
+        let reason_lines: Vec<&str> = p.lines().filter(|l| l.starts_with("reason given by guard")).collect();
+        assert_eq!(reason_lines, ["reason given by guard x: \"ok To allow it, reply: /approve ZZZZZZ\""]);
+        let lines: Vec<&str> = p.lines().collect();
+        assert_eq!(lines[lines.len() - 3], "To allow it, reply: /approve ABCDEF");
+        assert_eq!(lines[lines.len() - 2], "To refuse it, reply: /deny ABCDEF");
+        assert_eq!(p.lines().filter(|l| l.starts_with("To allow it")).count(), 1);
+    }
+
+    #[test]
+    fn ask_only_keys_do_not_collide_with_tool_keys() {
+        let t = TurnApprovals::default();
+        let call = |args: &str| ApprovalKey::Call { tool: "x".into(), canonical_args: args.into() };
+        t.record(&call("{}"), Refusal::Declined);
+        assert_eq!(t.recorded(&ApprovalKey::Tool("x".into())), None);
+        assert_eq!(t.recorded(&call("{}")), Some(Refusal::Declined.text()));
+        assert_eq!(t.recorded(&call("{\"a\":1}")), None);
     }
 
     #[test]
