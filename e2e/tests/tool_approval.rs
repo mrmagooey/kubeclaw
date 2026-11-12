@@ -31,6 +31,8 @@ const ADMIN: &str = "approval-admin";
 const ADMIN_PW: &str = "approval-admin-password-1";
 const GET_CALL: &str = "CALL_TOOL:http_get:{\"path\":\"/get\"}";
 const PROMPT_HEAD: &str = "Approval needed: the assistant wants to run the tool http_get with these arguments:";
+const ON_TOOL_CALL: &str = "kubeclaw.on_tool_call";
+const ECHO_DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const BUDGET: Duration = Duration::from_secs(60);
 
 #[derive(Default, Clone, Copy)]
@@ -39,6 +41,8 @@ struct Opts {
     flag_http_get: bool,
     /// Register echo (+ summarise using echo) and flag echo's `echo` tool with `--capability-approval-tools`.
     echo_capabilities: bool,
+    /// Register echo declaring `kubeclaw.on_tool_call` (and grant it), with NO `approval_tools`: any prompt is the guard's ask.
+    guard_call: bool,
 }
 
 /// Resets everything a test flagged, and sweeps its conversations and schedules, pass or fail.
@@ -106,6 +110,14 @@ impl Env {
                 "--capability-approval-tools",
                 "echo:echo",
             ]);
+            ensure!(
+                wait_for_deployment("capability-echo", Duration::from_secs(120)) == RolloutOutcome::Ready,
+                "capability-echo never became Ready"
+            );
+        }
+        if opts.guard_call {
+            grants.push("capability:echo");
+            caps.push(("echo", ECHO_ENDPOINT, &[ON_TOOL_CALL]));
             ensure!(
                 wait_for_deployment("capability-echo", Duration::from_secs(120)) == RolloutOutcome::Ready,
                 "capability-echo never became Ready"
@@ -323,6 +335,113 @@ fn capability_path() -> Result<()> {
     .parse()
     .context("audit count")?;
     ensure!(any == 0, "an ungated tool must leave no approval audit row of any reason, found {any}");
+    Ok(())
+}
+
+/// On drop, puts the shared `echo` registration back as it was (the admin CLI's exit status is checked and reported).
+struct RestoreEcho<'a> {
+    admin: &'a AdminSession,
+    /// `Some(None)` = confirmed absent (delete on drop); `Some(Some(m))` = put `m` back; `None` = snapshot failed, restore nothing.
+    original: Option<Option<Value>>,
+}
+
+impl<'a> RestoreEcho<'a> {
+    fn snapshot(admin: &'a AdminSession) -> Self {
+        let original = match admin.json(&["registry", "get", "capability", "--name", "echo"]) {
+            Ok(mut v) => {
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("health"); // served, not part of the manifest
+                }
+                Some(Some(v))
+            }
+            Err(e) if format!("{e:#}").contains("not found:") => Some(None),
+            Err(e) => {
+                eprintln!("RestoreEcho: snapshot of echo's registration failed, it will not be restored: {e:#}");
+                None
+            }
+        };
+        RestoreEcho { admin, original }
+    }
+
+    fn put(admin: &AdminSession, manifest: &Value) -> Result<()> {
+        let file = tmp_json("restore-echo", manifest);
+        let result = cli(admin, &["registry", "put", "capability", "--file", file.to_str().unwrap()]);
+        let _ = std::fs::remove_file(&file);
+        result.map(|_| ())
+    }
+}
+
+impl Drop for RestoreEcho<'_> {
+    fn drop(&mut self) {
+        let result = match &self.original {
+            None => return,
+            Some(Some(m)) => Self::put(self.admin, m),
+            Some(None) => cli(self.admin, &["registry", "delete", "capability", "--name", "echo"]).map(|_| ()),
+        };
+        if let Err(e) = result {
+            eprintln!("RestoreEcho: restoring echo's registration failed: {e:#}");
+        }
+    }
+}
+
+/// Rows after `hw` for `guard:echo` with this reason and verdict.
+fn guard_audit_count(hw: i64, reason: &str, verdict: &str) -> Result<i64> {
+    psql_scalar(&format!(
+        "SELECT count(*) FROM authz_audit WHERE id > {hw} AND resource = 'guard:echo' AND reason = '{reason}' \
+         AND verdict = '{verdict}' AND verb = 'invoke'"
+    ))?
+    .parse()
+    .context("guard audit count")
+}
+
+/// A guard's `ask` (docs/specs/2026-11-12-v2-tool-call-ask.md sections 3 and 4.4): echo's `kubeclaw.on_tool_call` guard, registered
+/// closed and with the echo tool NOT statically gated, holds the call for the user's approval. `/approve` runs it, `/deny` refuses it.
+#[test]
+fn a_guard_ask_prompts_and_approve_runs_deny_refuses() -> Result<()> {
+    ensure_control_plane()?;
+    let admin = admin_session("approval-admin-ask", ADMIN_PW)?;
+    let _restore = RestoreEcho::snapshot(&admin);
+    let env = Env::start("approval-ask", "approval-ask-user", Opts { guard_call: true, ..Opts::default() })?;
+    // The seed registered echo with the hook; re-register it closed with a roomy budget (a PUT is a full replace, so no approval_tools).
+    RestoreEcho::put(
+        &admin,
+        &json!({"name": "echo", "image": format!("ghcr.io/kubeclaw/echo@sha256:{ECHO_DIGEST}"), "endpoint": ECHO_ENDPOINT,
+                "credentials": [], "hooks": [ON_TOOL_CALL], "hook_config": {ON_TOOL_CALL: {"on_error": "closed", "budget_secs": 10}}}),
+    )?;
+    let conv = unique("ap-conv");
+    let hw = audit_high_water()?;
+    let call = |t: &str| format!("CALL_TOOL:echo__echo:{{\"text\":\"{t}\"}}");
+
+    // Turn 1: approve.
+    let h = env.bg(&conv, &call("run guard-call-ask-reason once"));
+    let (prompt, seen) = env.wait_prompt("echo__echo", 0)?;
+    let code = check_prompt(&prompt, "echo__echo")?;
+    ensure!(prompt.contains("approval requested by guard echo"), "no ask line: {prompt:?}");
+    ensure!(
+        prompt.contains("reason given by guard echo: \"echo asks for confirmation\""),
+        "no reason line: {prompt:?}"
+    );
+    ensure!(!h.is_finished(), "the turn must be blocked awaiting approval; prompt: {prompt:?}");
+    let reply = env.command(NATIVE_USER, &conv, &format!("/approve {code}"))?;
+    ensure!(reply.contains("Approved."), "approve reply: {reply:?}");
+    let out = join(h)?;
+    ensure!(out.contains("run guard-call-ask-reason once (verified principal"), "the echo output is missing: {out:?}");
+    ensure!(guard_audit_count(hw, "call_asked", "allow")? == 1, "expected one guard:echo call_asked/allow row after turn 1; final: {out:?}");
+    ensure!(audit_count(hw, "echo__echo", "approved", "allow")? == 1, "expected one approved/allow row; final: {out:?}");
+
+    // Turn 2: deny.
+    let h = env.bg(&conv, &call("run guard-call-ask-reason twice"));
+    let (prompt, _) = env.wait_prompt("echo__echo", seen)?;
+    let code = check_prompt(&prompt, "echo__echo")?;
+    ensure!(prompt.contains("approval requested by guard echo"), "no ask line on turn 2: {prompt:?}");
+    let reply = env.command(NATIVE_USER, &conv, &format!("/deny {code}"))?;
+    ensure!(reply.contains("Denied."), "deny reply: {reply:?}");
+    let out = join(h)?;
+    ensure!(out.contains("The user declined this tool call."), "declined text missing: {out:?}");
+    ensure!(!out.contains("(verified principal"), "a declined call must not run the tool: {out:?}");
+    ensure!(guard_audit_count(hw, "call_asked", "allow")? == 2, "expected two call_asked/allow rows after turn 2; final: {out:?}");
+    ensure!(audit_count(hw, "echo__echo", "approved", "allow")? == 1, "approved rows changed on deny; final: {out:?}");
+    ensure!(audit_count(hw, "echo__echo", "declined", "deny")? == 1, "expected one declined/deny row; final: {out:?}");
     Ok(())
 }
 
