@@ -1002,7 +1002,7 @@ async fn an_ask_with_a_reason_shows_it_in_the_prompt() {
 async fn a_rewrite_and_ask_prompts_with_the_rewritten_arguments_and_both_lines() {
     let rewritten = json!({"to": "safe@example.com"});
     let w = world(
-        // `mail__send` is statically gated too; use the free-schema peek would also do, but a schema-bound tool proves validation
+        // the ungated `peek` takes free-form arguments, so the rewrite is accepted whatever its shape
         peek_script(json!({"to": "evil@elsewhere.example"})),
         &[guard("ga", json!({}))],
         answer(mail_cap(), "ga", ask_meta(None, Some(rewritten.clone()))),
