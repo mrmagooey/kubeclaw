@@ -494,7 +494,7 @@ async fn run_mcp_guards(
         granted_delegation: &granted,
         turn: None,
     };
-    hooks::run_gateway_tool_call_hooks(&env, &subject, name, capability, raw_tool, arguments).await
+    hooks::run_gateway_tool_call_hooks(&env, &subject, name, capability, raw_tool, arguments).await.map(|o| o.verdict)
 }
 
 /// Lists the capability with the identity `tools/list` would use for its target and proceeds only if `raw` survives

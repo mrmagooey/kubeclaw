@@ -1068,7 +1068,7 @@ async fn admit_tool_call<'a>(
                 .map_err(|_| "the rewritten arguments do not satisfy the tool's input schema".to_string())
         };
         let request = hooks::ToolCallRequest { tool: name, source, capability, raw_tool, tool_use_id, arguments: &arguments };
-        hooks::run_tool_call_hooks(deps, ctx, &request, guard_authz, &rewrite_ok).await?
+        hooks::run_tool_call_hooks(deps, ctx, &request, guard_authz, &rewrite_ok).await?.verdict
     };
     let mut rewritten_by = None;
     match verdict {
