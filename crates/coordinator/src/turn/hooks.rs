@@ -610,6 +610,7 @@ pub enum Verdict {
     Deny,
     Replace,
     Rewrite,
+    Ask,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -617,11 +618,11 @@ pub enum VerdictRead {
     /// No `kubeclaw/verdict` key: pass.
     Absent,
     Valid(Verdict),
-    /// The key is present but is not exactly the string `deny`, `replace` or `rewrite`.
+    /// The key is present but is not exactly the string `deny`, `replace`, `rewrite` or `ask`.
     Invalid,
 }
 
-/// Reads `_meta["kubeclaw/verdict"]`: exactly the strings `deny`, `replace` and `rewrite` are valid.
+/// Reads `_meta["kubeclaw/verdict"]`: exactly the strings `deny`, `replace`, `rewrite` and `ask` are valid.
 pub fn read_verdict(meta: Option<&serde_json::Value>) -> VerdictRead {
     match meta.and_then(|m| m.get(VERDICT_META_KEY)) {
         None => VerdictRead::Absent,
@@ -630,6 +631,7 @@ pub fn read_verdict(meta: Option<&serde_json::Value>) -> VerdictRead {
             VerdictRead::Valid(Verdict::Replace)
         }
         Some(serde_json::Value::String(s)) if s == "rewrite" => VerdictRead::Valid(Verdict::Rewrite),
+        Some(serde_json::Value::String(s)) if s == "ask" => VerdictRead::Valid(Verdict::Ask),
         Some(_) => VerdictRead::Invalid,
     }
 }
@@ -648,6 +650,12 @@ pub enum Judgement {
     /// A valid `rewrite`: the replacement arguments (an object within the size ceiling; NOT yet checked against the tool's schema).
     Rewrite {
         arguments: serde_json::Value,
+    },
+    /// A valid `ask` (`on_tool_call` only; docs/specs/2026-11-12-v2-tool-call-ask.md): the call needs the user's approval.
+    /// `arguments` is the optional rewrite carried with it (NOT yet checked against the tool's schema).
+    Ask {
+        user_message: Option<String>,
+        arguments: Option<serde_json::Value>,
     },
     /// A malfunction (not called, timeout, transport, isError without a verdict, unusable verdict). Its effect is the row's
     /// `on_error`, never a verdict.
@@ -710,6 +718,19 @@ pub fn judge(kind: HookKind, r: &HookRecord, replace_ceiling: usize) -> Judgemen
             Ok(arguments) => Judgement::Rewrite { arguments },
             Err(why) => fail(why),
         },
+        VerdictRead::Valid(Verdict::Ask) if kind != HookKind::OnToolCall => {
+            fail("ask is only valid on kubeclaw.on_tool_call")
+        }
+        VerdictRead::Valid(Verdict::Ask) => {
+            let arguments = match r.meta.as_ref().and_then(|m| m.get(REWRITE_ARGUMENTS_META_KEY)) {
+                None => None,
+                Some(_) => match rewrite_arguments(r) {
+                    Ok(a) => Some(a),
+                    Err(why) => return fail(why),
+                },
+            };
+            Judgement::Ask { user_message: deny_user_message(r), arguments }
+        }
         VerdictRead::Valid(Verdict::Replace) => match replacement_text(&r.content) {
             None => fail("replace without a non-empty text block"),
             Some(t) if t.len() > replace_ceiling => fail("replacement text over the size ceiling"),
@@ -756,6 +777,7 @@ pub enum GuardReason {
     CallRewritten,
     CallGuardFailed,
     CallAmbiguous,
+    CallAsked,
 }
 
 impl GuardReason {
@@ -776,6 +798,7 @@ impl GuardReason {
             GuardReason::CallRewritten => "call_rewritten",
             GuardReason::CallGuardFailed => "call_guard_failed",
             GuardReason::CallAmbiguous => "call_ambiguous",
+            GuardReason::CallAsked => "call_asked",
         }
     }
 }
@@ -817,6 +840,8 @@ struct Classified<'a> {
     closed_failure: Option<(&'a HookRecord, String)>,
     replaces: Vec<(&'a HookRecord, String)>,
     rewrites: Vec<(&'a HookRecord, serde_json::Value)>,
+    /// Every valid `ask`, with its sanitised reason.
+    asks: Vec<(&'a HookRecord, Option<String>)>,
     audits: Vec<GuardAudit>,
 }
 
@@ -839,7 +864,7 @@ fn classify<'a>(
         let mut judgement = judge(kind, r, replace_ceiling);
         // A guard's output is untrusted: a rewrite that does not satisfy the tool's schema is THIS row's failure, so it follows the
         // row's `on_error` and the precedence rules need no special case.
-        if let Judgement::Rewrite { arguments } = &judgement {
+        if let Judgement::Rewrite { arguments } | Judgement::Ask { arguments: Some(arguments), .. } = &judgement {
             if let Err(why) = rewrite_ok(arguments) {
                 judgement = Judgement::Failure(format!(
                     "hook {} on capability '{}' failed: rewritten arguments rejected: {why}",
@@ -858,6 +883,12 @@ fn classify<'a>(
             }
             Judgement::Replace { text } => out.replaces.push((r, text)),
             Judgement::Rewrite { arguments } => out.rewrites.push((r, arguments)),
+            Judgement::Ask { user_message, arguments } => {
+                if let Some(arguments) = arguments {
+                    out.rewrites.push((r, arguments));
+                }
+                out.asks.push((r, user_message));
+            }
             Judgement::Failure(detail) if r.on_error == OnError::Closed => {
                 out.audits.push(GuardAudit {
                     capability: r.capability.clone(),
@@ -954,13 +985,29 @@ pub enum ToolCallVerdict {
     Refused(String),
 }
 
+/// One guard that asked for the user's approval of the call (docs/specs/2026-11-12-v2-tool-call-ask.md).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskedGuard {
+    pub capability: String,
+    /// The guard's sanitised `kubeclaw/user_message`, if usable.
+    pub reason: Option<String>,
+}
+
+/// The combined `on_tool_call` outcome: the verdict plus the guards that asked for approval (capability-name order; empty when
+/// the verdict is `Refused`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCallOutcome {
+    pub verdict: ToolCallVerdict,
+    pub asked_by: Vec<AskedGuard>,
+}
+
 /// Combines the `on_tool_call` records (given in capability-name order). Precedence deny > closed Failure > one rewrite; two or
 /// more rewrites are ambiguous and refuse the call. An outranked rewrite writes no row. `rewrite_ok` re-validates each rewrite
 /// against the tool's input schema (and refuses it for a builtin).
 pub fn combine_tool_call(
     records: &[HookRecord],
     rewrite_ok: &(dyn Fn(&serde_json::Value) -> Result<(), String> + Sync),
-) -> (ToolCallVerdict, Vec<GuardAudit>) {
+) -> (ToolCallOutcome, Vec<GuardAudit>) {
     let mut c = classify(
         HookKind::OnToolCall,
         records,
@@ -970,10 +1017,12 @@ pub fn combine_tool_call(
         rewrite_ok,
     );
     if let Some((r, user_message)) = c.denier {
-        return (ToolCallVerdict::Refused(tool_call_refused_by(&r.capability, user_message.as_deref())), c.audits);
+        let verdict = ToolCallVerdict::Refused(tool_call_refused_by(&r.capability, user_message.as_deref()));
+        return (ToolCallOutcome { verdict, asked_by: vec![] }, c.audits);
     }
     if let Some((r, _)) = c.closed_failure {
-        return (ToolCallVerdict::Refused(tool_call_refused_unavailable(&r.capability)), c.audits);
+        let verdict = ToolCallVerdict::Refused(tool_call_refused_unavailable(&r.capability));
+        return (ToolCallOutcome { verdict, asked_by: vec![] }, c.audits);
     }
     let reason = if c.rewrites.len() > 1 { GuardReason::CallAmbiguous } else { GuardReason::CallRewritten };
     c.audits.extend(c.rewrites.iter().map(|(r, _)| GuardAudit { capability: r.capability.clone(), reason }));
@@ -985,7 +1034,14 @@ pub fn combine_tool_call(
         }
         _ => ToolCallVerdict::Refused(TOOL_CALL_GUARDS_DISAGREE.to_string()),
     };
-    (verdict, c.audits)
+    // An ask is audited, and honoured, only when the call is not refused.
+    let asked_by: Vec<AskedGuard> = if matches!(verdict, ToolCallVerdict::Refused(_)) {
+        vec![]
+    } else {
+        c.asks.into_iter().map(|(r, reason)| AskedGuard { capability: r.capability.clone(), reason }).collect()
+    };
+    c.audits.extend(asked_by.iter().map(|a| GuardAudit { capability: a.capability.clone(), reason: GuardReason::CallAsked }));
+    (ToolCallOutcome { verdict, asked_by }, c.audits)
 }
 
 /// What a reply phase amounts to (spec 3.5).
@@ -1395,7 +1451,7 @@ pub async fn run_tool_call_hooks(
     call: &ToolCallRequest<'_>,
     authz: &GuardAuthz,
     rewrite_ok: &(dyn Fn(&serde_json::Value) -> Result<(), String> + Sync),
-) -> anyhow::Result<ToolCallVerdict> {
+) -> anyhow::Result<ToolCallOutcome> {
     let records = run_phase(
         deps,
         ctx,
@@ -1403,9 +1459,9 @@ pub async fn run_tool_call_hooks(
         Payload::ToolCall { args: tool_call_args(call, ctx.kind), tool_use_id: Some(call.tool_use_id), authz },
     )
     .await?;
-    let (verdict, audits) = combine_tool_call(&records, rewrite_ok);
+    let (outcome, audits) = combine_tool_call(&records, rewrite_ok);
     write_guard_audits(deps, ctx, &audits).await;
-    Ok(verdict)
+    Ok(outcome)
 }
 
 /// `on_tool_call` for a `/mcp` capability tool call made under a user-mode delegation (docs/specs/2026-10-30-v2-mandatory-hook-coverage.md
@@ -1420,7 +1476,7 @@ pub(crate) async fn run_gateway_tool_call_hooks(
     capability: &str,
     raw_tool: &str,
     arguments: &serde_json::Value,
-) -> anyhow::Result<ToolCallVerdict> {
+) -> anyhow::Result<ToolCallOutcome> {
     let request = ToolCallRequest {
         tool,
         source: ToolCallSource::Capability,
@@ -1438,9 +1494,9 @@ pub(crate) async fn run_gateway_tool_call_hooks(
         Payload::ToolCall { args: tool_call_args_for(&request, "gateway"), tool_use_id: None, authz: &authz },
     )
     .await?;
-    let (verdict, audits) = combine_tool_call(&records, &|_| Ok(()));
+    let (outcome, audits) = combine_tool_call(&records, &|_| Ok(()));
     write_guard_audits_to(env.pool, subject.principal, &subject.audit_id, &subject.audit_via, &audits).await;
-    Ok(verdict)
+    Ok(outcome)
 }
 
 /// Prepends the `arguments were modified by guard <cap>` text block to a dispatched result's `content` (spec 4.6). A result that
@@ -4718,6 +4774,20 @@ mod tests {
         }
         Some(m)
     }
+    fn ctc(records: &[HookRecord], ok: &(dyn Fn(&serde_json::Value) -> Result<(), String> + Sync)) -> (ToolCallVerdict, Vec<GuardAudit>) {
+        let (o, a) = combine_tool_call(records, ok);
+        (o.verdict, a)
+    }
+    fn ask_call(msg: Option<&str>, args: Option<serde_json::Value>) -> Option<serde_json::Value> {
+        let mut m = serde_json::json!({VERDICT_META_KEY: "ask"});
+        if let Some(t) = msg {
+            m[USER_MESSAGE_META_KEY] = serde_json::json!(t);
+        }
+        if let Some(a) = args {
+            m[REWRITE_ARGUMENTS_META_KEY] = a;
+        }
+        Some(m)
+    }
     const ANY: fn(&serde_json::Value) -> Result<(), String> = |_| Ok(());
     fn call_audits(a: &[GuardAudit]) -> Vec<(&str, GuardReason)> {
         a.iter().map(|x| (x.capability.as_str(), x.reason)).collect()
@@ -4733,6 +4803,7 @@ mod tests {
             (GuardReason::CallRewritten, "call_rewritten"),
             (GuardReason::CallGuardFailed, "call_guard_failed"),
             (GuardReason::CallAmbiguous, "call_ambiguous"),
+            (GuardReason::CallAsked, "call_asked"),
         ] {
             assert_eq!(r.as_str(), s);
         }
@@ -4850,10 +4921,10 @@ mod tests {
         let open = |c: &str, o, m| cr(c, o, m, OnError::Open);
         let a1 = serde_json::json!({"to": "one"});
         let a2 = serde_json::json!({"to": "two"});
-        assert_eq!(combine_tool_call(&[], &ANY), (ToolCallVerdict::Pass, vec![]));
-        assert_eq!(combine_tool_call(&[closed("a", HookOutcome::Ok, None)], &ANY), (ToolCallVerdict::Pass, vec![]));
+        assert_eq!(ctc(&[], &ANY), (ToolCallVerdict::Pass, vec![]));
+        assert_eq!(ctc(&[closed("a", HookOutcome::Ok, None)], &ANY), (ToolCallVerdict::Pass, vec![]));
         // deny, first denier by name, message appended
-        let (v, a) = combine_tool_call(
+        let (v, a) = ctc(
             &[closed("a", HookOutcome::Ok, deny_call(Some("nope"))), closed("b", HookOutcome::Ok, deny_call(Some("other")))],
             &ANY,
         );
@@ -4861,43 +4932,133 @@ mod tests {
         assert_eq!(call_audits(&a), vec![("a", GuardReason::CallDenied), ("b", GuardReason::CallDenied)]);
         // deny without a message
         assert_eq!(
-            combine_tool_call(&[open("a", HookOutcome::Ok, deny_call(None))], &ANY).0,
+            ctc(&[open("a", HookOutcome::Ok, deny_call(None))], &ANY).0,
             ToolCallVerdict::Refused("tool call refused by a".into())
         );
         // deny > closed failure > rewrite (review focus 3): the outranked rows write no rewrite audit
-        let (v, a) = combine_tool_call(
+        let (v, a) = ctc(
             &[closed("a", HookOutcome::Timeout, None), closed("b", HookOutcome::Ok, rw(a1.clone())), open("c", HookOutcome::Ok, deny_call(None))],
             &ANY,
         );
         assert_eq!(v, ToolCallVerdict::Refused("tool call refused by c".into()));
         assert_eq!(call_audits(&a), vec![("a", GuardReason::CallGuardFailed), ("c", GuardReason::CallDenied)]);
-        let (v, a) = combine_tool_call(&[closed("a", HookOutcome::Timeout, None), closed("b", HookOutcome::Ok, rw(a1.clone()))], &ANY);
+        let (v, a) = ctc(&[closed("a", HookOutcome::Timeout, None), closed("b", HookOutcome::Ok, rw(a1.clone()))], &ANY);
         assert_eq!(v, ToolCallVerdict::Refused("tool call refused: guard a unavailable".into()));
         assert_eq!(call_audits(&a), vec![("a", GuardReason::CallGuardFailed)], "no call_rewritten row for an outranked rewrite");
         // an OPEN failure only warns: the other guard's rewrite applies and only it is audited
-        let (v, a) = combine_tool_call(&[open("a", HookOutcome::Timeout, None), closed("b", HookOutcome::Ok, rw(a1.clone()))], &ANY);
+        let (v, a) = ctc(&[open("a", HookOutcome::Timeout, None), closed("b", HookOutcome::Ok, rw(a1.clone()))], &ANY);
         assert_eq!(v, ToolCallVerdict::Rewritten { arguments: a1.clone(), by: "b".into() });
         assert_eq!(call_audits(&a), vec![("b", GuardReason::CallRewritten)]);
         // two rewrites disagree and are audited for EACH
-        let (v, a) = combine_tool_call(&[closed("a", HookOutcome::Ok, rw(a1.clone())), closed("b", HookOutcome::Ok, rw(a2))], &ANY);
+        let (v, a) = ctc(&[closed("a", HookOutcome::Ok, rw(a1.clone())), closed("b", HookOutcome::Ok, rw(a2))], &ANY);
         assert_eq!(v, ToolCallVerdict::Refused("tool call refused: guards disagree".into()));
         assert_eq!(call_audits(&a), vec![("a", GuardReason::CallAmbiguous), ("b", GuardReason::CallAmbiguous)]);
         // the first closed failure by name is the one named
-        let (v, _) = combine_tool_call(&[closed("a", HookOutcome::Ok, None), closed("b", HookOutcome::TransportError, None), closed("c", HookOutcome::Timeout, None)], &ANY);
+        let (v, _) = ctc(&[closed("a", HookOutcome::Ok, None), closed("b", HookOutcome::TransportError, None), closed("c", HookOutcome::Timeout, None)], &ANY);
         assert_eq!(v, ToolCallVerdict::Refused("tool call refused: guard b unavailable".into()));
+    }
+
+    #[test]
+    fn judge_reads_ask_only_on_on_tool_call() {
+        let ask = || ask_call(None, None);
+        assert_eq!(
+            judge(HookKind::OnToolCall, &cr("a", HookOutcome::Ok, ask(), OnError::Closed), usize::MAX),
+            Judgement::Ask { user_message: None, arguments: None }
+        );
+        for k in [HookKind::OnToolResult, HookKind::OnTurnPre, HookKind::OnTurnReply] {
+            let Judgement::Failure(f) = judge(k, &cr("a", HookOutcome::Ok, ask(), OnError::Closed), usize::MAX) else {
+                panic!("{k:?}")
+            };
+            assert!(f.ends_with("ask is only valid on kubeclaw.on_tool_call"), "{f}");
+        }
+    }
+
+    #[test]
+    fn judge_ask_carries_a_sanitised_reason_and_optional_arguments() {
+        let j = |m| judge(HookKind::OnToolCall, &cr("a", HookOutcome::Ok, m, OnError::Closed), usize::MAX);
+        assert_eq!(
+            j(ask_call(Some("line one\nline two \u{202e}x"), Some(serde_json::json!({"a": 1})))),
+            Judgement::Ask { user_message: Some("line one line two x".into()), arguments: Some(serde_json::json!({"a": 1})) }
+        );
+        let want = j(rw(serde_json::json!("str")));
+        assert!(matches!(want, Judgement::Failure(_)));
+        assert_eq!(j(ask_call(None, Some(serde_json::json!("str")))), want, "same Failure text as a rewrite");
+    }
+
+    #[test]
+    fn combine_tool_call_ask_matrix() {
+        let closed = |c: &str, m| cr(c, HookOutcome::Ok, m, OnError::Closed);
+        let ag = |c: &str, r: Option<&str>| AskedGuard { capability: c.into(), reason: r.map(Into::into) };
+        let a1 = serde_json::json!({"to": "one"});
+        let a2 = serde_json::json!({"to": "two"});
+        let asked = |c: &str| (c.to_string(), GuardReason::CallAsked);
+        let flat = |a: &[GuardAudit]| a.iter().map(|x| (x.capability.clone(), x.reason)).collect::<Vec<_>>();
+        let rc = |c: &str| (c.to_string(), GuardReason::CallRewritten);
+        let ca = |c: &str| (c.to_string(), GuardReason::CallAmbiguous);
+
+        // ask alone
+        let (o, a) = combine_tool_call(&[closed("a", ask_call(Some("why"), None))], &ANY);
+        assert_eq!((o.verdict, o.asked_by), (ToolCallVerdict::Pass, vec![ag("a", Some("why"))]));
+        assert_eq!(flat(&a), vec![asked("a")]);
+        // ask(a) + rewrite(b)
+        let (o, a) = combine_tool_call(&[closed("a", ask_call(None, None)), closed("b", rw(a1.clone()))], &ANY);
+        assert_eq!(o.verdict, ToolCallVerdict::Rewritten { arguments: a1.clone(), by: "b".into() });
+        assert_eq!(o.asked_by, vec![ag("a", None)]);
+        assert_eq!(flat(&a), vec![rc("b"), asked("a")]);
+        // rewrite-and-ask(a)
+        let (o, a) = combine_tool_call(&[closed("a", ask_call(None, Some(a1.clone())))], &ANY);
+        assert_eq!(o.verdict, ToolCallVerdict::Rewritten { arguments: a1.clone(), by: "a".into() });
+        assert_eq!(o.asked_by, vec![ag("a", None)]);
+        assert_eq!(flat(&a), vec![rc("a"), asked("a")]);
+        // rewrite-and-ask(a) + rewrite(b): ambiguous, no ask
+        let (o, a) = combine_tool_call(&[closed("a", ask_call(None, Some(a1.clone()))), closed("b", rw(a2.clone()))], &ANY);
+        assert_eq!(o.verdict, ToolCallVerdict::Refused("tool call refused: guards disagree".into()));
+        assert!(o.asked_by.is_empty());
+        assert_eq!(flat(&a), vec![ca("a"), ca("b")]);
+        // ask(a) + deny(b)
+        let (o, a) = combine_tool_call(&[closed("a", ask_call(None, None)), closed("b", deny_call(None))], &ANY);
+        assert_eq!(o.verdict, ToolCallVerdict::Refused("tool call refused by b".into()));
+        assert!(o.asked_by.is_empty());
+        assert_eq!(flat(&a), vec![("b".to_string(), GuardReason::CallDenied)]);
+        // ask(a) + closed Failure(b)
+        let (o, a) = combine_tool_call(&[closed("a", ask_call(None, None)), closed("b", None), cr("c", HookOutcome::Timeout, None, OnError::Closed)], &ANY);
+        assert_eq!(o.verdict, ToolCallVerdict::Refused("tool call refused: guard c unavailable".into()));
+        assert!(o.asked_by.is_empty());
+        assert_eq!(flat(&a), vec![("c".to_string(), GuardReason::CallGuardFailed)]);
+        // two asks
+        let (o, a) = combine_tool_call(&[closed("a", ask_call(None, None)), closed("b", ask_call(Some("r"), None))], &ANY);
+        assert_eq!((o.verdict, o.asked_by), (ToolCallVerdict::Pass, vec![ag("a", None), ag("b", Some("r"))]));
+        assert_eq!(flat(&a), vec![asked("a"), asked("b")]);
+    }
+
+    #[test]
+    fn ask_from_an_open_failure_is_not_honoured() {
+        let (o, a) = combine_tool_call(&[cr("a", HookOutcome::Timeout, None, OnError::Open)], &ANY);
+        assert_eq!(o, ToolCallOutcome { verdict: ToolCallVerdict::Pass, asked_by: vec![] });
+        assert!(a.is_empty());
+        // an ask whose carried arguments are rejected is that row's Failure: open -> pass, closed -> refused
+        let reject: &(dyn Fn(&serde_json::Value) -> Result<(), String> + Sync) = &|_| Err("schema".to_string());
+        let row = |e| [cr("a", HookOutcome::Ok, ask_call(None, Some(serde_json::json!({"to": 1}))), e)];
+        let (o, a) = combine_tool_call(&row(OnError::Closed), reject);
+        assert_eq!(o.verdict, ToolCallVerdict::Refused("tool call refused: guard a unavailable".into()));
+        assert!(o.asked_by.is_empty());
+        assert_eq!(a.iter().map(|x| x.reason).collect::<Vec<_>>(), vec![GuardReason::CallGuardFailed]);
+        let (o, a) = combine_tool_call(&row(OnError::Open), reject);
+        assert_eq!(o, ToolCallOutcome { verdict: ToolCallVerdict::Pass, asked_by: vec![] });
+        assert!(a.is_empty());
     }
 
     #[test]
     fn a_rewrite_the_callback_rejects_is_that_rows_failure() {
         let reject: &(dyn Fn(&serde_json::Value) -> Result<(), String> + Sync) = &|_| Err("schema".to_string());
         let rows = |on_error| [cr("a", HookOutcome::Ok, rw(serde_json::json!({"to": 1})), on_error)];
-        let (v, a) = combine_tool_call(&rows(OnError::Closed), reject);
+        let (v, a) = ctc(&rows(OnError::Closed), reject);
         assert_eq!(v, ToolCallVerdict::Refused("tool call refused: guard a unavailable".into()));
         assert_eq!(call_audits(&a), vec![("a", GuardReason::CallGuardFailed)]);
-        let (v, a) = combine_tool_call(&rows(OnError::Open), reject);
+        let (v, a) = ctc(&rows(OnError::Open), reject);
         assert_eq!((v, a), (ToolCallVerdict::Pass, vec![]), "open: the original arguments pass, nothing is audited");
         // one row's rejected rewrite does not disturb another row's valid one
-        let (v, _) = combine_tool_call(
+        let (v, _) = ctc(
             &[cr("a", HookOutcome::Ok, rw(serde_json::json!({"bad": true})), OnError::Open), cr("b", HookOutcome::Ok, rw(serde_json::json!({"good": true})), OnError::Closed)],
             &|a: &serde_json::Value| if a.get("bad").is_some() { Err("schema".into()) } else { Ok(()) },
         );
@@ -4908,10 +5069,10 @@ mod tests {
     #[test]
     fn an_identical_rewrite_is_still_a_rewrite_and_two_are_ambiguous() {
         let same = serde_json::json!({"to": "a"});
-        let (v, a) = combine_tool_call(&[cr("a", HookOutcome::Ok, rw(same.clone()), OnError::Closed)], &ANY);
+        let (v, a) = ctc(&[cr("a", HookOutcome::Ok, rw(same.clone()), OnError::Closed)], &ANY);
         assert_eq!(v, ToolCallVerdict::Rewritten { arguments: same.clone(), by: "a".into() });
         assert_eq!(call_audits(&a), vec![("a", GuardReason::CallRewritten)]);
-        let (v, _) = combine_tool_call(&[cr("a", HookOutcome::Ok, rw(same.clone()), OnError::Closed), cr("b", HookOutcome::Ok, rw(same), OnError::Closed)], &ANY);
+        let (v, _) = ctc(&[cr("a", HookOutcome::Ok, rw(same.clone()), OnError::Closed), cr("b", HookOutcome::Ok, rw(same), OnError::Closed)], &ANY);
         assert_eq!(v, ToolCallVerdict::Refused(TOOL_CALL_GUARDS_DISAGREE.into()));
     }
 
