@@ -7,7 +7,8 @@
 #   e2e/gate.sh [--dry-run] [--out DIR] [--resume DIR] --tier files <stem>...
 #
 # No-cluster files (e2e/gate/no-cluster.txt) run first with no probe and no load check; cluster files run one at a time in name order
-# after a readiness probe (apiserver /readyz + broker and coordinator Available, up to 10 min) and ONE load sample (loadavg above
+# after a readiness probe (apiserver /readyz + broker and coordinator Available, up to 10 min; before the first one, a cluster
+# with no broker-signing-key Secret is seeded by examples/seed_signing_key.rs, see seed_if_unseeded) and ONE load sample (loadavg above
 # GATE_MAX_LOAD, default 16, polls every 30 s up to 20 min, then proceeds). A failed cluster file is classified NO_RESULT (no libtest
 # `test result:` line: build failure or missing tool; not retried), OUTAGE (cluster not ready right after the failure; retried, 3
 # attempts), FLAKY_LOAD (failed with end-of-file load above GATE_MAX_LOAD, passed on its one retry) or REAL_FAIL. When a cluster file is
@@ -203,6 +204,26 @@ wait_ready() {
     sleep "$READY_POLL"
   done
 }
+# On a cluster fresh from cluster-up.sh the broker-signing-key Secret does not exist yet (the first test binary seeds it), so the
+# broker and coordinator can never become Available and wait_ready would mark every cluster file NOT_READY. Before the first
+# cluster file only, and only when the apiserver answers and the Secret is reported NotFound (any other error is left to
+# wait_ready), seed it with the tests' own bring-up (examples/seed_signing_key.rs -> support::adopt_or_bring_up). A failed seed
+# is not a verdict: wait_ready still decides.
+SEED_TRIED=0
+seed_if_unseeded() {
+  local err
+  [ "$SEED_TRIED" = 0 ] || return 0
+  SEED_TRIED=1
+  kubectl get --raw=/readyz >/dev/null 2>&1 || return 0
+  if err="$(kubectl -n "${NAMESPACE}" get secret broker-signing-key -o name 2>&1 >/dev/null)"; then return 0; fi
+  case "$err" in *NotFound*) ;; *) return 0 ;; esac
+  echo "gate: secret broker-signing-key not found (a fresh cluster): seeding it and bringing up broker + coordinator (log: ${OUT}/seed_signing_key.log)"
+  if ( cd "${SCRIPT_DIR}" && cargo run --example seed_signing_key ) >"${OUT}/seed_signing_key.log" 2>&1; then
+    echo "gate: seeded broker-signing-key"
+  else
+    echo "gate: seeding broker-signing-key failed (see ${OUT}/seed_signing_key.log); the readiness probe decides" >&2
+  fi
+}
 load1() { cut -d' ' -f1 "${LOADAVG_FILE}" 2>/dev/null || echo 0; }
 load_over() { awk -v l="$1" -v m="${GATE_MAX_LOAD}" 'BEGIN { exit !(m + 0 > 0 && l + 0 > m + 0) }'; }
 wait_quiet() {
@@ -233,6 +254,7 @@ run_stem() {
   while [ "$attempt" -lt "$MAX_ATTEMPTS" ]; do
     attempt=$((attempt + 1))
     if [ "$kind" = cluster ]; then
+      seed_if_unseeded
       if ! wait_ready; then
         record NOT_READY "$stem" "$((n0 + attempt))" 0 0 0 0 "$(load1)" "$(load1)"
         NOT_READY_HIT=1
