@@ -35,7 +35,9 @@ do_destructive() {
 }
 
 # The `minikube start` flags of a fresh profile (cluster-up.sh) and of restarting a stopped one (ownership check below).
-HARNESS_MINIKUBE_START_ARGS=(--driver=docker --cni=cilium --subnet=192.168.58.0/24 --memory=8192 --cpus=4)
+# --container-runtime=docker: cluster-up.sh pushes to the registry addon through `minikube docker-env`, which needs dockerd on
+# the node; newer minikube (v1.39) defaults to containerd, where that push fails.
+HARNESS_MINIKUBE_START_ARGS=(--driver=docker --container-runtime=docker --cni=cilium --subnet=192.168.58.0/24 --memory=8192 --cpus=4)
 
 # Non-system namespaces in a `kubectl get namespaces -o name` listing that are not part of the harness, one per line.
 harness_foreign_namespaces() {
