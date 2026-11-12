@@ -762,11 +762,11 @@ async fn approval_gate(
     };
     let refuse = |r: Refusal| async move {
         note_refusal(r.reason()).await;
-        approvals.record(name, r);
+        approvals.record(&approval::ApprovalKey::Tool(name.to_string()), r);
         Some((failure::from_approval_refusal(r), error_result(r.text())))
     };
 
-    if let Some(text) = approvals.recorded(name) {
+    if let Some(text) = approvals.recorded(&approval::ApprovalKey::Tool(name.to_string())) {
         note_refusal("repeat_declined").await;
         return Some((failure::FailureCode::ApprovalDeclined, error_result(text)));
     }
