@@ -1022,3 +1022,76 @@ async fn a_failure_drops_the_notices_of_later_calls_of_its_batch() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// A guard-asked call inside a parallel segment (docs/specs/2026-11-12-v2-tool-call-ask.md 3, D9)
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+const CALLH: &str = "kubeclaw.on_tool_call";
+const GA: &str = "http://ga.test/mcp";
+
+/// `echo` (a, b, c parallel) plus the guard `ga`, which asks about every call.
+async fn asking_world(script: Vec<Vec<StreamEvent>>, cap: FakeCapability, sink: Arc<PromptSink>) -> W {
+    let cap = cap.with_endpoint_answer(GA, CALLH, text_result(""), Some(json!({"kubeclaw/verdict": "ask"})));
+    let w = world_with(script, cap, jobs_ok(&[]), move |d, _| d.outbound = sink).await;
+    seed_guard(&w, "ga", CALLH).await;
+    w
+}
+
+fn approve_code(prompt: &str) -> String {
+    prompt.split("/approve ").nth(1).expect("an approve line")[..6].to_string()
+}
+
+fn echo_calls(w: &W, tool: &str) -> usize {
+    w.cap.calls().iter().filter(|c| c.2 == tool).count()
+}
+
+/// The calls of a segment are admitted in call order: `a` is approved and runs (held open) while the prompt for `b` is pending, and the
+/// prompt for `c` waits for `b`'s admission. `c` opens the gate `a` waits on, so the turn only finishes if `a` was really in flight
+/// during `b`'s prompt. The three rows are in call order.
+#[tokio::test]
+async fn an_asked_call_in_a_parallel_segment_prompts_while_admitted_siblings_run() {
+    let g = Arc::new(Gate::new());
+    let cap = echo_cap(&["a", "b", "c"]).with_wait_for("a", g.clone()).with_opens("c", g);
+    let sink = Arc::new(PromptSink::default());
+    let script = vec![batch(vec![call("c1", "echo__a", json!({})), call("c2", "echo__b", json!({})), call("c3", "echo__c", json!({}))]), done()];
+    let w = asking_world(script, cap, sink.clone()).await;
+    let r = spawn_turn(&w).await;
+    let decide_n = |n: usize| {
+        let (w, sink) = (&w, sink.clone());
+        async move {
+            until("a prompt", || sink.prompts.lock().unwrap().len() >= n).await;
+            let text = sink.prompts.lock().unwrap()[n - 1].clone();
+            assert!(text.contains("approval requested by guard ga"), "{text}");
+            w.deps.turn_control.approvals().decide(&key(), &Owner::new(w.alice, NATIVE), &approve_code(&text), Decision::Approve).expect("the owner approves");
+        }
+    };
+    decide_n(1).await;
+    until("a to be in flight", || echo_calls(&w, "a") == 1).await;
+    until("the prompt for b", || sink.prompts.lock().unwrap().len() == 2).await;
+    assert_eq!((echo_calls(&w, "a"), echo_calls(&w, "b"), echo_calls(&w, "c")), (1, 0, 0), "a runs, held, while b's prompt is pending");
+    assert!(tool_rows(&w).await.is_empty());
+    decide_n(2).await;
+    decide_n(3).await;
+    finish(r).await;
+    assert_eq!(sink.prompts.lock().unwrap().len(), 3, "one prompt per asked call");
+    assert_eq!(tool_rows(&w).await.iter().map(|r| (r.0.as_str(), r.1.as_str())).collect::<Vec<_>>(), vec![("c1", "a-out"), ("c2", "b-out"), ("c3", "c-out")]);
+}
+
+/// A cancel while an asked call of a segment awaits its approval leaves no pending approval for the slot, and every call still gets its
+/// reconcile row.
+#[tokio::test]
+async fn cancel_while_an_asked_call_is_pending_in_a_segment_leaves_no_pending_approval() {
+    let sink = Arc::new(PromptSink::default());
+    let script = vec![batch(vec![call("c1", "echo__a", json!({})), call("c2", "echo__b", json!({}))]), done()];
+    let w = asking_world(script, echo_cap(&["a", "b"]), sink.clone()).await;
+    let r = spawn_turn(&w).await;
+    until("the approval prompt", || !sink.prompts.lock().unwrap().is_empty()).await;
+    assert!(w.deps.turn_control.approvals().pending(&key()), "positive control: the prompt is pending");
+    let report = w.deps.turn_control.cancel_for_owner(&key(), &Owner::new(w.alice, NATIVE), Canceller::Principal(w.alice));
+    assert!(report.running);
+    finish(r).await;
+    assert!(!w.deps.turn_control.approvals().pending(&key()), "the cancel dropped the pending approval");
+    assert_eq!(echo_calls(&w, "a") + echo_calls(&w, "b"), 0, "nothing ran");
+    assert_eq!(ids(&tool_rows(&w).await), vec!["c1", "c2"]);
+}
