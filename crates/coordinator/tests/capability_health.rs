@@ -584,6 +584,12 @@ async fn the_prober_loop_probes_and_stops_on_shutdown() {
             break;
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
+        // A paused clock auto-advances whenever the runtime is idle, including while it waits on the probe's REAL
+        // database round-trips (manifest list, health write): without real time passing here the loop burns its whole
+        // virtual budget in a few wall-clock milliseconds, before three ticks' worth of I/O can complete (CPU-load
+        // dependent, so it only showed under the full file). Give the I/O real time on every step; the runtime is
+        // current-thread, and the next park polls the I/O driver.
+        std::thread::sleep(Duration::from_millis(2));
     }
     assert!(
         probes(&fake) >= 3,
