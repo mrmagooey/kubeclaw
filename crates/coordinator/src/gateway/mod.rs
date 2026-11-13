@@ -45,7 +45,8 @@ pub const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 
 /// Overall deadline of one `/mcp` request after its body is read (a callee call
 /// timeout plus slack): a hung callee must not pin an in-flight permit.
-pub const MCP_REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(35);
+pub const MCP_REQUEST_DEADLINE: std::time::Duration =
+    std::time::Duration::from_secs(crate::capability::CAPABILITY_CALL_TIMEOUT.as_secs() + 5);
 
 pub const EMBEDDINGS_UPSTREAM_ENV: &str = "KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM";
 pub const EMBEDDINGS_PATH_ENV: &str = "KUBECLAW_GATEWAY_EMBEDDINGS_PATH";
@@ -1108,6 +1109,12 @@ pub fn router(state: Arc<GatewayState>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_mcp_request_deadline_is_the_call_timeout_plus_five_seconds() {
+        assert_eq!(MCP_REQUEST_DEADLINE, std::time::Duration::from_secs(125));
+        assert_eq!(MCP_REQUEST_DEADLINE, crate::capability::delegation_ttl());
+    }
 
     fn hdrs(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut h = HeaderMap::new();

@@ -367,7 +367,7 @@ only (`GET` and `DELETE` are 405), one JSON-RPC object per request, no session i
 - Depth: Coordinator to X is 1; X to Y is 2; Y to Z is 3; Z to W is refused
   (`depth_exceeded`, default `KUBECLAW_GATEWAY_MAX_DEPTH` 3, checked before
   the callee is dialled).
-- Limits: each request has a 35 s deadline (504 `timeout_error`); callee
+- Limits: each request has a 125 s deadline (504 `timeout_error`); callee
   responses are capped at 1 MiB. A callee transport or JSON-RPC failure comes
   back as a normal result with `isError: true` and a fixed message; the
   callee's own error text is not relayed. Duplicate keys in the request object
@@ -586,7 +586,7 @@ Filter on `source` when the name alone would be ambiguous.
 
 - Local groups, `username`, `email` and suspension take effect for every token minted after the
   change. A token already minted stays valid until its `exp`: at most 60 s for capability and
-  hook calls, at most 35 s for gateway callees.
+  hook calls, at most 125 s for gateway callees.
 - IdP groups (`oidc:<issuer>`) are as fresh as the last reconciliation: each OIDC login and each
   verified inbound message carrying an OIDC JWT. A removal at the IdP is not visible until
   then, and scheduled or background turns use the last reconciled state, which can be older
@@ -747,7 +747,7 @@ turn's start) passes. Spec: `docs/specs/2026-10-05-v2-turn-control.md`.
   sees the result: it sees a synthetic error, `tool call interrupted before completing (the turn
   was cancelled or timed out)`. Make tools idempotent or compensating.
 - **The turn's gateway token** (`x-kubeclaw-delegation`) stops working when the turn's cleanup ends,
-  which includes `on_turn_post`: up to about its budget (10 s by default, up to 30 s via `hook_config`) after the cancel (401 `turn_ended`, section 6), so a
+  which includes `on_turn_post`: up to about its budget (10 s by default, up to 120 s via `hook_config`) after the cancel (401 `turn_ended`, section 6), so a
   straggling workload of a cancelled turn can still use its token for that long.
 - **`on_turn_post` still runs** after a cancelled or timed-out turn, bounded by its own budget (10 s unless your manifest's `hook_config` says otherwise, [section 5n](#5n-writing-an-attachment-hook)).
   It runs even when the cancel landed BEFORE `on_turn_pre` ran: your post hook can fire for a turn whose
@@ -1377,7 +1377,7 @@ systems for you. A capability that needs catalog-credentialed egress for its own
 
 ### TLS
 
-`http` is accepted for in-cluster endpoints, which means the 60-second identity token and the 35-second delegation token
+`http` is accepted for in-cluster endpoints, which means the 60-second identity token and the 125-second delegation token
 cross the cluster in the clear. A `put` with an `http` endpoint succeeds but its response carries a `warnings` entry saying so. For `https` the operator sets `KUBECLAW_CAPABILITY_CA_BUNDLE` (a PEM file path) on the
 coordinator; hostname verification stays on, so your certificate must be valid for `<service>.<namespace>.svc.cluster.local`.
 The bundle is global: it adds roots for every capability.
@@ -1434,12 +1434,12 @@ thing.)
   are kept. The same rule applies to the tools other capabilities see through `/mcp`.
 - **Arguments are checked against your `inputSchema`** before the call (section 2), so, unless your schema cannot be compiled (then it is not enforced), a call that reaches you has arguments
   matching it. Calls through `/mcp` are not checked.
-- **30 seconds per request, body included.** Every request to you (`initialize`, `tools/list` pages, `tools/call`) has a 30 s timeout
+- **120 seconds per request, body included.** Every request to you (`initialize`, `tools/list` pages, `tools/call`) has a 120 s timeout
   that covers reading the whole response body (`CAPABILITY_CALL_TIMEOUT`, `crates/coordinator/src/capability/mod.rs`). There is no
-  per-capability setting. When it passes, the call fails with a timeout error.
+  per-capability setting. When it passes, the call fails with a timeout error. A capability that calls an upstream through a dynamic or public broker entry is also cut off by the broker when that upstream sends nothing for 60 s (`DYNAMIC_READ_TIMEOUT`), even though the request timeout is 120 s.
 - **Cancellation is separate from the timeout.** `notifications/cancelled`, then the session `DELETE`, is sent only when the turn is
   cancelled or hits its own deadline while a `tools/call` is out ([section 5f](#5f-cancellation-the-turn-deadline-and-long-work)).
-  Work that can take longer than 30 s belongs in a background task: return a handle and complete it later ([section 5g](#5g-background-tasks)).
+  Work that can take longer than 120 s belongs in a background task: return a handle and complete it later ([section 5g](#5g-background-tasks)).
 - **1 MiB per response.** A response body over 1 MiB (`MAX_RESPONSE_BYTES`, `capability/mod.rs`) is aborted and the call fails
   with an error ending `(the limit is 1048576 bytes: request less or paginate)`; base64 and JSON framing count. Truncate or
   page your own output instead of letting the call fail. The turn loop sends `kubeclaw/max_response_bytes` in `params._meta`
@@ -1547,7 +1547,7 @@ builds it as `capability-auth-proxy:e2e` from `e2e/images.Dockerfile`). It reads
 | `KUBECLAW_CAPABILITY_NAME` | required | The registered capability name; the expected `aud` |
 | `UPSTREAM_URL` | `http://127.0.0.1:9090/mcp` | The upstream MCP endpoint |
 | `UPSTREAM_TOKEN_FILE` | required | Path of the file holding the upstream credential; mount your Secret there and it is re-read |
-| `PROXY_TIMEOUT_SECS` | `30` | Connect timeout and maximum idle gap between response chunks |
+| `PROXY_TIMEOUT_SECS` | `120` | Connect timeout and maximum idle gap between response chunks |
 | `KUBECLAW_HTTP_BIND` | `0.0.0.0:8080` | Listen address; the Service targets this port |
 
 **Reference.** `reference/capability-auth-proxy` holds two binaries. `capability-auth-proxy` is the sidecar. `fake-upstream-mcp`
@@ -1823,7 +1823,7 @@ one of your `hooks`):
   receive, so a narrow filter is never failed for bytes it does not get. If the payload for one capability still exceeds 8 MiB, the turn fails before anything is stored with the fixed error `the attachments in this message are too large to send to a capability together; send them in separate messages`; this holds for every attachment kind.
 - `by_handle` (boolean, only for `on_attachment`; default false): also be sent attachments above 5 MiB, as a block with a `handle` and no `data`. It is refused on any other hook with "hook_config by_handle is only allowed on kubeclaw.on_attachment, not {hook}", and a stored value that is not a boolean reads as false. Turning it on in a later registry `PUT` is logged ("admin registry hook by_handle widened"). See "Large attachments" below.
 - `retain` (boolean, only for `on_attachment`; default false): opt in to the coordinator storing the text you return in `_meta["kubeclaw/retain"]` with the attachment, so a later turn can read it. It is refused on any other hook with "hook_config retain is only allowed on kubeclaw.on_attachment, not {hook}", a stored value that is not a boolean reads as false, and turning it on in a later registry `PUT` is logged ("admin registry hook retain widened"). See "Retaining text for later turns" below.
-- `budget_secs` (1 to 30, only for the six turn-path hooks `on_attachment`, `on_turn_pre`, `on_turn_reply`, `on_turn_post`, `on_tool_result` and `on_tool_call`): how long the coordinator waits for
+- `budget_secs` (1 to 120, only for the six turn-path hooks `on_attachment`, `on_turn_pre`, `on_turn_reply`, `on_turn_post`, `on_tool_result` and `on_tool_call`): how long the coordinator waits for
   your call. The default is 10. Each capability has its own budget, so a slow capability no longer shares one 10 s budget with the others for
   the phase: the phase ends after at most the largest budget among the capabilities it called. A fail-open hook that times out drops only
   that capability's result (logged); the others still count. A fail-closed `on_attachment` that times out fails the turn, as before.
@@ -1924,7 +1924,7 @@ What a Failure does is set per capability by `hook_config`:
 |---|---|---|---|
 | `on_error` | `"open"` or `"closed"` | `on_turn_pre`, `on_turn_reply`, `on_tool_result`, `on_tool_call` only | `on_turn_pre`: `"open"`; the others: `"closed"` |
 | `include_content` | boolean | `on_tool_result` only | false |
-| `budget_secs` | integer 1 to 30 | the six turn-path hooks, and `on_task_complete` | 10 |
+| `budget_secs` | integer 1 to 120 | the six turn-path hooks, and `on_task_complete` | 10 |
 | `include_result` | boolean | `on_task_complete` only (section 5o) | false |
 
 Example: `"hook_config": {"kubeclaw.on_tool_result": {"on_error": "closed", "include_content": true, "budget_secs": 5}, "kubeclaw.on_turn_pre": {"on_error": "open"}}`.
@@ -2085,7 +2085,7 @@ The `reason` line appears only when the guard gave `user_message`; it is a singl
 
 **Keep `on_error` closed on a guard that asks.** An `on_error: "open"` guard that times out, crashes or returns a malformed answer contributes nothing, so its ask is dropped and the call then runs ungated; a closed guard refuses the call instead. For any guard whose ask is a safety control, keep `on_error` `"closed"` (the default for this hook).
 
-**Failure policy.** `hook_config` `on_error` is `"closed"` by default for this hook (an open Failure only warns and the call proceeds) and `budget_secs` is 1 to 30, default 10; `scope` (5n-4) is the only other member allowed. A guard adds up to the largest guard budget to every tool call it guards, so keep guards fast. The 400 for a bad `on_error` is the one in 5n-1.
+**Failure policy.** `hook_config` `on_error` is `"closed"` by default for this hook (an open Failure only warns and the call proceeds) and `budget_secs` is 1 to 120, default 10; `scope` (5n-4) is the only other member allowed. A guard adds up to the largest guard budget to every tool call it guards, so keep guards fast. The 400 for a bad `on_error` is the one in 5n-1.
 
 **Audit.** One `guard:<capability>` row per non-pass outcome, verb `invoke`: `call_denied`, `call_rewritten` (verdict `allow`), `call_asked` (verdict `allow`; one row per asking guard whose ask is honoured, a rewrite-and-ask writes `call_rewritten` and `call_asked`; the human decision is the usual `approval:<tool>` row), `call_guard_failed` and `call_ambiguous` (verdict `deny`). The arguments are never written to audit. A rewrite stays audited if a later gate (approval, egress) refuses the call.
 
@@ -2208,7 +2208,7 @@ users the capability the usual way.
 - Some rows are given up at once instead, with the reason in the audit row: `principal_erased` (an erased user is never told), `channel_missing` (the task's channel
   instance no longer exists), `capability_unregistered` (your capability was deleted), `hook_not_declared` (your manifest no longer declares the hook),
   and `not_authorized` (above). A task that is not in a finished state, or is gone, is given up as `task_not_terminal` or `task_missing`.
-- Your call has a budget of 10 seconds unless your manifest sets `hook_config` `budget_secs` (1 to 30) for the hook; a call that outlasts it is a failure and is retried.
+- Your call has a budget of 10 seconds unless your manifest sets `hook_config` `budget_secs` (1 to 120) for the hook; a call that outlasts it is a failure and is retried.
   KubeClaw leases a row for 150 seconds while it delivers it, so a coordinator that dies mid-delivery repeats the event shortly after.
 - `hook_config` `include_result` (boolean, default false) opts in to `result` and `result_truncated`. The text is the task's result content blocks of type `text`,
   joined with a newline (images and other blocks are left out), taken when the task completes; a `timed_out` task has none, so `result` is absent for it. The flag is checked again
@@ -2277,7 +2277,7 @@ through verbatim.
 | 409 `invalid_request_error` | `task_not_running`: the task you are completing or delegating for is cancelled, timed out or past its deadline (final, [section 5g](#5g-background-tasks)) |
 | 503 `api_error` | `token_review_unavailable`: the cluster could not verify your ServiceAccount token (token exchange only, [section 5h](#5h-deploying-your-capability-with-its-own-chart)); retry with backoff |
 | 500 / 502 `api_error` | internal failure / upstream or broker transport failure |
-| 504 `timeout_error` | a `/mcp` request did not complete within its 35 s deadline, which covers the whole request after the 30 s body-read window |
+| 504 `timeout_error` | a `/mcp` request did not complete within its 125 s deadline, which covers the whole request after the 30 s body-read window |
 
 ## 7. Diagnosing a refusal
 
@@ -2313,7 +2313,7 @@ Common causes:
 | 403 `tool_pin_unverified` on `/mcp` | the tool is pinned and a fresh listing did not match it, could not be fetched or took over 4 s; the quota unit was spent (audit `--resource capability:<Y>`) |
 | 400 unknown or ambiguous `/mcp` tool name | the name matches no declared `<Y>__` prefix, or more than one. **Not audited**: there is no audit row to find |
 | `identity_claims_too_large` | the identity token would exceed `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES`: narrow the manifest's `identity_claims` filter (see [The budget](#the-budget)) |
-| 504 on `/mcp` | the callee was too slow; the whole-request deadline is 35 s |
+| 504 on `/mcp` | the callee was too slow; the whole-request deadline is 125 s |
 | 403 `wrong_kind` on `/v1/tasks/...` | you presented a turn token or a task delegation: the task routes need your SERVICE token (audit `--resource task-probe:<your capability>`) |
 | 403 `not_declared` on `/v1/tasks/...` | set `uses.tasks: true` in the manifest and re-`put` it |
 | 404 with an empty body on `/v1/tasks/...` | unknown id or another capability's id; right after `tools/call` retry for 30 s ([section 5g](#5g-background-tasks)). The probe is audited under `task-probe:<your capability>` (at most one row per minute) |

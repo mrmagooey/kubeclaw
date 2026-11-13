@@ -3684,7 +3684,7 @@ async fn capability_hook_config_is_validated_stored_deduplicated_and_round_trips
         serde_json::json!({"kubeclaw.on_attachment": {"mime": ["Image/PNG"]}}),
         serde_json::json!({"kubeclaw.on_attachment": {"mime": ["image/png;q=1"]}}),
         serde_json::json!({"kubeclaw.on_turn_pre": {"budget_secs": 0}}),
-        serde_json::json!({"kubeclaw.on_turn_pre": {"budget_secs": 31}}),
+        serde_json::json!({"kubeclaw.on_turn_pre": {"budget_secs": 121}}),
         serde_json::json!({"kubeclaw.on_turn_pre": {"budget_secs": 5}, "kubeclaw/on_turn_pre": {"budget_secs": 6}}),
     ] {
         let r = put(with(hooks.clone(), bad.clone())).await;

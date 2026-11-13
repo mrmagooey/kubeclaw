@@ -65,7 +65,7 @@ fn section_5o_documents_the_whole_contract() {
         "log it, return success, do not retry",
         "`channel_verified` is `false`",
         "does not send email",
-        "unless your manifest sets `hook_config` `budget_secs` (1 to 30)",
+        "unless your manifest sets `hook_config` `budget_secs` (1 to 120)",
         "a budget of 10 seconds",
         "leases a row for 150 seconds",
         "capped at 1 hour",

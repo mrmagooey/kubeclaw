@@ -45,7 +45,7 @@ impl ProxyConfig {
             Some(s) => s.parse::<u64>().map_err(|_| {
                 anyhow::anyhow!("PROXY_TIMEOUT_SECS must be a whole number of seconds")
             })?,
-            None => 30,
+            None => 120,
         };
         Ok(ProxyConfig {
             broker_url: req("KUBECLAW_BROKER_URL")?
@@ -829,7 +829,7 @@ mod tests {
         let c = ProxyConfig::from_lookup(all).unwrap();
         assert_eq!(c.upstream_url, "http://127.0.0.1:9090/mcp");
         assert_eq!(c.bind, "0.0.0.0:8080");
-        assert_eq!(c.timeout, Duration::from_secs(30));
+        assert_eq!(c.timeout, Duration::from_secs(120));
         assert_eq!(c.broker_url, "http://b");
         for missing in [
             "KUBECLAW_BROKER_URL",
@@ -851,5 +851,24 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(e.contains("PROXY_TIMEOUT_SECS"));
+    }
+
+    #[test]
+    fn explicit_proxy_timeout_overrides_the_120s_default() {
+        let lookup = |timeout: Option<&'static str>| {
+            move |k: &str| {
+                Some(String::from(match k {
+                    "KUBECLAW_BROKER_URL" => "http://b/",
+                    "KUBECLAW_CAPABILITY_NAME" => "c",
+                    "UPSTREAM_TOKEN_FILE" => "/t",
+                    "PROXY_TIMEOUT_SECS" => return timeout.map(String::from),
+                    _ => return None,
+                }))
+            }
+        };
+        let unset = ProxyConfig::from_lookup(lookup(None)).unwrap();
+        assert_eq!(unset.timeout, Duration::from_secs(120));
+        let set = ProxyConfig::from_lookup(lookup(Some("45"))).unwrap();
+        assert_eq!(set.timeout, Duration::from_secs(45));
     }
 }

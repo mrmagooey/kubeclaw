@@ -14,7 +14,7 @@ use crate::hook_names::{canonical, declared_spelling, HookKind};
 pub const DEFAULT_BUDGET_SECS: u64 = 10;
 /// Inclusive bounds of a configured budget (enforced at PUT, clamped on read).
 pub const MIN_BUDGET_SECS: i64 = 1;
-pub const MAX_BUDGET_SECS: i64 = 30;
+pub const MAX_BUDGET_SECS: i64 = 120;
 /// Most MIME entries one `hook_config` may list (before deduplication).
 pub const MAX_MIME_ENTRIES: usize = 16;
 
@@ -258,7 +258,7 @@ pub fn entry_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> Optio
         .map(|(_, c)| c)
 }
 
-/// The effective budget: the configured one clamped to 1..=30 s, else the 10 s default.
+/// The effective budget: the configured one clamped to 1..=120 s, else the 10 s default.
 pub fn budget_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> Duration {
     let budgeted = matches!(
         kind,
@@ -560,7 +560,7 @@ mod tests {
     #[test]
     fn budget_for_on_task_complete_defaults_to_ten_and_clamps() {
         assert_eq!(budget_for(&cfg(json!({})), HookKind::OnTaskComplete), Duration::from_secs(10));
-        for (raw, want) in [(0, 1), (-5, 1), (1, 1), (30, 30), (31, 30), (9999, 30)] {
+        for (raw, want) in [(0, 1), (-5, 1), (1, 1), (120, 120), (121, 120), (9999, 120)] {
             let c = cfg(json!({"kubeclaw.on_task_complete": {"budget_secs": raw}}));
             assert_eq!(budget_for(&c, HookKind::OnTaskComplete), Duration::from_secs(want), "{raw}");
         }
@@ -616,7 +616,7 @@ mod tests {
         assert_eq!(budget_for(&c, HookKind::OnTurnPre), Duration::from_secs(1));
         assert_eq!(
             budget_for(&c, HookKind::OnTurnPost),
-            Duration::from_secs(30)
+            Duration::from_secs(120)
         );
         assert_eq!(
             budget_for(&c, HookKind::OnAttachment),
@@ -871,10 +871,10 @@ mod tests {
             budget_for(&cfg(json!({})), HookKind::OnToolResult),
             Duration::from_secs(10)
         );
-        let c = cfg(json!({"kubeclaw.on_tool_result": {"budget_secs": 45}}));
+        let c = cfg(json!({"kubeclaw.on_tool_result": {"budget_secs": 145}}));
         assert_eq!(
             budget_for(&c, HookKind::OnToolResult),
-            Duration::from_secs(30)
+            Duration::from_secs(120)
         );
         let c = cfg(json!({"kubeclaw/on_tool_result": {"budget_secs": 4}}));
         assert_eq!(
@@ -989,10 +989,10 @@ mod tests {
         let c = cfg(json!({}));
         assert_eq!(budget_for(&c, HookKind::OnToolCall), Duration::from_secs(10));
         assert_eq!(on_error_for(&c, HookKind::OnToolCall), OnError::Closed, "closed is the default");
-        let c = cfg(json!({"kubeclaw/on_tool_call": {"budget_secs": 30, "on_error": "open"}}));
-        assert_eq!(budget_for(&c, HookKind::OnToolCall), Duration::from_secs(30));
+        let c = cfg(json!({"kubeclaw/on_tool_call": {"budget_secs": 120, "on_error": "open"}}));
+        assert_eq!(budget_for(&c, HookKind::OnToolCall), Duration::from_secs(120));
         assert_eq!(on_error_for(&c, HookKind::OnToolCall), OnError::Open);
-        for (stored, want) in [(99, 30), (0, 1), (-5, 1)] {
+        for (stored, want) in [(999, 120), (0, 1), (-5, 1)] {
             let c = cfg(json!({"kubeclaw.on_tool_call": {"budget_secs": stored}}));
             assert_eq!(budget_for(&c, HookKind::OnToolCall), Duration::from_secs(want), "{stored}");
         }

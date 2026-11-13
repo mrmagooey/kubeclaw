@@ -92,7 +92,8 @@ fn section_5k_configuration_table_matches_the_sidecar_env_names() {
         assert!(sec.contains(&format!("`{name}`")), "guide 5k does not document {name}");
     }
     assert_mentions("section 5k", &sec, &["http://127.0.0.1:9090/mcp", "0.0.0.0:8080"]);
-    assert!(src.contains("http://127.0.0.1:9090/mcp") && src.contains("0.0.0.0:8080") && src.contains("None => 30"), "defaults changed: update guide 5k");
+    assert!(sec.contains("| `PROXY_TIMEOUT_SECS` | `120` |"), "guide 5k PROXY_TIMEOUT_SECS default is not 120");
+    assert!(src.contains("http://127.0.0.1:9090/mcp") && src.contains("0.0.0.0:8080") && src.contains("None => 120"), "defaults changed: update guide 5k");
 }
 
 #[test]

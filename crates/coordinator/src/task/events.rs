@@ -30,7 +30,8 @@ pub const TASK_COMPLETE_HOOK: HookKind = HookKind::OnTaskComplete;
 /// How often the worker ticks; the first pass runs at once (rows left by a restart).
 pub const TASK_EVENT_TICK: Duration = Duration::from_secs(5);
 pub const TASK_EVENT_BATCH: i64 = 8;
-/// Longer than the worst case initialize + initialized + tools/call at the client's 30 s per request (the per-call budget is <= 30 s).
+/// Longer than the largest hook budget (`MAX_BUDGET_SECS`) plus room to queue the notice and finish the row: each delivery,
+/// initialize included, is cut off at its hook budget.
 pub const TASK_EVENT_LEASE: Duration = Duration::from_secs(150);
 /// A failing row older than this is given up on (`max_age`). Lifecycle events keep seven days.
 pub const TASK_EVENT_MAX_AGE: chrono::Duration = chrono::Duration::hours(24);
@@ -411,6 +412,12 @@ mod tests {
             capability: "notifier".into(), status: status.into(), occurred_at: at(123_456), attempts: 0,
             leased_until: at(150_000_000), result_text: text.map(str::to_string), result_truncated: text.map(|_| false),
         }
+    }
+
+    #[test]
+    fn the_task_event_lease_outlasts_the_largest_budget() {
+        // 10 s of room to queue the notice and finish the row after a delivery that used its whole budget.
+        assert!(TASK_EVENT_LEASE >= Duration::from_secs(kubeclaw_store::hook_config::MAX_BUDGET_SECS as u64 + 10));
     }
 
     #[test]

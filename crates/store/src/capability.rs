@@ -47,7 +47,7 @@ impl CapabilityRow {
         crate::registry::parallel_list_allows(&self.parallel_tools, raw_tool)
     }
 
-    /// The time budget of this capability's `kind` hook: its configured `budget_secs` clamped to 1..=30 s, else 10 s.
+    /// The time budget of this capability's `kind` hook: its configured `budget_secs` clamped to 1..=120 s, else 10 s.
     pub fn hook_budget(&self, kind: crate::hook_names::HookKind) -> std::time::Duration {
         crate::hook_config::budget_for(&self.hook_config, kind)
     }

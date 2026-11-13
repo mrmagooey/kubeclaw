@@ -144,7 +144,7 @@ fn cancel_body(request_id: u64) -> serde_json::Value {
 /// operation's result; failures and 405 are only logged at debug.
 ///
 /// It also carries the cancel notice for an in-flight `tools/call` (spec R11): armed with `arm_cancel` while the
-/// request is out and disarmed the moment `send` returns, success or error (the 30 s client timeout is an error,
+/// request is out and disarmed the moment `send` returns, success or error (the `CAPABILITY_CALL_TIMEOUT` client timeout is an error,
 /// not a drop). If the guard is dropped while armed (the turn was cancelled or hit its deadline) the SAME spawned
 /// task sends `notifications/cancelled` and THEN the DELETE, so the server never sees the session end before the
 /// cancel that names it. A capability may ignore the notification; the connection is dropped either way. The
@@ -1150,9 +1150,9 @@ mod tests {
         assert!(tok.is_sensitive());
         let claims = ring.verify(tok.to_str().unwrap()).expect("a broker token");
         assert_eq!((claims.workload.as_str(), claims.creds), ("coordinator", vec!["mcp-static".to_string()]));
-        // Minted per request with the call-sized TTL (35 s). Tokens carry no jti, so two requests in the same second legitimately get
+        // Minted per request with the call-sized TTL (`delegation_ttl()`). Tokens carry no jti, so two requests in the same second legitimately get
         // identical tokens: assert the TTL ceiling, not uniqueness.
-        assert!(claims.exp - chrono::Utc::now().timestamp() <= 36);
+        assert!(claims.exp - chrono::Utc::now().timestamp() <= 126);
         // No broker configured: refused before any I/O, with a typed (Unclassified) error that is not a "before response" class.
         let err = build(&route, None).unwrap_err();
         assert_eq!(crate::capability::classify(&err), Some((ErrorClass::Unclassified, None)));
