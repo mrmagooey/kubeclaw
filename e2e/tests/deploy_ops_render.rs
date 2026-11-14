@@ -328,3 +328,70 @@ fn reference_policies_are_not_in_the_base_kustomization() {
         assert!(!rendered.contains("kubeclaw-netpol-probe"));
     }
 }
+
+// ---- single-namespace component (deploy/components/single-namespace) ----
+
+/// Rendered documents of `rel_path`.
+fn docs(rel_path: &str) -> Vec<String> {
+    kustomize(rel_path)
+        .split("\n---\n")
+        .map(String::from)
+        .collect()
+}
+
+fn named<'a>(docs: &'a [String], kind: &str, name: &str) -> Option<&'a String> {
+    docs.iter()
+        .find(|d| d.contains(&format!("\nkind: {kind}\n")) && d.contains(&format!("\n  name: {name}\n")))
+}
+
+#[test]
+fn single_namespace_overlay_has_no_cluster_scoped_rbac() {
+    let d = docs("deploy/overlays/single-namespace");
+    for d in &d {
+        assert!(
+            !d.contains("\nkind: ClusterRole\n") && !d.contains("\nkind: ClusterRoleBinding\n"),
+            "cluster-scoped RBAC left in the render:\n{d}"
+        );
+    }
+    // Every Role and RoleBinding stays in the namespace.
+    for d in d.iter().filter(|d| d.contains("\nkind: Role\n") || d.contains("\nkind: RoleBinding\n")) {
+        assert!(d.contains("\n  namespace: kubeclaw\n"), "{d}");
+    }
+    // The production overlay still has them (the component is what removes them).
+    let prod = docs("deploy/overlays/production");
+    assert_eq!(prod.iter().filter(|d| d.contains("\nkind: ClusterRoleBinding\n")).count(), 3);
+}
+
+#[test]
+fn single_namespace_dns_forwards_only_the_namespace_zone_and_has_no_token() {
+    let d = docs("deploy/overlays/single-namespace");
+    for cm in ["restricted-dns-corefile", "broker-dns-corefile"] {
+        let doc = named(&d, "ConfigMap", cm).unwrap_or_else(|| panic!("{cm}"));
+        assert!(doc.contains("kubeclaw.svc.cluster.local:53 {"), "{doc}");
+        assert!(!doc.contains("kubernetes cluster.local"), "the kubernetes plugin must be gone: {doc}");
+    }
+    let broker_dns = named(&d, "ConfigMap", "broker-dns-corefile").unwrap();
+    for zone in ["cluster.local:53 {", "in-addr.arpa:53 {", "ip6.arpa:53 {"] {
+        assert!(broker_dns.contains(zone), "broker-dns must refuse {zone}");
+    }
+    let restricted = named(&d, "ConfigMap", "restricted-dns-corefile").unwrap();
+    // restricted-dns answers nothing outside the namespace zone: its root block forwards nowhere.
+    let root = &restricted[restricted.find(".:53 {").expect("root block")..];
+    let root = &root[..root.find('}').expect("root block end")];
+    assert!(!root.contains("forward"), "restricted-dns must not forward the root zone: {root}");
+    for dep in ["restricted-dns", "broker-dns"] {
+        let doc = named(&d, "Deployment", dep).unwrap();
+        assert!(doc.contains("automountServiceAccountToken: false"), "{doc}");
+        let sa = named(&d, "ServiceAccount", dep).unwrap();
+        assert!(sa.contains("automountServiceAccountToken: false"), "{sa}");
+        let np = named(&d, "NetworkPolicy", &format!("{dep}-egress")).unwrap();
+        assert!(np.contains("k8s-app: kube-dns") && !np.contains("ipBlock"), "{np}");
+        assert!(named(&d, "CiliumNetworkPolicy", &format!("{dep}-egress-apiserver")).is_none());
+    }
+    assert!(named(&d, "Deployment", "broker-dns").unwrap().contains("dnsPolicy: ClusterFirst"));
+    // The coordinator keeps its API-server access (its own Jobs) and loses only the capability-namespace peer.
+    let coord = named(&d, "NetworkPolicy", "coordinator-egress").unwrap();
+    assert!(!coord.contains("kubeclaw.io/capability-namespace"), "{coord}");
+    assert!(coord.contains("kubeclaw.io/role: capability"), "{coord}");
+    assert!(named(&d, "CiliumNetworkPolicy", "coordinator-egress-apiserver").is_some());
+}

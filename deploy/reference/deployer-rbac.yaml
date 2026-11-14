@@ -32,6 +32,10 @@
 # from running a privileged or hostPath pod, i.e. root on a node. `restricted` rejects broker-dns today. An egress
 # profile with NET_RAW needs `privileged` (INSTALL.md): that is an admin decision.
 #
+# With deploy/components/single-namespace those ServiceAccounts hold no right outside the namespace, so neither does the
+# deployer: delete the `clusterroles` and `clusterrolebindings` rules below (the render has none), keeping only `get` on
+# the Namespace (docs/INSTALL.md, "Single-namespace mode").
+#
 # Not covered: capabilities (own namespaces, own charts); the step 13 DNS and NetworkPolicy probes (they create bare Pods,
 # Jobs and a ConfigMap: run them as an admin, or add create/delete on pods, jobs and configmaps and get/create on
 # pods/attach); `kubectl get secret` (no list on secrets); objects removed or renamed by an upgrade (add `delete`).
