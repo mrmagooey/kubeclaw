@@ -1,0 +1,6 @@
+# The production overlay confined to its namespace (deploy/components/single-namespace). Copy it, or add the component
+# to your own overlay. docs/INSTALL.md, "Single-namespace mode".
+resources:
+  - ../production
+components:
+  - ../../components/single-namespace

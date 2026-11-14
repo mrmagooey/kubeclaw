@@ -137,7 +137,7 @@ you create the two Secrets below before `apply -k` in one pass, without
 which applies the overlay's Namespace and RBAC objects and sets Pod Security `baseline`. The admin then applies
 `deploy/reference/deployer-rbac.yaml` for the deploying identity, and re-runs the script before any upgrade that changes
 RBAC. That file's header lists exactly what the deployer can and cannot do. Use client-side `kubectl apply` (not
-`--server-side`). Run the step 13 DNS and NetworkPolicy probes as an admin.
+`--server-side`). Run the step 13 DNS and NetworkPolicy probes as an admin. To keep KubeClaw itself out of every other namespace, see "Single-namespace mode".
 
 ## 5. Secrets the manifests reference but do not create
 
@@ -1567,6 +1567,72 @@ tokens. The channel session credential on 9000 and 9001 never expires, so on a s
 `/healthz` on 8443 (no Kubernetes version beyond 1.22 is needed). The gRPC health service on 9000 is for clients that want it.
 The 9002 (admin) and 9001 endpoints are the same handler. The endpoints report that the process is serving, not the state of Postgres or
 the broker.
+
+## Single-namespace mode
+
+By default some KubeClaw ServiceAccounts hold rights outside their namespace. `restricted-dns` and `broker-dns` can
+list and watch Services, EndpointSlices, Pods and Namespaces cluster-wide, which includes every pod spec. The
+coordinator holds `system:auth-delegator` (TokenReview and SubjectAccessReview). To confine KubeClaw to one namespace,
+add the component `deploy/components/single-namespace`. `deploy/overlays/single-namespace` is the production overlay
+with the component already added. The render then has no ClusterRole and no ClusterRoleBinding.
+
+```bash
+kubectl apply -k deploy/overlays/single-namespace   # or add the component to your own overlay
+```
+
+What changes:
+
+- **DNS.** CoreDNS's `kubernetes` plugin needs cluster-wide list/watch, even with its `namespaces` option. Instead, both
+  DNS servers forward only `<namespace>.svc.cluster.local` to the cluster DNS that the kubelet writes into their
+  `/etc/resolv.conf`.
+  - restricted-dns answers nothing else.
+  - broker-dns still resolves public names, now through the cluster DNS. It refuses every other `cluster.local` name and
+    all reverse lookups.
+  - Neither pod mounts a ServiceAccount token.
+  - Their only egress is port 53 to pods labelled `k8s-app: kube-dns` in `kube-system`. If your cluster labels its DNS
+    differently, patch `restricted-dns-egress` and `broker-dns-egress`.
+  - Names of Services in other namespaces no longer resolve, for the coordinator, for tool Jobs or for the broker. A
+    catalog `Host` entry must therefore point at a Service in this namespace (or outside the cluster).
+- **No workload-identity exchange.** Without `system:auth-delegator`, `POST /v1/service-token` answers
+  `503 token_review_unavailable`. The coordinator starts normally. A capability that calls the gateway as itself uses a
+  minted token, which lasts 30 days by default and 90 days at most, so plan to rotate it:
+  `kubeclaw-admin capability service-token mint <capability> --credential-out <file>`, stored as a Secret in this
+  namespace (section 12). A capability that only uses the per-turn credentials it receives (rag, for example) needs
+  nothing.
+- **Capabilities run in this namespace.** The coordinator's egress no longer admits labelled capability namespaces.
+  - Install capability charts into this namespace and register their endpoint as
+    `<service>.<namespace>.svc.cluster.local`.
+  - Leave out a manifest's `workload` block, and do not label namespaces `kubeclaw.io/capability-namespace`.
+  - Do not use `deploy/reference/capability-namespace-networkpolicy.yaml` or
+    `broker-egress-to-capability-namespace.yaml`.
+  - A capability chart's own pods use whatever DNS its chart sets (often the cluster DNS). That is the capability's
+    reach, not a KubeClaw right.
+- **Secret backend.** Use `file` or `vault`. `deploy/components/secret-backend-kubernetes` and
+  `deploy/secret-namespaces` are not compatible: their two namespaces are fixed.
+- **Egress profiles** with `dns: cluster` give a tool Job the cluster DNS, so it can resolve names in every namespace. Do
+  not define them if that matters to you.
+- **Renaming the namespace.** The component copies the Namespace object's name into the two Corefiles. Rename the
+  namespace in a kustomization BELOW the one that adds the component. If you rename it in the same kustomization, the
+  Corefiles keep `kubeclaw`, and every in-namespace lookup fails closed.
+- **With the least-privilege deployer** (`deploy/reference/deployer-rbac.yaml`), the deployer's ClusterRole only needs
+  `get` on its Namespace. Remove the `clusterroles` and `clusterrolebindings` rules. The deployer is then confined to
+  the namespace too, because the ServiceAccounts it can act as hold no cluster rights.
+
+What stays outside the namespace, and none of it is a permission KubeClaw holds:
+
+- the Namespace object and its Pod Security labels (`deploy/reference/admin-bootstrap.sh`);
+- network reach to the cluster DNS pods and to the API server (the coordinator still manages its Jobs there).
+
+Verify. Every line printed is a right outside the namespace, so expect no output. The filter drops the rules that
+Kubernetes gives every ServiceAccount (self-subject reviews, `clustertrustbundles` reads, discovery URLs):
+
+```bash
+NS=kubeclaw
+for sa in coordinator broker restricted-dns broker-dns; do
+  kubectl auth can-i --list -n kube-system --as=system:serviceaccount:$NS:$sa | tail -n +2 \
+    | grep -vE '^selfsubject|^clustertrustbundles\.certificates\.k8s\.io|^ *\[' | sed "s/^/$sa: /"
+done
+```
 
 ## Upgrade notes: verifier ordering, admin OIDC and the startup probe
 

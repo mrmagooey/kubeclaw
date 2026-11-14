@@ -1,0 +1,157 @@
+# Opt-in: confine KubeClaw to its own namespace. With this component no KubeClaw ServiceAccount holds any right outside
+# the namespace: no ClusterRole, no ClusterRoleBinding. Enable from an overlay (deploy/overlays/single-namespace does):
+#
+#   components:
+#     - ../../components/single-namespace
+#
+# What it changes (docs/INSTALL.md, "Single-namespace mode"):
+#   * restricted-dns and broker-dns stop using CoreDNS's `kubernetes` plugin, which needs cluster-wide list/watch of
+#     Services, EndpointSlices, Pods and Namespaces even when told to serve one namespace. Instead they forward ONLY the
+#     namespace's own zone (<namespace>.svc.cluster.local) to the cluster DNS that the kubelet writes into their
+#     /etc/resolv.conf. Names in other namespaces are refused; restricted-dns still answers nothing else, broker-dns still
+#     resolves public names (now through the cluster DNS) but refuses other cluster names and reverse lookups. Neither pod
+#     mounts a ServiceAccount token any more, and their egress is the cluster DNS pods only (`k8s-app: kube-dns` in
+#     `kube-system`: patch the two NetworkPolicies if your cluster labels its DNS differently).
+#   * The kubeclaw-restricted-dns and kubeclaw-broker-dns ClusterRoles and all three ClusterRoleBindings are removed,
+#     including the coordinator's system:auth-delegator binding. The workload-identity exchange (POST /v1/service-token)
+#     then answers 503 token_review_unavailable: a capability that needs a gateway credential of its own uses a minted
+#     service token (`kubeclaw-admin capability service-token mint`).
+#   * The coordinator no longer opens egress to capability pods in other namespaces: capabilities run in this namespace.
+#
+# Not compatible with deploy/components/secret-backend-kubernetes (its namespaces are fixed: kubeclaw-secrets and
+# kubeclaw-secrets-external). Use the `file` or `vault` secret backend.
+#
+# The namespace name is copied from the Namespace object into the two Corefiles. Rename the namespace BELOW the
+# kustomization that includes this component (as deploy/base's Namespace is renamed for the production overlay), not in
+# the same kustomization, or the Corefiles keep the old name.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  # --- DNS: zone-limited forwarding, no Kubernetes API -----------------------------------------------------------------
+  # The Corefile must START with the namespace's zone: the replacement below rewrites the text before its first ".".
+  - target: {kind: ConfigMap, name: restricted-dns-corefile}
+    patch: |-
+      - op: replace
+        path: /data/Corefile
+        value: |
+          kubeclaw.svc.cluster.local:53 {
+              errors
+              forward . /etc/resolv.conf
+          }
+          .:53 {
+              errors
+              health
+              ready
+          }
+  - target: {kind: ConfigMap, name: broker-dns-corefile}
+    patch: |-
+      - op: replace
+        path: /data/Corefile
+        value: |
+          kubeclaw.svc.cluster.local:53 {
+              errors
+              forward . /etc/resolv.conf
+          }
+          cluster.local:53 {
+              errors
+              acl {
+                  block
+              }
+          }
+          in-addr.arpa:53 {
+              errors
+              acl {
+                  block
+              }
+          }
+          ip6.arpa:53 {
+              errors
+              acl {
+                  block
+              }
+          }
+          .:53 {
+              errors
+              health
+              ready
+              forward . /etc/resolv.conf
+          }
+  # No token: the DNS servers no longer talk to the API server.
+  - target: {kind: ServiceAccount, name: "restricted-dns|broker-dns"}
+    patch: |-
+      - op: add
+        path: /automountServiceAccountToken
+        value: false
+  - target: {kind: Deployment, name: restricted-dns}
+    patch: |-
+      - op: add
+        path: /spec/template/spec/automountServiceAccountToken
+        value: false
+  # broker-dns forwards to the cluster DNS for every name, so it takes the kubelet's cluster DNS (ClusterFirst) instead of
+  # the node resolver (Default). The cluster DNS forwards public names upstream itself.
+  - target: {kind: Deployment, name: broker-dns}
+    patch: |-
+      - op: add
+        path: /spec/template/spec/automountServiceAccountToken
+        value: false
+      - op: replace
+        path: /spec/template/spec/dnsPolicy
+        value: ClusterFirst
+  # Egress: the cluster DNS pods only (no API server, no arbitrary port 53).
+  - target: {kind: NetworkPolicy, name: "restricted-dns-egress|broker-dns-egress"}
+    patch: |-
+      - op: replace
+        path: /spec/egress
+        value:
+          - to:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: kube-system
+                podSelector:
+                  matchLabels:
+                    k8s-app: kube-dns
+            ports:
+              - protocol: UDP
+                port: 53
+              - protocol: TCP
+                port: 53
+  - target: {group: cilium.io, kind: CiliumNetworkPolicy, name: "restricted-dns-egress-apiserver|broker-dns-egress-apiserver"}
+    patch: |-
+      $patch: delete
+      apiVersion: cilium.io/v2
+      kind: CiliumNetworkPolicy
+      metadata:
+        name: unused
+  # --- No cluster-scoped RBAC ------------------------------------------------------------------------------------------
+  - target: {kind: ClusterRole, name: "kubeclaw-restricted-dns|kubeclaw-broker-dns"}
+    patch: |-
+      $patch: delete
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRole
+      metadata:
+        name: unused
+  - target: {kind: ClusterRoleBinding, name: "kubeclaw-restricted-dns|kubeclaw-broker-dns|kubeclaw-coordinator-auth-delegator"}
+    patch: |-
+      $patch: delete
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRoleBinding
+      metadata:
+        name: unused
+  # --- Capabilities live in this namespace -----------------------------------------------------------------------------
+  # coordinator-egress rule 3 (deploy/base/coordinator.yaml): drop its second peer, the capability-namespace selector. The
+  # `test` makes the build fail instead of removing the wrong peer if the base's rule order ever changes.
+  - target: {kind: NetworkPolicy, name: coordinator-egress}
+    patch: |-
+      - op: test
+        path: /spec/egress/3/to/1/namespaceSelector/matchLabels/kubeclaw.io~1capability-namespace
+        value: "true"
+      - op: remove
+        path: /spec/egress/3/to/1
+replacements:
+  - source:
+      kind: Namespace
+      fieldPath: metadata.name
+    targets:
+      - select: {kind: ConfigMap, name: "restricted-dns-corefile|broker-dns-corefile"}
+        fieldPaths: [data.Corefile]
+        options: {delimiter: ".", index: 0}
