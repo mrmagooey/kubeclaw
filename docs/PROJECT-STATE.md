@@ -92,7 +92,7 @@ Plus a follow-up that shaped the whole security design:
 | **M2e piece A** | CONNECT tunnel + `credential_mode: local` (`docs/specs/2026-09-24-v2-m2e-tunnel.md`) | **Merged to `v2`** |
 | **M2e piece B** | `allowed_entries` on the channel manifest, centralized channel-token minting (`docs/specs/2026-09-26-v2-m2e-allowed-entries.md`) | **Merged to `v2`** |
 | **IRC channel** | Reference-vehicle adapter over the CONNECT tunnel path, in place of Signal for now (`docs/specs/2026-09-26-v2-irc-channel.md`) | **Merged to `v2`** |
-| **Signal adapter** | The Signal adapter itself (libsignal or signal-cli) | **Not started** — third party; the KubeClaw-side identity interfaces are designed in `docs/specs/2026-10-09-v2-device-bound-identity.md` (G7: option A chosen and implemented, merged to `v2`) |
+| **Signal adapter** | The Signal adapter itself (signal-cli) | **Built out of tree** in `mrmagooey/kubeclaw-channel-signal` (Rust, over a signal-cli-rest-api pod; `credential_mode: local`, `verification: adapter_attested`, DMs only, durable delivery with `Features.acks`). It pins core `main` `b9eb0885`; its workspace tests (including the channel conformance suite) and its e2e against the harness cluster pass (2026-11-14). The identity interfaces it uses are `docs/specs/2026-10-09-v2-device-bound-identity.md` (G7, option A). Its open core findings are in its `docs/kubeclaw-v2-issues.md` |
 | **Context-window management** | — | **Merged to `v2`** (with the follow-up fixes, items 18-21) |
 | **Production install path** | `deploy/base` + production/e2e kustomize overlays, broker-only forwarding resolver (`broker-dns`), I10 post-resolution/pre-dial deny-list on Host entries, `docs/INSTALL.md` operator runbook (`docs/specs/2026-09-27-v2-install.md`) | **Merged to `v2`** (gap closure, 2026-09-28) |
 | **Gap closure (bounded)** | LLM 429/overload retry, channel-web conformance + Job OOM coverage, quota administration, local group administration (from the 2026-09-27 architecture gap audit) | **Merged to `v2`** (2026-09-28) |
@@ -2398,7 +2398,7 @@ Shipped (migration `0063`): the opt-in `identity_claims.conversation_kind` claim
 - `on_task_complete` and service-mode mints read `"group"` (they carry no conversation reference); pre-migration conversations read `"group"` until their next DIRECT message.
 - A guard that refuses a first message inside `run_turn` still records the conversation kind (the write precedes the guard).
 - No sender check on a retraction (an adapter can already delete a conversation).
-- Follow-ups, none built: (1) an `on_message_retracted` notification hook for capability-held copies; (2) tombstoning or redacting derived assistant and tool rows; (3) edits as a first-class event, Matrix `m.room.redaction` translation, a Signal adapter; (4) an optional `native_message_id` on `HistoryMessage` (proto field 7).
+- Follow-ups, none built: (1) an `on_message_retracted` notification hook for capability-held copies; (2) tombstoning or redacting derived assistant and tool rows; (3) edits as a first-class event, Matrix `m.room.redaction` translation, Signal retraction translation (the out-of-tree Signal adapter does not send `MessageRetracted`); (4) an optional `native_message_id` on `HistoryMessage` (proto field 7).
 - Test levels: unit, `crates/store/tests/message_retraction.rs` and `retraction_locking.rs`, `crates/coordinator/tests/message_retraction.rs`, e2e `conversation_context` and `docs_conversation_context`.
 
 ## 5. What to do next
@@ -2591,10 +2591,11 @@ was pulled out, and §5f below for the merged state.
 ### 5f. M2e — pieces A and B complete
 What followed M2e was not the Signal adapter but the IRC channel (§5h) — a
 reference vehicle proving the same tunnel/`credential_mode: local`/
-channel-token path against a real server the e2e can run live. Signal's own
-device registration and cryptographic sender identity remain undesigned
-(§2's milestone table); the notes below stay as design context for whenever
-that work starts.
+channel-token path against a real server the e2e can run live. Signal's
+device-bound sender identity was designed later (G7,
+`docs/specs/2026-10-09-v2-device-bound-identity.md`), and the Signal adapter
+now exists out of tree (§2's milestone table); the notes below are design
+context.
 
 The scenario-1 channel. Disconnection is the normal case for a phone channel,
 so the `pending_delivery`/redelivery path matters more here than anywhere.
