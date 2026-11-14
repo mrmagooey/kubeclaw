@@ -1,0 +1,144 @@
+# Reference RBAC: the least Kubernetes access a person or CI identity needs to INSTALL KubeClaw with
+# `kubectl apply -k deploy/overlays/production` and finish docs/INSTALL.md steps 5-13 (Secrets, apply, rollout status,
+# the port-forwards of steps 10 and 12, the step 13 checks). A TEMPLATE, not part of any kustomization. A cluster admin
+# applies it once, AFTER creating the kubeclaw namespace (INSTALL.md step 4): the Role and RoleBinding below live in it.
+#
+#   kubectl create namespace kubeclaw
+#   kubectl apply -f deploy/reference/deployer-rbac.yaml     # edit the two `subjects:` first
+#
+# Replace the placeholder subject (Group `kubeclaw-deployers`) in BOTH bindings with your user, group or CI ServiceAccount.
+# If your namespace is not `kubeclaw`, change the Role/RoleBinding namespace and the `namespaces` resourceNames.
+#
+# Why the deployer must HOLD the permissions it hands out. Kubernetes refuses to create or update a Role, ClusterRole or
+# binding that grants more than its creator holds, unless the creator has `escalate` (roles) or `bind` (bindings) on it.
+# This file uses `bind` only for `system:auth-delegator`, a built-in role nobody can edit. Everywhere else the deployer
+# holds the rules itself: `escalate` on a named ClusterRole would let it rewrite that role to grant anything and then run a
+# pod as the ServiceAccount bound to it.
+#
+# What this does NOT make smaller. Creating Deployments in the kubeclaw namespace lets the deployer run a pod as any
+# ServiceAccount there (coordinator, broker, restricted-dns, broker-dns), so in practice it has everything those accounts
+# have, `system:auth-delegator` included (TokenReview and SubjectAccessReview, cluster-wide). That is true of ANY identity
+# that can install KubeClaw. Treat the deployer as being at least as trusted as the coordinator. The `bind` rule also lets
+# it bind `system:auth-delegator` to ANY subject, not only the coordinator. To avoid that, have a cluster admin apply the
+# kubeclaw-coordinator-auth-delegator ClusterRoleBinding once and keep only `get` on it here (delete the `bind` rule):
+# `kubectl apply` then reads the unchanged binding and sends nothing.
+#
+# Not covered here:
+#   * deploy/secret-namespaces (the Kubernetes secret backend): see deploy/reference/deployer-rbac-secret-backend.yaml.
+#   * Capabilities (rag, workflow, transcription, channels): they install into their own namespaces with their own charts.
+#   * Upgrades that remove or rename objects need `delete` on those kinds. Day-2 operations (`kubectl edit configmap
+#     broker-catalog`, `kubectl patch secret broker-credentials`, `kubectl rollout restart`) are already covered by `patch`.
+#   * A cluster without Cilium has no `cilium.io` API: drop the four CiliumNetworkPolicy objects in your overlay and the
+#     `cilium.io` rule below.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kubeclaw-deployer
+rules:
+  # deploy/base/namespace.yaml. `create` cannot be limited by name (the name is not known when the request is authorized);
+  # with the namespace pre-created (step 4) `apply` only reads it, and patches it if your overlay adds labels.
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    resourceNames: ["kubeclaw", "kubeclaw-secrets", "kubeclaw-secrets-external"]
+    verbs: ["get", "patch"]
+  # The two DNS ClusterRoles and the three ClusterRoleBindings of deploy/base (restricted-dns.yaml, broker-dns.yaml,
+  # coordinator-rbac.yaml).
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterroles", "clusterrolebindings"]
+    verbs: ["create"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterroles"]
+    resourceNames: ["kubeclaw-restricted-dns", "kubeclaw-broker-dns"]
+    verbs: ["get", "patch"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterrolebindings"]
+    resourceNames: ["kubeclaw-restricted-dns", "kubeclaw-broker-dns", "kubeclaw-coordinator-auth-delegator"]
+    verbs: ["get", "patch"]
+  # Escalation check for kubeclaw-restricted-dns / kubeclaw-broker-dns: exactly the rules those ClusterRoles grant.
+  - apiGroups: [""]
+    resources: ["endpoints", "services", "pods", "namespaces"]
+    verbs: ["list", "watch"]
+  # Escalation check for kubeclaw-coordinator-auth-delegator: `bind` on that one built-in role, instead of holding
+  # create on tokenreviews and subjectaccessreviews.
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterroles"]
+    resourceNames: ["system:auth-delegator"]
+    verbs: ["bind"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kubeclaw-deployer
+subjects:
+  - kind: Group                       # placeholder: your user, group or CI ServiceAccount
+    name: kubeclaw-deployers
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: ClusterRole
+  name: kubeclaw-deployer
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kubeclaw-deployer
+  namespace: kubeclaw
+rules:
+  # Everything deploy/overlays/production applies in the namespace, plus the Secrets of INSTALL.md steps 5-6.
+  # `get` + `create` + `patch` is what client-side `kubectl apply` uses; server-side apply needs only `patch`.
+  - apiGroups: [""]
+    resources: ["configmaps", "services", "serviceaccounts", "persistentvolumeclaims", "secrets"]
+    verbs: ["get", "create", "patch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch", "create", "patch"]   # list/watch: `kubectl rollout status`
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list", "create", "patch"]           # list: step 13 `kubectl get netpol`
+  - apiGroups: ["cilium.io"]
+    resources: ["ciliumnetworkpolicies"]
+    verbs: ["get", "create", "patch"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles", "rolebindings"]
+    verbs: ["get", "create", "patch"]
+  # Escalation check for Role coordinator-jobs (deploy/base/coordinator-rbac.yaml): exactly the rules it grants.
+  # Keep this block in sync with that file.
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "get", "list", "watch", "delete", "patch"]
+  - apiGroups: [""]
+    resources: ["pods", "pods/status"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods/attach"]
+    verbs: ["get", "create"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["delete"]                                    # create is granted above
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["list"]
+  # INSTALL.md steps 10 and 12: `kubectl port-forward svc/postgres` and `svc/coordinator`.
+  - apiGroups: [""]
+    resources: ["pods/portforward"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kubeclaw-deployer
+  namespace: kubeclaw
+subjects:
+  - kind: Group                       # placeholder: same subject as the ClusterRoleBinding
+    name: kubeclaw-deployers
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: Role
+  name: kubeclaw-deployer
+  apiGroup: rbac.authorization.k8s.io
