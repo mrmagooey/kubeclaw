@@ -20,8 +20,11 @@
 # on clusterroles/clusterrolebindings, and with those it can bind its own powers to any subject. With the split it holds
 # none of that, and no rule here has to be kept in sync with KubeClaw's own Roles.
 #
-# What remains (true of ANY identity that can create Deployments in the namespace): it can run a pod as any
-# ServiceAccount there and so use what they hold: the coordinator's Jobs/Secrets rights in the namespace and
+# What remains (true of ANY identity that can create Deployments in the namespace): it can mount and so read every
+# Secret in the namespace (the broker signing key included), and run a pod as any ServiceAccount there and so use what
+# they hold. With `create` on Secrets it can also mint a long-lived legacy token Secret for any of those ServiceAccounts,
+# which outlives the deployer's own access: audit `type: kubernetes.io/service-account-token` Secrets in the namespace,
+# or block them with an admission policy. The ServiceAccounts hold: the coordinator's Jobs/Secrets rights in the namespace and
 # system:auth-delegator (TokenReview, SubjectAccessReview, cluster-wide); restricted-dns' and broker-dns' cluster-wide
 # list/watch of pods, services, endpoints and namespaces (every pod spec in the cluster, literal env values included);
 # with the secret-backend-kubernetes component, the broker's access to kubeclaw-secrets and kubeclaw-secrets-external.
@@ -32,8 +35,8 @@
 # Not covered: capabilities (own namespaces, own charts); the step 13 DNS and NetworkPolicy probes (they create bare Pods,
 # Jobs and a ConfigMap: run them as an admin, or add create/delete on pods, jobs and configmaps and get/create on
 # pods/attach); `kubectl get secret` (no list on secrets); objects removed or renamed by an upgrade (add `delete`).
-# On a cluster without Cilium there is no `cilium.io` API: drop the CiliumNetworkPolicy objects in your overlay and the
-# `cilium.io` rule below.
+# On a cluster without Cilium there is no `cilium.io` API: drop the CiliumNetworkPolicy objects in your overlay (before
+# running admin-bootstrap.sh, which needs every kind in the render to exist) and the `cilium.io` rule below.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -91,7 +94,8 @@ rules:
     resourceNames: ["coordinator-jobs"]
     verbs: ["get"]
   # INSTALL.md steps 5-6 (`kubectl create secret`; create cannot be limited by name) and the OIDC step (`kubectl patch
-  # secret broker-credentials`, which reads the Secret first). No list, and no read of any other Secret.
+  # secret broker-credentials`, which reads the Secret first). No list and no direct read of other Secrets; that is not
+  # a confidentiality boundary (see "What remains" above).
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["create"]
