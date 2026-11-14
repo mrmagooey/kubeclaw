@@ -132,6 +132,13 @@ this step is redundant with `kubectl apply -k` — but doing it first lets
 you create the two Secrets below before `apply -k` in one pass, without
 `--dry-run` ordering games.)
 
+**Installing without cluster-admin.** If the identity that runs steps 5-13 should not be a cluster admin, skip the
+`kubectl create namespace` above. Instead a cluster admin runs `deploy/reference/admin-bootstrap.sh <your overlay>`,
+which applies the overlay's Namespace and RBAC objects and sets Pod Security `baseline`. The admin then applies
+`deploy/reference/deployer-rbac.yaml` for the deploying identity, and re-runs the script before any upgrade that changes
+RBAC. That file's header lists exactly what the deployer can and cannot do. Use client-side `kubectl apply` (not
+`--server-side`). Run the step 13 DNS and NetworkPolicy probes as an admin.
+
 ## 5. Secrets the manifests reference but do not create
 
 ```bash

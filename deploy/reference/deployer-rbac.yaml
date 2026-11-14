@@ -1,0 +1,129 @@
+# Reference RBAC: the least Kubernetes access for the identity (person or CI) that INSTALLS and UPGRADES KubeClaw with
+# `kubectl apply -k deploy/overlays/production`, plus docs/INSTALL.md steps 5-12 and the step 13 `kubectl get/logs`
+# checks. A TEMPLATE, not part of any kustomization.
+#
+# The install is split in two. The deployer writes NO Namespace and NO RBAC object. A cluster admin applies those first,
+# from the same render, and labels the namespace for Pod Security:
+#
+#   deploy/reference/admin-bootstrap.sh                       # Namespaces + all RBAC of the overlay, PSA baseline
+#   deploy/reference/admin-bootstrap.sh --secret-namespaces   # only with the Kubernetes secret backend
+#   kubectl apply -f deploy/reference/deployer-rbac.yaml      # edit the two `subjects:` first
+#
+# The deployer's `kubectl apply -k` then only READS those objects (`get` by name, below): client-side apply sends no
+# patch for an object whose last-applied annotation matches. Use client-side apply (the default): `--server-side` sends
+# a patch for every object, changed or not, and is refused on the objects admin-bootstrap.sh owns. Re-run admin-bootstrap.sh before an upgrade that changes a
+# Namespace or RBAC object: until then the deployer's apply is refused for that object, which is the point.
+#
+# Why the split. Kubernetes lets an identity create a Role or binding only if it already holds everything it grants (or
+# has `escalate`/`bind`). A deployer that creates KubeClaw's RBAC therefore needs cluster-wide list/watch of pods,
+# services, endpoints and namespaces (the DNS ClusterRoles), `bind` on system:auth-delegator and unrestricted `create`
+# on clusterroles/clusterrolebindings, and with those it can bind its own powers to any subject. With the split it holds
+# none of that, and no rule here has to be kept in sync with KubeClaw's own Roles.
+#
+# What remains (true of ANY identity that can create Deployments in the namespace): it can mount and so read every
+# Secret in the namespace (the broker signing key included), and run a pod as any ServiceAccount there and so use what
+# they hold. With `create` on Secrets it can also mint a long-lived legacy token Secret for any of those ServiceAccounts,
+# which outlives the deployer's own access: audit `type: kubernetes.io/service-account-token` Secrets in the namespace,
+# or block them with an admission policy. The ServiceAccounts hold: the coordinator's Jobs/Secrets rights in the namespace and
+# system:auth-delegator (TokenReview, SubjectAccessReview, cluster-wide); restricted-dns' and broker-dns' cluster-wide
+# list/watch of pods, services, endpoints and namespaces (every pod spec in the cluster, literal env values included);
+# with the secret-backend-kubernetes component, the broker's access to kubeclaw-secrets and kubeclaw-secrets-external.
+# Pod Security `baseline` (set by admin-bootstrap.sh, and the deployer cannot change namespace labels) is what stops it
+# from running a privileged or hostPath pod, i.e. root on a node. `restricted` rejects broker-dns today. An egress
+# profile with NET_RAW needs `privileged` (INSTALL.md): that is an admin decision.
+#
+# Not covered: capabilities (own namespaces, own charts); the step 13 DNS and NetworkPolicy probes (they create bare Pods,
+# Jobs and a ConfigMap: run them as an admin, or add create/delete on pods, jobs and configmaps and get/create on
+# pods/attach); `kubectl get secret` (no list on secrets); objects removed or renamed by an upgrade (add `delete`).
+# On a cluster without Cilium there is no `cilium.io` API: drop the CiliumNetworkPolicy objects in your overlay (before
+# running admin-bootstrap.sh, which needs every kind in the render to exist) and the `cilium.io` rule below.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kubeclaw-deployer
+rules:
+  # Read-only, by name: the cluster-scoped objects of the overlay, which admin-bootstrap.sh owns.
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    resourceNames: ["kubeclaw"]
+    verbs: ["get"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterroles"]
+    resourceNames: ["kubeclaw-restricted-dns", "kubeclaw-broker-dns"]
+    verbs: ["get"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterrolebindings"]
+    resourceNames: ["kubeclaw-restricted-dns", "kubeclaw-broker-dns", "kubeclaw-coordinator-auth-delegator"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kubeclaw-deployer
+subjects:
+  - kind: Group                       # placeholder: your user, group or CI ServiceAccount
+    name: kubeclaw-deployers
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: ClusterRole
+  name: kubeclaw-deployer
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kubeclaw-deployer
+  namespace: kubeclaw                 # your namespace, if not kubeclaw (and the ClusterRole's `namespaces` name)
+rules:
+  # Everything else the overlay (and its opt-in components) applies: `get` + `create` + `patch`, for client-side apply.
+  - apiGroups: [""]
+    resources: ["configmaps", "services", "serviceaccounts", "persistentvolumeclaims"]
+    verbs: ["get", "create", "patch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch", "create", "patch"]   # list/watch: `rollout status`; patch: `rollout restart`
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list", "create", "patch"]           # list: step 13 `kubectl get netpol`
+  - apiGroups: ["cilium.io"]
+    resources: ["ciliumnetworkpolicies"]
+    verbs: ["get", "create", "patch"]
+  # Read-only, by name: the namespaced RBAC that admin-bootstrap.sh owns.
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles", "rolebindings"]
+    resourceNames: ["coordinator-jobs"]
+    verbs: ["get"]
+  # INSTALL.md steps 5-6 (`kubectl create secret`; create cannot be limited by name) and the OIDC step (`kubectl patch
+  # secret broker-credentials`, which reads the Secret first). No list and no direct read of other Secrets; that is not
+  # a confidentiality boundary (see "What remains" above).
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["broker-credentials"]
+    verbs: ["get", "patch"]
+  # Steps 10 and 12 (`kubectl port-forward svc/...` resolves the Service to a pod) and step 13 (`get pods`, `logs`).
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/portforward"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kubeclaw-deployer
+  namespace: kubeclaw
+subjects:
+  - kind: Group                       # placeholder: same subject as the ClusterRoleBinding
+    name: kubeclaw-deployers
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: Role
+  name: kubeclaw-deployer
+  apiGroup: rbac.authorization.k8s.io
