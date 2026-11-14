@@ -31,6 +31,13 @@ rules:
   - apiGroups: [""]
     resources: ["endpoints", "services", "pods", "namespaces"]
     verbs: ["list", "watch"]
+  # CoreDNS's `kubernetes` plugin watches EndpointSlices (since CoreDNS 1.8; the image here is 1.11.3), not core Endpoints.
+  # Without this it logs "endpointslices.discovery.k8s.io is forbidden" every few seconds and never serves endpoint-backed
+  # records (headless Services, pod names behind them); ClusterIP Service names still resolve. Same rule as upstream's
+  # system:coredns ClusterRole.
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -107,7 +114,7 @@ spec:
 # make that unrestricted egress, not the "kubernetes-plugin-only" intent
 # this pod actually needs. Its own `kubernetes` plugin (cluster.local:53
 # block above, same shape as broker-dns's) needs apiserver access to
-# list/watch endpoints/services/pods/namespaces; it forwards nothing
+# list/watch endpoints/endpointslices/services/pods/namespaces; it forwards nothing
 # else (no `forward` block in the Corefile, unlike broker-dns), so no
 # DNS/port-53 egress clause belongs here. ipBlock clause mirrors
 # coordinator-egress's own (deploy/base/coordinator.yaml) byte for byte
