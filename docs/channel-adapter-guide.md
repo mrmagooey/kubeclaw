@@ -1027,7 +1027,7 @@ running turns, minted delegation tokens, background tasks and schedules owned by
 
 ### Groups
 
-`attested` instances are `dm_only`: a message whose `conversation_kind` is not DIRECT ends with
+`attested` instances are `dm_only` by default: a message whose `conversation_kind` is not DIRECT ends with
 `group_tools_disabled` before any gate or the model. The bot does not run tools, and sends no model reply,
 in groups on an attested instance (risk 241).
 

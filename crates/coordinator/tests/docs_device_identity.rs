@@ -98,16 +98,23 @@ fn project_state_lists_risks_233_to_246() {
 #[test]
 fn install_and_guide_document_group_policy_members() {
     let i = read("docs/INSTALL.md");
-    assert!(
-        i.contains("group_policy"),
-        "INSTALL must mention group_policy"
-    );
-    assert!(i.contains("members"), "INSTALL must mention members");
-    let g = read("docs/channel-adapter-guide.md");
-    assert!(
-        g.contains("group_policy"),
-        "guide must mention group_policy"
-    );
+    for needle in [
+        "\"group_policy\": \"members\"",
+        "group_policy_not_applicable",
+        "group_policy is members: in group conversations each sender's tool output is visible to every member of the group",
+    ] {
+        assert!(i.contains(needle), "INSTALL must mention {needle:?}");
+    }
+    let g = read("docs/channel-adapter-guide.md")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for needle in [
+        "group_policy: members",
+        "set `Inbound.conversation_kind` to GROUP explicitly",
+    ] {
+        assert!(g.contains(needle), "guide must mention {needle:?}");
+    }
 }
 
 #[test]

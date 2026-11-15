@@ -906,7 +906,7 @@ independent: widening one never widens the other.
   relied on a widened `unverified-ceiling`. **Upgrade the adapter first** (it must send
   `conversation_kind`, see `docs/channel-adapter-guide.md` section 13), or every message is refused.
 - **Instances are DM-only.** By default an `adapter_attested` instance is `dm_only` (unless you set `group_policy`, next item): a message whose `conversation_kind` is not DIRECT ends with
-  `group_tools_disabled`, and the bot sends no model reply and runs no tools in groups (`group_tools_disabled`). The conversation kind the adapter sends is also what a capability's
+  `group_tools_disabled`, and the bot sends no model reply and runs no tools in groups. The conversation kind the adapter sends is also what a capability's
   `conversation_kind` claim reports (`docs/capability-author-guide.md` section 5c).
 - **Opting in to groups (`group_policy: members`).** Put `"group_policy": "members"` in the channel-instance JSON and run
   `kubeclaw-admin channel-instance put --file <path>` (admin `PUT /admin/channel-instances/<id>`, needs `admin` on `admin:channels`).
