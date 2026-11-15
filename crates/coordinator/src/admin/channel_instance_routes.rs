@@ -395,6 +395,7 @@ pub async fn put_channel_instance_route(
         verification_namespace.as_deref(),
         oidc.as_ref(),
         system_prompt.as_deref(),
+        kubeclaw_store::GroupPolicy::DmOnly,
     )
     .await
     {
@@ -411,7 +412,7 @@ pub async fn put_channel_instance_route(
             )
                 .into_response())
         }
-        Ok(ChannelInstancePutOutcome::Updated) => {
+        Ok(ChannelInstancePutOutcome::Updated { .. }) => {
             tracing::info!(
                 admin = %principal.0, kind = "channel_instance", name = %id, action = "put",
                 outcome = "updated", channel_type = %type_,

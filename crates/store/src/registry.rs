@@ -1295,6 +1295,8 @@ pub struct ChannelInstance {
     /// `None` = none set (the deployment default, if any, applies).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
+    /// Group-conversation policy (migration 0069); always serialized.
+    pub group_policy: crate::GroupPolicy,
 }
 
 /// Manual `Debug`: `system_prompt` prints as its byte length, never its content.
@@ -1310,6 +1312,7 @@ impl std::fmt::Debug for ChannelInstance {
             .field("verification_namespace", &self.verification_namespace)
             .field("oidc", &self.oidc)
             .field("system_prompt", &prompt)
+            .field("group_policy", &self.group_policy)
             .finish()
     }
 }
@@ -1320,8 +1323,12 @@ impl std::fmt::Debug for ChannelInstance {
 /// credential -- only `rotate_channel_instance_credential` does that.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChannelInstancePutOutcome {
-    Created { credential: String },
-    Updated,
+    Created {
+        credential: String,
+    },
+    Updated {
+        previous_group_policy: crate::GroupPolicy,
+    },
 }
 
 /// `put_channel_instance` was refused because `id` already exists under a
@@ -1390,6 +1397,7 @@ pub async fn put_channel_instance(
     verification_namespace: Option<&str>,
     oidc: Option<&serde_json::Value>,
     system_prompt: Option<&str>,
+    group_policy: crate::GroupPolicy,
 ) -> anyhow::Result<ChannelInstancePutOutcome> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -1397,14 +1405,14 @@ pub async fn put_channel_instance(
         .execute(&mut *tx)
         .await?;
 
-    let existing: Option<String> =
-        sqlx::query_scalar("SELECT type FROM channel_instance WHERE id = $1")
+    let existing: Option<(String, String)> =
+        sqlx::query_as("SELECT type, group_policy FROM channel_instance WHERE id = $1")
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?;
 
     match existing {
-        Some(existing_type) => {
+        Some((existing_type, previous_group_policy)) => {
             if existing_type != type_ {
                 return Err(TypeChanged {
                     id: id.to_string(),
@@ -1420,7 +1428,7 @@ pub async fn put_channel_instance(
             // its own `rotate_channel_instance_credential`).
             sqlx::query(
                 "UPDATE channel_instance SET config = $2, verification_credential = $3, \
-                 verification_namespace = $4, oidc = $5, ceiling_role = $6, system_prompt = $7 WHERE id = $1",
+                 verification_namespace = $4, oidc = $5, ceiling_role = $6, system_prompt = $7, group_policy = $8 WHERE id = $1",
             )
             .bind(id)
             .bind(config)
@@ -1429,18 +1437,21 @@ pub async fn put_channel_instance(
             .bind(oidc)
             .bind(ceiling_role)
             .bind(system_prompt)
+            .bind(group_policy.as_db_str())
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
-            Ok(ChannelInstancePutOutcome::Updated)
+            Ok(ChannelInstancePutOutcome::Updated {
+                previous_group_policy: crate::GroupPolicy::from_db_str(&previous_group_policy)?,
+            })
         }
         None => {
             let credential = generate_credential();
             let hashed = hash_credential(&credential);
             sqlx::query(
                 "INSERT INTO channel_instance \
-                 (id, type, config, credential_ref, verification_credential, verification_namespace, oidc, ceiling_role, system_prompt) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                 (id, type, config, credential_ref, verification_credential, verification_namespace, oidc, ceiling_role, system_prompt, group_policy) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
             )
             .bind(id)
             .bind(type_)
@@ -1451,6 +1462,7 @@ pub async fn put_channel_instance(
             .bind(oidc)
             .bind(ceiling_role)
             .bind(system_prompt)
+            .bind(group_policy.as_db_str())
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
@@ -1468,9 +1480,10 @@ type ChannelInstanceRow = (
     Option<serde_json::Value>,
     Option<String>,
     Option<String>,
+    String,
 );
 
-fn channel_instance_from_row(row: ChannelInstanceRow) -> ChannelInstance {
+fn channel_instance_from_row(row: ChannelInstanceRow) -> anyhow::Result<ChannelInstance> {
     let (
         id,
         type_,
@@ -1480,8 +1493,9 @@ fn channel_instance_from_row(row: ChannelInstanceRow) -> ChannelInstance {
         oidc,
         ceiling_role,
         system_prompt,
+        group_policy,
     ) = row;
-    ChannelInstance {
+    Ok(ChannelInstance {
         id,
         type_,
         config,
@@ -1490,11 +1504,12 @@ fn channel_instance_from_row(row: ChannelInstanceRow) -> ChannelInstance {
         verification_namespace,
         oidc,
         system_prompt,
-    }
+        group_policy: crate::GroupPolicy::from_db_str(&group_policy)?,
+    })
 }
 
 const CHANNEL_INSTANCE_COLUMNS: &str =
-    "id, type, config, verification_credential, verification_namespace, oidc, ceiling_role, system_prompt";
+    "id, type, config, verification_credential, verification_namespace, oidc, ceiling_role, system_prompt, group_policy";
 
 /// The instance's operator system prompt, `None` when unset (or no such instance).
 pub async fn channel_instance_system_prompt(
@@ -1532,7 +1547,7 @@ pub async fn get_channel_instance(
     .bind(id)
     .fetch_optional(pool)
     .await?;
-    Ok(row.map(channel_instance_from_row))
+    row.map(channel_instance_from_row).transpose()
 }
 
 pub async fn list_channel_instances(pool: &PgPool) -> anyhow::Result<Vec<ChannelInstance>> {
@@ -1541,7 +1556,7 @@ pub async fn list_channel_instances(pool: &PgPool) -> anyhow::Result<Vec<Channel
     ))
     .fetch_all(pool)
     .await?;
-    Ok(rows.into_iter().map(channel_instance_from_row).collect())
+    rows.into_iter().map(channel_instance_from_row).collect()
 }
 
 /// Mints a fresh credential for an existing instance and stores its hash;

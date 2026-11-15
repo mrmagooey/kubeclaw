@@ -10,6 +10,7 @@ use kubeclaw_store::registry::{
     put_capability, put_channel, put_channel_instance, put_tool, CapabilityManifest,
     ChannelManifest, ToolManifest,
 };
+use kubeclaw_store::GroupPolicy;
 use sqlx::PgPool;
 use std::sync::Arc;
 
@@ -143,6 +144,7 @@ async fn seed_channel_instance_with_verification_credential(
         Some("T1"),
         None,
         None,
+        GroupPolicy::DmOnly,
     )
     .await
     .unwrap();

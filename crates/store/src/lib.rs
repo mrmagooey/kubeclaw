@@ -145,6 +145,47 @@ impl Verification {
     }
 }
 
+/// Per-channel-instance group-conversation policy (migration 0069):
+/// `DmOnly` (default) refuses group conversations; `Members` admits them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupPolicy {
+    DmOnly,
+    Members,
+}
+
+impl GroupPolicy {
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::DmOnly => "dm_only",
+            Self::Members => "members",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> anyhow::Result<Self> {
+        match s {
+            "dm_only" => Ok(Self::DmOnly),
+            "members" => Ok(Self::Members),
+            other => anyhow::bail!("unrecognized channel_instance.group_policy value: {other:?}"),
+        }
+    }
+}
+
+/// The instance's stored group policy; no such instance -> Err.
+pub async fn channel_group_policy(
+    pool: &PgPool,
+    channel_instance_id: &str,
+) -> anyhow::Result<GroupPolicy> {
+    let row: Option<String> =
+        sqlx::query_scalar("SELECT group_policy FROM channel_instance WHERE id = $1")
+            .bind(channel_instance_id)
+            .fetch_optional(pool)
+            .await?;
+    let policy =
+        row.ok_or_else(|| anyhow::anyhow!("no channel_instance {channel_instance_id:?}"))?;
+    GroupPolicy::from_db_str(&policy)
+}
+
 /// This channel instance's manifest-declared verification scheme
 /// (`channel_manifest.verification`, joined through `channel_instance.type`).
 /// Replaces `channel_requires_verified_identity`.
@@ -177,6 +218,34 @@ pub async fn channel_verification(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_policy_round_trips_db_strings() {
+        for (s, p) in [
+            ("dm_only", GroupPolicy::DmOnly),
+            ("members", GroupPolicy::Members),
+        ] {
+            assert_eq!(GroupPolicy::from_db_str(s).unwrap(), p);
+            assert_eq!(p.as_db_str(), s);
+        }
+        assert!(GroupPolicy::from_db_str("all").is_err());
+    }
+
+    #[test]
+    fn group_policy_serde_is_snake_case() {
+        assert_eq!(
+            serde_json::to_string(&GroupPolicy::DmOnly).unwrap(),
+            "\"dm_only\""
+        );
+        assert_eq!(
+            serde_json::to_string(&GroupPolicy::Members).unwrap(),
+            "\"members\""
+        );
+        assert_eq!(
+            serde_json::from_str::<GroupPolicy>("\"members\"").unwrap(),
+            GroupPolicy::Members
+        );
+    }
 
     #[test]
     fn signed_webhook_round_trips_through_db_str() {
