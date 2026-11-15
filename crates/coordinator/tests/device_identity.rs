@@ -2062,3 +2062,145 @@ async fn a_disabled_attested_principal_is_refused() {
         "the model saw nothing beyond the control turn"
     );
 }
+
+async fn set_group_policy(h: &H, policy: &str) {
+    sqlx::query("UPDATE channel_instance SET group_policy = $2 WHERE id = $1")
+        .bind(&h.instance)
+        .bind(policy)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+}
+
+fn grp(native: &str, conv: &str, key: &str, text: &str) -> Inbound {
+    let mut m = H::inb(native, conv, key, text);
+    m.conversation_kind = ConversationKind::Group as i32;
+    m
+}
+
+#[tokio::test]
+async fn members_policy_admits_group_turns_with_each_senders_own_tools() {
+    let mut h = H::start("adapter_attested").await;
+    set_group_policy(&h, "members").await;
+    let alice = h.link(ACI_A, "alice").await;
+    let bob = h.link(ACI_B, "bob").await;
+    h.grant_tool(alice, "alice_tool").await;
+    h.grant_tool(bob, "bob_tool").await;
+    widen_attested_ceiling(&h.pool, "tool:alice_tool").await;
+    widen_attested_ceiling(&h.pool, "tool:bob_tool").await;
+    h.send(grp(ACI_A, "grp", "a1", "hi")).await;
+    assert!(h.end().await.error.is_none());
+    h.send(grp(ACI_B, "grp", "b1", "hi")).await;
+    assert!(h.end().await.error.is_none());
+    let (t0, t1) = (h.tools_in_request(0), h.tools_in_request(1));
+    assert!(t0.iter().any(|t| t == "alice_tool"), "{t0:?}");
+    assert!(!t0.iter().any(|t| t == "bob_tool"), "{t0:?}");
+    assert!(t1.iter().any(|t| t == "bob_tool"), "{t1:?}");
+    assert!(!t1.iter().any(|t| t == "alice_tool"), "{t1:?}");
+    assert_eq!(h.user_messages("grp").await, 2);
+}
+
+#[tokio::test]
+async fn dm_only_default_still_refuses_a_group_message() {
+    let mut h = H::start("adapter_attested").await;
+    h.link(ACI_A, "alice").await;
+    h.send(grp(ACI_A, "grp", "g1", "hi")).await;
+    assert_eq!(
+        h.end().await.error.map(|x| x.code),
+        Some(GROUP_TOOLS_DISABLED_CODE.to_string())
+    );
+}
+
+#[tokio::test]
+async fn members_policy_still_refuses_unspecified_and_unknown_kinds() {
+    let mut h = H::start("adapter_attested").await;
+    set_group_policy(&h, "members").await;
+    h.link(ACI_A, "alice").await;
+    for kind in [ConversationKind::Unspecified as i32, 99] {
+        let mut m = H::inb(ACI_A, "grp", &format!("k{kind}"), "hi");
+        m.conversation_kind = kind;
+        h.send(m).await;
+        assert_eq!(
+            h.end().await.error.map(|x| x.code),
+            Some(GROUP_TOOLS_DISABLED_CODE.to_string()),
+            "kind {kind}"
+        );
+    }
+    assert_eq!(h.user_messages("grp").await, 0);
+}
+
+#[tokio::test]
+async fn members_policy_honours_a_cancel_from_a_group() {
+    let mut h = H::start("adapter_attested").await;
+    set_group_policy(&h, "members").await;
+    let mut c = grp(ACI_A, "grp", "cancel-1", "");
+    c.control = kubeclaw_proto::channel::Control::Cancel as i32;
+    h.send(c).await;
+    assert_eq!(
+        h.end().await.error.map(|e| e.code),
+        Some(NOTHING_TO_CANCEL_CODE.to_string())
+    );
+}
+
+#[tokio::test]
+async fn a_queued_group_message_ends_coded_when_the_policy_flips_back_before_the_slot_frees() {
+    use kubeclaw_coordinator::turn::control::TurnState;
+    let (llm, mut started, release) = common::gated();
+    let mut h = H::start_with("adapter_attested", llm, None).await;
+    set_group_policy(&h, "members").await;
+    h.link(ACI_A, "alice").await;
+    h.send(grp(ACI_A, "conv-q", "m1", "first")).await;
+    assert_eq!(started.recv().await, Some(1), "m1 is running");
+    h.send(grp(ACI_A, "conv-q", "m2", "second")).await;
+    eventually("m2 is queued behind m1", || async {
+        h.deps
+            .turn_control
+            .snapshot()
+            .iter()
+            .any(|t| t.state == TurnState::Queued)
+    })
+    .await;
+    set_group_policy(&h, "dm_only").await;
+    release.add_permits(1);
+    assert!(h.end().await.error.is_none(), "the running turn completes");
+    let second = h.end().await;
+    assert_eq!(
+        second.error.as_ref().map(|e| e.code.as_str()),
+        Some(GROUP_TOOLS_DISABLED_CODE),
+        "{second:?}"
+    );
+    assert!(started.try_recv().is_err(), "m2 never reached the LLM");
+    release.add_permits(1);
+    h.send(H::inb(ACI_A, "conv-q", "m3", "third")).await;
+    assert!(h.end().await.error.is_none(), "the slot is free");
+}
+
+#[tokio::test]
+async fn a_queued_group_message_runs_when_the_type_stops_being_attested_before_the_slot_frees() {
+    use kubeclaw_coordinator::turn::control::TurnState;
+    let (llm, mut started, release) = common::gated();
+    let mut h = H::start_with("adapter_attested", llm, None).await;
+    set_group_policy(&h, "members").await;
+    h.link(ACI_A, "alice").await;
+    h.send(grp(ACI_A, "conv-q", "m1", "first")).await;
+    assert_eq!(started.recv().await, Some(1), "m1 is running");
+    h.send(grp(ACI_A, "conv-q", "m2", "second")).await;
+    eventually("m2 is queued behind m1", || async {
+        h.deps
+            .turn_control
+            .snapshot()
+            .iter()
+            .any(|t| t.state == TurnState::Queued)
+    })
+    .await;
+    sqlx::query("UPDATE channel_manifest SET verification = 'none' WHERE type = $1")
+        .bind(format!("{}-type", h.instance))
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    release.add_permits(2);
+    assert!(h.end().await.error.is_none());
+    let second = h.end().await;
+    assert!(second.error.is_none(), "{second:?}");
+    assert_eq!(started.recv().await, Some(2), "m2 reached the LLM");
+}

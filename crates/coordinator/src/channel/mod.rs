@@ -1207,16 +1207,48 @@ pub(crate) fn origin_for_conversation_kind(raw_kind: i32) -> crate::secrets::res
     }
 }
 
-/// Spec section 10: `dm_only` is a constant of the `adapter_attested` scheme. Anything that is not DIRECT (UNSPECIFIED, GROUP,
-/// an unknown number) is refused: fail closed. Exhaustive on the scheme on purpose (a new scheme is a compile error here).
-fn refuse_for_dm_only(verification: kubeclaw_store::Verification, raw_kind: i32) -> bool {
+/// Spec section 10 and the group-policy spec: on an `adapter_attested` instance DIRECT always passes; GROUP passes only under
+/// `GroupPolicy::Members`; UNSPECIFIED and any unknown number are refused under either policy (fail closed). Every other scheme is
+/// skipped. Exhaustive on the scheme on purpose (a new scheme is a compile error here).
+fn refuse_for_group_policy(
+    verification: kubeclaw_store::Verification,
+    policy: kubeclaw_store::GroupPolicy,
+    raw_kind: i32,
+) -> bool {
     match verification {
-        kubeclaw_store::Verification::AdapterAttested => !device::conversation_is_direct(raw_kind),
+        kubeclaw_store::Verification::AdapterAttested => {
+            !(device::conversation_is_direct(raw_kind)
+                || (policy == kubeclaw_store::GroupPolicy::Members
+                    && device::conversation_is_group(raw_kind)))
+        }
         kubeclaw_store::Verification::None
         | kubeclaw_store::Verification::OidcJwt
         | kubeclaw_store::Verification::MatrixEvent
         | kubeclaw_store::Verification::SignedWebhook => false,
     }
+}
+
+/// Dequeue re-check of the group gate: the instance's policy or its channel type's verification may have changed while the message
+/// queued. DIRECT is never refused (no query). Any read error refuses (fail closed).
+async fn group_refused_now(pool: &sqlx::PgPool, instance_id: &str, raw_kind: i32) -> bool {
+    if device::conversation_is_direct(raw_kind) {
+        return false;
+    }
+    let verification = match kubeclaw_store::channel_verification(pool, instance_id).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(instance_id = %instance_id, error = %e, "dequeue group-policy re-check: reading the verification failed; ending the message (fail closed)");
+            return true;
+        }
+    };
+    let policy = match kubeclaw_store::channel_group_policy(pool, instance_id).await {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(instance_id = %instance_id, error = %e, "dequeue group-policy re-check: reading the group policy failed; ending the message (fail closed)");
+            return true;
+        }
+    };
+    refuse_for_group_policy(verification, policy, raw_kind)
 }
 
 /// May a CANCEL be honoured on a channel with this verification scheme? Only where a replayed CANCEL is harmless or `control`
@@ -1418,7 +1450,20 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
             return Admit::Approval { command, owner, idem };
         }
     }
-    if refuse_for_dm_only(verification, inbound.conversation_kind) {
+    let group_policy = if verification == kubeclaw_store::Verification::AdapterAttested
+        && !device::conversation_is_direct(inbound.conversation_kind)
+    {
+        match kubeclaw_store::channel_group_policy(&deps.pool, instance_id).await {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(instance_id = %instance_id, error = %e, "reading the group policy failed; using dm_only (fail closed)");
+                kubeclaw_store::GroupPolicy::DmOnly
+            }
+        }
+    } else {
+        kubeclaw_store::GroupPolicy::DmOnly
+    };
+    if refuse_for_group_policy(verification, group_policy, inbound.conversation_kind) {
         return Admit::refuse(GROUP_TOOLS_DISABLED_CODE, GROUP_TOOLS_DISABLED_MESSAGE);
     }
     if control == Control::Cancel {
@@ -2072,6 +2117,21 @@ async fn handle_inbound_body(
                         &turn_id,
                         IDENTITY_NEEDS_RELINK_CODE,
                         IDENTITY_NEEDS_RELINK_MESSAGE,
+                    )
+                    .await;
+                }
+                Ok(guard)
+                    if group_refused_now(&deps.pool, &instance_id, m.conversation_kind).await =>
+                {
+                    tracing::warn!(instance_id = %instance_id, turn_id = %turn_id,
+                        "ending a queued message: group conversations are no longer admitted on this instance; slot released");
+                    drop(guard);
+                    release_seen(&deps, &instance_id, &m.idem).await;
+                    end_coded(
+                        &sink,
+                        &turn_id,
+                        GROUP_TOOLS_DISABLED_CODE,
+                        GROUP_TOOLS_DISABLED_MESSAGE,
                     )
                     .await;
                 }
@@ -3122,7 +3182,8 @@ mod ownership_tests {
 #[cfg(test)]
 mod control_tests {
     use super::{
-        cancel_covered, origin_for_conversation_kind, refuse_for_dm_only, scrub_if_secret,
+        cancel_covered, group_refused_now, origin_for_conversation_kind, refuse_for_group_policy,
+        scrub_if_secret,
         scrub_secret_inbound, Admit, Control,
     };
     use kubeclaw_store::Verification;
@@ -3172,29 +3233,47 @@ mod control_tests {
     }
 
     #[test]
-    fn the_dm_only_gate_applies_to_adapter_attested_only_and_only_non_direct_kinds_are_refused() {
-        use kubeclaw_proto::channel::ConversationKind as K;
-        for raw in [K::Unspecified as i32, K::Group as i32, 3, -1, i32::MAX] {
-            assert!(
-                refuse_for_dm_only(Verification::AdapterAttested, raw),
-                "{raw}"
-            );
-        }
-        assert!(
-            !refuse_for_dm_only(Verification::AdapterAttested, K::Direct as i32),
-            "DIRECT proceeds"
-        );
-        for v in [
+    fn the_group_gate_table_over_scheme_policy_and_kind() {
+        use kubeclaw_store::GroupPolicy;
+        let schemes = [
             Verification::None,
+            Verification::AdapterAttested,
             Verification::OidcJwt,
             Verification::MatrixEvent,
             Verification::SignedWebhook,
-        ] {
-            assert!(
-                !refuse_for_dm_only(v, K::Group as i32),
-                "{v:?}: the gate is skipped on every other scheme"
-            );
+        ];
+        for v in schemes {
+            for policy in [GroupPolicy::DmOnly, GroupPolicy::Members] {
+                for raw in [1, 2, 0, 7, -1, 99] {
+                    let expected = v == Verification::AdapterAttested
+                        && match policy {
+                            GroupPolicy::DmOnly => raw != 1,
+                            GroupPolicy::Members => raw != 1 && raw != 2,
+                        };
+                    assert_eq!(
+                        refuse_for_group_policy(v, policy, raw),
+                        expected,
+                        "{v:?} {policy:?} {raw}"
+                    );
+                }
+            }
         }
+    }
+
+    #[test]
+    fn conversation_is_group_is_true_only_for_group() {
+        use super::device::conversation_is_group;
+        assert!(conversation_is_group(2));
+        for raw in [0, 1, 7, -1, 99] {
+            assert!(!conversation_is_group(raw), "{raw}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_dequeue_group_recheck_fails_closed_and_never_queries_for_direct() {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        assert!(group_refused_now(&pool, "no-such-instance", 2).await);
+        assert!(!group_refused_now(&pool, "no-such-instance", 1).await);
     }
 
     #[test]
