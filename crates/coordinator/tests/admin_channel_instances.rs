@@ -1131,8 +1131,8 @@ async fn get_and_list_never_expose_a_credential_or_hash_field() {
         .collect();
     assert_eq!(
         get_keys,
-        std::collections::BTreeSet::from(["id", "type", "config"]),
-        "GET response must carry exactly id/type/config, no credential or hash field: {get_body}"
+        std::collections::BTreeSet::from(["id", "type", "config", "group_policy"]),
+        "GET response must carry exactly id/type/config/group_policy, no credential or hash field: {get_body}"
     );
 
     let list_body: Value = client
@@ -1155,8 +1155,8 @@ async fn get_and_list_never_expose_a_credential_or_hash_field() {
             .collect();
         assert_eq!(
             keys,
-            std::collections::BTreeSet::from(["id", "type", "config"]),
-            "LIST entries must carry exactly id/type/config: {entry}"
+            std::collections::BTreeSet::from(["id", "type", "config", "group_policy"]),
+            "LIST entries must carry exactly id/type/config/group_policy: {entry}"
         );
     }
 }
@@ -2134,4 +2134,124 @@ async fn system_prompt_round_trips_and_is_validated() {
         .await
         .unwrap();
     assert!(got.get("system_prompt").is_none(), "got: {got}");
+}
+
+// ---- group_policy: validated, audited, warned ----
+
+const MEMBERS_WARNING: &str = "group_policy is members: in group conversations each sender's tool output is visible to every member of the group";
+
+async fn gp_audit_reasons(pool: &PgPool, id: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT reason FROM authz_audit WHERE resource = $1 AND verb = 'admin' AND via = 'admin' \
+         AND verdict = 'allow' AND principal IS NOT NULL ORDER BY created_at, id",
+    )
+    .bind(format!("channel_instance:{id}:group_policy"))
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn group_policy_members_is_stored_warned_and_audited_on_change_only() {
+    let (pool, addr, client, token, _c) = setup("ci-gp", "correct-horse-battery-gp1").await;
+    seed_manifest_with(&pool, "attested", "adapter_attested").await;
+    let members = json!({"id": "gp1", "type": "attested", "group_policy": "members"});
+
+    let r = put_instance(&client, addr, &token, members.clone()).await;
+    assert_eq!(r.status(), reqwest::StatusCode::CREATED);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["group_policy"], "members");
+    assert!(body["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w == MEMBERS_WARNING));
+    let got: Value = client
+        .get(format!("http://{addr}/admin/channel-instances/gp1"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(got["group_policy"], "members");
+    assert_eq!(
+        gp_audit_reasons(&pool, "gp1").await,
+        vec!["group_policy=dm_only->members"]
+    );
+
+    let r = put_instance(&client, addr, &token, members).await;
+    assert_eq!(r.status(), reqwest::StatusCode::OK);
+    assert_eq!(gp_audit_reasons(&pool, "gp1").await.len(), 1);
+
+    // Full replace: absent field resets to dm_only and is audited.
+    let r = put_instance(
+        &client,
+        addr,
+        &token,
+        json!({"id": "gp1", "type": "attested"}),
+    )
+    .await;
+    assert_eq!(r.status(), reqwest::StatusCode::OK);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["group_policy"], "dm_only");
+    let warnings = body["warnings"].to_string();
+    assert!(!warnings.contains("group_policy is members"), "{warnings}");
+    assert_eq!(
+        gp_audit_reasons(&pool, "gp1").await,
+        vec![
+            "group_policy=dm_only->members",
+            "group_policy=members->dm_only"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn explicit_group_policy_on_a_non_attested_type_is_400_and_stores_nothing() {
+    let (pool, addr, client, token, _c) = setup("ci-gp2", "correct-horse-battery-gp2").await;
+    seed_channel_manifest(&pool, "http").await;
+    for value in ["dm_only", "members"] {
+        let r = put_instance(
+            &client,
+            addr,
+            &token,
+            json!({"id": "gp2", "type": "http", "group_policy": value}),
+        )
+        .await;
+        assert_eq!(r.status(), reqwest::StatusCode::BAD_REQUEST, "{value}");
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(body["code"], "group_policy_not_applicable", "{body}");
+        assert_eq!(body["field"], "group_policy", "{body}");
+        assert_eq!(instance_count(&pool).await, 0);
+    }
+
+    let r = put_instance(&client, addr, &token, json!({"id": "gp2", "type": "http"})).await;
+    assert_eq!(r.status(), reqwest::StatusCode::CREATED);
+    let got: Value = client
+        .get(format!("http://{addr}/admin/channel-instances/gp2"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(got["group_policy"], "dm_only");
+    assert!(gp_audit_reasons(&pool, "gp2").await.is_empty());
+}
+
+#[tokio::test]
+async fn group_policy_outside_the_enum_is_400() {
+    let (pool, addr, client, token, _c) = setup("ci-gp3", "correct-horse-battery-gp3").await;
+    seed_manifest_with(&pool, "attested", "adapter_attested").await;
+    let r = put_instance(
+        &client,
+        addr,
+        &token,
+        json!({"id": "gp3", "type": "attested", "group_policy": "all"}),
+    )
+    .await;
+    assert_eq!(r.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(instance_count(&pool).await, 0);
 }

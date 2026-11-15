@@ -411,6 +411,25 @@ fn accepts_a_channel_instance_system_prompt_and_rejects_an_empty_or_non_string_o
     assert!(validate(SchemaKind::ManifestChannelInstance, &non_string).is_err());
 }
 
+/// `group_policy` is an optional enum of `dm_only` | `members`.
+#[test]
+fn channel_instance_group_policy_accepts_only_the_two_values() {
+    for ok in ["dm_only", "members"] {
+        let v = json!({"id":"http-g","type":"http","group_policy":ok});
+        assert!(
+            validate(SchemaKind::ManifestChannelInstance, &v).is_ok(),
+            "{ok}"
+        );
+    }
+    for bad in ["all", ""] {
+        let v = json!({"id":"http-g","type":"http","group_policy":bad});
+        assert!(
+            validate(SchemaKind::ManifestChannelInstance, &v).is_err(),
+            "{bad:?}"
+        );
+    }
+}
+
 /// Forgejo #18/#20: a channel manifest needs neither `features` nor `image`.
 #[test]
 fn accepts_a_channel_manifest_without_features_or_image() {

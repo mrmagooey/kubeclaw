@@ -21,6 +21,7 @@
     "ceiling_role": { "type": "string", "minLength": 1 },
     "verification_credential": { "type": "string", "minLength": 1 },
     "verification_namespace": { "type": "string", "minLength": 1 },
-    "system_prompt": { "type": "string", "minLength": 1 }
+    "system_prompt": { "type": "string", "minLength": 1 },
+    "group_policy": { "type": "string", "enum": ["dm_only", "members"] }
   }
 }
