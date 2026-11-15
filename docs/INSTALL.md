@@ -909,7 +909,7 @@ independent: widening one never widens the other.
   `group_tools_disabled`, and the bot sends no model reply and runs no tools in groups. The conversation kind the adapter sends is also what a capability's
   `conversation_kind` claim reports (`docs/capability-author-guide.md` section 5c).
 - **Opting in to groups (`group_policy: members`).** Put `"group_policy": "members"` in the channel-instance JSON and run
-  `kubeclaw-admin channel-instance put --file <path>` (admin `PUT /admin/channel-instances/<id>`, needs `admin` on `admin:channels`).
+  `kubeclaw-admin channel-instance put --file <path>` (admin `PUT /admin/channel-instances/<id>`, needs `admin` on `admin:channel_instances`).
   The default is `dm_only`. A PUT is a full replace, so a PUT that omits the field resets the instance to `dm_only`. `GET` and the list
   always show `group_policy`. Setting `group_policy` explicitly on a type whose verification is not `adapter_attested` is refused with
   400 `group_policy_not_applicable`. Under `members`, only a message whose `conversation_kind` is explicitly GROUP is admitted;

@@ -32,7 +32,7 @@ Binding authority: `docs/specs/2026-09-12-v2-architecture-design.md` (trust tier
 **Downsides of A, stated plainly.**
 1. A second admin knob (`attested-ceiling`) that an operator must understand and size; widening it is a security decision of the same weight as widening `unverified-ceiling`.
 2. The adapter becomes the verifier of sender identity. A compromised or malicious adapter can claim any LINKED native identity and acts with that principal's grants within `attested-ceiling`. The cap, not the link, is the security boundary. A is no worse than `none` here (the same adapter can do the same under `none`); it just makes the trust visible and separately capped.
-3. **Group chats:** under `dm_only` (the default for attested instances) the bot gives no tools and no replies in groups (`group_tools_disabled`); a user-visible trade-off B does not impose. Group use is a conscious opt-in (`members`, optional, implemented 2026-11-15, see `docs/superpowers/specs/2026-11-15-group-policy-members-design.md`)
+3. **Group chats:** under `dm_only` (the default for attested instances) the bot gives no tools and no replies in groups (`group_tools_disabled`); a user-visible trade-off B does not impose. Group use is a conscious opt-in (`members`, optional, implemented 2026-11-15, see `docs/superpowers/specs/2026-11-15-group-policy-members-design.md`).
 4. Verification is a property of the channel TYPE (`channel_manifest.verification`, joined through `channel_instance.type`; `crates/store/src/lib.rs:130`), so every instance of a type shares it; an operator who wants one Signal instance attested and another `none` must use two types.
 
 **Choosing B** costs nothing now and loses nothing later: A can be added when a third party actually needs it, because every part of it is additive. B's only price is the shared ceiling.
@@ -316,7 +316,7 @@ The coordinator cannot know a conversation is a group: `Inbound` carries an opaq
 - G5a interaction: ownership keys an anonymous sender by `native_identity` (`crates/coordinator/src/turn/control.rs:55-70`), so DM queue limits and cancels stay per-sender. G2: nothing in a group can create schedules or tasks, since no group turn runs.
 - A lying adapter can label a group DIRECT: the same boundary as impersonation (risk 236).
 
-**`group_policy: members` (OPTIONAL; originally deferred, now implemented).** Opt-in per instance: GROUP turns run with the per-message sender's grants (the sender is still adapter-asserted), still within `attested-ceiling`. The honest warning that comes with it: a linked member's tool output is visible to the whole group. Not built in the first implementation.
+**`group_policy: members` (OPTIONAL; originally deferred, now implemented).** Opt-in per instance: GROUP turns run with the per-message sender's grants (the sender is still adapter-asserted), still within `attested-ceiling`. The honest warning that comes with it: a linked member's tool output is visible to the whole group.
 
 Status: `members` is now implemented; see `docs/superpowers/specs/2026-11-15-group-policy-members-design.md`.
 
