@@ -1743,8 +1743,11 @@ async fn a_tool_s_reporting_flag_round_trips_through_the_folded_background_value
 async fn group_policy_defaults_to_dm_only_for_a_row_without_the_column() {
     let (pool, _c) = test_pool().await;
     seed_channel_manifest(&pool, "http").await;
-    sqlx::query("INSERT INTO channel_instance (id, type, config, credential_ref) VALUES ('gp-raw', 'http', '{}', 'x')")
-        .execute(&pool)
+    sqlx::query(
+        "INSERT INTO channel_instance (id, type, config, credential_ref) VALUES ('gp-raw', 'http', '{}', $1)",
+    )
+    .bind(hash_credential("gp-raw-credential"))
+    .execute(&pool)
         .await
         .unwrap();
     let got = get_channel_instance(&pool, "gp-raw")
@@ -1762,7 +1765,12 @@ async fn group_policy_check_constraint_rejects_unknown_values() {
     let err = sqlx::query("UPDATE channel_instance SET group_policy = 'all' WHERE id = 'gp-chk'")
         .execute(&pool)
         .await;
-    assert!(err.is_err());
+    let code = err
+        .as_ref()
+        .err()
+        .and_then(sqlx::Error::as_database_error)
+        .and_then(|d| d.code().map(|c| c.to_string()));
+    assert_eq!(code.as_deref(), Some("23514"), "expected check_violation, got {err:?}");
 }
 
 async fn put_group_policy_instance(
