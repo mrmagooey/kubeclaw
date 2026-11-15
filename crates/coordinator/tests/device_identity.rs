@@ -2215,11 +2215,19 @@ async fn a_queued_group_message_runs_when_the_type_stops_being_attested_before_t
             .any(|t| t.state == TurnState::Queued)
     })
     .await;
-    sqlx::query("UPDATE channel_manifest SET verification = 'none' WHERE type = $1")
+    // dm_only AND none together: m2 can only run because a non-attested scheme skips the group gate at dequeue.
+    let flipped = sqlx::query("UPDATE channel_instance SET group_policy = 'dm_only' WHERE id = $1")
+        .bind(&h.instance)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(flipped.rows_affected(), 1);
+    let flipped = sqlx::query("UPDATE channel_manifest SET verification = 'none' WHERE type = $1")
         .bind(format!("{}-type", h.instance))
         .execute(&h.pool)
         .await
         .unwrap();
+    assert_eq!(flipped.rows_affected(), 1);
     release.add_permits(2);
     assert!(h.end().await.error.is_none());
     let second = h.end().await;

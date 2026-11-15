@@ -1241,6 +1241,9 @@ async fn group_refused_now(pool: &sqlx::PgPool, instance_id: &str, raw_kind: i32
             return true;
         }
     };
+    if verification != kubeclaw_store::Verification::AdapterAttested {
+        return false;
+    }
     let policy = match kubeclaw_store::channel_group_policy(pool, instance_id).await {
         Ok(p) => p,
         Err(e) => {
@@ -3183,8 +3186,7 @@ mod ownership_tests {
 mod control_tests {
     use super::{
         cancel_covered, group_refused_now, origin_for_conversation_kind, refuse_for_group_policy,
-        scrub_if_secret,
-        scrub_secret_inbound, Admit, Control,
+        scrub_if_secret, scrub_secret_inbound, Admit, Control,
     };
     use kubeclaw_store::Verification;
 
