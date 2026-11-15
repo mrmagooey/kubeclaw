@@ -2080,7 +2080,20 @@ fn grp(native: &str, conv: &str, key: &str, text: &str) -> Inbound {
 
 #[tokio::test]
 async fn members_policy_admits_group_turns_with_each_senders_own_tools() {
-    let mut h = H::start("adapter_attested").await;
+    // Four group turns in one conversation, each = a tool call then a closing text (2 LLM requests per turn):
+    // A->alice_tool, A->bob_tool, B->bob_tool, B->alice_tool.
+    let mut script = Vec::new();
+    for (id, tool) in [
+        ("ca1", "alice_tool"),
+        ("ca2", "bob_tool"),
+        ("cb1", "bob_tool"),
+        ("cb2", "alice_tool"),
+    ] {
+        script.push(common::tool_call(id, tool, serde_json::json!({})));
+        script.push(common::done());
+    }
+    let llm = Arc::new(FakeLlm::scripted(script));
+    let mut h = H::start_with("adapter_attested", llm.clone(), Some(llm.clone())).await;
     set_group_policy(&h, "members").await;
     let alice = h.link(ACI_A, "alice").await;
     let bob = h.link(ACI_B, "bob").await;
@@ -2088,16 +2101,25 @@ async fn members_policy_admits_group_turns_with_each_senders_own_tools() {
     h.grant_tool(bob, "bob_tool").await;
     widen_attested_ceiling(&h.pool, "tool:alice_tool").await;
     widen_attested_ceiling(&h.pool, "tool:bob_tool").await;
-    h.send(grp(ACI_A, "grp", "a1", "hi")).await;
-    assert!(h.end().await.error.is_none());
-    h.send(grp(ACI_B, "grp", "b1", "hi")).await;
-    assert!(h.end().await.error.is_none());
-    let (t0, t1) = (h.tools_in_request(0), h.tools_in_request(1));
+    for (native, key) in [(ACI_A, "a1"), (ACI_A, "a2"), (ACI_B, "b1"), (ACI_B, "b2")] {
+        h.send(grp(native, "grp", key, "hi")).await;
+        assert!(h.end().await.error.is_none());
+    }
+    let (t0, t4) = (h.tools_in_request(0), h.tools_in_request(4));
     assert!(t0.iter().any(|t| t == "alice_tool"), "{t0:?}");
     assert!(!t0.iter().any(|t| t == "bob_tool"), "{t0:?}");
-    assert!(t1.iter().any(|t| t == "bob_tool"), "{t1:?}");
-    assert!(!t1.iter().any(|t| t == "alice_tool"), "{t1:?}");
-    assert_eq!(h.user_messages("grp").await, 2);
+    assert!(t4.iter().any(|t| t == "bob_tool"), "{t4:?}");
+    assert!(!t4.iter().any(|t| t == "alice_tool"), "{t4:?}");
+    assert_eq!(h.user_messages("grp").await, 4);
+    // Call-time: the result answering each call is in the follow-up request (1, 3, 5, 7).
+    let reqs = llm.requests();
+    let unknown = |req: usize, id: &str, tool: &str| {
+        common::result_text(&reqs[req], id).contains(&format!("unknown tool {tool}"))
+    };
+    assert!(!unknown(1, "ca1", "alice_tool"), "A's own tool dispatches for A");
+    assert!(unknown(3, "ca2", "bob_tool"), "B's tool is unknown to A");
+    assert!(!unknown(5, "cb1", "bob_tool"), "B's own tool dispatches for B");
+    assert!(unknown(7, "cb2", "alice_tool"), "A's tool is unknown to B");
 }
 
 #[tokio::test]
