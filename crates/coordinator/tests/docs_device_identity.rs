@@ -96,6 +96,39 @@ fn project_state_lists_risks_233_to_246() {
 }
 
 #[test]
+fn install_and_guide_document_group_policy_members() {
+    let i = read("docs/INSTALL.md");
+    for needle in [
+        "\"group_policy\": \"members\"",
+        "group_policy_not_applicable",
+        "group_policy is members: in group conversations each sender's tool output is visible to every member of the group",
+    ] {
+        assert!(i.contains(needle), "INSTALL must mention {needle:?}");
+    }
+    let g = read("docs/channel-adapter-guide.md")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for needle in [
+        "group_policy: members",
+        "set `Inbound.conversation_kind` to GROUP explicitly",
+    ] {
+        assert!(g.contains(needle), "guide must mention {needle:?}");
+    }
+}
+
+#[test]
+fn project_state_lists_risks_288_to_290() {
+    let p = read("docs/PROJECT-STATE.md");
+    for n in 288..=290 {
+        assert!(
+            p.contains(&format!("\n{n}. **")),
+            "risk {n} missing from docs/PROJECT-STATE.md"
+        );
+    }
+}
+
+#[test]
 fn no_doc_claims_admin_holds_the_link_grants_by_default() {
     // `admin:*` grants the authority to grant, not to invoke: nobody holds `identity:link` by default.
     for rel in [

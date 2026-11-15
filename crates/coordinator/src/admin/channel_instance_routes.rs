@@ -18,6 +18,7 @@ use kubeclaw_store::rbac;
 use kubeclaw_store::registry::{
     self, ChannelInstance, ChannelInstancePutOutcome, ScheduleInUse, TypeChanged,
 };
+use kubeclaw_store::{GroupPolicy, PrincipalId};
 
 use super::error::AdminError;
 use super::pagination::{AdminQuery, Page, PageQuery};
@@ -26,6 +27,8 @@ use crate::turn::system_prompt::system_prompt_problem;
 use kubeclaw_policy::Verb;
 
 const GRANT: &str = "admin:channel_instances";
+
+const MEMBERS_WARNING: &str = "group_policy is members: in group conversations each sender's tool output is visible to every member of the group";
 
 /// Which install-wide channel verifiers the coordinator has wired (#61). Each is built only when its environment variables
 /// are set (`bin/kubeclaw-coordinator.rs`); the runtime path fails closed (`identity_unavailable`) without one.
@@ -147,6 +150,7 @@ type PutBody = (
     Option<String>,
     Option<serde_json::Value>,
     Option<String>,
+    Option<GroupPolicy>,
 );
 
 fn validate_put_body(url_id: &str, body: &serde_json::Value) -> Result<PutBody, String> {
@@ -176,6 +180,10 @@ fn validate_put_body(url_id: &str, body: &serde_json::Value) -> Result<PutBody, 
     if let Some(problem) = system_prompt.as_deref().and_then(system_prompt_problem) {
         return Err(problem.to_string());
     }
+    // The schema enum guarantees one of the two known values when present.
+    let group_policy = body["group_policy"]
+        .as_str()
+        .and_then(|v| GroupPolicy::from_db_str(v).ok());
     Ok((
         type_,
         config,
@@ -184,7 +192,39 @@ fn validate_put_body(url_id: &str, body: &serde_json::Value) -> Result<PutBody, 
         verification_namespace,
         oidc,
         system_prompt,
+        group_policy,
     ))
+}
+
+/// One audit row when a PUT changes an instance's `group_policy` (`verb = 'admin'`). A failed audit write is logged but does
+/// not undo the already applied write.
+async fn audit_group_policy(
+    state: &AdminState,
+    admin: PrincipalId,
+    id: &str,
+    old: GroupPolicy,
+    new: GroupPolicy,
+) {
+    tracing::info!(
+        admin = %admin.0, kind = "channel_instance", name = %id,
+        old = old.as_db_str(), new = new.as_db_str(),
+        "admin channel instance group_policy changed"
+    );
+    let resource = format!("channel_instance:{id}:group_policy");
+    let reason = format!("group_policy={}->{}", old.as_db_str(), new.as_db_str());
+    if let Err(e) = kubeclaw_store::audit::insert_audit(
+        &state.pool,
+        admin.0,
+        "admin",
+        &resource,
+        "allow",
+        &reason,
+        Some("admin"),
+    )
+    .await
+    {
+        tracing::error!(error = %e, resource = %resource, "writing an admin group_policy audit row failed");
+    }
 }
 
 /// Checks an instance `oidc` override beyond the schema: `jwks_url` must be an
@@ -282,20 +322,22 @@ async fn stored_with_credential(
     // The warning is advisory and runs AFTER the write: if this query fails, log it and answer without warnings. A 500 here
     // would lose the one-time credential of a create that already succeeded.
     if warn_unbound {
+        let mut warnings: Vec<&str> = Vec::new();
         match rbac::channel_instance_has_binding(&state.pool, id).await {
             Ok(false) => {
-                if let Some(obj) = body.as_object_mut() {
-                    obj.insert(
-                        "warnings".to_string(),
-                        serde_json::json!([
-                            "no role is bound to this channel instance: its users get no tools"
-                        ]),
-                    );
-                }
+                warnings.push("no role is bound to this channel instance: its users get no tools")
             }
             Ok(true) => {}
             Err(e) => {
                 tracing::warn!(instance = %id, error = %e, "could not check role bindings for the unbound-instance warning");
+            }
+        }
+        if instance.group_policy == GroupPolicy::Members {
+            warnings.push(MEMBERS_WARNING);
+        }
+        if !warnings.is_empty() {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("warnings".to_string(), serde_json::json!(warnings));
             }
         }
     }
@@ -319,6 +361,7 @@ pub async fn put_channel_instance_route(
         verification_namespace,
         oidc,
         system_prompt,
+        group_policy,
     ) = validate_put_body(&id, &body).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
     if let Some(oidc) = &oidc {
         validate_oidc_override(oidc, state.admin_oidc_audience.as_deref())
@@ -360,6 +403,13 @@ pub async fn put_channel_instance_route(
         .map_err(|msg| {
             AdminError::bad_request("verifier_not_configured", msg).with_field("verification")
         })?;
+        if group_policy == Some(GroupPolicy::Members) && manifest.verification != "adapter_attested" {
+            return Err(AdminError::bad_request(
+                "group_policy_not_applicable",
+                "group_policy applies only to adapter_attested channel types",
+            )
+            .with_field("group_policy"));
+        }
         if manifest.verification == "signed_webhook"
             && (verification_credential.is_none() || verification_namespace.is_none())
         {
@@ -385,6 +435,7 @@ pub async fn put_channel_instance_route(
         }
     }
 
+    let new_policy = group_policy.unwrap_or(GroupPolicy::DmOnly);
     match registry::put_channel_instance(
         &state.pool,
         &id,
@@ -395,10 +446,14 @@ pub async fn put_channel_instance_route(
         verification_namespace.as_deref(),
         oidc.as_ref(),
         system_prompt.as_deref(),
+        new_policy,
     )
     .await
     {
         Ok(ChannelInstancePutOutcome::Created { credential }) => {
+            if new_policy != GroupPolicy::DmOnly {
+                audit_group_policy(&state, principal, &id, GroupPolicy::DmOnly, new_policy).await;
+            }
             tracing::info!(
                 admin = %principal.0, kind = "channel_instance", name = %id, action = "put",
                 outcome = "created", channel_type = %type_,
@@ -411,7 +466,12 @@ pub async fn put_channel_instance_route(
             )
                 .into_response())
         }
-        Ok(ChannelInstancePutOutcome::Updated) => {
+        Ok(ChannelInstancePutOutcome::Updated {
+            previous_group_policy,
+        }) => {
+            if new_policy != previous_group_policy {
+                audit_group_policy(&state, principal, &id, previous_group_policy, new_policy).await;
+            }
             tracing::info!(
                 admin = %principal.0, kind = "channel_instance", name = %id, action = "put",
                 outcome = "updated", channel_type = %type_,

@@ -1027,9 +1027,15 @@ running turns, minted delegation tokens, background tasks and schedules owned by
 
 ### Groups
 
-`attested` instances are `dm_only`: a message whose `conversation_kind` is not DIRECT ends with
+`attested` instances are `dm_only` by default: a message whose `conversation_kind` is not DIRECT ends with
 `group_tools_disabled` before any gate or the model. The bot does not run tools, and sends no model reply,
 in groups on an attested instance (risk 241).
+
+An operator can opt an instance in with `group_policy: members` (INSTALL, section 11a). Then a message is admitted only when you set
+`Inbound.conversation_kind` to GROUP explicitly for group traffic; `UNSPECIFIED` (and any unknown value) stays refused with
+`group_tools_disabled`, so an adapter that does not send the field gets nothing in groups. Each group turn runs as the sender of that
+message, so set `native_identity` per message, not per group. Send the replies for a group to the group's `conversation_ref`. Link-code
+redemption and `/secret` still work only in a DIRECT conversation.
 
 ### Anonymous senders need a quota bucket
 

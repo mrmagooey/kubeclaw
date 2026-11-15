@@ -183,7 +183,7 @@ These recur across scenarios and are the strongest candidates for core work.
 - **Interface gaps:**
   - (medium) No inbound edit/delete/reaction/disappearing-timer events; deleted messages stay in transcript and model
     context. See cross-cutting #7.
-  - (low) `identity relink-instance` deferred; `group_policy: members` deferred; tunnel idle (300 s) and cap (8) not
+  - (low) `identity relink-instance` deferred; `group_policy: members` was implemented later; tunnel idle (300 s) and cap (8) not
     configurable; IPv4 only by decision.
 - **Docs:** no Signal operator walkthrough; no Signal host list for tunnel entries; retention vs deleted/disappearing
   messages undiscussed; voice notes (`audio/aac`) undiscussed.

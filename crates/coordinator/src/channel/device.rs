@@ -175,6 +175,11 @@ pub(crate) fn conversation_is_direct(raw: i32) -> bool {
     raw == kubeclaw_proto::channel::ConversationKind::Direct as i32
 }
 
+/// Only an adapter that explicitly says `Group` is in a group conversation; every other number is not.
+pub(crate) fn conversation_is_group(raw: i32) -> bool {
+    raw == kubeclaw_proto::channel::ConversationKind::Group as i32
+}
+
 /// ONE rule for a native identity string (non-empty, <= 256 chars, no control character); `identity_link::declared_identity_ok` adds only the
 /// `channel:` prefix refusal on top of it.
 pub(crate) fn valid_native(s: &str) -> bool {
