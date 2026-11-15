@@ -96,6 +96,32 @@ fn project_state_lists_risks_233_to_246() {
 }
 
 #[test]
+fn install_and_guide_document_group_policy_members() {
+    let i = read("docs/INSTALL.md");
+    assert!(
+        i.contains("group_policy"),
+        "INSTALL must mention group_policy"
+    );
+    assert!(i.contains("members"), "INSTALL must mention members");
+    let g = read("docs/channel-adapter-guide.md");
+    assert!(
+        g.contains("group_policy"),
+        "guide must mention group_policy"
+    );
+}
+
+#[test]
+fn project_state_lists_risks_288_to_290() {
+    let p = read("docs/PROJECT-STATE.md");
+    for n in 288..=290 {
+        assert!(
+            p.contains(&format!("\n{n}. **")),
+            "risk {n} missing from docs/PROJECT-STATE.md"
+        );
+    }
+}
+
+#[test]
 fn no_doc_claims_admin_holds_the_link_grants_by_default() {
     // `admin:*` grants the authority to grant, not to invoke: nobody holds `identity:link` by default.
     for rel in [

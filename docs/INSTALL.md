@@ -905,9 +905,23 @@ independent: widening one never widens the other.
   audited, and the response lists warnings naming what the empty cap narrows. It can NARROW instances that
   relied on a widened `unverified-ceiling`. **Upgrade the adapter first** (it must send
   `conversation_kind`, see `docs/channel-adapter-guide.md` section 13), or every message is refused.
-- **Instances are DM-only.** An `adapter_attested` instance is `dm_only`: a message whose `conversation_kind` is not DIRECT ends with
+- **Instances are DM-only.** By default an `adapter_attested` instance is `dm_only` (unless you set `group_policy`, next item): a message whose `conversation_kind` is not DIRECT ends with
   `group_tools_disabled`, and the bot sends no model reply and runs no tools in groups (`group_tools_disabled`). The conversation kind the adapter sends is also what a capability's
   `conversation_kind` claim reports (`docs/capability-author-guide.md` section 5c).
+- **Opting in to groups (`group_policy: members`).** Put `"group_policy": "members"` in the channel-instance JSON and run
+  `kubeclaw-admin channel-instance put --file <path>` (admin `PUT /admin/channel-instances/<id>`, needs `admin` on `admin:channels`).
+  The default is `dm_only`. A PUT is a full replace, so a PUT that omits the field resets the instance to `dm_only`. `GET` and the list
+  always show `group_policy`. Setting `group_policy` explicitly on a type whose verification is not `adapter_attested` is refused with
+  400 `group_policy_not_applicable`. Under `members`, only a message whose `conversation_kind` is explicitly GROUP is admitted;
+  `UNSPECIFIED` and unknown values still end with `group_tools_disabled`, and DIRECT is unchanged. Each group turn runs as the sender of
+  that message (resolved per message; a sender who is not linked is anonymous) with that sender's own grants, still capped by
+  `attested-ceiling`. Link-code redemption and `/secret` stay DM-only, and user-scoped credentials do not resolve in groups. A CANCEL
+  from a group is honoured. Queued group messages are re-checked when they are dequeued, so flipping back to `dm_only` stops them.
+  Every change writes an `authz_audit` row (verb `admin`, resource `channel_instance:<id>:group_policy`, reason
+  `group_policy=<old>-><new>`, for example `group_policy=dm_only->members`) and a log line. A PUT that results in `members` returns the
+  warning `group_policy is members: in group conversations each sender's tool output is visible to every member of the group`. Read it:
+  the whole group sees the shared history and every sender's tool output (risk 288). Unlinked group senders are anonymous and share
+  the instance's anonymous channel bucket (risk 289), so provision that bucket (next item) before enabling `members` if they should be served.
 - **Anonymous senders need a quota bucket.** A sender who is not linked to a user is the anonymous principal, and it is refused unless a
   `channel_instance` `llm_turn` quota bucket exists for the instance. Anonymous senders need a `channel_instance` `llm_turn` quota bucket:
   `kubeclaw-admin quota set --channel-instance <instance id> --kind llm_turn --capacity 20 --refill-per-second 0.05` (the same as

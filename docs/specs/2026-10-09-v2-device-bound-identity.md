@@ -318,6 +318,8 @@ The coordinator cannot know a conversation is a group: `Inbound` carries an opaq
 
 **`group_policy: members` (OPTIONAL, deferred unless needed).** Opt-in per instance: GROUP turns run with the per-message sender's grants (the sender is still adapter-asserted), still within `attested-ceiling`. The honest warning that comes with it: a linked member's tool output is visible to the whole group. Not built in the first implementation.
 
+Status: `members` is now implemented; see `docs/superpowers/specs/2026-11-15-group-policy-members-design.md`.
+
 ## 11. Lifecycle and migration
 
 - **`none` to `adapter_attested`** is an explicit, audited operator action (a `PUT` of the channel manifest changing `verification`; `crates/coordinator/src/admin/registry_routes.rs:723-786`, `validation.rs:329-352` already compute a security-posture diff and log it). New: (a) an `authz_audit` row (resource `channel-manifest:<type>`, reason `verification:none->adapter_attested`, via the admin principal); (b) a U5-style warning in the PUT response listing the bindings of the type's instances whose permissions `attested-ceiling` does not fully cover (so the operator sees what the new cap narrows or what widening they would need); (c) **never automatic**. Because `attested-ceiling` is seeded empty, the move first narrows (or leaves unchanged) the instance relative to a widened `unverified-ceiling`.
@@ -415,7 +417,7 @@ Files: `crates/policy/src/sql.rs` (`channel_trust`, remove `is_unverified`, `loa
 
 **Operator tools (S1).** Part of Task 5: `identity list --needs-relink`, `identity clear-relink --instance` (routes, CLI, audit). Tests: unit (rendering, filter), integration (list shows only `needs_relink` rows of the instance; bulk clear audits the count and keeps fingerprints; the A10 guard still applies to unlinking a `needs_relink` row), `IdentityEvent` rate limit (31st event in a minute ignored with one audit row), e2e (flood events from the vehicle, list, clear).
 
-**Optional / deferred.** Task 10: `identity relink-instance` (admin route, store function, CLI, audit). Task 11: `group_policy: members` (column, schema property, pipeline change, test that members' grants apply per sender within the cap).
+**Optional / deferred.** Task 10: `identity relink-instance` (admin route, store function, CLI, audit). Task 11: `group_policy: members` (column, schema property, pipeline change, test that members' grants apply per sender within the cap). Task 11 is implemented; see `docs/superpowers/specs/2026-11-15-group-policy-members-design.md`.
 
 **Mutation checks** (atomic mutate/test/restore with `touch` after restore, per `mutation-check-hygiene`): `channel_trust` returns `Verified` for `adapter_attested`; the attested branch loads the wrong role; `cancel_covered` false; the `dm_only` gate removed; `UPDATE ... used_at` made non-atomic; create-only check removed; DIRECT check removed; `needs_relink` filter removed from `resolve_principal`; dequeue re-check removed. Each must fail a named test.
 
