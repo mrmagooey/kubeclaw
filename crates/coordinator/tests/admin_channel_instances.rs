@@ -2211,22 +2211,26 @@ async fn group_policy_members_is_stored_warned_and_audited_on_change_only() {
 async fn explicit_group_policy_on_a_non_attested_type_is_400_and_stores_nothing() {
     let (pool, addr, client, token, _c) = setup("ci-gp2", "correct-horse-battery-gp2").await;
     seed_channel_manifest(&pool, "http").await;
-    for value in ["dm_only", "members"] {
-        let r = put_instance(
-            &client,
-            addr,
-            &token,
-            json!({"id": "gp2", "type": "http", "group_policy": value}),
-        )
-        .await;
-        assert_eq!(r.status(), reqwest::StatusCode::BAD_REQUEST, "{value}");
-        let body: Value = r.json().await.unwrap();
-        assert_eq!(body["code"], "group_policy_not_applicable", "{body}");
-        assert_eq!(body["field"], "group_policy", "{body}");
-        assert_eq!(instance_count(&pool).await, 0);
-    }
+    let r = put_instance(
+        &client,
+        addr,
+        &token,
+        json!({"id": "gp2", "type": "http", "group_policy": "members"}),
+    )
+    .await;
+    assert_eq!(r.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["code"], "group_policy_not_applicable", "{body}");
+    assert_eq!(body["field"], "group_policy", "{body}");
+    assert_eq!(instance_count(&pool).await, 0);
 
-    let r = put_instance(&client, addr, &token, json!({"id": "gp2", "type": "http"})).await;
+    let r = put_instance(
+        &client,
+        addr,
+        &token,
+        json!({"id": "gp2", "type": "http", "group_policy": "dm_only"}),
+    )
+    .await;
     assert_eq!(r.status(), reqwest::StatusCode::CREATED);
     let got: Value = client
         .get(format!("http://{addr}/admin/channel-instances/gp2"))
@@ -2239,6 +2243,27 @@ async fn explicit_group_policy_on_a_non_attested_type_is_400_and_stores_nothing(
         .unwrap();
     assert_eq!(got["group_policy"], "dm_only");
     assert!(gp_audit_reasons(&pool, "gp2").await.is_empty());
+}
+
+#[tokio::test]
+async fn get_body_round_trips_through_put_on_a_non_attested_type() {
+    let (pool, addr, client, token, _c) = setup("ci-gp2b", "correct-horse-battery-gp2b").await;
+    seed_channel_manifest(&pool, "http").await;
+    let r = put_instance(&client, addr, &token, json!({"id": "gp2b", "type": "http"})).await;
+    assert_eq!(r.status(), reqwest::StatusCode::CREATED);
+    let got: Value = client
+        .get(format!("http://{addr}/admin/channel-instances/gp2b"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(got["group_policy"], "dm_only");
+    let r = put_instance(&client, addr, &token, got.clone()).await;
+    assert!(r.status().is_success(), "{}", r.status());
+    assert!(gp_audit_reasons(&pool, "gp2b").await.is_empty());
 }
 
 #[tokio::test]

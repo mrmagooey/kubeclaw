@@ -40,7 +40,9 @@ fn get_group_policy(env: &DeviceEnv) -> Result<String> {
 struct RestoreDmOnly;
 impl Drop for RestoreDmOnly {
     fn drop(&mut self) {
-        let _ = set_group_policy(device_env(), None);
+        if let Err(e) = set_group_policy(device_env(), None) {
+            eprintln!("RestoreDmOnly: failed to restore device-e2e to dm_only: {e:#}");
+        }
     }
 }
 

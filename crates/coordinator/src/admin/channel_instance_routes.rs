@@ -403,7 +403,7 @@ pub async fn put_channel_instance_route(
         .map_err(|msg| {
             AdminError::bad_request("verifier_not_configured", msg).with_field("verification")
         })?;
-        if group_policy.is_some() && manifest.verification != "adapter_attested" {
+        if group_policy == Some(GroupPolicy::Members) && manifest.verification != "adapter_attested" {
             return Err(AdminError::bad_request(
                 "group_policy_not_applicable",
                 "group_policy applies only to adapter_attested channel types",

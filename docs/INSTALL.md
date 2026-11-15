@@ -911,8 +911,8 @@ independent: widening one never widens the other.
 - **Opting in to groups (`group_policy: members`).** Put `"group_policy": "members"` in the channel-instance JSON and run
   `kubeclaw-admin channel-instance put --file <path>` (admin `PUT /admin/channel-instances/<id>`, needs `admin` on `admin:channel_instances`).
   The default is `dm_only`. A PUT is a full replace, so a PUT that omits the field resets the instance to `dm_only`. `GET` and the list
-  always show `group_policy`. Setting `group_policy` explicitly on a type whose verification is not `adapter_attested` is refused with
-  400 `group_policy_not_applicable`. Under `members`, only a message whose `conversation_kind` is explicitly GROUP is admitted;
+  always show `group_policy`. Setting `group_policy: members` on a type whose verification is not `adapter_attested` is refused with
+  400 `group_policy_not_applicable`; an explicit `dm_only` is accepted there (a no-op), so a GET body can be PUT back unchanged. Under `members`, only a message whose `conversation_kind` is explicitly GROUP is admitted;
   `UNSPECIFIED` and unknown values still end with `group_tools_disabled`, and DIRECT is unchanged. Each group turn runs as the sender of
   that message (resolved per message; a sender who is not linked is anonymous) with that sender's own grants, still capped by
   `attested-ceiling`. Link-code redemption and `/secret` stay DM-only, and user-scoped credentials do not resolve in groups. A CANCEL
