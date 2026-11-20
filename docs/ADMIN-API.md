@@ -21,7 +21,7 @@ Log in with `POST /authenticate`, then send the returned token on every request 
   `Authorization: Bearer kcak_...`. A key authenticates as its owning user with exactly that user's grants, and stops
   working when it is revoked, expires, or its owner is disabled (all answered with the same `401`). Keys are created
   and managed with the `/admin/users/:username/api-keys` routes (see [API keys](#api-keys)); the plaintext is shown
-  once, at creation. A key cannot create keys, and `POST /admin/logout` does not apply to it. `kubeclaw-admin` takes a
+  once, at creation. A key cannot create keys, and `POST /admin/logout` does not apply to it. A key created with `"approvals": true` can also read and decide the owner's own tool-call approvals (see [User approvals](#user-approvals)). `kubeclaw-admin` takes a
   key with `--api-key` or `KUBECLAW_ADMIN_API_KEY`.
 - A disabled user's sessions stop working at once, and re-enabling the user does not revive a session issued before.
 
@@ -29,7 +29,7 @@ Log in with `POST /authenticate`, then send the returned token on every request 
 
 Every route except `POST /authenticate`, `POST /admin/logout`, `GET /admin/whoami` and `GET /healthz` needs one `admin:<resource>` grant. `GET` routes need
 the `read` verb on it; everything that changes state needs `admin`. A holder of `admin` on a resource also has `read`.
-`admin:*` covers every resource. The canonical resources are `admin:audit`, `admin:capabilities`,
+`admin:*` covers every resource. The canonical resources are `admin:approvals`, `admin:audit`, `admin:capabilities`,
 `admin:channel_instances`, `admin:channel_tokens`, `admin:channels`, `admin:groups`, `admin:quota`, `admin:registration`, `admin:roles`,
 `admin:schedules`, `admin:secrets`, `admin:services`, `admin:tasks`, `admin:tools`, `admin:turns` and `admin:users`
 (underscores, not hyphens). A role created with any other `admin:<x>` grant is refused with a `400`.
@@ -295,15 +295,15 @@ manage their own keys (session or key), anyone else needs `admin:users` (`read` 
 or revoke). The caller's right is decided before the target's existence is revealed, so a caller without it gets `403`
 for a user that does not exist too. Only human users have keys (`400 api_key_unsupported_user` otherwise).
 
-A key row is `{id, name, prefix, created_at, expires_at, last_used_at, revoked_at}`: `prefix` is the first 8
+A key row is `{id, name, prefix, approvals, created_at, expires_at, last_used_at, revoked_at}`: `prefix` is the first 8
 characters of the random part, for recognising a key; the plaintext and its hash are never returned again.
 `last_used_at` is recorded at most once a minute.
 
 ### POST /admin/users/:username/api-keys
 
-Admin. Body `{"name": "...", "expires_in_secs": 3600}`: `name` is 1 to 64 characters without control characters (unique
+Admin. Body `{"name": "...", "expires_in_secs": 3600, "approvals": false}`: `name` is 1 to 64 characters without control characters (unique
 per user, else `409 api_key_name_taken`); `expires_in_secs` is optional, 60 to 315360000 (ten years), absent = no
-expiry. `201 {id, name, prefix, key, created_at, expires_at}`; `key` is the plaintext, **shown only here**. Errors:
+expiry; `approvals` is an optional boolean, default `false`: `true` makes the key an approvals key, which the `/v1/approvals` routes accept (see [User approvals](#user-approvals)), and only the user themself may set it (`403 approvals_key_self_only` for an `admin:users` holder minting for someone else; an API key can never mint, as above). `kubeclaw-admin api-key create --approvals`. `201 {id, name, prefix, approvals, key, created_at, expires_at}`; `key` is the plaintext, **shown only here**. Errors:
 `400 invalid_name` / `invalid_expiry` (naming the field), `403 api_key_cannot_mint` when the caller authenticated with
 an API key (authenticate with a session), `403 escalation_refused` when issuing a key for another user who holds grants
 the caller lacks, `409 user_pending` when the user is pending approval, `404 user_not_found`.
@@ -733,6 +733,92 @@ Grant `admin:turns`, read. One live turn; `404` when unknown or already ended.
 ### DELETE /admin/turns/:turn_id
 
 Grant `admin:turns`, admin. Cancels a running turn or removes a queued one. `404` for an unknown or ending turn.
+
+## User approvals
+
+Routes under `/v1/approvals` let a user (or the user's own client) read and decide the tool-call approvals of that
+user's own turns (`docs/specs/2026-11-20-v2-structured-approvals.md` sections 4.5 and 6). They are served on the admin
+listener (port 9002), need **no** `admin:*` grant, and are owner-only: an approval is visible to, and decidable by,
+exactly the principal whose turn raised it.
+
+- **Credentials.** The user's own session token (from `POST /authenticate`, local or OIDC) or a `kcak_` API key created
+  with `"approvals": true`. Any other API key is refused `403 approvals_key_required`; a missing or unknown credential
+  is `401`. The principal that runs a turn's tool calls (a tool Job, a workload gateway token) can never decide them:
+  the admin listener accepts only sessions and API keys.
+- **Anonymous approvals are invisible here.** An approval owned by the anonymous principal never appears in any of
+  these routes and cannot be decided through them; an operator can see and deny it through [Approvals](#approvals).
+- **Object.** `{id, state, resolution, tool, source, reasons, rewritten_by, arguments_sha256, turn_id, channel_instance, conversation_ref, created_at, expires_at, decided_at}` (`source` and `reasons` are JSON values; `resolution`, `rewritten_by` and `decided_at` are null while pending).
+  `state` is `pending`, `approved`, `denied`, `expired` or `cancelled`; `resolution` is `channel`, `api`, `admin`,
+  `timeout`, `turn_cancelled`, `record_failed` or `coordinator_restart`. `arguments` appear only on
+  the single-approval route and only while the approval is pending.
+- **Code summary.** `401` credentials; `403 approvals_key_required`; `404 not_found` (identical for a missing id and
+  another user's id); `409 not_pending` (body adds `state`); `409 arguments_mismatch`; `429 too_many_streams`;
+  `400 invalid_body` / `invalid_query` / `invalid_limit` / `invalid_cursor`.
+
+### GET /v1/approvals
+
+Owner. The caller's approvals, newest first, in the standard `{items, next_cursor}` page (`limit`, `cursor` as every
+list does). Filter with `state` (`pending`, `approved`, `denied`, `expired`, `cancelled`). `state=pending` reads the live
+approvals the coordinator is holding; any other state reads the stored rows (kept 30 days, pruned hourly). Items never
+include `arguments`.
+
+### GET /v1/approvals/:id
+
+Owner. One approval. While it is pending the object includes `arguments` (the arguments under review, as shown in the
+prompt); `arguments_sha256` is always present. Once resolved, `arguments` are gone (the coordinator stores only the digest). A missing id and
+an id that belongs to someone else are the same `404 not_found`.
+
+### POST /v1/approvals/:id/decision
+
+Owner. Body `{"decision": "approve" | "deny", "arguments_sha256": "<64 lowercase hex>"}`. The digest binds the decision
+to the arguments the user saw; fetch it with the object. Answers:
+
+- `200` the recorded approval object, when the outcome is recorded within 5 seconds.
+- `202` the still-pending object, when no outcome is recorded within 5 seconds. The decision is not lost: read the
+  approval again or watch the event stream. This 5 second ack wait is separate from, and shorter than, the 30 second
+  whole-request timeout every admin route has.
+- `409 not_pending` with `{"state": ...}`: the approval has expired or resolved, a decision on it is already in progress
+  (`state` `pending`), or its turn was cancelled (`state` `cancelled`).
+- `409 arguments_mismatch`: the digest does not match; the approval stays pending.
+- `404 not_found`, `400` for an invalid body.
+
+A stored `pending` row with no live approval whose `expires_at` is more than 30 seconds in the past is reported, and
+closed, as `cancelled` / `record_failed`.
+
+### GET /v1/approvals/events
+
+Owner. A Server-Sent Events stream of the caller's approvals. It is not subject to the 30 second request timeout.
+
+- First event `snapshot`, data `{"items": [...pending approval objects...]}`; then `approval.created` and
+  `approval.resolved` (an approval object without `arguments`). `reset`, followed by close, means the client fell behind
+  (the broadcast buffer holds 256 events): reconnect and start from a new `snapshot`.
+- A `: keepalive` comment every 15 seconds. The credential, and for a key its `approvals` flag, is re-checked at each
+  keepalive, and the stream closes when it fails.
+- At most 64 streams per coordinator process and 4 per principal, else `429 too_many_streams`.
+- Browsers: `EventSource` cannot send an `Authorization` header, so use `fetch` and read the response body as a stream.
+
+## Approvals
+
+Operator view of every user's approvals, behind the resource `admin:approvals` (`docs/specs/2026-11-20-v2-structured-approvals.md`
+section 4.6). Views are the approval object plus `user` (the username, `null` for the anonymous principal) and never
+include `arguments`. Unlike the user API, operators see anonymous-principal approvals. There is deliberately no admin
+approve: an operator can only refuse.
+
+### GET /admin/approvals
+
+Read on `admin:approvals`. A page of approvals newest first (`limit`, `cursor`); filters `user` (a username; an unknown
+one is `404 not_found` naming `user`) and `state`. `kubeclaw-admin approval list [--user U] [--state S]`.
+
+### GET /admin/approvals/:id
+
+Read on `admin:approvals`. One approval view, or `404 not_found`. `kubeclaw-admin approval get <id>`.
+
+### POST /admin/approvals/:id/deny
+
+Admin on `admin:approvals`. Declines a pending approval. The model sees `An operator declined this tool call.` (failure
+code `approval_declined`) and a repeat of the same call in the turn is refused the same way; the audit row has reason
+`operator_denied` and `via` `admin:<principal uuid>`. `200` with the recorded view (or `202` if no outcome is recorded
+within 5 seconds), `409 not_pending` with `state`, `404 not_found`. `kubeclaw-admin approval deny <id>`.
 
 ## Audit
 
