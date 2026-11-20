@@ -3,6 +3,7 @@ mod seed;
 mod text;
 
 pub mod api_key;
+pub mod approval_request;
 pub mod attachment;
 pub mod attachment_handle;
 pub mod audit;
