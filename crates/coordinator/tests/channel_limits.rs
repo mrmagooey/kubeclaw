@@ -267,6 +267,8 @@ fn inbound(native: &str, conv: &str, key: &str, signed_payload: Vec<u8>) -> Inbo
         conversation_kind: 0,
         attested_fingerprint: String::new(),
         native_message_id: String::new(),
+        approval_id: String::new(),
+        arguments_sha256: String::new(),
     }
 }
 

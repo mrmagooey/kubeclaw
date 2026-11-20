@@ -101,6 +101,11 @@ message Features {
   // The adapter may send `MessageRetracted`. The coordinator processes the frame whether or not this is declared (the
   // declaration is informational, echoed in `Registered.effective_features`, and checked passively by conformance).
   bool retractions = 11;
+  // The adapter can render `ApprovalRequest` and `ApprovalResolved` and can send `CONTROL_APPROVE` / `CONTROL_DENY`. A
+  // coordinator never sends either frame to a session without the effective feature. Echoed in
+  // `Registered.effective_features`, which is false for an instance whose verification scheme does not cover `Inbound.control`
+  // (`matrix_event`, `signed_webhook`) whatever Register declared. See docs/specs/2026-11-20-v2-structured-approvals.md, 4.4.
+  bool approvals = 12;
 }
 
 message Register {
@@ -140,6 +145,13 @@ enum Control {
   // on channels whose verification scheme covers this field (see the adapter
   // guide); otherwise the coordinator answers with an error OutboundEnd.
   CONTROL_CANCEL = 1;
+  // Approve the pending tool-call approval named by `approval_id`, `conversation_ref` and `arguments_sha256` (all required).
+  // Honoured only for the same verified principal that owns the conversation, and only on channels whose verification scheme
+  // covers `control`; on any other scheme the coordinator answers with an error OutboundEnd (`approval_control_not_supported`).
+  // `text` and `attachments` are ignored (send them empty). Any mismatch gets the `no_pending_approval` reply.
+  CONTROL_APPROVE = 2;
+  // As CONTROL_APPROVE, but declines the approval.
+  CONTROL_DENY = 3;
 }
 
 // Whether the conversation is one-to-one. ADAPTER-ASSERTED. proto3: an adapter that never sets it sends UNSPECIFIED (0).
@@ -192,6 +204,12 @@ message Inbound {
   // can ask the adapter to redact a consumed `/secret` message, and as the target of MessageRetracted; never used for
   // dedupe or routing.
   string native_message_id = 13;
+  // The approval a CONTROL_APPROVE / CONTROL_DENY decides: `Approval.id` from the `ApprovalRequest`. Empty and ignored for
+  // every other control.
+  string approval_id = 14;
+  // `Approval.arguments_sha256` from the `ApprovalRequest`, echoed back so a decision cannot land on arguments the user did
+  // not see (a guard may rewrite them). Empty and ignored for every other control.
+  string arguments_sha256 = 15;
 }
 
 // Adapter to coordinator. Honoured only from a session that declared `Features.acks`; from any other session it is read and
@@ -312,6 +330,52 @@ message Redact {
   string native_message_id = 2;
 }
 
+// One tool-call approval, as in docs/specs/2026-11-20-v2-structured-approvals.md, 4.1. Never carries the arguments. Nullable
+// fields are empty strings when null; timestamps are RFC 3339 UTC.
+message Approval {
+  string id = 1;
+  // pending, approved, denied, expired or cancelled.
+  string state = 2;
+  // Empty while pending; else channel, api, admin, timeout, turn_cancelled, record_failed or coordinator_restart.
+  string resolution = 3;
+  string tool = 4;
+  // JSON object: {"kind": "registry"|"capability", "capability"?: string}.
+  string source_json = 5;
+  // JSON array of {"kind", "guard"?, "message"?}.
+  string reasons_json = 6;
+  // The guard that rewrote the arguments; empty if none did.
+  string rewritten_by = 7;
+  // Lowercase hex SHA-256 of `ApprovalRequest.arguments_json`.
+  string arguments_sha256 = 8;
+  string turn_id = 9;
+  string channel_instance = 10;
+  string conversation_ref = 11;
+  string created_at = 12;
+  string expires_at = 13;
+  // Empty while pending.
+  string decided_at = 14;
+}
+
+// A tool call is waiting for the user's decision. Sent only to a session with the effective `Features.approvals`, INSTEAD of
+// the text prompt, and live-only: never buffered and never replayed after a reconnect. Answer with `Inbound.control`
+// CONTROL_APPROVE or CONTROL_DENY, or the user may reply with the text command in `prompt_text`.
+message ApprovalRequest {
+  Approval approval = 1;
+  // The canonical argument string, the exact bytes `approval.arguments_sha256` digests.
+  string arguments_json = 2;
+  // The text prompt a session without the feature would have received.
+  string prompt_text = 3;
+}
+
+// The approval named by `approval_id` reached a terminal state. Same delivery rules as `ApprovalRequest`: effective feature
+// only, live-only.
+message ApprovalResolved {
+  string approval_id = 1;
+  string state = 2;
+  string resolution = 3;
+  string conversation_ref = 4;
+}
+
 message CoordinatorMsg {
   oneof payload {
     OutboundStart outbound_start = 1;
@@ -322,6 +386,9 @@ message CoordinatorMsg {
     // Sent exactly once, as the FIRST frame, after a good Register. Clients
     // that do not know this variant can ignore it.
     Registered registered = 6;
+    // Both only to a session with the effective `Features.approvals`; live-only.
+    ApprovalRequest approval_request = 7;
+    ApprovalResolved approval_resolved = 8;
   }
 }
 

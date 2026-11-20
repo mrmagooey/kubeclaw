@@ -139,6 +139,7 @@ impl Config {
                 max_message_bytes: self.max_message_bytes,
                 tool_events: self.declare_tool_events,
                 retractions: false,
+                approvals: false,
             }),
         }
     }
@@ -182,6 +183,8 @@ fn build_inbound(
         conversation_kind: 0,
         attested_fingerprint: String::new(),
         native_message_id: String::new(),
+        approval_id: String::new(),
+        arguments_sha256: String::new(),
     }
 }
 
@@ -220,6 +223,8 @@ fn build_cancel(conversation: &str, user: &str) -> Inbound {
         conversation_kind: 0,
         attested_fingerprint: String::new(),
         native_message_id: String::new(),
+        approval_id: String::new(),
+        arguments_sha256: String::new(),
     }
 }
 
@@ -1530,6 +1535,8 @@ async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder, declared: &Declared) 
         }
         // Redact is only sent to adapters that declared Features.redaction; this one does not.
         Some(coordinator_msg::Payload::Redact(_)) | None => {}
+        // Approval frames are only sent to adapters that declared Features.approvals; this one does not.
+        Some(coordinator_msg::Payload::ApprovalRequest(_)) | Some(coordinator_msg::Payload::ApprovalResolved(_)) => {}
     }
 }
 

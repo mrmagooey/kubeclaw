@@ -429,6 +429,9 @@ async fn dispatch(
         // Redact is only sent to adapters that declared Features.redaction; this one does not.
         | Some(coordinator_msg::Payload::Presence(_))
         | Some(coordinator_msg::Payload::Redact(_))
+        // Approval frames are only sent to adapters that declared Features.approvals; this one does not.
+        | Some(coordinator_msg::Payload::ApprovalRequest(_))
+        | Some(coordinator_msg::Payload::ApprovalResolved(_))
         | None => {}
     }
 }

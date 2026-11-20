@@ -69,6 +69,7 @@ impl Config {
                 retractions: true,
                 max_message_bytes: MAX_MESSAGE_BYTES,
                 acks: false,
+                approvals: false,
             }),
         }
     }
@@ -169,6 +170,8 @@ fn build_inbound(req: &InboundRequest, now_ms: i64) -> Result<Inbound, String> {
         conversation_kind: parse_conversation_kind(&req.kind)?,
         attested_fingerprint: req.fingerprint.clone(),
         native_message_id: req.native_message_id.clone(),
+        approval_id: String::new(),
+        arguments_sha256: String::new(),
     })
 }
 

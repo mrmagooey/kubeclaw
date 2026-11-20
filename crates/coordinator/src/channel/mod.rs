@@ -1312,8 +1312,10 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
     // Spec D7: a value we do not know is refused BEFORE any verification or lookup (fail
     // closed); it is never treated as NONE.
     let control = match Control::try_from(inbound.control) {
-        Ok(c) => c,
-        Err(_) => return unsupported_control(instance_id, inbound.control),
+        // APPROVE and DENY are decoded now but not honoured yet (docs/specs/2026-11-20-v2-structured-approvals.md, 4.4): until
+        // `prepare` handles them they are refused exactly like an unknown value, never run as a message.
+        Ok(c) if !matches!(c, Control::Approve | Control::Deny) => c,
+        _ => return unsupported_control(instance_id, inbound.control),
     };
     if let Some(refusal) = limit_refusal(inbound, control) {
         return refusal;
@@ -2659,6 +2661,8 @@ mod dedupe_key_tests {
             conversation_kind: 0,
             attested_fingerprint: String::new(),
             native_message_id: String::new(),
+            approval_id: String::new(),
+            arguments_sha256: String::new(),
         }
     }
 
