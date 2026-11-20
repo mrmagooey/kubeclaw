@@ -7,7 +7,7 @@ use std::time::Duration;
 use chrono::Utc;
 use kubeclaw_coordinator::turn::approval::{ApprovalEvent, ApprovalState, ApprovalView, Resolution};
 use kubeclaw_coordinator::turn::approval_row::{
-    run_approval_pruner, set_test_insert_delay, spawn_row_task, sweep_on_start, RowResolution, APPROVAL_RETENTION_DAYS,
+    run_approval_pruner, set_test_insert_delay, set_test_resolve_panic, spawn_row_task, sweep_on_start, RowResolution, APPROVAL_RETENTION_DAYS,
 };
 use kubeclaw_coordinator::turn::control::TurnControl;
 use kubeclaw_store::approval_request::{self as ar, NewApproval};
@@ -20,7 +20,6 @@ use uuid::Uuid;
 const TOOL: &str = "mail__send";
 
 struct Fixture {
-    principal: Uuid,
     new: NewApproval,
     view: ApprovalView,
 }
@@ -59,7 +58,7 @@ fn fixture() -> Fixture {
         expires_at,
         decided_at: None,
     };
-    Fixture { principal, new, view }
+    Fixture { new, view }
 }
 
 fn resolution(
@@ -112,7 +111,6 @@ async fn approve_records_row_and_audit_together() {
     assert_eq!(audit[0].2, "approved");
     assert_eq!(audit[0].3.as_deref(), Some("api"));
     assert_eq!(audit[0].4.as_deref(), Some("turn-1"));
-    let _ = f.principal;
 }
 
 #[tokio::test]
@@ -144,6 +142,13 @@ async fn cancel_during_row_insert_never_leaves_pending() {
     let f = fixture();
     let tc = Arc::new(TurnControl::default());
     let mut events = tc.approvals().subscribe();
+    struct ClearDelay;
+    impl Drop for ClearDelay {
+        fn drop(&mut self) {
+            set_test_insert_delay(None);
+        }
+    }
+    let _clear = ClearDelay;
     set_test_insert_delay(Some(Duration::from_millis(300)));
     let t = spawn_row_task(pool.clone(), f.new, f.view.clone(), TOOL.into(), tc.clone());
     drop(t);
@@ -252,4 +257,32 @@ fn pruner_constant_is_30_days() {
     assert_eq!(APPROVAL_RETENTION_DAYS, 30);
     // The loop is referenced so a signature change is caught here.
     let _ = run_approval_pruner;
+}
+
+#[tokio::test]
+async fn a_panic_while_writing_the_resolution_still_closes_the_row() {
+    for (state, want_res) in [(ApprovalState::Approved, "record_failed"), (ApprovalState::Denied, "turn_cancelled")] {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        let f = fixture();
+        let tc = Arc::new(TurnControl::default());
+        let mut events = tc.approvals().subscribe();
+        let t = spawn_row_task(pool.clone(), f.new, f.view.clone(), TOOL.into(), tc);
+        t.inserted.await.unwrap().unwrap();
+        set_test_resolve_panic(Some(f.view.id));
+        let (r, done) = resolution(state, Resolution::Api, "x", "api");
+        t.resolve.send(r).ok().unwrap();
+        // The panic drops `done`: not committed.
+        assert!(done.await.is_err());
+        set_test_resolve_panic(None);
+        match tokio::time::timeout(Duration::from_secs(5), events.recv()).await {
+            Ok(Ok(ApprovalEvent::Resolved(v))) => {
+                assert_eq!(v.state, ApprovalState::Cancelled);
+                assert_eq!(v.resolution.map(|r| r.as_str()), Some(want_res));
+            }
+            other => panic!("expected Resolved, got {other:?}"),
+        }
+        let got = row(&pool, f.view.id).await;
+        assert_eq!((got.state.as_str(), got.resolution.as_deref()), ("cancelled", Some(want_res)));
+        assert!(audit_rows(&pool).await.is_empty());
+    }
 }

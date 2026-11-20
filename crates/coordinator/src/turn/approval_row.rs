@@ -3,7 +3,10 @@
 //! is dropped while it waits for the insert result.
 
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+#[cfg(any(test, feature = "test-hooks"))]
+use std::sync::Mutex;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -21,6 +24,9 @@ const APPROVAL_PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// What the gate holds: the insert result and the one-shot resolution channel. Dropping `resolve` without sending
 /// cancels the approval (`cancelled` / `turn_cancelled`).
+///
+/// `inserted` closing without a value (the task panicked during the insert) is an insert failure: the gate must treat it
+/// like an `Err`, since no row exists to resolve.
 pub struct RowTask {
     pub inserted: oneshot::Receiver<anyhow::Result<()>>,
     pub resolve: oneshot::Sender<RowResolution>,
@@ -32,7 +38,8 @@ pub struct RowResolution {
     pub resolution: Resolution,
     pub audit_reason: &'static str,
     pub via: String,
-    /// `true` when the transaction committed with `state`.
+    /// `true` when the transaction committed with `state`. A dropped sender (the task panicked while writing) means it
+    /// did not commit.
     pub done: oneshot::Sender<bool>,
 }
 
@@ -46,6 +53,16 @@ pub fn set_test_insert_delay(d: Option<Duration>) {
         d.map_or(0, |d| d.as_millis() as u64),
         std::sync::atomic::Ordering::SeqCst,
     );
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+static TEST_RESOLVE_PANIC: Mutex<Option<uuid::Uuid>> = Mutex::new(None);
+
+/// Test hook: makes the resolution write of this approval id panic (`None` clears it). Keyed by id so concurrent tests in
+/// one process are unaffected.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn set_test_resolve_panic(id: Option<uuid::Uuid>) {
+    *TEST_RESOLVE_PANIC.lock().unwrap() = id;
 }
 
 fn current_insert_delay() -> Option<Duration> {
@@ -91,15 +108,41 @@ pub fn spawn_row_task(
         if !inserted_ok {
             return;
         }
-        match resolve_rx.await {
-            Ok(r) => write_resolution(&pool, &view, &qualified_tool, r).await,
-            Err(_) => cancel_row(&pool, view, &turn_control).await,
+        // Set while an `Approved` resolution is being written, so a panic there closes the row as `record_failed`.
+        let approving = Arc::new(AtomicBool::new(false));
+        let body = AssertUnwindSafe(async {
+            match resolve_rx.await {
+                Ok(r) => write_resolution(&pool, &view, &qualified_tool, r, &approving).await,
+                Err(_) => cancel_row(&pool, view.clone(), "turn_cancelled", Resolution::TurnCancelled, &turn_control).await,
+            }
+        })
+        .catch_unwind()
+        .await;
+        if let Err(panic) = body {
+            tracing::error!(
+                approval_id = %view.id,
+                panic = %crate::panic_message(&*panic),
+                "PANIC in the approval row task -- closing the row"
+            );
+            // The panic dropped any `done` sender, which the gate reads as not committed.
+            let (reason, res) = if approving.load(Ordering::SeqCst) {
+                ("record_failed", Resolution::RecordFailed)
+            } else {
+                ("turn_cancelled", Resolution::TurnCancelled)
+            };
+            cancel_row(&pool, view, reason, res, &turn_control).await;
         }
     });
     RowTask { inserted, resolve }
 }
 
-async fn write_resolution(pool: &PgPool, view: &ApprovalView, qualified_tool: &str, r: RowResolution) {
+async fn write_resolution(
+    pool: &PgPool,
+    view: &ApprovalView,
+    qualified_tool: &str,
+    r: RowResolution,
+    approving: &AtomicBool,
+) {
     let state = r.state.as_str();
     let resolution = r.resolution.as_str();
     let audit = ApprovalAudit {
@@ -109,12 +152,23 @@ async fn write_resolution(pool: &PgPool, view: &ApprovalView, qualified_tool: &s
         turn_id: &view.turn_id,
         via: &r.via,
     };
+    approving.store(r.state == ApprovalState::Approved, Ordering::SeqCst);
+    #[cfg(any(test, feature = "test-hooks"))]
+    if *TEST_RESOLVE_PANIC.lock().unwrap() == Some(view.id) {
+        panic!("test hook: resolution write panicked");
+    }
     match approval_request::resolve_with_audit(pool, view.id, state, resolution, &audit).await {
         Ok(true) => {
             let _ = r.done.send(true);
             return;
         }
-        Ok(false) => tracing::warn!(approval_id = %view.id, state, "approval row was no longer pending"),
+        Ok(false) => {
+            // The row left `pending` by another path (the startup sweep, or a cancel). It is already closed, so there is
+            // nothing to repair, and nothing was recorded: report not committed.
+            tracing::warn!(approval_id = %view.id, state, "approval row was no longer pending");
+            let _ = r.done.send(false);
+            return;
+        }
         Err(e) => tracing::error!(approval_id = %view.id, state, error = %e, "recording the approval failed"),
     }
     if r.state == ApprovalState::Approved {
@@ -128,18 +182,20 @@ async fn write_resolution(pool: &PgPool, view: &ApprovalView, qualified_tool: &s
     let _ = r.done.send(false);
 }
 
-/// The gate went away without a resolution (turn cancelled): no audit row, `cancelled` / `turn_cancelled`.
-async fn cancel_row(pool: &PgPool, mut view: ApprovalView, turn_control: &TurnControl) {
-    if let Err(e) = approval_request::resolve_row(pool, view.id, "cancelled", "turn_cancelled").await {
+/// Closes the row as `cancelled` with `reason` (no audit row) and announces it: the turn was cancelled, or the task panicked.
+async fn cancel_row(pool: &PgPool, mut view: ApprovalView, reason: &str, resolution: Resolution, turn_control: &TurnControl) {
+    if let Err(e) = approval_request::resolve_row(pool, view.id, "cancelled", reason).await {
         tracing::error!(approval_id = %view.id, error = %e, "cancelling the approval row failed");
     }
     view.state = ApprovalState::Cancelled;
-    view.resolution = Some(Resolution::TurnCancelled);
+    view.resolution = Some(resolution);
     view.decided_at = Some(Utc::now());
     turn_control.approvals().emit(ApprovalEvent::Resolved(view));
 }
 
-/// Startup sweep (spec section 3): no live registry survives a restart, so every `pending` row is cancelled.
+/// Startup sweep: no live registry survives a restart, so every `pending` row is cancelled. Correct only because the
+/// coordinator runs as a single replica with strategy `Recreate` (deploy/base/coordinator.yaml): when this runs, no other
+/// process can own a live pending approval (docs/specs/2026-11-20-v2-structured-approvals.md section 3).
 pub async fn sweep_on_start(pool: &PgPool) {
     match approval_request::sweep_pending(pool).await {
         Ok(n) => tracing::info!(cancelled = n, "swept pending approval rows at startup"),

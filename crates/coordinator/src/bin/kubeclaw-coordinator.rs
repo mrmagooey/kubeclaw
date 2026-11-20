@@ -480,6 +480,8 @@ async fn run_server_inner(
         .await
         .context("running database migrations")?;
     // No live approval registry survives a restart, so every `pending` approval row is stale. Before any listener serves.
+    // Correct only because the coordinator is a single replica with strategy `Recreate` (deploy/base/coordinator.yaml), so no
+    // peer can own a live pending approval (docs/specs/2026-11-20-v2-structured-approvals.md section 3).
     kubeclaw_coordinator::turn::approval_row::sweep_on_start(&pool).await;
 
     let catalog_raw = std::fs::read_to_string(&config.catalog_path)

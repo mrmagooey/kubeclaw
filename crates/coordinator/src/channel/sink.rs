@@ -1215,6 +1215,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn approval_resolved_follows_the_pinned_session() {
+        let registry = Arc::new(ConnectionRegistry::new());
+        let (tx_a, mut rx_a) = mpsc::channel(8);
+        let (tx_b, mut rx_b) = mpsc::channel(8);
+        let (_ta, a) = registry.attach_session("chan".into(), approvals_features(), tx_a, "h".into());
+        let (_tb, _b) = registry.attach_session("chan".into(), approvals_features(), tx_b, "h".into());
+        let sink = RegistryOutboundSink::new(registry);
+        sink.bind_turn("t", "chan");
+        sink.pin_turn("t", a);
+        sink.send_approval_resolved("t", kubeclaw_proto::channel::ApprovalResolved::default()).await;
+        assert!(matches!(
+            rx_a.try_recv().unwrap().unwrap().payload,
+            Some(CoordinatorPayload::ApprovalResolved(_))
+        ));
+        assert!(rx_b.try_recv().is_err(), "the current session got nothing");
+    }
+
+    #[tokio::test]
     async fn redaction_is_sent_only_where_it_was_declared() {
         let registry = Arc::new(ConnectionRegistry::new());
         let (tx_yes, mut rx_yes) = mpsc::channel(8);

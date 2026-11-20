@@ -1016,16 +1016,35 @@ impl ConnectionRegistry {
         self.route_approval_frame(instance_id, CoordinatorPayload::ApprovalResolved(msg), target)
     }
 
+    /// One lock acquisition resolves the destination (the pinned session when live, else the current one) and checks THAT
+    /// session's own declared `approvals`, so a pin that disconnects mid-route can never redirect the frame to a session
+    /// that did not declare it.
     fn route_approval_frame(
         &self,
         instance_id: &str,
         payload: CoordinatorPayload,
         target: Option<SessionId>,
     ) -> RouteOutcome {
-        match self.features_for(instance_id, target) {
-            None => RouteOutcome::UnknownInstance,
-            Some(f) if !f.approvals => RouteOutcome::Dropped,
-            Some(_) => self.route_live(instance_id, payload, target, true),
+        let instances = self.instances.lock().unwrap();
+        let Some(state) = instances.get(instance_id) else {
+            return RouteOutcome::UnknownInstance;
+        };
+        let dest = match target.and_then(|t| state.live_session(t)) {
+            Some(s) => Some((s.sender.clone(), s.features.approvals)),
+            None => state.sender.clone().map(|s| (s, state.features.approvals)),
+        };
+        match dest {
+            Some((sender, true)) => {
+                let msg = CoordinatorMsg {
+                    payload: Some(payload),
+                };
+                if sender.try_send(Ok(msg)).is_ok() {
+                    RouteOutcome::Delivered
+                } else {
+                    RouteOutcome::Dropped
+                }
+            }
+            _ => RouteOutcome::Dropped,
         }
     }
 
@@ -2712,5 +2731,62 @@ mod acks_tests {
             RouteOutcome::Dropped
         );
         assert!(r.instances.lock().unwrap()["chan"].pending.is_empty());
+    }
+
+    fn approval_frame() -> ApprovalRequest {
+        ApprovalRequest {
+            prompt_text: "p".into(),
+            ..Default::default()
+        }
+    }
+
+    fn approvals_on(on: bool) -> Features {
+        Features {
+            approvals: on,
+            ..plain()
+        }
+    }
+
+    #[test]
+    fn approval_frame_with_pin_gone_follows_the_current_sessions_own_declaration() {
+        for (current_declares, want) in [(true, RouteOutcome::Delivered), (false, RouteOutcome::Dropped)] {
+            let r = ConnectionRegistry::new();
+            let (tx_a, _rx_a) = mpsc::channel(8);
+            let (tx_b, mut rx_b) = mpsc::channel(8);
+            let (ta, a) = r.attach_session("chan".into(), approvals_on(true), tx_a, "h".into());
+            let (_tb, _b) = r.attach_session("chan".into(), approvals_on(current_declares), tx_b, "h".into());
+            r.disconnect("chan", &ta);
+            assert_eq!(r.route_approval_request_to("chan", approval_frame(), Some(a)), want);
+            assert_eq!(rx_b.try_recv().is_ok(), current_declares);
+        }
+    }
+
+    #[test]
+    fn approval_frame_goes_only_to_the_pinned_declaring_session_among_mixed_live_sessions() {
+        let r = ConnectionRegistry::new();
+        let (tx_a, mut rx_a) = mpsc::channel(8);
+        let (tx_b, mut rx_b) = mpsc::channel(8);
+        let (_ta, a) = r.attach_session("chan".into(), approvals_on(true), tx_a, "h".into());
+        let (_tb, _b) = r.attach_session("chan".into(), approvals_on(false), tx_b, "h".into());
+        assert_eq!(
+            r.route_approval_request_to("chan", approval_frame(), Some(a)),
+            RouteOutcome::Delivered
+        );
+        assert!(matches!(
+            rx_a.try_recv().unwrap().unwrap().payload,
+            Some(CoordinatorPayload::ApprovalRequest(_))
+        ));
+        assert!(rx_b.try_recv().is_err());
+        // The same pin on a session that did not declare it is dropped, not redirected.
+        let (tx_c, _rx_c) = mpsc::channel(8);
+        let (_tc, c) = r.attach_session("chan".into(), approvals_on(false), tx_c, "h".into());
+        assert_eq!(
+            r.route_approval_resolved_to("chan", ApprovalResolved::default(), Some(c)),
+            RouteOutcome::Dropped
+        );
+        assert_eq!(
+            r.route_approval_request_to("never", approval_frame(), None),
+            RouteOutcome::UnknownInstance
+        );
     }
 }
