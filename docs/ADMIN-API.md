@@ -27,7 +27,7 @@ Log in with `POST /authenticate`, then send the returned token on every request 
 
 ### Authorization: grants and verbs
 
-Every route except `POST /authenticate`, `POST /admin/logout`, `GET /admin/whoami` and `GET /healthz` needs one `admin:<resource>` grant. `GET` routes need
+Every route except `POST /authenticate`, `POST /admin/logout`, `GET /admin/whoami`, `GET /healthz` and the owner-only `/v1/approvals*` routes (see [User approvals](#user-approvals)) needs one `admin:<resource>` grant. `GET` routes need
 the `read` verb on it; everything that changes state needs `admin`. A holder of `admin` on a resource also has `read`.
 `admin:*` covers every resource. The canonical resources are `admin:approvals`, `admin:audit`, `admin:capabilities`,
 `admin:channel_instances`, `admin:channel_tokens`, `admin:channels`, `admin:groups`, `admin:quota`, `admin:registration`, `admin:roles`,
@@ -745,6 +745,7 @@ exactly the principal whose turn raised it.
   with `"approvals": true`. Any other API key is refused `403 approvals_key_required`; a missing or unknown credential
   is `401`. The principal that runs a turn's tool calls (a tool Job, a workload gateway token) can never decide them:
   the admin listener accepts only sessions and API keys.
+- **Audit.** A decision made here writes an `authz_audit` row (resource `approval:<tool>`) with `via` `api`.
 - **Anonymous approvals are invisible here.** An approval owned by the anonymous principal never appears in any of
   these routes and cannot be decided through them; an operator can see and deny it through [Approvals](#approvals).
 - **Object.** `{id, state, resolution, tool, source, reasons, rewritten_by, arguments_sha256, turn_id, channel_instance, conversation_ref, created_at, expires_at, decided_at}` (`source` and `reasons` are JSON values; `resolution`, `rewritten_by` and `decided_at` are null while pending).
@@ -753,12 +754,35 @@ exactly the principal whose turn raised it.
   the single-approval route and only while the approval is pending.
 - **Code summary.** `401` credentials; `403 approvals_key_required`; `404 not_found` (identical for a missing id and
   another user's id); `409 not_pending` (body adds `state`); `409 arguments_mismatch`; `429 too_many_streams`;
-  `400 invalid_body` / `invalid_query` / `invalid_limit` / `invalid_cursor`.
+  `400 invalid_body` / `invalid_decision` (a `decision` other than `approve` or `deny`) / `invalid_state` (a `state` filter that is not one of the five states, on the user and the admin list alike) / `invalid_query` / `invalid_limit` / `invalid_cursor`.
+
+Example, `GET /v1/approvals/:id` for a pending approval (`id` is a UUID, timestamps are RFC 3339 UTC,
+`arguments_sha256` is 64 lowercase hex, the SHA-256 of the canonical argument string; `expires_at` is `created_at` plus
+`KUBECLAW_APPROVAL_TIMEOUT_SECONDS`, default 120 s):
+
+```json
+{"id": "6f1c1a52-3b0e-4a41-9d0a-0c5f4d2a9b11", "state": "pending", "resolution": null,
+ "tool": "files__delete", "source": {"kind": "capability", "capability": "files"},
+ "reasons": [{"kind": "approval_tools"},
+             {"kind": "guard_ask", "guard": "policy-guard", "message": "deletes data"}],
+ "rewritten_by": null,
+ "arguments_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+ "turn_id": "0b5c7e9e-8f3a-4c1d-a2a4-5a9e8f1d7c33", "channel_instance": "web-1",
+ "conversation_ref": "room-42",
+ "created_at": "2026-11-20T10:00:00Z", "expires_at": "2026-11-20T10:02:00Z", "decided_at": null,
+ "arguments": {"path": "/data/old.csv"}}
+```
+
+`source.kind` is `registry` (a registry tool) or `capability` (with `capability` naming it; `tool` is then
+`<capability>__<tool>`). Each `reasons[].kind` is `requires_approval` (the tool's registry flag), `egress_profile`,
+`approval_tools` (the capability's list) or `guard_ask` (a `kubeclaw.on_tool_call` guard asked; `guard` names it and
+`message` is its sanitised reason). `rewritten_by` names the guard that rewrote the arguments, else null.
+
 
 ### GET /v1/approvals
 
 Owner. The caller's approvals, newest first, in the standard `{items, next_cursor}` page (`limit`, `cursor` as every
-list does). Filter with `state` (`pending`, `approved`, `denied`, `expired`, `cancelled`). `state=pending` reads the live
+list does). Filter with `state` (`pending`, `approved`, `denied`, `expired`, `cancelled`; anything else is `400 invalid_state`). `state=pending` reads the live
 approvals the coordinator is holding; any other state reads the stored rows (kept 30 days, pruned hourly). Items never
 include `arguments`.
 
@@ -780,7 +804,7 @@ to the arguments the user saw; fetch it with the object. Answers:
 - `409 not_pending` with `{"state": ...}`: the approval has expired or resolved, a decision on it is already in progress
   (`state` `pending`), or its turn was cancelled (`state` `cancelled`).
 - `409 arguments_mismatch`: the digest does not match; the approval stays pending.
-- `404 not_found`, `400` for an invalid body.
+- `404 not_found`; `400 invalid_decision` for a decision other than `approve` or `deny`, `400 invalid_body` for an unparseable body.
 
 A stored `pending` row with no live approval whose `expires_at` is more than 30 seconds in the past is reported, and
 closed, as `cancelled` / `record_failed`.
@@ -797,6 +821,18 @@ Owner. A Server-Sent Events stream of the caller's approvals. It is not subject 
 - At most 64 streams per coordinator process and 4 per principal, else `429 too_many_streams`.
 - Browsers: `EventSource` cannot send an `Authorization` header, so use `fetch` and read the response body as a stream.
 
+A stream looks like this on the wire (`data` is one line of JSON):
+
+```
+event: snapshot
+data: {"items":[{"id":"6f1c1a52-3b0e-4a41-9d0a-0c5f4d2a9b11","state":"pending", ...}]}
+
+: keepalive
+
+event: approval.resolved
+data: {"id":"6f1c1a52-3b0e-4a41-9d0a-0c5f4d2a9b11","state":"approved","resolution":"api", ...}
+```
+
 ## Approvals
 
 Operator view of every user's approvals, behind the resource `admin:approvals` (`docs/specs/2026-11-20-v2-structured-approvals.md`
@@ -807,7 +843,7 @@ approve: an operator can only refuse.
 ### GET /admin/approvals
 
 Read on `admin:approvals`. A page of approvals newest first (`limit`, `cursor`); filters `user` (a username; an unknown
-one is `404 not_found` naming `user`) and `state`. `kubeclaw-admin approval list [--user U] [--state S]`.
+one is `404 not_found` naming `user`) and `state` (`400 invalid_state` for an unknown value). `kubeclaw-admin approval list [--user U] [--state S]`.
 
 ### GET /admin/approvals/:id
 

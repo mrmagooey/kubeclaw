@@ -1,6 +1,8 @@
-//! `docs/ADMIN-API.md` must document every route the coordinator serves: the admin router (`admin/mod.rs`, port 9002)
-//! the blob listener's channel-token renewal (`blob.rs`, port 9001) and the user approvals API (`admin/approval_api.rs`, merged into the
-//! admin router). The route table is read from those source files' `.route("<path>", get(..).post(..))` calls, so a route added without a doc entry fails here.
+//! `docs/ADMIN-API.md` must document every route the coordinator serves: the admin router (`admin/mod.rs`, port 9002),
+//! the blob listener's channel-token renewal (`blob.rs`, port 9001) and the user approvals API
+//! (`admin/approval_api.rs`, merged into the admin router). `admin/approval_routes.rs` is parsed too, but today it has no
+//! `.route(` calls: its `/admin/approvals*` routes are registered in `admin/mod.rs`. The route table is read from the
+//! source files' `.route("<path>", get(..).post(..))` calls, so a route added without a doc entry fails here.
 //! Each route must appear in the doc as `METHOD /path` (axum `:param` syntax, as the router spells it).
 
 use std::collections::BTreeSet;

@@ -29,7 +29,7 @@ fn adapter_guide_documents_structured_approvals() {
             "`ApprovalRequest { approval, arguments_json, prompt_text }`",
             "`ApprovalResolved { approval_id, state, resolution, conversation_ref }`",
             "`control = CONTROL_APPROVE` (2) or `CONTROL_DENY` (3)",
-            "`approval_id` (field 14)",
+            "`approval_id` (field 14, the request's `approval.id`)",
             "`arguments_sha256` (field 15",
             "the key is burned even when nothing matches",
             "`no_pending_approval`",
@@ -42,6 +42,13 @@ fn adapter_guide_documents_structured_approvals() {
             "only if THAT session declared `approvals`",
             "no `ApprovalResolved` is sent",
             "`approval_control_wellformed`",
+            "`rewritten_by`, `arguments_sha256`",
+            "`record_failed` or `coordinator_restart`",
+            "ignore an `approval_id` you do not know",
+            "sends the control, never the code",
+            "`duplicate_delivery`",
+            "`identity_unavailable`",
+            "`turn_timed_out` on a deadline",
         ],
     );
 }
@@ -52,15 +59,6 @@ fn admin_api_documents_both_approval_groups() {
         "ADMIN-API.md",
         &read_norm("docs/ADMIN-API.md"),
         &[
-            "## User approvals",
-            "## Approvals",
-            "### GET /v1/approvals",
-            "### GET /v1/approvals/:id",
-            "### POST /v1/approvals/:id/decision",
-            "### GET /v1/approvals/events",
-            "### GET /admin/approvals",
-            "### GET /admin/approvals/:id",
-            "### POST /admin/approvals/:id/deny",
             "`403 approvals_key_required`",
             "`403 approvals_key_self_only`",
             "`409 not_pending`",
@@ -73,6 +71,17 @@ fn admin_api_documents_both_approval_groups() {
             "`EventSource` cannot send an `Authorization` header",
             "Anonymous approvals are invisible here",
             "`\"approvals\": true`",
+            "\"approvals\": false}`",
+            "`/v1/approvals*` routes (see [User approvals](#user-approvals))",
+            "`400 invalid_decision`",
+            "`invalid_state`",
+            "with `via` `api`",
+            "\"arguments\": {\"path\": \"/data/old.csv\"}",
+            "`KUBECLAW_APPROVAL_TIMEOUT_SECONDS`, default 120 s",
+            "event: snapshot",
+            "event: approval.resolved",
+            "`source.kind` is `registry`",
+            "`guard_ask`",
             "`admin:approvals`",
             "There is deliberately no admin approve",
             "An operator declined this tool call.",
@@ -111,4 +120,25 @@ fn install_chain_documents_grant_label_changelog_and_state() {
             "Follow-ups: kc-web approve and deny buttons",
         ],
     );
+}
+
+/// Headings are pinned at the start of a line in the raw file (the normalised text has no line starts).
+#[test]
+fn admin_api_has_both_approval_groups_as_headings() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().expect("e2e crate has a parent").to_path_buf();
+    let raw = std::fs::read_to_string(root.join("docs/ADMIN-API.md")).expect("reading ADMIN-API.md");
+    let raw = format!("\n{raw}");
+    for h in [
+        "\n## User approvals\n",
+        "\n## Approvals\n",
+        "\n### GET /v1/approvals\n",
+        "\n### GET /v1/approvals/:id\n",
+        "\n### POST /v1/approvals/:id/decision\n",
+        "\n### GET /v1/approvals/events\n",
+        "\n### GET /admin/approvals\n",
+        "\n### GET /admin/approvals/:id\n",
+        "\n### POST /admin/approvals/:id/deny\n",
+    ] {
+        assert!(raw.contains(h), "ADMIN-API.md lacks the heading line {h:?}");
+    }
 }

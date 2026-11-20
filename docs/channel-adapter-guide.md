@@ -865,16 +865,22 @@ not ignored.
   typed commands declares `approvals` at `Register` (`docs/specs/2026-11-20-v2-structured-approvals.md` section 4.4). The
   text flow above is unchanged for an adapter that does not declare it: same prompt, same replies, same audit rows.
   - **Frames.** A session whose effective feature is on gets ONE `CoordinatorMsg.approval_request` (field 7) instead of
-    the text prompt: `ApprovalRequest { approval, arguments_json, prompt_text }`. `approval` is the approval object
-    (id, tool, state, expiry, `source_json`, `reasons_json`; an empty string means null), `arguments_json` the arguments
-    under review, `prompt_text` the exact text prompt including the `/approve <code>` line (render it as a fallback). When
+    the text prompt: `ApprovalRequest { approval, arguments_json, prompt_text }`. `approval` is the proto message `Approval`
+    (`kubeclaw/channel/v1/channel.proto`; every field is a string, and an empty string means null): `id`, `state`,
+    `resolution`, `tool`, `source_json`, `reasons_json` (JSON text), `rewritten_by`, `arguments_sha256`, `turn_id`,
+    `channel_instance`, `conversation_ref`, `created_at`, `expires_at` (RFC 3339 UTC) and `decided_at`. `arguments_json` is the
+    canonical argument string under review, the exact bytes `arguments_sha256` digests (lowercase hex SHA-256), and
+    `prompt_text` the exact text prompt including the `/approve <code>` line (render it as a fallback, or not at all). When
     the outcome is known the coordinator sends `CoordinatorMsg.approval_resolved` (field 8):
     `ApprovalResolved { approval_id, state, resolution, conversation_ref }`, with `state` one of `approved`, `denied`,
-    `expired` or `cancelled`. Use it to retire the buttons; it also reports decisions made elsewhere (another
-    session, the user API, an operator's deny).
+    `expired` or `cancelled` and `resolution` one of `channel`, `api`, `admin`, `timeout`, `turn_cancelled`,
+    `record_failed` or `coordinator_restart`. Use it to retire the buttons; it also reports decisions made elsewhere
+    (another session, the user API, an operator's deny). It can arrive for an approval whose request this adapter never
+    rendered (after a reconnect, for one): ignore an `approval_id` you do not know.
   - **Controls and their binding.** The user's choice goes back as an `Inbound` with `control = CONTROL_APPROVE` (2) or
-    `CONTROL_DENY` (3), `approval_id` (field 14) and `arguments_sha256` (field 15, the lowercase hex SHA-256 of the
-    arguments exactly as shown; the approval object carries it). A decision binds to that approval, that
+    `CONTROL_DENY` (3), `approval_id` (field 14, the request's `approval.id`) and `arguments_sha256` (field 15, the request's
+    `approval.arguments_sha256`). A button sends these two values; the `/approve <code>` in `prompt_text` is for the text
+    path only, so an adapter that renders buttons sends the control, never the code. A decision binds to that approval, that
     conversation, that sender and those arguments: a guard that rewrote the arguments after the prompt makes the digest
     stale, and the control is refused. Controls go through identity verification and the conversation-owner check like
     `/approve` text, are not DM-only, are exempt from the `Inbound.text` size limit, and are deduplicated by a non-empty
@@ -883,7 +889,9 @@ not ignored.
     on a match, otherwise error `no_pending_approval` with `No pending approval matches that code.`, identical for an
     unknown id, another owner, another conversation, a stale digest, an expired approval and a malformed control (no
     oracle). A mismatch leaves the approval pending, so the user can still answer by text. The real outcome follows as
-    the `ApprovalResolved` frame.
+    the `ApprovalResolved` frame. Other replies are the usual ones: a replayed `idempotency_key` gets `duplicate_delivery`,
+    a failure of the dedupe store gets `identity_unavailable`, and an identity failure gets its usual code
+    (`identity_invalid`, `identity_expired`, `conversation_not_owned`).
   - **Scheme clamp.** `Registered.effective_features.approvals` is true only where the verification scheme covers
     `Inbound.control`, exactly as for CANCEL: `none`, `adapter_attested` and `oidc_jwt`. On `matrix_event` and
     `signed_webhook` it is false (every other feature is echoed unchanged), the coordinator sends the text prompt, and an
@@ -895,7 +903,7 @@ not ignored.
     session the turn started on, or to another live session of the instance only if THAT session declared `approvals`;
     with none, the tool call is refused as undeliverable.
   - **Cancel after the frame.** If the turn is cancelled after the request frame was delivered, no `ApprovalResolved` is
-    sent; the adapter sees the turn's End (`turn_cancelled`) and must retire its buttons on that.
+    sent; the adapter sees the turn's End (e.g. `turn_cancelled`, or `turn_timed_out` on a deadline) and must retire its buttons on that.
   - **Conformance.** The optional check `approval_control_wellformed` verifies the control's shape (section 9).
 - **Edge cases.** A second CANCEL that arrives while the first one's turn is still winding down
   (cleanup, `on_turn_post`) gets `nothing_to_cancel`: benign, the first cancel is already in effect, so

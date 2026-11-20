@@ -969,7 +969,7 @@ client, such as a CI job or an operator pod, must carry the label `kubeclaw.io/a
 exposure and listener TLS".)
 
 An external approval client (a UI or bot that calls `/v1/approvals*` with a user session or an approvals API key, see
-`docs/ADMIN-API.md`) reaches port 9002 the same way, so its pod needs the `kubeclaw.io/admin-client: "true"` label too.
+`docs/ADMIN-API.md`) reaches port 9002 the same way, so its pod needs the `kubeclaw.io/admin-client: "true"` label too. To expose port 9002 to a browser UI, see "Network exposure and listener TLS" (the admin API has no CORS, so use a same-origin proxy).
 
 Log in once and export the session token (or pass `--token` per command):
 

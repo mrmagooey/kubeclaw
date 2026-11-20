@@ -21,9 +21,9 @@ docs_mandatory_hook_scope
 docs_principal_lifecycle
 docs_public_egress
 docs_small_interface_items
+docs_structured_approvals
 docs_system_prompt_turn_pre_args
 docs_task_complete_hook
-docs_structured_approvals
 docs_tcp_entries
 docs_tool_approval
 docs_tool_call_ask
