@@ -1300,16 +1300,11 @@ fn cancel_covered(verification: kubeclaw_store::Verification) -> bool {
     }
 }
 
-/// May an APPROVE or DENY control be honoured on a channel with this verification scheme? Same table as `cancel_covered`: a replayed
-/// control can only be accepted where `control` is bound to what the scheme authenticates (spec 6, "Signed control"). Exhaustive on
-/// purpose: a new scheme is a compile error here.
+/// May an APPROVE or DENY control be honoured on a channel with this verification scheme? Exactly where CANCEL is: both are
+/// `Inbound.control` values, and a replayed one is only acceptable where `control` is bound to what the scheme authenticates
+/// (spec 6, "Signed control"). Delegating keeps the two tables from drifting; `cancel_covered` stays exhaustive.
 fn approval_control_covered(verification: kubeclaw_store::Verification) -> bool {
-    match verification {
-        kubeclaw_store::Verification::None
-        | kubeclaw_store::Verification::AdapterAttested
-        | kubeclaw_store::Verification::OidcJwt => true,
-        kubeclaw_store::Verification::MatrixEvent | kubeclaw_store::Verification::SignedWebhook => false,
-    }
+    cancel_covered(verification)
 }
 
 /// P1 hygiene: once a `/secret` command has been parsed into its `Zeroizing` value, wipe the plain copies the Inbound still owns:
@@ -1492,21 +1487,14 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
             .as_ref()
             .map_or(inbound.text.as_str(), |c| c.text.as_str());
         if let Some(command) = crate::turn::approval::parse_command(effective) {
-            // Same owner the turn gate registers with: `TurnContext::native_identity` is the storable form (absent = "").
-            let owner = Owner::new(
-                verified.principal,
-                storable_native_identity(inbound.native_identity.clone()).as_deref().unwrap_or(""),
-            );
+            let owner = approval_owner(&verified, inbound);
             return Admit::Approval { command, owner, idem };
         }
     }
     // Spec 4.4: an approval control goes through the conversation-owner check above (unlike CANCEL), is not DM-only (the owner and
     // digest bind it, as for `/approve`) and is deduplicated on a non-empty key.
     if matches!(control, Control::Approve | Control::Deny) {
-        let owner = Owner::new(
-            verified.principal,
-            storable_native_identity(inbound.native_identity.clone()).as_deref().unwrap_or(""),
-        );
+        let owner = approval_owner(&verified, inbound);
         let decision = if control == Control::Approve {
             crate::turn::approval::Decision::Approve
         } else {
@@ -1646,6 +1634,75 @@ async fn respond_duplicate(
         },
     )
     .await;
+}
+
+/// The owner an approval decision is matched against: the same one the turn gate registers with (`TurnContext::native_identity` is
+/// the storable form, absent = "").
+fn approval_owner(verified: &Verified, inbound: &Inbound) -> Owner {
+    Owner::new(
+        verified.principal,
+        storable_native_identity(inbound.native_identity.clone()).as_deref().unwrap_or(""),
+    )
+}
+
+/// The shared admission of `/approve` text and APPROVE/DENY controls: a replayed key gets `duplicate_delivery`, a dedupe-store
+/// failure `identity_unavailable`, and otherwise `decide` produces the reply.
+async fn approval_reply(
+    deps: &TurnDeps,
+    instance_id: &str,
+    idem: &Option<String>,
+    decide: impl FnOnce() -> Reply<'static>,
+) -> Reply<'static> {
+    match record_seen(deps, instance_id, idem).await {
+        Seen::Duplicate => Reply::Error {
+            code: DUPLICATE_DELIVERY_CODE,
+            message: DUPLICATE_DELIVERY_MESSAGE,
+        },
+        Seen::Failed => Reply::Error {
+            code: IDENTITY_UNAVAILABLE_CODE,
+            message: IDENTITY_UNAVAILABLE_MESSAGE,
+        },
+        Seen::Proceed => decide(),
+    }
+}
+
+/// Success is `Approved.` / `Denied.`; every failure is the one `no_pending_approval` reply, so a mismatch is never an oracle.
+fn decision_reply<E>(decided: Result<(), E>, decision: crate::turn::approval::Decision) -> Reply<'static> {
+    use crate::turn::approval::Decision;
+    match (decided, decision) {
+        (Ok(()), Decision::Approve) => Reply::Ack(APPROVED_ACK),
+        (Ok(()), Decision::Deny) => Reply::Ack(DENIED_ACK),
+        (Err(_), _) => Reply::Error {
+            code: NO_PENDING_APPROVAL_CODE,
+            message: NO_PENDING_APPROVAL_MESSAGE,
+        },
+    }
+}
+
+/// Decides a structured control. A malformed id or an empty digest can never match, so they are refused here as a mismatch.
+fn decide_control(
+    approvals: &crate::turn::approval::ApprovalRegistry,
+    slot: &SlotKey,
+    owner: &Owner,
+    approval_id: &str,
+    arguments_sha256: &str,
+    decision: crate::turn::approval::Decision,
+) -> Result<(), crate::turn::approval::NoMatch> {
+    use crate::turn::approval::{IdCheck, NoMatch, Surface};
+    let id = uuid::Uuid::parse_str(approval_id).map_err(|_| NoMatch)?;
+    if arguments_sha256.is_empty() {
+        return Err(NoMatch);
+    }
+    approvals
+        .decide_by_id(
+            id,
+            IdCheck::Channel { owner, slot, arguments_sha256 },
+            decision,
+            false,
+            Surface::Channel,
+            None,
+        )
+        .map_err(|_| NoMatch)
 }
 
 /// Spec R6 step: records the dedupe key as seen. `Proceed` also when there is no key.
@@ -1859,77 +1916,40 @@ async fn handle_inbound_body(
             return;
         }
         Admit::Approval { command, owner, idem } => {
-            use crate::turn::approval::{Command, Decision, NoMatch};
+            use crate::turn::approval::{Command, NoMatch};
             // Does not wait on the running turn (the sequence gate orders admission only); writes nothing to history.
-            let reply = match record_seen(&deps, &instance_id, &idem).await {
-                Seen::Duplicate => {
-                    respond_duplicate(&sink, &instance_id, &turn_id, &conversation_ref, &bound).await;
-                    return;
+            let reply = approval_reply(&deps, &instance_id, &idem, || match command {
+                Command::Usage => Reply::Error {
+                    code: APPROVAL_USAGE_CODE,
+                    message: APPROVAL_USAGE_MESSAGE,
+                },
+                Command::Decide { decision, code } => {
+                    let key = SlotKey::new(&instance_id, &conversation_ref);
+                    let decided = match code {
+                        Some(code) => deps.turn_control.approvals().decide(&key, &owner, &code, decision),
+                        None => Err(NoMatch),
+                    };
+                    decision_reply(decided, decision)
                 }
-                Seen::Failed => Reply::Error {
-                    code: IDENTITY_UNAVAILABLE_CODE,
-                    message: IDENTITY_UNAVAILABLE_MESSAGE,
-                },
-                Seen::Proceed => match command {
-                    Command::Usage => Reply::Error {
-                        code: APPROVAL_USAGE_CODE,
-                        message: APPROVAL_USAGE_MESSAGE,
-                    },
-                    Command::Decide { decision, code } => {
-                        let key = SlotKey::new(&instance_id, &conversation_ref);
-                        let decided = match code {
-                            Some(code) => deps.turn_control.approvals().decide(&key, &owner, &code, decision),
-                            None => Err(NoMatch),
-                        };
-                        match (decided, decision) {
-                            (Ok(()), Decision::Approve) => Reply::Ack(APPROVED_ACK),
-                            (Ok(()), Decision::Deny) => Reply::Ack(DENIED_ACK),
-                            (Err(_), _) => Reply::Error {
-                                code: NO_PENDING_APPROVAL_CODE,
-                                message: NO_PENDING_APPROVAL_MESSAGE,
-                            },
-                        }
-                    }
-                },
-            };
+            })
+            .await;
             respond(&sink, &instance_id, &turn_id, &conversation_ref, &bound, reply).await;
             return;
         }
         Admit::ApprovalControl { approval_id, arguments_sha256, decision, owner, idem } => {
-            use crate::turn::approval::{Decision, IdCheck, Surface};
-            let reply = match record_seen(&deps, &instance_id, &idem).await {
-                Seen::Duplicate => {
-                    respond_duplicate(&sink, &instance_id, &turn_id, &conversation_ref, &bound).await;
-                    return;
-                }
-                Seen::Failed => Reply::Error {
-                    code: IDENTITY_UNAVAILABLE_CODE,
-                    message: IDENTITY_UNAVAILABLE_MESSAGE,
-                },
-                Seen::Proceed => {
-                    let key = SlotKey::new(&instance_id, &conversation_ref);
-                    // A malformed id or an empty digest is a mismatch like any other: one reply for every non-match.
-                    let decided = match uuid::Uuid::parse_str(&approval_id) {
-                        Ok(id) if !arguments_sha256.is_empty() => deps.turn_control.approvals().decide_by_id(
-                            id,
-                            IdCheck::Channel { owner: &owner, slot: &key, arguments_sha256: &arguments_sha256 },
-                            decision,
-                            false,
-                            Surface::Channel,
-                            None,
-                        ),
-                        _ => Err(crate::turn::approval::DecideError::NotFound),
-                    };
-                    match (decided, decision) {
-                        (Ok(()), Decision::Approve) => Reply::Ack(APPROVED_ACK),
-                        (Ok(()), Decision::Deny) => Reply::Ack(DENIED_ACK),
-                        (Err(_), _) => Reply::Error {
-                            code: NO_PENDING_APPROVAL_CODE,
-                            message: NO_PENDING_APPROVAL_MESSAGE,
-                        },
-                    }
-                }
-            };
+            let reply = approval_reply(&deps, &instance_id, &idem, || {
+                let key = SlotKey::new(&instance_id, &conversation_ref);
+                let decided = decide_control(
+                    deps.turn_control.approvals(),
+                    &key,
+                    &owner,
+                    &approval_id,
+                    &arguments_sha256,
+                    decision,
+                );
+                decision_reply(decided, decision)
+            })
+            .await;
             respond(&sink, &instance_id, &turn_id, &conversation_ref, &bound, reply).await;
             return;
         }

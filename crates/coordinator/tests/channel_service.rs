@@ -3102,7 +3102,7 @@ async fn approve_and_deny_controls_verify_then_answer_no_pending_approval() {
         );
     }
     assert!(deps.turn_control.snapshot().is_empty(), "no turn was admitted");
-    assert!(jwks.received_requests().await.unwrap_or_default().len() >= 1, "verified before being decided");
+    assert_eq!(jwks.received_requests().await.unwrap_or_default().len(), 1, "the JWKS is fetched once, to verify, before the decision");
 }
 
 #[tokio::test]

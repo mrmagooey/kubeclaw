@@ -1158,3 +1158,31 @@ async fn control_text_is_exempt_from_the_size_limit() {
     assert_eq!(h.reply().await.text, "Approved.");
     h.wait_end(|e| e.text == "done").await;
 }
+
+#[tokio::test]
+async fn an_expired_approval_gets_the_same_no_match_reply() {
+    let mut h = H::start_with(gated_script(), Duration::from_millis(300), true).await;
+    let req = h.go_frame(NATIVE, "c1", ConversationKind::Direct).await;
+    h.wait_end(|e| e.text == "done").await;
+    assert!(!h.pending("c1"), "the approval timed out");
+    h.say(NATIVE, "c1", "t0", &format!("/approve {ABSENT_CODE}")).await;
+    let reference = h.reply().await;
+    h.send(H::control(NATIVE, "c1", "k1", ConversationKind::Direct, Control::Approve, &req)).await;
+    let late = h.reply().await;
+    assert_eq!(coded(&late), (NO_MATCH_CODE.to_string(), NO_MATCH_MSG.to_string()));
+    assert_eq!(reply_bytes(&late), reply_bytes(&reference));
+    assert_eq!(h.sends(), 0, "a late approval runs nothing");
+}
+
+#[tokio::test]
+async fn a_successful_controls_idempotency_key_is_burned() {
+    let mut h = H::start_with(gated_script(), Duration::from_secs(60), true).await;
+    let req = h.go_frame(NATIVE, "c1", ConversationKind::Direct).await;
+    h.send(H::control(NATIVE, "c1", "K", ConversationKind::Direct, Control::Approve, &req)).await;
+    assert_eq!(h.reply().await.text, "Approved.");
+    h.wait_end(|e| e.text == "done").await;
+    // The redelivery of the same control is a duplicate, not a second (no-match) decision attempt.
+    h.send(H::control(NATIVE, "c1", "K", ConversationKind::Direct, Control::Approve, &req)).await;
+    assert_eq!(coded(&h.reply().await).0, DUPLICATE_DELIVERY_CODE);
+    assert_eq!(h.sends(), 1);
+}
