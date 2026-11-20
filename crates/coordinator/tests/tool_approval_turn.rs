@@ -14,7 +14,10 @@ use common::{
 };
 use kubeclaw_coordinator::jobs::JobResult;
 use kubeclaw_coordinator::llm::{CompletionRequest, CompletionStream, FakeLlm, StreamEvent};
-use kubeclaw_coordinator::turn::approval::{canonical_args, render_prompt, Decision, DEFAULT_APPROVAL_MAX_ARGS_BYTES};
+use kubeclaw_coordinator::turn::approval::{
+    arguments_sha256, canonical_args, render_prompt, ApprovalEvent, ApprovalState, DecideError, Decision, IdCheck, Recorded,
+    Resolution, Surface, DEFAULT_APPROVAL_MAX_ARGS_BYTES,
+};
 use kubeclaw_coordinator::turn::control::{Admission, Canceller, Entered, Owner, SlotKey, TurnControl};
 use kubeclaw_coordinator::turn::tools::{BuiltinTool, CallMeta};
 use kubeclaw_coordinator::turn::{OutboundRich, TurnKind, TURN_CANCELLED_CODE};
@@ -22,6 +25,7 @@ use kubeclaw_coordinator::{
     run_turn, CallResult, FakeCapability, FakeJobRunner, LlmProvider, McpTool, OutboundSink, RouteOutcome, TurnContext,
     TurnDeps,
 };
+use kubeclaw_proto::channel::{ApprovalRequest, ApprovalResolved};
 use kubeclaw_store::PrincipalId;
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -37,6 +41,13 @@ struct Sink {
     ends: Mutex<Vec<(String, Option<String>)>>,
     /// The typed failure codes of every `send_end`, in order.
     failures: Mutex<Vec<Vec<String>>>,
+    /// Whether the session declared `Features.approvals` (default off: prompts arrive as text).
+    approvals: std::sync::atomic::AtomicBool,
+    /// What `send_approval_request` answers.
+    request_outcome: Mutex<RouteOutcome>,
+    /// Every approval frame: `(running turn id, fresh turn id, frame)`.
+    requests: Mutex<Vec<(String, String, ApprovalRequest)>>,
+    resolved: Mutex<Vec<ApprovalResolved>>,
 }
 
 impl Sink {
@@ -46,6 +57,10 @@ impl Sink {
             outcome: Mutex::new(RouteOutcome::Delivered),
             ends: Default::default(),
             failures: Default::default(),
+            approvals: Default::default(),
+            request_outcome: Mutex::new(RouteOutcome::Delivered),
+            requests: Default::default(),
+            resolved: Default::default(),
         })
     }
     fn set_outcome(&self, o: RouteOutcome) {
@@ -83,6 +98,16 @@ impl OutboundSink for Sink {
             .unwrap()
             .push((running.into(), fresh.into(), conv.into(), text.into()));
         self.outcome.lock().unwrap().clone()
+    }
+    fn approvals_enabled(&self, _running: &str) -> bool {
+        self.approvals.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    async fn send_approval_request(&self, running: &str, fresh: &str, msg: ApprovalRequest) -> RouteOutcome {
+        self.requests.lock().unwrap().push((running.into(), fresh.into(), msg));
+        self.request_outcome.lock().unwrap().clone()
+    }
+    async fn send_approval_resolved(&self, _running: &str, msg: ApprovalResolved) {
+        self.resolved.lock().unwrap().push(msg);
     }
 }
 
@@ -914,4 +939,333 @@ async fn a_matched_background_tool_queues_exactly_one_task_row() {
         .await
         .unwrap();
     assert_eq!(tasks, 1, "exactly one task row was queued");
+}
+
+
+// ---- Stored approval rows and structured frames (docs/specs/2026-11-20-v2-structured-approvals.md 4.3) ----
+
+fn features_on(w: &W) {
+    w.sink.approvals.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Waits (bounded) for the `n`-th approval frame.
+async fn request(w: &W, n: usize) -> ApprovalRequest {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(r) = w.sink.requests.lock().unwrap().get(n - 1) {
+                return r.2.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("approval frame {n} never arrived"))
+}
+
+fn approval_id(req: &ApprovalRequest) -> uuid::Uuid {
+    uuid::Uuid::parse_str(&req.approval.as_ref().expect("frame carries the approval").id).unwrap()
+}
+
+/// Waits until the entry is published (visible to the API).
+async fn published(w: &W, id: uuid::Uuid) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while w.deps.turn_control.approvals().get(id).is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the approval was never published");
+}
+
+/// An API decision with an ack, as the user API makes it.
+fn decide_api(
+    w: &W,
+    req: &ApprovalRequest,
+    d: Decision,
+) -> (Result<(), DecideError>, tokio::sync::oneshot::Receiver<Recorded>) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let sha = req.approval.as_ref().unwrap().arguments_sha256.clone();
+    let r = w.deps.turn_control.approvals().decide_by_id(
+        approval_id(req),
+        IdCheck::Api { principal: w.alice, arguments_sha256: &sha },
+        d,
+        false,
+        Surface::Api,
+        Some(tx),
+    );
+    (r, rx)
+}
+
+/// `(state, resolution)` of every stored approval, oldest first.
+async fn rows(pool: &PgPool) -> Vec<(String, Option<String>)> {
+    sqlx::query_as("SELECT state, resolution FROM approval_request ORDER BY created_at")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// Waits (bounded) until the first stored approval has left `pending` (a cancelled turn's row is closed by its task).
+async fn settled_rows(pool: &PgPool) -> Vec<(String, Option<String>)> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let r = rows(pool).await;
+            if !r.is_empty() && r.iter().all(|(s, _)| s != "pending") {
+                return r;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the approval row stayed pending")
+}
+
+fn norm_expiry(t: &str) -> String {
+    let at = t.find("expires at ").expect("expiry line") + "expires at ".len();
+    format!("{}XX:XX:XX{}", &t[..at], &t[at + 8..])
+}
+
+#[tokio::test]
+async fn session_with_approvals_feature_gets_frame_not_text() {
+    let w = world(vec![batch(vec![call("c1", "mail__send", send_args())]), done()]).await;
+    features_on(&w);
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    let req = request(&w, 1).await;
+    let id = approval_id(&req);
+    published(&w, id).await;
+    let canon = canonical_args(&send_args());
+    assert_eq!(req.arguments_json, canon);
+    let approval = req.approval.as_ref().unwrap();
+    assert_eq!(approval.arguments_sha256, arguments_sha256(&req.arguments_json));
+    assert_eq!((approval.tool.as_str(), approval.state.as_str()), ("mail__send", "pending"));
+    let code = req.prompt_text.split("/approve ").nth(1).unwrap()[..6].to_string();
+    assert_eq!(norm_expiry(&req.prompt_text), norm_expiry(&render_prompt("mail__send", &canon, &code, chrono::Utc::now(), 60)));
+    let (running, fresh) = {
+        let g = w.sink.requests.lock().unwrap();
+        (g[0].0.clone(), g[0].1.clone())
+    };
+    assert_eq!(running, r.turn_id);
+    assert_ne!(fresh, running, "the frame rides a fresh turn id");
+    assert_eq!(decide(&w, "c1", &code, Decision::Deny), Ok(()));
+    finish(&w, r).await;
+    assert!(w.sink.prompts().is_empty(), "no text prompt is sent to a session with the feature");
+}
+
+#[tokio::test]
+async fn frame_delivery_failure_is_prompt_failed_with_no_row() {
+    let w = world(vec![batch(vec![call("c1", "mail__send", send_args())]), done()]).await;
+    features_on(&w);
+    *w.sink.request_outcome.lock().unwrap() = RouteOutcome::Dropped;
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    finish(&w, r).await;
+    assert_eq!(text_of(&w, 1, "c1"), NOT_DELIVERED);
+    assert_eq!(rows(&w.pool).await, Vec::<(String, Option<String>)>::new(), "no approval_request row");
+    assert_eq!(reasons(&approval_audit(&w.pool).await), vec!["prompt_failed"]);
+    assert!(w.sink.resolved.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn approved_turn_writes_one_row_and_one_audit_row() {
+    let w = world(vec![batch(vec![call("c1", "mail__send", send_args())]), done()]).await;
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    let (code, _) = prompt(&w, 1).await;
+    assert_eq!(decide(&w, "c1", &code, Decision::Approve), Ok(()));
+    finish(&w, r).await;
+    assert_eq!(sends(&w), 1);
+    assert_eq!(rows(&w.pool).await, vec![("approved".to_string(), Some("channel".to_string()))]);
+    let audit = approval_audit(&w.pool).await;
+    assert_eq!(reasons(&audit), vec!["approved"]);
+    assert_eq!(audit[0].5.as_deref(), Some("channel:chan-1"));
+}
+
+#[tokio::test]
+async fn api_decision_with_ack_gets_the_recorded_view() {
+    let w = world(vec![batch(vec![call("c1", "mail__send", send_args())]), done()]).await;
+    features_on(&w);
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    let req = request(&w, 1).await;
+    published(&w, approval_id(&req)).await;
+    let (res, ack) = decide_api(&w, &req, Decision::Approve);
+    assert_eq!(res, Ok(()));
+    let recorded = tokio::time::timeout(HANG, ack).await.expect("ack hung").expect("ack dropped");
+    let Recorded::Resolved(view) = recorded else { panic!("expected Resolved, got {recorded:?}") };
+    assert_eq!((view.state, view.resolution), (ApprovalState::Approved, Some(Resolution::Api)));
+    assert!(view.decided_at.is_some());
+    finish(&w, r).await;
+    assert_eq!(sends(&w), 1);
+    let audit = approval_audit(&w.pool).await;
+    assert_eq!((reasons(&audit), audit[0].5.as_deref()), (vec!["approved"], Some("api")));
+    assert_eq!(rows(&w.pool).await, vec![("approved".to_string(), Some("api".to_string()))]);
+}
+
+#[tokio::test]
+async fn operator_deny_reaches_the_model_and_is_remembered() {
+    let w = world(vec![
+        batch(vec![call("c1", "mail__send", send_args()), call("c2", "mail__send", send_args())]),
+        done(),
+    ])
+    .await;
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    let _ = prompt(&w, 1).await;
+    let id = loop {
+        if let Some(v) = w.deps.turn_control.approvals().pending_all().first() {
+            break v.id;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let admin = PrincipalId(uuid::Uuid::new_v4());
+    assert_eq!(
+        w.deps.turn_control.approvals().decide_by_id(id, IdCheck::Admin, Decision::Deny, true, Surface::Admin(admin), None),
+        Ok(())
+    );
+    finish(&w, r).await;
+    const OPERATOR: &str = "An operator declined this tool call.";
+    assert_eq!(text_of(&w, 1, "c1"), OPERATOR);
+    assert_eq!(text_of(&w, 1, "c2"), OPERATOR, "the repeat gets the same text");
+    assert_eq!(w.sink.prompts().len(), 1, "the repeat was not prompted");
+    let audit = approval_audit(&w.pool).await;
+    assert_eq!(reasons(&audit), vec!["operator_denied", "repeat_declined"]);
+    assert_eq!(audit[0].5.as_deref(), Some(format!("admin:{}", admin.0).as_str()));
+    assert_eq!(rows(&w.pool).await, vec![("denied".to_string(), Some("admin".to_string()))]);
+    assert_eq!(sends(&w), 0);
+}
+
+#[tokio::test]
+async fn decision_racing_the_deadline_records_one_outcome() {
+    // The deadline is real time here: a paused tokio clock would auto-advance past the deadline while the row task waits on
+    // Postgres. The decider spins right across the deadline, so either side may win; exactly one outcome must be recorded.
+    let timeout = Duration::from_millis(600);
+    let w = world_with(vec![batch(vec![call("c1", "mail__send", send_args())]), done()], timeout, None).await;
+    features_on(&w);
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    let req = request(&w, 1).await;
+    let id = approval_id(&req);
+    published(&w, id).await;
+    let expires = chrono::DateTime::parse_from_rfc3339(&req.approval.as_ref().unwrap().expires_at).unwrap();
+    let wait = (expires.with_timezone(&chrono::Utc) - chrono::Utc::now()).to_std().unwrap_or_default();
+    tokio::time::sleep(wait.saturating_sub(Duration::from_millis(20))).await;
+    let mut acked = None;
+    for _ in 0..200 {
+        let (res, ack) = decide_api(&w, &req, Decision::Approve);
+        match res {
+            Ok(()) => {
+                acked = Some(ack);
+                break;
+            }
+            Err(DecideError::NotFound) if w.deps.turn_control.approvals().get(id).is_none() && !r.handle.is_finished() => {}
+            Err(_) => break,
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    finish(&w, r).await;
+    let rows = rows(&w.pool).await;
+    let audit = approval_audit(&w.pool).await;
+    assert_eq!((rows.len(), audit.len()), (1, 1), "one row, one audit row: {rows:?} {audit:?}");
+    match rows[0].0.as_str() {
+        "approved" => {
+            assert_eq!(reasons(&audit), vec!["approved"]);
+            assert_eq!(sends(&w), 1);
+            assert!(matches!(acked.expect("an approval needs a decider").await, Ok(Recorded::Resolved(_))));
+        }
+        "expired" => {
+            assert_eq!((reasons(&audit), rows[0].1.as_deref()), (vec!["expired"], Some("timeout")));
+            assert_eq!(sends(&w), 0);
+        }
+        other => panic!("unexpected terminal state {other}"),
+    }
+}
+
+#[tokio::test]
+async fn expiry_records_expired_timeout() {
+    let w = world_with(
+        vec![batch(vec![call("c1", "mail__send", send_args())]), done()],
+        Duration::from_millis(200),
+        None,
+    )
+    .await;
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    finish(&w, r).await;
+    assert_eq!(rows(&w.pool).await, vec![("expired".to_string(), Some("timeout".to_string()))]);
+    let audit = approval_audit(&w.pool).await;
+    assert_eq!((reasons(&audit), audit[0].5.as_deref()), (vec!["expired"], Some("channel:chan-1")));
+}
+
+#[tokio::test]
+async fn cancel_while_pending_marks_the_row_turn_cancelled() {
+    let w = world(vec![batch(vec![call("c1", "mail__send", send_args())]), done()]).await;
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    let (code, _) = prompt(&w, 1).await;
+    let report = w.deps.turn_control.cancel_for_owner(&key("c1"), &owner(&w), Canceller::Principal(w.alice));
+    assert!(report.running);
+    finish(&w, r).await;
+    assert!(decide(&w, "c1", &code, Decision::Approve).is_err());
+    assert_eq!(settled_rows(&w.pool).await, vec![("cancelled".to_string(), Some("turn_cancelled".to_string()))]);
+    assert!(approval_audit(&w.pool).await.is_empty());
+    assert!(sends(&w) == 0);
+}
+
+#[tokio::test]
+async fn row_insert_failure_refuses_with_internal_error_and_sends_resolved_record_failed() {
+    let w = world(vec![batch(vec![call("c1", "mail__send", send_args())]), done()]).await;
+    features_on(&w);
+    sqlx::query("DROP TABLE approval_request CASCADE").execute(&w.pool).await.unwrap();
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    let req = request(&w, 1).await;
+    finish(&w, r).await;
+    assert_eq!(text_of(&w, 1, "c1"), "The approval could not be recorded, so the tool call was not run.");
+    assert_eq!(w.sink.last_failure_codes(), ["internal_error"]);
+    assert!(sends(&w) == 0);
+    assert!(approval_audit(&w.pool).await.is_empty(), "the row never existed, so there is no approval audit row");
+    let resolved = w.sink.resolved.lock().unwrap().clone();
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].approval_id, req.approval.as_ref().unwrap().id);
+    assert_eq!((resolved[0].state.as_str(), resolved[0].resolution.as_str()), ("cancelled", "record_failed"));
+    assert_eq!(resolved[0].conversation_ref, "c1");
+    assert!(w.deps.turn_control.approvals().get(approval_id(&req)).is_none());
+}
+
+#[tokio::test]
+async fn events_created_after_publish_then_resolved() {
+    let w = world(vec![batch(vec![call("c1", "mail__send", send_args())]), done()]).await;
+    let mut events = w.deps.turn_control.approvals().subscribe();
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    let created = tokio::time::timeout(HANG, events.recv()).await.expect("no event").unwrap();
+    let ApprovalEvent::Created(view) = created else { panic!("first event must be Created, got {created:?}") };
+    assert!(w.deps.turn_control.approvals().get(view.id).is_some(), "Created arrives after publish");
+    assert_eq!(view.state, ApprovalState::Pending);
+    assert!(!w.sink.prompts().is_empty(), "Created arrives after delivery");
+    let (code, _) = prompt(&w, 1).await;
+    assert_eq!(decide(&w, "c1", &code, Decision::Approve), Ok(()));
+    let resolved = tokio::time::timeout(HANG, events.recv()).await.expect("no event").unwrap();
+    let ApprovalEvent::Resolved(v) = resolved else { panic!("second event must be Resolved, got {resolved:?}") };
+    assert_eq!((v.id, v.state, v.resolution), (view.id, ApprovalState::Approved, Some(Resolution::Channel)));
+    finish(&w, r).await;
+}
+
+#[tokio::test]
+async fn frame_and_resolved_sent_only_when_the_feature_is_on() {
+    let w = world(vec![
+        batch(vec![call("c1", "mail__send", send_args())]),
+        done(),
+        batch(vec![call("c2", "mail__send", send_args())]),
+        done(),
+    ])
+    .await;
+    // Off: the text prompt, and no frames at all.
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    let (code, _) = prompt(&w, 1).await;
+    assert_eq!(decide(&w, "c1", &code, Decision::Deny), Ok(()));
+    finish(&w, r).await;
+    assert!(w.sink.requests.lock().unwrap().is_empty() && w.sink.resolved.lock().unwrap().is_empty());
+    // On: the frame instead of text, then the resolved frame.
+    features_on(&w);
+    let r = spawn_turn(&w, TurnKind::Inbound, "c2").await;
+    let req = request(&w, 1).await;
+    published(&w, approval_id(&req)).await;
+    let (res, _ack) = decide_api(&w, &req, Decision::Deny);
+    assert_eq!(res, Ok(()));
+    finish(&w, r).await;
+    assert_eq!(w.sink.prompts().len(), 1, "no second text prompt");
+    let resolved = w.sink.resolved.lock().unwrap().clone();
+    assert_eq!(resolved.len(), 1);
+    assert_eq!((resolved[0].state.as_str(), resolved[0].resolution.as_str()), ("denied", "api"));
 }

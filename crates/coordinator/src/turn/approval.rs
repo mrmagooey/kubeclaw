@@ -527,12 +527,14 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Collision;
 
-/// What `register` hands the gate. `expires_at` is for display only; expiry is tracked on the tokio clock.
+/// What `register` hands the gate. `expires_at` is for display only; expiry is tracked on the tokio clock, and `deadline` is
+/// the instant the registry itself expires the entry at (the gate waits until exactly it).
 pub struct Registered<'a> {
     pub code: String,
     pub rx: oneshot::Receiver<DecisionMsg>,
     pub guard: Guard<'a>,
     pub expires_at: DateTime<Utc>,
+    pub deadline: Instant,
 }
 
 impl ApprovalRegistry {
@@ -564,6 +566,7 @@ impl ApprovalRegistry {
         let expires_at = Utc::now() + chrono::Duration::from_std(timeout).unwrap_or_else(|_| chrono::Duration::zero());
         view.expires_at = expires_at;
         let id = view.id;
+        let deadline = Instant::now() + timeout;
         inner.by_id.insert(id, key.clone());
         inner.slots.insert(
             key.clone(),
@@ -571,7 +574,7 @@ impl ApprovalRegistry {
                 id,
                 code: code.clone(),
                 owner,
-                deadline: Instant::now() + timeout,
+                deadline,
                 view,
                 canonical_args,
                 published: false,
@@ -583,6 +586,7 @@ impl ApprovalRegistry {
             rx,
             guard: Guard { registry: self, id, code },
             expires_at,
+            deadline,
         })
     }
 
