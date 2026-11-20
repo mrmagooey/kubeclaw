@@ -4,6 +4,7 @@
 //! takes an already-resolved `TurnContext` and never sees a wire message.
 
 pub mod approval;
+pub mod approval_row;
 pub mod attachment_tools;
 pub mod context;
 pub mod control;
@@ -189,6 +190,26 @@ pub trait OutboundSink: Send + Sync {
     ) -> RouteOutcome {
         let _ = (running_turn_id, fresh_turn_id, conversation_ref, text);
         RouteOutcome::Dropped
+    }
+    /// Would `send_approval_request` reach a session that declared `Features.approvals` for this turn right now? Default `false`.
+    fn approvals_enabled(&self, running_turn_id: &str) -> bool {
+        let _ = running_turn_id;
+        false
+    }
+    /// One `ApprovalRequest` frame (spec 4.4), live only, pinned to the session `running_turn_id` arrived on. Only `Delivered`
+    /// means it reached a session; the default fails closed (`Dropped`). `fresh_turn_id` is the id the text prompt would have used.
+    async fn send_approval_request(
+        &self,
+        running_turn_id: &str,
+        fresh_turn_id: &str,
+        msg: kubeclaw_proto::channel::ApprovalRequest,
+    ) -> RouteOutcome {
+        let _ = (running_turn_id, fresh_turn_id, msg);
+        RouteOutcome::Dropped
+    }
+    /// One `ApprovalResolved` frame, live and best effort, only to a session that declared `Features.approvals`.
+    async fn send_approval_resolved(&self, running_turn_id: &str, msg: kubeclaw_proto::channel::ApprovalResolved) {
+        let _ = (running_turn_id, msg);
     }
 }
 

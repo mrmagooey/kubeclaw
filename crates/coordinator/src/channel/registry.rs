@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use kubeclaw_proto::channel::{
-    coordinator_msg::Payload as CoordinatorPayload, CoordinatorMsg, Features, OutboundChunk,
+    coordinator_msg::Payload as CoordinatorPayload, ApprovalRequest, ApprovalResolved, CoordinatorMsg, Features,
+    OutboundChunk,
     OutboundEnd, OutboundStart, Presence, Redact,
 };
 use tokio::sync::mpsc;
@@ -991,6 +992,41 @@ impl ConnectionRegistry {
         target: Option<SessionId>,
     ) -> RouteOutcome {
         self.route_live(instance_id, CoordinatorPayload::Presence(msg), target, false)
+    }
+
+    /// `ApprovalRequest` (spec 4.4): one frame, live only, never buffered or replayed. Sent only when the target session
+    /// (else the instance) declared `Features.approvals`; otherwise `Dropped`. A gone pin falls back to the current session,
+    /// like `route_start_unbuffered_to`.
+    pub fn route_approval_request_to(
+        &self,
+        instance_id: &str,
+        msg: ApprovalRequest,
+        target: Option<SessionId>,
+    ) -> RouteOutcome {
+        self.route_approval_frame(instance_id, CoordinatorPayload::ApprovalRequest(msg), target)
+    }
+
+    /// `ApprovalResolved` (spec 4.4): the same live-only routing and feature gate as `route_approval_request_to`.
+    pub fn route_approval_resolved_to(
+        &self,
+        instance_id: &str,
+        msg: ApprovalResolved,
+        target: Option<SessionId>,
+    ) -> RouteOutcome {
+        self.route_approval_frame(instance_id, CoordinatorPayload::ApprovalResolved(msg), target)
+    }
+
+    fn route_approval_frame(
+        &self,
+        instance_id: &str,
+        payload: CoordinatorPayload,
+        target: Option<SessionId>,
+    ) -> RouteOutcome {
+        match self.features_for(instance_id, target) {
+            None => RouteOutcome::UnknownInstance,
+            Some(f) if !f.approvals => RouteOutcome::Dropped,
+            Some(_) => self.route_live(instance_id, payload, target, true),
+        }
     }
 
     fn route(

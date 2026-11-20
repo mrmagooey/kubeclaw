@@ -406,6 +406,38 @@ impl OutboundSink for RegistryOutboundSink {
         let end = apply_features(end, &features);
         self.registry.route_end_unbuffered_to(&instance_id, end, parts.target)
     }
+
+    fn approvals_enabled(&self, running_turn_id: &str) -> bool {
+        self.instance_for(running_turn_id).is_some_and(|i| {
+            self.registry
+                .features_for(&i, self.target_of(running_turn_id))
+                .is_some_and(|f| f.approvals)
+        })
+    }
+
+    /// Spec 4.4: one `ApprovalRequest` frame, live only, pinned to the session the running turn arrived on. A frame has no
+    /// turn binding to set up or release, so `fresh_turn_id` is unused.
+    async fn send_approval_request(
+        &self,
+        running_turn_id: &str,
+        fresh_turn_id: &str,
+        msg: kubeclaw_proto::channel::ApprovalRequest,
+    ) -> RouteOutcome {
+        let _ = fresh_turn_id;
+        let Some(instance_id) = self.instance_for(running_turn_id) else {
+            return RouteOutcome::UnknownInstance;
+        };
+        self.registry
+            .route_approval_request_to(&instance_id, msg, self.target_of(running_turn_id))
+    }
+
+    async fn send_approval_resolved(&self, running_turn_id: &str, msg: kubeclaw_proto::channel::ApprovalResolved) {
+        let Some(instance_id) = self.instance_for(running_turn_id) else {
+            return;
+        };
+        self.registry
+            .route_approval_resolved_to(&instance_id, msg, self.target_of(running_turn_id));
+    }
 }
 
 impl RegistryOutboundSink {
@@ -1073,6 +1105,113 @@ mod tests {
                 other => panic!("unexpected {other:?}"),
             }
         }
+    }
+
+    fn approval_msg() -> kubeclaw_proto::channel::ApprovalRequest {
+        kubeclaw_proto::channel::ApprovalRequest {
+            approval: Some(kubeclaw_proto::channel::Approval {
+                id: "a-1".into(),
+                ..Default::default()
+            }),
+            arguments_json: "{}".into(),
+            prompt_text: "Approve? CODE12".into(),
+        }
+    }
+
+    fn approvals_features() -> Features {
+        Features {
+            approvals: true,
+            ..features()
+        }
+    }
+
+    #[tokio::test]
+    async fn approvals_enabled_follows_the_pinned_sessions_declared_feature() {
+        let registry = Arc::new(ConnectionRegistry::new());
+        let (tx_a, _rx_a) = mpsc::channel(8);
+        let (tx_b, _rx_b) = mpsc::channel(8);
+        // A (pinned) does not declare approvals; B (current) does.
+        let (_ta, a) = registry.attach_session("chan".into(), features(), tx_a, "h".into());
+        let (_tb, _b) = registry.attach_session("chan".into(), approvals_features(), tx_b, "h".into());
+        let sink = RegistryOutboundSink::new(registry);
+        sink.bind_turn("t", "chan");
+        sink.pin_turn("t", a);
+        assert!(!sink.approvals_enabled("t"), "the pinned session did not declare approvals");
+        sink.bind_turn("u", "chan");
+        assert!(sink.approvals_enabled("u"), "an unpinned turn reads the current session");
+        assert!(!sink.approvals_enabled("never-bound"), "an unknown turn fails closed");
+    }
+
+    #[tokio::test]
+    async fn approval_request_is_not_sent_to_a_session_without_the_feature() {
+        let registry = Arc::new(ConnectionRegistry::new());
+        let (tx, mut rx) = mpsc::channel(8);
+        registry.attach("chan".into(), features(), tx, "h".into());
+        let sink = RegistryOutboundSink::new(registry);
+        sink.bind_turn("t", "chan");
+        assert_eq!(
+            sink.send_approval_request("t", "fresh", approval_msg()).await,
+            RouteOutcome::Dropped
+        );
+        sink.send_approval_resolved("t", kubeclaw_proto::channel::ApprovalResolved::default()).await;
+        assert!(rx.try_recv().is_err(), "no frame was sent");
+    }
+
+    #[tokio::test]
+    async fn approval_request_is_delivered_unbuffered_to_the_pinned_session() {
+        let registry = Arc::new(ConnectionRegistry::new());
+        let (tx_a, mut rx_a) = mpsc::channel(8);
+        let (tx_b, mut rx_b) = mpsc::channel(8);
+        let (ta, a) = registry.attach_session("chan".into(), approvals_features(), tx_a, "h".into());
+        let (tb, _b) = registry.attach_session("chan".into(), approvals_features(), tx_b, "h".into());
+        let sink = RegistryOutboundSink::new(registry.clone());
+        sink.bind_turn("t", "chan");
+        sink.pin_turn("t", a);
+        assert_eq!(
+            sink.send_approval_request("t", "fresh", approval_msg()).await,
+            RouteOutcome::Delivered
+        );
+        match rx_a.try_recv().unwrap().unwrap().payload {
+            Some(CoordinatorPayload::ApprovalRequest(r)) => assert_eq!(r.prompt_text, "Approve? CODE12"),
+            other => panic!("{other:?}"),
+        }
+        assert!(rx_a.try_recv().is_err(), "exactly one frame, no Start/End pair");
+        assert!(rx_b.try_recv().is_err(), "the other session got nothing");
+        // Unbuffered: with the instance gone the frame is not queued for a reconnect.
+        registry.disconnect("chan", &ta);
+        registry.disconnect("chan", &tb);
+        assert_ne!(
+            sink.send_approval_request("t", "fresh2", approval_msg()).await,
+            RouteOutcome::Delivered
+        );
+        let (tx_c, mut rx_c) = mpsc::channel(8);
+        registry.attach("chan".into(), approvals_features(), tx_c, "h".into());
+        assert!(rx_c.try_recv().is_err(), "nothing replayed after a reconnect");
+    }
+
+    #[tokio::test]
+    async fn approval_resolved_is_live_only() {
+        let registry = Arc::new(ConnectionRegistry::new());
+        let (tx, mut rx) = mpsc::channel(8);
+        let (token, _s) = registry.attach_session("chan".into(), approvals_features(), tx, "h".into());
+        let sink = RegistryOutboundSink::new(registry.clone());
+        sink.bind_turn("t", "chan");
+        let resolved = kubeclaw_proto::channel::ApprovalResolved {
+            approval_id: "a-1".into(),
+            state: "approved".into(),
+            resolution: "api".into(),
+            conversation_ref: "conv".into(),
+        };
+        sink.send_approval_resolved("t", resolved.clone()).await;
+        match rx.try_recv().unwrap().unwrap().payload {
+            Some(CoordinatorPayload::ApprovalResolved(r)) => assert_eq!(r, resolved),
+            other => panic!("{other:?}"),
+        }
+        registry.disconnect("chan", &token);
+        sink.send_approval_resolved("t", resolved).await;
+        let (tx2, mut rx2) = mpsc::channel(8);
+        registry.attach("chan".into(), approvals_features(), tx2, "h".into());
+        assert!(rx2.try_recv().is_err(), "a missed ApprovalResolved is never replayed");
     }
 
     #[tokio::test]

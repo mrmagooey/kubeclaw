@@ -8,6 +8,8 @@ version.workspace = true
 # Test doubles that must never exist in a shipped binary (`FakeTokenReviewer`, which can trust an UNVERIFIED token).
 # Off by default; the integration suites get it through the self dev-dependency below.
 test-fakes = []
+# Hooks that let tests slow a step down (`approval_row::set_test_insert_delay`); never on in a shipped binary. The self dev-dependency enables it.
+test-hooks = []
 
 [dependencies]
 kubeclaw-proto = { path = "../proto" }
@@ -113,7 +115,7 @@ unicode-normalization = "0.1"
 
 [dev-dependencies]
 # Enables `test-fakes` for tests/*.rs (they link the library without cfg(test)).
-kubeclaw-coordinator = { path = ".", features = ["test-fakes"] }
+kubeclaw-coordinator = { path = ".", features = ["test-fakes", "test-hooks"] }
 # tests/capability_health.rs drives the prober loop on a paused clock (tokio::time::pause).
 tokio = { workspace = true, features = ["test-util"] }
 # graceful_shutdown.rs integration test: send SIGTERM to the spawned binary.
