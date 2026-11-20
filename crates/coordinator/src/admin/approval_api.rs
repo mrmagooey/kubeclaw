@@ -36,9 +36,10 @@ pub const KEEPALIVE: Duration = Duration::from_secs(15);
 pub const MAX_STREAMS: usize = 64;
 /// Event streams open at once for one principal.
 pub const MAX_STREAMS_PER_PRINCIPAL: usize = 4;
-/// How long a stored `pending` row with no registry entry must stay that way before it is closed: a decision that has just
-/// removed its entry is still being written by the row task.
-const STALE_REPAIR_GRACE: Duration = Duration::from_secs(5);
+/// A stored `pending` row with no registry entry is stale only once its `expires_at` is this far past. The gate resolves an
+/// approval within seconds of its deadline (and a decision's row write follows its entry's removal within moments), and the
+/// coordinator is a single replica, so nothing else can still be about to resolve a row that old.
+const STALE_AFTER_EXPIRY: Duration = Duration::from_secs(30);
 
 /// The list, get and decision routes (inside the listener's request timeout).
 pub fn routes() -> Router<Arc<AdminState>> {
@@ -151,32 +152,21 @@ fn to_json(view: &ApprovalView) -> Value {
     serde_json::to_value(view).unwrap_or(Value::Null)
 }
 
-/// The stored row as an approval object. A `pending` row with no registry entry is stale (the write that would have moved it
-/// failed, or the turn is gone): it reads as `cancelled` / `record_failed`, and a best-effort update closes it.
-fn row_view(state: &AdminState, row: &ApprovalRow) -> ApprovalView {
+/// The stored row as an approval object. A `pending` row that is neither registered nor within `STALE_AFTER_EXPIRY` of its
+/// deadline is stale (the write that would have moved it failed): it is closed with one conditional update and reads as
+/// `cancelled` / `record_failed`. Any other row reads exactly as stored.
+async fn row_view(state: &AdminState, row: &ApprovalRow) -> ApprovalView {
     let mut view = ApprovalView::from(row);
-    if view.state == ApprovalState::Pending && !state.turns.approvals().registered(row.id) {
+    let stale_since = chrono::Utc::now() - chrono::Duration::from_std(STALE_AFTER_EXPIRY).unwrap_or_default();
+    if view.state == ApprovalState::Pending && row.expires_at < stale_since && !state.turns.approvals().registered(row.id) {
+        if let Err(e) = approval_request::resolve_stale(&state.pool, row.id, STALE_AFTER_EXPIRY).await {
+            tracing::warn!(approval_id = %row.id, error = %e, "closing a stale approval row failed");
+        }
         view.state = ApprovalState::Cancelled;
         view.resolution = Some(Resolution::RecordFailed);
         view.decided_at = Some(chrono::Utc::now());
-        spawn_stale_repair(state, row.id);
     }
     view
-}
-
-/// Closes a stale row after a grace period, if it is still stale then (the conditional update leaves anything already
-/// resolved alone).
-fn spawn_stale_repair(state: &AdminState, id: Uuid) {
-    let (pool, turns) = (state.pool.clone(), state.turns.clone());
-    tokio::spawn(async move {
-        tokio::time::sleep(STALE_REPAIR_GRACE).await;
-        if turns.approvals().registered(id) {
-            return;
-        }
-        if let Err(e) = approval_request::resolve_row(&pool, id, "cancelled", "record_failed").await {
-            tracing::warn!(approval_id = %id, error = %e, "closing a stale approval row failed");
-        }
-    });
 }
 
 const STATES: [&str; 5] = ["pending", "approved", "denied", "expired", "cancelled"];
@@ -221,7 +211,11 @@ async fn list_route(
         .await
         .map_err(internal)?;
     let page = Page::from_probe(rows, page.limit, |r| ts_id_key(r.created_at, r.id));
-    Ok(Json(page.map(|r| to_json(&row_view(&state, &r)))))
+    let mut items = Vec::with_capacity(page.items.len());
+    for r in &page.items {
+        items.push(to_json(&row_view(&state, r).await));
+    }
+    Ok(Json(Page { items, next_cursor: page.next_cursor }))
 }
 
 /// `GET /v1/approvals/:id`: the object, with `arguments` while pending.
@@ -233,16 +227,16 @@ async fn get_route(
     let principal = approver(&state, &headers).await?;
     let id = parse_id(&id)?;
     if let Some((view, canonical)) = state.turns.approvals().get(id) {
-        if view.principal != principal {
-            return Err(not_found());
+        if view.principal == principal {
+            let mut v = to_json(&view);
+            // The canonical string is the digested JSON text; a value that somehow is not JSON is returned as the string.
+            v["arguments"] = serde_json::from_str(&canonical).unwrap_or(Value::String(canonical));
+            return Ok(Json(v));
         }
-        let mut v = to_json(&view);
-        // The canonical string is the digested JSON text; a value that somehow is not JSON is returned as the string.
-        v["arguments"] = serde_json::from_str(&canonical).unwrap_or(Value::String(canonical));
-        return Ok(Json(v));
     }
+    // Foreign and missing ids do the same work (a stored-row lookup) before the same 404.
     match approval_request::get(&state.pool, id).await.map_err(internal)? {
-        Some(row) if row.principal == principal.0 => Ok(Json(to_json(&row_view(&state, &row)))),
+        Some(row) if row.principal == principal.0 => Ok(Json(to_json(&row_view(&state, &row).await))),
         _ => Err(not_found()),
     }
 }
@@ -300,13 +294,11 @@ async fn decision_route(
         Err(DecideError::NotPending(s)) => return Err(not_pending(s)),
         Err(DecideError::NotFound) => {
             // The registry no longer holds it (the gate took it at the deadline, or it never was published). The caller's
-            // own stored row says what became of it; anything else is indistinguishable from a missing id.
+            // own stored row says what became of it (a decision still being written reads `pending`); anything else is
+            // indistinguishable from a missing id.
             let row = approval_request::get(&state.pool, id).await.map_err(internal)?;
             return Err(match row {
-                Some(row) if row.principal == principal.0 => match row_view(&state, &row).state {
-                    ApprovalState::Pending => not_found(),
-                    s => not_pending(s),
-                },
+                Some(row) if row.principal == principal.0 => not_pending(row_view(&state, &row).await.state),
                 _ => not_found(),
             });
         }
@@ -314,7 +306,8 @@ async fn decision_route(
     match tokio::time::timeout(state.approval_ack_wait, acked).await {
         Ok(Ok(Recorded::Resolved(view))) => Ok(Json(to_json(&view)).into_response()),
         Ok(Ok(Recorded::NotPending(s))) => Err(not_pending(s)),
-        // The sender is dropped when the turn is cancelled or the row task panics: the call will not run.
+        // The acknowledgement sender was dropped unanswered: the turn was cancelled or the row task panicked. Either way the
+        // call will not run.
         Ok(Err(_)) => Err(not_pending(ApprovalState::Cancelled)),
         Err(_) => {
             // No acknowledgement yet: the decision is delivered and being recorded. Report the stored object as it is.

@@ -232,3 +232,32 @@ async fn prune_deletes_only_old_resolved_rows() {
     assert!(ar::get(&pool, ids[1]).await.unwrap().is_some());
     assert!(ar::get(&pool, ids[2]).await.unwrap().is_some(), "a pending row survives however old");
 }
+
+#[tokio::test]
+async fn resolve_stale_only_closes_old_pending_rows() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let u = user(&pool, "alice").await;
+    let age = std::time::Duration::from_secs(30);
+    let recent = new_approval(u, "mail__send");
+    ar::insert(&pool, &recent).await.unwrap();
+    sqlx::query("UPDATE approval_request SET expires_at = now() - interval '10 seconds' WHERE id = $1")
+        .bind(recent.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(!ar::resolve_stale(&pool, recent.id, age).await.unwrap(), "a recently expired row is left alone");
+    assert_eq!(ar::get(&pool, recent.id).await.unwrap().unwrap().state, "pending");
+
+    let old = new_approval(u, "mail__send");
+    ar::insert(&pool, &old).await.unwrap();
+    sqlx::query("UPDATE approval_request SET expires_at = now() - interval '60 seconds' WHERE id = $1")
+        .bind(old.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(ar::resolve_stale(&pool, old.id, age).await.unwrap());
+    let row = ar::get(&pool, old.id).await.unwrap().unwrap();
+    assert_eq!((row.state.as_str(), row.resolution.as_deref()), ("cancelled", Some("record_failed")));
+    assert!(row.decided_at.is_some());
+    assert!(!ar::resolve_stale(&pool, old.id, age).await.unwrap(), "already resolved");
+}

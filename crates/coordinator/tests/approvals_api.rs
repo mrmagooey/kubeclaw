@@ -749,6 +749,12 @@ async fn stale_pending_row_is_reported_cancelled_record_failed() {
     )
     .await
     .unwrap();
+    // Its deadline passed long ago and nothing registered holds it.
+    sqlx::query("UPDATE approval_request SET expires_at = now() - interval '60 seconds' WHERE id = $1")
+        .bind(id)
+        .execute(&w.pool)
+        .await
+        .unwrap();
     let (_, pending) = get(&w, "/v1/approvals?state=pending").await;
     assert!(pending["items"].as_array().unwrap().is_empty(), "nothing live is pending");
     let (_, all) = get(&w, "/v1/approvals").await;
@@ -758,7 +764,7 @@ async fn stale_pending_row_is_reported_cancelled_record_failed() {
     assert!(one.get("arguments").is_none());
     let (status, v) = decide(&w, id, "approve", &"0".repeat(64)).await;
     assert_eq!((status, v["code"].as_str(), v["state"].as_str()), (409, Some("not_pending"), Some("cancelled")));
-    // The best-effort repair closes the stored row once its grace has passed.
+    // The read closed the stored row itself.
     assert_eq!(settled_rows(&w.pool).await, vec![("cancelled".to_string(), Some("record_failed".to_string()))]);
 }
 
@@ -797,4 +803,65 @@ async fn list_pages_newest_first_with_a_cursor() {
     let (_, p2) = get(&w, &format!("/v1/approvals?state=denied&limit=2&cursor={cursor}")).await;
     assert_eq!(p2["items"][0]["id"], ids[0]);
     assert!(p2["next_cursor"].is_null());
+}
+
+#[tokio::test]
+async fn a_just_decided_approval_is_never_reported_stale() {
+    let w = world(vec![batch("c1"), done()]).await;
+    let (r, id, sha) = start(&w, "c1").await;
+    // The decision removes the registry entry, but the row write is held back.
+    set_test_resolve_delay(Some((id, Duration::from_millis(1500))));
+    let (res, _ack) = {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let res = w.deps.turn_control.approvals().decide_by_id(
+            id,
+            kubeclaw_coordinator::turn::approval::IdCheck::Api { principal: w.alice, arguments_sha256: &sha },
+            kubeclaw_coordinator::turn::approval::Decision::Approve,
+            false,
+            kubeclaw_coordinator::turn::approval::Surface::Api,
+            Some(tx),
+        );
+        (res, rx)
+    };
+    assert_eq!(res, Ok(()));
+    assert!(!w.deps.turn_control.approvals().registered(id));
+    assert_eq!(rows(&w.pool).await, vec![("pending".to_string(), None)]);
+    let (status, one) = get(&w, &format!("/v1/approvals/{id}")).await;
+    assert_eq!((status, one["state"].as_str()), (200, Some("pending")));
+    let (_, all) = get(&w, "/v1/approvals").await;
+    assert_eq!(all["items"][0]["state"], "pending");
+    let (status, v) = decide(&w, id, "approve", &sha).await;
+    assert_eq!((status, v["code"].as_str(), v["state"].as_str()), (409, Some("not_pending"), Some("pending")));
+    finish(&w, r).await;
+    set_test_resolve_delay(None);
+    assert_eq!(settled_rows(&w.pool).await, vec![("approved".to_string(), Some("api".to_string()))]);
+}
+
+#[tokio::test]
+async fn stream_closes_when_the_key_loses_its_approvals_flag() {
+    let w = world_with(vec![], Duration::from_secs(60), |s| s.with_approval_keepalive(Duration::from_millis(200))).await;
+    let (_, approvals_key) = mint_key(&w, "ci", true).await;
+    let mut sse = Sse::open(&w, &approvals_key).await.expect("stream opens");
+    assert_eq!(sse.event().await.0, "snapshot");
+    sqlx::query("UPDATE admin_api_key SET approvals = false").execute(&w.pool).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while sse.frame().await.is_some() {}
+    })
+    .await
+    .expect("the stream outlived its approvals flag");
+}
+
+#[tokio::test]
+async fn the_stream_is_exempt_from_the_request_timeout() {
+    let w = world_with(vec![], Duration::from_secs(60), |s| {
+        s.with_request_timeout(Duration::from_secs(1)).with_approval_keepalive(Duration::from_millis(300))
+    })
+    .await;
+    let mut sse = Sse::open(&w, &w.token).await.expect("stream opens");
+    assert_eq!(sse.event().await.0, "snapshot");
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_millis(1700) {
+        let f = sse.frame().await.expect("the stream was cut by the request timeout");
+        assert!(f.starts_with(':'), "{f:?}");
+    }
 }

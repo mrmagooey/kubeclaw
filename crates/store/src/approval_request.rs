@@ -133,6 +133,20 @@ pub async fn resolve_row(pool: &PgPool, id: Uuid, state: &str, resolution: &str)
     Ok(r.rows_affected() > 0)
 }
 
+/// Closes a stale row: `pending` and more than `older_than` past its `expires_at` (nothing resolves such a row any more).
+/// One conditional update; returns whether this call closed it.
+pub async fn resolve_stale(pool: &PgPool, id: Uuid, older_than: Duration) -> anyhow::Result<bool> {
+    let r = sqlx::query(
+        "UPDATE approval_request SET state = 'cancelled', resolution = 'record_failed', decided_at = now() \
+         WHERE id = $1 AND state = 'pending' AND expires_at < now() - $2",
+    )
+    .bind(id)
+    .bind(older_than)
+    .execute(pool)
+    .await?;
+    Ok(r.rows_affected() > 0)
+}
+
 pub async fn get(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<ApprovalRow>> {
     Ok(sqlx::query_as(&format!(
         r#"SELECT {COLUMNS} FROM approval_request a LEFT JOIN "user" u ON u.id = a.principal WHERE a.id = $1"#
