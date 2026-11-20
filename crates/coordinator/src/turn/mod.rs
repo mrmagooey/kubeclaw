@@ -763,7 +763,7 @@ async fn approval_gate(
     source: &ToolSource,
     profile_requires_approval: bool,
 ) -> Option<(failure::FailureCode, serde_json::Value)> {
-    use approval::{Decision, Refusal};
+    use approval::Refusal;
     let canon = approval::canonical_args(arguments);
     // Spec 4.2: a statically gated tool keeps one decision per tool; an ask-only call is decided per exact arguments.
     let key = if statically_gated {
@@ -799,16 +799,17 @@ async fn approval_gate(
         log_refusal(reason);
     };
     let key = &key;
-    let refuse = |r: Refusal| async move {
-        note_refusal(r.reason()).await;
-        approvals.record(key, r);
-        Some((failure::from_approval_refusal(r), error_result(r.text())))
-    };
     // A refusal of an approval that has a row: the row task already wrote its audit row in the resolution transaction.
     let refuse_resolved = |r: Refusal| {
         log_refusal(r.reason());
         approvals.record(key, r);
         Some((failure::from_approval_refusal(r), error_result(r.text())))
+    };
+    let refuse = |r: Refusal| async move {
+        if let Err(e) = audit(r.reason()).await {
+            tracing::error!(error = ?e, turn_id = %ctx.turn_id.0, tool = %name, "recording an approval refusal failed");
+        }
+        refuse_resolved(r)
     };
 
     if let Some(text) = approvals.recorded(key) {
@@ -893,22 +894,16 @@ async fn approval_gate(
     // A closed channel (the task died during the insert) is an insert failure too.
     if !matches!(inserted.await, Ok(Ok(()))) {
         registry.take(id);
-        if feature {
-            deps.outbound
-                .send_approval_resolved(
-                    &ctx.turn_id.0,
-                    kubeclaw_proto::channel::ApprovalResolved {
-                        approval_id: id.to_string(),
-                        state: approval::ApprovalState::Cancelled.as_str().to_string(),
-                        resolution: approval::Resolution::RecordFailed.as_str().to_string(),
-                        conversation_ref: ctx.conversation_ref.clone(),
-                    },
-                )
-                .await;
-        }
-        // A decision that arrived meanwhile is overridden: its ack learns the approval was cancelled.
+        let mut failed = view.clone();
+        failed.state = approval::ApprovalState::Cancelled;
+        failed.resolution = Some(approval::Resolution::RecordFailed);
+        failed.decided_at = Some(chrono::Utc::now());
+        // A decision that arrived meanwhile is overridden: its ack reports the cancelled / `record_failed` approval (spec 4.3).
         if let Ok(Some(ack)) = rx.try_recv().map(|m| m.ack) {
-            let _ = ack.send(approval::Recorded::NotPending(approval::ApprovalState::Cancelled));
+            let _ = ack.send(approval::Recorded::Resolved(failed.clone()));
+        }
+        if feature {
+            deps.outbound.send_approval_resolved(&ctx.turn_id.0, resolved_frame(&failed)).await;
         }
         // The row never existed, so there is no approval audit row; this is an internal failure, not a refusal.
         tracing::error!(turn_id = %ctx.turn_id.0, tool = %name, reason = "record_failed", "tool approval could not be recorded");
@@ -936,53 +931,16 @@ async fn approval_gate(
         Woke::Deadline => None,
     };
 
-    // Step 6: send the resolution to the row task and await its result.
-    struct Outcome {
-        state: approval::ApprovalState,
-        resolution: approval::Resolution,
-        audit_reason: &'static str,
-        via: String,
-        refusal: Option<Refusal>,
-    }
+    // Step 6: send the resolution to the row task and await its result. The task announces `Resolved` and answers the ack
+    // itself, so a turn dropped from here on cannot lose either.
     let (outcome, ack) = match msg {
-        Some(m) => {
-            let via = m.surface.via(&ctx.channel_instance);
-            let o = match (m.decision, m.operator) {
-                (Decision::Approve, _) => Outcome {
-                    state: approval::ApprovalState::Approved,
-                    resolution: m.surface.resolution(),
-                    audit_reason: "approved",
-                    via,
-                    refusal: None,
-                },
-                (Decision::Deny, false) => Outcome {
-                    state: approval::ApprovalState::Denied,
-                    resolution: m.surface.resolution(),
-                    audit_reason: Refusal::Declined.reason(),
-                    via,
-                    refusal: Some(Refusal::Declined),
-                },
-                (Decision::Deny, true) => Outcome {
-                    state: approval::ApprovalState::Denied,
-                    resolution: approval::Resolution::Admin,
-                    audit_reason: Refusal::OperatorDenied.reason(),
-                    via,
-                    refusal: Some(Refusal::OperatorDenied),
-                },
-            };
-            (o, m.ack)
-        }
-        None => (
-            Outcome {
-                state: approval::ApprovalState::Expired,
-                resolution: approval::Resolution::Timeout,
-                audit_reason: Refusal::Expired.reason(),
-                via: approval::Surface::Channel.via(&ctx.channel_instance),
-                refusal: Some(Refusal::Expired),
-            },
-            None,
-        ),
+        Some(mut m) => (outcome_of(Some(&m), &ctx.channel_instance), m.ack.take()),
+        None => (outcome_of(None, &ctx.channel_instance), None),
     };
+    let mut resolved_view = view;
+    resolved_view.state = outcome.state;
+    resolved_view.resolution = Some(outcome.resolution);
+    resolved_view.decided_at = Some(chrono::Utc::now());
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let sent = resolve
         .send(approval_row::RowResolution {
@@ -990,36 +948,22 @@ async fn approval_gate(
             resolution: outcome.resolution,
             audit_reason: outcome.audit_reason,
             via: outcome.via,
+            view: resolved_view.clone(),
+            ack,
             done: done_tx,
         })
         .is_ok();
     // A dropped sender (the row task died while writing) means the resolution did not commit.
     let committed = sent && done_rx.await.unwrap_or(false);
 
-    // Step 7: announce the outcome, then answer the decider.
-    let (state, resolution) = match (outcome.state, committed) {
-        (approval::ApprovalState::Approved, false) => (approval::ApprovalState::Cancelled, approval::Resolution::RecordFailed),
-        (s, _) => (s, outcome.resolution),
-    };
-    view.state = state;
-    view.resolution = Some(resolution);
-    view.decided_at = Some(chrono::Utc::now());
-    registry.emit(approval::ApprovalEvent::Resolved(view.clone()));
+    // Step 7: the frame is live best effort; a turn cancelled after the decision committed sends none (accepted limit).
     if feature {
-        deps.outbound
-            .send_approval_resolved(
-                &ctx.turn_id.0,
-                kubeclaw_proto::channel::ApprovalResolved {
-                    approval_id: id.to_string(),
-                    state: state.as_str().to_string(),
-                    resolution: resolution.as_str().to_string(),
-                    conversation_ref: ctx.conversation_ref.clone(),
-                },
-            )
-            .await;
-    }
-    if let Some(ack) = ack {
-        let _ = ack.send(approval::Recorded::Resolved(view));
+        let mut shown = resolved_view;
+        if outcome.state == approval::ApprovalState::Approved && !committed {
+            shown.state = approval::ApprovalState::Cancelled;
+            shown.resolution = Some(approval::Resolution::RecordFailed);
+        }
+        deps.outbound.send_approval_resolved(&ctx.turn_id.0, resolved_frame(&shown)).await;
     }
     match outcome.refusal {
         None if committed => {
@@ -1031,6 +975,61 @@ async fn approval_gate(
             Some((failure::FailureCode::InternalError, error_result(approval::RECORD_FAILED_TEXT)))
         }
         Some(r) => refuse_resolved(r),
+    }
+}
+
+/// How a gate's wait ended, as the row task records it.
+#[derive(Debug, PartialEq, Eq)]
+struct Outcome {
+    state: approval::ApprovalState,
+    resolution: approval::Resolution,
+    audit_reason: &'static str,
+    via: String,
+    /// `None` only for an approval.
+    refusal: Option<approval::Refusal>,
+}
+
+/// Maps the decision that ended a wait (`None`: the deadline, or an entry a decider expired away) to what is recorded.
+fn outcome_of(msg: Option<&approval::DecisionMsg>, channel_instance: &str) -> Outcome {
+    use approval::{ApprovalState, Decision, Refusal, Resolution, Surface};
+    let Some(m) = msg else {
+        return Outcome {
+            state: ApprovalState::Expired,
+            resolution: Resolution::Timeout,
+            audit_reason: Refusal::Expired.reason(),
+            via: Surface::Channel.via(channel_instance),
+            refusal: Some(Refusal::Expired),
+        };
+    };
+    let via = m.surface.via(channel_instance);
+    match (m.decision, m.operator) {
+        (Decision::Approve, _) => {
+            Outcome { state: ApprovalState::Approved, resolution: m.surface.resolution(), audit_reason: "approved", via, refusal: None }
+        }
+        (Decision::Deny, false) => Outcome {
+            state: ApprovalState::Denied,
+            resolution: m.surface.resolution(),
+            audit_reason: Refusal::Declined.reason(),
+            via,
+            refusal: Some(Refusal::Declined),
+        },
+        (Decision::Deny, true) => Outcome {
+            state: ApprovalState::Denied,
+            resolution: Resolution::Admin,
+            audit_reason: Refusal::OperatorDenied.reason(),
+            via,
+            refusal: Some(Refusal::OperatorDenied),
+        },
+    }
+}
+
+/// The `ApprovalResolved` frame for a resolved view.
+fn resolved_frame(v: &approval::ApprovalView) -> kubeclaw_proto::channel::ApprovalResolved {
+    kubeclaw_proto::channel::ApprovalResolved {
+        approval_id: v.id.to_string(),
+        state: v.state.as_str().to_string(),
+        resolution: v.resolution.map(|r| r.as_str().to_string()).unwrap_or_default(),
+        conversation_ref: v.conversation_ref.clone(),
     }
 }
 
@@ -5411,6 +5410,57 @@ mod ending_outcome_tests {
 
 #[cfg(test)]
 mod tests {
+
+    fn msg(decision: approval::Decision, operator: bool, surface: approval::Surface) -> approval::DecisionMsg {
+        approval::DecisionMsg { decision, operator, surface, ack: None }
+    }
+
+    #[test]
+    fn outcome_of_maps_every_way_a_wait_ends() {
+        use approval::{ApprovalState as S, Decision as D, Refusal as R, Resolution as Res, Surface};
+        let o = |m: Option<approval::DecisionMsg>| outcome_of(m.as_ref(), "chan-1");
+        let got = o(Some(msg(D::Approve, false, Surface::Channel)));
+        assert_eq!(
+            got,
+            Outcome { state: S::Approved, resolution: Res::Channel, audit_reason: "approved", via: "channel:chan-1".into(), refusal: None }
+        );
+        let got = o(Some(msg(D::Approve, false, Surface::Api)));
+        assert_eq!((got.resolution, got.via.as_str()), (Res::Api, "api"));
+        let got = o(Some(msg(D::Deny, false, Surface::Channel)));
+        assert_eq!(
+            got,
+            Outcome {
+                state: S::Denied,
+                resolution: Res::Channel,
+                audit_reason: "declined",
+                via: "channel:chan-1".into(),
+                refusal: Some(R::Declined)
+            }
+        );
+        let admin = kubeclaw_store::PrincipalId(uuid::Uuid::from_u128(7));
+        let got = o(Some(msg(D::Deny, true, Surface::Admin(admin))));
+        assert_eq!(
+            got,
+            Outcome {
+                state: S::Denied,
+                resolution: Res::Admin,
+                audit_reason: "operator_denied",
+                via: format!("admin:{}", admin.0),
+                refusal: Some(R::OperatorDenied)
+            }
+        );
+        let got = o(None);
+        assert_eq!(
+            got,
+            Outcome {
+                state: S::Expired,
+                resolution: Res::Timeout,
+                audit_reason: "expired",
+                via: "channel:chan-1".into(),
+                refusal: Some(R::Expired)
+            }
+        );
+    }
 
     fn out_ref(name: &str, sha: &str) -> AttachmentRef {
         AttachmentRef { uri: format!("blob:sha256:{sha}"), name: name.into(), mime: "text/plain".into(), size: 9, sha256: sha.into() }

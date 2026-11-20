@@ -62,6 +62,7 @@ fn fixture() -> Fixture {
 }
 
 fn resolution(
+    base: &ApprovalView,
     state: ApprovalState,
     resolution: Resolution,
     audit_reason: &'static str,
@@ -74,6 +75,8 @@ fn resolution(
             resolution,
             audit_reason,
             via: via.to_string(),
+            view: ApprovalView { state, resolution: Some(resolution), decided_at: Some(Utc::now()), ..base.clone() },
+            ack: None,
             done,
         },
         rx,
@@ -98,7 +101,7 @@ async fn approve_records_row_and_audit_together() {
     let tc = Arc::new(TurnControl::default());
     let t = spawn_row_task(pool.clone(), f.new, f.view.clone(), TOOL.into(), tc);
     t.inserted.await.unwrap().unwrap();
-    let (r, done) = resolution(ApprovalState::Approved, Resolution::Api, "approved", "api");
+    let (r, done) = resolution(&f.view, ApprovalState::Approved, Resolution::Api, "approved", "api");
     t.resolve.send(r).ok().unwrap();
     assert!(done.await.unwrap());
     let got = row(&pool, f.view.id).await;
@@ -126,7 +129,7 @@ async fn deny_expire_and_cancel_states_and_resolutions() {
         let tc = Arc::new(TurnControl::default());
         let t = spawn_row_task(pool.clone(), f.new, f.view.clone(), TOOL.into(), tc);
         t.inserted.await.unwrap().unwrap();
-        let (r, done) = resolution(state, res, reason, "x");
+        let (r, done) = resolution(&f.view, state, res, reason, "x");
         t.resolve.send(r).ok().unwrap();
         assert!(done.await.unwrap(), "{reason}");
         let got = row(&pool, f.view.id).await;
@@ -220,11 +223,63 @@ async fn approved_record_failure_marks_record_failed() {
     let t = spawn_row_task(pool.clone(), f.new, f.view.clone(), TOOL.into(), tc);
     t.inserted.await.unwrap().unwrap();
     break_audit(&pool).await;
-    let (r, done) = resolution(ApprovalState::Approved, Resolution::Api, "approved", "api");
+    let (r, done) = resolution(&f.view, ApprovalState::Approved, Resolution::Api, "approved", "api");
     t.resolve.send(r).ok().unwrap();
     assert!(!done.await.unwrap());
     let got = row(&pool, f.view.id).await;
     assert_eq!((got.state.as_str(), got.resolution.as_deref()), ("cancelled", Some("record_failed")));
+}
+
+/// A resolution carrying an ack; the `done` receiver is dropped at once, as a cancelled turn would.
+fn resolution_with_ack(
+    base: &ApprovalView,
+    state: ApprovalState,
+    res: Resolution,
+) -> (RowResolution, oneshot::Receiver<kubeclaw_coordinator::turn::approval::Recorded>) {
+    let (mut r, _done_rx) = resolution(base, state, res, "approved", "api");
+    let (ack, ack_rx) = oneshot::channel();
+    r.ack = Some(ack);
+    (r, ack_rx)
+}
+
+#[tokio::test]
+async fn the_row_task_announces_and_acks_even_if_the_gate_is_gone() {
+    use kubeclaw_coordinator::turn::approval::Recorded;
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let f = fixture();
+    let tc = Arc::new(TurnControl::default());
+    let mut events = tc.approvals().subscribe();
+    let t = spawn_row_task(pool.clone(), f.new, f.view.clone(), TOOL.into(), tc);
+    t.inserted.await.unwrap().unwrap();
+    let (r, ack) = resolution_with_ack(&f.view, ApprovalState::Approved, Resolution::Api);
+    t.resolve.send(r).ok().unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(30), ack).await.expect("ack hung").expect("ack dropped");
+    let Recorded::Resolved(v) = got else { panic!("expected Resolved") };
+    assert_eq!((v.state, v.resolution), (ApprovalState::Approved, Some(Resolution::Api)));
+    let ev = tokio::time::timeout(Duration::from_secs(30), events.recv()).await.expect("no event").unwrap();
+    let ApprovalEvent::Resolved(v) = ev else { panic!("expected Resolved event") };
+    assert_eq!(v.state, ApprovalState::Approved);
+    assert!(events.try_recv().is_err(), "exactly one Resolved event");
+}
+
+#[tokio::test]
+async fn an_uncommitted_approval_is_announced_and_acked_as_record_failed() {
+    use kubeclaw_coordinator::turn::approval::Recorded;
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let f = fixture();
+    let tc = Arc::new(TurnControl::default());
+    let mut events = tc.approvals().subscribe();
+    let t = spawn_row_task(pool.clone(), f.new, f.view.clone(), TOOL.into(), tc);
+    t.inserted.await.unwrap().unwrap();
+    break_audit(&pool).await;
+    let (r, ack) = resolution_with_ack(&f.view, ApprovalState::Approved, Resolution::Api);
+    t.resolve.send(r).ok().unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(30), ack).await.expect("ack hung").expect("ack dropped");
+    let Recorded::Resolved(v) = got else { panic!("expected Resolved") };
+    assert_eq!((v.state, v.resolution), (ApprovalState::Cancelled, Some(Resolution::RecordFailed)));
+    let ev = tokio::time::timeout(Duration::from_secs(30), events.recv()).await.expect("no event").unwrap();
+    let ApprovalEvent::Resolved(v) = ev else { panic!("expected Resolved event") };
+    assert_eq!((v.state, v.resolution), (ApprovalState::Cancelled, Some(Resolution::RecordFailed)));
 }
 
 #[tokio::test]
@@ -235,7 +290,7 @@ async fn denied_record_failure_still_resolves_the_row() {
     let t = spawn_row_task(pool.clone(), f.new, f.view.clone(), TOOL.into(), tc);
     t.inserted.await.unwrap().unwrap();
     break_audit(&pool).await;
-    let (r, done) = resolution(ApprovalState::Denied, Resolution::Channel, "declined", "channel:chan-1");
+    let (r, done) = resolution(&f.view, ApprovalState::Denied, Resolution::Channel, "declined", "channel:chan-1");
     t.resolve.send(r).ok().unwrap();
     assert!(!done.await.unwrap());
     let got = row(&pool, f.view.id).await;
@@ -269,7 +324,7 @@ async fn a_panic_while_writing_the_resolution_still_closes_the_row() {
         let t = spawn_row_task(pool.clone(), f.new, f.view.clone(), TOOL.into(), tc);
         t.inserted.await.unwrap().unwrap();
         set_test_resolve_panic(Some(f.view.id));
-        let (r, done) = resolution(state, Resolution::Api, "x", "api");
+        let (r, done) = resolution(&f.view, state, Resolution::Api, "x", "api");
         t.resolve.send(r).ok().unwrap();
         // The panic drops `done`: not committed.
         assert!(done.await.is_err());

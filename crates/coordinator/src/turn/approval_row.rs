@@ -15,7 +15,7 @@ use kubeclaw_store::approval_request::{self, ApprovalAudit, NewApproval};
 use sqlx::PgPool;
 use tokio::sync::oneshot;
 
-use super::approval::{ApprovalEvent, ApprovalState, ApprovalView, Resolution};
+use super::approval::{ApprovalEvent, ApprovalState, ApprovalView, Recorded, Resolution};
 use super::control::TurnControl;
 
 /// How long a resolved row is kept (spec section 3).
@@ -38,6 +38,11 @@ pub struct RowResolution {
     pub resolution: Resolution,
     pub audit_reason: &'static str,
     pub via: String,
+    /// The resolved view the gate intends (state, resolution and `decided_at` set). The task announces it after the write, or
+    /// the cancelled / `record_failed` form of it when an approval did not commit.
+    pub view: ApprovalView,
+    /// The decider's acknowledgement, answered by the task with the announced view (dropped if the task panics).
+    pub ack: Option<oneshot::Sender<Recorded>>,
     /// `true` when the transaction committed with `state`. A dropped sender (the task panicked while writing) means it
     /// did not commit.
     pub done: oneshot::Sender<bool>,
@@ -112,7 +117,7 @@ pub fn spawn_row_task(
         let approving = Arc::new(AtomicBool::new(false));
         let body = AssertUnwindSafe(async {
             match resolve_rx.await {
-                Ok(r) => write_resolution(&pool, &view, &qualified_tool, r, &approving).await,
+                Ok(r) => write_resolution(&pool, &view, &qualified_tool, r, &approving, &turn_control).await,
                 Err(_) => cancel_row(&pool, view.clone(), "turn_cancelled", Resolution::TurnCancelled, &turn_control).await,
             }
         })
@@ -142,44 +147,65 @@ async fn write_resolution(
     qualified_tool: &str,
     r: RowResolution,
     approving: &AtomicBool,
+    turn_control: &TurnControl,
 ) {
-    let state = r.state.as_str();
-    let resolution = r.resolution.as_str();
-    let audit = ApprovalAudit {
-        principal: view.principal.0,
-        qualified_tool,
-        reason: r.audit_reason,
-        turn_id: &view.turn_id,
-        via: &r.via,
-    };
-    approving.store(r.state == ApprovalState::Approved, Ordering::SeqCst);
+    let RowResolution { state, resolution, audit_reason, via, view: intended, ack, done } = r;
+    approving.store(state == ApprovalState::Approved, Ordering::SeqCst);
     #[cfg(any(test, feature = "test-hooks"))]
     if *TEST_RESOLVE_PANIC.lock().unwrap() == Some(view.id) {
         panic!("test hook: resolution write panicked");
     }
-    match approval_request::resolve_with_audit(pool, view.id, state, resolution, &audit).await {
-        Ok(true) => {
-            let _ = r.done.send(true);
-            return;
-        }
+    let committed = write(pool, view, qualified_tool, state, resolution, audit_reason, &via).await;
+    // The task announces what it wrote, so a gate dropped after the commit still produces the event and the ack.
+    let mut announced = intended;
+    if state == ApprovalState::Approved && !committed {
+        announced.state = ApprovalState::Cancelled;
+        announced.resolution = Some(Resolution::RecordFailed);
+    }
+    turn_control.approvals().emit(ApprovalEvent::Resolved(announced.clone()));
+    if let Some(ack) = ack {
+        let _ = ack.send(Recorded::Resolved(announced));
+    }
+    let _ = done.send(committed);
+}
+
+/// The transactional write with its fallbacks; `true` when the transaction committed with `state`.
+async fn write(
+    pool: &PgPool,
+    view: &ApprovalView,
+    qualified_tool: &str,
+    state: ApprovalState,
+    resolution: Resolution,
+    audit_reason: &str,
+    via: &str,
+) -> bool {
+    let (state_s, resolution_s) = (state.as_str(), resolution.as_str());
+    let audit = ApprovalAudit {
+        principal: view.principal.0,
+        qualified_tool,
+        reason: audit_reason,
+        turn_id: &view.turn_id,
+        via,
+    };
+    match approval_request::resolve_with_audit(pool, view.id, state_s, resolution_s, &audit).await {
+        Ok(true) => return true,
         Ok(false) => {
             // The row left `pending` by another path (the startup sweep, or a cancel). It is already closed, so there is
             // nothing to repair, and nothing was recorded: report not committed.
-            tracing::warn!(approval_id = %view.id, state, "approval row was no longer pending");
-            let _ = r.done.send(false);
-            return;
+            tracing::warn!(approval_id = %view.id, state = state_s, "approval row was no longer pending");
+            return false;
         }
-        Err(e) => tracing::error!(approval_id = %view.id, state, error = %e, "recording the approval failed"),
+        Err(e) => tracing::error!(approval_id = %view.id, state = state_s, error = %e, "recording the approval failed"),
     }
-    if r.state == ApprovalState::Approved {
+    if state == ApprovalState::Approved {
         // An approval that could not be recorded must not run the tool: close the row as a failed record.
         if let Err(e) = approval_request::resolve_row(pool, view.id, "cancelled", "record_failed").await {
             tracing::error!(approval_id = %view.id, error = %e, "marking the approval record_failed failed");
         }
-    } else if let Err(e) = approval_request::resolve_row(pool, view.id, state, resolution).await {
-        tracing::error!(approval_id = %view.id, state, error = %e, "row-only approval update failed");
+    } else if let Err(e) = approval_request::resolve_row(pool, view.id, state_s, resolution_s).await {
+        tracing::error!(approval_id = %view.id, state = state_s, error = %e, "row-only approval update failed");
     }
-    let _ = r.done.send(false);
+    false
 }
 
 /// Closes the row as `cancelled` with `reason` (no audit row) and announces it: the turn was cancelled, or the task panicked.

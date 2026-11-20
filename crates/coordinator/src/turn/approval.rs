@@ -1184,6 +1184,52 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn decide_and_take_expired_race_has_exactly_one_winner() {
+        let r = ApprovalRegistry::new();
+        let register = |id: u128| {
+            r.register(&key(), owner(1), view(id, 1), "{}".into(), Duration::from_secs(10)).unwrap()
+        };
+        let sha = arguments_sha256("{}");
+        let decide = |id: u128| {
+            r.decide_by_id(
+                Uuid::from_u128(id),
+                IdCheck::Api { principal: PrincipalId(Uuid::from_u128(1)), arguments_sha256: &sha },
+                Decision::Approve,
+                false,
+                Surface::Api,
+                None,
+            )
+        };
+
+        // A decision taken just before the deadline wins: the gate's `take_expired` finds the entry gone and `rx` holds it.
+        let reg = register(1);
+        r.publish(Uuid::from_u128(1));
+        tokio::time::advance(Duration::from_secs(10) - Duration::from_millis(1)).await;
+        assert_eq!(decide(1), Ok(()));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(!r.take_expired(Uuid::from_u128(1)));
+        let m = reg.rx.await.expect("the decision is in the receiver");
+        assert_eq!(m.decision, Decision::Approve);
+
+        // `take_expired` at the deadline wins: a later decider sees an expired approval, never a pending one.
+        let reg = register(2);
+        r.publish(Uuid::from_u128(2));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(r.take_expired(Uuid::from_u128(2)));
+        assert_eq!(decide(2), Err(DecideError::NotFound), "the entry is gone");
+        drop(reg);
+
+        // A decider that finds the entry past its deadline removes it and reports `Expired`; the gate's receiver closes
+        // without a message, which the gate treats as an expiry.
+        let reg = register(3);
+        r.publish(Uuid::from_u128(3));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert_eq!(decide(3), Err(DecideError::NotPending(ApprovalState::Expired)));
+        assert!(!r.take_expired(Uuid::from_u128(3)));
+        assert!(reg.rx.await.is_err(), "rx closed without a message");
+    }
+
     #[tokio::test]
     async fn guard_drop_removes_the_entry_and_one_entry_per_key() {
         let r = ApprovalRegistry::new();
