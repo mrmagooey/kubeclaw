@@ -110,7 +110,7 @@ fn install_chain_documents_grant_label_changelog_and_state() {
         &read_norm("docs/PROJECT-STATE.md"),
         &[
             "### From structured approvals, `docs/specs/2026-11-20-v2-structured-approvals.md`",
-            "BUILT on feat/structured-approvals, not merged",
+            "MERGED to main 2026-11-20",
             "No cross-replica wake",
             "A coordinator restart cancels every pending approval",
             "invisible to the user API",
