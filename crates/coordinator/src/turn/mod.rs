@@ -729,6 +729,7 @@ fn error_result(text: &str) -> serde_json::Value {
 /// Spec 4.1: holds a gated call until the turn's owner answers `/approve` or `/deny`. `None` = proceed; `Some` = the
 /// model-visible refusal. Fail closed throughout. Cancel and deadline drop this future, and with it the registry guard.
 /// The arguments and the code are never logged or audited.
+#[allow(clippy::too_many_arguments)]
 async fn approval_gate(
     deps: &TurnDeps,
     ctx: &TurnContext,
@@ -738,6 +739,8 @@ async fn approval_gate(
     rewritten_by: Option<&str>,
     asked_by: &[hooks::AskedGuard],
     statically_gated: bool,
+    source: &ToolSource,
+    profile_requires_approval: bool,
 ) -> Option<(failure::FailureCode, serde_json::Value)> {
     use approval::{Decision, Refusal};
     let canon = approval::canonical_args(arguments);
@@ -789,15 +792,32 @@ async fn approval_gate(
     let key = control::SlotKey::new(&ctx.channel_instance, &ctx.conversation_ref);
     let owner = control::Owner::new(ctx.principal, ctx.native_identity.as_deref().unwrap_or(""));
     let timeout = deps.turn_control.approval_timeout();
-    let Ok((code, rx, _guard, expires_at)) = deps
+    let asked: Vec<(&str, Option<&str>)> =
+        asked_by.iter().map(|a| (a.capability.as_str(), a.reason.as_deref())).collect();
+    let view = approval::ApprovalView {
+        id: uuid::Uuid::new_v4(),
+        principal: ctx.principal,
+        state: approval::ApprovalState::Pending,
+        resolution: None,
+        tool: name.to_string(),
+        source: approval::approval_source(source),
+        reasons: approval::approval_reasons(source, profile_requires_approval, &asked),
+        rewritten_by: rewritten_by.map(str::to_string),
+        arguments_sha256: approval::arguments_sha256(&canon),
+        turn_id: ctx.turn_id.0.clone(),
+        channel_instance: ctx.channel_instance.clone(),
+        conversation_ref: ctx.conversation_ref.clone(),
+        created_at: chrono::Utc::now(),
+        expires_at: chrono::Utc::now(),
+        decided_at: None,
+    };
+    let Ok(approval::Registered { code, rx, guard: _guard, expires_at }) = deps
         .turn_control
         .approvals()
-        .register(&key, owner, name, timeout)
+        .register(&key, owner, view, canon.clone(), timeout)
     else {
         return refuse(Refusal::PromptFailed).await;
     };
-    let asked: Vec<(&str, Option<&str>)> =
-        asked_by.iter().map(|a| (a.capability.as_str(), a.reason.as_deref())).collect();
     let prompt = approval::render_prompt_asked(name, &canon, &code, expires_at, timeout.as_secs(), rewritten_by, &asked);
     let fresh = uuid::Uuid::new_v4().to_string();
     let outcome = deps
@@ -809,7 +829,7 @@ async fn approval_gate(
     }
     // A closed channel (the registry replaced or removed an expired entry) is an expiry, never a turn error.
     let decision = tokio::select! {
-        d = rx => d.ok(),
+        d = rx => d.ok().map(|m| m.decision),
         _ = tokio::time::sleep(timeout) => None,
     };
     match decision {
@@ -1123,7 +1143,7 @@ async fn admit_tool_call<'a>(
     let statically_gated = approval::gated_with(&tool.source, profile_requires_approval);
     if statically_gated || !asked_by.is_empty() {
         if let Some((code, blocked)) =
-            approval_gate(deps, ctx, name, &arguments, approvals, rewritten_by.as_deref(), &asked_by, statically_gated).await
+            approval_gate(deps, ctx, name, &arguments, approvals, rewritten_by.as_deref(), &asked_by, statically_gated, &tool.source, profile_requires_approval).await
         {
             return Ok(Err((metrics::RefusalKind::Policy, blocked, code)));
         }
