@@ -2147,6 +2147,65 @@ async fn task_list_get_and_cancel_drive_the_admin_routes() {
     assert!(!denied.status_ok);
 }
 
+/// `approval list|get|deny` against a real pending approval, and `api-key create --approvals` minting a key the user API
+/// accepts (a key created without the flag is refused there).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approval_list_get_and_deny_drive_the_admin_routes() {
+    use common::approvals_world::*;
+    let w = world(vec![batch("c1"), common::done()]).await;
+    let (turn, id, _sha) = start(&w, "c1").await;
+    let _root = admin_with(&w, "root", "admin").await;
+    let url = format!("http://{}", w.addr);
+    let id = id.to_string();
+    let login = |user: &str| {
+        let out = run_cli(&["--url", &url, "login", "--username", user, "--password", PASSWORD], None);
+        assert!(out.status_ok, "{}", out.stderr);
+        out.stdout
+    };
+    let token = login("root");
+    let list = run_cli(&["--url", &url, "approval", "list", "--user", "alice", "--state", "pending", "--token", &token], None);
+    assert!(list.status_ok, "{}", list.stderr);
+    let v: serde_json::Value = serde_json::from_str(&list.stdout).unwrap();
+    assert_eq!((v[0]["id"].as_str(), v[0]["user"].as_str()), (Some(id.as_str()), Some("alice")));
+    assert!(v[0].get("arguments").is_none());
+    let unknown = run_cli(&["--url", &url, "approval", "list", "--user", "ghost", "--token", &token], None);
+    assert!(!unknown.status_ok);
+    assert!(unknown.stderr.starts_with("not found:"), "{}", unknown.stderr);
+    let get = run_cli(&["--url", &url, "approval", "get", &id, "--token", &token], None);
+    assert!(get.status_ok, "{}", get.stderr);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&get.stdout).unwrap()["state"], "pending");
+    let deny = run_cli(&["--url", &url, "approval", "deny", &id, "--token", &token], None);
+    assert!(deny.status_ok, "{}", deny.stderr);
+    let v: serde_json::Value = serde_json::from_str(&deny.stdout).unwrap();
+    assert_eq!((v["state"].as_str(), v["resolution"].as_str()), (Some("denied"), Some("admin")));
+    finish(&w, turn).await;
+    let again = run_cli(&["--url", &url, "approval", "deny", &id, "--token", &token], None);
+    assert!(!again.status_ok);
+    assert!(again.stderr.starts_with("conflict:"), "{}", again.stderr);
+    // Without the grant the routes are refused.
+    let _nobody = admin_with(&w, "nobody", "").await;
+    let denied = run_cli(&["--url", &url, "approval", "list", "--token", &login("nobody")], None);
+    assert!(!denied.status_ok);
+    assert!(denied.stderr.starts_with("not authorized:"), "{}", denied.stderr);
+
+    // `api-key create --approvals`: the plaintext key is accepted by `/v1/approvals`; a plain key is not.
+    let alice = login("alice");
+    let create = |name: &str, flag: bool| {
+        let mut args = vec!["--url", url.as_str(), "api-key", "create", "--username", "alice", "--name", name, "--token", alice.as_str()];
+        if flag {
+            args.push("--approvals");
+        }
+        let out = run_cli(&args, None);
+        assert!(out.status_ok, "{}", out.stderr);
+        out.stdout
+    };
+    let approvals_key = create("with", true);
+    let plain_key = create("without", false);
+    assert_eq!(get_as(&w, &approvals_key, "/v1/approvals").await.0, 200);
+    let (status, body) = get_as(&w, &plain_key, "/v1/approvals").await;
+    assert_eq!((status, body["code"].as_str()), (403, Some("approvals_key_required")));
+}
+
 /// C1: `registry list|get capability` stay pretty JSON like every other kind, and each entry carries its health object.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn registry_list_and_get_capability_print_the_health_object_as_json() {

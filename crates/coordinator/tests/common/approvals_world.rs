@@ -1,0 +1,288 @@
+//! A gated-turn world shared by the user and admin approvals API tests: alice on `chan-1` with capability `mail` whose `send`
+//! is approval-gated, her sink recording `ApprovalRequest` frames, and the admin API served over the turns' own `TurnControl`.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use super::{grant_both, insert_channel, insert_user, rich_deps, turn_ctx};
+use kubeclaw_coordinator::admin::AdminState;
+use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
+use kubeclaw_coordinator::turn::approval::DEFAULT_APPROVAL_MAX_ARGS_BYTES;
+use kubeclaw_coordinator::turn::control::{Admission, Entered, Owner, SlotKey, TurnControl};
+use kubeclaw_coordinator::turn::{OutboundRich, TurnKind};
+use kubeclaw_coordinator::{run_turn, CallResult, FakeCapability, McpTool, OutboundSink, RouteOutcome, TurnDeps};
+use kubeclaw_proto::channel::{ApprovalRequest, ApprovalResolved};
+use kubeclaw_store::PrincipalId;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+pub const HANG: Duration = Duration::from_secs(30);
+pub const CHAN: &str = "chan-1";
+pub const NATIVE: &str = "alice-native";
+pub const PASSWORD: &str = "correct horse battery";
+
+/// A sink for a session that declared `Features.approvals`: frames are recorded, text prompts never arrive.
+#[derive(Default)]
+pub struct Sink {
+    pub requests: Mutex<Vec<ApprovalRequest>>,
+}
+
+#[async_trait::async_trait]
+impl OutboundSink for Sink {
+    fn bind_turn(&self, _t: &str, _i: &str) {}
+    async fn send_start(&self, _t: &str, _c: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn send_chunk(&self, _t: &str, _d: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn send_end(&self, _t: &str, _text: &str, _e: Option<String>, _r: OutboundRich) -> anyhow::Result<RouteOutcome> {
+        Ok(RouteOutcome::Delivered)
+    }
+    async fn send_ephemeral_reply(&self, _running: &str, _fresh: &str, _conv: &str, _text: &str) -> RouteOutcome {
+        RouteOutcome::Delivered
+    }
+    fn approvals_enabled(&self, _running: &str) -> bool {
+        true
+    }
+    async fn send_approval_request(&self, _running: &str, _fresh: &str, msg: ApprovalRequest) -> RouteOutcome {
+        self.requests.lock().unwrap().push(msg);
+        RouteOutcome::Delivered
+    }
+    async fn send_approval_resolved(&self, _running: &str, _msg: ApprovalResolved) {}
+}
+
+pub struct W {
+    pub pool: PgPool,
+    pub _g: kubeclaw_test_support::Guard,
+    pub alice: PrincipalId,
+    pub sink: Arc<Sink>,
+    pub cap: Arc<FakeCapability>,
+    pub llm: Arc<FakeLlm>,
+    pub deps: Arc<TurnDeps>,
+    pub addr: std::net::SocketAddr,
+    pub http: reqwest::Client,
+    /// Alice's session token.
+    pub token: String,
+}
+
+pub fn send_args() -> Value {
+    json!({"to": "a", "body": "é"})
+}
+
+pub fn call(id: &str) -> StreamEvent {
+    StreamEvent::ToolCall { id: id.into(), name: "mail__send".into(), arguments: send_args() }
+}
+
+pub fn batch(id: &str) -> Vec<StreamEvent> {
+    vec![call(id), StreamEvent::End { stop_reason: "tool_use".into() }]
+}
+
+pub async fn seed_password(pool: &PgPool, user: PrincipalId) {
+    use argon2::password_hash::rand_core::OsRng;
+    use argon2::password_hash::{PasswordHasher, SaltString};
+    let salt = SaltString::generate(&mut OsRng);
+    let hash = argon2::Argon2::default().hash_password(PASSWORD.as_bytes(), &salt).unwrap().to_string();
+    sqlx::query(r#"UPDATE "user" SET password_hash = $1 WHERE id = $2"#)
+        .bind(hash)
+        .bind(user.0)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// alice on `chan-1` with capability `mail` whose `send` is approval-gated; the admin API served over the turns' own
+/// `TurnControl`.
+pub async fn world_with(
+    script: Vec<Vec<StreamEvent>>,
+    timeout: Duration,
+    tune: impl FnOnce(AdminState) -> AdminState,
+) -> W {
+    let (pool, g) = kubeclaw_test_support::fresh_db().await;
+    let alice = insert_user(&pool, "alice").await;
+    seed_password(&pool, alice).await;
+    insert_channel(&pool, CHAN).await;
+    super::seed_capability(&pool, "mail", "http://mail.test/mcp", &[]).await;
+    sqlx::query("UPDATE capability_manifest SET approval_tools = '[\"send\"]'::jsonb WHERE name = 'mail'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    grant_both(&pool, &alice, CHAN, "capability:mail").await;
+    let mut results = HashMap::new();
+    results.insert(
+        "send".to_string(),
+        CallResult { content: json!([{"type": "text", "text": "mail-sent"}]), is_error: false },
+    );
+    let send = McpTool {
+        name: "send".into(),
+        description: "d".into(),
+        input_schema: json!({"type": "object", "required": ["to"], "properties": {"to": {"type": "string"}}}),
+    };
+    let cap = Arc::new(FakeCapability::new(vec![send], results));
+    let sink = Arc::new(Sink::default());
+    let llm = Arc::new(FakeLlm::scripted(script));
+    let mut d = rich_deps(pool.clone(), llm.clone(), cap.clone(), sink.clone());
+    let turns = Arc::new(
+        TurnControl::default()
+            .with_approval_timeout(timeout)
+            .with_approval_max_args_bytes(DEFAULT_APPROVAL_MAX_ARGS_BYTES),
+    );
+    d.turn_control = turns.clone();
+    let addr = super::spawn_admin_server_tuned(pool.clone(), turns, tune).await;
+    let token = super::http_login(addr, "alice", PASSWORD).await;
+    W { pool, _g: g, alice, sink, cap, llm, deps: Arc::new(d), addr, http: reqwest::Client::new(), token }
+}
+
+pub async fn world(script: Vec<Vec<StreamEvent>>) -> W {
+    world_with(script, Duration::from_secs(60), |s| s).await
+}
+
+pub fn key(conv: &str) -> SlotKey {
+    SlotKey::new(CHAN, conv)
+}
+
+pub struct Running {
+    pub handle: tokio::task::JoinHandle<anyhow::Result<RouteOutcome>>,
+    pub conv: String,
+}
+
+/// Admits and spawns one inbound turn in conversation `conv`.
+pub async fn spawn_turn(w: &W, conv: &str) -> Running {
+    let mut ctx = turn_ctx(&w.pool, w.alice, CHAN, conv).await;
+    ctx.kind = TurnKind::Inbound;
+    ctx.native_identity = Some(NATIVE.to_string());
+    let slot = match w.deps.turn_control.enter(
+        key(conv),
+        Admission { turn_id: ctx.turn_id.0.clone(), owner: Owner::new(w.alice, NATIVE), idempotency_key: None },
+    ) {
+        Entered::Running(g) => g,
+        _ => panic!("the conversation was expected to be idle"),
+    };
+    let deps = w.deps.clone();
+    let handle = tokio::spawn(async move {
+        let _slot = slot;
+        run_turn(&deps, ctx, Some("go".into()), Vec::new()).await
+    });
+    Running { handle, conv: conv.to_string() }
+}
+
+pub async fn finish(w: &W, r: Running) {
+    tokio::time::timeout(HANG, r.handle).await.expect("turn hung").unwrap().expect("run_turn");
+    assert!(!w.deps.turn_control.approvals().pending(&key(&r.conv)), "no pending approval may outlive its turn");
+}
+
+/// A pending approval of `w`'s next turn: `(turn, id, arguments_sha256)`, once published to the API.
+pub async fn start(w: &W, conv: &str) -> (Running, Uuid, String) {
+    let n = w.sink.requests.lock().unwrap().len();
+    let r = spawn_turn(w, conv).await;
+    let req = tokio::time::timeout(HANG, async {
+        loop {
+            if let Some(r) = w.sink.requests.lock().unwrap().get(n) {
+                return r.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("approval frame never arrived");
+    let approval = req.approval.unwrap();
+    let id = Uuid::parse_str(&approval.id).unwrap();
+    tokio::time::timeout(HANG, async {
+        while w.deps.turn_control.approvals().get(id).is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the approval was never published");
+    (r, id, approval.arguments_sha256)
+}
+
+pub fn url(w: &W, path: &str) -> String {
+    format!("http://{}{}", w.addr, path)
+}
+
+pub async fn get_as(w: &W, bearer: &str, path: &str) -> (u16, Value) {
+    let r = w.http.get(url(w, path)).bearer_auth(bearer).send().await.unwrap();
+    (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+}
+
+pub async fn get(w: &W, path: &str) -> (u16, Value) {
+    get_as(w, &w.token, path).await
+}
+
+pub async fn decide_as(w: &W, bearer: &str, id: impl std::fmt::Display, decision: &str, sha: &str) -> (u16, Value) {
+    let r = w
+        .http
+        .post(url(w, &format!("/v1/approvals/{id}/decision")))
+        .bearer_auth(bearer)
+        .json(&json!({"decision": decision, "arguments_sha256": sha}))
+        .send()
+        .await
+        .unwrap();
+    (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+}
+
+pub async fn decide(w: &W, id: Uuid, decision: &str, sha: &str) -> (u16, Value) {
+    decide_as(w, &w.token, id, decision, sha).await
+}
+
+pub fn sends(w: &W) -> usize {
+    w.cap.calls().iter().filter(|(_, _, t)| t == "send").count()
+}
+
+pub async fn rows(pool: &PgPool) -> Vec<(String, Option<String>)> {
+    sqlx::query_as("SELECT state, resolution FROM approval_request ORDER BY created_at")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+pub async fn audit(pool: &PgPool) -> Vec<(String, Option<String>)> {
+    sqlx::query_as("SELECT reason, via FROM authz_audit WHERE resource LIKE 'approval:%' ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// Waits (bounded) until the first stored approval has left `pending`.
+pub async fn settled_rows(pool: &PgPool) -> Vec<(String, Option<String>)> {
+    tokio::time::timeout(HANG, async {
+        loop {
+            let r = rows(pool).await;
+            if !r.is_empty() && r.iter().all(|(s, _)| s != "pending") {
+                return r;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the approval row stayed pending")
+}
+
+/// Creates an API key for alice through her session; `(id, plaintext)`.
+pub async fn mint_key(w: &W, name: &str, approvals: bool) -> (String, String) {
+    let r = w
+        .http
+        .post(url(w, "/admin/users/alice/api-keys"))
+        .bearer_auth(&w.token)
+        .json(&json!({"name": name, "approvals": approvals}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["approvals"], approvals);
+    (v["id"].as_str().unwrap().into(), v["key"].as_str().unwrap().into())
+}
+
+/// A user with a password and one grant on `admin:approvals`; returns a session token.
+pub async fn admin_with(w: &W, name: &str, verb: &str) -> String {
+    let user = super::insert_user(&w.pool, name).await;
+    seed_password(&w.pool, user).await;
+    if !verb.is_empty() {
+        super::grant_role(&w.pool, "user", &user.0.to_string(), verb, "admin:approvals").await;
+    }
+    super::http_login(w.addr, name, PASSWORD).await
+}

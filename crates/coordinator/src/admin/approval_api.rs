@@ -135,27 +135,27 @@ async fn approver(state: &AdminState, headers: &HeaderMap) -> Result<PrincipalId
 }
 
 /// The one answer for a foreign id and a missing id.
-fn not_found() -> AdminError {
+pub(crate) fn not_found() -> AdminError {
     AdminError::not_found("no such approval")
 }
 
-fn internal(e: impl std::fmt::Display) -> AdminError {
+pub(crate) fn internal(e: impl std::fmt::Display) -> AdminError {
     tracing::error!(error = %e, "approvals API store call failed");
     AdminError::internal()
 }
 
-fn parse_id(id: &str) -> Result<Uuid, AdminError> {
+pub(crate) fn parse_id(id: &str) -> Result<Uuid, AdminError> {
     Uuid::parse_str(id).map_err(|_| not_found())
 }
 
-fn to_json(view: &ApprovalView) -> Value {
+pub(crate) fn to_json(view: &ApprovalView) -> Value {
     serde_json::to_value(view).unwrap_or(Value::Null)
 }
 
 /// The stored row as an approval object. A `pending` row that is neither registered nor within `STALE_AFTER_EXPIRY` of its
 /// deadline is stale (the write that would have moved it failed): it is closed with one conditional update and reads as
 /// `cancelled` / `record_failed`. Any other row reads exactly as stored.
-async fn row_view(state: &AdminState, row: &ApprovalRow) -> ApprovalView {
+pub(crate) async fn row_view(state: &AdminState, row: &ApprovalRow) -> ApprovalView {
     let mut view = ApprovalView::from(row);
     let stale_since = chrono::Utc::now() - chrono::Duration::from_std(STALE_AFTER_EXPIRY).unwrap_or_default();
     if view.state == ApprovalState::Pending && row.expires_at < stale_since && !state.turns.approvals().registered(row.id) {
@@ -171,6 +171,90 @@ async fn row_view(state: &AdminState, row: &ApprovalRow) -> ApprovalView {
 
 const STATES: [&str; 5] = ["pending", "approved", "denied", "expired", "cancelled"];
 
+/// Refuses a `state` filter that is not one of the five states.
+pub(crate) fn check_state(state: Option<&str>) -> Result<(), AdminError> {
+    match state {
+        Some(s) if !STATES.contains(&s) => Err(AdminError::bad_request(
+            "invalid_state",
+            "state must be one of pending, approved, denied, expired, cancelled",
+        )
+        .with_field("state")),
+        _ => Ok(()),
+    }
+}
+
+/// One keyset page of registry entries, newest first. The registry holds the live entries; a stored `pending` row without
+/// one is not live.
+pub(crate) fn pending_page(
+    mut views: Vec<ApprovalView>,
+    after: Option<(chrono::DateTime<chrono::Utc>, Uuid)>,
+    limit: i64,
+) -> Page<ApprovalView> {
+    let key = |v: &ApprovalView| (v.created_at.timestamp_micros(), v.id);
+    views.sort_by_key(|v| std::cmp::Reverse(key(v)));
+    if let Some((ts, id)) = after {
+        let after = (ts.timestamp_micros(), id);
+        views.retain(|v| key(v) < after);
+    }
+    Page::from_probe(views, limit, |v| ts_id_key(v.created_at, v.id))
+}
+
+/// Turns the registry's answer to a decision, and the gate's acknowledgement, into the status and the approval object to
+/// answer with. `owner` limits whose stored row may reveal a state when the registry no longer holds the entry (the caller's
+/// own for the user API, any for admin); otherwise the answer is `404`.
+pub(crate) async fn await_decision(
+    state: &AdminState,
+    id: Uuid,
+    owner: Option<Uuid>,
+    decided: Result<(), DecideError>,
+    acked: tokio::sync::oneshot::Receiver<Recorded>,
+) -> Result<(StatusCode, ApprovalView), AdminError> {
+    match decided {
+        Ok(()) => {}
+        Err(DecideError::ArgumentsMismatch) => {
+            return Err(AdminError::conflict(
+                "arguments_mismatch",
+                "arguments_sha256 does not match the approval's arguments",
+            )
+            .with_field("arguments_sha256"))
+        }
+        Err(DecideError::NotPending(s)) => return Err(not_pending(s)),
+        Err(DecideError::NotFound) => {
+            // The registry no longer holds it (the gate took it at the deadline, or it never was published). The stored row
+            // says what became of it (a decision still being written reads `pending`); anything else is indistinguishable
+            // from a missing id.
+            let row = approval_request::get(&state.pool, id).await.map_err(internal)?;
+            return Err(match row {
+                Some(row) if owner.map_or(true, |o| row.principal == o) => {
+                    not_pending(row_view(state, &row).await.state)
+                }
+                _ => not_found(),
+            });
+        }
+    }
+    match tokio::time::timeout(state.approval_ack_wait, acked).await {
+        Ok(Ok(Recorded::Resolved(view))) => Ok((StatusCode::OK, view)),
+        Ok(Ok(Recorded::NotPending(s))) => Err(not_pending(s)),
+        // The acknowledgement sender was dropped unanswered: the turn was cancelled or the row task panicked. Either way the
+        // call will not run.
+        Ok(Err(_)) => Err(not_pending(ApprovalState::Cancelled)),
+        Err(_) => {
+            // No acknowledgement yet: the decision is delivered and being recorded. Report the stored object as it is.
+            let row = approval_request::get(&state.pool, id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(not_found)?;
+            let view = ApprovalView::from(&row);
+            let status = if view.state == ApprovalState::Pending {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::OK
+            };
+            Ok((status, view))
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub(crate) struct ListQuery {
     state: Option<String>,
@@ -184,27 +268,11 @@ async fn list_route(
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<Value>>, AdminError> {
     let principal = approver(&state, &headers).await?;
-    if let Some(s) = q.state.as_deref() {
-        if !STATES.contains(&s) {
-            return Err(AdminError::bad_request(
-                "invalid_state",
-                "state must be one of pending, approved, denied, expired, cancelled",
-            )
-            .with_field("state"));
-        }
-    }
+    check_state(q.state.as_deref())?;
     let page = page.resolve()?;
     let after = parse_ts_id(&page.after)?;
     if q.state.as_deref() == Some("pending") {
-        // The registry holds the live entries; a stored `pending` row without one is not live.
-        let key = |v: &ApprovalView| (v.created_at.timestamp_micros(), v.id);
-        let mut views = state.turns.approvals().pending_for(principal);
-        views.sort_by_key(|v| std::cmp::Reverse(key(v)));
-        if let Some((ts, id)) = after {
-            let after = (ts.timestamp_micros(), id);
-            views.retain(|v| key(v) < after);
-        }
-        let page = Page::from_probe(views, page.limit, |v| ts_id_key(v.created_at, v.id));
+        let page = pending_page(state.turns.approvals().pending_for(principal), after, page.limit);
         return Ok(Json(page.map(|v| to_json(&v))));
     }
     let rows = approval_request::list_page(&state.pool, Some(principal.0), q.state.as_deref(), after, page.limit + 1)
@@ -247,7 +315,7 @@ pub(crate) struct DecisionBody {
     arguments_sha256: String,
 }
 
-fn not_pending(state: ApprovalState) -> AdminError {
+pub(crate) fn not_pending(state: ApprovalState) -> AdminError {
     AdminError::conflict("not_pending", "the approval is no longer pending").with_state(state.as_str())
 }
 
@@ -282,48 +350,8 @@ async fn decision_route(
         Surface::Api,
         Some(ack),
     );
-    match decided {
-        Ok(()) => {}
-        Err(DecideError::ArgumentsMismatch) => {
-            return Err(AdminError::conflict(
-                "arguments_mismatch",
-                "arguments_sha256 does not match the approval's arguments",
-            )
-            .with_field("arguments_sha256"))
-        }
-        Err(DecideError::NotPending(s)) => return Err(not_pending(s)),
-        Err(DecideError::NotFound) => {
-            // The registry no longer holds it (the gate took it at the deadline, or it never was published). The caller's
-            // own stored row says what became of it (a decision still being written reads `pending`); anything else is
-            // indistinguishable from a missing id.
-            let row = approval_request::get(&state.pool, id).await.map_err(internal)?;
-            return Err(match row {
-                Some(row) if row.principal == principal.0 => not_pending(row_view(&state, &row).await.state),
-                _ => not_found(),
-            });
-        }
-    }
-    match tokio::time::timeout(state.approval_ack_wait, acked).await {
-        Ok(Ok(Recorded::Resolved(view))) => Ok(Json(to_json(&view)).into_response()),
-        Ok(Ok(Recorded::NotPending(s))) => Err(not_pending(s)),
-        // The acknowledgement sender was dropped unanswered: the turn was cancelled or the row task panicked. Either way the
-        // call will not run.
-        Ok(Err(_)) => Err(not_pending(ApprovalState::Cancelled)),
-        Err(_) => {
-            // No acknowledgement yet: the decision is delivered and being recorded. Report the stored object as it is.
-            let row = approval_request::get(&state.pool, id)
-                .await
-                .map_err(internal)?
-                .ok_or_else(not_found)?;
-            let view = ApprovalView::from(&row);
-            let status = if view.state == ApprovalState::Pending {
-                StatusCode::ACCEPTED
-            } else {
-                StatusCode::OK
-            };
-            Ok((status, Json(to_json(&view))).into_response())
-        }
-    }
+    let (status, view) = await_decision(&state, id, Some(principal.0), decided, acked).await?;
+    Ok((status, Json(to_json(&view))).into_response())
 }
 
 fn sse_event(name: &str, data: &Value) -> Event {

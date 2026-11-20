@@ -26,6 +26,7 @@ use crate::channel::registry::ConnectionRegistry;
 
 mod api_key_routes;
 pub mod approval_api;
+mod approval_routes;
 mod audit_routes;
 mod binding_routes;
 pub mod catalog_drift;
@@ -725,6 +726,9 @@ fn router_routes() -> Router<Arc<AdminState>> {
             "/admin/conversations/:id/owner",
             put(conversation_routes::set_conversation_owner_route),
         )
+        .route("/admin/approvals", get(approval_routes::list_approvals_route))
+        .route("/admin/approvals/:id", get(approval_routes::get_approval_route))
+        .route("/admin/approvals/:id/deny", post(approval_routes::deny_approval_route))
         .route("/admin/tasks", get(task_routes::list_tasks_route))
         .route(
             "/admin/tasks/:id",
