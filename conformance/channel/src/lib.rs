@@ -201,6 +201,55 @@ pub fn cancel_is_wellformed(inb: &Inbound) -> bool {
     inb.control == Control::Cancel as i32 && inb.attachments.is_empty()
 }
 
+/// OPTIONAL (not in `ALL_CHECKS`): decided only if the adapter declared `Features.approvals` AND sends an approve or deny
+/// control `Inbound`. The harness sends the declaring adapter one `ApprovalRequest` frame on each reply's turn
+/// (docs/specs/2026-11-20-v2-structured-approvals.md section 4.4); an adapter that answers it must send a well-formed
+/// control (`CONTROL_APPROVE` 2 or `CONTROL_DENY` 3 with a non-empty `approval_id`, a 64-character lowercase-hex
+/// `arguments_sha256` and no attachments). The harness answers like a coordinator with no matching entry (Start, then an
+/// `OutboundEnd` error `no_pending_approval`).
+pub const APPROVAL_CONTROL: &str = "approval_control_wellformed";
+
+/// The approval id on the harness's fixture `ApprovalRequest`.
+pub const HARNESS_APPROVAL_ID: &str = "00000000-0000-4000-8000-0000000000a1";
+/// The canonical arguments string on the fixture, and the lowercase-hex SHA-256 digest of its bytes.
+pub const HARNESS_APPROVAL_ARGUMENTS: &str = "{}";
+pub const HARNESS_APPROVAL_SHA256: &str = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
+
+/// Pure, so its own unit test pins the rule.
+pub fn approval_control_is_wellformed(inb: &Inbound) -> bool {
+    (inb.control == Control::Approve as i32 || inb.control == Control::Deny as i32)
+        && !inb.approval_id.is_empty()
+        && inb.arguments_sha256.len() == 64
+        && inb
+            .arguments_sha256
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && inb.attachments.is_empty()
+}
+
+/// The `ApprovalRequest` the harness sends on a reply's turn: none unless the adapter declared `approvals`.
+pub fn approval_request_for(f: &Features, turn_id: &str, inb: &Inbound) -> Option<kubeclaw_proto::channel::ApprovalRequest> {
+    if !f.approvals {
+        return None;
+    }
+    Some(kubeclaw_proto::channel::ApprovalRequest {
+        approval: Some(kubeclaw_proto::channel::Approval {
+            id: HARNESS_APPROVAL_ID.to_string(),
+            state: "pending".to_string(),
+            tool: HARNESS_TOOL_NAME.to_string(),
+            source_json: r#"{"kind":"registry"}"#.to_string(),
+            reasons_json: r#"[{"kind":"requires_approval"}]"#.to_string(),
+            arguments_sha256: HARNESS_APPROVAL_SHA256.to_string(),
+            turn_id: turn_id.to_string(),
+            channel_instance: String::new(),
+            conversation_ref: inb.conversation_ref.clone(),
+            ..Default::default()
+        }),
+        arguments_json: HARNESS_APPROVAL_ARGUMENTS.to_string(),
+        prompt_text: "Reply /approve or /deny.".to_string(),
+    })
+}
+
 /// What `scheme` requires of every `Inbound` (the coordinator refuses the turn otherwise), or
 /// `None` when the Inbound is fine. Pure, so its own unit test pins the rule.
 pub fn scheme_violation(scheme: Scheme, inb: &Inbound) -> Option<String> {
@@ -827,6 +876,25 @@ fn observe_control(s: &mut SessionState, inb: &Inbound) {
     // The identity-prefix rule is not about messages: a CANCEL names its sender the same way.
     check_native_identity(s, inb);
     check_scheme(s, inb);
+    if inb.control == Control::Approve as i32 || inb.control == Control::Deny as i32 {
+        if approval_control_is_wellformed(inb) {
+            s.report.pass(APPROVAL_CONTROL);
+        } else {
+            s.report.fail(
+                APPROVAL_CONTROL,
+                format!(
+                    "Inbound.control = {} with approval_id {:?}, arguments_sha256 {:?} and {} attachment(s): an approval \
+                     control must be CONTROL_APPROVE (2) or CONTROL_DENY (3) with a non-empty approval_id, a 64-character \
+                     lowercase-hex arguments_sha256 and no attachments",
+                    inb.control,
+                    inb.approval_id,
+                    inb.arguments_sha256,
+                    inb.attachments.len()
+                ),
+            );
+        }
+        return;
+    }
     if cancel_is_wellformed(inb) {
         s.report.pass(CANCEL_CONTROL);
     } else {
@@ -1029,6 +1097,12 @@ async fn handle_inbound(
     // reply like a coordinator with nothing to cancel.
     if inb.control != 0 {
         observe_control(&mut state.lock().unwrap(), &inb);
+        let is_approval = inb.control == Control::Approve as i32 || inb.control == Control::Deny as i32;
+        let (code, message) = if is_approval {
+            ("no_pending_approval", "No pending approval matches that code.")
+        } else {
+            ("nothing_to_cancel", "there is nothing to cancel")
+        };
         let turn_id = uuid::Uuid::new_v4().to_string();
         let _ = tx
             .send(Ok(wrap(CoordinatorPayload::OutboundStart(reply_start(
@@ -1041,8 +1115,8 @@ async fn handle_inbound(
                 text: String::new(),
                 attachments: vec![],
                 error: Some(WireError {
-                    code: "nothing_to_cancel".to_string(),
-                    message: "there is nothing to cancel".to_string(),
+                    code: code.to_string(),
+                    message: message.to_string(),
                 }),
                 consulted_links: vec![],
                 conversation_ref: inb.conversation_ref.clone(),
@@ -1136,6 +1210,13 @@ async fn handle_inbound(
         )))))
         .await
         .is_ok();
+    // Live-only, like the real coordinator's frame: one per reply, only to an adapter that declared `approvals`.
+    if let Some(req) = approval_request_for(declared, &turn_id, &inb) {
+        ok &= tx
+            .send(Ok(wrap(CoordinatorPayload::ApprovalRequest(req))))
+            .await
+            .is_ok();
+    }
     if streaming {
         for chunk in split_into_chunks(&reply_text, 3) {
             ok &= tx
@@ -2024,6 +2105,41 @@ mod rich_tests {
             CONSULTED_LINKS_NEGOTIATION,
             "consulted_links_feature_honoured"
         );
+    }
+
+    #[test]
+    fn the_harness_sends_an_approval_request_only_to_an_adapter_that_declared_approvals() {
+        let inb = Inbound { conversation_ref: "c".into(), ..Default::default() };
+        assert!(approval_request_for(&Features::default(), "t", &inb).is_none());
+        let r = approval_request_for(&Features { approvals: true, ..Default::default() }, "t-1", &inb).unwrap();
+        let a = r.approval.unwrap();
+        assert_eq!((a.id.as_str(), a.turn_id.as_str(), a.conversation_ref.as_str()), (HARNESS_APPROVAL_ID, "t-1", "c"));
+        assert_eq!(a.arguments_sha256, HARNESS_APPROVAL_SHA256);
+        assert!(!r.prompt_text.is_empty());
+        assert_eq!(APPROVAL_CONTROL, "approval_control_wellformed");
+    }
+
+    #[test]
+    fn an_approval_control_is_wellformed_only_with_an_id_a_lowercase_hex_digest_and_no_attachments() {
+        let ok = Inbound {
+            control: Control::Approve as i32,
+            approval_id: "ap".into(),
+            arguments_sha256: HARNESS_APPROVAL_SHA256.into(),
+            ..Default::default()
+        };
+        assert!(approval_control_is_wellformed(&ok));
+        assert!(approval_control_is_wellformed(&Inbound { control: Control::Deny as i32, ..ok.clone() }));
+        assert!(!approval_control_is_wellformed(&Inbound { control: Control::Cancel as i32, ..ok.clone() }));
+        assert!(!approval_control_is_wellformed(&Inbound { approval_id: String::new(), ..ok.clone() }));
+        assert!(!approval_control_is_wellformed(&Inbound { arguments_sha256: "ab".into(), ..ok.clone() }));
+        assert!(!approval_control_is_wellformed(&Inbound {
+            arguments_sha256: HARNESS_APPROVAL_SHA256.to_uppercase(),
+            ..ok.clone()
+        }));
+        assert!(!approval_control_is_wellformed(&Inbound {
+            attachments: vec![Default::default()],
+            ..ok
+        }));
     }
 
     #[test]
