@@ -25,6 +25,7 @@ use crate::auth::{Authenticator, Credentials, Principal};
 use crate::channel::registry::ConnectionRegistry;
 
 mod api_key_routes;
+pub mod approval_api;
 mod audit_routes;
 mod binding_routes;
 pub mod catalog_drift;
@@ -376,6 +377,12 @@ pub struct AdminState {
     /// Which install-wide channel verifiers this coordinator has wired (#61). A channel-instance PUT whose manifest needs
     /// a verifier that is absent is refused. A required argument of `new`: there is no default to forget.
     pub channel_verifiers: channel_instance_routes::ChannelVerifiers,
+    /// Open `GET /v1/approvals/events` streams, capped per process and per principal.
+    pub approval_streams: approval_api::ApprovalStreams,
+    /// How often an approvals stream sends a keepalive and re-checks its credential (spec section 4.5).
+    pub approval_keepalive: Duration,
+    /// How long `POST /v1/approvals/:id/decision` waits for the gate's acknowledgement before answering 202.
+    pub approval_ack_wait: Duration,
 }
 
 /// F1 follow-up: whole-request timeout for the admin REST listener
@@ -417,7 +424,28 @@ impl AdminState {
             admin_oidc_audience: None,
             channel_token_max_ttl_secs: crate::config::DEFAULT_CHANNEL_TOKEN_MAX_TTL_SECS,
             channel_verifiers,
+            approval_streams: approval_api::ApprovalStreams::default(),
+            approval_keepalive: approval_api::KEEPALIVE,
+            approval_ack_wait: approval_api::ACK_WAIT,
         }
+    }
+
+    /// Test-only: shortens the approvals stream keepalive (and so its credential re-check interval).
+    pub fn with_approval_keepalive(mut self, d: Duration) -> Self {
+        self.approval_keepalive = d;
+        self
+    }
+
+    /// Test-only: shortens the decision acknowledgement wait.
+    pub fn with_approval_ack_wait(mut self, d: Duration) -> Self {
+        self.approval_ack_wait = d;
+        self
+    }
+
+    /// Test-only: replaces the approvals stream caps (production: 64 per process, 4 per principal).
+    pub fn with_approval_stream_caps(mut self, global: usize, per_principal: usize) -> Self {
+        self.approval_streams = approval_api::ApprovalStreams::with_caps(global, per_principal);
+        self
     }
 
     /// The configured admin OIDC audience (see the field's doc).
@@ -495,12 +523,15 @@ impl AdminState {
 
 pub fn router(state: Arc<AdminState>) -> Router {
     let request_timeout = state.request_timeout;
+    // The event stream is long-lived by design, so it is merged outside the whole-request timeout.
+    let streams = approval_api::stream_routes().with_state(state.clone());
     router_routes()
         .layer(axum::middleware::from_fn_with_state(
             request_timeout,
             crate::net::request_timeout_layer,
         ))
         .with_state(state)
+        .merge(streams)
         .merge(crate::net::healthz_router())
 }
 
@@ -546,6 +577,7 @@ fn router_routes() -> Router<Arc<AdminState>> {
             get(registration_routes::get_registration_route)
                 .put(registration_routes::put_registration_route),
         )
+        .merge(approval_api::routes())
         .route("/admin/whoami", get(whoami))
         .route(
             "/admin/identities",
@@ -835,15 +867,38 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
         .strip_prefix("Bearer ")
 }
 
+/// What authenticated a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Credential {
+    Session,
+    /// A `kcak_` key, with its `approvals` flag.
+    ApiKey { approvals: bool },
+}
+
 async fn authenticated_principal(
     state: &AdminState,
     headers: &HeaderMap,
 ) -> Result<PrincipalId, AdminError> {
+    authenticated_principal_with_kind(state, headers)
+        .await
+        .map(|(principal, _)| principal)
+}
+
+/// [`authenticated_principal`], also saying which kind of credential it was.
+pub(crate) async fn authenticated_principal_with_kind(
+    state: &AdminState,
+    headers: &HeaderMap,
+) -> Result<(PrincipalId, Credential), AdminError> {
     let token = bearer_token(headers).ok_or_else(AdminError::unauthorized)?;
     // An admin API key never touches the session store: branch on the prefix.
     if token.starts_with(kubeclaw_store::api_key::KEY_PREFIX) {
-        return match kubeclaw_store::api_key::authenticate(&state.pool, token).await {
-            Ok(Some(user_id)) => Ok(PrincipalId(user_id)),
+        return match kubeclaw_store::api_key::authenticate_key(&state.pool, token).await {
+            Ok(Some(k)) => Ok((
+                PrincipalId(k.user_id),
+                Credential::ApiKey {
+                    approvals: k.approvals,
+                },
+            )),
             Ok(None) => Err(AdminError::unauthorized()),
             Err(_) => Err(AdminError::internal()),
         };
@@ -881,7 +936,9 @@ async fn authenticated_principal(
             .await
             .map_err(|_| AdminError::internal())?;
     match row {
-        Some((true, status_changed_at)) if issued_at >= status_changed_at => Ok(principal),
+        Some((true, status_changed_at)) if issued_at >= status_changed_at => {
+            Ok((principal, Credential::Session))
+        }
         _ => Err(AdminError::unauthorized()),
     }
 }

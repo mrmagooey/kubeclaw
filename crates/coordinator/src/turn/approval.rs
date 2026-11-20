@@ -704,6 +704,12 @@ impl ApprovalRegistry {
         self.lock().remove_id(id).is_some()
     }
 
+    /// Whether an entry for `id` is registered at all: published or not, expired or not, until the gate or a decider
+    /// removes it. A stored `pending` row without one is stale.
+    pub fn registered(&self, id: Uuid) -> bool {
+        self.lock().entry(id).is_some()
+    }
+
     /// A published, unexpired entry's view and canonical arguments.
     pub fn get(&self, id: Uuid) -> Option<(ApprovalView, String)> {
         let inner = self.lock();

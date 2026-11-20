@@ -26,6 +26,8 @@ pub struct AdminError {
     pub required_permission: Option<String>,
     /// On a 403: the verb needed on it, `"read"` or `"admin"`.
     pub required_verb: Option<String>,
+    /// On a `409 not_pending`: the approval's state (docs/specs/2026-11-20-v2-structured-approvals.md section 4.5).
+    pub state: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -38,6 +40,8 @@ struct Body<'a> {
     required_permission: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     required_verb: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state: Option<&'a str>,
 }
 
 impl AdminError {
@@ -49,7 +53,14 @@ impl AdminError {
             field: None,
             required_permission: None,
             required_verb: None,
+            state: None,
         }
+    }
+
+    /// Adds the approval `state` the error reports.
+    pub fn with_state(mut self, state: impl Into<String>) -> Self {
+        self.state = Some(state.into());
+        self
     }
 
     pub fn with_field(mut self, field: impl Into<String>) -> Self {
@@ -183,6 +194,7 @@ impl IntoResponse for AdminError {
             field: self.field.as_deref(),
             required_permission: self.required_permission.as_deref(),
             required_verb: self.required_verb.as_deref(),
+            state: self.state.as_deref(),
         };
         (self.status, Json(body)).into_response()
     }

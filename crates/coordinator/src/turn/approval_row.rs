@@ -70,6 +70,16 @@ pub fn set_test_resolve_panic(id: Option<uuid::Uuid>) {
     *TEST_RESOLVE_PANIC.lock().unwrap() = id;
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
+static TEST_RESOLVE_DELAY: Mutex<Option<(uuid::Uuid, Duration)>> = Mutex::new(None);
+
+/// Test hook: delays the resolution write of this approval id by `Duration`, so its acknowledgement arrives late (`None`
+/// clears it). Keyed by id so concurrent tests in one process are unaffected.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn set_test_resolve_delay(hook: Option<(uuid::Uuid, Duration)>) {
+    *TEST_RESOLVE_DELAY.lock().unwrap() = hook;
+}
+
 fn current_insert_delay() -> Option<Duration> {
     #[cfg(any(test, feature = "test-hooks"))]
     {
@@ -154,6 +164,13 @@ async fn write_resolution(
     #[cfg(any(test, feature = "test-hooks"))]
     if *TEST_RESOLVE_PANIC.lock().unwrap() == Some(view.id) {
         panic!("test hook: resolution write panicked");
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    {
+        let delay = TEST_RESOLVE_DELAY.lock().unwrap().filter(|(id, _)| *id == view.id).map(|(_, d)| d);
+        if let Some(d) = delay {
+            tokio::time::sleep(d).await;
+        }
     }
     let committed = write(pool, view, qualified_tool, state, resolution, audit_reason, &via).await;
     // The task announces what it wrote, so a gate dropped after the commit still produces the event and the ack.
