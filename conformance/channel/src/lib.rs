@@ -2143,6 +2143,50 @@ mod rich_tests {
     }
 
     #[test]
+    fn the_approval_fixture_digest_is_the_sha256_of_the_fixture_arguments() {
+        use sha2::{Digest, Sha256};
+        let hex: String = Sha256::digest(HARNESS_APPROVAL_ARGUMENTS.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, HARNESS_APPROVAL_SHA256);
+    }
+
+    #[tokio::test]
+    async fn an_approval_control_is_judged_and_answered_with_no_pending_approval() {
+        for (control, ok) in [(Control::Approve as i32, true), (Control::Deny as i32, true), (Control::Approve as i32, false)] {
+            let state: Shared = Arc::new(Mutex::new(SessionState::default()));
+            let (tx, mut rx) = mpsc::channel(8);
+            let inb = Inbound {
+                control,
+                conversation_ref: "c".into(),
+                idempotency_key: "k".into(),
+                approval_id: HARNESS_APPROVAL_ID.into(),
+                arguments_sha256: if ok { HARNESS_APPROVAL_SHA256.into() } else { "NOT-HEX".into() },
+                ..Default::default()
+            };
+            let drop_conn = handle_inbound(&state, &tx, inb, true, &Features { approvals: true, ..Default::default() }).await;
+            assert!(!drop_conn);
+            let r = state.lock().unwrap().report.clone();
+            if ok {
+                assert!(r.passed.iter().any(|p| p == APPROVAL_CONTROL), "{r:#?}");
+            } else {
+                assert!(r.failed.iter().any(|f| f.check == APPROVAL_CONTROL), "{r:#?}");
+            }
+            assert!(!r.passed.iter().any(|p| p == CANCEL_CONTROL), "an approval control is not judged as a cancel");
+            let start = rx.recv().await.unwrap().unwrap();
+            assert!(matches!(start.payload, Some(CoordinatorPayload::OutboundStart(_))));
+            match rx.recv().await.unwrap().unwrap().payload {
+                Some(CoordinatorPayload::OutboundEnd(e)) => {
+                    let err = e.error.expect("an error End");
+                    assert_eq!(
+                        (err.code.as_str(), err.message.as_str()),
+                        ("no_pending_approval", "No pending approval matches that code.")
+                    );
+                }
+                other => panic!("expected an End, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn the_harness_sends_tool_failures_only_to_an_adapter_that_declared_tool_events() {
         assert!(tool_failures_for(&Features::default()).is_empty());
         let f = tool_failures_for(&Features { tool_events: true, ..Default::default() });
