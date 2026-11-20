@@ -212,12 +212,12 @@ pub(crate) fn check_native_identity(
 }
 
 /// The size/shape refusal for one Inbound, decided from the frame alone: before any lookup, broker call or write, so
-/// it is identical for every caller (no oracle). Text is ignored on a CANCEL, so it is not limited there.
+/// it is identical for every caller (no oracle). Text is ignored on a CANCEL, APPROVE and DENY, so it is not limited there.
 fn limit_refusal(inbound: &Inbound, control: Control) -> Option<Admit> {
     if let Err(m) = check_conversation_ref(&inbound.conversation_ref) {
         return Some(Admit::refuse(INVALID_CONVERSATION_REF_CODE, &m));
     }
-    if control != Control::Cancel {
+    if !matches!(control, Control::Cancel | Control::Approve | Control::Deny) {
         if let Err(m) = check_inbound_text(&inbound.text) {
             return Some(Admit::refuse(MESSAGE_TOO_LARGE_CODE, &m));
         }
@@ -234,6 +234,9 @@ const NO_PENDING_APPROVAL_CODE: &str = "no_pending_approval";
 const NO_PENDING_APPROVAL_MESSAGE: &str = "No pending approval matches that code.";
 const APPROVAL_USAGE_CODE: &str = "approval_usage";
 const APPROVAL_USAGE_MESSAGE: &str = "Usage: /approve <code> or /deny <code>";
+pub const APPROVAL_CONTROL_NOT_SUPPORTED_CODE: &str = "approval_control_not_supported";
+pub const APPROVAL_CONTROL_NOT_SUPPORTED_MESSAGE: &str =
+    "approval controls are not available on this channel; reply with /approve or /deny";
 const APPROVED_ACK: &str = "Approved.";
 const DENIED_ACK: &str = "Denied.";
 pub const NOTHING_TO_CANCEL_CODE: &str = "nothing_to_cancel";
@@ -464,7 +467,7 @@ async fn registered_frame(
     channel_type: &str,
     features: kubeclaw_proto::channel::Features,
     ceiling: usize,
-) -> Result<CoordinatorMsg, Status> {
+) -> Result<(CoordinatorMsg, kubeclaw_proto::channel::Features), Status> {
     let instance = match kubeclaw_store::registry::get_channel_instance(pool, instance_id).await {
         Ok(Some(instance)) => instance,
         Ok(None) => {
@@ -497,13 +500,30 @@ async fn registered_frame(
             return Err(Status::internal("channel verification lookup failed"));
         }
     };
-    Ok(build_registered(
-        instance_id,
-        verification.as_db_str(),
+    // Clamped once: the same value is advertised in `Registered` and stored on the session (`features_for`).
+    let features = effective_features(features, verification);
+    Ok((
+        build_registered(
+            instance_id,
+            verification.as_db_str(),
+            features,
+            &instance.config,
+            ceiling,
+        ),
         features,
-        &instance.config,
-        ceiling,
     ))
+}
+
+/// The features this session actually gets: what the adapter declared, minus `approvals` where the scheme does not cover
+/// `Inbound.control` (docs/specs/2026-11-20-v2-structured-approvals.md, 3 and 4.4). Every other field is echoed unchanged.
+fn effective_features(
+    declared: kubeclaw_proto::channel::Features,
+    verification: kubeclaw_store::Verification,
+) -> kubeclaw_proto::channel::Features {
+    kubeclaw_proto::channel::Features {
+        approvals: declared.approvals && approval_control_covered(verification),
+        ..declared
+    }
 }
 
 /// The pure part of `registered_frame`: the session terms the coordinator tells the adapter about.
@@ -639,14 +659,14 @@ async fn handle_connection_body(
             // explains why keying on this hash, not on token identity, is
             // what closes the verify-then-attach race.
             let verified_hash = kubeclaw_store::registry::hash_credential(&credential);
-            let features = register.features.unwrap_or_default();
             // Checked only AFTER the credential matched, so an unauthenticated
             // caller cannot probe an instance's type or config.
-            let registered = match registered_frame(
+            let declared = register.features.unwrap_or_default();
+            let (registered, features) = match registered_frame(
                 &deps.pool,
                 &register.instance_id,
                 &register.channel_type,
-                features,
+                declared,
                 deps.large_attachment_max_bytes,
             )
             .await
@@ -1151,6 +1171,15 @@ enum Admit {
         owner: Owner,
         idem: Option<String>,
     },
+    /// A structured APPROVE or DENY control (docs/specs/2026-11-20-v2-structured-approvals.md, 4.4): decided like `/approve`,
+    /// never a turn, never in history.
+    ApprovalControl {
+        approval_id: String,
+        arguments_sha256: String,
+        decision: crate::turn::approval::Decision,
+        owner: Owner,
+        idem: Option<String>,
+    },
     /// A `/secret` command (spec 5.2): consumed here, never a turn, never in the transcript, never logged.
     Secret(crate::secrets::chat::SecretAttempt),
     Message(Accepted),
@@ -1271,6 +1300,18 @@ fn cancel_covered(verification: kubeclaw_store::Verification) -> bool {
     }
 }
 
+/// May an APPROVE or DENY control be honoured on a channel with this verification scheme? Same table as `cancel_covered`: a replayed
+/// control can only be accepted where `control` is bound to what the scheme authenticates (spec 6, "Signed control"). Exhaustive on
+/// purpose: a new scheme is a compile error here.
+fn approval_control_covered(verification: kubeclaw_store::Verification) -> bool {
+    match verification {
+        kubeclaw_store::Verification::None
+        | kubeclaw_store::Verification::AdapterAttested
+        | kubeclaw_store::Verification::OidcJwt => true,
+        kubeclaw_store::Verification::MatrixEvent | kubeclaw_store::Verification::SignedWebhook => false,
+    }
+}
+
 /// P1 hygiene: once a `/secret` command has been parsed into its `Zeroizing` value, wipe the plain copies the Inbound still owns:
 /// `text`, the signed_webhook `signed_request.body` (it carries the same text) and `signed_payload`. This is best effort and says
 /// nothing more than that: the prost-decoded wire buffer and the gRPC/HTTP2 transport buffers below this layer, and any allocator
@@ -1312,9 +1353,7 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
     // Spec D7: a value we do not know is refused BEFORE any verification or lookup (fail
     // closed); it is never treated as NONE.
     let control = match Control::try_from(inbound.control) {
-        // APPROVE and DENY decode but are not honoured yet (docs/specs/2026-11-20-v2-structured-approvals.md,
-        // 4.4): until `prepare` handles them they are refused like an unknown value, never run as a message.
-        Ok(Control::Approve | Control::Deny) | Err(_) => {
+        Err(_) => {
             return unsupported_control(instance_id, inbound.control)
         }
         Ok(c) => c,
@@ -1343,6 +1382,10 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
     // before any verifier call or lookup of turns, so the refusal is identical for every caller and cannot probe turns.
     if control == Control::Cancel && !cancel_covered(verification) {
         return Admit::refuse(CANCEL_NOT_SUPPORTED_CODE, CANCEL_NOT_SUPPORTED_MESSAGE);
+    }
+    // Same shape as the CANCEL refusal above: decided from the scheme alone, before any verifier call.
+    if matches!(control, Control::Approve | Control::Deny) && !approval_control_covered(verification) {
+        return Admit::refuse(APPROVAL_CONTROL_NOT_SUPPORTED_CODE, APPROVAL_CONTROL_NOT_SUPPORTED_MESSAGE);
     }
     let mut verified = match verify_inbound(deps, instance_id, verification, inbound).await {
         Ok(v) => v,
@@ -1456,6 +1499,26 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
             );
             return Admit::Approval { command, owner, idem };
         }
+    }
+    // Spec 4.4: an approval control goes through the conversation-owner check above (unlike CANCEL), is not DM-only (the owner and
+    // digest bind it, as for `/approve`) and is deduplicated on a non-empty key.
+    if matches!(control, Control::Approve | Control::Deny) {
+        let owner = Owner::new(
+            verified.principal,
+            storable_native_identity(inbound.native_identity.clone()).as_deref().unwrap_or(""),
+        );
+        let decision = if control == Control::Approve {
+            crate::turn::approval::Decision::Approve
+        } else {
+            crate::turn::approval::Decision::Deny
+        };
+        return Admit::ApprovalControl {
+            approval_id: inbound.approval_id.clone(),
+            arguments_sha256: inbound.arguments_sha256.clone(),
+            decision,
+            owner,
+            idem,
+        };
     }
     let group_policy = if verification == kubeclaw_store::Verification::AdapterAttested
         && !device::conversation_is_direct(inbound.conversation_kind)
@@ -1729,8 +1792,11 @@ async fn handle_inbound_body(
     let m = match admit {
         Admit::Refuse { code, message } => {
             // Issue #71: a frame refused at admission never reaches `run_turn`, so its one lifecycle line is here.
-            // A rejected control frame (cancel unsupported / unsupported control) is not a turn: no lifecycle line.
-            if code != CANCEL_NOT_SUPPORTED_CODE && code != UNSUPPORTED_CONTROL_CODE {
+            // A rejected control frame (cancel / approval control unsupported, unsupported control) is not a turn: no lifecycle line.
+            if code != CANCEL_NOT_SUPPORTED_CODE
+                && code != UNSUPPORTED_CONTROL_CODE
+                && code != APPROVAL_CONTROL_NOT_SUPPORTED_CODE
+            {
                 tracing::info!(
                     turn_id = %turn_id, instance_id = %instance_id, outcome = "refused", refusal = code,
                     "turn finished"
@@ -1825,6 +1891,44 @@ async fn handle_inbound_body(
                         }
                     }
                 },
+            };
+            respond(&sink, &instance_id, &turn_id, &conversation_ref, &bound, reply).await;
+            return;
+        }
+        Admit::ApprovalControl { approval_id, arguments_sha256, decision, owner, idem } => {
+            use crate::turn::approval::{Decision, IdCheck, Surface};
+            let reply = match record_seen(&deps, &instance_id, &idem).await {
+                Seen::Duplicate => {
+                    respond_duplicate(&sink, &instance_id, &turn_id, &conversation_ref, &bound).await;
+                    return;
+                }
+                Seen::Failed => Reply::Error {
+                    code: IDENTITY_UNAVAILABLE_CODE,
+                    message: IDENTITY_UNAVAILABLE_MESSAGE,
+                },
+                Seen::Proceed => {
+                    let key = SlotKey::new(&instance_id, &conversation_ref);
+                    // A malformed id or an empty digest is a mismatch like any other: one reply for every non-match.
+                    let decided = match uuid::Uuid::parse_str(&approval_id) {
+                        Ok(id) if !arguments_sha256.is_empty() => deps.turn_control.approvals().decide_by_id(
+                            id,
+                            IdCheck::Channel { owner: &owner, slot: &key, arguments_sha256: &arguments_sha256 },
+                            decision,
+                            false,
+                            Surface::Channel,
+                            None,
+                        ),
+                        _ => Err(crate::turn::approval::DecideError::NotFound),
+                    };
+                    match (decided, decision) {
+                        (Ok(()), Decision::Approve) => Reply::Ack(APPROVED_ACK),
+                        (Ok(()), Decision::Deny) => Reply::Ack(DENIED_ACK),
+                        (Err(_), _) => Reply::Error {
+                            code: NO_PENDING_APPROVAL_CODE,
+                            message: NO_PENDING_APPROVAL_MESSAGE,
+                        },
+                    }
+                }
             };
             respond(&sink, &instance_id, &turn_id, &conversation_ref, &bound, reply).await;
             return;
@@ -3191,7 +3295,7 @@ mod ownership_tests {
 #[cfg(test)]
 mod control_tests {
     use super::{
-        cancel_covered, group_refused_now, origin_for_conversation_kind, refuse_for_group_policy,
+        approval_control_covered, cancel_covered, group_refused_now, origin_for_conversation_kind, refuse_for_group_policy,
         scrub_if_secret, scrub_secret_inbound, Admit, Control,
     };
     use kubeclaw_store::Verification;
@@ -3291,6 +3395,13 @@ mod control_tests {
         }
         for v in [Verification::MatrixEvent, Verification::SignedWebhook] {
             assert!(!cancel_covered(v), "{v:?} must still refuse CANCEL before any verifier call");
+        }
+    }
+
+    #[test]
+    fn approval_controls_share_the_cancel_truth_table() {
+        for v in [Verification::None, Verification::AdapterAttested, Verification::OidcJwt, Verification::MatrixEvent, Verification::SignedWebhook] {
+            assert_eq!(approval_control_covered(v), cancel_covered(v), "{v:?}");
         }
     }
 

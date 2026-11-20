@@ -3073,9 +3073,10 @@ async fn cancel_is_refused_on_matrix_event_and_signed_webhook_before_any_verifie
     assert!(deps.turn_control.snapshot().is_empty(), "no turn was touched");
 }
 
-/// APPROVE and DENY are in the proto but not yet honoured: they are refused exactly like an unknown control value.
+/// APPROVE and DENY are real controls: on an oidc_jwt channel they run the verifier like any Inbound, and with nothing pending they
+/// get the same `no_pending_approval` reply as `/approve`; they never admit a turn.
 #[tokio::test]
-async fn approve_and_deny_controls_are_refused_as_unsupported_until_handled() {
+async fn approve_and_deny_controls_verify_then_answer_no_pending_approval() {
     let (pool, _g) = test_pool().await;
     insert_channel_requiring_oidc_jwt(&pool, "chan-ctl", "cred").await;
     let (private, public) = oidc_rsa_keypair();
@@ -3089,17 +3090,19 @@ async fn approve_and_deny_controls_are_refused_as_unsupported_until_handled() {
     for (n, control) in [(2, Control::Approve), (3, Control::Deny)] {
         let inbound = Inbound {
             control: control as i32,
+            approval_id: uuid::Uuid::new_v4().to_string(),
+            arguments_sha256: "0".repeat(64),
             ..dedupe_test_inbound("conv", &format!("a{n}"), token.clone())
         };
         send_in(&tx, inbound).await;
-        let refused = collect(&mut stream, 1, 1).await.1.remove(0);
+        let reply = collect(&mut stream, 1, 1).await.1.remove(0);
         assert_eq!(
-            coded(&refused),
-            (UNSUPPORTED_CONTROL_CODE.to_string(), UNSUPPORTED_CONTROL_MESSAGE.to_string())
+            coded(&reply),
+            ("no_pending_approval".to_string(), "No pending approval matches that code.".to_string())
         );
     }
     assert!(deps.turn_control.snapshot().is_empty(), "no turn was admitted");
-    assert_eq!(jwks.received_requests().await.unwrap_or_default().len(), 0, "refused before verification");
+    assert!(jwks.received_requests().await.unwrap_or_default().len() >= 1, "verified before being decided");
 }
 
 #[tokio::test]
