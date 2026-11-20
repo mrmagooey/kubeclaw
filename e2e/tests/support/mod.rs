@@ -3301,7 +3301,11 @@ impl SseCollector {
                     if let Some(v) = line.strip_prefix("event:") {
                         name = v.trim().to_string();
                     } else if let Some(v) = line.strip_prefix("data:") {
-                        data = v.trim_start().to_string();
+                        let v = v.strip_prefix(' ').unwrap_or(v);
+                        if !data.is_empty() {
+                            data.push('\n');
+                        }
+                        data.push_str(v);
                     } else if line.is_empty() && !data.is_empty() {
                         let value = serde_json::from_str(&data).unwrap_or(serde_json::Value::String(data.clone()));
                         ev.lock().unwrap().push((std::mem::take(&mut name), value));

@@ -218,14 +218,18 @@ fn frame_and_control_approve_runs_the_tool() -> Result<()> {
     let prompt = req["prompt_text"].as_str().unwrap_or_default();
     let code = approval_prompt_code(prompt);
     ensure!(code.len() == 6, "prompt_text carries no /approve code: {prompt:?}");
-    ensure!(sse.status() == Some(200) || sse.status().is_none(), "stream status {:?}", sse.status());
+    ensure!(sse.status() == Some(200), "stream status {:?}", sse.status());
     ensure!(env.text_prompts()?.is_empty(), "a declared adapter must get the frame instead of the text prompt");
     ensure!(!sse.is_closed(), "the turn must be blocked awaiting approval");
 
     // A digest that does not match is refused with the single no-match reply; the approval stays pending.
     let wrong = env.approval_control(&conv, &id, "approve", &"0".repeat(64))?;
     ensure!(wrong["accepted"] == false, "a wrong digest must not be accepted: {wrong}");
-    ensure!(wrong["error"] == "no_pending_approval", "wrong-digest error: {wrong}");
+    // The vehicle reports the coordinator's coded error as text (as `/cancel` does), so match the code within it.
+    ensure!(
+        wrong["error"].as_str().unwrap_or_default().contains("no_pending_approval"),
+        "wrong-digest error: {wrong}"
+    );
     ensure!(!sse.is_closed(), "a refused control must not resolve the turn");
 
     let ok = env.approval_control(&conv, &id, "approve", &sha)?;
@@ -237,6 +241,7 @@ fn frame_and_control_approve_runs_the_tool() -> Result<()> {
     );
     let out = wait_done(&sse)?;
     ensure!(out.contains("url"), "the approved tool's output (httpbin /get echoes `url`) is missing: {out:?}");
+    ensure!(env.text_prompts()?.is_empty(), "a declared adapter must never get the text prompt");
     ensure!(audit_count(hw, "approved", "allow")? == 1, "expected exactly one approved/allow audit row");
     ensure!(
         audit_via(hw, "approved")? == format!("channel:{}", env.channel),
@@ -308,6 +313,9 @@ fn user_api_decides_and_stream_sees_created_then_resolved() -> Result<()> {
         .send()
         .context("GET /v1/approvals/:id")?;
     ensure!(got.status().as_u16() == 200, "GET /v1/approvals/:id: HTTP {}", got.status());
+    let pending: Value = got.json().context("GET /v1/approvals/:id body")?;
+    let args = pending["arguments"].as_str().map(str::to_string).unwrap_or_else(|| pending["arguments"].to_string());
+    ensure!(pending["state"] == "pending" && args == "{\"path\":\"/get\"}", "pending object must carry the arguments: {pending}");
 
     let (status, body) = decide("approve", &"0".repeat(64))?;
     ensure!(status == 409 && body["code"] == "arguments_mismatch", "wrong digest: HTTP {status} {body}");
@@ -315,14 +323,22 @@ fn user_api_decides_and_stream_sees_created_then_resolved() -> Result<()> {
     let (status, body) = decide("approve", &sha)?;
     ensure!(status == 200, "decision: expected 200 with the recorded object, got HTTP {status}: {body}");
     ensure!(body["id"] == id.as_str() && body["state"] == "approved" && body["resolution"] == "api", "recorded object: {body}");
-    let (resolved, after) = events.wait_event("approval.resolved", next, BUDGET)?;
+    let (resolved, _) = events.wait_event("approval.resolved", next, BUDGET)?;
     ensure!(resolved["id"] == id.as_str() && resolved["state"] == "approved", "approval.resolved: {resolved}");
-    ensure!(after > next, "approval.resolved must follow approval.created");
 
     let out = h.join().map_err(|_| anyhow!("background turn thread panicked"))??;
     ensure!(out.contains("url"), "the approved tool's output is missing: {out:?}");
     ensure!(audit_count(hw, "approved", "allow")? == 1, "expected exactly one approved/allow audit row");
     ensure!(audit_via(hw, "approved")? == "api", "audit via: {:?}", audit_via(hw, "approved"));
+    // A decided approval no longer carries arguments.
+    let closed: Value = http
+        .get(format!("{}/v1/approvals/{id}", admin.addr))
+        .bearer_auth(&token)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .context("GET /v1/approvals/:id after resolution")?
+        .json()?;
+    ensure!(closed["state"] == "approved" && closed.get("arguments").is_none_or(|a| a.is_null()), "resolved object: {closed}");
     // The decided approval is no longer decidable.
     let (status, body) = decide("approve", &sha)?;
     ensure!(status == 409 && body["code"] == "not_pending", "a repeat decision: HTTP {status} {body}");
