@@ -1303,7 +1303,7 @@ fn unsupported_control(instance_id: &str, raw: i32) -> Admit {
     // must not be a log-flooding lever; the refusal itself is the visible signal.
     tracing::debug!(
         instance_id = %instance_id, control = raw,
-        "refusing an inbound with an unknown control value"
+        "refusing an inbound with an unsupported control value"
     );
     Admit::refuse(UNSUPPORTED_CONTROL_CODE, UNSUPPORTED_CONTROL_MESSAGE)
 }
@@ -1312,10 +1312,12 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
     // Spec D7: a value we do not know is refused BEFORE any verification or lookup (fail
     // closed); it is never treated as NONE.
     let control = match Control::try_from(inbound.control) {
-        // APPROVE and DENY are decoded now but not honoured yet (docs/specs/2026-11-20-v2-structured-approvals.md, 4.4): until
-        // `prepare` handles them they are refused exactly like an unknown value, never run as a message.
-        Ok(c) if !matches!(c, Control::Approve | Control::Deny) => c,
-        _ => return unsupported_control(instance_id, inbound.control),
+        // APPROVE and DENY decode but are not honoured yet (docs/specs/2026-11-20-v2-structured-approvals.md,
+        // 4.4): until `prepare` handles them they are refused like an unknown value, never run as a message.
+        Ok(Control::Approve | Control::Deny) | Err(_) => {
+            return unsupported_control(instance_id, inbound.control)
+        }
+        Ok(c) => c,
     };
     if let Some(refusal) = limit_refusal(inbound, control) {
         return refusal;
@@ -3296,7 +3298,9 @@ mod control_tests {
     fn control_values_parse_and_an_unknown_one_is_an_error_not_none() {
         assert_eq!(Control::try_from(0), Ok(Control::None));
         assert_eq!(Control::try_from(1), Ok(Control::Cancel));
-        assert!(Control::try_from(2).is_err());
+        assert_eq!(Control::try_from(2), Ok(Control::Approve));
+        assert_eq!(Control::try_from(3), Ok(Control::Deny));
+        assert!(Control::try_from(4).is_err());
         assert!(Control::try_from(7).is_err());
         assert!(Control::try_from(-1).is_err());
     }

@@ -103,8 +103,9 @@ message Features {
   bool retractions = 11;
   // The adapter can render `ApprovalRequest` and `ApprovalResolved` and can send `CONTROL_APPROVE` / `CONTROL_DENY`. A
   // coordinator never sends either frame to a session without the effective feature. Echoed in
-  // `Registered.effective_features`, which is false for an instance whose verification scheme does not cover `Inbound.control`
-  // (`matrix_event`, `signed_webhook`) whatever Register declared. See docs/specs/2026-11-20-v2-structured-approvals.md, 4.4.
+  // `Registered.effective_features`, which is false for an instance whose verification scheme does not cover
+  // `Inbound.control` (`matrix_event`, `signed_webhook`) whatever Register declared. See
+  // docs/specs/2026-11-20-v2-structured-approvals.md, 4.4.
   bool approvals = 12;
 }
 
