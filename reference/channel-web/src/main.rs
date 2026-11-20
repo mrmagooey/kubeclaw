@@ -211,6 +211,8 @@ fn build_inbound(
         conversation_kind: 0,
         attested_fingerprint: String::new(),
         native_message_id: String::new(),
+        approval_id: String::new(),
+        arguments_sha256: String::new(),
     }
 }
 
@@ -941,6 +943,9 @@ async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder) {
         // Redact is only sent to adapters that declared Features.redaction; this one does not.
         Some(coordinator_msg::Payload::Presence(_))
         | Some(coordinator_msg::Payload::Redact(_))
+        // Approval frames are only sent to adapters that declared Features.approvals; this one does not.
+        | Some(coordinator_msg::Payload::ApprovalRequest(_))
+        | Some(coordinator_msg::Payload::ApprovalResolved(_))
         | None => {}
     }
 }

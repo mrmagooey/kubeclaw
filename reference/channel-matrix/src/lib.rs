@@ -210,6 +210,8 @@ pub fn to_inbound(m: &MatrixMessage) -> Inbound {
         attested_fingerprint: String::new(),
         // The coordinator hands this back in `Redact` after it consumed a `/secret` message (spec §5.3).
         native_message_id: m.event_id.clone(),
+        approval_id: String::new(),
+        arguments_sha256: String::new(),
     }
 }
 

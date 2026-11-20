@@ -6,12 +6,18 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use rand::rngs::OsRng;
 use rand::RngCore;
+use serde::Serialize;
 use serde_json::Value;
-use tokio::sync::oneshot;
+use sha2::{Digest, Sha256};
+use tokio::sync::{broadcast, oneshot};
 use tokio::time::Instant;
+use uuid::Uuid;
+
+use kubeclaw_store::approval_request::ApprovalRow;
+use kubeclaw_store::PrincipalId;
 
 use crate::turn::control::{Owner, SlotKey};
 use crate::turn::tools::ToolSource;
@@ -213,33 +219,302 @@ pub fn gated_with(source: &ToolSource, profile_requires_approval: bool) -> bool 
 #[derive(Debug, PartialEq, Eq)]
 pub struct NoMatch;
 
+/// Lowercase hex SHA-256 of the canonical argument string (spec 3, digest rule): what a decision binds to.
+pub fn arguments_sha256(canonical: &str) -> String {
+    Sha256::digest(canonical.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+macro_rules! wire_enum {
+    ($(#[$m:meta])* $name:ident { $($variant:ident => $s:literal),+ $(,)? }) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+        pub enum $name {
+            $(#[serde(rename = $s)] $variant),+
+        }
+
+        impl $name {
+            pub fn as_str(self) -> &'static str {
+                match self { $($name::$variant => $s),+ }
+            }
+
+            pub fn parse(s: &str) -> Option<Self> {
+                match s { $($s => Some($name::$variant),)+ _ => None }
+            }
+        }
+    };
+}
+
+wire_enum! {
+    /// The state machine of an approval (spec 3, D2).
+    ApprovalState {
+        Pending => "pending",
+        Approved => "approved",
+        Denied => "denied",
+        Expired => "expired",
+        Cancelled => "cancelled",
+    }
+}
+
+wire_enum! {
+    /// How an approval left `pending` (spec 3, D2).
+    Resolution {
+        Channel => "channel",
+        Api => "api",
+        Admin => "admin",
+        Timeout => "timeout",
+        TurnCancelled => "turn_cancelled",
+        RecordFailed => "record_failed",
+        CoordinatorRestart => "coordinator_restart",
+    }
+}
+
+/// The approval object of spec 4.1 without its arguments. `principal` is the owner and is never serialized.
+#[derive(Debug, Clone, Serialize)]
+pub struct ApprovalView {
+    pub id: Uuid,
+    #[serde(skip)]
+    pub principal: PrincipalId,
+    pub state: ApprovalState,
+    pub resolution: Option<Resolution>,
+    pub tool: String,
+    pub source: Value,
+    pub reasons: Value,
+    pub rewritten_by: Option<String>,
+    pub arguments_sha256: String,
+    pub turn_id: String,
+    pub channel_instance: String,
+    pub conversation_ref: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub decided_at: Option<DateTime<Utc>>,
+}
+
+impl From<&ApprovalRow> for ApprovalView {
+    fn from(r: &ApprovalRow) -> Self {
+        ApprovalView {
+            id: r.id,
+            principal: PrincipalId(r.principal),
+            // The table's CHECK constraints keep both columns inside the enums; a stray value reads as a cancelled approval.
+            state: ApprovalState::parse(&r.state).unwrap_or(ApprovalState::Cancelled),
+            resolution: r.resolution.as_deref().and_then(Resolution::parse),
+            tool: r.tool.clone(),
+            source: r.source.clone(),
+            reasons: r.reasons.clone(),
+            rewritten_by: r.rewritten_by.clone(),
+            arguments_sha256: r.arguments_sha256.clone(),
+            turn_id: r.turn_id.clone(),
+            channel_instance: r.channel_instance.clone(),
+            conversation_ref: r.conversation_ref.clone(),
+            created_at: r.created_at,
+            expires_at: r.expires_at,
+            decided_at: r.decided_at,
+        }
+    }
+}
+
+impl ApprovalView {
+    /// The channel wire form: nullable fields are empty strings, timestamps RFC 3339 UTC.
+    pub fn to_proto(&self) -> kubeclaw_proto::channel::Approval {
+        let ts = |t: &DateTime<Utc>| t.to_rfc3339_opts(SecondsFormat::Millis, true);
+        kubeclaw_proto::channel::Approval {
+            id: self.id.to_string(),
+            state: self.state.as_str().to_string(),
+            resolution: self.resolution.map(|r| r.as_str().to_string()).unwrap_or_default(),
+            tool: self.tool.clone(),
+            source_json: self.source.to_string(),
+            reasons_json: self.reasons.to_string(),
+            rewritten_by: self.rewritten_by.clone().unwrap_or_default(),
+            arguments_sha256: self.arguments_sha256.clone(),
+            turn_id: self.turn_id.clone(),
+            channel_instance: self.channel_instance.clone(),
+            conversation_ref: self.conversation_ref.clone(),
+            created_at: ts(&self.created_at),
+            expires_at: ts(&self.expires_at),
+            decided_at: self.decided_at.as_ref().map(ts).unwrap_or_default(),
+        }
+    }
+}
+
+/// The `source` object of spec 4.1.
+pub fn approval_source(source: &ToolSource) -> Value {
+    match source {
+        ToolSource::Capability { capability, .. } => {
+            serde_json::json!({"kind": "capability", "capability": capability.name})
+        }
+        _ => serde_json::json!({"kind": "registry"}),
+    }
+}
+
+/// The `reasons` array of spec 4.1: why the call needed approval, then one `guard_ask` per asking guard.
+pub fn approval_reasons(
+    source: &ToolSource,
+    profile_requires_approval: bool,
+    asked_by: &[(&str, Option<&str>)],
+) -> Value {
+    let mut out = Vec::new();
+    match source {
+        ToolSource::Registry(m) => {
+            if m.requires_approval {
+                out.push(serde_json::json!({"kind": "requires_approval"}));
+            }
+            if profile_requires_approval {
+                out.push(serde_json::json!({"kind": "egress_profile"}));
+            }
+        }
+        ToolSource::Capability { .. } => {
+            if gated(source) {
+                out.push(serde_json::json!({"kind": "approval_tools"}));
+            }
+        }
+        ToolSource::Builtin(_) => {}
+    }
+    for (cap, message) in asked_by {
+        let mut r = serde_json::json!({"kind": "guard_ask", "guard": cap});
+        if let Some(m) = message {
+            r["message"] = Value::String((*m).to_string());
+        }
+        out.push(r);
+    }
+    Value::Array(out)
+}
+
+/// Where a decision came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Surface {
+    Channel,
+    Api,
+    Admin(PrincipalId),
+}
+
+impl Surface {
+    /// The audit `via` (spec 3, D15).
+    pub fn via(&self, channel_instance: &str) -> String {
+        match self {
+            Surface::Channel => format!("channel:{channel_instance}"),
+            Surface::Api => "api".to_string(),
+            Surface::Admin(p) => format!("admin:{}", p.0),
+        }
+    }
+
+    pub fn resolution(&self) -> Resolution {
+        match self {
+            Surface::Channel => Resolution::Channel,
+            Surface::Api => Resolution::Api,
+            Surface::Admin(_) => Resolution::Admin,
+        }
+    }
+}
+
+/// What the gate reports back to a decider that asked for an acknowledgement.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone)]
+pub enum Recorded {
+    Resolved(ApprovalView),
+    NotPending(ApprovalState),
+}
+
+/// What wakes a waiting gate. `operator` is true only for an admin deny.
+#[derive(Debug)]
+pub struct DecisionMsg {
+    pub decision: Decision,
+    pub operator: bool,
+    pub surface: Surface,
+    pub ack: Option<oneshot::Sender<Recorded>>,
+}
+
+/// How a decider proves it may decide approval `id` (spec 4.2).
+pub enum IdCheck<'a> {
+    /// A channel control: owner, slot and digest must match. Works before the entry is published.
+    Channel { owner: &'a Owner, slot: &'a SlotKey, arguments_sha256: &'a str },
+    /// The user API: the entry must be published and owned by `principal`, and the digest must match.
+    Api { principal: PrincipalId, arguments_sha256: &'a str },
+    /// An admin: any published entry.
+    Admin,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DecideError {
+    NotFound,
+    NotPending(ApprovalState),
+    ArgumentsMismatch,
+}
+
+#[derive(Debug, Clone)]
+pub enum ApprovalEvent {
+    Created(ApprovalView),
+    Resolved(ApprovalView),
+}
+
+const EVENT_CAPACITY: usize = 256;
+
 struct Entry {
+    id: Uuid,
     code: String,
     owner: Owner,
     deadline: Instant,
-    tx: Option<oneshot::Sender<Decision>>,
+    view: ApprovalView,
+    canonical_args: String,
+    published: bool,
+    tx: Option<oneshot::Sender<DecisionMsg>>,
 }
 
-/// At most one pending approval per conversation slot (turns per slot are sequential). A statically approval-gated call is a barrier in
-/// the parallel schedule: it never overlaps any other call of its turn. A call a guard asked about is not: it can prompt while earlier
-/// admitted siblings of its segment are still running (docs/specs/2026-11-12-v2-tool-call-ask.md section 3).
+impl Entry {
+    fn visible(&self) -> bool {
+        self.published && Instant::now() < self.deadline
+    }
+}
+
 #[derive(Default)]
-pub struct ApprovalRegistry {
-    inner: Mutex<HashMap<SlotKey, Entry>>,
+struct Inner {
+    slots: HashMap<SlotKey, Entry>,
+    /// id -> the slot holding that entry.
+    by_id: HashMap<Uuid, SlotKey>,
 }
 
-/// Removes its entry on drop, but only while the entry is still the one it registered (same code).
+impl Inner {
+    fn remove_slot(&mut self, key: &SlotKey) -> Option<Entry> {
+        let e = self.slots.remove(key)?;
+        self.by_id.remove(&e.id);
+        Some(e)
+    }
+
+    fn entry(&self, id: Uuid) -> Option<&Entry> {
+        self.slots.get(self.by_id.get(&id)?)
+    }
+
+    fn remove_id(&mut self, id: Uuid) -> Option<Entry> {
+        let key = self.by_id.get(&id)?.clone();
+        self.remove_slot(&key)
+    }
+}
+
+/// At most one pending approval per conversation slot (turns per slot are sequential), indexed by id as well. A statically
+/// approval-gated call is a barrier in the parallel schedule: it never overlaps any other call of its turn. A call a guard asked
+/// about is not: it can prompt while earlier admitted siblings of its segment are still running
+/// (docs/specs/2026-11-12-v2-tool-call-ask.md section 3). Whoever removes an entry decides it.
+pub struct ApprovalRegistry {
+    inner: Mutex<Inner>,
+    events: broadcast::Sender<ApprovalEvent>,
+}
+
+impl Default for ApprovalRegistry {
+    fn default() -> Self {
+        ApprovalRegistry { inner: Mutex::default(), events: broadcast::channel(EVENT_CAPACITY).0 }
+    }
+}
+
+/// Removes its entry on drop, but only while the entry is still the one it registered (same id and code).
 pub struct Guard<'a> {
     registry: &'a ApprovalRegistry,
-    key: SlotKey,
+    id: Uuid,
     code: String,
 }
 
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
-        let mut map = self.registry.lock();
-        if map.get(&self.key).is_some_and(|e| e.code == self.code) {
-            map.remove(&self.key);
+        let mut inner = self.registry.lock();
+        if inner.entry(self.id).is_some_and(|e| e.code == self.code) {
+            inner.remove_id(self.id);
         }
     }
 }
@@ -252,64 +527,71 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Collision;
 
+/// What `register` hands the gate. `expires_at` is for display only; expiry is tracked on the tokio clock, and `deadline` is
+/// the instant the registry itself expires the entry at (the gate waits until exactly it).
+pub struct Registered<'a> {
+    pub code: String,
+    pub rx: oneshot::Receiver<DecisionMsg>,
+    pub guard: Guard<'a>,
+    pub expires_at: DateTime<Utc>,
+    pub deadline: Instant,
+}
+
 impl ApprovalRegistry {
     pub fn new() -> Self {
         Self::default()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<SlotKey, Entry>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Registers the single pending entry of `key`. The returned `DateTime` is for display only; expiry is tracked on
-    /// the tokio clock.
-    #[allow(clippy::type_complexity)]
+    /// Registers the single pending entry of `key`, unpublished. It sets `view.expires_at`.
     pub fn register(
         &self,
         key: &SlotKey,
         owner: Owner,
-        _tool: &str,
+        mut view: ApprovalView,
+        canonical_args: String,
         timeout: Duration,
-    ) -> Result<
-        (
-            String,
-            oneshot::Receiver<Decision>,
-            Guard<'_>,
-            DateTime<Utc>,
-        ),
-        Collision,
-    > {
-        let mut map = self.lock();
-        // An entry past its deadline is vacant: overwrite it (its sender drops, so the old receiver sees a closed channel).
-        if map.get(key).is_some_and(|e| Instant::now() < e.deadline) {
+    ) -> Result<Registered<'_>, Collision> {
+        let mut inner = self.lock();
+        // An entry past its deadline is vacant: replace it (its sender drops, so the old receiver sees a closed channel).
+        if inner.slots.get(key).is_some_and(|e| Instant::now() < e.deadline) {
             return Err(Collision);
         }
+        inner.remove_slot(key);
         let code = generate_code();
         let (tx, rx) = oneshot::channel();
-        map.insert(
+        let expires_at = Utc::now() + chrono::Duration::from_std(timeout).unwrap_or_else(|_| chrono::Duration::zero());
+        view.expires_at = expires_at;
+        let id = view.id;
+        let deadline = Instant::now() + timeout;
+        inner.by_id.insert(id, key.clone());
+        inner.slots.insert(
             key.clone(),
             Entry {
+                id,
                 code: code.clone(),
                 owner,
-                deadline: Instant::now() + timeout,
+                deadline,
+                view,
+                canonical_args,
+                published: false,
                 tx: Some(tx),
             },
         );
-        let expires_at = Utc::now()
-            + chrono::Duration::from_std(timeout).unwrap_or_else(|_| chrono::Duration::zero());
-        Ok((
-            code.clone(),
+        Ok(Registered {
+            code: code.clone(),
             rx,
-            Guard {
-                registry: self,
-                key: key.clone(),
-                code,
-            },
+            guard: Guard { registry: self, id, code },
             expires_at,
-        ))
+            deadline,
+        })
     }
 
-    /// No entry, expired, wrong owner and wrong code are indistinguishable (`NoMatch`) and leave a live entry untouched.
+    /// The text path. No entry, expired, wrong owner and wrong code are indistinguishable (`NoMatch`) and leave a live
+    /// entry untouched. Works on unpublished entries.
     pub fn decide(
         &self,
         key: &SlotKey,
@@ -317,12 +599,12 @@ impl ApprovalRegistry {
         code: &str,
         decision: Decision,
     ) -> Result<(), NoMatch> {
-        let mut map = self.lock();
-        let Some(e) = map.get(key) else {
+        let mut inner = self.lock();
+        let Some(e) = inner.slots.get(key) else {
             return Err(NoMatch);
         };
         if Instant::now() >= e.deadline {
-            map.remove(key);
+            inner.remove_slot(key);
             return Err(NoMatch);
         }
         let code_ok = ct_eq(e.code.as_bytes(), code.to_ascii_uppercase().as_bytes());
@@ -330,14 +612,139 @@ impl ApprovalRegistry {
             return Err(NoMatch);
         }
         // A gone receiver (the turn's wait was dropped) means the call will never run: not a success.
-        match map.remove(key).and_then(|mut e| e.tx.take()) {
-            Some(tx) => tx.send(decision).map_err(|_| NoMatch),
+        let msg = DecisionMsg { decision, operator: false, surface: Surface::Channel, ack: None };
+        match inner.remove_slot(key).and_then(|mut e| e.tx.take()) {
+            Some(tx) => tx.send(msg).map_err(|_| NoMatch),
             None => Err(NoMatch),
         }
     }
 
+    /// Decides approval `id` as `check` allows (spec 4.2). A `Channel` check maps every failure, expiry included, to
+    /// `NotFound`; the others report an expired entry as `NotPending(Expired)`.
+    pub fn decide_by_id(
+        &self,
+        id: Uuid,
+        check: IdCheck<'_>,
+        decision: Decision,
+        operator: bool,
+        surface: Surface,
+        ack: Option<oneshot::Sender<Recorded>>,
+    ) -> Result<(), DecideError> {
+        let mut inner = self.lock();
+        let Some(e) = inner.entry(id) else {
+            return Err(DecideError::NotFound);
+        };
+        let expired = Instant::now() >= e.deadline;
+        let digest_ok = |given: &str| ct_eq(e.view.arguments_sha256.as_bytes(), given.as_bytes());
+        let channel = matches!(check, IdCheck::Channel { .. });
+        let verdict = match &check {
+            IdCheck::Channel { owner, slot, arguments_sha256 } => {
+                let slot_ok = inner.by_id.get(&id) == Some(*slot);
+                if expired || e.owner != **owner || !slot_ok || !digest_ok(arguments_sha256) {
+                    Err(DecideError::NotFound)
+                } else {
+                    Ok(())
+                }
+            }
+            IdCheck::Api { principal, arguments_sha256 } => {
+                if !e.published || e.view.principal != *principal {
+                    Err(DecideError::NotFound)
+                } else if expired {
+                    Err(DecideError::NotPending(ApprovalState::Expired))
+                } else if !digest_ok(arguments_sha256) {
+                    Err(DecideError::ArgumentsMismatch)
+                } else {
+                    Ok(())
+                }
+            }
+            IdCheck::Admin => {
+                if !e.published {
+                    Err(DecideError::NotFound)
+                } else if expired {
+                    Err(DecideError::NotPending(ApprovalState::Expired))
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        if let Err(err) = verdict {
+            // An expired entry is removed whichever way it is refused; every other refusal leaves it pending.
+            if expired {
+                inner.remove_id(id);
+            }
+            return Err(err);
+        }
+        let msg = DecisionMsg { decision, operator, surface, ack };
+        // A gone receiver means the turn was cancelled between the lookup and now.
+        let sent = inner.remove_id(id).and_then(|mut e| e.tx.take()).is_some_and(|tx| tx.send(msg).is_ok());
+        match sent {
+            true => Ok(()),
+            false if channel => Err(DecideError::NotFound),
+            false => Err(DecideError::NotPending(ApprovalState::Cancelled)),
+        }
+    }
+
+    /// Makes the entry visible to the API, admin and list surfaces.
+    pub fn publish(&self, id: Uuid) {
+        let mut inner = self.lock();
+        if let Some(key) = inner.by_id.get(&id).cloned() {
+            if let Some(e) = inner.slots.get_mut(&key) {
+                e.published = true;
+            }
+        }
+    }
+
+    /// The gate's call at the deadline: true when this call removed the entry (else a decision is in flight or the entry is gone).
+    pub fn take_expired(&self, id: Uuid) -> bool {
+        self.lock().remove_id(id).is_some()
+    }
+
+    /// The gate's own removal on a failure path: true when it removed the entry.
+    pub fn take(&self, id: Uuid) -> bool {
+        self.lock().remove_id(id).is_some()
+    }
+
+    /// Whether an entry for `id` is registered at all: published or not, expired or not, until the gate or a decider
+    /// removes it. A stored `pending` row without one is stale.
+    pub fn registered(&self, id: Uuid) -> bool {
+        self.lock().entry(id).is_some()
+    }
+
+    /// A published, unexpired entry's view and canonical arguments.
+    pub fn get(&self, id: Uuid) -> Option<(ApprovalView, String)> {
+        let inner = self.lock();
+        inner.entry(id).filter(|e| e.visible()).map(|e| (e.view.clone(), e.canonical_args.clone()))
+    }
+
+    /// `principal`'s published, unexpired entries, newest first.
+    pub fn pending_for(&self, principal: PrincipalId) -> Vec<ApprovalView> {
+        self.visible_views(|e| e.view.principal == principal)
+    }
+
+    /// Every published, unexpired entry, newest first.
+    pub fn pending_all(&self) -> Vec<ApprovalView> {
+        self.visible_views(|_| true)
+    }
+
+    fn visible_views(&self, keep: impl Fn(&Entry) -> bool) -> Vec<ApprovalView> {
+        let inner = self.lock();
+        let mut v: Vec<ApprovalView> =
+            inner.slots.values().filter(|e| e.visible() && keep(e)).map(|e| e.view.clone()).collect();
+        v.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        v
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<ApprovalEvent> {
+        self.events.subscribe()
+    }
+
+    /// No subscribers is not an error.
+    pub fn emit(&self, ev: ApprovalEvent) {
+        let _ = self.events.send(ev);
+    }
+
     pub fn pending(&self, key: &SlotKey) -> bool {
-        self.lock().contains_key(key)
+        self.lock().slots.contains_key(key)
     }
 }
 
@@ -349,6 +756,7 @@ pub enum Refusal {
     NoUser,
     ArgsTooLarge,
     PromptFailed,
+    OperatorDenied,
 }
 
 impl Refusal {
@@ -359,6 +767,7 @@ impl Refusal {
             Refusal::NoUser => "no_user",
             Refusal::ArgsTooLarge => "args_too_large",
             Refusal::PromptFailed => "prompt_failed",
+            Refusal::OperatorDenied => "operator_denied",
         }
     }
 
@@ -369,6 +778,7 @@ impl Refusal {
             Refusal::NoUser => "This tool requires approval but no user is present to approve it.",
             Refusal::ArgsTooLarge => "This tool call needs approval but its arguments are too large to review.",
             Refusal::PromptFailed => "The approval request could not be delivered to the user, so the tool call was not run.",
+            Refusal::OperatorDenied => "An operator declined this tool call.",
         }
     }
 }
@@ -410,6 +820,42 @@ mod tests {
     use crate::turn::control::{Owner, SlotKey};
     use kubeclaw_store::PrincipalId;
     use std::time::Duration;
+
+
+    fn view(id: u128, principal: u128) -> ApprovalView {
+        ApprovalView {
+            id: Uuid::from_u128(id),
+            principal: PrincipalId(Uuid::from_u128(principal)),
+            state: ApprovalState::Pending,
+            resolution: None,
+            tool: "echo__t".into(),
+            source: serde_json::json!({"kind": "registry"}),
+            reasons: serde_json::json!([{"kind": "requires_approval"}]),
+            rewritten_by: None,
+            arguments_sha256: arguments_sha256("{}"),
+            turn_id: "turn".into(),
+            channel_instance: "chan".into(),
+            conversation_ref: "conv".into(),
+            created_at: at(),
+            expires_at: at(),
+            decided_at: None,
+        }
+    }
+
+    /// The old tuple shape; the entry belongs to the owner's principal and gets a fresh id.
+    #[allow(clippy::type_complexity)]
+    fn reg<'a>(
+        r: &'a ApprovalRegistry,
+        key: &SlotKey,
+        owner: Owner,
+        _tool: &str,
+        timeout: Duration,
+    ) -> Result<(String, oneshot::Receiver<DecisionMsg>, Guard<'a>, DateTime<Utc>), Collision> {
+        let principal = owner.principal().0.as_u128();
+        let id = Uuid::new_v4().as_u128();
+        let g = r.register(key, owner, view(id, principal), "{}".into(), timeout)?;
+        Ok((g.code, g.rx, g.guard, g.expires_at))
+    }
 
     fn key() -> SlotKey {
         SlotKey::new("chan", "conv")
@@ -658,14 +1104,13 @@ mod tests {
     #[tokio::test]
     async fn decide_matches_case_insensitively_and_is_single_use() {
         let r = ApprovalRegistry::new();
-        let (code, rx, _g, _exp) = r
-            .register(&key(), owner(1), "t", Duration::from_secs(60))
+        let (code, rx, _g, _exp) = reg(&r, &key(), owner(1), "t", Duration::from_secs(60))
             .unwrap();
         assert_eq!(
             r.decide(&key(), &owner(1), &code.to_lowercase(), Decision::Approve),
             Ok(())
         );
-        assert_eq!(rx.await, Ok(Decision::Approve));
+        assert_eq!(rx.await.map(|m| m.decision), Ok(Decision::Approve));
         assert_eq!(
             r.decide(&key(), &owner(1), &code, Decision::Approve),
             Err(NoMatch)
@@ -675,8 +1120,7 @@ mod tests {
     #[tokio::test]
     async fn decide_with_a_dropped_receiver_is_no_match_and_clears_the_entry() {
         let r = ApprovalRegistry::new();
-        let (code, rx, _g, _e) = r
-            .register(&key(), owner(1), "t", Duration::from_secs(60))
+        let (code, rx, _g, _e) = reg(&r, &key(), owner(1), "t", Duration::from_secs(60))
             .unwrap();
         drop(rx);
         assert!(r.pending(&key()));
@@ -690,8 +1134,7 @@ mod tests {
     #[tokio::test]
     async fn wrong_owner_and_wrong_code_leave_the_entry_pending() {
         let r = ApprovalRegistry::new();
-        let (code, _rx, _g, _e) = r
-            .register(&key(), owner(1), "t", Duration::from_secs(60))
+        let (code, _rx, _g, _e) = reg(&r, &key(), owner(1), "t", Duration::from_secs(60))
             .unwrap();
         assert_eq!(
             r.decide(&key(), &owner(2), &code, Decision::Deny),
@@ -718,8 +1161,7 @@ mod tests {
     async fn anonymous_owners_are_split_by_native_identity() {
         let anon = PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL);
         let r = ApprovalRegistry::new();
-        let (code, _rx, _g, _e) = r
-            .register(
+        let (code, _rx, _g, _e) = reg(&r, 
                 &key(),
                 Owner::new(anon, "alice"),
                 "t",
@@ -739,8 +1181,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_expired_entry_is_no_match() {
         let r = ApprovalRegistry::new();
-        let (code, _rx, _g, _e) = r
-            .register(&key(), owner(1), "t", Duration::from_secs(10))
+        let (code, _rx, _g, _e) = reg(&r, &key(), owner(1), "t", Duration::from_secs(10))
             .unwrap();
         tokio::time::advance(Duration::from_secs(11)).await;
         assert_eq!(
@@ -749,14 +1190,58 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn decide_and_take_expired_race_has_exactly_one_winner() {
+        let r = ApprovalRegistry::new();
+        let register = |id: u128| {
+            r.register(&key(), owner(1), view(id, 1), "{}".into(), Duration::from_secs(10)).unwrap()
+        };
+        let sha = arguments_sha256("{}");
+        let decide = |id: u128| {
+            r.decide_by_id(
+                Uuid::from_u128(id),
+                IdCheck::Api { principal: PrincipalId(Uuid::from_u128(1)), arguments_sha256: &sha },
+                Decision::Approve,
+                false,
+                Surface::Api,
+                None,
+            )
+        };
+
+        // A decision taken just before the deadline wins: the gate's `take_expired` finds the entry gone and `rx` holds it.
+        let reg = register(1);
+        r.publish(Uuid::from_u128(1));
+        tokio::time::advance(Duration::from_secs(10) - Duration::from_millis(1)).await;
+        assert_eq!(decide(1), Ok(()));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(!r.take_expired(Uuid::from_u128(1)));
+        let m = reg.rx.await.expect("the decision is in the receiver");
+        assert_eq!(m.decision, Decision::Approve);
+
+        // `take_expired` at the deadline wins: a later decider sees an expired approval, never a pending one.
+        let reg = register(2);
+        r.publish(Uuid::from_u128(2));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(r.take_expired(Uuid::from_u128(2)));
+        assert_eq!(decide(2), Err(DecideError::NotFound), "the entry is gone");
+        drop(reg);
+
+        // A decider that finds the entry past its deadline removes it and reports `Expired`; the gate's receiver closes
+        // without a message, which the gate treats as an expiry.
+        let reg = register(3);
+        r.publish(Uuid::from_u128(3));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert_eq!(decide(3), Err(DecideError::NotPending(ApprovalState::Expired)));
+        assert!(!r.take_expired(Uuid::from_u128(3)));
+        assert!(reg.rx.await.is_err(), "rx closed without a message");
+    }
+
     #[tokio::test]
     async fn guard_drop_removes_the_entry_and_one_entry_per_key() {
         let r = ApprovalRegistry::new();
-        let (code, rx, g, _e) = r
-            .register(&key(), owner(1), "t", Duration::from_secs(60))
+        let (code, rx, g, _e) = reg(&r, &key(), owner(1), "t", Duration::from_secs(60))
             .unwrap();
-        assert!(r
-            .register(&key(), owner(1), "t2", Duration::from_secs(60))
+        assert!(reg(&r, &key(), owner(1), "t2", Duration::from_secs(60))
             .is_err());
         drop(g);
         assert!(!r.pending(&key()));
@@ -765,20 +1250,17 @@ mod tests {
             Err(NoMatch)
         );
         assert!(rx.await.is_err(), "the removed entry's sender is dropped");
-        assert!(r
-            .register(&key(), owner(1), "t2", Duration::from_secs(60))
+        assert!(reg(&r, &key(), owner(1), "t2", Duration::from_secs(60))
             .is_ok());
     }
 
     #[tokio::test(start_paused = true)]
     async fn an_expired_entry_is_vacant_for_register() {
         let r = ApprovalRegistry::new();
-        let (old, old_rx, _g, _e) = r
-            .register(&key(), owner(1), "t", Duration::from_secs(10))
+        let (old, old_rx, _g, _e) = reg(&r, &key(), owner(1), "t", Duration::from_secs(10))
             .unwrap();
         tokio::time::advance(Duration::from_secs(11)).await;
-        let (new, _rx, _g2, _e2) = r
-            .register(&key(), owner(1), "t", Duration::from_secs(10))
+        let (new, _rx, _g2, _e2) = reg(&r, &key(), owner(1), "t", Duration::from_secs(10))
             .unwrap();
         assert!(
             old_rx.await.is_err(),
@@ -794,12 +1276,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_stale_guard_does_not_remove_the_replacement_entry() {
         let r = ApprovalRegistry::new();
-        let (_a, _arx, guard_a, _e) = r
-            .register(&key(), owner(1), "t", Duration::from_secs(10))
+        let (_a, _arx, guard_a, _e) = reg(&r, &key(), owner(1), "t", Duration::from_secs(10))
             .unwrap();
         tokio::time::advance(Duration::from_secs(11)).await;
-        let (b, _brx, _guard_b, _e2) = r
-            .register(&key(), owner(1), "t", Duration::from_secs(60))
+        let (b, _brx, _guard_b, _e2) = reg(&r, &key(), owner(1), "t", Duration::from_secs(60))
             .unwrap();
         drop(guard_a);
         assert!(r.pending(&key()));
@@ -873,5 +1353,283 @@ mod tests {
         assert!(gated(&cap(&["*"], "anything")));
         assert!(!gated(&cap(&["send"], "read")));
         assert!(!gated(&cap(&[], "send")))
+    }
+
+    /// Registers an entry with a known id and digest; `published` makes it visible to the API and admin surfaces.
+    fn reg_id<'a>(r: &'a ApprovalRegistry, id: u128, who: u128, canon: &str, secs: u64, published: bool) -> Registered<'a> {
+        let mut v = view(id, who);
+        v.arguments_sha256 = arguments_sha256(canon);
+        let g = r.register(&key(), owner(who), v, canon.into(), Duration::from_secs(secs)).unwrap();
+        if published {
+            r.publish(Uuid::from_u128(id));
+        }
+        g
+    }
+
+    #[test]
+    fn digest_is_lowercase_hex_sha256_of_the_canonical_string() {
+        // printf '{"a":1}' | sha256sum
+        assert_eq!(arguments_sha256(r#"{"a":1}"#), "015abd7f5cc57a2dd94b7590f04ad8084273905ee33ec5cebeae62276a97f862");
+        assert_eq!(arguments_sha256(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    }
+
+    #[tokio::test]
+    async fn unpublished_entries_are_invisible_to_api_admin_and_lists_but_decidable_by_channel_check() {
+        let r = ApprovalRegistry::new();
+        let id = Uuid::from_u128(7);
+        let g = reg_id(&r, 7, 1, "{}", 60, false);
+        let sha = arguments_sha256("{}");
+        assert!(r.get(id).is_none());
+        assert!(r.pending_for(PrincipalId(Uuid::from_u128(1))).is_empty());
+        assert!(r.pending_all().is_empty());
+        let api = IdCheck::Api { principal: PrincipalId(Uuid::from_u128(1)), arguments_sha256: &sha };
+        assert_eq!(r.decide_by_id(id, api, Decision::Approve, false, Surface::Api, None), Err(DecideError::NotFound));
+        assert_eq!(
+            r.decide_by_id(id, IdCheck::Admin, Decision::Deny, true, Surface::Admin(PrincipalId(Uuid::from_u128(9))), None),
+            Err(DecideError::NotFound)
+        );
+        let (o, k) = (owner(1), key());
+        let ch = IdCheck::Channel { owner: &o, slot: &k, arguments_sha256: &sha };
+        assert_eq!(r.decide_by_id(id, ch, Decision::Approve, false, Surface::Channel, None), Ok(()));
+        let msg = g.rx.await.unwrap();
+        assert_eq!((msg.decision, msg.operator, msg.surface), (Decision::Approve, false, Surface::Channel));
+        // published: visible and listed, newest first
+        let _a = reg_id(&r, 8, 1, "{}", 60, true);
+        assert_eq!(r.get(Uuid::from_u128(8)).map(|(v, c)| (v.id, c)), Some((Uuid::from_u128(8), "{}".to_string())));
+        assert_eq!(r.pending_for(PrincipalId(Uuid::from_u128(1))).len(), 1);
+        assert_eq!(r.pending_all().len(), 1);
+        assert!(r.pending_for(PrincipalId(Uuid::from_u128(2))).is_empty());
+    }
+
+    #[tokio::test]
+    async fn api_check_mismatched_digest_is_arguments_mismatch_and_leaves_the_entry() {
+        let r = ApprovalRegistry::new();
+        let id = Uuid::from_u128(7);
+        let g = reg_id(&r, 7, 1, "{}", 60, true);
+        let p = PrincipalId(Uuid::from_u128(1));
+        let wrong = arguments_sha256("{\"x\":1}");
+        let bad = IdCheck::Api { principal: p, arguments_sha256: &wrong };
+        assert_eq!(r.decide_by_id(id, bad, Decision::Approve, false, Surface::Api, None), Err(DecideError::ArgumentsMismatch));
+        assert!(r.get(id).is_some(), "the entry stays pending");
+        let right = arguments_sha256("{}");
+        let ok = IdCheck::Api { principal: p, arguments_sha256: &right };
+        assert_eq!(r.decide_by_id(id, ok, Decision::Deny, false, Surface::Api, None), Ok(()));
+        let msg = g.rx.await.unwrap();
+        assert_eq!((msg.decision, msg.surface), (Decision::Deny, Surface::Api));
+        assert_eq!(
+            r.decide_by_id(id, IdCheck::Api { principal: p, arguments_sha256: &right }, Decision::Deny, false, Surface::Api, None),
+            Err(DecideError::NotFound),
+            "single use"
+        );
+    }
+
+    #[tokio::test]
+    async fn api_check_foreign_principal_is_not_found() {
+        let r = ApprovalRegistry::new();
+        let id = Uuid::from_u128(7);
+        let _g = reg_id(&r, 7, 1, "{}", 60, true);
+        let wrong_digest = arguments_sha256("other");
+        // The principal check precedes the digest check, so a foreigner learns nothing about the digest either.
+        for sha in [arguments_sha256("{}"), wrong_digest] {
+            let c = IdCheck::Api { principal: PrincipalId(Uuid::from_u128(2)), arguments_sha256: &sha };
+            assert_eq!(r.decide_by_id(id, c, Decision::Approve, false, Surface::Api, None), Err(DecideError::NotFound));
+        }
+        assert!(r.get(id).is_some());
+        let missing = IdCheck::Api { principal: PrincipalId(Uuid::from_u128(2)), arguments_sha256: "" };
+        assert_eq!(
+            r.decide_by_id(Uuid::from_u128(99), missing, Decision::Approve, false, Surface::Api, None),
+            Err(DecideError::NotFound)
+        );
+    }
+
+    #[tokio::test]
+    async fn channel_check_requires_owner_slot_and_digest() {
+        let r = ApprovalRegistry::new();
+        let id = Uuid::from_u128(7);
+        let _g = reg_id(&r, 7, 1, "{}", 60, false);
+        let sha = arguments_sha256("{}");
+        let other_sha = arguments_sha256("x");
+        let (o1, o2, k, other_k) = (owner(1), owner(2), key(), SlotKey::new("chan", "elsewhere"));
+        let cases = [
+            IdCheck::Channel { owner: &o2, slot: &k, arguments_sha256: &sha },
+            IdCheck::Channel { owner: &o1, slot: &other_k, arguments_sha256: &sha },
+            IdCheck::Channel { owner: &o1, slot: &k, arguments_sha256: &other_sha },
+        ];
+        for c in cases {
+            assert_eq!(r.decide_by_id(id, c, Decision::Approve, false, Surface::Channel, None), Err(DecideError::NotFound));
+        }
+        assert!(r.pending(&key()), "every mismatch leaves the entry pending");
+        let ok = IdCheck::Channel { owner: &o1, slot: &k, arguments_sha256: &sha };
+        assert_eq!(r.decide_by_id(id, ok, Decision::Approve, false, Surface::Channel, None), Ok(()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn take_rejects_past_the_deadline() {
+        let r = ApprovalRegistry::new();
+        let sha = arguments_sha256("{}");
+        let p = PrincipalId(Uuid::from_u128(1));
+        let (o, k) = (owner(1), key());
+        let _a = reg_id(&r, 7, 1, "{}", 10, true);
+        tokio::time::advance(Duration::from_secs(11)).await;
+        let api = IdCheck::Api { principal: p, arguments_sha256: &sha };
+        assert_eq!(
+            r.decide_by_id(Uuid::from_u128(7), api, Decision::Approve, false, Surface::Api, None),
+            Err(DecideError::NotPending(ApprovalState::Expired))
+        );
+        assert!(!r.pending(&k), "the expired entry was removed");
+        // by code
+        let g = reg_id(&r, 8, 1, "{}", 10, true);
+        tokio::time::advance(Duration::from_secs(11)).await;
+        assert_eq!(r.decide(&k, &o, &g.code, Decision::Approve), Err(NoMatch));
+        // admin sees expiry as not pending; the channel check cannot tell it from a missing entry
+        let g = reg_id(&r, 9, 1, "{}", 10, true);
+        tokio::time::advance(Duration::from_secs(11)).await;
+        assert_eq!(
+            r.decide_by_id(Uuid::from_u128(9), IdCheck::Admin, Decision::Deny, true, Surface::Admin(p), None),
+            Err(DecideError::NotPending(ApprovalState::Expired))
+        );
+        drop(g);
+        let _g = reg_id(&r, 10, 1, "{}", 10, false);
+        tokio::time::advance(Duration::from_secs(11)).await;
+        let ch = IdCheck::Channel { owner: &o, slot: &k, arguments_sha256: &sha };
+        assert_eq!(
+            r.decide_by_id(Uuid::from_u128(10), ch, Decision::Approve, false, Surface::Channel, None),
+            Err(DecideError::NotFound)
+        );
+        assert!(!r.pending(&k));
+    }
+
+    #[tokio::test]
+    async fn take_expired_after_a_decision_returns_false() {
+        let r = ApprovalRegistry::new();
+        let g = reg_id(&r, 7, 1, "{}", 60, true);
+        assert_eq!(r.decide(&key(), &owner(1), &g.code, Decision::Approve), Ok(()));
+        assert!(!r.take_expired(Uuid::from_u128(7)));
+        let _g2 = reg_id(&r, 8, 1, "{}", 60, true);
+        assert!(r.take_expired(Uuid::from_u128(8)));
+        assert!(!r.take(Uuid::from_u128(8)));
+    }
+
+    #[tokio::test]
+    async fn the_guard_removes_by_id_only_while_it_is_the_same_entry() {
+        let r = ApprovalRegistry::new();
+        let g = reg_id(&r, 7, 1, "{}", 60, true);
+        assert!(r.take(Uuid::from_u128(7)));
+        let _newer = reg_id(&r, 8, 1, "{}", 60, true);
+        drop(g);
+        assert!(r.get(Uuid::from_u128(8)).is_some(), "a stale guard leaves the replacement alone");
+    }
+
+    #[tokio::test]
+    async fn events_reach_subscribers() {
+        let r = ApprovalRegistry::new();
+        r.emit(ApprovalEvent::Created(view(1, 1))); // no receivers: ignored
+        let mut a = r.subscribe();
+        let mut b = r.subscribe();
+        r.emit(ApprovalEvent::Created(view(2, 1)));
+        r.emit(ApprovalEvent::Resolved(view(2, 1)));
+        for rx in [&mut a, &mut b] {
+            assert!(matches!(rx.recv().await, Ok(ApprovalEvent::Created(v)) if v.id == Uuid::from_u128(2)));
+            assert!(matches!(rx.recv().await, Ok(ApprovalEvent::Resolved(v)) if v.id == Uuid::from_u128(2)));
+        }
+    }
+
+    #[test]
+    fn state_and_resolution_strings_are_exact() {
+        let states = [
+            (ApprovalState::Pending, "pending"),
+            (ApprovalState::Approved, "approved"),
+            (ApprovalState::Denied, "denied"),
+            (ApprovalState::Expired, "expired"),
+            (ApprovalState::Cancelled, "cancelled"),
+        ];
+        for (s, text) in states {
+            assert_eq!(s.as_str(), text);
+            assert_eq!(ApprovalState::parse(text), Some(s));
+            assert_eq!(serde_json::to_value(s).unwrap(), serde_json::json!(text));
+        }
+        let resolutions = [
+            (Resolution::Channel, "channel"),
+            (Resolution::Api, "api"),
+            (Resolution::Admin, "admin"),
+            (Resolution::Timeout, "timeout"),
+            (Resolution::TurnCancelled, "turn_cancelled"),
+            (Resolution::RecordFailed, "record_failed"),
+            (Resolution::CoordinatorRestart, "coordinator_restart"),
+        ];
+        for (s, text) in resolutions {
+            assert_eq!(s.as_str(), text);
+            assert_eq!(Resolution::parse(text), Some(s));
+            assert_eq!(serde_json::to_value(s).unwrap(), serde_json::json!(text));
+        }
+        assert_eq!((ApprovalState::parse("Pending"), Resolution::parse("")), (None, None));
+    }
+
+    #[test]
+    fn surfaces_name_their_audit_via_and_resolution() {
+        let p = PrincipalId(Uuid::from_u128(5));
+        assert_eq!(Surface::Channel.via("kc-web"), "channel:kc-web");
+        assert_eq!(Surface::Api.via("kc-web"), "api");
+        assert_eq!(Surface::Admin(p).via("kc-web"), format!("admin:{}", Uuid::from_u128(5)));
+        assert_eq!(
+            (Surface::Channel.resolution(), Surface::Api.resolution(), Surface::Admin(p).resolution()),
+            (Resolution::Channel, Resolution::Api, Resolution::Admin)
+        );
+    }
+
+    #[test]
+    fn the_view_serializes_without_the_principal_and_maps_to_proto() {
+        let mut v = view(3, 1);
+        let j = serde_json::to_value(&v).unwrap();
+        assert!(j.get("principal").is_none());
+        assert_eq!((j["state"].as_str(), j["resolution"].is_null()), (Some("pending"), true));
+        let p = v.to_proto();
+        assert_eq!((p.resolution.as_str(), p.rewritten_by.as_str(), p.decided_at.as_str()), ("", "", ""));
+        assert_eq!(p.created_at, "2026-01-02T03:04:05.000Z");
+        assert_eq!(p.source_json, r#"{"kind":"registry"}"#);
+        v.state = ApprovalState::Denied;
+        v.resolution = Some(Resolution::Admin);
+        v.rewritten_by = Some("g".into());
+        v.decided_at = Some(at());
+        let p = v.to_proto();
+        assert_eq!((p.state.as_str(), p.resolution.as_str(), p.rewritten_by.as_str()), ("denied", "admin", "g"));
+        assert_eq!(p.decided_at, "2026-01-02T03:04:05.000Z");
+    }
+
+    #[test]
+    fn source_and_reasons_follow_the_spec() {
+        let src = ToolSource::Registry(crate::jobs::ToolManifestRow {
+            requires_approval: false,
+            parallel_safe: false,
+            user_services: false,
+            name: "t".into(),
+            image: format!("r.example/t@sha256:{}", "0".repeat(64)),
+            description: "d".into(),
+            args_json_schema: serde_json::json!({}),
+            credentials: vec![],
+            resources: serde_json::json!({}),
+            timeout_seconds: 30,
+            needs_workspace: false,
+            uses: Default::default(),
+            identity_claims: None,
+            background_deadline_seconds: None,
+            background_reporting: false,
+            scratch_mib: None,
+            run_as: None,
+            shm_mib: None,
+        });
+        assert_eq!(approval_source(&src), serde_json::json!({"kind": "registry"}));
+        assert_eq!(approval_reasons(&src, true, &[]), serde_json::json!([{"kind": "egress_profile"}]));
+        let asked = [("a", Some("why")), ("b", None)];
+        assert_eq!(
+            approval_reasons(&src, false, &asked),
+            serde_json::json!([{"kind": "guard_ask", "guard": "a", "message": "why"}, {"kind": "guard_ask", "guard": "b"}])
+        );
+    }
+
+    #[test]
+    fn operator_denied_refusal_text_and_reason() {
+        assert_eq!(Refusal::OperatorDenied.reason(), "operator_denied");
+        assert_eq!(Refusal::OperatorDenied.text(), "An operator declined this tool call.");
     }
 }

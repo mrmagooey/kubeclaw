@@ -276,6 +276,19 @@ pub async fn insert_approval_audit(
     turn_id: Option<&str>,
     via: &str,
 ) -> anyhow::Result<()> {
+    insert_approval_audit_in(pool, principal, qualified_tool, reason, turn_id, via).await
+}
+
+/// `insert_approval_audit` on a caller-chosen executor, so a resolution can write it in the same transaction as the
+/// `approval_request` update (spec section 3).
+pub async fn insert_approval_audit_in(
+    exec: impl sqlx::PgExecutor<'_>,
+    principal: Uuid,
+    qualified_tool: &str,
+    reason: &str,
+    turn_id: Option<&str>,
+    via: &str,
+) -> anyhow::Result<()> {
     let verdict = if reason == "approved" {
         "allow"
     } else {
@@ -291,7 +304,7 @@ pub async fn insert_approval_audit(
     .bind(reason)
     .bind(turn_id)
     .bind(via)
-    .execute(pool)
+    .execute(exec)
     .await?;
     Ok(())
 }

@@ -77,6 +77,8 @@ async fn main() -> anyhow::Result<()> {
         conversation_kind: 0,
         attested_fingerprint: String::new(),
         native_message_id: String::new(),
+        approval_id: String::new(),
+        arguments_sha256: String::new(),
     };
 
     // `bad-retraction`: a MessageRetracted with an EMPTY id, then a well-formed Inbound, from a Register that did not declare

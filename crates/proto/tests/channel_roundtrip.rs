@@ -1,5 +1,5 @@
 use kubeclaw_proto::channel::{
-    channel_msg, coordinator_msg, Ack, AttachmentRef, ChannelMsg, Control, ConversationKind,
+    Approval, ApprovalRequest, ApprovalResolved, channel_msg, coordinator_msg, Ack, AttachmentRef, ChannelMsg, Control, ConversationKind,
     CoordinatorMsg, DeleteConversationRequest, DeleteConversationResponse, Error, Features, IdentityEvent,
     IdentityEventKind, Inbound, Link, MessageRetracted, OutboundEnd, OutboundOrigin, OutboundStart, Presence, Redact,
     SignedRequest, ToolFailure,
@@ -24,6 +24,8 @@ fn inbound_survives_a_roundtrip() {
             conversation_kind: 0,
             attested_fingerprint: String::new(),
             native_message_id: String::new(),
+            approval_id: String::new(),
+            arguments_sha256: String::new(),
         })),
     };
     let bytes = msg.encode_to_vec();
@@ -63,6 +65,8 @@ fn inbound_with_a_signed_request_survives_a_roundtrip() {
             conversation_kind: 0,
             attested_fingerprint: String::new(),
             native_message_id: String::new(),
+            approval_id: String::new(),
+            arguments_sha256: String::new(),
         })),
     };
     let bytes = msg.encode_to_vec();
@@ -91,6 +95,8 @@ fn inbound_without_a_signed_request_still_roundtrips_to_none() {
         conversation_kind: 0,
         attested_fingerprint: String::new(),
         native_message_id: String::new(),
+        approval_id: String::new(),
+        arguments_sha256: String::new(),
     };
     let bytes = msg.encode_to_vec();
     let back = Inbound::decode(&bytes[..]).expect("decode");
@@ -740,4 +746,79 @@ fn an_old_decoder_ignores_payload_6() {
         payload: Some(channel_msg::Payload::Inbound(Inbound { text: "hi".into(), ..Default::default() })),
     };
     assert_eq!(OldEnvelope::decode(&inbound.encode_to_vec()[..]).unwrap().inbound.unwrap().text, "hi");
+}
+
+#[test]
+fn features_approvals_round_trips() {
+    assert!(!Features::default().approvals, "an undeclared feature reads false");
+    let f = Features { approvals: true, ..Default::default() };
+    let bytes = f.encode_to_vec();
+    assert_eq!(bytes, vec![0x60, 0x01], "Features field 12, varint");
+    assert!(Features::decode(&bytes[..]).unwrap().approvals);
+}
+
+fn sample_approval() -> Approval {
+    Approval {
+        id: "0b0c6a9e-0000-4000-8000-000000000001".into(),
+        state: "pending".into(),
+        resolution: String::new(),
+        tool: "cap__send".into(),
+        source_json: r#"{"kind":"capability","capability":"cap"}"#.into(),
+        reasons_json: r#"[{"kind":"requires_approval"}]"#.into(),
+        rewritten_by: "guard-a".into(),
+        arguments_sha256: "ab".repeat(32),
+        turn_id: "turn-1".into(),
+        channel_instance: "inst".into(),
+        conversation_ref: "conv".into(),
+        created_at: "2026-11-20T10:00:00Z".into(),
+        expires_at: "2026-11-20T10:05:00Z".into(),
+        decided_at: String::new(),
+    }
+}
+
+#[test]
+fn approval_request_and_resolved_round_trip() {
+    let req = CoordinatorMsg {
+        payload: Some(coordinator_msg::Payload::ApprovalRequest(ApprovalRequest {
+            approval: Some(sample_approval()),
+            arguments_json: r#"{"to":"x"}"#.into(),
+            prompt_text: "Approve? /approve abc".into(),
+        })),
+    };
+    assert_eq!(req, CoordinatorMsg::decode(&req.encode_to_vec()[..]).unwrap());
+    let res = CoordinatorMsg {
+        payload: Some(coordinator_msg::Payload::ApprovalResolved(ApprovalResolved {
+            approval_id: "id".into(),
+            state: "approved".into(),
+            resolution: "channel".into(),
+            conversation_ref: "conv".into(),
+        })),
+    };
+    assert_eq!(res, CoordinatorMsg::decode(&res.encode_to_vec()[..]).unwrap());
+    // Tags 7 and 8 of the payload oneof.
+    assert_eq!(req.encode_to_vec()[0], 0x3a);
+    assert_eq!(res.encode_to_vec()[0], 0x42);
+}
+
+#[test]
+fn approve_and_deny_controls_have_values_2_and_3() {
+    assert_eq!(Control::Approve as i32, 2);
+    assert_eq!(Control::Deny as i32, 3);
+    let i = Inbound { control: Control::Deny as i32, ..Default::default() };
+    assert_eq!(Inbound::decode(&i.encode_to_vec()[..]).unwrap().control(), Control::Deny);
+}
+
+#[test]
+fn inbound_approval_fields_round_trip() {
+    let i = Inbound {
+        control: Control::Approve as i32,
+        approval_id: "id".into(),
+        arguments_sha256: "cd".repeat(32),
+        ..Default::default()
+    };
+    let back = Inbound::decode(&i.encode_to_vec()[..]).unwrap();
+    assert_eq!(back.approval_id, "id");
+    assert_eq!(back.arguments_sha256, "cd".repeat(32));
+    let bare = Inbound::decode(&Inbound::default().encode_to_vec()[..]).unwrap();
+    assert!(bare.approval_id.is_empty() && bare.arguments_sha256.is_empty());
 }

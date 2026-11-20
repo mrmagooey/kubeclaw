@@ -3273,3 +3273,81 @@ pub fn approval_prompt_code(text: &str) -> String {
         .unwrap_or_default()
         .to_string()
 }
+
+/// A long-lived SSE response read on a background thread: every event arrives as `(event name, data)`, where the name is
+/// empty for an event without an `event:` line and the data is the JSON of its `data:` line (a non-JSON data line is kept
+/// as a string). Comments (`: keepalive`) are skipped. The thread ends when the server closes the stream; a stream the
+/// test abandons is closed with its port-forward.
+pub struct SseCollector {
+    events: std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
+    status: std::sync::Arc<std::sync::Mutex<Option<u16>>>,
+    closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl SseCollector {
+    /// Sends `request` on a background thread and collects its SSE body. Give the request a timeout longer than the test.
+    pub fn start(request: reqwest::blocking::RequestBuilder) -> SseCollector {
+        use std::io::BufRead;
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let status = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (ev, st, cl) = (events.clone(), status.clone(), closed.clone());
+        std::thread::spawn(move || {
+            if let Ok(resp) = request.send() {
+                *st.lock().unwrap() = Some(resp.status().as_u16());
+                let (mut name, mut data) = (String::new(), String::new());
+                for line in std::io::BufReader::new(resp).lines() {
+                    let Ok(line) = line else { break };
+                    if let Some(v) = line.strip_prefix("event:") {
+                        name = v.trim().to_string();
+                    } else if let Some(v) = line.strip_prefix("data:") {
+                        let v = v.strip_prefix(' ').unwrap_or(v);
+                        if !data.is_empty() {
+                            data.push('\n');
+                        }
+                        data.push_str(v);
+                    } else if line.is_empty() && !data.is_empty() {
+                        let value = serde_json::from_str(&data).unwrap_or(serde_json::Value::String(data.clone()));
+                        ev.lock().unwrap().push((std::mem::take(&mut name), value));
+                        data.clear();
+                    }
+                }
+            }
+            cl.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        SseCollector { events, status, closed }
+    }
+
+    /// Every event read so far, oldest first.
+    pub fn events(&self) -> Vec<(String, serde_json::Value)> {
+        self.events.lock().unwrap().clone()
+    }
+
+    /// The HTTP status once the response headers have arrived.
+    pub fn status(&self) -> Option<u16> {
+        *self.status.lock().unwrap()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Waits for the first event named `name` at index `skip` or later; returns its data and the index after it.
+    pub fn wait_event(&self, name: &str, skip: usize, budget: Duration) -> Result<(serde_json::Value, usize)> {
+        wait_until(
+            &format!("an SSE event {name:?}"),
+            budget,
+            Duration::from_millis(200),
+            || {
+                Ok(self
+                    .events()
+                    .into_iter()
+                    .enumerate()
+                    .skip(skip)
+                    .find(|(_, (n, _))| n == name)
+                    .map(|(i, (_, d))| (d, i + 1)))
+            },
+            || format!("{:?} (closed: {}, status: {:?})", self.events(), self.is_closed(), self.status()),
+        )
+    }
+}

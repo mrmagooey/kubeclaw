@@ -59,6 +59,7 @@ struct Config {
     declare_consulted_links: bool,
     declare_presence: bool,
     declare_tool_events: bool,
+    declare_approvals: bool,
     /// A12: the coordinator's blob upload origin (e.g.
     /// `http://127.0.0.1:<port-forwarded-9001>` in e2e, or the in-cluster
     /// Service DNS name in a real deployment) -- a second address from
@@ -117,6 +118,10 @@ impl Config {
             declare_tool_events: std::env::var("KUBECLAW_CHANNEL_DECLARE_TOOL_EVENTS")
                 .map(|v| v == "true")
                 .unwrap_or(false),
+            // TEST VEHICLE: default off; only the exact value "true" declares approvals.
+            declare_approvals: std::env::var("KUBECLAW_CHANNEL_DECLARE_APPROVALS")
+                .map(|v| v == "true")
+                .unwrap_or(false),
             blob_base_url: std::env::var("KUBECLAW_BLOB_BASE_URL")
                 .expect("KUBECLAW_BLOB_BASE_URL must be set"),
         }
@@ -139,6 +144,7 @@ impl Config {
                 max_message_bytes: self.max_message_bytes,
                 tool_events: self.declare_tool_events,
                 retractions: false,
+                approvals: self.declare_approvals,
             }),
         }
     }
@@ -182,6 +188,8 @@ fn build_inbound(
         conversation_kind: 0,
         attested_fingerprint: String::new(),
         native_message_id: String::new(),
+        approval_id: String::new(),
+        arguments_sha256: String::new(),
     }
 }
 
@@ -192,13 +200,19 @@ const CANCEL_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 /// non-empty key (a replay must not cancel the sender's next turn), so every `POST /cancel` is a
 /// distinct request and needs its own.
 fn fresh_cancel_key() -> String {
+    fresh_key("cancel")
+}
+
+/// A key unique to this process run: `<prefix>-<unix nanos>-<counter>`. The counter alone separates keys made in the
+/// same nanosecond, and the prefix keeps each kind of control in its own namespace.
+fn fresh_key(prefix: &str) -> String {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or_default();
-    format!("cancel-{nanos}-{n}")
+    format!("{prefix}-{nanos}-{n}")
 }
 
 /// The CANCEL `Inbound` (docs/specs/2026-10-05-v2-turn-control.md §3): `text` and attachments are
@@ -220,7 +234,28 @@ fn build_cancel(conversation: &str, user: &str) -> Inbound {
         conversation_kind: 0,
         attested_fingerprint: String::new(),
         native_message_id: String::new(),
+        approval_id: String::new(),
+        arguments_sha256: String::new(),
     }
+}
+
+/// The approve/deny control `Inbound` (docs/specs/2026-11-20-v2-structured-approvals.md section 4.4): no text, no
+/// attachments, the approval id and the digest of the arguments the user saw. The idempotency key is always fresh (the
+/// coordinator deduplicates on it, and a client-chosen key could collide with another waiter's).
+fn build_approval_control(
+    conversation: &str,
+    user: &str,
+    approve: bool,
+    approval_id: &str,
+    arguments_sha256: &str,
+) -> Inbound {
+    use kubeclaw_proto::channel::Control;
+    let mut i = build_cancel(conversation, user);
+    i.control = if approve { Control::Approve } else { Control::Deny } as i32;
+    i.approval_id = approval_id.to_string();
+    i.arguments_sha256 = arguments_sha256.to_string();
+    i.idempotency_key = fresh_key("approval");
+    i
 }
 
 /// The coordinator's positive ack text for a CANCEL that cancelled something (spec R4).
@@ -231,10 +266,10 @@ fn cancel_succeeded(text: &str, error: &Option<String>) -> bool {
     error.is_none() && text == CANCEL_ACK_TEXT
 }
 
-/// The coordinator answers EVERY CANCEL with exactly one End on its own turn id (spec R4):
+/// The coordinator answers EVERY control (CANCEL, approve, deny) with exactly one End on its own turn id (spec R4):
 /// success `text = "cancelled"`, otherwise a coded error. No reply within `timeout` is `None`
 /// -- never inferred as success.
-async fn await_cancel_reply(
+async fn await_control_reply(
     rx: &mut mpsc::Receiver<TurnEvent>,
     timeout: Duration,
 ) -> Option<(String, String, Option<String>)> {
@@ -477,6 +512,8 @@ enum TurnEvent {
     Chunk(String),
     /// TEST VEHICLE: a typing indicator, surfaced as an SSE `typing` event only so the e2e suite can observe it.
     Typing { conversation: String, typing: bool },
+    /// TEST VEHICLE: an `approval_request` / `approval_resolved` SSE event (event name and JSON data).
+    Approval { event: &'static str, data: serde_json::Value },
     Done {
         turn_id: String,
         text: String,
@@ -538,6 +575,9 @@ struct TurnBinder {
     /// binder to strict binding: an End whose Start was never seen (every redelivered end) is never given to an
     /// unrelated waiter by the legacy oldest-waiter rule.
     ack_outbox: std::sync::OnceLock<mpsc::Sender<Outbox>>,
+    /// approval id -> the waiter its `approval_request` was shown on, so the matching `approval_resolved` (which
+    /// carries no turn id) reaches the same SSE stream. Removed when the resolution is forwarded.
+    approval_waiters: Mutex<HashMap<String, mpsc::Sender<TurnEvent>>>,
 }
 
 /// Ends kept per conversation inbox (spec 2026-10-19 section 8).
@@ -810,6 +850,17 @@ impl TurnBinder {
         self.bound.lock().unwrap().get(turn_id).cloned()
     }
 
+    /// Remembers which waiter an approval request went to; entries whose request has gone away are dropped.
+    fn track_approval(&self, approval_id: &str, tx: mpsc::Sender<TurnEvent>) {
+        let mut m = self.approval_waiters.lock().unwrap();
+        m.retain(|_, w| !w.is_closed());
+        m.insert(approval_id.to_string(), tx);
+    }
+
+    fn take_approval_waiter(&self, approval_id: &str) -> Option<mpsc::Sender<TurnEvent>> {
+        self.approval_waiters.lock().unwrap().remove(approval_id)
+    }
+
     /// Forgets an unclaimed turn once its End has been handled.
     fn forget_unclaimed(&self, turn_id: &str) {
         self.unclaimed.lock().unwrap().remove(turn_id);
@@ -833,7 +884,11 @@ impl TurnBinder {
     }
 
     fn release(&self, turn_id: &str) {
-        self.bound.lock().unwrap().remove(turn_id);
+        let released = self.bound.lock().unwrap().remove(turn_id);
+        if let Some(tx) = released {
+            // Approvals shown on that waiter can no longer be resolved onto it.
+            self.approval_waiters.lock().unwrap().retain(|_, w| !w.same_channel(&tx));
+        }
     }
 
     /// Handles an End carrying `duplicate_delivery` (guide: never render it). It answers a RESEND of a message the
@@ -893,14 +948,30 @@ async fn post_cancel(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CancelRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let (tx, mut rx) = mpsc::channel::<TurnEvent>(8);
     let cancel = build_cancel(&req.conversation, &req.user);
+    let (_, text, error) = send_control_and_await_reply(&state, cancel, "cancel").await?;
+    Ok(Json(serde_json::json!({
+        "cancelled": cancel_succeeded(&text, &error),
+        "text": text,
+        "error": error,
+    })))
+}
+
+/// Sends a control `Inbound` and waits for the coordinator's single reply (`what` names the control in the ack's
+/// native id and the 504 message). The reply's turn is released and acknowledged; `503` if the link is down, `504` if
+/// no reply came in time. Returns `(turn_id, text, error)`.
+async fn send_control_and_await_reply(
+    state: &AppState,
+    control: Inbound,
+    what: &str,
+) -> Result<(String, String, Option<String>), (StatusCode, String)> {
+    let (tx, mut rx) = mpsc::channel::<TurnEvent>(8);
     state
         .turns
-        .register_waiter(&cancel.conversation_ref, &cancel.idempotency_key, tx.clone());
+        .register_waiter(&control.conversation_ref, &control.idempotency_key, tx.clone());
     state
         .outbox_tx
-        .send(Outbox::Inbound(Box::new(cancel)))
+        .send(Outbox::Inbound(Box::new(control)))
         .await
         .map_err(|_| {
             state.turns.forget_waiter(&tx);
@@ -909,7 +980,7 @@ async fn post_cancel(
                 "coordinator link down".to_string(),
             )
         })?;
-    match await_cancel_reply(&mut rx, CANCEL_REPLY_TIMEOUT).await {
+    match await_control_reply(&mut rx, CANCEL_REPLY_TIMEOUT).await {
         Some((turn_id, text, error)) => {
             state.turns.release(&turn_id);
             state.turns.mark_acked(&turn_id);
@@ -917,24 +988,59 @@ async fn post_cancel(
                 .outbox_tx
                 .send(Outbox::Ack(Ack {
                     turn_id: turn_id.clone(),
-                    native_message_id: format!("http:cancel:{turn_id}"),
+                    native_message_id: format!("http:{what}:{turn_id}"),
                     error: None,
                 }))
                 .await;
-            Ok(Json(serde_json::json!({
-                "cancelled": cancel_succeeded(&text, &error),
-                "text": text,
-                "error": error,
-            })))
+            Ok((turn_id, text, error))
         }
         None => {
             state.turns.forget_waiter(&tx);
             Err((
                 StatusCode::GATEWAY_TIMEOUT,
-                "no reply from the coordinator to the cancel request".to_string(),
+                format!("no reply from the coordinator to the {what} request"),
             ))
         }
     }
+}
+
+#[derive(Deserialize)]
+struct ApprovalDecisionRequest {
+    user: String,
+    conversation_ref: String,
+    approval_id: String,
+    /// `"approve"` or `"deny"`.
+    decision: String,
+    arguments_sha256: String,
+}
+
+/// `POST /approval`: sends an approve/deny control for a pending approval
+/// (docs/specs/2026-11-20-v2-structured-approvals.md section 4.4) and returns the coordinator's single reply the way
+/// `/cancel` does: `accepted: true` only when the reply carries no error (the coordinator answers "Approved." or
+/// "Denied." immediately; the real outcome follows as an `approval_resolved` event); the coded error otherwise
+/// (e.g. `no_pending_approval`, `approval_control_not_supported`); `504` when it never replied.
+async fn post_approval(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ApprovalDecisionRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let approve = match req.decision.as_str() {
+        "approve" => true,
+        "deny" => false,
+        _ => return Err((StatusCode::BAD_REQUEST, "decision must be \"approve\" or \"deny\"".to_string())),
+    };
+    let control = build_approval_control(
+        &req.conversation_ref,
+        &req.user,
+        approve,
+        &req.approval_id,
+        &req.arguments_sha256,
+    );
+    let (_, text, error) = send_control_and_await_reply(&state, control, "approval").await?;
+    Ok(Json(serde_json::json!({
+        "accepted": error.is_none(),
+        "text": text,
+        "error": error,
+    })))
 }
 
 type EventStream = BoxStream<'static, Result<Event, Infallible>>;
@@ -959,6 +1065,42 @@ fn render_attachments(a: &[AttachmentRef]) -> serde_json::Value {
     a.iter()
         .map(|a| serde_json::json!({"uri": a.uri, "mime": a.mime, "size": a.size, "sha256": a.sha256, "name": a.name}))
         .collect()
+}
+
+/// The `approval_request` SSE data: the `Approval` with its proto field names, plus the canonical arguments string
+/// and the text prompt. `source_json` / `reasons_json` are passed through as the JSON strings the proto carries.
+fn render_approval_request(r: &kubeclaw_proto::channel::ApprovalRequest) -> serde_json::Value {
+    let default = kubeclaw_proto::channel::Approval::default();
+    let a = r.approval.as_ref().unwrap_or(&default);
+    serde_json::json!({
+        "approval": {
+            "id": a.id,
+            "state": a.state,
+            "resolution": a.resolution,
+            "tool": a.tool,
+            "source_json": a.source_json,
+            "reasons_json": a.reasons_json,
+            "rewritten_by": a.rewritten_by,
+            "arguments_sha256": a.arguments_sha256,
+            "turn_id": a.turn_id,
+            "channel_instance": a.channel_instance,
+            "conversation_ref": a.conversation_ref,
+            "created_at": a.created_at,
+            "expires_at": a.expires_at,
+            "decided_at": a.decided_at,
+        },
+        "arguments_json": r.arguments_json,
+        "prompt_text": r.prompt_text,
+    })
+}
+
+fn render_approval_resolved(r: &kubeclaw_proto::channel::ApprovalResolved) -> serde_json::Value {
+    serde_json::json!({
+        "approval_id": r.approval_id,
+        "state": r.state,
+        "resolution": r.resolution,
+        "conversation_ref": r.conversation_ref,
+    })
 }
 
 fn render_done(
@@ -1012,6 +1154,7 @@ fn build_router(state: Arc<AppState>) -> Router {
             post(post_message).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
         .route("/cancel", post(post_cancel))
+        .route("/approval", post(post_approval))
         .route("/healthz", get(healthz))
         .route("/unsolicited", get(get_unsolicited))
         .route("/history", get(get_history))
@@ -1341,6 +1484,9 @@ async fn post_message(
                 TurnEvent::Typing { conversation, typing } => {
                     let _ = render_tx.send(TurnEvent::Typing { conversation, typing }).await;
                 }
+                TurnEvent::Approval { event, data } => {
+                    let _ = render_tx.send(TurnEvent::Approval { event, data }).await;
+                }
                 TurnEvent::Done {
                     turn_id,
                     text,
@@ -1404,6 +1550,9 @@ async fn post_message(
                 }
                 TurnEvent::Typing { conversation, typing } => {
                     yield Ok(Event::default().event("typing").data(render_typing(&conversation, typing).to_string()));
+                }
+                TurnEvent::Approval { event, data } => {
+                    yield Ok(Event::default().event(event).data(data.to_string()));
                 }
                 TurnEvent::Done { text, attachments, consulted_links, tool_failures, .. } => {
                     yield Ok(Event::default().data(render_done(&text, &attachments, &consulted_links, &tool_failures).to_string()));
@@ -1530,6 +1679,25 @@ async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder, declared: &Declared) 
         }
         // Redact is only sent to adapters that declared Features.redaction; this one does not.
         Some(coordinator_msg::Payload::Redact(_)) | None => {}
+        // Approval frames are sent only to a session that declared Features.approvals, and are live-only. The request
+        // names its turn (`approval.turn_id`), so it is shown on the SSE stream of the `POST /message` that is
+        // waiting on that turn; the resolution (no turn id) follows to the same stream. With no such waiter
+        // (an unsolicited turn, a client that went away) the frame is dropped: nothing is stored or resent.
+        Some(coordinator_msg::Payload::ApprovalRequest(r)) => {
+            if let Some(a) = r.approval.as_ref() {
+                if let Some(tx) = turns.peek_bound(&a.turn_id) {
+                    let data = render_approval_request(&r);
+                    turns.track_approval(&a.id, tx.clone());
+                    let _ = tx.send(TurnEvent::Approval { event: "approval_request", data }).await;
+                }
+            }
+        }
+        Some(coordinator_msg::Payload::ApprovalResolved(r)) => {
+            if let Some(tx) = turns.take_approval_waiter(&r.approval_id) {
+                let data = render_approval_resolved(&r);
+                let _ = tx.send(TurnEvent::Approval { event: "approval_resolved", data }).await;
+            }
+        }
     }
 }
 
@@ -1946,7 +2114,7 @@ mod tests {
     async fn a_cancel_without_a_reply_is_none_and_a_reply_is_returned() {
         // Silence is NOT success (spec R4): no event within the timeout is `None`.
         let (_tx, mut rx) = mpsc::channel::<TurnEvent>(1);
-        assert!(await_cancel_reply(&mut rx, Duration::from_millis(50))
+        assert!(await_control_reply(&mut rx, Duration::from_millis(50))
             .await
             .is_none());
         // Positive control: the coordinator's single reply End is returned.
@@ -1961,7 +2129,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let (id, text, error) = await_cancel_reply(&mut rx, Duration::from_secs(5))
+        let (id, text, error) = await_control_reply(&mut rx, Duration::from_secs(5))
             .await
             .unwrap();
         assert_eq!(
@@ -2244,6 +2412,7 @@ mod tests {
             declare_consulted_links: true,
             declare_presence: false,
             declare_tool_events: false,
+            declare_approvals: false,
             blob_base_url,
         }
     }
@@ -2908,6 +3077,173 @@ mod tests {
         assert!(!cfg.register().features.unwrap().tool_events, "default off");
         cfg.declare_tool_events = true;
         assert!(cfg.register().features.unwrap().tool_events);
+    }
+
+    #[test]
+    fn approvals_flag_defaults_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = test_config("http-ap", &dir.path().join("cred"), "http://127.0.0.1:1".into());
+        assert!(!cfg.register().features.unwrap().approvals, "default off");
+        cfg.declare_approvals = true;
+        assert!(cfg.register().features.unwrap().approvals);
+    }
+
+    #[test]
+    fn approval_post_builds_approve_control_inbound() {
+        use kubeclaw_proto::channel::Control;
+        let sha = "a".repeat(64);
+        let i = build_approval_control("conv-1", "U1", true, "ap-1", &sha);
+        assert_eq!(i.control, Control::Approve as i32);
+        assert_eq!((i.approval_id.as_str(), i.arguments_sha256.as_str()), ("ap-1", sha.as_str()));
+        assert_eq!((i.conversation_ref.as_str(), i.native_identity.as_str()), ("conv-1", "U1"));
+        assert!(i.text.is_empty() && i.attachments.is_empty());
+        assert!(!i.idempotency_key.is_empty());
+        let d = build_approval_control("conv-1", "U1", false, "ap-1", &sha);
+        assert_eq!(d.control, Control::Deny as i32);
+        assert_ne!(d.idempotency_key, i.idempotency_key, "every control gets its own key");
+    }
+
+    #[test]
+    fn releasing_a_turn_drops_its_approval_waiters_and_a_closed_waiter_is_pruned() {
+        let turns = TurnBinder::default();
+        let (tx, rx) = mpsc::channel(4);
+        turns.bound.lock().unwrap().insert("t-1".into(), tx.clone());
+        turns.track_approval("ap-1", tx);
+        turns.release("t-1");
+        assert!(turns.take_approval_waiter("ap-1").is_none(), "released with its turn");
+        // A receiver that went away is pruned by the next registration.
+        let (tx2, rx2) = mpsc::channel(4);
+        turns.track_approval("ap-2", tx2);
+        drop(rx2);
+        let (tx3, _rx3) = mpsc::channel(4);
+        turns.track_approval("ap-3", tx3);
+        assert!(turns.take_approval_waiter("ap-2").is_none(), "dropped receiver pruned");
+        assert!(turns.take_approval_waiter("ap-3").is_some());
+        drop(rx);
+    }
+
+    fn approval_post(body: serde_json::Value) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::builder()
+            .method("POST")
+            .uri("/approval")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    fn approval_body(decision: &str) -> serde_json::Value {
+        serde_json::json!({
+            "user": "U1", "conversation_ref": "conv-1", "approval_id": "ap-1",
+            "decision": decision, "arguments_sha256": "a".repeat(64),
+        })
+    }
+
+    #[tokio::test]
+    async fn post_approval_rejects_an_unknown_decision_with_400_and_sends_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut outbox_rx) = test_state("http://127.0.0.1:1".into(), &dir);
+        let resp = tower::ServiceExt::oneshot(build_router(state), approval_post(approval_body("maybe")))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(outbox_rx.try_recv().is_err(), "no control was sent");
+    }
+
+    /// Plays the coordinator for one `POST /approval`: takes the control Inbound off the outbox and answers it with a
+    /// Start + End on the key it carried. Returns the control and the response JSON.
+    async fn approval_round_trip(reply_text: &str, reply_error: Option<&str>) -> (Inbound, serde_json::Value) {
+        use kubeclaw_proto::channel::{OutboundEnd, OutboundOrigin, OutboundStart};
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut outbox_rx) = test_state("http://127.0.0.1:1".into(), &dir);
+        let turns = state.turns.clone();
+        let (text, err) = (reply_text.to_string(), reply_error.map(str::to_string));
+        let coordinator = tokio::spawn(async move {
+            let declared = Declared { attachments: false, consulted_links: false, tool_events: false };
+            let inb = match outbox_rx.recv().await {
+                Some(Outbox::Inbound(i)) => *i,
+                _ => panic!("expected the control Inbound"),
+            };
+            let msg = |p| CoordinatorMsg { payload: Some(p) };
+            dispatch(msg(coordinator_msg::Payload::OutboundStart(OutboundStart {
+                turn_id: "t-ctl".into(), conversation_ref: inb.conversation_ref.clone(),
+                idempotency_key: inb.idempotency_key.clone(), origin: OutboundOrigin::OriginReply as i32,
+                ..Default::default()
+            })), &turns, &declared).await;
+            dispatch(msg(coordinator_msg::Payload::OutboundEnd(OutboundEnd {
+                turn_id: "t-ctl".into(), conversation_ref: inb.conversation_ref.clone(), text,
+                error: err.map(|m| kubeclaw_proto::channel::Error { code: m, message: String::new() }),
+                ..Default::default()
+            })), &turns, &declared).await;
+            inb
+        });
+        let resp = tower::ServiceExt::oneshot(build_router(state), approval_post(approval_body("approve")))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        (coordinator.await.unwrap(), serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn post_approval_reports_accepted_for_an_ack_and_not_for_an_error_reply() {
+        let (inb, v) = approval_round_trip("Approved.", None).await;
+        assert_eq!(inb.control, kubeclaw_proto::channel::Control::Approve as i32);
+        assert_eq!((inb.approval_id.as_str(), inb.conversation_ref.as_str()), ("ap-1", "conv-1"));
+        assert_eq!(v["accepted"], true, "{v}");
+        assert_eq!(v["text"], "Approved.");
+        let (_, v) = approval_round_trip("", Some("no_pending_approval")).await;
+        assert_eq!(v["accepted"], false, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("no_pending_approval"), "{v}");
+    }
+
+    #[tokio::test]
+    async fn post_approval_is_503_when_the_coordinator_link_is_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, outbox_rx) = test_state("http://127.0.0.1:1".into(), &dir);
+        drop(outbox_rx);
+        let resp = tower::ServiceExt::oneshot(build_router(state), approval_post(approval_body("deny")))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn approval_frames_reach_the_stream_of_the_turn_they_name() {
+        use kubeclaw_proto::channel::{Approval, ApprovalRequest, ApprovalResolved};
+        let turns = TurnBinder::default();
+        let (tx, mut rx) = mpsc::channel(4);
+        turns.bound.lock().unwrap().insert("t-1".into(), tx);
+        let declared = Declared { attachments: true, consulted_links: true, tool_events: false };
+        let req = ApprovalRequest {
+            approval: Some(Approval { id: "ap-1".into(), turn_id: "t-1".into(), tool: "x".into(), ..Default::default() }),
+            arguments_json: "{}".into(),
+            prompt_text: "reply /approve abc".into(),
+        };
+        dispatch(CoordinatorMsg { payload: Some(coordinator_msg::Payload::ApprovalRequest(req)) }, &turns, &declared).await;
+        match rx.recv().await {
+            Some(TurnEvent::Approval { event, data }) => {
+                assert_eq!(event, "approval_request");
+                assert_eq!(data["approval"]["id"], "ap-1");
+                assert_eq!(data["arguments_json"], "{}");
+                assert_eq!(data["prompt_text"], "reply /approve abc");
+            }
+            _ => panic!("expected approval_request"),
+        }
+        let res = ApprovalResolved {
+            approval_id: "ap-1".into(),
+            state: "approved".into(),
+            resolution: "channel".into(),
+            conversation_ref: "c".into(),
+        };
+        dispatch(CoordinatorMsg { payload: Some(coordinator_msg::Payload::ApprovalResolved(res)) }, &turns, &declared).await;
+        match rx.recv().await {
+            Some(TurnEvent::Approval { event, data }) => {
+                assert_eq!(event, "approval_resolved");
+                assert_eq!(data["state"], "approved");
+                assert_eq!(data["resolution"], "channel");
+            }
+            _ => panic!("expected approval_resolved"),
+        }
     }
 
     #[test]

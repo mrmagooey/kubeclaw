@@ -21,6 +21,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 pub mod admin_http;
+pub mod approvals_world;
 pub mod upstream_stub;
 
 /// A `tracing_subscriber::fmt::MakeWriter` that captures formatted log
@@ -399,6 +400,33 @@ pub async fn spawn_admin_server_with_turns(
     turns: Arc<kubeclaw_coordinator::turn::control::TurnControl>,
 ) -> std::net::SocketAddr {
     admin_server(pool, Catalog::default(), KeyRing::generate("k1"), turns).await
+}
+
+/// Like `spawn_admin_server_with_turns`, with `tune` applied to the `AdminState` before it is served (keepalive, caps...).
+pub async fn spawn_admin_server_tuned(
+    pool: PgPool,
+    turns: Arc<kubeclaw_coordinator::turn::control::TurnControl>,
+    tune: impl FnOnce(AdminState) -> AdminState,
+) -> std::net::SocketAddr {
+    let state = Arc::new(tune(AdminState::new(
+        Arc::new(LocalAuthenticator::new(pool.clone())),
+        Arc::new(SqlPolicyEngine::new(pool.clone())),
+        pool,
+        Arc::new(Catalog::default()),
+        Arc::new(ConnectionRegistry::new()),
+        KeyRing::generate("k1"),
+        turns,
+        kubeclaw_coordinator::admin::ChannelVerifiers::all_for_tests(),
+    )));
+    let app = admin_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind an ephemeral loopback port");
+    let addr = listener
+        .local_addr()
+        .expect("bound listener has a local addr");
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
 }
 
 /// Like `spawn_admin_server_with`, but with a caller-supplied policy engine (e.g. one that fails a chosen call).

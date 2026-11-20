@@ -26,6 +26,7 @@ use kubeclaw_proto::channel::{
     channel_msg, coordinator_msg, ChannelMsg, ConversationKind, CoordinatorMsg, Features, Inbound,
     OutboundEnd, OutboundOrigin, OutboundStart, Register, SignedRequest,
 };
+use kubeclaw_proto::channel::{ApprovalRequest, ApprovalResolved, Control};
 use serde_json::json;
 use sqlx::PgPool;
 use tokio::sync::mpsc;
@@ -85,10 +86,19 @@ struct H {
     alice: Uuid,
     starts: HashMap<String, OutboundStart>,
     backlog: Vec<OutboundEnd>,
+    /// `ApprovalRequest` / `ApprovalResolved` frames read while waiting for something else, oldest first.
+    requests: Vec<ApprovalRequest>,
+    resolved: Vec<ApprovalResolved>,
+    registered_features: Option<Features>,
 }
 
 impl H {
     async fn start(script: Vec<Vec<StreamEvent>>, timeout: Duration) -> H {
+        Self::start_with(script, timeout, false).await
+    }
+
+    /// `declare_approvals`: the adapter declares `Features.approvals` at Register (a `none` channel covers controls).
+    async fn start_with(script: Vec<Vec<StreamEvent>>, timeout: Duration, declare_approvals: bool) -> H {
         let (pool, g) = kubeclaw_test_support::fresh_db().await;
         let instance = format!("ac-{}", &Uuid::new_v4().simple().to_string()[..8]);
         let cred = format!("cred-{instance}");
@@ -137,7 +147,11 @@ impl H {
             ..common::rich_deps(pool.clone(), llm.clone(), cap.clone(), sink.clone())
         });
         let addr = serve(ChannelServiceImpl::new(registry, deps, sink)).await;
-        let (tx, stream) = connect(addr, &instance, &cred).await;
+        let (tx, mut stream) = connect_with(addr, &instance, &cred, declare_approvals).await;
+        let registered_features = match stream.message().await.unwrap().unwrap().payload {
+            Some(coordinator_msg::Payload::Registered(r)) => r.effective_features,
+            other => panic!("the first frame must be Registered, got {other:?}"),
+        };
         H {
             pool,
             _g: g,
@@ -150,6 +164,9 @@ impl H {
             alice,
             starts: HashMap::new(),
             backlog: Vec::new(),
+            requests: Vec::new(),
+            resolved: Vec::new(),
+            registered_features,
         }
     }
 
@@ -201,6 +218,8 @@ impl H {
                         }
                         self.backlog.push(e);
                     }
+                    Some(coordinator_msg::Payload::ApprovalRequest(r)) => self.requests.push(r),
+                    Some(coordinator_msg::Payload::ApprovalResolved(r)) => self.resolved.push(r),
                     _ => {}
                 }
             }
@@ -234,6 +253,68 @@ impl H {
             "the prompt is a REPLY-origin message"
         );
         code
+    }
+
+    /// Sends `go` and returns the structured `ApprovalRequest` (a session with the effective feature gets no text prompt).
+    async fn go_frame(&mut self, native: &str, conv: &str, kind: ConversationKind) -> ApprovalRequest {
+        self.send(Self::inb(native, conv, &format!("go-{conv}"), "go", kind)).await;
+        self.next_request().await
+    }
+
+    async fn next_request(&mut self) -> ApprovalRequest {
+        if !self.requests.is_empty() {
+            return self.requests.remove(0);
+        }
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let m = self.stream.message().await.expect("stream error").expect("stream ended");
+                match m.payload {
+                    Some(coordinator_msg::Payload::ApprovalRequest(r)) => return r,
+                    Some(coordinator_msg::Payload::ApprovalResolved(r)) => self.resolved.push(r),
+                    Some(coordinator_msg::Payload::OutboundStart(s)) => {
+                        self.starts.insert(s.turn_id.clone(), s);
+                    }
+                    Some(coordinator_msg::Payload::OutboundEnd(e)) => self.backlog.push(e),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("no ApprovalRequest within 20 s")
+    }
+
+    async fn next_resolved(&mut self, id: &str) -> ApprovalResolved {
+        if let Some(i) = self.resolved.iter().position(|r| r.approval_id == id) {
+            return self.resolved.remove(i);
+        }
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let m = self.stream.message().await.expect("stream error").expect("stream ended");
+                match m.payload {
+                    Some(coordinator_msg::Payload::ApprovalResolved(r)) if r.approval_id == id => return r,
+                    Some(coordinator_msg::Payload::ApprovalResolved(r)) => self.resolved.push(r),
+                    Some(coordinator_msg::Payload::ApprovalRequest(r)) => self.requests.push(r),
+                    Some(coordinator_msg::Payload::OutboundStart(s)) => {
+                        self.starts.insert(s.turn_id.clone(), s);
+                    }
+                    Some(coordinator_msg::Payload::OutboundEnd(e)) => self.backlog.push(e),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("no ApprovalResolved within 20 s")
+    }
+
+    /// An APPROVE or DENY control for `req`, as the adapter sends it (id and digest echoed from the frame).
+    fn control(native: &str, conv: &str, key: &str, kind: ConversationKind, control: Control, req: &ApprovalRequest) -> Inbound {
+        let a = req.approval.as_ref().expect("the frame carries the approval");
+        Inbound {
+            control: control as i32,
+            approval_id: a.id.clone(),
+            arguments_sha256: a.arguments_sha256.clone(),
+            ..Self::inb(native, conv, key, "", kind)
+        }
     }
 
     fn pending(&self, conv: &str) -> bool {
@@ -300,6 +381,15 @@ async fn connect(
     instance: &str,
     cred: &str,
 ) -> (mpsc::Sender<ChannelMsg>, tonic::Streaming<CoordinatorMsg>) {
+    connect_with(addr, instance, cred, false).await
+}
+
+async fn connect_with(
+    addr: SocketAddr,
+    instance: &str,
+    cred: &str,
+    approvals: bool,
+) -> (mpsc::Sender<ChannelMsg>, tonic::Streaming<CoordinatorMsg>) {
     let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
         .await
         .unwrap();
@@ -311,6 +401,7 @@ async fn connect(
             version: "0.0.0".into(),
             features: Some(Features {
                 max_message_bytes: 65_536,
+                approvals,
                 ..Default::default()
             }),
         })),
@@ -825,4 +916,273 @@ async fn matrix_event_commands_are_intercepted() {
         llm.requests().is_empty(),
         "the command never reached the model"
     );
+}
+
+// ---- structured approval controls (docs/specs/2026-11-20-v2-structured-approvals.md, 4.4) ----
+
+fn text_code(req: &ApprovalRequest) -> String {
+    req.prompt_text.split("/approve ").nth(1).expect("prompt_text names the code")[..6].to_string()
+}
+
+/// The reply with its per-delivery turn id and conversation cleared, so two replies can be compared field for field.
+fn reply_bytes(e: &OutboundEnd) -> String {
+    format!("{:?}", OutboundEnd { turn_id: String::new(), conversation_ref: String::new(), ..e.clone() })
+}
+
+const ALL_FEATURES: Features = Features {
+    streaming: true,
+    attachments: true,
+    threads: true,
+    reactions: true,
+    max_message_bytes: 4096,
+    consulted_links: true,
+    redaction: true,
+    presence: true,
+    acks: true,
+    tool_events: true,
+    retractions: true,
+    approvals: true,
+};
+
+#[tokio::test]
+async fn approve_control_decides_and_resolved_frame_follows() {
+    let mut h = H::start_with(gated_script(), Duration::from_secs(60), true).await;
+    assert!(h.registered_features.unwrap().approvals, "a none channel keeps the declared feature");
+    let req = h.go_frame(NATIVE, "c1", ConversationKind::Direct).await;
+    let a = req.approval.clone().unwrap();
+    assert_eq!((a.state.as_str(), a.conversation_ref.as_str()), ("pending", "c1"));
+    h.send(H::control(NATIVE, "c1", "k2", ConversationKind::Direct, Control::Approve, &req)).await;
+    let r = h.reply().await;
+    assert_eq!((r.text.as_str(), r.error.is_none()), ("Approved.", true));
+    assert_eq!(h.starts[&r.turn_id].origin, OutboundOrigin::OriginReply as i32);
+    let resolved = h.next_resolved(&a.id).await;
+    assert_eq!((resolved.state.as_str(), resolved.resolution.as_str()), ("approved", "channel"));
+    assert_eq!(resolved.conversation_ref, "c1");
+    h.wait_end(|e| e.text == "done").await;
+    assert_eq!(h.sends(), 1, "the tool ran");
+}
+
+#[tokio::test]
+async fn deny_control_declines() {
+    let mut h = H::start_with(gated_script(), Duration::from_secs(60), true).await;
+    let req = h.go_frame(NATIVE, "c1", ConversationKind::Direct).await;
+    h.send(H::control(NATIVE, "c1", "k2", ConversationKind::Direct, Control::Deny, &req)).await;
+    let r = h.reply().await;
+    assert_eq!((r.text.as_str(), r.error.is_none()), ("Denied.", true));
+    let resolved = h.next_resolved(&req.approval.unwrap().id).await;
+    assert_eq!((resolved.state.as_str(), resolved.resolution.as_str()), ("denied", "channel"));
+    h.wait_end(|e| e.text == "done").await;
+    assert_eq!(h.sends(), 0);
+    assert_eq!(common::result_text(&h.llm.requests()[1], "t1"), DECLINED);
+}
+
+#[tokio::test]
+async fn control_with_wrong_digest_leaves_the_approval_pending() {
+    let mut h = H::start_with(gated_script(), Duration::from_secs(60), true).await;
+    let req = h.go_frame(NATIVE, "c1", ConversationKind::Direct).await;
+    let mut stale = H::control(NATIVE, "c1", "k2", ConversationKind::Direct, Control::Approve, &req);
+    stale.arguments_sha256 = "0".repeat(64);
+    h.send(stale).await;
+    assert_eq!(coded(&h.reply().await), (NO_MATCH_CODE.to_string(), NO_MATCH_MSG.to_string()));
+    assert!(h.pending("c1"), "a stale digest decides nothing");
+    h.say(NATIVE, "c1", "k3", &format!("/approve {}", text_code(&req))).await;
+    assert_eq!(h.reply().await.text, "Approved.");
+    h.wait_end(|e| e.text == "done").await;
+    assert_eq!(h.sends(), 1);
+}
+
+#[tokio::test]
+async fn control_from_another_conversation_or_sender_is_no_pending_approval() {
+    let mut h = H::start_with(gated_script(), Duration::from_secs(60), true).await;
+    let req = h.go_frame(NATIVE, "c1", ConversationKind::Direct).await;
+    // the text no-match, as the byte-for-byte reference
+    h.say(NATIVE, "c1", "t0", &format!("/approve {ABSENT_CODE}")).await;
+    let reference = h.reply().await;
+    assert_eq!(coded(&reference), (NO_MATCH_CODE.to_string(), NO_MATCH_MSG.to_string()));
+    let mut ends = Vec::new();
+    // another sender in the same conversation
+    h.send(H::control(MALLORY, "c1", "k1", ConversationKind::Direct, Control::Approve, &req)).await;
+    ends.push(h.reply().await);
+    // right sender, another conversation
+    h.send(H::control(NATIVE, "c2", "k2", ConversationKind::Direct, Control::Approve, &req)).await;
+    ends.push(h.reply().await);
+    // empty digest, malformed id, unknown id
+    let mut e = H::control(NATIVE, "c1", "k3", ConversationKind::Direct, Control::Deny, &req);
+    e.arguments_sha256.clear();
+    h.send(e).await;
+    ends.push(h.reply().await);
+    let mut m = H::control(NATIVE, "c1", "k4", ConversationKind::Direct, Control::Deny, &req);
+    m.approval_id = "not-a-uuid".into();
+    h.send(m).await;
+    ends.push(h.reply().await);
+    let mut u = H::control(NATIVE, "c1", "k5", ConversationKind::Direct, Control::Deny, &req);
+    u.approval_id = Uuid::new_v4().to_string();
+    h.send(u).await;
+    ends.push(h.reply().await);
+    for e in &ends {
+        assert_eq!(reply_bytes(e), reply_bytes(&reference));
+    }
+    assert!(h.pending("c1"), "no mismatch decided anything");
+    h.send(H::control(NATIVE, "c1", "k6", ConversationKind::Direct, Control::Approve, &req)).await;
+    assert_eq!(h.reply().await.text, "Approved.");
+    h.wait_end(|e| e.text == "done").await;
+}
+
+/// Inserts a channel instance of `scheme` with no verifier configured behind it: enough to Register and to be refused by scheme.
+async fn scheme_instance(pool: &PgPool, scheme: &str) -> (String, String) {
+    let chan = format!("ac-{scheme}");
+    let cfg = (scheme == "signed_webhook").then(|| json!({}));
+    sqlx::query("INSERT INTO channel_manifest (type, image, credential_mode, verification, features, verification_config) VALUES ($1, $2, 'brokered', $3, '{}'::jsonb, $4)")
+        .bind(format!("{chan}-type")).bind(format!("registry.example/chan@sha256:{}", "0".repeat(64))).bind(scheme).bind(cfg).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO channel_instance (id, type, config, credential_ref) VALUES ($1, $2, '{}'::jsonb, $3)")
+        .bind(&chan).bind(format!("{chan}-type")).bind(kubeclaw_store::registry::hash_credential("cred")).execute(pool).await.unwrap();
+    bucket(pool, &chan).await;
+    (chan, "cred".into())
+}
+
+async fn registered_features(stream: &mut tonic::Streaming<CoordinatorMsg>) -> Features {
+    match stream.message().await.unwrap().unwrap().payload {
+        Some(coordinator_msg::Payload::Registered(r)) => r.effective_features.unwrap(),
+        other => panic!("the first frame must be Registered, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn controls_refused_on_matrix_event_and_signed_webhook() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let llm = Arc::new(FakeLlm::scripted(vec![text_turn("ran")]));
+    // No verifier is configured: the refusal must come from the scheme alone, before any verifier call.
+    let addr = plain_server(pool.clone(), llm.clone(), None, None).await;
+    for scheme in ["matrix_event", "signed_webhook"] {
+        let (chan, cred) = scheme_instance(&pool, scheme).await;
+        let (tx, mut stream) = connect_with(addr, &chan, &cred, true).await;
+        assert!(!registered_features(&mut stream).await.approvals, "{scheme}: the clamp");
+        for (n, control) in [(1, Control::Approve), (2, Control::Deny)] {
+            let i = Inbound {
+                control: control as i32,
+                approval_id: Uuid::new_v4().to_string(),
+                arguments_sha256: "0".repeat(64),
+                ..H::inb("@a:x", "room", &format!("k{n}"), "", ConversationKind::Direct)
+            };
+            tx.send(ChannelMsg { payload: Some(channel_msg::Payload::Inbound(i)) }).await.unwrap();
+            let end = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Some(coordinator_msg::Payload::OutboundEnd(e)) = stream.message().await.unwrap().unwrap().payload {
+                        return e;
+                    }
+                }
+            })
+            .await
+            .expect("no End");
+            assert_eq!(
+                coded(&end),
+                (
+                    "approval_control_not_supported".to_string(),
+                    "approval controls are not available on this channel; reply with /approve or /deny".to_string()
+                ),
+                "{scheme}"
+            );
+        }
+    }
+    assert!(llm.requests().is_empty());
+}
+
+#[tokio::test]
+async fn effective_features_clamps_only_approvals() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let addr = plain_server(pool.clone(), Arc::new(FakeLlm::scripted(vec![])), None, None).await;
+    for (scheme, covered) in [
+        ("none", true),
+        ("adapter_attested", true),
+        ("oidc_jwt", true),
+        ("matrix_event", false),
+        ("signed_webhook", false),
+    ] {
+        let (chan, cred) = scheme_instance(&pool, scheme).await;
+        let mut client = ChannelServiceClient::connect(format!("http://{addr}")).await.unwrap();
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(ChannelMsg {
+            payload: Some(channel_msg::Payload::Register(Register {
+                instance_id: chan.clone(),
+                channel_type: format!("{chan}-type"),
+                version: "0.0.0".into(),
+                features: Some(ALL_FEATURES),
+            })),
+        })
+        .await
+        .unwrap();
+        let mut req = Request::new(ReceiverStream::new(rx));
+        req.metadata_mut().insert(CRED_HEADER, MetadataValue::try_from(cred.as_str()).unwrap());
+        let mut stream = client.session(req).await.unwrap().into_inner();
+        let got = registered_features(&mut stream).await;
+        assert_eq!(got, Features { approvals: covered, ..ALL_FEATURES }, "{scheme}");
+        drop(tx);
+    }
+}
+
+#[tokio::test]
+async fn duplicate_control_idempotency_key_decides_nothing_twice() {
+    let mut h = H::start_with(gated_script(), Duration::from_secs(60), true).await;
+    let req = h.go_frame(NATIVE, "c1", ConversationKind::Direct).await;
+    let mut stale = H::control(NATIVE, "c1", "K", ConversationKind::Direct, Control::Approve, &req);
+    stale.arguments_sha256 = "0".repeat(64);
+    h.send(stale).await;
+    assert_eq!(coded(&h.reply().await).0, NO_MATCH_CODE);
+    h.send(H::control(NATIVE, "c1", "K", ConversationKind::Direct, Control::Approve, &req)).await;
+    assert_eq!(coded(&h.reply().await).0, DUPLICATE_DELIVERY_CODE);
+    assert!(h.pending("c1"), "the duplicate decided nothing");
+    h.send(H::control(NATIVE, "c1", "K2", ConversationKind::Direct, Control::Approve, &req)).await;
+    assert_eq!(h.reply().await.text, "Approved.");
+    h.wait_end(|e| e.text == "done").await;
+    assert_eq!(h.sends(), 1);
+}
+
+#[tokio::test]
+async fn group_conversation_gets_the_frame() {
+    let mut h = H::start_with(gated_script(), Duration::from_secs(60), true).await;
+    let req = h.go_frame(NATIVE, "g1", ConversationKind::Group).await;
+    assert_eq!(req.approval.as_ref().unwrap().conversation_ref, "g1");
+    h.send(H::control(NATIVE, "g1", "k2", ConversationKind::Group, Control::Approve, &req)).await;
+    assert_eq!(h.reply().await.text, "Approved.");
+    h.wait_end(|e| e.text == "done").await;
+    assert_eq!(h.sends(), 1);
+}
+
+#[tokio::test]
+async fn control_text_is_exempt_from_the_size_limit() {
+    let mut h = H::start_with(gated_script(), Duration::from_secs(60), true).await;
+    let req = h.go_frame(NATIVE, "c1", ConversationKind::Direct).await;
+    let mut big = H::control(NATIVE, "c1", "k2", ConversationKind::Direct, Control::Approve, &req);
+    big.text = "x".repeat(kubeclaw_coordinator::channel::MAX_INBOUND_TEXT_BYTES + 1);
+    h.send(big).await;
+    assert_eq!(h.reply().await.text, "Approved.");
+    h.wait_end(|e| e.text == "done").await;
+}
+
+#[tokio::test]
+async fn an_expired_approval_gets_the_same_no_match_reply() {
+    let mut h = H::start_with(gated_script(), Duration::from_millis(300), true).await;
+    let req = h.go_frame(NATIVE, "c1", ConversationKind::Direct).await;
+    h.wait_end(|e| e.text == "done").await;
+    assert!(!h.pending("c1"), "the approval timed out");
+    h.say(NATIVE, "c1", "t0", &format!("/approve {ABSENT_CODE}")).await;
+    let reference = h.reply().await;
+    h.send(H::control(NATIVE, "c1", "k1", ConversationKind::Direct, Control::Approve, &req)).await;
+    let late = h.reply().await;
+    assert_eq!(coded(&late), (NO_MATCH_CODE.to_string(), NO_MATCH_MSG.to_string()));
+    assert_eq!(reply_bytes(&late), reply_bytes(&reference));
+    assert_eq!(h.sends(), 0, "a late approval runs nothing");
+}
+
+#[tokio::test]
+async fn a_successful_controls_idempotency_key_is_burned() {
+    let mut h = H::start_with(gated_script(), Duration::from_secs(60), true).await;
+    let req = h.go_frame(NATIVE, "c1", ConversationKind::Direct).await;
+    h.send(H::control(NATIVE, "c1", "K", ConversationKind::Direct, Control::Approve, &req)).await;
+    assert_eq!(h.reply().await.text, "Approved.");
+    h.wait_end(|e| e.text == "done").await;
+    // The redelivery of the same control is a duplicate, not a second (no-match) decision attempt.
+    h.send(H::control(NATIVE, "c1", "K", ConversationKind::Direct, Control::Approve, &req)).await;
+    assert_eq!(coded(&h.reply().await).0, DUPLICATE_DELIVERY_CODE);
+    assert_eq!(h.sends(), 1);
 }

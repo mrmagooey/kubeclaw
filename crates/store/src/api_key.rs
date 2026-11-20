@@ -21,6 +21,9 @@ pub struct NewKey {
     pub plaintext: String,
     pub hash: String,
     pub prefix: String,
+    /// Whether the key may use `/v1/approvals*` (spec section 4.7). `generate` yields `false`; `create_with_approvals`
+    /// stores the caller's choice.
+    pub approvals: bool,
 }
 
 /// Length of the base64url part of a key (32 bytes, no padding).
@@ -46,6 +49,7 @@ pub fn generate() -> NewKey {
         hash: hash_key(&plaintext),
         plaintext,
         prefix,
+        approvals: false,
     }
 }
 
@@ -85,9 +89,10 @@ pub struct ApiKeyRow {
     pub expires_at: Option<DateTime<Utc>>,
     pub last_used_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
+    pub approvals: bool,
 }
 
-const COLUMNS: &str = "id, name, prefix, created_at, expires_at, last_used_at, revoked_at";
+const COLUMNS: &str = "id, name, prefix, created_at, expires_at, last_used_at, revoked_at, approvals";
 
 /// Outcome of `create`.
 pub enum CreateOutcome {
@@ -101,11 +106,22 @@ pub async fn create(
     name: &str,
     expires_in_secs: Option<u64>,
 ) -> anyhow::Result<CreateOutcome> {
+    create_with_approvals(pool, user_id, name, expires_in_secs, false).await
+}
+
+/// As `create`, with the `approvals` flag (spec section 4.7) stored on the key.
+pub async fn create_with_approvals(
+    pool: &PgPool,
+    user_id: Uuid,
+    name: &str,
+    expires_in_secs: Option<u64>,
+    approvals: bool,
+) -> anyhow::Result<CreateOutcome> {
     let key = generate();
     let secs = expires_in_secs.map(|s| s as f64);
     let res: Result<ApiKeyRow, sqlx::Error> = sqlx::query_as(&format!(
-        "INSERT INTO admin_api_key (user_id, name, key_hash, prefix, expires_at) \
-         VALUES ($1, $2, $3, $4, CASE WHEN $5::float8 IS NULL THEN NULL ELSE now() + make_interval(secs => $5::float8) END) \
+        "INSERT INTO admin_api_key (user_id, name, key_hash, prefix, expires_at, approvals) \
+         VALUES ($1, $2, $3, $4, CASE WHEN $5::float8 IS NULL THEN NULL ELSE now() + make_interval(secs => $5::float8) END, $6) \
          RETURNING {COLUMNS}"
     ))
     .bind(user_id)
@@ -113,6 +129,7 @@ pub async fn create(
     .bind(&key.hash)
     .bind(&key.prefix)
     .bind(secs)
+    .bind(approvals)
     .fetch_one(pool)
     .await;
     match res {
@@ -178,9 +195,21 @@ pub async fn revoke(pool: &PgPool, user_id: Uuid, id: Uuid) -> anyhow::Result<bo
     Ok(r.rows_affected() > 0)
 }
 
+/// What a valid key authenticates as: its owning user and whether it carries the `approvals` flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyAuth {
+    pub user_id: Uuid,
+    pub approvals: bool,
+}
+
 /// Resolves a presented `kcak_` key to its owning user. `None` for an unknown, revoked or expired key or a
 /// non-active owner (all indistinguishable to the caller). Updates `last_used_at` at most once a minute per key.
 pub async fn authenticate(pool: &PgPool, presented: &str) -> anyhow::Result<Option<Uuid>> {
+    Ok(authenticate_key(pool, presented).await?.map(|k| k.user_id))
+}
+
+/// As `authenticate`, also reporting the key's `approvals` flag.
+pub async fn authenticate_key(pool: &PgPool, presented: &str) -> anyhow::Result<Option<KeyAuth>> {
     if !is_well_formed(presented) {
         return Ok(None);
     }
@@ -194,9 +223,10 @@ pub async fn authenticate(pool: &PgPool, presented: &str) -> anyhow::Result<Opti
         Option<DateTime<Utc>>,
         bool,
         bool,
+        bool,
         DateTime<Utc>,
     )> = sqlx::query_as(
-        r#"SELECT k.id, k.user_id, k.key_hash, k.expires_at, k.revoked_at, u.status = 'active',
+        r#"SELECT k.id, k.user_id, k.key_hash, k.expires_at, k.revoked_at, u.status = 'active', k.approvals,
                   (k.last_used_at IS NULL OR k.last_used_at < now() - make_interval(secs => $2::float8)),
                   now()
              FROM admin_api_key k JOIN "user" u ON u.id = k.user_id
@@ -206,7 +236,7 @@ pub async fn authenticate(pool: &PgPool, presented: &str) -> anyhow::Result<Opti
     .bind(LAST_USED_GRANULARITY_SECS as f64)
     .fetch_optional(pool)
     .await?;
-    let Some((id, user_id, stored, expires_at, revoked_at, active, needs_touch, now)) = row else {
+    let Some((id, user_id, stored, expires_at, revoked_at, active, approvals, needs_touch, now)) = row else {
         return Ok(None);
     };
     if !hashes_equal(&stored, &hash) || !active || !is_usable(revoked_at, expires_at, now) {
@@ -222,7 +252,7 @@ pub async fn authenticate(pool: &PgPool, presented: &str) -> anyhow::Result<Opti
             tracing::warn!(error = %e, "updating admin api key last_used_at failed");
         }
     }
-    Ok(Some(user_id))
+    Ok(Some(KeyAuth { user_id, approvals }))
 }
 
 #[cfg(test)]

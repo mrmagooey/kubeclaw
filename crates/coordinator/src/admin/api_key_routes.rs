@@ -101,6 +101,7 @@ pub(crate) struct KeyView {
     expires_at: Option<DateTime<Utc>>,
     last_used_at: Option<DateTime<Utc>>,
     revoked_at: Option<DateTime<Utc>>,
+    approvals: bool,
 }
 
 impl From<ApiKeyRow> for KeyView {
@@ -113,6 +114,7 @@ impl From<ApiKeyRow> for KeyView {
             expires_at: r.expires_at,
             last_used_at: r.last_used_at,
             revoked_at: r.revoked_at,
+            approvals: r.approvals,
         }
     }
 }
@@ -121,6 +123,9 @@ impl From<ApiKeyRow> for KeyView {
 pub(crate) struct CreateRequest {
     name: String,
     expires_in_secs: Option<u64>,
+    /// Lets the key read and decide the user's approvals (`/v1/approvals*`); only the key's own user may set it.
+    #[serde(default)]
+    approvals: bool,
 }
 
 #[derive(Serialize)]
@@ -132,6 +137,7 @@ pub(crate) struct CreateResponse {
     key: String,
     created_at: DateTime<Utc>,
     expires_at: Option<DateTime<Utc>>,
+    approvals: bool,
 }
 
 pub async fn create_api_key_route(
@@ -146,6 +152,14 @@ pub async fn create_api_key_route(
         return Err(AdminError::forbidden_because(
             "api_key_cannot_mint",
             "API keys cannot create API keys; authenticate with a session",
+        ));
+    }
+    // A decision-capable key is the user's own act: an `admin:users` holder cannot issue one on their behalf
+    // (docs/specs/2026-11-20-v2-structured-approvals.md section 4.7).
+    if body.approvals && !t.is_self {
+        return Err(AdminError::forbidden_because(
+            "approvals_key_self_only",
+            "an approvals key can only be created by its own user",
         ));
     }
     let status: Option<String> = sqlx::query_scalar(r#"SELECT status FROM "user" WHERE id = $1"#)
@@ -203,14 +217,17 @@ pub async fn create_api_key_route(
             ));
         }
     }
-    match api_key::create(&state.pool, t.user_id, name, body.expires_in_secs).await {
+    match api_key::create_with_approvals(&state.pool, t.user_id, name, body.expires_in_secs, body.approvals).await {
         Ok(CreateOutcome::Created { row, plaintext }) => {
             audit(
                 &state,
                 t.caller,
                 &format!(
-                    "create api key id={} user={:?} name={:?}",
-                    row.id, username, row.name
+                    "create api key id={} user={:?} name={:?}{}",
+                    row.id,
+                    username,
+                    row.name,
+                    if row.approvals { " approvals=true" } else { "" }
                 ),
             )
             .await;
@@ -223,6 +240,7 @@ pub async fn create_api_key_route(
                     key: plaintext,
                     created_at: row.created_at,
                     expires_at: row.expires_at,
+                    approvals: row.approvals,
                 }),
             ))
         }

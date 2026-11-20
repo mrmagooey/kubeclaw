@@ -440,6 +440,8 @@ async fn rotating_a_credential_ends_the_live_session_and_a_reconnect_with_the_ne
             conversation_kind: 0,
             attested_fingerprint: String::new(),
             native_message_id: String::new(),
+            approval_id: String::new(),
+            arguments_sha256: String::new(),
         })),
     });
     tokio::time::sleep(Duration::from_millis(300)).await;

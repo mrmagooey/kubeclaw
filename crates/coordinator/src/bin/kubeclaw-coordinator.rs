@@ -479,6 +479,10 @@ async fn run_server_inner(
     kubeclaw_store::run_migrations(&pool)
         .await
         .context("running database migrations")?;
+    // No live approval registry survives a restart, so every `pending` approval row is stale. Before any listener serves.
+    // Correct only because the coordinator is a single replica with strategy `Recreate` (deploy/base/coordinator.yaml), so no
+    // peer can own a live pending approval (docs/specs/2026-11-20-v2-structured-approvals.md section 3).
+    kubeclaw_coordinator::turn::approval_row::sweep_on_start(&pool).await;
 
     let catalog_raw = std::fs::read_to_string(&config.catalog_path)
         .with_context(|| format!("reading catalog at {}", config.catalog_path.display()))?;
@@ -987,6 +991,7 @@ async fn run_server_inner(
     // couple it to that struct.
     tokio::spawn(run_inbound_pruner(pool.clone()));
     tokio::spawn(run_link_code_pruner(pool.clone()));
+    tokio::spawn(kubeclaw_coordinator::turn::approval_row::run_approval_pruner(pool.clone()));
 
     // The admin REST API (architecture §8) -- a second listener alongside
     // the gRPC ChannelService below, its own `SqlPolicyEngine` handle (a

@@ -156,6 +156,10 @@ enum Command {
     /// task becomes cancelled (the capability is told best-effort, a later completion is a final 409);
     /// anything else is reported as it is.
     Task(TaskArgs),
+    /// List, show or deny tool-call approvals across users. Requires admin:approvals (read for `list` and `get`,
+    /// admin for `deny`). Arguments are never shown. `deny` refuses a pending approval as an operator; there is no
+    /// admin approve.
+    Approval(ApprovalArgs),
     /// List, erase or bind conversations (#51/#52). Requires admin:conversations.
     Conversation(ConversationArgs),
 }
@@ -876,6 +880,9 @@ enum ApiKeyAction {
         /// Lifetime in seconds (60 .. 10 years). Omit for a key that never expires.
         #[arg(long)]
         expires_in_secs: Option<u64>,
+        /// Let the key use the approvals API (`/v1/approvals*`). Only the key's own user may set this.
+        #[arg(long)]
+        approvals: bool,
         #[command(flatten)]
         token: TokenArg,
     },
@@ -1045,6 +1052,39 @@ enum TaskAction {
     },
     /// Cancel a task by id (idempotent).
     Cancel {
+        id: uuid::Uuid,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
+#[derive(Args)]
+struct ApprovalArgs {
+    #[command(subcommand)]
+    action: ApprovalAction,
+}
+
+#[derive(Subcommand)]
+enum ApprovalAction {
+    /// List approvals, newest first.
+    List {
+        /// Filter to one user by username. Unknown username -> 404.
+        #[arg(long)]
+        user: Option<String>,
+        /// pending | approved | denied | expired | cancelled
+        #[arg(long)]
+        state: Option<String>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Show one approval.
+    Get {
+        id: uuid::Uuid,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Deny a pending approval as an operator; the model is told an operator declined the call.
+    Deny {
         id: uuid::Uuid,
         #[command(flatten)]
         token: TokenArg,
@@ -1477,11 +1517,15 @@ fn quota_item_segments(subject: &QuotaSubjectArg, kind: &str) -> [String; 3] {
 }
 
 /// The `POST /admin/users/:username/api-keys` body.
-fn api_key_create_body(name: &str, expires_in_secs: Option<u64>) -> serde_json::Value {
-    match expires_in_secs {
-        Some(s) => serde_json::json!({ "name": name, "expires_in_secs": s }),
-        None => serde_json::json!({ "name": name }),
+fn api_key_create_body(name: &str, expires_in_secs: Option<u64>, approvals: bool) -> serde_json::Value {
+    let mut body = serde_json::json!({ "name": name });
+    if let Some(s) = expires_in_secs {
+        body["expires_in_secs"] = s.into();
     }
+    if approvals {
+        body["approvals"] = true.into();
+    }
+    body
 }
 
 /// Pretty-prints a manifest (or list of manifests) response body as
@@ -3129,12 +3173,13 @@ async fn run() -> anyhow::Result<()> {
                 username,
                 name,
                 expires_in_secs,
+                approvals,
                 token: TokenArg { token },
             } => {
                 let resp = client
                     .post(admin_url(&cli.url, &["users", &username, "api-keys"])?)
                     .bearer_auth(&token)
-                    .json(&api_key_create_body(&name, expires_in_secs))
+                    .json(&api_key_create_body(&name, expires_in_secs, approvals))
                     .send()
                     .await?;
                 let status = resp.status();
@@ -3360,6 +3405,58 @@ async fn run() -> anyhow::Result<()> {
             } => {
                 let resp = client
                     .delete(admin_url(&cli.url, &["tasks", &id.to_string()])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let st = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !st.is_success() {
+                    anyhow::bail!(rbac_error_message(st, &body));
+                }
+                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+            }
+        },
+        Command::Approval(ApprovalArgs { action }) => match action {
+            ApprovalAction::List {
+                user,
+                state,
+                token: TokenArg { token },
+            } => {
+                let mut url = admin_url(&cli.url, &["approvals"])?;
+                {
+                    let mut q = url.query_pairs_mut();
+                    if let Some(u) = &user {
+                        q.append_pair("user", u);
+                    }
+                    if let Some(s) = &state {
+                        q.append_pair("state", s);
+                    }
+                }
+                let all = list_all(&client, url, &token, cli.limit, rbac_error_message).await?;
+                println!("{}", render_manifest_json(&all));
+            }
+            ApprovalAction::Get {
+                id,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .get(admin_url(&cli.url, &["approvals", &id.to_string()])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let st = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !st.is_success() {
+                    anyhow::bail!(rbac_error_message(st, &body));
+                }
+                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+            }
+            ApprovalAction::Deny {
+                id,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .post(admin_url(&cli.url, &["approvals", &id.to_string(), "deny"])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -4355,13 +4452,26 @@ mod tests {
         .unwrap();
         assert!(matches!(cli.command, Command::ApiKey(_)));
         assert_eq!(
-            api_key_create_body("ci", Some(3600)),
+            api_key_create_body("ci", Some(3600), false),
             serde_json::json!({"name": "ci", "expires_in_secs": 3600})
         );
         assert_eq!(
-            api_key_create_body("ci", None),
+            api_key_create_body("ci", None, false),
             serde_json::json!({"name": "ci"})
         );
+        assert_eq!(
+            api_key_create_body("ci", None, true),
+            serde_json::json!({"name": "ci", "approvals": true})
+        );
+        let with_flag = Cli::try_parse_from([
+            "kubeclaw-admin", "--url", "http://x", "api-key", "create", "--username", "alice", "--name", "ci",
+            "--approvals", "--token", "t",
+        ])
+        .unwrap();
+        assert!(matches!(
+            with_flag.command,
+            Command::ApiKey(ApiKeyArgs { action: ApiKeyAction::Create { approvals: true, .. } })
+        ));
         assert!(Cli::try_parse_from([
             "kubeclaw-admin",
             "--url",
@@ -4376,6 +4486,26 @@ mod tests {
             "t",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn approval_subcommands_parse() {
+        let list = Cli::try_parse_from([
+            "kubeclaw-admin", "--url", "http://x", "approval", "list", "--user", "alice", "--state", "pending",
+            "--token", "t",
+        ])
+        .unwrap();
+        assert!(matches!(
+            list.command,
+            Command::Approval(ApprovalArgs { action: ApprovalAction::List { user: Some(_), state: Some(_), .. } })
+        ));
+        let id = uuid::Uuid::new_v4().to_string();
+        for sub in ["get", "deny"] {
+            let cli = Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "approval", sub, &id, "--token", "t"]).unwrap();
+            assert!(matches!(cli.command, Command::Approval(_)));
+        }
+        assert!(Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "approval", "get", "nope", "--token", "t"]).is_err());
+        assert!(Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "approval", "approve", &id, "--token", "t"]).is_err());
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! takes an already-resolved `TurnContext` and never sees a wire message.
 
 pub mod approval;
+pub mod approval_row;
 pub mod attachment_tools;
 pub mod context;
 pub mod control;
@@ -189,6 +190,26 @@ pub trait OutboundSink: Send + Sync {
     ) -> RouteOutcome {
         let _ = (running_turn_id, fresh_turn_id, conversation_ref, text);
         RouteOutcome::Dropped
+    }
+    /// Would `send_approval_request` reach a session that declared `Features.approvals` for this turn right now? Default `false`.
+    fn approvals_enabled(&self, running_turn_id: &str) -> bool {
+        let _ = running_turn_id;
+        false
+    }
+    /// One `ApprovalRequest` frame (spec 4.4), live only, pinned to the session `running_turn_id` arrived on. Only `Delivered`
+    /// means it reached a session; the default fails closed (`Dropped`). `fresh_turn_id` is the id the text prompt would have used.
+    async fn send_approval_request(
+        &self,
+        running_turn_id: &str,
+        fresh_turn_id: &str,
+        msg: kubeclaw_proto::channel::ApprovalRequest,
+    ) -> RouteOutcome {
+        let _ = (running_turn_id, fresh_turn_id, msg);
+        RouteOutcome::Dropped
+    }
+    /// One `ApprovalResolved` frame, live and best effort, only to a session that declared `Features.approvals`.
+    async fn send_approval_resolved(&self, running_turn_id: &str, msg: kubeclaw_proto::channel::ApprovalResolved) {
+        let _ = (running_turn_id, msg);
     }
 }
 
@@ -729,6 +750,7 @@ fn error_result(text: &str) -> serde_json::Value {
 /// Spec 4.1: holds a gated call until the turn's owner answers `/approve` or `/deny`. `None` = proceed; `Some` = the
 /// model-visible refusal. Fail closed throughout. Cancel and deadline drop this future, and with it the registry guard.
 /// The arguments and the code are never logged or audited.
+#[allow(clippy::too_many_arguments)]
 async fn approval_gate(
     deps: &TurnDeps,
     ctx: &TurnContext,
@@ -738,8 +760,10 @@ async fn approval_gate(
     rewritten_by: Option<&str>,
     asked_by: &[hooks::AskedGuard],
     statically_gated: bool,
+    source: &ToolSource,
+    profile_requires_approval: bool,
 ) -> Option<(failure::FailureCode, serde_json::Value)> {
-    use approval::{Decision, Refusal};
+    use approval::Refusal;
     let canon = approval::canonical_args(arguments);
     // Spec 4.2: a statically gated tool keeps one decision per tool; an ask-only call is decided per exact arguments.
     let key = if statically_gated {
@@ -747,7 +771,8 @@ async fn approval_gate(
     } else {
         approval::ApprovalKey::Call { tool: name.to_string(), canonical_args: canon.clone() }
     };
-    let via = format!("channel:{}", ctx.channel_instance);
+    // Refusals before a row exists carry a text-path audit row; their `via` is the channel's.
+    let via = approval::Surface::Channel.via(&ctx.channel_instance);
     let audit = |reason: &'static str| {
         let (pool, via) = (&deps.pool, &via);
         async move {
@@ -762,18 +787,29 @@ async fn approval_gate(
             .await
         }
     };
-    // Best-effort audit row plus the one per-decision log line (turn id, tool, reason only).
+    // The one per-decision log line (turn id, tool, reason only).
+    let log_refusal = |reason: &'static str| {
+        tracing::info!(turn_id = %ctx.turn_id.0, tool = %name, reason, "tool approval refused");
+    };
+    // Best-effort audit row plus the log line, for refusals that never had a row.
     let note_refusal = |reason: &'static str| async move {
         if let Err(e) = audit(reason).await {
             tracing::error!(error = ?e, turn_id = %ctx.turn_id.0, tool = %name, "recording an approval refusal failed");
         }
-        tracing::info!(turn_id = %ctx.turn_id.0, tool = %name, reason, "tool approval refused");
+        log_refusal(reason);
     };
     let key = &key;
-    let refuse = |r: Refusal| async move {
-        note_refusal(r.reason()).await;
+    // A refusal of an approval that has a row: the row task already wrote its audit row in the resolution transaction.
+    let refuse_resolved = |r: Refusal| {
+        log_refusal(r.reason());
         approvals.record(key, r);
         Some((failure::from_approval_refusal(r), error_result(r.text())))
+    };
+    let refuse = |r: Refusal| async move {
+        if let Err(e) = audit(r.reason()).await {
+            tracing::error!(error = ?e, turn_id = %ctx.turn_id.0, tool = %name, "recording an approval refusal failed");
+        }
+        refuse_resolved(r)
     };
 
     if let Some(text) = approvals.recorded(key) {
@@ -786,45 +822,217 @@ async fn approval_gate(
     if canon.len() > deps.turn_control.approval_max_args_bytes() {
         return refuse(Refusal::ArgsTooLarge).await;
     }
-    let key = control::SlotKey::new(&ctx.channel_instance, &ctx.conversation_ref);
+    let slot = control::SlotKey::new(&ctx.channel_instance, &ctx.conversation_ref);
     let owner = control::Owner::new(ctx.principal, ctx.native_identity.as_deref().unwrap_or(""));
     let timeout = deps.turn_control.approval_timeout();
-    let Ok((code, rx, _guard, expires_at)) = deps
-        .turn_control
-        .approvals()
-        .register(&key, owner, name, timeout)
+    let asked: Vec<(&str, Option<&str>)> =
+        asked_by.iter().map(|a| (a.capability.as_str(), a.reason.as_deref())).collect();
+    let mut view = approval::ApprovalView {
+        id: uuid::Uuid::new_v4(),
+        principal: ctx.principal,
+        state: approval::ApprovalState::Pending,
+        resolution: None,
+        tool: name.to_string(),
+        source: approval::approval_source(source),
+        reasons: approval::approval_reasons(source, profile_requires_approval, &asked),
+        rewritten_by: rewritten_by.map(str::to_string),
+        arguments_sha256: approval::arguments_sha256(&canon),
+        turn_id: ctx.turn_id.0.clone(),
+        channel_instance: ctx.channel_instance.clone(),
+        conversation_ref: ctx.conversation_ref.clone(),
+        created_at: chrono::Utc::now(),
+        expires_at: chrono::Utc::now(),
+        decided_at: None,
+    };
+    let id = view.id;
+    let registry = deps.turn_control.approvals();
+
+    // Spec 4.3 step 1: register an unpublished entry.
+    let Ok(approval::Registered { code, mut rx, guard: _guard, expires_at, deadline }) =
+        registry.register(&slot, owner, view.clone(), canon.clone(), timeout)
     else {
         return refuse(Refusal::PromptFailed).await;
     };
-    let asked: Vec<(&str, Option<&str>)> =
-        asked_by.iter().map(|a| (a.capability.as_str(), a.reason.as_deref())).collect();
+    view.expires_at = expires_at;
+
+    // Step 2: deliver the structured frame to a session that declared the feature, else the text prompt.
+    let feature = deps.outbound.approvals_enabled(&ctx.turn_id.0);
     let prompt = approval::render_prompt_asked(name, &canon, &code, expires_at, timeout.as_secs(), rewritten_by, &asked);
     let fresh = uuid::Uuid::new_v4().to_string();
-    let outcome = deps
-        .outbound
-        .send_ephemeral_reply(&ctx.turn_id.0, &fresh, &ctx.conversation_ref, &prompt)
-        .await;
-    if outcome != RouteOutcome::Delivered {
-        return refuse(Refusal::PromptFailed).await; // `_guard` drops here: no wait, no entry left
-    }
-    // A closed channel (the registry replaced or removed an expired entry) is an expiry, never a turn error.
-    let decision = tokio::select! {
-        d = rx => d.ok(),
-        _ = tokio::time::sleep(timeout) => None,
+    let outcome = if feature {
+        let frame = kubeclaw_proto::channel::ApprovalRequest {
+            approval: Some(view.to_proto()),
+            arguments_json: canon.clone(),
+            prompt_text: prompt,
+        };
+        deps.outbound.send_approval_request(&ctx.turn_id.0, &fresh, frame).await
+    } else {
+        deps.outbound.send_ephemeral_reply(&ctx.turn_id.0, &fresh, &ctx.conversation_ref, &prompt).await
     };
-    match decision {
-        Some(Decision::Approve) => match audit("approved").await {
-            Ok(()) => {
-                tracing::info!(turn_id = %ctx.turn_id.0, tool = %name, reason = "approved", "tool approval granted");
-                None
-            }
-            Err(e) => {
-                tracing::error!(error = ?e, turn_id = %ctx.turn_id.0, tool = %name, "recording an approval failed; the tool call is not run");
-                Some((failure::FailureCode::InternalError, error_result(approval::RECORD_FAILED_TEXT)))
-            }
+    if outcome != RouteOutcome::Delivered {
+        registry.take(id);
+        return refuse(Refusal::PromptFailed).await; // no row was written
+    }
+
+    // Step 3: the row task inserts the pending row and owns it from here. Dropping this future closes its channel, which
+    // resolves the row `cancelled` / `turn_cancelled`.
+    let row = kubeclaw_store::approval_request::NewApproval {
+        id,
+        principal: ctx.principal.0,
+        turn_id: ctx.turn_id.0.clone(),
+        channel_instance: ctx.channel_instance.clone(),
+        conversation_ref: ctx.conversation_ref.clone(),
+        tool: name.to_string(),
+        source: view.source.clone(),
+        reasons: view.reasons.clone(),
+        rewritten_by: view.rewritten_by.clone(),
+        arguments_sha256: view.arguments_sha256.clone(),
+        expires_at,
+    };
+    let approval_row::RowTask { inserted, resolve } =
+        approval_row::spawn_row_task(deps.pool.clone(), row, view.clone(), name.to_string(), deps.turn_control.clone());
+    // A closed channel (the task died during the insert) is an insert failure too.
+    if !matches!(inserted.await, Ok(Ok(()))) {
+        registry.take(id);
+        let mut failed = view.clone();
+        failed.state = approval::ApprovalState::Cancelled;
+        failed.resolution = Some(approval::Resolution::RecordFailed);
+        failed.decided_at = Some(chrono::Utc::now());
+        // A decision that arrived meanwhile is overridden: its ack reports the cancelled / `record_failed` approval (spec 4.3).
+        if let Ok(Some(ack)) = rx.try_recv().map(|m| m.ack) {
+            let _ = ack.send(approval::Recorded::Resolved(failed.clone()));
+        }
+        if feature {
+            deps.outbound.send_approval_resolved(&ctx.turn_id.0, resolved_frame(&failed)).await;
+        }
+        // The row never existed, so there is no approval audit row; this is an internal failure, not a refusal.
+        tracing::error!(turn_id = %ctx.turn_id.0, tool = %name, reason = "record_failed", "tool approval could not be recorded");
+        return Some((failure::FailureCode::InternalError, error_result(approval::RECORD_FAILED_TEXT)));
+    }
+
+    // Step 4: publish, then announce.
+    registry.publish(id);
+    // A decision that landed before publication already took the entry; announcing it would follow its `Resolved`.
+    if registry.registered(id) {
+        registry.emit(approval::ApprovalEvent::Created(view.clone()));
+    }
+
+    // Step 5: wait for a decision or the registry's own deadline. `None` is an expiry: the deadline passed and this call
+    // removed the entry, or a decider removed the expired entry (the channel closes without a message).
+    enum Woke {
+        Decision(Option<approval::DecisionMsg>),
+        Deadline,
+    }
+    let woke = tokio::select! {
+        m = &mut rx => Woke::Decision(m.ok()),
+        _ = tokio::time::sleep_until(deadline) => Woke::Deadline,
+    };
+    let msg = match woke {
+        Woke::Decision(m) => m,
+        // Another remover already took the entry: a decision is in flight, or the entry was expired away.
+        Woke::Deadline if !registry.take_expired(id) => rx.await.ok(),
+        Woke::Deadline => None,
+    };
+
+    // Step 6: send the resolution to the row task and await its result. The task announces `Resolved` and answers the ack
+    // itself, so a turn dropped from here on cannot lose either.
+    let (outcome, ack) = match msg {
+        Some(mut m) => (outcome_of(Some(&m), &ctx.channel_instance), m.ack.take()),
+        None => (outcome_of(None, &ctx.channel_instance), None),
+    };
+    let mut resolved_view = view;
+    resolved_view.state = outcome.state;
+    resolved_view.resolution = Some(outcome.resolution);
+    resolved_view.decided_at = Some(chrono::Utc::now());
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let sent = resolve
+        .send(approval_row::RowResolution {
+            state: outcome.state,
+            resolution: outcome.resolution,
+            audit_reason: outcome.audit_reason,
+            via: outcome.via,
+            view: resolved_view.clone(),
+            ack,
+            done: done_tx,
+        })
+        .is_ok();
+    // A dropped sender (the row task died while writing) means the resolution did not commit.
+    let committed = sent && done_rx.await.unwrap_or(false);
+
+    // Step 7: the frame is live best effort; a turn cancelled after the decision committed sends none (accepted limit).
+    if feature {
+        let mut shown = resolved_view;
+        if outcome.state == approval::ApprovalState::Approved && !committed {
+            shown.state = approval::ApprovalState::Cancelled;
+            shown.resolution = Some(approval::Resolution::RecordFailed);
+        }
+        deps.outbound.send_approval_resolved(&ctx.turn_id.0, resolved_frame(&shown)).await;
+    }
+    match outcome.refusal {
+        None if committed => {
+            tracing::info!(turn_id = %ctx.turn_id.0, tool = %name, reason = "approved", "tool approval granted");
+            None
+        }
+        None => {
+            tracing::error!(turn_id = %ctx.turn_id.0, tool = %name, "recording an approval failed; the tool call is not run");
+            Some((failure::FailureCode::InternalError, error_result(approval::RECORD_FAILED_TEXT)))
+        }
+        Some(r) => refuse_resolved(r),
+    }
+}
+
+/// How a gate's wait ended, as the row task records it.
+#[derive(Debug, PartialEq, Eq)]
+struct Outcome {
+    state: approval::ApprovalState,
+    resolution: approval::Resolution,
+    audit_reason: &'static str,
+    via: String,
+    /// `None` only for an approval.
+    refusal: Option<approval::Refusal>,
+}
+
+/// Maps the decision that ended a wait (`None`: the deadline, or an entry a decider expired away) to what is recorded.
+fn outcome_of(msg: Option<&approval::DecisionMsg>, channel_instance: &str) -> Outcome {
+    use approval::{ApprovalState, Decision, Refusal, Resolution, Surface};
+    let Some(m) = msg else {
+        return Outcome {
+            state: ApprovalState::Expired,
+            resolution: Resolution::Timeout,
+            audit_reason: Refusal::Expired.reason(),
+            via: Surface::Channel.via(channel_instance),
+            refusal: Some(Refusal::Expired),
+        };
+    };
+    let via = m.surface.via(channel_instance);
+    match (m.decision, m.operator) {
+        (Decision::Approve, _) => {
+            Outcome { state: ApprovalState::Approved, resolution: m.surface.resolution(), audit_reason: "approved", via, refusal: None }
+        }
+        (Decision::Deny, false) => Outcome {
+            state: ApprovalState::Denied,
+            resolution: m.surface.resolution(),
+            audit_reason: Refusal::Declined.reason(),
+            via,
+            refusal: Some(Refusal::Declined),
         },
-        Some(Decision::Deny) => refuse(Refusal::Declined).await,
-        None => refuse(Refusal::Expired).await,
+        (Decision::Deny, true) => Outcome {
+            state: ApprovalState::Denied,
+            resolution: Resolution::Admin,
+            audit_reason: Refusal::OperatorDenied.reason(),
+            via,
+            refusal: Some(Refusal::OperatorDenied),
+        },
+    }
+}
+
+/// The `ApprovalResolved` frame for a resolved view.
+fn resolved_frame(v: &approval::ApprovalView) -> kubeclaw_proto::channel::ApprovalResolved {
+    kubeclaw_proto::channel::ApprovalResolved {
+        approval_id: v.id.to_string(),
+        state: v.state.as_str().to_string(),
+        resolution: v.resolution.map(|r| r.as_str().to_string()).unwrap_or_default(),
+        conversation_ref: v.conversation_ref.clone(),
     }
 }
 
@@ -1123,7 +1331,7 @@ async fn admit_tool_call<'a>(
     let statically_gated = approval::gated_with(&tool.source, profile_requires_approval);
     if statically_gated || !asked_by.is_empty() {
         if let Some((code, blocked)) =
-            approval_gate(deps, ctx, name, &arguments, approvals, rewritten_by.as_deref(), &asked_by, statically_gated).await
+            approval_gate(deps, ctx, name, &arguments, approvals, rewritten_by.as_deref(), &asked_by, statically_gated, &tool.source, profile_requires_approval).await
         {
             return Ok(Err((metrics::RefusalKind::Policy, blocked, code)));
         }
@@ -5205,6 +5413,57 @@ mod ending_outcome_tests {
 
 #[cfg(test)]
 mod tests {
+
+    fn msg(decision: approval::Decision, operator: bool, surface: approval::Surface) -> approval::DecisionMsg {
+        approval::DecisionMsg { decision, operator, surface, ack: None }
+    }
+
+    #[test]
+    fn outcome_of_maps_every_way_a_wait_ends() {
+        use approval::{ApprovalState as S, Decision as D, Refusal as R, Resolution as Res, Surface};
+        let o = |m: Option<approval::DecisionMsg>| outcome_of(m.as_ref(), "chan-1");
+        let got = o(Some(msg(D::Approve, false, Surface::Channel)));
+        assert_eq!(
+            got,
+            Outcome { state: S::Approved, resolution: Res::Channel, audit_reason: "approved", via: "channel:chan-1".into(), refusal: None }
+        );
+        let got = o(Some(msg(D::Approve, false, Surface::Api)));
+        assert_eq!((got.resolution, got.via.as_str()), (Res::Api, "api"));
+        let got = o(Some(msg(D::Deny, false, Surface::Channel)));
+        assert_eq!(
+            got,
+            Outcome {
+                state: S::Denied,
+                resolution: Res::Channel,
+                audit_reason: "declined",
+                via: "channel:chan-1".into(),
+                refusal: Some(R::Declined)
+            }
+        );
+        let admin = kubeclaw_store::PrincipalId(uuid::Uuid::from_u128(7));
+        let got = o(Some(msg(D::Deny, true, Surface::Admin(admin))));
+        assert_eq!(
+            got,
+            Outcome {
+                state: S::Denied,
+                resolution: Res::Admin,
+                audit_reason: "operator_denied",
+                via: format!("admin:{}", admin.0),
+                refusal: Some(R::OperatorDenied)
+            }
+        );
+        let got = o(None);
+        assert_eq!(
+            got,
+            Outcome {
+                state: S::Expired,
+                resolution: Res::Timeout,
+                audit_reason: "expired",
+                via: "channel:chan-1".into(),
+                refusal: Some(R::Expired)
+            }
+        );
+    }
 
     fn out_ref(name: &str, sha: &str) -> AttachmentRef {
         AttachmentRef { uri: format!("blob:sha256:{sha}"), name: name.into(), mime: "text/plain".into(), size: 9, sha256: sha.into() }

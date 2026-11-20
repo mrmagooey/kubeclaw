@@ -395,6 +395,8 @@ fn test_inbound(native_identity: &str, signed_payload: Vec<u8>) -> Inbound {
         conversation_kind: 0,
         attested_fingerprint: String::new(),
         native_message_id: String::new(),
+        approval_id: String::new(),
+        arguments_sha256: String::new(),
     }
 }
 

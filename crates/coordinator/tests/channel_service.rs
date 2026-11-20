@@ -805,6 +805,8 @@ async fn an_inbound_message_drives_a_real_turn_and_the_reply_is_delivered_back()
             conversation_kind: 0,
             attested_fingerprint: String::new(),
             native_message_id: String::new(),
+            approval_id: String::new(),
+            arguments_sha256: String::new(),
         })),
     })
     .await
@@ -902,6 +904,8 @@ async fn an_inbound_message_from_an_unlinked_identity_falls_back_to_anonymous_no
             conversation_kind: 0,
             attested_fingerprint: String::new(),
             native_message_id: String::new(),
+            approval_id: String::new(),
+            arguments_sha256: String::new(),
         })),
     })
     .await
@@ -1007,6 +1011,8 @@ async fn a_panicking_turn_still_delivers_a_terminal_message_instead_of_hanging()
             conversation_kind: 0,
             attested_fingerprint: String::new(),
             native_message_id: String::new(),
+            approval_id: String::new(),
+            arguments_sha256: String::new(),
         })),
     })
     .await
@@ -1077,6 +1083,8 @@ fn test_inbound(native_identity: &str, signed_payload: Vec<u8>) -> Inbound {
         conversation_kind: 0,
         attested_fingerprint: String::new(),
         native_message_id: String::new(),
+        approval_id: String::new(),
+        arguments_sha256: String::new(),
     }
 }
 
@@ -1413,6 +1421,8 @@ async fn a_none_channel_with_empty_signed_payload_completes_a_turn() {
             conversation_kind: 0,
             attested_fingerprint: String::new(),
             native_message_id: String::new(),
+            approval_id: String::new(),
+            arguments_sha256: String::new(),
         })),
     })
     .await
@@ -1543,6 +1553,8 @@ async fn a_non_streaming_channel_receives_no_chunks_only_a_final_end() {
             conversation_kind: 0,
             attested_fingerprint: String::new(),
             native_message_id: String::new(),
+            approval_id: String::new(),
+            arguments_sha256: String::new(),
         })),
     })
     .await
@@ -1624,6 +1636,8 @@ async fn a_streaming_channel_still_receives_its_chunks() {
             conversation_kind: 0,
             attested_fingerprint: String::new(),
             native_message_id: String::new(),
+            approval_id: String::new(),
+            arguments_sha256: String::new(),
         })),
     })
     .await
@@ -1678,6 +1692,8 @@ fn dedupe_test_inbound(
         conversation_kind: 0,
         attested_fingerprint: String::new(),
         native_message_id: String::new(),
+        approval_id: String::new(),
+        arguments_sha256: String::new(),
     }
 }
 
@@ -2808,6 +2824,8 @@ fn cancel_inbound(conversation_ref: &str, native: &str, signed_payload: Vec<u8>)
         conversation_kind: 0,
         attested_fingerprint: String::new(),
         native_message_id: String::new(),
+        approval_id: String::new(),
+        arguments_sha256: String::new(),
     }
 }
 
@@ -3053,6 +3071,38 @@ async fn cancel_is_refused_on_matrix_event_and_signed_webhook_before_any_verifie
     }
 
     assert!(deps.turn_control.snapshot().is_empty(), "no turn was touched");
+}
+
+/// APPROVE and DENY are real controls: on an oidc_jwt channel they run the verifier like any Inbound, and with nothing pending they
+/// get the same `no_pending_approval` reply as `/approve`; they never admit a turn.
+#[tokio::test]
+async fn approve_and_deny_controls_verify_then_answer_no_pending_approval() {
+    let (pool, _g) = test_pool().await;
+    insert_channel_requiring_oidc_jwt(&pool, "chan-ctl", "cred").await;
+    let (private, public) = oidc_rsa_keypair();
+    let (jwks, verifier) = oidc_verifier_with_jwks(vec![oidc_jwk_json("kid-a", &public)]).await;
+    let token = oidc_sign(&private, "kid-a", &oidc_good_claims("subject-1")).into_bytes();
+    let (llm, _started, _release) = gated();
+    let (deps, _registry, addr) =
+        spawn_server_with(pool.clone(), llm, HashMap::new(), Some(verifier)).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-ctl", "cred").await;
+
+    for (n, control) in [(2, Control::Approve), (3, Control::Deny)] {
+        let inbound = Inbound {
+            control: control as i32,
+            approval_id: uuid::Uuid::new_v4().to_string(),
+            arguments_sha256: "0".repeat(64),
+            ..dedupe_test_inbound("conv", &format!("a{n}"), token.clone())
+        };
+        send_in(&tx, inbound).await;
+        let reply = collect(&mut stream, 1, 1).await.1.remove(0);
+        assert_eq!(
+            coded(&reply),
+            ("no_pending_approval".to_string(), "No pending approval matches that code.".to_string())
+        );
+    }
+    assert!(deps.turn_control.snapshot().is_empty(), "no turn was admitted");
+    assert_eq!(jwks.received_requests().await.unwrap_or_default().len(), 1, "the JWKS is fetched once, to verify, before the decision");
 }
 
 #[tokio::test]
