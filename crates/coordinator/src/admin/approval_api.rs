@@ -226,7 +226,12 @@ pub(crate) async fn await_decision(
             let row = approval_request::get(&state.pool, id).await.map_err(internal)?;
             return Err(match row {
                 Some(row) if owner.map_or(true, |o| row.principal == o) => {
-                    not_pending(row_view(state, &row).await.state)
+                    let mut s = row_view(state, &row).await.state;
+                    // Still `pending` past its deadline: the gate already took it as expired.
+                    if s == ApprovalState::Pending && row.expires_at <= chrono::Utc::now() {
+                        s = ApprovalState::Expired;
+                    }
+                    not_pending(s)
                 }
                 _ => not_found(),
             });

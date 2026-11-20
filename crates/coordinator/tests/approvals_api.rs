@@ -158,6 +158,32 @@ async fn expired_or_resolved_is_409_not_pending_with_state() {
 }
 
 #[tokio::test]
+async fn a_pending_row_past_its_deadline_without_a_registry_entry_reads_expired() {
+    let w = world(vec![]).await;
+    let id = Uuid::new_v4();
+    ar::insert(
+        &w.pool,
+        &NewApproval {
+            id,
+            principal: w.alice.0,
+            turn_id: "t0".into(),
+            channel_instance: CHAN.into(),
+            conversation_ref: "c".into(),
+            tool: "mail__send".into(),
+            source: json!({"kind": "registry"}),
+            reasons: json!([]),
+            rewritten_by: None,
+            arguments_sha256: "0".repeat(64),
+            expires_at: chrono::Utc::now() - chrono::Duration::seconds(2),
+        },
+    )
+    .await
+    .unwrap();
+    let (status, v) = decide(&w, id, "approve", &"0".repeat(64)).await;
+    assert_eq!((status, v["code"].as_str(), v["state"].as_str()), (409, Some("not_pending"), Some("expired")));
+}
+
+#[tokio::test]
 async fn cancelled_turn_answers_409_not_pending_cancelled() {
     // The turn is cancelled while the approval waits: the entry is gone and the stored row says cancelled.
     let w = world(vec![batch("c1"), done()]).await;

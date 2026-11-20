@@ -912,7 +912,10 @@ async fn approval_gate(
 
     // Step 4: publish, then announce.
     registry.publish(id);
-    registry.emit(approval::ApprovalEvent::Created(view.clone()));
+    // A decision that landed before publication already took the entry; announcing it would follow its `Resolved`.
+    if registry.registered(id) {
+        registry.emit(approval::ApprovalEvent::Created(view.clone()));
+    }
 
     // Step 5: wait for a decision or the registry's own deadline. `None` is an expiry: the deadline passed and this call
     // removed the entry, or a decider removed the expired entry (the channel closes without a message).

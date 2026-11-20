@@ -766,7 +766,7 @@ Example, `GET /v1/approvals/:id` for a pending approval (`id` is a UUID, timesta
  "reasons": [{"kind": "approval_tools"},
              {"kind": "guard_ask", "guard": "policy-guard", "message": "deletes data"}],
  "rewritten_by": null,
- "arguments_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+ "arguments_sha256": "2da8f644b5a37246621f16d3b6bd66fc321d40fca0e4387b88f240aabdaf7020",
  "turn_id": "0b5c7e9e-8f3a-4c1d-a2a4-5a9e8f1d7c33", "channel_instance": "web-1",
  "conversation_ref": "room-42",
  "created_at": "2026-11-20T10:00:00Z", "expires_at": "2026-11-20T10:02:00Z", "decided_at": null,

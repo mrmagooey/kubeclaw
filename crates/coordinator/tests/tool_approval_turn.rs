@@ -1259,6 +1259,38 @@ async fn row_insert_failure_refuses_with_internal_error_and_sends_resolved_recor
 }
 
 #[tokio::test]
+async fn a_decision_in_the_unpublished_window_resolves_without_a_created_event() {
+    use kubeclaw_coordinator::turn::approval_row::set_test_insert_delay;
+    let w = world(vec![batch(vec![call("c1", "mail__send", send_args())]), done()]).await;
+    features_on(&w);
+    let mut events = w.deps.turn_control.approvals().subscribe();
+    set_test_insert_delay(Some(Duration::from_millis(500)));
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    let req = request(&w, 1).await;
+    set_test_insert_delay(None);
+    let sha = req.approval.as_ref().unwrap().arguments_sha256.clone();
+    let (o, k) = (owner(&w), key("c1"));
+    let decided = w.deps.turn_control.approvals().decide_by_id(
+        approval_id(&req),
+        IdCheck::Channel { owner: &o, slot: &k, arguments_sha256: &sha },
+        Decision::Deny,
+        false,
+        Surface::Channel,
+        None,
+    );
+    assert_eq!(decided, Ok(()), "the unpublished entry accepts a channel decision");
+    finish(&w, r).await;
+    let mut seen = Vec::new();
+    while let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(300), events.recv()).await {
+        seen.push(match ev {
+            ApprovalEvent::Created(_) => "created",
+            ApprovalEvent::Resolved(_) => "resolved",
+        });
+    }
+    assert_eq!(seen, ["resolved"], "no Created for an approval decided before publication");
+}
+
+#[tokio::test]
 async fn approve_whose_commit_fails_does_not_run_the_tool() {
     use kubeclaw_coordinator::turn::approval_row::set_test_resolve_panic;
     let w = world(vec![batch(vec![call("c1", "mail__send", send_args())]), done()]).await;

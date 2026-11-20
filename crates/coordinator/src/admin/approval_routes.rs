@@ -141,6 +141,58 @@ pub async fn deny_approval_route(
         outcome = outcome, "admin approval deny"
     );
     let (status, view) = result?;
-    let names = usernames(&state, std::slice::from_ref(&view)).await?;
-    Ok((status, Json(admin_json(&view, names.get(&view.principal.0).map(String::as_str)))))
+    // The deny is already delivered and recorded, so a failed lookup only blanks `user`.
+    let names = usernames(&state, std::slice::from_ref(&view)).await;
+    Ok((status, Json(deny_body(&view, names))))
+}
+
+/// The deny response object; a failed username lookup leaves `user` null instead of failing a decided approval.
+fn deny_body(view: &ApprovalView, names: Result<HashMap<Uuid, String>, AdminError>) -> Value {
+    let names = names.unwrap_or_else(|e| {
+        tracing::warn!(approval_id = %view.id, error = ?e, "username lookup after an approval deny failed");
+        HashMap::new()
+    });
+    admin_json(view, names.get(&view.principal.0).map(String::as_str))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::turn::approval::ApprovalState;
+
+    fn view(principal: Uuid) -> ApprovalView {
+        let now = chrono::Utc::now();
+        ApprovalView {
+            id: Uuid::new_v4(),
+            principal: PrincipalId(principal),
+            state: ApprovalState::Denied,
+            resolution: None,
+            tool: "mail__send".into(),
+            source: serde_json::json!({"kind": "registry"}),
+            reasons: serde_json::json!([]),
+            rewritten_by: None,
+            arguments_sha256: "0".repeat(64),
+            turn_id: "t".into(),
+            channel_instance: "chan".into(),
+            conversation_ref: "c".into(),
+            created_at: now,
+            expires_at: now,
+            decided_at: Some(now),
+        }
+    }
+
+    #[test]
+    fn deny_body_names_the_user_when_the_lookup_works() {
+        let p = Uuid::new_v4();
+        let body = deny_body(&view(p), Ok(HashMap::from([(p, "alice".to_string())])));
+        assert_eq!(body["user"], "alice");
+    }
+
+    #[test]
+    fn deny_body_survives_a_failed_username_lookup_with_a_null_user() {
+        let v = view(Uuid::new_v4());
+        let body = deny_body(&v, Err(AdminError::internal()));
+        assert!(body["user"].is_null());
+        assert_eq!(body["id"], v.id.to_string());
+    }
 }
