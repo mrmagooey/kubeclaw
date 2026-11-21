@@ -42,3 +42,30 @@ serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 async-trait = "0.1"
+
+# The e2e image profile (e2e/images.Dockerfile via e2e/build-images.sh; KUBECLAW_E2E_CARGO_PROFILE=release restores the
+# release build). Tuned for rebuild time after a one-crate change, not for peak speed; production images and the released
+# conformance kits keep `release`.
+[profile.e2e]
+# Same panic strategy, debug-assertions/overflow-checks off and no debuginfo as release, so the code paths match it.
+inherits = "release"
+# Workspace crates at opt-level 1: most of the runtime win over 0 (inlining, no debug-mode iterator/async overhead) at a
+# fraction of opt-level 3's LLVM time, which dominates a coordinator-only rebuild.
+opt-level = 1
+# Explicit although release already has it: debuginfo would inflate every link and the images for nothing.
+debug = false
+# Reuse the unchanged parts of a changed workspace crate (cargo never builds registry dependencies incrementally, so this
+# only touches workspace crates). The incremental cache lives in the persistent BuildKit target mount.
+incremental = true
+# Release's 16 serialises codegen of the big crates (coordinator) on few cores; 256 is cargo's incremental default and
+# lets codegen use every core the build has. Costs some cross-unit inlining, acceptable at opt-level 1.
+codegen-units = 256
+
+# Dependencies are compiled once into the persistent target cache and never again until Cargo.lock changes, so they keep
+# release optimisation: crypto (rustls/ring), serde and tokio run at release speed, which keeps the e2e binaries close to
+# the release ones where it matters for timing-sensitive tests. Only the FIRST e2e-profile build pays for it (cold, about
+# a release cold build).
+[profile.e2e.package."*"]
+opt-level = 3
+codegen-units = 16
+incremental = false

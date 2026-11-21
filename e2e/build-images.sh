@@ -90,6 +90,13 @@ build() {
   docker buildx version >/dev/null 2>&1 \
     || { echo "build-images.sh: 'docker buildx' is required (BuildKit cache mounts)" >&2; exit 1; }
   export DOCKER_BUILDKIT=1
+  # The cargo profile of the e2e binaries (root Cargo.toml [profile.e2e]); KUBECLAW_E2E_CARGO_PROFILE=release builds the
+  # release binaries instead (slower to rebuild, the exact production codegen). images.Dockerfile itself defaults to release.
+  local cargo_profile="${KUBECLAW_E2E_CARGO_PROFILE:-e2e}"
+  case "${cargo_profile}" in
+    *[!A-Za-z0-9_-]* | "") echo "build-images.sh: bad KUBECLAW_E2E_CARGO_PROFILE '${cargo_profile}'" >&2; exit 2 ;;
+  esac
+  echo "== cargo profile: ${cargo_profile} =="
   local entry tag target
   for entry in "${IMAGES[@]}"; do
     tag="${entry%%=*}"
@@ -98,6 +105,7 @@ build() {
     # --load: always land the image in the local image store, even if the
     # default builder is a docker-container driver.
     docker build --load --provenance=false --sbom=false --target "${target}" -t "${tag}" \
+      --build-arg "KUBECLAW_E2E_CARGO_PROFILE=${cargo_profile}" \
       -f "${SCRIPT_DIR}/images.Dockerfile" "${REPO_ROOT}"
   done
 }

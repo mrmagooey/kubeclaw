@@ -793,3 +793,30 @@ fn refresh_dry_run_checks_then_prints_the_plan_and_never_deletes() {
         }
     }
 }
+
+// ---------- e2e cargo profile ----------
+
+#[test]
+fn cargo_fresh_keeps_one_list_per_profile() {
+    let out = Command::new("bash").arg(e2e_root().join("cargo-fresh-test.sh")).env("PATH", "/usr/bin:/bin").output().unwrap();
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    assert!(stdout(&out).contains("PASS e: another profile's commit does not make release current"), "{}", stdout(&out));
+}
+
+#[test]
+fn the_image_build_uses_the_e2e_profile_by_default_and_release_stays_the_dockerfile_default() {
+    let df = std::fs::read_to_string(e2e_root().join("images.Dockerfile")).unwrap();
+    assert!(!df.contains("target/release/"), "copy paths must follow the profile");
+    assert!(!df.contains("--release"), "the builder stages build --profile");
+    assert_eq!(df.matches("ARG KUBECLAW_E2E_CARGO_PROFILE=release").count(), 2, "both builder stages, release by default");
+    assert_eq!(df.matches("cp \"target/${PROFILE_DIR}/$b\"").count(), 2);
+    let bi = std::fs::read_to_string(e2e_root().join("build-images.sh")).unwrap();
+    assert!(bi.contains("${KUBECLAW_E2E_CARGO_PROFILE:-e2e}"), "build-images.sh defaults to the e2e profile");
+    assert!(bi.contains("--build-arg \"KUBECLAW_E2E_CARGO_PROFILE=${cargo_profile}\""));
+    let root = std::fs::read_to_string(e2e_root().join("../Cargo.toml")).unwrap();
+    let e2e = root.split("[profile.e2e]").nth(1).expect("[profile.e2e] in the root Cargo.toml");
+    assert!(e2e.contains("inherits = \"release\""), "{e2e}");
+    // scripts/release.sh builds the released kits from images.Dockerfile and must not pick up the e2e profile.
+    let rel = std::fs::read_to_string(e2e_root().join("../scripts/release.sh")).unwrap();
+    assert!(rel.contains("e2e/images.Dockerfile") && !rel.contains("KUBECLAW_E2E_CARGO_PROFILE"), "release.sh relies on the release default");
+}

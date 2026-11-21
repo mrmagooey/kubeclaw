@@ -20,6 +20,14 @@
 # successful build (list kept in the target cache) are touched. See that script.
 # The cache-mounted target dir makes a one-file change an incremental compile;
 # the binaries are copied out of it because cache mounts are not in the layer.
+# Cargo profile: build arg KUBECLAW_E2E_CARGO_PROFILE, default `release` here so every
+# caller that does not ask (scripts/release.sh builds the released conformance kits from
+# this file) keeps release binaries. e2e/build-images.sh passes `e2e` (root Cargo.toml
+# [profile.e2e]: opt-level 1, incremental, 256 codegen units) unless the environment sets
+# KUBECLAW_E2E_CARGO_PROFILE=release. Each profile has its own output dir in the one
+# target cache (target/release, target/e2e; `dev` is target/debug) and its own
+# cargo-fresh list, so switching profiles never makes the other profile's artifacts look
+# current.
 
 FROM rust:1.98.1-alpine AS builder-musl
 RUN apk add --no-cache musl-dev
@@ -29,23 +37,25 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY reference ./reference
 COPY conformance ./conformance
+ARG KUBECLAW_E2E_CARGO_PROFILE=release
 RUN --mount=type=cache,id=kubeclaw-e2e-cargo-registry,sharing=locked,target=/usr/local/cargo/registry \
     --mount=type=cache,id=kubeclaw-e2e-cargo-git,sharing=locked,target=/usr/local/cargo/git \
     --mount=type=cache,id=kubeclaw-e2e-target-musl,sharing=locked,target=/build/target \
     cargo-fresh.sh prepare \
- && cargo build --release \
+ && cargo build --profile "${KUBECLAW_E2E_CARGO_PROFILE}" \
       -p kubeclaw-broker -p kubeclaw-coordinator \
       -p capability-echo -p capability-summarise -p capability-external \
       -p capability-auth-proxy \
       -p tool-http-get -p tool-http-request -p tool-workspace-read -p tool-slow -p fake-llm \
       -p kubeclaw-conformance-channel -p kubeclaw-conformance-capability \
  && cargo-fresh.sh commit \
+ && case "${KUBECLAW_E2E_CARGO_PROFILE}" in dev) PROFILE_DIR=debug ;; *) PROFILE_DIR="${KUBECLAW_E2E_CARGO_PROFILE}" ;; esac \
  && mkdir /out \
  && for b in kubeclaw-broker kubeclaw-coordinator capability-echo capability-summarise capability-external \
              capability-auth-proxy fake-upstream-mcp \
              tool-http-get tool-http-request tool-workspace-read tool-slow fake-llm \
              kubeclaw-conformance-channel kubeclaw-conformance-capability; do \
-      cp "target/release/$b" /out/; \
+      cp "target/${PROFILE_DIR}/$b" /out/; \
     done
 
 FROM rust:1.98.1-slim-bookworm AS builder-glibc
@@ -55,18 +65,20 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY reference ./reference
 COPY conformance ./conformance
+ARG KUBECLAW_E2E_CARGO_PROFILE=release
 RUN --mount=type=cache,id=kubeclaw-e2e-cargo-registry-glibc,sharing=locked,target=/usr/local/cargo/registry \
     --mount=type=cache,id=kubeclaw-e2e-cargo-git-glibc,sharing=locked,target=/usr/local/cargo/git \
     --mount=type=cache,id=kubeclaw-e2e-target-glibc,sharing=locked,target=/build/target \
     cargo-fresh.sh prepare \
- && cargo build --release \
+ && cargo build --profile "${KUBECLAW_E2E_CARGO_PROFILE}" \
       -p kubeclaw-channel-local -p kubeclaw-channel-web \
       -p kubeclaw-channel-matrix -p kubeclaw-channel-irc -p kubeclaw-tcp-echo -p kubeclaw-channel-device \
  && cargo-fresh.sh commit \
+ && case "${KUBECLAW_E2E_CARGO_PROFILE}" in dev) PROFILE_DIR=debug ;; *) PROFILE_DIR="${KUBECLAW_E2E_CARGO_PROFILE}" ;; esac \
  && mkdir /out \
  && for b in kubeclaw-channel-local kubeclaw-channel-web kubeclaw-channel-matrix \
              kubeclaw-channel-irc kubeclaw-tcp-echo kubeclaw-channel-device; do \
-      cp "target/release/$b" /out/; \
+      cp "target/${PROFILE_DIR}/$b" /out/; \
     done
 
 # ---- runtime stages: distroless static (musl binaries) ----

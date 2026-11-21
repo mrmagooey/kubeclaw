@@ -14,12 +14,23 @@
 #   commit : record the new list (run only after cargo build succeeded, in the
 #            same && chain). The target mount is sharing=locked, so the
 #            read-modify-write is safe; each libc flavour has its own list.
+#            The list is PER CARGO PROFILE (CARGO_FRESH_PROFILE, else the Dockerfile
+#            build arg KUBECLAW_E2E_CARGO_PROFILE, else release; the
+#            release list keeps its old name): the profiles share one target cache,
+#            and a list committed by an e2e-profile build says nothing about how
+#            current target/release is, so one shared list would let a release build
+#            after an e2e build reuse release artifacts of older sources.
 # The lists are sorted by whole line (LC_ALL=C), as comm requires.
 # Deleted/renamed files need no handling: cargo's dep-info treats a missing
 # file as dirty.
 set -eu
 SRC="Cargo.toml Cargo.lock crates reference conformance"
-LIST=target/.kubeclaw-src.sums
+PROFILE=${CARGO_FRESH_PROFILE:-${KUBECLAW_E2E_CARGO_PROFILE:-release}}
+case "$PROFILE" in
+  release) LIST=target/.kubeclaw-src.sums ;;
+  *[!A-Za-z0-9_-]*|'') echo "cargo-fresh: bad profile name '$PROFILE'" >&2; exit 2 ;;
+  *) LIST=target/.kubeclaw-src.$PROFILE.sums ;;
+esac
 NEW=${CARGO_FRESH_NEW:-/tmp/new.sums}
 OLD=${NEW%.sums}.old.sums
 
