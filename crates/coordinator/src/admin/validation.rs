@@ -1341,7 +1341,7 @@ pub fn agent_profile_errors(url_name: &str, body: &serde_json::Value, limits: &A
                     }
                     _ => errs.push((
                         "tools",
-                        "every tools item must be \"*\", a tool name, \"<capability>__<tool>\" or \"<capability>__*\": 1 to 128 characters of a-z, 0-9 and _".to_string(),
+                        "every tools item must be \"*\", a tool name, \"<capability>__<tool>\" or \"<capability>__*\": 1 to 128 characters of A-Z, a-z, 0-9, _ and -".to_string(),
                     )),
                 }
             }
@@ -1378,10 +1378,10 @@ pub fn agent_profile_errors(url_name: &str, body: &serde_json::Value, limits: &A
     errs
 }
 
-/// A `tools` item: `"*"`, or 1..=128 characters of `[a-z0-9_]` (registry tool names are `^[a-z0-9_]+$`, capability names
-/// `^[a-z0-9]+(_[a-z0-9]+)*$`, so `<cap>__<tool>` is within it), optionally ending in `__*` after a non-empty prefix.
+/// A `tools` item: `"*"`, or 1..=128 characters of `[A-Za-z0-9_-]` (the model-visible tool-name charset: a capability tool is
+/// `<cap>__<raw>` and the raw MCP name may be `[A-Za-z0-9_-]{1,64}`), optionally ending in `__*` after a non-empty prefix.
 fn agent_tool_item_ok(s: &str) -> bool {
-    let name_chars = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    let name_chars = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
     s == "*" || (s.len() <= 128 && (name_chars(s) || s.strip_suffix("__*").is_some_and(name_chars)))
 }
 
@@ -3993,6 +3993,20 @@ mod agent_profile_tests {
         assert_eq!(fields("p", b), vec!["tools"]);
         assert_eq!(fields("A", good()), vec!["name"]);
         assert_eq!(fields("p", json!([])), vec!["body"]);
+    }
+
+    #[test]
+    fn tools_items_use_the_model_visible_charset() {
+        for ok in ["*", "Bad-Name", "cap__search-docs", "cap__listFiles", "a__*", "x-y__*"] {
+            let mut b = good();
+            b["tools"] = json!([ok]);
+            assert!(fields("p", b).is_empty(), "{ok}");
+        }
+        for bad in ["has space", "a*b", "__*", "x/y", "a.b", "", "**"] {
+            let mut b = good();
+            b["tools"] = json!([bad]);
+            assert_eq!(fields("p", b), vec!["tools"], "{bad:?}");
+        }
     }
 
     #[test]

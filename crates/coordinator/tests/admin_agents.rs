@@ -153,7 +153,8 @@ async fn put_refuses_bad_fields_by_name() {
         ("p", "system_prompt", with("system_prompt", json!("nul\u{0}prompt"))),
         ("p", "tools", with("tools", json!(["ok", "nul\u{0}tool"]))),
         ("p", "tools", with("tools", json!([long(129)]))),
-        ("p", "tools", with("tools", json!(["Bad-Name"]))),
+        ("p", "tools", with("tools", json!(["x/y"]))),
+        ("p", "tools", with("tools", json!(["a.b"]))),
         ("p", "tools", with("tools", json!(["has space"]))),
         ("p", "tools", with("tools", json!(["a*b"]))),
         ("p", "tools", with("tools", json!(["__*"]))),
@@ -189,6 +190,8 @@ async fn put_refuses_bad_fields_by_name() {
     let (st, v) = put_profile(&a, "p", &json!({"description": "d", "system_prompt": "s"})).await;
     assert_eq!((st, v["field"].as_str()), (400, Some("tools")), "{v}");
     // The boundary values are accepted: the rejections above are about the property under test only.
+    let mixed = with("tools", json!(["Bad-Name", "cap__search-docs", "cap__listFiles", "cap-x__*"]));
+    assert_eq!(put_profile(&a, "mixed", &mixed).await.0, 201, "model-visible names are [A-Za-z0-9_-]");
     let edge = json!({
         "description": long(300), "system_prompt": long(32000), "tools": (0..127).map(|i| format!("t{i}")).chain([long(128)]).collect::<Vec<_>>(),
         "max_iterations": 25, "max_output_tokens": 4096, "timeout_seconds": 600, "default_deadline_seconds": 86400, "modes": "background",
@@ -199,7 +202,7 @@ async fn put_refuses_bad_fields_by_name() {
         "timeout_seconds": 10, "default_deadline_seconds": 30});
     assert_eq!(put_profile(&a, "lows", &lows).await.0, 201);
     let (_, list) = get_json(&a, "/admin/agent-profiles").await;
-    assert_eq!(list["items"].as_array().unwrap().len(), 4, "general + the three accepted: {list}");
+    assert_eq!(list["items"].as_array().unwrap().len(), 5, "general + the four accepted: {list}");
 }
 
 #[tokio::test]
