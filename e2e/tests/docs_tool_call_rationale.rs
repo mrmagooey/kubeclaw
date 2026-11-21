@@ -86,3 +86,18 @@ fn install_changelog_and_state_record_the_feature() {
         ],
     );
 }
+
+/// The strings the docs quote must exist in the code they describe.
+#[test]
+fn the_code_carries_the_prompt_line_and_the_proto_field() {
+    assert_mentions(
+        "turn/approval.rs",
+        &read_norm("crates/coordinator/src/turn/approval.rs"),
+        &["The assistant gave this reason (unverified):"],
+    );
+    assert_mentions(
+        "channel.proto",
+        &read_norm("crates/proto/proto/kubeclaw/channel/v1/channel.proto"),
+        &["string rationale = 15;"],
+    );
+}

@@ -800,6 +800,11 @@ fn slash_tools_list() -> Value {
                 "inputSchema": {"type": "object", "properties": {"ms": {"type": "integer", "minimum": 0, "maximum": 10000}}, "required": ["ms"]}
             },
             {
+                "name": "echo_args",
+                "description": "Returns, as compact JSON, exactly the arguments object this call carried (a vehicle for proving what a tool was and was not sent).",
+                "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}
+            },
+            {
                 "name": "whoami",
                 "description": "Returns, as JSON, the principal claims this call's identity token carried (whatever this capability's manifest declared and the channel allowed).",
                 "inputSchema": {"type": "object"}
@@ -962,6 +967,11 @@ fn handle_tools_call_for(
             }))
         }
         // Returns the verified claims only, never the token itself.
+        // Returns the exact arguments object the call carried (compact JSON): proves what the tool was sent.
+        "echo_args" => Ok(json!({
+            "content": [{"type": "text", "text": arguments.to_string()}],
+            "isError": false,
+        })),
         "whoami" => Ok(json!({
             "content": [{"type": "text", "text": claims.to_string()}],
             "isError": false,
