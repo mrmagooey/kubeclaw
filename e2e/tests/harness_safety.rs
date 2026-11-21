@@ -41,6 +41,8 @@ case "$name" in
         [ ! -e "$SHIM_API_DOWN" ] || { echo "kubectl: connection refused" >&2; exit 1; }
         for ns in $SHIM_NAMESPACES; do echo "namespace/$ns"; done ;;
       "delete namespace "*) ;;
+      "get --raw=/readyz "*) [ ! -e "$SHIM_API_DOWN" ] || exit 1 ;;
+      "get namespace "*) ;;
       *) unexpected "$@" ;;
     esac ;;
   docker)
@@ -104,8 +106,13 @@ impl Sandbox {
 
     /// Runs `script` with the shims first on PATH. `env` adds fixtures / switches on top of a scrubbed harness env.
     fn run(&self, script: &str, env: &[(&str, &str)]) -> Output {
+        self.run_args(script, &[], env)
+    }
+
+    fn run_args(&self, script: &str, args: &[&str], env: &[(&str, &str)]) -> Output {
         let mut cmd = Command::new("bash");
         cmd.arg(e2e_root().join(script))
+            .args(args)
             .env_clear()
             .env(
                 "PATH",
@@ -721,5 +728,68 @@ fn the_image_stream_carries_every_tag_referenced_third_party_image_the_overlay_r
     let up = std::fs::read_to_string(e2e_root().join("cluster-up.sh")).unwrap();
     for t in &third {
         assert!(!up.contains(&format!("pull {t}")), "cluster-up.sh still pulls {t}");
+    }
+}
+
+// ---------- cluster-refresh.sh ----------
+
+const FIXTURES_RUNNING: &str = "range-target-ext=true tcp-echo-ext=true ergo-ext=true acme-https-ext=true";
+
+#[test]
+fn refresh_refuses_a_profile_that_does_not_exist_and_builds_nothing() {
+    let sb = Sandbox::new();
+    let out = sb.run("cluster-refresh.sh", &[("SHIM_PROFILE", "")]);
+    assert!(!out.status.success(), "{}", stdout(&out));
+    assert!(stderr(&out).contains("does not exist"), "{}", stderr(&out));
+    let log = sb.log();
+    for forbidden in ["docker build", "docker save", "docker load", "apply", "rollout", "minikube start", "minikube delete"] {
+        assert!(!log.contains(forbidden), "{forbidden}: {log}");
+    }
+}
+
+#[test]
+fn refresh_refuses_a_foreign_namespace_and_a_missing_fixture() {
+    let sb = Sandbox::new();
+    let out = sb.run(
+        "cluster-refresh.sh",
+        &[("SHIM_NAMESPACES", &format!("{HARNESS_NS} team-b-prod")), ("SHIM_CONTAINERS", FIXTURES_RUNNING)],
+    );
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("team-b-prod"), "{}", stderr(&out));
+    assert!(!sb.log().contains("docker build"), "{}", sb.log());
+
+    let sb = Sandbox::new();
+    let out = sb.run("cluster-refresh.sh", &[("SHIM_CONTAINERS", "range-target-ext=true tcp-echo-ext=true ergo-ext=true")]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("acme-https-ext is not running"), "{}", stderr(&out));
+    assert!(!sb.log().contains("docker build"), "{}", sb.log());
+}
+
+#[test]
+fn refresh_dry_run_checks_then_prints_the_plan_and_never_deletes() {
+    for (env, extra) in [
+        (vec![("SHIM_CONTAINERS", FIXTURES_RUNNING)], None),
+        // a fixture-less shard has no fixtures to check
+        (vec![("KUBECLAW_E2E_HOST_FIXTURES", "0")], None),
+        (vec![("SHIM_CONTAINERS", FIXTURES_RUNNING), ("KUBECLAW_E2E_PROFILE", "kc-other"), ("SHIM_PROFILE", "kc-other")], Some("--reset-db")),
+    ] {
+        let sb = Sandbox::new();
+        let mut all: Vec<(&str, &str)> = vec![("KUBECLAW_E2E_DRY_RUN", "1")];
+        all.extend(env.iter().copied());
+        let args: Vec<&str> = extra.into_iter().collect();
+        let out = sb.run_args("cluster-refresh.sh", &args, &all);
+        assert!(out.status.success(), "{env:?}: {}", stderr(&out));
+        let so = stdout(&out);
+        assert!(so.contains("DRY-RUN would: build the e2e images"), "{so}");
+        assert_eq!(so.contains("delete the postgres pod"), extra.is_some(), "{so}");
+        let log = sb.log();
+        for forbidden in ["minikube delete", "minikube start", "docker rm", "docker build", "rollout", "apply", "delete"] {
+            assert!(!log.contains(forbidden), "{forbidden}: {log}");
+        }
+        assert!(log.contains("get --raw=/readyz"), "{log}");
+        let profile = all.iter().find(|(k, _)| *k == "KUBECLAW_E2E_PROFILE").map_or("kubeclaw-v2", |(_, v)| v);
+        for line in log.lines().filter(|l| l.starts_with("kubectl")) {
+            assert!(line.starts_with(&format!("kubectl --context {profile} ")), "unpinned: {line}");
+        }
     }
 }

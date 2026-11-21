@@ -239,3 +239,17 @@ harness_kill_bg() {
     harness_kill_tree "${HARNESS_BG_PID[${name}]}"
   done
 }
+
+# ---------- overlay ----------
+# The e2e overlay and the secret-namespaces kustomization, applied by cluster-up.sh and re-applied by cluster-refresh.sh.
+# The apply output is printed and also left in HARNESS_APPLY_OUT so a caller can see what changed.
+HARNESS_APPLY_OUT=""
+harness_apply_overlay() {
+  local dir="${BASH_SOURCE[0]%/*}" out
+  echo "== applying the e2e overlay (deploy/base + fixtures) =="
+  out="$(kubectl apply -k "${dir}/manifests")"
+  echo "== applying the secret namespaces + broker RBAC (secret backends) =="
+  out+=$'\n'"$(kubectl apply -k "${dir}/secret-namespaces")"
+  printf '%s\n' "${out}"
+  HARNESS_APPLY_OUT="${out}"
+}

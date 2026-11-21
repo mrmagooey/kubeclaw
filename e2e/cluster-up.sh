@@ -362,10 +362,7 @@ kubectl create secret generic conduit-registration \
 
 harness_wait host-fixtures
 
-echo "== applying the e2e overlay (deploy/base + fixtures) =="
-kubectl apply -k "${SCRIPT_DIR}/manifests"
-echo "== applying the secret namespaces + broker RBAC (secret backends) =="
-kubectl apply -k "${SCRIPT_DIR}/secret-namespaces"
+harness_apply_overlay
 
 harness_wait conduit-pull
 
