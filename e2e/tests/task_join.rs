@@ -218,8 +218,8 @@ fn model_starts_two_background_jobs_and_joins_them() -> Result<()> {
     let env = env(false)?;
     let conv = unique("tj-conv");
     let before = env.unsolicited()?.len();
-    let a = env.start_job(&conv, json!({"seconds": 25, "echo": "alpha-result"}))?;
-    let b = env.start_job(&conv, json!({"seconds": 40, "echo": "beta-result"}))?;
+    let a = env.start_job(&conv, json!({"seconds": 12, "echo": "alpha-result"}))?;
+    let b = env.start_job(&conv, json!({"seconds": 24, "echo": "beta-result"}))?;
     let reply = env.join(&conv, &[&a, &b], None)?;
     assert!(reply.contains(&format!("tasks {a}, {b} joined as ")), "{reply}");
     assert!(reply.contains("after 3600 seconds;"), "{reply}");
@@ -253,8 +253,8 @@ fn join_wait_expiry_splits_delivery() -> Result<()> {
     let env = env(false)?;
     let conv = unique("tj-conv");
     let before = env.unsolicited()?.len();
-    let fast = env.start_job(&conv, json!({"seconds": 25, "echo": "fast-result"}))?;
-    let slow = env.start_job(&conv, json!({"seconds": 70, "echo": "slow-result"}))?;
+    let fast = env.start_job(&conv, json!({"seconds": 12, "echo": "fast-result"}))?;
+    let slow = env.start_job(&conv, json!({"seconds": 36, "echo": "slow-result"}))?;
     env.join(&conv, &[&fast, &slow], Some(60))?;
     let group = env.column(&fast, "group_id")?;
     wait_for("the fast Job to finish", || env.describe(&fast), || Ok((env.column(&fast, "status")? == "completed").then_some(())))?;
@@ -278,7 +278,7 @@ fn cancelled_member_is_left_out() -> Result<()> {
     let env = env(false)?;
     let conv = unique("tj-conv");
     let before = env.unsolicited()?.len();
-    let keep = env.start_job(&conv, json!({"seconds": 25, "echo": "kept-result"}))?;
+    let keep = env.start_job(&conv, json!({"seconds": 12, "echo": "kept-result"}))?;
     let drop_me = env.start_job(&conv, json!({"seconds": 300}))?;
     env.join(&conv, &[&keep, &drop_me], None)?;
     let group = env.column(&keep, "group_id")?;
@@ -307,8 +307,8 @@ fn joined_reporting_jobs_deliver_outputs_in_one_followup() -> Result<()> {
     let env = env(true)?;
     let conv = unique("tj-conv");
     let before = env.unsolicited()?.len();
-    let a = env.start_job(&conv, json!({"seconds": 25, "report": {"output_bytes": MIB}}))?;
-    let b = env.start_job(&conv, json!({"seconds": 40, "report": {"output_bytes": 2 * MIB}}))?;
+    let a = env.start_job(&conv, json!({"seconds": 12, "report": {"output_bytes": MIB}}))?;
+    let b = env.start_job(&conv, json!({"seconds": 24, "report": {"output_bytes": 2 * MIB}}))?;
     env.join(&conv, &[&a, &b], None)?;
     let group = env.column(&a, "group_id")?;
     wait_for("the group follow-up", || format!("{} | {}", env.describe(&a), env.describe(&b)), || {

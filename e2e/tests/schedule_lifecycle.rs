@@ -21,13 +21,12 @@ const CHANNEL: &str = "sched-life-http";
 /// The conversations the test chats from (the cleanup sweep's scope).
 const CONVERSATIONS: [&str; 2] = ["conv-life-1", "conv-life-2"];
 
-/// A and B fire this long after A is created: budgets about five chat turns
-/// (create x3, list, cancel) before the fire time.
-const FIRE_LEAD: i64 = 120;
-/// After A's cancel returns, at least this much of the lead must remain, so a
-/// slow cluster fails loudly instead of letting A fire before its cancel.
-const CANCEL_MIN_SPARE: i64 = 20;
-/// How long past `fire_at` the control B may take to fire.
+/// A and B are created due this far ahead, so no slow cluster can let either fire
+/// while the chat turns (create x3, list, cancel) are still running. After A's
+/// cancel they are moved to "due now" in the database (no real-time wait), the
+/// way task_join.rs advances a group's `wait_until`.
+const FIRE_LEAD: i64 = 900;
+/// How long after both are made due the control B may take to fire.
 const CONTROL_GRACE: Duration = Duration::from_secs(90);
 /// Pause between control polls.
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
@@ -192,9 +191,6 @@ fn a_cancelled_schedule_never_fires_and_the_operator_can_list_and_cancel() -> Re
         &format!("CALL_TOOL:kubeclaw/cancel_schedule:{{\"schedule_id\":\"{a}\"}}"),
         "life-cancel-a",
     )?;
-    if chrono::Utc::now() >= fire_at - chrono::Duration::seconds(CANCEL_MIN_SPARE) {
-        bail!("cluster too slow: A may have fired before its cancel landed (cancel returned with under {CANCEL_MIN_SPARE}s to spare)");
-    }
     assert!(cancelled.contains("cancelled"), "{cancelled}");
     assert_eq!(
         psql_scalar(&format!(
@@ -229,10 +225,14 @@ fn a_cancelled_schedule_never_fires_and_the_operator_can_list_and_cancel() -> Re
         "C is still active"
     );
 
-    // Wait past the fire time: B (positive control) fires, A does not.
-    let deadline = Instant::now()
-        + (fire_at - chrono::Utc::now()).to_std().unwrap_or_default()
-        + CONTROL_GRACE;
+    // Make A (cancelled) and B (control) due at the same instant: the scheduler selects
+    // `next_fire_at <= now AND cancelled_at IS NULL`, so B fires and a regressed A would too.
+    // Neither can have fired before this point (FIRE_LEAD is far beyond the chat turns).
+    psql_scalar(&format!(
+        "UPDATE schedule SET next_fire_at = now() - interval '1 second' WHERE id IN ('{a}', '{b}')"
+    ))?;
+    // Wait for B (positive control) to fire; A must not.
+    let deadline = Instant::now() + CONTROL_GRACE;
     loop {
         if psql_scalar(&format!(
             "SELECT last_turn_id IS NOT NULL FROM schedule WHERE id = '{b}'"
