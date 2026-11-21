@@ -1,6 +1,6 @@
 # v2 subagents: coordinator-run agent loops (`kubeclaw/run_agent`, `kubeclaw/start_agent`)
 
-Status: approved r5 (auto-develop; coherence review: round 1 rejected r2, round 2 rejected r3 on one blocking gap, round 3 approved r4; round-3 plan notes folded in as r5, see §10).
+Status: approved r6 (auto-develop; coherence review: round 1 rejected r2, round 2 rejected r3 on one blocking gap, round 3 approved r4; round-3 plan notes folded in as r5, see §10).
 Date 2026-11-21. Base: `main` @ `66c0ac20`. Closes the remaining core half of `docs/scenario-gaps.md` scenario #3
 ("web search with subagents"). Builds on parallel tool calls (`2026-11-08-v2-parallel-tool-calls.md`), tool-call ask
 (`2026-11-12-v2-tool-call-ask.md`), background tasks (`2026-10-06-v2-background-tasks.md`), task join
@@ -246,6 +246,28 @@ Round-3 plan notes:
 - R4: the global cap counts pending + running `source = 'agent'` task rows; the deadline runs from task create.
 - R5: the in-flight registry is per process; a cancel on another replica reaches the run through the per-iteration DB
   check (one iteration of lag, risk 111).
+
+Plan-time refinements (r6; same behaviour, fewer edits, from the plan's code survey):
+- P1: the run id travels as `TurnKind::AgentRun { run: Uuid }` (Copy) with `TurnContext::agent_run() -> Option<Uuid>`,
+  not a new `TurnContext` field (≈71 struct literals). Everything §3/§4 says about `ctx.agent_run` reads this method;
+  `TurnKind::as_str` gives `"agent_run"`.
+- P2: no new `TurnDeps` field (≈72 literals). Agent limits (`KUBECLAW_AGENT_MAX_PER_TURN`,
+  `KUBECLAW_AGENT_MAX_DEADLINE_SECONDS`, `KUBECLAW_AGENT_MAX_BACKGROUND`) live on `TurnControl` behind a
+  `with_agent_limits` builder with the spec defaults; the per-turn run counter lives on `LiveTurns`
+  (`consume_agent_slot(turn_id, max)`), next to the per-turn nested budget; `agent_wake` and the in-flight set live on
+  `BackgroundJobs` (its `new` keeps its signature).
+- P3: background cancellation is the existing supervisor model, not an abort registry: the spawned future races the
+  run against a watcher that re-reads `running_task(task_id)` and `principal_is_active` every
+  `background.config.poll_interval`; when either ends, the run future is dropped (inner foreground Jobs are reaped by
+  their drop guards). `cancel_task`, `admin_cancel_task`, the sweeper's deadline and disabled-principal passes and the
+  conversation-delete trigger all end the task row and so reach the run within one poll, with no new hooks in them.
+  The per-iteration check of Q16 stays as a second line.
+- P4: the agent arm is chosen inside the `execute_call` / `execute_external` dispatch closures, where `env` (and so the
+  parent's `visible`, `deps`, `ctx`) is in scope; `dispatch_tool_call` / `dispatch_external_tool_call` keep a
+  `bail!` arm for `ToolSource::Agent` (unreachable).
+- P5: `metrics::ToolSourceLabel` and the hook `ToolCallSource` / `ToolResultSource` report the outer agent calls as
+  `Builtin` (Q14); only `turn_kind` gains a value, in `hook-on-tool-call-args` and `hook-on-tool-result-args` (inner
+  calls never run turn-level hooks).
 
 ## 9. Accepted limits and follow-ups
 
