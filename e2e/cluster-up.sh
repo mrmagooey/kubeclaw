@@ -16,9 +16,13 @@
 #   KUBECLAW_E2E_DRY_RUN=1       run the safety checks, print each destructive action instead of running it, and exit.
 # Port-forwards are stopped from the PID file the e2e support code writes (KUBECLAW_E2E_RUN_DIR, default
 # ${TMPDIR:-/tmp}/kubeclaw-e2e-<profile>), never by command-line pattern. No `kubectl config use-context` is run.
-# RESERVED, not configurable: docker subnet 192.168.58.0/24 (minikube start --subnet, so a taken subnet fails loudly), the
-# fixed container addresses .10-.13 baked into the manifests and tunnel hosts, and the four container names above. Two
-# harnesses therefore cannot share one host docker daemon at the same time.
+# Sharding (harness-lib.sh header): KUBECLAW_E2E_SUBNET (default 192.168.58.0/24, refused when it overlaps another docker
+# network), KUBECLAW_E2E_HOST_FIXTURES=0 (a fixture-less shard: no host containers, no .ergo-tls/.acme-tls writes, dynamic-ca
+# from the fixture profile's e2e/.acme-tls/ca.pem), KUBECLAW_E2E_SKIP_BUILD=1 (images already built by the caller, e.g.
+# e2e/shards-up.sh), KUBECLAW_E2E_MEMORY / KUBECLAW_E2E_CPUS.
+# RESERVED for the fixture profile (KUBECLAW_E2E_HOST_FIXTURES=1, only on 192.168.58.0/24): the fixed container addresses
+# .10-.13 baked into the manifests, tests and tunnel hosts, and the four container names above. Only one fixture profile
+# can therefore exist per host docker daemon; any number of fixture-less ones can run beside it on other subnets.
 #
 # Overlap (docs/specs/2026-10-27-v2-test-speed.md): steps that do not depend on each other run as background jobs
 # (harness-lib.sh harness_bg / harness_wait: each is waited on by PID, its log replayed, and a failure ends this script;
@@ -34,11 +38,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=harness-lib.sh
 source "${SCRIPT_DIR}/harness-lib.sh"
 
+harness_check_shard_config || exit 1
+harness_check_fixture_ca || exit 1
 harness_preflight
+harness_check_subnet_free || exit 1
 if dry_run; then
   harness_stop_port_forwards
   harness_delete_profile
-  for c in "${HARNESS_CONTAINERS[@]}"; do harness_rm_container "$c"; done
+  for c in $(harness_owned_containers); do harness_rm_container "$c"; done
+  [ "${HARNESS_HOST_FIXTURES}" = 1 ] || echo "== fixture-less profile on ${HARNESS_SUBNET}: no host container would be touched =="
   echo "== dry run: safety checks passed, exiting before any change =="
   exit 0
 fi
@@ -258,7 +266,12 @@ docker run -d --name ergo-ext --label kubeclaw.e2e=1 \
 echo "== building all e2e images on the host docker daemon (cached; see e2e/build-images.sh), in the background =="
 # Overlaps the profile delete + `minikube start` below (neither touches the host image store). A no-change build is
 # seconds; a source change is a cargo compile, which then runs while the node boots instead of before it.
-harness_bg build "${SCRIPT_DIR}/build-images.sh"
+if [ "${KUBECLAW_E2E_SKIP_BUILD:-}" = 1 ]; then
+  echo "== KUBECLAW_E2E_SKIP_BUILD=1: using the images already in the host daemon =="
+  harness_bg build true
+else
+  harness_bg build "${SCRIPT_DIR}/build-images.sh"
+fi
 harness_bg prefetch "${SCRIPT_DIR}/build-images.sh" --prefetch
 
 echo "== hygiene: stopping the port-forwards a previous e2e run recorded in ${PID_FILE} =="
@@ -282,7 +295,11 @@ harness_bg load "${SCRIPT_DIR}/build-images.sh" --load-only "${PROFILE}"
 CONDUIT_IMAGE="matrixconduit/matrix-conduit:v0.10.13@sha256:b0d24248e94f944ca49f90f10c429e3d65f4472bdde25661ecea9840134fb133"
 echo "== pulling the real Conduit Matrix homeserver image into minikube's docker daemon (M2d Task 1), in the background =="
 harness_bg conduit-pull node_docker pull "${CONDUIT_IMAGE}"
-harness_bg host-fixtures host_fixtures_up
+if [ "${HARNESS_HOST_FIXTURES}" = 1 ]; then
+  harness_bg host-fixtures host_fixtures_up
+else
+  echo "== fixture-less profile (KUBECLAW_E2E_HOST_FIXTURES=0): no host containers, no Ergo TLS generation =="
+fi
 
 echo "== waiting for Cilium to be ready =="
 # 600s, not 180s: Cilium's agent init runs six init containers and is
@@ -360,7 +377,7 @@ kubectl create secret generic conduit-registration \
   --from-literal=token="$(openssl rand -hex 16)" \
   --dry-run=client -o yaml | kubectl apply -f -
 
-harness_wait host-fixtures
+[ "${HARNESS_HOST_FIXTURES}" = 0 ] || harness_wait host-fixtures
 
 harness_apply_overlay
 

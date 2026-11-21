@@ -43,6 +43,9 @@ case "$name" in
       "delete namespace "*) ;;
       "get --raw=/readyz "*) [ ! -e "$SHIM_API_DOWN" ] || exit 1 ;;
       "get namespace "*) ;;
+      "kustomize "*) printf 'cidr: 192.168.58.0/24\nhost: 192.168.58.13\nother: 10.96.0.1\n' ;;
+      "apply -f - "*|"apply -f -") cat > "$SHIM_APPLIED" ;;
+      "apply -k "*) ;;
       *) unexpected "$@" ;;
     esac ;;
   docker)
@@ -50,9 +53,21 @@ case "$name" in
       inspect)
         for last; do :; done
         for entry in $SHIM_CONTAINERS; do
-          if [ "${entry%%=*}" = "$last" ]; then echo "${entry#*=}"; exit 0; fi
+          if [ "${entry%%=*}" = "$last" ]; then
+            # the network a container is attached to: SHIM_CONTAINER_NET, else the profile's own
+            case "$*" in *NetworkSettings*) echo "${SHIM_CONTAINER_NET:-$SHIM_PROFILE} " ;; *) echo "${entry#*=}" ;; esac
+            exit 0
+          fi
         done
         exit 1 ;;
+      network)
+        # SHIM_NETWORKS: "name=subnet[,subnet] ..."
+        case "$2" in
+          ls) for e in $SHIM_NETWORKS; do echo "${e%%=*}"; done ;;
+          inspect) for last; do :; done
+            for e in $SHIM_NETWORKS; do [ "${e%%=*}" = "$last" ] && echo "${e#*=}" | tr , ' '; done ;;
+          *) unexpected "$@" ;;
+        esac ;;
       rm) ;;
       *) unexpected "$@" ;;
     esac ;;
@@ -125,7 +140,9 @@ impl Sandbox {
             .env("SHIM_API_DOWN", self.dir.join("api-down"))
             .env("SHIM_PROFILE", "kubeclaw-v2")
             .env("SHIM_NAMESPACES", HARNESS_NS)
-            .env("SHIM_CONTAINERS", "");
+            .env("SHIM_CONTAINERS", "")
+            .env("SHIM_NETWORKS", "bridge=172.17.0.0/16 kubeclaw-local=192.168.59.0/24,fd00::/64")
+            .env("SHIM_APPLIED", self.dir.join("applied.yaml"));
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -634,6 +651,7 @@ fn lib_bash(sb: &Sandbox, body: &str) -> Output {
         .env_clear()
         .env("PATH", sb.path())
         .env("SHIM_LOG", sb.dir.join("shim.log"))
+        .env("SHIM_APPLIED", sb.dir.join("applied.yaml"))
         .env("KUBECLAW_E2E_RUN_DIR", sb.run_dir())
         .output()
         .unwrap()
@@ -763,6 +781,29 @@ fn refresh_refuses_a_foreign_namespace_and_a_missing_fixture() {
     assert!(!out.status.success());
     assert!(stderr(&out).contains("acme-https-ext is not running"), "{}", stderr(&out));
     assert!(!sb.log().contains("docker build"), "{}", sb.log());
+
+    // A shard refreshed with the fixture profile's defaults: its network says otherwise, and the fixtures are not its own.
+    let sb = Sandbox::new();
+    let out = sb.run(
+        "cluster-refresh.sh",
+        &[
+            ("KUBECLAW_E2E_PROFILE", "kc-s2"),
+            ("SHIM_PROFILE", "kc-s2"),
+            ("SHIM_NETWORKS", "kc-s2=192.168.60.0/24"),
+            ("SHIM_CONTAINERS", FIXTURES_RUNNING),
+            ("SHIM_CONTAINER_NET", "kubeclaw-e2e"),
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("is on docker subnet 192.168.60.0/24"), "{}", stderr(&out));
+    let sb = Sandbox::new();
+    let out = sb.run(
+        "cluster-refresh.sh",
+        &[("KUBECLAW_E2E_PROFILE", "kc-s2"), ("SHIM_PROFILE", "kc-s2"), ("SHIM_CONTAINERS", FIXTURES_RUNNING), ("SHIM_CONTAINER_NET", "kubeclaw-e2e")],
+    );
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("not running on kc-s2's network"), "{}", stderr(&out));
+    assert!(!sb.log().contains("docker rm") && !sb.log().contains("docker build"), "{}", sb.log());
 }
 
 #[test]
@@ -819,4 +860,510 @@ fn the_image_build_uses_the_e2e_profile_by_default_and_release_stays_the_dockerf
     // scripts/release.sh builds the released kits from images.Dockerfile and must not pick up the e2e profile.
     let rel = std::fs::read_to_string(e2e_root().join("../scripts/release.sh")).unwrap();
     assert!(rel.contains("e2e/images.Dockerfile") && !rel.contains("KUBECLAW_E2E_CARGO_PROFILE"), "release.sh relies on the release default");
+}
+
+// ---------- gate-shards.sh ----------
+
+fn gate_list(rel: &str) -> std::collections::BTreeSet<String> {
+    std::fs::read_to_string(e2e_root().join(rel))
+        .unwrap()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| l.split_whitespace().next().unwrap().to_string())
+        .collect()
+}
+
+fn shards_cmd(sb: &Sandbox, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new("bash");
+    cmd.arg(e2e_root().join("gate-shards.sh"))
+        .args(args)
+        .env_clear()
+        .env("PATH", sb.path())
+        .env("HOME", &sb.dir)
+        .env("TMPDIR", &sb.dir)
+        .env("SHIM_LOG", sb.dir.join("shim.log"))
+        .env("KUBECLAW_E2E_PROFILE", "kc-a");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.output().unwrap()
+}
+
+/// `== shard i profile predicted=Ns files=n` headers and the "kind stem" lines under each.
+fn parse_shard_plan(text: &str) -> (Vec<(String, u64, Vec<String>)>, u64) {
+    let (mut shards, mut makespan) = (Vec::<(String, u64, Vec<String>)>::new(), 0);
+    for l in text.lines() {
+        if let Some(rest) = l.strip_prefix("== shard ") {
+            let f: Vec<&str> = rest.split_whitespace().collect();
+            let secs = f[2].trim_start_matches("predicted=").trim_end_matches('s').parse().unwrap();
+            shards.push((f[1].to_string(), secs, vec![]));
+        } else if let Some(rest) = l.strip_prefix("predicted makespan ") {
+            makespan = rest.split('s').next().unwrap().parse().unwrap();
+        } else if let Some((_, stem)) = l.split_once(' ') {
+            shards.last_mut().expect("a plan line before any shard header").2.push(stem.to_string());
+        }
+    }
+    (shards, makespan)
+}
+
+#[test]
+fn the_shard_plan_is_lpt_from_shard_one_s_pinned_load_with_the_median_for_unknown_files() {
+    let sb = Sandbox::new();
+    let baseline = sb.dir.join("baseline.txt");
+    std::fs::write(
+        &baseline,
+        "100 turn 1\n90 capability 1\n80 registry 1\n60 egress 1\n50 user_disable 1\n30 tunnel 1\n5 harness_decisions 1\n",
+    )
+    .unwrap();
+    let stems = ["turn", "capability", "registry", "egress", "user_disable", "tunnel", "harness_decisions", "turn_control"];
+    let mut args = vec!["--dry-run", "--tier", "files"];
+    args.extend(stems);
+    let out = shards_cmd(&sb, &args, &[("GATE_SHARDS_BASELINE", baseline.to_str().unwrap())]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    // Fixed on shard 1: tunnel (pinned) 30 + harness_decisions (no-cluster) 5 = 35. turn_control has no baseline: the median
+    // of {5,30,50,60,80,90,100} is 60, and it sorts after egress (60) by name. LPT then: turn->2, capability->3, registry->1,
+    // egress->3, turn_control->2, user_disable->1.
+    let want = "== shard 1 kc-a predicted=165s files=4\nnocluster harness_decisions\ncluster tunnel\ncluster registry\ncluster user_disable\n\
+                == shard 2 kc-a-2 predicted=160s files=2\ncluster turn\ncluster turn_control\n\
+                == shard 3 kc-a-3 predicted=150s files=2\ncluster capability\ncluster egress\n\
+                predicted makespan 165s (serial 475s)\n";
+    assert_eq!(stdout(&out), want);
+    // Nothing ran: no cargo, no cluster client.
+    assert!(!sb.dir.join("shim.log").exists() || !sb.log().contains("cargo"), "{}", sb.log());
+
+    // --shards and GATE_SHARD_PROFILES
+    let mut args2 = vec!["--shards", "2", "--dry-run", "--tier", "files"];
+    args2.extend(stems);
+    let out = shards_cmd(&sb, &args2, &[("GATE_SHARDS_BASELINE", baseline.to_str().unwrap()), ("GATE_SHARD_PROFILES", "fx sh")]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let (shards, makespan) = parse_shard_plan(&stdout(&out));
+    assert_eq!(shards.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), ["fx", "sh"]);
+    assert_eq!(makespan, shards.iter().map(|s| s.1).max().unwrap());
+    let out = shards_cmd(&sb, &args2, &[("GATE_SHARD_PROFILES", "only-one")]);
+    assert!(!out.status.success() && stderr(&out).contains("names 1 profiles for --shards 2"), "{}", stderr(&out));
+    let out = shards_cmd(&sb, &["--shards", "0", "--dry-run", "--tier", "smoke"], &[]);
+    assert!(!out.status.success());
+}
+
+#[test]
+fn every_fixture_file_and_every_no_cluster_file_runs_on_shard_one_and_each_file_exactly_once() {
+    let sb = Sandbox::new();
+    let out = shards_cmd(&sb, &["--dry-run", "--tier", "full"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let (shards, makespan) = parse_shard_plan(&stdout(&out));
+    assert_eq!(shards.len(), 3);
+    let (pinned, nc) = (gate_list("gate/shard1-only.txt"), gate_list("gate/no-cluster.txt"));
+    let first: std::collections::BTreeSet<_> = shards[0].2.iter().cloned().collect();
+    for s in pinned.iter().chain(nc.iter()) {
+        assert!(first.contains(s), "{s} must run on shard 1");
+    }
+    for (p, _, files) in &shards[1..] {
+        for f in files {
+            assert!(!pinned.contains(f) && !nc.contains(f), "{f} landed on {p}");
+        }
+    }
+    let mut all: Vec<&String> = shards.iter().flat_map(|s| s.2.iter()).collect();
+    let n = all.len();
+    all.sort();
+    all.dedup();
+    assert_eq!(all.len(), n, "a file is planned twice");
+    let stems = std::fs::read_dir(e2e_root().join("tests")).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "rs")).count();
+    assert_eq!(n, stems, "the full tier plans every test file once");
+    // LPT keeps the shards within the longest single file of each other.
+    let longest = std::fs::read_to_string(e2e_root().join("gate/baseline-durations.txt"))
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.split_whitespace().next()?.parse::<f64>().ok())
+        .fold(0.0, f64::max) as u64;
+    let min = shards.iter().map(|s| s.1).min().unwrap();
+    assert!(makespan - min <= longest + 1, "{makespan} vs {min} (longest file {longest})");
+}
+
+/// The pin list must equal what the fixture markers find in the cluster test sources (the same markers as its header).
+#[test]
+fn the_shard_one_pin_list_matches_the_fixture_markers_in_the_sources() {
+    let markers = [
+        "range-target-ext", "tcp-echo-ext", "ergo-ext", "acme-https-ext", "192.168.58.", "acme.test", "upstream.example.test",
+        "\"range-probe\"", "\"tunnel-echo\"", "\"irc-ergo\"", "external-echo", "rebind-probe", "\"public-probe\"",
+        "\"public-open\"", "\"tcp-literal\"", "\"tcp-name\"", "ergo-tls", "acme-tls",
+    ];
+    let nc = gate_list("gate/no-cluster.txt");
+    let mut found = std::collections::BTreeSet::new();
+    for e in std::fs::read_dir(e2e_root().join("tests")).unwrap().flatten() {
+        let p = e.path();
+        if p.extension().is_none_or(|x| x != "rs") {
+            continue;
+        }
+        let stem = p.file_stem().unwrap().to_string_lossy().into_owned();
+        let text = std::fs::read_to_string(&p).unwrap();
+        if !nc.contains(&stem) && markers.iter().any(|m| text.contains(m)) {
+            found.insert(stem);
+        }
+    }
+    assert_eq!(found, gate_list("gate/shard1-only.txt"), "e2e/gate/shard1-only.txt is out of date");
+    // The support code is shared by every file: a fixture reference there would pin everything.
+    for f in ["support/mod.rs", "support/device.rs"] {
+        if let Ok(text) = std::fs::read_to_string(e2e_root().join("tests").join(f)) {
+            for m in ["range-target-ext", "tcp-echo-ext", "ergo-ext", "acme-https-ext"] {
+                assert!(!text.contains(m), "tests/{f} names the host fixture {m}");
+            }
+        }
+    }
+}
+
+const SHARD_CARGO: &str = r#"#!/bin/sh
+echo "cargo $* profile=$KUBECLAW_E2E_PROFILE load=$GATE_MAX_LOAD rundir=${KUBECLAW_E2E_RUN_DIR-unset}" >> "$SHIM_LOG"
+case "$*" in
+  "test --no-run") [ -z "$SHIM_PREBUILD_FAIL" ] || { echo "error: could not compile"; exit 101; }; exit 0 ;;
+  *"--example"*) exit 0 ;;
+esac
+stem=""; prev=""
+for a in "$@"; do [ "$prev" = --test ] && stem="$a"; prev="$a"; done
+for f in $SHIM_FAIL_STEMS; do
+  if [ "$f" = "$stem" ]; then echo "assertion failed"; echo "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured"; exit 101; fi
+done
+[ -z "$SHIM_SLOW" ] || sleep "$SHIM_SLOW"
+echo "test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out"
+"#;
+
+const SHARD_CLIENT: &str = r#"#!/bin/sh
+echo "kubectl $*" >> "$SHIM_LOG"
+case "$*" in *use-context*) echo "UNEXPECTED $*" >> "$SHIM_LOG"; exit 99 ;; esac
+exit 0
+"#;
+
+fn shard_sandbox() -> Sandbox {
+    let sb = Sandbox::new();
+    for (name, body) in [("cargo", SHARD_CARGO), ("kubectl", SHARD_CLIENT)] {
+        let p = sb.dir.join("bin").join(name);
+        std::fs::write(&p, body).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(sb.dir.join("loadavg"), "1.00 1 1 1\n").unwrap();
+    sb
+}
+
+fn shard_env<'a>(sb: &'a Sandbox, out: &'a str, extra: &[(&'a str, &'a str)]) -> Vec<(&'a str, String)> {
+    let mut v = vec![
+        ("GATE_TEST_FAST", "1".to_string()),
+        ("GATE_LOADAVG_FILE", sb.dir.join("loadavg").display().to_string()),
+        ("GATE_SHARD_PROFILES", "kc-a kc-b".to_string()),
+        ("KUBECLAW_E2E_RUN_DIR", sb.dir.join("shared-run").display().to_string()),
+        ("OUT", out.to_string()),
+    ];
+    v.extend(extra.iter().map(|(k, x)| (*k, x.to_string())));
+    v
+}
+
+fn run_shards(sb: &Sandbox, args: &[&str], env: &[(&str, String)]) -> Output {
+    let e: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    shards_cmd(sb, args, &e)
+}
+
+#[test]
+fn the_shards_run_in_parallel_on_their_own_profiles_and_their_summaries_merge() {
+    let sb = shard_sandbox();
+    let out_dir = sb.dir.join("out").display().to_string();
+    let files = ["harness_decisions", "turn", "capability", "registry", "tunnel"];
+    let mut args = vec!["--shards", "2", "--out", out_dir.as_str(), "--tier", "files"];
+    args.extend(files);
+    let out = run_shards(&sb, &args, &shard_env(&sb, &out_dir, &[("SHIM_SLOW", "1")]));
+    assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+    let so = stdout(&out);
+    assert!(so.contains("tests: passed=10 failed=0 ignored=5") && so.contains("files: ok=5 not_ok=0 planned=5"), "{so}");
+    assert!(so.contains("shard 1 kc-a: exit=0") && so.contains("shard 2 kc-b: exit=0"), "{so}");
+    let log = sb.log();
+    assert_eq!(log.matches("cargo test --no-run").count(), 1, "one pre-build: {log}");
+    assert!(!log.contains("UNEXPECTED"), "{log}");
+    // Each file ran exactly once, on the shard the plan names, with its profile, the raised load limit and no shared run dir.
+    let plan = std::fs::read_to_string(sb.dir.join("out/plan.txt")).unwrap();
+    for l in plan.lines() {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        let ran: Vec<&str> = log.lines().filter(|x| x.starts_with(&format!("cargo test --test {} ", f[4]))).collect();
+        assert_eq!(ran.len(), 1, "{l}: {log}");
+        assert!(ran[0].contains(&format!("profile={} ", f[1])) && ran[0].contains("rundir=unset"), "{}", ran[0]);
+        assert!(!ran[0].contains("load=16 "), "{}", ran[0]);
+    }
+    assert!(plan.lines().any(|l| l.ends_with(" tunnel") && l.starts_with("1 kc-a ")), "{plan}");
+    for l in log.lines().filter(|l| l.starts_with("kubectl ")) {
+        assert!(l.starts_with("kubectl --context kc-a ") || l.starts_with("kubectl --context kc-b "), "unpinned: {l}");
+    }
+    let merged = std::fs::read_to_string(sb.dir.join("out/summary.txt")).unwrap();
+    assert_eq!(merged.lines().count(), 5, "{merged}");
+    assert!(merged.lines().all(|l| l.starts_with("ok ") && (l.ends_with(" shard=kc-a") || l.ends_with(" shard=kc-b"))), "{merged}");
+}
+
+#[test]
+fn one_failing_shard_fails_the_run_and_resume_reruns_only_what_did_not_pass() {
+    let sb = shard_sandbox();
+    let out_dir = sb.dir.join("out").display().to_string();
+    let mut args = vec!["--shards", "2", "--out", out_dir.as_str(), "--tier", "files"];
+    args.extend(["turn", "capability", "registry"]);
+    let out = run_shards(&sb, &args, &shard_env(&sb, &out_dir, &[("SHIM_FAIL_STEMS", "registry")]));
+    assert!(!out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+    assert!(stdout(&out).contains("NOT_OK: registry(REAL_FAIL)"), "{}", stdout(&out));
+
+    std::fs::write(sb.dir.join("shim.log"), "").unwrap();
+    let out = run_shards(&sb, &["--resume", out_dir.as_str()], &shard_env(&sb, &out_dir, &[]));
+    assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+    let log = sb.log();
+    assert!(log.contains("cargo test --test registry "), "{log}");
+    assert!(!log.contains("cargo test --test turn ") && !log.contains("cargo test --test capability "), "{log}");
+    assert!(stdout(&out).contains("files: ok=3 not_ok=0 planned=3"), "{}", stdout(&out));
+    // --resume takes no other option.
+    let out = run_shards(&sb, &["--resume", out_dir.as_str(), "--shards", "2"], &shard_env(&sb, &out_dir, &[]));
+    assert!(!out.status.success());
+}
+
+#[test]
+fn a_failed_pre_build_starts_no_shard() {
+    let sb = shard_sandbox();
+    let out_dir = sb.dir.join("out").display().to_string();
+    let out = run_shards(
+        &sb,
+        &["--shards", "2", "--out", out_dir.as_str(), "--tier", "files", "turn", "capability"],
+        &shard_env(&sb, &out_dir, &[("SHIM_PREBUILD_FAIL", "1")]),
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+    assert!(!sb.log().contains("--test "), "{}", sb.log());
+}
+
+#[test]
+fn interrupting_the_run_stops_every_shard() {
+    let sb = shard_sandbox();
+    let out_dir = sb.dir.join("out").display().to_string();
+    let env = shard_env(&sb, &out_dir, &[("SHIM_SLOW", "60")]);
+    let mut cmd = Command::new("bash");
+    cmd.arg(e2e_root().join("gate-shards.sh"))
+        .args(["--shards", "2", "--out", out_dir.as_str(), "--tier", "files", "turn", "capability"])
+        .env_clear()
+        .env("PATH", sb.path())
+        .env("HOME", &sb.dir)
+        .env("TMPDIR", &sb.dir)
+        .env("SHIM_LOG", sb.dir.join("shim.log"))
+        .env("KUBECLAW_E2E_PROFILE", "kc-a")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for (k, v) in &env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().unwrap();
+    // Wait until both shards are inside their (slow) test file.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while sb.log().matches("cargo test --test ").count() < 2 {
+        assert!(Instant::now() < deadline, "the shards never started: {}", sb.log());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let sleepers = || -> Vec<u32> {
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+            .filter(|pid| {
+                std::fs::read(format!("/proc/{pid}/environ"))
+                    .map(|env| String::from_utf8_lossy(&env).contains(&format!("SHIM_LOG={}", sb.dir.join("shim.log").display())))
+                    .unwrap_or(false)
+                    && std::fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap_or_default().starts_with("sleep")
+            })
+            .collect()
+    };
+    assert_eq!(sleepers().len(), 2, "one test per shard is running");
+    unsafe { kill(child.id() as i32, 15) };
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(143));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !sleepers().is_empty() {
+        assert!(Instant::now() < deadline, "a shard's test survived the interrupt: {:?}", sleepers());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+// ---------- fixture-less shards: subnet, fixtures, per-profile teardown ----------
+
+fn with_ca(sb: &Sandbox) -> String {
+    let dir = sb.dir.join("acme-tls");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("ca.pem"), "-----BEGIN CERTIFICATE-----\n").unwrap();
+    dir.display().to_string()
+}
+
+#[test]
+fn a_fixture_less_shard_dry_run_touches_no_host_container_and_needs_the_fixture_ca() {
+    let sb = Sandbox::new();
+    let ca = with_ca(&sb);
+    let shard = [
+        ("KUBECLAW_E2E_PROFILE", "kc-s2"),
+        ("SHIM_PROFILE", "kc-s2"),
+        ("KUBECLAW_E2E_SUBNET", "192.168.60.0/24"),
+        ("KUBECLAW_E2E_HOST_FIXTURES", "0"),
+        ("KUBECLAW_E2E_DRY_RUN", "1"),
+        // the fixture profile's containers exist, on ITS network, without the label: a shard must not even look at them
+        ("SHIM_CONTAINERS", "range-target-ext= tcp-echo-ext= ergo-ext= acme-https-ext="),
+        ("SHIM_CONTAINER_NET", "kubeclaw-e2e"),
+        ("SHIM_NETWORKS", "kubeclaw-e2e=192.168.58.0/24 kubeclaw-local=192.168.59.0/24 kc-s2=192.168.60.0/24"),
+    ];
+    let mut env = shard.to_vec();
+    env.push(("KUBECLAW_E2E_ACME_TLS_DIR", &ca));
+    let out = sb.run("cluster-up.sh", &env);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let so = stdout(&out);
+    assert!(so.contains("DRY-RUN would: minikube delete -p kc-s2") && so.contains("no host container would be touched"), "{so}");
+    assert!(!so.contains("docker rm"), "{so}");
+    let log = sb.log();
+    assert!(!log.contains("docker rm") && !log.contains("docker inspect"), "{log}");
+
+    // Without the fixture profile's CA it refuses before anything.
+    let sb = Sandbox::new();
+    let mut env = shard.to_vec();
+    let missing = sb.dir.join("nope").display().to_string();
+    env.push(("KUBECLAW_E2E_ACME_TLS_DIR", &missing));
+    let out = sb.run("cluster-up.sh", &env);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("ca.pem") && stderr(&out).contains("missing"), "{}", stderr(&out));
+    assert!(!sb.log().contains("profile list"), "{}", sb.log());
+}
+
+#[test]
+fn a_taken_or_overlapping_subnet_and_fixtures_off_the_fixture_subnet_are_refused() {
+    let cases: [(&str, &str, &str, &str); 4] = [
+        // (subnet, fixtures, networks, expected stderr)
+        ("192.168.58.0/24", "0", "kubeclaw-e2e=192.168.58.0/24", "overlaps docker network 'kubeclaw-e2e'"),
+        ("192.168.60.0/24", "0", "wide=192.168.0.0/16", "overlaps docker network 'wide' (192.168.0.0/16)"),
+        ("192.168.60.0/24", "1", "", "must be fixture-less"),
+        ("192.168.60.0/16", "0", "", "is not an IPv4 a.b.c.0/24"),
+    ];
+    for (subnet, fixtures, nets, want) in cases {
+        let sb = Sandbox::new();
+        let ca = with_ca(&sb);
+        let out = sb.run(
+            "cluster-up.sh",
+            &[
+                ("KUBECLAW_E2E_PROFILE", "kc-s2"),
+                ("SHIM_PROFILE", "kc-s2"),
+                ("KUBECLAW_E2E_SUBNET", subnet),
+                ("KUBECLAW_E2E_HOST_FIXTURES", fixtures),
+                ("KUBECLAW_E2E_ACME_TLS_DIR", &ca),
+                ("SHIM_NETWORKS", nets),
+                ("KUBECLAW_E2E_DRY_RUN", "1"),
+            ],
+        );
+        assert!(!out.status.success(), "{subnet} {fixtures} {nets}: {}", stdout(&out));
+        assert!(stderr(&out).contains(want), "{subnet}: {}", stderr(&out));
+        assert!(!stdout(&out).contains("DRY-RUN would"), "refused before planning: {}", stdout(&out));
+    }
+    // The profile's own network (deleted by the recreate) does not count as taken.
+    let sb = Sandbox::new();
+    let out = sb.run("cluster-up.sh", &[("KUBECLAW_E2E_DRY_RUN", "1"), ("SHIM_NETWORKS", "kubeclaw-v2=192.168.58.0/24")]);
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+#[test]
+fn tearing_down_a_shard_never_removes_the_fixture_profile_s_containers() {
+    let sb = Sandbox::new();
+    let out = sb.run(
+        "cluster-down.sh",
+        &[
+            ("KUBECLAW_E2E_PROFILE", "kc-s2"),
+            ("SHIM_PROFILE", "kc-s2"),
+            ("SHIM_CONTAINERS", "range-target-ext=1 tcp-echo-ext=1 ergo-ext=1 acme-https-ext=1"),
+            ("SHIM_CONTAINER_NET", "kubeclaw-e2e"),
+        ],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let log = sb.log();
+    assert!(!log.contains("docker rm"), "{log}");
+    assert!(log.contains("minikube delete -p kc-s2"), "{log}");
+    // ...while the fixture profile's own teardown does remove them, and an unlabelled one on another network is no obstacle.
+    let sb = Sandbox::new();
+    let out = sb.run("cluster-down.sh", &[("SHIM_CONTAINERS", "range-target-ext=1 ergo-ext=1")]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(sb.log().contains("docker rm -f range-target-ext") && sb.log().contains("docker rm -f ergo-ext"), "{}", sb.log());
+    let sb = Sandbox::new();
+    let out = sb.run(
+        "cluster-down.sh",
+        &[("KUBECLAW_E2E_PROFILE", "kc-s2"), ("SHIM_PROFILE", "kc-s2"), ("SHIM_CONTAINERS", "ergo-ext="), ("SHIM_CONTAINER_NET", "kubeclaw-e2e")],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+#[test]
+fn a_shard_s_overlay_names_its_own_subnet_and_the_fixture_profile_s_is_unchanged() {
+    let sb = Sandbox::new();
+    let out = lib_bash(&sb, "KUBECLAW_E2E_SUBNET=192.168.60.0/24; source \"$1/harness-lib.sh\"; harness_apply_overlay >/dev/null");
+    assert!(out.status.success(), "{}", stderr(&out));
+    // lib_bash sources with the default subnet first; re-sourcing applies the shard subnet. Render: kustomize | sed | apply -f -.
+    let applied = std::fs::read_to_string(sb.dir.join("applied.yaml")).unwrap();
+    assert_eq!(applied, "cidr: 192.168.60.0/24\nhost: 192.168.60.13\nother: 10.96.0.1\n");
+    let log = sb.log();
+    assert!(!log.contains("apply -k"), "{log}");
+    for l in log.lines().filter(|l| l.starts_with("kubectl")) {
+        assert!(l.starts_with("kubectl --context kubeclaw-v2 "), "unpinned: {l}");
+    }
+    // The fixture profile applies the kustomization unchanged.
+    let sb = Sandbox::new();
+    let out = lib_bash(&sb, "harness_apply_overlay >/dev/null");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(sb.log().matches("apply -k").count(), 2, "{}", sb.log());
+    assert!(!sb.log().contains("kustomize"), "{}", sb.log());
+
+    // The rewrite on the real manifests leaves no fixture-subnet address behind and changes nothing else.
+    let mut text = String::new();
+    for e in std::fs::read_dir(e2e_root().join("manifests")).unwrap().flatten() {
+        text.push_str(&std::fs::read_to_string(e.path()).unwrap());
+    }
+    let n58 = text.matches("192.168.58.").count();
+    assert!(n58 > 20, "{n58}");
+    let mut child = Command::new("bash")
+        .args(["-c", "KUBECLAW_E2E_SUBNET=192.168.61.0/24; source \"$1/harness-lib.sh\"; harness_render_rewrite", "_"])
+        .arg(e2e_root())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let rewritten = stdout(&out);
+    assert_eq!(rewritten.matches("192.168.58.").count(), 0);
+    assert_eq!(rewritten.matches("192.168.61.").count(), n58);
+    assert_eq!(rewritten.replace("192.168.61.", "192.168.58."), text);
+}
+
+#[test]
+fn shards_up_plans_each_secondary_shard_fixture_less_on_its_own_subnet_and_never_the_fixture_profile() {
+    for mode in [vec!["--serial"], vec![], vec!["--down", "--serial"]] {
+        let sb = Sandbox::new();
+        let ca = with_ca(&sb);
+        let mut args = vec!["--shards", "3"];
+        args.extend(mode.iter().copied());
+        let out = sb.run_args(
+            "shards-up.sh",
+            &args,
+            &[
+                ("KUBECLAW_E2E_PROFILE", "kc-a"),
+                ("SHIM_PROFILE", ""),
+                ("KUBECLAW_E2E_ACME_TLS_DIR", &ca),
+                ("KUBECLAW_E2E_DRY_RUN", "1"),
+                ("SHIM_NETWORKS", "kc-a=192.168.58.0/24 kubeclaw-local=192.168.59.0/24"),
+            ],
+        );
+        assert!(out.status.success(), "{mode:?}: {}\n{}", stdout(&out), stderr(&out));
+        let so = stdout(&out);
+        for (p, net) in [("kc-a-2", "192.168.60.0/24"), ("kc-a-3", "192.168.61.0/24")] {
+            assert!(so.contains(&format!("profile {p} on {net}")), "{mode:?}: {so}");
+            assert!(so.contains(&format!("DRY-RUN would: minikube delete -p {p}")), "{mode:?}: {so}");
+        }
+        assert!(!so.contains("minikube delete -p kc-a\n") && !so.contains("docker rm"), "{mode:?}: {so}");
+        let log = sb.log();
+        assert!(!log.contains("docker build") && !log.contains("minikube start"), "{mode:?}: {log}");
+        for l in log.lines().filter(|l| l.starts_with("kubectl")) {
+            assert!(!l.starts_with("kubectl --context kc-a "), "{mode:?}: touched the fixture profile: {l}");
+        }
+    }
 }

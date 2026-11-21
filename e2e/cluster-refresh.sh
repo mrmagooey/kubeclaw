@@ -55,6 +55,8 @@ done
 # Available, so the refresh does not wait for them (the gate seeds the key; cluster-up.sh makes the same exception).
 KEY_DEPENDENT="broker coordinator capability-echo capability-summarise"
 
+harness_check_shard_config || exit 1
+harness_check_fixture_ca || exit 1
 harness_check_run_dir || exit 1
 profiles="$(minikube profile list -o json 2>&1)" || { echo "cluster-refresh: 'minikube profile list' failed: ${profiles}" >&2; exit 1; }
 if ! grep -Eq "\"Name\": *\"${PROFILE}\"" <<<"${profiles}"; then
@@ -65,11 +67,19 @@ harness_check_profile_ownership || exit 1
 kubectl get --raw=/readyz >/dev/null || { echo "cluster-refresh: the apiserver of '${PROFILE}' is not ready" >&2; exit 1; }
 kubectl get namespace "${NAMESPACE}" >/dev/null || { echo "cluster-refresh: namespace ${NAMESPACE} is missing; run e2e/cluster-up.sh" >&2; exit 1; }
 
-if [ "${KUBECLAW_E2E_HOST_FIXTURES:-1}" = 1 ]; then
+# The settings must describe THIS profile: refreshing a shard with the fixture profile's defaults would apply an
+# un-rewritten overlay and could recreate tcp-echo-ext (the fixture profile's container) on the wrong network.
+actual_subnet="$(host_docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}' "${PROFILE}" 2>/dev/null || true)"
+if [ -n "${actual_subnet}" ] && [[ " ${actual_subnet} " != *" ${HARNESS_SUBNET} "* ]]; then
+  echo "cluster-refresh: profile ${PROFILE} is on docker subnet ${actual_subnet% }, not ${HARNESS_SUBNET}: set KUBECLAW_E2E_SUBNET (and" >&2
+  echo "  KUBECLAW_E2E_HOST_FIXTURES=0 for a shard), or refresh shards with e2e/shards-up.sh --refresh" >&2
+  exit 1
+fi
+if [ "${HARNESS_HOST_FIXTURES}" = 1 ]; then
   for c in "${HARNESS_CONTAINERS[@]}"; do
     running="$(host_docker inspect -f '{{.State.Running}}' "${c}" 2>/dev/null || true)"
-    if [ "${running}" != true ]; then
-      echo "cluster-refresh: host fixture ${c} is not running; a refresh does not recreate fixtures, run e2e/cluster-up.sh" >&2
+    if [ "${running}" != true ] || ! harness_container_on_profile_network "${c}"; then
+      echo "cluster-refresh: host fixture ${c} is not running on ${PROFILE}'s network; a refresh does not recreate fixtures, run e2e/cluster-up.sh" >&2
       exit 1
     fi
   done
@@ -116,7 +126,7 @@ for t in tool-http-get tool-http-request; do
   node_docker push "${REGISTRY_IP}:80/${t}:e2e" >/dev/null
 done
 
-if [ "${KUBECLAW_E2E_HOST_FIXTURES:-1}" = 1 ] && grep -qx 'kubeclaw-tcp-echo:e2e' <<<"${changed}"; then
+if [ "${HARNESS_HOST_FIXTURES}" = 1 ] && grep -qx 'kubeclaw-tcp-echo:e2e' <<<"${changed}"; then
   echo "== kubeclaw-tcp-echo:e2e changed: recreating the tcp-echo-ext host fixture =="
   harness_rm_container tcp-echo-ext
   host_docker run -d --name tcp-echo-ext --label kubeclaw.e2e=1 --network "${PROFILE}" --ip 192.168.58.11 kubeclaw-tcp-echo:e2e >/dev/null
