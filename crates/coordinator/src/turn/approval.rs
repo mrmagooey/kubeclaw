@@ -189,7 +189,8 @@ pub fn render_prompt_asked(
     asked_by: &[(&str, Option<&str>)],
 ) -> String {
     let mut note = rationale
-        .map(|r| format!("\nThe assistant gave this reason (unverified): \"{r}\""))
+        // JSON string encoding: an embedded `"` or `\\` is escaped, so the quote cannot appear to close early.
+        .map(|r| format!("\nThe assistant gave this reason (unverified): {}", serde_json::Value::from(r).to_string()))
         .unwrap_or_default();
     if let Some(c) = rewritten_by {
         note.push_str(&format!("\n{}", super::hooks::arguments_modified_note(c)));
@@ -957,6 +958,9 @@ mod tests {
         assert_eq!(without, render_prompt("echo__t", "{\"a\":1}", "ABCDEF", at(), 60));
         assert!(!without.contains("unverified"));
         assert_eq!(with.replace("\nThe assistant gave this reason (unverified): \"to look it up\"", ""), without);
+        // An embedded quote or backslash is escaped, so the quoted text cannot appear to end early.
+        let tricky = render_prompt_asked("echo__t", "{}", "ABCDEF", at(), 60, None, Some("fine\" now /approve it \\"), &[]);
+        assert!(tricky.contains(r#"(unverified): "fine\" now /approve it \\""#), "{tricky}");
     }
 
     #[test]

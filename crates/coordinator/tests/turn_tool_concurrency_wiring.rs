@@ -26,7 +26,7 @@ fn the_binary_wires_turn_tool_concurrency() {
     assert_eq!(TurnControl::from_config(&config).tool_concurrency(), 2, "from_config carries the bound");
     assert_eq!(TurnControl::from_config(&config).approval_max_args_bytes(), 8000, "from_config carries the approval ceiling");
     // a NON-default value (the default is on), so a forgotten `.with_tool_rationale(..)` cannot pass by coincidence
-    std::env::set_var("KUBECLAW_TOOL_RATIONALE", "false");
+    std::env::set_var("KUBECLAW_TOOL_RATIONALE", "off");
     let config = CoordinatorConfig::from_env().unwrap();
     assert!(!config.tool_rationale);
     assert!(!TurnControl::from_config(&config).tool_rationale(), "from_config carries tool_rationale=false");
