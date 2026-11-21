@@ -103,6 +103,15 @@ pub struct CoordinatorConfig {
     /// `KUBECLAW_OIDC_CLOCK_SKEW_SECS`: the leeway applied to the `exp` of every OIDC ID token this coordinator verifies
     /// (default 60, `0..=300`). Installed process-wide by `apply_oidc_clock_skew` before any verifier is built.
     pub oidc_clock_skew_secs: u64,
+    /// `KUBECLAW_HOOK_NOTICE_TICK_SECS` (test-only; default 10, `1..=60`): how often the hook-notice worker sweeps
+    /// (`crate::hook_notice::TICK`). The e2e overlay shortens it so tests do not wait out a 10 s tick.
+    pub hook_notice_tick_secs: u64,
+    /// `KUBECLAW_TASK_EVENT_TICK_SECS` (test-only; default 5, `1..=60`): how often the `kubeclaw.on_task_complete` worker sweeps
+    /// `task_event_outbox` (`crate::task::events::TASK_EVENT_TICK`).
+    pub task_event_tick_secs: u64,
+    /// `KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS` (test-only; default 30, `1..=300`): the capability prober's base interval
+    /// (`crate::capability::probe::ProbeConfig::interval`; the +-20% jitter still applies).
+    pub capability_probe_interval_secs: u64,
     /// The `aud` value `OidcVerifier` requires -- the OIDC client id this
     /// deployment's web adapter authenticates as.
     pub oidc_audience: Option<String>,
@@ -203,6 +212,9 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("turn_tool_concurrency", &self.turn_tool_concurrency)
             .field("oidc_issuer", &self.oidc_issuer)
             .field("oidc_clock_skew_secs", &self.oidc_clock_skew_secs)
+            .field("hook_notice_tick_secs", &self.hook_notice_tick_secs)
+            .field("task_event_tick_secs", &self.task_event_tick_secs)
+            .field("capability_probe_interval_secs", &self.capability_probe_interval_secs)
             .field("oidc_audience", &self.oidc_audience)
             .field("broker_oidc_jwks_url", &self.broker_oidc_jwks_url)
             .field("admin_oidc", &self.admin_oidc)
@@ -401,6 +413,12 @@ impl CoordinatorConfig {
         let oidc_issuer = std::env::var("KUBECLAW_OIDC_ISSUER").ok();
         let oidc_clock_skew_secs =
             parse_oidc_clock_skew(std::env::var_os("KUBECLAW_OIDC_CLOCK_SKEW_SECS").as_deref())?;
+        let hook_notice_tick_secs =
+            parse_hook_notice_tick(std::env::var_os("KUBECLAW_HOOK_NOTICE_TICK_SECS").as_deref())?;
+        let task_event_tick_secs =
+            parse_task_event_tick(std::env::var_os("KUBECLAW_TASK_EVENT_TICK_SECS").as_deref())?;
+        let capability_probe_interval_secs =
+            parse_capability_probe_interval(std::env::var_os("KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS").as_deref())?;
         let oidc_audience = std::env::var("KUBECLAW_OIDC_AUDIENCE").ok();
         let broker_oidc_jwks_url = std::env::var("KUBECLAW_BROKER_OIDC_JWKS_URL").ok();
         let admin_oidc = AdminOidcConfig::from_lookup(
@@ -450,6 +468,9 @@ impl CoordinatorConfig {
             turn_tool_concurrency,
             oidc_issuer,
             oidc_clock_skew_secs,
+            hook_notice_tick_secs,
+            task_event_tick_secs,
+            capability_probe_interval_secs,
             oidc_audience,
             broker_oidc_jwks_url,
             admin_oidc,
@@ -707,6 +728,33 @@ pub fn parse_oidc_clock_skew(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<u6
     parse_bounded_seconds("KUBECLAW_OIDC_CLOCK_SKEW_SECS", raw, DEFAULT_OIDC_CLOCK_SKEW_SECS, 0, 300)
 }
 
+/// Default for KUBECLAW_HOOK_NOTICE_TICK_SECS: the hook-notice worker's tick, `crate::hook_notice::TICK`.
+pub const DEFAULT_HOOK_NOTICE_TICK_SECS: u64 = 10;
+
+/// Parses `KUBECLAW_HOOK_NOTICE_TICK_SECS` (test-only): unset = 10; otherwise ASCII digits only within `1..=60`. Anything else is a
+/// startup error naming the variable (fail closed, never a default).
+pub fn parse_hook_notice_tick(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<u64> {
+    parse_bounded_seconds("KUBECLAW_HOOK_NOTICE_TICK_SECS", raw, DEFAULT_HOOK_NOTICE_TICK_SECS, 1, 60)
+}
+
+/// Default for KUBECLAW_TASK_EVENT_TICK_SECS: the task-event worker's tick, `crate::task::events::TASK_EVENT_TICK`.
+pub const DEFAULT_TASK_EVENT_TICK_SECS: u64 = 5;
+
+/// Parses `KUBECLAW_TASK_EVENT_TICK_SECS` (test-only): unset = 5; otherwise ASCII digits only within `1..=60`. Anything else is a
+/// startup error naming the variable (fail closed, never a default).
+pub fn parse_task_event_tick(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<u64> {
+    parse_bounded_seconds("KUBECLAW_TASK_EVENT_TICK_SECS", raw, DEFAULT_TASK_EVENT_TICK_SECS, 1, 60)
+}
+
+/// Default for KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS: the prober's base interval, `ProbeConfig::default().interval`.
+pub const DEFAULT_CAPABILITY_PROBE_INTERVAL_SECS: u64 = 30;
+
+/// Parses `KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS` (test-only): unset = 30; otherwise ASCII digits only within `1..=300`. Anything
+/// else is a startup error naming the variable (fail closed, never a default).
+pub fn parse_capability_probe_interval(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<u64> {
+    parse_bounded_seconds("KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS", raw, DEFAULT_CAPABILITY_PROBE_INTERVAL_SECS, 1, 300)
+}
+
 /// Parses `KUBECLAW_APPROVAL_TIMEOUT_SECONDS`: unset = 120 s; otherwise ASCII digits only within `10..=3600`.
 pub fn parse_approval_timeout(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<std::time::Duration> {
     parse_bounded_seconds("KUBECLAW_APPROVAL_TIMEOUT_SECONDS", raw, 120, 10, 3600).map(std::time::Duration::from_secs)
@@ -761,6 +809,9 @@ mod tests {
         "KUBECLAW_TURN_TOOL_CONCURRENCY",
         "KUBECLAW_APPROVAL_MAX_ARGS_BYTES",
         "KUBECLAW_OIDC_CLOCK_SKEW_SECS",
+        "KUBECLAW_HOOK_NOTICE_TICK_SECS",
+        "KUBECLAW_TASK_EVENT_TICK_SECS",
+        "KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS",
         "KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS",
         "KUBECLAW_GRPC_BIND",
         "KUBECLAW_DATABASE_URL",
@@ -859,6 +910,84 @@ mod tests {
             use std::os::unix::ffi::OsStrExt;
             assert!(parse_oidc_clock_skew(Some(OsStr::from_bytes(&[0x35, 0xff]))).is_err(), "non-UTF-8");
         }
+    }
+
+    /// The three test-only tick knobs: the defaults are the shipped constants (production behaviour unchanged), an in-range value
+    /// overrides, and anything else (0, above the ceiling, signs, whitespace, units, non-UTF-8) is an error naming the variable.
+    #[test]
+    fn tick_knobs_default_to_the_shipped_constants_and_accept_only_digits_in_range() {
+        use std::ffi::OsStr;
+        type Parse = fn(Option<&OsStr>) -> anyhow::Result<u64>;
+        let cases: [(&str, Parse, u64, u64); 3] = [
+            ("KUBECLAW_HOOK_NOTICE_TICK_SECS", parse_hook_notice_tick, crate::hook_notice::TICK.as_secs(), 60),
+            ("KUBECLAW_TASK_EVENT_TICK_SECS", parse_task_event_tick, crate::task::events::TASK_EVENT_TICK.as_secs(), 60),
+            (
+                "KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS",
+                parse_capability_probe_interval,
+                crate::capability::probe::ProbeConfig::default().interval.as_secs(),
+                300,
+            ),
+        ];
+        assert_eq!(DEFAULT_HOOK_NOTICE_TICK_SECS, 10);
+        assert_eq!(DEFAULT_TASK_EVENT_TICK_SECS, 5);
+        assert_eq!(DEFAULT_CAPABILITY_PROBE_INTERVAL_SECS, 30);
+        for (var, parse, shipped, max) in cases {
+            assert_eq!(parse(None).unwrap(), shipped, "{var}: unset is the shipped constant");
+            let p = |s: &str| parse(Some(OsStr::new(s)));
+            assert_eq!(p("1").unwrap(), 1, "{var}: the floor");
+            assert_eq!(p("2").unwrap(), 2, "{var}");
+            assert_eq!(p(&max.to_string()).unwrap(), max, "{var}: the ceiling");
+            let above = (max + 1).to_string();
+            for bad in ["0", above.as_str(), "-1", "+2", "2s", "", " 2", "2 ", "2.5", "1e1", "0x10", "\u{664}", "99999999999999999999"] {
+                let err = p(bad).unwrap_err().to_string();
+                assert!(err.contains(var), "{var} {bad:?}: {err}");
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                assert!(parse(Some(OsStr::from_bytes(&[0x32, 0xff]))).is_err(), "{var}: non-UTF-8");
+            }
+        }
+    }
+
+    #[test]
+    fn from_env_reads_the_tick_knobs_and_defaults_them() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_all();
+        for (k, v) in [
+            ("KUBECLAW_DATABASE_URL", "postgres://u:p@postgres:5432/k"),
+            ("KUBECLAW_NAMESPACE", "ns"),
+            ("KUBECLAW_CATALOG_PATH", "/c.json"),
+            ("KUBECLAW_KEYRING_PATH", "/k.json"),
+            ("KUBECLAW_BROKER_ANTHROPIC_BASE_URL", "http://b/anthropic"),
+            ("KUBECLAW_RESTRICTED_DNS_IP", "10.0.0.1"),
+            ("KUBECLAW_WORKSPACE_INIT_IMAGE", "img"),
+        ] {
+            std::env::set_var(k, v);
+        }
+        let cfg = CoordinatorConfig::from_env().unwrap();
+        assert_eq!(
+            (cfg.hook_notice_tick_secs, cfg.task_event_tick_secs, cfg.capability_probe_interval_secs),
+            (10, 5, 30),
+            "unset: the production ticks"
+        );
+        std::env::set_var("KUBECLAW_HOOK_NOTICE_TICK_SECS", "2");
+        std::env::set_var("KUBECLAW_TASK_EVENT_TICK_SECS", "3");
+        std::env::set_var("KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS", "5");
+        let cfg = CoordinatorConfig::from_env().unwrap();
+        assert_eq!(
+            (cfg.hook_notice_tick_secs, cfg.task_event_tick_secs, cfg.capability_probe_interval_secs),
+            (2, 3, 5),
+            "the variables reach the config"
+        );
+        for var in ["KUBECLAW_HOOK_NOTICE_TICK_SECS", "KUBECLAW_TASK_EVENT_TICK_SECS", "KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS"] {
+            let good = std::env::var(var).unwrap();
+            std::env::set_var(var, "0");
+            let err = CoordinatorConfig::from_env().unwrap_err().to_string();
+            assert!(err.contains(var), "a bad value aborts startup naming the variable: {err}");
+            std::env::set_var(var, good);
+        }
+        clear_all();
     }
 
     #[test]
@@ -961,6 +1090,9 @@ mod tests {
             turn_tool_concurrency: DEFAULT_TURN_TOOL_CONCURRENCY,
             oidc_issuer: None,
             oidc_clock_skew_secs: 60,
+            hook_notice_tick_secs: DEFAULT_HOOK_NOTICE_TICK_SECS,
+            task_event_tick_secs: DEFAULT_TASK_EVENT_TICK_SECS,
+            capability_probe_interval_secs: DEFAULT_CAPABILITY_PROBE_INTERVAL_SECS,
             oidc_audience: None,
             broker_oidc_jwks_url: None,
             admin_oidc: None,

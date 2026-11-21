@@ -9,6 +9,19 @@
 #     (override for containers made before the label existed: KUBECLAW_E2E_ADOPT=1);
 #   * port-forwards are stopped by PID file (e2e/tests/support/mod.rs records each one it starts), never by pattern;
 #   * KUBECLAW_E2E_DRY_RUN=1 prints each destructive action instead of running it.
+#
+# Sharding (e2e/gate-shards.sh, e2e/shards-up.sh): several profiles can run side by side on one host docker daemon.
+#   KUBECLAW_E2E_SUBNET         the profile's docker subnet, a.b.c.0/24 (default 192.168.58.0/24). cluster-up.sh refuses one
+#                               that overlaps any other docker network. On a subnet other than 192.168.58.0/24 the overlay is
+#                               applied with every 192.168.58.x rewritten to the profile's own a.b.c.x (harness_apply_overlay).
+#   KUBECLAW_E2E_HOST_FIXTURES  1 (default): this profile owns the four fixed-name host fixtures (HARNESS_CONTAINERS) at
+#                               192.168.58.10-.13 and the TLS material in e2e/.ergo-tls and e2e/.acme-tls; only allowed on
+#                               192.168.58.0/24, because the tests dial those addresses literally. 0: a fixture-less shard:
+#                               no host container is created or removed, nothing under e2e/.ergo-tls or .acme-tls is written,
+#                               and the dynamic-ca Secret is made from the fixture profile's existing .acme-tls/ca.pem.
+#   KUBECLAW_E2E_MEMORY / KUBECLAW_E2E_CPUS  minikube --memory (MiB, default 8192) / --cpus (default 4).
+#   Host containers are only ever removed by the profile whose docker network they are attached to (cluster-down.sh), so
+#   tearing down a shard can never take the fixture profile's containers with it.
 
 PROFILE="${KUBECLAW_E2E_PROFILE:-kubeclaw-v2}"
 NAMESPACE="${KUBECLAW_E2E_NAMESPACE:-kubeclaw-e2e}"
@@ -17,6 +30,17 @@ RUN_DIR="${KUBECLAW_E2E_RUN_DIR:-${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/kubeclaw-e2
 PID_FILE="${RUN_DIR}/port-forward.pids"
 HARNESS_LABEL="kubeclaw.e2e"
 HARNESS_CONTAINERS=(range-target-ext tcp-echo-ext ergo-ext acme-https-ext)
+HARNESS_FIXTURE_SUBNET="192.168.58.0/24"
+HARNESS_SUBNET="${KUBECLAW_E2E_SUBNET:-${HARNESS_FIXTURE_SUBNET}}"
+HARNESS_SUBNET_PREFIX="${HARNESS_SUBNET%.0/24}"
+HARNESS_HOST_FIXTURES="${KUBECLAW_E2E_HOST_FIXTURES:-1}"
+# The acme.test fixture CA (secret-backends-up.sh). A fixture-less shard reads ca.pem from here; point it at the fixture
+# profile's checkout when that profile was brought up from another worktree.
+HARNESS_ACME_TLS_DIR="${KUBECLAW_E2E_ACME_TLS_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/.acme-tls}"
+# Which HARNESS_CONTAINERS a script may remove: all (cluster-up.sh with fixtures), none (a fixture-less shard), or
+# profile-network (cluster-down.sh: only those attached to this profile's docker network).
+HARNESS_CONTAINER_SCOPE=all
+[ "${HARNESS_HOST_FIXTURES}" = 1 ] || HARNESS_CONTAINER_SCOPE=none
 
 # Pin every kubectl to this profile's context: neither a changed shared current-context nor this script may redirect it
 # (docs/specs/2026-10-07-v2-workload-identity.md §18). The harness never runs `kubectl config use-context`.
@@ -37,7 +61,93 @@ do_destructive() {
 # The `minikube start` flags of a fresh profile (cluster-up.sh) and of restarting a stopped one (ownership check below).
 # --container-runtime=docker: cluster-up.sh pushes to the registry addon through `minikube docker-env`, which needs dockerd on
 # the node; newer minikube (v1.39) defaults to containerd, where that push fails.
-HARNESS_MINIKUBE_START_ARGS=(--driver=docker --container-runtime=docker --cni=cilium --subnet=192.168.58.0/24 --memory=8192 --cpus=4)
+# --keep-context: `minikube start` otherwise switches the shared kubeconfig's current-context to this profile, silently
+# redirecting every unpinned kubectl the user runs afterwards (e.g. at their live install). The harness pins --context on
+# every call, so it never needs the switch. `minikube delete` only clears current-context when it named the deleted profile.
+HARNESS_MINIKUBE_START_ARGS=(--driver=docker --container-runtime=docker --cni=cilium --keep-context "--subnet=${HARNESS_SUBNET}"
+  "--memory=${KUBECLAW_E2E_MEMORY:-8192}" "--cpus=${KUBECLAW_E2E_CPUS:-4}")
+
+# The user's live install on this host. Never a harness profile, whatever KUBECLAW_E2E_FORCE_RECREATE says.
+HARNESS_PROTECTED_PROFILE="kubeclaw-local"
+HARNESS_PROTECTED_SUBNET="192.168.59.0/24"
+harness_refuse_live_install() {
+  if [ "${PROFILE}" = "${HARNESS_PROTECTED_PROFILE}" ]; then
+    echo "REFUSING: '${HARNESS_PROTECTED_PROFILE}' is the user's live install, never an e2e profile; no override (KUBECLAW_E2E_FORCE_RECREATE does not apply)." >&2
+    return 1
+  fi
+}
+
+# The subnet / fixture settings must be consistent (cluster-up.sh and cluster-refresh.sh call this before any change).
+harness_check_shard_config() {
+  harness_refuse_live_install || return 1
+  # No leading zeros: bash arithmetic would read 058 as octal (harness_ip_to_int).
+  local octet='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])'
+  if ! [[ "${HARNESS_SUBNET}" =~ ^${octet}\.${octet}\.${octet}\.0/24$ ]]; then
+    echo "REFUSING: KUBECLAW_E2E_SUBNET='${HARNESS_SUBNET}' is not an IPv4 a.b.c.0/24 without leading zeros (the overlay rewrite works on the first three octets)." >&2
+    return 1
+  fi
+  if [ "${HARNESS_SUBNET}" = "${HARNESS_PROTECTED_SUBNET}" ]; then
+    echo "REFUSING: ${HARNESS_PROTECTED_SUBNET} is the docker subnet of the user's live install (${HARNESS_PROTECTED_PROFILE}); no override." >&2
+    return 1
+  fi
+  case "${HARNESS_HOST_FIXTURES}" in 0 | 1) ;; *)
+    echo "REFUSING: KUBECLAW_E2E_HOST_FIXTURES='${HARNESS_HOST_FIXTURES}' must be 0 or 1." >&2
+    return 1 ;;
+  esac
+  if [ "${HARNESS_HOST_FIXTURES}" = 1 ] && [ "${HARNESS_SUBNET}" != "${HARNESS_FIXTURE_SUBNET}" ]; then
+    echo "REFUSING: the host fixtures live at fixed ${HARNESS_FIXTURE_SUBNET%.0/24}.10-.13 addresses that the tests dial literally, so a" >&2
+    echo "  profile on ${HARNESS_SUBNET} must be fixture-less: set KUBECLAW_E2E_HOST_FIXTURES=0 (see e2e/shards-up.sh)." >&2
+    return 1
+  fi
+}
+
+harness_ip_to_int() {
+  local IFS=. a b c d
+  read -r a b c d <<<"$1"
+  echo $(((a << 24) | (b << 16) | (c << 8) | d))
+}
+
+# A fixture-less profile needs the fixture profile's acme.test CA for its dynamic-ca Secret: checked before any change.
+harness_check_fixture_ca() {
+  [ "${HARNESS_HOST_FIXTURES}" = 0 ] || return 0
+  if [ ! -s "${HARNESS_ACME_TLS_DIR}/ca.pem" ] || [ ! -r "${HARNESS_ACME_TLS_DIR}/ca.pem" ]; then
+    echo "REFUSING: a fixture-less profile makes its dynamic-ca Secret from the fixture profile's ${HARNESS_ACME_TLS_DIR}/ca.pem," >&2
+    echo "  which is missing. Bring the fixture profile up first (e2e/cluster-up.sh on 192.168.58.0/24), or point" >&2
+    echo "  KUBECLAW_E2E_ACME_TLS_DIR at the e2e/.acme-tls of the checkout it was brought up from." >&2
+    return 1
+  fi
+}
+
+# Refuses when another docker network (any name but this profile's own, which a recreate deletes first) overlaps the
+# subnet: minikube would otherwise fail late, or the profile would share addresses with someone else's network.
+harness_check_subnet_free() {
+  local names name subnets cidr base bits lo hi olo ohi
+  olo="$(harness_ip_to_int "${HARNESS_SUBNET%/*}")"
+  ohi=$((olo + 255))
+  names="$(host_docker network ls --format '{{.Name}}')" || {
+    echo "REFUSING: 'docker network ls' failed, so it cannot be told whether ${HARNESS_SUBNET} is free." >&2
+    return 1
+  }
+  for name in ${names}; do
+    [ "${name}" != "${PROFILE}" ] || continue
+    subnets="$(host_docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}' "${name}")" || {
+      echo "REFUSING: 'docker network inspect ${name}' failed." >&2
+      return 1
+    }
+    for cidr in ${subnets}; do
+      [[ "${cidr}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$ ]] || continue # IPv6
+      base="$(harness_ip_to_int "${cidr%/*}")"
+      bits="${cidr#*/}"
+      lo=$((base & ~((1 << (32 - bits)) - 1) & 0xffffffff))
+      hi=$((lo + (1 << (32 - bits)) - 1))
+      if [ "${lo}" -le "${ohi}" ] && [ "${olo}" -le "${hi}" ]; then
+        echo "REFUSING: subnet ${HARNESS_SUBNET} for profile ${PROFILE} overlaps docker network '${name}' (${cidr})." >&2
+        echo "  Pick a free one with KUBECLAW_E2E_SUBNET=a.b.c.0/24 (e2e/shards-up.sh uses 192.168.(58+i).0/24 for shard i)." >&2
+        return 1
+      fi
+    done
+  done
+}
 
 # Non-system namespaces in a `kubectl get namespaces -o name` listing that are not part of the harness, one per line.
 harness_foreign_namespaces() {
@@ -46,6 +156,9 @@ harness_foreign_namespaces() {
     ns="${ns#namespace/}"
     case "${ns}" in
       "" | default | kube-* | cilium-secrets) ;;
+      # The capability tests' own namespaces (EXT_NS / NS constants in e2e/tests; harness_safety pins this list): a
+      # teardown deletes them asynchronously, so one can still be Terminating when the next refresh or bring-up looks.
+      kubeclaw-e2e-ext | kubeclaw-e2e-proxy | kubeclaw-e2e-health) ;;
       kubeclaw-e2e | kubeclaw-secrets | kubeclaw-secrets-external | "${NAMESPACE}") ;;
       *) echo "${ns}" ;;
     esac
@@ -109,9 +222,30 @@ harness_container_removable() {
   return 1
 }
 
-harness_check_containers() {
-  local name bad=0
+# True when the container exists and is attached to this profile's docker network.
+harness_container_on_profile_network() {
+  local nets
+  nets="$(host_docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$1" 2>/dev/null)" || return 1
+  [[ " ${nets} " == *" ${PROFILE} "* ]]
+}
+
+# The HARNESS_CONTAINERS this script may remove, per HARNESS_CONTAINER_SCOPE (one per line).
+harness_owned_containers() {
+  local name
   for name in "${HARNESS_CONTAINERS[@]}"; do
+    case "${HARNESS_CONTAINER_SCOPE}" in
+      all) echo "${name}" ;;
+      none) ;;
+      profile-network) if harness_container_on_profile_network "${name}"; then echo "${name}"; fi ;;
+      *) echo "harness: unknown HARNESS_CONTAINER_SCOPE ${HARNESS_CONTAINER_SCOPE}" >&2; return 1 ;;
+    esac
+  done
+}
+
+harness_check_containers() {
+  local name bad=0 owned
+  owned="$(harness_owned_containers)" || return 1
+  for name in ${owned}; do
     if ! harness_container_removable "${name}"; then
       echo "REFUSING to remove docker container '${name}': it does not carry the label ${HARNESS_LABEL}=1, so this harness did not create it." >&2
       bad=1
@@ -126,6 +260,7 @@ harness_check_containers() {
 
 # All safety checks, run BEFORE anything is changed. Exits the calling script when one fails.
 harness_preflight() {
+  harness_refuse_live_install || exit 1
   harness_check_run_dir || exit 1
   harness_check_profile_ownership || exit 1
   harness_check_containers || exit 1
@@ -173,4 +308,134 @@ harness_stop_port_forwards() {
 
 harness_delete_profile() {
   do_destructive "minikube delete -p ${PROFILE}" minikube delete -p "${PROFILE}"
+}
+
+# The profile node's own dockerd (not the host's): captured first so a failing docker-env is an error, and applied in a
+# subshell so the caller's DOCKER_HOST is never left pointing at the node.
+node_docker() {
+  local env_out
+  env_out="$(minikube -p "${PROFILE}" docker-env)" || { echo "minikube -p ${PROFILE} docker-env failed" >&2; return 1; }
+  ( eval "${env_out}"; [ -n "${DOCKER_HOST:-}" ] || { echo "docker-env did not set DOCKER_HOST" >&2; exit 1; }; docker "$@" )
+}
+
+# ---------- background steps (cluster-up.sh, cluster-refresh.sh, shards-up.sh) ----------
+# `set -e` does not reach a background job, so every one is started with harness_bg and MUST be collected with harness_wait,
+# which waits on that PID, replays its log (prefixed with its name) and exits the script when it failed. harness_check_bg
+# (called while the script waits on something else, e.g. Cilium) collects a step that already FAILED, so a broken pull is
+# reported at once instead of after the wait. Each step runs in its own process group (job control on around the spawn, as
+# gate.sh does), so harness_kill_bg (an EXIT trap) stops a step and everything it started with one group signal: TERM, a 2 s
+# grace, then KILL. No process-tree walk, no pattern matching, no pkill.
+declare -gA HARNESS_BG_PID=() HARNESS_BG_T0=() HARNESS_BG_RC=()
+HARNESS_BG_DIR="${RUN_DIR}/bringup"
+
+harness_bg() {
+  local name="$1" had_m=0
+  shift
+  mkdir -p "${HARNESS_BG_DIR}"
+  [[ $- == *m* ]] && had_m=1
+  set -m
+  "$@" >"${HARNESS_BG_DIR}/${name}.log" 2>&1 </dev/null &
+  HARNESS_BG_PID[${name}]=$!
+  [ "${had_m}" = 1 ] || set +m
+  HARNESS_BG_T0[${name}]=${SECONDS}
+  echo "== background: ${name} started (pid ${HARNESS_BG_PID[${name}]}, log ${HARNESS_BG_DIR}/${name}.log) =="
+}
+
+# Waits for one step and replays its log; returns its exit status (harness_wait is the exiting form).
+harness_collect() {
+  local name="$1" pid rc=0
+  pid="${HARNESS_BG_PID[${name}]:-}"
+  [ -n "${pid}" ] || { echo "harness_wait: no background step named ${name}" >&2; return 1; }
+  if [ -n "${HARNESS_BG_RC[${name}]:-}" ]; then rc="${HARNESS_BG_RC[${name}]}"; else wait "${pid}" || rc=$?; fi
+  unset "HARNESS_BG_PID[${name}]" "HARNESS_BG_RC[${name}]"
+  sed "s/^/[${name}] /" "${HARNESS_BG_DIR}/${name}.log" || true
+  if [ "${rc}" -ne 0 ]; then
+    echo "FATAL: background step ${name} failed (exit ${rc}); its log is above and in ${HARNESS_BG_DIR}/${name}.log" >&2
+    return "${rc}"
+  fi
+  echo "== background: ${name} done ($((SECONDS - HARNESS_BG_T0[${name}])) s) =="
+}
+
+harness_wait() {
+  harness_collect "$1" || exit 1
+}
+
+# Non-zero (after replaying its log) when any step has already ended with a failure; a step that ended well is left for
+# its harness_wait.
+harness_check_bg() {
+  local name pid rc
+  for name in "${!HARNESS_BG_PID[@]}"; do
+    [ -z "${HARNESS_BG_RC[${name}]:-}" ] || continue
+    pid="${HARNESS_BG_PID[${name}]}"
+    kill -0 "${pid}" 2>/dev/null && continue
+    rc=0
+    wait "${pid}" || rc=$?
+    HARNESS_BG_RC[${name}]="${rc}"
+    if [ "${rc}" != 0 ]; then harness_collect "${name}" || true; return 1; fi
+  done
+}
+
+# Runs CMD in the foreground while polling the background steps every 5 s (harness_check_bg); returns CMD's status.
+harness_while_bg() {
+  local pid rc=0
+  "$@" &
+  pid=$!
+  while kill -0 "${pid}" 2>/dev/null; do
+    harness_check_bg || { kill "${pid}" 2>/dev/null; exit 1; }
+    sleep 5 &
+    wait $! || true
+  done
+  wait "${pid}" || rc=$?
+  return "${rc}"
+}
+
+harness_kill_group() {
+  local n=0
+  kill -TERM -- "-$1" 2>/dev/null || return 0
+  while kill -0 -- "-$1" 2>/dev/null && [ "${n}" -lt 20 ]; do sleep 0.1; n=$((n + 1)); done
+  kill -KILL -- "-$1" 2>/dev/null || true
+}
+
+harness_kill_bg() {
+  local name
+  for name in "${!HARNESS_BG_PID[@]}"; do
+    [ -z "${HARNESS_BG_RC[${name}]:-}" ] || continue
+    echo "== background: stopping ${name} (the script is exiting before it was collected) ==" >&2
+    harness_kill_group "${HARNESS_BG_PID[${name}]}"
+  done
+}
+
+# ---------- overlay ----------
+# The e2e overlay and the secret-namespaces kustomization, applied by cluster-up.sh and re-applied by cluster-refresh.sh.
+# The apply output is printed and also left in HARNESS_APPLY_OUT so a caller can see what changed.
+HARNESS_APPLY_OUT=""
+#
+# On a profile whose subnet is not 192.168.58.0/24 (a fixture-less shard) every "192.168.58." in the rendered objects
+# becomes the profile's own prefix. What that touches: the fixture addresses .10-.14 (catalog Range/Tunnel/Public/Tcp
+# entries, fake-public-dns A records, broker-egress and egress-profiles ipBlocks, service-policy allow_private_cidrs) and
+# the node subnet itself (range-probe, the broker-egress /24). None of them is needed for the broker or coordinator to
+# start (the broker only checks that a Range cidr is disjoint from KUBECLAW_INTERNAL_RANGES, which holds for any
+# 192.168.x subnet), and every test that dials them is pinned to the fixture shard (e2e/gate/shard1-only.txt). The rewrite
+# is isolation, not function: without it a shard's catalog and NetworkPolicies would name the fixture shard's live
+# containers, and only docker's inter-bridge isolation would keep a shard's broker from reaching them.
+harness_render_rewrite() {
+  if [ "${HARNESS_SUBNET_PREFIX}" = "${HARNESS_FIXTURE_SUBNET%.0/24}" ]; then cat; else sed "s/192\.168\.58\./${HARNESS_SUBNET_PREFIX}./g"; fi
+}
+
+harness_apply_kustomization() {
+  if [ "${HARNESS_SUBNET_PREFIX}" = "${HARNESS_FIXTURE_SUBNET%.0/24}" ]; then
+    kubectl apply -k "$1"
+  else
+    kubectl kustomize "$1" | harness_render_rewrite | kubectl apply -f -
+  fi
+}
+
+harness_apply_overlay() {
+  local dir="${BASH_SOURCE[0]%/*}" out
+  echo "== applying the e2e overlay (deploy/base + fixtures)$([ "${HARNESS_SUBNET}" = "${HARNESS_FIXTURE_SUBNET}" ] || echo ", 192.168.58.x rewritten to ${HARNESS_SUBNET_PREFIX}.x") =="
+  out="$(harness_apply_kustomization "${dir}/manifests")"
+  echo "== applying the secret namespaces + broker RBAC (secret backends) =="
+  out+=$'\n'"$(harness_apply_kustomization "${dir}/secret-namespaces")"
+  printf '%s\n' "${out}"
+  HARNESS_APPLY_OUT="${out}"
 }

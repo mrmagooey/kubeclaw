@@ -40,4 +40,21 @@ echo changed-Y >> "$F"
 fresh                                 # Y prepared; build "fails": no commit
 cp "$T/saved" "$F"                    # revert to X
 fresh; check "d: revert after failed build touches all" "$ALL" "$(touched)"
+# e: the lists are per cargo profile. A release build at S, a change, an e2e build at S' (which commits S'), then a
+# release build at S' must still touch the changed file: with one shared list it would look current and reuse release
+# artifacts compiled from S.
+F=${FILES[7]}
+CARGO_FRESH_PROFILE=release fresh; CARGO_FRESH_PROFILE=release sh "$SCRIPT" commit
+echo changed-for-e2e >> "$F"
+CARGO_FRESH_PROFILE=e2e fresh; CARGO_FRESH_PROFILE=e2e sh "$SCRIPT" commit
+CARGO_FRESH_PROFILE=release fresh; check "e: another profile's commit does not make release current" "$F" "$(touched)"
+CARGO_FRESH_PROFILE=release sh "$SCRIPT" commit
+CARGO_FRESH_PROFILE=e2e fresh; check "e: and e2e is still current" "" "$(touched)"
+CARGO_FRESH_PROFILE=e2e sh "$SCRIPT" commit
+# f: the release list keeps its pre-profile name (an existing cache stays incremental); the Dockerfile arg is honoured.
+names=no; if [ -f target/.kubeclaw-src.sums ] && [ -f target/.kubeclaw-src.e2e.sums ]; then names=yes; fi
+check "f: list names" yes "$names"
+KUBECLAW_E2E_CARGO_PROFILE=e2e fresh; check "f: KUBECLAW_E2E_CARGO_PROFILE selects the e2e list" "" "$(touched)"
+refused=no; CARGO_FRESH_PROFILE='a/b' sh "$SCRIPT" prepare 2>/dev/null || refused=yes
+check "f: a bad profile name is refused" yes "$refused"
 exit $fail

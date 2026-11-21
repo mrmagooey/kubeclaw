@@ -9,6 +9,9 @@
 #   e2e/build-images.sh                  build only (host daemon)
 #   e2e/build-images.sh --load PROFILE   build, then load all images into PROFILE
 #   e2e/build-images.sh --load-only PROFILE   load already-built images (no build)
+#   e2e/build-images.sh --load-changed PROFILE   load only the tags whose content differs in PROFILE's node (refresh)
+#   e2e/build-images.sh --prefetch       pull the third-party images into the HOST daemon if missing
+#   e2e/build-images.sh --list-images    print every tag a load sends (e2e images, then third-party)
 #   e2e/build-images.sh -h | --help
 #
 # Daemon: builds always target the DEFAULT LOCAL Docker socket. DOCKER_HOST,
@@ -26,6 +29,13 @@
 # captured first (never `eval "$(...)"`, which hides failure) and applied in a
 # subshell so this script never leaves DOCKER_HOST pointing at it. After the
 # load every tag is verified to exist in the profile's daemon.
+#
+# Third-party images (THIRD_PARTY_IMAGES) ride in the same stream: pulled ONCE into the host daemon (--prefetch, or on
+# demand by a load) and then always loaded from there, so a fresh node never pulls them from the internet and a
+# Docker Hub rate limit or outage cannot fail a bring-up that has run once on this host. Only TAG references can go
+# this way: a `docker save` of a digest reference carries no name, and a node-side pull by digest re-downloads the
+# layers anyway (the loaded layers have no registry blob mapping), so digest-pinned images (conduit, postgres) stay
+# node-side pulls (cluster-up.sh runs the conduit one in the background).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -52,6 +62,21 @@ IMAGES=(
   "kubeclaw-tcp-echo:e2e=tcp-echo"
 )
 
+# Tag-referenced third-party images the node runs. Each must match its manifest's `image:` exactly
+# (harness_safety.rs pins this list against e2e/manifests and deploy/base).
+#   dexidp/dex            e2e/manifests/dex.yaml
+#   hashicorp/vault       e2e/manifests/vault.yaml
+#   coredns/coredns       deploy/base/{broker-dns,restricted-dns}.yaml, e2e/manifests/fake-public-dns.yaml
+#   mccutchen/go-httpbin  e2e/manifests/echo-upstream.yaml (the host fixtures run it on the host daemon too)
+#   busybox               the DNS-probe Pods install_e2e.rs starts mid-run (kubectl run --image=busybox:1.36)
+THIRD_PARTY_IMAGES=(
+  "dexidp/dex:v2.41.1"
+  "hashicorp/vault:1.17.6"
+  "coredns/coredns:1.11.3"
+  "mccutchen/go-httpbin:v2.15.0"
+  "busybox:1.36"
+)
+
 # Always the host daemon, even if the caller's shell has minikube's docker-env.
 unset DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_CONTEXT MINIKUBE_ACTIVE_DOCKERD
 
@@ -66,6 +91,13 @@ build() {
   docker buildx version >/dev/null 2>&1 \
     || { echo "build-images.sh: 'docker buildx' is required (BuildKit cache mounts)" >&2; exit 1; }
   export DOCKER_BUILDKIT=1
+  # The cargo profile of the e2e binaries (root Cargo.toml [profile.e2e]); KUBECLAW_E2E_CARGO_PROFILE=release builds the
+  # release binaries instead (slower to rebuild, the exact production codegen). images.Dockerfile itself defaults to release.
+  local cargo_profile="${KUBECLAW_E2E_CARGO_PROFILE:-e2e}"
+  case "${cargo_profile}" in
+    *[!A-Za-z0-9_-]* | "") echo "build-images.sh: bad KUBECLAW_E2E_CARGO_PROFILE '${cargo_profile}'" >&2; exit 2 ;;
+  esac
+  echo "== cargo profile: ${cargo_profile} =="
   local entry tag target
   for entry in "${IMAGES[@]}"; do
     tag="${entry%%=*}"
@@ -74,14 +106,49 @@ build() {
     # --load: always land the image in the local image store, even if the
     # default builder is a docker-container driver.
     docker build --load --provenance=false --sbom=false --target "${target}" -t "${tag}" \
+      --build-arg "KUBECLAW_E2E_CARGO_PROFILE=${cargo_profile}" \
       -f "${SCRIPT_DIR}/images.Dockerfile" "${REPO_ROOT}"
   done
 }
 
+# Pulls each third-party image into the host daemon unless it is already there (a cache: no registry round trip when present).
+prefetch() {
+  need docker
+  local ref
+  for ref in "${THIRD_PARTY_IMAGES[@]}"; do
+    if docker image inspect "${ref}" >/dev/null 2>&1; then continue; fi
+    echo "== pulling ${ref} into the host daemon (once; later loads reuse it) =="
+    docker pull "${ref}" >/dev/null
+  done
+}
+
+all_tags() {
+  local entry
+  for entry in "${IMAGES[@]}"; do echo "${entry%%=*}"; done
+  printf '%s\n' "${THIRD_PARTY_IMAGES[@]}"
+}
+
+# Content fingerprint of an image: its creation time and layer diff IDs. Unlike the image ID, it is the same in the host's
+# containerd image store and in the node's daemon after a docker save | docker load.
+fingerprint() { docker image inspect -f '{{.Created}} {{range .RootFS.Layers}}{{.}},{{end}}' "$1" 2>/dev/null || echo absent; }
+
 load() {
-  local profile="$1" entry tag tags=() env_out
+  local profile="$1" changed_only="${2:-0}" tag tags=() env_out host node
   need docker; need minikube
-  for entry in "${IMAGES[@]}"; do tags+=("${entry%%=*}"); done
+  prefetch
+  mapfile -t tags < <(all_tags)
+  if [ "${changed_only}" = 1 ]; then
+    env_out="$(minikube -p "${profile}" docker-env)" || { echo "build-images.sh: 'minikube -p ${profile} docker-env' failed" >&2; exit 1; }
+    local differ=()
+    for tag in "${tags[@]}"; do
+      host="$(fingerprint "${tag}")"
+      node="$( eval "${env_out}"; [ -n "${DOCKER_HOST:-}" ] || exit 1; fingerprint "${tag}" )" || { echo "build-images.sh: docker-env did not set DOCKER_HOST" >&2; exit 1; }
+      [ "${host}" = "${node}" ] || differ+=("${tag}")
+    done
+    echo "== ${#differ[@]} of ${#tags[@]} images differ in ${profile}: ${differ[*]:-none} =="
+    [ "${#differ[@]}" -gt 0 ] || return 0
+    tags=("${differ[@]}")
+  fi
   echo "== loading ${#tags[@]} images into minikube profile ${profile} =="
   # Capture first so set -e aborts if docker-env fails.
   if ! env_out="$(minikube -p "${profile}" docker-env)"; then
@@ -105,5 +172,8 @@ case "${1:-}" in
   "") build ;;
   --load) [ -n "${2:-}" ] || { usage; exit 2; }; build; load "$2" ;;
   --load-only) [ -n "${2:-}" ] || { usage; exit 2; }; load "$2" ;;
+  --load-changed) [ -n "${2:-}" ] || { usage; exit 2; }; load "$2" 1 ;;
+  --prefetch) prefetch ;;
+  --list-images) all_tags ;;
   *) usage; exit 2 ;;
 esac

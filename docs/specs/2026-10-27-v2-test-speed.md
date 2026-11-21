@@ -295,7 +295,7 @@ sweep deletes every pod carrying `kubeclaw.io/e2e-probe-pod` regardless of proce
 - The `device_identity` 61 s limiter sleep (shared in-memory window; flaky to shorten) and the 1-per-minute audit limiter itself.
 - The `signed_webhook` 10 s settles.
 - A second cluster lane or per-lane namespaces.
-- A prober-interval knob for `capability_health`.
+- A prober-interval knob for `capability_health`. (Reversed by `docs/specs/2026-11-21-e2e-speed.md` D5 at the user's explicit request: `KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS`, test-only, 10 s in the e2e overlay.)
 - Moving the `docs_*` files into a workspace crate.
 
 ## 10. Docs

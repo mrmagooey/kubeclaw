@@ -6,7 +6,11 @@
 #   e2e/gate.sh [--dry-run] [--out DIR] [--resume DIR] --tier affected <base-ref>
 #   e2e/gate.sh [--dry-run] [--out DIR] [--resume DIR] --tier files <stem>...
 #
-# No-cluster files (e2e/gate/no-cluster.txt) run first with no probe and no load check; cluster files run one at a time in name order
+# No-cluster files (e2e/gate/no-cluster.txt) run in a BACKGROUND section concurrently with the cluster section (no probe, no load
+# check, no port-forward reaping: they never use a cluster, so they have nothing to reap and must not reap the cluster file's forwards).
+# The two sections never share a record file: the no-cluster one appends to ${OUT}/summary.nocluster.part and gate.sh merges it into
+# summary.txt after waiting for it (a leftover part from a SIGKILLed run is merged at the next start), so lines never interleave.
+# The background section is stopped (its process group TERMed, then KILLed after a 2 s grace) and its part merged on every exit path (incl. Ctrl-C/TERM). Cluster files run one at a time in name order
 # after a readiness probe (apiserver /readyz + broker and coordinator Available, up to 10 min; before the first one, a cluster
 # with no broker-signing-key Secret is seeded by examples/seed_signing_key.rs, see seed_if_unseeded) and ONE load sample (loadavg above
 # GATE_MAX_LOAD, default 16, polls every 30 s up to 20 min, then proceeds). A failed cluster file is classified NO_RESULT (no libtest
@@ -16,10 +20,28 @@
 # same selection and skips every file whose last summary line is ok or FLAKY_LOAD (survives a 2 h shell cap). --dry-run prints the
 # selection; its changed paths come from GATE_CHANGED_PATHS (newline separated) when set, else the diff of the working tree against
 # `git merge-base <base-ref> HEAD` (no rename detection) plus untracked files. The exit status is 0 only when every selected file is ok.
+# RETRIES RERUN ONLY WHAT FAILED. A retry (OUTAGE, or the FLAKY_LOAD retry) of a cluster file runs
+# `cargo test --test <stem> -- --test-threads=1 --exact <failed test>...` with the names from the `test <name> ... FAILED` lines of the
+# attempt's log. The whole file is rerun instead when (1) the stem is in e2e/gate/whole-file-retry.txt (files with a `zz_` teardown or
+# ordered tests: the owner files secret_backends and capability_user_credentials, every capability_* namespace teardown, ...; a drift
+# test pins that every file with a `fn zz_` is listed), (2) no names parse, or the number of parsed names differs from the `failed`
+# count of the `test result:` line (a panic or abort outside a test, a name that did not print), or (3) the partial rerun did not run
+# exactly the named tests (a renamed test: it would pass vacuously). COUNTS: a file's totals come from its final attempt, and a partial
+# attempt's record is MERGED: passed = (passed so far by earlier attempts that stay passed) + passed of the rerun, failed = the rerun's
+# failures, ignored = the whole-file attempt's ignored (a --exact filter hides ignored tests). The record carries `retry=partial`, so
+# gate/refresh-baseline.sh can add the earlier attempts' seconds back. Each attempt is still its own log: <stem>.<n>.log.
+# A test that depends on an earlier non-zz_ test of its file can fail when retried alone; that errs on the safe side (a false failure,
+# never a false pass), and the file's owner can list it in gate/whole-file-retry.txt.
 # Every kubectl call is pinned to the harness context (harness-lib.sh); this script never switches the current-context.
-# Port-forwards: the harness records every `kubectl port-forward` a test starts in port-forward.pids. One file runs at a time, so after each
-# file (and once before the first, and on every exit path incl. Ctrl-C/TERM) harness_stop_port_forwards reaps what is still recorded.
+# Port-forwards: the harness records every `kubectl port-forward` a test starts in port-forward.pids. One cluster file runs at a time, so after each
+# cluster file (and once before the first, and on every exit path incl. Ctrl-C/TERM) harness_stop_port_forwards reaps what is still recorded.
 # Concurrent ad-hoc e2e runs on the same uid and kube context are therefore UNSUPPORTED: the gate kills their recorded port-forwards.
+# SEVERAL GATES AT ONCE (sharding) are supported when each has its own KUBECLAW_E2E_PROFILE (cluster) and its own --out: the PID file
+# dir (harness-lib RUN_DIR), the kubectl context, the namespace and the default --out dir (named by profile and pid) are per profile,
+# and the reap kills only forwards whose command line carries its own --context. Two gates on ONE --out/--resume dir are refused
+# (flock on ${OUT}/.gate.lock). The load check is HOST-wide: N parallel gates see each other's load, so a shard wrapper must raise
+# GATE_MAX_LOAD (about N times the single-gate 16, or 0 to disable it and the FLAKY_LOAD classification); otherwise every gate waits up to
+# 20 min per cluster file (it never deadlocks: the wait is bounded) and failures are misread as load flakes.
 # --dry-run exits before anything runs and never reaps (harness-lib's dry_run/do_destructive would only print, too).
 # No `set -e` (unlike the sibling scripts) on purpose: a failing test file must not stop the run; every status is checked explicitly.
 set -uo pipefail
@@ -180,15 +202,60 @@ if [ -n "$RESUME" ]; then
   [ -d "$RESUME" ] || { echo "gate: --resume directory '$RESUME' does not exist" >&2; exit 2; }
   OUT="$RESUME"
 else
-  OUT="${OUT:-${TMPDIR:-/tmp}/kubeclaw-gate-$(date -u +%Y%m%dT%H%M%SZ)}"
+  OUT="${OUT:-${TMPDIR:-/tmp}/kubeclaw-gate-${PROFILE}-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
   mkdir -p "$OUT"
 fi
 touch "${OUT}/summary.txt"
+# One gate per output directory (a second one would race on summary.txt and the logs).
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"${OUT}/.gate.lock"
+  flock -n 9 || { echo "gate: another gate is already using ${OUT}" >&2; exit 2; }
+fi
+# The no-cluster section appends to its own part file; summary.txt is written by the main shell only (see merge_nc_part).
+NC_PART="${OUT}/summary.nocluster.part"
+REC_FILE="${OUT}/summary.txt"
+NC_PID=""
 # A subshell: harness_stop_port_forwards `exit`s on an unsafe run dir, which must not end the gate from inside a file's bookkeeping.
 reap_port_forwards() { ( harness_stop_port_forwards ) || true; }
-trap reap_port_forwards EXIT
+merge_nc_part() {
+  [ -s "$NC_PART" ] || { rm -f "$NC_PART"; return 0; }
+  if [ -s "${OUT}/summary.txt" ] && [ -n "$(tail -c1 "${OUT}/summary.txt")" ]; then echo >> "${OUT}/summary.txt"; fi
+  cat "$NC_PART" >> "${OUT}/summary.txt"
+  if [ -n "$(tail -c1 "$NC_PART")" ]; then echo >> "${OUT}/summary.txt"; fi
+  rm -f "$NC_PART"
+}
+# Every job (each cargo run, the no-cluster section) runs in its OWN process group (job control on around the spawn), so cleanup signals the
+# whole group at once -- no process-tree walk, no race with forks, and it works even when the group leader already died (a terminal Ctrl-C
+# reaches only the gate's own group, never the jobs). TERM, a short grace, then KILL for what ignores TERM. Idempotent.
+kill_group() {
+  [ -n "$1" ] || return 0
+  local n=0
+  kill -TERM -- "-$1" 2>/dev/null
+  while kill -0 -- "-$1" 2>/dev/null && [ "$n" -lt 20 ]; do sleep 0.1 9>&-; n=$((n + 1)); done
+  kill -KILL -- "-$1" 2>/dev/null
+  wait "$1" 2>/dev/null
+  return 0
+}
+CUR_PID=""; IN_NC=0
+# run_job LOGFILE CMD...: CMD in the script dir, in its own process group, stdout+stderr to LOGFILE, no stdin and NOT the lock fd (a
+# survivor must never hold the output-directory lock). The gate `wait`s on it, so INT/TERM act at once instead of after the file.
+# Sets JOB_RC. Inside the no-cluster section (already a group of its own) the job stays in that group.
+run_job() {
+  local f="$1"; shift
+  [ "$IN_NC" = 1 ] || set -m
+  ( cd "${SCRIPT_DIR}" && exec "$@" ) >"$f" 2>&1 </dev/null 9>&- &
+  CUR_PID=$!
+  [ "$IN_NC" = 1 ] || set +m
+  wait "$CUR_PID"; JOB_RC=$?
+  CUR_PID=""
+}
+# an interruptible sleep that never holds the lock fd
+nap() { sleep "$1" 9>&- & wait $!; }
+cleanup() { kill_group "$CUR_PID"; kill_group "$NC_PID"; NC_PID=""; merge_nc_part; reap_port_forwards; }
+trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+merge_nc_part   # a part left by a SIGKILLed earlier run of this directory
 reap_port_forwards
 echo "gate output: ${OUT}"
 print_selection
@@ -201,7 +268,7 @@ wait_ready() {
   local deadline=$((SECONDS + READY_TIMEOUT))
   until cluster_ready; do
     [ "$SECONDS" -ge "$deadline" ] && return 1
-    sleep "$READY_POLL"
+    nap "$READY_POLL"
   done
 }
 # On a cluster fresh from cluster-up.sh the broker-signing-key Secret does not exist yet (the first test binary seeds it), so the
@@ -218,7 +285,8 @@ seed_if_unseeded() {
   if err="$(kubectl -n "${NAMESPACE}" get secret broker-signing-key -o name 2>&1 >/dev/null)"; then return 0; fi
   case "$err" in *NotFound*) ;; *) return 0 ;; esac
   echo "gate: secret broker-signing-key not found (a fresh cluster): seeding it and bringing up broker + coordinator (log: ${OUT}/seed_signing_key.log)"
-  if ( cd "${SCRIPT_DIR}" && cargo run --example seed_signing_key ) >"${OUT}/seed_signing_key.log" 2>&1; then
+  run_job "${OUT}/seed_signing_key.log" cargo run --example seed_signing_key
+  if [ "$JOB_RC" -eq 0 ]; then
     echo "gate: seeded broker-signing-key"
   else
     echo "gate: seeding broker-signing-key failed (see ${OUT}/seed_signing_key.log); the readiness probe decides" >&2
@@ -230,7 +298,7 @@ wait_quiet() {
   local deadline=$((SECONDS + LOAD_TIMEOUT))
   while load_over "$(load1)"; do
     [ "$SECONDS" -ge "$deadline" ] && return 0
-    sleep "$LOAD_POLL"
+    nap "$LOAD_POLL"
   done
 }
 sum_results() {
@@ -239,17 +307,35 @@ sum_results() {
 }
 record() {
   # a torn tail (killed mid-write) must not glue onto the next record
-  if [ -s "${OUT}/summary.txt" ] && [ -n "$(tail -c1 "${OUT}/summary.txt")" ]; then echo >> "${OUT}/summary.txt"; fi
-  printf '%s %s attempt=%s secs=%s passed=%s failed=%s ignored=%s load_start=%s load_end=%s\n' "$@" >> "${OUT}/summary.txt"
-  tail -n1 "${OUT}/summary.txt"
+  # (REC_FILE is summary.txt, or the part file inside the background no-cluster section; the optional 10th argument is " retry=partial")
+  if [ -s "$REC_FILE" ] && [ -n "$(tail -c1 "$REC_FILE")" ]; then echo >> "$REC_FILE"; fi
+  printf '%s %s attempt=%s secs=%s passed=%s failed=%s ignored=%s load_start=%s load_end=%s%s\n' "$@" >> "$REC_FILE"
+  tail -n1 "$REC_FILE"
 }
+whole_file() { [ -f "${GATE_DIR}/whole-file-retry.txt" ] && list_file "${GATE_DIR}/whole-file-retry.txt" | grep -qxF -- "$1"; }
+# Failed test names of one libtest log, one per line, in order, unique (`test a::b ... FAILED`, `test c - should panic ... FAILED`).
+failed_names() { sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' "$1" | sed 's/ - should panic$//' | awk '!seen[$0]++'; }
 # Only complete records count (a torn last line makes its file re-run).
 VALID_LINE='NF >= 9 && $3 ~ /^attempt=/'
 last_status() { awk -v s="$1" "$VALID_LINE"' && $2 == s { st = $1 } END { print st }' "${OUT}/summary.txt"; }
 NOT_READY_HIT=0
 
+# Decide what the next attempt reruns; reads and sets run_stem's locals (bash dynamic scope): names, carry_p, carry_i. See the header.
+plan_retry() {
+  local parsed n
+  names=(); carry_p=0; carry_i=0
+  whole_file "$stem" && return 0
+  parsed="$(failed_names "$log")"
+  [ -n "$parsed" ] || return 0
+  n="$(grep -c . <<<"$parsed")"
+  [ "$n" -eq "$f" ] || return 0   # the log names fewer/more tests than the result line failed: an abort or an odd name
+  mapfile -t names <<<"$parsed"
+  carry_p=${counts%% *}; carry_i=${counts##* }
+}
+
 run_stem() {
   local stem="$1" kind="$2" attempt=0 flaky=0 n0 rc secs ls le counts log t0 status
+  local names=() pre=() carry_p=0 carry_i=0 tag="" p f i
   n0="$(grep -c " ${stem} " "${OUT}/summary.txt" || true)"
   while [ "$attempt" -lt "$MAX_ATTEMPTS" ]; do
     attempt=$((attempt + 1))
@@ -265,34 +351,57 @@ run_stem() {
     ls="$(load1)"
     log="${OUT}/${stem}.$((n0 + attempt)).log"
     t0=$SECONDS
-    ( cd "${SCRIPT_DIR}" && cargo test --test "$stem" -- --test-threads=1 ) >"$log" 2>&1
-    rc=$?
-    reap_port_forwards
+    # the background no-cluster files run niced with 2 build jobs: they must not add load that flakes the timing-sensitive cluster files
+    pre=(); [ "$kind" = cluster ] || pre=(env CARGO_BUILD_JOBS=2 nice -n 19)
+    if [ ${#names[@]} -gt 0 ]; then
+      tag=" retry=partial"
+      run_job "$log" "${pre[@]}" cargo test --test "$stem" -- --test-threads=1 --exact "${names[@]}"
+    else
+      tag=""
+      run_job "$log" "${pre[@]}" cargo test --test "$stem" -- --test-threads=1
+    fi
+    rc=$JOB_RC
+    # only a cluster file's forwards exist; the background no-cluster section must not reap the cluster file's
+    [ "$kind" != cluster ] || reap_port_forwards
     secs=$((SECONDS - t0)); le="$(load1)"; counts="$(sum_results "$log")"
+    read -r p f i <<<"$counts"
+    if [ -n "$tag" ]; then
+      if [ $((p + f)) -ne ${#names[@]} ]; then
+        # the filter did not select exactly the named tests (renamed or duplicated): nothing proven, rerun the whole file
+        echo "gate: ${stem}: partial rerun ran $((p + f)) tests for ${#names[@]} names; rerunning the whole file" >&2
+        # an explicit record, so the cause is visible in summary.txt; the next attempt reruns the whole file
+        record REAL_FAIL "$stem" "$((n0 + attempt))" "$secs" "$p" "$f" "$i" "$ls" "$le" " retry=partial-count-mismatch"
+        names=(); carry_p=0; carry_i=0
+        continue
+      fi
+      counts="$((p + carry_p)) ${f} ${carry_i}"   # earlier attempts' passes stay passed; --exact hides the ignored ones
+    fi
     if [ "$rc" -eq 0 ]; then
       status=ok; [ "$flaky" -eq 1 ] && status=FLAKY_LOAD
       # shellcheck disable=SC2086
-      record "$status" "$stem" "$((n0 + attempt))" "$secs" $counts "$ls" "$le"
+      record "$status" "$stem" "$((n0 + attempt))" "$secs" $counts "$ls" "$le" "$tag"
       return
     fi
     if ! grep -q '^test result:' "$log"; then
       # cargo never produced a libtest result: build failure or missing tool. Not retried, not a test verdict.
-      record NO_RESULT "$stem" "$((n0 + attempt))" "$secs" 0 0 0 "$ls" "$le"
+      record NO_RESULT "$stem" "$((n0 + attempt))" "$secs" 0 0 0 "$ls" "$le" "$tag"
       return
     fi
     if [ "$kind" = cluster ] && ! cluster_ready; then
       # shellcheck disable=SC2086
-      record OUTAGE "$stem" "$((n0 + attempt))" "$secs" $counts "$ls" "$le"
+      record OUTAGE "$stem" "$((n0 + attempt))" "$secs" $counts "$ls" "$le" "$tag"
+      plan_retry
       continue
     fi
     if [ "$kind" = cluster ] && load_over "$le" && [ "$flaky" -eq 0 ]; then
       flaky=1
       # shellcheck disable=SC2086
-      record REAL_FAIL "$stem" "$((n0 + attempt))" "$secs" $counts "$ls" "$le"
+      record REAL_FAIL "$stem" "$((n0 + attempt))" "$secs" $counts "$ls" "$le" "$tag"
+      plan_retry
       continue
     fi
     # shellcheck disable=SC2086
-    record REAL_FAIL "$stem" "$((n0 + attempt))" "$secs" $counts "$ls" "$le"
+    record REAL_FAIL "$stem" "$((n0 + attempt))" "$secs" $counts "$ls" "$le" "$tag"
     return
   done
 }
@@ -313,8 +422,16 @@ run_section() {
 }
 
 START=$SECONDS
-run_section nocluster "$SEL_NO"
+if [ -n "$SEL_NO" ]; then
+  # Concurrent with the cluster section. Own record file; no reaping; killed or waited on by cleanup/below.
+  set -m
+  ( set +m; IN_NC=1; trap - EXIT TERM; REC_FILE="$NC_PART"; run_section nocluster "$SEL_NO" ) 9>&- </dev/null &
+  NC_PID=$!
+  set +m
+fi
 run_section cluster "$SEL_CLUSTER"
+if [ -n "$NC_PID" ]; then wait "$NC_PID" 2>/dev/null; NC_PID=""; fi
+merge_nc_part
 
 # ---------- totals ----------
 SELECTED="$(printf '%s\n%s\n' "$SEL_NO" "$SEL_CLUSTER" | grep -v '^$' | sort -u)"

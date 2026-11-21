@@ -6,6 +6,9 @@ All notable changes to the KubeClaw channel contract (`kubeclaw-proto`) and conf
 
 ## [Unreleased]
 
+### Added
+- Test-only coordinator knobs for the e2e harness (`docs/specs/2026-11-21-e2e-speed.md`): `KUBECLAW_HOOK_NOTICE_TICK_SECS` (default 10, `1..=60`), `KUBECLAW_TASK_EVENT_TICK_SECS` (default 5, `1..=60`) and `KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS` (default 30, `1..=300`). Defaults are unchanged; only the e2e overlay sets them (2, 2 and 10). Not for production. No change to `kubeclaw-proto` or the conformance harnesses.
+
 ## [0.1.0] - 2026-10-15
 
 First tagged release. One repo-wide tag covers the proto and the harness built from the same commit.
