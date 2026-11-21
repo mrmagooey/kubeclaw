@@ -8,6 +8,8 @@
 # stem absent from the summary). If that attempt was a partial retry (retry=partial, see gate.sh) its secs cover only the rerun, so the
 # seconds of the attempts since the last whole-file attempt are added: the baseline is what the whole file costs. Stems that have no
 # line yet are added. Torn summary lines (fewer than 9 fields) are ignored. Run it on a CLEAN full run only; it does not check that.
+# And only on a SERIAL one (gate.sh alone, not e2e/gate-shards.sh's merged summary.txt): sharded per-file seconds are inflated
+# by the other shards' load and would skew gate-shards' LPT plans.
 # BASELINE_FILE overrides the target (tests).
 set -uo pipefail
 export LC_ALL=C
