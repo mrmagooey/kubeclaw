@@ -419,6 +419,7 @@ case "$step" in
   slow) echo "start $stem" >> "$SHIM_LOG"; sleep "${SHIM_SLOW:-2}" & sp=$!; echo $sp >> "$SHIM_DIR/sleepers"; wait $sp
      if [ -e "$SHIM_DIR/planted.$stem" ]; then p=$(cat "$SHIM_DIR/planted.$stem"); if [ -n "$(tr -d '\0' < /proc/$p/cmdline 2>/dev/null)" ]; then echo "own-forward-alive $stem" >> "$SHIM_LOG"; else echo "own-forward-dead $stem" >> "$SHIM_LOG"; fi; fi
      echo "end $stem" >> "$SHIM_LOG"; echo "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured"; exit 0 ;;
+  slow-ignore-int) echo "start $stem" >> "$SHIM_LOG"; bash -c 'trap "" INT TERM; sleep 30 & echo $! >> "$SHIM_DIR/sleepers"; wait'; echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured"; exit 0 ;;
   fail-plain) echo "assertion failed: x"; echo "test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured"; exit 101 ;;
   fail-plain-highload) echo "20.00 20 20 1" > "$GATE_LOADAVG_FILE"; echo "assertion failed: y"; echo "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured"; exit 101 ;;
   *) echo "1.00 1 1 1" > "$GATE_LOADAVG_FILE"
@@ -464,7 +465,7 @@ exit 0
         std::fs::create_dir_all(&bin).unwrap();
         for tool in [
             "bash", "grep", "awk", "sort", "comm", "cut", "sed", "date", "mkdir", "touch", "cat", "tail", "head", "wc", "basename", "dirname", "git", "tr",
-            "uniq", "sleep", "rm",
+            "uniq", "sleep", "rm", "nice", "env",
         ] {
             let real = std::env::var("PATH").unwrap().split(':').map(|d| Path::new(d).join(tool)).find(|p| p.exists()).unwrap();
             let _ = std::os::unix::fs::symlink(real, bin.join(tool));
@@ -500,6 +501,8 @@ exit 0
             .env("GATE_LOADAVG_FILE", self.dir.join("loadavg"))
             .env_remove("KUBECLAW_E2E_PROFILE")
             .env("TMPDIR", &self.dir)
+            // never the real gates' directory: harness-lib would otherwise take XDG_RUNTIME_DIR and reap their forwards
+            .env("KUBECLAW_E2E_RUN_DIR", self.dir.join("rundir"))
             .envs(envs.iter().copied());
         cmd
     }
@@ -930,7 +933,7 @@ fn a_partial_rerun_that_selects_other_than_the_named_tests_is_not_trusted() {
     assert_eq!(calls.len(), 3, "{calls:?}");
     assert!(calls[1].contains("--exact") && !calls[2].contains("--exact"), "{calls:?}");
     let (_, lines) = summary_of(&out);
-    assert_eq!(statuses(&lines, "turn"), ["REAL_FAIL", "FLAKY_LOAD"], "{lines:?}");
+    assert_eq!(statuses(&lines, "turn"), ["REAL_FAIL", "REAL_FAIL", "FLAKY_LOAD"], "{lines:?}");
     assert!(last_record(&lines, "turn").contains("passed=3 failed=0 ignored=1"), "{lines:?}");
 }
 
@@ -1135,4 +1138,44 @@ torn epsilon attempt=1 secs=3
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     let got = std::fs::read_to_string(&base).unwrap();
     assert_eq!(got, "500.00 gamma 5\n300.00 delta 3\n100.00 alpha 5\n60.00 beta 3\n60.00 part 4\n7.00 newone 2\n");
+}
+
+#[test]
+fn ctrl_c_to_the_gate_group_leaves_no_survivor_and_the_directory_can_be_resumed() {
+    use std::os::unix::process::CommandExt;
+    let s = Shim::new();
+    s.plan("turn", &["slow-ignore-int"]);
+    s.plan("kube_context_pin", &["slow-ignore-int"]);
+    let od = s.dir.join("ctrlc-out");
+    let mut cmd = s.command(&["--out", od.to_str().unwrap()], &["--tier", "files", "turn", "kube_context_pin"], &[], None, false);
+    // its own process group, so signalling -pgid is what a terminal's Ctrl-C does (the gate's jobs are in groups of their own)
+    let mut child = cmd.process_group(0).stdout(std::process::Stdio::null()).spawn().unwrap();
+    for _ in 0..100 {
+        let l = s.log();
+        if l.contains("start turn") && l.contains("start kube_context_pin") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(s.log().contains("start turn") && s.log().contains("start kube_context_pin"), "{}", s.log());
+    unsafe { libc_kill(-(child.id() as i32), 2) };
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    let sleepers: Vec<u32> = std::fs::read_to_string(s.dir.join("sleepers")).unwrap().lines().map(|l| l.trim().parse().unwrap()).collect();
+    assert_eq!(sleepers.len(), 2);
+    for p in sleepers {
+        assert!(wait_dead(p), "grandchild {p} that ignores INT and TERM survived");
+    }
+    // nothing holds the lock, so the same directory resumes
+    let out = s.run(&["--resume", od.to_str().unwrap()], &["--tier", "files", "turn", "kube_context_pin"]);
+    assert_eq!(out.status.code(), Some(0), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn a_partial_rerun_with_the_wrong_count_leaves_an_explicit_record() {
+    let s = Shim::new();
+    std::fs::write(s.dir.join("exact-runs-none"), "").unwrap();
+    s.plan("turn", &["fail-named-highload", "pass"]);
+    let out = s.run(&[], &["--tier", "files", "turn"]);
+    let (_, lines) = summary_of(&out);
+    assert!(lines.iter().any(|l| l.contains("retry=partial-count-mismatch") && l.starts_with("REAL_FAIL turn ")), "{lines:?}");
 }

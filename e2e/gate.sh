@@ -10,7 +10,7 @@
 # check, no port-forward reaping: they never use a cluster, so they have nothing to reap and must not reap the cluster file's forwards).
 # The two sections never share a record file: the no-cluster one appends to ${OUT}/summary.nocluster.part and gate.sh merges it into
 # summary.txt after waiting for it (a leftover part from a SIGKILLed run is merged at the next start), so lines never interleave.
-# The background section is stopped (process tree TERMed) and its part merged on every exit path (incl. Ctrl-C/TERM). Cluster files run one at a time in name order
+# The background section is stopped (its process group TERMed, then KILLed after a 2 s grace) and its part merged on every exit path (incl. Ctrl-C/TERM). Cluster files run one at a time in name order
 # after a readiness probe (apiserver /readyz + broker and coordinator Available, up to 10 min; before the first one, a cluster
 # with no broker-signing-key Secret is seeded by examples/seed_signing_key.rs, see seed_if_unseeded) and ONE load sample (loadavg above
 # GATE_MAX_LOAD, default 16, polls every 30 s up to 20 min, then proceeds). A failed cluster file is classified NO_RESULT (no libtest
@@ -30,6 +30,8 @@
 # attempt's record is MERGED: passed = (passed so far by earlier attempts that stay passed) + passed of the rerun, failed = the rerun's
 # failures, ignored = the whole-file attempt's ignored (a --exact filter hides ignored tests). The record carries `retry=partial`, so
 # gate/refresh-baseline.sh can add the earlier attempts' seconds back. Each attempt is still its own log: <stem>.<n>.log.
+# A test that depends on an earlier non-zz_ test of its file can fail when retried alone; that errs on the safe side (a false failure,
+# never a false pass), and the file's owner can list it in gate/whole-file-retry.txt.
 # Every kubectl call is pinned to the harness context (harness-lib.sh); this script never switches the current-context.
 # Port-forwards: the harness records every `kubectl port-forward` a test starts in port-forward.pids. One cluster file runs at a time, so after each
 # cluster file (and once before the first, and on every exit path incl. Ctrl-C/TERM) harness_stop_port_forwards reaps what is still recorded.
@@ -222,22 +224,34 @@ merge_nc_part() {
   if [ -n "$(tail -c1 "$NC_PART")" ]; then echo >> "${OUT}/summary.txt"; fi
   rm -f "$NC_PART"
 }
-descendants() { local c; for c in $(pgrep -P "$1" 2>/dev/null); do descendants "$c"; echo "$c"; done; }
-# Stop a background job and everything it started (a subshell with a cargo child). Idempotent.
-kill_tree() {
+# Every job (each cargo run, the no-cluster section) runs in its OWN process group (job control on around the spawn), so cleanup signals the
+# whole group at once -- no process-tree walk, no race with forks, and it works even when the group leader already died (a terminal Ctrl-C
+# reaches only the gate's own group, never the jobs). TERM, a short grace, then KILL for what ignores TERM. Idempotent.
+kill_group() {
   [ -n "$1" ] || return 0
-  if kill -0 "$1" 2>/dev/null; then
-    kill -STOP "$1" 2>/dev/null   # freeze it so it spawns nothing while the tree is collected
-    # shellcheck disable=SC2046
-    kill -TERM "$1" $(descendants "$1") 2>/dev/null
-    kill -CONT "$1" 2>/dev/null
-  fi
+  local n=0
+  kill -TERM -- "-$1" 2>/dev/null
+  while kill -0 -- "-$1" 2>/dev/null && [ "$n" -lt 20 ]; do sleep 0.1 9>&-; n=$((n + 1)); done
+  kill -KILL -- "-$1" 2>/dev/null
   wait "$1" 2>/dev/null
   return 0
 }
-# Every cargo run is a background job we `wait` on, so INT/TERM act at once instead of after the (up to 12 min) file.
-CUR_PID=""
-cleanup() { kill_tree "$CUR_PID"; kill_tree "$NC_PID"; NC_PID=""; merge_nc_part; reap_port_forwards; }
+CUR_PID=""; IN_NC=0
+# run_job LOGFILE CMD...: CMD in the script dir, in its own process group, stdout+stderr to LOGFILE, no stdin and NOT the lock fd (a
+# survivor must never hold the output-directory lock). The gate `wait`s on it, so INT/TERM act at once instead of after the file.
+# Sets JOB_RC. Inside the no-cluster section (already a group of its own) the job stays in that group.
+run_job() {
+  local f="$1"; shift
+  [ "$IN_NC" = 1 ] || set -m
+  ( cd "${SCRIPT_DIR}" && exec "$@" ) >"$f" 2>&1 </dev/null 9>&- &
+  CUR_PID=$!
+  [ "$IN_NC" = 1 ] || set +m
+  wait "$CUR_PID"; JOB_RC=$?
+  CUR_PID=""
+}
+# an interruptible sleep that never holds the lock fd
+nap() { sleep "$1" 9>&- & wait $!; }
+cleanup() { kill_group "$CUR_PID"; kill_group "$NC_PID"; NC_PID=""; merge_nc_part; reap_port_forwards; }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -254,7 +268,7 @@ wait_ready() {
   local deadline=$((SECONDS + READY_TIMEOUT))
   until cluster_ready; do
     [ "$SECONDS" -ge "$deadline" ] && return 1
-    sleep "$READY_POLL"
+    nap "$READY_POLL"
   done
 }
 # On a cluster fresh from cluster-up.sh the broker-signing-key Secret does not exist yet (the first test binary seeds it), so the
@@ -271,7 +285,8 @@ seed_if_unseeded() {
   if err="$(kubectl -n "${NAMESPACE}" get secret broker-signing-key -o name 2>&1 >/dev/null)"; then return 0; fi
   case "$err" in *NotFound*) ;; *) return 0 ;; esac
   echo "gate: secret broker-signing-key not found (a fresh cluster): seeding it and bringing up broker + coordinator (log: ${OUT}/seed_signing_key.log)"
-  if ( cd "${SCRIPT_DIR}" && cargo run --example seed_signing_key ) >"${OUT}/seed_signing_key.log" 2>&1; then
+  run_job "${OUT}/seed_signing_key.log" cargo run --example seed_signing_key
+  if [ "$JOB_RC" -eq 0 ]; then
     echo "gate: seeded broker-signing-key"
   else
     echo "gate: seeding broker-signing-key failed (see ${OUT}/seed_signing_key.log); the readiness probe decides" >&2
@@ -283,7 +298,7 @@ wait_quiet() {
   local deadline=$((SECONDS + LOAD_TIMEOUT))
   while load_over "$(load1)"; do
     [ "$SECONDS" -ge "$deadline" ] && return 0
-    sleep "$LOAD_POLL"
+    nap "$LOAD_POLL"
   done
 }
 sum_results() {
@@ -320,7 +335,7 @@ plan_retry() {
 
 run_stem() {
   local stem="$1" kind="$2" attempt=0 flaky=0 n0 rc secs ls le counts log t0 status
-  local names=() carry_p=0 carry_i=0 tag="" p f i
+  local names=() pre=() carry_p=0 carry_i=0 tag="" p f i
   n0="$(grep -c " ${stem} " "${OUT}/summary.txt" || true)"
   while [ "$attempt" -lt "$MAX_ATTEMPTS" ]; do
     attempt=$((attempt + 1))
@@ -336,17 +351,16 @@ run_stem() {
     ls="$(load1)"
     log="${OUT}/${stem}.$((n0 + attempt)).log"
     t0=$SECONDS
+    # the background no-cluster files run niced with 2 build jobs: they must not add load that flakes the timing-sensitive cluster files
+    pre=(); [ "$kind" = cluster ] || pre=(env CARGO_BUILD_JOBS=2 nice -n 19)
     if [ ${#names[@]} -gt 0 ]; then
       tag=" retry=partial"
-      ( cd "${SCRIPT_DIR}" && cargo test --test "$stem" -- --test-threads=1 --exact "${names[@]}" ) >"$log" 2>&1 &
+      run_job "$log" "${pre[@]}" cargo test --test "$stem" -- --test-threads=1 --exact "${names[@]}"
     else
       tag=""
-      ( cd "${SCRIPT_DIR}" && cargo test --test "$stem" -- --test-threads=1 ) >"$log" 2>&1 &
+      run_job "$log" "${pre[@]}" cargo test --test "$stem" -- --test-threads=1
     fi
-    CUR_PID=$!
-    wait "$CUR_PID"
-    rc=$?
-    CUR_PID=""
+    rc=$JOB_RC
     # only a cluster file's forwards exist; the background no-cluster section must not reap the cluster file's
     [ "$kind" != cluster ] || reap_port_forwards
     secs=$((SECONDS - t0)); le="$(load1)"; counts="$(sum_results "$log")"
@@ -355,6 +369,8 @@ run_stem() {
       if [ $((p + f)) -ne ${#names[@]} ]; then
         # the filter did not select exactly the named tests (renamed or duplicated): nothing proven, rerun the whole file
         echo "gate: ${stem}: partial rerun ran $((p + f)) tests for ${#names[@]} names; rerunning the whole file" >&2
+        # an explicit record, so the cause is visible in summary.txt; the next attempt reruns the whole file
+        record REAL_FAIL "$stem" "$((n0 + attempt))" "$secs" "$p" "$f" "$i" "$ls" "$le" " retry=partial-count-mismatch"
         names=(); carry_p=0; carry_i=0
         continue
       fi
@@ -408,8 +424,10 @@ run_section() {
 START=$SECONDS
 if [ -n "$SEL_NO" ]; then
   # Concurrent with the cluster section. Own record file; no reaping; killed or waited on by cleanup/below.
-  ( trap - EXIT TERM; REC_FILE="$NC_PART"; run_section nocluster "$SEL_NO" ) &
+  set -m
+  ( set +m; IN_NC=1; trap - EXIT TERM; REC_FILE="$NC_PART"; run_section nocluster "$SEL_NO" ) 9>&- </dev/null &
   NC_PID=$!
+  set +m
 fi
 run_section cluster "$SEL_CLUSTER"
 if [ -n "$NC_PID" ]; then wait "$NC_PID" 2>/dev/null; NC_PID=""; fi
