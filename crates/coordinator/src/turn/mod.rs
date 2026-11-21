@@ -711,10 +711,10 @@ async fn persist_synthetic_error_results(
     deps: &TurnDeps,
     ctx: &TurnContext,
     ctxw: &mut LoadedContext,
-    remaining: &[(String, String, serde_json::Value)],
+    remaining: &[ModelCall],
     interrupted: &std::collections::HashSet<String>,
 ) {
-    for (rem_id, _, _) in remaining {
+    for ModelCall { id: rem_id, .. } in remaining {
         let text = if interrupted.contains(rem_id) { TOOL_CALL_BATCH_INTERRUPTED_MESSAGE } else { TOOL_CALL_FAILED_MESSAGE };
         let synthetic_content = serde_json::json!([tool_result_block(rem_id, text, true)]);
         match append_message(
@@ -1036,7 +1036,17 @@ fn resolved_frame(v: &approval::ApprovalView) -> kubeclaw_proto::channel::Approv
     }
 }
 
-/// One call of a model reply's batch, borrowed from `tool_calls` (`(tool_use_id, name, arguments)`).
+/// One tool call of a model reply, as collected from the provider stream.
+#[derive(Clone, Debug)]
+pub(crate) struct ModelCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: serde_json::Value,
+    /// The model's stated reason (sanitized, capped), taken out of `arguments` at collection. Untrusted display/audit text only.
+    pub rationale: Option<String>,
+}
+
+/// One call of a model reply's batch, borrowed from `tool_calls`.
 #[derive(Clone, Copy)]
 struct CallRef<'a> {
     idx: usize,
@@ -1046,8 +1056,8 @@ struct CallRef<'a> {
 }
 
 impl<'a> CallRef<'a> {
-    fn of(calls: &'a [(String, String, serde_json::Value)], idx: usize) -> Self {
-        let (id, name, arguments) = &calls[idx];
+    fn of(calls: &'a [ModelCall], idx: usize) -> Self {
+        let ModelCall { id, name, arguments, .. } = &calls[idx];
         CallRef { idx, id, name, arguments }
     }
 }
@@ -1988,7 +1998,7 @@ fn record_failed_call(env: CallEnv<'_>, name: &str, duration_ms: u64) {
 /// Takes one finished call through the post phase, or turns its failure into `(index, error)` for `end_batch_on_failure`.
 async fn settle(
     env: CallEnv<'_>,
-    calls: &[(String, String, serde_json::Value)],
+    calls: &[ModelCall],
     done: CallDone,
     ctxw: &mut LoadedContext,
     rich: &mut rich::TurnRichState,
@@ -2000,7 +2010,7 @@ async fn settle(
             post_call(env, call, executed, ctxw, rich, images_enabled).await.map_err(|e| (call.idx, e))
         }
         CallDone::Failed { idx, error, duration_ms } => {
-            record_failed_call(env, &calls[idx].1, duration_ms);
+            record_failed_call(env, &calls[idx].name, duration_ms);
             Err((idx, error))
         }
         CallDone::Skipped { idx } => Err((idx, anyhow::anyhow!("tool call {idx} was skipped although no earlier call failed"))),
@@ -2012,7 +2022,7 @@ async fn settle(
 /// post phase's `&mut rich` do not conflict.
 async fn drive_serial_segment(
     env: CallEnv<'_>,
-    calls: &[(String, String, serde_json::Value)],
+    calls: &[ModelCall],
     range: std::ops::Range<usize>,
     dispatched: &[std::sync::atomic::AtomicBool],
     ctxw: &mut LoadedContext,
@@ -2033,7 +2043,7 @@ async fn drive_serial_segment(
 fn admit_stage<'a>(
     env: CallEnv<'a>,
     failed: &'a std::sync::atomic::AtomicBool,
-    calls: &'a [(String, String, serde_json::Value)],
+    calls: &'a [ModelCall],
     idx: usize,
 ) -> futures::future::BoxFuture<'a, Prepared<'a>> {
     Box::pin(admit_call(env, failed, CallRef::of(calls, idx)))
@@ -2061,7 +2071,7 @@ fn execute_stage<'a>(
 #[allow(clippy::too_many_arguments)]
 async fn drive_parallel_segment(
     env: CallEnv<'_>,
-    calls: &[(String, String, serde_json::Value)],
+    calls: &[ModelCall],
     range: std::ops::Range<usize>,
     concurrency: usize,
     dispatched: &[std::sync::atomic::AtomicBool],
@@ -2112,12 +2122,12 @@ async fn drive_parallel_segment(
 async fn end_batch_on_failure(
     env: CallEnv<'_>,
     ctxw: &mut LoadedContext,
-    calls: &[(String, String, serde_json::Value)],
+    calls: &[ModelCall],
     failing: usize,
     error: anyhow::Error,
     dispatched: &[std::sync::atomic::AtomicBool],
 ) -> anyhow::Error {
-    let (id, name, _) = &calls[failing];
+    let ModelCall { id, name, .. } = &calls[failing];
     // Siblings AFTER the failing call that were dispatched get the "interrupted" text; the failing call itself, a call that never started
     // and every call of a later segment get the "failed" text. The notices of this batch above the failing position are dropped, matching
     // the interrupted results (earlier batches, the delivery path and `on_turn_post` are untouched).
@@ -2126,7 +2136,7 @@ async fn end_batch_on_failure(
         .enumerate()
         .skip(failing + 1)
         .filter(|(i, _)| dispatched[*i].load(std::sync::atomic::Ordering::SeqCst))
-        .map(|(_, (sid, _, _))| sid.clone())
+        .map(|(_, c)| c.id.clone())
         .collect();
     env.trail.drop_notices_after(env.batch, u32::try_from(failing).unwrap_or(u32::MAX));
     // Follow-up #18: the assistant row is already persisted with a `tool_use` block for every id in `calls`. Left bare, this id and
@@ -3207,7 +3217,7 @@ async fn run_turn_body(
         let mut call_usage = metrics::CallUsage::new(&trail.metrics);
 
         let mut turn_text = String::new();
-        let mut tool_calls: Vec<(String, String, serde_json::Value)> = Vec::new();
+        let mut tool_calls: Vec<ModelCall> = Vec::new();
         // The provider's own count of this call's prompt size (spec §7 step
         // 4) -- `None` if the provider sent no `Usage` event (a malformed
         // usage block, per T2), in which case `append_message` below stores
@@ -3228,7 +3238,7 @@ async fn run_turn_body(
                     name,
                     arguments,
                 } => {
-                    tool_calls.push((id, name, arguments));
+                    tool_calls.push(ModelCall { id, name, arguments, rationale: None });
                 }
                 StreamEvent::End { stop_reason: reason } => {
                     stop_reason = Some(reason);
@@ -3277,7 +3287,7 @@ async fn run_turn_body(
         if !turn_text.is_empty() {
             assistant_blocks.push(serde_json::json!({"type": "text", "text": turn_text}));
         }
-        for (id, name, args) in &tool_calls {
+        for ModelCall { id, name, arguments: args, .. } in &tool_calls {
             assistant_blocks.push(
                 serde_json::json!({"type": "tool_use", "id": id, "name": name, "input": args}),
             );
@@ -3359,7 +3369,7 @@ async fn run_turn_body(
             tool_calls.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
         let concurrency = deps.turn_control.tool_concurrency();
         let eligible = if concurrency > 1 {
-            schedule::eligibility(deps.jobs.as_ref(), &visible, tool_calls.iter().map(|(_, name, _)| name.as_str()))
+            schedule::eligibility(deps.jobs.as_ref(), &visible, tool_calls.iter().map(|c| c.name.as_str()))
         } else {
             vec![false; tool_calls.len()]
         };
