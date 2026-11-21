@@ -810,12 +810,13 @@ fn refresh_refuses_a_foreign_namespace_and_a_missing_fixture() {
 fn refresh_dry_run_checks_then_prints_the_plan_and_never_deletes() {
     for (env, extra) in [
         (vec![("SHIM_CONTAINERS", FIXTURES_RUNNING)], None),
-        // a fixture-less shard has no fixtures to check
+        // a fixture-less shard has no fixtures to check (its CA dir is set below)
         (vec![("KUBECLAW_E2E_HOST_FIXTURES", "0")], None),
         (vec![("SHIM_CONTAINERS", FIXTURES_RUNNING), ("KUBECLAW_E2E_PROFILE", "kc-other"), ("SHIM_PROFILE", "kc-other")], Some("--reset-db")),
     ] {
         let sb = Sandbox::new();
-        let mut all: Vec<(&str, &str)> = vec![("KUBECLAW_E2E_DRY_RUN", "1")];
+        let ca = with_ca(&sb);
+        let mut all: Vec<(&str, &str)> = vec![("KUBECLAW_E2E_DRY_RUN", "1"), ("KUBECLAW_E2E_ACME_TLS_DIR", &ca)];
         all.extend(env.iter().copied());
         let args: Vec<&str> = extra.into_iter().collect();
         let out = sb.run_args("cluster-refresh.sh", &args, &all);
@@ -921,13 +922,13 @@ fn the_shard_plan_is_lpt_from_shard_one_s_pinned_load_with_the_median_for_unknow
     args.extend(stems);
     let out = shards_cmd(&sb, &args, &[("GATE_SHARDS_BASELINE", baseline.to_str().unwrap())]);
     assert!(out.status.success(), "{}", stderr(&out));
-    // Fixed on shard 1: tunnel (pinned) 30 + harness_decisions (no-cluster) 5 = 35. turn_control has no baseline: the median
-    // of {5,30,50,60,80,90,100} is 60, and it sorts after egress (60) by name. LPT then: turn->2, capability->3, registry->1,
-    // egress->3, turn_control->2, user_disable->1.
-    let want = "== shard 1 kc-a predicted=165s files=4\nnocluster harness_decisions\ncluster tunnel\ncluster registry\ncluster user_disable\n\
+    // Fixed on shard 1: tunnel (pinned) 30; harness_decisions (no-cluster) adds nothing, gate.sh runs it concurrently.
+    // turn_control has no baseline: the median of {5,30,50,60,80,90,100} is 60, and it sorts after egress (60) by name.
+    // LPT then: turn->2, capability->3, registry->1, egress->3, turn_control->2, user_disable->1.
+    let want = "== shard 1 kc-a predicted=160s files=4\nnocluster harness_decisions\ncluster tunnel\ncluster registry\ncluster user_disable\n\
                 == shard 2 kc-a-2 predicted=160s files=2\ncluster turn\ncluster turn_control\n\
                 == shard 3 kc-a-3 predicted=150s files=2\ncluster capability\ncluster egress\n\
-                predicted makespan 165s (serial 475s)\n";
+                predicted makespan 160s (serial 470s)\n";
     assert_eq!(stdout(&out), want);
     // Nothing ran: no cargo, no cluster client.
     assert!(!sb.dir.join("shim.log").exists() || !sb.log().contains("cargo"), "{}", sb.log());
@@ -935,12 +936,16 @@ fn the_shard_plan_is_lpt_from_shard_one_s_pinned_load_with_the_median_for_unknow
     // --shards and GATE_SHARD_PROFILES
     let mut args2 = vec!["--shards", "2", "--dry-run", "--tier", "files"];
     args2.extend(stems);
-    let out = shards_cmd(&sb, &args2, &[("GATE_SHARDS_BASELINE", baseline.to_str().unwrap()), ("GATE_SHARD_PROFILES", "fx sh")]);
+    let out = shards_cmd(
+        &sb,
+        &args2,
+        &[("GATE_SHARDS_BASELINE", baseline.to_str().unwrap()), ("GATE_SHARD_PROFILES", "fx sh"), ("KUBECLAW_E2E_PROFILE", "fx")],
+    );
     assert!(out.status.success(), "{}", stderr(&out));
     let (shards, makespan) = parse_shard_plan(&stdout(&out));
     assert_eq!(shards.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), ["fx", "sh"]);
     assert_eq!(makespan, shards.iter().map(|s| s.1).max().unwrap());
-    let out = shards_cmd(&sb, &args2, &[("GATE_SHARD_PROFILES", "only-one")]);
+    let out = shards_cmd(&sb, &args2, &[("GATE_SHARD_PROFILES", "only-one"), ("KUBECLAW_E2E_PROFILE", "only-one")]);
     assert!(!out.status.success() && stderr(&out).contains("names 1 profiles for --shards 2"), "{}", stderr(&out));
     let out = shards_cmd(&sb, &["--shards", "0", "--dry-run", "--tier", "smoke"], &[]);
     assert!(!out.status.success());
@@ -1366,4 +1371,287 @@ fn shards_up_plans_each_secondary_shard_fixture_less_on_its_own_subnet_and_never
             assert!(!l.starts_with("kubectl --context kc-a "), "{mode:?}: touched the fixture profile: {l}");
         }
     }
+}
+
+// ---------- cluster-refresh.sh against a stateful fake cluster (no dry run) ----------
+
+/// kubectl/minikube/docker shims that keep a tiny cluster in files under $RS: the refresh-state ConfigMap, the Deployment
+/// table, per-Deployment pod image IDs, ConfigMap/Secret resourceVersions before and after the overlay apply, and the
+/// node's image IDs and fingerprints. Everything a refresh does is logged to $SHIM_LOG.
+const REFRESH_SHIM: &str = r#"#!/bin/bash
+name="$(basename "$0")"
+echo "$name $*" >> "$SHIM_LOG"
+case "$name" in
+  minikube)
+    case "$*" in
+      "profile list"*) echo "{\"valid\":[{\"Name\":\"$RS_PROFILE\"}]}" ;;
+      *docker-env) echo "export DOCKER_HOST=tcp://node:2376" ;;
+      *) echo "UNEXPECTED $name $*" >> "$SHIM_LOG"; exit 99 ;;
+    esac ;;
+  docker)
+    [ -n "$DOCKER_HOST" ] && side=node || side=host
+    case "$1 $2" in
+      "buildx version"|"build "*|"save "*|"load"*|"tag "*|"push "*|"pull "*) cat >/dev/null 2>&1 <&- ; exit 0 ;;
+      "network inspect") exit 1 ;;
+      "image inspect")
+        for last; do :; done
+        case "$*" in
+          *"{{.Id}}"*) v="$(grep -m1 "^$side $last " "$RS/ids" | cut -d' ' -f3)"; [ -n "$v" ] && echo "$v" || echo "sha256:same-$last" ;;
+          *Created*) v="$(grep -m1 "^$side $last " "$RS/fp" | cut -d' ' -f3)"; echo "${v:-fp-$last}" ;;
+          *) exit 0 ;;
+        esac ;;
+      *) echo "UNEXPECTED $name $*" >> "$SHIM_LOG"; exit 99 ;;
+    esac ;;
+  kubectl)
+    shift 2   # --context P
+    a="$*"
+    case "$a" in
+      "get --raw=/readyz"|"get namespace "*) ;;
+      "get namespaces -o name") echo namespace/kubeclaw-e2e ;;
+      *"get configmap kubeclaw-e2e-refresh-state --ignore-not-found -o name") [ -f "$RS/state" ] && echo configmap/kubeclaw-e2e-refresh-state ;;
+      *"get configmap kubeclaw-e2e-refresh-state -o go-template"*) cat "$RS/state" ;;
+      *"create configmap kubeclaw-e2e-refresh-state "*)
+        for x in "$@"; do case "$x" in --from-literal=*) y="${x#--from-literal=}"; printf '%s\t%s\n' "${y%%=*}" "${y#*=}" ;; esac; done ;;
+      "apply -f -") cat > "$RS/state" ;;
+      *"get deployments -o go-template"*) cat "$RS/deploys" ;;
+      *"get configmaps,secrets -o go-template"*) if [ -f "$RS/applied" ]; then cat "$RS/versions.post"; else cat "$RS/versions.pre"; fi ;;
+      *"get svc registry"*) printf 10.96.0.9 ;;
+      "apply -k "*) touch "$RS/applied"; [[ "$a" == *secret-namespaces* ]] || cat "$RS/applyout" ;;
+      *"get pods -l "*) sel="${a#*-l }"; sel="${sel%% *}"; cat "$RS/pods.${sel#app=}" 2>/dev/null ;;
+      *"rollout restart "*) [ -z "$RS_RESTART_FAIL" ] || exit 1; echo "$a" >> "$RS/restarted" ;;
+      *"rollout status "*|*"get secret broker-signing-key"*|*"create token"*) ;;
+      *" exec "*) case "$a" in *"auth list"*) echo '"kubernetes/"' ;; *"read -field"*) echo broker ;; esac ;;
+      *) echo "UNEXPECTED kubectl $a" >> "$SHIM_LOG"; exit 99 ;;
+    esac ;;
+esac
+exit 0
+"#;
+
+struct FakeCluster {
+    sb: Sandbox,
+}
+
+impl FakeCluster {
+    fn new() -> FakeCluster {
+        let sb = Sandbox::new();
+        for n in ["minikube", "docker", "kubectl"] {
+            let p = sb.dir.join("bin").join(n);
+            std::fs::write(&p, REFRESH_SHIM).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let fc = FakeCluster { sb };
+        // broker runs the current image; capability-echo an older one; dex/conduit/postgres read overlay ConfigMaps.
+        fc.put(
+            "deploys",
+            "broker|configmap/broker-catalog secret/broker-signing-key |broker=kubeclaw-broker:e2e |app=broker,\n\
+             capability-echo||capability-echo=capability-echo:e2e |app=capability-echo,\n\
+             dex|configmap/dex-config |dex=dexidp/dex:v2.41.1 |app=dex,\n\
+             conduit|configmap/conduit-config |conduit=matrixconduit/matrix-conduit:v0.10.13@sha256:b0 |app=conduit,\n\
+             postgres|configmap/pg-conf secret/postgres-credentials |postgres=postgres:16 |app=postgres,\n",
+        );
+        fc.put("ids", "node kubeclaw-broker:e2e sha256:bbbb\nnode capability-echo:e2e sha256:cccc\n");
+        fc.put("pods.broker", "pod broker=docker://sha256:bbbb\n");
+        fc.put("pods.capability-echo", "pod capability-echo=docker://sha256:0ld0\n");
+        fc.put("fp", "");
+        fc
+    }
+    fn put(&self, f: &str, text: &str) {
+        std::fs::write(self.sb.dir.join(f), text).unwrap();
+    }
+    fn get(&self, f: &str) -> String {
+        std::fs::read_to_string(self.sb.dir.join(f)).unwrap_or_default()
+    }
+    fn refresh(&self, extra: &[(&str, &str)]) -> Output {
+        let _ = std::fs::remove_file(self.sb.dir.join("applied"));
+        let _ = std::fs::remove_file(self.sb.dir.join("restarted"));
+        let rs = self.sb.dir.display().to_string();
+        let mut env = vec![
+            ("RS", rs.as_str()),
+            ("RS_PROFILE", "kc-r"),
+            ("KUBECLAW_E2E_PROFILE", "kc-r"),
+            ("KUBECLAW_E2E_HOST_FIXTURES", "0"),
+            ("KUBECLAW_E2E_ACME_TLS_DIR", rs.as_str()),
+        ];
+        env.extend(extra.iter().copied());
+        std::fs::write(self.sb.dir.join("ca.pem"), "x").unwrap();
+        self.sb.run("cluster-refresh.sh", &env)
+    }
+    fn rolled(&self) -> String {
+        self.get("restarted")
+    }
+}
+
+#[test]
+fn refresh_rolls_stale_images_and_changed_overlay_config_and_never_postgres() {
+    let fc = FakeCluster::new();
+    fc.put(
+        "versions.pre",
+        "configmap/broker-catalog=1\nconfigmap/dex-config=1\nconfigmap/conduit-config=1\nconfigmap/pg-conf=1\nsecret/broker-signing-key=1\n",
+    );
+    fc.put(
+        "versions.post",
+        "configmap/broker-catalog=1\nconfigmap/dex-config=2\nconfigmap/conduit-config=1\nconfigmap/pg-conf=2\nsecret/broker-signing-key=5\n",
+    );
+    fc.put(
+        "applyout",
+        "configmap/broker-catalog unchanged\nconfigmap/dex-config configured\nconfigmap/conduit-config unchanged\nconfigmap/pg-conf configured\n",
+    );
+    let out = fc.refresh(&[]);
+    assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+    let rolled = fc.rolled();
+    assert!(rolled.contains("deployment/dex") && rolled.contains("deployment/capability-echo"), "{rolled}");
+    // broker: current image, and broker-signing-key is not an overlay object; conduit: unchanged; postgres: never.
+    for d in ["deployment/broker", "deployment/conduit", "deployment/postgres"] {
+        assert!(!rolled.contains(d), "{d}: {rolled}");
+    }
+    assert!(stderr(&out).contains("postgres would roll (config)"), "{}", stderr(&out));
+    // The record advanced for what rolled.
+    let state = fc.get("state");
+    assert!(state.contains("dex\tconfigmap/dex-config=2"), "{state}");
+    assert!(!fc.sb.log().contains("UNEXPECTED"), "{}", fc.sb.log());
+    // Only differing images are streamed: every fingerprint matches here.
+    assert!(stdout(&out).contains("== 0 of "), "{}", stdout(&out));
+}
+
+#[test]
+fn a_refresh_that_failed_after_its_apply_still_rolls_on_the_next_run() {
+    let fc = FakeCluster::new();
+    let v1 = "configmap/broker-catalog=1\nconfigmap/dex-config=1\nconfigmap/conduit-config=1\nconfigmap/pg-conf=1\n";
+    let v2 = "configmap/broker-catalog=1\nconfigmap/dex-config=1\nconfigmap/conduit-config=2\nconfigmap/pg-conf=1\n";
+    fc.put("versions.pre", v1);
+    fc.put("versions.post", v2);
+    fc.put("applyout", "configmap/broker-catalog unchanged\nconfigmap/dex-config unchanged\nconfigmap/conduit-config configured\nconfigmap/pg-conf unchanged\n");
+    let out = fc.refresh(&[("RS_RESTART_FAIL", "1")]);
+    assert!(!out.status.success(), "{}", stdout(&out));
+    // Second run: the apply now reports nothing changed and the image load already happened, but the pods are still stale.
+    fc.put("versions.pre", v2);
+    fc.put("applyout", "configmap/broker-catalog unchanged\nconfigmap/dex-config unchanged\nconfigmap/conduit-config unchanged\nconfigmap/pg-conf unchanged\n");
+    let out = fc.refresh(&[]);
+    assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+    let rolled = fc.rolled();
+    assert!(rolled.contains("deployment/conduit"), "the config change survives the failed run: {rolled}");
+    assert!(rolled.contains("deployment/capability-echo"), "the image change survives the failed run: {rolled}");
+    assert!(stderr(&out).contains("WARNING: rolling conduit"), "{}", stderr(&out));
+    // Third run: everything current (the pod now runs the node image), nothing rolls.
+    fc.put("pods.capability-echo", "pod capability-echo=docker://sha256:cccc\n");
+    let out = fc.refresh(&[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(fc.rolled(), "", "{}", stdout(&out));
+}
+
+#[test]
+fn refresh_streams_only_the_images_whose_content_differs() {
+    let fc = FakeCluster::new();
+    fc.put("versions.pre", "");
+    fc.put("versions.post", "");
+    fc.put("applyout", "");
+    fc.put("fp", "node kubeclaw-coordinator:e2e old\n");
+    let out = fc.refresh(&[]);
+    assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+    assert!(stdout(&out).contains("== 1 of ") && stdout(&out).contains("differ in kc-r: kubeclaw-coordinator:e2e =="), "{}", stdout(&out));
+    let saves: Vec<String> = fc.sb.log().lines().filter(|l| l.starts_with("docker save")).map(str::to_string).collect();
+    assert_eq!(saves, ["docker save kubeclaw-coordinator:e2e"], "{saves:?}");
+}
+
+#[test]
+fn gate_shards_refuses_bad_inputs_and_runs_nothing_for_an_empty_selection() {
+    let sb = shard_sandbox();
+    // shard 1 must be the fixture profile
+    let out = shards_cmd(&sb, &["--dry-run", "--tier", "smoke"], &[("GATE_SHARD_PROFILES", "other kc-a-2 kc-a-3")]);
+    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+    assert!(stderr(&out).contains("shard 1 must be the fixture profile"), "{}", stderr(&out));
+    // a missing baseline would silently disable balancing
+    let missing = sb.dir.join("no-baseline.txt").display().to_string();
+    let out = shards_cmd(&sb, &["--dry-run", "--tier", "smoke"], &[("GATE_SHARDS_BASELINE", &missing)]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("no-baseline.txt is missing"), "{}", stderr(&out));
+    // a non-empty --out without --resume
+    let used = sb.dir.join("used");
+    std::fs::create_dir_all(&used).unwrap();
+    std::fs::write(used.join("plan.txt"), "1 kc-a cluster 1 turn\n").unwrap();
+    let out = shards_cmd(&sb, &["--out", used.to_str().unwrap(), "--tier", "files", "turn"], &[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("is not empty"), "{}", stderr(&out));
+    // an empty selection: nothing is planned, built or run, and that is a success
+    let stub = sb.dir.join("empty-gate.sh");
+    std::fs::write(&stub, "printf '== no-cluster\\n== cluster\\nselected 0 files\\n'\n").unwrap();
+    let empty_out = sb.dir.join("empty-out").display().to_string();
+    let out = shards_cmd(&sb, &["--out", &empty_out, "--tier", "smoke"], &[("GATE_SHARDS_GATE", stub.to_str().unwrap())]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    assert!(stdout(&out).contains("the selection is empty"), "{}", stdout(&out));
+    assert!(!sb.log().contains("cargo"), "{}", sb.log());
+}
+
+#[test]
+fn shards_up_refuses_a_shard_list_that_does_not_start_with_the_fixture_profile() {
+    let sb = Sandbox::new();
+    let out = sb.run_args(
+        "shards-up.sh",
+        &["--shards", "3"],
+        &[("KUBECLAW_E2E_PROFILE", "kc-a"), ("GATE_SHARD_PROFILES", "kc-b kc-a-2 kc-a-3"), ("KUBECLAW_E2E_DRY_RUN", "1")],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+    assert!(stderr(&out).contains("must be the fixture profile"), "{}", stderr(&out));
+    assert!(!sb.log().contains("minikube"), "{}", sb.log());
+}
+
+#[test]
+fn the_live_install_and_its_subnet_are_refused_even_with_force_recreate() {
+    for (profile, subnet) in [("kubeclaw-local", ""), ("kc-s9", "192.168.59.0/24")] {
+        for script in ["cluster-up.sh", "cluster-down.sh"] {
+            if script == "cluster-down.sh" && !subnet.is_empty() {
+                continue; // a teardown does not read the subnet
+            }
+            let sb = Sandbox::new();
+            let ca = with_ca(&sb);
+            let mut env = vec![
+                ("KUBECLAW_E2E_PROFILE", profile),
+                ("SHIM_PROFILE", profile),
+                ("KUBECLAW_E2E_FORCE_RECREATE", "1"),
+                ("KUBECLAW_E2E_HOST_FIXTURES", "0"),
+                ("KUBECLAW_E2E_ACME_TLS_DIR", ca.as_str()),
+                ("SHIM_NETWORKS", ""),
+            ];
+            if !subnet.is_empty() {
+                env.push(("KUBECLAW_E2E_SUBNET", subnet));
+            }
+            let out = sb.run(script, &env);
+            assert!(!out.status.success(), "{profile} {script}: {}", stdout(&out));
+            assert!(stderr(&out).contains("live install"), "{profile} {script}: {}", stderr(&out));
+            let log = sb.log();
+            assert!(!log.contains("minikube delete") && !log.contains("delete namespace"), "{log}");
+        }
+    }
+}
+
+#[test]
+fn a_subnet_with_leading_zero_octets_is_refused() {
+    let sb = Sandbox::new();
+    let ca = with_ca(&sb);
+    let out = sb.run(
+        "cluster-up.sh",
+        &[
+            ("KUBECLAW_E2E_PROFILE", "kc-s2"),
+            ("KUBECLAW_E2E_SUBNET", "192.168.060.0/24"),
+            ("KUBECLAW_E2E_HOST_FIXTURES", "0"),
+            ("KUBECLAW_E2E_ACME_TLS_DIR", &ca),
+            ("KUBECLAW_E2E_DRY_RUN", "1"),
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("without leading zeros"), "{}", stderr(&out));
+}
+
+#[test]
+fn a_background_step_that_fails_during_a_foreground_wait_ends_the_script_early() {
+    let sb = Sandbox::new();
+    let t0 = Instant::now();
+    let out = lib_bash(
+        &sb,
+        "trap harness_kill_bg EXIT; harness_bg bad sh -c 'sleep 1; echo early-fail; exit 5'; harness_while_bg sleep 60; echo not-reached",
+    );
+    assert!(!out.status.success());
+    assert!(stdout(&out).contains("[bad] early-fail") && !stdout(&out).contains("not-reached"), "{}", stdout(&out));
+    assert!(t0.elapsed() < Duration::from_secs(20), "noticed only after the wait: {:?}", t0.elapsed());
 }

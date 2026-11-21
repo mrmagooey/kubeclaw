@@ -2,8 +2,10 @@
 # e2e/cluster-refresh.sh [--restart-all] [--reset-db]
 #
 # Reuse a running e2e profile instead of recreating it: rebuild the e2e images on the host (cached), load them into the
-# EXISTING node, re-push the two registry tools, re-apply the overlay, roll the Deployments that run a changed :e2e image,
-# and wait for them. About 3.5 min cheaper per cycle than cluster-up.sh (no profile delete/create, no Cilium init).
+# EXISTING node (only the images whose content differs), re-push the two registry tools, re-apply the overlay, roll every
+# Deployment whose pods do not run the node's current :e2e image or whose overlay ConfigMaps/Secrets changed since it last
+# started (recorded in the ConfigMap kubeclaw-e2e-refresh-state), and wait for them. Both decisions are made from cluster
+# state, not from what this run changed, so re-running after a failed refresh still rolls what it left stale. About 3.5 min cheaper per cycle than cluster-up.sh (no profile delete/create, no Cilium init).
 #
 # When to use which (docs/specs/2026-10-27-v2-test-speed.md):
 #   refresh   between code changes while iterating on the affected or smoke tier (gate.sh --tier affected|smoke|files).
@@ -15,6 +17,9 @@
 #             problem.
 #
 #   --restart-all  roll every Deployment in the namespace that runs an :e2e image, changed or not.
+#   Third-party Deployments roll on a config change too (dex's subPath config.yaml, the CoreDNS Corefiles, conduit.toml).
+#   conduit rolls with a warning (its homeserver state is an emptyDir and starts empty); postgres never rolls (its data is
+#   an emptyDir): a postgres config change is reported and needs --reset-db or a recreate.
 #   --reset-db     also wipe Postgres (its data is an emptyDir: the pod is deleted) and delete the broker-signing-key Secret,
 #                  so broker + coordinator start against an empty, freshly migrated DB exactly as on a new cluster; the next
 #                  gate run seeds the key again (gate.sh seed_if_unseeded / support::adopt_or_bring_up).
@@ -22,8 +27,8 @@
 # What a refresh redoes, and what it deliberately leaves alone (cluster-up.sh does both):
 #   redoes   image build + load; the registry push of tool-http-get:e2e and tool-http-request:e2e (the e2e registers
 #            them BY DIGEST, which changes with the image; tests read the digest from the node at test time); the overlay
-#            and secret-namespaces apply (resets the catalog ConfigMap etc. to the manifests); the restart of :e2e
-#            Deployments (same tag, new image ID); Vault's `post` configuration (dev mode is in-memory and idempotent);
+#            and secret-namespaces apply (resets the catalog ConfigMap etc. to the manifests); the rollout of stale
+#            Deployments (same tag, new image ID; or a changed overlay ConfigMap/Secret); Vault's `post` configuration (dev mode is in-memory and idempotent);
 #            tcp-echo-ext when kubeclaw-tcp-echo:e2e changed (host fixtures only).
 #   keeps    the profile, Cilium, the registry addon, every Secret (conduit-registration is random per cluster and Conduit
 #            only reads it at start, so regenerating it would break the matrix tests; broker-signing-key and the marker
@@ -99,24 +104,80 @@ trap harness_kill_bg EXIT
 echo "== hygiene: stopping the port-forwards a previous e2e run recorded in ${PID_FILE} (their pods are about to roll) =="
 harness_stop_port_forwards
 
-# Image IDs of every :e2e tag in the node, "tag id" per line (an absent tag reads as "-").
-node_image_ids() {
-  local tag
-  while IFS= read -r tag; do
-    case "${tag}" in *:e2e) ;; *) continue ;; esac
-    printf '%s %s\n' "${tag}" "$(node_docker image inspect -f '{{.Id}}' "${tag}" 2>/dev/null || echo -)"
-  done < <("${SCRIPT_DIR}/build-images.sh" --list-images)
+STATE_CM="kubeclaw-e2e-refresh-state"
+
+# One line per Deployment ("|"-separated: a tab would collapse an empty field under read): name | referenced ConfigMaps/Secrets ("configmap/x secret/y", volumes incl. projected,
+# envFrom, env valueFrom) | containers ("name=image") | selector ("k=v,").
+deployment_table() {
+  kubectl -n "${NAMESPACE}" get deployments -o go-template='{{range .items}}{{.metadata.name}}{{"|"}}
+{{- range .spec.template.spec.volumes}}{{with .configMap}}configmap/{{.name}} {{end}}{{with .secret}}secret/{{.secretName}} {{end}}
+{{- with .projected}}{{range .sources}}{{with .configMap}}configmap/{{.name}} {{end}}{{with .secret}}secret/{{.name}} {{end}}{{end}}{{end}}{{end}}
+{{- range .spec.template.spec.containers}}{{range .envFrom}}{{with .configMapRef}}configmap/{{.name}} {{end}}{{with .secretRef}}secret/{{.name}} {{end}}{{end}}
+{{- range .env}}{{with .valueFrom}}{{with .configMapKeyRef}}configmap/{{.name}} {{end}}{{with .secretKeyRef}}secret/{{.name}} {{end}}{{end}}{{end}}{{end}}{{"|"}}
+{{- range .spec.template.spec.containers}}{{.name}}={{.image}} {{end}}{{"|"}}
+{{- range $k, $v := .spec.selector.matchLabels}}{{$k}}={{$v}},{{end}}{{"\n"}}{{end}}'
+}
+
+# "configmap/x=<resourceVersion>" for every ConfigMap and Secret in the namespace.
+config_versions() {
+  kubectl -n "${NAMESPACE}" get configmaps,secrets -o go-template='{{range .items}}{{if eq .kind "ConfigMap"}}configmap{{else}}secret{{end}}/{{.metadata.name}}={{.metadata.resourceVersion}}{{"\n"}}{{end}}'
+}
+
+# The refs of one table line resolved to "ref=rv" (sorted, comma separated), restricted to the refs in $3 when given.
+versions_of() {
+  local refs="$1" all="$2" only="${3:-}" r out=()
+  for r in ${refs}; do
+    if [ -n "${only}" ] && ! grep -qxF -- "${r}" <<<"${only}"; then continue; fi
+    out+=("$(grep -m1 "^${r}=" <<<"${all}" || echo "${r}=absent")")
+  done
+  [ "${#out[@]}" -gt 0 ] || return 0
+  printf '%s\n' "${out[@]}" | sort -u | paste -sd, -
+}
+
+# Only the entries of a "ref=rv,..." list whose ref is in $2 (newline list).
+filter_versions() {
+  local item out=()
+  for item in ${1//,/ }; do
+    if grep -qxF -- "${item%=*}" <<<"$2"; then out+=("${item}"); fi
+  done
+  [ "${#out[@]}" -gt 0 ] || return 0
+  printf '%s\n' "${out[@]}" | sort -u | paste -sd, -
+}
+
+declare -A STATE=()
+read_state() {
+  local k v
+  while IFS=$'\t' read -r k v; do [ -n "${k}" ] && STATE[${k}]="${v}"; done < <(
+    kubectl -n "${NAMESPACE}" get configmap "${STATE_CM}" -o go-template='{{range $k, $v := .data}}{{$k}}{{"\t"}}{{$v}}{{"\n"}}{{end}}')
+}
+write_state() {
+  local k args=()
+  for k in "${!STATE[@]}"; do args+=("--from-literal=${k}=${STATE[${k}]}"); done
+  kubectl -n "${NAMESPACE}" create configmap "${STATE_CM}" "${args[@]}" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 }
 
 T0=${SECONDS}
-before="$(node_image_ids)"
+
+# The config each Deployment last started with, as resourceVersions of the ConfigMaps/Secrets it references, is kept in the
+# ConfigMap ${STATE_CM}. The first refresh of a cluster records the CURRENT versions (taken before this run's apply, so this
+# run's own changes are still detected). Because the record is only advanced after a Deployment is rolled, a refresh that
+# applies a change and then fails rolls it on the next run: the decision does not depend on what the failed run saw.
+if [ -n "$(kubectl -n "${NAMESPACE}" get configmap "${STATE_CM}" --ignore-not-found -o name)" ]; then
+  read_state
+else
+  echo "== first refresh of this cluster: recording the config versions the Deployments run with now =="
+  pre_versions="$(config_versions)"
+  while IFS='|' read -r name refs _ _; do
+    [ -n "${name}" ] || continue
+    STATE[${name}]="$(versions_of "${refs}" "${pre_versions}")"
+  done < <(deployment_table)
+  write_state
+fi
+
 echo "== building the e2e images on the host docker daemon (cached) =="
 "${SCRIPT_DIR}/build-images.sh"
-echo "== loading them into the existing node of ${PROFILE} =="
-"${SCRIPT_DIR}/build-images.sh" --load-only "${PROFILE}"
-after="$(node_image_ids)"
-changed="$(comm -13 <(sort <<<"${before}") <(sort <<<"${after}") | awk '{print $1}')"
-echo "== images whose ID changed: ${changed:-none} =="
+echo "== loading the images that differ into the existing node of ${PROFILE} =="
+"${SCRIPT_DIR}/build-images.sh" --load-changed "${PROFILE}"
 
 echo "== re-pushing the registry tools (registered by digest) =="
 REGISTRY_IP="$(kubectl -n kube-system get svc registry -o jsonpath='{.spec.clusterIP}')"
@@ -126,18 +187,17 @@ for t in tool-http-get tool-http-request; do
   node_docker push "${REGISTRY_IP}:80/${t}:e2e" >/dev/null
 done
 
-if [ "${HARNESS_HOST_FIXTURES}" = 1 ] && grep -qx 'kubeclaw-tcp-echo:e2e' <<<"${changed}"; then
-  echo "== kubeclaw-tcp-echo:e2e changed: recreating the tcp-echo-ext host fixture =="
+# Compared with what the container RUNS, so a failed earlier refresh cannot hide the change.
+if [ "${HARNESS_HOST_FIXTURES}" = 1 ] && [ "$(host_docker inspect -f '{{.Image}}' tcp-echo-ext)" != "$(host_docker image inspect -f '{{.Id}}' kubeclaw-tcp-echo:e2e)" ]; then
+  echo "== tcp-echo-ext runs an older kubeclaw-tcp-echo:e2e: recreating the host fixture =="
   harness_rm_container tcp-echo-ext
   host_docker run -d --name tcp-echo-ext --label kubeclaw.e2e=1 --network "${PROFILE}" --ip 192.168.58.11 kubeclaw-tcp-echo:e2e >/dev/null
 fi
 
 harness_apply_overlay
-# A ConfigMap or Secret the pods read at start (the catalog is a subPath mount, which never updates in place) changed.
-if grep -Eq '^(configmap|secret)/[^ ]+ configured$' <<<"${HARNESS_APPLY_OUT}"; then
-  echo "== the apply changed a ConfigMap or Secret: rolling every :e2e Deployment =="
-  RESTART_ALL=1
-fi
+# The ConfigMaps and Secrets the overlay owns (created, configured or unchanged): only their versions decide a config roll,
+# so a Secret a test rewrites (broker-signing-key, a stamped credential) never rolls anything.
+owned="$(sed -nE 's#^((configmap|secret)/[^ ]+) (created|configured|unchanged)$#\1#p' <<<"${HARNESS_APPLY_OUT}" | sort -u)"
 
 if [ "${RESET_DB}" = 1 ]; then
   echo "== --reset-db: deleting the postgres pod (emptyDir data) and secret/broker-signing-key =="
@@ -147,24 +207,64 @@ if [ "${RESET_DB}" = 1 ]; then
   RESTART_ALL=1
 fi
 
-# "name image image ..." for each Deployment in the namespace.
-deploys="$(kubectl -n "${NAMESPACE}" get deployments -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.template.spec.containers[*].image}{"\n"}{end}')"
+# Node image ID per :e2e tag.
+declare -A NODE_ID=()
+while IFS= read -r tag; do
+  case "${tag}" in *:e2e) NODE_ID[${tag}]="$(node_docker image inspect -f '{{.Id}}' "${tag}" 2>/dev/null || echo absent)" ;; esac
+done < <("${SCRIPT_DIR}/build-images.sh" --list-images)
+
+# True when some live pod of the Deployment does not run the node's current image of each of its :e2e containers (a pod
+# with no container status yet counts as stale). Read from the pods, so it holds whatever an earlier run did or did not do.
+image_stale() {
+  local sel="${1%,}" containers="$2" pods line c img id want
+  pods="$(kubectl -n "${NAMESPACE}" get pods -l "${sel}" -o go-template='{{range .items}}{{if not .metadata.deletionTimestamp}}pod{{range .status.containerStatuses}} {{.name}}={{.imageID}}{{end}}{{"\n"}}{{end}}{{end}}')"
+  while IFS= read -r line; do
+    [ -n "${line}" ] || continue
+    for c in ${containers}; do
+      img="${c#*=}"
+      case "${img}" in *:e2e) ;; *) continue ;; esac
+      want="${NODE_ID[${img}]:-absent}"
+      id="$(tr ' ' '\n' <<<"${line}" | sed -n "s#^${c%%=*}=##p")"
+      # cri-dockerd reports a locally loaded image as docker://sha256:<id>
+      [ -n "${id}" ] && [ "${want}" != absent ] && [[ "${id}" == *"${want#sha256:}"* ]] || return 0
+    done
+  done <<<"${pods}"
+  return 1
+}
+
+post_versions="$(config_versions)"
 to_roll=()
-while read -r name images; do
+declare -A NEW_STATE=()
+while IFS='|' read -r name refs containers sel; do
   [ -n "${name}" ] || continue
-  roll=0
-  for img in ${images}; do
-    case "${img}" in *:e2e) ;; *) continue ;; esac
-    if [ "${RESTART_ALL}" = 1 ] || grep -qxF -- "${img}" <<<"${changed}"; then roll=1; fi
-  done
-  [ "${roll}" = 0 ] || to_roll+=("${name}")
-done <<<"${deploys}"
+  why=""
+  now="$(versions_of "${refs}" "${post_versions}")"
+  NEW_STATE[${name}]="${now}"
+  if [ "$(filter_versions "${STATE[${name}]:-}" "${owned}")" != "$(filter_versions "${now}" "${owned}")" ]; then why="config"; fi
+  if [[ " ${containers}" == *":e2e "* ]]; then
+    [ "${RESTART_ALL}" = 0 ] || why="${why:+${why},}restart-all"
+    if image_stale "${sel}" "${containers}"; then why="${why:+${why},}image"; fi
+  fi
+  [ -n "${why}" ] || continue
+  case "${name}" in
+    postgres)
+      echo "WARNING: postgres would roll (${why}), but that wipes its emptyDir data: not rolled; use --reset-db or e2e/cluster-up.sh" >&2
+      continue ;;
+    conduit)
+      echo "WARNING: rolling conduit (${why}): its homeserver state (users, rooms; an emptyDir) starts empty. The matrix tests register per-run users, so that is harmless between runs." >&2 ;;
+  esac
+  echo "== ${name}: ${why} changed =="
+  to_roll+=("${name}")
+done < <(deployment_table)
 
 if [ "${#to_roll[@]}" -eq 0 ]; then
-  echo "== no Deployment runs a changed :e2e image; nothing to roll =="
+  echo "== every Deployment runs the current images and config; nothing to roll =="
 else
   echo "== rolling: ${to_roll[*]} =="
   kubectl -n "${NAMESPACE}" rollout restart "${to_roll[@]/#/deployment/}"
+  # The restart is what applies the change, so it is recorded now (a pod pending on the signing key starts with it later).
+  for d in "${to_roll[@]}"; do STATE[${d}]="${NEW_STATE[${d}]}"; done
+  write_state
   seeded=1
   kubectl -n "${NAMESPACE}" get secret broker-signing-key -o name >/dev/null 2>&1 || seeded=0
   for d in "${to_roll[@]}"; do

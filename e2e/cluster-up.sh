@@ -310,7 +310,8 @@ echo "== waiting for Cilium to be ready =="
 # single most misleading way for this harness to fail. Waiting longer costs
 # nothing on an idle host: the wait ends when Cilium is ready, not when the
 # budget expires.
-kubectl -n kube-system rollout status daemonset/cilium --timeout=600s
+# Polled: a background step (load, pull, fixtures) that fails meanwhile ends the script now, not after this wait.
+harness_while_bg kubectl -n kube-system rollout status daemonset/cilium --timeout=600s
 
 # A no-op on a kernel with the iptables CT target; on one without it, Cilium never installs its host-traffic mark rule and
 # kubelet probes to every NetworkPolicy-selected pod are dropped as WORLD (see the script's header).

@@ -12,23 +12,35 @@
 # e2e/gate/shard1-only.txt (those that reach a host fixture) go to shard 1. The other cluster files are split by LPT
 # (longest processing time first: sorted by e2e/gate/baseline-durations.txt seconds, descending, ties by name, each to the
 # least-loaded shard, ties to the lowest shard), starting from shard 1's pinned load. A file with no baseline counts as the
-# median baseline duration. The plan is written to DIR/plan.txt ("<shard> <profile> <kind> <secs> <stem>").
+# median baseline duration. No-cluster files add nothing to shard 1's load: gate.sh runs them in a background section
+# concurrently with its cluster files. The plan is written to DIR/plan.txt ("<shard> <profile> <kind> <secs> <stem>").
+# A missing shard1-only.txt or baseline is an error (it would silently disable pinning or balancing). An empty selection
+# exits 0 without running anything.
+# BASELINE: refresh e2e/gate/baseline-durations.txt (gate/refresh-baseline.sh) only from a SERIAL full run (gate.sh alone):
+# per-file seconds from a sharded run are inflated by the other shards' load and would skew every later plan.
 #
 # Run: `cargo test --no-run` once (so the shards never contend on cargo's build lock), then one
 #   KUBECLAW_E2E_PROFILE=<p> GATE_MAX_LOAD=<L> e2e/gate.sh --out DIR/<p> --tier files <its stems>
 # per shard, in parallel, each logging to DIR/<p>.log. GATE_MAX_LOAD defaults to 2 x nproc here (gate.sh's 16 assumes one
 # cluster; three clusters on this host keep the load above that all the time); an exported GATE_MAX_LOAD wins.
-# KUBECLAW_E2E_RUN_DIR is cleared for the shards so each gets its own per-profile port-forward PID directory.
+# KUBECLAW_E2E_RUN_DIR is cleared for the shards so each gets its own per-profile port-forward PID directory. DIR must be
+# new or empty (--resume reuses one). Needs bash 5.1+ (wait -n -p).
 # When all have ended, DIR/summary.txt is the shards' summary.txt lines, each with " shard=<profile>" appended, and the
 # combined totals and each shard's wall time are printed. Exit 0 only when every shard's gate.sh exited 0 and every planned
 # file's last record is ok or FLAKY_LOAD.
 # --resume DIR re-reads DIR/plan.txt (no re-planning) and passes each shard `--resume DIR/<p>`, which skips its finished files.
 # --dry-run prints the plan and the predicted makespan (the largest shard load, from the baseline; the shards share one host,
 # so real wall times run longer) and runs nothing.
-# Ctrl-C / TERM stops every shard (each runs in its own process group, which is signalled as a whole: cargo, the test
-# binaries and their port-forwards with it; gate.sh's own exit trap then reaps its recorded port-forwards).
+# Ctrl-C / TERM stops every shard: each gate.sh runs in its own process group, which gets TERM. gate.sh itself runs each
+# cargo job and its no-cluster section in further process groups of their own, so the TERM reaches gate.sh's trap, whose
+# EXIT cleanup TERMs (then, after a 2 s grace, KILLs) those groups, merges its no-cluster part and reaps its recorded
+# port-forwards. A gate.sh that is SIGKILLed instead leaves its jobs running; this script never sends KILL.
 set -uo pipefail
 set -f
+if [ "${BASH_VERSINFO[0]}" -lt 5 ] || { [ "${BASH_VERSINFO[0]}" -eq 5 ] && [ "${BASH_VERSINFO[1]}" -lt 1 ]; }; then
+  echo "gate-shards: needs bash 5.1 or newer (wait -n -p), this is ${BASH_VERSION}" >&2
+  exit 2
+fi
 umask 077
 export LC_ALL=C
 
@@ -38,6 +50,7 @@ source "${SCRIPT_DIR}/harness-lib.sh" # PROFILE (shard 1's default name)
 GATE_DIR="${SCRIPT_DIR}/gate"
 BASELINE="${GATE_SHARDS_BASELINE:-${GATE_DIR}/baseline-durations.txt}"
 PIN_FILE="${GATE_DIR}/shard1-only.txt"
+GATE_SH="${GATE_SHARDS_GATE:-${SCRIPT_DIR}/gate.sh}"   # the per-shard runner (tests substitute a stub)
 
 usage() {
   echo "usage: gate-shards.sh [--shards N] [--dry-run] [--out DIR] --tier full|smoke|affected <base-ref>|files <stem>..." >&2
@@ -63,6 +76,17 @@ if [ -n "$RESUME" ]; then
   OUT="$RESUME"
 else
   [ ${#TIER_ARGS[@]} -gt 0 ] || usage
+  if [ -n "$OUT" ] && [ -d "$OUT" ] && [ -n "$(ls -A "$OUT" 2>/dev/null)" ]; then
+    echo "gate-shards: --out ${OUT} is not empty; use a new directory, or --resume ${OUT} to continue that run" >&2
+    exit 2
+  fi
+fi
+for f in "$PIN_FILE" "$BASELINE"; do
+  [ -r "$f" ] || { echo "gate-shards: ${f} is missing or unreadable (pinning and balancing need it)" >&2; exit 2; }
+done
+if [ -n "${KUBECLAW_E2E_PROFILE:-}" ] && [ -n "${GATE_SHARD_PROFILES:-}" ] && [ "${GATE_SHARD_PROFILES%% *}" != "${KUBECLAW_E2E_PROFILE}" ]; then
+  echo "gate-shards: KUBECLAW_E2E_PROFILE=${KUBECLAW_E2E_PROFILE} but GATE_SHARD_PROFILES starts with ${GATE_SHARD_PROFILES%% *}: shard 1 must be the fixture profile" >&2
+  exit 2
 fi
 
 list_file() { grep -vE '^[[:space:]]*(#|$)' "$1" | awk '{print $1}' | sort -u; }
@@ -71,7 +95,7 @@ list_file() { grep -vE '^[[:space:]]*(#|$)' "$1" | awk '{print $1}' | sort -u; }
 # Prints the plan on stdout: "<shard> <profile> <kind> <secs> <stem>" (kind nocluster|cluster), shard 1 first.
 make_plan() {
   local sel profiles
-  sel="$(bash "${SCRIPT_DIR}/gate.sh" --dry-run "${TIER_ARGS[@]}")" || { echo "gate-shards: gate.sh --dry-run failed" >&2; return 2; }
+  sel="$(bash "${GATE_SH}" --dry-run "${TIER_ARGS[@]}")" || { echo "gate-shards: gate.sh --dry-run failed" >&2; return 2; }
   if [ -n "${GATE_SHARD_PROFILES:-}" ]; then
     profiles="${GATE_SHARD_PROFILES}"
     [ "$(wc -w <<<"$profiles")" -eq "$N" ] || { echo "gate-shards: GATE_SHARD_PROFILES names $(wc -w <<<"$profiles") profiles for --shards $N" >&2; return 2; }
@@ -95,7 +119,7 @@ make_plan() {
       { s = ($2 in dur) ? dur[$2] : med; if ($1 == "nocluster" || pin[$2]) fixed[++nf] = $1 " " s " " $2; else free[++nr] = s " " $2 }
       END {
         for (i = 1; i <= n; i++) load[i] = 0
-        for (i = 1; i <= nf; i++) { split(fixed[i], f, " "); load[1] += f[2]; print 1, prof[1], f[1], f[2], f[3] }
+        for (i = 1; i <= nf; i++) { split(fixed[i], f, " "); if (f[1] == "cluster") load[1] += f[2]; print 1, prof[1], f[1], f[2], f[3] }
         # LPT: longest first, ties by name (insertion sort on "secs desc, stem asc")
         for (i = 2; i <= nr; i++) {
           x = free[i]; split(x, a, " ")
@@ -112,7 +136,8 @@ make_plan() {
 
 print_plan() {
   awk -v n="$N" '
-    { shard[$1] = $2; load[$1] += $4; files[$1]++; total += $4; line[$1] = line[$1] $3 " " $5 "\n" }
+    NF < 5 { next }
+    { shard[$1] = $2; files[$1]++; line[$1] = line[$1] $3 " " $5 "\n"; if ($3 == "cluster") { load[$1] += $4; total += $4 } }
     END {
       for (i = 1; i <= n; i++) {
         printf "== shard %d %s predicted=%ds files=%d\n", i, (i in shard ? shard[i] : "-"), load[i], files[i]
@@ -127,7 +152,11 @@ if [ -n "$RESUME" ]; then
   PLAN="${OUT}/plan.txt"
   N="$(awk 'END { print n + 0 } { if ($1 > n) n = $1 }' "$PLAN")"
 else
-  plan_text="$(make_plan)" || exit 2
+  plan_text="$(make_plan | awk 'NF')" || exit 2
+  if [ -z "$plan_text" ]; then
+    echo "gate-shards: the selection is empty; nothing to run"
+    exit 0
+  fi
   if [ "$DRY" = 1 ]; then
     tmp="$(mktemp)"; printf '%s\n' "$plan_text" >"$tmp"; print_plan "$tmp"; rm -f "$tmp"
     exit 0
@@ -171,7 +200,7 @@ for ((i = 1; i <= N; i++)); do
   if [ -n "$RESUME" ] && [ -d "${OUT}/${p}" ]; then dirarg=(--resume "${OUT}/${p}"); else dirarg=(--out "${OUT}/${p}"); fi
   echo "== shard ${i} (${p}): ${#stems[@]} files, GATE_MAX_LOAD=${LOAD}, log ${OUT}/${p}.log =="
   env -u KUBECLAW_E2E_RUN_DIR KUBECLAW_E2E_PROFILE="$p" GATE_MAX_LOAD="$LOAD" \
-    bash "${SCRIPT_DIR}/gate.sh" "${dirarg[@]}" --tier files "${stems[@]}" >"${OUT}/${p}.log" 2>&1 &
+    bash "${GATE_SH}" "${dirarg[@]}" --tier files "${stems[@]}" >"${OUT}/${p}.log" 2>&1 &
   PID_OF[$i]=$!; PROFILE_OF[$i]="$p"; T0[$i]=$SECONDS; SHARDS+=("$i")
 done
 set +m
@@ -183,8 +212,17 @@ while :; do
   [ ${#waiting[@]} -gt 0 ] || break
   rc=0; done_pid=""
   wait -n -p done_pid "${waiting[@]}" || rc=$?
-  # an empty done_pid: wait was interrupted by a trapped signal (stop_all ran); keep collecting the shards as they exit
-  [ -n "${done_pid:-}" ] || continue
+  if [ -z "${done_pid:-}" ]; then
+    # wait was interrupted by a trapped signal (stop_all ran): keep collecting the shards as they exit. Without a signal an
+    # empty result means the pending PIDs are no longer this shell's children (cannot happen unless something else reaped
+    # them): record them as lost instead of spinning.
+    [ "$INTERRUPTED" != 0 ] && continue
+    sleep 1
+    if ! kill -0 "${waiting[@]}" 2>/dev/null; then
+      for i in "${SHARDS[@]}"; do [ -n "${RC[$i]:-}" ] || { RC[$i]=127; WALL[$i]=$((SECONDS - T0[$i])); echo "gate-shards: lost track of shard ${i}" >&2; }; done
+    fi
+    continue
+  fi
   for i in "${SHARDS[@]}"; do
     if [ "${PID_OF[$i]}" = "$done_pid" ] && [ -z "${RC[$i]:-}" ]; then
       RC[$i]=$rc; WALL[$i]=$((SECONDS - T0[$i]))

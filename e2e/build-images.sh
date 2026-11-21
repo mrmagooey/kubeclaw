@@ -9,6 +9,7 @@
 #   e2e/build-images.sh                  build only (host daemon)
 #   e2e/build-images.sh --load PROFILE   build, then load all images into PROFILE
 #   e2e/build-images.sh --load-only PROFILE   load already-built images (no build)
+#   e2e/build-images.sh --load-changed PROFILE   load only the tags whose content differs in PROFILE's node (refresh)
 #   e2e/build-images.sh --prefetch       pull the third-party images into the HOST daemon if missing
 #   e2e/build-images.sh --list-images    print every tag a load sends (e2e images, then third-party)
 #   e2e/build-images.sh -h | --help
@@ -127,11 +128,27 @@ all_tags() {
   printf '%s\n' "${THIRD_PARTY_IMAGES[@]}"
 }
 
+# Content fingerprint of an image: its creation time and layer diff IDs. Unlike the image ID, it is the same in the host's
+# containerd image store and in the node's daemon after a docker save | docker load.
+fingerprint() { docker image inspect -f '{{.Created}} {{range .RootFS.Layers}}{{.}},{{end}}' "$1" 2>/dev/null || echo absent; }
+
 load() {
-  local profile="$1" tag tags=() env_out
+  local profile="$1" changed_only="${2:-0}" tag tags=() env_out host node
   need docker; need minikube
   prefetch
   mapfile -t tags < <(all_tags)
+  if [ "${changed_only}" = 1 ]; then
+    env_out="$(minikube -p "${profile}" docker-env)" || { echo "build-images.sh: 'minikube -p ${profile} docker-env' failed" >&2; exit 1; }
+    local differ=()
+    for tag in "${tags[@]}"; do
+      host="$(fingerprint "${tag}")"
+      node="$( eval "${env_out}"; [ -n "${DOCKER_HOST:-}" ] || exit 1; fingerprint "${tag}" )" || { echo "build-images.sh: docker-env did not set DOCKER_HOST" >&2; exit 1; }
+      [ "${host}" = "${node}" ] || differ+=("${tag}")
+    done
+    echo "== ${#differ[@]} of ${#tags[@]} images differ in ${profile}: ${differ[*]:-none} =="
+    [ "${#differ[@]}" -gt 0 ] || return 0
+    tags=("${differ[@]}")
+  fi
   echo "== loading ${#tags[@]} images into minikube profile ${profile} =="
   # Capture first so set -e aborts if docker-env fails.
   if ! env_out="$(minikube -p "${profile}" docker-env)"; then
@@ -155,6 +172,7 @@ case "${1:-}" in
   "") build ;;
   --load) [ -n "${2:-}" ] || { usage; exit 2; }; build; load "$2" ;;
   --load-only) [ -n "${2:-}" ] || { usage; exit 2; }; load "$2" ;;
+  --load-changed) [ -n "${2:-}" ] || { usage; exit 2; }; load "$2" 1 ;;
   --prefetch) prefetch ;;
   --list-images) all_tags ;;
   *) usage; exit 2 ;;

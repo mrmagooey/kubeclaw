@@ -36,6 +36,11 @@ while [ $# -gt 0 ]; do
 done
 [[ "$N" =~ ^[1-9][0-9]*$ ]] && [ "$N" -le 197 ] || { echo "shards-up: --shards takes 1..197, not '$N'" >&2; exit 2; }
 
+if [ -n "${KUBECLAW_E2E_PROFILE:-}" ] && [ -n "${GATE_SHARD_PROFILES:-}" ] && [ "${GATE_SHARD_PROFILES%% *}" != "${KUBECLAW_E2E_PROFILE}" ]; then
+  echo "shards-up: KUBECLAW_E2E_PROFILE=${KUBECLAW_E2E_PROFILE} but GATE_SHARD_PROFILES starts with ${GATE_SHARD_PROFILES%% *}: its first word must be the fixture profile" >&2
+  exit 2
+fi
+
 shard_profile() {
   if [ -n "${GATE_SHARD_PROFILES:-}" ]; then
     local words

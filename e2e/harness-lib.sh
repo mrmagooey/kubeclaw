@@ -67,10 +67,27 @@ do_destructive() {
 HARNESS_MINIKUBE_START_ARGS=(--driver=docker --container-runtime=docker --cni=cilium --keep-context "--subnet=${HARNESS_SUBNET}"
   "--memory=${KUBECLAW_E2E_MEMORY:-8192}" "--cpus=${KUBECLAW_E2E_CPUS:-4}")
 
+# The user's live install on this host. Never a harness profile, whatever KUBECLAW_E2E_FORCE_RECREATE says.
+HARNESS_PROTECTED_PROFILE="kubeclaw-local"
+HARNESS_PROTECTED_SUBNET="192.168.59.0/24"
+harness_refuse_live_install() {
+  if [ "${PROFILE}" = "${HARNESS_PROTECTED_PROFILE}" ]; then
+    echo "REFUSING: '${HARNESS_PROTECTED_PROFILE}' is the user's live install, never an e2e profile; no override (KUBECLAW_E2E_FORCE_RECREATE does not apply)." >&2
+    return 1
+  fi
+}
+
 # The subnet / fixture settings must be consistent (cluster-up.sh and cluster-refresh.sh call this before any change).
 harness_check_shard_config() {
-  if ! [[ "${HARNESS_SUBNET}" =~ ^(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])){2}\.0/24$ ]]; then
-    echo "REFUSING: KUBECLAW_E2E_SUBNET='${HARNESS_SUBNET}' is not an IPv4 a.b.c.0/24 (the overlay rewrite works on the first three octets)." >&2
+  harness_refuse_live_install || return 1
+  # No leading zeros: bash arithmetic would read 058 as octal (harness_ip_to_int).
+  local octet='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])'
+  if ! [[ "${HARNESS_SUBNET}" =~ ^${octet}\.${octet}\.${octet}\.0/24$ ]]; then
+    echo "REFUSING: KUBECLAW_E2E_SUBNET='${HARNESS_SUBNET}' is not an IPv4 a.b.c.0/24 without leading zeros (the overlay rewrite works on the first three octets)." >&2
+    return 1
+  fi
+  if [ "${HARNESS_SUBNET}" = "${HARNESS_PROTECTED_SUBNET}" ]; then
+    echo "REFUSING: ${HARNESS_PROTECTED_SUBNET} is the docker subnet of the user's live install (${HARNESS_PROTECTED_PROFILE}); no override." >&2
     return 1
   fi
   case "${HARNESS_HOST_FIXTURES}" in 0 | 1) ;; *)
@@ -240,6 +257,7 @@ harness_check_containers() {
 
 # All safety checks, run BEFORE anything is changed. Exits the calling script when one fails.
 harness_preflight() {
+  harness_refuse_live_install || exit 1
   harness_check_run_dir || exit 1
   harness_check_profile_ownership || exit 1
   harness_check_containers || exit 1
@@ -299,19 +317,25 @@ node_docker() {
 
 # ---------- background steps (cluster-up.sh, cluster-refresh.sh, shards-up.sh) ----------
 # `set -e` does not reach a background job, so every one is started with harness_bg and MUST be collected with harness_wait,
-# which waits on that PID, replays its log (prefixed with its name) and exits the script when it failed. harness_kill_bg (an
-# EXIT trap) stops any still running when the script dies early, so a failed bring-up never leaves a pull or build behind.
-declare -gA HARNESS_BG_PID=() HARNESS_BG_T0=()
+# which waits on that PID, replays its log (prefixed with its name) and exits the script when it failed. harness_check_bg
+# (called while the script waits on something else, e.g. Cilium) collects a step that already FAILED, so a broken pull is
+# reported at once instead of after the wait. Each step runs in its own process group (job control on around the spawn, as
+# gate.sh does), so harness_kill_bg (an EXIT trap) stops a step and everything it started with one group signal: TERM, a 2 s
+# grace, then KILL. No process-tree walk, no pattern matching, no pkill.
+declare -gA HARNESS_BG_PID=() HARNESS_BG_T0=() HARNESS_BG_RC=()
 HARNESS_BG_DIR="${RUN_DIR}/bringup"
 
 harness_bg() {
-  local name="$1"
+  local name="$1" had_m=0
   shift
   mkdir -p "${HARNESS_BG_DIR}"
-  "$@" >"${HARNESS_BG_DIR}/${name}.log" 2>&1 &
+  [[ $- == *m* ]] && had_m=1
+  set -m
+  "$@" >"${HARNESS_BG_DIR}/${name}.log" 2>&1 </dev/null &
   HARNESS_BG_PID[${name}]=$!
+  [ "${had_m}" = 1 ] || set +m
   HARNESS_BG_T0[${name}]=${SECONDS}
-  echo "== background: ${name} started (pid $!, log ${HARNESS_BG_DIR}/${name}.log) =="
+  echo "== background: ${name} started (pid ${HARNESS_BG_PID[${name}]}, log ${HARNESS_BG_DIR}/${name}.log) =="
 }
 
 # Waits for one step and replays its log; returns its exit status (harness_wait is the exiting form).
@@ -319,8 +343,8 @@ harness_collect() {
   local name="$1" pid rc=0
   pid="${HARNESS_BG_PID[${name}]:-}"
   [ -n "${pid}" ] || { echo "harness_wait: no background step named ${name}" >&2; return 1; }
-  wait "${pid}" || rc=$?
-  unset "HARNESS_BG_PID[${name}]"
+  if [ -n "${HARNESS_BG_RC[${name}]:-}" ]; then rc="${HARNESS_BG_RC[${name}]}"; else wait "${pid}" || rc=$?; fi
+  unset "HARNESS_BG_PID[${name}]" "HARNESS_BG_RC[${name}]"
   sed "s/^/[${name}] /" "${HARNESS_BG_DIR}/${name}.log" || true
   if [ "${rc}" -ne 0 ]; then
     echo "FATAL: background step ${name} failed (exit ${rc}); its log is above and in ${HARNESS_BG_DIR}/${name}.log" >&2
@@ -333,26 +357,48 @@ harness_wait() {
   harness_collect "$1" || exit 1
 }
 
-# A background step's PID and all its descendants, found by parent PID (no pattern matching, no pkill).
-harness_pid_tree() {
-  local child
-  echo "$1"
-  for child in $(ps -o pid= --ppid "$1" 2>/dev/null); do harness_pid_tree "${child}"; done
+# Non-zero (after replaying its log) when any step has already ended with a failure; a step that ended well is left for
+# its harness_wait.
+harness_check_bg() {
+  local name pid rc
+  for name in "${!HARNESS_BG_PID[@]}"; do
+    [ -z "${HARNESS_BG_RC[${name}]:-}" ] || continue
+    pid="${HARNESS_BG_PID[${name}]}"
+    kill -0 "${pid}" 2>/dev/null && continue
+    rc=0
+    wait "${pid}" || rc=$?
+    HARNESS_BG_RC[${name}]="${rc}"
+    if [ "${rc}" != 0 ]; then harness_collect "${name}" || true; return 1; fi
+  done
 }
 
-# The whole tree is listed BEFORE anything is signalled: a killed parent's children are re-parented and could not be found.
-harness_kill_tree() {
-  local pids
-  pids="$(harness_pid_tree "$1")"
-  # shellcheck disable=SC2086
-  kill ${pids} 2>/dev/null || true
+# Runs CMD in the foreground while polling the background steps every 5 s (harness_check_bg); returns CMD's status.
+harness_while_bg() {
+  local pid rc=0
+  "$@" &
+  pid=$!
+  while kill -0 "${pid}" 2>/dev/null; do
+    harness_check_bg || { kill "${pid}" 2>/dev/null; exit 1; }
+    sleep 5 &
+    wait $! || true
+  done
+  wait "${pid}" || rc=$?
+  return "${rc}"
+}
+
+harness_kill_group() {
+  local n=0
+  kill -TERM -- "-$1" 2>/dev/null || return 0
+  while kill -0 -- "-$1" 2>/dev/null && [ "${n}" -lt 20 ]; do sleep 0.1; n=$((n + 1)); done
+  kill -KILL -- "-$1" 2>/dev/null || true
 }
 
 harness_kill_bg() {
   local name
   for name in "${!HARNESS_BG_PID[@]}"; do
+    [ -z "${HARNESS_BG_RC[${name}]:-}" ] || continue
     echo "== background: stopping ${name} (the script is exiting before it was collected) ==" >&2
-    harness_kill_tree "${HARNESS_BG_PID[${name}]}"
+    harness_kill_group "${HARNESS_BG_PID[${name}]}"
   done
 }
 
