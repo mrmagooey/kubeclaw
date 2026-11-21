@@ -2585,6 +2585,14 @@ impl OidcWebSession {
             idempotency_key,
         )?)
     }
+
+    /// A fresh Dex login for the same (fixed mock) identity and conversation: a long test uses it
+    /// before a late call instead of holding the first token past Dex's `idTokens` lifetime.
+    pub fn fresh_token(&self) -> Result<String> {
+        let dex_base = format!("http://127.0.0.1:{}", self._dex.local_port);
+        login_via_dex(&self.client, &dex_base, &self.web_base, &self.conversation)
+            .context("re-logging in through Dex for a fresh token")
+    }
 }
 
 /// Everything the existing OIDC e2e tests inline after seeding: mint channel-web's workload token,
