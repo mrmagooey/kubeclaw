@@ -177,3 +177,65 @@ harness_stop_port_forwards() {
 harness_delete_profile() {
   do_destructive "minikube delete -p ${PROFILE}" minikube delete -p "${PROFILE}"
 }
+
+# The profile node's own dockerd (not the host's): captured first so a failing docker-env is an error, and applied in a
+# subshell so the caller's DOCKER_HOST is never left pointing at the node.
+node_docker() {
+  local env_out
+  env_out="$(minikube -p "${PROFILE}" docker-env)" || { echo "minikube -p ${PROFILE} docker-env failed" >&2; return 1; }
+  ( eval "${env_out}"; [ -n "${DOCKER_HOST:-}" ] || { echo "docker-env did not set DOCKER_HOST" >&2; exit 1; }; docker "$@" )
+}
+
+# ---------- background steps (cluster-up.sh, cluster-refresh.sh, shards-up.sh) ----------
+# `set -e` does not reach a background job, so every one is started with harness_bg and MUST be collected with harness_wait,
+# which waits on that PID, replays its log (prefixed with its name) and exits the script when it failed. harness_kill_bg (an
+# EXIT trap) stops any still running when the script dies early, so a failed bring-up never leaves a pull or build behind.
+declare -gA HARNESS_BG_PID=() HARNESS_BG_T0=()
+HARNESS_BG_DIR="${RUN_DIR}/bringup"
+
+harness_bg() {
+  local name="$1"
+  shift
+  mkdir -p "${HARNESS_BG_DIR}"
+  "$@" >"${HARNESS_BG_DIR}/${name}.log" 2>&1 &
+  HARNESS_BG_PID[${name}]=$!
+  HARNESS_BG_T0[${name}]=${SECONDS}
+  echo "== background: ${name} started (pid $!, log ${HARNESS_BG_DIR}/${name}.log) =="
+}
+
+harness_wait() {
+  local name="$1" pid rc=0
+  pid="${HARNESS_BG_PID[${name}]:-}"
+  [ -n "${pid}" ] || { echo "harness_wait: no background step named ${name}" >&2; exit 1; }
+  wait "${pid}" || rc=$?
+  unset "HARNESS_BG_PID[${name}]"
+  sed "s/^/[${name}] /" "${HARNESS_BG_DIR}/${name}.log" || true
+  if [ "${rc}" -ne 0 ]; then
+    echo "FATAL: background step ${name} failed (exit ${rc}); its log is above and in ${HARNESS_BG_DIR}/${name}.log" >&2
+    exit 1
+  fi
+  echo "== background: ${name} done ($((SECONDS - HARNESS_BG_T0[${name}])) s) =="
+}
+
+# A background step's PID and all its descendants, found by parent PID (no pattern matching, no pkill).
+harness_pid_tree() {
+  local child
+  echo "$1"
+  for child in $(ps -o pid= --ppid "$1" 2>/dev/null); do harness_pid_tree "${child}"; done
+}
+
+# The whole tree is listed BEFORE anything is signalled: a killed parent's children are re-parented and could not be found.
+harness_kill_tree() {
+  local pids
+  pids="$(harness_pid_tree "$1")"
+  # shellcheck disable=SC2086
+  kill ${pids} 2>/dev/null || true
+}
+
+harness_kill_bg() {
+  local name
+  for name in "${!HARNESS_BG_PID[@]}"; do
+    echo "== background: stopping ${name} (the script is exiting before it was collected) ==" >&2
+    harness_kill_tree "${HARNESS_BG_PID[${name}]}"
+  done
+}

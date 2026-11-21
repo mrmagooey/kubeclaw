@@ -21,11 +21,7 @@ TLS_DIR="${SCRIPT_DIR}/.acme-tls"
 VAULT_IMAGE="hashicorp/vault:1.17.6"
 HTTPBIN_IMAGE="mccutchen/go-httpbin:v2.15.0"
 
-minikube_docker() {
-  local env_out
-  env_out="$(minikube -p "${PROFILE}" docker-env)" || { echo "minikube docker-env failed" >&2; return 1; }
-  ( eval "${env_out}"; [ -n "${DOCKER_HOST:-}" ] || { echo "docker-env did not set DOCKER_HOST" >&2; exit 1; }; docker "$@" )
-}
+# The node's dockerd: node_docker in harness-lib.sh.
 
 # The fixture leaf covers every name the e2e tests dial: api/other (dynamic services), pub/x.pub (public egress),
 # x.tcp.acme.test (tcp entries).
@@ -108,15 +104,21 @@ pre() {
   kubectl create secret generic dynamic-ca -n "${NAMESPACE}" \
     --from-file=ca.pem="${TLS_DIR}/ca.pem" --dry-run=client -o yaml | kubectl apply -f -
 
-  echo "== pulling ${VAULT_IMAGE} into minikube's docker daemon =="
-  minikube_docker pull "${VAULT_IMAGE}" >/dev/null
+  # cluster-up.sh streams it in from the host daemon (build-images.sh THIRD_PARTY_IMAGES); pulled here only when this
+  # script runs against a node that lacks it.
+  if node_docker image inspect "${VAULT_IMAGE}" >/dev/null 2>&1; then
+    echo "== ${VAULT_IMAGE} is already in minikube's docker daemon =="
+  else
+    echo "== pulling ${VAULT_IMAGE} into minikube's docker daemon =="
+    node_docker pull "${VAULT_IMAGE}" >/dev/null
+  fi
 
   echo "== pushing tool-http-request:e2e to the registry addon (the e2e registers it by digest) =="
   local registry_ip
   registry_ip="$(kubectl -n kube-system get svc registry -o jsonpath='{.spec.clusterIP}')"
   [ -n "${registry_ip}" ] || { echo "registry addon Service has no clusterIP" >&2; exit 1; }
-  minikube_docker tag tool-http-request:e2e "${registry_ip}:80/tool-http-request:e2e"
-  minikube_docker push "${registry_ip}:80/tool-http-request:e2e" >/dev/null
+  node_docker tag tool-http-request:e2e "${registry_ip}:80/tool-http-request:e2e"
+  node_docker push "${registry_ip}:80/tool-http-request:e2e" >/dev/null
 }
 
 post() {

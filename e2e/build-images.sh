@@ -9,6 +9,8 @@
 #   e2e/build-images.sh                  build only (host daemon)
 #   e2e/build-images.sh --load PROFILE   build, then load all images into PROFILE
 #   e2e/build-images.sh --load-only PROFILE   load already-built images (no build)
+#   e2e/build-images.sh --prefetch       pull the third-party images into the HOST daemon if missing
+#   e2e/build-images.sh --list-images    print every tag a load sends (e2e images, then third-party)
 #   e2e/build-images.sh -h | --help
 #
 # Daemon: builds always target the DEFAULT LOCAL Docker socket. DOCKER_HOST,
@@ -26,6 +28,13 @@
 # captured first (never `eval "$(...)"`, which hides failure) and applied in a
 # subshell so this script never leaves DOCKER_HOST pointing at it. After the
 # load every tag is verified to exist in the profile's daemon.
+#
+# Third-party images (THIRD_PARTY_IMAGES) ride in the same stream: pulled ONCE into the host daemon (--prefetch, or on
+# demand by a load) and then always loaded from there, so a fresh node never pulls them from the internet and a
+# Docker Hub rate limit or outage cannot fail a bring-up that has run once on this host. Only TAG references can go
+# this way: a `docker save` of a digest reference carries no name, and a node-side pull by digest re-downloads the
+# layers anyway (the loaded layers have no registry blob mapping), so digest-pinned images (conduit, postgres) stay
+# node-side pulls (cluster-up.sh runs the conduit one in the background).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -50,6 +59,21 @@ IMAGES=(
   "kubeclaw-channel-irc:e2e=channel-irc"
   "kubeclaw-channel-device:e2e=channel-device"
   "kubeclaw-tcp-echo:e2e=tcp-echo"
+)
+
+# Tag-referenced third-party images the node runs. Each must match its manifest's `image:` exactly
+# (harness_safety.rs pins this list against e2e/manifests and deploy/base).
+#   dexidp/dex            e2e/manifests/dex.yaml
+#   hashicorp/vault       e2e/manifests/vault.yaml
+#   coredns/coredns       deploy/base/{broker-dns,restricted-dns}.yaml, e2e/manifests/fake-public-dns.yaml
+#   mccutchen/go-httpbin  e2e/manifests/echo-upstream.yaml (the host fixtures run it on the host daemon too)
+#   busybox               the DNS-probe Pods install_e2e.rs starts mid-run (kubectl run --image=busybox:1.36)
+THIRD_PARTY_IMAGES=(
+  "dexidp/dex:v2.41.1"
+  "hashicorp/vault:1.17.6"
+  "coredns/coredns:1.11.3"
+  "mccutchen/go-httpbin:v2.15.0"
+  "busybox:1.36"
 )
 
 # Always the host daemon, even if the caller's shell has minikube's docker-env.
@@ -78,10 +102,28 @@ build() {
   done
 }
 
+# Pulls each third-party image into the host daemon unless it is already there (a cache: no registry round trip when present).
+prefetch() {
+  need docker
+  local ref
+  for ref in "${THIRD_PARTY_IMAGES[@]}"; do
+    if docker image inspect "${ref}" >/dev/null 2>&1; then continue; fi
+    echo "== pulling ${ref} into the host daemon (once; later loads reuse it) =="
+    docker pull "${ref}" >/dev/null
+  done
+}
+
+all_tags() {
+  local entry
+  for entry in "${IMAGES[@]}"; do echo "${entry%%=*}"; done
+  printf '%s\n' "${THIRD_PARTY_IMAGES[@]}"
+}
+
 load() {
-  local profile="$1" entry tag tags=() env_out
+  local profile="$1" tag tags=() env_out
   need docker; need minikube
-  for entry in "${IMAGES[@]}"; do tags+=("${entry%%=*}"); done
+  prefetch
+  mapfile -t tags < <(all_tags)
   echo "== loading ${#tags[@]} images into minikube profile ${profile} =="
   # Capture first so set -e aborts if docker-env fails.
   if ! env_out="$(minikube -p "${profile}" docker-env)"; then
@@ -105,5 +147,7 @@ case "${1:-}" in
   "") build ;;
   --load) [ -n "${2:-}" ] || { usage; exit 2; }; build; load "$2" ;;
   --load-only) [ -n "${2:-}" ] || { usage; exit 2; }; load "$2" ;;
+  --prefetch) prefetch ;;
+  --list-images) all_tags ;;
   *) usage; exit 2 ;;
 esac

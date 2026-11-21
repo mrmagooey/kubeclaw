@@ -616,3 +616,110 @@ fn tests_can_only_reach_the_shims_never_a_real_cluster_tool() {
         );
     }
 }
+
+// ---------- bring-up overlap (background steps) and the image stream ----------
+
+/// Runs `body` in bash after sourcing harness-lib.sh, with RUN_DIR in a private temp dir. No cluster tool is reached.
+fn lib_bash(sb: &Sandbox, body: &str) -> Output {
+    Command::new("bash")
+        .args(["-c", &format!("set -euo pipefail; source \"$1/harness-lib.sh\"; {body}"), "_"])
+        .arg(e2e_root())
+        .env_clear()
+        .env("PATH", sb.path())
+        .env("SHIM_LOG", sb.dir.join("shim.log"))
+        .env("KUBECLAW_E2E_RUN_DIR", sb.run_dir())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_failed_background_step_ends_the_script_and_a_passing_one_does_not() {
+    let sb = Sandbox::new();
+    let out = lib_bash(
+        &sb,
+        "harness_bg good sh -c 'echo fine'; harness_bg bad sh -c 'echo broken-step >&2; exit 3'; \
+         harness_wait good; echo after-good; harness_wait bad; echo after-bad",
+    );
+    assert!(!out.status.success(), "{}", stdout(&out));
+    let (so, se) = (stdout(&out), stderr(&out));
+    assert!(so.contains("[good] fine") && so.contains("after-good"), "{so}");
+    assert!(so.contains("[bad] broken-step"), "the failed step's log is replayed: {so}");
+    assert!(se.contains("background step bad failed (exit 3)"), "{se}");
+    assert!(!so.contains("after-bad"), "the script must stop at the failed step: {so}");
+    // A step that is never started cannot be waited on silently.
+    let out = lib_bash(&sb, "harness_wait nope");
+    assert!(!out.status.success() && stderr(&out).contains("no background step named nope"), "{}", stderr(&out));
+}
+
+#[test]
+fn an_early_exit_kills_every_uncollected_background_step_and_its_children() {
+    let sb = Sandbox::new();
+    let marker = sb.dir.join("child.pid");
+    let out = lib_bash(
+        &sb,
+        &format!(
+            "trap harness_kill_bg EXIT; harness_bg slow sh -c 'sleep 300 & echo $! > {m}; wait'; \
+             for i in $(seq 1 50); do [ -s {m} ] && break; sleep 0.1; done; false",
+            m = marker.display()
+        ),
+    );
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("stopping slow"), "{}", stderr(&out));
+    let pid: u32 = std::fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Path::new(&format!("/proc/{pid}")).exists()
+        && !std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default().contains(") Z ")
+    {
+        assert!(Instant::now() < deadline, "the background step's child {pid} survived the exit");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn image_list() -> Vec<String> {
+    let out = Command::new("bash").arg(e2e_root().join("build-images.sh")).arg("--list-images").output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    stdout(&out).lines().map(str::to_string).collect()
+}
+
+/// Every non-e2e `image:` the overlay deploys, from the manifest sources (deploy/base and e2e/manifests).
+fn manifest_images() -> Vec<String> {
+    let mut images = vec![];
+    for dir in [e2e_root().join("manifests"), e2e_root().join("../deploy/base")] {
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            let text = std::fs::read_to_string(e.path()).unwrap_or_default();
+            for l in text.lines() {
+                if let Some(img) = l.trim().strip_prefix("image: ") {
+                    if !img.ends_with(":e2e") {
+                        images.push(img.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    images
+}
+
+#[test]
+fn the_image_stream_carries_every_tag_referenced_third_party_image_the_overlay_runs() {
+    let streamed = image_list();
+    let third: Vec<&String> = streamed.iter().filter(|t| !t.ends_with(":e2e")).collect();
+    assert!(third.iter().all(|t| !t.contains('@')), "a digest reference cannot ride a docker save stream: {third:?}");
+    let manifests = manifest_images();
+    for img in &manifests {
+        if img.contains('@') {
+            continue; // digest-pinned: pulled node-side (build-images.sh header)
+        }
+        assert!(third.contains(&img), "{img} is deployed by the overlay but not in build-images.sh THIRD_PARTY_IMAGES");
+    }
+    for t in &third {
+        let used = manifests.contains(t)
+            || (t.as_str() == "busybox:1.36"
+                && std::fs::read_to_string(e2e_root().join("tests/install_e2e.rs")).unwrap().contains("--image=busybox:1.36"));
+        assert!(used, "THIRD_PARTY_IMAGES names {t}, which nothing deploys any more");
+    }
+    // cluster-up.sh no longer pulls these node-side.
+    let up = std::fs::read_to_string(e2e_root().join("cluster-up.sh")).unwrap();
+    for t in &third {
+        assert!(!up.contains(&format!("pull {t}")), "cluster-up.sh still pulls {t}");
+    }
+}
