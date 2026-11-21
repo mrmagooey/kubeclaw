@@ -403,7 +403,7 @@ if [ -n "$KUBECLAW_E2E_RUN_DIR" ]; then
   done
   if [ -e "$SHIM_DIR/plant" ]; then
     bash -c 'exec -a "@K@ --context kubeclaw-v2 port-forward" sleep 60' >/dev/null 2>&1 &
-    echo $! >> "$KUBECLAW_E2E_RUN_DIR/port-forward.pids"; echo "$!" >> "$SHIM_DIR/planted"
+    echo $! >> "$KUBECLAW_E2E_RUN_DIR/port-forward.pids"; echo "$!" >> "$SHIM_DIR/planted"; echo "$!" > "$SHIM_DIR/planted.$stem"
   fi
 fi
 planf="$SHIM_DIR/plan.$stem"
@@ -412,9 +412,22 @@ case "$step" in
   build-fail) echo "error: could not compile \`kubeclaw-e2e\`"; exit 101 ;;
   fail-outage) touch "$SHIM_DIR/api-down"; (sleep 1; rm -f "$SHIM_DIR/api-down") >/dev/null 2>&1 & echo "error: The connection to the server 127.0.0.1:8443 was refused"; echo "test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured"; exit 101 ;;
   fail-refused) echo "error: connection refused (an assertion about blocked egress)"; echo "test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured"; exit 101 ;;
+  fail-outage-named) touch "$SHIM_DIR/api-down"; (sleep 1; rm -f "$SHIM_DIR/api-down") >/dev/null 2>&1 & echo "error: The connection to the server 127.0.0.1:8443 was refused"; echo "test t::alpha ... ok"; echo "test t::beta ... FAILED"; echo "test t::gamma - should panic ... FAILED"; echo "test result: FAILED. 1 passed; 2 failed; 1 ignored; 0 measured"; exit 101 ;;
+  fail-named-highload) echo "20.00 20 20 1" > "$GATE_LOADAVG_FILE"; echo "test t::beta ... FAILED"; echo "test result: FAILED. 4 passed; 1 failed; 2 ignored; 0 measured"; exit 101 ;;
+  fail-named-count-mismatch) echo "20.00 20 20 1" > "$GATE_LOADAVG_FILE"; echo "test t::beta ... FAILED"; echo "thread panicked outside a test"; echo "test result: FAILED. 4 passed; 3 failed; 0 ignored; 0 measured"; exit 101 ;;
+  fail-named-always) echo "test t::beta ... FAILED"; echo "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured"; exit 101 ;;
+  slow) echo "start $stem" >> "$SHIM_LOG"; sleep "${SHIM_SLOW:-2}" & sp=$!; echo $sp >> "$SHIM_DIR/sleepers"; wait $sp
+     if [ -e "$SHIM_DIR/planted.$stem" ]; then p=$(cat "$SHIM_DIR/planted.$stem"); if [ -n "$(tr -d '\0' < /proc/$p/cmdline 2>/dev/null)" ]; then echo "own-forward-alive $stem" >> "$SHIM_LOG"; else echo "own-forward-dead $stem" >> "$SHIM_LOG"; fi; fi
+     echo "end $stem" >> "$SHIM_LOG"; echo "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured"; exit 0 ;;
   fail-plain) echo "assertion failed: x"; echo "test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured"; exit 101 ;;
   fail-plain-highload) echo "20.00 20 20 1" > "$GATE_LOADAVG_FILE"; echo "assertion failed: y"; echo "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured"; exit 101 ;;
-  *) echo "1.00 1 1 1" > "$GATE_LOADAVG_FILE"; echo "test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out"; exit 0 ;;
+  *) echo "1.00 1 1 1" > "$GATE_LOADAVG_FILE"
+     case "$*" in *--exact*)
+       n=0; seen=""; for a in "$@"; do [ -n "$seen" ] && n=$((n+1)); [ "$a" = --exact ] && seen=1; done
+       [ -e "$SHIM_DIR/exact-runs-none" ] && n=0
+       echo "test result: ok. $n passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"; exit 0 ;;
+     esac
+     echo "test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out"; exit 0 ;;
 esac
 "#;
         let kubectl = r#"#!/bin/sh
@@ -463,13 +476,18 @@ exit 0
     }
 
     fn run_with(&self, extra: &[&str], tier_args: &[&str], envs: &[(&str, &str)], path_override: Option<String>) -> Output {
+        self.command(extra, tier_args, envs, path_override, true).output().unwrap()
+    }
+
+    /// The gate command; `with_out` false leaves --out off (the default per-profile directory under TMPDIR=<shim dir>).
+    fn command(&self, extra: &[&str], tier_args: &[&str], envs: &[(&str, &str)], path_override: Option<String>, with_out: bool) -> Command {
         let path = path_override.unwrap_or_else(|| format!("{}:{}", self.dir.display(), std::env::var("PATH").unwrap()));
         let mut cmd = Command::new("bash");
         clear_gate_env(&mut cmd);
         // Each shim run owns its output directory (the default one is named by the second and would collide across parallel tests).
         let out_dir = self.dir.join(format!("out-{}", N.fetch_add(1, Ordering::SeqCst)));
         cmd.arg(e2e_root().join("gate.sh"));
-        if !extra.contains(&"--resume") {
+        if with_out && !extra.contains(&"--resume") {
             cmd.arg("--out").arg(&out_dir);
         }
         cmd.args(extra)
@@ -481,9 +499,9 @@ exit 0
             .env("GATE_TEST_FAST", "1")
             .env("GATE_LOADAVG_FILE", self.dir.join("loadavg"))
             .env_remove("KUBECLAW_E2E_PROFILE")
-            .envs(envs.iter().copied())
-            .output()
-            .unwrap()
+            .env("TMPDIR", &self.dir)
+            .envs(envs.iter().copied());
+        cmd
     }
 
     fn log(&self) -> String {
@@ -775,8 +793,9 @@ fn a_fresh_cluster_is_seeded_once_before_the_first_cluster_file() {
     assert_eq!(seed_runs(&log), 1, "{log}");
     let seed = log.find("--example seed_signing_key").unwrap();
     let first_cluster = log.find("cargo test --test egress").unwrap();
-    let no_cluster = log.find("cargo test --test harness_safety").unwrap();
-    assert!(no_cluster < seed && seed < first_cluster, "seed after the no-cluster files, before the first cluster file: {log}");
+    // the no-cluster section runs concurrently, so only the seed-before-first-cluster-file order is defined
+    assert!(log.contains("cargo test --test harness_safety"), "{log}");
+    assert!(seed < first_cluster, "seed before the first cluster file: {log}");
     let (_, lines) = summary_of(&out);
     assert_eq!(statuses(&lines, "egress"), ["ok"]);
     assert_eq!(statuses(&lines, "turn"), ["ok"]);
@@ -827,4 +846,293 @@ fn a_failed_seed_is_reported_and_left_to_the_readiness_probe() {
     let (_, lines) = summary_of(&out);
     // The shim's readiness probe answers ready, so the files still run: a failed seed is never itself a verdict.
     assert_eq!(statuses(&lines, "egress"), ["ok"], "{lines:?}");
+}
+
+// ---------- retries rerun only the failed tests ----------
+
+fn last_record(lines: &[String], stem: &str) -> String {
+    lines.iter().rev().find(|l| l.split_whitespace().nth(1) == Some(stem)).cloned().unwrap_or_default()
+}
+
+fn cargo_calls(s: &Shim, stem: &str) -> Vec<String> {
+    s.log().lines().filter(|l| l.starts_with(&format!("cargo test --test {stem} "))).map(str::to_string).collect()
+}
+
+#[test]
+fn an_outage_retry_reruns_only_the_failed_tests_and_the_counts_are_merged() {
+    let s = Shim::new();
+    s.plan("turn", &["fail-outage-named", "pass"]);
+    let out = s.run(&[], &["--tier", "files", "turn"]);
+    let (_, lines) = summary_of(&out);
+    assert_eq!(statuses(&lines, "turn"), ["OUTAGE", "ok"], "{lines:?}");
+    let calls = cargo_calls(&s, "turn");
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(!calls[0].contains("--exact"), "{calls:?}");
+    // `- should panic` is stripped; names keep their order
+    assert!(calls[1].ends_with("-- --test-threads=1 --exact t::beta t::gamma"), "{calls:?}");
+    let rec = last_record(&lines, "turn");
+    // 1 passed in the whole-file attempt + 2 in the rerun; the whole-file attempt's 1 ignored is kept
+    assert!(rec.contains("passed=3 failed=0 ignored=1") && rec.contains("retry=partial"), "{rec}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("tests: passed=3 failed=0 ignored=1"), "{stdout}");
+    assert_eq!(out.status.code(), Some(0));
+}
+
+#[test]
+fn the_load_retry_reruns_only_the_failed_test_and_is_flaky_load() {
+    let s = Shim::new();
+    s.plan("turn", &["fail-named-highload", "pass"]);
+    let out = s.run(&[], &["--tier", "files", "turn"]);
+    let (_, lines) = summary_of(&out);
+    assert_eq!(statuses(&lines, "turn"), ["REAL_FAIL", "FLAKY_LOAD"], "{lines:?}");
+    assert!(cargo_calls(&s, "turn")[1].ends_with("--exact t::beta"));
+    assert!(last_record(&lines, "turn").contains("passed=5 failed=0 ignored=2"), "{lines:?}");
+    assert_eq!(out.status.code(), Some(0));
+}
+
+#[test]
+fn owner_and_teardown_files_are_retried_whole() {
+    for stem in ["secret_backends", "capability_user_credentials", "capability_health"] {
+        let s = Shim::new();
+        s.plan(stem, &["fail-outage-named", "pass"]);
+        let out = s.run(&[], &["--tier", "files", stem]);
+        let calls = cargo_calls(&s, stem);
+        assert_eq!(calls.len(), 2, "{stem}: {calls:?}");
+        assert!(calls.iter().all(|c| !c.contains("--exact")), "{stem} must be rerun whole: {calls:?}");
+        let (_, lines) = summary_of(&out);
+        assert!(last_record(&lines, stem).contains("passed=3 failed=0 ignored=1") && !last_record(&lines, stem).contains("retry="), "{lines:?}");
+    }
+}
+
+#[test]
+fn unparsable_failures_fall_back_to_the_whole_file() {
+    // no `test x ... FAILED` lines at all (the existing fail-outage step), and a name count that differs from the result line's failed count
+    for step in ["fail-outage", "fail-named-count-mismatch"] {
+        let s = Shim::new();
+        s.plan("turn", &[step, "pass"]);
+        let out = s.run(&[], &["--tier", "files", "turn"]);
+        let calls = cargo_calls(&s, "turn");
+        assert_eq!(calls.len(), 2, "{step}: {calls:?}");
+        assert!(calls.iter().all(|c| !c.contains("--exact")), "{step}: {calls:?}");
+        let (_, lines) = summary_of(&out);
+        assert!(last_record(&lines, "turn").contains("passed=3 failed=0 ignored=1"), "{step}: {lines:?}");
+        assert_eq!(out.status.code(), Some(0));
+    }
+}
+
+#[test]
+fn a_partial_rerun_that_selects_other_than_the_named_tests_is_not_trusted() {
+    let s = Shim::new();
+    std::fs::write(s.dir.join("exact-runs-none"), "").unwrap();
+    s.plan("turn", &["fail-named-highload", "pass"]);
+    let out = s.run(&[], &["--tier", "files", "turn"]);
+    let calls = cargo_calls(&s, "turn");
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert!(calls[1].contains("--exact") && !calls[2].contains("--exact"), "{calls:?}");
+    let (_, lines) = summary_of(&out);
+    assert_eq!(statuses(&lines, "turn"), ["REAL_FAIL", "FLAKY_LOAD"], "{lines:?}");
+    assert!(last_record(&lines, "turn").contains("passed=3 failed=0 ignored=1"), "{lines:?}");
+}
+
+#[test]
+fn a_still_failing_partial_rerun_reports_only_its_own_failures() {
+    let s = Shim::new();
+    s.plan("turn", &["fail-named-highload", "fail-named-always"]);
+    let out = s.run(&[], &["--tier", "files", "turn"]);
+    let (_, lines) = summary_of(&out);
+    assert_eq!(statuses(&lines, "turn"), ["REAL_FAIL", "REAL_FAIL"], "{lines:?}");
+    // 4 passed earlier + 0 now; 1 still failing; 2 ignored
+    assert!(last_record(&lines, "turn").contains("passed=4 failed=1 ignored=2"), "{lines:?}");
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn every_file_with_a_zz_teardown_is_listed_for_whole_file_retry() {
+    let whole: BTreeSet<_> = list("gate/whole-file-retry.txt").into_iter().collect();
+    for s in &whole {
+        assert!(all_stems().contains(s), "whole-file-retry.txt names {s}, which is not a file in e2e/tests");
+        assert!(!no_cluster().contains(s), "{s} is a no-cluster file; retries only apply to cluster files");
+    }
+    for owner in support::BACKEND_OWNER_BINARIES {
+        assert!(whole.contains(*owner), "owner file {owner} must be retried whole");
+    }
+    for stem in all_stems() {
+        let src = std::fs::read_to_string(e2e_root().join(format!("tests/{stem}.rs"))).unwrap();
+        let declares_zz = src.lines().any(|l| {
+            let l = l.trim_start();
+            l.starts_with("fn zz_") || l.starts_with("async fn zz_")
+        });
+        if declares_zz && !no_cluster().contains(&stem) && stem != "gate_selection" {
+            assert!(whole.contains(&stem), "{stem} declares a zz_ test (ordered teardown) but is not in gate/whole-file-retry.txt");
+        }
+    }
+}
+
+// ---------- the no-cluster section overlaps the cluster section ----------
+
+#[test]
+fn the_no_cluster_section_runs_concurrently_and_its_records_are_merged_whole() {
+    let s = Shim::new();
+    s.plan("harness_safety", &["slow"]);
+    s.plan("turn", &["slow"]);
+    let out = s.run(&[], &["--tier", "files", "harness_safety", "turn"]);
+    let log = s.log();
+    let pos = |needle: &str| log.find(needle).unwrap_or_else(|| panic!("{needle} missing: {log}"));
+    assert!(pos("start harness_safety") < pos("end harness_safety") && pos("start turn") < pos("end harness_safety"), "sections did not overlap: {log}");
+    assert!(pos("start harness_safety") < pos("end turn") && pos("start turn") < pos("end turn"), "{log}");
+    let (dir, lines) = summary_of(&out);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    for l in &lines {
+        assert!(l.split_whitespace().count() >= 9 && l.split_whitespace().nth(2).unwrap().starts_with("attempt="), "torn/interleaved record: {l:?}");
+    }
+    assert!(!Path::new(&dir).join("summary.nocluster.part").exists(), "the part file must be merged away");
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("files: ok=2 not_ok=0 selected=2"));
+}
+
+#[test]
+fn the_no_cluster_section_never_reaps_the_cluster_files_forwards() {
+    // Every cargo run plants a forward; the slow cluster file checks at its end that its own forward is still alive:
+    // the nc file finishing (slowly or fast) mid-run must not kill the one planted for the running cluster file.
+    let s = Shim::new();
+    let rd = run_dir(&s);
+    std::fs::write(s.dir.join("plant"), "").unwrap();
+    s.plan("turn", &["slow"]);
+    s.plan("harness_safety", &["pass"]);
+    let out = s.run_with(&[], &["--tier", "files", "harness_safety", "turn"], &[("KUBECLAW_E2E_RUN_DIR", rd.to_str().unwrap()), ("SHIM_SLOW", "3")], None);
+    assert_eq!(out.status.code(), Some(0));
+    let log = s.log();
+    assert!(log.contains("own-forward-alive turn"), "the no-cluster file's end killed the running cluster file's forward: {log}");
+    let planted: Vec<u32> = std::fs::read_to_string(s.dir.join("planted")).unwrap().lines().map(|l| l.trim().parse().unwrap()).collect();
+    assert_eq!(planted.len(), 2);
+    for p in planted {
+        assert!(wait_dead(p), "forward {p} was never reaped");
+    }
+}
+
+#[test]
+fn term_stops_both_sections_and_merges_what_the_background_section_recorded() {
+    let s = Shim::new();
+    s.plan("harness_safety", &["pass"]);
+    s.plan("kube_context_pin", &["slow"]); // second no-cluster file: still running at TERM
+    s.plan("turn", &["slow"]);
+    let mut cmd = s.command(&[], &["--tier", "files", "kube_context_pin", "harness_safety", "turn"], &[("SHIM_SLOW", "30")], None, true);
+    let mut child = cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().unwrap();
+    // wait until both slow files started
+    for _ in 0..100 {
+        let l = s.log();
+        if l.contains("start turn") && l.contains("start kube_context_pin") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(s.log().contains("start turn") && s.log().contains("start kube_context_pin"), "{}", s.log());
+    unsafe { libc_kill(child.id() as i32, 15) };
+    let st = child.wait().unwrap();
+    assert_eq!(st.code(), Some(143));
+    let sleepers: Vec<u32> = std::fs::read_to_string(s.dir.join("sleepers")).unwrap().lines().map(|l| l.trim().parse().unwrap()).collect();
+    assert_eq!(sleepers.len(), 2);
+    for p in sleepers {
+        assert!(wait_dead(p), "child {p} of a section survived TERM");
+    }
+    // the finished nc record survived the kill (merged), and no part file is left behind
+    let outd = std::fs::read_dir(&s.dir).unwrap().flatten().map(|e| e.path()).find(|p| p.file_name().unwrap().to_string_lossy().starts_with("out-")).unwrap();
+    let summary = std::fs::read_to_string(outd.join("summary.txt")).unwrap();
+    assert!(summary.contains(" harness_safety "), "{summary}");
+    assert!(!outd.join("summary.nocluster.part").exists());
+}
+
+extern "C" {
+    #[link_name = "kill"]
+    fn libc_kill(pid: i32, sig: i32) -> i32;
+}
+
+#[test]
+fn a_leftover_part_file_is_merged_on_resume() {
+    let s = Shim::new();
+    let out_dir = s.dir.join("resume-dir");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::write(
+        out_dir.join("summary.nocluster.part"),
+        "ok harness_safety attempt=1 secs=1 passed=2 failed=0 ignored=0 load_start=0.1 load_end=0.1\n",
+    )
+    .unwrap();
+    let out = s.run(&["--resume", out_dir.to_str().unwrap()], &["--tier", "files", "harness_safety"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("skip harness_safety (ok, --resume)"));
+    assert!(!out_dir.join("summary.nocluster.part").exists());
+    assert_eq!(s.log().matches("cargo test --test harness_safety").count(), 0);
+}
+
+// ---------- several gates at once ----------
+
+#[test]
+fn two_gates_with_different_profiles_use_different_default_output_directories() {
+    let s = Shim::new();
+    let mut a = s.command(&[], &["--tier", "files", "turn"], &[("KUBECLAW_E2E_PROFILE", "shard-a")], None, false);
+    let mut b = s.command(&[], &["--tier", "files", "turn"], &[("KUBECLAW_E2E_PROFILE", "shard-b")], None, false);
+    let (ca, cb) = (a.stdout(std::process::Stdio::piped()).spawn().unwrap(), b.stdout(std::process::Stdio::piped()).spawn().unwrap());
+    let (oa, ob) = (ca.wait_with_output().unwrap(), cb.wait_with_output().unwrap());
+    assert_eq!(oa.status.code(), Some(0));
+    assert_eq!(ob.status.code(), Some(0));
+    let dir = |o: &Output| String::from_utf8_lossy(&o.stdout).lines().next().unwrap().to_string();
+    assert_ne!(dir(&oa), dir(&ob));
+    assert!(dir(&oa).contains("shard-a") && dir(&ob).contains("shard-b"), "{} {}", dir(&oa), dir(&ob));
+}
+
+#[test]
+fn a_second_gate_on_the_same_output_directory_is_refused() {
+    let s = Shim::new();
+    s.plan("turn", &["slow"]);
+    let od = s.dir.join("shared-out");
+    let mut first = s.command(&["--out", od.to_str().unwrap()], &["--tier", "files", "turn"], &[("SHIM_SLOW", "5")], None, false);
+    let mut c1 = first.stdout(std::process::Stdio::null()).spawn().unwrap();
+    for _ in 0..100 {
+        if s.log().contains("start turn") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let second = s.command(&["--out", od.to_str().unwrap()], &["--tier", "files", "harness_safety"], &[], None, false).output().unwrap();
+    assert_eq!(second.status.code(), Some(2), "{}", String::from_utf8_lossy(&second.stderr));
+    assert!(String::from_utf8_lossy(&second.stderr).contains("another gate is already using"));
+    let _ = c1.wait();
+}
+
+// ---------- refresh-baseline.sh ----------
+
+#[test]
+fn refresh_baseline_rewrites_from_the_last_good_attempt_and_keeps_absent_stems() {
+    let s = Shim::new();
+    let base = s.dir.join("baseline.txt");
+    std::fs::write(&base, "900.00 alpha 9\n700.00 beta 7\n500.00 gamma 5\n300.00 delta 3\n").unwrap();
+    let summary = s.dir.join("summary.txt");
+    std::fs::write(
+        &summary,
+        "\
+ok alpha attempt=1 secs=100 passed=4 failed=0 ignored=1 load_start=1 load_end=1
+REAL_FAIL beta attempt=1 secs=40 passed=1 failed=2 ignored=0 load_start=1 load_end=30
+FLAKY_LOAD beta attempt=2 secs=60 passed=3 failed=0 ignored=0 load_start=1 load_end=1
+OUTAGE gamma attempt=1 secs=50 passed=1 failed=1 ignored=0 load_start=1 load_end=1
+OUTAGE gamma attempt=2 secs=30 passed=1 failed=1 ignored=0 load_start=1 load_end=1
+ok newone attempt=1 secs=7 passed=2 failed=0 ignored=0 load_start=1 load_end=1
+REAL_FAIL delta attempt=1 secs=9 passed=0 failed=1 ignored=0 load_start=1 load_end=1
+torn epsilon attempt=1 secs=3
+",
+    )
+    .unwrap();
+    // partial retry: secs of the earlier attempts since the whole-file attempt are added back
+    let mut text = std::fs::read_to_string(&summary).unwrap();
+    text.push_str("OUTAGE part attempt=1 secs=50 passed=1 failed=2 ignored=1 load_start=1 load_end=1\n");
+    text.push_str("ok part attempt=2 secs=10 passed=3 failed=0 ignored=1 load_start=1 load_end=1 retry=partial\n");
+    std::fs::write(&summary, text).unwrap();
+    let out = Command::new("bash")
+        .arg(e2e_root().join("gate/refresh-baseline.sh"))
+        .arg(&summary)
+        .env("BASELINE_FILE", &base)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let got = std::fs::read_to_string(&base).unwrap();
+    assert_eq!(got, "500.00 gamma 5\n300.00 delta 3\n100.00 alpha 5\n60.00 beta 3\n60.00 part 4\n7.00 newone 2\n");
 }
