@@ -21,7 +21,7 @@ async fn approval_audit_writes_one_row_per_reason_with_the_right_verdict() {
         .await
         .unwrap();
     for reason in REASONS {
-        insert_approval_audit(&pool, id, "mail__send", reason, Some("t-1"), "channel:chan-1")
+        insert_approval_audit(&pool, id, "mail__send", reason, Some("t-1"), "channel:chan-1", None)
             .await
             .unwrap();
     }
@@ -41,7 +41,7 @@ async fn approval_audit_writes_one_row_per_reason_with_the_right_verdict() {
         assert_eq!(row.4.as_deref(), Some("t-1"));
         assert_eq!(row.5.as_deref(), Some("channel:chan-1"));
     }
-    insert_approval_audit(&pool, id, "mail__send", "workload_call", None, "capability:x")
+    insert_approval_audit(&pool, id, "mail__send", "workload_call", None, "capability:x", None)
         .await
         .unwrap();
     let t: Option<String> =

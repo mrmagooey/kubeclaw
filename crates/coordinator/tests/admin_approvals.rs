@@ -34,6 +34,7 @@ async fn seed_denied(w: &W, principal: Uuid, created_ago_secs: i64) -> Uuid {
             reasons: json!([{"kind": "approval_tools"}]),
             rewritten_by: None,
             arguments_sha256: "0".repeat(64),
+            rationale: None,
             expires_at: chrono::Utc::now() + chrono::Duration::minutes(2),
         },
     )
@@ -190,4 +191,39 @@ async fn a_slow_acknowledgement_answers_202_and_the_deny_still_lands() {
     assert_eq!((v["state"].as_str(), v["user"].as_str()), (Some("pending"), Some("alice")));
     finish(&w, r).await;
     assert_eq!(settled_rows(&w.pool).await, vec![("denied".to_string(), Some("admin".to_string()))]);
+}
+
+#[tokio::test]
+async fn the_admin_views_and_the_deny_response_carry_the_rationale_or_null() {
+    let w = world(vec![batch_why("c1", "to send the weekly report"), batch("c2"), done(), done()]).await;
+    let reader = admin_with(&w, "reader", "read").await;
+    let denier = admin_with(&w, "denier", "admin").await;
+    let (r1, id1, _) = start(&w, "c1").await;
+    let (r2, id2, _) = start(&w, "c2").await;
+    let (_, list) = get_as(&w, &reader, "/admin/approvals?state=pending").await;
+    let by_id = |v: &Value, id: Uuid| {
+        v["items"].as_array().unwrap().iter().find(|i| i["id"] == id.to_string()).cloned().expect("listed")
+    };
+    assert_eq!(by_id(&list, id1)["rationale"], "to send the weekly report");
+    let none = by_id(&list, id2);
+    assert!(none.as_object().unwrap().contains_key("rationale") && none["rationale"].is_null(), "{none}");
+    let (_, got) = get_as(&w, &reader, &format!("/admin/approvals/{id1}")).await;
+    assert_eq!(got["rationale"], "to send the weekly report");
+    let (status, denied) = deny_as(&w, &denier, id1).await;
+    assert_eq!(status, 200, "{denied}");
+    assert_eq!(denied["rationale"], "to send the weekly report");
+    assert_eq!(deny_as(&w, &denier, id2).await.0, 200);
+    finish(&w, r1).await;
+    finish(&w, r2).await;
+    // Resolved rows come from the table and keep it.
+    let (_, got) = get_as(&w, &reader, &format!("/admin/approvals/{id1}")).await;
+    assert_eq!((got["state"].as_str(), got["rationale"].as_str()), (Some("denied"), Some("to send the weekly report")));
+    // The admin deny's decision audit row carries it too.
+    let rows: Vec<(Option<String>,)> =
+        sqlx::query_as("SELECT rationale FROM authz_audit WHERE resource = 'approval:mail__send' ORDER BY id")
+            .fetch_all(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(rows.iter().filter(|(r,)| r.as_deref() == Some("to send the weekly report")).count(), 1, "{rows:?}");
+    assert_eq!(rows.iter().filter(|(r,)| r.is_none()).count(), 1, "{rows:?}");
 }

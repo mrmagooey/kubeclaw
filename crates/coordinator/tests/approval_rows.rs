@@ -39,6 +39,7 @@ fn fixture() -> Fixture {
         reasons: json!([{"kind": "approval_tools"}]),
         rewritten_by: None,
         arguments_sha256: "ab".repeat(32),
+        rationale: None,
         expires_at,
     };
     let view = ApprovalView {
@@ -51,6 +52,7 @@ fn fixture() -> Fixture {
         reasons: json!([{"kind": "approval_tools"}]),
         rewritten_by: None,
         arguments_sha256: "ab".repeat(32),
+        rationale: None,
         turn_id: "turn-1".into(),
         channel_instance: "chan-1".into(),
         conversation_ref: "conv-1".into(),

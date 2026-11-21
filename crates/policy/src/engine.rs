@@ -13,6 +13,11 @@ pub struct AuthzRequest {
     /// come only from a verified delegation token's `via` claim, never from
     /// request input.
     pub via: Option<String>,
+    /// The model's stated reason for a tool call (T2 of the tool-call rationale feature), recorded verbatim on the
+    /// audit row this request writes. UNTRUSTED model text, sanitized by the caller: an engine must never let it
+    /// influence the decision. Only the admit-time authorization of a model's tool call sets it; every other caller
+    /// passes an explicit `None`.
+    pub rationale: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

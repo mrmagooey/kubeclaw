@@ -60,6 +60,7 @@ fn req(principal: PrincipalId, resource: &str, via: Option<&str>) -> AuthzReques
         resource: ResourceRef(resource.to_string()),
         channel: None,
         via: via.map(str::to_string),
+        rationale: None,
     }
 }
 

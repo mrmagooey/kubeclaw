@@ -633,6 +633,7 @@ async fn attempt(deps: &TurnDeps, row: TaskRow, now: DateTime<Utc>) -> anyhow::R
             resource: ResourceRef(delivery_resource(&row)),
             channel: Some(ChannelInstanceId(row.channel_instance.clone())),
             via: None,
+            rationale: None,
         })
         .await?;
     if let Decision::Deny { .. } = decision {
@@ -852,6 +853,7 @@ async fn attempt_group(deps: &TurnDeps, group: GroupRow, now: DateTime<Utc>) -> 
                 resource: ResourceRef(delivery_resource(&row)),
                 channel: Some(ChannelInstanceId(group.channel_instance_id.clone())),
                 via: None,
+                rationale: None,
             })
             .await?;
         if let Decision::Deny { .. } = decision {

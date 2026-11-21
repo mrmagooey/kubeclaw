@@ -190,7 +190,7 @@ fn limits_of_the_contract_are_documented() {
     // Per-tool authorization really is per capability in the code the guide describes.
     // authorize_capability and the task-event worker both reach this one chokepoint (whitespace-normalised).
     let tools = read_norm("crates/coordinator/src/turn/tools.rs");
-    assert!(tools.contains("authorize_resource( policy, principal, channel_instance, format!(\"capability:{capability}\"), )"), "authorization resource changed: update guide 5j");
+    assert!(tools.contains("authorize_resource( policy, principal, channel_instance, format!(\"capability:{capability}\"), None, )"), "authorization resource changed: update guide 5j");
 }
 
 #[test]

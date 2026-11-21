@@ -1664,6 +1664,7 @@ async fn a_tool_call_denied_at_step_9_reauthorization_never_builds_an_attachment
         deps.policy.as_ref(),
         &ctx,
         "workspace_tool",
+        None,
     )
     .await
     .unwrap());

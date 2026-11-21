@@ -16,6 +16,7 @@ pub mod live;
 mod metrics;
 pub mod notice;
 pub mod presence;
+pub mod rationale;
 pub mod read_message;
 pub mod reply_rich;
 pub mod rich;
@@ -711,10 +712,10 @@ async fn persist_synthetic_error_results(
     deps: &TurnDeps,
     ctx: &TurnContext,
     ctxw: &mut LoadedContext,
-    remaining: &[(String, String, serde_json::Value)],
+    remaining: &[ModelCall],
     interrupted: &std::collections::HashSet<String>,
 ) {
-    for (rem_id, _, _) in remaining {
+    for ModelCall { id: rem_id, .. } in remaining {
         let text = if interrupted.contains(rem_id) { TOOL_CALL_BATCH_INTERRUPTED_MESSAGE } else { TOOL_CALL_FAILED_MESSAGE };
         let synthetic_content = serde_json::json!([tool_result_block(rem_id, text, true)]);
         match append_message(
@@ -762,6 +763,9 @@ async fn approval_gate(
     statically_gated: bool,
     source: &ToolSource,
     profile_requires_approval: bool,
+    // The model's sanitized stated reason (UNTRUSTED, display and audit only). It is not part of `canon`, the digest, the
+    // size ceiling or the `ApprovalKey`, and no decision reads it.
+    rationale: Option<&str>,
 ) -> Option<(failure::FailureCode, serde_json::Value)> {
     use approval::Refusal;
     let canon = approval::canonical_args(arguments);
@@ -783,6 +787,7 @@ async fn approval_gate(
                 reason,
                 Some(&ctx.turn_id.0),
                 via,
+                rationale,
             )
             .await
         }
@@ -843,6 +848,7 @@ async fn approval_gate(
         created_at: chrono::Utc::now(),
         expires_at: chrono::Utc::now(),
         decided_at: None,
+        rationale: rationale.map(str::to_string),
     };
     let id = view.id;
     let registry = deps.turn_control.approvals();
@@ -857,7 +863,7 @@ async fn approval_gate(
 
     // Step 2: deliver the structured frame to a session that declared the feature, else the text prompt.
     let feature = deps.outbound.approvals_enabled(&ctx.turn_id.0);
-    let prompt = approval::render_prompt_asked(name, &canon, &code, expires_at, timeout.as_secs(), rewritten_by, &asked);
+    let prompt = approval::render_prompt_asked(name, &canon, &code, expires_at, timeout.as_secs(), rewritten_by, rationale, &asked);
     let fresh = uuid::Uuid::new_v4().to_string();
     let outcome = if feature {
         let frame = kubeclaw_proto::channel::ApprovalRequest {
@@ -887,6 +893,7 @@ async fn approval_gate(
         reasons: view.reasons.clone(),
         rewritten_by: view.rewritten_by.clone(),
         arguments_sha256: view.arguments_sha256.clone(),
+        rationale: view.rationale.clone(),
         expires_at,
     };
     let approval_row::RowTask { inserted, resolve } =
@@ -1036,19 +1043,30 @@ fn resolved_frame(v: &approval::ApprovalView) -> kubeclaw_proto::channel::Approv
     }
 }
 
-/// One call of a model reply's batch, borrowed from `tool_calls` (`(tool_use_id, name, arguments)`).
+/// One tool call of a model reply, as collected from the provider stream.
+#[derive(Debug)]
+pub(crate) struct ModelCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: serde_json::Value,
+    /// The model's stated reason (sanitized, capped), taken out of `arguments` at collection. Untrusted display/audit text only.
+    pub rationale: Option<String>,
+}
+
+/// One call of a model reply's batch, borrowed from `tool_calls`.
 #[derive(Clone, Copy)]
 struct CallRef<'a> {
     idx: usize,
     id: &'a str,
     name: &'a str,
     arguments: &'a serde_json::Value,
+    rationale: Option<&'a str>,
 }
 
 impl<'a> CallRef<'a> {
-    fn of(calls: &'a [(String, String, serde_json::Value)], idx: usize) -> Self {
-        let (id, name, arguments) = &calls[idx];
-        CallRef { idx, id, name, arguments }
+    fn of(calls: &'a [ModelCall], idx: usize) -> Self {
+        let ModelCall { id, name, arguments, rationale } = &calls[idx];
+        CallRef { idx, id, name, arguments, rationale: rationale.as_deref() }
     }
 }
 
@@ -1162,6 +1180,9 @@ async fn admit_tool_call<'a>(
     name: &str,
     mut arguments: serde_json::Value,
     tool_use_id: &str,
+    // The model's sanitized rationale for this call (untrusted display/audit text): passed to the admit-time authorization's audit row and
+    // the approval row. It is never an input to a decision, and never part of `arguments` or their digest.
+    rationale: Option<&str>,
     approvals: &approval::TurnApprovals,
     guard_authz: &hooks::GuardAuthz,
 ) -> anyhow::Result<Result<Admitted<'a>, PreDispatchRefusal>> {
@@ -1230,10 +1251,10 @@ async fn admit_tool_call<'a>(
     // the grant hierarchy, so listing and calling are decided by the same code.
     let still_authorized = match &tool.source {
         ToolSource::Capability { capability, raw_tool_name } => {
-            authorize_capability_tool(deps.policy.as_ref(), ctx, &capability.name, raw_tool_name).await?
+            authorize_capability_tool(deps.policy.as_ref(), ctx, &capability.name, raw_tool_name, rationale).await?
         }
         ToolSource::Registry(_) | ToolSource::Builtin(_) => {
-            authorize_tool(deps.policy.as_ref(), ctx, name).await?
+            authorize_tool(deps.policy.as_ref(), ctx, name, rationale).await?
         }
     };
     if !still_authorized {
@@ -1331,7 +1352,7 @@ async fn admit_tool_call<'a>(
     let statically_gated = approval::gated_with(&tool.source, profile_requires_approval);
     if statically_gated || !asked_by.is_empty() {
         if let Some((code, blocked)) =
-            approval_gate(deps, ctx, name, &arguments, approvals, rewritten_by.as_deref(), &asked_by, statically_gated, &tool.source, profile_requires_approval).await
+            approval_gate(deps, ctx, name, &arguments, approvals, rewritten_by.as_deref(), &asked_by, statically_gated, &tool.source, profile_requires_approval, rationale).await
         {
             return Ok(Err((metrics::RefusalKind::Policy, blocked, code)));
         }
@@ -1789,6 +1810,7 @@ async fn admit_call<'a>(env: CallEnv<'a>, failed: &std::sync::atomic::AtomicBool
         call.name,
         call.arguments.clone(),
         call.id,
+        call.rationale,
         env.approvals,
         env.guard_authz,
     )
@@ -1988,7 +2010,7 @@ fn record_failed_call(env: CallEnv<'_>, name: &str, duration_ms: u64) {
 /// Takes one finished call through the post phase, or turns its failure into `(index, error)` for `end_batch_on_failure`.
 async fn settle(
     env: CallEnv<'_>,
-    calls: &[(String, String, serde_json::Value)],
+    calls: &[ModelCall],
     done: CallDone,
     ctxw: &mut LoadedContext,
     rich: &mut rich::TurnRichState,
@@ -2000,7 +2022,7 @@ async fn settle(
             post_call(env, call, executed, ctxw, rich, images_enabled).await.map_err(|e| (call.idx, e))
         }
         CallDone::Failed { idx, error, duration_ms } => {
-            record_failed_call(env, &calls[idx].1, duration_ms);
+            record_failed_call(env, &calls[idx].name, duration_ms);
             Err((idx, error))
         }
         CallDone::Skipped { idx } => Err((idx, anyhow::anyhow!("tool call {idx} was skipped although no earlier call failed"))),
@@ -2012,7 +2034,7 @@ async fn settle(
 /// post phase's `&mut rich` do not conflict.
 async fn drive_serial_segment(
     env: CallEnv<'_>,
-    calls: &[(String, String, serde_json::Value)],
+    calls: &[ModelCall],
     range: std::ops::Range<usize>,
     dispatched: &[std::sync::atomic::AtomicBool],
     ctxw: &mut LoadedContext,
@@ -2033,7 +2055,7 @@ async fn drive_serial_segment(
 fn admit_stage<'a>(
     env: CallEnv<'a>,
     failed: &'a std::sync::atomic::AtomicBool,
-    calls: &'a [(String, String, serde_json::Value)],
+    calls: &'a [ModelCall],
     idx: usize,
 ) -> futures::future::BoxFuture<'a, Prepared<'a>> {
     Box::pin(admit_call(env, failed, CallRef::of(calls, idx)))
@@ -2061,7 +2083,7 @@ fn execute_stage<'a>(
 #[allow(clippy::too_many_arguments)]
 async fn drive_parallel_segment(
     env: CallEnv<'_>,
-    calls: &[(String, String, serde_json::Value)],
+    calls: &[ModelCall],
     range: std::ops::Range<usize>,
     concurrency: usize,
     dispatched: &[std::sync::atomic::AtomicBool],
@@ -2112,12 +2134,12 @@ async fn drive_parallel_segment(
 async fn end_batch_on_failure(
     env: CallEnv<'_>,
     ctxw: &mut LoadedContext,
-    calls: &[(String, String, serde_json::Value)],
+    calls: &[ModelCall],
     failing: usize,
     error: anyhow::Error,
     dispatched: &[std::sync::atomic::AtomicBool],
 ) -> anyhow::Error {
-    let (id, name, _) = &calls[failing];
+    let ModelCall { id, name, .. } = &calls[failing];
     // Siblings AFTER the failing call that were dispatched get the "interrupted" text; the failing call itself, a call that never started
     // and every call of a later segment get the "failed" text. The notices of this batch above the failing position are dropped, matching
     // the interrupted results (earlier batches, the delivery path and `on_turn_post` are untouched).
@@ -2126,7 +2148,7 @@ async fn end_batch_on_failure(
         .enumerate()
         .skip(failing + 1)
         .filter(|(i, _)| dispatched[*i].load(std::sync::atomic::Ordering::SeqCst))
-        .map(|(_, (sid, _, _))| sid.clone())
+        .map(|(_, c)| c.id.clone())
         .collect();
     env.trail.drop_notices_after(env.batch, u32::try_from(failing).unwrap_or(u32::MAX));
     // Follow-up #18: the assistant row is already persisted with a `tool_use` block for every id in `calls`. Left bare, this id and
@@ -3125,14 +3147,27 @@ async fn run_turn_body(
     let covered = reply_plan.is_some();
     let mut held_rows = held::HeldRows::default();
 
+    // `kubeclaw_rationale` (docs/specs/2026-11-21-v2-tool-call-rationale.md D5) goes into this request-time COPY only: `visible`'s
+    // `input_schema` (args validation, pin digests) is never modified. Schemas that cannot take it are skipped, named once per turn.
+    let inject_rationale = deps.turn_control.tool_rationale();
+    let mut rationale_skipped: Vec<&str> = Vec::new();
     let mut tool_defs: Vec<ToolDef> = visible
         .iter()
-        .map(|t| ToolDef {
-            name: t.name.clone(),
-            description: t.description.clone(),
-            input_schema: t.input_schema.clone(),
+        .map(|t| {
+            let injected = if inject_rationale { rationale::inject(&t.input_schema) } else { None };
+            if inject_rationale && injected.is_none() {
+                rationale_skipped.push(&t.name);
+            }
+            ToolDef {
+                name: t.name.clone(),
+                description: t.description.clone(),
+                input_schema: injected.unwrap_or_else(|| t.input_schema.clone()),
+            }
         })
         .collect();
+    if !rationale_skipped.is_empty() {
+        tracing::debug!(turn_id = %ctx.turn_id.0, tools = ?rationale_skipped, "kubeclaw_rationale not injected into these tools");
+    }
     // A delivered background task result is a synthetic `tool_use` named `kubeclaw/task_result` in the history. The
     // real Messages API expects every `tool_use` name in history to be a defined tool, so a request whose history
     // holds one also carries an inert definition (a model that calls it is refused, `admit_call`).
@@ -3207,7 +3242,7 @@ async fn run_turn_body(
         let mut call_usage = metrics::CallUsage::new(&trail.metrics);
 
         let mut turn_text = String::new();
-        let mut tool_calls: Vec<(String, String, serde_json::Value)> = Vec::new();
+        let mut tool_calls: Vec<ModelCall> = Vec::new();
         // The provider's own count of this call's prompt size (spec §7 step
         // 4) -- `None` if the provider sent no `Usage` event (a malformed
         // usage block, per T2), in which case `append_message` below stores
@@ -3228,7 +3263,12 @@ async fn run_turn_body(
                     name,
                     arguments,
                 } => {
-                    tool_calls.push((id, name, arguments));
+                    // D6: the rationale leaves the arguments here, before history, validation, guards, the digest or dispatch see
+                    // them. Stripped even when injection is off, unless the tool's own schema declares the name.
+                    let mut arguments = arguments;
+                    let declares = visible.iter().find(|t| t.name == name).is_some_and(|t| rationale::declares(&t.input_schema));
+                    let rationale = rationale::strip(declares, &mut arguments);
+                    tool_calls.push(ModelCall { id, name, arguments, rationale });
                 }
                 StreamEvent::End { stop_reason: reason } => {
                     stop_reason = Some(reason);
@@ -3277,7 +3317,7 @@ async fn run_turn_body(
         if !turn_text.is_empty() {
             assistant_blocks.push(serde_json::json!({"type": "text", "text": turn_text}));
         }
-        for (id, name, args) in &tool_calls {
+        for ModelCall { id, name, arguments: args, .. } in &tool_calls {
             assistant_blocks.push(
                 serde_json::json!({"type": "tool_use", "id": id, "name": name, "input": args}),
             );
@@ -3359,7 +3399,7 @@ async fn run_turn_body(
             tool_calls.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
         let concurrency = deps.turn_control.tool_concurrency();
         let eligible = if concurrency > 1 {
-            schedule::eligibility(deps.jobs.as_ref(), &visible, tool_calls.iter().map(|(_, name, _)| name.as_str()))
+            schedule::eligibility(deps.jobs.as_ref(), &visible, tool_calls.iter().map(|c| c.name.as_str()))
         } else {
             vec![false; tool_calls.len()]
         };

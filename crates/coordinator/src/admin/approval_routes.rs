@@ -178,6 +178,7 @@ mod tests {
             created_at: now,
             expires_at: now,
             decided_at: Some(now),
+            rationale: None,
         }
     }
 

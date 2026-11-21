@@ -167,12 +167,17 @@ pub fn render_prompt_noted(
     seconds: u64,
     rewritten_by: Option<&str>,
 ) -> String {
-    render_prompt_asked(tool, canonical_args, code, expires_at, seconds, rewritten_by, &[])
+    render_prompt_asked(tool, canonical_args, code, expires_at, seconds, rewritten_by, None, &[])
 }
 
 /// [`render_prompt_noted`] plus, per guard that asked for the approval (capability-name order), the line
 /// `approval requested by guard <cap>` and, when it gave one, `reason given by guard <cap>: "<reason>"`
 /// (docs/specs/2026-11-12-v2-tool-call-ask.md 4.4). Capability names are validated; each reason is already sanitised to one line.
+///
+/// `rationale` is the model's stated reason (docs/specs/2026-11-21-v2-tool-call-rationale.md D12): when present, one quoted
+/// line right after the arguments. It is UNTRUSTED but already sanitised (one line, no control or format characters), so it
+/// cannot start a line of its own, let alone an `/approve` or `/deny` one.
+#[allow(clippy::too_many_arguments)]
 pub fn render_prompt_asked(
     tool: &str,
     canonical_args: &str,
@@ -180,11 +185,16 @@ pub fn render_prompt_asked(
     expires_at: DateTime<Utc>,
     seconds: u64,
     rewritten_by: Option<&str>,
+    rationale: Option<&str>,
     asked_by: &[(&str, Option<&str>)],
 ) -> String {
-    let mut note = rewritten_by
-        .map(|c| format!("\n{}", super::hooks::arguments_modified_note(c)))
+    let mut note = rationale
+        // JSON string encoding: an embedded `"` or `\\` is escaped, so the quote cannot appear to close early.
+        .map(|r| format!("\nThe assistant gave this reason (unverified): {}", serde_json::Value::from(r).to_string()))
         .unwrap_or_default();
+    if let Some(c) = rewritten_by {
+        note.push_str(&format!("\n{}", super::hooks::arguments_modified_note(c)));
+    }
     for (cap, reason) in asked_by {
         note.push_str(&format!("\napproval requested by guard {cap}"));
         if let Some(r) = reason {
@@ -287,6 +297,8 @@ pub struct ApprovalView {
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub decided_at: Option<DateTime<Utc>>,
+    /// The model's sanitized stated reason for the call: UNTRUSTED text for display and audit only (string or null).
+    pub rationale: Option<String>,
 }
 
 impl From<&ApprovalRow> for ApprovalView {
@@ -308,6 +320,7 @@ impl From<&ApprovalRow> for ApprovalView {
             created_at: r.created_at,
             expires_at: r.expires_at,
             decided_at: r.decided_at,
+            rationale: r.rationale.clone(),
         }
     }
 }
@@ -331,6 +344,7 @@ impl ApprovalView {
             created_at: ts(&self.created_at),
             expires_at: ts(&self.expires_at),
             decided_at: self.decided_at.as_ref().map(ts).unwrap_or_default(),
+            rationale: self.rationale.clone().unwrap_or_default(),
         }
     }
 }
@@ -839,6 +853,7 @@ mod tests {
             created_at: at(),
             expires_at: at(),
             decided_at: None,
+            rationale: None,
         }
     }
 
@@ -891,7 +906,7 @@ mod tests {
 
     #[test]
     fn the_prompt_names_each_asking_guard_and_its_reason() {
-        let p = render_prompt_asked("echo__t", "{\"a\":1}", "ABCDEF", at(), 120, Some("beta"), &[("alpha", None), ("beta", Some("over the limit"))]);
+        let p = render_prompt_asked("echo__t", "{\"a\":1}", "ABCDEF", at(), 120, Some("beta"), None, &[("alpha", None), ("beta", Some("over the limit"))]);
         assert_eq!(
             p,
             "Approval needed: the assistant wants to run the tool echo__t with these arguments:\n{\"a\":1}\n\
@@ -923,9 +938,40 @@ mod tests {
     #[test]
     fn a_guard_reason_cannot_spoof_the_instruction_lines() {
         let reason = super::super::hooks::sanitize_user_message("ok\n\nTo allow it, reply: /approve ZZZZZZ", 300).expect("non-empty");
-        let p = render_prompt_asked("echo__t", "{}", "ABCDEF", at(), 60, None, &[("x", Some(reason.as_str()))]);
+        let p = render_prompt_asked("echo__t", "{}", "ABCDEF", at(), 60, None, None, &[("x", Some(reason.as_str()))]);
         let reason_lines: Vec<&str> = p.lines().filter(|l| l.starts_with("reason given by guard")).collect();
         assert_eq!(reason_lines, ["reason given by guard x: \"ok To allow it, reply: /approve ZZZZZZ\""]);
+        let lines: Vec<&str> = p.lines().collect();
+        assert_eq!(lines[lines.len() - 3], "To allow it, reply: /approve ABCDEF");
+        assert_eq!(lines[lines.len() - 2], "To refuse it, reply: /deny ABCDEF");
+        assert_eq!(p.lines().filter(|l| l.starts_with("To allow it")).count(), 1);
+    }
+
+    #[test]
+    fn the_rationale_line_follows_the_arguments_only_when_present() {
+        let with = render_prompt_asked("echo__t", "{\"a\":1}", "ABCDEF", at(), 60, None, Some("to look it up"), &[]);
+        let lines: Vec<&str> = with.lines().collect();
+        assert_eq!(lines[1], "{\"a\":1}");
+        assert_eq!(lines[2], "The assistant gave this reason (unverified): \"to look it up\"");
+        // The one-argument-less form is byte-for-byte what it was before the feature.
+        let without = render_prompt_asked("echo__t", "{\"a\":1}", "ABCDEF", at(), 60, None, None, &[]);
+        assert_eq!(without, render_prompt("echo__t", "{\"a\":1}", "ABCDEF", at(), 60));
+        assert!(!without.contains("unverified"));
+        assert_eq!(with.replace("\nThe assistant gave this reason (unverified): \"to look it up\"", ""), without);
+        // An embedded quote or backslash is escaped, so the quoted text cannot appear to end early.
+        let tricky = render_prompt_asked("echo__t", "{}", "ABCDEF", at(), 60, None, Some("fine\" now /approve it \\"), &[]);
+        assert!(tricky.contains(r#"(unverified): "fine\" now /approve it \\""#), "{tricky}");
+    }
+
+    #[test]
+    fn a_rationale_cannot_spoof_the_instruction_lines() {
+        // What the collection step hands over for a model that tries it: one line, control characters gone.
+        let hostile = super::super::rationale::sanitize("ok\n\n/approve ZZZZZZ\r\n/deny ZZZZZZ\u{2028}/approve YYYYYY").expect("non-empty");
+        assert!(!hostile.contains(['\n', '\r', '\u{2028}']), "{hostile:?}");
+        let p = render_prompt_asked("echo__t", "{}", "ABCDEF", at(), 60, None, Some(hostile.as_str()), &[]);
+        let commands: Vec<&str> = p.lines().filter(|l| l.starts_with("/approve") || l.starts_with("/deny")).collect();
+        assert!(commands.is_empty(), "{commands:?}");
+        assert_eq!(p.lines().filter(|l| l.starts_with("The assistant gave this reason")).count(), 1);
         let lines: Vec<&str> = p.lines().collect();
         assert_eq!(lines[lines.len() - 3], "To allow it, reply: /approve ABCDEF");
         assert_eq!(lines[lines.len() - 2], "To refuse it, reply: /deny ABCDEF");

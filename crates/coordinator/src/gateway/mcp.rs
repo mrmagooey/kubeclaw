@@ -694,6 +694,8 @@ async fn tools_call(
                     "workload_call",
                     Some(gateway_guard_ids(&claims).audit_id.as_str()),
                     &claims.via,
+                    // D15: a gateway call has no model, so no rationale.
+                    None,
                 )
                 .await
                 {

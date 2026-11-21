@@ -924,6 +924,7 @@ pub(crate) async fn admit_target_gated(
             resource: ResourceRef(resource.clone()),
             channel: channel.clone(),
             via: Some(via.clone()),
+            rationale: None,
         })
         .await
         .map_err(internal("gateway authorize failed"))?;
@@ -940,6 +941,8 @@ pub(crate) async fn admit_target_gated(
             "workload_call",
             claims.turn_id.as_deref(),
             &via,
+            // D15: a gateway call has no model, so no rationale.
+            None,
         )
         .await
         {

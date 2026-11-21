@@ -476,6 +476,12 @@ async fn an_mcp_ask_writes_call_asked_and_workload_call() {
             .await
             .unwrap();
     assert_eq!(rows, vec![row("approval:echo__echo", "deny", "workload_call", "t1", "capability:summarise")]);
+    // D15: a gateway call has no model, so NO audit row of the call (authorization or approval) carries a rationale.
+    let with_rationale: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE rationale IS NOT NULL")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(with_rationale, 0);
 }
 
 #[tokio::test]

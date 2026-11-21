@@ -497,7 +497,7 @@ async fn both_tools_are_visible_only_when_granted_to_the_user_and_the_channel() 
         visible(&pool, &ctx).await.is_empty(),
         "no grants, nothing visible"
     );
-    assert!(!authorize_tool(&policy, &ctx, CANCEL_SCHEDULE_TOOL)
+    assert!(!authorize_tool(&policy, &ctx, CANCEL_SCHEDULE_TOOL, None)
         .await
         .unwrap());
 
@@ -518,7 +518,7 @@ async fn both_tools_are_visible_only_when_granted_to_the_user_and_the_channel() 
         ]
     );
     assert!(
-        authorize_tool(&policy, &ctx, CANCEL_SCHEDULE_TOOL)
+        authorize_tool(&policy, &ctx, CANCEL_SCHEDULE_TOOL, None)
             .await
             .unwrap(),
         "dispatch-time check agrees"
@@ -539,14 +539,14 @@ async fn a_grant_to_only_the_user_or_only_the_channel_is_not_enough() {
 
     for w in [&user_only, &channel_only] {
         let ctx = turn_ctx(&pool, w.p, &w.channel, "conv-1").await;
-        assert!(!authorize_tool(&policy, &ctx, CANCEL_SCHEDULE_TOOL)
+        assert!(!authorize_tool(&policy, &ctx, CANCEL_SCHEDULE_TOOL, None)
             .await
             .unwrap());
         assert!(visible(&pool, &ctx).await.is_empty());
     }
     // Positive control: grants on both sides allow.
     let ctx = turn_ctx(&pool, both.p, &both.channel, "conv-1").await;
-    assert!(authorize_tool(&policy, &ctx, CANCEL_SCHEDULE_TOOL)
+    assert!(authorize_tool(&policy, &ctx, CANCEL_SCHEDULE_TOOL, None)
         .await
         .unwrap());
 }
@@ -570,10 +570,10 @@ async fn an_unverified_channel_is_refused_for_both_tools_until_the_ceiling_is_wi
         visible(&pool, &ctx).await.is_empty(),
         "the unverified-ceiling caps both tools"
     );
-    assert!(!authorize_tool(&policy, &ctx, LIST_SCHEDULES_TOOL)
+    assert!(!authorize_tool(&policy, &ctx, LIST_SCHEDULES_TOOL, None)
         .await
         .unwrap());
-    assert!(!authorize_tool(&policy, &ctx, CANCEL_SCHEDULE_TOOL)
+    assert!(!authorize_tool(&policy, &ctx, CANCEL_SCHEDULE_TOOL, None)
         .await
         .unwrap());
 
@@ -585,7 +585,7 @@ async fn an_unverified_channel_is_refused_for_both_tools_until_the_ceiling_is_wi
     );
     widen_unverified_ceiling(&pool, &format!("tool:{CANCEL_SCHEDULE_TOOL}")).await;
     assert_eq!(visible(&pool, &ctx).await.len(), 2);
-    assert!(authorize_tool(&policy, &ctx, CANCEL_SCHEDULE_TOOL)
+    assert!(authorize_tool(&policy, &ctx, CANCEL_SCHEDULE_TOOL, None)
         .await
         .unwrap());
 }

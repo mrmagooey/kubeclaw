@@ -773,7 +773,21 @@ fn sample_approval() -> Approval {
         created_at: "2026-11-20T10:00:00Z".into(),
         expires_at: "2026-11-20T10:05:00Z".into(),
         decided_at: String::new(),
+        rationale: "the invoice needs sending".into(),
     }
+}
+
+#[test]
+fn approval_rationale_is_field_15_and_empty_means_none() {
+    let a = sample_approval();
+    let bytes = a.encode_to_vec();
+    // Tag (15 << 3) | 2 = 0x7a, then the length-delimited string.
+    let needle: Vec<u8> = [&[0x7au8, 25][..], b"the invoice needs sending"].concat();
+    assert!(bytes.windows(needle.len()).any(|w| w == needle.as_slice()), "field 15 on the wire");
+    assert_eq!(a, Approval::decode(&bytes[..]).unwrap());
+    // An older adapter's frame (no field 15) decodes to the empty string, and empty is not encoded.
+    let none = Approval { rationale: String::new(), ..sample_approval() };
+    assert!(Approval::decode(&none.encode_to_vec()[..]).unwrap().rationale.is_empty());
 }
 
 #[test]

@@ -2653,6 +2653,12 @@ async fn star_gates_every_tool_and_hooks_still_report_hook_not_callable() {
     let rows = approval_rows(&gw.pool, svc).await;
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert!(rows.iter().all(|r| r.4.is_none() && r.5 == "capability:summarise" && r.3 == "workload_call"));
+    // D15: a gateway call has no model, so NO audit row of the call (authorization or approval) carries a rationale.
+    let with_rationale: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE rationale IS NOT NULL")
+        .fetch_one(&gw.pool)
+        .await
+        .unwrap();
+    assert_eq!(with_rationale, 0);
 }
 
 /// The refusal never depends on the approval audit write: a trigger rejects exactly that row (the policy's own allow

@@ -1052,7 +1052,7 @@ async fn session_with_approvals_feature_gets_frame_not_text() {
     assert_eq!(approval.arguments_sha256, arguments_sha256(&req.arguments_json));
     assert_eq!((approval.tool.as_str(), approval.state.as_str()), ("mail__send", "pending"));
     let code = req.prompt_text.split("/approve ").nth(1).unwrap()[..6].to_string();
-    let expected = render_prompt_asked("mail__send", &canon, &code, chrono::Utc::now(), 60, None, &[]);
+    let expected = render_prompt_asked("mail__send", &canon, &code, chrono::Utc::now(), 60, None, None, &[]);
     assert_eq!(norm_expiry(&req.prompt_text), norm_expiry(&expected));
     let (running, fresh) = {
         let g = w.sink.requests.lock().unwrap();

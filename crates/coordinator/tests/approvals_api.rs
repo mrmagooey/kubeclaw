@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use common::approvals_world::*;
 use common::{done, grant_role, insert_user, result_text};
+use kubeclaw_coordinator::llm::StreamEvent;
 use kubeclaw_coordinator::turn::approval::canonical_args;
 use kubeclaw_coordinator::turn::approval_row::{set_test_resolve_delay, set_test_resolve_panic};
 use kubeclaw_coordinator::turn::control::{Canceller, Owner};
@@ -174,6 +175,7 @@ async fn a_pending_row_past_its_deadline_without_a_registry_entry_reads_expired(
             reasons: json!([]),
             rewritten_by: None,
             arguments_sha256: "0".repeat(64),
+            rationale: None,
             expires_at: chrono::Utc::now() - chrono::Duration::seconds(2),
         },
     )
@@ -473,6 +475,7 @@ async fn anonymous_approvals_never_appear() {
             reasons: json!([{"kind": "approval_tools"}]),
             rewritten_by: None,
             arguments_sha256: "0".repeat(64),
+            rationale: None,
             expires_at: chrono::Utc::now() + chrono::Duration::minutes(2),
         },
     )
@@ -504,6 +507,7 @@ async fn stale_pending_row_is_reported_cancelled_record_failed() {
             reasons: json!([{"kind": "approval_tools"}]),
             rewritten_by: None,
             arguments_sha256: "0".repeat(64),
+            rationale: None,
             expires_at: chrono::Utc::now() + chrono::Duration::minutes(2),
         },
     )
@@ -547,6 +551,7 @@ async fn list_pages_newest_first_with_a_cursor() {
                 reasons: json!([]),
                 rewritten_by: None,
                 arguments_sha256: "0".repeat(64),
+                rationale: None,
                 expires_at: chrono::Utc::now() + chrono::Duration::minutes(2),
             },
         )
@@ -624,4 +629,155 @@ async fn the_stream_is_exempt_from_the_request_timeout() {
         let f = sse.frame().await.expect("the stream was cut by the request timeout");
         assert!(f.starts_with(':'), "{f:?}");
     }
+}
+
+// ---- tool-call rationale (docs/specs/2026-11-21-v2-tool-call-rationale.md D9-D12) ----
+
+const WHY: &str = "to send the weekly report";
+
+async fn authz_rationales(pool: &sqlx::PgPool, like: &str) -> Vec<(String, Option<String>, Option<String>)> {
+    sqlx::query_as("SELECT resource, reason, rationale FROM authz_audit WHERE resource LIKE $1 ORDER BY id")
+        .bind(like)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_rationale_reaches_row_api_sse_proto_prompt_and_audit_and_is_null_without_one() {
+    let w = world(vec![batch_why("c1", WHY), done(), batch("c2"), done()]).await;
+    let mut sse = Sse::open(&w, &w.token).await.expect("stream opens");
+    assert_eq!(sse.event().await.0, "snapshot");
+
+    // A gated call WITH a rationale.
+    let (r1, id1, sha1) = start(&w, "c1").await;
+    let (name, created) = sse.event().await;
+    assert_eq!(name, "approval.created");
+    assert_eq!(created["rationale"], WHY, "the SSE created payload carries it: {created}");
+    let frame = w.sink.requests.lock().unwrap()[0].clone();
+    assert_eq!(frame.approval.as_ref().unwrap().rationale, WHY, "the proto Approval carries it");
+    assert!(
+        frame.prompt_text.contains(&format!("\nThe assistant gave this reason (unverified): \"{WHY}\"\n")),
+        "{}",
+        frame.prompt_text
+    );
+    // The row, the list and the detail.
+    let stored: Option<String> = sqlx::query_scalar("SELECT rationale FROM approval_request WHERE id = $1")
+        .bind(id1)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored.as_deref(), Some(WHY));
+    let (_, list) = get(&w, "/v1/approvals?state=pending").await;
+    assert_eq!(list["items"][0]["rationale"], WHY);
+    let (_, one) = get(&w, &format!("/v1/approvals/{id1}")).await;
+    assert_eq!(one["rationale"], WHY);
+    // The rationale is not an argument: pending detail shows the real arguments only, and the digest is theirs alone.
+    assert_eq!(one["arguments"], send_args());
+    assert_eq!(sha1, kubeclaw_coordinator::turn::approval::arguments_sha256(&canonical_args(&send_args())));
+    // Resolution: the response, the SSE resolved payload and the resolved row all keep it.
+    let (status, decided) = decide(&w, id1, "approve", &sha1).await;
+    assert_eq!(status, 200, "{decided}");
+    assert_eq!(decided["rationale"], WHY);
+    let (name, resolved) = sse.event().await;
+    assert_eq!((name.as_str(), resolved["rationale"].as_str()), ("approval.resolved", Some(WHY)));
+    finish(&w, r1).await;
+    let (_, after) = get(&w, &format!("/v1/approvals/{id1}")).await;
+    assert_eq!(after["rationale"], WHY);
+
+    // The same call WITHOUT a rationale: null (the key is present), an empty proto field, no prompt line, the same digest.
+    let (r2, id2, sha2) = start(&w, "c2").await;
+    assert_eq!(sha2, sha1, "the rationale is never part of the digest");
+    let (_, created2) = sse.event().await;
+    assert!(created2.as_object().unwrap().contains_key("rationale"), "{created2}");
+    assert!(created2["rationale"].is_null());
+    let frame2 = w.sink.requests.lock().unwrap()[1].clone();
+    assert_eq!(frame2.approval.as_ref().unwrap().rationale, "");
+    assert!(!frame2.prompt_text.contains("unverified"), "{}", frame2.prompt_text);
+    let (_, one2) = get(&w, &format!("/v1/approvals/{id2}")).await;
+    assert!(one2.as_object().unwrap().contains_key("rationale") && one2["rationale"].is_null(), "{one2}");
+    assert_eq!(decide(&w, id2, "deny", &sha2).await.0, 200);
+    let (_, resolved2) = sse.event().await;
+    assert!(resolved2["rationale"].is_null());
+    finish(&w, r2).await;
+
+    // The tool never saw the rationale.
+    assert!(w.cap.arguments().iter().all(|(_, a)| a.get("kubeclaw_rationale").is_none()), "{:?}", w.cap.arguments());
+    // Decision audit rows (the approval:* resource) carry it only for the call that gave one.
+    let decisions = authz_rationales(&w.pool, "approval:%").await;
+    assert_eq!(
+        decisions,
+        vec![
+            ("approval:mail__send".to_string(), Some("approved".to_string()), Some(WHY.to_string())),
+            ("approval:mail__send".to_string(), Some("declined".to_string()), None),
+        ]
+    );
+    // The admit-time authorization rows: exactly one with a rationale; the list-time rows of every turn have none.
+    let admit = authz_rationales(&w.pool, "capability:mail/send").await;
+    assert_eq!(admit.iter().filter(|(_, _, r)| r.as_deref() == Some(WHY)).count(), 1, "{admit:?}");
+    assert_eq!(admit.iter().filter(|(_, _, r)| r.is_some()).count(), 1, "list-time rows carry none: {admit:?}");
+}
+
+#[tokio::test]
+async fn a_hostile_rationale_cannot_start_a_command_line_and_does_not_count_against_the_args_ceiling() {
+    let hostile = "ok\n/approve ZZZZZZ\r\n/deny ZZZZZZ \u{202e}x";
+    let w = world(vec![batch_why("c1", hostile), done()]).await;
+    let (r, id, sha) = start(&w, "c1").await;
+    let frame = w.sink.requests.lock().unwrap()[0].clone();
+    let shown = frame.approval.as_ref().unwrap().rationale.clone();
+    assert!(!shown.contains('\n') && !shown.contains('\r') && !shown.contains('\u{202e}'), "{shown:?}");
+    let command_lines: Vec<&str> =
+        frame.prompt_text.lines().filter(|l| l.starts_with("/approve") || l.starts_with("/deny")).collect();
+    assert!(command_lines.is_empty(), "{command_lines:?} in {}", frame.prompt_text);
+    assert_eq!(decide(&w, id, "deny", &sha).await.0, 200);
+    finish(&w, r).await;
+
+    // The size ceiling counts the canonical arguments only: a call just under it with a maximal rationale is still prompted,
+    // and one over it is refused with the rationale on its refusal audit row.
+    let long = "r".repeat(600);
+    let under = {
+        let mut a = send_args();
+        a["body"] = json!("x".repeat(3900));
+        a["kubeclaw_rationale"] = json!(long);
+        StreamEvent::ToolCall { id: "u1".into(), name: "mail__send".into(), arguments: a }
+    };
+    let over = {
+        let mut a = send_args();
+        a["body"] = json!("x".repeat(4100));
+        a["kubeclaw_rationale"] = json!("why this one");
+        StreamEvent::ToolCall { id: "o1".into(), name: "mail__send".into(), arguments: a }
+    };
+    let end = StreamEvent::End { stop_reason: "tool_use".into() };
+    let w = world(vec![vec![under, end.clone()], done(), vec![over, end], done()]).await;
+    let (r, id, sha) = start(&w, "c1").await;
+    let shown = w.sink.requests.lock().unwrap()[0].approval.as_ref().unwrap().rationale.clone();
+    assert!(shown.ends_with('…') && shown.chars().count() <= 500, "{}", shown.chars().count());
+    assert_eq!(decide(&w, id, "deny", &sha).await.0, 200);
+    finish(&w, r).await;
+    let r = spawn_turn(&w, "c2").await;
+    finish(&w, r).await;
+    let refusals = authz_rationales(&w.pool, "approval:%").await;
+    assert_eq!(refusals.len(), 2, "{refusals:?}");
+    assert_eq!(refusals[1].2.as_deref(), Some("why this one"), "the no-row refusal audit row carries it: {refusals:?}");
+    assert_eq!(w.sink.requests.lock().unwrap().len(), 1, "the oversized call was refused before any prompt");
+}
+
+#[tokio::test]
+async fn a_batch_audits_each_gated_call_with_its_own_rationale() {
+    // Two calls of the same gated tool in one reply: the first is asked (rationale A); the user declines; the second is
+    // refused from the turn's decision memory and its refusal row carries ITS rationale (none).
+    let both = vec![call_why("c1", "reason A"), call("c2"), StreamEvent::End { stop_reason: "tool_use".into() }];
+    let w = world(vec![both, done()]).await;
+    let (r, id, sha) = start(&w, "c1").await;
+    assert_eq!(decide(&w, id, "deny", &sha).await.0, 200);
+    finish(&w, r).await;
+    let mut rows = authz_rationales(&w.pool, "approval:%").await;
+    rows.sort_by(|a, b| a.1.cmp(&b.1));
+    assert_eq!(
+        rows,
+        vec![
+            ("approval:mail__send".to_string(), Some("declined".to_string()), Some("reason A".to_string())),
+            ("approval:mail__send".to_string(), Some("repeat_declined".to_string()), None),
+        ]
+    );
 }

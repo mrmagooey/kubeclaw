@@ -203,6 +203,7 @@ async fn write(
         reason: audit_reason,
         turn_id: &view.turn_id,
         via,
+        rationale: view.rationale.as_deref(),
     };
     match approval_request::resolve_with_audit(pool, view.id, state_s, resolution_s, &audit).await {
         Ok(true) => return true,

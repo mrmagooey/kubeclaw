@@ -80,6 +80,17 @@ pub fn batch(id: &str) -> Vec<StreamEvent> {
     vec![call(id), StreamEvent::End { stop_reason: "tool_use".into() }]
 }
 
+/// `call`, carrying the model's `kubeclaw_rationale` beside the real arguments.
+pub fn call_why(id: &str, why: &str) -> StreamEvent {
+    let mut args = send_args();
+    args["kubeclaw_rationale"] = json!(why);
+    StreamEvent::ToolCall { id: id.into(), name: "mail__send".into(), arguments: args }
+}
+
+pub fn batch_why(id: &str, why: &str) -> Vec<StreamEvent> {
+    vec![call_why(id, why), StreamEvent::End { stop_reason: "tool_use".into() }]
+}
+
 pub async fn seed_password(pool: &PgPool, user: PrincipalId) {
     use argon2::password_hash::rand_core::OsRng;
     use argon2::password_hash::{PasswordHasher, SaltString};

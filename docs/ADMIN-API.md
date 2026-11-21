@@ -748,10 +748,17 @@ exactly the principal whose turn raised it.
 - **Audit.** A decision made here writes an `authz_audit` row (resource `approval:<tool>`) with `via` `api`.
 - **Anonymous approvals are invisible here.** An approval owned by the anonymous principal never appears in any of
   these routes and cannot be decided through them; an operator can see and deny it through [Approvals](#approvals).
-- **Object.** `{id, state, resolution, tool, source, reasons, rewritten_by, arguments_sha256, turn_id, channel_instance, conversation_ref, created_at, expires_at, decided_at}` (`source` and `reasons` are JSON values; `resolution`, `rewritten_by` and `decided_at` are null while pending).
+- **Object.** `{id, state, resolution, tool, source, reasons, rewritten_by, arguments_sha256, turn_id, channel_instance, conversation_ref, created_at, expires_at, decided_at, rationale}` (`source` and `reasons` are JSON values; `resolution`, `rewritten_by` and `decided_at` are null while pending).
   `state` is `pending`, `approved`, `denied`, `expired` or `cancelled`; `resolution` is `channel`, `api`, `admin`,
   `timeout`, `turn_cancelled`, `record_failed` or `coordinator_restart`. `arguments` appear only on
   the single-approval route and only while the approval is pending.
+- **`rationale`.** Always present: a string, or `null` when the model gave none (or the call has no model behind it). It is
+  the assistant's own stated reason for the call (the optional `kubeclaw_rationale` property the coordinator adds to each
+  tool definition; `KUBECLAW_TOOL_RATIONALE`, default `on`), sanitized to one line of at most 500 characters. It is
+  **untrusted model text**: a prompt-injected model can lie in it, so show it as the assistant's claim ("unverified"), never as
+  a fact, and never decide on it. It is **not part of `arguments_sha256`** and is never sent to the tool. It appears on
+  the list, the detail, the decision response, the `snapshot`, `approval.created` and `approval.resolved` events, and stays on a
+  resolved approval.
 - **Code summary.** `401` credentials; `403 approvals_key_required`; `404 not_found` (identical for a missing id and
   another user's id); `409 not_pending` (body adds `state`); `409 arguments_mismatch`; `429 too_many_streams`;
   `400 invalid_body` / `invalid_decision` (a `decision` other than `approve` or `deny`) / `invalid_state` (a `state` filter that is not one of the five states, on the user and the admin list alike) / `invalid_query` / `invalid_limit` / `invalid_cursor`.
@@ -767,6 +774,7 @@ Example, `GET /v1/approvals/:id` for a pending approval (`id` is a UUID, timesta
              {"kind": "guard_ask", "guard": "policy-guard", "message": "deletes data"}],
  "rewritten_by": null,
  "arguments_sha256": "2da8f644b5a37246621f16d3b6bd66fc321d40fca0e4387b88f240aabdaf7020",
+ "rationale": "to remove the stale export you asked me to clean up",
  "turn_id": "0b5c7e9e-8f3a-4c1d-a2a4-5a9e8f1d7c33", "channel_instance": "web-1",
  "conversation_ref": "room-42",
  "created_at": "2026-11-20T10:00:00Z", "expires_at": "2026-11-20T10:02:00Z", "decided_at": null,
@@ -837,7 +845,9 @@ data: {"id":"6f1c1a52-3b0e-4a41-9d0a-0c5f4d2a9b11","state":"approved","resolutio
 
 Operator view of every user's approvals, behind the resource `admin:approvals` (`docs/specs/2026-11-20-v2-structured-approvals.md`
 section 4.6). Views are the approval object plus `user` (the username, `null` for the anonymous principal) and never
-include `arguments`. Unlike the user API, operators see anonymous-principal approvals. There is deliberately no admin
+include `arguments`. They carry `rationale` (string or `null`) exactly as the user API does: the assistant's stated reason,
+**untrusted model text** and not part of `arguments_sha256` (see [User approvals](#user-approvals)); the list, the detail
+and the deny response all include it. Unlike the user API, operators see anonymous-principal approvals. There is deliberately no admin
 approve: an operator can only refuse.
 
 ### GET /admin/approvals
@@ -861,8 +871,15 @@ within 5 seconds), `409 not_pending` with `state`, `404 not_found`. `kubeclaw-ad
 ### GET /admin/audit/authz
 
 Grant `admin:audit`, read. The authorization audit log, newest first (`id`, `user_id`, `username`, `resource`, `verb`,
-`verdict`, `reason`, `created_at`). Filters: `user=<username>`, `verdict=allow|deny`, `resource=`, `since=<RFC 3339>`.
+`verdict`, `reason`, `rationale`, `created_at`). Filters: `user=<username>`, `verdict=allow|deny`, `resource=`, `since=<RFC 3339>`.
 The cursor is keyset (the last id), so paging stays correct while new rows arrive.
+
+`rationale` is always present: a string or `null`. It is the assistant's stated reason for a tool call (`KUBECLAW_TOOL_RATIONALE`),
+**untrusted model text** (a prompt-injected model can lie in it; it is never used in an authorization decision and is not part of
+the arguments digest). Only the rows written for a model's call carry it: the admit-time tool authorization row (resource
+`tool:<name>` or `capability:<cap>/<tool>`) and the approval decision rows (resource `approval:<tool>`). Other rows for the same
+resources, such as the one written when tools are listed for a turn, and every row of a gateway `/mcp` call, a schedule or a task, are `null`, so
+look for a non-null value instead of counting rows.
 
 ## Blob listener (port 9001)
 

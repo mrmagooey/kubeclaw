@@ -14,7 +14,7 @@ const PRUNE_BATCH_SIZE: i64 = 5000;
 
 const COLUMNS: &str = "a.id, a.principal, u.username, a.turn_id, a.channel_instance, a.conversation_ref, a.tool, \
      a.source, a.reasons, a.rewritten_by, a.arguments_sha256, a.state, a.resolution, a.created_at, a.expires_at, \
-     a.decided_at";
+     a.decided_at, a.rationale";
 
 /// A prompt that was just delivered. The row starts `pending`.
 #[derive(Debug, Clone)]
@@ -29,6 +29,8 @@ pub struct NewApproval {
     pub reasons: Value,
     pub rewritten_by: Option<String>,
     pub arguments_sha256: String,
+    /// The model's sanitized, UNTRUSTED stated reason (migration 0071). Display and audit only; never hashed.
+    pub rationale: Option<String>,
     pub expires_at: DateTime<Utc>,
 }
 
@@ -51,6 +53,7 @@ pub struct ApprovalRow {
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub decided_at: Option<DateTime<Utc>>,
+    pub rationale: Option<String>,
 }
 
 /// The `authz_audit` row written in the same transaction as a resolution (spec section 5).
@@ -61,13 +64,14 @@ pub struct ApprovalAudit<'a> {
     pub reason: &'a str,
     pub turn_id: &'a str,
     pub via: &'a str,
+    pub rationale: Option<&'a str>,
 }
 
 pub async fn insert(pool: &PgPool, a: &NewApproval) -> anyhow::Result<()> {
     sqlx::query(
         "INSERT INTO approval_request (id, principal, turn_id, channel_instance, conversation_ref, tool, source, \
-         reasons, rewritten_by, arguments_sha256, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+         reasons, rewritten_by, arguments_sha256, rationale, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
     )
     .bind(a.id)
     .bind(a.principal)
@@ -79,6 +83,7 @@ pub async fn insert(pool: &PgPool, a: &NewApproval) -> anyhow::Result<()> {
     .bind(&a.reasons)
     .bind(&a.rewritten_by)
     .bind(&a.arguments_sha256)
+    .bind(&a.rationale)
     .bind(a.expires_at)
     .execute(pool)
     .await?;
@@ -105,6 +110,7 @@ pub async fn resolve_with_audit(
         audit.reason,
         Some(audit.turn_id),
         audit.via,
+        audit.rationale,
     )
     .await?;
     let updated = sqlx::query(RESOLVE_SQL)

@@ -26,6 +26,7 @@ fn new_approval(principal: Uuid, tool: &str) -> NewApproval {
         reasons: json!([{"kind": "approval_tools"}]),
         rewritten_by: Some("redactor".into()),
         arguments_sha256: "ab".repeat(32),
+        rationale: None,
         expires_at: Utc::now() + Duration::minutes(5),
     }
 }
@@ -78,6 +79,7 @@ async fn resolve_with_audit_writes_both_in_one_transaction() {
         reason: "approved",
         turn_id: "turn-1",
         via: "channel:chan-1",
+        rationale: None,
     };
     assert!(ar::resolve_with_audit(&pool, a.id, "approved", "channel", &audit).await.unwrap());
     let row = ar::get(&pool, a.id).await.unwrap().unwrap();
@@ -116,6 +118,7 @@ async fn resolve_with_audit_on_a_resolved_row_returns_false_and_writes_no_audit(
         reason: "approved",
         turn_id: "turn-1",
         via: "api",
+        rationale: None,
     };
     assert!(!ar::resolve_with_audit(&pool, a.id, "approved", "api", &audit).await.unwrap());
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1")
@@ -260,4 +263,40 @@ async fn resolve_stale_only_closes_old_pending_rows() {
     assert_eq!((row.state.as_str(), row.resolution.as_deref()), ("cancelled", Some("record_failed")));
     assert!(row.decided_at.is_some());
     assert!(!ar::resolve_stale(&pool, old.id, age).await.unwrap(), "already resolved");
+}
+
+/// Migration 0071: the rationale is stored on the row, read back by `get` and `list_page`, and written to the decision
+/// audit row in the resolution transaction; absent stays NULL.
+#[tokio::test]
+async fn the_rationale_is_stored_read_back_and_audited() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let u = user(&pool, "alice").await;
+    let mut a = new_approval(u, "mail__send");
+    a.rationale = Some("the invoice needs sending".into());
+    ar::insert(&pool, &a).await.unwrap();
+    let plain = new_approval(u, "mail__send");
+    ar::insert(&pool, &plain).await.unwrap();
+    assert_eq!(
+        ar::get(&pool, a.id).await.unwrap().unwrap().rationale.as_deref(),
+        Some("the invoice needs sending")
+    );
+    assert_eq!(ar::get(&pool, plain.id).await.unwrap().unwrap().rationale, None);
+    let listed = ar::list_page(&pool, Some(u), None, None, 10).await.unwrap();
+    assert_eq!(listed.iter().filter(|r| r.rationale.is_some()).count(), 1);
+    let audit = ApprovalAudit {
+        principal: u,
+        qualified_tool: "mail__send",
+        reason: "approved",
+        turn_id: "turn-1",
+        via: "api",
+        rationale: a.rationale.as_deref(),
+    };
+    assert!(ar::resolve_with_audit(&pool, a.id, "approved", "api", &audit).await.unwrap());
+    let got: Option<String> =
+        sqlx::query_scalar("SELECT rationale FROM authz_audit WHERE principal = $1 AND resource = 'approval:mail__send'")
+            .bind(u)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(got.as_deref(), Some("the invoice needs sending"));
 }

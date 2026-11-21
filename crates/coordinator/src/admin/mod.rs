@@ -966,6 +966,7 @@ async fn require_admin_grant(
             resource: ResourceRef(resource.to_string()),
             channel: None,
             via: None,
+            rationale: None,
         })
         .await
         .map_err(|_| AdminError::internal())?;

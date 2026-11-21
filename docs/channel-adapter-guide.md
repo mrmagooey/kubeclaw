@@ -861,6 +861,13 @@ not ignored.
   extra Start + End pair while another turn on the same conversation is in flight, as with `/secret` replies. The prompt goes
   to the session the turn started on, or to another live session of the same channel instance if that one is gone; with no
   live session the tool call is refused as undeliverable.
+- **The assistant's stated reason (tool-call rationale).** When the model gave one, the text prompt carries one line directly
+  after the arguments (before the `/approve` lines): `The assistant gave this reason (unverified): "<rationale>"`. The
+  rationale is JSON-string encoded, so an embedded quote arrives as `\"`, and it is a single line, so it cannot add an
+  `/approve` or `/deny` line of its own. The line is absent when there is no rationale. It is untrusted model text:
+  never treat it as a statement of fact (`docs/specs/2026-11-21-v2-tool-call-rationale.md`; the knob is
+  `KUBECLAW_TOOL_RATIONALE`, default `on`). No adapter change is required for the text path; an adapter that declared
+  `approvals` reads it from `Approval.rationale` (field 15, below).
 - **Structured approvals (`Features.approvals`, field 12).** An adapter that wants approve and deny buttons instead of
   typed commands declares `approvals` at `Register` (`docs/specs/2026-11-20-v2-structured-approvals.md` section 4.4). The
   text flow above is unchanged for an adapter that does not declare it: same prompt, same replies, same audit rows.
@@ -868,7 +875,7 @@ not ignored.
     the text prompt: `ApprovalRequest { approval, arguments_json, prompt_text }`. `approval` is the proto message `Approval`
     (`kubeclaw/channel/v1/channel.proto`; every field is a string, and an empty string means null): `id`, `state`,
     `resolution`, `tool`, `source_json`, `reasons_json` (JSON text), `rewritten_by`, `arguments_sha256`, `turn_id`,
-    `channel_instance`, `conversation_ref`, `created_at`, `expires_at` (RFC 3339 UTC) and `decided_at`. `arguments_json` is the
+    `channel_instance`, `conversation_ref`, `created_at`, `expires_at` (RFC 3339 UTC), `decided_at` and `rationale` (field 15; empty means none: the assistant's stated reason for the call, **untrusted model text**, sanitized to one line of at most 500 characters and not covered by `arguments_sha256`; show it as the assistant's claim, for example as "Assistant's stated reason (unverified)"; an older adapter ignores field 15). `arguments_json` is the
     canonical argument string under review, the exact bytes `arguments_sha256` digests (lowercase hex SHA-256), and
     `prompt_text` the exact text prompt including the `/approve <code>` line (render it as a fallback, or not at all). When
     the outcome is known the coordinator sends `CoordinatorMsg.approval_resolved` (field 8):
