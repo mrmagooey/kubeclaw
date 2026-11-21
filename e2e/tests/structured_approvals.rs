@@ -416,3 +416,144 @@ fn text_path_unchanged_without_the_feature() -> Result<()> {
     ensure!(audit_count(hw, "approved", "allow")? == 1, "expected exactly one approved/allow audit row");
     Ok(())
 }
+
+const RATIONALE: &str = "to check the \"echo\" path";
+const RATIONALE_CALL: &str =
+    "CALL_TOOL:http_get:{\"path\":\"/get\",\"kubeclaw_rationale\":\"to check the \\\"echo\\\" path\"}";
+
+/// Tool-call rationale (docs/specs/2026-11-21-v2-tool-call-rationale.md): a gated call whose model input carries
+/// `kubeclaw_rationale` shows it, as untrusted text, in `/v1/approvals` (list and detail), the channel prompt and
+/// `GET /admin/audit/authz` (the admit-time `tool:http_get` row and the `approval:http_get` decision row); the
+/// property is stripped before the digest and the tool (the pending arguments and digest equal a call that never
+/// had one, and the tool still runs); a call without a rationale reports `rationale: null`.
+///
+/// http_get does not echo its input, so "the tool did not receive it" is shown by the pending `arguments` being
+/// exactly `{"path":"/get"}` and the digest equalling the digest of the second, rationale-free call.
+#[test]
+fn tool_call_rationale_reaches_the_api_prompt_and_audit_and_never_the_tool() -> Result<()> {
+    ensure_control_plane()?;
+    let user = "sa-rat-user";
+    let env = Env::start("sa-rat", user, false)?;
+    let admin = admin_session(ADMIN, ADMIN_PW)?;
+    let (ok, _, err) = run_admin_cli(
+        &admin.binary,
+        &admin.addr,
+        &["user", "set-password", "--username", user, "--token", &admin.token],
+        Some(&format!("{USER_PW}\n")),
+    )?;
+    ensure!(ok, "user set-password for {user}: {err}");
+    let http = reqwest::blocking::Client::new();
+    let resp = http
+        .post(format!("{}/authenticate", admin.addr))
+        .json(&json!({"type": "local", "username": user, "password": USER_PW}))
+        .timeout(Duration::from_secs(30))
+        .send()
+        .context("POST /authenticate")?;
+    ensure!(resp.status().is_success(), "login as {user}: HTTP {}", resp.status());
+    let token = resp.json::<Value>()?["token"].as_str().context("no token in /authenticate")?.to_string();
+    let get = |path: &str| -> Result<Value> {
+        let r = http
+            .get(format!("{}{path}", admin.addr))
+            .bearer_auth(&token)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .with_context(|| format!("GET {path}"))?;
+        ensure!(r.status().is_success(), "GET {path}: HTTP {}", r.status());
+        r.json().with_context(|| format!("GET {path} body"))
+    };
+    let decide_approve = |id: &str, sha: &str| -> Result<Value> {
+        let r = http
+            .post(format!("{}/v1/approvals/{id}/decision", admin.addr))
+            .bearer_auth(&token)
+            .json(&json!({"decision": "approve", "arguments_sha256": sha}))
+            .timeout(Duration::from_secs(40))
+            .send()
+            .context("POST /v1/approvals/:id/decision")?;
+        ensure!(r.status().as_u16() == 200, "decision: HTTP {}", r.status());
+        r.json().context("decision body")
+    };
+    // The one pending approval of this user (each call is approved before the next is made).
+    let pending_one = || -> Result<Value> {
+        wait_until(
+            "a pending approval in GET /v1/approvals?state=pending",
+            BUDGET,
+            Duration::from_millis(500),
+            || Ok(get("/v1/approvals?state=pending")?["items"].as_array().and_then(|a| a.first().cloned())),
+            || "(none pending)".to_string(),
+        )
+    };
+
+    let hw = audit_high_water()?;
+
+    // 1. A gated call with a rationale.
+    let conv = unique("sa-conv");
+    let h = env.adapter.say_in_background(NATIVE_USER, &conv, RATIONALE_CALL, &unique("sa-key"));
+    let listed = pending_one()?;
+    let id = listed["id"].as_str().unwrap_or_default().to_string();
+    let sha = listed["arguments_sha256"].as_str().unwrap_or_default().to_string();
+    ensure!(!id.is_empty() && sha_is_hex(&sha), "listed approval: {listed}");
+    ensure!(listed["rationale"] == RATIONALE, "rationale in GET /v1/approvals: {listed}");
+    let detail = get(&format!("/v1/approvals/{id}"))?;
+    ensure!(detail["rationale"] == RATIONALE, "rationale in GET /v1/approvals/:id: {detail}");
+    let args = detail["arguments"].as_str().map(str::to_string).unwrap_or_else(|| detail["arguments"].to_string());
+    ensure!(args == "{\"path\":\"/get\"}", "the arguments under review must not carry kubeclaw_rationale: {detail}");
+    ensure!(!args.contains("kubeclaw_rationale"), "arguments: {args}");
+    let prompt = wait_until(
+        "the text approval prompt for http_get",
+        BUDGET,
+        Duration::from_millis(500),
+        || Ok(env.text_prompts()?.into_iter().next()),
+        || "(no prompt at /unsolicited)".to_string(),
+    )?;
+    let line = format!("The assistant gave this reason (unverified): \"{}\"", RATIONALE.replace('"', "\\\""));
+    ensure!(prompt.contains(&line), "prompt lacks the JSON-escaped rationale line {line:?}: {prompt:?}");
+    ensure!(prompt.contains("To allow it, reply: /approve"), "prompt lacks the approve line: {prompt:?}");
+
+    let decided = decide_approve(&id, &sha)?;
+    ensure!(decided["rationale"] == RATIONALE && decided["state"] == "approved", "decision response: {decided}");
+    let out = h.join().map_err(|_| anyhow!("background turn thread panicked"))??;
+    ensure!(out.contains("url"), "the approved tool must still run (httpbin /get echoes `url`): {out:?}");
+    let closed = get(&format!("/v1/approvals/{id}"))?;
+    ensure!(closed["rationale"] == RATIONALE, "a resolved approval keeps its rationale: {closed}");
+
+    // 2. The audit read: the admit-time tool row and the approval decision row carry the rationale (list-time rows
+    // for the same resource are null, so assert "some row", not counts).
+    let audit_has = |resource: &str, want: &Value| -> Result<bool> {
+        let r = http
+            .get(format!("{}/admin/audit/authz?resource={resource}&limit=200", admin.addr))
+            .bearer_auth(&admin.token)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .context("GET /admin/audit/authz")?;
+        ensure!(r.status().is_success(), "GET /admin/audit/authz: HTTP {}", r.status());
+        let v: Value = r.json().context("audit body")?;
+        let rows = v["items"].as_array().cloned().unwrap_or_default();
+        ensure!(rows.iter().all(|row| row.get("rationale").is_some()), "every audit row carries `rationale`: {v}");
+        Ok(rows.iter().any(|row| row["id"].as_i64().unwrap_or(0) > hw && row["rationale"] == *want))
+    };
+    ensure!(audit_has("approval:http_get", &json!(RATIONALE))?, "no approval:http_get audit row carries the rationale");
+    ensure!(audit_has("tool:http_get", &json!(RATIONALE))?, "no tool:http_get admit-time audit row carries the rationale");
+
+    // 3. A second gated call without a rationale: null everywhere, and the same digest.
+    let conv2 = unique("sa-conv");
+    let h2 = env.adapter.say_in_background(NATIVE_USER, &conv2, GET_CALL, &unique("sa-key"));
+    let listed2 = pending_one()?;
+    let id2 = listed2["id"].as_str().unwrap_or_default().to_string();
+    ensure!(id2 != id, "the second call must be a new approval: {listed2}");
+    ensure!(listed2.get("rationale").is_some_and(Value::is_null), "rationale must be present and null: {listed2}");
+    let detail2 = get(&format!("/v1/approvals/{id2}"))?;
+    ensure!(detail2.get("rationale").is_some_and(Value::is_null), "detail rationale must be present and null: {detail2}");
+    ensure!(
+        detail2["arguments_sha256"] == sha.as_str(),
+        "the digest must not depend on the rationale: {detail2} vs {sha}"
+    );
+    let decided2 = decide_approve(&id2, &sha)?;
+    ensure!(decided2.get("rationale").is_some_and(Value::is_null), "decision rationale must be null: {decided2}");
+    h2.join().map_err(|_| anyhow!("background turn thread panicked"))??;
+    let prompts = env.text_prompts()?;
+    ensure!(
+        prompts.len() >= 2 && !prompts[1].contains("The assistant gave this reason"),
+        "a call without a rationale must have no reason line: {prompts:?}"
+    );
+    Ok(())
+}
