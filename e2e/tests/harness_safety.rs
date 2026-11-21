@@ -220,6 +220,45 @@ fn a_foreign_namespace_refuses_and_never_deletes_the_profile() {
 }
 
 #[test]
+fn the_capability_tests_namespaces_count_as_the_harness_s_own() {
+    // A capability test's teardown deletes its namespace asynchronously, so a refresh right after a gate can still see it.
+    let sb = Sandbox::new();
+    let out = sb.run(
+        "cluster-down.sh",
+        &[(
+            "SHIM_NAMESPACES",
+            &format!("{HARNESS_NS} kubeclaw-e2e-ext kubeclaw-e2e-proxy kubeclaw-e2e-health"),
+        )],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(sb.log().contains("minikube delete"), "{}", sb.log());
+}
+
+#[test]
+fn every_namespace_a_test_creates_is_in_the_harness_set() {
+    // Drift guard: each `const NS` / `const EXT_NS` "kubeclaw-e2e-*" in e2e/tests must be listed in harness-lib.sh.
+    let lib = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/harness-lib.sh")).unwrap();
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests");
+    let mut seen = 0;
+    for e in std::fs::read_dir(dir).unwrap() {
+        let path = e.unwrap().path();
+        if path.extension().and_then(|x| x.to_str()) != Some("rs") {
+            continue;
+        }
+        for line in std::fs::read_to_string(&path).unwrap().lines() {
+            let l = line.trim_start();
+            if !(l.starts_with("const NS: &str = \"kubeclaw-e2e-") || l.starts_with("const EXT_NS: &str = \"kubeclaw-e2e-")) {
+                continue;
+            }
+            let ns = l.split('"').nth(1).unwrap();
+            seen += 1;
+            assert!(lib.contains(&format!("{ns} |")) || lib.contains(&format!("| {ns})")), "{ns} ({}) is not in harness-lib.sh's harness namespace set", path.display());
+        }
+    }
+    assert!(seen >= 3, "positive control: expected the capability tests' namespace constants, found {seen}");
+}
+
+#[test]
 fn the_configured_namespace_counts_as_the_harness_s_own() {
     let sb = Sandbox::new();
     let out = sb.run(
@@ -1419,7 +1458,8 @@ case "$name" in
       "apply -k "*) touch "$RS/applied"; [[ "$a" == *secret-namespaces* ]] || cat "$RS/applyout" ;;
       *"get pods -l "*) sel="${a#*-l }"; sel="${sel%% *}"; cat "$RS/pods.${sel#app=}" 2>/dev/null ;;
       *"rollout restart "*) [ -z "$RS_RESTART_FAIL" ] || exit 1; echo "$a" >> "$RS/restarted" ;;
-      *"rollout status "*|*"get secret broker-signing-key"*|*"create token"*) ;;
+      *"rollout status "*) echo "$a" >> "$RS/waited" ;;
+      *"get secret broker-signing-key"*|*"create token"*) ;;
       *" exec "*) case "$a" in *"auth list"*) echo '"kubernetes/"' ;; *"read -field"*) echo broker ;; esac ;;
       *) echo "UNEXPECTED kubectl $a" >> "$SHIM_LOG"; exit 99 ;;
     esac ;;
@@ -1512,6 +1552,31 @@ fn refresh_rolls_stale_images_and_changed_overlay_config_and_never_postgres() {
     assert!(!fc.sb.log().contains("UNEXPECTED"), "{}", fc.sb.log());
     // Only differing images are streamed: every fingerprint matches here.
     assert!(stdout(&out).contains("== 0 of "), "{}", stdout(&out));
+}
+
+#[test]
+fn refresh_rolls_but_does_not_wait_for_a_deployment_whose_secret_the_tests_have_not_created() {
+    // A cluster no gate has run on lacks test-created Secrets (channel-device-credentials): its new pods cannot mount
+    // them, so waiting would only time out (seen on a real cluster). It is still rolled; the stale echo is waited for.
+    let fc = FakeCluster::new();
+    fc.put(
+        "deploys",
+        "capability-echo||capability-echo=capability-echo:e2e |app=capability-echo,\n\
+         channel-device|secret/channel-device-credentials |channel-device=kubeclaw-channel-device:e2e |app=channel-device,\n",
+    );
+    fc.put("ids", "node capability-echo:e2e sha256:cccc\nnode kubeclaw-channel-device:e2e sha256:dddd\n");
+    fc.put("pods.channel-device", "pod\n");
+    fc.put("versions.pre", "configmap/broker-catalog=1\n");
+    fc.put("versions.post", "configmap/broker-catalog=1\n");
+    fc.put("applyout", "configmap/broker-catalog unchanged\n");
+    let out = fc.refresh(&[]);
+    assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+    let rolled = fc.rolled();
+    assert!(rolled.contains("deployment/channel-device") && rolled.contains("deployment/capability-echo"), "{rolled}");
+    let waited = fc.get("waited");
+    assert!(waited.contains("deployment/capability-echo"), "positive control: {waited}");
+    assert!(!waited.contains("deployment/channel-device"), "{waited}");
+    assert!(stdout(&out).contains("secret/channel-device-credentials"), "{}", stdout(&out));
 }
 
 #[test]

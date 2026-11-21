@@ -156,6 +156,9 @@ harness_foreign_namespaces() {
     ns="${ns#namespace/}"
     case "${ns}" in
       "" | default | kube-* | cilium-secrets) ;;
+      # The capability tests' own namespaces (EXT_NS / NS constants in e2e/tests; harness_safety pins this list): a
+      # teardown deletes them asynchronously, so one can still be Terminating when the next refresh or bring-up looks.
+      kubeclaw-e2e-ext | kubeclaw-e2e-proxy | kubeclaw-e2e-health) ;;
       kubeclaw-e2e | kubeclaw-secrets | kubeclaw-secrets-external | "${NAMESPACE}") ;;
       *) echo "${ns}" ;;
     esac
