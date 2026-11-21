@@ -347,6 +347,8 @@ pub struct TurnControl {
     approval_max_args_bytes: usize,
     /// `KUBECLAW_TURN_TOOL_CONCURRENCY`: how many opted-in tool calls of one turn run at once (`1..=MAX_TURN_TOOL_CONCURRENCY`).
     tool_concurrency: usize,
+    /// `KUBECLAW_TOOL_RATIONALE`: whether tool definitions sent to the model carry `kubeclaw_rationale`.
+    tool_rationale: bool,
 }
 
 /// The ceiling of `KUBECLAW_TURN_TOOL_CONCURRENCY`; also what `with_tool_concurrency` clamps to. Eight in-flight calls of one turn
@@ -371,6 +373,7 @@ impl TurnControl {
             approval_timeout: Duration::from_secs(super::approval::DEFAULT_APPROVAL_TIMEOUT_SECS),
             approval_max_args_bytes: super::approval::DEFAULT_APPROVAL_MAX_ARGS_BYTES,
             tool_concurrency: crate::config::DEFAULT_TURN_TOOL_CONCURRENCY,
+            tool_rationale: true,
         }
     }
 
@@ -381,6 +384,17 @@ impl TurnControl {
             .with_approval_timeout(config.approval_timeout)
             .with_approval_max_args_bytes(config.approval_max_args_bytes)
             .with_tool_concurrency(config.turn_tool_concurrency)
+            .with_tool_rationale(config.tool_rationale)
+    }
+
+    /// Sets whether tool definitions carry the `kubeclaw_rationale` property (`KUBECLAW_TOOL_RATIONALE`, default on).
+    pub fn with_tool_rationale(mut self, on: bool) -> Self {
+        self.tool_rationale = on;
+        self
+    }
+
+    pub fn tool_rationale(&self) -> bool {
+        self.tool_rationale
     }
 
     /// Sets how long a tool-approval request stays pending (`KUBECLAW_APPROVAL_TIMEOUT_SECONDS`).

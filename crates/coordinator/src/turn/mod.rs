@@ -16,6 +16,7 @@ pub mod live;
 mod metrics;
 pub mod notice;
 pub mod presence;
+pub mod rationale;
 pub mod read_message;
 pub mod reply_rich;
 pub mod rich;
@@ -1053,12 +1054,13 @@ struct CallRef<'a> {
     id: &'a str,
     name: &'a str,
     arguments: &'a serde_json::Value,
+    rationale: Option<&'a str>,
 }
 
 impl<'a> CallRef<'a> {
     fn of(calls: &'a [ModelCall], idx: usize) -> Self {
-        let ModelCall { id, name, arguments, .. } = &calls[idx];
-        CallRef { idx, id, name, arguments }
+        let ModelCall { id, name, arguments, rationale } = &calls[idx];
+        CallRef { idx, id, name, arguments, rationale: rationale.as_deref() }
     }
 }
 
@@ -1172,9 +1174,13 @@ async fn admit_tool_call<'a>(
     name: &str,
     mut arguments: serde_json::Value,
     tool_use_id: &str,
+    // T2: the model's sanitized rationale for this call (untrusted display/audit text): pass it to `authorize_tool`'s audit row and
+    // the approval row. It is never an input to a decision, and never part of `arguments` or their digest.
+    rationale: Option<&str>,
     approvals: &approval::TurnApprovals,
     guard_authz: &hooks::GuardAuthz,
 ) -> anyhow::Result<Result<Admitted<'a>, PreDispatchRefusal>> {
+    let _ = rationale; // T2 consumes it
     // The inert definition of the delivered-result marker (see the request build): never callable, never charged.
     if name == crate::task::TASK_RESULT_TOOL {
         return Ok(Err((
@@ -1799,6 +1805,7 @@ async fn admit_call<'a>(env: CallEnv<'a>, failed: &std::sync::atomic::AtomicBool
         call.name,
         call.arguments.clone(),
         call.id,
+        call.rationale,
         env.approvals,
         env.guard_authz,
     )
@@ -3135,14 +3142,27 @@ async fn run_turn_body(
     let covered = reply_plan.is_some();
     let mut held_rows = held::HeldRows::default();
 
+    // `kubeclaw_rationale` (docs/specs/2026-11-21-v2-tool-call-rationale.md D5) goes into this request-time COPY only: `visible`'s
+    // `input_schema` (args validation, pin digests) is never modified. Schemas that cannot take it are skipped, named once per turn.
+    let inject_rationale = deps.turn_control.tool_rationale();
+    let mut rationale_skipped: Vec<&str> = Vec::new();
     let mut tool_defs: Vec<ToolDef> = visible
         .iter()
-        .map(|t| ToolDef {
-            name: t.name.clone(),
-            description: t.description.clone(),
-            input_schema: t.input_schema.clone(),
+        .map(|t| {
+            let injected = if inject_rationale { rationale::inject(&t.input_schema) } else { None };
+            if inject_rationale && injected.is_none() {
+                rationale_skipped.push(&t.name);
+            }
+            ToolDef {
+                name: t.name.clone(),
+                description: t.description.clone(),
+                input_schema: injected.unwrap_or_else(|| t.input_schema.clone()),
+            }
         })
         .collect();
+    if !rationale_skipped.is_empty() {
+        tracing::debug!(turn_id = %ctx.turn_id.0, tools = ?rationale_skipped, "kubeclaw_rationale not injected into these tools");
+    }
     // A delivered background task result is a synthetic `tool_use` named `kubeclaw/task_result` in the history. The
     // real Messages API expects every `tool_use` name in history to be a defined tool, so a request whose history
     // holds one also carries an inert definition (a model that calls it is refused, `admit_call`).
@@ -3238,7 +3258,12 @@ async fn run_turn_body(
                     name,
                     arguments,
                 } => {
-                    tool_calls.push(ModelCall { id, name, arguments, rationale: None });
+                    // D6: the rationale leaves the arguments here, before history, validation, guards, the digest or dispatch see
+                    // them. Stripped even when injection is off, unless the tool's own schema declares the name.
+                    let mut arguments = arguments;
+                    let declares = visible.iter().find(|t| t.name == name).is_some_and(|t| rationale::declares(&t.input_schema));
+                    let rationale = rationale::strip(declares, &mut arguments);
+                    tool_calls.push(ModelCall { id, name, arguments, rationale });
                 }
                 StreamEvent::End { stop_reason: reason } => {
                     stop_reason = Some(reason);

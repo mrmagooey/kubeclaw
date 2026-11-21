@@ -95,6 +95,9 @@ pub struct CoordinatorConfig {
     /// `KUBECLAW_TURN_TOOL_CONCURRENCY` (default 4, `1..=8`, docs/specs/2026-11-08-v2-parallel-tool-calls.md section 5): how many
     /// opted-in tool calls of ONE turn may run at once. Per turn, not global; `1` runs every call one after another as before.
     pub turn_tool_concurrency: usize,
+    /// `KUBECLAW_TOOL_RATIONALE` (`on|off`, default `on`, docs/specs/2026-11-21-v2-tool-call-rationale.md D13): whether every tool
+    /// definition sent to the model carries the optional `kubeclaw_rationale` property. `off` stops injection only; stripping stays.
+    pub tool_rationale: bool,
     /// The `iss` value `OidcVerifier` requires an ID token to carry
     /// (spec §2). `None` when this deployment has no OIDC IdP configured --
     /// unlike the vars above, OIDC is not a precondition for the
@@ -210,6 +213,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("approval_timeout", &self.approval_timeout)
             .field("approval_max_args_bytes", &self.approval_max_args_bytes)
             .field("turn_tool_concurrency", &self.turn_tool_concurrency)
+            .field("tool_rationale", &self.tool_rationale)
             .field("oidc_issuer", &self.oidc_issuer)
             .field("oidc_clock_skew_secs", &self.oidc_clock_skew_secs)
             .field("hook_notice_tick_secs", &self.hook_notice_tick_secs)
@@ -440,6 +444,7 @@ impl CoordinatorConfig {
         let approval_max_args_bytes = parse_approval_max_args_bytes(std::env::var_os("KUBECLAW_APPROVAL_MAX_ARGS_BYTES").as_deref())?;
         let turn_tool_concurrency =
             parse_turn_tool_concurrency(std::env::var_os("KUBECLAW_TURN_TOOL_CONCURRENCY").as_deref())?;
+        let tool_rationale = parse_tool_rationale(std::env::var_os("KUBECLAW_TOOL_RATIONALE").as_deref())?;
         let background = BackgroundConfig::from_lookup(|k| std::env::var_os(k))?;
         let listener_tls = ListenerTlsFiles::from_lookup(|k| std::env::var(k).ok())?;
         let channel_token_max_ttl_secs = parse_channel_token_max_ttl(
@@ -466,6 +471,7 @@ impl CoordinatorConfig {
             approval_timeout,
             approval_max_args_bytes,
             turn_tool_concurrency,
+            tool_rationale,
             oidc_issuer,
             oidc_clock_skew_secs,
             hook_notice_tick_secs,
@@ -784,6 +790,17 @@ pub fn parse_turn_tool_concurrency(raw: Option<&std::ffi::OsStr>) -> anyhow::Res
     Ok(usize::try_from(n)?)
 }
 
+/// Parses `KUBECLAW_TOOL_RATIONALE`: unset = on; otherwise exactly `on` or `off` (lowercase, no whitespace, UTF-8). Anything else is a
+/// startup error naming the variable (fail closed, never a default).
+pub fn parse_tool_rationale(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<bool> {
+    match raw.map(|r| r.to_str()) {
+        None => Ok(true),
+        Some(Some("on")) => Ok(true),
+        Some(Some("off")) => Ok(false),
+        Some(_) => anyhow::bail!("KUBECLAW_TOOL_RATIONALE must be `on` or `off`"),
+    }
+}
+
 /// Parses `KUBECLAW_TURN_MAX_SECONDS`: unset = 3600 s; otherwise ASCII digits only (no sign, no
 /// whitespace, no non-UTF-8: a lossy read would silently become the default or another number)
 /// with a value in `1..=604800`. Anything else is a startup error naming the variable
@@ -807,6 +824,7 @@ mod tests {
         "KUBECLAW_JOB_RUNNER",
         "KUBECLAW_TURN_MAX_SECONDS",
         "KUBECLAW_TURN_TOOL_CONCURRENCY",
+        "KUBECLAW_TOOL_RATIONALE",
         "KUBECLAW_APPROVAL_MAX_ARGS_BYTES",
         "KUBECLAW_OIDC_CLOCK_SKEW_SECS",
         "KUBECLAW_HOOK_NOTICE_TICK_SECS",
@@ -1088,6 +1106,7 @@ mod tests {
             approval_timeout: std::time::Duration::from_secs(120),
             approval_max_args_bytes: crate::turn::approval::DEFAULT_APPROVAL_MAX_ARGS_BYTES,
             turn_tool_concurrency: DEFAULT_TURN_TOOL_CONCURRENCY,
+            tool_rationale: true,
             oidc_issuer: None,
             oidc_clock_skew_secs: 60,
             hook_notice_tick_secs: DEFAULT_HOOK_NOTICE_TICK_SECS,
@@ -1692,6 +1711,45 @@ mod tests {
             let err = parse_turn_tool_concurrency(Some(OsStr::from_bytes(&[0x34, 0xff]))).unwrap_err().to_string();
             assert!(err.contains("KUBECLAW_TURN_TOOL_CONCURRENCY"), "non-UTF-8: {err}");
         }
+    }
+
+    #[test]
+    fn tool_rationale_parses_on_off() {
+        use std::ffi::OsStr;
+        let p = |s: Option<&str>| parse_tool_rationale(s.map(OsStr::new));
+        assert!(p(None).unwrap(), "default on");
+        assert!(p(Some("on")).unwrap());
+        assert!(!p(Some("off")).unwrap());
+        for bad in ["", "ON", "true", "1", " on", "off ", "yes"] {
+            let err = p(Some(bad)).unwrap_err().to_string();
+            assert!(err.contains("KUBECLAW_TOOL_RATIONALE"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn from_env_reads_tool_rationale() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_all();
+        for (k, v) in [
+            ("KUBECLAW_DATABASE_URL", "postgres://u:p@postgres:5432/k"),
+            ("KUBECLAW_NAMESPACE", "ns"),
+            ("KUBECLAW_CATALOG_PATH", "/c.json"),
+            ("KUBECLAW_KEYRING_PATH", "/k.json"),
+            ("KUBECLAW_BROKER_ANTHROPIC_BASE_URL", "http://b/anthropic"),
+            ("KUBECLAW_RESTRICTED_DNS_IP", "10.0.0.1"),
+            ("KUBECLAW_WORKSPACE_INIT_IMAGE", "img"),
+        ] {
+            std::env::set_var(k, v);
+        }
+        assert!(CoordinatorConfig::from_env().unwrap().tool_rationale, "unset = on");
+        std::env::set_var("KUBECLAW_TOOL_RATIONALE", "off");
+        assert!(!CoordinatorConfig::from_env().unwrap().tool_rationale);
+        std::env::set_var("KUBECLAW_TOOL_RATIONALE", "on");
+        assert!(CoordinatorConfig::from_env().unwrap().tool_rationale);
+        std::env::set_var("KUBECLAW_TOOL_RATIONALE", "maybe");
+        let err = CoordinatorConfig::from_env().unwrap_err().to_string();
+        assert!(err.contains("KUBECLAW_TOOL_RATIONALE"), "{err}");
+        clear_all();
     }
 
     #[test]
