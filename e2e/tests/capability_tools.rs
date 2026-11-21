@@ -1,6 +1,7 @@
 //! Capability `tools` end to end (docs/specs/2026-11-09-v2-capability-tools.md section 10): capability-echo registered as `echo` under
-//! a tool policy. After every PUT the test polls the admin tools endpoint (bounded, 90 s, never a fixed sleep: this also absorbs the
-//! first-probe health-row race) until the prober has recorded the surface. fake-llm's `/debug/calls` records no tools array, so the
+//! a tool policy. After every PUT the test polls the admin tools endpoint (bounded by `SURFACE_PROBES` probes of the overlay's
+//! test-only KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS plus slack, never a fixed sleep: this also absorbs the first-probe health-row
+//! race) until the prober has recorded the surface. fake-llm's `/debug/calls` records no tools array, so the
 //! model-visible list is asserted through the gateway `/mcp` `tools/list` (the same admission seam the turn uses; the turn-side list is
 //! pinned at integration level in crates/coordinator/tests/capability_tool_policy.rs).
 //! The vehicle is registered as `echo` (not a private name) because it verifies the identity token's `aud` against its own
@@ -25,6 +26,11 @@ const DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b78
 const ADMIN: &str = "ct-admin";
 const ADMIN_PW: &str = "ct-admin-password-1";
 const ROLE: &str = "ct-svc-echo";
+/// How many probes a PUT may take to show up on the tools endpoint: the probe in flight across the PUT is dropped (epoch), the
+/// next records the surface, and one more absorbs the first-probe health-row race.
+const SURFACE_PROBES: u32 = 3;
+/// Fixed slack on top of the probe-derived budget (a loaded node).
+const SURFACE_SLACK: Duration = Duration::from_secs(30);
 
 struct Env {
     admin: AdminSession,
@@ -81,6 +87,7 @@ fn write_tmp(name: &str, body: &Value) -> std::path::PathBuf {
 fn env() -> Result<Env> {
     let serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     ensure_control_plane()?;
+    ticks::ensure_overlay_ticks()?; // the surface budget is derived from the overlay's probe interval
     let _ring = shared_ring();
     echo_ready()?;
     let admin = admin_session(ADMIN, ADMIN_PW)?;
@@ -148,8 +155,8 @@ fn wait_surface(env: &Env, what: &str, pred: impl Fn(&Value) -> bool) -> Result<
     let attempts = std::cell::Cell::new(0u32);
     let r = wait_until(
         what,
-        Duration::from_secs(90),
-        Duration::from_secs(3),
+        ticks::probe_ticks(SURFACE_PROBES) + SURFACE_SLACK,
+        ticks::TICK_POLL,
         || {
             attempts.set(attempts.get() + 1);
             let v = tools_endpoint(env)?;

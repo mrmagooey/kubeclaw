@@ -876,7 +876,11 @@ async fn run_server_inner(
     );
     // docs/specs/2026-10-30-v2-hook-notices.md 4.6: capability notices queued by a hook's `_meta["kubeclaw/notice"]`, delivered to the
     // conversation the hook ran for (deferred while the adapter is offline, pruned after 24 h).
-    let _hook_notice_worker = kubeclaw_coordinator::hook_notice::spawn_hook_notice_worker(pool.clone(), sink.clone());
+    let _hook_notice_worker = kubeclaw_coordinator::hook_notice::spawn_hook_notice_worker(
+        pool.clone(),
+        sink.clone(),
+        std::time::Duration::from_secs(config.hook_notice_tick_secs),
+    );
     let deps = Arc::new(TurnDeps {
         services: service_ctx.clone(),
         background: Arc::new(BackgroundJobs::new(config.background.clone())),
@@ -972,14 +976,18 @@ async fn run_server_inner(
 
     tokio::spawn(kubeclaw_coordinator::schedule::run_scheduler(deps));
 
-    // G6c: the background capability prober (one initialize + tools/list per capability per ~30 s; stops on shutdown).
+    // G6c: the background capability prober (one initialize + tools/list per capability per ~30 s, or the test-only
+    // KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS; stops on shutdown).
     tokio::spawn(
         kubeclaw_coordinator::capability::probe::run_capability_prober(
             pool.clone(),
             health.clone(),
             capabilities.clone(),
             keyring.clone(),
-            kubeclaw_coordinator::capability::probe::ProbeConfig::default(),
+            kubeclaw_coordinator::capability::probe::ProbeConfig {
+                interval: std::time::Duration::from_secs(config.capability_probe_interval_secs),
+                ..kubeclaw_coordinator::capability::probe::ProbeConfig::default()
+            },
             shutdown.clone(),
         ),
     );
@@ -1026,7 +1034,7 @@ async fn run_server_inner(
             policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
             identity_token_max_bytes: config.gateway.identity_token_max_bytes,
         },
-        kubeclaw_coordinator::task::events::TASK_EVENT_TICK,
+        std::time::Duration::from_secs(config.task_event_tick_secs),
     );
     let admin_state = Arc::new(
         AdminState::new(
@@ -2643,6 +2651,28 @@ mod tests {
         ] {
             assert!(main_src.contains(needle), "main lost: {needle}");
         }
+    }
+
+    /// The three test-only tick knobs (KUBECLAW_HOOK_NOTICE_TICK_SECS, KUBECLAW_TASK_EVENT_TICK_SECS,
+    /// KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS) reach the workers they configure: a parsed but unwired knob would leave the e2e
+    /// overlay's shorter value without effect and the e2e waits derived from it too short.
+    #[test]
+    fn main_wires_the_tick_knobs_into_their_workers() {
+        let src = include_str!("kubeclaw-coordinator.rs");
+        let main_src: String = src[..src.find("#[cfg(test)]").expect("test module")]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let call = |start: &str, end: &str| -> String {
+            let at = main_src.find(start).unwrap_or_else(|| panic!("main lost: {start}"));
+            main_src[at..at + main_src[at..].find(end).expect("call end")].to_string()
+        };
+        assert!(call("hook_notice::spawn_hook_notice_worker(", ");").contains("config.hook_notice_tick_secs"));
+        assert!(call("task::events::spawn_task_event_worker(", ");").contains("config.task_event_tick_secs"));
+        assert!(!main_src.contains("events::TASK_EVENT_TICK"), "the task-event worker must not ignore the configured tick");
+        let prober = call("capability::probe::run_capability_prober(", "shutdown.clone(),");
+        assert!(prober.contains("interval: std::time::Duration::from_secs(config.capability_probe_interval_secs)"), "{prober}");
     }
 
     /// Lesson of "workspace tests mask startup panics": the health handle must be loaded before the first listener, shared

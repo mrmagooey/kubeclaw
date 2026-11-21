@@ -27,7 +27,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub const TASK_COMPLETE_HOOK: HookKind = HookKind::OnTaskComplete;
-/// How often the worker ticks; the first pass runs at once (rows left by a restart).
+/// How often the worker ticks by default (`KUBECLAW_TASK_EVENT_TICK_SECS`, test-only, overrides it); the first pass runs at once
+/// (rows left by a restart).
 pub const TASK_EVENT_TICK: Duration = Duration::from_secs(5);
 pub const TASK_EVENT_BATCH: i64 = 8;
 /// Longer than the largest hook budget (`MAX_BUDGET_SECS`) plus room to queue the notice and finish the row: each delivery,

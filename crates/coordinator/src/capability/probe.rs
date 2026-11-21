@@ -14,6 +14,7 @@ use sqlx::PgPool;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// `interval` defaults to 30 s; the binary takes it from `KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS` (test-only), the rest stay default.
 #[derive(Debug, Clone)]
 pub struct ProbeConfig {
     pub interval: Duration,

@@ -32,7 +32,7 @@ const BUDGET: Duration = Duration::from_secs(120);
 const HOOK: &str = "kubeclaw.on_task_complete";
 
 fn wait_for<T>(what: &str, describe: impl Fn() -> String, probe: impl FnMut() -> Result<Option<T>>) -> Result<T> {
-    wait_until(what, BUDGET, Duration::from_secs(1), probe, describe)
+    wait_until(what, BUDGET, ticks::SLOW_POLL, probe, describe)
 }
 
 /// What this suite changed on the shared cluster, undone pass or fail: its tasks, outbox rows and conversations, echo2, and echo's
@@ -98,6 +98,7 @@ struct Env {
 fn env() -> Result<Env> {
     let serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     ensure_control_plane()?; // every cluster test starts here
+    ticks::ensure_overlay_ticks()?; // the waits here are derived from the overlay's tick knobs
     let _ring = shared_ring();
     let admin = admin_session(ADMIN, ADMIN_PW)?;
     background_jobs_configured(&admin)?;
@@ -142,6 +143,9 @@ fn env() -> Result<Env> {
     let coord_pf = PortForward::start("coordinator", 9000)?;
     let adapter = ChannelHttpProcess::start(&binary, &format!("http://127.0.0.1:{}", coord_pf.local_port), CHANNEL, &credential_file)?;
     let svc_echo = mint_service_token(&admin, "echo")?;
+    // The once-per-process rollout restart above (or a killed retry test) can leave echo `unreachable` at the overlay's probe
+    // interval; every test here starts a task through a turn that needs echo's tools.
+    ticks::wait_capability_reachable(&admin, "echo")?;
     Ok(Env { adapter: Some(adapter), admin, svc_echo, broker_pf: PortForward::start("broker", 8443)?, coord_pf, credential_file, binary, _cleanup: cleanup, _serial: serial })
 }
 
@@ -268,7 +272,10 @@ fn a_cancelled_task_sends_nothing_while_a_completed_control_does() -> Result<()>
     ensure!(psql_scalar(&format!("SELECT status FROM task WHERE id = '{a}'"))? == "cancelled", "the cancel did not take");
     env.complete(&b_ext, "done", false)?;
     env.wait_event(&b)?; // positive control: the probe CAN see an event
-    std::thread::sleep(Duration::from_secs(15)); // more than one worker tick plus the first retry
+    // More than one worker tick plus the first retry, derived from the overlay's KUBECLAW_TASK_EVENT_TICK_SECS (support::ticks): a
+    // pass that leased an event for `a` (one tick), its first retry after a failed attempt (the fixed 5 s backoff) and the pass that
+    // picks the retry up (one more tick), plus 2 s for the delivery. 11 s at the overlay's 2 s tick (15 s at the production 5 s).
+    std::thread::sleep(ticks::TASK_EVENT_TICK * 2 + ticks::TASK_EVENT_FIRST_RETRY + Duration::from_secs(2));
     assert!(env.event_for(&a)?.is_none(), "a cancelled task sends no event");
     assert_eq!(psql_scalar(&format!("SELECT count(*) FROM task_event_outbox WHERE task_id = '{a}'"))?, "0", "and no outbox row");
     Ok(())
@@ -404,6 +411,10 @@ fn an_unready_notifier_gets_the_event_by_retry_with_the_same_event_id() -> Resul
     if wait_for_deployment("capability-echo", Duration::from_secs(120)) != RolloutOutcome::Ready {
         bail!("HARNESS_BROKEN: capability-echo did not come back");
     }
+    // At the overlay's short probe interval (KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS) echo may be `unreachable` by now, and its
+    // tools stay hidden from turns until a probe sees it again: wait for that here, so the next test's `start_task` turn finds
+    // echo's tools. Not part of what this test asserts; the retry assertions below are unchanged.
+    ticks::wait_capability_reachable(&env.admin, "echo")?;
     let e = env.wait_event(&id)?;
     assert_eq!(e["event_id"].as_str(), Some(event_id.as_str()), "the retry carries the same event_id (dedupe key)");
     let audit = psql_scalar(&format!("SELECT reason FROM authz_audit WHERE via = 'task_event' AND resource = 'capability:echo' AND reason LIKE '%task={id} %'"))?;

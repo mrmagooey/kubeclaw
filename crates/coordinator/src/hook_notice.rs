@@ -16,6 +16,7 @@ use sqlx::PgPool;
 use crate::channel::registry::RouteOutcome;
 use crate::turn::{OutboundRich, OutboundSink};
 
+/// The worker's default tick; `KUBECLAW_HOOK_NOTICE_TICK_SECS` (test-only) overrides it through `spawn_hook_notice_worker`'s `every`.
 pub const TICK: Duration = Duration::from_secs(10);
 pub const BATCH: i64 = 50;
 
@@ -90,10 +91,11 @@ async fn deliver_one(pool: &PgPool, outbound: &dyn OutboundSink, due: DueNotice)
     }
 }
 
-/// The first pass runs at once; a panic inside a pass is logged and the loop continues.
-pub fn spawn_hook_notice_worker(pool: PgPool, outbound: Arc<dyn OutboundSink>) -> tokio::task::JoinHandle<()> {
+/// The first pass runs at once, then one every `every` (`TICK` unless configured); a panic inside a pass is logged and the loop
+/// continues.
+pub fn spawn_hook_notice_worker(pool: PgPool, outbound: Arc<dyn OutboundSink>, every: Duration) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(TICK);
+        let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;

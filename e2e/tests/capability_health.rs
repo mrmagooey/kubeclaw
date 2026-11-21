@@ -2,7 +2,9 @@
 //! namespace under its OWN name (never the shared `echo` Deployment, never the `kubeclaw-e2e-ext` namespace of
 //! workload_identity.rs / capability_credentials.rs) is scaled to zero and back. The prober marks it `unreachable`, turns
 //! stay fast because the breaker does not dial it, and it returns to `healthy` and its tool returns after scale-up.
-//! Needs the images from `cd e2e && ./cluster-up.sh` (checked by `capability_health_configured`). No overlay setting.
+//! Needs the images from `cd e2e && ./cluster-up.sh` (checked by `capability_health_configured`). The overlay sets the test-only
+//! KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS (10 s instead of 30 s; checked by `ticks::ensure_overlay_ticks`), and every health wait is
+//! a budget of N probes derived from it (`ticks::probe_ticks`) plus fixed slack, polled; the waits end as soon as the state is seen.
 mod support;
 
 use std::sync::{Mutex, OnceLock};
@@ -29,6 +31,21 @@ const USER: &str = "health-user";
 /// The native identity `seed-e2e-fixture` links to the principal (fixed by the seeder): any other `say` user is
 /// unresolved -> anonymous -> refused with "no access on this channel".
 const NATIVE_USER: &str = "e2e-user";
+/// Fixed slack on top of the probe-derived budgets: endpoint propagation after a scale, pod start-up, a loaded node.
+const HEALTH_SLACK: Duration = Duration::from_secs(30);
+/// Pod termination on top of that for a scale to zero (the Service endpoint goes when the pod starts terminating; this covers a
+/// slow removal).
+const SCALE_DOWN_SLACK: Duration = Duration::from_secs(30);
+
+/// Budget for `n` consecutive probe outcomes (n x (max jittered gap + probe timeout)) plus `HEALTH_SLACK`.
+fn within_probes(n: u32) -> Duration {
+    ticks::probe_ticks(n) + HEALTH_SLACK
+}
+
+/// Three failures make a capability `unreachable` (spec section 7; opportunistic failures from turns only make it sooner).
+fn unreachable_budget() -> Duration {
+    within_probes(3) + SCALE_DOWN_SLACK
+}
 
 /// A LEGACY registration (no `workload`): the probe works for every capability, no service principal needed.
 fn manifest() -> Value {
@@ -129,6 +146,7 @@ fn env() -> Result<Env> {
     let serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let _ring = shared_ring();
     let admin = admin_session(ADMIN, ADMIN_PW)?;
+    ticks::ensure_overlay_ticks()?;
     health_ready()?;
     // A PUT is a full replace and RESETS health to `unknown` (decision 8): every test starts from a clean state.
     snapshot_echo_registration(&admin);
@@ -197,7 +215,7 @@ fn wait_status(env: &Env, want: &str, budget: Duration) -> Result<Value> {
     wait_until(
         &format!("health.status == {want:?}"),
         budget,
-        Duration::from_secs(3),
+        ticks::SLOW_POLL,
         || {
             let h = health(env)?;
             Ok((h["status"] == want).then_some(h))
@@ -231,10 +249,46 @@ fn call_tool_text() -> String {
 fn healthy_within_two_ticks() -> Result<()> {
     let env = env()?;
     scale(1)?;
-    let h = wait_status(&env, "healthy", Duration::from_secs(90))?;
+    // The PUT in env() reset health to `unknown`; a probe in flight across the PUT is dropped (epoch), so two probes at most.
+    let h = wait_status(&env, "healthy", within_probes(2))?;
     ensure!(h["consecutive_failures"] == 0, "{h}");
     ensure!(h["last_checked_at"].is_string() && h["last_ok_at"].is_string(), "timestamps are set: {h}");
     Ok(())
+}
+
+/// How many times the outage is set up before the dial control gives up.
+const OUTAGE_ATTEMPTS: u32 = 3;
+
+/// Scales the vehicle to zero and fires turns back to back (no log read in between, so no turn slot is lost) until the breaker
+/// opens (`unreachable`) or the unreachable budget runs out, then counts the failed-dial lines once. The race is real: the
+/// prober (and the turns' own failed dials) can open the breaker before any turn dials the dead endpoint. If the outage ended
+/// without a counted line, the vehicle is scaled back up, waited healthy, and the outage repeated, up to `OUTAGE_ATTEMPTS` times.
+/// Returns with the vehicle scaled to zero and at least one new failed-dial line logged.
+fn outage_with_a_logged_turn_dial(env: &Env, is_failed_dial: impl Fn(&str) -> bool + Copy) -> Result<()> {
+    let mut seen = Vec::new();
+    for attempt in 1..=OUTAGE_ATTEMPTS {
+        let before = count_matching_log_lines("coordinator", is_failed_dial)?;
+        scale(0)?;
+        let deadline = Instant::now() + unreachable_budget();
+        let mut turns = 0u32;
+        let last = loop {
+            let _ = turn(env, "hello")?;
+            turns += 1;
+            let h = health(env)?;
+            if h["status"] == "unreachable" || Instant::now() >= deadline {
+                break h;
+            }
+        };
+        let after = count_matching_log_lines("coordinator", is_failed_dial)?;
+        if after > before {
+            return Ok(());
+        }
+        seen.push(format!("attempt {attempt}: {turns} turns, no failed-dial line, health {last}"));
+        eprintln!("capability_health: the dial control missed its window ({}); repeating the outage", seen.last().unwrap());
+        scale(1)?;
+        wait_status(env, "healthy", within_probes(2))?;
+    }
+    anyhow::bail!("no turn logged a failed dial of {CAP} before the breaker opened, in {OUTAGE_ATTEMPTS} outages: {seen:?}")
 }
 
 // ---------- 2 ----------
@@ -243,29 +297,17 @@ fn healthy_within_two_ticks() -> Result<()> {
 fn i1_scaled_to_zero_becomes_unreachable_and_turns_stay_fast() -> Result<()> {
     let env = env()?;
     scale(1)?;
-    wait_status(&env, "healthy", Duration::from_secs(90))?;
+    wait_status(&env, "healthy", within_probes(2))?;
     // Positive control: while healthy, a turn reaches the capability's tool end to end.
     let (text, _) = turn(&env, &call_tool_text())?;
     ensure!(text.contains("reset_cache ok"), "the healthy capability's tool must work first: {text}");
 
     let is_failed_dial = |l: &str| l.contains("while listing tools") && l.contains(CAP);
-    let logged_before_outage = count_matching_log_lines("coordinator", is_failed_dial)?;
-    scale(0)?;
-    // Positive control for the absence assertion below: while the breaker is still closed (healthy/degraded), a turn DOES
-    // dial the dead capability and the listing path logs the failed dial -- so the counter and the matcher can see it.
-    wait_until(
-        "the listing path logs a failed dial of the scaled-down capability",
-        Duration::from_secs(240),
-        Duration::from_secs(3),
-        || {
-            let _ = turn(&env, "hello")?;
-            let n = count_matching_log_lines("coordinator", is_failed_dial)?;
-            Ok((n > logged_before_outage).then_some(n))
-        },
-        || format!("{} lines before the outage", logged_before_outage),
-    )?;
-    // 3 failures at ~30 s plus slack (opportunistic failures from turns would only make it sooner).
-    let h = wait_status(&env, "unreachable", Duration::from_secs(240))?;
+    // Positive control for the absence assertion below: while the breaker is still closed (healthy/degraded), a turn DOES dial
+    // the dead capability and the listing path logs the failed dial -- so the counter and the matcher can see it.
+    outage_with_a_logged_turn_dial(&env, is_failed_dial)?;
+    // 3 failures, one per probe, plus slack (opportunistic failures from turns would only make it sooner).
+    let h = wait_status(&env, "unreachable", unreachable_budget())?;
     let err = h["last_error"].as_str().context("last_error is set")?;
     ensure!(["connect_refused", "timeout", "connection"].contains(&err), "unexpected last_error {err:?}: {h}");
     let shown = h.to_string();
@@ -292,10 +334,10 @@ fn i1_scaled_to_zero_becomes_unreachable_and_turns_stay_fast() -> Result<()> {
 fn i2_scaled_back_becomes_healthy_and_tools_return() -> Result<()> {
     let env = env()?;
     scale(0)?;
-    wait_status(&env, "unreachable", Duration::from_secs(240))?;
+    wait_status(&env, "unreachable", unreachable_budget())?;
     scale(1)?;
-    // <= ~36 s tick + the probe + start-up (documented bound, risk 227).
-    let h = wait_status(&env, "healthy", Duration::from_secs(90))?;
+    // <= one jittered tick + the probe + start-up (documented bound, risk 227); two probes for a recovery racing a tick.
+    let h = wait_status(&env, "healthy", within_probes(2))?;
     ensure!(h["consecutive_failures"] == 0, "{h}");
     let (text, _) = turn(&env, &call_tool_text())?;
     ensure!(text.contains("reset_cache ok"), "its tool returns after recovery: {text}");
