@@ -40,6 +40,7 @@ async fn spawn_admin_with(
             KeyRing::generate("k1"),
             turns,
             kubeclaw_coordinator::admin::ChannelVerifiers::all_for_tests(),
+            kubeclaw_coordinator::admin::AgentLimits::default_for_tests(),
         )
         .with_conversation_busy_wait(busy)
         .with_secrets(writer, Arc::new(SecretsConfig::default())),

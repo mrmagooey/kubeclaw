@@ -89,6 +89,7 @@ async fn a_stalled_admin_request_is_terminated_positive_control_a_normal_request
         KeyRing::generate("k1"),
         Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
         kubeclaw_coordinator::admin::ChannelVerifiers::all_for_tests(),
+        kubeclaw_coordinator::admin::AgentLimits::default_for_tests(),
     )
     .with_request_timeout(short_timeout);
     let addr = spawn_with_state(state).await;

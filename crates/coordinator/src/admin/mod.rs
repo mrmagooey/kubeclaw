@@ -387,8 +387,7 @@ pub struct AdminState {
     /// How long `POST /v1/approvals/:id/decision` waits for the gate's acknowledgement before answering 202.
     pub approval_ack_wait: Duration,
     /// What an agent profile PUT is checked against: the coordinator model, `KUBECLAW_GATEWAY_ALLOWED_MODELS` and
-    /// `KUBECLAW_MAX_OUTPUT_TOKENS`. `new` starts from the placeholder `AgentLimits::default_for_tests` values;
-    /// the coordinator binary always replaces them (`with_agent_limits`).
+    /// `KUBECLAW_MAX_OUTPUT_TOKENS`. A required argument of `new`: there is no default to forget.
     pub agent_limits: AgentLimits,
 }
 
@@ -407,6 +406,7 @@ impl AdminState {
         keyring: KeyRing,
         turns: Arc<crate::turn::control::TurnControl>,
         channel_verifiers: channel_instance_routes::ChannelVerifiers,
+        agent_limits: AgentLimits,
     ) -> Self {
         Self {
             authenticator,
@@ -434,14 +434,8 @@ impl AdminState {
             approval_streams: approval_api::ApprovalStreams::default(),
             approval_keepalive: approval_api::KEEPALIVE,
             approval_ack_wait: approval_api::ACK_WAIT,
-            agent_limits: AgentLimits::default_for_tests(),
+            agent_limits,
         }
-    }
-
-    /// The model and output-token limits an agent profile PUT is checked against (`main` passes the configured values).
-    pub fn with_agent_limits(mut self, limits: AgentLimits) -> Self {
-        self.agent_limits = limits;
-        self
     }
 
     /// Test-only: shortens the approvals stream keepalive (and so its credential re-check interval).

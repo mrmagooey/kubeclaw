@@ -2786,7 +2786,7 @@ async fn agent_profile_cli_roundtrip() {
     assert_eq!(v["description"], "Looks things up");
     let list = run_cli(&["--url", &url, "agent-profile", "list", "--token", &token], None);
     let v: serde_json::Value = serde_json::from_str(&list.stdout).unwrap();
-    let names: Vec<&str> = v["items"].as_array().map(|a| a.iter().map(|i| i["name"].as_str().unwrap()).collect()).unwrap_or_else(|| v.as_array().unwrap().iter().map(|i| i["name"].as_str().unwrap()).collect());
+    let names: Vec<&str> = v.as_array().expect("list prints the merged items as one JSON array").iter().map(|i| i["name"].as_str().unwrap()).collect();
     assert_eq!(names, vec!["general", "scout"], "{}", list.stdout);
 
     // A refused body surfaces the server's field-named message and a non-zero exit.
@@ -2797,11 +2797,11 @@ async fn agent_profile_cli_roundtrip() {
     let del = run_cli(&["--url", &url, "agent-profile", "delete", "scout", "--token", &token], None);
     assert!(del.status_ok, "{}", del.stderr);
     let gone = run_cli(&["--url", &url, "agent-profile", "get", "scout", "--token", &token], None);
-    assert!(!gone.status_ok, "{}", gone.stdout);
+    assert!(!gone.status_ok && gone.stderr.contains("no agent profile named `scout`"), "{} {}", gone.stdout, gone.stderr);
 
     let runs = run_cli(&["--url", &url, "agent-run", "list", "--status", "failed", "--token", &token], None);
     assert!(runs.status_ok, "{}", runs.stderr);
     let missing = run_cli(&["--url", &url, "agent-run", "get", &Uuid::new_v4().to_string(), "--token", &token], None);
-    assert!(!missing.status_ok && missing.stderr.contains("not"), "{}", missing.stderr);
+    assert!(!missing.status_ok && missing.stderr.contains("no agent run"), "{}", missing.stderr);
     std::fs::remove_dir_all(&dir).ok();
 }

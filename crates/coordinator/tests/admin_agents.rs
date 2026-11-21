@@ -45,6 +45,9 @@ async fn profiles_require_admin_agent_profiles() {
     assert_eq!(get_json(&other, "/admin/agent-profiles/general").await.0, 403);
     assert_eq!(put_profile(&other, "x", &profile()).await.0, 403);
     assert_eq!(send(&other, reqwest::Method::DELETE, "/admin/agent-profiles/general").await, 403);
+    // The grant check runs before the lookup: a name that does not exist is 403, not 404.
+    assert_eq!(get_json(&other, "/admin/agent-profiles/no_such_profile").await.0, 403);
+    assert_eq!(send(&other, reqwest::Method::DELETE, "/admin/agent-profiles/no_such_profile").await, 403);
 
     // Read is enough for the GETs and not for the mutations.
     let reader = admin_with(&[("read", "admin:agent_profiles")]).await;
@@ -147,6 +150,15 @@ async fn put_refuses_bad_fields_by_name() {
         ("p", "tools", with("tools", json!((0..129).map(|i| format!("t{i}")).collect::<Vec<_>>()))),
         ("p", "tools", with("tools", json!(["ok", 5]))),
         ("p", "tools", with("tools", json!("*"))),
+        ("p", "system_prompt", with("system_prompt", json!("nul\u{0}prompt"))),
+        ("p", "tools", with("tools", json!(["ok", "nul\u{0}tool"]))),
+        ("p", "tools", with("tools", json!([long(129)]))),
+        ("p", "tools", with("tools", json!(["Bad-Name"]))),
+        ("p", "tools", with("tools", json!(["has space"]))),
+        ("p", "tools", with("tools", json!(["a*b"]))),
+        ("p", "tools", with("tools", json!(["__*"]))),
+        ("p", "tools", with("tools", json!([""]))),
+        ("p", "tools", with("tools", json!(["dup", "dup"]))),
         ("p", "max_iterations", with("max_iterations", json!(0))),
         ("p", "max_iterations", with("max_iterations", json!(26))),
         ("p", "max_iterations", with("max_iterations", json!("3"))),
@@ -178,7 +190,7 @@ async fn put_refuses_bad_fields_by_name() {
     assert_eq!((st, v["field"].as_str()), (400, Some("tools")), "{v}");
     // The boundary values are accepted: the rejections above are about the property under test only.
     let edge = json!({
-        "description": long(300), "system_prompt": long(32000), "tools": (0..128).map(|i| format!("t{i}")).collect::<Vec<_>>(),
+        "description": long(300), "system_prompt": long(32000), "tools": (0..127).map(|i| format!("t{i}")).chain([long(128)]).collect::<Vec<_>>(),
         "max_iterations": 25, "max_output_tokens": 4096, "timeout_seconds": 600, "default_deadline_seconds": 86400, "modes": "background",
     });
     assert_eq!(put_profile(&a, "edge", &edge).await.0, 201);
@@ -232,8 +244,8 @@ async fn spawn_admin_server_with_limits(a: &Admin, limits: AgentLimits) -> std::
             KeyRing::generate("k1"),
             Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
             kubeclaw_coordinator::admin::ChannelVerifiers::all_for_tests(),
-        )
-        .with_agent_limits(limits),
+            limits,
+        ),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

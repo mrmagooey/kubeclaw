@@ -1050,6 +1050,11 @@ async fn run_server_inner(
             keyring.clone(),
             turn_control.clone(),
             channel_verifiers,
+            kubeclaw_coordinator::admin::AgentLimits {
+                coordinator_model: coordinator_model.clone(),
+                allowed_models: config.gateway.allowed_models.clone(),
+                max_output_tokens,
+            },
         )
         .with_background_max_seconds(config.background.max_deadline_seconds)
         .with_tool_scratch_max_mib(config.background.scratch_max_mib)
@@ -1062,11 +1067,6 @@ async fn run_server_inner(
             config.namespace.clone()
         })
         .with_health(health.clone())
-        .with_agent_limits(kubeclaw_coordinator::admin::AgentLimits {
-            coordinator_model: coordinator_model.clone(),
-            allowed_models: config.gateway.allowed_models.clone(),
-            max_output_tokens,
-        })
         .with_secrets(secret_writer.clone(), secrets_cfg.clone())
         .with_admin_oidc_audience(config.admin_oidc.as_ref().map(|c| c.audience.clone())),
     );

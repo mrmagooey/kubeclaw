@@ -1,5 +1,7 @@
 //! `PUT|GET|DELETE /admin/agent-profiles/:name`, `GET /admin/agent-profiles` (grant `admin:agent_profiles`) and
 //! `GET /admin/agent-runs[/:id]` (grant `admin:agent_runs`), docs/specs/2026-11-21-v2-subagents.md sections 4.2 and Q18.
+//! Exposure: `admin:agent_runs` shows every user's run, including task text, profile snapshot and result previews, just
+//! as `admin:tasks` shows other users' task descriptions and results; grant it as sensitively.
 //! Reads need `read`, mutations `admin`. A PUT is validated field by field (`validation::agent_profile_errors`) before any
 //! database write; its body answers with the stored profile plus `warnings` (only when there are some).
 
@@ -163,10 +165,11 @@ pub async fn put_agent_profile_route(
             ))
         }
     };
+    // A concurrent DELETE between the write and this read must not turn a successful write into an error.
     let stored = agent_profile::get(&state.pool, &name)
         .await
         .map_err(|_| AdminError::internal())?
-        .ok_or_else(AdminError::internal)?;
+        .unwrap_or(profile);
     tracing::info!(admin = %principal.0, profile = %name, created = (status == StatusCode::CREATED), "admin agent profile put");
     let mut out = profile_view(&stored);
     if !warnings.is_empty() {

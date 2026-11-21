@@ -1233,7 +1233,8 @@ pub struct AgentLimits {
 }
 
 impl AgentLimits {
-    /// Placeholder values for `AdminState::new` (tests): model `coordinator-model`, no extra allowed models, 4096 tokens.
+    /// For test fixtures only (not compiled into a shipped binary). Placeholder values for `AdminState::new` (tests): model `coordinator-model`, no extra allowed models, 4096 tokens.
+    #[cfg(any(test, feature = "test-fakes"))]
     pub fn default_for_tests() -> Self {
         Self { coordinator_model: "coordinator-model".to_string(), allowed_models: Vec::new(), max_output_tokens: 4096 }
     }
@@ -1305,6 +1306,8 @@ pub fn agent_profile_errors(url_name: &str, body: &serde_json::Value, limits: &A
         Some(Value::String(p)) => {
             if !(1..=32000).contains(&p.chars().count()) {
                 errs.push(("system_prompt", "system_prompt must be 1 to 32000 characters".to_string()));
+            } else if p.contains('\0') {
+                errs.push(("system_prompt", "system_prompt must not contain NUL".to_string()));
             }
         }
         _ => errs.push(("system_prompt", "system_prompt is required and must be a string".to_string())),
@@ -1328,8 +1331,19 @@ pub fn agent_profile_errors(url_name: &str, body: &serde_json::Value, limits: &A
             if items.len() > 128 {
                 errs.push(("tools", "tools must have at most 128 items".to_string()));
             }
-            if items.iter().any(|t| t.as_str().is_none_or(|s| s.is_empty())) {
-                errs.push(("tools", "every tools item must be a non-empty string".to_string()));
+            let mut seen = std::collections::HashSet::new();
+            for t in items {
+                match t.as_str() {
+                    Some(s) if agent_tool_item_ok(s) => {
+                        if !seen.insert(s) {
+                            errs.push(("tools", format!("tools item {s:?} is listed twice")));
+                        }
+                    }
+                    _ => errs.push((
+                        "tools",
+                        "every tools item must be \"*\", a tool name, \"<capability>__<tool>\" or \"<capability>__*\": 1 to 128 characters of a-z, 0-9 and _".to_string(),
+                    )),
+                }
             }
         }
         _ => errs.push(("tools", "tools is required and must be an array of strings".to_string())),
@@ -1362,6 +1376,13 @@ pub fn agent_profile_errors(url_name: &str, body: &serde_json::Value, limits: &A
         _ => errs.push(("modes", "modes must be one of foreground, background, both".to_string())),
     }
     errs
+}
+
+/// A `tools` item: `"*"`, or 1..=128 characters of `[a-z0-9_]` (registry tool names are `^[a-z0-9_]+$`, capability names
+/// `^[a-z0-9]+(_[a-z0-9]+)*$`, so `<cap>__<tool>` is within it), optionally ending in `__*` after a non-empty prefix.
+fn agent_tool_item_ok(s: &str) -> bool {
+    let name_chars = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    s == "*" || (s.len() <= 128 && (name_chars(s) || s.strip_suffix("__*").is_some_and(name_chars)))
 }
 
 /// Spec 4.2: a profile `tools` item that matches no registered tool name and no capability prefix. `"*"` always matches.

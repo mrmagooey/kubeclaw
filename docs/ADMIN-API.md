@@ -884,7 +884,7 @@ Grant `admin:agent_profiles`, admin. Body: `description` (1 to 300 characters, n
 `"<capability>__*"`) are required. Optional: `model` (`null` or the coordinator model or one of
 `KUBECLAW_GATEWAY_ALLOWED_MODELS`), `max_iterations` (1 to 25, default 10), `max_output_tokens` (1 to
 `KUBECLAW_MAX_OUTPUT_TOKENS`, default `null` = that value), `timeout_seconds` (10 to 600, default 300),
-`default_deadline_seconds` (30 to 86400, default 3600), `modes` (`foreground`, `background` or `both`, default).
+`default_deadline_seconds` (30 to 86400, default 3600), `modes` (`foreground`, `background` or `both`, default). Each `tools` item is `"*"` or 1 to 128 characters of `a-z`, `0-9` and `_`, optionally ending in `__*`; duplicates are refused. `system_prompt` must not contain NUL.
 `name` in the body, if present, must equal the URL name (lower-case letters, digits and single underscores, at most 61
 characters); unknown fields are refused. `201` on create, `200` on update, with the stored profile plus `warnings` (an
 array, present only when non-empty) naming `tools` items that match no registered tool or capability. `400
@@ -901,7 +901,7 @@ Grant `admin:agent_profiles`, admin. `204`; `404` when absent. A run already sta
 
 ### GET /admin/agent-runs
 
-Grant `admin:agent_runs`, read. Paginated, newest first. Query `principal` (username, `404` when unknown),
+Grant `admin:agent_runs`, read. Note that this grant exposes other users' task text, profile snapshots and result previews, as `admin:tasks` does. Paginated, newest first. Query `principal` (username, `404` when unknown),
 `conversation` (UUID), `status` (`pending`, `running`, `completed`, `max_iterations`, `context_exhausted`, `timed_out`,
 `cancelled`, `failed`) and `profile`; a bad `status` or `conversation` is a `400` naming it. A run is `{id, profile,
 mode, principal, conversation_id, channel_instance_id, conversation_ref, parent_turn_id, parent_tool_use_id, task_id,
