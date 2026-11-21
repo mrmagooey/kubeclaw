@@ -491,6 +491,8 @@ fn a_stopped_profile_is_started_non_destructively_then_checked() {
     let delete = log.find("minikube delete -p kubeclaw-v2").expect(&log);
     assert!(start < delete, "{log}");
     assert!(log.contains("--subnet=192.168.58.0/24"), "{log}");
+    // Starting a profile must never switch the user's current kubectl context.
+    assert!(log.contains("--keep-context"), "{log}");
     assert_eq!(log.matches("get namespaces").count(), 2, "one failed read, one after the start: {log}");
 
     // Started, then a foreign namespace is found: refuse, and the profile is not deleted.
