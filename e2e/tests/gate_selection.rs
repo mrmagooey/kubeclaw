@@ -806,6 +806,27 @@ fn a_fresh_cluster_is_seeded_once_before_the_first_cluster_file() {
 }
 
 #[test]
+fn an_apiserver_hiccup_at_the_seed_check_does_not_skip_the_seed() {
+    // Seen on a loaded host with four clusters: /readyz failed once at the seed check, the seed was never retried, and
+    // every cluster file of that shard ended NOT_READY. The check must stay undecided and be retried by wait_ready.
+    let s = Shim::new();
+    std::fs::write(s.dir.join("no-secret"), "").unwrap();
+    std::fs::write(s.dir.join("api-down"), "").unwrap();
+    let down = s.dir.join("api-down");
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let _ = std::fs::remove_file(down);
+    });
+    let out = s.run(&[], &["--tier", "files", "turn", "egress"]);
+    t.join().unwrap();
+    let log = s.log();
+    assert_eq!(seed_runs(&log), 1, "seeded once the apiserver answered: {log}");
+    let (_, lines) = summary_of(&out);
+    assert_eq!(statuses(&lines, "turn"), ["ok"], "{lines:?}");
+    assert_eq!(statuses(&lines, "egress"), ["ok"], "{lines:?}");
+}
+
+#[test]
 fn a_seeded_cluster_is_never_reseeded() {
     let s = Shim::new();
     let out = s.run(&[], &["--tier", "files", "turn", "egress"]);

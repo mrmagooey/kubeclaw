@@ -269,6 +269,7 @@ wait_ready() {
   until cluster_ready; do
     [ "$SECONDS" -ge "$deadline" ] && return 1
     nap "$READY_POLL"
+    seed_if_unseeded   # a no-op once settled; retries a seed check that an apiserver hiccup left undecided
   done
 }
 # On a cluster fresh from cluster-up.sh the broker-signing-key Secret does not exist yet (the first test binary seeds it), so the
@@ -280,10 +281,12 @@ SEED_TRIED=0
 seed_if_unseeded() {
   local err
   [ "$SEED_TRIED" = 0 ] || return 0
-  SEED_TRIED=1
+  # Only a definite answer settles it: a transient apiserver failure (readyz, or a timed-out GET under load) leaves
+  # SEED_TRIED unset, so the next readiness poll (wait_ready) asks again instead of waiting out a broker that can never start.
   kubectl get --raw=/readyz >/dev/null 2>&1 || return 0
-  if err="$(kubectl -n "${NAMESPACE}" get secret broker-signing-key -o name 2>&1 >/dev/null)"; then return 0; fi
+  if err="$(kubectl -n "${NAMESPACE}" get secret broker-signing-key -o name 2>&1 >/dev/null)"; then SEED_TRIED=1; return 0; fi
   case "$err" in *NotFound*) ;; *) return 0 ;; esac
+  SEED_TRIED=1
   echo "gate: secret broker-signing-key not found (a fresh cluster): seeding it and bringing up broker + coordinator (log: ${OUT}/seed_signing_key.log)"
   run_job "${OUT}/seed_signing_key.log" cargo run --example seed_signing_key
   if [ "$JOB_RC" -eq 0 ]; then
