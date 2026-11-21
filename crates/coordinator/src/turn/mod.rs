@@ -710,7 +710,7 @@ pub const TOOL_CALL_BATCH_INTERRUPTED_MESSAGE: &str =
 /// attempt must not mask (or panic on top of) the original error.
 async fn persist_synthetic_error_results(
     deps: &TurnDeps,
-    ctx: &TurnContext,
+    transcript: Transcript<'_>,
     ctxw: &mut LoadedContext,
     remaining: &[ModelCall],
     interrupted: &std::collections::HashSet<String>,
@@ -718,15 +718,7 @@ async fn persist_synthetic_error_results(
     for ModelCall { id: rem_id, .. } in remaining {
         let text = if interrupted.contains(rem_id) { TOOL_CALL_BATCH_INTERRUPTED_MESSAGE } else { TOOL_CALL_FAILED_MESSAGE };
         let synthetic_content = serde_json::json!([tool_result_block(rem_id, text, true)]);
-        match append_message(
-            &deps.pool,
-            ctx.conversation,
-            "tool",
-            &synthetic_content,
-            None,
-        )
-        .await
-        {
+        match transcript.append(deps, "tool", &synthetic_content, None).await {
             Ok(row_id) => ctxw.messages.push(StoredMessage {
                 id: row_id,
                 role: StoreRole::Tool,
@@ -1070,6 +1062,37 @@ impl<'a> CallRef<'a> {
     }
 }
 
+/// Where the per-call pipeline persists its rows: the turn's conversation, or (for a subagent's loop) an in-memory transcript that
+/// never touches the database and hands out synthetic ids decreasing from -1.
+#[derive(Clone, Copy)]
+pub(crate) enum Transcript<'a> {
+    Conversation(ConversationId),
+    #[allow(dead_code)] // constructed by the subagent loop (a later task)
+    Memory(&'a std::sync::Mutex<i64>),
+}
+
+impl Transcript<'_> {
+    pub(crate) async fn append(
+        &self,
+        deps: &TurnDeps,
+        role: &str,
+        content: &serde_json::Value,
+        prompt_tokens: Option<i32>,
+    ) -> anyhow::Result<i64> {
+        match self {
+            Transcript::Conversation(conversation) => append_message(&deps.pool, *conversation, role, content, prompt_tokens).await,
+            Transcript::Memory(next) => Ok(next_memory_id(next)),
+        }
+    }
+}
+
+/// The next synthetic row id of an in-memory transcript: -1, -2, -3, ... (never a real database id).
+fn next_memory_id(next: &std::sync::Mutex<i64>) -> i64 {
+    let mut guard = next.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard -= 1;
+    *guard
+}
+
 /// Everything the three phases of a call (`admit_call`, `execute_call` / `execute_external`, `post_call`) only READ. `Copy`, so a closure
 /// in the parallel segment driver captures it by value and never borrows the turn's `&mut` state (`LoadedContext`, `TurnRichState`).
 #[derive(Clone, Copy)]
@@ -1086,6 +1109,8 @@ struct CallEnv<'a> {
     meta: tools::CallMeta,
     /// This batch's number, from 1 (the position of a result-guard notice is `(batch, call index)`).
     batch: u32,
+    /// Where `post_call` and the synthetic error results persist their `tool` rows.
+    transcript: Transcript<'a>,
 }
 
 /// What `admit_call` hands to execute.
@@ -1994,7 +2019,7 @@ async fn post_call(
     }
     let tool_content = serde_json::json!([tool_result_block(call.id, &normalized.text, normalized.is_error)]);
     use anyhow::Context as _;
-    let tool_id = append_message(&env.deps.pool, env.ctx.conversation, "tool", &tool_content, None)
+    let tool_id = env.transcript.append(env.deps, "tool", &tool_content, None)
         .await
         .context("persisting a real tool_result")?;
     ctxw.messages.push(StoredMessage { id: tool_id, role: StoreRole::Tool, content: tool_content, prompt_tokens: None });
@@ -2161,7 +2186,7 @@ async fn end_batch_on_failure(
         tool_use_id = %id,
         "tool call failed before completing its batch; persisting synthetic error results for this and any remaining tool_use ids"
     );
-    persist_synthetic_error_results(env.deps, env.ctx, ctxw, &calls[failing..], &interrupted).await;
+    persist_synthetic_error_results(env.deps, env.transcript, ctxw, &calls[failing..], &interrupted).await;
     error
 }
 
@@ -3394,6 +3419,7 @@ async fn run_turn_body(
             trail,
             meta: tools::CallMeta { group_size: tool_calls.len() },
             batch: batch_no,
+            transcript: Transcript::Conversation(ctx.conversation),
         };
         let dispatched: Vec<std::sync::atomic::AtomicBool> =
             tool_calls.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
@@ -5570,5 +5596,57 @@ mod tests {
         let outcome = sink.send_end_coded_with_failures("t", "turn_cancelled", "m", failures).await.unwrap();
         assert_eq!(outcome, RouteOutcome::Delivered);
         assert_eq!(*sink.0.lock().unwrap(), vec![("t".to_string(), "turn_cancelled".to_string(), "m".to_string())]);
+    }
+}
+
+#[cfg(test)]
+mod agent_spike {
+    use super::*;
+    use futures::future::BoxFuture;
+
+    /// The shape Task 5 needs: a nested drive (`drive_serial_segment`) living inside a `BoxFuture<'_, CallDone>`, the type the parallel
+    /// segment's `FuturesOrdered` holds. `.boxed()` on the recursive step is what breaks the async-recursion cycle.
+    pub(super) fn nested<'a>(
+        env: CallEnv<'a>,
+        calls: &'a [ModelCall],
+        dispatched: &'a [std::sync::atomic::AtomicBool],
+        ctxw: &'a mut LoadedContext,
+        rich: &'a mut rich::TurnRichState,
+    ) -> BoxFuture<'a, CallDone> {
+        async move {
+            match drive_serial_segment(env, calls, 0..calls.len(), dispatched, ctxw, rich, false).await {
+                Ok(()) => CallDone::Skipped { idx: 0 },
+                Err((idx, error)) => CallDone::Failed { idx, error, duration_ms: 0 },
+            }
+        }
+        .boxed()
+    }
+
+    fn assert_send<T: Send>(_: T) {}
+
+    /// Compile-time proof: never called, only type-checked.
+    #[allow(dead_code)]
+    fn prove<'a>(
+        env: CallEnv<'a>,
+        calls: &'a [ModelCall],
+        dispatched: &'a [std::sync::atomic::AtomicBool],
+        ctxw: &'a mut LoadedContext,
+        rich: &'a mut rich::TurnRichState,
+    ) {
+        let mut running: futures::stream::FuturesOrdered<BoxFuture<'a, CallDone>> = futures::stream::FuturesOrdered::new();
+        running.push_back(nested(env, calls, dispatched, ctxw, rich));
+        assert_send(running);
+    }
+
+    #[test]
+    fn nested_drive_is_send() {}
+
+    #[test]
+    fn memory_transcript_ids_are_unique_and_negative() {
+        let next = std::sync::Mutex::new(0_i64);
+        let ids: Vec<i64> = (0..3).map(|_| next_memory_id(&next)).collect();
+        assert_eq!(ids, vec![-1, -2, -3]);
+        // `Memory` is the variant `append` routes through it
+        let _t: Transcript<'_> = Transcript::Memory(&next);
     }
 }
