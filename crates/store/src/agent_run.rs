@@ -165,21 +165,6 @@ pub async fn insert(pool: &PgPool, r: &NewRun) -> anyhow::Result<Uuid> {
     Ok(id)
 }
 
-/// Records the task a background run belongs to and makes the run claimable: `running` -> `pending` is NOT allowed
-/// (only a row inserted `running` without a task, or `pending` without one, is attached). Returns whether a row moved.
-pub async fn attach_task_and_mark_pending(pool: &PgPool, id: Uuid, task_id: Uuid) -> anyhow::Result<bool> {
-    Ok(sqlx::query(
-        "UPDATE agent_run SET task_id = $2, status = 'pending', started_at = NULL \
-         WHERE id = $1 AND task_id IS NULL AND status IN ('pending', 'running') AND mode = 'background'",
-    )
-    .bind(id)
-    .bind(task_id)
-    .execute(pool)
-    .await?
-    .rows_affected()
-        > 0)
-}
-
 /// Claims up to `limit` pending runs whose task is still `running`, moving each `pending` -> `running` in one
 /// statement (`FOR UPDATE SKIP LOCKED`, so concurrent claimers never get the same row). Oldest first.
 pub async fn claim_pending(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<RunRow>> {

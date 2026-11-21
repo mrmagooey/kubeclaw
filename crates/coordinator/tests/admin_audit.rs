@@ -454,3 +454,45 @@ async fn audit_authz_exposes_the_rationale_string_or_null() {
     );
     assert!(rows.iter().all(|r| r.as_object().unwrap().contains_key("rationale")), "the key is always present");
 }
+
+/// Subagents Q20: the engine's audit row stores the request's `agent_run`, `GET /admin/audit/authz` returns it as
+/// `agent_run_id` (string), and a row without one reads back `null` (key always present). It never changes the decision.
+#[tokio::test]
+async fn audit_authz_exposes_the_agent_run_id_string_or_null() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "audit-admin-run", "correct-horse-battery-1").await;
+    grant(&pool, &admin, "admin", "admin:audit").await;
+    let alice = seed_local_user(&pool, "audit-alice-run", "correct-horse-battery-2").await;
+    grant(&pool, &alice, "invoke", "tool:echo").await;
+    let engine = SqlPolicyEngine::new(pool.clone());
+    let run = uuid::Uuid::new_v4();
+    let ask = |resource: &str, agent_run: Option<uuid::Uuid>| AuthzRequest {
+        principal: alice,
+        verb: Verb::Invoke,
+        resource: ResourceRef(resource.to_string()),
+        channel: None,
+        via: None,
+        rationale: None,
+        agent_run,
+    };
+    assert_eq!(engine.authorize(&ask("tool:echo", Some(run))).await.unwrap(), Decision::Allow);
+    assert_eq!(engine.authorize(&ask("tool:echo", None)).await.unwrap(), Decision::Allow);
+    assert!(matches!(engine.authorize(&ask("tool:nope", Some(run))).await.unwrap(), Decision::Deny { .. }));
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "audit-admin-run", "correct-horse-battery-1").await;
+    let rows: Value = get_audit(&client, addr, &token, "?user=audit-alice-run").await.json().await.unwrap();
+    let rows = rows["items"].as_array().unwrap();
+    let mut got: Vec<(String, Value)> =
+        rows.iter().map(|r| (r["resource"].as_str().unwrap().to_string(), r["agent_run_id"].clone())).collect();
+    got.sort_by_key(|(r, v)| (r.clone(), v.to_string()));
+    assert_eq!(
+        got,
+        vec![
+            ("tool:echo".to_string(), serde_json::json!(run.to_string())),
+            ("tool:echo".to_string(), Value::Null),
+            ("tool:nope".to_string(), serde_json::json!(run.to_string())),
+        ]
+    );
+    assert!(rows.iter().all(|r| r.as_object().unwrap().contains_key("agent_run_id")), "the key is always present");
+}
