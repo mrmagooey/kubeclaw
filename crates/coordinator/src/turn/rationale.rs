@@ -46,7 +46,8 @@ pub fn inject(schema: &Value) -> Option<Value> {
 /// Sanitizes the model's text (control and format characters dropped, whitespace collapsed, NFC) and caps it at `MAX_CHARS`
 /// characters INCLUDING a trailing `…` added only when it was cut. `None` when nothing is left.
 pub fn sanitize(raw: &str) -> Option<String> {
-    let s = super::hooks::sanitize_user_message(raw, MAX_CHARS + 1)?;
+    // No cap inside the sanitizer: truncation is detected here, on the sanitized text, independent of its own trim.
+    let s = super::hooks::sanitize_user_message(raw, usize::MAX)?;
     if s.chars().count() <= MAX_CHARS {
         return Some(s);
     }
@@ -177,5 +178,16 @@ mod tests {
         let out = sanitize(&spaced).unwrap();
         assert!(out.chars().count() <= 500);
         assert!(out.ends_with("a…"), "{out}");
+        // the spec-review case: 500 chars, a space as char 501, then more text
+        let s = format!("{} {}", "a".repeat(500), "b".repeat(50));
+        let out = sanitize(&s).unwrap();
+        assert!(out.ends_with('…'), "{out}");
+        assert!(out.chars().count() <= 500);
+        // 500 chars then ONE trailing space: nothing is cut, no ellipsis
+        let s = format!("{} ", "a".repeat(500));
+        assert_eq!(sanitize(&s).unwrap(), "a".repeat(500));
+        // char 501 is whitespace and more follows
+        let s = format!("{}  \n {}", "a".repeat(500), "b");
+        assert!(sanitize(&s).unwrap().ends_with('…'));
     }
 }

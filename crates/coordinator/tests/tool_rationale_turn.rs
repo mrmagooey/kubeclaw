@@ -138,6 +138,10 @@ async fn world(script: Vec<Vec<StreamEvent>>, rationale_on: bool) -> World {
     );
     let fake = Arc::new(FakeCapability::new(
         vec![McpTool {
+            name: "raw".to_string(),
+            description: "d".to_string(),
+            input_schema: serde_json::json!({"oneOf": [{"type": "object"}, {"type": "string"}]}),
+        }, McpTool {
             name: "search".to_string(),
             description: "d".to_string(),
             input_schema: serde_json::json!({
@@ -228,11 +232,14 @@ async fn the_request_carries_the_property_and_the_call_reaches_dispatch_without_
     // every tool of the request carries the optional string property; `required` is untouched
     let first = &w.llm.requests()[0];
     assert!(!first.tools.is_empty());
-    for t in &first.tools {
+    for t in first.tools.iter().filter(|t| t.name != "rag__raw") {
         let p = &t.input_schema["properties"]["kubeclaw_rationale"];
         assert_eq!(p["type"], "string", "{}: {}", t.name, t.input_schema);
         assert_eq!(p["description"], kubeclaw_coordinator::turn::rationale::DESCRIPTION);
     }
+    // a non-object schema is sent as it is, without the property
+    let raw = first.tools.iter().find(|t| t.name == "rag__raw").expect("rag__raw is offered");
+    assert_eq!(raw.input_schema, serde_json::json!({"oneOf": [{"type": "object"}, {"type": "string"}]}));
     let search = first.tools.iter().find(|t| t.name == "rag__search").unwrap();
     assert_eq!(search.input_schema["required"], serde_json::json!(["q"]));
 
