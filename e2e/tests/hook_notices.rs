@@ -365,6 +365,8 @@ impl TaskEnv {
             &[("echo", ECHO_ENDPOINT, &[TASK_HOOK])],
             &["--capability-uses", r#"echo:{"tasks":true}"#],
         )?;
+        // The task cases start tasks through turns that need echo's tools; a breaker left open by an earlier file would hide them.
+        ticks::wait_capability_reachable(&admin, "echo")?;
         let credential_file = write_temp_credential("hn-task", &credential);
         let binary = channel_http_binary()?;
         let coord_pf = PortForward::start("coordinator", 9000)?;

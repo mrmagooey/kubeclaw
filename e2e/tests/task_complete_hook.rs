@@ -98,6 +98,7 @@ struct Env {
 fn env() -> Result<Env> {
     let serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     ensure_control_plane()?; // every cluster test starts here
+    ticks::ensure_overlay_ticks()?; // the waits here are derived from the overlay's tick knobs
     let _ring = shared_ring();
     let admin = admin_session(ADMIN, ADMIN_PW)?;
     background_jobs_configured(&admin)?;
@@ -142,6 +143,9 @@ fn env() -> Result<Env> {
     let coord_pf = PortForward::start("coordinator", 9000)?;
     let adapter = ChannelHttpProcess::start(&binary, &format!("http://127.0.0.1:{}", coord_pf.local_port), CHANNEL, &credential_file)?;
     let svc_echo = mint_service_token(&admin, "echo")?;
+    // The once-per-process rollout restart above (or a killed retry test) can leave echo `unreachable` at the overlay's probe
+    // interval; every test here starts a task through a turn that needs echo's tools.
+    ticks::wait_capability_reachable(&admin, "echo")?;
     Ok(Env { adapter: Some(adapter), admin, svc_echo, broker_pf: PortForward::start("broker", 8443)?, coord_pf, credential_file, binary, _cleanup: cleanup, _serial: serial })
 }
 
@@ -261,7 +265,6 @@ fn capability_tasks_report_completed_failed_and_timed_out() -> Result<()> {
 #[test]
 fn a_cancelled_task_sends_nothing_while_a_completed_control_does() -> Result<()> {
     let env = env()?;
-    ticks::ensure_overlay_ticks()?; // the absence wait below is derived from the overlay's task-event tick
     let (a_ext, b_ext) = (unique("tc-cancel"), unique("tc-control"));
     let a = env.start_task(&a_ext, 3600)?;
     let b = env.start_task(&b_ext, 3600)?;
@@ -408,16 +411,10 @@ fn an_unready_notifier_gets_the_event_by_retry_with_the_same_event_id() -> Resul
     if wait_for_deployment("capability-echo", Duration::from_secs(120)) != RolloutOutcome::Ready {
         bail!("HARNESS_BROKEN: capability-echo did not come back");
     }
-    // At the overlay's short probe interval (KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS) echo is likely `unreachable` by now, and its
-    // tools stay hidden from turns until a probe sees it again: wait for that here (two probes plus slack), so the next test's
-    // `start_task` turn finds echo's tools. Not part of what this test asserts; the retry assertions below are unchanged.
-    wait_until(
-        "echo's health to recover after the scale-up",
-        ticks::probe_ticks(2) + Duration::from_secs(30),
-        ticks::SLOW_POLL,
-        || Ok((env.admin.json(&["registry", "get", "capability", "--name", "echo"])?["health"]["status"] == "healthy").then_some(())),
-        || format!("{:?}", env.admin.json(&["registry", "get", "capability", "--name", "echo"]).map(|v| v["health"].clone())),
-    )?;
+    // At the overlay's short probe interval (KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS) echo may be `unreachable` by now, and its
+    // tools stay hidden from turns until a probe sees it again: wait for that here, so the next test's `start_task` turn finds
+    // echo's tools. Not part of what this test asserts; the retry assertions below are unchanged.
+    ticks::wait_capability_reachable(&env.admin, "echo")?;
     let e = env.wait_event(&id)?;
     assert_eq!(e["event_id"].as_str(), Some(event_id.as_str()), "the retry carries the same event_id (dedupe key)");
     let audit = psql_scalar(&format!("SELECT reason FROM authz_audit WHERE via = 'task_event' AND resource = 'capability:echo' AND reason LIKE '%task={id} %'"))?;

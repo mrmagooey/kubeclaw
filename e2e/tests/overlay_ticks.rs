@@ -93,6 +93,9 @@ fn the_derived_waits_cover_whole_ticks() {
     assert_eq!(ticks::probe_max_gap(), ticks::CAPABILITY_PROBE_INTERVAL * 6 / 5);
     assert_eq!(ticks::probe_ticks(3), (ticks::probe_max_gap() + ticks::PROBE_TIMEOUT) * 3);
     assert!(ticks::TICK_POLL.max(ticks::SLOW_POLL) < ticks::HOOK_NOTICE_TICK.min(ticks::TASK_EVENT_TICK));
+    // Three failed probes open the breaker: a stalled-but-healthy capability must keep its tools for well over 30 s.
+    assert!(ticks::CAPABILITY_PROBE_INTERVAL.as_secs() >= 10, "a shorter probe interval trips the breaker on a busy node");
+    assert!(ticks::probe_ticks(3) >= std::time::Duration::from_secs(45), "{:?}", ticks::probe_ticks(3));
 }
 
 #[test]

@@ -14,8 +14,10 @@ use anyhow::{bail, Result};
 pub const HOOK_NOTICE_TICK_SECS: u64 = 2;
 /// `KUBECLAW_TASK_EVENT_TICK_SECS` in the overlay (production default 5).
 pub const TASK_EVENT_TICK_SECS: u64 = 2;
-/// `KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS` in the overlay (production default 30).
-pub const CAPABILITY_PROBE_INTERVAL_SECS: u64 = 5;
+/// `KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS` in the overlay (production default 30). 10 s, not shorter: three failed probes open the
+/// breaker, so a healthy capability that stalls on a busy node stays usable for ~45-60 s (3 x (10 s +- 20% + the 5 s timeout))
+/// before its tools vanish from other tests' turns, while health still moves 3x faster than in production.
+pub const CAPABILITY_PROBE_INTERVAL_SECS: u64 = 10;
 
 /// Every knob with the value the overlay sets: what overlay_ticks.rs and `ensure_overlay_ticks` compare.
 pub const OVERLAY_TICK_SECS: &[(&str, u64)] = &[
@@ -39,8 +41,8 @@ pub const TASK_EVENT_FIRST_RETRY: Duration = Duration::from_secs(5);
 /// How often a condition poll re-reads an outcome that a tick produces (well under every tick above).
 pub const TICK_POLL: Duration = Duration::from_millis(250);
 /// The same for a poll whose every read spawns a process (Postgres through `psql_scalar`, two cluster-client calls; the admin
-/// CLI): slower, so polling does not load the node more than the ticks themselves.
-pub const SLOW_POLL: Duration = Duration::from_millis(500);
+/// CLI): slower, so polling does not churn processes on the node more than the ticks themselves.
+pub const SLOW_POLL: Duration = Duration::from_secs(1);
 
 /// The wait behind a "nothing more arrives" hook-notice assertion: two full worker ticks (so at least one whole pass starts and
 /// finishes after the moment being checked) plus 2 s for the pass and the delivery itself. 6 s at the overlay's 2 s.
@@ -56,6 +58,25 @@ pub fn probe_max_gap() -> Duration {
 /// The time `n` consecutive probes can take: `n * (max gap + probe timeout)`. Callers add their own fixed slack.
 pub fn probe_ticks(n: u32) -> Duration {
     (probe_max_gap() + PROBE_TIMEOUT) * n
+}
+
+/// Waits until capability `name` is not `unreachable` (the only health state whose tools are hidden from turns): immediate when it
+/// is `unknown`/`healthy`/`degraded`, else up to two probes plus 30 s. For a file whose next turn needs the capability's tools right
+/// after an operation that can trip the breaker (a scale to zero, a rollout restart).
+pub fn wait_capability_reachable(admin: &super::AdminSession, name: &str) -> Result<()> {
+    let status = || -> Result<serde_json::Value> {
+        Ok(admin.json(&["registry", "get", "capability", "--name", name])?["health"]["status"].clone())
+    };
+    super::wait_until(
+        &format!("capability {name} to be reachable (health not `unreachable`)"),
+        probe_ticks(2) + Duration::from_secs(30),
+        SLOW_POLL,
+        || {
+            let s = status()?;
+            Ok((s.is_string() && s != "unreachable").then_some(()))
+        },
+        || format!("{:?}", status()),
+    )
 }
 
 /// Refuses (`HARNESS_BROKEN`) when the cluster's coordinator Deployment does not set every knob to the value above: a cluster

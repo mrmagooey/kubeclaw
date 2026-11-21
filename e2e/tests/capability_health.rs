@@ -3,7 +3,7 @@
 //! workload_identity.rs / capability_credentials.rs) is scaled to zero and back. The prober marks it `unreachable`, turns
 //! stay fast because the breaker does not dial it, and it returns to `healthy` and its tool returns after scale-up.
 //! Needs the images from `cd e2e && ./cluster-up.sh` (checked by `capability_health_configured`). The overlay sets the test-only
-//! KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS (5 s instead of 30 s; checked by `ticks::ensure_overlay_ticks`), and every health wait is
+//! KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS (10 s instead of 30 s; checked by `ticks::ensure_overlay_ticks`), and every health wait is
 //! a budget of N probes derived from it (`ticks::probe_ticks`) plus fixed slack, polled; the waits end as soon as the state is seen.
 mod support;
 
@@ -256,6 +256,41 @@ fn healthy_within_two_ticks() -> Result<()> {
     Ok(())
 }
 
+/// How many times the outage is set up before the dial control gives up.
+const OUTAGE_ATTEMPTS: u32 = 3;
+
+/// Scales the vehicle to zero and fires turns back to back (no log read in between, so no turn slot is lost) until the breaker
+/// opens (`unreachable`) or the unreachable budget runs out, then counts the failed-dial lines once. The race is real: the
+/// prober (and the turns' own failed dials) can open the breaker before any turn dials the dead endpoint. If the outage ended
+/// without a counted line, the vehicle is scaled back up, waited healthy, and the outage repeated, up to `OUTAGE_ATTEMPTS` times.
+/// Returns with the vehicle scaled to zero and at least one new failed-dial line logged.
+fn outage_with_a_logged_turn_dial(env: &Env, is_failed_dial: impl Fn(&str) -> bool + Copy) -> Result<()> {
+    let mut seen = Vec::new();
+    for attempt in 1..=OUTAGE_ATTEMPTS {
+        let before = count_matching_log_lines("coordinator", is_failed_dial)?;
+        scale(0)?;
+        let deadline = Instant::now() + unreachable_budget();
+        let mut turns = 0u32;
+        let last = loop {
+            let _ = turn(env, "hello")?;
+            turns += 1;
+            let h = health(env)?;
+            if h["status"] == "unreachable" || Instant::now() >= deadline {
+                break h;
+            }
+        };
+        let after = count_matching_log_lines("coordinator", is_failed_dial)?;
+        if after > before {
+            return Ok(());
+        }
+        seen.push(format!("attempt {attempt}: {turns} turns, no failed-dial line, health {last}"));
+        eprintln!("capability_health: the dial control missed its window ({}); repeating the outage", seen.last().unwrap());
+        scale(1)?;
+        wait_status(env, "healthy", within_probes(2))?;
+    }
+    anyhow::bail!("no turn logged a failed dial of {CAP} before the breaker opened, in {OUTAGE_ATTEMPTS} outages: {seen:?}")
+}
+
 // ---------- 2 ----------
 
 #[test]
@@ -268,23 +303,9 @@ fn i1_scaled_to_zero_becomes_unreachable_and_turns_stay_fast() -> Result<()> {
     ensure!(text.contains("reset_cache ok"), "the healthy capability's tool must work first: {text}");
 
     let is_failed_dial = |l: &str| l.contains("while listing tools") && l.contains(CAP);
-    let logged_before_outage = count_matching_log_lines("coordinator", is_failed_dial)?;
-    scale(0)?;
-    // Positive control for the absence assertion below: while the breaker is still closed (healthy/degraded), a turn DOES
-    // dial the dead capability and the listing path logs the failed dial -- so the counter and the matcher can see it. Polled
-    // every second: at the overlay's 5 s probe interval the breaker can open about 10-20 s after the endpoint goes, and this
-    // control must see a turn dial before that.
-    wait_until(
-        "the listing path logs a failed dial of the scaled-down capability",
-        Duration::from_secs(240),
-        Duration::from_secs(1),
-        || {
-            let _ = turn(&env, "hello")?;
-            let n = count_matching_log_lines("coordinator", is_failed_dial)?;
-            Ok((n > logged_before_outage).then_some(n))
-        },
-        || format!("{} lines before the outage", logged_before_outage),
-    )?;
+    // Positive control for the absence assertion below: while the breaker is still closed (healthy/degraded), a turn DOES dial
+    // the dead capability and the listing path logs the failed dial -- so the counter and the matcher can see it.
+    outage_with_a_logged_turn_dial(&env, is_failed_dial)?;
     // 3 failures, one per probe, plus slack (opportunistic failures from turns would only make it sooner).
     let h = wait_status(&env, "unreachable", unreachable_budget())?;
     let err = h["last_error"].as_str().context("last_error is set")?;
