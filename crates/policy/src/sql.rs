@@ -299,8 +299,9 @@ impl SqlPolicyEngine {
         verdict: &str,
         reason: &str,
         via: Option<&str>,
+        rationale: Option<&str>,
     ) -> anyhow::Result<()> {
-        kubeclaw_store::audit::insert_audit(
+        kubeclaw_store::audit::insert_audit_with_rationale(
             &self.pool,
             principal_id,
             verb_to_str(verb),
@@ -308,6 +309,7 @@ impl SqlPolicyEngine {
             verdict,
             reason,
             via,
+            rationale,
         )
         .await
     }
@@ -348,6 +350,7 @@ impl PolicyEngine for SqlPolicyEngine {
                 "deny",
                 &reason,
                 req.via.as_deref(),
+                req.rationale.as_deref(),
             )
             .await?;
             return Ok(Decision::Deny { reason });
@@ -464,6 +467,7 @@ impl PolicyEngine for SqlPolicyEngine {
             verdict,
             &reason,
             req.via.as_deref(),
+            req.rationale.as_deref(),
         )
         .await?;
 

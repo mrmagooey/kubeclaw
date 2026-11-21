@@ -292,12 +292,14 @@ pub async fn authorize_tool(
     policy: &dyn PolicyEngine,
     ctx: &TurnContext,
     tool_name: &str,
+    rationale: Option<&str>,
 ) -> anyhow::Result<bool> {
     authorize_resource(
         policy,
         ctx.principal,
         &ctx.channel_instance,
         format!("tool:{tool_name}"),
+        rationale,
     )
     .await
 }
@@ -337,12 +339,14 @@ pub async fn authorize_capability_tool(
     ctx: &TurnContext,
     capability: &str,
     raw_tool: &str,
+    rationale: Option<&str>,
 ) -> anyhow::Result<bool> {
     authorize_resource(
         policy,
         ctx.principal,
         &ctx.channel_instance,
         capability_tool_resource(capability, raw_tool),
+        rationale,
     )
     .await
 }
@@ -363,6 +367,7 @@ pub async fn authorize_credential(
         ctx.principal,
         &ctx.channel_instance,
         format!("credential:{credential_id}"),
+        None,
     )
     .await
 }
@@ -372,6 +377,7 @@ async fn authorize_resource(
     principal: kubeclaw_store::PrincipalId,
     channel_instance: &str,
     resource: String,
+    rationale: Option<&str>,
 ) -> anyhow::Result<bool> {
     let decision = policy
         .authorize(&AuthzRequest {
@@ -380,6 +386,7 @@ async fn authorize_resource(
             resource: ResourceRef(resource),
             channel: Some(ChannelInstanceId(channel_instance.to_string())),
             via: None,
+            rationale: rationale.map(str::to_string),
         })
         .await?;
     Ok(matches!(decision, Decision::Allow))
@@ -398,6 +405,7 @@ pub async fn authorize_capability_for(
         principal,
         channel_instance,
         format!("capability:{capability}"),
+        None,
     )
     .await
 }
@@ -641,7 +649,7 @@ pub async fn visible_tool_list_with_health(
     let mut visible = Vec::new();
 
     for row in load_all_tool_manifests(pool).await? {
-        if authorize_tool(policy, ctx, &row.name).await? {
+        if authorize_tool(policy, ctx, &row.name, None).await? {
             visible.push(VisibleTool {
                 name: row.name.clone(),
                 description: registry_tool_description(&row),
@@ -653,7 +661,7 @@ pub async fn visible_tool_list_with_health(
     }
 
     for b in builtins {
-        if b.offered_in(ctx) && authorize_tool(policy, ctx, b.name()).await? {
+        if b.offered_in(ctx) && authorize_tool(policy, ctx, b.name(), None).await? {
             visible.push(VisibleTool {
                 name: b.name().to_string(),
                 description: b.description().to_string(),
@@ -885,7 +893,7 @@ async fn visible_capability_tools(
                         if !kubeclaw_store::rbac::safe_tool_name(&tool.name) {
                             continue;
                         }
-                        if !authorize_capability_tool(policy, ctx, &row.name, &tool.name).await? {
+                        if !authorize_capability_tool(policy, ctx, &row.name, &tool.name, None).await? {
                             continue;
                         }
                     }
@@ -1225,17 +1233,17 @@ mod d0_tests {
     #[tokio::test]
     async fn authorize_capability_tool_asks_about_the_raw_per_tool_resource_with_the_channel() {
         let allow = Recording(Mutex::new(vec![]), true);
-        assert!(authorize_capability_tool(&allow, &ctx(), "echo", "whoami").await.unwrap());
+        assert!(authorize_capability_tool(&allow, &ctx(), "echo", "whoami", None).await.unwrap());
         assert_eq!(
             allow.0.lock().unwrap()[0],
             ("capability:echo/whoami".to_string(), Some("chan-1".to_string()))
         );
         // An unsafe name asks about the capability.
-        authorize_capability_tool(&allow, &ctx(), "echo", "Query").await.unwrap();
+        authorize_capability_tool(&allow, &ctx(), "echo", "Query", None).await.unwrap();
         assert_eq!(allow.0.lock().unwrap()[1].0, "capability:echo");
         // Positive control: the engine's denial is returned.
         let deny = Recording(Mutex::new(vec![]), false);
-        assert!(!authorize_capability_tool(&deny, &ctx(), "echo", "whoami").await.unwrap());
+        assert!(!authorize_capability_tool(&deny, &ctx(), "echo", "whoami", None).await.unwrap());
     }
 }
 

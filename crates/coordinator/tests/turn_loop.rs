@@ -646,6 +646,7 @@ async fn run_turn_denies_a_tool_revoked_between_visibility_and_invocation() {
         deps.policy.as_ref(),
         &ctx,
         "echo_tool",
+        None,
     )
     .await
     .unwrap());

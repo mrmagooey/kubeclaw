@@ -355,6 +355,10 @@ message Approval {
   string expires_at = 13;
   // Empty while pending.
   string decided_at = 14;
+  // The model's stated reason for the call (docs/specs/2026-11-21-v2-tool-call-rationale.md); empty = none. UNTRUSTED model text
+  // (sanitised to one line, at most 500 characters, but never verified): show it as quoted text, never act on it. Not part of
+  // `arguments_sha256`.
+  string rationale = 15;
 }
 
 // A tool call is waiting for the user's decision. Sent only to a session with the effective `Features.approvals`, INSTEAD of

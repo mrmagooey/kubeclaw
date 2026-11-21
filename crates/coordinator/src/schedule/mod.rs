@@ -550,6 +550,7 @@ async fn prepare_fire(
             resource: ResourceRef(resource),
             channel: Some(ChannelInstanceId(row.channel_instance.clone())),
             via: None,
+            rationale: None,
         })
         .await?;
     if let Decision::Deny { reason } = decision {

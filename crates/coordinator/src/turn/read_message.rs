@@ -157,9 +157,9 @@ async fn producing_tool_still_authorized(
         Some(cap_name) => {
             // The raw tool name is what follows `<cap>__` (`unique_capability_prefix` matched exactly that prefix).
             let raw = &name[cap_name.len() + 2..];
-            authorize_capability_tool(policy, ctx, cap_name, raw).await
+            authorize_capability_tool(policy, ctx, cap_name, raw, None).await
         }
-        None => authorize_tool(policy, ctx, name).await,
+        None => authorize_tool(policy, ctx, name, None).await,
     }
 }
 

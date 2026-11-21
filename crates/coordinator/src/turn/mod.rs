@@ -763,6 +763,9 @@ async fn approval_gate(
     statically_gated: bool,
     source: &ToolSource,
     profile_requires_approval: bool,
+    // The model's sanitized stated reason (UNTRUSTED, display and audit only). It is not part of `canon`, the digest, the
+    // size ceiling or the `ApprovalKey`, and no decision reads it.
+    rationale: Option<&str>,
 ) -> Option<(failure::FailureCode, serde_json::Value)> {
     use approval::Refusal;
     let canon = approval::canonical_args(arguments);
@@ -784,6 +787,7 @@ async fn approval_gate(
                 reason,
                 Some(&ctx.turn_id.0),
                 via,
+                rationale,
             )
             .await
         }
@@ -844,6 +848,7 @@ async fn approval_gate(
         created_at: chrono::Utc::now(),
         expires_at: chrono::Utc::now(),
         decided_at: None,
+        rationale: rationale.map(str::to_string),
     };
     let id = view.id;
     let registry = deps.turn_control.approvals();
@@ -858,7 +863,7 @@ async fn approval_gate(
 
     // Step 2: deliver the structured frame to a session that declared the feature, else the text prompt.
     let feature = deps.outbound.approvals_enabled(&ctx.turn_id.0);
-    let prompt = approval::render_prompt_asked(name, &canon, &code, expires_at, timeout.as_secs(), rewritten_by, &asked);
+    let prompt = approval::render_prompt_asked(name, &canon, &code, expires_at, timeout.as_secs(), rewritten_by, rationale, &asked);
     let fresh = uuid::Uuid::new_v4().to_string();
     let outcome = if feature {
         let frame = kubeclaw_proto::channel::ApprovalRequest {
@@ -888,6 +893,7 @@ async fn approval_gate(
         reasons: view.reasons.clone(),
         rewritten_by: view.rewritten_by.clone(),
         arguments_sha256: view.arguments_sha256.clone(),
+        rationale: view.rationale.clone(),
         expires_at,
     };
     let approval_row::RowTask { inserted, resolve } =
@@ -1038,7 +1044,7 @@ fn resolved_frame(v: &approval::ApprovalView) -> kubeclaw_proto::channel::Approv
 }
 
 /// One tool call of a model reply, as collected from the provider stream.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct ModelCall {
     pub id: String,
     pub name: String,
@@ -1174,13 +1180,12 @@ async fn admit_tool_call<'a>(
     name: &str,
     mut arguments: serde_json::Value,
     tool_use_id: &str,
-    // T2: the model's sanitized rationale for this call (untrusted display/audit text): pass it to `authorize_tool`'s audit row and
+    // The model's sanitized rationale for this call (untrusted display/audit text): passed to the admit-time authorization's audit row and
     // the approval row. It is never an input to a decision, and never part of `arguments` or their digest.
     rationale: Option<&str>,
     approvals: &approval::TurnApprovals,
     guard_authz: &hooks::GuardAuthz,
 ) -> anyhow::Result<Result<Admitted<'a>, PreDispatchRefusal>> {
-    let _ = rationale; // T2 consumes it
     // The inert definition of the delivered-result marker (see the request build): never callable, never charged.
     if name == crate::task::TASK_RESULT_TOOL {
         return Ok(Err((
@@ -1246,10 +1251,10 @@ async fn admit_tool_call<'a>(
     // the grant hierarchy, so listing and calling are decided by the same code.
     let still_authorized = match &tool.source {
         ToolSource::Capability { capability, raw_tool_name } => {
-            authorize_capability_tool(deps.policy.as_ref(), ctx, &capability.name, raw_tool_name).await?
+            authorize_capability_tool(deps.policy.as_ref(), ctx, &capability.name, raw_tool_name, rationale).await?
         }
         ToolSource::Registry(_) | ToolSource::Builtin(_) => {
-            authorize_tool(deps.policy.as_ref(), ctx, name).await?
+            authorize_tool(deps.policy.as_ref(), ctx, name, rationale).await?
         }
     };
     if !still_authorized {
@@ -1347,7 +1352,7 @@ async fn admit_tool_call<'a>(
     let statically_gated = approval::gated_with(&tool.source, profile_requires_approval);
     if statically_gated || !asked_by.is_empty() {
         if let Some((code, blocked)) =
-            approval_gate(deps, ctx, name, &arguments, approvals, rewritten_by.as_deref(), &asked_by, statically_gated, &tool.source, profile_requires_approval).await
+            approval_gate(deps, ctx, name, &arguments, approvals, rewritten_by.as_deref(), &asked_by, statically_gated, &tool.source, profile_requires_approval, rationale).await
         {
             return Ok(Err((metrics::RefusalKind::Policy, blocked, code)));
         }

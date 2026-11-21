@@ -125,6 +125,7 @@ fn request(principal: PrincipalId, capability: &str, id: &str) -> AuthzRequest {
         resource: ResourceRef(format!("credential:{id}")),
         channel: None,
         via: Some(format!("capability:{capability}")),
+        rationale: None,
     }
 }
 

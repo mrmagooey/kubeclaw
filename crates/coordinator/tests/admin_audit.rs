@@ -121,6 +121,7 @@ async fn authorize(pool: &PgPool, principal: PrincipalId, verb: Verb, resource: 
             resource: ResourceRef(resource.to_string()),
             channel: None,
             via: None,
+            rationale: None,
         })
         .await
         .expect("authorize")
@@ -405,4 +406,49 @@ async fn audit_authz_exposes_via_through_the_route_null_for_plain_rows() {
         Some(Value::Null),
         "positive control: plain rows serialise via as null"
     );
+}
+
+/// Tool-call rationale (docs/specs/2026-11-21-v2-tool-call-rationale.md D10): the engine's audit row stores the request's
+/// rationale, `GET /admin/audit/authz` returns it as a string, and a row without one reads back `null` (key present). The
+/// rationale never changes the decision.
+#[tokio::test]
+async fn audit_authz_exposes_the_rationale_string_or_null() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "audit-admin-why", "correct-horse-battery-1").await;
+    grant(&pool, &admin, "admin", "admin:audit").await;
+    let alice = seed_local_user(&pool, "audit-alice-why", "correct-horse-battery-2").await;
+    grant(&pool, &alice, "invoke", "tool:echo").await;
+    let engine = SqlPolicyEngine::new(pool.clone());
+    let ask = |resource: &str, rationale: Option<&str>| AuthzRequest {
+        principal: alice,
+        verb: Verb::Invoke,
+        resource: ResourceRef(resource.to_string()),
+        channel: None,
+        via: None,
+        rationale: rationale.map(str::to_string),
+    };
+    // Same decision with and without a rationale; a denied call keeps its rationale too.
+    assert_eq!(engine.authorize(&ask("tool:echo", Some("to echo it"))).await.unwrap(), Decision::Allow);
+    assert_eq!(engine.authorize(&ask("tool:echo", None)).await.unwrap(), Decision::Allow);
+    assert!(matches!(
+        engine.authorize(&ask("tool:nope", Some("because"))).await.unwrap(),
+        Decision::Deny { .. }
+    ));
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "audit-admin-why", "correct-horse-battery-1").await;
+    let rows: Value = get_audit(&client, addr, &token, "?user=audit-alice-why").await.json().await.unwrap();
+    let rows = rows["items"].as_array().unwrap();
+    let mut got: Vec<(String, Value)> =
+        rows.iter().map(|r| (r["resource"].as_str().unwrap().to_string(), r["rationale"].clone())).collect();
+    got.sort_by_key(|(r, v)| (r.clone(), v.to_string()));
+    assert_eq!(
+        got,
+        vec![
+            ("tool:echo".to_string(), serde_json::json!("to echo it")),
+            ("tool:echo".to_string(), Value::Null),
+            ("tool:nope".to_string(), serde_json::json!("because")),
+        ]
+    );
+    assert!(rows.iter().all(|r| r.as_object().unwrap().contains_key("rationale")), "the key is always present");
 }

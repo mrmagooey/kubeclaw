@@ -163,6 +163,7 @@ async fn ceiling_narrows_but_never_widens_and_every_decision_is_audited() {
             resource: ResourceRef("tool:file_write".to_string()),
             channel: None,
             via: None,
+            rationale: None,
         })
         .await
         .expect("authorize");
@@ -178,6 +179,7 @@ async fn ceiling_narrows_but_never_widens_and_every_decision_is_audited() {
             resource: ResourceRef("tool:file_write".to_string()),
             channel: Some(ChannelInstanceId("slack-prod".to_string())),
             via: None,
+            rationale: None,
         })
         .await
         .expect("authorize");
@@ -194,6 +196,7 @@ async fn ceiling_narrows_but_never_widens_and_every_decision_is_audited() {
             resource: ResourceRef("tool:web_search".to_string()),
             channel: Some(ChannelInstanceId("slack-prod".to_string())),
             via: None,
+            rationale: None,
         })
         .await
         .expect("authorize");
@@ -208,6 +211,7 @@ async fn ceiling_narrows_but_never_widens_and_every_decision_is_audited() {
             resource: ResourceRef("tool:web_search".to_string()),
             channel: Some(ChannelInstanceId("slack-prod".to_string())),
             via: None,
+            rationale: None,
         })
         .await
         .expect("authorize");
@@ -267,6 +271,7 @@ async fn group_membership_grants_access_with_no_direct_grant() {
             resource: ResourceRef("tool:web_search".to_string()),
             channel: None,
             via: None,
+            rationale: None,
         })
         .await
         .expect("authorize");
@@ -314,6 +319,7 @@ async fn empty_channel_ceiling_denies_even_a_direct_grant() {
             resource: ResourceRef("tool:web_search".to_string()),
             channel: Some(ChannelInstanceId("empty-channel".to_string())),
             via: None,
+            rationale: None,
         })
         .await
         .expect("authorize");
@@ -377,6 +383,7 @@ async fn unverified_ceiling_caps_a_wide_channel_binding_with_the_distinct_deny_r
             resource: ResourceRef("tool:a".to_string()),
             channel: Some(ChannelInstanceId("irc-unverified".to_string())),
             via: None,
+            rationale: None,
         })
         .await
         .expect("authorize");
@@ -389,6 +396,7 @@ async fn unverified_ceiling_caps_a_wide_channel_binding_with_the_distinct_deny_r
             resource: ResourceRef("tool:b".to_string()),
             channel: Some(ChannelInstanceId("irc-unverified".to_string())),
             via: None,
+            rationale: None,
         })
         .await
         .expect("authorize");
@@ -438,6 +446,7 @@ async fn the_same_wide_binding_on_a_verified_instance_is_not_capped() {
             resource: ResourceRef("tool:b".to_string()),
             channel: Some(ChannelInstanceId("web-verified".to_string())),
             via: None,
+            rationale: None,
         })
         .await
         .expect("authorize");
@@ -486,6 +495,7 @@ async fn a_signed_webhook_channel_is_not_capped_while_a_sibling_none_channel_sti
             resource: ResourceRef("tool:b".to_string()),
             channel: Some(ChannelInstanceId("slack-verified".to_string())),
             via: None,
+            rationale: None,
         })
         .await
         .expect("authorize");
@@ -502,6 +512,7 @@ async fn a_signed_webhook_channel_is_not_capped_while_a_sibling_none_channel_sti
             resource: ResourceRef("tool:b".to_string()),
             channel: Some(ChannelInstanceId("irc-unverified".to_string())),
             via: None,
+            rationale: None,
         })
         .await
         .expect("authorize");
@@ -532,6 +543,7 @@ async fn an_unwidened_unverified_ceiling_denies_everything_on_an_unverified_inst
             resource: ResourceRef("tool:anything".to_string()),
             channel: Some(ChannelInstanceId("irc-fresh".to_string())),
             via: None,
+            rationale: None,
         })
         .await
         .expect("authorize");
@@ -572,6 +584,7 @@ async fn a_verification_downgrade_caps_the_next_authorize_call() {
             resource: ResourceRef("tool:x".to_string()),
             channel: Some(ChannelInstanceId("chan-downgrade".to_string())),
             via: None,
+            rationale: None,
         })
         .await
         .expect("authorize");
@@ -595,6 +608,7 @@ async fn a_verification_downgrade_caps_the_next_authorize_call() {
             resource: ResourceRef("tool:x".to_string()),
             channel: Some(ChannelInstanceId("chan-downgrade".to_string())),
             via: None,
+            rationale: None,
         })
         .await
         .expect("authorize");
@@ -633,6 +647,7 @@ async fn a_channel_with_no_manifest_row_at_all_is_treated_as_unverified() {
             resource: ResourceRef("tool:x".to_string()),
             channel: Some(ChannelInstanceId("ghost-channel".to_string())),
             via: None,
+            rationale: None,
         })
         .await
         .expect("authorize");
@@ -691,6 +706,7 @@ async fn a_schedules_own_fire_time_check_is_exempt_from_the_unverified_cap() {
             resource: ResourceRef(schedule_resource),
             channel: Some(ChannelInstanceId("sched-unverified".to_string())),
             via: None,
+            rationale: None,
         })
         .await
         .expect("authorize");
@@ -745,6 +761,7 @@ async fn a_schedule_wildcard_grant_stays_capped_by_the_unverified_ceiling() {
             resource: ResourceRef(target_resource.clone()),
             channel: Some(ChannelInstanceId("sched-wildcard-unverified".to_string())),
             via: None,
+            rationale: None,
         })
         .await
         .expect("authorize");
@@ -777,6 +794,7 @@ async fn a_schedule_wildcard_grant_stays_capped_by_the_unverified_ceiling() {
             resource: ResourceRef(target_resource),
             channel: Some(ChannelInstanceId("sched-wildcard-verified".to_string())),
             via: None,
+            rationale: None,
         })
         .await
         .expect("authorize");
@@ -796,6 +814,7 @@ async fn authorize_invoke(
             resource: ResourceRef(resource.to_string()),
             channel: Some(ChannelInstanceId(chan.to_string())),
             via: None,
+            rationale: None,
         })
         .await
         .expect("authorize")
@@ -1017,6 +1036,7 @@ async fn a_per_instance_ceiling_role_overrides_the_install_wide_cap_for_that_ins
                     resource: ResourceRef(res.to_string()),
                     channel: Some(ChannelInstanceId(ch.to_string())),
                     via: None,
+                    rationale: None,
                 })
                 .await
                 .expect("authorize")

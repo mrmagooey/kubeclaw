@@ -54,6 +54,8 @@ pub(crate) struct AuditRowResponse {
     reason: String,
     turn_id: Option<String>,
     via: Option<String>,
+    /// The model's stated reason for a tool call (untrusted text; null when none was given).
+    rationale: Option<String>,
     created_at: String,
 }
 
@@ -69,6 +71,7 @@ impl From<audit::AuditRow> for AuditRowResponse {
             reason: row.reason,
             turn_id: row.turn_id,
             via: row.via,
+            rationale: row.rationale,
             created_at: row.created_at.to_rfc3339(),
         }
     }

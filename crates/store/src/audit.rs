@@ -35,6 +35,8 @@ pub struct AuditRow {
     pub reason: String,
     pub turn_id: Option<String>,
     pub via: Option<String>,
+    /// The model's sanitized, UNTRUSTED stated reason for a tool call (migration 0071); `None` for every other row.
+    pub rationale: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -82,7 +84,7 @@ pub fn build_list_authz_audit<'a>(
 ) -> sqlx::QueryBuilder<'a, sqlx::Postgres> {
     let mut q = sqlx::QueryBuilder::new(
         r#"SELECT a.id, a.principal, u.username AS principal_username, a.resource, a.verb,
-                  a.verdict, a.reason, a.turn_id, a.via, a.created_at
+                  a.verdict, a.reason, a.turn_id, a.via, a.rationale, a.created_at
            FROM authz_audit a
            LEFT JOIN "user" u ON u.id = a.principal
            WHERE TRUE"#,
@@ -106,8 +108,8 @@ pub fn build_list_authz_audit<'a>(
     q
 }
 
-/// The one `INSERT INTO authz_audit`. `via` must come only from a verified
-/// delegation token's `via` claim, never from request input.
+/// `INSERT INTO authz_audit` for every row with no model rationale (the column stays NULL). `via` must come only from a
+/// verified delegation token's `via` claim, never from request input.
 pub async fn insert_audit(
     pool: impl sqlx::PgExecutor<'_>,
     principal: Uuid,
@@ -117,9 +119,25 @@ pub async fn insert_audit(
     reason: &str,
     via: Option<&str>,
 ) -> anyhow::Result<()> {
+    insert_audit_with_rationale(pool, principal, verb, resource, verdict, reason, via, None).await
+}
+
+/// The one `INSERT INTO authz_audit` (a decision row). `rationale` is the model's sanitized, UNTRUSTED stated reason for
+/// the tool call being authorized (docs/specs/2026-11-21-v2-tool-call-rationale.md D10); `None` for every non-model caller.
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_audit_with_rationale(
+    pool: impl sqlx::PgExecutor<'_>,
+    principal: Uuid,
+    verb: &str,
+    resource: &str,
+    verdict: &str,
+    reason: &str,
+    via: Option<&str>,
+    rationale: Option<&str>,
+) -> anyhow::Result<()> {
     sqlx::query(
-        "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, now())",
+        "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, rationale, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, now())",
     )
     .bind(principal)
     .bind(verb)
@@ -127,6 +145,7 @@ pub async fn insert_audit(
     .bind(verdict)
     .bind(reason)
     .bind(via)
+    .bind(rationale)
     .execute(pool)
     .await?;
     Ok(())
@@ -275,8 +294,9 @@ pub async fn insert_approval_audit(
     reason: &str,
     turn_id: Option<&str>,
     via: &str,
+    rationale: Option<&str>,
 ) -> anyhow::Result<()> {
-    insert_approval_audit_in(pool, principal, qualified_tool, reason, turn_id, via).await
+    insert_approval_audit_in(pool, principal, qualified_tool, reason, turn_id, via, rationale).await
 }
 
 /// `insert_approval_audit` on a caller-chosen executor, so a resolution can write it in the same transaction as the
@@ -288,6 +308,7 @@ pub async fn insert_approval_audit_in(
     reason: &str,
     turn_id: Option<&str>,
     via: &str,
+    rationale: Option<&str>,
 ) -> anyhow::Result<()> {
     let verdict = if reason == "approved" {
         "allow"
@@ -295,8 +316,8 @@ pub async fn insert_approval_audit_in(
         "deny"
     };
     sqlx::query(
-        "INSERT INTO authz_audit (principal, resource, verb, verdict, reason, turn_id, via, created_at) \
-         VALUES ($1, $2, 'invoke', $3, $4, $5, $6, now())",
+        "INSERT INTO authz_audit (principal, resource, verb, verdict, reason, turn_id, via, rationale, created_at) \
+         VALUES ($1, $2, 'invoke', $3, $4, $5, $6, $7, now())",
     )
     .bind(principal)
     .bind(format!("approval:{qualified_tool}"))
@@ -304,6 +325,7 @@ pub async fn insert_approval_audit_in(
     .bind(reason)
     .bind(turn_id)
     .bind(via)
+    .bind(rationale)
     .execute(exec)
     .await?;
     Ok(())

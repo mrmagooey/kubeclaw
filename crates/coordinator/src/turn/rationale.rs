@@ -24,7 +24,9 @@ fn is_object_schema(schema: &Value) -> bool {
     }
 }
 
-/// `true` when the schema itself declares a property named `kubeclaw_rationale`.
+/// `true` when the schema itself declares a property named `kubeclaw_rationale`. Only the TOP-LEVEL `properties` are checked:
+/// a property of that name nested deeper (inside a sub-object, an `items` schema or a combinator branch) is a different
+/// argument and does not count.
 pub fn declares(schema: &Value) -> bool {
     schema.get("properties").and_then(|p| p.get(NAME)).is_some()
 }

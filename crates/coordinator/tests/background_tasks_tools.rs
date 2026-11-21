@@ -415,7 +415,7 @@ async fn both_task_tools_are_gated_by_user_and_channel_grants_and_the_unverified
     let ctx_carol = turn_ctx(&t.pool, carol, "chan-1", "c1").await;
     for tool in [LIST_TASKS_TOOL, CANCEL_TASK_TOOL] {
         assert!(
-            !authorize_tool(&policy, &ctx_alice, tool).await.unwrap(),
+            !authorize_tool(&policy, &ctx_alice, tool, None).await.unwrap(),
             "{tool}: no grants"
         );
     }
@@ -428,7 +428,7 @@ async fn both_task_tools_are_gated_by_user_and_channel_grants_and_the_unverified
         // User-only: carol holds the user grant, the channel does not.
         grant_role(&t.pool, "user", &carol.0.to_string(), "invoke", &resource).await;
         assert!(
-            !authorize_tool(&policy, &ctx_carol, tool).await.unwrap(),
+            !authorize_tool(&policy, &ctx_carol, tool, None).await.unwrap(),
             "{tool}: user-only is not enough"
         );
         assert!(!visible_names(&t.pool, &ctx_carol)
@@ -437,7 +437,7 @@ async fn both_task_tools_are_gated_by_user_and_channel_grants_and_the_unverified
         // Channel-only: the channel grant arrives, alice has no user grant.
         grant_role(&t.pool, "channel_instance", "chan-1", "invoke", &resource).await;
         assert!(
-            !authorize_tool(&policy, &ctx_alice, tool).await.unwrap(),
+            !authorize_tool(&policy, &ctx_alice, tool, None).await.unwrap(),
             "{tool}: channel-only is not enough"
         );
         assert!(!visible_names(&t.pool, &ctx_alice)
@@ -445,7 +445,7 @@ async fn both_task_tools_are_gated_by_user_and_channel_grants_and_the_unverified
             .contains(&tool.to_string()));
         // Positive control: user AND channel.
         assert!(
-            authorize_tool(&policy, &ctx_carol, tool).await.unwrap(),
+            authorize_tool(&policy, &ctx_carol, tool, None).await.unwrap(),
             "{tool}: both grants allow"
         );
         assert!(visible_names(&t.pool, &ctx_carol)
@@ -492,7 +492,7 @@ async fn both_task_tools_are_gated_by_user_and_channel_grants_and_the_unverified
             &format!("tool:{tool}"),
         )
         .await;
-        assert!(authorize_tool(&policy, &ctx_alice, tool).await.unwrap());
+        assert!(authorize_tool(&policy, &ctx_alice, tool, None).await.unwrap());
     }
 
     // Unverified channel: granted on both sides, still refused until the ceiling is widened per tool.
@@ -509,7 +509,7 @@ async fn both_task_tools_are_gated_by_user_and_channel_grants_and_the_unverified
     );
     for tool in [LIST_TASKS_TOOL, CANCEL_TASK_TOOL] {
         assert!(
-            !authorize_tool(&policy, &ctx_u, tool).await.unwrap(),
+            !authorize_tool(&policy, &ctx_u, tool, None).await.unwrap(),
             "{tool}: unverified"
         );
     }
@@ -520,7 +520,7 @@ async fn both_task_tools_are_gated_by_user_and_channel_grants_and_the_unverified
     );
     widen_unverified_ceiling(&t.pool, &format!("tool:{CANCEL_TASK_TOOL}")).await;
     assert_eq!(visible_names(&t.pool, &ctx_u).await.len(), 2);
-    assert!(authorize_tool(&policy, &ctx_u, CANCEL_TASK_TOOL)
+    assert!(authorize_tool(&policy, &ctx_u, CANCEL_TASK_TOOL, None)
         .await
         .unwrap());
 }

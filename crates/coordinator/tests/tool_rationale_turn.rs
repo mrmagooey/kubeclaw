@@ -136,11 +136,23 @@ async fn world(script: Vec<Vec<StreamEvent>>, rationale_on: bool) -> World {
             is_error: false,
         },
     );
+    results.insert(
+        "own".to_string(),
+        CallResult { content: serde_json::json!([{"type": "text", "text": "own"}]), is_error: false },
+    );
     let fake = Arc::new(FakeCapability::new(
         vec![McpTool {
             name: "raw".to_string(),
             description: "d".to_string(),
             input_schema: serde_json::json!({"oneOf": [{"type": "object"}, {"type": "string"}]}),
+        }, McpTool {
+            // declares the property itself: `kubeclaw_rationale` is one of ITS arguments
+            name: "own".to_string(),
+            description: "d".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {"kubeclaw_rationale": {"type": "integer"}, "q": {"type": "string"}}
+            }),
         }, McpTool {
             name: "search".to_string(),
             description: "d".to_string(),
@@ -232,7 +244,7 @@ async fn the_request_carries_the_property_and_the_call_reaches_dispatch_without_
     // every tool of the request carries the optional string property; `required` is untouched
     let first = &w.llm.requests()[0];
     assert!(!first.tools.is_empty());
-    for t in first.tools.iter().filter(|t| t.name != "rag__raw") {
+    for t in first.tools.iter().filter(|t| t.name != "rag__raw" && t.name != "rag__own") {
         let p = &t.input_schema["properties"]["kubeclaw_rationale"];
         assert_eq!(p["type"], "string", "{}: {}", t.name, t.input_schema);
         assert_eq!(p["description"], kubeclaw_coordinator::turn::rationale::DESCRIPTION);
@@ -268,12 +280,125 @@ async fn off_stops_injection_but_a_returned_rationale_is_still_stripped() {
     )
     .await;
     run(&mut w).await;
-    for t in &w.llm.requests()[0].tools {
+    for t in w.llm.requests()[0].tools.iter().filter(|t| t.name != "rag__own") {
         assert!(t.input_schema["properties"].get("kubeclaw_rationale").is_none(), "{}: {}", t.name, t.input_schema);
     }
     let args: Vec<_> = w.fake.arguments().into_iter().map(|(_, a)| a).collect();
     assert!(args.contains(&serde_json::json!({"q": "x"})), "{args:?}");
     assert_eq!(stored_tool_use_inputs(&w._pool).await, vec![serde_json::json!({"q": "x"})]);
+}
+
+fn call_ev(id: &str, name: &str, arguments: serde_json::Value) -> StreamEvent {
+    StreamEvent::ToolCall { id: id.to_string(), name: name.to_string(), arguments }
+}
+
+fn tool_use_end() -> StreamEvent {
+    StreamEvent::End { stop_reason: "tool_use".to_string() }
+}
+
+/// `(resource, rationale)` of every authz_audit row of the principal's tool decisions that carries a rationale.
+async fn rationale_rows(pool: &PgPool) -> Vec<(String, String)> {
+    sqlx::query_as("SELECT resource, rationale FROM authz_audit WHERE rationale IS NOT NULL ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_admit_time_authorization_audit_row_carries_the_rationale_for_ungated_calls_only_there() {
+    let mut w = world(
+        vec![
+            call_then_end("c1", "rag__search", serde_json::json!({"q": "x", "kubeclaw_rationale": "to look it up"})),
+            call_then_end("c2", "fetch", serde_json::json!({"count": 2, "kubeclaw_rationale": "to fetch two"})),
+            done(),
+        ],
+        true,
+    )
+    .await;
+    run(&mut w).await;
+    // Exactly the two admit-time rows carry it (neither tool is approval-gated); the list-time rows of the same resources do not.
+    assert_eq!(
+        rationale_rows(&w._pool).await,
+        vec![
+            ("capability:rag/search".to_string(), "to look it up".to_string()),
+            ("tool:fetch".to_string(), "to fetch two".to_string()),
+        ]
+    );
+    let listed: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = 'tool:fetch' AND rationale IS NULL")
+        .fetch_one(&w._pool)
+        .await
+        .unwrap();
+    assert!(listed >= 1, "the list-time authorization rows pass an explicit None");
+    // No approval row, no approval audit: nothing was gated.
+    let approvals: i64 = sqlx::query_scalar("SELECT count(*) FROM approval_request").fetch_one(&w._pool).await.unwrap();
+    assert_eq!(approvals, 0);
+}
+
+#[tokio::test]
+async fn a_parallel_batch_gives_each_call_its_own_rationale_or_none() {
+    let mut w = world(
+        vec![
+            vec![
+                call_ev("c1", "rag__search", serde_json::json!({"q": "a", "kubeclaw_rationale": "reason A"})),
+                call_ev("c2", "rag__search", serde_json::json!({"q": "b"})),
+                call_ev("c3", "fetch", serde_json::json!({"count": 1, "kubeclaw_rationale": "reason C"})),
+                tool_use_end(),
+            ],
+            done(),
+        ],
+        true,
+    )
+    .await;
+    run(&mut w).await;
+    let mut rows = rationale_rows(&w._pool).await;
+    rows.sort();
+    assert_eq!(
+        rows,
+        vec![
+            ("capability:rag/search".to_string(), "reason A".to_string()),
+            ("tool:fetch".to_string(), "reason C".to_string()),
+        ],
+        "the call without one audits null, and no call borrows another's"
+    );
+    let mut args: Vec<_> = w.fake.arguments().into_iter().map(|(_, a)| a).collect();
+    args.sort_by_key(|a| a.to_string());
+    assert_eq!(args, vec![serde_json::json!({"q": "a"}), serde_json::json!({"q": "b"})]);
+    assert_eq!(stored_tool_use_inputs(&w._pool).await.len(), 3);
+}
+
+#[tokio::test]
+async fn a_tool_that_declares_the_property_keeps_its_own_argument_and_gets_no_injection() {
+    let mut w = world(
+        vec![call_then_end("c1", "rag__own", serde_json::json!({"q": "x", "kubeclaw_rationale": 7})), done()],
+        true,
+    )
+    .await;
+    run(&mut w).await;
+    let own = w.llm.requests()[0].tools.iter().find(|t| t.name == "rag__own").cloned().expect("offered");
+    assert_eq!(own.input_schema["properties"]["kubeclaw_rationale"], serde_json::json!({"type": "integer"}), "not overwritten");
+    let args: Vec<_> = w.fake.arguments().into_iter().map(|(_, a)| a).collect();
+    assert_eq!(args, vec![serde_json::json!({"q": "x", "kubeclaw_rationale": 7})], "the tool's own argument reaches dispatch");
+    assert_eq!(
+        stored_tool_use_inputs(&w._pool).await,
+        vec![serde_json::json!({"q": "x", "kubeclaw_rationale": 7})],
+        "and stays in the history"
+    );
+    assert!(rationale_rows(&w._pool).await.is_empty(), "it is an argument, never a rationale");
+}
+
+#[tokio::test]
+async fn an_unknown_tool_name_carrying_the_key_is_refused_with_the_key_stripped_from_history() {
+    let mut w = world(
+        vec![call_then_end("c1", "ghost__tool", serde_json::json!({"a": 1, "kubeclaw_rationale": "why"})), done()],
+        true,
+    )
+    .await;
+    run(&mut w).await;
+    assert_eq!(stored_tool_use_inputs(&w._pool).await, vec![serde_json::json!({"a": 1})]);
+    let wire = serde_json::to_string(&w.llm.requests().last().unwrap().messages).unwrap();
+    assert!(!wire.contains("kubeclaw_rationale") && !wire.contains("why"), "{wire}");
+    assert!(w.fake.arguments().is_empty(), "nothing was dispatched");
+    assert!(rationale_rows(&w._pool).await.is_empty(), "refused before authorization: no row carries it");
 }
 
 struct NoopSink;

@@ -82,6 +82,7 @@ async fn authorize_denies_a_disabled_principal_and_allows_again_once_reenabled()
         resource: ResourceRef("tool:echo".to_string()),
         channel: None,
         via: None,
+        rationale: None,
     };
 
     // Positive control: active and granted, allowed.
@@ -136,6 +137,7 @@ async fn authorize_denies_a_principal_with_no_user_row_at_all() {
             resource: ResourceRef("tool:echo".to_string()),
             channel: None,
             via: None,
+            rationale: None,
         })
         .await
         .expect("authorize");

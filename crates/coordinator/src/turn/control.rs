@@ -899,6 +899,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tool_rationale_defaults_on_and_with_tool_rationale_switches_it() {
+        assert!(TurnControl::default().tool_rationale());
+        assert!(!TurnControl::default().with_tool_rationale(false).tool_rationale());
+    }
+
+    #[test]
     fn tool_concurrency_defaults_to_4_and_with_tool_concurrency_clamps() {
         assert_eq!(TurnControl::default().tool_concurrency(), 4);
         assert_eq!(MAX_TURN_TOOL_CONCURRENCY, 8);

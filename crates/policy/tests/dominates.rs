@@ -150,6 +150,7 @@ async fn authorize_does_not_honour_the_superuser_carve_out() {
             resource: ResourceRef("tool:x".to_string()),
             channel: None,
             via: None,
+            rationale: None,
         })
         .await
         .expect("authorize");

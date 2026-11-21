@@ -268,12 +268,12 @@ async fn join_tasks_is_gated_like_list_tasks_by_user_and_channel_grants() {
     let carol = insert_user(&t.pool, "carol").await;
     let ctx_alice = turn_ctx(&t.pool, t.alice, "chan-1", "c1").await;
     let ctx_carol = turn_ctx(&t.pool, carol, "chan-1", "c1").await;
-    assert!(!authorize_tool(&policy, &ctx_alice, JOIN_TASKS_TOOL).await.unwrap(), "no grants");
+    assert!(!authorize_tool(&policy, &ctx_alice, JOIN_TASKS_TOOL, None).await.unwrap(), "no grants");
     grant_role(&t.pool, "user", &carol.0.to_string(), "invoke", "tool:kubeclaw/join_tasks").await;
-    assert!(!authorize_tool(&policy, &ctx_carol, JOIN_TASKS_TOOL).await.unwrap(), "a user grant alone is not enough");
+    assert!(!authorize_tool(&policy, &ctx_carol, JOIN_TASKS_TOOL, None).await.unwrap(), "a user grant alone is not enough");
     grant_role(&t.pool, "channel_instance", "chan-1", "invoke", "tool:kubeclaw/join_tasks").await;
-    assert!(authorize_tool(&policy, &ctx_carol, JOIN_TASKS_TOOL).await.unwrap(), "user AND channel allows");
-    assert!(!authorize_tool(&policy, &ctx_alice, JOIN_TASKS_TOOL).await.unwrap(), "alice still has no user grant");
+    assert!(authorize_tool(&policy, &ctx_carol, JOIN_TASKS_TOOL, None).await.unwrap(), "user AND channel allows");
+    assert!(!authorize_tool(&policy, &ctx_alice, JOIN_TASKS_TOOL, None).await.unwrap(), "alice still has no user grant");
 }
 
 #[tokio::test]
