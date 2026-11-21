@@ -3,7 +3,9 @@
 // Hook notices (docs/specs/2026-10-30-v2-hook-notices.md section 7): capability-echo, registered through the real admin
 // `registry put capability` with `kubeclaw.on_tool_result` and `kubeclaw.on_turn_post` (and, for the task cases, through the seed CLI with
 // `kubeclaw.on_task_complete`), answers its `notice-me` trigger with `_meta["kubeclaw/notice"]`. The coordinator queues the notice and its
-// worker (10 s tick) sends it as an ORIGIN_UNSOLICITED End: read back from channel-http's `/unsolicited`.
+// worker sends it as an ORIGIN_UNSOLICITED End on its next pass: read back from channel-http's `/unsolicited`. The worker's tick is the
+// overlay's test-only KUBECLAW_HOOK_NOTICE_TICK_SECS (support::ticks; production 10 s); arrivals are polled, and every "nothing more
+// arrives" check waits `ticks::hook_notice_settle()` (two whole ticks plus margin), never a hard-coded number of seconds.
 //
 // The capability is registered as `echo`, so every wire text reads `echo: echo noticed ...`. Tool-result and turn-post notices are driven by
 // real turns (fake-llm `CALL_TOOL`). The offline-then-reconnect and conversation-delete cases use the task path: a task completing while the
@@ -34,8 +36,16 @@ const USER: &str = "e2e-user";
 const NOTICE_RES: &str = "echo: echo noticed a tool result";
 const NOTICE_POST: &str = "echo: echo noticed a finished turn";
 const NOTICE_TASK: &str = "echo: echo noticed a finished task";
-/// One worker tick plus slack: after this long a notice that was going to arrive has arrived.
-const SETTLE: Duration = Duration::from_secs(14);
+/// Two whole worker ticks plus margin, derived from the overlay's knob: after this long a notice that was going to arrive has
+/// arrived. Only for "nothing more arrives" checks; an arrival is polled (`wait_for_notice`).
+fn settle() {
+    std::thread::sleep(ticks::hook_notice_settle());
+}
+
+/// The cluster's coordinator runs the tick the waits above are derived from (else a "nothing arrived" check could pass unwaited).
+fn ticks_configured() -> Result<()> {
+    ticks::ensure_overlay_ticks()
+}
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -207,7 +217,7 @@ fn wait_for_notice(adapter: &ChannelHttpProcess, text: &str, n: usize) -> Result
     wait_until(
         &format!("{n} unsolicited End(s) reading {text:?}"),
         Duration::from_secs(120),
-        Duration::from_secs(1),
+        ticks::TICK_POLL,
         || Ok((count_of(adapter, text)? >= n).then_some(())),
         || format!("{:?}", adapter.unsolicited().map(|v| v.iter().map(|e| e["text"].clone()).collect::<Vec<_>>())),
     )
@@ -230,6 +240,7 @@ const CALL_NOTICE: &str = r#"CALL_TOOL:echo__echo:{"text":"please notice-me"}"#;
 fn an_on_tool_result_notice_reaches_the_conversation_once_and_never_the_model_or_history() -> Result<()> {
     let _s = serial();
     ensure_control_plane()?;
+    ticks_configured()?;
     echo_ready()?;
     let admin = admin_session("hn-admin-res", ADMIN_PASSWORD)?;
     let _restore = RestoreEcho::snapshot(&admin);
@@ -240,7 +251,7 @@ fn an_on_tool_result_notice_reaches_the_conversation_once_and_never_the_model_or
     let done = adapter.say_done(USER, &conv, CALL_NOTICE, &unique("k"))?;
     assert!(!done["text"].as_str().unwrap_or_default().contains("noticed"), "the notice is not part of the turn's own End: {done}");
     wait_for_notice(&adapter, NOTICE_RES, 1)?;
-    std::thread::sleep(SETTLE);
+    settle();
     assert_eq!(count_of(&adapter, NOTICE_RES)?, 1, "delivered once");
     // positive control: the query does find this conversation's real rows (the user's message holds the trigger)
     assert!(rows_containing(&conv, "notice-me")? >= 1, "rows_containing finds the user's own message");
@@ -250,7 +261,7 @@ fn an_on_tool_result_notice_reaches_the_conversation_once_and_never_the_model_or
     // positive control for the absence claim above: a turn whose tool result has no trigger queues nothing
     let quiet = adapter.say_done(USER, &unique("hn-conv"), r#"CALL_TOOL:echo__echo:{"text":"plain"}"#, &unique("k"))?;
     assert!(quiet["text"].is_string());
-    std::thread::sleep(SETTLE);
+    settle();
     assert_eq!(count_of(&adapter, NOTICE_RES)?, 1, "no second notice");
     assert_eq!(audit_count(hw, "notice_queued", "allow")?, 1);
     Ok(())
@@ -261,6 +272,7 @@ fn an_on_tool_result_notice_reaches_the_conversation_once_and_never_the_model_or
 fn an_on_turn_post_notice_is_delivered_only_when_the_hook_received_the_text() -> Result<()> {
     let _s = serial();
     ensure_control_plane()?;
+    ticks_configured()?;
     echo_ready()?;
     let admin = admin_session("hn-admin-post", ADMIN_PASSWORD)?;
     let _restore = RestoreEcho::snapshot(&admin);
@@ -274,7 +286,7 @@ fn an_on_turn_post_notice_is_delivered_only_when_the_hook_received_the_text() ->
     adapter.say_done(USER, &conv, "hello notice-me again", &unique("k"))?;
     // positive control: the second turn ran and stored the trigger text, so the missing notice is not a missing turn
     assert!(rows_containing(&conv, "notice-me again")? >= 1, "the second turn ran");
-    std::thread::sleep(SETTLE);
+    settle();
     assert_eq!(count_of(&adapter, NOTICE_POST)?, 1, "without include_text there is no text to match, so no second notice");
     Ok(())
 }
@@ -284,6 +296,7 @@ fn an_on_turn_post_notice_is_delivered_only_when_the_hook_received_the_text() ->
 fn twenty_one_triggering_turns_deliver_twenty_notices_and_audit_one_refusal() -> Result<()> {
     let _s = serial();
     ensure_control_plane()?;
+    ticks_configured()?;
     echo_ready()?;
     let admin = admin_session("hn-admin-rate", ADMIN_PASSWORD)?;
     let _restore = RestoreEcho::snapshot(&admin);
@@ -293,7 +306,7 @@ fn twenty_one_triggering_turns_deliver_twenty_notices_and_audit_one_refusal() ->
         adapter.say_done(USER, &unique("hn-conv"), CALL_NOTICE, &unique("k"))?;
     }
     wait_for_notice(&adapter, NOTICE_RES, 20)?;
-    std::thread::sleep(SETTLE);
+    settle();
     assert_eq!(count_of(&adapter, NOTICE_RES)?, 20, "the 21st was dropped");
     assert_eq!(audit_count(hw, "notice_queued", "allow")?, 20);
     assert_eq!(audit_count(hw, "notice_rate_limited", "deny")?, 1);
@@ -337,6 +350,7 @@ impl TaskEnv {
     fn new() -> Result<TaskEnv> {
         let serial = serial();
         ensure_control_plane()?;
+        ticks_configured()?;
         let _ring = shared_ring();
         let admin = admin_session(TASK_ADMIN, ADMIN_PASSWORD)?;
         background_jobs_configured(&admin)?;
@@ -442,7 +456,7 @@ fn a_completed_and_a_failed_task_each_deliver_the_notice() -> Result<()> {
     env.complete(&ok, "done", false)?;
     env.complete(&bad, "boom", true)?;
     wait_for_notice(env.adapter()?, NOTICE_TASK, 2)?;
-    std::thread::sleep(SETTLE);
+    settle();
     assert_eq!(count_of(env.adapter()?, NOTICE_TASK)?, 2, "one per event, no repeats");
     assert_eq!(env.notice_rows("hook = 'kubeclaw/on_task_complete' AND dedupe_key LIKE 'event:%' AND sent_at IS NOT NULL")?, 2);
     Ok(())
@@ -459,15 +473,15 @@ fn a_notice_queued_while_the_adapter_is_offline_arrives_once_after_it_reattaches
     wait_until(
         "the queued notice row",
         Duration::from_secs(60),
-        Duration::from_secs(1),
+        ticks::SLOW_POLL,
         || Ok((env.notice_rows("sent_at IS NULL")? == 1).then_some(())),
         || format!("unsent rows: {:?}", env.notice_rows("sent_at IS NULL")),
     )?;
-    std::thread::sleep(SETTLE);
+    settle();
     assert_eq!(env.notice_rows("sent_at IS NULL")?, 1, "nothing is sent while no adapter is attached");
     env.restart_adapter()?;
     wait_for_notice(env.adapter()?, NOTICE_TASK, 1)?;
-    std::thread::sleep(SETTLE);
+    settle();
     assert_eq!(count_of(env.adapter()?, NOTICE_TASK)?, 1, "exactly once");
     assert_eq!(env.notice_rows("sent_at IS NOT NULL")?, 1);
     Ok(())
@@ -484,7 +498,7 @@ fn deleting_the_conversation_removes_a_pending_notice() -> Result<()> {
     wait_until(
         "the queued notice row",
         Duration::from_secs(60),
-        Duration::from_secs(1),
+        ticks::SLOW_POLL,
         || Ok((env.notice_rows("sent_at IS NULL")? == 1).then_some(())),
         || format!("unsent rows: {:?}", env.notice_rows("sent_at IS NULL")),
     )?;
@@ -494,13 +508,18 @@ fn deleting_the_conversation_removes_a_pending_notice() -> Result<()> {
     ensure!(ok, "conversation rm failed: {err}");
     assert_eq!(env.notice_rows("true")?, 0, "the erase deleted the pending notice");
     env.restart_adapter()?;
-    std::thread::sleep(SETTLE + SETTLE);
-    assert_eq!(count_of(env.adapter()?, NOTICE_TASK)?, 0, "nothing arrives for the erased conversation");
 
-    // positive control: a task in a new conversation still notifies
+    // A task in a new conversation still notifies. Its arrival is the positive control AND the clock for the absence check: it
+    // proves the reattached adapter has a live session and a pass has run since, and one pass sends every due row of a live
+    // instance, so an erased notice that was still deliverable would arrive in that pass or earlier. One settle (two more whole
+    // ticks) then covers a late one; exactly one notice in total means the erased conversation got nothing.
     let ext2 = unique("hn-del2");
     env.start_task(&ext2)?;
     env.complete(&ext2, "done", false)?;
     wait_for_notice(env.adapter()?, NOTICE_TASK, 1)?;
+    settle();
+    assert_eq!(count_of(env.adapter()?, NOTICE_TASK)?, 1, "nothing arrives for the erased conversation, only the new one's notice");
+    assert_eq!(env.notice_rows("sent_at IS NOT NULL")?, 1, "the one notice sent is the new conversation's row (the erased row is gone)");
+    assert_eq!(env.notice_rows("true")?, 1, "no row for the erased conversation came back");
     Ok(())
 }

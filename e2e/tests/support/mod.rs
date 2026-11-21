@@ -12,6 +12,8 @@
 #![allow(dead_code)]
 
 pub mod device;
+/// The overlay's test-only coordinator tick knobs and the e2e waits derived from them.
+pub mod ticks;
 
 mod backend;
 #[allow(unused_imports)]

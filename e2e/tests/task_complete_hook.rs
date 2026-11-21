@@ -32,7 +32,7 @@ const BUDGET: Duration = Duration::from_secs(120);
 const HOOK: &str = "kubeclaw.on_task_complete";
 
 fn wait_for<T>(what: &str, describe: impl Fn() -> String, probe: impl FnMut() -> Result<Option<T>>) -> Result<T> {
-    wait_until(what, BUDGET, Duration::from_secs(1), probe, describe)
+    wait_until(what, BUDGET, ticks::SLOW_POLL, probe, describe)
 }
 
 /// What this suite changed on the shared cluster, undone pass or fail: its tasks, outbox rows and conversations, echo2, and echo's
@@ -261,6 +261,7 @@ fn capability_tasks_report_completed_failed_and_timed_out() -> Result<()> {
 #[test]
 fn a_cancelled_task_sends_nothing_while_a_completed_control_does() -> Result<()> {
     let env = env()?;
+    ticks::ensure_overlay_ticks()?; // the absence wait below is derived from the overlay's task-event tick
     let (a_ext, b_ext) = (unique("tc-cancel"), unique("tc-control"));
     let a = env.start_task(&a_ext, 3600)?;
     let b = env.start_task(&b_ext, 3600)?;
@@ -268,7 +269,10 @@ fn a_cancelled_task_sends_nothing_while_a_completed_control_does() -> Result<()>
     ensure!(psql_scalar(&format!("SELECT status FROM task WHERE id = '{a}'"))? == "cancelled", "the cancel did not take");
     env.complete(&b_ext, "done", false)?;
     env.wait_event(&b)?; // positive control: the probe CAN see an event
-    std::thread::sleep(Duration::from_secs(15)); // more than one worker tick plus the first retry
+    // More than one worker tick plus the first retry, derived from the overlay's KUBECLAW_TASK_EVENT_TICK_SECS (support::ticks): a
+    // pass that leased an event for `a` (one tick), its first retry after a failed attempt (the fixed 5 s backoff) and the pass that
+    // picks the retry up (one more tick), plus 2 s for the delivery. 11 s at the overlay's 2 s tick (15 s at the production 5 s).
+    std::thread::sleep(ticks::TASK_EVENT_TICK * 2 + ticks::TASK_EVENT_FIRST_RETRY + Duration::from_secs(2));
     assert!(env.event_for(&a)?.is_none(), "a cancelled task sends no event");
     assert_eq!(psql_scalar(&format!("SELECT count(*) FROM task_event_outbox WHERE task_id = '{a}'"))?, "0", "and no outbox row");
     Ok(())
@@ -404,6 +408,16 @@ fn an_unready_notifier_gets_the_event_by_retry_with_the_same_event_id() -> Resul
     if wait_for_deployment("capability-echo", Duration::from_secs(120)) != RolloutOutcome::Ready {
         bail!("HARNESS_BROKEN: capability-echo did not come back");
     }
+    // At the overlay's short probe interval (KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS) echo is likely `unreachable` by now, and its
+    // tools stay hidden from turns until a probe sees it again: wait for that here (two probes plus slack), so the next test's
+    // `start_task` turn finds echo's tools. Not part of what this test asserts; the retry assertions below are unchanged.
+    wait_until(
+        "echo's health to recover after the scale-up",
+        ticks::probe_ticks(2) + Duration::from_secs(30),
+        ticks::SLOW_POLL,
+        || Ok((env.admin.json(&["registry", "get", "capability", "--name", "echo"])?["health"]["status"] == "healthy").then_some(())),
+        || format!("{:?}", env.admin.json(&["registry", "get", "capability", "--name", "echo"]).map(|v| v["health"].clone())),
+    )?;
     let e = env.wait_event(&id)?;
     assert_eq!(e["event_id"].as_str(), Some(event_id.as_str()), "the retry carries the same event_id (dedupe key)");
     let audit = psql_scalar(&format!("SELECT reason FROM authz_audit WHERE via = 'task_event' AND resource = 'capability:echo' AND reason LIKE '%task={id} %'"))?;

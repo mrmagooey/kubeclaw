@@ -52,3 +52,4 @@ docs_parallel_tool_calls
 docs_retained_attachment_text
 docs_capability_tools
 docs_reply_guard_rich
+overlay_ticks

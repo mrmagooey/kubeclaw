@@ -74,6 +74,24 @@ patches:
         value:
           name: KUBECLAW_OIDC_CLOCK_SKEW_SECS
           value: "5"
+      # Test-only background ticks (docs/INSTALL.md): shorter than production so hook_notices, task_complete_hook,
+      # capability_health and capability_tools do not wait out 10 s / 5 s / 30 s ticks. e2e/tests/support/ticks.rs mirrors these
+      # values (the e2e waits derive from them) and e2e/tests/overlay_ticks.rs pins the two against each other.
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_HOOK_NOTICE_TICK_SECS
+          value: "2"
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_TASK_EVENT_TICK_SECS
+          value: "2"
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS
+          value: "5"
       - op: add
         path: /spec/template/spec/containers/0/env/-
         value:
