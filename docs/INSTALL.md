@@ -3395,6 +3395,8 @@ Creating or updating a role with a `read` or `admin` grant on an `admin:<x>` tha
 
 | Resource | Covers |
 |---|---|
+| `admin:agent_profiles` | subagent profiles: put, get, list, delete (`agent-profile put`, `get`, `list`, `delete`) |
+| `admin:agent_runs` | listing and showing subagent runs (`agent-run list`, `get`) |
 | `admin:approvals` | listing tool-call approvals across users and denying a pending one (`approval list`, `get`, `deny`); there is no admin approve |
 | `admin:audit` | the authorization audit log (`audit authz`) |
 | `admin:capabilities` | capability registry entries, and minting/rotating capability service tokens |

@@ -2753,3 +2753,55 @@ async fn registration_get_and_set_round_trip_through_the_cli_and_omitted_lists_c
     let bad = run_cli(&["--url", &url, "registration", "set", "--mode", "Closed", "--token", &token], None);
     assert!(!bad.status_ok && bad.stderr.contains("mode"), "{}", bad.stderr);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_profile_cli_roundtrip() {
+    let (pool, _c) = test_pool().await;
+    let root = seed_local_user(&pool, "cli-agent-root", "correct horse battery root").await;
+    grant(&pool, &root, "admin", "admin:agent_profiles").await;
+    grant(&pool, &root, "read", "admin:agent_runs").await;
+    let addr = spawn_admin_server(pool.clone()).await;
+    let url = format!("http://{addr}");
+    let login = run_cli(&["--url", &url, "login", "--username", "cli-agent-root", "--password-stdin"], Some("correct horse battery root\n"));
+    let token = login.stdout.trim().to_string();
+
+    let dir = std::env::temp_dir().join(format!("kc-agent-profile-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("p.json");
+    std::fs::write(
+        &file,
+        r#"{"description": "Looks things up", "system_prompt": "Be brief.", "tools": ["*", "no_such_tool"], "max_iterations": 4}"#,
+    )
+    .unwrap();
+    let file = file.to_str().unwrap();
+
+    let put = run_cli(&["--url", &url, "agent-profile", "put", "scout", "--file", file, "--token", &token], None);
+    assert!(put.status_ok, "{}", put.stderr);
+    let stored: serde_json::Value = serde_json::from_str(&put.stdout).unwrap();
+    assert_eq!((stored["name"].as_str(), stored["max_iterations"].as_i64()), (Some("scout"), Some(4)), "{}", put.stdout);
+    assert!(put.stderr.contains("no_such_tool"), "the warning reaches the operator: {}", put.stderr);
+
+    let get = run_cli(&["--url", &url, "agent-profile", "get", "scout", "--token", &token], None);
+    let v: serde_json::Value = serde_json::from_str(&get.stdout).unwrap();
+    assert_eq!(v["description"], "Looks things up");
+    let list = run_cli(&["--url", &url, "agent-profile", "list", "--token", &token], None);
+    let v: serde_json::Value = serde_json::from_str(&list.stdout).unwrap();
+    let names: Vec<&str> = v["items"].as_array().map(|a| a.iter().map(|i| i["name"].as_str().unwrap()).collect()).unwrap_or_else(|| v.as_array().unwrap().iter().map(|i| i["name"].as_str().unwrap()).collect());
+    assert_eq!(names, vec!["general", "scout"], "{}", list.stdout);
+
+    // A refused body surfaces the server's field-named message and a non-zero exit.
+    std::fs::write(file, r#"{"description": "", "system_prompt": "x", "tools": []}"#).unwrap();
+    let bad = run_cli(&["--url", &url, "agent-profile", "put", "scout", "--file", file, "--token", &token], None);
+    assert!(!bad.status_ok && bad.stderr.contains("description"), "{}", bad.stderr);
+
+    let del = run_cli(&["--url", &url, "agent-profile", "delete", "scout", "--token", &token], None);
+    assert!(del.status_ok, "{}", del.stderr);
+    let gone = run_cli(&["--url", &url, "agent-profile", "get", "scout", "--token", &token], None);
+    assert!(!gone.status_ok, "{}", gone.stdout);
+
+    let runs = run_cli(&["--url", &url, "agent-run", "list", "--status", "failed", "--token", &token], None);
+    assert!(runs.status_ok, "{}", runs.stderr);
+    let missing = run_cli(&["--url", &url, "agent-run", "get", &Uuid::new_v4().to_string(), "--token", &token], None);
+    assert!(!missing.status_ok && missing.stderr.contains("not"), "{}", missing.stderr);
+    std::fs::remove_dir_all(&dir).ok();
+}

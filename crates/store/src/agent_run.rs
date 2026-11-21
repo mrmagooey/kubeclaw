@@ -123,6 +123,7 @@ pub struct RunFilter {
     pub principal: Option<Uuid>,
     pub status: Option<RunStatus>,
     pub profile: Option<String>,
+    pub conversation_id: Option<Uuid>,
 }
 
 const COLUMNS: &str = "id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
@@ -249,12 +250,14 @@ pub async fn list_page(
          WHERE ($1::uuid IS NULL OR principal = $1) \
            AND ($2::text IS NULL OR status = $2) \
            AND ($3::text IS NULL OR profile = $3) \
-           AND ($4::timestamptz IS NULL OR (created_at, id) < ($4, $5)) \
-         ORDER BY created_at DESC, id DESC LIMIT $6"
+           AND ($4::uuid IS NULL OR conversation_id = $4) \
+           AND ($5::timestamptz IS NULL OR (created_at, id) < ($5, $6)) \
+         ORDER BY created_at DESC, id DESC LIMIT $7"
     ))
     .bind(filter.principal)
     .bind(filter.status.map(RunStatus::as_str))
     .bind(&filter.profile)
+    .bind(filter.conversation_id)
     .bind(after_ts)
     .bind(after_id)
     .bind(limit)

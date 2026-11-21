@@ -29,7 +29,7 @@ Log in with `POST /authenticate`, then send the returned token on every request 
 
 Every route except `POST /authenticate`, `POST /admin/logout`, `GET /admin/whoami`, `GET /healthz` and the owner-only `/v1/approvals*` routes (see [User approvals](#user-approvals)) needs one `admin:<resource>` grant. `GET` routes need
 the `read` verb on it; everything that changes state needs `admin`. A holder of `admin` on a resource also has `read`.
-`admin:*` covers every resource. The canonical resources are `admin:approvals`, `admin:audit`, `admin:capabilities`,
+`admin:*` covers every resource. The canonical resources are `admin:agent_profiles`, `admin:agent_runs`, `admin:approvals`, `admin:audit`, `admin:capabilities`,
 `admin:channel_instances`, `admin:channel_tokens`, `admin:channels`, `admin:groups`, `admin:quota`, `admin:registration`, `admin:roles`,
 `admin:schedules`, `admin:secrets`, `admin:services`, `admin:tasks`, `admin:tools`, `admin:turns` and `admin:users`
 (underscores, not hyphens). A role created with any other `admin:<x>` grant is refused with a `400`.
@@ -865,6 +865,53 @@ Admin on `admin:approvals`. Declines a pending approval. The model sees `An oper
 code `approval_declined`) and a repeat of the same call in the turn is refused the same way; the audit row has reason
 `operator_denied` and `via` `admin:<principal uuid>`. `200` with the recorded view (or `202` if no outcome is recorded
 within 5 seconds), `409 not_pending` with `state`, `404 not_found`. `kubeclaw-admin approval deny <id>`.
+
+## Subagents
+
+Profiles and runs of coordinator-run subagent loops (`docs/specs/2026-11-21-v2-subagents.md` sections 4.2 and Q18).
+
+### GET /admin/agent-profiles
+
+Grant `admin:agent_profiles`, read. Paginated list of profiles ordered by name (at most 20 exist). A profile is
+`{name, description, system_prompt, model, tools, max_iterations, max_output_tokens, timeout_seconds,
+default_deadline_seconds, modes, updated_at}`; `model` and `max_output_tokens` are `null` when they follow the
+coordinator.
+
+### PUT /admin/agent-profiles/:name
+
+Grant `admin:agent_profiles`, admin. Body: `description` (1 to 300 characters, no control characters, not blank),
+`system_prompt` (1 to 32000 characters) and `tools` (array of at most 128 strings: an exact tool name, `"*"`, or
+`"<capability>__*"`) are required. Optional: `model` (`null` or the coordinator model or one of
+`KUBECLAW_GATEWAY_ALLOWED_MODELS`), `max_iterations` (1 to 25, default 10), `max_output_tokens` (1 to
+`KUBECLAW_MAX_OUTPUT_TOKENS`, default `null` = that value), `timeout_seconds` (10 to 600, default 300),
+`default_deadline_seconds` (30 to 86400, default 3600), `modes` (`foreground`, `background` or `both`, default).
+`name` in the body, if present, must equal the URL name (lower-case letters, digits and single underscores, at most 61
+characters); unknown fields are refused. `201` on create, `200` on update, with the stored profile plus `warnings` (an
+array, present only when non-empty) naming `tools` items that match no registered tool or capability. `400
+invalid_agent_profile` with `field` naming the first offending field (`body` for an unknown field); `409 limit_reached`
+for a 21st profile.
+
+### GET /admin/agent-profiles/:name
+
+Grant `admin:agent_profiles`, read. One profile; `404` when absent.
+
+### DELETE /admin/agent-profiles/:name
+
+Grant `admin:agent_profiles`, admin. `204`; `404` when absent. A run already started keeps its snapshot.
+
+### GET /admin/agent-runs
+
+Grant `admin:agent_runs`, read. Paginated, newest first. Query `principal` (username, `404` when unknown),
+`conversation` (UUID), `status` (`pending`, `running`, `completed`, `max_iterations`, `context_exhausted`, `timed_out`,
+`cancelled`, `failed`) and `profile`; a bad `status` or `conversation` is a `400` naming it. A run is `{id, profile,
+mode, principal, conversation_id, channel_instance_id, conversation_ref, parent_turn_id, parent_tool_use_id, task_id,
+status, model, iterations, tool_calls, model_calls, input_tokens, output_tokens, result_preview, created_at,
+started_at, ended_at}`.
+
+### GET /admin/agent-runs/:id
+
+Grant `admin:agent_runs`, read. The run as above plus `profile_snapshot`, `effective_tools` and `task_text`. `400` for
+a non-UUID id, `404` when absent.
 
 ## Audit
 

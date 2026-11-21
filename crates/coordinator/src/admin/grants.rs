@@ -7,6 +7,8 @@
 /// What each resource covers is documented in `docs/INSTALL.md`
 /// ("Admin permissions").
 pub const ADMIN_RESOURCES: &[&str] = &[
+    "agent_profiles",
+    "agent_runs",
     "approvals",
     "audit",
     "capabilities",

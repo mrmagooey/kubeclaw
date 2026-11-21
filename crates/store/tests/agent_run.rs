@@ -186,6 +186,8 @@ async fn list_page_is_keyset_newest_first_and_filters() {
     assert!(p1.iter().all(|a| p2.iter().all(|b| a.id != b.id)));
     let mine = RunFilter { principal: Some(w.user), ..Default::default() };
     assert_eq!(agent_run::list_page(&w.pool, &mine, None, 10).await.unwrap().len(), 3);
+    let by_conv = RunFilter { conversation_id: Some(other.conversation_id), ..Default::default() };
+    assert_eq!(agent_run::list_page(&w.pool, &by_conv, None, 10).await.unwrap().len(), 1);
     let by_status = RunFilter { status: Some(RunStatus::Failed), ..Default::default() };
     assert!(agent_run::list_page(&w.pool, &by_status, None, 10).await.unwrap().is_empty());
 }
