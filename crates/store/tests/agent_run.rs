@@ -189,3 +189,14 @@ async fn list_page_is_keyset_newest_first_and_filters() {
     let by_status = RunFilter { status: Some(RunStatus::Failed), ..Default::default() };
     assert!(agent_run::list_page(&w.pool, &by_status, None, 10).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn insert_refuses_a_pending_run_without_a_task() {
+    let w = world().await;
+    let err = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, None)).await.unwrap_err();
+    assert!(err.to_string().contains("needs a task_id"), "{err}");
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_run").fetch_one(&w.pool).await.unwrap();
+    assert_eq!(n, 0);
+    let task = agent_task(&w, "running").await;
+    assert!(agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(task))).await.is_ok());
+}

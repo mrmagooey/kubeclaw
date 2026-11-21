@@ -137,6 +137,10 @@ pub async fn insert(pool: &PgPool, r: &NewRun) -> anyhow::Result<Uuid> {
         "a new agent run starts pending or running, not {}",
         r.status.as_str()
     );
+    anyhow::ensure!(
+        r.status != RunStatus::Pending || r.task_id.is_some(),
+        "a pending agent run needs a task_id: without one it can never be claimed"
+    );
     let id = r.id.unwrap_or_else(Uuid::new_v4);
     sqlx::query(
         "INSERT INTO agent_run (id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \

@@ -9,7 +9,8 @@ CREATE TABLE agent_profile (
     -- Shown to the model: no Unicode Cc control character and no line/paragraph separator (the task description rule).
     description              TEXT NOT NULL
                              CHECK (char_length(description) BETWEEN 1 AND 300
-                                    AND description !~ '[\x01-\x1f\x7f-\x9f  ]'),
+                                    AND btrim(description) <> ''
+                                    AND description !~ '[\x01-\x1f\x7f-\x9f\u2028\u2029]'),
     system_prompt            TEXT NOT NULL CHECK (char_length(system_prompt) BETWEEN 1 AND 32000),
     -- NULL = the coordinator model.
     model                    TEXT,
@@ -65,6 +66,9 @@ CREATE TABLE agent_run (
 CREATE INDEX agent_run_principal_created_idx ON agent_run (principal, created_at DESC, id DESC);
 CREATE INDEX agent_run_created_idx ON agent_run (created_at DESC, id DESC);
 CREATE INDEX agent_run_active_idx ON agent_run (status) WHERE status IN ('pending', 'running');
+-- Back the FK actions (conversation ON DELETE CASCADE, task ON DELETE SET NULL), as 0029 does for task.
+CREATE INDEX agent_run_conversation_idx ON agent_run (conversation_id);
+CREATE INDEX agent_run_task_idx ON agent_run (task_id) WHERE task_id IS NOT NULL;
 
 -- Lineage only. NOT a foreign key: audit rows outlive runs, and a run's deletion neither cascades nor blocks.
 ALTER TABLE authz_audit ADD COLUMN agent_run_id UUID;

@@ -20,7 +20,8 @@ pub struct AuthzRequest {
     pub rationale: Option<String>,
     /// The subagent run this request is made inside (docs/specs/2026-11-21-v2-subagents.md Q20), recorded on the
     /// audit row as `agent_run_id`. LINEAGE ONLY: an engine must never let it influence the decision. `None` for
-    /// every caller that is not a subagent run.
+    /// every caller that is not a subagent run. Like `via`, it must be set only from the coordinator's own run context
+    /// (the `TurnContext`'s run id), never from model or request input.
     pub agent_run: Option<uuid::Uuid>,
 }
 
