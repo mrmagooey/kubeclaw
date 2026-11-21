@@ -229,7 +229,7 @@ fn a_cancelled_schedule_never_fires_and_the_operator_can_list_and_cancel() -> Re
     // `next_fire_at <= now AND cancelled_at IS NULL`, so B fires and a regressed A would too.
     // Neither can have fired before this point (FIRE_LEAD is far beyond the chat turns).
     psql_scalar(&format!(
-        "UPDATE schedule SET next_fire_at = now() - interval '1 second' WHERE id IN ('{a}', '{b}')"
+        "UPDATE schedule SET next_fire_at = now() - interval '1 minute' WHERE id IN ('{a}', '{b}')"
     ))?;
     // Wait for B (positive control) to fire; A must not.
     let deadline = Instant::now() + CONTROL_GRACE;

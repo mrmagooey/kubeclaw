@@ -604,7 +604,7 @@ fn an_oidc_login_through_the_web_adapter_completes_a_verified_turn() -> Result<(
     // follows both instead of hard-coding them; 10 s of margin.
     let dex_yaml = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/manifests/dex.yaml"))?;
     let lifetime = support::parse_dex_lifetime(&dex_yaml).expect("e2e/manifests/dex.yaml sets expiry.idTokens");
-    let expired_after = lifetime + support::coordinator_clock_skew()? + Duration::from_secs(30);
+    let expired_after = lifetime + support::coordinator_clock_skew()? + Duration::from_secs(10);
     if let Some(remaining) = expired_after.checked_sub(logged_in_at.elapsed()) {
         std::thread::sleep(remaining);
     }

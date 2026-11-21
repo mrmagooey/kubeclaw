@@ -147,10 +147,13 @@ fn an_oidc_turn_cancelled_through_channel_web_ends_turn_cancelled() -> Result<()
     // The turn is now blocked inside its tool, so channel-web has already bound it to its waiter
     // (FIFO pairing is therefore unambiguous when the cancel registers its own waiter next).
     let _job = wait_for_new_job(&before, Duration::from_secs(90))?;
+    // Dex's mock asserts one fixed identity, so a re-login is the same principal (the owner); a fresh token
+    // keeps this late call clear of the first token's expiry. The in-flight turn already passed verification.
+    let cancel_token = session.fresh_token()?;
     let reply: serde_json::Value = session
         .client
         .post(format!("{}/cancel", session.web_base))
-        .bearer_auth(&session.id_token)
+        .bearer_auth(&cancel_token)
         .json(&serde_json::json!({"conversation": conv}))
         .timeout(Duration::from_secs(30))
         .send()
@@ -166,7 +169,14 @@ fn an_oidc_turn_cancelled_through_channel_web_ends_turn_cancelled() -> Result<()
         "the cancelled turn's stream ends turn_cancelled: {text}"
     );
     // The conversation is usable again.
-    let follow = session.say("hello again", &format!("oc-follow-{pid}"))?;
+    let follow = final_text(post_message(
+        &session.client,
+        &session.web_base,
+        &session.fresh_token()?,
+        &conv,
+        "hello again",
+        &format!("oc-follow-{pid}"),
+    )?)?;
     assert!(
         follow.contains("echo: hello again"),
         "the follow-up gets the model's echo reply: {follow}"
