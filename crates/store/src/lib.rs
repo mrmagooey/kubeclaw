@@ -2,6 +2,8 @@ mod ids;
 mod seed;
 mod text;
 
+pub mod agent_profile;
+pub mod agent_run;
 pub mod api_key;
 pub mod approval_request;
 pub mod attachment;

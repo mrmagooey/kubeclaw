@@ -37,6 +37,8 @@ pub struct AuditRow {
     pub via: Option<String>,
     /// The model's sanitized, UNTRUSTED stated reason for a tool call (migration 0071); `None` for every other row.
     pub rationale: Option<String>,
+    /// The subagent run the row was written inside (migration 0072); not a foreign key, so it outlives the run.
+    pub agent_run_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -84,7 +86,7 @@ pub fn build_list_authz_audit<'a>(
 ) -> sqlx::QueryBuilder<'a, sqlx::Postgres> {
     let mut q = sqlx::QueryBuilder::new(
         r#"SELECT a.id, a.principal, u.username AS principal_username, a.resource, a.verb,
-                  a.verdict, a.reason, a.turn_id, a.via, a.rationale, a.created_at
+                  a.verdict, a.reason, a.turn_id, a.via, a.rationale, a.agent_run_id, a.created_at
            FROM authz_audit a
            LEFT JOIN "user" u ON u.id = a.principal
            WHERE TRUE"#,
@@ -122,8 +124,41 @@ pub async fn insert_audit(
     insert_audit_with_rationale(pool, principal, verb, resource, verdict, reason, via, None).await
 }
 
-/// The one `INSERT INTO authz_audit` (a decision row). `rationale` is the model's sanitized, UNTRUSTED stated reason for
-/// the tool call being authorized (docs/specs/2026-11-21-v2-tool-call-rationale.md D10); `None` for every non-model caller.
+/// The one `INSERT INTO authz_audit` (a decision row), as a struct so new lineage columns do not grow an argument list.
+/// `rationale` is the model's sanitized, UNTRUSTED stated reason for the tool call being authorized
+/// (docs/specs/2026-11-21-v2-tool-call-rationale.md D10); `agent_run` is the subagent run the request was made inside
+/// (docs/specs/2026-11-21-v2-subagents.md Q20), lineage only. Both `None` for every non-model caller.
+#[derive(Debug, Clone, Copy)]
+pub struct AuditInsert<'a> {
+    pub principal: Uuid,
+    pub verb: &'a str,
+    pub resource: &'a str,
+    pub verdict: &'a str,
+    pub reason: &'a str,
+    pub via: Option<&'a str>,
+    pub rationale: Option<&'a str>,
+    pub agent_run: Option<Uuid>,
+}
+
+pub async fn insert_audit_full(pool: impl sqlx::PgExecutor<'_>, a: &AuditInsert<'_>) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, rationale, agent_run_id, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())",
+    )
+    .bind(a.principal)
+    .bind(a.verb)
+    .bind(a.resource)
+    .bind(a.verdict)
+    .bind(a.reason)
+    .bind(a.via)
+    .bind(a.rationale)
+    .bind(a.agent_run)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// `insert_audit_full` with no lineage; kept for the positional callers.
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_audit_with_rationale(
     pool: impl sqlx::PgExecutor<'_>,
@@ -135,20 +170,11 @@ pub async fn insert_audit_with_rationale(
     via: Option<&str>,
     rationale: Option<&str>,
 ) -> anyhow::Result<()> {
-    sqlx::query(
-        "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, rationale, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, now())",
+    insert_audit_full(
+        pool,
+        &AuditInsert { principal, verb, resource, verdict, reason, via, rationale, agent_run: None },
     )
-    .bind(principal)
-    .bind(verb)
-    .bind(resource)
-    .bind(verdict)
-    .bind(reason)
-    .bind(via)
-    .bind(rationale)
-    .execute(pool)
-    .await?;
-    Ok(())
+    .await
 }
 
 /// A failed or throttled `POST /authenticate` (forgejo #2). There is no

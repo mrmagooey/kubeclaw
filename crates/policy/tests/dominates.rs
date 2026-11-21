@@ -151,6 +151,7 @@ async fn authorize_does_not_honour_the_superuser_carve_out() {
             channel: None,
             via: None,
             rationale: None,
+            agent_run: None,
         })
         .await
         .expect("authorize");

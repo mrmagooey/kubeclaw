@@ -387,6 +387,7 @@ async fn authorize_resource(
             channel: Some(ChannelInstanceId(channel_instance.to_string())),
             via: None,
             rationale: rationale.map(str::to_string),
+            agent_run: None,
         })
         .await?;
     Ok(matches!(decision, Decision::Allow))

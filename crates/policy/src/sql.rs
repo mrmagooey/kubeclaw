@@ -291,6 +291,7 @@ impl SqlPolicyEngine {
     /// Writes against `crates/store/migrations/0004_audit_quota.sql`: the
     /// column is `principal` (a UUID), and `reason TEXT NOT NULL` means every
     /// row, allow or deny, carries a non-empty human-readable reason.
+    #[allow(clippy::too_many_arguments)]
     async fn write_audit(
         &self,
         principal_id: uuid::Uuid,
@@ -300,16 +301,20 @@ impl SqlPolicyEngine {
         reason: &str,
         via: Option<&str>,
         rationale: Option<&str>,
+        agent_run: Option<uuid::Uuid>,
     ) -> anyhow::Result<()> {
-        kubeclaw_store::audit::insert_audit_with_rationale(
+        kubeclaw_store::audit::insert_audit_full(
             &self.pool,
-            principal_id,
-            verb_to_str(verb),
-            resource,
-            verdict,
-            reason,
-            via,
-            rationale,
+            &kubeclaw_store::audit::AuditInsert {
+                principal: principal_id,
+                verb: verb_to_str(verb),
+                resource,
+                verdict,
+                reason,
+                via,
+                rationale,
+                agent_run,
+            },
         )
         .await
     }
@@ -351,6 +356,7 @@ impl PolicyEngine for SqlPolicyEngine {
                 &reason,
                 req.via.as_deref(),
                 req.rationale.as_deref(),
+                req.agent_run,
             )
             .await?;
             return Ok(Decision::Deny { reason });
@@ -468,6 +474,7 @@ impl PolicyEngine for SqlPolicyEngine {
             &reason,
             req.via.as_deref(),
             req.rationale.as_deref(),
+            req.agent_run,
         )
         .await?;
 

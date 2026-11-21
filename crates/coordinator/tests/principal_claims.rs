@@ -613,6 +613,7 @@ async fn channel_verified_agrees_with_authorize_for_every_verification_method() 
                 channel: Some(ChannelInstanceId(id.clone())),
                 via: None,
                 rationale: None,
+                agent_run: None,
             })
             .await
             .unwrap();

@@ -925,6 +925,7 @@ pub(crate) async fn admit_target_gated(
             channel: channel.clone(),
             via: Some(via.clone()),
             rationale: None,
+            agent_run: None,
         })
         .await
         .map_err(internal("gateway authorize failed"))?;

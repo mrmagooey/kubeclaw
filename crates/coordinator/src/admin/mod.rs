@@ -967,6 +967,7 @@ async fn require_admin_grant(
             channel: None,
             via: None,
             rationale: None,
+            agent_run: None,
         })
         .await
         .map_err(|_| AdminError::internal())?;

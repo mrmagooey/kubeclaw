@@ -11,6 +11,8 @@ pub struct PrincipalEraseCounts {
     pub schedules_removed: u64,
     pub tasks_scrubbed: u64,
     pub tasks_cancelled: u64,
+    /// `agent_run` rows deleted for the principal (their task rows are scrubbed above, never deleted).
+    pub agent_runs_removed: u64,
     /// `task_group` rows deleted for the principal.
     pub task_groups_removed: u64,
     /// Undelivered `task_event_outbox` rows deleted for the principal.
@@ -119,6 +121,12 @@ pub async fn erase_principal_rows(
     .execute(&mut *tx)
     .await?
     .rows_affected();
+    // docs/specs/2026-11-21-v2-subagents.md 4.7: the principal's subagent runs hold their task text and result preview.
+    c.agent_runs_removed = sqlx::query("DELETE FROM agent_run WHERE principal = $1")
+        .bind(user)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
     // docs/specs/2026-10-28-v2-task-complete-hook.md T11: tasks are scrubbed in place, never deleted, so the outbox's FK cascade
     // never fires; delete the principal's undelivered events (and with them any snapshotted result text) here.
     c.task_events_removed =

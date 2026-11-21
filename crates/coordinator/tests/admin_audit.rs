@@ -122,6 +122,7 @@ async fn authorize(pool: &PgPool, principal: PrincipalId, verb: Verb, resource: 
             channel: None,
             via: None,
             rationale: None,
+            agent_run: None,
         })
         .await
         .expect("authorize")
@@ -426,6 +427,7 @@ async fn audit_authz_exposes_the_rationale_string_or_null() {
         channel: None,
         via: None,
         rationale: rationale.map(str::to_string),
+        agent_run: None,
     };
     // Same decision with and without a rationale; a denied call keeps its rationale too.
     assert_eq!(engine.authorize(&ask("tool:echo", Some("to echo it"))).await.unwrap(), Decision::Allow);

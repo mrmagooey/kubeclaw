@@ -372,3 +372,39 @@ async fn principal_erase_leaves_pending_retraction_alone() {
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM pending_retraction").fetch_one(&pool).await.unwrap();
     assert_eq!(n, 1);
 }
+
+/// docs/specs/2026-11-21-v2-subagents.md 4.7: erasure deletes the principal's agent runs (and only theirs); the audit
+/// lineage column is not a foreign key, so the audit rows stay.
+#[tokio::test]
+async fn erasure_deletes_agent_runs() {
+    let (pool, _g, victim, bystander, shared) = populated().await;
+    for who in [victim, bystander] {
+        for _ in 0..2 {
+            sqlx::query(
+                "INSERT INTO agent_run (id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
+                    parent_turn_id, parent_tool_use_id, profile_snapshot, task_text, result_preview) \
+                 VALUES (gen_random_uuid(), 'general', 'foreground', $1, $2, 'c1', 'room', 't', 'u', '{}', 'secret task', 'secret result')",
+            )
+            .bind(who)
+            .bind(shared)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    }
+    let c = erase_principal_rows(&pool, victim, PrincipalId(bystander)).await.unwrap();
+    assert_eq!(c.agent_runs_removed, 2);
+    let n = |who: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM agent_run WHERE principal = $1")
+                .bind(who)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!((n(victim).await, n(bystander).await), (0, 2));
+    let again = erase_principal_rows(&pool, victim, PrincipalId(bystander)).await.unwrap();
+    assert_eq!(again.agent_runs_removed, 0, "idempotent");
+}

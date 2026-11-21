@@ -224,6 +224,7 @@ impl UserServicesCtx {
                 channel: Some(ChannelInstanceId(ctx.channel_instance.clone())),
                 via: None,
                 rationale: None,
+                agent_run: None,
             })
             .await
             .fixed("authorizing a service grant")?;
