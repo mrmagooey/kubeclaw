@@ -272,6 +272,16 @@ else
       echo "== not waiting for ${d}: broker-signing-key is not seeded (the gate seeds it) =="
       continue
     fi
+    # A Secret the tests create (e.g. channel-device-credentials) is absent on a cluster no gate has run on yet: its pods
+    # cannot mount it, so waiting would only time out. The first test that needs the Deployment creates the Secret.
+    missing=""
+    for item in ${NEW_STATE[${d}]//,/ }; do
+      case "${item}" in secret/*=absent) missing+="${item%=absent} " ;; esac
+    done
+    if [ -n "${missing}" ]; then
+      echo "== not waiting for ${d}: it references a Secret that does not exist yet (${missing% }) =="
+      continue
+    fi
     kubectl -n "${NAMESPACE}" rollout status "deployment/${d}" --timeout=300s
   done
 fi
