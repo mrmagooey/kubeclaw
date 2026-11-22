@@ -39,9 +39,6 @@ pub const RUN_FAILED_TEXT: &str = "the subagent could not be run";
 /// A panic inside a run.
 pub const RUN_PANIC_TEXT: &str = "the subagent stopped unexpectedly";
 
-/// `finish`/`complete` retry a failing database write after these pauses (as `background::finish`).
-const COMPLETE_BACKOFFS: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(5), Duration::from_secs(15)];
-
 /// The task text as a single clean line: forbidden description characters become spaces, then the first 120 characters.
 pub fn task_summary(task: &str) -> String {
     task.chars()
@@ -121,18 +118,22 @@ pub async fn start_pending(deps: &Arc<TurnDeps>) -> anyhow::Result<usize> {
     }
 }
 
-/// Q17: every run still `running` belonged to the previous process. Its row ended `failed`, and its task (a background run's) completes
-/// failed with `coordinator_restarted`, so the follow-up tells the user. `pending` rows are untouched: this very pass starts them.
+/// Q17: every run that was `running` when the previous process died can never finish. Its task (a background run's) completes failed
+/// with `coordinator_restarted` FIRST, with the usual retries; only when every task write has succeeded are the rows failed. A task write
+/// that keeps failing returns `Err` with the rows still `running`, so the next pass finds them again (no run is ever `failed` while its
+/// task still runs). Only runs that started before this process did are touched. `pending` rows are untouched: this very pass starts them.
 async fn reconcile_startup(deps: &Arc<TurnDeps>) -> anyhow::Result<()> {
-    let failed = agent_run::fail_running_at_startup(&deps.pool).await?;
-    for row in failed {
-        run_metrics::record_run(&row.profile, mode_label(&row.mode), "failed", 0, row.input_tokens, row.output_tokens);
+    let cutoff = deps.background.process_started();
+    for row in agent_run::running_started_before(&deps.pool, cutoff).await? {
         let Some(task_id) = row.task_id else { continue };
         let content = json!([{"type": "text", "text": RESTART_TEXT}]);
-        match task::complete_task(&deps.pool, "agent", &row.profile, &task::agent_external_id(row.id), &content, true).await {
-            Ok(_) => tracing::warn!(run = %row.id, task = %task_id, "a background subagent run was failed by the startup reconcile"),
-            Err(error) => tracing::error!(?error, run = %row.id, task = %task_id, "completing the task of a restarted subagent run failed"),
+        if complete_with_retry(deps, &row.profile, row.id, &content, true).await.is_none() {
+            anyhow::bail!("could not complete the task {task_id} of the restarted subagent run {}", row.id);
         }
+        tracing::warn!(run = %row.id, task = %task_id, "the task of a background subagent run was failed by the startup reconcile");
+    }
+    for row in agent_run::fail_running_at_startup(&deps.pool, cutoff).await? {
+        run_metrics::record_run(&row.profile, mode_label(&row.mode), "failed", 0, row.input_tokens, row.output_tokens);
     }
     Ok(())
 }
@@ -147,20 +148,18 @@ fn spawn_run(deps: &Arc<TurnDeps>, row: RunRow) {
         });
         return;
     };
-    let guard = RunRowGuard::new(&deps.pool, row.id, &row.profile, "background");
-    let Some(inflight) = deps.background.register_agent(task_id) else {
-        tracing::error!(task = %task_id.0, run = %row.id, "a claimed subagent run was already in flight");
-        let (pool, id) = (deps.pool.clone(), row.id);
-        tokio::spawn(async move {
-            let _ = agent_run::finish(&pool, id, RunStatus::Failed, &RunCounts::default(), RUN_FAILED_TEXT).await;
-        });
-        return;
-    };
+    let inflight = deps.background.register_agent(task_id);
     let deps = deps.clone();
     tokio::spawn(async move {
-        let mut guard = guard;
         let (run_id, profile) = (row.id, row.profile.clone());
-        let ran = AssertUnwindSafe(execute(&deps, row, &mut guard)).catch_unwind().await;
+        let mut guard = RunRowGuard::new(&deps.pool, run_id, &profile, "background");
+        let Some(inflight) = inflight else {
+            // Already in flight in this process (cannot happen: the claim moves a row once). Never leave the task running without a run.
+            tracing::error!(task = %task_id.0, run = %run_id, "a claimed subagent run was already in flight");
+            end_failed(&deps, run_id, task_id, &profile, RUN_FAILED_TEXT, &mut guard).await;
+            return;
+        };
+        let ran = AssertUnwindSafe(execute(&deps, row, task_id, &mut guard)).catch_unwind().await;
         if let Err(panic) = ran {
             tracing::error!(task = %task_id.0, run = %run_id, panic = %crate::panic_message(&*panic), "PANIC in a background subagent run -- recovered; the run ends failed");
             end_failed(&deps, run_id, task_id, &profile, RUN_PANIC_TEXT, &mut guard).await;
@@ -177,20 +176,15 @@ enum Ended {
     Stopped,
 }
 
-/// P3: every `poll_interval`, `Some` once the task row is no longer running (or is past its deadline) or the principal is not active.
-/// A database error decides nothing (the run goes on; it is retried next poll).
+/// P3: returns once, at a poll (`poll_interval`), the task row is no longer running (or is past its deadline) or the principal is not
+/// active: ONE query per poll. A database error decides nothing (the run goes on; it is retried next poll).
 async fn watch(deps: &TurnDeps, task_id: TaskId, principal: PrincipalId) {
     loop {
         tokio::time::sleep(deps.background.config.poll_interval).await;
-        match task::running_task(&deps.pool, task_id).await {
-            Ok(None) => return,
-            Ok(Some(_)) => {}
-            Err(error) => tracing::warn!(?error, task = %task_id.0, "reading a background subagent's task row failed; retrying"),
-        }
-        match task::principal_is_active(&deps.pool, principal).await {
+        match task::task_live_and_principal_active(&deps.pool, task_id, principal).await {
             Ok(false) => return,
             Ok(true) => {}
-            Err(error) => tracing::warn!(?error, task = %task_id.0, "reading a background subagent's principal failed; retrying"),
+            Err(error) => tracing::warn!(?error, task = %task_id.0, "reading a background subagent's task row failed; retrying"),
         }
     }
 }
@@ -204,8 +198,7 @@ async fn stopped_status(deps: &TurnDeps, task_id: TaskId) -> RunStatus {
 }
 
 /// One run, from claim to its last write. Every exit drops the `LiveTurnGuard` (the run's delegations die with it).
-async fn execute(deps: &Arc<TurnDeps>, row: RunRow, guard: &mut RunRowGuard) {
-    let task_id = TaskId(row.task_id.unwrap_or_default());
+async fn execute(deps: &Arc<TurnDeps>, row: RunRow, task_id: TaskId, guard: &mut RunRowGuard) {
     let ctx = background_context(&row);
     let _live = match deps.live_turns.register(&ctx.turn_id.0) {
         Ok(g) => g,
@@ -295,12 +288,13 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, guard: &mut RunRowGuard) {
 /// `complete_task` for the run's result with the supervisor's backoffs. `None`: every attempt errored (the row stays running until its
 /// deadline; the sweeper then times it out).
 async fn complete_with_retry(deps: &TurnDeps, profile: &str, run_id: Uuid, content: &Value, is_error: bool) -> Option<CompleteOutcome> {
-    for attempt in 0..=COMPLETE_BACKOFFS.len() {
+    let backoffs = deps.background.agent_backoffs();
+    for attempt in 0..=backoffs.len() {
         match task::complete_task(&deps.pool, "agent", profile, &task::agent_external_id(run_id), content, is_error).await {
             Ok(done) => return Some(done),
             Err(error) => {
                 tracing::warn!(?error, run = %run_id, "storing a background subagent's result failed");
-                if let Some(pause) = COMPLETE_BACKOFFS.get(attempt) {
+                if let Some(pause) = backoffs.get(attempt) {
                     tokio::time::sleep(*pause).await;
                 }
             }

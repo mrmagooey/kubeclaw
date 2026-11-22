@@ -66,6 +66,11 @@ pub struct BackgroundJobs {
     agent_wake: Notify,
     /// Set by the first agent pass of the process, which runs the startup reconcile (Q17).
     agent_started: std::sync::atomic::AtomicBool,
+    /// When this `BackgroundJobs` (one per process) was built: the startup reconcile fails only runs that started BEFORE it, so a run of
+    /// this process (a foreground run started before the first tick, or after a retried reconcile) is never taken for a previous one's.
+    process_started: DateTime<Utc>,
+    /// The pauses between attempts to store a subagent run's result (production: the supervisor's 1 s, 5 s, 15 s).
+    agent_backoffs: Mutex<Vec<Duration>>,
 }
 
 /// Removes the id on EVERY exit of the supervisor, including a panic (unwinding drops locals) and the early return of
@@ -96,6 +101,8 @@ impl BackgroundJobs {
             }),
             agent_wake: Notify::new(),
             agent_started: std::sync::atomic::AtomicBool::new(false),
+            process_started: Utc::now(),
+            agent_backoffs: Mutex::new(FINISH_BACKOFFS.to_vec()),
         }
     }
 
@@ -136,6 +143,20 @@ impl BackgroundJobs {
     /// Completes after `wake_agents` (a stored permit counts).
     pub async fn wake_notified(&self) {
         self.agent_wake.notified().await;
+    }
+
+    pub(crate) fn process_started(&self) -> DateTime<Utc> {
+        self.process_started
+    }
+
+    pub(crate) fn agent_backoffs(&self) -> Vec<Duration> {
+        self.agent_backoffs.lock().unwrap().clone()
+    }
+
+    /// Test hook: the pauses between attempts to store a run's result (empty = one attempt).
+    #[doc(hidden)]
+    pub fn set_agent_backoffs(&self, backoffs: Vec<Duration>) {
+        *self.agent_backoffs.lock().unwrap() = backoffs;
     }
 
     /// `true` exactly once per process: the caller is the first agent pass and runs the startup reconcile.

@@ -233,14 +233,28 @@ pub async fn finish_pending_of_ended_tasks(pool: &PgPool) -> anyhow::Result<Vec<
     .await?)
 }
 
-/// Startup reconcile (Q17): every `running` run belonged to the previous process and can never finish, so it ends
-/// `failed`. `pending` rows are untouched (the agent pass starts them). Returns the rows moved.
-pub async fn fail_running_at_startup(pool: &PgPool) -> anyhow::Result<Vec<RunRow>> {
+/// Startup reconcile (Q17), step 1: the `running` runs that belong to a previous process, i.e. started before `cutoff` (the current
+/// process's start). A run started after it is this process's own and is never touched.
+pub async fn running_started_before(pool: &PgPool, cutoff: DateTime<Utc>) -> anyhow::Result<Vec<RunRow>> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM agent_run WHERE status = 'running' AND started_at < $1 ORDER BY created_at, id"
+    ))
+    .bind(cutoff)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Startup reconcile (Q17), step 2: every `running` run that started before `cutoff` belonged to the previous process and can never
+/// finish, so it ends `failed`. Runs started at or after `cutoff` (this process's own) and `pending` rows are untouched. The caller
+/// completes the tasks of the background ones FIRST (`running_started_before`), so a failed task write leaves the row `running` and the
+/// next pass retries. Returns the rows moved.
+pub async fn fail_running_at_startup(pool: &PgPool, cutoff: DateTime<Utc>) -> anyhow::Result<Vec<RunRow>> {
     Ok(sqlx::query_as(&format!(
         "UPDATE agent_run SET status = 'failed', ended_at = now(), \
             result_preview = 'the coordinator restarted while this run was in progress' \
-         WHERE status = 'running' RETURNING {COLUMNS}"
+         WHERE status = 'running' AND started_at < $1 RETURNING {COLUMNS}"
     ))
+    .bind(cutoff)
     .fetch_all(pool)
     .await?)
 }

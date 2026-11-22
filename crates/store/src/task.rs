@@ -1045,6 +1045,19 @@ pub async fn cancel_task_system(pool: &PgPool, id: TaskId, reason: &'static str)
         == 1)
 }
 
+/// One round trip for a background subagent run's watcher: the task is still `running` and not past its deadline AND the principal is
+/// `active`. A database failure is an `Err`, never `false`.
+pub async fn task_live_and_principal_active(pool: &PgPool, id: TaskId, principal: PrincipalId) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        r#"SELECT EXISTS (SELECT 1 FROM task t JOIN "user" u ON u.id = $2 AND u.status = 'active'
+                          WHERE t.id = $1 AND t.status = 'running' AND t.deadline_at > now())"#,
+    )
+    .bind(id.0)
+    .bind(principal.0)
+    .fetch_one(pool)
+    .await?)
+}
+
 /// Whether the user exists and is `active` (the delivery worker's explicit principal check).
 pub async fn principal_is_active(pool: &PgPool, principal: PrincipalId) -> anyhow::Result<bool> {
     let active: Option<bool> =

@@ -10,6 +10,7 @@
 mod common;
 
 use async_trait::async_trait;
+use futures::StreamExt;
 use common::{grant_both, insert_channel, insert_tool, insert_user, rich_deps, seed_capability_with_uses, seed_service_principal, tool, RecordingSink};
 use kubeclaw_broker::{DelegationClaims, DelegationMode};
 use kubeclaw_coordinator::capability::CallResult;
@@ -51,6 +52,8 @@ enum Script {
     Events(Vec<StreamEvent>),
     /// The model call never returns: the run is held inside it until something drops it.
     Never,
+    /// The model call answers `text` only after the gate is signalled.
+    Gated(Arc<tokio::sync::Notify>, String),
 }
 
 struct Router {
@@ -71,6 +74,10 @@ impl Router {
     /// The run of `task` answers its first request with `first`, then its second request never returns.
     fn run_then_never(self, task: &str, first: Vec<StreamEvent>) -> Self {
         self.runs.lock().unwrap().insert(task.to_string(), VecDeque::from([Script::Events(first), Script::Never]));
+        self
+    }
+    fn run_gated(self, task: &str, gate: Arc<tokio::sync::Notify>, text: &str) -> Self {
+        self.runs.lock().unwrap().insert(task.to_string(), VecDeque::from([Script::Gated(gate, text.to_string())]));
         self
     }
     fn run_never(self, task: &str) -> Self {
@@ -121,6 +128,13 @@ impl LlmProvider for Router {
         match turn.ok_or_else(|| anyhow::anyhow!("Router: no scripted turn for the run of {task:?}"))? {
             Script::Events(events) => Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok).collect::<Vec<_>>()))),
             Script::Never => Ok(Box::pin(futures::stream::pending())),
+            Script::Gated(gate, text) => Ok(Box::pin(
+                futures::stream::once(async move {
+                    gate.notified().await;
+                    Ok(StreamEvent::TextDelta(text))
+                })
+                .chain(futures::stream::iter(vec![Ok(StreamEvent::End { stop_reason: "end_turn".into() })])),
+            )),
         }
     }
     fn supports_images(&self) -> bool {
@@ -752,6 +766,31 @@ async fn restart_fails_running_runs_and_keeps_pending() {
         .await
         .unwrap();
     }
+    // They belong to the PREVIOUS process: they started before this one did. A foreground run started after it is this process's own.
+    sqlx::query("UPDATE agent_run SET started_at = now() - interval '1 hour' WHERE status = 'running'").execute(&w.pool).await.unwrap();
+    let own = Uuid::new_v4();
+    kubeclaw_store::agent_run::insert(
+        &w.pool,
+        &kubeclaw_store::agent_run::NewRun {
+            id: Some(own),
+            profile: "general".into(),
+            mode: "foreground".into(),
+            principal: w.principal.0,
+            conversation_id: conv,
+            channel_instance_id: CHAN.into(),
+            conversation_ref: "thread-1".into(),
+            parent_turn_id: "t2".into(),
+            parent_tool_use_id: "own".into(),
+            task_id: None,
+            status: kubeclaw_store::agent_run::RunStatus::Running,
+            profile_snapshot: json!({}),
+            effective_tools: json!([]),
+            model: None,
+            task_text: "own".into(),
+        },
+    )
+    .await
+    .unwrap();
     // A pending run whose task already ended can never start: the pass closes it.
     let ended = common::create_task_row(&w.pool, w.principal, CHAN, "thread-1", "echo", "gone", Some("quota")).await;
     let dead = Uuid::new_v4();
@@ -783,6 +822,7 @@ async fn restart_fails_running_runs_and_keeps_pending() {
     let by_id = |all: &[Run], id: Uuid| all.iter().find(|r| r.id == id).map(|r| r.status.clone());
     let all = runs(&w.pool).await;
     assert_eq!(by_id(&all, running_run).as_deref(), Some("failed"), "the running background run was failed");
+    assert_eq!(by_id(&all, own).as_deref(), Some("running"), "a run this process started after its own start is not a previous one's");
     let foreground = all.iter().find(|r| r.parent_tool_use_id == "old" && r.task_id.is_none()).unwrap();
     assert_eq!(foreground.status, "failed", "and so was the running foreground run");
     assert_eq!(by_id(&all, dead).as_deref(), Some("cancelled"), "a pending run whose task ended is closed");
@@ -817,4 +857,110 @@ async fn restart_fails_running_runs_and_keeps_pending() {
     .unwrap();
     tick(&w).await;
     assert_eq!(by_id(&runs(&w.pool).await, live).as_deref(), Some("running"), "the second pass does not reconcile again");
+}
+
+#[tokio::test]
+async fn a_failed_task_completion_at_startup_is_recovered_by_the_next_pass() {
+    let w = world(Router::new(vec![text_turn("restart noted")])).await;
+    w.deps.background.set_agent_backoffs(vec![]); // one attempt per pass
+    let conv = ctx(&w).await.conversation.0;
+    let run = Uuid::new_v4();
+    let ext = store_task::agent_external_id(run);
+    let store_task::CreateOutcome::Created(old) = store_task::create_task(
+        &w.pool,
+        &store_task::NewTask {
+            source: "agent",
+            id: Some(run),
+            global_cap: Some(50),
+            capability: "general",
+            external_id: &ext,
+            principal: w.principal,
+            channel_instance: CHAN,
+            conversation_ref: "thread-1",
+            conversation_id: conv,
+            origin_turn_id: "t0",
+            description: "subagent general: old",
+            deadline_seconds: 3600,
+            refuse: None,
+            origin_tool: None,
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("not created")
+    };
+    kubeclaw_store::agent_run::insert(
+        &w.pool,
+        &kubeclaw_store::agent_run::NewRun {
+            id: Some(run),
+            profile: "general".into(),
+            mode: "background".into(),
+            principal: w.principal.0,
+            conversation_id: conv,
+            channel_instance_id: CHAN.into(),
+            conversation_ref: "thread-1".into(),
+            parent_turn_id: "t0".into(),
+            parent_tool_use_id: "old".into(),
+            task_id: Some(old.id.0),
+            status: kubeclaw_store::agent_run::RunStatus::Running,
+            profile_snapshot: json!({}),
+            effective_tools: json!([]),
+            model: None,
+            task_text: "old".into(),
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE agent_run SET started_at = now() - interval '1 hour'").execute(&w.pool).await.unwrap();
+    // Every write that completes a task as failed is refused.
+    sqlx::query("CREATE FUNCTION refuse_failed_task() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected completion fault'; END $$").execute(&w.pool).await.unwrap();
+    sqlx::query("CREATE TRIGGER refuse_failed_task BEFORE UPDATE ON task FOR EACH ROW WHEN (NEW.status = 'failed') EXECUTE FUNCTION refuse_failed_task()").execute(&w.pool).await.unwrap();
+
+    start_runs(&w).await;
+    assert_eq!(the_run(&w.pool).await.status, "running", "the row is NOT failed while its task could not be completed");
+    assert_eq!(task_status(&w.pool, old.id.0).await, "running");
+
+    // The fault clears: the NEXT pass is the first again and finishes the job.
+    sqlx::query("DROP TRIGGER refuse_failed_task ON task").execute(&w.pool).await.unwrap();
+    start_runs(&w).await;
+    assert_eq!(the_run(&w.pool).await.status, "failed");
+    let done = task_row(&w.pool, old.id.0).await;
+    assert_eq!(done.status, store_task::TaskStatus::Failed);
+    assert!(done.result_preview.as_deref().is_some_and(|p| p.contains(RESTART_TEXT)), "{:?}", done.result_preview);
+}
+
+#[tokio::test]
+async fn a_duplicate_in_flight_registration_fails_the_run_and_its_task() {
+    let w = world(Router::new(vec![calls(&[start_call("c1", "go")]), text_turn("started")])).await;
+    turn(&w).await;
+    let task_id = TaskId(the_run(&w.pool).await.task_id.unwrap());
+    let held = w.deps.background.register_agent(task_id).expect("first registration");
+    assert!(w.deps.background.register_agent(task_id).is_none(), "a second registration of the same task is refused");
+    start_runs(&w).await; // the claim finds the task already in flight
+    eventually("the duplicate's run and task end failed", || async { the_run(&w.pool).await.status == "failed" && task_status(&w.pool, task_id.0).await == "failed" }).await;
+    assert!(w.router.run_requests().is_empty(), "the duplicate never ran");
+    drop(held);
+    assert!(w.deps.background.register_agent(task_id).is_some(), "the slot is free again once the holder is gone");
+}
+
+#[tokio::test]
+async fn a_cancel_during_the_final_model_call_discards_the_result() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let router = Router::new(vec![calls(&[start_call("c1", "go")]), text_turn("started"), text_turn("never delivered")]).run_gated("go", gate.clone(), "REPORT");
+    let mut w = world(router).await;
+    // A watcher that polls once an hour cannot see the cancel: only the run's own completion can.
+    Arc::get_mut(&mut w.deps).unwrap().background = Arc::new(BackgroundJobs::new(BackgroundConfig { poll_interval: Duration::from_secs(3600), ..Default::default() }));
+    turn(&w).await;
+    start_runs(&w).await;
+    w.router.wait_run_requests(1).await;
+    let task_id = the_run(&w.pool).await.task_id.unwrap();
+    let out = CancelTaskBuiltin::new(w.pool.clone()).call(&ctx(&w).await, json!({"task_id": task_id.to_string()}), CallMeta { group_size: 1 }).await.unwrap();
+    assert_eq!(out["status"], "cancelled");
+    gate.notify_one(); // the final model call now answers
+    idle(&w).await;
+    assert_eq!(the_run(&w.pool).await.status, "cancelled", "the result was discarded: the row is finished cancelled, not completed");
+    assert_eq!(task_status(&w.pool, task_id).await, "cancelled");
+    let before = w.router.parent_requests().len();
+    assert!(tick(&w).await.is_empty(), "nothing is delivered");
+    assert_eq!(w.router.parent_requests().len(), before);
 }

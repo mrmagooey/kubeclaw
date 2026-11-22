@@ -154,12 +154,21 @@ async fn fail_running_at_startup_leaves_pending() {
     let finished = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Running, None)).await.unwrap();
     agent_run::finish(&w.pool, finished, RunStatus::Completed, &RunCounts::default(), "ok").await.unwrap();
 
-    let failed = agent_run::fail_running_at_startup(&w.pool).await.unwrap();
+    // The cutoff is the current process's start: `running` is this process's own when it started after it.
+    let cutoff = chrono::Utc::now();
+    let own = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Running, None)).await.unwrap();
+    sqlx::query("UPDATE agent_run SET started_at = $2 WHERE id = $1").bind(running).bind(cutoff - chrono::Duration::minutes(5)).execute(&w.pool).await.unwrap();
+    sqlx::query("UPDATE agent_run SET started_at = $2 WHERE id = $1").bind(own).bind(cutoff + chrono::Duration::seconds(5)).execute(&w.pool).await.unwrap();
+
+    let before = agent_run::running_started_before(&w.pool, cutoff).await.unwrap();
+    assert_eq!(before.iter().map(|r| r.id).collect::<Vec<_>>(), vec![running], "only the previous process's run is listed");
+    let failed = agent_run::fail_running_at_startup(&w.pool, cutoff).await.unwrap();
     assert_eq!(failed.iter().map(|r| r.id).collect::<Vec<_>>(), vec![running]);
     assert_eq!(failed[0].status, "failed");
+    assert_eq!(agent_run::get(&w.pool, own).await.unwrap().unwrap().status, "running", "a run started after the cutoff survives");
     assert_eq!(agent_run::get(&w.pool, pending).await.unwrap().unwrap().status, "pending");
     assert_eq!(agent_run::get(&w.pool, finished).await.unwrap().unwrap().status, "completed");
-    assert!(agent_run::fail_running_at_startup(&w.pool).await.unwrap().is_empty(), "idempotent");
+    assert!(agent_run::fail_running_at_startup(&w.pool, cutoff).await.unwrap().is_empty(), "idempotent");
 }
 
 #[tokio::test]
