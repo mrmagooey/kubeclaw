@@ -490,6 +490,7 @@ async fn run_mcp_guards(
         audit_id,
         audit_via,
         call_turn_id: claims.turn_id.as_deref(),
+        agent_run: None,
         skip_capability: skip_capability.as_deref(),
         granted_delegation: &granted,
         turn: None,

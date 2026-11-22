@@ -760,6 +760,11 @@ pub(crate) async fn admit_session(
             if !task_claims_consistent(&task, principal, claims) {
                 return Err(refuse(state, principal, &via, audit_resource, Reason::BadToken).await);
             }
+            if task.source == "agent" {
+                // A subagent run has no service principal and no task delegation: task-mode tokens are NEVER minted for it (its run uses
+                // turn mode through its own registered turn id, spec Q8, Q22 and N7). A token that claims one is forged or stale.
+                return Err(refuse(state, principal, &via, audit_resource, Reason::BadToken).await);
+            }
             if task.source == "job" {
                 // G5c: a job task has no service principal and no epoch; the authority is the row (checked above),
                 // the live tool manifest (re-read by `admit_target`) and the ORIGINAL principal being active.
@@ -925,6 +930,7 @@ pub(crate) async fn admit_target_gated(
             channel: channel.clone(),
             via: Some(via.clone()),
             rationale: None,
+            agent_run: None,
         })
         .await
         .map_err(internal("gateway authorize failed"))?;

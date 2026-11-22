@@ -1,0 +1,296 @@
+//! Subagent runs (docs/specs/2026-11-21-v2-subagents.md section 4.7): one row per `run_agent` / `start_agent`
+//! admission. Every status transition is ONE conditional statement, so no interleaving revives a finished run.
+
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+/// Characters of the result text kept as `result_preview` (the table CHECK is the same bound).
+pub const RESULT_PREVIEW_CHARS: usize = 2000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunStatus {
+    Pending,
+    Running,
+    Completed,
+    MaxIterations,
+    ContextExhausted,
+    TimedOut,
+    Cancelled,
+    Failed,
+}
+
+impl RunStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RunStatus::Pending => "pending",
+            RunStatus::Running => "running",
+            RunStatus::Completed => "completed",
+            RunStatus::MaxIterations => "max_iterations",
+            RunStatus::ContextExhausted => "context_exhausted",
+            RunStatus::TimedOut => "timed_out",
+            RunStatus::Cancelled => "cancelled",
+            RunStatus::Failed => "failed",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "pending" => RunStatus::Pending,
+            "running" => RunStatus::Running,
+            "completed" => RunStatus::Completed,
+            "max_iterations" => RunStatus::MaxIterations,
+            "context_exhausted" => RunStatus::ContextExhausted,
+            "timed_out" => RunStatus::TimedOut,
+            "cancelled" => RunStatus::Cancelled,
+            "failed" => RunStatus::Failed,
+            _ => return None,
+        })
+    }
+    pub fn is_terminal(self) -> bool {
+        !matches!(self, RunStatus::Pending | RunStatus::Running)
+    }
+}
+
+/// A run being admitted.
+#[derive(Debug, Clone)]
+pub struct NewRun {
+    /// `None` = generate one. A background start passes its own so the task's `external_id` (`agent:<id>`) can name it.
+    pub id: Option<Uuid>,
+    pub profile: String,
+    /// `foreground` or `background`.
+    pub mode: String,
+    pub principal: Uuid,
+    pub conversation_id: Uuid,
+    pub channel_instance_id: String,
+    pub conversation_ref: String,
+    pub parent_turn_id: String,
+    pub parent_tool_use_id: String,
+    pub task_id: Option<Uuid>,
+    /// `Running` (foreground) or `Pending` (background); anything terminal is refused.
+    pub status: RunStatus,
+    pub profile_snapshot: Value,
+    pub effective_tools: Value,
+    pub model: Option<String>,
+    pub task_text: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunCounts {
+    pub iterations: i32,
+    pub tool_calls: i32,
+    pub model_calls: i32,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct RunRow {
+    pub id: Uuid,
+    pub profile: String,
+    pub mode: String,
+    pub principal: Uuid,
+    pub conversation_id: Uuid,
+    pub channel_instance_id: String,
+    pub conversation_ref: String,
+    pub parent_turn_id: String,
+    pub parent_tool_use_id: String,
+    pub task_id: Option<Uuid>,
+    pub status: String,
+    pub profile_snapshot: Value,
+    pub effective_tools: Value,
+    pub model: Option<String>,
+    pub task_text: String,
+    pub iterations: i32,
+    pub tool_calls: i32,
+    pub model_calls: i32,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub result_preview: String,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
+impl RunRow {
+    pub fn status(&self) -> Option<RunStatus> {
+        RunStatus::parse(&self.status)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RunFilter {
+    pub principal: Option<Uuid>,
+    pub status: Option<RunStatus>,
+    pub profile: Option<String>,
+    pub conversation_id: Option<Uuid>,
+}
+
+const COLUMNS: &str = "id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
+     parent_turn_id, parent_tool_use_id, task_id, status, profile_snapshot, effective_tools, model, task_text, \
+     iterations, tool_calls, model_calls, input_tokens, output_tokens, result_preview, created_at, started_at, ended_at";
+
+/// Inserts the run and returns its id. A `Running` row gets `started_at = now()`; a `Pending` one gets it from
+/// `claim_pending`.
+pub async fn insert(pool: &PgPool, r: &NewRun) -> anyhow::Result<Uuid> {
+    anyhow::ensure!(
+        matches!(r.status, RunStatus::Pending | RunStatus::Running),
+        "a new agent run starts pending or running, not {}",
+        r.status.as_str()
+    );
+    anyhow::ensure!(
+        r.status != RunStatus::Pending || r.task_id.is_some(),
+        "a pending agent run needs a task_id: without one it can never be claimed"
+    );
+    let id = r.id.unwrap_or_else(Uuid::new_v4);
+    sqlx::query(
+        "INSERT INTO agent_run (id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
+            parent_turn_id, parent_tool_use_id, task_id, status, profile_snapshot, effective_tools, model, task_text, \
+            started_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
+                 CASE WHEN $11 = 'running' THEN now() END)",
+    )
+    .bind(id)
+    .bind(&r.profile)
+    .bind(&r.mode)
+    .bind(r.principal)
+    .bind(r.conversation_id)
+    .bind(&r.channel_instance_id)
+    .bind(&r.conversation_ref)
+    .bind(&r.parent_turn_id)
+    .bind(&r.parent_tool_use_id)
+    .bind(r.task_id)
+    .bind(r.status.as_str())
+    .bind(&r.profile_snapshot)
+    .bind(&r.effective_tools)
+    .bind(&r.model)
+    .bind(&r.task_text)
+    .execute(pool)
+    .await?;
+    Ok(id)
+}
+
+/// Claims up to `limit` pending runs whose task is still `running`, moving each `pending` -> `running` in one
+/// statement (`FOR UPDATE SKIP LOCKED`, so concurrent claimers never get the same row). Oldest first.
+pub async fn claim_pending(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<RunRow>> {
+    Ok(sqlx::query_as(&format!(
+        "WITH picked AS MATERIALIZED ( \
+             SELECT r.id FROM agent_run r JOIN task t ON t.id = r.task_id \
+             WHERE r.status = 'pending' AND t.status = 'running' \
+             ORDER BY r.created_at, r.id LIMIT $1 FOR UPDATE OF r SKIP LOCKED) \
+         UPDATE agent_run SET status = 'running', started_at = now() \
+         WHERE id IN (SELECT id FROM picked) AND status = 'pending' \
+         RETURNING {COLUMNS}"
+    ))
+    .bind(limit)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Ends the run, only from `pending` or `running`. `status` must be terminal. `result_preview` is cut to
+/// [`RESULT_PREVIEW_CHARS`] characters. Returns whether this call moved the row.
+pub async fn finish(
+    pool: &PgPool,
+    id: Uuid,
+    status: RunStatus,
+    counts: &RunCounts,
+    result_preview: &str,
+) -> anyhow::Result<bool> {
+    anyhow::ensure!(status.is_terminal(), "finish needs a terminal status, not {}", status.as_str());
+    let preview: String = result_preview.chars().take(RESULT_PREVIEW_CHARS).filter(|c| *c != '\0').collect();
+    Ok(sqlx::query(
+        "UPDATE agent_run SET status = $2, iterations = $3, tool_calls = $4, model_calls = $5, input_tokens = $6, \
+            output_tokens = $7, result_preview = $8, ended_at = now() \
+         WHERE id = $1 AND status IN ('pending', 'running')",
+    )
+    .bind(id)
+    .bind(status.as_str())
+    .bind(counts.iterations)
+    .bind(counts.tool_calls)
+    .bind(counts.model_calls)
+    .bind(counts.input_tokens)
+    .bind(counts.output_tokens)
+    .bind(preview)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
+/// R3 and the Task-2 deferred note 8: a `pending` run whose task is no longer running (cancelled, timed out, or erased) can never be
+/// claimed. It ends `timed_out` when its task did, else `cancelled`. Returns the rows moved. The agent pass calls it before every claim.
+pub async fn finish_pending_of_ended_tasks(pool: &PgPool) -> anyhow::Result<Vec<RunRow>> {
+    Ok(sqlx::query_as(
+        "UPDATE agent_run r SET status = CASE WHEN t.status = 'timed_out' THEN 'timed_out' ELSE 'cancelled' END, ended_at = now(), \
+            result_preview = 'the task ended before the run started' \
+         FROM agent_run a LEFT JOIN task t ON t.id = a.task_id \
+         WHERE r.id = a.id AND r.status = 'pending' AND (t.id IS NULL OR t.status <> 'running') \
+         RETURNING r.id, r.profile, r.mode, r.principal, r.conversation_id, r.channel_instance_id, r.conversation_ref, \
+            r.parent_turn_id, r.parent_tool_use_id, r.task_id, r.status, r.profile_snapshot, r.effective_tools, r.model, r.task_text, \
+            r.iterations, r.tool_calls, r.model_calls, r.input_tokens, r.output_tokens, r.result_preview, r.created_at, r.started_at, r.ended_at",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Startup reconcile (Q17), step 1: the `running` runs that belong to a previous process, i.e. started before `cutoff` (the current
+/// process's start). A run started after it is this process's own and is never touched.
+pub async fn running_started_before(pool: &PgPool, cutoff: DateTime<Utc>) -> anyhow::Result<Vec<RunRow>> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM agent_run WHERE status = 'running' AND started_at < $1 ORDER BY created_at, id"
+    ))
+    .bind(cutoff)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Startup reconcile (Q17), step 2: every `running` run that started before `cutoff` belonged to the previous process and can never
+/// finish, so it ends `failed`. Runs started at or after `cutoff` (this process's own) and `pending` rows are untouched. The caller
+/// completes the tasks of the background ones FIRST (`running_started_before`), so a failed task write leaves the row `running` and the
+/// next pass retries. Returns the rows moved.
+pub async fn fail_running_at_startup(pool: &PgPool, cutoff: DateTime<Utc>) -> anyhow::Result<Vec<RunRow>> {
+    Ok(sqlx::query_as(&format!(
+        "UPDATE agent_run SET status = 'failed', ended_at = now(), \
+            result_preview = 'the coordinator restarted while this run was in progress' \
+         WHERE status = 'running' AND started_at < $1 RETURNING {COLUMNS}"
+    ))
+    .bind(cutoff)
+    .fetch_all(pool)
+    .await?)
+}
+
+pub async fn get(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<RunRow>> {
+    Ok(sqlx::query_as(&format!("SELECT {COLUMNS} FROM agent_run WHERE id = $1"))
+        .bind(id)
+        .fetch_optional(pool)
+        .await?)
+}
+
+/// One keyset page, newest first (`created_at DESC, id DESC`): rows strictly older than `after` in that order, at
+/// most `limit` of them (callers ask for one extra to learn whether more remain).
+pub async fn list_page(
+    pool: &PgPool,
+    filter: &RunFilter,
+    after: Option<(DateTime<Utc>, Uuid)>,
+    limit: i64,
+) -> anyhow::Result<Vec<RunRow>> {
+    let (after_ts, after_id) = after.unzip();
+    Ok(sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM agent_run \
+         WHERE ($1::uuid IS NULL OR principal = $1) \
+           AND ($2::text IS NULL OR status = $2) \
+           AND ($3::text IS NULL OR profile = $3) \
+           AND ($4::uuid IS NULL OR conversation_id = $4) \
+           AND ($5::timestamptz IS NULL OR (created_at, id) < ($5, $6)) \
+         ORDER BY created_at DESC, id DESC LIMIT $7"
+    ))
+    .bind(filter.principal)
+    .bind(filter.status.map(RunStatus::as_str))
+    .bind(&filter.profile)
+    .bind(filter.conversation_id)
+    .bind(after_ts)
+    .bind(after_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?)
+}

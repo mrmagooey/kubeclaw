@@ -881,6 +881,7 @@ async fn run_server_inner(
         sink.clone(),
         std::time::Duration::from_secs(config.hook_notice_tick_secs),
     );
+    let coordinator_model = std::env::var("KUBECLAW_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
     let deps = Arc::new(TurnDeps {
         services: service_ctx.clone(),
         background: Arc::new(BackgroundJobs::new(config.background.clone())),
@@ -894,7 +895,7 @@ async fn run_server_inner(
         keyring: Some(keyring.clone()),
         capability_token_ttl: CAPABILITY_TOKEN_TTL,
         identity_token_max_bytes: config.gateway.identity_token_max_bytes,
-        model: std::env::var("KUBECLAW_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string()),
+        model: coordinator_model.clone(),
         default_system_prompt,
         context_window_tokens,
         max_output_tokens,
@@ -1049,6 +1050,11 @@ async fn run_server_inner(
             keyring.clone(),
             turn_control.clone(),
             channel_verifiers,
+            kubeclaw_coordinator::admin::AgentLimits {
+                coordinator_model: coordinator_model.clone(),
+                allowed_models: config.gateway.allowed_models.clone(),
+                max_output_tokens,
+            },
         )
         .with_background_max_seconds(config.background.max_deadline_seconds)
         .with_tool_scratch_max_mib(config.background.scratch_max_mib)

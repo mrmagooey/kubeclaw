@@ -31,6 +31,29 @@ fn the_binary_wires_turn_tool_concurrency() {
     assert!(!config.tool_rationale);
     assert!(!TurnControl::from_config(&config).tool_rationale(), "from_config carries tool_rationale=false");
     std::env::remove_var("KUBECLAW_TOOL_RATIONALE");
+    // the subagent limits: NON-default values, so a forgotten `.with_agent_run_limits(..)` cannot pass by coincidence
+    std::env::set_var("KUBECLAW_AGENT_MAX_PER_TURN", "3");
+    std::env::set_var("KUBECLAW_AGENT_MAX_DEADLINE_SECONDS", "600");
+    std::env::set_var("KUBECLAW_AGENT_MAX_BACKGROUND", "7");
+    std::env::set_var("KUBECLAW_GATEWAY_ALLOWED_MODELS", "m1");
+    let config = CoordinatorConfig::from_env().unwrap();
+    let wired = TurnControl::from_config(&config);
+    let limits = wired.agent_run_limits();
+    assert_eq!(
+        (limits.max_per_turn, limits.max_deadline_seconds, limits.max_background, limits.allowed_models.clone()),
+        (3, 600, 7, vec!["m1".to_string()]),
+        "from_config carries the subagent limits"
+    );
+    for v in ["KUBECLAW_AGENT_MAX_PER_TURN", "KUBECLAW_AGENT_MAX_DEADLINE_SECONDS", "KUBECLAW_AGENT_MAX_BACKGROUND", "KUBECLAW_GATEWAY_ALLOWED_MODELS"] {
+        std::env::remove_var(v);
+    }
+    let config = CoordinatorConfig::from_env().unwrap();
+    let defaults = TurnControl::from_config(&config);
+    assert_eq!(
+        (defaults.agent_run_limits().max_per_turn, defaults.agent_run_limits().max_deadline_seconds, defaults.agent_run_limits().max_background),
+        (8, 3600, 50),
+        "positive control: the defaults"
+    );
     // positive control: the default when the variable is unset
     std::env::remove_var("KUBECLAW_TURN_TOOL_CONCURRENCY");
     std::env::remove_var("KUBECLAW_APPROVAL_MAX_ARGS_BYTES");

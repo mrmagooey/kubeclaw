@@ -49,11 +49,10 @@ pub fn parse_task_meta(meta: &Value) -> Result<Option<TaskMeta>, MetaError> {
         .filter(|s| kubeclaw_store::task::valid_external_id(s))
         .ok_or(MetaError::ExternalId)?
         .to_string();
-    // D4: `job:<uuid>` is the job key space. The key is lowercased by the application, so fold the same way here.
-    if external_id
-        .to_ascii_lowercase()
-        .starts_with(kubeclaw_store::task::JOB_KEY_PREFIX)
-    {
+    // D4: `job:<uuid>` is the job key space, and `agent:<uuid>` (spec Q22) the subagent run's. The key is lowercased by the
+    // application, so fold the same way here.
+    let folded = external_id.to_ascii_lowercase();
+    if folded.starts_with(kubeclaw_store::task::JOB_KEY_PREFIX) || folded.starts_with(kubeclaw_store::task::AGENT_KEY_PREFIX) {
         return Err(MetaError::ReservedPrefix);
     }
     // `self` is the Job-side route segment (POST /v1/tasks/self/...): a capability task with that id could never report progress.
@@ -134,6 +133,10 @@ mod tests {
             "Job:x",
             "jOb:0b0f6a52-1111-4222-8333-444455556666",
             "job:",
+            "agent:abc",
+            "AGENT:abc",
+            "Agent:0b0f6a52-1111-4222-8333-444455556666",
+            "agent:",
         ] {
             assert_eq!(
                 parse_task_meta(&meta(json!(bad), json!(60), json!("d"))),
@@ -143,7 +146,7 @@ mod tests {
         }
         // Positive controls: near misses stay legal tasks.
         for ok in [
-            "jobs:abc", "job-1", "xjob:1", "jo:b", "job", "jobb:1", "1job:x",
+            "jobs:abc", "job-1", "xjob:1", "jo:b", "job", "jobb:1", "1job:x", "agents:x", "agent-1", "xagent:1", "agent",
         ] {
             assert!(
                 parse_task_meta(&meta(json!(ok), json!(60), json!("d")))

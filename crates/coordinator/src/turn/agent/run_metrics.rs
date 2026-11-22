@@ -1,0 +1,78 @@
+//! Subagent run metrics (docs/specs/2026-11-21-v2-subagents.md Q18). No metrics registry exists in this codebase (see the precedent of
+//! `OUTPUT_LIMIT_TRUNCATIONS`), so these are process-global counters with their reserved exposition names, plus `render` for the day an
+//! endpoint serves them:
+//!
+//! - `kubeclaw_agent_runs_total{profile,mode,status}`
+//! - `kubeclaw_agent_run_seconds` (a `_sum` and a `_count`)
+//! - `kubeclaw_agent_tokens_total{direction}` (`input` and `output`)
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+static RUNS: Mutex<BTreeMap<(String, &'static str, &'static str), u64>> = Mutex::new(BTreeMap::new());
+static SECONDS_MILLIS: AtomicU64 = AtomicU64::new(0);
+static SECONDS_COUNT: AtomicU64 = AtomicU64::new(0);
+static TOKENS_INPUT: AtomicU64 = AtomicU64::new(0);
+static TOKENS_OUTPUT: AtomicU64 = AtomicU64::new(0);
+
+/// One finished run. `profile` is operator-defined (at most 20 profiles, capability-name charset), so the label set stays small.
+pub(crate) fn record_run(profile: &str, mode: &'static str, status: &'static str, millis: u64, input_tokens: i64, output_tokens: i64) {
+    *RUNS.lock().unwrap_or_else(|p| p.into_inner()).entry((profile.to_string(), mode, status)).or_insert(0) += 1;
+    SECONDS_MILLIS.fetch_add(millis, Ordering::Relaxed);
+    SECONDS_COUNT.fetch_add(1, Ordering::Relaxed);
+    TOKENS_INPUT.fetch_add(u64::try_from(input_tokens).unwrap_or(0), Ordering::Relaxed);
+    TOKENS_OUTPUT.fetch_add(u64::try_from(output_tokens).unwrap_or(0), Ordering::Relaxed);
+}
+
+/// `kubeclaw_agent_runs_total` for one label set.
+pub fn runs_total(profile: &str, mode: &str, status: &str) -> u64 {
+    RUNS.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .filter(|((p, m, s), _)| p == profile && *m == mode && *s == status)
+        .map(|(_, n)| *n)
+        .sum()
+}
+
+/// `kubeclaw_agent_tokens_total{direction="input"|"output"}`.
+pub fn tokens_total(direction: &str) -> u64 {
+    match direction {
+        "input" => TOKENS_INPUT.load(Ordering::Relaxed),
+        "output" => TOKENS_OUTPUT.load(Ordering::Relaxed),
+        _ => 0,
+    }
+}
+
+/// The Prometheus text exposition of the three metrics.
+pub fn render() -> String {
+    let mut out = String::from("# TYPE kubeclaw_agent_runs_total counter\n");
+    for ((profile, mode, status), n) in RUNS.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+        out.push_str(&format!("kubeclaw_agent_runs_total{{profile=\"{profile}\",mode=\"{mode}\",status=\"{status}\"}} {n}\n"));
+    }
+    out.push_str("# TYPE kubeclaw_agent_run_seconds summary\n");
+    out.push_str(&format!("kubeclaw_agent_run_seconds_sum {}\n", SECONDS_MILLIS.load(Ordering::Relaxed) as f64 / 1000.0));
+    out.push_str(&format!("kubeclaw_agent_run_seconds_count {}\n", SECONDS_COUNT.load(Ordering::Relaxed)));
+    out.push_str("# TYPE kubeclaw_agent_tokens_total counter\n");
+    out.push_str(&format!("kubeclaw_agent_tokens_total{{direction=\"input\"}} {}\n", TOKENS_INPUT.load(Ordering::Relaxed)));
+    out.push_str(&format!("kubeclaw_agent_tokens_total{{direction=\"output\"}} {}\n", TOKENS_OUTPUT.load(Ordering::Relaxed)));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_recorded_run_shows_up_in_the_exposition() {
+        record_run("metrics_unit", "foreground", "completed", 1500, 10, 4);
+        record_run("metrics_unit", "foreground", "completed", 500, 1, 1);
+        assert_eq!(runs_total("metrics_unit", "foreground", "completed"), 2);
+        assert_eq!(runs_total("metrics_unit", "foreground", "failed"), 0);
+        let text = render();
+        assert!(text.contains("kubeclaw_agent_runs_total{profile=\"metrics_unit\",mode=\"foreground\",status=\"completed\"} 2"), "{text}");
+        assert!(text.contains("kubeclaw_agent_run_seconds_sum"), "{text}");
+        assert!(text.contains("kubeclaw_agent_tokens_total{direction=\"input\"}"), "{text}");
+        assert!(tokens_total("input") >= 11 && tokens_total("output") >= 5);
+    }
+}

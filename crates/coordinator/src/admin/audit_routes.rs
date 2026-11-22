@@ -56,6 +56,8 @@ pub(crate) struct AuditRowResponse {
     via: Option<String>,
     /// The model's stated reason for a tool call (untrusted text; null when none was given).
     rationale: Option<String>,
+    /// The subagent run the row was written inside (null for every other row).
+    agent_run_id: Option<String>,
     created_at: String,
 }
 
@@ -72,6 +74,7 @@ impl From<audit::AuditRow> for AuditRowResponse {
             turn_id: row.turn_id,
             via: row.via,
             rationale: row.rationale,
+            agent_run_id: row.agent_run_id.map(|r| r.to_string()),
             created_at: row.created_at.to_rfc3339(),
         }
     }

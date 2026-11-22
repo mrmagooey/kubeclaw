@@ -29,6 +29,7 @@ async fn spawn_admin(
             KeyRing::generate("k1"),
             turns,
             kubeclaw_coordinator::admin::ChannelVerifiers::all_for_tests(),
+            kubeclaw_coordinator::admin::AgentLimits::default_for_tests(),
         )
         .with_conversation_busy_wait(busy),
     );

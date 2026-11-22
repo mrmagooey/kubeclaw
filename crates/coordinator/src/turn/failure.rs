@@ -17,11 +17,15 @@ pub enum FailureCode {
     CredentialRequired,
     InvalidCall,
     InternalError,
+    /// A subagent run ended `failed` or `cancelled` (docs/specs/2026-11-21-v2-subagents.md 4.6).
+    AgentFailed,
+    /// A subagent run ended `timed_out`.
+    AgentTimedOut,
     MoreFailures,
 }
 
 impl FailureCode {
-    pub const ALL: [FailureCode; 13] = [
+    pub const ALL: [FailureCode; 15] = [
         FailureCode::ToolError,
         FailureCode::ToolTimedOut,
         FailureCode::ToolResourceLimit,
@@ -34,6 +38,8 @@ impl FailureCode {
         FailureCode::CredentialRequired,
         FailureCode::InvalidCall,
         FailureCode::InternalError,
+        FailureCode::AgentFailed,
+        FailureCode::AgentTimedOut,
         FailureCode::MoreFailures,
     ];
 
@@ -52,6 +58,8 @@ impl FailureCode {
             FailureCode::CredentialRequired => "credential_required",
             FailureCode::InvalidCall => "invalid_call",
             FailureCode::InternalError => "internal_error",
+            FailureCode::AgentFailed => "agent_failed",
+            FailureCode::AgentTimedOut => "agent_timed_out",
             FailureCode::MoreFailures => "more_failures",
         }
     }
@@ -71,6 +79,8 @@ impl FailureCode {
             FailureCode::CredentialRequired => "a credential is needed for this tool",
             FailureCode::InvalidCall => "the tool call was not valid",
             FailureCode::InternalError => "the tool call failed unexpectedly",
+            FailureCode::AgentFailed => "the subagent did not finish its task",
+            FailureCode::AgentTimedOut => "the subagent did not finish in time",
             FailureCode::MoreFailures => "further tool calls failed",
         }
     }
@@ -216,7 +226,7 @@ pub fn from_background_start(result: &serde_json::Value) -> Option<FailureCode> 
 mod tests {
     use super::*;
 
-    const TABLE: [(FailureCode, &str, &str); 13] = [
+    const TABLE: [(FailureCode, &str, &str); 15] = [
         (FailureCode::ToolError, "tool_error", "the tool reported an error"),
         (FailureCode::ToolTimedOut, "tool_timed_out", "the tool did not finish in time"),
         (FailureCode::ToolResourceLimit, "tool_resource_limit", "the tool was stopped for exceeding a resource limit"),
@@ -229,18 +239,20 @@ mod tests {
         (FailureCode::CredentialRequired, "credential_required", "a credential is needed for this tool"),
         (FailureCode::InvalidCall, "invalid_call", "the tool call was not valid"),
         (FailureCode::InternalError, "internal_error", "the tool call failed unexpectedly"),
+        (FailureCode::AgentFailed, "agent_failed", "the subagent did not finish its task"),
+        (FailureCode::AgentTimedOut, "agent_timed_out", "the subagent did not finish in time"),
         (FailureCode::MoreFailures, "more_failures", "further tool calls failed"),
     ];
 
     #[test]
-    fn the_thirteen_codes_and_their_fixed_messages_are_pinned() {
-        assert_eq!(FailureCode::ALL.len(), 13);
+    fn the_fifteen_codes_and_their_fixed_messages_are_pinned() {
+        assert_eq!(FailureCode::ALL.len(), 15);
         for (code, wire, message) in TABLE {
             assert_eq!((code.code(), code.message()), (wire, message), "{code:?}");
             assert!(FailureCode::ALL.contains(&code), "{code:?} is in ALL");
         }
         let distinct: std::collections::HashSet<_> = FailureCode::ALL.iter().map(|c| c.code()).collect();
-        assert_eq!(distinct.len(), 13, "no two codes share a string");
+        assert_eq!(distinct.len(), 15, "no two codes share a string");
     }
 
     #[test]

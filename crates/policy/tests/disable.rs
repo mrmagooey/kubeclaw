@@ -83,6 +83,7 @@ async fn authorize_denies_a_disabled_principal_and_allows_again_once_reenabled()
         channel: None,
         via: None,
         rationale: None,
+        agent_run: None,
     };
 
     // Positive control: active and granted, allowed.
@@ -138,6 +139,7 @@ async fn authorize_denies_a_principal_with_no_user_row_at_all() {
             channel: None,
             via: None,
             rationale: None,
+            agent_run: None,
         })
         .await
         .expect("authorize");

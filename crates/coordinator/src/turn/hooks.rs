@@ -12,7 +12,7 @@
 //! empty audio message is worse than an error" -- and `on_turn_post` is additive, so a broken one fails open (`row_policy`).
 
 use super::rich::is_format_char;
-use super::tools::{authorize_capability, authorize_capability_for};
+use super::tools::{authorize_capability, authorize_capability_in_run};
 use super::{TurnContext, TurnDeps, TurnKind};
 use crate::blob::{attachment_kind, AttachmentKind};
 use crate::capability::health::Source;
@@ -1127,7 +1127,7 @@ pub fn combine_reply_for(records: &[HookRecord], has_rich: bool) -> (ReplyVerdic
 /// verdict (spec 8).
 pub(super) async fn write_guard_audits(deps: &TurnDeps, ctx: &TurnContext, audits: &[GuardAudit]) {
     let (audit_id, audit_via) = turn_audit_keys(ctx);
-    write_guard_audits_to(&deps.pool, ctx.principal, &audit_id, &audit_via, audits).await;
+    write_guard_audits_in_run(&deps.pool, ctx.principal, &audit_id, &audit_via, ctx.agent_run(), audits).await;
 }
 
 /// The `(audit_id, via)` a turn's guard rows carry: the one source for the wrapper's audit writes and `GuardSubject`.
@@ -1144,9 +1144,29 @@ pub async fn write_guard_audits_to(
     via: &str,
     audits: &[GuardAudit],
 ) {
+    write_guard_audits_in_run(pool, principal, audit_id, via, None, audits).await;
+}
+
+/// `write_guard_audits_to` with the subagent run the guarded call belongs to (lineage only, Q20).
+pub async fn write_guard_audits_in_run(
+    pool: &sqlx::PgPool,
+    principal: kubeclaw_store::PrincipalId,
+    audit_id: &str,
+    via: &str,
+    agent_run: Option<uuid::Uuid>,
+    audits: &[GuardAudit],
+) {
     for a in audits {
-        if let Err(e) =
-            kubeclaw_store::audit::insert_guard_audit(pool, principal.0, &a.capability, a.reason.as_str(), audit_id, via).await
+        if let Err(e) = kubeclaw_store::audit::insert_guard_audit_in_run(
+            pool,
+            principal.0,
+            &a.capability,
+            a.reason.as_str(),
+            audit_id,
+            via,
+            agent_run,
+        )
+        .await
         {
             tracing::error!(
                 error = ?e, turn_id = %audit_id, capability = %a.capability, reason = a.reason.as_str(),
@@ -1198,6 +1218,9 @@ pub(crate) struct GuardSubject<'a> {
     pub audit_via: String,
     /// The `kubeclaw/turn_id` the guard call's `CallContext` carries.
     pub call_turn_id: Option<&'a str>,
+    /// The subagent run the guarded call belongs to: lineage on the guard's authorization rows and `kubeclaw/agent_run_id` on its
+    /// call (Q14, Q20). `None` on the `/mcp` gateway and in every ordinary turn.
+    pub agent_run: Option<uuid::Uuid>,
     /// A capability whose hook rows are skipped (the caller's own guard on `/mcp`); `None` on the turn path.
     pub skip_capability: Option<&'a str>,
     /// The delegation of a `granted` row (turn path: `turn_delegation`; `/mcp`: the child user-mode delegation).
@@ -1495,7 +1518,7 @@ pub(crate) async fn run_gateway_tool_call_hooks(
     )
     .await?;
     let (outcome, audits) = combine_tool_call(&records, &|_| Ok(()));
-    write_guard_audits_to(env.pool, subject.principal, &subject.audit_id, &subject.audit_via, &audits).await;
+    write_guard_audits_in_run(env.pool, subject.principal, &subject.audit_id, &subject.audit_via, subject.agent_run, &audits).await;
     Ok(outcome)
 }
 
@@ -1876,11 +1899,13 @@ impl std::fmt::Debug for Planned {
 fn row_call_context(
     turn_id: Option<&str>,
     tool_use_id: Option<&str>,
+    agent_run: Option<uuid::Uuid>,
     creds: Option<&super::CapabilityUserCredentials>,
 ) -> CallContext {
     CallContext {
         turn_id: turn_id.map(str::to_string),
         tool_use_id: tool_use_id.map(str::to_string),
+        agent_run_id: agent_run.map(|r| r.to_string()),
         user_services: creds.map(|u| u.services.clone()).unwrap_or_default(),
         ..Default::default()
     }
@@ -1965,6 +1990,7 @@ async fn run_phase(
         audit_id,
         audit_via,
         call_turn_id: Some(&ctx.turn_id.0),
+        agent_run: ctx.agent_run(),
         skip_capability: None,
         granted_delegation: &granted,
         turn: Some((deps, ctx)),
@@ -2090,11 +2116,11 @@ async fn run_phase_in(
                     authz
                         .decide(
                             &row.name,
-                            authorize_capability_for(env.policy, subject.principal, subject.channel_instance, &row.name),
+                            authorize_capability_in_run(env.policy, subject.principal, subject.channel_instance, &row.name, subject.agent_run),
                         )
                         .await
                 }
-                _ => authorize_capability_for(env.policy, subject.principal, subject.channel_instance, &row.name).await,
+                _ => authorize_capability_in_run(env.policy, subject.principal, subject.channel_instance, &row.name, subject.agent_run).await,
             }
         })
         .await?;
@@ -2244,6 +2270,7 @@ async fn run_phase_in(
         let call_ctx = row_call_context(
             subject.call_turn_id,
             tool_use_id.as_deref(),
+            subject.agent_run,
             p.user_creds.as_ref(),
         );
         async move {
@@ -2524,6 +2551,7 @@ mod tests {
         assert_eq!(TurnKind::Inbound.as_str(), "inbound");
         assert_eq!(TurnKind::Scheduled.as_str(), "scheduled");
         assert_eq!(TurnKind::TaskResult.as_str(), "task_result");
+        assert_eq!(TurnKind::AgentRun { run: uuid::Uuid::nil() }.as_str(), "agent_run");
     }
 
     /// Review focus 1: the shared `args` never gains `text` through one row, and a row that did not opt in never gets it.
@@ -4058,6 +4086,7 @@ mod tests {
             (ToolResultSource::Registry, TurnKind::Scheduled),
             (ToolResultSource::Capability, TurnKind::Inbound),
             (ToolResultSource::Task, TurnKind::TaskResult),
+            (ToolResultSource::Builtin, TurnKind::AgentRun { run: uuid::Uuid::nil() }),
         ] {
             let call = ToolResultCall {
                 tool: "echo__echo",
@@ -4700,13 +4729,13 @@ mod tests {
                 "http://broker/s/1".to_string(),
             )]),
         );
-        let call_ctx = row_call_context(Some("turn-1"), None, Some(&creds));
+        let call_ctx = row_call_context(Some("turn-1"), None, None, Some(&creds));
         assert_eq!(call_ctx.user_services.len(), 1);
         for shown in [format!("{call_ctx:?}"), format!("{call_ctx:#?}")] {
             assert!(!shown.contains("SECRET"), "{shown}");
             assert!(shown.contains("http://broker/s/1"), "{shown}");
         }
-        assert!(row_call_context(Some("turn-1"), None, None)
+        assert!(row_call_context(Some("turn-1"), None, None, None)
             .user_services
             .is_empty());
     }
@@ -5102,7 +5131,7 @@ mod tests {
         );
         kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnToolCallArgs, &cap).unwrap();
         for (source, name) in [(ToolCallSource::Builtin, "builtin"), (ToolCallSource::Registry, "registry")] {
-            for kind in [TurnKind::Inbound, TurnKind::Scheduled, TurnKind::TaskResult] {
+            for kind in [TurnKind::Inbound, TurnKind::Scheduled, TurnKind::TaskResult, TurnKind::AgentRun { run: uuid::Uuid::nil() }] {
                 let p = mk(source, None, None, kind);
                 assert_eq!((p["source"].as_str(), p.get("capability"), p.get("raw_tool")), (Some(name), None, None));
                 kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnToolCallArgs, &p).unwrap();

@@ -525,6 +525,8 @@ notice survives an adapter restart. An older coordinator sends none; an older ad
 | `credential_required` | a credential is needed for this tool | the call needs a credential the user has not provided or that is not available to them |
 | `invalid_call` | the tool call was not valid | the arguments did not satisfy the schema, the tool does not exist, the arguments named an unknown service, the arguments could not be reviewed, or the call was to the inert task-result marker tool |
 | `internal_error` | the tool call failed unexpectedly | a platform fault: a delegation or identity token could not be minted, the keyring is missing, an approval audit row could not be written, a background task could not be started for an internal reason, or a built-in tool returned an error it did not mark as user-facing |
+| `agent_failed` | the subagent did not finish its task | a `kubeclaw/run_agent` subagent run ended `failed` (a model or tool failure inside the run) or `cancelled` |
+| `agent_timed_out` | the subagent did not finish in time | a `kubeclaw/run_agent` subagent run outlived its profile's `timeout_seconds` |
 | `more_failures` | further tool calls failed | more than 31 calls failed; this entry stands for the rest |
 
 What this is not. The carrier is the End, not a live per-tool frame: the original proposal in `docs/scenario-gaps.md` was a

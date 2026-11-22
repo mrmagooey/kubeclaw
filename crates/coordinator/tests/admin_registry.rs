@@ -171,6 +171,7 @@ async fn spawn_admin_server(pool: PgPool, catalog: Catalog) -> std::net::SocketA
         KeyRing::generate("k1"),
         Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
         kubeclaw_coordinator::admin::ChannelVerifiers::all_for_tests(),
+        kubeclaw_coordinator::admin::AgentLimits::default_for_tests(),
     ));
     let app = admin_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2546,6 +2547,7 @@ async fn spawn_admin_server_with_ceiling(
             KeyRing::generate("k1"),
             Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
             kubeclaw_coordinator::admin::ChannelVerifiers::all_for_tests(),
+            kubeclaw_coordinator::admin::AgentLimits::default_for_tests(),
         )
         .with_background_max_seconds(ceiling),
     );
@@ -2657,6 +2659,7 @@ async fn spawn_admin_server_with_scratch_ceiling(
             KeyRing::generate("k1"),
             Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
             kubeclaw_coordinator::admin::ChannelVerifiers::all_for_tests(),
+            kubeclaw_coordinator::admin::AgentLimits::default_for_tests(),
         )
         .with_tool_scratch_max_mib(ceiling)
         .with_tool_shm_max_mib(shm_ceiling),
@@ -2873,6 +2876,7 @@ async fn spawn_admin_server_with_profiles(
             KeyRing::generate("k1"),
             Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
             kubeclaw_coordinator::admin::ChannelVerifiers::all_for_tests(),
+            kubeclaw_coordinator::admin::AgentLimits::default_for_tests(),
         )
         .with_egress_profiles(Arc::new(kubeclaw_coordinator::egress::EgressProfiles::parse(profiles).unwrap())),
     );

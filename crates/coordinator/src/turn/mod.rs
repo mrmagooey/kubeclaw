@@ -3,6 +3,7 @@
 //! creating/denying the conversation) is the caller's job; this module
 //! takes an already-resolved `TurnContext` and never sees a wire message.
 
+pub mod agent;
 pub mod approval;
 pub mod approval_row;
 pub mod attachment_tools;
@@ -46,7 +47,7 @@ use kubeclaw_store::PrincipalId;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use tools::{
-    authorize_capability_tool, authorize_credential, authorize_tool, visible_tool_list_with_health, BuiltinTool,
+    authorize_capability_tool, authorize_credential, authorize_tool, visible_tool_list_with_agent_models, BuiltinTool,
     ToolSource, VisibleTool,
 };
 
@@ -56,6 +57,10 @@ pub enum TurnKind {
     Inbound,
     Scheduled,
     TaskResult,
+    /// The inner loop of a subagent run (docs/specs/2026-11-21-v2-subagents.md, P1). Never the kind of a turn: a run's calls pass
+    /// through admission with a context of this kind, so approval prompts are refused (`NoUser`), hooks report `agent_run`, and the
+    /// run id rides along for audit lineage (`TurnContext::agent_run`).
+    AgentRun { run: uuid::Uuid },
 }
 
 impl TurnKind {
@@ -64,6 +69,18 @@ impl TurnKind {
             TurnKind::Inbound => "inbound",
             TurnKind::Scheduled => "scheduled",
             TurnKind::TaskResult => "task_result",
+            TurnKind::AgentRun { .. } => "agent_run",
+        }
+    }
+}
+
+impl TurnContext {
+    /// The subagent run this context belongs to, `None` for an ordinary turn. Every admit-time authorization passes it as
+    /// `AuthzRequest.agent_run` (lineage only, Q20).
+    pub fn agent_run(&self) -> Option<uuid::Uuid> {
+        match self.kind {
+            TurnKind::AgentRun { run } => Some(run),
+            _ => None,
         }
     }
 }
@@ -710,7 +727,7 @@ pub const TOOL_CALL_BATCH_INTERRUPTED_MESSAGE: &str =
 /// attempt must not mask (or panic on top of) the original error.
 async fn persist_synthetic_error_results(
     deps: &TurnDeps,
-    ctx: &TurnContext,
+    transcript: Transcript<'_>,
     ctxw: &mut LoadedContext,
     remaining: &[ModelCall],
     interrupted: &std::collections::HashSet<String>,
@@ -718,15 +735,7 @@ async fn persist_synthetic_error_results(
     for ModelCall { id: rem_id, .. } in remaining {
         let text = if interrupted.contains(rem_id) { TOOL_CALL_BATCH_INTERRUPTED_MESSAGE } else { TOOL_CALL_FAILED_MESSAGE };
         let synthetic_content = serde_json::json!([tool_result_block(rem_id, text, true)]);
-        match append_message(
-            &deps.pool,
-            ctx.conversation,
-            "tool",
-            &synthetic_content,
-            None,
-        )
-        .await
-        {
+        match transcript.append(deps, "tool", &synthetic_content, None).await {
             Ok(row_id) => ctxw.messages.push(StoredMessage {
                 id: row_id,
                 role: StoreRole::Tool,
@@ -1070,6 +1079,36 @@ impl<'a> CallRef<'a> {
     }
 }
 
+/// Where the per-call pipeline persists its rows: the turn's conversation, or (for a subagent's loop) an in-memory transcript that
+/// never touches the database and hands out synthetic ids decreasing from -1.
+#[derive(Clone, Copy)]
+pub(crate) enum Transcript<'a> {
+    Conversation(ConversationId),
+    Memory(&'a std::sync::Mutex<i64>),
+}
+
+impl Transcript<'_> {
+    pub(crate) async fn append(
+        &self,
+        deps: &TurnDeps,
+        role: &str,
+        content: &serde_json::Value,
+        prompt_tokens: Option<i32>,
+    ) -> anyhow::Result<i64> {
+        match self {
+            Transcript::Conversation(conversation) => append_message(&deps.pool, *conversation, role, content, prompt_tokens).await,
+            Transcript::Memory(next) => Ok(next_memory_id(next)),
+        }
+    }
+}
+
+/// The next synthetic row id of an in-memory transcript: -1, -2, -3, ... (never a real database id).
+fn next_memory_id(next: &std::sync::Mutex<i64>) -> i64 {
+    let mut guard = next.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard -= 1;
+    *guard
+}
+
 /// Everything the three phases of a call (`admit_call`, `execute_call` / `execute_external`, `post_call`) only READ. `Copy`, so a closure
 /// in the parallel segment driver captures it by value and never borrows the turn's `&mut` state (`LoadedContext`, `TurnRichState`).
 #[derive(Clone, Copy)]
@@ -1086,6 +1125,8 @@ struct CallEnv<'a> {
     meta: tools::CallMeta,
     /// This batch's number, from 1 (the position of a result-guard notice is `(batch, call index)`).
     batch: u32,
+    /// Where `post_call` and the synthetic error results persist their `tool` rows.
+    transcript: Transcript<'a>,
 }
 
 /// What `admit_call` hands to execute.
@@ -1168,6 +1209,8 @@ struct Admitted<'a> {
     tool: &'a VisibleTool,
     arguments: serde_json::Value,
     rewritten_by: Option<String>,
+    /// Set for a `run_agent` / `start_agent` call: what the agent arm admitted (`agent::admit`).
+    agent: Option<agent::AgentAdmission>,
 }
 
 /// Everything from the `TASK_RESULT_TOOL` check through the approval gate. `Ok(Err((kind, value)))` is a pre-dispatch refusal:
@@ -1178,13 +1221,43 @@ async fn admit_tool_call<'a>(
     ctx: &TurnContext,
     visible: &'a [VisibleTool],
     name: &str,
-    mut arguments: serde_json::Value,
+    arguments: serde_json::Value,
     tool_use_id: &str,
     // The model's sanitized rationale for this call (untrusted display/audit text): passed to the admit-time authorization's audit row and
     // the approval row. It is never an input to a decision, and never part of `arguments` or their digest.
     rationale: Option<&str>,
     approvals: &approval::TurnApprovals,
     guard_authz: &hooks::GuardAuthz,
+) -> anyhow::Result<Result<Admitted<'a>, PreDispatchRefusal>> {
+    // A foreground `run_agent` inserts its `running` row inside the steps below, before the argument guards run, and its
+    // `RunRowGuard` (inside the admission) owns that row. A later refusal or failure closes it here, awaited, so the row is never left
+    // `running`; a drop of this future (the parent was cancelled mid-admission) drops the admission, and the guard closes the row.
+    let mut slot = None;
+    let outcome = admit_tool_call_steps(deps, ctx, visible, name, arguments, tool_use_id, rationale, approvals, guard_authz, &mut slot).await;
+    if let Some(mut admission) = slot {
+        // Still here: the steps did not hand it to dispatch (a refusal or an error).
+        if let Some(g) = admission.guard.as_mut() {
+            // M4: disarm only when the row is really closed; a failed close leaves the guard armed, and its drop retries.
+            if agent::abandon(&deps.pool, admission.run_id).await {
+                g.disarm();
+            }
+        }
+    }
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn admit_tool_call_steps<'a>(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    visible: &'a [VisibleTool],
+    name: &str,
+    mut arguments: serde_json::Value,
+    tool_use_id: &str,
+    rationale: Option<&str>,
+    approvals: &approval::TurnApprovals,
+    guard_authz: &hooks::GuardAuthz,
+    admission_slot: &mut Option<agent::AgentAdmission>,
 ) -> anyhow::Result<Result<Admitted<'a>, PreDispatchRefusal>> {
     // The inert definition of the delivered-result marker (see the request build): never callable, never charged.
     if name == crate::task::TASK_RESULT_TOOL {
@@ -1253,7 +1326,8 @@ async fn admit_tool_call<'a>(
         ToolSource::Capability { capability, raw_tool_name } => {
             authorize_capability_tool(deps.policy.as_ref(), ctx, &capability.name, raw_tool_name, rationale).await?
         }
-        ToolSource::Registry(_) | ToolSource::Builtin(_) => {
+        // `authorize_tool` passes `ctx.agent_run()` to the audit row, for every call of a run (Q20).
+        ToolSource::Registry(_) | ToolSource::Builtin(_) | ToolSource::Agent { .. } => {
             authorize_tool(deps.policy.as_ref(), ctx, name, rationale).await?
         }
     };
@@ -1270,8 +1344,8 @@ async fn admit_tool_call<'a>(
 
     // #102: the model's arguments are untrusted. A registry or capability tool is only dispatched with arguments
     // that satisfy its declared schema; a violation goes back to the model as a retryable tool error. Built-ins
-    // validate their own arguments in `call`.
-    if !matches!(tool.source, ToolSource::Builtin(_)) {
+    // validate their own arguments in `call`, and the agent tools in `agent::admit`.
+    if !matches!(tool.source, ToolSource::Builtin(_) | ToolSource::Agent { .. }) {
         if let Err(message) = tool.args_check.check(name, &tool.input_schema, &arguments) {
             return Ok(Err((
                 metrics::RefusalKind::Platform,
@@ -1284,12 +1358,24 @@ async fn admit_tool_call<'a>(
         }
     }
 
+    // Subagent tools: validate the arguments, authorize the profile and take the per-turn slot, the quota and (foreground) the run row.
+    // Before the guards, so the guard still sees the call; a guard's rewrite of these arguments is refused (below), so the arguments
+    // the profile was authorized with are the ones dispatch uses.
+    if matches!(tool.source, ToolSource::Agent { .. }) {
+        match agent::admit(deps, ctx, visible, tool, tool_use_id, &arguments).await? {
+            // Kept in the caller's slot while the later steps run, so a refusal or an error there still finds it.
+            Ok(admission) => *admission_slot = Some(admission),
+            Err(refusal) => return Ok(Err(refusal)),
+        }
+    }
+
     // docs/specs/2026-10-30-v2-tool-call-guard.md 4.2: the argument guards see the VALIDATED arguments, before the egress gate and
     // the approval prompt. The quota above was already consumed (D15). An `Err` is infrastructure (manifest load / policy query)
     // and fails the call like a quota DB error would.
     let verdict = {
         let (source, capability, raw_tool) = match &tool.source {
-            ToolSource::Builtin(_) => (hooks::ToolCallSource::Builtin, None, None),
+            // The outer subagent calls are built-ins to a guard (Q14, P5).
+            ToolSource::Builtin(_) | ToolSource::Agent { .. } => (hooks::ToolCallSource::Builtin, None, None),
             ToolSource::Registry(_) => (hooks::ToolCallSource::Registry, None, None),
             ToolSource::Capability { capability, raw_tool_name } => (
                 hooks::ToolCallSource::Capability,
@@ -1300,7 +1386,7 @@ async fn admit_tool_call<'a>(
         // A guard's rewrite is untrusted: it must satisfy the tool's own input schema, and a builtin (no admission-time schema)
         // cannot be rewritten at all. The text is never shown to anyone; the row just fails.
         let rewrite_ok = |new: &serde_json::Value| -> Result<(), String> {
-            if matches!(tool.source, ToolSource::Builtin(_)) {
+            if matches!(tool.source, ToolSource::Builtin(_) | ToolSource::Agent { .. }) {
                 return Err("rewrite is not valid for a builtin tool".to_string());
             }
             tool.args_check
@@ -1357,7 +1443,7 @@ async fn admit_tool_call<'a>(
             return Ok(Err((metrics::RefusalKind::Policy, blocked, code)));
         }
     }
-    Ok(Ok(Admitted { tool, arguments, rewritten_by }))
+    Ok(Ok(Admitted { tool, arguments, rewritten_by, agent: admission_slot.take() }))
 }
 
 /// The dispatch itself: returns the raw MCP result of a dispatched call (builtin, registry or capability).
@@ -1406,6 +1492,8 @@ async fn dispatch_tool_call(
         ToolSource::Registry(_) | ToolSource::Capability { .. } => {
             dispatch_external_tool_call(deps, ctx, tool, name, arguments, meta, tool_use_id, owned_blobs, resolved).await
         }
+        // The execute closures route an admitted agent call to `agent` before it gets here (P4).
+        ToolSource::Agent { .. } => anyhow::bail!("dispatch_tool_call was handed the agent tool {name}"),
     }
 }
 
@@ -1426,6 +1514,7 @@ async fn dispatch_external_tool_call(
 ) -> anyhow::Result<DispatchResult> {
     match &tool.source {
         ToolSource::Builtin(_) => anyhow::bail!("dispatch_external_tool_call was handed the built-in tool {name}"),
+        ToolSource::Agent { .. } => anyhow::bail!("dispatch_external_tool_call was handed the agent tool {name}"),
         ToolSource::Registry(manifest) => {
             // D0 (spec §5): refuse BEFORE any Job is created. Every declared
             // credential is checked (so every decision is audited); any deny
@@ -1690,6 +1779,7 @@ async fn dispatch_external_tool_call(
                     turn_id: Some(ctx.turn_id.0.clone()),
                     tool_use_id: Some(tool_use_id.to_string()),
                     max_response_bytes: Some(context::response_budget_bytes(deps.context_window_tokens, meta.group_size)),
+                    agent_run_id: ctx.agent_run().map(|r| r.to_string()),
                     user_services: user_creds.as_ref().map(|u| u.services.clone()).unwrap_or_default(),
                 }
             };
@@ -1729,15 +1819,25 @@ async fn dispatch_external_tool_call(
                     // G5b: a SUCCESSFUL result may carry a task handle in `_meta`. Hooks
                     // (`hooks.rs`) and the gateway's nested `/mcp` calls keep `call_tool`, which drops
                     // it, so only this model-visible call can start a task (spec R2).
-                    crate::task::attach_task(
-                        deps,
-                        ctx,
-                        capability,
-                        &mut value,
-                        result_meta,
-                        raw_tool_name,
-                    )
-                    .await;
+                    // A subagent run never starts a capability task (F8): the marker is ignored, once, with a WARN.
+                    if ctx.agent_run().is_some() {
+                        if result_meta.is_some_and(|m| m.get(crate::task::META_KEY).is_some()) {
+                            tracing::warn!(
+                                capability = %capability.name, tool = %raw_tool_name, run = ?ctx.agent_run(),
+                                "a capability result inside a subagent run carried a task handle: ignored"
+                            );
+                        }
+                    } else {
+                        crate::task::attach_task(
+                            deps,
+                            ctx,
+                            capability,
+                            &mut value,
+                            result_meta,
+                            raw_tool_name,
+                        )
+                        .await;
+                    }
                     apply_truncation_marker(&mut value, result_meta);
                     // A broker refusal the capability relayed (`secret_missing`, `binding_mismatch`) gains the same
                     // `/secret <name>` hint a tool Job result gets, and is `credential_required`.
@@ -1835,7 +1935,10 @@ async fn execute_call<'a>(
     prepared: Prepared<'a>,
     dispatched: &std::sync::atomic::AtomicBool,
 ) -> CallDone {
-    execute_with(env, prepared, dispatched, |tool, arguments, call| {
+    execute_with(env, prepared, dispatched, |tool, arguments, call, admission| async move {
+        if let ToolSource::Agent { mode } = &tool.source {
+            return agent_arm(env, tool, *mode, admission).await;
+        }
         dispatch_tool_call(
             env.deps,
             env.ctx,
@@ -1848,14 +1951,35 @@ async fn execute_call<'a>(
             env.resolved,
             rich,
         )
+        .await
     })
     .await
+}
+
+/// P4: the agent arm of dispatch, chosen inside the `execute_call` / `execute_external` closures (where the parent's `env` is in scope).
+/// Foreground runs the loop; background only creates the task and a `pending` run (the agent pass of a task tick starts it). Boxed because the run's own calls come back
+/// through `execute_call` (type-level recursion), and `BoxFuture` at a concrete lifetime keeps it `Send` for the parallel segment.
+fn agent_arm<'a>(
+    env: CallEnv<'a>,
+    tool: &'a VisibleTool,
+    mode: tools::AgentToolMode,
+    admission: Option<agent::AgentAdmission>,
+) -> futures::future::BoxFuture<'a, anyhow::Result<DispatchResult>> {
+    Box::pin(async move {
+        match mode {
+            tools::AgentToolMode::Foreground => agent::dispatch_foreground(env, tool, admission).await,
+            tools::AgentToolMode::Background => agent::dispatch_background(env.deps, env.ctx, admission).await,
+        }
+    })
 }
 
 /// Phase 2 for a registry or capability call: the same body as `execute_call`, but it takes no `&mut` turn state, so it can sit inside
 /// the parallel segment's stream. A built-in reaching it is an internal error (a built-in is never eligible).
 async fn execute_external<'a>(env: CallEnv<'a>, prepared: Prepared<'a>, dispatched: &std::sync::atomic::AtomicBool) -> CallDone {
-    execute_with(env, prepared, dispatched, |tool, arguments, call| {
+    execute_with(env, prepared, dispatched, |tool, arguments, call, admission| async move {
+        if let ToolSource::Agent { mode } = &tool.source {
+            return agent_arm(env, tool, *mode, admission).await;
+        }
         dispatch_external_tool_call(
             env.deps,
             env.ctx,
@@ -1867,6 +1991,7 @@ async fn execute_external<'a>(env: CallEnv<'a>, prepared: Prepared<'a>, dispatch
             env.owned_blobs,
             env.resolved,
         )
+        .await
     })
     .await
 }
@@ -1880,14 +2005,14 @@ async fn execute_with<'a, F, Fut>(
     dispatch: F,
 ) -> CallDone
 where
-    F: FnOnce(&'a VisibleTool, serde_json::Value, CallRef<'a>) -> Fut,
+    F: FnOnce(&'a VisibleTool, serde_json::Value, CallRef<'a>, Option<agent::AgentAdmission>) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<DispatchResult>>,
 {
     match prepared {
         Prepared::Admitted { call, admitted, tool_source, started } => {
             dispatched.store(true, std::sync::atomic::Ordering::SeqCst);
-            let Admitted { tool, arguments, rewritten_by } = admitted;
-            let dispatch_result = dispatch(tool, arguments, call).await;
+            let Admitted { tool, arguments, rewritten_by, agent } = admitted;
+            let dispatch_result = dispatch(tool, arguments, call, agent).await;
             finish_call(env, call, tool, tool_source, rewritten_by, started, dispatch_result).await
         }
         Prepared::Refused { call, kind, result, code, tool_source, duration_ms } => CallDone::Ready(Executed {
@@ -1928,7 +2053,7 @@ async fn finish_call(
         hooks::prepend_modified_note(&mut result, by);
     }
     let source = match &tool.source {
-        ToolSource::Builtin(_) => hooks::ToolResultSource::Builtin,
+        ToolSource::Builtin(_) | ToolSource::Agent { .. } => hooks::ToolResultSource::Builtin,
         ToolSource::Registry(_) => hooks::ToolResultSource::Registry,
         ToolSource::Capability { .. } => hooks::ToolResultSource::Capability,
     };
@@ -1944,6 +2069,10 @@ async fn finish_call(
         Ok(g) => g,
         Err(error) => return CallDone::Failed { idx: call.idx, error, duration_ms: elapsed_ms(started) },
     };
+    if env.ctx.agent_run().is_some() && !guarded.notices.is_empty() {
+        // Q14: a notice from an inner result guard has no user to reach; it goes to the run's own (never delivered) trail.
+        tracing::debug!(count = guarded.notices.len(), run = ?env.ctx.agent_run(), "hook notices from a subagent run's result guard are dropped");
+    }
     env.trail.add_notices(guarded.notices, (env.batch, u32::try_from(call.idx).unwrap_or(u32::MAX)));
     let verdict = guarded.verdict;
     let withheld = matches!(verdict, hooks::ToolResultVerdict::Withheld(_));
@@ -1994,7 +2123,7 @@ async fn post_call(
     }
     let tool_content = serde_json::json!([tool_result_block(call.id, &normalized.text, normalized.is_error)]);
     use anyhow::Context as _;
-    let tool_id = append_message(&env.deps.pool, env.ctx.conversation, "tool", &tool_content, None)
+    let tool_id = env.transcript.append(env.deps, "tool", &tool_content, None)
         .await
         .context("persisting a real tool_result")?;
     ctxw.messages.push(StoredMessage { id: tool_id, role: StoreRole::Tool, content: tool_content, prompt_tokens: None });
@@ -2161,7 +2290,7 @@ async fn end_batch_on_failure(
         tool_use_id = %id,
         "tool call failed before completing its batch; persisting synthetic error results for this and any remaining tool_use ids"
     );
-    persist_synthetic_error_results(env.deps, env.ctx, ctxw, &calls[failing..], &interrupted).await;
+    persist_synthetic_error_results(env.deps, env.transcript, ctxw, &calls[failing..], &interrupted).await;
     error
 }
 
@@ -2985,7 +3114,7 @@ async fn run_turn_body(
     }
 
     // Step 6: visible tool list.
-    let visible_tools = visible_tool_list_with_health(
+    let visible_tools = visible_tool_list_with_agent_models(
         &deps.pool,
         deps.policy.as_ref(),
         ctx,
@@ -2994,6 +3123,7 @@ async fn run_turn_body(
         deps.keyring.as_ref(),
         deps.capability_token_ttl,
         &deps.health,
+        Some((deps.model.as_str(), deps.turn_control.agent_run_limits().allowed_models.as_slice())),
     )
     .await?;
     let (visible, unavailable) = (visible_tools.tools, visible_tools.unavailable);
@@ -3394,6 +3524,7 @@ async fn run_turn_body(
             trail,
             meta: tools::CallMeta { group_size: tool_calls.len() },
             batch: batch_no,
+            transcript: Transcript::Conversation(ctx.conversation),
         };
         let dispatched: Vec<std::sync::atomic::AtomicBool> =
             tool_calls.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
@@ -5570,5 +5701,44 @@ mod tests {
         let outcome = sink.send_end_coded_with_failures("t", "turn_cancelled", "m", failures).await.unwrap();
         assert_eq!(outcome, RouteOutcome::Delivered);
         assert_eq!(*sink.0.lock().unwrap(), vec![("t".to_string(), "turn_cancelled".to_string(), "m".to_string())]);
+    }
+}
+
+#[cfg(test)]
+mod agent_recursion {
+    use super::*;
+
+    fn assert_send<T: Send>(_: &T) {}
+
+    /// Compile-time proof on the REAL recursion shape, never called, only type-checked: the future of `execute_external` (the closure
+    /// that reaches `agent_arm` -> `agent::dispatch_foreground` -> `agent::run` -> `drive_serial_segment` -> `execute_call` ...) is
+    /// `Send`, and so is the boxed stage a parallel segment holds in its `FuturesOrdered`.
+    #[allow(dead_code)]
+    fn prove<'a>(
+        env: CallEnv<'a>,
+        prepared: Prepared<'a>,
+        dispatched: &'a std::sync::atomic::AtomicBool,
+        deps: &'a TurnDeps,
+        inner: &'a TurnContext,
+        visible: &'a [VisibleTool],
+        adm: &'a agent::AgentAdmission,
+        calls: &'a [ModelCall],
+        ctxw: &'a mut LoadedContext,
+        rich: &'a mut rich::TurnRichState,
+        all: &'a [std::sync::atomic::AtomicBool],
+    ) {
+        assert_send(&execute_external(env, prepared, dispatched));
+        assert_send(&agent::run(deps, inner, visible, adm, tokio::time::Instant::now()));
+        assert_send(&drive_serial_segment(env, calls, 0..calls.len(), all, ctxw, rich, false));
+    }
+
+    #[test]
+    fn the_run_loop_recursion_is_send() {}
+
+    #[test]
+    fn memory_transcript_ids_are_unique_and_negative() {
+        let next = std::sync::Mutex::new(0_i64);
+        let ids: Vec<i64> = (0..3).map(|_| next_memory_id(&next)).collect();
+        assert_eq!(ids, vec![-1, -2, -3]);
     }
 }

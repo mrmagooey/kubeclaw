@@ -24,6 +24,7 @@ use uuid::Uuid;
 use crate::auth::{Authenticator, Credentials, Principal};
 use crate::channel::registry::ConnectionRegistry;
 
+mod agent_routes;
 mod api_key_routes;
 pub mod approval_api;
 mod approval_routes;
@@ -66,6 +67,7 @@ mod tool_surface_routes;
 mod turn_routes;
 mod user_routes;
 mod validation;
+pub use validation::AgentLimits;
 
 /// (fu-4, review follow-up) A drop-in replacement for `axum::Json<T>` on
 /// every admin route: axum's own `JsonRejection` renders a 400 whose body
@@ -384,6 +386,9 @@ pub struct AdminState {
     pub approval_keepalive: Duration,
     /// How long `POST /v1/approvals/:id/decision` waits for the gate's acknowledgement before answering 202.
     pub approval_ack_wait: Duration,
+    /// What an agent profile PUT is checked against: the coordinator model, `KUBECLAW_GATEWAY_ALLOWED_MODELS` and
+    /// `KUBECLAW_MAX_OUTPUT_TOKENS`. A required argument of `new`: there is no default to forget.
+    pub agent_limits: AgentLimits,
 }
 
 /// F1 follow-up: whole-request timeout for the admin REST listener
@@ -401,6 +406,7 @@ impl AdminState {
         keyring: KeyRing,
         turns: Arc<crate::turn::control::TurnControl>,
         channel_verifiers: channel_instance_routes::ChannelVerifiers,
+        agent_limits: AgentLimits,
     ) -> Self {
         Self {
             authenticator,
@@ -428,6 +434,7 @@ impl AdminState {
             approval_streams: approval_api::ApprovalStreams::default(),
             approval_keepalive: approval_api::KEEPALIVE,
             approval_ack_wait: approval_api::ACK_WAIT,
+            agent_limits,
         }
     }
 
@@ -726,6 +733,18 @@ fn router_routes() -> Router<Arc<AdminState>> {
             "/admin/conversations/:id/owner",
             put(conversation_routes::set_conversation_owner_route),
         )
+        .route(
+            "/admin/agent-profiles",
+            get(agent_routes::list_agent_profiles_route),
+        )
+        .route(
+            "/admin/agent-profiles/:name",
+            put(agent_routes::put_agent_profile_route)
+                .get(agent_routes::get_agent_profile_route)
+                .delete(agent_routes::delete_agent_profile_route),
+        )
+        .route("/admin/agent-runs", get(agent_routes::list_agent_runs_route))
+        .route("/admin/agent-runs/:id", get(agent_routes::get_agent_run_route))
         .route("/admin/approvals", get(approval_routes::list_approvals_route))
         .route("/admin/approvals/:id", get(approval_routes::get_approval_route))
         .route("/admin/approvals/:id/deny", post(approval_routes::deny_approval_route))
@@ -967,6 +986,7 @@ async fn require_admin_grant(
             channel: None,
             via: None,
             rationale: None,
+            agent_run: None,
         })
         .await
         .map_err(|_| AdminError::internal())?;

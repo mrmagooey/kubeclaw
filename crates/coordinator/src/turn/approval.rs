@@ -218,6 +218,8 @@ pub fn gated(source: &ToolSource) -> bool {
             raw_tool_name,
         } => capability.approval_gated(raw_tool_name),
         ToolSource::Builtin(_) => false,
+        // The outer call is never gated (profile authorization is its gate); a run's inner calls exclude every gated tool (Q6/Q7).
+        ToolSource::Agent { .. } => false,
     }
 }
 
@@ -355,7 +357,12 @@ pub fn approval_source(source: &ToolSource) -> Value {
         ToolSource::Capability { capability, .. } => {
             serde_json::json!({"kind": "capability", "capability": capability.name})
         }
-        _ => serde_json::json!({"kind": "registry"}),
+        ToolSource::Registry(_) => serde_json::json!({"kind": "registry"}),
+        // The wire contract (channel.proto, ADMIN-API) has two kinds: `capability`, and `registry` for everything
+        // that is not a capability tool. A built-in and the outer `kubeclaw/run_agent` / `start_agent` call (reached
+        // when a guard `ask`s on it) both use the second; the UI renders it as "registry tool". Spelled out per
+        // variant: a new source must choose here.
+        ToolSource::Builtin(_) | ToolSource::Agent { .. } => serde_json::json!({"kind": "registry"}),
     }
 }
 
@@ -380,7 +387,7 @@ pub fn approval_reasons(
                 out.push(serde_json::json!({"kind": "approval_tools"}));
             }
         }
-        ToolSource::Builtin(_) => {}
+        ToolSource::Builtin(_) | ToolSource::Agent { .. } => {}
     }
     for (cap, message) in asked_by {
         let mut r = serde_json::json!({"kind": "guard_ask", "guard": cap});
@@ -1671,6 +1678,21 @@ mod tests {
             approval_reasons(&src, false, &asked),
             serde_json::json!([{"kind": "guard_ask", "guard": "a", "message": "why"}, {"kind": "guard_ask", "guard": "b"}])
         );
+    }
+
+    #[test]
+    fn an_agent_call_has_the_documented_registry_source_and_no_intrinsic_reason() {
+        use crate::turn::tools::AgentToolMode;
+        for mode in [AgentToolMode::Foreground, AgentToolMode::Background] {
+            let src = ToolSource::Agent { mode };
+            assert_eq!(approval_source(&src), serde_json::json!({"kind": "registry"}));
+            // Only a guard's ask is a reason for an agent call.
+            assert_eq!(approval_reasons(&src, false, &[]), serde_json::json!([]));
+            assert_eq!(
+                approval_reasons(&src, false, &[("g", None)]),
+                serde_json::json!([{"kind": "guard_ask", "guard": "g"}])
+            );
+        }
     }
 
     #[test]

@@ -116,6 +116,10 @@ enum Command {
     /// admin:quota. No escalation guard -- a bucket bounds consumption, it
     /// grants no permission.
     Quota(QuotaArgs),
+    /// Put, get, list or delete a subagent profile (`admin:agent_profiles`).
+    AgentProfile(AgentProfileArgs),
+    /// List or show subagent runs (`admin:agent_runs`).
+    AgentRun(AgentRunArgs),
     /// Create, list, delete a local group, or manage its membership (S3-T2).
     /// Requires admin:groups. Both `add-member` and `remove-member` are
     /// escalation-guarded (A9's group analogue): the actor must dominate
@@ -593,6 +597,73 @@ fn service_token_request(ttl_secs: Option<u64>) -> serde_json::Value {
 }
 
 #[derive(Args)]
+struct AgentProfileArgs {
+    #[command(subcommand)]
+    action: AgentProfileAction,
+}
+
+#[derive(Subcommand)]
+enum AgentProfileAction {
+    /// Create or replace a profile from a JSON file (`description`, `system_prompt`, `tools` required; see
+    /// docs/ADMIN-API.md). Prints the stored profile; warnings go to stderr.
+    Put {
+        name: String,
+        /// Path of the profile JSON.
+        #[arg(long)]
+        file: std::path::PathBuf,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Show one profile.
+    Get {
+        name: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// List every profile.
+    List(TokenArg),
+    /// Delete a profile. A run already started keeps its snapshot.
+    Delete {
+        name: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
+#[derive(Args)]
+struct AgentRunArgs {
+    #[command(subcommand)]
+    action: AgentRunAction,
+}
+
+#[derive(Subcommand)]
+enum AgentRunAction {
+    /// List subagent runs, newest first.
+    List {
+        /// Filter to one user by username. Unknown username -> 404.
+        #[arg(long)]
+        principal: Option<String>,
+        /// Filter to one conversation id (UUID).
+        #[arg(long)]
+        conversation: Option<String>,
+        /// pending | running | completed | max_iterations | context_exhausted | timed_out | cancelled | failed
+        #[arg(long)]
+        status: Option<String>,
+        /// Filter to one profile name.
+        #[arg(long)]
+        profile: Option<String>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Show one run with its profile snapshot, effective tools and task text.
+    Get {
+        id: uuid::Uuid,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
+#[derive(Args)]
 struct QuotaArgs {
     #[command(subcommand)]
     action: QuotaAction,
@@ -628,7 +699,7 @@ enum QuotaAction {
     Set {
         #[command(flatten)]
         subject: QuotaSubjectArg,
-        /// One of: llm_turn, tool_invocation, schedule_create, schedule_fire, llm_call, embedding_call, task_create, attachment_fetch.
+        /// One of: llm_turn, tool_invocation, schedule_create, schedule_fire, llm_call, embedding_call, task_create, attachment_fetch, agent_run.
         #[arg(long)]
         kind: String,
         #[arg(long)]
@@ -2785,6 +2856,111 @@ async fn run() -> anyhow::Result<()> {
                 ServiceTokenOutput::Notice(notice) => println!("{notice}"),
             }
         }
+        Command::AgentProfile(AgentProfileArgs { action }) => match action {
+            AgentProfileAction::Put {
+                name,
+                file,
+                token: TokenArg { token },
+            } => {
+                let raw = std::fs::read_to_string(&file)
+                    .with_context(|| format!("reading profile file {}", file.display()))?;
+                let body: serde_json::Value = serde_json::from_str(&raw)
+                    .with_context(|| format!("{} was not valid JSON", file.display()))?;
+                let resp = client
+                    .put(admin_url(&cli.url, &["agent-profiles", &name])?)
+                    .bearer_auth(&token)
+                    .json(&body)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let response_body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &response_body));
+                }
+                let stored: serde_json::Value =
+                    serde_json::from_str(&response_body).context("parsing agent-profile response")?;
+                for w in stored["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str()) {
+                    eprintln!("warning: {w}");
+                }
+                println!("{}", render_manifest_json(&stored));
+            }
+            AgentProfileAction::Get {
+                name,
+                token: TokenArg { token },
+            } => {
+                get_item(
+                    &client,
+                    admin_url(&cli.url, &["agent-profiles", &name])?,
+                    &token,
+                    rbac_error_message,
+                )
+                .await?;
+            }
+            AgentProfileAction::List(TokenArg { token }) => {
+                let all = list_all(
+                    &client,
+                    admin_url(&cli.url, &["agent-profiles"])?,
+                    &token,
+                    cli.limit,
+                    rbac_error_message,
+                )
+                .await?;
+                println!("{}", render_manifest_json(&all));
+            }
+            AgentProfileAction::Delete {
+                name,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .delete(admin_url(&cli.url, &["agent-profiles", &name])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+            }
+        },
+        Command::AgentRun(AgentRunArgs { action }) => match action {
+            AgentRunAction::List {
+                principal,
+                conversation,
+                status,
+                profile,
+                token: TokenArg { token },
+            } => {
+                let mut url = admin_url(&cli.url, &["agent-runs"])?;
+                {
+                    let mut q = url.query_pairs_mut();
+                    for (k, v) in [
+                        ("principal", &principal),
+                        ("conversation", &conversation),
+                        ("status", &status),
+                        ("profile", &profile),
+                    ] {
+                        if let Some(v) = v {
+                            q.append_pair(k, v);
+                        }
+                    }
+                }
+                let all = list_all(&client, url, &token, cli.limit, rbac_error_message).await?;
+                println!("{}", render_manifest_json(&all));
+            }
+            AgentRunAction::Get {
+                id,
+                token: TokenArg { token },
+            } => {
+                get_item(
+                    &client,
+                    admin_url(&cli.url, &["agent-runs", &id.to_string()])?,
+                    &token,
+                    rbac_error_message,
+                )
+                .await?;
+            }
+        },
         Command::Quota(QuotaArgs { action }) => match action {
             QuotaAction::Set {
                 subject,

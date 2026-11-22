@@ -139,6 +139,7 @@ pub trait BuiltinTool: Send + Sync {
     }
 }
 
+#[derive(Clone)]
 pub enum ToolSource {
     Registry(ToolManifestRow),
     Builtin(Arc<dyn BuiltinTool>),
@@ -153,6 +154,19 @@ pub enum ToolSource {
         capability: CapabilityRow,
         raw_tool_name: String,
     },
+    /// `kubeclaw/run_agent` / `kubeclaw/start_agent` (docs/specs/2026-11-21-v2-subagents.md 4.1): not a `BuiltinTool`, because the
+    /// call is dispatched by the turn loop itself, not by a `call` method. Reported as a built-in everywhere a source is shown
+    /// (metrics, hook sources, the approval source object).
+    Agent { mode: AgentToolMode },
+}
+
+/// Which of the two subagent tools a `ToolSource::Agent` is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentToolMode {
+    /// `kubeclaw/run_agent`: the run happens inside the call and its report is the result.
+    Foreground,
+    /// `kubeclaw/start_agent`: the run starts as a task and the result arrives like any task result.
+    Background,
 }
 
 /// `format!("{capability}__{tool}")` -- the one and only place a qualified
@@ -182,10 +196,23 @@ pub struct VisibleTool {
 }
 
 impl VisibleTool {
+    /// A copy with a fresh argument-schema cache. The subagent loop narrows the parent's list into its own slice, and a `VisibleTool`
+    /// is not `Clone` (the compiled schema is a per-list cache), so the copy is explicit and never shares a cache.
+    pub(crate) fn duplicate(&self) -> VisibleTool {
+        VisibleTool {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            input_schema: self.input_schema.clone(),
+            source: self.source.clone(),
+            args_check: Default::default(),
+        }
+    }
+
     /// Whether a call to this tool may run concurrently with the other eligible calls of its model reply
     /// (docs/specs/2026-11-08-v2-parallel-tool-calls.md 6). Conservative: everything not explicitly opted in stays a barrier.
     ///
     /// * A built-in is never eligible (D4).
+    /// * `kubeclaw/run_agent` is eligible (a run is self-contained, subagents spec Q3); `kubeclaw/start_agent` is not (task starts are serial).
     /// * A registry tool needs `parallel_safe`, must not be background or `requires_approval`, and its operator egress gate must be
     ///   `Unbound` or `Bound` without `requires_approval`: an `ImageMismatch` refuses in place, so it is a barrier too.
     /// * A capability tool needs its raw name in the capability's `parallel_tools` and must not be in `approval_tools` (gated wins).
@@ -195,6 +222,7 @@ impl VisibleTool {
         use crate::egress::EgressGate;
         match &self.source {
             ToolSource::Builtin(_) => false,
+            ToolSource::Agent { mode } => *mode == AgentToolMode::Foreground,
             ToolSource::Registry(manifest) => {
                 manifest.parallel_safe
                     && manifest.background_deadline_seconds.is_none()
@@ -300,6 +328,7 @@ pub async fn authorize_tool(
         &ctx.channel_instance,
         format!("tool:{tool_name}"),
         rationale,
+        ctx.agent_run(),
     )
     .await
 }
@@ -312,13 +341,7 @@ pub async fn authorize_capability(
     ctx: &TurnContext,
     capability_name: &str,
 ) -> anyhow::Result<bool> {
-    authorize_capability_for(
-        policy,
-        ctx.principal,
-        &ctx.channel_instance,
-        capability_name,
-    )
-    .await
+    authorize_capability_in_run(policy, ctx.principal, &ctx.channel_instance, capability_name, ctx.agent_run()).await
 }
 
 /// `capability:<c>/<raw_tool>` when `raw_tool` matches `^[a-z0-9_-]+$` (`kubeclaw_store::rbac::safe_tool_name`, G5), else
@@ -347,8 +370,15 @@ pub async fn authorize_capability_tool(
         &ctx.channel_instance,
         capability_tool_resource(capability, raw_tool),
         rationale,
+        ctx.agent_run(),
     )
     .await
+}
+
+/// `agent:<name>` for the subagent profile `name` (verb `invoke`), under the channel ceiling like every tool check. Audited like every
+/// decision, with `ctx.agent_run()` as lineage.
+pub async fn authorize_agent(policy: &dyn PolicyEngine, ctx: &TurnContext, profile: &str) -> anyhow::Result<bool> {
+    authorize_resource(policy, ctx.principal, &ctx.channel_instance, format!("agent:{profile}"), None, ctx.agent_run()).await
 }
 
 /// D0 (docs/specs/2026-10-02-v2-capability-composition.md §5, arch §5.4):
@@ -368,6 +398,7 @@ pub async fn authorize_credential(
         &ctx.channel_instance,
         format!("credential:{credential_id}"),
         None,
+        ctx.agent_run(),
     )
     .await
 }
@@ -378,6 +409,7 @@ async fn authorize_resource(
     channel_instance: &str,
     resource: String,
     rationale: Option<&str>,
+    agent_run: Option<uuid::Uuid>,
 ) -> anyhow::Result<bool> {
     let decision = policy
         .authorize(&AuthzRequest {
@@ -387,6 +419,8 @@ async fn authorize_resource(
             channel: Some(ChannelInstanceId(channel_instance.to_string())),
             via: None,
             rationale: rationale.map(str::to_string),
+            // Lineage only (Q20): the run an inner call belongs to, `None` outside a subagent run.
+            agent_run,
         })
         .await?;
     Ok(matches!(decision, Decision::Allow))
@@ -400,12 +434,25 @@ pub async fn authorize_capability_for(
     channel_instance: &str,
     capability: &str,
 ) -> anyhow::Result<bool> {
+    authorize_capability_in_run(policy, principal, channel_instance, capability, None).await
+}
+
+/// `authorize_capability_for` with the subagent run the check belongs to (lineage only, Q20): the guards and hook gating of an inner
+/// call write it on their `capability:<name>` audit rows, like every other authorization of a run.
+pub async fn authorize_capability_in_run(
+    policy: &dyn PolicyEngine,
+    principal: kubeclaw_store::PrincipalId,
+    channel_instance: &str,
+    capability: &str,
+    agent_run: Option<uuid::Uuid>,
+) -> anyhow::Result<bool> {
     authorize_resource(
         policy,
         principal,
         channel_instance,
         format!("capability:{capability}"),
         None,
+        agent_run,
     )
     .await
 }
@@ -646,6 +693,23 @@ pub async fn visible_tool_list_with_health(
     capability_token_ttl: Duration,
     health: &CapabilityHealth,
 ) -> anyhow::Result<VisibleTools> {
+    visible_tool_list_with_agent_models(pool, policy, ctx, builtins, capabilities, keyring, capability_token_ttl, health, None).await
+}
+
+/// `visible_tool_list_with_health`, plus the models the subagent offer may name (`(coordinator model, allowed models)`): a profile whose
+/// model `agent::admit` would refuse is not offered. `None` (the listing helpers) applies no model filter. The turn passes `Some`.
+#[allow(clippy::too_many_arguments)]
+pub async fn visible_tool_list_with_agent_models(
+    pool: &sqlx::PgPool,
+    policy: &dyn PolicyEngine,
+    ctx: &TurnContext,
+    builtins: &[Arc<dyn BuiltinTool>],
+    capabilities: &dyn CapabilityClient,
+    keyring: Option<&KeyRing>,
+    capability_token_ttl: Duration,
+    health: &CapabilityHealth,
+    agent_models: Option<(&str, &[String])>,
+) -> anyhow::Result<VisibleTools> {
     let mut visible = Vec::new();
 
     for row in load_all_tool_manifests(pool).await? {
@@ -671,6 +735,8 @@ pub async fn visible_tool_list_with_health(
             });
         }
     }
+
+    visible.extend(super::agent::offer(pool, policy, ctx, agent_models).await?);
 
     let mut unavailable = Vec::new();
     if let Some(keyring) = keyring {

@@ -502,6 +502,7 @@ async fn a_hook_call_carries_the_turn_id_only() {
             turn_id: Some(ctx.turn_id.0.clone()),
             tool_use_id: None,
             max_response_bytes: None,
+            agent_run_id: None,
             user_services: Default::default()
         }
     );

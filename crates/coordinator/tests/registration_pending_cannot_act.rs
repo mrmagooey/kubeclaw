@@ -134,6 +134,7 @@ async fn authorize_denies_a_pending_principal_that_holds_a_grant() {
         channel: None,
         via: None,
         rationale: None,
+        agent_run: None,
     };
     assert_eq!(engine.authorize(&req).await.unwrap(), Decision::Allow, "control: active + granted");
     set_status(&pool, u, "pending").await;

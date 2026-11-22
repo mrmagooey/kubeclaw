@@ -156,6 +156,7 @@ impl BuiltinTool for LinkDeviceBuiltin {
                 channel: Some(ChannelInstanceId(ctx.channel_instance.clone())),
                 via: None,
                 rationale: None,
+                agent_run: None,
             })
             .await?;
         if !matches!(allowed, Decision::Allow) {
@@ -317,6 +318,7 @@ async fn requester_eligible(deps: &TurnDeps, requester: Uuid) -> bool {
                 channel: None,
                 via: None,
                 rationale: None,
+                agent_run: None,
             })
             .await,
         Ok(Decision::Allow)

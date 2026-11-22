@@ -5,8 +5,10 @@
 //! holds. Cheap, non-auditing checks come first; `authorize` (which audits) runs once per attempt that
 //! would actually run.
 
+#[cfg(test)]
+use super::delivery_resource;
 use super::{
-    audit_task, delivery_resource, group_header, task_header, truncation_marker, JOB_TIMEOUT_RESULT_TEXT,
+    audit_task, delivery_resources, group_header, task_header, truncation_marker, AGENT_TIMEOUT_RESULT_TEXT, JOB_TIMEOUT_RESULT_TEXT,
     MODEL_RESULT_MAX_CHARS, TASK_RESULT_TOOL, TASK_TIMEOUT_RESULT_TEXT, TASK_UNDELIVERABLE_CODE,
     TASK_UNDELIVERABLE_MESSAGE,
 };
@@ -144,8 +146,10 @@ pub(crate) async fn load_output_preview(
 fn injection_parts(row: &TaskRow) -> anyhow::Result<(&'static str, Option<crate::turn::failure::FailureCode>, bool)> {
     use crate::turn::failure::FailureCode;
     let failure = match (row.status, row.source.as_str()) {
+        (TaskStatus::TimedOut, "agent") => Some(FailureCode::AgentTimedOut),
         (TaskStatus::TimedOut, _) => Some(FailureCode::ToolTimedOut),
         (TaskStatus::Failed, "job") => Some(FailureCode::ToolError),
+        (TaskStatus::Failed, "agent") => Some(FailureCode::AgentFailed),
         (TaskStatus::Failed, _) => Some(FailureCode::CapabilityError),
         _ => None,
     };
@@ -159,7 +163,11 @@ fn injection_parts(row: &TaskRow) -> anyhow::Result<(&'static str, Option<crate:
 
 /// The fixed core result of a timed-out row (never guarded).
 fn timeout_raw(row: &TaskRow) -> serde_json::Value {
-    let text = if row.source == "job" { JOB_TIMEOUT_RESULT_TEXT } else { TASK_TIMEOUT_RESULT_TEXT };
+    let text = match row.source.as_str() {
+        "job" => JOB_TIMEOUT_RESULT_TEXT,
+        "agent" => AGENT_TIMEOUT_RESULT_TEXT,
+        _ => TASK_TIMEOUT_RESULT_TEXT,
+    };
     json!({"content": [{"type": "text", "text": text}], "isError": true})
 }
 
@@ -625,18 +633,27 @@ async fn attempt(deps: &TurnDeps, row: TaskRow, now: DateTime<Utc>) -> anyhow::R
     };
     // 6. Authorization re-check at delivery (audited by `authorize` itself): the capability resource under the
     //    channel ceiling. A deny releases the slot and refuses the row.
-    let decision = deps
-        .policy
-        .authorize(&AuthzRequest {
-            principal: row.principal,
-            verb: Verb::Invoke,
-            resource: ResourceRef(delivery_resource(&row)),
-            channel: Some(ChannelInstanceId(row.channel_instance.clone())),
-            via: None,
-            rationale: None,
-        })
-        .await?;
-    if let Decision::Deny { .. } = decision {
+    //    A subagent run is authorized twice (spec Q21, subagents Task 6): `agent:<profile>` AND the tool that started it.
+    let mut denied = false;
+    for resource in delivery_resources(&row) {
+        let decision = deps
+            .policy
+            .authorize(&AuthzRequest {
+                principal: row.principal,
+                verb: Verb::Invoke,
+                resource: ResourceRef(resource),
+                channel: Some(ChannelInstanceId(row.channel_instance.clone())),
+                via: None,
+                rationale: None,
+                agent_run: None,
+            })
+            .await?;
+        if let Decision::Deny { .. } = decision {
+            denied = true;
+            break;
+        }
+    }
+    if denied {
         drop(slot);
         return end_refused(deps, &row, "authorization").await;
     }
@@ -845,18 +862,26 @@ async fn attempt_group(deps: &TurnDeps, group: GroupRow, now: DateTime<Utc>) -> 
     // 7. Authorization per member (audited by `authorize` itself): a deny ends THAT member refused and omits it.
     let mut authorized = Vec::with_capacity(included.len());
     for row in included {
-        let decision = deps
-            .policy
-            .authorize(&AuthzRequest {
-                principal,
-                verb: Verb::Invoke,
-                resource: ResourceRef(delivery_resource(&row)),
-                channel: Some(ChannelInstanceId(group.channel_instance_id.clone())),
-                via: None,
-                rationale: None,
-            })
-            .await?;
-        if let Decision::Deny { .. } = decision {
+        let mut denied = false;
+        for resource in delivery_resources(&row) {
+            let decision = deps
+                .policy
+                .authorize(&AuthzRequest {
+                    principal,
+                    verb: Verb::Invoke,
+                    resource: ResourceRef(resource),
+                    channel: Some(ChannelInstanceId(group.channel_instance_id.clone())),
+                    via: None,
+                    rationale: None,
+                    agent_run: None,
+                })
+                .await?;
+            if let Decision::Deny { .. } = decision {
+                denied = true;
+                break;
+            }
+        }
+        if denied {
             refuse_member(deps, &row, "authorization").await?;
         } else {
             authorized.push(row);

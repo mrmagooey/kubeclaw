@@ -153,6 +153,7 @@ async fn admin_and_blob_healthz_answer_ok_unauthenticated_over_tls() {
         KeyRing::generate("k1"),
         Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
         kubeclaw_coordinator::admin::ChannelVerifiers::all_for_tests(),
+        kubeclaw_coordinator::admin::AgentLimits::default_for_tests(),
     ));
     let admin_addr = spawn_tls(admin_router(admin), &m).await;
     let blob_addr = spawn_tls(
@@ -305,6 +306,7 @@ async fn the_admin_cli_logs_in_over_tls_only_with_the_ca_file() {
         KeyRing::generate("k1"),
         Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
         kubeclaw_coordinator::admin::ChannelVerifiers::all_for_tests(),
+        kubeclaw_coordinator::admin::AgentLimits::default_for_tests(),
     ));
     let addr = spawn_tls(admin_router(admin), &m).await;
     let url = format!("https://localhost:{}", addr.port());

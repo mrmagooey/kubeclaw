@@ -333,6 +333,7 @@ async fn tools_call_carries_exactly_the_given_meta_keys() {
         turn_id: Some("t-9".into()),
         tool_use_id: Some("toolu_9".into()),
         max_response_bytes: Some(4096),
+        agent_run_id: None,
         user_services: Default::default(),
     };
     client
@@ -511,6 +512,7 @@ async fn call_tool_with_meta_sends_the_same_meta() {
         turn_id: Some("t-9".into()),
         tool_use_id: Some("toolu_9".into()),
         max_response_bytes: Some(4096),
+        agent_run_id: None,
         user_services: Default::default(),
     };
     client

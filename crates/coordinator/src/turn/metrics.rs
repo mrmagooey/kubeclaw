@@ -91,7 +91,8 @@ pub fn source_label(source: &ToolSource) -> ToolSourceLabel {
     match source {
         ToolSource::Capability { .. } => ToolSourceLabel::Capability,
         ToolSource::Registry(_) => ToolSourceLabel::Registry,
-        ToolSource::Builtin(_) => ToolSourceLabel::Builtin,
+        // The outer subagent tools report as built-ins (subagents spec P5).
+        ToolSource::Builtin(_) | ToolSource::Agent { .. } => ToolSourceLabel::Builtin,
     }
 }
 
@@ -138,6 +139,14 @@ impl TurnMetrics {
         if let Some(o) = output {
             self.output_tokens = Some(self.output_tokens.unwrap_or(0).saturating_add(o));
         }
+    }
+    /// The model calls begun so far.
+    pub fn model_calls(&self) -> u64 {
+        self.model_calls
+    }
+    /// The summed reported usage; a figure no call reported is `None`.
+    pub fn usage(&self) -> (Option<u64>, Option<u64>) {
+        (self.input_tokens, self.output_tokens)
     }
     pub fn record_tool(
         &mut self,

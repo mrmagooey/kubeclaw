@@ -98,6 +98,12 @@ pub struct CoordinatorConfig {
     /// `KUBECLAW_TOOL_RATIONALE` (`on|off`, default `on`, docs/specs/2026-11-21-v2-tool-call-rationale.md D13): whether every tool
     /// definition sent to the model carries the optional `kubeclaw_rationale` property. `off` stops injection only; stripping stays.
     pub tool_rationale: bool,
+    /// `KUBECLAW_AGENT_MAX_PER_TURN` (default 8, `1..=32`, docs/specs/2026-11-21-v2-subagents.md Q12): `run_agent` plus `start_agent` starts per turn.
+    pub agent_max_per_turn: u32,
+    /// `KUBECLAW_AGENT_MAX_DEADLINE_SECONDS` (default 3600, `30..=86400`): the clamp of a background run's `deadline_seconds`.
+    pub agent_max_deadline_seconds: u64,
+    /// `KUBECLAW_AGENT_MAX_BACKGROUND` (default 50, `1..=1000`): pending plus running background runs, all principals.
+    pub agent_max_background: u32,
     /// The `iss` value `OidcVerifier` requires an ID token to carry
     /// (spec §2). `None` when this deployment has no OIDC IdP configured --
     /// unlike the vars above, OIDC is not a precondition for the
@@ -213,6 +219,9 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("approval_timeout", &self.approval_timeout)
             .field("approval_max_args_bytes", &self.approval_max_args_bytes)
             .field("turn_tool_concurrency", &self.turn_tool_concurrency)
+            .field("agent_max_per_turn", &self.agent_max_per_turn)
+            .field("agent_max_deadline_seconds", &self.agent_max_deadline_seconds)
+            .field("agent_max_background", &self.agent_max_background)
             .field("tool_rationale", &self.tool_rationale)
             .field("oidc_issuer", &self.oidc_issuer)
             .field("oidc_clock_skew_secs", &self.oidc_clock_skew_secs)
@@ -445,6 +454,10 @@ impl CoordinatorConfig {
         let turn_tool_concurrency =
             parse_turn_tool_concurrency(std::env::var_os("KUBECLAW_TURN_TOOL_CONCURRENCY").as_deref())?;
         let tool_rationale = parse_tool_rationale(std::env::var_os("KUBECLAW_TOOL_RATIONALE").as_deref())?;
+        let agent_max_per_turn = parse_agent_max_per_turn(std::env::var_os("KUBECLAW_AGENT_MAX_PER_TURN").as_deref())?;
+        let agent_max_deadline_seconds =
+            parse_agent_max_deadline_seconds(std::env::var_os("KUBECLAW_AGENT_MAX_DEADLINE_SECONDS").as_deref())?;
+        let agent_max_background = parse_agent_max_background(std::env::var_os("KUBECLAW_AGENT_MAX_BACKGROUND").as_deref())?;
         let background = BackgroundConfig::from_lookup(|k| std::env::var_os(k))?;
         let listener_tls = ListenerTlsFiles::from_lookup(|k| std::env::var(k).ok())?;
         let channel_token_max_ttl_secs = parse_channel_token_max_ttl(
@@ -472,6 +485,9 @@ impl CoordinatorConfig {
             approval_max_args_bytes,
             turn_tool_concurrency,
             tool_rationale,
+            agent_max_per_turn,
+            agent_max_deadline_seconds,
+            agent_max_background,
             oidc_issuer,
             oidc_clock_skew_secs,
             hook_notice_tick_secs,
@@ -790,6 +806,41 @@ pub fn parse_turn_tool_concurrency(raw: Option<&std::ffi::OsStr>) -> anyhow::Res
     Ok(usize::try_from(n)?)
 }
 
+/// Parses `KUBECLAW_AGENT_MAX_PER_TURN`: unset = 8; otherwise ASCII digits only within `1..=32`; anything else is a startup error.
+pub fn parse_agent_max_per_turn(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<u32> {
+    let n = parse_bounded_seconds(
+        "KUBECLAW_AGENT_MAX_PER_TURN",
+        raw,
+        crate::turn::control::DEFAULT_AGENT_MAX_PER_TURN as u64,
+        1,
+        32,
+    )?;
+    Ok(u32::try_from(n)?)
+}
+
+/// Parses `KUBECLAW_AGENT_MAX_DEADLINE_SECONDS`: unset = 3600; otherwise ASCII digits only within `30..=86400`.
+pub fn parse_agent_max_deadline_seconds(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<u64> {
+    parse_bounded_seconds(
+        "KUBECLAW_AGENT_MAX_DEADLINE_SECONDS",
+        raw,
+        crate::turn::control::DEFAULT_AGENT_MAX_DEADLINE_SECONDS,
+        30,
+        86_400,
+    )
+}
+
+/// Parses `KUBECLAW_AGENT_MAX_BACKGROUND`: unset = 50; otherwise ASCII digits only within `1..=1000`.
+pub fn parse_agent_max_background(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<u32> {
+    let n = parse_bounded_seconds(
+        "KUBECLAW_AGENT_MAX_BACKGROUND",
+        raw,
+        crate::turn::control::DEFAULT_AGENT_MAX_BACKGROUND as u64,
+        1,
+        1000,
+    )?;
+    Ok(u32::try_from(n)?)
+}
+
 /// Parses `KUBECLAW_TOOL_RATIONALE`: unset = on; otherwise exactly `on` or `off` (lowercase, no whitespace, UTF-8). Anything else is a
 /// startup error naming the variable (fail closed, never a default).
 pub fn parse_tool_rationale(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<bool> {
@@ -825,6 +876,9 @@ mod tests {
         "KUBECLAW_TURN_MAX_SECONDS",
         "KUBECLAW_TURN_TOOL_CONCURRENCY",
         "KUBECLAW_TOOL_RATIONALE",
+        "KUBECLAW_AGENT_MAX_PER_TURN",
+        "KUBECLAW_AGENT_MAX_DEADLINE_SECONDS",
+        "KUBECLAW_AGENT_MAX_BACKGROUND",
         "KUBECLAW_APPROVAL_MAX_ARGS_BYTES",
         "KUBECLAW_OIDC_CLOCK_SKEW_SECS",
         "KUBECLAW_HOOK_NOTICE_TICK_SECS",
@@ -1107,6 +1161,9 @@ mod tests {
             approval_max_args_bytes: crate::turn::approval::DEFAULT_APPROVAL_MAX_ARGS_BYTES,
             turn_tool_concurrency: DEFAULT_TURN_TOOL_CONCURRENCY,
             tool_rationale: true,
+            agent_max_per_turn: crate::turn::control::DEFAULT_AGENT_MAX_PER_TURN,
+            agent_max_deadline_seconds: crate::turn::control::DEFAULT_AGENT_MAX_DEADLINE_SECONDS,
+            agent_max_background: crate::turn::control::DEFAULT_AGENT_MAX_BACKGROUND,
             oidc_issuer: None,
             oidc_clock_skew_secs: 60,
             hook_notice_tick_secs: DEFAULT_HOOK_NOTICE_TICK_SECS,
@@ -1691,6 +1748,31 @@ mod tests {
             );
         }
         clear_all();
+    }
+
+    #[test]
+    fn agent_knobs_parse_within_bounds_and_name_the_variable() {
+        let os = |s: &'static str| Some(std::ffi::OsStr::new(s));
+        assert_eq!(parse_agent_max_per_turn(None).unwrap(), 8);
+        assert_eq!(parse_agent_max_per_turn(os("1")).unwrap(), 1);
+        assert_eq!(parse_agent_max_per_turn(os("32")).unwrap(), 32);
+        for bad in ["0", "33", "x", "-1", " 2", ""] {
+            let e = parse_agent_max_per_turn(os(bad)).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_AGENT_MAX_PER_TURN"), "{bad:?}: {e}");
+        }
+        assert_eq!(parse_agent_max_deadline_seconds(None).unwrap(), 3600);
+        assert_eq!(parse_agent_max_deadline_seconds(os("30")).unwrap(), 30);
+        assert_eq!(parse_agent_max_deadline_seconds(os("86400")).unwrap(), 86400);
+        for bad in ["29", "86401", "1h", "-30"] {
+            let e = parse_agent_max_deadline_seconds(os(bad)).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_AGENT_MAX_DEADLINE_SECONDS"), "{bad:?}: {e}");
+        }
+        assert_eq!(parse_agent_max_background(None).unwrap(), 50);
+        assert_eq!(parse_agent_max_background(os("1000")).unwrap(), 1000);
+        for bad in ["0", "1001", "many"] {
+            let e = parse_agent_max_background(os(bad)).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_AGENT_MAX_BACKGROUND"), "{bad:?}: {e}");
+        }
     }
 
     #[test]

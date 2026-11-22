@@ -349,6 +349,36 @@ pub struct TurnControl {
     tool_concurrency: usize,
     /// `KUBECLAW_TOOL_RATIONALE`: whether tool definitions sent to the model carry `kubeclaw_rationale`.
     tool_rationale: bool,
+    /// The subagent limits (`KUBECLAW_AGENT_*`, docs/specs/2026-11-21-v2-subagents.md Q12).
+    agent_run_limits: AgentRunLimits,
+}
+
+/// Defaults of the `KUBECLAW_AGENT_*` knobs.
+pub const DEFAULT_AGENT_MAX_PER_TURN: u32 = 8;
+pub const DEFAULT_AGENT_MAX_DEADLINE_SECONDS: u64 = 3600;
+pub const DEFAULT_AGENT_MAX_BACKGROUND: u32 = 50;
+
+/// What bounds subagent runs: `max_per_turn` counts `run_agent` and `start_agent` starts of one turn, `max_deadline_seconds` clamps a
+/// background run's `deadline_seconds`, `max_background` is the global cap of pending plus running background runs, and
+/// `allowed_models` is `KUBECLAW_GATEWAY_ALLOWED_MODELS` (a profile's `model` must be the coordinator model or listed here).
+/// Not the admin's `AgentLimits`, which validates profile PUTs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentRunLimits {
+    pub max_per_turn: u32,
+    pub max_deadline_seconds: u64,
+    pub max_background: u32,
+    pub allowed_models: Vec<String>,
+}
+
+impl Default for AgentRunLimits {
+    fn default() -> Self {
+        AgentRunLimits {
+            max_per_turn: DEFAULT_AGENT_MAX_PER_TURN,
+            max_deadline_seconds: DEFAULT_AGENT_MAX_DEADLINE_SECONDS,
+            max_background: DEFAULT_AGENT_MAX_BACKGROUND,
+            allowed_models: Vec::new(),
+        }
+    }
 }
 
 /// The ceiling of `KUBECLAW_TURN_TOOL_CONCURRENCY`; also what `with_tool_concurrency` clamps to. Eight in-flight calls of one turn
@@ -374,6 +404,7 @@ impl TurnControl {
             approval_max_args_bytes: super::approval::DEFAULT_APPROVAL_MAX_ARGS_BYTES,
             tool_concurrency: crate::config::DEFAULT_TURN_TOOL_CONCURRENCY,
             tool_rationale: true,
+            agent_run_limits: AgentRunLimits::default(),
         }
     }
 
@@ -385,6 +416,23 @@ impl TurnControl {
             .with_approval_max_args_bytes(config.approval_max_args_bytes)
             .with_tool_concurrency(config.turn_tool_concurrency)
             .with_tool_rationale(config.tool_rationale)
+            .with_agent_run_limits(AgentRunLimits {
+                max_per_turn: config.agent_max_per_turn,
+                max_deadline_seconds: config.agent_max_deadline_seconds,
+                max_background: config.agent_max_background,
+                allowed_models: config.gateway.allowed_models.clone(),
+            })
+    }
+
+    /// Sets the subagent limits (`KUBECLAW_AGENT_MAX_PER_TURN`, `KUBECLAW_AGENT_MAX_DEADLINE_SECONDS`, `KUBECLAW_AGENT_MAX_BACKGROUND`
+    /// and the gateway's allowed models). The parsers refuse out-of-range values at startup.
+    pub fn with_agent_run_limits(mut self, limits: AgentRunLimits) -> Self {
+        self.agent_run_limits = limits;
+        self
+    }
+
+    pub fn agent_run_limits(&self) -> &AgentRunLimits {
+        &self.agent_run_limits
     }
 
     /// Sets whether tool definitions carry the `kubeclaw_rationale` property (`KUBECLAW_TOOL_RATIONALE`, default on).
@@ -902,6 +950,14 @@ mod tests {
     fn tool_rationale_defaults_on_and_with_tool_rationale_switches_it() {
         assert!(TurnControl::default().tool_rationale());
         assert!(!TurnControl::default().with_tool_rationale(false).tool_rationale());
+    }
+
+    #[test]
+    fn agent_run_limits_default_and_builder() {
+        let d = TurnControl::default();
+        assert_eq!(d.agent_run_limits(), &AgentRunLimits { max_per_turn: 8, max_deadline_seconds: 3600, max_background: 50, allowed_models: vec![] });
+        let l = AgentRunLimits { max_per_turn: 2, max_deadline_seconds: 60, max_background: 3, allowed_models: vec!["m".into()] };
+        assert_eq!(TurnControl::default().with_agent_run_limits(l.clone()).agent_run_limits(), &l);
     }
 
     #[test]

@@ -1,0 +1,381 @@
+//! `/admin/agent-profiles*` and `/admin/agent-runs*` (docs/specs/2026-11-21-v2-subagents.md 4.2 and Q18).
+mod common;
+
+use common::admin_http::{admin_with, get_json, manifest, put as put_capability, Admin};
+use common::http_login;
+use kubeclaw_broker::{Catalog, KeyRing};
+use kubeclaw_coordinator::admin::AgentLimits;
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+const PROFILES: &[(&str, &str)] = &[("admin", "admin:agent_profiles")];
+
+fn profile() -> Value {
+    json!({"description": "Looks things up", "system_prompt": "Be brief.", "tools": ["*"]})
+}
+
+async fn put_profile(a: &Admin, name: &str, body: &Value) -> (u16, Value) {
+    let r = a
+        .client
+        .put(format!("http://{}/admin/agent-profiles/{name}", a.addr))
+        .bearer_auth(&a.token)
+        .json(body)
+        .send()
+        .await
+        .unwrap();
+    (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+}
+
+async fn send(a: &Admin, method: reqwest::Method, path: &str) -> u16 {
+    a.client
+        .request(method, format!("http://{}{path}", a.addr))
+        .bearer_auth(&a.token)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+#[tokio::test]
+async fn profiles_require_admin_agent_profiles() {
+    // A holder of every OTHER admin grant (and only read on this one for the mutation check) is refused.
+    let other = admin_with(&[("admin", "admin:agent_runs"), ("admin", "admin:quota"), ("admin", "admin:capabilities")]).await;
+    assert_eq!(get_json(&other, "/admin/agent-profiles").await.0, 403);
+    assert_eq!(get_json(&other, "/admin/agent-profiles/general").await.0, 403);
+    assert_eq!(put_profile(&other, "x", &profile()).await.0, 403);
+    assert_eq!(send(&other, reqwest::Method::DELETE, "/admin/agent-profiles/general").await, 403);
+    // The grant check runs before the lookup: a name that does not exist is 403, not 404.
+    assert_eq!(get_json(&other, "/admin/agent-profiles/no_such_profile").await.0, 403);
+    assert_eq!(send(&other, reqwest::Method::DELETE, "/admin/agent-profiles/no_such_profile").await, 403);
+
+    // Read is enough for the GETs and not for the mutations.
+    let reader = admin_with(&[("read", "admin:agent_profiles")]).await;
+    let (st, list) = get_json(&reader, "/admin/agent-profiles").await;
+    assert_eq!(st, 200);
+    assert_eq!(list["items"][0]["name"], "general", "the seeded profile: {list}");
+    assert_eq!(get_json(&reader, "/admin/agent-profiles/general").await.0, 200);
+    let (st, err) = put_profile(&reader, "x", &profile()).await;
+    assert_eq!((st, err["code"].as_str()), (403, Some("forbidden")));
+    assert_eq!(send(&reader, reqwest::Method::DELETE, "/admin/agent-profiles/general").await, 403);
+    assert_eq!(get_json(&reader, "/admin/agent-profiles/general").await.0, 200, "still there");
+
+    // The unauthenticated caller gets 401.
+    let r = reqwest::get(format!("http://{}/admin/agent-profiles", reader.addr)).await.unwrap();
+    assert_eq!(r.status().as_u16(), 401);
+}
+
+#[tokio::test]
+async fn put_creates_then_updates_with_201_then_200() {
+    let a = admin_with(PROFILES).await;
+    let (st, v) = put_profile(&a, "researcher", &profile()).await;
+    assert_eq!(st, 201, "{v}");
+    assert_eq!(v["name"], "researcher");
+    assert_eq!(v["max_iterations"], 10);
+    assert_eq!(v["timeout_seconds"], 300);
+    assert_eq!(v["default_deadline_seconds"], 3600);
+    assert_eq!(v["modes"], "both");
+    assert_eq!(v["model"], Value::Null);
+    assert_eq!(v["max_output_tokens"], Value::Null);
+    assert!(v.get("warnings").is_none(), "no warnings key when empty: {v}");
+
+    let mut upd = profile();
+    upd["description"] = json!("Looks things up, twice");
+    upd["max_iterations"] = json!(3);
+    upd["max_output_tokens"] = json!(1000);
+    upd["modes"] = json!("foreground");
+    let (st, v) = put_profile(&a, "researcher", &upd).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["description"], "Looks things up, twice");
+    let (st, got) = get_json(&a, "/admin/agent-profiles/researcher").await;
+    assert_eq!(st, 200);
+    assert_eq!((got["max_iterations"].clone(), got["max_output_tokens"].clone(), got["modes"].clone()), (json!(3), json!(1000), json!("foreground")));
+    assert_eq!(send(&a, reqwest::Method::DELETE, "/admin/agent-profiles/researcher").await, 204);
+    assert_eq!(get_json(&a, "/admin/agent-profiles/researcher").await.0, 404);
+    assert_eq!(send(&a, reqwest::Method::DELETE, "/admin/agent-profiles/researcher").await, 404);
+}
+
+#[tokio::test]
+async fn put_warns_on_unmatched_tool_items() {
+    let a = admin_with(&[
+        ("admin", "admin:agent_profiles"),
+        ("admin", "admin:capabilities"),
+        ("admin", "admin:tools"),
+    ])
+    .await;
+    let (st, v) = put_capability(&a, "search", &manifest("search", None)).await;
+    assert_eq!(st, 201, "{v}");
+    let tool = json!({
+        "name": "http_get", "image": format!("registry.example/http_get@sha256:{}", "0".repeat(64)),
+        "description": "d", "args_json_schema": {"type": "object"}, "credentials": [],
+        "timeout_seconds": 30, "needs_workspace": false,
+    });
+    let r = a.client.put(format!("http://{}/admin/registry/tools/http_get", a.addr)).bearer_auth(&a.token).json(&tool).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+
+    let mut body = profile();
+    body["tools"] = json!(["*", "http_get", "search__*", "search__query", "nope", "ghost__*", "ghost__x"]);
+    let (st, v) = put_profile(&a, "p", &body).await;
+    assert_eq!(st, 201, "a warning never refuses: {v}");
+    let warnings: Vec<&str> = v["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
+    assert_eq!(warnings.len(), 3, "{warnings:?}");
+    for bad in ["\"nope\"", "\"ghost__*\"", "\"ghost__x\""] {
+        assert!(warnings.iter().any(|w| w.contains(bad)), "{bad} in {warnings:?}");
+    }
+    // The stored profile keeps every item, warned or not.
+    let (_, got) = get_json(&a, "/admin/agent-profiles/p").await;
+    assert_eq!(got["tools"].as_array().unwrap().len(), 7);
+}
+
+#[tokio::test]
+async fn put_refuses_bad_fields_by_name() {
+    let a = admin_with(PROFILES).await;
+    let long = |n: usize| "x".repeat(n);
+    let with = |k: &str, v: Value| {
+        let mut b = profile();
+        b[k] = v;
+        b
+    };
+    let cases: Vec<(&str, &str, Value)> = vec![
+        ("p", "description", with("description", json!(""))),
+        ("p", "description", with("description", json!(long(301)))),
+        ("p", "description", with("description", json!("   "))),
+        ("p", "description", with("description", json!("line\nbreak"))),
+        ("p", "description", with("description", json!("nul\u{0}byte"))),
+        ("p", "description", with("description", json!("c1\u{85}char"))),
+        ("p", "description", with("description", json!("sep\u{2028}arator"))),
+        ("p", "description", with("description", json!(7))),
+        ("p", "system_prompt", with("system_prompt", json!(""))),
+        ("p", "system_prompt", with("system_prompt", json!(long(32001)))),
+        ("p", "tools", with("tools", json!((0..129).map(|i| format!("t{i}")).collect::<Vec<_>>()))),
+        ("p", "tools", with("tools", json!(["ok", 5]))),
+        ("p", "tools", with("tools", json!("*"))),
+        ("p", "system_prompt", with("system_prompt", json!("nul\u{0}prompt"))),
+        ("p", "tools", with("tools", json!(["ok", "nul\u{0}tool"]))),
+        ("p", "tools", with("tools", json!([long(129)]))),
+        ("p", "tools", with("tools", json!(["x/y"]))),
+        ("p", "tools", with("tools", json!(["a.b"]))),
+        ("p", "tools", with("tools", json!(["has space"]))),
+        ("p", "tools", with("tools", json!(["a*b"]))),
+        ("p", "tools", with("tools", json!(["__*"]))),
+        ("p", "tools", with("tools", json!([""]))),
+        ("p", "tools", with("tools", json!(["dup", "dup"]))),
+        ("p", "max_iterations", with("max_iterations", json!(0))),
+        ("p", "max_iterations", with("max_iterations", json!(26))),
+        ("p", "max_iterations", with("max_iterations", json!("3"))),
+        ("p", "max_output_tokens", with("max_output_tokens", json!(0))),
+        ("p", "max_output_tokens", with("max_output_tokens", json!(4097))),
+        ("p", "timeout_seconds", with("timeout_seconds", json!(9))),
+        ("p", "timeout_seconds", with("timeout_seconds", json!(601))),
+        ("p", "default_deadline_seconds", with("default_deadline_seconds", json!(29))),
+        ("p", "default_deadline_seconds", with("default_deadline_seconds", json!(86401))),
+        ("p", "modes", with("modes", json!("sometimes"))),
+        ("p", "model", with("model", json!(5))),
+        ("p", "name", with("name", json!("other"))),
+        ("Bad", "name", profile()),
+        ("a__b", "name", profile()),
+        ("_a", "name", profile()),
+        ("a-b", "name", profile()),
+        ("n123456789012345678901234567890123456789012345678901234567890x", "name", profile()),
+        ("p", "body", with("surprise", json!(1))),
+    ];
+    for (name, field, body) in &cases {
+        let (st, v) = put_profile(&a, name, body).await;
+        assert_eq!((st, v["field"].as_str()), (400, Some(*field)), "{name} {body}: {v}");
+    }
+    let (st, v) = put_profile(&a, "p", &json!({"description": "d", "tools": []})).await;
+    assert_eq!((st, v["field"].as_str()), (400, Some("system_prompt")), "{v}");
+    let (st, v) = put_profile(&a, "p", &json!({"system_prompt": "s", "tools": []})).await;
+    assert_eq!((st, v["field"].as_str()), (400, Some("description")), "{v}");
+    let (st, v) = put_profile(&a, "p", &json!({"description": "d", "system_prompt": "s"})).await;
+    assert_eq!((st, v["field"].as_str()), (400, Some("tools")), "{v}");
+    // The boundary values are accepted: the rejections above are about the property under test only.
+    let mixed = with("tools", json!(["Bad-Name", "cap__search-docs", "cap__listFiles", "cap-x__*"]));
+    assert_eq!(put_profile(&a, "mixed", &mixed).await.0, 201, "model-visible names are [A-Za-z0-9_-]");
+    let edge = json!({
+        "description": long(300), "system_prompt": long(32000), "tools": (0..127).map(|i| format!("t{i}")).chain([long(128)]).collect::<Vec<_>>(),
+        "max_iterations": 25, "max_output_tokens": 4096, "timeout_seconds": 600, "default_deadline_seconds": 86400, "modes": "background",
+    });
+    assert_eq!(put_profile(&a, "edge", &edge).await.0, 201);
+    assert_eq!(put_profile(&a, &"n".repeat(61), &profile()).await.0, 201);
+    let lows = json!({"description": "d", "system_prompt": "s", "tools": [], "max_iterations": 1, "max_output_tokens": 1,
+        "timeout_seconds": 10, "default_deadline_seconds": 30});
+    assert_eq!(put_profile(&a, "lows", &lows).await.0, 201);
+    let (_, list) = get_json(&a, "/admin/agent-profiles").await;
+    assert_eq!(list["items"].as_array().unwrap().len(), 5, "general + the four accepted: {list}");
+}
+
+#[tokio::test]
+async fn put_refuses_a_model_not_allowed() {
+    let a = admin_with(PROFILES).await;
+    let mut b = profile();
+    b["model"] = json!("coordinator-model");
+    assert_eq!(put_profile(&a, "coord", &b).await.0, 201, "the coordinator model is always allowed");
+    b["model"] = json!("allowed-model");
+    let (st, v) = put_profile(&a, "other", &b).await;
+    assert_eq!((st, v["field"].as_str()), (400, Some("model")), "not allowed by default: {v}");
+
+    // The same body on a server whose KUBECLAW_GATEWAY_ALLOWED_MODELS lists it.
+    let addr = spawn_admin_server_with_limits(&a, AgentLimits {
+        coordinator_model: "coordinator-model".into(),
+        allowed_models: vec!["allowed-model".into()],
+        max_output_tokens: 4096,
+    })
+    .await;
+    let token = http_login(addr, "admin", "admin password 123").await;
+    let r = a.client.put(format!("http://{addr}/admin/agent-profiles/other")).bearer_auth(&token).json(&b).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 201);
+    // And the configured output ceiling is the server's, not a constant.
+    let mut hi = profile();
+    hi["max_output_tokens"] = json!(4097);
+    let r = a.client.put(format!("http://{addr}/admin/agent-profiles/hi")).bearer_auth(&token).json(&hi).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+}
+
+/// A second admin server on the same database with other limits (the `admin` login of `a` works against it too).
+async fn spawn_admin_server_with_limits(a: &Admin, limits: AgentLimits) -> std::net::SocketAddr {
+    use kubeclaw_coordinator::{admin_router, AdminState, ConnectionRegistry, LocalAuthenticator};
+    use kubeclaw_policy::SqlPolicyEngine;
+    use std::sync::Arc;
+    let state = Arc::new(
+        AdminState::new(
+            Arc::new(LocalAuthenticator::new(a.pool.clone())),
+            Arc::new(SqlPolicyEngine::new(a.pool.clone())),
+            a.pool.clone(),
+            Arc::new(Catalog::default()),
+            Arc::new(ConnectionRegistry::new()),
+            KeyRing::generate("k1"),
+            Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+            kubeclaw_coordinator::admin::ChannelVerifiers::all_for_tests(),
+            limits,
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, admin_router(state)).await.unwrap() });
+    addr
+}
+
+#[tokio::test]
+async fn twenty_first_put_is_409() {
+    let a = admin_with(PROFILES).await;
+    // `general` is seeded: 19 more fill the table.
+    for i in 0..19 {
+        assert_eq!(put_profile(&a, &format!("p{i}"), &profile()).await.0, 201, "profile {i}");
+    }
+    let (st, v) = put_profile(&a, "one_too_many", &profile()).await;
+    assert_eq!((st, v["code"].as_str()), (409, Some("limit_reached")), "{v}");
+    assert_eq!(get_json(&a, "/admin/agent-profiles/one_too_many").await.0, 404, "nothing written");
+    // Updating one at the cap is still allowed, and a delete frees a slot.
+    assert_eq!(put_profile(&a, "p0", &profile()).await.0, 200);
+    assert_eq!(send(&a, reqwest::Method::DELETE, "/admin/agent-profiles/p1").await, 204);
+    assert_eq!(put_profile(&a, "one_too_many", &profile()).await.0, 201);
+}
+
+async fn run_for(a: &Admin, user: Uuid, conv: Uuid, profile: &str, status: kubeclaw_store::agent_run::RunStatus) -> Uuid {
+    use kubeclaw_store::agent_run::{self, NewRun};
+    agent_run::insert(
+        &a.pool,
+        &NewRun {
+            id: None,
+            profile: profile.into(),
+            mode: "foreground".into(),
+            principal: user,
+            conversation_id: conv,
+            channel_instance_id: "c1".into(),
+            conversation_ref: "room".into(),
+            parent_turn_id: "t1".into(),
+            parent_tool_use_id: "tu1".into(),
+            task_id: None,
+            status,
+            profile_snapshot: json!({"name": profile, "system_prompt": "secret prompt"}),
+            effective_tools: json!(["a"]),
+            model: None,
+            task_text: "do the thing".into(),
+        },
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn runs_require_admin_agent_runs() {
+    let a = admin_with(&[("admin", "admin:agent_profiles"), ("admin", "admin:tasks")]).await;
+    let id = Uuid::new_v4();
+    assert_eq!(get_json(&a, "/admin/agent-runs").await.0, 403);
+    assert_eq!(get_json(&a, &format!("/admin/agent-runs/{id}")).await.0, 403);
+    let r = reqwest::get(format!("http://{}/admin/agent-runs", a.addr)).await.unwrap();
+    assert_eq!(r.status().as_u16(), 401);
+    let reader = admin_with(&[("read", "admin:agent_runs")]).await;
+    assert_eq!(get_json(&reader, "/admin/agent-runs").await.0, 200);
+    let (st, v) = get_json(&reader, &format!("/admin/agent-runs/{id}")).await;
+    assert_eq!((st, v["code"].as_str()), (404, Some("not_found")));
+    assert_eq!(get_json(&reader, "/admin/agent-runs/not-a-uuid").await.0, 400);
+    // The runs grant does not open the profiles.
+    assert_eq!(get_json(&reader, "/admin/agent-profiles").await.0, 403);
+}
+
+#[tokio::test]
+async fn runs_list_filters_and_paginates() {
+    use kubeclaw_store::agent_run::RunStatus;
+    use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
+    let a = admin_with(&[("read", "admin:agent_runs")]).await;
+    insert_channel(&a.pool, "c1", "none").await;
+    let alice = insert_user(&a.pool, "alice", None, "active").await;
+    let bob = insert_user(&a.pool, "bob", None, "active").await;
+    let mk_conv = |r: &'static str| {
+        let pool = a.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Uuid>(
+                "INSERT INTO conversation (id, channel_instance_id, conversation_ref) VALUES (gen_random_uuid(), 'c1', $1) RETURNING id",
+            )
+            .bind(r)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let (c1, c2) = (mk_conv("r1").await, mk_conv("r2").await);
+    let r1 = run_for(&a, alice, c1, "general", RunStatus::Running).await;
+    let r2 = run_for(&a, alice, c1, "other", RunStatus::Running).await;
+    let r3 = run_for(&a, bob, c2, "general", RunStatus::Running).await;
+    let r4 = run_for(&a, alice, c1, "general", RunStatus::Running).await;
+    sqlx::query("UPDATE agent_run SET status = 'failed', ended_at = now() WHERE id = $1").bind(r4).execute(&a.pool).await.unwrap();
+    let ids = |v: &Value| -> Vec<String> { v["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap().to_string()).collect() };
+    let s = |u: Uuid| u.to_string();
+
+    // Newest first, whole list.
+    let (st, all) = get_json(&a, "/admin/agent-runs").await;
+    assert_eq!(st, 200);
+    assert_eq!(ids(&all), vec![s(r4), s(r3), s(r2), s(r1)]);
+    assert_eq!(all["next_cursor"], Value::Null);
+    assert!(all["items"][0].get("task_text").is_none() && all["items"][0].get("profile_snapshot").is_none(), "a list row is a summary");
+
+    // Pagination: limit 3 leaves a cursor, the second page ends it, no overlap.
+    let (_, p1) = get_json(&a, "/admin/agent-runs?limit=3").await;
+    assert_eq!(ids(&p1), vec![s(r4), s(r3), s(r2)]);
+    let cursor = p1["next_cursor"].as_str().expect("a cursor");
+    let (_, p2) = get_json(&a, &format!("/admin/agent-runs?limit=3&cursor={cursor}")).await;
+    assert_eq!(ids(&p2), vec![s(r1)]);
+    assert_eq!(p2["next_cursor"], Value::Null);
+    assert_eq!(get_json(&a, "/admin/agent-runs?cursor=garbage").await.0, 400);
+    assert_eq!(get_json(&a, "/admin/agent-runs?limit=0").await.0, 400);
+
+    // Each filter alone, and combined.
+    assert_eq!(ids(&get_json(&a, "/admin/agent-runs?principal=bob").await.1), vec![s(r3)]);
+    assert_eq!(ids(&get_json(&a, &format!("/admin/agent-runs?conversation={c2}")).await.1), vec![s(r3)]);
+    assert_eq!(ids(&get_json(&a, "/admin/agent-runs?status=failed").await.1), vec![s(r4)]);
+    assert_eq!(ids(&get_json(&a, "/admin/agent-runs?profile=other").await.1), vec![s(r2)]);
+    assert_eq!(ids(&get_json(&a, &format!("/admin/agent-runs?principal=alice&conversation={c1}&status=running&profile=general")).await.1), vec![s(r1)]);
+    assert_eq!(get_json(&a, "/admin/agent-runs?principal=nobody").await.0, 404);
+    assert_eq!(get_json(&a, "/admin/agent-runs?status=weird").await.0, 400);
+    assert_eq!(get_json(&a, "/admin/agent-runs?conversation=nope").await.0, 400);
+
+    // One run in full.
+    let (st, one) = get_json(&a, &format!("/admin/agent-runs/{r2}")).await;
+    assert_eq!(st, 200);
+    assert_eq!(one["task_text"], "do the thing");
+    assert_eq!(one["profile_snapshot"]["system_prompt"], "secret prompt");
+    assert_eq!(one["effective_tools"], json!(["a"]));
+    assert_eq!(one["status"], "running");
+}

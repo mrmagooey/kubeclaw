@@ -1223,6 +1223,189 @@ pub fn newly_mandatory_hooks(
     mandatory_guard_hooks(new_hooks, new_config).into_iter().filter(|k| !before.contains(k)).collect()
 }
 
+/// The operator limits an agent profile is checked against: the coordinator's configured model and output-token ceiling
+/// (`KUBECLAW_MODEL`, `KUBECLAW_MAX_OUTPUT_TOKENS`) and `KUBECLAW_GATEWAY_ALLOWED_MODELS`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentLimits {
+    pub coordinator_model: String,
+    pub allowed_models: Vec<String>,
+    pub max_output_tokens: u32,
+}
+
+impl AgentLimits {
+    /// For test fixtures only (not compiled into a shipped binary). Placeholder values for `AdminState::new` (tests): model `coordinator-model`, no extra allowed models, 4096 tokens.
+    #[cfg(any(test, feature = "test-fakes"))]
+    pub fn default_for_tests() -> Self {
+        Self { coordinator_model: "coordinator-model".to_string(), allowed_models: Vec::new(), max_output_tokens: 4096 }
+    }
+}
+
+const AGENT_PROFILE_FIELDS: &[&str] = &[
+    "name",
+    "description",
+    "system_prompt",
+    "model",
+    "tools",
+    "max_iterations",
+    "max_output_tokens",
+    "timeout_seconds",
+    "default_deadline_seconds",
+    "modes",
+];
+
+/// Spec section 4.2: every field rule of an agent profile PUT body, as `(field, message)` pairs (empty = valid).
+/// `description`, `system_prompt` and `tools` are required. The numeric fields, `model` and `modes` are optional (the
+/// defaults are applied by the route); present-but-wrong-typed values are errors, never silently defaulted. The
+/// description rules mirror the table CHECK (no U+0000-1F, U+007F-9F, U+2028/2029; not blank) so a client gets a
+/// field-named 400, never a database error. A `name` in the body must equal the URL name (`url_name`), which is checked
+/// with the capability-name rules plus the charset.
+pub fn agent_profile_errors(url_name: &str, body: &serde_json::Value, limits: &AgentLimits) -> Vec<(&'static str, String)> {
+    use serde_json::Value;
+    let mut errs: Vec<(&'static str, String)> = Vec::new();
+    let Some(obj) = body.as_object() else {
+        errs.push(("body", "the body must be a JSON object".to_string()));
+        return errs;
+    };
+    for key in obj.keys() {
+        if !AGENT_PROFILE_FIELDS.contains(&key.as_str()) {
+            errs.push(("body", format!("unknown field {key:?}")));
+        }
+    }
+
+    let mut name_errs = capability_name_errors(url_name);
+    if url_name.is_empty() || !url_name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+        name_errs.push("agent profile name must be lower-case letters, digits and single underscores".to_string());
+    }
+    if !name_errs.is_empty() {
+        errs.push(("name", name_errs.join("; ")));
+    }
+    if let Some(n) = obj.get("name") {
+        if n.as_str() != Some(url_name) {
+            errs.push(("name", format!("body name {n} does not match URL name {url_name:?}")));
+        }
+    }
+
+    match obj.get("description") {
+        Some(Value::String(d)) => {
+            let n = d.chars().count();
+            if !(1..=300).contains(&n) {
+                errs.push(("description", "description must be 1 to 300 characters".to_string()));
+            } else if d.trim().is_empty() {
+                errs.push(("description", "description must not be blank".to_string()));
+            } else if d
+                .chars()
+                .any(|c| matches!(c, '\u{0}'..='\u{1f}' | '\u{7f}'..='\u{9f}' | '\u{2028}' | '\u{2029}'))
+            {
+                errs.push(("description", "description must not contain control characters".to_string()));
+            }
+        }
+        _ => errs.push(("description", "description is required and must be a string".to_string())),
+    }
+
+    match obj.get("system_prompt") {
+        Some(Value::String(p)) => {
+            if !(1..=32000).contains(&p.chars().count()) {
+                errs.push(("system_prompt", "system_prompt must be 1 to 32000 characters".to_string()));
+            } else if p.contains('\0') {
+                errs.push(("system_prompt", "system_prompt must not contain NUL".to_string()));
+            }
+        }
+        _ => errs.push(("system_prompt", "system_prompt is required and must be a string".to_string())),
+    }
+
+    match obj.get("model") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(m)) => {
+            if *m != limits.coordinator_model && !limits.allowed_models.contains(m) {
+                errs.push((
+                    "model",
+                    format!("model {m:?} is neither the coordinator model nor in KUBECLAW_GATEWAY_ALLOWED_MODELS"),
+                ));
+            }
+        }
+        Some(_) => errs.push(("model", "model must be a string or null".to_string())),
+    }
+
+    match obj.get("tools") {
+        Some(Value::Array(items)) => {
+            if items.len() > 128 {
+                errs.push(("tools", "tools must have at most 128 items".to_string()));
+            }
+            let mut seen = std::collections::HashSet::new();
+            for t in items {
+                match t.as_str() {
+                    Some(s) if agent_tool_item_ok(s) => {
+                        if !seen.insert(s) {
+                            errs.push(("tools", format!("tools item {s:?} is listed twice")));
+                        }
+                    }
+                    _ => errs.push((
+                        "tools",
+                        "every tools item must be \"*\", a tool name, \"<capability>__<tool>\" or \"<capability>__*\": 1 to 128 characters of A-Z, a-z, 0-9, _ and -".to_string(),
+                    )),
+                }
+            }
+        }
+        _ => errs.push(("tools", "tools is required and must be an array of strings".to_string())),
+    }
+
+    let int_field = |field: &'static str, lo: i64, hi: i64, errs: &mut Vec<(&'static str, String)>| match obj.get(field) {
+        None => {}
+        Some(v) => match v.as_i64() {
+            Some(n) if (lo..=hi).contains(&n) => {}
+            _ => errs.push((field, format!("{field} must be an integer from {lo} to {hi}"))),
+        },
+    };
+    int_field("max_iterations", 1, 25, &mut errs);
+    int_field("timeout_seconds", 10, 600, &mut errs);
+    int_field("default_deadline_seconds", 30, 86400, &mut errs);
+    match obj.get("max_output_tokens") {
+        None | Some(Value::Null) => {}
+        Some(v) => match v.as_i64() {
+            Some(n) if (1..=i64::from(limits.max_output_tokens)).contains(&n) => {}
+            _ => errs.push((
+                "max_output_tokens",
+                format!("max_output_tokens must be an integer from 1 to {} (KUBECLAW_MAX_OUTPUT_TOKENS)", limits.max_output_tokens),
+            )),
+        },
+    }
+
+    match obj.get("modes") {
+        None => {}
+        Some(Value::String(m)) if kubeclaw_store::agent_profile::AgentMode::parse(m).is_some() => {}
+        _ => errs.push(("modes", "modes must be one of foreground, background, both".to_string())),
+    }
+    errs
+}
+
+/// A `tools` item: `"*"`, or 1..=128 characters of `[A-Za-z0-9_-]` (the model-visible tool-name charset: a capability tool is
+/// `<cap>__<raw>` and the raw MCP name may be `[A-Za-z0-9_-]{1,64}`), optionally ending in `__*` after a non-empty prefix.
+fn agent_tool_item_ok(s: &str) -> bool {
+    let name_chars = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    s == "*" || (s.len() <= 128 && (name_chars(s) || s.strip_suffix("__*").is_some_and(name_chars)))
+}
+
+/// Spec 4.2: a profile `tools` item that matches no registered tool name and no capability prefix. `"*"` always matches.
+/// `tool_names` are registered tool names, `capabilities` registered capability names (`<cap>__*` matches the prefix).
+pub fn agent_profile_tool_warnings(tools: &[String], tool_names: &[String], capabilities: &[String]) -> Vec<String> {
+    tools
+        .iter()
+        .filter(|t| {
+            if t.as_str() == "*" {
+                return false;
+            }
+            match t.strip_suffix("__*") {
+                Some(cap) => !capabilities.iter().any(|c| c == cap),
+                None => {
+                    !tool_names.iter().any(|n| n == *t)
+                        && !t.split_once("__").is_some_and(|(cap, _)| capabilities.iter().any(|c| c == cap))
+                }
+            }
+        })
+        .map(|t| format!("tools item {t:?} matches no registered tool or capability"))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3767,5 +3950,70 @@ mod workload_tests {
         let m2 = tools_manifest(Some(&["rich"]), &[("rich", &real)], &[], &[], &[]);
         assert!(tools_surface_warnings(m2.tools.as_ref(), Some(&s)).is_empty());
         assert!(tools_surface_warnings(None, Some(&s)).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod agent_profile_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn limits() -> AgentLimits {
+        AgentLimits { coordinator_model: "m".into(), allowed_models: vec!["ok".into()], max_output_tokens: 100 }
+    }
+    fn fields(name: &str, body: serde_json::Value) -> Vec<&'static str> {
+        agent_profile_errors(name, &body, &limits()).into_iter().map(|(f, _)| f).collect()
+    }
+    fn good() -> serde_json::Value {
+        json!({"description": "d", "system_prompt": "s", "tools": ["*"]})
+    }
+
+    #[test]
+    fn a_minimal_and_a_full_profile_are_valid() {
+        assert!(fields("p", good()).is_empty());
+        let full = json!({"name": "p", "description": "d", "system_prompt": "s", "model": "ok", "tools": ["a__*", "t"],
+            "max_iterations": 25, "max_output_tokens": 100, "timeout_seconds": 10, "default_deadline_seconds": 86400, "modes": "both"});
+        assert!(fields("p", full).is_empty());
+        assert!(fields("a_b1", good()).is_empty());
+    }
+
+    #[test]
+    fn each_rule_names_its_field() {
+        let mut b = good();
+        b["description"] = json!("tab\there");
+        assert_eq!(fields("p", b), vec!["description"]);
+        let mut b = good();
+        b["model"] = json!("nope");
+        assert_eq!(fields("p", b), vec!["model"]);
+        let mut b = good();
+        b["max_output_tokens"] = json!(101);
+        assert_eq!(fields("p", b), vec!["max_output_tokens"]);
+        let mut b = good();
+        b["tools"] = json!([1]);
+        assert_eq!(fields("p", b), vec!["tools"]);
+        assert_eq!(fields("A", good()), vec!["name"]);
+        assert_eq!(fields("p", json!([])), vec!["body"]);
+    }
+
+    #[test]
+    fn tools_items_use_the_model_visible_charset() {
+        for ok in ["*", "Bad-Name", "cap__search-docs", "cap__listFiles", "a__*", "x-y__*"] {
+            let mut b = good();
+            b["tools"] = json!([ok]);
+            assert!(fields("p", b).is_empty(), "{ok}");
+        }
+        for bad in ["has space", "a*b", "__*", "x/y", "a.b", "", "**"] {
+            let mut b = good();
+            b["tools"] = json!([bad]);
+            assert_eq!(fields("p", b), vec!["tools"], "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn tool_warnings_cover_exact_names_wildcards_and_capability_prefixes() {
+        let tools: Vec<String> = ["*", "t", "c__*", "c__x", "zz", "d__*", "d__y"].iter().map(|s| s.to_string()).collect();
+        let w = agent_profile_tool_warnings(&tools, &["t".to_string()], &["c".to_string()]);
+        assert_eq!(w.len(), 3, "{w:?}");
+        assert!(w[0].contains("\"zz\"") && w[1].contains("\"d__*\"") && w[2].contains("\"d__y\""), "{w:?}");
     }
 }

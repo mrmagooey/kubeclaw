@@ -126,6 +126,7 @@ fn request(principal: PrincipalId, capability: &str, id: &str) -> AuthzRequest {
         channel: None,
         via: Some(format!("capability:{capability}")),
         rationale: None,
+        agent_run: None,
     }
 }
 

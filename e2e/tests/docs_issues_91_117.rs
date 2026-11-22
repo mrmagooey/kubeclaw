@@ -188,9 +188,9 @@ fn limits_of_the_contract_are_documented() {
         "A capability that declares the principal-lifecycle hooks is told that a user was disabled or erased", "events are not retroactive", "section 5m", "section 5j", "`image` is a provenance field",
     ]);
     // Per-tool authorization really is per capability in the code the guide describes.
-    // authorize_capability and the task-event worker both reach this one chokepoint (whitespace-normalised).
+    // authorize_capability and the task-event worker both reach this one chokepoint (whitespace-normalised); `agent_run` is lineage only (subagents Q20).
     let tools = read_norm("crates/coordinator/src/turn/tools.rs");
-    assert!(tools.contains("authorize_resource( policy, principal, channel_instance, format!(\"capability:{capability}\"), None, )"), "authorization resource changed: update guide 5j");
+    assert!(tools.contains("authorize_resource( policy, principal, channel_instance, format!(\"capability:{capability}\"), None, agent_run, )"), "authorization resource changed: update guide 5j");
 }
 
 #[test]

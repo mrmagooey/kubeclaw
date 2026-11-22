@@ -1,0 +1,966 @@
+//! Subagents, task 6 (docs/specs/2026-11-21-v2-subagents.md 4.5, Q16, Q17, Q22, R1-R5, P3): `kubeclaw/start_agent` creates a background
+//! task plus a `pending` run; the agent pass of a task tick claims it and spawns the run; the result arrives through the ordinary task
+//! delivery path; a watcher on the task row stops the run when the task ends.
+//!
+//! The model is a `Router`: parent requests (and the follow-up turns task delivery starts) go to a scripted `FakeLlm`; a run's requests
+//! take the next script registered under the run's task text. A script can `Never` finish, which holds a run in its model call until
+//! something stops it. Tests wait on events (a run request arriving, the in-flight set draining), never on fixed sleeps.
+//! Every refusal test has an accepted twin that differs only in the property under test.
+
+mod common;
+
+use async_trait::async_trait;
+use futures::StreamExt;
+use common::{grant_both, insert_channel, insert_tool, insert_user, rich_deps, seed_capability_with_uses, seed_service_principal, tool, RecordingSink};
+use kubeclaw_broker::{DelegationClaims, DelegationMode};
+use kubeclaw_coordinator::capability::CallResult;
+use kubeclaw_coordinator::config::BackgroundConfig;
+use kubeclaw_coordinator::gateway::{router, GatewayConfig, GatewayState};
+use kubeclaw_coordinator::jobs::{FakeJobRunner, JobResult};
+use kubeclaw_coordinator::llm::{CompletionRequest, CompletionStream, FakeLlm, LlmProvider, StreamEvent};
+use kubeclaw_coordinator::task::agent::{
+    AGENT_CAPACITY_TEXT, AGENT_QUOTA_TEXT, AGENT_REGISTRATION_FAILED_TEXT, RESTART_TEXT,
+};
+use kubeclaw_coordinator::task::background::BackgroundJobs;
+use kubeclaw_coordinator::task::delivery::{tool_use_id, DeliveryOutcome};
+use kubeclaw_coordinator::task::tools::{CancelTaskBuiltin, JoinTasksBuiltin};
+use kubeclaw_coordinator::task::{agent_pass, task_header, task_tick, task_tick_and_wait, task_tick_groups_and_wait, AGENT_TIMEOUT_RESULT_TEXT, JOIN_HINT};
+use kubeclaw_coordinator::turn::agent::{run_metrics, SYSTEM_PREFIX};
+use kubeclaw_coordinator::turn::control::{AgentRunLimits, TurnControl};
+use kubeclaw_coordinator::turn::tools::{BuiltinTool, CallMeta};
+use kubeclaw_coordinator::turn::{run_turn, TurnContext, TurnDeps};
+use kubeclaw_coordinator::FakeCapability;
+use kubeclaw_policy::SqlPolicyEngine;
+use kubeclaw_store::task::{self as store_task, TaskId};
+use kubeclaw_store::PrincipalId;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use uuid::Uuid;
+
+const START: &str = "kubeclaw/start_agent";
+const CHAN: &str = "chan-a";
+const WAIT: Duration = Duration::from_secs(30);
+/// The watcher's poll in these tests: short, so a stop is seen quickly (the production default is seconds).
+const POLL: Duration = Duration::from_millis(25);
+
+// ------------------------------------------------------------------------------------------------ the model
+
+enum Script {
+    Events(Vec<StreamEvent>),
+    /// The model call never returns: the run is held inside it until something drops it.
+    Never,
+    /// The model call answers `text` only after the gate is signalled.
+    Gated(Arc<tokio::sync::Notify>, String),
+}
+
+struct Router {
+    parent: FakeLlm,
+    runs: Mutex<HashMap<String, VecDeque<Script>>>,
+    run_reqs: Mutex<Vec<CompletionRequest>>,
+    entered: tokio::sync::Notify,
+}
+
+impl Router {
+    fn new(parent: Vec<Vec<StreamEvent>>) -> Self {
+        Router { parent: FakeLlm::scripted(parent), runs: Mutex::default(), run_reqs: Mutex::default(), entered: tokio::sync::Notify::new() }
+    }
+    fn run(self, task: &str, turns: Vec<Vec<StreamEvent>>) -> Self {
+        self.runs.lock().unwrap().insert(task.to_string(), turns.into_iter().map(Script::Events).collect());
+        self
+    }
+    /// The run of `task` answers its first request with `first`, then its second request never returns.
+    fn run_then_never(self, task: &str, first: Vec<StreamEvent>) -> Self {
+        self.runs.lock().unwrap().insert(task.to_string(), VecDeque::from([Script::Events(first), Script::Never]));
+        self
+    }
+    fn run_gated(self, task: &str, gate: Arc<tokio::sync::Notify>, text: &str) -> Self {
+        self.runs.lock().unwrap().insert(task.to_string(), VecDeque::from([Script::Gated(gate, text.to_string())]));
+        self
+    }
+    fn run_never(self, task: &str) -> Self {
+        self.runs.lock().unwrap().insert(task.to_string(), VecDeque::from([Script::Never]));
+        self
+    }
+    fn run_requests(&self) -> Vec<CompletionRequest> {
+        self.run_reqs.lock().unwrap().clone()
+    }
+    fn parent_requests(&self) -> Vec<CompletionRequest> {
+        self.parent.requests()
+    }
+    /// Completes once at least `n` run requests have arrived (an event, not a sleep).
+    async fn wait_run_requests(&self, n: usize) {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let notified = self.entered.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.run_reqs.lock().unwrap().len() >= n {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("fewer than {n} run requests arrived"));
+    }
+}
+
+fn is_run_request(req: &CompletionRequest) -> bool {
+    req.system.as_deref().is_some_and(|s| s.starts_with(SYSTEM_PREFIX))
+}
+
+#[async_trait]
+impl LlmProvider for Router {
+    async fn complete(&self, req: CompletionRequest) -> anyhow::Result<CompletionStream> {
+        if !is_run_request(&req) {
+            return self.parent.complete(req).await;
+        }
+        let task = req.messages.first().and_then(|m| m.content.as_str()).unwrap_or_default().to_string();
+        self.run_reqs.lock().unwrap().push(req);
+        self.entered.notify_waiters();
+        let turn = {
+            let mut runs = self.runs.lock().unwrap();
+            runs.get_mut(&task).and_then(VecDeque::pop_front).or_else(|| runs.get_mut("*").and_then(VecDeque::pop_front))
+        };
+        match turn.ok_or_else(|| anyhow::anyhow!("Router: no scripted turn for the run of {task:?}"))? {
+            Script::Events(events) => Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok).collect::<Vec<_>>()))),
+            Script::Never => Ok(Box::pin(futures::stream::pending())),
+            Script::Gated(gate, text) => Ok(Box::pin(
+                futures::stream::once(async move {
+                    gate.notified().await;
+                    Ok(StreamEvent::TextDelta(text))
+                })
+                .chain(futures::stream::iter(vec![Ok(StreamEvent::End { stop_reason: "end_turn".into() })])),
+            )),
+        }
+    }
+    fn supports_images(&self) -> bool {
+        true
+    }
+}
+
+fn text_turn(t: &str) -> Vec<StreamEvent> {
+    vec![StreamEvent::TextDelta(t.to_string()), StreamEvent::End { stop_reason: "end_turn".into() }]
+}
+
+fn calls(list: &[(&str, &str, Value)]) -> Vec<StreamEvent> {
+    let mut ev: Vec<StreamEvent> = list
+        .iter()
+        .map(|(id, name, args)| StreamEvent::ToolCall { id: id.to_string(), name: name.to_string(), arguments: args.clone() })
+        .collect();
+    ev.push(StreamEvent::End { stop_reason: "tool_use".into() });
+    ev
+}
+
+fn start_call<'a>(id: &'a str, task: &str) -> (&'a str, &'static str, Value) {
+    (id, START, json!({"profile": "general", "task": task}))
+}
+
+fn job_ok(text: &str) -> JobResult {
+    JobResult::Ok(json!({"content": [{"type": "text", "text": text}], "isError": false}))
+}
+
+// ------------------------------------------------------------------------------------------------ the world
+
+struct W {
+    pool: PgPool,
+    _g: kubeclaw_test_support::Guard,
+    deps: Arc<TurnDeps>,
+    router: Arc<Router>,
+    cap: Arc<FakeCapability>,
+    principal: PrincipalId,
+}
+
+/// A user granted `start_agent` and the seeded `general` profile on channel `chan-a`, with registry tools `tools` (each granted). The
+/// watcher polls every `POLL`.
+async fn world_full(router: Router, jobs: FakeJobRunner, cap: FakeCapability, tools: &[&str], limits: Option<AgentRunLimits>) -> W {
+    let (pool, g) = kubeclaw_test_support::fresh_db().await;
+    let principal = insert_user(&pool, "ann").await;
+    insert_channel(&pool, CHAN).await;
+    for t in tools {
+        insert_tool(&pool, t).await;
+        grant_both(&pool, &principal, CHAN, &format!("tool:{t}")).await;
+    }
+    grant_both(&pool, &principal, CHAN, &format!("tool:{START}")).await;
+    grant_both(&pool, &principal, CHAN, "agent:general").await;
+    let router = Arc::new(router);
+    let jobs = Arc::new(jobs);
+    let cap = Arc::new(cap);
+    let mut deps = rich_deps(pool.clone(), router.clone(), cap.clone(), Arc::new(RecordingSink::default()));
+    deps.jobs = jobs.clone();
+    deps.background = Arc::new(BackgroundJobs::new(BackgroundConfig { poll_interval: POLL, ..Default::default() }));
+    if let Some(limits) = limits {
+        deps.turn_control = Arc::new(TurnControl::new(Duration::from_secs(60)).with_agent_run_limits(limits));
+    }
+    W { pool, _g: g, deps: Arc::new(deps), router, cap, principal }
+}
+
+async fn world(router: Router) -> W {
+    world_full(router, FakeJobRunner::new(HashMap::new()), FakeCapability::new(vec![], HashMap::new()), &[], None).await
+}
+
+async fn ctx(w: &W) -> TurnContext {
+    common::turn_ctx(&w.pool, w.principal, CHAN, "thread-1").await
+}
+
+/// The parent's turn: the model starts what the script says and answers.
+async fn turn(w: &W) {
+    tokio::time::timeout(WAIT, run_turn(&w.deps, ctx(w).await, Some("hi".to_string()), Vec::new()))
+        .await
+        .expect("run_turn must not hang")
+        .expect("run_turn");
+}
+
+/// The text of the tool_result answering `id` in the parent model's LAST request.
+fn parent_saw(w: &W, id: &str) -> String {
+    common::result_text(w.router.parent_requests().last().expect("a parent request"), id)
+}
+
+async fn idle(w: &W) {
+    tokio::time::timeout(WAIT, w.deps.background.wait_agents_idle()).await.expect("the background runs drain");
+}
+
+/// The agent pass alone, bounded: it claims the pending runs and spawns them. A whole tick would also deliver, and a fast run can finish
+/// (and be delivered) inside the same tick, which would make "what the next tick delivers" a race.
+async fn start_runs(w: &W) {
+    tokio::time::timeout(WAIT, agent_pass(&w.deps)).await.expect("the agent pass must not hang");
+}
+
+/// One tick, bounded.
+async fn tick(w: &W) -> Vec<(TaskId, DeliveryOutcome)> {
+    tokio::time::timeout(WAIT, task_tick_and_wait(&w.deps)).await.expect("a task tick must not hang")
+}
+
+#[derive(Debug)]
+struct Run {
+    id: Uuid,
+    status: String,
+    task_id: Option<Uuid>,
+    parent_tool_use_id: String,
+    iterations: i32,
+    model_calls: i32,
+    preview: String,
+}
+
+async fn runs(pool: &PgPool) -> Vec<Run> {
+    let rows: Vec<(Uuid, String, Option<Uuid>, String, i32, i32, String)> = sqlx::query_as(
+        "SELECT id, status, task_id, parent_tool_use_id, iterations, model_calls, result_preview FROM agent_run ORDER BY created_at, id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    rows.into_iter()
+        .map(|(id, status, task_id, parent_tool_use_id, iterations, model_calls, preview)| Run {
+            id,
+            status,
+            task_id,
+            parent_tool_use_id,
+            iterations,
+            model_calls,
+            preview,
+        })
+        .collect()
+}
+
+async fn the_run(pool: &PgPool) -> Run {
+    let mut all = runs(pool).await;
+    assert_eq!(all.len(), 1, "{all:?}");
+    all.remove(0)
+}
+
+async fn task_row(pool: &PgPool, id: Uuid) -> store_task::TaskRow {
+    store_task::get_task(pool, TaskId(id)).await.unwrap().expect("the task row")
+}
+
+async fn task_status(pool: &PgPool, id: Uuid) -> String {
+    sqlx::query_scalar("SELECT status FROM task WHERE id = $1").bind(id).fetch_one(pool).await.unwrap()
+}
+
+/// Polls until `check` holds: used only where a detached spawn has no await point to join.
+async fn eventually<F, Fut>(what: &str, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    tokio::time::timeout(WAIT, async {
+        while !check().await {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("never became true: {what}"));
+}
+
+/// Starts one background run that then blocks forever in its first model call, and returns once the run is inside that call.
+async fn started_and_blocked(task: &str) -> (W, Run) {
+    let router = Router::new(vec![calls(&[start_call("c1", task)]), text_turn("started"), text_turn("noted")]).run_never(task);
+    let w = world(router).await;
+    turn(&w).await;
+    let row = the_run(&w.pool).await;
+    assert_eq!(row.status, "pending");
+    tick(&w).await;
+    w.router.wait_run_requests(1).await;
+    let row = the_run(&w.pool).await;
+    assert_eq!(row.status, "running", "the agent pass claimed it and the run is inside its model call");
+    (w, row)
+}
+
+// ------------------------------------------------------------------------------------------------ start
+
+#[tokio::test]
+async fn start_agent_creates_a_task_and_a_pending_run() {
+    let w = world(Router::new(vec![calls(&[start_call("c1", "look at\nthe thing")]), text_turn("done")])).await;
+    turn(&w).await;
+
+    let run = the_run(&w.pool).await;
+    assert_eq!((run.status.as_str(), run.parent_tool_use_id.as_str()), ("pending", "c1"));
+    let task = task_row(&w.pool, run.task_id.expect("a pending run has its task")).await;
+    assert_eq!((task.source.as_str(), task.capability.as_str()), ("agent", "general"));
+    assert_eq!(task.external_id, format!("agent:{}", run.id));
+    assert_eq!(task.id.0, run.id, "the run and its task share the pre-generated id");
+    assert_eq!(task.status, store_task::TaskStatus::Running);
+    assert_eq!(task.origin_tool, None, "`kubeclaw/start_agent` is not a safe per-tool name, so create_task stores none; delivery checks the tool by constant");
+    assert_eq!(task.description, "subagent general: look at the thing", "one clean line");
+    assert!(task.deadline_at > chrono::Utc::now() + chrono::Duration::minutes(59), "the profile's default deadline of 3600 s");
+    assert_eq!(
+        parent_saw(&w, "c1"),
+        format!("task {} started: subagent general: look at the thing{JOIN_HINT}", task.id.0)
+    );
+    assert!(w.router.run_requests().is_empty(), "start_agent starts nothing itself: the agent pass does");
+    // The wake signal is stored as a permit: the scheduler loop would start the run at once.
+    tokio::time::timeout(WAIT, w.deps.background.wake_notified()).await.expect("start_agent woke the agent pass");
+}
+
+#[tokio::test]
+async fn start_agent_charges_task_create_and_a_refusal_leaves_no_run() {
+    let w = world(Router::new(vec![calls(&[start_call("c1", "t")]), text_turn("done")])).await;
+    // One token, no refill, none left: the start is refused (twin: without the bucket the test above starts).
+    sqlx::query(
+        "INSERT INTO quota_bucket (principal, channel_instance_id, kind, tokens, capacity, refill_per_second, updated_at) \
+         VALUES ($1, NULL, 'task_create', 0, 1, 0, now())",
+    )
+    .bind(w.principal.0)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    turn(&w).await;
+    assert_eq!(parent_saw(&w, "c1"), AGENT_QUOTA_TEXT);
+    assert!(runs(&w.pool).await.is_empty(), "a refused start has no run row");
+    let (status, by): (String, Option<String>) = sqlx::query_as("SELECT status, cancelled_by FROM task").fetch_one(&w.pool).await.unwrap();
+    assert_eq!((status.as_str(), by.as_deref()), ("cancelled", Some("system:quota")), "born cancelled, like a refused Job");
+}
+
+#[tokio::test]
+async fn global_cap_refuses_the_fifty_first() {
+    // R3: the cap is lowered instead of inserting 50 rows. Three starts against a cap of two.
+    let limits = AgentRunLimits { max_background: 2, ..AgentRunLimits::default() };
+    let router = Router::new(vec![calls(&[start_call("c1", "a"), start_call("c2", "b"), start_call("c3", "c")]), text_turn("done")]);
+    let w = world_full(router, FakeJobRunner::new(HashMap::new()), FakeCapability::new(vec![], HashMap::new()), &[], Some(limits)).await;
+    turn(&w).await;
+    assert!(parent_saw(&w, "c1").contains("started: subagent general: a"), "{}", parent_saw(&w, "c1"));
+    assert!(parent_saw(&w, "c2").contains("started: subagent general: b"));
+    assert_eq!(parent_saw(&w, "c3"), AGENT_CAPACITY_TEXT, "the third start is over the cap");
+    assert_eq!(AGENT_CAPACITY_TEXT, "too many subagents are running; try later");
+    let tasks: i64 = sqlx::query_scalar("SELECT count(*) FROM task WHERE source = 'agent'").fetch_one(&w.pool).await.unwrap();
+    assert_eq!((tasks, runs(&w.pool).await.len()), (2, 2), "the refused start wrote nothing");
+}
+
+#[tokio::test]
+async fn a_start_that_fails_after_its_task_row_exists_cancels_the_task() {
+    let w = world(Router::new(vec![calls(&[start_call("c1", "t")]), text_turn("done")])).await;
+    sqlx::query("CREATE FUNCTION refuse_agent_run() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected insert fault'; END $$")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER refuse_agent_run BEFORE INSERT ON agent_run FOR EACH ROW EXECUTE FUNCTION refuse_agent_run()")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    turn(&w).await;
+    assert_eq!(parent_saw(&w, "c1"), AGENT_REGISTRATION_FAILED_TEXT);
+    assert!(runs(&w.pool).await.is_empty());
+    eventually("the orphan task is cancelled", || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM task WHERE source = 'agent' AND status = 'cancelled' AND cancelled_by = 'system:agent_start_failed'")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap()
+            == 1
+    })
+    .await;
+}
+
+// ------------------------------------------------------------------------------------------------ the run and its result
+
+#[tokio::test]
+async fn the_agent_pass_starts_a_pending_run_and_delivers_its_result() {
+    let router = Router::new(vec![calls(&[start_call("c1", "find it")]), text_turn("started"), text_turn("noted the report")])
+        .run("find it", vec![text_turn("REPORT: found it")]);
+    let w = world(router).await;
+    turn(&w).await;
+    let before = the_run(&w.pool).await;
+    assert_eq!(before.status, "pending");
+
+    start_runs(&w).await; // the agent pass spawns the run and returns without awaiting it
+    idle(&w).await;
+    let run = the_run(&w.pool).await;
+    assert_eq!((run.status.as_str(), run.iterations, run.model_calls), ("completed", 1, 1));
+    assert!(run.preview.starts_with("REPORT: found it"), "{}", run.preview);
+    let task = task_row(&w.pool, run.task_id.unwrap()).await;
+    assert_eq!(task.status, store_task::TaskStatus::Completed, "completed through the ordinary task path");
+
+    let outcomes = tick(&w).await; // delivery: the follow-up turn
+    assert_eq!(outcomes, vec![(task.id, DeliveryOutcome::Started)]);
+    let follow_up = w.router.parent_requests().last().unwrap().clone();
+    let text = common::result_text(&follow_up, &tool_use_id(task.id));
+    let header = task_header(&task.id.0.to_string(), "agent", "general", "completed");
+    assert!(text.starts_with(&header), "{text}");
+    assert!(
+        text.contains(&format!("[subagent run {} (profile general) finished: completed; 1 iterations, 0 tool calls;", run.id)),
+        "{text}"
+    );
+    assert!(text.contains("REPORT: found it"), "{text}");
+    assert!(run_metrics::runs_total("general", "background", "completed") >= 1);
+}
+
+#[tokio::test]
+async fn the_run_sees_only_the_tools_stored_at_admission_and_still_authorized() {
+    // Admission: the run may call `a` and `b` ("*" of what the parent sees). Before the agent pass: `b` is revoked (removed since
+    // admission) and `c` is granted (new since admission). The run sees `a` only: never widened, never a stale name.
+    let router = Router::new(vec![calls(&[start_call("c1", "go")]), text_turn("started")]).run("go", vec![text_turn("REPORT")]);
+    let w = world_full(router, FakeJobRunner::new(HashMap::from([("a".to_string(), job_ok("x"))])), FakeCapability::new(vec![], HashMap::new()), &["a", "b"], None).await;
+    turn(&w).await;
+    let stored: Value = sqlx::query_scalar("SELECT effective_tools FROM agent_run").fetch_one(&w.pool).await.unwrap();
+    assert_eq!(stored, json!(["a", "b"]), "positive control: both were stored at admission");
+    sqlx::query("DELETE FROM role_permission WHERE resource = 'tool:b'").execute(&w.pool).await.unwrap();
+    insert_tool(&w.pool, "c").await;
+    grant_both(&w.pool, &w.principal, CHAN, "tool:c").await;
+    start_runs(&w).await;
+    idle(&w).await;
+    let req = w.router.run_requests().remove(0);
+    let names: Vec<&str> = req.tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["a"], "b was revoked since admission, c was granted since admission");
+}
+
+#[tokio::test]
+async fn the_run_uses_its_snapshot_not_the_live_profile() {
+    let router = Router::new(vec![calls(&[start_call("c1", "go")]), text_turn("started")]).run("go", vec![text_turn("REPORT")]);
+    let w = world(router).await;
+    turn(&w).await;
+    sqlx::query("UPDATE agent_profile SET system_prompt = 'CHANGED AFTER ADMISSION' WHERE name = 'general'").execute(&w.pool).await.unwrap();
+    start_runs(&w).await;
+    idle(&w).await;
+    let system = w.router.run_requests().remove(0).system.unwrap();
+    assert!(system.contains("Complete the task you are given"), "{system}");
+    assert!(!system.contains("CHANGED AFTER ADMISSION"), "{system}");
+}
+
+#[tokio::test]
+async fn two_background_runs_join_into_one_follow_up() {
+    let router = Router::new(vec![calls(&[start_call("c1", "task A"), start_call("c2", "task B")]), text_turn("started"), text_turn("both noted")])
+        .run("task A", vec![text_turn("REPORT A")])
+        .run("task B", vec![text_turn("REPORT B")]);
+    let w = world(router).await;
+    turn(&w).await;
+    let all = runs(&w.pool).await;
+    assert_eq!(all.len(), 2);
+    let ids: Vec<String> = all.iter().map(|r| r.task_id.unwrap().to_string()).collect();
+    let join = JoinTasksBuiltin::new(w.pool.clone());
+    let c = ctx(&w).await;
+    join.call(&c, json!({"task_ids": ids}), CallMeta { group_size: 1 }).await.unwrap();
+
+    start_runs(&w).await; // the agent pass starts both runs
+    idle(&w).await;
+    let (_rows, groups) = tokio::time::timeout(WAIT, task_tick_groups_and_wait(&w.deps)).await.unwrap();
+    assert_eq!(groups.len(), 1, "ONE follow-up for the group: {groups:?}");
+    assert_eq!(groups[0].1, DeliveryOutcome::Started);
+    let follow_up = w.router.parent_requests().last().unwrap().clone();
+    let texts: Vec<String> = all.iter().map(|r| common::result_text(&follow_up, &tool_use_id(TaskId(r.task_id.unwrap())))).collect();
+    assert!(texts.iter().any(|t| t.contains("REPORT A")) && texts.iter().any(|t| t.contains("REPORT B")), "{texts:?}");
+    assert!(texts[0].contains(&format!("results of task group {} (2 of 2 tasks)", groups[0].0)) || texts[1].contains("results of task group"), "{texts:?}");
+    for t in &texts {
+        assert!(t.contains("from subagent general finished: completed"), "{t}");
+    }
+    // One follow-up request after the two turns (parent's start turn has 2 requests).
+    assert_eq!(w.router.parent_requests().len(), 3);
+}
+
+#[tokio::test]
+async fn agent_pass_never_awaits_a_run() {
+    // R1: a run blocked inside a never-ending model call does not block the tick (and the agent pass runs FIRST in both ticks).
+    let (w, run) = started_and_blocked("go").await;
+    assert!(w.deps.background.is_agent_inflight(TaskId(run.task_id.unwrap())), "the run is in flight");
+    tokio::time::timeout(Duration::from_secs(20), task_tick(&w.deps)).await.expect("task_tick returned while the run is blocked");
+    tokio::time::timeout(Duration::from_secs(20), task_tick_groups_and_wait(&w.deps)).await.expect("so did the waiting tick");
+    assert!(w.deps.background.is_agent_inflight(TaskId(run.task_id.unwrap())), "and the run is still blocked");
+    assert_eq!(the_run(&w.pool).await.status, "running");
+}
+
+// ------------------------------------------------------------------------------------------------ liveness
+
+#[tokio::test]
+async fn cancel_task_stops_a_background_run() {
+    let (w, run) = started_and_blocked("go").await;
+    let task_id = run.task_id.unwrap();
+    // (The twin is `started_and_blocked`: the run is `running` and in flight until the task ends.)
+    let out = CancelTaskBuiltin::new(w.pool.clone()).call(&ctx(&w).await, json!({"task_id": task_id.to_string()}), CallMeta { group_size: 1 }).await.unwrap();
+    assert_eq!(out["status"], "cancelled");
+    idle(&w).await;
+    assert_eq!(the_run(&w.pool).await.status, "cancelled");
+    assert_eq!(task_status(&w.pool, task_id).await, "cancelled");
+    let before = w.router.parent_requests().len();
+    assert!(tick(&w).await.is_empty(), "a cancelled task delivers nothing");
+    assert_eq!(w.router.parent_requests().len(), before);
+}
+
+#[tokio::test]
+async fn deleting_the_conversation_stops_a_background_run() {
+    let (w, run) = started_and_blocked("go").await;
+    let task_id = run.task_id.unwrap();
+    let conv: Uuid = sqlx::query_scalar("SELECT conversation_id FROM agent_run").fetch_one(&w.pool).await.unwrap();
+    sqlx::query("DELETE FROM conversation WHERE id = $1").bind(conv).execute(&w.pool).await.unwrap();
+    idle(&w).await; // the watcher saw the trigger's cancel within one poll and dropped the run
+    assert_eq!(task_status(&w.pool, task_id).await, "cancelled");
+    let by: Option<String> = sqlx::query_scalar("SELECT cancelled_by FROM task WHERE id = $1").bind(task_id).fetch_one(&w.pool).await.unwrap();
+    assert_eq!(by.as_deref(), Some("system:conversation_deleted"));
+    assert!(runs(&w.pool).await.is_empty(), "the run row went with its conversation (ON DELETE CASCADE)");
+}
+
+#[tokio::test]
+async fn disabling_the_principal_stops_a_background_run() {
+    let (w, run) = started_and_blocked("go").await;
+    let task_id = run.task_id.unwrap();
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(w.principal.0).execute(&w.pool).await.unwrap();
+    idle(&w).await; // the watcher re-reads the principal every poll
+    assert_eq!(the_run(&w.pool).await.status, "cancelled");
+    // The sweeper then ends the task row too, audited under the agent via.
+    tick(&w).await;
+    assert_eq!(task_status(&w.pool, task_id).await, "cancelled");
+    let (by, via): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT t.cancelled_by, a.via FROM task t JOIN authz_audit a ON a.resource = 'task:' || t.id::text AND a.reason LIKE '%principal_disabled%' WHERE t.id = $1",
+    )
+    .bind(task_id)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!((by.as_deref(), via.as_deref()), (Some("system:principal_disabled"), Some("agent:general")));
+}
+
+#[tokio::test]
+async fn deadline_times_out_a_background_run() {
+    let (w, run) = started_and_blocked("go").await;
+    let task_id = run.task_id.unwrap();
+    // The deadline is the task's: it passes while the run is inside its model call.
+    sqlx::query("UPDATE task SET deadline_at = now() + interval '1 second' WHERE id = $1").bind(task_id).execute(&w.pool).await.unwrap();
+    idle(&w).await;
+    assert_eq!(the_run(&w.pool).await.status, "timed_out");
+    // The sweeper times the task out, and delivery frames the fixed text under the subagent header.
+    let outcomes = tick(&w).await;
+    assert_eq!(task_status(&w.pool, task_id).await, "timed_out");
+    assert_eq!(outcomes, vec![(TaskId(task_id), DeliveryOutcome::Started)]);
+    let text = common::result_text(w.router.parent_requests().last().unwrap(), &tool_use_id(TaskId(task_id)));
+    assert!(text.starts_with(&task_header(&task_id.to_string(), "agent", "general", "timed_out")), "{text}");
+    assert!(text.contains(AGENT_TIMEOUT_RESULT_TEXT), "{text}");
+}
+
+// ------------------------------------------------------------------------------------------------ delegations
+
+/// A capability `echo` that declares `uses.attachments` and answers `ping`.
+fn echo_cap() -> FakeCapability {
+    FakeCapability::new(
+        vec![tool("ping")],
+        HashMap::from([("ping".to_string(), CallResult { content: json!([{"type": "text", "text": "pong"}]), is_error: false })]),
+    )
+}
+
+async fn gateway_for(w: &W) -> (std::net::SocketAddr, Arc<GatewayState>) {
+    let state = Arc::new(
+        GatewayState::try_new(
+            w.pool.clone(),
+            Arc::new(SqlPolicyEngine::new(w.pool.clone())),
+            w.deps.keyring.clone(),
+            w.deps.live_turns.clone(),
+            GatewayConfig::from_lookup(|_| None).unwrap().with_default_model("m"),
+            "http://127.0.0.1:1",
+        )
+        .unwrap(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(state.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (addr, state)
+}
+
+async fn attachment_code(addr: std::net::SocketAddr, token: &str) -> String {
+    let resp = tokio::time::timeout(
+        WAIT,
+        reqwest::Client::new().get(format!("http://{addr}/v1/attachments/att_0123456789ab")).header("x-kubeclaw-delegation", token).send(),
+    )
+    .await
+    .expect("no hang")
+    .unwrap();
+    common::gateway_code(&resp.text().await.unwrap())
+}
+
+#[tokio::test]
+async fn background_delegations_die_with_the_run() {
+    // The run calls a capability tool (which receives a TURN-mode delegation for the run's own fresh turn id), then blocks in its
+    // second model call. While it runs, the token passes the gateway's liveness check; once the run ends, the same token is refused.
+    let router = Router::new(vec![calls(&[start_call("c1", "go")]), text_turn("started")])
+        .run_then_never("go", calls(&[("r1", "echo__ping", json!({}))]));
+    let w = world_full(router, FakeJobRunner::new(HashMap::new()), echo_cap(), &[], None).await;
+    seed_capability_with_uses(&w.pool, "echo", "http://echo.test/mcp", json!({"attachments": true})).await;
+    grant_both(&w.pool, &w.principal, CHAN, "capability:echo").await;
+    let (addr, state) = gateway_for(&w).await;
+    turn(&w).await;
+    start_runs(&w).await;
+    w.router.wait_run_requests(2).await; // the run made its capability call and is inside its second model call
+    let (_, call_ctx) = w.cap.contexts().into_iter().find(|(t, _)| t == "ping").expect("the run called the capability tool");
+    let bg_turn = call_ctx.turn_id.clone().expect("a turn id");
+    let token = w.cap.delegations().into_iter().flatten().next().expect("the run's capability call carried a delegation");
+
+    assert!(state.live_turns.is_live(&bg_turn), "the run's turn id is registered while it runs");
+    assert_eq!(attachment_code(addr, &token).await, "attachment_not_found", "positive control: a live run's token passes the liveness check");
+
+    let run = the_run(&w.pool).await;
+    sqlx::query("UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'system:test', cancel_reason = 'test' WHERE id = $1")
+        .bind(run.task_id.unwrap())
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    idle(&w).await;
+    assert!(!state.live_turns.is_live(&bg_turn), "the guard released the turn id when the run ended");
+    assert_eq!(attachment_code(addr, &token).await, "turn_ended", "the delegation died with the run");
+}
+
+#[tokio::test]
+async fn gateway_refuses_task_mode_claims_for_agent_tasks() {
+    // `svc:general` exists and is active: with no explicit agent arm the capability branch would find it and admit the claim.
+    let w = world(Router::new(vec![calls(&[start_call("c1", "go")]), text_turn("started")])).await;
+    seed_service_principal(&w.pool, "general").await;
+    seed_capability_with_uses(&w.pool, "echo", "http://echo.test/mcp", json!({"attachments": true, "tasks": true})).await;
+    seed_service_principal(&w.pool, "echo").await;
+    grant_both(&w.pool, &w.principal, CHAN, "capability:echo").await;
+    turn(&w).await;
+    let agent_task = the_run(&w.pool).await.task_id.unwrap();
+    let cap_task = common::create_task_row(&w.pool, w.principal, CHAN, "thread-1", "echo", "scan-1", None).await;
+    let (addr, _state) = gateway_for(&w).await;
+    let token = |task: Uuid, via: &str| {
+        w.deps
+            .keyring
+            .as_ref()
+            .unwrap()
+            .mint_delegation(
+                &DelegationClaims {
+                    sub: w.principal.0.to_string(),
+                    via: via.into(),
+                    mode: DelegationMode::Task,
+                    turn_id: None,
+                    channel_instance: Some(CHAN.into()),
+                    conversation_ref: Some("thread-1".into()),
+                    depth: 1,
+                    epoch: Some(0),
+                    task_id: Some(task.to_string()),
+                },
+                Duration::from_secs(120),
+            )
+            .unwrap()
+    };
+    // Twin: the same claim shape for a capability task is admitted (it reaches the attachment lookup).
+    assert_eq!(attachment_code(addr, &token(cap_task.id.0, "capability:echo")).await, "attachment_not_found");
+    // An agent task: refused at admission, whatever else is true.
+    assert_eq!(attachment_code(addr, &token(agent_task, "agent:general")).await, "invalid_token");
+}
+
+// ------------------------------------------------------------------------------------------------ delivery
+
+#[tokio::test]
+async fn delivery_refuses_a_result_whose_profile_grant_was_revoked() {
+    for (revoked, refused) in [(None, false), (Some("agent:general"), true), (Some("tool:kubeclaw/start_agent"), true)] {
+        let router = Router::new(vec![calls(&[start_call("c1", "go")]), text_turn("started"), text_turn("noted")]).run("go", vec![text_turn("REPORT")]);
+        let w = world(router).await;
+        turn(&w).await;
+        start_runs(&w).await;
+        idle(&w).await;
+        let run = the_run(&w.pool).await;
+        assert_eq!(run.status, "completed");
+        if let Some(resource) = revoked {
+            sqlx::query("DELETE FROM role_permission WHERE resource = $1").bind(resource).execute(&w.pool).await.unwrap();
+        }
+        let before = w.router.parent_requests().len();
+        let outcomes = tick(&w).await;
+        let task_id = TaskId(run.task_id.unwrap());
+        if refused {
+            assert!(matches!(outcomes.as_slice(), [(id, DeliveryOutcome::Refused(_))] if *id == task_id), "revoked {revoked:?}: {outcomes:?}");
+            assert_eq!(w.router.parent_requests().len(), before, "the refused result never reached the model");
+            let delivery: String = sqlx::query_scalar("SELECT delivery_status FROM task WHERE id = $1").bind(task_id.0).fetch_one(&w.pool).await.unwrap();
+            assert_eq!(delivery, "refused");
+        } else {
+            assert_eq!(outcomes, vec![(task_id, DeliveryOutcome::Started)], "twin: nothing revoked");
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ restart
+
+#[tokio::test]
+async fn restart_fails_running_runs_and_keeps_pending() {
+    let router = Router::new(vec![calls(&[start_call("c1", "pending one")]), text_turn("started"), text_turn("restart noted"), text_turn("late report noted")])
+        .run("pending one", vec![text_turn("REPORT: late start")]);
+    let w = world(router).await;
+    turn(&w).await;
+    let pending = the_run(&w.pool).await;
+    assert_eq!(pending.status, "pending");
+
+    // The previous process left: a background run `running` (with its task) and a foreground run `running` (no task).
+    let running_run = Uuid::new_v4();
+    let conv: Uuid = sqlx::query_scalar("SELECT conversation_id FROM agent_run").fetch_one(&w.pool).await.unwrap();
+    let ext = store_task::agent_external_id(running_run);
+    let created = store_task::create_task(
+        &w.pool,
+        &store_task::NewTask {
+            source: "agent",
+            id: Some(running_run),
+            global_cap: Some(50),
+            capability: "general",
+            external_id: &ext,
+            principal: w.principal,
+            channel_instance: CHAN,
+            conversation_ref: "thread-1",
+            conversation_id: conv,
+            origin_turn_id: "t0",
+            description: "subagent general: old",
+            deadline_seconds: 3600,
+            refuse: None,
+            origin_tool: Some(START),
+        },
+    )
+    .await
+    .unwrap();
+    let store_task::CreateOutcome::Created(old_task) = created else { panic!("{created:?}") };
+    for (id, mode, task_id) in [(running_run, "background", Some(old_task.id.0)), (Uuid::new_v4(), "foreground", None)] {
+        kubeclaw_store::agent_run::insert(
+            &w.pool,
+            &kubeclaw_store::agent_run::NewRun {
+                id: Some(id),
+                profile: "general".into(),
+                mode: mode.into(),
+                principal: w.principal.0,
+                conversation_id: conv,
+                channel_instance_id: CHAN.into(),
+                conversation_ref: "thread-1".into(),
+                parent_turn_id: "t0".into(),
+                parent_tool_use_id: "old".into(),
+                task_id,
+                status: kubeclaw_store::agent_run::RunStatus::Running,
+                profile_snapshot: json!({}),
+                effective_tools: json!([]),
+                model: None,
+                task_text: "old".into(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    // They belong to the PREVIOUS process: they started before this one did. A foreground run started after it is this process's own.
+    sqlx::query("UPDATE agent_run SET started_at = now() - interval '1 hour' WHERE status = 'running'").execute(&w.pool).await.unwrap();
+    let own = Uuid::new_v4();
+    kubeclaw_store::agent_run::insert(
+        &w.pool,
+        &kubeclaw_store::agent_run::NewRun {
+            id: Some(own),
+            profile: "general".into(),
+            mode: "foreground".into(),
+            principal: w.principal.0,
+            conversation_id: conv,
+            channel_instance_id: CHAN.into(),
+            conversation_ref: "thread-1".into(),
+            parent_turn_id: "t2".into(),
+            parent_tool_use_id: "own".into(),
+            task_id: None,
+            status: kubeclaw_store::agent_run::RunStatus::Running,
+            profile_snapshot: json!({}),
+            effective_tools: json!([]),
+            model: None,
+            task_text: "own".into(),
+        },
+    )
+    .await
+    .unwrap();
+    // A pending run whose task already ended can never start: the pass closes it.
+    let ended = common::create_task_row(&w.pool, w.principal, CHAN, "thread-1", "echo", "gone", Some("quota")).await;
+    let dead = Uuid::new_v4();
+    kubeclaw_store::agent_run::insert(
+        &w.pool,
+        &kubeclaw_store::agent_run::NewRun {
+            id: Some(dead),
+            profile: "general".into(),
+            mode: "background".into(),
+            principal: w.principal.0,
+            conversation_id: conv,
+            channel_instance_id: CHAN.into(),
+            conversation_ref: "thread-1".into(),
+            parent_turn_id: "t0".into(),
+            parent_tool_use_id: "old".into(),
+            task_id: Some(ended.id.0),
+            status: kubeclaw_store::agent_run::RunStatus::Pending,
+            profile_snapshot: json!({}),
+            effective_tools: json!([]),
+            model: None,
+            task_text: "old".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    tick(&w).await; // the FIRST agent pass of this process: reconcile, then claim
+    idle(&w).await;
+    let by_id = |all: &[Run], id: Uuid| all.iter().find(|r| r.id == id).map(|r| r.status.clone());
+    let all = runs(&w.pool).await;
+    assert_eq!(by_id(&all, running_run).as_deref(), Some("failed"), "the running background run was failed");
+    assert_eq!(by_id(&all, own).as_deref(), Some("running"), "a run this process started after its own start is not a previous one's");
+    let foreground = all.iter().find(|r| r.parent_tool_use_id == "old" && r.task_id.is_none()).unwrap();
+    assert_eq!(foreground.status, "failed", "and so was the running foreground run");
+    assert_eq!(by_id(&all, dead).as_deref(), Some("cancelled"), "a pending run whose task ended is closed");
+    assert_eq!(by_id(&all, pending.id).as_deref(), Some("completed"), "the pending run was NOT failed: this pass started it");
+    let old = task_row(&w.pool, old_task.id.0).await;
+    assert_eq!(old.status, store_task::TaskStatus::Failed, "the running run's task completed failed");
+    assert_eq!(old.result_preview.as_deref().map(|p| p.contains(RESTART_TEXT)), Some(true), "with {RESTART_TEXT}: {:?}", old.result_preview);
+
+    // The reconcile runs ONCE per process: a row that is `running` now belongs to this process and survives the next pass.
+    let live = Uuid::new_v4();
+    kubeclaw_store::agent_run::insert(
+        &w.pool,
+        &kubeclaw_store::agent_run::NewRun {
+            id: Some(live),
+            profile: "general".into(),
+            mode: "foreground".into(),
+            principal: w.principal.0,
+            conversation_id: conv,
+            channel_instance_id: CHAN.into(),
+            conversation_ref: "thread-1".into(),
+            parent_turn_id: "t1".into(),
+            parent_tool_use_id: "new".into(),
+            task_id: None,
+            status: kubeclaw_store::agent_run::RunStatus::Running,
+            profile_snapshot: json!({}),
+            effective_tools: json!([]),
+            model: None,
+            task_text: "new".into(),
+        },
+    )
+    .await
+    .unwrap();
+    tick(&w).await;
+    assert_eq!(by_id(&runs(&w.pool).await, live).as_deref(), Some("running"), "the second pass does not reconcile again");
+}
+
+#[tokio::test]
+async fn a_failed_task_completion_at_startup_is_recovered_by_the_next_pass() {
+    let w = world(Router::new(vec![text_turn("restart noted")])).await;
+    w.deps.background.set_agent_backoffs(vec![]); // one attempt per pass
+    let conv = ctx(&w).await.conversation.0;
+    let run = Uuid::new_v4();
+    let ext = store_task::agent_external_id(run);
+    let store_task::CreateOutcome::Created(old) = store_task::create_task(
+        &w.pool,
+        &store_task::NewTask {
+            source: "agent",
+            id: Some(run),
+            global_cap: Some(50),
+            capability: "general",
+            external_id: &ext,
+            principal: w.principal,
+            channel_instance: CHAN,
+            conversation_ref: "thread-1",
+            conversation_id: conv,
+            origin_turn_id: "t0",
+            description: "subagent general: old",
+            deadline_seconds: 3600,
+            refuse: None,
+            origin_tool: None,
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("not created")
+    };
+    kubeclaw_store::agent_run::insert(
+        &w.pool,
+        &kubeclaw_store::agent_run::NewRun {
+            id: Some(run),
+            profile: "general".into(),
+            mode: "background".into(),
+            principal: w.principal.0,
+            conversation_id: conv,
+            channel_instance_id: CHAN.into(),
+            conversation_ref: "thread-1".into(),
+            parent_turn_id: "t0".into(),
+            parent_tool_use_id: "old".into(),
+            task_id: Some(old.id.0),
+            status: kubeclaw_store::agent_run::RunStatus::Running,
+            profile_snapshot: json!({}),
+            effective_tools: json!([]),
+            model: None,
+            task_text: "old".into(),
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE agent_run SET started_at = now() - interval '1 hour'").execute(&w.pool).await.unwrap();
+    // Every write that completes a task as failed is refused.
+    sqlx::query("CREATE FUNCTION refuse_failed_task() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected completion fault'; END $$").execute(&w.pool).await.unwrap();
+    sqlx::query("CREATE TRIGGER refuse_failed_task BEFORE UPDATE ON task FOR EACH ROW WHEN (NEW.status = 'failed') EXECUTE FUNCTION refuse_failed_task()").execute(&w.pool).await.unwrap();
+
+    start_runs(&w).await;
+    assert_eq!(the_run(&w.pool).await.status, "running", "the row is NOT failed while its task could not be completed");
+    assert_eq!(task_status(&w.pool, old.id.0).await, "running");
+
+    // The fault clears: the NEXT pass is the first again and finishes the job.
+    sqlx::query("DROP TRIGGER refuse_failed_task ON task").execute(&w.pool).await.unwrap();
+    start_runs(&w).await;
+    assert_eq!(the_run(&w.pool).await.status, "failed");
+    let done = task_row(&w.pool, old.id.0).await;
+    assert_eq!(done.status, store_task::TaskStatus::Failed);
+    assert!(done.result_preview.as_deref().is_some_and(|p| p.contains(RESTART_TEXT)), "{:?}", done.result_preview);
+}
+
+#[tokio::test]
+async fn a_duplicate_in_flight_registration_fails_the_run_and_its_task() {
+    let w = world(Router::new(vec![calls(&[start_call("c1", "go")]), text_turn("started")])).await;
+    turn(&w).await;
+    let task_id = TaskId(the_run(&w.pool).await.task_id.unwrap());
+    let held = w.deps.background.register_agent(task_id).expect("first registration");
+    assert!(w.deps.background.register_agent(task_id).is_none(), "a second registration of the same task is refused");
+    start_runs(&w).await; // the claim finds the task already in flight
+    eventually("the duplicate's run and task end failed", || async { the_run(&w.pool).await.status == "failed" && task_status(&w.pool, task_id.0).await == "failed" }).await;
+    assert!(w.router.run_requests().is_empty(), "the duplicate never ran");
+    drop(held);
+    assert!(w.deps.background.register_agent(task_id).is_some(), "the slot is free again once the holder is gone");
+}
+
+#[tokio::test]
+async fn a_cancel_during_the_final_model_call_discards_the_result() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let router = Router::new(vec![calls(&[start_call("c1", "go")]), text_turn("started"), text_turn("never delivered")]).run_gated("go", gate.clone(), "REPORT");
+    let mut w = world(router).await;
+    // A watcher that polls once an hour cannot see the cancel: only the run's own completion can.
+    Arc::get_mut(&mut w.deps).unwrap().background = Arc::new(BackgroundJobs::new(BackgroundConfig { poll_interval: Duration::from_secs(3600), ..Default::default() }));
+    turn(&w).await;
+    start_runs(&w).await;
+    w.router.wait_run_requests(1).await;
+    let task_id = the_run(&w.pool).await.task_id.unwrap();
+    let out = CancelTaskBuiltin::new(w.pool.clone()).call(&ctx(&w).await, json!({"task_id": task_id.to_string()}), CallMeta { group_size: 1 }).await.unwrap();
+    assert_eq!(out["status"], "cancelled");
+    gate.notify_one(); // the final model call now answers
+    idle(&w).await;
+    assert_eq!(the_run(&w.pool).await.status, "cancelled", "the result was discarded: the row is finished cancelled, not completed");
+    assert_eq!(task_status(&w.pool, task_id).await, "cancelled");
+    let before = w.router.parent_requests().len();
+    assert!(tick(&w).await.is_empty(), "nothing is delivered");
+    assert_eq!(w.router.parent_requests().len(), before);
+}
