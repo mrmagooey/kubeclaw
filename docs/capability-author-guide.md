@@ -2339,6 +2339,10 @@ Every per-call gate applies to every inner call unchanged: re-authorization agai
 
 A run is not resumed after a coordinator restart (the run and its task end `failed` with `coordinator_restarted`). A background run stopped from outside (`cancel_task`, its deadline, deleting the conversation, disabling the principal) records zero iterations, tool calls and tokens on its `agent_run` row, because the stop drops the run mid-flight. Quotas count calls, not tokens (an `agent_run` quota token is spent once per run, from the principal); usage is recorded, not enforced.
 
+- **Idempotency keys.** Inner `kubeclaw/tool_use_id`s are unique per run, not per turn: a foreground run shares its parent's `turn_id`, and a provider may reuse ids such as `call_0` across runs. If you dedupe calls, key on (`kubeclaw/turn_id`, `kubeclaw/agent_run_id`, `kubeclaw/tool_use_id`).
+- **Nested gateway calls.** The authorization audit rows of the calls a run makes carry its id, but the `/mcp` and `/v1/messages` calls your capability makes in turn under the run's delegation are audited without `agent_run_id` (they link to the turn only).
+- **Context window.** A run's context budget uses the coordinator model's window, not the profile `model`'s; give a profile a `model` whose window is at least as large, or a long run may fail the provider call (it ends `failed`).
+
 ## 6. What to expect
 
 `/v1/embeddings` and `/v1/chat/completions` render the same refusals in the OpenAI shape (sections 3a, 3b).

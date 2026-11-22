@@ -114,7 +114,7 @@ These recur across scenarios and are the strongest candidates for core work.
 - **Closed gaps:** registry tools reachable from a subagent (the loop is in the coordinator, not a capability, so risk 114 does
   not apply); guard coverage of inner calls; parent/child lineage (risk 112 for runs); a join for background runs
   (cross-cutting #5).
-- **Interface gaps (accepted v1 limits, spec 9, PROJECT-STATE risks 291-300):**
+- **Interface gaps (accepted v1 limits, spec 9, PROJECT-STATE risks 291-304):**
   - (low-medium) No nested subagents, no attachments or images inside a run, no approvals or asks inside a run (gated tools are
     not offered to a run), no stored transcript or compaction, no runs started from the gateway.
   - (low) Quotas count calls not tokens (risk 115); a coordinator restart fails running runs, one replica assumed (risk 111).

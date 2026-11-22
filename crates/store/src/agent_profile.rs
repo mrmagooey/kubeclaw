@@ -149,15 +149,29 @@ pub async fn get(pool: &PgPool, name: &str) -> anyhow::Result<Option<AgentProfil
         .bind(name)
         .fetch_optional(pool)
         .await?;
-    row.map(from_row).transpose()
+    Ok(row.and_then(readable))
 }
 
-/// Every profile, name order.
+/// A stored row that cannot be read back (a `tools` element that is not a string, an unknown mode: only direct SQL can write one)
+/// is logged by name and treated as absent, so one bad row cannot fail every turn that lists profiles; the caller sees it as
+/// "no such profile".
+fn readable(r: Row) -> Option<AgentProfile> {
+    let name = r.0.clone();
+    match from_row(r) {
+        Ok(p) => Some(p),
+        Err(e) => {
+            tracing::warn!(profile = %name, error = %e, "stored agent_profile row is malformed; skipped");
+            None
+        }
+    }
+}
+
+/// Every readable profile, name order (a malformed row is skipped with a warning, see [`readable`]).
 pub async fn list(pool: &PgPool) -> anyhow::Result<Vec<AgentProfile>> {
     let rows: Vec<Row> = sqlx::query_as(&format!("SELECT {COLUMNS} FROM agent_profile ORDER BY name"))
         .fetch_all(pool)
         .await?;
-    rows.into_iter().map(from_row).collect()
+    Ok(rows.into_iter().filter_map(readable).collect())
 }
 
 /// `true` iff a profile was removed. Runs keep their own snapshot, so deleting never affects them.

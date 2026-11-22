@@ -236,6 +236,33 @@ async fn unknown_and_unpermitted_profiles_are_the_same_refusal() {
 }
 
 #[tokio::test]
+async fn a_malformed_profile_row_is_skipped_and_refused_while_the_others_still_work() {
+    let w = world(vec![
+        tool_call("c1", RUN, json!({"profile": "broken", "task": "t"})),
+        tool_call("c2", RUN, json!({"profile": "general", "task": "t"})),
+        done(), // the admitted run's reply
+        done(),
+    ])
+    .await;
+    grant(&w, TOOL_RUN).await;
+    grant(&w, "agent:general").await;
+    grant(&w, "agent:broken").await;
+    put_profile(&w, &profile("broken", &["*"], AgentMode::Both)).await;
+    // Only direct SQL can do this: the CHECK wants a JSON array, the admin route wants strings.
+    sqlx::query("UPDATE agent_profile SET tools = '[1]'::jsonb WHERE name = 'broken'").execute(&w.pool).await.unwrap();
+
+    let c = ctx(&w).await;
+    let v = visible(&w, &c).await;
+    assert_eq!(agent_names(&v), [RUN], "the turn still offers run_agent");
+    let desc = &by_name(&v, RUN).description;
+    assert!(desc.contains("general: ") && !desc.contains("broken: "), "only the readable profile is listed: {desc}");
+
+    turn(&w, c).await;
+    assert_eq!(result_of(&w, "c1"), PROFILE_NOT_AVAILABLE, "the malformed profile is refused as not available");
+    assert!(ran(&result_of(&w, "c2")), "twin: the other profile is admitted and runs");
+}
+
+#[tokio::test]
 async fn ceiling_narrows_offered_profiles() {
     let w = world(vec![
         tool_call("c1", RUN, json!({"profile": "other", "task": "t"})),

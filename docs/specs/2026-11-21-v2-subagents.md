@@ -246,8 +246,8 @@ Round-3 plan notes:
 - R3: the claim CAS (`pending → running`) also requires the task row to be running; the sweeper's deadline,
   disabled-principal and `cancel_task` paths finish a still-`pending` agent row `cancelled`/`timed_out` as well.
 - R4: the global cap counts pending + running `source = 'agent'` task rows; the deadline runs from task create.
-- R5: the in-flight registry is per process; a cancel on another replica reaches the run through the per-iteration DB
-  check (one iteration of lag, risk 111).
+- R5: the in-flight registry is per process; a cancel on another replica reaches the run through the watcher's next poll
+  (superseded: P3, no per-iteration check; risk 111).
 
 Plan-time refinements (r6; same behaviour, fewer edits, from the plan's code survey):
 - P1: the run id travels as `TurnKind::AgentRun { run: Uuid }` (Copy) with `TurnContext::agent_run() -> Option<Uuid>`,
@@ -263,7 +263,8 @@ Plan-time refinements (r6; same behaviour, fewer edits, from the plan's code sur
   `background.config.poll_interval`; when either ends, the run future is dropped (inner foreground Jobs are reaped by
   their drop guards). `cancel_task`, `admin_cancel_task`, the sweeper's deadline and disabled-principal passes and the
   conversation-delete trigger all end the task row and so reach the run within one poll, with no new hooks in them.
-  The per-iteration check of Q16 stays as a second line.
+  The per-iteration check of Q16 is NOT implemented as a second line: the watcher alone is used (accepted per the Task 6
+  brief), so R5, Q16 and §4.3's "check task row running" read as the watcher poll.
 - P4: the agent arm is chosen inside the `execute_call` / `execute_external` dispatch closures, where `env` (and so the
   parent's `visible`, `deps`, `ctx`) is in scope; `dispatch_tool_call` / `dispatch_external_tool_call` keep a
   `bail!` arm for `ToolSource::Agent` (unreachable).

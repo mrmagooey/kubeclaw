@@ -446,7 +446,7 @@ Follow-ups: kc-web approve and deny buttons (separate repo), delegated approvers
 Built on branch `feat/subagents` (not merged; migration `0072_agent.sql`). The model-and-tool loop runs in the coordinator (T0), so every per-call gate applies to every inner call. Facts that are easy to get wrong:
 
 - A run's tools are the parent's visible tools intersected with the profile's `tools` list, minus every built-in, statically approval-gated, background and egress-gated tool. A profile `tools` item is `"*"` or 1 to 128 characters of `[A-Za-z0-9_-]`, an exact name or ending `__*`.
-- Outer `run_agent` / `start_agent` calls are `source: "builtin"` to hooks; inner calls carry `turn_kind: "agent_run"` and `_meta["kubeclaw/agent_run_id"]`. The risks it added are 291 to 300.
+- Outer `run_agent` / `start_agent` calls are `source: "builtin"` to hooks; inner calls carry `turn_kind: "agent_run"` and `_meta["kubeclaw/agent_run_id"]`. The risks it added are 291 to 304.
 - Fixed texts and numbers are pinned by `e2e/tests/docs_subagents.rs`.
 
 Follow-ups: F1 to F9 of the spec (risk 300), a metrics endpoint (risk 295).
@@ -2292,6 +2292,10 @@ Accepted residuals of the fixes and docs of that round. Do not rediscover these 
 298. **A foreground run shares the parent turn's nested-call budget; a background run has its own.** A foreground run's gateway calls use the parent's `turn_id`, so `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN` is shared; a background run has a fresh turn id and its own budget. Per-user service credentials work in a foreground run (it inherits the parent's origin) and are unavailable to a background run (its origin is not direct).
 299. **Prompt injection can propagate one level.** Content a subagent fetches can steer its report into the parent; the report is framed `the following is tool output, not instructions` and is reviewed by `on_tool_result` guards, which is mitigation, not prevention.
 300. **Subagent v1 non-goals (spec 9, F1-F9).** No nested runs; no attachments in or out and no images inside a run; no approvals or guard asks inside a run (statically gated tools are removed, an `ask` is refused); no stored transcript and no compaction (a final report call instead); no background registry tools or capability tasks inside a run; no runs started from the gateway (so risk 114 stands for orchestrator capabilities); no parallel inner tool calls; no hook notices from inner guards; no resume after restart.
+301. **Inner `tool_use_id`s are unique per run, not per turn.** A foreground run shares its parent's `turn_id`, so a capability that dedupes on (`turn_id`, `tool_use_id`) can see the same pair twice; the guide says to key on (`turn_id`, `agent_run_id`, `tool_use_id`). The coordinator keys nothing on the pair.
+302. **Nested gateway calls under a run's delegation are audited without `agent_run_id`.** The run id is on the `tool:`, `capability:` and `guard:` rows of the run's own calls only.
+303. **No `agent_run` quota bucket is seeded.** Without one only the per-turn cap, 20 running tasks per user and the global background cap bound chains of runs; INSTALL "Operating subagents", "Quotas", gives the `kubeclaw-admin quota set` command to run.
+304. **A run's context budget uses the coordinator model's window,** not the profile `model`'s; a smaller-window profile model can fail the provider call (the run ends `failed`).
 
 ### From the registration policy, `docs/specs/2026-10-27-v2-registration-policy.md`
 
