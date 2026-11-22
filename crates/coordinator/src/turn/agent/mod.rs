@@ -3,11 +3,17 @@
 //!
 //! This module offers the tools (`offer`), computes what a run may call (`effective_tools`, Q6) and admits a call (`admit`):
 //! argument validation, profile authorization, the per-turn cap, the `agent_run` quota and, for a foreground call, the
-//! `agent_run` row. Running the loop is the next task; until then `dispatch_stub` answers an admitted call.
+//! `agent_run` row. `run` (the loop) lives in `run.rs`; `dispatch_foreground` runs an admitted foreground call and frames its report.
 //!
 //! The foreground/background split in `admit`: a foreground call inserts its `running` row here. A background call computes the
 //! same `AgentAdmission` but inserts NOTHING: its row is `pending` and needs the task row that only the background start
 //! creates (`agent_run::insert` refuses `pending` without a `task_id`), so that start inserts it.
+
+pub mod run_metrics;
+mod run;
+
+pub(crate) use run::{inner_context, result_block, run};
+pub use run::{RunOutcome, FINAL_REPORT_LINE, SYSTEM_PREFIX};
 
 use super::tools::{authorize_agent, authorize_tool, AgentToolMode, ToolSource, VisibleTool};
 use super::{failure, metrics, PreDispatchRefusal, TurnContext, TurnDeps};
@@ -35,8 +41,54 @@ pub const MAX_DEADLINE_SECONDS: u64 = 86_400;
 /// The text of an admitted call's result until the run loop exists.
 pub const NOT_WIRED: &str = "subagents are not wired yet";
 
+/// Owns a foreground run's `running` row from the moment admission inserts it until the run's own finish (a RAII guard, so no path
+/// leaves the row `running`). Dropped while armed (the parent turn was cancelled, hit its deadline, or a sibling call failed and
+/// dropped this one's future) it spawns a detached `agent_run::finish(.., Cancelled, ..)`; a normal end calls `disarm` after its own
+/// finish. A crash is covered by the startup reconcile (Q17).
+pub struct RunRowGuard {
+    run_id: Uuid,
+    pool: sqlx::PgPool,
+    armed: bool,
+}
+
+impl RunRowGuard {
+    fn new(pool: &sqlx::PgPool, run_id: Uuid) -> Self {
+        RunRowGuard { run_id, pool: pool.clone(), armed: true }
+    }
+    /// The row is closed (or someone else owns closing it): the drop does nothing.
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RunRowGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let (pool, run_id) = (self.pool.clone(), self.run_id);
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!(%run_id, "a subagent run row was dropped outside a runtime; the startup reconcile will close it");
+            return;
+        };
+        handle.spawn(async move {
+            if let Err(error) =
+                agent_run::finish(&pool, run_id, RunStatus::Cancelled, &RunCounts::default(), "the run ended before it finished").await
+            {
+                tracing::warn!(?error, %run_id, "could not close the agent_run row of a dropped subagent run");
+            }
+        });
+    }
+}
+
+impl std::fmt::Debug for RunRowGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunRowGuard").field("run_id", &self.run_id).field("armed", &self.armed).finish()
+    }
+}
+
 /// What `admit` decided for one admitted `run_agent` / `start_agent` call. The run loop consumes it whole.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct AgentAdmission {
     /// The `agent_run` id. Foreground: the row inserted `running` at admission. Background: reserved for the row the start inserts.
     pub run_id: Uuid,
@@ -47,6 +99,8 @@ pub struct AgentAdmission {
     pub task: String,
     /// Background only: the deadline in seconds, clamped to `KUBECLAW_AGENT_MAX_DEADLINE_SECONDS`.
     pub deadline: Option<u64>,
+    /// Foreground only: owns the `running` row until the run finishes it (see `RunRowGuard`). `None` for a background admission.
+    pub guard: Option<RunRowGuard>,
 }
 
 /// Whether one profile `tools` item selects a tool: exactly its name, `"*"`, or `"<cap>__*"` for a tool of capability `<cap>`.
@@ -131,11 +185,21 @@ fn profile_lines(profiles: &[&AgentProfile]) -> String {
     profiles.iter().map(|p| format!("- {}: {}", p.name, p.description)).collect::<Vec<_>>().join("\n")
 }
 
+/// Whether a profile's model may run: none (the coordinator's own), the coordinator model, or one the gateway allows.
+fn model_allowed(profile: &AgentProfile, coordinator_model: &str, allowed: &[String]) -> bool {
+    profile.model.as_ref().is_none_or(|m| m == coordinator_model || allowed.contains(m))
+}
+
 /// The subagent tools this turn's principal is offered, appended after the built-ins. Empty inside a run (an inner context is
 /// never offered more tools) and when the tool is not granted or no profile is usable. Each tool needs its own `tool:` grant
 /// (neither is seeded), at least one profile the principal may `invoke` (`agent:<name>`, both under the channel ceiling) that allows
-/// its mode. Takes the pool and policy rather than `TurnDeps` because `visible_tool_list_with_health` has no `TurnDeps`.
-pub async fn offer(pool: &sqlx::PgPool, policy: &dyn PolicyEngine, ctx: &TurnContext) -> anyhow::Result<Vec<VisibleTool>> {
+/// its mode. Takes the pool and policy rather than `TurnDeps` because `visible_tool_list_with_health` has no `TurnDeps`; `models` is `(coordinator model, allowed models)` when the caller can supply it.
+pub async fn offer(
+    pool: &sqlx::PgPool,
+    policy: &dyn PolicyEngine,
+    ctx: &TurnContext,
+    models: Option<(&str, &[String])>,
+) -> anyhow::Result<Vec<VisibleTool>> {
     if ctx.agent_run().is_some() {
         return Ok(Vec::new());
     }
@@ -147,7 +211,9 @@ pub async fn offer(pool: &sqlx::PgPool, policy: &dyn PolicyEngine, ctx: &TurnCon
     // At most 20 profiles (store MAX_PROFILES), so at most 20 audit rows per turn.
     let mut permitted = Vec::new();
     for profile in agent_profile::list(pool).await? {
-        if authorize_agent(policy, ctx, &profile.name).await? {
+        // A profile `admit` would refuse for its model is not offered (the model could never use it); `None` = no filter.
+        let model_ok = models.is_none_or(|(coordinator, allowed)| model_allowed(&profile, coordinator, allowed));
+        if model_ok && authorize_agent(policy, ctx, &profile.name).await? {
             permitted.push(profile);
         }
     }
@@ -278,12 +344,12 @@ pub async fn admit(
         return Ok(Err(not_available()));
     }
     let limits = deps.turn_control.agent_run_limits();
-    if let Some(model) = &profile.model {
-        if *model != deps.model && !limits.allowed_models.contains(model) {
-            tracing::warn!(profile = %profile.name, model = %model, "agent profile names a model that is no longer allowed: run refused");
-            return Ok(Err(not_available()));
-        }
+    if !model_allowed(&profile, &deps.model, &limits.allowed_models) {
+        tracing::warn!(profile = %profile.name, model = ?profile.model, "agent profile names a model that is no longer allowed: run refused");
+        return Ok(Err(not_available()));
     }
+    // The per-turn slot (and the quota below) is spent BEFORE the argument guards run, like `tool_invocation` in `admit_tool_call`
+    // (D15): a guard that then refuses the call has still been charged, and the row it opened is closed by `abandon`.
     if !deps.live_turns.consume_agent_slot(&ctx.turn_id.0, limits.max_per_turn) {
         return Ok(Err(refusal(metrics::RefusalKind::Platform, TURN_LIMIT_REACHED, failure::FailureCode::QuotaExceeded)));
     }
@@ -307,9 +373,11 @@ pub async fn admit(
     let effective = effective_tools(visible, deps.jobs.as_ref(), &profile);
     let run_id = Uuid::new_v4();
     let deadline = (mode == AgentToolMode::Background).then(|| {
-        let wanted = args.deadline_seconds.unwrap_or_else(|| u64::try_from(profile.default_deadline_seconds).unwrap_or(0));
-        wanted.min(limits.max_deadline_seconds)
+        // A stored default is clamped into the documented range, never `unwrap_or(0)`: a malformed row cannot make a run that ends at once.
+        let default = u64::try_from(profile.default_deadline_seconds).unwrap_or(MIN_DEADLINE_SECONDS).clamp(MIN_DEADLINE_SECONDS, MAX_DEADLINE_SECONDS);
+        args.deadline_seconds.unwrap_or(default).min(limits.max_deadline_seconds)
     });
+    let mut guard = None;
     if mode == AgentToolMode::Foreground {
         agent_run::insert(
             &deps.pool,
@@ -332,8 +400,9 @@ pub async fn admit(
             },
         )
         .await?;
+        guard = Some(RunRowGuard::new(&deps.pool, run_id));
     }
-    Ok(Ok(AgentAdmission { run_id, profile, effective, task: args.task, deadline }))
+    Ok(Ok(AgentAdmission { run_id, profile, effective, task: args.task, deadline, guard }))
 }
 
 /// The profile as stored on the run row (Q21).
@@ -361,7 +430,50 @@ pub async fn abandon(pool: &sqlx::PgPool, run_id: Uuid) {
     }
 }
 
-/// What dispatch of an admitted agent call returns until the run loop exists. The foreground row is closed `failed` so no row stays
+/// 4.4: dispatch of an admitted FOREGROUND call: the run loop inside the parent's call future, then the framed report as the result.
+/// The row is finished here from the outcome and the guard disarmed; a drop before that (parent cancel, deadline, a failed sibling)
+/// leaves the guard armed and it closes the row `cancelled`. `run` is bounded by the profile's `timeout_seconds`; the parent's own
+/// turn deadline and cancellation drop this future.
+pub(super) async fn dispatch_foreground(
+    env: super::CallEnv<'_>,
+    tool: &VisibleTool,
+    admission: Option<AgentAdmission>,
+) -> anyhow::Result<super::DispatchResult> {
+    let Some(mut adm) = admission else {
+        anyhow::bail!("the agent tool {} reached dispatch without an admission", tool.name);
+    };
+    let started = std::time::Instant::now();
+    let inner = inner_context(env.ctx, adm.run_id);
+    let timeout = adm.profile.timeout_seconds.clamp(1, 600) as u64;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout);
+    let outcome = run(env.deps, &inner, env.visible, &adm, deadline).await;
+    let closed = agent_run::finish(&env.deps.pool, adm.run_id, outcome.status, &outcome.counts, &outcome.text).await;
+    match closed {
+        Ok(_) => {
+            if let Some(g) = adm.guard.as_mut() {
+                g.disarm();
+            }
+        }
+        // Left armed: the guard's drop retries the close (as `cancelled`; the conditional update is a no-op if this one landed).
+        Err(error) => tracing::warn!(?error, run = %adm.run_id, "could not finish the agent_run row"),
+    }
+    run_metrics::record_run(
+        &adm.profile.name,
+        "foreground",
+        outcome.status.as_str(),
+        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        outcome.counts.input_tokens,
+        outcome.counts.output_tokens,
+    );
+    let result = result_block(adm.run_id, &adm.profile.name, &outcome);
+    Ok(match outcome.status {
+        RunStatus::TimedOut => super::DispatchResult::failed(failure::FailureCode::AgentTimedOut, result),
+        RunStatus::Cancelled | RunStatus::Failed => super::DispatchResult::failed(failure::FailureCode::AgentFailed, result),
+        _ => super::DispatchResult::ok(result),
+    })
+}
+
+/// What dispatch of an admitted BACKGROUND agent call returns until its start exists. The foreground row is closed `failed` so no row stays
 /// `running`.
 pub(crate) async fn dispatch_stub(deps: &TurnDeps, tool: &VisibleTool, admission: Option<AgentAdmission>) -> anyhow::Result<super::DispatchResult> {
     if let (Some(a), ToolSource::Agent { mode: AgentToolMode::Foreground }) = (&admission, &tool.source) {

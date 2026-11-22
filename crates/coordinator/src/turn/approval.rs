@@ -357,7 +357,8 @@ pub fn approval_source(source: &ToolSource) -> Value {
         ToolSource::Capability { capability, .. } => {
             serde_json::json!({"kind": "capability", "capability": capability.name})
         }
-        _ => serde_json::json!({"kind": "registry"}),
+        // Never reached for an agent call (it is never approval-gated), but spelled out: a new source must choose here.
+        ToolSource::Registry(_) | ToolSource::Builtin(_) | ToolSource::Agent { .. } => serde_json::json!({"kind": "registry"}),
     }
 }
 

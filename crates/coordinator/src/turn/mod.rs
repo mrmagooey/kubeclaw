@@ -47,7 +47,7 @@ use kubeclaw_store::PrincipalId;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use tools::{
-    authorize_capability_tool, authorize_credential, authorize_tool, visible_tool_list_with_health, BuiltinTool,
+    authorize_capability_tool, authorize_credential, authorize_tool, visible_tool_list_with_agent_models, BuiltinTool,
     ToolSource, VisibleTool,
 };
 
@@ -1084,7 +1084,6 @@ impl<'a> CallRef<'a> {
 #[derive(Clone, Copy)]
 pub(crate) enum Transcript<'a> {
     Conversation(ConversationId),
-    #[allow(dead_code)] // constructed by the subagent loop (a later task)
     Memory(&'a std::sync::Mutex<i64>),
 }
 
@@ -1230,13 +1229,16 @@ async fn admit_tool_call<'a>(
     approvals: &approval::TurnApprovals,
     guard_authz: &hooks::GuardAuthz,
 ) -> anyhow::Result<Result<Admitted<'a>, PreDispatchRefusal>> {
-    // A foreground `run_agent` inserts its `running` row inside the steps below, before the argument guards run. If a later step
-    // refuses or fails the call, that row would stay `running` until the next restart: close it here.
-    let mut opened_run = None;
-    let outcome = admit_tool_call_steps(deps, ctx, visible, name, arguments, tool_use_id, rationale, approvals, guard_authz, &mut opened_run).await;
-    if let Some(run_id) = opened_run {
-        if !matches!(outcome, Ok(Ok(_))) {
-            agent::abandon(&deps.pool, run_id).await;
+    // A foreground `run_agent` inserts its `running` row inside the steps below, before the argument guards run, and its
+    // `RunRowGuard` (inside the admission) owns that row. A later refusal or failure closes it here, awaited, so the row is never left
+    // `running`; a drop of this future (the parent was cancelled mid-admission) drops the admission, and the guard closes the row.
+    let mut slot = None;
+    let outcome = admit_tool_call_steps(deps, ctx, visible, name, arguments, tool_use_id, rationale, approvals, guard_authz, &mut slot).await;
+    if let Some(mut admission) = slot {
+        // Still here: the steps did not hand it to dispatch (a refusal or an error).
+        if let Some(g) = admission.guard.as_mut() {
+            agent::abandon(&deps.pool, admission.run_id).await;
+            g.disarm();
         }
     }
     outcome
@@ -1253,7 +1255,7 @@ async fn admit_tool_call_steps<'a>(
     rationale: Option<&str>,
     approvals: &approval::TurnApprovals,
     guard_authz: &hooks::GuardAuthz,
-    opened_run: &mut Option<uuid::Uuid>,
+    admission_slot: &mut Option<agent::AgentAdmission>,
 ) -> anyhow::Result<Result<Admitted<'a>, PreDispatchRefusal>> {
     // The inert definition of the delivered-result marker (see the request build): never callable, never charged.
     if name == crate::task::TASK_RESULT_TOOL {
@@ -1357,15 +1359,10 @@ async fn admit_tool_call_steps<'a>(
     // Subagent tools: validate the arguments, authorize the profile and take the per-turn slot, the quota and (foreground) the run row.
     // Before the guards, so the guard still sees the call; a guard's rewrite of these arguments is refused (below), so the arguments
     // the profile was authorized with are the ones dispatch uses.
-    let mut agent_admission = None;
     if matches!(tool.source, ToolSource::Agent { .. }) {
         match agent::admit(deps, ctx, visible, tool, tool_use_id, &arguments).await? {
-            Ok(admission) => {
-                if matches!(tool.source, ToolSource::Agent { mode: tools::AgentToolMode::Foreground }) {
-                    *opened_run = Some(admission.run_id);
-                }
-                agent_admission = Some(admission);
-            }
+            // Kept in the caller's slot while the later steps run, so a refusal or an error there still finds it.
+            Ok(admission) => *admission_slot = Some(admission),
             Err(refusal) => return Ok(Err(refusal)),
         }
     }
@@ -1444,7 +1441,7 @@ async fn admit_tool_call_steps<'a>(
             return Ok(Err((metrics::RefusalKind::Policy, blocked, code)));
         }
     }
-    Ok(Ok(Admitted { tool, arguments, rewritten_by, agent: agent_admission }))
+    Ok(Ok(Admitted { tool, arguments, rewritten_by, agent: admission_slot.take() }))
 }
 
 /// The dispatch itself: returns the raw MCP result of a dispatched call (builtin, registry or capability).
@@ -1780,6 +1777,7 @@ async fn dispatch_external_tool_call(
                     turn_id: Some(ctx.turn_id.0.clone()),
                     tool_use_id: Some(tool_use_id.to_string()),
                     max_response_bytes: Some(context::response_budget_bytes(deps.context_window_tokens, meta.group_size)),
+                    agent_run_id: ctx.agent_run().map(|r| r.to_string()),
                     user_services: user_creds.as_ref().map(|u| u.services.clone()).unwrap_or_default(),
                 }
             };
@@ -1819,15 +1817,25 @@ async fn dispatch_external_tool_call(
                     // G5b: a SUCCESSFUL result may carry a task handle in `_meta`. Hooks
                     // (`hooks.rs`) and the gateway's nested `/mcp` calls keep `call_tool`, which drops
                     // it, so only this model-visible call can start a task (spec R2).
-                    crate::task::attach_task(
-                        deps,
-                        ctx,
-                        capability,
-                        &mut value,
-                        result_meta,
-                        raw_tool_name,
-                    )
-                    .await;
+                    // A subagent run never starts a capability task (F8): the marker is ignored, once, with a WARN.
+                    if ctx.agent_run().is_some() {
+                        if result_meta.is_some_and(|m| m.get(crate::task::META_KEY).is_some()) {
+                            tracing::warn!(
+                                capability = %capability.name, tool = %raw_tool_name, run = ?ctx.agent_run(),
+                                "a capability result inside a subagent run carried a task handle: ignored"
+                            );
+                        }
+                    } else {
+                        crate::task::attach_task(
+                            deps,
+                            ctx,
+                            capability,
+                            &mut value,
+                            result_meta,
+                            raw_tool_name,
+                        )
+                        .await;
+                    }
                     apply_truncation_marker(&mut value, result_meta);
                     // A broker refusal the capability relayed (`secret_missing`, `binding_mismatch`) gains the same
                     // `/secret <name>` hint a tool Job result gets, and is `credential_required`.
@@ -1926,8 +1934,8 @@ async fn execute_call<'a>(
     dispatched: &std::sync::atomic::AtomicBool,
 ) -> CallDone {
     execute_with(env, prepared, dispatched, |tool, arguments, call, admission| async move {
-        if matches!(tool.source, ToolSource::Agent { .. }) {
-            return agent::dispatch_stub(env.deps, tool, admission).await;
+        if let ToolSource::Agent { mode } = &tool.source {
+            return agent_arm(env, tool, *mode, admission).await;
         }
         dispatch_tool_call(
             env.deps,
@@ -1946,12 +1954,29 @@ async fn execute_call<'a>(
     .await
 }
 
+/// P4: the agent arm of dispatch, chosen inside the `execute_call` / `execute_external` closures (where the parent's `env` is in scope).
+/// Foreground runs the loop; background is still the Task-4 stub until its start exists. Boxed because the run's own calls come back
+/// through `execute_call` (type-level recursion), and `BoxFuture` at a concrete lifetime keeps it `Send` for the parallel segment.
+fn agent_arm<'a>(
+    env: CallEnv<'a>,
+    tool: &'a VisibleTool,
+    mode: tools::AgentToolMode,
+    admission: Option<agent::AgentAdmission>,
+) -> futures::future::BoxFuture<'a, anyhow::Result<DispatchResult>> {
+    Box::pin(async move {
+        match mode {
+            tools::AgentToolMode::Foreground => agent::dispatch_foreground(env, tool, admission).await,
+            tools::AgentToolMode::Background => agent::dispatch_stub(env.deps, tool, admission).await,
+        }
+    })
+}
+
 /// Phase 2 for a registry or capability call: the same body as `execute_call`, but it takes no `&mut` turn state, so it can sit inside
 /// the parallel segment's stream. A built-in reaching it is an internal error (a built-in is never eligible).
 async fn execute_external<'a>(env: CallEnv<'a>, prepared: Prepared<'a>, dispatched: &std::sync::atomic::AtomicBool) -> CallDone {
     execute_with(env, prepared, dispatched, |tool, arguments, call, admission| async move {
-        if matches!(tool.source, ToolSource::Agent { .. }) {
-            return agent::dispatch_stub(env.deps, tool, admission).await;
+        if let ToolSource::Agent { mode } = &tool.source {
+            return agent_arm(env, tool, *mode, admission).await;
         }
         dispatch_external_tool_call(
             env.deps,
@@ -2042,6 +2067,10 @@ async fn finish_call(
         Ok(g) => g,
         Err(error) => return CallDone::Failed { idx: call.idx, error, duration_ms: elapsed_ms(started) },
     };
+    if env.ctx.agent_run().is_some() && !guarded.notices.is_empty() {
+        // Q14: a notice from an inner result guard has no user to reach; it goes to the run's own (never delivered) trail.
+        tracing::debug!(count = guarded.notices.len(), run = ?env.ctx.agent_run(), "hook notices from a subagent run's result guard are dropped");
+    }
     env.trail.add_notices(guarded.notices, (env.batch, u32::try_from(call.idx).unwrap_or(u32::MAX)));
     let verdict = guarded.verdict;
     let withheld = matches!(verdict, hooks::ToolResultVerdict::Withheld(_));
@@ -3083,7 +3112,7 @@ async fn run_turn_body(
     }
 
     // Step 6: visible tool list.
-    let visible_tools = visible_tool_list_with_health(
+    let visible_tools = visible_tool_list_with_agent_models(
         &deps.pool,
         deps.policy.as_ref(),
         ctx,
@@ -3092,6 +3121,7 @@ async fn run_turn_body(
         deps.keyring.as_ref(),
         deps.capability_token_ttl,
         &deps.health,
+        Some((deps.model.as_str(), deps.turn_control.agent_run_limits().allowed_models.as_slice())),
     )
     .await?;
     let (visible, unavailable) = (visible_tools.tools, visible_tools.unavailable);
@@ -5673,53 +5703,40 @@ mod tests {
 }
 
 #[cfg(test)]
-mod agent_spike {
+mod agent_recursion {
     use super::*;
-    use futures::future::BoxFuture;
 
-    /// The shape Task 5 needs: a nested drive (`drive_serial_segment`) living inside a `BoxFuture<'_, CallDone>`, the type the parallel
-    /// segment's `FuturesOrdered` holds. `.boxed()` on the recursive step is what breaks the async-recursion cycle.
-    pub(super) fn nested<'a>(
-        env: CallEnv<'a>,
-        calls: &'a [ModelCall],
-        dispatched: &'a [std::sync::atomic::AtomicBool],
-        ctxw: &'a mut LoadedContext,
-        rich: &'a mut rich::TurnRichState,
-    ) -> BoxFuture<'a, CallDone> {
-        async move {
-            match drive_serial_segment(env, calls, 0..calls.len(), dispatched, ctxw, rich, false).await {
-                Ok(()) => CallDone::Skipped { idx: 0 },
-                Err((idx, error)) => CallDone::Failed { idx, error, duration_ms: 0 },
-            }
-        }
-        .boxed()
-    }
+    fn assert_send<T: Send>(_: &T) {}
 
-    fn assert_send<T: Send>(_: T) {}
-
-    /// Compile-time proof: never called, only type-checked.
+    /// Compile-time proof on the REAL recursion shape, never called, only type-checked: the future of `execute_external` (the closure
+    /// that reaches `agent_arm` -> `agent::dispatch_foreground` -> `agent::run` -> `drive_serial_segment` -> `execute_call` ...) is
+    /// `Send`, and so is the boxed stage a parallel segment holds in its `FuturesOrdered`.
     #[allow(dead_code)]
     fn prove<'a>(
         env: CallEnv<'a>,
+        prepared: Prepared<'a>,
+        dispatched: &'a std::sync::atomic::AtomicBool,
+        deps: &'a TurnDeps,
+        inner: &'a TurnContext,
+        visible: &'a [VisibleTool],
+        adm: &'a agent::AgentAdmission,
         calls: &'a [ModelCall],
-        dispatched: &'a [std::sync::atomic::AtomicBool],
         ctxw: &'a mut LoadedContext,
         rich: &'a mut rich::TurnRichState,
+        all: &'a [std::sync::atomic::AtomicBool],
     ) {
-        let mut running: futures::stream::FuturesOrdered<BoxFuture<'a, CallDone>> = futures::stream::FuturesOrdered::new();
-        running.push_back(nested(env, calls, dispatched, ctxw, rich));
-        assert_send(running);
+        assert_send(&execute_external(env, prepared, dispatched));
+        assert_send(&agent::run(deps, inner, visible, adm, tokio::time::Instant::now()));
+        assert_send(&drive_serial_segment(env, calls, 0..calls.len(), all, ctxw, rich, false));
     }
 
     #[test]
-    fn nested_drive_is_send() {}
+    fn the_run_loop_recursion_is_send() {}
 
     #[test]
     fn memory_transcript_ids_are_unique_and_negative() {
         let next = std::sync::Mutex::new(0_i64);
         let ids: Vec<i64> = (0..3).map(|_| next_memory_id(&next)).collect();
         assert_eq!(ids, vec![-1, -2, -3]);
-        // `Memory` is the variant `append` routes through it
-        let _t: Transcript<'_> = Transcript::Memory(&next);
     }
 }

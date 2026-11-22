@@ -2439,6 +2439,7 @@ async fn a_nested_call_carries_the_delegations_turn_id_only() {
                 turn_id: Some("turn-77".into()),
                 tool_use_id: None,
                 max_response_bytes: None,
+                agent_run_id: None,
                 user_services: Default::default()
             }
         );

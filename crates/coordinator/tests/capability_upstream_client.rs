@@ -83,6 +83,7 @@ async fn a_call_through_the_broker_decodes_sse_and_suppresses_kubeclaw_meta_head
         turn_id: Some("t1".into()),
         tool_use_id: Some("toolu_1".into()),
         max_response_bytes: Some(1000),
+        agent_run_id: None,
         user_services: [("svc".to_string(), "http://b/s/1".to_string())].into(),
     };
     let user = UserCredentialToken::new("utok".into());

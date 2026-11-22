@@ -70,6 +70,7 @@ another's values, and a `_meta` a caller supplies on a nested `/mcp` call is nev
 |---|---|---|
 | `kubeclaw/turn_id` | the turn's id | the turn loop; hooks; a nested `/mcp` call, only when the inbound delegation carries a turn |
 | `kubeclaw/tool_use_id` | the model's id for this one tool call | the turn loop |
+| `kubeclaw/agent_run_id` | the subagent run (`kubeclaw/run_agent`) making this call; absent on every call of an ordinary turn | the turn loop |
 | `kubeclaw/max_response_bytes` | advisory size budget for your reply | the turn loop |
 
 A key whose value is unknown or empty is omitted, and `_meta` is absent when no key applies. The identity token

@@ -369,14 +369,28 @@ pub async fn insert_guard_audit(
     turn_id: &str,
     via: &str,
 ) -> anyhow::Result<()> {
+    insert_guard_audit_in_run(pool, principal, capability, reason, turn_id, via, None).await
+}
+
+/// `insert_guard_audit` with the subagent run the guarded call belongs to (docs/specs/2026-11-21-v2-subagents.md Q20): lineage only,
+/// `None` for every call outside a run.
+pub async fn insert_guard_audit_in_run(
+    pool: &PgPool,
+    principal: Uuid,
+    capability: &str,
+    reason: &str,
+    turn_id: &str,
+    via: &str,
+    agent_run: Option<Uuid>,
+) -> anyhow::Result<()> {
     let verdict = if matches!(reason, "result_replaced" | "reply_replaced" | "reply_rich_dropped" | "call_rewritten" | "call_asked") {
         "allow"
     } else {
         "deny"
     };
     sqlx::query(
-        "INSERT INTO authz_audit (principal, resource, verb, verdict, reason, turn_id, via, created_at) \
-         VALUES ($1, $2, 'invoke', $3, $4, $5, $6, now())",
+        "INSERT INTO authz_audit (principal, resource, verb, verdict, reason, turn_id, via, agent_run_id, created_at) \
+         VALUES ($1, $2, 'invoke', $3, $4, $5, $6, $7, now())",
     )
     .bind(principal)
     .bind(format!("guard:{capability}"))
@@ -384,6 +398,7 @@ pub async fn insert_guard_audit(
     .bind(reason)
     .bind(turn_id)
     .bind(via)
+    .bind(agent_run)
     .execute(pool)
     .await?;
     Ok(())

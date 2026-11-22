@@ -139,6 +139,7 @@ pub trait BuiltinTool: Send + Sync {
     }
 }
 
+#[derive(Clone)]
 pub enum ToolSource {
     Registry(ToolManifestRow),
     Builtin(Arc<dyn BuiltinTool>),
@@ -195,6 +196,18 @@ pub struct VisibleTool {
 }
 
 impl VisibleTool {
+    /// A copy with a fresh argument-schema cache. The subagent loop narrows the parent's list into its own slice, and a `VisibleTool`
+    /// is not `Clone` (the compiled schema is a per-list cache), so the copy is explicit and never shares a cache.
+    pub(crate) fn duplicate(&self) -> VisibleTool {
+        VisibleTool {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            input_schema: self.input_schema.clone(),
+            source: self.source.clone(),
+            args_check: Default::default(),
+        }
+    }
+
     /// Whether a call to this tool may run concurrently with the other eligible calls of its model reply
     /// (docs/specs/2026-11-08-v2-parallel-tool-calls.md 6). Conservative: everything not explicitly opted in stays a barrier.
     ///
@@ -328,13 +341,7 @@ pub async fn authorize_capability(
     ctx: &TurnContext,
     capability_name: &str,
 ) -> anyhow::Result<bool> {
-    authorize_capability_for(
-        policy,
-        ctx.principal,
-        &ctx.channel_instance,
-        capability_name,
-    )
-    .await
+    authorize_capability_in_run(policy, ctx.principal, &ctx.channel_instance, capability_name, ctx.agent_run()).await
 }
 
 /// `capability:<c>/<raw_tool>` when `raw_tool` matches `^[a-z0-9_-]+$` (`kubeclaw_store::rbac::safe_tool_name`, G5), else
@@ -427,13 +434,25 @@ pub async fn authorize_capability_for(
     channel_instance: &str,
     capability: &str,
 ) -> anyhow::Result<bool> {
+    authorize_capability_in_run(policy, principal, channel_instance, capability, None).await
+}
+
+/// `authorize_capability_for` with the subagent run the check belongs to (lineage only, Q20): the guards and hook gating of an inner
+/// call write it on their `capability:<name>` audit rows, like every other authorization of a run.
+pub async fn authorize_capability_in_run(
+    policy: &dyn PolicyEngine,
+    principal: kubeclaw_store::PrincipalId,
+    channel_instance: &str,
+    capability: &str,
+    agent_run: Option<uuid::Uuid>,
+) -> anyhow::Result<bool> {
     authorize_resource(
         policy,
         principal,
         channel_instance,
         format!("capability:{capability}"),
         None,
-        None,
+        agent_run,
     )
     .await
 }
@@ -674,6 +693,23 @@ pub async fn visible_tool_list_with_health(
     capability_token_ttl: Duration,
     health: &CapabilityHealth,
 ) -> anyhow::Result<VisibleTools> {
+    visible_tool_list_with_agent_models(pool, policy, ctx, builtins, capabilities, keyring, capability_token_ttl, health, None).await
+}
+
+/// `visible_tool_list_with_health`, plus the models the subagent offer may name (`(coordinator model, allowed models)`): a profile whose
+/// model `agent::admit` would refuse is not offered. `None` (the listing helpers) applies no model filter. The turn passes `Some`.
+#[allow(clippy::too_many_arguments)]
+pub async fn visible_tool_list_with_agent_models(
+    pool: &sqlx::PgPool,
+    policy: &dyn PolicyEngine,
+    ctx: &TurnContext,
+    builtins: &[Arc<dyn BuiltinTool>],
+    capabilities: &dyn CapabilityClient,
+    keyring: Option<&KeyRing>,
+    capability_token_ttl: Duration,
+    health: &CapabilityHealth,
+    agent_models: Option<(&str, &[String])>,
+) -> anyhow::Result<VisibleTools> {
     let mut visible = Vec::new();
 
     for row in load_all_tool_manifests(pool).await? {
@@ -700,7 +736,7 @@ pub async fn visible_tool_list_with_health(
         }
     }
 
-    visible.extend(super::agent::offer(pool, policy, ctx).await?);
+    visible.extend(super::agent::offer(pool, policy, ctx, agent_models).await?);
 
     let mut unavailable = Vec::new();
     if let Some(keyring) = keyring {

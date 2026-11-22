@@ -318,6 +318,26 @@ mod tests {
         assert_eq!(allowed.load(std::sync::atomic::Ordering::SeqCst), 32);
     }
 
+    #[test]
+    fn concurrent_agent_slots_never_overshoot() {
+        let turns = Arc::new(LiveTurns::default());
+        let _g = turns.register("t").unwrap();
+        let taken = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let handles: Vec<_> = (0..64)
+            .map(|_| {
+                let (turns, taken) = (turns.clone(), taken.clone());
+                std::thread::spawn(move || {
+                    if turns.consume_agent_slot("t", 8) {
+                        taken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                })
+            })
+            .collect();
+        handles.into_iter().for_each(|h| h.join().unwrap());
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 8, "exactly the cap, however the threads interleave");
+        assert!(!turns.consume_agent_slot("t", 8), "and nothing is left");
+    }
+
     fn item(sha: &str) -> PendingItem {
         PendingItem { channel_instance_id: "chan".into(), sha256: sha.into(), mime: "application/pdf".into(), name: Some("r.pdf".into()) }
     }

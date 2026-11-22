@@ -268,6 +268,8 @@ pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 pub const META_TURN_ID: &str = "kubeclaw/turn_id";
 /// `params._meta` key: the model's `tool_use` id for this call.
 pub const META_TOOL_USE_ID: &str = "kubeclaw/tool_use_id";
+/// `params._meta` key: the subagent run (`agent_run` id) an inner call belongs to. Absent on every call of an ordinary turn.
+pub const META_AGENT_RUN_ID: &str = "kubeclaw/agent_run_id";
 /// `params._meta` key: the response budget, in bytes, the capability should stay within.
 pub const META_MAX_RESPONSE_BYTES: &str = "kubeclaw/max_response_bytes";
 /// Result `_meta` key: set by a capability when it truncated its response.
@@ -305,6 +307,8 @@ pub struct CallContext {
     pub turn_id: Option<String>,
     pub tool_use_id: Option<String>,
     pub max_response_bytes: Option<usize>,
+    /// The subagent run an inner call belongs to (`TurnContext::agent_run`), `None` outside a run.
+    pub agent_run_id: Option<String>,
     /// Non-secret per-service broker URLs for the capability's `user_credentials` (never the token itself).
     pub user_services: std::collections::BTreeMap<String, String>,
 }
@@ -321,6 +325,9 @@ impl CallContext {
                 META_TOOL_USE_ID.into(),
                 serde_json::Value::String(v.clone()),
             );
+        }
+        if let Some(v) = self.agent_run_id.as_ref().filter(|v| !v.is_empty()) {
+            m.insert(META_AGENT_RUN_ID.into(), serde_json::Value::String(v.clone()));
         }
         if let Some(v) = self.max_response_bytes {
             m.insert(META_MAX_RESPONSE_BYTES.into(), serde_json::Value::from(v));
@@ -565,6 +572,17 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(only_empty.meta(), None);
+    }
+
+    #[test]
+    fn meta_carries_the_agent_run_id_only_inside_a_run() {
+        assert_eq!(META_AGENT_RUN_ID, "kubeclaw/agent_run_id");
+        let inside = CallContext { turn_id: Some("t1".into()), agent_run_id: Some("run-1".into()), ..Default::default() };
+        assert_eq!(inside.meta().unwrap(), serde_json::json!({"kubeclaw/turn_id": "t1", "kubeclaw/agent_run_id": "run-1"}));
+        let outside = CallContext { turn_id: Some("t1".into()), ..Default::default() };
+        assert_eq!(outside.meta().unwrap(), serde_json::json!({"kubeclaw/turn_id": "t1"}), "an ordinary call has no such key");
+        let empty = CallContext { agent_run_id: Some(String::new()), ..Default::default() };
+        assert_eq!(empty.meta(), None, "an empty id is omitted, like the other ids");
     }
 
     #[test]

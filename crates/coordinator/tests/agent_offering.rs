@@ -1,6 +1,7 @@
 //! Subagents, task 4 (docs/specs/2026-11-21-v2-subagents.md 4.1): `kubeclaw/run_agent` and `kubeclaw/start_agent` are offered under the
 //! tool grant plus a usable profile, and their calls are admitted (arguments, profile authorization, per-turn cap, quota, run row).
-//! Running the loop is a later task: an admitted call answers `subagents are not wired yet`.
+//! The run loop itself is exercised in `agent_foreground.rs`; here an admitted `run_agent` call reaches it and gets a framed report
+//! (`ran`), while an admitted `start_agent` call still answers `subagents are not wired yet` until background starts exist.
 //!
 //! Every refusal test has an accepted twin that differs only in the property under test.
 
@@ -139,6 +140,11 @@ async fn turn(w: &W, ctx: TurnContext) {
         .expect("run_turn");
 }
 
+/// Whether a result is the framed report of a run that was admitted and ran (the scripted run replies with text only).
+fn ran(result: &str) -> bool {
+    result.starts_with("[subagent run ")
+}
+
 /// The text of the tool_result answering `id` in the model's LAST request.
 fn result_of(w: &W, id: &str) -> String {
     common::result_text(w.llm.requests().last().expect("an LLM request"), id)
@@ -201,6 +207,7 @@ async fn unknown_and_unpermitted_profiles_are_the_same_refusal() {
         tool_call("c1", RUN, json!({"profile": "ghost", "task": "t"})),
         tool_call("c2", RUN, json!({"profile": "secret", "task": "t"})),
         tool_call("c3", RUN, json!({"profile": "general", "task": "t"})),
+        done(), // the admitted run's reply
         done(),
     ])
     .await;
@@ -211,7 +218,7 @@ async fn unknown_and_unpermitted_profiles_are_the_same_refusal() {
 
     assert_eq!(result_of(&w, "c1"), PROFILE_NOT_AVAILABLE, "an unknown profile");
     assert_eq!(result_of(&w, "c2"), PROFILE_NOT_AVAILABLE, "a profile the principal may not use: the identical text");
-    assert_eq!(result_of(&w, "c3"), NOT_WIRED, "twin: the permitted profile is admitted and reaches dispatch");
+    assert!(ran(&result_of(&w, "c3")), "twin: the permitted profile is admitted and runs");
 
     let audit: Vec<(String, String)> = sqlx::query_as(
         "SELECT resource, verdict FROM authz_audit WHERE resource LIKE 'agent:%' AND principal = $1 ORDER BY id",
@@ -225,7 +232,7 @@ async fn unknown_and_unpermitted_profiles_are_the_same_refusal() {
     }
     let rows = run_rows(&w.pool).await;
     assert_eq!(rows.len(), 1, "only the admitted call has a run row: {rows:?}");
-    assert_eq!(rows[0].2, "failed", "the placeholder dispatch closes its row, so none stays running");
+    assert_eq!(rows[0].2, "completed", "the run closes its row, so none stays running");
 }
 
 #[tokio::test]
@@ -233,6 +240,7 @@ async fn ceiling_narrows_offered_profiles() {
     let w = world(vec![
         tool_call("c1", RUN, json!({"profile": "other", "task": "t"})),
         tool_call("c2", RUN, json!({"profile": "general", "task": "t"})),
+        done(), // the admitted run's reply
         done(),
     ])
     .await;
@@ -249,7 +257,7 @@ async fn ceiling_narrows_offered_profiles() {
     // A model that names the profile anyway is refused the same way (twin: `general` is admitted).
     turn(&w, c).await;
     assert_eq!(result_of(&w, "c1"), PROFILE_NOT_AVAILABLE);
-    assert_eq!(result_of(&w, "c2"), NOT_WIRED);
+    assert!(ran(&result_of(&w, "c2")));
 
     // The twin of the offering: widen the ceiling and `other` appears.
     grant_role(&w.pool, "channel_instance", CHAN, "invoke", "agent:other").await;
@@ -270,9 +278,11 @@ async fn run_agent_is_parallel_eligible_start_agent_is_not() {
 async fn run_tools_never_widen_beyond_parent() {
     let w = world(vec![
         tool_call("c1", RUN, json!({"profile": "wide", "task": "t"})),
-        done(),
+        done(), // run 1
+        done(), // turn 1's end
         tool_call("c2", RUN, json!({"profile": "wide", "task": "t"})),
-        done(),
+        done(), // run 2
+        done(), // turn 2's end
     ])
     .await;
     insert_tool(&w.pool, "fetch").await;
@@ -352,13 +362,18 @@ async fn ninth_run_in_a_turn_is_refused() {
     let mut list: Vec<(String, &str, Value)> = (1..=9).map(general).collect();
     list[7].1 = START;
     let borrowed: Vec<(&str, &str, Value)> = list.iter().map(|(i, n, a)| (i.as_str(), *n, a.clone())).collect();
-    let w = world(vec![calls(&borrowed), done()]).await;
+    // The parent's reply, seven runs' replies (text only, so which run takes which does not matter), the parent's end.
+    let mut script = vec![calls(&borrowed)];
+    script.extend((0..7).map(|_| done()));
+    script.push(done());
+    let w = world(script).await;
     grant_agents(&w).await;
     turn(&w, ctx(&w).await).await;
 
-    for n in 1..=8 {
-        assert_eq!(result_of(&w, &format!("c{n}")), NOT_WIRED, "call {n} is within the cap of 8");
+    for n in 1..=7 {
+        assert!(ran(&result_of(&w, &format!("c{n}"))), "call {n} is within the cap of 8 and ran");
     }
+    assert_eq!(result_of(&w, "c8"), NOT_WIRED, "call 8 is within the cap too: start_agent still answers the placeholder");
     assert_eq!(result_of(&w, "c9"), TURN_LIMIT_REACHED, "the ninth is refused");
     let rows = run_rows(&w.pool).await;
     assert_eq!(rows.len(), 7, "seven foreground rows; start_agent inserts its row at dispatch, not at admission: {rows:?}");
@@ -368,6 +383,7 @@ async fn ninth_run_in_a_turn_is_refused() {
 async fn agent_run_quota_exhausted_refuses() {
     let w = world(vec![
         tool_call("c1", RUN, json!({"profile": "general", "task": "t"})),
+        done(), // the first run's reply
         tool_call("c2", RUN, json!({"profile": "general", "task": "t"})),
         done(),
     ])
@@ -383,7 +399,7 @@ async fn agent_run_quota_exhausted_refuses() {
     .await
     .unwrap();
     turn(&w, ctx(&w).await).await;
-    assert_eq!(result_of(&w, "c1"), NOT_WIRED, "twin: the first run spends the token");
+    assert!(ran(&result_of(&w, "c1")), "twin: the first run spends the token");
     assert!(result_of(&w, "c2").starts_with("quota exceeded for agent_run; retry after"), "{}", result_of(&w, "c2"));
     assert_eq!(run_rows(&w.pool).await.len(), 1, "a refused call has no run row");
 }
@@ -394,6 +410,7 @@ async fn profile_mode_foreground_only_hides_start_agent() {
         tool_call("c1", START, json!({"profile": "fg_only", "task": "t"})),
         tool_call("c2", RUN, json!({"profile": "bg_only", "task": "t"})),
         tool_call("c3", RUN, json!({"profile": "fg_only", "task": "t"})),
+        done(), // the run's reply
         tool_call("c4", START, json!({"profile": "bg_only", "task": "t"})),
         done(),
     ])
@@ -417,7 +434,7 @@ async fn profile_mode_foreground_only_hides_start_agent() {
     turn(&w, c).await;
     assert_eq!(result_of(&w, "c1"), PROFILE_NOT_AVAILABLE, "start_agent with a foreground-only profile");
     assert_eq!(result_of(&w, "c2"), PROFILE_NOT_AVAILABLE, "run_agent with a background-only profile");
-    assert_eq!(result_of(&w, "c3"), NOT_WIRED);
+    assert!(ran(&result_of(&w, "c3")));
     assert_eq!(result_of(&w, "c4"), NOT_WIRED);
     let rows = run_rows(&w.pool).await;
     assert_eq!(rows.len(), 1, "start_agent leaves its row to the background start: {rows:?}");
@@ -429,6 +446,7 @@ async fn disallowed_profile_model_is_refused_like_an_unknown_profile() {
     let w = world(vec![
         tool_call("c1", RUN, json!({"profile": "pricey", "task": "t"})),
         tool_call("c2", RUN, json!({"profile": "cheap", "task": "t"})),
+        done(), // the run's reply
         done(),
     ])
     .await;
@@ -443,10 +461,10 @@ async fn disallowed_profile_model_is_refused_like_an_unknown_profile() {
     put_profile(&w, &cheap).await;
     turn(&w, ctx(&w).await).await;
     assert_eq!(result_of(&w, "c1"), PROFILE_NOT_AVAILABLE, "a model that is neither the coordinator's nor allowed");
-    assert_eq!(result_of(&w, "c2"), NOT_WIRED, "twin: the coordinator model");
+    assert!(ran(&result_of(&w, "c2")), "twin: the coordinator model");
 
     // And listed in the gateway's allowed models, the first is admitted too.
-    let mut w2 = world(vec![tool_call("c1", RUN, json!({"profile": "pricey", "task": "t"})), done()]).await;
+    let mut w2 = world(vec![tool_call("c1", RUN, json!({"profile": "pricey", "task": "t"})), done(), done()]).await;
     w2.deps.turn_control = Arc::new(TurnControl::default().with_agent_run_limits(AgentRunLimits {
         allowed_models: vec!["big-model".to_string()],
         ..AgentRunLimits::default()
@@ -455,7 +473,47 @@ async fn disallowed_profile_model_is_refused_like_an_unknown_profile() {
     grant(&w2, "agent:pricey").await;
     put_profile(&w2, &pricey).await;
     turn(&w2, ctx(&w2).await).await;
-    assert_eq!(result_of(&w2, "c1"), NOT_WIRED);
+    assert!(ran(&result_of(&w2, "c1")));
+    assert_eq!(w2.llm.requests()[1].model, "big-model", "the run uses the profile's model");
+}
+
+#[tokio::test]
+async fn a_profile_whose_model_admit_would_refuse_is_not_offered() {
+    use kubeclaw_coordinator::turn::tools::visible_tool_list_with_agent_models;
+    let w = world(vec![]).await;
+    grant(&w, TOOL_RUN).await;
+    grant(&w, "agent:pricey").await;
+    grant(&w, "agent:cheap").await;
+    let mut pricey = profile("pricey", &["*"], AgentMode::Both);
+    pricey.model = Some("big-model".to_string());
+    let mut cheap = profile("cheap", &["*"], AgentMode::Both);
+    cheap.model = Some("test-model".to_string());
+    put_profile(&w, &pricey).await;
+    put_profile(&w, &cheap).await;
+    let c = ctx(&w).await;
+    let list = |allowed: Vec<String>| {
+        let (w, c) = (&w, &c);
+        async move {
+            visible_tool_list_with_agent_models(
+                &w.pool,
+                w.deps.policy.as_ref(),
+                c,
+                &w.deps.builtins,
+                w.deps.capabilities.as_ref(),
+                w.deps.keyring.as_ref(),
+                Duration::from_secs(60),
+                &CapabilityHealth::disabled(),
+                Some(("test-model", allowed.as_slice())),
+            )
+            .await
+            .unwrap()
+            .tools
+        }
+    };
+    let description = by_name(&list(vec![]).await, RUN).description.clone();
+    assert!(description.contains("cheap: ") && !description.contains("pricey: "), "a stale model is not offered: {description}");
+    let description = by_name(&list(vec!["big-model".to_string()]).await, RUN).description.clone();
+    assert!(description.contains("cheap: ") && description.contains("pricey: "), "twin: allowed by the gateway, offered: {description}");
 }
 
 #[tokio::test]
@@ -581,7 +639,7 @@ async fn world_with_guard(meta: Value, open: bool) -> W {
         kubeclaw_coordinator::CallResult { content: json!([]), is_error: false },
         Some(meta),
     ));
-    let mut w = world(vec![tool_call("c1", RUN, json!({"profile": "general", "task": "original"})), done()]).await;
+    let mut w = world(vec![tool_call("c1", RUN, json!({"profile": "general", "task": "original"})), done(), done()]).await;
     w.deps.capabilities = fake;
     grant_agents(&w).await;
     seed_capability(&w.pool, "guard", "http://guard.test/mcp", &["kubeclaw.on_tool_call"]).await;
@@ -607,9 +665,12 @@ async fn a_guard_rewrite_of_an_agent_call_is_refused_like_a_builtins() {
     // Open guard: the original call goes through, unmodified (no `arguments were modified` note).
     let open = world_with_guard(rewrite, true).await;
     turn(&open, ctx(&open).await).await;
-    assert_eq!(result_of(&open, "c1"), NOT_WIRED, "the rewrite did not apply");
+    assert!(ran(&result_of(&open, "c1")), "the rewrite did not apply");
+    assert_eq!(run_rows(&open.pool).await.len(), 1);
+    let task: String = sqlx::query_scalar("SELECT task_text FROM agent_run").fetch_one(&open.pool).await.unwrap();
+    assert_eq!(task, "original", "the run got the model's task, not the guard's rewrite");
     // Twin: a passing guard changes nothing either.
     let pass = world_with_guard(json!({}), false).await;
     turn(&pass, ctx(&pass).await).await;
-    assert_eq!(result_of(&pass, "c1"), NOT_WIRED);
+    assert!(ran(&result_of(&pass, "c1")));
 }
