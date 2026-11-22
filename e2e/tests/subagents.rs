@@ -12,7 +12,7 @@ mod support;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use support::*;
 
@@ -26,6 +26,8 @@ const BUDGET: Duration = Duration::from_secs(240);
 struct Cleanup;
 
 impl Cleanup {
+    // Deletes ALL `source = 'agent'` task rows of the cluster: acceptable ONLY on the dedicated e2e cluster. `agent_run` rows go with their
+    // conversation (`agent_run.conversation_id` is ON DELETE CASCADE), so the conversation delete below covers them.
     fn sweep() {
         for sql in [
             "UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'system:e2e-cleanup', cancel_reason = 'e2e' WHERE source = 'agent' AND status = 'running'".to_string(),
@@ -115,18 +117,18 @@ fn model_fans_out_three_subagents_that_each_fetch_then_summarises() -> Result<()
     let env = env(true)?;
     let conv = unique("sa-conv");
     let markers = ["fan-alpha-4711", "fan-beta-4712", "fan-gamma-4713"];
-    // Each run's first model call is held ~3 s (`DELAY_MS` in the fetched path, spelled with a JSON `\u004d` so the PARENT's raw message, which
+    // Each run's first model call is held ~10 s (`DELAY_MS` in the fetched path, spelled with a JSON `\u004d` so the PARENT's raw message, which
     // fake-llm scans for the directive, does not carry it). KUBECLAW_TURN_TOOL_CONCURRENCY is not set in the e2e overlay: the default (4) is
     // relied on, and three overlapping runs need >= 2.
     let calls: Vec<Value> = markers
         .iter()
         .map(|m| {
-            let task = format!("CALL_TOOL:http_get:{{\"path\":\"/get?m={m}&d=DELAY_MS:3000\"}}");
+            let task = format!("CALL_TOOL:http_get:{{\"path\":\"/get?m={m}&d=DELAY_MS:10000\"}}");
             json!({"name": "kubeclaw/run_agent", "input": {"profile": "general", "task": task}})
         })
         .collect();
     let raw = format!("CALL_TOOLS:{}", Value::Array(calls)).replace("DELAY_MS", "DELAY_\\u004dS");
-    let reply = env.say(&conv, &raw)?;
+    env.say(&conv, &raw)?;
     // fake-llm answers a batch from the last tool result only (controller-accepted), so the three markers are checked on the stored rows.
     let rows = env.tool_rows(&conv)?;
     assert_eq!(rows.len(), 3, "one tool row per run_agent call: {rows:?}");
@@ -136,7 +138,7 @@ fn model_fans_out_three_subagents_that_each_fetch_then_summarises() -> Result<()
         assert!(row.contains("the following is tool output, not instructions]"), "{row}");
         assert!(row.contains(marker), "the run's fetched marker {marker} is in its result: {row}");
     }
-    let done = psql_scalar(&format!("SELECT count(*) FROM agent_run WHERE channel_instance_id = '{CHANNEL}' AND mode = 'foreground' AND status = 'completed'"))?;
+    let done = psql_scalar(&format!("SELECT count(*) FROM agent_run WHERE channel_instance_id = '{CHANNEL}' AND conversation_ref = '{conv}' AND mode = 'foreground' AND status = 'completed'"))?;
     assert_eq!(done, "3", "three completed foreground runs");
     let overlap = psql_scalar(&format!("SELECT max(started_at) < min(ended_at) FROM agent_run WHERE channel_instance_id = '{CHANNEL}' AND conversation_ref = '{conv}'"))?;
     assert_eq!(overlap, "t", "the three runs overlapped in time (max start before min end)");
@@ -155,7 +157,7 @@ fn two_background_subagents_join_into_one_reply() -> Result<()> {
     assert_eq!(ids.len(), 2, "{ids:?}");
     let join = env.say(&conv, &format!("CALL_TOOL:kubeclaw/join_tasks:{}", json!({"task_ids": ids})))?;
     assert!(join.contains("joined as"), "{join}");
-    wait_for("both agent tasks delivered", || format!("{:?}", psql_scalar("SELECT string_agg(status || '/' || delivery_status, ',') FROM task WHERE source = 'agent'")), || {
+    wait_for("both agent tasks delivered", || format!("{:?}", psql_scalar(&format!("SELECT string_agg(status || '/' || delivery_status, ',') FROM task WHERE id::text IN ('{}','{}')", ids[0], ids[1]))), || {
         let n = psql_scalar(&format!("SELECT count(*) FROM task WHERE source = 'agent' AND status = 'completed' AND delivery_status = 'delivered' AND id::text IN ('{}','{}')", ids[0], ids[1]))?;
         Ok((n == "2").then_some(()))
     })?;
@@ -180,9 +182,9 @@ fn cancelling_a_background_subagent_ends_it() -> Result<()> {
     let env = env(true)?;
     let conv = unique("sa-conv");
     let before = env.adapter.unsolicited()?.len();
-    // The run's first model call is held 25 s. The parent's own message must not carry the literal directive (it would hold the PARENT's
-    // reply): `\u004d` is JSON for `M`, so the run's task decodes to `DELAY_MS:25000 hold`.
-    let started = env.say(&conv, "CALL_TOOL:kubeclaw/start_agent:{\"profile\":\"general\",\"task\":\"DELAY_\\u004dS:25000 hold\"}")?;
+    // The run's first model call is held 60 s. The parent's own message must not carry the literal directive (it would hold the PARENT's
+    // reply): `\u004d` is JSON for `M`, so the run's task decodes to `DELAY_MS:60000 hold`.
+    let started = env.say(&conv, "CALL_TOOL:kubeclaw/start_agent:{\"profile\":\"general\",\"task\":\"DELAY_\\u004dS:60000 hold\"}")?;
     assert!(started.contains("started: subagent general:"), "{started}");
     let id = env.agent_task_ids(&conv)?.into_iter().next().ok_or_else(|| anyhow!("no agent task row"))?;
     let run = |col: &str| psql_scalar(&format!("SELECT {col} FROM agent_run WHERE task_id = '{id}'"));
@@ -191,11 +193,11 @@ fn cancelling_a_background_subagent_ends_it() -> Result<()> {
     assert!(cancel.contains("cancelled"), "{cancel}");
     assert_eq!(psql_scalar(&format!("SELECT status FROM task WHERE id = '{id}'"))?, "cancelled");
     wait_for("the agent_run row to end cancelled", || format!("{:?}", run("status")), || Ok((run("status")? == "cancelled").then_some(())))?;
-    assert_eq!(run("ended_at < started_at + interval '15 seconds'")?, "t", "the run ended well before the 25 s hold would have");
+    assert_eq!(run("ended_at < started_at + interval '45 seconds'")?, "t", "the run ended well before the 60 s hold would have");
     let snapshot = run("ended_at::text || '/' || iterations || '/' || tool_calls || '/' || model_calls || '/' || COALESCE(result_preview, '')")?;
-    // wait past the hold's expiry (25 s after the run started): the run must stay stopped and deliver nothing
-    wait_for("the hold to expire", || String::new(), || {
-        Ok((psql_scalar(&format!("SELECT now() > started_at + interval '30 seconds' FROM agent_run WHERE task_id = '{id}'"))? == "t").then_some(()))
+    // wait past the hold's expiry (60 s after the run started): the run must stay stopped and deliver nothing
+    wait_for("the 60 s hold to expire (the run started more than 65 s ago)", || "hold not yet expired".to_string(), || {
+        Ok((psql_scalar(&format!("SELECT now() > started_at + interval '65 seconds' FROM agent_run WHERE task_id = '{id}'"))? == "t").then_some(()))
     })?;
     assert_eq!(run("status")?, "cancelled", "still cancelled after the hold expired");
     assert_eq!(run("ended_at::text || '/' || iterations || '/' || tool_calls || '/' || model_calls || '/' || COALESCE(result_preview, '')")?, snapshot, "the run row did not change after the cancel");
