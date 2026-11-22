@@ -218,6 +218,8 @@ pub fn gated(source: &ToolSource) -> bool {
             raw_tool_name,
         } => capability.approval_gated(raw_tool_name),
         ToolSource::Builtin(_) => false,
+        // The outer call is never gated (profile authorization is its gate); a run's inner calls exclude every gated tool (Q6/Q7).
+        ToolSource::Agent { .. } => false,
     }
 }
 
@@ -380,7 +382,7 @@ pub fn approval_reasons(
                 out.push(serde_json::json!({"kind": "approval_tools"}));
             }
         }
-        ToolSource::Builtin(_) => {}
+        ToolSource::Builtin(_) | ToolSource::Agent { .. } => {}
     }
     for (cap, message) in asked_by {
         let mut r = serde_json::json!({"kind": "guard_ask", "guard": cap});

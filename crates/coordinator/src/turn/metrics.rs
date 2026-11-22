@@ -91,7 +91,8 @@ pub fn source_label(source: &ToolSource) -> ToolSourceLabel {
     match source {
         ToolSource::Capability { .. } => ToolSourceLabel::Capability,
         ToolSource::Registry(_) => ToolSourceLabel::Registry,
-        ToolSource::Builtin(_) => ToolSourceLabel::Builtin,
+        // The outer subagent tools report as built-ins (subagents spec P5).
+        ToolSource::Builtin(_) | ToolSource::Agent { .. } => ToolSourceLabel::Builtin,
     }
 }
 

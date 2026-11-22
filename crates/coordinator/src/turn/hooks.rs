@@ -2524,6 +2524,7 @@ mod tests {
         assert_eq!(TurnKind::Inbound.as_str(), "inbound");
         assert_eq!(TurnKind::Scheduled.as_str(), "scheduled");
         assert_eq!(TurnKind::TaskResult.as_str(), "task_result");
+        assert_eq!(TurnKind::AgentRun { run: uuid::Uuid::nil() }.as_str(), "agent_run");
     }
 
     /// Review focus 1: the shared `args` never gains `text` through one row, and a row that did not opt in never gets it.
@@ -4058,6 +4059,7 @@ mod tests {
             (ToolResultSource::Registry, TurnKind::Scheduled),
             (ToolResultSource::Capability, TurnKind::Inbound),
             (ToolResultSource::Task, TurnKind::TaskResult),
+            (ToolResultSource::Builtin, TurnKind::AgentRun { run: uuid::Uuid::nil() }),
         ] {
             let call = ToolResultCall {
                 tool: "echo__echo",
@@ -5102,7 +5104,7 @@ mod tests {
         );
         kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnToolCallArgs, &cap).unwrap();
         for (source, name) in [(ToolCallSource::Builtin, "builtin"), (ToolCallSource::Registry, "registry")] {
-            for kind in [TurnKind::Inbound, TurnKind::Scheduled, TurnKind::TaskResult] {
+            for kind in [TurnKind::Inbound, TurnKind::Scheduled, TurnKind::TaskResult, TurnKind::AgentRun { run: uuid::Uuid::nil() }] {
                 let p = mk(source, None, None, kind);
                 assert_eq!((p["source"].as_str(), p.get("capability"), p.get("raw_tool")), (Some(name), None, None));
                 kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnToolCallArgs, &p).unwrap();

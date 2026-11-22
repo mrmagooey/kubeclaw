@@ -9,7 +9,7 @@
     "tool": { "type": "string" },
     "source": { "enum": ["builtin", "registry", "capability", "task"] },
     "is_error": { "type": "boolean" },
-    "turn_kind": { "enum": ["inbound", "scheduled", "task_result"] },
+    "turn_kind": { "enum": ["inbound", "scheduled", "task_result", "agent_run"] },
     "content": { "type": "array" }
   }
 }

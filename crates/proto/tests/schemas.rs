@@ -1897,13 +1897,31 @@ fn on_tool_result_args_accept_all_four_sources_with_and_without_content() {
             "{source}"
         );
     }
-    for kind in ["inbound", "scheduled", "task_result"] {
+    for kind in ["inbound", "scheduled", "task_result", "agent_run"] {
         let v = json!({"tool": "t", "source": "builtin", "is_error": false, "turn_kind": kind});
         assert!(
             validate(SchemaKind::HookOnToolResultArgs, &v).is_ok(),
             "{kind}"
         );
     }
+}
+
+/// Subagents (docs/specs/2026-11-21-v2-subagents.md Q14): the inner calls of a run report `turn_kind: "agent_run"` to the tool-call and
+/// tool-result guards, and ONLY to them: a run never reaches a turn-level hook, so those enums stay closed over it.
+#[test]
+fn agent_run_is_a_turn_kind_of_the_tool_hooks_only() {
+    let call = json!({"tool": "t", "source": "capability", "turn_kind": "agent_run", "arguments": {}, "capability": "c", "raw_tool": "r"});
+    assert!(validate(SchemaKind::HookOnToolCallArgs, &call).is_ok());
+    let mut twin = call.clone();
+    twin["turn_kind"] = json!("inbound");
+    assert!(validate(SchemaKind::HookOnToolCallArgs, &twin).is_ok(), "the twin differs only in the kind");
+    let result = json!({"tool": "t", "source": "builtin", "is_error": false, "turn_kind": "agent_run"});
+    assert!(validate(SchemaKind::HookOnToolResultArgs, &result).is_ok());
+    let turn_level = json!({"turn_kind": "agent_run", "first_turn": true});
+    assert!(validate(SchemaKind::HookOnTurnPreArgs, &turn_level).is_err());
+    assert!(validate(SchemaKind::HookOnTurnReplyArgs, &json!({"turn_kind": "agent_run", "reply": "r"})).is_err());
+    assert!(validate(SchemaKind::HookOnTurnPostArgs, &json!({"turn_kind": "agent_run", "outcome": "completed", "text": "", "reply": ""})).is_err());
+    assert!(validate(SchemaKind::HookOnTurnPreArgs, &json!({"turn_kind": "inbound", "first_turn": true})).is_ok(), "twin");
 }
 
 #[test]
@@ -2324,7 +2342,7 @@ fn on_tool_call_args_accept_the_documented_shapes_and_refuse_drift() {
     assert!(ok(base("registry")));
     let cap = with(with(base("capability"), "capability", json!("c")), "raw_tool", json!("r"));
     assert!(ok(cap.clone()));
-    for kind in ["inbound", "scheduled", "task_result"] {
+    for kind in ["inbound", "scheduled", "task_result", "agent_run"] {
         assert!(ok(with(base("builtin"), "turn_kind", json!(kind))), "{kind}");
     }
     // each required key

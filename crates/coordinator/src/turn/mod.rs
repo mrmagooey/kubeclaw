@@ -3,6 +3,7 @@
 //! creating/denying the conversation) is the caller's job; this module
 //! takes an already-resolved `TurnContext` and never sees a wire message.
 
+pub mod agent;
 pub mod approval;
 pub mod approval_row;
 pub mod attachment_tools;
@@ -56,6 +57,10 @@ pub enum TurnKind {
     Inbound,
     Scheduled,
     TaskResult,
+    /// The inner loop of a subagent run (docs/specs/2026-11-21-v2-subagents.md, P1). Never the kind of a turn: a run's calls pass
+    /// through admission with a context of this kind, so approval prompts are refused (`NoUser`), hooks report `agent_run`, and the
+    /// run id rides along for audit lineage (`TurnContext::agent_run`).
+    AgentRun { run: uuid::Uuid },
 }
 
 impl TurnKind {
@@ -64,6 +69,18 @@ impl TurnKind {
             TurnKind::Inbound => "inbound",
             TurnKind::Scheduled => "scheduled",
             TurnKind::TaskResult => "task_result",
+            TurnKind::AgentRun { .. } => "agent_run",
+        }
+    }
+}
+
+impl TurnContext {
+    /// The subagent run this context belongs to, `None` for an ordinary turn. Every admit-time authorization passes it as
+    /// `AuthzRequest.agent_run` (lineage only, Q20).
+    pub fn agent_run(&self) -> Option<uuid::Uuid> {
+        match self.kind {
+            TurnKind::AgentRun { run } => Some(run),
+            _ => None,
         }
     }
 }
@@ -1193,6 +1210,8 @@ struct Admitted<'a> {
     tool: &'a VisibleTool,
     arguments: serde_json::Value,
     rewritten_by: Option<String>,
+    /// Set for a `run_agent` / `start_agent` call: what the agent arm admitted (`agent::admit`).
+    agent: Option<agent::AgentAdmission>,
 }
 
 /// Everything from the `TASK_RESULT_TOOL` check through the approval gate. `Ok(Err((kind, value)))` is a pre-dispatch refusal:
@@ -1203,13 +1222,38 @@ async fn admit_tool_call<'a>(
     ctx: &TurnContext,
     visible: &'a [VisibleTool],
     name: &str,
-    mut arguments: serde_json::Value,
+    arguments: serde_json::Value,
     tool_use_id: &str,
     // The model's sanitized rationale for this call (untrusted display/audit text): passed to the admit-time authorization's audit row and
     // the approval row. It is never an input to a decision, and never part of `arguments` or their digest.
     rationale: Option<&str>,
     approvals: &approval::TurnApprovals,
     guard_authz: &hooks::GuardAuthz,
+) -> anyhow::Result<Result<Admitted<'a>, PreDispatchRefusal>> {
+    // A foreground `run_agent` inserts its `running` row inside the steps below, before the argument guards run. If a later step
+    // refuses or fails the call, that row would stay `running` until the next restart: close it here.
+    let mut opened_run = None;
+    let outcome = admit_tool_call_steps(deps, ctx, visible, name, arguments, tool_use_id, rationale, approvals, guard_authz, &mut opened_run).await;
+    if let Some(run_id) = opened_run {
+        if !matches!(outcome, Ok(Ok(_))) {
+            agent::abandon(&deps.pool, run_id).await;
+        }
+    }
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn admit_tool_call_steps<'a>(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    visible: &'a [VisibleTool],
+    name: &str,
+    mut arguments: serde_json::Value,
+    tool_use_id: &str,
+    rationale: Option<&str>,
+    approvals: &approval::TurnApprovals,
+    guard_authz: &hooks::GuardAuthz,
+    opened_run: &mut Option<uuid::Uuid>,
 ) -> anyhow::Result<Result<Admitted<'a>, PreDispatchRefusal>> {
     // The inert definition of the delivered-result marker (see the request build): never callable, never charged.
     if name == crate::task::TASK_RESULT_TOOL {
@@ -1278,7 +1322,8 @@ async fn admit_tool_call<'a>(
         ToolSource::Capability { capability, raw_tool_name } => {
             authorize_capability_tool(deps.policy.as_ref(), ctx, &capability.name, raw_tool_name, rationale).await?
         }
-        ToolSource::Registry(_) | ToolSource::Builtin(_) => {
+        // `authorize_tool` passes `ctx.agent_run()` to the audit row, for every call of a run (Q20).
+        ToolSource::Registry(_) | ToolSource::Builtin(_) | ToolSource::Agent { .. } => {
             authorize_tool(deps.policy.as_ref(), ctx, name, rationale).await?
         }
     };
@@ -1295,8 +1340,8 @@ async fn admit_tool_call<'a>(
 
     // #102: the model's arguments are untrusted. A registry or capability tool is only dispatched with arguments
     // that satisfy its declared schema; a violation goes back to the model as a retryable tool error. Built-ins
-    // validate their own arguments in `call`.
-    if !matches!(tool.source, ToolSource::Builtin(_)) {
+    // validate their own arguments in `call`, and the agent tools in `agent::admit`.
+    if !matches!(tool.source, ToolSource::Builtin(_) | ToolSource::Agent { .. }) {
         if let Err(message) = tool.args_check.check(name, &tool.input_schema, &arguments) {
             return Ok(Err((
                 metrics::RefusalKind::Platform,
@@ -1309,12 +1354,29 @@ async fn admit_tool_call<'a>(
         }
     }
 
+    // Subagent tools: validate the arguments, authorize the profile and take the per-turn slot, the quota and (foreground) the run row.
+    // Before the guards, so the guard still sees the call; a guard's rewrite of these arguments is refused (below), so the arguments
+    // the profile was authorized with are the ones dispatch uses.
+    let mut agent_admission = None;
+    if matches!(tool.source, ToolSource::Agent { .. }) {
+        match agent::admit(deps, ctx, visible, tool, tool_use_id, &arguments).await? {
+            Ok(admission) => {
+                if matches!(tool.source, ToolSource::Agent { mode: tools::AgentToolMode::Foreground }) {
+                    *opened_run = Some(admission.run_id);
+                }
+                agent_admission = Some(admission);
+            }
+            Err(refusal) => return Ok(Err(refusal)),
+        }
+    }
+
     // docs/specs/2026-10-30-v2-tool-call-guard.md 4.2: the argument guards see the VALIDATED arguments, before the egress gate and
     // the approval prompt. The quota above was already consumed (D15). An `Err` is infrastructure (manifest load / policy query)
     // and fails the call like a quota DB error would.
     let verdict = {
         let (source, capability, raw_tool) = match &tool.source {
-            ToolSource::Builtin(_) => (hooks::ToolCallSource::Builtin, None, None),
+            // The outer subagent calls are built-ins to a guard (Q14, P5).
+            ToolSource::Builtin(_) | ToolSource::Agent { .. } => (hooks::ToolCallSource::Builtin, None, None),
             ToolSource::Registry(_) => (hooks::ToolCallSource::Registry, None, None),
             ToolSource::Capability { capability, raw_tool_name } => (
                 hooks::ToolCallSource::Capability,
@@ -1325,7 +1387,7 @@ async fn admit_tool_call<'a>(
         // A guard's rewrite is untrusted: it must satisfy the tool's own input schema, and a builtin (no admission-time schema)
         // cannot be rewritten at all. The text is never shown to anyone; the row just fails.
         let rewrite_ok = |new: &serde_json::Value| -> Result<(), String> {
-            if matches!(tool.source, ToolSource::Builtin(_)) {
+            if matches!(tool.source, ToolSource::Builtin(_) | ToolSource::Agent { .. }) {
                 return Err("rewrite is not valid for a builtin tool".to_string());
             }
             tool.args_check
@@ -1382,7 +1444,7 @@ async fn admit_tool_call<'a>(
             return Ok(Err((metrics::RefusalKind::Policy, blocked, code)));
         }
     }
-    Ok(Ok(Admitted { tool, arguments, rewritten_by }))
+    Ok(Ok(Admitted { tool, arguments, rewritten_by, agent: agent_admission }))
 }
 
 /// The dispatch itself: returns the raw MCP result of a dispatched call (builtin, registry or capability).
@@ -1431,6 +1493,8 @@ async fn dispatch_tool_call(
         ToolSource::Registry(_) | ToolSource::Capability { .. } => {
             dispatch_external_tool_call(deps, ctx, tool, name, arguments, meta, tool_use_id, owned_blobs, resolved).await
         }
+        // The execute closures route an admitted agent call to `agent` before it gets here (P4).
+        ToolSource::Agent { .. } => anyhow::bail!("dispatch_tool_call was handed the agent tool {name}"),
     }
 }
 
@@ -1451,6 +1515,7 @@ async fn dispatch_external_tool_call(
 ) -> anyhow::Result<DispatchResult> {
     match &tool.source {
         ToolSource::Builtin(_) => anyhow::bail!("dispatch_external_tool_call was handed the built-in tool {name}"),
+        ToolSource::Agent { .. } => anyhow::bail!("dispatch_external_tool_call was handed the agent tool {name}"),
         ToolSource::Registry(manifest) => {
             // D0 (spec §5): refuse BEFORE any Job is created. Every declared
             // credential is checked (so every decision is audited); any deny
@@ -1860,7 +1925,10 @@ async fn execute_call<'a>(
     prepared: Prepared<'a>,
     dispatched: &std::sync::atomic::AtomicBool,
 ) -> CallDone {
-    execute_with(env, prepared, dispatched, |tool, arguments, call| {
+    execute_with(env, prepared, dispatched, |tool, arguments, call, admission| async move {
+        if matches!(tool.source, ToolSource::Agent { .. }) {
+            return agent::dispatch_stub(env.deps, tool, admission).await;
+        }
         dispatch_tool_call(
             env.deps,
             env.ctx,
@@ -1873,6 +1941,7 @@ async fn execute_call<'a>(
             env.resolved,
             rich,
         )
+        .await
     })
     .await
 }
@@ -1880,7 +1949,10 @@ async fn execute_call<'a>(
 /// Phase 2 for a registry or capability call: the same body as `execute_call`, but it takes no `&mut` turn state, so it can sit inside
 /// the parallel segment's stream. A built-in reaching it is an internal error (a built-in is never eligible).
 async fn execute_external<'a>(env: CallEnv<'a>, prepared: Prepared<'a>, dispatched: &std::sync::atomic::AtomicBool) -> CallDone {
-    execute_with(env, prepared, dispatched, |tool, arguments, call| {
+    execute_with(env, prepared, dispatched, |tool, arguments, call, admission| async move {
+        if matches!(tool.source, ToolSource::Agent { .. }) {
+            return agent::dispatch_stub(env.deps, tool, admission).await;
+        }
         dispatch_external_tool_call(
             env.deps,
             env.ctx,
@@ -1892,6 +1964,7 @@ async fn execute_external<'a>(env: CallEnv<'a>, prepared: Prepared<'a>, dispatch
             env.owned_blobs,
             env.resolved,
         )
+        .await
     })
     .await
 }
@@ -1905,14 +1978,14 @@ async fn execute_with<'a, F, Fut>(
     dispatch: F,
 ) -> CallDone
 where
-    F: FnOnce(&'a VisibleTool, serde_json::Value, CallRef<'a>) -> Fut,
+    F: FnOnce(&'a VisibleTool, serde_json::Value, CallRef<'a>, Option<agent::AgentAdmission>) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<DispatchResult>>,
 {
     match prepared {
         Prepared::Admitted { call, admitted, tool_source, started } => {
             dispatched.store(true, std::sync::atomic::Ordering::SeqCst);
-            let Admitted { tool, arguments, rewritten_by } = admitted;
-            let dispatch_result = dispatch(tool, arguments, call).await;
+            let Admitted { tool, arguments, rewritten_by, agent } = admitted;
+            let dispatch_result = dispatch(tool, arguments, call, agent).await;
             finish_call(env, call, tool, tool_source, rewritten_by, started, dispatch_result).await
         }
         Prepared::Refused { call, kind, result, code, tool_source, duration_ms } => CallDone::Ready(Executed {
@@ -1953,7 +2026,7 @@ async fn finish_call(
         hooks::prepend_modified_note(&mut result, by);
     }
     let source = match &tool.source {
-        ToolSource::Builtin(_) => hooks::ToolResultSource::Builtin,
+        ToolSource::Builtin(_) | ToolSource::Agent { .. } => hooks::ToolResultSource::Builtin,
         ToolSource::Registry(_) => hooks::ToolResultSource::Registry,
         ToolSource::Capability { .. } => hooks::ToolResultSource::Capability,
     };

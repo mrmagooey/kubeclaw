@@ -12,7 +12,15 @@ use kubeclaw_store::conversation::ConversationId;
 
 #[derive(Default)]
 pub struct LiveTurns {
-    inner: Mutex<HashMap<String, u32>>,
+    inner: Mutex<HashMap<String, TurnCounters>>,
+}
+
+/// The per-turn counters that live and die with the registration: the nested-call budget (`consume_budget`) and the
+/// subagent starts (`consume_agent_slot`).
+#[derive(Default, Clone, Copy)]
+struct TurnCounters {
+    nested: u32,
+    agents: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,7 +43,7 @@ impl std::fmt::Display for DuplicateTurn {
 impl std::error::Error for DuplicateTurn {}
 
 impl LiveTurns {
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, u32>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, TurnCounters>> {
         // A panic while holding the lock must not take the whole gateway down.
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -53,7 +61,7 @@ impl LiveTurns {
                 Err(DuplicateTurn)
             }
             std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert(0);
+                v.insert(TurnCounters::default());
                 Ok(LiveTurnGuard {
                     turns: self.clone(),
                     turn_id: turn_id.to_string(),
@@ -70,14 +78,26 @@ impl LiveTurns {
     pub fn consume_budget(&self, turn_id: &str, max: u32) -> BudgetOutcome {
         match self.lock().get_mut(turn_id) {
             None => BudgetOutcome::NotLive,
-            Some(used) => {
-                *used = used.saturating_add(1);
-                if *used > max {
+            Some(c) => {
+                c.nested = c.nested.saturating_add(1);
+                if c.nested > max {
                     BudgetOutcome::Exceeded
                 } else {
-                    BudgetOutcome::Allowed { used: *used }
+                    BudgetOutcome::Allowed { used: c.nested }
                 }
             }
+        }
+    }
+
+    /// Takes one subagent slot of the turn (`run_agent` and `start_agent` share it). `true` while fewer than `max` have been
+    /// taken; a refused attempt does not count, so the counter never exceeds `max`. An unknown (not live) turn is `false`.
+    pub fn consume_agent_slot(&self, turn_id: &str, max: u32) -> bool {
+        match self.lock().get_mut(turn_id) {
+            Some(c) if c.agents < max => {
+                c.agents += 1;
+                true
+            }
+            _ => false,
         }
     }
 }
@@ -263,6 +283,20 @@ mod tests {
             "another turn has its own budget"
         );
         assert_eq!(turns.consume_budget("ghost", 3), BudgetOutcome::NotLive);
+    }
+
+    #[test]
+    fn agent_slots_are_per_turn_capped_and_independent_of_the_nested_budget() {
+        let turns = Arc::new(LiveTurns::default());
+        let _a = turns.register("a").unwrap();
+        let _b = turns.register("b").unwrap();
+        assert!(turns.consume_agent_slot("a", 2));
+        assert!(turns.consume_agent_slot("a", 2));
+        assert!(!turns.consume_agent_slot("a", 2), "the third is over max=2");
+        assert!(!turns.consume_agent_slot("a", 2), "a refusal stays a refusal");
+        assert!(turns.consume_agent_slot("b", 2), "another turn has its own slots");
+        assert!(!turns.consume_agent_slot("ghost", 2), "an unknown turn gets none");
+        assert_eq!(turns.consume_budget("a", 3), BudgetOutcome::Allowed { used: 1 }, "the nested budget is separate");
     }
 
     #[test]
