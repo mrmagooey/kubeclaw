@@ -17,7 +17,7 @@ a third party builds on KubeClaw's interfaces (reference adapters are vehicles, 
 |---|---|---|---|
 | 1 | Web chat, username/password | Supported via an OIDC IdP | Local accounts cannot sign in to a channel (medium; may be docs-only) |
 | 2 | Remember across sessions | Supported via a capability | Capabilities cannot see DM vs group (medium) |
-| 3 | Web search with subagents | Partial | Tool calls in a turn run concurrently for opted-in tools ✔ (`parallel_safe`, `parallel_tools`, `KUBECLAW_TURN_TOOL_CONCURRENCY`, results in call order); no join for parallel tasks (medium) |
+| 3 | Web search with subagents | Supported (`kubeclaw/run_agent`, `kubeclaw/start_agent`) | Tool calls in a turn run concurrently for opted-in tools ✔ (`parallel_safe`, `parallel_tools`, `KUBECLAW_TURN_TOOL_CONCURRENCY`, results in call order); coordinator-run subagents with operator profiles reuse registry tools under the same gates, in the foreground (parallel) or the background (joinable with `kubeclaw/join_tasks`); a keyed search API still needs an egress entry (low) |
 | 4 | PDF summary | Supported ≤ native budget | Hook-derived text retained across turns ✔ (`hook_config.retain`, `_meta["kubeclaw/retain"]`, `read_attachment`); no cap on the text a hook injects into the current turn (low) |
 | 5 | Safety review hook | Supported (`on_turn_reply`) | Guard coverage is grant-scoped by default and mandatory with `hook_config.<guard>.scope: "all"` (delivered: mandatory hook coverage); service-mode `/mcp` stays unguarded (low) |
 | 6 | Send an email | Supported via HTTP mail APIs | No credential injection for SMTP AUTH ✔ (high if SMTP is in scope) |
@@ -104,19 +104,23 @@ These recur across scenarios and are the strongest candidates for core work.
 
 ### 3. Web search with subagents
 
-- **Path today:** "subagents" are a third-party orchestrator capability calling gateway `/v1/messages` and `/mcp` under
-  delegation tokens (depth cap 3, shared nested-call budget), or background tasks. Search egress via `public` catalog
-  entries or a keyed entry with a credential position. Results cite via `resource_link` → `consulted_links`.
-- **Interface gaps:**
-  - (medium) Tool calls in a turn run concurrently for opted-in tools ✔ (`parallel_safe`, `parallel_tools`,
-    `KUBECLAW_TURN_TOOL_CONCURRENCY`, results in call order).
-  - (medium) No join for background tasks; see cross-cutting #5.
-  - (low-medium) Tool Jobs are not `/mcp` targets (risk 114), so a subagent capability cannot reuse registry tools.
-  - (low) No foreground Job concurrency cap; quotas count calls not tokens (risk 115) and per-turn counters are
-    per-replica (risk 111); no parent/child lineage in audit (risk 112).
-- **Docs:** no "subagent pattern" guide; parallel tool calls are documented in the tool and capability author guides; no keyed-search-API recipe.
-- **External systems:** search capability or tool; researcher/orchestrator capability (copy `reference/capability-summarise`);
-  optional prompt-injection guard over search results.
+- **Path today:** operator-defined agent profiles (`kubeclaw-admin agent-profile put`) and the built-ins `kubeclaw/run_agent`
+  (foreground; several in one reply run concurrently) and `kubeclaw/start_agent` (background task, joinable with
+  `kubeclaw/join_tasks`). The loop runs in the coordinator, so a subagent calls registry tools and capability tools through
+  every per-call gate (re-authorization, argument validation, `on_tool_call` and `on_tool_result` guards including mandatory
+  ones, quotas, Job sandbox, egress) and its calls carry lineage (`authz_audit.agent_run_id`). Search egress via `public` catalog
+  entries or a keyed entry with a credential position. Results cite via `resource_link` (up to 20 forwarded) -> `consulted_links`.
+  A third-party orchestrator capability calling `/v1/messages` and `/mcp` remains possible for logic of your own.
+- **Closed gaps:** registry tools reachable from a subagent (the loop is in the coordinator, not a capability, so risk 114 does
+  not apply); guard coverage of inner calls; parent/child lineage (risk 112 for runs); a join for background runs
+  (cross-cutting #5).
+- **Interface gaps (accepted v1 limits, spec 9, PROJECT-STATE risks 291-300):**
+  - (low-medium) No nested subagents, no attachments or images inside a run, no approvals or asks inside a run (gated tools are
+    not offered to a run), no stored transcript or compaction, no runs started from the gateway.
+  - (low) Quotas count calls not tokens (risk 115); a coordinator restart fails running runs, one replica assumed (risk 111).
+  - (low) The subagent metrics have no HTTP endpoint yet (risk 295).
+- **Docs:** capability author guide section 5p, INSTALL "Operating subagents", ADMIN-API "Subagents"; no keyed-search-API recipe.
+- **External systems:** search capability or tool; a profile that allows it.
 
 ### 4. PDF summary
 

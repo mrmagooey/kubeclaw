@@ -252,6 +252,16 @@ An integer from 1 to 65536: the MiB of memory-backed `/dev/shm` the Job gets. Wh
   `timed_out` with the text `the tool did not finish before the task's deadline`, or (when Kubernetes' own deadline
   wins the race, risk 205) `failed` with `tool timed out`.
 
+### Calls from a subagent run
+
+Your tool may be called by a subagent (`kubeclaw/run_agent`, `kubeclaw/start_agent`; capability author guide, section 5p), not only by a user's turn. Nothing in the contract changes: the invocation, the sandbox, the egress gate, `args_json_schema` validation, the quota and the guards are the same, and `turn_id` in the invocation is the parent turn's id for a foreground run and a fresh id for a background run. A run is offered your tool only when it is allowed to call it directly, so the subagent never sees a tool that:
+
+* declares `requires_approval` (no user is present to answer),
+* declares `background` (a run is offered no background tools and cannot start tasks), or
+* is bound to an egress profile that requires approval.
+
+Inner calls of one run are serial, whatever `parallel_safe` says, though several foreground runs of one turn can call your tool at the same time, so a `parallel_safe` tool should expect that. Per-user service credentials (`user_services`, section 9) are available to a foreground run, which inherits the parent's origin, and unavailable to a background run.
+
 ## 4. LLM access from a background Job
 
 `uses.llm`, `uses.embeddings`, `uses.chat` and `uses.capabilities` give the Job a **task-mode delegation**, shown to

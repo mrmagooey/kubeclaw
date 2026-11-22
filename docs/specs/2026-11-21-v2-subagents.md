@@ -152,6 +152,8 @@ marks its `agent_run` row `pending` and wakes the agent pass (Q16), which starts
 first 120 chars>; ...join_tasks...`. Completion goes through the existing task completion path with the result text,
 so delivery, `on_task_complete`, groups and `join_tasks` are unchanged apart from Q22's header. Abort paths: Q16.
 
+Implementation note (R11): the agent task row's `origin_tool` is NULL, because the store's `safe_tool_name` rejects `kubeclaw/start_agent` (it contains `/`); delivery authorizes `tool:kubeclaw/start_agent` by constant instead.
+
 ### 4.6 Result text
 
 Foreground result block:
