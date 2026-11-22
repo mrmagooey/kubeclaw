@@ -793,6 +793,20 @@ mod tests {
         assert_eq!(parse_max_output_tokens(None, MIN_CONTEXT_WINDOW_TOKENS).unwrap(), 4096);
     }
 
+    /// M5: a subagent run ends `context_exhausted` once the estimate reaches `threshold(window) - max_output_tokens`. That limit is only
+    /// meaningful (positive, and leaving the run room for its task) because the config bound keeps `max_output_tokens` at or below a
+    /// quarter of the window, so every ACCEPTED value leaves at least half the window (threshold is three quarters).
+    #[test]
+    fn an_accepted_max_output_tokens_always_leaves_room_below_the_compaction_threshold() {
+        for window in [MIN_CONTEXT_WINDOW_TOKENS, 64_000, 200_000, 600_000, 2_000_000] {
+            let top = MAX_OUTPUT_TOKENS_CEILING.min(window / 4);
+            let accepted = parse_max_output_tokens(Some(&top.to_string()), window).unwrap();
+            let limit = threshold(window).checked_sub(u64::from(accepted)).expect("the run limit never underflows");
+            assert!(limit >= u64::from(window) / 2, "window {window}: limit {limit}");
+            assert!(parse_max_output_tokens(Some(&(top + 1).to_string()), window).is_err(), "window {window}: one more is refused");
+        }
+    }
+
     #[test]
     fn parse_max_output_tokens_errors_name_the_variable() {
         for (raw, window, needle) in [

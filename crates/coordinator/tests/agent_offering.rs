@@ -1,7 +1,7 @@
 //! Subagents, task 4 (docs/specs/2026-11-21-v2-subagents.md 4.1): `kubeclaw/run_agent` and `kubeclaw/start_agent` are offered under the
 //! tool grant plus a usable profile, and their calls are admitted (arguments, profile authorization, per-turn cap, quota, run row).
 //! The run loop itself is exercised in `agent_foreground.rs`; here an admitted `run_agent` call reaches it and gets a framed report
-//! (`ran`), while an admitted `start_agent` call still answers `subagents are not wired yet` until background starts exist.
+//! (`ran`), while an admitted `start_agent` call starts a background task and a `pending` run (Task 6).
 //!
 //! Every refusal test has an accepted twin that differs only in the property under test.
 
@@ -12,7 +12,7 @@ use kubeclaw_coordinator::capability::health::CapabilityHealth;
 use kubeclaw_coordinator::egress::EgressGate;
 use kubeclaw_coordinator::jobs::FakeJobRunner;
 use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
-use kubeclaw_coordinator::turn::agent::{self, effective_tools, NOT_WIRED, PROFILE_NOT_AVAILABLE, TURN_LIMIT_REACHED};
+use kubeclaw_coordinator::turn::agent::{self, effective_tools, PROFILE_NOT_AVAILABLE, TURN_LIMIT_REACHED};
 use kubeclaw_coordinator::turn::control::{AgentRunLimits, TurnControl};
 use kubeclaw_coordinator::turn::tools::{visible_tool_list, BuiltinTool, CallMeta, ToolSource, VisibleTool};
 use kubeclaw_coordinator::turn::{run_turn, TurnContext, TurnDeps, TurnKind};
@@ -373,10 +373,11 @@ async fn ninth_run_in_a_turn_is_refused() {
     for n in 1..=7 {
         assert!(ran(&result_of(&w, &format!("c{n}"))), "call {n} is within the cap of 8 and ran");
     }
-    assert_eq!(result_of(&w, "c8"), NOT_WIRED, "call 8 is within the cap too: start_agent still answers the placeholder");
+    assert!(result_of(&w, "c8").contains(" started: subagent general: t"), "call 8 is within the cap too: start_agent started a task: {}", result_of(&w, "c8"));
     assert_eq!(result_of(&w, "c9"), TURN_LIMIT_REACHED, "the ninth is refused");
     let rows = run_rows(&w.pool).await;
-    assert_eq!(rows.len(), 7, "seven foreground rows; start_agent inserts its row at dispatch, not at admission: {rows:?}");
+    assert_eq!(rows.len(), 8, "seven foreground rows and start_agent's pending row (inserted at dispatch, not at admission): {rows:?}");
+    assert_eq!(rows.iter().filter(|r| r.1 == "background" && r.2 == "pending").count(), 1, "{rows:?}");
 }
 
 #[tokio::test]
@@ -435,10 +436,11 @@ async fn profile_mode_foreground_only_hides_start_agent() {
     assert_eq!(result_of(&w, "c1"), PROFILE_NOT_AVAILABLE, "start_agent with a foreground-only profile");
     assert_eq!(result_of(&w, "c2"), PROFILE_NOT_AVAILABLE, "run_agent with a background-only profile");
     assert!(ran(&result_of(&w, "c3")));
-    assert_eq!(result_of(&w, "c4"), NOT_WIRED);
+    assert!(result_of(&w, "c4").contains(" started: subagent bg_only: t"), "{}", result_of(&w, "c4"));
     let rows = run_rows(&w.pool).await;
-    assert_eq!(rows.len(), 1, "start_agent leaves its row to the background start: {rows:?}");
+    assert_eq!(rows.len(), 2, "the foreground run and the background start's pending row: {rows:?}");
     assert_eq!((rows[0].0.as_str(), rows[0].1.as_str()), ("fg_only", "foreground"));
+    assert_eq!((rows[1].0.as_str(), rows[1].1.as_str(), rows[1].2.as_str()), ("bg_only", "background", "pending"));
 }
 
 #[tokio::test]

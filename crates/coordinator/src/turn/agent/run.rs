@@ -154,10 +154,10 @@ async fn run_inner(
         input_tokens: i64::try_from(input.unwrap_or(0)).unwrap_or(i64::MAX),
         output_tokens: i64::try_from(output.unwrap_or(0)).unwrap_or(i64::MAX),
     };
+    // No cap here (M2): `result_block` de-duplicates first and then caps, so a duplicate-heavy run cannot crowd out its later links.
     let links = rich
         .links()
         .iter()
-        .take(MAX_RESULT_LINKS)
         .map(|l| json!({"type": "resource_link", "uri": l.uri, "name": l.title, "title": l.title}))
         .collect();
     RunOutcome { status, text, links, counts }

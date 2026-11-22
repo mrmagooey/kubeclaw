@@ -95,6 +95,8 @@ async fn admit_self(state: &GatewayState, headers: &HeaderMap) -> Result<SelfCal
     let live = task::running_task(&state.pool, task_id).await.map_err(internal("gateway task self row read failed"))?;
     match live {
         Some(row) if row.source == "job" && task_claims_consistent(&row, principal, &claims) => {}
+        // A subagent run has no Job and no self route: a task-mode claim naming one is refused as for any task that is not this Job's own.
+        Some(row) if row.source == "agent" => return Err(SelfRefusal::Empty404),
         _ => return Err(SelfRefusal::Empty404),
     }
     // 5. the LIVE manifest: narrowing `reporting` stops the next call; a re-registration never cancels the task

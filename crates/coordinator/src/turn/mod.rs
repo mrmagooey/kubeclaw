@@ -1237,8 +1237,10 @@ async fn admit_tool_call<'a>(
     if let Some(mut admission) = slot {
         // Still here: the steps did not hand it to dispatch (a refusal or an error).
         if let Some(g) = admission.guard.as_mut() {
-            agent::abandon(&deps.pool, admission.run_id).await;
-            g.disarm();
+            // M4: disarm only when the row is really closed; a failed close leaves the guard armed, and its drop retries.
+            if agent::abandon(&deps.pool, admission.run_id).await {
+                g.disarm();
+            }
         }
     }
     outcome
@@ -1955,7 +1957,7 @@ async fn execute_call<'a>(
 }
 
 /// P4: the agent arm of dispatch, chosen inside the `execute_call` / `execute_external` closures (where the parent's `env` is in scope).
-/// Foreground runs the loop; background is still the Task-4 stub until its start exists. Boxed because the run's own calls come back
+/// Foreground runs the loop; background only creates the task and a `pending` run (the agent pass of a task tick starts it). Boxed because the run's own calls come back
 /// through `execute_call` (type-level recursion), and `BoxFuture` at a concrete lifetime keeps it `Send` for the parallel segment.
 fn agent_arm<'a>(
     env: CallEnv<'a>,
@@ -1966,7 +1968,7 @@ fn agent_arm<'a>(
     Box::pin(async move {
         match mode {
             tools::AgentToolMode::Foreground => agent::dispatch_foreground(env, tool, admission).await,
-            tools::AgentToolMode::Background => agent::dispatch_stub(env.deps, tool, admission).await,
+            tools::AgentToolMode::Background => agent::dispatch_background(env.deps, env.ctx, admission).await,
         }
     })
 }

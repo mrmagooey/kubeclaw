@@ -144,13 +144,22 @@ pub fn job_external_id(id: uuid::Uuid) -> String {
     format!("{JOB_KEY_PREFIX}{id}")
 }
 
-/// The audit `via` of a task row: the TOOL for a job row, the CAPABILITY otherwise. The only Rust site that builds
-/// it; the two SQL sites (`timeout_overdue`, the 0030 trigger) use the same `CASE`.
+/// A background subagent run's task row is `source = 'agent'` with `external_id = agent:<run uuid>` (spec Q22); a capability-reported id
+/// may never start with it (the migration CHECK, and `parse_task_meta`).
+pub const AGENT_KEY_PREFIX: &str = "agent:";
+
+pub fn agent_external_id(id: uuid::Uuid) -> String {
+    format!("{AGENT_KEY_PREFIX}{id}")
+}
+
+/// The audit `via` of a task row: the TOOL for a job row, `agent:<profile>` for a subagent run, the CAPABILITY otherwise. The only
+/// Rust site that builds it; the SQL sites (`timeout_overdue`, `cancel_disabled_principal_jobs`, the conversation-delete trigger of
+/// 0072) use the same `CASE`.
 pub fn via_label(source: &str, name: &str) -> String {
-    if source == "job" {
-        format!("tool:{name}")
-    } else {
-        format!("capability:{name}")
+    match source {
+        "job" => format!("tool:{name}"),
+        "agent" => format!("agent:{name}"),
+        _ => format!("capability:{name}"),
     }
 }
 
@@ -314,11 +323,13 @@ pub(crate) fn rows(raw: Vec<TaskRowRaw>) -> anyhow::Result<Vec<TaskRow>> {
 }
 
 pub struct NewTask<'a> {
-    /// `"capability"` or `"job"`.
+    /// `"capability"`, `"job"` or `"agent"`.
     pub source: &'a str,
-    /// `Some` for jobs: the supervisor-set registration needs the id BEFORE the insert (SD1). `None` = DB default.
+    /// `Some` for jobs and agent runs: the supervisor-set registration (jobs) and the `external_id` (`agent:<id>`) need the id BEFORE the
+    /// insert (SD1). `None` = DB default.
     pub id: Option<uuid::Uuid>,
-    /// `Some(KUBECLAW_BACKGROUND_JOBS_MAX)` for jobs (D5); `None` for capability tasks.
+    /// `Some(KUBECLAW_BACKGROUND_JOBS_MAX)` for jobs (D5), `Some(KUBECLAW_AGENT_MAX_BACKGROUND)` for agent runs; `None` for capability
+    /// tasks. Each source is counted against its own cap.
     pub global_cap: Option<i64>,
     pub capability: &'a str,
     pub external_id: &'a str,
@@ -350,7 +361,7 @@ pub enum CreateOutcome {
         row: TaskRow,
         reason: &'static str,
     },
-    /// source = 'job' only: the global cap is reached; NOTHING was written (the task_create token stays spent).
+    /// source = 'job' or 'agent' only: the global cap is reached; NOTHING was written (the task_create token stays spent).
     CapacityReached,
 }
 
@@ -359,14 +370,21 @@ pub enum CreateOutcome {
 /// existing row decides `Existing` or `InUse`.
 pub async fn create_task(pool: &PgPool, new: &NewTask<'_>) -> anyhow::Result<CreateOutcome> {
     anyhow::ensure!(
-        matches!(new.source, "capability" | "job"),
+        matches!(new.source, "capability" | "job" | "agent"),
         "invalid task source"
     );
-    let is_job = new.source == "job";
-    if is_job {
+    // A job or an agent run is counted against a global cap of its own source (lock order below), and both need their id up front.
+    let capped = matches!(new.source, "job" | "agent");
+    if capped {
         anyhow::ensure!(
             new.id.is_some() && new.global_cap.is_some(),
-            "a job task needs a pre-generated id and the global cap"
+            "a job or agent task needs a pre-generated id and the global cap"
+        );
+    }
+    if new.source == "agent" {
+        anyhow::ensure!(
+            new.id.is_some_and(|id| new.external_id == agent_external_id(id)),
+            "an agent task's external_id is agent:<its id>"
         );
     }
     anyhow::ensure!(valid_external_id(new.external_id), "invalid external_id");
@@ -379,7 +397,7 @@ pub async fn create_task(pool: &PgPool, new: &NewTask<'_>) -> anyhow::Result<Cre
         return Err(TaskInputError::InvalidDescription.into());
     }
     let mut tx = pool.begin().await?;
-    // Lock order is FIXED: the per-principal lock first, then (jobs only) the one global lock. No path takes
+    // Lock order is FIXED: the per-principal lock first, then (jobs and agent runs only) the one global lock. No path takes
     // them in the other order, and capability creates never take the global lock (spec §5.4).
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("task_principal:{}", new.principal.0))
@@ -397,14 +415,16 @@ pub async fn create_task(pool: &PgPool, new: &NewTask<'_>) -> anyhow::Result<Cre
             refuse = Some("task_limit");
         }
     }
-    if refuse.is_none() && is_job {
+    if refuse.is_none() && capped {
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('task_background_global', 0))")
             .execute(&mut *tx)
             .await?;
         // Counted from the database, never an in-process counter: a restart or an adopted Job cannot skew it.
+        // Each source against its own cap: agent rows never count against the Job cap, nor Jobs against the agent cap (N4).
         let running: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM task WHERE source = 'job' AND status = 'running'",
+            "SELECT count(*) FROM task WHERE source = $1 AND status = 'running'",
         )
+        .bind(new.source)
         .fetch_one(&mut *tx)
         .await?;
         let cap = new.global_cap.unwrap_or(0);
@@ -863,7 +883,7 @@ pub async fn timeout_overdue(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<Ta
              INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via) \
              SELECT NULL::uuid, 'invoke', 'task:' || id::text, 'allow', \
                     'task timed out: deadline passed', \
-                    CASE WHEN source = 'job' THEN 'tool:' ELSE 'capability:' END || capability FROM upd), \
+                    CASE WHEN source = 'job' THEN 'tool:' WHEN source = 'agent' THEN 'agent:' ELSE 'capability:' END || capability FROM upd), \
          ev AS (SELECT id, gen_random_uuid() AS event_id FROM upd), \
          ins AS ( \
              INSERT INTO task_event_outbox (event_id, task_id, principal, capability, status, occurred_at) \
@@ -981,32 +1001,48 @@ pub async fn cancel_removed_tools(pool: &PgPool, limit: i64) -> anyhow::Result<u
     Ok(ids.len() as u64)
 }
 
-/// Cancels the RUNNING `job` rows whose principal is no longer `active` (`system:principal_disabled`): the row ending
+/// Cancels the RUNNING `job` and `agent` rows whose principal is no longer `active` (`system:principal_disabled`): the row ending
 /// is what lets the reaper delete the Job, so a disabled user's stdin-fed tool (and its broker token) stops with
-/// them instead of running to its deadline. Batched, `SKIP LOCKED`, audited with a NULL principal in the same
+/// them instead of running to its deadline, and what stops a background subagent run (its watcher re-reads the row). Batched,
+/// `SKIP LOCKED`, audited with a NULL principal in the same
 /// statement, exactly like `cancel_removed_tools`. Capability rows are not touched (their delivery is refused).
 pub async fn cancel_disabled_principal_jobs(pool: &PgPool, limit: i64) -> anyhow::Result<u64> {
     let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
         "WITH due AS ( \
              SELECT t.id FROM task t \
-             WHERE t.status = 'running' AND t.source = 'job' \
+             WHERE t.status = 'running' AND t.source IN ('job', 'agent') \
                AND NOT EXISTS (SELECT 1 FROM \"user\" u WHERE u.id = t.principal AND u.status = 'active') \
              ORDER BY t.created_at, t.id LIMIT $1 FOR UPDATE OF t SKIP LOCKED), \
          upd AS ( \
              UPDATE task SET status = 'cancelled', ended_at = now(), \
                     cancelled_by = 'system:principal_disabled', cancel_reason = 'principal_disabled' \
              FROM due WHERE task.id = due.id \
-             RETURNING task.id, task.capability, task.cancel_reason), \
+             RETURNING task.id, task.capability, task.source, task.cancel_reason), \
          aud AS ( \
              INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via) \
              SELECT NULL::uuid, 'invoke', 'task:' || id::text, 'allow', \
-                    'task cancelled by system: ' || cancel_reason, 'tool:' || capability FROM upd) \
+                    'task cancelled by system: ' || cancel_reason, CASE WHEN source = 'agent' THEN 'agent:' ELSE 'tool:' END || capability FROM upd) \
          SELECT id FROM upd",
     )
     .bind(limit)
     .fetch_all(pool)
     .await?;
     Ok(ids.len() as u64)
+}
+
+/// Ends ONE running task as cancelled by the system (`system:<reason>`), unaudited: the caller is undoing its own half-finished
+/// start (an agent run whose `agent_run` row could not be written), so the task never runs or delivers. `true` when it moved.
+pub async fn cancel_task_system(pool: &PgPool, id: TaskId, reason: &'static str) -> anyhow::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'system:' || $2::text, cancel_reason = $2 \
+         WHERE id = $1 AND status = 'running'",
+    )
+    .bind(id.0)
+    .bind(reason)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1)
 }
 
 /// Whether the user exists and is `active` (the delivery worker's explicit principal check).

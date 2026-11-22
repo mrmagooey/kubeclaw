@@ -38,31 +38,55 @@ pub const MAX_TASK_CHARS: usize = 16_000;
 /// The bounds of `start_agent`'s `deadline_seconds`.
 pub const MIN_DEADLINE_SECONDS: u64 = 30;
 pub const MAX_DEADLINE_SECONDS: u64 = 86_400;
-/// The text of an admitted call's result until the run loop exists.
-pub const NOT_WIRED: &str = "subagents are not wired yet";
 
-/// Owns a foreground run's `running` row from the moment admission inserts it until the run's own finish (a RAII guard, so no path
-/// leaves the row `running`). Dropped while armed (the parent turn was cancelled, hit its deadline, or a sibling call failed and
-/// dropped this one's future) it spawns a detached `agent_run::finish(.., Cancelled, ..)`; a normal end calls `disarm` after its own
-/// finish. A crash is covered by the startup reconcile (Q17).
+/// Owns a run's `agent_run` row from the moment it is `running` (a foreground admission inserts it; a background claim moves it) until
+/// the run's own finish (a RAII guard, so no path leaves the row `running`). Dropped while armed (the parent turn was cancelled, hit its
+/// deadline, a sibling call failed and dropped this one's future, or a background run's future was dropped) it spawns a detached
+/// `agent_run::finish(.., Cancelled, ..)`; a normal end calls `disarm` after its own finish. A crash is covered by the startup
+/// reconcile (Q17).
+///
+/// It also owns the run's metrics line (M1): every end path records the run exactly once, with the real outcome through `record_end`
+/// and, when the guard is dropped armed before that, as `cancelled`.
 pub struct RunRowGuard {
     run_id: Uuid,
     pool: sqlx::PgPool,
     armed: bool,
+    profile: String,
+    mode: &'static str,
+    started: std::time::Instant,
+    recorded: bool,
 }
 
 impl RunRowGuard {
-    fn new(pool: &sqlx::PgPool, run_id: Uuid) -> Self {
-        RunRowGuard { run_id, pool: pool.clone(), armed: true }
+    pub(crate) fn new(pool: &sqlx::PgPool, run_id: Uuid, profile: &str, mode: &'static str) -> Self {
+        RunRowGuard { run_id, pool: pool.clone(), armed: true, profile: profile.to_string(), mode, started: std::time::Instant::now(), recorded: false }
     }
-    /// The row is closed (or someone else owns closing it): the drop does nothing.
+    /// The row is closed (or someone else owns closing it): the drop does nothing to it.
     pub fn disarm(&mut self) {
         self.armed = false;
+    }
+    /// How long the run has been going.
+    pub(crate) fn elapsed(&self) -> std::time::Duration {
+        self.started.elapsed()
+    }
+    /// Records the run's metrics line once, whatever happens to the row afterwards (a failed finish leaves the guard armed, and its drop
+    /// must not count the same run a second time).
+    pub(crate) fn record_end(&mut self, status: &'static str, millis: u64, input_tokens: i64, output_tokens: i64) {
+        if !self.recorded {
+            self.recorded = true;
+            run_metrics::record_run(&self.profile, self.mode, status, millis, input_tokens, output_tokens);
+        }
     }
 }
 
 impl Drop for RunRowGuard {
     fn drop(&mut self) {
+        if !self.recorded {
+            // M1: a run that was dropped before it recorded itself (a parent cancel, a failed sibling, an aborted background future).
+            self.recorded = true;
+            let millis = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            run_metrics::record_run(&self.profile, self.mode, RunStatus::Cancelled.as_str(), millis, 0, 0);
+        }
         if !self.armed {
             return;
         }
@@ -87,6 +111,18 @@ impl std::fmt::Debug for RunRowGuard {
     }
 }
 
+/// M3: finishes the run's row with its real outcome, and on a failure retries ONCE before the caller leaves its guard armed (whose drop
+/// closes the row `cancelled`, losing the outcome). `true` when a write succeeded (the row is closed, by this call or earlier).
+pub(crate) async fn finish_with_retry(pool: &sqlx::PgPool, run_id: Uuid, status: RunStatus, counts: &RunCounts, preview: &str) -> bool {
+    for attempt in 0..2 {
+        match agent_run::finish(pool, run_id, status, counts, preview).await {
+            Ok(_) => return true,
+            Err(error) => tracing::warn!(?error, run = %run_id, attempt, "could not finish the agent_run row"),
+        }
+    }
+    false
+}
+
 /// What `admit` decided for one admitted `run_agent` / `start_agent` call. The run loop consumes it whole.
 #[derive(Debug)]
 pub struct AgentAdmission {
@@ -97,6 +133,8 @@ pub struct AgentAdmission {
     /// The names the run may call (Q6), in the parent's tool order.
     pub effective: Vec<String>,
     pub task: String,
+    /// The parent's `tool_use` id of the call that started this run (`agent_run.parent_tool_use_id`); empty for a run re-built from its row.
+    pub tool_use_id: String,
     /// Background only: the deadline in seconds, clamped to `KUBECLAW_AGENT_MAX_DEADLINE_SECONDS`.
     pub deadline: Option<u64>,
     /// Foreground only: owns the `running` row until the run finishes it (see `RunRowGuard`). `None` for a background admission.
@@ -400,9 +438,9 @@ pub async fn admit(
             },
         )
         .await?;
-        guard = Some(RunRowGuard::new(&deps.pool, run_id));
+        guard = Some(RunRowGuard::new(&deps.pool, run_id, &profile.name, "foreground"));
     }
-    Ok(Ok(AgentAdmission { run_id, profile, effective, task: args.task, deadline, guard }))
+    Ok(Ok(AgentAdmission { run_id, profile, effective, task: args.task, tool_use_id: tool_use_id.to_string(), deadline, guard }))
 }
 
 /// The profile as stored on the run row (Q21).
@@ -422,11 +460,16 @@ pub fn profile_snapshot(p: &AgentProfile) -> Value {
 }
 
 /// A call that was admitted (a foreground `running` row exists) but then refused by a later admission step (an argument guard, the
-/// approval gate) or failed there: the row must not stay `running` until the next restart.
-pub async fn abandon(pool: &sqlx::PgPool, run_id: Uuid) {
+/// approval gate) or failed there: the row must not stay `running` until the next restart. `true` when the row is closed; a caller
+/// disarms its `RunRowGuard` only then (M4), so a failed close is retried by the guard's drop.
+pub async fn abandon(pool: &sqlx::PgPool, run_id: Uuid) -> bool {
     let counts = RunCounts::default();
-    if let Err(error) = agent_run::finish(pool, run_id, RunStatus::Cancelled, &counts, "the call was refused before the run started").await {
-        tracing::warn!(?error, %run_id, "could not close the agent_run row of a refused subagent call");
+    match agent_run::finish(pool, run_id, RunStatus::Cancelled, &counts, "the call was refused before the run started").await {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(?error, %run_id, "could not close the agent_run row of a refused subagent call");
+            false
+        }
     }
 }
 
@@ -447,24 +490,19 @@ pub(super) async fn dispatch_foreground(
     let timeout = adm.profile.timeout_seconds.clamp(1, 600) as u64;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout);
     let outcome = run(env.deps, &inner, env.visible, &adm, deadline).await;
-    let closed = agent_run::finish(&env.deps.pool, adm.run_id, outcome.status, &outcome.counts, &outcome.text).await;
-    match closed {
-        Ok(_) => {
-            if let Some(g) = adm.guard.as_mut() {
-                g.disarm();
-            }
-        }
-        // Left armed: the guard's drop retries the close (as `cancelled`; the conditional update is a no-op if this one landed).
-        Err(error) => tracing::warn!(?error, run = %adm.run_id, "could not finish the agent_run row"),
+    // M1: the metrics line is recorded on every end path; M3: a failing finish is retried once with the real outcome before the guard
+    // (left armed) closes the row `cancelled`.
+    let millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let (input, output) = (outcome.counts.input_tokens, outcome.counts.output_tokens);
+    match adm.guard.as_mut() {
+        Some(g) => g.record_end(outcome.status.as_str(), millis, input, output),
+        None => run_metrics::record_run(&adm.profile.name, "foreground", outcome.status.as_str(), millis, input, output),
     }
-    run_metrics::record_run(
-        &adm.profile.name,
-        "foreground",
-        outcome.status.as_str(),
-        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        outcome.counts.input_tokens,
-        outcome.counts.output_tokens,
-    );
+    if finish_with_retry(&env.deps.pool, adm.run_id, outcome.status, &outcome.counts, &outcome.text).await {
+        if let Some(g) = adm.guard.as_mut() {
+            g.disarm();
+        }
+    }
     let result = result_block(adm.run_id, &adm.profile.name, &outcome);
     Ok(match outcome.status {
         RunStatus::TimedOut => super::DispatchResult::failed(failure::FailureCode::AgentTimedOut, result),
@@ -473,18 +511,213 @@ pub(super) async fn dispatch_foreground(
     })
 }
 
-/// What dispatch of an admitted BACKGROUND agent call returns until its start exists. The foreground row is closed `failed` so no row stays
-/// `running`.
-pub(crate) async fn dispatch_stub(deps: &TurnDeps, tool: &VisibleTool, admission: Option<AgentAdmission>) -> anyhow::Result<super::DispatchResult> {
-    if let (Some(a), ToolSource::Agent { mode: AgentToolMode::Foreground }) = (&admission, &tool.source) {
-        let _ = agent_run::finish(&deps.pool, a.run_id, RunStatus::Failed, &RunCounts::default(), NOT_WIRED).await;
+/// The profile as `profile_snapshot` stored it, for a background run started from its row (Q21: later edits and deletes never reach it).
+/// `None` when the snapshot is unreadable.
+pub fn profile_from_snapshot(v: &Value) -> Option<AgentProfile> {
+    let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    let int = |k: &str| v.get(k).and_then(Value::as_i64).and_then(|n| i32::try_from(n).ok());
+    Some(AgentProfile {
+        name: text("name")?,
+        description: text("description")?,
+        system_prompt: text("system_prompt")?,
+        model: text("model"),
+        tools: v.get("tools")?.as_array()?.iter().filter_map(|t| t.as_str().map(str::to_string)).collect(),
+        max_iterations: int("max_iterations")?,
+        max_output_tokens: int("max_output_tokens"),
+        timeout_seconds: int("timeout_seconds")?,
+        default_deadline_seconds: int("default_deadline_seconds")?,
+        modes: agent_profile::AgentMode::parse(v.get("modes")?.as_str()?)?,
+        updated_at: chrono::Utc::now(),
+    })
+}
+
+/// Cancels the task row of a start that did not complete: dropped armed (a failure, or the parent turn dropped between the task insert and
+/// the `agent_run` insert) it spawns `cancel_task_system`, so a task with no run never lingers to its deadline.
+struct StartGuard {
+    pool: sqlx::PgPool,
+    task: kubeclaw_store::task::TaskId,
+    armed: bool,
+}
+
+impl Drop for StartGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let (pool, task) = (self.pool.clone(), self.task);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Err(error) = kubeclaw_store::task::cancel_task_system(&pool, task, "agent_start_failed").await {
+                    tracing::warn!(?error, task = %task.0, "could not cancel the task of a failed subagent start");
+                }
+            });
+        }
     }
-    Ok(super::DispatchResult::failed(failure::FailureCode::InternalError, super::error_result(NOT_WIRED)))
+}
+
+/// 4.5: dispatch of an admitted BACKGROUND call (`kubeclaw/start_agent`). Order: the `task_create` quota, the task row (`create_task`'s
+/// agent arm: per-principal running cap, then the global `KUBECLAW_AGENT_MAX_BACKGROUND` cap under the fixed lock order), the `pending`
+/// `agent_run` row, the wake. Any failure after the task row exists cancels it, so it never runs or delivers. The run itself starts in the
+/// agent pass of a task tick, not here.
+pub(super) async fn dispatch_background(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    admission: Option<AgentAdmission>,
+) -> anyhow::Result<super::DispatchResult> {
+    use crate::task::agent as bg;
+    use kubeclaw_store::task::{self, CreateOutcome, NewTask};
+    let Some(adm) = admission else {
+        anyhow::bail!("start_agent reached dispatch without an admission");
+    };
+    let Some(deadline_seconds) = adm.deadline else {
+        anyhow::bail!("a background admission carries its deadline");
+    };
+    let internal = || super::DispatchResult::failed(failure::FailureCode::InternalError, super::error_result(bg::AGENT_REGISTRATION_FAILED_TEXT));
+    let quota_refused = |text: &str| super::DispatchResult::failed(failure::FailureCode::QuotaExceeded, super::error_result(text));
+    // task_create is charged like any task start (and, as for a Job, spent even when the caps refuse below).
+    let refuse = match quota::check_and_consume(&deps.pool, &ctx.principal, Some(&ctx.channel_instance), QuotaKind::TaskCreate).await {
+        Ok(QuotaDecision::Allow) => None,
+        Ok(QuotaDecision::Exceeded { .. }) => Some("quota"),
+        Ok(QuotaDecision::AnonymousDenied) => {
+            tracing::warn!(reason = super::ANONYMOUS_NO_BUCKET_REASON, instance_id = %ctx.channel_instance, "subagent start refused: anonymous sender with no task_create bucket");
+            Some("anonymous")
+        }
+        Err(error) => {
+            tracing::error!(?error, "the task_create quota check failed");
+            return Ok(internal());
+        }
+    };
+    let external_id = task::agent_external_id(adm.run_id);
+    let description = bg::agent_description(&adm.profile.name, &adm.task);
+    let created = task::create_task(
+        &deps.pool,
+        &NewTask {
+            source: "agent",
+            id: Some(adm.run_id),
+            global_cap: Some(i64::from(deps.turn_control.agent_run_limits().max_background)),
+            capability: &adm.profile.name,
+            external_id: &external_id,
+            principal: ctx.principal,
+            channel_instance: &ctx.channel_instance,
+            conversation_ref: &ctx.conversation_ref,
+            conversation_id: ctx.conversation.0,
+            origin_turn_id: &ctx.turn_id.0,
+            description: &description,
+            deadline_seconds,
+            refuse,
+            origin_tool: Some(START_AGENT_TOOL),
+        },
+    )
+    .await;
+    let row = match created {
+        Ok(CreateOutcome::Created(row)) => row,
+        Ok(CreateOutcome::Refused { row, reason }) => {
+            crate::task::audit_task(&deps.pool, &row, "deny", &format!("task creation refused: {reason}")).await;
+            return Ok(quota_refused(match reason {
+                "quota" => bg::AGENT_QUOTA_TEXT,
+                "anonymous" => bg::AGENT_ANONYMOUS_TEXT,
+                _ => bg::AGENT_LIMIT_TEXT,
+            }));
+        }
+        Ok(CreateOutcome::CapacityReached) => return Ok(quota_refused(bg::AGENT_CAPACITY_TEXT)),
+        // A fresh UUID cannot be Existing / InUse: an internal error, logged.
+        Ok(CreateOutcome::Existing(_) | CreateOutcome::InUse) => {
+            tracing::error!(run = %adm.run_id, "create_task reported a duplicate for a fresh agent run id");
+            return Ok(internal());
+        }
+        Err(error) => {
+            tracing::error!(?error, profile = %adm.profile.name, "registering a background subagent task failed");
+            return Ok(internal());
+        }
+    };
+    let mut cleanup = StartGuard { pool: deps.pool.clone(), task: row.id, armed: true };
+    let inserted = agent_run::insert(
+        &deps.pool,
+        &NewRun {
+            id: Some(adm.run_id),
+            profile: adm.profile.name.clone(),
+            mode: "background".to_string(),
+            principal: ctx.principal.0,
+            conversation_id: ctx.conversation.0,
+            channel_instance_id: ctx.channel_instance.clone(),
+            conversation_ref: ctx.conversation_ref.clone(),
+            parent_turn_id: ctx.turn_id.0.clone(),
+            parent_tool_use_id: adm.tool_use_id.clone(),
+            task_id: Some(row.id.0),
+            status: RunStatus::Pending,
+            profile_snapshot: profile_snapshot(&adm.profile),
+            effective_tools: json!(adm.effective),
+            model: adm.profile.model.clone(),
+            task_text: adm.task.clone(),
+        },
+    )
+    .await;
+    if let Err(error) = inserted {
+        tracing::error!(?error, run = %adm.run_id, "inserting a pending agent_run row failed; the task is cancelled");
+        return Ok(internal()); // `cleanup` cancels the task row
+    }
+    cleanup.armed = false;
+    crate::task::audit_task(&deps.pool, &row, "allow", "task created").await;
+    deps.background.wake_agents();
+    Ok(super::DispatchResult::ok(json!({
+        "content": [{"type": "text", "text": bg::agent_started(&row.id.0.to_string(), &adm.profile.name, &adm.task)}],
+        "isError": false,
+    })))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M1: a run dropped before it recorded itself is counted as `cancelled`; a run that recorded its real end is counted once, even though
+    /// a failed close leaves its guard armed.
+    #[tokio::test]
+    async fn the_run_guard_records_every_end_path_exactly_once() {
+        // A pool that never connects: the guard's detached `finish` fails and only logs.
+        let pool = sqlx::PgPool::connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
+        drop(RunRowGuard::new(&pool, Uuid::new_v4(), "m1_dropped", "background"));
+        assert_eq!(run_metrics::runs_total("m1_dropped", "background", "cancelled"), 1, "a dropped guard records the run as cancelled");
+
+        let mut recorded = RunRowGuard::new(&pool, Uuid::new_v4(), "m1_recorded", "foreground");
+        recorded.record_end("completed", 5, 10, 20);
+        drop(recorded); // still armed: its close failed
+        assert_eq!(run_metrics::runs_total("m1_recorded", "foreground", "completed"), 1);
+        assert_eq!(run_metrics::runs_total("m1_recorded", "foreground", "cancelled"), 0, "not counted a second time by the drop");
+
+        let mut twice = RunRowGuard::new(&pool, Uuid::new_v4(), "m1_twice", "foreground");
+        twice.record_end("failed", 1, 0, 0);
+        twice.record_end("completed", 1, 0, 0);
+        drop(twice);
+        assert_eq!(run_metrics::runs_total("m1_twice", "foreground", "failed"), 1);
+        assert_eq!(run_metrics::runs_total("m1_twice", "foreground", "completed"), 0, "a run records once");
+    }
+
+    #[test]
+    fn a_profile_snapshot_round_trips() {
+        let p = AgentProfile {
+            name: "research".into(),
+            description: "d".into(),
+            system_prompt: "do the thing".into(),
+            model: Some("m1".into()),
+            tools: vec!["a".into(), "rag__*".into()],
+            max_iterations: 7,
+            max_output_tokens: Some(512),
+            timeout_seconds: 90,
+            default_deadline_seconds: 600,
+            modes: agent_profile::AgentMode::Background,
+            updated_at: chrono::Utc::now(),
+        };
+        let back = profile_from_snapshot(&profile_snapshot(&p)).expect("a snapshot reads back");
+        assert_eq!((back.name.as_str(), back.system_prompt.as_str(), back.model.as_deref()), ("research", "do the thing", Some("m1")));
+        assert_eq!((back.tools.clone(), back.max_iterations, back.max_output_tokens, back.timeout_seconds), (p.tools.clone(), 7, Some(512), 90));
+        assert_eq!((back.default_deadline_seconds, back.modes), (600, agent_profile::AgentMode::Background));
+        let mut open = p.clone();
+        open.model = None;
+        open.max_output_tokens = None;
+        let back = profile_from_snapshot(&profile_snapshot(&open)).unwrap();
+        assert_eq!((back.model, back.max_output_tokens), (None, None));
+        assert!(profile_from_snapshot(&serde_json::json!({})).is_none(), "an unreadable snapshot is None, never a default profile");
+    }
 
     #[test]
     fn item_matcher_is_exact_star_or_capability_prefix() {

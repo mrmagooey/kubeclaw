@@ -1,6 +1,6 @@
 //! The task sweeper (spec §10), run by `task::task_tick` BEFORE delivery so a timeout's follow-up is delivered
 //! in the same tick. Five steps, each its own statement(s): time out overdue running tasks, cancel the
-//! running tasks of a removed capability, cancel the running Jobs of removed tools and of disabled users, drop the staged
+//! running tasks of a removed capability, cancel the running Jobs of removed tools and the running Jobs and subagent runs of disabled users, drop the staged
 //! output of ended tasks, and tell capabilities about tasks that ended without their
 //! completion (best effort: three attempts, five seconds each).
 
@@ -49,7 +49,7 @@ pub async fn sweep(deps: &TurnDeps) -> anyhow::Result<SweepReport> {
     if principal_disabled > 0 {
         tracing::warn!(
             count = principal_disabled,
-            "cancelled the running background Jobs of disabled users"
+            "cancelled the running background Jobs and subagent runs of disabled users"
         );
     }
     let output = kubeclaw_store::task_output::sweep_task_output(&deps.pool, SWEEP_BATCH).await?;

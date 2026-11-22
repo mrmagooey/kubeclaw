@@ -217,6 +217,22 @@ pub async fn finish(
         > 0)
 }
 
+/// R3 and the Task-2 deferred note 8: a `pending` run whose task is no longer running (cancelled, timed out, or erased) can never be
+/// claimed. It ends `timed_out` when its task did, else `cancelled`. Returns the rows moved. The agent pass calls it before every claim.
+pub async fn finish_pending_of_ended_tasks(pool: &PgPool) -> anyhow::Result<Vec<RunRow>> {
+    Ok(sqlx::query_as(
+        "UPDATE agent_run r SET status = CASE WHEN t.status = 'timed_out' THEN 'timed_out' ELSE 'cancelled' END, ended_at = now(), \
+            result_preview = 'the task ended before the run started' \
+         FROM agent_run a LEFT JOIN task t ON t.id = a.task_id \
+         WHERE r.id = a.id AND r.status = 'pending' AND (t.id IS NULL OR t.status <> 'running') \
+         RETURNING r.id, r.profile, r.mode, r.principal, r.conversation_id, r.channel_instance_id, r.conversation_ref, \
+            r.parent_turn_id, r.parent_tool_use_id, r.task_id, r.status, r.profile_snapshot, r.effective_tools, r.model, r.task_text, \
+            r.iterations, r.tool_calls, r.model_calls, r.input_tokens, r.output_tokens, r.result_preview, r.created_at, r.started_at, r.ended_at",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
 /// Startup reconcile (Q17): every `running` run belonged to the previous process and can never finish, so it ends
 /// `failed`. `pending` rows are untouched (the agent pass starts them). Returns the rows moved.
 pub async fn fail_running_at_startup(pool: &PgPool) -> anyhow::Result<Vec<RunRow>> {

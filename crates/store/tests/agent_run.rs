@@ -202,3 +202,43 @@ async fn insert_refuses_a_pending_run_without_a_task() {
     let task = agent_task(&w, "running").await;
     assert!(agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(task))).await.is_ok());
 }
+
+#[tokio::test]
+async fn finish_pending_of_ended_tasks_closes_only_runs_that_can_never_start() {
+    let w = world().await;
+    let live = agent_task(&w, "running").await;
+    let cancelled = agent_task(&w, "cancelled").await;
+    let timed = agent_task(&w, "running").await;
+    sqlx::query("UPDATE task SET status = 'timed_out', ended_at = now(), delivery_status = 'pending', next_attempt_at = now() WHERE id = $1")
+        .bind(timed)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let erased = agent_task(&w, "running").await;
+    let p_live = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(live))).await.unwrap();
+    let p_cancelled = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(cancelled))).await.unwrap();
+    let p_timed = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(timed))).await.unwrap();
+    let p_erased = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(erased))).await.unwrap();
+    let running = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Running, None)).await.unwrap();
+    // Erasing the task row sets the run's task_id to NULL (ON DELETE SET NULL): it can never be claimed.
+    sqlx::query("DELETE FROM task WHERE id = $1").bind(erased).execute(&w.pool).await.unwrap();
+
+    let moved = agent_run::finish_pending_of_ended_tasks(&w.pool).await.unwrap();
+    let mut got: Vec<(Uuid, String)> = moved.iter().map(|r| (r.id, r.status.clone())).collect();
+    got.sort();
+    let mut want = vec![
+        (p_cancelled, "cancelled".to_string()),
+        (p_timed, "timed_out".to_string()),
+        (p_erased, "cancelled".to_string()),
+    ];
+    want.sort();
+    assert_eq!(got, want, "a pending run whose task ended (or is gone) is closed, timed_out when its task timed out");
+    let status = |id: Uuid| {
+        let pool = w.pool.clone();
+        async move { agent_run::get(&pool, id).await.unwrap().unwrap().status }
+    };
+    assert_eq!(status(p_live).await, "pending", "twin: a pending run whose task still runs is left for the claim");
+    assert_eq!(status(running).await, "running", "a running run is not this function's business");
+    assert!(agent_run::get(&w.pool, p_cancelled).await.unwrap().unwrap().ended_at.is_some());
+    assert!(agent_run::finish_pending_of_ended_tasks(&w.pool).await.unwrap().is_empty(), "idempotent");
+}

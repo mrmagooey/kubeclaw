@@ -249,8 +249,12 @@ pub async fn scheduler_tick(deps: &Arc<TurnDeps>) {
 pub async fn run_scheduler(deps: Arc<TurnDeps>) {
     let mut interval = tokio::time::interval(SCHEDULE_POLL_INTERVAL);
     loop {
-        interval.tick().await;
-        scheduler_tick(&deps).await;
+        tokio::select! {
+            _ = interval.tick() => scheduler_tick(&deps).await,
+            // `kubeclaw/start_agent` wakes the agent pass so a background run starts at once, not a tick later (Q16). Only the agent
+            // pass: schedules, the sweeper and delivery keep their own cadence.
+            () = deps.background.wake_notified() => crate::task::agent_pass(&deps).await,
+        }
     }
 }
 

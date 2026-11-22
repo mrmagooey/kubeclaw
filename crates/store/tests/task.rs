@@ -2331,3 +2331,231 @@ async fn the_progress_check_and_valid_description_agree() {
         assert_eq!(db_ok, task::valid_description(&s), "{s:?}");
     }
 }
+
+// ---------- migration 0072 (subagents Task 6): the `agent` task source ----------
+
+async fn agent_with(
+    w: &World,
+    principal: PrincipalId,
+    profile: &str,
+    cap: i64,
+    refuse: Option<&'static str>,
+) -> CreateOutcome {
+    let id = uuid::Uuid::new_v4();
+    let ext = task::agent_external_id(id);
+    task::create_task(
+        &w.pool,
+        &NewTask {
+            source: "agent",
+            id: Some(id),
+            global_cap: Some(cap),
+            capability: profile,
+            external_id: &ext,
+            principal,
+            channel_instance: &w.channel,
+            conversation_ref: "c1",
+            conversation_id: w.conv.0,
+            origin_turn_id: "turn-1",
+            description: "subagent general: look into it",
+            deadline_seconds: 3600,
+            refuse,
+            origin_tool: Some("kubeclaw/start_agent"),
+        },
+    )
+    .await
+    .unwrap()
+}
+
+async fn agent_row(w: &World, principal: PrincipalId) -> task::TaskRow {
+    match agent_with(w, principal, "general", 1000, None).await {
+        CreateOutcome::Created(r) => r,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn via_label_and_the_agent_key_helpers_are_the_spec_strings() {
+    assert_eq!(task::via_label("agent", "general"), "agent:general");
+    assert_eq!(task::via_label("job", "scan"), "tool:scan", "the job arm is unchanged");
+    assert_eq!(task::via_label("capability", "scan"), "capability:scan", "so is the capability arm");
+    let id = uuid::Uuid::parse_str("0b0f6a52-1111-4222-8333-444455556666").unwrap();
+    assert_eq!(task::agent_external_id(id), "agent:0b0f6a52-1111-4222-8333-444455556666");
+    assert!(task::valid_external_id(&task::agent_external_id(id)), "an agent key passes the shared id validator");
+    assert_eq!(task::AGENT_KEY_PREFIX, "agent:");
+}
+
+#[tokio::test]
+async fn create_task_agent_arm_counts_only_agent_rows() {
+    let w = world().await;
+    let bob = user(&w, "bob").await;
+    // Two running Jobs: they never count against the agent cap.
+    job_row(&w, "slow").await;
+    job_row(&w, "slow").await;
+    // An agent cap of 2: two are created (across principals: the cap is global), the third is refused and writes nothing.
+    let a1 = agent_row_with_cap(&w, w.principal, 2).await;
+    agent_row_with_cap(&w, bob, 2).await;
+    let rows = count_rows(&w.pool).await;
+    assert!(matches!(agent_with(&w, w.principal, "general", 2, None).await, CreateOutcome::CapacityReached));
+    assert_eq!(count_rows(&w.pool).await, rows, "CapacityReached writes NO row");
+    assert_eq!((a1.source.as_str(), a1.capability.as_str()), ("agent", "general"));
+    assert_eq!(a1.external_id, task::agent_external_id(a1.id.0));
+    // `create_task` stores `origin_tool` only when it is a safe per-tool name (`rbac::safe_tool_name`), which `kubeclaw/start_agent` is not:
+    // delivery authorizes the start tool by its own constant (`delivery_resources`), never from this column.
+    assert_eq!(a1.origin_tool, None);
+
+    // The Job cap counts Jobs only: two Jobs run, and two agent rows do not make it three.
+    assert!(matches!(job(&w, bob, "slow", 3).await, CreateOutcome::Created(_)));
+    assert!(matches!(job(&w, bob, "slow", 3).await, CreateOutcome::CapacityReached), "three Jobs: the Job cap of 3 is reached");
+    // An agent cap of 3 admits a third agent: Jobs are not counted against it.
+    assert!(matches!(agent_with(&w, w.principal, "general", 3, None).await, CreateOutcome::Created(_)));
+
+    // Only RUNNING rows count: ending one frees a slot at cap 3 (three agents running now).
+    assert!(matches!(agent_with(&w, w.principal, "general", 3, None).await, CreateOutcome::CapacityReached));
+    end_job(&w.pool, a1.id).await;
+    assert!(matches!(agent_with(&w, w.principal, "general", 3, None).await, CreateOutcome::Created(_)), "an ended row frees its slot");
+
+    // A refusal (the task_create quota) is born cancelled and ignores the cap, exactly as for a Job.
+    match agent_with(&w, w.principal, "general", 1, Some("quota")).await {
+        CreateOutcome::Refused { row, reason } => {
+            assert_eq!((reason, row.status), ("quota", TaskStatus::Cancelled));
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // The arm insists on a pre-generated id, the cap, and the `agent:<id>` key.
+    let id = uuid::Uuid::new_v4();
+    let ext = task::agent_external_id(id);
+    let mut n = jnt(&w, w.principal, id, &ext, "general", 10, None);
+    n.source = "agent";
+    assert!(matches!(task::create_task(&w.pool, &n).await.unwrap(), CreateOutcome::Created(_)), "positive control");
+    let other = uuid::Uuid::new_v4();
+    let wrong_key = task::agent_external_id(id);
+    let mut bad = jnt(&w, w.principal, other, &wrong_key, "general", 10, None);
+    bad.source = "agent";
+    assert!(task::create_task(&w.pool, &bad).await.is_err(), "an agent key that is not its own id");
+    let mut no_id = jnt(&w, w.principal, other, &ext, "general", 10, None);
+    no_id.source = "agent";
+    no_id.id = None;
+    assert!(task::create_task(&w.pool, &no_id).await.is_err(), "no pre-generated id");
+    let mut no_cap = jnt(&w, w.principal, other, &ext, "general", 10, None);
+    no_cap.source = "agent";
+    no_cap.global_cap = None;
+    assert!(task::create_task(&w.pool, &no_cap).await.is_err(), "no global cap");
+}
+
+async fn agent_row_with_cap(w: &World, principal: PrincipalId, cap: i64) -> task::TaskRow {
+    match agent_with(w, principal, "general", cap, None).await {
+        CreateOutcome::Created(r) => r,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn conversation_delete_audits_agent_via() {
+    let w = world().await;
+    let agent = agent_row(&w, w.principal).await;
+    let tool_job = job_row(&w, "slow").await;
+    let cap = created(&w, "echo", "scan-1").await;
+    sqlx::query("DELETE FROM conversation WHERE id = $1").bind(w.conv.0).execute(&w.pool).await.unwrap();
+    for (row, via) in [(&agent, "agent:general"), (&tool_job, "tool:slow"), (&cap, "capability:echo")] {
+        let r = task::get_task(&w.pool, row.id).await.unwrap().unwrap();
+        assert_eq!((r.status, r.cancelled_by.as_deref()), (TaskStatus::Cancelled, Some("system:conversation_deleted")));
+        let audited: Option<String> = sqlx::query_scalar(
+            "SELECT via FROM authz_audit WHERE resource = $1 AND principal IS NULL AND reason = 'task cancelled by system: conversation_deleted'",
+        )
+        .bind(format!("task:{}", row.id.0))
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+        assert_eq!(audited.as_deref(), Some(via), "the via follows the row's source");
+    }
+}
+
+#[tokio::test]
+async fn agent_rows_follow_the_timeout_and_disabled_principal_sweeps_with_their_own_via() {
+    let w = world().await;
+    let bob = user(&w, "bob").await;
+    let timed = agent_row(&w, w.principal).await;
+    let bobs = agent_row(&w, bob).await;
+    let bobs_cap = {
+        let mut n = nt(&w, "echo", "bob-cap");
+        n.principal = bob;
+        match task::create_task(&w.pool, &n).await.unwrap() {
+            CreateOutcome::Created(r) => r,
+            other => panic!("{other:?}"),
+        }
+    };
+    sqlx::query("UPDATE task SET deadline_at = now() - interval '1 second' WHERE id = $1").bind(timed.id.0).execute(&w.pool).await.unwrap();
+    assert_eq!(task::timeout_overdue(&w.pool, 10).await.unwrap(), vec![timed.id]);
+    let via = |id: TaskId, like: &'static str| {
+        let pool = w.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<String>>("SELECT via FROM authz_audit WHERE resource = $1 AND reason LIKE $2")
+                .bind(format!("task:{}", id.0))
+                .bind(like)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(via(timed.id, "task timed out%").await.as_deref(), Some("agent:general"));
+
+    // A disabled principal's agent row is cancelled and audited under its agent via; a capability row of theirs is not touched.
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(bob.0).execute(&w.pool).await.unwrap();
+    assert_eq!(task::cancel_disabled_principal_jobs(&w.pool, 10).await.unwrap(), 1);
+    let r = task::get_task(&w.pool, bobs.id).await.unwrap().unwrap();
+    assert_eq!((r.status, r.cancelled_by.as_deref()), (TaskStatus::Cancelled, Some("system:principal_disabled")));
+    assert_eq!(via(bobs.id, "task cancelled by system%").await.as_deref(), Some("agent:general"));
+    assert_eq!(task::get_task(&w.pool, bobs_cap.id).await.unwrap().unwrap().status, TaskStatus::Running);
+}
+
+#[tokio::test]
+async fn the_table_enforces_the_agent_key_space() {
+    let w = world().await;
+    let raw = |source: &'static str, id: uuid::Uuid, ext: String| {
+        let (pool, user, conv) = (w.pool.clone(), w.principal.0, w.conv.0);
+        async move {
+            sqlx::query(
+                "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, conversation_ref, \
+                    conversation_id, origin_turn_id, description, deadline_at) \
+                 VALUES ($1, $2, 'general', $3, lower($3), $4, 'chan-1', 'c1', $5, 't', 'd', now() + interval '1 hour')",
+            )
+            .bind(id)
+            .bind(source)
+            .bind(ext)
+            .bind(user)
+            .bind(conv)
+            .execute(&pool)
+            .await
+        }
+    };
+    let id = uuid::Uuid::new_v4();
+    assert!(raw("agent", id, format!("agent:{id}")).await.is_ok(), "positive control: the right key");
+    let other = uuid::Uuid::new_v4();
+    for bad in ["scan-1".to_string(), format!("agent:{id}"), "agent:".to_string(), format!("AGENT:{other}x"), format!("job:{other}")] {
+        assert!(raw("agent", other, bad.clone()).await.is_err(), "agent external_id {bad:?} must be refused by task_agent_key_shape");
+    }
+    // A NEW capability row may not use either reserved prefix, in any case; near misses stay legal.
+    for bad in ["agent:x", "AGENT:x", "Agent:abc", "job:x"] {
+        assert!(raw("capability", uuid::Uuid::new_v4(), bad.to_string()).await.is_err(), "{bad}");
+    }
+    for ok in ["agents:x", "agent-1", "xagent:1", "ag:ent"] {
+        assert!(raw("capability", uuid::Uuid::new_v4(), ok.to_string()).await.is_ok(), "{ok}");
+    }
+    // The other sources' lookups never see an agent row.
+    let row = agent_row(&w, w.principal).await;
+    for src in ["capability", "job"] {
+        assert!(task::find_by_external_id(&w.pool, src, "general", &row.external_id).await.unwrap().is_none(), "{src}");
+    }
+    assert!(task::find_by_external_id(&w.pool, "agent", "general", &row.external_id).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn cancel_task_system_ends_one_running_task_once() {
+    let w = world().await;
+    let row = agent_row(&w, w.principal).await;
+    assert!(task::cancel_task_system(&w.pool, row.id, "agent_start_failed").await.unwrap());
+    let r = task::get_task(&w.pool, row.id).await.unwrap().unwrap();
+    assert_eq!((r.status, r.cancelled_by.as_deref(), r.cancel_reason.as_deref()), (TaskStatus::Cancelled, Some("system:agent_start_failed"), Some("agent_start_failed")));
+    assert!(!task::cancel_task_system(&w.pool, row.id, "agent_start_failed").await.unwrap(), "a task that is not running is left alone");
+}

@@ -102,6 +102,8 @@ pub struct FakeJobRunner {
     /// assert against this to prove the turn loop passed the right
     /// bytes through, with no live cluster.
     received: Mutex<Vec<(String, Vec<WorkspaceAttachment>)>>,
+    /// Signalled (to all waiters) every time `received` grows, so a test waits for "the tool was called" as an event, not a sleep.
+    received_changed: tokio::sync::Notify,
     /// (tool name, delegation) recorded on every call.
     delegations: Mutex<Vec<(String, Option<String>)>>,
     /// (tool name, identity) recorded on every call.
@@ -126,6 +128,7 @@ impl FakeJobRunner {
             bg: Mutex::new(Bg::default()),
             canned,
             received: Mutex::new(Vec::new()),
+            received_changed: tokio::sync::Notify::new(),
             delegations: Mutex::new(Vec::new()),
             identities: Mutex::new(Vec::new()),
             grants: Mutex::new(Vec::new()),
@@ -280,6 +283,19 @@ impl FakeJobRunner {
         self.received.lock().unwrap().clone()
     }
 
+    /// Completes once `run` has been entered at least `n` times for `tool_name` (an event, not a sleep; tests wrap it in a timeout).
+    pub async fn wait_for_received(&self, tool_name: &str, n: usize) {
+        loop {
+            let notified = self.received_changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable(); // armed BEFORE the check: a call between check and await is not missed
+            if self.received.lock().unwrap().iter().filter(|(name, _)| name == tool_name).count() >= n {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     /// Convenience filter: just the attachment lists this runner saw
     /// for calls to `tool_name`, in call order.
     pub fn received_for(&self, tool_name: &str) -> Vec<Vec<WorkspaceAttachment>> {
@@ -320,6 +336,7 @@ impl JobRunner for FakeJobRunner {
             .lock()
             .unwrap()
             .push((tool.name.clone(), attachments.to_vec()));
+        self.received_changed.notify_waiters();
         let mut in_flight = Vec::new();
         for rv in self.rendezvous.get(&tool.name).into_iter().flatten() {
             in_flight.push(rv.enter().await);

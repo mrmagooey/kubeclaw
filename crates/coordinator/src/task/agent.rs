@@ -1,0 +1,365 @@
+//! Background subagent runs (docs/specs/2026-11-21-v2-subagents.md 4.5, Q16, Q17, R1-R5, P3).
+//!
+//! `kubeclaw/start_agent` only creates the task row and a `pending` `agent_run` row (see `turn::agent::dispatch_background`). The agent
+//! pass here, called FIRST by every task tick and by the scheduler's wake signal, claims the pending rows and `tokio::spawn`s each run.
+//! It never awaits a run (R1). A spawned run holds its `LiveTurnGuard` (so its delegations die with it), races the run loop against a
+//! watcher that re-reads the task row and the principal every `poll_interval` (P3), and completes the task through the ordinary
+//! `complete_task` path, so delivery, `on_task_complete`, groups and `join_tasks` are the existing ones.
+
+use crate::turn::agent::{effective_tools, profile_from_snapshot, result_block, run, run_metrics, AgentAdmission, RunOutcome, RunRowGuard};
+use crate::turn::tools::visible_tool_list_with_agent_models;
+use crate::turn::{TurnContext, TurnDeps, TurnKind};
+use futures::FutureExt;
+use kubeclaw_store::agent_run::{self, RunCounts, RunRow, RunStatus};
+use kubeclaw_store::conversation::ConversationId;
+use kubeclaw_store::task::{self, CompleteOutcome, TaskId, TaskStatus};
+use kubeclaw_store::PrincipalId;
+use serde_json::{json, Value};
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
+use std::time::Duration;
+use uuid::Uuid;
+
+/// Runs claimed per statement; the pass repeats until none remain (one `Notify` permit coalesces many wakes, R1).
+pub const CLAIM_BATCH: i64 = 20;
+/// The first `n` characters of the task text in the start text and the task description.
+pub const TASK_SUMMARY_CHARS: usize = 120;
+
+/// The fixed refusals of the start (the capacity text is the spec's; the others mirror the background Job texts).
+pub const AGENT_CAPACITY_TEXT: &str = "too many subagents are running; try later";
+pub const AGENT_QUOTA_TEXT: &str = "subagent could not be started: quota exceeded for task_create";
+/// The "(limit 20)" is `MAX_RUNNING_TASKS_PER_PRINCIPAL`; a unit test pins the two together.
+pub const AGENT_LIMIT_TEXT: &str = "subagent could not be started: too many running background tasks (limit 20)";
+pub const AGENT_ANONYMOUS_TEXT: &str = "subagent could not be started: this identity may not start background tasks";
+pub const AGENT_REGISTRATION_FAILED_TEXT: &str = "subagent could not be started";
+/// What the task of a run that died with the coordinator completes with (Q17).
+pub const RESTART_TEXT: &str = "coordinator_restarted";
+/// What the task of a run that could not even begin completes with.
+pub const RUN_FAILED_TEXT: &str = "the subagent could not be run";
+/// A panic inside a run.
+pub const RUN_PANIC_TEXT: &str = "the subagent stopped unexpectedly";
+
+/// `finish`/`complete` retry a failing database write after these pauses (as `background::finish`).
+const COMPLETE_BACKOFFS: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(5), Duration::from_secs(15)];
+
+/// The task text as a single clean line: forbidden description characters become spaces, then the first 120 characters.
+pub fn task_summary(task: &str) -> String {
+    task.chars()
+        .map(|c| if task::is_forbidden_description_char(c) { ' ' } else { c })
+        .take(TASK_SUMMARY_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// The task row's description: `subagent <profile>: <task, first 120 chars>` (at most 200 characters by construction).
+pub fn agent_description(profile: &str, task: &str) -> String {
+    let summary = task_summary(task);
+    if summary.is_empty() {
+        format!("subagent {profile}")
+    } else {
+        format!("subagent {profile}: {summary}")
+    }
+}
+
+/// What the model reads the moment a background run starts (spec 4.5).
+pub fn agent_started(task_id: &str, profile: &str, task: &str) -> String {
+    format!("task {task_id} started: {}{}", agent_description(profile, task), super::JOIN_HINT)
+}
+
+/// Q8: the context of a background run: the row's conversation and principal, a FRESH turn id (registered in `LiveTurns` only), an origin
+/// that is not direct (so no per-user service credential is ever minted) and no native identity. `kind = AgentRun`.
+pub(crate) fn background_context(row: &RunRow) -> TurnContext {
+    TurnContext {
+        kind: TurnKind::AgentRun { run: row.id },
+        native_identity: None,
+        native_message_id: None,
+        origin: crate::secrets::resolve::TurnOrigin::not_direct(),
+        conversation: ConversationId(row.conversation_id),
+        principal: PrincipalId(row.principal),
+        channel_instance: row.channel_instance_id.clone(),
+        conversation_ref: row.conversation_ref.clone(),
+        turn_id: crate::TurnId(Uuid::new_v4().to_string()),
+    }
+}
+
+fn mode_label(mode: &str) -> &'static str {
+    if mode == "foreground" {
+        "foreground"
+    } else {
+        "background"
+    }
+}
+
+/// The agent pass of a task tick (R1): reconciles once per process, finishes pending rows whose task has ended, then claims pending rows
+/// in batches and spawns each. Returns how many runs it started. It only claims and spawns: a run never blocks it.
+///
+/// Single-replica assumption (risk 111): the startup reconcile fails EVERY `running` run, which is only right when no other coordinator
+/// replica is running agent runs against the same database. A cancel on another replica reaches a run through the watcher's database
+/// polls, one poll later.
+pub async fn start_pending(deps: &Arc<TurnDeps>) -> anyhow::Result<usize> {
+    if deps.background.first_agent_pass() {
+        if let Err(error) = reconcile_startup(deps).await {
+            deps.background.retry_agent_startup(); // the next pass tries again; nothing was started in between
+            return Err(error);
+        }
+    }
+    for row in agent_run::finish_pending_of_ended_tasks(&deps.pool).await? {
+        let status = RunStatus::parse(&row.status).unwrap_or(RunStatus::Cancelled);
+        run_metrics::record_run(&row.profile, mode_label(&row.mode), status.as_str(), 0, 0, 0);
+    }
+    let mut started = 0;
+    loop {
+        let rows = agent_run::claim_pending(&deps.pool, CLAIM_BATCH).await?;
+        if rows.is_empty() {
+            return Ok(started);
+        }
+        for row in rows {
+            spawn_run(deps, row);
+            started += 1;
+        }
+    }
+}
+
+/// Q17: every run still `running` belonged to the previous process. Its row ended `failed`, and its task (a background run's) completes
+/// failed with `coordinator_restarted`, so the follow-up tells the user. `pending` rows are untouched: this very pass starts them.
+async fn reconcile_startup(deps: &Arc<TurnDeps>) -> anyhow::Result<()> {
+    let failed = agent_run::fail_running_at_startup(&deps.pool).await?;
+    for row in failed {
+        run_metrics::record_run(&row.profile, mode_label(&row.mode), "failed", 0, row.input_tokens, row.output_tokens);
+        let Some(task_id) = row.task_id else { continue };
+        let content = json!([{"type": "text", "text": RESTART_TEXT}]);
+        match task::complete_task(&deps.pool, "agent", &row.profile, &task::agent_external_id(row.id), &content, true).await {
+            Ok(_) => tracing::warn!(run = %row.id, task = %task_id, "a background subagent run was failed by the startup reconcile"),
+            Err(error) => tracing::error!(?error, run = %row.id, task = %task_id, "completing the task of a restarted subagent run failed"),
+        }
+    }
+    Ok(())
+}
+
+/// Registers the run in the in-flight set and spawns it. A panic is caught and ends the run failed.
+fn spawn_run(deps: &Arc<TurnDeps>, row: RunRow) {
+    let Some(task_id) = row.task_id.map(TaskId) else {
+        // A claimed row always has its task (the claim joins it); a SET NULL since then means the task was erased.
+        let (pool, id) = (deps.pool.clone(), row.id);
+        tokio::spawn(async move {
+            let _ = agent_run::finish(&pool, id, RunStatus::Cancelled, &RunCounts::default(), "the task of this run no longer exists").await;
+        });
+        return;
+    };
+    let guard = RunRowGuard::new(&deps.pool, row.id, &row.profile, "background");
+    let Some(inflight) = deps.background.register_agent(task_id) else {
+        tracing::error!(task = %task_id.0, run = %row.id, "a claimed subagent run was already in flight");
+        let (pool, id) = (deps.pool.clone(), row.id);
+        tokio::spawn(async move {
+            let _ = agent_run::finish(&pool, id, RunStatus::Failed, &RunCounts::default(), RUN_FAILED_TEXT).await;
+        });
+        return;
+    };
+    let deps = deps.clone();
+    tokio::spawn(async move {
+        let mut guard = guard;
+        let (run_id, profile) = (row.id, row.profile.clone());
+        let ran = AssertUnwindSafe(execute(&deps, row, &mut guard)).catch_unwind().await;
+        if let Err(panic) = ran {
+            tracing::error!(task = %task_id.0, run = %run_id, panic = %crate::panic_message(&*panic), "PANIC in a background subagent run -- recovered; the run ends failed");
+            end_failed(&deps, run_id, task_id, &profile, RUN_PANIC_TEXT, &mut guard).await;
+        }
+        drop(guard);
+        drop(inflight); // after the final writes: nothing can see "not in flight, still running" mid-finish
+    });
+}
+
+/// How a watched run ended.
+enum Ended {
+    Done(Box<RunOutcome>),
+    /// The task row ended (cancel, deadline, conversation deleted) or the principal was disabled: the run future was dropped.
+    Stopped,
+}
+
+/// P3: every `poll_interval`, `Some` once the task row is no longer running (or is past its deadline) or the principal is not active.
+/// A database error decides nothing (the run goes on; it is retried next poll).
+async fn watch(deps: &TurnDeps, task_id: TaskId, principal: PrincipalId) {
+    loop {
+        tokio::time::sleep(deps.background.config.poll_interval).await;
+        match task::running_task(&deps.pool, task_id).await {
+            Ok(None) => return,
+            Ok(Some(_)) => {}
+            Err(error) => tracing::warn!(?error, task = %task_id.0, "reading a background subagent's task row failed; retrying"),
+        }
+        match task::principal_is_active(&deps.pool, principal).await {
+            Ok(false) => return,
+            Ok(true) => {}
+            Err(error) => tracing::warn!(?error, task = %task_id.0, "reading a background subagent's principal failed; retrying"),
+        }
+    }
+}
+
+/// The ending of a run whose task row ended under it: `timed_out` when the row says so (or is running past its deadline), else `cancelled`.
+async fn stopped_status(deps: &TurnDeps, task_id: TaskId) -> RunStatus {
+    match task::get_task(&deps.pool, task_id).await {
+        Ok(Some(t)) if t.status == TaskStatus::TimedOut || (t.status == TaskStatus::Running && t.deadline_at <= chrono::Utc::now()) => RunStatus::TimedOut,
+        _ => RunStatus::Cancelled,
+    }
+}
+
+/// One run, from claim to its last write. Every exit drops the `LiveTurnGuard` (the run's delegations die with it).
+async fn execute(deps: &Arc<TurnDeps>, row: RunRow, guard: &mut RunRowGuard) {
+    let task_id = TaskId(row.task_id.unwrap_or_default());
+    let ctx = background_context(&row);
+    let _live = match deps.live_turns.register(&ctx.turn_id.0) {
+        Ok(g) => g,
+        Err(_) => {
+            tracing::error!(run = %row.id, "a fresh background turn id was already live");
+            return end_failed(deps, row.id, task_id, &row.profile, RUN_FAILED_TEXT, guard).await;
+        }
+    };
+    let Some(profile) = profile_from_snapshot(&row.profile_snapshot) else {
+        tracing::error!(run = %row.id, "a background subagent run's profile snapshot is unreadable");
+        return end_failed(deps, row.id, task_id, &row.profile, RUN_FAILED_TEXT, guard).await;
+    };
+    let live = match task::running_task(&deps.pool, task_id).await {
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            // Ended between the claim and now (a sweep, a cancel): nothing to complete.
+            let status = stopped_status(deps, task_id).await;
+            return end_stopped(deps, row.id, status, guard).await;
+        }
+        Err(error) => {
+            tracing::error!(?error, run = %row.id, "reading a background subagent's task row failed");
+            return end_failed(deps, row.id, task_id, &row.profile, RUN_FAILED_TEXT, guard).await;
+        }
+    };
+    // R2: the tool list is re-evaluated for THIS context now, then narrowed to the names stored at admission and to what the profile
+    // snapshot still selects: a tool removed or no longer authorized since admission is absent; nothing is ever added.
+    let visible = match visible_tool_list_with_agent_models(
+        &deps.pool,
+        deps.policy.as_ref(),
+        &ctx,
+        &deps.builtins,
+        deps.capabilities.as_ref(),
+        deps.keyring.as_ref(),
+        deps.capability_token_ttl,
+        &deps.health,
+        None,
+    )
+    .await
+    {
+        Ok(v) => v.tools,
+        Err(error) => {
+            tracing::error!(?error, run = %row.id, "listing the tools of a background subagent run failed");
+            return end_failed(deps, row.id, task_id, &row.profile, RUN_FAILED_TEXT, guard).await;
+        }
+    };
+    let stored: Vec<&str> = row.effective_tools.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let effective: Vec<String> = effective_tools(&visible, deps.jobs.as_ref(), &profile).into_iter().filter(|n| stored.contains(&n.as_str())).collect();
+    let remaining = (live.deadline_at - chrono::Utc::now()).to_std().unwrap_or(Duration::ZERO);
+    let deadline = tokio::time::Instant::now() + remaining;
+    let adm = AgentAdmission {
+        run_id: row.id,
+        profile,
+        effective,
+        task: row.task_text.clone(),
+        deadline: None,
+        guard: None,
+        tool_use_id: row.parent_tool_use_id.clone(),
+    };
+    let ended = tokio::select! {
+        outcome = run(deps, &ctx, &visible, &adm, deadline) => Ended::Done(Box::new(outcome)),
+        () = watch(deps, task_id, ctx.principal) => Ended::Stopped,
+    };
+    match ended {
+        Ended::Stopped => {
+            let status = stopped_status(deps, task_id).await;
+            end_stopped(deps, row.id, status, guard).await;
+        }
+        Ended::Done(outcome) => {
+            let block = result_block(row.id, &adm.profile.name, &outcome);
+            let content = block.get("content").cloned().unwrap_or_else(|| json!([]));
+            let is_error = block.get("isError").and_then(Value::as_bool).unwrap_or(true);
+            let mut status = outcome.status;
+            match complete_with_retry(deps, &adm.profile.name, row.id, &content, is_error).await {
+                Some(CompleteOutcome::Completed(_) | CompleteOutcome::AlreadyCompleted(_)) | None => {}
+                // Cancelled or timed out while the last model call was in flight: the result is discarded by design (R12).
+                Some(CompleteOutcome::NotRunning | CompleteOutcome::NotFound) => status = stopped_status(deps, task_id).await,
+            }
+            let millis = u64::try_from(guard.elapsed().as_millis()).unwrap_or(u64::MAX);
+            guard.record_end(status.as_str(), millis, outcome.counts.input_tokens, outcome.counts.output_tokens);
+            if crate::turn::agent::finish_with_retry(&deps.pool, row.id, status, &outcome.counts, &outcome.text).await {
+                guard.disarm();
+            }
+        }
+    }
+}
+
+/// `complete_task` for the run's result with the supervisor's backoffs. `None`: every attempt errored (the row stays running until its
+/// deadline; the sweeper then times it out).
+async fn complete_with_retry(deps: &TurnDeps, profile: &str, run_id: Uuid, content: &Value, is_error: bool) -> Option<CompleteOutcome> {
+    for attempt in 0..=COMPLETE_BACKOFFS.len() {
+        match task::complete_task(&deps.pool, "agent", profile, &task::agent_external_id(run_id), content, is_error).await {
+            Ok(done) => return Some(done),
+            Err(error) => {
+                tracing::warn!(?error, run = %run_id, "storing a background subagent's result failed");
+                if let Some(pause) = COMPLETE_BACKOFFS.get(attempt) {
+                    tokio::time::sleep(*pause).await;
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The run's row ends because its task row ended: no completion (the row already ended), no result.
+async fn end_stopped(deps: &TurnDeps, run_id: Uuid, status: RunStatus, guard: &mut RunRowGuard) {
+    let millis = u64::try_from(guard.elapsed().as_millis()).unwrap_or(u64::MAX);
+    guard.record_end(status.as_str(), millis, 0, 0);
+    let preview = if status == RunStatus::TimedOut { "the task passed its deadline" } else { "the task ended before the run finished" };
+    if crate::turn::agent::finish_with_retry(&deps.pool, run_id, status, &RunCounts::default(), preview).await {
+        guard.disarm();
+    }
+}
+
+/// A run that could not run: its task completes failed with `text` and its row ends `failed`.
+async fn end_failed(deps: &TurnDeps, run_id: Uuid, task_id: TaskId, profile: &str, text: &str, guard: &mut RunRowGuard) {
+    let content = json!([{"type": "text", "text": text}]);
+    if complete_with_retry(deps, profile, run_id, &content, true).await.is_none() {
+        tracing::error!(task = %task_id.0, run = %run_id, "could not complete the task of a failed background subagent run");
+    }
+    let millis = u64::try_from(guard.elapsed().as_millis()).unwrap_or(u64::MAX);
+    guard.record_end("failed", millis, 0, 0);
+    if crate::turn::agent::finish_with_retry(&deps.pool, run_id, RunStatus::Failed, &RunCounts::default(), text).await {
+        guard.disarm();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_capacity_text_is_the_spec_one_and_the_limit_text_names_the_real_limit() {
+        assert_eq!(AGENT_CAPACITY_TEXT, "too many subagents are running; try later");
+        let limit = format!("(limit {})", kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL);
+        assert!(AGENT_LIMIT_TEXT.ends_with(&limit), "{AGENT_LIMIT_TEXT}");
+    }
+
+    #[test]
+    fn the_description_is_one_clean_line_of_the_first_120_characters() {
+        let long = format!("line one\nline two\u{2028}{}", "x".repeat(300));
+        let d = agent_description("research", &long);
+        assert!(task::valid_description(&d), "{d:?}");
+        assert!(d.starts_with("subagent research: line one line two "), "{d}");
+        assert_eq!(d.chars().count(), "subagent research: ".len() + TASK_SUMMARY_CHARS);
+        assert_eq!(agent_description("p", "  \n "), "subagent p", "a task that is all whitespace still describes");
+        // the longest profile name still fits the 200-character description rule
+        assert!(task::valid_description(&agent_description(&"a".repeat(61), &"é".repeat(16_000))));
+    }
+
+    #[test]
+    fn the_start_text_is_the_spec_one() {
+        assert_eq!(
+            agent_started("0b0f", "research", "find the thing"),
+            format!("task 0b0f started: subagent research: find the thing{}", super::super::JOIN_HINT)
+        );
+    }
+}

@@ -82,3 +82,32 @@ ALTER TABLE quota_bucket ADD CONSTRAINT quota_bucket_kind_check CHECK (kind IN
 -- Controller ruling R1: the `agent` task source (a background subagent run is a task).
 ALTER TABLE task DROP CONSTRAINT task_source_check;
 ALTER TABLE task ADD CONSTRAINT task_source_check CHECK (source IN ('capability', 'job', 'agent'));
+
+-- Task 6 (background runs), spec Q22. R1: `task_source_check` above already admits 'agent'.
+--
+-- 1. The 0062 cancel trigger function (itself the 0030 definition plus the group_id clear), with the audit `via` CASE gaining the
+--    agent arm: the TOOL for a job row, `agent:<profile>` for an agent row, the CAPABILITY otherwise (`task::via_label`).
+CREATE OR REPLACE FUNCTION cancel_tasks_of_conversation() RETURNS trigger AS $$
+BEGIN
+  WITH upd AS (
+    UPDATE task SET status = 'cancelled', ended_at = now(),
+                    cancelled_by = 'system:conversation_deleted',
+                    cancel_reason = 'conversation_deleted',
+                    group_id = NULL
+     WHERE conversation_id = OLD.id AND status = 'running'
+     RETURNING id, capability, source)
+  INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via)
+  SELECT NULL::uuid, 'invoke', 'task:' || id::text, 'allow',
+         'task cancelled by system: conversation_deleted',
+         CASE WHEN source = 'job' THEN 'tool:' WHEN source = 'agent' THEN 'agent:' ELSE 'capability:' END || capability FROM upd;
+  RETURN OLD;
+END $$ LANGUAGE plpgsql;
+
+-- 2. Key space: an agent row's key is always agent:<uuid> (as job:<uuid> for a job), and a NEW capability row may not use either
+--    reserved prefix. The second is NOT VALID like its 0030 original (an upgrade never fails on a legacy row; new rows are checked).
+ALTER TABLE task ADD CONSTRAINT task_agent_key_shape CHECK (
+    source <> 'agent'
+    OR (external_id = 'agent:' || id::text AND external_key = 'agent:' || id::text));
+ALTER TABLE task DROP CONSTRAINT task_capability_key_not_reserved;
+ALTER TABLE task ADD CONSTRAINT task_capability_key_not_reserved CHECK (
+    source <> 'capability' OR external_key !~ '^(job|agent):') NOT VALID;

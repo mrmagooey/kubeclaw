@@ -8,11 +8,12 @@
 mod common;
 
 use async_trait::async_trait;
+use futures::FutureExt;
 use common::{grant_both, insert_channel, insert_tool, insert_user, rich_deps, seed_capability, tool, tool_call, RecordingSink};
 use kubeclaw_coordinator::capability::CallResult;
 use kubeclaw_coordinator::jobs::{FakeJobRunner, JobResult};
 use kubeclaw_coordinator::llm::{CompletionRequest, CompletionStream, FakeLlm, LlmProvider, StreamEvent};
-use kubeclaw_coordinator::turn::agent::{run_metrics, FINAL_REPORT_LINE, SYSTEM_PREFIX};
+use kubeclaw_coordinator::turn::agent::{self, run_metrics, FINAL_REPORT_LINE, SYSTEM_PREFIX};
 use kubeclaw_coordinator::turn::control::TurnControl;
 use kubeclaw_coordinator::turn::{run_turn, TurnContext, TurnDeps, TurnKind};
 use kubeclaw_coordinator::FakeCapability;
@@ -563,12 +564,75 @@ async fn parent_cancel_drops_the_run_and_marks_it_cancelled() {
     let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")]).run("go", vec![tool_call("r1", "http_get", json!({}))]);
     let jobs = FakeJobRunner::new(HashMap::from([("http_get".to_string(), job_ok("x"))])).with_hold("http_get", Duration::from_secs(3600));
     let w = world(router, jobs, &["http_get"]).await;
-    // The parent's turn future is dropped while the run's tool is in flight: what a cancel or a deadline does.
-    let dropped = tokio::time::timeout(Duration::from_secs(2), run_turn(&w.deps, ctx(&w).await, Some("hi".to_string()), Vec::new())).await;
-    assert!(dropped.is_err(), "the turn was still running when it was dropped");
+    // The parent's turn future is dropped the moment the run's tool is entered (an event, not a sleep): what a cancel or a deadline does.
+    let turn_ctx = ctx(&w).await;
+    let turn = run_turn(&w.deps, turn_ctx, Some("hi".to_string()), Vec::new());
+    tokio::select! {
+        done = turn => panic!("the turn finished before the run's tool was entered: {done:?}"),
+        () = tokio::time::timeout(Duration::from_secs(30), w.jobs.wait_for_received("http_get", 1)).map(|r| r.expect("the run never reached its tool")) => {}
+    }
     assert_eq!(w.jobs.received().len(), 1, "positive control: the run really was inside its tool call");
     let run = the_run(&w.pool).await.id;
     eventually("the dropped run's row is cancelled", || async { status_of(&w.pool, run).await == "cancelled" }).await;
+}
+
+#[tokio::test]
+async fn a_failing_finish_is_retried_once_with_the_real_outcome() {
+    // M3: the first write that ends the row fails; the retry stores the REAL outcome. Without it the armed guard would close the row
+    // `cancelled` and the report's status would be lost.
+    let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")]).run("go", vec![text_turn("REPORT")]);
+    let w = world(router, page_jobs(), &[]).await;
+    sqlx::query("CREATE SEQUENCE finish_faults").execute(&w.pool).await.unwrap();
+    sqlx::query(
+        "CREATE FUNCTION fail_first_finish() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN IF nextval('finish_faults') = 1 THEN RAISE EXCEPTION 'injected finish fault'; END IF; RETURN NEW; END $$",
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    sqlx::query("CREATE TRIGGER fail_first_finish BEFORE UPDATE ON agent_run FOR EACH ROW WHEN (NEW.status = 'completed') EXECUTE FUNCTION fail_first_finish()")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    turn(&w).await;
+    let row = the_run(&w.pool).await;
+    assert_eq!(row.status, "completed", "the retry stored the real outcome: {row:?}");
+    assert!(row.preview.starts_with("REPORT"), "{}", row.preview);
+    let attempts: i64 = sqlx::query_scalar("SELECT last_value FROM finish_faults").fetch_one(&w.pool).await.unwrap();
+    assert_eq!(attempts, 2, "exactly one failed attempt and one retry");
+}
+
+#[tokio::test]
+async fn abandon_reports_whether_it_closed_the_row() {
+    // M4: a caller disarms its guard only when the row is really closed.
+    let w = world(Router::new(vec![]), page_jobs(), &[]).await;
+    let c = ctx(&w).await;
+    let id = kubeclaw_store::agent_run::insert(
+        &w.pool,
+        &kubeclaw_store::agent_run::NewRun {
+            id: None,
+            profile: "general".into(),
+            mode: "foreground".into(),
+            principal: w.principal.0,
+            conversation_id: c.conversation.0,
+            channel_instance_id: CHAN.into(),
+            conversation_ref: "thread-1".into(),
+            parent_turn_id: "t".into(),
+            parent_tool_use_id: "tu".into(),
+            task_id: None,
+            status: kubeclaw_store::agent_run::RunStatus::Running,
+            profile_snapshot: json!({}),
+            effective_tools: json!([]),
+            model: None,
+            task_text: "x".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(agent::abandon(&w.pool, id).await, "the row was closed");
+    assert_eq!(status_of(&w.pool, id).await, "cancelled");
+    w.pool.close().await;
+    assert!(!agent::abandon(&w.pool, id).await, "a close that failed is reported, so the caller leaves its guard armed");
 }
 
 #[tokio::test]
@@ -589,11 +653,12 @@ async fn run_timeout_is_bounded_by_the_parent_turn() {
 #[tokio::test]
 async fn a_failed_sibling_drops_an_in_flight_run_and_its_row_ends_cancelled() {
     // c1 (an opted-in registry tool, first in call order) cannot persist its result: the batch fails while c2's run is mid-tool.
+    let pfast_gate = Arc::new(kubeclaw_coordinator::fake_sync::Gate::new());
     let router = Router::new(vec![calls(&[("c1", "pfast", json!({})), run_call("c2", "go")]), text_turn("end")])
         .run("go", vec![tool_call("r1", "http_get", json!({}))]);
     let jobs = FakeJobRunner::new(HashMap::from([("http_get".to_string(), job_ok("x")), ("pfast".to_string(), job_ok("fast"))]))
         .with_hold("http_get", Duration::from_secs(3600))
-        .with_hold("pfast", Duration::from_millis(1500));
+        .with_wait_for("pfast", pfast_gate.clone());
     let w = world(router, jobs, &["http_get", "pfast"]).await;
     sqlx::query("UPDATE tool_manifest SET parallel_safe = true WHERE name = 'pfast'").execute(&w.pool).await.unwrap();
     sqlx::query(
@@ -609,7 +674,15 @@ async fn a_failed_sibling_drops_an_in_flight_run_and_its_row_ends_cancelled() {
     .execute(&w.pool)
     .await
     .unwrap();
-    let _ = tokio::time::timeout(Duration::from_secs(30), run_turn(&w.deps, ctx(&w).await, Some("hi".to_string()), Vec::new())).await.expect("no hang");
+    // c1 answers only after the run is inside its tool (an event, not a 1.5 s hold): the batch then fails with c2's run mid-tool.
+    let turn_ctx = ctx(&w).await;
+    let turn = tokio::time::timeout(Duration::from_secs(30), run_turn(&w.deps, turn_ctx, Some("hi".to_string()), Vec::new()));
+    let opener = async {
+        tokio::time::timeout(Duration::from_secs(30), w.jobs.wait_for_received("http_get", 1)).await.expect("the run never reached its tool");
+        pfast_gate.open();
+    };
+    let (turned, ()) = tokio::join!(turn, opener);
+    let _ = turned.expect("no hang");
     assert!(w.jobs.received().iter().any(|(n, _)| n == "http_get"), "positive control: the run was inside its tool when the sibling failed");
     let run = the_run(&w.pool).await.id;
     eventually("the in-flight run's row is cancelled", || async { status_of(&w.pool, run).await == "cancelled" }).await;

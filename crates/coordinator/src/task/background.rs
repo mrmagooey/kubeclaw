@@ -59,6 +59,13 @@ struct Inflight {
 pub struct BackgroundJobs {
     pub config: BackgroundConfig,
     inflight: Arc<Inflight>,
+    /// Subagent runs in flight in THIS process (spec Q16, R2): the task ids the agent pass spawned and not yet finished.
+    agent_inflight: Arc<Inflight>,
+    /// Signalled by `kubeclaw/start_agent`; the scheduler loop waits on it too, so a start is immediate, not a tick later. One permit
+    /// coalesces many wakes, which is why the agent pass drains pending rows in batches (R1).
+    agent_wake: Notify,
+    /// Set by the first agent pass of the process, which runs the startup reconcile (Q17).
+    agent_started: std::sync::atomic::AtomicBool,
 }
 
 /// Removes the id on EVERY exit of the supervisor, including a panic (unwinding drops locals) and the early return of
@@ -83,7 +90,62 @@ impl BackgroundJobs {
                 set: Mutex::new(HashSet::new()),
                 changed: Notify::new(),
             }),
+            agent_inflight: Arc::new(Inflight {
+                set: Mutex::new(HashSet::new()),
+                changed: Notify::new(),
+            }),
+            agent_wake: Notify::new(),
+            agent_started: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// `None` when a run of this task is already in flight in this process.
+    pub fn register_agent(&self, id: TaskId) -> Option<InflightGuard> {
+        if self.agent_inflight.set.lock().unwrap().insert(id) {
+            Some(InflightGuard {
+                id,
+                inner: self.agent_inflight.clone(),
+            })
+        } else {
+            None
+        }
+    }
+
+    pub fn is_agent_inflight(&self, id: TaskId) -> bool {
+        self.agent_inflight.set.lock().unwrap().contains(&id)
+    }
+
+    /// Returns once no subagent run is in flight (an event, not a sleep). Callers in tests wrap it in a timeout.
+    pub async fn wait_agents_idle(&self) {
+        loop {
+            let notified = self.agent_inflight.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.agent_inflight.set.lock().unwrap().is_empty() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Wakes the scheduler loop so the agent pass starts a freshly created pending run at once.
+    pub fn wake_agents(&self) {
+        self.agent_wake.notify_one();
+    }
+
+    /// Completes after `wake_agents` (a stored permit counts).
+    pub async fn wake_notified(&self) {
+        self.agent_wake.notified().await;
+    }
+
+    /// `true` exactly once per process: the caller is the first agent pass and runs the startup reconcile.
+    pub(crate) fn first_agent_pass(&self) -> bool {
+        !self.agent_started.swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The reconcile failed: the next pass is the first again.
+    pub(crate) fn retry_agent_startup(&self) {
+        self.agent_started.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// `None` when the id is already present, so the reconciler can never double-drive a task.
