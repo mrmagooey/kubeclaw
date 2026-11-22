@@ -46,6 +46,9 @@
 //! - A tool result whose content carries a `document` block is named
 //!   `tool result document <media_type> <len> text: <text parts>` (`document:INVALID(<reason>)` when unmeasurable).
 //! - A `system` starting `kubeclaw-summarize-v1` is the summarize call (see below).
+//! - A `system` starting `kubeclaw-subagent-v1` is a subagent run: it is scripted from its user messages with this same grammar, so
+//!   the run's `task` text (its first user message) is the script (`CALL_TOOL:...`); only the final-report user line
+//!   (`kubeclaw-subagent-v1: context limit reached; ...`) is answered with plain text `subagent report: <task>`.
 //!
 //! ## Context-window directives (Task 4)
 //!
@@ -133,6 +136,7 @@ pub struct MessagesRequest {
 }
 
 const SUMMARIZE_SYSTEM_PREFIX: &str = "kubeclaw-summarize-v1";
+const SUBAGENT_SYSTEM_PREFIX: &str = "kubeclaw-subagent-v1";
 const PAD_TOKENS_DIRECTIVE: &str = "PAD_TOKENS:";
 const DELAY_MS_DIRECTIVE: &str = "DELAY_MS:";
 /// Upper bound on `DELAY_MS:<n>` so a typo cannot park a handler for days.
@@ -625,6 +629,15 @@ pub fn decide_reply(
             "SUMMARY: {}",
             strip_pad_directives(&body)
         )));
+    }
+    if system.is_some_and(|s| s.starts_with(SUBAGENT_SYSTEM_PREFIX)) {
+        // The final-report line ends the run; answer it with text whatever the task scripted. Every other request falls through to the
+        // ordinary rules below, which read the task's directive (or the tool result) exactly as for a normal turn.
+        let last = messages.iter().rev().find(|m| m.role == "user").map(|m| extract_text(&m.content));
+        if last.is_some_and(|t| t.starts_with(SUBAGENT_SYSTEM_PREFIX)) {
+            let task = messages.first().map(|m| extract_text(&m.content)).unwrap_or_default();
+            return Ok(ScriptedReply::Text(format!("subagent report: {task}")));
+        }
     }
     if messages
         .iter()
@@ -1854,6 +1867,36 @@ mod tests {
         assert_eq!(
             decide_reply(Some("kubeclaw-summarize-v1\n..."), &m).unwrap(),
             ScriptedReply::Text("SUMMARY: [padding] hello".to_string())
+        );
+    }
+
+    #[test]
+    fn subagent_system_scripts_from_the_task() {
+        let m = vec![wm("user", json!("CALL_TOOL:http_get:{\"url\":\"http://x\"}"))];
+        assert_eq!(
+            decide_reply(Some("kubeclaw-subagent-v1: you are a subagent"), &m).unwrap(),
+            ScriptedReply::ToolUse {
+                id: "toolu_fake_01".to_string(),
+                name: "http_get".to_string(),
+                input: json!({"url": "http://x"}),
+            }
+        );
+        let plain = vec![wm("user", json!("just words"))];
+        assert_eq!(
+            decide_reply(Some("kubeclaw-subagent-v1: x"), &plain).unwrap(),
+            ScriptedReply::Text("echo: just words".to_string())
+        );
+    }
+
+    #[test]
+    fn subagent_final_report_line_answers_with_text() {
+        let m = vec![
+            wm("user", json!("CALL_TOOL:http_get:{\"url\":\"http://x\"}")),
+            wm("user", json!("kubeclaw-subagent-v1: context limit reached; report what you have found so far")),
+        ];
+        assert_eq!(
+            decide_reply(Some("kubeclaw-subagent-v1: x"), &m).unwrap(),
+            ScriptedReply::Text("subagent report: CALL_TOOL:http_get:{\"url\":\"http://x\"}".to_string())
         );
     }
 
