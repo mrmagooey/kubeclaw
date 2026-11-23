@@ -595,7 +595,7 @@ async fn a_failing_finish_is_retried_once_with_the_real_outcome() {
     .execute(&w.pool)
     .await
     .unwrap();
-    sqlx::query("CREATE TRIGGER fail_first_finish BEFORE UPDATE ON agent_run FOR EACH ROW WHEN (NEW.status = 'completed') EXECUTE FUNCTION fail_first_finish()")
+    sqlx::query("CREATE TRIGGER fail_first_finish BEFORE UPDATE ON agent_run FOR EACH ROW WHEN (NEW.status = 'completed' AND OLD.status = 'running') EXECUTE FUNCTION fail_first_finish()")
         .execute(&w.pool)
         .await
         .unwrap();
@@ -604,7 +604,7 @@ async fn a_failing_finish_is_retried_once_with_the_real_outcome() {
     assert_eq!(row.status, "completed", "the retry stored the real outcome: {row:?}");
     assert!(row.preview.starts_with("REPORT"), "{}", row.preview);
     let attempts: i64 = sqlx::query_scalar("SELECT last_value FROM finish_faults").fetch_one(&w.pool).await.unwrap();
-    assert_eq!(attempts, 3, "one failed attempt, one retry, then the guarded preview write (all UPDATEs to `completed`)");
+    assert_eq!(attempts, 2, "exactly one failed finish attempt and one retry (the preview write is not a finish)");
 }
 
 #[tokio::test]
@@ -875,10 +875,9 @@ async fn parent_cancel_records_run_usage() {
 
 // ------------------------------------------------------------------------------------------------ D7 notices
 
-#[tokio::test]
-async fn foreground_inner_notice_is_delivered_once_after_the_parent_end() {
-    // Both inner calls (`r1`, `r2`) AND the parent's own call (`c1`) draw a notice from the result guard: one row must come out, and it
-    // is the inner one (same position as the parent's call, added first), so the run's notice is neither lost nor duplicated.
+/// One turn whose run makes two inner calls (`r1`, `r2`); only the call ids in `noisy` draw a notice from the result guard. Returns the
+/// queued notices (hook, text) and the number of parent Ends.
+async fn notices_of_a_run_turn(noisy: &[&str]) -> (Vec<(String, String)>, usize) {
     let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")]).run(
         "go",
         vec![calls(&[("r1", "http_get", json!({})), ("r2", "http_get", json!({}))]), text_turn("REPORT")],
@@ -886,16 +885,27 @@ async fn foreground_inner_notice_is_delivered_once_after_the_parent_end() {
     let cap = FakeCapability::new(vec![], HashMap::new())
         .with_endpoint_answer(GUARD_URL, RESULT_HOOK, CallResult { content: json!([]), is_error: false }, None)
         .with_notice_per_tool_use(GUARD_URL, RESULT_HOOK, "seen-")
-        .with_notice_only_for(&["r1", "r2", "c1"]);
+        .with_notice_only_for(noisy);
     let w = world_full(router, page_jobs(), cap, &["http_get"]).await;
     seed_capability(&w.pool, "guard", GUARD_URL, &[RESULT_HOOK]).await;
     grant_both(&w.pool, &w.principal, CHAN, "capability:guard").await;
-    // The run shares the parent's turn id: the notice joins the parent's trail and is enqueued after the parent's End, once.
-    let ends_before = w.sink.ends().len();
     turn(&w).await;
-    assert_eq!(w.sink.ends().len(), ends_before + 1, "one parent End");
-    let rows: Vec<(String, String)> =
-        sqlx::query_as("SELECT hook, text FROM hook_notice ORDER BY created_at").fetch_all(&w.pool).await.unwrap();
-    assert_eq!(rows.len(), 1, "three results drew a notice each, the first per (hook, capability) wins: {rows:?}");
-    assert_eq!(rows[0].1, "seen-r1");
+    let rows = sqlx::query_as("SELECT hook, text FROM hook_notice ORDER BY created_at").fetch_all(&w.pool).await.unwrap();
+    (rows, w.sink.ends().len())
+}
+
+#[tokio::test]
+async fn foreground_inner_notice_is_delivered_once_after_the_parent_end() {
+    // The run shares the parent's turn id: its notice joins the parent's trail and is enqueued after the parent's End, once.
+    // Accepted twin: only the inner calls draw a notice; two inner notices collapse to the first, and it is delivered.
+    let (rows, ends) = notices_of_a_run_turn(&["r1", "r2"]).await;
+    assert_eq!(ends, 1, "one parent End");
+    assert_eq!(rows.len(), 1, "two inner results drew a notice each, the first per (hook, capability) wins: {rows:?}");
+    assert_eq!(rows[0].1, "seen-r1", "the inner notice is delivered");
+    // The parent's own result guard also draws one for the same run_agent call (same hook and capability): ONE row, and it is the
+    // parent's, because that guard reviewed what the parent model actually sees.
+    let (rows, ends) = notices_of_a_run_turn(&["r1", "r2", "c1"]).await;
+    assert_eq!(ends, 1);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].1, "seen-c1", "the parent's notice wins a shared (hook, capability)");
 }

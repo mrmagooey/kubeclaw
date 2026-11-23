@@ -1190,16 +1190,19 @@ pub(crate) struct DispatchResult {
     pub failure: Option<failure::FailureCode>,
     /// D4: set by a finished FOREGROUND `run_agent`: its run id, so `finish_call` stores the guarded preview after the verdict.
     pub agent_run: Option<uuid::Uuid>,
+    /// D7: the notices of a finished foreground run. `finish_call` adds them AFTER the parent's own result-guard notices for the same
+    /// call, so on a shared (hook, capability) the parent's notice (the guard that reviewed what the parent sees) wins the tie.
+    pub agent_notices: Vec<hooks::Notice>,
 }
 
 impl DispatchResult {
     /// A result with no typed failure.
     fn ok(result: serde_json::Value) -> Self {
-        DispatchResult { result, failure: None, agent_run: None }
+        DispatchResult { result, failure: None, agent_run: None, agent_notices: Vec::new() }
     }
     /// A failed call: the model-visible `isError` result and its typed code.
     fn failed(code: failure::FailureCode, result: serde_json::Value) -> Self {
-        DispatchResult { result, failure: Some(code), agent_run: None }
+        DispatchResult { result, failure: Some(code), agent_run: None, agent_notices: Vec::new() }
     }
 }
 
@@ -1591,7 +1594,7 @@ async fn dispatch_external_tool_call(
             if manifest.background_deadline_seconds.is_some() {
                 let (result, failure) =
                     crate::task::background::start(deps, ctx, manifest, invocation, attachments, grant).await;
-                return Ok(DispatchResult { result, failure, agent_run: None });
+                return Ok(DispatchResult { result, failure, agent_run: None, agent_notices: Vec::new() });
             }
             // Spec §4.6: a tool with a non-empty `uses` gets a delegation
             // (TTL covers the Job's full lifetime). A mint failure fails only
@@ -1672,6 +1675,7 @@ async fn dispatch_external_tool_call(
                 result: crate::secrets::resolve::map_broker_codes(content, &grant),
                 failure,
                 agent_run: None,
+                agent_notices: Vec::new(),
             })
         }
         ToolSource::Capability {
@@ -1861,7 +1865,7 @@ async fn dispatch_external_tool_call(
                     if broker_refused {
                         failure = Some(failure::FailureCode::CredentialRequired);
                     }
-                    Ok(DispatchResult { result: value, failure, agent_run: None })
+                    Ok(DispatchResult { result: value, failure, agent_run: None, agent_notices: Vec::new() })
                 }
                 Err(e) => {
                     tracing::warn!(error = ?e, capability = %capability.name, tool = %raw_tool_name, "capability tool call failed");
@@ -2048,7 +2052,7 @@ async fn finish_call(
     started: std::time::Instant,
     dispatched: anyhow::Result<DispatchResult>,
 ) -> CallDone {
-    let DispatchResult { mut result, failure, agent_run } = match dispatched {
+    let DispatchResult { mut result, failure, agent_run, agent_notices } = match dispatched {
         Ok(d) => d,
         Err(error) => return CallDone::Failed { idx: call.idx, error, duration_ms: elapsed_ms(started) },
     };
@@ -2075,7 +2079,10 @@ async fn finish_call(
         Err(error) => return CallDone::Failed { idx: call.idx, error, duration_ms: elapsed_ms(started) },
     };
     // D7: inside a run this is the run's own trail; `run` hands its notices to its caller, which delivers them.
-    env.trail.add_notices(guarded.notices, (env.batch, u32::try_from(call.idx).unwrap_or(u32::MAX)));
+    let pos = (env.batch, u32::try_from(call.idx).unwrap_or(u32::MAX));
+    env.trail.add_notices(guarded.notices, pos);
+    // D7: the run's own notices come second: on an equal position the first added wins, so the parent's notice beats the run's.
+    env.trail.add_notices(agent_notices, pos);
     let verdict = guarded.verdict;
     let withheld = matches!(verdict, hooks::ToolResultVerdict::Withheld(_));
     let outcome = metrics::outcome_label(metrics::ToolPath::Dispatched { original_is_error, withheld });

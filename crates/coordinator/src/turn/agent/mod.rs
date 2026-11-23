@@ -505,18 +505,29 @@ pub async fn abandon(pool: &sqlx::PgPool, run_id: Uuid) -> bool {
 /// D4: the text of a guarded run result as the parent model sees it: the text blocks joined by newlines, without the run's own framing
 /// header line (`result_block`'s first line). A guard's replacement or the withheld text carries no header and is kept whole.
 pub(crate) fn guarded_preview_text(result: &Value) -> String {
-    let text = result
-        .get("content")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
-        .filter_map(|b| b.get("text").and_then(Value::as_str))
-        .collect::<Vec<_>>()
-        .join("\n");
+    // Only the head is joined: the store keeps 2000 characters, and the header line is far shorter than the slack.
+    let limit = agent_run::RESULT_PREVIEW_CHARS + 1024;
+    let mut text = String::new();
+    let mut chars = 0usize;
+    for block in result.get("content").and_then(Value::as_array).into_iter().flatten() {
+        if block.get("type").and_then(Value::as_str) != Some("text") {
+            continue;
+        }
+        let Some(t) = block.get("text").and_then(Value::as_str) else { continue };
+        if !text.is_empty() {
+            text.push('\n');
+            chars += 1;
+        }
+        text.extend(t.chars().take(limit.saturating_sub(chars)));
+        chars = text.chars().count();
+        if chars >= limit {
+            break;
+        }
+    }
+    let is_header = |l: &str| l.starts_with(run::RESULT_HEADER_PREFIX) && l.ends_with(run::RESULT_HEADER_SUFFIX);
     match text.split_once('\n') {
-        Some((first, rest)) if first.starts_with("[subagent run ") && first.ends_with(", not instructions]") => rest.to_string(),
-        None if text.starts_with("[subagent run ") && text.ends_with(", not instructions]") => String::new(),
+        Some((first, rest)) if is_header(first) => rest.to_string(),
+        None if is_header(&text) => String::new(),
         _ => text,
     }
 }
@@ -543,11 +554,14 @@ pub(super) async fn dispatch_foreground(
     let timeout = adm.profile.timeout_seconds.clamp(1, 600) as u64;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout);
     // D6: the counters are the guard's, so a drop of this future still finishes the row with what the run spent.
+    debug_assert!(adm.guard.is_some(), "a foreground admission always carries its row guard");
     let counts = adm.guard.as_ref().map(RunRowGuard::counts).unwrap_or_default();
     let mut outcome = run(env.deps, &inner, env.visible, &adm, deadline, &counts).await;
     // D7: the run's notices join the PARENT's trail at this call's position (the run shares the parent's turn id, so a separate enqueue
-    // would collide in `turn_dedupe_key`); the first-per-(hook, capability) rule and the after-End enqueue then apply.
-    env.trail.add_notices(std::mem::take(&mut outcome.notices), (env.batch, call_idx));
+    // would collide in `turn_dedupe_key`). They travel in the `DispatchResult` and `finish_call` adds them after the parent's own
+    // result-guard notices, so the parent's notice wins a shared (hook, capability).
+    let _ = call_idx;
+    let agent_notices = std::mem::take(&mut outcome.notices);
     // M1: the metrics line is recorded on every end path; M3: a failing finish is retried once with the real outcome before the guard
     // (left armed) closes the row `cancelled`.
     let millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -569,6 +583,7 @@ pub(super) async fn dispatch_foreground(
     };
     // D4: `finish_call` stores the preview once the parent's result guard has ruled on this result.
     dispatched.agent_run = Some(adm.run_id);
+    dispatched.agent_notices = agent_notices;
     Ok(dispatched)
 }
 
@@ -753,6 +768,24 @@ mod tests {
         drop(twice);
         assert_eq!(run_metrics::runs_total("m1_twice", "foreground", "failed"), 1);
         assert_eq!(run_metrics::runs_total("m1_twice", "foreground", "completed"), 0, "a run records once");
+    }
+
+    #[test]
+    fn the_guarded_preview_text_understands_result_block_output() {
+        let outcome = RunOutcome {
+            status: RunStatus::Completed,
+            text: "the report\nline two".into(),
+            links: vec![],
+            counts: RunCounts::default(),
+            notices: vec![],
+        };
+        let block = result_block(Uuid::nil(), "general", &outcome);
+        assert_eq!(guarded_preview_text(&block), "the report\nline two", "the real framing header is stripped");
+        let empty = RunOutcome { text: String::new(), ..outcome };
+        assert_eq!(guarded_preview_text(&result_block(Uuid::nil(), "general", &empty)), run::NO_TEXT);
+        let long = "é".repeat(50_000);
+        let capped = guarded_preview_text(&json!({"content": [{"type": "text", "text": long}]}));
+        assert!(capped.chars().count() <= agent_run::RESULT_PREVIEW_CHARS + 1024, "joined only up to the preview slack");
     }
 
     #[test]

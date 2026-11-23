@@ -269,11 +269,14 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, task_id: TaskId, guard: &mut
         () = watch(deps, task_id, ctx.principal) => Ended::Stopped,
     };
     match ended {
+        // Stopped: the run future (and the trail holding its inner notices) was dropped, so they are lost (see the Done arm).
         Ended::Stopped => {
             let status = stopped_status(deps, task_id).await;
             end_stopped(deps, row.id, status, guard).await;
         }
         Ended::Done(mut outcome) => {
+            // D7 (documented limit): a run that is watcher-stopped, panics or is dropped never reaches this arm, and its inner notices are
+            // lost with the future (the trail lives inside it). Only a run that ends normally enqueues them.
             // D7: the run's guard notices go out under its own (unique) turn id; no End exists for a background run to precede (documented).
             let buffer = crate::turn::notice::NoticeBuffer::default();
             for n in std::mem::take(&mut outcome.notices) {
