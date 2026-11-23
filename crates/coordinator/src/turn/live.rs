@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use tokio::sync::Semaphore;
+use tokio::sync::{watch, Semaphore};
 
 use kubeclaw_store::attachment_handle::ResolveError;
 use kubeclaw_store::conversation::ConversationId;
@@ -25,6 +25,19 @@ struct TurnCounters {
     agents: u32,
     depth: u32,
     inner: Arc<Semaphore>,
+    /// The turn's end signal: never sent on, only dropped with the entry (`LiveTurnGuard::drop`), which makes every receiver's `changed()` return `Err` (`watch::Receiver` has no `closed()`; only `Sender` does).
+    end: watch::Sender<()>,
+}
+
+/// The outcome of `consume_agent_slot_and_subscribe`.
+#[derive(Debug)]
+pub enum SlotResult {
+    /// A slot was taken; the receiver's `changed()` returns `Err` when the turn ends.
+    Taken(watch::Receiver<()>),
+    /// The turn is live but already has `max` slots taken. Nothing was taken.
+    Full,
+    /// The turn is not live (ended or never registered). Nothing was taken.
+    Ended,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +85,7 @@ impl LiveTurns {
                     agents: 0,
                     depth,
                     inner: Arc::new(Semaphore::new(inner_permits.max(1))),
+                    end: watch::channel(()).0,
                 });
                 Ok(LiveTurnGuard {
                     turns: self.clone(),
@@ -119,6 +133,25 @@ impl LiveTurns {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// The turn's end signal (`None` when the turn is not live). `Receiver::changed()` returns `Err` when the turn's entry is removed (its
+    /// sender is dropped with it); nothing is ever sent, so `Err` is the end signal.
+    pub fn subscribe_end(&self, turn_id: &str) -> Option<watch::Receiver<()>> {
+        self.lock().get(turn_id).map(|c| c.end.subscribe())
+    }
+
+    /// `consume_agent_slot` and `subscribe_end` in ONE locked step: an ended turn takes nothing (`Ended`), a full one takes nothing
+    /// (`Full`), and a turn that ends right after still hands the receiver out, whose `changed()` then errors at once.
+    pub fn consume_agent_slot_and_subscribe(&self, turn_id: &str, max: u32) -> SlotResult {
+        match self.lock().get_mut(turn_id) {
+            None => SlotResult::Ended,
+            Some(c) if c.agents < max => {
+                c.agents += 1;
+                SlotResult::Taken(c.end.subscribe())
+            }
+            Some(_) => SlotResult::Full,
         }
     }
 }
@@ -318,6 +351,51 @@ mod tests {
         assert!(turns.consume_agent_slot("b", 2), "another turn has its own slots");
         assert!(!turns.consume_agent_slot("ghost", 2), "an unknown turn gets none");
         assert_eq!(turns.consume_budget("a", 3), BudgetOutcome::Allowed { used: 1 }, "the nested budget is separate");
+    }
+
+    #[tokio::test]
+    async fn subscribe_end_resolves_when_the_turn_ends() {
+        let turns = Arc::new(LiveTurns::default());
+        let g = turns.register("t", 0, 4).unwrap();
+        let mut rx = turns.subscribe_end("t").expect("live");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), rx.changed()).await.is_err(),
+            "still live: the signal has not fired"
+        );
+        let waiter = tokio::spawn(async move { rx.changed().await });
+        drop(g);
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiter).await.expect("resolves on turn end").unwrap().expect_err("the sender was dropped");
+        let mut rx2 = {
+            let g2 = turns.register("u", 0, 4).unwrap();
+            let rx = turns.subscribe_end("u").unwrap();
+            drop(g2);
+            rx
+        };
+        assert!(rx2.changed().await.is_err(), "changed() errors once the sender is gone");
+    }
+
+    #[test]
+    fn subscribe_end_is_none_for_an_ended_turn() {
+        let turns = Arc::new(LiveTurns::default());
+        assert!(turns.subscribe_end("never").is_none());
+        let g = turns.register("t", 0, 4).unwrap();
+        assert!(turns.subscribe_end("t").is_some());
+        drop(g);
+        assert!(turns.subscribe_end("t").is_none());
+    }
+
+    #[test]
+    fn slot_and_subscribe_is_one_step_and_an_ended_turn_takes_nothing() {
+        let turns = Arc::new(LiveTurns::default());
+        assert!(matches!(turns.consume_agent_slot_and_subscribe("ghost", 2), SlotResult::Ended));
+        let g = turns.register("t", 0, 4).unwrap();
+        assert!(matches!(turns.consume_agent_slot_and_subscribe("t", 1), SlotResult::Taken(_)));
+        assert!(matches!(turns.consume_agent_slot_and_subscribe("t", 1), SlotResult::Full), "over max");
+        drop(g);
+        assert!(matches!(turns.consume_agent_slot_and_subscribe("t", 5), SlotResult::Ended), "ended");
+        // Re-registering the id starts from zero slots: the ended attempt took nothing.
+        let _g = turns.register("t", 0, 4).unwrap();
+        assert!(matches!(turns.consume_agent_slot_and_subscribe("t", 1), SlotResult::Taken(_)));
     }
 
     #[test]

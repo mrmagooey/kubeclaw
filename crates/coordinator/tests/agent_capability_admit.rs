@@ -1,0 +1,141 @@
+//! Task 2 of docs/plans/2026-11-23-v2-gateway-agent-runs.md (spec G3, G4): the admission core's capability origin. The endpoint is
+//! Task 4, so the origin is called directly. Every refusal test has an accepted twin that differs only in the property under test.
+
+mod common;
+
+use common::{grant_both, insert_channel, insert_user, rich_deps, turn_ctx, RecordingSink};
+use kubeclaw_coordinator::capability::CallResult;
+use kubeclaw_coordinator::jobs::FakeJobRunner;
+use kubeclaw_coordinator::llm::FakeLlm;
+use kubeclaw_coordinator::turn::agent::{self, CapabilityAdmit, ATTACHMENT_NOT_AVAILABLE, PROFILE_NOT_AVAILABLE};
+use kubeclaw_coordinator::turn::control::{AgentRunLimits, TurnControl};
+use kubeclaw_coordinator::turn::{TurnContext, TurnDeps};
+use kubeclaw_coordinator::FakeCapability;
+use kubeclaw_store::PrincipalId;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+const CHAN: &str = "chan-a";
+const VIA: &str = "capability:echo";
+
+struct W {
+    pool: PgPool,
+    _g: kubeclaw_test_support::Guard,
+    deps: TurnDeps,
+    principal: PrincipalId,
+    ctx: TurnContext,
+    _live: kubeclaw_coordinator::turn::live::LiveTurnGuard,
+}
+
+/// A user on `chan-a` holding exactly the resources in `grants`, with a LIVE turn (one agent slot per turn).
+async fn world(grants: &[&str]) -> W {
+    let (pool, g) = kubeclaw_test_support::fresh_db().await;
+    let principal = insert_user(&pool, "ann").await;
+    insert_channel(&pool, CHAN).await;
+    for r in grants {
+        grant_both(&pool, &principal, CHAN, r).await;
+    }
+    let mut deps = rich_deps(pool.clone(), Arc::new(FakeLlm::scripted(vec![])), Arc::new(FakeCapability::new(vec![], HashMap::<String, CallResult>::new())), Arc::new(RecordingSink::default()));
+    deps.jobs = Arc::new(FakeJobRunner::new(HashMap::new()));
+    deps.turn_control = Arc::new(TurnControl::new(Duration::from_secs(60)).with_agent_run_limits(AgentRunLimits { max_per_turn: 1, ..AgentRunLimits::default() }));
+    let ctx = turn_ctx(&pool, principal, CHAN, "thread-1").await;
+    let live = deps.live_turns.register(&ctx.turn_id.0, 0, 4).unwrap();
+    W { pool, _g: g, deps, principal, ctx, _live: live }
+}
+
+const ALL: [&str; 2] = ["tool:kubeclaw/run_agent", "agent:general"];
+
+async fn admit(w: &W, args: Value) -> CapabilityAdmit {
+    agent::admit_for_capability(&w.deps, &w.ctx, &[], VIA, &args).await.expect("admit")
+}
+
+fn go() -> Value {
+    json!({"profile": "general", "task": "go"})
+}
+
+async fn run_count(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM agent_run").fetch_one(pool).await.unwrap()
+}
+
+/// Nothing was spent: no row, and the turn's single slot is still free.
+async fn assert_nothing_spent(w: &W) {
+    assert_eq!(run_count(&w.pool).await, 0, "no run row");
+    assert!(w.deps.live_turns.consume_agent_slot(&w.ctx.turn_id.0, 1), "the turn's slot is untouched");
+}
+
+fn refused_text(a: &CapabilityAdmit) -> String {
+    let CapabilityAdmit::Refused((_, result, _)) = a else { panic!("expected a refusal") };
+    result["content"][0]["text"].as_str().unwrap().to_string()
+}
+
+async fn audit(w: &W, resource: &str) -> Vec<(String, Option<String>)> {
+    sqlx::query_as("SELECT verdict, via FROM authz_audit WHERE principal = $1 AND resource = $2 ORDER BY id")
+        .bind(w.principal.0)
+        .bind(resource)
+        .fetch_all(&w.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn both_resources_are_authorized_with_via_and_the_run_records_the_starter() {
+    let w = world(&ALL).await;
+    let CapabilityAdmit::Admitted(adm, _end) = admit(&w, go()).await else { panic!("admitted") };
+    assert_eq!(audit(&w, "tool:kubeclaw/run_agent").await, vec![("allow".to_string(), Some(VIA.to_string()))]);
+    assert_eq!(audit(&w, "agent:general").await, vec![("allow".to_string(), Some(VIA.to_string()))]);
+    assert!(audit(&w, "tool:kubeclaw/read_attachment").await.is_empty(), "no attachments, no read check");
+    let (by, via, mode, tool_use): (String, Option<String>, String, String) =
+        sqlx::query_as("SELECT started_by, started_via, mode, parent_tool_use_id FROM agent_run WHERE id = $1").bind(adm.run_id).fetch_one(&w.pool).await.unwrap();
+    assert_eq!((by.as_str(), via.as_deref(), mode.as_str(), tool_use.as_str()), ("capability", Some(VIA), "foreground", ""));
+}
+
+#[tokio::test]
+async fn a_denied_delegation_refuses_with_the_model_text_and_spends_nothing() {
+    let w = world(&["agent:general"]).await;
+    let a = admit(&w, go()).await;
+    assert_eq!(refused_text(&a), PROFILE_NOT_AVAILABLE);
+    assert_eq!(audit(&w, "tool:kubeclaw/run_agent").await, vec![("deny".to_string(), Some(VIA.to_string()))]);
+    assert!(audit(&w, "agent:general").await.is_empty(), "the profile is not even asked after a denied delegation");
+    assert_nothing_spent(&w).await;
+}
+
+#[tokio::test]
+async fn a_denied_profile_refuses_with_the_model_text_and_spends_nothing() {
+    let w = world(&["tool:kubeclaw/run_agent"]).await;
+    let a = admit(&w, go()).await;
+    assert_eq!(refused_text(&a), PROFILE_NOT_AVAILABLE);
+    assert_eq!(audit(&w, "agent:general").await, vec![("deny".to_string(), Some(VIA.to_string()))]);
+    assert_nothing_spent(&w).await;
+}
+
+#[tokio::test]
+async fn attachments_without_the_read_grant_are_refused_and_with_it_are_resolved() {
+    let w = world(&ALL).await;
+    let args = json!({"profile": "general", "task": "go", "attachments": ["att_aaaaaaaaaaaa"]});
+    let a = admit(&w, args.clone()).await;
+    assert_eq!(refused_text(&a), ATTACHMENT_NOT_AVAILABLE);
+    assert_eq!(audit(&w, "tool:kubeclaw/read_attachment").await, vec![("deny".to_string(), Some(VIA.to_string()))]);
+    assert_nothing_spent(&w).await;
+    // Twin: with the grant the check passes (audited allow with via) and the refusal now comes from the unknown handle; still nothing spent.
+    let w = world(&["tool:kubeclaw/run_agent", "agent:general", "tool:kubeclaw/read_attachment"]).await;
+    let a = admit(&w, args).await;
+    assert_eq!(refused_text(&a), ATTACHMENT_NOT_AVAILABLE);
+    assert_eq!(audit(&w, "tool:kubeclaw/read_attachment").await, vec![("allow".to_string(), Some(VIA.to_string()))]);
+    assert_nothing_spent(&w).await;
+}
+
+#[tokio::test]
+async fn a_second_run_hits_the_per_turn_limit_and_an_ended_turn_spends_nothing() {
+    let w = world(&ALL).await;
+    let CapabilityAdmit::Admitted(_adm, end) = admit(&w, go()).await else { panic!("admitted") };
+    assert_eq!(refused_text(&admit(&w, go()).await), agent::TURN_LIMIT_REACHED, "max_per_turn = 1");
+    // The end signal fires when the turn is deregistered.
+    let mut end = end;
+    drop(w._live);
+    assert!(end.changed().await.is_err());
+    let again = agent::admit_for_capability(&w.deps, &w.ctx, &[], VIA, &go()).await.unwrap();
+    assert!(matches!(again, CapabilityAdmit::TurnEnded), "a turn that ended is not a limit refusal");
+}

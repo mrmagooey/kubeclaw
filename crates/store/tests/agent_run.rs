@@ -363,3 +363,21 @@ async fn started_by_capability_round_trips_and_the_check_refuses_others() {
     let bad = sqlx::query("UPDATE agent_run SET started_by = 'robot' WHERE id = $1").bind(id).execute(&w.pool).await;
     assert!(bad.is_err(), "the CHECK refuses other values");
 }
+
+#[tokio::test]
+async fn started_via_must_match_started_by() {
+    let w = world().await;
+    let mut run = new_run(&w, RunStatus::Running, None);
+    run.started_by = StartedBy::Capability;
+    run.started_via = None;
+    assert!(agent_run::insert(&w.pool, &run).await.is_err(), "capability without a via is refused");
+    let mut run = new_run(&w, RunStatus::Running, None);
+    run.started_via = Some("capability:echo".into());
+    assert!(agent_run::insert(&w.pool, &run).await.is_err(), "a model run with a via is refused");
+    // Positive control: the consistent pairs insert.
+    let mut ok = new_run(&w, RunStatus::Running, None);
+    ok.started_by = StartedBy::Capability;
+    ok.started_via = Some("capability:echo".into());
+    agent_run::insert(&w.pool, &ok).await.unwrap();
+    agent_run::insert(&w.pool, &new_run(&w, RunStatus::Running, None)).await.unwrap();
+}

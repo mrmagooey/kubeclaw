@@ -381,6 +381,17 @@ pub async fn authorize_agent(policy: &dyn PolicyEngine, ctx: &TurnContext, profi
     authorize_resource(policy, ctx.principal, &ctx.channel_instance, format!("agent:{profile}"), None, ctx.agent_run()).await
 }
 
+/// `authorize_tool` for a call made by a capability on the turn's behalf: the same check, with `via` (`capability:<name>`) set on the
+/// request and its audit row (docs/specs/2026-11-23-v2-gateway-agent-runs.md G3).
+pub async fn authorize_tool_via(policy: &dyn PolicyEngine, ctx: &TurnContext, tool_name: &str, via: &str) -> anyhow::Result<bool> {
+    authorize_resource_via(policy, ctx.principal, &ctx.channel_instance, format!("tool:{tool_name}"), None, ctx.agent_run(), Some(via)).await
+}
+
+/// `authorize_agent` with `via` set (see `authorize_tool_via`).
+pub async fn authorize_agent_via(policy: &dyn PolicyEngine, ctx: &TurnContext, profile: &str, via: &str) -> anyhow::Result<bool> {
+    authorize_resource_via(policy, ctx.principal, &ctx.channel_instance, format!("agent:{profile}"), None, ctx.agent_run(), Some(via)).await
+}
+
 /// D0 (docs/specs/2026-10-02-v2-capability-composition.md §5, arch §5.4):
 /// the invoking principal must hold `credential:<id>` (and the channel
 /// ceiling must permit it) for EVERY credential a tool manifest declares,
@@ -411,13 +422,25 @@ async fn authorize_resource(
     rationale: Option<&str>,
     agent_run: Option<uuid::Uuid>,
 ) -> anyhow::Result<bool> {
+    authorize_resource_via(policy, principal, channel_instance, resource, rationale, agent_run, None).await
+}
+
+async fn authorize_resource_via(
+    policy: &dyn PolicyEngine,
+    principal: kubeclaw_store::PrincipalId,
+    channel_instance: &str,
+    resource: String,
+    rationale: Option<&str>,
+    agent_run: Option<uuid::Uuid>,
+    via: Option<&str>,
+) -> anyhow::Result<bool> {
     let decision = policy
         .authorize(&AuthzRequest {
             principal,
             verb: Verb::Invoke,
             resource: ResourceRef(resource),
             channel: Some(ChannelInstanceId(channel_instance.to_string())),
-            via: None,
+            via: via.map(str::to_string),
             rationale: rationale.map(str::to_string),
             // Lineage only (Q20): the run an inner call belongs to, `None` outside a subagent run.
             agent_run,

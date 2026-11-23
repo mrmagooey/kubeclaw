@@ -15,7 +15,8 @@ mod run;
 pub(crate) use run::{finish_preview, inner_context, result_block, run, SharedCounts};
 pub use run::{RunOutcome, FINAL_REPORT_LINE, SYSTEM_PREFIX};
 
-use super::tools::{authorize_agent, authorize_tool, AgentToolMode, ToolSource, VisibleTool};
+use super::tools::{authorize_agent, authorize_agent_via, authorize_tool, authorize_tool_via, AgentToolMode, ToolSource, VisibleTool};
+use super::live::SlotResult;
 use super::{failure, metrics, PreDispatchRefusal, TurnContext, TurnDeps};
 use crate::jobs::JobRunner;
 use crate::quota::{self, QuotaDecision, QuotaKind};
@@ -332,13 +333,7 @@ fn not_available() -> PreDispatchRefusal {
     refusal(metrics::RefusalKind::Policy, PROFILE_NOT_AVAILABLE, failure::FailureCode::NotPermitted)
 }
 
-/// A profile name worth looking up: the capability-name rules (`^[a-z0-9]+(_[a-z0-9]+)*$`, at most 61). Anything else cannot be a
-/// profile, and is refused as not available without an audit row for a resource that is not a name.
-fn plausible_profile_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 61
-        && name.split('_').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
-}
+use crate::admin::validation::valid_agent_profile_name as plausible_profile_name;
 
 /// The run's copy of a handle's summary. The name is untrusted user text that reaches the subagent's prompt, so it is sanitised ONCE
 /// here with the platform's attachment-name sanitiser (controls, bidi and other format characters stripped, basename only, NFC, at most
@@ -412,6 +407,41 @@ fn parse_args(mode: AgentToolMode, arguments: &Value) -> Result<Args, PreDispatc
     Ok(Args { profile: profile.to_string(), task: task.to_string(), deadline_seconds, attachments })
 }
 
+/// Who is asking for the run. The checks and their order are shared (`admit_core`); what differs is how the caller is authorized.
+#[derive(Clone, Copy)]
+pub enum AdmitOrigin<'a> {
+    /// The model's own `run_agent` / `start_agent` call: `tool:kubeclaw/run_agent` was authorized BEFORE admission (`admit_tool_call_steps`),
+    /// the mode is the tool's, and every authorization here is a plain one.
+    Model { tool: &'a VisibleTool },
+    /// A capability calling `POST /v1/agent-runs` on the turn's behalf (docs/specs/2026-11-23-v2-gateway-agent-runs.md G3, G4): foreground
+    /// only, no chain check, and `tool:kubeclaw/run_agent`, `agent:<profile>` and (with attachments) `tool:kubeclaw/read_attachment` are
+    /// authorized here with `via` (`capability:<name>`) on the request.
+    Capability { via: &'a str },
+}
+
+/// A refusal of the shared core. `TurnEnded` is the capability origin's "the turn is not live" (nothing spent); the model origin maps it to
+/// the per-turn limit text, exactly as before.
+enum CoreRefusal {
+    Refused(PreDispatchRefusal),
+    TurnEnded,
+}
+
+impl From<PreDispatchRefusal> for CoreRefusal {
+    fn from(r: PreDispatchRefusal) -> Self {
+        CoreRefusal::Refused(r)
+    }
+}
+
+/// The result of `admit_for_capability`.
+pub enum CapabilityAdmit {
+    /// Admitted; the `running` row is open (owned by the admission's guard). `end`: `changed()` returns `Err` when the turn ends.
+    Admitted(Box<AgentAdmission>, tokio::sync::watch::Receiver<()>),
+    /// A refusal with the model path's fixed text; nothing was spent unless it came from the quota check (as on the model path).
+    Refused(PreDispatchRefusal),
+    /// The turn is not live: nothing was spent.
+    TurnEnded,
+}
+
 /// Admits one `run_agent` / `start_agent` call (after `admit_tool_call`'s re-authorization and before the argument guards).
 /// `Ok(Err(refusal))` is a refusal the model sees. Order: arguments, profile authorization (`agent:<name>`, audited, with the run
 /// lineage of `ctx`), profile mode and model, the chain-depth limit (`start_agent` only), the per-turn cap, the `agent_run` quota, then the effective tool set and, for a
@@ -424,46 +454,110 @@ pub async fn admit(
     tool_use_id: &str,
     arguments: &Value,
 ) -> anyhow::Result<Result<AgentAdmission, PreDispatchRefusal>> {
-    let ToolSource::Agent { mode } = &tool.source else {
-        anyhow::bail!("agent::admit was handed the non-agent tool {}", tool.name);
+    Ok(match admit_core(deps, ctx, visible, AdmitOrigin::Model { tool }, tool_use_id, arguments).await? {
+        Ok((admission, _end)) => Ok(admission),
+        Err(CoreRefusal::Refused(r)) => Err(r),
+        // The model path's slot refusal covers a turn that is not live too (`consume_agent_slot` is false for both).
+        Err(CoreRefusal::TurnEnded) => Err(turn_limit_reached()),
+    })
+}
+
+/// The capability origin of the admission core: foreground, with `via` on every authorization (see `AdmitOrigin::Capability`). `arguments`
+/// is `{profile, task, attachments?}`, parsed exactly like `run_agent`'s. The caller (the gateway) has already checked `uses.agents` and
+/// `uses.attachments`, and builds `visible` for the turn's principal.
+pub async fn admit_for_capability(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    visible: &[VisibleTool],
+    via: &str,
+    arguments: &Value,
+) -> anyhow::Result<CapabilityAdmit> {
+    Ok(match admit_core(deps, ctx, visible, AdmitOrigin::Capability { via }, "", arguments).await? {
+        Ok((admission, end)) => match end {
+            Some(end) => CapabilityAdmit::Admitted(Box::new(admission), end),
+            None => anyhow::bail!("the capability origin took a slot without a subscription"),
+        },
+        Err(CoreRefusal::Refused(r)) => CapabilityAdmit::Refused(r),
+        Err(CoreRefusal::TurnEnded) => CapabilityAdmit::TurnEnded,
+    })
+}
+
+fn turn_limit_reached() -> PreDispatchRefusal {
+    refusal(metrics::RefusalKind::Platform, TURN_LIMIT_REACHED, failure::FailureCode::QuotaExceeded)
+}
+
+type CoreAdmission = (AgentAdmission, Option<tokio::sync::watch::Receiver<()>>);
+
+async fn admit_core(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    visible: &[VisibleTool],
+    origin: AdmitOrigin<'_>,
+    tool_use_id: &str,
+    arguments: &Value,
+) -> anyhow::Result<Result<CoreAdmission, CoreRefusal>> {
+    let (mode, via) = match origin {
+        AdmitOrigin::Model { tool } => {
+            let ToolSource::Agent { mode } = &tool.source else {
+                anyhow::bail!("agent::admit was handed the non-agent tool {}", tool.name);
+            };
+            (*mode, None)
+        }
+        AdmitOrigin::Capability { via } => (AgentToolMode::Foreground, Some(via)),
     };
-    let mode = *mode;
     let args = match parse_args(mode, arguments) {
         Ok(a) => a,
-        Err(r) => return Ok(Err(r)),
+        Err(r) => return Ok(Err(r.into())),
     };
     if !plausible_profile_name(&args.profile) {
-        return Ok(Err(not_available()));
+        return Ok(Err(not_available().into()));
     }
-    // Authorize BEFORE reading the profile: an unknown name and a forbidden one are the same audited deny.
-    if !authorize_agent(deps.policy.as_ref(), ctx, &args.profile).await? {
-        return Ok(Err(not_available()));
+    // Authorize BEFORE reading the profile: an unknown name and a forbidden one are the same audited deny. The capability origin also
+    // authorizes the delegation itself (`tool:kubeclaw/run_agent`, which the model path checked before admission), first.
+    if let Some(via) = via {
+        if !authorize_tool_via(deps.policy.as_ref(), ctx, RUN_AGENT_TOOL, via).await? {
+            return Ok(Err(not_available().into()));
+        }
+    }
+    let agent_ok = match via {
+        None => authorize_agent(deps.policy.as_ref(), ctx, &args.profile).await?,
+        Some(via) => authorize_agent_via(deps.policy.as_ref(), ctx, &args.profile, via).await?,
+    };
+    if !agent_ok {
+        return Ok(Err(not_available().into()));
     }
     let Some(profile) = agent_profile::get(&deps.pool, &args.profile).await? else {
-        return Ok(Err(not_available()));
+        return Ok(Err(not_available().into()));
     };
     let mode_ok = match mode {
         AgentToolMode::Foreground => profile.modes.allows_foreground(),
         AgentToolMode::Background => profile.modes.allows_background(),
     };
     if !mode_ok {
-        return Ok(Err(not_available()));
+        return Ok(Err(not_available().into()));
     }
     let limits = deps.turn_control.agent_run_limits();
     if !model_allowed(&profile, &deps.model, &limits.allowed_models) {
         tracing::warn!(profile = %profile.name, model = ?profile.model, "agent profile names a model that is no longer allowed: run refused");
-        return Ok(Err(not_available()));
+        return Ok(Err(not_available().into()));
     }
     // D1: a `start_agent` from a turn deeper than the limit is refused BEFORE anything is consumed (a refused chain spends no slot
-    // and no quota). `>` so that a limit of 0 refuses every follow-up and allows inbound turns (depth 0). `run_agent` never chains.
+    // and no quota). `>` so that a limit of 0 refuses every follow-up and allows inbound turns (depth 0). `run_agent` never chains,
+    // and the capability origin is always foreground.
     if mode == AgentToolMode::Background && deps.live_turns.chain_depth(&ctx.turn_id.0) > limits.max_chain_depth {
-        return Ok(Err(refusal(metrics::RefusalKind::Platform, CHAIN_LIMIT_REACHED, failure::FailureCode::QuotaExceeded)));
+        return Ok(Err(refusal(metrics::RefusalKind::Platform, CHAIN_LIMIT_REACHED, failure::FailureCode::QuotaExceeded).into()));
     }
     // Passing attachments needs the grant that reading them needs (`invoke tool:kubeclaw/read_attachment`), for the CURRENT principal and
     // channel ceiling: otherwise an older handle would let a principal without that grant have the run's model read the bytes. A deny is the
-    // same fixed refusal as an unknown handle and spends nothing; `authorize_tool` audits the decision.
-    if !args.attachments.is_empty() && !authorize_tool(deps.policy.as_ref(), ctx, super::attachment_tools::READ_ATTACHMENT_TOOL, None).await? {
-        return Ok(Err(refusal(metrics::RefusalKind::Platform, ATTACHMENT_NOT_AVAILABLE, failure::FailureCode::InvalidCall)));
+    // same fixed refusal as an unknown handle and spends nothing; the authorization is audited (with `via` for the capability origin).
+    if !args.attachments.is_empty() {
+        let read_ok = match via {
+            None => authorize_tool(deps.policy.as_ref(), ctx, super::attachment_tools::READ_ATTACHMENT_TOOL, None).await?,
+            Some(via) => authorize_tool_via(deps.policy.as_ref(), ctx, super::attachment_tools::READ_ATTACHMENT_TOOL, via).await?,
+        };
+        if !read_ok {
+            return Ok(Err(refusal(metrics::RefusalKind::Platform, ATTACHMENT_NOT_AVAILABLE, failure::FailureCode::InvalidCall).into()));
+        }
     }
     // A1: resolve each handle in THIS turn's conversation (never one from the arguments), after the chain check and before anything is
     // consumed. Unknown, malformed-for-this-conversation and foreign handles are one fixed refusal that does not echo the handle.
@@ -472,16 +566,19 @@ pub async fn admit(
         match attachment_handle::resolve_summary(&deps.pool, ctx.conversation, handle).await {
             Ok(summary) => attachments.push(run_attachment(&summary)),
             Err(ResolveError::NotFound | ResolveError::Ambiguous) => {
-                return Ok(Err(refusal(metrics::RefusalKind::Platform, ATTACHMENT_NOT_AVAILABLE, failure::FailureCode::InvalidCall)));
+                return Ok(Err(refusal(metrics::RefusalKind::Platform, ATTACHMENT_NOT_AVAILABLE, failure::FailureCode::InvalidCall).into()));
             }
             Err(ResolveError::Db(error)) => return Err(error),
         }
     }
     // The per-turn slot (and the quota below) is spent BEFORE the argument guards run, like `tool_invocation` in `admit_tool_call`
-    // (D15): a guard that then refuses the call has still been charged, and the row it opened is closed by `abandon`.
-    if !deps.live_turns.consume_agent_slot(&ctx.turn_id.0, limits.max_per_turn) {
-        return Ok(Err(refusal(metrics::RefusalKind::Platform, TURN_LIMIT_REACHED, failure::FailureCode::QuotaExceeded)));
-    }
+    // (D15): a guard that then refuses the call has still been charged, and the row it opened is closed by `abandon`. The slot and the
+    // turn's end signal are taken in ONE locked step: a turn that has ended spends nothing.
+    let end = match deps.live_turns.consume_agent_slot_and_subscribe(&ctx.turn_id.0, limits.max_per_turn) {
+        SlotResult::Taken(rx) => Some(rx),
+        SlotResult::Full => return Ok(Err(turn_limit_reached().into())),
+        SlotResult::Ended => return Ok(Err(CoreRefusal::TurnEnded)),
+    };
     match quota::check_and_consume(&deps.pool, &ctx.principal, Some(&ctx.channel_instance), QuotaKind::AgentRun).await? {
         QuotaDecision::Allow => {}
         QuotaDecision::Exceeded { retry_after_secs } => {
@@ -489,14 +586,16 @@ pub async fn admit(
                 metrics::RefusalKind::Platform,
                 &format!("quota exceeded for agent_run; retry after {retry_after_secs}s"),
                 failure::FailureCode::QuotaExceeded,
-            )));
+            )
+            .into()));
         }
         QuotaDecision::AnonymousDenied => {
             return Ok(Err(refusal(
                 metrics::RefusalKind::Platform,
                 quota::ANONYMOUS_DENIED_MESSAGE,
                 failure::FailureCode::QuotaExceeded,
-            )));
+            )
+            .into()));
         }
     }
     let effective = effective_tools(visible, deps.jobs.as_ref(), &profile);
@@ -512,8 +611,8 @@ pub async fn admit(
             &deps.pool,
             &NewRun {
                 chain_depth: deps.live_turns.chain_depth(&ctx.turn_id.0),
-                started_by: StartedBy::Model,
-                started_via: None,
+                started_by: if via.is_some() { StartedBy::Capability } else { StartedBy::Model },
+                started_via: via.map(str::to_string),
                 id: Some(run_id),
                 profile: profile.name.clone(),
                 mode: "foreground".to_string(),
@@ -536,7 +635,7 @@ pub async fn admit(
         .await?;
         guard = Some(RunRowGuard::new(&deps.pool, run_id, &profile.name, "foreground"));
     }
-    Ok(Ok(AgentAdmission { run_id, profile, effective, task: args.task, tool_use_id: tool_use_id.to_string(), deadline, guard, attachments }))
+    Ok(Ok((AgentAdmission { run_id, profile, effective, task: args.task, tool_use_id: tool_use_id.to_string(), deadline, guard, attachments }, end)))
 }
 
 /// The profile as stored on the run row (Q21).

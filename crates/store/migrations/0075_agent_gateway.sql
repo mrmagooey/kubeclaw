@@ -2,3 +2,4 @@
 -- call (every existing row); `capability` = a capability through POST /v1/agent-runs, with `started_via` = 'capability:<name>'.
 ALTER TABLE agent_run ADD COLUMN started_by TEXT NOT NULL DEFAULT 'model' CHECK (started_by IN ('model', 'capability'));
 ALTER TABLE agent_run ADD COLUMN started_via TEXT NULL;
+ALTER TABLE agent_run ADD CONSTRAINT agent_run_started_via_consistent CHECK ((started_by = 'capability') = (started_via IS NOT NULL));

@@ -99,8 +99,9 @@ pub fn uses_name_errors(own_name: &str, uses: &Uses) -> Vec<String> {
     errs
 }
 
-/// An agent profile name: the `agent_profile.name` CHECK (`^[a-z0-9]+(_[a-z0-9]+)*$`, at most 61).
-pub fn valid_agent_profile_name(name: &str) -> bool {
+/// An agent profile name: the `agent_profile.name` CHECK (`^[a-z0-9]+(_[a-z0-9]+)*$`, at most 61). Also the turn's admission gate: a name that
+/// fails it cannot be a profile and is refused as not available without an audit row for a resource that is not a name.
+pub(crate) fn valid_agent_profile_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 61
         && name.split('_').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
