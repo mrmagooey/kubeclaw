@@ -1213,11 +1213,14 @@ async fn cancelled_parent_turn_delivers_no_run_file() {
         () = tokio::time::timeout(Duration::from_secs(30), w.jobs.wait_for_received("http_get", 1)).map(|r| r.expect("the run never reached its tool")) => {}
     }
     let run = the_run(&w.pool).await.id;
+    assert_eq!(w.jobs.received_for("gen").len(), 1, "the run produced its file before the cancel");
     eventually("the dropped run's row is cancelled", || async { status_of(&w.pool, run).await == "cancelled" }).await;
     assert!(
         w.sink.ends().iter().all(|e| e.rich.attachments.is_empty()),
         "the user received no file from a cancelled turn"
     );
+    let bound: i64 = sqlx::query_scalar("SELECT count(*) FROM message_attachment").fetch_one(&w.pool).await.unwrap();
+    assert_eq!(bound, 0, "no file was stored for the user");
 }
 
 #[tokio::test]
