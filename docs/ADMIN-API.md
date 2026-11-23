@@ -781,8 +781,9 @@ Example, `GET /v1/approvals/:id` for a pending approval (`id` is a UUID, timesta
  "arguments": {"path": "/data/old.csv"}}
 ```
 
-`source.kind` is `registry` (a registry tool) or `capability` (with `capability` naming it; `tool` is then
-`<capability>__<tool>`). Each `reasons[].kind` is `requires_approval` (the tool's registry flag), `egress_profile`,
+`source.kind` is `registry` (a registry tool), `capability` (with `capability` naming it; `tool` is then
+`<capability>__<tool>`) or `agent` (a `kubeclaw/run_agent` or `kubeclaw/start_agent` call that a guard asked on; `profile`
+names the admitted agent profile). The kind is an open string, so clients render an unknown one generically. Each `reasons[].kind` is `requires_approval` (the tool's registry flag), `egress_profile`,
 `approval_tools` (the capability's list) or `guard_ask` (a `kubeclaw.on_tool_call` guard asked; `guard` names it and
 `message` is its sanitised reason). `rewritten_by` names the guard that rewrote the arguments, else null.
 

@@ -775,6 +775,8 @@ async fn approval_gate(
     // The model's sanitized stated reason (UNTRUSTED, display and audit only). It is not part of `canon`, the digest, the
     // size ceiling or the `ApprovalKey`, and no decision reads it.
     rationale: Option<&str>,
+    // The admitted profile's name for an Agent call (from the AgentAdmission, never the raw arguments).
+    agent_profile: Option<&str>,
 ) -> Option<(failure::FailureCode, serde_json::Value)> {
     use approval::Refusal;
     let canon = approval::canonical_args(arguments);
@@ -848,7 +850,7 @@ async fn approval_gate(
         state: approval::ApprovalState::Pending,
         resolution: None,
         tool: name.to_string(),
-        source: approval::approval_source(source),
+        source: approval::approval_source(source, agent_profile),
         reasons: approval::approval_reasons(source, profile_requires_approval, &asked),
         rewritten_by: rewritten_by.map(str::to_string),
         arguments_sha256: approval::arguments_sha256(&canon),
@@ -1446,7 +1448,7 @@ async fn admit_tool_call_steps<'a>(
     let statically_gated = approval::gated_with(&tool.source, profile_requires_approval);
     if statically_gated || !asked_by.is_empty() {
         if let Some((code, blocked)) =
-            approval_gate(deps, ctx, name, &arguments, approvals, rewritten_by.as_deref(), &asked_by, statically_gated, &tool.source, profile_requires_approval, rationale).await
+            approval_gate(deps, ctx, name, &arguments, approvals, rewritten_by.as_deref(), &asked_by, statically_gated, &tool.source, profile_requires_approval, rationale, admission_slot.as_ref().map(|a| a.profile.name.as_str())).await
         {
             return Ok(Err((metrics::RefusalKind::Policy, blocked, code)));
         }

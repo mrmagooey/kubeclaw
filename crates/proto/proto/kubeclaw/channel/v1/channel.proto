@@ -340,7 +340,8 @@ message Approval {
   // Empty while pending; else channel, api, admin, timeout, turn_cancelled, record_failed or coordinator_restart.
   string resolution = 3;
   string tool = 4;
-  // JSON object: {"kind": "registry"|"capability", "capability"?: string}.
+  // JSON object: {"kind": "registry"|"capability"|"agent", "capability"?: string, "profile"?: string}. The kind is an open
+  // string; "agent" (the run_agent / start_agent call) carries the admitted profile name in "profile", when known.
   string source_json = 5;
   // JSON array of {"kind", "guard"?, "message"?}.
   string reasons_json = 6;
