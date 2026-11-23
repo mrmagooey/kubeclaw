@@ -381,3 +381,18 @@ async fn started_via_must_match_started_by() {
     agent_run::insert(&w.pool, &ok).await.unwrap();
     agent_run::insert(&w.pool, &new_run(&w, RunStatus::Running, None)).await.unwrap();
 }
+
+#[tokio::test]
+async fn started_via_must_carry_the_capability_prefix_and_a_name() {
+    let w = world().await;
+    for bad in ["echo", "capability:", "Capability:echo", "tool:echo", ""] {
+        let mut run = new_run(&w, RunStatus::Running, None);
+        run.started_by = StartedBy::Capability;
+        run.started_via = Some(bad.into());
+        assert!(agent_run::insert(&w.pool, &run).await.is_err(), "{bad:?} is refused");
+    }
+    let mut ok = new_run(&w, RunStatus::Running, None);
+    ok.started_by = StartedBy::Capability;
+    ok.started_via = Some("capability:echo".into());
+    agent_run::insert(&w.pool, &ok).await.unwrap();
+}

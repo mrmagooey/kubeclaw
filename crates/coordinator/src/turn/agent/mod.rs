@@ -333,7 +333,7 @@ fn not_available() -> PreDispatchRefusal {
     refusal(metrics::RefusalKind::Policy, PROFILE_NOT_AVAILABLE, failure::FailureCode::NotPermitted)
 }
 
-use crate::admin::validation::valid_agent_profile_name as plausible_profile_name;
+use crate::agent_names::{valid_agent_profile_name, valid_capability_name};
 
 /// The run's copy of a handle's summary. The name is untrusted user text that reaches the subagent's prompt, so it is sanitised ONCE
 /// here with the platform's attachment-name sanitiser (controls, bidi and other format characters stripped, basename only, NFC, at most
@@ -472,11 +472,16 @@ pub async fn admit_for_capability(
     via: &str,
     arguments: &Value,
 ) -> anyhow::Result<CapabilityAdmit> {
+    // `via` is the caller's own constant (`capability:<name>`), stored on the run row and every audit row: a malformed one is a programming
+    // error, refused before anything is audited or written.
+    match via.strip_prefix("capability:") {
+        Some(name) if valid_capability_name(name) => {}
+        _ => anyhow::bail!("admit_for_capability was handed a malformed via {via:?}; expected capability:<name>"),
+    }
+    // The authorization rows (`tool:kubeclaw/run_agent`, `agent:<profile>`) are written inside the core BEFORE the liveness check, so a turn
+    // that has already ended still produces them and then returns `TurnEnded` (nothing spent).
     Ok(match admit_core(deps, ctx, visible, AdmitOrigin::Capability { via }, "", arguments).await? {
-        Ok((admission, end)) => match end {
-            Some(end) => CapabilityAdmit::Admitted(Box::new(admission), end),
-            None => anyhow::bail!("the capability origin took a slot without a subscription"),
-        },
+        Ok((admission, end)) => CapabilityAdmit::Admitted(Box::new(admission), end),
         Err(CoreRefusal::Refused(r)) => CapabilityAdmit::Refused(r),
         Err(CoreRefusal::TurnEnded) => CapabilityAdmit::TurnEnded,
     })
@@ -486,7 +491,7 @@ fn turn_limit_reached() -> PreDispatchRefusal {
     refusal(metrics::RefusalKind::Platform, TURN_LIMIT_REACHED, failure::FailureCode::QuotaExceeded)
 }
 
-type CoreAdmission = (AgentAdmission, Option<tokio::sync::watch::Receiver<()>>);
+type CoreAdmission = (AgentAdmission, tokio::sync::watch::Receiver<()>);
 
 async fn admit_core(
     deps: &TurnDeps,
@@ -509,20 +514,17 @@ async fn admit_core(
         Ok(a) => a,
         Err(r) => return Ok(Err(r.into())),
     };
-    if !plausible_profile_name(&args.profile) {
+    if !valid_agent_profile_name(&args.profile) {
         return Ok(Err(not_available().into()));
     }
     // Authorize BEFORE reading the profile: an unknown name and a forbidden one are the same audited deny. The capability origin also
     // authorizes the delegation itself (`tool:kubeclaw/run_agent`, which the model path checked before admission), first.
     if let Some(via) = via {
-        if !authorize_tool_via(deps.policy.as_ref(), ctx, RUN_AGENT_TOOL, via).await? {
+        if !authorize_tool_via(deps.policy.as_ref(), ctx, RUN_AGENT_TOOL, None, Some(via)).await? {
             return Ok(Err(not_available().into()));
         }
     }
-    let agent_ok = match via {
-        None => authorize_agent(deps.policy.as_ref(), ctx, &args.profile).await?,
-        Some(via) => authorize_agent_via(deps.policy.as_ref(), ctx, &args.profile, via).await?,
-    };
+    let agent_ok = authorize_agent_via(deps.policy.as_ref(), ctx, &args.profile, via).await?;
     if !agent_ok {
         return Ok(Err(not_available().into()));
     }
@@ -551,10 +553,7 @@ async fn admit_core(
     // channel ceiling: otherwise an older handle would let a principal without that grant have the run's model read the bytes. A deny is the
     // same fixed refusal as an unknown handle and spends nothing; the authorization is audited (with `via` for the capability origin).
     if !args.attachments.is_empty() {
-        let read_ok = match via {
-            None => authorize_tool(deps.policy.as_ref(), ctx, super::attachment_tools::READ_ATTACHMENT_TOOL, None).await?,
-            Some(via) => authorize_tool_via(deps.policy.as_ref(), ctx, super::attachment_tools::READ_ATTACHMENT_TOOL, via).await?,
-        };
+        let read_ok = authorize_tool_via(deps.policy.as_ref(), ctx, super::attachment_tools::READ_ATTACHMENT_TOOL, None, via).await?;
         if !read_ok {
             return Ok(Err(refusal(metrics::RefusalKind::Platform, ATTACHMENT_NOT_AVAILABLE, failure::FailureCode::InvalidCall).into()));
         }
@@ -575,7 +574,7 @@ async fn admit_core(
     // (D15): a guard that then refuses the call has still been charged, and the row it opened is closed by `abandon`. The slot and the
     // turn's end signal are taken in ONE locked step: a turn that has ended spends nothing.
     let end = match deps.live_turns.consume_agent_slot_and_subscribe(&ctx.turn_id.0, limits.max_per_turn) {
-        SlotResult::Taken(rx) => Some(rx),
+        SlotResult::Taken(rx) => rx,
         SlotResult::Full => return Ok(Err(turn_limit_reached().into())),
         SlotResult::Ended => return Ok(Err(CoreRefusal::TurnEnded)),
     };
@@ -1067,10 +1066,10 @@ mod tests {
     #[test]
     fn profile_name_plausibility_follows_the_capability_name_rules() {
         for ok in ["general", "a1", "research_agent", "x_1_y"] {
-            assert!(plausible_profile_name(ok), "{ok}");
+            assert!(valid_agent_profile_name(ok), "{ok}");
         }
         for bad in ["", "_a", "a_", "a__b", "A", "a-b", "a b", "a/b", &"a".repeat(62)] {
-            assert!(!plausible_profile_name(bad), "{bad:?}");
+            assert!(!valid_agent_profile_name(bad), "{bad:?}");
         }
     }
 

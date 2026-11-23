@@ -139,3 +139,33 @@ async fn a_second_run_hits_the_per_turn_limit_and_an_ended_turn_spends_nothing()
     let again = agent::admit_for_capability(&w.deps, &w.ctx, &[], VIA, &go()).await.unwrap();
     assert!(matches!(again, CapabilityAdmit::TurnEnded), "a turn that ended is not a limit refusal");
 }
+
+async fn audit_count(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM authz_audit").fetch_one(pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_malformed_via_is_an_internal_error_and_writes_nothing() {
+    let w = world(&ALL).await;
+    for bad in ["echo", "capability:", "capability:Echo", "capability:a__b", "tool:echo", ""] {
+        let r = agent::admit_for_capability(&w.deps, &w.ctx, &[], bad, &go()).await;
+        assert!(r.is_err(), "{bad:?} is refused");
+        assert_eq!(audit_count(&w.pool).await, 0, "no audit rows for {bad:?}");
+        assert_eq!(run_count(&w.pool).await, 0, "no run row for {bad:?}");
+    }
+    assert_nothing_spent(&w).await;
+    // Twin: a well-formed via admits.
+    let w = world(&ALL).await;
+    assert!(matches!(admit(&w, go()).await, CapabilityAdmit::Admitted(..)));
+}
+
+#[tokio::test]
+async fn a_turn_that_was_never_registered_returns_turn_ended_after_the_audit_rows_and_consumes_nothing() {
+    let w = world(&ALL).await;
+    let ctx = turn_ctx(&w.pool, w.principal, CHAN, "thread-2").await; // a turn that was never registered with `live_turns`
+    let a = agent::admit_for_capability(&w.deps, &ctx, &[], VIA, &go()).await.unwrap();
+    assert!(matches!(a, CapabilityAdmit::TurnEnded));
+    assert_eq!(audit(&w, "tool:kubeclaw/run_agent").await.len(), 1, "authorization rows are written before the liveness check");
+    assert_eq!(audit(&w, "agent:general").await.len(), 1);
+    assert_nothing_spent(&w).await;
+}

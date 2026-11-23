@@ -127,13 +127,7 @@ impl LiveTurns {
     /// Takes one subagent slot of the turn (`run_agent` and `start_agent` share it). `true` while fewer than `max` have been
     /// taken; a refused attempt does not count, so the counter never exceeds `max`. An unknown (not live) turn is `false`.
     pub fn consume_agent_slot(&self, turn_id: &str, max: u32) -> bool {
-        match self.lock().get_mut(turn_id) {
-            Some(c) if c.agents < max => {
-                c.agents += 1;
-                true
-            }
-            _ => false,
-        }
+        matches!(self.consume_agent_slot_and_subscribe(turn_id, max), SlotResult::Taken(_))
     }
 
     /// The turn's end signal (`None` when the turn is not live). `Receiver::changed()` returns `Err` when the turn's entry is removed (its

@@ -322,15 +322,7 @@ pub async fn authorize_tool(
     tool_name: &str,
     rationale: Option<&str>,
 ) -> anyhow::Result<bool> {
-    authorize_resource(
-        policy,
-        ctx.principal,
-        &ctx.channel_instance,
-        format!("tool:{tool_name}"),
-        rationale,
-        ctx.agent_run(),
-    )
-    .await
+    authorize_tool_via(policy, ctx, tool_name, rationale, None).await
 }
 
 /// Same check as `authorize_tool`, but scoped to the CAPABILITY as a whole (`capability:<name>`). Used by listing's
@@ -378,18 +370,24 @@ pub async fn authorize_capability_tool(
 /// `agent:<name>` for the subagent profile `name` (verb `invoke`), under the channel ceiling like every tool check. Audited like every
 /// decision, with `ctx.agent_run()` as lineage.
 pub async fn authorize_agent(policy: &dyn PolicyEngine, ctx: &TurnContext, profile: &str) -> anyhow::Result<bool> {
-    authorize_resource(policy, ctx.principal, &ctx.channel_instance, format!("agent:{profile}"), None, ctx.agent_run()).await
+    authorize_agent_via(policy, ctx, profile, None).await
 }
 
-/// `authorize_tool` for a call made by a capability on the turn's behalf: the same check, with `via` (`capability:<name>`) set on the
-/// request and its audit row (docs/specs/2026-11-23-v2-gateway-agent-runs.md G3).
-pub async fn authorize_tool_via(policy: &dyn PolicyEngine, ctx: &TurnContext, tool_name: &str, via: &str) -> anyhow::Result<bool> {
-    authorize_resource_via(policy, ctx.principal, &ctx.channel_instance, format!("tool:{tool_name}"), None, ctx.agent_run(), Some(via)).await
+/// `authorize_tool` with an optional `via` (`capability:<name>`) for a call made by a capability on the turn's behalf: set on the request
+/// and its audit row (docs/specs/2026-11-23-v2-gateway-agent-runs.md G3). `None` is exactly `authorize_tool`.
+pub async fn authorize_tool_via(
+    policy: &dyn PolicyEngine,
+    ctx: &TurnContext,
+    tool_name: &str,
+    rationale: Option<&str>,
+    via: Option<&str>,
+) -> anyhow::Result<bool> {
+    authorize_resource_via(policy, ctx.principal, &ctx.channel_instance, format!("tool:{tool_name}"), rationale, ctx.agent_run(), via).await
 }
 
-/// `authorize_agent` with `via` set (see `authorize_tool_via`).
-pub async fn authorize_agent_via(policy: &dyn PolicyEngine, ctx: &TurnContext, profile: &str, via: &str) -> anyhow::Result<bool> {
-    authorize_resource_via(policy, ctx.principal, &ctx.channel_instance, format!("agent:{profile}"), None, ctx.agent_run(), Some(via)).await
+/// `authorize_agent` with an optional `via` (see `authorize_tool_via`).
+pub async fn authorize_agent_via(policy: &dyn PolicyEngine, ctx: &TurnContext, profile: &str, via: Option<&str>) -> anyhow::Result<bool> {
+    authorize_resource_via(policy, ctx.principal, &ctx.channel_instance, format!("agent:{profile}"), None, ctx.agent_run(), via).await
 }
 
 /// D0 (docs/specs/2026-10-02-v2-capability-composition.md §5, arch §5.4):
