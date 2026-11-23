@@ -110,7 +110,7 @@ pub fn check_hook_result(r: &Value) -> Result<String, String> {
 
 /// The arguments of the C17 `tools/call` for an `on_tool_call` hook: a pass-case call to a capability tool.
 pub fn sample_tool_call_arguments() -> Value {
-    json!({"tool": "echo__echo", "source": "capability", "turn_kind": "inbound",
+    json!({"tool": "echo__echo", "source": "capability", "turn_kind": "agent_run", "agent_started_via": "capability:conformance",
            "arguments": {"text": "conformance sample call"}, "capability": "echo", "raw_tool": "echo"})
 }
 

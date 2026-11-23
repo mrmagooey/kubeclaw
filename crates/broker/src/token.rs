@@ -1314,6 +1314,12 @@ impl KeyRing {
     /// Fail-closed on unknown `kid`, signature, expiry, `typ != "delegation"`,
     /// absent/other `aud`, and shape-rule violations.
     pub fn verify_delegation(&self, token: &str) -> anyhow::Result<DelegationClaims> {
+        self.verify_delegation_with_exp(token).map(|(claims, _)| claims)
+    }
+
+    /// `verify_delegation`, also returning the verified token's `exp` (unix seconds): the same checks, the same token, so a caller that
+    /// bounds work by the token's life reads the value that was just verified instead of decoding the payload again.
+    pub fn verify_delegation_with_exp(&self, token: &str) -> anyhow::Result<(DelegationClaims, i64)> {
         let decoding_key = self.decoding_key(token)?;
         let mut validation = Validation::new(Algorithm::EdDSA);
         validation.leeway = 0;
@@ -1343,7 +1349,7 @@ impl KeyRing {
             agent_run: w.agent_run,
         };
         check_delegation_shape(&claims)?;
-        Ok(claims)
+        Ok((claims, w.exp))
     }
 
     /// Adds a new active signing key under `new_kid`. The previous key stays
@@ -2162,6 +2168,21 @@ mod tests {
             .mint_delegation(&service_claims(), Duration::from_secs(60))
             .unwrap();
         assert_eq!(ring.verify_delegation(&s).unwrap(), service_claims());
+    }
+
+    #[test]
+    fn verify_delegation_with_exp_returns_the_verified_tokens_own_exp() {
+        let ring = KeyRing::generate("k1");
+        let claims = turn_claims("capability:rag");
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        for ttl in [60u64, 3600] {
+            let t = ring.mint_delegation(&claims, Duration::from_secs(ttl)).unwrap();
+            let (got, exp) = ring.verify_delegation_with_exp(&t).unwrap();
+            assert_eq!(got, claims);
+            assert!((exp - (now + ttl as i64)).abs() <= 2, "exp {exp} for a ttl of {ttl}");
+            assert_eq!(ring.verify_delegation(&t).unwrap(), claims, "the plain verify agrees");
+        }
+        assert!(ring.verify_delegation_with_exp("garbage").is_err());
     }
 
     const RUN: &str = "33333333-3333-3333-3333-333333333333";

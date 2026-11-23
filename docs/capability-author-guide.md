@@ -25,7 +25,7 @@ Add the optional `uses` property to your tool or capability manifest (absent
 means nothing is declared):
 
 ```json
-"uses": { "llm": true, "embeddings": true, "chat": true, "attachments": true, "tasks": true, "capabilities": ["other_capability"] }
+"uses": { "llm": true, "embeddings": true, "chat": true, "attachments": true, "tasks": true, "agents": ["profile"], "capabilities": ["other_capability"] }
 ```
 
 - `llm`: boolean, allows `POST /v1/messages`.
@@ -34,6 +34,7 @@ means nothing is declared):
 - `attachments`: boolean, allows `GET /v1/attachments/:handle` (section 5e).
 - `tasks`: boolean, capabilities only (a tool manifest cannot): lets you report and complete
   **background tasks** (section 5g). Removing it later cancels your running tasks on the next sweep.
+- `agents`: capabilities only: up to 20 agent profile names (validated like profile names, no duplicates). Lets you start subagent runs from a live turn through `POST /v1/agent-runs` for exactly those profiles (section 5q). Listing a profile hands this capability that profile's whole tool set (section 5q, "Reach"). An older coordinator replica refuses a manifest that carries it (INSTALL "Operating subagents", rollout).
 - `capabilities`: unique names matching `^[a-z0-9_]+$`; each must be registered
   at `put` time, must not be your own name and must not be a reserved name
   (`kubeclaw`, `kubeclaw_*`, `kubeclaw-*`). Section 5a describes the call path.
@@ -2262,17 +2263,19 @@ Spec: `docs/specs/2026-10-30-v2-hook-notices.md`. A hook can tell the user somet
 
 ## 5p. Subagents (`kubeclaw/run_agent`, `kubeclaw/start_agent`)
 
-Spec: `docs/specs/2026-11-21-v2-subagents.md`. Operator notes: `docs/INSTALL.md`, "Operating subagents"; admin routes: `docs/ADMIN-API.md`, "Subagents". A subagent is a model-and-tool loop that the coordinator itself runs for the model, with its own private transcript and a narrowed tool set. The parent model sees one tool call and one result; the subagent's working context never enters the parent's conversation.
+Spec: `docs/specs/2026-11-21-v2-subagents.md`. Operator notes: `docs/INSTALL.md`, "Operating subagents"; admin routes: `docs/ADMIN-API.md`, "Subagents". A subagent is a model-and-tool loop that the coordinator itself runs for the model, with its own private transcript and a narrowed tool set. A capability can start one too, during a live turn: [5q](#5q-starting-subagent-runs-post-v1agent-runs). The parent model sees one tool call and one result; the subagent's working context never enters the parent's conversation.
 
 ### Which one to use
 
-| | `kubeclaw/run_agent` / `kubeclaw/start_agent` | an orchestrator capability (service mode, [5a](#5a-calling-other-capabilities-through-mcp)) | a background Job such as `workflow_run` ([5g](#5g-background-tasks)) |
-|---|---|---|---|
-| Where the loop runs | the coordinator, inside the per-call gates | your pod, calling `/v1/messages` and `/mcp` under a delegation | a tool Job |
-| Registry tools (tool Jobs) | yes, the same ones the user may call | no (tool Jobs are not `/mcp` targets) | no |
-| Guards | `on_tool_call` and `on_tool_result` see every inner call, mandatory `scope: "all"` guards included; the result is guarded again as the parent's tool result | `/v1/messages` output and `/mcp` results returned to you are outside `on_tool_result` and `on_turn_reply` | same as an orchestrator |
-| Lineage | an `agent_run` row, `authz_audit.agent_run_id`, `_meta["kubeclaw/agent_run_id"]` | none | none |
-| What it is for | operator-defined profiles (prompt, model, tool allow-list, limits) | logic of your own | long work with an output file |
+| | `kubeclaw/run_agent` / `kubeclaw/start_agent` | an orchestrator capability (service mode, [5a](#5a-calling-other-capabilities-through-mcp)) | an orchestrator capability that starts a profile run ([5q](#5q-starting-subagent-runs-post-v1agent-runs)) | a background Job such as `workflow_run` ([5g](#5g-background-tasks)) |
+|---|---|---|---|---|
+| Where the loop runs | the coordinator, inside the per-call gates | your pod, calling `/v1/messages` and `/mcp` under a delegation | the coordinator, started by your pod during a turn | a tool Job |
+| Registry tools (tool Jobs) | yes, the same ones the user may call | no (tool Jobs are not `/mcp` targets) | yes, the profile's tools narrowed by the user's grants (a capability still cannot call a tool Job itself) | no |
+| Guards | `on_tool_call` and `on_tool_result` see every inner call, mandatory `scope: "all"` guards included; the result is guarded again as the parent's tool result | `/v1/messages` output and `/mcp` results returned to you are outside `on_tool_result` and `on_turn_reply` | inner calls are guarded (with `agent_started_via`); the report goes to you unguarded, and YOUR tool result is guarded by the parent turn as usual | same as an orchestrator |
+| Lineage | an `agent_run` row, `authz_audit.agent_run_id`, `_meta["kubeclaw/agent_run_id"]` | none | an `agent_run` row with `started_by = capability` and `started_via`, the same audit and `_meta` lineage | none |
+| Files and attachments | yes, both ways ([5p](#5p-subagents-kubeclawrun_agent-kubeclawstart_agent)) | n/a | attachments in (with `uses.attachments`); files out are dropped | n/a |
+| Runs when | the model decides | whenever you call, within the turn | during a live turn only, synchronously, up to about 110 s | any time, long |
+| What it is for | operator-defined profiles (prompt, model, tool allow-list, limits) | logic of your own | your own control flow around a profile's loop | long work with an output file |
 
 - Use `kubeclaw/run_agent` when the model needs the answer before it can continue: it runs in the foreground, several calls in one reply run in parallel, it blocks the turn and is bounded by the profile's `timeout_seconds` and what is left of the turn.
 - Use `kubeclaw/start_agent` for long work: it returns at once, the result arrives as a follow-up turn, and several runs can be joined into one reply with `kubeclaw/join_tasks`.
@@ -2358,6 +2361,92 @@ A run is not resumed after a coordinator restart (the run and its task end `fail
 - **Context window.** A run's context budget uses its profile `model`'s window when the operator listed one in `KUBECLAW_MODEL_CONTEXT_WINDOWS`, otherwise `KUBECLAW_CONTEXT_WINDOW_TOKENS`; a model with a smaller real window than the fallback should be listed (INSTALL "Operating subagents").
 - **Previews and approvals.** `agent_run.result_preview` (what `agent-run` shows) holds only the text that reached the parent after its redaction guards (at most 2000 characters, no header), or a fixed core text; a foreground run's task text is stored only after the `on_tool_call` guards pass, and a background run's when the run is admitted, after those guards. When a guard asks about a `run_agent` or `start_agent` call, the approval source is `{"kind": "agent", "profile": "<name>"}`.
 - **Inner guard notices.** A notice from an inner guard reaches the user: a foreground run's notices merge into the parent's trail (the parent's own notice wins a collision) and a background run's are enqueued. A run stopped from outside (stopped by its watcher, or panicked) loses its notices, and a run whose task was cancelled during its last model call still sends them.
+
+## 5q. Starting subagent runs (`POST /v1/agent-runs`)
+
+Spec: `docs/specs/2026-11-23-v2-gateway-agent-runs.md`. Operator notes: `docs/INSTALL.md`, "Operating subagents"; admin view: `docs/ADMIN-API.md`, "Subagents". A capability that is called during a live turn can start a subagent run of an operator-defined profile ([5p](#5p-subagents-kubeclawrun_agent-kubeclawstart_agent)) and take its report, without the model asking for it. Background runs are not available this way: only the synchronous, in-turn form exists.
+
+### Declare it
+
+List the profiles you may start in `uses.agents` ([section 1](#1-declare-uses)); add `uses.attachments` too if you pass attachments. The user must hold `invoke tool:kubeclaw/run_agent` and `invoke agent:<profile>` (and `invoke tool:kubeclaw/read_attachment` when you pass attachments), under the channel ceiling, exactly as for a model-started run. Neither is seeded.
+
+### Request and response
+
+`POST <gateway>/v1/agent-runs` with the call's delegation in `x-kubeclaw-delegation` (not `Authorization`, which the broker strips), exactly as for `/v1/embeddings` ([3a](#3a-embeddings-post-v1embeddings)). The body is a strict JSON object of at most 64 KiB with no repeated keys, validated like the arguments of `kubeclaw/run_agent`:
+
+```json
+{"profile": "scout", "task": "Fetch https://example.com/pricing and list the plan names.", "attachments": ["att_0123456789ab"]}
+```
+
+`task` is 1 to 16000 characters and `attachments` (optional) is at most 10 unique handles of the turn's conversation. The request is synchronous: the response arrives when the run ends, with `Cache-Control: no-store`:
+
+```json
+{"run_id": "4f1c2a7e-0b6d-4c1a-9a53-2d8f7e9b1c34", "status": "completed", "isError": false,
+ "content": [{"type": "text", "text": "[subagent run ... finished: completed; ...]\nPlans: Free, Team, Enterprise."}]}
+```
+
+`content` is the run's result block, the same one the model path returns: the framed report text, then at most 20 deduplicated `resource_link` blocks. `status` is one of `completed`, `max_iterations`, `context_exhausted`, `timed_out`, `cancelled` or `failed`; the last three are `isError: true`. Treat the text as untrusted model output.
+
+Your own `tools/call` result is what the parent turn sees, and the parent turn guards it as it guards any capability result. `reference/capability-echo` has a `delegate_run` tool that is the smallest working example. The request lasts as long as the run (up to about 110 seconds), so use an HTTP client timeout that covers it (echo uses 130 seconds): a default client timeout such as 10 seconds would drop the request, and a dropped request cancels the run.
+
+### Requirements, in the order they are checked
+
+1. A free slot in the endpoint's own pool: 8 requests in flight gateway-wide, at most 4 per capability (otherwise `429 concurrency_cap`). Like every concurrency limit in the gateway this is not audited. Two capabilities can fill the pool between them (risk 313).
+2. A valid delegation and a live turn (the usual gateway refusals; the run's inner calls mint child tokens, so the nested depth limit applies). Turn mode does not check the user's status here: a disabled user is refused later, by the authorization in step 9, with the same generic `agent profile not available` text as any other denial.
+3. The token is a Turn-mode token and `via` is `capability:<name>`: a Service-mode token (a background task, a scheduled call) or a tool Job's token is `403 wrong_kind`.
+4. No nesting: a token minted inside a run (your own capability called by the run, or a guard called for an inner call) cannot start a run: `403` with the fixed text `subagent runs cannot start subagent runs`.
+5. A valid body (`400 invalid_request_error` with the reason; a body over 64 KiB is `413`; a body that is not received in time is `408 request_timeout`).
+6. Your LIVE manifest lists the profile in `uses.agents`, and `uses.attachments` when attachments are passed (otherwise `403 not_declared`). Editing the manifest takes effect on the next call.
+7. A launcher is wired in this coordinator (otherwise `503 agent_runs_unavailable`) and the token's window is at least 10 seconds (otherwise `403` with `the delegation expires too soon to start a subagent run`). The per-call tokens of today live 125 seconds.
+8. One nested-call budget unit of the turn (`KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN`, `429 nested_budget_exceeded` when it is gone). The unit is given back when the request is refused at admission; a run that started or a turn that ended keeps it.
+9. The user holds `invoke tool:kubeclaw/run_agent` and `invoke agent:<profile>` (and `tool:kubeclaw/read_attachment` with attachments), under the channel ceiling. Each check is audited with `via` (`capability:<name>`). A refusal is `403` with the model path's fixed text `agent profile not available` (or `attachment not available`).
+10. The turn's agent slot, shared with model-started runs (`KUBECLAW_AGENT_MAX_PER_TURN`, default 8, both origins together): `403 subagent limit reached for this turn`. Starting a run needs a live turn and ends with it.
+11. The `agent_run` quota (principal and channel): `403` with `quota exceeded for agent_run; retry after <n>s`, or, for an anonymous identity with no access on the channel, `403` with `not permitted: this identity has no access on this channel`. A quota refusal after the slot keeps the slot, as on the model path (risk 314), but the budget unit is given back.
+
+Every refusal after the principal is known is audited (a deny row carrying `via`), except the 429 of the concurrency pool.
+
+### Deadline
+
+The run's deadline is the smaller of the profile's `timeout_seconds` and what is left of the delegation minus a 15 second margin. With today's 125 second per-call tokens that is at most about 110 seconds, however large the profile's timeout is: start nothing here that needs more, and use `kubeclaw/start_agent` from the model for long work. The wait for the turn's inner-call permit is inside the deadline. A run that outlives it ends `timed_out` and the response is the result block of that run, with `isError: true`.
+
+### Cancellation
+
+The run is cancelled when the parent turn ends (cancelled, replaced, finished) and when your HTTP client disconnects, whichever comes first. A cancelled run is recorded `cancelled` with the usage it had spent; nobody receives a response, and the budget unit and the slot stay spent.
+
+### Files
+
+A run started this way does not deliver files: the files its tools produced are dropped, and the result text ends with `[N file(s) not forwarded: runs started by a capability do not deliver files]`. If you need a file, fetch it yourself in a tool you call after the run, or have the model start the run with `kubeclaw/run_agent`.
+
+### What guards and the operator see
+
+- Inner calls of the run reach `on_tool_call` and `on_tool_result` guards with `turn_kind: "agent_run"` and `agent_started_via: "capability:<name>"` (an optional property of both hook argument schemas, present only inside a run a capability started). Inner guard notices are enqueued for the user as a background run's are.
+- No parent guard runs over the report: it goes to you, and `agent_run.result_preview` holds the report text as you received it (at most 2000 characters, no header), so a redaction guard did not rewrite it (risk 315). Your own `tools/call` result is guarded by the parent turn as usual.
+- `agent_run.started_by` is `capability` and `started_via` is `capability:<name>`; both show in `GET /admin/agent-runs[/:id]` and `kubeclaw-admin agent-run`. The inner calls' audit rows carry `agent_run_id` as for every run.
+- A guard is a capability: if the operator lists profiles in its `uses.agents`, it may start runs from a parent-turn hook (for example `on_turn_pre`). A guard called for an inner call of a run carries the run's id in its token, so the nesting check refuses it.
+
+### Errors at a glance
+
+| Status | Code or text | Cause |
+|---|---|---|
+| 401 | `no_token`, `invalid_token`, `turn_ended` | no or bad delegation; the turn this token belongs to has ended |
+| 403 | `wrong_kind` | not a Turn-mode token, or `via` is not `capability:` |
+| 403 | `subagent runs cannot start subagent runs` | the token was minted inside a run |
+| 403 | `not_declared` | the profile (or attachments) is not in the live manifest's `uses` |
+| 403 | `agent profile not available`, `attachment not available` | the user, channel, profile or handle refuses |
+| 403 | `the delegation expires too soon to start a subagent run` | less than 10 seconds of token life |
+| 403 | `subagent limit reached for this turn`, `quota exceeded for agent_run; retry after <n>s`, `not permitted: this identity has no access on this channel` | per-turn slot, quota, anonymous identity without access |
+| 429 | `concurrency_cap` | the 8-request pool or your 4-request share is full |
+| 429 | `nested_budget_exceeded` | the turn's nested-call budget is used up |
+| 400 / 413 / 408 | `invalid_request_error: ...`, `request_too_large`, `request_timeout` | the body is malformed, over 64 KiB, or was not received in time |
+| 503 | `agent_runs_unavailable` | no launcher in this coordinator |
+
+Errors use the gateway's Anthropic-shaped body (`{"type": "error", "error": {"type", "message"}}`).
+
+### Reach: an operator decision
+
+The run's context is `origin: not_direct`, so per-user service credentials are not available to its tools, the same as for background runs.
+
+The run's tools are the profile's tools narrowed by the user's grants and the channel ceiling, exactly as for a model-started run. They are NOT bounded by your own `uses`. Listing a profile in `uses.agents` therefore lets your capability drive that profile's whole tool set with task text of its own choosing, as the user, so operators must review the profile's tools before listing it (risk 312). Declare only the profiles you need, and say in your own documentation what task text you send.
 
 ## 6. What to expect
 

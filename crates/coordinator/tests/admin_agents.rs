@@ -273,11 +273,13 @@ async fn twenty_first_put_is_409() {
 }
 
 async fn run_for(a: &Admin, user: Uuid, conv: Uuid, profile: &str, status: kubeclaw_store::agent_run::RunStatus) -> Uuid {
-    use kubeclaw_store::agent_run::{self, NewRun};
+    use kubeclaw_store::agent_run::{self, NewRun, StartedBy};
     agent_run::insert(
         &a.pool,
         &NewRun {
             chain_depth: 0,
+            started_by: StartedBy::Model,
+            started_via: None,
             attachments: vec![],
             id: None,
             profile: profile.into(),
@@ -384,7 +386,7 @@ async fn runs_list_filters_and_paginates() {
 
 #[tokio::test]
 async fn admin_run_view_lists_passed_attachments() {
-    use kubeclaw_store::agent_run::{self, NewRun, RunAttachment, RunStatus};
+    use kubeclaw_store::agent_run::{self, NewRun, RunAttachment, RunStatus, StartedBy};
     use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
     let a = admin_with(&[("read", "admin:agent_runs")]).await;
     insert_channel(&a.pool, "c1", "none").await;
@@ -401,6 +403,8 @@ async fn admin_run_view_lists_passed_attachments() {
         &a.pool,
         &NewRun {
             chain_depth: 0,
+            started_by: StartedBy::Model,
+            started_via: None,
             attachments: vec![att.clone()],
             id: None,
             profile: "general".into(),
@@ -429,4 +433,5 @@ async fn admin_run_view_lists_passed_attachments() {
     );
     let (_, v) = get_json(&a, &format!("/admin/agent-runs/{bare}")).await;
     assert_eq!(v["attachments"], json!([]), "a run given nothing lists an empty array");
+    assert_eq!((v["started_by"].as_str(), v["started_via"].clone()), (Some("model"), json!(null)), "G10: the view shows the starter");
 }

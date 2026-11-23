@@ -108,6 +108,9 @@ pub struct TurnContext {
     pub native_message_id: Option<String>,
     /// What started this turn (inbound message, schedule, or task result).
     pub kind: TurnKind,
+    /// Who started the agent run this turn belongs to, when a capability did (`capability:<name>`, docs/specs/2026-11-23-v2-gateway-agent-runs.md
+    /// G3). `None` for model-started runs and ordinary turns. Inner hook payloads carry it as `agent_started_via`.
+    pub started_via: Option<std::sync::Arc<str>>,
 }
 
 /// Routes `OutboundStart`/`OutboundChunk`/`OutboundEnd` to wherever the
@@ -3867,7 +3870,7 @@ async fn run_turn_inner(
             }
         }
     };
-    let _live = match deps.live_turns.register(&ctx.turn_id.0, depth, deps.turn_control.tool_concurrency()) {
+    let _live = match deps.live_turns.register(&ctx.turn_id.0, ctx.principal, depth, deps.turn_control.tool_concurrency()) {
         Ok(g) => g,
         Err(_) => {
             tracing::error!(turn_id = %ctx.turn_id.0, "turn refused: its id is already live");
@@ -5077,6 +5080,7 @@ mod claims_site_tests {
 
     fn ctx_for(principal: uuid::Uuid) -> TurnContext {
         TurnContext {
+            started_via: None,
             kind: TurnKind::Inbound,
             native_identity: None,
             native_message_id: None,

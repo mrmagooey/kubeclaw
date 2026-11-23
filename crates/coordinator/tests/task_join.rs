@@ -53,6 +53,7 @@ async fn world() -> T {
 
 fn ctx_for(who: PrincipalId, conv_ref: &str, conv: ConversationId) -> TurnContext {
     TurnContext {
+        started_via: None,
         kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
         native_message_id: None,
@@ -357,6 +358,7 @@ async fn group_of(d: &D, exts: &[&str]) -> (uuid::Uuid, Vec<TaskRow>) {
 
 fn turn_ctx_for(d: &D) -> TurnContext {
     TurnContext {
+        started_via: None,
         kind: kubeclaw_coordinator::turn::TurnKind::TaskResult,
         native_identity: None,
         native_message_id: None,

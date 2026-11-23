@@ -1324,13 +1324,19 @@ pub fn result_is_error(result: &serde_json::Value) -> bool {
 }
 
 /// The base `on_tool_result` arguments (pinned to `hook-on-tool-result-args.schema.json`, minus the opt-in `content`).
-pub fn tool_result_args(call: &ToolResultCall<'_>, kind: TurnKind) -> serde_json::Value {
-    serde_json::json!({
+/// `started_via` (`ctx.started_via`) adds the optional `agent_started_via` only when `Some`: the capability that started the
+/// agent run the call belongs to (docs/specs/2026-11-23-v2-gateway-agent-runs.md G3).
+pub fn tool_result_args(call: &ToolResultCall<'_>, kind: TurnKind, started_via: Option<&str>) -> serde_json::Value {
+    let mut v = serde_json::json!({
         "tool": call.tool,
         "source": call.source.as_str(),
         "is_error": result_is_error(call.result),
         "turn_kind": kind.as_str(),
-    })
+    });
+    if let Some(via) = started_via {
+        v["agent_started_via"] = serde_json::json!(via);
+    }
+    v
 }
 
 /// One row's `on_tool_result` arguments: `args`, plus the raw `content` array only when the row opted in. Anything that is
@@ -1396,7 +1402,7 @@ pub async fn run_tool_result_hooks(
         ctx,
         HookKind::OnToolResult,
         Payload::ToolResult {
-            args: tool_result_args(call, ctx.kind),
+            args: tool_result_args(call, ctx.kind, ctx.started_via.as_deref()),
             content: call.result.get("content"),
             tool_use_id: call.tool_use_id,
             authz,
@@ -1443,8 +1449,13 @@ pub struct ToolCallRequest<'a> {
 }
 
 /// The `on_tool_call` arguments (pinned to `hook-on-tool-call-args.schema.json`).
-pub fn tool_call_args(call: &ToolCallRequest<'_>, kind: TurnKind) -> serde_json::Value {
-    tool_call_args_for(call, kind.as_str())
+/// `started_via` (`ctx.started_via`) adds the optional `agent_started_via` only when `Some`.
+pub fn tool_call_args(call: &ToolCallRequest<'_>, kind: TurnKind, started_via: Option<&str>) -> serde_json::Value {
+    let mut v = tool_call_args_for(call, kind.as_str());
+    if let Some(via) = started_via {
+        v["agent_started_via"] = serde_json::json!(via);
+    }
+    v
 }
 
 /// [`tool_call_args`] with the `turn_kind` spelled by the caller (the `/mcp` gateway has no turn kind: it passes `"gateway"`).
@@ -1479,7 +1490,7 @@ pub async fn run_tool_call_hooks(
         deps,
         ctx,
         HookKind::OnToolCall,
-        Payload::ToolCall { args: tool_call_args(call, ctx.kind), tool_use_id: Some(call.tool_use_id), authz },
+        Payload::ToolCall { args: tool_call_args(call, ctx.kind, ctx.started_via.as_deref()), tool_use_id: Some(call.tool_use_id), authz },
     )
     .await?;
     let (outcome, audits) = combine_tool_call(&records, rewrite_ok);
@@ -4095,7 +4106,7 @@ mod tests {
                 result: &result,
                 max_response_bytes: 10,
             };
-            let args = tool_result_args(&call, kind);
+            let args = tool_result_args(&call, kind, None);
             assert_eq!(
                 args,
                 serde_json::json!({"tool": "echo__echo", "source": source.as_str(), "is_error": true, "turn_kind": kind.as_str()})
@@ -5105,6 +5116,41 @@ mod tests {
         assert_eq!(v, ToolCallVerdict::Refused(TOOL_CALL_GUARDS_DISAGREE.into()));
     }
 
+    /// G3: `agent_started_via` is present only when the context carries a starter, and both shapes validate against the pinned schemas.
+    #[test]
+    fn hook_payloads_carry_agent_started_via_only_when_set() {
+        use kubeclaw_proto::{validate, SchemaKind};
+        let args = serde_json::json!({"q": 1});
+        let call = ToolCallRequest { tool: "echo__say", source: ToolCallSource::Capability, capability: Some("echo"), raw_tool: Some("say"), tool_use_id: "c1", arguments: &args };
+        let kind = TurnKind::AgentRun { run: uuid::Uuid::nil() };
+        let without = tool_call_args(&call, kind, None);
+        assert!(without.get("agent_started_via").is_none(), "{without}");
+        validate(SchemaKind::HookOnToolCallArgs, &without).unwrap();
+        let with = tool_call_args(&call, kind, Some("capability:mail"));
+        assert_eq!(with["agent_started_via"], "capability:mail");
+        validate(SchemaKind::HookOnToolCallArgs, &with).unwrap();
+        // only that one key differs
+        let mut stripped = with.clone();
+        stripped.as_object_mut().unwrap().remove("agent_started_via");
+        assert_eq!(stripped, without);
+        // a non-string value is refused
+        let mut bad = with.clone();
+        bad["agent_started_via"] = serde_json::json!(1);
+        assert!(validate(SchemaKind::HookOnToolCallArgs, &bad).is_err());
+
+        let result = serde_json::json!({"content": []});
+        let rcall = ToolResultCall { tool: "echo__say", source: ToolResultSource::Capability, tool_use_id: "c1", result: &result, max_response_bytes: 1024 };
+        let without = tool_result_args(&rcall, kind, None);
+        assert!(without.get("agent_started_via").is_none(), "{without}");
+        validate(SchemaKind::HookOnToolResultArgs, &without).unwrap();
+        let with = tool_result_args(&rcall, kind, Some("capability:mail"));
+        assert_eq!(with["agent_started_via"], "capability:mail");
+        validate(SchemaKind::HookOnToolResultArgs, &with).unwrap();
+        let mut bad = with;
+        bad["agent_started_via"] = serde_json::json!(true);
+        assert!(validate(SchemaKind::HookOnToolResultArgs, &bad).is_err());
+    }
+
     #[test]
     fn the_other_combiners_are_unchanged_by_the_rewrite_arm() {
         // a rewrite sent to on_tool_result is a Failure there, so the combiner behaves as before
@@ -5121,6 +5167,7 @@ mod tests {
             tool_call_args(
                 &ToolCallRequest { tool: "mail__send", source, capability, raw_tool, tool_use_id: "c1", arguments: &hostile },
                 kind,
+                None,
             )
         };
         let cap = mk(ToolCallSource::Capability, Some("mail"), Some("send"), TurnKind::Inbound);

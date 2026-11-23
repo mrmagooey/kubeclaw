@@ -574,6 +574,7 @@ async fn prepare_fire(
     // onward, built directly from the schedule row -- no `Inbound` is
     // synthesized anywhere in this path.
     let ctx = TurnContext {
+        started_via: None,
         kind: crate::turn::TurnKind::Scheduled,
         native_identity: None,
         native_message_id: None,

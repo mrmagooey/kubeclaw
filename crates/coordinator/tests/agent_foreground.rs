@@ -313,6 +313,9 @@ async fn a_run_calls_a_registry_tool_and_returns_its_report() {
     );
     assert_eq!((row.status.as_str(), row.iterations, row.tool_calls, row.model_calls), ("completed", 2, 1, 2));
     assert!(row.preview.starts_with("REPORT: the page says hi"), "{}", row.preview);
+    let (by, via): (String, Option<String>) =
+        sqlx::query_as("SELECT started_by, started_via FROM agent_run WHERE id = $1").bind(row.id).fetch_one(&w.pool).await.unwrap();
+    assert_eq!((by.as_str(), via), ("model", None), "the model path records its starter");
     assert_eq!(w.jobs.received().len(), 1, "the registry tool ran exactly once, inside the run");
     assert_eq!(w.jobs.received()[0].0, "http_get");
 
@@ -784,6 +787,8 @@ async fn abandon_reports_whether_it_closed_the_row() {
         &w.pool,
         &kubeclaw_store::agent_run::NewRun {
             chain_depth: 0,
+            started_by: kubeclaw_store::agent_run::StartedBy::Model,
+            started_via: None,
             attachments: vec![],
             id: None,
             profile: "general".into(),

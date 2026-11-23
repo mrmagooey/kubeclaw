@@ -68,6 +68,7 @@ pub fn agent_started(task_id: &str, profile: &str, task: &str) -> String {
 /// that is not direct (so no per-user service credential is ever minted) and no native identity. `kind = AgentRun`.
 pub(crate) fn background_context(row: &RunRow) -> TurnContext {
     TurnContext {
+        started_via: None,
         kind: TurnKind::AgentRun { run: row.id },
         native_identity: None,
         native_message_id: None,
@@ -205,7 +206,7 @@ fn run_live_depth(row: &RunRow) -> u32 {
 /// One run, from claim to its last write. Every exit drops the `LiveTurnGuard` (the run's delegations die with it).
 async fn execute(deps: &Arc<TurnDeps>, row: RunRow, task_id: TaskId, guard: &mut RunRowGuard) {
     let ctx = background_context(&row);
-    let _live = match deps.live_turns.register(&ctx.turn_id.0, run_live_depth(&row), deps.turn_control.tool_concurrency()) {
+    let _live = match deps.live_turns.register(&ctx.turn_id.0, ctx.principal, run_live_depth(&row), deps.turn_control.tool_concurrency()) {
         Ok(g) => g,
         Err(_) => {
             tracing::error!(run = %row.id, "a fresh background turn id was already live");
@@ -444,6 +445,8 @@ mod tests {
             ended_at: None,
             chain_depth,
             attachments: json!([]),
+            started_by: "model".to_string(),
+            started_via: None,
         }
     }
 

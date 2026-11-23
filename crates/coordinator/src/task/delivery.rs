@@ -670,6 +670,7 @@ async fn attempt(deps: &TurnDeps, row: TaskRow, now: DateTime<Utc>) -> anyhow::R
     // 8. Run.
     Ok(Attempt::Run(Box::new(FollowUp {
         ctx: TurnContext {
+            started_via: None,
             kind: crate::turn::TurnKind::TaskResult,
             native_identity: None,
             native_message_id: None,
@@ -905,6 +906,7 @@ async fn attempt_group(deps: &TurnDeps, group: GroupRow, now: DateTime<Utc>) -> 
     let header = group_header(group.id, authorized.len(), group.size, &cancelled);
     Ok(GroupAttempt::Run(Box::new(GroupFollowUp {
         ctx: TurnContext {
+            started_via: None,
             kind: crate::turn::TurnKind::TaskResult,
             native_identity: None,
             native_message_id: None,

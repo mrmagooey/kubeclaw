@@ -160,7 +160,7 @@ fn changelog_state_gaps_and_spec() {
     assert!(!changelog.contains("subagents are not wired yet"), "stale 'not wired' text");
     assert_mentions("scenario-gaps.md", &read_norm("docs/scenario-gaps.md"), &["Supported (`kubeclaw/run_agent`, `kubeclaw/start_agent`)"]);
     let state = read_norm("docs/PROJECT-STATE.md");
-    for n in 291..=311 {
+    for n in 291..=315 {
         assert!(state.contains(&format!("{n}. **")), "PROJECT-STATE risk {n}");
     }
     assert_mentions(
@@ -224,4 +224,47 @@ fn subagent_attachments_are_documented() {
     );
     assert!(!read_norm(INSTALL).contains("no attachments in or out"), "the attachments limit was resolved");
     assert!(!state.contains("no attachments in or out"), "the attachments limit was resolved");
+}
+
+#[test]
+fn gateway_started_runs_are_documented() {
+    assert_mentions(
+        AUTHOR,
+        &read_norm(AUTHOR),
+        &[
+            "## 5q. Starting subagent runs (`POST /v1/agent-runs`)",
+            "`subagent runs cannot start subagent runs`",
+            "`the delegation expires too soon to start a subagent run`",
+            "[N file(s) not forwarded: runs started by a capability do not deliver files]",
+            "`agent_started_via: \"capability:<name>\"`",
+            "about 110 seconds",
+            "`408 request_timeout`",
+            "`not permitted: this identity has no access on this channel`",
+            "`origin: not_direct`",
+            "### Reach: an operator decision",
+            "`agents`: capabilities only",
+            "an orchestrator capability that starts a profile run",
+        ],
+    );
+    assert_mentions(ADMIN, &read_norm(ADMIN), &["### POST /v1/agent-runs (workload gateway)", "`started_by`", "`started_via`", "`agents` is an array of at most 20"]);
+    assert_mentions(
+        INSTALL,
+        &read_norm(INSTALL),
+        &["`0075_agent_gateway.sql`", "**Runs started by a capability.**", "About 110 seconds at most", "Permit pool.", "**ROLLOUT.**", "denies unknown fields", "(risk 312)"],
+    );
+    assert_mentions("CHANGELOG.md", &read_norm("CHANGELOG.md"), &["- Gateway-started subagent runs (", "`POST /v1/agent-runs`", "`agent_started_via`"]);
+    let state = read_norm("docs/PROJECT-STATE.md");
+    assert_mentions(
+        "PROJECT-STATE.md",
+        &state,
+        &[
+            "312. **Reach is an operator decision.**",
+            "313. **Two capabilities can fill the 8-permit pool.**",
+            "314. **Every admission refusal gives the budget unit back; only a quota refusal keeps the slot.**",
+            "315. **No parent guard over the result preview.**",
+            "no background runs started from the gateway",
+            "risk 114 stands",
+        ],
+    );
+    assert!(!state.contains("no runs started from the gateway (so risk 114"), "risk 300 was rewritten");
 }

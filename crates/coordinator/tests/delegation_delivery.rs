@@ -264,6 +264,7 @@ async fn rig(caps: &[(&str, &[&str], serde_json::Value)]) -> Rig {
         .await
         .unwrap();
     let ctx = TurnContext {
+        started_via: None,
         kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
         native_message_id: None,
@@ -535,6 +536,7 @@ async fn a_delegation_mint_failure_follows_each_paths_failure_posture() {
     .await
     .expect("valid ctx -> ok");
     let bad_ctx = TurnContext {
+        started_via: None,
         kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
         native_message_id: None,
@@ -813,6 +815,7 @@ async fn a_duplicate_turn_id_is_refused_without_doing_any_work() {
     let pre: &[&str] = &["kubeclaw/on_turn_pre", "kubeclaw/on_turn_post"];
     let r = rig(&[("rag", pre, serde_json::json!({"llm": true}))]).await;
     let again = TurnContext {
+        started_via: None,
         kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
         native_message_id: None,
@@ -839,7 +842,7 @@ async fn a_duplicate_turn_id_is_refused_without_doing_any_work() {
     let llm = Arc::new(FakeLlm::scripted(vec![]));
     let mut deps = r.deps;
     deps.llm = llm.clone();
-    let _first = deps.live_turns.register("turn-dd", 0, 4).unwrap();
+    let _first = deps.live_turns.register("turn-dd", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
     assert_eq!(
         deps.live_turns.consume_budget("turn-dd", 5),
         BudgetOutcome::Allowed { used: 1 }

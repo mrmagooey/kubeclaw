@@ -762,6 +762,7 @@ async fn a_disabled_principals_turn_is_refused_not_permitted_and_never_reaches_t
     let sink = Arc::new(RecordingSink::default());
     let deps = turn_deps(pool.clone(), FakeLlm::scripted(vec![]), sink.clone());
     let ctx = TurnContext {
+        started_via: None,
         kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
         native_message_id: None,
@@ -811,6 +812,7 @@ async fn a_disabled_principals_turn_is_refused_not_permitted_and_never_reaches_t
     ]]);
     let deps2 = turn_deps(pool.clone(), llm, sink2.clone());
     let ctx2 = TurnContext {
+        started_via: None,
         kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
         native_message_id: None,

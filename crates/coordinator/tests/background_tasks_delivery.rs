@@ -256,6 +256,7 @@ async fn a_request_without_a_delivered_result_in_history_does_not_define_the_mar
     let d = world(1).await;
     // A plain user turn on the same conversation (no task delivered).
     let ctx = TurnContext {
+        started_via: None,
         kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
         native_message_id: None,
@@ -367,6 +368,7 @@ async fn a_stale_worker_cannot_inject_a_second_pair() {
     let sink2 = Arc::new(RecordingSink::default());
     let deps2 = deps_on(&d.pool, llm2.clone(), sink2.clone());
     let ctx = TurnContext {
+        started_via: None,
         kind: kubeclaw_coordinator::turn::TurnKind::TaskResult,
         native_identity: None,
         native_message_id: None,
@@ -1384,6 +1386,7 @@ async fn a_replaced_task_result_is_what_the_pair_holds_and_a_timeout_skips_the_g
 
 fn stale_ctx(d: &D) -> TurnContext {
     TurnContext {
+        started_via: None,
         kind: kubeclaw_coordinator::turn::TurnKind::TaskResult,
         native_identity: None,
         native_message_id: None,

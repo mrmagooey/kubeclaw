@@ -785,6 +785,11 @@ fn slash_tools_list() -> Value {
                 "inputSchema": {"type":"object","properties":{"input":{}},"required":["input"]}
             },
             {
+                "name": "delegate_run",
+                "description": "Starts a subagent run through the workload gateway's POST /v1/agent-runs using this call's delegation (the manifest must declare uses.agents listing the profile) and returns the run's report text. A vehicle for the interface: it forwards `profile` and `task` unchanged.",
+                "inputSchema": {"type":"object","properties":{"profile":{"type":"string"},"task":{"type":"string"}},"required":["profile","task"]}
+            },
+            {
                 "name": "fetch_attachment",
                 "description": "Fetches an attachment of this conversation by handle through the workload gateway's GET /v1/attachments/:handle using this call's delegation (the manifest must declare uses.attachments); reports its type, length and sha256.",
                 "inputSchema": {"type":"object","properties":{"handle":{"type":"string"}},"required":["handle"]}
@@ -1123,16 +1128,32 @@ async fn gateway_call(
     path: &str,
     body: &Value,
 ) -> Result<String, Value> {
+    gateway_call_with(state, delegation, uses_key, path, body, None).await
+}
+
+/// As `gateway_call`, with an optional per-request timeout that replaces the shared client's 10 s one.
+async fn gateway_call_with(
+    state: &AppState,
+    delegation: Option<String>,
+    uses_key: &str,
+    path: &str,
+    body: &Value,
+    timeout: Option<Duration>,
+) -> Result<String, Value> {
     let Some(token) = delegation else {
         return Err(error_result(format!(
             "no delegation token on this call (does the manifest declare uses.{uses_key}?)"
         )));
     };
-    let resp = state
+    let mut request = state
         .http
         .post(format!("{}{path}", state.gateway_url))
         .header("x-kubeclaw-delegation", &token)
-        .json(body)
+        .json(body);
+    if let Some(t) = timeout {
+        request = request.timeout(t);
+    }
+    let resp = request
         .send()
         .await
         .map_err(|e| error_result(format!("gateway unreachable: {e}")))?;
@@ -1142,11 +1163,20 @@ async fn gateway_call(
         .await
         .map_err(|e| error_result(format!("gateway {}: unreadable body: {e}", status.as_u16())))?;
     if !status.is_success() {
-        // The gateway's JSON error carries a code; a non-JSON body (e.g. the upstream's
-        // pass-through 500) is reported as a bounded raw snippet, never as "unknown".
+        // The gateway's JSON error carries a `code` (older shape) or a `type` and `message`
+        // (`{"type":"error","error":{"type":"permission_error","message":..}}`); a non-JSON body
+        // (e.g. the upstream's pass-through 500) is reported as a bounded raw snippet, never as "unknown".
         let detail = serde_json::from_str::<Value>(&raw)
             .ok()
-            .and_then(|b| b["error"]["code"].as_str().map(str::to_string))
+            .and_then(|b| {
+                let e = &b["error"];
+                match (e["code"].as_str(), e["type"].as_str(), e["message"].as_str()) {
+                    (Some(code), _, _) => Some(code.to_string()),
+                    (None, Some(t), Some(m)) => Some(format!("{t}: {m}")),
+                    (None, Some(t), None) => Some(t.to_string()),
+                    _ => None,
+                }
+            })
             .unwrap_or_else(|| raw.chars().take(200).collect());
         return Err(error_result(format!(
             "gateway {}: {detail}",
@@ -1196,6 +1226,43 @@ async fn embed(state: &AppState, delegation: Option<String>, arguments: &Value) 
         "content": [{"type": "text",
             "text": format!("embedded {} vectors, dim {}, first={}", vectors.len(), vectors[0].len(), head.join(","))}],
         "isError": false
+    })
+}
+
+/// A run request outlives the shared client's 10 s timeout; the gateway caps a run at about 110 s.
+const RUN_REQUEST_TIMEOUT: Duration = Duration::from_secs(130);
+
+/// `delegate_run`: POSTs `{profile, task}` to the gateway's `POST /v1/agent-runs` (synchronous) with this call's delegation and returns
+/// the run's report text. A gateway refusal comes back as `gateway <status>: <code>` via `gateway_call`. FAILS CLOSED on a 2xx that is
+/// not `{run_id, status, isError, content: [..]}`; the run's own `isError` is carried into this result.
+async fn delegate_run(state: &AppState, delegation: Option<String>, arguments: &Value) -> Value {
+    let (Some(profile), Some(task)) = (
+        arguments.get("profile").and_then(Value::as_str).filter(|p| !p.is_empty()),
+        arguments.get("task").and_then(Value::as_str),
+    ) else {
+        return error_result("delegate_run needs string `profile` and `task`".into());
+    };
+    let body = json!({"profile": profile, "task": task});
+    // The request is synchronous and lasts as long as the run (up to about 110 s): the shared client's 10 s timeout would cancel the run
+    // (the dropped request cancels it), so this call carries its own timeout, which covers a run.
+    let raw = match gateway_call_with(state, delegation, "agents", "/v1/agent-runs", &body, Some(RUN_REQUEST_TIMEOUT)).await {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let malformed = |why: &str| error_result(format!("gateway returned a malformed agent-runs response: {why}"));
+    let Ok(resp) = serde_json::from_str::<Value>(&raw) else {
+        return malformed("body is not JSON");
+    };
+    if resp["run_id"].as_str().is_none_or(str::is_empty) {
+        return malformed("run_id is missing or empty");
+    }
+    let Some(blocks) = resp["content"].as_array() else {
+        return malformed("content is missing");
+    };
+    let text: Vec<&str> = blocks.iter().filter_map(|b| b["text"].as_str()).collect();
+    json!({
+        "content": [{"type": "text", "text": format!("delegated run finished ({}): {}", resp["status"].as_str().unwrap_or("?"), text.join("\n"))}],
+        "isError": resp["isError"].as_bool().unwrap_or(false)
     })
 }
 
@@ -1412,7 +1479,7 @@ async fn mcp_handler(
         return reply(StatusCode::OK, None, jsonrpc_result(id, sleep_tool(&arguments).await));
     }
 
-    if method == "tools/call" && (tool == "embed" || tool == "chat" || tool == "fetch_attachment") {
+    if method == "tools/call" && (tool == "embed" || tool == "chat" || tool == "fetch_attachment" || tool == "delegate_run") {
         let delegation = headers
             .get("x-kubeclaw-delegation")
             .and_then(|v| v.to_str().ok())
@@ -1422,6 +1489,8 @@ async fn mcp_handler(
             embed(&state, delegation, &arguments).await
         } else if tool == "fetch_attachment" {
             fetch_attachment(&state, delegation, &arguments).await
+        } else if tool == "delegate_run" {
+            delegate_run(&state, delegation, &arguments).await
         } else {
             chat(&state, delegation, &arguments).await
         };
@@ -2234,6 +2303,35 @@ mod tests {
         )
         .await;
         assert_eq!(dead["isError"], true);
+    }
+
+    #[tokio::test]
+    async fn delegate_run_posts_profile_and_task_and_returns_the_report() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/agent-runs"))
+            .and(wiremock::matchers::header("x-kubeclaw-delegation", "T"))
+            .and(wiremock::matchers::body_json(json!({"profile": "general", "task": "go"})))
+            .respond_with(ok_body(json!({"run_id": "r1", "status": "completed", "isError": false, "content": [{"type": "text", "text": "report"}]})))
+            .mount(&server)
+            .await;
+        let r = delegate_run(&chat_state(&server.uri()), Some("T".into()), &json!({"profile": "general", "task": "go"})).await;
+        assert_eq!(r["isError"], false, "{r}");
+        assert_eq!(r["content"][0]["text"], "delegated run finished (completed): report");
+        let none = delegate_run(&chat_state(&server.uri()), None, &json!({"profile": "general", "task": "go"})).await;
+        assert_eq!(none["isError"], true);
+        let bad = delegate_run(&chat_state(&server.uri()), Some("T".into()), &json!({"profile": "general"})).await;
+        assert_eq!(bad["isError"], true);
+        let refused = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(403).set_body_json(
+                json!({"type": "error", "error": {"type": "permission_error", "message": "not permitted: the agent profile is not available"}}),
+            ))
+            .mount(&refused)
+            .await;
+        let r = delegate_run(&chat_state(&refused.uri()), Some("T".into()), &json!({"profile": "general", "task": "go"})).await;
+        assert_eq!(r["isError"], true);
+        assert_eq!(r["content"][0]["text"], "gateway 403: permission_error: not permitted: the agent profile is not available");
     }
 
     #[test]

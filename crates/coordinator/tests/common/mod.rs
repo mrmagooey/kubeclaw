@@ -294,6 +294,7 @@ pub async fn turn_ctx(
     conversation_ref: &str,
 ) -> TurnContext {
     TurnContext {
+        started_via: None,
         kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
         native_message_id: None,
@@ -1245,4 +1246,17 @@ pub async fn admin_error_message(resp: reqwest::Response) -> String {
         .as_str()
         .unwrap()
         .to_string()
+}
+
+/// G6: a launcher over `deps`, wired into `state` as the production binary does (`Weak` in the gateway, the `Arc` returned for the test to
+/// keep alive). `deps.live_turns` must be the SAME `Arc` the gateway was built with.
+#[allow(dead_code)]
+pub fn wire_launcher(
+    state: &kubeclaw_coordinator::gateway::GatewayState,
+    deps: TurnDeps,
+) -> Arc<kubeclaw_coordinator::turn::agent::launcher::TurnAgentLauncher> {
+    let launcher = Arc::new(kubeclaw_coordinator::turn::agent::launcher::TurnAgentLauncher::new(Arc::new(deps)));
+    let as_dyn: Arc<dyn kubeclaw_coordinator::turn::agent::launcher::AgentLauncher> = launcher.clone();
+    state.set_agents(Arc::downgrade(&as_dyn)).expect("the launcher is set once");
+    launcher
 }

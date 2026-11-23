@@ -6,6 +6,7 @@
 //! OpenAI for `/v1/embeddings` and `/v1/chat/completions`, see `error::ErrorShape`)
 //! and NO later step runs.
 
+pub mod agent_runs;
 pub mod attachments;
 pub mod chat;
 pub mod credentials;
@@ -415,9 +416,24 @@ pub struct GatewayState {
     pub pending_attachments: Arc<crate::turn::live::PendingAttachments>,
     /// The SAME `Arc` as `BlobState.large_reads` (`MAX_LARGE_READS` permits): a fetch of a blob above `MAX_ATTACHMENT_BYTES` holds one.
     pub large_reads: Arc<Semaphore>,
+    /// G6: the launcher behind `POST /v1/agent-runs`, set once at startup BEFORE the listener serves. `Weak`: the binary owns the launcher
+    /// (which holds `TurnDeps`), so no `Arc` cycle can form through the gateway. Unset or dropped: the endpoint answers `Unavailable`.
+    pub agents: std::sync::OnceLock<std::sync::Weak<dyn crate::turn::agent::launcher::AgentLauncher>>,
+    /// G7: the permit pool of `POST /v1/agent-runs`, separate from `permits` so long run requests cannot starve the run's own `/mcp` calls.
+    pub(crate) agent_run_permits: agent_runs::AgentRunPermits,
 }
 
 impl GatewayState {
+    /// Sets the agent launcher once; a second call is an error (a startup bug, never silently replaced).
+    pub fn set_agents(&self, launcher: std::sync::Weak<dyn crate::turn::agent::launcher::AgentLauncher>) -> anyhow::Result<()> {
+        self.agents.set(launcher).map_err(|_| anyhow::anyhow!("the gateway's agent launcher was already set"))
+    }
+
+    /// The live launcher, or `None` when unset or dropped.
+    pub fn agent_launcher(&self) -> Option<Arc<dyn crate::turn::agent::launcher::AgentLauncher>> {
+        self.agents.get().and_then(std::sync::Weak::upgrade)
+    }
+
     /// Fails closed (spec §4.4): no `KeyRing` or no broker base URL means the
     /// listener must not start.
     pub fn try_new(
@@ -459,6 +475,8 @@ impl GatewayState {
             services: Arc::new(Default::default()),
             pending_attachments: Default::default(),
             large_reads: Arc::new(Semaphore::new(crate::blob::MAX_LARGE_READS)),
+            agents: std::sync::OnceLock::new(),
+            agent_run_permits: agent_runs::AgentRunPermits::new(agent_runs::MAX_AGENT_RUN_REQUESTS, agent_runs::MAX_AGENT_RUN_REQUESTS_PER_CAPABILITY),
         })
     }
 
@@ -606,8 +624,16 @@ pub(crate) fn authenticate(
     state: &GatewayState,
     headers: &HeaderMap,
 ) -> Result<DelegationClaims, Reason> {
+    authenticate_with_exp(state, headers).map(|(claims, _)| claims)
+}
+
+/// `authenticate`, also returning the verified token's `exp` (unix seconds).
+pub(crate) fn authenticate_with_exp(
+    state: &GatewayState,
+    headers: &HeaderMap,
+) -> Result<(DelegationClaims, i64), Reason> {
     let token = extract_token(headers)?;
-    state.keyring.verify_delegation(&token).map_err(|e| {
+    state.keyring.verify_delegation_with_exp(&token).map_err(|e| {
         // Debug-escaped (a `kid` is attacker-influenced); no token material in `e`.
         tracing::warn!(error = ?e, "gateway refused a delegation token");
         Reason::BadToken
@@ -1070,7 +1096,7 @@ async fn method_not_allowed() -> Response {
 }
 
 /// Routes exactly `POST /v1/messages`, `POST /v1/embeddings`, `POST /v1/chat/completions`,
-/// `GET /healthz`, `POST /mcp`, `POST /v1/tasks/:external_id/complete` and
+/// `GET /healthz`, `POST /mcp`, `POST /v1/agent-runs`, `POST /v1/tasks/:external_id/complete` and
 /// `POST /v1/tasks/:external_id/delegation`, `POST /v1/tasks/:external_id/progress`, the Job-side routes
 /// `POST /v1/tasks/self/progress`, `POST /v1/tasks/self/output` and `POST /v1/tasks/self/output/finish`
 /// (keyed by the delegation's own task id; the static `self` segment wins for these three paths only: matchit
@@ -1095,6 +1121,10 @@ pub fn router(state: Arc<GatewayState>) -> Router {
             post(operation::handler::<chat::Chat>).fallback(method_not_allowed),
         )
         .route("/mcp", post(mcp::handler).fallback(method_not_allowed))
+        .route(
+            "/v1/agent-runs",
+            post(agent_runs::handler).fallback(method_not_allowed),
+        )
         .route(
             "/v1/tasks/:external_id/complete",
             post(tasks::complete_handler).fallback(method_not_allowed),

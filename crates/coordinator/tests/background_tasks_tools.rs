@@ -55,6 +55,7 @@ async fn make(
 
 fn ctx_for(who: PrincipalId, conv_ref: &str, conv: ConversationId) -> TurnContext {
     TurnContext {
+        started_via: None,
         kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
         native_message_id: None,
@@ -300,6 +301,7 @@ async fn the_tools_are_authorized_like_every_builtin_including_the_unverified_ce
             );
             deps.builtins = vec![Arc::new(ListTasksBuiltin::new(pool.clone()))];
             let ctx = TurnContext {
+                started_via: None,
                 kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
                 native_identity: None,
                 native_message_id: None,

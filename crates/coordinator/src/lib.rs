@@ -4,6 +4,7 @@
 //! runner land in later M2a tasks.
 
 pub mod admin;
+pub(crate) mod agent_names;
 pub mod auth;
 pub mod blob;
 pub mod capability;

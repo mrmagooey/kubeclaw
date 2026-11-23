@@ -322,15 +322,7 @@ pub async fn authorize_tool(
     tool_name: &str,
     rationale: Option<&str>,
 ) -> anyhow::Result<bool> {
-    authorize_resource(
-        policy,
-        ctx.principal,
-        &ctx.channel_instance,
-        format!("tool:{tool_name}"),
-        rationale,
-        ctx.agent_run(),
-    )
-    .await
+    authorize_tool_via(policy, ctx, tool_name, rationale, None).await
 }
 
 /// Same check as `authorize_tool`, but scoped to the CAPABILITY as a whole (`capability:<name>`). Used by listing's
@@ -378,7 +370,24 @@ pub async fn authorize_capability_tool(
 /// `agent:<name>` for the subagent profile `name` (verb `invoke`), under the channel ceiling like every tool check. Audited like every
 /// decision, with `ctx.agent_run()` as lineage.
 pub async fn authorize_agent(policy: &dyn PolicyEngine, ctx: &TurnContext, profile: &str) -> anyhow::Result<bool> {
-    authorize_resource(policy, ctx.principal, &ctx.channel_instance, format!("agent:{profile}"), None, ctx.agent_run()).await
+    authorize_agent_via(policy, ctx, profile, None).await
+}
+
+/// `authorize_tool` with an optional `via` (`capability:<name>`) for a call made by a capability on the turn's behalf: set on the request
+/// and its audit row (docs/specs/2026-11-23-v2-gateway-agent-runs.md G3). `None` is exactly `authorize_tool`.
+pub async fn authorize_tool_via(
+    policy: &dyn PolicyEngine,
+    ctx: &TurnContext,
+    tool_name: &str,
+    rationale: Option<&str>,
+    via: Option<&str>,
+) -> anyhow::Result<bool> {
+    authorize_resource_via(policy, ctx.principal, &ctx.channel_instance, format!("tool:{tool_name}"), rationale, ctx.agent_run(), via).await
+}
+
+/// `authorize_agent` with an optional `via` (see `authorize_tool_via`).
+pub async fn authorize_agent_via(policy: &dyn PolicyEngine, ctx: &TurnContext, profile: &str, via: Option<&str>) -> anyhow::Result<bool> {
+    authorize_resource_via(policy, ctx.principal, &ctx.channel_instance, format!("agent:{profile}"), None, ctx.agent_run(), via).await
 }
 
 /// D0 (docs/specs/2026-10-02-v2-capability-composition.md §5, arch §5.4):
@@ -411,13 +420,25 @@ async fn authorize_resource(
     rationale: Option<&str>,
     agent_run: Option<uuid::Uuid>,
 ) -> anyhow::Result<bool> {
+    authorize_resource_via(policy, principal, channel_instance, resource, rationale, agent_run, None).await
+}
+
+async fn authorize_resource_via(
+    policy: &dyn PolicyEngine,
+    principal: kubeclaw_store::PrincipalId,
+    channel_instance: &str,
+    resource: String,
+    rationale: Option<&str>,
+    agent_run: Option<uuid::Uuid>,
+    via: Option<&str>,
+) -> anyhow::Result<bool> {
     let decision = policy
         .authorize(&AuthzRequest {
             principal,
             verb: Verb::Invoke,
             resource: ResourceRef(resource),
             channel: Some(ChannelInstanceId(channel_instance.to_string())),
-            via: None,
+            via: via.map(str::to_string),
             rationale: rationale.map(str::to_string),
             // Lineage only (Q20): the run an inner call belongs to, `None` outside a subagent run.
             agent_run,
@@ -1218,6 +1239,7 @@ mod d0_tests {
 
     fn ctx() -> TurnContext {
         TurnContext {
+            started_via: None,
             kind: crate::turn::TurnKind::Inbound,
             native_identity: None,
             native_message_id: None,

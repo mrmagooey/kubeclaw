@@ -80,8 +80,26 @@ pub fn uses_name_errors(own_name: &str, uses: &Uses) -> Vec<String> {
             ));
         }
     }
+    if uses.agents.len() > kubeclaw_store::registry::MAX_USES_AGENTS {
+        errs.push(format!(
+            "uses.agents lists {} profiles, at most {} are allowed",
+            uses.agents.len(),
+            kubeclaw_store::registry::MAX_USES_AGENTS
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for name in &uses.agents {
+        if !valid_agent_profile_name(name) {
+            errs.push(format!("uses.agents names {name:?}, which is not an agent profile name (lower-case letters, digits and single underscores, at most 61)"));
+        }
+        if !seen.insert(name.as_str()) {
+            errs.push(format!("uses.agents names {name:?} more than once"));
+        }
+    }
     errs
 }
+
+use crate::agent_names::valid_agent_profile_name;
 
 /// Spec R15 (tools only, EVERY tool, matching the run-time guard in `K8sJobRunner`): a tool may
 /// not declare a credential whose catalog entry's `base_url_envs` sets a name the coordinator
@@ -1988,6 +2006,22 @@ mod tests {
         assert!(capability_name_errors(&l62)[0].contains("61"));
     }
 
+    /// The turn's `agent_names::valid_capability_name` and the admin's `capability_name_errors` (plus the schema's charset and non-empty
+    /// rule, which `capability_name_errors` leaves to the schema) are two implementations of one rule: they must agree on every name.
+    #[test]
+    fn valid_capability_name_agrees_with_capability_name_errors_plus_the_schema_charset() {
+        let schema_ok = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        let (l61, l62) = ("a".repeat(61), "a".repeat(62));
+        let table = [
+            "echo", "a", "7", "my_cap", "a1_b2_c3", "9lives", l61.as_str(), "a__b", "_a", "a_", "_", "__", "a___b", "a_b_", l62.as_str(), "", "Echo",
+            "my-cap", "a b", "caf\u{e9}", "a.b", "capability:x",
+        ];
+        for n in table {
+            let rust_rules = schema_ok(n) && capability_name_errors(n).is_empty();
+            assert_eq!(crate::agent_names::valid_capability_name(n), rust_rules, "drift on {n:?}");
+        }
+    }
+
     /// The schema `name` pattern and the Rust rules must not drift: schema acceptance == Rust rules AND the charset.
     #[test]
     fn capability_name_schema_agrees_with_rust_rules_plus_charset() {
@@ -2385,6 +2419,23 @@ mod tests {
             3,
             "kubeclaw / kubeclaw_* / kubeclaw-* are all reserved: {reserved:?}"
         );
+    }
+
+    #[test]
+    fn uses_agents_names_are_validated_like_profile_names() {
+        let with = |agents: Vec<String>| Uses { agents, ..Uses::default() };
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(uses_name_errors("c", &with(names(&["general", "research_agent", "a1"]))).is_empty(), "positive control");
+        for bad in ["", "A", "a-b", "_a", "a__b", "a/b", &"a".repeat(62)] {
+            assert_eq!(uses_name_errors("c", &with(names(&[bad]))).len(), 1, "{bad:?}");
+        }
+        let dup = uses_name_errors("c", &with(names(&["general", "general"])));
+        assert_eq!(dup.len(), 1, "{dup:?}");
+        let twenty: Vec<String> = (0..20).map(|i| format!("p{i}")).collect();
+        assert!(uses_name_errors("c", &with(twenty.clone())).is_empty(), "20 is allowed");
+        let mut twenty_one = twenty;
+        twenty_one.push("p20".into());
+        assert_eq!(uses_name_errors("c", &with(twenty_one)).len(), 1, "21 is refused");
     }
 
     #[test]

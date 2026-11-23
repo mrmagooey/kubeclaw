@@ -66,7 +66,7 @@ mod task_routes;
 mod tool_surface_routes;
 mod turn_routes;
 mod user_routes;
-mod validation;
+pub(crate) mod validation;
 pub use validation::AgentLimits;
 
 /// (fu-4, review follow-up) A drop-in replacement for `axum::Json<T>` on
