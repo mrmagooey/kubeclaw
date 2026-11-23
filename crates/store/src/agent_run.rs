@@ -359,15 +359,19 @@ pub async fn finish_pending_of_ended_tasks(pool: &PgPool) -> anyhow::Result<Vec<
     .await?)
 }
 
-/// L5: one statement renews the lease of every `running` row `owner` holds and returns their ids. Conditional on status only: a renew
-/// racing recovery is decided by whichever conditional UPDATE commits first (recovery re-checks `lease_until < now()`).
-pub async fn renew_leases(pool: &PgPool, owner: Uuid, lease: Duration) -> anyhow::Result<Vec<Uuid>> {
+/// L5: one statement renews the lease of every `running` row `owner` holds that is LIVE in the caller's process and returns their ids:
+/// every foreground row (it runs inside a turn of this process) and the background rows listed in `live_background` (the registry
+/// snapshot the caller took before the statement). A background row that left the registry (a self-stop that could not write, any other
+/// drop) is NOT renewed, so its lease lapses and recovery takes it. Conditional on status: a renew racing recovery is decided by
+/// whichever conditional UPDATE commits first (recovery re-checks `lease_until < now()`).
+pub async fn renew_leases(pool: &PgPool, owner: Uuid, lease: Duration, live_background: &[Uuid]) -> anyhow::Result<Vec<Uuid>> {
     Ok(sqlx::query_scalar(
         "UPDATE agent_run SET lease_until = now() + make_interval(secs => $2) \
-         WHERE owner_instance = $1 AND status = 'running' RETURNING id",
+         WHERE owner_instance = $1 AND status = 'running' AND (mode = 'foreground' OR id = ANY($3)) RETURNING id",
     )
     .bind(owner)
     .bind(secs(lease))
+    .bind(live_background)
     .fetch_all(pool)
     .await?)
 }

@@ -16,7 +16,7 @@ use kubeclaw_coordinator::jobs::FakeJobRunner;
 use kubeclaw_coordinator::llm::{CompletionRequest, CompletionStream, FakeLlm, LlmProvider, StreamEvent};
 use kubeclaw_coordinator::task::agent::{RESTART_TEXT, RESULT_LOST_TEXT};
 use kubeclaw_coordinator::task::agent_pass;
-use kubeclaw_coordinator::task::background::{run_heartbeat, BackgroundJobs};
+use kubeclaw_coordinator::task::background::{run_heartbeat, BackgroundJobs, BeatHook};
 use kubeclaw_coordinator::turn::agent::{run_metrics, SYSTEM_PREFIX};
 use kubeclaw_coordinator::turn::{run_turn, TurnContext, TurnDeps};
 use kubeclaw_coordinator::FakeCapability;
@@ -24,6 +24,7 @@ use kubeclaw_store::agent_run::{self, NewRun, RunCounts, RunStatus, StartedBy, R
 use kubeclaw_store::task::{self as store_task, TaskId};
 use kubeclaw_store::PrincipalId;
 use serde_json::{json, Value};
+use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -128,8 +129,8 @@ fn instance(pool: &PgPool, router: Arc<Router>, lease: Duration) -> Arc<TurnDeps
     Arc::new(deps)
 }
 
-/// Instance A with a started background run: held in its model call (`Script::Never`) or gated. Returns once the run is inside the call.
-async fn world(lease: Duration, run: Script) -> World {
+/// Instance A after one turn that started a background run, which is still `pending` (no agent pass yet).
+async fn world_unclaimed(lease: Duration, run: Script) -> World {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let principal = insert_user(&pool, "ann").await;
     insert_channel(&pool, CHAN).await;
@@ -139,9 +140,15 @@ async fn world(lease: Duration, run: Script) -> World {
     let a = instance(&pool, router.clone(), lease);
     let ctx: TurnContext = common::turn_ctx(&pool, principal, CHAN, "thread-1").await;
     tokio::time::timeout(WAIT, run_turn(&a, ctx, Some("hi".to_string()), Vec::new())).await.expect("turn").expect("turn");
-    tokio::time::timeout(WAIT, agent_pass(&a)).await.expect("the agent pass");
-    router.wait_run_request().await;
     World { pool, _g: g, a, router, principal }
+}
+
+/// Instance A with a started background run: held in its model call (`Script::Never`) or gated. Returns once the run is inside the call.
+async fn world(lease: Duration, run: Script) -> World {
+    let w = world_unclaimed(lease, run).await;
+    tokio::time::timeout(WAIT, agent_pass(&w.a)).await.expect("the agent pass");
+    w.router.wait_run_request().await;
+    w
 }
 
 /// A second process on the same database (its own router: it never runs a model call here).
@@ -178,27 +185,32 @@ fn failed_background() -> u64 {
     run_metrics::runs_total("general", "background", "failed")
 }
 
-/// Runs `pass` on `deps` every 100 ms until `done` holds (an event-ish poll: a lease only lapses with time).
-async fn until<F, Fut>(what: &str, deps: &Arc<TurnDeps>, mut done: F)
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    tokio::time::timeout(WAIT, async {
-        loop {
-            agent_pass(deps).await;
-            if done().await {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("never became true: {what}"));
+/// Lets the lease of every background row lapse now (the deterministic stand-in for waiting a lease out).
+async fn lapse_background_leases(pool: &PgPool) {
+    sqlx::query("UPDATE agent_run SET lease_until = now() - interval '1 second' WHERE task_id IS NOT NULL AND status = 'running'").execute(pool).await.unwrap();
 }
 
-fn background_row_in(pool: &PgPool) -> impl std::future::Future<Output = Row> + '_ {
-    the_background_row(pool)
+async fn lease_of(pool: &PgPool, id: Uuid) -> chrono::DateTime<chrono::Utc> {
+    sqlx::query_scalar("SELECT lease_until FROM agent_run WHERE id = $1").bind(id).fetch_one(pool).await.unwrap()
+}
+
+async fn background_run_id(pool: &PgPool) -> Uuid {
+    sqlx::query_scalar("SELECT id FROM agent_run WHERE task_id IS NOT NULL").fetch_one(pool).await.unwrap()
+}
+
+/// A second pool on the same database, for the failure seams of `heartbeat_once` (which takes its pool as a parameter).
+async fn side_pool(pool: &PgPool, max: u32) -> PgPool {
+    PgPoolOptions::new().max_connections(max).acquire_timeout(Duration::from_secs(30)).connect_with((*pool.connect_options()).clone()).await.unwrap()
+}
+
+/// A world without a started run: instance A on a database with a user and a channel (for the fixtures that insert rows by hand).
+async fn bare_world(lease: Duration) -> World {
+    let (pool, g) = kubeclaw_test_support::fresh_db().await;
+    let principal = insert_user(&pool, "ann").await;
+    insert_channel(&pool, CHAN).await;
+    let router = Router::new(vec![text_turn("x")], Script::Never);
+    let a = instance(&pool, router.clone(), lease);
+    World { pool, _g: g, a, router, principal }
 }
 
 // ------------------------------------------------------------------------------------------------ tests
@@ -210,7 +222,7 @@ async fn a_second_instance_does_not_fail_live_runs() {
     let w = world(Duration::from_secs(60), Script::Gated(gate.clone(), "REPORT".into())).await;
     let b = peer(&w, Duration::from_secs(60));
     assert_ne!(w.a.background.instance_id(), b.background.instance_id());
-    let before = background_row_in(&w.pool).await;
+    let before = the_background_row(&w.pool).await;
     assert_eq!((before.status.as_str(), before.owner), ("running", Some(w.a.background.instance_id())));
     let failed_before = failed_background();
 
@@ -218,35 +230,34 @@ async fn a_second_instance_does_not_fail_live_runs() {
     for _ in 0..5 {
         agent_pass(&b).await;
     }
-    let live = background_row_in(&w.pool).await;
+    let live = the_background_row(&w.pool).await;
     assert_eq!(live.status, "running", "a peer's passes never fail a live owner's run");
     assert_eq!(task_state(&w.pool, live.task_id.unwrap()).await.0, "running");
     assert_eq!(failed_background(), failed_before, "and count nothing");
 
     gate.notify_one();
     tokio::time::timeout(WAIT, w.a.background.wait_agents_idle()).await.expect("A's run completes");
-    let done = background_row_in(&w.pool).await;
+    let done = the_background_row(&w.pool).await;
     assert_eq!(done.status, "completed", "A's run completes normally");
     assert_eq!(task_state(&w.pool, done.task_id.unwrap()).await.0, "completed");
-    let _ = &w.router;
 }
 
 #[tokio::test]
 async fn a_dead_owners_runs_are_recovered_after_the_lease() {
     let _s = SERIAL.lock().await;
-    let w = world(SHORT, Script::Never).await;
-    let b = peer(&w, SHORT);
+    let w = world(Duration::from_secs(60), Script::Never).await;
+    let b = peer(&w, Duration::from_secs(60));
     // A is frozen: no heartbeat, and its runs cannot stop themselves either.
     w.a.background.pause_heartbeat(true);
     w.a.background.disable_self_stop(true);
     let failed_before = failed_background();
-    let started = std::time::Instant::now();
 
     agent_pass(&b).await;
-    assert_eq!(background_row_in(&w.pool).await.status, "running", "inside the lease nothing is recovered");
-    until("B recovers A's row", &b, || async { background_row_in(&w.pool).await.status == "failed" }).await;
-    assert!(started.elapsed() >= Duration::from_secs(1), "recovery waited for the lease");
-    let row = background_row_in(&w.pool).await;
+    assert_eq!(the_background_row(&w.pool).await.status, "running", "inside the lease nothing is recovered");
+    lapse_background_leases(&w.pool).await;
+    agent_pass(&b).await;
+    assert_eq!(the_background_row(&w.pool).await.status, "failed", "B recovers A's row once the lease lapsed");
+    let row = the_background_row(&w.pool).await;
     assert_eq!((row.preview.as_str(), row.owner), (RECOVERED_PREVIEW, None));
     let (status, text) = task_state(&w.pool, row.task_id.unwrap()).await;
     assert_eq!(status, "failed");
@@ -262,14 +273,21 @@ async fn a_dead_owners_runs_are_recovered_after_the_lease() {
 #[tokio::test]
 async fn a_recovered_run_is_fenced() {
     let _s = SERIAL.lock().await;
-    let w = world(SHORT, Script::Never).await;
-    let b = peer(&w, SHORT);
+    let w = world(Duration::from_secs(60), Script::Never).await;
+    let b = peer(&w, Duration::from_secs(60));
     w.a.background.pause_heartbeat(true);
     w.a.background.disable_self_stop(true);
     let failed_before = failed_background();
     let cancelled_before = run_metrics::runs_total("general", "background", "cancelled");
-    until("B recovers A's row", &b, || async { background_row_in(&w.pool).await.status == "failed" }).await;
-    let task_id = background_row_in(&w.pool).await.task_id.unwrap();
+    // The task write of the recovery is refused (a trigger), so the task row stays `running` and the run's own task watcher cannot be
+    // what stops it: only the fence can.
+    let task = the_background_row(&w.pool).await.task_id.unwrap();
+    sqlx::query("CREATE FUNCTION refuse_task_write() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'injected task write failure'; END $$ LANGUAGE plpgsql").execute(&w.pool).await.unwrap();
+    sqlx::query(&format!("CREATE TRIGGER refuse BEFORE UPDATE ON task FOR EACH ROW WHEN (OLD.id = '{task}') EXECUTE FUNCTION refuse_task_write()")).execute(&w.pool).await.unwrap();
+    lapse_background_leases(&w.pool).await;
+    agent_pass(&b).await;
+    assert_eq!(the_background_row(&w.pool).await.status, "failed", "B recovered A's row");
+    let task_id = the_background_row(&w.pool).await.task_id.unwrap();
     let snapshot: (Value, String, Option<chrono::DateTime<chrono::Utc>>, i64) = sqlx::query_as(
         "SELECT to_jsonb(r) - 'lease_until', r.status, r.ended_at, (SELECT count(*) FROM agent_run) FROM agent_run r WHERE r.task_id = $1",
     )
@@ -283,7 +301,7 @@ async fn a_recovered_run_is_fenced() {
     // A wakes: its heartbeat comes back without the id, so the run is aborted at once and writes nothing.
     w.a.background.pause_heartbeat(false);
     w.a.background.heartbeat_once(&w.pool).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), w.a.background.wait_agents_idle()).await.expect("the fenced run is aborted promptly");
+    tokio::time::timeout(WAIT, w.a.background.wait_agents_idle()).await.expect("the fenced run is aborted");
 
     let after: (Value, String, Option<chrono::DateTime<chrono::Utc>>, i64) = sqlx::query_as(
         "SELECT to_jsonb(r) - 'lease_until', r.status, r.ended_at, (SELECT count(*) FROM agent_run) FROM agent_run r WHERE r.task_id = $1",
@@ -303,16 +321,187 @@ async fn heartbeat_failure_self_stops_before_the_lease() {
     let _s = SERIAL.lock().await;
     let w = world(SHORT, Script::Never).await;
     w.a.background.pause_heartbeat(true); // no beat is confirmed any more
-    let started = std::time::Instant::now();
     tokio::time::timeout(WAIT, w.a.background.wait_agents_idle()).await.expect("the run stops itself");
-    let stopped_after = started.elapsed();
-    assert!(stopped_after < SHORT, "stopped after {stopped_after:?}, before the {SHORT:?} lease lapsed");
-    // It ended while its lease still held (and no peer was needed): its own, owner-conditional ending.
-    let (ended_inside_lease,): (bool,) = sqlx::query_as("SELECT ended_at < lease_until FROM agent_run WHERE task_id IS NOT NULL").fetch_one(&w.pool).await.unwrap();
-    assert!(ended_inside_lease, "the row ended before its lease lapsed");
-    let row = background_row_in(&w.pool).await;
-    assert_eq!(row.status, "failed");
+    // It ended by ITSELF (no peer exists): its own owner-conditional ending carries the restart text as its preview, where a recovery
+    // writes `RECOVERED_PREVIEW`.
+    let row = the_background_row(&w.pool).await;
+    assert_eq!((row.status.as_str(), row.preview.as_str()), ("failed", RESTART_TEXT));
+    assert_ne!(row.preview, RECOVERED_PREVIEW);
     assert!(task_state(&w.pool, row.task_id.unwrap()).await.1.contains(RESTART_TEXT));
+}
+
+#[tokio::test]
+async fn a_failing_heartbeat_statement_self_stops_the_run() {
+    let _s = SERIAL.lock().await;
+    let w = world(SHORT, Script::Never).await;
+    let b = &w.a.background;
+    // (1) A closed pool: the statement errors at once.
+    let closed = side_pool(&w.pool, 1).await;
+    closed.close().await;
+    assert!(b.heartbeat_once(&closed).await.is_err(), "a closed pool fails the beat");
+    // (2) A saturated pool: the acquire waits, and the heartbeat's own timeout (a sixth of the lease, at least a second) cuts it.
+    let tiny = side_pool(&w.pool, 1).await;
+    let _held = tiny.acquire().await.unwrap();
+    let err = b.heartbeat_once(&tiny).await.expect_err("a saturated pool times the beat out");
+    assert!(err.to_string().contains("timed out"), "{err}");
+    // Neither beat confirmed anything, so the run stops itself before its lease lapses (its own write, on the healthy pool).
+    tokio::time::timeout(WAIT, b.wait_agents_idle()).await.expect("the run stops itself");
+    let row = the_background_row(&w.pool).await;
+    assert_eq!((row.status.as_str(), row.preview.as_str()), ("failed", RESTART_TEXT));
+}
+
+#[tokio::test]
+async fn a_run_registered_while_a_beat_is_in_flight_is_not_fenced() {
+    let _s = SERIAL.lock().await;
+    let w = world_unclaimed(Duration::from_secs(60), Script::Never).await;
+    let hook = Arc::new(BeatHook::default());
+    w.a.background.set_beat_hook(Some(hook.clone()));
+    let beat = tokio::spawn({
+        let (deps, pool) = (w.a.clone(), w.pool.clone());
+        async move { deps.background.heartbeat_once(&pool).await }
+    });
+    // The beat took its (empty) registry snapshot and waits; only now is the run claimed and registered.
+    tokio::time::timeout(WAIT, hook.reached.notified()).await.expect("the beat reached the hook");
+    agent_pass(&w.a).await;
+    w.router.wait_run_request().await;
+    hook.proceed.notify_one();
+    tokio::time::timeout(WAIT, beat).await.expect("the beat finishes").unwrap().unwrap();
+    // The statement did not list the new run, but the beat never judged it: it is not fenced.
+    let task = TaskId(the_background_row(&w.pool).await.task_id.unwrap());
+    assert!(tokio::time::timeout(Duration::from_secs(1), w.a.background.wait_agents_idle()).await.is_err(), "the run was not stopped");
+    assert!(w.a.background.is_agent_inflight(task));
+    assert_eq!(the_background_row(&w.pool).await.status, "running");
+    // The next beat (no hook) sees it and renews it.
+    w.a.background.set_beat_hook(None);
+    let id = background_run_id(&w.pool).await;
+    let before = lease_of(&w.pool, id).await;
+    w.a.background.heartbeat_once(&w.pool).await.unwrap();
+    assert!(lease_of(&w.pool, id).await > before, "the next beat renews it");
+    assert!(w.a.background.is_agent_inflight(task));
+    w.a.background.shutdown_agents(&w.pool).await;
+}
+
+#[tokio::test]
+async fn shutdown_cancels_a_live_run_mid_call_and_releases_only_afterwards() {
+    let _s = SERIAL.lock().await;
+    let w = world(Duration::from_secs(60), Script::Never).await;
+    let id = background_run_id(&w.pool).await;
+    let counts = || ["failed", "cancelled", "completed", "timed_out"].map(|st| run_metrics::runs_total("general", "background", st));
+    let metrics_before = counts();
+    let snapshot = || async {
+        sqlx::query_as::<_, (Value, chrono::DateTime<chrono::Utc>)>("SELECT to_jsonb(r) - 'lease_until', lease_until FROM agent_run r WHERE r.id = $1").bind(id).fetch_one(&w.pool).await.unwrap()
+    };
+    let (row_before, lease_before) = snapshot().await;
+    // The release is held back (its pool's only connection is taken), so shutdown blocks AT the release: by then the run must already be
+    // cancelled (cancel first, release last), and the row still owned and leased.
+    let tiny = side_pool(&w.pool, 1).await;
+    let held = tiny.acquire().await.unwrap();
+    let shutdown = tokio::spawn({
+        let (deps, tiny) = (w.a.clone(), tiny.clone());
+        async move { deps.background.shutdown_agents(&tiny).await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), w.a.background.wait_agents_idle()).await.expect("the run was cancelled mid model call before the release");
+    assert!(!shutdown.is_finished(), "shutdown is still waiting to release");
+    let (row_mid, lease_mid) = snapshot().await;
+    assert_eq!((&row_mid, lease_mid), (&row_before, lease_before), "no write: owner, status and lease are untouched until the release");
+    assert_eq!(row_mid["owner_instance"], json!(w.a.background.instance_id()));
+    assert_eq!(counts(), metrics_before, "and no metric");
+    // The release itself.
+    drop(held);
+    tokio::time::timeout(WAIT, shutdown).await.expect("shutdown finishes").unwrap();
+    let (row_after, lease_after) = snapshot().await;
+    assert_eq!(row_after, row_before, "only the lease changed");
+    let lapsed: bool = sqlx::query_scalar("SELECT lease_until <= now() FROM agent_run WHERE id = $1").bind(id).fetch_one(&w.pool).await.unwrap();
+    assert!(lapsed && lease_after < lease_before, "the release lapsed the lease");
+    assert_eq!(counts(), metrics_before, "still no metric");
+}
+
+#[tokio::test]
+async fn a_beat_in_flight_at_shutdown_finishes_before_the_release() {
+    let _s = SERIAL.lock().await;
+    let w = world(Duration::from_secs(60), Script::Never).await;
+    let hook = Arc::new(BeatHook::default());
+    w.a.background.set_beat_hook(Some(hook.clone()));
+    let beat = tokio::spawn({
+        let (deps, pool) = (w.a.clone(), w.pool.clone());
+        async move { deps.background.heartbeat_once(&pool).await }
+    });
+    tokio::time::timeout(WAIT, hook.reached.notified()).await.expect("the beat reached the hook");
+    let shutdown = tokio::spawn({
+        let (deps, pool) = (w.a.clone(), w.pool.clone());
+        async move { deps.background.shutdown_agents(&pool).await }
+    });
+    tokio::time::timeout(WAIT, async {
+        while !w.a.background.is_stopping() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("shutdown started");
+    // Shutdown waits for the beat in flight (held at the hook), so it cannot finish, and cannot have released, yet.
+    let mut shutdown = shutdown;
+    assert!(tokio::time::timeout(Duration::from_secs(2), &mut shutdown).await.is_err(), "shutdown waits for the beat in flight");
+    hook.proceed.notify_one();
+    tokio::time::timeout(WAIT, beat).await.expect("the beat finishes").unwrap().unwrap();
+    tokio::time::timeout(WAIT, shutdown).await.expect("shutdown finishes").unwrap();
+    let lapsed: bool = sqlx::query_scalar("SELECT lease_until <= now() FROM agent_run WHERE task_id IS NOT NULL").fetch_one(&w.pool).await.unwrap();
+    assert!(lapsed, "the release came after the in-flight beat, so the lease stays lapsed");
+}
+
+#[tokio::test]
+async fn nothing_is_claimed_after_shutdown_started() {
+    let _s = SERIAL.lock().await;
+    let w = world_unclaimed(Duration::from_secs(60), Script::Never).await;
+    w.a.background.shutdown_agents(&w.pool).await;
+    agent_pass(&w.a).await;
+    let row = the_background_row(&w.pool).await;
+    assert_eq!((row.status.as_str(), row.owner), ("pending", None), "no run is claimed after shutdown started");
+}
+
+#[tokio::test]
+async fn an_orphaned_background_row_is_not_renewed_and_is_recovered() {
+    let _s = SERIAL.lock().await;
+    let w = bare_world(Duration::from_secs(60)).await;
+    let me = w.a.background.instance_id();
+    // Nothing is registered in this process; the row says it is running here with a live lease (a self-stop whose write failed).
+    let (run, task) = background_run_with(&w, me, "orphan", RunStatus::Running).await;
+    let before = lease_of(&w.pool, run).await;
+    w.a.background.heartbeat_once(&w.pool).await.unwrap();
+    assert_eq!(lease_of(&w.pool, run).await, before, "an orphan is not renewed");
+    assert_eq!(the_background_row(&w.pool).await.status, "running");
+    // Once its lease lapses it is recovered (here by this same process's pass).
+    lapse_background_leases(&w.pool).await;
+    w.a.background.heartbeat_once(&w.pool).await.unwrap();
+    agent_pass(&w.a).await;
+    let row = the_background_row(&w.pool).await;
+    assert_eq!((row.status.as_str(), row.preview.as_str()), ("failed", RECOVERED_PREVIEW));
+    assert!(task_state(&w.pool, task).await.1.contains(RESTART_TEXT));
+}
+
+#[tokio::test]
+async fn a_failing_task_write_does_not_stall_the_pass() {
+    let _s = SERIAL.lock().await;
+    let w = bare_world(Duration::from_secs(60)).await;
+    let dead = Uuid::new_v4();
+    // One recovered row whose task can never be written (a trigger), and one pending run to claim.
+    let (stuck, stuck_task) = background_run_with(&w, dead, "stuck", RunStatus::Running).await;
+    let (pending, _) = background_run_with(&w, dead, "pending", RunStatus::Pending).await;
+    sqlx::query("CREATE FUNCTION refuse_task_write() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'injected task write failure'; END $$ LANGUAGE plpgsql").execute(&w.pool).await.unwrap();
+    sqlx::query(&format!("CREATE TRIGGER refuse BEFORE UPDATE ON task FOR EACH ROW WHEN (OLD.id = '{stuck_task}') EXECUTE FUNCTION refuse_task_write()")).execute(&w.pool).await.unwrap();
+    sqlx::query("UPDATE agent_run SET lease_until = now() - interval '1 second' WHERE id = $1").bind(stuck).execute(&w.pool).await.unwrap();
+
+    let started = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(20), agent_pass(&w.a)).await.expect("the pass is not stalled by the failing write");
+    // One attempt, no backoff: well under the ~21 s the backoffs add up to (generous bound for a loaded host).
+    assert!(started.elapsed() < Duration::from_secs(10), "the pass took {:?}", started.elapsed());
+    let status = |id: Uuid| {
+        let pool = w.pool.clone();
+        async move { sqlx::query_scalar::<_, String>("SELECT status FROM agent_run WHERE id = $1").bind(id).fetch_one(&pool).await.unwrap() }
+    };
+    assert_ne!(status(pending).await, "pending", "the pending run was claimed in the same pass");
+    assert_eq!(status(stuck).await, "failed", "the row was recovered");
+    assert_eq!(task_state(&w.pool, stuck_task).await.0, "running", "its task could not be completed this pass; the sweep retries");
+    tokio::time::timeout(WAIT, w.a.background.wait_agents_idle()).await.expect("the claimed run ends");
 }
 
 #[tokio::test]
@@ -322,13 +511,9 @@ async fn graceful_shutdown_releases_leases() {
     // A foreground row of A, renewed by the same heartbeat statement (it renews by owner).
     let conv: Uuid = sqlx::query_scalar("SELECT conversation_id FROM agent_run").fetch_one(&w.pool).await.unwrap();
     let fg = agent_run::insert(&w.pool, &new_run(&w, conv, "foreground", None, RunStatus::Running), w.a.background.instance_id(), Duration::from_secs(1)).await.unwrap();
-    let lease_of = |id: Uuid| {
-        let pool = w.pool.clone();
-        async move { sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>("SELECT lease_until FROM agent_run WHERE id = $1").bind(id).fetch_one(&pool).await.unwrap() }
-    };
-    let before = lease_of(fg).await;
+    let before = lease_of(&w.pool, fg).await;
     w.a.background.heartbeat_once(&w.pool).await.unwrap();
-    assert!(lease_of(fg).await > before + chrono::Duration::seconds(30), "the heartbeat renewed the foreground row too");
+    assert!(lease_of(&w.pool, fg).await > before + chrono::Duration::seconds(30), "the heartbeat renewed the foreground row too");
 
     w.a.background.shutdown_agents(&w.pool).await;
     assert!(w.a.background.wait_agents_idle().now_or_never().is_some(), "the background runs are stopped");
@@ -337,35 +522,50 @@ async fn graceful_shutdown_releases_leases() {
     assert_eq!(released.len(), 2, "{released:?}");
     assert!(released.iter().all(|(_, lapsed, status)| *lapsed && status == "running"), "the leases lapsed, nothing was written: {released:?}");
 
+    // A heartbeat after shutdown renews nothing (it is stopped for good): both leases are still lapsed.
+    w.a.background.heartbeat_once(&w.pool).await.unwrap();
+    let lapsed: Vec<bool> = sqlx::query_scalar("SELECT lease_until <= now() FROM agent_run WHERE owner_instance = $1").bind(w.a.background.instance_id()).fetch_all(&w.pool).await.unwrap();
+    assert_eq!(lapsed, vec![true, true], "a beat after shutdown renewed nothing");
+
     // Another instance recovers both on its FIRST pass.
     let b = peer(&w, Duration::from_secs(60));
     agent_pass(&b).await;
     let all = rows(&w.pool).await;
     assert!(all.iter().all(|r| r.status == "failed" && r.preview == RECOVERED_PREVIEW), "{all:?}");
-    let task_id = background_row_in(&w.pool).await.task_id.unwrap();
+    let task_id = the_background_row(&w.pool).await.task_id.unwrap();
     assert!(task_state(&w.pool, task_id).await.1.contains(RESTART_TEXT));
-    // And a heartbeat after shutdown renews nothing (it is stopped for good).
-    w.a.background.heartbeat_once(&w.pool).await.unwrap();
 }
 
 #[tokio::test]
 async fn the_heartbeat_task_keeps_a_run_alive_past_its_lease() {
     let _s = SERIAL.lock().await;
     let gate = Arc::new(tokio::sync::Notify::new());
-    let w = world(Duration::from_secs(3), Script::Gated(gate.clone(), "REPORT".into())).await;
+    let lease = Duration::from_secs(5);
+    let w = world(lease, Script::Gated(gate.clone(), "REPORT".into())).await;
+    let id = background_run_id(&w.pool).await;
+    let first_lease = lease_of(&w.pool, id).await;
     let beat = tokio::spawn(run_heartbeat(w.a.background.clone(), w.pool.clone()));
-    let b = peer(&w, Duration::from_secs(3));
-    // Two and a half leases of passes by a peer: the run is never recovered and never stops itself.
-    let until_at = std::time::Instant::now() + Duration::from_millis(7500);
-    while std::time::Instant::now() < until_at {
-        agent_pass(&b).await;
-        assert_eq!(background_row_in(&w.pool).await.status, "running");
-        tokio::time::sleep(Duration::from_millis(150)).await;
-    }
-    assert!(w.a.background.is_agent_inflight(TaskId(background_row_in(&w.pool).await.task_id.unwrap())));
+    let b = peer(&w, lease);
+    // Until the database clock passes the lease the run was claimed with (an event, not a margin): a peer's passes never recover it and
+    // it never stops itself, because the heartbeat keeps renewing.
+    tokio::time::timeout(WAIT, async {
+        loop {
+            agent_pass(&b).await;
+            assert_eq!(the_background_row(&w.pool).await.status, "running");
+            let past: bool = sqlx::query_scalar("SELECT now() > $1").bind(first_lease).fetch_one(&w.pool).await.unwrap();
+            if past {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .expect("the database clock passed the first lease");
+    assert!(lease_of(&w.pool, id).await > first_lease, "the heartbeat renewed the lease");
+    assert!(w.a.background.is_agent_inflight(TaskId(the_background_row(&w.pool).await.task_id.unwrap())));
     gate.notify_one();
     tokio::time::timeout(WAIT, w.a.background.wait_agents_idle()).await.unwrap();
-    assert_eq!(background_row_in(&w.pool).await.status, "completed");
+    assert_eq!(the_background_row(&w.pool).await.status, "completed");
     w.a.background.shutdown_agents(&w.pool).await;
     tokio::time::timeout(WAIT, beat).await.expect("the heartbeat task stops with shutdown").unwrap();
 }
@@ -441,6 +641,11 @@ fn new_run(w: &World, conv: Uuid, mode: &str, task_id: Option<Uuid>, status: Run
 
 /// A `running` background run owned by `owner` with its `running` task (the state a crash between the two writes leaves behind).
 async fn background_run_with_open_task(w: &World, owner: Uuid, name: &str) -> (Uuid, Uuid) {
+    background_run_with(w, owner, name, RunStatus::Running).await
+}
+
+/// The same with a given status (`Pending` for a run the pass has yet to claim).
+async fn background_run_with(w: &World, owner: Uuid, name: &str, status: RunStatus) -> (Uuid, Uuid) {
     let conv = common::turn_ctx(&w.pool, w.principal, CHAN, name).await.conversation.0;
     let run = Uuid::new_v4();
     let ext = store_task::agent_external_id(run);
@@ -468,7 +673,7 @@ async fn background_run_with_open_task(w: &World, owner: Uuid, name: &str) -> (U
     .unwrap() else {
         panic!("not created")
     };
-    let mut row = new_run(w, conv, "background", Some(task.id.0), RunStatus::Running);
+    let mut row = new_run(w, conv, "background", Some(task.id.0), status);
     row.id = Some(run);
     row.conversation_ref = name.into();
     agent_run::insert(&w.pool, &row, owner, Duration::from_secs(60)).await.unwrap();

@@ -419,7 +419,7 @@ async fn renew_returns_only_the_callers_running_rows() {
     let theirs = running(&w, b).await;
     agent_run::finish(&w.pool, ended, a, RunStatus::Completed, &RunCounts::default(), "").await.unwrap();
     sqlx::query("UPDATE agent_run SET lease_until = now() + interval '1 second' WHERE id = ANY($1)").bind(vec![mine, ended, theirs]).execute(&w.pool).await.unwrap();
-    let got = agent_run::renew_leases(&w.pool, a, LEASE).await.unwrap();
+    let got = agent_run::renew_leases(&w.pool, a, LEASE, &[]).await.unwrap();
     assert_eq!(got, vec![mine]);
     let pool = w.pool.clone();
     let secs = |id| { let pool = pool.clone(); async move { (agent_run::get(&pool, id).await.unwrap().unwrap().lease_until.unwrap() - chrono::Utc::now()).num_seconds() } };
@@ -619,7 +619,7 @@ async fn a_renew_racing_a_recover_has_one_winner() {
     // Renew commits first: the row is no longer expired, recovery takes nothing.
     let first = running(&w, a).await;
     expire(&w, first).await;
-    assert_eq!(agent_run::renew_leases(&w.pool, a, LEASE).await.unwrap(), vec![first]);
+    assert_eq!(agent_run::renew_leases(&w.pool, a, LEASE, &[]).await.unwrap(), vec![first]);
     assert!(agent_run::recover_expired(&w.pool, 10).await.unwrap().is_empty(), "the renew won");
     assert_eq!(agent_run::get(&w.pool, first).await.unwrap().unwrap().status, "running");
     // Recover commits first: the renew finds no running row of the owner.
@@ -627,14 +627,14 @@ async fn a_renew_racing_a_recover_has_one_winner() {
     expire(&w, second).await;
     let got = agent_run::recover_expired(&w.pool, 10).await.unwrap();
     assert_eq!(got.iter().map(|r| r.id).collect::<Vec<_>>(), vec![second]);
-    let renewed = agent_run::renew_leases(&w.pool, a, LEASE).await.unwrap();
+    let renewed = agent_run::renew_leases(&w.pool, a, LEASE, &[]).await.unwrap();
     assert!(!renewed.contains(&second), "the recover won; the renew is a no-op for that row");
     assert_eq!(agent_run::get(&w.pool, second).await.unwrap().unwrap().status, "failed");
     // Concurrent: exactly one of the two outcomes, never both and never a revived row.
     for _ in 0..10 {
         let id = running(&w, a).await;
         expire(&w, id).await;
-        let (r, c) = tokio::join!(agent_run::renew_leases(&w.pool, a, LEASE), agent_run::recover_expired(&w.pool, 10));
+        let (r, c) = tokio::join!(agent_run::renew_leases(&w.pool, a, LEASE, &[]), agent_run::recover_expired(&w.pool, 10));
         let (renewed, recovered) = (r.unwrap().contains(&id), c.unwrap().iter().any(|x| x.id == id));
         let status = agent_run::get(&w.pool, id).await.unwrap().unwrap().status;
         match (renewed, recovered) {
@@ -652,8 +652,26 @@ async fn renew_renews_a_null_lease_running_row_of_this_owner() {
     let a = Uuid::new_v4();
     let id = running(&w, a).await;
     sqlx::query("UPDATE agent_run SET lease_until = NULL WHERE id = $1").bind(id).execute(&w.pool).await.unwrap();
-    assert_eq!(agent_run::renew_leases(&w.pool, a, LEASE).await.unwrap(), vec![id]);
+    assert_eq!(agent_run::renew_leases(&w.pool, a, LEASE, &[]).await.unwrap(), vec![id]);
     let secs = (agent_run::get(&w.pool, id).await.unwrap().unwrap().lease_until.unwrap() - chrono::Utc::now()).num_seconds();
     assert!(secs > 50, "a NULL lease becomes now + lease");
     assert!(agent_run::recover_expired(&w.pool, 10).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn renew_skips_a_background_row_that_is_not_live() {
+    let w = world().await;
+    let a = Uuid::new_v4();
+    let (live, _) = claimed_background(&w, a).await;
+    let (orphan, _) = claimed_background(&w, a).await;
+    let fg = running(&w, a).await;
+    sqlx::query("UPDATE agent_run SET lease_until = now() + interval '1 second' WHERE id = ANY($1)").bind(vec![live, orphan, fg]).execute(&w.pool).await.unwrap();
+    let mut got = agent_run::renew_leases(&w.pool, a, LEASE, &[live]).await.unwrap();
+    got.sort();
+    let mut want = vec![live, fg];
+    want.sort();
+    assert_eq!(got, want, "the listed background row and the foreground row are renewed, the orphan is not");
+    let left = |id| { let pool = w.pool.clone(); async move { (agent_run::get(&pool, id).await.unwrap().unwrap().lease_until.unwrap() - chrono::Utc::now()).num_seconds() } };
+    assert!(left(orphan).await < 5, "the orphan keeps its lapsing lease");
+    assert!(left(live).await > 50 && left(fg).await > 50);
 }

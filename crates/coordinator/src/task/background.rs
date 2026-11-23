@@ -5,7 +5,6 @@
 use super::audit_task;
 use super::background_text::{TOOL_COULD_NOT_BE_RUN, TOOL_POD_LOST};
 use crate::config::BackgroundConfig;
-use chrono::{DateTime, Utc};
 use crate::config::BACKGROUND_TOKEN_SLACK;
 use crate::jobs::{
     BackgroundStart, BgObservation, DeleteOutcome, JobResult, JobRunner, StartOutcome,
@@ -13,6 +12,7 @@ use crate::jobs::{
 };
 use crate::quota::{self, QuotaDecision, QuotaKind};
 use crate::turn::{delegation, job_result_to_content, TurnContext, TurnDeps};
+use chrono::{DateTime, Utc};
 use futures::FutureExt;
 use kubeclaw_store::task::{self, CompleteOutcome, TaskId, TaskRow, TaskStatus};
 use kubeclaw_store::task::{CreateOutcome, NewTask};
@@ -108,9 +108,20 @@ pub struct BackgroundJobs {
     stopping: std::sync::atomic::AtomicBool,
     /// Held across one heartbeat, so `shutdown_agents` can wait for an in-flight one before releasing the leases.
     heartbeat_gate: tokio::sync::Mutex<()>,
+    /// Test seam: when set, a heartbeat pauses between its registry snapshot and its statement (see `BeatHook`).
+    beat_hook: Mutex<Option<Arc<BeatHook>>>,
     stopped: Notify,
     /// The pauses between attempts to store a subagent run's result (production: the supervisor's 1 s, 5 s, 15 s).
     agent_backoffs: Mutex<Vec<Duration>>,
+}
+
+/// Test seam (`BackgroundJobs::set_beat_hook`): a heartbeat that has taken its registry snapshot signals `reached` and waits for `proceed`
+/// before it runs its statement, so a test can register a run, or start a shutdown, while a beat is in flight.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct BeatHook {
+    pub reached: Notify,
+    pub proceed: Notify,
 }
 
 /// How long `shutdown_agents` waits for the stopped runs to leave the in-flight set.
@@ -244,6 +255,7 @@ impl BackgroundJobs {
             self_stop_disabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stopping: std::sync::atomic::AtomicBool::new(false),
             heartbeat_gate: tokio::sync::Mutex::new(()),
+            beat_hook: Mutex::new(None),
             stopped: Notify::new(),
             agent_backoffs: Mutex::new(AGENT_FINISH_BACKOFFS.to_vec()),
         }
@@ -321,18 +333,43 @@ impl BackgroundJobs {
         self.self_stop_disabled.store(disabled, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Registers a background run's stop handle (L5). `claimed` is the monotonic instant taken before the claim statement that gave the run
-    /// its lease. Dropping the returned handle removes it.
-    pub(crate) fn register_run(&self, run_id: Uuid, claimed: MonoInstant) -> RunHandle {
-        let stop = Arc::new(RunStop { token: CancellationToken::new(), reason: Mutex::new(None) });
-        self.run_stops.lock().unwrap().insert(run_id, stop.clone());
-        RunHandle { run_id, stop, claimed, confirmed: self.confirmed.subscribe(), lease: self.agent_lease(), registry: self.run_stops.clone(), self_stop_disabled: self.self_stop_disabled.clone() }
+    /// Test seam: installs (`Some`) or removes (`None`) the heartbeat hook.
+    #[doc(hidden)]
+    pub fn set_beat_hook(&self, hook: Option<Arc<BeatHook>>) {
+        *self.beat_hook.lock().unwrap() = hook;
     }
 
-    /// L5: ONE heartbeat. Renews every `running` row this process owns (foreground rows too: the statement is by owner) and aborts every
+    /// True once `shutdown_agents` started: no run is claimed or registered after it.
+    pub fn is_stopping(&self) -> bool {
+        self.stopping.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Registers a background run's stop handle (L5). `claimed` is the monotonic instant taken before the claim statement that gave the run
+    /// its lease. Dropping the returned handle removes it. `None` once the process is stopping: the check is made under the registry lock,
+    /// and `shutdown_agents` sets `stopping` before it reads the registry, so a run is either refused or seen (and cancelled) by it.
+    pub(crate) fn register_run(&self, run_id: Uuid, claimed: MonoInstant) -> Option<RunHandle> {
+        let stop = Arc::new(RunStop { token: CancellationToken::new(), reason: Mutex::new(None) });
+        {
+            let mut registry = self.run_stops.lock().unwrap();
+            if self.is_stopping() {
+                return None;
+            }
+            registry.insert(run_id, stop.clone());
+        }
+        Some(RunHandle { run_id, stop, claimed, confirmed: self.confirmed.subscribe(), lease: self.agent_lease(), registry: self.run_stops.clone(), self_stop_disabled: self.self_stop_disabled.clone() })
+    }
+
+    /// L5: ONE heartbeat. Renews the live `running` rows this process owns (see below) and aborts every
     /// background run that was in flight BEFORE the statement and is missing from its result (recovered by another process: fenced). On
     /// success records the instant taken before the statement as the last confirmation. An `Err` (timeout, database error) confirms
     /// nothing, so the runs' own timers stop them before their lease lapses.
+    ///
+    /// Only rows that are live HERE are renewed: every foreground row of this owner and the background rows in the registry snapshot. A
+    /// background row that left the registry (a self-stop whose write failed, any other drop) is not renewed and lapses, so recovery takes it.
+    ///
+    /// Documented limit: a FOREGROUND run whose heartbeats keep failing is not stopped by this process (it runs inside its parent turn), so
+    /// once its lease lapses a peer can recover it as `failed` while it is still running. Its own later writes are fenced (owner-conditional),
+    /// so it cannot overwrite the recovery; its turn still gets its result.
     #[doc(hidden)]
     pub async fn heartbeat_once(&self, pool: &PgPool) -> anyhow::Result<()> {
         if self.heartbeat_paused.load(std::sync::atomic::Ordering::SeqCst) {
@@ -346,8 +383,14 @@ impl BackgroundJobs {
         // The runs registered before the statement starts are in the database as ours already (the claim committed before the
         // registration), so a statement that does not list one really lost it; a run registered later is not judged by this beat.
         let before: Vec<(Uuid, Arc<RunStop>)> = self.run_stops.lock().unwrap().iter().map(|(id, s)| (*id, s.clone())).collect();
+        let live_ids: Vec<Uuid> = before.iter().map(|(id, _)| *id).collect();
+        let hook = self.beat_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook.reached.notify_one();
+            hook.proceed.notified().await;
+        }
         let started = MonoInstant::now();
-        let renewed = tokio::time::timeout(heartbeat_timeout(lease), kubeclaw_store::agent_run::renew_leases(pool, self.instance_id, lease))
+        let renewed = tokio::time::timeout(heartbeat_timeout(lease), kubeclaw_store::agent_run::renew_leases(pool, self.instance_id, lease, &live_ids))
             .await
             .map_err(|_| anyhow::anyhow!("the lease heartbeat timed out"))??;
         self.confirmed.send_if_modified(|c| {
