@@ -119,6 +119,8 @@ A PUT whose tool item matches no registered tool or capability prefix warns.
 
 ### 4.3 The run loop (`turn::agent`)
 
+Q12 (serial inner segments) is reversed by docs/specs/2026-11-23-v2-subagent-hardening.md D8.
+
 ```
 admit → insert agent_run (foreground: running; background: pending, then the agent pass claims it) → snapshot profile → effective tools (Q6) → fresh TurnApprovals/GuardAuthz/TurnTrail/TurnRichState
 loop i in 0..max_iterations:

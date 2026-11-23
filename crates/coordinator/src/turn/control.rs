@@ -377,6 +377,14 @@ pub struct AgentRunLimits {
     pub model_windows: std::collections::HashMap<String, u32>,
 }
 
+impl AgentRunLimits {
+    /// D5: the context window a run on `model` sizes things by: its `KUBECLAW_MODEL_CONTEXT_WINDOWS` entry, else `default`
+    /// (`KUBECLAW_CONTEXT_WINDOW_TOKENS`).
+    pub fn window_for(&self, model: &str, default: u32) -> u32 {
+        self.model_windows.get(model).copied().unwrap_or(default)
+    }
+}
+
 impl Default for AgentRunLimits {
     fn default() -> Self {
         AgentRunLimits {

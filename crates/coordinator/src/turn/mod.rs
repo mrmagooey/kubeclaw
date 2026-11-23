@@ -1128,6 +1128,8 @@ struct CallEnv<'a> {
     batch: u32,
     /// Where `post_call` and the synthetic error results persist their `tool` rows.
     transcript: Transcript<'a>,
+    /// The context window this call's budgets are sized by: the coordinator's for a turn, the run model's (D5) inside a subagent run.
+    window: u32,
 }
 
 /// What `admit_call` hands to execute.
@@ -1464,6 +1466,7 @@ async fn dispatch_tool_call(
     tool_use_id: &str,
     owned_blobs: &[kubeclaw_store::attachment::BlobRow],
     resolved: &HashMap<String, String>,
+    window: u32,
     rich: &mut rich::TurnRichState,
 ) -> anyhow::Result<DispatchResult> {
     match &tool.source {
@@ -1472,7 +1475,7 @@ async fn dispatch_tool_call(
                 tool_use_id,
                 rich,
                 llm: deps.llm.as_ref(),
-                window: deps.context_window_tokens,
+                window,
             };
             match b.call_with_media(ctx, arguments, meta, &mut media).await {
                 Ok(v) => Ok(DispatchResult::ok(rich::wrap_non_mcp(v))),
@@ -1496,7 +1499,7 @@ async fn dispatch_tool_call(
             }
         }
         ToolSource::Registry(_) | ToolSource::Capability { .. } => {
-            dispatch_external_tool_call(deps, ctx, tool, name, arguments, meta, tool_use_id, owned_blobs, resolved).await
+            dispatch_external_tool_call(deps, ctx, tool, name, arguments, meta, tool_use_id, owned_blobs, resolved, window).await
         }
         // The execute closures route an admitted agent call to `agent` before it gets here (P4).
         ToolSource::Agent { .. } => anyhow::bail!("dispatch_tool_call was handed the agent tool {name}"),
@@ -1517,6 +1520,7 @@ async fn dispatch_external_tool_call(
     tool_use_id: &str,
     owned_blobs: &[kubeclaw_store::attachment::BlobRow],
     resolved: &HashMap<String, String>,
+    window: u32,
 ) -> anyhow::Result<DispatchResult> {
     match &tool.source {
         ToolSource::Builtin(_) => anyhow::bail!("dispatch_external_tool_call was handed the built-in tool {name}"),
@@ -1786,7 +1790,7 @@ async fn dispatch_external_tool_call(
                 CallContext {
                     turn_id: Some(ctx.turn_id.0.clone()),
                     tool_use_id: Some(tool_use_id.to_string()),
-                    max_response_bytes: Some(context::response_budget_bytes(deps.context_window_tokens, meta.group_size)),
+                    max_response_bytes: Some(context::response_budget_bytes(window, meta.group_size)),
                     agent_run_id: ctx.agent_run().map(|r| r.to_string()),
                     user_services: user_creds.as_ref().map(|u| u.services.clone()).unwrap_or_default(),
                 }
@@ -1957,6 +1961,7 @@ async fn execute_call<'a>(
             call.id,
             env.owned_blobs,
             env.resolved,
+            env.window,
             rich,
         )
         .await
@@ -1999,6 +2004,7 @@ async fn execute_external<'a>(env: CallEnv<'a>, prepared: Prepared<'a>, dispatch
             call.id,
             env.owned_blobs,
             env.resolved,
+            env.window,
         )
         .await
     })
@@ -2019,6 +2025,9 @@ where
 {
     match prepared {
         Prepared::Admitted { call, admitted, tool_source, started } => {
+            // D8: an inner call holds one permit of its turn's inner semaphore from after admission until its execution (dispatch and
+            // result guard) completes. `settle` never waits on a permit, so a finished sibling parked in the stream cannot deadlock.
+            let _permit = inner_permit(env.deps, env.ctx).await;
             dispatched.store(true, std::sync::atomic::Ordering::SeqCst);
             let Admitted { tool, arguments, rewritten_by, agent } = admitted;
             let dispatch_result = dispatch(tool, arguments, call, agent).await;
@@ -2039,6 +2048,15 @@ where
         Prepared::Failed { call, error, duration_ms } => CallDone::Failed { idx: call.idx, error, duration_ms },
         Prepared::Skipped { call } => CallDone::Skipped { idx: call.idx },
     }
+}
+
+/// D8: the permit an inner (subagent run) call holds while it executes; `None` for a turn's own call or when the turn is not live. The
+/// semaphore's `Arc` is cloned out of `LiveTurns`' std mutex before the await.
+async fn inner_permit(deps: &TurnDeps, ctx: &TurnContext) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    if !matches!(ctx.kind, TurnKind::AgentRun { .. }) {
+        return None;
+    }
+    deps.live_turns.inner_semaphore(&ctx.turn_id.0)?.acquire_owned().await.ok()
 }
 
 /// After dispatch: the rewrite note, then the result guard (it sees the RAW result, before `normalize_tool_content` stages any rich
@@ -2071,7 +2089,7 @@ async fn finish_call(
         source,
         tool_use_id: call.id,
         result: &result,
-        max_response_bytes: context::response_budget_bytes(env.deps.context_window_tokens, env.meta.group_size),
+        max_response_bytes: context::response_budget_bytes(env.window, env.meta.group_size),
     };
     let original_is_error = hooks::result_is_error(&result);
     let guarded = match hooks::run_tool_result_hooks(env.deps, env.ctx, &hook_call, env.guard_authz).await {
@@ -3549,6 +3567,7 @@ async fn run_turn_body(
             meta: tools::CallMeta { group_size: tool_calls.len() },
             batch: batch_no,
             transcript: Transcript::Conversation(ctx.conversation),
+            window: deps.context_window_tokens,
         };
         let dispatched: Vec<std::sync::atomic::AtomicBool> =
             tool_calls.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
@@ -5795,6 +5814,7 @@ mod agent_recursion {
         assert_send(&execute_external(env, prepared, dispatched));
         assert_send(&agent::run(deps, inner, visible, adm, tokio::time::Instant::now(), counts));
         assert_send(&drive_serial_segment(env, calls, 0..calls.len(), all, ctxw, rich, false));
+        assert_send(&drive_parallel_segment(env, calls, 0..calls.len(), 2, all, ctxw, rich, false));
     }
 
     #[test]

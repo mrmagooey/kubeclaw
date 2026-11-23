@@ -11,10 +11,11 @@ use async_trait::async_trait;
 use futures::FutureExt;
 use common::{grant_both, insert_channel, insert_tool, insert_user, rich_deps, seed_capability, tool, tool_call, RecordingSink};
 use kubeclaw_coordinator::capability::CallResult;
+use kubeclaw_coordinator::fake_sync::Rendezvous;
 use kubeclaw_coordinator::jobs::{FakeJobRunner, JobResult};
 use kubeclaw_coordinator::llm::{CompletionRequest, CompletionStream, FakeLlm, LlmProvider, StreamEvent};
 use kubeclaw_coordinator::turn::agent::{self, run_metrics, FINAL_REPORT_LINE, SYSTEM_PREFIX};
-use kubeclaw_coordinator::turn::control::TurnControl;
+use kubeclaw_coordinator::turn::control::{AgentRunLimits, TurnControl};
 use kubeclaw_coordinator::turn::{run_turn, TurnContext, TurnDeps, TurnKind};
 use kubeclaw_coordinator::FakeCapability;
 use kubeclaw_store::PrincipalId;
@@ -367,6 +368,114 @@ async fn three_runs_execute_concurrently_and_results_keep_call_order() {
     assert_eq!(order, [0, 1, 2], "{rows:?}");
     assert_eq!(run_rows(&w.pool).await.len(), 3);
     assert!(run_rows(&w.pool).await.iter().all(|r| r.status == "completed"));
+}
+
+// ------------------------------------------------------------------------------------------------ D8: parallel inner calls
+
+/// `pfast` is a parallel-safe registry tool answering `fast`; `tr` counts how many of its Jobs are in flight (its `peak()` is the
+/// measurement, never timing), and `hold` only widens the window in which wrongly overlapping calls would show up.
+fn pfast_jobs(tr: &Arc<Rendezvous>, hold: Duration) -> FakeJobRunner {
+    FakeJobRunner::new(HashMap::from([("pfast".to_string(), job_ok("fast"))])).with_rendezvous("pfast", tr.clone()).with_hold("pfast", hold)
+}
+
+async fn make_parallel_safe(w: &W) {
+    sqlx::query("UPDATE tool_manifest SET parallel_safe = true WHERE name = 'pfast'").execute(&w.pool).await.unwrap();
+}
+
+fn pfast_calls(n: usize) -> Vec<StreamEvent> {
+    let ids: Vec<String> = (1..=n).map(|i| format!("r{i}")).collect();
+    let list: Vec<(&str, &str, Value)> = ids.iter().map(|id| (id.as_str(), "pfast", json!({}))).collect();
+    calls(&list)
+}
+
+#[tokio::test]
+async fn inner_parallel_safe_calls_overlap() {
+    // Both inner calls must be in flight together: the rendezvous waits for two (a serial run would time out and peak at 1).
+    let rv = Arc::new(Rendezvous::new(2, Duration::from_secs(20)));
+    let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")]).run("go", vec![pfast_calls(2), text_turn("REPORT")]);
+    let w = world(router, pfast_jobs(&rv, Duration::ZERO), &["pfast"]).await;
+    make_parallel_safe(&w).await;
+    turn(&w).await;
+    assert_eq!(rv.peak(), 2, "the run's two parallel-safe calls were in flight at once");
+    assert!(parent_saw(&w, "c1").ends_with("REPORT"));
+    let reqs = w.router.run_requests();
+    assert_eq!(common::result_text(&reqs[1], "r1"), "fast");
+    assert_eq!(common::result_text(&reqs[1], "r2"), "fast");
+    // Twin: a tool that is not parallel-safe stays a barrier inside a run.
+    let rv = Arc::new(Rendezvous::new(1, Duration::from_secs(20)));
+    let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")]).run("go", vec![pfast_calls(2), text_turn("REPORT")]);
+    let w = world(router, pfast_jobs(&rv, Duration::from_millis(100)), &["pfast"]).await;
+    turn(&w).await;
+    assert_eq!(rv.peak(), 1, "twin: without parallel_safe the inner calls run one after another");
+}
+
+#[tokio::test]
+async fn inner_parallelism_is_bounded_per_turn() {
+    // C = 2. Two foreground runs run side by side in the parent's parallel segment, each with three parallel-safe inner calls: without
+    // the turn's shared semaphore up to four would be in flight (two runs x segment width 2).
+    let tr = Arc::new(Rendezvous::new(1, Duration::from_secs(20)));
+    let router = Router::new(vec![calls(&[run_call("c1", "A"), run_call("c2", "B")]), text_turn("end")])
+        .run("A", vec![pfast_calls(3), text_turn("rep-A")])
+        .run("B", vec![pfast_calls(3), text_turn("rep-B")]);
+    let mut w = world(router, pfast_jobs(&tr, Duration::from_millis(150)), &["pfast"]).await;
+    w.deps.turn_control = Arc::new(TurnControl::default().with_tool_concurrency(2));
+    make_parallel_safe(&w).await;
+    turn(&w).await;
+    assert_eq!(w.jobs.received().iter().filter(|(n, _)| n == "pfast").count(), 6, "every inner call ran");
+    assert_eq!(tr.peak(), 2, "never more than C inner executions at once, and positive control: they did overlap");
+    assert!(parent_saw(&w, "c1").ends_with("rep-A") && parent_saw(&w, "c2").ends_with("rep-B"));
+}
+
+fn with_windows(w: &mut W, windows: &[(&str, u32)]) {
+    let limits = AgentRunLimits {
+        allowed_models: vec!["small".to_string()],
+        model_windows: windows.iter().map(|(m, n)| (m.to_string(), *n)).collect(),
+        ..AgentRunLimits::default()
+    };
+    w.deps.turn_control = Arc::new(TurnControl::default().with_agent_run_limits(limits));
+}
+
+#[tokio::test]
+async fn run_uses_its_models_context_window() {
+    // A reply measuring a 46000-token prompt: over the limit of a 64000 window (48000 - 4096), far under that of the default 200000.
+    async fn go(windows: &[(&str, u32)]) -> String {
+        let mut first = tool_call("r1", "http_get", json!({}));
+        first.insert(1, StreamEvent::Usage { input_tokens: 46_000, output_tokens: Some(5) });
+        let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")]).run("go", vec![first, text_turn("FINAL")]);
+        let mut w = world(router, page_jobs(), &["http_get"]).await;
+        sqlx::query("UPDATE agent_profile SET model = 'small' WHERE name = 'general'").execute(&w.pool).await.unwrap();
+        with_windows(&mut w, windows);
+        turn(&w).await;
+        the_run(&w.pool).await.status
+    }
+    assert_eq!(go(&[("small", 64_000)]).await, "context_exhausted", "the run's model has a 64000 window");
+    assert_eq!(go(&[]).await, "completed", "twin: no entry, the coordinator window");
+    assert_eq!(go(&[("other", 64_000)]).await, "completed", "twin: an entry for another model does not apply");
+}
+
+#[tokio::test]
+async fn inner_results_are_budgeted_with_the_runs_window() {
+    // The capability's `max_response_bytes` is the per-result budget of the RUN's window (W/8 tokens x 4 chars, one call in the batch).
+    async fn go(windows: &[(&str, u32)]) -> Option<usize> {
+        let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")]).run("go", vec![calls(&[("r1", "echo__ping", json!({}))]), text_turn("REPORT")]);
+        let cap = FakeCapability::new(
+            vec![tool("ping")],
+            HashMap::from([("ping".to_string(), CallResult { content: json!([{"type": "text", "text": "pong"}]), is_error: false })]),
+        );
+        let mut w = world_full(router, page_jobs(), cap, &[]).await;
+        common::seed_capability_with_uses(&w.pool, "echo", "http://echo.test/mcp", json!({})).await;
+        common::seed_service_principal(&w.pool, "echo").await;
+        grant_both(&w.pool, &w.principal, CHAN, "capability:echo").await;
+        sqlx::query("UPDATE agent_profile SET model = 'small' WHERE name = 'general'").execute(&w.pool).await.unwrap();
+        with_windows(&mut w, windows);
+        turn(&w).await;
+        let run = the_run(&w.pool).await.id.to_string();
+        let seen: Vec<_> = w.cap.contexts().into_iter().filter(|(t, c)| t == "ping" && c.agent_run_id.as_deref() == Some(run.as_str())).collect();
+        assert_eq!(seen.len(), 1, "the run's own capability call");
+        seen[0].1.max_response_bytes
+    }
+    assert_eq!(go(&[("small", 64_000)]).await, Some(64_000 / 8 * 4), "the run's window sizes the budget");
+    assert_eq!(go(&[]).await, Some(200_000 / 8 * 4), "twin: no entry, the coordinator window");
 }
 
 #[tokio::test]

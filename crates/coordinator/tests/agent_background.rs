@@ -14,6 +14,7 @@ use futures::StreamExt;
 use common::{grant_both, insert_channel, insert_tool, insert_user, rich_deps, seed_capability, seed_capability_with_uses, seed_service_principal, tool, tool_call, RecordingSink};
 use kubeclaw_broker::{DelegationClaims, DelegationMode};
 use kubeclaw_coordinator::capability::CallResult;
+use kubeclaw_coordinator::fake_sync::Rendezvous;
 use kubeclaw_coordinator::config::BackgroundConfig;
 use kubeclaw_coordinator::gateway::{router, GatewayConfig, GatewayState};
 use kubeclaw_coordinator::jobs::{FakeJobRunner, JobResult};
@@ -1081,4 +1082,35 @@ fn the_binary_validates_model_windows_before_listener_setup() {
     let bind = src.find("TcpListener::bind(").expect("a listener bind");
     assert!(load < call, "validation needs the loaded config");
     assert!(call < tls && call < bind, "validation must run before TLS and listener setup");
+}
+
+/// D8: a background run registers its own live turn (the parent's is long gone), so each run is admitted under ITS OWN semaphore of C
+/// permits (C = 2). Two runs started by one parent turn, two parallel-safe inner calls each: all four are in flight at once (the total
+/// rendezvous waits for four, so a semaphore shared between the runs, or the parent's, would cap it at two and the wait would time out),
+/// while each run alone never exceeds C (one counter per run: each run calls its own tool).
+#[tokio::test]
+async fn background_run_has_its_own_inner_limit() {
+    let total = Arc::new(Rendezvous::new(4, Duration::from_secs(10)));
+    let (per_a, per_b) = (Arc::new(Rendezvous::new(1, Duration::from_secs(10))), Arc::new(Rendezvous::new(1, Duration::from_secs(10))));
+    let router = Router::new(vec![calls(&[start_call("c1", "A"), start_call("c2", "B")]), text_turn("started"), text_turn("noted")])
+        .run("A", vec![calls(&[("a1", "pa", json!({})), ("a2", "pa", json!({})), ("a3", "pa", json!({}))]), text_turn("REPORT-A")])
+        .run("B", vec![calls(&[("b1", "pb", json!({})), ("b2", "pb", json!({})), ("b3", "pb", json!({}))]), text_turn("REPORT-B")]);
+    // Three calls per run against C = 2: the per-run peak is bounded by C, while the two runs together reach four.
+    let jobs = FakeJobRunner::new(HashMap::from([("pa".to_string(), job_ok("a")), ("pb".to_string(), job_ok("b"))]))
+        .with_rendezvous("pa", per_a.clone())
+        .with_rendezvous("pb", per_b.clone())
+        .with_rendezvous("pa", total.clone())
+        .with_rendezvous("pb", total.clone());
+    let mut w = world_full(router, jobs, FakeCapability::new(vec![], HashMap::new()), &["pa", "pb"], None).await;
+    sqlx::query("UPDATE tool_manifest SET parallel_safe = true WHERE name IN ('pa', 'pb')").execute(&w.pool).await.unwrap();
+    Arc::get_mut(&mut w.deps).expect("no other owner yet").turn_control =
+        Arc::new(TurnControl::new(Duration::from_secs(60)).with_tool_concurrency(2).with_agent_run_limits(AgentRunLimits::default()));
+    turn(&w).await;
+    assert_eq!(runs(&w.pool).await.len(), 2, "two background runs from one parent turn");
+    start_runs(&w).await;
+    idle(&w).await;
+    assert_eq!(w.router.run_requests().len(), 4, "each run made its tool calls and then reported");
+    assert_eq!(total.peak(), 4, "both runs executed two inner calls at once: each has its own permits");
+    assert_eq!(per_a.peak(), 2, "run A alone: at most C, and it did overlap");
+    assert_eq!(per_b.peak(), 2, "run B alone: at most C, and it did overlap");
 }
