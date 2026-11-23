@@ -312,3 +312,52 @@ fn subagent_receives_an_attachment_and_returns_a_file() -> Result<()> {
     drop(serial);
     Ok(())
 }
+
+/// Docs/specs/2026-11-23-v2-gateway-agent-runs.md: a capability called during a live turn starts a subagent run through the gateway's
+/// `POST /v1/agent-runs` with its delegation (echo's `delegate_run` tool; the manifest lists the profile in `uses.agents`). The run's report
+/// travels back through the capability's tool result to the parent model, and the run row records who started it.
+#[test]
+fn capability_starts_a_subagent_run() -> Result<()> {
+    let serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    ensure_control_plane()?;
+    Cleanup::sweep();
+    let _cleanup = Cleanup;
+    if wait_for_deployment("capability-echo", Duration::from_secs(120)) != RolloutOutcome::Ready {
+        return Err(anyhow!("HARNESS_BROKEN: deployment/capability-echo never became Ready"));
+    }
+    // `tool:kubeclaw/run_agent` + `agent:general` are what the capability path checks for the user (G3); `tool:http_get` is what the run's
+    // own inner call needs. The capability's tool is `capability:echo`.
+    let credential = seed_e2e_fixture_with_capability_and(
+        CHANNEL,
+        USER,
+        &["tool:kubeclaw/run_agent", "agent:general", "capability:echo", "tool:http_get"],
+        &[("echo", ECHO_ENDPOINT, &[])],
+        &[
+            "--capability-uses",
+            r#"echo:{"agents":["general"]}"#,
+            "--register-tool",
+            "http_get:tool-http-get:e2e:echo-passthrough",
+            "--grant-tool",
+            "http_get",
+        ],
+    )?;
+    let credential_file = write_temp_credential("sa-cap", &credential);
+    let binary = channel_http_binary()?;
+    let coord_pf = PortForward::start("coordinator", 9000)?;
+    let adapter = ChannelHttpProcess::start(&binary, &format!("http://127.0.0.1:{}", coord_pf.local_port), CHANNEL, &credential_file)?;
+
+    let conv = unique("sa-conv");
+    let marker = "cap-run-marker-6021";
+    let args = json!({"profile": "general", "task": fetch_task(marker)});
+    let reply = adapter.say(NATIVE_USER, &conv, &format!("CALL_TOOL:echo__delegate_run:{args}"), &unique("sa-key"))?;
+    assert!(reply.contains("tool result received:"), "{reply}");
+    assert!(reply.contains("delegated run finished (completed)"), "the parent model sees the capability's tool result: {reply}");
+    assert!(reply.contains(marker), "and the run's report carries the fetched marker: {reply}");
+    let row = psql_scalar(&format!(
+        "SELECT started_by || '|' || coalesce(started_via, '') || '|' || count(*) OVER () FROM agent_run \
+         WHERE channel_instance_id = '{CHANNEL}' AND conversation_ref = '{conv}'"
+    ))?;
+    assert_eq!(row, "capability|capability:echo|1", "the run row records the capability that started it");
+    drop(serial);
+    Ok(())
+}
