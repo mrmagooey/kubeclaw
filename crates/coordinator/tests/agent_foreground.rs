@@ -737,9 +737,14 @@ async fn a_run_past_its_own_timeout_ends_timed_out_with_its_last_text() {
 
 #[tokio::test]
 async fn parent_cancel_drops_the_run_and_marks_it_cancelled() {
-    let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")]).run("go", vec![tool_call("r1", "http_get", json!({}))]);
+    // A profile of its own, so the process-global `runs_total` counter is this test's alone and the delta is exact.
+    let call = ("c1", RUN, json!({"profile": "probe_drop", "task": "go"}));
+    let router = Router::new(vec![calls(&[call]), text_turn("end")]).run("go", vec![tool_call("r1", "http_get", json!({}))]);
     let jobs = FakeJobRunner::new(HashMap::from([("http_get".to_string(), job_ok("x"))])).with_hold("http_get", Duration::from_secs(3600));
     let w = world(router, jobs, &["http_get"]).await;
+    sqlx::query("UPDATE agent_profile SET name = 'probe_drop' WHERE name = 'general'").execute(&w.pool).await.unwrap();
+    grant_both(&w.pool, &w.principal, CHAN, "agent:probe_drop").await;
+    let before = run_metrics::runs_total("probe_drop", "foreground", "cancelled");
     // The parent's turn future is dropped the moment the run's tool is entered (an event, not a sleep): what a cancel or a deadline does.
     let turn_ctx = ctx(&w).await;
     let turn = run_turn(&w.deps, turn_ctx, Some("hi".to_string()), Vec::new());
@@ -750,6 +755,7 @@ async fn parent_cancel_drops_the_run_and_marks_it_cancelled() {
     assert_eq!(w.jobs.received().len(), 1, "positive control: the run really was inside its tool call");
     let run = the_run(&w.pool).await.id;
     eventually("the dropped run's row is cancelled", || async { status_of(&w.pool, run).await == "cancelled" }).await;
+    assert_eq!(run_metrics::runs_total("probe_drop", "foreground", "cancelled"), before + 1, "the drop path counted the run once, as cancelled");
 }
 
 #[tokio::test]

@@ -1036,7 +1036,8 @@ mod tests {
 
     /// M1 + L5: the metrics line is recorded only when this process's finish wrote the row. A guard dropped armed whose close could not be
     /// written (here: no database) counts nothing; a settled write counts once; a fenced settle counts nothing. The drop-writes-and-counts
-    /// case needs a database and is covered in `tests/agent_foreground.rs`.
+    /// case needs a database and is covered by `parent_cancel_drops_the_run_and_marks_it_cancelled` in `tests/agent_foreground.rs`
+    /// (the row ends `cancelled` and `runs_total{status=cancelled}` rises by exactly 1).
     #[tokio::test]
     async fn the_run_guard_records_a_run_only_when_its_finish_wrote() {
         let pool = sqlx::PgPool::connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();

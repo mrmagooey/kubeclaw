@@ -1270,15 +1270,14 @@ async fn deadline_passed_before_the_sweeper_ends_the_row_timed_out() {
     let (w, gate, run) = held_in_the_last_call("probe_deadline").await;
     let task_id = run.task_id.unwrap();
     // The deadline passes during the last call; no sweeper tick has run, so the task row still says `running`.
-    sqlx::query("UPDATE task SET deadline_at = now() + interval '1 second' WHERE id = $1").bind(task_id).execute(&w.pool).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    sqlx::query("UPDATE task SET deadline_at = now() - interval '1 hour' WHERE id = $1").bind(task_id).execute(&w.pool).await.unwrap();
     assert_eq!(task_status(&w.pool, task_id).await, "running");
     gate.notify_one();
     idle(&w).await;
     let after = the_run(&w.pool).await;
     assert_eq!(after.status, "timed_out");
     assert_eq!(after.preview, "the task passed its deadline");
-    assert_eq!(task_status(&w.pool, task_id).await, "timed_out", "the completion flipped the task, as the sweeper would");
+    assert_eq!(task_status(&w.pool, task_id).await, "running", "the completion leaves the task to the sweeper, which flips it to timed_out");
     assert_eq!(probe_total("probe_deadline", "timed_out"), 1);
     assert_eq!(probe_total("probe_deadline", "completed"), 0);
 }
@@ -1327,4 +1326,56 @@ async fn a_failed_first_attempt_is_retried_and_completes_exactly_once() {
     assert_eq!(probe_total("probe_retry", "completed"), 1, "counted once");
     let task = task_row(&w.pool, task_id).await;
     assert!(task.result_preview.as_deref().is_some_and(|p| p.contains("REPORT")), "{:?}", task.result_preview);
+}
+
+#[tokio::test]
+async fn a_completion_that_does_not_complete_the_task_never_commits_the_row() {
+    let (w, gate, run) = held_in_the_last_call("probe_notfound").await;
+    let task_id = run.task_id.unwrap();
+    w.deps.background.set_agent_backoffs(vec![Duration::from_millis(10)]);
+    // The task still runs and is inside its deadline, but its capability no longer matches the run's profile: `complete_task_in_tx` says NotFound.
+    sqlx::query("UPDATE task SET capability = 'elsewhere' WHERE id = $1").bind(task_id).execute(&w.pool).await.unwrap();
+    gate.notify_one();
+    idle(&w).await;
+    let after = the_run(&w.pool).await;
+    assert_ne!(after.status, "completed", "a row never ends completed when its task did not complete");
+    assert_eq!(task_status(&w.pool, task_id).await, "running", "the task is untouched");
+    assert_eq!(probe_total("probe_notfound", "completed"), 0);
+}
+
+#[tokio::test]
+async fn a_failing_row_write_leaves_the_task_uncompleted() {
+    let (w, gate, run) = held_in_the_last_call("probe_rowfault").await;
+    let task_id = run.task_id.unwrap();
+    w.deps.background.set_agent_backoffs(vec![Duration::from_millis(10)]);
+    // Every write that ends the row `completed` is refused: the task completion must roll back with it (one transaction).
+    sqlx::query("CREATE FUNCTION refuse_completed_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected row fault'; END $$").execute(&w.pool).await.unwrap();
+    sqlx::query("CREATE TRIGGER refuse_completed_row BEFORE UPDATE ON agent_run FOR EACH ROW WHEN (NEW.status = 'completed') EXECUTE FUNCTION refuse_completed_row()").execute(&w.pool).await.unwrap();
+    gate.notify_one();
+    idle(&w).await;
+    assert_eq!(task_status(&w.pool, task_id).await, "running", "the task did not complete without its row");
+    assert_ne!(the_run(&w.pool).await.status, "completed");
+    assert_eq!(probe_total("probe_rowfault", "completed"), 0);
+}
+
+#[tokio::test]
+async fn a_stuck_task_lock_fails_the_attempt_fast_and_the_retry_completes() {
+    let (w, gate, run) = held_in_the_last_call("probe_lock").await;
+    let task_id = run.task_id.unwrap();
+    // One long pause: with the 2 s lock timeout the first attempt fails at ~2 s and the retry comes at ~5 s. Without a lock timeout the
+    // first attempt would simply wait out the lock and complete at ~2.5 s.
+    w.deps.background.set_agent_backoffs(vec![Duration::from_secs(3)]);
+    let mut holder = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM task WHERE id = $1 FOR UPDATE").bind(task_id).execute(&mut *holder).await.unwrap();
+    let started = tokio::time::Instant::now();
+    gate.notify_one();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    holder.rollback().await.unwrap(); // the lock is free again at 2.5 s
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(the_run(&w.pool).await.status, "running", "the first attempt gave up at its lock timeout and is backing off, not waiting on the lock");
+    idle(&w).await;
+    assert!(started.elapsed() >= Duration::from_secs(4), "the retry came after the backoff: {:?}", started.elapsed());
+    assert_eq!(the_run(&w.pool).await.status, "completed");
+    assert_eq!(task_status(&w.pool, task_id).await, "completed");
+    assert_eq!(probe_total("probe_lock", "completed"), 1);
 }

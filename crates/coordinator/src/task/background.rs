@@ -34,11 +34,28 @@ const FINISH_BACKOFFS: [Duration; 3] = [
     Duration::from_secs(15),
 ];
 
-/// The pauses between the attempts of a background subagent's completion transaction (`task::agent::complete_run`). Each attempt is one
-/// transaction; the sleeps are outside it. The total (9 s) is below the smallest lease the configuration allows (15 s, L7), so a
-/// retrying owner is never still holding the row after a recovering process may have taken it, whatever the retries do.
-pub const AGENT_FINISH_BACKOFFS: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(3), Duration::from_secs(5)];
-const _: () = assert!(AGENT_FINISH_BACKOFFS[0].as_secs() + AGENT_FINISH_BACKOFFS[1].as_secs() + AGENT_FINISH_BACKOFFS[2].as_secs() < 15);
+/// The longest ONE attempt of a background subagent's completion transaction may take, acquire to commit (`task::agent::complete_run`).
+/// It is enforced client side with a `tokio::time::timeout` around the whole attempt (which bounds the pool acquire too); inside, the
+/// transaction sets `lock_timeout = 2 s` and `statement_timeout = 5 s` as the server-side backstop, so a stuck lock fails the attempt
+/// first (at 2 s) and a statement the client gave up on cannot linger on the server.
+pub const AGENT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
+/// The smallest lease the configuration allows (L7).
+const MIN_LEASE: Duration = Duration::from_secs(15);
+/// The pauses between the attempts of a background subagent's completion transaction. Each attempt is one transaction; the sleeps are
+/// outside it. The whole budget is `(backoffs + 1)` attempts of at most `AGENT_ATTEMPT_TIMEOUT` plus the backoffs: 4 x 3 s + 1.75 s =
+/// 13.75 s, const-asserted below the smallest lease (15 s), so a retrying owner is never still holding the row after a recovering process
+/// may have taken it, whatever the retries do.
+pub const AGENT_FINISH_BACKOFFS: [Duration; 3] = [Duration::from_millis(250), Duration::from_millis(500), Duration::from_secs(1)];
+const _: () = {
+    let mut backoffs = 0;
+    let mut i = 0;
+    while i < AGENT_FINISH_BACKOFFS.len() {
+        backoffs += AGENT_FINISH_BACKOFFS[i].as_millis();
+        i += 1;
+    }
+    let attempts = AGENT_FINISH_BACKOFFS.len() as u128 + 1;
+    assert!(attempts * AGENT_ATTEMPT_TIMEOUT.as_millis() + backoffs < MIN_LEASE.as_millis());
+};
 
 /// Runs `fut` for at most `cap`, and never past `deadline` (the tick budget; `None` outside a tick). `None` = it timed
 /// out: the caller treats that exactly like an error of the call (an observation error decides nothing, a failed delete

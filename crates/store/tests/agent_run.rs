@@ -126,11 +126,6 @@ async fn finish_only_from_running() {
     // A finished run is never revived or re-finished.
     assert!(!agent_run::finish(&w.pool, id, agent_run::PLACEHOLDER_OWNER, RunStatus::Failed, &RunCounts::default(), "late").await.unwrap());
     assert_eq!(agent_run::get(&w.pool, id).await.unwrap().unwrap().status, "completed");
-    // A pending run ends through `finish_pending` (cancelled before it started).
-    let task = agent_task(&w, "running").await;
-    let p = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(task)), agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap();
-    assert!(agent_run::finish_pending(&w.pool, p, RunStatus::Cancelled, &RunCounts::default(), "").await.unwrap());
-    assert!(!agent_run::finish(&w.pool, p, agent_run::PLACEHOLDER_OWNER, RunStatus::Failed, &RunCounts::default(), "").await.unwrap(), "an ended row stays ended");
     // finish with a non-terminal status is a programming error.
     let q = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Running, None), agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap();
     assert!(agent_run::finish(&w.pool, q, agent_run::PLACEHOLDER_OWNER, RunStatus::Running, &RunCounts::default(), "").await.is_err());
@@ -534,7 +529,7 @@ async fn recover_honours_limit_and_skip_locked() {
 }
 
 #[tokio::test]
-async fn finish_is_fenced_by_the_owner_and_pending_rows_use_finish_pending() {
+async fn finish_is_fenced_by_the_owner_and_never_ends_a_pending_row() {
     let w = world().await;
     let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
     let id = running(&w, a).await;
@@ -547,15 +542,11 @@ async fn finish_is_fenced_by_the_owner_and_pending_rows_use_finish_pending() {
     expire(&w, r).await;
     agent_run::recover_expired(&w.pool, 10).await.unwrap();
     assert!(!agent_run::finish(&w.pool, r, a, RunStatus::Completed, &c, "").await.unwrap());
-    // `finish` never ends a pending row (no owner); `finish_pending` ends only a pending one.
+    // `finish` never ends a pending row (no owner).
     let task = agent_task(&w, "running").await;
     let p = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(task)), agent_run::PLACEHOLDER_OWNER, LEASE).await.unwrap();
     assert!(!agent_run::finish(&w.pool, p, a, RunStatus::Cancelled, &c, "").await.unwrap());
     assert_eq!(agent_run::get(&w.pool, p).await.unwrap().unwrap().status, "pending");
-    assert!(agent_run::finish_pending(&w.pool, p, RunStatus::Cancelled, &c, "").await.unwrap());
-    let u = running(&w, b).await;
-    assert!(!agent_run::finish_pending(&w.pool, u, RunStatus::Failed, &c, "x").await.unwrap(), "finish_pending never ends a running row");
-    assert_eq!(agent_run::get(&w.pool, u).await.unwrap().unwrap().status, "running");
 }
 
 #[tokio::test]

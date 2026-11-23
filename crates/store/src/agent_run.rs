@@ -281,7 +281,7 @@ pub async fn claim_pending(pool: &PgPool, limit: i64, owner: Uuid, lease: Durati
 /// and a row that is not `running` are all no-ops (`false`), and the caller then records nothing.
 ///
 /// Takes any executor, so a background completion can run it inside its own transaction (see `complete_task_in_tx`).
-/// A `pending` row has no owner: [`finish_pending`] ends those.
+/// A `pending` row has no owner: [`finish_pending_of_ended_tasks`] ends those.
 pub async fn finish<'e>(
     exec: impl sqlx::PgExecutor<'e>,
     id: Uuid,
@@ -307,30 +307,6 @@ pub async fn finish<'e>(
     .bind(preview)
     .bind(owner)
     .execute(exec)
-    .await?
-    .rows_affected()
-        > 0)
-}
-
-/// Ends a `pending` run (no owner yet, so no fence): only from `pending`, never a `running` row. Same texts and return value as
-/// [`finish`]. The coordinator today ends pending rows only through [`finish_pending_of_ended_tasks`]; this is the single-row form.
-pub async fn finish_pending(pool: &PgPool, id: Uuid, status: RunStatus, counts: &RunCounts, result_preview: &str) -> anyhow::Result<bool> {
-    anyhow::ensure!(status.is_terminal(), "finish_pending needs a terminal status, not {}", status.as_str());
-    let preview: String = result_preview.chars().take(RESULT_PREVIEW_CHARS).filter(|c| *c != '\0').collect();
-    Ok(sqlx::query(
-        "UPDATE agent_run SET status = $2, iterations = $3, tool_calls = $4, model_calls = $5, input_tokens = $6, \
-            output_tokens = $7, result_preview = CASE WHEN $8 = '' THEN result_preview ELSE $8 END, ended_at = now() \
-         WHERE id = $1 AND status = 'pending'",
-    )
-    .bind(id)
-    .bind(status.as_str())
-    .bind(counts.iterations)
-    .bind(counts.tool_calls)
-    .bind(counts.model_calls)
-    .bind(counts.input_tokens)
-    .bind(counts.output_tokens)
-    .bind(preview)
-    .execute(pool)
     .await?
     .rows_affected()
         > 0)
