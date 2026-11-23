@@ -119,7 +119,7 @@ These recur across scenarios and are the strongest candidates for core work.
     not offered to a run), no stored transcript or compaction, no background runs started from the gateway (a capability can start a synchronous, in-turn run, capability author guide 5q; risks 312-315).
   - (low) Attachments pass into a run by handle and a completed run's files come back to the user (capability author guide 5p, "Attachments and files"); residual risks 308-311.
   - (low) Chains of background runs are bounded by `KUBECLAW_AGENT_MAX_CHAIN_DEPTH` (default 3) only when each link ends in `start_agent` (risk 305).
-  - (low) Quotas count calls not tokens (risk 115); a coordinator restart fails running runs, one replica assumed (risk 111).
+  - (low) Quotas count calls not tokens (risk 115); a coordinator restart fails running runs, recovered by lease within one lease (risks 292, 317-319), one replica still assumed (risk 111).
   - (low) The subagent metrics are served by the opt-in metrics listener (INSTALL 'Metrics'; risk 316).
 - **Docs:** capability author guide section 5p, INSTALL "Operating subagents", ADMIN-API "Subagents"; no keyed-search-API recipe.
 - **External systems:** search capability or tool; a profile that allows it.

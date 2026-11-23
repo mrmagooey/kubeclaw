@@ -207,6 +207,40 @@ fn cancelling_a_background_subagent_ends_it() -> Result<()> {
 }
 
 #[test]
+fn a_background_run_is_recovered_after_a_coordinator_restart() -> Result<()> {
+    let env = env(true)?;
+    let conv = unique("sa-conv");
+    // The run's first model call is held 60 s (see cancelling_a_background_subagent_ends_it for the `\u004d` spelling), so the run is
+    // still `running` in the old coordinator process when the Pod is restarted.
+    let started = env.say(&conv, "CALL_TOOL:kubeclaw/start_agent:{\"profile\":\"general\",\"task\":\"DELAY_\\u004dS:60000 hold\"}")?;
+    assert!(started.contains("started: subagent general:"), "{started}");
+    let id = env.agent_task_ids(&conv)?.into_iter().next().ok_or_else(|| anyhow!("no agent task row"))?;
+    let run = |col: &str| psql_scalar(&format!("SELECT {col} FROM agent_run WHERE task_id = '{id}'"));
+    wait_for("the run to be running with an owner", || format!("{:?}", run("status")), || {
+        Ok((run("status")? == "running" && run("owner_instance IS NOT NULL AND lease_until IS NOT NULL")? == "t").then_some(()))
+    })?;
+    let old_owner = run("owner_instance::text")?;
+    // A graceful `Recreate` rollout releases the lease (lease_until = now), so the new Pod recovers the row on its first agent pass;
+    // after a crash it would take up to one lease (15 s in this profile).
+    restart_deployment_and_wait_stable("coordinator", "app=coordinator")?;
+    wait_until(
+        "the run to be recovered as failed",
+        Duration::from_secs(60),
+        Duration::from_secs(1),
+        || Ok((run("status")? == "failed").then_some(())),
+        || format!("run {:?} owner {:?}", run("status"), run("owner_instance::text")),
+    )?;
+    assert_eq!(run("result_preview")?, "the coordinator restarted while this run was in progress");
+    assert_eq!(run(&format!("owner_instance IS DISTINCT FROM '{old_owner}'::uuid"))?, "t", "the owner changed or was cleared");
+    wait_for("the task to end (completed with an error) with coordinator_restarted", || format!("{:?}", psql_scalar(&format!("SELECT status FROM task WHERE id = '{id}'"))), || {
+        let text = psql_scalar(&format!("SELECT COALESCE(result_content->0->>'text', '') FROM task WHERE id = '{id}' AND status = 'failed'"))?;
+        Ok((text == "coordinator_restarted").then_some(()))
+    })?;
+    assert_eq!(psql_scalar(&format!("SELECT result_is_error FROM task WHERE id = '{id}'"))?, "t");
+    Ok(())
+}
+
+#[test]
 fn background_subagent_chain_stops_at_the_limit() -> Result<()> {
     let env = env(true)?;
     let conv = unique("sa-conv");

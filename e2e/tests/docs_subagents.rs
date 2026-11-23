@@ -101,6 +101,12 @@ fn install_pins_the_env_vars_grants_and_checklist() {
             "`default_deadline_seconds` 3600 (30 to 86400",
             "(risk 291)",
             "(risk 292)",
+            "**After a restart; leases; run ONE coordinator replica.**",
+            "`KUBECLAW_AGENT_RUN_LEASE_SECONDS`",
+            "`0076_agent_run_lease.sql`",
+            "At-most-once is not promised.",
+            "Overlapping processes are safe for agent runs.",
+            "(risks 111, 203 and 292)",
             "(risk 296)",
             "(risk 297)",
         ],
@@ -159,7 +165,7 @@ fn changelog_state_gaps_and_spec() {
     assert!(!changelog.contains("subagents are not wired yet"), "stale 'not wired' text");
     assert_mentions("scenario-gaps.md", &read_norm("docs/scenario-gaps.md"), &["Supported (`kubeclaw/run_agent`, `kubeclaw/start_agent`)"]);
     let state = read_norm("docs/PROJECT-STATE.md");
-    for n in 291..=316 {
+    for n in 291..=319 {
         assert!(state.contains(&format!("{n}. **")), "PROJECT-STATE risk {n}");
     }
     assert_mentions(
@@ -174,6 +180,9 @@ fn changelog_state_gaps_and_spec() {
             "305. **The chain limit bounds only chains whose links end in `start_agent`.**",
             "295. **RESOLVED**",
             "316. **The metrics port is protected by NetworkPolicy only, and counters are per pod.**",
+            "317. **At-most-once is not promised for the in-flight tool calls of a fenced run.**",
+            "318. **A background task past its deadline is left to the deadline sweeper.**",
+            "319. **A foreground run can be recovered while it is still running.**",
         ],
     );
     assert_mentions("the spec", &read_norm("docs/specs/2026-11-21-v2-subagents.md"), &["Implementation note (R11)"]);
