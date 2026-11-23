@@ -842,7 +842,7 @@ async fn a_duplicate_turn_id_is_refused_without_doing_any_work() {
     let llm = Arc::new(FakeLlm::scripted(vec![]));
     let mut deps = r.deps;
     deps.llm = llm.clone();
-    let _first = deps.live_turns.register("turn-dd", 0, 4).unwrap();
+    let _first = deps.live_turns.register("turn-dd", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
     assert_eq!(
         deps.live_turns.consume_budget("turn-dd", 5),
         BudgetOutcome::Allowed { used: 1 }

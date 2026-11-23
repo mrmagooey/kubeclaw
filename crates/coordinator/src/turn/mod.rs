@@ -3870,7 +3870,7 @@ async fn run_turn_inner(
             }
         }
     };
-    let _live = match deps.live_turns.register(&ctx.turn_id.0, depth, deps.turn_control.tool_concurrency()) {
+    let _live = match deps.live_turns.register(&ctx.turn_id.0, ctx.principal, depth, deps.turn_control.tool_concurrency()) {
         Ok(g) => g,
         Err(_) => {
             tracing::error!(turn_id = %ctx.turn_id.0, "turn refused: its id is already live");

@@ -3,11 +3,11 @@
 //! and parses; everything here is derived from the delegation's claims plus the body's `{profile, task, attachments}`.
 
 use super::{
-    admit_for_capability, capability_not_forwarded_line, inner_context, result_block_with, run, settle_foreground, CapabilityAdmit, RunRowGuard,
+    admit_for_capability, capability_not_forwarded_line, inner_context, result_block_with, run, settle_foreground, CapabilityAdmit, RunOutcome, RunRowGuard,
 };
 use crate::turn::tools::visible_tool_list_with_agent_models;
 use crate::turn::{TurnContext, TurnDeps, TurnKind};
-use kubeclaw_store::agent_run::{self, RunCounts, RunStatus};
+use kubeclaw_store::agent_run::{self, RunStatus};
 use kubeclaw_store::PrincipalId;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -54,6 +54,8 @@ pub enum AgentRunOutcome {
     TurnEnded,
     /// The token's remaining window is too short; nothing was spent.
     Expired,
+    /// `via` is not `capability:<valid name>`; nothing was listed, audited or written.
+    BadRequest,
     /// No launcher is wired (or it was dropped).
     Unavailable,
     Internal,
@@ -88,6 +90,11 @@ impl TurnAgentLauncher {
 
     async fn start_inner(&self, req: AgentRunRequest) -> anyhow::Result<AgentRunOutcome> {
         let deps = &*self.deps;
+        // `via` is stored on the row and every audit row and copied into the context: it is validated before anything is listed or built.
+        match req.via.strip_prefix("capability:") {
+            Some(name) if crate::agent_names::valid_capability_name(name) => {}
+            _ => return Ok(AgentRunOutcome::BadRequest),
+        }
         // G5: a short window is refused before anything is read or spent.
         let begun = std::time::Instant::now();
         let Some(window) = token_window(req.token_exp, chrono::Utc::now().timestamp()) else {
@@ -154,17 +161,18 @@ impl TurnAgentLauncher {
         let mut outcome = tokio::select! {
             outcome = run(deps, &inner, &visible, &adm, deadline, &counts) => outcome,
             () = turn_ended => {
-                let spent = adm.guard.as_ref().map(RunRowGuard::current_counts).unwrap_or_else(RunCounts::default);
-                let millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                if let Some(g) = adm.guard.as_mut() {
-                    g.record_end(RunStatus::Cancelled.as_str(), millis, spent.input_tokens, spent.output_tokens);
-                }
-                // Finish the row here (counts and all) rather than leave it to the guard's detached task.
-                if super::finish_with_retry(&deps.pool, adm.run_id, RunStatus::Cancelled, &spent, "").await {
-                    if let Some(g) = adm.guard.as_mut() {
-                        g.disarm();
-                    }
-                }
+                // The same ending as any other: the spent counts, status `cancelled`, recorded once and finished through `settle_foreground`.
+                let spent = adm.guard.as_ref().map(RunRowGuard::current_counts).unwrap_or_default();
+                let cancelled = RunOutcome {
+                    status: RunStatus::Cancelled,
+                    text: String::new(),
+                    links: Vec::new(),
+                    counts: spent,
+                    notices: Vec::new(),
+                    deliveries: Vec::new(),
+                    unforwarded: 0,
+                };
+                settle_foreground(deps, &mut adm, &cancelled, started).await;
                 return Ok(AgentRunOutcome::TurnEnded);
             }
         };
@@ -183,7 +191,9 @@ impl TurnAgentLauncher {
         outcome.unforwarded += std::mem::take(&mut outcome.deliveries).len();
         settle_foreground(deps, &mut adm, &outcome, started).await;
         let mut block = result_block_with(adm.run_id, &adm.profile.name, &outcome, capability_not_forwarded_line);
-        // G9: the preview is the report text (no header); no parent guard runs over it.
+        // G9: the preview is the report text (no header); no parent guard runs over it. It is written AFTER the finish, by design (cycle 1, D4:
+        // `agent_run::finish` takes fixed core texts or '' only, and the guarded text goes through `set_result_preview`), so a reader can see
+        // the row `completed` with an empty preview for a moment, and a failed write below (logged) leaves it empty.
         let preview = super::guarded_preview_text(&block);
         if let Err(error) = agent_run::set_result_preview(&deps.pool, adm.run_id, &preview).await {
             tracing::warn!(?error, run = %adm.run_id, "could not store the preview of a capability-started subagent run");

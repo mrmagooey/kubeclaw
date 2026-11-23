@@ -11,6 +11,7 @@ use tokio::sync::{watch, Semaphore};
 
 use kubeclaw_store::attachment_handle::ResolveError;
 use kubeclaw_store::conversation::ConversationId;
+use kubeclaw_store::PrincipalId;
 
 #[derive(Default)]
 pub struct LiveTurns {
@@ -21,6 +22,8 @@ pub struct LiveTurns {
 /// (`consume_agent_slot`), the turn's chain depth (docs/specs/2026-11-23-v2-subagent-hardening.md D1) and the semaphore that bounds
 /// the concurrent inner tool executions of the subagent runs the turn owns (D8).
 struct TurnCounters {
+    /// The turn's principal: the capability origin refuses a request whose claims name another one (defence in depth).
+    principal: PrincipalId,
     nested: u32,
     agents: u32,
     depth: u32,
@@ -70,7 +73,7 @@ impl LiveTurns {
     /// drop revoke the second's registration. The existing entry is left untouched.
     /// `depth` is the turn's chain depth; `inner_permits` sizes its inner-execution semaphore (at least 1: a semaphore with no permits would
     /// deadlock every inner run).
-    pub fn register(self: &Arc<Self>, turn_id: &str, depth: u32, inner_permits: usize) -> Result<LiveTurnGuard, DuplicateTurn> {
+    pub fn register(self: &Arc<Self>, turn_id: &str, principal: PrincipalId, depth: u32, inner_permits: usize) -> Result<LiveTurnGuard, DuplicateTurn> {
         match self.lock().entry(turn_id.to_string()) {
             std::collections::hash_map::Entry::Occupied(_) => {
                 tracing::error!(
@@ -81,6 +84,7 @@ impl LiveTurns {
             }
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert(TurnCounters {
+                    principal,
                     nested: 0,
                     agents: 0,
                     depth,
@@ -127,7 +131,7 @@ impl LiveTurns {
     /// Takes one subagent slot of the turn (`run_agent` and `start_agent` share it). `true` while fewer than `max` have been
     /// taken; a refused attempt does not count, so the counter never exceeds `max`. An unknown (not live) turn is `false`.
     pub fn consume_agent_slot(&self, turn_id: &str, max: u32) -> bool {
-        matches!(self.consume_agent_slot_and_subscribe(turn_id, max), SlotResult::Taken(_))
+        matches!(self.consume_agent_slot_and_subscribe(turn_id, None, max), SlotResult::Taken(_))
     }
 
     /// The turn's end signal (`None` when the turn is not live). `Receiver::changed()` returns `Err` when the turn's entry is removed (its
@@ -138,9 +142,11 @@ impl LiveTurns {
 
     /// `consume_agent_slot` and `subscribe_end` in ONE locked step: an ended turn takes nothing (`Ended`), a full one takes nothing
     /// (`Full`), and a turn that ends right after still hands the receiver out, whose `changed()` then errors at once.
-    pub fn consume_agent_slot_and_subscribe(&self, turn_id: &str, max: u32) -> SlotResult {
+    /// `principal`, when given, must be the one the turn registered with: another principal is `Ended` (not live for that caller) and takes nothing.
+    pub fn consume_agent_slot_and_subscribe(&self, turn_id: &str, principal: Option<PrincipalId>, max: u32) -> SlotResult {
         match self.lock().get_mut(turn_id) {
             None => SlotResult::Ended,
+            Some(c) if principal.is_some_and(|p| p != c.principal) => SlotResult::Ended,
             Some(c) if c.agents < max => {
                 c.agents += 1;
                 SlotResult::Taken(c.end.subscribe())
@@ -263,7 +269,7 @@ mod tests {
     fn a_registered_turn_is_live_until_its_guard_drops() {
         let turns = Arc::new(LiveTurns::default());
         assert!(!turns.is_live("t1"), "never registered");
-        let g = turns.register("t1", 0, 4).unwrap();
+        let g = turns.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
         assert!(turns.is_live("t1"));
         assert!(!turns.is_live("t2"), "a different id is not live");
         drop(g);
@@ -274,13 +280,13 @@ mod tests {
     fn a_duplicate_turn_id_is_refused_and_leaves_the_first_registration_intact() {
         let turns = Arc::new(LiveTurns::default());
         // Positive control: distinct ids both register.
-        let first = turns.register("t", 0, 4).unwrap();
-        let _other = turns.register("u", 0, 4).unwrap();
+        let first = turns.register("t", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+        let _other = turns.register("u", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
         assert_eq!(
             turns.consume_budget("t", 5),
             BudgetOutcome::Allowed { used: 1 }
         );
-        assert!(turns.register("t", 0, 4).is_err(), "same id refused");
+        assert!(turns.register("t", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).is_err(), "same id refused");
         assert_eq!(
             turns.consume_budget("t", 5),
             BudgetOutcome::Allowed { used: 2 },
@@ -289,7 +295,7 @@ mod tests {
         drop(first);
         assert!(!turns.is_live("t"));
         assert!(
-            turns.register("t", 0, 4).is_ok(),
+            turns.register("t", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).is_ok(),
             "free again after the guard drops"
         );
     }
@@ -299,21 +305,21 @@ mod tests {
         let turns = Arc::new(LiveTurns::default());
         let t = turns.clone();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let _g = t.register("t-panic", 0, 4).unwrap();
+            let _g = t.register("t-panic", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
             panic!("boom");
         }));
         assert!(r.is_err());
         assert!(!turns.is_live("t-panic"));
         // Positive control: a normal register still works afterwards (lock not poisoned for good).
-        let _g = turns.register("t-ok", 0, 4).unwrap();
+        let _g = turns.register("t-ok", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
         assert!(turns.is_live("t-ok"));
     }
 
     #[test]
     fn the_budget_is_per_turn_and_exceeds_strictly_after_max() {
         let turns = Arc::new(LiveTurns::default());
-        let _a = turns.register("a", 0, 4).unwrap();
-        let _b = turns.register("b", 0, 4).unwrap();
+        let _a = turns.register("a", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+        let _b = turns.register("b", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
         for n in 1..=3 {
             assert_eq!(
                 turns.consume_budget("a", 3),
@@ -336,8 +342,8 @@ mod tests {
     #[test]
     fn agent_slots_are_per_turn_capped_and_independent_of_the_nested_budget() {
         let turns = Arc::new(LiveTurns::default());
-        let _a = turns.register("a", 0, 4).unwrap();
-        let _b = turns.register("b", 0, 4).unwrap();
+        let _a = turns.register("a", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+        let _b = turns.register("b", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
         assert!(turns.consume_agent_slot("a", 2));
         assert!(turns.consume_agent_slot("a", 2));
         assert!(!turns.consume_agent_slot("a", 2), "the third is over max=2");
@@ -350,7 +356,7 @@ mod tests {
     #[tokio::test]
     async fn subscribe_end_resolves_when_the_turn_ends() {
         let turns = Arc::new(LiveTurns::default());
-        let g = turns.register("t", 0, 4).unwrap();
+        let g = turns.register("t", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
         let mut rx = turns.subscribe_end("t").expect("live");
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), rx.changed()).await.is_err(),
@@ -360,7 +366,7 @@ mod tests {
         drop(g);
         tokio::time::timeout(std::time::Duration::from_secs(5), waiter).await.expect("resolves on turn end").unwrap().expect_err("the sender was dropped");
         let mut rx2 = {
-            let g2 = turns.register("u", 0, 4).unwrap();
+            let g2 = turns.register("u", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
             let rx = turns.subscribe_end("u").unwrap();
             drop(g2);
             rx
@@ -372,7 +378,7 @@ mod tests {
     fn subscribe_end_is_none_for_an_ended_turn() {
         let turns = Arc::new(LiveTurns::default());
         assert!(turns.subscribe_end("never").is_none());
-        let g = turns.register("t", 0, 4).unwrap();
+        let g = turns.register("t", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
         assert!(turns.subscribe_end("t").is_some());
         drop(g);
         assert!(turns.subscribe_end("t").is_none());
@@ -381,21 +387,30 @@ mod tests {
     #[test]
     fn slot_and_subscribe_is_one_step_and_an_ended_turn_takes_nothing() {
         let turns = Arc::new(LiveTurns::default());
-        assert!(matches!(turns.consume_agent_slot_and_subscribe("ghost", 2), SlotResult::Ended));
-        let g = turns.register("t", 0, 4).unwrap();
-        assert!(matches!(turns.consume_agent_slot_and_subscribe("t", 1), SlotResult::Taken(_)));
-        assert!(matches!(turns.consume_agent_slot_and_subscribe("t", 1), SlotResult::Full), "over max");
+        assert!(matches!(turns.consume_agent_slot_and_subscribe("ghost", None, 2), SlotResult::Ended));
+        let g = turns.register("t", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+        assert!(matches!(turns.consume_agent_slot_and_subscribe("t", None, 1), SlotResult::Taken(_)));
+        assert!(matches!(turns.consume_agent_slot_and_subscribe("t", None, 1), SlotResult::Full), "over max");
         drop(g);
-        assert!(matches!(turns.consume_agent_slot_and_subscribe("t", 5), SlotResult::Ended), "ended");
+        assert!(matches!(turns.consume_agent_slot_and_subscribe("t", None, 5), SlotResult::Ended), "ended");
         // Re-registering the id starts from zero slots: the ended attempt took nothing.
-        let _g = turns.register("t", 0, 4).unwrap();
-        assert!(matches!(turns.consume_agent_slot_and_subscribe("t", 1), SlotResult::Taken(_)));
+        let _g = turns.register("t", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+        assert!(matches!(turns.consume_agent_slot_and_subscribe("t", None, 1), SlotResult::Taken(_)));
+    }
+
+    #[test]
+    fn another_principal_is_ended_and_takes_no_slot() {
+        let turns = Arc::new(LiveTurns::default());
+        let (ann, bob) = (PrincipalId(uuid::Uuid::from_u128(1)), PrincipalId(uuid::Uuid::from_u128(2)));
+        let _g = turns.register("t", ann, 0, 4).unwrap();
+        assert!(matches!(turns.consume_agent_slot_and_subscribe("t", Some(bob), 1), SlotResult::Ended));
+        assert!(matches!(turns.consume_agent_slot_and_subscribe("t", Some(ann), 1), SlotResult::Taken(_)), "twin: the owner; bob took nothing");
     }
 
     #[test]
     fn concurrent_consumption_never_overshoots() {
         let turns = Arc::new(LiveTurns::default());
-        let _g = turns.register("t", 0, 4).unwrap();
+        let _g = turns.register("t", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
         let allowed = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let handles: Vec<_> = (0..64)
             .map(|_| {
@@ -414,7 +429,7 @@ mod tests {
     #[test]
     fn concurrent_agent_slots_never_overshoot() {
         let turns = Arc::new(LiveTurns::default());
-        let _g = turns.register("t", 0, 4).unwrap();
+        let _g = turns.register("t", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
         let taken = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let handles: Vec<_> = (0..64)
             .map(|_| {
@@ -435,8 +450,8 @@ mod tests {
     fn chain_depth_is_per_turn_and_0_when_not_live() {
         let turns = Arc::new(LiveTurns::default());
         assert_eq!(turns.chain_depth("ghost"), 0, "not live");
-        let a = turns.register("a", 3, 1).unwrap();
-        let _b = turns.register("b", 1, 1).unwrap();
+        let a = turns.register("a", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 3, 1).unwrap();
+        let _b = turns.register("b", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 1, 1).unwrap();
         assert_eq!(turns.chain_depth("a"), 3);
         assert_eq!(turns.chain_depth("b"), 1, "another turn keeps its own depth");
         assert_eq!(turns.chain_depth("ghost"), 0, "still 0 for an unknown id");
@@ -448,8 +463,8 @@ mod tests {
     fn inner_semaphore_has_the_registered_permits() {
         let turns = Arc::new(LiveTurns::default());
         assert!(turns.inner_semaphore("ghost").is_none(), "not live");
-        let g = turns.register("a", 0, 3).unwrap();
-        let _h = turns.register("b", 0, 1).unwrap();
+        let g = turns.register("a", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 3).unwrap();
+        let _h = turns.register("b", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 1).unwrap();
         let sem = turns.inner_semaphore("a").unwrap();
         assert_eq!(sem.available_permits(), 3);
         assert_eq!(turns.inner_semaphore("b").unwrap().available_permits(), 1, "per-turn permits");
@@ -463,9 +478,9 @@ mod tests {
     #[test]
     fn zero_inner_permits_are_clamped_to_one() {
         let turns = Arc::new(LiveTurns::default());
-        let _g = turns.register("z", 0, 0).unwrap();
+        let _g = turns.register("z", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 0).unwrap();
         assert_eq!(turns.inner_semaphore("z").unwrap().available_permits(), 1);
-        let _h = turns.register("y", 0, 2).unwrap();
+        let _h = turns.register("y", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 2).unwrap();
         assert_eq!(turns.inner_semaphore("y").unwrap().available_permits(), 2, "larger values are kept");
     }
 

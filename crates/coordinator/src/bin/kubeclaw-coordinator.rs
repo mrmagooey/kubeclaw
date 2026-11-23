@@ -2708,6 +2708,12 @@ mod tests {
         assert_eq!(main_src.matches(".set_agents(").count(), 1, "one set");
         assert!(main_src[set..serve].contains(".context(\"wiring the agent launcher into the gateway\")?"), "a failed set aborts startup");
         assert!(main_src[launcher..set].contains("Arc::downgrade("), "the gateway gets a Weak");
+        assert!(!main_src.contains("drop(agent_launcher"), "the launcher must live as long as main: dropping it makes the gateway answer unavailable");
+        // The gateway state and the turn deps share ONE live-turn set: the launcher admits against `deps.live_turns`, the gateway checks tokens
+        // against the state's. Both are the one `live_turns` binding (a runtime `Arc::ptr_eq` would need the whole of `main`).
+        assert_eq!(main_src.matches("LiveTurns::default()").count(), 1, "one live-turn set is created");
+        assert!(main_src[deps..launcher].contains("live_turns: live_turns.clone(),"), "deps get the shared set");
+        assert!(main_src[launcher..set].contains("            live_turns.clone(),\n"), "the gateway state gets the same set");
     }
 
     /// Lesson of "workspace tests mask startup panics": the health handle must be loaded before the first listener, shared

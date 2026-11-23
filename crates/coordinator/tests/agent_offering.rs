@@ -554,7 +554,7 @@ async fn admit_validates_arguments_clamps_deadlines_and_inserts_only_foreground_
     }));
     grant_agents(&w).await;
     let c = ctx(&w).await;
-    let _live = w.deps.live_turns.register(&c.turn_id.0, 0, 4).unwrap();
+    let _live = w.deps.live_turns.register(&c.turn_id.0, c.principal, 0, 4).unwrap();
     let v = visible(&w, &c).await;
     let admit = |tool: &'static str, args: Value| {
         let (deps, c, v) = (&w.deps, &c, &v);

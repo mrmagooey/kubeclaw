@@ -42,7 +42,7 @@ async fn world(grants: &[&str]) -> W {
     deps.jobs = Arc::new(FakeJobRunner::new(HashMap::new()));
     deps.turn_control = Arc::new(TurnControl::new(Duration::from_secs(60)).with_agent_run_limits(AgentRunLimits { max_per_turn: 1, ..AgentRunLimits::default() }));
     let ctx = turn_ctx(&pool, principal, CHAN, "thread-1").await;
-    let live = deps.live_turns.register(&ctx.turn_id.0, 0, 4).unwrap();
+    let live = deps.live_turns.register(&ctx.turn_id.0, ctx.principal, 0, 4).unwrap();
     W { pool, _g: g, deps, principal, ctx, _live: live }
 }
 

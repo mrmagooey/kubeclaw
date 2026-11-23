@@ -574,7 +574,7 @@ async fn admit_core(
     // The per-turn slot (and the quota below) is spent BEFORE the argument guards run, like `tool_invocation` in `admit_tool_call`
     // (D15): a guard that then refuses the call has still been charged, and the row it opened is closed by `abandon`. The slot and the
     // turn's end signal are taken in ONE locked step: a turn that has ended spends nothing.
-    let end = match deps.live_turns.consume_agent_slot_and_subscribe(&ctx.turn_id.0, limits.max_per_turn) {
+    let end = match deps.live_turns.consume_agent_slot_and_subscribe(&ctx.turn_id.0, Some(ctx.principal), limits.max_per_turn) {
         SlotResult::Taken(rx) => rx,
         SlotResult::Full => return Ok(Err(turn_limit_reached().into())),
         SlotResult::Ended => return Ok(Err(CoreRefusal::TurnEnded)),
