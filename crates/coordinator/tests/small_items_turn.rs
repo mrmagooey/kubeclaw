@@ -1063,6 +1063,7 @@ pub async fn serve_gateway(w: &W, f: &Fetching) -> String {
 /// A turn-mode delegation for alice acting through capability `via` on turn `turn` of conversation `conv`.
 fn turn_delegation(w: &W, via: &str, turn: &str, conv: &str) -> String {
     let claims = kubeclaw_broker::DelegationClaims {
+        agent_run: None,
         sub: w.alice.0.to_string(),
         via: format!("capability:{via}"),
         mode: kubeclaw_broker::DelegationMode::Turn,

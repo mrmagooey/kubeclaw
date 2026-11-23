@@ -5,7 +5,7 @@
 //! nested-call budget: the quota bucket is the bound. Every refusal after authentication writes a deny row; the allow row is
 //! written BEFORE the bytes are returned, and a failed write serves nothing.
 use super::error::Reason;
-use super::{admit_session, authenticate, internal, live_uses, GatewayState};
+use super::{admit_session, authenticate, internal, live_uses, run_of, GatewayState};
 use crate::quota::{self, QuotaDecision, QuotaKind};
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -26,8 +26,32 @@ pub(crate) async fn handler(
     }
 }
 
-async fn deny(state: &GatewayState, principal: PrincipalId, via: &str, resource: &str, reason: Reason) -> Reason {
-    match audit::insert_audit(&state.pool, principal.0, "read", resource, "deny", reason.code(), Some(via)).await {
+/// One attachment-route audit row (`read`), carrying the subagent run of a Turn-mode token (lineage only).
+async fn audit_read(
+    state: &GatewayState,
+    principal: PrincipalId,
+    resource: &str,
+    verdict: &str,
+    reason: &str,
+    via: &str,
+    agent_run: Option<uuid::Uuid>,
+) -> anyhow::Result<()> {
+    audit::insert_audit_full(
+        &state.pool,
+        &audit::AuditInsert { principal: principal.0, verb: "read", resource, verdict, reason, via: Some(via), rationale: None, agent_run },
+    )
+    .await
+}
+
+async fn deny(
+    state: &GatewayState,
+    principal: PrincipalId,
+    via: &str,
+    resource: &str,
+    reason: Reason,
+    agent_run: Option<uuid::Uuid>,
+) -> Reason {
+    match audit_read(state, principal, resource, "deny", reason.code(), via, agent_run).await {
         Ok(()) => reason,
         Err(e) => {
             tracing::error!(error = ?e, "writing an attachment refusal audit row failed; failing closed");
@@ -48,17 +72,18 @@ async fn run(state: &Arc<GatewayState>, handle: &str, headers: &HeaderMap) -> Re
     // Steps 4-5: depth, mode, turn/task liveness, principal state (a refusal here is audited by `refuse`).
     let (principal, _channel) = admit_session(state, &claims, &resource, false).await?;
     let via = claims.via.clone();
+    let run = run_of(&claims);
     let (Some(instance), Some(conversation_ref)) =
         (claims.channel_instance.as_deref(), claims.conversation_ref.as_deref())
     else {
-        return Err(deny(state, principal, &via, &resource, Reason::NoConversation).await);
+        return Err(deny(state, principal, &via, &resource, Reason::NoConversation, run).await);
     };
     // Declared check against the LIVE manifest.
     let Some(uses) = live_uses(state, &via).await.map_err(internal("gateway manifest read failed"))? else {
-        return Err(deny(state, principal, &via, &resource, Reason::ViaUnknown).await);
+        return Err(deny(state, principal, &via, &resource, Reason::ViaUnknown, run).await);
     };
     if !uses.attachments {
-        return Err(deny(state, principal, &via, &resource, Reason::NotDeclared).await);
+        return Err(deny(state, principal, &via, &resource, Reason::NotDeclared, run).await);
     }
     // Quota. `attachment_fetch` charges the principal only; no bucket = unrestricted, except the anonymous principal.
     match quota::check_and_consume(&state.pool, &principal, None, QuotaKind::AttachmentFetch)
@@ -67,10 +92,10 @@ async fn run(state: &Arc<GatewayState>, handle: &str, headers: &HeaderMap) -> Re
     {
         QuotaDecision::Allow => {}
         QuotaDecision::Exceeded { retry_after_secs } => {
-            return Err(deny(state, principal, &via, &resource, Reason::QuotaExceeded { retry_after_secs }).await)
+            return Err(deny(state, principal, &via, &resource, Reason::QuotaExceeded { retry_after_secs }, run).await)
         }
         QuotaDecision::AnonymousDenied => {
-            return Err(deny(state, principal, &via, &resource, Reason::AnonymousDenied).await)
+            return Err(deny(state, principal, &via, &resource, Reason::AnonymousDenied, run).await)
         }
     }
     // Handler: resolve inside the delegation's conversation only.
@@ -78,35 +103,27 @@ async fn run(state: &Arc<GatewayState>, handle: &str, headers: &HeaderMap) -> Re
         .await
         .map_err(internal("gateway conversation lookup failed"))?;
     let Some(conversation) = conversation else {
-        return Err(deny(state, principal, &via, &resource, Reason::AttachmentNotFound).await);
+        return Err(deny(state, principal, &via, &resource, Reason::AttachmentNotFound, run).await);
     };
     // Size first (the `bytea` is not read), so a refused large read never loads the blob.
     match attachment_handle::resolve_summary(&state.pool, conversation, handle).await {
         Ok(summary) => {
             let large_permit = match large_permit(state, summary.size) {
                 Ok(p) => p,
-                Err(()) => return refuse_large(state, principal, &via, &resource).await,
+                Err(()) => return refuse_large(state, principal, &via, &resource, run).await,
             };
             let row = match attachment_handle::resolve(&state.pool, conversation, handle).await {
                 Ok(row) => row,
                 // Erased between the two statements.
-                Err(ResolveError::NotFound) => return Err(deny(state, principal, &via, &resource, Reason::AttachmentNotFound).await),
-                Err(ResolveError::Ambiguous) => return Err(deny(state, principal, &via, &resource, Reason::AmbiguousHandle).await),
+                Err(ResolveError::NotFound) => return Err(deny(state, principal, &via, &resource, Reason::AttachmentNotFound, run).await),
+                Err(ResolveError::Ambiguous) => return Err(deny(state, principal, &via, &resource, Reason::AmbiguousHandle, run).await),
                 Err(ResolveError::Db(e)) => {
                     tracing::error!(error = ?e, "gateway attachment lookup failed");
                     return Err(Reason::Internal);
                 }
             };
-            audit::insert_audit(
-                &state.pool,
-                principal.0,
-                "read",
-                &resource,
-                "allow",
-                &format!("message_id={}", row.summary.message_id),
-                Some(&via),
-            )
-            .await
+            audit_read(state, principal, &resource, "allow", &format!("message_id={}", row.summary.message_id), &via, run)
+                .await
             .map_err(|e| {
                 tracing::error!(error = ?e, "writing an attachment allow audit row failed; serving nothing");
                 Reason::Internal
@@ -117,10 +134,10 @@ async fn run(state: &Arc<GatewayState>, handle: &str, headers: &HeaderMap) -> Re
             // C17: nothing is bound yet, but a TURN-mode token may name an attachment of its OWN turn's not-yet-persisted message.
             match serve_pending(state, &claims, conversation, handle, principal, &via, &resource).await? {
                 Some(resp) => Ok(resp),
-                None => Err(deny(state, principal, &via, &resource, Reason::AttachmentNotFound).await),
+                None => Err(deny(state, principal, &via, &resource, Reason::AttachmentNotFound, run).await),
             }
         }
-        Err(ResolveError::Ambiguous) => Err(deny(state, principal, &via, &resource, Reason::AmbiguousHandle).await),
+        Err(ResolveError::Ambiguous) => Err(deny(state, principal, &via, &resource, Reason::AmbiguousHandle, run).await),
         Err(ResolveError::Db(e)) => {
             tracing::error!(error = ?e, "gateway attachment lookup failed");
             Err(Reason::Internal)
@@ -137,8 +154,14 @@ fn large_permit(state: &GatewayState, size: i64) -> Result<Option<tokio::sync::O
 }
 
 /// The over-cap answer: a deny row (`large_download_cap`; a failed write fails closed) and a 503, like the blob server's.
-async fn refuse_large(state: &GatewayState, principal: PrincipalId, via: &str, resource: &str) -> Result<Response, Reason> {
-    audit::insert_audit(&state.pool, principal.0, "read", resource, "deny", "large_download_cap", Some(via))
+async fn refuse_large(
+    state: &GatewayState,
+    principal: PrincipalId,
+    via: &str,
+    resource: &str,
+    agent_run: Option<uuid::Uuid>,
+) -> Result<Response, Reason> {
+    audit_read(state, principal, resource, "deny", "large_download_cap", via, agent_run)
         .await
         .map_err(|e| {
             tracing::error!(error = ?e, "writing an attachment refusal audit row failed; failing closed");
@@ -183,7 +206,7 @@ async fn serve_pending(
         Ok(item) => item,
         Err(ResolveError::NotFound) => return Ok(None),
         Err(ResolveError::Ambiguous) => {
-            return Err(deny(state, principal, via, resource, Reason::AmbiguousHandle).await)
+            return Err(deny(state, principal, via, resource, Reason::AmbiguousHandle, run_of(claims)).await)
         }
         Err(ResolveError::Db(e)) => {
             tracing::error!(error = ?e, "pending attachment lookup failed");
@@ -200,7 +223,7 @@ async fn serve_pending(
     };
     let large_permit = match large_permit(state, size) {
         Ok(p) => p,
-        Err(()) => return refuse_large(state, principal, via, resource).await.map(Some),
+        Err(()) => return refuse_large(state, principal, via, resource, run_of(claims)).await.map(Some),
     };
     let bytes = match kubeclaw_store::attachment::fetch_blob_bytes(&state.pool, &item.channel_instance_id, &item.sha256).await {
         Ok(Some(b)) => b,
@@ -210,7 +233,7 @@ async fn serve_pending(
             return Err(Reason::Internal);
         }
     };
-    audit::insert_audit(&state.pool, principal.0, "read", resource, "allow", "message_id=pending", Some(via))
+    audit_read(state, principal, resource, "allow", "message_id=pending", via, run_of(claims))
         .await
         .map_err(|e| {
             tracing::error!(error = ?e, "writing an attachment allow audit row failed; serving nothing");

@@ -82,6 +82,7 @@ async fn send(gw: &Gw, conv_ref: &str, sha256: &str, name: &str, mime: &str, byt
 
 fn claims(sub: Uuid, via: &str, mode: DelegationMode) -> DelegationClaims {
     DelegationClaims {
+        agent_run: None,
         sub: sub.to_string(),
         via: via.into(),
         mode,
@@ -717,4 +718,51 @@ async fn the_gateway_read_permit_lives_in_the_response_body_until_it_is_dropped(
     assert_eq!(gw.state.large_reads.available_permits(), 2, "a consumed body returns its permit");
     drop(held);
     assert_eq!(gw.state.large_reads.available_permits(), max);
+}
+
+/// Subagents D3: a fetch under a Turn token minted inside a run audits the run id on the allow row (stored, pending and refusal
+/// paths); the same fetch under an ordinary parent-turn token (the twin) records none.
+const RUN_ID: &str = "55555555-5555-5555-5555-555555555555";
+fn run_turn_token(gw: &Gw, run: Option<&str>) -> String {
+    let mut c = claims(gw.user, "capability:echo", DelegationMode::Turn);
+    c.turn_id = Some("t1".into());
+    c.channel_instance = Some("chan".into());
+    c.conversation_ref = Some("conv".into());
+    c.agent_run = run.map(str::to_string);
+    gw.ring.mint_delegation(&c, Duration::from_secs(120)).unwrap()
+}
+async fn run_ids(gw: &Gw) -> Vec<(String, String, Option<Uuid>)> {
+    sqlx::query_as("SELECT verdict, reason, agent_run_id FROM authz_audit WHERE resource LIKE 'attachment:%' ORDER BY id")
+        .fetch_all(&gw.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn attachment_fetch_under_a_run_audits_its_id() {
+    let gw = world().await;
+    send(&gw, "conv", &sha("0123456789ab", 'c'), "r.pdf", "application/pdf", PDF).await;
+    let _live = gw.state.live_turns.register("t1", 0, 4).unwrap();
+    let run: Uuid = RUN_ID.parse().unwrap();
+    let token = run_turn_token(&gw, Some(RUN_ID));
+    assert_eq!(get(&gw, "att_0123456789ab", Some(&token)).await.status, 200);
+    let missing = get(&gw, "att_ffffffffffff", Some(&token)).await;
+    assert_eq!(missing.status, 404, "{}", missing.text());
+    let rows = run_ids(&gw).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!((rows[0].0.as_str(), rows[0].2), ("allow", Some(run)), "the allow row");
+    assert_eq!((rows[1].0.as_str(), rows[1].2), ("deny", Some(run)), "the deny row written by deny()");
+}
+
+#[tokio::test]
+async fn attachment_fetch_by_the_parent_turn_carries_no_run_id() {
+    let gw = world().await;
+    send(&gw, "conv", &sha("0123456789ab", 'c'), "r.pdf", "application/pdf", PDF).await;
+    let _live = gw.state.live_turns.register("t1", 0, 4).unwrap();
+    let token = run_turn_token(&gw, None);
+    assert_eq!(get(&gw, "att_0123456789ab", Some(&token)).await.status, 200);
+    assert_eq!(get(&gw, "att_ffffffffffff", Some(&token)).await.status, 404);
+    let rows = run_ids(&gw).await;
+    assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["allow", "deny"], "positive control: both rows exist");
+    assert!(rows.iter().all(|r| r.2.is_none()), "{rows:?}");
 }

@@ -797,6 +797,7 @@ async fn approval_gate(
                 Some(&ctx.turn_id.0),
                 via,
                 rationale,
+                None,
             )
             .await
         }

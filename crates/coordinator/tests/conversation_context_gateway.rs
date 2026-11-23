@@ -84,6 +84,7 @@ async fn world(stored_kind: Option<i16>) -> W {
     std::mem::forget(live.register("t1", 0, 4).unwrap()); // the turn is live for the whole test
     let mint = |c: &DelegationClaims| ring.mint_delegation(c, Duration::from_secs(120)).unwrap();
     let turn_token = mint(&DelegationClaims {
+        agent_run: None,
         sub: user.to_string(),
         via: "capability:summarise".into(),
         mode: DelegationMode::Turn,
@@ -95,6 +96,7 @@ async fn world(stored_kind: Option<i16>) -> W {
         task_id: None,
     });
     let service_token = mint(&DelegationClaims {
+        agent_run: None,
         sub: svc.to_string(),
         via: "capability:summarise".into(),
         mode: DelegationMode::Service,

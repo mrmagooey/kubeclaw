@@ -63,7 +63,7 @@ struct SelfCaller {
 
 /// A deny row under the token's own signed task (`refuse`), then the rendered reason. A failed audit write fails closed as `Internal`.
 async fn deny(state: &GatewayState, principal: PrincipalId, via: &str, resource: &str, reason: Reason) -> SelfRefusal {
-    SelfRefusal::Reason(refuse(state, principal, via, resource, reason).await)
+    SelfRefusal::Reason(refuse(state, principal, via, resource, reason, None).await)
 }
 
 /// Spec 4.2, steps 1-5 after the in-flight permit. Nothing here reads a request body.

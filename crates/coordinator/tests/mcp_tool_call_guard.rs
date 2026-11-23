@@ -97,6 +97,7 @@ async fn start_gateway(pool: &PgPool, fake: Arc<FakeCapability>, ring: &KeyRing)
 fn claims(sub: Uuid, mode: DelegationMode) -> DelegationClaims {
     match mode {
         DelegationMode::Service => DelegationClaims {
+            agent_run: None,
             sub: sub.to_string(),
             via: "capability:summarise".into(),
             mode,
@@ -108,6 +109,7 @@ fn claims(sub: Uuid, mode: DelegationMode) -> DelegationClaims {
             task_id: None,
         },
         _ => DelegationClaims {
+            agent_run: None,
             sub: sub.to_string(),
             via: "capability:summarise".into(),
             mode,
@@ -419,6 +421,7 @@ async fn an_mcp_call_under_a_task_delegation_is_guarded_and_audited_with_the_tas
     let token = ring
         .mint_delegation(
             &DelegationClaims {
+                agent_run: None,
                 sub: t.principal.0.to_string(),
                 via: "capability:echo".into(),
                 mode: DelegationMode::Task,
@@ -508,6 +511,7 @@ async fn an_mcp_ask_under_a_task_delegation_is_refused_and_audited_with_the_task
     let token = ring
         .mint_delegation(
             &DelegationClaims {
+                agent_run: None,
                 sub: t.principal.0.to_string(),
                 via: "capability:echo".into(),
                 mode: DelegationMode::Task,
@@ -546,4 +550,63 @@ async fn an_mcp_ask_under_a_task_delegation_is_refused_and_audited_with_the_task
             ("approval:other__ping".to_string(), "workload_call".to_string(), "deny".to_string(), id),
         ]
     );
+}
+
+// ---- Subagents D3: run lineage on gateway audit rows -------------------------------------------------------------------------
+
+const RUN_ID: &str = "55555555-5555-5555-5555-555555555555";
+fn run_token(w: &W, run: Option<&str>, via: &str) -> String {
+    let mut c = claims(w.user, DelegationMode::Turn);
+    c.agent_run = run.map(str::to_string);
+    c.via = via.into();
+    w.ring.mint_delegation(&c, Duration::from_secs(120)).unwrap()
+}
+/// (resource, verdict, reason, agent_run_id) of every audit row of the calling user, excluding setup rows.
+async fn lineage_rows(w: &W) -> Vec<(String, String, String, Option<Uuid>)> {
+    sqlx::query_as("SELECT resource, verdict, reason, agent_run_id FROM authz_audit ORDER BY id")
+        .fetch_all(&w.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn nested_mcp_call_under_a_run_audits_its_id() {
+    let w = world(&[gd("ga", json!({"scope": "all"}), false)], answer(base(), "ga", deny()), true).await;
+    let run: Uuid = RUN_ID.parse().unwrap();
+    let token = run_token(&w, Some(RUN_ID), "capability:summarise");
+    let (_, v) = call(&w, &token, "echo__echo", json!({"text": "x"})).await;
+    assert!(is_error(&v), "{v}");
+    let rows = lineage_rows(&w).await;
+    let authz = rows.iter().find(|r| r.0 == "capability:echo").expect("the admission authorize row");
+    assert_eq!((authz.1.as_str(), authz.3), ("allow", Some(run)), "admission authorize carries the run: {rows:?}");
+    let guard = rows.iter().find(|r| r.0 == "guard:ga").expect("the guard deny row");
+    assert_eq!(guard.3, Some(run), "the /mcp guard row carries the run: {rows:?}");
+}
+
+#[tokio::test]
+async fn gateway_refusals_under_a_run_carry_its_id() {
+    let w = world(&[], base(), true).await;
+    let run: Uuid = RUN_ID.parse().unwrap();
+    // refuse(): an unregistered `via`, and a registered capability the caller does not declare.
+    let ghost = run_token(&w, Some(RUN_ID), "capability:ghost");
+    let _ = call(&w, &ghost, "echo__echo", json!({})).await;
+    let undeclared = run_token(&w, Some(RUN_ID), "capability:summarise");
+    let _ = call(&w, &undeclared, "summarise__x", json!({})).await;
+    let rows = lineage_rows(&w).await;
+    let denies: Vec<_> = rows.iter().filter(|r| r.1 == "deny").collect();
+    assert!(denies.len() >= 2, "positive control: both refusals were audited: {rows:?}");
+    assert!(denies.iter().all(|r| r.3 == Some(run)), "{rows:?}");
+}
+
+#[tokio::test]
+async fn parent_turn_calls_carry_no_run_id() {
+    let w = world(&[gd("ga", json!({"scope": "all"}), false)], answer(base(), "ga", deny()), true).await;
+    let plain = run_token(&w, None, "capability:summarise");
+    let _ = call(&w, &plain, "echo__echo", json!({"text": "x"})).await;
+    let ghost = run_token(&w, None, "capability:ghost");
+    let _ = call(&w, &ghost, "echo__echo", json!({})).await;
+    let rows = lineage_rows(&w).await;
+    assert!(rows.iter().any(|r| r.0 == "capability:echo") && rows.iter().any(|r| r.0 == "guard:ga") && rows.iter().any(|r| r.1 == "deny" && r.2 != "call_denied"),
+        "positive control: authorize, guard and refusal rows exist: {rows:?}");
+    assert!(rows.iter().all(|r| r.3.is_none()), "{rows:?}");
 }

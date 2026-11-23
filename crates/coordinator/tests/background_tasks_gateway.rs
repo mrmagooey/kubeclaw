@@ -74,6 +74,7 @@ async fn start_on(
 
 fn svc_claims(svc: Uuid, capability: &str, epoch: i32) -> DelegationClaims {
     DelegationClaims {
+        agent_run: None,
         sub: svc.to_string(),
         via: format!("capability:{capability}"),
         mode: DelegationMode::Service,
@@ -415,6 +416,7 @@ async fn pre_lookup_refusals_never_write_into_a_task_trail_chosen_by_the_caller(
         .ring
         .mint_delegation(
             &DelegationClaims {
+                agent_run: None,
                 sub: gw.user.to_string(),
                 via: "capability:echo".into(),
                 mode: DelegationMode::Turn,
@@ -520,6 +522,7 @@ async fn only_the_capabilitys_own_live_service_token_may_call_the_task_routes() 
         .ring
         .mint_delegation(
             &DelegationClaims {
+                agent_run: None,
                 sub: gw.user.to_string(),
                 via: "capability:echo".into(),
                 mode: DelegationMode::Turn,
@@ -537,6 +540,7 @@ async fn only_the_capabilitys_own_live_service_token_may_call_the_task_routes() 
         .ring
         .mint_delegation(
             &DelegationClaims {
+                agent_run: None,
                 sub: gw.user.to_string(),
                 via: "capability:echo".into(),
                 mode: DelegationMode::Task,
@@ -835,6 +839,7 @@ async fn a_wrong_kind_or_via_token_takes_no_completion_permit_and_forces_no_body
         .ring
         .mint_delegation(
             &DelegationClaims {
+                agent_run: None,
                 sub: gw.user.to_string(),
                 via: "capability:echo".into(),
                 mode: DelegationMode::Turn,
@@ -1327,6 +1332,7 @@ async fn progress_with_a_turn_token_is_wrong_kind_without_uses_tasks_is_not_decl
         .ring
         .mint_delegation(
             &DelegationClaims {
+                agent_run: None,
                 sub: gw.user.to_string(),
                 via: "capability:echo".into(),
                 mode: DelegationMode::Turn,

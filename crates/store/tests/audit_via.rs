@@ -13,7 +13,7 @@ async fn a_gateway_refusal_is_a_deny_row_with_via_and_is_listable() {
             .fetch_one(&pool)
             .await
             .unwrap();
-    write_gateway_refusal(&pool, id, "capability:rag", "llm:messages", "not_declared")
+    write_gateway_refusal(&pool, id, "capability:rag", "llm:messages", "not_declared", None)
         .await
         .unwrap();
     let rows = list_authz_audit(

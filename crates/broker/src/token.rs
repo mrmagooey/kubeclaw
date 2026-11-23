@@ -433,6 +433,9 @@ struct DelegationTokenClaims {
     conversation_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     task_id: Option<String>,
+    /// The subagent run the token's holder runs inside (Turn mode only). Absent on tokens minted before the claim existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent_run: Option<String>,
     depth: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     epoch: Option<i32>,
@@ -450,6 +453,8 @@ pub struct DelegationClaims {
     pub depth: u8,
     pub epoch: Option<i32>,
     pub task_id: Option<String>,
+    /// The subagent run id (a UUID) when the token was minted for a capability call made inside a run; Turn mode only.
+    pub agent_run: Option<String>,
 }
 
 fn nonempty(v: &Option<String>) -> bool {
@@ -467,6 +472,14 @@ fn check_delegation_shape(c: &DelegationClaims) -> anyhow::Result<()> {
     }
     if c.depth < 1 {
         anyhow::bail!("delegation depth must be >= 1");
+    }
+    if let Some(r) = &c.agent_run {
+        if c.mode != DelegationMode::Turn {
+            anyhow::bail!("only a turn-mode delegation may carry an agent_run");
+        }
+        if uuid::Uuid::parse_str(r).is_err() {
+            anyhow::bail!("delegation agent_run must be a UUID");
+        }
     }
     match c.mode {
         DelegationMode::Turn => {
@@ -1291,6 +1304,7 @@ impl KeyRing {
             channel_instance: c.channel_instance.clone(),
             conversation_ref: c.conversation_ref.clone(),
             task_id: c.task_id.clone(),
+            agent_run: c.agent_run.clone(),
             depth: c.depth,
             epoch: c.epoch,
             exp,
@@ -1326,6 +1340,7 @@ impl KeyRing {
             depth: w.depth,
             epoch: w.epoch,
             task_id: w.task_id,
+            agent_run: w.agent_run,
         };
         check_delegation_shape(&claims)?;
         Ok(claims)
@@ -2069,6 +2084,7 @@ mod tests {
 
     fn turn_claims(via: &str) -> DelegationClaims {
         DelegationClaims {
+            agent_run: None,
             sub: "11111111-1111-1111-1111-111111111111".to_string(),
             via: via.to_string(),
             mode: DelegationMode::Turn,
@@ -2083,6 +2099,7 @@ mod tests {
 
     fn service_claims() -> DelegationClaims {
         DelegationClaims {
+            agent_run: None,
             sub: "22222222-2222-2222-2222-222222222222".to_string(),
             via: "capability:rag".to_string(),
             mode: DelegationMode::Service,
@@ -2145,6 +2162,133 @@ mod tests {
             .mint_delegation(&service_claims(), Duration::from_secs(60))
             .unwrap();
         assert_eq!(ring.verify_delegation(&s).unwrap(), service_claims());
+    }
+
+    const RUN: &str = "33333333-3333-3333-3333-333333333333";
+
+    #[test]
+    fn agent_run_claim_round_trips_and_is_turn_only() {
+        let ring = KeyRing::generate("k1");
+        let ttl = Duration::from_secs(60);
+        let with_run = DelegationClaims {
+            agent_run: Some(RUN.to_string()),
+            ..turn_claims("capability:rag")
+        };
+        let t = ring.mint_delegation(&with_run, ttl).unwrap();
+        assert_eq!(ring.verify_delegation(&t).unwrap(), with_run, "the run id round-trips in turn mode");
+        // Not a UUID.
+        for bad in ["", "not-a-uuid", "33333333"] {
+            assert!(
+                ring.mint_delegation(
+                    &DelegationClaims { agent_run: Some(bad.to_string()), ..turn_claims("capability:rag") },
+                    ttl
+                )
+                .is_err(),
+                "agent_run {bad:?} must be refused"
+            );
+        }
+        // Service and task modes may not carry it.
+        assert!(ring
+            .mint_delegation(&DelegationClaims { agent_run: Some(RUN.to_string()), ..service_claims() }, ttl)
+            .is_err());
+        let task = DelegationClaims {
+            mode: DelegationMode::Task,
+            turn_id: None,
+            task_id: Some("44444444-4444-4444-4444-444444444444".into()),
+            epoch: Some(0),
+            ..turn_claims("tool:t")
+        };
+        assert!(ring.mint_delegation(&task, ttl).is_ok(), "positive control: the task shape itself is valid");
+        assert!(ring
+            .mint_delegation(&DelegationClaims { agent_run: Some(RUN.to_string()), ..task }, ttl)
+            .is_err());
+
+        // Verify enforces the same rule on a forged token.
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            typ: &'a str,
+            aud: &'a str,
+            sub: &'a str,
+            via: &'a str,
+            mode: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            turn_id: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            channel_instance: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            conversation_ref: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            epoch: Option<i32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            agent_run: Option<&'a str>,
+            depth: u8,
+            exp: i64,
+        }
+        let exp = (std::time::SystemTime::now() + Duration::from_secs(60))
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let forged = |mode, turn: bool, epoch, agent_run| {
+            ring.sign(&Wire {
+                typ: "delegation",
+                aud: "kubeclaw-gateway",
+                sub: "11111111-1111-1111-1111-111111111111",
+                via: "capability:rag",
+                mode,
+                turn_id: turn.then_some("t-1"),
+                channel_instance: turn.then_some("chan-1"),
+                conversation_ref: turn.then_some("conv-1"),
+                epoch,
+                agent_run,
+                depth: 1,
+                exp,
+            })
+            .unwrap()
+        };
+        assert!(ring.verify_delegation(&forged("turn", true, None, Some(RUN))).is_ok(), "positive control");
+        assert!(ring.verify_delegation(&forged("turn", true, None, Some("nope"))).is_err());
+        assert!(ring.verify_delegation(&forged("service", false, Some(1), Some(RUN))).is_err());
+        assert!(ring.verify_delegation(&forged("service", false, Some(1), None)).is_ok(), "positive control");
+    }
+
+    #[test]
+    fn pre_existing_tokens_still_verify() {
+        // A token minted before the claim existed has no `agent_run` key at all.
+        #[derive(Serialize)]
+        struct OldWire {
+            typ: &'static str,
+            aud: &'static str,
+            sub: &'static str,
+            via: &'static str,
+            mode: &'static str,
+            turn_id: &'static str,
+            channel_instance: &'static str,
+            conversation_ref: &'static str,
+            depth: u8,
+            exp: i64,
+        }
+        let ring = KeyRing::generate("k1");
+        let exp = (std::time::SystemTime::now() + Duration::from_secs(60))
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let tok = ring
+            .sign(&OldWire {
+                typ: "delegation",
+                aud: "kubeclaw-gateway",
+                sub: "11111111-1111-1111-1111-111111111111",
+                via: "capability:rag",
+                mode: "turn",
+                turn_id: "t-1",
+                channel_instance: "chan-1",
+                conversation_ref: "conv-1",
+                depth: 1,
+                exp,
+            })
+            .unwrap();
+        let c = ring.verify_delegation(&tok).unwrap();
+        assert_eq!(c, turn_claims("capability:rag"));
+        assert_eq!(c.agent_run, None);
     }
 
     #[test]
@@ -2984,6 +3128,7 @@ mod tests {
     }
     fn task_claims() -> DelegationClaims {
         DelegationClaims {
+            agent_run: None,
             sub: "11111111-1111-1111-1111-111111111111".to_string(),
             via: "capability:rag".to_string(),
             mode: DelegationMode::Task,
@@ -3202,6 +3347,7 @@ mod tests {
         let delegation = ring
             .mint_delegation(
                 &DelegationClaims {
+                    agent_run: None,
                     sub: "p".into(),
                     via: "capability:docs".into(),
                     mode: DelegationMode::Service,
@@ -4221,6 +4367,7 @@ mod tests {
         let delegation = ring
             .mint_delegation(
                 &DelegationClaims {
+                    agent_run: None,
                     sub: "p".into(),
                     via: "capability:docs".into(),
                     mode: DelegationMode::Service,

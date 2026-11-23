@@ -187,7 +187,7 @@ async fn check_kind_and_via(
         .map(PrincipalId)
         .map_err(|_| Reason::BadToken)?;
     if claims.mode != DelegationMode::Service {
-        return Err(refuse(state, principal, &claims.via, &resource, Reason::WrongKind).await);
+        return Err(refuse(state, principal, &claims.via, &resource, Reason::WrongKind, None).await);
     }
     let Some(capability) = claims
         .via
@@ -195,7 +195,7 @@ async fn check_kind_and_via(
         .filter(|c| !c.is_empty())
         .map(str::to_string)
     else {
-        return Err(refuse(state, principal, &claims.via, &resource, Reason::ViaUnknown).await);
+        return Err(refuse(state, principal, &claims.via, &resource, Reason::ViaUnknown, None).await);
     };
     Ok(Identity {
         principal,
@@ -223,7 +223,7 @@ async fn admit_caller(
         .await
         .map_err(internal("gateway task manifest read failed"))?;
     let Some(manifest) = manifest else {
-        return Err(refuse(state, principal, &claims.via, &resource, Reason::ViaUnknown).await);
+        return Err(refuse(state, principal, &claims.via, &resource, Reason::ViaUnknown, None).await);
     };
     if !manifest.uses.tasks {
         return Err(refuse(
@@ -232,6 +232,7 @@ async fn admit_caller(
             &claims.via,
             &resource,
             Reason::NotDeclared,
+            None,
         )
         .await);
     }
@@ -259,6 +260,7 @@ async fn not_found(state: &GatewayState, claims: &DelegationClaims, caller: &Cal
         &claims.via,
         &format!("task-probe:{}", caller.capability),
         Reason::NotFound,
+        None,
     )
     .await;
     if r == Reason::Internal {
@@ -501,6 +503,7 @@ async fn delegation_run(
         .keyring
         .mint_delegation(
             &DelegationClaims {
+                agent_run: None,
                 sub: live.principal.0.to_string(),
                 via: format!("capability:{}", live.capability),
                 mode: DelegationMode::Task,

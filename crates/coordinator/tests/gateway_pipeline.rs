@@ -282,6 +282,7 @@ async fn insert_capability(pool: &PgPool, name: &str, uses: Value) {
 
 fn turn_claims(sub: Uuid, via: &str, turn: &str, channel: &str) -> DelegationClaims {
     DelegationClaims {
+        agent_run: None,
         sub: sub.to_string(),
         via: via.into(),
         mode: DelegationMode::Turn,
@@ -295,6 +296,7 @@ fn turn_claims(sub: Uuid, via: &str, turn: &str, channel: &str) -> DelegationCla
 }
 fn service_claims(sub: Uuid, via: &str, epoch: i32) -> DelegationClaims {
     DelegationClaims {
+        agent_run: None,
         sub: sub.to_string(),
         via: via.into(),
         mode: DelegationMode::Service,
@@ -5766,6 +5768,7 @@ async fn case_folded_duplicate_keys_are_refused_on_every_route_and_never_reach_t
 
 fn task_claims(sub: Uuid, via: &str, task_id: &str, channel: &str) -> DelegationClaims {
     DelegationClaims {
+        agent_run: None,
         sub: sub.to_string(),
         via: via.into(),
         mode: DelegationMode::Task,
