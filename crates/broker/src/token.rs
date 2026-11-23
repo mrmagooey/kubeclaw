@@ -2220,6 +2220,8 @@ mod tests {
             #[serde(skip_serializing_if = "Option::is_none")]
             epoch: Option<i32>,
             #[serde(skip_serializing_if = "Option::is_none")]
+            task_id: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             agent_run: Option<&'a str>,
             depth: u8,
             exp: i64,
@@ -2228,27 +2230,32 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs() as i64;
-        let forged = |mode, turn: bool, epoch, agent_run| {
+        let forged = |mode, turn: bool, epoch, task_id, agent_run| {
             ring.sign(&Wire {
                 typ: "delegation",
                 aud: "kubeclaw-gateway",
                 sub: "11111111-1111-1111-1111-111111111111",
                 via: "capability:rag",
                 mode,
-                turn_id: turn.then_some("t-1"),
+                turn_id: (mode == "turn").then_some("t-1"),
                 channel_instance: turn.then_some("chan-1"),
                 conversation_ref: turn.then_some("conv-1"),
                 epoch,
+                task_id,
                 agent_run,
                 depth: 1,
                 exp,
             })
             .unwrap()
         };
-        assert!(ring.verify_delegation(&forged("turn", true, None, Some(RUN))).is_ok(), "positive control");
-        assert!(ring.verify_delegation(&forged("turn", true, None, Some("nope"))).is_err());
-        assert!(ring.verify_delegation(&forged("service", false, Some(1), Some(RUN))).is_err());
-        assert!(ring.verify_delegation(&forged("service", false, Some(1), None)).is_ok(), "positive control");
+        assert!(ring.verify_delegation(&forged("turn", true, None, None, Some(RUN))).is_ok(), "positive control");
+        assert!(ring.verify_delegation(&forged("turn", true, None, None, Some("nope"))).is_err());
+        assert!(ring.verify_delegation(&forged("service", false, Some(1), None, Some(RUN))).is_err());
+        assert!(ring.verify_delegation(&forged("service", false, Some(1), None, None)).is_ok(), "positive control");
+        // Task mode: valid without the claim (a task token needs task_id, channel, conversation and epoch), refused with it.
+        let tid = Some("44444444-4444-4444-4444-444444444444");
+        assert!(ring.verify_delegation(&forged("task", true, Some(0), tid, None)).is_ok(), "positive control");
+        assert!(ring.verify_delegation(&forged("task", true, Some(0), tid, Some(RUN))).is_err());
     }
 
     #[test]
