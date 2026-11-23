@@ -42,6 +42,35 @@ pub struct RunOutcome {
     pub text: String,
     pub links: Vec<Value>,
     pub counts: RunCounts,
+    /// D7: the notices the run's own result guards returned (first per (hook, capability) already applied inside the run). The caller
+    /// delivers them: a foreground run merges them into the parent's trail, a background run enqueues them under its own turn id.
+    pub notices: Vec<hooks::Notice>,
+}
+
+/// D6: the run's counters and usage, owned by the CALLER (`dispatch_foreground`, the background `spawn_run`; the `RunRowGuard` holds the
+/// same `Arc`) and updated by the loop after every model and tool call, so any end path (a drop, a watcher stop) finishes the row with
+/// what the run really spent.
+pub type SharedCounts = std::sync::Arc<std::sync::Mutex<RunCounts>>;
+
+fn publish(shared: &SharedCounts, state: &RunState, trail: &TurnTrail) {
+    let (input, output) = trail.metrics().usage();
+    let counts = RunCounts {
+        iterations: state.iterations,
+        tool_calls: state.tool_calls,
+        model_calls: i32::try_from(trail.metrics().model_calls()).unwrap_or(i32::MAX),
+        input_tokens: i64::try_from(input.unwrap_or(0)).unwrap_or(i64::MAX),
+        output_tokens: i64::try_from(output.unwrap_or(0)).unwrap_or(i64::MAX),
+    };
+    *shared.lock().unwrap_or_else(|p| p.into_inner()) = counts;
+}
+
+/// The core text a `failed` run keeps in `result_preview` (D4); every model-derived ending returns `""`.
+pub(crate) fn finish_preview(o: &RunOutcome) -> &str {
+    if o.status == RunStatus::Failed && (o.text == MODEL_FAILED_TEXT || o.text == TOOL_FAILED_TEXT) {
+        &o.text
+    } else {
+        ""
+    }
 }
 
 /// Q8: the parent's context for a foreground run: the same turn id, origin, principal and native identity, `kind = AgentRun`.
@@ -109,8 +138,9 @@ pub(crate) fn run<'a>(
     parent_visible: &'a [VisibleTool],
     adm: &'a AgentAdmission,
     deadline: tokio::time::Instant,
+    counts: &'a SharedCounts,
 ) -> BoxFuture<'a, RunOutcome> {
-    Box::pin(run_inner(deps, inner, parent_visible, adm, deadline))
+    Box::pin(run_inner(deps, inner, parent_visible, adm, deadline, counts))
 }
 
 /// What the loop accumulates; read after a timeout drops the loop.
@@ -129,6 +159,7 @@ async fn run_inner(
     parent_visible: &[VisibleTool],
     adm: &AgentAdmission,
     deadline: tokio::time::Instant,
+    shared: &SharedCounts,
 ) -> RunOutcome {
     // Never widens: only the parent's own visible tools, only the names admission computed, and never a built-in or agent tool.
     let visible: Vec<VisibleTool> = parent_visible
@@ -141,26 +172,20 @@ async fn run_inner(
     let approvals = approval::TurnApprovals::default();
     let guard_authz = hooks::GuardAuthz::default();
     let mut rich = rich::TurnRichState::default();
-    let ended = tokio::time::timeout_at(deadline, drive(deps, inner, &visible, adm, &trail, &approvals, &guard_authz, &mut rich, &mut state)).await;
+    let ended = tokio::time::timeout_at(deadline, drive(deps, inner, &visible, adm, &trail, &approvals, &guard_authz, &mut rich, &mut state, shared)).await;
     let (status, text) = match ended {
         Ok(done) => done,
         Err(_elapsed) => (RunStatus::TimedOut, state.last_text.clone()),
     };
-    let (input, output) = trail.metrics().usage();
-    let counts = RunCounts {
-        iterations: state.iterations,
-        tool_calls: state.tool_calls,
-        model_calls: i32::try_from(trail.metrics().model_calls()).unwrap_or(i32::MAX),
-        input_tokens: i64::try_from(input.unwrap_or(0)).unwrap_or(i64::MAX),
-        output_tokens: i64::try_from(output.unwrap_or(0)).unwrap_or(i64::MAX),
-    };
+    publish(shared, &state, &trail);
+    let counts = *shared.lock().unwrap_or_else(|p| p.into_inner());
     // No cap here (M2): `result_block` de-duplicates first and then caps, so a duplicate-heavy run cannot crowd out its later links.
     let links = rich
         .links()
         .iter()
         .map(|l| json!({"type": "resource_link", "uri": l.uri, "name": l.title, "title": l.title}))
         .collect();
-    RunOutcome { status, text, links, counts }
+    RunOutcome { status, text, links, counts, notices: trail.notices.drain() }
 }
 
 /// What one model call produced.
@@ -254,6 +279,7 @@ async fn drive(
     guard_authz: &hooks::GuardAuthz,
     rich: &mut rich::TurnRichState,
     state: &mut RunState,
+    shared: &SharedCounts,
 ) -> (RunStatus, String) {
     let system = format!("{CORE_PROMPT}\n\n{}", adm.profile.system_prompt);
     let model = adm.profile.model.clone().unwrap_or_else(|| deps.model.clone());
@@ -290,12 +316,15 @@ async fn drive(
 
     for iteration in 0..max_iterations {
         state.iterations = i32::try_from(iteration + 1).unwrap_or(i32::MAX);
+        publish(shared, state, trail);
         let (rendered, estimate) = prompt_and_estimate(&state.ctxw, window, &tool_defs, &system);
         if estimate >= limit {
-            return end_with_report(deps, state, trail, &model, &system, max_out, limit, RunStatus::ContextExhausted).await;
+            return end_with_report(deps, state, trail, shared, &model, &system, max_out, limit, RunStatus::ContextExhausted).await;
         }
         let req = CompletionRequest { model: model.clone(), system: Some(system.clone()), messages: rendered, tools: tool_defs.clone(), max_tokens: max_out };
-        let mut got = match collect(deps, req, visible, trail).await {
+        let collected = collect(deps, req, visible, trail).await;
+        publish(shared, state, trail);
+        let mut got = match collected {
             Ok(c) => c,
             Err(error) => {
                 tracing::warn!(?error, run = %adm.run_id, "a subagent run's model call failed");
@@ -325,6 +354,7 @@ async fn drive(
         }
         let calls = got.calls;
         state.tool_calls = state.tool_calls.saturating_add(i32::try_from(calls.len()).unwrap_or(i32::MAX));
+        publish(shared, state, trail);
         let env = CallEnv {
             deps,
             ctx: inner,
@@ -340,13 +370,15 @@ async fn drive(
         };
         let dispatched: Vec<std::sync::atomic::AtomicBool> = calls.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
         // Q12: every segment of a run is serial.
-        if let Err((idx, error)) = drive_serial_segment(env, &calls, 0..calls.len(), &dispatched, &mut state.ctxw, rich, false).await {
+        let segment = drive_serial_segment(env, &calls, 0..calls.len(), &dispatched, &mut state.ctxw, rich, false).await;
+        publish(shared, state, trail);
+        if let Err((idx, error)) = segment {
             let error = end_batch_on_failure(env, &mut state.ctxw, &calls, idx, error, &dispatched).await;
             tracing::warn!(?error, run = %adm.run_id, "a subagent run's tool call failed before completing its batch");
             return (RunStatus::Failed, failed_text(&state.last_text, TOOL_FAILED_TEXT));
         }
     }
-    end_with_report(deps, state, trail, &model, &system, max_out, limit, RunStatus::MaxIterations).await
+    end_with_report(deps, state, trail, shared, &model, &system, max_out, limit, RunStatus::MaxIterations).await
 }
 
 fn failed_text(last: &str, generic: &str) -> String {
@@ -364,6 +396,7 @@ async fn end_with_report(
     deps: &TurnDeps,
     state: &mut RunState,
     trail: &TurnTrail,
+    shared: &SharedCounts,
     model: &str,
     system: &str,
     max_out: u32,
@@ -388,7 +421,9 @@ async fn end_with_report(
         }
     };
     let req = CompletionRequest { model: model.to_string(), system: Some(system.to_string()), messages: rendered, tools: vec![], max_tokens: max_out };
-    match collect(deps, req, &[], trail).await {
+    let collected = collect(deps, req, &[], trail).await;
+    publish(shared, state, trail);
+    match collected {
         Ok(c) if !c.text.is_empty() => {
             let mut text = c.text;
             if is_output_truncation(c.stop_reason.as_deref()) {
@@ -458,7 +493,7 @@ mod tests {
     }
 
     fn outcome(status: RunStatus, text: &str, links: Vec<Value>) -> RunOutcome {
-        RunOutcome { status, text: text.to_string(), links, counts: RunCounts { iterations: 3, tool_calls: 2, ..Default::default() } }
+        RunOutcome { status, text: text.to_string(), links, counts: RunCounts { iterations: 3, tool_calls: 2, ..Default::default() }, notices: vec![] }
     }
 
     #[test]

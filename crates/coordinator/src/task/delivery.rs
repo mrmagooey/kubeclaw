@@ -212,6 +212,7 @@ pub fn build_injection(mut row: TaskRow) -> anyhow::Result<TaskInjection> {
         lazy_raw: false,
         raw_is_error: false,
         lazy_output: None,
+        agent_run: (row.source == "agent").then_some(row.id.0),
     })
 }
 
@@ -240,6 +241,7 @@ pub fn build_group_injection(row: &TaskRow) -> anyhow::Result<TaskInjection> {
         lazy_raw,
         raw_is_error,
         lazy_output: (row.source == "job").then(|| row.channel_instance.clone()),
+        agent_run: (row.source == "agent").then_some(row.id.0),
     })
 }
 
@@ -301,9 +303,10 @@ pub fn finish_member(
     state: &mut rich::TurnRichState,
     framing: Framing,
 ) -> FinishedMember {
-    let TaskInjection { task_id, tool_use_id: id, header, raw, output, .. } = inj;
+    let TaskInjection { task_id, tool_use_id: id, header, raw, output, agent_run, .. } = inj;
     let pass = matches!(verdict, hooks::ToolResultVerdict::Pass);
     let raw = hooks::apply_verdict(raw, verdict);
+    let agent_preview = agent_run.map(|run| (run, crate::turn::agent::guarded_preview_text(&raw)));
     let normalized = rich::normalize_tool_content(&id, &raw, state, images_enabled);
     // The raw result (up to 16 MiB) is not needed past this point: free it before the truncation copy is made.
     drop(raw);
@@ -345,6 +348,7 @@ pub fn finish_member(
         }]),
         tool_content: json!([crate::turn::tool_result_block(&id, &framed, normalized.is_error)]),
         output: flip,
+        agent_preview,
     }
 }
 

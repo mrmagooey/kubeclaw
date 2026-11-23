@@ -261,6 +261,11 @@ enum Scope {
 }
 
 async fn add_guard(w: &mut W, call: Option<Value>, result: Option<Value>, scope: Scope) {
+    add_guard_with(w, call, json!([]), result, scope).await;
+}
+
+/// `add_guard` whose `on_tool_result` answer carries `result_content` (the text of a `replace` verdict).
+async fn add_guard_with(w: &mut W, call: Option<Value>, result_content: Value, result: Option<Value>, scope: Scope) {
     seed_capability(&w.pool, "guard", GUARD_URL, &[CALL_HOOK, RESULT_HOOK]).await;
     if scope == Scope::All {
         sqlx::query("UPDATE capability_manifest SET hook_config = $1 WHERE name = 'guard'")
@@ -274,7 +279,7 @@ async fn add_guard(w: &mut W, call: Option<Value>, result: Option<Value>, scope:
     let ok = || CallResult { content: json!([]), is_error: false };
     let cap = FakeCapability::new(vec![], HashMap::new())
         .with_endpoint_answer(GUARD_URL, CALL_HOOK, ok(), call)
-        .with_endpoint_answer(GUARD_URL, RESULT_HOOK, ok(), result);
+        .with_endpoint_answer(GUARD_URL, RESULT_HOOK, CallResult { content: result_content, is_error: false }, result);
     let cap = Arc::new(cap);
     w.cap = cap.clone();
     w.deps.capabilities = cap;
@@ -599,7 +604,7 @@ async fn a_failing_finish_is_retried_once_with_the_real_outcome() {
     assert_eq!(row.status, "completed", "the retry stored the real outcome: {row:?}");
     assert!(row.preview.starts_with("REPORT"), "{}", row.preview);
     let attempts: i64 = sqlx::query_scalar("SELECT last_value FROM finish_faults").fetch_one(&w.pool).await.unwrap();
-    assert_eq!(attempts, 2, "exactly one failed attempt and one retry");
+    assert_eq!(attempts, 3, "one failed attempt, one retry, then the guarded preview write (all UPDATEs to `completed`)");
 }
 
 #[tokio::test]
@@ -770,4 +775,127 @@ async fn consulted_links_from_a_run_reach_the_parent() {
     assert_eq!(uris, ["https://example.com/a", "https://example.com/b"], "deduplicated, in order, delivered with the parent's turn");
     let req = w.router.parent_requests().last().unwrap().clone();
     assert!(common::result_text(&req, "c1").contains("[link: https://example.com/a]"), "the parent model sees the links as text too");
+}
+
+// ------------------------------------------------------------------------------------------------ D4 guarded preview and task text
+
+/// The run row's `task_text`.
+async fn task_text_of(pool: &PgPool, run: Uuid) -> String {
+    sqlx::query_scalar("SELECT task_text FROM agent_run WHERE id = $1").bind(run).fetch_one(pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn admin_view_shows_the_guarded_preview_foreground() {
+    let make = |guarded: bool| async move {
+        let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")]).run("go", vec![text_turn("SECRET-REPORT")]);
+        let mut w = world(router, page_jobs(), &[]).await;
+        if guarded {
+            let replace = Some(json!({"kubeclaw/verdict": "replace"}));
+            add_guard_with(&mut w, None, json!([{"type": "text", "text": "REDACTED-REPORT"}]), replace, Scope::All).await;
+        }
+        turn(&w).await;
+        (parent_saw(&w, "c1"), the_run(&w.pool).await)
+    };
+    let (saw, row) = make(true).await;
+    assert!(saw.contains("REDACTED-REPORT") && !saw.contains("SECRET-REPORT"), "the parent saw the replacement: {saw}");
+    assert_eq!(row.status, "completed");
+    assert_eq!(row.preview, "REDACTED-REPORT", "the admin view holds what the parent was allowed to see, no framing header");
+    let (_, twin) = make(false).await;
+    assert_eq!(twin.preview, "SECRET-REPORT", "twin: no guard, the report itself, without the header line");
+}
+
+#[tokio::test]
+async fn foreground_preview_is_cut_to_2000_characters_on_a_character_boundary() {
+    let long = "é".repeat(3000);
+    let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")]).run("go", vec![text_turn(&long)]);
+    let w = world(router, page_jobs(), &[]).await;
+    turn(&w).await;
+    let row = the_run(&w.pool).await;
+    assert_eq!(row.preview.chars().count(), 2000);
+    assert!(row.preview.chars().all(|c| c == 'é'));
+}
+
+#[tokio::test]
+async fn withheld_result_stores_the_fixed_withheld_text() {
+    let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")]).run("go", vec![text_turn("SECRET-REPORT")]);
+    let mut w = world(router, page_jobs(), &[]).await;
+    add_guard(&mut w, None, Some(json!({"kubeclaw/verdict": "deny"})), Scope::All).await;
+    turn(&w).await;
+    let row = the_run(&w.pool).await;
+    assert_eq!(row.status, "completed", "the run itself completed; only the parent's view was withheld");
+    assert_eq!(row.preview, "tool result withheld by guard");
+    assert!(!row.preview.contains("SECRET"));
+}
+
+#[tokio::test]
+async fn refused_foreground_call_stores_no_task_text() {
+    let make = |deny: bool| async move {
+        let router = Router::new(vec![calls(&[run_call("c1", "SECRET-TASK")]), text_turn("end")]).run("SECRET-TASK", vec![text_turn("done")]);
+        let mut w = world(router, page_jobs(), &[]).await;
+        let verdict = deny.then(|| json!({"kubeclaw/verdict": "deny"}));
+        add_guard(&mut w, verdict, None, Scope::All).await;
+        turn(&w).await;
+        let row = the_run(&w.pool).await;
+        let text = task_text_of(&w.pool, row.id).await;
+        (row.status, text)
+    };
+    let (status, text) = make(true).await;
+    assert_eq!(status, "cancelled", "the guard refused the call: the admitted row was abandoned");
+    assert_eq!(text, "", "a refused call never stores its task text");
+    let (status, text) = make(false).await;
+    assert_eq!((status.as_str(), text.as_str()), ("completed", "SECRET-TASK"), "twin: the accepted call stores the task once dispatch starts");
+}
+
+// ------------------------------------------------------------------------------------------------ D6 usage
+
+#[tokio::test]
+async fn parent_cancel_records_run_usage() {
+    let first: Vec<StreamEvent> = vec![StreamEvent::Usage { input_tokens: 100, output_tokens: Some(10) }]
+        .into_iter()
+        .chain(tool_call("r1", "http_get", json!({})))
+        .collect();
+    let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")]).run("go", vec![first]);
+    let jobs = FakeJobRunner::new(HashMap::from([("http_get".to_string(), job_ok("x"))])).with_hold("http_get", Duration::from_secs(3600));
+    let w = world(router, jobs, &["http_get"]).await;
+    let turn_ctx = ctx(&w).await;
+    let turn = run_turn(&w.deps, turn_ctx, Some("hi".to_string()), Vec::new());
+    tokio::select! {
+        done = turn => panic!("the turn finished before the run's tool was entered: {done:?}"),
+        () = tokio::time::timeout(Duration::from_secs(30), w.jobs.wait_for_received("http_get", 1)).map(|r| r.expect("the run never reached its tool")) => {}
+    }
+    let run = the_run(&w.pool).await.id;
+    eventually("the dropped run's row is cancelled", || async { status_of(&w.pool, run).await == "cancelled" }).await;
+    let row = the_run(&w.pool).await;
+    assert_eq!(
+        (row.input_tokens, row.output_tokens, row.model_calls, row.iterations, row.tool_calls),
+        (100, 10, 1, 1, 1),
+        "a dropped run still records what it spent: {row:?}"
+    );
+}
+
+// ------------------------------------------------------------------------------------------------ D7 notices
+
+#[tokio::test]
+async fn foreground_inner_notice_is_delivered_once_after_the_parent_end() {
+    // Both inner calls (`r1`, `r2`) AND the parent's own call (`c1`) draw a notice from the result guard: one row must come out, and it
+    // is the inner one (same position as the parent's call, added first), so the run's notice is neither lost nor duplicated.
+    let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")]).run(
+        "go",
+        vec![calls(&[("r1", "http_get", json!({})), ("r2", "http_get", json!({}))]), text_turn("REPORT")],
+    );
+    let cap = FakeCapability::new(vec![], HashMap::new())
+        .with_endpoint_answer(GUARD_URL, RESULT_HOOK, CallResult { content: json!([]), is_error: false }, None)
+        .with_notice_per_tool_use(GUARD_URL, RESULT_HOOK, "seen-")
+        .with_notice_only_for(&["r1", "r2", "c1"]);
+    let w = world_full(router, page_jobs(), cap, &["http_get"]).await;
+    seed_capability(&w.pool, "guard", GUARD_URL, &[RESULT_HOOK]).await;
+    grant_both(&w.pool, &w.principal, CHAN, "capability:guard").await;
+    // The run shares the parent's turn id: the notice joins the parent's trail and is enqueued after the parent's End, once.
+    let ends_before = w.sink.ends().len();
+    turn(&w).await;
+    assert_eq!(w.sink.ends().len(), ends_before + 1, "one parent End");
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT hook, text FROM hook_notice ORDER BY created_at").fetch_all(&w.pool).await.unwrap();
+    assert_eq!(rows.len(), 1, "three results drew a notice each, the first per (hook, capability) wins: {rows:?}");
+    assert_eq!(rows[0].1, "seen-r1");
 }

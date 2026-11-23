@@ -6,7 +6,7 @@
 //! watcher that re-reads the task row and the principal every `poll_interval` (P3), and completes the task through the ordinary
 //! `complete_task` path, so delivery, `on_task_complete`, groups and `join_tasks` are the existing ones.
 
-use crate::turn::agent::{effective_tools, profile_from_snapshot, result_block, run, run_metrics, AgentAdmission, RunOutcome, RunRowGuard};
+use crate::turn::agent::{effective_tools, finish_preview, profile_from_snapshot, result_block, run, run_metrics, AgentAdmission, RunOutcome, RunRowGuard};
 use crate::turn::tools::visible_tool_list_with_agent_models;
 use crate::turn::{TurnContext, TurnDeps, TurnKind};
 use futures::FutureExt;
@@ -262,8 +262,10 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, task_id: TaskId, guard: &mut
         guard: None,
         tool_use_id: row.parent_tool_use_id.clone(),
     };
+    // D6: the guard owns the counters, so the watcher's stop path and a dropped future finish the row with what the run spent.
+    let counts = guard.counts();
     let ended = tokio::select! {
-        outcome = run(deps, &ctx, &visible, &adm, deadline) => Ended::Done(Box::new(outcome)),
+        outcome = run(deps, &ctx, &visible, &adm, deadline, &counts) => Ended::Done(Box::new(outcome)),
         () = watch(deps, task_id, ctx.principal) => Ended::Stopped,
     };
     match ended {
@@ -271,7 +273,13 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, task_id: TaskId, guard: &mut
             let status = stopped_status(deps, task_id).await;
             end_stopped(deps, row.id, status, guard).await;
         }
-        Ended::Done(outcome) => {
+        Ended::Done(mut outcome) => {
+            // D7: the run's guard notices go out under its own (unique) turn id; no End exists for a background run to precede (documented).
+            let buffer = crate::turn::notice::NoticeBuffer::default();
+            for n in std::mem::take(&mut outcome.notices) {
+                buffer.add_at(n, (0, 0));
+            }
+            crate::turn::notice::enqueue_buffered(deps, &ctx, &buffer).await;
             let block = result_block(row.id, &adm.profile.name, &outcome);
             let content = block.get("content").cloned().unwrap_or_else(|| json!([]));
             let is_error = block.get("isError").and_then(Value::as_bool).unwrap_or(true);
@@ -283,7 +291,7 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, task_id: TaskId, guard: &mut
             }
             let millis = u64::try_from(guard.elapsed().as_millis()).unwrap_or(u64::MAX);
             guard.record_end(status.as_str(), millis, outcome.counts.input_tokens, outcome.counts.output_tokens);
-            if crate::turn::agent::finish_with_retry(&deps.pool, row.id, status, &outcome.counts, &outcome.text).await {
+            if crate::turn::agent::finish_with_retry(&deps.pool, row.id, status, &outcome.counts, finish_preview(&outcome)).await {
                 guard.disarm();
             }
         }
@@ -311,9 +319,10 @@ async fn complete_with_retry(deps: &TurnDeps, profile: &str, run_id: Uuid, conte
 /// The run's row ends because its task row ended: no completion (the row already ended), no result.
 async fn end_stopped(deps: &TurnDeps, run_id: Uuid, status: RunStatus, guard: &mut RunRowGuard) {
     let millis = u64::try_from(guard.elapsed().as_millis()).unwrap_or(u64::MAX);
-    guard.record_end(status.as_str(), millis, 0, 0);
+    let spent = guard.current_counts();
+    guard.record_end(status.as_str(), millis, spent.input_tokens, spent.output_tokens);
     let preview = if status == RunStatus::TimedOut { "the task passed its deadline" } else { "the task ended before the run finished" };
-    if crate::turn::agent::finish_with_retry(&deps.pool, run_id, status, &RunCounts::default(), preview).await {
+    if crate::turn::agent::finish_with_retry(&deps.pool, run_id, status, &spent, preview).await {
         guard.disarm();
     }
 }
@@ -325,8 +334,9 @@ async fn end_failed(deps: &TurnDeps, run_id: Uuid, task_id: TaskId, profile: &st
         tracing::error!(task = %task_id.0, run = %run_id, "could not complete the task of a failed background subagent run");
     }
     let millis = u64::try_from(guard.elapsed().as_millis()).unwrap_or(u64::MAX);
-    guard.record_end("failed", millis, 0, 0);
-    if crate::turn::agent::finish_with_retry(&deps.pool, run_id, RunStatus::Failed, &RunCounts::default(), text).await {
+    let spent = guard.current_counts();
+    guard.record_end("failed", millis, spent.input_tokens, spent.output_tokens);
+    if crate::turn::agent::finish_with_retry(&deps.pool, run_id, RunStatus::Failed, &spent, text).await {
         guard.disarm();
     }
 }

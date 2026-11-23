@@ -1188,16 +1188,18 @@ enum CallDone {
 pub(crate) struct DispatchResult {
     pub result: serde_json::Value,
     pub failure: Option<failure::FailureCode>,
+    /// D4: set by a finished FOREGROUND `run_agent`: its run id, so `finish_call` stores the guarded preview after the verdict.
+    pub agent_run: Option<uuid::Uuid>,
 }
 
 impl DispatchResult {
     /// A result with no typed failure.
     fn ok(result: serde_json::Value) -> Self {
-        DispatchResult { result, failure: None }
+        DispatchResult { result, failure: None, agent_run: None }
     }
     /// A failed call: the model-visible `isError` result and its typed code.
     fn failed(code: failure::FailureCode, result: serde_json::Value) -> Self {
-        DispatchResult { result, failure: Some(code) }
+        DispatchResult { result, failure: Some(code), agent_run: None }
     }
 }
 
@@ -1589,7 +1591,7 @@ async fn dispatch_external_tool_call(
             if manifest.background_deadline_seconds.is_some() {
                 let (result, failure) =
                     crate::task::background::start(deps, ctx, manifest, invocation, attachments, grant).await;
-                return Ok(DispatchResult { result, failure });
+                return Ok(DispatchResult { result, failure, agent_run: None });
             }
             // Spec §4.6: a tool with a non-empty `uses` gets a delegation
             // (TTL covers the Job's full lifetime). A mint failure fails only
@@ -1669,6 +1671,7 @@ async fn dispatch_external_tool_call(
             Ok(DispatchResult {
                 result: crate::secrets::resolve::map_broker_codes(content, &grant),
                 failure,
+                agent_run: None,
             })
         }
         ToolSource::Capability {
@@ -1858,7 +1861,7 @@ async fn dispatch_external_tool_call(
                     if broker_refused {
                         failure = Some(failure::FailureCode::CredentialRequired);
                     }
-                    Ok(DispatchResult { result: value, failure })
+                    Ok(DispatchResult { result: value, failure, agent_run: None })
                 }
                 Err(e) => {
                     tracing::warn!(error = ?e, capability = %capability.name, tool = %raw_tool_name, "capability tool call failed");
@@ -1938,7 +1941,7 @@ async fn execute_call<'a>(
 ) -> CallDone {
     execute_with(env, prepared, dispatched, |tool, arguments, call, admission| async move {
         if let ToolSource::Agent { mode } = &tool.source {
-            return agent_arm(env, tool, *mode, admission).await;
+            return agent_arm(env, tool, *mode, admission, u32::try_from(call.idx).unwrap_or(u32::MAX)).await;
         }
         dispatch_tool_call(
             env.deps,
@@ -1965,10 +1968,11 @@ fn agent_arm<'a>(
     tool: &'a VisibleTool,
     mode: tools::AgentToolMode,
     admission: Option<agent::AgentAdmission>,
+    call_idx: u32,
 ) -> futures::future::BoxFuture<'a, anyhow::Result<DispatchResult>> {
     Box::pin(async move {
         match mode {
-            tools::AgentToolMode::Foreground => agent::dispatch_foreground(env, tool, admission).await,
+            tools::AgentToolMode::Foreground => agent::dispatch_foreground(env, tool, admission, call_idx).await,
             tools::AgentToolMode::Background => agent::dispatch_background(env.deps, env.ctx, admission).await,
         }
     })
@@ -1979,7 +1983,7 @@ fn agent_arm<'a>(
 async fn execute_external<'a>(env: CallEnv<'a>, prepared: Prepared<'a>, dispatched: &std::sync::atomic::AtomicBool) -> CallDone {
     execute_with(env, prepared, dispatched, |tool, arguments, call, admission| async move {
         if let ToolSource::Agent { mode } = &tool.source {
-            return agent_arm(env, tool, *mode, admission).await;
+            return agent_arm(env, tool, *mode, admission, u32::try_from(call.idx).unwrap_or(u32::MAX)).await;
         }
         dispatch_external_tool_call(
             env.deps,
@@ -2044,7 +2048,7 @@ async fn finish_call(
     started: std::time::Instant,
     dispatched: anyhow::Result<DispatchResult>,
 ) -> CallDone {
-    let DispatchResult { mut result, failure } = match dispatched {
+    let DispatchResult { mut result, failure, agent_run } = match dispatched {
         Ok(d) => d,
         Err(error) => return CallDone::Failed { idx: call.idx, error, duration_ms: elapsed_ms(started) },
     };
@@ -2070,18 +2074,23 @@ async fn finish_call(
         Ok(g) => g,
         Err(error) => return CallDone::Failed { idx: call.idx, error, duration_ms: elapsed_ms(started) },
     };
-    if env.ctx.agent_run().is_some() && !guarded.notices.is_empty() {
-        // Q14: a notice from an inner result guard has no user to reach; it goes to the run's own (never delivered) trail.
-        tracing::debug!(count = guarded.notices.len(), run = ?env.ctx.agent_run(), "hook notices from a subagent run's result guard are dropped");
-    }
+    // D7: inside a run this is the run's own trail; `run` hands its notices to its caller, which delivers them.
     env.trail.add_notices(guarded.notices, (env.batch, u32::try_from(call.idx).unwrap_or(u32::MAX)));
     let verdict = guarded.verdict;
     let withheld = matches!(verdict, hooks::ToolResultVerdict::Withheld(_));
     let outcome = metrics::outcome_label(metrics::ToolPath::Dispatched { original_is_error, withheld });
     let passed = matches!(verdict, hooks::ToolResultVerdict::Pass);
+    let result = hooks::apply_verdict(result, verdict);
+    if let Some(run) = agent_run {
+        // D4: what `admin:agent_runs` shows is what the parent model was allowed to see: the text AFTER the guard's verdict.
+        let text = agent::guarded_preview_text(&result);
+        if let Err(error) = kubeclaw_store::agent_run::set_result_preview(&env.deps.pool, run, &text).await {
+            tracing::warn!(?error, %run, "could not store the guarded preview of a foreground subagent run");
+        }
+    }
     CallDone::Ready(Executed {
         idx: call.idx,
-        result: hooks::apply_verdict(result, verdict),
+        result,
         record: metrics::ToolRecord { source: tool_source, outcome },
         passed,
         failure,
@@ -3110,7 +3119,14 @@ async fn run_turn_body(
             let member = crate::task::delivery::finish_member(inj, images_enabled, verdict, &mut state, framing);
             finished.push(FinishedMemberEntry { task_id, failure, tool, member });
         }
+        let previews: Vec<(uuid::Uuid, String)> = finished.iter_mut().filter_map(|f| f.member.agent_preview.take()).collect();
         persist_followup(deps, ctx, trail, group.as_ref(), finished).await?;
+        // D4: the follow-up committed, so these results are what the parent model now sees; the previews follow the delivery.
+        for (run, text) in previews {
+            if let Err(error) = kubeclaw_store::agent_run::set_result_preview(&deps.pool, run, &text).await {
+                tracing::warn!(?error, %run, "could not store the guarded preview of a delivered subagent run");
+            }
+        }
         seeded_rich = Some(state);
     }
 
@@ -4305,6 +4321,8 @@ pub struct TaskInjection {
     pub raw_is_error: bool,
     /// `Some(channel instance)` for a group Job member: the turn body loads its 5a output preview (`load_output_preview`).
     pub lazy_output: Option<String>,
+    /// D4: the run a delivered `source = 'agent'` task belongs to (the task id IS the run id); `None` for every other source.
+    pub agent_run: Option<uuid::Uuid>,
 }
 
 /// A task's finished output as the follow-up turn sees it (docs/specs/2026-10-30-v2-task-progress-and-output.md 4.7).
@@ -4343,6 +4361,8 @@ pub struct FinishedMember {
     pub assistant_content: serde_json::Value,
     pub tool_content: serde_json::Value,
     pub output: Option<FlipPlan>,
+    /// D4: for an agent task, the member's text AFTER the guard's verdict (no framing header), for the run's `result_preview`.
+    pub agent_preview: Option<(uuid::Uuid, String)>,
 }
 
 /// One framed member waiting for the follow-up's single persist.
@@ -5763,9 +5783,10 @@ mod agent_recursion {
         ctxw: &'a mut LoadedContext,
         rich: &'a mut rich::TurnRichState,
         all: &'a [std::sync::atomic::AtomicBool],
+        counts: &'a agent::SharedCounts,
     ) {
         assert_send(&execute_external(env, prepared, dispatched));
-        assert_send(&agent::run(deps, inner, visible, adm, tokio::time::Instant::now()));
+        assert_send(&agent::run(deps, inner, visible, adm, tokio::time::Instant::now(), counts));
         assert_send(&drive_serial_segment(env, calls, 0..calls.len(), all, ctxw, rich, false));
     }
 

@@ -11,7 +11,7 @@ mod common;
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use common::{grant_both, insert_channel, insert_tool, insert_user, rich_deps, seed_capability_with_uses, seed_service_principal, tool, RecordingSink};
+use common::{grant_both, insert_channel, insert_tool, insert_user, rich_deps, seed_capability, seed_capability_with_uses, seed_service_principal, tool, tool_call, RecordingSink};
 use kubeclaw_broker::{DelegationClaims, DelegationMode};
 use kubeclaw_coordinator::capability::CallResult;
 use kubeclaw_coordinator::config::BackgroundConfig;
@@ -408,7 +408,7 @@ async fn the_agent_pass_starts_a_pending_run_and_delivers_its_result() {
     idle(&w).await;
     let run = the_run(&w.pool).await;
     assert_eq!((run.status.as_str(), run.iterations, run.model_calls), ("completed", 1, 1));
-    assert!(run.preview.starts_with("REPORT: found it"), "{}", run.preview);
+    assert_eq!(run.preview, "", "D4: a completed run holds no model text until the parent's guard has ruled on its delivery");
     let task = task_row(&w.pool, run.task_id.unwrap()).await;
     assert_eq!(task.status, store_task::TaskStatus::Completed, "completed through the ordinary task path");
 
@@ -423,7 +423,98 @@ async fn the_agent_pass_starts_a_pending_run_and_delivers_its_result() {
         "{text}"
     );
     assert!(text.contains("REPORT: found it"), "{text}");
+    assert_eq!(the_run(&w.pool).await.preview, "REPORT: found it", "delivered: the guarded text, without the framing header line");
     assert!(run_metrics::runs_total("general", "background", "completed") >= 1);
+}
+
+const GUARD_URL: &str = "http://guard.test/mcp";
+const RESULT_HOOK: &str = "kubeclaw.on_tool_result";
+
+/// A mandatory (`scope: all`) `on_tool_result` guard served by `cap`.
+async fn seed_result_guard(w: &W) {
+    seed_capability(&w.pool, "guard", GUARD_URL, &[RESULT_HOOK]).await;
+    sqlx::query("UPDATE capability_manifest SET hook_config = $1 WHERE name = 'guard'")
+        .bind(json!({RESULT_HOOK: {"scope": "all"}}))
+        .execute(&w.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn admin_view_shows_the_guarded_preview_background() {
+    let make = |guarded: bool| async move {
+        let router = Router::new(vec![calls(&[start_call("c1", "find it")]), text_turn("started"), text_turn("noted")])
+            .run("find it", vec![text_turn("SECRET-REPORT")]);
+        let cap = if guarded {
+            FakeCapability::new(vec![], HashMap::new()).with_endpoint_answer(
+                GUARD_URL,
+                RESULT_HOOK,
+                CallResult { content: json!([{"type": "text", "text": "REDACTED-REPORT"}]), is_error: false },
+                Some(json!({"kubeclaw/verdict": "replace"})),
+            )
+        } else {
+            FakeCapability::new(vec![], HashMap::new())
+        };
+        let w = world_full(router, FakeJobRunner::new(HashMap::new()), cap, &[], None).await;
+        if guarded {
+            seed_result_guard(&w).await;
+        }
+        turn(&w).await;
+        start_runs(&w).await;
+        idle(&w).await;
+        assert_eq!(the_run(&w.pool).await.preview, "", "completed but not yet delivered");
+        let outcomes = tick(&w).await;
+        assert_eq!(outcomes.len(), 1);
+        the_run(&w.pool).await.preview
+    };
+    assert_eq!(make(true).await, "REDACTED-REPORT", "the admin view holds what the parent was allowed to see");
+    assert_eq!(make(false).await, "SECRET-REPORT", "twin: no guard, the report itself");
+}
+
+/// `(input_tokens, output_tokens, model_calls, iterations, tool_calls)` of the only run.
+async fn spent(pool: &PgPool) -> (i64, i64, i32, i32, i32) {
+    sqlx::query_as("SELECT input_tokens, output_tokens, model_calls, iterations, tool_calls FROM agent_run").fetch_one(pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn watcher_stopped_run_records_its_usage() {
+    let first: Vec<StreamEvent> = vec![StreamEvent::Usage { input_tokens: 100, output_tokens: Some(10) }]
+        .into_iter()
+        .chain(tool_call("r1", "http_get", json!({})))
+        .collect();
+    let router = Router::new(vec![calls(&[start_call("c1", "go")]), text_turn("started"), text_turn("noted")]).run_then_never("go", first);
+    let jobs = FakeJobRunner::new(HashMap::from([("http_get".to_string(), job_ok("x"))]));
+    let w = world_full(router, jobs, FakeCapability::new(vec![], HashMap::new()), &["http_get"], None).await;
+    turn(&w).await;
+    tick(&w).await;
+    w.router.wait_run_requests(2).await; // the run finished its first call and tool, and is inside its second model call
+    let run = the_run(&w.pool).await;
+    CancelTaskBuiltin::new(w.pool.clone()).call(&ctx(&w).await, json!({"task_id": run.task_id.unwrap().to_string()}), CallMeta { group_size: 1 }).await.unwrap();
+    idle(&w).await;
+    assert_eq!(the_run(&w.pool).await.status, "cancelled");
+    let (input, output, model_calls, iterations, tool_calls) = spent(&w.pool).await;
+    assert_eq!((input, output, model_calls, iterations, tool_calls), (100, 10, 1, 2, 1), "a stopped run keeps what it spent (one finished model call, the second iteration in flight)");
+}
+
+#[tokio::test]
+async fn background_inner_notice_is_delivered() {
+    // Only the run's own tool call (`r1`) draws a notice; the start call, the follow-up and the task delivery draw none.
+    let first = calls(&[("r1", "http_get", json!({}))]);
+    let router = Router::new(vec![calls(&[start_call("c1", "go")]), text_turn("started"), text_turn("noted")])
+        .run("go", vec![first, text_turn("REPORT")]);
+    let cap = FakeCapability::new(vec![], HashMap::new())
+        .with_endpoint_answer(GUARD_URL, RESULT_HOOK, CallResult { content: json!([]), is_error: false }, None)
+        .with_notice_per_tool_use(GUARD_URL, RESULT_HOOK, "seen-")
+        .with_notice_only_for(&["r1"]);
+    let jobs = FakeJobRunner::new(HashMap::from([("http_get".to_string(), job_ok("x"))]));
+    let w = world_full(router, jobs, cap, &["http_get"], None).await;
+    seed_result_guard(&w).await;
+    turn(&w).await;
+    start_runs(&w).await;
+    idle(&w).await;
+    assert_eq!(the_run(&w.pool).await.status, "completed");
+    let rows: Vec<(String, String)> = sqlx::query_as("SELECT hook, text FROM hook_notice").fetch_all(&w.pool).await.unwrap();
+    assert_eq!(rows, vec![("kubeclaw/on_tool_result".to_string(), "seen-r1".to_string())], "queued at the run's end, before any delivery");
 }
 
 #[tokio::test]

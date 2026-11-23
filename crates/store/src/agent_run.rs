@@ -193,7 +193,8 @@ pub async fn claim_pending(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<RunR
 }
 
 /// Ends the run, only from `pending` or `running`. `status` must be terminal. `result_preview` is cut to
-/// [`RESULT_PREVIEW_CHARS`] characters. Returns whether this call moved the row.
+/// [`RESULT_PREVIEW_CHARS`] characters. It holds a FIXED core text only (D4): a model-derived ending passes `""` and the guarded text is
+/// written later by [`set_result_preview`]. Returns whether this call moved the row.
 pub async fn finish(
     pool: &PgPool,
     id: Uuid,
@@ -219,6 +220,32 @@ pub async fn finish(
     .execute(pool)
     .await?
     .rows_affected()
+        > 0)
+}
+
+/// D4: stores the GUARDED result text of a finished run (what the parent model was allowed to see), cut to [`RESULT_PREVIEW_CHARS`]
+/// characters on a character boundary. Only a run that has ended is touched, so a live row never shows it. Returns whether a row moved.
+pub async fn set_result_preview(pool: &PgPool, id: Uuid, text: &str) -> anyhow::Result<bool> {
+    let preview: String = text.chars().take(RESULT_PREVIEW_CHARS).filter(|c| *c != '\0').collect();
+    Ok(sqlx::query("UPDATE agent_run SET result_preview = $2 WHERE id = $1 AND status NOT IN ('pending', 'running')")
+        .bind(id)
+        .bind(preview)
+        .execute(pool)
+        .await?
+        .rows_affected()
+        > 0)
+}
+
+/// D4: a foreground run is admitted with an empty `task_text`; once its `on_tool_call` guards passed and the run starts, the task is
+/// stored here (guards cannot rewrite agent arguments, so a refused call never stores one). Only a `running` row is touched.
+pub async fn set_task_text(pool: &PgPool, id: Uuid, text: &str) -> anyhow::Result<bool> {
+    let text: String = text.chars().filter(|c| *c != '\0').collect();
+    Ok(sqlx::query("UPDATE agent_run SET task_text = $2 WHERE id = $1 AND status = 'running'")
+        .bind(id)
+        .bind(text)
+        .execute(pool)
+        .await?
+        .rows_affected()
         > 0)
 }
 
