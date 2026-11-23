@@ -225,7 +225,8 @@ impl FakeCapability {
         self
     }
 
-    /// Restricts the verdict meta of `with_endpoint_answer` to calls with these `tool_use_id`s (other calls pass).
+    /// Restricts the meta that `with_endpoint_answer` attaches to a tool's result to calls with these `tool_use_id`s; other calls of that tool
+    /// get no meta (so no verdict). It does not touch notice prefixes (`with_notice_only_for`) or metas set another way.
     pub fn with_verdict_only_for(mut self, ids: &[&str]) -> Self {
         self.verdict_only_for = Some(ids.iter().map(|s| s.to_string()).collect());
         self

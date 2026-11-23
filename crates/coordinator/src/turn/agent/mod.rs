@@ -894,6 +894,7 @@ mod tests {
             counts: RunCounts::default(),
             notices: vec![],
             deliveries: vec![],
+            unforwarded: 0,
         };
         let block = result_block(Uuid::nil(), "general", &outcome);
         assert_eq!(guarded_preview_text(&block), "the report\nline two", "the real framing header is stripped");

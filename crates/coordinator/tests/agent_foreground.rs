@@ -1108,17 +1108,15 @@ fn delivered(w: &W) -> Vec<u64> {
     w.sink.last_end().rich.attachments.iter().map(|a| a.size).collect()
 }
 
-fn one_file_world(guard: Option<(Scope, Value, Option<Value>)>) -> impl std::future::Future<Output = W> {
-    async move {
-        let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")]).run("go", vec![tool_call("r1", "gen", json!({})), text_turn("REPORT")]);
-        let jobs = FakeJobRunner::new(HashMap::from([("gen".to_string(), user_images(&[(20, 1)]))]));
-        let mut w = world(router, jobs, &["gen"]).await;
-        if let Some((scope, content, verdict)) = guard {
-            add_guard_only(&mut w, None, content, verdict, scope, Some(&["c1"])).await;
-        }
-        turn(&w).await;
-        w
+async fn one_file_world(guard: Option<(Scope, Value, Option<Value>)>) -> W {
+    let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")]).run("go", vec![tool_call("r1", "gen", json!({})), text_turn("REPORT")]);
+    let jobs = FakeJobRunner::new(HashMap::from([("gen".to_string(), user_images(&[(20, 1)]))]));
+    let mut w = world(router, jobs, &["gen"]).await;
+    if let Some((scope, content, verdict)) = guard {
+        add_guard_only(&mut w, None, content, verdict, scope, Some(&["c1"])).await;
     }
+    turn(&w).await;
+    w
 }
 
 #[tokio::test]
@@ -1160,23 +1158,29 @@ async fn parent_cap_drop_shows_withheld_placeholder() {
     let router = Router::new(vec![calls(&[run_call("c1", "A"), run_call("c2", "B")]), text_turn("end")])
         .run("A", vec![tool_call("a1", "gen_a", json!({})), text_turn("rep-A")])
         .run("B", vec![tool_call("b1", "gen_b", json!({})), text_turn("rep-B")]);
-    let a: Vec<(usize, u8)> = (0..6).map(|i| (20 + i, 1)).collect();
-    let b: Vec<(usize, u8)> = (0..6).map(|i| (40 + i, 2)).collect();
+    use kubeclaw_coordinator::turn::rich::MAX_TURN_ATTACHMENTS as CAP;
+    // A fits whole; B has more files than the room A leaves, so its tail is dropped.
+    let (a_n, b_n) = (CAP / 2 + 1, CAP / 2 + 1);
+    let room_b = CAP - a_n;
+    let dropped = b_n - room_b;
+    let a: Vec<(usize, u8)> = (0..a_n).map(|i| (20 + i, 1)).collect();
+    let b: Vec<(usize, u8)> = (0..b_n).map(|i| (40 + i, 2)).collect();
     let jobs = FakeJobRunner::new(HashMap::from([("gen_a".to_string(), user_images(&a)), ("gen_b".to_string(), user_images(&b))]));
     let w = world(router, jobs, &["gen_a", "gen_b"]).await;
     turn(&w).await;
     let (sa, sb) = (parent_saw(&w, "c1"), parent_saw(&w, "c2"));
-    assert_eq!(sa.matches("user-facing attachment").count(), 6, "{sa}");
+    assert_eq!(sa.matches("user-facing attachment").count(), a_n, "{sa}");
     assert!(!sa.contains(WITHHELD_TEXT), "{sa}");
-    assert_eq!(sb.matches("user-facing attachment").count(), 4, "{sb}");
-    assert_eq!(sb.matches(WITHHELD_TEXT).count(), 2, "{sb}");
+    assert_eq!(sb.matches("user-facing attachment").count(), room_b, "{sb}");
+    assert_eq!(sb.matches(WITHHELD_TEXT).count(), dropped, "{sb}");
     let got = delivered(&w);
-    assert_eq!(got.len(), 10);
-    assert!(!got.iter().any(|s| *s == 44 || *s == 45), "the dropped files are not delivered: {got:?}");
+    assert_eq!(got.len(), CAP);
+    let dropped_sizes: Vec<u64> = (room_b..b_n).map(|i| (40 + i) as u64).collect();
+    assert!(!got.iter().any(|s| dropped_sizes.contains(s)), "the dropped files are not delivered: {got:?}");
 }
 
 #[tokio::test]
-async fn timed_out_run_forwards_no_file_and_says_so() {
+async fn incomplete_run_forwards_no_file_and_says_so() {
     // max_iterations: the first iteration buffers a file, the second is another tool call, then the final report.
     let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")]).run(
         "go",
@@ -1190,6 +1194,30 @@ async fn timed_out_run_forwards_no_file_and_says_so() {
     assert_eq!(row.status, "max_iterations");
     assert_eq!(parent_saw(&w, "c1"), format!("{}\nFINAL\n[2 file(s) not forwarded: the run did not complete]", header(row.id, "max_iterations", 2, 2)));
     assert!(delivered(&w).is_empty());
+}
+
+#[tokio::test]
+async fn cancelled_parent_turn_delivers_no_run_file() {
+    // The run buffers a file, then blocks in a held tool; the parent turn is dropped (cancelled) meanwhile.
+    let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")]).run(
+        "go",
+        vec![tool_call("r1", "gen", json!({})), tool_call("r2", "http_get", json!({})), text_turn("FINAL")],
+    );
+    let jobs = FakeJobRunner::new(HashMap::from([("gen".to_string(), user_images(&[(20, 1)])), ("http_get".to_string(), job_ok("x"))]))
+        .with_hold("http_get", Duration::from_secs(3600));
+    let w = world(router, jobs, &["gen", "http_get"]).await;
+    let turn_ctx = ctx(&w).await;
+    let turn = run_turn(&w.deps, turn_ctx, Some("hi".to_string()), Vec::new());
+    tokio::select! {
+        done = turn => panic!("the turn finished before the run's second tool was entered: {done:?}"),
+        () = tokio::time::timeout(Duration::from_secs(30), w.jobs.wait_for_received("http_get", 1)).map(|r| r.expect("the run never reached its tool")) => {}
+    }
+    let run = the_run(&w.pool).await.id;
+    eventually("the dropped run's row is cancelled", || async { status_of(&w.pool, run).await == "cancelled" }).await;
+    assert!(
+        w.sink.ends().iter().all(|e| e.rich.attachments.is_empty()),
+        "the user received no file from a cancelled turn"
+    );
 }
 
 #[tokio::test]

@@ -1200,7 +1200,8 @@ pub(crate) struct DispatchResult {
     /// call, so on a shared (hook, capability) the parent's notice (the guard that reviewed what the parent sees) wins the tie.
     pub agent_notices: Vec<hooks::Notice>,
     /// A5: the files of a finished foreground run that ended `completed`. `finish_call` keeps them only when the parent's verdict passed;
-    /// `post_call` offers them to the parent's `TurnRichState` in call order.
+    /// `post_call` offers them to the parent's `TurnRichState` in call order. The parent's `on_tool_result` guard sees only the run's report
+    /// text, not these bytes: the run's inner `on_tool_result` guards reviewed the files, and the turn-end reply guard sees them (`include_rich`).
     pub agent_deliveries: Vec<rich::OutboundBlob>,
 }
 
@@ -2153,7 +2154,7 @@ async fn finish_call(
 async fn post_call(
     env: CallEnv<'_>,
     call: CallRef<'_>,
-    done: Executed,
+    mut done: Executed,
     ctxw: &mut LoadedContext,
     rich: &mut rich::TurnRichState,
     images_enabled: bool,
@@ -2178,7 +2179,8 @@ async fn post_call(
         }
     }
     // A6: serial and in call order, so the parent's cap is deterministic. The model is told only what really happened, no names.
-    for blob in &done.agent_deliveries {
+    // Taken, so the buffered bytes (up to 10 MiB) are freed before the transcript await.
+    for blob in std::mem::take(&mut done.agent_deliveries) {
         let line = if rich.offer_delivery(&blob.mime, &blob.bytes) {
             rich::user_only_placeholder(&blob.mime, blob.bytes.len())
         } else {

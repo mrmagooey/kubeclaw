@@ -53,6 +53,8 @@ pub struct RunOutcome {
     pub notices: Vec<hooks::Notice>,
     /// A5: the run's user-audience files, only when it ended `completed` (otherwise empty, and `text` says how many were dropped).
     pub deliveries: Vec<rich::OutboundBlob>,
+    /// A6: how many buffered files a run that did not complete dropped; `result_block` appends `not_forwarded_line` AFTER the report cap.
+    pub unforwarded: usize,
 }
 
 /// A6: the fixed core line a run that did not complete adds to its report when it had buffered files.
@@ -110,7 +112,12 @@ pub(crate) fn result_block(run: Uuid, profile: &str, o: &RunOutcome) -> Value {
         o.counts.iterations,
         o.counts.tool_calls,
     );
-    let text = if o.text.trim().is_empty() { NO_TEXT.to_string() } else { clip(&o.text) };
+    let mut text = if o.text.trim().is_empty() { NO_TEXT.to_string() } else { clip(&o.text) };
+    // After the cap, so a very long report can never cut the line off.
+    if o.unforwarded > 0 {
+        let line = not_forwarded_line(o.unforwarded);
+        text = if o.text.trim().is_empty() { line } else { format!("{text}\n{line}") };
+    }
     let mut content = vec![json!({"type": "text", "text": format!("{header}\n{text}")})];
     let mut seen = HashSet::new();
     for link in &o.links {
@@ -209,14 +216,13 @@ async fn run_inner(
         .iter()
         .map(|l| json!({"type": "resource_link", "uri": l.uri, "name": l.title, "title": l.title}))
         .collect();
-    let mut text = text;
     let mut deliveries = rich.take_deliveries();
+    let mut unforwarded = 0;
     if status != RunStatus::Completed && !deliveries.is_empty() {
-        let line = not_forwarded_line(deliveries.len());
-        text = if text.trim().is_empty() { line } else { format!("{text}\n{line}") };
+        unforwarded = deliveries.len();
         deliveries.clear();
     }
-    RunOutcome { status, text, links, counts, notices: trail.notices.drain(), deliveries }
+    RunOutcome { status, text, links, counts, notices: trail.notices.drain(), deliveries, unforwarded }
 }
 
 /// What one model call produced.
@@ -613,7 +619,7 @@ mod tests {
     }
 
     fn outcome(status: RunStatus, text: &str, links: Vec<Value>) -> RunOutcome {
-        RunOutcome { status, text: text.to_string(), links, counts: RunCounts { iterations: 3, tool_calls: 2, ..Default::default() }, notices: vec![], deliveries: vec![] }
+        RunOutcome { status, text: text.to_string(), links, counts: RunCounts { iterations: 3, tool_calls: 2, ..Default::default() }, notices: vec![], deliveries: vec![], unforwarded: 0 }
     }
 
     #[test]
@@ -653,5 +659,18 @@ mod tests {
         assert!(report.ends_with('…'));
         let b = result_block(Uuid::nil(), "p", &outcome(RunStatus::Completed, "   ", vec![]));
         assert!(b["content"][0]["text"].as_str().unwrap().ends_with(NO_TEXT));
+    }
+
+    #[test]
+    fn the_not_forwarded_line_survives_the_report_cap() {
+        let mut o = outcome(RunStatus::TimedOut, &"é".repeat(20_000), vec![]);
+        o.unforwarded = 3;
+        let b = result_block(Uuid::nil(), "p", &o);
+        let text = b["content"][0]["text"].as_str().unwrap();
+        assert!(text.ends_with(&not_forwarded_line(3)), "{}", &text[text.len().saturating_sub(80)..]);
+        assert!(text.contains('…'), "the report itself was still capped");
+        let mut o = outcome(RunStatus::TimedOut, "  ", vec![]);
+        o.unforwarded = 2;
+        assert!(result_block(Uuid::nil(), "p", &o)["content"][0]["text"].as_str().unwrap().ends_with(&not_forwarded_line(2)));
     }
 }
