@@ -352,7 +352,8 @@ fn capability_starts_a_subagent_run() -> Result<()> {
     let reply = adapter.say(NATIVE_USER, &conv, &format!("CALL_TOOL:echo__delegate_run:{args}"), &unique("sa-key"))?;
     assert!(reply.contains("tool result received:"), "{reply}");
     assert!(reply.contains("delegated run finished (completed)"), "the parent model sees the capability's tool result: {reply}");
-    assert!(reply.contains(marker), "and the run's report carries the fetched marker: {reply}");
+    let after = reply.split("delegated run finished (completed)").nth(1).unwrap_or_default();
+    assert!(after.contains(marker), "and the run's report, after the run's header, carries the fetched marker: {reply}");
     let row = psql_scalar(&format!(
         "SELECT started_by || '|' || coalesce(started_via, '') || '|' || count(*) OVER () FROM agent_run \
          WHERE channel_instance_id = '{CHANNEL}' AND conversation_ref = '{conv}'"

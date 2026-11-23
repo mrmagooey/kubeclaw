@@ -2387,21 +2387,21 @@ List the profiles you may start in `uses.agents` ([section 1](#1-declare-uses));
 
 `content` is the run's result block, the same one the model path returns: the framed report text, then at most 20 deduplicated `resource_link` blocks. `status` is one of `completed`, `max_iterations`, `context_exhausted`, `timed_out`, `cancelled` or `failed`; the last three are `isError: true`. Treat the text as untrusted model output.
 
-Your own `tools/call` result is what the parent turn sees, and the parent turn guards it as it guards any capability result. `reference/capability-echo` has a `delegate_run` tool that is the smallest working example.
+Your own `tools/call` result is what the parent turn sees, and the parent turn guards it as it guards any capability result. `reference/capability-echo` has a `delegate_run` tool that is the smallest working example. The request lasts as long as the run (up to about 110 seconds), so use an HTTP client timeout that covers it (echo uses 130 seconds): a default client timeout such as 10 seconds would drop the request, and a dropped request cancels the run.
 
 ### Requirements, in the order they are checked
 
 1. A free slot in the endpoint's own pool: 8 requests in flight gateway-wide, at most 4 per capability (otherwise `429 concurrency_cap`). Like every concurrency limit in the gateway this is not audited. Two capabilities can fill the pool between them (risk 313).
-2. A valid delegation, a live turn and a principal that is not disabled (the usual gateway refusals; the run's inner calls mint child tokens, so the nested depth limit applies).
+2. A valid delegation and a live turn (the usual gateway refusals; the run's inner calls mint child tokens, so the nested depth limit applies). Turn mode does not check the user's status here: a disabled user is refused later, by the authorization in step 9, with the same generic `agent profile not available` text as any other denial.
 3. The token is a Turn-mode token and `via` is `capability:<name>`: a Service-mode token (a background task, a scheduled call) or a tool Job's token is `403 wrong_kind`.
 4. No nesting: a token minted inside a run (your own capability called by the run, or a guard called for an inner call) cannot start a run: `403` with the fixed text `subagent runs cannot start subagent runs`.
-5. A valid body (`400 invalid_request_error` with the reason; a body over 64 KiB is `413`).
+5. A valid body (`400 invalid_request_error` with the reason; a body over 64 KiB is `413`; a body that is not received in time is `408 request_timeout`).
 6. Your LIVE manifest lists the profile in `uses.agents`, and `uses.attachments` when attachments are passed (otherwise `403 not_declared`). Editing the manifest takes effect on the next call.
 7. A launcher is wired in this coordinator (otherwise `503 agent_runs_unavailable`) and the token's window is at least 10 seconds (otherwise `403` with `the delegation expires too soon to start a subagent run`). The per-call tokens of today live 125 seconds.
 8. One nested-call budget unit of the turn (`KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN`, `429 nested_budget_exceeded` when it is gone). The unit is given back when the request is refused at admission; a run that started or a turn that ended keeps it.
 9. The user holds `invoke tool:kubeclaw/run_agent` and `invoke agent:<profile>` (and `tool:kubeclaw/read_attachment` with attachments), under the channel ceiling. Each check is audited with `via` (`capability:<name>`). A refusal is `403` with the model path's fixed text `agent profile not available` (or `attachment not available`).
 10. The turn's agent slot, shared with model-started runs (`KUBECLAW_AGENT_MAX_PER_TURN`, default 8, both origins together): `403 subagent limit reached for this turn`. Starting a run needs a live turn and ends with it.
-11. The `agent_run` quota (principal and channel): `403` with `quota exceeded for agent_run; retry after <n>s`. A quota refusal after the slot keeps the slot, as on the model path (risk 314).
+11. The `agent_run` quota (principal and channel): `403` with `quota exceeded for agent_run; retry after <n>s`, or, for an anonymous identity with no access on the channel, `403` with `not permitted: this identity has no access on this channel`. A quota refusal after the slot keeps the slot, as on the model path (risk 314), but the budget unit is given back.
 
 Every refusal after the principal is known is audited (a deny row carrying `via`), except the 429 of the concurrency pool.
 
@@ -2434,15 +2434,17 @@ A run started this way does not deliver files: the files its tools produced are 
 | 403 | `not_declared` | the profile (or attachments) is not in the live manifest's `uses` |
 | 403 | `agent profile not available`, `attachment not available` | the user, channel, profile or handle refuses |
 | 403 | `the delegation expires too soon to start a subagent run` | less than 10 seconds of token life |
-| 403 | `subagent limit reached for this turn`, `quota exceeded for agent_run; retry after <n>s` | per-turn slot, quota |
+| 403 | `subagent limit reached for this turn`, `quota exceeded for agent_run; retry after <n>s`, `not permitted: this identity has no access on this channel` | per-turn slot, quota, anonymous identity without access |
 | 429 | `concurrency_cap` | the 8-request pool or your 4-request share is full |
 | 429 | `nested_budget_exceeded` | the turn's nested-call budget is used up |
-| 400 / 413 | `invalid_request_error: ...`, `request_too_large` | the body |
+| 400 / 413 / 408 | `invalid_request_error: ...`, `request_too_large`, `request_timeout` | the body is malformed, over 64 KiB, or was not received in time |
 | 503 | `agent_runs_unavailable` | no launcher in this coordinator |
 
 Errors use the gateway's Anthropic-shaped body (`{"type": "error", "error": {"type", "message"}}`).
 
 ### Reach: an operator decision
+
+The run's context is `origin: not_direct`, so per-user service credentials are not available to its tools, the same as for background runs.
 
 The run's tools are the profile's tools narrowed by the user's grants and the channel ceiling, exactly as for a model-started run. They are NOT bounded by your own `uses`. Listing a profile in `uses.agents` therefore lets your capability drive that profile's whole tool set with task text of its own choosing, as the user, so operators must review the profile's tools before listing it (risk 312). Declare only the profiles you need, and say in your own documentation what task text you send.
 

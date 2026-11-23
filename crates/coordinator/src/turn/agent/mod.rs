@@ -449,7 +449,9 @@ impl From<PreDispatchRefusal> for CoreRefusal {
 /// The result of `admit_for_capability`.
 pub enum CapabilityAdmit {
     /// Admitted; the `running` row is open (owned by the admission's guard). `end`: `changed()` returns `Err` when the turn ends.
-    Admitted(Box<AgentAdmission>, tokio::sync::watch::Receiver<()>),
+    /// The third field is the principal's visible tool list, listed only AFTER the run was authorized and the slot and quota were taken (so a
+    /// refused request costs no listing and no per-tool audit rows).
+    Admitted(Box<AgentAdmission>, tokio::sync::watch::Receiver<()>, Vec<VisibleTool>),
     /// A refusal with the model path's fixed text; nothing was spent unless it came from the quota check (as on the model path).
     Refused(PreDispatchRefusal),
     /// As `Refused`, for an authorization the policy engine denied: its deny row (with `via`) is already written.
@@ -470,8 +472,8 @@ pub async fn admit(
     tool_use_id: &str,
     arguments: &Value,
 ) -> anyhow::Result<Result<AgentAdmission, PreDispatchRefusal>> {
-    Ok(match admit_core(deps, ctx, visible, AdmitOrigin::Model { tool }, tool_use_id, arguments).await? {
-        Ok((admission, _end)) => Ok(admission),
+    Ok(match admit_core(deps, ctx, Some(visible), AdmitOrigin::Model { tool }, tool_use_id, arguments).await? {
+        Ok((admission, _end, _)) => Ok(admission),
         Err(CoreRefusal::Refused(r) | CoreRefusal::Denied(r)) => Err(r),
         // The model path's slot refusal covers a turn that is not live too (`consume_agent_slot` is false for both).
         Err(CoreRefusal::TurnEnded) => Err(turn_limit_reached()),
@@ -484,7 +486,6 @@ pub async fn admit(
 pub async fn admit_for_capability(
     deps: &TurnDeps,
     ctx: &TurnContext,
-    visible: &[VisibleTool],
     via: &str,
     arguments: &Value,
 ) -> anyhow::Result<CapabilityAdmit> {
@@ -496,8 +497,8 @@ pub async fn admit_for_capability(
     }
     // The authorization rows (`tool:kubeclaw/run_agent`, `agent:<profile>`) are written inside the core BEFORE the liveness check, so a turn
     // that has already ended still produces them and then returns `TurnEnded` (nothing spent).
-    Ok(match admit_core(deps, ctx, visible, AdmitOrigin::Capability { via }, "", arguments).await? {
-        Ok((admission, end)) => CapabilityAdmit::Admitted(Box::new(admission), end),
+    Ok(match admit_core(deps, ctx, None, AdmitOrigin::Capability { via }, "", arguments).await? {
+        Ok((admission, end, visible)) => CapabilityAdmit::Admitted(Box::new(admission), end, visible),
         Err(CoreRefusal::Refused(r)) => CapabilityAdmit::Refused(r),
         Err(CoreRefusal::Denied(r)) => CapabilityAdmit::Denied(r),
         Err(CoreRefusal::TurnEnded) => CapabilityAdmit::TurnEnded,
@@ -508,12 +509,14 @@ fn turn_limit_reached() -> PreDispatchRefusal {
     refusal(metrics::RefusalKind::Platform, TURN_LIMIT_REACHED, failure::FailureCode::QuotaExceeded)
 }
 
-type CoreAdmission = (AgentAdmission, tokio::sync::watch::Receiver<()>);
+type CoreAdmission = (AgentAdmission, tokio::sync::watch::Receiver<()>, Vec<VisibleTool>);
 
 async fn admit_core(
     deps: &TurnDeps,
     ctx: &TurnContext,
-    visible: &[VisibleTool],
+    // `Some` for the model path (the parent's list). `None` for the capability path: the list is made below, after authorization, the slot
+    // and the quota, so a refused request lists nothing (a listing authorizes and audits every tool).
+    given_visible: Option<&[VisibleTool]>,
     origin: AdmitOrigin<'_>,
     tool_use_id: &str,
     arguments: &Value,
@@ -614,6 +617,26 @@ async fn admit_core(
             .into()));
         }
     }
+    let listed: Vec<VisibleTool> = match given_visible {
+        Some(_) => Vec::new(),
+        // Fresh for this context, as a background run lists; narrowed by the profile just below.
+        None => {
+            crate::turn::tools::visible_tool_list_with_agent_models(
+                &deps.pool,
+                deps.policy.as_ref(),
+                ctx,
+                &deps.builtins,
+                deps.capabilities.as_ref(),
+                deps.keyring.as_ref(),
+                deps.capability_token_ttl,
+                &deps.health,
+                None,
+            )
+            .await?
+            .tools
+        }
+    };
+    let visible: &[VisibleTool] = given_visible.unwrap_or(&listed);
     let effective = effective_tools(visible, deps.jobs.as_ref(), &profile);
     let run_id = Uuid::new_v4();
     let deadline = (mode == AgentToolMode::Background).then(|| {
@@ -651,7 +674,7 @@ async fn admit_core(
         .await?;
         guard = Some(RunRowGuard::new(&deps.pool, run_id, &profile.name, "foreground"));
     }
-    Ok(Ok((AgentAdmission { run_id, profile, effective, task: args.task, tool_use_id: tool_use_id.to_string(), deadline, guard, attachments }, end)))
+    Ok(Ok((AgentAdmission { run_id, profile, effective, task: args.task, tool_use_id: tool_use_id.to_string(), deadline, guard, attachments }, end, listed)))
 }
 
 /// The profile as stored on the run row (Q21).

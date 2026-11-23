@@ -49,7 +49,7 @@ async fn world(grants: &[&str]) -> W {
 const ALL: [&str; 2] = ["tool:kubeclaw/run_agent", "agent:general"];
 
 async fn admit(w: &W, args: Value) -> CapabilityAdmit {
-    agent::admit_for_capability(&w.deps, &w.ctx, &[], VIA, &args).await.expect("admit")
+    agent::admit_for_capability(&w.deps, &w.ctx, VIA, &args).await.expect("admit")
 }
 
 fn go() -> Value {
@@ -66,8 +66,15 @@ async fn assert_nothing_spent(w: &W) {
     assert!(w.deps.live_turns.consume_agent_slot(&w.ctx.turn_id.0, 1), "the turn's slot is untouched");
 }
 
+/// The text of a `Refused` (a refusal the core made itself); any other variant fails the test.
 fn refused_text(a: &CapabilityAdmit) -> String {
-    let (CapabilityAdmit::Refused((_, result, _)) | CapabilityAdmit::Denied((_, result, _))) = a else { panic!("expected a refusal") };
+    let CapabilityAdmit::Refused((_, result, _)) = a else { panic!("expected Refused") };
+    result["content"][0]["text"].as_str().unwrap().to_string()
+}
+
+/// The text of a `Denied` (the policy engine denied an authorization and wrote the deny row); any other variant fails the test.
+fn denied_text(a: &CapabilityAdmit) -> String {
+    let CapabilityAdmit::Denied((_, result, _)) = a else { panic!("expected Denied") };
     result["content"][0]["text"].as_str().unwrap().to_string()
 }
 
@@ -83,10 +90,12 @@ async fn audit(w: &W, resource: &str) -> Vec<(String, Option<String>)> {
 #[tokio::test]
 async fn both_resources_are_authorized_with_via_and_the_run_records_the_starter() {
     let w = world(&ALL).await;
-    let CapabilityAdmit::Admitted(adm, _end) = admit(&w, go()).await else { panic!("admitted") };
-    assert_eq!(audit(&w, "tool:kubeclaw/run_agent").await, vec![("allow".to_string(), Some(VIA.to_string()))]);
-    assert_eq!(audit(&w, "agent:general").await, vec![("allow".to_string(), Some(VIA.to_string()))]);
-    assert!(audit(&w, "tool:kubeclaw/read_attachment").await.is_empty(), "no attachments, no read check");
+    let CapabilityAdmit::Admitted(adm, _end, _) = admit(&w, go()).await else { panic!("admitted") };
+    // The admitted request then lists the principal's tools, whose own rows carry no `via`: only the rows with `via` are the delegation's.
+    let with_via = |rows: Vec<(String, Option<String>)>| rows.into_iter().filter(|r| r.1.is_some()).collect::<Vec<_>>();
+    assert_eq!(with_via(audit(&w, "tool:kubeclaw/run_agent").await), vec![("allow".to_string(), Some(VIA.to_string()))]);
+    assert_eq!(with_via(audit(&w, "agent:general").await), vec![("allow".to_string(), Some(VIA.to_string()))]);
+    assert!(with_via(audit(&w, "tool:kubeclaw/read_attachment").await).is_empty(), "no attachments, no read check");
     let (by, via, mode, tool_use): (String, Option<String>, String, String) =
         sqlx::query_as("SELECT started_by, started_via, mode, parent_tool_use_id FROM agent_run WHERE id = $1").bind(adm.run_id).fetch_one(&w.pool).await.unwrap();
     assert_eq!((by.as_str(), via.as_deref(), mode.as_str(), tool_use.as_str()), ("capability", Some(VIA), "foreground", ""));
@@ -96,7 +105,7 @@ async fn both_resources_are_authorized_with_via_and_the_run_records_the_starter(
 async fn a_denied_delegation_refuses_with_the_model_text_and_spends_nothing() {
     let w = world(&["agent:general"]).await;
     let a = admit(&w, go()).await;
-    assert_eq!(refused_text(&a), PROFILE_NOT_AVAILABLE);
+    assert_eq!(denied_text(&a), PROFILE_NOT_AVAILABLE);
     assert_eq!(audit(&w, "tool:kubeclaw/run_agent").await, vec![("deny".to_string(), Some(VIA.to_string()))]);
     assert!(audit(&w, "agent:general").await.is_empty(), "the profile is not even asked after a denied delegation");
     assert_nothing_spent(&w).await;
@@ -106,7 +115,7 @@ async fn a_denied_delegation_refuses_with_the_model_text_and_spends_nothing() {
 async fn a_denied_profile_refuses_with_the_model_text_and_spends_nothing() {
     let w = world(&["tool:kubeclaw/run_agent"]).await;
     let a = admit(&w, go()).await;
-    assert_eq!(refused_text(&a), PROFILE_NOT_AVAILABLE);
+    assert_eq!(denied_text(&a), PROFILE_NOT_AVAILABLE);
     assert_eq!(audit(&w, "agent:general").await, vec![("deny".to_string(), Some(VIA.to_string()))]);
     assert_nothing_spent(&w).await;
 }
@@ -116,7 +125,7 @@ async fn attachments_without_the_read_grant_are_refused_and_with_it_are_resolved
     let w = world(&ALL).await;
     let args = json!({"profile": "general", "task": "go", "attachments": ["att_aaaaaaaaaaaa"]});
     let a = admit(&w, args.clone()).await;
-    assert_eq!(refused_text(&a), ATTACHMENT_NOT_AVAILABLE);
+    assert_eq!(denied_text(&a), ATTACHMENT_NOT_AVAILABLE);
     assert_eq!(audit(&w, "tool:kubeclaw/read_attachment").await, vec![("deny".to_string(), Some(VIA.to_string()))]);
     assert_nothing_spent(&w).await;
     // Twin: with the grant the check passes (audited allow with via) and the refusal now comes from the unknown handle; still nothing spent.
@@ -130,13 +139,13 @@ async fn attachments_without_the_read_grant_are_refused_and_with_it_are_resolved
 #[tokio::test]
 async fn a_second_run_hits_the_per_turn_limit_and_an_ended_turn_spends_nothing() {
     let w = world(&ALL).await;
-    let CapabilityAdmit::Admitted(_adm, end) = admit(&w, go()).await else { panic!("admitted") };
+    let CapabilityAdmit::Admitted(_adm, end, _) = admit(&w, go()).await else { panic!("admitted") };
     assert_eq!(refused_text(&admit(&w, go()).await), agent::TURN_LIMIT_REACHED, "max_per_turn = 1");
     // The end signal fires when the turn is deregistered.
     let mut end = end;
     drop(w._live);
     assert!(end.changed().await.is_err());
-    let again = agent::admit_for_capability(&w.deps, &w.ctx, &[], VIA, &go()).await.unwrap();
+    let again = agent::admit_for_capability(&w.deps, &w.ctx, VIA, &go()).await.unwrap();
     assert!(matches!(again, CapabilityAdmit::TurnEnded), "a turn that ended is not a limit refusal");
 }
 
@@ -148,7 +157,7 @@ async fn audit_count(pool: &PgPool) -> i64 {
 async fn a_malformed_via_is_an_internal_error_and_writes_nothing() {
     let w = world(&ALL).await;
     for bad in ["echo", "capability:", "capability:Echo", "capability:a__b", "tool:echo", ""] {
-        let r = agent::admit_for_capability(&w.deps, &w.ctx, &[], bad, &go()).await;
+        let r = agent::admit_for_capability(&w.deps, &w.ctx, bad, &go()).await;
         assert!(r.is_err(), "{bad:?} is refused");
         assert_eq!(audit_count(&w.pool).await, 0, "no audit rows for {bad:?}");
         assert_eq!(run_count(&w.pool).await, 0, "no run row for {bad:?}");
@@ -163,9 +172,41 @@ async fn a_malformed_via_is_an_internal_error_and_writes_nothing() {
 async fn a_turn_that_was_never_registered_returns_turn_ended_after_the_audit_rows_and_consumes_nothing() {
     let w = world(&ALL).await;
     let ctx = turn_ctx(&w.pool, w.principal, CHAN, "thread-2").await; // a turn that was never registered with `live_turns`
-    let a = agent::admit_for_capability(&w.deps, &ctx, &[], VIA, &go()).await.unwrap();
+    let a = agent::admit_for_capability(&w.deps, &ctx, VIA, &go()).await.unwrap();
     assert!(matches!(a, CapabilityAdmit::TurnEnded));
     assert_eq!(audit(&w, "tool:kubeclaw/run_agent").await.len(), 1, "authorization rows are written before the liveness check");
     assert_eq!(audit(&w, "agent:general").await.len(), 1);
     assert_nothing_spent(&w).await;
+}
+
+/// Number of audit rows for tools other than the two delegation resources: the per-tool rows a tool listing writes.
+async fn listing_rows(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource LIKE 'tool:%' AND resource <> 'tool:kubeclaw/run_agent'")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_request_that_is_refused_before_the_slot_lists_no_tools() {
+    // Twin: an admitted request DOES list (the per-tool rows exist), so the zero counts below mean something.
+    let w = world(&ALL).await;
+    assert!(matches!(admit(&w, go()).await, CapabilityAdmit::Admitted(..)));
+    assert!(listing_rows(&w.pool).await > 0, "an admitted request lists the principal's tools");
+    // At the slot limit (max_per_turn = 1): the second request lists nothing more.
+    let before = listing_rows(&w.pool).await;
+    assert_eq!(refused_text(&admit(&w, go()).await), agent::TURN_LIMIT_REACHED);
+    assert_eq!(listing_rows(&w.pool).await, before, "a request at the slot limit performs no listing");
+    // An unknown profile (authorized by name, then not found).
+    let w = world(&["tool:kubeclaw/run_agent", "agent:nope"]).await;
+    let a = admit(&w, json!({"profile": "nope", "task": "go"})).await;
+    assert_eq!(refused_text(&a), PROFILE_NOT_AVAILABLE);
+    assert_eq!(listing_rows(&w.pool).await, 0, "an unknown profile performs no listing");
+    // A denied profile and a denied delegation.
+    let w = world(&["tool:kubeclaw/run_agent"]).await;
+    assert_eq!(denied_text(&admit(&w, go()).await), PROFILE_NOT_AVAILABLE);
+    assert_eq!(listing_rows(&w.pool).await, 0, "a denied profile performs no listing");
+    let w = world(&["agent:general"]).await;
+    assert_eq!(denied_text(&admit(&w, go()).await), PROFILE_NOT_AVAILABLE);
+    assert_eq!(listing_rows(&w.pool).await, 0, "a denied delegation performs no listing");
 }

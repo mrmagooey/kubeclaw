@@ -5,7 +5,6 @@
 use super::{
     admit_for_capability, capability_not_forwarded_line, inner_context, result_block_with, run, settle_foreground, CapabilityAdmit, RunOutcome, RunRowGuard,
 };
-use crate::turn::tools::visible_tool_list_with_agent_models;
 use crate::turn::{TurnContext, TurnDeps, TurnKind};
 use kubeclaw_store::agent_run::{self, RunStatus};
 use kubeclaw_store::PrincipalId;
@@ -122,26 +121,12 @@ impl TurnAgentLauncher {
             kind: TurnKind::Inbound,
             started_via: Some(Arc::from(req.via.as_str())),
         };
-        // Fresh for this context, as a background run lists; the run narrows it by the profile at admission.
-        let visible = visible_tool_list_with_agent_models(
-            &deps.pool,
-            deps.policy.as_ref(),
-            &ctx,
-            &deps.builtins,
-            deps.capabilities.as_ref(),
-            deps.keyring.as_ref(),
-            deps.capability_token_ttl,
-            &deps.health,
-            None,
-        )
-        .await?
-        .tools;
         let mut arguments = json!({"profile": req.profile, "task": req.task});
         if !req.attachments.is_empty() {
             arguments["attachments"] = json!(req.attachments);
         }
-        let (mut adm, mut end) = match admit_for_capability(deps, &ctx, &visible, &req.via, &arguments).await? {
-            CapabilityAdmit::Admitted(adm, end) => (*adm, end),
+        let (mut adm, mut end, visible) = match admit_for_capability(deps, &ctx, &req.via, &arguments).await? {
+            CapabilityAdmit::Admitted(adm, end, visible) => (*adm, end, visible),
             CapabilityAdmit::Refused((_, result, _)) => {
                 let text = result["content"][0]["text"].as_str().unwrap_or_default().to_string();
                 return Ok(AgentRunOutcome::Refused(text));

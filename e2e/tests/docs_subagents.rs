@@ -238,6 +238,9 @@ fn gateway_started_runs_are_documented() {
             "[N file(s) not forwarded: runs started by a capability do not deliver files]",
             "`agent_started_via: \"capability:<name>\"`",
             "about 110 seconds",
+            "`408 request_timeout`",
+            "`not permitted: this identity has no access on this channel`",
+            "`origin: not_direct`",
             "### Reach: an operator decision",
             "`agents`: capabilities only",
             "an orchestrator capability that starts a profile run",
@@ -257,7 +260,7 @@ fn gateway_started_runs_are_documented() {
         &[
             "312. **Reach is an operator decision.**",
             "313. **Two capabilities can fill the 8-permit pool.**",
-            "314. **A quota refusal after the slot burns the slot.**",
+            "314. **Every admission refusal gives the budget unit back; only a quota refusal keeps the slot.**",
             "315. **No parent guard over the result preview.**",
             "no background runs started from the gateway",
             "risk 114 stands",
