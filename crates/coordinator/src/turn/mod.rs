@@ -1179,6 +1179,8 @@ struct Executed {
     duration_ms: u64,
     /// A guard withheld or replaced a dispatched `read_attachment` result: the post phase also withholds its staged bytes.
     withheld_read: bool,
+    /// A5/A6: a completed foreground run's files; empty unless the parent's verdict passed.
+    agent_deliveries: Vec<rich::OutboundBlob>,
 }
 
 /// What execute yields for one call.
@@ -1197,16 +1199,19 @@ pub(crate) struct DispatchResult {
     /// D7: the notices of a finished foreground run. `finish_call` adds them AFTER the parent's own result-guard notices for the same
     /// call, so on a shared (hook, capability) the parent's notice (the guard that reviewed what the parent sees) wins the tie.
     pub agent_notices: Vec<hooks::Notice>,
+    /// A5: the files of a finished foreground run that ended `completed`. `finish_call` keeps them only when the parent's verdict passed;
+    /// `post_call` offers them to the parent's `TurnRichState` in call order.
+    pub agent_deliveries: Vec<rich::OutboundBlob>,
 }
 
 impl DispatchResult {
     /// A result with no typed failure.
     fn ok(result: serde_json::Value) -> Self {
-        DispatchResult { result, failure: None, agent_run: None, agent_notices: Vec::new() }
+        DispatchResult { result, failure: None, agent_run: None, agent_notices: Vec::new(), agent_deliveries: Vec::new() }
     }
     /// A failed call: the model-visible `isError` result and its typed code.
     fn failed(code: failure::FailureCode, result: serde_json::Value) -> Self {
-        DispatchResult { result, failure: Some(code), agent_run: None, agent_notices: Vec::new() }
+        DispatchResult { result, failure: Some(code), agent_run: None, agent_notices: Vec::new(), agent_deliveries: Vec::new() }
     }
 }
 
@@ -1600,7 +1605,7 @@ async fn dispatch_external_tool_call(
             if manifest.background_deadline_seconds.is_some() {
                 let (result, failure) =
                     crate::task::background::start(deps, ctx, manifest, invocation, attachments, grant).await;
-                return Ok(DispatchResult { result, failure, agent_run: None, agent_notices: Vec::new() });
+                return Ok(DispatchResult { result, failure, agent_run: None, agent_notices: Vec::new(), agent_deliveries: Vec::new() });
             }
             // Spec §4.6: a tool with a non-empty `uses` gets a delegation
             // (TTL covers the Job's full lifetime). A mint failure fails only
@@ -1682,6 +1687,7 @@ async fn dispatch_external_tool_call(
                 failure,
                 agent_run: None,
                 agent_notices: Vec::new(),
+                agent_deliveries: Vec::new(),
             })
         }
         ToolSource::Capability {
@@ -1871,7 +1877,7 @@ async fn dispatch_external_tool_call(
                     if broker_refused {
                         failure = Some(failure::FailureCode::CredentialRequired);
                     }
-                    Ok(DispatchResult { result: value, failure, agent_run: None, agent_notices: Vec::new() })
+                    Ok(DispatchResult { result: value, failure, agent_run: None, agent_notices: Vec::new(), agent_deliveries: Vec::new() })
                 }
                 Err(e) => {
                     tracing::warn!(error = ?e, capability = %capability.name, tool = %raw_tool_name, "capability tool call failed");
@@ -2046,6 +2052,7 @@ where
             failure: Some(code),
             duration_ms,
             withheld_read: false,
+            agent_deliveries: Vec::new(),
         }),
         Prepared::Failed { call, error, duration_ms } => CallDone::Failed { idx: call.idx, error, duration_ms },
         Prepared::Skipped { call } => CallDone::Skipped { idx: call.idx },
@@ -2082,7 +2089,7 @@ async fn finish_call(
     started: std::time::Instant,
     dispatched: anyhow::Result<DispatchResult>,
 ) -> CallDone {
-    let DispatchResult { mut result, failure, agent_run, agent_notices } = match dispatched {
+    let DispatchResult { mut result, failure, agent_run, agent_notices, agent_deliveries } = match dispatched {
         Ok(d) => d,
         Err(error) => return CallDone::Failed { idx: call.idx, error, duration_ms: elapsed_ms(started) },
     };
@@ -2135,6 +2142,8 @@ async fn finish_call(
         // A guard that withheld or replaced a read_attachment result also withholds its bytes (clarification 5). Only that built-in's
         // own tool_use_id: a capability's result never staged attachment media, so there is nothing to refund.
         withheld_read: call.name == attachment_tools::READ_ATTACHMENT_TOOL && !passed,
+        // A5: withheld, rewritten and held results forward nothing: the buffer is dropped here.
+        agent_deliveries: if passed { agent_deliveries } else { Vec::new() },
     })
 }
 
@@ -2167,6 +2176,16 @@ async fn post_call(
         if let Some(label) = attachment_tools::persisted_label(&done.result) {
             normalized.text = label;
         }
+    }
+    // A6: serial and in call order, so the parent's cap is deterministic. The model is told only what really happened, no names.
+    for blob in &done.agent_deliveries {
+        let line = if rich.offer_delivery(&blob.mime, &blob.bytes) {
+            rich::user_only_placeholder(&blob.mime, blob.bytes.len())
+        } else {
+            rich::WITHHELD_TEXT.to_string()
+        };
+        normalized.text.push('\n');
+        normalized.text.push_str(&line);
     }
     let tool_content = serde_json::json!([tool_result_block(call.id, &normalized.text, normalized.is_error)]);
     use anyhow::Context as _;

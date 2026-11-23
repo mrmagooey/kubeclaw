@@ -51,6 +51,13 @@ pub struct RunOutcome {
     /// D7: the notices the run's own result guards returned (first per (hook, capability) already applied inside the run). The caller
     /// delivers them: a foreground run merges them into the parent's trail, a background run enqueues them under its own turn id.
     pub notices: Vec<hooks::Notice>,
+    /// A5: the run's user-audience files, only when it ended `completed` (otherwise empty, and `text` says how many were dropped).
+    pub deliveries: Vec<rich::OutboundBlob>,
+}
+
+/// A6: the fixed core line a run that did not complete adds to its report when it had buffered files.
+pub(crate) fn not_forwarded_line(n: usize) -> String {
+    format!("[{n} file(s) not forwarded: the run did not complete]")
 }
 
 /// D6: the run's counters and usage, owned by the CALLER (`dispatch_foreground`, the background `spawn_run`; the `RunRowGuard` holds the
@@ -202,7 +209,14 @@ async fn run_inner(
         .iter()
         .map(|l| json!({"type": "resource_link", "uri": l.uri, "name": l.title, "title": l.title}))
         .collect();
-    RunOutcome { status, text, links, counts, notices: trail.notices.drain() }
+    let mut text = text;
+    let mut deliveries = rich.take_deliveries();
+    if status != RunStatus::Completed && !deliveries.is_empty() {
+        let line = not_forwarded_line(deliveries.len());
+        text = if text.trim().is_empty() { line } else { format!("{text}\n{line}") };
+        deliveries.clear();
+    }
+    RunOutcome { status, text, links, counts, notices: trail.notices.drain(), deliveries }
 }
 
 /// What one model call produced.
@@ -599,7 +613,7 @@ mod tests {
     }
 
     fn outcome(status: RunStatus, text: &str, links: Vec<Value>) -> RunOutcome {
-        RunOutcome { status, text: text.to_string(), links, counts: RunCounts { iterations: 3, tool_calls: 2, ..Default::default() }, notices: vec![] }
+        RunOutcome { status, text: text.to_string(), links, counts: RunCounts { iterations: 3, tool_calls: 2, ..Default::default() }, notices: vec![], deliveries: vec![] }
     }
 
     #[test]

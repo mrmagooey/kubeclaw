@@ -619,6 +619,7 @@ pub(super) async fn dispatch_foreground(
     // would collide in `turn_dedupe_key`). They travel in the `DispatchResult` and `finish_call` adds them after the parent's own
     // result-guard notices, so the parent's notice wins a shared (hook, capability).
     let agent_notices = std::mem::take(&mut outcome.notices);
+    let deliveries = std::mem::take(&mut outcome.deliveries);
     // M1: the metrics line is recorded on every end path; M3: a failing finish is retried once with the real outcome before the guard
     // (left armed) closes the row `cancelled`.
     let millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -641,6 +642,8 @@ pub(super) async fn dispatch_foreground(
     // D4: `finish_call` stores the preview once the parent's result guard has ruled on this result.
     dispatched.agent_run = Some(adm.run_id);
     dispatched.agent_notices = agent_notices;
+    // A5: only a run that ended `completed` still holds files; `finish_call` drops them unless the parent's verdict passes.
+    dispatched.agent_deliveries = deliveries;
     Ok(dispatched)
 }
 
@@ -890,6 +893,7 @@ mod tests {
             links: vec![],
             counts: RunCounts::default(),
             notices: vec![],
+            deliveries: vec![],
         };
         let block = result_block(Uuid::nil(), "general", &outcome);
         assert_eq!(guarded_preview_text(&block), "the report\nline two", "the real framing header is stripped");

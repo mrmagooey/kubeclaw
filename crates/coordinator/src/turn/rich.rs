@@ -169,6 +169,17 @@ impl TurnRichState {
         self.delivery_bytes = self.deliveries.iter().map(|d| d.bytes.len()).sum();
         true
     }
+    /// A5: hands over the buffered deliveries (a run's, at its end), leaving the state without them.
+    pub(crate) fn take_deliveries(&mut self) -> Vec<OutboundBlob> {
+        self.delivery_bytes = 0;
+        std::mem::take(&mut self.deliveries)
+    }
+    /// A6: offers one forwarded file (no name travels) to this turn's cap; `false` = dropped by the cap. A repeat of bytes already queued
+    /// is `true` and queues nothing, exactly as for a tool's own result.
+    pub(crate) fn offer_delivery(&mut self, mime: &str, bytes: &[u8]) -> bool {
+        self.name_hint = None;
+        self.add_delivery(mime, bytes)
+    }
     pub fn into_parts(self) -> (Vec<OutboundBlob>, Vec<ConsultedLink>, Vec<AttachmentRef>) {
         (self.deliveries, self.links, self.bound)
     }
