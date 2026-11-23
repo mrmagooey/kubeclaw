@@ -207,6 +207,33 @@ fn cancelling_a_background_subagent_ends_it() -> Result<()> {
 }
 
 #[test]
+fn background_subagent_chain_stops_at_the_limit() -> Result<()> {
+    let env = env(true)?;
+    let conv = unique("sa-conv");
+    // The coordinator keeps its default KUBECLAW_AGENT_MAX_CHAIN_DEPTH (3; the e2e overlay does not set it). Every run's task is
+    // `CHAIN_START_AGENT:general`: the run echoes it, and fake-llm answers each delivered result (the follow-up turn) with another
+    // `start_agent` of the same task. Depths: the inbound turn is 0 and starts task 0; follow-ups run at depth 1, 2, 3 and start tasks 1, 2, 3;
+    // the follow-up at depth 4 delivers task 3 and its `start_agent` is refused.
+    let started = env.say(&conv, &format!("CALL_TOOL:kubeclaw/start_agent:{}", json!({"profile": "general", "task": "CHAIN_START_AGENT:general"})))?;
+    assert!(started.contains("started: subagent general:"), "{started}");
+    let refusal = wait_for("the chain refusal", || format!("{:?}", env.tool_rows(&conv)), || {
+        Ok(env.tool_rows(&conv)?.into_iter().find(|r| r == "subagent chain limit reached"))
+    })?;
+    assert_eq!(refusal, "subagent chain limit reached");
+    let depths = psql_scalar(&format!(
+        "SELECT COALESCE(string_agg(t.chain_depth::text, ',' ORDER BY t.created_at, t.id), '') FROM task t JOIN conversation c ON c.id = t.conversation_id \
+         WHERE t.source = 'agent' AND c.channel_instance_id = '{CHANNEL}' AND c.conversation_ref = '{conv}'"
+    ))?;
+    assert_eq!(depths, "0,1,2,3", "four agent tasks, one per depth up to the limit");
+    // the refusal spent nothing: no fifth task or run appears
+    std::thread::sleep(Duration::from_secs(10));
+    assert_eq!(env.agent_task_ids(&conv)?.len(), 4, "the refused start_agent created no task");
+    let runs = psql_scalar(&format!("SELECT count(*) FROM agent_run WHERE channel_instance_id = '{CHANNEL}' AND conversation_ref = '{conv}'"))?;
+    assert_eq!(runs, "4", "the refused start_agent created no run");
+    Ok(())
+}
+
+#[test]
 fn a_subagent_cannot_use_a_tool_the_user_lacks() -> Result<()> {
     let env = env(false)?;
     let conv = unique("sa-conv");

@@ -45,6 +45,12 @@ fn the_author_guide_pins_the_fixed_texts_and_the_example() {
             "`\"agent_run\"`",
             "`agent_failed`",
             "`agent_timed_out`",
+            "`subagent chain limit reached`",
+            "`KUBECLAW_AGENT_MAX_CHAIN_DEPTH`",
+            "The pair (`kubeclaw/agent_run_id`, `kubeclaw/tool_use_id`) is the unique correlation key",
+            "`{\"kind\": \"agent\", \"profile\": \"<name>\"}`",
+            "the parallel-safe calls of one model reply run at once",
+            "holds only the text that reached the parent after its redaction guards",
         ],
     );
     // The worked example's result line must be a real header.
@@ -71,7 +77,13 @@ fn install_pins_the_env_vars_grants_and_checklist() {
             "| `KUBECLAW_AGENT_MAX_DEADLINE_SECONDS` | `3600` |",
             "| `KUBECLAW_AGENT_MAX_BACKGROUND` | `50` |",
             "## Operating subagents",
-            "migration `0072_agent.sql`",
+            "migrations `0072_agent.sql` and `0073_agent_hardening.sql`",
+            "`0073_agent_hardening.sql`",
+            "| `KUBECLAW_AGENT_MAX_CHAIN_DEPTH` | `3` |",
+            "| `KUBECLAW_MODEL_CONTEXT_WINDOWS` |",
+            "`subagent chain limit reached`",
+            "The recommendation is unchanged by the chain limit",
+            "(risk 305)",
             "**Before enabling.**",
             "\"resource\": \"tool:kubeclaw/run_agent\"",
             "\"resource\": \"tool:kubeclaw/start_agent\"",
@@ -142,12 +154,13 @@ fn changelog_state_gaps_and_spec() {
             "`too many subagents are running; try later`",
         ],
     );
+    assert_mentions("CHANGELOG.md", &read_norm("CHANGELOG.md"), &["- Subagent hardening (", "`subagent chain limit reached`", "`0073_agent_hardening.sql`"]);
     let changelog = read_norm("CHANGELOG.md");
     assert_eq!(changelog.matches("- Subagents (").count(), 1, "the Subagents changelog entries are one consolidated entry");
     assert!(!changelog.contains("subagents are not wired yet"), "stale 'not wired' text");
     assert_mentions("scenario-gaps.md", &read_norm("docs/scenario-gaps.md"), &["Supported (`kubeclaw/run_agent`, `kubeclaw/start_agent`)"]);
     let state = read_norm("docs/PROJECT-STATE.md");
-    for n in 291..=304 {
+    for n in 291..=307 {
         assert!(state.contains(&format!("{n}. **")), "PROJECT-STATE risk {n}");
     }
     assert_mentions(
@@ -157,6 +170,9 @@ fn changelog_state_gaps_and_spec() {
             "| **Subagents** |",
             "`crates/coordinator/src/turn/agent/`",
             "299. **Prompt injection can propagate one level.**",
+            "302. **RESOLVED**",
+            "304. **RESOLVED**",
+            "305. **The chain limit bounds only chains whose links end in `start_agent`.**",
         ],
     );
     assert_mentions("the spec", &read_norm("docs/specs/2026-11-21-v2-subagents.md"), &["Implementation note (R11)"]);

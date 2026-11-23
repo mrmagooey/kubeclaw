@@ -907,11 +907,11 @@ Grant `admin:agent_runs`, read. Note that this grant exposes other users' task t
 `cancelled`, `failed`) and `profile`; a bad `status` or `conversation` is a `400` naming it. A run is `{id, profile,
 mode, principal, conversation_id, channel_instance_id, conversation_ref, parent_turn_id, parent_tool_use_id, task_id,
 status, model, iterations, tool_calls, model_calls, input_tokens, output_tokens, result_preview, created_at,
-started_at, ended_at}`.
+started_at, ended_at}`. `result_preview` is at most 2000 characters: the text after the parent's redaction guards (no header), or a fixed core text when the run produced none; it is never the unguarded report. A stopped run keeps its recorded usage.
 
 ### GET /admin/agent-runs/:id
 
-Grant `admin:agent_runs`, read. The run as above plus `profile_snapshot`, `effective_tools` and `task_text`. `400` for
+Grant `admin:agent_runs`, read. The run as above plus `profile_snapshot`, `effective_tools` and `task_text` (stored for foreground runs only; `null` for a background run, whose task is on the task row). `400` for
 a non-UUID id, `404` when absent.
 
 ## Audit
@@ -921,6 +921,8 @@ a non-UUID id, `404` when absent.
 Grant `admin:audit`, read. The authorization audit log, newest first (`id`, `user_id`, `username`, `resource`, `verb`,
 `verdict`, `reason`, `rationale`, `created_at`). Filters: `user=<username>`, `verdict=allow|deny`, `resource=`, `since=<RFC 3339>`.
 The cursor is keyset (the last id), so paging stays correct while new rows arrive.
+
+Rows written for a call made under a subagent run's delegation, including nested gateway `/mcp` calls, refusals, approvals and attachment fetches, carry that run's id as `agent_run_id` (`null` otherwise).
 
 `rationale` is always present: a string or `null`. It is the assistant's stated reason for a tool call (`KUBECLAW_TOOL_RATIONALE`),
 **untrusted model text** (a prompt-injected model can lie in it; it is never used in an authorization decision and is not part of
