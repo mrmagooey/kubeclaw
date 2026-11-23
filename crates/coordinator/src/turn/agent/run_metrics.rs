@@ -1,5 +1,5 @@
-//! Subagent run metrics (docs/specs/2026-11-21-v2-subagents.md Q18). No metrics registry exists in this codebase (see the precedent of
-//! `OUTPUT_LIMIT_TRUNCATIONS`), so these are process-global counters with their reserved exposition names, plus `render`, served by `crate::metrics`:
+//! Subagent run metrics (docs/specs/2026-11-21-v2-subagents.md Q18). There is no metrics registry (see the precedent of
+//! `OUTPUT_LIMIT_TRUNCATIONS`); `crate::metrics::render_all` is the single exposition point, and these are process-global counters with their reserved exposition names, plus `render`, served by `crate::metrics`:
 //!
 //! - `kubeclaw_agent_runs_total{profile,mode,status}`
 //! - `kubeclaw_agent_run_seconds` (a `_sum` and a `_count`)
@@ -16,6 +16,7 @@ static TOKENS_INPUT: AtomicU64 = AtomicU64::new(0);
 static TOKENS_OUTPUT: AtomicU64 = AtomicU64::new(0);
 
 /// One finished run. `profile` is operator-defined (at most 20 profiles, capability-name charset), so the label set stays small.
+#[doc(hidden)]
 pub fn record_run(profile: &str, mode: &'static str, status: &'static str, millis: u64, input_tokens: i64, output_tokens: i64) {
     *RUNS.lock().unwrap_or_else(|p| p.into_inner()).entry((profile.to_string(), mode, status)).or_insert(0) += 1;
     SECONDS_MILLIS.fetch_add(millis, Ordering::Relaxed);
@@ -59,6 +60,8 @@ pub(crate) fn escape_label_value(v: &str) -> String {
 
 /// The Prometheus text exposition of the three metrics.
 pub fn render() -> String {
+    // The Relaxed atomic reads below are not a consistent snapshot (a run may land between the sum and the count); that is
+    // acceptable for monotonic counters, which a scraper reads with rate()/increase().
     let mut out = String::from(
         "# HELP kubeclaw_agent_runs_total Finished subagent runs.\n# TYPE kubeclaw_agent_runs_total counter\n",
     );

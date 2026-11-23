@@ -76,7 +76,7 @@ fn create_namespace(name: &str, labelled: bool) -> Result<NamespaceGuard> {
     Ok(guard)
 }
 
-/// Runs a curl pod in `ns` and returns its log: `HTTP=<code>` (000 when the connection failed) then the body.
+/// Runs a curl pod in `ns` and returns its log: `HTTP=<code>` (000 when the connection failed), `CURL_EXIT=<rc>`, then the body.
 /// The pod always exits 0; the verdict is read from the log.
 fn probe(ns: &str, name: &str, labelled: bool, ip: &str) -> Result<String> {
     let mut labels = serde_json::Map::new();
@@ -85,7 +85,7 @@ fn probe(ns: &str, name: &str, labelled: bool, ip: &str) -> Result<String> {
         labels.insert(LABEL.into(), json!("true"));
     }
     let script = format!(
-        "code=$(curl -s --max-time 5 -o /tmp/body -w '%{{http_code}}' http://{ip}:9004/metrics); echo \"HTTP=$code\"; \
+        "code=$(curl -s --max-time 5 -o /tmp/body -w '%{{http_code}}' http://{ip}:9004/metrics); rc=$?; echo \"HTTP=$code\"; echo \"CURL_EXIT=$rc\"; \
          [ \"$code\" = 200 ] && echo \"PASS $NAME\" || echo \"FAIL $NAME\"; cat /tmp/body 2>/dev/null; exit 0"
     );
     let pod = json!({
@@ -120,12 +120,14 @@ fn probe(ns: &str, name: &str, labelled: bool, ip: &str) -> Result<String> {
     if phase != "Succeeded" {
         bail!("probe pod {ns}/{name} ended {phase}: {logs}");
     }
-    eprintln!("{name}: {}", logs.lines().take(2).collect::<Vec<_>>().join(" | "));
+    eprintln!("{name}: {}", logs.lines().take(3).collect::<Vec<_>>().join(" | "));
     Ok(logs)
 }
 
 fn assert_denied(logs: &str, what: &str) {
     assert!(logs.contains("HTTP=000"), "{what}: expected the connection to fail: {logs}");
+    // 28 = timeout (the packets were dropped); 7 would mean refused, i.e. the port is closed rather than policy-denied.
+    assert!(logs.contains("CURL_EXIT=28"), "{what}: expected curl exit 28 (dropped), not 7 (refused): {logs}");
     assert!(logs.contains("FAIL "), "{what}: {logs}");
     assert!(!logs.contains("kubeclaw_agent_runs_total"), "{what}: leaked a body: {logs}");
 }
@@ -171,13 +173,36 @@ fn metrics_endpoint_is_reachable_only_by_labelled_scrapers() -> Result<()> {
 
     let np = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../deploy/components/metrics/networkpolicy.yaml"))?;
     kubectl_apply_in(NAMESPACE, &np)?;
-    std::thread::sleep(Duration::from_secs(3)); // let the CNI program the new policy
 
-    // (a) labelled pod, labelled namespace: 200 with the families.
-    let a = probe(&scrape_ns, "scraper", true, &ip)?;
+    // (a) labelled pod, labelled namespace: 200 with the families. Poll the positive probe (a fresh pod per attempt) until the CNI has
+    // programmed the new policy, up to about 60 s; only then run the negatives.
+    let started = std::time::Instant::now();
+    let mut attempt = 0;
+    let a = loop {
+        attempt += 1;
+        let name = format!("scraper-{attempt}");
+        let logs = probe(&scrape_ns, &name, true, &ip)?;
+        if logs.contains("HTTP=200") {
+            break logs;
+        }
+        if started.elapsed() >= Duration::from_secs(60) {
+            bail!("(a) labelled scraper never got 200 within 60 s ({attempt} attempts); last: {logs}");
+        }
+        std::thread::sleep(Duration::from_secs(3));
+    };
     assert!(a.contains("HTTP=200"), "(a) labelled scraper must get 200: {a}");
-    assert!(a.contains("PASS scraper"), "(a) {a}");
+    assert!(a.contains("PASS scraper-"), "(a) {a}");
     assert!(a.contains("kubeclaw_agent_runs_total"), "(a) body carries the runs counter: {a}");
+    // A SAMPLE line (not just HELP/TYPE) proves the recorded run was counted.
+    let sample_prefix = "kubeclaw_agent_runs_total{profile=\"general\",mode=\"foreground\",status=\"completed\"} ";
+    let value: f64 = a
+        .lines()
+        .find_map(|l| l.strip_prefix(sample_prefix))
+        .unwrap_or_else(|| panic!("(a) no `{sample_prefix}` sample line: {a}"))
+        .trim()
+        .parse()
+        .expect("sample value parses");
+    assert!(value >= 1.0, "(a) the recorded run is counted (value {value}): {a}");
     // (b) unlabelled pod in the labelled namespace.
     let b = probe(&scrape_ns, "unlabelled-pod", false, &ip)?;
     assert_denied(&b, "(b) unlabelled pod in the labelled namespace");

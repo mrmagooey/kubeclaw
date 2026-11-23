@@ -2814,7 +2814,7 @@ kubectl auth can-i patch jobs --as=system:serviceaccount:<namespace>:coordinator
 
 The coordinator can serve Prometheus text metrics on a separate, opt-in listener. It is off by default.
 
-**Switch.** `KUBECLAW_METRICS_BIND` (a socket address such as `0.0.0.0:9004`; unset or empty means no listener). An invalid value or a failed bind aborts startup. The listener serves only `GET /metrics`: `HEAD` and other methods get 405, any other path (including `/healthz`) gets 404. Responses carry `Content-Type: text/plain; version=0.0.4; charset=utf-8` and `Cache-Control: no-store`.
+**Switch.** `KUBECLAW_METRICS_BIND` (a socket address such as `0.0.0.0:9004`; unset or empty means no listener). An invalid value or a failed bind aborts startup. After startup the listener is unsupervised: if the metrics server later exits with an error it is only logged, so scraping stops but the coordinator keeps running. The listener serves only `GET /metrics`: `HEAD` and other methods get 405, any other path (including `/healthz`) gets 404. Responses carry `Content-Type: text/plain; version=0.0.4; charset=utf-8` and `Cache-Control: no-store`.
 
 **Families.** Four process-wide counters, per coordinator pod:
 
@@ -2836,7 +2836,7 @@ components:
 
 Without the component, 9004 is closed even if you set the variable: the base ingress policy `coordinator-gateway-ingress` is default-deny and admits only 9000 to 9003.
 
-**Trust boundary.** The listener has no authentication. `coordinator-metrics-ingress` has ONE peer that requires both a namespace labelled `kubeclaw.io/metrics-scraper: "true"` AND a pod labelled `kubeclaw.io/metrics-scraper: "true"` in it. A label on a pod in any other namespace, or a labelled namespace with an unlabelled pod, does not open the port. Whoever can label namespaces can make a namespace eligible, and whoever can create or label pods in a labelled namespace can scrape: keep both rights narrow, and label only your monitoring namespace (for example `kubectl label namespace monitoring kubeclaw.io/metrics-scraper=true`) and the Prometheus pods in it. The counters carry profile names and usage totals, no message content.
+**Trust boundary.** The listener has no authentication. `coordinator-metrics-ingress` has ONE peer that requires both a namespace labelled `kubeclaw.io/metrics-scraper: "true"` AND a pod labelled `kubeclaw.io/metrics-scraper: "true"` in it. A label on a pod in any other namespace, or a labelled namespace with an unlabelled pod, does not open the port. Whoever can label namespaces can make a namespace eligible, and whoever can create or label pods in a labelled namespace can scrape: keep both rights narrow, and label only your monitoring namespace (for example `kubectl label namespace monitoring kubeclaw.io/metrics-scraper=true`) and the Prometheus pods in it. The node and host (CNI host identity) can always reach pod IPs, so the policy does not restrict them. The counters carry profile names and usage totals, no message content.
 
 **Scraping.** With the Prometheus Operator, a PodMonitor in the monitoring namespace (its pods must carry the label, for example through the Prometheus `podMetadata`):
 

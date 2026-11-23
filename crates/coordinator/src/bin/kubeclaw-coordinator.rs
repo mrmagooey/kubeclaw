@@ -953,7 +953,7 @@ async fn run_server_inner(
         Some(bind) => Some(
             tokio::net::TcpListener::bind(bind)
                 .await
-                .with_context(|| "binding metrics listener")?,
+                .with_context(|| format!("binding metrics listener on {bind}"))?,
         ),
         None => None,
     };
@@ -987,6 +987,8 @@ async fn run_server_inner(
         |code| std::process::exit(code),
     ));
 
+    // Unsupervised by design: if this server exits with an error it is only logged below, so scraping stops but the coordinator keeps
+    // running (the metrics are an observability aid, not worth taking the control plane down for).
     if let Some(listener) = metrics_listener {
         let s = shutdown.clone();
         tokio::spawn(async move {
@@ -2751,7 +2753,7 @@ mod tests {
         let at = |needle: &str| main_src.find(needle).unwrap_or_else(|| panic!("main lost: {needle}"));
         let gw_bind = at("binding workload gateway listener");
         let m_match = at("match config.metrics_bind {");
-        let m_ctx = at(".with_context(|| \"binding metrics listener\")?");
+        let m_ctx = at(".with_context(|| format!(\"binding metrics listener on {bind}\"))?");
         let m_serve = at("kubeclaw_coordinator::metrics::router()");
         let gw_serve = at("serve_gateway(gateway_listener,");
         assert!(gw_bind < m_match && m_match < m_ctx && m_ctx < m_serve, "order: bind with context, then serve");

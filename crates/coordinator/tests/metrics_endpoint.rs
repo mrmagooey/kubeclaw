@@ -50,3 +50,19 @@ async fn other_methods_are_405_and_other_paths_are_404() {
     assert_eq!(c.get(format!("{base}/metrics/x")).send().await.unwrap().status(), 404);
     assert_eq!(c.get(format!("{base}/")).send().await.unwrap().status(), 404);
 }
+
+/// A large POST body is never read: the 405 comes back promptly rather than after the body is consumed.
+#[tokio::test]
+async fn a_large_post_body_gets_405_promptly() {
+    let base = serve().await;
+    let started = std::time::Instant::now();
+    let r = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        client().post(format!("{base}/metrics")).body(vec![b'x'; 8 * 1024 * 1024]).send(),
+    )
+    .await
+    .expect("405 within 5 s")
+    .unwrap();
+    assert_eq!(r.status(), 405);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}

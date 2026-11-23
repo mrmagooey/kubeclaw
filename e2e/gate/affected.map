@@ -86,3 +86,6 @@ reference/fake-llm/* turn context findings attachments websocket capability_comp
 conformance/* capability capability_conformance hook_extensions task_complete_hook guard_hooks
 deploy/components/metrics/* metrics_endpoint install_render deploy_ops_render
 crates/coordinator/src/metrics.rs metrics_endpoint
+crates/coordinator/src/turn/agent/run_metrics.rs metrics_endpoint
+crates/coordinator/src/config.rs metrics_endpoint
+crates/coordinator/src/bin/kubeclaw-coordinator.rs metrics_endpoint

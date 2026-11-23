@@ -1867,16 +1867,23 @@ fn docs_install_documents_the_9000_9001_label_rule_and_the_changelog_records_it(
 // under e2e/target (git-ignored) that composes it over the production overlay, with relative paths as kustomize requires.
 
 fn render_metrics_overlay(name: &str, components: &[&str]) -> String {
-    let dir = repo_root().join("e2e/target").join(format!("render-{name}"));
+    let dir = repo_root().join("e2e/target").join(format!("render-{name}-{}", std::process::id()));
+    let _cleanup = RemoveDir(dir.clone());
     std::fs::create_dir_all(&dir).expect("fixture dir");
     let mut k = String::from("resources:\n  - ../../../deploy/overlays/production\ncomponents:\n");
     for c in components {
         k.push_str(&format!("  - ../../../deploy/components/{c}\n"));
     }
     std::fs::write(dir.join("kustomization.yaml"), k).expect("write fixture");
-    let out = kustomize(&format!("e2e/target/render-{name}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    out
+    kustomize(&format!("e2e/target/render-{name}-{}", std::process::id()))
+}
+
+/// Removes the throwaway render dir on drop, including when kustomize or an assertion panics.
+struct RemoveDir(std::path::PathBuf);
+impl Drop for RemoveDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn render_docs(rendered: &str) -> Vec<&str> {
@@ -1893,7 +1900,8 @@ fn assert_metrics_policy_single_peer(rendered: &str) {
     let docs = render_docs(rendered);
     let np = doc_of(&docs, "NetworkPolicy", "coordinator-metrics-ingress")
         .unwrap_or_else(|| panic!("coordinator-metrics-ingress missing: {rendered}"));
-    let v: serde_yaml_ng_free::Policy = serde_yaml_ng_free::parse(np);
+    let v: policy_lines::Policy = policy_lines::parse(np);
+    assert_eq!(np.matches("- from:").count(), 1, "exactly one `- from:` in the policy: {np}");
     assert_eq!(v.from_peers, 1, "exactly one from peer: {np}");
     assert!(v.peer_has_both, "the one peer carries both selectors: {np}");
     assert!(np.contains("app: coordinator"), "{np}");
@@ -1908,7 +1916,7 @@ fn assert_metrics_policy_single_peer(rendered: &str) {
 }
 
 /// Minimal line-based inspection of the rendered policy (kustomize emits 2-space, alphabetised YAML).
-mod serde_yaml_ng_free {
+mod policy_lines {
     pub struct Policy {
         pub from_peers: usize,
         pub peer_has_both: bool,

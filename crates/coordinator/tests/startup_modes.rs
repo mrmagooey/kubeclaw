@@ -327,11 +327,11 @@ async fn the_metrics_listener_is_off_by_default_serves_when_configured_and_a_fai
     let (db_url, _guard) = kubeclaw_test_support::fresh_db_url().await;
     let llm = serve_fake_llm().await;
 
-    // Unset: the coordinator starts and the (never configured) metrics address is closed.
-    let probe = free_addr();
+    // Unset: the coordinator starts and logs no metrics-listening line.
     let (url, l) = (db_url.clone(), llm.clone());
     let off = tokio::task::spawn_blocking(move || spawn_none(&url, &l, "/")).await.unwrap();
-    assert!(TcpStream::connect(&probe).is_err());
+    let log = std::fs::read_to_string(&off.stderr_path).unwrap_or_default();
+    assert!(!log.contains("metrics listening"), "no metrics listener when unset: {log}");
     drop(off);
 
     // Configured: serves.
