@@ -1,0 +1,59 @@
+//! Opt-in Prometheus endpoint (docs/specs/2026-11-23-v2-metrics-endpoint.md). `KUBECLAW_METRICS_BIND` starts a plain-HTTP,
+//! unauthenticated listener serving exactly `GET /metrics`; its security basis is the coordinator's default-deny ingress
+//! NetworkPolicy. Counters only, no request body is read.
+
+use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::any;
+use axum::Router;
+
+const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+/// The four exposed families: the subagent run metrics and the output-truncation counter.
+pub fn render_all() -> String {
+    let mut out = crate::turn::agent::run_metrics::render();
+    out.push_str(&crate::turn::render_output_truncations());
+    out
+}
+
+/// `any`, not `get`: axum's `get` also answers HEAD, and HEAD must be 405 here like every non-GET method.
+async fn metrics(method: Method) -> Response {
+    if method != Method::GET {
+        let mut r = StatusCode::METHOD_NOT_ALLOWED.into_response();
+        r.headers_mut().insert(header::ALLOW, HeaderValue::from_static("GET"));
+        return r;
+    }
+    (
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static(CONTENT_TYPE)),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        render_all(),
+    )
+        .into_response()
+}
+
+/// `/metrics` only; every other path is 404 (no `/healthz`: this listener is not a readiness signal).
+pub fn router() -> Router {
+    Router::new().route("/metrics", any(metrics))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_contains_all_four_families_with_help_and_type() {
+        let text = render_all();
+        for (name, kind) in [
+            ("kubeclaw_agent_runs_total", "counter"),
+            ("kubeclaw_agent_run_seconds", "summary"),
+            ("kubeclaw_agent_tokens_total", "counter"),
+            ("kubeclaw_turn_output_truncated_total", "counter"),
+        ] {
+            assert!(text.contains(&format!("# HELP {name} ")), "{name}: {text}");
+            assert!(text.contains(&format!("# TYPE {name} {kind}\n")), "{name}: {text}");
+        }
+        assert!(text.contains("\nkubeclaw_turn_output_truncated_total "), "{text}");
+    }
+}

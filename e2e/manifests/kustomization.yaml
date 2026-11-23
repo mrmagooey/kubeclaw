@@ -243,6 +243,28 @@ patches:
               - name: egress-profiles
                 configMap:
                   name: kubeclaw-egress-profiles
+  # Metrics listener (docs/specs/2026-11-23-v2-metrics-endpoint.md): env and containerPort added ONCE here. The NetworkPolicy is NOT in the
+  # overlay: tests/metrics_endpoint.rs applies it (and proves 9004 is closed by the base default-deny before that).
+  - target:
+      kind: Deployment
+      name: coordinator
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: coordinator
+      spec:
+        template:
+          spec:
+            containers:
+              - name: coordinator
+                ports:
+                  - name: metrics
+                    containerPort: 9004
+                    protocol: TCP
+                env:
+                  - name: KUBECLAW_METRICS_BIND
+                    value: "0.0.0.0:9004"
 replacements:
   - source:
       kind: Namespace

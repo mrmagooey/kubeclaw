@@ -62,7 +62,7 @@ async fn start() -> Coordinator {
     }
     let kubeconfig = dir.path().join("kubeconfig");
     std::fs::write(&kubeconfig, FAKE_KUBECONFIG).unwrap();
-    let (grpc, blob, admin, gateway) = (free_addr(), free_addr(), free_addr(), free_addr());
+    let (grpc, blob, admin, gateway, metrics) = (free_addr(), free_addr(), free_addr(), free_addr(), free_addr());
     // stderr goes to a file so a startup failure is diagnosable.
     let stderr_path = dir.path().join("coordinator.stderr");
     let stderr_file = std::fs::File::create(&stderr_path).unwrap();
@@ -82,6 +82,7 @@ async fn start() -> Coordinator {
         .env("KUBECLAW_BLOB_BIND", &blob)
         .env("KUBECLAW_ADMIN_BIND", &admin)
         .env("KUBECLAW_GATEWAY_BIND", &gateway)
+        .env("KUBECLAW_METRICS_BIND", &metrics)
         .env("KUBECONFIG", &kubeconfig)
         .env_remove("KUBERNETES_SERVICE_HOST")
         .stdout(Stdio::null())
@@ -91,7 +92,7 @@ async fn start() -> Coordinator {
     let mut c = Coordinator {
         child,
         admin: admin.clone(),
-        ports: vec![grpc, blob, admin, gateway],
+        ports: vec![grpc, blob, admin, gateway, metrics],
         stderr_path,
         _dir: dir,
         _db: guard,
@@ -167,6 +168,12 @@ async fn sigterm_lets_an_in_flight_admin_request_finish_before_exit() {
     assert!(
         TcpStream::connect(&c.admin).is_err(),
         "admin listener must stop accepting once draining"
+    );
+    // The opt-in metrics listener stops with the others (it is the last entry of `ports`).
+    let metrics = c.ports.last().unwrap().clone();
+    assert!(
+        TcpStream::connect(&metrics).is_err(),
+        "metrics listener must stop accepting once draining"
     );
     s.write_all(b"}").unwrap();
     let mut resp = String::new();

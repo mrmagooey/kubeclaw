@@ -45,6 +45,10 @@ impl Drop for Coordinator {
 /// The coordinator with the minimum environment for `none` mode: no namespace, DNS IP, init image or kubeconfig, and an
 /// empty HOME so no `~/.kube/config` can be found either.
 fn spawn_none(db_url: &str, llm_addr: &str, url_suffix: &str) -> Coordinator {
+    spawn_none_with(db_url, llm_addr, url_suffix, &[])
+}
+
+fn spawn_none_with(db_url: &str, llm_addr: &str, url_suffix: &str, extra_env: &[(&str, &str)]) -> Coordinator {
     let dir = tempfile::tempdir().unwrap();
     let catalog = dir.path().join("catalog.json");
     std::fs::write(&catalog, r#"{"entries":[]}"#).unwrap();
@@ -76,6 +80,7 @@ fn spawn_none(db_url: &str, llm_addr: &str, url_suffix: &str) -> Coordinator {
         .env("KUBECLAW_BLOB_BIND", &blob)
         .env("KUBECLAW_ADMIN_BIND", &admin)
         .env("KUBECLAW_GATEWAY_BIND", &gateway)
+        .envs(extra_env.iter().copied())
         .stdout(stderr_file.try_clone().unwrap())
         .stderr(stderr_file)
         .spawn()
@@ -292,4 +297,88 @@ fn bad_job_runner_and_bad_base_url_stop_startup_naming_the_fix() {
     // kubernetes (the default) still requires the namespace.
     let (ok, err) = run_with(&[]);
     assert!(!ok && err.contains("KUBECLAW_NAMESPACE"), "{err}");
+}
+
+/// `KUBECLAW_METRICS_BIND`: an invalid value stops startup naming the variable (config is read before the database).
+#[test]
+fn an_invalid_metrics_bind_stops_startup_naming_the_variable() {
+    let (ok, err) = run_with(&[("KUBECLAW_JOB_RUNNER", "none"), ("KUBECLAW_METRICS_BIND", "not-an-address")]);
+    assert!(!ok && err.contains("KUBECLAW_METRICS_BIND"), "{err}");
+    // Positive controls: empty means unset, and a valid value gets past config to the database connect.
+    for v in ["", "127.0.0.1:0", "[::]:0"] {
+        let (ok, err) = run_with(&[("KUBECLAW_JOB_RUNNER", "none"), ("KUBECLAW_METRICS_BIND", v)]);
+        assert!(!ok && !err.contains("KUBECLAW_METRICS_BIND"), "{v:?}: {err}");
+    }
+}
+
+fn http_status(addr: &str, request: &str) -> String {
+    use std::io::{Read, Write};
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.write_all(request.as_bytes()).unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    out.lines().next().unwrap_or_default().to_string()
+}
+
+/// Metrics bind unset: nothing listens (the port a configured listener would use stays closed); configured: it serves
+/// `GET /metrics` and the coordinator starts; the port in use: startup is fatal naming the listener.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_metrics_listener_is_off_by_default_serves_when_configured_and_a_failed_bind_is_fatal() {
+    let (db_url, _guard) = kubeclaw_test_support::fresh_db_url().await;
+    let llm = serve_fake_llm().await;
+
+    // Unset: the coordinator starts and logs no metrics-listening line.
+    let (url, l) = (db_url.clone(), llm.clone());
+    let off = tokio::task::spawn_blocking(move || spawn_none(&url, &l, "/")).await.unwrap();
+    let log = std::fs::read_to_string(&off.stderr_path).unwrap_or_default();
+    assert!(!log.contains("metrics listening"), "no metrics listener when unset: {log}");
+    drop(off);
+
+    // Configured: serves.
+    let metrics = free_addr();
+    let (url, l, m) = (db_url.clone(), llm.clone(), metrics.clone());
+    let on = tokio::task::spawn_blocking(move || spawn_none_with(&url, &l, "/", &[("KUBECLAW_METRICS_BIND", &m)]))
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while TcpStream::connect(&metrics).is_err() {
+        assert!(Instant::now() < deadline, "metrics listener never came up");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let line = http_status(&metrics, "GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    assert!(line.contains("200"), "{line}");
+    drop(on);
+
+    // In use: fatal.
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy = held.local_addr().unwrap().to_string();
+    let (dir, catalog, keyring) = {
+        let dir = tempfile::tempdir().unwrap();
+        let c = dir.path().join("catalog.json");
+        std::fs::write(&c, r#"{"entries":[]}"#).unwrap();
+        let k = dir.path().join("keyring.json");
+        std::fs::write(&k, kubeclaw_broker::KeyRing::generate("k1").to_json().unwrap()).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&k, std::fs::Permissions::from_mode(0o400)).unwrap();
+        }
+        (dir, c, k)
+    };
+    let out = Command::new(env!("CARGO_BIN_EXE_kubeclaw-coordinator"))
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("KUBECLAW_JOB_RUNNER", "none")
+        .env("KUBECLAW_DATABASE_URL", &db_url)
+        .env("KUBECLAW_CATALOG_PATH", &catalog)
+        .env("KUBECLAW_KEYRING_PATH", &keyring)
+        .env("KUBECLAW_BROKER_ANTHROPIC_BASE_URL", format!("http://{llm}/anthropic"))
+        .env("KUBECLAW_GRPC_BIND", free_addr())
+        .env("KUBECLAW_BLOB_BIND", free_addr())
+        .env("KUBECLAW_ADMIN_BIND", free_addr())
+        .env("KUBECLAW_GATEWAY_BIND", free_addr())
+        .env("KUBECLAW_METRICS_BIND", &busy)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("binding metrics listener"), "{err}");
 }

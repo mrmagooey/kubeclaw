@@ -1,6 +1,5 @@
-//! Subagent run metrics (docs/specs/2026-11-21-v2-subagents.md Q18). No metrics registry exists in this codebase (see the precedent of
-//! `OUTPUT_LIMIT_TRUNCATIONS`), so these are process-global counters with their reserved exposition names, plus `render` for the day an
-//! endpoint serves them:
+//! Subagent run metrics (docs/specs/2026-11-21-v2-subagents.md Q18). There is no metrics registry (see the precedent of
+//! `OUTPUT_LIMIT_TRUNCATIONS`); `crate::metrics::render_all` is the single exposition point, and these are process-global counters with their reserved exposition names, plus `render`, served by `crate::metrics`:
 //!
 //! - `kubeclaw_agent_runs_total{profile,mode,status}`
 //! - `kubeclaw_agent_run_seconds` (a `_sum` and a `_count`)
@@ -17,7 +16,8 @@ static TOKENS_INPUT: AtomicU64 = AtomicU64::new(0);
 static TOKENS_OUTPUT: AtomicU64 = AtomicU64::new(0);
 
 /// One finished run. `profile` is operator-defined (at most 20 profiles, capability-name charset), so the label set stays small.
-pub(crate) fn record_run(profile: &str, mode: &'static str, status: &'static str, millis: u64, input_tokens: i64, output_tokens: i64) {
+#[doc(hidden)]
+pub fn record_run(profile: &str, mode: &'static str, status: &'static str, millis: u64, input_tokens: i64, output_tokens: i64) {
     *RUNS.lock().unwrap_or_else(|p| p.into_inner()).entry((profile.to_string(), mode, status)).or_insert(0) += 1;
     SECONDS_MILLIS.fetch_add(millis, Ordering::Relaxed);
     SECONDS_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -44,16 +44,35 @@ pub fn tokens_total(direction: &str) -> u64 {
     }
 }
 
+/// Escapes a label value for the Prometheus text exposition format: `\` -> `\\`, `"` -> `\"`, newline -> `\n`.
+pub(crate) fn escape_label_value(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for c in v.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// The Prometheus text exposition of the three metrics.
 pub fn render() -> String {
-    let mut out = String::from("# TYPE kubeclaw_agent_runs_total counter\n");
+    // The Relaxed atomic reads below are not a consistent snapshot (a run may land between the sum and the count); that is
+    // acceptable for monotonic counters, which a scraper reads with rate()/increase().
+    let mut out = String::from(
+        "# HELP kubeclaw_agent_runs_total Finished subagent runs.\n# TYPE kubeclaw_agent_runs_total counter\n",
+    );
     for ((profile, mode, status), n) in RUNS.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+        let (profile, mode, status) = (escape_label_value(profile), escape_label_value(mode), escape_label_value(status));
         out.push_str(&format!("kubeclaw_agent_runs_total{{profile=\"{profile}\",mode=\"{mode}\",status=\"{status}\"}} {n}\n"));
     }
-    out.push_str("# TYPE kubeclaw_agent_run_seconds summary\n");
+    out.push_str("# HELP kubeclaw_agent_run_seconds Wall-clock seconds of finished subagent runs.\n# TYPE kubeclaw_agent_run_seconds summary\n");
     out.push_str(&format!("kubeclaw_agent_run_seconds_sum {}\n", SECONDS_MILLIS.load(Ordering::Relaxed) as f64 / 1000.0));
     out.push_str(&format!("kubeclaw_agent_run_seconds_count {}\n", SECONDS_COUNT.load(Ordering::Relaxed)));
-    out.push_str("# TYPE kubeclaw_agent_tokens_total counter\n");
+    out.push_str("# HELP kubeclaw_agent_tokens_total Tokens used by subagent runs, by direction.\n# TYPE kubeclaw_agent_tokens_total counter\n");
     out.push_str(&format!("kubeclaw_agent_tokens_total{{direction=\"input\"}} {}\n", TOKENS_INPUT.load(Ordering::Relaxed)));
     out.push_str(&format!("kubeclaw_agent_tokens_total{{direction=\"output\"}} {}\n", TOKENS_OUTPUT.load(Ordering::Relaxed)));
     out
@@ -74,5 +93,14 @@ mod tests {
         assert!(text.contains("kubeclaw_agent_run_seconds_sum"), "{text}");
         assert!(text.contains("kubeclaw_agent_tokens_total{direction=\"input\"}"), "{text}");
         assert!(tokens_total("input") >= 11 && tokens_total("output") >= 5);
+    }
+
+    #[test]
+    fn render_escapes_label_values() {
+        assert_eq!(escape_label_value("a\\b\"c\nd"), "a\\\\b\\\"c\\nd");
+        record_run("esc\\p\"q\nr", "foreground", "completed", 1, 0, 0);
+        let text = render();
+        assert!(text.contains("profile=\"esc\\\\p\\\"q\\nr\""), "{text}");
+        assert!(text.lines().all(|l| !l.is_empty()), "an unescaped newline would split a sample: {text}");
     }
 }

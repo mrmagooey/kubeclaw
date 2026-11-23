@@ -2041,6 +2041,7 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_BLOB_BIND` | `0.0.0.0:9001` | Socket address of the attachment blob server. | all |
 | `KUBECLAW_ADMIN_BIND` | `0.0.0.0:9002` | Socket address of the admin REST API. | all |
 | `KUBECLAW_GATEWAY_BIND` | `0.0.0.0:9003` | Socket address of the workload gateway (reached through the broker's `kubeclaw-gateway` entry). | all |
+| `KUBECLAW_METRICS_BIND` | unset (no listener) | Socket address of the opt-in Prometheus `GET /metrics` listener (plain HTTP, unauthenticated, counters only; IPv4 or `[::]:port`). Unset or empty starts no listener; an invalid value or a failed bind aborts startup. Reachable only where NetworkPolicy allows it. | all |
 | `KUBECLAW_OIDC_ISSUER` | unset | `iss` an OIDC ID token must carry. The three OIDC variables are a group: an OIDC verifier is wired only when `KUBECLAW_OIDC_ISSUER`, `KUBECLAW_OIDC_AUDIENCE` and `KUBECLAW_BROKER_OIDC_JWKS_URL` are all set; otherwise OIDC credentials are refused (fail closed) and local accounts still work. | all |
 | `KUBECLAW_OIDC_CLOCK_SKEW_SECS` | `60` | Leeway, in seconds, applied to the `exp` of every OIDC ID token the coordinator verifies (channel-instance `oidc_jwt` and the admin OIDC login): a token is still accepted this long after its `exp`. `0..=300`, digits only; anything else aborts startup. A larger value lets an expired token stay usable longer; the e2e overlay sets 5 so expiry tests do not wait a minute. | all |
 | `KUBECLAW_HOOK_NOTICE_TICK_SECS` | `10` | **Test only.** Seconds between the coordinator's hook-notice delivery passes (a queued `_meta["kubeclaw/notice"]` reaches its conversation on the next pass). `1..=60`, digits only; anything else aborts startup. Leave it unset in production; the e2e overlay sets 2 so the notice tests do not wait out 10 s ticks. | all |
@@ -2809,6 +2810,58 @@ kubectl auth can-i patch jobs --as=system:serviceaccount:<namespace>:coordinator
 * Existing installs need no change beyond the `patch` verb: nothing runs in the background until an operator registers
   a tool with `background`.
 
+## Metrics
+
+The coordinator can serve Prometheus text metrics on a separate, opt-in listener. It is off by default.
+
+**Switch.** `KUBECLAW_METRICS_BIND` (a socket address such as `0.0.0.0:9004`; unset or empty means no listener). An invalid value or a failed bind aborts startup. After startup the listener is unsupervised: if the metrics server later exits with an error it is only logged, so scraping stops but the coordinator keeps running. The listener serves only `GET /metrics`: `HEAD` and other methods get 405, any other path (including `/healthz`) gets 404. Responses carry `Content-Type: text/plain; version=0.0.4; charset=utf-8` and `Cache-Control: no-store`.
+
+**Families.** Four process-wide counters, per coordinator pod:
+
+| Family | Meaning |
+|---|---|
+| `kubeclaw_agent_runs_total{profile,mode,status}` | subagent runs by profile, mode and final status |
+| `kubeclaw_agent_run_seconds` | run duration (`_sum` and `_count`) |
+| `kubeclaw_agent_tokens_total{direction}` | tokens used, `direction` `input` or `output` |
+| `kubeclaw_turn_output_truncated_total` | replies cut off at the output limit |
+
+Label values are escaped. A family appears with its `HELP` and `TYPE` lines even before it has a sample.
+
+**Enabling it.** Add the component `deploy/components/metrics` to your overlay. It sets `KUBECLAW_METRICS_BIND=0.0.0.0:9004`, adds the `metrics` containerPort 9004 and the NetworkPolicy `coordinator-metrics-ingress`:
+
+```yaml
+components:
+  - ../../deploy/components/metrics
+```
+
+Without the component, 9004 is closed even if you set the variable: the base ingress policy `coordinator-gateway-ingress` is default-deny and admits only 9000 to 9003.
+
+**Trust boundary.** The listener has no authentication. `coordinator-metrics-ingress` has ONE peer that requires both a namespace labelled `kubeclaw.io/metrics-scraper: "true"` AND a pod labelled `kubeclaw.io/metrics-scraper: "true"` in it. A label on a pod in any other namespace, or a labelled namespace with an unlabelled pod, does not open the port. Whoever can label namespaces can make a namespace eligible, and whoever can create or label pods in a labelled namespace can scrape: keep both rights narrow, and label only your monitoring namespace (for example `kubectl label namespace monitoring kubeclaw.io/metrics-scraper=true`) and the Prometheus pods in it. The node and host (CNI host identity) can always reach pod IPs, so the policy does not restrict them. The counters carry profile names and usage totals, no message content.
+
+**Scraping.** With the Prometheus Operator, a PodMonitor in the monitoring namespace (its pods must carry the label, for example through the Prometheus `podMetadata`):
+
+```yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: kubeclaw-coordinator
+  namespace: monitoring
+spec:
+  namespaceSelector: {matchNames: [kubeclaw]}
+  selector: {matchLabels: {app: coordinator}}
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics
+```
+
+Without the Operator, annotate the coordinator pod template and use the common `prometheus.io/*` pod-discovery relabelling: `prometheus.io/scrape: "true"`, `prometheus.io/port: "9004"`, `prometheus.io/path: "/metrics"`. The component does not add these annotations.
+
+**Per pod, and resets.** Each coordinator pod counts only its own work and the counters live in memory: they reset to zero when the pod restarts, and a Service would load-balance across pods, so scrape pods individually (as the PodMonitor does) and use `rate()` / `increase()`, which handle resets. Runs are not resumed after a restart (see "Operating subagents"), and run ONE coordinator replica.
+
+**No TLS.** The listener is plain HTTP; it has no TLS option. A mesh can encrypt the hop if needed.
+
+**CNI.** The port is protected only by NetworkPolicy. On a CNI that does not enforce NetworkPolicy (check with `deploy/reference/netpol-probe.yaml`) the port stays open to every pod in the cluster once the listener is on.
+
 ## Operating subagents
 
 Spec: `docs/specs/2026-11-21-v2-subagents.md`. The model can run a subagent, a model-and-tool loop the coordinator runs for it with a narrowed tool set and a private transcript, through `kubeclaw/run_agent` (foreground: the report is the tool result) and `kubeclaw/start_agent` (background: a task with source `agent`, delivered by the follow-up path and joinable with `kubeclaw/join_tasks`). The author-facing description is capability author guide section 5p; the routes are in `docs/ADMIN-API.md`, "Subagents". Requires migrations `0072_agent.sql` and `0073_agent_hardening.sql` (the latter adds `chain_depth` to `task` and `agent_run`; roll every coordinator before the tools are used) (tables `agent_profile` and `agent_run`, `authz_audit.agent_run_id`, the `agent_run` quota kind, the `agent` task source); roll every coordinator before granting the tools, because an older one does not know the table or the source.
@@ -2852,7 +2905,7 @@ A tool is offered only when the user holds at least one `agent:<name>` whose pro
 
 **Observing runs.** `kubeclaw-admin agent-run list [--principal <name>] [--conversation <id>] [--status <s>] [--profile <p>]` and `agent-run get <id>` (grant `admin:agent_runs`). That grant exposes other users' task text, profile snapshots and result previews, as `admin:tasks` does; a result preview is at most 2000 characters and the full report is never stored: it is the text after the parent's redaction guards (no header) or a fixed core text, never the unguarded report, and the task text of a foreground run is stored only after the `on_tool_call` guards pass, and that of a background run when the run is admitted, after those guards. Every authorization audit row written for a call made inside a run (`tool:`, `capability:` and `guard:` rows) carries the run's id in `authz_audit.agent_run_id`, which is not a foreign key, so audit rows outlive their run. Nested gateway calls a capability makes under a run's delegation (and their refusals, approvals and attachment fetches) carry it too, because the delegation token has an `agent_run` claim. The run's own transcript is never stored. Erasing a user deletes the user's runs, and deleting a conversation deletes its runs.
 
-**Metrics.** Three process-wide counters exist: `kubeclaw_agent_runs_total{profile,mode,status}`, `kubeclaw_agent_run_seconds` (a `_sum` and a `_count`) and `kubeclaw_agent_tokens_total{direction}` (`input`, `output`). They have a text rendering in the coordinator (`turn::agent::run_metrics::render`), but no HTTP endpoint serves it yet, so an install cannot scrape them today. A background run stopped from outside by its watcher (`cancel_task`, its deadline, conversation deletion, the principal disabled) records the usage it had accumulated, on its row and in these metrics.
+**Metrics.** The `kubeclaw_agent_*` counters are served by the opt-in metrics listener; see "Metrics" above for the families, enabling the component and the scrape trust boundary. A background run stopped from outside by its watcher (`cancel_task`, its deadline, conversation deletion, the principal disabled) records the usage it had accumulated, on its row and in these metrics.
 
 **After a restart; run ONE coordinator replica.** Runs are not resumed. At startup the coordinator fails every run still `running` that was started before the process began (`coordinator_restarted`) and completes the matching background tasks failed with the same text, so the user hears of it as a task result; `pending` runs are kept and started by the first task tick. This assumes a single coordinator replica: with two, the second one's startup would fail the first one's live runs. A cancel on one replica reaches a run on another replica through the watcher's next poll (`poll_interval`), which re-reads the task row and the principal; there is no per-iteration database check. Both are the same single-replica limit as background Jobs (risks 111 and 203). The cutoff compares the process start time (the application's clock) with each run's database `started_at`; the skew between the two clocks is negligible on one host.
 

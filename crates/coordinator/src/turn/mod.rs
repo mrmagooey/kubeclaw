@@ -2642,9 +2642,16 @@ pub const MAX_COMPACTION_PASSES: u32 = 8;
 pub const OUTPUT_LIMIT_MARKER: &str = "\n\n[reply cut off: output limit reached]";
 /// The only `StreamEvent::End` stop reason that counts as a truncation (B5); a future provider maps its own reason onto it.
 pub const MAX_TOKENS_STOP_REASON: &str = "max_tokens";
-/// Truncated responses since process start (B6). No metrics registry exists; the reserved exposition name, if one is ever added, is
-/// `kubeclaw_turn_output_truncated_total`.
+/// Truncated responses since process start (B6). Exposed as `kubeclaw_turn_output_truncated_total` by `render_output_truncations`.
 pub static OUTPUT_LIMIT_TRUNCATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Prometheus text exposition of `OUTPUT_LIMIT_TRUNCATIONS` (counter, no labels).
+pub fn render_output_truncations() -> String {
+    format!(
+        "# HELP kubeclaw_turn_output_truncated_total Provider replies cut off at the output limit.\n# TYPE kubeclaw_turn_output_truncated_total counter\nkubeclaw_turn_output_truncated_total {}\n",
+        OUTPUT_LIMIT_TRUNCATIONS.load(std::sync::atomic::Ordering::Relaxed)
+    )
+}
 
 pub(crate) fn is_output_truncation(stop_reason: Option<&str>) -> bool {
     stop_reason == Some(MAX_TOKENS_STOP_REASON)

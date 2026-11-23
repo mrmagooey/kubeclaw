@@ -1538,6 +1538,7 @@ fn docs_install_covers_backends_policy_dynamic_egress_and_upgrade() {
             "admin:services",
             "deploy/components/service-policy",
             "deploy/components/secret-backend-kubernetes",
+            "deploy/components/metrics",
             "deploy/secret-namespaces",
             // dynamic egress
             "deploy/components/dynamic-egress",
@@ -1630,8 +1631,8 @@ fn docs_project_state_records_conversation_deletion_and_accepted_risks_264_to_27
         );
     }
     assert!(
-        !doc.lines().any(|l| l.starts_with("316. **")),
-        "unexpected risk 316: update this test when a risk is added deliberately (272-280 are pinned in docs_issues_51_90.rs, 281-287 in docs_deferred_adapter_issues.rs, 288-290 in crates/coordinator/tests/docs_device_identity.rs, 291-315 in docs_subagents.rs)"
+        !doc.lines().any(|l| l.starts_with("317. **")),
+        "unexpected risk 317: update this test when a risk is added deliberately (272-280 are pinned in docs_issues_51_90.rs, 281-287 in docs_deferred_adapter_issues.rs, 288-290 in crates/coordinator/tests/docs_device_identity.rs, 291-316 in docs_subagents.rs)"
     );
 }
 
@@ -1858,4 +1859,150 @@ fn docs_install_documents_the_9000_9001_label_rule_and_the_changelog_records_it(
         log[v010..].contains("kubeclaw.io/coordinator-client"),
         "CHANGELOG [0.1.0] must record the 9000/9001 label requirement"
     );
+}
+
+// ---- v2 metrics endpoint, Task 2: the opt-in metrics component (deploy/components/metrics) ----
+//
+// The component patches the coordinator Deployment, so it cannot render alone. Each test writes a throwaway overlay
+// under e2e/target (git-ignored) that composes it over the production overlay, with relative paths as kustomize requires.
+
+fn render_metrics_overlay(name: &str, components: &[&str]) -> String {
+    let dir = repo_root().join("e2e/target").join(format!("render-{name}-{}", std::process::id()));
+    let _cleanup = RemoveDir(dir.clone());
+    std::fs::create_dir_all(&dir).expect("fixture dir");
+    let mut k = String::from("resources:\n  - ../../../deploy/overlays/production\ncomponents:\n");
+    for c in components {
+        k.push_str(&format!("  - ../../../deploy/components/{c}\n"));
+    }
+    std::fs::write(dir.join("kustomization.yaml"), k).expect("write fixture");
+    kustomize(&format!("e2e/target/render-{name}-{}", std::process::id()))
+}
+
+/// Removes the throwaway render dir on drop, including when kustomize or an assertion panics.
+struct RemoveDir(std::path::PathBuf);
+impl Drop for RemoveDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn render_docs(rendered: &str) -> Vec<&str> {
+    rendered.split("\n---\n").collect()
+}
+
+fn doc_of<'a>(docs: &[&'a str], kind: &str, name: &str) -> Option<&'a str> {
+    docs.iter().copied().find(|d| {
+        d.contains(&format!("\nkind: {kind}\n")) && d.contains(&format!("\n  name: {name}\n"))
+    })
+}
+
+fn assert_metrics_policy_single_peer(rendered: &str) {
+    let docs = render_docs(rendered);
+    let np = doc_of(&docs, "NetworkPolicy", "coordinator-metrics-ingress")
+        .unwrap_or_else(|| panic!("coordinator-metrics-ingress missing: {rendered}"));
+    let v: policy_lines::Policy = policy_lines::parse(np);
+    assert_eq!(np.matches("- from:").count(), 1, "exactly one `- from:` in the policy: {np}");
+    assert_eq!(v.from_peers, 1, "exactly one from peer: {np}");
+    assert!(v.peer_has_both, "the one peer carries both selectors: {np}");
+    assert!(np.contains("app: coordinator"), "{np}");
+    assert!(np.contains("- Ingress") && !np.contains("- Egress"), "{np}");
+    assert_eq!(np.matches("port: 9004").count(), 1, "{np}");
+    assert!(np.contains("protocol: TCP"), "{np}");
+    assert_eq!(
+        np.matches("kubeclaw.io/metrics-scraper: \"true\"").count(),
+        2,
+        "namespace and pod selector labels: {np}"
+    );
+}
+
+/// Minimal line-based inspection of the rendered policy (kustomize emits 2-space, alphabetised YAML).
+mod policy_lines {
+    pub struct Policy {
+        pub from_peers: usize,
+        pub peer_has_both: bool,
+    }
+
+    pub fn parse(doc: &str) -> Policy {
+        let lines: Vec<&str> = doc.lines().collect();
+        let from_at = lines
+            .iter()
+            .position(|l| l.trim_end() == "  - from:")
+            .expect("ingress rule with `from`");
+        // Peers are the `    - ` items under `from`, until the rule's `    ports:` key.
+        let mut peers: Vec<Vec<&str>> = Vec::new();
+        for l in &lines[from_at + 1..] {
+            if l.starts_with("    ports:") || !l.starts_with("    ") {
+                break;
+            }
+            if l.starts_with("    - ") {
+                peers.push(vec![l]);
+            } else if let Some(p) = peers.last_mut() {
+                p.push(l);
+            }
+        }
+        let has = |p: &Vec<&str>, key: &str| {
+            let i = p.iter().position(|l| l.trim_start_matches(['-', ' ']) == key);
+            i.map(|i| {
+                p[i + 1..]
+                    .iter()
+                    .take(3)
+                    .any(|l| l.contains("kubeclaw.io/metrics-scraper: \"true\""))
+            })
+            .unwrap_or(false)
+        };
+        Policy {
+            from_peers: peers.len(),
+            peer_has_both: peers.len() == 1
+                && has(&peers[0], "namespaceSelector:")
+                && has(&peers[0], "podSelector:"),
+        }
+    }
+}
+
+#[test]
+fn base_alone_exposes_no_metrics_port() {
+    let rendered = kustomize("deploy/overlays/production");
+    assert!(!rendered.contains("9004"), "base must not mention 9004");
+    assert!(!rendered.contains("KUBECLAW_METRICS_BIND"), "{rendered}");
+    let docs = render_docs(&rendered);
+    assert!(doc_of(&docs, "NetworkPolicy", "coordinator-metrics-ingress").is_none());
+}
+
+#[test]
+fn metrics_component_adds_env_port_and_single_peer_policy() {
+    let rendered = render_metrics_overlay("metrics", &["metrics"]);
+    assert_metrics_policy_single_peer(&rendered);
+    let docs = render_docs(&rendered);
+    let dep = doc_of(&docs, "Deployment", "coordinator").expect("coordinator");
+    assert!(
+        dep.contains("- name: KUBECLAW_METRICS_BIND\n          value: 0.0.0.0:9004"),
+        "{dep}"
+    );
+    assert!(
+        dep.contains("- containerPort: 9004\n          name: metrics\n          protocol: TCP"),
+        "{dep}"
+    );
+    // The gateway policy is untouched and the existing ports remain.
+    let gw = doc_of(&docs, "NetworkPolicy", "coordinator-gateway-ingress").expect("gateway policy");
+    assert!(!gw.contains("9004"), "{gw}");
+    for p in ["9000", "9001", "9002", "9003"] {
+        assert!(dep.contains(&format!("containerPort: {p}")), "{p}: {dep}");
+    }
+    // Only the policy above and the coordinator mention 9004.
+    for d in docs.iter().filter(|d| d.contains("9004")) {
+        assert!(
+            d.contains("name: coordinator-metrics-ingress\n") || d.contains("\nkind: Deployment\n"),
+            "unexpected 9004 mention: {d}"
+        );
+    }
+}
+
+#[test]
+fn metrics_component_composes_with_single_namespace_without_touching_its_policy() {
+    let rendered = render_metrics_overlay("metrics-single-ns", &["metrics", "single-namespace"]);
+    assert_metrics_policy_single_peer(&rendered);
+    let docs = render_docs(&rendered);
+    assert!(!rendered.contains("\nkind: ClusterRole\n"), "single-namespace still applies");
+    let coord = doc_of(&docs, "NetworkPolicy", "coordinator-egress").expect("coordinator-egress");
+    assert!(!coord.contains("kubeclaw.io/capability-namespace"), "{coord}");
 }

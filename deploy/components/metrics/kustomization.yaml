@@ -1,0 +1,19 @@
+# Opt-in: exposes the coordinator's Prometheus /metrics listener (docs/specs/2026-11-23-v2-metrics-endpoint.md, M7).
+# NOT part of the base. Enable from an overlay:
+#
+#   components:
+#     - ../../components/metrics
+#
+# Sets KUBECLAW_METRICS_BIND=0.0.0.0:9004 and a `metrics` containerPort on the coordinator, and adds a SEPARATE
+# NetworkPolicy, coordinator-metrics-ingress (coordinator-gateway-ingress is not patched). Only pods labelled
+# `kubeclaw.io/metrics-scraper: "true"` in namespaces labelled the same way can reach 9004: the cross-namespace trust
+# boundary is that whoever can label pods in a labelled namespace can scrape (docs/INSTALL.md).
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - networkpolicy.yaml
+patches:
+  - path: coordinator-patch.yaml
+    target:
+      kind: Deployment
+      name: coordinator

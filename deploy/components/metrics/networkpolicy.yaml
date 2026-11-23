@@ -1,0 +1,23 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: coordinator-metrics-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app: coordinator
+  policyTypes:
+    - Ingress
+  ingress:
+    # ONE peer carrying both selectors (namespaceSelector AND podSelector). Two peers would be an OR, so a scraper label
+    # on any pod anywhere, or on any namespace, would open the port.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubeclaw.io/metrics-scraper: "true"
+          podSelector:
+            matchLabels:
+              kubeclaw.io/metrics-scraper: "true"
+      ports:
+        - protocol: TCP
+          port: 9004

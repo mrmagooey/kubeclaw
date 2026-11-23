@@ -84,3 +84,8 @@ reference/tool-workspace-read/* attachments
 reference/tcp-echo/* tcp_entries tunnel
 reference/fake-llm/* turn context findings attachments websocket capability_composition attachment_handles small_interface_items parallel_tool_calls subagents
 conformance/* capability capability_conformance hook_extensions task_complete_hook guard_hooks
+deploy/components/metrics/* metrics_endpoint install_render deploy_ops_render
+crates/coordinator/src/metrics.rs metrics_endpoint
+crates/coordinator/src/turn/agent/run_metrics.rs metrics_endpoint
+crates/coordinator/src/config.rs metrics_endpoint
+crates/coordinator/src/bin/kubeclaw-coordinator.rs metrics_endpoint
