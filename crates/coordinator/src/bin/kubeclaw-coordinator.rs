@@ -948,6 +948,15 @@ async fn run_server_inner(
     let gateway_listener = tokio::net::TcpListener::bind(gateway_bind)
         .await
         .with_context(|| format!("binding workload gateway listener on {gateway_bind}"))?;
+    // Opt-in (`KUBECLAW_METRICS_BIND`), bound inline for the same reason: a configured listener that cannot bind is fatal.
+    let metrics_listener = match config.metrics_bind {
+        Some(bind) => Some(
+            tokio::net::TcpListener::bind(bind)
+                .await
+                .with_context(|| "binding metrics listener")?,
+        ),
+        None => None,
+    };
     // Graceful shutdown (handler installed in `run_server`): stop accepting on
     // every listener and let in-flight HTTP exchanges finish, bounded by
     // `DRAIN_DEADLINE` (see the end of this function). gRPC sessions and
@@ -977,6 +986,23 @@ async fn run_server_inner(
         shutdown.clone(),
         |code| std::process::exit(code),
     ));
+
+    if let Some(listener) = metrics_listener {
+        let s = shutdown.clone();
+        tokio::spawn(async move {
+            tracing::info!(bind = ?listener.local_addr().ok(), "metrics listening");
+            if let Err(e) = kubeclaw_coordinator::net::serve_with_header_timeout(
+                listener,
+                kubeclaw_coordinator::metrics::router(),
+                HEADER_READ_TIMEOUT,
+                s,
+            )
+            .await
+            {
+                tracing::error!(error = %e, "metrics listener exited");
+            }
+        });
+    }
 
     // (W2, review follow-up) Cloned before the move into `service` below --
     // the admin surface needs the SAME registry the gRPC service uses, so
@@ -2714,6 +2740,30 @@ mod tests {
         assert_eq!(main_src.matches("LiveTurns::default()").count(), 1, "one live-turn set is created");
         assert!(main_src[deps..launcher].contains("live_turns: live_turns.clone(),"), "deps get the shared set");
         assert!(main_src[launcher..set].contains("            live_turns.clone(),\n"), "the gateway state gets the same set");
+    }
+
+    /// The opt-in metrics listener is bound inline (a failure aborts startup), only when configured, and served with the
+    /// shutdown handle through the header-timeout server and the metrics router.
+    #[test]
+    fn main_binds_the_metrics_listener_inline_only_when_configured_and_serves_it_with_shutdown() {
+        let src = include_str!("kubeclaw-coordinator.rs");
+        let main_src = &src[..src.find("#[cfg(test)]").expect("test module")];
+        let at = |needle: &str| main_src.find(needle).unwrap_or_else(|| panic!("main lost: {needle}"));
+        let gw_bind = at("binding workload gateway listener");
+        let m_match = at("match config.metrics_bind {");
+        let m_ctx = at(".with_context(|| \"binding metrics listener\")?");
+        let m_serve = at("kubeclaw_coordinator::metrics::router()");
+        let gw_serve = at("serve_gateway(gateway_listener,");
+        assert!(gw_bind < m_match && m_match < m_ctx && m_ctx < m_serve, "order: bind with context, then serve");
+        assert!(m_ctx < gw_serve, "bound before anything serves");
+        assert!(main_src[m_match..m_ctx].contains("Some(bind)"), "bound only when configured");
+        assert!(main_src[m_ctx..m_ctx + 200].contains("None => None"), "no listener when unset");
+        assert_eq!(main_src.matches("metrics::router()").count(), 1);
+        let call = &main_src[m_serve..m_serve + 200];
+        assert!(call.contains("HEADER_READ_TIMEOUT") && call.contains("s,"), "{call}");
+        assert!(main_src[m_serve - 200..m_serve].contains("net::serve_with_header_timeout("), "header-timeout server");
+        assert!(main_src[m_match..m_serve + 300].contains("shutdown.clone()"), "shutdown handle");
+        assert!(!main_src.contains("serve_maybe_tls(\n                listener,\n                kubeclaw_coordinator::metrics"), "plain HTTP");
     }
 
     /// Lesson of "workspace tests mask startup panics": the health handle must be loaded before the first listener, shared

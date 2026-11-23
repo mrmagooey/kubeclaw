@@ -29,6 +29,8 @@ pub struct CoordinatorConfig {
     /// which is `admin_bind`. Reachable by workloads only through the
     /// broker's `kubeclaw-gateway` passthrough route.
     pub gateway_bind: SocketAddr,
+    /// `KUBECLAW_METRICS_BIND`: when set, an opt-in plain-HTTP `GET /metrics` listener (unset or empty = none).
+    pub metrics_bind: Option<SocketAddr>,
     /// Workload gateway limits and model allow-list (spec §4.4).
     pub gateway: crate::gateway::GatewayConfig,
     /// `KUBECLAW_JOB_RUNNER`: `kubernetes` (default) spawns tool Jobs; `none` builds no Kubernetes client and refuses
@@ -211,6 +213,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("blob_bind", &self.blob_bind)
             .field("admin_bind", &self.admin_bind)
             .field("gateway_bind", &self.gateway_bind)
+            .field("metrics_bind", &self.metrics_bind)
             .field("gateway", &self.gateway)
             .field("job_runner", &self.job_runner)
             .field("namespace", &self.namespace)
@@ -400,6 +403,13 @@ impl CoordinatorConfig {
             .unwrap_or_else(|_| "0.0.0.0:9003".to_string())
             .parse()
             .map_err(|e| anyhow::anyhow!("KUBECLAW_GATEWAY_BIND must be a socket address: {e}"))?;
+        let metrics_bind = match std::env::var("KUBECLAW_METRICS_BIND") {
+            Ok(v) if !v.is_empty() => Some(
+                v.parse()
+                    .map_err(|e| anyhow::anyhow!("KUBECLAW_METRICS_BIND must be a socket address: {e}"))?,
+            ),
+            _ => None,
+        };
         let gateway = crate::gateway::GatewayConfig::from_env()?;
         let job_runner =
             JobRunnerKind::parse(std::env::var("KUBECLAW_JOB_RUNNER").ok().as_deref())?;
@@ -479,6 +489,7 @@ impl CoordinatorConfig {
             blob_bind,
             admin_bind,
             gateway_bind,
+            metrics_bind,
             gateway,
             job_runner,
             namespace,
@@ -968,6 +979,7 @@ mod tests {
         "KUBECLAW_BLOB_BIND",
         "KUBECLAW_ADMIN_BIND",
         "KUBECLAW_GATEWAY_BIND",
+        "KUBECLAW_METRICS_BIND",
         "KUBECLAW_GATEWAY_ALLOWED_MODELS",
         "KUBECLAW_GATEWAY_MAX_TOKENS_CAP",
         "KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN",
@@ -1018,6 +1030,30 @@ mod tests {
     /// defect in `from_env`. Every test below takes this lock for its
     /// entire body before touching an env var.
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn from_env_parses_the_metrics_bind() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_all();
+        std::env::set_var("KUBECLAW_DATABASE_URL", "postgres://u:p@postgres:5432/k");
+        std::env::set_var("KUBECLAW_NAMESPACE", "ns");
+        std::env::set_var("KUBECLAW_CATALOG_PATH", "/c.json");
+        std::env::set_var("KUBECLAW_KEYRING_PATH", "/k.json");
+        std::env::set_var("KUBECLAW_BROKER_ANTHROPIC_BASE_URL", "http://b/anthropic");
+        std::env::set_var("KUBECLAW_RESTRICTED_DNS_IP", "10.0.0.1");
+        std::env::set_var("KUBECLAW_WORKSPACE_INIT_IMAGE", "img");
+        assert_eq!(CoordinatorConfig::from_env().unwrap().metrics_bind, None);
+        std::env::set_var("KUBECLAW_METRICS_BIND", "");
+        assert_eq!(CoordinatorConfig::from_env().unwrap().metrics_bind, None);
+        std::env::set_var("KUBECLAW_METRICS_BIND", "0.0.0.0:9004");
+        assert_eq!(CoordinatorConfig::from_env().unwrap().metrics_bind, Some("0.0.0.0:9004".parse().unwrap()));
+        std::env::set_var("KUBECLAW_METRICS_BIND", "[::]:9004");
+        assert_eq!(CoordinatorConfig::from_env().unwrap().metrics_bind, Some("[::]:9004".parse().unwrap()));
+        std::env::set_var("KUBECLAW_METRICS_BIND", "not-an-address");
+        let err = CoordinatorConfig::from_env().unwrap_err().to_string();
+        assert!(err.contains("KUBECLAW_METRICS_BIND"), "{err}");
+        clear_all();
+    }
 
     #[test]
     fn from_env_defaults_the_gateway_bind_to_9003_not_the_admin_port() {
@@ -1223,6 +1259,7 @@ mod tests {
             blob_bind: "0.0.0.0:9001".parse().unwrap(),
             admin_bind: "0.0.0.0:9002".parse().unwrap(),
             gateway_bind: "0.0.0.0:9003".parse().unwrap(),
+            metrics_bind: None,
             gateway: crate::gateway::GatewayConfig::from_lookup(|_| None).unwrap(),
             job_runner: JobRunnerKind::Kubernetes,
             namespace: "kubeclaw-e2e-namespace-marker".to_string(),

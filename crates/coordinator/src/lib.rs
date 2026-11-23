@@ -19,6 +19,7 @@ pub mod ids;
 pub mod jobs;
 pub mod lifecycle;
 pub mod llm;
+pub mod metrics;
 pub mod net;
 pub mod principal_claims;
 pub mod quota;
