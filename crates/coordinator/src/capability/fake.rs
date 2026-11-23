@@ -31,6 +31,8 @@ pub struct FakeCapability {
     notice_prefixes: HashMap<(String, String), String>,
     /// When set, the notice above is added only for these `tool_use_id`s.
     notice_only_for: Option<std::collections::HashSet<String>>,
+    /// When set, the meta of an `endpoint_answers` entry (a guard verdict) is returned only for calls with these `tool_use_id`s.
+    verdict_only_for: Option<std::collections::HashSet<String>>,
     args: Mutex<Vec<(String, serde_json::Value)>>,
     /// Every call this fake saw: ((endpoint, token, tool), delegation),
     /// recorded as ONE tuple under ONE lock so a call and the delegation it
@@ -64,6 +66,7 @@ impl FakeCapability {
             opens: HashMap::new(),
             notice_prefixes: HashMap::new(),
             notice_only_for: None,
+            verdict_only_for: None,
             args: Mutex::new(Vec::new()),
             records: Mutex::new(Vec::new()),
             ctxs: Mutex::new(Vec::new()),
@@ -92,6 +95,7 @@ impl FakeCapability {
             opens: HashMap::new(),
             notice_prefixes: HashMap::new(),
             notice_only_for: None,
+            verdict_only_for: None,
             args: Mutex::new(Vec::new()),
             records: Mutex::new(Vec::new()),
             ctxs: Mutex::new(Vec::new()),
@@ -218,6 +222,13 @@ impl FakeCapability {
     /// Restricts `with_notice_per_tool_use` to calls with these `tool_use_id`s (other calls answer without a notice).
     pub fn with_notice_only_for(mut self, ids: &[&str]) -> Self {
         self.notice_only_for = Some(ids.iter().map(|s| s.to_string()).collect());
+        self
+    }
+
+    /// Restricts the meta that `with_endpoint_answer` attaches to a tool's result to calls with these `tool_use_id`s; other calls of that tool
+    /// get no meta (so no verdict). It does not touch notice prefixes (`with_notice_only_for`) or metas set another way.
+    pub fn with_verdict_only_for(mut self, ids: &[&str]) -> Self {
+        self.verdict_only_for = Some(ids.iter().map(|s| s.to_string()).collect());
         self
     }
 
@@ -413,7 +424,10 @@ impl CapabilityClient for FakeCapability {
                     }
                 }
                 None => match self.endpoint_answers.get(&(endpoint.to_string(), tool.to_string())) {
-                    Some((_, m)) => m.clone(),
+                    Some((_, m)) => match &self.verdict_only_for {
+                        Some(only) if !only.contains(call.tool_use_id.as_deref().unwrap_or_default()) => None,
+                        _ => m.clone(),
+                    },
                     None => self.metas.get(tool).cloned(),
                 },
             },

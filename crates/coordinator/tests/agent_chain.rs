@@ -92,7 +92,7 @@ async fn world(script: Vec<Vec<StreamEvent>>, limits: AgentRunLimits) -> W {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let t = task_world(&pool, json!({"tasks": true}), true).await;
     insert_background_tool(&pool, "slow", 3600, json!({})).await;
-    for r in ["tool:slow", "tool:kubeclaw/start_agent", "tool:kubeclaw/run_agent", "agent:general"] {
+    for r in ["tool:slow", "tool:kubeclaw/start_agent", "tool:kubeclaw/run_agent", "tool:kubeclaw/read_attachment", "agent:general"] {
         grant_both(&pool, &t.principal, CHAN, r).await;
     }
     let model = Arc::new(Model { parent: FakeLlm::scripted(script) });
@@ -352,4 +352,111 @@ fn execute_registers_the_run_with_run_live_depth() {
     }
     let call = &src[at..end.expect("the register call is closed")];
     assert!(call.contains("run_live_depth("), "the run registers with its row's depth: {call}");
+}
+
+/// Stores `sha` as an attachment of the conversation `conv_ref` on `CHAN` (blob row plus a user message that carries it).
+async fn attach_to(pool: &PgPool, conv_ref: &str, c: char, name: &str) -> String {
+    attach_sha(pool, conv_ref, &c.to_string().repeat(64), name).await;
+    handle_of(c)
+}
+
+async fn attach_sha(pool: &PgPool, conv_ref: &str, sha: &str, name: &str) {
+    let sha = sha.to_string();
+    kubeclaw_store::attachment::insert_blob(pool, CHAN, &sha, "application/pdf", 3, b"pdf").await.unwrap();
+    let conv = kubeclaw_store::conversation::load_or_create_conversation(pool, CHAN, conv_ref).await.unwrap();
+    kubeclaw_store::conversation::append_user_message_with_attachments(
+        pool,
+        conv,
+        &json!([{"type": "kubeclaw_attachment", "sha256": sha, "mime": "application/pdf", "size": 3, "name": name}]),
+        CHAN,
+        &[sha.clone()],
+        None,
+    )
+    .await
+    .unwrap();
+}
+
+fn agent_call_with<'a>(id: &'a str, tool: &'static str, handles: &[&str]) -> (&'a str, &'static str, Value) {
+    (id, tool, json!({"profile": "general", "task": "go", "attachments": handles}))
+}
+
+fn handle_of(c: char) -> String {
+    format!("att_{}", c.to_string().repeat(12))
+}
+
+#[tokio::test]
+async fn foreign_or_unknown_handle_is_refused_alike_and_spends_nothing() {
+    // One agent per turn and one agent_run token: a refusal that spent either would make the accepted call (r3) fail.
+    let (foreign, unknown, own) = (handle_of('b'), handle_of('c'), handle_of('a'));
+    let script = vec![
+        calls(&[
+            agent_call_with("r1", RUN, &[&foreign]),
+            agent_call_with("r2", RUN, &[&unknown]),
+            agent_call_with("r3", RUN, &[&own]),
+        ]),
+        text_turn("ok"),
+    ];
+    let w = world(script, AgentRunLimits { max_per_turn: 1, ..AgentRunLimits::default() }).await;
+    assert_eq!(attach_to(&w.pool, "room-b", 'b', "secret.pdf").await, foreign); // conversation B
+    assert_eq!(attach_to(&w.pool, CONV, 'a', "mine\u{7}.pdf").await, own); // conversation A, the turn's
+    sqlx::query(
+        "INSERT INTO quota_bucket (principal, channel_instance_id, kind, tokens, capacity, refill_per_second, updated_at) \
+         VALUES ($1, NULL, 'agent_run', 1, 1, 0, now())",
+    )
+    .bind(w.principal.0)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    inbound(&w).await;
+
+    assert_eq!(parent_saw(&w, "r1"), "attachment not available", "another conversation's handle");
+    assert_eq!(parent_saw(&w, "r2"), parent_saw(&w, "r1"), "an unknown handle gets the identical text");
+    assert!(!parent_saw(&w, "r1").contains(&foreign) && !parent_saw(&w, "r2").contains(&unknown), "the handle is not echoed");
+    let r3 = parent_saw(&w, "r3");
+    assert!(r3.contains("REPORT"), "the slot and the token were still there: {r3}");
+
+    // Only the accepted call made a row, and it stored the summary of A's own attachment.
+    let rows: Vec<serde_json::Value> = sqlx::query_scalar("SELECT attachments FROM agent_run ORDER BY created_at").fetch_all(&w.pool).await.unwrap();
+    assert_eq!(rows.len(), 1, "refused calls open no run");
+    assert_eq!(
+        rows[0],
+        json!([{"handle": own, "sha256": "a".repeat(64), "mime": "application/pdf", "size": 3, "name": "mine.pdf"}])
+    );
+}
+
+#[tokio::test]
+async fn a_background_start_stores_its_attachments_too() {
+    let own = handle_of('a');
+    let w = world(vec![calls(&[agent_call_with("s1", START, &[&own])]), text_turn("ok")], limits(3)).await;
+    attach_to(&w.pool, CONV, 'a', "mine.pdf").await;
+    inbound(&w).await;
+    let stored: Vec<serde_json::Value> = sqlx::query_scalar("SELECT attachments FROM agent_run WHERE mode = 'background'").fetch_all(&w.pool).await.unwrap();
+    assert_eq!(stored.len(), 1, "{}", parent_saw(&w, "s1"));
+    assert_eq!(stored[0][0]["handle"], own);
+}
+
+#[tokio::test]
+async fn an_ambiguous_prefix_is_refused_with_the_same_text_and_spends_nothing() {
+    let handle = handle_of('a');
+    let w = world(vec![calls(&[agent_call_with("r1", RUN, &[&handle])]), text_turn("ok")], limits(3)).await;
+    // Two blobs whose sha256 share the first 12 hex digits.
+    attach_sha(&w.pool, CONV, &format!("{}{}", "a".repeat(12), "0".repeat(52)), "one.pdf").await;
+    attach_sha(&w.pool, CONV, &format!("{}{}", "a".repeat(12), "1".repeat(52)), "two.pdf").await;
+    inbound(&w).await;
+    assert_eq!(parent_saw(&w, "r1"), "attachment not available");
+    let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_run").fetch_one(&w.pool).await.unwrap();
+    assert_eq!(runs, 0, "no run row");
+}
+
+#[tokio::test]
+async fn start_agent_with_a_foreign_handle_is_refused_and_spends_nothing() {
+    let foreign = handle_of('b');
+    let w = world(vec![calls(&[agent_call_with("s1", START, &[&foreign])]), text_turn("ok")], limits(3)).await;
+    attach_to(&w.pool, "room-b", 'b', "secret.pdf").await;
+    inbound(&w).await;
+    assert_eq!(parent_saw(&w, "s1"), "attachment not available");
+    let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_run").fetch_one(&w.pool).await.unwrap();
+    assert_eq!(runs, 0, "no agent_run row");
+    let tasks: i64 = sqlx::query_scalar("SELECT count(*) FROM task WHERE source = 'agent'").fetch_one(&w.pool).await.unwrap();
+    assert_eq!(tasks, 0, "no task row");
 }

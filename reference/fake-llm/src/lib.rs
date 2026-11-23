@@ -49,6 +49,10 @@
 //! - A `system` starting `kubeclaw-subagent-v1` is a subagent run: it is scripted from its user messages with this same grammar, so
 //!   the run's `task` text (its first user message) is the script (`CALL_TOOL:...`); only the final-report user line
 //!   (`kubeclaw-subagent-v1: context limit reached; ...`) is answered with plain text `subagent report: <task>`.
+//! - `RUN_CALL_TOOL_COUNT_IMAGES:<name>:<json args>` -- in a subagent run only: the first request is a `tool_use` for `<name>`; after its
+//!   result the run's final text is `run images: <n>; tool result: <text>`, `<n>` being the `image` blocks anywhere in the run's request
+//!   (so an attachment passed to the run is observable; docs/specs/2026-11-23-v2-subagent-attachments.md).
+//!   It counts top-level `image` blocks of message content only (not images nested inside a `tool_result`'s content).
 //! - `CHAIN_START_AGENT:<profile>` -- in a delivered background-task result (a tool result starting `[background task `), the reply is a
 //!   `kubeclaw/start_agent` call for `<profile>` whose task is again `CHAIN_START_AGENT:<profile>`, so each follow-up turn starts the next
 //!   run (docs/specs/2026-11-23-v2-subagent-hardening.md D1). A run whose task is that text answers `echo: <task>`, which carries the
@@ -140,6 +144,7 @@ pub struct MessagesRequest {
 }
 
 const SUMMARIZE_SYSTEM_PREFIX: &str = "kubeclaw-summarize-v1";
+const RUN_COUNT_IMAGES_PREFIX: &str = "RUN_CALL_TOOL_COUNT_IMAGES:";
 const SUBAGENT_SYSTEM_PREFIX: &str = "kubeclaw-subagent-v1";
 const PAD_TOKENS_DIRECTIVE: &str = "PAD_TOKENS:";
 const DELAY_MS_DIRECTIVE: &str = "DELAY_MS:";
@@ -652,6 +657,21 @@ pub fn decide_reply(
         if last.is_some_and(|t| t.starts_with(SUBAGENT_SYSTEM_PREFIX)) {
             let task = messages.first().map(|m| extract_text(&m.content)).unwrap_or_default();
             return Ok(ScriptedReply::Text(format!("subagent report: {task}")));
+        }
+    }
+    if system.is_some_and(|s| s.starts_with(SUBAGENT_SYSTEM_PREFIX)) {
+        let task = messages.first().map(|m| extract_text(&m.content)).unwrap_or_default();
+        if let Some(rest) = task.strip_prefix(RUN_COUNT_IMAGES_PREFIX) {
+            if last_message_has_tool_result(messages) {
+                let n: usize = messages
+                    .iter()
+                    .map(|m| blocks_of(&m.content).iter().filter(|b| b.get("type").and_then(Value::as_str) == Some("image")).count())
+                    .sum();
+                return Ok(ScriptedReply::Text(format!("run images: {n}; tool result: {}", first_tool_result_text(messages))));
+            }
+            let (name, args) = rest.split_once(':').ok_or_else(|| format!("malformed {RUN_COUNT_IMAGES_PREFIX} directive: {rest:?}"))?;
+            let input: Value = serde_json::from_str(args).map_err(|e| format!("{RUN_COUNT_IMAGES_PREFIX} arguments are not valid JSON: {e}"))?;
+            return Ok(ScriptedReply::ToolUse { id: "toolu_fake_01".to_string(), name: name.to_string(), input });
         }
     }
     if messages
@@ -1875,6 +1895,21 @@ mod tests {
         // are off. Must saturate at u32::MAX instead.
         let m = vec![wm("user", json!(format!("PAD_TOKENS:{}", u32::MAX)))];
         assert_eq!(reported_input_tokens(&m), u32::MAX);
+    }
+
+    #[test]
+    fn a_run_count_images_directive_calls_the_tool_then_reports_the_images_it_was_given() {
+        let sys = Some("kubeclaw-subagent-v1: x");
+        let user = json!([
+                {"type": "text", "text": "RUN_CALL_TOOL_COUNT_IMAGES:echo__rich:{\"kind\":\"user_png\"}"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+            ]);
+        let first = vec![wm("user", user.clone())];
+        assert!(matches!(decide_reply(sys, &first), Ok(ScriptedReply::ToolUse { ref name, .. }) if name == "echo__rich"));
+        let mut second = vec![wm("user", user)];
+        second.push(wm("assistant", json!([{"type": "tool_use", "id": "t", "name": "echo__rich", "input": {}}])));
+        second.push(wm("user", json!([{"type": "tool_result", "tool_use_id": "t", "content": "ok"}])));
+        assert_eq!(decide_reply(sys, &second).unwrap(), ScriptedReply::Text("run images: 1; tool result: ok".to_string()));
     }
 
     #[test]

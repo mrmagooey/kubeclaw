@@ -160,7 +160,7 @@ fn changelog_state_gaps_and_spec() {
     assert!(!changelog.contains("subagents are not wired yet"), "stale 'not wired' text");
     assert_mentions("scenario-gaps.md", &read_norm("docs/scenario-gaps.md"), &["Supported (`kubeclaw/run_agent`, `kubeclaw/start_agent`)"]);
     let state = read_norm("docs/PROJECT-STATE.md");
-    for n in 291..=307 {
+    for n in 291..=311 {
         assert!(state.contains(&format!("{n}. **")), "PROJECT-STATE risk {n}");
     }
     assert_mentions(
@@ -176,4 +176,52 @@ fn changelog_state_gaps_and_spec() {
         ],
     );
     assert_mentions("the spec", &read_norm("docs/specs/2026-11-21-v2-subagents.md"), &["Implementation note (R11)"]);
+}
+
+#[test]
+fn subagent_attachments_are_documented() {
+    assert_mentions(
+        AUTHOR,
+        &read_norm(AUTHOR),
+        &[
+            "### Attachments and files",
+            "`attachment not available`",
+            "`agent_run.attachments`",
+            "(no longer available)",
+            "`the subagent's attachments could not be loaded`",
+            "[attachment withheld: type or size not allowed]",
+            "[files not delivered: result too large]",
+            "[N file(s) not forwarded: the run did not complete]",
+            "10 items / 10 MiB",
+            "Risks 308-311",
+        ],
+    );
+    assert_mentions("tool-author-guide.md", &read_norm("docs/tool-author-guide.md"), &["Attachments and files"]);
+    assert_mentions(ADMIN, &read_norm(ADMIN), &["`attachments` (the files the parent passed:", "`attachments`, an array of `{name, mime, size}`"]);
+    assert_mentions(
+        INSTALL,
+        &read_norm(INSTALL),
+        &[
+            "`0074_agent_attachments.sql`",
+            "**Attachments and files.**",
+            "any member's attachment can be passed to a run (risk 308)",
+            "go to the same provider as the parent turn's",
+            "is not passed to a run",
+            "base64 in the task's `result_content`",
+            "(risk 309)",
+        ],
+    );
+    assert_mentions("CHANGELOG.md", &read_norm("CHANGELOG.md"), &["- Subagent attachments (", "`0074_agent_attachments.sql`"]);
+    let state = read_norm("docs/PROJECT-STATE.md");
+    assert_mentions(
+        "PROJECT-STATE.md",
+        &state,
+        &[
+            "308. **A capability inside a run can fetch any attachment handle of the parent conversation.**",
+            "309. **A background run's files sit in `task.result_content` until delivery.**",
+            "310. **The parent's `on_tool_result` guard does not see forwarded file bytes.**",
+        ],
+    );
+    assert!(!read_norm(INSTALL).contains("no attachments in or out"), "the attachments limit was resolved");
+    assert!(!state.contains("no attachments in or out"), "the attachments limit was resolved");
 }

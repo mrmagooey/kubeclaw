@@ -169,6 +169,17 @@ impl TurnRichState {
         self.delivery_bytes = self.deliveries.iter().map(|d| d.bytes.len()).sum();
         true
     }
+    /// A5: hands over the buffered deliveries (a run's, at its end), leaving the state without them.
+    pub(crate) fn take_deliveries(&mut self) -> Vec<OutboundBlob> {
+        self.delivery_bytes = 0;
+        std::mem::take(&mut self.deliveries)
+    }
+    /// A6: offers one forwarded file (no name travels) to this turn's cap; `false` = dropped by the cap. A repeat of bytes already queued
+    /// is `true` and queues nothing, exactly as for a tool's own result.
+    pub(crate) fn offer_delivery(&mut self, mime: &str, bytes: &[u8]) -> bool {
+        self.name_hint = None;
+        self.add_delivery(mime, bytes)
+    }
     pub fn into_parts(self) -> (Vec<OutboundBlob>, Vec<ConsultedLink>, Vec<AttachmentRef>) {
         (self.deliveries, self.links, self.bound)
     }
@@ -281,15 +292,34 @@ impl TurnRichState {
         }
     }
 
+    /// Charges `bytes` of one image or native document to the per-turn model-media counter (10 items / 10 MiB). `false` = over budget;
+    /// nothing is charged. A subagent run charges its passed attachments here before any inner tool image, so the two share ONE counter.
+    pub(crate) fn reserve_model_media(&mut self, bytes: usize) -> bool {
+        if self.model_media_fits(bytes) {
+            self.model_image_count += 1;
+            self.model_image_bytes += bytes;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Refunds a `reserve_model_media(bytes)` whose bytes were never loaded.
+    pub(crate) fn release_model_media(&mut self, bytes: usize) {
+        self.model_image_count = self.model_image_count.saturating_sub(1);
+        self.model_image_bytes = self.model_image_bytes.saturating_sub(bytes);
+    }
+
+    /// Whether `reserve_model_media(bytes)` would succeed now.
+    pub(crate) fn model_media_fits(&self, bytes: usize) -> bool {
+        self.model_image_count < MAX_TURN_MODEL_IMAGES && self.model_image_bytes.saturating_add(bytes) <= MAX_TURN_MODEL_IMAGE_BYTES
+    }
+
     /// `false` = over the R6 budget; the caller still shows the placeholder.
     fn add_model_image(&mut self, tool_use_id: &str, mime: &str, bytes: &[u8]) -> bool {
-        if self.model_image_count >= MAX_TURN_MODEL_IMAGES
-            || self.model_image_bytes + bytes.len() > MAX_TURN_MODEL_IMAGE_BYTES
-        {
+        if !self.reserve_model_media(bytes.len()) {
             return false;
         }
-        self.model_image_count += 1;
-        self.model_image_bytes += bytes.len();
         self.model_images
             .entry(tool_use_id.to_string())
             .or_default()
@@ -675,7 +705,10 @@ fn resource_block_inner(block: &Value, cx: &Cx<'_>, state: &mut TurnRichState) -
         .get("uri")
         .and_then(Value::as_str)
         .map(|u| u.split(['?', '#']).next().unwrap_or(u))
-        .and_then(sanitise_attachment_name);
+        // Percent-decoded AFTER the query/fragment split (so an encoded `?` or `#` stays in the name) and BEFORE sanitising (so a decoded
+        // `/`, `\\` or control character is still stripped or basenamed).
+        .map(|u| percent_encoding::percent_decode_str(u).decode_utf8_lossy().into_owned())
+        .and_then(|u| sanitise_attachment_name(&u));
     let aud = audience_of(block);
     let mime = res.get("mimeType").and_then(Value::as_str);
     if let Some(blob) = res.get("blob").and_then(Value::as_str) {
@@ -925,6 +958,12 @@ mod tests {
             "a",
         )]));
         assert_eq!(s.deliveries()[0].name.as_deref(), Some("report.pdf"));
+    }
+
+    #[test]
+    fn a_percent_encoded_name_is_decoded_after_the_query_cut() {
+        let (_n, s) = norm(&res(vec![named_pdf("file:///a%3Fb%23c%25d%20e.pdf", "p")]));
+        assert_eq!(s.deliveries()[0].name.as_deref(), Some("a?b#c%d e.pdf"));
     }
 
     #[test]

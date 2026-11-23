@@ -172,6 +172,7 @@ struct W {
     deps: Arc<TurnDeps>,
     router: Arc<Router>,
     cap: Arc<FakeCapability>,
+    sink: Arc<RecordingSink>,
     principal: PrincipalId,
 }
 
@@ -190,13 +191,14 @@ async fn world_full(router: Router, jobs: FakeJobRunner, cap: FakeCapability, to
     let router = Arc::new(router);
     let jobs = Arc::new(jobs);
     let cap = Arc::new(cap);
-    let mut deps = rich_deps(pool.clone(), router.clone(), cap.clone(), Arc::new(RecordingSink::default()));
+    let sink = Arc::new(RecordingSink::default());
+    let mut deps = rich_deps(pool.clone(), router.clone(), cap.clone(), sink.clone());
     deps.jobs = jobs.clone();
     deps.background = Arc::new(BackgroundJobs::new(BackgroundConfig { poll_interval: POLL, ..Default::default() }));
     if let Some(limits) = limits {
         deps.turn_control = Arc::new(TurnControl::new(Duration::from_secs(60)).with_agent_run_limits(limits));
     }
-    W { pool, _g: g, deps: Arc::new(deps), router, cap, principal }
+    W { pool, _g: g, deps: Arc::new(deps), router, cap, sink, principal }
 }
 
 async fn world(router: Router) -> W {
@@ -841,6 +843,7 @@ async fn restart_fails_running_runs_and_keeps_pending() {
             &w.pool,
             &kubeclaw_store::agent_run::NewRun {
                 chain_depth: 0,
+                attachments: vec![],
                 id: Some(id),
                 profile: "general".into(),
                 mode: mode.into(),
@@ -868,6 +871,7 @@ async fn restart_fails_running_runs_and_keeps_pending() {
         &w.pool,
         &kubeclaw_store::agent_run::NewRun {
             chain_depth: 0,
+            attachments: vec![],
             id: Some(own),
             profile: "general".into(),
             mode: "foreground".into(),
@@ -894,6 +898,7 @@ async fn restart_fails_running_runs_and_keeps_pending() {
         &w.pool,
         &kubeclaw_store::agent_run::NewRun {
             chain_depth: 0,
+            attachments: vec![],
             id: Some(dead),
             profile: "general".into(),
             mode: "background".into(),
@@ -934,6 +939,7 @@ async fn restart_fails_running_runs_and_keeps_pending() {
         &w.pool,
         &kubeclaw_store::agent_run::NewRun {
             chain_depth: 0,
+            attachments: vec![],
             id: Some(live),
             profile: "general".into(),
             mode: "foreground".into(),
@@ -992,6 +998,7 @@ async fn a_failed_task_completion_at_startup_is_recovered_by_the_next_pass() {
         &w.pool,
         &kubeclaw_store::agent_run::NewRun {
             chain_depth: 0,
+            attachments: vec![],
             id: Some(run),
             profile: "general".into(),
             mode: "background".into(),
@@ -1114,4 +1121,95 @@ async fn background_runs_do_not_share_an_inner_semaphore() {
     assert_eq!(total.peak(), 4, "both runs executed two inner calls at once: each has its own permits");
     assert_eq!(per_a.peak(), 2, "run A alone: at most C, and it did overlap");
     assert_eq!(per_b.peak(), 2, "run B alone: at most C, and it did overlap");
+}
+
+// ------------------------------------------------------------------------------------------------ A5/A6: files from a background run
+
+/// A PNG-magic blob of exactly `len` bytes.
+fn png_len(len: usize, seed: u8) -> Vec<u8> {
+    let mut v = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    v.resize(len, seed);
+    v
+}
+
+/// A tool result with one user-audience image per `(len, seed)`.
+fn user_images(files: &[(usize, u8)]) -> JobResult {
+    use base64::Engine;
+    let mut content = vec![json!({"type": "text", "text": "made"})];
+    for (len, seed) in files {
+        let data = base64::engine::general_purpose::STANDARD.encode(png_len(*len, *seed));
+        content.push(json!({"type": "image", "data": data, "mimeType": "image/png", "annotations": {"audience": ["user"]}}));
+    }
+    JobResult::Ok(json!({"content": content, "isError": false}))
+}
+
+fn placeholder(len: usize) -> String {
+    format!("[user-facing attachment: image/png, {len} bytes]")
+}
+
+/// The sizes of the files the user received at the end of the last turn (the follow-up), in order.
+fn delivered(w: &W) -> Vec<u64> {
+    w.sink.last_end().rich.attachments.iter().map(|a| a.size).collect()
+}
+
+/// Starts a background run that ends as the router scripts it, with the inner tools `gen` (one user-facing file, or `files`) and
+/// `http_get`, runs it, and delivers the follow-up turn. With `deny`, a mandatory result guard withholds the FOLLOW-UP's tool result (only
+/// that call id carries the verdict, so the run's own inner calls are untouched). Returns the world and the text the follow-up model saw.
+async fn file_world(run_script: Vec<Vec<StreamEvent>>, files: &[(usize, u8)], deny: bool, max_iterations: Option<i32>) -> (W, String) {
+    let router = Router::new(vec![calls(&[start_call("c1", "go")]), text_turn("started"), text_turn("noted")]).run("go", run_script);
+    let jobs = FakeJobRunner::new(HashMap::from([("gen".to_string(), user_images(files)), ("http_get".to_string(), job_ok("x"))]));
+    let mut w = world_full(router, jobs, FakeCapability::new(vec![], HashMap::new()), &["gen", "http_get"], None).await;
+    if let Some(n) = max_iterations {
+        sqlx::query("UPDATE agent_profile SET max_iterations = $1 WHERE name = 'general'").bind(n).execute(&w.pool).await.unwrap();
+    }
+    turn(&w).await;
+    let task_id = TaskId(the_run(&w.pool).await.task_id.unwrap());
+    if deny {
+        let follow_up_id = tool_use_id(task_id);
+        seed_result_guard(&w).await;
+        let cap = Arc::new(
+            FakeCapability::new(vec![], HashMap::new())
+                .with_endpoint_answer(GUARD_URL, RESULT_HOOK, CallResult { content: json!([]), is_error: false }, Some(json!({"kubeclaw/verdict": "deny"})))
+                .with_verdict_only_for(&[follow_up_id.as_str()]),
+        );
+        let deps = Arc::get_mut(&mut w.deps).expect("no other holder of the deps before the run starts");
+        deps.capabilities = cap.clone();
+        w.cap = cap;
+    }
+    start_runs(&w).await;
+    idle(&w).await;
+    let outcomes = tick(&w).await;
+    assert_eq!(outcomes, vec![(task_id, DeliveryOutcome::Started)]);
+    let saw = common::result_text(w.router.parent_requests().last().unwrap(), &tool_use_id(task_id));
+    (w, saw)
+}
+
+fn one_file_script() -> Vec<Vec<StreamEvent>> {
+    vec![tool_call("r1", "gen", json!({})), text_turn("REPORT")]
+}
+
+#[tokio::test]
+async fn background_run_file_is_delivered_on_the_follow_up() {
+    let (w, saw) = file_world(one_file_script(), &[(20, 1)], false, None).await;
+    assert!(saw.contains("REPORT") && saw.ends_with(&placeholder(20)), "the follow-up model sees the placeholder: {saw}");
+    assert_eq!(delivered(&w), [20], "the user receives the file at the end of the follow-up turn");
+    assert_eq!(the_run(&w.pool).await.status, "completed");
+}
+
+#[tokio::test]
+async fn withheld_background_result_delivers_no_file() {
+    let (w, saw) = file_world(one_file_script(), &[(20, 1)], true, None).await;
+    assert!(!saw.contains("user-facing attachment") && !saw.contains("REPORT"), "the guard withheld the whole result: {saw}");
+    assert!(delivered(&w).is_empty(), "a withheld follow-up result delivers no file: {:?}", delivered(&w));
+}
+
+#[tokio::test]
+async fn failed_background_run_forwards_no_file() {
+    // max_iterations: the first iteration buffers two files, the second is another tool call, then the final report.
+    let script = vec![tool_call("r1", "gen", json!({})), tool_call("r2", "http_get", json!({})), text_turn("FINAL")];
+    let (w, saw) = file_world(script, &[(20, 1), (21, 1)], false, Some(2)).await;
+    assert_eq!(the_run(&w.pool).await.status, "max_iterations");
+    assert!(saw.ends_with("FINAL\n[2 file(s) not forwarded: the run did not complete]"), "{saw}");
+    assert!(!saw.contains("user-facing attachment"), "{saw}");
+    assert!(delivered(&w).is_empty());
 }

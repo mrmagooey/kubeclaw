@@ -253,6 +253,14 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, task_id: TaskId, guard: &mut
     let effective: Vec<String> = effective_tools(&visible, deps.jobs.as_ref(), &profile).into_iter().filter(|n| stored.contains(&n.as_str())).collect();
     let remaining = (live.deadline_at - chrono::Utc::now()).to_std().unwrap_or(Duration::ZERO);
     let deadline = tokio::time::Instant::now() + remaining;
+    // A stored value that does not parse is never run without its attachments: fail the run with the fixed internal text.
+    let attachments = match serde_json::from_value(row.attachments.clone()) {
+        Ok(a) => a,
+        Err(error) => {
+            tracing::error!(?error, run = %row.id, "the stored attachments of a background subagent run are unreadable: run failed");
+            return end_failed(deps, row.id, task_id, &row.profile, RUN_FAILED_TEXT, guard).await;
+        }
+    };
     let adm = AgentAdmission {
         run_id: row.id,
         profile,
@@ -261,6 +269,7 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, task_id: TaskId, guard: &mut
         deadline: None,
         guard: None,
         tool_use_id: row.parent_tool_use_id.clone(),
+        attachments,
     };
     // D6: the guard owns the counters, so the watcher's stop path and a dropped future finish the row with what the run spent.
     let counts = guard.counts();
@@ -283,9 +292,17 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, task_id: TaskId, guard: &mut
                 buffer.add_at(n, (0, 0));
             }
             crate::turn::notice::enqueue_buffered(deps, &ctx, &buffer).await;
-            let block = result_block(row.id, &adm.profile.name, &outcome);
-            let content = block.get("content").cloned().unwrap_or_else(|| json!([]));
+            let mut block = result_block(row.id, &adm.profile.name, &outcome);
+            // A5: only a run that ended `completed` carries deliveries (the run drops them otherwise).
+            let deliveries = std::mem::take(&mut outcome.deliveries);
+            if outcome.status == RunStatus::Completed && !deliveries.is_empty() {
+                append_files(&mut block, &deliveries, crate::turn::rich::MAX_RESULT_DECODED_BYTES);
+            }
+            // Free the forwarded files as soon as their content is built, and MOVE the content out of the block (no second copy of up to 10 MiB).
+            drop(deliveries);
             let is_error = block.get("isError").and_then(Value::as_bool).unwrap_or(true);
+            let content = block.get_mut("content").map_or_else(|| json!([]), std::mem::take);
+            drop(block);
             let mut status = outcome.status;
             match complete_with_retry(deps, &adm.profile.name, row.id, &content, is_error).await {
                 Some(CompleteOutcome::Completed(_) | CompleteOutcome::AlreadyCompleted(_)) | None => {}
@@ -299,6 +316,56 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, task_id: TaskId, guard: &mut
             }
         }
     }
+}
+
+/// Percent-encodes the characters that would end or alter the name in a `file:///` uri: `%` (the escape itself), `?` and `#` (the query and
+/// fragment starts, which `rich` cuts at). Everything else stays readable; `rich` percent-decodes the name after that cut.
+pub(crate) fn encode_uri_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            '?' => out.push_str("%3F"),
+            '#' => out.push_str("%23"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The fixed core line added to the report when the files do not fit the result.
+pub(crate) const FILES_TOO_LARGE_LINE: &str = "[files not delivered: result too large]";
+
+/// A5 (background): appends the run's files to the result's content as user-audience MCP blocks (`image` for image mimes, `resource` with
+/// a `blob` otherwise), after the text and link blocks, so `finish_member`'s ordinary normalization delivers them on the follow-up turn
+/// after the guard's verdict. The size check is defensive (`limit` is injectable for tests): when the blocks would not fit, ALL files are
+/// dropped and the text gets `FILES_TOO_LARGE_LINE`; the text is never clipped to make room.
+pub(crate) fn append_files(block: &mut Value, deliveries: &[crate::turn::rich::OutboundBlob], limit: usize) {
+    use base64::Engine;
+    let Some(content) = block.get_mut("content").and_then(Value::as_array_mut) else { return };
+    let audience = json!({"audience": ["user"]});
+    let mut files = Vec::with_capacity(deliveries.len());
+    for d in deliveries {
+        let data = base64::engine::general_purpose::STANDARD.encode(&d.bytes);
+        files.push(if d.mime.starts_with("image/") {
+            json!({"type": "image", "data": data, "mimeType": d.mime, "annotations": audience})
+        } else {
+            let mut resource = json!({"blob": data, "mimeType": d.mime});
+            if let Some(name) = &d.name {
+                resource["uri"] = json!(format!("file:///{}", encode_uri_name(name)));
+            }
+            json!({"type": "resource", "resource": resource, "annotations": audience})
+        });
+    }
+    if crate::turn::rich::estimated_result_bytes(&files) > limit {
+        debug_assert!(content.first().is_some_and(|b| b.get("type").and_then(Value::as_str) == Some("text")), "the report's first block is text");
+        if let Some(text) = content.first_mut().and_then(|b| b.get_mut("text")) {
+            let old = text.as_str().unwrap_or_default().to_string();
+            *text = json!(format!("{old}\n{FILES_TOO_LARGE_LINE}"));
+        }
+        return;
+    }
+    content.extend(files);
 }
 
 /// `complete_task` for the run's result with the supervisor's backoffs. `None`: every attempt errored (the row stays running until its
@@ -376,7 +443,62 @@ mod tests {
             started_at: None,
             ended_at: None,
             chain_depth,
+            attachments: json!([]),
         }
+    }
+
+    fn blob(mime: &str, len: usize) -> crate::turn::rich::OutboundBlob {
+        crate::turn::rich::OutboundBlob { sha256: String::new(), mime: mime.into(), bytes: vec![7; len], name: None }
+    }
+
+    fn base_block() -> Value {
+        json!({"content": [{"type": "text", "text": "REPORT"}, {"type": "resource_link", "uri": "https://x.test/a"}], "isError": false})
+    }
+
+    #[test]
+    fn files_are_encoded_as_user_audience_blocks_after_text_and_links() {
+        let mut block = base_block();
+        append_files(&mut block, &[blob("image/png", 10), blob("application/pdf", 12)], 1000);
+        let c = block["content"].as_array().unwrap();
+        assert_eq!(c.len(), 4);
+        assert_eq!(c[2]["type"], "image");
+        assert_eq!(c[2]["annotations"], json!({"audience": ["user"]}));
+        assert_eq!(c[3]["type"], "resource");
+        assert_eq!(c[3]["resource"]["mimeType"], "application/pdf");
+        assert_eq!(crate::turn::rich::estimated_result_bytes(c), 24, "the estimate rounds base64 up");
+    }
+
+    #[test]
+    fn a_forwarded_name_with_reserved_characters_is_delivered_whole() {
+        let name = "a?b#c%d e.pdf";
+        assert_eq!(encode_uri_name(name), "a%3Fb%23c%25d e.pdf", "only ? # % are encoded; the name stays readable");
+        let mut block = base_block();
+        let mut b = blob("application/pdf", 12);
+        b.name = Some(name.to_string());
+        append_files(&mut block, &[b], 1000);
+        let uri = block["content"][2]["resource"]["uri"].as_str().unwrap().to_string();
+        assert_eq!(uri, "file:///a%3Fb%23c%25d e.pdf");
+        // End to end at unit level: the delivery path (`rich`) recovers the full name from that uri.
+        let block = json!({"type": "resource", "annotations": {"audience": ["user"]},
+            "resource": {"uri": uri, "mimeType": "application/pdf", "blob": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"%PDF-1.7 x")}});
+        let mut state = crate::turn::rich::TurnRichState::default();
+        crate::turn::rich::normalize_tool_content("t1", &json!({"content": [block], "isError": false}), &mut state, true);
+        assert_eq!(state.deliveries()[0].name.as_deref(), Some(name));
+    }
+
+    #[test]
+    fn oversize_result_drops_all_files_keeps_text() {
+        let mut block = base_block();
+        // 10 + 12 decoded bytes (estimated 24) against an injected limit of 23: none of them travel, the text is whole plus the fixed line.
+        append_files(&mut block, &[blob("image/png", 10), blob("application/pdf", 12)], 23);
+        let c = block["content"].as_array().unwrap();
+        assert_eq!(c.len(), 2, "no file block at all: {c:?}");
+        assert_eq!(c[0]["text"], format!("REPORT\n{FILES_TOO_LARGE_LINE}"));
+        assert_eq!(FILES_TOO_LARGE_LINE, "[files not delivered: result too large]");
+        // Twin: the same files fit a limit of 24.
+        let mut fits = base_block();
+        append_files(&mut fits, &[blob("image/png", 10), blob("application/pdf", 12)], 24);
+        assert_eq!(fits["content"].as_array().unwrap().len(), 4);
     }
 
     #[test]

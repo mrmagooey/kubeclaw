@@ -267,6 +267,12 @@ async fn add_guard(w: &mut W, call: Option<Value>, result: Option<Value>, scope:
 
 /// `add_guard` whose `on_tool_result` answer carries `result_content` (the text of a `replace` verdict).
 async fn add_guard_with(w: &mut W, call: Option<Value>, result_content: Value, result: Option<Value>, scope: Scope) {
+    add_guard_only(w, call, result_content, result, scope, None).await;
+}
+
+/// `add_guard_with` whose `on_tool_result` verdict applies only to the calls with these tool_use_ids (the parent's own call, so the
+/// run's inner tools still deliver).
+async fn add_guard_only(w: &mut W, call: Option<Value>, result_content: Value, result: Option<Value>, scope: Scope, only: Option<&[&str]>) {
     seed_capability(&w.pool, "guard", GUARD_URL, &[CALL_HOOK, RESULT_HOOK]).await;
     if scope == Scope::All {
         sqlx::query("UPDATE capability_manifest SET hook_config = $1 WHERE name = 'guard'")
@@ -281,6 +287,10 @@ async fn add_guard_with(w: &mut W, call: Option<Value>, result_content: Value, r
     let cap = FakeCapability::new(vec![], HashMap::new())
         .with_endpoint_answer(GUARD_URL, CALL_HOOK, ok(), call)
         .with_endpoint_answer(GUARD_URL, RESULT_HOOK, CallResult { content: result_content, is_error: false }, result);
+    let cap = match only {
+        Some(ids) => cap.with_verdict_only_for(ids),
+        None => cap,
+    };
     let cap = Arc::new(cap);
     w.cap = cap.clone();
     w.deps.capabilities = cap;
@@ -774,6 +784,7 @@ async fn abandon_reports_whether_it_closed_the_row() {
         &w.pool,
         &kubeclaw_store::agent_run::NewRun {
             chain_depth: 0,
+            attachments: vec![],
             id: None,
             profile: "general".into(),
             mode: "foreground".into(),
@@ -1066,4 +1077,163 @@ async fn foreground_inner_notice_is_delivered_once_after_the_parent_end() {
     assert_eq!(ends, 1);
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].1, "seen-c1", "the parent's notice wins a shared (hook, capability)");
+}
+
+// ------------------------------------------------------------------------------------------------ A5/A6: files from a run
+
+/// A PNG-magic blob of exactly `len` bytes (distinct lengths make distinct files, and the delivered size says which one it is).
+fn png_len(len: usize, seed: u8) -> Vec<u8> {
+    let mut v = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    v.resize(len, seed);
+    v
+}
+
+/// A tool result with one user-audience image per `(len, seed)`.
+fn user_images(files: &[(usize, u8)]) -> JobResult {
+    use base64::Engine;
+    let mut content = vec![json!({"type": "text", "text": "made"})];
+    for (len, seed) in files {
+        let data = base64::engine::general_purpose::STANDARD.encode(png_len(*len, *seed));
+        content.push(json!({"type": "image", "data": data, "mimeType": "image/png", "annotations": {"audience": ["user"]}}));
+    }
+    JobResult::Ok(json!({"content": content, "isError": false}))
+}
+
+fn placeholder(len: usize) -> String {
+    format!("[user-facing attachment: image/png, {len} bytes]")
+}
+
+/// The sizes of the files the user received at the parent turn's end, in order.
+fn delivered(w: &W) -> Vec<u64> {
+    w.sink.last_end().rich.attachments.iter().map(|a| a.size).collect()
+}
+
+async fn one_file_world(guard: Option<(Scope, Value, Option<Value>)>) -> W {
+    let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")]).run("go", vec![tool_call("r1", "gen", json!({})), text_turn("REPORT")]);
+    let jobs = FakeJobRunner::new(HashMap::from([("gen".to_string(), user_images(&[(20, 1)]))]));
+    let mut w = world(router, jobs, &["gen"]).await;
+    if let Some((scope, content, verdict)) = guard {
+        add_guard_only(&mut w, None, content, verdict, scope, Some(&["c1"])).await;
+    }
+    turn(&w).await;
+    w
+}
+
+#[tokio::test]
+async fn run_file_is_delivered_by_the_parent_turn() {
+    let w = one_file_world(None).await;
+    let saw = parent_saw(&w, "c1");
+    assert!(saw.ends_with(&format!("REPORT\n{}", placeholder(20))), "{saw}");
+    assert_eq!(delivered(&w), [20], "the user receives the file at the parent's turn end");
+    let stored: String = sqlx::query_scalar("SELECT content::text FROM message WHERE role = 'tool' ORDER BY id DESC LIMIT 1").fetch_one(&w.pool).await.unwrap();
+    assert!(stored.contains("user-facing attachment"), "the persisted tool row has the line: {stored}");
+}
+
+#[tokio::test]
+async fn withheld_run_result_forwards_no_file() {
+    let deny = Some(json!({"kubeclaw/verdict": "deny"}));
+    let w = one_file_world(Some((Scope::All, json!([]), deny))).await;
+    assert_eq!(parent_saw(&w, "c1"), "tool result withheld by guard");
+    assert!(delivered(&w).is_empty(), "a withheld result forwards no file");
+    // Twin: the same guard, not in front of the principal, lets it through.
+    let deny = Some(json!({"kubeclaw/verdict": "deny"}));
+    let twin = one_file_world(Some((Scope::Neither, json!([]), deny))).await;
+    assert_eq!(delivered(&twin), [20]);
+}
+
+#[tokio::test]
+async fn modified_run_result_forwards_no_file() {
+    let replace = Some(json!({"kubeclaw/verdict": "replace"}));
+    let w = one_file_world(Some((Scope::All, json!([{"type": "text", "text": "REDACTED"}]), replace))).await;
+    let saw = parent_saw(&w, "c1");
+    assert!(saw.contains("REDACTED") && !saw.contains("user-facing attachment"), "{saw}");
+    assert!(delivered(&w).is_empty(), "a rewritten result forwards no file");
+    let twin = one_file_world(None).await;
+    assert_eq!(delivered(&twin), [20]);
+}
+
+#[tokio::test]
+async fn parent_cap_drop_shows_withheld_placeholder() {
+    use kubeclaw_coordinator::turn::rich::WITHHELD_TEXT;
+    let router = Router::new(vec![calls(&[run_call("c1", "A"), run_call("c2", "B")]), text_turn("end")])
+        .run("A", vec![tool_call("a1", "gen_a", json!({})), text_turn("rep-A")])
+        .run("B", vec![tool_call("b1", "gen_b", json!({})), text_turn("rep-B")]);
+    use kubeclaw_coordinator::turn::rich::MAX_TURN_ATTACHMENTS as CAP;
+    // A fits whole; B has more files than the room A leaves, so its tail is dropped.
+    let (a_n, b_n) = (CAP / 2 + 1, CAP / 2 + 1);
+    let room_b = CAP - a_n;
+    let dropped = b_n - room_b;
+    let a: Vec<(usize, u8)> = (0..a_n).map(|i| (20 + i, 1)).collect();
+    let b: Vec<(usize, u8)> = (0..b_n).map(|i| (40 + i, 2)).collect();
+    let jobs = FakeJobRunner::new(HashMap::from([("gen_a".to_string(), user_images(&a)), ("gen_b".to_string(), user_images(&b))]));
+    let w = world(router, jobs, &["gen_a", "gen_b"]).await;
+    turn(&w).await;
+    let (sa, sb) = (parent_saw(&w, "c1"), parent_saw(&w, "c2"));
+    assert_eq!(sa.matches("user-facing attachment").count(), a_n, "{sa}");
+    assert!(!sa.contains(WITHHELD_TEXT), "{sa}");
+    assert_eq!(sb.matches("user-facing attachment").count(), room_b, "{sb}");
+    assert_eq!(sb.matches(WITHHELD_TEXT).count(), dropped, "{sb}");
+    let got = delivered(&w);
+    assert_eq!(got.len(), CAP);
+    let dropped_sizes: Vec<u64> = (room_b..b_n).map(|i| (40 + i) as u64).collect();
+    assert!(!got.iter().any(|s| dropped_sizes.contains(s)), "the dropped files are not delivered: {got:?}");
+}
+
+#[tokio::test]
+async fn incomplete_run_forwards_no_file_and_says_so() {
+    // max_iterations: the first iteration buffers a file, the second is another tool call, then the final report.
+    let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")]).run(
+        "go",
+        vec![tool_call("r1", "gen", json!({})), tool_call("r2", "http_get", json!({})), text_turn("FINAL")],
+    );
+    let jobs = FakeJobRunner::new(HashMap::from([("gen".to_string(), user_images(&[(20, 1), (21, 1)])), ("http_get".to_string(), job_ok("x"))]));
+    let w = world(router, jobs, &["gen", "http_get"]).await;
+    sqlx::query("UPDATE agent_profile SET max_iterations = 2 WHERE name = 'general'").execute(&w.pool).await.unwrap();
+    turn(&w).await;
+    let row = the_run(&w.pool).await;
+    assert_eq!(row.status, "max_iterations");
+    assert_eq!(parent_saw(&w, "c1"), format!("{}\nFINAL\n[2 file(s) not forwarded: the run did not complete]", header(row.id, "max_iterations", 2, 2)));
+    assert!(delivered(&w).is_empty());
+}
+
+#[tokio::test]
+async fn cancelled_parent_turn_delivers_no_run_file() {
+    // The run buffers a file, then blocks in a held tool; the parent turn is dropped (cancelled) meanwhile.
+    let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")]).run(
+        "go",
+        vec![tool_call("r1", "gen", json!({})), tool_call("r2", "http_get", json!({})), text_turn("FINAL")],
+    );
+    let jobs = FakeJobRunner::new(HashMap::from([("gen".to_string(), user_images(&[(20, 1)])), ("http_get".to_string(), job_ok("x"))]))
+        .with_hold("http_get", Duration::from_secs(3600));
+    let w = world(router, jobs, &["gen", "http_get"]).await;
+    let turn_ctx = ctx(&w).await;
+    let turn = run_turn(&w.deps, turn_ctx, Some("hi".to_string()), Vec::new());
+    tokio::select! {
+        done = turn => panic!("the turn finished before the run's second tool was entered: {done:?}"),
+        () = tokio::time::timeout(Duration::from_secs(30), w.jobs.wait_for_received("http_get", 1)).map(|r| r.expect("the run never reached its tool")) => {}
+    }
+    let run = the_run(&w.pool).await.id;
+    assert_eq!(w.jobs.received_for("gen").len(), 1, "the run produced its file before the cancel");
+    eventually("the dropped run's row is cancelled", || async { status_of(&w.pool, run).await == "cancelled" }).await;
+    assert!(
+        w.sink.ends().iter().all(|e| e.rich.attachments.is_empty()),
+        "the user received no file from a cancelled turn"
+    );
+    let bound: i64 = sqlx::query_scalar("SELECT count(*) FROM message_attachment").fetch_one(&w.pool).await.unwrap();
+    assert_eq!(bound, 0, "no file was stored for the user");
+}
+
+#[tokio::test]
+async fn parallel_runs_forward_in_call_order() {
+    // A finishes last (its tool is held), yet its file is the parent's first delivery.
+    let router = Router::new(vec![calls(&[run_call("c1", "A"), run_call("c2", "B")]), text_turn("end")])
+        .barrier(2)
+        .run("A", vec![tool_call("a1", "gen_a", json!({})), text_turn("rep-A")])
+        .run("B", vec![tool_call("b1", "gen_b", json!({})), text_turn("rep-B")]);
+    let jobs = FakeJobRunner::new(HashMap::from([("gen_a".to_string(), user_images(&[(30, 1)])), ("gen_b".to_string(), user_images(&[(31, 2)]))]))
+        .with_hold("gen_a", Duration::from_millis(400));
+    let w = world(router, jobs, &["gen_a", "gen_b"]).await;
+    turn(&w).await;
+    assert!(parent_saw(&w, "c1").ends_with(&placeholder(30)) && parent_saw(&w, "c2").ends_with(&placeholder(31)));
+    assert_eq!(delivered(&w), [30, 31], "call order, not finish order");
 }

@@ -75,6 +75,7 @@ fn run_full(r: &RunRow) -> Value {
     v["profile_snapshot"] = r.profile_snapshot.clone();
     v["effective_tools"] = r.effective_tools.clone();
     v["task_text"] = Value::String(r.task_text.clone());
+    v["attachments"] = r.attachments.clone();
     v
 }
 
