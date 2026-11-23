@@ -55,7 +55,8 @@ impl LiveTurns {
     /// Registers a live turn. A turn id that is ALREADY live is refused (in every
     /// build): overwriting would reset the first turn's budget and let its guard's
     /// drop revoke the second's registration. The existing entry is left untouched.
-    /// `depth` is the turn's chain depth; `inner_permits` sizes its inner-execution semaphore.
+    /// `depth` is the turn's chain depth; `inner_permits` sizes its inner-execution semaphore (at least 1: a semaphore with no permits would
+    /// deadlock every inner run).
     pub fn register(self: &Arc<Self>, turn_id: &str, depth: u32, inner_permits: usize) -> Result<LiveTurnGuard, DuplicateTurn> {
         match self.lock().entry(turn_id.to_string()) {
             std::collections::hash_map::Entry::Occupied(_) => {
@@ -70,7 +71,7 @@ impl LiveTurns {
                     nested: 0,
                     agents: 0,
                     depth,
-                    inner: Arc::new(Semaphore::new(inner_permits)),
+                    inner: Arc::new(Semaphore::new(inner_permits.max(1))),
                 });
                 Ok(LiveTurnGuard {
                     turns: self.clone(),
@@ -385,6 +386,15 @@ mod tests {
         assert!(sem.try_acquire().is_err(), "exactly the registered permits");
         drop(g);
         assert!(turns.inner_semaphore("a").is_none(), "gone with the guard");
+    }
+
+    #[test]
+    fn zero_inner_permits_are_clamped_to_one() {
+        let turns = Arc::new(LiveTurns::default());
+        let _g = turns.register("z", 0, 0).unwrap();
+        assert_eq!(turns.inner_semaphore("z").unwrap().available_permits(), 1);
+        let _h = turns.register("y", 0, 2).unwrap();
+        assert_eq!(turns.inner_semaphore("y").unwrap().available_permits(), 2, "larger values are kept");
     }
 
     fn item(sha: &str) -> PendingItem {

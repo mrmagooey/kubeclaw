@@ -2626,9 +2626,42 @@ async fn task_and_run_chain_depth_default_0() {
     assert_eq!(db_depth(&w, "agent_run", run).await, 2, "NewRun.chain_depth is stored");
     sqlx::query("UPDATE agent_run SET chain_depth = DEFAULT WHERE id = $1").bind(run).execute(&w.pool).await.unwrap();
     assert_eq!(db_depth(&w, "agent_run", run).await, 0, "column default");
-    for table in ["task", "agent_run"] {
-        let r = sqlx::query(&format!("UPDATE {table} SET chain_depth = -1")).execute(&w.pool).await;
+}
+
+/// The CHECK refuses a negative depth on both tables (rows exist, so the UPDATE is a real attempt).
+#[tokio::test]
+async fn negative_chain_depth_is_refused_on_task_and_agent_run() {
+    let w = world().await;
+    let t = created(&w, "scanner", "ext-neg").await;
+    let run = kubeclaw_store::agent_run::insert(
+        &w.pool,
+        &kubeclaw_store::agent_run::NewRun {
+            chain_depth: 0,
+            id: None,
+            profile: "general".into(),
+            mode: "foreground".into(),
+            principal: w.principal.0,
+            conversation_id: w.conv.0,
+            channel_instance_id: w.channel.clone(),
+            conversation_ref: "c1".into(),
+            parent_turn_id: "t1".into(),
+            parent_tool_use_id: "tu".into(),
+            task_id: None,
+            status: kubeclaw_store::agent_run::RunStatus::Running,
+            profile_snapshot: serde_json::json!({}),
+            effective_tools: serde_json::json!([]),
+            model: None,
+            task_text: "x".into(),
+        },
+    )
+    .await
+    .unwrap();
+    for (table, id) in [("task", t.id.0), ("agent_run", run)] {
+        let ok = sqlx::query(&format!("UPDATE {table} SET chain_depth = 1 WHERE id = $1")).bind(id).execute(&w.pool).await;
+        assert!(ok.is_ok(), "positive control on {table}");
+        let r = sqlx::query(&format!("UPDATE {table} SET chain_depth = -1 WHERE id = $1")).bind(id).execute(&w.pool).await;
         assert!(r.is_err(), "{table}.chain_depth >= 0 is a CHECK");
+        assert_eq!(db_depth(&w, table, id).await, 1, "{table}: the refused update changed nothing");
     }
 }
 

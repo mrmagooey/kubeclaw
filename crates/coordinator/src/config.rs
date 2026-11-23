@@ -865,7 +865,7 @@ pub fn parse_agent_max_chain_depth(raw: Option<&std::ffi::OsStr>) -> anyhow::Res
     Ok(u32::try_from(n)?)
 }
 
-/// Parses `KUBECLAW_MODEL_CONTEXT_WINDOWS`: unset or empty = no entries; otherwise a comma list of `model=tokens`. A model name is
+/// Parses `KUBECLAW_MODEL_CONTEXT_WINDOWS`: unset or EMPTY (deliberately, so an empty chart value means "none") = no entries; otherwise a comma list of `model=tokens`. A model name is
 /// non-empty, has no whitespace or control character and no `=`; tokens are ASCII digits, at least `MIN_CONTEXT_WINDOW_TOKENS`, within
 /// `u32`. An empty entry (`a=64000,`), a repeated model or anything else is a startup error naming the variable.
 pub fn parse_model_windows(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<std::collections::HashMap<String, u32>> {
@@ -1841,7 +1841,8 @@ mod tests {
             assert!(e.contains("KUBECLAW_AGENT_MAX_CHAIN_DEPTH"), "{bad:?}: {e}");
         }
         assert!(parse_model_windows(None).unwrap().is_empty());
-        assert!(parse_model_windows(os("")).unwrap().is_empty());
+        assert!(parse_model_windows(os("")).unwrap().is_empty(), "an empty value deliberately means none");
+        assert!(parse_model_windows(os(" ")).is_err(), "but whitespace is garbage");
         let w = parse_model_windows(os("a=64000,b/c:d=200000")).unwrap();
         assert_eq!(w.len(), 2);
         assert_eq!(w["a"], 64_000);

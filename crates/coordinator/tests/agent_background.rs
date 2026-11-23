@@ -971,3 +971,22 @@ async fn a_cancel_during_the_final_model_call_discards_the_result() {
     assert!(tick(&w).await.is_empty(), "nothing is delivered");
     assert_eq!(w.router.parent_requests().len(), before);
 }
+
+/// The store cannot depend on the coordinator, so it keeps its own copy of the start tool's name (D11): the two must agree.
+#[test]
+fn the_stores_agent_origin_tool_is_the_start_agent_tool() {
+    assert_eq!(kubeclaw_store::task::AGENT_ORIGIN_TOOL, kubeclaw_coordinator::turn::agent::START_AGENT_TOOL);
+}
+
+/// D5: the binary refuses a model window with no room for the output limit, after the config is loaded and BEFORE any listener,
+/// TLS load or database work.
+#[test]
+fn the_binary_validates_model_windows_before_listener_setup() {
+    let src = include_str!("../src/bin/kubeclaw-coordinator.rs");
+    let call = src.find("config::validate_model_windows(&config.model_windows, max_output_tokens)").expect("the binary must validate the model windows");
+    let load = src.find("CoordinatorConfig::load()?").expect("config load");
+    let tls = src.find("ListenerTls::load(").expect("tls load");
+    let bind = src.find("TcpListener::bind(").expect("a listener bind");
+    assert!(load < call, "validation needs the loaded config");
+    assert!(call < tls && call < bind, "validation must run before TLS and listener setup");
+}
