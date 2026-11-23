@@ -292,7 +292,11 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, task_id: TaskId, guard: &mut
                 buffer.add_at(n, (0, 0));
             }
             crate::turn::notice::enqueue_buffered(deps, &ctx, &buffer).await;
-            let block = result_block(row.id, &adm.profile.name, &outcome);
+            let mut block = result_block(row.id, &adm.profile.name, &outcome);
+            // A5: only a run that ended `completed` carries deliveries (the run drops them otherwise).
+            if outcome.status == RunStatus::Completed && !outcome.deliveries.is_empty() {
+                append_files(&mut block, &outcome.deliveries, crate::turn::rich::MAX_RESULT_DECODED_BYTES);
+            }
             let content = block.get("content").cloned().unwrap_or_else(|| json!([]));
             let is_error = block.get("isError").and_then(Value::as_bool).unwrap_or(true);
             let mut status = outcome.status;
@@ -308,6 +312,40 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, task_id: TaskId, guard: &mut
             }
         }
     }
+}
+
+/// The fixed core line added to the report when the files do not fit the result.
+pub(crate) const FILES_TOO_LARGE_LINE: &str = "[files not delivered: result too large]";
+
+/// A5 (background): appends the run's files to the result's content as user-audience MCP blocks (`image` for image mimes, `resource` with
+/// a `blob` otherwise), after the text and link blocks, so `finish_member`'s ordinary normalization delivers them on the follow-up turn
+/// after the guard's verdict. The size check is defensive (`limit` is injectable for tests): when the blocks would not fit, ALL files are
+/// dropped and the text gets `FILES_TOO_LARGE_LINE`; the text is never clipped to make room.
+pub(crate) fn append_files(block: &mut Value, deliveries: &[crate::turn::rich::OutboundBlob], limit: usize) {
+    use base64::Engine;
+    let Some(content) = block.get_mut("content").and_then(Value::as_array_mut) else { return };
+    let audience = json!({"audience": ["user"]});
+    let mut files = Vec::with_capacity(deliveries.len());
+    for d in deliveries {
+        let data = base64::engine::general_purpose::STANDARD.encode(&d.bytes);
+        files.push(if d.mime.starts_with("image/") {
+            json!({"type": "image", "data": data, "mimeType": d.mime, "annotations": audience})
+        } else {
+            let mut resource = json!({"blob": data, "mimeType": d.mime});
+            if let Some(name) = &d.name {
+                resource["uri"] = json!(format!("file:///{name}"));
+            }
+            json!({"type": "resource", "resource": resource, "annotations": audience})
+        });
+    }
+    if crate::turn::rich::estimated_result_bytes(&files) > limit {
+        if let Some(text) = content.first_mut().and_then(|b| b.get_mut("text")) {
+            let old = text.as_str().unwrap_or_default().to_string();
+            *text = json!(format!("{old}\n{FILES_TOO_LARGE_LINE}"));
+        }
+        return;
+    }
+    content.extend(files);
 }
 
 /// `complete_task` for the run's result with the supervisor's backoffs. `None`: every attempt errored (the row stays running until its
@@ -387,6 +425,42 @@ mod tests {
             chain_depth,
             attachments: json!([]),
         }
+    }
+
+    fn blob(mime: &str, len: usize) -> crate::turn::rich::OutboundBlob {
+        crate::turn::rich::OutboundBlob { sha256: String::new(), mime: mime.into(), bytes: vec![7; len], name: None }
+    }
+
+    fn base_block() -> Value {
+        json!({"content": [{"type": "text", "text": "REPORT"}, {"type": "resource_link", "uri": "https://x.test/a"}], "isError": false})
+    }
+
+    #[test]
+    fn files_are_encoded_as_user_audience_blocks_after_text_and_links() {
+        let mut block = base_block();
+        append_files(&mut block, &[blob("image/png", 10), blob("application/pdf", 12)], 1000);
+        let c = block["content"].as_array().unwrap();
+        assert_eq!(c.len(), 4);
+        assert_eq!(c[2]["type"], "image");
+        assert_eq!(c[2]["annotations"], json!({"audience": ["user"]}));
+        assert_eq!(c[3]["type"], "resource");
+        assert_eq!(c[3]["resource"]["mimeType"], "application/pdf");
+        assert_eq!(crate::turn::rich::estimated_result_bytes(c), 24, "the estimate rounds base64 up");
+    }
+
+    #[test]
+    fn oversize_result_drops_all_files_keeps_text() {
+        let mut block = base_block();
+        // 10 + 12 decoded bytes (estimated 24) against an injected limit of 23: none of them travel, the text is whole plus the fixed line.
+        append_files(&mut block, &[blob("image/png", 10), blob("application/pdf", 12)], 23);
+        let c = block["content"].as_array().unwrap();
+        assert_eq!(c.len(), 2, "no file block at all: {c:?}");
+        assert_eq!(c[0]["text"], format!("REPORT\n{FILES_TOO_LARGE_LINE}"));
+        assert_eq!(FILES_TOO_LARGE_LINE, "[files not delivered: result too large]");
+        // Twin: the same files fit a limit of 24.
+        let mut fits = base_block();
+        append_files(&mut fits, &[blob("image/png", 10), blob("application/pdf", 12)], 24);
+        assert_eq!(fits["content"].as_array().unwrap().len(), 4);
     }
 
     #[test]
