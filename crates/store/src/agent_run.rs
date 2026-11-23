@@ -194,7 +194,9 @@ pub async fn claim_pending(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<RunR
 
 /// Ends the run, only from `pending` or `running`. `status` must be terminal. `result_preview` is cut to
 /// [`RESULT_PREVIEW_CHARS`] characters. It holds a FIXED core text only (D4): a model-derived ending passes `""` and the guarded text is
-/// written later by [`set_result_preview`]. Returns whether this call moved the row.
+/// written later by [`set_result_preview`]. An empty `result_preview` KEEPS what the row holds: a background run's follow-up can deliver
+/// (and store its guarded preview) before this finish lands, and finishing must not blank it. A fixed text still overwrites.
+/// Returns whether this call moved the row.
 pub async fn finish(
     pool: &PgPool,
     id: Uuid,
@@ -206,7 +208,7 @@ pub async fn finish(
     let preview: String = result_preview.chars().take(RESULT_PREVIEW_CHARS).filter(|c| *c != '\0').collect();
     Ok(sqlx::query(
         "UPDATE agent_run SET status = $2, iterations = $3, tool_calls = $4, model_calls = $5, input_tokens = $6, \
-            output_tokens = $7, result_preview = $8, ended_at = now() \
+            output_tokens = $7, result_preview = CASE WHEN $8 = '' THEN result_preview ELSE $8 END, ended_at = now() \
          WHERE id = $1 AND status IN ('pending', 'running')",
     )
     .bind(id)
@@ -224,10 +226,12 @@ pub async fn finish(
 }
 
 /// D4: stores the GUARDED result text of a finished run (what the parent model was allowed to see), cut to [`RESULT_PREVIEW_CHARS`]
-/// characters on a character boundary. Only a run that has ended is touched, so a live row never shows it. Returns whether a row moved.
+/// characters on a character boundary. A foreground run is touched only once it has ended, so a live row never shows it. A background
+/// run is written whatever its status: its task completes before its row is finished, so the follow-up can deliver in that gap, and
+/// `finish` keeps the preview then. Erasure deletes rows (no marker), so nothing else needs protecting. Returns whether a row moved.
 pub async fn set_result_preview(pool: &PgPool, id: Uuid, text: &str) -> anyhow::Result<bool> {
     let preview: String = text.chars().take(RESULT_PREVIEW_CHARS).filter(|c| *c != '\0').collect();
-    Ok(sqlx::query("UPDATE agent_run SET result_preview = $2 WHERE id = $1 AND status NOT IN ('pending', 'running')")
+    Ok(sqlx::query("UPDATE agent_run SET result_preview = $2 WHERE id = $1 AND (mode = 'background' OR status NOT IN ('pending', 'running'))")
         .bind(id)
         .bind(preview)
         .execute(pool)

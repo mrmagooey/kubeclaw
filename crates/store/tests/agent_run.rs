@@ -271,3 +271,27 @@ async fn set_result_preview_and_task_text_touch_only_the_rows_they_should() {
     assert!(!agent_run::set_result_preview(&w.pool, id, "late").await.unwrap());
     assert!(agent_run::get(&w.pool, id).await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn finish_keeps_a_guarded_preview_written_first() {
+    let w = world().await;
+    let task = agent_task(&w, "running").await;
+    let id = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(task))).await.unwrap();
+    assert!(agent_run::claim_pending(&w.pool, 10).await.unwrap().iter().any(|r| r.id == id));
+    // The follow-up delivered before the run was finished: a background row takes the preview while still running.
+    assert!(agent_run::set_result_preview(&w.pool, id, "guarded").await.unwrap());
+    assert!(agent_run::finish(&w.pool, id, RunStatus::Completed, &RunCounts::default(), "").await.unwrap());
+    let row = agent_run::get(&w.pool, id).await.unwrap().unwrap();
+    assert_eq!((row.status.as_str(), row.result_preview.as_str()), ("completed", "guarded"));
+}
+
+#[tokio::test]
+async fn finish_with_a_fixed_text_still_overwrites() {
+    let w = world().await;
+    let task = agent_task(&w, "running").await;
+    let id = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(task))).await.unwrap();
+    assert!(agent_run::set_result_preview(&w.pool, id, "guarded").await.unwrap());
+    assert!(agent_run::finish(&w.pool, id, RunStatus::Failed, &RunCounts::default(), "the run failed").await.unwrap());
+    let row = agent_run::get(&w.pool, id).await.unwrap().unwrap();
+    assert_eq!(row.result_preview, "the run failed");
+}

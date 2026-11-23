@@ -716,7 +716,7 @@ Grant `admin:tasks`, read. List of background tasks (no `result_content`). Filte
 
 ### GET /admin/tasks/:id
 
-Grant `admin:tasks`, read. One task, with its retained `result_content`. `400` for a non-UUID id. The same `group` key.
+Grant `admin:tasks`, read. One task, with its retained `result_content`. `400` for a non-UUID id. The same `group` key. An agent task on `/admin/tasks[/:id]` (`result_preview`, `result_content`) carries the run's unguarded result under `admin:tasks`; only `agent_run.result_preview` is guarded.
 
 ### DELETE /admin/tasks/:id
 
@@ -782,8 +782,9 @@ Example, `GET /v1/approvals/:id` for a pending approval (`id` is a UUID, timesta
 ```
 
 `source.kind` is `registry` (a registry tool), `capability` (with `capability` naming it; `tool` is then
-`<capability>__<tool>`) or `agent` (a `kubeclaw/run_agent` or `kubeclaw/start_agent` call that a guard asked on; `profile`
-names the admitted agent profile). The kind is an open string, so clients render an unknown one generically. Each `reasons[].kind` is `requires_approval` (the tool's registry flag), `egress_profile`,
+`<capability>__<tool>`) or `agent` (a `kubeclaw/run_agent` or `kubeclaw/start_agent` call that a guard asked on;
+`profile` names the admitted agent profile). The kind is an open string, so clients render an unknown one
+generically. Each `reasons[].kind` is `requires_approval` (the tool's registry flag), `egress_profile`,
 `approval_tools` (the capability's list) or `guard_ask` (a `kubeclaw.on_tool_call` guard asked; `guard` names it and
 `message` is its sanitised reason). `rewritten_by` names the guard that rewrote the arguments, else null.
 
@@ -907,11 +908,11 @@ Grant `admin:agent_runs`, read. Note that this grant exposes other users' task t
 `cancelled`, `failed`) and `profile`; a bad `status` or `conversation` is a `400` naming it. A run is `{id, profile,
 mode, principal, conversation_id, channel_instance_id, conversation_ref, parent_turn_id, parent_tool_use_id, task_id,
 status, model, iterations, tool_calls, model_calls, input_tokens, output_tokens, result_preview, created_at,
-started_at, ended_at}`. `result_preview` is at most 2000 characters: the text after the parent's redaction guards (no header), or a fixed core text when the run produced none; it is never the unguarded report. A stopped run keeps its recorded usage.
+started_at, ended_at}`. `result_preview` is at most 2000 characters: the text after the parent's redaction guards (no header), or a fixed core text when the run produced none; it is never the unguarded report. A stopped run keeps its recorded usage. An agent task on `/admin/tasks[/:id]` (`result_preview`, `result_content`) carries the run's unguarded result under `admin:tasks`; only `agent_run.result_preview` is guarded.
 
 ### GET /admin/agent-runs/:id
 
-Grant `admin:agent_runs`, read. The run as above plus `profile_snapshot`, `effective_tools` and `task_text` (stored for foreground runs only; `null` for a background run, whose task is on the task row). `400` for
+Grant `admin:agent_runs`, read. The run as above plus `profile_snapshot`, `effective_tools` and `task_text` (a foreground run's is stored only after the `on_tool_call` guards pass; a background run's is stored when the run is admitted, after those guards). `400` for
 a non-UUID id, `404` when absent.
 
 ## Audit

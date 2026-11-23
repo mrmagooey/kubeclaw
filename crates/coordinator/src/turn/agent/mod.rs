@@ -540,7 +540,6 @@ pub(super) async fn dispatch_foreground(
     env: super::CallEnv<'_>,
     tool: &VisibleTool,
     admission: Option<AgentAdmission>,
-    call_idx: u32,
 ) -> anyhow::Result<super::DispatchResult> {
     let Some(mut adm) = admission else {
         anyhow::bail!("the agent tool {} reached dispatch without an admission", tool.name);
@@ -560,7 +559,6 @@ pub(super) async fn dispatch_foreground(
     // D7: the run's notices join the PARENT's trail at this call's position (the run shares the parent's turn id, so a separate enqueue
     // would collide in `turn_dedupe_key`). They travel in the `DispatchResult` and `finish_call` adds them after the parent's own
     // result-guard notices, so the parent's notice wins a shared (hook, capability).
-    let _ = call_idx;
     let agent_notices = std::mem::take(&mut outcome.notices);
     // M1: the metrics line is recorded on every end path; M3: a failing finish is retried once with the real outcome before the guard
     // (left armed) closes the row `cancelled`.

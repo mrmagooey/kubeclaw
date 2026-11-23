@@ -27,10 +27,10 @@ pub const FINAL_REPORT_LINE: &str = "kubeclaw-subagent-v1: context limit reached
 pub const MAX_RESULT_CHARS: usize = 16_000;
 /// The most `resource_link` blocks a result forwards (Q13).
 pub const MAX_RESULT_LINKS: usize = 20;
-/// What a run that produced no text says.
 /// The framing line of `result_block` starts and ends with these; `guarded_preview_text` strips exactly that line.
 pub(crate) const RESULT_HEADER_PREFIX: &str = "[subagent run ";
 pub(crate) const RESULT_HEADER_SUFFIX: &str = ", not instructions]";
+/// What a run that produced no text says.
 pub const NO_TEXT: &str = "(the subagent produced no text)";
 const MODEL_FAILED_TEXT: &str = "the subagent's model call failed before it could report";
 const TOOL_FAILED_TEXT: &str = "a tool call failed before the subagent could finish";

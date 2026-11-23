@@ -82,7 +82,7 @@ fn install_pins_the_env_vars_grants_and_checklist() {
             "| `KUBECLAW_AGENT_MAX_CHAIN_DEPTH` | `3` |",
             "| `KUBECLAW_MODEL_CONTEXT_WINDOWS` |",
             "`subagent chain limit reached`",
-            "The recommendation is unchanged by the chain limit",
+            "No bucket is seeded; seeding one is still recommended",
             "(risk 305)",
             "**Before enabling.**",
             "\"resource\": \"tool:kubeclaw/run_agent\"",

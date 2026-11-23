@@ -1951,7 +1951,7 @@ async fn execute_call<'a>(
 ) -> CallDone {
     execute_with(env, prepared, dispatched, |tool, arguments, call, admission| async move {
         if let ToolSource::Agent { mode } = &tool.source {
-            return agent_arm(env, tool, *mode, admission, u32::try_from(call.idx).unwrap_or(u32::MAX)).await;
+            return agent_arm(env, tool, *mode, admission).await;
         }
         dispatch_tool_call(
             env.deps,
@@ -1979,11 +1979,10 @@ fn agent_arm<'a>(
     tool: &'a VisibleTool,
     mode: tools::AgentToolMode,
     admission: Option<agent::AgentAdmission>,
-    call_idx: u32,
 ) -> futures::future::BoxFuture<'a, anyhow::Result<DispatchResult>> {
     Box::pin(async move {
         match mode {
-            tools::AgentToolMode::Foreground => agent::dispatch_foreground(env, tool, admission, call_idx).await,
+            tools::AgentToolMode::Foreground => agent::dispatch_foreground(env, tool, admission).await,
             tools::AgentToolMode::Background => agent::dispatch_background(env.deps, env.ctx, admission).await,
         }
     })
@@ -1994,7 +1993,7 @@ fn agent_arm<'a>(
 async fn execute_external<'a>(env: CallEnv<'a>, prepared: Prepared<'a>, dispatched: &std::sync::atomic::AtomicBool) -> CallDone {
     execute_with(env, prepared, dispatched, |tool, arguments, call, admission| async move {
         if let ToolSource::Agent { mode } = &tool.source {
-            return agent_arm(env, tool, *mode, admission, u32::try_from(call.idx).unwrap_or(u32::MAX)).await;
+            return agent_arm(env, tool, *mode, admission).await;
         }
         dispatch_external_tool_call(
             env.deps,
