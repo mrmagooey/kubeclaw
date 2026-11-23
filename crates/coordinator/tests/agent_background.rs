@@ -1087,9 +1087,10 @@ fn the_binary_validates_model_windows_before_listener_setup() {
 /// D8: a background run registers its own live turn (the parent's is long gone), so each run is admitted under ITS OWN semaphore of C
 /// permits (C = 2). Two runs started by one parent turn, two parallel-safe inner calls each: all four are in flight at once (the total
 /// rendezvous waits for four, so a semaphore shared between the runs, or the parent's, would cap it at two and the wait would time out),
-/// while each run alone never exceeds C (one counter per run: each run calls its own tool).
+/// while each run alone never exceeds C (one counter per run: each run calls its own tool). The per-turn bound itself is proved by
+/// `inner_parallelism_is_bounded_per_turn`.
 #[tokio::test]
-async fn background_run_has_its_own_inner_limit() {
+async fn background_runs_do_not_share_an_inner_semaphore() {
     let total = Arc::new(Rendezvous::new(4, Duration::from_secs(10)));
     let (per_a, per_b) = (Arc::new(Rendezvous::new(1, Duration::from_secs(10))), Arc::new(Rendezvous::new(1, Duration::from_secs(10))));
     let router = Router::new(vec![calls(&[start_call("c1", "A"), start_call("c2", "B")]), text_turn("started"), text_turn("noted")])

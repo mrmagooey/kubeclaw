@@ -413,7 +413,9 @@ async fn inner_parallel_safe_calls_overlap() {
 async fn inner_parallelism_is_bounded_per_turn() {
     // C = 2. Two foreground runs run side by side in the parent's parallel segment, each with three parallel-safe inner calls: without
     // the turn's shared semaphore up to four would be in flight (two runs x segment width 2).
-    let tr = Arc::new(Rendezvous::new(1, Duration::from_secs(20)));
+    // The rendezvous waits (bounded, 20 s: a timeout fails the peak assertion, it never hangs) until two are in flight, which forces the
+    // overlap; `hold` keeps those in flight long enough for a wrongly admitted third to show in the peak.
+    let tr = Arc::new(Rendezvous::new(2, Duration::from_secs(20)));
     let router = Router::new(vec![calls(&[run_call("c1", "A"), run_call("c2", "B")]), text_turn("end")])
         .run("A", vec![pfast_calls(3), text_turn("rep-A")])
         .run("B", vec![pfast_calls(3), text_turn("rep-B")]);
@@ -424,6 +426,39 @@ async fn inner_parallelism_is_bounded_per_turn() {
     assert_eq!(w.jobs.received().iter().filter(|(n, _)| n == "pfast").count(), 6, "every inner call ran");
     assert_eq!(tr.peak(), 2, "never more than C inner executions at once, and positive control: they did overlap");
     assert!(parent_saw(&w, "c1").ends_with("rep-A") && parent_saw(&w, "c2").ends_with("rep-B"));
+}
+
+#[tokio::test]
+async fn inner_permit_is_released_when_a_run_is_cancelled() {
+    // C = 2. Two parallel-safe inner calls hold both permits (their tool never answers); dropping the turn cancels them, and the
+    // turn's semaphore (kept by the test, the turn itself is deregistered) is back at C: no permit leaks with the dropped futures.
+    let tr = Arc::new(Rendezvous::new(2, Duration::from_secs(20)));
+    let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")]).run("go", vec![pfast_calls(2), text_turn("REPORT")]);
+    let mut w = world(router, pfast_jobs(&tr, Duration::from_secs(3600)), &["pfast"]).await;
+    w.deps.turn_control = Arc::new(TurnControl::default().with_tool_concurrency(2));
+    make_parallel_safe(&w).await;
+    let turn_ctx = ctx(&w).await;
+    let turn_id = turn_ctx.turn_id.0.clone();
+    let turn = run_turn(&w.deps, turn_ctx, Some("hi".to_string()), Vec::new());
+    // The semaphore is taken while the turn is live: the select drops the turn (deregistering it) before an arm's body runs.
+    let live = &w.deps.live_turns;
+    let held = async {
+        let sem = loop {
+            if let Some(sem) = live.inner_semaphore(&turn_id) {
+                break sem;
+            }
+            tokio::task::yield_now().await;
+        };
+        tokio::time::timeout(Duration::from_secs(30), w.jobs.wait_for_received("pfast", 2)).await.expect("the run never reached its tools");
+        assert_eq!(sem.available_permits(), 0, "both inner calls hold a permit");
+        sem
+    };
+    let sem = tokio::select! {
+        done = turn => panic!("the turn finished while its inner calls were held: {done:?}"),
+        sem = held => sem,
+    };
+    eventually("the cancelled calls release their permits", || async { sem.available_permits() == 2 }).await;
+    assert_eq!(tr.cancelled(), 2, "both inner calls were cancelled mid-flight");
 }
 
 fn with_windows(w: &mut W, windows: &[(&str, u32)]) {
@@ -451,6 +486,20 @@ async fn run_uses_its_models_context_window() {
     assert_eq!(go(&[("small", 64_000)]).await, "context_exhausted", "the run's model has a 64000 window");
     assert_eq!(go(&[]).await, "completed", "twin: no entry, the coordinator window");
     assert_eq!(go(&[("other", 64_000)]).await, "completed", "twin: an entry for another model does not apply");
+}
+
+#[tokio::test]
+async fn a_run_without_its_own_model_uses_the_coordinator_window() {
+    // The profile names no model, so the run runs on the coordinator's model and window like the parent: an entry for that model's name
+    // must not shrink it (the 46000-token prompt fits the 200000 window, not a 64000 one).
+    let mut first = tool_call("r1", "http_get", json!({}));
+    first.insert(1, StreamEvent::Usage { input_tokens: 46_000, output_tokens: Some(5) });
+    let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")]).run("go", vec![first, text_turn("FINAL")]);
+    let mut w = world(router, page_jobs(), &["http_get"]).await;
+    let model = w.deps.model.clone();
+    with_windows(&mut w, &[(model.as_str(), 64_000)]);
+    turn(&w).await;
+    assert_eq!(the_run(&w.pool).await.status, "completed");
 }
 
 #[tokio::test]

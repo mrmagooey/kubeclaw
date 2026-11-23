@@ -2027,6 +2027,7 @@ where
         Prepared::Admitted { call, admitted, tool_source, started } => {
             // D8: an inner call holds one permit of its turn's inner semaphore from after admission until its execution (dispatch and
             // result guard) completes. `settle` never waits on a permit, so a finished sibling parked in the stream cannot deadlock.
+            // `started` was taken at admission, so `duration_ms` includes the wait for an inner permit.
             let _permit = inner_permit(env.deps, env.ctx).await;
             dispatched.store(true, std::sync::atomic::Ordering::SeqCst);
             let Admitted { tool, arguments, rewritten_by, agent } = admitted;
@@ -2056,7 +2057,17 @@ async fn inner_permit(deps: &TurnDeps, ctx: &TurnContext) -> Option<tokio::sync:
     if !matches!(ctx.kind, TurnKind::AgentRun { .. }) {
         return None;
     }
-    deps.live_turns.inner_semaphore(&ctx.turn_id.0)?.acquire_owned().await.ok()
+    let Some(semaphore) = deps.live_turns.inner_semaphore(&ctx.turn_id.0) else {
+        tracing::warn!(turn_id = %ctx.turn_id.0, "an inner call runs without a permit: its turn is not live");
+        return None;
+    };
+    match semaphore.acquire_owned().await {
+        Ok(permit) => Some(permit),
+        Err(_) => {
+            tracing::warn!(turn_id = %ctx.turn_id.0, "an inner call runs without a permit: the turn's inner semaphore is closed");
+            None
+        }
+    }
 }
 
 /// After dispatch: the rewrite note, then the result guard (it sees the RAW result, before `normalize_tool_content` stages any rich

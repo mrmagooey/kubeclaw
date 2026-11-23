@@ -7,7 +7,7 @@
 use crate::llm::{CompletionRequest, Message, StreamEvent, ToolDef};
 use crate::turn::tools::{CallMeta, ToolSource, VisibleTool};
 use crate::turn::{
-    context, end_batch_on_failure, drive_parallel_segment, drive_serial_segment, is_output_truncation, rationale, rich, approval, hooks, metrics,
+    schedule, context, end_batch_on_failure, drive_parallel_segment, drive_serial_segment, is_output_truncation, rationale, rich, approval, hooks, metrics,
     CallEnv, ModelCall, Transcript, TurnContext, TurnDeps, TurnKind, TurnTrail, OUTPUT_LIMIT_MARKER,
 };
 use crate::turn::agent::AgentAdmission;
@@ -292,7 +292,10 @@ async fn drive(
         .and_then(|n| u32::try_from(n).ok())
         .map_or(deps.max_output_tokens, |n| n.min(deps.max_output_tokens));
     let max_iterations = usize::try_from(adm.profile.max_iterations).unwrap_or(1).clamp(1, crate::turn::MAX_TURN_ITERATIONS);
-    let window = deps.turn_control.agent_run_limits().window_for(&model, deps.context_window_tokens);
+    // The per-model window applies only to a model the profile names; otherwise the run sizes by the coordinator window, as the parent does.
+    let window = adm.profile.model.as_deref().map_or(deps.context_window_tokens, |m| {
+        deps.turn_control.agent_run_limits().window_for(m, deps.context_window_tokens)
+    });
     let limit = context::threshold(window).saturating_sub(u64::from(max_out));
     let inject_rationale = deps.turn_control.tool_rationale();
     let tool_defs: Vec<ToolDef> = visible
@@ -322,7 +325,7 @@ async fn drive(
         publish(shared, state, trail);
         let (rendered, estimate) = prompt_and_estimate(&state.ctxw, window, &tool_defs, &system);
         if estimate >= limit {
-            return end_with_report(deps, state, trail, shared, &model, &system, max_out, window, limit, RunStatus::ContextExhausted).await;
+            return end_with_report(deps, state, trail, shared, &model, &system, max_out, window, RunStatus::ContextExhausted).await;
         }
         let req = CompletionRequest { model: model.clone(), system: Some(system.clone()), messages: rendered, tools: tool_defs.clone(), max_tokens: max_out };
         let collected = collect(deps, req, visible, trail).await;
@@ -377,11 +380,11 @@ async fn drive(
         // its siblings; each inner dispatch holds one permit of the turn's inner semaphore (`execute_with`), which bounds the turn.
         let concurrency = deps.turn_control.tool_concurrency();
         let eligible = if concurrency > 1 {
-            crate::turn::schedule::eligibility(deps.jobs.as_ref(), visible, calls.iter().map(|c| c.name.as_str()))
+            schedule::eligibility(deps.jobs.as_ref(), visible, calls.iter().map(|c| c.name.as_str()))
         } else {
             vec![false; calls.len()]
         };
-        for segment in crate::turn::schedule::partition_segments(&eligible) {
+        for segment in schedule::partition_segments(&eligible) {
             let range = segment.start..segment.end;
             let driven = if segment.parallel && range.len() > 1 {
                 drive_parallel_segment(env, &calls, range, concurrency, &dispatched, &mut state.ctxw, rich, false).await
@@ -396,7 +399,7 @@ async fn drive(
             }
         }
     }
-    end_with_report(deps, state, trail, shared, &model, &system, max_out, window, limit, RunStatus::MaxIterations).await
+    end_with_report(deps, state, trail, shared, &model, &system, max_out, window, RunStatus::MaxIterations).await
 }
 
 fn failed_text(last: &str, generic: &str) -> String {
@@ -419,9 +422,9 @@ async fn end_with_report(
     system: &str,
     max_out: u32,
     window: u32,
-    limit: u64,
     status: RunStatus,
 ) -> (RunStatus, String) {
+    let limit = context::threshold(window).saturating_sub(u64::from(max_out));
     let transcript = Transcript::Memory(&state.next_id);
     let line = json!(FINAL_REPORT_LINE);
     let Ok(id) = transcript.append(deps, "user", &line, None).await else {
