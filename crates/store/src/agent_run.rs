@@ -53,6 +53,10 @@ impl RunStatus {
 }
 
 /// One attachment passed to a run (docs/specs/2026-11-23-v2-subagent-attachments.md A7): the summary of the handle at admission, no bytes.
+///
+/// `name` is untrusted user text. The store keeps it as given: the admission site (`run_attachment` in the coordinator's agent turn)
+/// sanitises it ONCE when it builds this value (control and bidi/format characters stripped, basename only, NFC, at most 200
+/// characters, empty becomes `None`), so every reader of a stored run can rely on that.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RunAttachment {
     pub handle: String,

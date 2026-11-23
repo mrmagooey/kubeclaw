@@ -340,16 +340,20 @@ fn plausible_profile_name(name: &str) -> bool {
         && name.split('_').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
 }
 
+/// The run's copy of a handle's summary. The name is untrusted user text that reaches the subagent's prompt, so it is sanitised ONCE
+/// here with the platform's attachment-name sanitiser (controls, bidi and other format characters stripped, basename only, NFC, at most
+/// 200 characters); a name that sanitises to nothing is `None`.
+fn run_attachment(summary: &attachment_handle::AttachmentSummary) -> RunAttachment {
+    let mut a = RunAttachment::from(summary);
+    a.name = summary.name.as_deref().and_then(crate::turn::rich::sanitise_attachment_name);
+    a
+}
+
 struct Args {
     profile: String,
     task: String,
     deadline_seconds: Option<u64>,
     attachments: Vec<String>,
-}
-
-/// `^att_[0-9a-f]{12}$`.
-fn plausible_handle(h: &str) -> bool {
-    h.len() == 16 && h.strip_prefix("att_").is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
 }
 
 fn parse_args(mode: AgentToolMode, arguments: &Value) -> Result<Args, PreDispatchRefusal> {
@@ -394,7 +398,7 @@ fn parse_args(mode: AgentToolMode, arguments: &Value) -> Result<Args, PreDispatc
             }
             let mut out: Vec<String> = Vec::with_capacity(items.len());
             for item in items {
-                let Some(h) = item.as_str().filter(|h| plausible_handle(h)) else {
+                let Some(h) = item.as_str().filter(|h| attachment_handle::parse_handle(h).is_some()) else {
                     return Err(invalid("attachments must be handles of the form att_ followed by 12 lowercase hex digits"));
                 };
                 if out.iter().any(|seen| seen == h) {
@@ -460,7 +464,7 @@ pub async fn admit(
     let mut attachments = Vec::with_capacity(args.attachments.len());
     for handle in &args.attachments {
         match attachment_handle::resolve_summary(&deps.pool, ctx.conversation, handle).await {
-            Ok(summary) => attachments.push(RunAttachment::from(&summary)),
+            Ok(summary) => attachments.push(run_attachment(&summary)),
             Err(ResolveError::NotFound | ResolveError::Ambiguous) => {
                 return Ok(Err(refusal(metrics::RefusalKind::Platform, ATTACHMENT_NOT_AVAILABLE, failure::FailureCode::InvalidCall)));
             }
@@ -800,6 +804,34 @@ pub(super) async fn dispatch_background(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn summary_named(name: Option<&str>) -> attachment_handle::AttachmentSummary {
+        attachment_handle::AttachmentSummary {
+            handle: "att_aaaaaaaaaaaa".into(),
+            sha256: "a".repeat(64),
+            channel_instance_id: "c".into(),
+            mime: "application/pdf".into(),
+            size: 3,
+            name: name.map(str::to_string),
+            message_id: Default::default(),
+            sent_at: chrono::Utc::now(),
+        }
+    }
+
+    #[test]
+    fn run_attachment_names_are_sanitised_once() {
+        let name = |n: Option<&str>| run_attachment(&summary_named(n)).name;
+        assert_eq!(name(Some("mine\u{7}.pdf")).as_deref(), Some("mine.pdf"), "control characters");
+        assert_eq!(name(Some("a\u{0}b\u{1b}c\u{7f}d\u{85}e")).as_deref(), Some("abcde"), "C0, DEL and C1");
+        assert_eq!(name(Some("ev\u{202E}il\u{200B}\u{2066}.exe")).as_deref(), Some("evil.exe"), "bidi and zero-width");
+        let long = "x".repeat(300);
+        assert_eq!(name(Some(&long)).map(|n| n.chars().count()), Some(200), "capped");
+        let multi = "é".repeat(300);
+        assert_eq!(name(Some(&multi)).map(|n| n.chars().count()), Some(200), "capped on a char boundary");
+        assert_eq!(name(Some("\u{7}\u{202E}")), None, "empty after stripping");
+        assert_eq!(name(Some("")), None);
+        assert_eq!(name(None), None);
+    }
 
     fn args(attachments: Option<Value>) -> Value {
         let mut v = json!({"profile": "general", "task": "go"});

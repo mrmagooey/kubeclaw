@@ -253,6 +253,14 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, task_id: TaskId, guard: &mut
     let effective: Vec<String> = effective_tools(&visible, deps.jobs.as_ref(), &profile).into_iter().filter(|n| stored.contains(&n.as_str())).collect();
     let remaining = (live.deadline_at - chrono::Utc::now()).to_std().unwrap_or(Duration::ZERO);
     let deadline = tokio::time::Instant::now() + remaining;
+    // A stored value that does not parse is never run without its attachments: fail the run with the fixed internal text.
+    let attachments = match serde_json::from_value(row.attachments.clone()) {
+        Ok(a) => a,
+        Err(error) => {
+            tracing::error!(?error, run = %row.id, "the stored attachments of a background subagent run are unreadable: run failed");
+            return end_failed(deps, row.id, task_id, &row.profile, RUN_FAILED_TEXT, guard).await;
+        }
+    };
     let adm = AgentAdmission {
         run_id: row.id,
         profile,
@@ -261,7 +269,7 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, task_id: TaskId, guard: &mut
         deadline: None,
         guard: None,
         tool_use_id: row.parent_tool_use_id.clone(),
-        attachments: serde_json::from_value(row.attachments.clone()).unwrap_or_default(),
+        attachments,
     };
     // D6: the guard owns the counters, so the watcher's stop path and a dropped future finish the row with what the run spent.
     let counts = guard.counts();
@@ -377,7 +385,7 @@ mod tests {
             started_at: None,
             ended_at: None,
             chain_depth,
-            attachments: Value::Null,
+            attachments: json!([]),
         }
     }
 
