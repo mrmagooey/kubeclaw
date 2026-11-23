@@ -3738,6 +3738,15 @@ fn ending_outcome(ending: &Ending) -> (&'static str, Option<&'static str>) {
     }
 }
 
+/// The deepest depth a turn can have: what the stores can hold (`i32::MAX`); never wraps.
+const MAX_CHAIN_DEPTH: u32 = i32::MAX as u32;
+
+/// D1: a follow-up's depth from the largest stored depth of its delivered tasks (`None`: no row found, counts as 0): one more,
+/// saturating at `MAX_CHAIN_DEPTH`, so a stored `i32::MAX` stays at the maximum instead of wrapping to a small number.
+fn follow_up_depth(max_stored: Option<i32>) -> u32 {
+    u32::try_from(max_stored.unwrap_or(0)).unwrap_or(0).saturating_add(1).min(MAX_CHAIN_DEPTH)
+}
+
 async fn run_turn_inner(
     deps: &TurnDeps,
     ctx: TurnContext,
@@ -3773,10 +3782,10 @@ async fn run_turn_inner(
     } else {
         let ids: Vec<_> = injections.iter().map(|i| i.task_id).collect();
         match kubeclaw_store::task::max_chain_depth(&deps.pool, &ids).await {
-            Ok(max) => u32::try_from(max.unwrap_or(0)).unwrap_or(0).saturating_add(1),
+            Ok(max) => follow_up_depth(max),
             Err(error) => {
                 tracing::error!(?error, turn_id = %ctx.turn_id.0, "reading the chain depth of a follow-up's tasks failed; counting it as the deepest");
-                i32::MAX as u32
+                MAX_CHAIN_DEPTH
             }
         }
     };
@@ -5599,6 +5608,18 @@ mod ending_outcome_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn follow_up_depth_saturates_and_never_wraps() {
+        assert_eq!(super::follow_up_depth(None), 1);
+        assert_eq!(super::follow_up_depth(Some(0)), 1);
+        assert_eq!(super::follow_up_depth(Some(3)), 4);
+        assert_eq!(super::follow_up_depth(Some(-5)), 1, "a negative (impossible: CHECK >= 0) reads as 0");
+        assert_eq!(super::follow_up_depth(Some(i32::MAX)), i32::MAX as u32, "no wrap");
+        assert_eq!(super::follow_up_depth(Some(i32::MAX - 1)), i32::MAX as u32);
+        // Still refused at the largest allowed limit (10).
+        assert!(super::follow_up_depth(Some(i32::MAX)) > 10);
+    }
+
 
     fn msg(decision: approval::Decision, operator: bool, surface: approval::Surface) -> approval::DecisionMsg {
         approval::DecisionMsg { decision, operator, surface, ack: None }

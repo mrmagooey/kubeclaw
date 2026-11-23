@@ -197,10 +197,15 @@ async fn stopped_status(deps: &TurnDeps, task_id: TaskId) -> RunStatus {
     }
 }
 
+/// The chain depth a background run registers its live turn with: its row's depth (the depth of the turn that started it), saturating.
+fn run_live_depth(row: &RunRow) -> u32 {
+    u32::try_from(row.chain_depth).unwrap_or(0)
+}
+
 /// One run, from claim to its last write. Every exit drops the `LiveTurnGuard` (the run's delegations die with it).
 async fn execute(deps: &Arc<TurnDeps>, row: RunRow, task_id: TaskId, guard: &mut RunRowGuard) {
     let ctx = background_context(&row);
-    let _live = match deps.live_turns.register(&ctx.turn_id.0, u32::try_from(row.chain_depth).unwrap_or(0), deps.turn_control.tool_concurrency()) {
+    let _live = match deps.live_turns.register(&ctx.turn_id.0, run_live_depth(&row), deps.turn_control.tool_concurrency()) {
         Ok(g) => g,
         Err(_) => {
             tracing::error!(run = %row.id, "a fresh background turn id was already live");
@@ -329,6 +334,45 @@ async fn end_failed(deps: &TurnDeps, run_id: Uuid, task_id: TaskId, profile: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn row_with_depth(chain_depth: i32) -> RunRow {
+        let now = chrono::Utc::now();
+        RunRow {
+            id: Uuid::new_v4(),
+            profile: "general".into(),
+            mode: "background".into(),
+            principal: Uuid::new_v4(),
+            conversation_id: Uuid::new_v4(),
+            channel_instance_id: "c".into(),
+            conversation_ref: "r".into(),
+            parent_turn_id: "t".into(),
+            parent_tool_use_id: "u".into(),
+            task_id: None,
+            status: "pending".into(),
+            profile_snapshot: Value::Null,
+            effective_tools: Value::Null,
+            model: None,
+            task_text: String::new(),
+            iterations: 0,
+            tool_calls: 0,
+            model_calls: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            result_preview: String::new(),
+            created_at: now,
+            started_at: None,
+            ended_at: None,
+            chain_depth,
+        }
+    }
+
+    #[test]
+    fn a_run_registers_with_its_rows_depth() {
+        assert_eq!(run_live_depth(&row_with_depth(0)), 0);
+        assert_eq!(run_live_depth(&row_with_depth(4)), 4);
+        assert_eq!(run_live_depth(&row_with_depth(i32::MAX)), i32::MAX as u32, "no wrap at the top");
+        assert_eq!(run_live_depth(&row_with_depth(-1)), 0, "a negative (impossible: CHECK) reads as 0");
+    }
 
     #[test]
     fn the_capacity_text_is_the_spec_one_and_the_limit_text_names_the_real_limit() {

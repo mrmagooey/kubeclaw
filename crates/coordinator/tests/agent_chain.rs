@@ -326,12 +326,3 @@ async fn a_capability_task_started_in_a_follow_up_records_the_depth() {
         .unwrap();
     assert_eq!(started, [2]);
 }
-
-#[test]
-fn a_background_run_registers_its_live_turn_with_the_row_depth() {
-    // The run's inner calls cannot create tasks today, so the registered depth is not observable from outside; pin the wiring.
-    let src = include_str!("../src/task/agent.rs");
-    let at = src.find("deps.live_turns.register(&ctx.turn_id.0").expect("execute registers the run's live turn");
-    let call = &src[at..at + 160];
-    assert!(call.contains("row.chain_depth"), "the run registers with its row's depth: {call}");
-}

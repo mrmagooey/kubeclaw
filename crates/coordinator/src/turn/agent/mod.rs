@@ -348,7 +348,7 @@ fn parse_args(mode: AgentToolMode, arguments: &Value) -> Result<Args, PreDispatc
 
 /// Admits one `run_agent` / `start_agent` call (after `admit_tool_call`'s re-authorization and before the argument guards).
 /// `Ok(Err(refusal))` is a refusal the model sees. Order: arguments, profile authorization (`agent:<name>`, audited, with the run
-/// lineage of `ctx`), profile mode and model, the per-turn cap, the `agent_run` quota, then the effective tool set and, for a
+/// lineage of `ctx`), profile mode and model, the chain-depth limit (`start_agent` only), the per-turn cap, the `agent_run` quota, then the effective tool set and, for a
 /// foreground call, the `running` row. Everything that can be refused for the model's own reasons comes before anything is consumed.
 pub async fn admit(
     deps: &TurnDeps,
