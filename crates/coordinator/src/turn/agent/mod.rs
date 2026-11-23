@@ -31,6 +31,8 @@ pub const START_AGENT_TOOL: &str = "kubeclaw/start_agent";
 /// The one text for an unknown profile, a profile the principal may not use, a profile whose mode does not fit the tool and a
 /// profile whose model is no longer allowed: the model cannot tell them apart.
 pub const PROFILE_NOT_AVAILABLE: &str = "agent profile not available";
+/// The refusal of a `start_agent` from a follow-up turn deeper than `KUBECLAW_AGENT_MAX_CHAIN_DEPTH` (D1).
+pub const CHAIN_LIMIT_REACHED: &str = "subagent chain limit reached";
 /// The per-turn cap (`KUBECLAW_AGENT_MAX_PER_TURN`).
 pub const TURN_LIMIT_REACHED: &str = "subagent limit reached for this turn";
 /// The longest `task`, in characters.
@@ -386,6 +388,11 @@ pub async fn admit(
         tracing::warn!(profile = %profile.name, model = ?profile.model, "agent profile names a model that is no longer allowed: run refused");
         return Ok(Err(not_available()));
     }
+    // D1: a `start_agent` from a turn deeper than the limit is refused BEFORE anything is consumed (a refused chain spends no slot
+    // and no quota). `>` so that a limit of 0 refuses every follow-up and allows inbound turns (depth 0). `run_agent` never chains.
+    if mode == AgentToolMode::Background && deps.live_turns.chain_depth(&ctx.turn_id.0) > limits.max_chain_depth {
+        return Ok(Err(refusal(metrics::RefusalKind::Platform, CHAIN_LIMIT_REACHED, failure::FailureCode::QuotaExceeded)));
+    }
     // The per-turn slot (and the quota below) is spent BEFORE the argument guards run, like `tool_invocation` in `admit_tool_call`
     // (D15): a guard that then refuses the call has still been charged, and the row it opened is closed by `abandon`.
     if !deps.live_turns.consume_agent_slot(&ctx.turn_id.0, limits.max_per_turn) {
@@ -420,7 +427,7 @@ pub async fn admit(
         agent_run::insert(
             &deps.pool,
             &NewRun {
-                chain_depth: 0,
+                chain_depth: deps.live_turns.chain_depth(&ctx.turn_id.0),
                 id: Some(run_id),
                 profile: profile.name.clone(),
                 mode: "foreground".to_string(),
@@ -593,7 +600,7 @@ pub(super) async fn dispatch_background(
     let created = task::create_task(
         &deps.pool,
         &NewTask {
-            chain_depth: 0,
+            chain_depth: deps.live_turns.chain_depth(&ctx.turn_id.0),
             source: "agent",
             id: Some(adm.run_id),
             global_cap: Some(i64::from(deps.turn_control.agent_run_limits().max_background)),
@@ -636,7 +643,7 @@ pub(super) async fn dispatch_background(
     let inserted = agent_run::insert(
         &deps.pool,
         &NewRun {
-            chain_depth: 0,
+            chain_depth: deps.live_turns.chain_depth(&ctx.turn_id.0),
             id: Some(adm.run_id),
             profile: adm.profile.name.clone(),
             mode: "background".to_string(),

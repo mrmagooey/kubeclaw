@@ -112,6 +112,8 @@ pub struct RunRow {
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub ended_at: Option<DateTime<Utc>>,
+    /// The chain depth of the turn that started the run (D1); a background run registers its live turn with it.
+    pub chain_depth: i32,
 }
 
 impl RunRow {
@@ -130,7 +132,7 @@ pub struct RunFilter {
 
 const COLUMNS: &str = "id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
      parent_turn_id, parent_tool_use_id, task_id, status, profile_snapshot, effective_tools, model, task_text, \
-     iterations, tool_calls, model_calls, input_tokens, output_tokens, result_preview, created_at, started_at, ended_at";
+     iterations, tool_calls, model_calls, input_tokens, output_tokens, result_preview, created_at, started_at, ended_at, chain_depth";
 
 /// Inserts the run and returns its id. A `Running` row gets `started_at = now()`; a `Pending` one gets it from
 /// `claim_pending`.
@@ -230,7 +232,7 @@ pub async fn finish_pending_of_ended_tasks(pool: &PgPool) -> anyhow::Result<Vec<
          WHERE r.id = a.id AND r.status = 'pending' AND (t.id IS NULL OR t.status <> 'running') \
          RETURNING r.id, r.profile, r.mode, r.principal, r.conversation_id, r.channel_instance_id, r.conversation_ref, \
             r.parent_turn_id, r.parent_tool_use_id, r.task_id, r.status, r.profile_snapshot, r.effective_tools, r.model, r.task_text, \
-            r.iterations, r.tool_calls, r.model_calls, r.input_tokens, r.output_tokens, r.result_preview, r.created_at, r.started_at, r.ended_at",
+            r.iterations, r.tool_calls, r.model_calls, r.input_tokens, r.output_tokens, r.result_preview, r.created_at, r.started_at, r.ended_at, r.chain_depth",
     )
     .fetch_all(pool)
     .await?)

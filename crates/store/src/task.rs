@@ -509,6 +509,13 @@ pub async fn create_task(pool: &PgPool, new: &NewTask<'_>) -> anyhow::Result<Cre
     Ok(outcome)
 }
 
+/// D1: the largest `chain_depth` among the given task rows (any source), `None` when none of them exists. A follow-up turn's depth is
+/// one more than this.
+pub async fn max_chain_depth(pool: &PgPool, ids: &[TaskId]) -> anyhow::Result<Option<i32>> {
+    let ids: Vec<uuid::Uuid> = ids.iter().map(|i| i.0).collect();
+    Ok(sqlx::query_scalar("SELECT max(chain_depth) FROM task WHERE id = ANY($1)").bind(&ids).fetch_one(pool).await?)
+}
+
 pub async fn get_task(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<TaskRow>> {
     let raw: Option<TaskRowRaw> = sqlx::query_as(&format!("SELECT {COLS} FROM task WHERE id = $1"))
         .bind(id.0)

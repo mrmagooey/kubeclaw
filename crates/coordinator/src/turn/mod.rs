@@ -3765,7 +3765,22 @@ async fn run_turn_inner(
     // keyed by turn id alone, so a second run under the same id would pass it and
     // spend the first turn's budget. No LLM/tool/hook work, no tokens minted; the
     // channel still gets its terminal message, with the fixed generic error.
-    let _live = match deps.live_turns.register(&ctx.turn_id.0, 0, deps.turn_control.tool_concurrency()) {
+    // D1: a follow-up is one level deeper than the deepest task it delivers (any source, single or group); inbound and scheduled
+    // turns are 0. Computed BEFORE the turn goes live so every task or run it creates is stamped with it. A failed read refuses
+    // nothing here but counts as the deepest possible, so a chain cannot grow through a database error.
+    let depth = if injections.is_empty() {
+        0
+    } else {
+        let ids: Vec<_> = injections.iter().map(|i| i.task_id).collect();
+        match kubeclaw_store::task::max_chain_depth(&deps.pool, &ids).await {
+            Ok(max) => u32::try_from(max.unwrap_or(0)).unwrap_or(0).saturating_add(1),
+            Err(error) => {
+                tracing::error!(?error, turn_id = %ctx.turn_id.0, "reading the chain depth of a follow-up's tasks failed; counting it as the deepest");
+                i32::MAX as u32
+            }
+        }
+    };
+    let _live = match deps.live_turns.register(&ctx.turn_id.0, depth, deps.turn_control.tool_concurrency()) {
         Ok(g) => g,
         Err(_) => {
             tracing::error!(turn_id = %ctx.turn_id.0, "turn refused: its id is already live");

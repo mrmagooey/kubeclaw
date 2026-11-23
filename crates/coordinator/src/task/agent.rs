@@ -200,7 +200,7 @@ async fn stopped_status(deps: &TurnDeps, task_id: TaskId) -> RunStatus {
 /// One run, from claim to its last write. Every exit drops the `LiveTurnGuard` (the run's delegations die with it).
 async fn execute(deps: &Arc<TurnDeps>, row: RunRow, task_id: TaskId, guard: &mut RunRowGuard) {
     let ctx = background_context(&row);
-    let _live = match deps.live_turns.register(&ctx.turn_id.0, 0, deps.turn_control.tool_concurrency()) {
+    let _live = match deps.live_turns.register(&ctx.turn_id.0, u32::try_from(row.chain_depth).unwrap_or(0), deps.turn_control.tool_concurrency()) {
         Ok(g) => g,
         Err(_) => {
             tracing::error!(run = %row.id, "a fresh background turn id was already live");

@@ -701,7 +701,7 @@ async fn start_inner(
     let outcome = task::create_task(
         &deps.pool,
         &NewTask {
-            chain_depth: 0,
+            chain_depth: deps.live_turns.chain_depth(&ctx.turn_id.0),
             source: "job",
             id: Some(task_id.0),
             global_cap: Some(deps.background.config.max_jobs),

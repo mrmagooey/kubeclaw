@@ -1,0 +1,337 @@
+//! Subagent hardening, D1 (docs/specs/2026-11-23-v2-subagent-hardening.md): the depth of a turn and the chain limit.
+//!
+//! An inbound turn is depth 0; a follow-up turn is 1 + the largest `task.chain_depth` of the tasks it delivers (single or group, any
+//! source); every task and run a turn creates records its depth; `start_agent` (and only it) is refused when the turn's depth is
+//! greater than `KUBECLAW_AGENT_MAX_CHAIN_DEPTH`, BEFORE the per-turn slot and the `agent_run` quota are spent.
+//!
+//! The model is one provider: a run's requests (the subagent system prefix) answer `REPORT`, everything else is the scripted parent.
+//! Follow-up depths are set by writing `task.chain_depth` on a seeded, completed task, then one tick delivers it. Every refusal test
+//! has an accepted twin that differs only in the property under test.
+
+mod common;
+
+use async_trait::async_trait;
+use common::{grant_both, insert_background_tool, rich_deps, result_text, slow_task_meta, task_world, tool, turn_ctx, RecordingSink};
+use kubeclaw_coordinator::jobs::FakeJobRunner;
+use kubeclaw_coordinator::llm::{CompletionRequest, CompletionStream, FakeLlm, LlmProvider, StreamEvent};
+use kubeclaw_coordinator::task::background::BackgroundJobs;
+use kubeclaw_coordinator::task::tools::JoinTasksBuiltin;
+use kubeclaw_coordinator::task::{task_tick_and_wait, task_tick_groups_and_wait};
+use kubeclaw_coordinator::turn::agent::{CHAIN_LIMIT_REACHED, SYSTEM_PREFIX, TURN_LIMIT_REACHED};
+use kubeclaw_coordinator::turn::control::{AgentRunLimits, TurnControl};
+use kubeclaw_coordinator::turn::tools::{BuiltinTool, CallMeta};
+use kubeclaw_coordinator::turn::{run_turn, TurnDeps, TurnKind};
+use kubeclaw_coordinator::{CallResult, FakeCapability};
+use kubeclaw_store::task::{self as store_task, TaskId};
+use kubeclaw_store::PrincipalId;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+use uuid::Uuid;
+
+const START: &str = "kubeclaw/start_agent";
+const RUN: &str = "kubeclaw/run_agent";
+const WAIT: Duration = Duration::from_secs(30);
+const CHAN: &str = "chan-1";
+const CONV: &str = "c1";
+
+struct Model {
+    parent: FakeLlm,
+}
+
+#[async_trait]
+impl LlmProvider for Model {
+    async fn complete(&self, req: CompletionRequest) -> anyhow::Result<CompletionStream> {
+        if req.system.as_deref().is_some_and(|s| s.starts_with(SYSTEM_PREFIX)) {
+            return Ok(Box::pin(futures::stream::iter(vec![
+                Ok(StreamEvent::TextDelta("REPORT".to_string())),
+                Ok(StreamEvent::End { stop_reason: "end_turn".into() }),
+            ])));
+        }
+        self.parent.complete(req).await
+    }
+    fn supports_images(&self) -> bool {
+        true
+    }
+}
+
+fn text_turn(t: &str) -> Vec<StreamEvent> {
+    vec![StreamEvent::TextDelta(t.to_string()), StreamEvent::End { stop_reason: "end_turn".into() }]
+}
+
+fn calls(list: &[(&str, &str, Value)]) -> Vec<StreamEvent> {
+    let mut ev: Vec<StreamEvent> = list
+        .iter()
+        .map(|(id, name, args)| StreamEvent::ToolCall { id: id.to_string(), name: name.to_string(), arguments: args.clone() })
+        .collect();
+    ev.push(StreamEvent::End { stop_reason: "tool_use".into() });
+    ev
+}
+
+fn agent_call<'a>(id: &'a str, tool: &'static str, task: &str) -> (&'a str, &'static str, Value) {
+    (id, tool, json!({"profile": "general", "task": task}))
+}
+
+struct W {
+    pool: PgPool,
+    _g: kubeclaw_test_support::Guard,
+    deps: Arc<TurnDeps>,
+    model: Arc<Model>,
+    principal: PrincipalId,
+}
+
+fn limits(max_chain_depth: u32) -> AgentRunLimits {
+    AgentRunLimits { max_chain_depth, ..AgentRunLimits::default() }
+}
+
+/// alice on `chan-1` / `c1`, granted `start_agent`, `run_agent`, the seeded `general` profile, the background tool `slow` and the
+/// capability `echo` (tasks); the model answers `script` for the parent.
+async fn world(script: Vec<Vec<StreamEvent>>, limits: AgentRunLimits) -> W {
+    let (pool, g) = kubeclaw_test_support::fresh_db().await;
+    let t = task_world(&pool, json!({"tasks": true}), true).await;
+    insert_background_tool(&pool, "slow", 3600, json!({})).await;
+    for r in ["tool:slow", "tool:kubeclaw/start_agent", "tool:kubeclaw/run_agent", "agent:general"] {
+        grant_both(&pool, &t.principal, CHAN, r).await;
+    }
+    let model = Arc::new(Model { parent: FakeLlm::scripted(script) });
+    let cap = FakeCapability::new(
+        vec![tool("slow_task")],
+        HashMap::from([("slow_task".to_string(), CallResult { content: json!([{"type": "text", "text": "scan started"}]), is_error: false })]),
+    )
+    .with_meta("slow_task", slow_task_meta("Inner-1", 3600, "inner scan"));
+    let mut deps = rich_deps(pool.clone(), model.clone(), Arc::new(cap), Arc::new(RecordingSink::default()));
+    deps.jobs = Arc::new(FakeJobRunner::new(HashMap::new()));
+    deps.background = Arc::new(BackgroundJobs::new(Default::default()));
+    deps.turn_control = Arc::new(TurnControl::new(Duration::from_secs(60)).with_agent_run_limits(limits));
+    W { pool, _g: g, deps: Arc::new(deps), model, principal: t.principal }
+}
+
+async fn inbound(w: &W) {
+    let ctx = turn_ctx(&w.pool, w.principal, CHAN, CONV).await;
+    tokio::time::timeout(WAIT, run_turn(&w.deps, ctx, Some("hi".to_string()), Vec::new()))
+        .await
+        .expect("run_turn must not hang")
+        .expect("run_turn");
+}
+
+async fn tick(w: &W) -> Vec<(TaskId, kubeclaw_coordinator::task::delivery::DeliveryOutcome)> {
+    tokio::time::timeout(WAIT, task_tick_and_wait(&w.deps)).await.expect("a tick must not hang")
+}
+
+fn text() -> Value {
+    json!([{"type": "text", "text": "ok"}])
+}
+
+/// A completed `echo` task in `c1` whose recorded depth is `depth`: its delivery is the follow-up of depth `depth + 1`.
+async fn seeded(w: &W, ext: &str, depth: i32) -> store_task::TaskRow {
+    let row = common::completed_task(&w.pool, w.principal, CONV, ext, text(), false).await;
+    set_depth(&w.pool, row.id, depth).await;
+    row
+}
+
+async fn set_depth(pool: &PgPool, id: TaskId, depth: i32) {
+    sqlx::query("UPDATE task SET chain_depth = $2 WHERE id = $1").bind(id.0).bind(depth).execute(pool).await.unwrap();
+}
+
+/// The depths recorded on the `source` tasks, oldest first.
+async fn task_depths(pool: &PgPool, source: &str) -> Vec<i32> {
+    sqlx::query_scalar("SELECT chain_depth FROM task WHERE source = $1 ORDER BY created_at, id").bind(source).fetch_all(pool).await.unwrap()
+}
+
+async fn run_depths(pool: &PgPool, mode: &str) -> Vec<i32> {
+    sqlx::query_scalar("SELECT chain_depth FROM agent_run WHERE mode = $1 ORDER BY created_at, id").bind(mode).fetch_all(pool).await.unwrap()
+}
+
+/// What the parent saw as the result of its call `id`, in its last request.
+fn parent_saw(w: &W, id: &str) -> String {
+    result_text(w.model.parent.requests().last().expect("a parent request"), id)
+}
+
+/// A follow-up of `seeded_depth` whose model starts a background agent, `max` the chain limit. Returns the world after the tick.
+async fn follow_up_starting_agent(seeded_depth: i32, max: u32) -> W {
+    let w = world(vec![calls(&[agent_call("s1", START, "chain")]), text_turn("ok")], limits(max)).await;
+    seeded(&w, "t1", seeded_depth).await;
+    tick(&w).await;
+    w
+}
+
+#[tokio::test]
+async fn follow_up_depth_is_one_plus_the_max_of_delivered_tasks() {
+    // Inbound: depth 0. A turn that delivers no task records 0 on its task and run (twin of every follow-up below).
+    let w = world(vec![calls(&[agent_call("s1", START, "t")]), text_turn("ok")], limits(10)).await;
+    inbound(&w).await;
+    assert_eq!(task_depths(&w.pool, "agent").await, [0]);
+    assert_eq!(run_depths(&w.pool, "background").await, [0]);
+
+    // Single: the follow-up of a depth-2 task is depth 3, and what it starts records 3 on both rows.
+    let w = follow_up_starting_agent(2, 10).await;
+    assert_eq!(task_depths(&w.pool, "agent").await, [3]);
+    assert_eq!(run_depths(&w.pool, "background").await, [3]);
+
+    // Group, mixed sources: a capability task (1), a job (4), a capability task (0) delivered together: 1 + max = 5.
+    let w = world(vec![calls(&[agent_call("s1", START, "from group")]), text_turn("ok")], limits(10)).await;
+    let a = common::running_task(&w.pool, w.principal, CONV, "ga").await;
+    let b = common::running_task(&w.pool, w.principal, CONV, "gb").await;
+    let job = common::create_job_row(&w.pool, w.principal, CHAN, CONV, "slow", None).await;
+    let join = JoinTasksBuiltin::new(w.pool.clone());
+    let ctx = turn_ctx(&w.pool, w.principal, CHAN, CONV).await;
+    join.call(&ctx, json!({"task_ids": [a.id.0.to_string(), b.id.0.to_string(), job.id.0.to_string()]}), CallMeta { group_size: 1 })
+        .await
+        .unwrap();
+    for (row, depth) in [(&a, 1), (&b, 0), (&job, 4)] {
+        set_depth(&w.pool, row.id, depth).await;
+    }
+    for ext in ["ga", "gb"] {
+        store_task::complete_task(&w.pool, "capability", "echo", ext, &text(), false).await.unwrap();
+    }
+    store_task::complete_task(&w.pool, "job", "slow", &job.external_id, &text(), false).await.unwrap();
+    let (_rows, groups) = tokio::time::timeout(WAIT, task_tick_groups_and_wait(&w.deps)).await.expect("a tick must not hang");
+    assert_eq!(groups.len(), 1, "one group follow-up: {groups:?}");
+    assert_eq!(task_depths(&w.pool, "agent").await, [5], "1 + max(1, 0, 4)");
+    assert_eq!(run_depths(&w.pool, "background").await, [5]);
+}
+
+#[tokio::test]
+async fn start_agent_is_refused_above_the_max_with_the_fixed_text() {
+    assert_eq!(CHAIN_LIMIT_REACHED, "subagent chain limit reached");
+    // Max 3: a follow-up at depth 4 (a depth-3 task delivered) is refused, a follow-up at depth 3 is accepted.
+    let refused = follow_up_starting_agent(3, 3).await;
+    assert_eq!(parent_saw(&refused, "s1"), "subagent chain limit reached");
+    assert!(task_depths(&refused.pool, "agent").await.is_empty(), "a refused chain creates no task");
+    assert!(run_depths(&refused.pool, "background").await.is_empty(), "and no run");
+    let audited: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = 'agent:general' AND principal = $1")
+        .bind(refused.principal.0)
+        .fetch_one(&refused.pool)
+        .await
+        .unwrap();
+    assert!(audited >= 1, "the profile authorization of the refused call is audited under agent:<name>");
+
+    let accepted = follow_up_starting_agent(2, 3).await;
+    assert!(!parent_saw(&accepted, "s1").contains("chain limit"), "twin: depth 3 is at the limit, not above it");
+    assert_eq!(task_depths(&accepted.pool, "agent").await, [3]);
+}
+
+#[tokio::test]
+async fn max_zero_allows_inbound_and_refuses_follow_ups() {
+    let w = world(vec![calls(&[agent_call("s1", START, "t")]), text_turn("ok")], limits(0)).await;
+    inbound(&w).await;
+    assert!(!parent_saw(&w, "s1").contains("chain limit"), "an inbound turn (depth 0) may start a run at max 0");
+    assert_eq!(task_depths(&w.pool, "agent").await, [0]);
+
+    let follow = follow_up_starting_agent(0, 0).await;
+    assert_eq!(parent_saw(&follow, "s1"), CHAIN_LIMIT_REACHED, "any follow-up (depth >= 1) is refused at max 0");
+    assert!(task_depths(&follow.pool, "agent").await.is_empty());
+}
+
+#[tokio::test]
+async fn a_chain_through_a_job_task_is_still_counted() {
+    // Max 1. F1 (a follow-up, depth 1) starts a background Job; the Job's follow-up is depth 2 and may not start an agent. A Job that
+    // forgot its creator's depth (recorded 0) would make that follow-up depth 1 and launder the chain.
+    let w = world(
+        vec![
+            calls(&[("j1", "slow", json!({}))]),
+            text_turn("job started"),
+            calls(&[agent_call("s1", START, "late")]),
+            text_turn("ok"),
+        ],
+        limits(1),
+    )
+    .await;
+    seeded(&w, "t1", 0).await;
+    tick(&w).await; // F1: depth 1, starts the Job
+    let job_depths = task_depths(&w.pool, "job").await;
+    assert_eq!(job_depths, [1], "the Job records the depth of the turn that started it");
+    let job: store_task::TaskRow = {
+        let id: Uuid = sqlx::query_scalar("SELECT id FROM task WHERE source = 'job'").fetch_one(&w.pool).await.unwrap();
+        store_task::get_task(&w.pool, TaskId(id)).await.unwrap().unwrap()
+    };
+    store_task::complete_task(&w.pool, "job", &job.capability, &job.external_id, &text(), false).await.unwrap();
+    tick(&w).await; // F2: the Job's follow-up, depth 2
+    assert_eq!(parent_saw(&w, "s1"), CHAIN_LIMIT_REACHED);
+    assert!(task_depths(&w.pool, "agent").await.is_empty());
+}
+
+#[tokio::test]
+async fn refused_chain_spends_no_slot_or_quota() {
+    // One agent per turn and one agent_run token. The follow-up's first call is chain-refused; its second (`run_agent`, never
+    // chain-checked) must still find the slot and the token.
+    let script = |_: ()| vec![calls(&[agent_call("s1", START, "late"), agent_call("r1", RUN, "go")]), text_turn("ok")];
+    let bucket = |w: &W| {
+        let (pool, p) = (w.pool.clone(), w.principal.0);
+        async move {
+            sqlx::query(
+                "INSERT INTO quota_bucket (principal, channel_instance_id, kind, tokens, capacity, refill_per_second, updated_at) \
+                 VALUES ($1, NULL, 'agent_run', 1, 1, 0, now())",
+            )
+            .bind(p)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    let one_slot = |max| AgentRunLimits { max_per_turn: 1, max_chain_depth: max, ..AgentRunLimits::default() };
+
+    let w = world(script(()), one_slot(0)).await;
+    bucket(&w).await;
+    seeded(&w, "t1", 0).await;
+    tick(&w).await;
+    assert_eq!(parent_saw(&w, "s1"), CHAIN_LIMIT_REACHED);
+    let r1 = parent_saw(&w, "r1");
+    assert!(r1.contains("REPORT"), "the slot and the token were still there: {r1}");
+
+    // Twin: the same follow-up with room in the chain DOES spend the slot, so the second call is refused by the per-turn cap.
+    let twin = world(script(()), one_slot(5)).await;
+    bucket(&twin).await;
+    seeded(&twin, "t1", 0).await;
+    tick(&twin).await;
+    assert!(!parent_saw(&twin, "s1").contains("chain limit"));
+    assert_eq!(parent_saw(&twin, "r1"), TURN_LIMIT_REACHED, "an accepted start spends the slot");
+}
+
+#[tokio::test]
+async fn run_agent_is_never_chain_checked() {
+    // Max 0, a follow-up at depth 5: run_agent still runs, and its row records the depth for audit.
+    let w = world(vec![calls(&[agent_call("r1", RUN, "go")]), text_turn("ok")], limits(0)).await;
+    seeded(&w, "t1", 4).await;
+    tick(&w).await;
+    assert!(parent_saw(&w, "r1").contains("REPORT"), "{}", parent_saw(&w, "r1"));
+    assert_eq!(run_depths(&w.pool, "foreground").await, [5]);
+}
+
+#[tokio::test]
+async fn inner_attach_task_is_a_no_op_in_a_run() {
+    // A capability result carrying a task handle starts a task in a parent turn; the same call inside a run starts none.
+    for (kind, tasks) in [(TurnKind::Inbound, 1), (TurnKind::AgentRun { run: Uuid::new_v4() }, 0)] {
+        let w = world(vec![calls(&[("c1", "echo__slow_task", json!({}))]), text_turn("end")], limits(3)).await;
+        let mut ctx = turn_ctx(&w.pool, w.principal, CHAN, CONV).await;
+        ctx.kind = kind;
+        tokio::time::timeout(WAIT, run_turn(&w.deps, ctx, Some("hi".to_string()), Vec::new())).await.unwrap().unwrap();
+        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM task WHERE source = 'capability'").fetch_one(&w.pool).await.unwrap();
+        assert_eq!(n, tasks);
+    }
+}
+
+#[tokio::test]
+async fn a_capability_task_started_in_a_follow_up_records_the_depth() {
+    // The capability create site (task/create.rs): a follow-up of a depth-1 task is depth 2, and the task it starts records 2.
+    let w = world(vec![calls(&[("c1", "echo__slow_task", json!({}))]), text_turn("ok")], limits(3)).await;
+    let seeded = seeded(&w, "t1", 1).await;
+    tick(&w).await;
+    let started: Vec<i32> = sqlx::query_scalar("SELECT chain_depth FROM task WHERE source = 'capability' AND id <> $1 ORDER BY created_at")
+        .bind(seeded.id.0)
+        .fetch_all(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(started, [2]);
+}
+
+#[test]
+fn a_background_run_registers_its_live_turn_with_the_row_depth() {
+    // The run's inner calls cannot create tasks today, so the registered depth is not observable from outside; pin the wiring.
+    let src = include_str!("../src/task/agent.rs");
+    let at = src.find("deps.live_turns.register(&ctx.turn_id.0").expect("execute registers the run's live turn");
+    let call = &src[at..at + 160];
+    assert!(call.contains("row.chain_depth"), "the run registers with its row's depth: {call}");
+}
