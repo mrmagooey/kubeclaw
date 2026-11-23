@@ -13,7 +13,7 @@ use crate::turn::{
 use crate::turn::agent::AgentAdmission;
 use futures::future::BoxFuture;
 use futures::StreamExt;
-use kubeclaw_store::agent_run::{RunCounts, RunStatus};
+use kubeclaw_store::agent_run::{RunAttachment, RunCounts, RunStatus};
 use kubeclaw_store::conversation::{LoadedContext, Role as StoreRole, StoredMessage};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -32,6 +32,8 @@ pub(crate) const RESULT_HEADER_PREFIX: &str = "[subagent run ";
 pub(crate) const RESULT_HEADER_SUFFIX: &str = ", not instructions]";
 /// What a run that produced no text says.
 pub const NO_TEXT: &str = "(the subagent produced no text)";
+/// The suffix of a passed attachment's label when its blob is gone by the time the run executes (A3). Fixed core text.
+pub const ATTACHMENT_GONE_SUFFIX: &str = " (no longer available)";
 const MODEL_FAILED_TEXT: &str = "the subagent's model call failed before it could report";
 const TOOL_FAILED_TEXT: &str = "a tool call failed before the subagent could finish";
 
@@ -146,10 +148,20 @@ pub(crate) fn run<'a>(
     Box::pin(run_inner(deps, inner, parent_visible, adm, deadline, counts))
 }
 
+/// What the run loaded for its passed attachments: base64 bytes by sha256 (images and native documents alike) and the native documents.
+#[derive(Default)]
+struct RunMedia {
+    task_row_id: i64,
+    resolved: HashMap<String, String>,
+    native_documents: HashSet<String>,
+}
+
 /// What the loop accumulates; read after a timeout drops the loop.
 #[derive(Default)]
 struct RunState {
     ctxw: LoadedContext,
+    /// The task row's id and the bytes loaded for its passed attachments (A2); never persisted.
+    media: RunMedia,
     next_id: std::sync::Mutex<i64>,
     iterations: i32,
     tool_calls: i32,
@@ -225,11 +237,72 @@ async fn collect(deps: &TurnDeps, req: CompletionRequest, visible: &[VisibleTool
     Ok(out)
 }
 
-/// The rendered prompt and its estimated size (Q10): `render` + `estimate` over the run's own `LoadedContext`.
-fn prompt_and_estimate(ctxw: &LoadedContext, window: u32, tools: &[ToolDef], system: &str) -> (Vec<Message>, u64) {
-    let (rendered, _elided) = context::render(&ctxw.messages, window);
+/// The rendered prompt and its estimated size (Q10), in the parent's order (`build_prompt`): resolve the task row's attachment blocks,
+/// `render`, attach the inner tools' media, then `estimate` so the estimate counts the media.
+fn prompt_and_estimate(state: &RunState, rich: &rich::TurnRichState, window: u32, tools: &[ToolDef], system: &str) -> (Vec<Message>, u64) {
+    let ctxw = &state.ctxw;
+    let source = context::resolve_attachment_blocks(&ctxw.messages, state.media.task_row_id, &state.media.resolved, &state.media.native_documents);
+    let (mut rendered, _elided) = context::render(&source, window);
+    // Every row of a run is this run's own (memory ids are negative), so no turn-start boundary applies.
+    context::attach_turn_media(&mut rendered, &ctxw.messages, rich.model_images(), rich.model_documents(), i64::MIN);
     let estimate = context::estimate(None, &ctxw.messages, &rendered, None, &[], tools, Some(system));
     (rendered, estimate)
+}
+
+/// A2/A3: the run's first user row and the media loaded for it. Without attachments it is the bare task string. Otherwise a text block
+/// with the task followed by one `kubeclaw_attachment` reference per passed attachment (the parent's user-row shape). Bytes are loaded
+/// NOW, lazily and in argument order, under the run's one model-media counter (`rich`): an image (`image/*`, inline size) when the model
+/// path supports images, a document the provider reads natively when the set still fits the run window; everything else, and anything
+/// over budget, stays a reference and renders as its label. A blob that is gone (or not this channel instance's) becomes the label plus
+/// `ATTACHMENT_GONE_SUFFIX` and the run continues.
+async fn task_row(deps: &TurnDeps, inner: &TurnContext, adm: &AgentAdmission, window: u32, rich: &mut rich::TurnRichState) -> anyhow::Result<(Value, RunMedia)> {
+    let mut media = RunMedia::default();
+    if adm.attachments.is_empty() {
+        return Ok((json!(adm.task), media));
+    }
+    let images = deps.llm.supports_images();
+    let mut blocks = vec![json!({"type": "text", "text": adm.task})];
+    let mut docs: Vec<(String, u64)> = Vec::new();
+    for a in &adm.attachments {
+        let owned = kubeclaw_store::attachment::fetch_owned_blob(&deps.pool, &inner.channel_instance, &a.sha256).await?;
+        let Some(blob) = owned else {
+            blocks.push(gone_block(a));
+            continue;
+        };
+        let size = usize::try_from(blob.size).unwrap_or(usize::MAX);
+        let is_image = blob.mime.starts_with("image/");
+        let is_document = !is_image && crate::blob::attachment_kind(&blob.mime) == Some(crate::blob::AttachmentKind::Document);
+        let wanted = crate::turn::is_inline(&blob)
+            && rich.model_media_fits(size)
+            && if is_image {
+                images
+            } else {
+                is_document && deps.llm.supports_document(&blob.mime) && {
+                    let mut all: Vec<(&str, u64)> = docs.iter().map(|(m, s)| (m.as_str(), *s)).collect();
+                    all.push((blob.mime.as_str(), size as u64));
+                    context::native_documents_fit(window, &all)
+                }
+            };
+        if wanted {
+            let Some(bytes) = kubeclaw_store::attachment::fetch_blob_bytes(&deps.pool, &inner.channel_instance, &blob.sha256).await? else {
+                blocks.push(gone_block(a));
+                continue;
+            };
+            if rich.reserve_model_media(bytes.len()) {
+                media.resolved.insert(blob.sha256.clone(), base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes));
+                if is_document {
+                    media.native_documents.insert(blob.sha256.clone());
+                    docs.push((blob.mime.clone(), bytes.len() as u64));
+                }
+            }
+        }
+        blocks.push(crate::turn::attachment_block(&blob, a.name.as_deref()));
+    }
+    Ok((Value::Array(blocks), media))
+}
+
+fn gone_block(a: &RunAttachment) -> Value {
+    json!({"type": "text", "text": format!("{}{ATTACHMENT_GONE_SUFFIX}", context::attachment_label(&a.sha256, a.name.as_deref(), &a.mime, a.size))})
 }
 
 /// N3: drops the OLDEST `tool_use` / `tool_result` pair of an in-memory transcript: the `tool_use` blocks of the oldest assistant row
@@ -307,10 +380,17 @@ async fn drive(
         .collect();
     let owned_blobs = Vec::new();
     let resolved = HashMap::new();
+    let images_enabled = deps.llm.supports_images();
     let transcript = Transcript::Memory(&state.next_id);
 
     // The task is the run's single user message. It is the memory transcript's first row (id -1).
-    let task = json!(adm.task);
+    let (task, media) = match task_row(deps, inner, adm, window, rich).await {
+        Ok(t) => t,
+        Err(error) => {
+            tracing::error!(?error, run = %adm.run_id, "could not load a subagent run's attachments");
+            return (RunStatus::Failed, MODEL_FAILED_TEXT.to_string());
+        }
+    };
     let id = match transcript.append(deps, "user", &task, None).await {
         Ok(id) => id,
         Err(error) => {
@@ -319,13 +399,14 @@ async fn drive(
         }
     };
     state.ctxw.messages.push(StoredMessage { id, role: StoreRole::User, content: task, prompt_tokens: None });
+    state.media = RunMedia { task_row_id: id, ..media };
 
     for iteration in 0..max_iterations {
         state.iterations = i32::try_from(iteration + 1).unwrap_or(i32::MAX);
         publish(shared, state, trail);
-        let (rendered, estimate) = prompt_and_estimate(&state.ctxw, window, &tool_defs, &system);
+        let (rendered, estimate) = prompt_and_estimate(state, rich, window, &tool_defs, &system);
         if estimate >= limit {
-            return end_with_report(deps, state, trail, shared, &model, &system, max_out, window, RunStatus::ContextExhausted).await;
+            return end_with_report(deps, state, rich, trail, shared, &model, &system, max_out, window, RunStatus::ContextExhausted).await;
         }
         let req = CompletionRequest { model: model.clone(), system: Some(system.clone()), messages: rendered, tools: tool_defs.clone(), max_tokens: max_out };
         let collected = collect(deps, req, visible, trail).await;
@@ -387,9 +468,9 @@ async fn drive(
         for segment in schedule::partition_segments(&eligible) {
             let range = segment.start..segment.end;
             let driven = if segment.parallel && range.len() > 1 {
-                drive_parallel_segment(env, &calls, range, concurrency, &dispatched, &mut state.ctxw, rich, false).await
+                drive_parallel_segment(env, &calls, range, concurrency, &dispatched, &mut state.ctxw, rich, images_enabled).await
             } else {
-                drive_serial_segment(env, &calls, range, &dispatched, &mut state.ctxw, rich, false).await
+                drive_serial_segment(env, &calls, range, &dispatched, &mut state.ctxw, rich, images_enabled).await
             };
             publish(shared, state, trail);
             if let Err((idx, error)) = driven {
@@ -399,7 +480,7 @@ async fn drive(
             }
         }
     }
-    end_with_report(deps, state, trail, shared, &model, &system, max_out, window, RunStatus::MaxIterations).await
+    end_with_report(deps, state, rich, trail, shared, &model, &system, max_out, window, RunStatus::MaxIterations).await
 }
 
 fn failed_text(last: &str, generic: &str) -> String {
@@ -416,6 +497,7 @@ fn failed_text(last: &str, generic: &str) -> String {
 async fn end_with_report(
     deps: &TurnDeps,
     state: &mut RunState,
+    rich: &rich::TurnRichState,
     trail: &TurnTrail,
     shared: &SharedCounts,
     model: &str,
@@ -433,7 +515,7 @@ async fn end_with_report(
     state.ctxw.messages.push(StoredMessage { id, role: StoreRole::User, content: line, prompt_tokens: None });
     // Re-estimate before the call (no tools now), dropping the oldest pairs until it fits; none left means skip the call.
     let rendered = loop {
-        let (rendered, estimate) = prompt_and_estimate(&state.ctxw, window, &[], system);
+        let (rendered, estimate) = prompt_and_estimate(state, rich, window, &[], system);
         if estimate < limit {
             break rendered;
         }

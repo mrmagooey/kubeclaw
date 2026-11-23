@@ -281,15 +281,28 @@ impl TurnRichState {
         }
     }
 
+    /// Charges `bytes` of one image or native document to the per-turn model-media counter (10 items / 10 MiB). `false` = over budget;
+    /// nothing is charged. A subagent run charges its passed attachments here before any inner tool image, so the two share ONE counter.
+    pub(crate) fn reserve_model_media(&mut self, bytes: usize) -> bool {
+        if self.model_media_fits(bytes) {
+            self.model_image_count += 1;
+            self.model_image_bytes += bytes;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether `reserve_model_media(bytes)` would succeed now.
+    pub(crate) fn model_media_fits(&self, bytes: usize) -> bool {
+        self.model_image_count < MAX_TURN_MODEL_IMAGES && self.model_image_bytes.saturating_add(bytes) <= MAX_TURN_MODEL_IMAGE_BYTES
+    }
+
     /// `false` = over the R6 budget; the caller still shows the placeholder.
     fn add_model_image(&mut self, tool_use_id: &str, mime: &str, bytes: &[u8]) -> bool {
-        if self.model_image_count >= MAX_TURN_MODEL_IMAGES
-            || self.model_image_bytes + bytes.len() > MAX_TURN_MODEL_IMAGE_BYTES
-        {
+        if !self.reserve_model_media(bytes.len()) {
             return false;
         }
-        self.model_image_count += 1;
-        self.model_image_bytes += bytes.len();
         self.model_images
             .entry(tool_use_id.to_string())
             .or_default()
