@@ -160,7 +160,7 @@ fn changelog_state_gaps_and_spec() {
     assert!(!changelog.contains("subagents are not wired yet"), "stale 'not wired' text");
     assert_mentions("scenario-gaps.md", &read_norm("docs/scenario-gaps.md"), &["Supported (`kubeclaw/run_agent`, `kubeclaw/start_agent`)"]);
     let state = read_norm("docs/PROJECT-STATE.md");
-    for n in 291..=310 {
+    for n in 291..=311 {
         assert!(state.contains(&format!("{n}. **")), "PROJECT-STATE risk {n}");
     }
     assert_mentions(
@@ -193,7 +193,7 @@ fn subagent_attachments_are_documented() {
             "[files not delivered: result too large]",
             "[N file(s) not forwarded: the run did not complete]",
             "10 items / 10 MiB",
-            "Risks 308-310",
+            "Risks 308-311",
         ],
     );
     assert_mentions("tool-author-guide.md", &read_norm("docs/tool-author-guide.md"), &["Attachments and files"]);

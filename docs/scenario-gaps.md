@@ -117,7 +117,7 @@ These recur across scenarios and are the strongest candidates for core work.
 - **Interface gaps (accepted v1 limits, spec 9, PROJECT-STATE risks 291-310):**
   - (low-medium) No nested subagents, no approvals or asks inside a run (gated tools are
     not offered to a run), no stored transcript or compaction, no runs started from the gateway.
-  - (low) Attachments pass into a run by handle and a completed run's files come back to the user (capability author guide 5p, "Attachments and files"); residual risks 308-310.
+  - (low) Attachments pass into a run by handle and a completed run's files come back to the user (capability author guide 5p, "Attachments and files"); residual risks 308-311.
   - (low) Chains of background runs are bounded by `KUBECLAW_AGENT_MAX_CHAIN_DEPTH` (default 3) only when each link ends in `start_agent` (risk 305).
   - (low) Quotas count calls not tokens (risk 115); a coordinator restart fails running runs, one replica assumed (risk 111).
   - (low) The subagent metrics have no HTTP endpoint yet (risk 295).
