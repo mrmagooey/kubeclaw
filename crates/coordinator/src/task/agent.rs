@@ -6,7 +6,7 @@
 //! watcher that re-reads the task row and the principal every `poll_interval` (P3), and completes the task through the ordinary
 //! `complete_task` path, so delivery, `on_task_complete`, groups and `join_tasks` are the existing ones.
 
-use super::background::AGENT_ATTEMPT_TIMEOUT;
+use super::background::{RunHandle, RunStopped, AGENT_ATTEMPT_TIMEOUT};
 use crate::turn::agent::{effective_tools, finish_preview, profile_from_snapshot, result_block, run, run_metrics, AgentAdmission, RunOutcome, RunRowGuard};
 use crate::turn::tools::visible_tool_list_with_agent_models;
 use crate::turn::{TurnContext, TurnDeps, TurnKind};
@@ -90,77 +90,73 @@ fn mode_label(mode: &str) -> &'static str {
     }
 }
 
-/// The agent pass of a task tick (R1): reconciles once per process, finishes pending rows whose task has ended, then claims pending rows
-/// in batches and spawns each. Returns how many runs it started. It only claims and spawns: a run never blocks it.
-///
-/// Single-replica assumption (risk 111): the startup reconcile fails EVERY `running` run, which is only right when no other coordinator
-/// replica is running agent runs against the same database. A cancel on another replica reaches a run through the watcher's database
-/// polls, one poll later.
+/// Recovery claims at most this many expired rows per pass (and the sweep as many tasks).
+const RECOVERY_LIMIT: i64 = 20;
+/// What the task of a run whose result was lost completes with (L6 sweep, a row that did not end by recovery).
+pub const RESULT_LOST_TEXT: &str = "the subagent's result was lost";
+
+/// The agent pass of a task tick (R1), run by EVERY process on every tick: recovers the runs whose owner stopped (lease lapsed), sweeps
+/// the tasks left running under an ended run, finishes pending rows whose task has ended, then claims pending rows in batches and spawns
+/// each. Returns how many runs it started. It only claims and spawns: a run never blocks it. There is no startup reconcile: a run is
+/// failed only when its lease lapsed, so a second process never fails another's live runs (spec L1, L6).
 pub async fn start_pending(deps: &Arc<TurnDeps>) -> anyhow::Result<usize> {
-    if deps.background.first_agent_pass() {
-        if let Err(error) = reconcile_startup(deps).await {
-            deps.background.retry_agent_startup(); // the next pass tries again; nothing was started in between
-            return Err(error);
-        }
+    if let Err(error) = recover_dead_runs(deps).await {
+        tracing::error!(?error, "recovering the subagent runs of a stopped process failed; the next pass tries again");
     }
     for row in agent_run::finish_pending_of_ended_tasks(&deps.pool).await? {
         let status = RunStatus::parse(&row.status).unwrap_or(RunStatus::Cancelled);
         run_metrics::record_run(&row.profile, mode_label(&row.mode), status.as_str(), 0, 0, 0);
     }
+    let (owner, lease) = (deps.background.instance_id(), deps.background.agent_lease());
     let mut started = 0;
     loop {
-        let rows = agent_run::claim_pending(&deps.pool, CLAIM_BATCH, agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await?;
+        // Taken BEFORE the statement: the lease the claim grants runs from the statement's `now()`, which is no earlier than this.
+        let claimed_at = tokio::time::Instant::now();
+        let rows = agent_run::claim_pending(&deps.pool, CLAIM_BATCH, owner, lease).await?;
         if rows.is_empty() {
             return Ok(started);
         }
         for row in rows {
-            spawn_run(deps, row, agent_run::PLACEHOLDER_OWNER);
+            spawn_run(deps, row, claimed_at);
             started += 1;
         }
     }
 }
 
-/// Q17: every run that was `running` when the previous process died can never finish. Its task (a background run's) completes failed
-/// with `coordinator_restarted` FIRST, with the usual retries; only when every task write has succeeded are the rows failed. A task write
-/// that keeps failing returns `Err` with the rows still `running`, so the next pass finds them again (no run is ever `failed` while its
-/// task still runs). Only runs that started before this process did are touched. `pending` rows are untouched: this very pass starts them.
-async fn reconcile_startup(deps: &Arc<TurnDeps>) -> anyhow::Result<()> {
-    let cutoff = deps.background.process_started();
-    for row in agent_run::running_started_before(&deps.pool, cutoff).await? {
+/// L6 recovery, in order: (1) ONE statement ends up to `RECOVERY_LIMIT` expired `running` rows `failed` and returns them (the only place
+/// their metrics are recorded, once each); (2) AFTER that committed, separate statements complete the task of each recovered background
+/// row with `coordinator_restarted` (lock order task -> agent_run: the row transaction never holds a task); (3) the state-keyed sweep
+/// completes the task of any ended background row older than one lease whose task is still `running` (a crash between the two writes, or
+/// retries that ran out), with `coordinator_restarted` for a recovered row and `RESULT_LOST_TEXT` otherwise. `AlreadyCompleted` and
+/// `NotRunning` are fine everywhere: the deadline sweeper remains the backstop.
+async fn recover_dead_runs(deps: &Arc<TurnDeps>) -> anyhow::Result<()> {
+    let recovered = agent_run::recover_expired(&deps.pool, RECOVERY_LIMIT).await?;
+    for row in &recovered {
+        run_metrics::record_run(&row.profile, mode_label(&row.mode), "failed", 0, row.input_tokens, row.output_tokens);
+        tracing::warn!(run = %row.id, mode = %row.mode, "a subagent run whose owner stopped was recovered (failed)");
+    }
+    for row in recovered.iter().filter(|r| r.mode == "background") {
         let Some(task_id) = row.task_id else { continue };
         let content = json!([{"type": "text", "text": RESTART_TEXT}]);
-        let done = match row.owner_instance {
-            // The row decides (L6): the row is failed and the task completed in one transaction, unless the task already ended.
-            Some(owner) => {
-                let counts = RunCounts {
-                    iterations: row.iterations,
-                    tool_calls: row.tool_calls,
-                    model_calls: row.model_calls,
-                    input_tokens: row.input_tokens,
-                    output_tokens: row.output_tokens,
-                };
-                let ending = Ending { status: RunStatus::Failed, counts: &counts, preview: agent_run::RECOVERED_PREVIEW };
-                let end = RunEnd { task_id: TaskId(task_id), profile: &row.profile, run_id: row.id, owner, ending: &ending, content: &content, is_error: true };
-                complete_run(deps, &end)
-                    .await
-                    .handle(|status| run_metrics::record_run(&row.profile, mode_label(&row.mode), status.as_str(), 0, row.input_tokens, row.output_tokens), || {})
-            }
-            // A pre-lease row has no owner to fence by: only its task is completed here, and `fail_running_at_startup` ends the row.
-            None => complete_task_with_retry(deps, &row.profile, row.id, &content, true).await.is_some(),
-        };
-        if !done {
-            anyhow::bail!("could not complete the task {task_id} of the restarted subagent run {}", row.id);
+        if complete_task_with_retry(deps, &row.profile, row.id, &content, true).await.is_none() {
+            tracing::error!(run = %row.id, task = %task_id, "could not complete the task of a recovered subagent run; the sweep retries it");
         }
-        tracing::warn!(run = %row.id, task = %task_id, "the task of a background subagent run was failed by the startup reconcile");
     }
-    for row in agent_run::fail_running_at_startup(&deps.pool, cutoff).await? {
-        run_metrics::record_run(&row.profile, mode_label(&row.mode), "failed", 0, row.input_tokens, row.output_tokens);
+    for open in agent_run::ended_runs_with_running_task(&deps.pool, deps.background.agent_lease(), RECOVERY_LIMIT).await? {
+        let text = if open.recovered { RESTART_TEXT } else { RESULT_LOST_TEXT };
+        let content = json!([{"type": "text", "text": text}]);
+        match complete_task_with_retry(deps, &open.profile, open.run_id, &content, true).await {
+            Some(CompleteOutcome::Completed(_)) => tracing::warn!(run = %open.run_id, task = %open.task_id, "the task left running under an ended subagent run was completed by the sweep"),
+            Some(_) => {}
+            None => tracing::error!(run = %open.run_id, task = %open.task_id, "the sweep could not complete a task left running; the next pass retries"),
+        }
     }
     Ok(())
 }
 
 /// Registers the run in the in-flight set and spawns it. A panic is caught and ends the run failed.
-fn spawn_run(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid) {
+fn spawn_run(deps: &Arc<TurnDeps>, row: RunRow, claimed_at: tokio::time::Instant) {
+    let owner = deps.background.instance_id();
     let Some(task_id) = row.task_id.map(TaskId) else {
         // A claimed row always has its task (the claim joins it); a SET NULL since then means the task was erased.
         let (pool, id) = (deps.pool.clone(), row.id);
@@ -170,6 +166,8 @@ fn spawn_run(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid) {
         return;
     };
     let inflight = deps.background.register_agent(task_id);
+    // L5: the stop handle and the lease clock of this run; registered here, before the spawn, so a heartbeat in between sees it.
+    let mut stop = deps.background.register_run(row.id, claimed_at);
     let deps = deps.clone();
     tokio::spawn(async move {
         let (run_id, profile) = (row.id, row.profile.clone());
@@ -180,7 +178,7 @@ fn spawn_run(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid) {
             end_failed(&deps, run_id, owner, task_id, &profile, RUN_FAILED_TEXT, &mut guard).await;
             return;
         };
-        let ran = AssertUnwindSafe(execute(&deps, row, owner, task_id, &mut guard)).catch_unwind().await;
+        let ran = AssertUnwindSafe(execute(&deps, row, owner, task_id, &mut guard, &mut stop)).catch_unwind().await;
         if let Err(panic) = ran {
             tracing::error!(task = %task_id.0, run = %run_id, panic = %crate::panic_message(&*panic), "PANIC in a background subagent run -- recovered; the run ends failed");
             end_failed(&deps, run_id, owner, task_id, &profile, RUN_PANIC_TEXT, &mut guard).await;
@@ -195,6 +193,8 @@ enum Ended {
     Done(Box<RunOutcome>),
     /// The task row ended (cancel, deadline, conversation deleted) or the principal was disabled: the run future was dropped.
     Stopped,
+    /// The lease machinery stopped the run (L5): fenced, shutting down, or no heartbeat confirmed in time. The run future was dropped.
+    Lease(RunStopped),
 }
 
 /// P3: returns once, at a poll (`poll_interval`), the task row is no longer running (or is past its deadline) or the principal is not
@@ -224,7 +224,7 @@ fn run_live_depth(row: &RunRow) -> u32 {
 }
 
 /// One run, from claim to its last write. Every exit drops the `LiveTurnGuard` (the run's delegations die with it).
-async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId, guard: &mut RunRowGuard) {
+async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId, guard: &mut RunRowGuard, stop: &mut RunHandle) {
     let ctx = background_context(&row);
     let _live = match deps.live_turns.register(&ctx.turn_id.0, ctx.principal, run_live_depth(&row), deps.turn_control.tool_concurrency()) {
         Ok(g) => g,
@@ -298,8 +298,21 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
     let ended = tokio::select! {
         outcome = run(deps, &ctx, &visible, &adm, deadline, &counts) => Ended::Done(Box::new(outcome)),
         () = watch(deps, task_id, ctx.principal) => Ended::Stopped,
+        why = stop.stopped() => Ended::Lease(why),
     };
     match ended {
+        // Fenced (another process recovered the row and owns the task's ending) or shutting down (the next process recovers it): this
+        // process writes nothing more, so the guard is settled without a write or a count.
+        Ended::Lease(why @ (RunStopped::Fenced | RunStopped::Shutdown)) => {
+            tracing::warn!(run = %row.id, task = %task_id.0, ?why, "a background subagent run was stopped; it writes nothing more");
+            guard.settle(false, "", 0, 0, 0);
+        }
+        // No heartbeat was confirmed in time while the lease still holds: the run ends itself failed (owner-conditional, so a recovery
+        // that already took the row wins and this writes nothing). The task completes with the restart text.
+        Ended::Lease(RunStopped::LeaseLost) => {
+            tracing::warn!(run = %row.id, task = %task_id.0, "a background subagent run lost its lease heartbeat and stopped itself");
+            end_failed(deps, row.id, owner, task_id, &row.profile, RESTART_TEXT, guard).await;
+        }
         // Stopped: the run future (and the trail holding its inner notices) was dropped, so they are lost (see the Done arm).
         Ended::Stopped => {
             let status = stopped_status(deps, task_id).await;
@@ -528,8 +541,8 @@ async fn complete_run(deps: &TurnDeps, end: &RunEnd<'_>) -> Completion {
     Completion::Errored
 }
 
-/// `complete_task` alone, with the same backoffs: only the startup reconcile of a pre-lease row (no owner to fence by) uses it, and Task 3
-/// removes it with the reconcile. `None`: every attempt errored.
+/// `complete_task` alone, with the same backoffs: recovery and its sweep complete a task whose run row another statement already ended.
+/// `None`: every attempt errored.
 async fn complete_task_with_retry(deps: &TurnDeps, profile: &str, run_id: Uuid, content: &Value, is_error: bool) -> Option<CompleteOutcome> {
     let backoffs = deps.background.agent_backoffs();
     for attempt in 0..=backoffs.len() {

@@ -5,6 +5,9 @@ use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+const OWNER: Uuid = Uuid::from_u128(0x6b63_6c65_6173_6500_0000_0000_0000_0001);
+const LEASE: std::time::Duration = std::time::Duration::from_secs(60);
+
 struct World {
     pool: PgPool,
     _g: kubeclaw_test_support::Guard,
@@ -81,17 +84,17 @@ fn new_run(w: &World, status: RunStatus, task: Option<Uuid>) -> NewRun {
 async fn claim_pending_moves_to_running_once() {
     let w = world().await;
     let task = agent_task(&w, "running").await;
-    let id = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(task)), agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap();
+    let id = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(task)), OWNER, LEASE).await.unwrap();
     let row = agent_run::get(&w.pool, id).await.unwrap().unwrap();
     assert_eq!((row.status.as_str(), row.started_at.is_none()), ("pending", true));
 
-    let (a, b) = tokio::join!(agent_run::claim_pending(&w.pool, 10, agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE), agent_run::claim_pending(&w.pool, 10, agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE));
+    let (a, b) = tokio::join!(agent_run::claim_pending(&w.pool, 10, OWNER, LEASE), agent_run::claim_pending(&w.pool, 10, OWNER, LEASE));
     let (a, b) = (a.unwrap(), b.unwrap());
     assert_eq!(a.len() + b.len(), 1, "two concurrent claims yield exactly one row in total");
     let claimed = a.into_iter().chain(b).next().unwrap();
     assert_eq!((claimed.id, claimed.status.as_str()), (id, "running"));
     assert!(claimed.started_at.is_some());
-    assert!(agent_run::claim_pending(&w.pool, 10, agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap().is_empty(), "a running row is not claimed again");
+    assert!(agent_run::claim_pending(&w.pool, 10, OWNER, LEASE).await.unwrap().is_empty(), "a running row is not claimed again");
 }
 
 #[tokio::test]
@@ -99,42 +102,42 @@ async fn claim_skips_rows_whose_task_is_not_running() {
     let w = world().await;
     let done = agent_task(&w, "cancelled").await;
     let live = agent_task(&w, "running").await;
-    let skipped = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(done)), agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap();
-    let taken = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(live)), agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap();
-    let got = agent_run::claim_pending(&w.pool, 10, agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap();
+    let skipped = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(done)), OWNER, LEASE).await.unwrap();
+    let taken = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(live)), OWNER, LEASE).await.unwrap();
+    let got = agent_run::claim_pending(&w.pool, 10, OWNER, LEASE).await.unwrap();
     assert_eq!(got.iter().map(|r| r.id).collect::<Vec<_>>(), vec![taken]);
     assert_eq!(agent_run::get(&w.pool, skipped).await.unwrap().unwrap().status, "pending");
     // The limit is honoured too.
     let t2 = agent_task(&w, "running").await;
     let t3 = agent_task(&w, "running").await;
-    agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(t2)), agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap();
-    agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(t3)), agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap();
-    assert_eq!(agent_run::claim_pending(&w.pool, 1, agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap().len(), 1);
+    agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(t2)), OWNER, LEASE).await.unwrap();
+    agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(t3)), OWNER, LEASE).await.unwrap();
+    assert_eq!(agent_run::claim_pending(&w.pool, 1, OWNER, LEASE).await.unwrap().len(), 1);
 }
 
 #[tokio::test]
 async fn finish_only_from_running() {
     let w = world().await;
-    let id = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Running, None), agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap();
+    let id = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Running, None), OWNER, LEASE).await.unwrap();
     let counts = RunCounts { iterations: 3, tool_calls: 5, model_calls: 4, input_tokens: 100, output_tokens: 50 };
     let long = "x".repeat(3000);
-    assert!(agent_run::finish(&w.pool, id, agent_run::PLACEHOLDER_OWNER, RunStatus::Completed, &counts, &long).await.unwrap());
+    assert!(agent_run::finish(&w.pool, id, OWNER, RunStatus::Completed, &counts, &long).await.unwrap());
     let row = agent_run::get(&w.pool, id).await.unwrap().unwrap();
     assert_eq!((row.status.as_str(), row.iterations, row.tool_calls, row.model_calls), ("completed", 3, 5, 4));
     assert_eq!((row.input_tokens, row.output_tokens, row.result_preview.chars().count()), (100, 50, 2000));
     assert!(row.ended_at.is_some());
     // A finished run is never revived or re-finished.
-    assert!(!agent_run::finish(&w.pool, id, agent_run::PLACEHOLDER_OWNER, RunStatus::Failed, &RunCounts::default(), "late").await.unwrap());
+    assert!(!agent_run::finish(&w.pool, id, OWNER, RunStatus::Failed, &RunCounts::default(), "late").await.unwrap());
     assert_eq!(agent_run::get(&w.pool, id).await.unwrap().unwrap().status, "completed");
     // finish with a non-terminal status is a programming error.
-    let q = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Running, None), agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap();
-    assert!(agent_run::finish(&w.pool, q, agent_run::PLACEHOLDER_OWNER, RunStatus::Running, &RunCounts::default(), "").await.is_err());
+    let q = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Running, None), OWNER, LEASE).await.unwrap();
+    assert!(agent_run::finish(&w.pool, q, OWNER, RunStatus::Running, &RunCounts::default(), "").await.is_err());
 }
 
 #[tokio::test]
 async fn deleting_the_conversation_deletes_its_runs() {
     let w = world().await;
-    let id = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Running, None), agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap();
+    let id = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Running, None), OWNER, LEASE).await.unwrap();
     // The audit row names the run but is not a foreign key: it must survive the run.
     sqlx::query("INSERT INTO authz_audit (principal, verb, resource, verdict, reason, agent_run_id, created_at) VALUES ($1, 'invoke', 'tool:echo', 'allow', 'r', $2, now())")
         .bind(w.user).bind(id).execute(&w.pool).await.unwrap();
@@ -146,45 +149,19 @@ async fn deleting_the_conversation_deletes_its_runs() {
 }
 
 #[tokio::test]
-async fn fail_running_at_startup_leaves_pending() {
-    let w = world().await;
-    let task = agent_task(&w, "running").await;
-    let pending = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(task)), agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap();
-    let running = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Running, None), agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap();
-    let finished = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Running, None), agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap();
-    agent_run::finish(&w.pool, finished, agent_run::PLACEHOLDER_OWNER, RunStatus::Completed, &RunCounts::default(), "ok").await.unwrap();
-
-    // The cutoff is the current process's start: `running` is this process's own when it started after it.
-    let cutoff = chrono::Utc::now();
-    let own = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Running, None), agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap();
-    sqlx::query("UPDATE agent_run SET started_at = $2 WHERE id = $1").bind(running).bind(cutoff - chrono::Duration::minutes(5)).execute(&w.pool).await.unwrap();
-    sqlx::query("UPDATE agent_run SET started_at = $2 WHERE id = $1").bind(own).bind(cutoff + chrono::Duration::seconds(5)).execute(&w.pool).await.unwrap();
-
-    let before = agent_run::running_started_before(&w.pool, cutoff).await.unwrap();
-    assert_eq!(before.iter().map(|r| r.id).collect::<Vec<_>>(), vec![running], "only the previous process's run is listed");
-    let failed = agent_run::fail_running_at_startup(&w.pool, cutoff).await.unwrap();
-    assert_eq!(failed.iter().map(|r| r.id).collect::<Vec<_>>(), vec![running]);
-    assert_eq!(failed[0].status, "failed");
-    assert_eq!(agent_run::get(&w.pool, own).await.unwrap().unwrap().status, "running", "a run started after the cutoff survives");
-    assert_eq!(agent_run::get(&w.pool, pending).await.unwrap().unwrap().status, "pending");
-    assert_eq!(agent_run::get(&w.pool, finished).await.unwrap().unwrap().status, "completed");
-    assert!(agent_run::fail_running_at_startup(&w.pool, cutoff).await.unwrap().is_empty(), "idempotent");
-}
-
-#[tokio::test]
 async fn list_page_is_keyset_newest_first_and_filters() {
     let w = world().await;
     let bob = insert_user(&w.pool, "bob", None, "active").await;
     let mut ids = Vec::new();
     for _ in 0..3 {
-        ids.push(agent_run::insert(&w.pool, &new_run(&w, RunStatus::Running, None), agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap());
+        ids.push(agent_run::insert(&w.pool, &new_run(&w, RunStatus::Running, None), OWNER, LEASE).await.unwrap());
     }
     let mut other = new_run(&w, RunStatus::Running, None);
     other.principal = bob;
     other.conversation_id = sqlx::query_scalar(
         "INSERT INTO conversation (id, channel_instance_id, conversation_ref) VALUES (gen_random_uuid(), 'c1', 'r2') RETURNING id",
     ).fetch_one(&w.pool).await.unwrap();
-    agent_run::insert(&w.pool, &other, agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap();
+    agent_run::insert(&w.pool, &other, OWNER, LEASE).await.unwrap();
 
     let all = RunFilter::default();
     let p1 = agent_run::list_page(&w.pool, &all, None, 2).await.unwrap();
@@ -204,12 +181,12 @@ async fn list_page_is_keyset_newest_first_and_filters() {
 #[tokio::test]
 async fn insert_refuses_a_pending_run_without_a_task() {
     let w = world().await;
-    let err = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, None), agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap_err();
+    let err = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, None), OWNER, LEASE).await.unwrap_err();
     assert!(err.to_string().contains("needs a task_id"), "{err}");
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_run").fetch_one(&w.pool).await.unwrap();
     assert_eq!(n, 0);
     let task = agent_task(&w, "running").await;
-    assert!(agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(task)), agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.is_ok());
+    assert!(agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(task)), OWNER, LEASE).await.is_ok());
 }
 
 #[tokio::test]
@@ -224,11 +201,11 @@ async fn finish_pending_of_ended_tasks_closes_only_runs_that_can_never_start() {
         .await
         .unwrap();
     let erased = agent_task(&w, "running").await;
-    let p_live = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(live)), agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap();
-    let p_cancelled = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(cancelled)), agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap();
-    let p_timed = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(timed)), agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap();
-    let p_erased = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(erased)), agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap();
-    let running = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Running, None), agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap();
+    let p_live = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(live)), OWNER, LEASE).await.unwrap();
+    let p_cancelled = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(cancelled)), OWNER, LEASE).await.unwrap();
+    let p_timed = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(timed)), OWNER, LEASE).await.unwrap();
+    let p_erased = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(erased)), OWNER, LEASE).await.unwrap();
+    let running = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Running, None), OWNER, LEASE).await.unwrap();
     // Erasing the task row sets the run's task_id to NULL (ON DELETE SET NULL): it can never be claimed.
     sqlx::query("DELETE FROM task WHERE id = $1").bind(erased).execute(&w.pool).await.unwrap();
 
@@ -255,12 +232,12 @@ async fn finish_pending_of_ended_tasks_closes_only_runs_that_can_never_start() {
 #[tokio::test]
 async fn set_result_preview_and_task_text_touch_only_the_rows_they_should() {
     let w = world().await;
-    let id = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Running, None), agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap();
+    let id = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Running, None), OWNER, LEASE).await.unwrap();
     // A live row shows no preview yet; its task text can be set.
     assert!(!agent_run::set_result_preview(&w.pool, id, None, "early").await.unwrap());
-    assert!(agent_run::set_task_text(&w.pool, id, agent_run::PLACEHOLDER_OWNER, "the task").await.unwrap());
-    assert!(agent_run::finish(&w.pool, id, agent_run::PLACEHOLDER_OWNER, RunStatus::Completed, &RunCounts::default(), "").await.unwrap());
-    assert!(!agent_run::set_task_text(&w.pool, id, agent_run::PLACEHOLDER_OWNER, "late").await.unwrap(), "an ended row keeps its task text");
+    assert!(agent_run::set_task_text(&w.pool, id, OWNER, "the task").await.unwrap());
+    assert!(agent_run::finish(&w.pool, id, OWNER, RunStatus::Completed, &RunCounts::default(), "").await.unwrap());
+    assert!(!agent_run::set_task_text(&w.pool, id, OWNER, "late").await.unwrap(), "an ended row keeps its task text");
     assert!(agent_run::set_result_preview(&w.pool, id, None, &"é".repeat(3000)).await.unwrap());
     let row = agent_run::get(&w.pool, id).await.unwrap().unwrap();
     assert_eq!((row.task_text.as_str(), row.result_preview.chars().count()), ("the task", 2000));
@@ -275,11 +252,11 @@ async fn set_result_preview_and_task_text_touch_only_the_rows_they_should() {
 async fn finish_keeps_a_guarded_preview_written_first() {
     let w = world().await;
     let task = agent_task(&w, "running").await;
-    let id = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(task)), agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap();
-    assert!(agent_run::claim_pending(&w.pool, 10, agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap().iter().any(|r| r.id == id));
+    let id = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(task)), OWNER, LEASE).await.unwrap();
+    assert!(agent_run::claim_pending(&w.pool, 10, OWNER, LEASE).await.unwrap().iter().any(|r| r.id == id));
     // The follow-up delivered before the run was finished: a background row takes the preview while still running.
-    assert!(agent_run::set_result_preview(&w.pool, id, Some(agent_run::PLACEHOLDER_OWNER), "guarded").await.unwrap());
-    assert!(agent_run::finish(&w.pool, id, agent_run::PLACEHOLDER_OWNER, RunStatus::Completed, &RunCounts::default(), "").await.unwrap());
+    assert!(agent_run::set_result_preview(&w.pool, id, Some(OWNER), "guarded").await.unwrap());
+    assert!(agent_run::finish(&w.pool, id, OWNER, RunStatus::Completed, &RunCounts::default(), "").await.unwrap());
     let row = agent_run::get(&w.pool, id).await.unwrap().unwrap();
     assert_eq!((row.status.as_str(), row.result_preview.as_str()), ("completed", "guarded"));
 }
@@ -288,10 +265,10 @@ async fn finish_keeps_a_guarded_preview_written_first() {
 async fn finish_with_a_fixed_text_still_overwrites() {
     let w = world().await;
     let task = agent_task(&w, "running").await;
-    let id = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(task)), agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap();
-    assert!(agent_run::claim_pending(&w.pool, 10, agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap().iter().any(|r| r.id == id));
-    assert!(agent_run::set_result_preview(&w.pool, id, Some(agent_run::PLACEHOLDER_OWNER), "guarded").await.unwrap());
-    assert!(agent_run::finish(&w.pool, id, agent_run::PLACEHOLDER_OWNER, RunStatus::Failed, &RunCounts::default(), "the run failed").await.unwrap());
+    let id = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(task)), OWNER, LEASE).await.unwrap();
+    assert!(agent_run::claim_pending(&w.pool, 10, OWNER, LEASE).await.unwrap().iter().any(|r| r.id == id));
+    assert!(agent_run::set_result_preview(&w.pool, id, Some(OWNER), "guarded").await.unwrap());
+    assert!(agent_run::finish(&w.pool, id, OWNER, RunStatus::Failed, &RunCounts::default(), "the run failed").await.unwrap());
     let row = agent_run::get(&w.pool, id).await.unwrap().unwrap();
     assert_eq!(row.result_preview, "the run failed");
 }
@@ -300,7 +277,7 @@ async fn finish_with_a_fixed_text_still_overwrites() {
 async fn attachments_default_empty() {
     use kubeclaw_store::agent_run::RunAttachment;
     let w = world().await;
-    let plain = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Running, None), agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap();
+    let plain = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Running, None), OWNER, LEASE).await.unwrap();
     assert_eq!(agent_run::get(&w.pool, plain).await.unwrap().unwrap().attachments, serde_json::json!([]));
     // The column itself defaults to [] when an insert does not name it.
     let raw = Uuid::new_v4();
@@ -319,7 +296,7 @@ async fn attachments_default_empty() {
 
     let mut run = new_run(&w, RunStatus::Running, None);
     run.attachments = vec![RunAttachment { handle: "att_aaaaaaaaaaaa".into(), sha256: "a".repeat(64), mime: "image/png".into(), size: 7, name: None }];
-    let id = agent_run::insert(&w.pool, &run, agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap();
+    let id = agent_run::insert(&w.pool, &run, OWNER, LEASE).await.unwrap();
     let got = agent_run::get(&w.pool, id).await.unwrap().unwrap().attachments;
     assert_eq!(got[0]["handle"], "att_aaaaaaaaaaaa");
     assert_eq!(got[0]["name"], serde_json::Value::Null);
@@ -328,7 +305,7 @@ async fn attachments_default_empty() {
 #[tokio::test]
 async fn started_by_defaults_to_model() {
     let w = world().await;
-    let plain = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Running, None), agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap();
+    let plain = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Running, None), OWNER, LEASE).await.unwrap();
     let row = agent_run::get(&w.pool, plain).await.unwrap().unwrap();
     assert_eq!((row.started_by.as_str(), row.started_via.as_deref()), ("model", None));
     // The column itself defaults to 'model' when an insert does not name it.
@@ -354,7 +331,7 @@ async fn started_by_capability_round_trips_and_the_check_refuses_others() {
     let mut run = new_run(&w, RunStatus::Running, None);
     run.started_by = StartedBy::Capability;
     run.started_via = Some("capability:echo".into());
-    let id = agent_run::insert(&w.pool, &run, agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap();
+    let id = agent_run::insert(&w.pool, &run, OWNER, LEASE).await.unwrap();
     let row = agent_run::get(&w.pool, id).await.unwrap().unwrap();
     assert_eq!((row.started_by.as_str(), row.started_via.as_deref()), ("capability", Some("capability:echo")));
     let bad = sqlx::query("UPDATE agent_run SET started_by = 'robot' WHERE id = $1").bind(id).execute(&w.pool).await;
@@ -367,16 +344,16 @@ async fn started_via_must_match_started_by() {
     let mut run = new_run(&w, RunStatus::Running, None);
     run.started_by = StartedBy::Capability;
     run.started_via = None;
-    assert!(agent_run::insert(&w.pool, &run, agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.is_err(), "capability without a via is refused");
+    assert!(agent_run::insert(&w.pool, &run, OWNER, LEASE).await.is_err(), "capability without a via is refused");
     let mut run = new_run(&w, RunStatus::Running, None);
     run.started_via = Some("capability:echo".into());
-    assert!(agent_run::insert(&w.pool, &run, agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.is_err(), "a model run with a via is refused");
+    assert!(agent_run::insert(&w.pool, &run, OWNER, LEASE).await.is_err(), "a model run with a via is refused");
     // Positive control: the consistent pairs insert.
     let mut ok = new_run(&w, RunStatus::Running, None);
     ok.started_by = StartedBy::Capability;
     ok.started_via = Some("capability:echo".into());
-    agent_run::insert(&w.pool, &ok, agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap();
-    agent_run::insert(&w.pool, &new_run(&w, RunStatus::Running, None), agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap();
+    agent_run::insert(&w.pool, &ok, OWNER, LEASE).await.unwrap();
+    agent_run::insert(&w.pool, &new_run(&w, RunStatus::Running, None), OWNER, LEASE).await.unwrap();
 }
 
 #[tokio::test]
@@ -386,15 +363,14 @@ async fn started_via_must_carry_the_capability_prefix_and_a_name() {
         let mut run = new_run(&w, RunStatus::Running, None);
         run.started_by = StartedBy::Capability;
         run.started_via = Some(bad.into());
-        assert!(agent_run::insert(&w.pool, &run, agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.is_err(), "{bad:?} is refused");
+        assert!(agent_run::insert(&w.pool, &run, OWNER, LEASE).await.is_err(), "{bad:?} is refused");
     }
     let mut ok = new_run(&w, RunStatus::Running, None);
     ok.started_by = StartedBy::Capability;
     ok.started_via = Some("capability:echo".into());
-    agent_run::insert(&w.pool, &ok, agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE).await.unwrap();
+    agent_run::insert(&w.pool, &ok, OWNER, LEASE).await.unwrap();
 }
 
-const LEASE: std::time::Duration = std::time::Duration::from_secs(60);
 
 async fn running(w: &World, owner: Uuid) -> Uuid {
     agent_run::insert(&w.pool, &new_run(w, RunStatus::Running, None), owner, LEASE).await.unwrap()
@@ -403,7 +379,7 @@ async fn running(w: &World, owner: Uuid) -> Uuid {
 /// A claimed background row (`mode = background`, task running) owned by `owner`.
 async fn claimed_background(w: &World, owner: Uuid) -> (Uuid, Uuid) {
     let task = agent_task(w, "running").await;
-    let id = agent_run::insert(&w.pool, &new_run(w, RunStatus::Pending, Some(task)), agent_run::PLACEHOLDER_OWNER, LEASE).await.unwrap();
+    let id = agent_run::insert(&w.pool, &new_run(w, RunStatus::Pending, Some(task)), OWNER, LEASE).await.unwrap();
     let got = agent_run::claim_pending(&w.pool, 10, owner, LEASE).await.unwrap();
     assert!(got.iter().any(|r| r.id == id));
     (id, task)
@@ -478,7 +454,7 @@ async fn recover_takes_only_expired_or_null_running_rows_and_clears_the_owner() 
     agent_run::finish(&w.pool, ended, a, RunStatus::Completed, &RunCounts::default(), "done").await.unwrap();
     expire(&w, ended).await;
     let task = agent_task(&w, "running").await;
-    let pending = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(task)), agent_run::PLACEHOLDER_OWNER, LEASE).await.unwrap();
+    let pending = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(task)), OWNER, LEASE).await.unwrap();
 
     let got = agent_run::recover_expired(&w.pool, 10).await.unwrap();
     let mut ids: Vec<_> = got.iter().map(|r| r.id).collect();
@@ -544,7 +520,7 @@ async fn finish_is_fenced_by_the_owner_and_never_ends_a_pending_row() {
     assert!(!agent_run::finish(&w.pool, r, a, RunStatus::Completed, &c, "").await.unwrap());
     // `finish` never ends a pending row (no owner).
     let task = agent_task(&w, "running").await;
-    let p = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(task)), agent_run::PLACEHOLDER_OWNER, LEASE).await.unwrap();
+    let p = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(task)), OWNER, LEASE).await.unwrap();
     assert!(!agent_run::finish(&w.pool, p, a, RunStatus::Cancelled, &c, "").await.unwrap());
     assert_eq!(agent_run::get(&w.pool, p).await.unwrap().unwrap().status, "pending");
 }
@@ -610,8 +586,8 @@ async fn ended_runs_with_a_running_task_are_swept_after_the_grace() {
     let mut got = agent_run::ended_runs_with_running_task(&w.pool, grace, 10).await.unwrap();
     got.sort_by_key(|r| r.run_id);
     let mut want = vec![
-        agent_run::EndedRunOpenTask { run_id: old, task_id: old_task, status: "completed".into(), recovered: false },
-        agent_run::EndedRunOpenTask { run_id: rec, task_id: rec_task, status: "failed".into(), recovered: true },
+        agent_run::EndedRunOpenTask { run_id: old, task_id: old_task, profile: "general".into(), status: "completed".into(), recovered: false },
+        agent_run::EndedRunOpenTask { run_id: rec, task_id: rec_task, profile: "general".into(), status: "failed".into(), recovered: true },
     ];
     want.sort_by_key(|r| r.run_id);
     assert_eq!(got, want);

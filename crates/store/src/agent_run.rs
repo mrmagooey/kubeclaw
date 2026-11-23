@@ -13,14 +13,6 @@ pub const RESULT_PREVIEW_CHARS: usize = 2000;
 /// The fixed `result_preview` of a run ended by recovery (its owner process stopped). The original startup-reconcile text.
 pub const RECOVERED_PREVIEW: &str = "the coordinator restarted while this run was in progress";
 
-/// TODO(Task 3): the process instance id that owns a run row until the coordinator wires its real per-process id (L2). Every acquire and
-/// every owner-conditional write passes this one constant meanwhile, so the fence is exercised end to end but cannot yet tell two
-/// processes apart. It is deliberately not nil: `insert` and `claim_pending` `debug_assert!` that the owner is not nil, and Task 3 keeps
-/// that assert when the constant goes away.
-pub const PLACEHOLDER_OWNER: Uuid = Uuid::from_u128(0x6b63_6c65_6173_6500_0000_0000_0000_0001);
-/// TODO(Task 3): the lease length until the coordinator reads `KUBECLAW_AGENT_RUN_LEASE_SECONDS` (L7).
-pub const PLACEHOLDER_LEASE: Duration = Duration::from_secs(60);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunStatus {
     Pending,
@@ -367,32 +359,6 @@ pub async fn finish_pending_of_ended_tasks(pool: &PgPool) -> anyhow::Result<Vec<
     .await?)
 }
 
-/// Startup reconcile (Q17), step 1: the `running` runs that belong to a previous process, i.e. started before `cutoff` (the current
-/// process's start). A run started after it is this process's own and is never touched.
-pub async fn running_started_before(pool: &PgPool, cutoff: DateTime<Utc>) -> anyhow::Result<Vec<RunRow>> {
-    Ok(sqlx::query_as(&format!(
-        "SELECT {COLUMNS} FROM agent_run WHERE status = 'running' AND started_at < $1 ORDER BY created_at, id"
-    ))
-    .bind(cutoff)
-    .fetch_all(pool)
-    .await?)
-}
-
-/// Startup reconcile (Q17), step 2: every `running` run that started before `cutoff` belonged to the previous process and can never
-/// finish, so it ends `failed`. Runs started at or after `cutoff` (this process's own) and `pending` rows are untouched. The caller
-/// completes the tasks of the background ones FIRST (`running_started_before`), so a failed task write leaves the row `running` and the
-/// next pass retries. Returns the rows moved.
-pub async fn fail_running_at_startup(pool: &PgPool, cutoff: DateTime<Utc>) -> anyhow::Result<Vec<RunRow>> {
-    Ok(sqlx::query_as(&format!(
-        "UPDATE agent_run SET status = 'failed', ended_at = now(), \
-            result_preview = 'the coordinator restarted while this run was in progress' \
-         WHERE status = 'running' AND started_at < $1 RETURNING {COLUMNS}"
-    ))
-    .bind(cutoff)
-    .fetch_all(pool)
-    .await?)
-}
-
 /// L5: one statement renews the lease of every `running` row `owner` holds and returns their ids. Conditional on status only: a renew
 /// racing recovery is decided by whichever conditional UPDATE commits first (recovery re-checks `lease_until < now()`).
 pub async fn renew_leases(pool: &PgPool, owner: Uuid, lease: Duration) -> anyhow::Result<Vec<Uuid>> {
@@ -441,6 +407,8 @@ pub async fn recover_expired(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<Ru
 pub struct EndedRunOpenTask {
     pub run_id: Uuid,
     pub task_id: Uuid,
+    /// The run's profile: the `capability` the task was created with, which `complete_task` keys on.
+    pub profile: String,
     /// The row's terminal status.
     pub status: String,
     /// The row was ended by recovery (`result_preview = RECOVERED_PREVIEW`): the sweep completes its task with the restart text, any other
@@ -452,7 +420,7 @@ pub struct EndedRunOpenTask {
 /// so an owner still retrying its task completion is never pre-empted). Oldest first, at most `limit`.
 pub async fn ended_runs_with_running_task(pool: &PgPool, grace: Duration, limit: i64) -> anyhow::Result<Vec<EndedRunOpenTask>> {
     Ok(sqlx::query_as(
-        "SELECT r.id AS run_id, r.task_id AS task_id, r.status AS status, \
+        "SELECT r.id AS run_id, r.task_id AS task_id, r.profile AS profile, r.status AS status, \
                 (r.status = 'failed' AND r.result_preview = $3) AS recovered FROM agent_run r JOIN task t ON t.id = r.task_id \
          WHERE r.mode = 'background' AND r.status NOT IN ('pending', 'running') AND t.status = 'running' \
            AND r.ended_at < now() - make_interval(secs => $1) \

@@ -1015,6 +1015,14 @@ async fn run_server_inner(
         kubeclaw_coordinator::secrets::chat::SecretChat::new(secret_writer.clone()),
     ));
 
+    // L2/L5: this process's identity, and the heartbeat that keeps its running agent_run rows leased (stopped by `shutdown_agents`).
+    tracing::info!(
+        instance = %deps.background.instance_id(),
+        agent_run_lease = ?deps.background.agent_lease(),
+        "agent run instance id"
+    );
+    tokio::spawn(kubeclaw_coordinator::task::background::run_heartbeat(deps.background.clone(), pool.clone()));
+    let background_for_shutdown = deps.background.clone();
     tokio::spawn(kubeclaw_coordinator::schedule::run_scheduler(deps));
 
     // G6c: the background capability prober (one initialize + tools/list per capability per ~30 s, or the test-only
@@ -1197,6 +1205,9 @@ async fn run_server_inner(
             "{e}; severing remaining connections"
         ),
     }
+    // L11: the background subagent runs are stopped without a write, then this process's leases are released, so the next process
+    // recovers their rows on its first pass instead of one lease later.
+    background_for_shutdown.shutdown_agents(&pool).await;
     Ok(())
 }
 
@@ -2694,6 +2705,8 @@ mod tests {
             "Arc::new(CancelTaskBuiltin::new(pool.clone()))",
             "Arc::new(JoinTasksBuiltin::new(pool.clone()))",
             "tokio::spawn(kubeclaw_coordinator::schedule::run_scheduler(deps))",
+            "task::background::run_heartbeat(deps.background.clone(), pool.clone())",
+            "background_for_shutdown.shutdown_agents(&pool)",
         ] {
             assert!(main_src.contains(needle), "main lost: {needle}");
         }

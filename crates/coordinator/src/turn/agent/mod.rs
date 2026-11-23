@@ -663,8 +663,7 @@ async fn admit_core(
         args.deadline_seconds.unwrap_or(default).min(limits.max_deadline_seconds)
     });
     let mut guard = None;
-    // TODO(Task 3): the process's real instance id.
-    let owner = agent_run::PLACEHOLDER_OWNER;
+    let owner = deps.background.instance_id();
     if mode == AgentToolMode::Foreground {
         agent_run::insert(
             &deps.pool,
@@ -689,7 +688,7 @@ async fn admit_core(
                 // D4: the task is stored once dispatch starts (`dispatch_foreground`), after the argument guards passed.
                 task_text: String::new(),
                 attachments: attachments.clone(),
-            }, agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE
+            }, owner, deps.background.agent_lease()
         )
         .await?;
         guard = Some(RunRowGuard::new(&deps.pool, run_id, owner, &profile.name, "foreground"));
@@ -960,7 +959,7 @@ pub(super) async fn dispatch_background(
             model: adm.profile.model.clone(),
             task_text: adm.task.clone(),
             attachments: adm.attachments.clone(),
-        }, agent_run::PLACEHOLDER_OWNER, agent_run::PLACEHOLDER_LEASE
+        }, deps.background.instance_id(), deps.background.agent_lease()
     )
     .await;
     if let Err(error) = inserted {
@@ -1041,7 +1040,7 @@ mod tests {
     #[tokio::test]
     async fn the_run_guard_records_a_run_only_when_its_finish_wrote() {
         let pool = sqlx::PgPool::connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
-        let owner = agent_run::PLACEHOLDER_OWNER;
+        let owner = Uuid::new_v4();
         drop(RunRowGuard::new(&pool, Uuid::new_v4(), owner, "m1_dropped", "background"));
         tokio::task::yield_now().await;
         assert_eq!(run_metrics::runs_total("m1_dropped", "background", "cancelled"), 0, "a drop whose close wrote nothing counts nothing");

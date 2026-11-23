@@ -803,7 +803,7 @@ async fn delivery_refuses_a_result_whose_profile_grant_was_revoked() {
 // ------------------------------------------------------------------------------------------------ restart
 
 #[tokio::test]
-async fn restart_fails_running_runs_and_keeps_pending() {
+async fn lease_recovery_fails_expired_runs_and_keeps_pending_and_live_ones() {
     let router = Router::new(vec![calls(&[start_call("c1", "pending one")]), text_turn("started"), text_turn("restart noted"), text_turn("late report noted")])
         .run("pending one", vec![text_turn("REPORT: late start")]);
     let w = world(router).await;
@@ -811,7 +811,9 @@ async fn restart_fails_running_runs_and_keeps_pending() {
     let pending = the_run(&w.pool).await;
     assert_eq!(pending.status, "pending");
 
-    // The previous process left: a background run `running` (with its task) and a foreground run `running` (no task).
+    let dead_owner = Uuid::new_v4();
+    let other_owner = Uuid::new_v4();
+    // A process that stopped heartbeating left: a background run `running` (with its task) and a foreground run `running` (no task).
     let running_run = Uuid::new_v4();
     let conv: Uuid = sqlx::query_scalar("SELECT conversation_id FROM agent_run").fetch_one(&w.pool).await.unwrap();
     let ext = store_task::agent_external_id(running_run);
@@ -861,13 +863,13 @@ async fn restart_fails_running_runs_and_keeps_pending() {
                 effective_tools: json!([]),
                 model: None,
                 task_text: "old".into(),
-            }, kubeclaw_store::agent_run::PLACEHOLDER_OWNER, kubeclaw_store::agent_run::PLACEHOLDER_LEASE
+            }, dead_owner, Duration::from_secs(60)
         )
         .await
         .unwrap();
     }
-    // They belong to the PREVIOUS process: they started before this one did. A foreground run started after it is this process's own.
-    sqlx::query("UPDATE agent_run SET started_at = now() - interval '1 hour' WHERE status = 'running'").execute(&w.pool).await.unwrap();
+    // Their lease lapsed (the owner stopped renewing it). A run this process owns, with a live lease, is not theirs.
+    sqlx::query("UPDATE agent_run SET lease_until = now() - interval '1 minute' WHERE status = 'running'").execute(&w.pool).await.unwrap();
     let own = Uuid::new_v4();
     kubeclaw_store::agent_run::insert(
         &w.pool,
@@ -891,7 +893,7 @@ async fn restart_fails_running_runs_and_keeps_pending() {
             effective_tools: json!([]),
             model: None,
             task_text: "own".into(),
-        }, kubeclaw_store::agent_run::PLACEHOLDER_OWNER, kubeclaw_store::agent_run::PLACEHOLDER_LEASE
+        }, w.deps.background.instance_id(), w.deps.background.agent_lease()
     )
     .await
     .unwrap();
@@ -920,26 +922,26 @@ async fn restart_fails_running_runs_and_keeps_pending() {
             effective_tools: json!([]),
             model: None,
             task_text: "old".into(),
-        }, kubeclaw_store::agent_run::PLACEHOLDER_OWNER, kubeclaw_store::agent_run::PLACEHOLDER_LEASE
+        }, dead_owner, Duration::from_secs(60)
     )
     .await
     .unwrap();
 
-    tick(&w).await; // the FIRST agent pass of this process: reconcile, then claim
+    tick(&w).await; // the agent pass: recover the expired rows, then claim
     idle(&w).await;
     let by_id = |all: &[Run], id: Uuid| all.iter().find(|r| r.id == id).map(|r| r.status.clone());
     let all = runs(&w.pool).await;
-    assert_eq!(by_id(&all, running_run).as_deref(), Some("failed"), "the running background run was failed");
-    assert_eq!(by_id(&all, own).as_deref(), Some("running"), "a run this process started after its own start is not a previous one's");
+    assert_eq!(by_id(&all, running_run).as_deref(), Some("failed"), "the expired background run was recovered");
+    assert_eq!(by_id(&all, own).as_deref(), Some("running"), "a run this process owns with a live lease is not recovered");
     let foreground = all.iter().find(|r| r.parent_tool_use_id == "old" && r.task_id.is_none()).unwrap();
-    assert_eq!(foreground.status, "failed", "and so was the running foreground run");
+    assert_eq!(foreground.status, "failed", "and so was the expired foreground run");
     assert_eq!(by_id(&all, dead).as_deref(), Some("cancelled"), "a pending run whose task ended is closed");
     assert_eq!(by_id(&all, pending.id).as_deref(), Some("completed"), "the pending run was NOT failed: this pass started it");
     let old = task_row(&w.pool, old_task.id.0).await;
     assert_eq!(old.status, store_task::TaskStatus::Failed, "the running run's task completed failed");
     assert_eq!(old.result_preview.as_deref().map(|p| p.contains(RESTART_TEXT)), Some(true), "with {RESTART_TEXT}: {:?}", old.result_preview);
 
-    // The reconcile runs ONCE per process: a row that is `running` now belongs to this process and survives the next pass.
+    // A row another process holds with a live lease survives every pass.
     let live = Uuid::new_v4();
     kubeclaw_store::agent_run::insert(
         &w.pool,
@@ -963,16 +965,16 @@ async fn restart_fails_running_runs_and_keeps_pending() {
             effective_tools: json!([]),
             model: None,
             task_text: "new".into(),
-        }, kubeclaw_store::agent_run::PLACEHOLDER_OWNER, kubeclaw_store::agent_run::PLACEHOLDER_LEASE
+        }, other_owner, Duration::from_secs(60)
     )
     .await
     .unwrap();
     tick(&w).await;
-    assert_eq!(by_id(&runs(&w.pool).await, live).as_deref(), Some("running"), "the second pass does not reconcile again");
+    assert_eq!(by_id(&runs(&w.pool).await, live).as_deref(), Some("running"), "a foreign live lease is never recovered");
 }
 
 #[tokio::test]
-async fn a_failed_task_completion_at_startup_is_recovered_by_the_next_pass() {
+async fn a_failed_task_completion_in_recovery_is_retried_by_the_sweep() {
     let w = world(Router::new(vec![text_turn("restart noted")])).await;
     w.deps.background.set_agent_backoffs(vec![]); // one attempt per pass
     let conv = ctx(&w).await.conversation.0;
@@ -1024,21 +1026,25 @@ async fn a_failed_task_completion_at_startup_is_recovered_by_the_next_pass() {
             effective_tools: json!([]),
             model: None,
             task_text: "old".into(),
-        }, kubeclaw_store::agent_run::PLACEHOLDER_OWNER, kubeclaw_store::agent_run::PLACEHOLDER_LEASE
+        }, Uuid::new_v4(), Duration::from_secs(60)
     )
     .await
     .unwrap();
-    sqlx::query("UPDATE agent_run SET started_at = now() - interval '1 hour'").execute(&w.pool).await.unwrap();
+    sqlx::query("UPDATE agent_run SET lease_until = now() - interval '1 minute'").execute(&w.pool).await.unwrap();
     // Every write that completes a task as failed is refused.
     sqlx::query("CREATE FUNCTION refuse_failed_task() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected completion fault'; END $$").execute(&w.pool).await.unwrap();
     sqlx::query("CREATE TRIGGER refuse_failed_task BEFORE UPDATE ON task FOR EACH ROW WHEN (NEW.status = 'failed') EXECUTE FUNCTION refuse_failed_task()").execute(&w.pool).await.unwrap();
 
     start_runs(&w).await;
-    assert_eq!(the_run(&w.pool).await.status, "running", "the row is NOT failed while its task could not be completed");
-    assert_eq!(task_status(&w.pool, old.id.0).await, "running");
+    assert_eq!(the_run(&w.pool).await.status, "failed", "the row is the authority: recovery ended it");
+    assert_eq!(task_status(&w.pool, old.id.0).await, "running", "its task could not be completed");
 
-    // The fault clears: the NEXT pass is the first again and finishes the job.
+    // The fault clears. Within one lease of the row's end the sweep leaves the task alone (its owner might still be retrying)...
     sqlx::query("DROP TRIGGER refuse_failed_task ON task").execute(&w.pool).await.unwrap();
+    start_runs(&w).await;
+    assert_eq!(task_status(&w.pool, old.id.0).await, "running", "inside the grace the sweep does not pre-empt");
+    // ...and after it the sweep completes the task.
+    sqlx::query("UPDATE agent_run SET ended_at = now() - interval '2 minutes'").execute(&w.pool).await.unwrap();
     start_runs(&w).await;
     assert_eq!(the_run(&w.pool).await.status, "failed");
     let done = task_row(&w.pool, old.id.0).await;
