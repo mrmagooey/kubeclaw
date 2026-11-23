@@ -278,6 +278,7 @@ async fn run_for(a: &Admin, user: Uuid, conv: Uuid, profile: &str, status: kubec
         &a.pool,
         &NewRun {
             chain_depth: 0,
+            attachments: vec![],
             id: None,
             profile: profile.into(),
             mode: "foreground".into(),
@@ -379,4 +380,53 @@ async fn runs_list_filters_and_paginates() {
     assert_eq!(one["profile_snapshot"]["system_prompt"], "secret prompt");
     assert_eq!(one["effective_tools"], json!(["a"]));
     assert_eq!(one["status"], "running");
+}
+
+#[tokio::test]
+async fn admin_run_view_lists_passed_attachments() {
+    use kubeclaw_store::agent_run::{self, NewRun, RunAttachment, RunStatus};
+    use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
+    let a = admin_with(&[("read", "admin:agent_runs")]).await;
+    insert_channel(&a.pool, "c1", "none").await;
+    let alice = insert_user(&a.pool, "alice", None, "active").await;
+    let conv: Uuid = sqlx::query_scalar(
+        "INSERT INTO conversation (id, channel_instance_id, conversation_ref) VALUES (gen_random_uuid(), 'c1', 'room') RETURNING id",
+    )
+    .fetch_one(&a.pool)
+    .await
+    .unwrap();
+    let att = RunAttachment { handle: "att_aaaaaaaaaaaa".into(), sha256: "a".repeat(64), mime: "image/png".into(), size: 7, name: Some("x.png".into()) };
+    let bare = run_for(&a, alice, conv, "general", RunStatus::Running).await;
+    let with = agent_run::insert(
+        &a.pool,
+        &NewRun {
+            chain_depth: 0,
+            attachments: vec![att.clone()],
+            id: None,
+            profile: "general".into(),
+            mode: "foreground".into(),
+            principal: alice,
+            conversation_id: conv,
+            channel_instance_id: "c1".into(),
+            conversation_ref: "room".into(),
+            parent_turn_id: "t1".into(),
+            parent_tool_use_id: "tu2".into(),
+            task_id: None,
+            status: RunStatus::Running,
+            profile_snapshot: json!({"name": "general"}),
+            effective_tools: json!([]),
+            model: None,
+            task_text: "look".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let (st, v) = get_json(&a, &format!("/admin/agent-runs/{with}")).await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        v["attachments"],
+        json!([{"handle": "att_aaaaaaaaaaaa", "sha256": "a".repeat(64), "mime": "image/png", "size": 7, "name": "x.png"}])
+    );
+    let (_, v) = get_json(&a, &format!("/admin/agent-runs/{bare}")).await;
+    assert_eq!(v["attachments"], json!([]), "a run given nothing lists an empty array");
 }

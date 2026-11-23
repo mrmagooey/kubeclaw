@@ -21,7 +21,8 @@ use crate::jobs::JobRunner;
 use crate::quota::{self, QuotaDecision, QuotaKind};
 use kubeclaw_policy::PolicyEngine;
 use kubeclaw_store::agent_profile::{self, AgentProfile};
-use kubeclaw_store::agent_run::{self, NewRun, RunCounts, RunStatus};
+use kubeclaw_store::agent_run::{self, NewRun, RunAttachment, RunCounts, RunStatus};
+use kubeclaw_store::attachment_handle::{self, ResolveError};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -37,6 +38,10 @@ pub const CHAIN_LIMIT_REACHED: &str = "subagent chain limit reached";
 pub const TURN_LIMIT_REACHED: &str = "subagent limit reached for this turn";
 /// The longest `task`, in characters.
 pub const MAX_TASK_CHARS: usize = 16_000;
+/// The most attachment handles one call may pass (docs/specs/2026-11-23-v2-subagent-attachments.md A1).
+pub const MAX_RUN_ATTACHMENTS: usize = 10;
+/// The one refusal for an unknown handle and a handle of another conversation (the handle is never echoed).
+pub const ATTACHMENT_NOT_AVAILABLE: &str = "attachment not available";
 /// The bounds of `start_agent`'s `deadline_seconds`.
 pub const MIN_DEADLINE_SECONDS: u64 = 30;
 pub const MAX_DEADLINE_SECONDS: u64 = 86_400;
@@ -161,6 +166,8 @@ pub struct AgentAdmission {
     pub deadline: Option<u64>,
     /// Foreground only: owns the `running` row until the run finishes it (see `RunRowGuard`). `None` for a background admission.
     pub guard: Option<RunRowGuard>,
+    /// The attachments passed to the run, resolved at admission in the turn's conversation (A1, A3).
+    pub attachments: Vec<RunAttachment>,
 }
 
 /// Whether one profile `tools` item selects a tool: exactly its name, `"*"`, or `"<cap>__*"` for a tool of capability `<cap>`.
@@ -218,6 +225,13 @@ fn agent_tool(name: &str, description: String, mode: AgentToolMode) -> VisibleTo
             "maxLength": MAX_TASK_CHARS,
             "description": "What the subagent should do. It sees nothing else of this conversation, so include everything it needs.",
         },
+    });
+    properties["attachments"] = json!({
+        "type": "array",
+        "items": {"type": "string", "pattern": "^att_[0-9a-f]{12}$"},
+        "maxItems": MAX_RUN_ATTACHMENTS,
+        "uniqueItems": true,
+        "description": "Handles (att_...) of attachments of this conversation the subagent should receive.",
     });
     if mode == AgentToolMode::Background {
         properties["deadline_seconds"] = json!({
@@ -285,7 +299,7 @@ pub async fn offer(
             RUN_AGENT_TOOL,
             format!(
                 "Run a subagent on a self-contained task and wait for its report. The subagent has its own tools and context and \
-                 cannot ask the user anything. Profiles:\n{}",
+                 cannot ask the user anything. Pass attachments by handle. Profiles:\n{}",
                 profile_lines(&foreground)
             ),
             AgentToolMode::Foreground,
@@ -297,7 +311,7 @@ pub async fn offer(
             START_AGENT_TOOL,
             format!(
                 "Start a subagent on a self-contained task in the background; its report arrives later like any background task \
-                 result. Profiles:\n{}",
+                 result. Pass attachments by handle. Profiles:\n{}",
                 profile_lines(&background)
             ),
             AgentToolMode::Background,
@@ -330,6 +344,12 @@ struct Args {
     profile: String,
     task: String,
     deadline_seconds: Option<u64>,
+    attachments: Vec<String>,
+}
+
+/// `^att_[0-9a-f]{12}$`.
+fn plausible_handle(h: &str) -> bool {
+    h.len() == 16 && h.strip_prefix("att_").is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
 }
 
 fn parse_args(mode: AgentToolMode, arguments: &Value) -> Result<Args, PreDispatchRefusal> {
@@ -337,7 +357,7 @@ fn parse_args(mode: AgentToolMode, arguments: &Value) -> Result<Args, PreDispatc
         return Err(invalid("arguments must be an object"));
     };
     for key in map.keys() {
-        let known = key == "profile" || key == "task" || (key == "deadline_seconds" && mode == AgentToolMode::Background);
+        let known = key == "profile" || key == "task" || key == "attachments" || (key == "deadline_seconds" && mode == AgentToolMode::Background);
         if !known {
             return Err(invalid(&format!("unexpected argument `{key}`")));
         }
@@ -363,7 +383,29 @@ fn parse_args(mode: AgentToolMode, arguments: &Value) -> Result<Args, PreDispatc
             }
         },
     };
-    Ok(Args { profile: profile.to_string(), task: task.to_string(), deadline_seconds })
+    let attachments = match map.get("attachments") {
+        None => Vec::new(),
+        Some(v) => {
+            let Some(items) = v.as_array() else {
+                return Err(invalid("attachments must be an array of attachment handles"));
+            };
+            if items.len() > MAX_RUN_ATTACHMENTS {
+                return Err(invalid(&format!("attachments must hold at most {MAX_RUN_ATTACHMENTS} handles")));
+            }
+            let mut out: Vec<String> = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(h) = item.as_str().filter(|h| plausible_handle(h)) else {
+                    return Err(invalid("attachments must be handles of the form att_ followed by 12 lowercase hex digits"));
+                };
+                if out.iter().any(|seen| seen == h) {
+                    return Err(invalid("attachments must not repeat a handle"));
+                }
+                out.push(h.to_string());
+            }
+            out
+        }
+    };
+    Ok(Args { profile: profile.to_string(), task: task.to_string(), deadline_seconds, attachments })
 }
 
 /// Admits one `run_agent` / `start_agent` call (after `admit_tool_call`'s re-authorization and before the argument guards).
@@ -412,6 +454,18 @@ pub async fn admit(
     // and no quota). `>` so that a limit of 0 refuses every follow-up and allows inbound turns (depth 0). `run_agent` never chains.
     if mode == AgentToolMode::Background && deps.live_turns.chain_depth(&ctx.turn_id.0) > limits.max_chain_depth {
         return Ok(Err(refusal(metrics::RefusalKind::Platform, CHAIN_LIMIT_REACHED, failure::FailureCode::QuotaExceeded)));
+    }
+    // A1: resolve each handle in THIS turn's conversation (never one from the arguments), after the chain check and before anything is
+    // consumed. Unknown, malformed-for-this-conversation and foreign handles are one fixed refusal that does not echo the handle.
+    let mut attachments = Vec::with_capacity(args.attachments.len());
+    for handle in &args.attachments {
+        match attachment_handle::resolve_summary(&deps.pool, ctx.conversation, handle).await {
+            Ok(summary) => attachments.push(RunAttachment::from(&summary)),
+            Err(ResolveError::NotFound | ResolveError::Ambiguous) => {
+                return Ok(Err(refusal(metrics::RefusalKind::Platform, ATTACHMENT_NOT_AVAILABLE, failure::FailureCode::InvalidCall)));
+            }
+            Err(ResolveError::Db(error)) => return Err(error),
+        }
     }
     // The per-turn slot (and the quota below) is spent BEFORE the argument guards run, like `tool_invocation` in `admit_tool_call`
     // (D15): a guard that then refuses the call has still been charged, and the row it opened is closed by `abandon`.
@@ -464,12 +518,13 @@ pub async fn admit(
                 model: profile.model.clone(),
                 // D4: the task is stored once dispatch starts (`dispatch_foreground`), after the argument guards passed.
                 task_text: String::new(),
+                attachments: attachments.clone(),
             },
         )
         .await?;
         guard = Some(RunRowGuard::new(&deps.pool, run_id, &profile.name, "foreground"));
     }
-    Ok(Ok(AgentAdmission { run_id, profile, effective, task: args.task, tool_use_id: tool_use_id.to_string(), deadline, guard }))
+    Ok(Ok(AgentAdmission { run_id, profile, effective, task: args.task, tool_use_id: tool_use_id.to_string(), deadline, guard, attachments }))
 }
 
 /// The profile as stored on the run row (Q21).
@@ -725,6 +780,7 @@ pub(super) async fn dispatch_background(
             effective_tools: json!(adm.effective),
             model: adm.profile.model.clone(),
             task_text: adm.task.clone(),
+            attachments: adm.attachments.clone(),
         },
     )
     .await;
@@ -744,6 +800,32 @@ pub(super) async fn dispatch_background(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn args(attachments: Option<Value>) -> Value {
+        let mut v = json!({"profile": "general", "task": "go"});
+        if let Some(a) = attachments {
+            v["attachments"] = a;
+        }
+        v
+    }
+
+    #[test]
+    fn attachments_argument_is_validated() {
+        let fg = AgentToolMode::Foreground;
+        assert!(parse_args(fg, &args(None)).unwrap().attachments.is_empty(), "absent means none");
+        assert!(parse_args(fg, &args(Some(json!([])))).unwrap().attachments.is_empty());
+        let ok = parse_args(AgentToolMode::Background, &args(Some(json!(["att_0123456789ab", "att_ffffffffffff"])))).unwrap();
+        assert_eq!(ok.attachments, ["att_0123456789ab", "att_ffffffffffff"]);
+        for bad in ["att_0123456789AB", "att_0123456789a", "att_0123456789abc", "0123456789abcdef", "att_0123456789ag", ""] {
+            assert!(parse_args(fg, &args(Some(json!([bad])))).is_err(), "{bad:?} must be refused");
+        }
+        assert!(parse_args(fg, &args(Some(json!([42])))).is_err());
+        assert!(parse_args(fg, &args(Some(json!("att_0123456789ab")))).is_err(), "not an array");
+        let eleven: Vec<String> = (0..11).map(|i| format!("att_{i:012x}")).collect();
+        assert!(parse_args(fg, &args(Some(json!(eleven)))).is_err(), "11 items");
+        assert!(parse_args(fg, &args(Some(json!(eleven[..10])))).is_ok(), "10 items");
+        assert!(parse_args(fg, &args(Some(json!(["att_0123456789ab", "att_0123456789ab"])))).is_err(), "duplicate");
+    }
 
     /// M1: a run dropped before it recorded itself is counted as `cancelled`; a run that recorded its real end is counted once, even though
     /// a failed close leaves its guard armed.

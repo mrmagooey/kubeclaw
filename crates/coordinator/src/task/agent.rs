@@ -261,6 +261,7 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, task_id: TaskId, guard: &mut
         deadline: None,
         guard: None,
         tool_use_id: row.parent_tool_use_id.clone(),
+        attachments: serde_json::from_value(row.attachments.clone()).unwrap_or_default(),
     };
     // D6: the guard owns the counters, so the watcher's stop path and a dropped future finish the row with what the run spent.
     let counts = guard.counts();
@@ -376,6 +377,7 @@ mod tests {
             started_at: None,
             ended_at: None,
             chain_depth,
+            attachments: Value::Null,
         }
     }
 

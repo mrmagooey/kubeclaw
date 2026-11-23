@@ -56,6 +56,7 @@ async fn agent_task(w: &World, status: &str) -> Uuid {
 fn new_run(w: &World, status: RunStatus, task: Option<Uuid>) -> NewRun {
     NewRun {
         chain_depth: 0,
+        attachments: vec![],
         id: None,
         profile: "general".into(),
         mode: if status == RunStatus::Pending { "background" } else { "foreground" }.into(),
@@ -294,4 +295,33 @@ async fn finish_with_a_fixed_text_still_overwrites() {
     assert!(agent_run::finish(&w.pool, id, RunStatus::Failed, &RunCounts::default(), "the run failed").await.unwrap());
     let row = agent_run::get(&w.pool, id).await.unwrap().unwrap();
     assert_eq!(row.result_preview, "the run failed");
+}
+
+#[tokio::test]
+async fn attachments_default_empty() {
+    use kubeclaw_store::agent_run::RunAttachment;
+    let w = world().await;
+    let plain = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Running, None)).await.unwrap();
+    assert_eq!(agent_run::get(&w.pool, plain).await.unwrap().unwrap().attachments, serde_json::json!([]));
+    // The column itself defaults to [] when an insert does not name it.
+    let raw = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO agent_run (id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
+            parent_turn_id, parent_tool_use_id, status, profile_snapshot, effective_tools, task_text) \
+         VALUES ($1, 'general', 'foreground', $2, $3, 'c1', 'room', 't', 'u', 'running', '{}', '[]', '')",
+    )
+    .bind(raw)
+    .bind(w.user)
+    .bind(w.conv)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(agent_run::get(&w.pool, raw).await.unwrap().unwrap().attachments, serde_json::json!([]));
+
+    let mut run = new_run(&w, RunStatus::Running, None);
+    run.attachments = vec![RunAttachment { handle: "att_aaaaaaaaaaaa".into(), sha256: "a".repeat(64), mime: "image/png".into(), size: 7, name: None }];
+    let id = agent_run::insert(&w.pool, &run).await.unwrap();
+    let got = agent_run::get(&w.pool, id).await.unwrap().unwrap().attachments;
+    assert_eq!(got[0]["handle"], "att_aaaaaaaaaaaa");
+    assert_eq!(got[0]["name"], serde_json::Value::Null);
 }

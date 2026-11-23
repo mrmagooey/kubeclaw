@@ -2604,6 +2604,7 @@ async fn task_and_run_chain_depth_default_0() {
         &w.pool,
         &kubeclaw_store::agent_run::NewRun {
             chain_depth: 2,
+            attachments: vec![],
             id: None,
             profile: "general".into(),
             mode: "foreground".into(),
@@ -2637,6 +2638,7 @@ async fn negative_chain_depth_is_refused_on_task_and_agent_run() {
         &w.pool,
         &kubeclaw_store::agent_run::NewRun {
             chain_depth: 0,
+            attachments: vec![],
             id: None,
             profile: "general".into(),
             mode: "foreground".into(),

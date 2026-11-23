@@ -52,6 +52,22 @@ impl RunStatus {
     }
 }
 
+/// One attachment passed to a run (docs/specs/2026-11-23-v2-subagent-attachments.md A7): the summary of the handle at admission, no bytes.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RunAttachment {
+    pub handle: String,
+    pub sha256: String,
+    pub mime: String,
+    pub size: i64,
+    pub name: Option<String>,
+}
+
+impl From<&crate::attachment_handle::AttachmentSummary> for RunAttachment {
+    fn from(s: &crate::attachment_handle::AttachmentSummary) -> Self {
+        RunAttachment { handle: s.handle.clone(), sha256: s.sha256.clone(), mime: s.mime.clone(), size: s.size, name: s.name.clone() }
+    }
+}
+
 /// A run being admitted.
 #[derive(Debug, Clone)]
 pub struct NewRun {
@@ -75,6 +91,8 @@ pub struct NewRun {
     pub task_text: String,
     /// The chain depth of the turn that started the run (docs/specs/2026-11-23-v2-subagent-hardening.md D1).
     pub chain_depth: u32,
+    /// The attachments passed to the run (A7); empty for none.
+    pub attachments: Vec<RunAttachment>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -114,6 +132,8 @@ pub struct RunRow {
     pub ended_at: Option<DateTime<Utc>>,
     /// The chain depth of the turn that started the run (D1); a background run registers its live turn with it.
     pub chain_depth: i32,
+    /// `[{handle, sha256, mime, size, name}]` (A7).
+    pub attachments: Value,
 }
 
 impl RunRow {
@@ -132,7 +152,7 @@ pub struct RunFilter {
 
 const COLUMNS: &str = "id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
      parent_turn_id, parent_tool_use_id, task_id, status, profile_snapshot, effective_tools, model, task_text, \
-     iterations, tool_calls, model_calls, input_tokens, output_tokens, result_preview, created_at, started_at, ended_at, chain_depth";
+     iterations, tool_calls, model_calls, input_tokens, output_tokens, result_preview, created_at, started_at, ended_at, chain_depth, attachments";
 
 /// Inserts the run and returns its id. A `Running` row gets `started_at = now()`; a `Pending` one gets it from
 /// `claim_pending`.
@@ -150,9 +170,9 @@ pub async fn insert(pool: &PgPool, r: &NewRun) -> anyhow::Result<Uuid> {
     sqlx::query(
         "INSERT INTO agent_run (id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
             parent_turn_id, parent_tool_use_id, task_id, status, profile_snapshot, effective_tools, model, task_text, \
-            started_at, chain_depth) \
+            started_at, chain_depth, attachments) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
-                 CASE WHEN $11 = 'running' THEN now() END, $16::int)",
+                 CASE WHEN $11 = 'running' THEN now() END, $16::int, $17)",
     )
     .bind(id)
     .bind(&r.profile)
@@ -170,6 +190,7 @@ pub async fn insert(pool: &PgPool, r: &NewRun) -> anyhow::Result<Uuid> {
     .bind(&r.model)
     .bind(&r.task_text)
     .bind(i32::try_from(r.chain_depth).unwrap_or(i32::MAX))
+    .bind(serde_json::to_value(&r.attachments)?)
     .execute(pool)
     .await?;
     Ok(id)
@@ -263,7 +284,7 @@ pub async fn finish_pending_of_ended_tasks(pool: &PgPool) -> anyhow::Result<Vec<
          WHERE r.id = a.id AND r.status = 'pending' AND (t.id IS NULL OR t.status <> 'running') \
          RETURNING r.id, r.profile, r.mode, r.principal, r.conversation_id, r.channel_instance_id, r.conversation_ref, \
             r.parent_turn_id, r.parent_tool_use_id, r.task_id, r.status, r.profile_snapshot, r.effective_tools, r.model, r.task_text, \
-            r.iterations, r.tool_calls, r.model_calls, r.input_tokens, r.output_tokens, r.result_preview, r.created_at, r.started_at, r.ended_at, r.chain_depth",
+            r.iterations, r.tool_calls, r.model_calls, r.input_tokens, r.output_tokens, r.result_preview, r.created_at, r.started_at, r.ended_at, r.chain_depth, r.attachments",
     )
     .fetch_all(pool)
     .await?)

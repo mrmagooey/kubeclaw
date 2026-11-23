@@ -841,6 +841,7 @@ async fn restart_fails_running_runs_and_keeps_pending() {
             &w.pool,
             &kubeclaw_store::agent_run::NewRun {
                 chain_depth: 0,
+                attachments: vec![],
                 id: Some(id),
                 profile: "general".into(),
                 mode: mode.into(),
@@ -868,6 +869,7 @@ async fn restart_fails_running_runs_and_keeps_pending() {
         &w.pool,
         &kubeclaw_store::agent_run::NewRun {
             chain_depth: 0,
+            attachments: vec![],
             id: Some(own),
             profile: "general".into(),
             mode: "foreground".into(),
@@ -894,6 +896,7 @@ async fn restart_fails_running_runs_and_keeps_pending() {
         &w.pool,
         &kubeclaw_store::agent_run::NewRun {
             chain_depth: 0,
+            attachments: vec![],
             id: Some(dead),
             profile: "general".into(),
             mode: "background".into(),
@@ -934,6 +937,7 @@ async fn restart_fails_running_runs_and_keeps_pending() {
         &w.pool,
         &kubeclaw_store::agent_run::NewRun {
             chain_depth: 0,
+            attachments: vec![],
             id: Some(live),
             profile: "general".into(),
             mode: "foreground".into(),
@@ -992,6 +996,7 @@ async fn a_failed_task_completion_at_startup_is_recovered_by_the_next_pass() {
         &w.pool,
         &kubeclaw_store::agent_run::NewRun {
             chain_depth: 0,
+            attachments: vec![],
             id: Some(run),
             profile: "general".into(),
             mode: "background".into(),
