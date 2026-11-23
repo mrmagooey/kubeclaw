@@ -9,6 +9,7 @@ mod common;
 use async_trait::async_trait;
 use base64::Engine;
 use common::{grant_both, insert_background_tool, insert_tool, rich_deps, task_world, tool, turn_ctx, RecordingSink};
+use kubeclaw_coordinator::blob::MAX_ATTACHMENT_BYTES;
 use kubeclaw_coordinator::jobs::{FakeJobRunner, JobResult};
 use kubeclaw_coordinator::llm::{CompletionRequest, CompletionStream, FakeLlm, LlmProvider, StreamEvent};
 use kubeclaw_coordinator::task::background::BackgroundJobs;
@@ -23,6 +24,7 @@ use sqlx::PgPool;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::Notify;
 
 const START: &str = "kubeclaw/start_agent";
 const RUN: &str = "kubeclaw/run_agent";
@@ -38,6 +40,7 @@ struct Model {
     docs: bool,
     run_script: Mutex<VecDeque<Vec<StreamEvent>>>,
     run_reqs: Mutex<Vec<CompletionRequest>>,
+    entered: Notify,
 }
 
 #[async_trait]
@@ -45,6 +48,7 @@ impl LlmProvider for Model {
     async fn complete(&self, req: CompletionRequest) -> anyhow::Result<CompletionStream> {
         if req.system.as_deref().is_some_and(|s| s.starts_with(SYSTEM_PREFIX)) {
             self.run_reqs.lock().unwrap().push(req);
+            self.entered.notify_waiters();
             let events = self.run_script.lock().unwrap().pop_front().unwrap_or_else(|| text_turn("REPORT"));
             return Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok).collect::<Vec<_>>())));
         }
@@ -102,6 +106,7 @@ async fn world(parent: Vec<Vec<StreamEvent>>, run_script: Vec<Vec<StreamEvent>>,
         docs: o.docs,
         run_script: Mutex::new(run_script.into()),
         run_reqs: Mutex::default(),
+        entered: Notify::new(),
     });
     let cap = FakeCapability::new(vec![tool("slow_task")], HashMap::from([("slow_task".to_string(), CallResult { content: json!([]), is_error: false })]));
     let mut deps = rich_deps(pool.clone(), model.clone(), Arc::new(cap), Arc::new(RecordingSink::default()));
@@ -159,8 +164,21 @@ fn texts(blocks: &[Value]) -> Vec<String> {
     blocks.iter().filter(|b| b["type"] == "text").map(|b| b["text"].as_str().unwrap().to_string()).collect()
 }
 
-async fn fg(w: &W, _handles: &[String]) {
-    inbound(w).await;
+/// Completes once the run has made at least one request (an event, not a sleep).
+async fn wait_first_run_request(w: &W) {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let notified = w.model.entered.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !w.model.run_reqs.lock().unwrap().is_empty() {
+                return;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("the run made no request");
 }
 
 async fn run_status(pool: &PgPool) -> String {
@@ -168,6 +186,7 @@ async fn run_status(pool: &PgPool) -> String {
 }
 
 fn png_of(len: usize, seed: u8) -> Vec<u8> {
+    assert_eq!(MAX_ATTACHMENT_BYTES, 5 * MIB, "the fixtures assume the 5 MiB inline size");
     let mut v = PNG.to_vec();
     v.resize(len, seed);
     v
@@ -178,7 +197,7 @@ async fn passed_image_reaches_the_run_model_when_supported() {
     let h = handle('a');
     let w = world(vec![calls(&[call(RUN, &[h.clone()])]), text_turn("ok")], vec![], FakeJobRunner::new(HashMap::new()), OPTS).await;
     attach(&w.pool, &[('a', "image/png", PNG.to_vec(), "pic.png")]).await;
-    fg(&w, &[h]).await;
+    inbound(&w).await;
     let blocks = first_blocks(&w);
     assert_eq!(texts(&blocks)[0], "go", "the task text leads");
     assert_eq!(count(&blocks, "image"), 1, "{blocks:?}");
@@ -193,7 +212,7 @@ async fn passed_image_is_a_label_when_not_supported() {
     let o = Opts { images: false, ..OPTS };
     let w = world(vec![calls(&[call(RUN, &[h.clone()])]), text_turn("ok")], vec![], FakeJobRunner::new(HashMap::new()), o).await;
     attach(&w.pool, &[('a', "image/png", PNG.to_vec(), "pic.png")]).await;
-    fg(&w, &[h]).await;
+    inbound(&w).await;
     let blocks = first_blocks(&w);
     assert_eq!(count(&blocks, "image"), 0, "{blocks:?}");
     assert!(texts(&blocks).iter().any(|t| t == "[attachment att_aaaaaaaaaaaa: pic.png, image/png, 12 bytes]"), "{blocks:?}");
@@ -205,7 +224,7 @@ async fn passed_document_is_native_when_supported_and_fits() {
     let o = Opts { docs: true, ..OPTS };
     let w = world(vec![calls(&[call(RUN, &[h.clone()])]), text_turn("ok")], vec![], FakeJobRunner::new(HashMap::new()), o).await;
     attach(&w.pool, &[('d', "application/pdf", b"%PDF-1.4".to_vec(), "doc.pdf")]).await;
-    fg(&w, &[h.clone()]).await;
+    inbound(&w).await;
     let blocks = first_blocks(&w);
     assert_eq!(count(&blocks, "kubeclaw_document"), 1, "{blocks:?}");
     assert_eq!(blocks.iter().find(|b| b["type"] == "kubeclaw_document").unwrap()["mime"], "application/pdf");
@@ -213,7 +232,7 @@ async fn passed_document_is_native_when_supported_and_fits() {
     // Twin: the provider cannot read the type, so the same document is only its label.
     let w = world(vec![calls(&[call(RUN, &[h.clone()])]), text_turn("ok")], vec![], FakeJobRunner::new(HashMap::new()), OPTS).await;
     attach(&w.pool, &[('d', "application/pdf", b"%PDF-1.4".to_vec(), "doc.pdf")]).await;
-    fg(&w, &[h]).await;
+    inbound(&w).await;
     let blocks = first_blocks(&w);
     assert_eq!(count(&blocks, "kubeclaw_document"), 0, "{blocks:?}");
     assert!(texts(&blocks).iter().any(|t| t.starts_with("[attachment att_dddddddddddd: doc.pdf, application/pdf")));
@@ -233,7 +252,7 @@ async fn passed_media_share_one_budget() {
         ],
     )
     .await;
-    fg(&w, &hs).await;
+    inbound(&w).await;
     let blocks = first_blocks(&w);
     assert_eq!(count(&blocks, "image"), 2, "two loaded");
     let labels: Vec<String> = texts(&blocks).into_iter().filter(|t| t.starts_with("[attachment ")).collect();
@@ -254,12 +273,7 @@ async fn vanished_blob_renders_no_longer_available() {
     sqlx::query("DELETE FROM message_attachment WHERE sha256 = $1").bind("a".repeat(64)).execute(&w.pool).await.unwrap();
     sqlx::query("DELETE FROM blob WHERE sha256 = $1").bind("a".repeat(64)).execute(&w.pool).await.unwrap();
     tokio::time::timeout(WAIT, task_tick_and_wait(&w.deps)).await.expect("a tick must not hang");
-    for _ in 0..300 {
-        if !w.model.run_reqs.lock().unwrap().is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    wait_first_run_request(&w).await;
     let blocks = first_blocks(&w);
     assert!(
         texts(&blocks).iter().any(|t| t == "[attachment att_aaaaaaaaaaaa: gone.png, image/png, 12 bytes] (no longer available)"),
@@ -311,4 +325,76 @@ async fn run_estimate_counts_media() {
     assert_eq!(run_status(&w.pool).await, "context_exhausted", "the estimate counted the image");
     let sent_image = w.model.run_reqs.lock().unwrap().iter().any(|r| serde_json::to_string(&r.messages).unwrap().contains("\"image\""));
     assert!(!sent_image, "no model call carried the image");
+}
+
+/// Background-admits a run passing `a` (gone.png) and `b` (kept.png), lets `between` change the world, then ticks and returns the run's
+/// first task row.
+async fn background_after(between: impl AsyncFnOnce(&PgPool)) -> Vec<Value> {
+    let (a, b) = (handle('a'), handle('b'));
+    let w = world(vec![calls(&[("s1", START, json!({"profile": "general", "task": "go", "attachments": [a, b]}))]), text_turn("ok")], vec![], FakeJobRunner::new(HashMap::new()), OPTS).await;
+    attach(&w.pool, &[('a', "image/png", PNG.to_vec(), "gone.png"), ('b', "image/png", PNG.to_vec(), "kept.png")]).await;
+    inbound(&w).await;
+    between(&w.pool).await;
+    tokio::time::timeout(WAIT, task_tick_and_wait(&w.deps)).await.expect("a tick must not hang");
+    wait_first_run_request(&w).await;
+    first_blocks(&w)
+}
+
+#[tokio::test]
+async fn blob_owned_by_another_instance_renders_no_longer_available() {
+    let blocks = background_after(async |pool| {
+        // After admission the message's binding moves to ANOTHER channel instance (same sha, same bytes); this instance has no such blob.
+        let sha = "a".repeat(64);
+        kubeclaw_store::attachment::insert_blob(pool, "chan-other", &sha, "image/png", PNG.len() as i64, PNG).await.unwrap();
+        sqlx::query("UPDATE message_attachment SET channel_instance_id = 'chan-other' WHERE sha256 = $1").bind(&sha).execute(pool).await.unwrap();
+        sqlx::query("DELETE FROM blob WHERE channel_instance_id = $1 AND sha256 = $2").bind(CHAN).bind(&sha).execute(pool).await.unwrap();
+    })
+    .await;
+    assert!(
+        texts(&blocks).iter().any(|t| t == "[attachment att_aaaaaaaaaaaa: gone.png, image/png, 12 bytes] (no longer available)"),
+        "{blocks:?}"
+    );
+    assert_eq!(count(&blocks, "image"), 1, "only the owned image loads: {blocks:?}");
+    assert!(texts(&blocks).iter().any(|t| t == "[attachment att_bbbbbbbbbbbb: kept.png, image/png, 12 bytes]"), "{blocks:?}");
+}
+
+#[tokio::test]
+async fn large_blob_stays_a_label_and_is_never_loaded() {
+    let h = handle('a');
+    let big = png_of(6 * MIB, 7);
+    let w = world(vec![calls(&[call(RUN, &[h.clone()])]), text_turn("ok")], vec![], FakeJobRunner::new(HashMap::new()), OPTS).await;
+    attach(&w.pool, &[('a', "image/png", big.clone(), "big.png")]).await;
+    inbound(&w).await;
+    let blocks = first_blocks(&w);
+    assert_eq!(count(&blocks, "image"), 0, "{blocks:?}");
+    assert_eq!(count(&blocks, "kubeclaw_document"), 0, "{blocks:?}");
+    assert!(texts(&blocks).iter().any(|t| t == &format!("[attachment att_aaaaaaaaaaaa: big.png, image/png, {} bytes]", big.len())), "{blocks:?}");
+    let wire = serde_json::to_string(&w.model.run_reqs.lock().unwrap().iter().map(|r| r.messages.clone()).collect::<Vec<_>>()).unwrap();
+    assert!(!wire.contains("\"image\""), "no request carried an image");
+    assert_eq!(run_status(&w.pool).await, "completed");
+}
+
+/// The run's second request, after one inner `http_get` image, as wire text; the first block row is the task row.
+async fn inner_image_after_passed(sizes: &[usize], inner_expected: bool) {
+    let chars = ['a', 'b', 'c'];
+    let hs: Vec<String> = chars[..sizes.len()].iter().map(|c| handle(*c)).collect();
+    let run_script = vec![calls(&[("t1", "http_get", json!({}))]), text_turn("done")];
+    let w = world(vec![calls(&[call(RUN, &hs)]), text_turn("ok")], run_script, image_job(), OPTS).await;
+    let items: Vec<(char, &str, Vec<u8>, &str)> = sizes.iter().enumerate().map(|(i, n)| (chars[i], "image/png", png_of(*n, i as u8 + 1), "p.png")).collect();
+    attach(&w.pool, &items).await;
+    inbound(&w).await;
+    let reqs = w.model.run_reqs.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2, "tool call then report");
+    let first = reqs[1].messages[0].content.as_array().unwrap().clone();
+    assert_eq!(count(&first, "image"), sizes.len(), "every passed image loaded: {first:?}");
+    let wire = serde_json::to_string(&reqs[1].messages[1..]).unwrap();
+    assert_eq!(wire.contains("kubeclaw_image"), inner_expected, "inner image reach: {wire}");
+}
+
+#[tokio::test]
+async fn passed_media_and_inner_tool_images_share_the_counter() {
+    // Two 5 MiB passed images fill the run's 10 MiB: the inner tool's image no longer fits and stays the placeholder.
+    inner_image_after_passed(&[5 * MIB, 5 * MIB], false).await;
+    // Twin: one 5 MiB passed image leaves room, so the inner image reaches the model.
+    inner_image_after_passed(&[5 * MIB], true).await;
 }

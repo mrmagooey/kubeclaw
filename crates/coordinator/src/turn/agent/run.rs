@@ -35,6 +35,7 @@ pub const NO_TEXT: &str = "(the subagent produced no text)";
 /// The suffix of a passed attachment's label when its blob is gone by the time the run executes (A3). Fixed core text.
 pub const ATTACHMENT_GONE_SUFFIX: &str = " (no longer available)";
 const MODEL_FAILED_TEXT: &str = "the subagent's model call failed before it could report";
+const ATTACHMENTS_FAILED_TEXT: &str = "the subagent's attachments could not be loaded";
 const TOOL_FAILED_TEXT: &str = "a tool call failed before the subagent could finish";
 
 const CORE_PROMPT: &str = "kubeclaw-subagent-v1: you are a subagent running one self-contained task for another assistant. No user is \
@@ -71,7 +72,7 @@ fn publish(shared: &SharedCounts, state: &RunState, trail: &TurnTrail) {
 
 /// The core text a `failed` run keeps in `result_preview` (D4); every model-derived ending returns `""`.
 pub(crate) fn finish_preview(o: &RunOutcome) -> &str {
-    if o.status == RunStatus::Failed && (o.text == MODEL_FAILED_TEXT || o.text == TOOL_FAILED_TEXT) {
+    if o.status == RunStatus::Failed && (o.text == MODEL_FAILED_TEXT || o.text == TOOL_FAILED_TEXT || o.text == ATTACHMENTS_FAILED_TEXT) {
         &o.text
     } else {
         ""
@@ -187,7 +188,8 @@ async fn run_inner(
     let approvals = approval::TurnApprovals::default();
     let guard_authz = hooks::GuardAuthz::default();
     let mut rich = rich::TurnRichState::default();
-    let ended = tokio::time::timeout_at(deadline, drive(deps, inner, &visible, adm, &trail, &approvals, &guard_authz, &mut rich, &mut state, shared)).await;
+    let images_enabled = deps.llm.supports_images();
+    let ended = tokio::time::timeout_at(deadline, drive(deps, inner, &visible, adm, &trail, &approvals, &guard_authz, &mut rich, &mut state, shared, images_enabled)).await;
     let (status, text) = match ended {
         Ok(done) => done,
         Err(_elapsed) => (RunStatus::TimedOut, state.last_text.clone()),
@@ -255,12 +257,11 @@ fn prompt_and_estimate(state: &RunState, rich: &rich::TurnRichState, window: u32
 /// path supports images, a document the provider reads natively when the set still fits the run window; everything else, and anything
 /// over budget, stays a reference and renders as its label. A blob that is gone (or not this channel instance's) becomes the label plus
 /// `ATTACHMENT_GONE_SUFFIX` and the run continues.
-async fn task_row(deps: &TurnDeps, inner: &TurnContext, adm: &AgentAdmission, window: u32, rich: &mut rich::TurnRichState) -> anyhow::Result<(Value, RunMedia)> {
+async fn task_row(deps: &TurnDeps, inner: &TurnContext, adm: &AgentAdmission, window: u32, images: bool, rich: &mut rich::TurnRichState) -> anyhow::Result<(Value, RunMedia)> {
     let mut media = RunMedia::default();
     if adm.attachments.is_empty() {
         return Ok((json!(adm.task), media));
     }
-    let images = deps.llm.supports_images();
     let mut blocks = vec![json!({"type": "text", "text": adm.task})];
     let mut docs: Vec<(String, u64)> = Vec::new();
     for a in &adm.attachments {
@@ -272,28 +273,28 @@ async fn task_row(deps: &TurnDeps, inner: &TurnContext, adm: &AgentAdmission, wi
         let size = usize::try_from(blob.size).unwrap_or(usize::MAX);
         let is_image = blob.mime.starts_with("image/");
         let is_document = !is_image && crate::blob::attachment_kind(&blob.mime) == Some(crate::blob::AttachmentKind::Document);
-        let wanted = crate::turn::is_inline(&blob)
-            && rich.model_media_fits(size)
-            && if is_image {
-                images
-            } else {
-                is_document && deps.llm.supports_document(&blob.mime) && {
-                    let mut all: Vec<(&str, u64)> = docs.iter().map(|(m, s)| (m.as_str(), *s)).collect();
-                    all.push((blob.mime.as_str(), size as u64));
-                    context::native_documents_fit(window, &all)
-                }
-            };
-        if wanted {
+        // The one authoritative budget check: `reserve_model_media(size)` charges the stored size (equal to the byte length, by the blob
+        // table's `size = octet_length(bytes)` constraint) BEFORE the bytes are read, so what is loaded is exactly what was charged. It
+        // is the last operand, so nothing is charged for an item that is not wanted; a failed read releases the charge.
+        let kind_ok = if is_image {
+            images
+        } else {
+            is_document && deps.llm.supports_document(&blob.mime) && {
+                let mut all: Vec<(&str, u64)> = docs.iter().map(|(m, s)| (m.as_str(), *s)).collect();
+                all.push((blob.mime.as_str(), size as u64));
+                context::native_documents_fit(window, &all)
+            }
+        };
+        if crate::turn::is_inline(&blob) && kind_ok && rich.reserve_model_media(size) {
             let Some(bytes) = kubeclaw_store::attachment::fetch_blob_bytes(&deps.pool, &inner.channel_instance, &blob.sha256).await? else {
+                rich.release_model_media(size);
                 blocks.push(gone_block(a));
                 continue;
             };
-            if rich.reserve_model_media(bytes.len()) {
-                media.resolved.insert(blob.sha256.clone(), base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes));
-                if is_document {
-                    media.native_documents.insert(blob.sha256.clone());
-                    docs.push((blob.mime.clone(), bytes.len() as u64));
-                }
+            media.resolved.insert(blob.sha256.clone(), base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes));
+            if is_document {
+                media.native_documents.insert(blob.sha256.clone());
+                docs.push((blob.mime.clone(), size as u64));
             }
         }
         blocks.push(crate::turn::attachment_block(&blob, a.name.as_deref()));
@@ -356,6 +357,7 @@ async fn drive(
     rich: &mut rich::TurnRichState,
     state: &mut RunState,
     shared: &SharedCounts,
+    images_enabled: bool,
 ) -> (RunStatus, String) {
     let system = format!("{CORE_PROMPT}\n\n{}", adm.profile.system_prompt);
     let model = adm.profile.model.clone().unwrap_or_else(|| deps.model.clone());
@@ -378,17 +380,17 @@ async fn drive(
             ToolDef { name: t.name.clone(), description: t.description.clone(), input_schema: injected.unwrap_or_else(|| t.input_schema.clone()) }
         })
         .collect();
+    // A run has no workspace inbound blobs: its passed media live in `state.media` (loaded by `task_row`), so `CallEnv` gets none here.
     let owned_blobs = Vec::new();
     let resolved = HashMap::new();
-    let images_enabled = deps.llm.supports_images();
     let transcript = Transcript::Memory(&state.next_id);
 
     // The task is the run's single user message. It is the memory transcript's first row (id -1).
-    let (task, media) = match task_row(deps, inner, adm, window, rich).await {
+    let (task, media) = match task_row(deps, inner, adm, window, images_enabled, rich).await {
         Ok(t) => t,
         Err(error) => {
             tracing::error!(?error, run = %adm.run_id, "could not load a subagent run's attachments");
-            return (RunStatus::Failed, MODEL_FAILED_TEXT.to_string());
+            return (RunStatus::Failed, ATTACHMENTS_FAILED_TEXT.to_string());
         }
     };
     let id = match transcript.append(deps, "user", &task, None).await {

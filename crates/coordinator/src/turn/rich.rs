@@ -293,6 +293,12 @@ impl TurnRichState {
         }
     }
 
+    /// Refunds a `reserve_model_media(bytes)` whose bytes were never loaded.
+    pub(crate) fn release_model_media(&mut self, bytes: usize) {
+        self.model_image_count = self.model_image_count.saturating_sub(1);
+        self.model_image_bytes = self.model_image_bytes.saturating_sub(bytes);
+    }
+
     /// Whether `reserve_model_media(bytes)` would succeed now.
     pub(crate) fn model_media_fits(&self, bytes: usize) -> bool {
         self.model_image_count < MAX_TURN_MODEL_IMAGES && self.model_image_bytes.saturating_add(bytes) <= MAX_TURN_MODEL_IMAGE_BYTES
