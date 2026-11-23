@@ -285,6 +285,8 @@ async fn task_row(deps: &TurnDeps, inner: &TurnContext, adm: &AgentAdmission, wi
     let mut blocks = vec![json!({"type": "text", "text": adm.task})];
     let mut docs: Vec<(String, u64)> = Vec::new();
     for a in &adm.attachments {
+        // `inner.channel_instance` (the run's own instance) is used here, NOT the instance in the stored summary: a blob that belongs to
+        // another instance is not found, and the mismatch fails closed (the label plus `ATTACHMENT_GONE_SUFFIX`, never the bytes).
         let owned = kubeclaw_store::attachment::fetch_owned_blob(&deps.pool, &inner.channel_instance, &a.sha256).await?;
         let Some(blob) = owned else {
             blocks.push(gone_block(a));

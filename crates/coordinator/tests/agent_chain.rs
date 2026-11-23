@@ -92,7 +92,7 @@ async fn world(script: Vec<Vec<StreamEvent>>, limits: AgentRunLimits) -> W {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let t = task_world(&pool, json!({"tasks": true}), true).await;
     insert_background_tool(&pool, "slow", 3600, json!({})).await;
-    for r in ["tool:slow", "tool:kubeclaw/start_agent", "tool:kubeclaw/run_agent", "agent:general"] {
+    for r in ["tool:slow", "tool:kubeclaw/start_agent", "tool:kubeclaw/run_agent", "tool:kubeclaw/read_attachment", "agent:general"] {
         grant_both(&pool, &t.principal, CHAN, r).await;
     }
     let model = Arc::new(Model { parent: FakeLlm::scripted(script) });

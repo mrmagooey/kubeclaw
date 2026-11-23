@@ -369,18 +369,14 @@ pub fn approval_source(source: &ToolSource, agent_profile: Option<&str>, attachm
         // name (from the AgentAdmission, never the raw arguments); absent when the call reached the gate without one.
         // Spelled out per variant: a new source must choose here.
         ToolSource::Builtin(_) => serde_json::json!({"kind": "registry"}),
-        ToolSource::Agent { .. } => match agent_profile {
-            Some(profile) => {
-                let mut v = serde_json::json!({"kind": "agent", "profile": profile});
-                insert_attachments(&mut v, attachments);
-                v
+        ToolSource::Agent { .. } => {
+            let mut v = serde_json::json!({"kind": "agent"});
+            if let Some(profile) = agent_profile {
+                v["profile"] = serde_json::json!(profile);
             }
-            None => {
-                let mut v = serde_json::json!({"kind": "agent"});
-                insert_attachments(&mut v, attachments);
-                v
-            }
-        },
+            insert_attachments(&mut v, attachments);
+            v
+        }
     }
 }
 
@@ -1738,6 +1734,30 @@ mod tests {
         assert_eq!(a[3]["name"].as_str().unwrap().len(), 200);
         let text = v.to_string();
         assert!(!text.contains("att_0123456789ab") && !text.contains("ffffffff"), "no handle or sha: {text}");
+    }
+
+    #[test]
+    fn builtin_and_capability_sources_ignore_attachments() {
+        struct B;
+        #[async_trait::async_trait]
+        impl crate::turn::tools::BuiltinTool for B {
+            fn name(&self) -> &'static str {
+                "b"
+            }
+            fn description(&self) -> &'static str {
+                "d"
+            }
+            fn input_schema(&self) -> Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn call(&self, _c: &crate::turn::TurnContext, _a: Value, _m: crate::turn::tools::CallMeta) -> anyhow::Result<Value> {
+                Ok(serde_json::json!({}))
+            }
+        }
+        let list = [run_att(Some("a.txt"))];
+        let builtin = ToolSource::Builtin(std::sync::Arc::new(B));
+        assert_eq!(approval_source(&builtin, Some("p"), Some(&list)), serde_json::json!({"kind": "registry"}));
+        assert_eq!(approval_source(&cap(&[], "x"), Some("p"), Some(&list)), serde_json::json!({"kind": "capability", "capability": "c"}));
     }
 
     #[test]

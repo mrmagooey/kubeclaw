@@ -294,11 +294,15 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, task_id: TaskId, guard: &mut
             crate::turn::notice::enqueue_buffered(deps, &ctx, &buffer).await;
             let mut block = result_block(row.id, &adm.profile.name, &outcome);
             // A5: only a run that ended `completed` carries deliveries (the run drops them otherwise).
-            if outcome.status == RunStatus::Completed && !outcome.deliveries.is_empty() {
-                append_files(&mut block, &outcome.deliveries, crate::turn::rich::MAX_RESULT_DECODED_BYTES);
+            let deliveries = std::mem::take(&mut outcome.deliveries);
+            if outcome.status == RunStatus::Completed && !deliveries.is_empty() {
+                append_files(&mut block, &deliveries, crate::turn::rich::MAX_RESULT_DECODED_BYTES);
             }
-            let content = block.get("content").cloned().unwrap_or_else(|| json!([]));
+            // Free the forwarded files as soon as their content is built, and MOVE the content out of the block (no second copy of up to 10 MiB).
+            drop(deliveries);
             let is_error = block.get("isError").and_then(Value::as_bool).unwrap_or(true);
+            let content = block.get_mut("content").map_or_else(|| json!([]), std::mem::take);
+            drop(block);
             let mut status = outcome.status;
             match complete_with_retry(deps, &adm.profile.name, row.id, &content, is_error).await {
                 Some(CompleteOutcome::Completed(_) | CompleteOutcome::AlreadyCompleted(_)) | None => {}
@@ -312,6 +316,21 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, task_id: TaskId, guard: &mut
             }
         }
     }
+}
+
+/// Percent-encodes the characters that would end or alter the name in a `file:///` uri: `%` (the escape itself), `?` and `#` (the query and
+/// fragment starts, which `rich` cuts at). Everything else stays readable; `rich` percent-decodes the name after that cut.
+pub(crate) fn encode_uri_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            '?' => out.push_str("%3F"),
+            '#' => out.push_str("%23"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// The fixed core line added to the report when the files do not fit the result.
@@ -333,12 +352,13 @@ pub(crate) fn append_files(block: &mut Value, deliveries: &[crate::turn::rich::O
         } else {
             let mut resource = json!({"blob": data, "mimeType": d.mime});
             if let Some(name) = &d.name {
-                resource["uri"] = json!(format!("file:///{name}"));
+                resource["uri"] = json!(format!("file:///{}", encode_uri_name(name)));
             }
             json!({"type": "resource", "resource": resource, "annotations": audience})
         });
     }
     if crate::turn::rich::estimated_result_bytes(&files) > limit {
+        debug_assert!(content.first().is_some_and(|b| b.get("type").and_then(Value::as_str) == Some("text")), "the report's first block is text");
         if let Some(text) = content.first_mut().and_then(|b| b.get_mut("text")) {
             let old = text.as_str().unwrap_or_default().to_string();
             *text = json!(format!("{old}\n{FILES_TOO_LARGE_LINE}"));
@@ -446,6 +466,24 @@ mod tests {
         assert_eq!(c[3]["type"], "resource");
         assert_eq!(c[3]["resource"]["mimeType"], "application/pdf");
         assert_eq!(crate::turn::rich::estimated_result_bytes(c), 24, "the estimate rounds base64 up");
+    }
+
+    #[test]
+    fn a_forwarded_name_with_reserved_characters_is_delivered_whole() {
+        let name = "a?b#c%d e.pdf";
+        assert_eq!(encode_uri_name(name), "a%3Fb%23c%25d e.pdf", "only ? # % are encoded; the name stays readable");
+        let mut block = base_block();
+        let mut b = blob("application/pdf", 12);
+        b.name = Some(name.to_string());
+        append_files(&mut block, &[b], 1000);
+        let uri = block["content"][2]["resource"]["uri"].as_str().unwrap().to_string();
+        assert_eq!(uri, "file:///a%3Fb%23c%25d e.pdf");
+        // End to end at unit level: the delivery path (`rich`) recovers the full name from that uri.
+        let block = json!({"type": "resource", "annotations": {"audience": ["user"]},
+            "resource": {"uri": uri, "mimeType": "application/pdf", "blob": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"%PDF-1.7 x")}});
+        let mut state = crate::turn::rich::TurnRichState::default();
+        crate::turn::rich::normalize_tool_content("t1", &json!({"content": [block], "isError": false}), &mut state, true);
+        assert_eq!(state.deliveries()[0].name.as_deref(), Some(name));
     }
 
     #[test]

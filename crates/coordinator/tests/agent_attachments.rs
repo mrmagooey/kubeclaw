@@ -15,7 +15,7 @@ use kubeclaw_coordinator::llm::{CompletionRequest, CompletionStream, FakeLlm, Ll
 use kubeclaw_coordinator::task::background::BackgroundJobs;
 use kubeclaw_coordinator::task::task_tick_and_wait;
 use kubeclaw_coordinator::turn::agent::SYSTEM_PREFIX;
-use kubeclaw_coordinator::turn::control::TurnControl;
+use kubeclaw_coordinator::turn::control::{AgentRunLimits, TurnControl};
 use kubeclaw_coordinator::turn::{run_turn, TurnDeps};
 use kubeclaw_coordinator::{CallResult, FakeCapability};
 use kubeclaw_store::PrincipalId;
@@ -88,16 +88,17 @@ struct Opts {
     images: bool,
     docs: bool,
     window: Option<(u32, u32)>,
+    one_slot: bool,
 }
 
-const OPTS: Opts = Opts { images: true, docs: false, window: None };
+const OPTS: Opts = Opts { images: true, docs: false, window: None, one_slot: false };
 
 async fn world(parent: Vec<Vec<StreamEvent>>, run_script: Vec<Vec<StreamEvent>>, jobs: FakeJobRunner, o: Opts) -> W {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let t = task_world(&pool, json!({"tasks": true}), true).await;
     insert_background_tool(&pool, "slow", 3600, json!({})).await;
     insert_tool(&pool, "http_get").await;
-    for r in ["tool:slow", "tool:http_get", "tool:kubeclaw/start_agent", "tool:kubeclaw/run_agent", "agent:general"] {
+    for r in ["tool:slow", "tool:http_get", "tool:kubeclaw/start_agent", "tool:kubeclaw/run_agent", "tool:kubeclaw/read_attachment", "agent:general"] {
         grant_both(&pool, &t.principal, CHAN, r).await;
     }
     let model = Arc::new(Model {
@@ -113,6 +114,9 @@ async fn world(parent: Vec<Vec<StreamEvent>>, run_script: Vec<Vec<StreamEvent>>,
     deps.jobs = Arc::new(jobs);
     deps.background = Arc::new(BackgroundJobs::new(Default::default()));
     deps.turn_control = Arc::new(TurnControl::new(Duration::from_secs(60)));
+    if o.one_slot {
+        deps.turn_control = Arc::new(TurnControl::new(Duration::from_secs(60)).with_agent_run_limits(AgentRunLimits { max_per_turn: 1, ..AgentRunLimits::default() }));
+    }
     if let Some((window, max_out)) = o.window {
         deps.context_window_tokens = window;
         deps.max_output_tokens = max_out;
@@ -397,4 +401,57 @@ async fn passed_media_and_inner_tool_images_share_the_counter() {
     inner_image_after_passed(&[5 * MIB, 5 * MIB], false).await;
     // Twin: one 5 MiB passed image leaves room, so the inner image reaches the model.
     inner_image_after_passed(&[5 * MIB], true).await;
+}
+
+/// Removes `tool:kubeclaw/read_attachment` from one side of the effective grant (`user` = the principal, `channel_instance` = the ceiling).
+async fn revoke_read(pool: &PgPool, subject_kind: &str) {
+    sqlx::query(
+        "DELETE FROM role_permission WHERE resource = 'tool:kubeclaw/read_attachment' \
+         AND role_id IN (SELECT role_id FROM role_binding WHERE subject_kind = $1)",
+    )
+    .bind(subject_kind)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// One turn: a call passing `a` (refused when the grant is gone) and then a plain call. With ONE slot per turn, the plain call only runs when the
+/// refused one spent no slot.
+async fn deny_case(revoke: Option<&str>) -> (String, W) {
+    let h = handle('a');
+    let o = Opts { one_slot: true, ..OPTS };
+    let plain = ("r2", RUN, json!({"profile": "general", "task": "plain"}));
+    let w = world(vec![calls(&[call(RUN, &[h]), plain]), text_turn("ok")], vec![], FakeJobRunner::new(HashMap::new()), o).await;
+    attach(&w.pool, &[('a', "image/png", PNG.to_vec(), "pic.png")]).await;
+    if let Some(kind) = revoke {
+        revoke_read(&w.pool, kind).await;
+    }
+    inbound(&w).await;
+    let req = w.model.parent.requests().last().cloned().expect("a parent request");
+    let seen = req.messages.iter().flat_map(|m| m.content.as_array().cloned().unwrap_or_default()).filter(|b| b["tool_use_id"] == "r1").map(|b| b.to_string()).collect::<Vec<_>>().join("");
+    (seen, w)
+}
+
+#[tokio::test]
+async fn passing_attachments_needs_the_read_attachment_grant() {
+    for kind in ["user", "channel_instance"] {
+        let (seen, w) = deny_case(Some(kind)).await;
+        assert!(seen.contains("attachment not available"), "{kind}: {seen}");
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_run").fetch_one(&w.pool).await.unwrap();
+        assert_eq!(rows, 1, "{kind}: no run row for the refused call; only the plain follow-up (so its slot was still free)");
+        let denied: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = 'tool:kubeclaw/read_attachment' AND verdict = 'deny'")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+        assert!(denied >= 1, "{kind}: the deny is audited");
+    }
+}
+
+#[tokio::test]
+async fn passing_attachments_with_the_read_attachment_grant_is_accepted() {
+    let (seen, w) = deny_case(None).await;
+    assert!(!seen.contains("attachment not available"), "{seen}");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_run").fetch_one(&w.pool).await.unwrap();
+    assert_eq!(rows, 1, "the call with attachments took the one slot; the plain one was turn-limited");
+    assert!(!w.model.run_reqs.lock().unwrap().is_empty(), "the run started");
 }

@@ -705,7 +705,10 @@ fn resource_block_inner(block: &Value, cx: &Cx<'_>, state: &mut TurnRichState) -
         .get("uri")
         .and_then(Value::as_str)
         .map(|u| u.split(['?', '#']).next().unwrap_or(u))
-        .and_then(sanitise_attachment_name);
+        // Percent-decoded AFTER the query/fragment split (so an encoded `?` or `#` stays in the name) and BEFORE sanitising (so a decoded
+        // `/`, `\\` or control character is still stripped or basenamed).
+        .map(|u| percent_encoding::percent_decode_str(u).decode_utf8_lossy().into_owned())
+        .and_then(|u| sanitise_attachment_name(&u));
     let aud = audience_of(block);
     let mime = res.get("mimeType").and_then(Value::as_str);
     if let Some(blob) = res.get("blob").and_then(Value::as_str) {
@@ -955,6 +958,12 @@ mod tests {
             "a",
         )]));
         assert_eq!(s.deliveries()[0].name.as_deref(), Some("report.pdf"));
+    }
+
+    #[test]
+    fn a_percent_encoded_name_is_decoded_after_the_query_cut() {
+        let (_n, s) = norm(&res(vec![named_pdf("file:///a%3Fb%23c%25d%20e.pdf", "p")]));
+        assert_eq!(s.deliveries()[0].name.as_deref(), Some("a?b#c%d e.pdf"));
     }
 
     #[test]

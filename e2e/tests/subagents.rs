@@ -274,7 +274,7 @@ fn subagent_receives_an_attachment_and_returns_a_file() -> Result<()> {
     let credential = seed_e2e_fixture_with_capability_and(
         CHANNEL,
         USER,
-        &["tool:kubeclaw/run_agent", "agent:general", "capability:echo"],
+        &["tool:kubeclaw/run_agent", "tool:kubeclaw/read_attachment", "agent:general", "capability:echo"],
         &[("echo", ECHO_ENDPOINT, &[])],
         &[],
     )?;

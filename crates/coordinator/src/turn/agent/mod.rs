@@ -459,6 +459,12 @@ pub async fn admit(
     if mode == AgentToolMode::Background && deps.live_turns.chain_depth(&ctx.turn_id.0) > limits.max_chain_depth {
         return Ok(Err(refusal(metrics::RefusalKind::Platform, CHAIN_LIMIT_REACHED, failure::FailureCode::QuotaExceeded)));
     }
+    // Passing attachments needs the grant that reading them needs (`invoke tool:kubeclaw/read_attachment`), for the CURRENT principal and
+    // channel ceiling: otherwise an older handle would let a principal without that grant have the run's model read the bytes. A deny is the
+    // same fixed refusal as an unknown handle and spends nothing; `authorize_tool` audits the decision.
+    if !args.attachments.is_empty() && !authorize_tool(deps.policy.as_ref(), ctx, super::attachment_tools::READ_ATTACHMENT_TOOL, None).await? {
+        return Ok(Err(refusal(metrics::RefusalKind::Platform, ATTACHMENT_NOT_AVAILABLE, failure::FailureCode::InvalidCall)));
+    }
     // A1: resolve each handle in THIS turn's conversation (never one from the arguments), after the chain check and before anything is
     // consumed. Unknown, malformed-for-this-conversation and foreign handles are one fixed refusal that does not echo the handle.
     let mut attachments = Vec::with_capacity(args.attachments.len());

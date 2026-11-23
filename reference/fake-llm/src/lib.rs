@@ -52,6 +52,7 @@
 //! - `RUN_CALL_TOOL_COUNT_IMAGES:<name>:<json args>` -- in a subagent run only: the first request is a `tool_use` for `<name>`; after its
 //!   result the run's final text is `run images: <n>; tool result: <text>`, `<n>` being the `image` blocks anywhere in the run's request
 //!   (so an attachment passed to the run is observable; docs/specs/2026-11-23-v2-subagent-attachments.md).
+//!   It counts top-level `image` blocks of message content only (not images nested inside a `tool_result`'s content).
 //! - `CHAIN_START_AGENT:<profile>` -- in a delivered background-task result (a tool result starting `[background task `), the reply is a
 //!   `kubeclaw/start_agent` call for `<profile>` whose task is again `CHAIN_START_AGENT:<profile>`, so each follow-up turn starts the next
 //!   run (docs/specs/2026-11-23-v2-subagent-hardening.md D1). A run whose task is that text answers `echo: <task>`, which carries the
