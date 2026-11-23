@@ -326,3 +326,30 @@ async fn a_capability_task_started_in_a_follow_up_records_the_depth() {
         .unwrap();
     assert_eq!(started, [2]);
 }
+
+#[test]
+fn execute_registers_the_run_with_run_live_depth() {
+    // The registered depth of a run is not observable from outside (inner calls cannot create tasks), so pin the wiring: the whole
+    // `live_turns.register(..)` call expression (to its balanced closing paren, the statement being a `match` that goes on) passes
+    // `run_live_depth(`.
+    let src = include_str!("../src/task/agent.rs");
+    let at = src.find("live_turns.register(").expect("execute registers the run's live turn");
+    let open = at + "live_turns.register".len();
+    let mut depth = 0usize;
+    let mut end = None;
+    for (i, c) in src[open..].char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(open + i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let call = &src[at..end.expect("the register call is closed")];
+    assert!(call.contains("run_live_depth("), "the run registers with its row's depth: {call}");
+}
