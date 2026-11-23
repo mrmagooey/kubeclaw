@@ -16,6 +16,7 @@ use tokio::sync::{broadcast, oneshot};
 use tokio::time::Instant;
 use uuid::Uuid;
 
+use kubeclaw_store::agent_run::RunAttachment;
 use kubeclaw_store::approval_request::ApprovalRow;
 use kubeclaw_store::PrincipalId;
 
@@ -352,7 +353,12 @@ impl ApprovalView {
 }
 
 /// The `source` object of spec 4.1.
-pub fn approval_source(source: &ToolSource, agent_profile: Option<&str>) -> Value {
+///
+/// For an Agent call with passed attachments (spec A11, amending D9) the object also carries `attachments`: `[{name, mime,
+/// size}]`, `name` being the stored name (or `null` when it has none). The key is OMITTED when none were passed. The handle
+/// and the sha are never emitted. Names are re-clipped to 200 characters with control characters removed here (they are
+/// already sanitised at admission; this keeps the approval source safe on its own).
+pub fn approval_source(source: &ToolSource, agent_profile: Option<&str>, attachments: Option<&[RunAttachment]>) -> Value {
     match source {
         ToolSource::Capability { capability, .. } => {
             serde_json::json!({"kind": "capability", "capability": capability.name})
@@ -364,10 +370,30 @@ pub fn approval_source(source: &ToolSource, agent_profile: Option<&str>) -> Valu
         // Spelled out per variant: a new source must choose here.
         ToolSource::Builtin(_) => serde_json::json!({"kind": "registry"}),
         ToolSource::Agent { .. } => match agent_profile {
-            Some(profile) => serde_json::json!({"kind": "agent", "profile": profile}),
-            None => serde_json::json!({"kind": "agent"}),
+            Some(profile) => {
+                let mut v = serde_json::json!({"kind": "agent", "profile": profile});
+                insert_attachments(&mut v, attachments);
+                v
+            }
+            None => {
+                let mut v = serde_json::json!({"kind": "agent"});
+                insert_attachments(&mut v, attachments);
+                v
+            }
         },
     }
+}
+
+fn insert_attachments(v: &mut Value, attachments: Option<&[RunAttachment]>) {
+    let Some(list) = attachments.filter(|l| !l.is_empty()) else { return };
+    let items: Vec<Value> = list
+        .iter()
+        .map(|a| {
+            let name = a.name.as_deref().map(|n| n.chars().filter(|c| !c.is_control()).take(200).collect::<String>());
+            serde_json::json!({"name": name, "mime": a.mime, "size": a.size})
+        })
+        .collect();
+    v["attachments"] = Value::Array(items);
 }
 
 /// The `reasons` array of spec 4.1: why the call needed approval, then one `guard_ask` per asking guard.
@@ -1675,7 +1701,7 @@ mod tests {
             run_as: None,
             shm_mib: None,
         });
-        assert_eq!(approval_source(&src, None), serde_json::json!({"kind": "registry"}));
+        assert_eq!(approval_source(&src, None, None), serde_json::json!({"kind": "registry"}));
         assert_eq!(approval_reasons(&src, true, &[]), serde_json::json!([{"kind": "egress_profile"}]));
         let asked = [("a", Some("why")), ("b", None)];
         assert_eq!(
@@ -1688,8 +1714,41 @@ mod tests {
     fn agent_call_source_is_kind_agent_with_profile() {
         use crate::turn::tools::AgentToolMode;
         let src = ToolSource::Agent { mode: AgentToolMode::Foreground };
-        assert_eq!(approval_source(&src, Some("researcher")), serde_json::json!({"kind": "agent", "profile": "researcher"}));
-        assert_eq!(approval_source(&src, None), serde_json::json!({"kind": "agent"}));
+        assert_eq!(approval_source(&src, Some("researcher"), None), serde_json::json!({"kind": "agent", "profile": "researcher"}));
+        assert_eq!(approval_source(&src, None, None), serde_json::json!({"kind": "agent"}));
+    }
+
+    fn run_att(name: Option<&str>) -> RunAttachment {
+        RunAttachment { handle: "att_0123456789ab".into(), sha256: "f".repeat(64), mime: "text/plain".into(), size: 12, name: name.map(str::to_string) }
+    }
+
+    #[test]
+    fn agent_source_lists_passed_attachments() {
+        use crate::turn::tools::AgentToolMode;
+        let src = ToolSource::Agent { mode: AgentToolMode::Foreground };
+        let long = "x".repeat(300);
+        let list = [run_att(Some("a.txt")), run_att(None), run_att(Some("b\u{7}c")), run_att(Some(&long))];
+        let v = approval_source(&src, Some("p"), Some(&list));
+        assert_eq!(v["kind"], "agent");
+        assert_eq!(v["profile"], "p");
+        let a = v["attachments"].as_array().unwrap();
+        assert_eq!(a[0], serde_json::json!({"name": "a.txt", "mime": "text/plain", "size": 12}));
+        assert_eq!(a[1], serde_json::json!({"name": null, "mime": "text/plain", "size": 12}));
+        assert_eq!(a[2]["name"], "bc");
+        assert_eq!(a[3]["name"].as_str().unwrap().len(), 200);
+        let text = v.to_string();
+        assert!(!text.contains("att_0123456789ab") && !text.contains("ffffffff"), "no handle or sha: {text}");
+    }
+
+    #[test]
+    fn agent_source_omits_attachments_when_none() {
+        use crate::turn::tools::AgentToolMode;
+        let src = ToolSource::Agent { mode: AgentToolMode::Background };
+        let empty: [RunAttachment; 0] = [];
+        for att in [None, Some(&empty[..])] {
+            assert_eq!(approval_source(&src, Some("p"), att), serde_json::json!({"kind": "agent", "profile": "p"}));
+            assert_eq!(approval_source(&src, None, att), serde_json::json!({"kind": "agent"}));
+        }
     }
 
     #[test]
@@ -1697,7 +1756,7 @@ mod tests {
         use crate::turn::tools::AgentToolMode;
         for mode in [AgentToolMode::Foreground, AgentToolMode::Background] {
             let src = ToolSource::Agent { mode };
-            assert_eq!(approval_source(&src, Some("p")), serde_json::json!({"kind": "agent", "profile": "p"}));
+            assert_eq!(approval_source(&src, Some("p"), None), serde_json::json!({"kind": "agent", "profile": "p"}));
             // Only a guard's ask is a reason for an agent call.
             assert_eq!(approval_reasons(&src, false, &[]), serde_json::json!([]));
             assert_eq!(

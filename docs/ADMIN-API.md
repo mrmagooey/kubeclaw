@@ -783,7 +783,10 @@ Example, `GET /v1/approvals/:id` for a pending approval (`id` is a UUID, timesta
 
 `source.kind` is `registry` (a registry tool), `capability` (with `capability` naming it; `tool` is then
 `<capability>__<tool>`) or `agent` (a `kubeclaw/run_agent` or `kubeclaw/start_agent` call that a guard asked on;
-`profile` names the admitted agent profile). The kind is an open string, so clients render an unknown one
+`profile` names the admitted agent profile; when files were passed to the run it also carries
+`attachments`, an array of `{name, mime, size}` (`name` is the stored file name, at most 200 characters with control
+characters removed, or null; the handle and hash are not shown; the key is absent when no files were passed, so older clients
+stay valid). The kind is an open string, so clients render an unknown one
 generically. Each `reasons[].kind` is `requires_approval` (the tool's registry flag), `egress_profile`,
 `approval_tools` (the capability's list) or `guard_ask` (a `kubeclaw.on_tool_call` guard asked; `guard` names it and
 `message` is its sanitised reason). `rewritten_by` names the guard that rewrote the arguments, else null.
