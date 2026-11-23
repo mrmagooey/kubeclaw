@@ -1,0 +1,16 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: coordinator
+spec:
+  template:
+    spec:
+      containers:
+        - name: coordinator
+          ports:
+            - name: metrics
+              containerPort: 9004
+              protocol: TCP
+          env:
+            - name: KUBECLAW_METRICS_BIND
+              value: "0.0.0.0:9004"
