@@ -201,6 +201,7 @@ fn call_script(caps: &[&str]) -> Vec<Vec<StreamEvent>> {
 
 async fn ctx(w: &World, user: PrincipalId, thread: &str, turn: &str) -> TurnContext {
     TurnContext {
+        started_via: None,
         kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
         native_message_id: None,

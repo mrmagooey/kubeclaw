@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "HookOnToolResultArguments",
-  "description": "The `arguments` of a `kubeclaw/on_tool_result` call. additionalProperties is false: this is the exact object the turn loop builds. `tool` is the model-visible tool name (for source `task`, the originating tool's name); `content` is the raw MCP content array exactly as the tool returned it and is present only for a capability whose hook_config opted in with `include_content`. Tool arguments are never sent. The tool_use id travels in the request `_meta[\"kubeclaw/tool_use_id\"]`, not here.",
+  "description": "The `arguments` of a `kubeclaw/on_tool_result` call. additionalProperties is false: this is the exact object the turn loop builds. `tool` is the model-visible tool name (for source `task`, the originating tool's name); `content` is the raw MCP content array exactly as the tool returned it and is present only for a capability whose hook_config opted in with `include_content`. Tool arguments are never sent. `agent_started_via` (`capability:<name>`) is present only inside a subagent run that a capability started, never for a model-started run or an ordinary turn. The tool_use id travels in the request `_meta[\"kubeclaw/tool_use_id\"]`, not here.",
   "type": "object",
   "required": ["tool", "source", "is_error", "turn_kind"],
   "additionalProperties": false,
@@ -10,6 +10,7 @@
     "source": { "enum": ["builtin", "registry", "capability", "task"] },
     "is_error": { "type": "boolean" },
     "turn_kind": { "enum": ["inbound", "scheduled", "task_result", "agent_run"] },
-    "content": { "type": "array" }
+    "content": { "type": "array" },
+    "agent_started_via": { "type": "string" }
   }
 }

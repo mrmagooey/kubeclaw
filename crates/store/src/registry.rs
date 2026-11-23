@@ -52,18 +52,27 @@ pub struct Uses {
     /// so `is_empty` ignores it: declaring `tasks` alone mints no turn delegation (spec R4).
     #[serde(default, skip_serializing_if = "is_false")]
     pub tasks: bool,
+    /// Subagent profiles this capability may start through `POST /v1/agent-runs` (gateway-started runs, G3). Capability
+    /// manifests only (the tool schema refuses it). Omitted from the serialised JSONB when empty. A gateway target, so
+    /// `is_empty` counts it: the capability needs a turn delegation to reach the endpoint. Names are validated on PUT
+    /// (`uses_name_errors`): profile-name shape, at most [`MAX_USES_AGENTS`], no duplicates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<String>,
     #[serde(default)]
     pub capabilities: Vec<String>,
 }
+
+/// The most profiles a manifest may list in `uses.agents`.
+pub const MAX_USES_AGENTS: usize = 20;
 
 fn is_false(b: &bool) -> bool {
     !*b
 }
 
 impl Uses {
-    /// `attachments` counts (it is a gateway target); `tasks` does not.
+    /// `attachments` and `agents` count (each is a gateway target); `tasks` does not.
     pub fn is_empty(&self) -> bool {
-        !self.llm && !self.embeddings && !self.chat && !self.attachments && self.capabilities.is_empty()
+        !self.llm && !self.embeddings && !self.chat && !self.attachments && self.agents.is_empty() && self.capabilities.is_empty()
     }
 }
 

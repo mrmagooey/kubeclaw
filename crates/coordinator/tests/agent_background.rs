@@ -843,6 +843,8 @@ async fn restart_fails_running_runs_and_keeps_pending() {
             &w.pool,
             &kubeclaw_store::agent_run::NewRun {
                 chain_depth: 0,
+                started_by: kubeclaw_store::agent_run::StartedBy::Model,
+                started_via: None,
                 attachments: vec![],
                 id: Some(id),
                 profile: "general".into(),
@@ -871,6 +873,8 @@ async fn restart_fails_running_runs_and_keeps_pending() {
         &w.pool,
         &kubeclaw_store::agent_run::NewRun {
             chain_depth: 0,
+            started_by: kubeclaw_store::agent_run::StartedBy::Model,
+            started_via: None,
             attachments: vec![],
             id: Some(own),
             profile: "general".into(),
@@ -898,6 +902,8 @@ async fn restart_fails_running_runs_and_keeps_pending() {
         &w.pool,
         &kubeclaw_store::agent_run::NewRun {
             chain_depth: 0,
+            started_by: kubeclaw_store::agent_run::StartedBy::Model,
+            started_via: None,
             attachments: vec![],
             id: Some(dead),
             profile: "general".into(),
@@ -939,6 +945,8 @@ async fn restart_fails_running_runs_and_keeps_pending() {
         &w.pool,
         &kubeclaw_store::agent_run::NewRun {
             chain_depth: 0,
+            started_by: kubeclaw_store::agent_run::StartedBy::Model,
+            started_via: None,
             attachments: vec![],
             id: Some(live),
             profile: "general".into(),
@@ -998,6 +1006,8 @@ async fn a_failed_task_completion_at_startup_is_recovered_by_the_next_pass() {
         &w.pool,
         &kubeclaw_store::agent_run::NewRun {
             chain_depth: 0,
+            started_by: kubeclaw_store::agent_run::StartedBy::Model,
+            started_via: None,
             attachments: vec![],
             id: Some(run),
             profile: "general".into(),

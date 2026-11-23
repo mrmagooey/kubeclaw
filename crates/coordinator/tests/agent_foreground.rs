@@ -784,6 +784,8 @@ async fn abandon_reports_whether_it_closed_the_row() {
         &w.pool,
         &kubeclaw_store::agent_run::NewRun {
             chain_depth: 0,
+            started_by: kubeclaw_store::agent_run::StartedBy::Model,
+            started_via: None,
             attachments: vec![],
             id: None,
             profile: "general".into(),

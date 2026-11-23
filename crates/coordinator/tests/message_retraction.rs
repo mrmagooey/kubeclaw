@@ -116,6 +116,7 @@ pub async fn world() -> World {
 
 pub fn turn_ctx(w: &World, turn: &str, native_message_id: Option<&str>) -> TurnContext {
     TurnContext {
+        started_via: None,
         kind: TurnKind::Inbound,
         native_identity: Some("U1".into()),
         native_message_id: native_message_id.map(str::to_string),

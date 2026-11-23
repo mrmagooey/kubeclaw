@@ -73,6 +73,7 @@ fn test_ctx(
     channel_instance: &str,
 ) -> TurnContext {
     TurnContext {
+        started_via: None,
         kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
         native_message_id: None,

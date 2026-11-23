@@ -67,6 +67,8 @@ fn run_summary(r: &RunRow) -> Value {
         "created_at": r.created_at,
         "started_at": r.started_at,
         "ended_at": r.ended_at,
+        "started_by": r.started_by,
+        "started_via": r.started_via,
     })
 }
 

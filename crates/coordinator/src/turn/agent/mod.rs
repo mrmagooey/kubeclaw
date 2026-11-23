@@ -21,7 +21,7 @@ use crate::jobs::JobRunner;
 use crate::quota::{self, QuotaDecision, QuotaKind};
 use kubeclaw_policy::PolicyEngine;
 use kubeclaw_store::agent_profile::{self, AgentProfile};
-use kubeclaw_store::agent_run::{self, NewRun, RunAttachment, RunCounts, RunStatus};
+use kubeclaw_store::agent_run::{self, NewRun, RunAttachment, RunCounts, RunStatus, StartedBy};
 use kubeclaw_store::attachment_handle::{self, ResolveError};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -512,6 +512,8 @@ pub async fn admit(
             &deps.pool,
             &NewRun {
                 chain_depth: deps.live_turns.chain_depth(&ctx.turn_id.0),
+                started_by: StartedBy::Model,
+                started_via: None,
                 id: Some(run_id),
                 profile: profile.name.clone(),
                 mode: "foreground".to_string(),
@@ -778,6 +780,8 @@ pub(super) async fn dispatch_background(
         &deps.pool,
         &NewRun {
             chain_depth: deps.live_turns.chain_depth(&ctx.turn_id.0),
+            started_by: StartedBy::Model,
+            started_via: None,
             id: Some(adm.run_id),
             profile: adm.profile.name.clone(),
             mode: "background".to_string(),

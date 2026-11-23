@@ -68,6 +68,7 @@ pub fn agent_started(task_id: &str, profile: &str, task: &str) -> String {
 /// that is not direct (so no per-user service credential is ever minted) and no native identity. `kind = AgentRun`.
 pub(crate) fn background_context(row: &RunRow) -> TurnContext {
     TurnContext {
+        started_via: None,
         kind: TurnKind::AgentRun { run: row.id },
         native_identity: None,
         native_message_id: None,
@@ -444,6 +445,8 @@ mod tests {
             ended_at: None,
             chain_depth,
             attachments: json!([]),
+            started_by: "model".to_string(),
+            started_via: None,
         }
     }
 

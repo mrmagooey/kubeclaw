@@ -80,7 +80,30 @@ pub fn uses_name_errors(own_name: &str, uses: &Uses) -> Vec<String> {
             ));
         }
     }
+    if uses.agents.len() > kubeclaw_store::registry::MAX_USES_AGENTS {
+        errs.push(format!(
+            "uses.agents lists {} profiles, at most {} are allowed",
+            uses.agents.len(),
+            kubeclaw_store::registry::MAX_USES_AGENTS
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for name in &uses.agents {
+        if !valid_agent_profile_name(name) {
+            errs.push(format!("uses.agents names {name:?}, which is not an agent profile name (lower-case letters, digits and single underscores, at most 61)"));
+        }
+        if !seen.insert(name.as_str()) {
+            errs.push(format!("uses.agents names {name:?} more than once"));
+        }
+    }
     errs
+}
+
+/// An agent profile name: the `agent_profile.name` CHECK (`^[a-z0-9]+(_[a-z0-9]+)*$`, at most 61).
+pub fn valid_agent_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 61
+        && name.split('_').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
 }
 
 /// Spec R15 (tools only, EVERY tool, matching the run-time guard in `K8sJobRunner`): a tool may
@@ -2385,6 +2408,23 @@ mod tests {
             3,
             "kubeclaw / kubeclaw_* / kubeclaw-* are all reserved: {reserved:?}"
         );
+    }
+
+    #[test]
+    fn uses_agents_names_are_validated_like_profile_names() {
+        let with = |agents: Vec<String>| Uses { agents, ..Uses::default() };
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(uses_name_errors("c", &with(names(&["general", "research_agent", "a1"]))).is_empty(), "positive control");
+        for bad in ["", "A", "a-b", "_a", "a__b", "a/b", &"a".repeat(62)] {
+            assert_eq!(uses_name_errors("c", &with(names(&[bad]))).len(), 1, "{bad:?}");
+        }
+        let dup = uses_name_errors("c", &with(names(&["general", "general"])));
+        assert_eq!(dup.len(), 1, "{dup:?}");
+        let twenty: Vec<String> = (0..20).map(|i| format!("p{i}")).collect();
+        assert!(uses_name_errors("c", &with(twenty.clone())).is_empty(), "20 is allowed");
+        let mut twenty_one = twenty;
+        twenty_one.push("p20".into());
+        assert_eq!(uses_name_errors("c", &with(twenty_one)).len(), 1, "21 is refused");
     }
 
     #[test]

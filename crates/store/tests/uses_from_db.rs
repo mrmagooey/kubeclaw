@@ -168,3 +168,20 @@ fn uses_attachments_round_trips_is_omitted_when_false_and_makes_uses_non_empty()
     assert!(none.get("attachments").is_none(), "existing registrations are byte-identical: {none}");
     assert!(!serde_json::from_value::<Uses>(serde_json::json!({"llm": false, "capabilities": []})).unwrap().attachments);
 }
+
+#[test]
+fn uses_agents_parses_defaults_empty_and_round_trips() {
+    let (uses, log) = decode(serde_json::json!({"agents": ["general", "research_agent"]}));
+    assert!(!log.contains("malformed uses JSONB"), "{log}");
+    assert_eq!(uses.agents, vec!["general".to_string(), "research_agent".to_string()]);
+    assert!(!uses.is_empty(), "agents is a gateway target, so it counts");
+    let back = serde_json::to_value(&uses).unwrap();
+    assert_eq!(back, serde_json::json!({"llm": false, "agents": ["general", "research_agent"], "capabilities": []}));
+    assert_eq!(serde_json::from_value::<Uses>(back).unwrap(), uses);
+    // Absent = empty, and an empty list is omitted from the serialised JSONB.
+    let (plain, _) = decode(serde_json::json!({"llm": true}));
+    assert!(plain.agents.is_empty());
+    assert!(serde_json::to_value(&plain).unwrap().get("agents").is_none());
+    // `tasks` alone stays empty (positive control for the contrast).
+    assert!(Uses { tasks: true, ..Default::default() }.is_empty());
+}

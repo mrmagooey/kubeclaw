@@ -143,6 +143,7 @@ async fn authorize_denies_a_pending_principal_that_holds_a_grant() {
 
 fn inbound_ctx(conv: kubeclaw_store::conversation::ConversationId, u: Uuid, turn: &str) -> TurnContext {
     TurnContext {
+        started_via: None,
         kind: TurnKind::Inbound,
         native_identity: None,
         native_message_id: None,

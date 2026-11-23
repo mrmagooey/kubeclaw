@@ -1,6 +1,6 @@
 //! Migration 0072 `agent_run` and `kubeclaw_store::agent_run` (docs/specs/2026-11-21-v2-subagents.md 4.7).
 
-use kubeclaw_store::agent_run::{self, NewRun, RunCounts, RunFilter, RunStatus};
+use kubeclaw_store::agent_run::{self, NewRun, RunCounts, RunFilter, RunStatus, StartedBy};
 use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -56,6 +56,8 @@ async fn agent_task(w: &World, status: &str) -> Uuid {
 fn new_run(w: &World, status: RunStatus, task: Option<Uuid>) -> NewRun {
     NewRun {
         chain_depth: 0,
+        started_by: StartedBy::Model,
+        started_via: None,
         attachments: vec![],
         id: None,
         profile: "general".into(),
@@ -324,4 +326,40 @@ async fn attachments_default_empty() {
     let got = agent_run::get(&w.pool, id).await.unwrap().unwrap().attachments;
     assert_eq!(got[0]["handle"], "att_aaaaaaaaaaaa");
     assert_eq!(got[0]["name"], serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn started_by_defaults_to_model() {
+    let w = world().await;
+    let plain = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Running, None)).await.unwrap();
+    let row = agent_run::get(&w.pool, plain).await.unwrap().unwrap();
+    assert_eq!((row.started_by.as_str(), row.started_via.as_deref()), ("model", None));
+    // The column itself defaults to 'model' when an insert does not name it.
+    let raw = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO agent_run (id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
+            parent_turn_id, parent_tool_use_id, status, profile_snapshot, effective_tools, task_text) \
+         VALUES ($1, 'general', 'foreground', $2, $3, 'c1', 'room', 't', 'u', 'running', '{}', '[]', '')",
+    )
+    .bind(raw)
+    .bind(w.user)
+    .bind(w.conv)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let row = agent_run::get(&w.pool, raw).await.unwrap().unwrap();
+    assert_eq!((row.started_by.as_str(), row.started_via.as_deref()), ("model", None));
+}
+
+#[tokio::test]
+async fn started_by_capability_round_trips_and_the_check_refuses_others() {
+    let w = world().await;
+    let mut run = new_run(&w, RunStatus::Running, None);
+    run.started_by = StartedBy::Capability;
+    run.started_via = Some("capability:echo".into());
+    let id = agent_run::insert(&w.pool, &run).await.unwrap();
+    let row = agent_run::get(&w.pool, id).await.unwrap().unwrap();
+    assert_eq!((row.started_by.as_str(), row.started_via.as_deref()), ("capability", Some("capability:echo")));
+    let bad = sqlx::query("UPDATE agent_run SET started_by = 'robot' WHERE id = $1").bind(id).execute(&w.pool).await;
+    assert!(bad.is_err(), "the CHECK refuses other values");
 }

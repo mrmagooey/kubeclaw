@@ -91,6 +91,7 @@ pub(crate) fn finish_preview(o: &RunOutcome) -> &str {
 /// Q8: the parent's context for a foreground run: the same turn id, origin, principal and native identity, `kind = AgentRun`.
 pub(crate) fn inner_context(parent: &TurnContext, run: Uuid) -> TurnContext {
     TurnContext {
+        started_via: None,
         conversation: parent.conversation,
         principal: parent.principal,
         channel_instance: parent.channel_instance.clone(),

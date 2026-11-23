@@ -1027,6 +1027,31 @@ fn uses_tasks_is_a_boolean_on_capabilities_only() {
     .is_ok());
 }
 
+#[test]
+fn uses_agents_is_a_bounded_list_of_profile_names_on_capabilities_only() {
+    let with = |m: serde_json::Value, uses: serde_json::Value| {
+        let mut m = m;
+        m["uses"] = uses;
+        m
+    };
+    let cap = |u: serde_json::Value| validate(SchemaKind::ManifestCapability, &with(capability_with(json!({})), u));
+    assert!(cap(json!({"agents": []})).is_ok());
+    assert!(cap(json!({"agents": ["general", "research_agent"], "chat": true})).is_ok());
+    let twenty: Vec<String> = (0..20).map(|i| format!("p{i}")).collect();
+    assert!(cap(json!({"agents": twenty})).is_ok(), "20 is the limit");
+    let twenty_one: Vec<String> = (0..21).map(|i| format!("p{i}")).collect();
+    assert!(cap(json!({"agents": twenty_one})).is_err());
+    assert!(cap(json!({"agents": ["a", "a"]})).is_err(), "duplicates");
+    for bad in ["A", "a-b", "_a", "a__b", ""] {
+        assert!(cap(json!({"agents": [bad]})).is_err(), "{bad:?}");
+    }
+    assert!(cap(json!({"agents": "general"})).is_err());
+    assert!(
+        validate(SchemaKind::ManifestTool, &with(tool_with(json!({})), json!({"agents": ["general"]}))).is_err(),
+        "uses.agents is refused on a tool manifest"
+    );
+}
+
 fn bg_tool_with(extra: serde_json::Value) -> serde_json::Value {
     let mut v = json!({"name":"scan_site","image":"ghcr.io/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
                        "description":"d","args_json_schema":{},"credentials":[],

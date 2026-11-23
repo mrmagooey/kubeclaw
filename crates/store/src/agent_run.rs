@@ -72,6 +72,23 @@ impl From<&crate::attachment_handle::AttachmentSummary> for RunAttachment {
     }
 }
 
+/// Who started a run (G10): the parent model's tool call, or a capability through the gateway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StartedBy {
+    #[default]
+    Model,
+    Capability,
+}
+
+impl StartedBy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StartedBy::Model => "model",
+            StartedBy::Capability => "capability",
+        }
+    }
+}
+
 /// A run being admitted.
 #[derive(Debug, Clone)]
 pub struct NewRun {
@@ -97,6 +114,10 @@ pub struct NewRun {
     pub chain_depth: u32,
     /// The attachments passed to the run (A7); empty for none.
     pub attachments: Vec<RunAttachment>,
+    /// Who started the run (G10): model paths pass `StartedBy::Model`.
+    pub started_by: StartedBy,
+    /// `capability:<name>` for a capability-started run, else `None`.
+    pub started_via: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -138,6 +159,10 @@ pub struct RunRow {
     pub chain_depth: i32,
     /// `[{handle, sha256, mime, size, name}]` (A7).
     pub attachments: Value,
+    /// `model` or `capability` (G10).
+    pub started_by: String,
+    /// `capability:<name>` when a capability started the run.
+    pub started_via: Option<String>,
 }
 
 impl RunRow {
@@ -156,7 +181,7 @@ pub struct RunFilter {
 
 const COLUMNS: &str = "id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
      parent_turn_id, parent_tool_use_id, task_id, status, profile_snapshot, effective_tools, model, task_text, \
-     iterations, tool_calls, model_calls, input_tokens, output_tokens, result_preview, created_at, started_at, ended_at, chain_depth, attachments";
+     iterations, tool_calls, model_calls, input_tokens, output_tokens, result_preview, created_at, started_at, ended_at, chain_depth, attachments, started_by, started_via";
 
 /// Inserts the run and returns its id. A `Running` row gets `started_at = now()`; a `Pending` one gets it from
 /// `claim_pending`.
@@ -174,9 +199,9 @@ pub async fn insert(pool: &PgPool, r: &NewRun) -> anyhow::Result<Uuid> {
     sqlx::query(
         "INSERT INTO agent_run (id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
             parent_turn_id, parent_tool_use_id, task_id, status, profile_snapshot, effective_tools, model, task_text, \
-            started_at, chain_depth, attachments) \
+            started_at, chain_depth, attachments, started_by, started_via) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
-                 CASE WHEN $11 = 'running' THEN now() END, $16::int, $17)",
+                 CASE WHEN $11 = 'running' THEN now() END, $16::int, $17, $18, $19)",
     )
     .bind(id)
     .bind(&r.profile)
@@ -195,6 +220,8 @@ pub async fn insert(pool: &PgPool, r: &NewRun) -> anyhow::Result<Uuid> {
     .bind(&r.task_text)
     .bind(i32::try_from(r.chain_depth).unwrap_or(i32::MAX))
     .bind(serde_json::to_value(&r.attachments)?)
+    .bind(r.started_by.as_str())
+    .bind(&r.started_via)
     .execute(pool)
     .await?;
     Ok(id)
@@ -288,7 +315,7 @@ pub async fn finish_pending_of_ended_tasks(pool: &PgPool) -> anyhow::Result<Vec<
          WHERE r.id = a.id AND r.status = 'pending' AND (t.id IS NULL OR t.status <> 'running') \
          RETURNING r.id, r.profile, r.mode, r.principal, r.conversation_id, r.channel_instance_id, r.conversation_ref, \
             r.parent_turn_id, r.parent_tool_use_id, r.task_id, r.status, r.profile_snapshot, r.effective_tools, r.model, r.task_text, \
-            r.iterations, r.tool_calls, r.model_calls, r.input_tokens, r.output_tokens, r.result_preview, r.created_at, r.started_at, r.ended_at, r.chain_depth, r.attachments",
+            r.iterations, r.tool_calls, r.model_calls, r.input_tokens, r.output_tokens, r.result_preview, r.created_at, r.started_at, r.ended_at, r.chain_depth, r.attachments, r.started_by, r.started_via",
     )
     .fetch_all(pool)
     .await?)

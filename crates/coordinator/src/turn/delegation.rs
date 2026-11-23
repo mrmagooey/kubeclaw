@@ -121,6 +121,7 @@ mod tests {
 
     fn ctx() -> TurnContext {
         TurnContext {
+            started_via: None,
             kind: crate::turn::TurnKind::Inbound,
             native_identity: None,
             native_message_id: None,
