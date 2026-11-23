@@ -3765,7 +3765,7 @@ async fn run_turn_inner(
     // keyed by turn id alone, so a second run under the same id would pass it and
     // spend the first turn's budget. No LLM/tool/hook work, no tokens minted; the
     // channel still gets its terminal message, with the fixed generic error.
-    let _live = match deps.live_turns.register(&ctx.turn_id.0) {
+    let _live = match deps.live_turns.register(&ctx.turn_id.0, 0, deps.turn_control.tool_concurrency()) {
         Ok(g) => g,
         Err(_) => {
             tracing::error!(turn_id = %ctx.turn_id.0, "turn refused: its id is already live");

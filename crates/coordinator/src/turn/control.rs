@@ -357,10 +357,15 @@ pub struct TurnControl {
 pub const DEFAULT_AGENT_MAX_PER_TURN: u32 = 8;
 pub const DEFAULT_AGENT_MAX_DEADLINE_SECONDS: u64 = 3600;
 pub const DEFAULT_AGENT_MAX_BACKGROUND: u32 = 50;
+pub const DEFAULT_AGENT_MAX_CHAIN_DEPTH: u32 = 3;
+/// The ceiling of `KUBECLAW_AGENT_MAX_CHAIN_DEPTH`.
+pub const MAX_AGENT_CHAIN_DEPTH: u32 = 10;
 
 /// What bounds subagent runs: `max_per_turn` counts `run_agent` and `start_agent` starts of one turn, `max_deadline_seconds` clamps a
 /// background run's `deadline_seconds`, `max_background` is the global cap of pending plus running background runs, and
 /// `allowed_models` is `KUBECLAW_GATEWAY_ALLOWED_MODELS` (a profile's `model` must be the coordinator model or listed here).
+/// `max_chain_depth` is `KUBECLAW_AGENT_MAX_CHAIN_DEPTH` (a `start_agent` from a turn deeper than it is refused) and `model_windows` is
+/// `KUBECLAW_MODEL_CONTEXT_WINDOWS` (docs/specs/2026-11-23-v2-subagent-hardening.md D1, D5).
 /// Not the admin's `AgentLimits`, which validates profile PUTs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentRunLimits {
@@ -368,6 +373,8 @@ pub struct AgentRunLimits {
     pub max_deadline_seconds: u64,
     pub max_background: u32,
     pub allowed_models: Vec<String>,
+    pub max_chain_depth: u32,
+    pub model_windows: std::collections::HashMap<String, u32>,
 }
 
 impl Default for AgentRunLimits {
@@ -377,6 +384,8 @@ impl Default for AgentRunLimits {
             max_deadline_seconds: DEFAULT_AGENT_MAX_DEADLINE_SECONDS,
             max_background: DEFAULT_AGENT_MAX_BACKGROUND,
             allowed_models: Vec::new(),
+            max_chain_depth: DEFAULT_AGENT_MAX_CHAIN_DEPTH,
+            model_windows: std::collections::HashMap::new(),
         }
     }
 }
@@ -421,6 +430,8 @@ impl TurnControl {
                 max_deadline_seconds: config.agent_max_deadline_seconds,
                 max_background: config.agent_max_background,
                 allowed_models: config.gateway.allowed_models.clone(),
+                max_chain_depth: config.agent_max_chain_depth,
+                model_windows: config.model_windows.clone(),
             })
     }
 
@@ -955,8 +966,8 @@ mod tests {
     #[test]
     fn agent_run_limits_default_and_builder() {
         let d = TurnControl::default();
-        assert_eq!(d.agent_run_limits(), &AgentRunLimits { max_per_turn: 8, max_deadline_seconds: 3600, max_background: 50, allowed_models: vec![] });
-        let l = AgentRunLimits { max_per_turn: 2, max_deadline_seconds: 60, max_background: 3, allowed_models: vec!["m".into()] };
+        assert_eq!(d.agent_run_limits(), &AgentRunLimits { max_per_turn: 8, max_deadline_seconds: 3600, max_background: 50, allowed_models: vec![], max_chain_depth: 3, model_windows: Default::default() });
+        let l = AgentRunLimits { max_per_turn: 2, max_deadline_seconds: 60, max_background: 3, allowed_models: vec!["m".into()], max_chain_depth: 1, model_windows: [("m".to_string(), 64_000)].into() };
         assert_eq!(TurnControl::default().with_agent_run_limits(l.clone()).agent_run_limits(), &l);
     }
 

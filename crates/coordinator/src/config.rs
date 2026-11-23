@@ -104,6 +104,12 @@ pub struct CoordinatorConfig {
     pub agent_max_deadline_seconds: u64,
     /// `KUBECLAW_AGENT_MAX_BACKGROUND` (default 50, `1..=1000`): pending plus running background runs, all principals.
     pub agent_max_background: u32,
+    /// `KUBECLAW_AGENT_MAX_CHAIN_DEPTH` (default 3, `0..=10`, docs/specs/2026-11-23-v2-subagent-hardening.md D1): a `start_agent` from a
+    /// turn whose chain depth is greater than this is refused.
+    pub agent_max_chain_depth: u32,
+    /// `KUBECLAW_MODEL_CONTEXT_WINDOWS` (default empty, D5): per-model context windows, `model=tokens` comma list. A model without an entry
+    /// uses `KUBECLAW_CONTEXT_WINDOW_TOKENS`. Check with `validate_model_windows` once `KUBECLAW_MAX_OUTPUT_TOKENS` is known.
+    pub model_windows: std::collections::HashMap<String, u32>,
     /// The `iss` value `OidcVerifier` requires an ID token to carry
     /// (spec §2). `None` when this deployment has no OIDC IdP configured --
     /// unlike the vars above, OIDC is not a precondition for the
@@ -222,6 +228,8 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("agent_max_per_turn", &self.agent_max_per_turn)
             .field("agent_max_deadline_seconds", &self.agent_max_deadline_seconds)
             .field("agent_max_background", &self.agent_max_background)
+            .field("agent_max_chain_depth", &self.agent_max_chain_depth)
+            .field("model_windows", &self.model_windows)
             .field("tool_rationale", &self.tool_rationale)
             .field("oidc_issuer", &self.oidc_issuer)
             .field("oidc_clock_skew_secs", &self.oidc_clock_skew_secs)
@@ -458,6 +466,8 @@ impl CoordinatorConfig {
         let agent_max_deadline_seconds =
             parse_agent_max_deadline_seconds(std::env::var_os("KUBECLAW_AGENT_MAX_DEADLINE_SECONDS").as_deref())?;
         let agent_max_background = parse_agent_max_background(std::env::var_os("KUBECLAW_AGENT_MAX_BACKGROUND").as_deref())?;
+        let agent_max_chain_depth = parse_agent_max_chain_depth(std::env::var_os("KUBECLAW_AGENT_MAX_CHAIN_DEPTH").as_deref())?;
+        let model_windows = parse_model_windows(std::env::var_os("KUBECLAW_MODEL_CONTEXT_WINDOWS").as_deref())?;
         let background = BackgroundConfig::from_lookup(|k| std::env::var_os(k))?;
         let listener_tls = ListenerTlsFiles::from_lookup(|k| std::env::var(k).ok())?;
         let channel_token_max_ttl_secs = parse_channel_token_max_ttl(
@@ -488,6 +498,8 @@ impl CoordinatorConfig {
             agent_max_per_turn,
             agent_max_deadline_seconds,
             agent_max_background,
+            agent_max_chain_depth,
+            model_windows,
             oidc_issuer,
             oidc_clock_skew_secs,
             hook_notice_tick_secs,
@@ -841,6 +853,70 @@ pub fn parse_agent_max_background(raw: Option<&std::ffi::OsStr>) -> anyhow::Resu
     Ok(u32::try_from(n)?)
 }
 
+/// Parses `KUBECLAW_AGENT_MAX_CHAIN_DEPTH`: unset = 3; otherwise ASCII digits only within `0..=10`.
+pub fn parse_agent_max_chain_depth(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<u32> {
+    let n = parse_bounded_seconds(
+        "KUBECLAW_AGENT_MAX_CHAIN_DEPTH",
+        raw,
+        crate::turn::control::DEFAULT_AGENT_MAX_CHAIN_DEPTH as u64,
+        0,
+        crate::turn::control::MAX_AGENT_CHAIN_DEPTH as u64,
+    )?;
+    Ok(u32::try_from(n)?)
+}
+
+/// Parses `KUBECLAW_MODEL_CONTEXT_WINDOWS`: unset or empty = no entries; otherwise a comma list of `model=tokens`. A model name is
+/// non-empty, has no whitespace or control character and no `=`; tokens are ASCII digits, at least `MIN_CONTEXT_WINDOW_TOKENS`, within
+/// `u32`. An empty entry (`a=64000,`), a repeated model or anything else is a startup error naming the variable.
+pub fn parse_model_windows(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<std::collections::HashMap<String, u32>> {
+    const VAR: &str = "KUBECLAW_MODEL_CONTEXT_WINDOWS";
+    let min = crate::turn::context::MIN_CONTEXT_WINDOW_TOKENS;
+    let mut out = std::collections::HashMap::new();
+    let Some(raw) = raw else { return Ok(out) };
+    let s = raw.to_str().ok_or_else(|| anyhow::anyhow!("{VAR} must be UTF-8"))?;
+    if s.is_empty() {
+        return Ok(out);
+    }
+    for entry in s.split(',') {
+        let bad = |why: &str| anyhow::anyhow!("{VAR}: entry {entry:?} {why} (expected model=tokens, tokens >= {min})");
+        let (model, tokens) = entry.split_once('=').ok_or_else(|| bad("has no `=`"))?;
+        if model.is_empty() || model.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(bad("has an empty or malformed model name"));
+        }
+        if tokens.is_empty() || !tokens.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad("has a window that is not a number"));
+        }
+        let window: u32 = tokens.parse().map_err(|_| bad("has a window that does not fit"))?;
+        if window < min {
+            return Err(bad("has a window below the minimum"));
+        }
+        if out.insert(model.to_string(), window).is_some() {
+            return Err(bad("repeats a model"));
+        }
+    }
+    Ok(out)
+}
+
+/// Startup check of `KUBECLAW_MODEL_CONTEXT_WINDOWS` against `KUBECLAW_MAX_OUTPUT_TOKENS` (D5): a run on a model whose window leaves no
+/// room below the compaction threshold for one reply (`max_output_tokens >= threshold(window)`) could never make progress, so the entry is refused.
+pub fn validate_model_windows(
+    windows: &std::collections::HashMap<String, u32>,
+    max_output_tokens: u32,
+) -> anyhow::Result<()> {
+    let mut names: Vec<&String> = windows.keys().collect();
+    names.sort();
+    for model in names {
+        let window = windows[model];
+        let threshold = crate::turn::context::threshold(window);
+        if u64::from(max_output_tokens) >= threshold {
+            anyhow::bail!(
+                "KUBECLAW_MODEL_CONTEXT_WINDOWS: {model}={window} leaves no room for KUBECLAW_MAX_OUTPUT_TOKENS={max_output_tokens} (the compaction threshold is {threshold})"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Parses `KUBECLAW_TOOL_RATIONALE`: unset = on; otherwise exactly `on` or `off` (lowercase, no whitespace, UTF-8). Anything else is a
 /// startup error naming the variable (fail closed, never a default).
 pub fn parse_tool_rationale(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<bool> {
@@ -879,6 +955,8 @@ mod tests {
         "KUBECLAW_AGENT_MAX_PER_TURN",
         "KUBECLAW_AGENT_MAX_DEADLINE_SECONDS",
         "KUBECLAW_AGENT_MAX_BACKGROUND",
+        "KUBECLAW_AGENT_MAX_CHAIN_DEPTH",
+        "KUBECLAW_MODEL_CONTEXT_WINDOWS",
         "KUBECLAW_APPROVAL_MAX_ARGS_BYTES",
         "KUBECLAW_OIDC_CLOCK_SKEW_SECS",
         "KUBECLAW_HOOK_NOTICE_TICK_SECS",
@@ -1164,6 +1242,8 @@ mod tests {
             agent_max_per_turn: crate::turn::control::DEFAULT_AGENT_MAX_PER_TURN,
             agent_max_deadline_seconds: crate::turn::control::DEFAULT_AGENT_MAX_DEADLINE_SECONDS,
             agent_max_background: crate::turn::control::DEFAULT_AGENT_MAX_BACKGROUND,
+            agent_max_chain_depth: crate::turn::control::DEFAULT_AGENT_MAX_CHAIN_DEPTH,
+            model_windows: Default::default(),
             oidc_issuer: None,
             oidc_clock_skew_secs: 60,
             hook_notice_tick_secs: DEFAULT_HOOK_NOTICE_TICK_SECS,
@@ -1746,6 +1826,74 @@ mod tests {
                     .contains("KUBECLAW_IDENTITY_TOKEN_MAX_BYTES"),
                 "{bad}: {err}"
             );
+        }
+        clear_all();
+    }
+
+    #[test]
+    fn chain_depth_and_model_windows_parse_and_refuse_garbage() {
+        let os = |s: &'static str| Some(std::ffi::OsStr::new(s));
+        assert_eq!(parse_agent_max_chain_depth(None).unwrap(), 3);
+        assert_eq!(parse_agent_max_chain_depth(os("0")).unwrap(), 0);
+        assert_eq!(parse_agent_max_chain_depth(os("10")).unwrap(), 10);
+        for bad in ["11", "-1", "x", "", " 2", "1.5"] {
+            let e = parse_agent_max_chain_depth(os(bad)).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_AGENT_MAX_CHAIN_DEPTH"), "{bad:?}: {e}");
+        }
+        assert!(parse_model_windows(None).unwrap().is_empty());
+        assert!(parse_model_windows(os("")).unwrap().is_empty());
+        let w = parse_model_windows(os("a=64000,b/c:d=200000")).unwrap();
+        assert_eq!(w.len(), 2);
+        assert_eq!(w["a"], 64_000);
+        assert_eq!(w["b/c:d"], 200_000);
+        for bad in [
+            "a", "a=", "=64000", "a=63999", "a=x", "a=-1", "a= 64000", " a=64000", "a=64000,", ",a=64000", "a=64000,,b=64000",
+            "a=64000,a=70000", "a=4294967296", "a b=64000", "a=64000=1", "a=6.4e4",
+        ] {
+            let e = parse_model_windows(os(bad)).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_MODEL_CONTEXT_WINDOWS"), "{bad:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_model_window_that_leaves_no_room_for_the_output_limit_is_refused() {
+        let w = |n: u32| std::collections::HashMap::from([("m".to_string(), n)]);
+        // threshold(64000) = 48000: 47999 fits, 48000 does not.
+        assert!(validate_model_windows(&w(64_000), 47_999).is_ok());
+        let e = validate_model_windows(&w(64_000), 48_000).unwrap_err().to_string();
+        assert!(e.contains("m=64000") && e.contains("KUBECLAW_MODEL_CONTEXT_WINDOWS"), "{e}");
+        assert!(validate_model_windows(&w(64_000), 128_000).is_err());
+        assert!(validate_model_windows(&Default::default(), u32::MAX).is_ok(), "no entries, nothing to refuse");
+        // One bad entry among good ones still refuses.
+        let mixed = std::collections::HashMap::from([("big".to_string(), 600_000), ("small".to_string(), 64_000)]);
+        assert!(validate_model_windows(&mixed, 50_000).unwrap_err().to_string().contains("small"));
+    }
+
+    #[test]
+    fn from_env_wires_chain_depth_and_model_windows() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_all();
+        std::env::set_var("KUBECLAW_DATABASE_URL", "postgres://u:p@postgres:5432/k");
+        std::env::set_var("KUBECLAW_NAMESPACE", "ns");
+        std::env::set_var("KUBECLAW_CATALOG_PATH", "/c.json");
+        std::env::set_var("KUBECLAW_KEYRING_PATH", "/k.json");
+        std::env::set_var("KUBECLAW_BROKER_ANTHROPIC_BASE_URL", "http://b/anthropic");
+        std::env::set_var("KUBECLAW_RESTRICTED_DNS_IP", "10.0.0.1");
+        std::env::set_var("KUBECLAW_WORKSPACE_INIT_IMAGE", "img");
+        let cfg = CoordinatorConfig::from_env().unwrap();
+        assert_eq!(cfg.agent_max_chain_depth, 3);
+        assert!(cfg.model_windows.is_empty());
+        std::env::set_var("KUBECLAW_AGENT_MAX_CHAIN_DEPTH", "5");
+        std::env::set_var("KUBECLAW_MODEL_CONTEXT_WINDOWS", "m=64000");
+        let cfg = CoordinatorConfig::from_env().unwrap();
+        assert_eq!(cfg.agent_max_chain_depth, 5, "positive control: the overrides apply");
+        assert_eq!(cfg.model_windows["m"], 64_000);
+        for (var, bad) in [("KUBECLAW_AGENT_MAX_CHAIN_DEPTH", "11"), ("KUBECLAW_MODEL_CONTEXT_WINDOWS", "m=oops")] {
+            let good = std::env::var(var).unwrap();
+            std::env::set_var(var, bad);
+            let err = CoordinatorConfig::from_env().expect_err(bad);
+            assert!(err.to_string().contains(var), "{bad}: {err}");
+            std::env::set_var(var, good);
         }
         clear_all();
     }

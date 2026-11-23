@@ -323,7 +323,7 @@ async fn start_agent_creates_a_task_and_a_pending_run() {
     assert_eq!(task.external_id, format!("agent:{}", run.id));
     assert_eq!(task.id.0, run.id, "the run and its task share the pre-generated id");
     assert_eq!(task.status, store_task::TaskStatus::Running);
-    assert_eq!(task.origin_tool, None, "`kubeclaw/start_agent` is not a safe per-tool name, so create_task stores none; delivery checks the tool by constant");
+    assert_eq!(task.origin_tool.as_deref(), Some("kubeclaw/start_agent"), "D11: create_task stores the constant for an agent task (it is not a safe per-tool name, so the filter is bypassed); delivery still checks the tool by constant");
     assert_eq!(task.description, "subagent general: look at the thing", "one clean line");
     assert!(task.deadline_at > chrono::Utc::now() + chrono::Duration::minutes(59), "the profile's default deadline of 3600 s");
     assert_eq!(
@@ -723,6 +723,7 @@ async fn restart_fails_running_runs_and_keeps_pending() {
     let created = store_task::create_task(
         &w.pool,
         &store_task::NewTask {
+            chain_depth: 0,
             source: "agent",
             id: Some(running_run),
             global_cap: Some(50),
@@ -746,6 +747,7 @@ async fn restart_fails_running_runs_and_keeps_pending() {
         kubeclaw_store::agent_run::insert(
             &w.pool,
             &kubeclaw_store::agent_run::NewRun {
+                chain_depth: 0,
                 id: Some(id),
                 profile: "general".into(),
                 mode: mode.into(),
@@ -772,6 +774,7 @@ async fn restart_fails_running_runs_and_keeps_pending() {
     kubeclaw_store::agent_run::insert(
         &w.pool,
         &kubeclaw_store::agent_run::NewRun {
+            chain_depth: 0,
             id: Some(own),
             profile: "general".into(),
             mode: "foreground".into(),
@@ -797,6 +800,7 @@ async fn restart_fails_running_runs_and_keeps_pending() {
     kubeclaw_store::agent_run::insert(
         &w.pool,
         &kubeclaw_store::agent_run::NewRun {
+            chain_depth: 0,
             id: Some(dead),
             profile: "general".into(),
             mode: "background".into(),
@@ -836,6 +840,7 @@ async fn restart_fails_running_runs_and_keeps_pending() {
     kubeclaw_store::agent_run::insert(
         &w.pool,
         &kubeclaw_store::agent_run::NewRun {
+            chain_depth: 0,
             id: Some(live),
             profile: "general".into(),
             mode: "foreground".into(),
@@ -869,6 +874,7 @@ async fn a_failed_task_completion_at_startup_is_recovered_by_the_next_pass() {
     let store_task::CreateOutcome::Created(old) = store_task::create_task(
         &w.pool,
         &store_task::NewTask {
+            chain_depth: 0,
             source: "agent",
             id: Some(run),
             global_cap: Some(50),
@@ -892,6 +898,7 @@ async fn a_failed_task_completion_at_startup_is_recovered_by_the_next_pass() {
     kubeclaw_store::agent_run::insert(
         &w.pool,
         &kubeclaw_store::agent_run::NewRun {
+            chain_depth: 0,
             id: Some(run),
             profile: "general".into(),
             mode: "background".into(),

@@ -165,7 +165,7 @@ async fn world(guards: &[GuardDef], fake: FakeCapability, grant_callee: bool) ->
     let fake = Arc::new(fake);
     let ring = KeyRing::generate("k1");
     let (addr, live) = start_gateway(&pool, fake.clone(), &ring).await;
-    std::mem::forget(live.register("t1").unwrap()); // the turn is live for the whole test
+    std::mem::forget(live.register("t1", 0, 4).unwrap()); // the turn is live for the whole test
     let mint = |c: &DelegationClaims| ring.mint_delegation(c, Duration::from_secs(120)).unwrap();
     let turn_token = mint(&claims(user, DelegationMode::Turn));
     let service_token = mint(&claims(svc, DelegationMode::Service));

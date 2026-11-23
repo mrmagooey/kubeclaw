@@ -55,6 +55,7 @@ async fn agent_task(w: &World, status: &str) -> Uuid {
 
 fn new_run(w: &World, status: RunStatus, task: Option<Uuid>) -> NewRun {
     NewRun {
+        chain_depth: 0,
         id: None,
         profile: "general".into(),
         mode: if status == RunStatus::Pending { "background" } else { "foreground" }.into(),

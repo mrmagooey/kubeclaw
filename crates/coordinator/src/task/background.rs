@@ -701,6 +701,7 @@ async fn start_inner(
     let outcome = task::create_task(
         &deps.pool,
         &NewTask {
+            chain_depth: 0,
             source: "job",
             id: Some(task_id.0),
             global_cap: Some(deps.background.config.max_jobs),

@@ -81,7 +81,7 @@ async fn world(stored_kind: Option<i16>) -> W {
     let addr = listener.local_addr().unwrap();
     let app = router(Arc::new(state));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    std::mem::forget(live.register("t1").unwrap()); // the turn is live for the whole test
+    std::mem::forget(live.register("t1", 0, 4).unwrap()); // the turn is live for the whole test
     let mint = |c: &DelegationClaims| ring.mint_delegation(c, Duration::from_secs(120)).unwrap();
     let turn_token = mint(&DelegationClaims {
         sub: user.to_string(),

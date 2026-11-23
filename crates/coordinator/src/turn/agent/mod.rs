@@ -420,6 +420,7 @@ pub async fn admit(
         agent_run::insert(
             &deps.pool,
             &NewRun {
+                chain_depth: 0,
                 id: Some(run_id),
                 profile: profile.name.clone(),
                 mode: "foreground".to_string(),
@@ -592,6 +593,7 @@ pub(super) async fn dispatch_background(
     let created = task::create_task(
         &deps.pool,
         &NewTask {
+            chain_depth: 0,
             source: "agent",
             id: Some(adm.run_id),
             global_cap: Some(i64::from(deps.turn_control.agent_run_limits().max_background)),
@@ -634,6 +636,7 @@ pub(super) async fn dispatch_background(
     let inserted = agent_run::insert(
         &deps.pool,
         &NewRun {
+            chain_depth: 0,
             id: Some(adm.run_id),
             profile: adm.profile.name.clone(),
             mode: "background".to_string(),

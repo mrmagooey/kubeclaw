@@ -27,6 +27,7 @@ async fn populate(pool: &PgPool, u: Uuid, conv: Uuid, tag: &str, identity_subjec
     for (ext, complete) in [("run-1", false), ("done-1", true)] {
         let ext = format!("{tag}-{ext}");
         let nt = NewTask {
+            chain_depth: 0,
             source: "capability",
             id: None,
             global_cap: None,

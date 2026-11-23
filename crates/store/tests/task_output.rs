@@ -37,6 +37,7 @@ async fn job(w: &World, tool: &str) -> TaskId {
     match task::create_task(
         &w.pool,
         &NewTask {
+            chain_depth: 0,
             source: "job",
             id: Some(id),
             global_cap: Some(1000),
@@ -462,6 +463,7 @@ async fn conversation_erase_clears_output_columns_deletes_chunks_and_lifts_the_o
         let id = uuid::Uuid::new_v4();
         let ext = task::job_external_id(id);
         match task::create_task(&w.pool, &NewTask {
+            chain_depth: 0,
             source: "job", id: Some(id), global_cap: Some(1000), capability: "scan", external_id: &ext, principal: w.principal,
             channel_instance: "chan-1", conversation_ref: "c2", conversation_id: conv2.0, origin_turn_id: "t", description: "d",
             deadline_seconds: 3600, refuse: None, origin_tool: None,
@@ -512,6 +514,7 @@ async fn conversation_erase_keeps_a_blob_another_conversations_pending_task_outp
     let id = uuid::Uuid::new_v4();
     let ext = task::job_external_id(id);
     let b = match task::create_task(&w.pool, &NewTask {
+        chain_depth: 0,
         source: "job", id: Some(id), global_cap: Some(1000), capability: "scan", external_id: &ext, principal: w.principal,
         channel_instance: "chan-1", conversation_ref: "c2", conversation_id: conv2.0, origin_turn_id: "t", description: "d",
         deadline_seconds: 3600, refuse: None, origin_tool: None,

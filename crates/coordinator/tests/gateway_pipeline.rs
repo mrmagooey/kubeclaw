@@ -502,7 +502,7 @@ async fn intersection_matrix_only_declared_and_allowed_passes() {
                 let via = format!("capability:{cap}");
                 let token = if mode == "turn" {
                     let turn = format!("t-{tag}");
-                    std::mem::forget(gw.live.register(&turn).unwrap()); // live for the whole test
+                    std::mem::forget(gw.live.register(&turn, 0, 4).unwrap()); // live for the whole test
                     mint(&gw.ring, &turn_claims(user, &via, &turn, "chan"))
                 } else {
                     mint(&gw.ring, &service_claims(user, &via, 0))
@@ -534,7 +534,7 @@ async fn channel_ceiling_is_honoured_in_turn_mode() {
     let user = insert_user(&gw.pool, "u", "human").await;
     insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
     grant(&gw.pool, "user", &user.to_string(), "llm:messages").await; // user holds it; ceiling does NOT
-    let _g = gw.live.register("t1").unwrap();
+    let _g = gw.live.register("t1", 0, 4).unwrap();
     let tok = mint(&gw.ring, &turn_claims(user, "capability:rag", "t1", "chan"));
     let (s, v) = post_tok(&gw, &tok, &body()).await;
     assert_eq!(s, 403, "{v}");
@@ -555,7 +555,7 @@ async fn unverified_channel_denies_nested_llm_until_the_ceiling_is_widened() {
     insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
     grant(&gw.pool, "user", &user.to_string(), "llm:messages").await;
     grant(&gw.pool, "channel_instance", "chan-u", "llm:messages").await;
-    let _g = gw.live.register("t1").unwrap();
+    let _g = gw.live.register("t1", 0, 4).unwrap();
     let tok = mint(
         &gw.ring,
         &turn_claims(user, "capability:rag", "t1", "chan-u"),
@@ -618,7 +618,7 @@ async fn turn_budget_boundary_nth_ok_then_429() {
     insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
     grant(&gw.pool, "user", &user.to_string(), "llm:messages").await;
     grant(&gw.pool, "channel_instance", "chan", "llm:messages").await;
-    let _g = gw.live.register("t1").unwrap();
+    let _g = gw.live.register("t1", 0, 4).unwrap();
     let tok = mint(&gw.ring, &turn_claims(user, "capability:rag", "t1", "chan"));
     for n in 1..=3 {
         assert_eq!(post_tok(&gw, &tok, &body()).await.0, PASSED, "call {n}");
@@ -627,7 +627,7 @@ async fn turn_budget_boundary_nth_ok_then_429() {
     assert_eq!(s, 429, "{v}");
     assert!(msg(&v).starts_with("nested_budget_exceeded"));
     // another turn has its own budget (positive control)
-    let _g2 = gw.live.register("t2").unwrap();
+    let _g2 = gw.live.register("t2", 0, 4).unwrap();
     let tok2 = mint(&gw.ring, &turn_claims(user, "capability:rag", "t2", "chan"));
     assert_eq!(post_tok(&gw, &tok2, &body()).await.0, PASSED);
 }
@@ -643,7 +643,7 @@ async fn concurrent_calls_never_overshoot_the_turn_budget() {
     insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
     grant(&gw.pool, "user", &user.to_string(), "llm:messages").await;
     grant(&gw.pool, "channel_instance", "chan", "llm:messages").await;
-    let _g = gw.live.register("t1").unwrap();
+    let _g = gw.live.register("t1", 0, 4).unwrap();
     let tok = mint(&gw.ring, &turn_claims(user, "capability:rag", "t1", "chan"));
     let addr = gw.addr;
     let handles: Vec<_> = (0..16)
@@ -702,7 +702,7 @@ async fn service_tokens_ignore_the_live_turn_set_turn_tokens_do_not() {
         .bind(human).fetch_one(&gw.pool).await.unwrap();
     assert_eq!(denies, 1, "step 5 wrote a deny row naming via");
     // live -> passes (positive control)
-    let guard = gw.live.register("t1").unwrap();
+    let guard = gw.live.register("t1", 0, 4).unwrap();
     assert_eq!(post_tok(&gw, &turn_tok, &body()).await.0, PASSED);
     // ended again within `exp` -> refused (replay)
     drop(guard);
@@ -851,7 +851,7 @@ async fn llm_call_bucket_n_allowed_then_429_and_channel_bucket_is_independent() 
         grant(&gw.pool, "channel_instance", ch, "llm:messages").await;
     }
     sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'llm_call', 2, 2, 0)").bind(user).execute(&gw.pool).await.unwrap();
-    let _g = gw.live.register("t1").unwrap();
+    let _g = gw.live.register("t1", 0, 4).unwrap();
     let tok = mint(&gw.ring, &turn_claims(user, "capability:rag", "t1", "chan"));
     assert_eq!(post_tok(&gw, &tok, &body()).await.0, PASSED);
     assert_eq!(post_tok(&gw, &tok, &body()).await.0, PASSED);
@@ -1399,7 +1399,7 @@ async fn turn_world(
         grant(&gw.pool, "user", &user.to_string(), res).await;
         grant(&gw.pool, "channel_instance", "chan", res).await;
     }
-    std::mem::forget(gw.live.register("t1").unwrap()); // live for the whole test
+    std::mem::forget(gw.live.register("t1", 0, 4).unwrap()); // live for the whole test
     (
         user,
         mint(&gw.ring, &turn_claims(user, "capability:rag", "t1", "chan")),
@@ -2361,7 +2361,7 @@ async fn in_turn_mode_the_callee_gets_the_turn_context_and_the_child_keeps_the_t
     insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
     grant(&gw.pool, "user", &user.to_string(), "capability:rag").await;
     grant(&gw.pool, "channel_instance", "chan", "capability:rag").await;
-    let _g = gw.live.register("t1").unwrap();
+    let _g = gw.live.register("t1", 0, 4).unwrap();
     let tok = mint(
         &gw.ring,
         &turn_claims(user, "capability:summarise", "t1", "chan"),
@@ -2414,7 +2414,7 @@ async fn a_nested_call_carries_the_delegations_turn_id_only() {
     insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
     grant(&gw.pool, "user", &user.to_string(), "capability:rag").await;
     grant(&gw.pool, "channel_instance", "chan", "capability:rag").await;
-    let _g = gw.live.register("turn-77").unwrap();
+    let _g = gw.live.register("turn-77", 0, 4).unwrap();
     let tok = mint(
         &gw.ring,
         &turn_claims(user, "capability:summarise", "turn-77", "chan"),
@@ -2589,7 +2589,7 @@ async fn an_approval_gated_tool_is_refused_audited_and_never_dialled() {
     grant(&gw.pool, "user", &user.to_string(), "capability:mail").await;
     grant(&gw.pool, "channel_instance", "chan", "capability:mail").await;
     sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'tool_invocation', 5, 5, 0)").bind(user).execute(&gw.pool).await.unwrap();
-    let _g = gw.live.register("t1").unwrap();
+    let _g = gw.live.register("t1", 0, 4).unwrap();
     let tok = mint(&gw.ring, &turn_claims(user, "capability:summarise", "t1", "chan"));
     let tokens = || async {
         sqlx::query_scalar::<_, f64>("SELECT tokens::float8 FROM quota_bucket WHERE principal = $1 AND kind = 'tool_invocation'")
@@ -2768,7 +2768,7 @@ async fn mcp_charges_tool_invocation_against_sub_and_shares_the_turn_budget_with
         grant(&gw.pool, "user", &user.to_string(), r).await;
         grant(&gw.pool, "channel_instance", "chan", r).await;
     }
-    let _g = gw.live.register("t1").unwrap();
+    let _g = gw.live.register("t1", 0, 4).unwrap();
     let tok = mint(
         &gw.ring,
         &turn_claims(user, "capability:summarise", "t1", "chan"),
@@ -3374,7 +3374,7 @@ fn g(name: &str, source: &str) -> kubeclaw_broker::GroupClaim {
 async fn a_callee_gets_claims_per_its_own_declaration_for_the_original_principal() {
     let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
     let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
-    let _live = gw.live.register("t1").unwrap();
+    let _live = gw.live.register("t1", 0, 4).unwrap();
     let (s, body) = call(&gw, &tok, "rag__lookup").await;
     assert_eq!(s, 200, "{body}");
     let c = rec.calls().pop().expect("the callee was dialled");
@@ -3422,7 +3422,7 @@ async fn an_unverified_original_channel_suppresses_the_callee_claims() {
     let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
     let (_user, tok) = turn_callee_world(&gw, "none").await;
     widen_unverified_ceiling(&gw.pool, "capability:rag").await;
-    let _live = gw.live.register("t1").unwrap();
+    let _live = gw.live.register("t1", 0, 4).unwrap();
     assert_eq!(call(&gw, &tok, "rag__lookup").await.0, 200);
     let c = rec.calls().pop().expect("the callee was dialled");
     let ident = gw
@@ -3487,7 +3487,7 @@ async fn a_channel_lookup_failure_fails_the_callee_mint_closed() {
     // Authorization must still pass once the channel row is gone (a missing channel reads as
     // unverified), so the ONLY thing standing between the callee and a disclosure is the mint.
     widen_unverified_ceiling(&gw.pool, "capability:rag").await;
-    let _live = gw.live.register("t1").unwrap();
+    let _live = gw.live.register("t1", 0, 4).unwrap();
     assert_eq!(
         call(&gw, &tok, "rag__lookup").await.0,
         200,
@@ -3514,7 +3514,7 @@ async fn a_channel_lookup_failure_fails_the_callee_mint_closed() {
 async fn a_disabled_original_principal_gets_no_callee_token() {
     let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
     let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
-    let _live = gw.live.register("t1").unwrap();
+    let _live = gw.live.register("t1", 0, 4).unwrap();
     assert_eq!(
         call(&gw, &tok, "rag__lookup").await.0,
         200,
@@ -3547,7 +3547,7 @@ async fn a_disabled_original_principal_gets_no_callee_token() {
 async fn a_pending_original_principal_gets_no_callee_token() {
     let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
     let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
-    let _live = gw.live.register("t1").unwrap();
+    let _live = gw.live.register("t1", 0, 4).unwrap();
     assert_eq!(
         call(&gw, &tok, "rag__lookup").await.0,
         200,
@@ -4023,7 +4023,7 @@ where
         .await
         .unwrap();
     let turn = format!("t2-{kind}");
-    let _g = gw.live.register(&turn).unwrap();
+    let _g = gw.live.register(&turn, 0, 4).unwrap();
     let tok = mint(
         &gw.ring,
         &turn_claims(user2, "capability:rag", &turn, "chan2"),
@@ -4051,7 +4051,7 @@ async fn embedding_call_is_charged_not_llm_call_and_the_channel_bucket_is_indepe
         .execute(&gw.pool)
         .await
         .unwrap();
-    let _g = gw.live.register("t1").unwrap();
+    let _g = gw.live.register("t1", 0, 4).unwrap();
     let tok = mint(&gw.ring, &turn_claims(user, "capability:rag", "t1", "chan"));
     let llm_tokens = || async {
         sqlx::query_scalar::<_, f64>(
@@ -5206,7 +5206,7 @@ async fn chat_is_charged_llm_call_not_embedding_call_and_shares_the_bucket_with_
         .execute(&gw.pool)
         .await
         .unwrap();
-    let _g = gw.live.register("t1").unwrap();
+    let _g = gw.live.register("t1", 0, 4).unwrap();
     let tok = mint(&gw.ring, &turn_claims(user, "capability:rag", "t1", "chan"));
     let bucket = |kind: &'static str| {
         let (pool, user) = (gw.pool.clone(), user);
@@ -5805,6 +5805,7 @@ async fn new_task(gw: &Gw, user: Uuid, ext: &str) -> kubeclaw_store::task::TaskI
     match create_task(
         &gw.pool,
         &NewTask {
+            chain_depth: 0,
             source: "capability",
             id: None,
             global_cap: None,
@@ -6279,7 +6280,7 @@ async fn a_tool_outside_allow_is_refused_before_quota_and_dial_with_one_deny_row
     let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
     let (gw, rec) = start_mcp(cfg(), rec).await;
     let (user, tok) = tool_world(&gw).await;
-    let _g = gw.live.register("t1").unwrap();
+    let _g = gw.live.register("t1", 0, 4).unwrap();
     set_tools(&gw.pool, json!({"allow": ["list"]})).await;
     let before = quota_tokens(&gw.pool, user).await;
     for refused in ["mail__send", "mail__List"] {
@@ -6302,7 +6303,7 @@ async fn an_empty_allow_refuses_every_tool() {
     let rec = Recorder::default().with_tools(&ep("mail"), &["send"]);
     let (gw, rec) = start_mcp(cfg(), rec).await;
     let (_user, tok) = tool_world(&gw).await;
-    let _g = gw.live.register("t1").unwrap();
+    let _g = gw.live.register("t1", 0, 4).unwrap();
     set_tools(&gw.pool, json!({"allow": []})).await;
     let (s, v) = call(&gw, &tok, "mail__send").await;
     assert_eq!((s, msg_code(&v).as_str()), (403, "tool_not_allowed"), "{v}");
@@ -6314,7 +6315,7 @@ async fn a_pinned_tool_that_still_matches_is_called_after_one_listing_and_an_unp
     let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
     let (gw, rec) = start_mcp(cfg(), rec).await;
     let (_user, tok) = tool_world(&gw).await;
-    let _g = gw.live.register("t1").unwrap();
+    let _g = gw.live.register("t1", 0, 4).unwrap();
     let pin = kubeclaw_coordinator::capability::tool_policy::tool_digest(&Recorder::tool("send"));
     set_tools(&gw.pool, json!({"pins": {"send": pin}})).await;
     let (s, v) = call(&gw, &tok, "mail__send").await;
@@ -6337,7 +6338,7 @@ async fn a_pinned_tool_whose_listing_drifted_errored_or_omits_it_is_tool_pin_unv
         };
         let (gw, rec) = start_mcp(cfg(), rec).await;
         let (user, tok) = tool_world(&gw).await;
-        let _g = gw.live.register("t1").unwrap();
+        let _g = gw.live.register("t1", 0, 4).unwrap();
         let pin = if case == "drifted" { "0".repeat(64) } else { kubeclaw_coordinator::capability::tool_policy::tool_digest(&Recorder::tool("send")) };
         set_tools(&gw.pool, json!({"pins": {"send": pin}})).await;
         let before = quota_tokens(&gw.pool, user).await;
@@ -6356,7 +6357,7 @@ async fn a_listing_that_hangs_is_tool_pin_unverified_at_four_seconds_never_a_gat
     let rec = Recorder { hang: true, ..Recorder::default() };
     let (gw, rec) = start_mcp(cfg(), rec).await;
     let (_user, tok) = tool_world(&gw).await;
-    let _g = gw.live.register("t1").unwrap();
+    let _g = gw.live.register("t1", 0, 4).unwrap();
     set_tools(&gw.pool, json!({"pins": {"send": "0".repeat(64)}})).await;
     let started = std::time::Instant::now();
     let (s, v) = call(&gw, &tok, "mail__send").await;
@@ -6371,7 +6372,7 @@ async fn the_gateway_refusal_codes_do_not_disturb_hook_refusals() {
     let rec = Recorder::default().with_tools(&ep("mail"), &["send"]);
     let (gw, _rec) = start_mcp(cfg(), rec).await;
     let (_user, tok) = tool_world(&gw).await;
-    let _g = gw.live.register("t1").unwrap();
+    let _g = gw.live.register("t1", 0, 4).unwrap();
     set_tools(&gw.pool, json!({"allow": []})).await;
     let (s, v) = call(&gw, &tok, "mail__kubeclaw/on_turn_pre").await;
     assert_eq!((s, msg_code(&v).as_str()), (403, "hook_not_callable"), "a hook name is refused as before, not as not_allowed: {v}");

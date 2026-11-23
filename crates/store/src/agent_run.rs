@@ -73,6 +73,8 @@ pub struct NewRun {
     pub effective_tools: Value,
     pub model: Option<String>,
     pub task_text: String,
+    /// The chain depth of the turn that started the run (docs/specs/2026-11-23-v2-subagent-hardening.md D1).
+    pub chain_depth: u32,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -146,9 +148,9 @@ pub async fn insert(pool: &PgPool, r: &NewRun) -> anyhow::Result<Uuid> {
     sqlx::query(
         "INSERT INTO agent_run (id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
             parent_turn_id, parent_tool_use_id, task_id, status, profile_snapshot, effective_tools, model, task_text, \
-            started_at) \
+            started_at, chain_depth) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
-                 CASE WHEN $11 = 'running' THEN now() END)",
+                 CASE WHEN $11 = 'running' THEN now() END, $16::int)",
     )
     .bind(id)
     .bind(&r.profile)
@@ -165,6 +167,7 @@ pub async fn insert(pool: &PgPool, r: &NewRun) -> anyhow::Result<Uuid> {
     .bind(&r.effective_tools)
     .bind(&r.model)
     .bind(&r.task_text)
+    .bind(i32::try_from(r.chain_depth).unwrap_or(i32::MAX))
     .execute(pool)
     .await?;
     Ok(id)

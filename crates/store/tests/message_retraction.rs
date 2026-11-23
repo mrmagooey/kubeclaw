@@ -460,6 +460,7 @@ async fn running_job(pool: &PgPool, conv: ConversationId) -> uuid::Uuid {
     match task::create_task(
         pool,
         &NewTask {
+            chain_depth: 0,
             source: "job",
             id: Some(id),
             global_cap: Some(1000),

@@ -139,7 +139,7 @@ async fn a_turn_delegation_fetches_an_earlier_turns_attachment_with_exact_bytes_
     let s = sha("0123456789ab", 'c');
     let msg = send(&gw, "conv", &s, "report final.pdf", "application/pdf", PDF).await;
     append_message(&gw.pool, load_or_create_conversation(&gw.pool, "chan", "conv").await.unwrap(), "user", &json!("later"), None).await.unwrap();
-    let _live = gw.state.live_turns.register("t1").unwrap();
+    let _live = gw.state.live_turns.register("t1", 0, 4).unwrap();
     let token = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
     let got = get(&gw, "att_0123456789ab", Some(&token)).await;
     assert_eq!(got.status, 200, "{}", got.text());
@@ -203,7 +203,7 @@ async fn undeclared_is_refused_before_quota_is_charged_and_an_exhausted_bucket_r
         .execute(&gw.pool)
         .await
         .unwrap();
-    let _live = gw.state.live_turns.register("t1").unwrap();
+    let _live = gw.state.live_turns.register("t1", 0, 4).unwrap();
     let plain = turn_token(&gw, gw.user, "capability:plain", "t1", "conv");
     let refused = get(&gw, "att_0123456789ab", Some(&plain)).await;
     assert_eq!((refused.status, refused.code().as_str()), (403, "not_declared"));
@@ -228,7 +228,7 @@ async fn undeclared_is_refused_before_quota_is_charged_and_an_exhausted_bucket_r
 async fn an_anonymous_principal_with_no_bucket_is_refused() {
     let gw = world().await;
     send(&gw, "conv", &sha("0123456789ab", 'c'), "r.pdf", "application/pdf", PDF).await;
-    let _live = gw.state.live_turns.register("t1").unwrap();
+    let _live = gw.state.live_turns.register("t1", 0, 4).unwrap();
     let anon = turn_token(&gw, kubeclaw_store::ANONYMOUS_PRINCIPAL, "capability:echo", "t1", "conv");
     let got = get(&gw, "att_0123456789ab", Some(&anon)).await;
     assert_eq!((got.status, got.code().as_str()), (403, "anonymous_denied"));
@@ -240,7 +240,7 @@ async fn unknown_foreign_and_malformed_handles_are_one_identical_404_and_a_prefi
     let shared = sha("feedfacecafe", '2');
     send(&gw, "A", &shared, "f.png", "image/png", b"shared").await;
     send(&gw, "B", &shared, "f.png", "image/png", b"shared").await;
-    let _live = gw.state.live_turns.register("t1").unwrap();
+    let _live = gw.state.live_turns.register("t1", 0, 4).unwrap();
     // Positive controls: A and B own it.
     for conv in ["A", "B"] {
         let t = turn_token(&gw, gw.user, "capability:echo", "t1", conv);
@@ -274,7 +274,7 @@ async fn unknown_foreign_and_malformed_handles_are_one_identical_404_and_a_prefi
 async fn erasing_the_conversation_makes_the_handle_a_404() {
     let gw = world().await;
     send(&gw, "conv", &sha("0123456789ab", 'c'), "r.pdf", "application/pdf", PDF).await;
-    let _live = gw.state.live_turns.register("t1").unwrap();
+    let _live = gw.state.live_turns.register("t1", 0, 4).unwrap();
     let t = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
     assert_eq!(get(&gw, "att_0123456789ab", Some(&t)).await.status, 200, "control: fetchable before");
     erase(&gw.pool, "chan", "conv").await.unwrap().expect("existed");
@@ -287,7 +287,7 @@ async fn the_maximum_five_mib_blob_is_served_intact_with_the_exact_content_lengt
     let gw = world().await;
     let big: Vec<u8> = (0..5 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
     send(&gw, "conv", &sha("0123456789ab", 'c'), "big.pdf", "application/pdf", &big).await;
-    let _live = gw.state.live_turns.register("t1").unwrap();
+    let _live = gw.state.live_turns.register("t1", 0, 4).unwrap();
     let t = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
     let got = get(&gw, "att_0123456789ab", Some(&t)).await;
     assert_eq!(got.status, 200);
@@ -312,7 +312,7 @@ async fn auth_failures_are_the_gateways_own_refusals_and_a_post_is_a_405() {
 async fn a_failed_audit_write_serves_nothing() {
     let gw = world().await;
     send(&gw, "conv", &sha("0123456789ab", 'c'), "r.pdf", "application/pdf", PDF).await;
-    let _live = gw.state.live_turns.register("t1").unwrap();
+    let _live = gw.state.live_turns.register("t1", 0, 4).unwrap();
     let t = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
     assert_eq!(get(&gw, "att_0123456789ab", Some(&t)).await.status, 200, "control: served while auditing works");
     sqlx::query("ALTER TABLE authz_audit RENAME TO authz_audit_hidden").execute(&gw.pool).await.unwrap();
@@ -352,7 +352,7 @@ async fn every_refusal_after_authenticate_writes_one_deny_row_with_the_code() {
     send(&gw, "C", &sha("111111111111", '3'), "o.png", "image/png", b"other").await;
     send(&gw, "D", &sha("abcabcabcabc", '0'), "x.png", "image/png", b"x").await;
     send(&gw, "D", &sha("abcabcabcabc", '1'), "y.png", "image/png", b"y").await;
-    let _live = gw.state.live_turns.register("t1").unwrap();
+    let _live = gw.state.live_turns.register("t1", 0, 4).unwrap();
     let a = turn_token(&gw, gw.user, "capability:echo", "t1", "A");
     let c = turn_token(&gw, gw.user, "capability:echo", "t1", "C");
     let d = turn_token(&gw, gw.user, "capability:echo", "t1", "D");
@@ -387,7 +387,7 @@ async fn every_refusal_after_authenticate_writes_one_deny_row_with_the_code() {
 #[tokio::test]
 async fn the_attachment_name_header_carries_the_sanitised_name_and_is_absent_when_nothing_is_left() {
     let gw = world().await;
-    let _live = gw.state.live_turns.register("t1").unwrap();
+    let _live = gw.state.live_turns.register("t1", 0, 4).unwrap();
     // (stored raw name, expected header or None)
     let cases: [(&str, Option<&str>); 3] = [
         ("a/b.pdf", Some("UTF-8''b.pdf")),
@@ -426,7 +426,7 @@ async fn a_pending_attachment_of_the_live_turn_is_served_with_the_bound_headers_
     let gw = world().await;
     let s = sha("0123456789ab", 'c');
     let guard = pend(&gw, "t1", "conv", &s, Some("report final.pdf"), "application/pdf", PDF).await;
-    let _live = gw.state.live_turns.register("t1").unwrap();
+    let _live = gw.state.live_turns.register("t1", 0, 4).unwrap();
     let token = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
     let got = get(&gw, "att_0123456789ab", Some(&token)).await;
     assert_eq!(got.status, 200, "{}", got.text());
@@ -457,8 +457,8 @@ async fn the_pending_path_is_closed_to_other_turns_other_conversations_task_toke
     let gw = world().await;
     let s = sha("0123456789ab", 'c');
     let guard = pend(&gw, "t1", "conv", &s, Some("r.pdf"), "application/pdf", PDF).await;
-    let _live1 = gw.state.live_turns.register("t1").unwrap();
-    let _live2 = gw.state.live_turns.register("t2").unwrap();
+    let _live1 = gw.state.live_turns.register("t1", 0, 4).unwrap();
+    let _live2 = gw.state.live_turns.register("t2", 0, 4).unwrap();
     load_or_create_conversation(&gw.pool, "chan", "other").await.unwrap();
     // control: the owning turn is served
     let own = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
@@ -496,7 +496,7 @@ async fn the_pending_path_keeps_every_other_gateway_step_declared_quota_audit_an
     let gw = world().await;
     let s = sha("0123456789ab", 'c');
     let _g = pend(&gw, "t1", "conv", &s, Some("r.pdf"), "application/pdf", PDF).await;
-    let _live = gw.state.live_turns.register("t1").unwrap();
+    let _live = gw.state.live_turns.register("t1", 0, 4).unwrap();
     // a capability that does not declare uses.attachments: 403 not_declared, no bytes
     let plain = turn_token(&gw, gw.user, "capability:plain", "t1", "conv");
     let refused = get(&gw, "att_0123456789ab", Some(&plain)).await;
@@ -532,7 +532,7 @@ async fn two_pending_items_with_one_prefix_are_a_409_and_a_bound_handle_wins_ove
         channel_instance_id: "chan".into(), sha256: sha256.clone(), mime: "application/pdf".into(), name: None,
     };
     let _g = gw.state.pending_attachments.register("t1", conv, vec![item(&a), item(&b)]).unwrap();
-    let _live = gw.state.live_turns.register("t1").unwrap();
+    let _live = gw.state.live_turns.register("t1", 0, 4).unwrap();
     let token = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
     let got = get(&gw, "att_0123456789ab", Some(&token)).await;
     assert_eq!((got.status, got.code().as_str()), (409, "ambiguous_handle"));
@@ -547,7 +547,7 @@ async fn two_pending_items_with_one_prefix_are_a_409_and_a_bound_handle_wins_ove
 async fn a_failed_audit_write_serves_nothing_on_the_pending_path_too() {
     let gw = world().await;
     let _g = pend(&gw, "t1", "conv", &sha("0123456789ab", 'c'), Some("r.pdf"), "application/pdf", PDF).await;
-    let _live = gw.state.live_turns.register("t1").unwrap();
+    let _live = gw.state.live_turns.register("t1", 0, 4).unwrap();
     let t = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
     assert_eq!(get(&gw, "att_0123456789ab", Some(&t)).await.status, 200, "control");
     sqlx::query("ALTER TABLE authz_audit RENAME TO authz_audit_hidden").execute(&gw.pool).await.unwrap();
@@ -580,7 +580,7 @@ async fn a_fetch_of_a_large_bound_blob_is_counted_against_the_attachment_fetch_q
         }
     };
     assert_eq!(tokens(&gw).await, 1.0, "control: the probe sees the untouched bucket");
-    let _live = gw.state.live_turns.register("t1").unwrap();
+    let _live = gw.state.live_turns.register("t1", 0, 4).unwrap();
     let t = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
     let got = get(&gw, "att_0123456789ab", Some(&t)).await;
     assert_eq!((got.status, got.body.len()), (200, large.len()));
@@ -596,7 +596,7 @@ async fn a_pending_item_whose_blob_was_swept_in_the_meantime_is_a_404_with_a_den
     let gw = world().await;
     let s = sha("0123456789ab", 'c');
     let _g = pend(&gw, "t1", "conv", &s, Some("r.pdf"), "application/pdf", PDF).await;
-    let _live = gw.state.live_turns.register("t1").unwrap();
+    let _live = gw.state.live_turns.register("t1", 0, 4).unwrap();
     let token = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
     // control: while the blob row exists the same request is served, with its allow row
     let ok = get(&gw, "att_0123456789ab", Some(&token)).await;
@@ -630,7 +630,7 @@ async fn a_large_bound_fetch_is_a_503_with_a_deny_row_while_every_read_permit_is
     let large = large_bytes();
     let msg = send(&gw, "conv", &sha("0123456789ab", 'c'), "large.pdf", "application/pdf", &large).await;
     send(&gw, "conv", &sha("abcdef012345", 'd'), "small.pdf", "application/pdf", PDF).await;
-    let _live = gw.state.live_turns.register("t1").unwrap();
+    let _live = gw.state.live_turns.register("t1", 0, 4).unwrap();
     let t = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
     let held = hold_all_read_permits(&gw).await;
     let got = get(&gw, "att_0123456789ab", Some(&t)).await;
@@ -659,7 +659,7 @@ async fn a_large_pending_fetch_is_a_503_while_every_read_permit_is_held_and_serv
     let conv = load_or_create_conversation(&gw.pool, "chan", "conv").await.unwrap();
     let item = |sha: &String| PendingItem { channel_instance_id: "chan".into(), sha256: sha.clone(), mime: "application/pdf".into(), name: None };
     let _g = gw.state.pending_attachments.register("t1", conv, vec![item(&big), item(&little)]).unwrap();
-    let _live = gw.state.live_turns.register("t1").unwrap();
+    let _live = gw.state.live_turns.register("t1", 0, 4).unwrap();
     let t = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
     let held = hold_all_read_permits(&gw).await;
     let got = get(&gw, "att_0123456789ab", Some(&t)).await;
@@ -678,7 +678,7 @@ async fn the_gateway_read_permit_is_released_after_each_large_read() {
     let gw = world().await;
     let large = large_bytes();
     send(&gw, "conv", &sha("0123456789ab", 'c'), "large.pdf", "application/pdf", &large).await;
-    let _live = gw.state.live_turns.register("t1").unwrap();
+    let _live = gw.state.live_turns.register("t1", 0, 4).unwrap();
     let t = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
     for i in 0..=kubeclaw_coordinator::blob::MAX_LARGE_READS {
         let got = get(&gw, "att_0123456789ab", Some(&t)).await;
@@ -693,7 +693,7 @@ async fn the_gateway_read_permit_lives_in_the_response_body_until_it_is_dropped(
     let gw = world().await;
     let large = large_bytes();
     send(&gw, "conv", &sha("0123456789ab", 'c'), "large.pdf", "application/pdf", &large).await;
-    let _live = gw.state.live_turns.register("t1").unwrap();
+    let _live = gw.state.live_turns.register("t1", 0, 4).unwrap();
     let t = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
     let app = router(gw.state.clone());
     let max = kubeclaw_coordinator::blob::MAX_LARGE_READS;

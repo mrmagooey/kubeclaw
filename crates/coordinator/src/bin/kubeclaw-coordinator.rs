@@ -445,6 +445,8 @@ async fn run_server_inner(
 
     // `load` also installs the OIDC clock-skew leeway, before any OidcVerifier is built.
     let config = CoordinatorConfig::load()?;
+    // A model window with no room for the output limit would let a subagent run never make progress (D5): refuse at startup.
+    kubeclaw_coordinator::config::validate_model_windows(&config.model_windows, max_output_tokens)?;
     // Optional TLS on 9000/9001/9002 (docs/INSTALL.md "Listener TLS"). Loaded eagerly so a bad
     // file is a startup error, never a silent plaintext fallback.
     let listener_tls = match &config.listener_tls {

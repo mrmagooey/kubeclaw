@@ -153,6 +153,7 @@ async fn run(
     let outcome = task::create_task(
         &deps.pool,
         &NewTask {
+            chain_depth: 0,
             source: "capability",
             id: None,
             global_cap: None,

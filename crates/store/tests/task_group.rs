@@ -29,6 +29,7 @@ async fn job_in(pool: &PgPool, principal: PrincipalId, conv: ConversationId, con
     match task::create_task(
         pool,
         &NewTask {
+            chain_depth: 0,
             source: "job",
             id: Some(id),
             global_cap: Some(1000),

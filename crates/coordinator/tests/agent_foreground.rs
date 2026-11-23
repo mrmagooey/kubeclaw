@@ -610,6 +610,7 @@ async fn abandon_reports_whether_it_closed_the_row() {
     let id = kubeclaw_store::agent_run::insert(
         &w.pool,
         &kubeclaw_store::agent_run::NewRun {
+            chain_depth: 0,
             id: None,
             profile: "general".into(),
             mode: "foreground".into(),

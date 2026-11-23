@@ -277,6 +277,7 @@ async fn run_for(a: &Admin, user: Uuid, conv: Uuid, profile: &str, status: kubec
     agent_run::insert(
         &a.pool,
         &NewRun {
+            chain_depth: 0,
             id: None,
             profile: profile.into(),
             mode: "foreground".into(),
