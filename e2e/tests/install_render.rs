@@ -1538,6 +1538,7 @@ fn docs_install_covers_backends_policy_dynamic_egress_and_upgrade() {
             "admin:services",
             "deploy/components/service-policy",
             "deploy/components/secret-backend-kubernetes",
+            "deploy/components/metrics",
             "deploy/secret-namespaces",
             // dynamic egress
             "deploy/components/dynamic-egress",
@@ -1630,8 +1631,8 @@ fn docs_project_state_records_conversation_deletion_and_accepted_risks_264_to_27
         );
     }
     assert!(
-        !doc.lines().any(|l| l.starts_with("316. **")),
-        "unexpected risk 316: update this test when a risk is added deliberately (272-280 are pinned in docs_issues_51_90.rs, 281-287 in docs_deferred_adapter_issues.rs, 288-290 in crates/coordinator/tests/docs_device_identity.rs, 291-315 in docs_subagents.rs)"
+        !doc.lines().any(|l| l.starts_with("317. **")),
+        "unexpected risk 317: update this test when a risk is added deliberately (272-280 are pinned in docs_issues_51_90.rs, 281-287 in docs_deferred_adapter_issues.rs, 288-290 in crates/coordinator/tests/docs_device_identity.rs, 291-316 in docs_subagents.rs)"
     );
 }
 

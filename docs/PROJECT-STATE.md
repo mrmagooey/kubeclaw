@@ -449,7 +449,7 @@ Merged to `main` 2026-11-22 from branch `feat/subagents` (migration `0072_agent.
 - Outer `run_agent` / `start_agent` calls are `source: "builtin"` to hooks; inner calls carry `turn_kind: "agent_run"` and `_meta["kubeclaw/agent_run_id"]`. The risks it added are 291 to 307 (293, 294, 302 and 304 resolved by `feat/subagent-hardening`: chain depth, guarded previews, run lineage on gateway calls, per-model windows, parallel inner calls, `agent` approval source).
 - Fixed texts and numbers are pinned by `e2e/tests/docs_subagents.rs`.
 
-Follow-ups: F1 to F9 of the spec (risk 300), a metrics endpoint (risk 295).
+Follow-ups: F1 to F9 of the spec (risk 300). The metrics endpoint (risk 295) is built.
 
 ### From tool-call rationale, `docs/specs/2026-11-21-v2-tool-call-rationale.md`
 
@@ -2289,7 +2289,7 @@ Accepted residuals of the fixes and docs of that round. Do not rediscover these 
 292. **Subagent runs assume ONE coordinator replica (risk 111).** Runs are never resumed and a restart fails running runs; with two replicas a peer's live runs would be failed. Details: INSTALL "Operating subagents", "After a restart; run ONE coordinator replica".
 293. **RESOLVED** (`feat/subagent-hardening`, D6). Usage is caller-owned, so a run stopped by its watcher or cancelled records the iterations, tool calls and tokens it used. Was: such a run recorded zero counts.
 294. **RESOLVED** (`feat/subagent-hardening`, D11). Agent task rows store `origin_tool` (`kubeclaw/start_agent`). Was: the column was NULL.
-295. **The subagent metrics have no HTTP endpoint.** The three `kubeclaw_agent_*` counters have a text renderer but no `/metrics` route serves them; wire one before relying on them (INSTALL "Operating subagents", "Metrics").
+295. **RESOLVED** (`feat/metrics-endpoint`, `docs/specs/2026-11-23-v2-metrics-endpoint.md`). The opt-in `KUBECLAW_METRICS_BIND` listener serves `GET /metrics` with the three `kubeclaw_agent_*` counters and `kubeclaw_turn_output_truncated_total` (INSTALL "Metrics"). Was: the renderer existed but no route served it.
 296. **A strict mandatory guard that rejects `turn_kind: "agent_run"` disables subagent tool calls (fail closed).** Full statement: capability author guide 5p; check mandatory guards before granting `kubeclaw/run_agent`.
 297. **`admin:agent_runs` exposes other users' content.** A run row carries the task text, the profile snapshot and a result preview (at most 2000 characters), as `admin:tasks` does for tasks.
 298. **A foreground run shares the parent turn's nested-call budget; a background run has its own.** A foreground run's gateway calls use the parent's `turn_id`, so `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN` is shared; a background run has a fresh turn id and its own budget. Per-user service credentials work in a foreground run (it inherits the parent's origin) and are unavailable to a background run (its origin is not direct).
@@ -2310,6 +2310,7 @@ Accepted residuals of the fixes and docs of that round. Do not rediscover these 
 313. **Two capabilities can fill the 8-permit pool.** `POST /v1/agent-runs` has its own pool of 8 requests in flight with at most 4 per capability; two capabilities can hold all 8 for the length of their runs (up to about 110 seconds each) and every other capability's request is `429 concurrency_cap` meanwhile. The 429 is not audited, as for every gateway concurrency limit.
 314. **Every admission refusal gives the budget unit back; only a quota refusal keeps the slot.** As on the model path, the per-turn agent slot is taken before the `agent_run` quota is checked, so a refusal on quota keeps the slot for the rest of the turn. Every admission refusal, the quota one included, gives the nested-call budget unit back; a refusal before the slot also spends no slot.
 315. **No parent guard over the result preview.** The report of a capability-started run goes to the capability, not to the parent's `on_tool_result` guard, and `agent_run.result_preview` stores the report text (at most 2000 characters) as the capability received it, not after a redaction guard. The capability's own tool result is guarded by the parent turn as usual, and the run's inner calls were guarded.
+316. **The metrics port is protected by NetworkPolicy only, and counters are per pod.** The listener is unauthenticated plain HTTP. `coordinator-metrics-ingress` admits only pods labelled `kubeclaw.io/metrics-scraper: "true"` in a namespace with the same label, so whoever can label pods in a labelled namespace can scrape, and on a CNI that does not enforce NetworkPolicy the port is open to every pod. The counters expose profile names and usage totals only, live in memory and reset on a restart. INSTALL "Metrics".
 
 ### From the registration policy, `docs/specs/2026-10-27-v2-registration-policy.md`
 
@@ -2427,7 +2428,7 @@ Accepted risks and follow-ups:
 - The pending registry is in memory (single replica, like the live-turn set); a restart ends the turn anyway.
 - A cut tool-call block whose JSON happens to parse is indistinguishable from a whole one: the turn drops every tool call of a `max_tokens` response instead.
 - `consumed` covers every item the hook received (the same limitation as text coverage). A per-index consume is a follow-up.
-- `OUTPUT_LIMIT_TRUNCATIONS` (`crates/coordinator/src/turn/mod.rs`) is an in-process counter with no metrics endpoint (reserved name `kubeclaw_turn_output_truncated_total`); exposing it is a follow-up. Today only the warn log shows a truncation.
+- `OUTPUT_LIMIT_TRUNCATIONS` (`crates/coordinator/src/turn/mod.rs`) is an in-process counter exposed as `kubeclaw_turn_output_truncated_total` on the opt-in metrics listener (INSTALL "Metrics"; risk 316). The warn log also records a truncation.
 - A `ping` event between a cut tool block's stop and the `message_delta` is treated as a stream error (spec 5.3, pinned by a test), so a truncation becomes the pre-cycle generic error in that rare interleaving.
 
 ---

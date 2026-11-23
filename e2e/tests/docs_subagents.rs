@@ -1,6 +1,6 @@
 //! Docs gate for subagents (docs/specs/2026-11-21-v2-subagents.md section 6). No cluster: string presence in the shipped docs,
 //! whitespace-normalised. Pins the fixed texts and the defaults and ranges of the plan's Global Constraints, and the facts the
-//! implementation added (R11, R12, the single-replica reconcile, the metrics without an endpoint, the fail-closed guard note).
+//! implementation added (R11, R12, the single-replica reconcile, the metrics endpoint, the fail-closed guard note).
 use std::path::PathBuf;
 
 fn root() -> PathBuf {
@@ -105,11 +105,10 @@ fn install_pins_the_env_vars_grants_and_checklist() {
             "(risk 297)",
         ],
     );
-    // No metrics endpoint exists today. If one is added, update INSTALL "Metrics", PROJECT-STATE risk 295 and this pin.
-    assert!(
-        read_norm(INSTALL).contains("no HTTP endpoint serves it yet"),
-        "INSTALL says the subagent metrics have no HTTP endpoint; if you added one, document it (INSTALL 'Metrics', PROJECT-STATE risk 295, CHANGELOG) and update this pin"
-    );
+    // The endpoint exists: INSTALL "Operating subagents" points at "Metrics", and the old no-endpoint text is gone.
+    let install = read_norm(INSTALL);
+    assert!(install.contains("served by the opt-in metrics listener; see \"Metrics\" above"), "INSTALL's subagent metrics note points at the Metrics section");
+    assert!(!install.contains("no HTTP endpoint serves it yet"), "stale 'no endpoint' text");
 }
 
 /// The numbers the plan fixes must read the same in every doc that states them.
@@ -160,7 +159,7 @@ fn changelog_state_gaps_and_spec() {
     assert!(!changelog.contains("subagents are not wired yet"), "stale 'not wired' text");
     assert_mentions("scenario-gaps.md", &read_norm("docs/scenario-gaps.md"), &["Supported (`kubeclaw/run_agent`, `kubeclaw/start_agent`)"]);
     let state = read_norm("docs/PROJECT-STATE.md");
-    for n in 291..=315 {
+    for n in 291..=316 {
         assert!(state.contains(&format!("{n}. **")), "PROJECT-STATE risk {n}");
     }
     assert_mentions(
@@ -173,6 +172,8 @@ fn changelog_state_gaps_and_spec() {
             "302. **RESOLVED**",
             "304. **RESOLVED**",
             "305. **The chain limit bounds only chains whose links end in `start_agent`.**",
+            "295. **RESOLVED**",
+            "316. **The metrics port is protected by NetworkPolicy only, and counters are per pod.**",
         ],
     );
     assert_mentions("the spec", &read_norm("docs/specs/2026-11-21-v2-subagents.md"), &["Implementation note (R11)"]);
