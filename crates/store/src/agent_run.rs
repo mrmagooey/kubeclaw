@@ -4,10 +4,14 @@
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::PgPool;
+use std::time::Duration;
 use uuid::Uuid;
 
 /// Characters of the result text kept as `result_preview` (the table CHECK is the same bound).
 pub const RESULT_PREVIEW_CHARS: usize = 2000;
+
+/// The fixed `result_preview` of a run ended by recovery (its owner process stopped). The original startup-reconcile text.
+pub const RECOVERED_PREVIEW: &str = "the coordinator restarted while this run was in progress";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunStatus {
@@ -163,6 +167,10 @@ pub struct RunRow {
     pub started_by: String,
     /// `capability:<name>` when a capability started the run.
     pub started_via: Option<String>,
+    /// The process instance that owns a `running` row (L3); NULL for pending, recovered and pre-lease rows.
+    pub owner_instance: Option<Uuid>,
+    /// When the owner's lease on a `running` row lapses (database clock).
+    pub lease_until: Option<DateTime<Utc>>,
 }
 
 impl RunRow {
@@ -181,11 +189,15 @@ pub struct RunFilter {
 
 const COLUMNS: &str = "id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
      parent_turn_id, parent_tool_use_id, task_id, status, profile_snapshot, effective_tools, model, task_text, \
-     iterations, tool_calls, model_calls, input_tokens, output_tokens, result_preview, created_at, started_at, ended_at, chain_depth, attachments, started_by, started_via";
+     iterations, tool_calls, model_calls, input_tokens, output_tokens, result_preview, created_at, started_at, ended_at, chain_depth, attachments, started_by, started_via, owner_instance, lease_until";
 
-/// Inserts the run and returns its id. A `Running` row gets `started_at = now()`; a `Pending` one gets it from
-/// `claim_pending`.
-pub async fn insert(pool: &PgPool, r: &NewRun) -> anyhow::Result<Uuid> {
+fn secs(d: Duration) -> f64 {
+    d.as_secs_f64()
+}
+
+/// Inserts the run and returns its id. A `Running` row gets `started_at = now()` and, in the same statement, `owner_instance = owner`
+/// and `lease_until = now() + lease` (L4); a `Pending` one has no owner and gets all three from `claim_pending`.
+pub async fn insert(pool: &PgPool, r: &NewRun, owner: Uuid, lease: Duration) -> anyhow::Result<Uuid> {
     anyhow::ensure!(
         matches!(r.status, RunStatus::Pending | RunStatus::Running),
         "a new agent run starts pending or running, not {}",
@@ -199,9 +211,11 @@ pub async fn insert(pool: &PgPool, r: &NewRun) -> anyhow::Result<Uuid> {
     sqlx::query(
         "INSERT INTO agent_run (id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
             parent_turn_id, parent_tool_use_id, task_id, status, profile_snapshot, effective_tools, model, task_text, \
-            started_at, chain_depth, attachments, started_by, started_via) \
+            started_at, chain_depth, attachments, started_by, started_via, owner_instance, lease_until) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
-                 CASE WHEN $11 = 'running' THEN now() END, $16::int, $17, $18, $19)",
+                 CASE WHEN $11 = 'running' THEN now() END, $16::int, $17, $18, $19, \
+                 CASE WHEN $11 = 'running' THEN $20::uuid END, \
+                 CASE WHEN $11 = 'running' THEN now() + make_interval(secs => $21) END)",
     )
     .bind(id)
     .bind(&r.profile)
@@ -222,24 +236,30 @@ pub async fn insert(pool: &PgPool, r: &NewRun) -> anyhow::Result<Uuid> {
     .bind(serde_json::to_value(&r.attachments)?)
     .bind(r.started_by.as_str())
     .bind(&r.started_via)
+    .bind(owner)
+    .bind(secs(lease))
     .execute(pool)
     .await?;
     Ok(id)
 }
 
 /// Claims up to `limit` pending runs whose task is still `running`, moving each `pending` -> `running` in one
-/// statement (`FOR UPDATE SKIP LOCKED`, so concurrent claimers never get the same row). Oldest first.
-pub async fn claim_pending(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<RunRow>> {
+/// statement (`FOR UPDATE SKIP LOCKED`, so concurrent claimers never get the same row), which also sets `owner_instance = owner` and
+/// `lease_until = now() + lease` (L4). Oldest first.
+pub async fn claim_pending(pool: &PgPool, limit: i64, owner: Uuid, lease: Duration) -> anyhow::Result<Vec<RunRow>> {
     Ok(sqlx::query_as(&format!(
         "WITH picked AS MATERIALIZED ( \
              SELECT r.id FROM agent_run r JOIN task t ON t.id = r.task_id \
              WHERE r.status = 'pending' AND t.status = 'running' \
              ORDER BY r.created_at, r.id LIMIT $1 FOR UPDATE OF r SKIP LOCKED) \
-         UPDATE agent_run SET status = 'running', started_at = now() \
+         UPDATE agent_run SET status = 'running', started_at = now(), owner_instance = $2, \
+            lease_until = now() + make_interval(secs => $3) \
          WHERE id IN (SELECT id FROM picked) AND status = 'pending' \
          RETURNING {COLUMNS}"
     ))
     .bind(limit)
+    .bind(owner)
+    .bind(secs(lease))
     .fetch_all(pool)
     .await?)
 }
@@ -249,9 +269,14 @@ pub async fn claim_pending(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<RunR
 /// written later by [`set_result_preview`]. An empty `result_preview` KEEPS what the row holds: a background run's follow-up can deliver
 /// (and store its guarded preview) before this finish lands, and finishing must not blank it. A fixed text still overwrites.
 /// Returns whether this call moved the row.
+///
+/// `owner` (L5 fencing): `Some(me)` ends the row only if it is `pending` (no owner yet, so the pending-path callers can still end it)
+/// or `running` AND owned by `me`; a foreign owner, or a row recovery already took, is a no-op. `None` keeps the unfenced behaviour
+/// (any `pending` or `running` row) for callers not yet migrated to carry an owner.
 pub async fn finish(
     pool: &PgPool,
     id: Uuid,
+    owner: Option<Uuid>,
     status: RunStatus,
     counts: &RunCounts,
     result_preview: &str,
@@ -261,7 +286,8 @@ pub async fn finish(
     Ok(sqlx::query(
         "UPDATE agent_run SET status = $2, iterations = $3, tool_calls = $4, model_calls = $5, input_tokens = $6, \
             output_tokens = $7, result_preview = CASE WHEN $8 = '' THEN result_preview ELSE $8 END, ended_at = now() \
-         WHERE id = $1 AND status IN ('pending', 'running')",
+         WHERE id = $1 AND status IN ('pending', 'running') \
+           AND ($9::uuid IS NULL OR status = 'pending' OR owner_instance = $9)",
     )
     .bind(id)
     .bind(status.as_str())
@@ -271,34 +297,45 @@ pub async fn finish(
     .bind(counts.input_tokens)
     .bind(counts.output_tokens)
     .bind(preview)
+    .bind(owner)
     .execute(pool)
     .await?
     .rows_affected()
         > 0)
 }
 
-/// D4: stores the GUARDED result text of a finished run (what the parent model was allowed to see), cut to [`RESULT_PREVIEW_CHARS`]
+/// D4 + L5: stores the GUARDED result text of a finished run (what the parent model was allowed to see), cut to [`RESULT_PREVIEW_CHARS`]
 /// characters on a character boundary. A foreground run is touched only once it has ended, so a live row never shows it. A background
-/// run is written whatever its status: its task completes before its row is finished, so the follow-up can deliver in that gap, and
-/// `finish` keeps the preview then. Erasure deletes rows (no marker), so nothing else needs protecting. Returns whether a row moved.
-pub async fn set_result_preview(pool: &PgPool, id: Uuid, text: &str) -> anyhow::Result<bool> {
+/// run is written while `running` only by its OWNER (`owner`; a foreign or recovered owner is a no-op): its task completes before its row
+/// is finished, so the follow-up can deliver in that gap, and `finish` keeps the preview then. Once the row has ended the write is allowed
+/// whoever ended it, so delivery's post-end guarded preview is never dropped. Erasure deletes rows (no marker), so nothing else needs
+/// protecting. `owner = None` skips the owner check (callers not yet migrated). A `pending` row is never written (it has not started).
+/// Returns whether a row moved.
+pub async fn set_result_preview(pool: &PgPool, id: Uuid, owner: Option<Uuid>, text: &str) -> anyhow::Result<bool> {
     let preview: String = text.chars().take(RESULT_PREVIEW_CHARS).filter(|c| *c != '\0').collect();
-    Ok(sqlx::query("UPDATE agent_run SET result_preview = $2 WHERE id = $1 AND (mode = 'background' OR status NOT IN ('pending', 'running'))")
-        .bind(id)
-        .bind(preview)
-        .execute(pool)
-        .await?
-        .rows_affected()
+    Ok(sqlx::query(
+        "UPDATE agent_run SET result_preview = $2 WHERE id = $1 \
+           AND ((status = 'running' AND mode = 'background' AND ($3::uuid IS NULL OR owner_instance = $3)) \
+                OR status NOT IN ('pending', 'running'))",
+    )
+    .bind(id)
+    .bind(preview)
+    .bind(owner)
+    .execute(pool)
+    .await?
+    .rows_affected()
         > 0)
 }
 
 /// D4: a foreground run is admitted with an empty `task_text`; once its `on_tool_call` guards passed and the run starts, the task is
-/// stored here (guards cannot rewrite agent arguments, so a refused call never stores one). Only a `running` row is touched.
-pub async fn set_task_text(pool: &PgPool, id: Uuid, text: &str) -> anyhow::Result<bool> {
+/// stored here (guards cannot rewrite agent arguments, so a refused call never stores one). Only a `running` row is touched; with
+/// `owner = Some(me)` only one owned by `me` (L5). `None` is the unfenced behaviour for callers not yet migrated.
+pub async fn set_task_text(pool: &PgPool, id: Uuid, owner: Option<Uuid>, text: &str) -> anyhow::Result<bool> {
     let text: String = text.chars().filter(|c| *c != '\0').collect();
-    Ok(sqlx::query("UPDATE agent_run SET task_text = $2 WHERE id = $1 AND status = 'running'")
+    Ok(sqlx::query("UPDATE agent_run SET task_text = $2 WHERE id = $1 AND status = 'running' AND ($3::uuid IS NULL OR owner_instance = $3)")
         .bind(id)
         .bind(text)
+        .bind(owner)
         .execute(pool)
         .await?
         .rows_affected()
@@ -315,7 +352,7 @@ pub async fn finish_pending_of_ended_tasks(pool: &PgPool) -> anyhow::Result<Vec<
          WHERE r.id = a.id AND r.status = 'pending' AND (t.id IS NULL OR t.status <> 'running') \
          RETURNING r.id, r.profile, r.mode, r.principal, r.conversation_id, r.channel_instance_id, r.conversation_ref, \
             r.parent_turn_id, r.parent_tool_use_id, r.task_id, r.status, r.profile_snapshot, r.effective_tools, r.model, r.task_text, \
-            r.iterations, r.tool_calls, r.model_calls, r.input_tokens, r.output_tokens, r.result_preview, r.created_at, r.started_at, r.ended_at, r.chain_depth, r.attachments, r.started_by, r.started_via",
+            r.iterations, r.tool_calls, r.model_calls, r.input_tokens, r.output_tokens, r.result_preview, r.created_at, r.started_at, r.ended_at, r.chain_depth, r.attachments, r.started_by, r.started_via, r.owner_instance, r.lease_until",
     )
     .fetch_all(pool)
     .await?)
@@ -343,6 +380,73 @@ pub async fn fail_running_at_startup(pool: &PgPool, cutoff: DateTime<Utc>) -> an
          WHERE status = 'running' AND started_at < $1 RETURNING {COLUMNS}"
     ))
     .bind(cutoff)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// L5: one statement renews the lease of every `running` row `owner` holds and returns their ids. Conditional on status only: a renew
+/// racing recovery is decided by whichever conditional UPDATE commits first (recovery re-checks `lease_until < now()`).
+pub async fn renew_leases(pool: &PgPool, owner: Uuid, lease: Duration) -> anyhow::Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "UPDATE agent_run SET lease_until = now() + make_interval(secs => $2) \
+         WHERE owner_instance = $1 AND status = 'running' RETURNING id",
+    )
+    .bind(owner)
+    .bind(secs(lease))
+    .fetch_all(pool)
+    .await?)
+}
+
+/// L11: graceful shutdown hands the owner's `running` rows over at once: their lease lapses now, so the next recovery pass takes them.
+/// Returns the number of rows released.
+pub async fn release_leases(pool: &PgPool, owner: Uuid) -> anyhow::Result<u64> {
+    Ok(sqlx::query("UPDATE agent_run SET lease_until = now() WHERE owner_instance = $1 AND status = 'running'")
+        .bind(owner)
+        .execute(pool)
+        .await?
+        .rows_affected())
+}
+
+/// L6 recovery: ends up to `limit` `running` rows whose lease lapsed (or is NULL: a pre-lease row of a dead process) as `failed` with
+/// [`RECOVERED_PREVIEW`], clears the owner (so the former owner's fenced writes are no-ops) and returns the rows as updated. One
+/// statement: the rows are picked `FOR UPDATE SKIP LOCKED`, so concurrent recoverers never take the same row. The caller completes the
+/// tasks of the background rows AFTER this commits (lock order task -> agent_run; never nested), and counts metrics from the result.
+pub async fn recover_expired(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<RunRow>> {
+    Ok(sqlx::query_as(&format!(
+        "WITH picked AS MATERIALIZED ( \
+             SELECT id FROM agent_run \
+             WHERE status = 'running' AND (lease_until IS NULL OR lease_until < now()) \
+             ORDER BY created_at, id LIMIT $1 FOR UPDATE SKIP LOCKED) \
+         UPDATE agent_run SET status = 'failed', ended_at = now(), result_preview = $2, owner_instance = NULL \
+         WHERE id IN (SELECT id FROM picked) AND status = 'running' \
+         RETURNING {COLUMNS}"
+    ))
+    .bind(limit)
+    .bind(RECOVERED_PREVIEW)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// A background run whose row ended but whose task is still `running` (L6 state-keyed sweep).
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct EndedRunOpenTask {
+    pub run_id: Uuid,
+    pub task_id: Uuid,
+    /// The row's terminal status (`failed` marks a recovered row; the caller picks the fixed task text by it).
+    pub status: String,
+}
+
+/// L6 sweep: `background` rows with an ended status whose task is still `running` and whose `ended_at` is older than `grace` (one lease,
+/// so an owner still retrying its task completion is never pre-empted). Oldest first, at most `limit`.
+pub async fn ended_runs_with_running_task(pool: &PgPool, grace: Duration, limit: i64) -> anyhow::Result<Vec<EndedRunOpenTask>> {
+    Ok(sqlx::query_as(
+        "SELECT r.id AS run_id, r.task_id AS task_id, r.status AS status FROM agent_run r JOIN task t ON t.id = r.task_id \
+         WHERE r.mode = 'background' AND r.status NOT IN ('pending', 'running') AND t.status = 'running' \
+           AND r.ended_at < now() - make_interval(secs => $1) \
+         ORDER BY r.ended_at, r.id LIMIT $2",
+    )
+    .bind(secs(grace))
+    .bind(limit)
     .fetch_all(pool)
     .await?)
 }

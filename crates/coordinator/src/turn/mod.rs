@@ -2134,7 +2134,7 @@ async fn finish_call(
     if let Some(run) = agent_run {
         // D4: what `admin:agent_runs` shows is what the parent model was allowed to see: the text AFTER the guard's verdict.
         let text = agent::guarded_preview_text(&result);
-        if let Err(error) = kubeclaw_store::agent_run::set_result_preview(&env.deps.pool, run, &text).await {
+        if let Err(error) = kubeclaw_store::agent_run::set_result_preview(&env.deps.pool, run, None, &text).await {
             tracing::warn!(?error, %run, "could not store the guarded preview of a foreground subagent run");
         }
     }
@@ -3193,7 +3193,7 @@ async fn run_turn_body(
         persist_followup(deps, ctx, trail, group.as_ref(), finished).await?;
         // D4: the follow-up committed, so these results are what the parent model now sees; the previews follow the delivery.
         for (run, text) in previews {
-            if let Err(error) = kubeclaw_store::agent_run::set_result_preview(&deps.pool, run, &text).await {
+            if let Err(error) = kubeclaw_store::agent_run::set_result_preview(&deps.pool, run, None, &text).await {
                 tracing::warn!(?error, %run, "could not store the guarded preview of a delivered subagent run");
             }
         }

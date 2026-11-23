@@ -126,7 +126,7 @@ impl Drop for RunRowGuard {
         };
         handle.spawn(async move {
             if let Err(error) =
-                agent_run::finish(&pool, run_id, RunStatus::Cancelled, &spent, "the run ended before it finished").await
+                agent_run::finish(&pool, run_id, None, RunStatus::Cancelled, &spent, "the run ended before it finished").await
             {
                 tracing::warn!(?error, %run_id, "could not close the agent_run row of a dropped subagent run");
             }
@@ -144,7 +144,7 @@ impl std::fmt::Debug for RunRowGuard {
 /// closes the row `cancelled`, losing the outcome). `true` when a write succeeded (the row is closed, by this call or earlier).
 pub(crate) async fn finish_with_retry(pool: &sqlx::PgPool, run_id: Uuid, status: RunStatus, counts: &RunCounts, preview: &str) -> bool {
     for attempt in 0..2 {
-        match agent_run::finish(pool, run_id, status, counts, preview).await {
+        match agent_run::finish(pool, run_id, None, status, counts, preview).await {
             Ok(_) => return true,
             Err(error) => tracing::warn!(?error, run = %run_id, attempt, "could not finish the agent_run row"),
         }
@@ -669,7 +669,7 @@ async fn admit_core(
                 // D4: the task is stored once dispatch starts (`dispatch_foreground`), after the argument guards passed.
                 task_text: String::new(),
                 attachments: attachments.clone(),
-            },
+            }, uuid::Uuid::nil(), std::time::Duration::from_secs(60)
         )
         .await?;
         guard = Some(RunRowGuard::new(&deps.pool, run_id, &profile.name, "foreground"));
@@ -698,7 +698,7 @@ pub fn profile_snapshot(p: &AgentProfile) -> Value {
 /// disarms its `RunRowGuard` only then (M4), so a failed close is retried by the guard's drop.
 pub async fn abandon(pool: &sqlx::PgPool, run_id: Uuid) -> bool {
     let counts = RunCounts::default();
-    match agent_run::finish(pool, run_id, RunStatus::Cancelled, &counts, "the call was refused before the run started").await {
+    match agent_run::finish(pool, run_id, None, RunStatus::Cancelled, &counts, "the call was refused before the run started").await {
         Ok(_) => true,
         Err(error) => {
             tracing::warn!(?error, %run_id, "could not close the agent_run row of a refused subagent call");
@@ -767,7 +767,7 @@ pub(super) async fn dispatch_foreground(
     };
     let started = std::time::Instant::now();
     // D4: the on_tool_call guards have passed (admission is past them): the task is stored now, never for a refused call.
-    if let Err(error) = agent_run::set_task_text(&env.deps.pool, adm.run_id, &adm.task).await {
+    if let Err(error) = agent_run::set_task_text(&env.deps.pool, adm.run_id, None, &adm.task).await {
         tracing::warn!(?error, run = %adm.run_id, "could not store the task text of a foreground subagent run");
     }
     let inner = inner_context(env.ctx, adm.run_id);
@@ -940,7 +940,7 @@ pub(super) async fn dispatch_background(
             model: adm.profile.model.clone(),
             task_text: adm.task.clone(),
             attachments: adm.attachments.clone(),
-        },
+        }, uuid::Uuid::nil(), std::time::Duration::from_secs(60)
     )
     .await;
     if let Err(error) = inserted {

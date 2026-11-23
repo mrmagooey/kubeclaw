@@ -7,7 +7,7 @@ use crate::conversation::ConversationId;
 use crate::text::{contains_nul, scrub_nul, scrub_nul_str};
 use crate::PrincipalId;
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 
 pub const MAX_EXTERNAL_ID_LEN: usize = 128;
 pub const MAX_DESCRIPTION_CHARS: usize = 200;
@@ -602,6 +602,7 @@ pub enum CompleteOutcome {
 
 /// `isError` ⇒ `failed`. One transaction: lock the row by `(capability, external_key)`; a first
 /// result wins; a running row past its deadline becomes `timed_out` and the result is discarded (R12).
+/// Lock order: task -> agent_run (see [`complete_task_in_tx`]).
 pub async fn complete_task(
     pool: &PgPool,
     source: &str,
@@ -627,6 +628,29 @@ pub async fn complete_task_preferring_output(
     is_error: bool,
     output_content: Option<&serde_json::Value>,
 ) -> anyhow::Result<CompleteOutcome> {
+    let mut tx = pool.begin().await?;
+    let (outcome, commit) =
+        complete_task_in_tx(&mut tx, source, capability, external_id, content, is_error, output_content).await?;
+    if commit {
+        tx.commit().await?;
+    }
+    Ok(outcome)
+}
+
+/// The body of [`complete_task_preferring_output`] inside the CALLER's transaction: the same lookup and semantics, but it NEVER
+/// commits. Returns the outcome and whether the transaction holds writes the caller must commit (a `Completed`, or a `NotRunning`
+/// from a deadline flip to `timed_out`); when `false` nothing was written and dropping the transaction is equivalent.
+/// Lock order: the task row first (`FOR UPDATE` here), then `agent_run` rows. A caller that also writes an `agent_run` row in this
+/// transaction must lock the task first, as this function does, so it never inverts the order against `admin_cancel_task`.
+pub async fn complete_task_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    source: &str,
+    capability: &str,
+    external_id: &str,
+    content: &serde_json::Value,
+    is_error: bool,
+    output_content: Option<&serde_json::Value>,
+) -> anyhow::Result<(CompleteOutcome, bool)> {
     let scrubbed;
     let content = if contains_nul(content) {
         let mut owned = content.clone();
@@ -636,24 +660,23 @@ pub async fn complete_task_preferring_output(
     } else {
         content
     };
-    let mut tx = pool.begin().await?;
     let locked: Option<TaskRowRaw> = sqlx::query_as(&format!(
         "SELECT {COLS} FROM task WHERE source = $1 AND capability = $2 AND external_key = $3 FOR UPDATE"
     ))
     .bind(source)
     .bind(capability)
     .bind(external_key(external_id))
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
     let Some(locked) = locked else {
-        return Ok(CompleteOutcome::NotFound);
+        return Ok((CompleteOutcome::NotFound, false));
     };
     let row = TaskRow::try_from(locked)?;
     match row.status {
         TaskStatus::Completed | TaskStatus::Failed => {
-            return Ok(CompleteOutcome::AlreadyCompleted(row));
+            return Ok((CompleteOutcome::AlreadyCompleted(row), false));
         }
-        TaskStatus::Cancelled | TaskStatus::TimedOut => return Ok(CompleteOutcome::NotRunning),
+        TaskStatus::Cancelled | TaskStatus::TimedOut => return Ok((CompleteOutcome::NotRunning, false)),
         TaskStatus::Running => {}
     }
     // R12: the deadline is strict. The database clock decides, in the same transaction.
@@ -663,7 +686,7 @@ pub async fn complete_task_preferring_output(
          WHERE id = $1 AND status = 'running' AND deadline_at <= now()",
     )
     .bind(row.id.0)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?
     .rows_affected();
     if timed_out == 1 {
@@ -674,18 +697,17 @@ pub async fn complete_task_preferring_output(
         )
         .bind(format!("task:{}", row.id.0))
         .bind(via_label(&row.source, &row.capability))
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         // docs/specs/2026-10-28-v2-task-complete-hook.md 3.2: the event is written in THIS transaction, before the early-returning
         // commit below, or a timeout reported by the capability itself would lose it.
-        crate::task_event_outbox::enqueue_in_tx(&mut *tx, row.id.0, None).await?;
-        tx.commit().await?;
-        return Ok(CompleteOutcome::NotRunning);
+        crate::task_event_outbox::enqueue_in_tx(&mut **tx, row.id.0, None).await?;
+        return Ok((CompleteOutcome::NotRunning, true));
     }
     // The replacement (spec 4.6): decided under the row lock, so a concurrent erase or sweep cannot change the answer.
     let has_output: bool = sqlx::query_scalar("SELECT output_sha256 IS NOT NULL FROM task WHERE id = $1")
         .bind(row.id.0)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
     let (content, is_error) = match output_content {
         Some(replacement) if has_output => (replacement, false),
@@ -703,20 +725,19 @@ pub async fn complete_task_preferring_output(
     .bind(is_error)
     .bind(scrub_nul_str(&preview).as_ref())
     .bind(content)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
     let (result_text, result_truncated) = crate::task_event_outbox::result_text_of(
         content,
         crate::task_event_outbox::RESULT_MAX_CHARS,
     );
     crate::task_event_outbox::enqueue_in_tx(
-        &mut *tx,
+        &mut **tx,
         row.id.0,
         Some((&result_text, result_truncated)),
     )
     .await?;
-    tx.commit().await?;
-    Ok(CompleteOutcome::Completed(TaskRow::try_from(done)?))
+    Ok((CompleteOutcome::Completed(TaskRow::try_from(done)?), true))
 }
 
 #[derive(Debug, PartialEq, Eq)]

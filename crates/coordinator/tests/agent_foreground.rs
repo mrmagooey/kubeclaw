@@ -805,7 +805,7 @@ async fn abandon_reports_whether_it_closed_the_row() {
             effective_tools: json!([]),
             model: None,
             task_text: "x".into(),
-        },
+        }, uuid::Uuid::nil(), std::time::Duration::from_secs(60)
     )
     .await
     .unwrap();

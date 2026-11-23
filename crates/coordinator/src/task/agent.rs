@@ -108,7 +108,7 @@ pub async fn start_pending(deps: &Arc<TurnDeps>) -> anyhow::Result<usize> {
     }
     let mut started = 0;
     loop {
-        let rows = agent_run::claim_pending(&deps.pool, CLAIM_BATCH).await?;
+        let rows = agent_run::claim_pending(&deps.pool, CLAIM_BATCH, uuid::Uuid::nil(), std::time::Duration::from_secs(60)).await?;
         if rows.is_empty() {
             return Ok(started);
         }
@@ -145,7 +145,7 @@ fn spawn_run(deps: &Arc<TurnDeps>, row: RunRow) {
         // A claimed row always has its task (the claim joins it); a SET NULL since then means the task was erased.
         let (pool, id) = (deps.pool.clone(), row.id);
         tokio::spawn(async move {
-            let _ = agent_run::finish(&pool, id, RunStatus::Cancelled, &RunCounts::default(), "the task of this run no longer exists").await;
+            let _ = agent_run::finish(&pool, id, None, RunStatus::Cancelled, &RunCounts::default(), "the task of this run no longer exists").await;
         });
         return;
     };
@@ -447,6 +447,8 @@ mod tests {
             attachments: json!([]),
             started_by: "model".to_string(),
             started_via: None,
+            owner_instance: None,
+            lease_until: None,
         }
     }
 

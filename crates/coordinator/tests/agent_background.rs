@@ -861,7 +861,7 @@ async fn restart_fails_running_runs_and_keeps_pending() {
                 effective_tools: json!([]),
                 model: None,
                 task_text: "old".into(),
-            },
+            }, uuid::Uuid::nil(), std::time::Duration::from_secs(60)
         )
         .await
         .unwrap();
@@ -891,7 +891,7 @@ async fn restart_fails_running_runs_and_keeps_pending() {
             effective_tools: json!([]),
             model: None,
             task_text: "own".into(),
-        },
+        }, uuid::Uuid::nil(), std::time::Duration::from_secs(60)
     )
     .await
     .unwrap();
@@ -920,7 +920,7 @@ async fn restart_fails_running_runs_and_keeps_pending() {
             effective_tools: json!([]),
             model: None,
             task_text: "old".into(),
-        },
+        }, uuid::Uuid::nil(), std::time::Duration::from_secs(60)
     )
     .await
     .unwrap();
@@ -963,7 +963,7 @@ async fn restart_fails_running_runs_and_keeps_pending() {
             effective_tools: json!([]),
             model: None,
             task_text: "new".into(),
-        },
+        }, uuid::Uuid::nil(), std::time::Duration::from_secs(60)
     )
     .await
     .unwrap();
@@ -1024,7 +1024,7 @@ async fn a_failed_task_completion_at_startup_is_recovered_by_the_next_pass() {
             effective_tools: json!([]),
             model: None,
             task_text: "old".into(),
-        },
+        }, uuid::Uuid::nil(), std::time::Duration::from_secs(60)
     )
     .await
     .unwrap();
