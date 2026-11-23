@@ -408,6 +408,16 @@ fn parse_args(mode: AgentToolMode, arguments: &Value) -> Result<Args, PreDispatc
     Ok(Args { profile: profile.to_string(), task: task.to_string(), deadline_seconds, attachments })
 }
 
+/// The gateway's body validation (`POST /v1/agent-runs`, spec G7): the SAME `parse_args` the model's `run_agent` call goes through
+/// (foreground mode, so `deadline_seconds` is an unknown key), so the limits are identical. Returns `(profile, task, attachments)` or the
+/// refusal's text.
+pub fn validate_run_arguments(arguments: &Value) -> Result<(String, String, Vec<String>), String> {
+    match parse_args(AgentToolMode::Foreground, arguments) {
+        Ok(a) => Ok((a.profile, a.task, a.attachments)),
+        Err((_, result, _)) => Err(result["content"][0]["text"].as_str().unwrap_or("invalid arguments").to_string()),
+    }
+}
+
 /// Who is asking for the run. The checks and their order are shared (`admit_core`); what differs is how the caller is authorized.
 #[derive(Clone, Copy)]
 pub enum AdmitOrigin<'a> {

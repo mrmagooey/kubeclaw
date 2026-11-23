@@ -6,6 +6,7 @@
 //! OpenAI for `/v1/embeddings` and `/v1/chat/completions`, see `error::ErrorShape`)
 //! and NO later step runs.
 
+pub mod agent_runs;
 pub mod attachments;
 pub mod chat;
 pub mod credentials;
@@ -418,6 +419,8 @@ pub struct GatewayState {
     /// G6: the launcher behind `POST /v1/agent-runs`, set once at startup BEFORE the listener serves. `Weak`: the binary owns the launcher
     /// (which holds `TurnDeps`), so no `Arc` cycle can form through the gateway. Unset or dropped: the endpoint answers `Unavailable`.
     pub agents: std::sync::OnceLock<std::sync::Weak<dyn crate::turn::agent::launcher::AgentLauncher>>,
+    /// G7: the permit pool of `POST /v1/agent-runs`, separate from `permits` so long run requests cannot starve the run's own `/mcp` calls.
+    pub(crate) agent_run_permits: agent_runs::AgentRunPermits,
 }
 
 impl GatewayState {
@@ -473,6 +476,7 @@ impl GatewayState {
             pending_attachments: Default::default(),
             large_reads: Arc::new(Semaphore::new(crate::blob::MAX_LARGE_READS)),
             agents: std::sync::OnceLock::new(),
+            agent_run_permits: agent_runs::AgentRunPermits::new(agent_runs::MAX_AGENT_RUN_REQUESTS, agent_runs::MAX_AGENT_RUN_REQUESTS_PER_CAPABILITY),
         })
     }
 
@@ -1084,7 +1088,7 @@ async fn method_not_allowed() -> Response {
 }
 
 /// Routes exactly `POST /v1/messages`, `POST /v1/embeddings`, `POST /v1/chat/completions`,
-/// `GET /healthz`, `POST /mcp`, `POST /v1/tasks/:external_id/complete` and
+/// `GET /healthz`, `POST /mcp`, `POST /v1/agent-runs`, `POST /v1/tasks/:external_id/complete` and
 /// `POST /v1/tasks/:external_id/delegation`, `POST /v1/tasks/:external_id/progress`, the Job-side routes
 /// `POST /v1/tasks/self/progress`, `POST /v1/tasks/self/output` and `POST /v1/tasks/self/output/finish`
 /// (keyed by the delegation's own task id; the static `self` segment wins for these three paths only: matchit
@@ -1109,6 +1113,10 @@ pub fn router(state: Arc<GatewayState>) -> Router {
             post(operation::handler::<chat::Chat>).fallback(method_not_allowed),
         )
         .route("/mcp", post(mcp::handler).fallback(method_not_allowed))
+        .route(
+            "/v1/agent-runs",
+            post(agent_runs::handler).fallback(method_not_allowed),
+        )
         .route(
             "/v1/tasks/:external_id/complete",
             post(tasks::complete_handler).fallback(method_not_allowed),
