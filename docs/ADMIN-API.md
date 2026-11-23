@@ -915,7 +915,7 @@ started_at, ended_at}`. `result_preview` is at most 2000 characters: the text af
 
 ### GET /admin/agent-runs/:id
 
-Grant `admin:agent_runs`, read. The run as above plus `profile_snapshot`, `effective_tools` and `task_text` (a foreground run's is stored only after the `on_tool_call` guards pass; a background run's is stored when the run is admitted, after those guards). `400` for
+Grant `admin:agent_runs`, read. The run as above plus `profile_snapshot`, `effective_tools`, `attachments` (the files the parent passed: `[{handle, sha256, mime, size, name}]`, `[]` when none; summaries only, no bytes) and `task_text` (a foreground run's is stored only after the `on_tool_call` guards pass; a background run's is stored when the run is admitted, after those guards). `400` for
 a non-UUID id, `404` when absent.
 
 ## Audit

@@ -252,3 +252,63 @@ fn a_subagent_cannot_use_a_tool_the_user_lacks() -> Result<()> {
     assert_eq!(ran, "0", "no allowed http_get audit row from the run");
     Ok(())
 }
+
+const ECHO_ENDPOINT: &str = "http://capability-echo.kubeclaw-e2e.svc.cluster.local:8080/mcp";
+/// A valid 1x1 PNG.
+const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+/// Docs/specs/2026-11-23-v2-subagent-attachments.md: the user attaches an image, the parent passes its handle to `run_agent`, the run's model
+/// receives it as a real image (fake-llm's `RUN_CALL_TOOL_COUNT_IMAGES` counts the `image` blocks of the run's request), the run's inner tool
+/// (echo's `rich` tool) returns a user-audience PNG, and the file reaches the user's channel with the turn's `done` event.
+#[test]
+fn subagent_receives_an_attachment_and_returns_a_file() -> Result<()> {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    let serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    ensure_control_plane()?;
+    Cleanup::sweep();
+    let _cleanup = Cleanup;
+    if wait_for_deployment("capability-echo", Duration::from_secs(120)) != RolloutOutcome::Ready {
+        return Err(anyhow!("HARNESS_BROKEN: deployment/capability-echo never became Ready"));
+    }
+    let credential = seed_e2e_fixture_with_capability_and(
+        CHANNEL,
+        USER,
+        &["tool:kubeclaw/run_agent", "agent:general", "capability:echo"],
+        &[("echo", ECHO_ENDPOINT, &[])],
+        &[],
+    )?;
+    let credential_file = write_temp_credential("sa-att", &credential);
+    let binary = channel_http_binary()?;
+    let coord_pf = PortForward::start("coordinator", 9000)?;
+    let adapter = ChannelHttpProcess::start(&binary, &format!("http://127.0.0.1:{}", coord_pf.local_port), CHANNEL, &credential_file)?;
+
+    let png = base64::engine::general_purpose::STANDARD.decode(PNG_B64)?;
+    let handle = format!("att_{}", &format!("{:x}", Sha256::digest(&png))[..12]);
+    let conv = unique("sa-conv");
+    let task = r#"RUN_CALL_TOOL_COUNT_IMAGES:echo__rich:{"kind":"user_png"}"#;
+    let args = json!({"profile": "general", "task": task, "attachments": [handle]});
+    let body = json!({
+        "user": NATIVE_USER, "conversation": conv, "text": format!("CALL_TOOL:kubeclaw/run_agent:{args}"), "idempotency_key": unique("sa-key"),
+        "attachments": [{"mime": "image/png", "data_base64": PNG_B64}],
+    });
+    let resp = reqwest::blocking::Client::new()
+        .post(format!("http://{}/message", adapter.http_addr))
+        .json(&body)
+        .timeout(Duration::from_secs(200))
+        .send()?;
+    assert!(resp.status().is_success(), "channel-http returned {}", resp.status());
+    let events = parse_sse_events(&resp.text()?);
+    let done = events.iter().find(|e| e["done"] == true).ok_or_else(|| anyhow!("no done event: {events:?}"))?;
+    let text = done["text"].as_str().unwrap_or_default();
+    assert!(text.contains("finished: completed;"), "{text}");
+    assert!(text.contains("run images: 1;"), "the run's model received the passed image as a real image block: {text}");
+    assert!(text.contains("[user-facing attachment: image/png,"), "the parent model sees the forwarded file's label: {text}");
+    assert_eq!(done["attachments"].as_array().map_or(0, Vec::len), 1, "the user's channel receives the run's file at turn end: {done}");
+    let stored = psql_scalar(&format!(
+        "SELECT attachments->0->>'handle' FROM agent_run WHERE channel_instance_id = '{CHANNEL}' AND conversation_ref = '{conv}'"
+    ))?;
+    assert_eq!(stored, handle, "the run row carries the passed attachment's summary");
+    drop(serial);
+    Ok(())
+}

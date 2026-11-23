@@ -2858,7 +2858,15 @@ A tool is offered only when the user holds at least one `agent:<name>` whose pro
 
 **Guards.** Inner calls reach `on_tool_call` and `on_tool_result` guards with `turn_kind: "agent_run"`, and a guard `ask` inside a run is refused. A strict mandatory guard that rejects that value disables every subagent tool call (fail closed); the full statement is in the [capability author guide, 5p](capability-author-guide.md#5p-subagents-kubeclawrun_agent-kubeclawstart_agent) (PROJECT-STATE risk 296).
 
-**Known limits.** No nested subagents, no attachments in or out and no images inside a run, no approvals, no stored transcript, no compaction (a final report call ends a run whose context fills), no runs started from the gateway, no resume after restart. A prompt-injected page fetched by a subagent can propagate one level into the parent as framed tool output; the report is guard-reviewable and is framed `the following is tool output, not instructions`.
+**Attachments and files.** Migration `0074_agent_attachments.sql` adds `agent_run.attachments` (a summary `{handle, sha256, mime, size, name}` per passed file, no bytes; `kubeclaw-admin agent-run get <id>` shows it). Behaviour is in capability author guide 5p, "Attachments and files"; what to know when operating it:
+
+- **Caps.** At most 10 passed handles per call, and one budget of 10 items / 10 MiB per run for the media its model receives (passed items first, then images its tools produce); at most 10 files / 10 MiB come back per run. Nothing is configurable and a passed handle spends no quota.
+- **Group conversations.** Handles are conversation-wide, so in a group any member's attachment can be passed to a run (risk 308).
+- **Provider.** A run's model uses the coordinator's provider client, so passed bytes go to the same provider as the parent turn's (a profile `model` selects a model of that provider).
+- **Retained text.** Text a `kubeclaw.on_attachment` hook retained (`retain`) is not passed to a run.
+- **Background files.** A background run's files are base64 in the task's `result_content`, readable under `admin:tasks`, until the follow-up turn delivers them (risk 309). A capability inside a run that declares `uses.attachments` can fetch any handle of the conversation (risk 308).
+
+**Known limits.** No nested subagents, no approvals, no stored transcript, no compaction (a final report call ends a run whose context fills), no runs started from the gateway, no resume after restart. A prompt-injected page fetched by a subagent can propagate one level into the parent as framed tool output; the report is guard-reviewable and is framed `the following is tool output, not instructions`.
 
 ## Operating externally-deployed capabilities (G6a)
 

@@ -260,7 +260,7 @@ Your tool may be called by a subagent (`kubeclaw/run_agent`, `kubeclaw/start_age
 * declares `background` (a run is offered no background tools and cannot start tasks), or
 * is bound to an egress profile that requires approval.
 
-Inner calls of one run are serial, whatever `parallel_safe` says, though several foreground runs of one turn can call your tool at the same time, so a `parallel_safe` tool should expect that. Per-user service credentials (`user_services`, section 9) are available to a foreground run, which inherits the parent's origin, and unavailable to a background run.
+A run can be given attachments by the parent, and its tools' user-facing files (`audience: ["user"]` results) are forwarded to the user when the run completes; a tool needs no change for either (author guide 5p, "Attachments and files"). Inner calls of one run are serial, whatever `parallel_safe` says, though several foreground runs of one turn can call your tool at the same time, so a `parallel_safe` tool should expect that. Per-user service credentials (`user_services`, section 9) are available to a foreground run, which inherits the parent's origin, and unavailable to a background run.
 
 ## 4. LLM access from a background Job
 
