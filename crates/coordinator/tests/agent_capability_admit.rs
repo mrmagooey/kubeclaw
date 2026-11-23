@@ -67,7 +67,7 @@ async fn assert_nothing_spent(w: &W) {
 }
 
 fn refused_text(a: &CapabilityAdmit) -> String {
-    let CapabilityAdmit::Refused((_, result, _)) = a else { panic!("expected a refusal") };
+    let (CapabilityAdmit::Refused((_, result, _)) | CapabilityAdmit::Denied((_, result, _))) = a else { panic!("expected a refusal") };
     result["content"][0]["text"].as_str().unwrap().to_string()
 }
 

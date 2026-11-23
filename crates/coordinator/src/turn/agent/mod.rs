@@ -434,6 +434,9 @@ pub enum AdmitOrigin<'a> {
 /// the per-turn limit text, exactly as before.
 enum CoreRefusal {
     Refused(PreDispatchRefusal),
+    /// An authorization was denied and its deny row was written by the policy check (the capability's gateway handler must not write a
+    /// second one).
+    Denied(PreDispatchRefusal),
     TurnEnded,
 }
 
@@ -449,6 +452,8 @@ pub enum CapabilityAdmit {
     Admitted(Box<AgentAdmission>, tokio::sync::watch::Receiver<()>),
     /// A refusal with the model path's fixed text; nothing was spent unless it came from the quota check (as on the model path).
     Refused(PreDispatchRefusal),
+    /// As `Refused`, for an authorization the policy engine denied: its deny row (with `via`) is already written.
+    Denied(PreDispatchRefusal),
     /// The turn is not live: nothing was spent.
     TurnEnded,
 }
@@ -467,7 +472,7 @@ pub async fn admit(
 ) -> anyhow::Result<Result<AgentAdmission, PreDispatchRefusal>> {
     Ok(match admit_core(deps, ctx, visible, AdmitOrigin::Model { tool }, tool_use_id, arguments).await? {
         Ok((admission, _end)) => Ok(admission),
-        Err(CoreRefusal::Refused(r)) => Err(r),
+        Err(CoreRefusal::Refused(r) | CoreRefusal::Denied(r)) => Err(r),
         // The model path's slot refusal covers a turn that is not live too (`consume_agent_slot` is false for both).
         Err(CoreRefusal::TurnEnded) => Err(turn_limit_reached()),
     })
@@ -494,6 +499,7 @@ pub async fn admit_for_capability(
     Ok(match admit_core(deps, ctx, visible, AdmitOrigin::Capability { via }, "", arguments).await? {
         Ok((admission, end)) => CapabilityAdmit::Admitted(Box::new(admission), end),
         Err(CoreRefusal::Refused(r)) => CapabilityAdmit::Refused(r),
+        Err(CoreRefusal::Denied(r)) => CapabilityAdmit::Denied(r),
         Err(CoreRefusal::TurnEnded) => CapabilityAdmit::TurnEnded,
     })
 }
@@ -532,12 +538,12 @@ async fn admit_core(
     // authorizes the delegation itself (`tool:kubeclaw/run_agent`, which the model path checked before admission), first.
     if let Some(via) = via {
         if !authorize_tool_via(deps.policy.as_ref(), ctx, RUN_AGENT_TOOL, None, Some(via)).await? {
-            return Ok(Err(not_available().into()));
+            return Ok(Err(CoreRefusal::Denied(not_available())));
         }
     }
     let agent_ok = authorize_agent_via(deps.policy.as_ref(), ctx, &args.profile, via).await?;
     if !agent_ok {
-        return Ok(Err(not_available().into()));
+        return Ok(Err(CoreRefusal::Denied(not_available())));
     }
     let Some(profile) = agent_profile::get(&deps.pool, &args.profile).await? else {
         return Ok(Err(not_available().into()));
@@ -566,7 +572,7 @@ async fn admit_core(
     if !args.attachments.is_empty() {
         let read_ok = authorize_tool_via(deps.policy.as_ref(), ctx, super::attachment_tools::READ_ATTACHMENT_TOOL, None, via).await?;
         if !read_ok {
-            return Ok(Err(refusal(metrics::RefusalKind::Platform, ATTACHMENT_NOT_AVAILABLE, failure::FailureCode::InvalidCall).into()));
+            return Ok(Err(CoreRefusal::Denied(refusal(metrics::RefusalKind::Platform, ATTACHMENT_NOT_AVAILABLE, failure::FailureCode::InvalidCall))));
         }
     }
     // A1: resolve each handle in THIS turn's conversation (never one from the arguments), after the chain check and before anything is

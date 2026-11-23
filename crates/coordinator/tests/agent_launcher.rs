@@ -265,7 +265,7 @@ async fn an_ended_turn_is_turn_ended_and_a_denied_profile_is_refused_with_the_fi
     let mut denied = request(&w, 125);
     denied.profile = "other".to_string();
     match w.launcher.start(denied).await {
-        AgentRunOutcome::Refused(t) => assert_eq!(t, kubeclaw_coordinator::turn::agent::PROFILE_NOT_AVAILABLE),
+        AgentRunOutcome::Denied(t) => assert_eq!(t, kubeclaw_coordinator::turn::agent::PROFILE_NOT_AVAILABLE),
         other => panic!("{other:?}"),
     }
     drop(w.live.take());

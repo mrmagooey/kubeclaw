@@ -128,6 +128,19 @@ impl LiveTurns {
         }
     }
 
+    /// Gives back one unit taken by `consume_budget` (saturating at 0). Does nothing for a turn that is not live: an ended turn's
+    /// counter is gone, and a refund never registers anything.
+    pub fn refund_budget(&self, turn_id: &str) {
+        if let Some(c) = self.lock().get_mut(turn_id) {
+            c.nested = c.nested.saturating_sub(1);
+        }
+    }
+
+    /// The units of the turn's shared nested-call budget taken so far (`None` when the turn is not live).
+    pub fn nested_calls(&self, turn_id: &str) -> Option<u32> {
+        self.lock().get(turn_id).map(|c| c.nested)
+    }
+
     /// Takes one subagent slot of the turn (`run_agent` and `start_agent` share it). `true` while fewer than `max` have been
     /// taken; a refused attempt does not count, so the counter never exceeds `max`. An unknown (not live) turn is `false`.
     pub fn consume_agent_slot(&self, turn_id: &str, max: u32) -> bool {
@@ -351,6 +364,23 @@ mod tests {
         assert!(turns.consume_agent_slot("b", 2), "another turn has its own slots");
         assert!(!turns.consume_agent_slot("ghost", 2), "an unknown turn gets none");
         assert_eq!(turns.consume_budget("a", 3), BudgetOutcome::Allowed { used: 1 }, "the nested budget is separate");
+    }
+
+    #[test]
+    fn refund_budget_gives_one_unit_back_saturating_and_ignores_an_ended_turn() {
+        let turns = Arc::new(LiveTurns::default());
+        let g = turns.register("t", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+        turns.refund_budget("t");
+        assert_eq!(turns.nested_calls("t"), Some(0), "saturates at zero");
+        assert_eq!(turns.consume_budget("t", 2), BudgetOutcome::Allowed { used: 1 });
+        assert_eq!(turns.consume_budget("t", 2), BudgetOutcome::Allowed { used: 2 });
+        turns.refund_budget("t");
+        assert_eq!(turns.nested_calls("t"), Some(1));
+        assert_eq!(turns.consume_budget("t", 2), BudgetOutcome::Allowed { used: 2 }, "the refunded unit is usable again");
+        drop(g);
+        turns.refund_budget("t");
+        assert_eq!(turns.nested_calls("t"), None, "an ended turn is not registered again");
+        assert_eq!(turns.consume_budget("t", 2), BudgetOutcome::NotLive);
     }
 
     #[tokio::test]

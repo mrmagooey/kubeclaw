@@ -3,19 +3,28 @@
 //!
 //! Order (G4, binding): agent-run permit -> `authenticate` -> per-capability sub-cap -> `admit_session` (depth, liveness; audited
 //! refusals) -> mode Turn and `via = capability:` (`WrongKind`) -> nesting (a token minted inside a run) -> body -> live `uses.agents`
-//! (and `uses.attachments`) -> one nested-call budget unit -> launcher (authorizations, slot, quota, run). Everything the launcher is
-//! given comes from the verified claims, never from the body.
+//! (and `uses.attachments`) -> the checks that doom a request before it costs anything (a launcher is wired; the token's window is long
+//! enough) -> one nested-call budget unit -> launcher (authorizations, slot, quota, run). The unit is given back when the launcher refuses
+//! the request at admission (`Refused`, `Denied`, `BadRequest`, `Expired`, `Unavailable`); a run that started (`Ok`), a turn that ended
+//! (`TurnEnded`) and an internal failure (`Internal`) keep it, as a `/mcp` call keeps its unit. Everything the launcher is given comes
+//! from the verified claims, never from the body.
 //!
-//! Mapping notes: a window too short for a run (`Expired`) is refused as `BadToken` (401 `invalid_token`): the token is no longer usable
-//! for this request, and no new reason is needed. The sub-cap needs a verified `via`, so it is taken right after `authenticate`
-//! (the pool-wide permit still comes first; an unauthenticated request never touches a per-capability counter).
+//! Audit: every refusal after the principal is known writes a deny row through `refuse()` (or, for an authorization the launcher's
+//! admission denied, the row the policy check already wrote), and an audit write that fails is a 500 (fail closed). The one deliberate
+//! exception is the 429 of the concurrency caps (the pool and the per-capability sub-cap): like every other gateway permit, including the
+//! task completion permit that is taken after the principal is known, it is not audited (a flood must not become an audit flood; the
+//! response and a warn log are the record). Refusals before a principal is known (token, `sub`) are not audited either, as everywhere.
+//!
+//! Mapping notes: a window too short for a run (`Expired`) is a 403 `permission_error` with a fixed text, audited as `not_permitted`.
+//! The sub-cap needs a verified `via`, so it is taken right after `authenticate` (the pool-wide permit still comes first; an
+//! unauthenticated request never touches a per-capability counter). Every response carries `Cache-Control: no-store`.
 use super::error::Reason;
 use super::wire::{has_duplicate_top_level_key, read_capped_body_with};
-use super::{admit_session, authenticate, extract_token, internal, live_uses, refuse, run_of, GatewayState};
-use crate::turn::agent::launcher::{AgentRunOutcome, AgentRunRequest};
+use super::{admit_session, authenticate_with_exp, internal, live_uses, refuse, run_of, GatewayState};
+use crate::turn::agent::launcher::{token_window, AgentRunOutcome, AgentRunRequest};
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header::CACHE_CONTROL, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kubeclaw_broker::DelegationMode;
@@ -26,6 +35,9 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Run requests in flight, gateway-wide (G7). Separate from the 64 general permits.
+///
+/// Fairness (accepted residual risk): with 8 in total and 4 per capability, TWO capabilities can fill the whole pool and starve every
+/// other capability's run requests until theirs finish. The sub-cap bounds one capability, not a pair; it is documented in PROJECT-STATE.
 pub const MAX_AGENT_RUN_REQUESTS: usize = 8;
 /// Run requests in flight for one capability (`via`).
 pub const MAX_AGENT_RUN_REQUESTS_PER_CAPABILITY: usize = 4;
@@ -35,6 +47,10 @@ pub const BODY_CAP_BYTES: usize = 64 * 1024;
 const RESOURCE: &str = "agent-runs";
 /// The fixed refusal of a nested start (G4).
 pub const NESTED_RUN_TEXT: &str = "subagent runs cannot start subagent runs";
+/// The fixed refusal of a token whose remaining life is too short for a run (G5).
+pub const EXPIRES_TOO_SOON_TEXT: &str = "the delegation expires too soon to start a subagent run";
+const UNAVAILABLE_TEXT: &str = "agent_runs_unavailable: the agent launcher is not available";
+const BAD_VIA_TEXT: &str = "invalid_request_error: the delegation's via is not a valid capability";
 
 /// The permit pool of this endpoint: a total count and a per-capability counter map. Try-acquire only.
 pub(crate) struct AgentRunPermits {
@@ -91,10 +107,13 @@ impl GatewayState {
 }
 
 pub(crate) async fn handler(State(state): State<Arc<GatewayState>>, headers: HeaderMap, body: Body) -> Response {
-    match run(&state, headers, body).await {
+    let mut resp = match run(&state, headers, body).await {
         Ok(resp) => resp,
         Err(reason) => reason.into_response(),
-    }
+    };
+    // The result block can carry a run's report: nothing here is cacheable, success or refusal.
+    resp.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
 }
 
 /// An error in the gateway's Anthropic shape with a caller-chosen text (the refusals whose text is fixed elsewhere).
@@ -118,13 +137,34 @@ async fn permission_denied(
     }
 }
 
-/// The `exp` of the token `authenticate` just verified. The claims do not carry it, and the launcher bounds the run by the token's life
-/// (G5): read from the payload of the SAME token, whose signature and expiry have already been checked.
-fn verified_token_exp(headers: &HeaderMap) -> Result<i64, Reason> {
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-    let token = extract_token(headers)?;
-    let payload = token.split('.').nth(1).and_then(|p| URL_SAFE_NO_PAD.decode(p).ok()).ok_or(Reason::BadToken)?;
-    serde_json::from_slice::<Value>(&payload).ok().and_then(|v| v["exp"].as_i64()).ok_or(Reason::BadToken)
+/// A 400 for a body that parsed no further, after its deny row (`invalid_request_error`) was written. The text is dynamic (the shared
+/// argument validation's), so the row carries the reason code only.
+async fn invalid_body(
+    state: &GatewayState,
+    principal: kubeclaw_store::PrincipalId,
+    via: &str,
+    resource: &str,
+    agent_run: Option<uuid::Uuid>,
+    text: &str,
+) -> Result<Response, Reason> {
+    match refuse(state, principal, via, resource, Reason::InvalidRequest("invalid_request_error"), agent_run).await {
+        Reason::Internal => Err(Reason::Internal),
+        _ => Ok(custom(StatusCode::BAD_REQUEST, "invalid_request_error", &format!("invalid_request_error: {text}"))),
+    }
+}
+
+/// The 503 of a launcher that is not wired (or was dropped), after its deny row was written.
+async fn unavailable(
+    state: &GatewayState,
+    principal: kubeclaw_store::PrincipalId,
+    via: &str,
+    resource: &str,
+    agent_run: Option<uuid::Uuid>,
+) -> Result<Response, Reason> {
+    match refuse(state, principal, via, resource, Reason::OperationNotConfigured, agent_run).await {
+        Reason::Internal => Err(Reason::Internal),
+        _ => Ok(custom(StatusCode::SERVICE_UNAVAILABLE, "api_error", UNAVAILABLE_TEXT)),
+    }
 }
 
 async fn run(state: &Arc<GatewayState>, headers: HeaderMap, body: Body) -> Result<Response, Reason> {
@@ -132,23 +172,23 @@ async fn run(state: &Arc<GatewayState>, headers: HeaderMap, body: Body) -> Resul
     let _permit = state.agent_run_permits.take_total().inspect_err(|r| {
         tracing::warn!(reason = r.code(), "gateway agent-run request refused");
     })?;
-    // 2. Authentication.
-    let claims = authenticate(state, &headers).inspect_err(|r| {
+    // 2. Authentication; `exp` is the one of the token that was just verified.
+    let (claims, token_exp) = authenticate_with_exp(state, &headers).inspect_err(|r| {
         tracing::warn!(reason = r.code(), "gateway agent-run request refused before a verified principal");
     })?;
-    let token_exp = verified_token_exp(&headers)?;
+    // 3. The per-capability sub-cap. Not audited, by the gateway-wide convention for concurrency 429s (see the module doc).
     let _capability_permit = state.agent_run_permits.take_capability(&claims.via).inspect_err(|r| {
         tracing::warn!(reason = r.code(), "gateway agent-run request refused");
     })?;
-    // 3. Session admission: sub, depth (the run's inner calls mint a child token), liveness. Refusals are audited.
+    // 4. Session admission: sub, depth (the run's inner calls mint a child token), liveness. Refusals are audited.
     let (principal, _channel) = admit_session(state, &claims, RESOURCE, true).await?;
     let via = claims.via.clone();
     let agent_run = run_of(&claims);
-    // 4. Only Turn-mode tokens of a capability start runs.
+    // 5. Only Turn-mode tokens of a capability start runs.
     if claims.mode != DelegationMode::Turn || !via.starts_with("capability:") {
         return Err(refuse(state, principal, &via, RESOURCE, Reason::WrongKind, agent_run).await);
     }
-    // 5. Nesting: a token minted inside a run carries `agent_run`.
+    // 6. Nesting: a token minted inside a run carries `agent_run`.
     if claims.agent_run.is_some() {
         return permission_denied(state, principal, &via, RESOURCE, Reason::NotPermitted, agent_run, NESTED_RUN_TEXT).await;
     }
@@ -157,27 +197,39 @@ async fn run(state: &Arc<GatewayState>, headers: HeaderMap, body: Body) -> Resul
     else {
         return Err(refuse(state, principal, &via, RESOURCE, Reason::NoConversation, agent_run).await);
     };
-    // 6. Body: capped, strict.
-    let bytes = read_capped_body_with(state, &headers, body, BODY_CAP_BYTES).await?;
+    // 7. Body: capped, strict. The principal is known, so every body refusal is audited (`/mcp` reads its body before authenticating and so
+    // has no principal to audit against).
+    let bytes = match read_capped_body_with(state, &headers, body, BODY_CAP_BYTES).await {
+        Ok(b) => b,
+        Err(reason) => return Err(refuse(state, principal, &via, RESOURCE, reason, agent_run).await),
+    };
     if has_duplicate_top_level_key(&bytes) {
-        return Ok(custom(StatusCode::BAD_REQUEST, "invalid_request_error", "invalid_request_error: the request body is not a JSON object without repeated keys"));
+        return invalid_body(state, principal, &via, RESOURCE, agent_run, "the request body is not a JSON object without repeated keys").await;
     }
     let Ok(arguments) = serde_json::from_slice::<Value>(&bytes) else {
-        return Ok(custom(StatusCode::BAD_REQUEST, "invalid_request_error", "invalid_request_error: the request body is not valid JSON"));
+        return invalid_body(state, principal, &via, RESOURCE, agent_run, "the request body is not valid JSON").await;
     };
     let (profile, task, attachments) = match crate::turn::agent::validate_run_arguments(&arguments) {
         Ok(parsed) => parsed,
-        Err(text) => return Ok(custom(StatusCode::BAD_REQUEST, "invalid_request_error", &format!("invalid_request_error: {text}"))),
+        Err(text) => return invalid_body(state, principal, &via, RESOURCE, agent_run, &text).await,
     };
     let resource = format!("agent:{}", audit::scrub_audit_text(&profile, 64));
-    // 7. The LIVE manifest declares the profile (and attachments, when passed).
+    // 8. The LIVE manifest declares the profile (and attachments, when passed).
     let Some(uses) = live_uses(state, &via).await.map_err(internal("gateway manifest read failed"))? else {
         return Err(refuse(state, principal, &via, &resource, Reason::ViaUnknown, agent_run).await);
     };
     if !uses.agents.iter().any(|a| *a == profile) || (!attachments.is_empty() && !uses.attachments) {
         return Err(refuse(state, principal, &via, &resource, Reason::NotDeclared, agent_run).await);
     }
-    // 8. One nested-call budget unit, as an admitted `/mcp` call takes.
+    // 9. What dooms a request is checked BEFORE the budget unit is taken, so a doomed request spends nothing: a launcher is wired, and the
+    // token's window leaves a run at least `MIN_WINDOW` (the same pure function the launcher applies).
+    let Some(launcher) = state.agent_launcher() else {
+        return unavailable(state, principal, &via, &resource, agent_run).await;
+    };
+    if token_window(token_exp, chrono::Utc::now().timestamp()).is_none() {
+        return permission_denied(state, principal, &via, &resource, Reason::NotPermitted, agent_run, EXPIRES_TOO_SOON_TEXT).await;
+    }
+    // 10. One nested-call budget unit, as an admitted `/mcp` call takes.
     match state.live_turns.consume_budget(&turn_id, state.config.max_nested_calls_per_turn) {
         crate::turn::live::BudgetOutcome::Allowed { .. } => {}
         crate::turn::live::BudgetOutcome::Exceeded => {
@@ -187,16 +239,14 @@ async fn run(state: &Arc<GatewayState>, headers: HeaderMap, body: Body) -> Resul
             return Err(refuse(state, principal, &via, &resource, Reason::TurnEnded, agent_run).await)
         }
     }
-    // 9. The launcher: identity and conversation come from the verified claims only.
-    let Some(launcher) = state.agent_launcher() else {
-        return Ok(custom(StatusCode::SERVICE_UNAVAILABLE, "api_error", "agent_runs_unavailable: the agent launcher is not available"));
-    };
+    // 11. The launcher: identity and conversation come from the verified claims only.
+    let refund = || state.live_turns.refund_budget(&turn_id);
     let outcome = launcher
         .start(AgentRunRequest {
             principal,
             channel_instance,
             conversation_ref,
-            turn_id,
+            turn_id: turn_id.clone(),
             via: via.clone(),
             token_exp,
             profile,
@@ -212,18 +262,29 @@ async fn run(state: &Arc<GatewayState>, headers: HeaderMap, body: Body) -> Resul
             "content": r.content,
         }))
         .into_response()),
+        // A refusal at admission started nothing: the budget unit goes back. Its deny row was written by the policy check (`Denied`) or
+        // is written here (`Refused`: the per-turn limit, the quota, a profile or attachment the run cannot use).
+        AgentRunOutcome::Denied(text) => {
+            refund();
+            Ok(custom(StatusCode::FORBIDDEN, "permission_error", &text))
+        }
         AgentRunOutcome::Refused(text) => {
+            refund();
             permission_denied(state, principal, &via, &resource, Reason::NotPermitted, agent_run, &text).await
         }
+        // The turn ended or the run failed internally: what was spent stays spent.
         AgentRunOutcome::TurnEnded => Err(refuse(state, principal, &via, &resource, Reason::TurnEnded, agent_run).await),
-        AgentRunOutcome::Expired => Err(refuse(state, principal, &via, &resource, Reason::BadToken, agent_run).await),
-        AgentRunOutcome::BadRequest => Ok(custom(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "invalid_request_error: the delegation's via is not a valid capability",
-        )),
+        AgentRunOutcome::Expired => {
+            refund();
+            permission_denied(state, principal, &via, &resource, Reason::NotPermitted, agent_run, EXPIRES_TOO_SOON_TEXT).await
+        }
+        AgentRunOutcome::BadRequest => {
+            refund();
+            Err(refuse(state, principal, &via, &resource, Reason::InvalidRequest(BAD_VIA_TEXT), agent_run).await)
+        }
         AgentRunOutcome::Unavailable => {
-            Ok(custom(StatusCode::SERVICE_UNAVAILABLE, "api_error", "agent_runs_unavailable: the agent launcher is not available"))
+            refund();
+            unavailable(state, principal, &via, &resource, agent_run).await
         }
         AgentRunOutcome::Internal => Err(Reason::Internal),
     }

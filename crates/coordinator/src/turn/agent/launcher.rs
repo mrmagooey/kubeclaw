@@ -48,8 +48,12 @@ pub struct AgentRunResult {
 #[derive(Debug, Clone)]
 pub enum AgentRunOutcome {
     Ok(AgentRunResult),
-    /// An admission refusal, with the model path's fixed text.
+    /// An admission refusal, with the model path's fixed text. NO audit row was written for it (the per-turn limit, the quota, a profile
+    /// the model or mode does not allow, an unknown or foreign attachment handle).
     Refused(String),
+    /// An admission refusal because an authorization was denied (`tool:kubeclaw/run_agent`, `agent:<profile>`, or the attachment read):
+    /// the policy check already wrote the deny row, with `via`.
+    Denied(String),
     /// The turn ended before admission or during the run (the row, when there was one, is `cancelled`).
     TurnEnded,
     /// The token's remaining window is too short; nothing was spent.
@@ -141,6 +145,10 @@ impl TurnAgentLauncher {
             CapabilityAdmit::Refused((_, result, _)) => {
                 let text = result["content"][0]["text"].as_str().unwrap_or_default().to_string();
                 return Ok(AgentRunOutcome::Refused(text));
+            }
+            CapabilityAdmit::Denied((_, result, _)) => {
+                let text = result["content"][0]["text"].as_str().unwrap_or_default().to_string();
+                return Ok(AgentRunOutcome::Denied(text));
             }
             CapabilityAdmit::TurnEnded => return Ok(AgentRunOutcome::TurnEnded),
         };

@@ -624,8 +624,16 @@ pub(crate) fn authenticate(
     state: &GatewayState,
     headers: &HeaderMap,
 ) -> Result<DelegationClaims, Reason> {
+    authenticate_with_exp(state, headers).map(|(claims, _)| claims)
+}
+
+/// `authenticate`, also returning the verified token's `exp` (unix seconds).
+pub(crate) fn authenticate_with_exp(
+    state: &GatewayState,
+    headers: &HeaderMap,
+) -> Result<(DelegationClaims, i64), Reason> {
     let token = extract_token(headers)?;
-    state.keyring.verify_delegation(&token).map_err(|e| {
+    state.keyring.verify_delegation_with_exp(&token).map_err(|e| {
         // Debug-escaped (a `kid` is attacker-influenced); no token material in `e`.
         tracing::warn!(error = ?e, "gateway refused a delegation token");
         Reason::BadToken
