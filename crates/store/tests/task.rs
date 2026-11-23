@@ -35,6 +35,7 @@ async fn world() -> World {
 
 fn nt<'a>(w: &'a World, capability: &'a str, external_id: &'a str) -> NewTask<'a> {
     NewTask {
+        chain_depth: 0,
         source: "capability",
         id: None,
         global_cap: None,
@@ -207,6 +208,7 @@ async fn concurrent_creates_never_exceed_the_running_cap() {
         handles.push(tokio::spawn(async move {
             let id = format!("c-{i}");
             let new = NewTask {
+                chain_depth: 0,
                 source: "capability",
                 id: None,
                 global_cap: None,
@@ -1429,6 +1431,7 @@ fn jnt<'a>(
     refuse: Option<&'static str>,
 ) -> NewTask<'a> {
     NewTask {
+        chain_depth: 0,
         source: "job",
         id: Some(id),
         global_cap: Some(cap),
@@ -1713,6 +1716,7 @@ async fn concurrent_job_starts_across_principals_never_exceed_the_global_cap() {
                 let id = uuid::Uuid::new_v4();
                 let ext = task::job_external_id(id);
                 let new = NewTask {
+                    chain_depth: 0,
                     source: "job",
                     id: Some(id),
                     global_cap: Some(3),
@@ -1769,6 +1773,7 @@ async fn a_job_create_and_a_capability_create_for_one_principal_never_deadlock()
                 let id = uuid::Uuid::new_v4();
                 let ext = task::job_external_id(id);
                 let new = NewTask {
+                    chain_depth: 0,
                     source: "job",
                     id: Some(id),
                     global_cap: Some(1000),
@@ -1790,6 +1795,7 @@ async fn a_job_create_and_a_capability_create_for_one_principal_never_deadlock()
             let c = tokio::spawn(async move {
                 let ext = format!("lock-{i}");
                 let new = NewTask {
+                    chain_depth: 0,
                     source: "capability",
                     id: None,
                     global_cap: None,
@@ -2346,6 +2352,7 @@ async fn agent_with(
     task::create_task(
         &w.pool,
         &NewTask {
+            chain_depth: 0,
             source: "agent",
             id: Some(id),
             global_cap: Some(cap),
@@ -2399,9 +2406,9 @@ async fn create_task_agent_arm_counts_only_agent_rows() {
     assert_eq!(count_rows(&w.pool).await, rows, "CapacityReached writes NO row");
     assert_eq!((a1.source.as_str(), a1.capability.as_str()), ("agent", "general"));
     assert_eq!(a1.external_id, task::agent_external_id(a1.id.0));
-    // `create_task` stores `origin_tool` only when it is a safe per-tool name (`rbac::safe_tool_name`), which `kubeclaw/start_agent` is not:
-    // delivery authorizes the start tool by its own constant (`delivery_resources`), never from this column.
-    assert_eq!(a1.origin_tool, None);
+    // D11 (docs/specs/2026-11-23-v2-subagent-hardening.md): `create_task` stores the `kubeclaw/start_agent` constant for an agent task even
+    // though `rbac::safe_tool_name` refuses it; delivery still authorizes the start tool by its own constant (`delivery_resources`).
+    assert_eq!(a1.origin_tool.as_deref(), Some("kubeclaw/start_agent"));
 
     // The Job cap counts Jobs only: two Jobs run, and two agent rows do not make it three.
     assert!(matches!(job(&w, bob, "slow", 3).await, CreateOutcome::Created(_)));
@@ -2558,4 +2565,140 @@ async fn cancel_task_system_ends_one_running_task_once() {
     let r = task::get_task(&w.pool, row.id).await.unwrap().unwrap();
     assert_eq!((r.status, r.cancelled_by.as_deref(), r.cancel_reason.as_deref()), (TaskStatus::Cancelled, Some("system:agent_start_failed"), Some("agent_start_failed")));
     assert!(!task::cancel_task_system(&w.pool, row.id, "agent_start_failed").await.unwrap(), "a task that is not running is left alone");
+}
+
+async fn db_depth(w: &World, table: &str, id: uuid::Uuid) -> i32 {
+    sqlx::query_scalar(&format!("SELECT chain_depth FROM {table} WHERE id = $1")).bind(id).fetch_one(&w.pool).await.unwrap()
+}
+
+/// Migration 0073 (docs/specs/2026-11-23-v2-subagent-hardening.md D1): both tables carry `chain_depth`, default 0, never negative.
+#[tokio::test]
+async fn task_and_run_chain_depth_default_0() {
+    let w = world().await;
+    let a = created(&w, "scanner", "ext-depth-a").await;
+    assert_eq!(db_depth(&w, "task", a.id.0).await, 0, "a created task stores depth 0");
+    let mut n = nt(&w, "scanner", "ext-depth-b");
+    n.chain_depth = 3;
+    let b = match task::create_task(&w.pool, &n).await.unwrap() {
+        CreateOutcome::Created(r) => r,
+        o => panic!("{o:?}"),
+    };
+    assert_eq!(db_depth(&w, "task", b.id.0).await, 3, "a given depth is stored");
+    // The column default (a raw insert that names no depth) is 0 on both tables.
+    let id = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, conversation_ref, \
+            conversation_id, origin_turn_id, description, status, deadline_at) \
+         VALUES ($1, 'agent', 'general', $2, $2, $3, $4, 'c1', $5, 't1', 'd', 'running', now() + interval '1 hour')",
+    )
+    .bind(id)
+    .bind(format!("agent:{id}"))
+    .bind(w.principal.0)
+    .bind(&w.channel)
+    .bind(w.conv.0)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(db_depth(&w, "task", id).await, 0, "column default");
+    let run = kubeclaw_store::agent_run::insert(
+        &w.pool,
+        &kubeclaw_store::agent_run::NewRun {
+            chain_depth: 2,
+            id: None,
+            profile: "general".into(),
+            mode: "foreground".into(),
+            principal: w.principal.0,
+            conversation_id: w.conv.0,
+            channel_instance_id: w.channel.clone(),
+            conversation_ref: "c1".into(),
+            parent_turn_id: "t1".into(),
+            parent_tool_use_id: "tu".into(),
+            task_id: None,
+            status: kubeclaw_store::agent_run::RunStatus::Running,
+            profile_snapshot: serde_json::json!({}),
+            effective_tools: serde_json::json!([]),
+            model: None,
+            task_text: "x".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(db_depth(&w, "agent_run", run).await, 2, "NewRun.chain_depth is stored");
+    sqlx::query("UPDATE agent_run SET chain_depth = DEFAULT WHERE id = $1").bind(run).execute(&w.pool).await.unwrap();
+    assert_eq!(db_depth(&w, "agent_run", run).await, 0, "column default");
+}
+
+/// The CHECK refuses a negative depth on both tables (rows exist, so the UPDATE is a real attempt).
+#[tokio::test]
+async fn negative_chain_depth_is_refused_on_task_and_agent_run() {
+    let w = world().await;
+    let t = created(&w, "scanner", "ext-neg").await;
+    let run = kubeclaw_store::agent_run::insert(
+        &w.pool,
+        &kubeclaw_store::agent_run::NewRun {
+            chain_depth: 0,
+            id: None,
+            profile: "general".into(),
+            mode: "foreground".into(),
+            principal: w.principal.0,
+            conversation_id: w.conv.0,
+            channel_instance_id: w.channel.clone(),
+            conversation_ref: "c1".into(),
+            parent_turn_id: "t1".into(),
+            parent_tool_use_id: "tu".into(),
+            task_id: None,
+            status: kubeclaw_store::agent_run::RunStatus::Running,
+            profile_snapshot: serde_json::json!({}),
+            effective_tools: serde_json::json!([]),
+            model: None,
+            task_text: "x".into(),
+        },
+    )
+    .await
+    .unwrap();
+    for (table, id) in [("task", t.id.0), ("agent_run", run)] {
+        let ok = sqlx::query(&format!("UPDATE {table} SET chain_depth = 1 WHERE id = $1")).bind(id).execute(&w.pool).await;
+        assert!(ok.is_ok(), "positive control on {table}");
+        let r = sqlx::query(&format!("UPDATE {table} SET chain_depth = -1 WHERE id = $1")).bind(id).execute(&w.pool).await;
+        assert!(r.is_err(), "{table}.chain_depth >= 0 is a CHECK");
+        assert_eq!(db_depth(&w, table, id).await, 1, "{table}: the refused update changed nothing");
+    }
+}
+
+/// D11: an agent task stores the `kubeclaw/start_agent` constant; the model-name filter still applies to everything else.
+#[tokio::test]
+async fn origin_tool_is_stored_for_agent_tasks() {
+    let w = world().await;
+    let agent = |id: uuid::Uuid, tool: Option<&'static str>, source: &'static str| {
+        let external_id: &'static str = Box::leak(format!("agent:{id}").into_boxed_str());
+        let mut n = nt(&w, "general", external_id);
+        n.source = source;
+        n.id = Some(id);
+        n.global_cap = Some(10);
+        n.origin_tool = tool;
+        n
+    };
+    let id = uuid::Uuid::new_v4();
+    let row = match task::create_task(&w.pool, &agent(id, Some("kubeclaw/start_agent"), "agent")).await.unwrap() {
+        CreateOutcome::Created(r) => r,
+        o => panic!("{o:?}"),
+    };
+    assert_eq!(row.origin_tool.as_deref(), Some("kubeclaw/start_agent"));
+    let stored: Option<String> = sqlx::query_scalar("SELECT origin_tool FROM task WHERE id = $1").bind(id).fetch_one(&w.pool).await.unwrap();
+    assert_eq!(stored.as_deref(), Some("kubeclaw/start_agent"));
+    // Any other value on an agent task is still filtered (the filter protects model-influenced names).
+    let id2 = uuid::Uuid::new_v4();
+    let row = match task::create_task(&w.pool, &agent(id2, Some("kubeclaw/evil\ntool"), "agent")).await.unwrap() {
+        CreateOutcome::Created(r) => r,
+        o => panic!("{o:?}"),
+    };
+    assert_eq!(row.origin_tool, None, "an unsafe name is dropped");
+    // The constant is not special for other sources: a capability task naming it is filtered as before.
+    let mut cap = nt(&w, "scanner", "ext-cap-origin");
+    cap.origin_tool = Some("kubeclaw/start_agent");
+    let row = match task::create_task(&w.pool, &cap).await.unwrap() {
+        CreateOutcome::Created(r) => r,
+        o => panic!("{o:?}"),
+    };
+    assert_eq!(row.origin_tool, None, "a capability task still goes through the safe_tool_name filter, which refuses the slash");
 }

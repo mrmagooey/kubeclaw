@@ -352,17 +352,21 @@ impl ApprovalView {
 }
 
 /// The `source` object of spec 4.1.
-pub fn approval_source(source: &ToolSource) -> Value {
+pub fn approval_source(source: &ToolSource, agent_profile: Option<&str>) -> Value {
     match source {
         ToolSource::Capability { capability, .. } => {
             serde_json::json!({"kind": "capability", "capability": capability.name})
         }
         ToolSource::Registry(_) => serde_json::json!({"kind": "registry"}),
-        // The wire contract (channel.proto, ADMIN-API) has two kinds: `capability`, and `registry` for everything
-        // that is not a capability tool. A built-in and the outer `kubeclaw/run_agent` / `start_agent` call (reached
-        // when a guard `ask`s on it) both use the second; the UI renders it as "registry tool". Spelled out per
-        // variant: a new source must choose here.
-        ToolSource::Builtin(_) | ToolSource::Agent { .. } => serde_json::json!({"kind": "registry"}),
+        // The wire `kind` is an open string: `capability`, `registry` (a registry tool or a built-in) and `agent` (the outer
+        // `kubeclaw/run_agent` / `start_agent` call, reached when a guard `ask`s on it). `profile` is the admitted profile's
+        // name (from the AgentAdmission, never the raw arguments); absent when the call reached the gate without one.
+        // Spelled out per variant: a new source must choose here.
+        ToolSource::Builtin(_) => serde_json::json!({"kind": "registry"}),
+        ToolSource::Agent { .. } => match agent_profile {
+            Some(profile) => serde_json::json!({"kind": "agent", "profile": profile}),
+            None => serde_json::json!({"kind": "agent"}),
+        },
     }
 }
 
@@ -1671,7 +1675,7 @@ mod tests {
             run_as: None,
             shm_mib: None,
         });
-        assert_eq!(approval_source(&src), serde_json::json!({"kind": "registry"}));
+        assert_eq!(approval_source(&src, None), serde_json::json!({"kind": "registry"}));
         assert_eq!(approval_reasons(&src, true, &[]), serde_json::json!([{"kind": "egress_profile"}]));
         let asked = [("a", Some("why")), ("b", None)];
         assert_eq!(
@@ -1681,11 +1685,19 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_call_has_the_documented_registry_source_and_no_intrinsic_reason() {
+    fn agent_call_source_is_kind_agent_with_profile() {
+        use crate::turn::tools::AgentToolMode;
+        let src = ToolSource::Agent { mode: AgentToolMode::Foreground };
+        assert_eq!(approval_source(&src, Some("researcher")), serde_json::json!({"kind": "agent", "profile": "researcher"}));
+        assert_eq!(approval_source(&src, None), serde_json::json!({"kind": "agent"}));
+    }
+
+    #[test]
+    fn an_agent_call_has_the_documented_agent_source_and_no_intrinsic_reason() {
         use crate::turn::tools::AgentToolMode;
         for mode in [AgentToolMode::Foreground, AgentToolMode::Background] {
             let src = ToolSource::Agent { mode };
-            assert_eq!(approval_source(&src), serde_json::json!({"kind": "registry"}));
+            assert_eq!(approval_source(&src, Some("p")), serde_json::json!({"kind": "agent", "profile": "p"}));
             // Only a guard's ask is a reason for an agent call.
             assert_eq!(approval_reasons(&src, false, &[]), serde_json::json!([]));
             assert_eq!(

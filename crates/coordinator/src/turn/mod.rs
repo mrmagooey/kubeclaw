@@ -775,6 +775,8 @@ async fn approval_gate(
     // The model's sanitized stated reason (UNTRUSTED, display and audit only). It is not part of `canon`, the digest, the
     // size ceiling or the `ApprovalKey`, and no decision reads it.
     rationale: Option<&str>,
+    // The admitted profile's name for an Agent call (from the AgentAdmission, never the raw arguments).
+    agent_profile: Option<&str>,
 ) -> Option<(failure::FailureCode, serde_json::Value)> {
     use approval::Refusal;
     let canon = approval::canonical_args(arguments);
@@ -797,6 +799,7 @@ async fn approval_gate(
                 Some(&ctx.turn_id.0),
                 via,
                 rationale,
+                None,
             )
             .await
         }
@@ -847,7 +850,7 @@ async fn approval_gate(
         state: approval::ApprovalState::Pending,
         resolution: None,
         tool: name.to_string(),
-        source: approval::approval_source(source),
+        source: approval::approval_source(source, agent_profile),
         reasons: approval::approval_reasons(source, profile_requires_approval, &asked),
         rewritten_by: rewritten_by.map(str::to_string),
         arguments_sha256: approval::arguments_sha256(&canon),
@@ -1127,6 +1130,8 @@ struct CallEnv<'a> {
     batch: u32,
     /// Where `post_call` and the synthetic error results persist their `tool` rows.
     transcript: Transcript<'a>,
+    /// The context window this call's budgets are sized by: the coordinator's for a turn, the run model's (D5) inside a subagent run.
+    window: u32,
 }
 
 /// What `admit_call` hands to execute.
@@ -1187,16 +1192,21 @@ enum CallDone {
 pub(crate) struct DispatchResult {
     pub result: serde_json::Value,
     pub failure: Option<failure::FailureCode>,
+    /// D4: set by a finished FOREGROUND `run_agent`: its run id, so `finish_call` stores the guarded preview after the verdict.
+    pub agent_run: Option<uuid::Uuid>,
+    /// D7: the notices of a finished foreground run. `finish_call` adds them AFTER the parent's own result-guard notices for the same
+    /// call, so on a shared (hook, capability) the parent's notice (the guard that reviewed what the parent sees) wins the tie.
+    pub agent_notices: Vec<hooks::Notice>,
 }
 
 impl DispatchResult {
     /// A result with no typed failure.
     fn ok(result: serde_json::Value) -> Self {
-        DispatchResult { result, failure: None }
+        DispatchResult { result, failure: None, agent_run: None, agent_notices: Vec::new() }
     }
     /// A failed call: the model-visible `isError` result and its typed code.
     fn failed(code: failure::FailureCode, result: serde_json::Value) -> Self {
-        DispatchResult { result, failure: Some(code) }
+        DispatchResult { result, failure: Some(code), agent_run: None, agent_notices: Vec::new() }
     }
 }
 
@@ -1438,7 +1448,7 @@ async fn admit_tool_call_steps<'a>(
     let statically_gated = approval::gated_with(&tool.source, profile_requires_approval);
     if statically_gated || !asked_by.is_empty() {
         if let Some((code, blocked)) =
-            approval_gate(deps, ctx, name, &arguments, approvals, rewritten_by.as_deref(), &asked_by, statically_gated, &tool.source, profile_requires_approval, rationale).await
+            approval_gate(deps, ctx, name, &arguments, approvals, rewritten_by.as_deref(), &asked_by, statically_gated, &tool.source, profile_requires_approval, rationale, admission_slot.as_ref().map(|a| a.profile.name.as_str())).await
         {
             return Ok(Err((metrics::RefusalKind::Policy, blocked, code)));
         }
@@ -1458,6 +1468,7 @@ async fn dispatch_tool_call(
     tool_use_id: &str,
     owned_blobs: &[kubeclaw_store::attachment::BlobRow],
     resolved: &HashMap<String, String>,
+    window: u32,
     rich: &mut rich::TurnRichState,
 ) -> anyhow::Result<DispatchResult> {
     match &tool.source {
@@ -1466,7 +1477,7 @@ async fn dispatch_tool_call(
                 tool_use_id,
                 rich,
                 llm: deps.llm.as_ref(),
-                window: deps.context_window_tokens,
+                window,
             };
             match b.call_with_media(ctx, arguments, meta, &mut media).await {
                 Ok(v) => Ok(DispatchResult::ok(rich::wrap_non_mcp(v))),
@@ -1490,7 +1501,7 @@ async fn dispatch_tool_call(
             }
         }
         ToolSource::Registry(_) | ToolSource::Capability { .. } => {
-            dispatch_external_tool_call(deps, ctx, tool, name, arguments, meta, tool_use_id, owned_blobs, resolved).await
+            dispatch_external_tool_call(deps, ctx, tool, name, arguments, meta, tool_use_id, owned_blobs, resolved, window).await
         }
         // The execute closures route an admitted agent call to `agent` before it gets here (P4).
         ToolSource::Agent { .. } => anyhow::bail!("dispatch_tool_call was handed the agent tool {name}"),
@@ -1511,6 +1522,7 @@ async fn dispatch_external_tool_call(
     tool_use_id: &str,
     owned_blobs: &[kubeclaw_store::attachment::BlobRow],
     resolved: &HashMap<String, String>,
+    window: u32,
 ) -> anyhow::Result<DispatchResult> {
     match &tool.source {
         ToolSource::Builtin(_) => anyhow::bail!("dispatch_external_tool_call was handed the built-in tool {name}"),
@@ -1588,7 +1600,7 @@ async fn dispatch_external_tool_call(
             if manifest.background_deadline_seconds.is_some() {
                 let (result, failure) =
                     crate::task::background::start(deps, ctx, manifest, invocation, attachments, grant).await;
-                return Ok(DispatchResult { result, failure });
+                return Ok(DispatchResult { result, failure, agent_run: None, agent_notices: Vec::new() });
             }
             // Spec §4.6: a tool with a non-empty `uses` gets a delegation
             // (TTL covers the Job's full lifetime). A mint failure fails only
@@ -1668,6 +1680,8 @@ async fn dispatch_external_tool_call(
             Ok(DispatchResult {
                 result: crate::secrets::resolve::map_broker_codes(content, &grant),
                 failure,
+                agent_run: None,
+                agent_notices: Vec::new(),
             })
         }
         ToolSource::Capability {
@@ -1778,7 +1792,7 @@ async fn dispatch_external_tool_call(
                 CallContext {
                     turn_id: Some(ctx.turn_id.0.clone()),
                     tool_use_id: Some(tool_use_id.to_string()),
-                    max_response_bytes: Some(context::response_budget_bytes(deps.context_window_tokens, meta.group_size)),
+                    max_response_bytes: Some(context::response_budget_bytes(window, meta.group_size)),
                     agent_run_id: ctx.agent_run().map(|r| r.to_string()),
                     user_services: user_creds.as_ref().map(|u| u.services.clone()).unwrap_or_default(),
                 }
@@ -1857,7 +1871,7 @@ async fn dispatch_external_tool_call(
                     if broker_refused {
                         failure = Some(failure::FailureCode::CredentialRequired);
                     }
-                    Ok(DispatchResult { result: value, failure })
+                    Ok(DispatchResult { result: value, failure, agent_run: None, agent_notices: Vec::new() })
                 }
                 Err(e) => {
                     tracing::warn!(error = ?e, capability = %capability.name, tool = %raw_tool_name, "capability tool call failed");
@@ -1949,6 +1963,7 @@ async fn execute_call<'a>(
             call.id,
             env.owned_blobs,
             env.resolved,
+            env.window,
             rich,
         )
         .await
@@ -1990,6 +2005,7 @@ async fn execute_external<'a>(env: CallEnv<'a>, prepared: Prepared<'a>, dispatch
             call.id,
             env.owned_blobs,
             env.resolved,
+            env.window,
         )
         .await
     })
@@ -2010,6 +2026,10 @@ where
 {
     match prepared {
         Prepared::Admitted { call, admitted, tool_source, started } => {
+            // D8: an inner call holds one permit of its turn's inner semaphore from after admission until its execution (dispatch and
+            // result guard) completes. `settle` never waits on a permit, so a finished sibling parked in the stream cannot deadlock.
+            // `started` was taken at admission, so `duration_ms` includes the wait for an inner permit.
+            let _permit = inner_permit(env.deps, env.ctx).await;
             dispatched.store(true, std::sync::atomic::Ordering::SeqCst);
             let Admitted { tool, arguments, rewritten_by, agent } = admitted;
             let dispatch_result = dispatch(tool, arguments, call, agent).await;
@@ -2032,6 +2052,25 @@ where
     }
 }
 
+/// D8: the permit an inner (subagent run) call holds while it executes; `None` for a turn's own call or when the turn is not live. The
+/// semaphore's `Arc` is cloned out of `LiveTurns`' std mutex before the await.
+async fn inner_permit(deps: &TurnDeps, ctx: &TurnContext) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    if !matches!(ctx.kind, TurnKind::AgentRun { .. }) {
+        return None;
+    }
+    let Some(semaphore) = deps.live_turns.inner_semaphore(&ctx.turn_id.0) else {
+        tracing::warn!(turn_id = %ctx.turn_id.0, "an inner call runs without a permit: its turn is not live");
+        return None;
+    };
+    match semaphore.acquire_owned().await {
+        Ok(permit) => Some(permit),
+        Err(_) => {
+            tracing::warn!(turn_id = %ctx.turn_id.0, "an inner call runs without a permit: the turn's inner semaphore is closed");
+            None
+        }
+    }
+}
+
 /// After dispatch: the rewrite note, then the result guard (it sees the RAW result, before `normalize_tool_content` stages any rich
 /// content). Its notices go straight to the trail at this call's position, so they survive a cancel that drops the rest of the body.
 async fn finish_call(
@@ -2043,7 +2082,7 @@ async fn finish_call(
     started: std::time::Instant,
     dispatched: anyhow::Result<DispatchResult>,
 ) -> CallDone {
-    let DispatchResult { mut result, failure } = match dispatched {
+    let DispatchResult { mut result, failure, agent_run, agent_notices } = match dispatched {
         Ok(d) => d,
         Err(error) => return CallDone::Failed { idx: call.idx, error, duration_ms: elapsed_ms(started) },
     };
@@ -2062,25 +2101,33 @@ async fn finish_call(
         source,
         tool_use_id: call.id,
         result: &result,
-        max_response_bytes: context::response_budget_bytes(env.deps.context_window_tokens, env.meta.group_size),
+        max_response_bytes: context::response_budget_bytes(env.window, env.meta.group_size),
     };
     let original_is_error = hooks::result_is_error(&result);
     let guarded = match hooks::run_tool_result_hooks(env.deps, env.ctx, &hook_call, env.guard_authz).await {
         Ok(g) => g,
         Err(error) => return CallDone::Failed { idx: call.idx, error, duration_ms: elapsed_ms(started) },
     };
-    if env.ctx.agent_run().is_some() && !guarded.notices.is_empty() {
-        // Q14: a notice from an inner result guard has no user to reach; it goes to the run's own (never delivered) trail.
-        tracing::debug!(count = guarded.notices.len(), run = ?env.ctx.agent_run(), "hook notices from a subagent run's result guard are dropped");
-    }
-    env.trail.add_notices(guarded.notices, (env.batch, u32::try_from(call.idx).unwrap_or(u32::MAX)));
+    // D7: inside a run this is the run's own trail; `run` hands its notices to its caller, which delivers them.
+    let pos = (env.batch, u32::try_from(call.idx).unwrap_or(u32::MAX));
+    env.trail.add_notices(guarded.notices, pos);
+    // D7: the run's own notices come second: on an equal position the first added wins, so the parent's notice beats the run's.
+    env.trail.add_notices(agent_notices, pos);
     let verdict = guarded.verdict;
     let withheld = matches!(verdict, hooks::ToolResultVerdict::Withheld(_));
     let outcome = metrics::outcome_label(metrics::ToolPath::Dispatched { original_is_error, withheld });
     let passed = matches!(verdict, hooks::ToolResultVerdict::Pass);
+    let result = hooks::apply_verdict(result, verdict);
+    if let Some(run) = agent_run {
+        // D4: what `admin:agent_runs` shows is what the parent model was allowed to see: the text AFTER the guard's verdict.
+        let text = agent::guarded_preview_text(&result);
+        if let Err(error) = kubeclaw_store::agent_run::set_result_preview(&env.deps.pool, run, &text).await {
+            tracing::warn!(?error, %run, "could not store the guarded preview of a foreground subagent run");
+        }
+    }
     CallDone::Ready(Executed {
         idx: call.idx,
-        result: hooks::apply_verdict(result, verdict),
+        result,
         record: metrics::ToolRecord { source: tool_source, outcome },
         passed,
         failure,
@@ -3109,7 +3156,14 @@ async fn run_turn_body(
             let member = crate::task::delivery::finish_member(inj, images_enabled, verdict, &mut state, framing);
             finished.push(FinishedMemberEntry { task_id, failure, tool, member });
         }
+        let previews: Vec<(uuid::Uuid, String)> = finished.iter_mut().filter_map(|f| f.member.agent_preview.take()).collect();
         persist_followup(deps, ctx, trail, group.as_ref(), finished).await?;
+        // D4: the follow-up committed, so these results are what the parent model now sees; the previews follow the delivery.
+        for (run, text) in previews {
+            if let Err(error) = kubeclaw_store::agent_run::set_result_preview(&deps.pool, run, &text).await {
+                tracing::warn!(?error, %run, "could not store the guarded preview of a delivered subagent run");
+            }
+        }
         seeded_rich = Some(state);
     }
 
@@ -3525,6 +3579,7 @@ async fn run_turn_body(
             meta: tools::CallMeta { group_size: tool_calls.len() },
             batch: batch_no,
             transcript: Transcript::Conversation(ctx.conversation),
+            window: deps.context_window_tokens,
         };
         let dispatched: Vec<std::sync::atomic::AtomicBool> =
             tool_calls.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
@@ -3738,6 +3793,15 @@ fn ending_outcome(ending: &Ending) -> (&'static str, Option<&'static str>) {
     }
 }
 
+/// The deepest depth a turn can have: what the stores can hold (`i32::MAX`); never wraps.
+const MAX_CHAIN_DEPTH: u32 = i32::MAX as u32;
+
+/// D1: a follow-up's depth from the largest stored depth of its delivered tasks (`None`: no row found, counts as 0): one more,
+/// saturating at `MAX_CHAIN_DEPTH`, so a stored `i32::MAX` stays at the maximum instead of wrapping to a small number.
+fn follow_up_depth(max_stored: Option<i32>) -> u32 {
+    u32::try_from(max_stored.unwrap_or(0)).unwrap_or(0).saturating_add(1).min(MAX_CHAIN_DEPTH)
+}
+
 async fn run_turn_inner(
     deps: &TurnDeps,
     ctx: TurnContext,
@@ -3765,7 +3829,22 @@ async fn run_turn_inner(
     // keyed by turn id alone, so a second run under the same id would pass it and
     // spend the first turn's budget. No LLM/tool/hook work, no tokens minted; the
     // channel still gets its terminal message, with the fixed generic error.
-    let _live = match deps.live_turns.register(&ctx.turn_id.0) {
+    // D1: a follow-up is one level deeper than the deepest task it delivers (any source, single or group); inbound and scheduled
+    // turns are 0. Computed BEFORE the turn goes live so every task or run it creates is stamped with it. A failed read refuses
+    // nothing here but counts as the deepest possible, so a chain cannot grow through a database error.
+    let depth = if injections.is_empty() {
+        0
+    } else {
+        let ids: Vec<_> = injections.iter().map(|i| i.task_id).collect();
+        match kubeclaw_store::task::max_chain_depth(&deps.pool, &ids).await {
+            Ok(max) => follow_up_depth(max),
+            Err(error) => {
+                tracing::error!(?error, turn_id = %ctx.turn_id.0, "reading the chain depth of a follow-up's tasks failed; counting it as the deepest");
+                MAX_CHAIN_DEPTH
+            }
+        }
+    };
+    let _live = match deps.live_turns.register(&ctx.turn_id.0, depth, deps.turn_control.tool_concurrency()) {
         Ok(g) => g,
         Err(_) => {
             tracing::error!(turn_id = %ctx.turn_id.0, "turn refused: its id is already live");
@@ -4280,6 +4359,8 @@ pub struct TaskInjection {
     pub raw_is_error: bool,
     /// `Some(channel instance)` for a group Job member: the turn body loads its 5a output preview (`load_output_preview`).
     pub lazy_output: Option<String>,
+    /// D4: the run a delivered `source = 'agent'` task belongs to (the task id IS the run id); `None` for every other source.
+    pub agent_run: Option<uuid::Uuid>,
 }
 
 /// A task's finished output as the follow-up turn sees it (docs/specs/2026-10-30-v2-task-progress-and-output.md 4.7).
@@ -4318,6 +4399,8 @@ pub struct FinishedMember {
     pub assistant_content: serde_json::Value,
     pub tool_content: serde_json::Value,
     pub output: Option<FlipPlan>,
+    /// D4: for an agent task, the member's text AFTER the guard's verdict (no framing header), for the run's `result_preview`.
+    pub agent_preview: Option<(uuid::Uuid, String)>,
 }
 
 /// One framed member waiting for the follow-up's single persist.
@@ -5584,6 +5667,18 @@ mod ending_outcome_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn follow_up_depth_saturates_and_never_wraps() {
+        assert_eq!(super::follow_up_depth(None), 1);
+        assert_eq!(super::follow_up_depth(Some(0)), 1);
+        assert_eq!(super::follow_up_depth(Some(3)), 4);
+        assert_eq!(super::follow_up_depth(Some(-5)), 1, "a negative (impossible: CHECK >= 0) reads as 0");
+        assert_eq!(super::follow_up_depth(Some(i32::MAX)), i32::MAX as u32, "no wrap");
+        assert_eq!(super::follow_up_depth(Some(i32::MAX - 1)), i32::MAX as u32);
+        // Still refused at the largest allowed limit (10).
+        assert!(super::follow_up_depth(Some(i32::MAX)) > 10);
+    }
+
 
     fn msg(decision: approval::Decision, operator: bool, surface: approval::Surface) -> approval::DecisionMsg {
         approval::DecisionMsg { decision, operator, surface, ack: None }
@@ -5726,10 +5821,12 @@ mod agent_recursion {
         ctxw: &'a mut LoadedContext,
         rich: &'a mut rich::TurnRichState,
         all: &'a [std::sync::atomic::AtomicBool],
+        counts: &'a agent::SharedCounts,
     ) {
         assert_send(&execute_external(env, prepared, dispatched));
-        assert_send(&agent::run(deps, inner, visible, adm, tokio::time::Instant::now()));
+        assert_send(&agent::run(deps, inner, visible, adm, tokio::time::Instant::now(), counts));
         assert_send(&drive_serial_segment(env, calls, 0..calls.len(), all, ctxw, rich, false));
+        assert_send(&drive_parallel_segment(env, calls, 0..calls.len(), 2, all, ctxw, rich, false));
     }
 
     #[test]

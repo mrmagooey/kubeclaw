@@ -1034,6 +1034,7 @@ pub async fn create_task_row(
     match create_task(
         pool,
         &NewTask {
+            chain_depth: 0,
             source: "capability",
             id: None,
             global_cap: None,
@@ -1129,6 +1130,7 @@ pub async fn create_job_row(
     match create_task(
         pool,
         &NewTask {
+            chain_depth: 0,
             source: "job",
             id: Some(id),
             global_cap: Some(1000),

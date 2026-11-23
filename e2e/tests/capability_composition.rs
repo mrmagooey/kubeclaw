@@ -1596,6 +1596,7 @@ fn the_depth_limit_is_enforced_at_the_gateway_before_the_callee_is_dialled() -> 
                 depth,
                 epoch: Some(epoch),
                 task_id: None,
+                agent_run: None,
             },
             Duration::from_secs(120),
         )

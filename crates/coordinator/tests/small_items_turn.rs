@@ -1063,6 +1063,7 @@ pub async fn serve_gateway(w: &W, f: &Fetching) -> String {
 /// A turn-mode delegation for alice acting through capability `via` on turn `turn` of conversation `conv`.
 fn turn_delegation(w: &W, via: &str, turn: &str, conv: &str) -> String {
     let claims = kubeclaw_broker::DelegationClaims {
+        agent_run: None,
         sub: w.alice.0.to_string(),
         via: format!("capability:{via}"),
         mode: kubeclaw_broker::DelegationMode::Turn,
@@ -1115,7 +1116,7 @@ async fn an_on_attachment_hook_fetches_its_large_and_its_inline_item_mid_call_an
     assert_eq!(allow_reasons(&w).await, ["message_id=pending", "message_id=pending"]);
     // the turn ended: the registry is empty, and the BOUND row serves the handle now (a fresh live turn's token)
     assert_eq!(w.deps.pending_attachments.len(), 0);
-    let _live = w.deps.live_turns.register("t-after").unwrap();
+    let _live = w.deps.live_turns.register("t-after", 0, 4).unwrap();
     let (status, len) = fetch_status(fetching.gateway.get().unwrap(), &got[0].handle, turn_delegation(&w, "ex", "t-after", "c1")).await;
     assert_eq!((status, len), (200, large.len()));
     let reasons = allow_reasons(&w).await;
@@ -1161,7 +1162,7 @@ async fn a_refused_turn_leaves_no_registry_entry_no_history_row_and_the_handle_i
     assert_eq!(w.deps.pending_attachments.len(), 0, "no registry entry");
     assert!(rows(&w, "user").await.is_empty(), "no history row");
     // a fresh live turn in the same conversation can no longer fetch it: not pending, never bound
-    let _live = w.deps.live_turns.register("t-2").unwrap();
+    let _live = w.deps.live_turns.register("t-2", 0, 4).unwrap();
     let handle = kubeclaw_store::attachment_handle::handle_for(&img.sha256);
     assert_eq!(fetch_status(fetching.gateway.get().unwrap(), &handle, turn_delegation(&w, "ex", "t-2", "c1")).await.0, 404);
 }

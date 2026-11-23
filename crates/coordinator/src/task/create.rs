@@ -153,6 +153,7 @@ async fn run(
     let outcome = task::create_task(
         &deps.pool,
         &NewTask {
+            chain_depth: deps.live_turns.chain_depth(&ctx.turn_id.0),
             source: "capability",
             id: None,
             global_cap: None,

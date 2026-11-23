@@ -119,6 +119,7 @@ async fn grant(w: &World, channel: &str) {
 async fn finished(w: &World, channel: &str, ext: &str, text: &str, is_error: bool) -> TaskId {
     let conv = load_or_create_conversation(&w.pool, channel, "conv-1").await.unwrap();
     let id = match task::create_task(&w.pool, &NewTask {
+        chain_depth: 0,
         source: "capability", id: None, global_cap: None, capability: "scanner", external_id: ext, principal: w.alice,
         channel_instance: channel, conversation_ref: "conv-1", conversation_id: conv.0, origin_turn_id: "t1",
         description: "scan example.org", deadline_seconds: 3600, refuse: None, origin_tool: Some("start_scan"),
@@ -495,6 +496,7 @@ async fn a_row_whose_task_is_not_terminal_gives_up_defensively() {
     grant(&w, "chan").await;
     let conv = load_or_create_conversation(&w.pool, "chan", "conv-1").await.unwrap();
     let running = match task::create_task(&w.pool, &NewTask {
+        chain_depth: 0,
         source: "capability", id: None, global_cap: None, capability: "scanner", external_id: "run-1", principal: w.alice,
         channel_instance: "chan", conversation_ref: "conv-1", conversation_id: conv.0, origin_turn_id: "t1",
         description: "d", deadline_seconds: 3600, refuse: None, origin_tool: None,
@@ -781,6 +783,7 @@ async fn a_job_completed_by_its_output_sends_the_replacement_text_to_an_include_
     let id = Uuid::new_v4();
     let ext = task::job_external_id(id);
     let CreateOutcome::Created(row) = task::create_task(&w.pool, &NewTask {
+        chain_depth: 0,
         source: "job", id: Some(id), global_cap: Some(1000), capability: "slow", external_id: &ext, principal: w.alice,
         channel_instance: "chan", conversation_ref: "conv-1", conversation_id: conv.0, origin_turn_id: "t1",
         description: "background tool slow", deadline_seconds: 3600, refuse: None, origin_tool: None,

@@ -298,15 +298,20 @@ pub async fn write_gateway_refusal(
     via: &str,
     resource: &str,
     reason: &str,
+    agent_run: Option<Uuid>,
 ) -> anyhow::Result<()> {
-    insert_audit(
+    insert_audit_full(
         pool,
-        principal,
-        "invoke",
-        resource,
-        "deny",
-        reason,
-        Some(via),
+        &AuditInsert {
+            principal,
+            verb: "invoke",
+            resource,
+            verdict: "deny",
+            reason,
+            via: Some(via),
+            rationale: None,
+            agent_run,
+        },
     )
     .await
 }
@@ -321,8 +326,9 @@ pub async fn insert_approval_audit(
     turn_id: Option<&str>,
     via: &str,
     rationale: Option<&str>,
+    agent_run: Option<Uuid>,
 ) -> anyhow::Result<()> {
-    insert_approval_audit_in(pool, principal, qualified_tool, reason, turn_id, via, rationale).await
+    insert_approval_audit_in(pool, principal, qualified_tool, reason, turn_id, via, rationale, agent_run).await
 }
 
 /// `insert_approval_audit` on a caller-chosen executor, so a resolution can write it in the same transaction as the
@@ -335,6 +341,7 @@ pub async fn insert_approval_audit_in(
     turn_id: Option<&str>,
     via: &str,
     rationale: Option<&str>,
+    agent_run: Option<Uuid>,
 ) -> anyhow::Result<()> {
     let verdict = if reason == "approved" {
         "allow"
@@ -342,8 +349,8 @@ pub async fn insert_approval_audit_in(
         "deny"
     };
     sqlx::query(
-        "INSERT INTO authz_audit (principal, resource, verb, verdict, reason, turn_id, via, rationale, created_at) \
-         VALUES ($1, $2, 'invoke', $3, $4, $5, $6, $7, now())",
+        "INSERT INTO authz_audit (principal, resource, verb, verdict, reason, turn_id, via, rationale, agent_run_id, created_at) \
+         VALUES ($1, $2, 'invoke', $3, $4, $5, $6, $7, $8, now())",
     )
     .bind(principal)
     .bind(format!("approval:{qualified_tool}"))
@@ -352,6 +359,7 @@ pub async fn insert_approval_audit_in(
     .bind(turn_id)
     .bind(via)
     .bind(rationale)
+    .bind(agent_run)
     .execute(exec)
     .await?;
     Ok(())

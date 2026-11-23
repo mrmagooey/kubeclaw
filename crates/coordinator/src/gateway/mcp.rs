@@ -7,7 +7,7 @@
 use super::error::Reason;
 use super::wire::{has_duplicate_key_in_request_or_params, read_capped_body};
 use super::{
-    admit_session, admit_target, authenticate, extract_token, refuse, GatewayState, Target,
+    admit_session, admit_target, authenticate, extract_token, refuse, run_of, GatewayState, Target,
 };
 use crate::capability::health::Source;
 use crate::capability::mcp::LIST_TOOLS_DEADLINE;
@@ -98,6 +98,7 @@ fn mint_child(
         .map_err(|_| anyhow::anyhow!("parent token has already expired"))?;
     state.keyring.mint_delegation(
         &DelegationClaims {
+            agent_run: claims.agent_run.clone(),
             sub: claims.sub.clone(),
             via: format!("capability:{callee}"),
             mode: claims.mode,
@@ -245,6 +246,7 @@ async fn live_uses(
     principal: PrincipalId,
     via: &str,
     audit_resource: &str,
+    agent_run: Option<uuid::Uuid>,
 ) -> Result<registry::Uses, Reason> {
     let found = match via.split_once(':') {
         Some(("tool", name)) => registry::get_tool(&state.pool, name)
@@ -261,7 +263,7 @@ async fn live_uses(
     })?;
     match found {
         Some(u) => Ok(u),
-        None => Err(refuse(state, principal, via, audit_resource, Reason::ViaUnknown).await),
+        None => Err(refuse(state, principal, via, audit_resource, Reason::ViaUnknown, agent_run).await),
     }
 }
 
@@ -337,7 +339,7 @@ async fn tools_list(
     id: Value,
 ) -> Result<Response, Reason> {
     let (principal, channel) = admit_session(state, &claims, "mcp:tools/list", false).await?;
-    let uses = live_uses(state, principal, &claims.via, "mcp:tools/list").await?;
+    let uses = live_uses(state, principal, &claims.via, "mcp:tools/list", run_of(&claims)).await?;
     // qualified name -> every tool that produced it (collisions are detected over the full set).
     let mut producers: BTreeMap<String, Vec<McpTool>> = BTreeMap::new();
     // Decisions (DB, audited) run in order; the callee dials then run concurrently,
@@ -490,7 +492,7 @@ async fn run_mcp_guards(
         audit_id,
         audit_via,
         call_turn_id: claims.turn_id.as_deref(),
-        agent_run: None,
+        agent_run: run_of(claims),
         skip_capability: skip_capability.as_deref(),
         granted_delegation: &granted,
         turn: None,
@@ -516,12 +518,13 @@ async fn verify_pinned_tool(
     cap: &registry::CapabilityManifest,
     raw: &str,
 ) -> Result<(), Reason> {
+    let run = run_of(claims);
     let resource = format!("capability:{capability}");
     let target = match state.capabilities.target_for(&cap.endpoint, cap.upstream.as_ref()) {
         Ok(t) => t,
         Err(e) => {
             tracing::warn!(error = ?e, capability = ?capability, "gateway tools/call: the transport could not be resolved for the pin check");
-            return Err(refuse(state, principal, &claims.via, &resource, Reason::ToolPinUnverified).await);
+            return Err(refuse(state, principal, &claims.via, &resource, Reason::ToolPinUnverified, run).await);
         }
     };
     // An upstream callee is sent no identity token (as in `tools/list`).
@@ -530,18 +533,18 @@ async fn verify_pinned_tool(
         Ok(Ok(report)) => report.tools,
         Ok(Err(e)) => {
             tracing::warn!(error = ?e, capability = ?capability, tool = %raw, "gateway tools/call: the pin-check listing failed");
-            return Err(refuse(state, principal, &claims.via, &resource, Reason::ToolPinUnverified).await);
+            return Err(refuse(state, principal, &claims.via, &resource, Reason::ToolPinUnverified, run).await);
         }
         Err(_) => {
             tracing::warn!(capability = ?capability, tool = %raw, "gateway tools/call: the pin-check listing timed out");
-            return Err(refuse(state, principal, &claims.via, &resource, Reason::ToolPinUnverified).await);
+            return Err(refuse(state, principal, &claims.via, &resource, Reason::ToolPinUnverified, run).await);
         }
     };
     let admitted = admit_capability_tools(capability, cap.tools.as_ref(), tools);
     if admitted.kept.iter().any(|(_, t)| t.name == raw) {
         Ok(())
     } else {
-        Err(refuse(state, principal, &claims.via, &resource, Reason::ToolPinUnverified).await)
+        Err(refuse(state, principal, &claims.via, &resource, Reason::ToolPinUnverified, run).await)
     }
 }
 
@@ -553,6 +556,7 @@ async fn tools_call(
 ) -> Result<Response, Reason> {
     // Steps 4-5; the callee's token will be depth + 1, so depth must be < max_depth.
     let (principal, channel) = admit_session(state, &claims, "mcp:tools/call", true).await?;
+    let run = run_of(&claims);
     // Never wrap a u8: an overflow is a depth refusal, before anything is minted or dialled.
     let Some(child_depth) = claims.depth.checked_add(1) else {
         return Err(refuse(
@@ -561,10 +565,11 @@ async fn tools_call(
             &claims.via,
             "mcp:tools/call",
             Reason::DepthExceeded,
+            run,
         )
         .await);
     };
-    let uses = live_uses(state, principal, &claims.via, "mcp:tools/call").await?;
+    let uses = live_uses(state, principal, &claims.via, "mcp:tools/call", run).await?;
     let name = req
         .params
         .get("name")
@@ -602,6 +607,7 @@ async fn tools_call(
                     &claims.via,
                     &format!("capability:{other}"),
                     Reason::NotDeclared,
+                    run,
                 )
                 .await
             }
@@ -616,6 +622,7 @@ async fn tools_call(
             &claims.via,
             &resource,
             Reason::HookNotCallable,
+            run,
         )
         .await);
     }
@@ -632,6 +639,7 @@ async fn tools_call(
             &claims.via,
             &resource,
             Reason::TargetUnknown,
+            run,
         )
         .await);
     };
@@ -639,7 +647,7 @@ async fn tools_call(
     // the quota and any dial. Exact, case-sensitive match on the raw tool name.
     if let Some(allow) = cap.tools.as_ref().and_then(|p| p.allow.as_ref()) {
         if !allow.iter().any(|a| a == raw) {
-            return Err(refuse(state, principal, &claims.via, &resource, Reason::ToolNotAllowed).await);
+            return Err(refuse(state, principal, &claims.via, &resource, Reason::ToolNotAllowed, run).await);
         }
     }
     // A gated tool is refused inside admit_target_gated, after the policy authorize and before any quota.
@@ -697,6 +705,7 @@ async fn tools_call(
                     &claims.via,
                     // D15: a gateway call has no model, so no rationale.
                     None,
+                    run,
                 )
                 .await
                 {
@@ -720,7 +729,7 @@ async fn tools_call(
     if upstream {
         match kubeclaw_store::task::principal_is_active(&state.pool, principal).await {
             Ok(true) => {}
-            Ok(false) => return Err(refuse(state, principal, &claims.via, &resource, Reason::PrincipalDisabled).await),
+            Ok(false) => return Err(refuse(state, principal, &claims.via, &resource, Reason::PrincipalDisabled, run).await),
             Err(e) => {
                 tracing::error!(error = ?e, capability = ?y, "reading the principal state failed (fail closed)");
                 return Err(Reason::Internal);
@@ -740,7 +749,7 @@ async fn tools_call(
             Err(e) => {
                 let reason = mint_failure_reason(&e);
                 if reason == Reason::PrincipalDisabled {
-                    return Err(refuse(state, principal, &claims.via, &resource, reason).await);
+                    return Err(refuse(state, principal, &claims.via, &resource, reason, run).await);
                 }
                 tracing::error!(error = %e, capability = ?y, "minting the callee identity failed (fail closed)");
                 return Err(reason);
@@ -873,6 +882,7 @@ mod tests {
 
     fn parent_claims() -> DelegationClaims {
         DelegationClaims {
+            agent_run: None,
             sub: uuid::Uuid::new_v4().to_string(),
             via: "capability:a".into(),
             mode: DelegationMode::Service,
@@ -948,6 +958,7 @@ mod tests {
 
     fn turn_claims(p: uuid::Uuid, channel: Option<&str>) -> DelegationClaims {
         DelegationClaims {
+            agent_run: None,
             sub: p.to_string(),
             via: "capability:a".into(),
             mode: DelegationMode::Turn,
@@ -985,6 +996,7 @@ mod tests {
     #[test]
     fn gateway_guard_ids_name_the_audit_row_and_the_callers_own_guard() {
         let turn = DelegationClaims {
+            agent_run: None,
             sub: "s".into(),
             via: "capability:summarise".into(),
             mode: DelegationMode::Turn,

@@ -20,6 +20,7 @@ pub(crate) fn turn_delegation(
     keyring
         .mint_delegation(
             &DelegationClaims {
+                agent_run: ctx.agent_run().map(|u| u.to_string()),
                 sub: ctx.principal.0.to_string(),
                 via,
                 mode: DelegationMode::Turn,
@@ -56,6 +57,7 @@ pub(crate) fn job_task_delegation(
     keyring
         .mint_delegation(
             &DelegationClaims {
+                agent_run: None,
                 sub: ctx.principal.0.to_string(),
                 via: format!("tool:{tool}"),
                 mode: DelegationMode::Task,
@@ -95,6 +97,7 @@ pub(crate) async fn service_delegation(
     keyring
         .mint_delegation(
             &DelegationClaims {
+                agent_run: None,
                 sub: id.to_string(),
                 via: format!("capability:{capability}"),
                 mode: DelegationMode::Service,
@@ -185,6 +188,21 @@ mod tests {
             assert_eq!(c.conversation_ref.as_deref(), Some("conv-1"));
             assert_eq!((c.depth, c.epoch), (1, None));
         }
+    }
+
+    #[test]
+    fn a_run_context_mints_the_run_claim_and_a_parent_turn_does_not() {
+        let ring = KeyRing::generate("k1");
+        let uses = Uses { llm: true, ..Default::default() };
+        let mint = |ctx: &TurnContext| {
+            let tok = turn_delegation(&ring, ctx, "capability:x".into(), &uses, Duration::from_secs(35)).unwrap().unwrap();
+            ring.verify_delegation(&tok).unwrap().agent_run
+        };
+        let run = uuid::Uuid::new_v4();
+        let mut inner = ctx();
+        inner.kind = crate::turn::TurnKind::AgentRun { run };
+        assert_eq!(mint(&inner), Some(run.to_string()));
+        assert_eq!(mint(&ctx()), None, "the parent turn's token carries no run");
     }
 
     #[test]

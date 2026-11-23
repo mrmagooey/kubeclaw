@@ -384,6 +384,7 @@ async fn audit_authz_exposes_via_through_the_route_null_for_plain_rows() {
         "tool:echo",
         "llm:messages",
         "not_declared",
+        None,
     )
     .await
     .unwrap();

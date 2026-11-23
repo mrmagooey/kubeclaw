@@ -119,6 +119,8 @@ A PUT whose tool item matches no registered tool or capability prefix warns.
 
 ### 4.3 The run loop (`turn::agent`)
 
+Q12 (serial inner segments) is reversed by docs/specs/2026-11-23-v2-subagent-hardening.md D8.
+
 ```
 admit → insert agent_run (foreground: running; background: pending, then the agent pass claims it) → snapshot profile → effective tools (Q6) → fresh TurnApprovals/GuardAuthz/TurnTrail/TurnRichState
 loop i in 0..max_iterations:
@@ -128,7 +130,7 @@ loop i in 0..max_iterations:
     collect text + tool calls (rationale stripped); output truncation → drop calls, append OUTPUT_LIMIT_MARKER
     append assistant row to Transcript
     no tool calls → end completed
-    drive_serial_segment over all calls with CallEnv{transcript: Memory, ctx: inner ctx, images_enabled: false}
+    partition with the normal eligibility; drive_parallel_segment / drive_serial_segment per segment (hardening D8), with CallEnv{transcript: Memory, ctx: inner ctx, images_enabled: false}
     batch failure Err → end failed (synthetic results already appended by end_batch_on_failure)
 after the loop → final report call, end max_iterations
 ```

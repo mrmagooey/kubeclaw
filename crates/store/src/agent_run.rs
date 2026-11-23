@@ -73,6 +73,8 @@ pub struct NewRun {
     pub effective_tools: Value,
     pub model: Option<String>,
     pub task_text: String,
+    /// The chain depth of the turn that started the run (docs/specs/2026-11-23-v2-subagent-hardening.md D1).
+    pub chain_depth: u32,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -110,6 +112,8 @@ pub struct RunRow {
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub ended_at: Option<DateTime<Utc>>,
+    /// The chain depth of the turn that started the run (D1); a background run registers its live turn with it.
+    pub chain_depth: i32,
 }
 
 impl RunRow {
@@ -128,7 +132,7 @@ pub struct RunFilter {
 
 const COLUMNS: &str = "id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
      parent_turn_id, parent_tool_use_id, task_id, status, profile_snapshot, effective_tools, model, task_text, \
-     iterations, tool_calls, model_calls, input_tokens, output_tokens, result_preview, created_at, started_at, ended_at";
+     iterations, tool_calls, model_calls, input_tokens, output_tokens, result_preview, created_at, started_at, ended_at, chain_depth";
 
 /// Inserts the run and returns its id. A `Running` row gets `started_at = now()`; a `Pending` one gets it from
 /// `claim_pending`.
@@ -146,9 +150,9 @@ pub async fn insert(pool: &PgPool, r: &NewRun) -> anyhow::Result<Uuid> {
     sqlx::query(
         "INSERT INTO agent_run (id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
             parent_turn_id, parent_tool_use_id, task_id, status, profile_snapshot, effective_tools, model, task_text, \
-            started_at) \
+            started_at, chain_depth) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
-                 CASE WHEN $11 = 'running' THEN now() END)",
+                 CASE WHEN $11 = 'running' THEN now() END, $16::int)",
     )
     .bind(id)
     .bind(&r.profile)
@@ -165,6 +169,7 @@ pub async fn insert(pool: &PgPool, r: &NewRun) -> anyhow::Result<Uuid> {
     .bind(&r.effective_tools)
     .bind(&r.model)
     .bind(&r.task_text)
+    .bind(i32::try_from(r.chain_depth).unwrap_or(i32::MAX))
     .execute(pool)
     .await?;
     Ok(id)
@@ -188,7 +193,10 @@ pub async fn claim_pending(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<RunR
 }
 
 /// Ends the run, only from `pending` or `running`. `status` must be terminal. `result_preview` is cut to
-/// [`RESULT_PREVIEW_CHARS`] characters. Returns whether this call moved the row.
+/// [`RESULT_PREVIEW_CHARS`] characters. It holds a FIXED core text only (D4): a model-derived ending passes `""` and the guarded text is
+/// written later by [`set_result_preview`]. An empty `result_preview` KEEPS what the row holds: a background run's follow-up can deliver
+/// (and store its guarded preview) before this finish lands, and finishing must not blank it. A fixed text still overwrites.
+/// Returns whether this call moved the row.
 pub async fn finish(
     pool: &PgPool,
     id: Uuid,
@@ -200,7 +208,7 @@ pub async fn finish(
     let preview: String = result_preview.chars().take(RESULT_PREVIEW_CHARS).filter(|c| *c != '\0').collect();
     Ok(sqlx::query(
         "UPDATE agent_run SET status = $2, iterations = $3, tool_calls = $4, model_calls = $5, input_tokens = $6, \
-            output_tokens = $7, result_preview = $8, ended_at = now() \
+            output_tokens = $7, result_preview = CASE WHEN $8 = '' THEN result_preview ELSE $8 END, ended_at = now() \
          WHERE id = $1 AND status IN ('pending', 'running')",
     )
     .bind(id)
@@ -217,6 +225,34 @@ pub async fn finish(
         > 0)
 }
 
+/// D4: stores the GUARDED result text of a finished run (what the parent model was allowed to see), cut to [`RESULT_PREVIEW_CHARS`]
+/// characters on a character boundary. A foreground run is touched only once it has ended, so a live row never shows it. A background
+/// run is written whatever its status: its task completes before its row is finished, so the follow-up can deliver in that gap, and
+/// `finish` keeps the preview then. Erasure deletes rows (no marker), so nothing else needs protecting. Returns whether a row moved.
+pub async fn set_result_preview(pool: &PgPool, id: Uuid, text: &str) -> anyhow::Result<bool> {
+    let preview: String = text.chars().take(RESULT_PREVIEW_CHARS).filter(|c| *c != '\0').collect();
+    Ok(sqlx::query("UPDATE agent_run SET result_preview = $2 WHERE id = $1 AND (mode = 'background' OR status NOT IN ('pending', 'running'))")
+        .bind(id)
+        .bind(preview)
+        .execute(pool)
+        .await?
+        .rows_affected()
+        > 0)
+}
+
+/// D4: a foreground run is admitted with an empty `task_text`; once its `on_tool_call` guards passed and the run starts, the task is
+/// stored here (guards cannot rewrite agent arguments, so a refused call never stores one). Only a `running` row is touched.
+pub async fn set_task_text(pool: &PgPool, id: Uuid, text: &str) -> anyhow::Result<bool> {
+    let text: String = text.chars().filter(|c| *c != '\0').collect();
+    Ok(sqlx::query("UPDATE agent_run SET task_text = $2 WHERE id = $1 AND status = 'running'")
+        .bind(id)
+        .bind(text)
+        .execute(pool)
+        .await?
+        .rows_affected()
+        > 0)
+}
+
 /// R3 and the Task-2 deferred note 8: a `pending` run whose task is no longer running (cancelled, timed out, or erased) can never be
 /// claimed. It ends `timed_out` when its task did, else `cancelled`. Returns the rows moved. The agent pass calls it before every claim.
 pub async fn finish_pending_of_ended_tasks(pool: &PgPool) -> anyhow::Result<Vec<RunRow>> {
@@ -227,7 +263,7 @@ pub async fn finish_pending_of_ended_tasks(pool: &PgPool) -> anyhow::Result<Vec<
          WHERE r.id = a.id AND r.status = 'pending' AND (t.id IS NULL OR t.status <> 'running') \
          RETURNING r.id, r.profile, r.mode, r.principal, r.conversation_id, r.channel_instance_id, r.conversation_ref, \
             r.parent_turn_id, r.parent_tool_use_id, r.task_id, r.status, r.profile_snapshot, r.effective_tools, r.model, r.task_text, \
-            r.iterations, r.tool_calls, r.model_calls, r.input_tokens, r.output_tokens, r.result_preview, r.created_at, r.started_at, r.ended_at",
+            r.iterations, r.tool_calls, r.model_calls, r.input_tokens, r.output_tokens, r.result_preview, r.created_at, r.started_at, r.ended_at, r.chain_depth",
     )
     .fetch_all(pool)
     .await?)

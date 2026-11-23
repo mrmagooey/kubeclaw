@@ -650,6 +650,7 @@ pub(crate) async fn refuse(
     via: &str,
     resource: &str,
     reason: Reason,
+    agent_run: Option<uuid::Uuid>,
 ) -> Reason {
     match kubeclaw_store::audit::write_gateway_refusal(
         &state.pool,
@@ -657,6 +658,7 @@ pub(crate) async fn refuse(
         via,
         resource,
         reason.code(),
+        agent_run,
     )
     .await
     {
@@ -666,6 +668,15 @@ pub(crate) async fn refuse(
             Reason::Internal
         }
     }
+}
+
+/// The subagent run a verified Turn-mode delegation was minted inside (lineage only). Any other mode yields `None`: the claim
+/// is shape-guarded to Turn mode, and this keeps Service/Task audit rows free of a run id regardless.
+pub(crate) fn run_of(claims: &DelegationClaims) -> Option<uuid::Uuid> {
+    if claims.mode != DelegationMode::Turn {
+        return None;
+    }
+    claims.agent_run.as_deref().and_then(|r| uuid::Uuid::parse_str(r).ok())
 }
 
 /// The task id of a verified task-mode token (`admit_session` has already refused a malformed one).
@@ -730,6 +741,7 @@ pub(crate) async fn admit_session(
             &via,
             audit_resource,
             Reason::DepthExceeded,
+            run_of(claims),
         )
         .await);
     }
@@ -740,7 +752,7 @@ pub(crate) async fn admit_session(
             let turn_id = claims.turn_id.as_deref().unwrap_or_default();
             if !state.live_turns.is_live(turn_id) {
                 return Err(
-                    refuse(state, principal, &via, audit_resource, Reason::TurnEnded).await,
+                    refuse(state, principal, &via, audit_resource, Reason::TurnEnded, run_of(claims)).await,
                 );
             }
         }
@@ -753,17 +765,17 @@ pub(crate) async fn admit_session(
                 .map_err(internal("gateway task mode check failed"))?;
             let Some(task) = live else {
                 return Err(
-                    refuse(state, principal, &via, audit_resource, Reason::TaskEnded).await,
+                    refuse(state, principal, &via, audit_resource, Reason::TaskEnded, run_of(claims)).await,
                 );
             };
             // Defence in depth: the signed claims must agree with the row (see `task_claims_consistent`).
             if !task_claims_consistent(&task, principal, claims) {
-                return Err(refuse(state, principal, &via, audit_resource, Reason::BadToken).await);
+                return Err(refuse(state, principal, &via, audit_resource, Reason::BadToken, run_of(claims)).await);
             }
             if task.source == "agent" {
                 // A subagent run has no service principal and no task delegation: task-mode tokens are NEVER minted for it (its run uses
                 // turn mode through its own registered turn id, spec Q8, Q22 and N7). A token that claims one is forged or stale.
-                return Err(refuse(state, principal, &via, audit_resource, Reason::BadToken).await);
+                return Err(refuse(state, principal, &via, audit_resource, Reason::BadToken, run_of(claims)).await);
             }
             if task.source == "job" {
                 // G5c: a job task has no service principal and no epoch; the authority is the row (checked above),
@@ -779,6 +791,7 @@ pub(crate) async fn admit_session(
                         &via,
                         audit_resource,
                         Reason::PrincipalDisabled,
+                        run_of(claims),
                     )
                     .await);
                 }
@@ -800,6 +813,7 @@ pub(crate) async fn admit_session(
                                 &via,
                                 audit_resource,
                                 Reason::TokenRevoked,
+                                run_of(claims),
                             )
                             .await);
                         }
@@ -811,6 +825,7 @@ pub(crate) async fn admit_session(
                             &via,
                             audit_resource,
                             Reason::PrincipalDisabled,
+                            run_of(claims),
                         )
                         .await)
                     }
@@ -826,12 +841,12 @@ pub(crate) async fn admit_session(
                     .map_err(|e| internal("gateway mode check failed")(e.into()))?;
             let Some((kind, status, token_epoch)) = row else {
                 return Err(
-                    refuse(state, principal, &via, audit_resource, Reason::WrongKind).await,
+                    refuse(state, principal, &via, audit_resource, Reason::WrongKind, run_of(claims)).await,
                 );
             };
             if kind != "service" {
                 return Err(
-                    refuse(state, principal, &via, audit_resource, Reason::WrongKind).await,
+                    refuse(state, principal, &via, audit_resource, Reason::WrongKind, run_of(claims)).await,
                 );
             }
             if status != "active" {
@@ -841,12 +856,13 @@ pub(crate) async fn admit_session(
                     &via,
                     audit_resource,
                     Reason::PrincipalDisabled,
+                    run_of(claims),
                 )
                 .await);
             }
             if claims.epoch.unwrap_or(-1) < token_epoch {
                 return Err(
-                    refuse(state, principal, &via, audit_resource, Reason::TokenRevoked).await,
+                    refuse(state, principal, &via, audit_resource, Reason::TokenRevoked, run_of(claims)).await,
                 );
             }
         }
@@ -898,7 +914,7 @@ pub(crate) async fn admit_target_gated(
     // Step 6: the declared check, against the LIVE manifest of `via` (no snapshot in the token).
     let uses = live_uses(state, &via).await.map_err(internal("gateway manifest read failed"))?;
     let Some(uses) = uses else {
-        return Err(refuse(state, principal, &via, &resource, Reason::ViaUnknown).await);
+        return Err(refuse(state, principal, &via, &resource, Reason::ViaUnknown, run_of(claims)).await);
     };
     let declared = match target {
         Target::Llm => uses.llm,
@@ -907,7 +923,7 @@ pub(crate) async fn admit_target_gated(
         Target::Capability(y) => uses.capabilities.iter().any(|c| c == y),
     };
     if !declared {
-        return Err(refuse(state, principal, &via, &resource, Reason::NotDeclared).await);
+        return Err(refuse(state, principal, &via, &resource, Reason::NotDeclared, run_of(claims)).await);
     }
 
     // A declared capability that has since been deleted (spec §4.2, C5).
@@ -916,7 +932,7 @@ pub(crate) async fn admit_target_gated(
             .await
             .map_err(internal("gateway target lookup failed"))?;
         if known.is_none() {
-            return Err(refuse(state, principal, &via, &resource, Reason::TargetUnknown).await);
+            return Err(refuse(state, principal, &via, &resource, Reason::TargetUnknown, run_of(claims)).await);
         }
     }
 
@@ -930,7 +946,7 @@ pub(crate) async fn admit_target_gated(
             channel: channel.clone(),
             via: Some(via.clone()),
             rationale: None,
-            agent_run: None,
+            agent_run: run_of(claims),
         })
         .await
         .map_err(internal("gateway authorize failed"))?;
@@ -949,6 +965,7 @@ pub(crate) async fn admit_target_gated(
             &via,
             // D15: a gateway call has no model, so no rationale.
             None,
+            run_of(claims),
         )
         .await
         {
@@ -1649,6 +1666,7 @@ mod pipeline_unit_tests {
         .await
         .unwrap();
         let claims = DelegationClaims {
+            agent_run: None,
             sub: user.to_string(),
             via: "capability:a".into(),
             mode: DelegationMode::Service,
@@ -1699,6 +1717,7 @@ mod task_admission_tests {
 
     fn claims(sub: PrincipalId, via: &str, depth: u8, channel: &str) -> DelegationClaims {
         DelegationClaims {
+            agent_run: None,
             sub: sub.0.to_string(),
             via: via.into(),
             mode: DelegationMode::Task,

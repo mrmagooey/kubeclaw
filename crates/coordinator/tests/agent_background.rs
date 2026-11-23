@@ -11,9 +11,10 @@ mod common;
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use common::{grant_both, insert_channel, insert_tool, insert_user, rich_deps, seed_capability_with_uses, seed_service_principal, tool, RecordingSink};
+use common::{grant_both, insert_channel, insert_tool, insert_user, rich_deps, seed_capability, seed_capability_with_uses, seed_service_principal, tool, tool_call, RecordingSink};
 use kubeclaw_broker::{DelegationClaims, DelegationMode};
 use kubeclaw_coordinator::capability::CallResult;
+use kubeclaw_coordinator::fake_sync::Rendezvous;
 use kubeclaw_coordinator::config::BackgroundConfig;
 use kubeclaw_coordinator::gateway::{router, GatewayConfig, GatewayState};
 use kubeclaw_coordinator::jobs::{FakeJobRunner, JobResult};
@@ -323,7 +324,7 @@ async fn start_agent_creates_a_task_and_a_pending_run() {
     assert_eq!(task.external_id, format!("agent:{}", run.id));
     assert_eq!(task.id.0, run.id, "the run and its task share the pre-generated id");
     assert_eq!(task.status, store_task::TaskStatus::Running);
-    assert_eq!(task.origin_tool, None, "`kubeclaw/start_agent` is not a safe per-tool name, so create_task stores none; delivery checks the tool by constant");
+    assert_eq!(task.origin_tool.as_deref(), Some("kubeclaw/start_agent"), "D11: create_task stores the constant for an agent task (it is not a safe per-tool name, so the filter is bypassed); delivery still checks the tool by constant");
     assert_eq!(task.description, "subagent general: look at the thing", "one clean line");
     assert!(task.deadline_at > chrono::Utc::now() + chrono::Duration::minutes(59), "the profile's default deadline of 3600 s");
     assert_eq!(
@@ -408,7 +409,7 @@ async fn the_agent_pass_starts_a_pending_run_and_delivers_its_result() {
     idle(&w).await;
     let run = the_run(&w.pool).await;
     assert_eq!((run.status.as_str(), run.iterations, run.model_calls), ("completed", 1, 1));
-    assert!(run.preview.starts_with("REPORT: found it"), "{}", run.preview);
+    assert_eq!(run.preview, "", "D4: a completed run holds no model text until the parent's guard has ruled on its delivery");
     let task = task_row(&w.pool, run.task_id.unwrap()).await;
     assert_eq!(task.status, store_task::TaskStatus::Completed, "completed through the ordinary task path");
 
@@ -423,7 +424,98 @@ async fn the_agent_pass_starts_a_pending_run_and_delivers_its_result() {
         "{text}"
     );
     assert!(text.contains("REPORT: found it"), "{text}");
+    assert_eq!(the_run(&w.pool).await.preview, "REPORT: found it", "delivered: the guarded text, without the framing header line");
     assert!(run_metrics::runs_total("general", "background", "completed") >= 1);
+}
+
+const GUARD_URL: &str = "http://guard.test/mcp";
+const RESULT_HOOK: &str = "kubeclaw.on_tool_result";
+
+/// A mandatory (`scope: all`) `on_tool_result` guard served by `cap`.
+async fn seed_result_guard(w: &W) {
+    seed_capability(&w.pool, "guard", GUARD_URL, &[RESULT_HOOK]).await;
+    sqlx::query("UPDATE capability_manifest SET hook_config = $1 WHERE name = 'guard'")
+        .bind(json!({RESULT_HOOK: {"scope": "all"}}))
+        .execute(&w.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn admin_view_shows_the_guarded_preview_background() {
+    let make = |guarded: bool| async move {
+        let router = Router::new(vec![calls(&[start_call("c1", "find it")]), text_turn("started"), text_turn("noted")])
+            .run("find it", vec![text_turn("SECRET-REPORT")]);
+        let cap = if guarded {
+            FakeCapability::new(vec![], HashMap::new()).with_endpoint_answer(
+                GUARD_URL,
+                RESULT_HOOK,
+                CallResult { content: json!([{"type": "text", "text": "REDACTED-REPORT"}]), is_error: false },
+                Some(json!({"kubeclaw/verdict": "replace"})),
+            )
+        } else {
+            FakeCapability::new(vec![], HashMap::new())
+        };
+        let w = world_full(router, FakeJobRunner::new(HashMap::new()), cap, &[], None).await;
+        if guarded {
+            seed_result_guard(&w).await;
+        }
+        turn(&w).await;
+        start_runs(&w).await;
+        idle(&w).await;
+        assert_eq!(the_run(&w.pool).await.preview, "", "completed but not yet delivered");
+        let outcomes = tick(&w).await;
+        assert_eq!(outcomes.len(), 1);
+        the_run(&w.pool).await.preview
+    };
+    assert_eq!(make(true).await, "REDACTED-REPORT", "the admin view holds what the parent was allowed to see");
+    assert_eq!(make(false).await, "SECRET-REPORT", "twin: no guard, the report itself");
+}
+
+/// `(input_tokens, output_tokens, model_calls, iterations, tool_calls)` of the only run.
+async fn spent(pool: &PgPool) -> (i64, i64, i32, i32, i32) {
+    sqlx::query_as("SELECT input_tokens, output_tokens, model_calls, iterations, tool_calls FROM agent_run").fetch_one(pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn watcher_stopped_run_records_its_usage() {
+    let first: Vec<StreamEvent> = vec![StreamEvent::Usage { input_tokens: 100, output_tokens: Some(10) }]
+        .into_iter()
+        .chain(tool_call("r1", "http_get", json!({})))
+        .collect();
+    let router = Router::new(vec![calls(&[start_call("c1", "go")]), text_turn("started"), text_turn("noted")]).run_then_never("go", first);
+    let jobs = FakeJobRunner::new(HashMap::from([("http_get".to_string(), job_ok("x"))]));
+    let w = world_full(router, jobs, FakeCapability::new(vec![], HashMap::new()), &["http_get"], None).await;
+    turn(&w).await;
+    tick(&w).await;
+    w.router.wait_run_requests(2).await; // the run finished its first call and tool, and is inside its second model call
+    let run = the_run(&w.pool).await;
+    CancelTaskBuiltin::new(w.pool.clone()).call(&ctx(&w).await, json!({"task_id": run.task_id.unwrap().to_string()}), CallMeta { group_size: 1 }).await.unwrap();
+    idle(&w).await;
+    assert_eq!(the_run(&w.pool).await.status, "cancelled");
+    let (input, output, model_calls, iterations, tool_calls) = spent(&w.pool).await;
+    assert_eq!((input, output, model_calls, iterations, tool_calls), (100, 10, 1, 2, 1), "a stopped run keeps what it spent (one finished model call, the second iteration in flight)");
+}
+
+#[tokio::test]
+async fn background_inner_notice_is_delivered() {
+    // Only the run's own tool call (`r1`) draws a notice; the start call, the follow-up and the task delivery draw none.
+    let first = calls(&[("r1", "http_get", json!({}))]);
+    let router = Router::new(vec![calls(&[start_call("c1", "go")]), text_turn("started"), text_turn("noted")])
+        .run("go", vec![first, text_turn("REPORT")]);
+    let cap = FakeCapability::new(vec![], HashMap::new())
+        .with_endpoint_answer(GUARD_URL, RESULT_HOOK, CallResult { content: json!([]), is_error: false }, None)
+        .with_notice_per_tool_use(GUARD_URL, RESULT_HOOK, "seen-")
+        .with_notice_only_for(&["r1"]);
+    let jobs = FakeJobRunner::new(HashMap::from([("http_get".to_string(), job_ok("x"))]));
+    let w = world_full(router, jobs, cap, &["http_get"], None).await;
+    seed_result_guard(&w).await;
+    turn(&w).await;
+    start_runs(&w).await;
+    idle(&w).await;
+    assert_eq!(the_run(&w.pool).await.status, "completed");
+    let rows: Vec<(String, String)> = sqlx::query_as("SELECT hook, text FROM hook_notice").fetch_all(&w.pool).await.unwrap();
+    assert_eq!(rows, vec![("kubeclaw/on_tool_result".to_string(), "seen-r1".to_string())], "queued at the run's end, before any delivery");
 }
 
 #[tokio::test]
@@ -656,6 +748,7 @@ async fn gateway_refuses_task_mode_claims_for_agent_tasks() {
             .unwrap()
             .mint_delegation(
                 &DelegationClaims {
+                    agent_run: None,
                     sub: w.principal.0.to_string(),
                     via: via.into(),
                     mode: DelegationMode::Task,
@@ -723,6 +816,7 @@ async fn restart_fails_running_runs_and_keeps_pending() {
     let created = store_task::create_task(
         &w.pool,
         &store_task::NewTask {
+            chain_depth: 0,
             source: "agent",
             id: Some(running_run),
             global_cap: Some(50),
@@ -746,6 +840,7 @@ async fn restart_fails_running_runs_and_keeps_pending() {
         kubeclaw_store::agent_run::insert(
             &w.pool,
             &kubeclaw_store::agent_run::NewRun {
+                chain_depth: 0,
                 id: Some(id),
                 profile: "general".into(),
                 mode: mode.into(),
@@ -772,6 +867,7 @@ async fn restart_fails_running_runs_and_keeps_pending() {
     kubeclaw_store::agent_run::insert(
         &w.pool,
         &kubeclaw_store::agent_run::NewRun {
+            chain_depth: 0,
             id: Some(own),
             profile: "general".into(),
             mode: "foreground".into(),
@@ -797,6 +893,7 @@ async fn restart_fails_running_runs_and_keeps_pending() {
     kubeclaw_store::agent_run::insert(
         &w.pool,
         &kubeclaw_store::agent_run::NewRun {
+            chain_depth: 0,
             id: Some(dead),
             profile: "general".into(),
             mode: "background".into(),
@@ -836,6 +933,7 @@ async fn restart_fails_running_runs_and_keeps_pending() {
     kubeclaw_store::agent_run::insert(
         &w.pool,
         &kubeclaw_store::agent_run::NewRun {
+            chain_depth: 0,
             id: Some(live),
             profile: "general".into(),
             mode: "foreground".into(),
@@ -869,6 +967,7 @@ async fn a_failed_task_completion_at_startup_is_recovered_by_the_next_pass() {
     let store_task::CreateOutcome::Created(old) = store_task::create_task(
         &w.pool,
         &store_task::NewTask {
+            chain_depth: 0,
             source: "agent",
             id: Some(run),
             global_cap: Some(50),
@@ -892,6 +991,7 @@ async fn a_failed_task_completion_at_startup_is_recovered_by_the_next_pass() {
     kubeclaw_store::agent_run::insert(
         &w.pool,
         &kubeclaw_store::agent_run::NewRun {
+            chain_depth: 0,
             id: Some(run),
             profile: "general".into(),
             mode: "background".into(),
@@ -963,4 +1063,55 @@ async fn a_cancel_during_the_final_model_call_discards_the_result() {
     let before = w.router.parent_requests().len();
     assert!(tick(&w).await.is_empty(), "nothing is delivered");
     assert_eq!(w.router.parent_requests().len(), before);
+}
+
+/// The store cannot depend on the coordinator, so it keeps its own copy of the start tool's name (D11): the two must agree.
+#[test]
+fn the_stores_agent_origin_tool_is_the_start_agent_tool() {
+    assert_eq!(kubeclaw_store::task::AGENT_ORIGIN_TOOL, kubeclaw_coordinator::turn::agent::START_AGENT_TOOL);
+}
+
+/// D5: the binary refuses a model window with no room for the output limit, after the config is loaded and BEFORE any listener,
+/// TLS load or database work.
+#[test]
+fn the_binary_validates_model_windows_before_listener_setup() {
+    let src = include_str!("../src/bin/kubeclaw-coordinator.rs");
+    let call = src.find("config::validate_model_windows(&config.model_windows, max_output_tokens)").expect("the binary must validate the model windows");
+    let load = src.find("CoordinatorConfig::load()?").expect("config load");
+    let tls = src.find("ListenerTls::load(").expect("tls load");
+    let bind = src.find("TcpListener::bind(").expect("a listener bind");
+    assert!(load < call, "validation needs the loaded config");
+    assert!(call < tls && call < bind, "validation must run before TLS and listener setup");
+}
+
+/// D8: a background run registers its own live turn (the parent's is long gone), so each run is admitted under ITS OWN semaphore of C
+/// permits (C = 2). Two runs started by one parent turn, two parallel-safe inner calls each: all four are in flight at once (the total
+/// rendezvous waits for four, so a semaphore shared between the runs, or the parent's, would cap it at two and the wait would time out),
+/// while each run alone never exceeds C (one counter per run: each run calls its own tool). The per-turn bound itself is proved by
+/// `inner_parallelism_is_bounded_per_turn`.
+#[tokio::test]
+async fn background_runs_do_not_share_an_inner_semaphore() {
+    let total = Arc::new(Rendezvous::new(4, Duration::from_secs(10)));
+    let (per_a, per_b) = (Arc::new(Rendezvous::new(1, Duration::from_secs(10))), Arc::new(Rendezvous::new(1, Duration::from_secs(10))));
+    let router = Router::new(vec![calls(&[start_call("c1", "A"), start_call("c2", "B")]), text_turn("started"), text_turn("noted")])
+        .run("A", vec![calls(&[("a1", "pa", json!({})), ("a2", "pa", json!({})), ("a3", "pa", json!({}))]), text_turn("REPORT-A")])
+        .run("B", vec![calls(&[("b1", "pb", json!({})), ("b2", "pb", json!({})), ("b3", "pb", json!({}))]), text_turn("REPORT-B")]);
+    // Three calls per run against C = 2: the per-run peak is bounded by C, while the two runs together reach four.
+    let jobs = FakeJobRunner::new(HashMap::from([("pa".to_string(), job_ok("a")), ("pb".to_string(), job_ok("b"))]))
+        .with_rendezvous("pa", per_a.clone())
+        .with_rendezvous("pb", per_b.clone())
+        .with_rendezvous("pa", total.clone())
+        .with_rendezvous("pb", total.clone());
+    let mut w = world_full(router, jobs, FakeCapability::new(vec![], HashMap::new()), &["pa", "pb"], None).await;
+    sqlx::query("UPDATE tool_manifest SET parallel_safe = true WHERE name IN ('pa', 'pb')").execute(&w.pool).await.unwrap();
+    Arc::get_mut(&mut w.deps).expect("no other owner yet").turn_control =
+        Arc::new(TurnControl::new(Duration::from_secs(60)).with_tool_concurrency(2).with_agent_run_limits(AgentRunLimits::default()));
+    turn(&w).await;
+    assert_eq!(runs(&w.pool).await.len(), 2, "two background runs from one parent turn");
+    start_runs(&w).await;
+    idle(&w).await;
+    assert_eq!(w.router.run_requests().len(), 4, "each run made its tool calls and then reported");
+    assert_eq!(total.peak(), 4, "both runs executed two inner calls at once: each has its own permits");
+    assert_eq!(per_a.peak(), 2, "run A alone: at most C, and it did overlap");
+    assert_eq!(per_b.peak(), 2, "run B alone: at most C, and it did overlap");
 }

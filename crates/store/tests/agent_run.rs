@@ -55,6 +55,7 @@ async fn agent_task(w: &World, status: &str) -> Uuid {
 
 fn new_run(w: &World, status: RunStatus, task: Option<Uuid>) -> NewRun {
     NewRun {
+        chain_depth: 0,
         id: None,
         profile: "general".into(),
         mode: if status == RunStatus::Pending { "background" } else { "foreground" }.into(),
@@ -250,4 +251,47 @@ async fn finish_pending_of_ended_tasks_closes_only_runs_that_can_never_start() {
     assert_eq!(status(running).await, "running", "a running run is not this function's business");
     assert!(agent_run::get(&w.pool, p_cancelled).await.unwrap().unwrap().ended_at.is_some());
     assert!(agent_run::finish_pending_of_ended_tasks(&w.pool).await.unwrap().is_empty(), "idempotent");
+}
+
+#[tokio::test]
+async fn set_result_preview_and_task_text_touch_only_the_rows_they_should() {
+    let w = world().await;
+    let id = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Running, None)).await.unwrap();
+    // A live row shows no preview yet; its task text can be set.
+    assert!(!agent_run::set_result_preview(&w.pool, id, "early").await.unwrap());
+    assert!(agent_run::set_task_text(&w.pool, id, "the task").await.unwrap());
+    assert!(agent_run::finish(&w.pool, id, RunStatus::Completed, &RunCounts::default(), "").await.unwrap());
+    assert!(!agent_run::set_task_text(&w.pool, id, "late").await.unwrap(), "an ended row keeps its task text");
+    assert!(agent_run::set_result_preview(&w.pool, id, &"é".repeat(3000)).await.unwrap());
+    let row = agent_run::get(&w.pool, id).await.unwrap().unwrap();
+    assert_eq!((row.task_text.as_str(), row.result_preview.chars().count()), ("the task", 2000));
+    // Principal erasure deletes the run row (no marker is ever written into it), so a late preview write finds nothing and
+    // never resurrects or overwrites an erased run.
+    sqlx::query("DELETE FROM agent_run WHERE principal = $1").bind(w.user).execute(&w.pool).await.unwrap();
+    assert!(!agent_run::set_result_preview(&w.pool, id, "late").await.unwrap());
+    assert!(agent_run::get(&w.pool, id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn finish_keeps_a_guarded_preview_written_first() {
+    let w = world().await;
+    let task = agent_task(&w, "running").await;
+    let id = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(task))).await.unwrap();
+    assert!(agent_run::claim_pending(&w.pool, 10).await.unwrap().iter().any(|r| r.id == id));
+    // The follow-up delivered before the run was finished: a background row takes the preview while still running.
+    assert!(agent_run::set_result_preview(&w.pool, id, "guarded").await.unwrap());
+    assert!(agent_run::finish(&w.pool, id, RunStatus::Completed, &RunCounts::default(), "").await.unwrap());
+    let row = agent_run::get(&w.pool, id).await.unwrap().unwrap();
+    assert_eq!((row.status.as_str(), row.result_preview.as_str()), ("completed", "guarded"));
+}
+
+#[tokio::test]
+async fn finish_with_a_fixed_text_still_overwrites() {
+    let w = world().await;
+    let task = agent_task(&w, "running").await;
+    let id = agent_run::insert(&w.pool, &new_run(&w, RunStatus::Pending, Some(task))).await.unwrap();
+    assert!(agent_run::set_result_preview(&w.pool, id, "guarded").await.unwrap());
+    assert!(agent_run::finish(&w.pool, id, RunStatus::Failed, &RunCounts::default(), "the run failed").await.unwrap());
+    let row = agent_run::get(&w.pool, id).await.unwrap().unwrap();
+    assert_eq!(row.result_preview, "the run failed");
 }

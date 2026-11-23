@@ -7,6 +7,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use tokio::sync::Semaphore;
+
 use kubeclaw_store::attachment_handle::ResolveError;
 use kubeclaw_store::conversation::ConversationId;
 
@@ -15,12 +17,14 @@ pub struct LiveTurns {
     inner: Mutex<HashMap<String, TurnCounters>>,
 }
 
-/// The per-turn counters that live and die with the registration: the nested-call budget (`consume_budget`) and the
-/// subagent starts (`consume_agent_slot`).
-#[derive(Default, Clone, Copy)]
+/// The per-turn state that lives and dies with the registration: the nested-call budget (`consume_budget`), the subagent starts
+/// (`consume_agent_slot`), the turn's chain depth (docs/specs/2026-11-23-v2-subagent-hardening.md D1) and the semaphore that bounds
+/// the concurrent inner tool executions of the subagent runs the turn owns (D8).
 struct TurnCounters {
     nested: u32,
     agents: u32,
+    depth: u32,
+    inner: Arc<Semaphore>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,7 +55,9 @@ impl LiveTurns {
     /// Registers a live turn. A turn id that is ALREADY live is refused (in every
     /// build): overwriting would reset the first turn's budget and let its guard's
     /// drop revoke the second's registration. The existing entry is left untouched.
-    pub fn register(self: &Arc<Self>, turn_id: &str) -> Result<LiveTurnGuard, DuplicateTurn> {
+    /// `depth` is the turn's chain depth; `inner_permits` sizes its inner-execution semaphore (at least 1: a semaphore with no permits would
+    /// deadlock every inner run).
+    pub fn register(self: &Arc<Self>, turn_id: &str, depth: u32, inner_permits: usize) -> Result<LiveTurnGuard, DuplicateTurn> {
         match self.lock().entry(turn_id.to_string()) {
             std::collections::hash_map::Entry::Occupied(_) => {
                 tracing::error!(
@@ -61,7 +67,12 @@ impl LiveTurns {
                 Err(DuplicateTurn)
             }
             std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert(TurnCounters::default());
+                v.insert(TurnCounters {
+                    nested: 0,
+                    agents: 0,
+                    depth,
+                    inner: Arc::new(Semaphore::new(inner_permits.max(1))),
+                });
                 Ok(LiveTurnGuard {
                     turns: self.clone(),
                     turn_id: turn_id.to_string(),
@@ -72,6 +83,16 @@ impl LiveTurns {
 
     pub fn is_live(&self, turn_id: &str) -> bool {
         self.lock().contains_key(turn_id)
+    }
+
+    /// The chain depth the turn was registered with; 0 for a turn that is not live.
+    pub fn chain_depth(&self, turn_id: &str) -> u32 {
+        self.lock().get(turn_id).map_or(0, |c| c.depth)
+    }
+
+    /// The turn's inner-execution semaphore (`None` when the turn is not live). Every call returns the same semaphore.
+    pub fn inner_semaphore(&self, turn_id: &str) -> Option<Arc<Semaphore>> {
+        self.lock().get(turn_id).map(|c| c.inner.clone())
     }
 
     /// Increments the turn's shared nested-call counter (spec §4.7 step 8) and reports it.
@@ -215,7 +236,7 @@ mod tests {
     fn a_registered_turn_is_live_until_its_guard_drops() {
         let turns = Arc::new(LiveTurns::default());
         assert!(!turns.is_live("t1"), "never registered");
-        let g = turns.register("t1").unwrap();
+        let g = turns.register("t1", 0, 4).unwrap();
         assert!(turns.is_live("t1"));
         assert!(!turns.is_live("t2"), "a different id is not live");
         drop(g);
@@ -226,13 +247,13 @@ mod tests {
     fn a_duplicate_turn_id_is_refused_and_leaves_the_first_registration_intact() {
         let turns = Arc::new(LiveTurns::default());
         // Positive control: distinct ids both register.
-        let first = turns.register("t").unwrap();
-        let _other = turns.register("u").unwrap();
+        let first = turns.register("t", 0, 4).unwrap();
+        let _other = turns.register("u", 0, 4).unwrap();
         assert_eq!(
             turns.consume_budget("t", 5),
             BudgetOutcome::Allowed { used: 1 }
         );
-        assert!(turns.register("t").is_err(), "same id refused");
+        assert!(turns.register("t", 0, 4).is_err(), "same id refused");
         assert_eq!(
             turns.consume_budget("t", 5),
             BudgetOutcome::Allowed { used: 2 },
@@ -241,7 +262,7 @@ mod tests {
         drop(first);
         assert!(!turns.is_live("t"));
         assert!(
-            turns.register("t").is_ok(),
+            turns.register("t", 0, 4).is_ok(),
             "free again after the guard drops"
         );
     }
@@ -251,21 +272,21 @@ mod tests {
         let turns = Arc::new(LiveTurns::default());
         let t = turns.clone();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let _g = t.register("t-panic").unwrap();
+            let _g = t.register("t-panic", 0, 4).unwrap();
             panic!("boom");
         }));
         assert!(r.is_err());
         assert!(!turns.is_live("t-panic"));
         // Positive control: a normal register still works afterwards (lock not poisoned for good).
-        let _g = turns.register("t-ok").unwrap();
+        let _g = turns.register("t-ok", 0, 4).unwrap();
         assert!(turns.is_live("t-ok"));
     }
 
     #[test]
     fn the_budget_is_per_turn_and_exceeds_strictly_after_max() {
         let turns = Arc::new(LiveTurns::default());
-        let _a = turns.register("a").unwrap();
-        let _b = turns.register("b").unwrap();
+        let _a = turns.register("a", 0, 4).unwrap();
+        let _b = turns.register("b", 0, 4).unwrap();
         for n in 1..=3 {
             assert_eq!(
                 turns.consume_budget("a", 3),
@@ -288,8 +309,8 @@ mod tests {
     #[test]
     fn agent_slots_are_per_turn_capped_and_independent_of_the_nested_budget() {
         let turns = Arc::new(LiveTurns::default());
-        let _a = turns.register("a").unwrap();
-        let _b = turns.register("b").unwrap();
+        let _a = turns.register("a", 0, 4).unwrap();
+        let _b = turns.register("b", 0, 4).unwrap();
         assert!(turns.consume_agent_slot("a", 2));
         assert!(turns.consume_agent_slot("a", 2));
         assert!(!turns.consume_agent_slot("a", 2), "the third is over max=2");
@@ -302,7 +323,7 @@ mod tests {
     #[test]
     fn concurrent_consumption_never_overshoots() {
         let turns = Arc::new(LiveTurns::default());
-        let _g = turns.register("t").unwrap();
+        let _g = turns.register("t", 0, 4).unwrap();
         let allowed = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let handles: Vec<_> = (0..64)
             .map(|_| {
@@ -321,7 +342,7 @@ mod tests {
     #[test]
     fn concurrent_agent_slots_never_overshoot() {
         let turns = Arc::new(LiveTurns::default());
-        let _g = turns.register("t").unwrap();
+        let _g = turns.register("t", 0, 4).unwrap();
         let taken = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let handles: Vec<_> = (0..64)
             .map(|_| {
@@ -336,6 +357,44 @@ mod tests {
         handles.into_iter().for_each(|h| h.join().unwrap());
         assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 8, "exactly the cap, however the threads interleave");
         assert!(!turns.consume_agent_slot("t", 8), "and nothing is left");
+    }
+
+    #[test]
+    fn chain_depth_is_per_turn_and_0_when_not_live() {
+        let turns = Arc::new(LiveTurns::default());
+        assert_eq!(turns.chain_depth("ghost"), 0, "not live");
+        let a = turns.register("a", 3, 1).unwrap();
+        let _b = turns.register("b", 1, 1).unwrap();
+        assert_eq!(turns.chain_depth("a"), 3);
+        assert_eq!(turns.chain_depth("b"), 1, "another turn keeps its own depth");
+        assert_eq!(turns.chain_depth("ghost"), 0, "still 0 for an unknown id");
+        drop(a);
+        assert_eq!(turns.chain_depth("a"), 0, "0 again once the turn is gone");
+    }
+
+    #[test]
+    fn inner_semaphore_has_the_registered_permits() {
+        let turns = Arc::new(LiveTurns::default());
+        assert!(turns.inner_semaphore("ghost").is_none(), "not live");
+        let g = turns.register("a", 0, 3).unwrap();
+        let _h = turns.register("b", 0, 1).unwrap();
+        let sem = turns.inner_semaphore("a").unwrap();
+        assert_eq!(sem.available_permits(), 3);
+        assert_eq!(turns.inner_semaphore("b").unwrap().available_permits(), 1, "per-turn permits");
+        assert!(Arc::ptr_eq(&sem, &turns.inner_semaphore("a").unwrap()), "one shared semaphore per turn");
+        let _p = sem.try_acquire_many(3).unwrap();
+        assert!(sem.try_acquire().is_err(), "exactly the registered permits");
+        drop(g);
+        assert!(turns.inner_semaphore("a").is_none(), "gone with the guard");
+    }
+
+    #[test]
+    fn zero_inner_permits_are_clamped_to_one() {
+        let turns = Arc::new(LiveTurns::default());
+        let _g = turns.register("z", 0, 0).unwrap();
+        assert_eq!(turns.inner_semaphore("z").unwrap().available_permits(), 1);
+        let _h = turns.register("y", 0, 2).unwrap();
+        assert_eq!(turns.inner_semaphore("y").unwrap().available_permits(), 2, "larger values are kept");
     }
 
     fn item(sha: &str) -> PendingItem {

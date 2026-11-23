@@ -111,6 +111,7 @@ pub async fn resolve_with_audit(
         Some(audit.turn_id),
         audit.via,
         audit.rationale,
+        None,
     )
     .await?;
     let updated = sqlx::query(RESOLVE_SQL)

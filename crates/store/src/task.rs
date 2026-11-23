@@ -346,6 +346,8 @@ pub struct NewTask<'a> {
     /// `Some(raw tool name)` for a capability task started by a model-visible tool call; stored only when
     /// `rbac::safe_tool_name` accepts it (else NULL). `None` for jobs.
     pub origin_tool: Option<&'a str>,
+    /// The chain depth of the turn creating the task (docs/specs/2026-11-23-v2-subagent-hardening.md D1); 0 for inbound and scheduled turns.
+    pub chain_depth: u32,
 }
 
 #[derive(Debug)]
@@ -363,6 +365,18 @@ pub enum CreateOutcome {
     },
     /// source = 'job' or 'agent' only: the global cap is reached; NOTHING was written (the task_create token stays spent).
     CapacityReached,
+}
+
+/// The only `origin_tool` an agent task may carry unfiltered (D11): a constant, not a model-influenced name.
+pub const AGENT_ORIGIN_TOOL: &str = "kubeclaw/start_agent";
+
+/// The `origin_tool` to store: the filter exists for model-influenced names, so the constant of an agent task bypasses it.
+fn stored_origin_tool<'a>(new: &NewTask<'a>) -> Option<&'a str> {
+    match new.origin_tool {
+        Some(t) if new.source == "agent" && t == AGENT_ORIGIN_TOOL => Some(t),
+        Some(t) if crate::rbac::safe_tool_name(t) => Some(t),
+        _ => None,
+    }
 }
 
 /// One transaction under the principal's advisory lock (so the running cap is exact under
@@ -435,14 +449,14 @@ pub async fn create_task(pool: &PgPool, new: &NewTask<'_>) -> anyhow::Result<Cre
     let inserted: Option<TaskRowRaw> = sqlx::query_as(&format!(
         "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, \
             conversation_ref, conversation_id, origin_turn_id, description, deadline_at, \
-            status, ended_at, cancelled_by, cancel_reason, job_reaped_at, origin_tool) \
+            status, ended_at, cancelled_by, cancel_reason, job_reaped_at, origin_tool, chain_depth) \
          VALUES (COALESCE($12::uuid, gen_random_uuid()), $13::text, $1, $2, $11, $3, $4, $5, $6, $7, $8, \
             now() + $9::bigint * interval '1 second', \
             CASE WHEN $10::text IS NULL THEN 'running' ELSE 'cancelled' END, \
             CASE WHEN $10::text IS NULL THEN NULL ELSE now() END, \
             CASE WHEN $10::text IS NULL THEN NULL ELSE 'system:' || $10::text END, \
             $10::text, \
-            CASE WHEN $13::text = 'job' AND $10::text IS NOT NULL THEN now() END, $14::text) \
+            CASE WHEN $13::text = 'job' AND $10::text IS NOT NULL THEN now() END, $14::text, $15::int) \
          ON CONFLICT (source, capability, external_key) DO NOTHING \
          RETURNING {COLS}"
     ))
@@ -459,7 +473,8 @@ pub async fn create_task(pool: &PgPool, new: &NewTask<'_>) -> anyhow::Result<Cre
     .bind(external_key(new.external_id))
     .bind(new.id)
     .bind(new.source)
-    .bind(new.origin_tool.filter(|t| crate::rbac::safe_tool_name(t)))
+    .bind(stored_origin_tool(new))
+    .bind(i32::try_from(new.chain_depth).unwrap_or(i32::MAX))
     .fetch_optional(&mut *tx)
     .await?;
     let outcome = match inserted {
@@ -492,6 +507,13 @@ pub async fn create_task(pool: &PgPool, new: &NewTask<'_>) -> anyhow::Result<Cre
     };
     tx.commit().await?;
     Ok(outcome)
+}
+
+/// D1: the largest `chain_depth` among the given task rows (any source), `None` when none of them exists. A follow-up turn's depth is
+/// one more than this.
+pub async fn max_chain_depth(pool: &PgPool, ids: &[TaskId]) -> anyhow::Result<Option<i32>> {
+    let ids: Vec<uuid::Uuid> = ids.iter().map(|i| i.0).collect();
+    Ok(sqlx::query_scalar("SELECT max(chain_depth) FROM task WHERE id = ANY($1)").bind(&ids).fetch_one(pool).await?)
 }
 
 pub async fn get_task(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<TaskRow>> {

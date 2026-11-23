@@ -80,6 +80,7 @@ async fn new_job_for(gw: &Gw, tool: &str, principal: Uuid, instance: &str) -> Ta
     match task::create_task(
         &gw.pool,
         &NewTask {
+            chain_depth: 0,
             source: "job",
             id: Some(id),
             global_cap: Some(1000),
@@ -110,6 +111,7 @@ async fn new_job(gw: &Gw, tool: &str) -> TaskId {
 
 fn claims(gw: &Gw, tool: &str, id: TaskId) -> DelegationClaims {
     DelegationClaims {
+        agent_run: None,
         sub: gw.user.to_string(),
         via: format!("tool:{tool}"),
         mode: DelegationMode::Task,

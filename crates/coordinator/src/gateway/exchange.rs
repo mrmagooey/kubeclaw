@@ -1051,6 +1051,7 @@ async fn run(
         .keyring
         .mint_delegation(
             &DelegationClaims {
+                agent_run: None,
                 sub: principal.to_string(),
                 via: format!("capability:{capability}"),
                 mode: DelegationMode::Service,
