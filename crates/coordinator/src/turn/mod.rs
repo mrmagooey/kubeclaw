@@ -1259,7 +1259,7 @@ async fn admit_tool_call<'a>(
         // Still here: the steps did not hand it to dispatch (a refusal or an error).
         if let Some(g) = admission.guard.as_mut() {
             // M4: disarm only when the row is really closed; a failed close leaves the guard armed, and its drop retries.
-            if agent::abandon(&deps.pool, admission.run_id).await {
+            if agent::abandon(&deps.pool, admission.run_id, admission.owner).await {
                 g.disarm();
             }
         }

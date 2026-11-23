@@ -34,6 +34,12 @@ const FINISH_BACKOFFS: [Duration; 3] = [
     Duration::from_secs(15),
 ];
 
+/// The pauses between the attempts of a background subagent's completion transaction (`task::agent::complete_run`). Each attempt is one
+/// transaction; the sleeps are outside it. The total (9 s) is below the smallest lease the configuration allows (15 s, L7), so a
+/// retrying owner is never still holding the row after a recovering process may have taken it, whatever the retries do.
+pub const AGENT_FINISH_BACKOFFS: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(3), Duration::from_secs(5)];
+const _: () = assert!(AGENT_FINISH_BACKOFFS[0].as_secs() + AGENT_FINISH_BACKOFFS[1].as_secs() + AGENT_FINISH_BACKOFFS[2].as_secs() < 15);
+
 /// Runs `fut` for at most `cap`, and never past `deadline` (the tick budget; `None` outside a tick). `None` = it timed
 /// out: the caller treats that exactly like an error of the call (an observation error decides nothing, a failed delete
 /// is retried next tick).
@@ -102,7 +108,7 @@ impl BackgroundJobs {
             agent_wake: Notify::new(),
             agent_started: std::sync::atomic::AtomicBool::new(false),
             process_started: Utc::now(),
-            agent_backoffs: Mutex::new(FINISH_BACKOFFS.to_vec()),
+            agent_backoffs: Mutex::new(AGENT_FINISH_BACKOFFS.to_vec()),
         }
     }
 

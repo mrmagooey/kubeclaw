@@ -2622,7 +2622,7 @@ async fn task_and_run_chain_depth_default_0() {
             effective_tools: serde_json::json!([]),
             model: None,
             task_text: "x".into(),
-        }, uuid::Uuid::nil(), std::time::Duration::from_secs(60)
+        }, kubeclaw_store::agent_run::PLACEHOLDER_OWNER, kubeclaw_store::agent_run::PLACEHOLDER_LEASE
     )
     .await
     .unwrap();
@@ -2658,7 +2658,7 @@ async fn negative_chain_depth_is_refused_on_task_and_agent_run() {
             effective_tools: serde_json::json!([]),
             model: None,
             task_text: "x".into(),
-        }, uuid::Uuid::nil(), std::time::Duration::from_secs(60)
+        }, kubeclaw_store::agent_run::PLACEHOLDER_OWNER, kubeclaw_store::agent_run::PLACEHOLDER_LEASE
     )
     .await
     .unwrap();

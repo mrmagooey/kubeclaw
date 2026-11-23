@@ -13,6 +13,14 @@ pub const RESULT_PREVIEW_CHARS: usize = 2000;
 /// The fixed `result_preview` of a run ended by recovery (its owner process stopped). The original startup-reconcile text.
 pub const RECOVERED_PREVIEW: &str = "the coordinator restarted while this run was in progress";
 
+/// TODO(Task 3): the process instance id that owns a run row until the coordinator wires its real per-process id (L2). Every acquire and
+/// every owner-conditional write passes this one constant meanwhile, so the fence is exercised end to end but cannot yet tell two
+/// processes apart. It is deliberately not nil: `insert` and `claim_pending` `debug_assert!` that the owner is not nil, and Task 3 keeps
+/// that assert when the constant goes away.
+pub const PLACEHOLDER_OWNER: Uuid = Uuid::from_u128(0x6b63_6c65_6173_6500_0000_0000_0000_0001);
+/// TODO(Task 3): the lease length until the coordinator reads `KUBECLAW_AGENT_RUN_LEASE_SECONDS` (L7).
+pub const PLACEHOLDER_LEASE: Duration = Duration::from_secs(60);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunStatus {
     Pending,
@@ -207,6 +215,7 @@ pub async fn insert(pool: &PgPool, r: &NewRun, owner: Uuid, lease: Duration) -> 
         r.status != RunStatus::Pending || r.task_id.is_some(),
         "a pending agent run needs a task_id: without one it can never be claimed"
     );
+    debug_assert!(!owner.is_nil(), "an agent_run owner is a real instance id, never nil");
     let id = r.id.unwrap_or_else(Uuid::new_v4);
     sqlx::query(
         "INSERT INTO agent_run (id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
@@ -247,6 +256,7 @@ pub async fn insert(pool: &PgPool, r: &NewRun, owner: Uuid, lease: Duration) -> 
 /// statement (`FOR UPDATE SKIP LOCKED`, so concurrent claimers never get the same row), which also sets `owner_instance = owner` and
 /// `lease_until = now() + lease` (L4). Oldest first.
 pub async fn claim_pending(pool: &PgPool, limit: i64, owner: Uuid, lease: Duration) -> anyhow::Result<Vec<RunRow>> {
+    debug_assert!(!owner.is_nil(), "an agent_run owner is a real instance id, never nil");
     Ok(sqlx::query_as(&format!(
         "WITH picked AS MATERIALIZED ( \
              SELECT r.id FROM agent_run r JOIN task t ON t.id = r.task_id \
@@ -264,19 +274,18 @@ pub async fn claim_pending(pool: &PgPool, limit: i64, owner: Uuid, lease: Durati
     .await?)
 }
 
-/// Ends the run, only from `pending` or `running`. `status` must be terminal. `result_preview` is cut to
+/// Ends a `running` run that `owner` holds (L5 fencing). `status` must be terminal. `result_preview` is cut to
 /// [`RESULT_PREVIEW_CHARS`] characters. It holds a FIXED core text only (D4): a model-derived ending passes `""` and the guarded text is
-/// written later by [`set_result_preview`]. An empty `result_preview` KEEPS what the row holds: a background run's follow-up can deliver
-/// (and store its guarded preview) before this finish lands, and finishing must not blank it. A fixed text still overwrites.
-/// Returns whether this call moved the row.
+/// written later by [`set_result_preview`]. An empty `result_preview` KEEPS what the row holds: finishing must not blank a preview that
+/// was stored first. A fixed text still overwrites. Returns whether this call moved the row: a foreign owner, a row recovery already took
+/// and a row that is not `running` are all no-ops (`false`), and the caller then records nothing.
 ///
-/// `owner` (L5 fencing): `Some(me)` ends the row only if it is `pending` (no owner yet, so the pending-path callers can still end it)
-/// or `running` AND owned by `me`; a foreign owner, or a row recovery already took, is a no-op. `None` keeps the unfenced behaviour
-/// (any `pending` or `running` row) for callers not yet migrated to carry an owner.
-pub async fn finish(
-    pool: &PgPool,
+/// Takes any executor, so a background completion can run it inside its own transaction (see `complete_task_in_tx`).
+/// A `pending` row has no owner: [`finish_pending`] ends those.
+pub async fn finish<'e>(
+    exec: impl sqlx::PgExecutor<'e>,
     id: Uuid,
-    owner: Option<Uuid>,
+    owner: Uuid,
     status: RunStatus,
     counts: &RunCounts,
     result_preview: &str,
@@ -286,8 +295,7 @@ pub async fn finish(
     Ok(sqlx::query(
         "UPDATE agent_run SET status = $2, iterations = $3, tool_calls = $4, model_calls = $5, input_tokens = $6, \
             output_tokens = $7, result_preview = CASE WHEN $8 = '' THEN result_preview ELSE $8 END, ended_at = now() \
-         WHERE id = $1 AND status IN ('pending', 'running') \
-           AND ($9::uuid IS NULL OR status = 'pending' OR owner_instance = $9)",
+         WHERE id = $1 AND status = 'running' AND owner_instance = $9",
     )
     .bind(id)
     .bind(status.as_str())
@@ -298,6 +306,30 @@ pub async fn finish(
     .bind(counts.output_tokens)
     .bind(preview)
     .bind(owner)
+    .execute(exec)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
+/// Ends a `pending` run (no owner yet, so no fence): only from `pending`, never a `running` row. Same texts and return value as
+/// [`finish`]. The coordinator today ends pending rows only through [`finish_pending_of_ended_tasks`]; this is the single-row form.
+pub async fn finish_pending(pool: &PgPool, id: Uuid, status: RunStatus, counts: &RunCounts, result_preview: &str) -> anyhow::Result<bool> {
+    anyhow::ensure!(status.is_terminal(), "finish_pending needs a terminal status, not {}", status.as_str());
+    let preview: String = result_preview.chars().take(RESULT_PREVIEW_CHARS).filter(|c| *c != '\0').collect();
+    Ok(sqlx::query(
+        "UPDATE agent_run SET status = $2, iterations = $3, tool_calls = $4, model_calls = $5, input_tokens = $6, \
+            output_tokens = $7, result_preview = CASE WHEN $8 = '' THEN result_preview ELSE $8 END, ended_at = now() \
+         WHERE id = $1 AND status = 'pending'",
+    )
+    .bind(id)
+    .bind(status.as_str())
+    .bind(counts.iterations)
+    .bind(counts.tool_calls)
+    .bind(counts.model_calls)
+    .bind(counts.input_tokens)
+    .bind(counts.output_tokens)
+    .bind(preview)
     .execute(pool)
     .await?
     .rows_affected()
@@ -309,13 +341,14 @@ pub async fn finish(
 /// run is written while `running` only by its OWNER (`owner`; a foreign or recovered owner is a no-op): its task completes before its row
 /// is finished, so the follow-up can deliver in that gap, and `finish` keeps the preview then. Once the row has ended the write is allowed
 /// whoever ended it, so delivery's post-end guarded preview is never dropped. Erasure deletes rows (no marker), so nothing else needs
-/// protecting. `owner = None` skips the owner check (callers not yet migrated). A `pending` row is never written (it has not started).
+/// protecting. `owner = None` is for POST-END callers only (delivery, the capability launcher after `finish`): with `None` a `running` row
+/// is NEVER written (the owner comparison is against NULL), only an ended one. A `pending` row is never written (it has not started).
 /// Returns whether a row moved.
 pub async fn set_result_preview(pool: &PgPool, id: Uuid, owner: Option<Uuid>, text: &str) -> anyhow::Result<bool> {
     let preview: String = text.chars().take(RESULT_PREVIEW_CHARS).filter(|c| *c != '\0').collect();
     Ok(sqlx::query(
         "UPDATE agent_run SET result_preview = $2 WHERE id = $1 \
-           AND ((status = 'running' AND mode = 'background' AND ($3::uuid IS NULL OR owner_instance = $3)) \
+           AND ((status = 'running' AND mode = 'background' AND owner_instance = $3) \
                 OR status NOT IN ('pending', 'running'))",
     )
     .bind(id)
@@ -328,11 +361,11 @@ pub async fn set_result_preview(pool: &PgPool, id: Uuid, owner: Option<Uuid>, te
 }
 
 /// D4: a foreground run is admitted with an empty `task_text`; once its `on_tool_call` guards passed and the run starts, the task is
-/// stored here (guards cannot rewrite agent arguments, so a refused call never stores one). Only a `running` row is touched; with
-/// `owner = Some(me)` only one owned by `me` (L5). `None` is the unfenced behaviour for callers not yet migrated.
-pub async fn set_task_text(pool: &PgPool, id: Uuid, owner: Option<Uuid>, text: &str) -> anyhow::Result<bool> {
+/// stored here (guards cannot rewrite agent arguments, so a refused call never stores one). Only a `running` row owned by `owner` is
+/// touched (L5).
+pub async fn set_task_text(pool: &PgPool, id: Uuid, owner: Uuid, text: &str) -> anyhow::Result<bool> {
     let text: String = text.chars().filter(|c| *c != '\0').collect();
-    Ok(sqlx::query("UPDATE agent_run SET task_text = $2 WHERE id = $1 AND status = 'running' AND ($3::uuid IS NULL OR owner_instance = $3)")
+    Ok(sqlx::query("UPDATE agent_run SET task_text = $2 WHERE id = $1 AND status = 'running' AND owner_instance = $3")
         .bind(id)
         .bind(text)
         .bind(owner)
@@ -432,21 +465,26 @@ pub async fn recover_expired(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<Ru
 pub struct EndedRunOpenTask {
     pub run_id: Uuid,
     pub task_id: Uuid,
-    /// The row's terminal status (`failed` marks a recovered row; the caller picks the fixed task text by it).
+    /// The row's terminal status.
     pub status: String,
+    /// The row was ended by recovery (`result_preview = RECOVERED_PREVIEW`): the sweep completes its task with the restart text, any other
+    /// row with the "result was lost" text.
+    pub recovered: bool,
 }
 
 /// L6 sweep: `background` rows with an ended status whose task is still `running` and whose `ended_at` is older than `grace` (one lease,
 /// so an owner still retrying its task completion is never pre-empted). Oldest first, at most `limit`.
 pub async fn ended_runs_with_running_task(pool: &PgPool, grace: Duration, limit: i64) -> anyhow::Result<Vec<EndedRunOpenTask>> {
     Ok(sqlx::query_as(
-        "SELECT r.id AS run_id, r.task_id AS task_id, r.status AS status FROM agent_run r JOIN task t ON t.id = r.task_id \
+        "SELECT r.id AS run_id, r.task_id AS task_id, r.status AS status, \
+                (r.status = 'failed' AND r.result_preview = $3) AS recovered FROM agent_run r JOIN task t ON t.id = r.task_id \
          WHERE r.mode = 'background' AND r.status NOT IN ('pending', 'running') AND t.status = 'running' \
            AND r.ended_at < now() - make_interval(secs => $1) \
          ORDER BY r.ended_at, r.id LIMIT $2",
     )
     .bind(secs(grace))
     .bind(limit)
+    .bind(RECOVERED_PREVIEW)
     .fetch_all(pool)
     .await?)
 }

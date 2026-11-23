@@ -861,7 +861,7 @@ async fn restart_fails_running_runs_and_keeps_pending() {
                 effective_tools: json!([]),
                 model: None,
                 task_text: "old".into(),
-            }, uuid::Uuid::nil(), std::time::Duration::from_secs(60)
+            }, kubeclaw_store::agent_run::PLACEHOLDER_OWNER, kubeclaw_store::agent_run::PLACEHOLDER_LEASE
         )
         .await
         .unwrap();
@@ -891,7 +891,7 @@ async fn restart_fails_running_runs_and_keeps_pending() {
             effective_tools: json!([]),
             model: None,
             task_text: "own".into(),
-        }, uuid::Uuid::nil(), std::time::Duration::from_secs(60)
+        }, kubeclaw_store::agent_run::PLACEHOLDER_OWNER, kubeclaw_store::agent_run::PLACEHOLDER_LEASE
     )
     .await
     .unwrap();
@@ -920,7 +920,7 @@ async fn restart_fails_running_runs_and_keeps_pending() {
             effective_tools: json!([]),
             model: None,
             task_text: "old".into(),
-        }, uuid::Uuid::nil(), std::time::Duration::from_secs(60)
+        }, kubeclaw_store::agent_run::PLACEHOLDER_OWNER, kubeclaw_store::agent_run::PLACEHOLDER_LEASE
     )
     .await
     .unwrap();
@@ -963,7 +963,7 @@ async fn restart_fails_running_runs_and_keeps_pending() {
             effective_tools: json!([]),
             model: None,
             task_text: "new".into(),
-        }, uuid::Uuid::nil(), std::time::Duration::from_secs(60)
+        }, kubeclaw_store::agent_run::PLACEHOLDER_OWNER, kubeclaw_store::agent_run::PLACEHOLDER_LEASE
     )
     .await
     .unwrap();
@@ -1024,7 +1024,7 @@ async fn a_failed_task_completion_at_startup_is_recovered_by_the_next_pass() {
             effective_tools: json!([]),
             model: None,
             task_text: "old".into(),
-        }, uuid::Uuid::nil(), std::time::Duration::from_secs(60)
+        }, kubeclaw_store::agent_run::PLACEHOLDER_OWNER, kubeclaw_store::agent_run::PLACEHOLDER_LEASE
     )
     .await
     .unwrap();
@@ -1222,4 +1222,109 @@ async fn failed_background_run_forwards_no_file() {
     assert!(saw.ends_with("FINAL\n[2 file(s) not forwarded: the run did not complete]"), "{saw}");
     assert!(!saw.contains("user-facing attachment"), "{saw}");
     assert!(delivered(&w).is_empty());
+}
+
+// ------------------------------------------------------------------------------------------------ L6: the row decides completion
+
+const ALL_STATUSES: [&str; 6] = ["completed", "max_iterations", "context_exhausted", "timed_out", "cancelled", "failed"];
+
+/// A world whose one background run (profile label `probe`, so the process-global counters are this test's alone) is held inside its
+/// last model call; the watcher polls once an hour, so only the run's own completion can notice what happens to its task. Returns
+/// the gate that lets the call answer, and the run.
+async fn held_in_the_last_call(probe: &str) -> (W, Arc<tokio::sync::Notify>, Run) {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let router = Router::new(vec![calls(&[start_call("c1", "go")]), text_turn("started"), text_turn("noted")]).run_gated("go", gate.clone(), "REPORT");
+    let mut w = world(router).await;
+    Arc::get_mut(&mut w.deps).unwrap().background = Arc::new(BackgroundJobs::new(BackgroundConfig { poll_interval: Duration::from_secs(3600), ..Default::default() }));
+    turn(&w).await;
+    sqlx::query("UPDATE agent_run SET profile = $1").bind(probe).execute(&w.pool).await.unwrap();
+    start_runs(&w).await;
+    w.router.wait_run_requests(1).await;
+    let run = the_run(&w.pool).await;
+    assert_eq!(run.status, "running");
+    (w, gate, run)
+}
+
+fn probe_total(probe: &str, status: &str) -> u64 {
+    run_metrics::runs_total(probe, "background", status)
+}
+
+#[tokio::test]
+async fn cancel_during_the_last_call_ends_the_row_cancelled() {
+    let (w, gate, run) = held_in_the_last_call("probe_cancel").await;
+    let task_id = run.task_id.unwrap();
+    let out = CancelTaskBuiltin::new(w.pool.clone()).call(&ctx(&w).await, json!({"task_id": task_id.to_string()}), CallMeta { group_size: 1 }).await.unwrap();
+    assert_eq!(out["status"], "cancelled");
+    gate.notify_one(); // the last call answers with a complete report
+    idle(&w).await;
+    let after = the_run(&w.pool).await;
+    assert_eq!(after.status, "cancelled", "the row never claims success on a cancelled task");
+    assert_eq!(after.preview, "the task ended before the run finished");
+    assert_eq!(task_status(&w.pool, task_id).await, "cancelled", "the task stays cancelled");
+    assert_eq!(probe_total("probe_cancel", "cancelled"), 1);
+    assert_eq!(probe_total("probe_cancel", "completed"), 0);
+}
+
+#[tokio::test]
+async fn deadline_passed_before_the_sweeper_ends_the_row_timed_out() {
+    let (w, gate, run) = held_in_the_last_call("probe_deadline").await;
+    let task_id = run.task_id.unwrap();
+    // The deadline passes during the last call; no sweeper tick has run, so the task row still says `running`.
+    sqlx::query("UPDATE task SET deadline_at = now() + interval '1 second' WHERE id = $1").bind(task_id).execute(&w.pool).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(task_status(&w.pool, task_id).await, "running");
+    gate.notify_one();
+    idle(&w).await;
+    let after = the_run(&w.pool).await;
+    assert_eq!(after.status, "timed_out");
+    assert_eq!(after.preview, "the task passed its deadline");
+    assert_eq!(task_status(&w.pool, task_id).await, "timed_out", "the completion flipped the task, as the sweeper would");
+    assert_eq!(probe_total("probe_deadline", "timed_out"), 1);
+    assert_eq!(probe_total("probe_deadline", "completed"), 0);
+}
+
+#[tokio::test]
+async fn a_fenced_owner_completes_nothing() {
+    let (w, gate, run) = held_in_the_last_call("probe_fenced").await;
+    let task_id = run.task_id.unwrap();
+    let before: Vec<u64> = ALL_STATUSES.iter().map(|s| probe_total("probe_fenced", s)).collect();
+    let other = Uuid::new_v4();
+    sqlx::query("UPDATE agent_run SET owner_instance = $2 WHERE id = $1").bind(run.id).bind(other).execute(&w.pool).await.unwrap();
+    gate.notify_one();
+    idle(&w).await;
+    let (status, owner, preview, ended): (String, Option<Uuid>, String, bool) =
+        sqlx::query_as("SELECT status, owner_instance, result_preview, ended_at IS NOT NULL FROM agent_run WHERE id = $1").bind(run.id).fetch_one(&w.pool).await.unwrap();
+    assert_eq!((status.as_str(), owner, preview.as_str(), ended), ("running", Some(other), "", false), "the row is untouched");
+    let task = task_row(&w.pool, task_id).await;
+    assert_eq!(task.status, store_task::TaskStatus::Running, "the task is untouched");
+    assert!(task.result_preview.is_none(), "{:?}", task.result_preview);
+    let after: Vec<u64> = ALL_STATUSES.iter().map(|s| probe_total("probe_fenced", s)).collect();
+    assert_eq!(before, after, "a fenced owner records no metrics");
+}
+
+#[tokio::test]
+async fn a_failed_first_attempt_is_retried_and_completes_exactly_once() {
+    let (w, gate, run) = held_in_the_last_call("probe_retry").await;
+    let task_id = run.task_id.unwrap();
+    w.deps.background.set_agent_backoffs(vec![Duration::from_millis(10), Duration::from_millis(10)]);
+    // The first write that completes the task fails (a sequence is not rolled back with the transaction); every later one passes.
+    sqlx::query("CREATE SEQUENCE probe_attempts").execute(&w.pool).await.unwrap();
+    sqlx::query("CREATE FUNCTION fail_first_completion() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF nextval('probe_attempts') = 1 THEN RAISE EXCEPTION 'injected first-attempt fault'; END IF; RETURN NEW; END $$")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER fail_first_completion BEFORE UPDATE ON task FOR EACH ROW WHEN (NEW.status = 'completed') EXECUTE FUNCTION fail_first_completion()")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    gate.notify_one();
+    idle(&w).await;
+    let attempts: i64 = sqlx::query_scalar("SELECT last_value FROM probe_attempts").fetch_one(&w.pool).await.unwrap();
+    assert_eq!(attempts, 2, "the first attempt failed, the second completed");
+    let after = the_run(&w.pool).await;
+    assert_eq!(after.status, "completed", "the first attempt's row write rolled back with it, so the retry finished the row");
+    assert_eq!(task_status(&w.pool, task_id).await, "completed");
+    assert_eq!(probe_total("probe_retry", "completed"), 1, "counted once");
+    let task = task_row(&w.pool, task_id).await;
+    assert!(task.result_preview.as_deref().is_some_and(|p| p.contains("REPORT")), "{:?}", task.result_preview);
 }

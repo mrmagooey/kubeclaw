@@ -805,14 +805,14 @@ async fn abandon_reports_whether_it_closed_the_row() {
             effective_tools: json!([]),
             model: None,
             task_text: "x".into(),
-        }, uuid::Uuid::nil(), std::time::Duration::from_secs(60)
+        }, kubeclaw_store::agent_run::PLACEHOLDER_OWNER, kubeclaw_store::agent_run::PLACEHOLDER_LEASE
     )
     .await
     .unwrap();
-    assert!(agent::abandon(&w.pool, id).await, "the row was closed");
+    assert!(agent::abandon(&w.pool, id, kubeclaw_store::agent_run::PLACEHOLDER_OWNER).await, "the row was closed");
     assert_eq!(status_of(&w.pool, id).await, "cancelled");
     w.pool.close().await;
-    assert!(!agent::abandon(&w.pool, id).await, "a close that failed is reported, so the caller leaves its guard armed");
+    assert!(!agent::abandon(&w.pool, id, kubeclaw_store::agent_run::PLACEHOLDER_OWNER).await, "a close that failed is reported, so the caller leaves its guard armed");
 }
 
 #[tokio::test]
