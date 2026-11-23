@@ -610,3 +610,41 @@ async fn parent_turn_calls_carry_no_run_id() {
         "positive control: authorize, guard and refusal rows exist: {rows:?}");
     assert!(rows.iter().all(|r| r.3.is_none()), "{rows:?}");
 }
+
+/// The run ids on the CHILD delegations the callee `echo` actually received (it declares `uses`, so each call gets one).
+fn child_runs(w: &W) -> Vec<Option<String>> {
+    let tokens: Vec<String> = w.fake.delegations().into_iter().flatten().collect();
+    tokens
+        .iter()
+        .map(|t| w.ring.verify_delegation(t).unwrap())
+        .filter(|c| c.via == "capability:echo")
+        .map(|c| c.agent_run)
+        .collect()
+}
+
+#[tokio::test]
+async fn mint_child_copies_the_agent_run_claim() {
+    let w = world(&[], base(), true).await;
+    sqlx::query("UPDATE capability_manifest SET uses = $1 WHERE name = 'echo'").bind(json!({"llm": true})).execute(&w.pool).await.unwrap();
+    let (_, v) = call(&w, &run_token(&w, Some(RUN_ID), "capability:summarise"), "echo__echo", json!({})).await;
+    assert!(!is_error(&v), "{v}");
+    assert_eq!(child_runs(&w), vec![Some(RUN_ID.to_string())], "the child carries the parent's run");
+    // Twin: a parent without the claim yields a child without it.
+    let (_, v) = call(&w, &run_token(&w, None, "capability:summarise"), "echo__echo", json!({})).await;
+    assert!(!is_error(&v), "{v}");
+    assert_eq!(child_runs(&w), vec![Some(RUN_ID.to_string()), None]);
+}
+
+#[tokio::test]
+async fn approval_refusal_audit_under_a_run_carries_its_id() {
+    let w = world(&[gd("ga", json!({"scope": "all"}), false)], answer(base(), "ga", ask()), true).await;
+    let run: Uuid = RUN_ID.parse().unwrap();
+    let _ = call(&w, &run_token(&w, Some(RUN_ID), "capability:summarise"), "echo__echo", json!({})).await;
+    let _ = call(&w, &run_token(&w, None, "capability:summarise"), "echo__echo", json!({})).await;
+    let rows: Vec<(String, Option<Uuid>)> =
+        sqlx::query_as("SELECT reason, agent_run_id FROM authz_audit WHERE resource LIKE 'approval:%' ORDER BY id")
+            .fetch_all(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, vec![("workload_call".to_string(), Some(run)), ("workload_call".to_string(), None)]);
+}
