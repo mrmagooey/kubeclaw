@@ -1,5 +1,7 @@
 //! Integration tests for the workload gateway pipeline (spec §4.7), real
 //! Postgres, the real policy engine and a wiremock stand-in for the broker.
+mod common;
+
 use kubeclaw_broker::{DelegationClaims, DelegationMode, KeyRing};
 use kubeclaw_coordinator::capability::{CallResult, CapabilityClient, McpTool};
 use kubeclaw_coordinator::gateway::{
@@ -120,6 +122,8 @@ fn captured_logs() -> String {
 }
 
 struct Gw {
+    /// The agent launcher the gateway holds a `Weak` of (G6); kept alive for the test.
+    _agents: Arc<kubeclaw_coordinator::turn::agent::launcher::TurnAgentLauncher>,
     addr: std::net::SocketAddr,
     pool: PgPool,
     ring: KeyRing,
@@ -213,11 +217,16 @@ async fn start_full(
     if let Some(d) = body_timeout {
         state = state.with_body_read_timeout(d);
     }
+    let agents = common::wire_launcher(
+        &state,
+        kubeclaw_coordinator::turn::TurnDeps { live_turns: live.clone(), ..common::test_deps(pool.clone()) },
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = router(Arc::new(state));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Gw {
+        _agents: agents,
         addr,
         pool,
         ring,
@@ -1917,12 +1926,17 @@ async fn start_mcp_with(
         Some(n) => state.with_max_in_flight(n),
         None => state,
     };
+    let agents = common::wire_launcher(
+        &state,
+        kubeclaw_coordinator::turn::TurnDeps { live_turns: live.clone(), ..common::test_deps(pool.clone()) },
+    );
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     let app = router(Arc::new(state));
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
     (
         Gw {
+            _agents: agents,
             addr,
             pool,
             ring,

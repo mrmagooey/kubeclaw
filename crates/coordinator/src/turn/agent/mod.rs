@@ -9,10 +9,11 @@
 //! same `AgentAdmission` but inserts NOTHING: its row is `pending` and needs the task row that only the background start
 //! creates (`agent_run::insert` refuses `pending` without a `task_id`), so that start inserts it.
 
+pub mod launcher;
 pub mod run_metrics;
 mod run;
 
-pub(crate) use run::{finish_preview, inner_context, result_block, run, SharedCounts};
+pub(crate) use run::{capability_not_forwarded_line, finish_preview, inner_context, result_block, result_block_with, run, SharedCounts};
 pub use run::{RunOutcome, FINAL_REPORT_LINE, SYSTEM_PREFIX};
 
 use super::tools::{authorize_agent, authorize_agent_via, authorize_tool, authorize_tool_via, AgentToolMode, ToolSource, VisibleTool};
@@ -697,6 +698,22 @@ pub(crate) fn guarded_preview_text(result: &Value) -> String {
     }
 }
 
+/// The end of an admitted foreground run, shared by the model path and the capability launcher: the metrics line is recorded on every end
+/// path (M1) and a failing finish is retried once with the real outcome before the guard (left armed) closes the row `cancelled` (M3).
+pub(crate) async fn settle_foreground(deps: &TurnDeps, adm: &mut AgentAdmission, outcome: &RunOutcome, started: std::time::Instant) {
+    let millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let (input, output) = (outcome.counts.input_tokens, outcome.counts.output_tokens);
+    match adm.guard.as_mut() {
+        Some(g) => g.record_end(outcome.status.as_str(), millis, input, output),
+        None => run_metrics::record_run(&adm.profile.name, "foreground", outcome.status.as_str(), millis, input, output),
+    }
+    if finish_with_retry(&deps.pool, adm.run_id, outcome.status, &outcome.counts, finish_preview(outcome)).await {
+        if let Some(g) = adm.guard.as_mut() {
+            g.disarm();
+        }
+    }
+}
+
 /// 4.4: dispatch of an admitted FOREGROUND call: the run loop inside the parent's call future, then the framed report as the result.
 /// The row is finished here from the outcome and the guard disarmed; a drop before that (parent cancel, deadline, a failed sibling)
 /// leaves the guard armed and it closes the row `cancelled`. `run` is bounded by the profile's `timeout_seconds`; the parent's own
@@ -726,19 +743,7 @@ pub(super) async fn dispatch_foreground(
     // result-guard notices, so the parent's notice wins a shared (hook, capability).
     let agent_notices = std::mem::take(&mut outcome.notices);
     let deliveries = std::mem::take(&mut outcome.deliveries);
-    // M1: the metrics line is recorded on every end path; M3: a failing finish is retried once with the real outcome before the guard
-    // (left armed) closes the row `cancelled`.
-    let millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let (input, output) = (outcome.counts.input_tokens, outcome.counts.output_tokens);
-    match adm.guard.as_mut() {
-        Some(g) => g.record_end(outcome.status.as_str(), millis, input, output),
-        None => run_metrics::record_run(&adm.profile.name, "foreground", outcome.status.as_str(), millis, input, output),
-    }
-    if finish_with_retry(&env.deps.pool, adm.run_id, outcome.status, &outcome.counts, finish_preview(&outcome)).await {
-        if let Some(g) = adm.guard.as_mut() {
-            g.disarm();
-        }
-    }
+    settle_foreground(env.deps, &mut adm, &outcome, started).await;
     let result = result_block(adm.run_id, &adm.profile.name, &outcome);
     let mut dispatched = match outcome.status {
         RunStatus::TimedOut => super::DispatchResult::failed(failure::FailureCode::AgentTimedOut, result),

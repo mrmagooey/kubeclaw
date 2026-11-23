@@ -415,9 +415,22 @@ pub struct GatewayState {
     pub pending_attachments: Arc<crate::turn::live::PendingAttachments>,
     /// The SAME `Arc` as `BlobState.large_reads` (`MAX_LARGE_READS` permits): a fetch of a blob above `MAX_ATTACHMENT_BYTES` holds one.
     pub large_reads: Arc<Semaphore>,
+    /// G6: the launcher behind `POST /v1/agent-runs`, set once at startup BEFORE the listener serves. `Weak`: the binary owns the launcher
+    /// (which holds `TurnDeps`), so no `Arc` cycle can form through the gateway. Unset or dropped: the endpoint answers `Unavailable`.
+    pub agents: std::sync::OnceLock<std::sync::Weak<dyn crate::turn::agent::launcher::AgentLauncher>>,
 }
 
 impl GatewayState {
+    /// Sets the agent launcher once; a second call is an error (a startup bug, never silently replaced).
+    pub fn set_agents(&self, launcher: std::sync::Weak<dyn crate::turn::agent::launcher::AgentLauncher>) -> anyhow::Result<()> {
+        self.agents.set(launcher).map_err(|_| anyhow::anyhow!("the gateway's agent launcher was already set"))
+    }
+
+    /// The live launcher, or `None` when unset or dropped.
+    pub fn agent_launcher(&self) -> Option<Arc<dyn crate::turn::agent::launcher::AgentLauncher>> {
+        self.agents.get().and_then(std::sync::Weak::upgrade)
+    }
+
     /// Fails closed (spec §4.4): no `KeyRing` or no broker base URL means the
     /// listener must not start.
     pub fn try_new(
@@ -459,6 +472,7 @@ impl GatewayState {
             services: Arc::new(Default::default()),
             pending_attachments: Default::default(),
             large_reads: Arc::new(Semaphore::new(crate::blob::MAX_LARGE_READS)),
+            agents: std::sync::OnceLock::new(),
         })
     }
 

@@ -2006,6 +2006,22 @@ mod tests {
         assert!(capability_name_errors(&l62)[0].contains("61"));
     }
 
+    /// The turn's `agent_names::valid_capability_name` and the admin's `capability_name_errors` (plus the schema's charset and non-empty
+    /// rule, which `capability_name_errors` leaves to the schema) are two implementations of one rule: they must agree on every name.
+    #[test]
+    fn valid_capability_name_agrees_with_capability_name_errors_plus_the_schema_charset() {
+        let schema_ok = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        let (l61, l62) = ("a".repeat(61), "a".repeat(62));
+        let table = [
+            "echo", "a", "7", "my_cap", "a1_b2_c3", "9lives", l61.as_str(), "a__b", "_a", "a_", "_", "__", "a___b", "a_b_", l62.as_str(), "", "Echo",
+            "my-cap", "a b", "caf\u{e9}", "a.b", "capability:x",
+        ];
+        for n in table {
+            let rust_rules = schema_ok(n) && capability_name_errors(n).is_empty();
+            assert_eq!(crate::agent_names::valid_capability_name(n), rust_rules, "drift on {n:?}");
+        }
+    }
+
     /// The schema `name` pattern and the Rust rules must not drift: schema acceptance == Rust rules AND the charset.
     #[test]
     fn capability_name_schema_agrees_with_rust_rules_plus_charset() {

@@ -912,6 +912,11 @@ async fn run_server_inner(
         health: health.clone(),
     });
 
+    // G6: the agent launcher holds `Arc<TurnDeps>` and lives for the whole process (this binding is never dropped before `main` returns);
+    // the gateway keeps only a `Weak`. Set BEFORE the listener serves, and a failed set aborts startup.
+    let agent_launcher: Arc<kubeclaw_coordinator::turn::agent::launcher::TurnAgentLauncher> =
+        Arc::new(kubeclaw_coordinator::turn::agent::launcher::TurnAgentLauncher::new(deps.clone()));
+
     // Spec §4.4: the workload gateway. `try_new` fails closed without a keyring
     // or broker URL; the live-turn set is the SAME Arc the turn loop registers into.
     let gateway_state = Arc::new(
@@ -932,6 +937,11 @@ async fn run_server_inner(
         .with_task_output_max_bytes(config.background.task_output_max_bytes)
         .with_token_reviewer(token_reviewer),
     );
+    {
+        let weak: std::sync::Weak<dyn kubeclaw_coordinator::turn::agent::launcher::AgentLauncher> =
+            Arc::downgrade(&(agent_launcher.clone() as Arc<dyn kubeclaw_coordinator::turn::agent::launcher::AgentLauncher>));
+        gateway_state.set_agents(weak).context("wiring the agent launcher into the gateway")?;
+    }
     // Bound inline: a bind failure aborts startup rather than leaving a
     // coordinator running with no gateway.
     let gateway_bind = config.gateway_bind;
@@ -2681,6 +2691,23 @@ mod tests {
         assert!(!main_src.contains("events::TASK_EVENT_TICK"), "the task-event worker must not ignore the configured tick");
         let prober = call("capability::probe::run_capability_prober(", "shutdown.clone(),");
         assert!(prober.contains("interval: std::time::Duration::from_secs(config.capability_probe_interval_secs)"), "{prober}");
+    }
+
+    /// G6: TurnDeps -> launcher -> `set_agents` (a failed set aborts) -> gateway listener serves, in that source order; one launcher.
+    #[test]
+    fn main_builds_the_agent_launcher_after_deps_and_sets_it_before_the_gateway_serves() {
+        let src = include_str!("kubeclaw-coordinator.rs");
+        let main_src = &src[..src.find("#[cfg(test)]").expect("test module")];
+        let at = |needle: &str| main_src.find(needle).unwrap_or_else(|| panic!("main lost: {needle}"));
+        let deps = at("let deps = Arc::new(TurnDeps");
+        let launcher = at("TurnAgentLauncher::new(deps.clone())");
+        let set = at(".set_agents(weak)");
+        let serve = at("serve_gateway(gateway_listener,");
+        assert!(deps < launcher && launcher < set && set < serve, "order: deps, launcher, set, serve");
+        assert_eq!(main_src.matches("TurnAgentLauncher::new(").count(), 1, "one launcher");
+        assert_eq!(main_src.matches(".set_agents(").count(), 1, "one set");
+        assert!(main_src[set..serve].contains(".context(\"wiring the agent launcher into the gateway\")?"), "a failed set aborts startup");
+        assert!(main_src[launcher..set].contains("Arc::downgrade("), "the gateway gets a Weak");
     }
 
     /// Lesson of "workspace tests mask startup panics": the health handle must be loaded before the first listener, shared
