@@ -80,6 +80,9 @@ fn run_full(r: &RunRow) -> Value {
     v["attachments"] = r.attachments.clone();
     v["owner_instance"] = serde_json::json!(r.owner_instance);
     v["lease_until"] = serde_json::json!(r.lease_until);
+    // Counts only (T11): no transcript content is ever shown.
+    v["resume_count"] = serde_json::json!(r.resume_count);
+    v["compactions"] = serde_json::json!(r.compactions);
     v
 }
 

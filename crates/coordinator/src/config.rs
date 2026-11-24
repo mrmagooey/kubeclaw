@@ -678,6 +678,9 @@ pub struct BackgroundConfig {
     /// owned without a heartbeat, `15..=600` s, default 60. The heartbeat runs every third of it; a background run stops itself a sixth
     /// before it lapses. Tests set a shorter value on this field, never through the environment.
     pub agent_run_lease: std::time::Duration,
+    /// `KUBECLAW_AGENT_RUN_MAX_RESUMES` (docs/specs/2026-11-24-v2-agent-run-transcripts.md T6): how many times a recovered background
+    /// run is requeued before it is failed, `0..=3`, default 2 (0 restores the cycle 5 behaviour). Tests set it on this field.
+    pub agent_run_max_resumes: i32,
     pub bounds: RunnerBounds,
 }
 
@@ -692,6 +695,7 @@ impl Default for BackgroundConfig {
             task_output_max_bytes: DEFAULT_TASK_OUTPUT_MAX_BYTES,
             poll_interval: BACKGROUND_POLL_INTERVAL,
             agent_run_lease: DEFAULT_AGENT_RUN_LEASE,
+            agent_run_max_resumes: DEFAULT_AGENT_RUN_MAX_RESUMES,
             bounds: RunnerBounds::default(),
         }
     }
@@ -699,6 +703,9 @@ impl Default for BackgroundConfig {
 
 /// The default of `KUBECLAW_AGENT_RUN_LEASE_SECONDS`.
 pub const DEFAULT_AGENT_RUN_LEASE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The default of `KUBECLAW_AGENT_RUN_MAX_RESUMES`.
+pub const DEFAULT_AGENT_RUN_MAX_RESUMES: i32 = 2;
 
 impl BackgroundConfig {
     pub fn from_lookup(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> anyhow::Result<Self> {
@@ -745,6 +752,7 @@ impl BackgroundConfig {
                 15,
                 600,
             )?),
+            agent_run_max_resumes: read("KUBECLAW_AGENT_RUN_MAX_RESUMES", d.agent_run_max_resumes as u64, 0, 3)? as i32,
             bounds: d.bounds,
         })
     }
@@ -1025,6 +1033,7 @@ mod tests {
         "KUBECLAW_BACKGROUND_JOB_MAX_SECONDS",
         "KUBECLAW_BACKGROUND_JOB_START_SECONDS",
         "KUBECLAW_AGENT_RUN_LEASE_SECONDS",
+        "KUBECLAW_AGENT_RUN_MAX_RESUMES",
         "KUBECLAW_TOOL_SCRATCH_MAX_MIB",
         "KUBECLAW_TOOL_SHM_MAX_MIB",
         "KUBECLAW_TASK_OUTPUT_MAX_BYTES",
@@ -2187,6 +2196,7 @@ mod tests {
                 task_output_max_bytes: 33_554_432,
                 poll_interval: BACKGROUND_POLL_INTERVAL,
                 agent_run_lease: std::time::Duration::from_secs(60),
+                agent_run_max_resumes: 2,
                 bounds: RunnerBounds::default()
             }
         );
@@ -2196,6 +2206,7 @@ mod tests {
             ("KUBECLAW_BACKGROUND_JOB_START_SECONDS", "10", "3600"),
             ("KUBECLAW_BACKGROUND_JOB_MAX_SECONDS", "1", "604800"),
             ("KUBECLAW_AGENT_RUN_LEASE_SECONDS", "15", "600"),
+            ("KUBECLAW_AGENT_RUN_MAX_RESUMES", "0", "3"),
             ("KUBECLAW_TOOL_SCRATCH_MAX_MIB", "1", "65536"),
             ("KUBECLAW_TOOL_SHM_MAX_MIB", "1", "65536"),
             ("KUBECLAW_TASK_OUTPUT_MAX_BYTES", "1048576", "67108864"),
@@ -2204,7 +2215,7 @@ mod tests {
                 let got = BackgroundConfig::from_lookup(|k| (k == var).then(|| ok.into()));
                 assert!(got.is_ok(), "{var}={ok}");
             }
-            let below = (lo.parse::<u64>().unwrap() - 1).to_string();
+            let below = lo.parse::<u64>().unwrap().checked_sub(1).map_or_else(|| "-1".to_string(), |n| n.to_string());
             let above = (hi.parse::<u64>().unwrap() + 1).to_string();
             for bad in [
                 "",

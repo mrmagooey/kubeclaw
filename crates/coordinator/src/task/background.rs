@@ -252,6 +252,13 @@ impl Drop for InflightGuard {
     }
 }
 
+/// Why `try_register_run` refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegisterRefused {
+    Stopping,
+    Present,
+}
+
 impl BackgroundJobs {
     pub fn new(config: BackgroundConfig) -> Self {
         BackgroundJobs {
@@ -289,6 +296,12 @@ impl BackgroundJobs {
         } else {
             None
         }
+    }
+
+    /// True while a run with this id is registered in the run registry (an execution of it is alive in this process).
+    #[cfg(test)]
+    pub(crate) fn is_run_registered(&self, run_id: Uuid) -> bool {
+        self.run_stops.lock().unwrap().contains_key(&run_id)
     }
 
     pub fn is_agent_inflight(&self, id: TaskId) -> bool {
@@ -338,6 +351,11 @@ impl BackgroundJobs {
         self.config.agent_run_lease
     }
 
+    /// `KUBECLAW_AGENT_RUN_MAX_RESUMES`: how often a recovered background run is requeued before it is failed.
+    pub fn agent_max_resumes(&self) -> i32 {
+        self.config.agent_run_max_resumes
+    }
+
     /// Test seam: pauses (`true`) or resumes (`false`) the heartbeat. A paused heartbeat renews nothing and confirms nothing, which is
     /// what a dead or partitioned owner looks like to the rest.
     #[doc(hidden)]
@@ -370,16 +388,26 @@ impl BackgroundJobs {
     /// Registers a background run's stop handle (L5). `claimed` is the monotonic instant taken before the claim statement that gave the run
     /// its lease. Dropping the returned handle removes it. `None` once the process is stopping: the check is made under the registry lock,
     /// and `shutdown_agents` sets `stopping` before it reads the registry, so a run is either refused or seen (and cancelled) by it.
+    #[cfg(test)]
     pub(crate) fn register_run(&self, run_id: Uuid, claimed: MonoInstant) -> Option<RunHandle> {
+        self.try_register_run(run_id, claimed).ok()
+    }
+
+    /// `register_run` that says why it refused: `Stopping` (shutdown) or `Present` (the id is already registered: an older execution of
+    /// the same run is alive in this process; the registry is never overwritten).
+    pub(crate) fn try_register_run(&self, run_id: Uuid, claimed: MonoInstant) -> Result<RunHandle, RegisterRefused> {
         let stop = Arc::new(RunStop { token: CancellationToken::new(), reason: Mutex::new(None), finishing: std::sync::atomic::AtomicBool::new(false) });
         {
             let mut registry = self.run_stops.lock().unwrap();
             if self.is_stopping() {
-                return None;
+                return Err(RegisterRefused::Stopping);
+            }
+            if registry.contains_key(&run_id) {
+                return Err(RegisterRefused::Present);
             }
             registry.insert(run_id, stop.clone());
         }
-        Some(RunHandle { run_id, stop, claimed, confirmed: self.confirmed.subscribe(), lease: self.agent_lease(), registry: self.run_stops.clone(), self_stop_disabled: self.self_stop_disabled.clone() })
+        Ok(RunHandle { run_id, stop, claimed, confirmed: self.confirmed.subscribe(), lease: self.agent_lease(), registry: self.run_stops.clone(), self_stop_disabled: self.self_stop_disabled.clone() })
     }
 
     /// L5: ONE heartbeat. Renews the live `running` rows this process owns (see below) and aborts every
@@ -1136,6 +1164,19 @@ mod tests {
         let week = Duration::from_secs(604_800);
         assert_eq!(decide(&Running { fed: true }, week, B), Decision::Adopt);
         assert_eq!(decide(&fin(true), week, B), Decision::Collect);
+    }
+
+    #[tokio::test]
+    async fn register_run_refuses_a_present_id_and_never_overwrites() {
+        let jobs = BackgroundJobs::new(BackgroundConfig::default());
+        let id = Uuid::new_v4();
+        let first = jobs.register_run(id, MonoInstant::now()).expect("first registration");
+        assert!(jobs.register_run(id, MonoInstant::now()).is_none(), "a present id is refused");
+        assert_eq!(jobs.try_register_run(id, MonoInstant::now()).err(), Some(RegisterRefused::Present));
+        assert!(jobs.is_run_registered(id), "the first registration is untouched");
+        drop(first);
+        assert!(!jobs.is_run_registered(id));
+        assert!(jobs.register_run(id, MonoInstant::now()).is_some());
     }
 
     #[test]

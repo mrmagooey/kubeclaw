@@ -4,21 +4,42 @@
 //! `run` never touches the `agent_run` row: the caller (`dispatch_foreground` here, the background start in a later task) finishes it
 //! from the `RunOutcome`. Everything a run needs from its parent comes in as parameters, so the loop is the same for both modes.
 
-use crate::llm::{CompletionRequest, Message, StreamEvent, ToolDef};
+use crate::llm::{CompletionRequest, Message, Role, StreamEvent, ToolDef};
+use crate::task::background::AGENT_ATTEMPT_TIMEOUT;
 use crate::turn::tools::{CallMeta, ToolSource, VisibleTool};
 use crate::turn::{
     schedule, context, end_batch_on_failure, drive_parallel_segment, drive_serial_segment, is_output_truncation, rationale, rich, approval, hooks, metrics,
     CallEnv, ModelCall, Transcript, TurnContext, TurnDeps, TurnKind, TurnTrail, OUTPUT_LIMIT_MARKER,
 };
-use crate::turn::agent::AgentAdmission;
+use crate::turn::agent::{run_metrics, AgentAdmission};
 use futures::future::BoxFuture;
 use futures::StreamExt;
-use kubeclaw_store::agent_run::{RunAttachment, RunCounts, RunStatus};
+use kubeclaw_store::agent_run::{self, Appended, RunAttachment, RunCounts, RunStatus, StoredRow};
 use kubeclaw_store::conversation::{LoadedContext, Role as StoreRole, StoredMessage};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
+/// T8: the most compactions one run performs, counted across resumes (stored on the row); beyond it the run ends with the report.
+pub const MAX_RUN_COMPACTIONS: i32 = 3;
+/// T8: the longest one summariser call may take; it is also bounded by the run's remaining time. A call that outlasts it is a failed
+/// summariser: the run falls back to the report instead of timing out.
+pub const RUN_SUMMARY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+static SUMMARY_TIMEOUT_MILLIS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Test seam: a shorter summariser timeout (`None` restores `RUN_SUMMARY_TIMEOUT`). Process-global.
+#[doc(hidden)]
+pub fn set_summary_timeout_for_test(timeout: Option<std::time::Duration>) {
+    let millis = timeout.map_or(0, |t| u64::try_from(t.as_millis()).unwrap_or(u64::MAX).max(1));
+    SUMMARY_TIMEOUT_MILLIS.store(millis, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn summary_timeout() -> std::time::Duration {
+    match SUMMARY_TIMEOUT_MILLIS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => RUN_SUMMARY_TIMEOUT,
+        ms => std::time::Duration::from_millis(ms),
+    }
+}
 /// The first line of every run's system prompt (Q15). The fake-llm of the e2e suite keys on it.
 pub const SYSTEM_PREFIX: &str = "kubeclaw-subagent-v1";
 /// The user line of the one tool-less call that ends a run by context or iteration limit (Q10).
@@ -55,6 +76,9 @@ pub struct RunOutcome {
     pub deliveries: Vec<rich::OutboundBlob>,
     /// A6: how many buffered files a run that did not complete dropped; `result_block` appends `not_forwarded_line` AFTER the report cap.
     pub unforwarded: usize,
+    /// T5: a transcript write found the run fenced (another owner, execution or an ended row): the run stopped like a fencing cancel and
+    /// the caller writes nothing more for it. Always false for a foreground run.
+    pub fenced: bool,
 }
 
 /// A6: the fixed core line a run that did not complete adds to its report when it had buffered files.
@@ -74,12 +98,14 @@ pub type SharedCounts = std::sync::Arc<std::sync::Mutex<RunCounts>>;
 
 fn publish(shared: &SharedCounts, state: &RunState, trail: &TurnTrail) {
     let (input, output) = trail.metrics().usage();
+    // The base is what earlier executions of a resumed run already spent (T7); a first start has a zero base.
+    let base = &state.base;
     let counts = RunCounts {
         iterations: state.iterations,
         tool_calls: state.tool_calls,
-        model_calls: i32::try_from(trail.metrics().model_calls()).unwrap_or(i32::MAX),
-        input_tokens: i64::try_from(input.unwrap_or(0)).unwrap_or(i64::MAX),
-        output_tokens: i64::try_from(output.unwrap_or(0)).unwrap_or(i64::MAX),
+        model_calls: base.model_calls.saturating_add(i32::try_from(trail.metrics().model_calls()).unwrap_or(i32::MAX)),
+        input_tokens: base.input_tokens.saturating_add(i64::try_from(input.unwrap_or(0)).unwrap_or(i64::MAX)),
+        output_tokens: base.output_tokens.saturating_add(i64::try_from(output.unwrap_or(0)).unwrap_or(i64::MAX)),
     };
     *shared.lock().unwrap_or_else(|p| p.into_inner()) = counts;
 }
@@ -172,8 +198,61 @@ pub(crate) fn run<'a>(
     deadline: tokio::time::Instant,
     counts: &'a SharedCounts,
 ) -> BoxFuture<'a, RunOutcome> {
-    Box::pin(run_inner(deps, inner, parent_visible, adm, deadline, counts))
+    run_with(deps, inner, parent_visible, adm, deadline, counts, None)
 }
+
+/// `run` for a background execution: `bg` carries its execution number, the counters of earlier executions and what a resume loads
+/// (T4, T5, T7). `None` is the foreground run: its transcript is the in-memory one, nothing is persisted.
+pub(crate) fn run_with<'a>(
+    deps: &'a TurnDeps,
+    inner: &'a TurnContext,
+    parent_visible: &'a [VisibleTool],
+    adm: &'a AgentAdmission,
+    deadline: tokio::time::Instant,
+    counts: &'a SharedCounts,
+    bg: Option<&'a mut Background>,
+) -> BoxFuture<'a, RunOutcome> {
+    Box::pin(run_inner(deps, inner, parent_visible, adm, deadline, counts, bg))
+}
+
+/// T7: what a background execution brings to the loop. A first start has zero counters, no summary and no rows.
+#[derive(Debug, Default)]
+pub(crate) struct Background {
+    /// T14: the claim's number; every transcript write is conditional on it.
+    pub execution: i32,
+    /// What the row already holds (iterations, tool calls, model calls, tokens): the loop continues from it.
+    pub base: RunCounts,
+    /// How many compactions the row records (T8): the run's cap counts them.
+    pub compactions: i32,
+    /// The stored summary of folded rows (T9), if a compaction ran.
+    pub summary: Option<String>,
+    /// The stored cut: the highest seq folded into the summary.
+    pub through: Option<i32>,
+    /// The stored rows after the cut, in seq order.
+    pub rows: Vec<StoredRow>,
+}
+
+/// The text of a synthetic result for a `tool_use` that has no stored result (T7).
+pub const RESUME_ORPHAN_TEXT: &str = "The coordinator restarted while this tool call was in progress; it may or may not have completed. Check before repeating it.";
+
+/// The core text of a run that ends `failed` because its stored transcript could not be loaded whole on resume.
+pub const RESUME_FAILED_TEXT: &str = "The run could not be resumed: its stored transcript could not be loaded.";
+
+/// T5: where a background run's transcript writes stand in this execution.
+struct Sink {
+    execution: i32,
+    /// False after a database error: nothing more is written this execution, so the stored rows stay a contiguous prefix.
+    on: bool,
+    /// `mark_not_resumable` still has to succeed (retried at every step).
+    unmarked: bool,
+    /// The iteration whose step last tried `mark_not_resumable` while persistence was off: at most one try per step.
+    mark_tried_at: Option<i32>,
+    /// The seq of the next row to store: max(stored seq, compacted_through_seq) + 1.
+    next_seq: i32,
+}
+
+/// A transcript write found the run fenced.
+struct Fenced;
 
 /// What the run loaded for its passed attachments: base64 bytes by sha256 (images and native documents alike) and the native documents.
 #[derive(Default)]
@@ -189,10 +268,22 @@ struct RunState {
     ctxw: LoadedContext,
     /// The task row's id and the bytes loaded for its passed attachments (A2); never persisted.
     media: RunMedia,
-    next_id: std::sync::Mutex<i64>,
+    next_id: std::sync::Arc<std::sync::Mutex<i64>>,
     iterations: i32,
     tool_calls: i32,
     last_text: String,
+    /// The stored `seq` of each row of `ctxw.messages`, parallel to it: None for the task row, a summary row and any row that was not
+    /// stored (foreground, or persistence off).
+    seq: Vec<Option<i32>>,
+    /// What earlier executions spent (T7).
+    base: RunCounts,
+    /// `Some` for a background run (T4).
+    sink: Option<Sink>,
+    fenced: bool,
+    /// Compactions of this run so far, stored ones from earlier executions included (T8).
+    compactions: i32,
+    /// `messages[1]` is the framed summary row (T9).
+    has_summary: bool,
 }
 
 async fn run_inner(
@@ -202,6 +293,7 @@ async fn run_inner(
     adm: &AgentAdmission,
     deadline: tokio::time::Instant,
     shared: &SharedCounts,
+    bg: Option<&mut Background>,
 ) -> RunOutcome {
     // Never widens: only the parent's own visible tools, only the names admission computed, and never a built-in or agent tool.
     let visible: Vec<VisibleTool> = parent_visible
@@ -210,12 +302,22 @@ async fn run_inner(
         .map(VisibleTool::duplicate)
         .collect();
     let mut state = RunState::default();
+    if let Some(bg) = bg.as_deref() {
+        // T7: a resumed run continues its counters and its iteration, so `max_iterations` is total and `finish` never writes less.
+        state.base = bg.base;
+        state.iterations = bg.base.iterations;
+        state.tool_calls = bg.base.tool_calls;
+        state.compactions = bg.compactions;
+        let last_seq = bg.rows.last().map_or(0, |r| r.seq);
+        let next_seq = last_seq.max(bg.through.unwrap_or(0)).saturating_add(1);
+        state.sink = Some(Sink { execution: bg.execution, on: true, unmarked: false, mark_tried_at: None, next_seq });
+    }
     let trail = TurnTrail::default();
     let approvals = approval::TurnApprovals::default();
     let guard_authz = hooks::GuardAuthz::default();
     let mut rich = rich::TurnRichState::default();
     let images_enabled = deps.llm.supports_images();
-    let ended = tokio::time::timeout_at(deadline, drive(deps, inner, &visible, adm, &trail, &approvals, &guard_authz, &mut rich, &mut state, shared, images_enabled)).await;
+    let ended = tokio::time::timeout_at(deadline, drive(deps, inner, &visible, adm, &trail, &approvals, &guard_authz, &mut rich, &mut state, shared, images_enabled, bg, deadline)).await;
     let (status, text) = match ended {
         Ok(done) => done,
         Err(_elapsed) => (RunStatus::TimedOut, state.last_text.clone()),
@@ -234,7 +336,7 @@ async fn run_inner(
         unforwarded = deliveries.len();
         deliveries.clear();
     }
-    RunOutcome { status, text, links, counts, notices: trail.notices.drain(), deliveries, unforwarded }
+    RunOutcome { status, text, links, counts, notices: trail.notices.drain(), deliveries, unforwarded, fenced: state.fenced }
 }
 
 /// What one model call produced.
@@ -343,12 +445,19 @@ fn gone_block(a: &RunAttachment) -> Value {
 /// N3: drops the OLDEST `tool_use` / `tool_result` pair of an in-memory transcript: the `tool_use` blocks of the oldest assistant row
 /// that has any, together with the `tool` rows answering them (never one half). An assistant row left with no blocks goes too. Every
 /// provider-measured prompt size is cleared, since it described a prompt that no longer exists. `false` when no pair is left.
-fn drop_oldest_tool_pair(messages: &mut Vec<StoredMessage>) -> bool {
+/// `seq` (parallel to `messages`) loses the entry of every removed row, so a cut can still be mapped to a stored seq (T9).
+fn drop_oldest_tool_pair(messages: &mut Vec<StoredMessage>, seq: &mut Vec<Option<i32>>) -> bool {
+    debug_assert_eq!(messages.len(), seq.len(), "seq is parallel to the messages");
     let Some(i) = messages.iter().position(|m| m.role == StoreRole::Assistant && !context::tool_use_ids(&m.content).is_empty()) else {
         return false;
     };
     let ids: HashSet<String> = context::tool_use_ids(&messages[i].content).into_iter().map(str::to_string).collect();
-    messages.retain(|m| !(m.role == StoreRole::Tool && context::tool_result_id(&m.content).is_some_and(|id| ids.contains(id))));
+    let mut remove: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == StoreRole::Tool && context::tool_result_id(&m.content).is_some_and(|id| ids.contains(id)))
+        .map(|(j, _)| j)
+        .collect();
     let kept: Vec<Value> = messages[i]
         .content
         .as_array()
@@ -358,13 +467,21 @@ fn drop_oldest_tool_pair(messages: &mut Vec<StoredMessage>) -> bool {
         .cloned()
         .collect();
     if kept.is_empty() {
-        messages.remove(i);
+        remove.push(i);
     } else {
         messages[i].content = Value::Array(kept);
+    }
+    remove.sort_unstable();
+    for &j in remove.iter().rev() {
+        messages.remove(j);
+        if j < seq.len() {
+            seq.remove(j);
+        }
     }
     for m in messages.iter_mut() {
         m.prompt_tokens = None;
     }
+    debug_assert_eq!(messages.len(), seq.len(), "seq is parallel to the messages");
     true
 }
 
@@ -392,6 +509,8 @@ async fn drive(
     state: &mut RunState,
     shared: &SharedCounts,
     images_enabled: bool,
+    bg: Option<&mut Background>,
+    deadline: tokio::time::Instant,
 ) -> (RunStatus, String) {
     let system = format!("{CORE_PROMPT}\n\n{}", adm.profile.system_prompt);
     let model = adm.profile.model.clone().unwrap_or_else(|| deps.model.clone());
@@ -407,6 +526,7 @@ async fn drive(
     });
     let limit = context::threshold(window).saturating_sub(u64::from(max_out));
     let inject_rationale = deps.turn_control.tool_rationale();
+    let mode: &'static str = if bg.is_some() { "background" } else { "foreground" };
     let tool_defs: Vec<ToolDef> = visible
         .iter()
         .map(|t| {
@@ -417,7 +537,8 @@ async fn drive(
     // A run has no workspace inbound blobs: its passed media live in `state.media` (loaded by `task_row`), so `CallEnv` gets none here.
     let owned_blobs = Vec::new();
     let resolved = HashMap::new();
-    let transcript = Transcript::Memory(&state.next_id);
+    let next_id = state.next_id.clone();
+    let transcript = Transcript::Memory(&next_id);
 
     // The task is the run's single user message. It is the memory transcript's first row (id -1).
     let (task, media) = match task_row(deps, inner, adm, window, images_enabled, rich).await {
@@ -435,14 +556,42 @@ async fn drive(
         }
     };
     state.ctxw.messages.push(StoredMessage { id, role: StoreRole::User, content: task, prompt_tokens: None });
+    // T4: the task row is rebuilt at every start and never stored.
+    state.seq.push(None);
     state.media = RunMedia { task_row_id: id, ..media };
 
-    for iteration in 0..max_iterations {
+    if let Some(bg) = bg {
+        match load_resumed(deps, adm, state, shared, trail, &transcript, bg).await {
+            Ok(Some(done)) => return done,
+            Ok(None) => {}
+            Err(Fenced) => return fenced_end(state),
+        }
+    }
+
+    // T7: a resumed run starts at its stored iteration (`state.iterations`), so `max_iterations` counts every execution.
+    let first = usize::try_from(state.iterations).unwrap_or(0);
+    for iteration in first..max_iterations {
         state.iterations = i32::try_from(iteration + 1).unwrap_or(i32::MAX);
         publish(shared, state, trail);
-        let (rendered, estimate) = prompt_and_estimate(state, rich, window, &tool_defs, &system);
-        if estimate >= limit {
-            return end_with_report(deps, state, rich, trail, shared, &model, &system, max_out, window, RunStatus::ContextExhausted).await;
+        let (mut rendered, mut estimate) = prompt_and_estimate(state, rich, window, &tool_defs, &system);
+        // T8: at the trigger the run compacts (at most MAX_RUN_COMPACTIONS), re-estimating after each; anything that cannot is today's report.
+        while estimate >= limit {
+            let previous = estimate;
+            if state.compactions >= MAX_RUN_COMPACTIONS {
+                return end_with_report(deps, state, rich, trail, shared, &model, &system, max_out, window, RunStatus::ContextExhausted).await;
+            }
+            match compact_run(deps, adm, state, trail, shared, &model, window, mode, deadline).await {
+                Compaction::Done => {}
+                Compaction::Unavailable => {
+                    return end_with_report(deps, state, rich, trail, shared, &model, &system, max_out, window, RunStatus::ContextExhausted).await;
+                }
+                Compaction::Fenced => return fenced_end(state),
+            }
+            (rendered, estimate) = prompt_and_estimate(state, rich, window, &tool_defs, &system);
+            // No progress (a summary as large as what it replaced): compacting again would only burn summariser calls up to the cap.
+            if estimate >= limit && estimate >= previous {
+                return end_with_report(deps, state, rich, trail, shared, &model, &system, max_out, window, RunStatus::ContextExhausted).await;
+            }
         }
         let req = CompletionRequest { model: model.clone(), system: Some(system.clone()), messages: rendered, tools: tool_defs.clone(), max_tokens: max_out };
         let collected = collect(deps, req, visible, trail).await;
@@ -463,6 +612,9 @@ async fn drive(
         if !got.text.is_empty() {
             state.last_text = got.text.clone();
         }
+        // Crash windows (T7): before this row is persisted, the model call's tokens and iteration are lost with it (the stored counters are
+        // the previous step's) and the resumed run repeats the step; once it is persisted but before its batch is, the iteration IS consumed
+        // against `max_iterations` (its counters were written with the row) and the unanswered tool_uses are closed synthetically.
         let content = assistant_content(&got.text, &got.calls);
         let id = match transcript.append(deps, "assistant", &content, got.measured).await {
             Ok(id) => id,
@@ -471,13 +623,20 @@ async fn drive(
                 return (RunStatus::Failed, failed_text(&state.last_text, MODEL_FAILED_TEXT));
             }
         };
+        let assistant_at = state.ctxw.messages.len();
         state.ctxw.messages.push(StoredMessage { id, role: StoreRole::Assistant, content, prompt_tokens: got.measured });
         if got.calls.is_empty() {
+            // The run ends here and its row's end deletes the transcript: nothing to store.
             return (RunStatus::Completed, got.text);
         }
         let calls = got.calls;
         state.tool_calls = state.tool_calls.saturating_add(i32::try_from(calls.len()).unwrap_or(i32::MAX));
         publish(shared, state, trail);
+        // T4 (i): the assistant row is stored BEFORE its tool calls are dispatched (so a fenced execution never dispatches).
+        if persist_from(deps, adm, state, shared, assistant_at).await.is_err() {
+            return fenced_end(state);
+        }
+        let batch_at = state.ctxw.messages.len();
         let env = CallEnv {
             deps,
             ctx: inner,
@@ -515,8 +674,268 @@ async fn drive(
                 return (RunStatus::Failed, failed_text(&state.last_text, TOOL_FAILED_TEXT));
             }
         }
+        // T4 (ii): every tool_result row of the batch, in one write, once the batch ended.
+        if persist_from(deps, adm, state, shared, batch_at).await.is_err() {
+            return fenced_end(state);
+        }
     }
     end_with_report(deps, state, rich, trail, shared, &model, &system, max_out, window, RunStatus::MaxIterations).await
+}
+
+enum Compaction {
+    Done,
+    /// No safe cut, or the summariser failed: the caller falls back to the report.
+    Unavailable,
+    /// The stored compaction found the run fenced: the run stops like a fencing cancel.
+    Fenced,
+}
+
+/// T8/T9: folds the oldest safe prefix of the rows after the pinned task row (and after an existing summary row, which becomes an input of
+/// the fold) into a new summary, framed as a user message right after the task row. The summariser call uses the run's model and counts in
+/// its model_calls and tokens, but is not an iteration. Background with persistence on: one `compact_transcript` under the append timeout
+/// (an error turns persistence off, T5; fenced stops the run); otherwise the compaction is in memory only. Images of folded rows go with
+/// the rows (they are spliced by row), and their budget is not refunded.
+#[allow(clippy::too_many_arguments)]
+async fn compact_run(deps: &TurnDeps, adm: &AgentAdmission, state: &mut RunState, trail: &TurnTrail, shared: &SharedCounts, model: &str, window: u32, mode: &'static str, deadline: tokio::time::Instant) -> Compaction {
+    let first = if state.has_summary { 2 } else { 1 };
+    let len = state.ctxw.messages.len();
+    state.seq.resize(len, None);
+    if len <= first {
+        return Compaction::Unavailable;
+    }
+    let sub = &state.ctxw.messages[first..];
+    // The summariser never re-sends image bytes: message id 0 never matches, so every reference block is the placeholder.
+    let placeholders = context::resolve_attachment_blocks(sub, 0, &HashMap::new(), &HashSet::new());
+    let (rendered, _elided) = context::render(&placeholders, window);
+    let prev_tokens = if state.has_summary { context::tokens_of(&state.ctxw.messages[1].content) } else { 0 };
+    let Some(cut) = context::compaction_cut(sub, &rendered, window, prev_tokens) else {
+        return Compaction::Unavailable;
+    };
+    let mut messages: Vec<Message> = Vec::new();
+    if state.has_summary {
+        messages.push(Message { role: Role::User, content: state.ctxw.messages[1].content.clone() });
+    }
+    messages.extend(rendered[..cut].iter().cloned());
+    messages.push(Message { role: Role::User, content: json!(context::SUMMARIZE_INSTRUCTION) });
+    let req = CompletionRequest { model: model.to_string(), system: Some(context::SUMMARIZE_SYSTEM_PROMPT.to_string()), messages, tools: vec![], max_tokens: context::SUMMARY_MAX_TOKENS };
+    // Its own bound: a hung summariser must not eat the run's whole deadline (the report call still runs under it).
+    let budget = deadline.saturating_duration_since(tokio::time::Instant::now()).min(summary_timeout());
+    let collected = tokio::time::timeout(budget, collect(deps, req, &[], trail)).await;
+    publish(shared, state, trail);
+    let text = match collected {
+        Err(_elapsed) => {
+            tracing::warn!(run = %adm.run_id, "a subagent run's summariser timed out; falling back to the report");
+            return Compaction::Unavailable;
+        }
+        Ok(Ok(c)) if is_output_truncation(c.stop_reason.as_deref()) => {
+            tracing::warn!(run = %adm.run_id, "a subagent run's summary was cut off at the output limit; falling back to the report");
+            return Compaction::Unavailable;
+        }
+        Ok(Ok(c)) if !c.text.trim().is_empty() => c.text,
+        Ok(Ok(_)) => {
+            tracing::warn!(run = %adm.run_id, "a subagent run's summariser returned no text; falling back to the report");
+            return Compaction::Unavailable;
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(?error, run = %adm.run_id, "a subagent run's summariser call failed; falling back to the report");
+            return Compaction::Unavailable;
+        }
+    };
+    // `through` is None when no folded row has a seq while persistence is on (rows never stored, e.g. after a persistence error turned
+    // it off): then nothing is written. Memory compacts and nothing is stored; a resume reloads the full stored rows.
+    let through = state.seq[first..first + cut].iter().rev().find_map(|s| *s);
+    let content = context::frame_summary(&text, &[]).content;
+    let transcript = Transcript::Memory(&state.next_id);
+    let Ok(id) = transcript.append(deps, "user", &content, None).await else {
+        return Compaction::Unavailable;
+    };
+    if let (Some(sink), Some(through)) = (state.sink.as_mut(), through) {
+        if sink.on {
+            let counts = *shared.lock().unwrap_or_else(|p| p.into_inner());
+            let written = tokio::time::timeout(AGENT_ATTEMPT_TIMEOUT, async {
+                let mut conn = deps.pool.acquire().await?;
+                agent_run::compact_transcript(&mut conn, adm.run_id, adm.owner, sink.execution, &text, through, &counts).await
+            })
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("the compaction write timed out")));
+            match written {
+                Ok(agent_run::Compacted::Compacted) => {}
+                Ok(agent_run::Compacted::Fenced) => return Compaction::Fenced,
+                Err(error) => {
+                    tracing::warn!(?error, run = %adm.run_id, "a background subagent run's compaction write failed; the run goes on unpersisted and will not be resumed");
+                    sink.on = false;
+                    sink.unmarked = true;
+                }
+            }
+        }
+    }
+    let folded = cut;
+    state.ctxw.messages.drain(1..first + cut);
+    state.seq.drain(1..first + cut);
+    state.ctxw.messages.insert(1, StoredMessage { id, role: StoreRole::User, content, prompt_tokens: None });
+    state.seq.insert(1, None);
+    debug_assert_eq!(state.ctxw.messages.len(), state.seq.len());
+    // Every provider-measured prompt size described a prompt that no longer exists.
+    for m in state.ctxw.messages.iter_mut() {
+        m.prompt_tokens = None;
+    }
+    state.has_summary = true;
+    state.compactions = state.compactions.saturating_add(1);
+    run_metrics::record_compaction(&adm.profile.name, mode);
+    tracing::info!(run = %adm.run_id, mode, folded_rows = folded, kept_rows = state.ctxw.messages.len() - 2, compactions = state.compactions, "a subagent run's transcript was compacted");
+    Compaction::Done
+}
+
+/// T5: a fenced write stops the run like a fencing cancel: nothing more is written for it, and the caller sees `fenced`.
+fn fenced_end(state: &mut RunState) -> (RunStatus, String) {
+    state.fenced = true;
+    (RunStatus::Cancelled, state.last_text.clone())
+}
+
+/// T4/T5: stores `ctxw.messages[from..]` (one `append_transcript` with the run's current counters) and keeps `seq` parallel to the
+/// messages. A database error turns persistence OFF for the rest of this execution (the stored rows stay a contiguous prefix) and the run
+/// goes on; every step then retries ONE `mark_not_resumable` until it succeeds. A fenced write is `Err(Fenced)`. Foreground runs have no
+/// sink: their rows are just not stored.
+async fn persist_from(deps: &TurnDeps, adm: &AgentAdmission, state: &mut RunState, shared: &SharedCounts, from: usize) -> Result<(), Fenced> {
+    let RunState { ctxw, seq, sink, iterations, .. } = state;
+    while seq.len() < from {
+        seq.push(None);
+    }
+    let rows = &ctxw.messages[from.min(ctxw.messages.len())..];
+    let Some(sink) = sink.as_mut() else {
+        seq.extend(rows.iter().map(|_| None));
+        return Ok(());
+    };
+    let mut stored = false;
+    if sink.on && !rows.is_empty() {
+        let counts = *shared.lock().unwrap_or_else(|p| p.into_inner());
+        let batch: Vec<(&str, &Value, Option<i32>)> = rows.iter().map(|m| (m.role.as_db_str(), &m.content, m.prompt_tokens)).collect();
+        // A sick database must not stall the run: the whole write (connection included) is bounded, and a timeout is an error.
+        let written = tokio::time::timeout(AGENT_ATTEMPT_TIMEOUT, async {
+            let mut conn = deps.pool.acquire().await?;
+            agent_run::append_transcript(&mut conn, adm.run_id, adm.owner, sink.execution, sink.next_seq, &batch, &counts).await
+        })
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("the transcript write timed out")));
+        match written {
+            Ok(Appended::Appended) => stored = true,
+            Ok(Appended::Fenced) => {
+                seq.extend(rows.iter().map(|_| None));
+                return Err(Fenced);
+            }
+            Err(error) => {
+                tracing::warn!(?error, run = %adm.run_id, "a background subagent run's transcript write failed; the run goes on unpersisted and will not be resumed");
+                sink.on = false;
+                sink.unmarked = true;
+            }
+        }
+    }
+    if stored {
+        for i in 0..rows.len() {
+            seq.push(Some(sink.next_seq.saturating_add(i32::try_from(i).unwrap_or(i32::MAX))));
+        }
+        sink.next_seq = sink.next_seq.saturating_add(i32::try_from(rows.len()).unwrap_or(i32::MAX));
+    } else {
+        seq.extend(rows.iter().map(|_| None));
+    }
+    // At most one try per step (a step persists twice), and each try is bounded like a write.
+    if sink.unmarked && sink.mark_tried_at != Some(*iterations) {
+        sink.mark_tried_at = Some(*iterations);
+        match tokio::time::timeout(AGENT_ATTEMPT_TIMEOUT, agent_run::mark_not_resumable(&deps.pool, adm.run_id, adm.owner, sink.execution)).await {
+            Ok(Ok(true)) => sink.unmarked = false,
+            Ok(Ok(false)) => return Err(Fenced),
+            Ok(Err(error)) => tracing::warn!(?error, run = %adm.run_id, "could not mark a background subagent run not resumable; retrying at the next step"),
+            Err(_) => tracing::warn!(run = %adm.run_id, "marking a background subagent run not resumable timed out; retrying at the next step"),
+        }
+    }
+    Ok(())
+}
+
+/// T7/T13: loads a resumed run's summary and stored rows after the task row (synthetic ids continue the Memory counter), then closes
+/// every `tool_use` without a result with a synthetic error result, persisted like any tool batch. A history that cannot be loaded whole
+/// (a row that fails to load, an unknown role) would be inconsistent and its next seq wrong, so the run ends `failed` with
+/// `RESUME_FAILED_TEXT` instead of going on with a truncated transcript.
+async fn load_resumed(
+    deps: &TurnDeps,
+    adm: &AgentAdmission,
+    state: &mut RunState,
+    shared: &SharedCounts,
+    trail: &TurnTrail,
+    transcript: &Transcript<'_>,
+    bg: &mut Background,
+) -> Result<Option<(RunStatus, String)>, Fenced> {
+    let failed = || Ok(Some((RunStatus::Failed, RESUME_FAILED_TEXT.to_string())));
+    if let Some(summary) = &bg.summary {
+        // T9: framed as a user message right after the task row, with no retained ids (synthetic ids mean nothing to the model).
+        let content = context::frame_summary(summary, &[]).content;
+        let Ok(id) = transcript.append(deps, "user", &content, None).await else {
+            tracing::error!(run = %adm.run_id, "could not load a resumed subagent run's summary; the run fails");
+            return failed();
+        };
+        state.ctxw.messages.push(StoredMessage { id, role: StoreRole::User, content, prompt_tokens: None });
+        state.seq.push(None);
+        state.has_summary = true;
+    }
+    // A stored measurement of a row kept across a compaction described the prompt BEFORE the cut (compaction clears them in memory,
+    // never in the store), so with a summary every loaded row is re-estimated rather than trusted.
+    let stale = bg.summary.is_some();
+    for mut r in std::mem::take(&mut bg.rows) {
+        if stale {
+            r.prompt_tokens = None;
+        }
+        let role = match r.role.as_str() {
+            "user" => StoreRole::User,
+            "assistant" => StoreRole::Assistant,
+            "tool" => StoreRole::Tool,
+            other => {
+                tracing::error!(run = %adm.run_id, seq = r.seq, role = other, "a stored subagent transcript row has an unknown role; the run fails");
+                return failed();
+            }
+        };
+        let Ok(id) = transcript.append(deps, &r.role, &r.content, r.prompt_tokens).await else {
+            tracing::error!(run = %adm.run_id, seq = r.seq, "could not load a stored subagent transcript row; the run fails");
+            return failed();
+        };
+        if role == StoreRole::Assistant {
+            if let Some(text) = assistant_text(&r.content) {
+                state.last_text = text;
+            }
+        }
+        state.ctxw.messages.push(StoredMessage { id, role, content: r.content, prompt_tokens: r.prompt_tokens });
+        state.seq.push(Some(r.seq));
+    }
+    let answered: HashSet<&str> = state.ctxw.messages.iter().filter(|m| m.role == StoreRole::Tool).filter_map(|m| context::tool_result_id(&m.content)).collect();
+    let orphans: Vec<String> = state
+        .ctxw
+        .messages
+        .iter()
+        .filter(|m| m.role == StoreRole::Assistant)
+        .flat_map(|m| context::tool_use_ids(&m.content))
+        .filter(|id| !answered.contains(id))
+        .map(str::to_string)
+        .collect();
+    if orphans.is_empty() {
+        return Ok(None);
+    }
+    let from = state.ctxw.messages.len();
+    for id in &orphans {
+        let content = json!([crate::turn::tool_result_block(id, RESUME_ORPHAN_TEXT, true)]);
+        // Every tool_use must be closed: a row that cannot be made leaves the history inconsistent.
+        let Ok(row_id) = transcript.append(deps, "tool", &content, None).await else {
+            tracing::error!(run = %adm.run_id, "could not close an orphan tool_use of a resumed subagent run; the run fails");
+            return failed();
+        };
+        state.ctxw.messages.push(StoredMessage { id: row_id, role: StoreRole::Tool, content, prompt_tokens: None });
+    }
+    publish(shared, state, trail);
+    persist_from(deps, adm, state, shared, from).await?;
+    Ok(None)
+}
+
+/// The text blocks of an assistant row, joined.
+fn assistant_text(content: &Value) -> Option<String> {
+    let text: String = content.as_array()?.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
+    (!text.is_empty()).then_some(text)
 }
 
 fn failed_text(last: &str, generic: &str) -> String {
@@ -549,13 +968,14 @@ async fn end_with_report(
         return (status, state.last_text.clone());
     };
     state.ctxw.messages.push(StoredMessage { id, role: StoreRole::User, content: line, prompt_tokens: None });
+    state.seq.resize(state.ctxw.messages.len(), None);
     // Re-estimate before the call (no tools now), dropping the oldest pairs until it fits; none left means skip the call.
     let rendered = loop {
         let (rendered, estimate) = prompt_and_estimate(state, rich, window, &[], system);
         if estimate < limit {
             break rendered;
         }
-        if !drop_oldest_tool_pair(&mut state.ctxw.messages) {
+        if !drop_oldest_tool_pair(&mut state.ctxw.messages, &mut state.seq) {
             tracing::warn!("a subagent run's final report was skipped: the transcript cannot be made to fit");
             return (status, state.last_text.clone());
         }
@@ -584,6 +1004,9 @@ mod tests {
     use super::*;
     use crate::turn::tool_result_block;
 
+    fn seq(m: &[StoredMessage]) -> Vec<Option<i32>> {
+        (1..=m.len()).map(|i| Some(i32::try_from(i).unwrap())).collect()
+    }
     fn row(id: i64, role: StoreRole, content: Value, tokens: Option<i32>) -> StoredMessage {
         StoredMessage { id, role, content, prompt_tokens: tokens }
     }
@@ -610,14 +1033,17 @@ mod tests {
             assistant(-4, "said", "b"),
             tool_row(-5, "b"),
         ];
-        assert!(drop_oldest_tool_pair(&mut m));
+        let mut q = seq(&m);
+        assert!(drop_oldest_tool_pair(&mut m, &mut q));
+        assert_eq!(q, [Some(1), Some(4), Some(5)], "seq lost the entries of exactly the removed rows");
         let ids: Vec<i64> = m.iter().map(|x| x.id).collect();
         assert_eq!(ids, [-1, -4, -5], "the whole oldest pair went, nothing else");
         assert!(m.iter().all(|x| x.prompt_tokens.is_none()), "measurements describe a prompt that no longer exists");
-        assert!(drop_oldest_tool_pair(&mut m));
+        assert!(drop_oldest_tool_pair(&mut m, &mut q));
+        assert_eq!(q, [Some(1), Some(4)]);
         assert_eq!(m.iter().map(|x| x.id).collect::<Vec<_>>(), [-1, -4], "the assistant's own text stays, its tool_use and result went");
         assert_eq!(m[1].content, json!([{"type": "text", "text": "said"}]));
-        assert!(!drop_oldest_tool_pair(&mut m), "no pair left");
+        assert!(!drop_oldest_tool_pair(&mut m, &mut q), "no pair left");
     }
 
     #[test]
@@ -628,12 +1054,14 @@ mod tests {
             {"type": "tool_use", "id": "y", "name": "t", "input": {}},
         ]);
         let mut m = vec![row(-1, StoreRole::User, json!("task"), None), a, tool_row(-3, "x"), tool_row(-4, "y")];
-        assert!(drop_oldest_tool_pair(&mut m));
+        let mut q = seq(&m);
+        assert!(drop_oldest_tool_pair(&mut m, &mut q));
+        assert_eq!(q, [Some(1)]);
         assert_eq!(m.len(), 1, "both results and the emptied assistant row are gone: {m:?}");
     }
 
     fn outcome(status: RunStatus, text: &str, links: Vec<Value>) -> RunOutcome {
-        RunOutcome { status, text: text.to_string(), links, counts: RunCounts { iterations: 3, tool_calls: 2, ..Default::default() }, notices: vec![], deliveries: vec![], unforwarded: 0 }
+        RunOutcome { status, text: text.to_string(), links, counts: RunCounts { iterations: 3, tool_calls: 2, ..Default::default() }, notices: vec![], deliveries: vec![], unforwarded: 0, fenced: false }
     }
 
     #[test]

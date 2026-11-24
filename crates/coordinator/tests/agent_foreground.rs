@@ -560,6 +560,9 @@ async fn run_transcript_never_reaches_the_conversation() {
     // And the run's rows used synthetic ids only: no row of the conversation has a negative id.
     let negative: i64 = sqlx::query_scalar("SELECT count(*) FROM message WHERE id < 0").fetch_one(&w.pool).await.unwrap();
     assert_eq!(negative, 0);
+    // A foreground run keeps its transcript in memory only: nothing is stored for it (transcripts T4: background runs only).
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_run_message").fetch_one(&w.pool).await.unwrap();
+    assert_eq!(stored, 0);
 }
 
 #[tokio::test]
@@ -755,6 +758,8 @@ async fn parent_cancel_drops_the_run_and_marks_it_cancelled() {
     assert_eq!(w.jobs.received().len(), 1, "positive control: the run really was inside its tool call");
     let run = the_run(&w.pool).await.id;
     eventually("the dropped run's row is cancelled", || async { status_of(&w.pool, run).await == "cancelled" }).await;
+    // The metric is recorded after the row flips: poll for it, then the delta must be exactly one.
+    eventually("the drop path counted the run as cancelled", || async { run_metrics::runs_total("probe_drop", "foreground", "cancelled") >= before + 1 }).await;
     assert_eq!(run_metrics::runs_total("probe_drop", "foreground", "cancelled"), before + 1, "the drop path counted the run once, as cancelled");
 }
 

@@ -409,3 +409,30 @@ async fn erasure_deletes_agent_runs() {
     let again = erase_principal_rows(&pool, victim, PrincipalId(bystander)).await.unwrap();
     assert_eq!(again.agent_runs_removed, 0, "idempotent");
 }
+
+/// docs/specs/2026-11-24-v2-agent-run-transcripts.md T2: the transcript follows its run when the principal is erased.
+#[tokio::test]
+async fn erasure_deletes_agent_run_transcripts() {
+    let (pool, _g, victim, bystander, shared) = populated().await;
+    let mut runs = vec![];
+    for who in [victim, bystander] {
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO agent_run (id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
+                parent_turn_id, parent_tool_use_id, profile_snapshot, task_text) \
+             VALUES (gen_random_uuid(), 'general', 'foreground', $1, $2, 'c1', 'room', 't', 'u', '{}', 'x') RETURNING id",
+        )
+        .bind(who)
+        .bind(shared)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO agent_run_message (run_id, seq, role, content) VALUES ($1, 1, 'user', '[]')").bind(id).execute(&pool).await.unwrap();
+        runs.push(id);
+    }
+    erase_principal_rows(&pool, victim, PrincipalId(bystander)).await.unwrap();
+    let n = |id: Uuid| {
+        let pool = pool.clone();
+        async move { sqlx::query_scalar::<_, i64>("SELECT count(*) FROM agent_run_message WHERE run_id = $1").bind(id).fetch_one(&pool).await.unwrap() }
+    };
+    assert_eq!((n(runs[0]).await, n(runs[1]).await), (0, 1));
+}

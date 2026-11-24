@@ -3,7 +3,7 @@
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool, Row};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -171,6 +171,14 @@ pub struct RunRow {
     pub owner_instance: Option<Uuid>,
     /// When the owner's lease on a `running` row lapses (database clock).
     pub lease_until: Option<DateTime<Utc>>,
+    /// Times recovery re-queued the run (T6).
+    pub resume_count: i32,
+    /// Times the transcript was compacted (T9).
+    pub compactions: i32,
+    /// False once a transcript write failed: recovery then fails the run instead of re-queueing it (T5).
+    pub resumable: bool,
+    /// The claim's number (`resume_count` at claim time); every background running-row write is conditional on it (T14).
+    pub execution: i32,
 }
 
 impl RunRow {
@@ -189,7 +197,13 @@ pub struct RunFilter {
 
 const COLUMNS: &str = "id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
      parent_turn_id, parent_tool_use_id, task_id, status, profile_snapshot, effective_tools, model, task_text, \
-     iterations, tool_calls, model_calls, input_tokens, output_tokens, result_preview, created_at, started_at, ended_at, chain_depth, attachments, started_by, started_via, owner_instance, lease_until";
+     iterations, tool_calls, model_calls, input_tokens, output_tokens, result_preview, created_at, started_at, ended_at, chain_depth, attachments, started_by, started_via, owner_instance, lease_until, \
+     resume_count, compactions, resumable, execution";
+
+/// `COLUMNS` with every name qualified by the alias `p`, for a `RETURNING` over a join.
+fn prefixed(p: &str) -> String {
+    COLUMNS.split(',').map(|c| format!("{p}.{}", c.trim())).collect::<Vec<_>>().join(", ")
+}
 
 fn secs(d: Duration) -> f64 {
     d.as_secs_f64()
@@ -254,7 +268,8 @@ pub async fn claim_pending(pool: &PgPool, limit: i64, owner: Uuid, lease: Durati
              SELECT r.id FROM agent_run r JOIN task t ON t.id = r.task_id \
              WHERE r.status = 'pending' AND t.status = 'running' \
              ORDER BY r.created_at, r.id LIMIT $1 FOR UPDATE OF r SKIP LOCKED) \
-         UPDATE agent_run SET status = 'running', started_at = now(), owner_instance = $2, \
+         UPDATE agent_run SET status = 'running', started_at = COALESCE(started_at, now()), owner_instance = $2, \
+            execution = resume_count, \
             lease_until = now() + make_interval(secs => $3) \
          WHERE id IN (SELECT id FROM picked) AND status = 'pending' \
          RETURNING {COLUMNS}"
@@ -266,28 +281,31 @@ pub async fn claim_pending(pool: &PgPool, limit: i64, owner: Uuid, lease: Durati
     .await?)
 }
 
-/// Ends a `running` run that `owner` holds (L5 fencing). `status` must be terminal. `result_preview` is cut to
+/// Ends a `running` run that `owner` holds in `execution` (L5, T14 fencing). `status` must be terminal. `result_preview` is cut to
 /// [`RESULT_PREVIEW_CHARS`] characters. It holds a FIXED core text only (D4): a model-derived ending passes `""` and the guarded text is
 /// written later by [`set_result_preview`]. An empty `result_preview` KEEPS what the row holds: finishing must not blank a preview that
-/// was stored first. A fixed text still overwrites. Returns whether this call moved the row: a foreign owner, a row recovery already took
-/// and a row that is not `running` are all no-ops (`false`), and the caller then records nothing.
+/// was stored first. A fixed text still overwrites. Returns whether this call moved the row: a foreign owner, a stale execution, a row
+/// recovery already took and a row that is not `running` are all no-ops (`false`), and the caller then records nothing.
 ///
-/// Takes any executor, so a background completion can run it inside its own transaction (see `complete_task_in_tx`).
+/// Two statements (T12): the UPDATE, then, only when it moved the row, a SEPARATE later `DELETE` of the run's transcript (a fresh snapshot,
+/// so it sees an append that held the row lock). A fenced call deletes nothing. The caller owns the transaction (a background completion
+/// runs it inside its own; pool callers use [`finish_pooled`]).
 /// A `pending` row has no owner: [`finish_pending_of_ended_tasks`] ends those.
-pub async fn finish<'e>(
-    exec: impl sqlx::PgExecutor<'e>,
+pub async fn finish(
+    conn: &mut PgConnection,
     id: Uuid,
     owner: Uuid,
+    execution: i32,
     status: RunStatus,
     counts: &RunCounts,
     result_preview: &str,
 ) -> anyhow::Result<bool> {
     anyhow::ensure!(status.is_terminal(), "finish needs a terminal status, not {}", status.as_str());
     let preview: String = result_preview.chars().take(RESULT_PREVIEW_CHARS).filter(|c| *c != '\0').collect();
-    Ok(sqlx::query(
+    let moved = sqlx::query(
         "UPDATE agent_run SET status = $2, iterations = $3, tool_calls = $4, model_calls = $5, input_tokens = $6, \
             output_tokens = $7, result_preview = CASE WHEN $8 = '' THEN result_preview ELSE $8 END, ended_at = now() \
-         WHERE id = $1 AND status = 'running' AND owner_instance = $9",
+         WHERE id = $1 AND status = 'running' AND owner_instance = $9 AND execution = $10",
     )
     .bind(id)
     .bind(status.as_str())
@@ -298,10 +316,31 @@ pub async fn finish<'e>(
     .bind(counts.output_tokens)
     .bind(preview)
     .bind(owner)
-    .execute(exec)
+    .bind(execution)
+    .execute(&mut *conn)
     .await?
     .rows_affected()
-        > 0)
+        == 1;
+    if moved {
+        sqlx::query("DELETE FROM agent_run_message WHERE run_id = $1").bind(id).execute(&mut *conn).await?;
+    }
+    Ok(moved)
+}
+
+/// [`finish`] in its own short transaction, for callers that hold a pool.
+pub async fn finish_pooled(
+    pool: &PgPool,
+    id: Uuid,
+    owner: Uuid,
+    execution: i32,
+    status: RunStatus,
+    counts: &RunCounts,
+    result_preview: &str,
+) -> anyhow::Result<bool> {
+    let mut tx = pool.begin().await?;
+    let moved = finish(&mut tx, id, owner, execution, status, counts, result_preview).await?;
+    tx.commit().await?;
+    Ok(moved)
 }
 
 /// D4 + L5: stores the GUARDED result text of a finished run (what the parent model was allowed to see), cut to [`RESULT_PREVIEW_CHARS`]
@@ -313,19 +352,20 @@ pub async fn finish<'e>(
 /// is NEVER written (the owner comparison is against NULL), only an ended one. A `pending` row is never written (it has not started).
 /// Returns whether a row moved.
 ///
-/// `Some(owner)` has no production caller today (delivery and the launcher write after the end and pass `None`). The branch is kept on
+/// `Some((owner, execution))` has no production caller today (delivery and the launcher write after the end and pass `None`). The branch is kept on
 /// purpose: it is the fenced form the spec's L5 prescribes for any write to a still-`running` row, the store tests assert it, and a
 /// future caller that writes before `finish` must pass its owner so a recovered or foreign owner is a no-op.
-pub async fn set_result_preview(pool: &PgPool, id: Uuid, owner: Option<Uuid>, text: &str) -> anyhow::Result<bool> {
+pub async fn set_result_preview(pool: &PgPool, id: Uuid, owner: Option<(Uuid, i32)>, text: &str) -> anyhow::Result<bool> {
     let preview: String = text.chars().take(RESULT_PREVIEW_CHARS).filter(|c| *c != '\0').collect();
     Ok(sqlx::query(
         "UPDATE agent_run SET result_preview = $2 WHERE id = $1 \
-           AND ((status = 'running' AND mode = 'background' AND owner_instance = $3) \
+           AND ((status = 'running' AND mode = 'background' AND owner_instance = $3 AND execution = $4) \
                 OR status NOT IN ('pending', 'running'))",
     )
     .bind(id)
     .bind(preview)
-    .bind(owner)
+    .bind(owner.map(|o| o.0))
+    .bind(owner.map(|o| o.1))
     .execute(pool)
     .await?
     .rows_affected()
@@ -335,12 +375,13 @@ pub async fn set_result_preview(pool: &PgPool, id: Uuid, owner: Option<Uuid>, te
 /// D4: a foreground run is admitted with an empty `task_text`; once its `on_tool_call` guards passed and the run starts, the task is
 /// stored here (guards cannot rewrite agent arguments, so a refused call never stores one). Only a `running` row owned by `owner` is
 /// touched (L5).
-pub async fn set_task_text(pool: &PgPool, id: Uuid, owner: Uuid, text: &str) -> anyhow::Result<bool> {
+pub async fn set_task_text(pool: &PgPool, id: Uuid, owner: Uuid, execution: i32, text: &str) -> anyhow::Result<bool> {
     let text: String = text.chars().filter(|c| *c != '\0').collect();
-    Ok(sqlx::query("UPDATE agent_run SET task_text = $2 WHERE id = $1 AND status = 'running' AND owner_instance = $3")
+    Ok(sqlx::query("UPDATE agent_run SET task_text = $2 WHERE id = $1 AND status = 'running' AND owner_instance = $3 AND execution = $4")
         .bind(id)
         .bind(text)
         .bind(owner)
+        .bind(execution)
         .execute(pool)
         .await?
         .rows_affected()
@@ -350,15 +391,17 @@ pub async fn set_task_text(pool: &PgPool, id: Uuid, owner: Uuid, text: &str) -> 
 /// R3 and the Task-2 deferred note 8: a `pending` run whose task is no longer running (cancelled, timed out, or erased) can never be
 /// claimed. It ends `timed_out` when its task did, else `cancelled`. Returns the rows moved. The agent pass calls it before every claim.
 pub async fn finish_pending_of_ended_tasks(pool: &PgPool) -> anyhow::Result<Vec<RunRow>> {
-    Ok(sqlx::query_as(
-        "UPDATE agent_run r SET status = CASE WHEN t.status = 'timed_out' THEN 'timed_out' ELSE 'cancelled' END, ended_at = now(), \
-            result_preview = 'the task ended before the run started' \
-         FROM agent_run a LEFT JOIN task t ON t.id = a.task_id \
-         WHERE r.id = a.id AND r.status = 'pending' AND (t.id IS NULL OR t.status <> 'running') \
-         RETURNING r.id, r.profile, r.mode, r.principal, r.conversation_id, r.channel_instance_id, r.conversation_ref, \
-            r.parent_turn_id, r.parent_tool_use_id, r.task_id, r.status, r.profile_snapshot, r.effective_tools, r.model, r.task_text, \
-            r.iterations, r.tool_calls, r.model_calls, r.input_tokens, r.output_tokens, r.result_preview, r.created_at, r.started_at, r.ended_at, r.chain_depth, r.attachments, r.started_by, r.started_via, r.owner_instance, r.lease_until",
-    )
+    let returning = prefixed("r");
+    Ok(sqlx::query_as(&format!(
+        "WITH ended AS ( \
+             UPDATE agent_run r SET status = CASE WHEN t.status = 'timed_out' THEN 'timed_out' ELSE 'cancelled' END, ended_at = now(), \
+                result_preview = 'the task ended before the run started' \
+             FROM agent_run a LEFT JOIN task t ON t.id = a.task_id \
+             WHERE r.id = a.id AND r.status = 'pending' AND (t.id IS NULL OR t.status <> 'running') \
+             RETURNING {returning}), \
+         gone AS (DELETE FROM agent_run_message WHERE run_id IN (SELECT id FROM ended)) \
+         SELECT * FROM ended"
+    ))
     .fetch_all(pool)
     .await?)
 }
@@ -390,24 +433,244 @@ pub async fn release_leases(pool: &PgPool, owner: Uuid) -> anyhow::Result<u64> {
         .rows_affected())
 }
 
-/// L6 recovery: ends up to `limit` `running` rows whose lease lapsed (or is NULL: a pre-lease row of a dead process) as `failed` with
-/// [`RECOVERED_PREVIEW`], clears the owner (so the former owner's fenced writes are no-ops) and returns the rows as updated. One
-/// statement: the rows are picked `FOR UPDATE SKIP LOCKED`, so concurrent recoverers never take the same row. The caller completes the
-/// tasks of the background rows AFTER this commits (lock order task -> agent_run; never nested), and counts metrics from the result.
-pub async fn recover_expired(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<RunRow>> {
-    Ok(sqlx::query_as(&format!(
-        "WITH picked AS MATERIALIZED ( \
-             SELECT id FROM agent_run \
-             WHERE status = 'running' AND (lease_until IS NULL OR lease_until < now()) \
-             ORDER BY created_at, id LIMIT $1 FOR UPDATE SKIP LOCKED) \
-         UPDATE agent_run SET status = 'failed', ended_at = now(), result_preview = $2, owner_instance = NULL \
-         WHERE id IN (SELECT id FROM picked) AND status = 'running' \
-         RETURNING {COLUMNS}"
+/// The outcome of one recovery pass (T6).
+#[derive(Debug, Clone, Default)]
+pub struct Recovered {
+    /// Background rows put back to `pending` (resume_count already incremented); their transcripts are kept.
+    pub requeued: Vec<RunRow>,
+    /// Rows ended `failed` with [`RECOVERED_PREVIEW`] (cycle 5 behaviour); their transcripts were deleted.
+    pub failed: Vec<RunRow>,
+}
+
+/// L6 + T6 recovery, ONE short transaction: (1) one UPDATE over up to `limit` `running` rows whose lease lapsed (or is NULL: a pre-lease row
+/// of a dead process), picked `FOR UPDATE SKIP LOCKED` so concurrent recoverers never take the same row. A `CASE` decides per row:
+/// REQUEUE (`pending`, owner and lease cleared, `resume_count + 1`, preview emptied, `ended_at` NULL) when the row is `background`,
+/// `resumable`, `resume_count < max_resumes` and its task is `running` with a deadline ahead; otherwise FAIL as cycle 5 (`failed`,
+/// [`RECOVERED_PREVIEW`], owner cleared, so the former owner's fenced writes are no-ops). The picked set is a MATERIALIZED CTE (a plain subquery in `FROM` let the planner re-run the `LIMIT` per row). The task is read without a lock (see the spec's T6). (2) A second
+/// statement deletes the transcripts of the FAILED ids (a fresh snapshot while the row locks are held). The caller completes the tasks of
+/// the failed background rows AFTER this commits (lock order task -> agent_run) and counts metrics from the result.
+pub async fn recover_expired(pool: &PgPool, limit: i64, max_resumes: i32) -> anyhow::Result<Recovered> {
+    let returning = prefixed("r");
+    let mut tx = pool.begin().await?;
+    let rows: Vec<RunRow> = sqlx::query_as(&format!(
+        "WITH q AS MATERIALIZED ( \
+             SELECT a.id, (a.mode = 'background' AND a.resumable AND a.resume_count < $3 \
+                           AND t.status = 'running' AND t.deadline_at > now()) AS requeue \
+             FROM agent_run a LEFT JOIN task t ON t.id = a.task_id \
+             WHERE a.status = 'running' AND (a.lease_until IS NULL OR a.lease_until < now()) \
+             ORDER BY a.created_at, a.id LIMIT $1 FOR UPDATE OF a SKIP LOCKED) \
+         UPDATE agent_run r SET \
+            status = CASE WHEN q.requeue THEN 'pending' ELSE 'failed' END, \
+            ended_at = CASE WHEN q.requeue THEN NULL ELSE now() END, \
+            result_preview = CASE WHEN q.requeue THEN '' ELSE $2 END, \
+            owner_instance = NULL, \
+            lease_until = CASE WHEN q.requeue THEN NULL ELSE r.lease_until END, \
+            resume_count = r.resume_count + CASE WHEN q.requeue THEN 1 ELSE 0 END \
+         FROM q \
+         WHERE r.id = q.id AND r.status = 'running' \
+         RETURNING {returning}"
     ))
     .bind(limit)
     .bind(RECOVERED_PREVIEW)
+    .bind(max_resumes)
+    .fetch_all(&mut *tx)
+    .await?;
+    let (requeued, failed): (Vec<RunRow>, Vec<RunRow>) = rows.into_iter().partition(|r| r.status == "pending");
+    if !failed.is_empty() {
+        let ids: Vec<Uuid> = failed.iter().map(|r| r.id).collect();
+        sqlx::query("DELETE FROM agent_run_message WHERE run_id = ANY($1)").bind(ids).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(Recovered { requeued, failed })
+}
+
+/// T3 backstop: deletes the transcript rows of runs that ended (not `pending`, not `running`) more than `grace` ago. Only a code path that
+/// forgot its own delete can leave any. Returns the number of rows deleted.
+///
+/// BACKSTOP ONLY: every ending path (`finish`, `recover_expired`, `finish_pending_of_ended_tasks`) deletes the transcript itself in the same
+/// transaction, so in a healthy system `agent_run_message` holds rows of live (`running`/`pending`) runs only and this finds nothing. That is
+/// why it needs no index on `ended_at`: it runs rarely, the table is small by construction, and the join is driven by the primary key
+/// `(run_id, seq)` of `agent_run_message`. Do not rely on it for correctness.
+pub async fn sweep_ended_transcripts(pool: &PgPool, grace: Duration) -> anyhow::Result<u64> {
+    Ok(sqlx::query(
+        "DELETE FROM agent_run_message m USING agent_run r \
+         WHERE m.run_id = r.id AND r.status NOT IN ('pending', 'running') AND r.ended_at < now() - make_interval(secs => $1)",
+    )
+    .bind(secs(grace))
+    .execute(pool)
+    .await?
+    .rows_affected())
+}
+
+/// The outcome of a transcript write: the row was ours (`Appended`) or a foreign owner, a stale execution or an ended run fenced it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Appended {
+    Appended,
+    Fenced,
+}
+
+/// The outcome of [`compact_transcript`]: the compaction was written (`Compacted`) or a foreign owner, a stale execution or an ended run
+/// fenced it and nothing changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compacted {
+    Compacted,
+    Fenced,
+}
+
+/// One stored transcript row.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct StoredRow {
+    pub seq: i32,
+    pub role: String,
+    pub content: Value,
+    pub prompt_tokens: Option<i32>,
+}
+
+/// T4/T12/T14: ONE transaction. Its FIRST statement is the owner-, execution- and status-conditional counters UPDATE, which is the row
+/// lock and the fence: no row means [`Appended::Fenced`] and nothing is inserted. Otherwise the rows go in at consecutive `seq` from
+/// `first_seq`, their content passed through the `message` table's NUL scrub.
+pub async fn append_transcript(
+    conn: &mut PgConnection,
+    run: Uuid,
+    owner: Uuid,
+    execution: i32,
+    first_seq: i32,
+    rows: &[(&str, &Value, Option<i32>)],
+    counts: &RunCounts,
+) -> anyhow::Result<Appended> {
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    if !write_counts(&mut tx, run, owner, execution, counts, None).await? {
+        return Ok(Appended::Fenced);
+    }
+    for (i, (role, content, prompt_tokens)) in rows.iter().enumerate() {
+        let seq = first_seq
+            .checked_add(i32::try_from(i)?)
+            .ok_or_else(|| anyhow::anyhow!("transcript seq overflow: first_seq {first_seq} + {i}"))?;
+        // Cloned only when it holds a NUL; the common row is bound as it is.
+        let scrubbed;
+        let content: &Value = if crate::text::contains_nul(content) {
+            let mut c = (*content).clone();
+            crate::text::scrub_nul(&mut c);
+            scrubbed = c;
+            &scrubbed
+        } else {
+            content
+        };
+        sqlx::query("INSERT INTO agent_run_message (run_id, seq, role, content, prompt_tokens) VALUES ($1, $2, $3, $4, $5)")
+            .bind(run)
+            .bind(seq)
+            .bind(role)
+            .bind(content)
+            .bind(prompt_tokens)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(Appended::Appended)
+}
+
+/// The conditional counters UPDATE shared by appends and compactions; `compaction` also sets the summary, the cut and `compactions + 1`,
+/// but only when its cut is not behind the stored one (a stale compaction changes neither the summary, the cut nor the count; a NULL
+/// `$9` compares as unknown, so an append changes none of them).
+async fn write_counts(
+    conn: &mut PgConnection,
+    run: Uuid,
+    owner: Uuid,
+    execution: i32,
+    c: &RunCounts,
+    compaction: Option<(&str, i32)>,
+) -> anyhow::Result<bool> {
+    let summary = compaction.map(|c| crate::text::scrub_nul_str(c.0).into_owned());
+    let through = compaction.map(|c| c.1);
+    Ok(sqlx::query(
+        "UPDATE agent_run SET iterations = $4, tool_calls = $5, model_calls = $6, input_tokens = $7, output_tokens = $8, \
+            transcript_summary = CASE WHEN $9::int >= COALESCE(compacted_through_seq, 0) THEN $10 ELSE transcript_summary END, \
+            compacted_through_seq = CASE WHEN $9::int >= COALESCE(compacted_through_seq, 0) THEN $9 ELSE compacted_through_seq END, \
+            compactions = compactions + CASE WHEN $9::int >= COALESCE(compacted_through_seq, 0) THEN 1 ELSE 0 END \
+         WHERE id = $1 AND owner_instance = $2 AND execution = $3 AND status = 'running'",
+    )
+    .bind(run)
+    .bind(owner)
+    .bind(execution)
+    .bind(c.iterations)
+    .bind(c.tool_calls)
+    .bind(c.model_calls)
+    .bind(c.input_tokens)
+    .bind(c.output_tokens)
+    .bind(through)
+    .bind(summary)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// T5: turns the run's `resumable` flag off (it only ever goes true -> false); owner- and execution-conditional. Returns whether it wrote.
+pub async fn mark_not_resumable(pool: &PgPool, run: Uuid, owner: Uuid, execution: i32) -> anyhow::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE agent_run SET resumable = false \
+         WHERE id = $1 AND owner_instance = $2 AND execution = $3 AND status = 'running'",
+    )
+    .bind(run)
+    .bind(owner)
+    .bind(execution)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// T9: ONE transaction. The first statement is the conditional counters UPDATE (lock and fence) that also stores the summary, the cut and
+/// `compactions + 1` (the cut never moves backwards: `GREATEST` with the stored one, so a stale smaller `through_seq` only re-deletes rows
+/// that are already gone); then the rows folded into the summary (`seq <= through_seq`) are deleted. No row from the first statement:
+/// [`Compacted::Fenced`], nothing deleted.
+pub async fn compact_transcript(
+    conn: &mut PgConnection,
+    run: Uuid,
+    owner: Uuid,
+    execution: i32,
+    summary: &str,
+    through_seq: i32,
+    counts: &RunCounts,
+) -> anyhow::Result<Compacted> {
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    if !write_counts(&mut tx, run, owner, execution, counts, Some((summary, through_seq))).await? {
+        return Ok(Compacted::Fenced);
+    }
+    sqlx::query("DELETE FROM agent_run_message WHERE run_id = $1 AND seq <= $2").bind(run).bind(through_seq).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Compacted::Compacted)
+}
+
+/// T7: the summary, the cut and the stored rows after it, in `seq` order. The head and the rows come from ONE statement (one snapshot), so
+/// a concurrent compaction cannot drop rows between them. The rows are the CONTIGUOUS run starting at `compacted_through + 1` (1 when there
+/// is no cut): the first gap ends the list, so a hole never yields a transcript with a missing middle.
+pub async fn load_transcript(pool: &PgPool, run: Uuid) -> anyhow::Result<(Option<String>, Option<i32>, Vec<StoredRow>)> {
+    let recs = sqlx::query(
+        "SELECT a.transcript_summary, a.compacted_through_seq, m.seq, m.role, m.content, m.prompt_tokens \
+         FROM agent_run a LEFT JOIN agent_run_message m ON m.run_id = a.id AND m.seq > COALESCE(a.compacted_through_seq, 0) \
+         WHERE a.id = $1 ORDER BY m.seq",
+    )
+    .bind(run)
     .fetch_all(pool)
-    .await?)
+    .await?;
+    let Some(first) = recs.first() else { return Ok((None, None, Vec::new())) };
+    let summary: Option<String> = first.try_get("transcript_summary")?;
+    let through: Option<i32> = first.try_get("compacted_through_seq")?;
+    let mut rows: Vec<StoredRow> = Vec::new();
+    let mut expect = through.unwrap_or(0).checked_add(1).ok_or_else(|| anyhow::anyhow!("transcript cut overflow"))?;
+    for r in &recs {
+        let Some(seq) = r.try_get::<Option<i32>, _>("seq")? else { break };
+        if seq != expect {
+            break;
+        }
+        rows.push(StoredRow { seq, role: r.try_get("role")?, content: r.try_get("content")?, prompt_tokens: r.try_get("prompt_tokens")? });
+        expect = match expect.checked_add(1) {
+            Some(n) => n,
+            None => break,
+        };
+    }
+    Ok((summary, through, rows))
 }
 
 /// A background run whose row ended but whose task is still `running` (L6 state-keyed sweep).

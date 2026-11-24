@@ -194,7 +194,7 @@ async fn world_full(router: Router, jobs: FakeJobRunner, cap: FakeCapability, to
     let sink = Arc::new(RecordingSink::default());
     let mut deps = rich_deps(pool.clone(), router.clone(), cap.clone(), sink.clone());
     deps.jobs = jobs.clone();
-    deps.background = Arc::new(BackgroundJobs::new(BackgroundConfig { poll_interval: POLL, ..Default::default() }));
+    deps.background = Arc::new(BackgroundJobs::new(BackgroundConfig { poll_interval: POLL, agent_run_max_resumes: 0, ..Default::default() }));
     if let Some(limits) = limits {
         deps.turn_control = Arc::new(TurnControl::new(Duration::from_secs(60)).with_agent_run_limits(limits));
     }
@@ -1053,14 +1053,16 @@ async fn a_failed_task_completion_in_recovery_is_retried_by_the_sweep() {
 }
 
 #[tokio::test]
-async fn a_duplicate_in_flight_registration_fails_the_run_and_its_task() {
+async fn a_duplicate_in_flight_registration_is_refused_without_a_write() {
     let w = world(Router::new(vec![calls(&[start_call("c1", "go")]), text_turn("started")])).await;
     turn(&w).await;
     let task_id = TaskId(the_run(&w.pool).await.task_id.unwrap());
     let held = w.deps.background.register_agent(task_id).expect("first registration");
     assert!(w.deps.background.register_agent(task_id).is_none(), "a second registration of the same task is refused");
     start_runs(&w).await; // the claim finds the task already in flight
-    eventually("the duplicate's run and task end failed", || async { the_run(&w.pool).await.status == "failed" && task_status(&w.pool, task_id.0).await == "failed" }).await;
+    // T14: the refusal writes nothing (ending the row would fail the new claim): the row stays `running` and its task `running`.
+    assert_eq!(the_run(&w.pool).await.status, "running");
+    assert_eq!(task_status(&w.pool, task_id.0).await, "running");
     assert!(w.router.run_requests().is_empty(), "the duplicate never ran");
     drop(held);
     assert!(w.deps.background.register_agent(task_id).is_some(), "the slot is free again once the holder is gone");

@@ -165,7 +165,7 @@ fn changelog_state_gaps_and_spec() {
     assert!(!changelog.contains("subagents are not wired yet"), "stale 'not wired' text");
     assert_mentions("scenario-gaps.md", &read_norm("docs/scenario-gaps.md"), &["Supported (`kubeclaw/run_agent`, `kubeclaw/start_agent`)"]);
     let state = read_norm("docs/PROJECT-STATE.md");
-    for n in 291..=319 {
+    for n in 291..=326 {
         assert!(state.contains(&format!("{n}. **")), "PROJECT-STATE risk {n}");
     }
     assert_mentions(
@@ -183,8 +183,30 @@ fn changelog_state_gaps_and_spec() {
             "317. **At-most-once is not promised for the in-flight tool calls of a fenced run.**",
             "318. **A background task past its deadline is left to the deadline sweeper.**",
             "319. **A foreground run can be recovered while it is still running.**",
+            "320. **A background run's conversation is at rest in Postgres while it runs.**",
+            "321. **A resumed run may repeat a side effect the model chose to retry.**",
+            "322. **A crash mid-batch discards the batch's finished results.**",
+            "323. **The media budget is per execution.**",
+            "324. **Inner tool images are not restored after a restart.**",
+            "325. **Fencing has a gap while persistence is off.**",
+            "326. **A crash loop is bounded by max resumes, not prevented.**",
         ],
     );
+    assert_mentions(
+        "INSTALL",
+        &read_norm("docs/INSTALL.md"),
+        &[
+            "**Run transcripts, resume and compaction.**",
+            "`0077_agent_run_transcript.sql`",
+            "`KUBECLAW_AGENT_RUN_MAX_RESUMES=0`",
+            "it may or may not have completed. Check before repeating it.",
+            "At most 3 compactions per run",
+            "`kubeclaw_agent_run_resumes_total{profile}`",
+        ],
+    );
+    assert!(!read_norm("docs/INSTALL.md").contains("Runs are not resumed"), "stale text");
+    assert_mentions("CHANGELOG.md", &read_norm("CHANGELOG.md"), &["- Agent run transcripts (", "`0077_agent_run_transcript.sql`"]);
+    assert_mentions("the original spec", &read_norm("docs/specs/2026-11-21-v2-subagents.md"), &["Implementation note (transcripts)", "2026-11-24-v2-agent-run-transcripts.md"]);
     assert_mentions("the spec", &read_norm("docs/specs/2026-11-21-v2-subagents.md"), &["Implementation note (R11)"]);
 }
 

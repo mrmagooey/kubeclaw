@@ -138,7 +138,7 @@ impl TurnAgentLauncher {
             CapabilityAdmit::TurnEnded => return Ok(AgentRunOutcome::TurnEnded),
         };
         let started = std::time::Instant::now();
-        if let Err(error) = agent_run::set_task_text(&deps.pool, adm.run_id, adm.owner, &adm.task).await {
+        if let Err(error) = agent_run::set_task_text(&deps.pool, adm.run_id, adm.owner, 0, &adm.task).await {
             tracing::warn!(?error, run = %adm.run_id, "could not store the task text of a capability-started subagent run");
         }
         // The window shrinks by what listing and admission took; the deadline covers the turn's inner-semaphore wait too (it is inside `run`).
@@ -164,6 +164,7 @@ impl TurnAgentLauncher {
                     notices: Vec::new(),
                     deliveries: Vec::new(),
                     unforwarded: 0,
+                    fenced: false,
                 };
                 settle_foreground(deps, &mut adm, &cancelled, started).await;
                 return Ok(AgentRunOutcome::TurnEnded);

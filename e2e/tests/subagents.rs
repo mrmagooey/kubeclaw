@@ -59,6 +59,15 @@ struct Env {
 
 /// `grant_http_get = false` seeds the registry tool without `tool:http_get` for the user.
 fn env(grant_http_get: bool) -> Result<Env> {
+    env_with(grant_http_get, false)
+}
+
+/// The tool a run can reach that outlasts a coordinator restart: the reference `tool-slow` image registered as a FOREGROUND tool (a run is
+/// never offered a background registry tool), sleeping `arguments.seconds`.
+const SLOW: &str = "slowfg";
+
+/// `env` with `slow` also registering and granting `SLOW` (its manifest timeout raised so a long sleep is not cut by the 30 s default).
+fn env_with(grant_http_get: bool, slow: bool) -> Result<Env> {
     let serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     ensure_control_plane()?;
     Cleanup::sweep();
@@ -68,7 +77,15 @@ fn env(grant_http_get: bool) -> Result<Env> {
         grants.push("tool:http_get");
         extra.extend(["--grant-tool", "http_get"]);
     }
+    let slow_registration = format!("{SLOW}:tool-slow:e2e:");
+    if slow {
+        grants.push("tool:slowfg");
+        extra.extend(["--register-tool", slow_registration.as_str(), "--grant-tool", SLOW]);
+    }
     let credential = seed_e2e_fixture_with_capability_and(CHANNEL, USER, &grants, &[], &extra)?;
+    if slow {
+        psql_scalar(&format!("UPDATE tool_manifest SET timeout_seconds = 300 WHERE name = '{SLOW}'"))?;
+    }
     let credential_file = write_temp_credential("sa", &credential);
     let binary = channel_http_binary()?;
     let coord_pf = PortForward::start("coordinator", 9000)?;
@@ -206,12 +223,19 @@ fn cancelling_a_background_subagent_ends_it() -> Result<()> {
     Ok(())
 }
 
+/// Docs/specs/2026-11-24-v2-agent-run-transcripts.md: a coordinator restart no longer fails a background run. The recovered row is requeued
+/// `pending` (`resume_count` 1), claimed again by the new process and run to the end; its task completes with the model's real result.
+/// The model call held at the restart was never stored, so the resumed run repeats it: fake-llm holds that call again (`DELAY_MS` is in the
+/// task row, which is the last user message), another 60 s, which the run's deadline allows. The older behaviour (`failed` /
+/// `coordinator_restarted`) is `KUBECLAW_AGENT_RUN_MAX_RESUMES=0`, a coordinator-wide setting that is not per test, so it stays covered by the
+/// coordinator integration tests (`max_resumes_zero_fails_as_before`).
 #[test]
-fn a_background_run_is_recovered_after_a_coordinator_restart() -> Result<()> {
+fn a_background_run_resumes_after_a_coordinator_restart() -> Result<()> {
     let env = env(true)?;
     let conv = unique("sa-conv");
-    // The run's first model call is held 60 s (see cancelling_a_background_subagent_ends_it for the `\u004d` spelling), so the run is
-    // still `running` in the old coordinator process when the Pod is restarted.
+    // The run's first model call is held 60 s, so the run is still `running` in the old coordinator process when the Pod is restarted.
+    // The parent's own message must not carry the literal `DELAY_MS` directive (it would hold the PARENT's reply): `\u004d` is JSON for
+    // `M`, so the run's task decodes to `DELAY_MS:60000 hold` (see cancelling_a_background_subagent_ends_it).
     let started = env.say(&conv, "CALL_TOOL:kubeclaw/start_agent:{\"profile\":\"general\",\"task\":\"DELAY_\\u004dS:60000 hold\"}")?;
     assert!(started.contains("started: subagent general:"), "{started}");
     let id = env.agent_task_ids(&conv)?.into_iter().next().ok_or_else(|| anyhow!("no agent task row"))?;
@@ -220,25 +244,117 @@ fn a_background_run_is_recovered_after_a_coordinator_restart() -> Result<()> {
         Ok((run("status")? == "running" && run("owner_instance IS NOT NULL AND lease_until IS NOT NULL")? == "t").then_some(()))
     })?;
     let old_owner = run("owner_instance::text")?;
+    assert_eq!(run("resume_count")?, "0");
     // The 15 s e2e lease is in effect (the default is 60 s): a renewal sets `lease_until` to at most now + 15 s.
     assert_eq!(run("lease_until < now() + interval '16 seconds'")?, "t", "the e2e profile's 15 s agent run lease is not in effect");
+    let counters = |row: &str| -> (i64, i64, i64) {
+        let mut p = row.split('/').map(|n| n.parse::<i64>().unwrap_or(-1));
+        (p.next().unwrap_or(-1), p.next().unwrap_or(-1), p.next().unwrap_or(-1))
+    };
+    let before = run("iterations || '/' || tool_calls || '/' || model_calls")?;
+    let (it0, tc0, mc0) = counters(&before);
     // A graceful `Recreate` rollout releases the lease (lease_until = now), so the new Pod recovers the row on its first agent pass;
     // after a crash it would take up to one lease (15 s in this profile).
     restart_deployment_and_wait_stable("coordinator", "app=coordinator")?;
     wait_until(
-        "the run to be recovered as failed",
-        Duration::from_secs(60),
+        "the run to be requeued and claimed again (resume_count 1, a new owner)",
+        Duration::from_secs(90),
         Duration::from_secs(1),
-        || Ok((run("status")? == "failed").then_some(())),
-        || format!("run {:?} owner {:?}", run("status"), run("owner_instance::text")),
+        || {
+            let claimed = run("resume_count")? == "1" && run("status")? == "running" && run(&format!("owner_instance IS NOT NULL AND owner_instance <> '{old_owner}'::uuid"))? == "t";
+            Ok(claimed.then_some(()))
+        },
+        || format!("run {:?} resume_count {:?} owner {:?}", run("status"), run("resume_count"), run("owner_instance::text")),
     )?;
-    assert_eq!(run("result_preview")?, "the coordinator restarted while this run was in progress");
-    assert_eq!(run(&format!("owner_instance IS DISTINCT FROM '{old_owner}'::uuid"))?, "t", "the owner changed or was cleared");
-    wait_for("the task to end (completed with an error) with coordinator_restarted", || format!("{:?}", psql_scalar(&format!("SELECT status FROM task WHERE id = '{id}'"))), || {
-        let text = psql_scalar(&format!("SELECT COALESCE(result_content->0->>'text', '') FROM task WHERE id = '{id}' AND status = 'failed'"))?;
-        Ok((text == "coordinator_restarted").then_some(()))
+    // The resumed run repeats the held call (another 60 s) and then ends with the model's real result.
+    wait_for("the run to complete", || format!("{:?}", run("status")), || Ok((run("status")? == "completed").then_some(())))?;
+    assert_eq!(run("resume_count")?, "1", "exactly one resume");
+    assert_eq!(run("execution")?, "1", "the resumed run is the claim's execution 1");
+    let after = run("iterations || '/' || tool_calls || '/' || model_calls")?;
+    let (it1, tc1, mc1) = counters(&after);
+    assert!(it1 >= it0 && tc1 >= tc0 && mc1 >= mc0, "counters continue across the resume: before {before}, after {after}");
+    assert!(it1 >= 1 && mc1 >= 1, "the resumed run did its model call: {after}");
+    let text = wait_for("the task to complete with the run's result", || format!("{:?}", psql_scalar(&format!("SELECT status FROM task WHERE id = '{id}'"))), || {
+        let text = psql_scalar(&format!("SELECT COALESCE(result_content->0->>'text', '') FROM task WHERE id = '{id}' AND status = 'completed'"))?;
+        Ok((!text.is_empty()).then_some(text))
     })?;
-    assert_eq!(psql_scalar(&format!("SELECT result_is_error FROM task WHERE id = '{id}'"))?, "t");
+    assert!(text.contains("hold"), "the model's real result (it echoes the task), not coordinator_restarted: {text}");
+    assert_eq!(psql_scalar(&format!("SELECT result_is_error FROM task WHERE id = '{id}'"))?, "f");
+    assert_eq!(
+        psql_scalar(&format!("SELECT count(*) FROM agent_run_message m JOIN agent_run r ON r.id = m.run_id WHERE r.task_id = '{id}'"))?,
+        "0",
+        "the transcript is deleted when the run ends"
+    );
+    Ok(())
+}
+
+/// Docs/specs/2026-11-24-v2-agent-run-transcripts.md T7: the resumed run continues from its STORED history. The run's tool step is in
+/// flight at the restart: the assistant row (the `tool_use`) is stored before dispatch, the tool's result never is, so the resume closes
+/// that call with the synthetic result (`RESUME_ORPHAN_TEXT`) and does NOT run the tool again. fake-llm's `RUN_CALL_TOOL_COUNT_IMAGES:` run
+/// script answers after the tool result with `run images: <n>; tool result: <text>`, so the task's final text shows what the model was
+/// given. The tool is `slowfg` (`reference/tool-slow` registered as a foreground tool, 120 s), the only slow tool a run can reach: a
+/// run is never offered a background registry tool.
+#[test]
+fn a_resumed_run_sees_the_synthetic_result_of_a_tool_in_flight_at_the_restart() -> Result<()> {
+    let env = env_with(true, true)?;
+    let conv = unique("sa-conv");
+    let task = format!("RUN_CALL_TOOL_COUNT_IMAGES:{SLOW}:{{\"seconds\":120}}");
+    let started = env.say(&conv, &format!("CALL_TOOL:kubeclaw/start_agent:{}", json!({"profile": "general", "task": task})))?;
+    assert!(started.contains("started: subagent general:"), "{started}");
+    let id = env.agent_task_ids(&conv)?.into_iter().next().ok_or_else(|| anyhow!("no agent task row"))?;
+    let run = |col: &str| psql_scalar(&format!("SELECT {col} FROM agent_run WHERE task_id = '{id}'"));
+    let stored = || psql_scalar(&format!("SELECT count(*) FROM agent_run_message m JOIN agent_run r ON r.id = m.run_id WHERE r.task_id = '{id}'"));
+    // The assistant row is stored before the tool is dispatched, and the tool result only after the 120 s sleep: one row means in flight.
+    wait_for("the tool_use row to be stored (the tool step in flight)", || format!("{:?}/{:?}", run("status"), stored()), || Ok((stored()? == "1" && run("status")? == "running").then_some(())))?;
+    let old_owner = run("owner_instance::text")?;
+    restart_deployment_and_wait_stable("coordinator", "app=coordinator")?;
+    wait_until(
+        "the run to be requeued and claimed again (resume_count 1, a new owner)",
+        Duration::from_secs(90),
+        Duration::from_secs(1),
+        || Ok((run("resume_count")? == "1" && run(&format!("owner_instance IS NOT NULL AND owner_instance <> '{old_owner}'::uuid"))? == "t").then_some(())),
+        || format!("run {:?} resume_count {:?} owner {:?}", run("status"), run("resume_count"), run("owner_instance::text")),
+    )?;
+    let text = wait_for("the task to complete with the run's result", || format!("{:?} / {:?}", psql_scalar(&format!("SELECT status FROM task WHERE id = '{id}'")), run("status")), || {
+        let text = psql_scalar(&format!("SELECT COALESCE(result_content->0->>'text', '') FROM task WHERE id = '{id}' AND status = 'completed'"))?;
+        Ok((!text.is_empty()).then_some(text))
+    })?;
+    assert!(text.contains("may or may not have completed"), "the model saw the synthetic result of the in-flight call: {text}");
+    assert!(!text.contains("coordinator_restarted"), "{text}");
+    assert_eq!((run("status")?.as_str(), run("resume_count")?.as_str(), run("execution")?.as_str()), ("completed", "1", "1"));
+    assert_eq!(run("tool_calls")?, "1", "the tool call counted once: it was not run again");
+    assert_eq!(run("model_calls")?, "2", "the call before the restart (stored) and the one after it");
+    assert_eq!(stored()?, "0", "the transcript is deleted when the run ends");
+    Ok(())
+}
+
+/// Docs/specs/2026-11-24-v2-agent-run-transcripts.md T8, the fallback half. `PAD_TOKENS:200000` in the run's task (inside the call's path,
+/// since the `CALL_TOOL:` directive must lead) inflates the `usage.input_tokens` fake-llm reports, which becomes the measured size of the
+/// run's assistant row, so the second iteration is over the context limit. The run has only one tool_use/tool_result pair, so there is no
+/// safe cut to fold and it ends with the final report call (`context_exhausted`) exactly as before transcripts, with no compaction.
+/// A COMPACTION e2e is not possible on fake-llm today: a run script has at most one tool step (the tool-result rule answers with text), so a
+/// run never has two steps to fold one of; compaction is covered by the coordinator integration tests (`a_run_compacts_instead_of_ending`).
+/// The directive is spelled `PAD_TOKENS` in the parent's raw message so the PARENT turn is not padded.
+#[test]
+fn a_background_run_with_nothing_to_fold_ends_with_the_report_at_the_context_limit() -> Result<()> {
+    let env = env(true)?;
+    let conv = unique("sa-conv");
+    let task = "CALL_TOOL:http_get:{\"path\":\"/get?m=compact-marker-6001&p=PAD_TOKENS:200000\"}";
+    let raw = format!("CALL_TOOL:kubeclaw/start_agent:{}", json!({"profile": "general", "task": task})).replace("PAD_TOKENS", "\\u0050AD_TOKENS");
+    let started = env.say(&conv, &raw)?;
+    assert!(started.contains("started: subagent general:"), "{started}");
+    let id = env.agent_task_ids(&conv)?.into_iter().next().ok_or_else(|| anyhow!("no agent task row"))?;
+    let run = |col: &str| psql_scalar(&format!("SELECT {col} FROM agent_run WHERE task_id = '{id}'"));
+    wait_for("the run to end", || format!("{:?}", run("status")), || Ok((!["pending", "running"].contains(&run("status")?.as_str())).then_some(())))?;
+    let summary = run("status || '/' || compactions || '/' || iterations || '/' || model_calls || '/' || tool_calls")?;
+    assert_eq!(run("status")?, "context_exhausted", "the run ended with the report: {summary}");
+    assert_eq!(run("compactions")?, "0", "nothing to fold, so no compaction: {summary}");
+    assert_eq!(run("tool_calls")?, "1", "{summary}");
+    assert_eq!(
+        psql_scalar(&format!("SELECT count(*) FROM agent_run_message m JOIN agent_run r ON r.id = m.run_id WHERE r.task_id = '{id}'"))?,
+        "0",
+        "the transcript is deleted when the run ends"
+    );
     Ok(())
 }
 

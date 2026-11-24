@@ -62,12 +62,15 @@ impl Router {
         })
     }
     async fn wait_run_request(&self) {
+        self.wait_run_request_count(1).await;
+    }
+    async fn wait_run_request_count(&self, n: usize) {
         tokio::time::timeout(WAIT, async {
             loop {
                 let notified = self.entered.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if self.run_requests.load(std::sync::atomic::Ordering::SeqCst) >= 1 {
+                if self.run_requests.load(std::sync::atomic::Ordering::SeqCst) >= n {
                     return;
                 }
                 notified.await;
@@ -122,22 +125,33 @@ struct World {
 }
 
 /// One "process": its own `TurnDeps`, `BackgroundJobs` (so its own instance id) and `LiveTurns`, on the shared pool.
+///
+/// The cycle 5 tests below assert `failed` for a recovered run, so this helper runs with `agent_run_max_resumes: 0` (the setting that restores
+/// that behaviour); the resume tests use `instance_with`.
 fn instance(pool: &PgPool, router: Arc<Router>, lease: Duration) -> Arc<TurnDeps> {
+    instance_with(pool, router, lease, 0)
+}
+
+fn instance_with(pool: &PgPool, router: Arc<Router>, lease: Duration, max_resumes: i32) -> Arc<TurnDeps> {
     let mut deps = rich_deps(pool.clone(), router, Arc::new(FakeCapability::new(vec![], Default::default())), Arc::new(RecordingSink::default()));
     deps.jobs = Arc::new(FakeJobRunner::new(Default::default()));
-    deps.background = Arc::new(BackgroundJobs::new(BackgroundConfig { poll_interval: POLL, agent_run_lease: lease, ..Default::default() }));
+    deps.background = Arc::new(BackgroundJobs::new(BackgroundConfig { poll_interval: POLL, agent_run_lease: lease, agent_run_max_resumes: max_resumes, ..Default::default() }));
     Arc::new(deps)
 }
 
 /// Instance A after one turn that started a background run, which is still `pending` (no agent pass yet).
 async fn world_unclaimed(lease: Duration, run: Script) -> World {
+    world_unclaimed_with(lease, run, 0).await
+}
+
+async fn world_unclaimed_with(lease: Duration, run: Script, max_resumes: i32) -> World {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let principal = insert_user(&pool, "ann").await;
     insert_channel(&pool, CHAN).await;
     grant_both(&pool, &principal, CHAN, &format!("tool:{START}")).await;
     grant_both(&pool, &principal, CHAN, "agent:general").await;
     let router = Router::new(vec![start_turn("go"), text_turn("started"), text_turn("noted")], run);
-    let a = instance(&pool, router.clone(), lease);
+    let a = instance_with(&pool, router.clone(), lease, max_resumes);
     let ctx: TurnContext = common::turn_ctx(&pool, principal, CHAN, "thread-1").await;
     tokio::time::timeout(WAIT, run_turn(&a, ctx, Some("hi".to_string()), Vec::new())).await.expect("turn").expect("turn");
     World { pool, _g: g, a, router, principal }
@@ -145,7 +159,11 @@ async fn world_unclaimed(lease: Duration, run: Script) -> World {
 
 /// Instance A with a started background run: held in its model call (`Script::Never`) or gated. Returns once the run is inside the call.
 async fn world(lease: Duration, run: Script) -> World {
-    let w = world_unclaimed(lease, run).await;
+    world_with(lease, run, 0).await
+}
+
+async fn world_with(lease: Duration, run: Script, max_resumes: i32) -> World {
+    let w = world_unclaimed_with(lease, run, max_resumes).await;
     tokio::time::timeout(WAIT, agent_pass(&w.a)).await.expect("the agent pass");
     w.router.wait_run_request().await;
     w
@@ -319,15 +337,39 @@ async fn a_recovered_run_is_fenced() {
 #[tokio::test]
 async fn heartbeat_failure_self_stops_before_the_lease() {
     let _s = SERIAL.lock().await;
-    let w = world(SHORT, Script::Never).await;
+    let w = world(SHORT, Script::Never).await; // max_resumes 0
     w.a.background.pause_heartbeat(true); // no beat is confirmed any more
     tokio::time::timeout(WAIT, w.a.background.wait_agents_idle()).await.expect("the run stops itself");
-    // It ended by ITSELF (no peer exists): its own owner-conditional ending carries the restart text as its preview, where a recovery
-    // writes `RECOVERED_PREVIEW`.
+    // A self-stop writes NOTHING (like a shutdown): the row stays `running`, unrenewed, and lease recovery decides.
     let row = the_background_row(&w.pool).await;
-    assert_eq!((row.status.as_str(), row.preview.as_str()), ("failed", RESTART_TEXT));
-    assert_ne!(row.preview, RECOVERED_PREVIEW);
-    assert!(task_state(&w.pool, row.task_id.unwrap()).await.1.contains(RESTART_TEXT));
+    assert_eq!((row.status.as_str(), row.preview.as_str()), ("running", ""));
+    assert_eq!(task_state(&w.pool, row.task_id.unwrap()).await.0, "running");
+    // With `agent_run_max_resumes` 0 the recovery fails the row as before and completes the task with the restart text.
+    lapse_background_leases(&w.pool).await;
+    agent_pass(&w.a).await;
+    let row = the_background_row(&w.pool).await;
+    assert_eq!((row.status.as_str(), row.preview.as_str(), row.owner), ("failed", RECOVERED_PREVIEW, None));
+    let (status, text) = task_state(&w.pool, row.task_id.unwrap()).await;
+    assert_eq!(status, "failed");
+    assert!(text.contains(RESTART_TEXT), "{text}");
+}
+
+#[tokio::test]
+async fn a_self_stopped_run_is_requeued_by_default() {
+    let _s = SERIAL.lock().await;
+    let w = world_with(SHORT, Script::Never, 2).await;
+    w.router.runs.lock().unwrap().push_back(Script::Never);
+    w.a.background.pause_heartbeat(true);
+    tokio::time::timeout(WAIT, w.a.background.wait_agents_idle()).await.expect("the run stops itself");
+    let task = the_background_row(&w.pool).await.task_id.unwrap();
+    assert_eq!(the_background_row(&w.pool).await.status, "running", "the self-stop wrote nothing");
+    w.a.background.pause_heartbeat(false);
+    lapse_background_leases(&w.pool).await;
+    agent_pass(&w.a).await;
+    let (status, execution, resume_count, ..) = execution_state(&w.pool).await;
+    assert_eq!((status.as_str(), execution, resume_count), ("running", 1, 1), "recovery requeued and re-claimed it");
+    assert_eq!(task_state(&w.pool, task).await.0, "running", "the task is not completed");
+    w.a.background.shutdown_agents(&w.pool).await;
 }
 
 #[tokio::test]
@@ -347,7 +389,11 @@ async fn a_failing_heartbeat_statement_self_stops_the_run() {
     // Neither beat confirmed anything, so the run stops itself before its lease lapses (its own write, on the healthy pool).
     tokio::time::timeout(WAIT, b.wait_agents_idle()).await.expect("the run stops itself");
     let row = the_background_row(&w.pool).await;
-    assert_eq!((row.status.as_str(), row.preview.as_str()), ("failed", RESTART_TEXT));
+    assert_eq!((row.status.as_str(), row.preview.as_str()), ("running", ""), "a self-stop writes nothing");
+    lapse_background_leases(&w.pool).await;
+    agent_pass(&w.a).await;
+    let row = the_background_row(&w.pool).await;
+    assert_eq!((row.status.as_str(), row.preview.as_str()), ("failed", RECOVERED_PREVIEW), "recovery (max_resumes 0) fails it");
 }
 
 #[tokio::test]
@@ -675,7 +721,7 @@ async fn the_task_sweep_completes_a_task_left_running() {
     for (name, preview, ended_ago_secs) in [("lost", "done", 120), ("recovered", RECOVERED_PREVIEW, 120), ("fresh", "done", 5)] {
         let (run, task) = background_run_with_open_task(&w, owner, name).await;
         let status = if preview == RECOVERED_PREVIEW { RunStatus::Failed } else { RunStatus::Completed };
-        assert!(agent_run::finish(&w.pool, run, owner, status, &RunCounts::default(), preview).await.unwrap());
+        assert!(agent_run::finish_pooled(&w.pool, run, owner, 0, status, &RunCounts::default(), preview).await.unwrap());
         sqlx::query("UPDATE agent_run SET ended_at = now() - make_interval(secs => $2) WHERE id = $1").bind(run).bind(ended_ago_secs as f64).execute(&w.pool).await.unwrap();
         cases.push((name, task));
     }
@@ -770,4 +816,165 @@ async fn background_run_with(w: &World, owner: Uuid, name: &str, status: RunStat
     row.conversation_ref = name.into();
     agent_run::insert(&w.pool, &row, owner, Duration::from_secs(60)).await.unwrap();
     (run, task.id.0)
+}
+
+
+// ------------------------------------------------------------------------------------------------ resume (transcripts T6, T14)
+
+fn resumes() -> u64 {
+    run_metrics::resumes_total("general")
+}
+
+/// `(status, execution, resume_count, owner, iterations, task_text)` of the one background row.
+async fn execution_state(pool: &PgPool) -> (String, i32, i32, Option<Uuid>, i32, String) {
+    sqlx::query_as("SELECT status, execution, resume_count, owner_instance, iterations, task_text FROM agent_run WHERE task_id IS NOT NULL").fetch_one(pool).await.unwrap()
+}
+
+/// The row without its lease, for "nothing was written" comparisons.
+async fn row_json(pool: &PgPool) -> Value {
+    sqlx::query_scalar("SELECT to_jsonb(r) - 'lease_until' FROM agent_run r WHERE task_id IS NOT NULL").fetch_one(pool).await.unwrap()
+}
+
+/// A frozen process: its heartbeat is paused and its runs cannot stop themselves.
+fn freeze(deps: &TurnDeps) {
+    deps.background.pause_heartbeat(true);
+    deps.background.disable_self_stop(true);
+}
+
+#[tokio::test]
+async fn an_old_execution_in_the_same_process_is_fenced() {
+    let _s = SERIAL.lock().await;
+    let gate_old = Arc::new(tokio::sync::Notify::new());
+    let gate_new = Arc::new(tokio::sync::Notify::new());
+    let w = world_with(Duration::from_secs(60), Script::Gated(gate_old.clone(), "OLD".into()), 2).await;
+    w.router.runs.lock().unwrap().push_back(Script::Gated(gate_new.clone(), "NEW".into()));
+    let id = background_run_id(&w.pool).await;
+    let task = the_background_row(&w.pool).await.task_id.unwrap();
+    let (resumes_before, completed_before, failed_before) = (resumes(), run_metrics::runs_total("general", "background", "completed"), failed_background());
+    freeze(&w.a);
+
+    // The lease lapses while the process is frozen: recovery requeues the row and THIS instance re-claims it as execution 1. The old
+    // execution (0) is still alive, so the spawn is refused.
+    lapse_background_leases(&w.pool).await;
+    agent_pass(&w.a).await;
+    let (status, execution, resume_count, owner, ..) = execution_state(&w.pool).await;
+    assert_eq!((status.as_str(), execution, resume_count, owner), ("running", 1, 1, Some(w.a.background.instance_id())));
+    assert_eq!(resumes() - resumes_before, 1);
+    assert_eq!(task_state(&w.pool, task).await.0, "running", "a requeue does not complete the task");
+
+    // The old execution wakes and finishes: every one of its writes is a no-op.
+    gate_old.notify_one();
+    tokio::time::timeout(WAIT, w.a.background.wait_agents_idle()).await.expect("the old execution ends");
+    // Its fenced finish may still be settling (a detached close of the guard): poll until the row is stable before comparing.
+    let mut after_old = row_json(&w.pool).await;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let now = row_json(&w.pool).await;
+        if now == after_old {
+            break;
+        }
+        after_old = now;
+    }
+    assert_eq!(after_old["status"], "running", "the old execution's finish wrote nothing");
+    assert_eq!(after_old["execution"], 1);
+    assert_eq!(task_state(&w.pool, task).await.0, "running", "and did not complete the task");
+    let owner = w.a.background.instance_id();
+    assert!(!agent_run::set_task_text(&w.pool, id, owner, 0, "stale").await.unwrap(), "the old execution's task text is fenced");
+    assert!(!agent_run::finish_pooled(&w.pool, id, owner, 0, RunStatus::Cancelled, &RunCounts::default(), "stale").await.unwrap());
+    assert_eq!(row_json(&w.pool).await, after_old, "still nothing written");
+    assert_eq!(run_metrics::runs_total("general", "background", "completed") - completed_before, 0, "the fenced execution counted nothing");
+
+    // Nobody drives execution 1 (the refused claim): its lease lapses and the next pass requeues it again; execution 2 runs and completes.
+    lapse_background_leases(&w.pool).await;
+    agent_pass(&w.a).await;
+    w.router.wait_run_request_count(2).await;
+    let (_, execution, resume_count, ..) = execution_state(&w.pool).await;
+    assert_eq!((execution, resume_count), (2, 2));
+    gate_new.notify_one();
+    tokio::time::timeout(WAIT, w.a.background.wait_agents_idle()).await.expect("the new execution completes");
+    assert_eq!(the_background_row(&w.pool).await.status, "completed");
+    assert_eq!(task_state(&w.pool, task).await.0, "completed");
+    assert_eq!(run_metrics::runs_total("general", "background", "completed") - completed_before, 1, "one end, by the new execution");
+    assert_eq!(failed_background() - failed_before, 0);
+    assert_eq!(resumes() - resumes_before, 2);
+}
+
+#[tokio::test]
+async fn a_reclaim_while_the_old_execution_lives_writes_nothing() {
+    let _s = SERIAL.lock().await;
+    let w = world_with(Duration::from_secs(60), Script::Never, 2).await;
+    let task = the_background_row(&w.pool).await.task_id.unwrap();
+    freeze(&w.a);
+    lapse_background_leases(&w.pool).await;
+    let ended_before: u64 = ["completed", "failed", "cancelled", "timed_out"].iter().map(|s| run_metrics::runs_total("general", "background", s)).sum();
+    agent_pass(&w.a).await;
+    // The claim itself moved the row (execution 1); the refused spawn wrote nothing on top of it.
+    let claimed = row_json(&w.pool).await;
+    assert_eq!((claimed["status"].as_str(), claimed["execution"].as_i64(), claimed["result_preview"].as_str()), (Some("running"), Some(1), Some("")));
+    for _ in 0..3 {
+        agent_pass(&w.a).await;
+    }
+    assert_eq!(row_json(&w.pool).await, claimed, "further passes change nothing");
+    assert_eq!(w.router.run_requests.load(std::sync::atomic::Ordering::SeqCst), 1, "no second execution started");
+    assert_eq!(task_state(&w.pool, task).await.0, "running");
+    let ended: u64 = ["completed", "failed", "cancelled", "timed_out"].iter().map(|s| run_metrics::runs_total("general", "background", s)).sum();
+    assert_eq!(ended, ended_before, "no run end was recorded");
+    assert!(w.a.background.is_agent_inflight(TaskId(task)), "the old execution is still in flight");
+}
+
+#[tokio::test]
+async fn max_resumes_zero_fails_as_before() {
+    let _s = SERIAL.lock().await;
+    let w = world_with(Duration::from_secs(60), Script::Never, 0).await;
+    freeze(&w.a);
+    let (resumes_before, failed_before) = (resumes(), failed_background());
+    lapse_background_leases(&w.pool).await;
+    agent_pass(&w.a).await;
+    let row = the_background_row(&w.pool).await;
+    assert_eq!((row.status.as_str(), row.preview.as_str(), row.owner), ("failed", RECOVERED_PREVIEW, None));
+    let (status, text) = task_state(&w.pool, row.task_id.unwrap()).await;
+    assert_eq!(status, "failed");
+    assert!(text.contains(RESTART_TEXT), "{text}");
+    assert_eq!((resumes() - resumes_before, failed_background() - failed_before), (0, 1));
+}
+
+#[tokio::test]
+async fn resume_is_bounded_by_max_resumes() {
+    let _s = SERIAL.lock().await;
+    let w = world_with(Duration::from_secs(60), Script::Never, 2).await;
+    freeze(&w.a);
+    let task = the_background_row(&w.pool).await.task_id.unwrap();
+    let (resumes_before, failed_before) = (resumes(), failed_background());
+    for expected in 1..=2 {
+        lapse_background_leases(&w.pool).await;
+        agent_pass(&w.a).await;
+        let (status, execution, resume_count, ..) = execution_state(&w.pool).await;
+        assert_eq!((status.as_str(), execution, resume_count), ("running", expected, expected), "requeue {expected}");
+        assert_eq!(resumes() - resumes_before, expected as u64, "exactly one resume metric per requeue");
+        assert_eq!(failed_background() - failed_before, 0, "a requeue is not a run end");
+        assert_eq!(task_state(&w.pool, task).await.0, "running", "and does not complete the task");
+    }
+    // The third recovery is past the bound: the row fails and the task completes `coordinator_restarted` (cycle 5).
+    lapse_background_leases(&w.pool).await;
+    agent_pass(&w.a).await;
+    let row = the_background_row(&w.pool).await;
+    assert_eq!((row.status.as_str(), row.preview.as_str()), ("failed", RECOVERED_PREVIEW));
+    let (status, text) = task_state(&w.pool, task).await;
+    assert_eq!(status, "failed");
+    assert!(text.contains(RESTART_TEXT), "{text}");
+    assert_eq!((resumes() - resumes_before, failed_background() - failed_before), (2, 1));
+}
+
+#[test]
+fn the_max_resumes_setting_is_parsed_in_range() {
+    let lookup = |v: Option<&'static str>| BackgroundConfig::from_lookup(move |k| (k == "KUBECLAW_AGENT_RUN_MAX_RESUMES").then(|| v.map(Into::into)).flatten());
+    assert_eq!(lookup(None).unwrap().agent_run_max_resumes, 2);
+    assert_eq!(BackgroundConfig::default().agent_run_max_resumes, 2);
+    for (raw, want) in [("0", 0), ("1", 1), ("3", 3)] {
+        assert_eq!(lookup(Some(raw)).unwrap().agent_run_max_resumes, want);
+    }
+    for bad in ["4", "", "-1", "+1", " 1", "1.0", "two", "99999999999999999999"] {
+        let err = lookup(Some(bad)).unwrap_err().to_string();
+        assert!(err.contains("KUBECLAW_AGENT_RUN_MAX_RESUMES"), "{bad}: {err}");
+    }
 }

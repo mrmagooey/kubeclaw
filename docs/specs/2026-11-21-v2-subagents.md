@@ -298,3 +298,5 @@ Round 3 (r4): approved; plan notes R1-R5 in §8a and the persisted snapshot colu
 Round 2 (r3 → r4): one blocking gap, no way for a detached run to obtain `Arc<TurnDeps>` (Q16 now starts background
 runs from the task tick via `pending` rows and a wake signal; Q17 keeps pending rows across restart); nine
 non-blocking notes recorded in §8a.
+
+Implementation note (transcripts): the non-goals F4 (a stored run transcript) and F5 (compaction inside a run), and the resume of a run after a coordinator restart listed above and in Q9/Q10/Q17, are delivered by `docs/specs/2026-11-24-v2-agent-run-transcripts.md` (migration `0077`): background runs store their transcript while they run and are requeued and resumed after a restart (bounded by `KUBECLAW_AGENT_RUN_MAX_RESUMES`), runs of both modes compact at the context limit (at most 3 times, then the final report call), and foreground runs are still never stored or resumed. PROJECT-STATE risks 292 and 300 were rewritten and risks 320-326 added.
