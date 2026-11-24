@@ -7,7 +7,7 @@
 //! `complete_task` path, so delivery, `on_task_complete`, groups and `join_tasks` are the existing ones.
 
 use super::background::{RegisterRefused, RunHandle, RunStopped, AGENT_ATTEMPT_TIMEOUT};
-use crate::turn::agent::{effective_tools, finish_preview, profile_from_snapshot, result_block, run_metrics, run_with, AgentAdmission, Background, ParkedOutcome, ResumeParked, RunOutcome, RunRowGuard};
+use crate::turn::agent::{effective_tools, nests, EffectiveRules, finish_preview, profile_from_snapshot, result_block, run_metrics, run_with, AgentAdmission, Background, ParkedOutcome, ResumeParked, RunOutcome, RunRowGuard};
 use crate::turn::tools::visible_tool_list_with_agent_models;
 use crate::turn::{TurnContext, TurnDeps, TurnKind};
 use futures::FutureExt;
@@ -67,10 +67,13 @@ pub fn agent_started(task_id: &str, profile: &str, task: &str) -> String {
 
 /// Q8: the context of a background run: the row's conversation and principal, a FRESH turn id (registered in `LiveTurns` only), an origin
 /// that is not direct (so no per-user service credential is ever minted) and no native identity. `kind = AgentRun`.
-pub(crate) fn background_context(row: &RunRow) -> TurnContext {
+///
+/// N3: `nest` (whether the run is offered `run_agent`) is computed by the caller from the profile snapshot and the CURRENT maximum depth;
+/// the run's own depth is the row's.
+pub(crate) fn background_context(row: &RunRow, nest: bool) -> TurnContext {
     TurnContext {
         started_via: None,
-        kind: TurnKind::AgentRun { run: row.id, user_present: false },
+        kind: TurnKind::AgentRun { run: row.id, user_present: false, depth: row.run_depth, nest },
         native_identity: None,
         native_message_id: None,
         origin: crate::secrets::resolve::TurnOrigin::not_direct(),
@@ -341,17 +344,20 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
     // writes these, and `finish` must never write smaller counters than the row holds.
     let base = RunCounts { iterations: row.iterations, tool_calls: row.tool_calls, model_calls: row.model_calls, input_tokens: row.input_tokens, output_tokens: row.output_tokens };
     *guard.counts().lock().unwrap_or_else(|p| p.into_inner()) = base;
-    let ctx = background_context(&row);
+    // N3: the snapshot is parsed BEFORE the context is built (`nest` needs the profile and the current maximum), and `nest` is recomputed
+    // at every start, so lowering `KUBECLAW_AGENT_MAX_RUN_DEPTH` narrows a resumed run.
+    let Some(profile) = profile_from_snapshot(&row.profile_snapshot) else {
+        tracing::error!(run = %row.id, "a background subagent run's profile snapshot is unreadable");
+        return end_failed(deps, row.id, owner, task_id, &row.profile, RUN_FAILED_TEXT, guard).await;
+    };
+    let nest = nests(&profile.tools, row.started_via.is_none(), row.run_depth, deps.turn_control.agent_run_limits().max_run_depth);
+    let ctx = background_context(&row, nest);
     let _live = match deps.live_turns.register(&ctx.turn_id.0, ctx.principal, run_live_depth(&row), deps.turn_control.tool_concurrency()) {
         Ok(g) => g,
         Err(_) => {
             tracing::error!(run = %row.id, "a fresh background turn id was already live");
             return end_failed(deps, row.id, owner, task_id, &row.profile, RUN_FAILED_TEXT, guard).await;
         }
-    };
-    let Some(profile) = profile_from_snapshot(&row.profile_snapshot) else {
-        tracing::error!(run = %row.id, "a background subagent run's profile snapshot is unreadable");
-        return end_failed(deps, row.id, owner, task_id, &row.profile, RUN_FAILED_TEXT, guard).await;
     };
     let live = match task::running_task(&deps.pool, task_id).await {
         Ok(Some(t)) => t,
@@ -389,7 +395,7 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
     let stored: Vec<&str> = row.effective_tools.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     // P2: re-evaluated with the stored `approval_reachable` (decided ONCE at admission, never recomputed) and narrowed to the stored names,
     // so a restart can only drop tools, never add a gated one a user-less start did not store.
-    let effective: Vec<String> = effective_tools(&visible, deps.jobs.as_ref(), &profile, row.approval_reachable).into_iter().filter(|n| stored.contains(&n.as_str())).collect();
+    let effective: Vec<String> = effective_tools(&visible, deps.jobs.as_ref(), &profile, EffectiveRules { approval_reachable: row.approval_reachable, nest }).into_iter().filter(|n| stored.contains(&n.as_str())).collect();
     let remaining = (live.deadline_at - chrono::Utc::now()).to_std().unwrap_or(Duration::ZERO);
     let deadline = tokio::time::Instant::now() + remaining;
     // A stored value that does not parse is never run without its attachments: fail the run with the fixed internal text.
@@ -429,6 +435,7 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
         guard: None,
         tool_use_id: row.parent_tool_use_id.clone(),
         attachments,
+        run_depth: row.run_depth,
     };
     // D6: the guard owns the counters, so the watcher's stop path and a dropped future finish the row with what the run spent.
     let counts = guard.counts();
@@ -846,6 +853,8 @@ mod tests {
             execution: 0,
             approvals: 0,
             approval_reachable: false,
+            run_depth: 0,
+            parent_run_id: None,
         }
     }
 

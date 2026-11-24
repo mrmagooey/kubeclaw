@@ -144,7 +144,7 @@ impl TurnAgentLauncher {
         // The window shrinks by what listing and admission took; the deadline covers the turn's inner-semaphore wait too (it is inside `run`).
         let budget = run_budget(adm.profile.timeout_seconds, window.saturating_sub(begun.elapsed()));
         let deadline = tokio::time::Instant::now() + budget;
-        let inner = inner_context(&ctx, adm.run_id);
+        let inner = inner_context(deps, &ctx, &adm);
         let counts = adm.guard.as_ref().map(RunRowGuard::counts).unwrap_or_default();
         // G5: the run is raced against the turn's end. `changed()` returns Err when the turn's entry (and its sender) is dropped; nothing is
         // ever sent, so an Ok is ignored. The loser's future is dropped: a dropped run leaves the row to the finish below.
@@ -179,7 +179,7 @@ impl TurnAgentLauncher {
             for n in notices {
                 buffer.add_at(n, (0, 0));
             }
-            let notice_ctx = TurnContext { turn_id: crate::TurnId(Uuid::new_v4().to_string()), ..inner_context(&ctx, adm.run_id) };
+            let notice_ctx = TurnContext { turn_id: crate::TurnId(Uuid::new_v4().to_string()), ..inner_context(deps, &ctx, &adm) };
             crate::turn::notice::enqueue_buffered(deps, &notice_ctx, &buffer).await;
         }
         // G8: the run's files are dropped, never delivered; the fixed line says how many.

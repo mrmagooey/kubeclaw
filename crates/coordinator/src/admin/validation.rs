@@ -1359,7 +1359,7 @@ pub fn agent_profile_errors(url_name: &str, body: &serde_json::Value, limits: &A
                     }
                     _ => errs.push((
                         "tools",
-                        "every tools item must be \"*\", a tool name, \"<capability>__<tool>\" or \"<capability>__*\": 1 to 128 characters of A-Z, a-z, 0-9, _ and -".to_string(),
+                        "every tools item must be \"*\", a tool name, \"<capability>__<tool>\", \"<capability>__*\" or \"kubeclaw/run_agent\": 1 to 128 characters of A-Z, a-z, 0-9, _ and -".to_string(),
                     )),
                 }
             }
@@ -1400,7 +1400,9 @@ pub fn agent_profile_errors(url_name: &str, body: &serde_json::Value, limits: &A
 /// `<cap>__<raw>` and the raw MCP name may be `[A-Za-z0-9_-]{1,64}`), optionally ending in `__*` after a non-empty prefix.
 fn agent_tool_item_ok(s: &str) -> bool {
     let name_chars = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-    s == "*" || (s.len() <= 128 && (name_chars(s) || s.strip_suffix("__*").is_some_and(name_chars)))
+    // Nested runs (spec N3): the one built-in a profile may name is `kubeclaw/run_agent`, the explicit opt-in to nesting;
+    // no other `kubeclaw/` name is accepted.
+    s == "*" || s == crate::turn::agent::RUN_AGENT_TOOL || (s.len() <= 128 && (name_chars(s) || s.strip_suffix("__*").is_some_and(name_chars)))
 }
 
 /// Spec 4.2: a profile `tools` item that matches no registered tool name and no capability prefix. `"*"` always matches.
@@ -1409,7 +1411,8 @@ pub fn agent_profile_tool_warnings(tools: &[String], tool_names: &[String], capa
     tools
         .iter()
         .filter(|t| {
-            if t.as_str() == "*" {
+            // N3: `kubeclaw/run_agent` is the one built-in a run's profile may name (opt-in to nesting); `kubeclaw/start_agent` is not.
+            if t.as_str() == "*" || t.as_str() == "kubeclaw/run_agent" {
                 return false;
             }
             match t.strip_suffix("__*") {
@@ -4066,5 +4069,21 @@ mod agent_profile_tests {
         let w = agent_profile_tool_warnings(&tools, &["t".to_string()], &["c".to_string()]);
         assert_eq!(w.len(), 3, "{w:?}");
         assert!(w[0].contains("\"zz\"") && w[1].contains("\"d__*\"") && w[2].contains("\"d__y\""), "{w:?}");
+    }
+
+    #[test]
+    fn the_run_agent_opt_in_is_the_only_accepted_built_in() {
+        assert!(agent_tool_item_ok("kubeclaw/run_agent"));
+        for bad in ["kubeclaw/start_agent", "kubeclaw/run_agent2", "kubeclaw/", "other/run_agent", "a/b"] {
+            assert!(!agent_tool_item_ok(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn tool_warnings_exempt_run_agent_only() {
+        let tools: Vec<String> = ["kubeclaw/run_agent", "kubeclaw/start_agent", "kubeclaw/run_agent2"].iter().map(|s| s.to_string()).collect();
+        let w = agent_profile_tool_warnings(&tools, &[], &[]);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[0].contains("kubeclaw/start_agent") && w[1].contains("kubeclaw/run_agent2"), "{w:?}");
     }
 }

@@ -759,6 +759,8 @@ fn new_run(w: &World, conv: Uuid, mode: &str, task_id: Option<Uuid>, status: Run
         started_by: StartedBy::Model,
         started_via: None,
         approval_reachable: false,
+        run_depth: 0,
+        parent_run_id: None,
         attachments: vec![],
         id: Some(Uuid::new_v4()),
         profile: "general".into(),

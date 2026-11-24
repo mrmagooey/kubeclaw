@@ -96,6 +96,19 @@ async fn put_creates_then_updates_with_201_then_200() {
 }
 
 #[tokio::test]
+async fn put_accepts_the_run_agent_opt_in_and_refuses_start_agent() {
+    let a = admin_with(PROFILES).await;
+    let mut body = profile();
+    body["tools"] = json!(["kubeclaw/run_agent"]);
+    let (st, v) = put_profile(&a, "nester", &body).await;
+    assert_eq!(st, 201, "{v}");
+    assert!(v.get("warnings").is_none(), "no unmatched-tool warning for run_agent: {v}");
+    body["tools"] = json!(["kubeclaw/start_agent"]);
+    let (st, v) = put_profile(&a, "starter", &body).await;
+    assert_eq!((st, v["field"].as_str()), (400, Some("tools")), "{v}");
+}
+
+#[tokio::test]
 async fn put_warns_on_unmatched_tool_items() {
     let a = admin_with(&[
         ("admin", "admin:agent_profiles"),
@@ -281,6 +294,8 @@ async fn run_for(a: &Admin, user: Uuid, conv: Uuid, profile: &str, status: kubec
             started_by: StartedBy::Model,
             started_via: None,
             approval_reachable: false,
+            run_depth: 0,
+            parent_run_id: None,
             attachments: vec![],
             id: None,
             profile: profile.into(),
@@ -386,6 +401,28 @@ async fn runs_list_filters_and_paginates() {
 }
 
 #[tokio::test]
+async fn admin_run_view_shows_nesting_lineage() {
+    use kubeclaw_store::agent_run::RunStatus;
+    use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
+    let a = admin_with(&[("read", "admin:agent_runs")]).await;
+    insert_channel(&a.pool, "c1", "none").await;
+    let alice = insert_user(&a.pool, "alice", None, "active").await;
+    let conv: Uuid = sqlx::query_scalar(
+        "INSERT INTO conversation (id, channel_instance_id, conversation_ref) VALUES (gen_random_uuid(), 'c1', 'room') RETURNING id",
+    )
+    .fetch_one(&a.pool)
+    .await
+    .unwrap();
+    let parent = run_for(&a, alice, conv, "general", RunStatus::Running).await;
+    let child = run_for(&a, alice, conv, "general", RunStatus::Running).await;
+    sqlx::query("UPDATE agent_run SET run_depth = 1, parent_run_id = $2 WHERE id = $1").bind(child).bind(parent).execute(&a.pool).await.unwrap();
+    let (_, p) = get_json(&a, &format!("/admin/agent-runs/{parent}")).await;
+    assert_eq!((p["run_depth"].clone(), p["parent_run_id"].clone()), (json!(0), Value::Null));
+    let (_, c) = get_json(&a, &format!("/admin/agent-runs/{child}")).await;
+    assert_eq!((c["run_depth"].clone(), c["parent_run_id"].clone()), (json!(1), json!(parent.to_string())));
+}
+
+#[tokio::test]
 async fn admin_run_view_lists_passed_attachments() {
     use kubeclaw_store::agent_run::{self, NewRun, RunAttachment, RunStatus, StartedBy};
     use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
@@ -407,6 +444,8 @@ async fn admin_run_view_lists_passed_attachments() {
             started_by: StartedBy::Model,
             started_via: None,
             approval_reachable: false,
+            run_depth: 0,
+            parent_run_id: None,
             attachments: vec![att.clone()],
             id: None,
             profile: "general".into(),

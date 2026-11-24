@@ -59,11 +59,16 @@ pub enum TurnKind {
     TaskResult,
     /// The inner loop of a subagent run (docs/specs/2026-11-21-v2-subagents.md, P1). Never the kind of a turn: a run's calls pass
     /// through admission with a context of this kind, hooks report `agent_run`, and the run id rides along for audit lineage
-    /// (`TurnContext::agent_run`). `user_present` (docs/specs/2026-11-24-v2-agent-run-approvals.md P3) is true only for a foreground
-    /// run whose parent is an `Inbound` turn that no capability started: only then may an approval wait for a user. Background runs,
-    /// capability-started runs and runs under a scheduled or task-result parent have none, and a context of this kind that reaches the
+    /// (`TurnContext::agent_run`). `user_present` (docs/specs/2026-11-24-v2-agent-run-approvals.md P3, N7) is true only for a foreground
+    /// run under a root `Inbound` turn that no capability started, directly or through a chain of foreground parents (a child carries
+    /// its parent's flag): only then may an approval wait for a user. Background runs (and their children), capability-started runs and
+    /// runs under a scheduled or task-result root have none, and a context of this kind that reaches the
     /// gate without a `RunGate` (a main turn driven with this kind) is refused (`NoUser`) as before.
-    AgentRun { run: uuid::Uuid, user_present: bool },
+    ///
+    /// `depth` is the run's OWN `agent_run.run_depth` (a top-level run is 0) and `nest` whether the run is offered `kubeclaw/run_agent`
+    /// (docs/specs/2026-11-24-v2-nested-agent-runs.md N3): its profile names the tool, it is model-started and `depth` is below
+    /// `KUBECLAW_AGENT_MAX_RUN_DEPTH`. `user_present` of a child is its parent's, so the root turn's user can still answer.
+    AgentRun { run: uuid::Uuid, user_present: bool, depth: i32, nest: bool },
 }
 
 impl TurnKind {
@@ -1273,6 +1278,8 @@ struct CallEnv<'a> {
     run_gate: Option<RunGate<'a>>,
     /// P15: this batch's park cell, shared by every segment driver; `Some` only for a background run's batch. `admit_call` reads it first.
     parked: Option<&'a std::sync::Mutex<Option<ParkedCall>>>,
+    /// N5: the deadline of the run these calls belong to (`drive`); `None` for a turn's own calls. A nested `run_agent` never outlives it.
+    run_deadline: Option<tokio::time::Instant>,
 }
 
 /// P15: what an approval inside a subagent run does when it is asked, computed per batch in `drive`.
@@ -2309,12 +2316,15 @@ where
 {
     match prepared {
         Prepared::Admitted { call, admitted, tool_source, started } => {
+            let Admitted { tool, arguments, rewritten_by, agent } = admitted;
             // D8: an inner call holds one permit of its turn's inner semaphore from after admission until its execution (dispatch and
             // result guard) completes. `settle` never waits on a permit, so a finished sibling parked in the stream cannot deadlock.
             // `started` was taken at admission, so `duration_ms` includes the wait for an inner permit.
-            let _permit = inner_permit(env.deps, env.ctx).await;
+            // N4: a `run_agent` call (an `Agent` source) takes NO permit: it holds nothing while its child run executes, so a child's own
+            // calls (which take permits of the same semaphore) can never wait on a permit its parent holds. D8 still caps concurrent inner
+            // tool calls per turn, because the child's calls are the ones that hold permits.
+            let _permit = if matches!(tool.source, ToolSource::Agent { .. }) { None } else { inner_permit(env.deps, env.ctx).await };
             dispatched.store(true, std::sync::atomic::Ordering::SeqCst);
-            let Admitted { tool, arguments, rewritten_by, agent } = admitted;
             let dispatch_result = dispatch(tool, arguments, call, agent).await;
             finish_call(env, call, tool, tool_source, rewritten_by, started, dispatch_result).await
         }
@@ -3889,6 +3899,7 @@ async fn run_turn_body(
             window: deps.context_window_tokens,
             run_gate: None,
             parked: None,
+            run_deadline: None,
         };
         let dispatched: Vec<std::sync::atomic::AtomicBool> =
             tool_calls.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();

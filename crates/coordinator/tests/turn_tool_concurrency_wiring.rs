@@ -37,18 +37,20 @@ fn the_binary_wires_turn_tool_concurrency() {
     std::env::set_var("KUBECLAW_AGENT_MAX_BACKGROUND", "7");
     std::env::set_var("KUBECLAW_GATEWAY_ALLOWED_MODELS", "m1");
     std::env::set_var("KUBECLAW_AGENT_MAX_CHAIN_DEPTH", "5");
+    std::env::set_var("KUBECLAW_AGENT_MAX_RUN_DEPTH", "0");
     std::env::set_var("KUBECLAW_MODEL_CONTEXT_WINDOWS", "m1=100000");
     let config = CoordinatorConfig::from_env().unwrap();
     let wired = TurnControl::from_config(&config);
     let limits = wired.agent_run_limits();
     assert_eq!(limits.max_chain_depth, 5, "from_config carries the chain depth");
+    assert_eq!(limits.max_run_depth, 0, "from_config carries the run depth (non-default 0)");
     assert_eq!(limits.model_windows.get("m1"), Some(&100_000), "from_config carries the model windows");
     assert_eq!(
         (limits.max_per_turn, limits.max_deadline_seconds, limits.max_background, limits.allowed_models.clone()),
         (3, 600, 7, vec!["m1".to_string()]),
         "from_config carries the subagent limits"
     );
-    for v in ["KUBECLAW_AGENT_MAX_PER_TURN", "KUBECLAW_AGENT_MAX_DEADLINE_SECONDS", "KUBECLAW_AGENT_MAX_BACKGROUND", "KUBECLAW_GATEWAY_ALLOWED_MODELS", "KUBECLAW_AGENT_MAX_CHAIN_DEPTH", "KUBECLAW_MODEL_CONTEXT_WINDOWS"] {
+    for v in ["KUBECLAW_AGENT_MAX_PER_TURN", "KUBECLAW_AGENT_MAX_DEADLINE_SECONDS", "KUBECLAW_AGENT_MAX_BACKGROUND", "KUBECLAW_GATEWAY_ALLOWED_MODELS", "KUBECLAW_AGENT_MAX_CHAIN_DEPTH", "KUBECLAW_AGENT_MAX_RUN_DEPTH", "KUBECLAW_MODEL_CONTEXT_WINDOWS"] {
         std::env::remove_var(v);
     }
     let config = CoordinatorConfig::from_env().unwrap();
@@ -59,6 +61,7 @@ fn the_binary_wires_turn_tool_concurrency() {
         "positive control: the defaults"
     );
     assert_eq!((defaults.agent_run_limits().max_chain_depth, defaults.agent_run_limits().model_windows.len()), (3, 0));
+    assert_eq!(defaults.agent_run_limits().max_run_depth, 1);
     // positive control: the default when the variable is unset
     std::env::remove_var("KUBECLAW_TURN_TOOL_CONCURRENCY");
     std::env::remove_var("KUBECLAW_APPROVAL_MAX_ARGS_BYTES");

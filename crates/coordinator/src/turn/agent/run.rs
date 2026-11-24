@@ -6,7 +6,7 @@
 
 use crate::llm::{CompletionRequest, Message, Role, StreamEvent, ToolDef};
 use crate::task::background::AGENT_ATTEMPT_TIMEOUT;
-use crate::turn::tools::{CallMeta, ToolSource, VisibleTool};
+use crate::turn::tools::{AgentToolMode, CallMeta, ToolSource, VisibleTool};
 use crate::turn::{
     admit_call, execute_call, settle, CallRef, Prepared, schedule, context, end_batch_on_failure, drive_parallel_segment, drive_serial_segment, is_output_truncation, rationale, rich, approval, hooks, metrics,
     CallEnv, Disposition, ModelCall, ParkedCall, RunGate, Transcript, TurnContext, TurnDeps, TurnKind, TurnTrail, OUTPUT_LIMIT_MARKER,
@@ -136,7 +136,12 @@ pub(crate) fn finish_preview(o: &RunOutcome) -> &str {
 }
 
 /// Q8: the parent's context for a foreground run: the same turn id, origin, principal and native identity, `kind = AgentRun`.
-pub(crate) fn inner_context(parent: &TurnContext, run: Uuid) -> TurnContext {
+///
+/// N2, N3: the context carries the run's OWN depth (`adm.run_depth`) and `nest`: whether it is offered `run_agent` (see `nests`),
+/// recomputed here against the CURRENT maximum.
+pub(crate) fn inner_context(deps: &TurnDeps, parent: &TurnContext, adm: &AgentAdmission) -> TurnContext {
+    let nest = super::nests(&adm.profile.tools, parent.started_via.is_none(), adm.run_depth, deps.turn_control.agent_run_limits().max_run_depth);
+    let run = adm.run_id;
     TurnContext {
         // A capability-started run's inner calls name their starter (hook payloads, G9).
         started_via: parent.started_via.clone(),
@@ -148,7 +153,7 @@ pub(crate) fn inner_context(parent: &TurnContext, run: Uuid) -> TurnContext {
         origin: parent.origin,
         native_identity: parent.native_identity.clone(),
         native_message_id: parent.native_message_id.clone(),
-        kind: TurnKind::AgentRun { run, user_present: super::user_present(parent) },
+        kind: TurnKind::AgentRun { run, user_present: super::user_present(parent), depth: adm.run_depth, nest },
     }
 }
 
@@ -342,10 +347,15 @@ async fn run_inner(
     shared: &SharedCounts,
     bg: Option<&mut Background>,
 ) -> RunOutcome {
-    // Never widens: only the parent's own visible tools, only the names admission computed, and never a built-in or agent tool.
+    // Never widens: only the parent's own visible tools, only the names admission computed, never a built-in, and an agent tool only
+    // when it is the foreground `run_agent` that admission's effective list names (N3: an opted-in run below the depth maximum).
     let visible: Vec<VisibleTool> = parent_visible
         .iter()
-        .filter(|t| !matches!(t.source, ToolSource::Builtin(_) | ToolSource::Agent { .. }) && adm.effective.contains(&t.name))
+        .filter(|t| match &t.source {
+            ToolSource::Builtin(_) => false,
+            ToolSource::Agent { mode } => *mode == AgentToolMode::Foreground && adm.effective.contains(&t.name),
+            _ => adm.effective.contains(&t.name),
+        })
         .map(VisibleTool::duplicate)
         .collect();
     let mut state = RunState::default();
@@ -728,9 +738,10 @@ async fn drive(
             window,
             run_gate,
             parked: (disposition == Disposition::Park).then_some(&park_cell),
+            run_deadline: Some(deadline),
         };
         let dispatched: Vec<std::sync::atomic::AtomicBool> = calls.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
-        // D8 (reverses Q12): the normal eligibility. A run's list holds no Agent or Builtin tool, and a statically gated tool (kept only in a
+        // D8 (reverses Q12): the normal eligibility. A run's list holds no Builtin tool (an opted-in run may hold the foreground `run_agent`, which takes no permit, N4), and a statically gated tool (kept only in a
         // foreground run under a user, P2) is a barrier of the schedule, so a parallel-safe call may overlap its siblings. An approval wait
         // (the gate's per-turn mutex and the user's decision, P4) happens in ADMISSION, before `execute_with` takes the call's permit of the
         // turn's inner semaphore, so a call that waits for a decision never holds a permit; each inner dispatch holds one permit, which
@@ -1147,6 +1158,7 @@ async fn approved_step(s: &ParkedStep<'_>, state: &mut RunState, rich: &mut rich
         window: s.window,
         run_gate,
         parked: (disposition == Disposition::Park).then_some(&park_cell),
+        run_deadline: Some(s.deadline),
     };
     let failed = std::sync::atomic::AtomicBool::new(false);
     let dispatched = std::sync::atomic::AtomicBool::new(false);

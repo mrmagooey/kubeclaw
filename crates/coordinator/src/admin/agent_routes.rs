@@ -85,6 +85,9 @@ fn run_full(r: &RunRow, pending_approval_id: Option<Uuid>) -> Value {
     v["compactions"] = serde_json::json!(r.compactions);
     // Approvals (P11): how many times the run parked, whether it can be asked at all, and the id of the approval a `waiting` run is parked
     // on. The id only: the parked call (tool arguments) is never shown here; the arguments are the owner's alone.
+    // Nesting lineage (N2, N6).
+    v["run_depth"] = serde_json::json!(r.run_depth);
+    v["parent_run_id"] = serde_json::json!(r.parent_run_id);
     v["approvals"] = serde_json::json!(r.approvals);
     v["approval_reachable"] = serde_json::json!(r.approval_reachable);
     v["pending_approval_id"] = serde_json::json!(pending_approval_id);

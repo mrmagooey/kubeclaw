@@ -628,7 +628,7 @@ async fn asks_are_refused_inside_a_run() {
     let mut w = world(router, page_jobs(), &["http_get"]).await;
     add_guard(&mut w, Some(json!({"kubeclaw/verdict": "ask"})), None, Scope::Granted).await;
     let mut inner = ctx(&w).await;
-    inner.kind = TurnKind::AgentRun { run: Uuid::new_v4(), user_present: false };
+    inner.kind = TurnKind::AgentRun { run: Uuid::new_v4(), user_present: false, depth: 0, nest: false };
     tokio::time::timeout(Duration::from_secs(20), run_turn(&w.deps, inner, Some("hi".to_string()), Vec::new())).await.unwrap().unwrap();
     assert_eq!(parent_saw(&w, "c1"), "This tool requires approval but no user is present to approve it.");
     assert!(w.jobs.received().is_empty(), "the asked call never ran");
@@ -801,6 +801,8 @@ async fn abandon_reports_whether_it_closed_the_row() {
             started_by: kubeclaw_store::agent_run::StartedBy::Model,
             started_via: None,
             approval_reachable: false,
+            run_depth: 0,
+            parent_run_id: None,
             attachments: vec![],
             id: None,
             profile: "general".into(),

@@ -36,6 +36,8 @@ pub const START_AGENT_TOOL: &str = "kubeclaw/start_agent";
 pub const PROFILE_NOT_AVAILABLE: &str = "agent profile not available";
 /// The refusal of a `start_agent` from a follow-up turn deeper than `KUBECLAW_AGENT_MAX_CHAIN_DEPTH` (D1).
 pub const CHAIN_LIMIT_REACHED: &str = "subagent chain limit reached";
+/// N2: the fixed refusal of a nested run above `KUBECLAW_AGENT_MAX_RUN_DEPTH`.
+pub const NESTING_TOO_DEEP: &str = "subagent runs cannot be nested this deep";
 /// The per-turn cap (`KUBECLAW_AGENT_MAX_PER_TURN`).
 pub const TURN_LIMIT_REACHED: &str = "subagent limit reached for this turn";
 /// The longest `task`, in characters.
@@ -195,6 +197,25 @@ pub struct AgentAdmission {
     pub guard: Option<RunRowGuard>,
     /// The attachments passed to the run, resolved at admission in the turn's conversation (A1, A3).
     pub attachments: Vec<RunAttachment>,
+    /// The run's OWN `agent_run.run_depth`: 0 for a run started by a turn, the caller's depth + 1 for a nested one (N2).
+    pub run_depth: i32,
+}
+
+/// N3: whether a run is offered `kubeclaw/run_agent`: its profile's `tools` NAMES it (exact; `"*"` and capability prefixes never select a
+/// built-in), it is model-started (`model_started`: no `started_via`, matching the gateway's refusal for a capability's run) and its own
+/// `depth` is below `max_depth` (`KUBECLAW_AGENT_MAX_RUN_DEPTH`, so `0` disables nesting). Recomputed at every start, so lowering the
+/// maximum narrows.
+pub(crate) fn nests(profile_tools: &[String], model_started: bool, depth: i32, max_depth: u32) -> bool {
+    model_started && u32::try_from(depth).is_ok_and(|d| d < max_depth) && profile_tools.iter().any(|t| t == RUN_AGENT_TOOL)
+}
+
+/// N3: the inputs of `effective_tools` besides the profile.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EffectiveRules {
+    /// An approval is reachable (`user_present`): gated tools stay.
+    pub approval_reachable: bool,
+    /// The run is offered `run_agent` (`nests`): only then is a foreground `Agent` tool kept.
+    pub nest: bool,
 }
 
 /// Whether one profile `tools` item selects a tool: exactly its name, `"*"`, or `"<cap>__*"` for a tool of capability `<cap>`.
@@ -212,23 +233,37 @@ pub fn item_matches(item: &str, name: &str, capability: Option<&str>) -> bool {
 
 /// P1, P3: whether the turn behind `ctx` has a user present to approve a call: an `Inbound` turn that no capability started. THE one
 /// rule: admission (`approval_reachable`) and the run's inner context (`inner_context`, `TurnKind::AgentRun { user_present }`) both call it.
+/// N7: a run's context carries its own flag, so a child of a foreground run under a user keeps the user (the ROOT turn's), and a child of a
+/// background run (flag false) has none.
 pub(crate) fn user_present(ctx: &TurnContext) -> bool {
-    ctx.kind == TurnKind::Inbound && ctx.started_via.is_none()
+    match ctx.kind {
+        TurnKind::Inbound => ctx.started_via.is_none(),
+        TurnKind::AgentRun { user_present, .. } => user_present,
+        _ => false,
+    }
 }
 
 /// Q6, P2: the tools a run may call. The parent's visible tools (so a run never widens) minus every built-in and subagent tool, every
 /// background registry tool, and every tool whose egress gate is an image mismatch; then only those a `profile.tools` item selects.
-/// Unless `approval_reachable`, also minus every statically approval-gated tool and every tool whose egress gate requires approval.
+/// N3: an `Agent` source is kept only when `rules.nest` and only the foreground one (`run_agent`; `start_agent` is never available in a run).
+/// Unless `rules.approval_reachable`, also minus every statically approval-gated tool and every tool whose egress gate requires approval.
 /// `approval_reachable` is true for a run (foreground or background) whose parent turn has a user present (`user_present`); a
 /// capability-started run and a run under a scheduled or task-result parent keep the stripped list. A background run re-evaluates it at
 /// a restart with `true` and keeps only the names stored at admission, so a restart only narrows.
-pub fn effective_tools(parent_visible: &[VisibleTool], jobs: &dyn JobRunner, profile: &AgentProfile, approval_reachable: bool) -> Vec<String> {
+pub fn effective_tools(parent_visible: &[VisibleTool], jobs: &dyn JobRunner, profile: &AgentProfile, rules: EffectiveRules) -> Vec<String> {
     use crate::egress::EgressGate;
+    let EffectiveRules { approval_reachable, nest } = rules;
     parent_visible
         .iter()
         .filter(|t| {
             let capability = match &t.source {
-                ToolSource::Builtin(_) | ToolSource::Agent { .. } => return false,
+                ToolSource::Builtin(_) => return false,
+                ToolSource::Agent { mode } => {
+                    if !(nest && *mode == AgentToolMode::Foreground) {
+                        return false;
+                    }
+                    None
+                }
                 ToolSource::Registry(manifest) => {
                     if manifest.background_deadline_seconds.is_some() {
                         return false;
@@ -302,8 +337,8 @@ fn model_allowed(profile: &AgentProfile, coordinator_model: &str, allowed: &[Str
     profile.model.as_ref().is_none_or(|m| m == coordinator_model || allowed.contains(m))
 }
 
-/// The subagent tools this turn's principal is offered, appended after the built-ins. Empty inside a run (an inner context is
-/// never offered more tools) and when the tool is not granted or no profile is usable. Each tool needs its own `tool:` grant
+/// The subagent tools this turn's principal is offered, appended after the built-ins. Inside a run only `run_agent`, and only for a
+/// `nest` context (N3; never `start_agent`); otherwise empty (an inner context is never offered more tools). Also empty when the tool is not granted or no profile is usable. Each tool needs its own `tool:` grant
 /// (neither is seeded), at least one profile the principal may `invoke` (`agent:<name>`, both under the channel ceiling) that allows
 /// its mode. Takes the pool and policy rather than `TurnDeps` because `visible_tool_list_with_health` has no `TurnDeps`; `models` is `(coordinator model, allowed models)` when the caller can supply it.
 pub async fn offer(
@@ -312,11 +347,13 @@ pub async fn offer(
     ctx: &TurnContext,
     models: Option<(&str, &[String])>,
 ) -> anyhow::Result<Vec<VisibleTool>> {
-    if ctx.agent_run().is_some() {
+    let in_run = ctx.agent_run().is_some();
+    if in_run && !matches!(ctx.kind, TurnKind::AgentRun { nest: true, .. }) {
         return Ok(Vec::new());
     }
     let run_granted = authorize_tool(policy, ctx, RUN_AGENT_TOOL, None).await?;
-    let start_granted = authorize_tool(policy, ctx, START_AGENT_TOOL, None).await?;
+    // N1: a run never starts a background run (its result could not come back into the run), so the grant is not even asked for.
+    let start_granted = !in_run && authorize_tool(policy, ctx, START_AGENT_TOOL, None).await?;
     if !run_granted && !start_granted {
         return Ok(Vec::new());
     }
@@ -599,6 +636,19 @@ async fn admit_core(
         tracing::warn!(profile = %profile.name, model = ?profile.model, "agent profile names a model that is no longer allowed: run refused");
         return Ok(Err(not_available().into()));
     }
+    // N2: a call from a run context starts a run one level deeper than the caller. Above the maximum it is refused BEFORE anything is
+    // consumed (defence in depth: the tool is not offered there). A call from a turn is depth 0, never above the maximum.
+    // Defence in depth: a background start from a run context is refused (start_agent is never offered in runs).
+    if mode == AgentToolMode::Background && matches!(ctx.kind, TurnKind::AgentRun { .. }) {
+        return Ok(Err(not_available().into()));
+    }
+    let run_depth = match ctx.kind {
+        TurnKind::AgentRun { depth, .. } => depth.saturating_add(1),
+        _ => 0,
+    };
+    if u32::try_from(run_depth).ok().is_none_or(|d| d > limits.max_run_depth) {
+        return Ok(Err(refusal(metrics::RefusalKind::Policy, NESTING_TOO_DEEP, failure::FailureCode::NotPermitted).into()));
+    }
     // D1: a `start_agent` from a turn deeper than the limit is refused BEFORE anything is consumed (a refused chain spends no slot
     // and no quota). `>` so that a limit of 0 refuses every follow-up and allows inbound turns (depth 0). `run_agent` never chains,
     // and the capability origin is always foreground.
@@ -676,7 +726,11 @@ async fn admit_core(
     // P2: an approval is reachable in a run (foreground, or background by parking) only under a turn that has a user, and only for a run no
     // capability starts (`via`). The user rule is `user_present`, the same one the inner context uses (`inner_context`).
     let approval_reachable = via.is_none() && user_present(ctx);
-    let effective = effective_tools(visible, deps.jobs.as_ref(), &profile, approval_reachable);
+    // N3: the child may itself nest only when its own depth is below the maximum (so never at the default maximum of 1).
+    // Model-started: neither this run (`via`, the capability path) nor the turn it belongs to (`ctx.started_via`) was started by a capability.
+    // The two differ (a capability's run has `via` under an ordinary turn context; a capability-started turn's own calls have `ctx.started_via`), so both stay.
+    let nest = nests(&profile.tools, via.is_none() && ctx.started_via.is_none(), run_depth, limits.max_run_depth);
+    let effective = effective_tools(visible, deps.jobs.as_ref(), &profile, EffectiveRules { approval_reachable, nest });
     let run_id = Uuid::new_v4();
     let deadline = (mode == AgentToolMode::Background).then(|| {
         // A stored default is clamped into the documented range, never `unwrap_or(0)`: a malformed row cannot make a run that ends at once.
@@ -693,6 +747,8 @@ async fn admit_core(
                 started_by: if via.is_some() { StartedBy::Capability } else { StartedBy::Model },
                 started_via: via.map(str::to_string),
                 approval_reachable,
+                run_depth,
+                parent_run_id: ctx.agent_run(),
                 id: Some(run_id),
                 profile: profile.name.clone(),
                 mode: "foreground".to_string(),
@@ -715,7 +771,7 @@ async fn admit_core(
         .await?;
         guard = Some(RunRowGuard::new(&deps.pool, run_id, owner, &profile.name, "foreground", 0));
     }
-    Ok(Ok((AgentAdmission { owner, run_id, profile, effective, task: args.task, tool_use_id: tool_use_id.to_string(), deadline, guard, attachments }, end, listed)))
+    Ok(Ok((AgentAdmission { owner, run_id, profile, effective, task: args.task, tool_use_id: tool_use_id.to_string(), deadline, guard, attachments, run_depth }, end, listed)))
 }
 
 /// The profile as stored on the run row (Q21).
@@ -794,10 +850,16 @@ pub(crate) async fn settle_foreground(deps: &TurnDeps, adm: &mut AgentAdmission,
     }
 }
 
+/// N5: a nested run never outlives the run that called it: the earlier of its own deadline and the parent run's (`None` for a run
+/// started by a turn, which has only its own).
+pub(super) fn child_deadline(own: tokio::time::Instant, parent: Option<tokio::time::Instant>) -> tokio::time::Instant {
+    parent.map_or(own, |p| own.min(p))
+}
+
 /// 4.4: dispatch of an admitted FOREGROUND call: the run loop inside the parent's call future, then the framed report as the result.
 /// The row is finished here from the outcome and the guard disarmed; a drop before that (parent cancel, deadline, a failed sibling)
-/// leaves the guard armed and it closes the row `cancelled`. `run` is bounded by the profile's `timeout_seconds`; the parent's own
-/// turn deadline and cancellation drop this future.
+/// leaves the guard armed and it closes the row `cancelled`. `run` is bounded by the earlier of the profile's `timeout_seconds` and
+/// the calling run's own deadline (`child_deadline`, N5); the parent's own turn deadline and cancellation drop this future.
 pub(super) async fn dispatch_foreground(
     env: super::CallEnv<'_>,
     tool: &VisibleTool,
@@ -811,9 +873,11 @@ pub(super) async fn dispatch_foreground(
     if let Err(error) = agent_run::set_task_text(&env.deps.pool, adm.run_id, adm.owner, 0, &adm.task).await {
         tracing::warn!(?error, run = %adm.run_id, "could not store the task text of a foreground subagent run");
     }
-    let inner = inner_context(env.ctx, adm.run_id);
+    let inner = inner_context(env.deps, env.ctx, &adm);
     let timeout = adm.profile.timeout_seconds.clamp(1, 600) as u64;
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout);
+    // N5: a nested run never outlives the run that called it.
+    let own = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout);
+    let deadline = child_deadline(own, env.run_deadline);
     // D6: the counters are the guard's, so a drop of this future still finishes the row with what the run spent.
     debug_assert!(adm.guard.is_some(), "a foreground admission always carries its row guard");
     let counts = adm.guard.as_ref().map(RunRowGuard::counts).unwrap_or_default();
@@ -966,6 +1030,8 @@ pub(super) async fn dispatch_background(
             started_by: StartedBy::Model,
             started_via: None,
             approval_reachable: user_present(ctx),
+            run_depth: adm.run_depth,
+            parent_run_id: ctx.agent_run(),
             id: Some(adm.run_id),
             profile: adm.profile.name.clone(),
             mode: "background".to_string(),
@@ -1192,5 +1258,25 @@ mod tests {
             assert!(parse_args(bg, &json!({"profile": "p", "task": "t", "deadline_seconds": bad})).is_err(), "{bad}");
         }
         assert_eq!(parse_args(bg, &json!({"profile": "p", "task": "t"})).unwrap().deadline_seconds, None);
+    }
+
+    #[test]
+    fn child_deadline_is_the_earlier_of_its_own_and_the_parents() {
+        use std::time::Duration;
+        let now = tokio::time::Instant::now();
+        let own = now + Duration::from_secs(300);
+        assert_eq!(child_deadline(own, Some(now + Duration::from_secs(1))), now + Duration::from_secs(1), "a parent that ends earlier bounds the child");
+        assert_eq!(child_deadline(own, Some(now + Duration::from_secs(900))), own, "a parent that ends later leaves the child's own");
+        assert_eq!(child_deadline(own, None), own, "a run started by a turn has only its own");
+    }
+
+    #[test]
+    fn nests_needs_the_name_a_model_start_and_room() {
+        let tools = |t: &[&str]| t.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(nests(&tools(&[RUN_AGENT_TOOL]), true, 0, 1), "twin of every refusal below");
+        assert!(!nests(&tools(&[RUN_AGENT_TOOL]), false, 0, 1), "a capability-started run never nests, whatever its profile names");
+        assert!(!nests(&tools(&["*"]), true, 0, 1), "`*` selects no built-in");
+        assert!(!nests(&tools(&[RUN_AGENT_TOOL]), true, 1, 1), "at the maximum depth");
+        assert!(!nests(&tools(&[RUN_AGENT_TOOL]), true, 0, 0), "a maximum of 0 disables nesting");
     }
 }

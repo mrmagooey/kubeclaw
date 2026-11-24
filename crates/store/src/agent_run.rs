@@ -128,6 +128,10 @@ pub struct NewRun {
     pub started_via: Option<String>,
     /// P1, P2: a user could answer an approval for this run (no capability started it and its parent turn has a user); stored once.
     pub approval_reachable: bool,
+    /// N2: 0 for a top-level run, the calling run's depth + 1 for a child.
+    pub run_depth: i32,
+    /// N6: the run whose `run_agent` call started this one; `None` for a top-level run.
+    pub parent_run_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -190,6 +194,10 @@ pub struct RunRow {
     pub approvals: i32,
     /// Decided at admission (P1, P2); never recomputed.
     pub approval_reachable: bool,
+    /// N2: 0 for a top-level run, the calling run's depth + 1 for a child.
+    pub run_depth: i32,
+    /// N6: the calling run; NULL for a top-level run or once the parent was erased.
+    pub parent_run_id: Option<Uuid>,
 }
 
 impl RunRow {
@@ -209,7 +217,7 @@ pub struct RunFilter {
 const COLUMNS: &str = "id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
      parent_turn_id, parent_tool_use_id, task_id, status, profile_snapshot, effective_tools, model, task_text, \
      iterations, tool_calls, model_calls, input_tokens, output_tokens, result_preview, created_at, started_at, ended_at, chain_depth, attachments, started_by, started_via, owner_instance, lease_until, \
-     resume_count, compactions, resumable, execution, approvals, approval_reachable";
+     resume_count, compactions, resumable, execution, approvals, approval_reachable, run_depth, parent_run_id";
 
 /// `COLUMNS` with every name qualified by the alias `p`, for a `RETURNING` over a join.
 fn prefixed(p: &str) -> String {
@@ -237,11 +245,11 @@ pub async fn insert(pool: &PgPool, r: &NewRun, owner: Uuid, lease: Duration) -> 
     sqlx::query(
         "INSERT INTO agent_run (id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
             parent_turn_id, parent_tool_use_id, task_id, status, profile_snapshot, effective_tools, model, task_text, \
-            started_at, chain_depth, attachments, started_by, started_via, owner_instance, lease_until, approval_reachable) \
+            started_at, chain_depth, attachments, started_by, started_via, owner_instance, lease_until, approval_reachable, run_depth, parent_run_id) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
                  CASE WHEN $11 = 'running' THEN now() END, $16::int, $17, $18, $19, \
                  CASE WHEN $11 = 'running' THEN $20::uuid END, \
-                 CASE WHEN $11 = 'running' THEN now() + make_interval(secs => $21) END, $22)",
+                 CASE WHEN $11 = 'running' THEN now() + make_interval(secs => $21) END, $22, $23, $24)",
     )
     .bind(id)
     .bind(&r.profile)
@@ -265,6 +273,8 @@ pub async fn insert(pool: &PgPool, r: &NewRun, owner: Uuid, lease: Duration) -> 
     .bind(owner)
     .bind(secs(lease))
     .bind(r.approval_reachable)
+    .bind(r.run_depth)
+    .bind(r.parent_run_id)
     .execute(pool)
     .await?;
     Ok(id)

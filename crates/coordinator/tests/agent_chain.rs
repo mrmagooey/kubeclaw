@@ -303,7 +303,7 @@ async fn run_agent_is_never_chain_checked() {
 #[tokio::test]
 async fn inner_attach_task_is_a_no_op_in_a_run() {
     // A capability result carrying a task handle starts a task in a parent turn; the same call inside a run starts none.
-    for (kind, tasks) in [(TurnKind::Inbound, 1), (TurnKind::AgentRun { run: Uuid::new_v4(), user_present: false }, 0)] {
+    for (kind, tasks) in [(TurnKind::Inbound, 1), (TurnKind::AgentRun { run: Uuid::new_v4(), user_present: false, depth: 0, nest: false }, 0)] {
         let w = world(vec![calls(&[("c1", "echo__slow_task", json!({}))]), text_turn("end")], limits(3)).await;
         let mut ctx = turn_ctx(&w.pool, w.principal, CHAN, CONV).await;
         ctx.kind = kind;
