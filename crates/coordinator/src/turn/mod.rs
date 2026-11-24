@@ -5490,6 +5490,39 @@ mod claims_site_tests {
         assert_eq!(crate::turn::agent::run_metrics::approvals_total("no_time_unit", "foreground", "refused"), 1);
     }
 
+    /// P6, P15 through the gate itself: two admissions of one batch share a cell; the first parks, the second finds it full and is told
+    /// "Not run" (the compare-and-set, reached via `approval_gate` and not only `claim_park`). Nothing registers and no row is written.
+    #[tokio::test]
+    async fn the_gate_parks_the_first_call_of_a_batch_and_refuses_the_second_as_not_run() {
+        let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+        let (_off, on) = seed_users(&pool).await;
+        let ring = KeyRing::generate("k1");
+        let d = deps(&pool, &ring);
+        let ctx = ctx_for(on);
+        let source = gated_source();
+        let cell: std::sync::Mutex<Option<ParkedCall>> = std::sync::Mutex::new(None);
+        let approvals = approval::TurnApprovals::default();
+        let run = || RunGate {
+            disposition: Disposition::Park,
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+            profile: "park_twice_unit",
+            mode: "background",
+            refusal: approval::Refusal::NoUser,
+            pre_approval: None,
+        };
+        let first = approval_gate(&d, &ctx, "gated", &serde_json::json!({"n": 1}), "tu1", &approvals, None, &[], true, &source, false, None, None, None, Some(run()), Some(&cell)).await;
+        assert!(matches!(first, GateOutcome::Parked), "the first call parks");
+        let second = approval_gate(&d, &ctx, "gated", &serde_json::json!({"n": 2}), "tu2", &approvals, None, &[], true, &source, false, None, None, None, Some(run()), Some(&cell)).await;
+        match second {
+            GateOutcome::Refused(_, result) => assert_eq!(result["content"][0]["text"], NOT_RUN_WAITING_TEXT),
+            _ => panic!("the second call of the batch must be refused as not run"),
+        }
+        assert_eq!(cell.lock().unwrap().as_ref().unwrap().tool_use_id, "tu1", "the loser overwrote nothing");
+        assert!(d.turn_control.approvals().pending_all().is_empty(), "nothing registered");
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM approval_request").fetch_one(&pool).await.unwrap();
+        assert_eq!(rows, 0, "the gate writes no row: the park transaction does");
+    }
+
     #[tokio::test]
     async fn a_disabled_principal_gets_no_capability_identity_and_an_active_one_does() {
         let (pool, _c) = kubeclaw_test_support::fresh_db().await;

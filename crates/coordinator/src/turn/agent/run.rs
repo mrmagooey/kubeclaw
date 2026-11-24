@@ -248,6 +248,9 @@ pub(crate) struct Background {
     pub rows: Vec<StoredRow>,
     /// P11: how many approval requests the run has parked on so far (`agent_run.approvals`), so the cap holds across resumes.
     pub approvals: i32,
+    /// P1, P2: the run's stored `approval_reachable` (decided at admission, taken from the row on a restart, never recomputed). Without it a
+    /// background run never parks: a call needing approval is refused for want of a user.
+    pub approval_reachable: bool,
 }
 
 /// The text of a synthetic result for a `tool_use` that has no stored result (T7).
@@ -552,6 +555,7 @@ async fn drive(
     // P6, P11: a background run parks only while it persists and is resumable, for a principal somebody can answer for, under the cap.
     // The cap counts the requests the row already holds; the persistence state is read per batch (it can turn off between batches).
     let approvals_so_far = bg.as_deref().map_or(0, |b| b.approvals);
+    let approval_reachable = bg.as_deref().is_some_and(|b| b.approval_reachable);
     let anonymous = inner.principal.0 == kubeclaw_store::ANONYMOUS_PRINCIPAL;
     let tool_defs: Vec<ToolDef> = visible
         .iter()
@@ -664,6 +668,8 @@ async fn drive(
         }
         let batch_at = state.ctxw.messages.len();
         let (disposition, refusal) = match state.sink.as_ref() {
+            // P1, P2: no user to ask (a scheduled / task-result parent, a capability start) means no approval, before any parking.
+            Some(_) if !approval_reachable => (Disposition::Refuse, approval::Refusal::NoUser),
             Some(sink) if anonymous || !sink.on || sink.unmarked => (Disposition::Refuse, approval::Refusal::CannotWait),
             Some(_) if approvals_so_far >= MAX_RUN_APPROVALS => (Disposition::Refuse, approval::Refusal::TooManyApprovals),
             Some(_) => (Disposition::Park, approval::Refusal::NoUser),

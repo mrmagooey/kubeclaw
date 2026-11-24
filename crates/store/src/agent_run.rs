@@ -126,6 +126,8 @@ pub struct NewRun {
     pub started_by: StartedBy,
     /// `capability:<name>` for a capability-started run, else `None`.
     pub started_via: Option<String>,
+    /// P1, P2: a user could answer an approval for this run (no capability started it and its parent turn has a user); stored once.
+    pub approval_reachable: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -186,6 +188,8 @@ pub struct RunRow {
     pub execution: i32,
     /// Parks of this run (P6, P11); written only by [`park_run`].
     pub approvals: i32,
+    /// Decided at admission (P1, P2); never recomputed.
+    pub approval_reachable: bool,
 }
 
 impl RunRow {
@@ -205,7 +209,7 @@ pub struct RunFilter {
 const COLUMNS: &str = "id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
      parent_turn_id, parent_tool_use_id, task_id, status, profile_snapshot, effective_tools, model, task_text, \
      iterations, tool_calls, model_calls, input_tokens, output_tokens, result_preview, created_at, started_at, ended_at, chain_depth, attachments, started_by, started_via, owner_instance, lease_until, \
-     resume_count, compactions, resumable, execution, approvals";
+     resume_count, compactions, resumable, execution, approvals, approval_reachable";
 
 /// `COLUMNS` with every name qualified by the alias `p`, for a `RETURNING` over a join.
 fn prefixed(p: &str) -> String {
@@ -233,11 +237,11 @@ pub async fn insert(pool: &PgPool, r: &NewRun, owner: Uuid, lease: Duration) -> 
     sqlx::query(
         "INSERT INTO agent_run (id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
             parent_turn_id, parent_tool_use_id, task_id, status, profile_snapshot, effective_tools, model, task_text, \
-            started_at, chain_depth, attachments, started_by, started_via, owner_instance, lease_until) \
+            started_at, chain_depth, attachments, started_by, started_via, owner_instance, lease_until, approval_reachable) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
                  CASE WHEN $11 = 'running' THEN now() END, $16::int, $17, $18, $19, \
                  CASE WHEN $11 = 'running' THEN $20::uuid END, \
-                 CASE WHEN $11 = 'running' THEN now() + make_interval(secs => $21) END)",
+                 CASE WHEN $11 = 'running' THEN now() + make_interval(secs => $21) END, $22)",
     )
     .bind(id)
     .bind(&r.profile)
@@ -260,6 +264,7 @@ pub async fn insert(pool: &PgPool, r: &NewRun, owner: Uuid, lease: Duration) -> 
     .bind(&r.started_via)
     .bind(owner)
     .bind(secs(lease))
+    .bind(r.approval_reachable)
     .execute(pool)
     .await?;
     Ok(id)
@@ -803,6 +808,8 @@ pub enum Park {
     Fenced,
     /// The run's task is not `running` or its deadline has passed; nothing was written and the caller ends the run.
     TaskEnded,
+    /// The run already holds `max_approvals` parks (P11), checked in the fence UPDATE itself; nothing was written.
+    CapReached,
 }
 
 /// P6, P15: parks a background run on an approval, ONE transaction. Lock order task -> agent_run (as `complete_run`):
@@ -810,7 +817,8 @@ pub enum Park {
 /// execution- and status-conditional UPDATE is the fence: it writes the counters, sets `status = 'waiting'`, clears owner and lease, stores
 /// `parked_call` and `approvals + 1`; no row -> [`Park::Fenced`]. (3) The batch rows go in at consecutive `seq` from `rows_from_seq`.
 /// (4) The pending, `parked` request row is inserted with `agent_run_id = run` (the same insert as the main gate's, `expires_at` clamped
-/// to the task deadline). `approvals` is written only here.
+/// to the task deadline). `approvals` is written only here, and only below `max_approvals` (the fence UPDATE carries the cap: 0 rows for a
+/// run at the cap is [`Park::CapReached`]).
 ///
 /// Errors (rolled back) when `req.principal` is not the run's principal or `parked_call.approval_id` is not `req.id`: `decide_parked`
 /// and the resume key on both.
@@ -825,6 +833,7 @@ pub async fn park_run(
     counts: &RunCounts,
     mut req: crate::approval_request::NewParkedApproval,
     parked_call: Value,
+    max_approvals: i32,
 ) -> anyhow::Result<Park> {
     anyhow::ensure!(
         parked_call.get("approval_id").and_then(Value::as_str) == Some(req.id.to_string().as_str()),
@@ -845,7 +854,8 @@ pub async fn park_run(
     let principal: Option<Uuid> = sqlx::query_scalar(
         "UPDATE agent_run SET iterations = $4, tool_calls = $5, model_calls = $6, input_tokens = $7, output_tokens = $8, \
             status = 'waiting', owner_instance = NULL, lease_until = NULL, parked_call = $9, approvals = approvals + 1 \
-         WHERE id = $1 AND owner_instance = $2 AND execution = $3 AND status = 'running' RETURNING principal",
+         WHERE id = $1 AND owner_instance = $2 AND execution = $3 AND status = 'running' AND approvals < $10 \
+         RETURNING principal",
     )
     .bind(run)
     .bind(owner)
@@ -856,9 +866,22 @@ pub async fn park_run(
     .bind(counts.input_tokens)
     .bind(counts.output_tokens)
     .bind(&parked_call)
+    .bind(max_approvals)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(principal) = principal else { return Ok(Park::Fenced) };
+    let Some(principal) = principal else {
+        // No row: fenced, or at the cap. The cap is read apart (the fence UPDATE wrote nothing, so this tells which).
+        let at_cap: Option<bool> = sqlx::query_scalar(
+            "SELECT approvals >= $4 FROM agent_run WHERE id = $1 AND owner_instance = $2 AND execution = $3 AND status = 'running'",
+        )
+        .bind(run)
+        .bind(owner)
+        .bind(execution)
+        .bind(max_approvals)
+        .fetch_optional(&mut *tx)
+        .await?;
+        return Ok(if at_cap == Some(true) { Park::CapReached } else { Park::Fenced });
+    };
     anyhow::ensure!(principal == req.principal, "the parked request's principal is not the run's principal");
     insert_rows(&mut tx, run, rows_from_seq, rows).await?;
     req.expires_at = req.expires_at.min(deadline);

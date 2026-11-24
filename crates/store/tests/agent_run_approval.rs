@@ -60,6 +60,7 @@ fn new_run(w: &World, task: Uuid) -> NewRun {
         chain_depth: 0,
         started_by: StartedBy::Model,
         started_via: None,
+        approval_reachable: false,
         attachments: vec![],
         id: None,
         profile: "general".into(),
@@ -148,6 +149,7 @@ async fn park_with(
         &counts(2),
         req(w, approval),
         call(approval),
+        10,
     )
     .await
     .unwrap()
@@ -350,7 +352,7 @@ async fn park_rejects_a_foreign_principal_or_a_mismatched_approval_id_and_rolls_
     let mut bad = req(&w, ap);
     bad.principal = insert_user(&w.pool, "mallory", None, "active").await;
     assert!(
-        agent_run::park_run(&w.pool, run, o, 0, 1, &[], &counts(1), bad, call(ap))
+        agent_run::park_run(&w.pool, run, o, 0, 1, &[], &counts(1), bad, call(ap), 10)
             .await
             .is_err()
     );
@@ -363,7 +365,8 @@ async fn park_rejects_a_foreign_principal_or_a_mismatched_approval_id_and_rolls_
         &[],
         &counts(1),
         req(&w, ap),
-        call(Uuid::new_v4())
+        call(Uuid::new_v4()),
+        10
     )
     .await
     .is_err());
@@ -1450,7 +1453,7 @@ async fn principal_erase_cancels_pending_parked_requests() {
     let mut r = req(&w, a);
     r.principal = victim;
     assert_eq!(
-        agent_run::park_run(&w.pool, run, o, 0, 1, &[], &counts(1), r, call(a))
+        agent_run::park_run(&w.pool, run, o, 0, 1, &[], &counts(1), r, call(a), 10)
             .await
             .unwrap(),
         Park::Parked
@@ -1618,7 +1621,7 @@ async fn an_erase_racing_a_park_leaves_no_orphan_pending_parked_request() {
             if i % 2 == 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(3)).await;
             }
-            agent_run::park_run(&pp, run, o, 0, 1, &[], &counts(1), r, call(a))
+            agent_run::park_run(&pp, run, o, 0, 1, &[], &counts(1), r, call(a), 10)
                 .await
                 .unwrap()
         });
@@ -1652,4 +1655,26 @@ async fn an_erase_racing_a_park_leaves_no_orphan_pending_parked_request() {
         .unwrap();
         assert_eq!(orphan, 0);
     }
+}
+
+/// P11: the cap is in the fence UPDATE: a run already at `max_approvals` parks nothing, whatever the caller counted.
+#[tokio::test]
+async fn park_refuses_a_run_at_the_cap_in_sql() {
+    let w = world().await;
+    let o = Uuid::new_v4();
+    let (run, _t) = claimed(&w, o).await;
+    sqlx::query("UPDATE agent_run SET approvals = 10, execution = 10 WHERE id = $1").bind(run).execute(&w.pool).await.unwrap();
+    let ap = Uuid::new_v4();
+    let got = agent_run::park_run(&w.pool, run, o, 10, 1, &[], &counts(1), req(&w, ap), call(ap), 10).await.unwrap();
+    assert_eq!(got, Park::CapReached);
+    assert_eq!(status(&w, run).await, "running");
+    assert_eq!(state_exists(&w, ap).await, 0);
+    // Below the cap the same call parks.
+    sqlx::query("UPDATE agent_run SET approvals = 9, execution = 9 WHERE id = $1").bind(run).execute(&w.pool).await.unwrap();
+    let got = agent_run::park_run(&w.pool, run, o, 9, 1, &[], &counts(1), req(&w, ap), call(ap), 10).await.unwrap();
+    assert_eq!(got, Park::Parked);
+}
+
+async fn state_exists(w: &World, a: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM approval_request WHERE id = $1").bind(a).fetch_one(&w.pool).await.unwrap()
 }

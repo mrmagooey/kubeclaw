@@ -14,7 +14,7 @@ pub mod run_metrics;
 mod run;
 
 pub(crate) use run::{capability_not_forwarded_line, finish_preview, inner_context, result_block, result_block_with, run, run_with, Background, SharedCounts};
-pub use run::{set_summary_timeout_for_test, ParkOutcome, RunOutcome, RUN_SUMMARY_TIMEOUT, FINAL_REPORT_LINE, RESUME_FAILED_TEXT, RESUME_ORPHAN_TEXT, SYSTEM_PREFIX};
+pub use run::{set_summary_timeout_for_test, ParkOutcome, MAX_RUN_APPROVALS, RunOutcome, RUN_SUMMARY_TIMEOUT, FINAL_REPORT_LINE, RESUME_FAILED_TEXT, RESUME_ORPHAN_TEXT, SYSTEM_PREFIX};
 
 use super::tools::{authorize_agent, authorize_agent_via, authorize_tool, authorize_tool_via, AgentToolMode, ToolSource, VisibleTool};
 use super::live::SlotResult;
@@ -692,6 +692,7 @@ async fn admit_core(
                 chain_depth: deps.live_turns.chain_depth(&ctx.turn_id.0),
                 started_by: if via.is_some() { StartedBy::Capability } else { StartedBy::Model },
                 started_via: via.map(str::to_string),
+                approval_reachable,
                 id: Some(run_id),
                 profile: profile.name.clone(),
                 mode: "foreground".to_string(),
@@ -964,6 +965,7 @@ pub(super) async fn dispatch_background(
             chain_depth: deps.live_turns.chain_depth(&ctx.turn_id.0),
             started_by: StartedBy::Model,
             started_via: None,
+            approval_reachable: user_present(ctx),
             id: Some(adm.run_id),
             profile: adm.profile.name.clone(),
             mode: "background".to_string(),

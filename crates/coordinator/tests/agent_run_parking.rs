@@ -36,6 +36,7 @@ const WAIT: Duration = Duration::from_secs(30);
 const GUARD_URL: &str = "http://guard.test/mcp";
 const CALL_HOOK: &str = "kubeclaw.on_tool_call";
 
+const NO_USER: &str = "This tool requires approval but no user is present to approve it.";
 const CANNOT_WAIT: &str = "This tool needs approval, but this run cannot wait for one.";
 const TOO_MANY: &str = "This run has asked for approval too many times.";
 const NOT_RUN: &str = "Not run: an earlier call in this step is waiting for approval. Call it again later.";
@@ -496,4 +497,56 @@ async fn a_restart_only_narrows_the_stored_tool_list() {
     start_runs(&w).await;
     idle(&w).await;
     assert_eq!(run_tool_names(&w), ["plain"]);
+}
+
+#[tokio::test]
+async fn a_user_less_background_run_refuses_a_guard_ask_instead_of_parking() {
+    // P1, P2: a run started from a scheduled parent has no user, so its stored `approval_reachable` is false. An ORDINARY tool (`plain`,
+    // not gated) that a guard answers `ask` for is refused with the no-user text: no request row, no park, the tool never ran. (No capability
+    // can start a BACKGROUND run: `admit_for_capability` admits foreground only, so there is no capability-started twin to test.)
+    let router = Router::new(start_parent("pk_noreach", "go")).run("go", vec![tool_call("g", "plain", json!({})), text_turn("REPORT")]);
+    let w = world(router, "pk_noreach", Some(&["g"]), Duration::from_millis(25)).await;
+    parent_turn(&w, TurnKind::Scheduled).await;
+    let reachable: bool = sqlx::query_scalar("SELECT approval_reachable FROM agent_run").fetch_one(&w.pool).await.unwrap();
+    assert!(!reachable, "decided at admission: no user under a scheduled parent");
+    start_runs(&w).await;
+    idle(&w).await;
+    assert_eq!(the_run(&w.pool).await.status, "completed", "nothing parked");
+    assert!(requests(&w.pool).await.is_empty(), "no request row");
+    assert_eq!(common::result_text(&w.router.run_requests()[1], "g"), NO_USER);
+    assert_eq!(calls_of(&w, "plain"), 0);
+    assert_eq!(outcomes(&w.profile), [0, 0, 0, 0, 1], "counted refused");
+
+    // The twin under a user parks (the guard ask on the same ordinary tool).
+    let router = Router::new(start_parent("pk_reach", "go")).run("go", vec![tool_call("g", "plain", json!({}))]);
+    let w = world(router, "pk_reach", Some(&["g"]), Duration::from_millis(25)).await;
+    parent_turn(&w, TurnKind::Inbound).await;
+    let reachable: bool = sqlx::query_scalar("SELECT approval_reachable FROM agent_run").fetch_one(&w.pool).await.unwrap();
+    assert!(reachable);
+    start_runs(&w).await;
+    idle(&w).await;
+    assert_eq!(the_run(&w.pool).await.status, "waiting");
+    assert_eq!(requests(&w.pool).await.len(), 1);
+}
+
+#[tokio::test]
+async fn persistence_failing_mid_run_turns_a_later_approval_into_a_refusal() {
+    // The first batch persists (the run is parkable then); the transcript write after it fails, the run goes on unpersisted, and the next
+    // call that needs approval is refused CannotWait (T5, P6) instead of parking.
+    let router = Router::new(start_parent("pk_mid", "go")).run(
+        "go",
+        vec![tool_call("a", "plain", json!({})), tool_call("g", "reg_gated", json!({})), text_turn("REPORT")],
+    );
+    let w = world(router, "pk_mid", None, Duration::from_millis(25)).await;
+    parent_turn(&w, TurnKind::Inbound).await;
+    // seq 1 = the first assistant row, 2 = its tool row; from the third row on a write fails.
+    sqlx::query("CREATE FUNCTION refuse_late() RETURNS trigger AS $$ BEGIN IF NEW.seq >= 3 THEN RAISE EXCEPTION 'injected late failure'; END IF; RETURN NEW; END $$ LANGUAGE plpgsql").execute(&w.pool).await.unwrap();
+    sqlx::query("CREATE TRIGGER refuse_late BEFORE INSERT ON agent_run_message FOR EACH ROW EXECUTE FUNCTION refuse_late()").execute(&w.pool).await.unwrap();
+    start_runs(&w).await;
+    idle(&w).await;
+    assert_eq!(the_run(&w.pool).await.status, "completed", "the run goes on and ends");
+    assert!(requests(&w.pool).await.is_empty(), "nothing parked after persistence went off");
+    assert_eq!(common::result_text(&w.router.run_requests()[2], "g"), CANNOT_WAIT);
+    assert_eq!(calls_of(&w, "plain"), 1);
+    assert_eq!(calls_of(&w, "reg_gated"), 0);
 }

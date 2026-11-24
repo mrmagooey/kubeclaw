@@ -8,6 +8,9 @@ ALTER TABLE agent_run ADD CONSTRAINT agent_run_status_check
                       'timed_out', 'cancelled', 'failed'));
 ALTER TABLE agent_run ADD COLUMN approvals INT NOT NULL DEFAULT 0;
 ALTER TABLE agent_run ADD COLUMN parked_call JSONB;
+-- P1, P2: whether an approval could be answered for this run, decided ONCE at admission (`via` is none and the parent turn has a user);
+-- a restart takes it from the row and never recomputes it.
+ALTER TABLE agent_run ADD COLUMN approval_reachable BOOLEAN NOT NULL DEFAULT false;
 
 -- `agent_run_id` labels a request raised inside a run (nullable lineage; ON DELETE SET NULL, so erasure cancels the pending ones
 -- explicitly first). `parked` is the durability discriminator: only a parked row survives a coordinator restart.
