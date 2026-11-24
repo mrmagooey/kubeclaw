@@ -808,112 +808,179 @@ async fn decide_expire_and_task_end_exactly_one_wins_sequentially() {
     assert_eq!(status(&w, run).await, "cancelled");
 }
 
-/// Waits until some other backend of this database is blocked on a lock.
-async fn wait_for_lock_waiter(pool: &PgPool) {
-    for _ in 0..500 {
-        let n: i64 = sqlx::query_scalar(
+/// Waits until at least `n` other backends of this database are blocked on a lock.
+async fn wait_for_lock_waiters(pool: &PgPool, n: i64) {
+    for _ in 0..1000 {
+        let got: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()",
         )
         .fetch_one(pool)
         .await
         .unwrap();
-        if n > 0 {
+        if got >= n {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    panic!("no backend ever blocked on a lock");
+    panic!("fewer than {n} backends ever blocked on a lock");
+}
+
+async fn deadlocks(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Opens a transaction that holds `FOR UPDATE` on the run row (an in-flight decider/sweeper that has taken the first lock).
+async fn hold_run_lock(w: &World, run: Uuid) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM agent_run WHERE id = $1 FOR UPDATE")
+        .bind(run)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    tx
 }
 
 #[tokio::test]
-async fn a_concurrent_decide_and_task_end_have_exactly_one_winner() {
-    // Task end holds its transaction open after cancelling the request; the decision blocks on the request row and then finds it
-    // cancelled. Whichever commits first wins, and the other is a no-op.
-    for decide_first in [false, true] {
+async fn decide_and_task_end_race_for_a_held_run_lock_without_deadlock() {
+    // Tx A holds FOR UPDATE on the run row; the REAL decide_parked and finish_pending_of_ended_tasks both queue behind it. Whichever
+    // gets the lock first, nothing deadlocks, and afterwards the run is cancelled with its request in one consistent state.
+    for _ in 0..3 {
         let w = world().await;
         let o = Uuid::new_v4();
         let (run, t, a) = parked(&w, o).await;
         end_task(&w, t, "cancelled").await;
-        if decide_first {
-            // the decision holds the request row open; task end blocks on it
-            let mut tx = w.pool.begin().await.unwrap();
-            sqlx::query("UPDATE approval_request SET state = 'approved', resolution = 'api', decided_at = now() WHERE id = $1").bind(a).execute(&mut *tx).await.unwrap();
-            let pool = w.pool.clone();
-            let end = tokio::spawn(async move {
-                agent_run::finish_pending_of_ended_tasks(&pool)
-                    .await
-                    .unwrap()
-            });
-            wait_for_lock_waiter(&w.pool).await;
-            tx.commit().await.unwrap();
-            end.await.unwrap();
-            assert_eq!(
-                state(&w, a).await.0,
-                "approved",
-                "the committed decision stays"
+        let dl = deadlocks(&w.pool).await;
+        let hold = hold_run_lock(&w, run).await;
+        let (p1, p2, user) = (w.pool.clone(), w.pool.clone(), w.user);
+        let dec = tokio::spawn(async move {
+            ar::decide_parked(
+                &p1,
+                a,
+                ParkedDecision::Approve,
+                Decider::Owner(user),
+                DIGEST,
+                "api",
+            )
+            .await
+            .unwrap()
+        });
+        let fin =
+            tokio::spawn(
+                async move { agent_run::finish_pending_of_ended_tasks(&p2).await.unwrap() },
             );
-            assert_eq!(
-                status(&w, run).await,
-                "cancelled",
-                "and the run still ends with its task"
-            );
-        } else {
-            let mut tx = w.pool.begin().await.unwrap();
-            sqlx::query("UPDATE approval_request SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now() WHERE id = $1").bind(a).execute(&mut *tx).await.unwrap();
-            let pool = w.pool.clone();
-            let dec = tokio::spawn(async move {
-                ar::decide_parked(
-                    &pool,
-                    a,
-                    ParkedDecision::Approve,
-                    Decider::Owner(w.user),
-                    DIGEST,
-                    "api",
-                )
-                .await
-                .unwrap()
-            });
-            wait_for_lock_waiter(&w.pool).await;
-            tx.commit().await.unwrap();
-            assert_eq!(dec.await.unwrap(), DecideOutcome::NotFound);
-            assert_eq!(state(&w, a).await.0, "cancelled");
-            assert_eq!(audits(&w).await, 0, "the loser's audit row rolled back");
+        wait_for_lock_waiters(&w.pool, 2).await;
+        hold.rollback().await.unwrap();
+        let dec = dec.await.unwrap();
+        fin.await.unwrap();
+        assert_eq!(deadlocks(&w.pool).await, dl, "no 40P01");
+        assert_eq!(
+            status(&w, run).await,
+            "cancelled",
+            "the run ends with its task either way"
+        );
+        let (st, _) = state(&w, a).await;
+        match dec {
+            DecideOutcome::Decided { .. } => {
+                assert_eq!(st, "approved");
+                assert_eq!(audits(&w).await, 1);
+            }
+            other => {
+                assert_eq!(other, DecideOutcome::NotFound);
+                assert_eq!(st, "cancelled");
+                assert_eq!(audits(&w).await, 0, "the loser's audit row rolled back");
+            }
         }
+        assert_eq!(parked_call_of(&w, run).await, None);
     }
 }
 
 #[tokio::test]
-async fn a_concurrent_decide_and_expiry_have_exactly_one_winner() {
+async fn decide_and_expiry_race_for_a_held_run_lock_have_exactly_one_winner() {
+    // The request becomes due while both competitors queue on the run lock: decide's predicate (unexpired) fails, expire wins.
+    for _ in 0..3 {
+        let w = world().await;
+        let o = Uuid::new_v4();
+        let (run, _t, a) = parked(&w, o).await;
+        let dl = deadlocks(&w.pool).await;
+        let hold = hold_run_lock(&w, run).await;
+        let (p1, p2, user) = (w.pool.clone(), w.pool.clone(), w.user);
+        let dec = tokio::spawn(async move {
+            ar::decide_parked(
+                &p1,
+                a,
+                ParkedDecision::Approve,
+                Decider::Owner(user),
+                DIGEST,
+                "api",
+            )
+            .await
+            .unwrap()
+        });
+        wait_for_lock_waiters(&w.pool, 1).await; // decide queues on the run lock
+        past_due(&w, a).await; // now due: decide's predicate fails, and two sweepers queue behind the same lock
+        let exps: Vec<_> = (0..2)
+            .map(|_| {
+                let p = p2.clone();
+                tokio::spawn(async move { ar::expire_parked(&p, 10).await.unwrap() })
+            })
+            .collect();
+        wait_for_lock_waiters(&w.pool, 3).await;
+        hold.rollback().await.unwrap();
+        let dec = dec.await.unwrap();
+        let mut swept = 0;
+        for e in exps {
+            swept += e.await.unwrap();
+        }
+        assert_eq!(deadlocks(&w.pool).await, dl, "no 40P01");
+        assert_eq!(dec, DecideOutcome::NotFound);
+        assert_eq!(swept, 1, "exactly one sweeper expired it");
+        assert_eq!(
+            state(&w, a).await,
+            ("expired".into(), Some("timeout".into()))
+        );
+        assert_eq!(status(&w, run).await, "pending");
+        assert_eq!(audits(&w).await, 0);
+    }
+}
+
+#[tokio::test]
+async fn concurrent_task_end_sweeps_do_not_deadlock() {
     let w = world().await;
     let o = Uuid::new_v4();
-    let (run, _t, a) = parked(&w, o).await;
-    // expiry holds the request row uncommitted (as expire_parked's first statement does)
-    let mut tx = w.pool.begin().await.unwrap();
-    sqlx::query("UPDATE approval_request SET state = 'expired', resolution = 'timeout', decided_at = now(), expires_at = now() - interval '1 second' WHERE id = $1").bind(a).execute(&mut *tx).await.unwrap();
-    sqlx::query("UPDATE agent_run SET status = 'pending' WHERE id = $1")
-        .bind(run)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    let pool = w.pool.clone();
-    let user = w.user;
-    let dec = tokio::spawn(async move {
-        ar::decide_parked(
-            &pool,
-            a,
-            ParkedDecision::Approve,
-            Decider::Owner(user),
-            DIGEST,
-            "api",
-        )
-        .await
-        .unwrap()
-    });
-    wait_for_lock_waiter(&w.pool).await;
-    tx.commit().await.unwrap();
-    assert_eq!(dec.await.unwrap(), DecideOutcome::NotFound);
-    assert_eq!(state(&w, a).await.0, "expired");
-    assert_eq!(audits(&w).await, 0);
+    let mut runs = vec![];
+    for _ in 0..4 {
+        let (run, t, a) = parked(&w, o).await;
+        end_task(&w, t, "cancelled").await;
+        runs.push((run, a));
+    }
+    let dl = deadlocks(&w.pool).await;
+    let hold = hold_run_lock(&w, runs[0].0).await;
+    let tasks: Vec<_> = (0..3)
+        .map(|_| {
+            let p = w.pool.clone();
+            tokio::spawn(async move {
+                agent_run::finish_pending_of_ended_tasks(&p)
+                    .await
+                    .unwrap()
+                    .len()
+            })
+        })
+        .collect();
+    wait_for_lock_waiters(&w.pool, 3).await;
+    hold.rollback().await.unwrap();
+    let mut total = 0;
+    for t in tasks {
+        total += t.await.unwrap();
+    }
+    assert_eq!(total, 4, "each run ended exactly once");
+    assert_eq!(deadlocks(&w.pool).await, dl);
+    for (run, a) in runs {
+        assert_eq!(status(&w, run).await, "cancelled");
+        assert_eq!(state(&w, a).await.0, "cancelled");
+    }
 }
 
 #[tokio::test]
@@ -1405,4 +1472,184 @@ async fn principal_erase_cancels_pending_parked_requests() {
         state(&w, a).await,
         ("cancelled".into(), Some("turn_cancelled".into()))
     );
+}
+
+// ---- orphans, the unique index, the erase race ----
+
+/// A claimed run on its own task, parked, with the request due at `expires_in` seconds from now (negative = past).
+async fn parked_due(w: &World, owner: Uuid, expires_in: i64) -> (Uuid, Uuid) {
+    let (run, _t, a) = parked(w, owner).await;
+    sqlx::query(
+        "UPDATE approval_request SET expires_at = now() + make_interval(secs => $2) WHERE id = $1",
+    )
+    .bind(a)
+    .bind(expires_in as f64)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    (run, a)
+}
+
+#[tokio::test]
+async fn expiry_sweep_cancels_orphans_and_does_not_starve_later_rows() {
+    let w = world().await;
+    let o = Uuid::new_v4();
+    // two orphans due first: one with a NULL run, one whose run is not waiting on it; then a NOT due orphan; then a live due request.
+    let (_r1, orphan_null) = parked_due(&w, o, -300).await;
+    sqlx::query("UPDATE approval_request SET agent_run_id = NULL WHERE id = $1")
+        .bind(orphan_null)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let (r2, orphan_mismatch) = parked_due(&w, o, -200).await;
+    sqlx::query("UPDATE agent_run SET parked_call = jsonb_set(parked_call, '{approval_id}', to_jsonb($2::text)) WHERE id = $1")
+        .bind(r2)
+        .bind(Uuid::new_v4().to_string())
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let (_r3, orphan_future) = parked_due(&w, o, 600).await;
+    sqlx::query("UPDATE approval_request SET agent_run_id = NULL WHERE id = $1")
+        .bind(orphan_future)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let (live_run, live) = parked_due(&w, o, -100).await;
+    let (idle_run, idle) = parked_due(&w, o, 600).await; // linked and not due: untouched
+
+    // limit 2: the sweep fills its page with the two orphans, which COMMIT; the next sweep reaches the rows behind them.
+    assert_eq!(ar::expire_parked(&w.pool, 2).await.unwrap(), 2);
+    for orphan in [orphan_null, orphan_mismatch] {
+        assert_eq!(
+            state(&w, orphan).await,
+            ("cancelled".into(), Some("turn_cancelled".into()))
+        );
+    }
+    assert_eq!(state(&w, live).await.0, "pending", "not reached yet");
+    assert_eq!(
+        ar::expire_parked(&w.pool, 10).await.unwrap(),
+        2,
+        "the future orphan and the live due request"
+    );
+    assert_eq!(
+        state(&w, orphan_future).await,
+        ("cancelled".into(), Some("turn_cancelled".into()))
+    );
+    assert_eq!(
+        state(&w, live).await,
+        ("expired".into(), Some("timeout".into()))
+    );
+    assert_eq!(status(&w, live_run).await, "pending");
+    assert_eq!(state(&w, idle).await.0, "pending");
+    assert_eq!(status(&w, idle_run).await, "waiting");
+    assert_eq!(
+        ar::expire_parked(&w.pool, 10).await.unwrap(),
+        0,
+        "idempotent"
+    );
+}
+
+#[tokio::test]
+async fn the_unique_index_refuses_a_second_pending_parked_request_for_one_run() {
+    let w = world().await;
+    let o = Uuid::new_v4();
+    let (run, _t, first) = parked(&w, o).await;
+    let mut conn = w.pool.acquire().await.unwrap();
+    let err = ar::insert_in(&mut conn, &req(&w, Uuid::new_v4()), Some(run), true)
+        .await
+        .unwrap_err();
+    let code = err
+        .downcast_ref::<sqlx::Error>()
+        .and_then(|e| e.as_database_error())
+        .and_then(|d| d.code().map(|c| c.to_string()));
+    assert_eq!(code.as_deref(), Some("23505"), "{err:#}");
+    // a non-parked request for the run, and a second one once the first resolved, are fine
+    ar::insert_in(&mut conn, &req(&w, Uuid::new_v4()), Some(run), false)
+        .await
+        .unwrap();
+    drop(conn);
+    past_due(&w, first).await;
+    ar::expire_parked(&w.pool, 10).await.unwrap();
+    let mut conn = w.pool.acquire().await.unwrap();
+    ar::insert_in(&mut conn, &req(&w, Uuid::new_v4()), Some(run), true)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_erase_racing_a_park_leaves_no_orphan_pending_parked_request() {
+    let w = world().await;
+    for i in 0..12 {
+        let room = format!("race{i}");
+        let conv: Uuid = sqlx::query_scalar(
+            "INSERT INTO conversation (id, channel_instance_id, conversation_ref) VALUES (gen_random_uuid(), 'c1', $1) RETURNING id",
+        )
+        .bind(&room)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+        let t = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, \
+                conversation_ref, conversation_id, origin_turn_id, description, status, deadline_at) \
+             VALUES ($1, 'agent', 'general', $2, $2, $3, 'c1', $4, $5, 't1', 'subagent', 'running', now() + interval '1 hour')",
+        )
+        .bind(t)
+        .bind(format!("agent:{t}"))
+        .bind(w.user)
+        .bind(&room)
+        .bind(conv)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+        let o = Uuid::new_v4();
+        let mut nr = new_run(&w, t);
+        nr.conversation_id = conv;
+        nr.conversation_ref = room.clone();
+        let run = agent_run::insert(&w.pool, &nr, o, LEASE).await.unwrap();
+        agent_run::claim_pending(&w.pool, 10, o, LEASE)
+            .await
+            .unwrap();
+        let a = Uuid::new_v4();
+        let mut r = req(&w, a);
+        r.conversation_ref = room.clone();
+        let (pp, pe) = (w.pool.clone(), w.pool.clone());
+        let park = tokio::spawn(async move {
+            if i % 2 == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+            }
+            agent_run::park_run(&pp, run, o, 0, 1, &[], &counts(1), r, call(a))
+                .await
+                .unwrap()
+        });
+        let erase = tokio::spawn(async move {
+            if i % 2 == 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+            }
+            kubeclaw_store::conversation::erase(&pe, "c1", &room)
+                .await
+                .unwrap()
+        });
+        let parked = park.await.unwrap();
+        erase.await.unwrap().expect("erased");
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM approval_request WHERE parked AND state = 'pending'",
+        )
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            pending, 0,
+            "iteration {i} (park result {parked:?}) left a pending parked request"
+        );
+        assert!(agent_run::get(&w.pool, run).await.unwrap().is_none());
+        let orphan: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM approval_request WHERE id = $1 AND state = 'pending'",
+        )
+        .bind(a)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+        assert_eq!(orphan, 0);
+    }
 }

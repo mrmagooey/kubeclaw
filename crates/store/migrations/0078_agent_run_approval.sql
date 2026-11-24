@@ -13,5 +13,9 @@ ALTER TABLE agent_run ADD COLUMN parked_call JSONB;
 -- explicitly first). `parked` is the durability discriminator: only a parked row survives a coordinator restart.
 ALTER TABLE approval_request ADD COLUMN agent_run_id UUID REFERENCES agent_run (id) ON DELETE SET NULL;
 ALTER TABLE approval_request ADD COLUMN parked BOOLEAN NOT NULL DEFAULT false;
+-- The plain index stays: the ON DELETE SET NULL scan of the FK and the `agent_run_id = ANY(..)` cancels need every state, which the
+-- partial unique index below does not cover.
 CREATE INDEX approval_request_agent_run_idx ON approval_request (agent_run_id);
+-- One pending parked request per run: a run parks on one approval at a time.
+CREATE UNIQUE INDEX approval_request_parked_pending_run_uq ON approval_request (agent_run_id) WHERE parked AND state = 'pending';
 CREATE INDEX approval_request_parked_pending_idx ON approval_request (expires_at) WHERE parked AND state = 'pending';

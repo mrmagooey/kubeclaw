@@ -1409,12 +1409,19 @@ async fn erase_core(
             .rows_affected();
 
     // docs/specs/2026-11-24-v2-agent-run-approvals.md P9: the conversation delete cascades the runs, and approval_request.agent_run_id is
-    // ON DELETE SET NULL, so cancel the pending parked requests of those runs explicitly first (lock order approval_request -> agent_run).
+    // ON DELETE SET NULL. Lock order task -> agent_run -> approval_request: the tasks were scrubbed above, so lock the runs (ORDER BY id),
+    // then cancel their pending parked requests, then delete. A park that committed before the lock is seen by the cancel; one that
+    // comes after blocks on the run lock and is fenced once the run is gone.
+    let run_ids: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM agent_run WHERE conversation_id = $1 ORDER BY id FOR UPDATE")
+        .bind(conv)
+        .fetch_all(&mut *tx)
+        .await
+        .context("erase: lock runs")?;
     sqlx::query(
         "UPDATE approval_request SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now() \
-         WHERE parked AND state = 'pending' AND agent_run_id IN (SELECT id FROM agent_run WHERE conversation_id = $1)",
+         WHERE parked AND state = 'pending' AND agent_run_id = ANY($1)",
     )
-    .bind(conv)
+    .bind(&run_ids)
     .execute(&mut *tx)
     .await
     .context("erase: cancel parked approvals")?;

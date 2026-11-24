@@ -242,8 +242,41 @@ pub async fn prune_resolved_older_than(pool: &PgPool, age: Duration) -> anyhow::
 
 // ---- parked run approvals (docs/specs/2026-11-24-v2-agent-run-approvals.md P8, P9, P12) ----
 //
-// Lock order for every parked transition: approval_request row -> agent_run row (decide, expire, task end, erasure); the park
-// transaction inserts a NEW request row after locking task -> agent_run, which nothing else can hold.
+// LOCK ORDER, one for every writer of parked state: task -> agent_run -> approval_request.
+//   * `park_run` locks the task, then the run (its fenced UPDATE), then INSERTS a new request row (nothing else can hold it).
+//   * `decide_parked` and `expire_parked` read the request's `agent_run_id` WITHOUT a lock, lock that run row, and only then lock and
+//     update the request row (re-checking the whole predicate under the locks). They never touch the task.
+//   * `agent_run::finish_pending_of_ended_tasks` ends the runs first (locking them in `ORDER BY id`), then cancels their requests.
+//   * erasure (conversation, principal) locks the task rows it scrubs, then `SELECT id FROM agent_run ... ORDER BY id FOR UPDATE`, then
+//     cancels those runs' pending parked requests, then deletes. A park that committed earlier is visible to that cancel; a park that
+//     comes later blocks on the run lock and is fenced once the run is deleted.
+// `parked_pending_run_uq` (migration 0078) allows one pending parked request per run. Deadlocks (40P01) and serialization failures
+// (40001) are still classified retryable ([`retry_once`]) as a belt and braces.
+
+/// True when `e` is (or wraps) a Postgres deadlock (SQLSTATE 40P01) or serialization failure (40001).
+pub(crate) fn is_retryable(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<sqlx::Error>()
+            .and_then(|e| e.as_database_error())
+            .and_then(|d| d.code())
+            .is_some_and(|code| code == "40P01" || code == "40001")
+    })
+}
+
+/// Runs `f`; on a retryable error ([`is_retryable`]) runs it once more. Every attempt is its own transaction, so a retry starts clean.
+pub(crate) async fn retry_once<T, F, Fut>(mut f: F) -> anyhow::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<T>>,
+{
+    match f().await {
+        Err(e) if is_retryable(&e) => {
+            tracing::debug!(error = %e, "retrying a parked-approval transaction after a deadlock or serialization failure");
+            f().await
+        }
+        other => other,
+    }
+}
 
 /// What the decider wants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,12 +304,24 @@ pub enum DecideOutcome {
     Mismatch,
 }
 
-/// P8: ONE transaction. The audit row is written first (as [`resolve_with_audit`]); then the request moves out of `pending` under the
-/// full predicate (parked, pending, unexpired, digest, and `principal = caller` or an operator deny, with RETURNING `agent_run_id`); then
-/// the run goes `waiting` -> `pending` only if it is waiting on this very approval. A statement that touches 0 rows rolls the transaction
-/// back (the audit row too). An operator approve matches nothing. `resolution` is the CHECK value (`api` for the owner, `admin` for an
-/// operator, `channel`).
+/// P8: ONE transaction, lock order run -> request (module comment). The request's head (and its `agent_run_id`) is read without a lock;
+/// the run row is locked `FOR UPDATE`; the audit row is written; then the request moves out of `pending` under the full predicate
+/// (parked, pending, unexpired, digest, and `principal = caller` or an operator deny, with RETURNING `agent_run_id`); then the run goes
+/// `waiting` -> `pending` only if it is waiting on this very approval. A statement that touches 0 rows rolls the transaction back (the
+/// audit row too). An operator approve matches nothing. `resolution` is the CHECK value (`api` for the owner, `admin` for an operator,
+/// `channel`). A deadlock or serialization failure is retried once.
 pub async fn decide_parked(
+    pool: &PgPool,
+    approval_id: Uuid,
+    decision: ParkedDecision,
+    decider: Decider,
+    digest: &str,
+    resolution: &str,
+) -> anyhow::Result<DecideOutcome> {
+    retry_once(|| decide_parked_once(pool, approval_id, decision, decider, digest, resolution)).await
+}
+
+async fn decide_parked_once(
     pool: &PgPool,
     approval_id: Uuid,
     decision: ParkedDecision,
@@ -294,18 +339,29 @@ pub async fn decide_parked(
     };
     let operator_deny = decider == Decider::Operator && decision == ParkedDecision::Deny;
     let mut tx = pool.begin().await?;
-    let head: Option<(Uuid, String, String, Option<String>)> =
-        sqlx::query_as("SELECT principal, tool, turn_id, rationale FROM approval_request WHERE id = $1")
+    let head: Option<(Uuid, String, String, Option<String>, Option<Uuid>)> =
+        sqlx::query_as("SELECT principal, tool, turn_id, rationale, agent_run_id FROM approval_request WHERE id = $1")
             .bind(approval_id)
             .fetch_optional(&mut *tx)
             .await?;
-    let Some((principal, tool, turn_id, rationale)) = head else {
+    let Some((principal, tool, turn_id, rationale, run)) = head else {
         return Ok(DecideOutcome::NotFound);
     };
+    let Some(run) = run else {
+        // An orphan (no run): nothing to resume, nothing to decide. The expiry sweep cancels it.
+        tx.rollback().await?;
+        return classify_refusal(pool, approval_id, caller, operator_deny, digest).await;
+    };
+    // Lock the run FIRST (task -> agent_run -> approval_request). A missing row means the run is gone; the UPDATE below then moves nothing.
+    sqlx::query("SELECT id FROM agent_run WHERE id = $1 FOR UPDATE").bind(run).fetch_optional(&mut *tx).await?;
+    // Auditing with the HEAD's principal (read before any lock) is safe: the audit row is committed only together with the UPDATE below,
+    // and that UPDATE pins the principal (`principal = caller` for the owner; an operator deny is by design for any principal, and the audit
+    // names the request's principal). If the UPDATE moves nothing, the transaction rolls back and the audit row with it. `principal` never
+    // changes on a row, so the head cannot differ from the locked row.
     crate::audit::insert_approval_audit_in(&mut *tx, principal, &tool, audit_reason, Some(&turn_id), resolution, rationale.as_deref(), None).await?;
     let moved: Option<Option<Uuid>> = sqlx::query_scalar(
         "UPDATE approval_request SET state = $2, resolution = $3, decided_at = now() \
-         WHERE id = $1 AND parked AND state = 'pending' AND expires_at > now() AND arguments_sha256 = $4 \
+         WHERE id = $1 AND parked AND state = 'pending' AND expires_at > now() AND arguments_sha256 = $4 AND agent_run_id = $7 \
            AND (($5::uuid IS NOT NULL AND principal = $5) OR $6::bool) \
          RETURNING agent_run_id",
     )
@@ -315,6 +371,7 @@ pub async fn decide_parked(
     .bind(digest)
     .bind(caller)
     .bind(operator_deny)
+    .bind(run)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(Some(run)) = moved else {
@@ -354,47 +411,88 @@ async fn classify_refusal(pool: &PgPool, id: Uuid, caller: Option<Uuid>, operato
     Ok(if mismatch { DecideOutcome::Mismatch } else { DecideOutcome::NotFound })
 }
 
-/// P9: expires up to `limit` parked requests past `expires_at` (`expired` / `timeout`) and puts their runs `waiting` -> `pending`, each in
-/// its own transaction with the same predicates as [`decide_parked`] (so exactly one of decision, expiry and task end wins). Returns how
-/// many were expired. A request whose run is not waiting on it is left as it is (rolled back).
+/// P9: resolves up to `limit` pending parked requests, each in its own transaction (lock order in the module comment), and returns how
+/// many it resolved. A candidate is a request that is past `expires_at` OR an ORPHAN. The exact rules:
+///   * LINKED (its run exists, is `waiting`, and `parked_call->>'approval_id'` is this request) and DUE: the request becomes `expired` /
+///     `timeout` and the run `waiting` -> `pending` (same predicates as [`decide_parked`], so exactly one of decision, expiry and task
+///     end wins). A linked request that is not due is left alone.
+///   * ORPHAN (pending and parked, but `agent_run_id` is NULL, or the run is not `waiting` on it; a run that was erased has its column
+///     set NULL): the request becomes `cancelled` / `turn_cancelled` whether due or not, and no run is touched. It is COMMITTED, so it
+///     never starves the rows behind it.
+/// A deadlock or serialization failure is retried once; if it repeats, that row is skipped (the next sweep takes it).
 pub async fn expire_parked(pool: &PgPool, limit: i64) -> anyhow::Result<u64> {
     let due: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM approval_request WHERE parked AND state = 'pending' AND expires_at <= now() ORDER BY expires_at, id LIMIT $1",
+        "SELECT a.id FROM approval_request a LEFT JOIN agent_run r ON r.id = a.agent_run_id \
+         WHERE a.parked AND a.state = 'pending' \
+           AND (a.expires_at <= now() OR r.id IS NULL OR r.status <> 'waiting' OR r.parked_call->>'approval_id' IS DISTINCT FROM a.id::text) \
+         ORDER BY a.expires_at, a.id LIMIT $1",
     )
     .bind(limit)
     .fetch_all(pool)
     .await?;
     let mut n = 0;
     for id in due {
-        let mut tx = pool.begin().await?;
-        let moved: Option<Option<Uuid>> = sqlx::query_scalar(
-            "UPDATE approval_request SET state = 'expired', resolution = 'timeout', decided_at = now() \
-             WHERE id = $1 AND parked AND state = 'pending' AND expires_at <= now() RETURNING agent_run_id",
-        )
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(Some(run)) = moved else { continue };
+        match retry_once(|| resolve_one_parked(pool, id)).await {
+            Ok(true) => n += 1,
+            Ok(false) => {}
+            Err(e) if is_retryable(&e) => tracing::warn!(approval = %id, error = %e, "expire_parked: skipped after a repeated deadlock"),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
+}
+
+/// One transaction of [`expire_parked`]: run lock, then request lock, then the decision by the rules above. Returns whether it resolved.
+async fn resolve_one_parked(pool: &PgPool, id: Uuid) -> anyhow::Result<bool> {
+    let mut tx = pool.begin().await?;
+    let head: Option<Option<Uuid>> =
+        sqlx::query_scalar("SELECT agent_run_id FROM approval_request WHERE id = $1").bind(id).fetch_optional(&mut *tx).await?;
+    let Some(run) = head else { return Ok(false) };
+    if let Some(run) = run {
+        sqlx::query("SELECT id FROM agent_run WHERE id = $1 FOR UPDATE").bind(run).fetch_optional(&mut *tx).await?;
+    }
+    // Under the locks: the request must still be pending and parked; `linked` and `due` are read in the same statement as the row lock.
+    let seen: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT a.expires_at <= now(), COALESCE(r.status = 'waiting' AND r.parked_call->>'approval_id' = a.id::text, false) \
+         FROM approval_request a LEFT JOIN agent_run r ON r.id = a.agent_run_id \
+         WHERE a.id = $1 AND a.parked AND a.state = 'pending' FOR UPDATE OF a",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((due, linked)) = seen else { return Ok(false) };
+    if linked {
+        if !due {
+            return Ok(false);
+        }
+        sqlx::query("UPDATE approval_request SET state = 'expired', resolution = 'timeout', decided_at = now() WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
         let resumed = sqlx::query(
             "UPDATE agent_run SET status = 'pending' \
-             WHERE id = $1 AND status = 'waiting' AND parked_call->>'approval_id' = $2",
+             WHERE id = (SELECT agent_run_id FROM approval_request WHERE id = $1) AND status = 'waiting' AND parked_call->>'approval_id' = $2",
         )
-        .bind(run)
+        .bind(id)
         .bind(id.to_string())
         .execute(&mut *tx)
         .await?
         .rows_affected();
         if resumed == 0 {
-            continue; // dropping `tx` rolls back
+            return Ok(false); // dropping `tx` rolls back
         }
-        tx.commit().await?;
-        n += 1;
+    } else {
+        sqlx::query("UPDATE approval_request SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now() WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
     }
-    Ok(n)
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// A pending parked request as the API shows it: the stored fields, the run's label, and the arguments for the owner only.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Clone, sqlx::FromRow)]
 pub struct ParkedApproval {
     #[sqlx(flatten)]
     pub row: ApprovalRow,
@@ -402,6 +500,18 @@ pub struct ParkedApproval {
     pub agent_profile: Option<String>,
     /// `parked_call->>'canonical_args'`, only when the caller is the request's principal.
     pub canonical_args: Option<String>,
+}
+
+/// Hand-written so the arguments never reach a log line: `canonical_args` prints as `<redacted>` (or `None`).
+impl std::fmt::Debug for ParkedApproval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParkedApproval")
+            .field("row", &self.row)
+            .field("agent_run_id", &self.agent_run_id)
+            .field("agent_profile", &self.agent_profile)
+            .field("canonical_args", &self.canonical_args.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 const PARKED_SELECT: &str = "SELECT a.id, a.principal, u.username, a.turn_id, a.channel_instance, a.conversation_ref, a.tool, \

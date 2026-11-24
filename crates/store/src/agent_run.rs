@@ -399,32 +399,43 @@ pub async fn set_task_text(pool: &PgPool, id: Uuid, owner: Uuid, execution: i32,
 /// never be claimed or decided. It ends `timed_out` when its task did, else `cancelled`; its transcript and `parked_call` go with it.
 /// Returns the rows moved. The agent pass calls it before every claim.
 ///
-/// ONE transaction (P8, P9): first the pending parked requests of the waiting rows of ended tasks are cancelled (`cancelled` /
-/// `turn_cancelled`), then the runs end. Lock order approval_request -> agent_run, as `decide_parked` and `expire_parked` take it; a decision
-/// that committed first made the run `pending`, which the second statement ends too, and one that comes later finds the request cancelled.
+/// ONE transaction, lock order agent_run -> approval_request (module comment of `approval_request`): the runs end first (locked in
+/// `ORDER BY id`), then the pending parked requests of exactly the runs that ended are cancelled (`cancelled` / `turn_cancelled`). A decision
+/// that committed first made the run `pending`, which the first statement ends too; one that comes later finds the request cancelled.
+/// A deadlock or serialization failure is retried once.
 pub async fn finish_pending_of_ended_tasks(pool: &PgPool) -> anyhow::Result<Vec<RunRow>> {
+    crate::approval_request::retry_once(|| finish_pending_once(pool)).await
+}
+
+async fn finish_pending_once(pool: &PgPool) -> anyhow::Result<Vec<RunRow>> {
     let returning = prefixed("r");
     let mut tx = pool.begin().await?;
-    sqlx::query(
-        "UPDATE approval_request SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now() \
-         WHERE parked AND state = 'pending' AND agent_run_id IN ( \
-             SELECT a.id FROM agent_run a LEFT JOIN task t ON t.id = a.task_id \
-             WHERE a.status = 'waiting' AND (t.id IS NULL OR t.status <> 'running'))",
-    )
-    .execute(&mut *tx)
-    .await?;
-    let rows = sqlx::query_as(&format!(
-        "WITH ended AS ( \
-             UPDATE agent_run r SET status = CASE WHEN t.status = 'timed_out' THEN 'timed_out' ELSE 'cancelled' END, ended_at = now(), \
+    let rows: Vec<RunRow> = sqlx::query_as(&format!(
+        "WITH picked AS ( \
+             SELECT a.id, t.status AS task_status FROM agent_run a LEFT JOIN task t ON t.id = a.task_id \
+             WHERE a.status IN ('pending', 'waiting') AND (t.id IS NULL OR t.status <> 'running') \
+             ORDER BY a.id FOR UPDATE OF a), \
+         ended AS ( \
+             UPDATE agent_run r SET status = CASE WHEN p.task_status = 'timed_out' THEN 'timed_out' ELSE 'cancelled' END, ended_at = now(), \
                 result_preview = 'the task ended before the run started', parked_call = NULL \
-             FROM agent_run a LEFT JOIN task t ON t.id = a.task_id \
-             WHERE r.id = a.id AND r.status IN ('pending', 'waiting') AND (t.id IS NULL OR t.status <> 'running') \
+             FROM picked p \
+             WHERE r.id = p.id AND r.status IN ('pending', 'waiting') \
              RETURNING {returning}), \
          gone AS (DELETE FROM agent_run_message WHERE run_id IN (SELECT id FROM ended)) \
          SELECT * FROM ended"
     ))
     .fetch_all(&mut *tx)
     .await?;
+    if !rows.is_empty() {
+        let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+        sqlx::query(
+            "UPDATE approval_request SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now() \
+             WHERE parked AND state = 'pending' AND agent_run_id = ANY($1)",
+        )
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     Ok(rows)
 }
