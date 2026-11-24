@@ -296,7 +296,7 @@ async fn run_for(a: &Admin, user: Uuid, conv: Uuid, profile: &str, status: kubec
             effective_tools: json!(["a"]),
             model: None,
             task_text: "do the thing".into(),
-        },
+        }, uuid::Uuid::from_u128(1), std::time::Duration::from_secs(60)
     )
     .await
     .unwrap()
@@ -421,7 +421,7 @@ async fn admin_run_view_lists_passed_attachments() {
             effective_tools: json!([]),
             model: None,
             task_text: "look".into(),
-        },
+        }, uuid::Uuid::from_u128(1), std::time::Duration::from_secs(60)
     )
     .await
     .unwrap();

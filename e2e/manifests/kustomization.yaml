@@ -243,6 +243,23 @@ patches:
               - name: egress-profiles
                 configMap:
                   name: kubeclaw-egress-profiles
+  # Agent run leases (docs/specs/2026-11-23-v2-agent-run-leases.md): the shortest lease, so the restart-recovery test is quick. Set ONCE here.
+  - target:
+      kind: Deployment
+      name: coordinator
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: coordinator
+      spec:
+        template:
+          spec:
+            containers:
+              - name: coordinator
+                env:
+                  - name: KUBECLAW_AGENT_RUN_LEASE_SECONDS
+                    value: "15"
   # Metrics listener (docs/specs/2026-11-23-v2-metrics-endpoint.md): env and containerPort added ONCE here. The NetworkPolicy is NOT in the
   # overlay: tests/metrics_endpoint.rs applies it (and proves 9004 is closed by the base default-deny before that).
   - target:

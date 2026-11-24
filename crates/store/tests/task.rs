@@ -2622,7 +2622,7 @@ async fn task_and_run_chain_depth_default_0() {
             effective_tools: serde_json::json!([]),
             model: None,
             task_text: "x".into(),
-        },
+        }, uuid::Uuid::from_u128(1), std::time::Duration::from_secs(60)
     )
     .await
     .unwrap();
@@ -2658,7 +2658,7 @@ async fn negative_chain_depth_is_refused_on_task_and_agent_run() {
             effective_tools: serde_json::json!([]),
             model: None,
             task_text: "x".into(),
-        },
+        }, uuid::Uuid::from_u128(1), std::time::Duration::from_secs(60)
     )
     .await
     .unwrap();
@@ -2707,4 +2707,50 @@ async fn origin_tool_is_stored_for_agent_tasks() {
         o => panic!("{o:?}"),
     };
     assert_eq!(row.origin_tool, None, "a capability task still goes through the safe_tool_name filter, which refuses the slash");
+}
+
+/// L6 plan note: `complete_task_in_tx` has the semantics of the pool version but never commits; the flag says whether the caller must.
+#[tokio::test]
+async fn complete_task_in_tx_matches_the_pool_version_and_never_commits() {
+    let w = world().await;
+    let content = json!([{"type":"text","text":"in tx"}]);
+
+    // Completed: flag true; nothing visible until the caller commits, and a dropped transaction rolls back.
+    let a = created(&w, "echo", "tx-a").await;
+    let mut tx = w.pool.begin().await.unwrap();
+    let (out, commit) = task::complete_task_in_tx(&mut tx, "capability", "echo", "tx-a", &content, false, None).await.unwrap();
+    assert!(matches!(out, CompleteOutcome::Completed(_)) && commit);
+    assert_eq!(task::get_task(&w.pool, a.id).await.unwrap().unwrap().status, TaskStatus::Running, "not committed yet");
+    drop(tx);
+    assert_eq!(task::get_task(&w.pool, a.id).await.unwrap().unwrap().status, TaskStatus::Running, "a dropped tx rolls back");
+    let mut tx = w.pool.begin().await.unwrap();
+    let (_, commit) = task::complete_task_in_tx(&mut tx, "capability", "echo", "tx-a", &content, false, None).await.unwrap();
+    assert!(commit);
+    tx.commit().await.unwrap();
+    let done = task::get_task(&w.pool, a.id).await.unwrap().unwrap();
+    assert_eq!((done.status, done.delivery), (TaskStatus::Completed, DeliveryStatus::Pending));
+    // The same call again: AlreadyCompleted, nothing to commit.
+    let mut tx = w.pool.begin().await.unwrap();
+    let (out, commit) = task::complete_task_in_tx(&mut tx, "capability", "echo", "tx-a", &content, false, None).await.unwrap();
+    assert!(matches!(out, CompleteOutcome::AlreadyCompleted(_)) && !commit);
+
+    // Deadline passed: NotRunning WITH a write to commit (the timed_out flip), exactly what the pool version commits.
+    let d = created(&w, "echo", "tx-d").await;
+    sqlx::query("UPDATE task SET deadline_at = now() - interval '1 second' WHERE id = $1").bind(d.id.0).execute(&w.pool).await.unwrap();
+    let mut tx = w.pool.begin().await.unwrap();
+    let (out, commit) = task::complete_task_in_tx(&mut tx, "capability", "echo", "tx-d", &content, false, None).await.unwrap();
+    assert!(matches!(out, CompleteOutcome::NotRunning) && commit);
+    assert_eq!(task::get_task(&w.pool, d.id).await.unwrap().unwrap().status, TaskStatus::Running, "the flip is not committed by the function");
+    tx.commit().await.unwrap();
+    let late = task::get_task(&w.pool, d.id).await.unwrap().unwrap();
+    assert_eq!((late.status, late.delivery, late.result_preview), (TaskStatus::TimedOut, DeliveryStatus::Pending, None));
+
+    // Cancelled and unknown: no write.
+    let c = created(&w, "echo", "tx-c").await;
+    task::cancel_owned_task(&w.pool, w.principal, "chan-1", "c1", TaskId(c.id.0)).await.unwrap();
+    let mut tx = w.pool.begin().await.unwrap();
+    let (out, commit) = task::complete_task_in_tx(&mut tx, "capability", "echo", "tx-c", &content, false, None).await.unwrap();
+    assert!(matches!(out, CompleteOutcome::NotRunning) && !commit);
+    let (out, commit) = task::complete_task_in_tx(&mut tx, "capability", "echo", "nope", &content, false, None).await.unwrap();
+    assert!(matches!(out, CompleteOutcome::NotFound) && !commit);
 }

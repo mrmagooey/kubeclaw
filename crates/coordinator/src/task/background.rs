@@ -18,11 +18,14 @@ use kubeclaw_store::task::{self, CompleteOutcome, TaskId, TaskRow, TaskStatus};
 use kubeclaw_store::task::{CreateOutcome, NewTask};
 use serde_json::{json, Value};
 use sqlx::PgPool;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
+use tokio::time::Instant as MonoInstant;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 pub const RECONCILE_BATCH: i64 = 100;
 pub const REAP_BATCH: i64 = 50;
@@ -33,6 +36,35 @@ const FINISH_BACKOFFS: [Duration; 3] = [
     Duration::from_secs(5),
     Duration::from_secs(15),
 ];
+
+/// The longest ONE attempt of a background subagent's completion transaction may take, acquire to commit (`task::agent::complete_run`).
+/// It is enforced client side with a `tokio::time::timeout` around the whole attempt (which bounds the pool acquire too); inside, the
+/// transaction sets `lock_timeout = 2 s` and `statement_timeout = 5 s` as the server-side backstop, so a stuck lock fails the attempt
+/// first (at 2 s) and a statement the client gave up on cannot linger on the server.
+pub const AGENT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
+/// The smallest lease the configuration allows (L7).
+const MIN_LEASE: Duration = Duration::from_secs(15);
+/// The pauses between the attempts of a background subagent's completion transaction. Each attempt is one transaction; the sleeps are
+/// outside it. The whole budget is `(backoffs + 1)` attempts of at most `AGENT_ATTEMPT_TIMEOUT` plus the backoffs: 4 x 3 s + 1.75 s =
+/// 13.75 s.
+///
+/// The invariant is NOT "the budget fits inside the lease that remains after the last renewal" (2/3 of the lease, 10 s at the minimum,
+/// which 13.75 s exceeds): the run stays registered until `complete_run` returns, so the heartbeat renews the row during the whole write.
+/// What the assert pins is the fallback: when the database is unwell enough that the beats fail too, the lease runs from the last
+/// successful beat, and a completion that outlasts it is fenced by a recovering process (every write is owner-conditional), never
+/// duplicated. The budget below one full minimum lease keeps that window bounded: a retrying owner is gone within one lease of its
+/// run's end, so recovery is never starved by a completion that retries for ever.
+pub const AGENT_FINISH_BACKOFFS: [Duration; 3] = [Duration::from_millis(250), Duration::from_millis(500), Duration::from_secs(1)];
+const _: () = {
+    let mut backoffs = 0;
+    let mut i = 0;
+    while i < AGENT_FINISH_BACKOFFS.len() {
+        backoffs += AGENT_FINISH_BACKOFFS[i].as_millis();
+        i += 1;
+    }
+    let attempts = AGENT_FINISH_BACKOFFS.len() as u128 + 1;
+    assert!(attempts * AGENT_ATTEMPT_TIMEOUT.as_millis() + backoffs < MIN_LEASE.as_millis());
+};
 
 /// Runs `fut` for at most `cap`, and never past `deadline` (the tick budget; `None` outside a tick). `None` = it timed
 /// out: the caller treats that exactly like an error of the call (an observation error decides nothing, a failed delete
@@ -64,13 +96,146 @@ pub struct BackgroundJobs {
     /// Signalled by `kubeclaw/start_agent`; the scheduler loop waits on it too, so a start is immediate, not a tick later. One permit
     /// coalesces many wakes, which is why the agent pass drains pending rows in batches (R1).
     agent_wake: Notify,
-    /// Set by the first agent pass of the process, which runs the startup reconcile (Q17).
-    agent_started: std::sync::atomic::AtomicBool,
-    /// When this `BackgroundJobs` (one per process) was built: the startup reconcile fails only runs that started BEFORE it, so a run of
-    /// this process (a foreground run started before the first tick, or after a retried reconcile) is never taken for a previous one's.
-    process_started: DateTime<Utc>,
+    /// L2: this process's identity, `Uuid::new_v4()` at construction (one per `BackgroundJobs`, never a global, so a test can run two
+    /// instances against one database). It owns the `agent_run` rows this process acquires.
+    instance_id: Uuid,
+    /// The background runs in flight in THIS process by run id, each with its stop handle (L5): the heartbeat aborts the ones the
+    /// database no longer lists as ours, and shutdown aborts all of them.
+    run_stops: Arc<Mutex<HashMap<Uuid, Arc<RunStop>>>>,
+    /// L5: the monotonic instant taken BEFORE the last successful heartbeat statement. A run self-stops when this (or its own claim
+    /// instant, if later) plus `lease - lease/6` passes.
+    confirmed: tokio::sync::watch::Sender<MonoInstant>,
+    /// Test seam: while set the heartbeat does nothing (as a dead or partitioned process would).
+    heartbeat_paused: std::sync::atomic::AtomicBool,
+    /// Test seam: while set the runs' self-stop timers never fire (a process frozen as a whole cannot stop itself either; it finds out
+    /// it was fenced when it wakes and its heartbeat comes back without the id).
+    self_stop_disabled: Arc<std::sync::atomic::AtomicBool>,
+    /// Set by `shutdown_agents`: no heartbeat starts after it.
+    stopping: std::sync::atomic::AtomicBool,
+    /// Held across one heartbeat, so `shutdown_agents` can wait for an in-flight one before releasing the leases.
+    heartbeat_gate: tokio::sync::Mutex<()>,
+    /// Test seam: when set, a heartbeat pauses between its registry snapshot and its statement (see `BeatHook`).
+    beat_hook: Mutex<Option<Arc<BeatHook>>>,
+    stopped: Notify,
+    /// Held by one agent pass (`task::agent::start_pending`) from its stopping check to its last claim. `shutdown_agents` takes it before
+    /// the final release, so a `claim_pending` that was already past the stopping check cannot commit a fresh lease after the release.
+    agent_pass_gate: tokio::sync::Mutex<()>,
     /// The pauses between attempts to store a subagent run's result (production: the supervisor's 1 s, 5 s, 15 s).
     agent_backoffs: Mutex<Vec<Duration>>,
+}
+
+/// Test seam (`BackgroundJobs::set_beat_hook`): a heartbeat that has taken its registry snapshot signals `reached` and waits for `proceed`
+/// before it runs its statement, so a test can register a run, or start a shutdown, while a beat is in flight.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct BeatHook {
+    pub reached: Notify,
+    pub proceed: Notify,
+}
+
+/// How long `shutdown_agents` waits for the stopped runs to leave the in-flight set.
+const SHUTDOWN_RUN_WAIT: Duration = Duration::from_secs(5);
+
+/// The longest one heartbeat statement (pool acquire included) may take: a sixth of the lease, at least a second.
+fn heartbeat_timeout(lease: Duration) -> Duration {
+    (lease / 6).max(Duration::from_secs(1))
+}
+
+/// Why a background run was stopped from outside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunStopped {
+    /// The heartbeat found the row no longer ours (recovered by another process): the run writes nothing.
+    Fenced,
+    /// This process is shutting down: the run writes nothing, the next process recovers it.
+    Shutdown,
+    /// No heartbeat was confirmed for `lease - lease/6`: the run ends itself while its lease still holds.
+    LeaseLost,
+}
+
+pub(crate) struct RunStop {
+    token: CancellationToken,
+    reason: Mutex<Option<RunStopped>>,
+    /// Set once the run's future ended and only its final write remains (see `RunHandle::finishing`).
+    finishing: std::sync::atomic::AtomicBool,
+}
+
+impl RunStop {
+    fn cancel(&self, why: RunStopped) {
+        self.reason.lock().unwrap().get_or_insert(why);
+        self.token.cancel();
+    }
+}
+
+/// One background run's registration: its stop handle and its lease clock. Dropped with the run.
+pub(crate) struct RunHandle {
+    run_id: Uuid,
+    stop: Arc<RunStop>,
+    claimed: MonoInstant,
+    confirmed: tokio::sync::watch::Receiver<MonoInstant>,
+    lease: Duration,
+    registry: Arc<Mutex<HashMap<Uuid, Arc<RunStop>>>>,
+    self_stop_disabled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for RunHandle {
+    fn drop(&mut self) {
+        self.registry.lock().unwrap().remove(&self.run_id);
+    }
+}
+
+impl RunHandle {
+    /// The run's future ended; only its final write remains. The handle STAYS registered (the heartbeat keeps renewing the row while the
+    /// write retries); this only tells the heartbeat that a row it no longer finds `running` was finished by this run, not lost.
+    pub(crate) fn finishing(&self) {
+        self.stop.finishing.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Completes when the run must stop: it was fenced or the process is shutting down (the stop handle), or `lease - lease/6` passed since
+    /// the later of its claim and the last heartbeat confirmation (the self-stop, L5). Cancel-safe; `execute` selects on it.
+    pub(crate) async fn stopped(&mut self) -> RunStopped {
+        let allowed = self.lease - self.lease / 6;
+        loop {
+            let at = (*self.confirmed.borrow()).max(self.claimed) + allowed;
+            tokio::select! {
+                () = self.stop.token.cancelled() => return self.stop.reason.lock().unwrap().unwrap_or(RunStopped::Fenced),
+                () = tokio::time::sleep_until(at) => {
+                    let now_at = (*self.confirmed.borrow()).max(self.claimed) + allowed;
+                    if MonoInstant::now() >= now_at {
+                        if !self.self_stop_disabled.load(std::sync::atomic::Ordering::SeqCst) {
+                            return RunStopped::LeaseLost;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await; // a frozen process: look again shortly
+                    }
+                }
+                changed = self.confirmed.changed() => {
+                    if changed.is_err() {
+                        return RunStopped::LeaseLost;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// L5: the heartbeat task. Every `lease / 3` it renews this process's rows and fences the runs it lost. It runs until
+/// `BackgroundJobs::shutdown_agents` (graceful shutdown) stops it, NOT at the shutdown signal: the process keeps its rows alive while
+/// it still drains, and hands them over only after the runs are stopped. A failed beat is logged and retried at the next tick.
+pub async fn run_heartbeat(background: Arc<BackgroundJobs>, pool: PgPool) {
+    let mut interval = tokio::time::interval(background.agent_lease() / 3);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {
+                if let Err(error) = background.heartbeat_once(&pool).await {
+                    tracing::warn!(?error, "the agent run lease heartbeat failed; retrying at the next tick");
+                }
+            }
+            () = background.stopped.notified() => return,
+        }
+        if background.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+    }
 }
 
 /// Removes the id on EVERY exit of the supervisor, including a panic (unwinding drops locals) and the early return of
@@ -100,9 +265,17 @@ impl BackgroundJobs {
                 changed: Notify::new(),
             }),
             agent_wake: Notify::new(),
-            agent_started: std::sync::atomic::AtomicBool::new(false),
-            process_started: Utc::now(),
-            agent_backoffs: Mutex::new(FINISH_BACKOFFS.to_vec()),
+            instance_id: Uuid::new_v4(),
+            run_stops: Arc::new(Mutex::new(HashMap::new())),
+            confirmed: tokio::sync::watch::channel(MonoInstant::now()).0,
+            heartbeat_paused: std::sync::atomic::AtomicBool::new(false),
+            self_stop_disabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stopping: std::sync::atomic::AtomicBool::new(false),
+            heartbeat_gate: tokio::sync::Mutex::new(()),
+            beat_hook: Mutex::new(None),
+            stopped: Notify::new(),
+            agent_pass_gate: tokio::sync::Mutex::new(()),
+            agent_backoffs: Mutex::new(AGENT_FINISH_BACKOFFS.to_vec()),
         }
     }
 
@@ -145,10 +318,6 @@ impl BackgroundJobs {
         self.agent_wake.notified().await;
     }
 
-    pub(crate) fn process_started(&self) -> DateTime<Utc> {
-        self.process_started
-    }
-
     pub(crate) fn agent_backoffs(&self) -> Vec<Duration> {
         self.agent_backoffs.lock().unwrap().clone()
     }
@@ -159,14 +328,138 @@ impl BackgroundJobs {
         *self.agent_backoffs.lock().unwrap() = backoffs;
     }
 
-    /// `true` exactly once per process: the caller is the first agent pass and runs the startup reconcile.
-    pub(crate) fn first_agent_pass(&self) -> bool {
-        !self.agent_started.swap(true, std::sync::atomic::Ordering::SeqCst)
+    /// This process's instance id (L2): the owner of every `agent_run` row it acquires.
+    pub fn instance_id(&self) -> Uuid {
+        self.instance_id
     }
 
-    /// The reconcile failed: the next pass is the first again.
-    pub(crate) fn retry_agent_startup(&self) {
-        self.agent_started.store(false, std::sync::atomic::Ordering::SeqCst);
+    /// The lease an acquire or a heartbeat grants (`KUBECLAW_AGENT_RUN_LEASE_SECONDS`; a test sets a shorter one on the config).
+    pub fn agent_lease(&self) -> Duration {
+        self.config.agent_run_lease
+    }
+
+    /// Test seam: pauses (`true`) or resumes (`false`) the heartbeat. A paused heartbeat renews nothing and confirms nothing, which is
+    /// what a dead or partitioned owner looks like to the rest.
+    #[doc(hidden)]
+    pub fn pause_heartbeat(&self, paused: bool) {
+        self.heartbeat_paused.store(paused, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test seam: while `true` no run stops itself for a missing heartbeat (see `pause_heartbeat`: together they simulate a frozen process).
+    #[doc(hidden)]
+    pub fn disable_self_stop(&self, disabled: bool) {
+        self.self_stop_disabled.store(disabled, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test seam: installs (`Some`) or removes (`None`) the heartbeat hook.
+    #[doc(hidden)]
+    pub fn set_beat_hook(&self, hook: Option<Arc<BeatHook>>) {
+        *self.beat_hook.lock().unwrap() = hook;
+    }
+
+    /// Serializes the agent passes of this process and lets `shutdown_agents` wait for the one in flight (see `agent_pass_gate`).
+    pub(crate) async fn agent_pass_gate(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.agent_pass_gate.lock().await
+    }
+
+    /// True once `shutdown_agents` started: no run is claimed or registered after it.
+    pub fn is_stopping(&self) -> bool {
+        self.stopping.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Registers a background run's stop handle (L5). `claimed` is the monotonic instant taken before the claim statement that gave the run
+    /// its lease. Dropping the returned handle removes it. `None` once the process is stopping: the check is made under the registry lock,
+    /// and `shutdown_agents` sets `stopping` before it reads the registry, so a run is either refused or seen (and cancelled) by it.
+    pub(crate) fn register_run(&self, run_id: Uuid, claimed: MonoInstant) -> Option<RunHandle> {
+        let stop = Arc::new(RunStop { token: CancellationToken::new(), reason: Mutex::new(None), finishing: std::sync::atomic::AtomicBool::new(false) });
+        {
+            let mut registry = self.run_stops.lock().unwrap();
+            if self.is_stopping() {
+                return None;
+            }
+            registry.insert(run_id, stop.clone());
+        }
+        Some(RunHandle { run_id, stop, claimed, confirmed: self.confirmed.subscribe(), lease: self.agent_lease(), registry: self.run_stops.clone(), self_stop_disabled: self.self_stop_disabled.clone() })
+    }
+
+    /// L5: ONE heartbeat. Renews the live `running` rows this process owns (see below) and aborts every
+    /// background run that was in flight BEFORE the statement and is missing from its result (recovered by another process: fenced). On
+    /// success records the instant taken before the statement as the last confirmation. An `Err` (timeout, database error) confirms
+    /// nothing, so the runs' own timers stop them before their lease lapses.
+    ///
+    /// Only rows that are live HERE are renewed: every foreground row of this owner and the background rows in the registry snapshot. A
+    /// background row that left the registry (a self-stop whose write failed, any other drop) is not renewed and lapses, so recovery takes it.
+    ///
+    /// Documented limit: a FOREGROUND run whose heartbeats keep failing is not stopped by this process (it runs inside its parent turn), so
+    /// once its lease lapses a peer can recover it as `failed` while it is still running. Its own later writes are fenced (owner-conditional),
+    /// so it cannot overwrite the recovery; its turn still gets its result.
+    #[doc(hidden)]
+    pub async fn heartbeat_once(&self, pool: &PgPool) -> anyhow::Result<()> {
+        if self.heartbeat_paused.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(());
+        }
+        let _gate = self.heartbeat_gate.lock().await;
+        if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(());
+        }
+        let lease = self.agent_lease();
+        // The runs registered before the statement starts are in the database as ours already (the claim committed before the
+        // registration), so a statement that does not list one really lost it; a run registered later is not judged by this beat.
+        let before: Vec<(Uuid, Arc<RunStop>)> = self.run_stops.lock().unwrap().iter().map(|(id, s)| (*id, s.clone())).collect();
+        let live_ids: Vec<Uuid> = before.iter().map(|(id, _)| *id).collect();
+        let hook = self.beat_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook.reached.notify_one();
+            hook.proceed.notified().await;
+        }
+        let started = MonoInstant::now();
+        let renewed = tokio::time::timeout(heartbeat_timeout(lease), kubeclaw_store::agent_run::renew_leases(pool, self.instance_id, lease, &live_ids))
+            .await
+            .map_err(|_| anyhow::anyhow!("the lease heartbeat timed out"))??;
+        self.confirmed.send_if_modified(|c| {
+            let newer = started > *c;
+            if newer {
+                *c = started;
+            }
+            newer
+        });
+        for (id, stop) in before {
+            if !renewed.contains(&id) && !stop.finishing.load(std::sync::atomic::Ordering::SeqCst) {
+                tracing::warn!(run = %id, "a background subagent run is no longer owned by this process (recovered elsewhere): stopping it");
+                stop.cancel(RunStopped::Fenced);
+            }
+        }
+        Ok(())
+    }
+
+    /// L11: graceful shutdown. Stops the heartbeat for good (waiting for one in flight), stops every background run without a write (the
+    /// next process recovers them), waits for them to leave the in-flight set (bounded), then releases the lease of every row this process
+    /// still owns, so the next process's first pass recovers them instead of waiting a lease.
+    pub async fn shutdown_agents(&self, pool: &PgPool) {
+        self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _gate = self.heartbeat_gate.lock().await;
+        self.stopped.notify_waiters();
+        let all: Vec<Arc<RunStop>> = self.run_stops.lock().unwrap().values().cloned().collect();
+        for stop in all {
+            stop.cancel(RunStopped::Shutdown);
+        }
+        if tokio::time::timeout(SHUTDOWN_RUN_WAIT, self.wait_agents_idle()).await.is_err() {
+            tracing::warn!("background subagent runs were still in flight after the shutdown wait; releasing their leases anyway");
+        }
+        // An agent pass already past its stopping check may still be inside `claim_pending`; a row it commits after the release below would
+        // keep a fresh lease until it lapses. Passes check `stopping` under this gate, so once it is taken here no pass is mid-claim and
+        // none will start one. Bounded: a pass stuck on a sick database must not hold the shutdown; then the (documented) residue is one lease.
+        let _pass = match tokio::time::timeout(SHUTDOWN_RUN_WAIT, self.agent_pass_gate.lock()).await {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                tracing::warn!("an agent pass was still running after the shutdown wait; a row it claims now keeps its lease until it lapses");
+                None
+            }
+        };
+        match kubeclaw_store::agent_run::release_leases(pool, self.instance_id).await {
+            Ok(n) => tracing::info!(released = n, instance = %self.instance_id, "agent run leases released"),
+            Err(error) => tracing::warn!(?error, "releasing the agent run leases failed; they lapse on their own"),
+        }
     }
 
     /// `None` when the id is already present, so the reconciler can never double-drive a task.

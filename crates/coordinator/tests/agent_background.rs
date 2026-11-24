@@ -803,7 +803,7 @@ async fn delivery_refuses_a_result_whose_profile_grant_was_revoked() {
 // ------------------------------------------------------------------------------------------------ restart
 
 #[tokio::test]
-async fn restart_fails_running_runs_and_keeps_pending() {
+async fn lease_recovery_fails_expired_runs_and_keeps_pending_and_live_ones() {
     let router = Router::new(vec![calls(&[start_call("c1", "pending one")]), text_turn("started"), text_turn("restart noted"), text_turn("late report noted")])
         .run("pending one", vec![text_turn("REPORT: late start")]);
     let w = world(router).await;
@@ -811,7 +811,9 @@ async fn restart_fails_running_runs_and_keeps_pending() {
     let pending = the_run(&w.pool).await;
     assert_eq!(pending.status, "pending");
 
-    // The previous process left: a background run `running` (with its task) and a foreground run `running` (no task).
+    let dead_owner = Uuid::new_v4();
+    let other_owner = Uuid::new_v4();
+    // A process that stopped heartbeating left: a background run `running` (with its task) and a foreground run `running` (no task).
     let running_run = Uuid::new_v4();
     let conv: Uuid = sqlx::query_scalar("SELECT conversation_id FROM agent_run").fetch_one(&w.pool).await.unwrap();
     let ext = store_task::agent_external_id(running_run);
@@ -861,13 +863,13 @@ async fn restart_fails_running_runs_and_keeps_pending() {
                 effective_tools: json!([]),
                 model: None,
                 task_text: "old".into(),
-            },
+            }, dead_owner, Duration::from_secs(60)
         )
         .await
         .unwrap();
     }
-    // They belong to the PREVIOUS process: they started before this one did. A foreground run started after it is this process's own.
-    sqlx::query("UPDATE agent_run SET started_at = now() - interval '1 hour' WHERE status = 'running'").execute(&w.pool).await.unwrap();
+    // Their lease lapsed (the owner stopped renewing it). A run this process owns, with a live lease, is not theirs.
+    sqlx::query("UPDATE agent_run SET lease_until = now() - interval '1 minute' WHERE status = 'running'").execute(&w.pool).await.unwrap();
     let own = Uuid::new_v4();
     kubeclaw_store::agent_run::insert(
         &w.pool,
@@ -891,7 +893,7 @@ async fn restart_fails_running_runs_and_keeps_pending() {
             effective_tools: json!([]),
             model: None,
             task_text: "own".into(),
-        },
+        }, w.deps.background.instance_id(), w.deps.background.agent_lease()
     )
     .await
     .unwrap();
@@ -920,26 +922,26 @@ async fn restart_fails_running_runs_and_keeps_pending() {
             effective_tools: json!([]),
             model: None,
             task_text: "old".into(),
-        },
+        }, dead_owner, Duration::from_secs(60)
     )
     .await
     .unwrap();
 
-    tick(&w).await; // the FIRST agent pass of this process: reconcile, then claim
+    tick(&w).await; // the agent pass: recover the expired rows, then claim
     idle(&w).await;
     let by_id = |all: &[Run], id: Uuid| all.iter().find(|r| r.id == id).map(|r| r.status.clone());
     let all = runs(&w.pool).await;
-    assert_eq!(by_id(&all, running_run).as_deref(), Some("failed"), "the running background run was failed");
-    assert_eq!(by_id(&all, own).as_deref(), Some("running"), "a run this process started after its own start is not a previous one's");
+    assert_eq!(by_id(&all, running_run).as_deref(), Some("failed"), "the expired background run was recovered");
+    assert_eq!(by_id(&all, own).as_deref(), Some("running"), "a run this process owns with a live lease is not recovered");
     let foreground = all.iter().find(|r| r.parent_tool_use_id == "old" && r.task_id.is_none()).unwrap();
-    assert_eq!(foreground.status, "failed", "and so was the running foreground run");
+    assert_eq!(foreground.status, "failed", "and so was the expired foreground run");
     assert_eq!(by_id(&all, dead).as_deref(), Some("cancelled"), "a pending run whose task ended is closed");
     assert_eq!(by_id(&all, pending.id).as_deref(), Some("completed"), "the pending run was NOT failed: this pass started it");
     let old = task_row(&w.pool, old_task.id.0).await;
     assert_eq!(old.status, store_task::TaskStatus::Failed, "the running run's task completed failed");
     assert_eq!(old.result_preview.as_deref().map(|p| p.contains(RESTART_TEXT)), Some(true), "with {RESTART_TEXT}: {:?}", old.result_preview);
 
-    // The reconcile runs ONCE per process: a row that is `running` now belongs to this process and survives the next pass.
+    // A row another process holds with a live lease survives every pass.
     let live = Uuid::new_v4();
     kubeclaw_store::agent_run::insert(
         &w.pool,
@@ -963,16 +965,16 @@ async fn restart_fails_running_runs_and_keeps_pending() {
             effective_tools: json!([]),
             model: None,
             task_text: "new".into(),
-        },
+        }, other_owner, Duration::from_secs(60)
     )
     .await
     .unwrap();
     tick(&w).await;
-    assert_eq!(by_id(&runs(&w.pool).await, live).as_deref(), Some("running"), "the second pass does not reconcile again");
+    assert_eq!(by_id(&runs(&w.pool).await, live).as_deref(), Some("running"), "a foreign live lease is never recovered");
 }
 
 #[tokio::test]
-async fn a_failed_task_completion_at_startup_is_recovered_by_the_next_pass() {
+async fn a_failed_task_completion_in_recovery_is_retried_by_the_sweep() {
     let w = world(Router::new(vec![text_turn("restart noted")])).await;
     w.deps.background.set_agent_backoffs(vec![]); // one attempt per pass
     let conv = ctx(&w).await.conversation.0;
@@ -1024,21 +1026,25 @@ async fn a_failed_task_completion_at_startup_is_recovered_by_the_next_pass() {
             effective_tools: json!([]),
             model: None,
             task_text: "old".into(),
-        },
+        }, Uuid::new_v4(), Duration::from_secs(60)
     )
     .await
     .unwrap();
-    sqlx::query("UPDATE agent_run SET started_at = now() - interval '1 hour'").execute(&w.pool).await.unwrap();
+    sqlx::query("UPDATE agent_run SET lease_until = now() - interval '1 minute'").execute(&w.pool).await.unwrap();
     // Every write that completes a task as failed is refused.
     sqlx::query("CREATE FUNCTION refuse_failed_task() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected completion fault'; END $$").execute(&w.pool).await.unwrap();
     sqlx::query("CREATE TRIGGER refuse_failed_task BEFORE UPDATE ON task FOR EACH ROW WHEN (NEW.status = 'failed') EXECUTE FUNCTION refuse_failed_task()").execute(&w.pool).await.unwrap();
 
     start_runs(&w).await;
-    assert_eq!(the_run(&w.pool).await.status, "running", "the row is NOT failed while its task could not be completed");
-    assert_eq!(task_status(&w.pool, old.id.0).await, "running");
+    assert_eq!(the_run(&w.pool).await.status, "failed", "the row is the authority: recovery ended it");
+    assert_eq!(task_status(&w.pool, old.id.0).await, "running", "its task could not be completed");
 
-    // The fault clears: the NEXT pass is the first again and finishes the job.
+    // The fault clears. Within one lease of the row's end the sweep leaves the task alone (its owner might still be retrying)...
     sqlx::query("DROP TRIGGER refuse_failed_task ON task").execute(&w.pool).await.unwrap();
+    start_runs(&w).await;
+    assert_eq!(task_status(&w.pool, old.id.0).await, "running", "inside the grace the sweep does not pre-empt");
+    // ...and after it the sweep completes the task.
+    sqlx::query("UPDATE agent_run SET ended_at = now() - interval '2 minutes'").execute(&w.pool).await.unwrap();
     start_runs(&w).await;
     assert_eq!(the_run(&w.pool).await.status, "failed");
     let done = task_row(&w.pool, old.id.0).await;
@@ -1222,4 +1228,160 @@ async fn failed_background_run_forwards_no_file() {
     assert!(saw.ends_with("FINAL\n[2 file(s) not forwarded: the run did not complete]"), "{saw}");
     assert!(!saw.contains("user-facing attachment"), "{saw}");
     assert!(delivered(&w).is_empty());
+}
+
+// ------------------------------------------------------------------------------------------------ L6: the row decides completion
+
+const ALL_STATUSES: [&str; 6] = ["completed", "max_iterations", "context_exhausted", "timed_out", "cancelled", "failed"];
+
+/// A world whose one background run (profile label `probe`, so the process-global counters are this test's alone) is held inside its
+/// last model call; the watcher polls once an hour, so only the run's own completion can notice what happens to its task. Returns
+/// the gate that lets the call answer, and the run.
+async fn held_in_the_last_call(probe: &str) -> (W, Arc<tokio::sync::Notify>, Run) {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let router = Router::new(vec![calls(&[start_call("c1", "go")]), text_turn("started"), text_turn("noted")]).run_gated("go", gate.clone(), "REPORT");
+    let mut w = world(router).await;
+    Arc::get_mut(&mut w.deps).unwrap().background = Arc::new(BackgroundJobs::new(BackgroundConfig { poll_interval: Duration::from_secs(3600), ..Default::default() }));
+    turn(&w).await;
+    sqlx::query("UPDATE agent_run SET profile = $1").bind(probe).execute(&w.pool).await.unwrap();
+    start_runs(&w).await;
+    w.router.wait_run_requests(1).await;
+    let run = the_run(&w.pool).await;
+    assert_eq!(run.status, "running");
+    (w, gate, run)
+}
+
+fn probe_total(probe: &str, status: &str) -> u64 {
+    run_metrics::runs_total(probe, "background", status)
+}
+
+#[tokio::test]
+async fn cancel_during_the_last_call_ends_the_row_cancelled() {
+    let (w, gate, run) = held_in_the_last_call("probe_cancel").await;
+    let task_id = run.task_id.unwrap();
+    let out = CancelTaskBuiltin::new(w.pool.clone()).call(&ctx(&w).await, json!({"task_id": task_id.to_string()}), CallMeta { group_size: 1 }).await.unwrap();
+    assert_eq!(out["status"], "cancelled");
+    gate.notify_one(); // the last call answers with a complete report
+    idle(&w).await;
+    let after = the_run(&w.pool).await;
+    assert_eq!(after.status, "cancelled", "the row never claims success on a cancelled task");
+    assert_eq!(after.preview, "the task ended before the run finished");
+    assert_eq!(task_status(&w.pool, task_id).await, "cancelled", "the task stays cancelled");
+    assert_eq!(probe_total("probe_cancel", "cancelled"), 1);
+    assert_eq!(probe_total("probe_cancel", "completed"), 0);
+}
+
+#[tokio::test]
+async fn deadline_passed_before_the_sweeper_ends_the_row_timed_out() {
+    let (w, gate, run) = held_in_the_last_call("probe_deadline").await;
+    let task_id = run.task_id.unwrap();
+    // The deadline passes during the last call; no sweeper tick has run, so the task row still says `running`.
+    sqlx::query("UPDATE task SET deadline_at = now() - interval '1 hour' WHERE id = $1").bind(task_id).execute(&w.pool).await.unwrap();
+    assert_eq!(task_status(&w.pool, task_id).await, "running");
+    gate.notify_one();
+    idle(&w).await;
+    let after = the_run(&w.pool).await;
+    assert_eq!(after.status, "timed_out");
+    assert_eq!(after.preview, "the task passed its deadline");
+    assert_eq!(task_status(&w.pool, task_id).await, "running", "the completion leaves the task to the sweeper, which flips it to timed_out");
+    assert_eq!(probe_total("probe_deadline", "timed_out"), 1);
+    assert_eq!(probe_total("probe_deadline", "completed"), 0);
+}
+
+#[tokio::test]
+async fn a_fenced_owner_completes_nothing() {
+    let (w, gate, run) = held_in_the_last_call("probe_fenced").await;
+    let task_id = run.task_id.unwrap();
+    let before: Vec<u64> = ALL_STATUSES.iter().map(|s| probe_total("probe_fenced", s)).collect();
+    let other = Uuid::new_v4();
+    sqlx::query("UPDATE agent_run SET owner_instance = $2 WHERE id = $1").bind(run.id).bind(other).execute(&w.pool).await.unwrap();
+    gate.notify_one();
+    idle(&w).await;
+    let (status, owner, preview, ended): (String, Option<Uuid>, String, bool) =
+        sqlx::query_as("SELECT status, owner_instance, result_preview, ended_at IS NOT NULL FROM agent_run WHERE id = $1").bind(run.id).fetch_one(&w.pool).await.unwrap();
+    assert_eq!((status.as_str(), owner, preview.as_str(), ended), ("running", Some(other), "", false), "the row is untouched");
+    let task = task_row(&w.pool, task_id).await;
+    assert_eq!(task.status, store_task::TaskStatus::Running, "the task is untouched");
+    assert!(task.result_preview.is_none(), "{:?}", task.result_preview);
+    let after: Vec<u64> = ALL_STATUSES.iter().map(|s| probe_total("probe_fenced", s)).collect();
+    assert_eq!(before, after, "a fenced owner records no metrics");
+}
+
+#[tokio::test]
+async fn a_failed_first_attempt_is_retried_and_completes_exactly_once() {
+    let (w, gate, run) = held_in_the_last_call("probe_retry").await;
+    let task_id = run.task_id.unwrap();
+    w.deps.background.set_agent_backoffs(vec![Duration::from_millis(10), Duration::from_millis(10)]);
+    // The first write that completes the task fails (a sequence is not rolled back with the transaction); every later one passes.
+    sqlx::query("CREATE SEQUENCE probe_attempts").execute(&w.pool).await.unwrap();
+    sqlx::query("CREATE FUNCTION fail_first_completion() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF nextval('probe_attempts') = 1 THEN RAISE EXCEPTION 'injected first-attempt fault'; END IF; RETURN NEW; END $$")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER fail_first_completion BEFORE UPDATE ON task FOR EACH ROW WHEN (NEW.status = 'completed') EXECUTE FUNCTION fail_first_completion()")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    gate.notify_one();
+    idle(&w).await;
+    let attempts: i64 = sqlx::query_scalar("SELECT last_value FROM probe_attempts").fetch_one(&w.pool).await.unwrap();
+    assert_eq!(attempts, 2, "the first attempt failed, the second completed");
+    let after = the_run(&w.pool).await;
+    assert_eq!(after.status, "completed", "the first attempt's row write rolled back with it, so the retry finished the row");
+    assert_eq!(task_status(&w.pool, task_id).await, "completed");
+    assert_eq!(probe_total("probe_retry", "completed"), 1, "counted once");
+    let task = task_row(&w.pool, task_id).await;
+    assert!(task.result_preview.as_deref().is_some_and(|p| p.contains("REPORT")), "{:?}", task.result_preview);
+}
+
+#[tokio::test]
+async fn a_completion_that_does_not_complete_the_task_never_commits_the_row() {
+    let (w, gate, run) = held_in_the_last_call("probe_notfound").await;
+    let task_id = run.task_id.unwrap();
+    w.deps.background.set_agent_backoffs(vec![Duration::from_millis(10)]);
+    // The task still runs and is inside its deadline, but its capability no longer matches the run's profile: `complete_task_in_tx` says NotFound.
+    sqlx::query("UPDATE task SET capability = 'elsewhere' WHERE id = $1").bind(task_id).execute(&w.pool).await.unwrap();
+    gate.notify_one();
+    idle(&w).await;
+    let after = the_run(&w.pool).await;
+    assert_ne!(after.status, "completed", "a row never ends completed when its task did not complete");
+    assert_eq!(task_status(&w.pool, task_id).await, "running", "the task is untouched");
+    assert_eq!(probe_total("probe_notfound", "completed"), 0);
+}
+
+#[tokio::test]
+async fn a_failing_row_write_leaves_the_task_uncompleted() {
+    let (w, gate, run) = held_in_the_last_call("probe_rowfault").await;
+    let task_id = run.task_id.unwrap();
+    w.deps.background.set_agent_backoffs(vec![Duration::from_millis(10)]);
+    // Every write that ends the row `completed` is refused: the task completion must roll back with it (one transaction).
+    sqlx::query("CREATE FUNCTION refuse_completed_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected row fault'; END $$").execute(&w.pool).await.unwrap();
+    sqlx::query("CREATE TRIGGER refuse_completed_row BEFORE UPDATE ON agent_run FOR EACH ROW WHEN (NEW.status = 'completed') EXECUTE FUNCTION refuse_completed_row()").execute(&w.pool).await.unwrap();
+    gate.notify_one();
+    idle(&w).await;
+    assert_eq!(task_status(&w.pool, task_id).await, "running", "the task did not complete without its row");
+    assert_ne!(the_run(&w.pool).await.status, "completed");
+    assert_eq!(probe_total("probe_rowfault", "completed"), 0);
+}
+
+#[tokio::test]
+async fn a_stuck_task_lock_fails_the_attempt_fast_and_the_retry_completes() {
+    let (w, gate, run) = held_in_the_last_call("probe_lock").await;
+    let task_id = run.task_id.unwrap();
+    // One long pause: with the 2 s lock timeout the first attempt fails at ~2 s and the retry comes at ~5 s. Without a lock timeout the
+    // first attempt would simply wait out the lock and complete at ~2.5 s.
+    w.deps.background.set_agent_backoffs(vec![Duration::from_secs(3)]);
+    let mut holder = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM task WHERE id = $1 FOR UPDATE").bind(task_id).execute(&mut *holder).await.unwrap();
+    let started = tokio::time::Instant::now();
+    gate.notify_one();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    holder.rollback().await.unwrap(); // the lock is free again at 2.5 s
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(the_run(&w.pool).await.status, "running", "the first attempt gave up at its lock timeout and is backing off, not waiting on the lock");
+    idle(&w).await;
+    assert!(started.elapsed() >= Duration::from_secs(4), "the retry came after the backoff: {:?}", started.elapsed());
+    assert_eq!(the_run(&w.pool).await.status, "completed");
+    assert_eq!(task_status(&w.pool, task_id).await, "completed");
+    assert_eq!(probe_total("probe_lock", "completed"), 1);
 }

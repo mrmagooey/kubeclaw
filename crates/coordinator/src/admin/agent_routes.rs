@@ -78,6 +78,8 @@ fn run_full(r: &RunRow) -> Value {
     v["effective_tools"] = r.effective_tools.clone();
     v["task_text"] = Value::String(r.task_text.clone());
     v["attachments"] = r.attachments.clone();
+    v["owner_instance"] = serde_json::json!(r.owner_instance);
+    v["lease_until"] = serde_json::json!(r.lease_until);
     v
 }
 

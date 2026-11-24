@@ -674,6 +674,10 @@ pub struct BackgroundConfig {
     /// strict-digits range table; the gateway reads it through `GatewayState`.
     pub task_output_max_bytes: u64,
     pub poll_interval: std::time::Duration,
+    /// `KUBECLAW_AGENT_RUN_LEASE_SECONDS` (docs/specs/2026-11-23-v2-agent-run-leases.md L7): how long a running subagent run stays
+    /// owned without a heartbeat, `15..=600` s, default 60. The heartbeat runs every third of it; a background run stops itself a sixth
+    /// before it lapses. Tests set a shorter value on this field, never through the environment.
+    pub agent_run_lease: std::time::Duration,
     pub bounds: RunnerBounds,
 }
 
@@ -687,10 +691,14 @@ impl Default for BackgroundConfig {
             shm_max_mib: DEFAULT_TOOL_SHM_MAX_MIB,
             task_output_max_bytes: DEFAULT_TASK_OUTPUT_MAX_BYTES,
             poll_interval: BACKGROUND_POLL_INTERVAL,
+            agent_run_lease: DEFAULT_AGENT_RUN_LEASE,
             bounds: RunnerBounds::default(),
         }
     }
 }
+
+/// The default of `KUBECLAW_AGENT_RUN_LEASE_SECONDS`.
+pub const DEFAULT_AGENT_RUN_LEASE: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl BackgroundConfig {
     pub fn from_lookup(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> anyhow::Result<Self> {
@@ -731,6 +739,12 @@ impl BackgroundConfig {
                 67_108_864,
             )?,
             poll_interval: d.poll_interval,
+            agent_run_lease: std::time::Duration::from_secs(read(
+                "KUBECLAW_AGENT_RUN_LEASE_SECONDS",
+                d.agent_run_lease.as_secs(),
+                15,
+                600,
+            )?),
             bounds: d.bounds,
         })
     }
@@ -1010,6 +1024,7 @@ mod tests {
         "KUBECLAW_BACKGROUND_JOBS_MAX",
         "KUBECLAW_BACKGROUND_JOB_MAX_SECONDS",
         "KUBECLAW_BACKGROUND_JOB_START_SECONDS",
+        "KUBECLAW_AGENT_RUN_LEASE_SECONDS",
         "KUBECLAW_TOOL_SCRATCH_MAX_MIB",
         "KUBECLAW_TOOL_SHM_MAX_MIB",
         "KUBECLAW_TASK_OUTPUT_MAX_BYTES",
@@ -2171,6 +2186,7 @@ mod tests {
                 shm_max_mib: 1024,
                 task_output_max_bytes: 33_554_432,
                 poll_interval: BACKGROUND_POLL_INTERVAL,
+                agent_run_lease: std::time::Duration::from_secs(60),
                 bounds: RunnerBounds::default()
             }
         );
@@ -2179,6 +2195,7 @@ mod tests {
             ("KUBECLAW_BACKGROUND_JOBS_MAX", "1", "1000"),
             ("KUBECLAW_BACKGROUND_JOB_START_SECONDS", "10", "3600"),
             ("KUBECLAW_BACKGROUND_JOB_MAX_SECONDS", "1", "604800"),
+            ("KUBECLAW_AGENT_RUN_LEASE_SECONDS", "15", "600"),
             ("KUBECLAW_TOOL_SCRATCH_MAX_MIB", "1", "65536"),
             ("KUBECLAW_TOOL_SHM_MAX_MIB", "1", "65536"),
             ("KUBECLAW_TASK_OUTPUT_MAX_BYTES", "1048576", "67108864"),
