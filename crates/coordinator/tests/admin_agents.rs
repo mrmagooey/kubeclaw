@@ -96,6 +96,19 @@ async fn put_creates_then_updates_with_201_then_200() {
 }
 
 #[tokio::test]
+async fn put_accepts_the_run_agent_opt_in_and_refuses_start_agent() {
+    let a = admin_with(PROFILES).await;
+    let mut body = profile();
+    body["tools"] = json!(["kubeclaw/run_agent"]);
+    let (st, v) = put_profile(&a, "nester", &body).await;
+    assert_eq!(st, 201, "{v}");
+    assert!(v.get("warnings").is_none(), "no unmatched-tool warning for run_agent: {v}");
+    body["tools"] = json!(["kubeclaw/start_agent"]);
+    let (st, v) = put_profile(&a, "starter", &body).await;
+    assert_eq!((st, v["field"].as_str()), (400, Some("tools")), "{v}");
+}
+
+#[tokio::test]
 async fn put_warns_on_unmatched_tool_items() {
     let a = admin_with(&[
         ("admin", "admin:agent_profiles"),
