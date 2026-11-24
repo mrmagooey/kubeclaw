@@ -179,8 +179,6 @@ pub struct RunRow {
     pub resumable: bool,
     /// The claim's number (`resume_count` at claim time); every background running-row write is conditional on it (T14).
     pub execution: i32,
-    pub transcript_summary: Option<String>,
-    pub compacted_through_seq: Option<i32>,
 }
 
 impl RunRow {
@@ -200,7 +198,7 @@ pub struct RunFilter {
 const COLUMNS: &str = "id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
      parent_turn_id, parent_tool_use_id, task_id, status, profile_snapshot, effective_tools, model, task_text, \
      iterations, tool_calls, model_calls, input_tokens, output_tokens, result_preview, created_at, started_at, ended_at, chain_depth, attachments, started_by, started_via, owner_instance, lease_until, \
-     resume_count, compactions, resumable, execution, transcript_summary, compacted_through_seq";
+     resume_count, compactions, resumable, execution";
 
 /// `COLUMNS` with every name qualified by the alias `p`, for a `RETURNING` over a join.
 fn prefixed(p: &str) -> String {

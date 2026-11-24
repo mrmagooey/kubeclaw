@@ -654,3 +654,183 @@ async fn a_stored_row_with_an_unknown_role_fails_the_resumed_run() {
     assert!(preview.contains(RESUME_FAILED_TEXT), "{preview}");
     assert!(stored(&w.pool).await.is_empty(), "the end deleted the transcript");
 }
+
+// ------------------------------------------------------------------------------------------------ erasure of a live run
+
+/// A: one stored tool step, then the SECOND model response is held (gated) and would call tool `b`. Returns once the run is inside that call.
+async fn live_with_a_stored_transcript(gate: &Arc<tokio::sync::Notify>) -> W {
+    let w = world(vec![tool_call("t1", "a"), gated_tool_call(gate, "t2", "b"), text("SHOULD NOT BE ASKED")], canned(), 2).await;
+    w.ra.wait_requests(2).await;
+    eventually("the first step was stored", || async { stored(&w.pool).await.len() == 2 }).await;
+    w
+}
+
+/// What an erased live run must leave: nothing stored, no tool dispatched after the erase, no further model call, no completed task.
+async fn assert_erased_run_wrote_nothing(w: &W, task: Uuid, jobs_before: usize, completed_before: u64) {
+    idle(&w.a).await;
+    assert!(stored(&w.pool).await.is_empty(), "no agent_run_message row remains");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_run").fetch_one(&w.pool).await.unwrap();
+    assert_eq!(rows, 0, "the run row went with the erase and the fenced run revived nothing");
+    assert_eq!(w.a_jobs.received().len(), jobs_before, "the fenced run dispatched no tool after the erase");
+    assert_eq!(w.ra.requests().len(), 2, "and asked the model nothing more");
+    let (status, _) = task_state(&w.pool, task).await;
+    assert_ne!(status, "completed", "the erased run's result completed no task");
+    assert_eq!(run_metrics::runs_total("general", "background", "completed") - completed_before, 0, "and counted no completion");
+}
+
+#[tokio::test]
+async fn erasing_the_principal_during_a_live_run_ends_it_fenced() {
+    let _s = SERIAL.lock().await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let w = live_with_a_stored_transcript(&gate).await;
+    let task = task_of(&w.pool).await;
+    let (jobs_before, completed_before) = (w.a_jobs.received().len(), run_metrics::runs_total("general", "background", "completed"));
+    let admin = insert_user(&w.pool, "root").await;
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(w.principal.0).execute(&w.pool).await.unwrap();
+    let counts = kubeclaw_store::principal_erase::erase_principal_rows(&w.pool, w.principal.0, admin).await.unwrap();
+    assert_eq!(counts.agent_runs_removed, 1);
+    gate.notify_one();
+    assert_erased_run_wrote_nothing(&w, task, jobs_before, completed_before).await;
+}
+
+#[tokio::test]
+async fn erasing_the_conversation_during_a_live_run_ends_it_fenced() {
+    let _s = SERIAL.lock().await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let w = live_with_a_stored_transcript(&gate).await;
+    let task = task_of(&w.pool).await;
+    let (jobs_before, completed_before) = (w.a_jobs.received().len(), run_metrics::runs_total("general", "background", "completed"));
+    kubeclaw_store::conversation::erase(&w.pool, CHAN, "thread-1").await.unwrap().expect("the conversation existed");
+    gate.notify_one();
+    assert_erased_run_wrote_nothing(&w, task, jobs_before, completed_before).await;
+}
+
+// ------------------------------------------------------------------------------------------------ attachments on resume
+
+const GONE_LABEL: &str = "[attachment att_aaaaaaaaaaaa: gone.png, image/png, 12 bytes] (no longer available)";
+const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
+
+/// Like `world`, but the started run passes one attachment (`att_aaaaaaaaaaaa`, a PNG whose blob is stored) and A has made its first step.
+async fn attached_world(runs: Vec<Script>) -> W {
+    let (pool, g) = kubeclaw_test_support::fresh_db().await;
+    let principal = insert_user(&pool, "ann").await;
+    insert_channel(&pool, CHAN).await;
+    insert_tool(&pool, "a").await;
+    for r in ["tool:a", &format!("tool:{START}"), "tool:kubeclaw/read_attachment", "agent:general"] {
+        grant_both(&pool, &principal, CHAN, r).await;
+    }
+    let sha = "a".repeat(64);
+    kubeclaw_store::attachment::insert_blob(&pool, CHAN, &sha, "image/png", PNG.len() as i64, PNG).await.unwrap();
+    let conv = kubeclaw_store::conversation::load_or_create_conversation(&pool, CHAN, "thread-1").await.unwrap();
+    let block = json!([{"type": "kubeclaw_attachment", "sha256": sha, "mime": "image/png", "size": PNG.len(), "name": "gone.png"}]);
+    kubeclaw_store::conversation::append_user_message_with_attachments(&pool, conv, &block, CHAN, &[sha], None).await.unwrap();
+    let start = vec![
+        StreamEvent::ToolCall { id: "c1".into(), name: START.into(), arguments: json!({"profile": "general", "task": "go", "attachments": ["att_aaaaaaaaaaaa"]}) },
+        StreamEvent::End { stop_reason: "tool_use".into() },
+    ];
+    let ra = Router::new(vec![start, parent_text("started"), parent_text("noted")], runs);
+    let a_jobs = Arc::new(canned());
+    let a = instance(&pool, ra.clone(), a_jobs.clone(), 2);
+    let ctx = common::turn_ctx(&pool, principal, CHAN, "thread-1").await;
+    tokio::time::timeout(WAIT, run_turn(&a, ctx, Some("hi".to_string()), Vec::new())).await.expect("turn").expect("turn");
+    let w = W { pool, _g: g, a, ra, a_jobs, principal };
+    tokio::time::timeout(WAIT, agent_pass(&w.a)).await.expect("the agent pass");
+    w.ra.wait_requests(2).await;
+    w
+}
+
+fn first_message_blocks(req: &CompletionRequest) -> Vec<Value> {
+    req.messages[0].content.as_array().cloned().unwrap_or_else(|| panic!("the task row is blocks: {:?}", req.messages[0].content))
+}
+
+fn block_texts(blocks: &[Value]) -> Vec<String> {
+    blocks.iter().filter(|b| b["type"] == "text").map(|b| b["text"].as_str().unwrap().to_string()).collect()
+}
+
+#[tokio::test]
+async fn a_resumed_run_has_its_attachment_again_when_the_blob_is_present() {
+    let _s = SERIAL.lock().await;
+    let w = attached_world(vec![tool_call("t1", "a"), Script::Never]).await;
+    let first = first_message_blocks(&w.ra.requests()[0]);
+    assert_eq!(first.iter().filter(|b| b["type"] == "image").count(), 1, "positive control: the first start carried the image: {first:?}");
+    let (b, rb) = peer(&w, vec![Script::Never], canned(), 2);
+    kill(&w).await;
+    agent_pass(&b).await;
+    rb.wait_requests(1).await;
+    let req = rb.requests().remove(0);
+    assert_eq!(first_message_blocks(&req), first, "the resumed request carries the same task row, image included");
+    assert_eq!(common::result_text(&req, "t1"), "A-RESULT", "on top of the stored history");
+}
+
+#[tokio::test]
+async fn a_resumed_run_treats_a_missing_blob_like_a_first_start() {
+    let _s = SERIAL.lock().await;
+    let w = attached_world(vec![tool_call("t1", "a"), Script::Never]).await;
+    sqlx::query("DELETE FROM message_attachment WHERE sha256 = $1").bind("a".repeat(64)).execute(&w.pool).await.unwrap();
+    sqlx::query("DELETE FROM blob WHERE sha256 = $1").bind("a".repeat(64)).execute(&w.pool).await.unwrap();
+    let (b, rb) = peer(&w, vec![text("REPORT")], canned(), 2);
+    kill(&w).await;
+    agent_pass(&b).await;
+    idle(&b).await;
+    let blocks = first_message_blocks(&rb.requests()[0]);
+    // The same label a first start gives a vanished blob (agent_attachments.rs `vanished_blob_renders_no_longer_available`); the run continues.
+    assert!(block_texts(&blocks).iter().any(|t| t == GONE_LABEL), "{blocks:?}");
+    assert_eq!(blocks.iter().filter(|b| b["type"] == "image").count(), 0, "{blocks:?}");
+    assert_eq!(common::result_text(&rb.requests()[0], "t1"), "A-RESULT");
+    assert_eq!(row(&w.pool).await.status, "completed");
+}
+
+// ------------------------------------------------------------------------------------------------ graceful handoff
+
+#[tokio::test]
+async fn a_gracefully_shut_down_run_is_completed_by_the_next_instance_from_its_history() {
+    let _s = SERIAL.lock().await;
+    let w = world(vec![tool_call("t1", "a"), Script::Never], canned(), 2).await;
+    w.ra.wait_requests(2).await;
+    let task = task_of(&w.pool).await;
+    eventually("the first step was stored", || async { stored(&w.pool).await.len() == 2 }).await;
+    w.a.background.shutdown_agents(&w.pool).await;
+    // Nothing was written by the shutdown: the row is still running with its transcript, its lease released.
+    let mid = row(&w.pool).await;
+    assert_eq!((mid.status.as_str(), mid.resume_count), ("running", 0));
+    assert_eq!(stored(&w.pool).await.len(), 2);
+    assert_eq!(task_state(&w.pool, task).await.0, "running");
+
+    // B's FIRST pass claims it (no lease to wait for) and finishes it from the stored history.
+    let (b, rb) = peer(&w, vec![text("REPORT")], canned(), 2);
+    agent_pass(&b).await;
+    idle(&b).await;
+    let req = rb.requests().remove(0);
+    assert_eq!(common::result_text(&req, "t1"), "A-RESULT", "the real result of the stored step, not a synthetic one");
+    let (status, preview) = task_state(&w.pool, task).await;
+    assert_eq!(status, "completed");
+    assert!(preview.contains("REPORT"), "{preview}");
+    let end = row(&w.pool).await;
+    assert_eq!((end.status.as_str(), end.resume_count, end.execution, end.iterations), ("completed", 1, 1, 2));
+    assert!(stored(&w.pool).await.is_empty());
+}
+
+// ------------------------------------------------------------------------------------------------ stale measurements
+
+#[tokio::test]
+async fn a_resumed_run_with_a_summary_does_not_trust_stored_prompt_tokens() {
+    let _s = SERIAL.lock().await;
+    let w = world(vec![tool_call("t1", "a"), Script::Never], canned(), 2).await;
+    w.ra.wait_requests(2).await;
+    eventually("the first step was stored", || async { stored(&w.pool).await.len() == 2 }).await;
+    // The run had been compacted earlier: a summary and a cut, and the kept assistant row still holds the measurement of the prompt BEFORE
+    // the cut (compaction clears it in memory only). Taken at face value it is over any window.
+    sqlx::query("UPDATE agent_run SET transcript_summary = 'S', compacted_through_seq = 0, compactions = 1").execute(&w.pool).await.unwrap();
+    sqlx::query("UPDATE agent_run_message SET prompt_tokens = 2000000000 WHERE role = 'assistant'").execute(&w.pool).await.unwrap();
+    let (b, rb) = peer(&w, vec![text("REPORT")], canned(), 2);
+    kill(&w).await;
+    agent_pass(&b).await;
+    idle(&b).await;
+    let reqs = rb.requests();
+    assert_eq!(reqs.len(), 1, "one model call: no compaction was attempted: {reqs:?}");
+    assert_eq!(reqs[0].messages.len(), 4, "task, summary, the assistant row and its tool result");
+    let end = row(&w.pool).await;
+    assert_eq!((end.status.as_str(), end.model_calls), ("completed", 2));
+    let compactions: i32 = sqlx::query_scalar("SELECT compactions FROM agent_run").fetch_one(&w.pool).await.unwrap();
+    assert_eq!(compactions, 1, "the estimate did not trigger an unnecessary compaction");
+}

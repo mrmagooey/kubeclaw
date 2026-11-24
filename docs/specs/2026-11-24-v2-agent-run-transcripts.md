@@ -113,3 +113,4 @@ overwrite, no `end_failed` on a same-process duplicate → T14; C3 heartbeat int
 stated → T14; C4 full list of execution-carrying writers → T14; notes: sweep acts on failed set, counts seeding names
 `RunRowGuard::counts()`, compaction-folded-everything test.
 Focused check (r4 → r5, coherent: true): notes applied — persistence-off fencing gap named as residual; distinct log for a refused duplicate; `RunEnd` gains `execution`.
+Final review: a run that stops itself on a lost lease heartbeat (`RunStopped::LeaseLost`) writes nothing, like a shutdown, instead of ending itself `failed` (which deleted the transcript); the row stays `running` and lease recovery requeues it or fails it as for any lapsed row (`resume_count` is spent like any other requeue).

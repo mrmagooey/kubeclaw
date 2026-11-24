@@ -337,15 +337,39 @@ async fn a_recovered_run_is_fenced() {
 #[tokio::test]
 async fn heartbeat_failure_self_stops_before_the_lease() {
     let _s = SERIAL.lock().await;
-    let w = world(SHORT, Script::Never).await;
+    let w = world(SHORT, Script::Never).await; // max_resumes 0
     w.a.background.pause_heartbeat(true); // no beat is confirmed any more
     tokio::time::timeout(WAIT, w.a.background.wait_agents_idle()).await.expect("the run stops itself");
-    // It ended by ITSELF (no peer exists): its own owner-conditional ending carries the restart text as its preview, where a recovery
-    // writes `RECOVERED_PREVIEW`.
+    // A self-stop writes NOTHING (like a shutdown): the row stays `running`, unrenewed, and lease recovery decides.
     let row = the_background_row(&w.pool).await;
-    assert_eq!((row.status.as_str(), row.preview.as_str()), ("failed", RESTART_TEXT));
-    assert_ne!(row.preview, RECOVERED_PREVIEW);
-    assert!(task_state(&w.pool, row.task_id.unwrap()).await.1.contains(RESTART_TEXT));
+    assert_eq!((row.status.as_str(), row.preview.as_str()), ("running", ""));
+    assert_eq!(task_state(&w.pool, row.task_id.unwrap()).await.0, "running");
+    // With `agent_run_max_resumes` 0 the recovery fails the row as before and completes the task with the restart text.
+    lapse_background_leases(&w.pool).await;
+    agent_pass(&w.a).await;
+    let row = the_background_row(&w.pool).await;
+    assert_eq!((row.status.as_str(), row.preview.as_str(), row.owner), ("failed", RECOVERED_PREVIEW, None));
+    let (status, text) = task_state(&w.pool, row.task_id.unwrap()).await;
+    assert_eq!(status, "failed");
+    assert!(text.contains(RESTART_TEXT), "{text}");
+}
+
+#[tokio::test]
+async fn a_self_stopped_run_is_requeued_by_default() {
+    let _s = SERIAL.lock().await;
+    let w = world_with(SHORT, Script::Never, 2).await;
+    w.router.runs.lock().unwrap().push_back(Script::Never);
+    w.a.background.pause_heartbeat(true);
+    tokio::time::timeout(WAIT, w.a.background.wait_agents_idle()).await.expect("the run stops itself");
+    let task = the_background_row(&w.pool).await.task_id.unwrap();
+    assert_eq!(the_background_row(&w.pool).await.status, "running", "the self-stop wrote nothing");
+    w.a.background.pause_heartbeat(false);
+    lapse_background_leases(&w.pool).await;
+    agent_pass(&w.a).await;
+    let (status, execution, resume_count, ..) = execution_state(&w.pool).await;
+    assert_eq!((status.as_str(), execution, resume_count), ("running", 1, 1), "recovery requeued and re-claimed it");
+    assert_eq!(task_state(&w.pool, task).await.0, "running", "the task is not completed");
+    w.a.background.shutdown_agents(&w.pool).await;
 }
 
 #[tokio::test]
@@ -365,7 +389,11 @@ async fn a_failing_heartbeat_statement_self_stops_the_run() {
     // Neither beat confirmed anything, so the run stops itself before its lease lapses (its own write, on the healthy pool).
     tokio::time::timeout(WAIT, b.wait_agents_idle()).await.expect("the run stops itself");
     let row = the_background_row(&w.pool).await;
-    assert_eq!((row.status.as_str(), row.preview.as_str()), ("failed", RESTART_TEXT));
+    assert_eq!((row.status.as_str(), row.preview.as_str()), ("running", ""), "a self-stop writes nothing");
+    lapse_background_leases(&w.pool).await;
+    agent_pass(&w.a).await;
+    let row = the_background_row(&w.pool).await;
+    assert_eq!((row.status.as_str(), row.preview.as_str()), ("failed", RECOVERED_PREVIEW), "recovery (max_resumes 0) fails it");
 }
 
 #[tokio::test]

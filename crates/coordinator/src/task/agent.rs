@@ -371,17 +371,13 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
     // row, once it is ended, as lost.
     stop.finishing();
     match ended {
-        // Fenced (another process recovered the row and owns the task's ending) or shutting down (the next process recovers it): this
-        // process writes nothing more, so the guard is settled without a write or a count.
-        Ended::Lease(why @ (RunStopped::Fenced | RunStopped::Shutdown)) => {
+        // Fenced (another process recovered the row and owns the task's ending), shutting down (the next process recovers it) or its
+        // lease heartbeat lost (the run stopped itself): this process writes nothing more, so the guard is settled without a write or a
+        // count. A lost-heartbeat row stays `running` with its transcript and is deregistered below, so it lapses and lease recovery
+        // decides: it re-queues the run when eligible, else fails the row and completes the task with the restart text.
+        Ended::Lease(why @ (RunStopped::Fenced | RunStopped::Shutdown | RunStopped::LeaseLost)) => {
             tracing::warn!(run = %row.id, task = %task_id.0, ?why, "a background subagent run was stopped; it writes nothing more");
             guard.settle(false, "", 0, 0, 0);
-        }
-        // No heartbeat was confirmed in time while the lease still holds: the run ends itself failed (owner-conditional, so a recovery
-        // that already took the row wins and this writes nothing). The task completes with the restart text.
-        Ended::Lease(RunStopped::LeaseLost) => {
-            tracing::warn!(run = %row.id, task = %task_id.0, "a background subagent run lost its lease heartbeat and stopped itself");
-            end_failed(deps, row.id, owner, task_id, &row.profile, RESTART_TEXT, guard).await;
         }
         // Stopped: the run future (and the trail holding its inner notices) was dropped, so they are lost (see the Done arm).
         Ended::Stopped => {
@@ -699,8 +695,6 @@ mod tests {
             compactions: 0,
             resumable: true,
             execution: 0,
-            transcript_summary: None,
-            compacted_through_seq: None,
         }
     }
 

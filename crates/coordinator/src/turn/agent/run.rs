@@ -876,7 +876,13 @@ async fn load_resumed(
         state.seq.push(None);
         state.has_summary = true;
     }
-    for r in std::mem::take(&mut bg.rows) {
+    // A stored measurement of a row kept across a compaction described the prompt BEFORE the cut (compaction clears them in memory,
+    // never in the store), so with a summary every loaded row is re-estimated rather than trusted.
+    let stale = bg.summary.is_some();
+    for mut r in std::mem::take(&mut bg.rows) {
+        if stale {
+            r.prompt_tokens = None;
+        }
         let role = match r.role.as_str() {
             "user" => StoreRole::User,
             "assistant" => StoreRole::Assistant,

@@ -93,7 +93,7 @@ pub fn render() -> String {
         let (profile, mode, status) = (escape_label_value(profile), escape_label_value(mode), escape_label_value(status));
         out.push_str(&format!("kubeclaw_agent_runs_total{{profile=\"{profile}\",mode=\"{mode}\",status=\"{status}\"}} {n}\n"));
     }
-    out.push_str("# HELP kubeclaw_agent_run_seconds Wall-clock seconds of finished subagent runs.\n# TYPE kubeclaw_agent_run_seconds summary\n");
+    out.push_str("# HELP kubeclaw_agent_run_seconds Wall-clock seconds of the last execution of finished subagent runs (a resumed run counts only its final execution; tokens are cumulative).\n# TYPE kubeclaw_agent_run_seconds summary\n");
     out.push_str(&format!("kubeclaw_agent_run_seconds_sum {}\n", SECONDS_MILLIS.load(Ordering::Relaxed) as f64 / 1000.0));
     out.push_str(&format!("kubeclaw_agent_run_seconds_count {}\n", SECONDS_COUNT.load(Ordering::Relaxed)));
     out.push_str("# HELP kubeclaw_agent_tokens_total Tokens used by subagent runs, by direction.\n# TYPE kubeclaw_agent_tokens_total counter\n");

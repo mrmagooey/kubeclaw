@@ -762,14 +762,14 @@ async fn compaction_is_atomic_and_fenced_and_load_returns_the_rest_in_order() {
     assert_eq!(r, Compacted::Fenced, "stale execution");
     assert_eq!(msgs(&w, id).await, 5);
     let row = agent_run::get(&w.pool, id).await.unwrap().unwrap();
-    assert_eq!((row.compactions, row.transcript_summary.clone(), row.compacted_through_seq, row.iterations), (0, None, None, 1));
+    let (summary, through, _) = agent_run::load_transcript(&w.pool, id).await.unwrap();
+    assert_eq!((row.compactions, summary, through, row.iterations), (0, None, None, 1));
 
     let r = agent_run::compact_transcript(&mut conn, id, a, 0, "S1", 3, &counts(2)).await.unwrap();
     assert_eq!(r, Compacted::Compacted);
     let row = agent_run::get(&w.pool, id).await.unwrap().unwrap();
-    assert_eq!((row.compactions, row.transcript_summary.as_deref(), row.compacted_through_seq, row.iterations), (1, Some("S1"), Some(3), 2));
     let (summary, through, rows) = agent_run::load_transcript(&w.pool, id).await.unwrap();
-    assert_eq!((summary.as_deref(), through), (Some("S1"), Some(3)));
+    assert_eq!((row.compactions, summary.as_deref(), through, row.iterations), (1, Some("S1"), Some(3), 2));
     assert_eq!(rows.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![4, 5]);
     assert_eq!(rows[0].role, "assistant");
     assert_eq!(rows[0].prompt_tokens, Some(7));
