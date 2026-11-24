@@ -5,6 +5,7 @@
 //! - `kubeclaw_agent_run_seconds` (a `_sum` and a `_count`)
 //! - `kubeclaw_agent_tokens_total{direction}` (`input` and `output`)
 //! - `kubeclaw_agent_run_resumes_total{profile}` (a recovered background run requeued, not a run end)
+//! - `kubeclaw_agent_run_compactions_total{profile,mode}` (a run transcript compaction that happened, in memory ones included)
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,6 +13,7 @@ use std::sync::Mutex;
 
 static RUNS: Mutex<BTreeMap<(String, &'static str, &'static str), u64>> = Mutex::new(BTreeMap::new());
 static RESUMES: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+static COMPACTIONS: Mutex<BTreeMap<(String, &'static str), u64>> = Mutex::new(BTreeMap::new());
 static SECONDS_MILLIS: AtomicU64 = AtomicU64::new(0);
 static SECONDS_COUNT: AtomicU64 = AtomicU64::new(0);
 static TOKENS_INPUT: AtomicU64 = AtomicU64::new(0);
@@ -30,6 +32,16 @@ pub fn record_run(profile: &str, mode: &'static str, status: &'static str, milli
 /// One recovered background run put back to `pending` (T6). Not a run end: no `kubeclaw_agent_runs_total` line.
 pub fn record_resume(profile: &str) {
     *RESUMES.lock().unwrap_or_else(|p| p.into_inner()).entry(profile.to_string()).or_insert(0) += 1;
+}
+
+/// One run transcript compaction that happened (T11), whether or not it was stored.
+pub fn record_compaction(profile: &str, mode: &'static str) {
+    *COMPACTIONS.lock().unwrap_or_else(|p| p.into_inner()).entry((profile.to_string(), mode)).or_insert(0) += 1;
+}
+
+/// `kubeclaw_agent_run_compactions_total` for one label set.
+pub fn compactions_total(profile: &str, mode: &str) -> u64 {
+    COMPACTIONS.lock().unwrap_or_else(|p| p.into_inner()).iter().filter(|((p, m), _)| p == profile && *m == mode).map(|(_, n)| *n).sum()
 }
 
 /// `kubeclaw_agent_run_resumes_total` for one profile.
@@ -91,6 +103,10 @@ pub fn render() -> String {
     for (profile, n) in RESUMES.lock().unwrap_or_else(|p| p.into_inner()).iter() {
         out.push_str(&format!("kubeclaw_agent_run_resumes_total{{profile=\"{}\"}} {n}\n", escape_label_value(profile)));
     }
+    out.push_str("# HELP kubeclaw_agent_run_compactions_total Subagent run transcripts compacted.\n# TYPE kubeclaw_agent_run_compactions_total counter\n");
+    for ((profile, mode), n) in COMPACTIONS.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+        out.push_str(&format!("kubeclaw_agent_run_compactions_total{{profile=\"{}\",mode=\"{}\"}} {n}\n", escape_label_value(profile), escape_label_value(mode)));
+    }
     out
 }
 
@@ -128,5 +144,15 @@ mod tests {
         let text = render();
         assert!(text.contains("# TYPE kubeclaw_agent_run_resumes_total counter"), "{text}");
         assert!(text.contains("kubeclaw_agent_run_resumes_total{profile=\"resume\\\\p\\\"q\\nr\"} 2"), "{text}");
+    }
+
+    #[test]
+    fn a_compaction_is_exposed_with_escaped_labels() {
+        record_compaction("comp\\p\"q\nr", "background");
+        assert_eq!(compactions_total("comp\\p\"q\nr", "background"), 1);
+        assert_eq!(compactions_total("comp\\p\"q\nr", "foreground"), 0);
+        let text = render();
+        assert!(text.contains("# TYPE kubeclaw_agent_run_compactions_total counter"), "{text}");
+        assert!(text.contains("kubeclaw_agent_run_compactions_total{profile=\"comp\\\\p\\\"q\\nr\",mode=\"background\"} 1"), "{text}");
     }
 }

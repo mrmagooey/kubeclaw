@@ -344,7 +344,7 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
             return end_failed(deps, row.id, owner, task_id, &row.profile, RUN_FAILED_TEXT, guard).await;
         }
     };
-    let mut bg = Background { execution: row.execution, base, summary, through, rows: stored_rows };
+    let mut bg = Background { execution: row.execution, base, compactions: row.compactions, summary, through, rows: stored_rows };
     let adm = AgentAdmission {
         owner,
         run_id: row.id,

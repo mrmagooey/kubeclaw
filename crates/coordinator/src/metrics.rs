@@ -50,6 +50,7 @@ mod tests {
             ("kubeclaw_agent_run_seconds", "summary"),
             ("kubeclaw_agent_tokens_total", "counter"),
             ("kubeclaw_agent_run_resumes_total", "counter"),
+            ("kubeclaw_agent_run_compactions_total", "counter"),
             ("kubeclaw_turn_output_truncated_total", "counter"),
         ] {
             assert!(text.contains(&format!("# HELP {name} ")), "{name}: {text}");
