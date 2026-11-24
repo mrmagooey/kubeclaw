@@ -440,7 +440,7 @@ pub async fn expire_parked(pool: &PgPool, limit: i64) -> anyhow::Result<u64> {
 /// skipped, and the walk goes on. The candidates are read in keyset pages ordered by `(expires_at, id)`, each page starting after the
 /// last row of the previous one, so a persistently failing row (always first in that order) cannot starve the rows behind it. The walk
 /// stops at `limit` resolved rows, at `limit` skipped rows (the cap on skips per call), or when no candidate is left. `Err` is only for
-/// the candidate read itself, which has resolved nothing yet.
+/// the FIRST page's candidate read, which has resolved nothing yet; a later page's read failure returns what was resolved.
 pub async fn expire_parked_detailed(pool: &PgPool, limit: i64) -> anyhow::Result<(Vec<(Uuid, &'static str)>, u64)> {
     let mut resolved: Vec<(Uuid, &'static str)> = Vec::new();
     let mut errors = 0u64;
@@ -451,7 +451,7 @@ pub async fn expire_parked_detailed(pool: &PgPool, limit: i64) -> anyhow::Result
             Some((ts, id)) => (Some(ts), Some(id)),
             None => (None, None),
         };
-        let due: Vec<(chrono::DateTime<chrono::Utc>, Uuid)> = sqlx::query_as(
+        let due: Result<Vec<(chrono::DateTime<chrono::Utc>, Uuid)>, sqlx::Error> = sqlx::query_as(
             "SELECT a.expires_at, a.id FROM approval_request a LEFT JOIN agent_run r ON r.id = a.agent_run_id \
              WHERE a.parked AND a.state = 'pending' \
                AND (a.expires_at <= now() OR r.id IS NULL OR r.status <> 'waiting' OR r.parked_call->>'approval_id' IS DISTINCT FROM a.id::text) \
@@ -462,7 +462,17 @@ pub async fn expire_parked_detailed(pool: &PgPool, limit: i64) -> anyhow::Result
         .bind(after_ts)
         .bind(after_id)
         .fetch_all(pool)
-        .await?;
+        .await;
+        let due = match due {
+            Ok(due) => due,
+            // The first page has resolved nothing: the caller sees the error. A later page's read failing must not drop the rows
+            // already committed above (they still need their announcement), so it ends the walk with what was resolved.
+            Err(e) if cursor.is_none() => return Err(e.into()),
+            Err(e) => {
+                tracing::warn!(error = %e, "reading the next page of parked approvals failed; the sweep resumes next tick");
+                return Ok((resolved, errors + 1));
+            }
+        };
         let fetched = due.len() as i64;
         for (ts, id) in due {
             cursor = Some((ts, id));
