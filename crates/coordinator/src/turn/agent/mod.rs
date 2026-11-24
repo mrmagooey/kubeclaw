@@ -60,6 +60,8 @@ pub struct RunRowGuard {
     run_id: Uuid,
     /// The instance that holds the row (L5): every write of this guard is conditional on it.
     owner: Uuid,
+    /// T14: the execution (`agent_run.execution`) this guard's writes belong to; a background claim's `RunRow.execution`, 0 for a foreground row.
+    execution: i32,
     pool: sqlx::PgPool,
     armed: bool,
     profile: String,
@@ -71,10 +73,11 @@ pub struct RunRowGuard {
 }
 
 impl RunRowGuard {
-    pub(crate) fn new(pool: &sqlx::PgPool, run_id: Uuid, owner: Uuid, profile: &str, mode: &'static str) -> Self {
+    pub(crate) fn new(pool: &sqlx::PgPool, run_id: Uuid, owner: Uuid, profile: &str, mode: &'static str, execution: i32) -> Self {
         RunRowGuard {
             run_id,
             owner,
+            execution,
             pool: pool.clone(),
             armed: true,
             profile: profile.to_string(),
@@ -83,6 +86,10 @@ impl RunRowGuard {
             recorded: false,
             counts: SharedCounts::default(),
         }
+    }
+    /// The execution this guard writes for (T14).
+    pub(crate) fn execution(&self) -> i32 {
+        self.execution
     }
     /// The run's shared counters (handed to `run`, which updates them after every model and tool call).
     pub(crate) fn counts(&self) -> SharedCounts {
@@ -130,14 +137,14 @@ impl Drop for RunRowGuard {
             return;
         }
         let already_recorded = std::mem::replace(&mut self.recorded, true);
-        let (pool, run_id, owner, spent) = (self.pool.clone(), self.run_id, self.owner, self.current_counts());
+        let (pool, run_id, owner, execution, spent) = (self.pool.clone(), self.run_id, self.owner, self.execution, self.current_counts());
         let (profile, mode, millis) = (self.profile.clone(), self.mode, u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX));
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             tracing::warn!(%run_id, "a subagent run row was dropped outside a runtime; lease recovery will close it");
             return;
         };
         handle.spawn(async move {
-            match agent_run::finish_pooled(&pool, run_id, owner, 0, RunStatus::Cancelled, &spent, "the run ended before it finished").await {
+            match agent_run::finish_pooled(&pool, run_id, owner, execution, RunStatus::Cancelled, &spent, "the run ended before it finished").await {
                 Ok(true) if !already_recorded => {
                     run_metrics::record_run(&profile, mode, RunStatus::Cancelled.as_str(), millis, spent.input_tokens, spent.output_tokens);
                 }
@@ -158,9 +165,9 @@ impl std::fmt::Debug for RunRowGuard {
 /// armed (whose drop closes the row `cancelled`, losing the outcome). `Some(true)`: this call wrote the end; `Some(false)`: nothing was
 /// written (fenced, recovered or already ended: the row is closed by someone else, so the caller records no metrics); `None`: the database
 /// failed twice.
-pub(crate) async fn finish_with_retry(pool: &sqlx::PgPool, run_id: Uuid, owner: Uuid, status: RunStatus, counts: &RunCounts, preview: &str) -> Option<bool> {
+pub(crate) async fn finish_with_retry(pool: &sqlx::PgPool, run_id: Uuid, owner: Uuid, execution: i32, status: RunStatus, counts: &RunCounts, preview: &str) -> Option<bool> {
     for attempt in 0..2 {
-        match agent_run::finish_pooled(pool, run_id, owner, 0, status, counts, preview).await {
+        match agent_run::finish_pooled(pool, run_id, owner, execution, status, counts, preview).await {
             Ok(wrote) => return Some(wrote),
             Err(error) => tracing::warn!(?error, run = %run_id, attempt, "could not finish the agent_run row"),
         }
@@ -691,7 +698,7 @@ async fn admit_core(
             }, owner, deps.background.agent_lease()
         )
         .await?;
-        guard = Some(RunRowGuard::new(&deps.pool, run_id, owner, &profile.name, "foreground"));
+        guard = Some(RunRowGuard::new(&deps.pool, run_id, owner, &profile.name, "foreground", 0));
     }
     Ok(Ok((AgentAdmission { owner, run_id, profile, effective, task: args.task, tool_use_id: tool_use_id.to_string(), deadline, guard, attachments }, end, listed)))
 }
@@ -762,7 +769,7 @@ pub(crate) async fn settle_foreground(deps: &TurnDeps, adm: &mut AgentAdmission,
     let millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let (input, output) = (outcome.counts.input_tokens, outcome.counts.output_tokens);
     // L6: a plain owner-conditional finish with the run's own ending; the metrics line only when it actually wrote.
-    let Some(wrote) = finish_with_retry(&deps.pool, adm.run_id, adm.owner, outcome.status, &outcome.counts, finish_preview(outcome)).await else {
+    let Some(wrote) = finish_with_retry(&deps.pool, adm.run_id, adm.owner, 0, outcome.status, &outcome.counts, finish_preview(outcome)).await else {
         return; // the database failed twice: the guard stays armed and its drop closes the row
     };
     match adm.guard.as_mut() {
@@ -1041,23 +1048,23 @@ mod tests {
     async fn the_run_guard_records_a_run_only_when_its_finish_wrote() {
         let pool = sqlx::PgPool::connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
         let owner = Uuid::new_v4();
-        drop(RunRowGuard::new(&pool, Uuid::new_v4(), owner, "m1_dropped", "background"));
+        drop(RunRowGuard::new(&pool, Uuid::new_v4(), owner, "m1_dropped", "background", 0));
         tokio::task::yield_now().await;
         assert_eq!(run_metrics::runs_total("m1_dropped", "background", "cancelled"), 0, "a drop whose close wrote nothing counts nothing");
 
-        let mut recorded = RunRowGuard::new(&pool, Uuid::new_v4(), owner, "m1_recorded", "foreground");
+        let mut recorded = RunRowGuard::new(&pool, Uuid::new_v4(), owner, "m1_recorded", "foreground", 0);
         recorded.settle(true, "completed", 5, 10, 20);
         drop(recorded);
         assert_eq!(run_metrics::runs_total("m1_recorded", "foreground", "completed"), 1);
         assert_eq!(run_metrics::runs_total("m1_recorded", "foreground", "cancelled"), 0);
 
-        let mut fenced = RunRowGuard::new(&pool, Uuid::new_v4(), owner, "m1_fenced", "foreground");
+        let mut fenced = RunRowGuard::new(&pool, Uuid::new_v4(), owner, "m1_fenced", "foreground", 0);
         fenced.settle(false, "completed", 1, 0, 0);
         drop(fenced);
         assert_eq!(run_metrics::runs_total("m1_fenced", "foreground", "completed"), 0, "a fenced finish counts nothing");
         assert_eq!(run_metrics::runs_total("m1_fenced", "foreground", "cancelled"), 0);
 
-        let mut twice = RunRowGuard::new(&pool, Uuid::new_v4(), owner, "m1_twice", "foreground");
+        let mut twice = RunRowGuard::new(&pool, Uuid::new_v4(), owner, "m1_twice", "foreground", 0);
         twice.record_end("failed", 1, 0, 0);
         twice.record_end("completed", 1, 0, 0);
         drop(twice);

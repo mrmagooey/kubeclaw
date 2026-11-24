@@ -4,12 +4,14 @@
 //! - `kubeclaw_agent_runs_total{profile,mode,status}`
 //! - `kubeclaw_agent_run_seconds` (a `_sum` and a `_count`)
 //! - `kubeclaw_agent_tokens_total{direction}` (`input` and `output`)
+//! - `kubeclaw_agent_run_resumes_total{profile}` (a recovered background run requeued, not a run end)
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 static RUNS: Mutex<BTreeMap<(String, &'static str, &'static str), u64>> = Mutex::new(BTreeMap::new());
+static RESUMES: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 static SECONDS_MILLIS: AtomicU64 = AtomicU64::new(0);
 static SECONDS_COUNT: AtomicU64 = AtomicU64::new(0);
 static TOKENS_INPUT: AtomicU64 = AtomicU64::new(0);
@@ -23,6 +25,16 @@ pub fn record_run(profile: &str, mode: &'static str, status: &'static str, milli
     SECONDS_COUNT.fetch_add(1, Ordering::Relaxed);
     TOKENS_INPUT.fetch_add(u64::try_from(input_tokens).unwrap_or(0), Ordering::Relaxed);
     TOKENS_OUTPUT.fetch_add(u64::try_from(output_tokens).unwrap_or(0), Ordering::Relaxed);
+}
+
+/// One recovered background run put back to `pending` (T6). Not a run end: no `kubeclaw_agent_runs_total` line.
+pub fn record_resume(profile: &str) {
+    *RESUMES.lock().unwrap_or_else(|p| p.into_inner()).entry(profile.to_string()).or_insert(0) += 1;
+}
+
+/// `kubeclaw_agent_run_resumes_total` for one profile.
+pub fn resumes_total(profile: &str) -> u64 {
+    RESUMES.lock().unwrap_or_else(|p| p.into_inner()).get(profile).copied().unwrap_or(0)
 }
 
 /// `kubeclaw_agent_runs_total` for one label set.
@@ -75,6 +87,10 @@ pub fn render() -> String {
     out.push_str("# HELP kubeclaw_agent_tokens_total Tokens used by subagent runs, by direction.\n# TYPE kubeclaw_agent_tokens_total counter\n");
     out.push_str(&format!("kubeclaw_agent_tokens_total{{direction=\"input\"}} {}\n", TOKENS_INPUT.load(Ordering::Relaxed)));
     out.push_str(&format!("kubeclaw_agent_tokens_total{{direction=\"output\"}} {}\n", TOKENS_OUTPUT.load(Ordering::Relaxed)));
+    out.push_str("# HELP kubeclaw_agent_run_resumes_total Background subagent runs requeued after their owner stopped.\n# TYPE kubeclaw_agent_run_resumes_total counter\n");
+    for (profile, n) in RESUMES.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+        out.push_str(&format!("kubeclaw_agent_run_resumes_total{{profile=\"{}\"}} {n}\n", escape_label_value(profile)));
+    }
     out
 }
 
@@ -102,5 +118,15 @@ mod tests {
         let text = render();
         assert!(text.contains("profile=\"esc\\\\p\\\"q\\nr\""), "{text}");
         assert!(text.lines().all(|l| !l.is_empty()), "an unescaped newline would split a sample: {text}");
+    }
+
+    #[test]
+    fn a_resume_is_exposed_with_escaped_labels() {
+        record_resume("resume\\p\"q\nr");
+        record_resume("resume\\p\"q\nr");
+        assert_eq!(resumes_total("resume\\p\"q\nr"), 2);
+        let text = render();
+        assert!(text.contains("# TYPE kubeclaw_agent_run_resumes_total counter"), "{text}");
+        assert!(text.contains("kubeclaw_agent_run_resumes_total{profile=\"resume\\\\p\\\"q\\nr\"} 2"), "{text}");
     }
 }

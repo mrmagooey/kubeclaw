@@ -43,12 +43,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn render_contains_all_four_families_with_help_and_type() {
+    fn render_contains_all_five_families_with_help_and_type() {
         let text = render_all();
         for (name, kind) in [
             ("kubeclaw_agent_runs_total", "counter"),
             ("kubeclaw_agent_run_seconds", "summary"),
             ("kubeclaw_agent_tokens_total", "counter"),
+            ("kubeclaw_agent_run_resumes_total", "counter"),
             ("kubeclaw_turn_output_truncated_total", "counter"),
         ] {
             assert!(text.contains(&format!("# HELP {name} ")), "{name}: {text}");

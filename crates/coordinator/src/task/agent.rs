@@ -6,7 +6,7 @@
 //! watcher that re-reads the task row and the principal every `poll_interval` (P3), and completes the task through the ordinary
 //! `complete_task` path, so delivery, `on_task_complete`, groups and `join_tasks` are the existing ones.
 
-use super::background::{RunHandle, RunStopped, AGENT_ATTEMPT_TIMEOUT};
+use super::background::{RegisterRefused, RunHandle, RunStopped, AGENT_ATTEMPT_TIMEOUT};
 use crate::turn::agent::{effective_tools, finish_preview, profile_from_snapshot, result_block, run, run_metrics, AgentAdmission, RunOutcome, RunRowGuard};
 use crate::turn::tools::visible_tool_list_with_agent_models;
 use crate::turn::{TurnContext, TurnDeps, TurnKind};
@@ -140,10 +140,10 @@ pub async fn start_pending(deps: &Arc<TurnDeps>) -> anyhow::Result<usize> {
 /// a single attempt that failed: steps 2 and 3 make ONE attempt per row, no backoff, and stop for the pass after `RECOVERY_MAX_FAILURES` timeouts or errors, so a failing database cannot stall the pass for more than a few attempts while one row that keeps failing cannot starve the rows behind it), with `coordinator_restarted` for a recovered row and `RESULT_LOST_TEXT` otherwise. `AlreadyCompleted` and
 /// `NotRunning` are fine everywhere: the deadline sweeper remains the backstop.
 async fn recover_dead_runs(deps: &Arc<TurnDeps>) -> anyhow::Result<()> {
-    // Task 2 adds the config; 0 keeps cycle 5 behaviour (nothing is requeued).
-    const MAX_RESUMES: i32 = 0;
-    let agent_run::Recovered { requeued, failed: recovered } = agent_run::recover_expired(&deps.pool, RECOVERY_LIMIT, MAX_RESUMES).await?;
+    let agent_run::Recovered { requeued, failed: recovered } = agent_run::recover_expired(&deps.pool, RECOVERY_LIMIT, deps.background.agent_max_resumes()).await?;
+    // T6: a requeued row is not a run end (no `kubeclaw_agent_runs_total`) and its task is NOT completed; it goes back to the claim.
     for row in &requeued {
+        run_metrics::record_resume(&row.profile);
         tracing::warn!(run = %row.id, mode = %row.mode, resume_count = row.resume_count, "a subagent run whose owner stopped was re-queued");
     }
     for row in &recovered {
@@ -197,24 +197,37 @@ fn spawn_run(deps: &Arc<TurnDeps>, row: RunRow, claimed_at: tokio::time::Instant
         });
         return;
     };
-    let inflight = deps.background.register_agent(task_id);
+    // T14 belt: BOTH the task in-flight set and the run registry are checked before either is inserted into. Either taken means an older
+    // execution of this run is still alive in this process (a frozen process whose lease lapsed, recovered and re-claimed by this same
+    // instance). Nothing is written: ending the row here would fail the NEW claim; the row stays `running`, the heartbeat keeps renewing
+    // it, and the old execution is fenced by its next execution-conditional write. `start_pending` holds the pass gate, so no other
+    // spawn races this check.
+    if deps.background.is_agent_inflight(task_id) || deps.background.is_run_registered(row.id) {
+        tracing::error!(run = %row.id, task = %task_id.0, execution = row.execution, "a claimed subagent run was refused: an older execution of it is still alive in this process; nothing is written");
+        return;
+    }
+    let Some(inflight) = deps.background.register_agent(task_id) else {
+        tracing::error!(run = %row.id, task = %task_id.0, execution = row.execution, "a claimed subagent run was refused: its task is already in flight; nothing is written");
+        return;
+    };
     // L5: the stop handle and the lease clock of this run; registered here, before the spawn, so a heartbeat in between sees it. Refused
     // once the process is shutting down: the row stays `running` and owned, `shutdown_agents` releases its lease and the next process
     // recovers it.
-    let Some(stop) = deps.background.register_run(row.id, claimed_at) else {
-        tracing::warn!(run = %row.id, "a claimed subagent run was not started: the process is shutting down; its lease is released with the rest");
-        return;
+    let stop = match deps.background.try_register_run(row.id, claimed_at) {
+        Ok(stop) => stop,
+        Err(RegisterRefused::Stopping) => {
+            tracing::warn!(run = %row.id, "a claimed subagent run was not started: the process is shutting down; its lease is released with the rest");
+            return;
+        }
+        Err(RegisterRefused::Present) => {
+            tracing::error!(run = %row.id, task = %task_id.0, execution = row.execution, "a claimed subagent run was refused: an older execution of it is still registered; nothing is written");
+            return;
+        }
     };
     let deps = deps.clone();
     tokio::spawn(async move {
         let (run_id, profile) = (row.id, row.profile.clone());
-        let mut guard = RunRowGuard::new(&deps.pool, run_id, owner, &profile, "background");
-        let Some(inflight) = inflight else {
-            // Already in flight in this process (cannot happen: the claim moves a row once). Never leave the task running without a run.
-            tracing::error!(task = %task_id.0, run = %run_id, "a claimed subagent run was already in flight");
-            end_failed(&deps, run_id, owner, task_id, &profile, RUN_FAILED_TEXT, &mut guard).await;
-            return;
-        };
+        let mut guard = RunRowGuard::new(&deps.pool, run_id, owner, &profile, "background", row.execution);
         let ran = AssertUnwindSafe(execute(&deps, row, owner, task_id, &mut guard, stop)).catch_unwind().await;
         if let Err(panic) = ran {
             tracing::error!(task = %task_id.0, run = %run_id, panic = %crate::panic_message(&*panic), "PANIC in a background subagent run -- recovered; the run ends failed");
@@ -384,7 +397,7 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
             // inside its deadline, else `stopped_status`), and only if that wrote, complete the task. A fenced owner writes nothing.
             let ending = Ending { status: outcome.status, counts: &outcome.counts, preview: finish_preview(&outcome) };
             let millis = u64::try_from(guard.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let end = RunEnd { task_id, profile: &adm.profile.name, run_id: row.id, owner, ending: &ending, content: &content, is_error };
+            let end = RunEnd { task_id, profile: &adm.profile.name, run_id: row.id, owner, execution: row.execution, ending: &ending, content: &content, is_error };
             // Every attempt errored (`false`): the guard stays armed and its drop closes the row; the state-keyed sweep completes the task.
             complete_run(deps, &end).await.settle(guard, millis, outcome.counts.input_tokens, outcome.counts.output_tokens);
         }
@@ -501,6 +514,8 @@ struct RunEnd<'a> {
     profile: &'a str,
     run_id: Uuid,
     owner: Uuid,
+    /// T14: the execution of the claim this run is.
+    execution: i32,
     ending: &'a Ending<'a>,
     content: &'a Value,
     is_error: bool,
@@ -527,7 +542,7 @@ async fn complete_attempt(deps: &TurnDeps, end: &RunEnd<'_>) -> anyhow::Result<O
 }
 
 async fn attempt_in_tx(deps: &TurnDeps, end: &RunEnd<'_>) -> anyhow::Result<Option<RunStatus>> {
-    let RunEnd { task_id, profile, run_id, owner, ending, content, is_error } = *end;
+    let RunEnd { task_id, profile, run_id, owner, execution, ending, content, is_error } = *end;
     let mut tx = deps.pool.begin().await?;
     sqlx::query("SET LOCAL lock_timeout = '2s'").execute(&mut *tx).await?;
     sqlx::query("SET LOCAL statement_timeout = '5s'").execute(&mut *tx).await?;
@@ -545,7 +560,7 @@ async fn attempt_in_tx(deps: &TurnDeps, end: &RunEnd<'_>) -> anyhow::Result<Opti
         // An erased task: nothing can complete; the row ends like any ended task.
         None => (RunStatus::Cancelled, stopped_preview(RunStatus::Cancelled)),
     };
-    if !agent_run::finish(&mut tx, run_id, owner, 0, status, ending.counts, preview).await? {
+    if !agent_run::finish(&mut tx, run_id, owner, execution, status, ending.counts, preview).await? {
         return Ok(None); // fenced: the transaction is dropped, i.e. rolled back
     }
     if running {
@@ -610,7 +625,7 @@ async fn complete_task_once(deps: &TurnDeps, profile: &str, run_id: Uuid, conten
 async fn end_stopped(deps: &TurnDeps, run_id: Uuid, owner: Uuid, status: RunStatus, guard: &mut RunRowGuard) {
     let millis = u64::try_from(guard.elapsed().as_millis()).unwrap_or(u64::MAX);
     let spent = guard.current_counts();
-    if let Some(wrote) = crate::turn::agent::finish_with_retry(&deps.pool, run_id, owner, status, &spent, stopped_preview(status)).await {
+    if let Some(wrote) = crate::turn::agent::finish_with_retry(&deps.pool, run_id, owner, guard.execution(), status, &spent, stopped_preview(status)).await {
         guard.settle(wrote, status.as_str(), millis, spent.input_tokens, spent.output_tokens);
     }
 }
@@ -622,7 +637,7 @@ async fn end_failed(deps: &TurnDeps, run_id: Uuid, owner: Uuid, task_id: TaskId,
     let spent = guard.current_counts();
     let ending = Ending { status: RunStatus::Failed, counts: &spent, preview: text };
     let millis = u64::try_from(guard.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let end = RunEnd { task_id, profile, run_id, owner, ending: &ending, content: &content, is_error: true };
+    let end = RunEnd { task_id, profile, run_id, owner, execution: guard.execution(), ending: &ending, content: &content, is_error: true };
     if !complete_run(deps, &end).await.settle(guard, millis, spent.input_tokens, spent.output_tokens) {
         tracing::error!(task = %task_id.0, run = %run_id, "could not complete the task of a failed background subagent run");
     }
