@@ -1359,7 +1359,7 @@ pub fn agent_profile_errors(url_name: &str, body: &serde_json::Value, limits: &A
                     }
                     _ => errs.push((
                         "tools",
-                        "every tools item must be \"*\", a tool name, \"<capability>__<tool>\" or \"<capability>__*\": 1 to 128 characters of A-Z, a-z, 0-9, _ and -".to_string(),
+                        "every tools item must be \"*\", a tool name, \"<capability>__<tool>\", \"<capability>__*\" or \"kubeclaw/run_agent\": 1 to 128 characters of A-Z, a-z, 0-9, _ and -".to_string(),
                     )),
                 }
             }
@@ -1400,7 +1400,9 @@ pub fn agent_profile_errors(url_name: &str, body: &serde_json::Value, limits: &A
 /// `<cap>__<raw>` and the raw MCP name may be `[A-Za-z0-9_-]{1,64}`), optionally ending in `__*` after a non-empty prefix.
 fn agent_tool_item_ok(s: &str) -> bool {
     let name_chars = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-    s == "*" || (s.len() <= 128 && (name_chars(s) || s.strip_suffix("__*").is_some_and(name_chars)))
+    // Nested runs (spec N3): the one built-in a profile may name is `kubeclaw/run_agent`, the explicit opt-in to nesting;
+    // no other `kubeclaw/` name is accepted.
+    s == "*" || s == crate::turn::agent::RUN_AGENT_TOOL || (s.len() <= 128 && (name_chars(s) || s.strip_suffix("__*").is_some_and(name_chars)))
 }
 
 /// Spec 4.2: a profile `tools` item that matches no registered tool name and no capability prefix. `"*"` always matches.
@@ -4067,6 +4069,14 @@ mod agent_profile_tests {
         let w = agent_profile_tool_warnings(&tools, &["t".to_string()], &["c".to_string()]);
         assert_eq!(w.len(), 3, "{w:?}");
         assert!(w[0].contains("\"zz\"") && w[1].contains("\"d__*\"") && w[2].contains("\"d__y\""), "{w:?}");
+    }
+
+    #[test]
+    fn the_run_agent_opt_in_is_the_only_accepted_built_in() {
+        assert!(agent_tool_item_ok("kubeclaw/run_agent"));
+        for bad in ["kubeclaw/start_agent", "kubeclaw/run_agent2", "kubeclaw/", "other/run_agent", "a/b"] {
+            assert!(!agent_tool_item_ok(bad), "{bad}");
+        }
     }
 
     #[test]
