@@ -758,6 +758,8 @@ async fn parent_cancel_drops_the_run_and_marks_it_cancelled() {
     assert_eq!(w.jobs.received().len(), 1, "positive control: the run really was inside its tool call");
     let run = the_run(&w.pool).await.id;
     eventually("the dropped run's row is cancelled", || async { status_of(&w.pool, run).await == "cancelled" }).await;
+    // The metric is recorded after the row flips: poll for it, then the delta must be exactly one.
+    eventually("the drop path counted the run as cancelled", || async { run_metrics::runs_total("probe_drop", "foreground", "cancelled") >= before + 1 }).await;
     assert_eq!(run_metrics::runs_total("probe_drop", "foreground", "cancelled"), before + 1, "the drop path counted the run once, as cancelled");
 }
 

@@ -13,7 +13,7 @@ use kubeclaw_coordinator::config::BackgroundConfig;
 use kubeclaw_coordinator::jobs::{FakeJobRunner, JobResult};
 use kubeclaw_coordinator::llm::{CompletionRequest, CompletionStream, FakeLlm, LlmProvider, StreamEvent};
 use kubeclaw_coordinator::task::agent_pass;
-use kubeclaw_coordinator::turn::agent::{run_metrics, FINAL_REPORT_LINE, SYSTEM_PREFIX};
+use kubeclaw_coordinator::turn::agent::{run_metrics, set_summary_timeout_for_test, FINAL_REPORT_LINE, SYSTEM_PREFIX};
 use kubeclaw_coordinator::turn::context::{frame_summary, SUMMARIZE_INSTRUCTION, SUMMARIZE_TAG, SUMMARY_MAX_TOKENS};
 use kubeclaw_coordinator::turn::{run_turn, TurnDeps};
 use kubeclaw_coordinator::FakeCapability;
@@ -169,8 +169,12 @@ struct W {
 }
 
 fn instance(pool: &PgPool, router: Arc<Router>) -> Arc<TurnDeps> {
+    instance_with(pool, router, HashMap::from([("a".to_string(), job_ok("A-RESULT"))]))
+}
+
+fn instance_with(pool: &PgPool, router: Arc<Router>, jobs: HashMap<String, JobResult>) -> Arc<TurnDeps> {
     let mut deps = rich_deps(pool.clone(), router, Arc::new(FakeCapability::new(vec![], Default::default())), Arc::new(RecordingSink::default()));
-    deps.jobs = Arc::new(FakeJobRunner::new(HashMap::from([("a".to_string(), job_ok("A-RESULT"))])));
+    deps.jobs = Arc::new(FakeJobRunner::new(jobs));
     deps.background = Arc::new(kubeclaw_coordinator::task::background::BackgroundJobs::new(BackgroundConfig {
         poll_interval: POLL,
         agent_run_lease: Duration::from_secs(60),
@@ -182,16 +186,22 @@ fn instance(pool: &PgPool, router: Arc<Router>) -> Arc<TurnDeps> {
 
 /// The world after the parent's turn: a foreground run has run to its end; a background run is `pending` (not claimed yet).
 async fn world_unclaimed(background: bool, runs: Vec<Turn>, sums: Vec<Turn>) -> W {
+    world_with(background, runs, sums, HashMap::from([("a".to_string(), job_ok("A-RESULT"))])).await
+}
+
+async fn world_with(background: bool, runs: Vec<Turn>, sums: Vec<Turn>, jobs: HashMap<String, JobResult>) -> W {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let principal = insert_user(&pool, "ann").await;
     insert_channel(&pool, CHAN).await;
-    insert_tool(&pool, "a").await;
-    grant_both(&pool, &principal, CHAN, "tool:a").await;
+    for name in jobs.keys() {
+        insert_tool(&pool, name).await;
+        grant_both(&pool, &principal, CHAN, &format!("tool:{name}")).await;
+    }
     grant_both(&pool, &principal, CHAN, &format!("tool:{}", if background { START } else { RUN })).await;
     grant_both(&pool, &principal, CHAN, "agent:general").await;
     let parent = vec![parent_events(if background { START } else { RUN }), parent_text("started"), parent_text("noted")];
     let router = Router::new(parent, runs, sums);
-    let deps = instance(&pool, router.clone());
+    let deps = instance_with(&pool, router.clone(), jobs);
     let w = W { pool, _g: g, deps, router, principal, background };
     if !background {
         return w;
@@ -345,11 +355,17 @@ fn report_turn() -> Turn {
     text("REPORT")
 }
 
-fn assert_report_call(w: &W, status: &str) {
+async fn assert_report_call(w: &W, status: &str) {
     let runs = w.router.runs();
     let last = runs.last().unwrap();
     assert!(last.tools.is_empty() && last.messages.last().unwrap().content == json!(FINAL_REPORT_LINE), "the last run call is the tool-less report");
-    let _ = status;
+    let r = row(&w.pool).await;
+    assert_eq!(r.status, status, "{r:?}");
+    // The summariser is not an iteration, and neither is the report: model_calls counts every call, iterations only the run's own steps.
+    let sums = i32::try_from(w.router.sums().len()).unwrap();
+    assert!(r.model_calls <= i32::try_from(runs.len()).unwrap() + sums, "{r:?}");
+    // The report replaces the iteration that hit the trigger; the summariser call is never one.
+    assert_eq!(r.iterations, i32::try_from(runs.len()).unwrap(), "the summariser stays out of iterations: {r:?}");
 }
 
 #[tokio::test]
@@ -362,7 +378,7 @@ async fn compaction_falls_back_to_the_report_when_the_cap_is_reached() {
     idle(&w).await;
     assert_eq!(row(&w.pool).await.status, "context_exhausted");
     assert!(w.router.sums().is_empty(), "no summariser call at the cap");
-    assert_report_call(&w, "context_exhausted");
+    assert_report_call(&w, "context_exhausted").await;
     assert_eq!(compactions(&w), before);
 }
 
@@ -375,7 +391,7 @@ async fn compaction_falls_back_to_the_report_when_the_summariser_fails() {
         go(&w).await;
         assert_eq!(row(&w.pool).await.status, "context_exhausted");
         assert_eq!(w.router.sums().len(), 1, "the summariser was tried once");
-        assert_report_call(&w, "context_exhausted");
+        assert_report_call(&w, "context_exhausted").await;
         assert_eq!(compactions(&w), before, "a failed compaction counts nothing");
     }
 }
@@ -388,7 +404,7 @@ async fn compaction_falls_back_to_the_report_when_there_is_no_safe_cut() {
     go(&w).await;
     assert_eq!(row(&w.pool).await.status, "context_exhausted");
     assert!(w.router.sums().is_empty(), "nothing to fold: no summariser call");
-    assert_report_call(&w, "context_exhausted");
+    assert_report_call(&w, "context_exhausted").await;
 }
 
 #[tokio::test]
@@ -459,4 +475,213 @@ async fn resume_after_a_compaction_that_folded_every_stored_row() {
     gate.notify_one();
     tokio::time::timeout(WAIT, b.background.wait_agents_idle()).await.expect("B drains");
     assert_eq!(row(&w.pool).await.status, "completed");
+}
+
+// ------------------------------------------------------------------------------------------------ review fixes
+
+fn truncated(t: &str) -> Turn {
+    Turn::Events(vec![StreamEvent::TextDelta(t.to_string()), StreamEvent::End { stop_reason: "max_tokens".into() }])
+}
+
+#[tokio::test]
+async fn a_truncated_summary_falls_back_to_the_report() {
+    let _s = SERIAL.lock().await;
+    let w = world_unclaimed(false, vec![call("r1", None), call("r2", OVER), report_turn()], vec![truncated("SUMMARY-CUT-OFF")]).await;
+    let before = compactions(&w);
+    go(&w).await;
+    assert_eq!(w.router.sums().len(), 1);
+    assert_report_call(&w, "context_exhausted").await;
+    assert_eq!(compactions(&w), before, "a cut-off summary is never used");
+    let last = w.router.runs().pop().unwrap();
+    assert!(!serde_json::to_string(&last.messages).unwrap().contains("SUMMARY-CUT-OFF"));
+}
+
+struct SummaryTimeout;
+impl SummaryTimeout {
+    fn set(d: Duration) -> Self {
+        set_summary_timeout_for_test(Some(d));
+        SummaryTimeout
+    }
+}
+impl Drop for SummaryTimeout {
+    fn drop(&mut self) {
+        set_summary_timeout_for_test(None);
+    }
+}
+
+#[tokio::test]
+async fn a_hung_summariser_falls_back_to_the_report_not_a_timeout() {
+    let _s = SERIAL.lock().await;
+    let _t = SummaryTimeout::set(Duration::from_millis(300));
+    // The summariser's reply is never released.
+    let hung = Turn::Gated(Arc::new(tokio::sync::Notify::new()), vec![StreamEvent::TextDelta("LATE".into()), StreamEvent::End { stop_reason: "end_turn".into() }]);
+    let w = world_unclaimed(true, vec![call("r1", None), call("r2", OVER), report_turn()], vec![hung]).await;
+    let before = compactions(&w);
+    go(&w).await;
+    idle(&w).await;
+    assert_eq!(w.router.sums().len(), 1, "the summariser was tried once");
+    assert_report_call(&w, "context_exhausted").await;
+    assert_eq!(compactions(&w), before);
+}
+
+/// A tool call whose reply carries `chars` characters of text first: an assistant row that is large, but not measured.
+fn big_call(id: &str, chars: usize) -> Turn {
+    Turn::Events(vec![
+        StreamEvent::TextDelta("w".repeat(chars)),
+        StreamEvent::ToolCall { id: id.into(), name: "a".into(), arguments: json!({}) },
+        StreamEvent::End { stop_reason: "tool_use".into() },
+    ])
+}
+
+#[tokio::test]
+async fn a_summary_that_does_not_shrink_the_prompt_ends_with_the_report_after_one_call() {
+    let _s = SERIAL.lock().await;
+    // r1 is tiny, r2 ~100k tokens, r3 ~55k: crossing the trigger folds only r1 (the W/4 tail rule and the front cap), and the summary
+    // (capped at W/8 = 25k tokens) is larger than what it replaced. Without the progress check the second fold (r2) would succeed.
+    let huge = "word ".repeat(300_000);
+    let w = world_unclaimed(
+        false,
+        vec![call("r1", None), big_call("r2", 400_000), big_call("r3", 220_000), report_turn()],
+        vec![text(&huge), text("NEVER-1"), text("NEVER-2")],
+    )
+    .await;
+    let before = compactions(&w);
+    go(&w).await;
+    assert_eq!(w.router.sums().len(), 1, "one summariser call, not three");
+    assert_eq!(compactions(&w) - before, 1);
+    let r = row(&w.pool).await;
+    assert_eq!(r.status, "context_exhausted", "{r:?}");
+}
+
+#[tokio::test]
+async fn two_compactions_in_one_run_fold_the_first_summary() {
+    let _s = SERIAL.lock().await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let w = world_unclaimed(
+        true,
+        vec![
+            call("r1", None),
+            call("r2", OVER),
+            call("r3", OVER),
+            Turn::Gated(gate.clone(), vec![StreamEvent::TextDelta("DONE".into()), StreamEvent::End { stop_reason: "end_turn".into() }]),
+        ],
+        vec![text("SUMMARY-ONE"), text("SUMMARY-TWO")],
+    )
+    .await;
+    let before = compactions(&w);
+    go(&w).await;
+    w.router.wait_runs(4).await;
+    let sums = w.router.sums();
+    assert_eq!(sums.len(), 2);
+    assert_eq!(sums[1].messages[0].content, framed("SUMMARY-ONE"), "the second fold takes the first summary as its first input");
+    assert_eq!(shape(&sums[1]), ["User:text", "Assistant:tool_use:r2", "Tool:tool_result:r2", "User:text"]);
+    let runs = w.router.runs();
+    assert_eq!(shape(&runs[3]), ["User:text", "User:text", "Assistant:tool_use:r3", "Tool:tool_result:r3"]);
+    assert_eq!(runs[3].messages[0].content, json!("go"));
+    assert_eq!(runs[3].messages[1].content, framed("SUMMARY-TWO"));
+    assert!(!serde_json::to_string(&runs[3].messages).unwrap().contains("SUMMARY-ONE"));
+    let r = row(&w.pool).await;
+    assert_eq!((r.compactions, r.through, r.summary.as_deref()), (2, Some(4), Some("SUMMARY-TWO")), "{r:?}");
+    assert_eq!(stored(&w.pool).await.iter().map(|r| r.0).collect::<Vec<_>>(), [5, 6]);
+    assert_eq!(compactions(&w) - before, 2);
+    gate.notify_one();
+    idle(&w).await;
+    assert_eq!(row(&w.pool).await.status, "completed");
+}
+
+#[tokio::test]
+async fn a_failed_compaction_write_compacts_memory_and_stores_nothing() {
+    let _s = SERIAL.lock().await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let w = world_unclaimed(
+        true,
+        vec![
+            call("r1", None),
+            call("r2", OVER),
+            call("r3", None),
+            Turn::Gated(gate.clone(), vec![StreamEvent::TextDelta("DONE".into()), StreamEvent::End { stop_reason: "end_turn".into() }]),
+        ],
+        vec![text("SUMMARY-ONE")],
+    )
+    .await;
+    sqlx::query("CREATE FUNCTION refuse_summary() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected compaction fault'; END $$").execute(&w.pool).await.unwrap();
+    sqlx::query("CREATE TRIGGER refuse_summary BEFORE UPDATE ON agent_run FOR EACH ROW WHEN (NEW.transcript_summary IS NOT NULL) EXECUTE FUNCTION refuse_summary()")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let before = compactions(&w);
+    go(&w).await;
+    w.router.wait_runs(4).await;
+    // Memory compacted: the request after the failed write is the compacted shape and the run goes on.
+    let runs = w.router.runs();
+    assert_eq!(runs[2].messages[1].content, framed("SUMMARY-ONE"));
+    assert_eq!(compactions(&w) - before, 1);
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let resumable: bool = sqlx::query_scalar("SELECT resumable FROM agent_run").fetch_one(&w.pool).await.unwrap();
+        if !resumable {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the row was never marked not resumable");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let r = row(&w.pool).await;
+    assert_eq!((r.compactions, r.through, r.summary.as_deref()), (0, None, None), "{r:?}");
+    assert_eq!(stored(&w.pool).await.iter().map(|r| r.0).collect::<Vec<_>>(), [1, 2, 3, 4], "the stored rows are not folded");
+    gate.notify_one();
+    idle(&w).await;
+    assert_eq!(row(&w.pool).await.status, "completed");
+}
+
+#[tokio::test]
+async fn the_cap_is_seeded_across_a_resume() {
+    let _s = SERIAL.lock().await;
+    let w = world_unclaimed(true, vec![call("r1", None), Turn::Gated(Arc::new(tokio::sync::Notify::new()), vec![])], vec![]).await;
+    go(&w).await;
+    w.router.wait_runs(2).await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while stored(&w.pool).await.len() < 2 {
+        assert!(tokio::time::Instant::now() < deadline, "the step was never stored");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Earlier executions already compacted three times.
+    sqlx::query("UPDATE agent_run SET compactions = 3").execute(&w.pool).await.unwrap();
+    w.deps.background.pause_heartbeat(true);
+    w.deps.background.disable_self_stop(true);
+    sqlx::query("UPDATE agent_run SET lease_until = now() - interval '1 second' WHERE status = 'running'").execute(&w.pool).await.unwrap();
+    let router_b = Router::new(vec![parent_text("peer")], vec![call("r2", OVER), report_turn()], vec![text("NEVER")]);
+    let b = instance(&w.pool, router_b.clone());
+    tokio::time::timeout(WAIT, agent_pass(&b)).await.expect("the agent pass");
+    tokio::time::timeout(WAIT, b.background.wait_agents_idle()).await.expect("B drains");
+    assert!(router_b.sums().is_empty(), "the resumed run is at the cap: no summariser call");
+    let last = router_b.runs().pop().unwrap();
+    assert!(last.tools.is_empty() && last.messages.last().unwrap().content == json!(FINAL_REPORT_LINE), "the report call");
+    assert_eq!(row(&w.pool).await.status, "context_exhausted");
+}
+
+#[tokio::test]
+async fn an_image_of_a_folded_row_is_not_resent() {
+    use base64::Engine;
+    let _s = SERIAL.lock().await;
+    let png = |seed: u8| {
+        let mut v = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        v.resize(24, seed);
+        base64::engine::general_purpose::STANDARD.encode(v)
+    };
+    let (img_a, img_b) = (png(1), png(2));
+    let result = |data: &str| JobResult::Ok(json!({"content": [{"type": "text", "text": "pic"}, {"type": "image", "data": data, "mimeType": "image/png"}], "isError": false}));
+    let jobs = HashMap::from([("a".to_string(), result(&img_a)), ("b".to_string(), result(&img_b))]);
+    let call_b = Turn::Events(vec![
+        StreamEvent::ToolCall { id: "r2".into(), name: "b".into(), arguments: json!({}) },
+        StreamEvent::Usage { input_tokens: 146_000, output_tokens: Some(5) },
+        StreamEvent::End { stop_reason: "tool_use".into() },
+    ]);
+    let w = world_with(false, vec![call("r1", None), call_b, text("DONE")], vec![text("SUMMARY-ONE")], jobs).await;
+    go(&w).await;
+    let json_of = |r: &CompletionRequest| serde_json::to_string(&r.messages).unwrap();
+    let runs = w.router.runs();
+    assert!(json_of(&runs[1]).contains(&img_a), "positive control: the image reaches the model while its row is live");
+    assert!(json_of(&runs[2]).contains(&img_b), "the tail's image stays");
+    assert!(!json_of(&runs[2]).contains(&img_a), "the folded row's image is gone from the next request");
+    assert!(!json_of(&w.router.sums()[0]).contains(&img_a), "the summariser gets a placeholder, not the bytes");
 }

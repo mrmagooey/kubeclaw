@@ -22,6 +22,24 @@ use uuid::Uuid;
 
 /// T8: the most compactions one run performs, counted across resumes (stored on the row); beyond it the run ends with the report.
 pub const MAX_RUN_COMPACTIONS: i32 = 3;
+/// T8: the longest one summariser call may take; it is also bounded by the run's remaining time. A call that outlasts it is a failed
+/// summariser: the run falls back to the report instead of timing out.
+pub const RUN_SUMMARY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+static SUMMARY_TIMEOUT_MILLIS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Test seam: a shorter summariser timeout (`None` restores `RUN_SUMMARY_TIMEOUT`). Process-global.
+#[doc(hidden)]
+pub fn set_summary_timeout_for_test(timeout: Option<std::time::Duration>) {
+    let millis = timeout.map_or(0, |t| u64::try_from(t.as_millis()).unwrap_or(u64::MAX).max(1));
+    SUMMARY_TIMEOUT_MILLIS.store(millis, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn summary_timeout() -> std::time::Duration {
+    match SUMMARY_TIMEOUT_MILLIS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => RUN_SUMMARY_TIMEOUT,
+        ms => std::time::Duration::from_millis(ms),
+    }
+}
 /// The first line of every run's system prompt (Q15). The fake-llm of the e2e suite keys on it.
 pub const SYSTEM_PREFIX: &str = "kubeclaw-subagent-v1";
 /// The user line of the one tool-less call that ends a run by context or iteration limit (Q10).
@@ -299,7 +317,7 @@ async fn run_inner(
     let guard_authz = hooks::GuardAuthz::default();
     let mut rich = rich::TurnRichState::default();
     let images_enabled = deps.llm.supports_images();
-    let ended = tokio::time::timeout_at(deadline, drive(deps, inner, &visible, adm, &trail, &approvals, &guard_authz, &mut rich, &mut state, shared, images_enabled, bg)).await;
+    let ended = tokio::time::timeout_at(deadline, drive(deps, inner, &visible, adm, &trail, &approvals, &guard_authz, &mut rich, &mut state, shared, images_enabled, bg, deadline)).await;
     let (status, text) = match ended {
         Ok(done) => done,
         Err(_elapsed) => (RunStatus::TimedOut, state.last_text.clone()),
@@ -492,6 +510,7 @@ async fn drive(
     shared: &SharedCounts,
     images_enabled: bool,
     bg: Option<&mut Background>,
+    deadline: tokio::time::Instant,
 ) -> (RunStatus, String) {
     let system = format!("{CORE_PROMPT}\n\n{}", adm.profile.system_prompt);
     let model = adm.profile.model.clone().unwrap_or_else(|| deps.model.clone());
@@ -557,10 +576,11 @@ async fn drive(
         let (mut rendered, mut estimate) = prompt_and_estimate(state, rich, window, &tool_defs, &system);
         // T8: at the trigger the run compacts (at most MAX_RUN_COMPACTIONS), re-estimating after each; anything that cannot is today's report.
         while estimate >= limit {
+            let previous = estimate;
             if state.compactions >= MAX_RUN_COMPACTIONS {
                 return end_with_report(deps, state, rich, trail, shared, &model, &system, max_out, window, RunStatus::ContextExhausted).await;
             }
-            match compact_run(deps, adm, state, trail, shared, &model, window, mode).await {
+            match compact_run(deps, adm, state, trail, shared, &model, window, mode, deadline).await {
                 Compaction::Done => {}
                 Compaction::Unavailable => {
                     return end_with_report(deps, state, rich, trail, shared, &model, &system, max_out, window, RunStatus::ContextExhausted).await;
@@ -568,6 +588,10 @@ async fn drive(
                 Compaction::Fenced => return fenced_end(state),
             }
             (rendered, estimate) = prompt_and_estimate(state, rich, window, &tool_defs, &system);
+            // No progress (a summary as large as what it replaced): compacting again would only burn summariser calls up to the cap.
+            if estimate >= limit && estimate >= previous {
+                return end_with_report(deps, state, rich, trail, shared, &model, &system, max_out, window, RunStatus::ContextExhausted).await;
+            }
         }
         let req = CompletionRequest { model: model.clone(), system: Some(system.clone()), messages: rendered, tools: tool_defs.clone(), max_tokens: max_out };
         let collected = collect(deps, req, visible, trail).await;
@@ -672,7 +696,7 @@ enum Compaction {
 /// (an error turns persistence off, T5; fenced stops the run); otherwise the compaction is in memory only. Images of folded rows go with
 /// the rows (they are spliced by row), and their budget is not refunded.
 #[allow(clippy::too_many_arguments)]
-async fn compact_run(deps: &TurnDeps, adm: &AgentAdmission, state: &mut RunState, trail: &TurnTrail, shared: &SharedCounts, model: &str, window: u32, mode: &'static str) -> Compaction {
+async fn compact_run(deps: &TurnDeps, adm: &AgentAdmission, state: &mut RunState, trail: &TurnTrail, shared: &SharedCounts, model: &str, window: u32, mode: &'static str, deadline: tokio::time::Instant) -> Compaction {
     let first = if state.has_summary { 2 } else { 1 };
     let len = state.ctxw.messages.len();
     state.seq.resize(len, None);
@@ -694,19 +718,31 @@ async fn compact_run(deps: &TurnDeps, adm: &AgentAdmission, state: &mut RunState
     messages.extend(rendered[..cut].iter().cloned());
     messages.push(Message { role: Role::User, content: json!(context::SUMMARIZE_INSTRUCTION) });
     let req = CompletionRequest { model: model.to_string(), system: Some(context::SUMMARIZE_SYSTEM_PROMPT.to_string()), messages, tools: vec![], max_tokens: context::SUMMARY_MAX_TOKENS };
-    let collected = collect(deps, req, &[], trail).await;
+    // Its own bound: a hung summariser must not eat the run's whole deadline (the report call still runs under it).
+    let budget = deadline.saturating_duration_since(tokio::time::Instant::now()).min(summary_timeout());
+    let collected = tokio::time::timeout(budget, collect(deps, req, &[], trail)).await;
     publish(shared, state, trail);
     let text = match collected {
-        Ok(c) if !c.text.trim().is_empty() => c.text,
-        Ok(_) => {
+        Err(_elapsed) => {
+            tracing::warn!(run = %adm.run_id, "a subagent run's summariser timed out; falling back to the report");
+            return Compaction::Unavailable;
+        }
+        Ok(Ok(c)) if is_output_truncation(c.stop_reason.as_deref()) => {
+            tracing::warn!(run = %adm.run_id, "a subagent run's summary was cut off at the output limit; falling back to the report");
+            return Compaction::Unavailable;
+        }
+        Ok(Ok(c)) if !c.text.trim().is_empty() => c.text,
+        Ok(Ok(_)) => {
             tracing::warn!(run = %adm.run_id, "a subagent run's summariser returned no text; falling back to the report");
             return Compaction::Unavailable;
         }
-        Err(error) => {
+        Ok(Err(error)) => {
             tracing::warn!(?error, run = %adm.run_id, "a subagent run's summariser call failed; falling back to the report");
             return Compaction::Unavailable;
         }
     };
+    // `through` is None when no folded row has a seq while persistence is on (rows never stored, e.g. after a persistence error turned
+    // it off): then nothing is written. Memory compacts and nothing is stored; a resume reloads the full stored rows.
     let through = state.seq[first..first + cut].iter().rev().find_map(|s| *s);
     let content = context::frame_summary(&text, &[]).content;
     let transcript = Transcript::Memory(&state.next_id);
@@ -738,6 +774,7 @@ async fn compact_run(deps: &TurnDeps, adm: &AgentAdmission, state: &mut RunState
     state.seq.drain(1..first + cut);
     state.ctxw.messages.insert(1, StoredMessage { id, role: StoreRole::User, content, prompt_tokens: None });
     state.seq.insert(1, None);
+    debug_assert_eq!(state.ctxw.messages.len(), state.seq.len());
     // Every provider-measured prompt size described a prompt that no longer exists.
     for m in state.ctxw.messages.iter_mut() {
         m.prompt_tokens = None;
