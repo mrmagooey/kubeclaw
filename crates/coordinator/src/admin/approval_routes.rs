@@ -136,7 +136,7 @@ pub async fn deny_approval_route(
     // P8: a parked request is denied in the store (deny only; an operator never approves). The digest is the stored one: an operator deny
     // is by id, not bound to arguments the operator is never shown.
     let result = match decided {
-        Err(crate::turn::approval::DecideError::NotFound) => match parked_deny(&state, id).await {
+        Err(crate::turn::approval::DecideError::NotFound) => match parked_deny(&state, id, principal).await {
             Ok(Some(view)) => Ok((StatusCode::OK, view)),
             Ok(None) => await_decision(&state, id, None, decided, acked).await,
             Err(e) => Err(e),
@@ -159,11 +159,11 @@ pub async fn deny_approval_route(
 }
 
 /// Denies the parked request `id` as an operator; `Ok(None)` when there is none to deny.
-async fn parked_deny(state: &AdminState, id: Uuid) -> Result<Option<ApprovalView>, AdminError> {
+async fn parked_deny(state: &AdminState, id: Uuid, operator: PrincipalId) -> Result<Option<ApprovalView>, AdminError> {
     let Some(row) = approval_request::get(&state.pool, id).await.map_err(internal)? else {
         return Ok(None);
     };
-    decide_parked_route(state, id, Decision::Deny, Decider::Operator, &row.arguments_sha256, "admin").await
+    decide_parked_route(state, id, Decision::Deny, Decider::Operator, &row.arguments_sha256, Surface::Admin(operator)).await
 }
 
 /// The deny response object; a failed username lookup leaves `user` null instead of failing a decided approval.

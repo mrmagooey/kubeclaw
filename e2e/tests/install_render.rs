@@ -1631,8 +1631,8 @@ fn docs_project_state_records_conversation_deletion_and_accepted_risks_264_to_27
         );
     }
     assert!(
-        !doc.lines().any(|l| l.starts_with("332. **")),
-        "unexpected risk 332: update this test when a risk is added deliberately (272-280 are pinned in docs_issues_51_90.rs, 281-287 in docs_deferred_adapter_issues.rs, 288-290 in crates/coordinator/tests/docs_device_identity.rs, 291-331 in docs_subagents.rs)"
+        !doc.lines().any(|l| l.starts_with("333. **")),
+        "unexpected risk 333: update this test when a risk is added deliberately (272-280 are pinned in docs_issues_51_90.rs, 281-287 in docs_deferred_adapter_issues.rs, 288-290 in crates/coordinator/tests/docs_device_identity.rs, 291-332 in docs_subagents.rs)"
     );
 }
 

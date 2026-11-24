@@ -175,8 +175,10 @@ pub(crate) async fn decide_parked_route(
     decision: Decision,
     decider: Decider,
     digest: &str,
-    resolution: &str,
+    surface: Surface,
 ) -> Result<Option<ApprovalView>, AdminError> {
+    // The audit `via` is the main path's (`Surface::via`: `api`, or `admin:<operator uuid>`); the channel instance is only for a channel.
+    let (via, resolution) = (surface.via(""), surface.resolution().as_str());
     let (parked_decision, outcome) = match decision {
         Decision::Approve => (ParkedDecision::Approve, "approved"),
         Decision::Deny => (ParkedDecision::Deny, "denied"),
@@ -185,7 +187,7 @@ pub(crate) async fn decide_parked_route(
     let Some(prior) = approval_request::get(&state.pool, id).await.map_err(internal)? else {
         return Ok(None);
     };
-    match approval_request::decide_parked(&state.pool, id, parked_decision, decider, digest, resolution).await.map_err(internal)? {
+    match approval_request::decide_parked(&state.pool, id, parked_decision, decider, digest, resolution, &via).await.map_err(internal)? {
         DecideOutcome::Decided { .. } => {
             let mut fallback = ApprovalView::from(&prior);
             fallback.state = if outcome == "approved" { ApprovalState::Approved } else { ApprovalState::Denied };
@@ -420,7 +422,7 @@ async fn decision_route(
     );
     // P8: the registry did not know the id; a parked request is decided in the store instead (200, 404 or 409 from that transaction).
     if matches!(decided, Err(DecideError::NotFound)) {
-        if let Some(view) = decide_parked_route(&state, id, decision, Decider::Owner(principal.0), &body.arguments_sha256, "api").await? {
+        if let Some(view) = decide_parked_route(&state, id, decision, Decider::Owner(principal.0), &body.arguments_sha256, Surface::Api).await? {
             return Ok((StatusCode::OK, Json(to_json(&view))).into_response());
         }
     }

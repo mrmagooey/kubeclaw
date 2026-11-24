@@ -1430,6 +1430,10 @@ async fn erase_core(
     .fetch_all(&mut *tx)
     .await
     .context("erase: cancel parked approvals")?;
+    let cancelled_ids: Vec<uuid::Uuid> = cancelled_approvals.iter().map(|(id, _, _)| *id).collect();
+    crate::approval_request::audit_system_resolution(&mut tx, &cancelled_ids, "cancelled")
+        .await
+        .context("erase: audit cancelled parked approvals")?;
 
     // The conversation: cascades message (-> message_attachment) and conversation_summary; the trigger cancels running
     // tasks; task.conversation_id becomes NULL.

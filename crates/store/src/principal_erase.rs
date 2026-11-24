@@ -139,6 +139,8 @@ pub async fn erase_principal_rows(
     .bind(&run_ids)
     .fetch_all(&mut *tx)
     .await?;
+    let cancelled_ids: Vec<uuid::Uuid> = c.cancelled_approvals.iter().map(|(id, _, _)| *id).collect();
+    crate::approval_request::audit_system_resolution(&mut tx, &cancelled_ids, "cancelled").await.map_err(PrincipalEraseError::Db)?;
     // docs/specs/2026-11-21-v2-subagents.md 4.7: the principal's subagent runs hold their task text and result preview.
     c.agent_runs_removed = sqlx::query("DELETE FROM agent_run WHERE principal = $1")
         .bind(user)

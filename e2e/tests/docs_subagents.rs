@@ -167,7 +167,7 @@ fn changelog_state_gaps_and_spec() {
     assert!(!changelog.contains("subagents are not wired yet"), "stale 'not wired' text");
     assert_mentions("scenario-gaps.md", &read_norm("docs/scenario-gaps.md"), &["Supported (`kubeclaw/run_agent`, `kubeclaw/start_agent`)"]);
     let state = read_norm("docs/PROJECT-STATE.md");
-    for n in 291..=331 {
+    for n in 291..=332 {
         assert!(state.contains(&format!("{n}. **")), "PROJECT-STATE risk {n}");
     }
     assert_mentions(
@@ -197,6 +197,7 @@ fn changelog_state_gaps_and_spec() {
             "329. **A grant revoked during a park refuses the call at resume.**",
             "330. **The per-turn mutex serializes approvals within a turn.**",
             "331. **SSE for parked requests is process-local (D7).**",
+            "332. **Files and links produced before a park are not delivered.**",
         ],
     );
     assert_mentions(

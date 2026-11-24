@@ -11,6 +11,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 const LEASE: std::time::Duration = std::time::Duration::from_secs(60);
+const OP_VIA: &str = "admin:00000000-0000-0000-0000-0000000000a1";
 const DIGEST: &str = "abababababababababababababababababababababababababababababababab";
 
 struct World {
@@ -227,12 +228,12 @@ async fn decide(
     who: Decider,
     digest: &str,
 ) -> DecideOutcome {
-    let res = if matches!(who, Decider::Owner(_)) {
-        "api"
+    let (res, via) = if matches!(who, Decider::Owner(_)) {
+        ("api", "api")
     } else {
-        "admin"
+        ("admin", OP_VIA)
     };
-    ar::decide_parked(&w.pool, a, d, who, digest, res)
+    ar::decide_parked(&w.pool, a, d, who, digest, res, via)
         .await
         .unwrap()
 }
@@ -866,6 +867,7 @@ async fn decide_and_task_end_race_for_a_held_run_lock_without_deadlock() {
                 Decider::Owner(user),
                 DIGEST,
                 "api",
+                "api",
             )
             .await
             .unwrap()
@@ -893,7 +895,8 @@ async fn decide_and_task_end_race_for_a_held_run_lock_without_deadlock() {
             other => {
                 assert_eq!(other, DecideOutcome::NotFound);
                 assert_eq!(st, "cancelled");
-                assert_eq!(audits(&w).await, 0, "the loser's audit row rolled back");
+                assert_eq!(audits(&w).await, 1, "the loser's audit row rolled back; the task end's own `cancelled` row is the only one");
+                assert_eq!(audit_rows(&w).await[0].3, "cancelled");
             }
         }
         assert_eq!(parked_call_of(&w, run).await, None);
@@ -917,6 +920,7 @@ async fn decide_and_expiry_race_for_a_held_run_lock_have_exactly_one_winner() {
                 ParkedDecision::Approve,
                 Decider::Owner(user),
                 DIGEST,
+                "api",
                 "api",
             )
             .await
@@ -945,7 +949,8 @@ async fn decide_and_expiry_race_for_a_held_run_lock_have_exactly_one_winner() {
             ("expired".into(), Some("timeout".into()))
         );
         assert_eq!(status(&w, run).await, "pending");
-        assert_eq!(audits(&w).await, 0);
+        assert_eq!(audits(&w).await, 1, "the loser's audit row rolled back; the expiry's own row is the only one");
+        assert_eq!(audit_rows(&w).await[0].3, "expired");
     }
 }
 
@@ -999,6 +1004,7 @@ async fn two_concurrent_decisions_have_exactly_one_winner() {
             ParkedDecision::Approve,
             Decider::Owner(u),
             DIGEST,
+            "api",
             "api"
         ),
         ar::decide_parked(
@@ -1007,7 +1013,8 @@ async fn two_concurrent_decisions_have_exactly_one_winner() {
             ParkedDecision::Deny,
             Decider::Operator,
             DIGEST,
-            "admin"
+            "admin",
+            OP_VIA
         ),
     );
     let outs = [x.unwrap(), y.unwrap()];
@@ -1325,41 +1332,11 @@ async fn parked_queries_list_pending_unexpired_rows_and_give_arguments_to_the_ow
         ),
         (a, Some(run), Some("general"))
     );
-    assert_eq!(list[0].canonical_args.as_deref(), Some("{\"to\":\"bob\"}"));
+    assert_eq!(list[0].canonical_args, None, "the list never reads the arguments");
     assert!(ar::list_parked_pending(&w.pool, other)
         .await
         .unwrap()
         .is_empty());
-    let got = ar::get_parked_pending(&w.pool, a, Some(w.user))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(got.canonical_args.as_deref(), Some("{\"to\":\"bob\"}"));
-    assert!(
-        ar::get_parked_pending(&w.pool, a, Some(other))
-            .await
-            .unwrap()
-            .unwrap()
-            .canonical_args
-            .is_none(),
-        "not for a foreign caller"
-    );
-    assert!(
-        ar::get_parked_pending(&w.pool, a, None)
-            .await
-            .unwrap()
-            .unwrap()
-            .canonical_args
-            .is_none(),
-        "not for an operator"
-    );
-    assert!(
-        ar::get_parked_pending(&w.pool, gone, Some(w.user))
-            .await
-            .unwrap()
-            .is_none(),
-        "expired"
-    );
     assert_eq!(
         ar::parked_arguments(&w.pool, a, w.user)
             .await
@@ -1708,11 +1685,11 @@ async fn declined_of_run_lists_only_this_runs_denied_and_expired_requests() {
     let (run, _t, denied) = parked(&w, o).await;
     assert!(ar::declined_of_run(&w.pool, run).await.unwrap().is_empty(), "a pending request is not declined");
     let sha = ar::get(&w.pool, denied).await.unwrap().unwrap().arguments_sha256;
-    let out = ar::decide_parked(&w.pool, denied, ar::ParkedDecision::Deny, ar::Decider::Operator, &sha, "admin").await.unwrap();
+    let out = ar::decide_parked(&w.pool, denied, ar::ParkedDecision::Deny, ar::Decider::Operator, &sha, "admin", OP_VIA).await.unwrap();
     assert!(matches!(out, ar::DecideOutcome::Decided { .. }));
     let (_other, _t2, approved) = parked(&w, o).await;
     let sha2 = ar::get(&w.pool, approved).await.unwrap().unwrap().arguments_sha256;
-    ar::decide_parked(&w.pool, approved, ar::ParkedDecision::Approve, ar::Decider::Owner(w_principal(&w, approved).await), &sha2, "api").await.unwrap();
+    ar::decide_parked(&w.pool, approved, ar::ParkedDecision::Approve, ar::Decider::Owner(w_principal(&w, approved).await), &sha2, "api", "api").await.unwrap();
     let declined = ar::declined_of_run(&w.pool, run).await.unwrap();
     assert_eq!(declined.len(), 1);
     assert_eq!((declined[0].id, declined[0].state.as_str(), declined[0].resolution.as_deref()), (denied, "denied", Some("admin")));
@@ -1762,4 +1739,82 @@ async fn a_failing_row_is_skipped_and_never_starves_or_discards_the_rows_behind_
     let (resolved, errors) = ar::expire_parked_detailed(&w.pool, 2).await.unwrap();
     assert_eq!((resolved, errors), (vec![(good[2], "expired")], 1));
     assert_eq!(state(&w, bad).await.0, "pending");
+}
+
+// ---- final review: the audit of every parked resolution ----
+
+type AuditRow = (Option<Uuid>, String, String, String, Option<String>, Option<Uuid>);
+
+async fn audit_rows(w: &World) -> Vec<AuditRow> {
+    sqlx::query_as(
+        "SELECT principal, resource, verdict, reason, via, agent_run_id FROM authz_audit WHERE resource LIKE 'approval:%' ORDER BY id",
+    )
+    .fetch_all(&w.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_parked_owner_approve_and_operator_deny_audit_their_surface_and_the_run() {
+    let w = world().await;
+    let o = Uuid::new_v4();
+    let (run1, _t1, a1) = parked(&w, o).await;
+    let (run2, _t2, a2) = parked(&w, o).await;
+    assert!(matches!(decide(&w, a1, ParkedDecision::Approve, Decider::Owner(w.user), DIGEST).await, DecideOutcome::Decided { .. }));
+    assert!(matches!(decide(&w, a2, ParkedDecision::Deny, Decider::Operator, DIGEST).await, DecideOutcome::Decided { .. }));
+    let rows = audit_rows(&w).await;
+    assert_eq!(
+        rows,
+        vec![
+            (Some(w.user), "approval:mail__send".into(), "allow".into(), "approved".into(), Some("api".into()), Some(run1)),
+            (Some(w.user), "approval:mail__send".into(), "deny".into(), "denied".into(), Some(OP_VIA.into()), Some(run2)),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn expiry_orphan_cancel_and_task_end_each_audit_in_their_transaction() {
+    let w = world().await;
+    let o = Uuid::new_v4();
+    // expiry
+    let (run_e, _t, expired) = parked(&w, o).await;
+    past_due(&w, expired).await;
+    // orphan: the run link is gone
+    let (_run_o, _t, orphan) = parked(&w, o).await;
+    sqlx::query("UPDATE approval_request SET agent_run_id = NULL WHERE id = $1").bind(orphan).execute(&w.pool).await.unwrap();
+    let (resolved, errors) = ar::expire_parked_detailed(&w.pool, 10).await.unwrap();
+    assert_eq!(errors, 0);
+    assert_eq!(resolved.len(), 2);
+    // task end
+    let (run_t, t, ended) = parked(&w, o).await;
+    end_task(&w, t, "cancelled").await;
+    let (_rows, cancelled) = agent_run::finish_pending_of_ended_tasks_detailed(&w.pool).await.unwrap();
+    assert_eq!(cancelled, vec![ended]);
+    let mut got = audit_rows(&w).await;
+    got.sort_by(|a, b| a.3.cmp(&b.3).then(a.5.cmp(&b.5)));
+    let mut want: Vec<AuditRow> = vec![
+        (Some(w.user), "approval:mail__send".into(), "deny".into(), "expired".into(), Some("channel:c1".into()), Some(run_e)),
+        (Some(w.user), "approval:mail__send".into(), "deny".into(), "cancelled".into(), Some("channel:c1".into()), None),
+        (Some(w.user), "approval:mail__send".into(), "deny".into(), "cancelled".into(), Some("channel:c1".into()), Some(run_t)),
+    ];
+    want.sort_by(|a, b| a.3.cmp(&b.3).then(a.5.cmp(&b.5)));
+    assert_eq!(got, want);
+    // a second sweep resolves nothing and audits nothing more
+    assert_eq!(ar::expire_parked(&w.pool, 10).await.unwrap(), 0);
+    assert_eq!(audits(&w).await, 3);
+}
+
+#[tokio::test]
+async fn a_conversation_erase_audits_the_parked_requests_it_cancels() {
+    let w = world().await;
+    let o = Uuid::new_v4();
+    let (run, _t, a) = parked(&w, o).await;
+    let counts = kubeclaw_store::conversation::erase(&w.pool, "c1", "room").await.unwrap();
+    let counts = counts.expect("erased");
+    assert_eq!(counts.cancelled_approvals.len(), 1);
+    assert_eq!(state(&w, a).await, ("cancelled".into(), Some("turn_cancelled".into())));
+    assert_eq!(
+        audit_rows(&w).await,
+        vec![(Some(w.user), "approval:mail__send".into(), "deny".into(), "cancelled".into(), Some("channel:c1".into()), Some(run))]
+    );
 }

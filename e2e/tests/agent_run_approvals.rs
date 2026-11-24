@@ -78,6 +78,8 @@ fn env() -> Result<Env> {
         "tool:http_get",
     ];
     let extra = ["--register-tool", "http_get:tool-http-get:e2e:echo-passthrough", "--grant-tool", "http_get"];
+    // Armed BEFORE the flag is set: a failure between the UPDATE and the end of `env()` still unflags http_get.
+    let _cleanup = Cleanup;
     let credential = seed_e2e_fixture_with_capability_and(CHANNEL, USER, &grants, &[], &extra)?;
     let tag = psql_scalar("UPDATE tool_manifest SET requires_approval = true WHERE name = 'http_get'")?;
     ensure!(tag == "UPDATE 1", "flagging http_get: unexpected psql tag {tag:?}");
@@ -85,7 +87,7 @@ fn env() -> Result<Env> {
     let binary = channel_http_binary()?;
     let coord_pf = PortForward::start("coordinator", 9000)?;
     let adapter = ChannelHttpProcess::start(&binary, &format!("http://127.0.0.1:{}", coord_pf.local_port), CHANNEL, &credential_file)?;
-    Ok(Env { adapter, _cleanup: Cleanup, _serial: serial, _coord_pf: coord_pf, _credential_file: credential_file })
+    Ok(Env { adapter, _cleanup, _serial: serial, _coord_pf: coord_pf, _credential_file: credential_file })
 }
 
 /// The owner on the admin API: a logged-in session of the fixture principal.
@@ -172,13 +174,15 @@ impl Env {
     /// Starts a background run that calls the gated tool and waits for it to park: returns `(task id, run id)`.
     fn start_parked_run(&self, conv: &str, marker: &str) -> Result<(String, String)> {
         let call = json!({"profile": "general", "task": fetch_task(marker)});
-        let started = self.adapter.say(NATIVE_USER, conv, &format!("CALL_TOOL:kubeclaw/start_agent:{call}"), &unique("ara-key"))?;
-        ensure!(started.contains("started: subagent general:"), "{started}");
-        let task = self.agent_task_id(conv)?;
+        // In the background (180 s): the 60 s request timeout of `say` covers the whole channel-http reply, which is slow under load.
+        let started = self.adapter.say_in_background(NATIVE_USER, conv, &format!("CALL_TOOL:kubeclaw/start_agent:{call}"), &unique("ara-key"));
+        let task = wait_for("the agent task row", || "(no task yet)".to_string(), || Ok(self.agent_task_id(conv).ok()))?;
         let run = |col: &str| psql_scalar(&format!("SELECT {col} FROM agent_run WHERE task_id = '{task}'"));
         wait_for("the run to park (waiting, no lease)", || format!("{:?}", run("status")), || {
             Ok((run("status")? == "waiting" && run("owner_instance IS NULL AND lease_until IS NULL")? == "t").then_some(()))
         })?;
+        let reply = started.join().map_err(|_| anyhow!("start_agent turn thread panicked"))??;
+        ensure!(reply.contains("started: subagent general:"), "{reply}");
         let run_id = run("id::text")?;
         Ok((task, run_id))
     }
@@ -243,6 +247,7 @@ fn a_background_run_parks_on_a_gated_tool_and_completes_when_approved() -> Resul
     ensure!(status == 200 && body["state"] == "approved" && body["resolution"] == "api", "decision: HTTP {status} {body}");
     await_completed_with(&task, marker)?;
     ensure!(run_col(&task, "parked_call IS NULL")? == "t", "the parked call was consumed");
+    ensure!(env.text_prompts()?.is_empty(), "no channel prompt was ever sent for a background request");
     ensure!(owner.pending()?.iter().all(|i| i["id"] != id.as_str()), "the decided request is no longer pending");
     let (status, closed) = owner.get(&format!("/v1/approvals/{id}"))?;
     ensure!(status == 200 && closed["state"] == "approved", "closed object: HTTP {status} {closed}");
@@ -283,6 +288,30 @@ fn a_parked_request_survives_a_coordinator_restart() -> Result<()> {
     let (status, body) = owner_after.decide(&id, "approve", &sha)?;
     ensure!(status == 200 && body["state"] == "approved", "decision after the restart: HTTP {status} {body}");
     await_completed_with(&task, marker)?;
+    ensure!(env.text_prompts()?.is_empty(), "no channel prompt was ever sent for a background request");
+    Ok(())
+}
+
+/// A parked request the owner DENIES: the run resumes with the decline text, the tool never runs and nothing reaches a channel.
+#[test]
+fn a_denied_parked_request_never_runs_the_tool() -> Result<()> {
+    let env = env()?;
+    let owner = owner()?;
+    let conv = unique("ara-conv");
+    let marker = "park-deny-4714";
+    let (task, run_id) = env.start_parked_run(&conv, marker)?;
+    let item = parked_item(&owner, &run_id, marker)?;
+    let id = item["id"].as_str().unwrap_or_default().to_string();
+    let sha = item["arguments_sha256"].as_str().unwrap_or_default().to_string();
+    let (status, body) = owner.decide(&id, "deny", &sha)?;
+    ensure!(status == 200 && body["state"] == "denied" && body["resolution"] == "api", "deny: HTTP {status} {body}");
+    wait_for("the run to complete", || format!("{:?}", run_col(&task, "status")), || Ok((run_col(&task, "status")? == "completed").then_some(())))?;
+    let text = wait_for("the task to complete with the run's result", || "(no result yet)".to_string(), || {
+        let t = psql_scalar(&format!("SELECT COALESCE(result_content->0->>'text', '') FROM task WHERE id = '{task}' AND status = 'completed'"))?;
+        Ok((!t.is_empty()).then_some(t))
+    })?;
+    ensure!(!text.contains(&format!("/get?m={marker}")), "a denied call must not run the tool: {text}");
+    ensure!(env.text_prompts()?.is_empty(), "no channel prompt was ever sent for a background request");
     Ok(())
 }
 
@@ -297,6 +326,7 @@ fn a_foreground_run_asks_through_the_parent_turn_and_runs_the_tool_once_approved
     let call = json!({"profile": "general", "task": fetch_task(marker)});
     let turn = env.adapter.say_in_background(NATIVE_USER, &conv, &format!("CALL_TOOL:kubeclaw/run_agent:{call}"), &unique("ara-key"));
     let prompt = wait_for("the text approval prompt for the run's http_get", || "(no prompt at /unsolicited)".to_string(), || Ok(env.text_prompts()?.into_iter().next()))?;
+    ensure!(prompt.contains("This request comes from a subagent run"), "the prompt names the run: {prompt:?}");
     let code = approval_prompt_code(&prompt);
     ensure!(code.len() == 6, "no /approve code in the prompt: {prompt:?}");
     let items = owner.pending()?;

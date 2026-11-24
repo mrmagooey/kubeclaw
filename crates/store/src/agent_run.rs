@@ -402,12 +402,14 @@ pub async fn set_task_text(pool: &PgPool, id: Uuid, owner: Uuid, execution: i32,
 
 /// R3 and the Task-2 deferred note 8: a `pending` or `waiting` run whose task is no longer running (cancelled, timed out, or erased) can
 /// never be claimed or decided. It ends `timed_out` when its task did, else `cancelled`; its transcript and `parked_call` go with it.
-/// Returns the rows moved. The agent pass calls it before every claim.
+/// Returns the rows moved. The agent pass calls [`finish_pending_of_ended_tasks_detailed`] before every claim; THIS form is a TEST-ONLY
+/// wrapper (it drops the cancelled request ids).
 ///
 /// ONE transaction, lock order agent_run -> approval_request (module comment of `approval_request`): the runs end first (locked in
 /// `ORDER BY id`), then the pending parked requests of exactly the runs that ended are cancelled (`cancelled` / `turn_cancelled`). A decision
 /// that committed first made the run `pending`, which the first statement ends too; one that comes later finds the request cancelled.
 /// A deadlock or serialization failure is retried once.
+#[doc(hidden)]
 pub async fn finish_pending_of_ended_tasks(pool: &PgPool) -> anyhow::Result<Vec<RunRow>> {
     Ok(finish_pending_of_ended_tasks_detailed(pool).await?.0)
 }
@@ -447,6 +449,7 @@ async fn finish_pending_once(pool: &PgPool) -> anyhow::Result<(Vec<RunRow>, Vec<
         .bind(&ids)
         .fetch_all(&mut *tx)
         .await?;
+        crate::approval_request::audit_system_resolution(&mut tx, &cancelled, "cancelled").await?;
     }
     tx.commit().await?;
     Ok((rows, cancelled))
@@ -913,6 +916,17 @@ pub async fn consume_parked_call(conn: &mut PgConnection, run: Uuid, owner: Uuid
     .await?
     .rows_affected()
         == 1)
+}
+
+/// The id of the approval a `waiting` run is parked on (`parked_call->>'approval_id'`), nothing else of the call: the admin run view shows it
+/// and never the call's contents (tool arguments).
+pub async fn pending_approval_id(pool: &PgPool, run: Uuid) -> anyhow::Result<Option<Uuid>> {
+    let id: Option<String> = sqlx::query_scalar("SELECT parked_call->>'approval_id' FROM agent_run WHERE id = $1 AND status = 'waiting'")
+        .bind(run)
+        .fetch_optional(pool)
+        .await?
+        .flatten();
+    Ok(id.and_then(|s| Uuid::parse_str(&s).ok()))
 }
 
 /// The run's stored `parked_call` (P16), if any: what a resume of an approved or refused parked call acts on.

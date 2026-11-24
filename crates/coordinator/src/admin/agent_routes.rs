@@ -72,7 +72,7 @@ fn run_summary(r: &RunRow) -> Value {
     })
 }
 
-fn run_full(r: &RunRow) -> Value {
+fn run_full(r: &RunRow, pending_approval_id: Option<Uuid>) -> Value {
     let mut v = run_summary(r);
     v["profile_snapshot"] = r.profile_snapshot.clone();
     v["effective_tools"] = r.effective_tools.clone();
@@ -83,6 +83,11 @@ fn run_full(r: &RunRow) -> Value {
     // Counts only (T11): no transcript content is ever shown.
     v["resume_count"] = serde_json::json!(r.resume_count);
     v["compactions"] = serde_json::json!(r.compactions);
+    // Approvals (P11): how many times the run parked, whether it can be asked at all, and the id of the approval a `waiting` run is parked
+    // on. The id only: the parked call (tool arguments) is never shown here; the arguments are the owner's alone.
+    v["approvals"] = serde_json::json!(r.approvals);
+    v["approval_reachable"] = serde_json::json!(r.approval_reachable);
+    v["pending_approval_id"] = serde_json::json!(pending_approval_id);
     v
 }
 
@@ -268,5 +273,6 @@ pub async fn get_agent_run_route(
         .await
         .map_err(|_| AdminError::internal())?
         .ok_or_else(|| AdminError::not_found(format!("no agent run `{id}`")))?;
-    Ok(Json(run_full(&run)))
+    let pending = agent_run::pending_approval_id(&state.pool, id).await.map_err(|_| AdminError::internal())?;
+    Ok(Json(run_full(&run, pending)))
 }

@@ -823,6 +823,11 @@ async fn approval_gate(
     // P13: an in-run approval is counted once, by how it ended. The default is `cancelled`: dropping this future (the run's deadline, a
     // parent cancel) at any await point below is that outcome; every return path that knows better sets it first.
     let mut metric = RunApprovalMetric::new(run);
+    // The resume step (`pre_approval` is `Some`) acts on a request whose outcome was counted when it was decided, or at its expiry or cancel
+    // (the decision's own transaction path): this gate counts nothing for it, so no later refusal counts the same call a second time.
+    if run.is_some_and(|g| g.pre_approval.is_some()) {
+        metric.disarm();
+    }
     let canon = approval::canonical_args(arguments);
     // Spec 4.2: a statically gated tool keeps one decision per tool; an ask-only call is decided per exact arguments.
     let key = approval::ApprovalKey::live(statically_gated, name, &canon);
@@ -1287,12 +1292,24 @@ pub(crate) const NOT_RUN_WAITING_TEXT: &str = "Not run: an earlier call in this 
 
 /// P15: the call a background run's batch parks on: everything the park transaction stores (`agent_run.parked_call` and the request row).
 /// The request's `expires_at` is a placeholder until `execute` sets it.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct ParkedCall {
     pub request: kubeclaw_store::approval_request::NewParkedApproval,
     pub tool_use_id: String,
     /// Content at rest for the park's lifetime (P14).
     pub canonical_args: String,
+}
+
+/// Hand-written so the arguments never reach a log line or a panic message through `ParkOutcome` or `RunOutcome`: `canonical_args` prints
+/// as its length; the request carries only the digest of the arguments.
+impl std::fmt::Debug for ParkedCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParkedCall")
+            .field("request", &self.request)
+            .field("tool_use_id", &self.tool_use_id)
+            .field("canonical_args", &format_args!("<redacted {} bytes>", self.canonical_args.len()))
+            .finish()
+    }
 }
 
 impl ParkedCall {
@@ -6300,5 +6317,35 @@ mod agent_recursion {
         let next = std::sync::Mutex::new(0_i64);
         let ids: Vec<i64> = (0..3).map(|_| next_memory_id(&next)).collect();
         assert_eq!(ids, vec![-1, -2, -3]);
+    }
+}
+
+#[cfg(test)]
+mod parked_call_debug_tests {
+    use super::*;
+
+    #[test]
+    fn the_debug_of_a_parked_call_never_prints_its_arguments() {
+        let call = ParkedCall {
+            request: kubeclaw_store::approval_request::NewParkedApproval {
+                id: uuid::Uuid::from_u128(1),
+                principal: uuid::Uuid::from_u128(2),
+                turn_id: "t".into(),
+                channel_instance: "c".into(),
+                conversation_ref: "r".into(),
+                tool: "mail__send".into(),
+                source: serde_json::json!({}),
+                reasons: serde_json::json!([]),
+                rewritten_by: None,
+                arguments_sha256: "ab".repeat(32),
+                rationale: None,
+                expires_at: chrono::Utc::now(),
+            },
+            tool_use_id: "tu".into(),
+            canonical_args: "{\"to\":\"SECRET-ARG\"}".into(),
+        };
+        let shown = format!("{call:?} {:?}", Some(&call));
+        assert!(!shown.contains("SECRET-ARG"), "{shown}");
+        assert!(shown.contains("mail__send") && shown.contains("<redacted"), "{shown}");
     }
 }

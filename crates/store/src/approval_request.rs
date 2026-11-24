@@ -318,7 +318,7 @@ pub enum DecideOutcome {
 /// (parked, pending, unexpired, digest, and `principal = caller` or an operator deny, with RETURNING `agent_run_id`); then the run goes
 /// `waiting` -> `pending` only if it is waiting on this very approval. A statement that touches 0 rows rolls the transaction back (the
 /// audit row too). An operator approve matches nothing. `resolution` is the CHECK value (`api` for the owner, `admin` for an operator,
-/// `channel`). A deadlock or serialization failure is retried once.
+/// `channel`); `via` is the audit's `via` (`Surface::via`: `api`, or `admin:<operator uuid>`). The audit row carries the run. A deadlock or serialization failure is retried once.
 pub async fn decide_parked(
     pool: &PgPool,
     approval_id: Uuid,
@@ -326,8 +326,9 @@ pub async fn decide_parked(
     decider: Decider,
     digest: &str,
     resolution: &str,
+    via: &str,
 ) -> anyhow::Result<DecideOutcome> {
-    retry_once(|| decide_parked_once(pool, approval_id, decision, decider, digest, resolution)).await
+    retry_once(|| decide_parked_once(pool, approval_id, decision, decider, digest, resolution, via)).await
 }
 
 async fn decide_parked_once(
@@ -337,6 +338,7 @@ async fn decide_parked_once(
     decider: Decider,
     digest: &str,
     resolution: &str,
+    via: &str,
 ) -> anyhow::Result<DecideOutcome> {
     let (state, audit_reason): (&'static str, &str) = match decision {
         ParkedDecision::Approve => ("approved", "approved"),
@@ -367,7 +369,7 @@ async fn decide_parked_once(
     // and that UPDATE pins the principal (`principal = caller` for the owner; an operator deny is by design for any principal, and the audit
     // names the request's principal). If the UPDATE moves nothing, the transaction rolls back and the audit row with it. `principal` never
     // changes on a row, so the head cannot differ from the locked row.
-    crate::audit::insert_approval_audit_in(&mut *tx, principal, &tool, audit_reason, Some(&turn_id), resolution, rationale.as_deref(), None).await?;
+    crate::audit::insert_approval_audit_in(&mut *tx, principal, &tool, audit_reason, Some(&turn_id), via, rationale.as_deref(), Some(run)).await?;
     let moved: Option<Option<Uuid>> = sqlx::query_scalar(
         "UPDATE approval_request SET state = $2, resolution = $3, decided_at = now() \
          WHERE id = $1 AND parked AND state = 'pending' AND expires_at > now() AND arguments_sha256 = $4 AND agent_run_id = $7 \
@@ -420,7 +422,7 @@ async fn classify_refusal(pool: &PgPool, id: Uuid, caller: Option<Uuid>, operato
     Ok(if mismatch { DecideOutcome::Mismatch } else { DecideOutcome::NotFound })
 }
 
-/// P9: resolves up to `limit` pending parked requests, each in its own transaction (lock order in the module comment), and returns how
+/// P9 (TEST-ONLY wrapper: production calls [`expire_parked_detailed`], which this counts): resolves up to `limit` pending parked requests, each in its own transaction (lock order in the module comment), and returns how
 /// many it resolved. A candidate is a request that is past `expires_at` OR an ORPHAN. The exact rules:
 ///   * LINKED (its run exists, is `waiting`, and `parked_call->>'approval_id'` is this request) and DUE: the request becomes `expired` /
 ///     `timeout` and the run `waiting` -> `pending` (same predicates as [`decide_parked`], so exactly one of decision, expiry and task
@@ -428,7 +430,10 @@ async fn classify_refusal(pool: &PgPool, id: Uuid, caller: Option<Uuid>, operato
 ///   * ORPHAN (pending and parked, but `agent_run_id` is NULL, or the run is not `waiting` on it; a run that was erased has its column
 ///     set NULL): the request becomes `cancelled` / `turn_cancelled` whether due or not, and no run is touched. It is COMMITTED, so it
 ///     never starves the rows behind it.
+/// Every resolution also writes its `authz_audit` row in the same transaction (reason `expired` / `cancelled`, `via`
+/// `channel:<instance>`, the run in `agent_run_id`).
 /// A deadlock or serialization failure is retried once; if it repeats, that row is skipped (the next sweep takes it).
+#[doc(hidden)]
 pub async fn expire_parked(pool: &PgPool, limit: i64) -> anyhow::Result<u64> {
     Ok(expire_parked_detailed(pool, limit).await?.0.len() as u64)
 }
@@ -499,6 +504,26 @@ pub async fn expire_parked_detailed(pool: &PgPool, limit: i64) -> anyhow::Result
     }
 }
 
+/// The audit rows of requests the SYSTEM resolved (an expiry, an orphan cancel, a task end, an erase), written in the SAME transaction as
+/// the state change, one `deny` row per request (`reason` `expired` or `cancelled`), naming the request's principal, the run
+/// (`agent_run_id`, still set at this point), and `via` as the main gate does for a timeout: `channel:<channel_instance>`
+/// (`Surface::Channel.via`). The turn id and rationale are the request's. Never the arguments.
+pub(crate) async fn audit_system_resolution(conn: &mut sqlx::PgConnection, ids: &[Uuid], reason: &str) -> anyhow::Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, resource, verb, verdict, reason, turn_id, via, rationale, agent_run_id, created_at) \
+         SELECT principal, 'approval:' || tool, 'invoke', 'deny', $2, turn_id, 'channel:' || channel_instance, rationale, agent_run_id, now() \
+         FROM approval_request WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .bind(reason)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// One transaction of [`expire_parked`]: run lock, then request lock, then the decision by the rules above. Returns whether it resolved.
 async fn resolve_one_parked(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<&'static str>> {
     let mut tx = pool.begin().await?;
@@ -538,24 +563,27 @@ async fn resolve_one_parked(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<&'
         if resumed == 0 {
             return Ok(None); // dropping `tx` rolls back
         }
+        audit_system_resolution(&mut tx, &[id], "expired").await?;
         "expired"
     } else {
         sqlx::query("UPDATE approval_request SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now() WHERE id = $1")
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        audit_system_resolution(&mut tx, &[id], "cancelled").await?;
         "cancelled"
     };
     tx.commit().await?;
     Ok(Some(state))
 }
 
-/// A pending parked request as the API shows it: the stored fields, the run's label, and the arguments for the owner only.
+/// A pending parked request as the API shows it: the stored fields and the run's label (never the arguments).
 #[derive(Clone, sqlx::FromRow)]
 pub struct ParkedApproval {
     #[sqlx(flatten)]
     pub row: ApprovalRow,
-    /// `parked_call->>'canonical_args'`, only when the caller is the request's principal.
+    /// Always `None`: the list and the SSE snapshot never fetch the arguments (the query projects NULL). The owner's arguments come from
+    /// [`parked_arguments`], for one request at a time.
     pub canonical_args: Option<String>,
 }
 
@@ -572,24 +600,15 @@ impl std::fmt::Debug for ParkedApproval {
 const PARKED_SELECT: &str = "SELECT a.id, a.principal, u.username, a.turn_id, a.channel_instance, a.conversation_ref, a.tool, \
      a.source, a.reasons, a.rewritten_by, a.arguments_sha256, a.state, a.resolution, a.created_at, a.expires_at, \
      a.decided_at, a.rationale, a.agent_run_id, r.profile AS agent_profile, r.mode AS agent_mode, a.parked, \
-     CASE WHEN a.principal = $1 THEN r.parked_call->>'canonical_args' END AS canonical_args \
+     NULL::text AS canonical_args \
      FROM approval_request a LEFT JOIN \"user\" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id \
      WHERE a.parked AND a.state = 'pending' AND a.expires_at > now()";
 
-/// The principal's pending, unexpired parked requests, newest first (P8). `canonical_args` is the parked call's arguments.
+/// The principal's pending, unexpired parked requests, newest first (P8). `canonical_args` is NULL: the arguments are not read.
 pub async fn list_parked_pending(pool: &PgPool, principal: Uuid) -> anyhow::Result<Vec<ParkedApproval>> {
     Ok(sqlx::query_as(&format!("{PARKED_SELECT} AND a.principal = $1 ORDER BY a.created_at DESC, a.id DESC"))
         .bind(principal)
         .fetch_all(pool)
-        .await?)
-}
-
-/// One pending, unexpired parked request by id. `canonical_args` is filled only when `caller` is the request's principal.
-pub async fn get_parked_pending(pool: &PgPool, id: Uuid, caller: Option<Uuid>) -> anyhow::Result<Option<ParkedApproval>> {
-    Ok(sqlx::query_as(&format!("{PARKED_SELECT} AND a.id = $2"))
-        .bind(caller)
-        .bind(id)
-        .fetch_optional(pool)
         .await?)
 }
 
@@ -611,8 +630,7 @@ pub async fn parked_arguments(pool: &PgPool, approval_id: Uuid, principal: Uuid)
 /// Every principal's (or, with `owner`, that principal's) pending, unexpired parked requests, newest first, for the operator's list (P8).
 /// `canonical_args` is never filled: the operator never sees arguments.
 pub async fn list_parked_pending_any(pool: &PgPool, owner: Option<Uuid>) -> anyhow::Result<Vec<ParkedApproval>> {
-    Ok(sqlx::query_as(&format!("{PARKED_SELECT} AND ($2::uuid IS NULL OR a.principal = $2) ORDER BY a.created_at DESC, a.id DESC"))
-        .bind(None::<Uuid>)
+    Ok(sqlx::query_as(&format!("{PARKED_SELECT} AND ($1::uuid IS NULL OR a.principal = $1) ORDER BY a.created_at DESC, a.id DESC"))
         .bind(owner)
         .fetch_all(pool)
         .await?)

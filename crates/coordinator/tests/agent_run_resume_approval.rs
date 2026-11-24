@@ -24,6 +24,7 @@ use kubeclaw_coordinator::task::agent_pass;
 use kubeclaw_coordinator::task::background::BackgroundJobs;
 use kubeclaw_coordinator::turn::agent::{run_metrics, RESUME_ORPHAN_TEXT, SYSTEM_PREFIX};
 use kubeclaw_coordinator::turn::approval::{ApprovalEvent, ApprovalState};
+use kubeclaw_coordinator::turn::context::SUMMARIZE_TAG;
 use kubeclaw_coordinator::turn::control::TurnControl;
 use kubeclaw_coordinator::turn::{run_turn, TurnKind};
 use kubeclaw_coordinator::{FakeCapability, McpTool, TurnDeps};
@@ -56,16 +57,25 @@ enum Script {
 struct Router {
     parent: FakeLlm,
     runs: Mutex<VecDeque<Script>>,
+    /// The summariser's turns (system prompt `SUMMARIZE_TAG`), pushed by the tests that compact.
+    sums: Mutex<VecDeque<Script>>,
+    sum_reqs: Mutex<Vec<CompletionRequest>>,
     reqs: Mutex<Vec<CompletionRequest>>,
     entered: tokio::sync::Notify,
 }
 
 impl Router {
     fn new(parent: Vec<Vec<StreamEvent>>, runs: Vec<Script>) -> Arc<Self> {
-        Arc::new(Router { parent: FakeLlm::scripted(parent), runs: Mutex::new(runs.into()), reqs: Mutex::default(), entered: tokio::sync::Notify::new() })
+        Arc::new(Router { parent: FakeLlm::scripted(parent), runs: Mutex::new(runs.into()), sums: Mutex::default(), sum_reqs: Mutex::default(), reqs: Mutex::default(), entered: tokio::sync::Notify::new() })
     }
     fn requests(&self) -> Vec<CompletionRequest> {
         self.reqs.lock().unwrap().clone()
+    }
+    fn push_summary(&self, s: Script) {
+        self.sums.lock().unwrap().push_back(s);
+    }
+    fn summaries(&self) -> Vec<CompletionRequest> {
+        self.sum_reqs.lock().unwrap().clone()
     }
     async fn wait_requests(&self, n: usize) {
         tokio::time::timeout(WAIT, async {
@@ -87,6 +97,14 @@ impl Router {
 #[async_trait]
 impl LlmProvider for Router {
     async fn complete(&self, req: CompletionRequest) -> anyhow::Result<CompletionStream> {
+        if req.system.as_deref().is_some_and(|s| s.starts_with(SUMMARIZE_TAG)) {
+            let next = self.sums.lock().unwrap().pop_front();
+            self.sum_reqs.lock().unwrap().push(req);
+            return match next.ok_or_else(|| anyhow::anyhow!("Router: no scripted summary"))? {
+                Script::Events(events) => Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok).collect::<Vec<_>>()))),
+                Script::Never => Ok(Box::pin(futures::stream::pending())),
+            };
+        }
         if !req.system.as_deref().is_some_and(|s| s.starts_with(SYSTEM_PREFIX)) {
             return self.parent.complete(req).await;
         }
@@ -111,6 +129,19 @@ fn calls(list: &[(&str, &str, Value)]) -> Script {
     let mut ev: Vec<StreamEvent> = list.iter().map(|(id, name, args)| StreamEvent::ToolCall { id: id.to_string(), name: name.to_string(), arguments: args.clone() }).collect();
     ev.push(StreamEvent::End { stop_reason: "tool_use".into() });
     Script::Events(ev)
+}
+
+/// `script` with a measured prompt size on its reply (the compaction trigger is crossed at 146 000 on a 200 000 window).
+fn measured(script: Script, tokens: u32) -> Script {
+    match script {
+        Script::Events(mut ev) => {
+            let end = ev.pop().expect("a scripted reply ends with End");
+            ev.push(StreamEvent::Usage { input_tokens: tokens, output_tokens: Some(5) });
+            ev.push(end);
+            Script::Events(ev)
+        }
+        never => never,
+    }
 }
 
 fn parent_script(profile: &str) -> Vec<Vec<StreamEvent>> {
@@ -329,6 +360,10 @@ async fn approval_audits(pool: &PgPool) -> Vec<(String, Option<String>)> {
     sqlx::query_as("SELECT reason, via FROM authz_audit WHERE resource LIKE 'approval:%' ORDER BY id").fetch_all(pool).await.unwrap()
 }
 
+async fn approval_audit_runs(pool: &PgPool) -> Vec<Option<Uuid>> {
+    sqlx::query_scalar("SELECT agent_run_id FROM authz_audit WHERE resource LIKE 'approval:%' ORDER BY id").fetch_all(pool).await.unwrap()
+}
+
 async fn stored(pool: &PgPool) -> Vec<(i32, String, Value)> {
     sqlx::query_as("SELECT seq, role, content FROM agent_run_message ORDER BY seq").fetch_all(pool).await.unwrap()
 }
@@ -425,6 +460,7 @@ async fn approve_resumes_the_run_and_the_tool_runs_exactly_once_with_the_approve
     assert_eq!(resolved.id, id);
     assert_eq!(outcome(&w.profile, "approved"), 1);
     assert_eq!(approval_audits(&w.pool).await, vec![("approved".to_string(), Some("api".to_string()))]);
+    assert_eq!(approval_audit_runs(&w.pool).await, vec![Some(run)], "the audit row names the run");
     assert_eq!(run_status(&w.pool).await, "pending");
     let (code, after) = api(&w.a, &w.a.alice, "GET", &format!("/v1/approvals/{id}"), None).await;
     assert_eq!((code, after["state"].as_str()), (200, Some("approved")));
@@ -544,7 +580,8 @@ async fn an_expired_request_resumes_the_run_with_the_expiry_text() {
     assert_eq!(run_status(&w.pool).await, "completed");
     assert_eq!(request_results(&w.a.router.requests()[1], "g"), vec![EXPIRED.to_string()]);
     assert!(sends(&w.a).is_empty());
-    assert_eq!(approval_audits(&w.pool).await.len(), 0, "expiry by the sweep writes no decision audit row");
+    assert_eq!(approval_audits(&w.pool).await, vec![("expired".to_string(), Some(format!("channel:{CHAN}")))], "the sweep audits the expiry as the main gate does");
+    assert_eq!(approval_audit_runs(&w.pool).await, vec![Some(run_id(&w.pool).await)]);
 }
 
 #[tokio::test]
@@ -684,7 +721,7 @@ async fn a_decision_racing_expiry_and_task_end_has_exactly_one_winner() {
     assert_eq!(outcome(&w.profile, "cancelled"), 1);
     let (code, v) = decide(&w.a, &w.a.alice, id, "approve", &sha).await;
     assert_eq!((code, v["code"].as_str(), v["state"].as_str()), (409, Some("not_pending"), Some("cancelled")), "{v}");
-    assert!(approval_audits(&w.pool).await.is_empty(), "the losing decision left no audit row");
+    assert_eq!(approval_audits(&w.pool).await, vec![("cancelled".to_string(), Some(format!("channel:{CHAN}")))], "only the task end's row; the losing decision left none");
     assert_eq!(parked_call(&w.pool).await, None);
 
     // The decision wins first: the request is approved, and the task end then ends the run without it ever executing.
@@ -720,7 +757,8 @@ async fn a_decision_racing_expiry_and_task_end_has_exactly_one_winner() {
     assert_eq!(r.len(), 1);
     assert!(["approved", "expired", "cancelled"].contains(&r[0].1.as_str()), "{r:?}");
     assert_eq!(decided.0 == 200, r[0].1 == "approved", "200 iff the decision won: {decided:?} vs {r:?}");
-    assert_eq!(approval_audits(&w.pool).await.len(), usize::from(r[0].1 == "approved"), "an audit row only for the decision that won");
+    assert_eq!(approval_audits(&w.pool).await.len(), 1, "exactly one audit row, the winner's");
+    assert_eq!(approval_audits(&w.pool).await[0].0, r[0].1, "the audit reason is the terminal state");
     let resolved = events_until(&w.a.deps, events, match r[0].1.as_str() {
         "approved" => ApprovalState::Approved,
         "expired" => ApprovalState::Expired,
@@ -744,6 +782,15 @@ async fn an_operator_may_deny_a_parked_request_but_never_approve_it() {
     assert!(list["items"][0].get("arguments").is_none());
     let (code, _) = decide(&w.a, &w.a.op, id, "approve", &sha).await;
     assert_eq!(code, 404);
+    // The admin run view shows the count and the pending approval id, never the parked call's contents.
+    let run = run_id(&w.pool).await;
+    let op: Uuid = sqlx::query_scalar("SELECT id FROM \"user\" WHERE username = 'op'").fetch_one(&w.pool).await.unwrap();
+    grant_role(&w.pool, "user", &op.to_string(), "read", "admin:agent_runs").await;
+    let (code, view) = api(&w.a, &w.a.op, "GET", &format!("/admin/agent-runs/{run}"), None).await;
+    assert_eq!(code, 200, "{view}");
+    assert_eq!((view["approvals"].clone(), view["pending_approval_id"].as_str(), view["status"].as_str()), (json!(1), Some(id.to_string().as_str()), Some("waiting")), "{view}");
+    let raw = view.to_string();
+    assert!(!raw.contains("parked_call") && !raw.contains("canonical_args") && !raw.contains("x@y"), "{raw}");
     let (code, _) = api(&w.a, &w.a.op, "POST", &format!("/admin/approvals/{id}/approve"), None).await;
     assert!(code == 404 || code == 405, "no admin approve: {code}");
     assert_eq!(requests(&w.pool).await[0].1, "pending");
@@ -758,7 +805,8 @@ async fn an_operator_may_deny_a_parked_request_but_never_approve_it() {
     let audits = approval_audits(&w.pool).await;
     assert_eq!(audits.len(), 1);
     assert_eq!(audits[0].0, "denied");
-    assert!(audits[0].1.as_deref().is_some_and(|v| v.starts_with("admin")), "{audits:?}");
+    assert!(audits[0].1.as_deref().is_some_and(|v| v.starts_with("admin:")), "{audits:?}");
+    assert_eq!(approval_audit_runs(&w.pool).await, vec![Some(run_id(&w.pool).await)]);
     let (code, again) = api(&w.a, &w.a.op, "POST", &format!("/admin/approvals/{id}/deny"), None).await;
     assert_eq!((code, again["code"].as_str()), (409, Some("not_pending")), "{again}");
     resume(&w.a).await;
@@ -979,4 +1027,108 @@ async fn another_users_approvals_key_cannot_decide_and_nothing_moves() {
     assert_eq!(requests(&w.pool).await[0].1, "pending");
     assert_eq!(run_status(&w.pool).await, "waiting");
     assert!(approval_audits(&w.pool).await.is_empty());
+}
+
+// ------------------------------------------------------------------------------------------------ cross-task: compaction and erase
+
+/// Every `tool_use` of `req` has exactly one `tool_result` after it, and every `tool_result` answers a `tool_use` of the request.
+fn assert_paired(req: &CompletionRequest) {
+    let mut uses: Vec<String> = Vec::new();
+    let mut results: Vec<String> = Vec::new();
+    for b in req.messages.iter().flat_map(|m| m.content.as_array().cloned().unwrap_or_default()) {
+        match b["type"].as_str() {
+            Some("tool_use") => uses.push(b["id"].as_str().unwrap_or_default().to_string()),
+            Some("tool_result") => results.push(b["tool_use_id"].as_str().unwrap_or_default().to_string()),
+            _ => {}
+        }
+    }
+    uses.sort();
+    results.sort();
+    assert_eq!(uses, results, "every tool_use is answered exactly once");
+}
+
+/// A run whose transcript is compaction-sized parks on its gated call; after the decision it resumes, and the NEXT compaction folds the parked
+/// batch with its late result: the summariser sees each tool_use of the batch paired with its result (the late `g` included), the tail keeps
+/// the later pair, and no request the run ever sent has an unanswered tool_use.
+#[tokio::test]
+async fn a_compaction_after_a_park_folds_the_parked_tool_use_with_its_late_result() {
+    let runs = vec![
+        measured(park_batch("x@y"), 100_000), // large, but under the trigger (a measure over it at the park would leave no safe cut to compact at the resume)
+        measured(calls(&[("r2", "plain", json!({}))]), 146_000),
+        text("REPORT"),
+    ];
+    let w = world("rs_compact", runs, Duration::from_secs(3600), 0).await;
+    w.a.router.push_summary(text("SUMMARY-ONE"));
+    let (id, sha) = the_request(&w.pool).await;
+    assert_eq!(w.a.router.requests().len(), 1, "the park ended the first execution before any compaction could run");
+    assert!(w.a.router.summaries().is_empty(), "nothing compacts while the run waits, so the unanswered tool_use is never folded");
+    assert_eq!(decide(&w.a, &w.a.alice, id, "approve", &sha).await.0, 200);
+    resume(&w.a).await;
+    assert_eq!(run_status(&w.pool).await, "completed");
+    assert_eq!(sends(&w.a), vec![json!({"to": "x@y"})], "the approved call ran once");
+
+    let sums = w.a.router.summaries();
+    assert_eq!(sums.len(), 1, "one compaction after the resume");
+    assert_paired(&sums[0]);
+    let folded: Vec<String> = sums[0].messages.iter().flat_map(|m| m.content.as_array().cloned().unwrap_or_default()).filter(|b| b["type"] == "tool_result").map(|b| b["tool_use_id"].as_str().unwrap_or_default().to_string()).collect();
+    assert_eq!(folded, ["a", "b", "g"], "the batch's results as stored (the `Not run` of b at the park, the late result of g at the resume), each paired");
+    assert_eq!(request_results(&sums[0], "g"), vec!["mail-sent".to_string()]);
+    let reqs = w.a.router.requests();
+    assert_eq!(reqs.len(), 3);
+    for r in &reqs {
+        assert_paired(r);
+    }
+    // After the compaction: the task row, the framed summary and the tail pair of `r2` only.
+    let after: Vec<String> = reqs[2].messages.iter().flat_map(|m| m.content.as_array().cloned().unwrap_or_default()).filter(|b| b["type"] == "tool_use" || b["type"] == "tool_result").map(|b| b["id"].as_str().or(b["tool_use_id"].as_str()).unwrap_or_default().to_string()).collect();
+    assert_eq!(after, ["r2", "r2"]);
+    assert_eq!(common_task_status(&w.pool, task_id(&w.pool).await).await, "completed");
+}
+
+/// The conversation is erased while a run is parked (the operator's erase route): the parked request is cancelled with the run, announced as
+/// SSE `Resolved` and counted `cancelled`, and no pending parked request is left.
+#[tokio::test]
+async fn erasing_the_conversation_while_parked_announces_and_counts_the_cancel() {
+    let w = world("rs_erase", vec![park_batch("x@y")], Duration::from_secs(3600), 0).await;
+    let (id, _sha) = the_request(&w.pool).await;
+    let events = w.a.deps.turn_control.approvals().subscribe();
+    let op: Uuid = sqlx::query_scalar("SELECT id FROM \"user\" WHERE username = 'op'").fetch_one(&w.pool).await.unwrap();
+    grant_role(&w.pool, "user", &op.to_string(), "admin", "admin:conversations").await;
+    let conv: Uuid = sqlx::query_scalar("SELECT conversation_id FROM agent_run").fetch_one(&w.pool).await.unwrap();
+    let before = outcome(&w.profile, "cancelled");
+    let r = w.a.http.delete(format!("http://{}/admin/conversations/{conv}", w.a.addr)).bearer_auth(&w.a.op).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 204, "{:?}", r.text().await);
+    let resolved = events_until(&w.a.deps, events, ApprovalState::Cancelled).await;
+    assert_eq!(resolved.id, id);
+    assert_eq!(resolved.agent_run.as_ref().map(|l| (l.profile.as_str(), l.mode.as_str())), Some((w.profile.as_str(), "background")), "the label travels with the cancel");
+    assert_eq!(outcome(&w.profile, "cancelled") - before, 1, "counted once");
+    let r = requests(&w.pool).await;
+    assert_eq!((r[0].1.as_str(), r[0].2.as_deref()), ("cancelled", Some("turn_cancelled")));
+    assert_eq!(approval_audits(&w.pool).await.last().map(|a| a.0.clone()), Some("cancelled".to_string()), "the erase audited the cancel");
+    let (_, list) = api(&w.a, &w.a.alice, "GET", "/v1/approvals?state=pending", None).await;
+    assert_eq!(list["items"].as_array().map(Vec::len), Some(0), "{list}");
+}
+
+/// P13: a parked decision is counted exactly once across the decision, the resume and a refusal at the resume.
+#[tokio::test]
+async fn a_parked_decision_counts_exactly_once_across_decide_resume_and_refuse() {
+    // Approved, then run at the resume.
+    let w = world("rs_count_ok", vec![park_batch("x@y"), text("REPORT")], Duration::from_secs(3600), 0).await;
+    let (id, sha) = the_request(&w.pool).await;
+    assert_eq!(decide(&w.a, &w.a.alice, id, "approve", &sha).await.0, 200);
+    resume(&w.a).await;
+    let all = |p: &str| ["approved", "denied", "expired", "cancelled", "refused"].map(|o| outcome(p, o));
+    assert_eq!(all(&w.profile), [1, 0, 0, 0, 0], "approved once; the resume counts nothing");
+    // Approved, then refused at the resume (the grant went away while parked).
+    let w = world("rs_count_revoked", vec![park_batch("x@y"), text("REPORT")], Duration::from_secs(3600), 0).await;
+    let (id, sha) = the_request(&w.pool).await;
+    assert_eq!(decide(&w.a, &w.a.alice, id, "approve", &sha).await.0, 200);
+    sqlx::query("DELETE FROM role_permission WHERE resource = 'capability:mail'").execute(&w.pool).await.unwrap();
+    resume(&w.a).await;
+    assert_eq!(all(&w.profile), [1, 0, 0, 0, 0], "the refusal at the resume is not a second outcome");
+    // Denied: the refusal text at the resume is the decision's, not a new one.
+    let w = world("rs_count_deny", vec![park_batch("x@y"), text("REPORT")], Duration::from_secs(3600), 0).await;
+    let (id, sha) = the_request(&w.pool).await;
+    assert_eq!(decide(&w.a, &w.a.alice, id, "deny", &sha).await.0, 200);
+    resume(&w.a).await;
+    assert_eq!(all(&w.profile), [0, 1, 0, 0, 0]);
 }
