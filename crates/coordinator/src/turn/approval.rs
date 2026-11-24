@@ -845,6 +845,8 @@ pub enum Refusal {
     CannotWait,
     /// P11: a run that already asked `MAX_RUN_APPROVALS` times.
     TooManyApprovals,
+    /// P16: a resumed run's `parked_call` and its request row disagree (run, digest, principal or tool): fail closed.
+    Inconsistent,
 }
 
 impl Refusal {
@@ -858,6 +860,7 @@ impl Refusal {
             Refusal::OperatorDenied => "operator_denied",
             Refusal::CannotWait => "cannot_wait",
             Refusal::TooManyApprovals => "too_many_approvals",
+            Refusal::Inconsistent => "inconsistent_record",
         }
     }
 
@@ -871,6 +874,7 @@ impl Refusal {
             Refusal::OperatorDenied => "An operator declined this tool call.",
             Refusal::CannotWait => "This tool needs approval, but this run cannot wait for one.",
             Refusal::TooManyApprovals => "This run has asked for approval too many times.",
+            Refusal::Inconsistent => "The approval record for this tool call could not be verified, so the tool call was not run.",
         }
     }
 }

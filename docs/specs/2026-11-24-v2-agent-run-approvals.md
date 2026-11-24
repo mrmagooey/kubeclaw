@@ -111,3 +111,11 @@ explicit `Disposition` gate input plus the pre-approval → P15; notes: P7 folde
 P3 deadline → `turn_cancelled`; park transaction locks the task; P2 background from a non-user turn keeps the
 stripped list; execution number across parks → P17.
 Focused check (r4 → r5, coherent: true): notes applied — compare-and-set park cell; re-park from the P16 step; `approvals` written only by the park transaction; execution comment.
+
+Task 4 fix round: the store's erase paths (`conversation::erase`, `erase_by_id`, `erase_principal_rows`) now return the parked approvals they
+cancelled as `(id, run profile, run mode)` (the run row is gone afterwards, so the label travels with the id). Every coordinator call site of
+an erase (channel `DeleteConversation`, the admin conversation erase, the user erase) announces each one after the commit: SSE `Resolved`
+and the `cancelled` metric (`announce_erased_approvals`). The announcement is best effort; the SSE snapshot recovers. The expiry sweep
+(`expire_parked_detailed`) skips a row that fails with a non-retryable error (logged), returns the rows it did resolve, and walks the
+candidates in keyset pages so a failing row cannot starve the ones behind it (at most `limit` skips per call). A resume cross-checks the
+stored `parked_call` against its request row (run, digest, principal, tool) and fails closed with the `Inconsistent` refusal on any mismatch.

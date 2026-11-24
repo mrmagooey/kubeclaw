@@ -522,11 +522,11 @@ pub async fn erase_user_route(
             )
             .with_field("username"));
         };
-        if kubeclaw_store::conversation::erase_by_id(&state.pool, id, principal)
+        if let Some(c) = kubeclaw_store::conversation::erase_by_id(&state.pool, id, principal)
             .await
             .map_err(erase_internal)?
-            .is_some()
         {
+            crate::turn::approval_row::announce_erased_approvals(&state.pool, &state.turns, &c.cancelled_approvals).await;
             conversations_erased += 1;
         }
     }
@@ -588,6 +588,7 @@ pub async fn erase_user_route(
         Err(PrincipalEraseError::Protected) => return Err(not_allowed()),
         Err(PrincipalEraseError::Db(e)) => return Err(erase_internal(e)),
     };
+    crate::turn::approval_row::announce_erased_approvals(&state.pool, &state.turns, &c.cancelled_approvals).await;
     // One audit row per accepted request: the store reports `audited` when it wrote one.
     if !c.audited {
         kubeclaw_store::audit::insert_audit(

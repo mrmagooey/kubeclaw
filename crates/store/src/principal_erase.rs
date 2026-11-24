@@ -23,6 +23,8 @@ pub struct PrincipalEraseCounts {
     pub api_keys_removed: u64,
     pub link_codes_removed: u64,
     pub quota_buckets_removed: u64,
+    /// Parked approvals cancelled by this erase as `(id, run profile, run mode)` (the run row is deleted). The caller announces them.
+    pub cancelled_approvals: Vec<(uuid::Uuid, String, String)>,
     pub group_memberships_removed: u64,
     /// True iff THIS call set `"user".erased_at` (the first complete erase) and therefore enqueued the `erased` lifecycle event.
     /// Counts as "erased something" for `audited`.
@@ -128,12 +130,14 @@ pub async fn erase_principal_rows(
         .bind(user)
         .fetch_all(&mut *tx)
         .await?;
-    sqlx::query(
-        "UPDATE approval_request SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now() \
-         WHERE parked AND state = 'pending' AND agent_run_id = ANY($1)",
+    c.cancelled_approvals = sqlx::query_as(
+        "UPDATE approval_request a SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now() \
+         FROM agent_run r \
+         WHERE r.id = a.agent_run_id AND a.parked AND a.state = 'pending' AND a.agent_run_id = ANY($1) \
+         RETURNING a.id, r.profile, r.mode",
     )
     .bind(&run_ids)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
     // docs/specs/2026-11-21-v2-subagents.md 4.7: the principal's subagent runs hold their task text and result preview.
     c.agent_runs_removed = sqlx::query("DELETE FROM agent_run WHERE principal = $1")

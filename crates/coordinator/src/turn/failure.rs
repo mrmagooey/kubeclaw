@@ -203,7 +203,7 @@ pub fn from_resolve_error(e: &ResolveError) -> FailureCode {
 pub fn from_approval_refusal(r: Refusal) -> FailureCode {
     match r {
         Refusal::ArgsTooLarge => FailureCode::InvalidCall,
-        Refusal::Declined | Refusal::Expired | Refusal::NoUser | Refusal::PromptFailed | Refusal::OperatorDenied | Refusal::CannotWait | Refusal::TooManyApprovals => FailureCode::ApprovalDeclined,
+        Refusal::Declined | Refusal::Expired | Refusal::NoUser | Refusal::PromptFailed | Refusal::OperatorDenied | Refusal::CannotWait | Refusal::TooManyApprovals | Refusal::Inconsistent => FailureCode::ApprovalDeclined,
     }
 }
 

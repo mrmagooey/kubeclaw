@@ -124,7 +124,10 @@ pub async fn start_pending(deps: &Arc<TurnDeps>) -> anyhow::Result<usize> {
     // P9: parked requests past `expires_at` expire (their run goes back to `pending` and is claimed below, in this very pass); orphans are
     // cancelled. Each is announced and counted once, by the transaction that resolved it.
     match kubeclaw_store::approval_request::expire_parked_detailed(&deps.pool, RECOVERY_LIMIT).await {
-        Ok(resolved) => {
+        Ok((resolved, errors)) => {
+            if errors > 0 {
+                tracing::error!(errors, "some parked approvals failed to resolve and were skipped; the rest of the batch was resolved");
+            }
             for (id, state) in resolved {
                 let outcome = if state == "expired" { "expired" } else { "cancelled" };
                 crate::turn::approval_row::announce_parked_resolution(&deps.pool, &deps.turn_control, id, outcome).await;
@@ -306,7 +309,24 @@ async fn load_resume_approvals(deps: &TurnDeps, row: &RunRow) -> anyhow::Result<
         anyhow::bail!("the stored parked_call of run {} is malformed", row.id);
     };
     let request = approval_request::get(&deps.pool, id).await?;
+    // P16: the call is dispatched only on a request that is THIS run's, for THIS principal, tool and digest. Any disagreement between the
+    // stored `parked_call` and the request row fails closed: a refusal result (which also clears `parked_call`), never the call. Logged
+    // without content (ids and which field only).
+    let consistent = request.as_ref().map(|r| {
+        let checks = [
+            ("agent_run_id", r.agent_run_id == Some(row.id)),
+            ("arguments_sha256", r.arguments_sha256 == digest),
+            ("principal", r.principal == row.principal),
+            ("tool", r.tool == tool),
+        ];
+        checks.iter().filter(|(_, ok)| !ok).map(|(f, _)| *f).collect::<Vec<_>>()
+    });
+    if let Some(bad) = consistent.as_ref().filter(|b| !b.is_empty()) {
+        tracing::error!(run = %row.id, approval = %id, fields = ?bad, "a parked call disagrees with its approval request; refusing it");
+    }
+    let mismatch = consistent.is_some_and(|b| !b.is_empty());
     let decision = match request.as_ref().map(|r| (r.state.as_str(), r.resolution.as_deref())) {
+        _ if mismatch => ParkedOutcome::Refused(crate::turn::approval::Refusal::Inconsistent),
         Some(("approved", _)) => ParkedOutcome::Approved,
         Some((state, resolution)) => ParkedOutcome::Refused(crate::turn::approval::Refusal::of_decided(state, resolution)),
         None => ParkedOutcome::Refused(crate::turn::approval::Refusal::Expired),

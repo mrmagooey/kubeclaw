@@ -430,31 +430,63 @@ async fn classify_refusal(pool: &PgPool, id: Uuid, caller: Option<Uuid>, operato
 ///     never starves the rows behind it.
 /// A deadlock or serialization failure is retried once; if it repeats, that row is skipped (the next sweep takes it).
 pub async fn expire_parked(pool: &PgPool, limit: i64) -> anyhow::Result<u64> {
-    Ok(expire_parked_detailed(pool, limit).await?.len() as u64)
+    Ok(expire_parked_detailed(pool, limit).await?.0.len() as u64)
 }
 
 /// [`expire_parked`], returning each resolved request's id and the state it moved to (`expired`, or `cancelled` for an orphan), so the
-/// caller can announce and count each one exactly once (P9).
-pub async fn expire_parked_detailed(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<(Uuid, &'static str)>> {
-    let due: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT a.id FROM approval_request a LEFT JOIN agent_run r ON r.id = a.agent_run_id \
-         WHERE a.parked AND a.state = 'pending' \
-           AND (a.expires_at <= now() OR r.id IS NULL OR r.status <> 'waiting' OR r.parked_call->>'approval_id' IS DISTINCT FROM a.id::text) \
-         ORDER BY a.expires_at, a.id LIMIT $1",
-    )
-    .bind(limit)
-    .fetch_all(pool)
-    .await?;
-    let mut resolved = Vec::new();
-    for id in due {
-        match retry_once(|| resolve_one_parked(pool, id)).await {
-            Ok(Some(state)) => resolved.push((id, state)),
-            Ok(None) => {}
-            Err(e) if is_retryable(&e) => tracing::warn!(approval = %id, error = %e, "expire_parked: skipped after a repeated deadlock"),
-            Err(e) => return Err(e),
+/// caller can announce and count each one exactly once (P9), and how many rows were skipped on a NON-retryable error.
+///
+/// A per-row error never discards the rows already committed in this call: it is logged (the id and the error, no content), the row is
+/// skipped, and the walk goes on. The candidates are read in keyset pages ordered by `(expires_at, id)`, each page starting after the
+/// last row of the previous one, so a persistently failing row (always first in that order) cannot starve the rows behind it. The walk
+/// stops at `limit` resolved rows, at `limit` skipped rows (the cap on skips per call), or when no candidate is left. `Err` is only for
+/// the candidate read itself, which has resolved nothing yet.
+pub async fn expire_parked_detailed(pool: &PgPool, limit: i64) -> anyhow::Result<(Vec<(Uuid, &'static str)>, u64)> {
+    let mut resolved: Vec<(Uuid, &'static str)> = Vec::new();
+    let mut errors = 0u64;
+    let mut skipped = 0i64;
+    let mut cursor: Option<(chrono::DateTime<chrono::Utc>, Uuid)> = None;
+    loop {
+        let (after_ts, after_id) = match cursor {
+            Some((ts, id)) => (Some(ts), Some(id)),
+            None => (None, None),
+        };
+        let due: Vec<(chrono::DateTime<chrono::Utc>, Uuid)> = sqlx::query_as(
+            "SELECT a.expires_at, a.id FROM approval_request a LEFT JOIN agent_run r ON r.id = a.agent_run_id \
+             WHERE a.parked AND a.state = 'pending' \
+               AND (a.expires_at <= now() OR r.id IS NULL OR r.status <> 'waiting' OR r.parked_call->>'approval_id' IS DISTINCT FROM a.id::text) \
+               AND ($2::timestamptz IS NULL OR (a.expires_at, a.id) > ($2, $3)) \
+             ORDER BY a.expires_at, a.id LIMIT $1",
+        )
+        .bind(limit)
+        .bind(after_ts)
+        .bind(after_id)
+        .fetch_all(pool)
+        .await?;
+        let fetched = due.len() as i64;
+        for (ts, id) in due {
+            cursor = Some((ts, id));
+            match retry_once(|| resolve_one_parked(pool, id)).await {
+                Ok(Some(state)) => resolved.push((id, state)),
+                Ok(None) => {}
+                Err(e) if is_retryable(&e) => {
+                    tracing::warn!(approval = %id, error = %e, "expire_parked: skipped after a repeated deadlock");
+                    skipped += 1;
+                }
+                Err(e) => {
+                    tracing::error!(approval = %id, error = %e, "expire_parked: a parked request failed to resolve; skipped");
+                    errors += 1;
+                    skipped += 1;
+                }
+            }
+            if resolved.len() as i64 >= limit || skipped >= limit {
+                return Ok((resolved, errors));
+            }
+        }
+        if fetched < limit {
+            return Ok((resolved, errors));
         }
     }
-    Ok(resolved)
 }
 
 /// One transaction of [`expire_parked`]: run lock, then request lock, then the decision by the rules above. Returns whether it resolved.

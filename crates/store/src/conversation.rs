@@ -1134,6 +1134,9 @@ pub struct EraseCounts {
     pub task_groups_removed: u64,
     /// `pending_retraction` rows deleted for the conversation's ref (docs/specs/2026-10-30-v2-conversation-context.md 7.3).
     pub pending_retractions: u64,
+    /// Parked approvals this erase cancelled as `(id, run profile, run mode)`; the run row is gone afterwards, so the label travels
+    /// here. A caller with the broadcast announces each (SSE `Resolved`, `cancelled` metric); the SSE snapshot recovers otherwise.
+    pub cancelled_approvals: Vec<(uuid::Uuid, String, String)>,
 }
 
 /// Erases the conversation `(instance, conversation_ref)` and everything derived from it, in ONE transaction
@@ -1417,12 +1420,14 @@ async fn erase_core(
         .fetch_all(&mut *tx)
         .await
         .context("erase: lock runs")?;
-    sqlx::query(
-        "UPDATE approval_request SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now() \
-         WHERE parked AND state = 'pending' AND agent_run_id = ANY($1)",
+    let cancelled_approvals: Vec<(uuid::Uuid, String, String)> = sqlx::query_as(
+        "UPDATE approval_request a SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now() \
+         FROM agent_run r \
+         WHERE r.id = a.agent_run_id AND a.parked AND a.state = 'pending' AND a.agent_run_id = ANY($1) \
+         RETURNING a.id, r.profile, r.mode",
     )
     .bind(&run_ids)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await
     .context("erase: cancel parked approvals")?;
 
@@ -1447,6 +1452,7 @@ async fn erase_core(
         hook_notices,
         task_groups_removed,
         pending_retractions,
+        cancelled_approvals,
     };
     // The fact of the erasure, not its content: the uuid and counts, never the ref. principal is NULL (a channel instance
     // is not a principal); the instance rides in `via`, which the admin audit view already shows.

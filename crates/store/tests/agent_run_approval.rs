@@ -1689,10 +1689,10 @@ async fn the_detailed_sweeps_name_the_requests_they_resolved() {
     let (_run, _t, due) = parked(&w, o).await;
     let (_run2, _t2, _live) = parked(&w, o).await;
     past_due(&w, due).await;
-    assert_eq!(ar::expire_parked_detailed(&w.pool, 10).await.unwrap(), vec![(due, "expired")]);
+    assert_eq!(ar::expire_parked_detailed(&w.pool, 10).await.unwrap(), (vec![(due, "expired")], 0));
     let (orphan_run, _t3, orphan) = parked(&w, o).await;
     sqlx::query("DELETE FROM agent_run WHERE id = $1").bind(orphan_run).execute(&w.pool).await.unwrap();
-    assert_eq!(ar::expire_parked_detailed(&w.pool, 10).await.unwrap(), vec![(orphan, "cancelled")]);
+    assert_eq!(ar::expire_parked_detailed(&w.pool, 10).await.unwrap(), (vec![(orphan, "cancelled")], 0));
     // Task end: the cancelled requests come back with the ended runs.
     let (run, t, a) = parked(&w, o).await;
     end_task(&w, t, "cancelled").await;
@@ -1722,4 +1722,44 @@ async fn declined_of_run_lists_only_this_runs_denied_and_expired_requests() {
 
 async fn w_principal(w: &World, approval: Uuid) -> Uuid {
     sqlx::query_scalar("SELECT principal FROM approval_request WHERE id = $1").bind(approval).fetch_one(&w.pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_failing_row_is_skipped_and_never_starves_or_discards_the_rows_behind_it() {
+    let w = world().await;
+    let o = Uuid::new_v4();
+    let (_r0, _t0, bad) = parked(&w, o).await;
+    let mut good = Vec::new();
+    for _ in 0..3 {
+        good.push(parked(&w, o).await.2);
+    }
+    // The failing row is the earliest due one, so it heads the candidate order on every call.
+    for (i, a) in std::iter::once(bad).chain(good.iter().copied()).enumerate() {
+        sqlx::query("UPDATE approval_request SET expires_at = now() - ($2 || ' seconds')::interval WHERE id = $1")
+            .bind(a)
+            .bind((100 - i).to_string())
+            .execute(&w.pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("CREATE FUNCTION boom() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'boom'; END; $$ LANGUAGE plpgsql")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "CREATE TRIGGER boom_trg BEFORE UPDATE ON approval_request FOR EACH ROW WHEN (OLD.id = '{bad}' AND NEW.state <> OLD.state) EXECUTE FUNCTION boom()"
+    ))
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    // limit 2: the failing row is skipped inside the batch and the two behind it are resolved and returned, not discarded.
+    let (resolved, errors) = ar::expire_parked_detailed(&w.pool, 2).await.unwrap();
+    assert_eq!(errors, 1);
+    assert_eq!(resolved, vec![(good[0], "expired"), (good[1], "expired")]);
+    assert_eq!(state(&w, bad).await.0, "pending");
+    assert_eq!(state(&w, good[0]).await.0, "expired");
+    // The next call still reaches the last good row past the failing one.
+    let (resolved, errors) = ar::expire_parked_detailed(&w.pool, 2).await.unwrap();
+    assert_eq!((resolved, errors), (vec![(good[2], "expired")], 1));
+    assert_eq!(state(&w, bad).await.0, "pending");
 }

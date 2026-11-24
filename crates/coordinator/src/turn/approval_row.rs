@@ -23,21 +23,50 @@ use super::control::TurnControl;
 /// run approval as `outcome` (`approved`, `denied`, `expired`, `cancelled`). Best effort: a failed read is logged and the stream recovers
 /// on the next snapshot. Returns the view for a caller that answers with it.
 pub async fn announce_parked_resolution(pool: &PgPool, turns: &TurnControl, id: uuid::Uuid, outcome: &'static str) -> Option<ApprovalView> {
-    let row = match approval_request::get(pool, id).await {
-        Ok(Some(row)) => row,
-        Ok(None) => return None,
+    announce_parked_resolution_or(pool, turns, id, outcome, None).await
+}
+
+/// [`announce_parked_resolution`] with a `fallback` view (built by the caller from data it already holds) used when the read-back fails,
+/// so a committed decision is still announced and counted, and the caller still has a body to answer with.
+pub async fn announce_parked_resolution_or(
+    pool: &PgPool,
+    turns: &TurnControl,
+    id: uuid::Uuid,
+    outcome: &'static str,
+    fallback: Option<ApprovalView>,
+) -> Option<ApprovalView> {
+    let view = match approval_request::get(pool, id).await {
+        Ok(Some(row)) => ApprovalView::from(&row),
+        Ok(None) => return fallback,
         Err(error) => {
             tracing::warn!(?error, approval = %id, "reading a resolved parked request to announce it failed");
-            return None;
+            fallback?
         }
     };
-    let view = ApprovalView::from(&row);
     if let Some(label) = &view.agent_run {
         let mode: &'static str = if label.mode == "foreground" { "foreground" } else { "background" };
         super::agent::run_metrics::record_approval(&label.profile, mode, outcome);
     }
     turns.approvals().emit(ApprovalEvent::Resolved(view.clone()));
     Some(view)
+}
+
+/// Announces the parked approvals an ERASE cancelled (`(id, run profile, run mode)`, returned by the store's erase paths: the run row is
+/// gone by then, so the label travels with the id). Emits SSE `Resolved` and counts `cancelled`. Best effort, after the commit.
+pub async fn announce_erased_approvals(pool: &PgPool, turns: &TurnControl, cancelled: &[(uuid::Uuid, String, String)]) {
+    for (id, profile, mode) in cancelled {
+        match approval_request::get(pool, *id).await {
+            Ok(Some(row)) => {
+                let mut view = ApprovalView::from(&row);
+                view.agent_run = Some(super::approval::AgentRunLabel { id: row.agent_run_id.unwrap_or(*id), profile: profile.clone(), mode: mode.clone() });
+                let m: &'static str = if mode == "foreground" { "foreground" } else { "background" };
+                super::agent::run_metrics::record_approval(profile, m, "cancelled");
+                turns.approvals().emit(ApprovalEvent::Resolved(view));
+            }
+            Ok(None) => {}
+            Err(error) => tracing::warn!(?error, approval = %id, "reading an erased parked request to announce it failed; the snapshot recovers"),
+        }
+    }
 }
 
 /// How long a resolved row is kept (spec section 3).

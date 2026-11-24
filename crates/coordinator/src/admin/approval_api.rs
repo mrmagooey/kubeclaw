@@ -181,11 +181,19 @@ pub(crate) async fn decide_parked_route(
         Decision::Approve => (ParkedDecision::Approve, "approved"),
         Decision::Deny => (ParkedDecision::Deny, "denied"),
     };
+    // Read BEFORE the decision, so a failed read-back after the commit still has a view to announce and answer with.
+    let Some(prior) = approval_request::get(&state.pool, id).await.map_err(internal)? else {
+        return Ok(None);
+    };
     match approval_request::decide_parked(&state.pool, id, parked_decision, decider, digest, resolution).await.map_err(internal)? {
         DecideOutcome::Decided { .. } => {
-            let view = crate::turn::approval_row::announce_parked_resolution(&state.pool, &state.turns, id, outcome).await;
-            // The decision is committed; a failed read-back only costs the body, never the decision.
-            Ok(Some(view.ok_or_else(AdminError::internal)?))
+            let mut fallback = ApprovalView::from(&prior);
+            fallback.state = if outcome == "approved" { ApprovalState::Approved } else { ApprovalState::Denied };
+            fallback.resolution = Resolution::parse(resolution);
+            fallback.decided_at = Some(chrono::Utc::now());
+            // The decision is committed; a failed read-back only costs the stored body, never the decision (200 with the view in hand).
+            let view = crate::turn::approval_row::announce_parked_resolution_or(&state.pool, &state.turns, id, outcome, Some(fallback)).await;
+            Ok(view)
         }
         DecideOutcome::NotFound => Ok(None),
         DecideOutcome::Mismatch => Err(AdminError::conflict(

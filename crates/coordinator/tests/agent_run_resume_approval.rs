@@ -42,6 +42,7 @@ const LEASE: Duration = Duration::from_secs(60);
 const DECLINED: &str = "The user declined this tool call.";
 const OPERATOR_DENIED: &str = "An operator declined this tool call.";
 const EXPIRED: &str = "This tool call was not approved before the approval request expired.";
+const INCONSISTENT: &str = "The approval record for this tool call could not be verified, so the tool call was not run.";
 const NOT_RUN: &str = "Not run: an earlier call in this step is waiting for approval. Call it again later.";
 
 // ------------------------------------------------------------------------------------------------ the model
@@ -313,6 +314,11 @@ async fn requests(pool: &PgPool) -> Vec<(Uuid, String, Option<String>, String)> 
     sqlx::query_as("SELECT id, state, resolution, arguments_sha256 FROM approval_request ORDER BY created_at, id").fetch_all(pool).await.unwrap()
 }
 
+/// Puts every request one minute past its expiry (the deterministic stand-in for waiting out a short ttl).
+async fn back_date(pool: &PgPool) {
+    sqlx::query("UPDATE approval_request SET expires_at = now() - interval '1 minute'").execute(pool).await.unwrap();
+}
+
 async fn the_request(pool: &PgPool) -> (Uuid, String) {
     let r = requests(pool).await;
     assert_eq!(r.len(), 1, "{r:?}");
@@ -519,10 +525,10 @@ async fn deny_puts_the_refusal_in_the_transcript_and_the_repeat_is_refused_also_
 
 #[tokio::test]
 async fn an_expired_request_resumes_the_run_with_the_expiry_text() {
-    let w = world("rs_expire", vec![park_batch("x@y"), text("REPORT")], Duration::from_secs(1), 0).await;
+    let w = world("rs_expire", vec![park_batch("x@y"), text("REPORT")], Duration::from_secs(3600), 0).await;
     let (id, sha) = the_request(&w.pool).await;
     let events = w.a.deps.turn_control.approvals().subscribe();
-    tokio::time::sleep(Duration::from_millis(1300)).await;
+    back_date(&w.pool).await;
     // Past its expiry (swept or not) a decision is refused and nothing resumes.
     let (code, v) = decide(&w.a, &w.a.alice, id, "approve", &sha).await;
     assert_eq!((code, v["code"].as_str(), v["state"].as_str()), (409, Some("not_pending"), Some("expired")), "{v}");
@@ -697,18 +703,15 @@ async fn a_decision_racing_expiry_and_task_end_has_exactly_one_winner() {
     let w = world("rs_race_all", vec![park_batch("x@y"), text("REPORT")], Duration::from_secs(3600), 0).await;
     let (id, sha) = the_request(&w.pool).await;
     let events = w.a.deps.turn_control.approvals().subscribe();
-    sqlx::query("UPDATE approval_request SET expires_at = now() + interval '600 milliseconds'").execute(&w.pool).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(560)).await;
+    // Deterministic: the request is already past its expiry (back-dated in SQL, no wall-clock wait), so the three writers race over a row
+    // that is due; whatever order they land in, exactly one wins.
+    back_date(&w.pool).await;
     let (ended, decided, passed) = tokio::join!(
         async {
-            tokio::time::sleep(Duration::from_millis(20)).await;
             sqlx::query("UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'test'").execute(&w.pool).await.unwrap();
         },
         decide(&w.a, &w.a.alice, id, "approve", &sha),
-        async {
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            pass(&w.a).await;
-        }
+        pass(&w.a)
     );
     let _ = (ended, passed);
     pass(&w.a).await; // whatever the first pass found not due yet
@@ -822,4 +825,158 @@ async fn an_approval_is_not_consumed_by_a_call_whose_arguments_digest_changed_al
     let call = parked_call(&w.pool).await.expect("parked again");
     assert_eq!((call["canonical_args"].as_str(), call["rewritten_by"].as_str()), (Some("{\"to\":\"second@y\"}"), Some("guard")));
     assert_eq!(requests(&w.pool).await.len(), 2);
+}
+
+/// Approves the one parked request of a fresh world, tampers with ONE stored field (`parked_call` and/or the request row, by `tamper`), then
+/// resumes with the unchanged call on the same instance.
+async fn approved_then_tampered(profile: &str, tamper: &[&str]) -> W {
+    let w = world(profile, vec![park_batch("x@y"), text("REPORT"), text("REPORT")], Duration::from_secs(3600), 0).await;
+    let (id, sha) = the_request(&w.pool).await;
+    assert_eq!(decide(&w.a, &w.a.alice, id, "approve", &sha).await.0, 200);
+    for sql in tamper {
+        sqlx::query(sql).execute(&w.pool).await.unwrap();
+    }
+    resume(&w.a).await;
+    w
+}
+
+#[tokio::test]
+async fn an_approval_whose_reasons_alone_differ_parks_again() {
+    let w = approved_then_tampered(
+        "rs_reasons_only",
+        &["UPDATE agent_run SET parked_call = jsonb_set(parked_call, '{reasons}', '[\"something_else\"]'::jsonb)", "UPDATE approval_request SET reasons = '[\"something_else\"]'::jsonb"],
+    )
+    .await;
+    assert!(sends(&w.a).is_empty(), "the approval was for other reasons: nothing runs");
+    assert_eq!(run_status(&w.pool).await, "waiting");
+    assert_eq!(requests(&w.pool).await.len(), 2);
+}
+
+#[tokio::test]
+async fn an_approval_whose_rewritten_by_alone_differs_parks_again() {
+    let w = approved_then_tampered(
+        "rs_rewrite_only",
+        &["UPDATE agent_run SET parked_call = jsonb_set(parked_call, '{rewritten_by}', '\"some_guard\"'::jsonb)", "UPDATE approval_request SET rewritten_by = 'some_guard'"],
+    )
+    .await;
+    assert!(sends(&w.a).is_empty(), "the approval was for a call rewritten by another guard: nothing runs");
+    assert_eq!(run_status(&w.pool).await, "waiting");
+    assert_eq!(requests(&w.pool).await.len(), 2);
+}
+
+#[tokio::test]
+async fn an_approval_whose_tool_alone_differs_parks_again() {
+    let w = approved_then_tampered(
+        "rs_tool_only",
+        &["UPDATE agent_run SET parked_call = jsonb_set(parked_call, '{tool}', '\"mail__other\"'::jsonb)", "UPDATE approval_request SET tool = 'mail__other'"],
+    )
+    .await;
+    assert!(sends(&w.a).is_empty(), "the approval was for another tool: nothing runs");
+    assert_eq!(run_status(&w.pool).await, "waiting");
+    assert_eq!(requests(&w.pool).await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_parked_call_that_disagrees_with_its_request_row_fails_closed() {
+    // Each field the resume cross-checks, tampered on the request row alone: the call is refused (with the stored text, which also clears
+    // `parked_call`), it never runs, and no new request is raised.
+    for (name, sql) in [
+        ("digest", format!("UPDATE approval_request SET arguments_sha256 = '{}'", "f".repeat(64))),
+        ("principal", "UPDATE approval_request SET principal = (SELECT id FROM \"user\" WHERE username = 'bob')".to_string()),
+        ("tool", "UPDATE approval_request SET tool = 'mail__other'".to_string()),
+        ("run", "UPDATE approval_request SET agent_run_id = NULL".to_string()),
+    ] {
+        let w = approved_then_tampered(&format!("rs_inconsistent_{name}"), &[&sql]).await;
+        assert_eq!(run_status(&w.pool).await, "completed", "{name}");
+        assert!(sends(&w.a).is_empty(), "{name}: the call never runs");
+        assert_eq!(request_results(&w.a.router.requests()[1], "g"), vec![INCONSISTENT.to_string()], "{name}");
+        assert_eq!(parked_call(&w.pool).await, None, "{name}: parked_call is cleared");
+        assert_eq!(requests(&w.pool).await.len(), 1, "{name}: no new request");
+    }
+}
+
+#[tokio::test]
+async fn an_approval_is_not_consumed_by_the_same_call_under_another_tool_use_id() {
+    // Approved once, the call `g` runs exactly once. The model then repeats the same tool with the same arguments under a DIFFERENT id:
+    // that is a new call, so the gate asks again (a new request, the run parks again) and nothing else runs.
+    let w = world("rs_other_id", vec![park_batch("x@y"), calls(&[("g2", "mail__send", json!({"to": "x@y"}))]), text("REPORT")], Duration::from_secs(3600), 0).await;
+    let (id, sha) = the_request(&w.pool).await;
+    assert_eq!(decide(&w.a, &w.a.alice, id, "approve", &sha).await.0, 200);
+    let mut events = w.a.deps.turn_control.approvals().subscribe();
+    resume(&w.a).await;
+    assert_eq!(sends(&w.a), vec![json!({"to": "x@y"})], "only the approved call ran");
+    assert_eq!(run_status(&w.pool).await, "waiting", "the repeat under another id parks again");
+    let r = requests(&w.pool).await;
+    assert_eq!((r.len(), r[1].1.as_str()), (2, "pending"), "{r:?}");
+    assert_eq!(parked_call(&w.pool).await.expect("parked_call")["tool_use_id"], "g2");
+    // (d) the Created event of that new request carries no arguments, serialized the way the SSE stream sends it.
+    let created = tokio::time::timeout(WAIT, async {
+        loop {
+            if let ApprovalEvent::Created(v) = events.recv().await.expect("the event stream") {
+                return v;
+            }
+        }
+    })
+    .await
+    .expect("a created event");
+    assert_eq!(created.id, r[1].0);
+    assert!(serde_json::to_value(&created).unwrap().get("arguments").is_none(), "Created carries no arguments");
+}
+
+/// Reads the stream until `needle` shows up, returning everything read.
+async fn sse_until(resp: &mut reqwest::Response, needle: &str) -> String {
+    tokio::time::timeout(WAIT, async {
+        let mut seen = String::new();
+        while !seen.contains(needle) {
+            let chunk = resp.chunk().await.unwrap().expect("the stream ended");
+            seen.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        seen
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no `{needle}` on the stream"))
+}
+
+#[tokio::test]
+async fn the_operator_list_and_the_sse_stream_carry_no_arguments() {
+    let w = world("rs_no_args", vec![park_batch("secret@y"), text("REPORT")], Duration::from_secs(3600), 0).await;
+    let (id, sha) = the_request(&w.pool).await;
+    let (code, list) = api(&w.a, &w.a.op, "GET", "/admin/approvals?state=pending", None).await;
+    assert_eq!(code, 200, "{list}");
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    assert!(!list.to_string().contains("secret@y") && list["items"][0].get("arguments").is_none(), "{list}");
+    let mut sse = w.a.http.get(format!("http://{}/v1/approvals/events", w.a.addr)).bearer_auth(&w.a.alice).send().await.unwrap();
+    let snapshot = sse_until(&mut sse, &id.to_string()).await;
+    assert!(!snapshot.contains("\"arguments\"") && !snapshot.contains("secret@y"), "{snapshot}");
+    assert_eq!(decide(&w.a, &w.a.alice, id, "approve", &sha).await.0, 200);
+    let resolved = sse_until(&mut sse, "\"state\":\"approved\"").await;
+    assert!(resolved.contains("approval.resolved"), "{resolved}");
+    assert!(!resolved.contains("\"arguments\"") && !resolved.contains("secret@y"), "{resolved}");
+}
+
+#[tokio::test]
+async fn another_users_approvals_key_cannot_decide_and_nothing_moves() {
+    let w = world("rs_bob_key", vec![park_batch("x@y"), text("REPORT")], Duration::from_secs(3600), 0).await;
+    let (id, sha) = the_request(&w.pool).await;
+    // `bob` above is a password session. Here he holds a real `approvals: true` API key of his own.
+    let r = w
+        .a
+        .http
+        .post(format!("http://{}/admin/users/bob/api-keys", w.a.addr))
+        .bearer_auth(&w.a.bob)
+        .json(&json!({"name": "bobs", "approvals": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "{:?}", r.text().await);
+    let key = r.json::<Value>().await.unwrap()["key"].as_str().unwrap().to_string();
+    let (code, list) = api(&w.a, &key, "GET", "/v1/approvals?state=pending", None).await;
+    assert_eq!((code, list["items"].as_array().map(Vec::len)), (200, Some(0)), "the key works, and sees none of alice's");
+    for decision in ["approve", "deny"] {
+        let (code, _) = decide(&w.a, &key, id, decision, &sha).await;
+        assert_eq!(code, 404, "bob's key may not {decision} alice's request");
+    }
+    assert_eq!(requests(&w.pool).await[0].1, "pending");
+    assert_eq!(run_status(&w.pool).await, "waiting");
+    assert!(approval_audits(&w.pool).await.is_empty());
 }
