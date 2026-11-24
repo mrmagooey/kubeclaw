@@ -3,7 +3,7 @@
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool, Row};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -488,6 +488,11 @@ pub async fn recover_expired(pool: &PgPool, limit: i64, max_resumes: i32) -> any
 
 /// T3 backstop: deletes the transcript rows of runs that ended (not `pending`, not `running`) more than `grace` ago. Only a code path that
 /// forgot its own delete can leave any. Returns the number of rows deleted.
+///
+/// BACKSTOP ONLY: every ending path (`finish`, `recover_expired`, `finish_pending_of_ended_tasks`) deletes the transcript itself in the same
+/// transaction, so in a healthy system `agent_run_message` holds rows of live (`running`/`pending`) runs only and this finds nothing. That is
+/// why it needs no index on `ended_at`: it runs rarely, the table is small by construction, and the join is driven by the primary key
+/// `(run_id, seq)` of `agent_run_message`. Do not rely on it for correctness.
 pub async fn sweep_ended_transcripts(pool: &PgPool, grace: Duration) -> anyhow::Result<u64> {
     Ok(sqlx::query(
         "DELETE FROM agent_run_message m USING agent_run r \
@@ -506,6 +511,8 @@ pub enum Appended {
     Fenced,
 }
 
+/// The outcome of [`compact_transcript`]: the compaction was written (`Compacted`) or a foreign owner, a stale execution or an ended run
+/// fenced it and nothing changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Compacted {
     Compacted,
@@ -538,7 +545,9 @@ pub async fn append_transcript(
         return Ok(Appended::Fenced);
     }
     for (i, (role, content, prompt_tokens)) in rows.iter().enumerate() {
-        let seq = first_seq + i32::try_from(i)?;
+        let seq = first_seq
+            .checked_add(i32::try_from(i)?)
+            .ok_or_else(|| anyhow::anyhow!("transcript seq overflow: first_seq {first_seq} + {i}"))?;
         let mut content = (*content).clone();
         crate::text::scrub_nul(&mut content);
         sqlx::query("INSERT INTO agent_run_message (run_id, seq, role, content, prompt_tokens) VALUES ($1, $2, $3, $4, $5)")
@@ -563,12 +572,13 @@ async fn write_counts(
     c: &RunCounts,
     compaction: Option<(&str, i32)>,
 ) -> anyhow::Result<bool> {
-    let summary = compaction.map(|c| c.0.replace('\0', "\u{FFFD}"));
+    let summary = compaction.map(|c| crate::text::scrub_nul_str(c.0).into_owned());
     let through = compaction.map(|c| c.1);
     Ok(sqlx::query(
         "UPDATE agent_run SET iterations = $4, tool_calls = $5, model_calls = $6, input_tokens = $7, output_tokens = $8, \
             transcript_summary = CASE WHEN $9::int IS NULL THEN transcript_summary ELSE $10 END, \
-            compacted_through_seq = COALESCE($9, compacted_through_seq), \
+            compacted_through_seq = CASE WHEN $9::int IS NULL THEN compacted_through_seq \
+                                         ELSE GREATEST(COALESCE(compacted_through_seq, 0), $9) END, \
             compactions = compactions + CASE WHEN $9::int IS NULL THEN 0 ELSE 1 END \
          WHERE id = $1 AND owner_instance = $2 AND execution = $3 AND status = 'running'",
     )
@@ -604,7 +614,8 @@ pub async fn mark_not_resumable(pool: &PgPool, run: Uuid, owner: Uuid, execution
 }
 
 /// T9: ONE transaction. The first statement is the conditional counters UPDATE (lock and fence) that also stores the summary, the cut and
-/// `compactions + 1`; then the rows folded into the summary (`seq <= through_seq`) are deleted. No row from the first statement:
+/// `compactions + 1` (the cut never moves backwards: `GREATEST` with the stored one, so a stale smaller `through_seq` only re-deletes rows
+/// that are already gone); then the rows folded into the summary (`seq <= through_seq`) are deleted. No row from the first statement:
 /// [`Compacted::Fenced`], nothing deleted.
 pub async fn compact_transcript(
     conn: &mut PgConnection,
@@ -624,18 +635,34 @@ pub async fn compact_transcript(
     Ok(Compacted::Compacted)
 }
 
-/// T7: the summary, the cut and the stored rows after it, in `seq` order.
+/// T7: the summary, the cut and the stored rows after it, in `seq` order. The head and the rows come from ONE statement (one snapshot), so
+/// a concurrent compaction cannot drop rows between them. The rows are the CONTIGUOUS run starting at `compacted_through + 1` (1 when there
+/// is no cut): the first gap ends the list, so a hole never yields a transcript with a missing middle.
 pub async fn load_transcript(pool: &PgPool, run: Uuid) -> anyhow::Result<(Option<String>, Option<i32>, Vec<StoredRow>)> {
-    let head: Option<(Option<String>, Option<i32>)> =
-        sqlx::query_as("SELECT transcript_summary, compacted_through_seq FROM agent_run WHERE id = $1").bind(run).fetch_optional(pool).await?;
-    let (summary, through) = head.unwrap_or((None, None));
-    let rows = sqlx::query_as::<_, StoredRow>(
-        "SELECT seq, role, content, prompt_tokens FROM agent_run_message WHERE run_id = $1 AND seq > COALESCE($2, 0) ORDER BY seq",
+    let recs = sqlx::query(
+        "SELECT a.transcript_summary, a.compacted_through_seq, m.seq, m.role, m.content, m.prompt_tokens \
+         FROM agent_run a LEFT JOIN agent_run_message m ON m.run_id = a.id AND m.seq > COALESCE(a.compacted_through_seq, 0) \
+         WHERE a.id = $1 ORDER BY m.seq",
     )
     .bind(run)
-    .bind(through)
     .fetch_all(pool)
     .await?;
+    let Some(first) = recs.first() else { return Ok((None, None, Vec::new())) };
+    let summary: Option<String> = first.try_get("transcript_summary")?;
+    let through: Option<i32> = first.try_get("compacted_through_seq")?;
+    let mut rows: Vec<StoredRow> = Vec::new();
+    let mut expect = through.unwrap_or(0).checked_add(1).ok_or_else(|| anyhow::anyhow!("transcript cut overflow"))?;
+    for r in &recs {
+        let Some(seq) = r.try_get::<Option<i32>, _>("seq")? else { break };
+        if seq != expect {
+            break;
+        }
+        rows.push(StoredRow { seq, role: r.try_get("role")?, content: r.try_get("content")?, prompt_tokens: r.try_get("prompt_tokens")? });
+        expect = match expect.checked_add(1) {
+            Some(n) => n,
+            None => break,
+        };
+    }
     Ok((summary, through, rows))
 }
 

@@ -911,3 +911,139 @@ async fn deleting_the_conversation_deletes_the_transcript() {
     sqlx::query("DELETE FROM conversation WHERE id = $1").bind(w.conv).execute(&w.pool).await.unwrap();
     assert_eq!(msgs(&w, id).await, 0);
 }
+
+// ---- review fixes: deterministic concurrency, recovery of a dead background task, gaps, monotone cut ----
+
+/// Waits until some other backend of this database is blocked on a lock (no sleeps tied to timing, only a bounded poll).
+async fn wait_for_lock_waiter(pool: &PgPool) {
+    for _ in 0..500 {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if n > 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("no backend ever blocked on a lock");
+}
+
+async fn append_in(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, run: Uuid, owner: Uuid, first: i32) -> Appended {
+    let c = json!([{"type": "text", "text": "x"}]);
+    agent_run::append_transcript(&mut **tx, run, owner, 0, first, &[("assistant", &c, Some(1))], &counts(2)).await.unwrap()
+}
+
+#[tokio::test]
+async fn t12_an_append_in_flight_before_finish_is_deleted_by_finish() {
+    let w = world().await;
+    let a = Uuid::new_v4();
+    let (id, _) = claimed_background(&w, a).await;
+    append(&w, id, a, 0, 1, 2, &counts(1)).await;
+    let mut tx_a = w.pool.begin().await.unwrap();
+    assert_eq!(append_in(&mut tx_a, id, a, 3).await, Appended::Appended); // holds the row lock, uncommitted
+    let pool = w.pool.clone();
+    let fin = tokio::spawn(async move { agent_run::finish_pooled(&pool, id, a, 0, RunStatus::Completed, &RunCounts::default(), "").await.unwrap() });
+    wait_for_lock_waiter(&w.pool).await;
+    tx_a.commit().await.unwrap();
+    assert!(fin.await.unwrap(), "finish moved the row once A committed");
+    assert_eq!(msgs(&w, id).await, 0, "the DELETE is a later statement, so it sees A's committed row");
+}
+
+#[tokio::test]
+async fn t12_an_append_blocked_behind_finish_is_fenced_and_inserts_nothing() {
+    let w = world().await;
+    let a = Uuid::new_v4();
+    let (id, _) = claimed_background(&w, a).await;
+    append(&w, id, a, 0, 1, 2, &counts(1)).await;
+    let mut tx_b = w.pool.begin().await.unwrap();
+    assert!(agent_run::finish(&mut tx_b, id, a, 0, RunStatus::Completed, &RunCounts::default(), "").await.unwrap()); // uncommitted
+    let pool = w.pool.clone();
+    let app = tokio::spawn(async move {
+        let mut conn = pool.acquire().await.unwrap();
+        let c = json!([{"type": "text", "text": "late"}]);
+        agent_run::append_transcript(&mut conn, id, a, 0, 3, &[("assistant", &c, None)], &counts(3)).await.unwrap()
+    });
+    wait_for_lock_waiter(&w.pool).await;
+    tx_b.commit().await.unwrap();
+    assert_eq!(app.await.unwrap(), Appended::Fenced);
+    assert_eq!(msgs(&w, id).await, 0);
+}
+
+#[tokio::test]
+async fn t6_recover_skips_a_row_locked_by_an_append_in_flight() {
+    let w = world().await;
+    let a = Uuid::new_v4();
+    let (id, _) = claimed_background(&w, a).await;
+    append(&w, id, a, 0, 1, 2, &counts(1)).await;
+    expire(&w, id).await;
+    let mut tx_a = w.pool.begin().await.unwrap();
+    assert_eq!(append_in(&mut tx_a, id, a, 3).await, Appended::Appended);
+    let r = agent_run::recover_expired(&w.pool, 10, 2).await.unwrap();
+    assert!(r.requeued.is_empty() && r.failed.is_empty(), "SKIP LOCKED passes over the locked row");
+    tx_a.commit().await.unwrap();
+    let row = agent_run::get(&w.pool, id).await.unwrap().unwrap();
+    assert_eq!(row.status, "running");
+    assert_eq!(msgs(&w, id).await, 3);
+}
+
+#[tokio::test]
+async fn recover_fails_a_background_row_whose_task_is_not_running() {
+    let w = world().await;
+    let a = Uuid::new_v4();
+    let (id, task) = claimed_background(&w, a).await;
+    append(&w, id, a, 0, 1, 2, &counts(1)).await;
+    sqlx::query("UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'test' WHERE id = $1").bind(task).execute(&w.pool).await.unwrap();
+    expire(&w, id).await;
+    let r = agent_run::recover_expired(&w.pool, 10, 5).await.unwrap();
+    assert!(r.requeued.is_empty());
+    assert_eq!(r.failed.iter().map(|x| x.id).collect::<Vec<_>>(), vec![id]);
+    assert_eq!(msgs(&w, id).await, 0);
+}
+
+#[tokio::test]
+async fn load_transcript_stops_at_the_first_gap() {
+    let w = world().await;
+    let a = Uuid::new_v4();
+    let (id, _) = claimed_background(&w, a).await;
+    append(&w, id, a, 0, 1, 5, &counts(1)).await;
+    sqlx::query("DELETE FROM agent_run_message WHERE run_id = $1 AND seq = 3").bind(id).execute(&w.pool).await.unwrap();
+    let (_, _, rows) = agent_run::load_transcript(&w.pool, id).await.unwrap();
+    assert_eq!(rows.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![1, 2]);
+    // a hole right after the cut: the first row must be cut + 1
+    let mut conn = w.pool.acquire().await.unwrap();
+    agent_run::compact_transcript(&mut conn, id, a, 0, "S", 1, &counts(2)).await.unwrap();
+    sqlx::query("DELETE FROM agent_run_message WHERE run_id = $1 AND seq = 2").bind(id).execute(&w.pool).await.unwrap();
+    let (_, through, rows) = agent_run::load_transcript(&w.pool, id).await.unwrap();
+    assert_eq!((through, rows.len()), (Some(1), 0));
+    // an unknown run loads empty
+    assert_eq!(agent_run::load_transcript(&w.pool, Uuid::new_v4()).await.unwrap(), (None, None, vec![]));
+}
+
+#[tokio::test]
+async fn compaction_never_moves_the_cut_backwards() {
+    let w = world().await;
+    let a = Uuid::new_v4();
+    let (id, _) = claimed_background(&w, a).await;
+    append(&w, id, a, 0, 1, 5, &counts(1)).await;
+    let mut conn = w.pool.acquire().await.unwrap();
+    agent_run::compact_transcript(&mut conn, id, a, 0, "S1", 4, &counts(2)).await.unwrap();
+    agent_run::compact_transcript(&mut conn, id, a, 0, "S2", 2, &counts(3)).await.unwrap();
+    let (_, through, rows) = agent_run::load_transcript(&w.pool, id).await.unwrap();
+    assert_eq!((through, rows.iter().map(|r| r.seq).collect::<Vec<_>>()), (Some(4), vec![5]));
+}
+
+#[tokio::test]
+async fn append_refuses_a_seq_overflow() {
+    let w = world().await;
+    let a = Uuid::new_v4();
+    let (id, _) = claimed_background(&w, a).await;
+    let c = json!([]);
+    let mut conn = w.pool.acquire().await.unwrap();
+    let rows = [("assistant", &c, None), ("assistant", &c, None)];
+    let r = agent_run::append_transcript(&mut conn, id, a, 0, i32::MAX, &rows, &counts(1)).await;
+    assert!(r.is_err());
+    assert_eq!(msgs(&w, id).await, 0);
+}
