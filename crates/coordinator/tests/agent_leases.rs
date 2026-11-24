@@ -675,7 +675,7 @@ async fn the_task_sweep_completes_a_task_left_running() {
     for (name, preview, ended_ago_secs) in [("lost", "done", 120), ("recovered", RECOVERED_PREVIEW, 120), ("fresh", "done", 5)] {
         let (run, task) = background_run_with_open_task(&w, owner, name).await;
         let status = if preview == RECOVERED_PREVIEW { RunStatus::Failed } else { RunStatus::Completed };
-        assert!(agent_run::finish(&w.pool, run, owner, status, &RunCounts::default(), preview).await.unwrap());
+        assert!(agent_run::finish_pooled(&w.pool, run, owner, 0, status, &RunCounts::default(), preview).await.unwrap());
         sqlx::query("UPDATE agent_run SET ended_at = now() - make_interval(secs => $2) WHERE id = $1").bind(run).bind(ended_ago_secs as f64).execute(&w.pool).await.unwrap();
         cases.push((name, task));
     }

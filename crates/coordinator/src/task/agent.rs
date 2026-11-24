@@ -140,7 +140,12 @@ pub async fn start_pending(deps: &Arc<TurnDeps>) -> anyhow::Result<usize> {
 /// a single attempt that failed: steps 2 and 3 make ONE attempt per row, no backoff, and stop for the pass after `RECOVERY_MAX_FAILURES` timeouts or errors, so a failing database cannot stall the pass for more than a few attempts while one row that keeps failing cannot starve the rows behind it), with `coordinator_restarted` for a recovered row and `RESULT_LOST_TEXT` otherwise. `AlreadyCompleted` and
 /// `NotRunning` are fine everywhere: the deadline sweeper remains the backstop.
 async fn recover_dead_runs(deps: &Arc<TurnDeps>) -> anyhow::Result<()> {
-    let recovered = agent_run::recover_expired(&deps.pool, RECOVERY_LIMIT).await?;
+    // Task 2 adds the config; 0 keeps cycle 5 behaviour (nothing is requeued).
+    const MAX_RESUMES: i32 = 0;
+    let agent_run::Recovered { requeued, failed: recovered } = agent_run::recover_expired(&deps.pool, RECOVERY_LIMIT, MAX_RESUMES).await?;
+    for row in &requeued {
+        tracing::warn!(run = %row.id, mode = %row.mode, resume_count = row.resume_count, "a subagent run whose owner stopped was re-queued");
+    }
     for row in &recovered {
         run_metrics::record_run(&row.profile, mode_label(&row.mode), "failed", 0, row.input_tokens, row.output_tokens);
         tracing::warn!(run = %row.id, mode = %row.mode, "a subagent run whose owner stopped was recovered (failed)");
@@ -186,9 +191,9 @@ fn spawn_run(deps: &Arc<TurnDeps>, row: RunRow, claimed_at: tokio::time::Instant
     let owner = deps.background.instance_id();
     let Some(task_id) = row.task_id.map(TaskId) else {
         // A claimed row always has its task (the claim joins it); a SET NULL since then means the task was erased.
-        let (pool, id) = (deps.pool.clone(), row.id);
+        let (pool, id, execution) = (deps.pool.clone(), row.id, row.execution);
         tokio::spawn(async move {
-            let _ = agent_run::finish(&pool, id, owner, RunStatus::Cancelled, &RunCounts::default(), "the task of this run no longer exists").await;
+            let _ = agent_run::finish_pooled(&pool, id, owner, execution, RunStatus::Cancelled, &RunCounts::default(), "the task of this run no longer exists").await;
         });
         return;
     };
@@ -540,7 +545,7 @@ async fn attempt_in_tx(deps: &TurnDeps, end: &RunEnd<'_>) -> anyhow::Result<Opti
         // An erased task: nothing can complete; the row ends like any ended task.
         None => (RunStatus::Cancelled, stopped_preview(RunStatus::Cancelled)),
     };
-    if !agent_run::finish(&mut *tx, run_id, owner, status, ending.counts, preview).await? {
+    if !agent_run::finish(&mut tx, run_id, owner, 0, status, ending.counts, preview).await? {
         return Ok(None); // fenced: the transaction is dropped, i.e. rolled back
     }
     if running {
@@ -660,6 +665,12 @@ mod tests {
             started_via: None,
             owner_instance: None,
             lease_until: None,
+            resume_count: 0,
+            compactions: 0,
+            resumable: true,
+            execution: 0,
+            transcript_summary: None,
+            compacted_through_seq: None,
         }
     }
 

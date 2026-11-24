@@ -137,7 +137,7 @@ impl Drop for RunRowGuard {
             return;
         };
         handle.spawn(async move {
-            match agent_run::finish(&pool, run_id, owner, RunStatus::Cancelled, &spent, "the run ended before it finished").await {
+            match agent_run::finish_pooled(&pool, run_id, owner, 0, RunStatus::Cancelled, &spent, "the run ended before it finished").await {
                 Ok(true) if !already_recorded => {
                     run_metrics::record_run(&profile, mode, RunStatus::Cancelled.as_str(), millis, spent.input_tokens, spent.output_tokens);
                 }
@@ -160,7 +160,7 @@ impl std::fmt::Debug for RunRowGuard {
 /// failed twice.
 pub(crate) async fn finish_with_retry(pool: &sqlx::PgPool, run_id: Uuid, owner: Uuid, status: RunStatus, counts: &RunCounts, preview: &str) -> Option<bool> {
     for attempt in 0..2 {
-        match agent_run::finish(pool, run_id, owner, status, counts, preview).await {
+        match agent_run::finish_pooled(pool, run_id, owner, 0, status, counts, preview).await {
             Ok(wrote) => return Some(wrote),
             Err(error) => tracing::warn!(?error, run = %run_id, attempt, "could not finish the agent_run row"),
         }
@@ -717,7 +717,7 @@ pub fn profile_snapshot(p: &AgentProfile) -> Value {
 /// disarms its `RunRowGuard` only then (M4), so a failed close is retried by the guard's drop.
 pub async fn abandon(pool: &sqlx::PgPool, run_id: Uuid, owner: Uuid) -> bool {
     let counts = RunCounts::default();
-    match agent_run::finish(pool, run_id, owner, RunStatus::Cancelled, &counts, "the call was refused before the run started").await {
+    match agent_run::finish_pooled(pool, run_id, owner, 0, RunStatus::Cancelled, &counts, "the call was refused before the run started").await {
         Ok(_) => true,
         Err(error) => {
             tracing::warn!(?error, %run_id, "could not close the agent_run row of a refused subagent call");
@@ -786,7 +786,7 @@ pub(super) async fn dispatch_foreground(
     };
     let started = std::time::Instant::now();
     // D4: the on_tool_call guards have passed (admission is past them): the task is stored now, never for a refused call.
-    if let Err(error) = agent_run::set_task_text(&env.deps.pool, adm.run_id, adm.owner, &adm.task).await {
+    if let Err(error) = agent_run::set_task_text(&env.deps.pool, adm.run_id, adm.owner, 0, &adm.task).await {
         tracing::warn!(?error, run = %adm.run_id, "could not store the task text of a foreground subagent run");
     }
     let inner = inner_context(env.ctx, adm.run_id);
