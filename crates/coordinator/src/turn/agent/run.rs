@@ -9,7 +9,7 @@ use crate::task::background::AGENT_ATTEMPT_TIMEOUT;
 use crate::turn::tools::{CallMeta, ToolSource, VisibleTool};
 use crate::turn::{
     schedule, context, end_batch_on_failure, drive_parallel_segment, drive_serial_segment, is_output_truncation, rationale, rich, approval, hooks, metrics,
-    CallEnv, Disposition, ModelCall, RunGate, Transcript, TurnContext, TurnDeps, TurnKind, TurnTrail, OUTPUT_LIMIT_MARKER,
+    CallEnv, Disposition, ModelCall, ParkedCall, RunGate, Transcript, TurnContext, TurnDeps, TurnKind, TurnTrail, OUTPUT_LIMIT_MARKER,
 };
 use crate::turn::agent::{run_metrics, AgentAdmission};
 use futures::future::BoxFuture;
@@ -40,6 +40,8 @@ fn summary_timeout() -> std::time::Duration {
         ms => std::time::Duration::from_millis(ms),
     }
 }
+/// P11: the most approval requests one run parks on; beyond it the gate refuses with `Refusal::TooManyApprovals`.
+pub const MAX_RUN_APPROVALS: i32 = 10;
 /// The first line of every run's system prompt (Q15). The fake-llm of the e2e suite keys on it.
 pub const SYSTEM_PREFIX: &str = "kubeclaw-subagent-v1";
 /// The user line of the one tool-less call that ends a run by context or iteration limit (Q10).
@@ -79,6 +81,20 @@ pub struct RunOutcome {
     /// T5: a transcript write found the run fenced (another owner, execution or an ended row): the run stopped like a fencing cancel and
     /// the caller writes nothing more for it. Always false for a foreground run.
     pub fenced: bool,
+    /// P15: the batch parked on an approval. `status` is then `Waiting` and nothing was written for the batch: the caller runs the park
+    /// transaction with these rows (`counts` are the run's counters). `None` for every other ending.
+    pub parked: Option<ParkOutcome>,
+}
+
+/// P15: what the park transaction stores for a run whose batch parked.
+#[derive(Debug, Clone)]
+pub struct ParkOutcome {
+    /// The seq of the first batch row (`Sink::next_seq` when the batch started).
+    pub rows_from_seq: i32,
+    /// The batch's rows from `batch_at` (role, content, prompt tokens): every result except the parked call's.
+    pub rows: Vec<(String, Value, Option<i32>)>,
+    /// The call the run parks on, and the request it raises.
+    pub(crate) call: ParkedCall,
 }
 
 /// A6: the fixed core line a run that did not complete adds to its report when it had buffered files.
@@ -132,7 +148,7 @@ pub(crate) fn inner_context(parent: &TurnContext, run: Uuid) -> TurnContext {
         origin: parent.origin,
         native_identity: parent.native_identity.clone(),
         native_message_id: parent.native_message_id.clone(),
-        kind: TurnKind::AgentRun { run, user_present: parent.kind == TurnKind::Inbound && parent.started_via.is_none() },
+        kind: TurnKind::AgentRun { run, user_present: super::user_present(parent) },
     }
 }
 
@@ -230,6 +246,8 @@ pub(crate) struct Background {
     pub through: Option<i32>,
     /// The stored rows after the cut, in seq order.
     pub rows: Vec<StoredRow>,
+    /// P11: how many approval requests the run has parked on so far (`agent_run.approvals`), so the cap holds across resumes.
+    pub approvals: i32,
 }
 
 /// The text of a synthetic result for a `tool_use` that has no stored result (T7).
@@ -284,6 +302,8 @@ struct RunState {
     compactions: i32,
     /// `messages[1]` is the framed summary row (T9).
     has_summary: bool,
+    /// P15: set by `drive` when the batch parked; `run_inner` hands it to the caller.
+    parked: Option<ParkOutcome>,
 }
 
 async fn run_inner(
@@ -336,7 +356,7 @@ async fn run_inner(
         unforwarded = deliveries.len();
         deliveries.clear();
     }
-    RunOutcome { status, text, links, counts, notices: trail.notices.drain(), deliveries, unforwarded, fenced: state.fenced }
+    RunOutcome { status, text, links, counts, notices: trail.notices.drain(), deliveries, unforwarded, fenced: state.fenced, parked: state.parked.take() }
 }
 
 /// What one model call produced.
@@ -529,15 +549,10 @@ async fn drive(
     let mode: &'static str = if bg.is_some() { "background" } else { "foreground" };
     // P15: what an approval does in this run. The gate gets the disposition and the run's deadline (it waits no longer than the run).
     let user_present = matches!(inner.kind, TurnKind::AgentRun { user_present: true, .. });
-    let disposition = if bg.is_some() {
-        Disposition::Park
-    } else if user_present {
-        Disposition::Wait
-    } else {
-        Disposition::Refuse
-    };
-    let run_gate = RunGate { disposition, deadline, profile: &adm.profile.name, mode, pre_approval: None };
-    let run_gate = Some(run_gate);
+    // P6, P11: a background run parks only while it persists and is resumable, for a principal somebody can answer for, under the cap.
+    // The cap counts the requests the row already holds; the persistence state is read per batch (it can turn off between batches).
+    let approvals_so_far = bg.as_deref().map_or(0, |b| b.approvals);
+    let anonymous = inner.principal.0 == kubeclaw_store::ANONYMOUS_PRINCIPAL;
     let tool_defs: Vec<ToolDef> = visible
         .iter()
         .map(|t| {
@@ -648,6 +663,15 @@ async fn drive(
             return fenced_end(state);
         }
         let batch_at = state.ctxw.messages.len();
+        let (disposition, refusal) = match state.sink.as_ref() {
+            Some(sink) if anonymous || !sink.on || sink.unmarked => (Disposition::Refuse, approval::Refusal::CannotWait),
+            Some(_) if approvals_so_far >= MAX_RUN_APPROVALS => (Disposition::Refuse, approval::Refusal::TooManyApprovals),
+            Some(_) => (Disposition::Park, approval::Refusal::NoUser),
+            None if user_present => (Disposition::Wait, approval::Refusal::NoUser),
+            None => (Disposition::Refuse, approval::Refusal::NoUser),
+        };
+        let run_gate = Some(RunGate { disposition, deadline, profile: &adm.profile.name, mode, refusal, pre_approval: None });
+        let park_cell: std::sync::Mutex<Option<ParkedCall>> = std::sync::Mutex::new(None);
         let env = CallEnv {
             deps,
             ctx: inner,
@@ -662,6 +686,7 @@ async fn drive(
             transcript,
             window,
             run_gate,
+            parked: (disposition == Disposition::Park).then_some(&park_cell),
         };
         let dispatched: Vec<std::sync::atomic::AtomicBool> = calls.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
         // D8 (reverses Q12): the normal eligibility. A run's list holds no Agent or Builtin tool, and a statically gated tool (kept only in a
@@ -688,6 +713,17 @@ async fn drive(
                 tracing::warn!(?error, run = %adm.run_id, "a subagent run's tool call failed before completing its batch");
                 return (RunStatus::Failed, failed_text(&state.last_text, TOOL_FAILED_TEXT));
             }
+        }
+        // P15: the batch parked. Its rows (the parked call has none) are written by the park transaction, never here.
+        let parked_call = park_cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let (Some(call), Some(sink)) = (parked_call, state.sink.as_ref()) {
+            let rows = state.ctxw.messages[batch_at.min(state.ctxw.messages.len())..]
+                .iter()
+                .map(|m| (m.role.as_db_str().to_string(), m.content.clone(), m.prompt_tokens))
+                .collect();
+            state.parked = Some(ParkOutcome { rows_from_seq: sink.next_seq, rows, call });
+            publish(shared, state, trail);
+            return (RunStatus::Waiting, state.last_text.clone());
         }
         // T4 (ii): every tool_result row of the batch, in one write, once the batch ended.
         if persist_from(deps, adm, state, shared, batch_at).await.is_err() {
@@ -1076,7 +1112,7 @@ mod tests {
     }
 
     fn outcome(status: RunStatus, text: &str, links: Vec<Value>) -> RunOutcome {
-        RunOutcome { status, text: text.to_string(), links, counts: RunCounts { iterations: 3, tool_calls: 2, ..Default::default() }, notices: vec![], deliveries: vec![], unforwarded: 0, fenced: false }
+        RunOutcome { status, text: text.to_string(), links, counts: RunCounts { iterations: 3, tool_calls: 2, ..Default::default() }, notices: vec![], deliveries: vec![], unforwarded: 0, fenced: false, parked: None }
     }
 
     #[test]

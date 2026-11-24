@@ -434,9 +434,11 @@ async fn the_run_deadline_before_the_approval_timeout_cancels_the_request() {
     // `turn_cancelled` (never `expired`); a late decision finds nothing.
     let w = world(one_gated_run("ra_dl", "t"), Duration::from_secs(60), None).await;
     add_profile(&w, "ra_dl", 10).await;
+    let start = chrono::Utc::now();
     let r = spawn_turn(&w, TurnKind::Inbound, "conv-1").await;
     let (id, sha, view) = pending(&w, 0).await;
-    assert!(view.expires_at <= chrono::Utc::now() + chrono::Duration::seconds(11), "the request shows the run's deadline, not the 60 s timeout: {}", view.expires_at);
+    // 30 s of slack for a loaded machine; still far below the 60 s the approval timeout alone would give.
+    assert!(view.expires_at < start + chrono::Duration::seconds(30), "the request shows the run's deadline, not the 60 s timeout: {}", view.expires_at);
     finish(&w, r).await;
     let run = run_ids(&w.pool).await[0];
     let status: String = sqlx::query_scalar("SELECT status FROM agent_run WHERE id = $1").bind(run).fetch_one(&w.pool).await.unwrap();

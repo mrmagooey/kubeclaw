@@ -80,6 +80,8 @@ fn install_pins_the_env_vars_grants_and_checklist() {
             "migrations `0072_agent.sql` and `0073_agent_hardening.sql`",
             "`0073_agent_hardening.sql`",
             "| `KUBECLAW_AGENT_MAX_CHAIN_DEPTH` | `3` |",
+            "| `KUBECLAW_AGENT_RUN_APPROVAL_SECONDS` | `3600` |",
+            "`60..=86400`",
             "| `KUBECLAW_MODEL_CONTEXT_WINDOWS` |",
             "`subagent chain limit reached`",
             "No bucket is seeded; seeding one is still recommended",

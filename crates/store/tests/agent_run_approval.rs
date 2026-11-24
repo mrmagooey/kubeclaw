@@ -1317,8 +1317,8 @@ async fn parked_queries_list_pending_unexpired_rows_and_give_arguments_to_the_ow
     assert_eq!(
         (
             list[0].row.id,
-            list[0].agent_run_id,
-            list[0].agent_profile.as_deref()
+            list[0].row.agent_run_id,
+            list[0].row.agent_profile.as_deref()
         ),
         (a, Some(run), Some("general"))
     );

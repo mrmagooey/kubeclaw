@@ -189,10 +189,28 @@ pub fn render_prompt_asked(
     rationale: Option<&str>,
     asked_by: &[(&str, Option<&str>)],
 ) -> String {
-    let mut note = rationale
+    render_prompt_in_run(tool, canonical_args, code, expires_at, seconds, rewritten_by, rationale, asked_by, None)
+}
+
+/// [`render_prompt_asked`] plus, for a request raised inside a subagent run, the line `This request comes from a subagent run
+/// (<profile>).` after the arguments. The profile name is a validated identifier, never model text.
+#[allow(clippy::too_many_arguments)]
+pub fn render_prompt_in_run(
+    tool: &str,
+    canonical_args: &str,
+    code: &str,
+    expires_at: DateTime<Utc>,
+    seconds: u64,
+    rewritten_by: Option<&str>,
+    rationale: Option<&str>,
+    asked_by: &[(&str, Option<&str>)],
+    run_profile: Option<&str>,
+) -> String {
+    let mut note = run_profile.map(|p| format!("\nThis request comes from a subagent run ({p}).")).unwrap_or_default();
+    note.push_str(&rationale
         // JSON string encoding: an embedded `"` or `\\` is escaped, so the quote cannot appear to close early.
         .map(|r| format!("\nThe assistant gave this reason (unverified): {}", serde_json::Value::from(r).to_string()))
-        .unwrap_or_default();
+        .unwrap_or_default());
     if let Some(c) = rewritten_by {
         note.push_str(&format!("\n{}", super::hooks::arguments_modified_note(c)));
     }
@@ -337,9 +355,12 @@ impl From<&ApprovalRow> for ApprovalView {
             expires_at: r.expires_at,
             decided_at: r.decided_at,
             rationale: r.rationale.clone(),
-            // The stored row carries no run label; the API layer fills it in (`approval_api::row_view`).
-            agent_run: None,
-            parked: false,
+            // P12: the label comes from the row's LEFT JOIN of its run (`None` for a turn's own call or an erased run).
+            agent_run: match (r.agent_run_id, &r.agent_profile, &r.agent_mode) {
+                (Some(id), Some(profile), Some(mode)) => Some(AgentRunLabel { id, profile: profile.clone(), mode: mode.clone() }),
+                _ => None,
+            },
+            parked: r.parked,
         }
     }
 }
@@ -820,6 +841,10 @@ pub enum Refusal {
     ArgsTooLarge,
     PromptFailed,
     OperatorDenied,
+    /// P6: a background run that cannot park (not persisting or not resumable, or the anonymous principal).
+    CannotWait,
+    /// P11: a run that already asked `MAX_RUN_APPROVALS` times.
+    TooManyApprovals,
 }
 
 impl Refusal {
@@ -831,6 +856,8 @@ impl Refusal {
             Refusal::ArgsTooLarge => "args_too_large",
             Refusal::PromptFailed => "prompt_failed",
             Refusal::OperatorDenied => "operator_denied",
+            Refusal::CannotWait => "cannot_wait",
+            Refusal::TooManyApprovals => "too_many_approvals",
         }
     }
 
@@ -842,6 +869,8 @@ impl Refusal {
             Refusal::ArgsTooLarge => "This tool call needs approval but its arguments are too large to review.",
             Refusal::PromptFailed => "The approval request could not be delivered to the user, so the tool call was not run.",
             Refusal::OperatorDenied => "An operator declined this tool call.",
+            Refusal::CannotWait => "This tool needs approval, but this run cannot wait for one.",
+            Refusal::TooManyApprovals => "This run has asked for approval too many times.",
         }
     }
 }

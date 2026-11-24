@@ -14,7 +14,7 @@ pub mod run_metrics;
 mod run;
 
 pub(crate) use run::{capability_not_forwarded_line, finish_preview, inner_context, result_block, result_block_with, run, run_with, Background, SharedCounts};
-pub use run::{set_summary_timeout_for_test, RunOutcome, RUN_SUMMARY_TIMEOUT, FINAL_REPORT_LINE, RESUME_FAILED_TEXT, RESUME_ORPHAN_TEXT, SYSTEM_PREFIX};
+pub use run::{set_summary_timeout_for_test, ParkOutcome, RunOutcome, RUN_SUMMARY_TIMEOUT, FINAL_REPORT_LINE, RESUME_FAILED_TEXT, RESUME_ORPHAN_TEXT, SYSTEM_PREFIX};
 
 use super::tools::{authorize_agent, authorize_agent_via, authorize_tool, authorize_tool_via, AgentToolMode, ToolSource, VisibleTool};
 use super::live::SlotResult;
@@ -210,11 +210,18 @@ pub fn item_matches(item: &str, name: &str, capability: Option<&str>) -> bool {
     item == name
 }
 
+/// P1, P3: whether the turn behind `ctx` has a user present to approve a call: an `Inbound` turn that no capability started. THE one
+/// rule: admission (`approval_reachable`) and the run's inner context (`inner_context`, `TurnKind::AgentRun { user_present }`) both call it.
+pub(crate) fn user_present(ctx: &TurnContext) -> bool {
+    ctx.kind == TurnKind::Inbound && ctx.started_via.is_none()
+}
+
 /// Q6, P2: the tools a run may call. The parent's visible tools (so a run never widens) minus every built-in and subagent tool, every
 /// background registry tool, and every tool whose egress gate is an image mismatch; then only those a `profile.tools` item selects.
 /// Unless `approval_reachable`, also minus every statically approval-gated tool and every tool whose egress gate requires approval.
-/// `approval_reachable` is true for a FOREGROUND run whose parent turn has a user present (see `admit`); a capability-started
-/// run, a run under a scheduled or task-result parent, and (until Task 3) a background run keep the stripped list.
+/// `approval_reachable` is true for a run (foreground or background) whose parent turn has a user present (`user_present`); a
+/// capability-started run and a run under a scheduled or task-result parent keep the stripped list. A background run re-evaluates it at
+/// a restart with `true` and keeps only the names stored at admission, so a restart only narrows.
 pub fn effective_tools(parent_visible: &[VisibleTool], jobs: &dyn JobRunner, profile: &AgentProfile, approval_reachable: bool) -> Vec<String> {
     use crate::egress::EgressGate;
     parent_visible
@@ -666,9 +673,9 @@ async fn admit_core(
         }
     };
     let visible: &[VisibleTool] = given_visible.unwrap_or(&listed);
-    // P2: an approval is reachable only in a foreground run under a turn that has a user: an `Inbound` parent no capability started, and a
-    // run no capability starts (`via`). The same rule as the inner context's `user_present` (`inner_context`).
-    let approval_reachable = mode == AgentToolMode::Foreground && via.is_none() && ctx.kind == TurnKind::Inbound && ctx.started_via.is_none();
+    // P2: an approval is reachable in a run (foreground, or background by parking) only under a turn that has a user, and only for a run no
+    // capability starts (`via`). The user rule is `user_present`, the same one the inner context uses (`inner_context`).
+    let approval_reachable = via.is_none() && user_present(ctx);
     let effective = effective_tools(visible, deps.jobs.as_ref(), &profile, approval_reachable);
     let run_id = Uuid::new_v4();
     let deadline = (mode == AgentToolMode::Background).then(|| {
@@ -1090,6 +1097,7 @@ mod tests {
             deliveries: vec![],
             unforwarded: 0,
             fenced: false,
+            parked: None,
         };
         let block = result_block(Uuid::nil(), "general", &outcome);
         assert_eq!(guarded_preview_text(&block), "the report\nline two", "the real framing header is stripped");

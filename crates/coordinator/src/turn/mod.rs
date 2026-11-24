@@ -774,6 +774,10 @@ impl RunApprovalMetric {
     fn new(run: Option<RunGate<'_>>) -> Self {
         RunApprovalMetric { label: run.map(|g| (g.profile.to_string(), g.mode)), outcome: std::sync::Mutex::new("cancelled") }
     }
+    /// Counts nothing when dropped (a park, or a call that was not run: neither is an approval outcome).
+    fn disarm(&mut self) {
+        self.label = None;
+    }
     fn set(&self, outcome: &'static str) {
         *self.outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = outcome;
     }
@@ -787,8 +791,8 @@ impl Drop for RunApprovalMetric {
     }
 }
 
-/// Spec 4.1: holds a gated call until the turn's owner answers `/approve` or `/deny`. `None` = proceed; `Some` = the
-/// model-visible refusal. Fail closed throughout. Cancel and deadline drop this future, and with it the registry guard.
+/// Spec 4.1: holds a gated call until the turn's owner answers `/approve` or `/deny`. `Proceed`, `Refused` (the
+/// model-visible refusal) or, for a background run's call, `Parked` (P6). Fail closed throughout. Cancel and deadline drop this future, and with it the registry guard.
 /// The arguments and the code are never logged or audited.
 #[allow(clippy::too_many_arguments)]
 async fn approval_gate(
@@ -796,6 +800,7 @@ async fn approval_gate(
     ctx: &TurnContext,
     name: &str,
     arguments: &serde_json::Value,
+    tool_use_id: &str,
     approvals: &approval::TurnApprovals,
     rewritten_by: Option<&str>,
     asked_by: &[hooks::AskedGuard],
@@ -811,11 +816,13 @@ async fn approval_gate(
     agent_attachments: Option<&[kubeclaw_store::agent_run::RunAttachment]>,
     // `Some` for a subagent run's call (P3, P15): the disposition, the run's deadline and its label. `None`: a turn's own call.
     run: Option<RunGate<'_>>,
-) -> Option<(failure::FailureCode, serde_json::Value)> {
+    // The batch's park cell (P15); `Some` only for a background run's calls.
+    parked: Option<&std::sync::Mutex<Option<ParkedCall>>>,
+) -> GateOutcome {
     use approval::Refusal;
     // P13: an in-run approval is counted once, by how it ended. The default is `cancelled`: dropping this future (the run's deadline, a
     // parent cancel) at any await point below is that outcome; every return path that knows better sets it first.
-    let metric = RunApprovalMetric::new(run);
+    let mut metric = RunApprovalMetric::new(run);
     let canon = approval::canonical_args(arguments);
     // Spec 4.2: a statically gated tool keeps one decision per tool; an ask-only call is decided per exact arguments.
     let key = if statically_gated {
@@ -857,7 +864,7 @@ async fn approval_gate(
     let refuse_resolved = |r: Refusal| {
         log_refusal(r.reason());
         approvals.record(key, r);
-        Some((failure::from_approval_refusal(r), error_result(r.text())))
+        GateOutcome::Refused(failure::from_approval_refusal(r), error_result(r.text()))
     };
     let metric_ref = &metric;
     let refuse = |r: Refusal| async move {
@@ -871,19 +878,53 @@ async fn approval_gate(
     if let Some(text) = approvals.recorded(key) {
         metric.set("refused");
         note_refusal("repeat_declined").await;
-        return Some((failure::FailureCode::ApprovalDeclined, error_result(text)));
+        return GateOutcome::Refused(failure::FailureCode::ApprovalDeclined, error_result(text));
     }
-    // P3, P15: a run's call waits only with a user present (`Wait`); `Park` is Task 3's and refuses like `Refuse` until then. A turn's own
-    // call, and a context of kind `AgentRun` that no run drives, keep the `Inbound` check.
-    let may_wait = match &run {
-        Some(g) => g.disposition == Disposition::Wait,
-        None => ctx.kind == TurnKind::Inbound,
+    // P3, P15: a run's call waits only with a user present (`Wait`) and parks only in a background run (`Park`). A turn's own call, and a
+    // context of kind `AgentRun` that no run drives, keep the `Inbound` check. A foreground `Refuse` is the `NoUser` refusal, decided
+    // before the size check as always; the background refusals (P6) are decided after it, like the gate decision they replace.
+    let disposition = match &run {
+        Some(g) => g.disposition,
+        None if ctx.kind == TurnKind::Inbound => Disposition::Wait,
+        None => Disposition::Refuse,
     };
-    if !may_wait {
+    let refusal = run.map_or(Refusal::NoUser, |g| g.refusal);
+    if disposition == Disposition::Refuse && refusal == Refusal::NoUser {
         return refuse(Refusal::NoUser).await;
     }
     if canon.len() > deps.turn_control.approval_max_args_bytes() {
         return refuse(Refusal::ArgsTooLarge).await;
+    }
+    if disposition == Disposition::Refuse {
+        return refuse(refusal).await;
+    }
+    if disposition == Disposition::Park {
+        // P6, P15: nothing registers, prompts or waits. The call is stored in the batch's cell (compare-and-set) for `drive` to park.
+        let Some(cell) = parked else {
+            return refuse(Refusal::CannotWait).await; // fail closed: a park without a cell
+        };
+        let asked: Vec<(&str, Option<&str>)> = asked_by.iter().map(|a| (a.capability.as_str(), a.reason.as_deref())).collect();
+        let request = kubeclaw_store::approval_request::NewParkedApproval {
+            id: uuid::Uuid::new_v4(),
+            principal: ctx.principal.0,
+            turn_id: ctx.turn_id.0.clone(),
+            channel_instance: ctx.channel_instance.clone(),
+            conversation_ref: ctx.conversation_ref.clone(),
+            tool: name.to_string(),
+            source: approval::approval_source(source, agent_profile, agent_attachments),
+            reasons: approval::approval_reasons(source, profile_requires_approval, &asked),
+            rewritten_by: rewritten_by.map(str::to_string),
+            arguments_sha256: approval::arguments_sha256(&canon),
+            rationale: rationale.map(str::to_string),
+            // Set by the park transaction's caller (now + the approval seconds); the store clamps it to the task deadline.
+            expires_at: chrono::Utc::now(),
+        };
+        // Neither a park nor a loser is an outcome of an approval: nothing is counted here (`refused` was counted above, if at all).
+        metric.disarm();
+        if !claim_park(cell, ParkedCall { request, tool_use_id: tool_use_id.to_string(), canonical_args: canon }) {
+            return GateOutcome::Refused(failure::FailureCode::ApprovalDeclined, error_result(NOT_RUN_WAITING_TEXT));
+        }
+        return GateOutcome::Parked;
     }
     let slot = control::SlotKey::new(&ctx.channel_instance, &ctx.conversation_ref);
     let owner = control::Owner::new(ctx.principal, ctx.native_identity.as_deref().unwrap_or(""));
@@ -897,13 +938,18 @@ async fn approval_gate(
     if let Some(text) = approvals.recorded(key) {
         metric.set("refused");
         note_refusal("repeat_declined").await;
-        return Some((failure::FailureCode::ApprovalDeclined, error_result(text)));
+        return GateOutcome::Refused(failure::FailureCode::ApprovalDeclined, error_result(text));
     }
     let mut timeout = deps.turn_control.approval_timeout();
     // P3: the wait ends no later than the run's own deadline.
     let run_bound = run.map(|g| g.deadline);
     if let Some(d) = run_bound {
-        timeout = timeout.min(d.saturating_duration_since(tokio::time::Instant::now()));
+        let remaining = d.saturating_duration_since(tokio::time::Instant::now());
+        // The run's time may have run out while this call queued on the mutex: refuse before anything registers or prompts.
+        if remaining.is_zero() {
+            return refuse(Refusal::PromptFailed).await;
+        }
+        timeout = timeout.min(remaining);
     }
     let asked: Vec<(&str, Option<&str>)> =
         asked_by.iter().map(|a| (a.capability.as_str(), a.reason.as_deref())).collect();
@@ -941,7 +987,7 @@ async fn approval_gate(
 
     // Step 2: deliver the structured frame to a session that declared the feature, else the text prompt.
     let feature = deps.outbound.approvals_enabled(&ctx.turn_id.0);
-    let prompt = approval::render_prompt_asked(name, &canon, &code, expires_at, timeout.as_secs(), rewritten_by, rationale, &asked);
+    let prompt = approval::render_prompt_in_run(name, &canon, &code, expires_at, timeout.as_secs(), rewritten_by, rationale, &asked, run.map(|g| g.profile));
     let fresh = uuid::Uuid::new_v4().to_string();
     let outcome = if feature {
         let frame = kubeclaw_proto::channel::ApprovalRequest {
@@ -992,7 +1038,7 @@ async fn approval_gate(
         }
         // The row never existed, so there is no approval audit row; this is an internal failure, not a refusal.
         tracing::error!(turn_id = %ctx.turn_id.0, tool = %name, reason = "record_failed", "tool approval could not be recorded");
-        return Some((failure::FailureCode::InternalError, error_result(approval::RECORD_FAILED_TEXT)));
+        return GateOutcome::Refused(failure::FailureCode::InternalError, error_result(approval::RECORD_FAILED_TEXT));
     }
 
     // Step 4: publish, then announce.
@@ -1068,11 +1114,11 @@ async fn approval_gate(
     match outcome.refusal {
         None if committed => {
             tracing::info!(turn_id = %ctx.turn_id.0, tool = %name, reason = "approved", "tool approval granted");
-            None
+            GateOutcome::Proceed
         }
         None => {
             tracing::error!(turn_id = %ctx.turn_id.0, tool = %name, "recording an approval failed; the tool call is not run");
-            Some((failure::FailureCode::InternalError, error_result(approval::RECORD_FAILED_TEXT)))
+            GateOutcome::Refused(failure::FailureCode::InternalError, error_result(approval::RECORD_FAILED_TEXT))
         }
         Some(r) => refuse_resolved(r),
     }
@@ -1212,17 +1258,68 @@ struct CallEnv<'a> {
     window: u32,
     /// The approval gate's run input: `Some` for a subagent run's calls (`drive`), `None` for a turn's own.
     run_gate: Option<RunGate<'a>>,
+    /// P15: this batch's park cell, shared by every segment driver; `Some` only for a background run's batch. `admit_call` reads it first.
+    parked: Option<&'a std::sync::Mutex<Option<ParkedCall>>>,
 }
 
-/// P15: what an approval inside a subagent run does when it is asked, computed once per run in `drive`.
+/// P15: what an approval inside a subagent run does when it is asked, computed per batch in `drive`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Disposition {
     /// A foreground run whose parent turn has a user present: the gate waits in place (P3).
     Wait,
-    /// A background run. Task 3 parks it durably; until then it is refused exactly like `Refuse`.
+    /// A background run that can wait: the gate stores the call in the batch's cell and `drive` parks the run durably (P6).
     Park,
-    /// A foreground run with no user (a capability-started run, or a scheduled or task-result parent): `Refusal::NoUser`.
+    /// The call is refused with `RunGate::refusal`: `NoUser` for a foreground run with no user (a capability-started run, or a scheduled
+    /// or task-result parent); `CannotWait` or `TooManyApprovals` for a background run that may not park (P6).
     Refuse,
+}
+
+/// The fixed text of every admission after the batch parked (P6, P7); nothing is consumed or run for it.
+pub(crate) const NOT_RUN_WAITING_TEXT: &str = "Not run: an earlier call in this step is waiting for approval. Call it again later.";
+
+/// P15: the call a background run's batch parks on: everything the park transaction stores (`agent_run.parked_call` and the request row).
+/// The request's `expires_at` is a placeholder until `execute` sets it.
+#[derive(Debug, Clone)]
+pub(crate) struct ParkedCall {
+    pub request: kubeclaw_store::approval_request::NewParkedApproval,
+    pub tool_use_id: String,
+    /// Content at rest for the park's lifetime (P14).
+    pub canonical_args: String,
+}
+
+impl ParkedCall {
+    /// The stored `parked_call` JSONB (P6).
+    pub(crate) fn stored(&self) -> serde_json::Value {
+        serde_json::json!({
+            "approval_id": self.request.id.to_string(),
+            "tool_use_id": self.tool_use_id,
+            "tool": self.request.tool,
+            "canonical_args": self.canonical_args,
+            "arguments_sha256": self.request.arguments_sha256,
+            "reasons": self.request.reasons,
+            "rewritten_by": self.request.rewritten_by,
+        })
+    }
+}
+
+/// P15: the compare-and-set of a batch's park cell: stores `call` only if the cell is empty, under the mutex, and says whether it did.
+/// Of any number of concurrent asked calls exactly one wins; every loser is told "Not run".
+fn claim_park(cell: &std::sync::Mutex<Option<ParkedCall>>, call: ParkedCall) -> bool {
+    let mut slot = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot.is_some() {
+        return false;
+    }
+    *slot = Some(call);
+    true
+}
+
+/// What the approval gate decided.
+enum GateOutcome {
+    Proceed,
+    /// The model-visible refusal and its code.
+    Refused(failure::FailureCode, serde_json::Value),
+    /// Background only: the call is in the batch's cell (P15).
+    Parked,
 }
 
 /// The pre-approval a resumed background run brings to the gate (P16: `(tool, arguments_sha256, reasons, rewritten_by)`). Always `None`
@@ -1244,6 +1341,8 @@ struct RunGate<'a> {
     deadline: tokio::time::Instant,
     profile: &'a str,
     mode: &'static str,
+    /// What `Disposition::Refuse` says; `NoUser` unless a background run may not park.
+    refusal: approval::Refusal,
     #[allow(dead_code)]
     pre_approval: Option<&'a PreApproval>,
 }
@@ -1266,6 +1365,8 @@ enum Prepared<'a> {
     Failed { call: CallRef<'a>, error: anyhow::Error, duration_ms: u64 },
     /// Never admitted: an earlier admission of the same segment failed (nothing was consumed, guarded or started for it).
     Skipped { call: CallRef<'a> },
+    /// The batch parks on this call (P15): no result row, nothing dispatched.
+    Parked { call: CallRef<'a> },
 }
 
 impl Prepared<'_> {
@@ -1274,7 +1375,8 @@ impl Prepared<'_> {
             Prepared::Admitted { call, .. }
             | Prepared::Refused { call, .. }
             | Prepared::Failed { call, .. }
-            | Prepared::Skipped { call } => call.idx,
+            | Prepared::Skipped { call }
+            | Prepared::Parked { call } => call.idx,
         }
     }
 }
@@ -1303,6 +1405,8 @@ enum CallDone {
     /// An infrastructure `Err` from admission, dispatch or the result guard.
     Failed { idx: usize, error: anyhow::Error, duration_ms: u64 },
     Skipped { idx: usize },
+    /// The batch parks on this call: `settle` appends no result row for it.
+    Parked,
 }
 /// What `dispatch_tool_call` returns: the raw MCP result and its typed classification (never inferred from the text).
 pub(crate) struct DispatchResult {
@@ -1333,6 +1437,14 @@ impl DispatchResult {
 /// A pre-dispatch refusal as `admit_tool_call` returns it: metrics kind, model-visible result, typed code.
 type PreDispatchRefusal = (metrics::RefusalKind, serde_json::Value, failure::FailureCode);
 
+/// Why `admit_tool_call` handed nothing to dispatch.
+enum AdmitStop {
+    /// A pre-dispatch refusal: its model-visible result.
+    Refused(PreDispatchRefusal),
+    /// P15: this call is the one the batch parks on (the gate stored it in the batch's cell); it has no result row.
+    Parked,
+}
+
 /// What `admit_tool_call` hands to dispatch: the tool, the arguments to dispatch with (the model's, or the one guard's rewrite of
 /// them) and the guard that rewrote them, if any.
 struct Admitted<'a> {
@@ -1359,12 +1471,13 @@ async fn admit_tool_call<'a>(
     approvals: &approval::TurnApprovals,
     guard_authz: &hooks::GuardAuthz,
     run_gate: Option<RunGate<'_>>,
-) -> anyhow::Result<Result<Admitted<'a>, PreDispatchRefusal>> {
+    parked: Option<&std::sync::Mutex<Option<ParkedCall>>>,
+) -> anyhow::Result<Result<Admitted<'a>, AdmitStop>> {
     // A foreground `run_agent` inserts its `running` row inside the steps below, before the argument guards run, and its
     // `RunRowGuard` (inside the admission) owns that row. A later refusal or failure closes it here, awaited, so the row is never left
     // `running`; a drop of this future (the parent was cancelled mid-admission) drops the admission, and the guard closes the row.
     let mut slot = None;
-    let outcome = admit_tool_call_steps(deps, ctx, visible, name, arguments, tool_use_id, rationale, approvals, guard_authz, run_gate, &mut slot).await;
+    let outcome = admit_tool_call_steps(deps, ctx, visible, name, arguments, tool_use_id, rationale, approvals, guard_authz, run_gate, parked, &mut slot).await;
     if let Some(mut admission) = slot {
         // Still here: the steps did not hand it to dispatch (a refusal or an error).
         if let Some(g) = admission.guard.as_mut() {
@@ -1389,18 +1502,19 @@ async fn admit_tool_call_steps<'a>(
     approvals: &approval::TurnApprovals,
     guard_authz: &hooks::GuardAuthz,
     run_gate: Option<RunGate<'_>>,
+    parked: Option<&std::sync::Mutex<Option<ParkedCall>>>,
     admission_slot: &mut Option<agent::AgentAdmission>,
-) -> anyhow::Result<Result<Admitted<'a>, PreDispatchRefusal>> {
+) -> anyhow::Result<Result<Admitted<'a>, AdmitStop>> {
     // The inert definition of the delivered-result marker (see the request build): never callable, never charged.
     if name == crate::task::TASK_RESULT_TOOL {
-        return Ok(Err((
+        return Ok(Err(AdmitStop::Refused((
             metrics::RefusalKind::Platform,
             serde_json::json!({
                 "content": [{"type": "text", "text": crate::task::TASK_RESULT_TOOL_REFUSAL}],
                 "isError": true,
             }),
             failure::FailureCode::InvalidCall,
-        )));
+        ))));
     }
     match quota::check_and_consume(
         &deps.pool,
@@ -1412,41 +1526,41 @@ async fn admit_tool_call_steps<'a>(
     {
         QuotaDecision::Allow => {}
         QuotaDecision::Exceeded { retry_after_secs } => {
-            return Ok(Err((
+            return Ok(Err(AdmitStop::Refused((
                 metrics::RefusalKind::Platform,
                 serde_json::json!({
                     "content": [{"type": "text", "text": format!("quota exceeded for tool_invocation; retry after {retry_after_secs}s")}],
                     "isError": true,
                 }),
                 failure::FailureCode::QuotaExceeded,
-            )));
+            ))));
         }
         // fu-11: never render this as a numeric retry-after -- see
         // `quota::ANONYMOUS_DENIED_MESSAGE`'s own doc comment.
         QuotaDecision::AnonymousDenied => {
             tracing::warn!(reason = ANONYMOUS_NO_BUCKET_REASON, turn_id = %ctx.turn_id.0, instance_id = %ctx.channel_instance, "tool call refused: anonymous sender with no tool_invocation bucket");
-            return Ok(Err((
+            return Ok(Err(AdmitStop::Refused((
                 metrics::RefusalKind::Platform,
                 serde_json::json!({
                     "content": [{"type": "text", "text": quota::ANONYMOUS_DENIED_MESSAGE}],
                     "isError": true,
                 }),
                 failure::FailureCode::QuotaExceeded,
-            )));
+            ))));
         }
     }
 
     let Some(tool) = visible.iter().find(|t| t.name == name) else {
         // Reachable only if the model hallucinates a name it was never
         // shown -- step 6 never put it in `visible` in the first place.
-        return Ok(Err((
+        return Ok(Err(AdmitStop::Refused((
             metrics::RefusalKind::Platform,
             serde_json::json!({
                 "content": [{"type": "text", "text": format!("unknown tool {name}")}],
                 "isError": true,
             }),
             failure::FailureCode::InvalidCall,
-        )));
+        ))));
     };
 
     // Step 9: re-authorize. Grants can change mid-conversation; step 6
@@ -1464,14 +1578,14 @@ async fn admit_tool_call_steps<'a>(
         }
     };
     if !still_authorized {
-        return Ok(Err((
+        return Ok(Err(AdmitStop::Refused((
             metrics::RefusalKind::Policy,
             serde_json::json!({
                 "content": [{"type": "text", "text": format!("tool {name} is no longer authorized for this principal")}],
                 "isError": true,
             }),
             failure::FailureCode::NotPermitted,
-        )));
+        ))));
     }
 
     // #102: the model's arguments are untrusted. A registry or capability tool is only dispatched with arguments
@@ -1479,14 +1593,14 @@ async fn admit_tool_call_steps<'a>(
     // validate their own arguments in `call`, and the agent tools in `agent::admit`.
     if !matches!(tool.source, ToolSource::Builtin(_) | ToolSource::Agent { .. }) {
         if let Err(message) = tool.args_check.check(name, &tool.input_schema, &arguments) {
-            return Ok(Err((
+            return Ok(Err(AdmitStop::Refused((
                 metrics::RefusalKind::Platform,
                 serde_json::json!({
                     "content": [{"type": "text", "text": message}],
                     "isError": true,
                 }),
                 failure::FailureCode::InvalidCall,
-            )));
+            ))));
         }
     }
 
@@ -1497,7 +1611,7 @@ async fn admit_tool_call_steps<'a>(
         match agent::admit(deps, ctx, visible, tool, tool_use_id, &arguments).await? {
             // Kept in the caller's slot while the later steps run, so a refusal or an error there still finds it.
             Ok(admission) => *admission_slot = Some(admission),
-            Err(refusal) => return Ok(Err(refusal)),
+            Err(refusal) => return Ok(Err(AdmitStop::Refused(refusal))),
         }
     }
 
@@ -1536,7 +1650,7 @@ async fn admit_tool_call_steps<'a>(
         // Fixed core text, except that a deny may carry one sanitised guard message.
         hooks::ToolCallVerdict::Refused(text) => {
             // call_denied, call_guard_failed and call_ambiguous alike (spec 4.3).
-            return Ok(Err((metrics::RefusalKind::Policy, error_result(&text), failure::FailureCode::NotPermitted)));
+            return Ok(Err(AdmitStop::Refused((metrics::RefusalKind::Policy, error_result(&text), failure::FailureCode::NotPermitted))));
         }
         hooks::ToolCallVerdict::Rewritten { arguments: new, by } => {
             arguments = new;
@@ -1559,20 +1673,21 @@ async fn admit_tool_call_steps<'a>(
                     turn_id = %ctx.turn_id.0, tool = %name, profile = %profile,
                     "egress profile image mismatch: tool call refused"
                 );
-                return Ok(Err((
+                return Ok(Err(AdmitStop::Refused((
                     metrics::RefusalKind::Policy,
                     error_result(&crate::egress::mismatch_message(name, &profile)),
                     failure::FailureCode::NotPermitted,
-                )));
+                ))));
             }
         }
     }
     let statically_gated = approval::gated_with(&tool.source, profile_requires_approval);
     if statically_gated || !asked_by.is_empty() {
-        if let Some((code, blocked)) =
-            approval_gate(deps, ctx, name, &arguments, approvals, rewritten_by.as_deref(), &asked_by, statically_gated, &tool.source, profile_requires_approval, rationale, admission_slot.as_ref().map(|a| a.profile.name.as_str()), admission_slot.as_ref().map(|a| a.attachments.as_slice()), run_gate).await
-        {
-            return Ok(Err((metrics::RefusalKind::Policy, blocked, code)));
+        let gate = approval_gate(deps, ctx, name, &arguments, tool_use_id, approvals, rewritten_by.as_deref(), &asked_by, statically_gated, &tool.source, profile_requires_approval, rationale, admission_slot.as_ref().map(|a| a.profile.name.as_str()), admission_slot.as_ref().map(|a| a.attachments.as_slice()), run_gate, parked).await;
+        match gate {
+            GateOutcome::Proceed => {}
+            GateOutcome::Refused(code, blocked) => return Ok(Err(AdmitStop::Refused((metrics::RefusalKind::Policy, blocked, code)))),
+            GateOutcome::Parked => return Ok(Err(AdmitStop::Parked)),
         }
     }
     Ok(Ok(Admitted { tool, arguments, rewritten_by, agent: admission_slot.take() }))
@@ -2040,6 +2155,17 @@ async fn admit_call<'a>(env: CallEnv<'a>, failed: &std::sync::atomic::AtomicBool
     }
     let started = std::time::Instant::now();
     let (_, tool_source) = metrics::tool_identity(env.visible, call.name);
+    // P15: FIRST, before quota and guards: once the batch parked, nothing more is admitted, and nothing is consumed for it.
+    if env.parked.is_some_and(|cell| cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()) {
+        return Prepared::Refused {
+            call,
+            kind: metrics::RefusalKind::Policy,
+            result: error_result(NOT_RUN_WAITING_TEXT),
+            code: failure::FailureCode::ApprovalDeclined,
+            tool_source,
+            duration_ms: elapsed_ms(started),
+        };
+    }
     let admitted = admit_tool_call(
         env.deps,
         env.ctx,
@@ -2051,13 +2177,15 @@ async fn admit_call<'a>(env: CallEnv<'a>, failed: &std::sync::atomic::AtomicBool
         env.approvals,
         env.guard_authz,
         env.run_gate,
+        env.parked,
     )
     .await;
     match admitted {
         Ok(Ok(admitted)) => Prepared::Admitted { call, admitted, tool_source, started },
-        Ok(Err((kind, result, code))) => {
+        Ok(Err(AdmitStop::Refused((kind, result, code)))) => {
             Prepared::Refused { call, kind, result, code, tool_source, duration_ms: elapsed_ms(started) }
         }
+        Ok(Err(AdmitStop::Parked)) => Prepared::Parked { call },
         Err(error) => {
             failed.store(true, Ordering::SeqCst);
             Prepared::Failed { call, error, duration_ms: elapsed_ms(started) }
@@ -2174,6 +2302,7 @@ where
         }),
         Prepared::Failed { call, error, duration_ms } => CallDone::Failed { idx: call.idx, error, duration_ms },
         Prepared::Skipped { call } => CallDone::Skipped { idx: call.idx },
+        Prepared::Parked { .. } => CallDone::Parked,
     }
 }
 
@@ -2340,6 +2469,8 @@ async fn settle(
             Err((idx, error))
         }
         CallDone::Skipped { idx } => Err((idx, anyhow::anyhow!("tool call {idx} was skipped although no earlier call failed"))),
+        // P15: the parked call gets no result row; the park transaction stores the batch.
+        CallDone::Parked => Ok(()),
     }
 }
 
@@ -3726,6 +3857,7 @@ async fn run_turn_body(
             transcript: Transcript::Conversation(ctx.conversation),
             window: deps.context_window_tokens,
             run_gate: None,
+            parked: None,
         };
         let dispatched: Vec<std::sync::atomic::AtomicBool> =
             tool_calls.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
@@ -5129,9 +5261,9 @@ mod truncation_marker_tests {
             apply_truncation_marker(&mut v, Some(&valid));
             assert_eq!(v, before);
         }
-        let mut v = json!({"isError": false});
+        let mut v = serde_json::json!({"isError": false});
         apply_truncation_marker(&mut v, Some(&valid));
-        assert_eq!(v, json!({"isError": false}));
+        assert_eq!(v, serde_json::json!({"isError": false}));
     }
 }
 
@@ -5219,6 +5351,143 @@ mod claims_site_tests {
         let off = insert_user(pool, "off", None, "disabled").await;
         let on = insert_user(pool, "on", None, "active").await;
         (off, on)
+    }
+
+    fn parked_call(tool_use_id: &str) -> ParkedCall {
+        ParkedCall {
+            request: kubeclaw_store::approval_request::NewParkedApproval {
+                id: uuid::Uuid::new_v4(),
+                principal: uuid::Uuid::new_v4(),
+                turn_id: "t".into(),
+                channel_instance: "chan".into(),
+                conversation_ref: "conv".into(),
+                tool: "x".into(),
+                source: serde_json::json!({}),
+                reasons: serde_json::json!([]),
+                rewritten_by: None,
+                arguments_sha256: "0".repeat(64),
+                rationale: None,
+                expires_at: chrono::Utc::now(),
+            },
+            tool_use_id: tool_use_id.into(),
+            canonical_args: "{}".into(),
+        }
+    }
+
+    #[test]
+    fn the_park_cell_is_a_compare_and_set_one_of_many_racers_wins() {
+        let cell = std::sync::Mutex::new(None);
+        assert!(claim_park(&cell, parked_call("first")));
+        assert!(!claim_park(&cell, parked_call("second")), "a full cell refuses");
+        assert_eq!(cell.lock().unwrap().as_ref().unwrap().tool_use_id, "first", "the loser overwrote nothing");
+        // Concurrent racers: exactly one wins, and the cell holds the winner's call.
+        for _ in 0..50 {
+            let cell = std::sync::Mutex::new(None);
+            let barrier = std::sync::Barrier::new(8);
+            let wins: Vec<(usize, bool)> = std::thread::scope(|s| {
+                let handles: Vec<_> = (0..8)
+                    .map(|i| {
+                        let (cell, barrier) = (&cell, &barrier);
+                        s.spawn(move || {
+                            barrier.wait();
+                            (i, claim_park(cell, parked_call(&i.to_string())))
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let winners: Vec<usize> = wins.iter().filter(|(_, w)| *w).map(|(i, _)| *i).collect();
+            assert_eq!(winners.len(), 1, "exactly one racer parks: {wins:?}");
+            assert_eq!(cell.lock().unwrap().as_ref().unwrap().tool_use_id, winners[0].to_string());
+        }
+    }
+
+    fn gated_source() -> ToolSource {
+        ToolSource::Registry(crate::jobs::ToolManifestRow {
+            requires_approval: true,
+            parallel_safe: false,
+            user_services: false,
+            uses: Default::default(),
+            name: "gated".into(),
+            image: format!("registry.example/gated@sha256:{}", "0".repeat(64)),
+            description: "d".into(),
+            args_json_schema: serde_json::json!({"type": "object"}),
+            credentials: vec![],
+            resources: serde_json::json!({}),
+            timeout_seconds: 30,
+            needs_workspace: false,
+            identity_claims: None,
+            background_deadline_seconds: None,
+            background_reporting: false,
+            scratch_mib: None,
+            run_as: None,
+            shm_mib: None,
+        })
+    }
+
+    /// P4: a turn that is not live fails closed, driven through the gate itself: no mutex to wait on, no prompt, no registry entry, no
+    /// row; the model sees the not-delivered text and the refusal is counted `refused`.
+    #[tokio::test]
+    async fn the_gate_fails_closed_for_a_turn_that_is_not_live() {
+        let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+        let (_off, on) = seed_users(&pool).await;
+        let ring = KeyRing::generate("k1");
+        let d = deps(&pool, &ring);
+        let ctx = ctx_for(on);
+        assert!(!d.live_turns.is_live(&ctx.turn_id.0), "positive control: the turn was never registered");
+        let source = gated_source();
+        let run = RunGate {
+            disposition: Disposition::Wait,
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+            profile: "not_live_unit",
+            mode: "foreground",
+            refusal: approval::Refusal::NoUser,
+            pre_approval: None,
+        };
+        let approvals = approval::TurnApprovals::default();
+        let gate = approval_gate(&d, &ctx, "gated", &serde_json::json!({}), "tu1", &approvals, None, &[], true, &source, false, None, None, None, Some(run), None).await;
+        match gate {
+            GateOutcome::Refused(code, result) => {
+                assert_eq!(code, failure::FailureCode::ApprovalDeclined);
+                assert_eq!(result["content"][0]["text"], approval::Refusal::PromptFailed.text());
+            }
+            _ => panic!("a turn that is not live must be refused"),
+        }
+        assert!(d.turn_control.approvals().pending_all().is_empty(), "nothing registered");
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM approval_request").fetch_one(&pool).await.unwrap();
+        assert_eq!(rows, 0, "no request row");
+        assert_eq!(crate::turn::agent::run_metrics::approvals_total("not_live_unit", "foreground", "refused"), 1);
+        // The same turn, live, is not refused for that reason (the call would wait): the refusal above is the liveness check alone.
+        let _live = d.live_turns.register(&ctx.turn_id.0, ctx.principal, 0, 1).unwrap();
+        assert!(d.live_turns.approval_lock(&ctx.turn_id.0).is_some());
+    }
+
+    /// Task 2 review: a run whose time ran out while its call queued on the turn's mutex is refused (`PromptFailed`) BEFORE anything
+    /// registers, prompts or inserts a row.
+    #[tokio::test]
+    async fn a_run_with_no_time_left_after_the_mutex_wait_is_refused_before_registering() {
+        let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+        let (_off, on) = seed_users(&pool).await;
+        let ring = KeyRing::generate("k1");
+        let d = deps(&pool, &ring);
+        let ctx = ctx_for(on);
+        let _live = d.live_turns.register(&ctx.turn_id.0, ctx.principal, 0, 1).unwrap();
+        let run = RunGate {
+            disposition: Disposition::Wait,
+            deadline: tokio::time::Instant::now(),
+            profile: "no_time_unit",
+            mode: "foreground",
+            refusal: approval::Refusal::NoUser,
+            pre_approval: None,
+        };
+        let approvals = approval::TurnApprovals::default();
+        let gate = approval_gate(&d, &ctx, "gated", &serde_json::json!({}), "tu1", &approvals, None, &[], true, &gated_source(), false, None, None, None, Some(run), None).await;
+        match gate {
+            GateOutcome::Refused(_, result) => assert_eq!(result["content"][0]["text"], approval::Refusal::PromptFailed.text()),
+            _ => panic!("a run with no time left must be refused"),
+        }
+        assert!(d.turn_control.approvals().pending_all().is_empty(), "nothing registered");
+        assert_eq!(crate::turn::agent::run_metrics::approvals_total("no_time_unit", "foreground", "refused"), 1);
     }
 
     #[tokio::test]

@@ -157,7 +157,6 @@ pub(crate) fn to_json(view: &ApprovalView) -> Value {
 /// `cancelled` / `record_failed`. Any other row reads exactly as stored.
 pub(crate) async fn row_view(state: &AdminState, row: &ApprovalRow) -> ApprovalView {
     let mut view = ApprovalView::from(row);
-    fill_run_label(state, &mut view).await;
     let stale_since = chrono::Utc::now() - chrono::Duration::from_std(STALE_AFTER_EXPIRY).unwrap_or_default();
     if view.state == ApprovalState::Pending && row.expires_at < stale_since && !state.turns.approvals().registered(row.id) {
         if let Err(e) = approval_request::resolve_stale(&state.pool, row.id, STALE_AFTER_EXPIRY).await {
@@ -168,25 +167,6 @@ pub(crate) async fn row_view(state: &AdminState, row: &ApprovalRow) -> ApprovalV
         view.decided_at = Some(chrono::Utc::now());
     }
     view
-}
-
-/// P12: the stored row carries no run label, so a view built from it gets its `agent_run` and `parked` here (one small query; a lookup
-/// failure leaves the view unlabelled, like a row whose run was erased).
-pub(crate) async fn fill_run_label(state: &AdminState, view: &mut ApprovalView) {
-    let found: Result<Option<(Uuid, String, String, bool)>, _> = sqlx::query_as(
-        "SELECT r.id, r.profile, r.mode, a.parked FROM approval_request a JOIN agent_run r ON r.id = a.agent_run_id WHERE a.id = $1",
-    )
-    .bind(view.id)
-    .fetch_optional(&state.pool)
-    .await;
-    match found {
-        Ok(Some((id, profile, mode, parked))) => {
-            view.agent_run = Some(crate::turn::approval::AgentRunLabel { id, profile, mode });
-            view.parked = parked;
-        }
-        Ok(None) => {}
-        Err(e) => tracing::warn!(approval_id = %view.id, error = %e, "reading an approval's run label failed"),
-    }
 }
 
 const STATES: [&str; 5] = ["pending", "approved", "denied", "expired", "cancelled"];
@@ -269,8 +249,7 @@ pub(crate) async fn await_decision(
                 .await
                 .map_err(internal)?
                 .ok_or_else(not_found)?;
-            let mut view = ApprovalView::from(&row);
-            fill_run_label(state, &mut view).await;
+            let view = ApprovalView::from(&row);
             let status = if view.state == ApprovalState::Pending {
                 StatusCode::ACCEPTED
             } else {

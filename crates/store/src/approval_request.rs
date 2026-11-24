@@ -14,7 +14,7 @@ const PRUNE_BATCH_SIZE: i64 = 5000;
 
 const COLUMNS: &str = "a.id, a.principal, u.username, a.turn_id, a.channel_instance, a.conversation_ref, a.tool, \
      a.source, a.reasons, a.rewritten_by, a.arguments_sha256, a.state, a.resolution, a.created_at, a.expires_at, \
-     a.decided_at, a.rationale";
+     a.decided_at, a.rationale, a.agent_run_id, r.profile AS agent_profile, r.mode AS agent_mode, a.parked";
 
 /// A prompt that was just delivered. The row starts `pending`.
 #[derive(Debug, Clone)]
@@ -54,6 +54,13 @@ pub struct ApprovalRow {
     pub expires_at: DateTime<Utc>,
     pub decided_at: Option<DateTime<Utc>>,
     pub rationale: Option<String>,
+    /// P12: the subagent run the request was raised inside (`None` for a turn's own call, or once the run is erased).
+    pub agent_run_id: Option<Uuid>,
+    /// The run's profile and mode, from the joined `agent_run` row (`None` with the run).
+    pub agent_profile: Option<String>,
+    pub agent_mode: Option<String>,
+    /// Whether the request is a parked background run's (durable, not registry-backed).
+    pub parked: bool,
 }
 
 /// The `authz_audit` row written in the same transaction as a resolution (spec section 5).
@@ -170,7 +177,7 @@ pub async fn resolve_stale(pool: &PgPool, id: Uuid, older_than: Duration) -> any
 
 pub async fn get(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<ApprovalRow>> {
     Ok(sqlx::query_as(&format!(
-        r#"SELECT {COLUMNS} FROM approval_request a LEFT JOIN "user" u ON u.id = a.principal WHERE a.id = $1"#
+        r#"SELECT {COLUMNS} FROM approval_request a LEFT JOIN "user" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id WHERE a.id = $1"#
     ))
     .bind(id)
     .fetch_optional(pool)
@@ -188,7 +195,7 @@ pub async fn list_page(
 ) -> anyhow::Result<Vec<ApprovalRow>> {
     let (after_ts, after_id) = after.unzip();
     Ok(sqlx::query_as(&format!(
-        r#"SELECT {COLUMNS} FROM approval_request a LEFT JOIN "user" u ON u.id = a.principal
+        r#"SELECT {COLUMNS} FROM approval_request a LEFT JOIN "user" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id
             WHERE ($1::uuid IS NULL OR a.principal = $1)
               AND ($2::text IS NULL OR a.state = $2)
               AND ($3::timestamptz IS NULL OR (a.created_at, a.id) < ($3, $4))
@@ -498,8 +505,6 @@ async fn resolve_one_parked(pool: &PgPool, id: Uuid) -> anyhow::Result<bool> {
 pub struct ParkedApproval {
     #[sqlx(flatten)]
     pub row: ApprovalRow,
-    pub agent_run_id: Option<Uuid>,
-    pub agent_profile: Option<String>,
     /// `parked_call->>'canonical_args'`, only when the caller is the request's principal.
     pub canonical_args: Option<String>,
 }
@@ -509,8 +514,6 @@ impl std::fmt::Debug for ParkedApproval {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ParkedApproval")
             .field("row", &self.row)
-            .field("agent_run_id", &self.agent_run_id)
-            .field("agent_profile", &self.agent_profile)
             .field("canonical_args", &self.canonical_args.as_ref().map(|_| "<redacted>"))
             .finish()
     }
@@ -518,7 +521,7 @@ impl std::fmt::Debug for ParkedApproval {
 
 const PARKED_SELECT: &str = "SELECT a.id, a.principal, u.username, a.turn_id, a.channel_instance, a.conversation_ref, a.tool, \
      a.source, a.reasons, a.rewritten_by, a.arguments_sha256, a.state, a.resolution, a.created_at, a.expires_at, \
-     a.decided_at, a.rationale, a.agent_run_id, r.profile AS agent_profile, \
+     a.decided_at, a.rationale, a.agent_run_id, r.profile AS agent_profile, r.mode AS agent_mode, a.parked, \
      CASE WHEN a.principal = $1 THEN r.parked_call->>'canonical_args' END AS canonical_args \
      FROM approval_request a LEFT JOIN \"user\" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id \
      WHERE a.parked AND a.state = 'pending' AND a.expires_at > now()";
