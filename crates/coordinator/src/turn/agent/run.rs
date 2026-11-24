@@ -9,7 +9,7 @@ use crate::task::background::AGENT_ATTEMPT_TIMEOUT;
 use crate::turn::tools::{CallMeta, ToolSource, VisibleTool};
 use crate::turn::{
     schedule, context, end_batch_on_failure, drive_parallel_segment, drive_serial_segment, is_output_truncation, rationale, rich, approval, hooks, metrics,
-    CallEnv, ModelCall, Transcript, TurnContext, TurnDeps, TurnKind, TurnTrail, OUTPUT_LIMIT_MARKER,
+    CallEnv, Disposition, ModelCall, RunGate, Transcript, TurnContext, TurnDeps, TurnKind, TurnTrail, OUTPUT_LIMIT_MARKER,
 };
 use crate::turn::agent::{run_metrics, AgentAdmission};
 use futures::future::BoxFuture;
@@ -132,7 +132,7 @@ pub(crate) fn inner_context(parent: &TurnContext, run: Uuid) -> TurnContext {
         origin: parent.origin,
         native_identity: parent.native_identity.clone(),
         native_message_id: parent.native_message_id.clone(),
-        kind: TurnKind::AgentRun { run },
+        kind: TurnKind::AgentRun { run, user_present: parent.kind == TurnKind::Inbound && parent.started_via.is_none() },
     }
 }
 
@@ -527,6 +527,17 @@ async fn drive(
     let limit = context::threshold(window).saturating_sub(u64::from(max_out));
     let inject_rationale = deps.turn_control.tool_rationale();
     let mode: &'static str = if bg.is_some() { "background" } else { "foreground" };
+    // P15: what an approval does in this run. The gate gets the disposition and the run's deadline (it waits no longer than the run).
+    let user_present = matches!(inner.kind, TurnKind::AgentRun { user_present: true, .. });
+    let disposition = if bg.is_some() {
+        Disposition::Park
+    } else if user_present {
+        Disposition::Wait
+    } else {
+        Disposition::Refuse
+    };
+    let run_gate = RunGate { disposition, deadline, profile: &adm.profile.name, mode, pre_approval: None };
+    let run_gate = Some(run_gate);
     let tool_defs: Vec<ToolDef> = visible
         .iter()
         .map(|t| {
@@ -650,10 +661,14 @@ async fn drive(
             batch: u32::try_from(iteration + 1).unwrap_or(u32::MAX - 1),
             transcript,
             window,
+            run_gate,
         };
         let dispatched: Vec<std::sync::atomic::AtomicBool> = calls.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
-        // D8 (reverses Q12): the normal eligibility. A run's list holds no gated, Agent or Builtin tool, so a parallel-safe call may overlap
-        // its siblings; each inner dispatch holds one permit of the turn's inner semaphore (`execute_with`), which bounds the turn.
+        // D8 (reverses Q12): the normal eligibility. A run's list holds no Agent or Builtin tool, and a statically gated tool (kept only in a
+        // foreground run under a user, P2) is a barrier of the schedule, so a parallel-safe call may overlap its siblings. An approval wait
+        // (the gate's per-turn mutex and the user's decision, P4) happens in ADMISSION, before `execute_with` takes the call's permit of the
+        // turn's inner semaphore, so a call that waits for a decision never holds a permit; each inner dispatch holds one permit, which
+        // bounds the turn.
         let concurrency = deps.turn_control.tool_concurrency();
         let eligible = if concurrency > 1 {
             schedule::eligibility(deps.jobs.as_ref(), visible, calls.iter().map(|c| c.name.as_str()))

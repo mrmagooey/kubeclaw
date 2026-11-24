@@ -59,6 +59,8 @@ fn fixture() -> Fixture {
         created_at: Utc::now(),
         expires_at,
         decided_at: None,
+        agent_run: None,
+        parked: false,
     };
     Fixture { new, view }
 }

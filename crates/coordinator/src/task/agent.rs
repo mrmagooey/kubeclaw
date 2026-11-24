@@ -70,7 +70,7 @@ pub fn agent_started(task_id: &str, profile: &str, task: &str) -> String {
 pub(crate) fn background_context(row: &RunRow) -> TurnContext {
     TurnContext {
         started_via: None,
-        kind: TurnKind::AgentRun { run: row.id },
+        kind: TurnKind::AgentRun { run: row.id, user_present: false },
         native_identity: None,
         native_message_id: None,
         origin: crate::secrets::resolve::TurnOrigin::not_direct(),
@@ -324,7 +324,7 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
         }
     };
     let stored: Vec<&str> = row.effective_tools.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    let effective: Vec<String> = effective_tools(&visible, deps.jobs.as_ref(), &profile).into_iter().filter(|n| stored.contains(&n.as_str())).collect();
+    let effective: Vec<String> = effective_tools(&visible, deps.jobs.as_ref(), &profile, false).into_iter().filter(|n| stored.contains(&n.as_str())).collect();
     let remaining = (live.deadline_at - chrono::Utc::now()).to_std().unwrap_or(Duration::ZERO);
     let deadline = tokio::time::Instant::now() + remaining;
     // A stored value that does not parse is never run without its attachments: fail the run with the fixed internal text.

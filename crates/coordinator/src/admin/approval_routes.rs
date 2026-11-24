@@ -179,6 +179,8 @@ mod tests {
             expires_at: now,
             decided_at: Some(now),
             rationale: None,
+            agent_run: None,
+            parked: false,
         }
     }
 

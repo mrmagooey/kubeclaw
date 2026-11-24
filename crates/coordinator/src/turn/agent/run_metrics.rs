@@ -6,6 +6,8 @@
 //! - `kubeclaw_agent_tokens_total{direction}` (`input` and `output`)
 //! - `kubeclaw_agent_run_resumes_total{profile}` (a recovered background run requeued, not a run end)
 //! - `kubeclaw_agent_run_compactions_total{profile,mode}` (a run transcript compaction that happened, in memory ones included)
+//! - `kubeclaw_agent_run_approvals_total{profile,mode,outcome}` (an approval request raised inside a run, by how it ended: `approved`,
+//!   `denied`, `expired`, `cancelled`, `refused`; a turn's own approvals are not counted)
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,6 +16,7 @@ use std::sync::Mutex;
 static RUNS: Mutex<BTreeMap<(String, &'static str, &'static str), u64>> = Mutex::new(BTreeMap::new());
 static RESUMES: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 static COMPACTIONS: Mutex<BTreeMap<(String, &'static str), u64>> = Mutex::new(BTreeMap::new());
+static APPROVALS: Mutex<BTreeMap<(String, &'static str, &'static str), u64>> = Mutex::new(BTreeMap::new());
 static SECONDS_MILLIS: AtomicU64 = AtomicU64::new(0);
 static SECONDS_COUNT: AtomicU64 = AtomicU64::new(0);
 static TOKENS_INPUT: AtomicU64 = AtomicU64::new(0);
@@ -37,6 +40,24 @@ pub fn record_resume(profile: &str) {
 /// One run transcript compaction that happened (T11), whether or not it was stored.
 pub fn record_compaction(profile: &str, mode: &'static str) {
     *COMPACTIONS.lock().unwrap_or_else(|p| p.into_inner()).entry((profile.to_string(), mode)).or_insert(0) += 1;
+}
+
+/// One approval request raised inside a run, with how it ended (P13). `outcome` is one of `approved`, `denied`, `expired`, `cancelled`
+/// (the run or turn was cancelled or hit its deadline while waiting, or the decision could not be recorded) and `refused` (no request was
+/// made: no user, arguments too large, delivery failed, a repeated decline).
+pub fn record_approval(profile: &str, mode: &'static str, outcome: &'static str) {
+    *APPROVALS.lock().unwrap_or_else(|p| p.into_inner()).entry((profile.to_string(), mode, outcome)).or_insert(0) += 1;
+}
+
+/// `kubeclaw_agent_run_approvals_total` for one label set.
+pub fn approvals_total(profile: &str, mode: &str, outcome: &str) -> u64 {
+    APPROVALS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .filter(|((p, m, o), _)| p == profile && *m == mode && *o == outcome)
+        .map(|(_, n)| *n)
+        .sum()
 }
 
 /// `kubeclaw_agent_run_compactions_total` for one label set.
@@ -107,6 +128,15 @@ pub fn render() -> String {
     for ((profile, mode), n) in COMPACTIONS.lock().unwrap_or_else(|p| p.into_inner()).iter() {
         out.push_str(&format!("kubeclaw_agent_run_compactions_total{{profile=\"{}\",mode=\"{}\"}} {n}\n", escape_label_value(profile), escape_label_value(mode)));
     }
+    out.push_str("# HELP kubeclaw_agent_run_approvals_total Approval requests raised inside subagent runs, by outcome.\n# TYPE kubeclaw_agent_run_approvals_total counter\n");
+    for ((profile, mode, outcome), n) in APPROVALS.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+        out.push_str(&format!(
+            "kubeclaw_agent_run_approvals_total{{profile=\"{}\",mode=\"{}\",outcome=\"{}\"}} {n}\n",
+            escape_label_value(profile),
+            escape_label_value(mode),
+            escape_label_value(outcome)
+        ));
+    }
     out
 }
 
@@ -154,5 +184,21 @@ mod tests {
         let text = render();
         assert!(text.contains("# TYPE kubeclaw_agent_run_compactions_total counter"), "{text}");
         assert!(text.contains("kubeclaw_agent_run_compactions_total{profile=\"comp\\\\p\\\"q\\nr\",mode=\"background\"} 1"), "{text}");
+    }
+
+    #[test]
+    fn an_in_run_approval_is_exposed_with_escaped_labels() {
+        record_approval("appr\\p\"q\nr", "foreground", "approved");
+        record_approval("appr\\p\"q\nr", "foreground", "approved");
+        record_approval("appr\\p\"q\nr", "foreground", "refused");
+        assert_eq!(approvals_total("appr\\p\"q\nr", "foreground", "approved"), 2);
+        assert_eq!(approvals_total("appr\\p\"q\nr", "background", "approved"), 0);
+        let text = render();
+        assert!(text.contains("# HELP kubeclaw_agent_run_approvals_total"), "{text}");
+        assert!(text.contains("# TYPE kubeclaw_agent_run_approvals_total counter"), "{text}");
+        assert!(
+            text.contains("kubeclaw_agent_run_approvals_total{profile=\"appr\\\\p\\\"q\\nr\",mode=\"foreground\",outcome=\"approved\"} 2"),
+            "{text}"
+        );
     }
 }

@@ -65,6 +65,8 @@ pub struct ApprovalAudit<'a> {
     pub turn_id: &'a str,
     pub via: &'a str,
     pub rationale: Option<&'a str>,
+    /// The subagent run the request was raised inside (`authz_audit.agent_run_id`).
+    pub agent_run: Option<Uuid>,
 }
 
 /// A request raised by a parked background run (P6): the same fields as the main gate's row; [`crate::agent_run::park_run`] sets
@@ -123,7 +125,7 @@ pub async fn resolve_with_audit(
         Some(audit.turn_id),
         audit.via,
         audit.rationale,
-        None,
+        audit.agent_run,
     )
     .await?;
     let updated = sqlx::query(RESOLVE_SQL)

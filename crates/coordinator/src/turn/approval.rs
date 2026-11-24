@@ -302,6 +302,19 @@ pub struct ApprovalView {
     pub decided_at: Option<DateTime<Utc>>,
     /// The model's sanitized stated reason for the call: UNTRUSTED text for display and audit only (string or null).
     pub rationale: Option<String>,
+    /// P12: the subagent run the request was raised inside (`null` for a turn's own call).
+    pub agent_run: Option<AgentRunLabel>,
+    /// P12: whether the request is a parked background run's (durable, not registry-backed). Always `false` for a foreground request.
+    pub parked: bool,
+}
+
+/// P12: where an in-run approval request comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AgentRunLabel {
+    pub id: Uuid,
+    pub profile: String,
+    /// `foreground` or `background`.
+    pub mode: String,
 }
 
 impl From<&ApprovalRow> for ApprovalView {
@@ -324,6 +337,9 @@ impl From<&ApprovalRow> for ApprovalView {
             expires_at: r.expires_at,
             decided_at: r.decided_at,
             rationale: r.rationale.clone(),
+            // The stored row carries no run label; the API layer fills it in (`approval_api::row_view`).
+            agent_run: None,
+            parked: false,
         }
     }
 }
@@ -887,6 +903,8 @@ mod tests {
             expires_at: at(),
             decided_at: None,
             rationale: None,
+            agent_run: None,
+            parked: false,
         }
     }
 

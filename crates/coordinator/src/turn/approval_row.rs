@@ -108,7 +108,12 @@ pub fn spawn_row_task(
         if let Some(d) = delay {
             tokio::time::sleep(d).await;
         }
-        let inserted_ok = match approval_request::insert(&pool, &row).await {
+        let run = view.agent_run.as_ref().map(|a| a.id);
+        let insert = async {
+            let mut conn = pool.acquire().await?;
+            approval_request::insert_in(&mut conn, &row, run, false).await
+        };
+        let inserted_ok = match insert.await {
             Ok(()) => {
                 let _ = inserted_tx.send(Ok(()));
                 true
@@ -204,6 +209,7 @@ async fn write(
         turn_id: &view.turn_id,
         via,
         rationale: view.rationale.as_deref(),
+        agent_run: view.agent_run.as_ref().map(|a| a.id),
     };
     match approval_request::resolve_with_audit(pool, view.id, state_s, resolution_s, &audit).await {
         Ok(true) => return true,

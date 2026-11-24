@@ -628,7 +628,7 @@ async fn asks_are_refused_inside_a_run() {
     let mut w = world(router, page_jobs(), &["http_get"]).await;
     add_guard(&mut w, Some(json!({"kubeclaw/verdict": "ask"})), None, Scope::Granted).await;
     let mut inner = ctx(&w).await;
-    inner.kind = TurnKind::AgentRun { run: Uuid::new_v4() };
+    inner.kind = TurnKind::AgentRun { run: Uuid::new_v4(), user_present: false };
     tokio::time::timeout(Duration::from_secs(20), run_turn(&w.deps, inner, Some("hi".to_string()), Vec::new())).await.unwrap().unwrap();
     assert_eq!(parent_saw(&w, "c1"), "This tool requires approval but no user is present to approve it.");
     assert!(w.jobs.received().is_empty(), "the asked call never ran");

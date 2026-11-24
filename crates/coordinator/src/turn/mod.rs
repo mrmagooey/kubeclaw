@@ -58,9 +58,12 @@ pub enum TurnKind {
     Scheduled,
     TaskResult,
     /// The inner loop of a subagent run (docs/specs/2026-11-21-v2-subagents.md, P1). Never the kind of a turn: a run's calls pass
-    /// through admission with a context of this kind, so approval prompts are refused (`NoUser`), hooks report `agent_run`, and the
-    /// run id rides along for audit lineage (`TurnContext::agent_run`).
-    AgentRun { run: uuid::Uuid },
+    /// through admission with a context of this kind, hooks report `agent_run`, and the run id rides along for audit lineage
+    /// (`TurnContext::agent_run`). `user_present` (docs/specs/2026-11-24-v2-agent-run-approvals.md P3) is true only for a foreground
+    /// run whose parent is an `Inbound` turn that no capability started: only then may an approval wait for a user. Background runs,
+    /// capability-started runs and runs under a scheduled or task-result parent have none, and a context of this kind that reaches the
+    /// gate without a `RunGate` (a main turn driven with this kind) is refused (`NoUser`) as before.
+    AgentRun { run: uuid::Uuid, user_present: bool },
 }
 
 impl TurnKind {
@@ -79,7 +82,7 @@ impl TurnContext {
     /// `AuthzRequest.agent_run` (lineage only, Q20).
     pub fn agent_run(&self) -> Option<uuid::Uuid> {
         match self.kind {
-            TurnKind::AgentRun { run } => Some(run),
+            TurnKind::AgentRun { run, .. } => Some(run),
             _ => None,
         }
     }
@@ -760,6 +763,30 @@ fn error_result(text: &str) -> serde_json::Value {
     serde_json::json!({"content": [{"type": "text", "text": text}], "isError": true})
 }
 
+/// P13: counts one in-run approval in `kubeclaw_agent_run_approvals_total` when the gate returns or is dropped. `None` run: counts nothing
+/// (a turn's own approvals are not run approvals).
+struct RunApprovalMetric {
+    label: Option<(String, &'static str)>,
+    outcome: std::sync::Mutex<&'static str>,
+}
+
+impl RunApprovalMetric {
+    fn new(run: Option<RunGate<'_>>) -> Self {
+        RunApprovalMetric { label: run.map(|g| (g.profile.to_string(), g.mode)), outcome: std::sync::Mutex::new("cancelled") }
+    }
+    fn set(&self, outcome: &'static str) {
+        *self.outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = outcome;
+    }
+}
+
+impl Drop for RunApprovalMetric {
+    fn drop(&mut self) {
+        if let Some((profile, mode)) = &self.label {
+            agent::run_metrics::record_approval(profile, mode, *self.outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        }
+    }
+}
+
 /// Spec 4.1: holds a gated call until the turn's owner answers `/approve` or `/deny`. `None` = proceed; `Some` = the
 /// model-visible refusal. Fail closed throughout. Cancel and deadline drop this future, and with it the registry guard.
 /// The arguments and the code are never logged or audited.
@@ -782,8 +809,13 @@ async fn approval_gate(
     agent_profile: Option<&str>,
     // The admission's attachments (already sanitised); listed in the approval source (spec A11).
     agent_attachments: Option<&[kubeclaw_store::agent_run::RunAttachment]>,
+    // `Some` for a subagent run's call (P3, P15): the disposition, the run's deadline and its label. `None`: a turn's own call.
+    run: Option<RunGate<'_>>,
 ) -> Option<(failure::FailureCode, serde_json::Value)> {
     use approval::Refusal;
+    // P13: an in-run approval is counted once, by how it ended. The default is `cancelled`: dropping this future (the run's deadline, a
+    // parent cancel) at any await point below is that outcome; every return path that knows better sets it first.
+    let metric = RunApprovalMetric::new(run);
     let canon = approval::canonical_args(arguments);
     // Spec 4.2: a statically gated tool keeps one decision per tool; an ask-only call is decided per exact arguments.
     let key = if statically_gated {
@@ -804,7 +836,7 @@ async fn approval_gate(
                 Some(&ctx.turn_id.0),
                 via,
                 rationale,
-                None,
+                ctx.agent_run(),
             )
             .await
         }
@@ -827,7 +859,9 @@ async fn approval_gate(
         approvals.record(key, r);
         Some((failure::from_approval_refusal(r), error_result(r.text())))
     };
+    let metric_ref = &metric;
     let refuse = |r: Refusal| async move {
+        metric_ref.set("refused");
         if let Err(e) = audit(r.reason()).await {
             tracing::error!(error = ?e, turn_id = %ctx.turn_id.0, tool = %name, "recording an approval refusal failed");
         }
@@ -835,10 +869,17 @@ async fn approval_gate(
     };
 
     if let Some(text) = approvals.recorded(key) {
+        metric.set("refused");
         note_refusal("repeat_declined").await;
         return Some((failure::FailureCode::ApprovalDeclined, error_result(text)));
     }
-    if ctx.kind != TurnKind::Inbound {
+    // P3, P15: a run's call waits only with a user present (`Wait`); `Park` is Task 3's and refuses like `Refuse` until then. A turn's own
+    // call, and a context of kind `AgentRun` that no run drives, keep the `Inbound` check.
+    let may_wait = match &run {
+        Some(g) => g.disposition == Disposition::Wait,
+        None => ctx.kind == TurnKind::Inbound,
+    };
+    if !may_wait {
         return refuse(Refusal::NoUser).await;
     }
     if canon.len() > deps.turn_control.approval_max_args_bytes() {
@@ -846,7 +887,24 @@ async fn approval_gate(
     }
     let slot = control::SlotKey::new(&ctx.channel_instance, &ctx.conversation_ref);
     let owner = control::Owner::new(ctx.principal, ctx.native_identity.as_deref().unwrap_or(""));
-    let timeout = deps.turn_control.approval_timeout();
+    // P4: one approval at a time per turn. The wait for the mutex is bounded by whatever drops this future (the run's deadline, the turn's
+    // cancel); a turn that is not live fails closed. Held until this function returns; the registry entry is gone by then.
+    let Some(approval_lock) = deps.live_turns.approval_lock(&ctx.turn_id.0) else {
+        return refuse(Refusal::PromptFailed).await;
+    };
+    let _turn_approval = approval_lock.lock_owned().await;
+    // An approval decided while this call queued may have declined the same call.
+    if let Some(text) = approvals.recorded(key) {
+        metric.set("refused");
+        note_refusal("repeat_declined").await;
+        return Some((failure::FailureCode::ApprovalDeclined, error_result(text)));
+    }
+    let mut timeout = deps.turn_control.approval_timeout();
+    // P3: the wait ends no later than the run's own deadline.
+    let run_bound = run.map(|g| g.deadline);
+    if let Some(d) = run_bound {
+        timeout = timeout.min(d.saturating_duration_since(tokio::time::Instant::now()));
+    }
     let asked: Vec<(&str, Option<&str>)> =
         asked_by.iter().map(|a| (a.capability.as_str(), a.reason.as_deref())).collect();
     let mut view = approval::ApprovalView {
@@ -866,6 +924,9 @@ async fn approval_gate(
         expires_at: chrono::Utc::now(),
         decided_at: None,
         rationale: rationale.map(str::to_string),
+        // P12: the label of a request raised inside a run; a foreground one is never parked.
+        agent_run: run.zip(ctx.agent_run()).map(|(g, id)| approval::AgentRunLabel { id, profile: g.profile.to_string(), mode: g.mode.to_string() }),
+        parked: false,
     };
     let id = view.id;
     let registry = deps.turn_control.approvals();
@@ -954,6 +1015,9 @@ async fn approval_gate(
     let msg = match woke {
         Woke::Decision(m) => m,
         // Another remover already took the entry: a decision is in flight, or the entry was expired away.
+        // The run's deadline is what ended the wait: the run's own timeout is dropping this future right now, and the dropped gate
+        // resolves the row `turn_cancelled` (P3), never `expired`. Never completes; the drop ends it.
+        Woke::Deadline if run_bound.is_some_and(|d| tokio::time::Instant::now() >= d) => std::future::pending().await,
         Woke::Deadline if !registry.take_expired(id) => rx.await.ok(),
         Woke::Deadline => None,
     };
@@ -965,6 +1029,12 @@ async fn approval_gate(
         None => (outcome_of(None, &ctx.channel_instance), None),
     };
     let mut resolved_view = view;
+    metric.set(match outcome.state {
+        approval::ApprovalState::Approved => "approved",
+        approval::ApprovalState::Denied => "denied",
+        approval::ApprovalState::Expired => "expired",
+        _ => "cancelled",
+    });
     resolved_view.state = outcome.state;
     resolved_view.resolution = Some(outcome.resolution);
     resolved_view.decided_at = Some(chrono::Utc::now());
@@ -982,6 +1052,9 @@ async fn approval_gate(
         .is_ok();
     // A dropped sender (the row task died while writing) means the resolution did not commit.
     let committed = sent && done_rx.await.unwrap_or(false);
+    if outcome.state == approval::ApprovalState::Approved && !committed {
+        metric.set("cancelled");
+    }
 
     // Step 7: the frame is live best effort; a turn cancelled after the decision committed sends none (accepted limit).
     if feature {
@@ -1137,6 +1210,42 @@ struct CallEnv<'a> {
     transcript: Transcript<'a>,
     /// The context window this call's budgets are sized by: the coordinator's for a turn, the run model's (D5) inside a subagent run.
     window: u32,
+    /// The approval gate's run input: `Some` for a subagent run's calls (`drive`), `None` for a turn's own.
+    run_gate: Option<RunGate<'a>>,
+}
+
+/// P15: what an approval inside a subagent run does when it is asked, computed once per run in `drive`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Disposition {
+    /// A foreground run whose parent turn has a user present: the gate waits in place (P3).
+    Wait,
+    /// A background run. Task 3 parks it durably; until then it is refused exactly like `Refuse`.
+    Park,
+    /// A foreground run with no user (a capability-started run, or a scheduled or task-result parent): `Refusal::NoUser`.
+    Refuse,
+}
+
+/// The pre-approval a resumed background run brings to the gate (P16: `(tool, arguments_sha256, reasons, rewritten_by)`). Always `None`
+/// until Task 4; it is the parameter's shape only.
+#[allow(dead_code)]
+pub(crate) struct PreApproval {
+    pub tool: String,
+    pub arguments_sha256: String,
+    pub reasons: serde_json::Value,
+    pub rewritten_by: Option<String>,
+}
+
+/// What a run's calls give the approval gate beyond the context: the disposition, the run's deadline (the gate waits no longer than it,
+/// P3), and the run's label for the request and the metric. `None` in `CallEnv` for a turn's own calls, whose gate path is the
+/// `Inbound` check.
+#[derive(Clone, Copy)]
+struct RunGate<'a> {
+    disposition: Disposition,
+    deadline: tokio::time::Instant,
+    profile: &'a str,
+    mode: &'static str,
+    #[allow(dead_code)]
+    pre_approval: Option<&'a PreApproval>,
 }
 
 /// What `admit_call` hands to execute.
@@ -1249,12 +1358,13 @@ async fn admit_tool_call<'a>(
     rationale: Option<&str>,
     approvals: &approval::TurnApprovals,
     guard_authz: &hooks::GuardAuthz,
+    run_gate: Option<RunGate<'_>>,
 ) -> anyhow::Result<Result<Admitted<'a>, PreDispatchRefusal>> {
     // A foreground `run_agent` inserts its `running` row inside the steps below, before the argument guards run, and its
     // `RunRowGuard` (inside the admission) owns that row. A later refusal or failure closes it here, awaited, so the row is never left
     // `running`; a drop of this future (the parent was cancelled mid-admission) drops the admission, and the guard closes the row.
     let mut slot = None;
-    let outcome = admit_tool_call_steps(deps, ctx, visible, name, arguments, tool_use_id, rationale, approvals, guard_authz, &mut slot).await;
+    let outcome = admit_tool_call_steps(deps, ctx, visible, name, arguments, tool_use_id, rationale, approvals, guard_authz, run_gate, &mut slot).await;
     if let Some(mut admission) = slot {
         // Still here: the steps did not hand it to dispatch (a refusal or an error).
         if let Some(g) = admission.guard.as_mut() {
@@ -1278,6 +1388,7 @@ async fn admit_tool_call_steps<'a>(
     rationale: Option<&str>,
     approvals: &approval::TurnApprovals,
     guard_authz: &hooks::GuardAuthz,
+    run_gate: Option<RunGate<'_>>,
     admission_slot: &mut Option<agent::AgentAdmission>,
 ) -> anyhow::Result<Result<Admitted<'a>, PreDispatchRefusal>> {
     // The inert definition of the delivered-result marker (see the request build): never callable, never charged.
@@ -1459,7 +1570,7 @@ async fn admit_tool_call_steps<'a>(
     let statically_gated = approval::gated_with(&tool.source, profile_requires_approval);
     if statically_gated || !asked_by.is_empty() {
         if let Some((code, blocked)) =
-            approval_gate(deps, ctx, name, &arguments, approvals, rewritten_by.as_deref(), &asked_by, statically_gated, &tool.source, profile_requires_approval, rationale, admission_slot.as_ref().map(|a| a.profile.name.as_str()), admission_slot.as_ref().map(|a| a.attachments.as_slice())).await
+            approval_gate(deps, ctx, name, &arguments, approvals, rewritten_by.as_deref(), &asked_by, statically_gated, &tool.source, profile_requires_approval, rationale, admission_slot.as_ref().map(|a| a.profile.name.as_str()), admission_slot.as_ref().map(|a| a.attachments.as_slice()), run_gate).await
         {
             return Ok(Err((metrics::RefusalKind::Policy, blocked, code)));
         }
@@ -1939,6 +2050,7 @@ async fn admit_call<'a>(env: CallEnv<'a>, failed: &std::sync::atomic::AtomicBool
         call.rationale,
         env.approvals,
         env.guard_authz,
+        env.run_gate,
     )
     .await;
     match admitted {
@@ -3613,6 +3725,7 @@ async fn run_turn_body(
             batch: batch_no,
             transcript: Transcript::Conversation(ctx.conversation),
             window: deps.context_window_tokens,
+            run_gate: None,
         };
         let dispatched: Vec<std::sync::atomic::AtomicBool> =
             tool_calls.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
