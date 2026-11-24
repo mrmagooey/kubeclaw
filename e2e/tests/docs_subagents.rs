@@ -167,7 +167,7 @@ fn changelog_state_gaps_and_spec() {
     assert!(!changelog.contains("subagents are not wired yet"), "stale 'not wired' text");
     assert_mentions("scenario-gaps.md", &read_norm("docs/scenario-gaps.md"), &["Supported (`kubeclaw/run_agent`, `kubeclaw/start_agent`)"]);
     let state = read_norm("docs/PROJECT-STATE.md");
-    for n in 291..=332 {
+    for n in 291..=337 {
         assert!(state.contains(&format!("{n}. **")), "PROJECT-STATE risk {n}");
     }
     assert_mentions(
@@ -198,12 +198,21 @@ fn changelog_state_gaps_and_spec() {
             "330. **The per-turn mutex serializes approvals within a turn.**",
             "331. **SSE for parked requests is process-local (D7).**",
             "332. **Files and links produced before a park are not delivered.**",
+            "333. **Per-turn agent slots are shared by every nesting level.**",
+            "334. **Each background parent has its own slots.**",
+            "335. **A child of a background run cannot use approval-gated tools.**",
+            "336. **Nested foreground results count against the parent's context.**",
+            "337. **Hooks, guards and audit see the innermost run only.**",
         ],
     );
     assert_mentions(
         "INSTALL",
         &read_norm("docs/INSTALL.md"),
         &[
+            "**Nested subagent runs.**",
+            "`KUBECLAW_AGENT_MAX_RUN_DEPTH`",
+            "`start_agent` is never available inside a run",
+            "`subagent runs cannot be nested this deep`",
             "**Run transcripts, resume and compaction.**",
             "`0077_agent_run_transcript.sql`",
             "`KUBECLAW_AGENT_RUN_MAX_RESUMES=0`",
