@@ -344,7 +344,7 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
             return end_failed(deps, row.id, owner, task_id, &row.profile, RUN_FAILED_TEXT, guard).await;
         }
     };
-    let bg = Background { execution: row.execution, base, summary, through, rows: stored_rows };
+    let mut bg = Background { execution: row.execution, base, summary, through, rows: stored_rows };
     let adm = AgentAdmission {
         owner,
         run_id: row.id,
@@ -359,7 +359,7 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
     // D6: the guard owns the counters, so the watcher's stop path and a dropped future finish the row with what the run spent.
     let counts = guard.counts();
     let ended = tokio::select! {
-        outcome = run_with(deps, &ctx, &visible, &adm, deadline, &counts, Some(&bg)) => {
+        outcome = run_with(deps, &ctx, &visible, &adm, deadline, &counts, Some(&mut bg)) => {
             if outcome.fenced { Ended::Lease(RunStopped::Fenced) } else { Ended::Done(Box::new(outcome)) }
         }
         () = watch(deps, task_id, ctx.principal) => Ended::Stopped,

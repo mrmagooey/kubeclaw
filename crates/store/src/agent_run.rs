@@ -548,8 +548,16 @@ pub async fn append_transcript(
         let seq = first_seq
             .checked_add(i32::try_from(i)?)
             .ok_or_else(|| anyhow::anyhow!("transcript seq overflow: first_seq {first_seq} + {i}"))?;
-        let mut content = (*content).clone();
-        crate::text::scrub_nul(&mut content);
+        // Cloned only when it holds a NUL; the common row is bound as it is.
+        let scrubbed;
+        let content: &Value = if crate::text::contains_nul(content) {
+            let mut c = (*content).clone();
+            crate::text::scrub_nul(&mut c);
+            scrubbed = c;
+            &scrubbed
+        } else {
+            content
+        };
         sqlx::query("INSERT INTO agent_run_message (run_id, seq, role, content, prompt_tokens) VALUES ($1, $2, $3, $4, $5)")
             .bind(run)
             .bind(seq)

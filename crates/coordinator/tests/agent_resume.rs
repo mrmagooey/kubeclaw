@@ -17,7 +17,7 @@ use kubeclaw_coordinator::llm::{CompletionRequest, CompletionStream, FakeLlm, Ll
 use kubeclaw_coordinator::task::agent::RESTART_TEXT;
 use kubeclaw_coordinator::task::agent_pass;
 use kubeclaw_coordinator::task::tools::CancelTaskBuiltin;
-use kubeclaw_coordinator::turn::agent::{run_metrics, RESUME_ORPHAN_TEXT, SYSTEM_PREFIX};
+use kubeclaw_coordinator::turn::agent::{run_metrics, RESUME_FAILED_TEXT, RESUME_ORPHAN_TEXT, SYSTEM_PREFIX};
 use kubeclaw_coordinator::turn::tools::{BuiltinTool, CallMeta};
 use kubeclaw_coordinator::turn::{run_turn, TurnDeps};
 use kubeclaw_coordinator::FakeCapability;
@@ -48,6 +48,8 @@ enum Script {
     Never,
     /// The model call answers `text` after the gate is signalled.
     Gated(Arc<tokio::sync::Notify>, String),
+    /// The model call answers `events` after the gate is signalled.
+    GatedEvents(Arc<tokio::sync::Notify>, Vec<StreamEvent>),
     /// The model call fails.
     Fail,
 }
@@ -96,6 +98,12 @@ impl LlmProvider for Router {
             Script::Events(events) => Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok).collect::<Vec<_>>()))),
             Script::Never => Ok(Box::pin(futures::stream::pending())),
             Script::Fail => Err(anyhow::anyhow!("injected model failure")),
+            Script::GatedEvents(gate, events) => Ok(Box::pin(
+                futures::stream::once(async move {
+                    gate.notified().await;
+                })
+                .flat_map(move |()| futures::stream::iter(events.clone().into_iter().map(Ok).collect::<Vec<_>>())),
+            )),
             Script::Gated(gate, text) => Ok(Box::pin(
                 futures::stream::once(async move {
                     gate.notified().await;
@@ -116,6 +124,10 @@ fn text(t: &str) -> Script {
 
 fn tool_call(id: &str, name: &str) -> Script {
     Script::Events(vec![StreamEvent::ToolCall { id: id.into(), name: name.into(), arguments: json!({}) }, StreamEvent::End { stop_reason: "tool_use".into() }])
+}
+
+fn gated_tool_call(gate: &Arc<tokio::sync::Notify>, id: &str, name: &str) -> Script {
+    Script::GatedEvents(gate.clone(), vec![StreamEvent::ToolCall { id: id.into(), name: name.into(), arguments: json!({}) }, StreamEvent::End { stop_reason: "tool_use".into() }])
 }
 
 fn parent_turn(events: Vec<StreamEvent>) -> Vec<StreamEvent> {
@@ -375,16 +387,22 @@ async fn a_failed_write_turns_persistence_off_and_marks_not_resumable() {
     };
     drop((pool, g));
 
-    // Persistence is off for the rest of the execution and the flag is retried at every step: the first attempt is refused too, a later
-    // step's succeeds. A later recovery then FAILS the run instead of requeueing it.
-    let w = world_unclaimed(vec![tool_call("t1", "a"), tool_call("t2", "b"), Script::Never], canned(), 2).await;
+    // Persistence is off for the rest of the execution and the flag is retried at most once per step: the first attempt is refused too,
+    // the next step's succeeds. A later recovery then FAILS the run instead of requeueing it. The second model response is held, so the
+    // trigger is dropped while no step is running (no race with the attempts of step 2).
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let w = world_unclaimed(vec![tool_call("t1", "a"), gated_tool_call(&gate, "t2", "b"), Script::Never], canned(), 2).await;
     refuse_transcript_writes(&w.pool).await;
-    sqlx::query("CREATE FUNCTION refuse_mark() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'injected flag failure'; END $$ LANGUAGE plpgsql").execute(&w.pool).await.unwrap();
+    sqlx::query("CREATE SEQUENCE mark_attempts").execute(&w.pool).await.unwrap();
+    sqlx::query("CREATE FUNCTION refuse_mark() RETURNS trigger AS $$ BEGIN PERFORM nextval('mark_attempts'); RAISE EXCEPTION 'injected flag failure'; END $$ LANGUAGE plpgsql").execute(&w.pool).await.unwrap();
     sqlx::query("CREATE TRIGGER refuse_flag BEFORE UPDATE ON agent_run FOR EACH ROW WHEN (OLD.resumable AND NOT NEW.resumable) EXECUTE FUNCTION refuse_mark()").execute(&w.pool).await.unwrap();
     tokio::time::timeout(WAIT, agent_pass(&w.a)).await.unwrap();
-    w.ra.wait_requests(2).await; // step 1 done: its append failed and so did the flag
+    w.ra.wait_requests(2).await; // step 1 is over (its append failed and so did the flag); step 2's model call is held
     assert!(row(&w.pool).await.resumable, "the flag write was refused");
+    let attempts: (i64, bool) = sqlx::query_as("SELECT last_value, is_called FROM mark_attempts").fetch_one(&w.pool).await.unwrap();
+    assert_eq!(attempts, (1, true), "step 1 persists twice (assistant row, batch) but retries the flag once");
     sqlx::query("DROP TRIGGER refuse_flag ON agent_run").execute(&w.pool).await.unwrap();
+    gate.notify_one();
     w.ra.wait_requests(3).await; // step 2 retried the flag
     eventually("the flag was retried", || async { !row(&w.pool).await.resumable }).await;
     assert!(stored(&w.pool).await.is_empty(), "no row was ever stored: persistence stayed off");
@@ -557,4 +575,82 @@ async fn with_the_default_max_resumes_unrecoverable_runs_are_failed_and_their_ta
     // `timed_out` (the deadline rule wins), exactly as in cycle 5. The run is failed either way, and never resumed.
     let (status, preview) = task_state(&w.pool, task).await;
     assert_eq!(status, "timedout", "{preview}");
+}
+
+/// Holds the run in its second model call after a first step of `calls` (each a tool_use of the first response), with tool `b` held.
+async fn held_with_batch(calls: &[(&str, &str)]) -> W {
+    let events: Vec<StreamEvent> = calls
+        .iter()
+        .map(|(id, name)| StreamEvent::ToolCall { id: (*id).into(), name: (*name).into(), arguments: json!({}) })
+        .chain([StreamEvent::End { stop_reason: "tool_use".into() }])
+        .collect();
+    let held = canned().with_hold("b", Duration::from_secs(3600));
+    let w = world(vec![Script::Events(events), Script::Never], held, 2).await;
+    eventually("the assistant row was stored", || async { stored(&w.pool).await.len() == 1 }).await;
+    eventually("the held tool started", || async { !w.a_jobs.received().is_empty() }).await;
+    w
+}
+
+#[tokio::test]
+async fn a_fenced_assistant_append_never_dispatches_its_tool_calls() {
+    let _s = SERIAL.lock().await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let w = world(vec![gated_tool_call(&gate, "t1", "a"), Script::Never], canned(), 2).await;
+    w.ra.wait_requests(1).await;
+    // The execution changes while the model call is held: this execution is now a stale one.
+    sqlx::query("UPDATE agent_run SET execution = execution + 1").execute(&w.pool).await.unwrap();
+    gate.notify_one();
+    idle(&w.a).await;
+    assert!(w.a_jobs.received().is_empty(), "the tool job ran although its assistant row was fenced: {:?}", w.a_jobs.received());
+    assert!(stored(&w.pool).await.is_empty(), "nothing was stored by the fenced execution");
+    assert_eq!(w.ra.requests().len(), 1, "the fenced run asked the model nothing more");
+    assert_eq!(row(&w.pool).await.status, "running", "a fenced execution writes no ending");
+}
+
+#[tokio::test]
+async fn a_batch_with_some_results_missing_is_closed_in_order_on_resume() {
+    let _s = SERIAL.lock().await;
+    // One response with three calls; only t3's result reached the table (a parallel segment may finish later calls first).
+    let w = held_with_batch(&[("t1", "a"), ("t2", "b"), ("t3", "a")]).await;
+    let id = run_id(&w.pool).await;
+    sqlx::query("INSERT INTO agent_run_message (run_id, seq, role, content) VALUES ($1, 2, 'tool', $2)")
+        .bind(id)
+        .bind(json!([{"type": "tool_result", "tool_use_id": "t3", "content": "T3-RESULT", "is_error": false}]))
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let (b, rb, b_jobs) = peer_with_jobs(&w, vec![Script::Never], canned(), 2);
+    kill(&w).await;
+    agent_pass(&b).await;
+    rb.wait_requests(1).await;
+    let req = rb.requests().remove(0);
+    assert_eq!(common::result_text(&req, "t3"), "T3-RESULT");
+    for t in ["t1", "t2"] {
+        assert_eq!(common::result_block(&req, t)["content"], RESUME_ORPHAN_TEXT, "{t}");
+    }
+    assert!(b_jobs.received().is_empty(), "nothing was re-run");
+    let rows = stored(&w.pool).await;
+    let ids: Vec<String> = rows.iter().map(|r| r.2[0]["tool_use_id"].as_str().unwrap_or("").to_string()).collect();
+    assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), [1, 2, 3, 4], "{rows:?}");
+    assert_eq!(ids, ["", "t3", "t1", "t2"], "the missing results were closed in tool_use order after the stored one");
+}
+
+#[tokio::test]
+async fn a_stored_row_with_an_unknown_role_fails_the_resumed_run() {
+    let _s = SERIAL.lock().await;
+    let w = held_with_batch(&[("t1", "b")]).await;
+    let id = run_id(&w.pool).await;
+    let task = task_of(&w.pool).await;
+    sqlx::query("ALTER TABLE agent_run_message DROP CONSTRAINT agent_run_message_role_check").execute(&w.pool).await.unwrap();
+    sqlx::query("INSERT INTO agent_run_message (run_id, seq, role, content) VALUES ($1, 2, 'system', '\"x\"'::jsonb)").bind(id).execute(&w.pool).await.unwrap();
+    let (b, rb) = peer(&w, vec![text("SHOULD NOT BE ASKED")], canned(), 2);
+    kill(&w).await;
+    agent_pass(&b).await;
+    idle(&b).await;
+    assert!(rb.requests().is_empty(), "a run whose history cannot be loaded whole asks the model nothing");
+    assert_eq!(row(&w.pool).await.status, "failed");
+    let (status, preview) = task_state(&w.pool, task).await;
+    assert_eq!(status, "failed");
+    assert!(preview.contains(RESUME_FAILED_TEXT), "{preview}");
+    assert!(stored(&w.pool).await.is_empty(), "the end deleted the transcript");
 }

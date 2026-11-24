@@ -5,6 +5,7 @@
 //! from the `RunOutcome`. Everything a run needs from its parent comes in as parameters, so the loop is the same for both modes.
 
 use crate::llm::{CompletionRequest, Message, StreamEvent, ToolDef};
+use crate::task::background::AGENT_ATTEMPT_TIMEOUT;
 use crate::turn::tools::{CallMeta, ToolSource, VisibleTool};
 use crate::turn::{
     schedule, context, end_batch_on_failure, drive_parallel_segment, drive_serial_segment, is_output_truncation, rationale, rich, approval, hooks, metrics,
@@ -189,7 +190,7 @@ pub(crate) fn run_with<'a>(
     adm: &'a AgentAdmission,
     deadline: tokio::time::Instant,
     counts: &'a SharedCounts,
-    bg: Option<&'a Background>,
+    bg: Option<&'a mut Background>,
 ) -> BoxFuture<'a, RunOutcome> {
     Box::pin(run_inner(deps, inner, parent_visible, adm, deadline, counts, bg))
 }
@@ -212,6 +213,9 @@ pub(crate) struct Background {
 /// The text of a synthetic result for a `tool_use` that has no stored result (T7).
 pub const RESUME_ORPHAN_TEXT: &str = "The coordinator restarted while this tool call was in progress; it may or may not have completed. Check before repeating it.";
 
+/// The core text of a run that ends `failed` because its stored transcript could not be loaded whole on resume.
+pub const RESUME_FAILED_TEXT: &str = "The run could not be resumed: its stored transcript could not be loaded.";
+
 /// T5: where a background run's transcript writes stand in this execution.
 struct Sink {
     execution: i32,
@@ -219,6 +223,8 @@ struct Sink {
     on: bool,
     /// `mark_not_resumable` still has to succeed (retried at every step).
     unmarked: bool,
+    /// The iteration whose step last tried `mark_not_resumable` while persistence was off: at most one try per step.
+    mark_tried_at: Option<i32>,
     /// The seq of the next row to store: max(stored seq, compacted_through_seq) + 1.
     next_seq: i32,
 }
@@ -261,7 +267,7 @@ async fn run_inner(
     adm: &AgentAdmission,
     deadline: tokio::time::Instant,
     shared: &SharedCounts,
-    bg: Option<&Background>,
+    bg: Option<&mut Background>,
 ) -> RunOutcome {
     // Never widens: only the parent's own visible tools, only the names admission computed, and never a built-in or agent tool.
     let visible: Vec<VisibleTool> = parent_visible
@@ -270,14 +276,14 @@ async fn run_inner(
         .map(VisibleTool::duplicate)
         .collect();
     let mut state = RunState::default();
-    if let Some(bg) = bg {
+    if let Some(bg) = bg.as_deref() {
         // T7: a resumed run continues its counters and its iteration, so `max_iterations` is total and `finish` never writes less.
         state.base = bg.base;
         state.iterations = bg.base.iterations;
         state.tool_calls = bg.base.tool_calls;
         let last_seq = bg.rows.last().map_or(0, |r| r.seq);
         let next_seq = last_seq.max(bg.through.unwrap_or(0)).saturating_add(1);
-        state.sink = Some(Sink { execution: bg.execution, on: true, unmarked: false, next_seq });
+        state.sink = Some(Sink { execution: bg.execution, on: true, unmarked: false, mark_tried_at: None, next_seq });
     }
     let trail = TurnTrail::default();
     let approvals = approval::TurnApprovals::default();
@@ -412,12 +418,19 @@ fn gone_block(a: &RunAttachment) -> Value {
 /// N3: drops the OLDEST `tool_use` / `tool_result` pair of an in-memory transcript: the `tool_use` blocks of the oldest assistant row
 /// that has any, together with the `tool` rows answering them (never one half). An assistant row left with no blocks goes too. Every
 /// provider-measured prompt size is cleared, since it described a prompt that no longer exists. `false` when no pair is left.
-fn drop_oldest_tool_pair(messages: &mut Vec<StoredMessage>) -> bool {
+/// `seq` (parallel to `messages`) loses the entry of every removed row, so a cut can still be mapped to a stored seq (T9).
+fn drop_oldest_tool_pair(messages: &mut Vec<StoredMessage>, seq: &mut Vec<Option<i32>>) -> bool {
+    debug_assert_eq!(messages.len(), seq.len(), "seq is parallel to the messages");
     let Some(i) = messages.iter().position(|m| m.role == StoreRole::Assistant && !context::tool_use_ids(&m.content).is_empty()) else {
         return false;
     };
     let ids: HashSet<String> = context::tool_use_ids(&messages[i].content).into_iter().map(str::to_string).collect();
-    messages.retain(|m| !(m.role == StoreRole::Tool && context::tool_result_id(&m.content).is_some_and(|id| ids.contains(id))));
+    let mut remove: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == StoreRole::Tool && context::tool_result_id(&m.content).is_some_and(|id| ids.contains(id)))
+        .map(|(j, _)| j)
+        .collect();
     let kept: Vec<Value> = messages[i]
         .content
         .as_array()
@@ -427,13 +440,21 @@ fn drop_oldest_tool_pair(messages: &mut Vec<StoredMessage>) -> bool {
         .cloned()
         .collect();
     if kept.is_empty() {
-        messages.remove(i);
+        remove.push(i);
     } else {
         messages[i].content = Value::Array(kept);
+    }
+    remove.sort_unstable();
+    for &j in remove.iter().rev() {
+        messages.remove(j);
+        if j < seq.len() {
+            seq.remove(j);
+        }
     }
     for m in messages.iter_mut() {
         m.prompt_tokens = None;
     }
+    debug_assert_eq!(messages.len(), seq.len(), "seq is parallel to the messages");
     true
 }
 
@@ -461,7 +482,7 @@ async fn drive(
     state: &mut RunState,
     shared: &SharedCounts,
     images_enabled: bool,
-    bg: Option<&Background>,
+    bg: Option<&mut Background>,
 ) -> (RunStatus, String) {
     let system = format!("{CORE_PROMPT}\n\n{}", adm.profile.system_prompt);
     let model = adm.profile.model.clone().unwrap_or_else(|| deps.model.clone());
@@ -546,6 +567,9 @@ async fn drive(
         if !got.text.is_empty() {
             state.last_text = got.text.clone();
         }
+        // Crash windows (T7): before this row is persisted, the model call's tokens and iteration are lost with it (the stored counters are
+        // the previous step's) and the resumed run repeats the step; once it is persisted but before its batch is, the iteration IS consumed
+        // against `max_iterations` (its counters were written with the row) and the unanswered tool_uses are closed synthetically.
         let content = assistant_content(&got.text, &got.calls);
         let id = match transcript.append(deps, "assistant", &content, got.measured).await {
             Ok(id) => id,
@@ -624,7 +648,7 @@ fn fenced_end(state: &mut RunState) -> (RunStatus, String) {
 /// goes on; every step then retries ONE `mark_not_resumable` until it succeeds. A fenced write is `Err(Fenced)`. Foreground runs have no
 /// sink: their rows are just not stored.
 async fn persist_from(deps: &TurnDeps, adm: &AgentAdmission, state: &mut RunState, shared: &SharedCounts, from: usize) -> Result<(), Fenced> {
-    let RunState { ctxw, seq, sink, .. } = state;
+    let RunState { ctxw, seq, sink, iterations, .. } = state;
     while seq.len() < from {
         seq.push(None);
     }
@@ -637,11 +661,13 @@ async fn persist_from(deps: &TurnDeps, adm: &AgentAdmission, state: &mut RunStat
     if sink.on && !rows.is_empty() {
         let counts = *shared.lock().unwrap_or_else(|p| p.into_inner());
         let batch: Vec<(&str, &Value, Option<i32>)> = rows.iter().map(|m| (m.role.as_db_str(), &m.content, m.prompt_tokens)).collect();
-        let written = async {
+        // A sick database must not stall the run: the whole write (connection included) is bounded, and a timeout is an error.
+        let written = tokio::time::timeout(AGENT_ATTEMPT_TIMEOUT, async {
             let mut conn = deps.pool.acquire().await?;
             agent_run::append_transcript(&mut conn, adm.run_id, adm.owner, sink.execution, sink.next_seq, &batch, &counts).await
-        }
-        .await;
+        })
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("the transcript write timed out")));
         match written {
             Ok(Appended::Appended) => stored = true,
             Ok(Appended::Fenced) => {
@@ -663,19 +689,23 @@ async fn persist_from(deps: &TurnDeps, adm: &AgentAdmission, state: &mut RunStat
     } else {
         seq.extend(rows.iter().map(|_| None));
     }
-    if sink.unmarked {
-        match agent_run::mark_not_resumable(&deps.pool, adm.run_id, adm.owner, sink.execution).await {
-            Ok(true) => sink.unmarked = false,
-            Ok(false) => return Err(Fenced),
-            Err(error) => tracing::warn!(?error, run = %adm.run_id, "could not mark a background subagent run not resumable; retrying at the next step"),
+    // At most one try per step (a step persists twice), and each try is bounded like a write.
+    if sink.unmarked && sink.mark_tried_at != Some(*iterations) {
+        sink.mark_tried_at = Some(*iterations);
+        match tokio::time::timeout(AGENT_ATTEMPT_TIMEOUT, agent_run::mark_not_resumable(&deps.pool, adm.run_id, adm.owner, sink.execution)).await {
+            Ok(Ok(true)) => sink.unmarked = false,
+            Ok(Ok(false)) => return Err(Fenced),
+            Ok(Err(error)) => tracing::warn!(?error, run = %adm.run_id, "could not mark a background subagent run not resumable; retrying at the next step"),
+            Err(_) => tracing::warn!(run = %adm.run_id, "marking a background subagent run not resumable timed out; retrying at the next step"),
         }
     }
     Ok(())
 }
 
 /// T7/T13: loads a resumed run's summary and stored rows after the task row (synthetic ids continue the Memory counter), then closes
-/// every `tool_use` without a result with a synthetic error result, persisted like any tool batch. `Ok(Some(done))` when the stored
-/// transcript already ends in the model's final answer (the run only had to finish).
+/// every `tool_use` without a result with a synthetic error result, persisted like any tool batch. A history that cannot be loaded whole
+/// (a row that fails to load, an unknown role) would be inconsistent and its next seq wrong, so the run ends `failed` with
+/// `RESUME_FAILED_TEXT` instead of going on with a truncated transcript.
 async fn load_resumed(
     deps: &TurnDeps,
     adm: &AgentAdmission,
@@ -683,40 +713,40 @@ async fn load_resumed(
     shared: &SharedCounts,
     trail: &TurnTrail,
     transcript: &Transcript<'_>,
-    bg: &Background,
+    bg: &mut Background,
 ) -> Result<Option<(RunStatus, String)>, Fenced> {
+    let failed = || Ok(Some((RunStatus::Failed, RESUME_FAILED_TEXT.to_string())));
     if let Some(summary) = &bg.summary {
         // T9: framed as a user message right after the task row, with no retained ids (synthetic ids mean nothing to the model).
         let content = context::frame_summary(summary, &[]).content;
-        if let Ok(id) = transcript.append(deps, "user", &content, None).await {
-            state.ctxw.messages.push(StoredMessage { id, role: StoreRole::User, content, prompt_tokens: None });
-            state.seq.push(None);
-        }
+        let Ok(id) = transcript.append(deps, "user", &content, None).await else {
+            tracing::error!(run = %adm.run_id, "could not load a resumed subagent run's summary; the run fails");
+            return failed();
+        };
+        state.ctxw.messages.push(StoredMessage { id, role: StoreRole::User, content, prompt_tokens: None });
+        state.seq.push(None);
     }
-    for r in &bg.rows {
+    for r in std::mem::take(&mut bg.rows) {
         let role = match r.role.as_str() {
             "user" => StoreRole::User,
             "assistant" => StoreRole::Assistant,
             "tool" => StoreRole::Tool,
             other => {
-                tracing::warn!(run = %adm.run_id, seq = r.seq, role = other, "a stored subagent transcript row has an unknown role; the rows after it are not loaded");
-                break;
+                tracing::error!(run = %adm.run_id, seq = r.seq, role = other, "a stored subagent transcript row has an unknown role; the run fails");
+                return failed();
             }
         };
-        let Ok(id) = transcript.append(deps, &r.role, &r.content, r.prompt_tokens).await else { break };
+        let Ok(id) = transcript.append(deps, &r.role, &r.content, r.prompt_tokens).await else {
+            tracing::error!(run = %adm.run_id, seq = r.seq, "could not load a stored subagent transcript row; the run fails");
+            return failed();
+        };
         if role == StoreRole::Assistant {
             if let Some(text) = assistant_text(&r.content) {
                 state.last_text = text;
             }
         }
-        state.ctxw.messages.push(StoredMessage { id, role, content: r.content.clone(), prompt_tokens: r.prompt_tokens });
+        state.ctxw.messages.push(StoredMessage { id, role, content: r.content, prompt_tokens: r.prompt_tokens });
         state.seq.push(Some(r.seq));
-    }
-    // A trailing assistant row without tool calls is a final answer whose run ended before its row did: nothing to ask the model.
-    if let Some(last) = state.ctxw.messages.last() {
-        if last.role == StoreRole::Assistant && context::tool_use_ids(&last.content).is_empty() && state.ctxw.messages.len() > 1 {
-            return Ok(Some((RunStatus::Completed, state.last_text.clone())));
-        }
     }
     let answered: HashSet<&str> = state.ctxw.messages.iter().filter(|m| m.role == StoreRole::Tool).filter_map(|m| context::tool_result_id(&m.content)).collect();
     let orphans: Vec<String> = state
@@ -734,9 +764,12 @@ async fn load_resumed(
     let from = state.ctxw.messages.len();
     for id in &orphans {
         let content = json!([crate::turn::tool_result_block(id, RESUME_ORPHAN_TEXT, true)]);
-        if let Ok(row_id) = transcript.append(deps, "tool", &content, None).await {
-            state.ctxw.messages.push(StoredMessage { id: row_id, role: StoreRole::Tool, content, prompt_tokens: None });
-        }
+        // Every tool_use must be closed: a row that cannot be made leaves the history inconsistent.
+        let Ok(row_id) = transcript.append(deps, "tool", &content, None).await else {
+            tracing::error!(run = %adm.run_id, "could not close an orphan tool_use of a resumed subagent run; the run fails");
+            return failed();
+        };
+        state.ctxw.messages.push(StoredMessage { id: row_id, role: StoreRole::Tool, content, prompt_tokens: None });
     }
     publish(shared, state, trail);
     persist_from(deps, adm, state, shared, from).await?;
@@ -779,13 +812,14 @@ async fn end_with_report(
         return (status, state.last_text.clone());
     };
     state.ctxw.messages.push(StoredMessage { id, role: StoreRole::User, content: line, prompt_tokens: None });
+    state.seq.resize(state.ctxw.messages.len(), None);
     // Re-estimate before the call (no tools now), dropping the oldest pairs until it fits; none left means skip the call.
     let rendered = loop {
         let (rendered, estimate) = prompt_and_estimate(state, rich, window, &[], system);
         if estimate < limit {
             break rendered;
         }
-        if !drop_oldest_tool_pair(&mut state.ctxw.messages) {
+        if !drop_oldest_tool_pair(&mut state.ctxw.messages, &mut state.seq) {
             tracing::warn!("a subagent run's final report was skipped: the transcript cannot be made to fit");
             return (status, state.last_text.clone());
         }
@@ -814,6 +848,9 @@ mod tests {
     use super::*;
     use crate::turn::tool_result_block;
 
+    fn seq(m: &[StoredMessage]) -> Vec<Option<i32>> {
+        (1..=m.len()).map(|i| Some(i32::try_from(i).unwrap())).collect()
+    }
     fn row(id: i64, role: StoreRole, content: Value, tokens: Option<i32>) -> StoredMessage {
         StoredMessage { id, role, content, prompt_tokens: tokens }
     }
@@ -840,14 +877,17 @@ mod tests {
             assistant(-4, "said", "b"),
             tool_row(-5, "b"),
         ];
-        assert!(drop_oldest_tool_pair(&mut m));
+        let mut q = seq(&m);
+        assert!(drop_oldest_tool_pair(&mut m, &mut q));
+        assert_eq!(q, [Some(1), Some(4), Some(5)], "seq lost the entries of exactly the removed rows");
         let ids: Vec<i64> = m.iter().map(|x| x.id).collect();
         assert_eq!(ids, [-1, -4, -5], "the whole oldest pair went, nothing else");
         assert!(m.iter().all(|x| x.prompt_tokens.is_none()), "measurements describe a prompt that no longer exists");
-        assert!(drop_oldest_tool_pair(&mut m));
+        assert!(drop_oldest_tool_pair(&mut m, &mut q));
+        assert_eq!(q, [Some(1), Some(4)]);
         assert_eq!(m.iter().map(|x| x.id).collect::<Vec<_>>(), [-1, -4], "the assistant's own text stays, its tool_use and result went");
         assert_eq!(m[1].content, json!([{"type": "text", "text": "said"}]));
-        assert!(!drop_oldest_tool_pair(&mut m), "no pair left");
+        assert!(!drop_oldest_tool_pair(&mut m, &mut q), "no pair left");
     }
 
     #[test]
@@ -858,7 +898,9 @@ mod tests {
             {"type": "tool_use", "id": "y", "name": "t", "input": {}},
         ]);
         let mut m = vec![row(-1, StoreRole::User, json!("task"), None), a, tool_row(-3, "x"), tool_row(-4, "y")];
-        assert!(drop_oldest_tool_pair(&mut m));
+        let mut q = seq(&m);
+        assert!(drop_oldest_tool_pair(&mut m, &mut q));
+        assert_eq!(q, [Some(1)]);
         assert_eq!(m.len(), 1, "both results and the emptied assistant row are gone: {m:?}");
     }
 
