@@ -14,7 +14,7 @@ use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use kubeclaw_store::approval_request::{self, ApprovalRow};
+use kubeclaw_store::approval_request::{self, ApprovalRow, DecideOutcome, Decider, ParkedApproval, ParkedDecision};
 use kubeclaw_store::PrincipalId;
 use serde::Deserialize;
 use serde_json::Value;
@@ -152,13 +152,68 @@ pub(crate) fn to_json(view: &ApprovalView) -> Value {
     serde_json::to_value(view).unwrap_or(Value::Null)
 }
 
+/// P8: the caller's stored pending parked requests (unexpired), as approval objects, beside the registry's.
+pub(crate) async fn parked_views(state: &AdminState, principal: PrincipalId) -> Result<Vec<ApprovalView>, AdminError> {
+    let rows = approval_request::list_parked_pending(&state.pool, principal.0).await.map_err(internal)?;
+    Ok(rows.iter().map(|p: &ParkedApproval| ApprovalView::from(&p.row)).collect())
+}
+
+/// Registry entries and parked rows as one list (a request is in one of them; the id guard is belt and braces), newest first.
+pub(crate) fn merged(mut registry: Vec<ApprovalView>, parked: Vec<ApprovalView>) -> Vec<ApprovalView> {
+    let seen: HashSet<Uuid> = registry.iter().map(|v| v.id).collect();
+    registry.extend(parked.into_iter().filter(|v| !seen.contains(&v.id)));
+    registry
+}
+
+/// P8: decides a PARKED request after the registry did not know the id: ONE `decide_parked` transaction (request, audit and run), then SSE
+/// `Resolved` and the run-approvals metric, both from the stored row. `Ok(None)` when no such decidable request exists for this decider
+/// (the caller then answers as for any id the registry does not hold: the stored row's state for an owner, else 404); a wrong digest is
+/// `409 arguments_mismatch`. The anonymous principal never reaches here (`approver` refuses it).
+pub(crate) async fn decide_parked_route(
+    state: &AdminState,
+    id: Uuid,
+    decision: Decision,
+    decider: Decider,
+    digest: &str,
+    surface: Surface,
+) -> Result<Option<ApprovalView>, AdminError> {
+    // The audit `via` is the main path's (`Surface::via`: `api`, or `admin:<operator uuid>`); the channel instance is only for a channel.
+    let (via, resolution) = (surface.via(""), surface.resolution().as_str());
+    let (parked_decision, outcome) = match decision {
+        Decision::Approve => (ParkedDecision::Approve, "approved"),
+        Decision::Deny => (ParkedDecision::Deny, "denied"),
+    };
+    // Read BEFORE the decision, so a failed read-back after the commit still has a view to announce and answer with.
+    let Some(prior) = approval_request::get(&state.pool, id).await.map_err(internal)? else {
+        return Ok(None);
+    };
+    match approval_request::decide_parked(&state.pool, id, parked_decision, decider, digest, resolution, &via).await.map_err(internal)? {
+        DecideOutcome::Decided { .. } => {
+            let mut fallback = ApprovalView::from(&prior);
+            fallback.state = if outcome == "approved" { ApprovalState::Approved } else { ApprovalState::Denied };
+            fallback.resolution = Resolution::parse(resolution);
+            fallback.decided_at = Some(chrono::Utc::now());
+            // The decision is committed; a failed read-back only costs the stored body, never the decision (200 with the view in hand).
+            let view = crate::turn::approval_row::announce_parked_resolution_or(&state.pool, &state.turns, id, outcome, Some(fallback)).await;
+            Ok(view)
+        }
+        DecideOutcome::NotFound => Ok(None),
+        DecideOutcome::Mismatch => Err(AdminError::conflict(
+            "arguments_mismatch",
+            "arguments_sha256 does not match the approval's arguments",
+        )
+        .with_field("arguments_sha256")),
+    }
+}
+
 /// The stored row as an approval object. A `pending` row that is neither registered nor within `STALE_AFTER_EXPIRY` of its
 /// deadline is stale (the write that would have moved it failed): it is closed with one conditional update and reads as
-/// `cancelled` / `record_failed`. Any other row reads exactly as stored.
+/// `cancelled` / `record_failed`. Any other row reads exactly as stored. A PARKED row is never stale-closed (P8): it has no registry
+/// entry by design and is resolved only by its decision, the expiry sweep or its task's end.
 pub(crate) async fn row_view(state: &AdminState, row: &ApprovalRow) -> ApprovalView {
     let mut view = ApprovalView::from(row);
     let stale_since = chrono::Utc::now() - chrono::Duration::from_std(STALE_AFTER_EXPIRY).unwrap_or_default();
-    if view.state == ApprovalState::Pending && row.expires_at < stale_since && !state.turns.approvals().registered(row.id) {
+    if view.state == ApprovalState::Pending && !row.parked && row.expires_at < stale_since && !state.turns.approvals().registered(row.id) {
         if let Err(e) = approval_request::resolve_stale(&state.pool, row.id, STALE_AFTER_EXPIRY).await {
             tracing::warn!(approval_id = %row.id, error = %e, "closing a stale approval row failed");
         }
@@ -277,7 +332,8 @@ async fn list_route(
     let page = page.resolve()?;
     let after = parse_ts_id(&page.after)?;
     if q.state.as_deref() == Some("pending") {
-        let page = pending_page(state.turns.approvals().pending_for(principal), after, page.limit);
+        let views = merged(state.turns.approvals().pending_for(principal), parked_views(&state, principal).await?);
+        let page = pending_page(views, after, page.limit);
         return Ok(Json(page.map(|v| to_json(&v))));
     }
     let rows = approval_request::list_page(&state.pool, Some(principal.0), q.state.as_deref(), after, page.limit + 1)
@@ -309,7 +365,16 @@ async fn get_route(
     }
     // Foreign and missing ids do the same work (a stored-row lookup) before the same 404.
     match approval_request::get(&state.pool, id).await.map_err(internal)? {
-        Some(row) if row.principal == principal.0 => Ok(Json(to_json(&row_view(&state, &row).await))),
+        Some(row) if row.principal == principal.0 => {
+            let mut v = to_json(&row_view(&state, &row).await);
+            // P8: a pending, unexpired PARKED request shows its call's arguments to its owner, exactly as a registry entry does.
+            if row.parked && row.state == "pending" && row.expires_at > chrono::Utc::now() {
+                if let Some(args) = approval_request::parked_arguments(&state.pool, id, principal.0).await.map_err(internal)? {
+                    v["arguments"] = serde_json::from_str(&args).unwrap_or(Value::String(args));
+                }
+            }
+            Ok(Json(v))
+        }
         _ => Err(not_found()),
     }
 }
@@ -355,6 +420,12 @@ async fn decision_route(
         Surface::Api,
         Some(ack),
     );
+    // P8: the registry did not know the id; a parked request is decided in the store instead (200, 404 or 409 from that transaction).
+    if matches!(decided, Err(DecideError::NotFound)) {
+        if let Some(view) = decide_parked_route(&state, id, decision, Decider::Owner(principal.0), &body.arguments_sha256, Surface::Api).await? {
+            return Ok((StatusCode::OK, Json(to_json(&view))).into_response());
+        }
+    }
     let (status, view) = await_decision(&state, id, Some(principal.0), decided, acked).await?;
     Ok((status, Json(to_json(&view))).into_response())
 }
@@ -377,7 +448,8 @@ async fn events_route(State(state): State<Arc<AdminState>>, headers: HeaderMap) 
     })?;
     // Subscribe before reading the snapshot, so nothing created in between is missed.
     let mut events = state.turns.approvals().subscribe();
-    let snapshot = state.turns.approvals().pending_for(principal);
+    // P8: the snapshot is the registry's entries plus the stored parked rows (the source of truth after a restart).
+    let snapshot = merged(state.turns.approvals().pending_for(principal), parked_views(&state, principal).await?);
     let in_snapshot: HashSet<Uuid> = snapshot.iter().map(|v| v.id).collect();
     let keepalive = state.approval_keepalive;
     let stream = async_stream::stream! {

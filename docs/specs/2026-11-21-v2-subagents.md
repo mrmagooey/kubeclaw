@@ -276,7 +276,7 @@ Plan-time refinements (r6; same behaviour, fewer edits, from the plan's code sur
 
 ## 9. Accepted limits and follow-ups
 
-F1 nested runs; F2 attachments in/out and images; F3 approvals and asks in runs (needs a per-turn admission mutex);
+F1 nested runs; F2 attachments in/out and images; F3 approvals and asks in runs (needs a per-turn admission mutex; DELIVERED 2026-11-24, `docs/specs/2026-11-24-v2-agent-run-approvals.md`: Q6 and Q7 above are superseded for model-started runs from a turn with a user present, capability-started runs keep them);
 F4 stored transcripts; F5 compaction; F6 gateway-started runs (also answers risk 114 for orchestrators); F7 hook
 notices from inner guards; F8 background tools and capability tasks inside runs; F9 parallel inner tool calls.
 Cost: ≤ 8 runs × 25 iterations per turn, quotas count calls not tokens (risk 115); usage is recorded, not enforced.

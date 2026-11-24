@@ -193,10 +193,10 @@ async fn run_agent_is_offered_only_with_tool_and_profile_grants() {
 
     // Inside a run nothing is offered, whatever the grants say (twin: the same principal's ordinary turn above).
     let mut inner = ctx(&w).await;
-    inner.kind = TurnKind::AgentRun { run: Uuid::new_v4() };
+    inner.kind = TurnKind::AgentRun { run: Uuid::new_v4(), user_present: false };
     assert!(agent_names(&visible(&w, &inner).await).is_empty(), "an AgentRun context is never offered the agent tools");
     let run = Uuid::new_v4();
-    inner.kind = TurnKind::AgentRun { run };
+    inner.kind = TurnKind::AgentRun { run, user_present: false };
     assert_eq!((inner.agent_run(), inner.kind.as_str()), (Some(run), "agent_run"));
     assert_eq!(c.agent_run(), None, "an ordinary turn has no run");
 }
@@ -364,7 +364,7 @@ async fn effective_tools_drop_builtins_gated_background_and_egress_gated() {
     }
 
     let all = profile("all", &["*"], AgentMode::Both);
-    let mut got = effective_tools(&v, w.jobs.as_ref(), &all);
+    let mut got = effective_tools(&v, w.jobs.as_ref(), &all, false);
     got.sort();
     assert_eq!(
         got,
@@ -375,11 +375,23 @@ async fn effective_tools_drop_builtins_gated_background_and_egress_gated() {
     );
 
     // Item forms: exact name, and `<cap>__*` for capability tools only.
-    assert_eq!(effective_tools(&v, w.jobs.as_ref(), &profile("one", &["plain"], AgentMode::Both)), ["plain"]);
-    assert_eq!(effective_tools(&v, w.jobs.as_ref(), &profile("cap", &["rag__*"], AgentMode::Both)), ["rag__search"]);
-    assert!(effective_tools(&v, w.jobs.as_ref(), &profile("none", &[], AgentMode::Both)).is_empty());
+    assert_eq!(effective_tools(&v, w.jobs.as_ref(), &profile("one", &["plain"], AgentMode::Both), false), ["plain"]);
+    assert_eq!(effective_tools(&v, w.jobs.as_ref(), &profile("cap", &["rag__*"], AgentMode::Both), false), ["rag__search"]);
+    assert!(effective_tools(&v, w.jobs.as_ref(), &profile("none", &[], AgentMode::Both), false).is_empty());
     // A named exclusion is still an exclusion: naming a gated tool does not bring it back.
-    assert!(effective_tools(&v, w.jobs.as_ref(), &profile("named", &["gated", "bg", "kubeclaw/ping", RUN, "mismatch"], AgentMode::Both)).is_empty());
+    assert!(effective_tools(&v, w.jobs.as_ref(), &profile("named", &["gated", "bg", "kubeclaw/ping", RUN, "mismatch"], AgentMode::Both), false).is_empty());
+
+    // P2: where an approval is reachable (a foreground run under a user) the approval-gated tools stay: the flagged registry tool, the
+    // capability tool in approval_tools and the strict-profile tool. Everything else is dropped as before: the built-in, both agent tools,
+    // the background tool and the image-mismatch tool.
+    let mut got = effective_tools(&v, w.jobs.as_ref(), &all, true);
+    got.sort();
+    assert_eq!(got, ["bound_gated", "bound_ok", "gated", "plain", "rag__approve_me", "rag__search"]);
+    assert_eq!(
+        effective_tools(&v, w.jobs.as_ref(), &profile("named", &["gated", "bg", "kubeclaw/ping", RUN, "mismatch"], AgentMode::Both), true),
+        ["gated"],
+        "a named built-in, agent, background or mismatched tool is still excluded"
+    );
 }
 
 #[tokio::test]
@@ -631,7 +643,7 @@ async fn inner_calls_carry_the_run_in_the_audit_and_cannot_be_approved() {
 
     let run = Uuid::new_v4();
     let mut inner = ctx(&w).await;
-    inner.kind = TurnKind::AgentRun { run };
+    inner.kind = TurnKind::AgentRun { run, user_present: false };
     turn(&w, inner).await;
     assert_eq!(result_of(&w, "c1"), "This tool requires approval but no user is present to approve it.", "a run can never prompt a user");
     assert!(w.jobs.received().len() == 1, "positive control: the ungated tool ran, the gated one did not");

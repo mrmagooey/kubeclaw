@@ -23,6 +23,8 @@ pub struct PrincipalEraseCounts {
     pub api_keys_removed: u64,
     pub link_codes_removed: u64,
     pub quota_buckets_removed: u64,
+    /// Parked approvals cancelled by this erase as `(id, run profile, run mode)` (the run row is deleted). The caller announces them.
+    pub cancelled_approvals: Vec<(uuid::Uuid, String, String)>,
     pub group_memberships_removed: u64,
     /// True iff THIS call set `"user".erased_at` (the first complete erase) and therefore enqueued the `erased` lifecycle event.
     /// Counts as "erased something" for `audited`.
@@ -121,6 +123,24 @@ pub async fn erase_principal_rows(
     .execute(&mut *tx)
     .await?
     .rows_affected();
+    // docs/specs/2026-11-24-v2-agent-run-approvals.md P9: the FK is ON DELETE SET NULL. Lock order task -> agent_run -> approval_request:
+    // the tasks were updated above, so lock the runs (ORDER BY id), cancel their pending parked requests, then delete (see the
+    // conversation erase for why a racing park cannot leave an orphan).
+    let run_ids: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM agent_run WHERE principal = $1 ORDER BY id FOR UPDATE")
+        .bind(user)
+        .fetch_all(&mut *tx)
+        .await?;
+    c.cancelled_approvals = sqlx::query_as(
+        "UPDATE approval_request a SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now() \
+         FROM agent_run r \
+         WHERE r.id = a.agent_run_id AND a.parked AND a.state = 'pending' AND a.agent_run_id = ANY($1) \
+         RETURNING a.id, r.profile, r.mode",
+    )
+    .bind(&run_ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    let cancelled_ids: Vec<uuid::Uuid> = c.cancelled_approvals.iter().map(|(id, _, _)| *id).collect();
+    crate::approval_request::audit_system_resolution(&mut tx, &cancelled_ids, "cancelled").await.map_err(PrincipalEraseError::Db)?;
     // docs/specs/2026-11-21-v2-subagents.md 4.7: the principal's subagent runs hold their task text and result preview.
     c.agent_runs_removed = sqlx::query("DELETE FROM agent_run WHERE principal = $1")
         .bind(user)

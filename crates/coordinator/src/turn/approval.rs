@@ -189,10 +189,28 @@ pub fn render_prompt_asked(
     rationale: Option<&str>,
     asked_by: &[(&str, Option<&str>)],
 ) -> String {
-    let mut note = rationale
+    render_prompt_in_run(tool, canonical_args, code, expires_at, seconds, rewritten_by, rationale, asked_by, None)
+}
+
+/// [`render_prompt_asked`] plus, for a request raised inside a subagent run, the line `This request comes from a subagent run
+/// (<profile>).` after the arguments. The profile name is a validated identifier, never model text.
+#[allow(clippy::too_many_arguments)]
+pub fn render_prompt_in_run(
+    tool: &str,
+    canonical_args: &str,
+    code: &str,
+    expires_at: DateTime<Utc>,
+    seconds: u64,
+    rewritten_by: Option<&str>,
+    rationale: Option<&str>,
+    asked_by: &[(&str, Option<&str>)],
+    run_profile: Option<&str>,
+) -> String {
+    let mut note = run_profile.map(|p| format!("\nThis request comes from a subagent run ({p}).")).unwrap_or_default();
+    note.push_str(&rationale
         // JSON string encoding: an embedded `"` or `\\` is escaped, so the quote cannot appear to close early.
         .map(|r| format!("\nThe assistant gave this reason (unverified): {}", serde_json::Value::from(r).to_string()))
-        .unwrap_or_default();
+        .unwrap_or_default());
     if let Some(c) = rewritten_by {
         note.push_str(&format!("\n{}", super::hooks::arguments_modified_note(c)));
     }
@@ -302,6 +320,19 @@ pub struct ApprovalView {
     pub decided_at: Option<DateTime<Utc>>,
     /// The model's sanitized stated reason for the call: UNTRUSTED text for display and audit only (string or null).
     pub rationale: Option<String>,
+    /// P12: the subagent run the request was raised inside (`null` for a turn's own call).
+    pub agent_run: Option<AgentRunLabel>,
+    /// P12: whether the request is a parked background run's (durable, not registry-backed). Always `false` for a foreground request.
+    pub parked: bool,
+}
+
+/// P12: where an in-run approval request comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AgentRunLabel {
+    pub id: Uuid,
+    pub profile: String,
+    /// `foreground` or `background`.
+    pub mode: String,
 }
 
 impl From<&ApprovalRow> for ApprovalView {
@@ -324,6 +355,12 @@ impl From<&ApprovalRow> for ApprovalView {
             expires_at: r.expires_at,
             decided_at: r.decided_at,
             rationale: r.rationale.clone(),
+            // P12: the label comes from the row's LEFT JOIN of its run (`None` for a turn's own call or an erased run).
+            agent_run: match (r.agent_run_id, &r.agent_profile, &r.agent_mode) {
+                (Some(id), Some(profile), Some(mode)) => Some(AgentRunLabel { id, profile: profile.clone(), mode: mode.clone() }),
+                _ => None,
+            },
+            parked: r.parked,
         }
     }
 }
@@ -804,6 +841,12 @@ pub enum Refusal {
     ArgsTooLarge,
     PromptFailed,
     OperatorDenied,
+    /// P6: a background run that cannot park (not persisting or not resumable, or the anonymous principal).
+    CannotWait,
+    /// P11: a run that already asked `MAX_RUN_APPROVALS` times.
+    TooManyApprovals,
+    /// P16: a resumed run's `parked_call` and its request row disagree (run, digest, principal or tool): fail closed.
+    Inconsistent,
 }
 
 impl Refusal {
@@ -815,6 +858,9 @@ impl Refusal {
             Refusal::ArgsTooLarge => "args_too_large",
             Refusal::PromptFailed => "prompt_failed",
             Refusal::OperatorDenied => "operator_denied",
+            Refusal::CannotWait => "cannot_wait",
+            Refusal::TooManyApprovals => "too_many_approvals",
+            Refusal::Inconsistent => "inconsistent_record",
         }
     }
 
@@ -826,6 +872,21 @@ impl Refusal {
             Refusal::ArgsTooLarge => "This tool call needs approval but its arguments are too large to review.",
             Refusal::PromptFailed => "The approval request could not be delivered to the user, so the tool call was not run.",
             Refusal::OperatorDenied => "An operator declined this tool call.",
+            Refusal::CannotWait => "This tool needs approval, but this run cannot wait for one.",
+            Refusal::TooManyApprovals => "This run has asked for approval too many times.",
+            Refusal::Inconsistent => "The approval record for this tool call could not be verified, so the tool call was not run.",
+        }
+    }
+}
+
+impl Refusal {
+    /// The refusal a decided parked request stands for (P10, P16): `denied` by an operator, `denied` by the owner, or `expired`; any
+    /// other state (a cancelled request) reads as expired, the one "it was never approved" text.
+    pub fn of_decided(state: &str, resolution: Option<&str>) -> Refusal {
+        match (state, resolution) {
+            ("denied", Some("admin")) => Refusal::OperatorDenied,
+            ("denied", _) => Refusal::Declined,
+            _ => Refusal::Expired,
         }
     }
 }
@@ -833,11 +894,34 @@ impl Refusal {
 pub const RECORD_FAILED_TEXT: &str = "The approval could not be recorded, so the tool call was not run.";
 
 /// What a refusal is remembered under: a statically gated tool by qualified name (any arguments), a guard-asked call by tool and
-/// canonical arguments (the same tool with other arguments is asked again).
+/// the digest of its canonical arguments (the same tool with other arguments is asked again). The digest form (P10) is what a stored
+/// request carries (arguments are never stored on a request row), so a live entry and one rebuilt from the row are equal.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ApprovalKey {
     Tool(String),
-    Call { tool: String, canonical_args: String },
+    Call { tool: String, arguments_sha256: String },
+}
+
+impl ApprovalKey {
+    /// The key of a live call: by tool when statically gated, else by tool and the digest of `canonical_args`.
+    pub fn live(statically_gated: bool, tool: &str, canonical_args: &str) -> Self {
+        if statically_gated {
+            ApprovalKey::Tool(tool.to_string())
+        } else {
+            ApprovalKey::Call { tool: tool.to_string(), arguments_sha256: arguments_sha256(canonical_args) }
+        }
+    }
+
+    /// The key of a stored request (P10): by tool when its reasons name a static gate (any reason that is not a `guard_ask`), else by
+    /// tool and the stored digest. Equal to [`ApprovalKey::live`] for the call that raised the request.
+    pub fn stored(tool: &str, arguments_sha256: &str, reasons: &Value) -> Self {
+        let static_gate = reasons.as_array().is_some_and(|rs| rs.iter().any(|r| r["kind"].as_str().is_some_and(|k| k != "guard_ask")));
+        if static_gate {
+            ApprovalKey::Tool(tool.to_string())
+        } else {
+            ApprovalKey::Call { tool: tool.to_string(), arguments_sha256: arguments_sha256.to_string() }
+        }
+    }
 }
 
 /// Per-turn first refusal text by [`ApprovalKey`]: a call refused once is not offered for approval again this turn.
@@ -849,6 +933,11 @@ pub struct TurnApprovals {
 impl TurnApprovals {
     pub fn recorded(&self, key: &ApprovalKey) -> Option<&'static str> {
         self.refused.lock().unwrap_or_else(|e| e.into_inner()).get(key).copied()
+    }
+
+    /// P10: remembers a stored decided request (denied or expired) under the key its live call had.
+    pub fn record_stored(&self, tool: &str, arguments_sha256: &str, reasons: &Value, r: Refusal) {
+        self.record(&ApprovalKey::stored(tool, arguments_sha256, reasons), r);
     }
 
     /// The first refusal wins.
@@ -887,6 +976,8 @@ mod tests {
             expires_at: at(),
             decided_at: None,
             rationale: None,
+            agent_run: None,
+            parked: false,
         }
     }
 
@@ -1014,11 +1105,30 @@ mod tests {
     #[test]
     fn ask_only_keys_do_not_collide_with_tool_keys() {
         let t = TurnApprovals::default();
-        let call = |args: &str| ApprovalKey::Call { tool: "x".into(), canonical_args: args.into() };
+        let call = |args: &str| ApprovalKey::live(false, "x", args);
         t.record(&call("{}"), Refusal::Declined);
         assert_eq!(t.recorded(&ApprovalKey::Tool("x".into())), None);
         assert_eq!(t.recorded(&call("{}")), Some(Refusal::Declined.text()));
         assert_eq!(t.recorded(&call("{\"a\":1}")), None);
+    }
+
+    #[test]
+    fn a_rebuilt_key_equals_the_live_key_of_the_call_that_raised_the_request() {
+        let args = "{\"a\":1}";
+        let digest = arguments_sha256(args);
+        let guard = serde_json::json!([{"kind": "guard_ask", "guard": "g", "message": "m"}]);
+        assert_eq!(ApprovalKey::live(false, "x", args), ApprovalKey::stored("x", &digest, &guard));
+        assert_ne!(ApprovalKey::live(false, "x", "{}"), ApprovalKey::stored("x", &digest, &guard), "other arguments, other key");
+        // A static gate keys by tool alone, with or without an asking guard beside it.
+        for reasons in [
+            serde_json::json!([{"kind": "requires_approval"}]),
+            serde_json::json!([{"kind": "egress_profile"}]),
+            serde_json::json!([{"kind": "approval_tools"}, {"kind": "guard_ask", "guard": "g"}]),
+        ] {
+            assert_eq!(ApprovalKey::live(true, "x", args), ApprovalKey::stored("x", &digest, &reasons), "{reasons}");
+            assert_eq!(ApprovalKey::stored("x", &digest, &reasons), ApprovalKey::stored("x", "other", &reasons));
+        }
+        assert_ne!(ApprovalKey::stored("x", &digest, &guard), ApprovalKey::Tool("x".into()));
     }
 
     #[test]

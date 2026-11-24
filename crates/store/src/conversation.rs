@@ -1134,6 +1134,9 @@ pub struct EraseCounts {
     pub task_groups_removed: u64,
     /// `pending_retraction` rows deleted for the conversation's ref (docs/specs/2026-10-30-v2-conversation-context.md 7.3).
     pub pending_retractions: u64,
+    /// Parked approvals this erase cancelled as `(id, run profile, run mode)`; the run row is gone afterwards, so the label travels
+    /// here. A caller with the broadcast announces each (SSE `Resolved`, `cancelled` metric); the SSE snapshot recovers otherwise.
+    pub cancelled_approvals: Vec<(uuid::Uuid, String, String)>,
 }
 
 /// Erases the conversation `(instance, conversation_ref)` and everything derived from it, in ONE transaction
@@ -1408,6 +1411,30 @@ async fn erase_core(
             .context("erase: delete pending retractions")?
             .rows_affected();
 
+    // docs/specs/2026-11-24-v2-agent-run-approvals.md P9: the conversation delete cascades the runs, and approval_request.agent_run_id is
+    // ON DELETE SET NULL. Lock order task -> agent_run -> approval_request: the tasks were scrubbed above, so lock the runs (ORDER BY id),
+    // then cancel their pending parked requests, then delete. A park that committed before the lock is seen by the cancel; one that
+    // comes after blocks on the run lock and is fenced once the run is gone.
+    let run_ids: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM agent_run WHERE conversation_id = $1 ORDER BY id FOR UPDATE")
+        .bind(conv)
+        .fetch_all(&mut *tx)
+        .await
+        .context("erase: lock runs")?;
+    let cancelled_approvals: Vec<(uuid::Uuid, String, String)> = sqlx::query_as(
+        "UPDATE approval_request a SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now() \
+         FROM agent_run r \
+         WHERE r.id = a.agent_run_id AND a.parked AND a.state = 'pending' AND a.agent_run_id = ANY($1) \
+         RETURNING a.id, r.profile, r.mode",
+    )
+    .bind(&run_ids)
+    .fetch_all(&mut *tx)
+    .await
+    .context("erase: cancel parked approvals")?;
+    let cancelled_ids: Vec<uuid::Uuid> = cancelled_approvals.iter().map(|(id, _, _)| *id).collect();
+    crate::approval_request::audit_system_resolution(&mut tx, &cancelled_ids, "cancelled")
+        .await
+        .context("erase: audit cancelled parked approvals")?;
+
     // The conversation: cascades message (-> message_attachment) and conversation_summary; the trigger cancels running
     // tasks; task.conversation_id becomes NULL.
     sqlx::query("DELETE FROM conversation WHERE id = $1")
@@ -1429,6 +1456,7 @@ async fn erase_core(
         hook_notices,
         task_groups_removed,
         pending_retractions,
+        cancelled_approvals,
     };
     // The fact of the erasure, not its content: the uuid and counts, never the ref. principal is NULL (a channel instance
     // is not a principal); the instance rides in `via`, which the admin audit view already shows.

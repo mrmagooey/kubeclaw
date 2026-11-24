@@ -228,3 +228,7 @@ column. CHANGELOG entry: Added.
 - `INSTALL.md`: the `admin:approvals` grant, and that external approval clients need the `kubeclaw.io/admin-client` pod
   label for :9002.
 - CHANGELOG, PROJECT-STATE, and `e2e/gate/affected.map`.
+
+## Note (2026-11-24, agent run approvals)
+
+`docs/specs/2026-11-24-v2-agent-run-approvals.md` adds durable PARKED requests (`approval_request.parked = true`, a background subagent run waiting for the owner). D2/D7 changed for them: they survive a restart, `sweep_on_start` excludes `parked` rows (it still cancels every other pending row, including foreground in-run requests), and listing, `GET /v1/approvals/:id`, the decision and the SSE snapshot read the stored rows beside the registry. Views gain `agent_run: {id, profile, mode}` and `parked`. SSE for parked rows stays process-local (D7).

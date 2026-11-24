@@ -10,13 +10,13 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use kubeclaw_policy::Verb;
-use kubeclaw_store::approval_request;
+use kubeclaw_store::approval_request::{self, Decider};
 use kubeclaw_store::PrincipalId;
 use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::approval_api::{await_decision, check_state, internal, not_found, parse_id, pending_page, row_view, to_json};
+use super::approval_api::{await_decision, check_state, decide_parked_route, internal, merged, not_found, parse_id, pending_page, row_view, to_json};
 use super::error::AdminError;
 use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
 use super::{authenticated_principal, require_admin_grant, AdminState};
@@ -79,6 +79,9 @@ pub async fn list_approvals_route(
         if let Some(o) = owner {
             views.retain(|v| v.principal == o);
         }
+        // P8: the stored parked requests too (an operator may deny them); never their arguments.
+        let parked = approval_request::list_parked_pending_any(&state.pool, owner.map(|o| o.0)).await.map_err(internal)?;
+        let views = merged(views, parked.iter().map(|p| ApprovalView::from(&p.row)).collect());
         let page = pending_page(views, after, page.limit);
         let names = usernames(&state, &page.items).await?;
         return Ok(Json(page.map(|v| admin_json(&v, names.get(&v.principal.0).map(String::as_str)))));
@@ -130,7 +133,16 @@ pub async fn deny_approval_route(
         Surface::Admin(principal),
         Some(ack),
     );
-    let result = await_decision(&state, id, None, decided, acked).await;
+    // P8: a parked request is denied in the store (deny only; an operator never approves). The digest is the stored one: an operator deny
+    // is by id, not bound to arguments the operator is never shown.
+    let result = match decided {
+        Err(crate::turn::approval::DecideError::NotFound) => match parked_deny(&state, id, principal).await {
+            Ok(Some(view)) => Ok((StatusCode::OK, view)),
+            Ok(None) => await_decision(&state, id, None, decided, acked).await,
+            Err(e) => Err(e),
+        },
+        _ => await_decision(&state, id, None, decided, acked).await,
+    };
     let outcome = match &result {
         Ok((StatusCode::ACCEPTED, _)) => "accepted",
         Ok(_) => "denied",
@@ -144,6 +156,14 @@ pub async fn deny_approval_route(
     // The deny is already delivered and recorded, so a failed lookup only blanks `user`.
     let names = usernames(&state, std::slice::from_ref(&view)).await;
     Ok((status, Json(deny_body(&view, names))))
+}
+
+/// Denies the parked request `id` as an operator; `Ok(None)` when there is none to deny.
+async fn parked_deny(state: &AdminState, id: Uuid, operator: PrincipalId) -> Result<Option<ApprovalView>, AdminError> {
+    let Some(row) = approval_request::get(&state.pool, id).await.map_err(internal)? else {
+        return Ok(None);
+    };
+    decide_parked_route(state, id, Decision::Deny, Decider::Operator, &row.arguments_sha256, Surface::Admin(operator)).await
 }
 
 /// The deny response object; a failed username lookup leaves `user` null instead of failing a decided approval.
@@ -179,6 +199,8 @@ mod tests {
             expires_at: now,
             decided_at: Some(now),
             rationale: None,
+            agent_run: None,
+            parked: false,
         }
     }
 

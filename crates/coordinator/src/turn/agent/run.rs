@@ -8,8 +8,8 @@ use crate::llm::{CompletionRequest, Message, Role, StreamEvent, ToolDef};
 use crate::task::background::AGENT_ATTEMPT_TIMEOUT;
 use crate::turn::tools::{CallMeta, ToolSource, VisibleTool};
 use crate::turn::{
-    schedule, context, end_batch_on_failure, drive_parallel_segment, drive_serial_segment, is_output_truncation, rationale, rich, approval, hooks, metrics,
-    CallEnv, ModelCall, Transcript, TurnContext, TurnDeps, TurnKind, TurnTrail, OUTPUT_LIMIT_MARKER,
+    admit_call, execute_call, settle, CallRef, Prepared, schedule, context, end_batch_on_failure, drive_parallel_segment, drive_serial_segment, is_output_truncation, rationale, rich, approval, hooks, metrics,
+    CallEnv, Disposition, ModelCall, ParkedCall, RunGate, Transcript, TurnContext, TurnDeps, TurnKind, TurnTrail, OUTPUT_LIMIT_MARKER,
 };
 use crate::turn::agent::{run_metrics, AgentAdmission};
 use futures::future::BoxFuture;
@@ -40,6 +40,8 @@ fn summary_timeout() -> std::time::Duration {
         ms => std::time::Duration::from_millis(ms),
     }
 }
+/// P11: the most approval requests one run parks on; beyond it the gate refuses with `Refusal::TooManyApprovals`.
+pub const MAX_RUN_APPROVALS: i32 = 10;
 /// The first line of every run's system prompt (Q15). The fake-llm of the e2e suite keys on it.
 pub const SYSTEM_PREFIX: &str = "kubeclaw-subagent-v1";
 /// The user line of the one tool-less call that ends a run by context or iteration limit (Q10).
@@ -79,6 +81,20 @@ pub struct RunOutcome {
     /// T5: a transcript write found the run fenced (another owner, execution or an ended row): the run stopped like a fencing cancel and
     /// the caller writes nothing more for it. Always false for a foreground run.
     pub fenced: bool,
+    /// P15: the batch parked on an approval. `status` is then `Waiting` and nothing was written for the batch: the caller runs the park
+    /// transaction with these rows (`counts` are the run's counters). `None` for every other ending.
+    pub parked: Option<ParkOutcome>,
+}
+
+/// P15: what the park transaction stores for a run whose batch parked.
+#[derive(Debug, Clone)]
+pub struct ParkOutcome {
+    /// The seq of the first batch row (`Sink::next_seq` when the batch started).
+    pub rows_from_seq: i32,
+    /// The batch's rows from `batch_at` (role, content, prompt tokens): every result except the parked call's.
+    pub rows: Vec<(String, Value, Option<i32>)>,
+    /// The call the run parks on, and the request it raises.
+    pub(crate) call: ParkedCall,
 }
 
 /// A6: the fixed core line a run that did not complete adds to its report when it had buffered files.
@@ -132,7 +148,7 @@ pub(crate) fn inner_context(parent: &TurnContext, run: Uuid) -> TurnContext {
         origin: parent.origin,
         native_identity: parent.native_identity.clone(),
         native_message_id: parent.native_message_id.clone(),
-        kind: TurnKind::AgentRun { run },
+        kind: TurnKind::AgentRun { run, user_present: super::user_present(parent) },
     }
 }
 
@@ -230,6 +246,35 @@ pub(crate) struct Background {
     pub through: Option<i32>,
     /// The stored rows after the cut, in seq order.
     pub rows: Vec<StoredRow>,
+    /// P11: how many approval requests the run has parked on so far (`agent_run.approvals`), so the cap holds across resumes.
+    pub approvals: i32,
+    /// P1, P2: the run's stored `approval_reachable` (decided at admission, taken from the row on a restart, never recomputed). Without it a
+    /// background run never parks: a call needing approval is refused for want of a user.
+    pub approval_reachable: bool,
+    /// P16: the run's stored `parked_call` with its request's decision, when the run resumes a parked call.
+    pub parked: Option<ResumeParked>,
+    /// P10: this run's decided `denied` / `expired` requests; the declined set is rebuilt from them at every start.
+    pub declined: Vec<kubeclaw_store::approval_request::DeclinedRequest>,
+}
+
+/// P16: a resumed run's parked call and what its owner (or the clock) decided. Built in `execute` from `agent_run.parked_call` and the
+/// request row.
+#[derive(Debug, Clone)]
+pub(crate) struct ResumeParked {
+    pub approval_id: Uuid,
+    pub tool_use_id: String,
+    /// What the approval was bound to (P10): the tool, the digest, the reasons and the rewriting guard of the stored call.
+    pub pre_approval: crate::turn::PreApproval,
+    pub decision: ParkedOutcome,
+}
+
+/// How a parked request was decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParkedOutcome {
+    /// Approved: the call is re-admitted against current state with a pre-approval.
+    Approved,
+    /// Denied, expired or cancelled: the call gets the refusal text and does not run.
+    Refused(approval::Refusal),
 }
 
 /// The text of a synthetic result for a `tool_use` that has no stored result (T7).
@@ -284,6 +329,8 @@ struct RunState {
     compactions: i32,
     /// `messages[1]` is the framed summary row (T9).
     has_summary: bool,
+    /// P15: set by `drive` when the batch parked; `run_inner` hands it to the caller.
+    parked: Option<ParkOutcome>,
 }
 
 async fn run_inner(
@@ -336,7 +383,7 @@ async fn run_inner(
         unforwarded = deliveries.len();
         deliveries.clear();
     }
-    RunOutcome { status, text, links, counts, notices: trail.notices.drain(), deliveries, unforwarded, fenced: state.fenced }
+    RunOutcome { status, text, links, counts, notices: trail.notices.drain(), deliveries, unforwarded, fenced: state.fenced, parked: state.parked.take() }
 }
 
 /// What one model call produced.
@@ -527,6 +574,22 @@ async fn drive(
     let limit = context::threshold(window).saturating_sub(u64::from(max_out));
     let inject_rationale = deps.turn_control.tool_rationale();
     let mode: &'static str = if bg.is_some() { "background" } else { "foreground" };
+    // P15: what an approval does in this run. The gate gets the disposition and the run's deadline (it waits no longer than the run).
+    let user_present = matches!(inner.kind, TurnKind::AgentRun { user_present: true, .. });
+    // P6, P11: a background run parks only while it persists and is resumable, for a principal somebody can answer for, under the cap.
+    // The cap counts the requests the row already holds; the persistence state is read per batch (it can turn off between batches).
+    let approvals_so_far = bg.as_deref().map_or(0, |b| b.approvals);
+    let approval_reachable = bg.as_deref().is_some_and(|b| b.approval_reachable);
+    let anonymous = inner.principal.0 == kubeclaw_store::ANONYMOUS_PRINCIPAL;
+    // P10, P16: the parked call to resume and the declined requests of earlier executions. The declined set is rebuilt BEFORE anything is
+    // admitted, so an identical repeat of a call this run was already refused is refused again (`repeat_declined`) across a resume.
+    let (resume_parked, mut bg) = match bg {
+        Some(b) => (b.parked.take(), Some(b)),
+        None => (None, None),
+    };
+    for d in bg.as_deref_mut().map(|b| std::mem::take(&mut b.declined)).unwrap_or_default() {
+        approvals.record_stored(&d.tool, &d.arguments_sha256, &d.reasons, approval::Refusal::of_decided(&d.state, d.resolution.as_deref()));
+    }
     let tool_defs: Vec<ToolDef> = visible
         .iter()
         .map(|t| {
@@ -561,9 +624,19 @@ async fn drive(
     state.media = RunMedia { task_row_id: id, ..media };
 
     if let Some(bg) = bg {
-        match load_resumed(deps, adm, state, shared, trail, &transcript, bg).await {
+        let keep_open = resume_parked.as_ref().map(|p| p.tool_use_id.as_str());
+        match load_resumed(deps, adm, state, shared, trail, &transcript, bg, keep_open).await {
             Ok(Some(done)) => return done,
             Ok(None) => {}
+            Err(Fenced) => return fenced_end(state),
+        }
+    }
+    // P16: the parked call is answered before the first model call of the loop.
+    if let Some(p) = resume_parked {
+        let step = ParkedStep { deps, inner, visible, adm, trail, approvals, guard_authz, shared, images_enabled, deadline, window, mode, transcript, approval_reachable, anonymous, approvals_so_far, user_present };
+        match parked_step(&step, state, rich, p).await {
+            Ok(None) => {}
+            Ok(Some(done)) => return done,
             Err(Fenced) => return fenced_end(state),
         }
     }
@@ -633,10 +706,13 @@ async fn drive(
         state.tool_calls = state.tool_calls.saturating_add(i32::try_from(calls.len()).unwrap_or(i32::MAX));
         publish(shared, state, trail);
         // T4 (i): the assistant row is stored BEFORE its tool calls are dispatched (so a fenced execution never dispatches).
-        if persist_from(deps, adm, state, shared, assistant_at).await.is_err() {
+        if persist_from(deps, adm, state, shared, assistant_at, None).await.is_err() {
             return fenced_end(state);
         }
         let batch_at = state.ctxw.messages.len();
+        let (disposition, refusal) = disposition_of(state.sink.as_ref(), approval_reachable, anonymous, approvals_so_far, user_present);
+        let run_gate = Some(RunGate { disposition, deadline, profile: &adm.profile.name, mode, refusal, pre_approval: None });
+        let park_cell: std::sync::Mutex<Option<ParkedCall>> = std::sync::Mutex::new(None);
         let env = CallEnv {
             deps,
             ctx: inner,
@@ -650,10 +726,15 @@ async fn drive(
             batch: u32::try_from(iteration + 1).unwrap_or(u32::MAX - 1),
             transcript,
             window,
+            run_gate,
+            parked: (disposition == Disposition::Park).then_some(&park_cell),
         };
         let dispatched: Vec<std::sync::atomic::AtomicBool> = calls.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
-        // D8 (reverses Q12): the normal eligibility. A run's list holds no gated, Agent or Builtin tool, so a parallel-safe call may overlap
-        // its siblings; each inner dispatch holds one permit of the turn's inner semaphore (`execute_with`), which bounds the turn.
+        // D8 (reverses Q12): the normal eligibility. A run's list holds no Agent or Builtin tool, and a statically gated tool (kept only in a
+        // foreground run under a user, P2) is a barrier of the schedule, so a parallel-safe call may overlap its siblings. An approval wait
+        // (the gate's per-turn mutex and the user's decision, P4) happens in ADMISSION, before `execute_with` takes the call's permit of the
+        // turn's inner semaphore, so a call that waits for a decision never holds a permit; each inner dispatch holds one permit, which
+        // bounds the turn.
         let concurrency = deps.turn_control.tool_concurrency();
         let eligible = if concurrency > 1 {
             schedule::eligibility(deps.jobs.as_ref(), visible, calls.iter().map(|c| c.name.as_str()))
@@ -674,8 +755,19 @@ async fn drive(
                 return (RunStatus::Failed, failed_text(&state.last_text, TOOL_FAILED_TEXT));
             }
         }
+        // P15: the batch parked. Its rows (the parked call has none) are written by the park transaction, never here.
+        let parked_call = park_cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let (Some(call), Some(sink)) = (parked_call, state.sink.as_ref()) {
+            let rows = state.ctxw.messages[batch_at.min(state.ctxw.messages.len())..]
+                .iter()
+                .map(|m| (m.role.as_db_str().to_string(), m.content.clone(), m.prompt_tokens))
+                .collect();
+            state.parked = Some(ParkOutcome { rows_from_seq: sink.next_seq, rows, call });
+            publish(shared, state, trail);
+            return (RunStatus::Waiting, state.last_text.clone());
+        }
         // T4 (ii): every tool_result row of the batch, in one write, once the batch ended.
-        if persist_from(deps, adm, state, shared, batch_at).await.is_err() {
+        if persist_from(deps, adm, state, shared, batch_at, None).await.is_err() {
             return fenced_end(state);
         }
     }
@@ -796,7 +888,7 @@ fn fenced_end(state: &mut RunState) -> (RunStatus, String) {
 /// messages. A database error turns persistence OFF for the rest of this execution (the stored rows stay a contiguous prefix) and the run
 /// goes on; every step then retries ONE `mark_not_resumable` until it succeeds. A fenced write is `Err(Fenced)`. Foreground runs have no
 /// sink: their rows are just not stored.
-async fn persist_from(deps: &TurnDeps, adm: &AgentAdmission, state: &mut RunState, shared: &SharedCounts, from: usize) -> Result<(), Fenced> {
+async fn persist_from(deps: &TurnDeps, adm: &AgentAdmission, state: &mut RunState, shared: &SharedCounts, from: usize, clear_parked: Option<Uuid>) -> Result<(), Fenced> {
     let RunState { ctxw, seq, sink, iterations, .. } = state;
     while seq.len() < from {
         seq.push(None);
@@ -813,7 +905,7 @@ async fn persist_from(deps: &TurnDeps, adm: &AgentAdmission, state: &mut RunStat
         // A sick database must not stall the run: the whole write (connection included) is bounded, and a timeout is an error.
         let written = tokio::time::timeout(AGENT_ATTEMPT_TIMEOUT, async {
             let mut conn = deps.pool.acquire().await?;
-            agent_run::append_transcript(&mut conn, adm.run_id, adm.owner, sink.execution, sink.next_seq, &batch, &counts).await
+            agent_run::append_transcript(&mut conn, adm.run_id, adm.owner, sink.execution, sink.next_seq, &batch, &counts, clear_parked).await
         })
         .await
         .unwrap_or_else(|_| Err(anyhow::anyhow!("the transcript write timed out")));
@@ -863,6 +955,7 @@ async fn load_resumed(
     trail: &TurnTrail,
     transcript: &Transcript<'_>,
     bg: &mut Background,
+    keep_open: Option<&str>,
 ) -> Result<Option<(RunStatus, String)>, Fenced> {
     let failed = || Ok(Some((RunStatus::Failed, RESUME_FAILED_TEXT.to_string())));
     if let Some(summary) = &bg.summary {
@@ -911,7 +1004,9 @@ async fn load_resumed(
         .iter()
         .filter(|m| m.role == StoreRole::Assistant)
         .flat_map(|m| context::tool_use_ids(&m.content))
-        .filter(|id| !answered.contains(id))
+        // P16: the parked call is not an orphan; the parked-call step answers it (a consumed one, `parked_call` NULL, is `None` here and
+        // is closed with the restart text like any call that may or may not have completed).
+        .filter(|id| !answered.contains(id) && keep_open != Some(*id))
         .map(str::to_string)
         .collect();
     if orphans.is_empty() {
@@ -928,7 +1023,7 @@ async fn load_resumed(
         state.ctxw.messages.push(StoredMessage { id: row_id, role: StoreRole::Tool, content, prompt_tokens: None });
     }
     publish(shared, state, trail);
-    persist_from(deps, adm, state, shared, from).await?;
+    persist_from(deps, adm, state, shared, from, None).await?;
     Ok(None)
 }
 
@@ -944,6 +1039,158 @@ fn failed_text(last: &str, generic: &str) -> String {
     } else {
         last.to_string()
     }
+}
+
+/// P1, P2, P6, P11: what an approval does in this batch. A background run parks only while it persists and is resumable, for a principal
+/// somebody can answer for, under the cap; with no user to ask (a scheduled / task-result parent, a capability start) it never does.
+fn disposition_of(sink: Option<&Sink>, approval_reachable: bool, anonymous: bool, approvals_so_far: i32, user_present: bool) -> (Disposition, approval::Refusal) {
+    match sink {
+        Some(_) if !approval_reachable => (Disposition::Refuse, approval::Refusal::NoUser),
+        Some(sink) if anonymous || !sink.on || sink.unmarked => (Disposition::Refuse, approval::Refusal::CannotWait),
+        Some(_) if approvals_so_far >= MAX_RUN_APPROVALS => (Disposition::Refuse, approval::Refusal::TooManyApprovals),
+        Some(_) => (Disposition::Park, approval::Refusal::NoUser),
+        None if user_present => (Disposition::Wait, approval::Refusal::NoUser),
+        None => (Disposition::Refuse, approval::Refusal::NoUser),
+    }
+}
+
+/// What the parked-call step reads from `drive` (everything it only reads).
+struct ParkedStep<'a> {
+    deps: &'a TurnDeps,
+    inner: &'a TurnContext,
+    visible: &'a [VisibleTool],
+    adm: &'a AgentAdmission,
+    trail: &'a TurnTrail,
+    approvals: &'a approval::TurnApprovals,
+    guard_authz: &'a hooks::GuardAuthz,
+    shared: &'a SharedCounts,
+    images_enabled: bool,
+    deadline: tokio::time::Instant,
+    window: u32,
+    mode: &'static str,
+    transcript: Transcript<'a>,
+    approval_reachable: bool,
+    anonymous: bool,
+    approvals_so_far: i32,
+    user_present: bool,
+}
+
+/// The `tool_use` block `tool_use_id` names in the rows loaded so far, as the model's call (its rationale is not stored).
+fn stored_call(messages: &[StoredMessage], tool_use_id: &str) -> Option<ModelCall> {
+    messages.iter().filter(|m| m.role == StoreRole::Assistant).find_map(|m| {
+        m.content.as_array()?.iter().find(|b| b["type"] == "tool_use" && b["id"] == tool_use_id).map(|b| ModelCall {
+            id: tool_use_id.to_string(),
+            name: b["name"].as_str().unwrap_or_default().to_string(),
+            arguments: b["input"].clone(),
+            rationale: None,
+        })
+    })
+}
+
+/// P16, P10: the step a resumed run takes BEFORE its first model call when it holds a decided parked call.
+///   * The call already has a result row: nothing to do (the refusal append is atomic with the clear, so this is only a stale row).
+///   * Denied, expired or cancelled: ONE `append_transcript` stores the `Refusal::text` result row AND clears `parked_call`.
+///   * Approved: a one-call batch (its own batch number, group size 1) re-admits the call against CURRENT state with the pre-approval;
+///     the gate consumes it only if the recomputed tool, digest, reasons and rewriting guard all equal the stored ones, else the call
+///     parks again (`Ok(Some(Waiting))`, the caller runs the park transaction, which replaces `parked_call`). An admitted call is
+///     consumed (`consume_parked_call`, owner/execution-conditional) BEFORE it is dispatched: false is a fence and the run stops; a crash
+///     after it leaves no `parked_call`, so the next resume closes the call with the restart text and it never runs twice. A call that
+///     is refused on re-admission (no longer authorized, a guard denies it) gets its refusal row and the clear in one write.
+/// `tool_calls` was counted at the first dispatch, so nothing is added here; the quota IS charged again by re-admission.
+async fn parked_step(s: &ParkedStep<'_>, state: &mut RunState, rich: &mut rich::TurnRichState, p: ResumeParked) -> Result<Option<(RunStatus, String)>, Fenced> {
+    let ParkedStep { deps, adm, shared, trail, .. } = *s;
+    let answered = state.ctxw.messages.iter().any(|m| m.role == StoreRole::Tool && context::tool_result_id(&m.content) == Some(p.tool_use_id.as_str()));
+    if answered {
+        return Ok(None);
+    }
+    let Some(call) = stored_call(&state.ctxw.messages, &p.tool_use_id) else {
+        tracing::error!(run = %adm.run_id, "a parked call's tool_use is not in the stored transcript; the run fails");
+        return Ok(Some((RunStatus::Failed, RESUME_FAILED_TEXT.to_string())));
+    };
+    let from = state.ctxw.messages.len();
+    let refusal = match p.decision {
+        ParkedOutcome::Refused(r) => r,
+        ParkedOutcome::Approved => return approved_step(s, state, rich, p, call, from).await,
+    };
+    let content = json!([crate::turn::tool_result_block(&p.tool_use_id, refusal.text(), true)]);
+    let Ok(row_id) = s.transcript.append(deps, "tool", &content, None).await else {
+        tracing::error!(run = %adm.run_id, "could not close a refused parked call; the run fails");
+        return Ok(Some((RunStatus::Failed, RESUME_FAILED_TEXT.to_string())));
+    };
+    state.ctxw.messages.push(StoredMessage { id: row_id, role: StoreRole::Tool, content, prompt_tokens: None });
+    publish(shared, state, trail);
+    persist_from(deps, adm, state, shared, from, Some(p.approval_id)).await?;
+    Ok(None)
+}
+
+async fn approved_step(s: &ParkedStep<'_>, state: &mut RunState, rich: &mut rich::TurnRichState, p: ResumeParked, call: ModelCall, from: usize) -> Result<Option<(RunStatus, String)>, Fenced> {
+    let ParkedStep { deps, adm, shared, trail, .. } = *s;
+    let (disposition, refusal) = disposition_of(state.sink.as_ref(), s.approval_reachable, s.anonymous, s.approvals_so_far, s.user_present);
+    let run_gate = Some(RunGate { disposition, deadline: s.deadline, profile: &adm.profile.name, mode: s.mode, refusal, pre_approval: Some(&p.pre_approval) });
+    let park_cell: std::sync::Mutex<Option<ParkedCall>> = std::sync::Mutex::new(None);
+    let owned_blobs = Vec::new();
+    let resolved = HashMap::new();
+    let calls = vec![call];
+    let env = CallEnv {
+        deps,
+        ctx: s.inner,
+        visible: s.visible,
+        owned_blobs: &owned_blobs,
+        resolved: &resolved,
+        approvals: s.approvals,
+        guard_authz: s.guard_authz,
+        trail,
+        meta: CallMeta { group_size: 1 },
+        // The parked batch's own number: every later batch of this execution is numbered above the stored iteration count.
+        batch: u32::try_from(state.iterations).unwrap_or(1),
+        transcript: s.transcript,
+        window: s.window,
+        run_gate,
+        parked: (disposition == Disposition::Park).then_some(&park_cell),
+    };
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let dispatched = std::sync::atomic::AtomicBool::new(false);
+    let prepared = admit_call(env, &failed, CallRef::of(&calls, 0)).await;
+    if matches!(prepared, Prepared::Parked { .. }) {
+        let parked = park_cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        let (Some(call), Some(sink)) = (parked, state.sink.as_ref()) else {
+            return Ok(Some((RunStatus::Failed, RESUME_FAILED_TEXT.to_string())));
+        };
+        state.parked = Some(ParkOutcome { rows_from_seq: sink.next_seq, rows: Vec::new(), call });
+        publish(shared, state, trail);
+        return Ok(Some((RunStatus::Waiting, state.last_text.clone())));
+    }
+    let admitted = matches!(prepared, Prepared::Admitted { .. });
+    if admitted {
+        let Some(execution) = state.sink.as_ref().map(|k| k.execution) else {
+            return Ok(Some((RunStatus::Failed, RESUME_FAILED_TEXT.to_string())));
+        };
+        let consumed = tokio::time::timeout(AGENT_ATTEMPT_TIMEOUT, async {
+            let mut conn = deps.pool.acquire().await?;
+            agent_run::consume_parked_call(&mut conn, adm.run_id, adm.owner, execution, p.approval_id).await
+        })
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("the consume write timed out")));
+        match consumed {
+            Ok(true) => {}
+            // Already consumed, or the run is fenced: the call is not dispatched, the run stops.
+            Ok(false) => return Err(Fenced),
+            Err(error) => {
+                tracing::error!(?error, run = %adm.run_id, "consuming a parked call failed; it is not run and the run fails");
+                return Ok(Some((RunStatus::Failed, failed_text(&state.last_text, MODEL_FAILED_TEXT))));
+            }
+        }
+    }
+    let done = execute_call(env, rich, prepared, &dispatched).await;
+    if let Err((idx, error)) = settle(env, &calls, done, &mut state.ctxw, rich, s.images_enabled).await {
+        let error = end_batch_on_failure(env, &mut state.ctxw, &calls, idx, error, std::slice::from_ref(&dispatched)).await;
+        tracing::warn!(?error, run = %adm.run_id, "a resumed parked call failed before completing");
+        return Ok(Some((RunStatus::Failed, failed_text(&state.last_text, TOOL_FAILED_TEXT))));
+    }
+    publish(shared, state, trail);
+    // An admitted call was cleared by the consume write; a refused one clears with its refusal row.
+    persist_from(deps, adm, state, shared, from, (!admitted).then_some(p.approval_id)).await?;
+    Ok(None)
 }
 
 /// The ending of Q10 / N3: ONE tool-less call with the fixed user line, after making the transcript fit. A failing or skipped call
@@ -1061,7 +1308,7 @@ mod tests {
     }
 
     fn outcome(status: RunStatus, text: &str, links: Vec<Value>) -> RunOutcome {
-        RunOutcome { status, text: text.to_string(), links, counts: RunCounts { iterations: 3, tool_calls: 2, ..Default::default() }, notices: vec![], deliveries: vec![], unforwarded: 0, fenced: false }
+        RunOutcome { status, text: text.to_string(), links, counts: RunCounts { iterations: 3, tool_calls: 2, ..Default::default() }, notices: vec![], deliveries: vec![], unforwarded: 0, fenced: false, parked: None }
     }
 
     #[test]

@@ -80,6 +80,7 @@ async fn resolve_with_audit_writes_both_in_one_transaction() {
         turn_id: "turn-1",
         via: "channel:chan-1",
         rationale: None,
+        agent_run: None,
     };
     assert!(ar::resolve_with_audit(&pool, a.id, "approved", "channel", &audit).await.unwrap());
     let row = ar::get(&pool, a.id).await.unwrap().unwrap();
@@ -119,6 +120,7 @@ async fn resolve_with_audit_on_a_resolved_row_returns_false_and_writes_no_audit(
         turn_id: "turn-1",
         via: "api",
         rationale: None,
+        agent_run: None,
     };
     assert!(!ar::resolve_with_audit(&pool, a.id, "approved", "api", &audit).await.unwrap());
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1")
@@ -290,6 +292,7 @@ async fn the_rationale_is_stored_read_back_and_audited() {
         turn_id: "turn-1",
         via: "api",
         rationale: a.rationale.as_deref(),
+        agent_run: None,
     };
     assert!(ar::resolve_with_audit(&pool, a.id, "approved", "api", &audit).await.unwrap());
     let got: Option<String> =

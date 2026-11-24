@@ -9,7 +9,7 @@ use axum::Router;
 
 const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
-/// The four exposed families: the subagent run metrics and the output-truncation counter.
+/// The exposed families: the subagent run metrics (run, resume, compaction and approval counters) and the output-truncation counter.
 pub fn render_all() -> String {
     let mut out = crate::turn::agent::run_metrics::render();
     out.push_str(&crate::turn::render_output_truncations());
@@ -43,7 +43,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn render_contains_all_five_families_with_help_and_type() {
+    fn render_contains_all_families_with_help_and_type() {
         let text = render_all();
         for (name, kind) in [
             ("kubeclaw_agent_runs_total", "counter"),
@@ -51,6 +51,7 @@ mod tests {
             ("kubeclaw_agent_tokens_total", "counter"),
             ("kubeclaw_agent_run_resumes_total", "counter"),
             ("kubeclaw_agent_run_compactions_total", "counter"),
+            ("kubeclaw_agent_run_approvals_total", "counter"),
             ("kubeclaw_turn_output_truncated_total", "counter"),
         ] {
             assert!(text.contains(&format!("# HELP {name} ")), "{name}: {text}");

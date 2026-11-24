@@ -143,6 +143,7 @@ pub async fn delete_conversation_route(
         .map_err(internal)?
     {
         Some(c) => {
+            crate::turn::approval_row::announce_erased_approvals(&state.pool, &state.turns, &c.cancelled_approvals).await;
             tracing::info!(admin = %principal.0, conversation_id = %c.conversation_id, messages = c.messages, blobs = c.blobs, "admin conversation erase");
             Ok(StatusCode::NO_CONTENT)
         }

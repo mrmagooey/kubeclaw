@@ -28,6 +28,10 @@ struct TurnCounters {
     agents: u32,
     depth: u32,
     inner: Arc<Semaphore>,
+    /// P4 (docs/specs/2026-11-24-v2-agent-run-approvals.md): one approval at a time per turn. The approval gate holds it from before
+    /// `register` until it returns, so the concurrent callers of one turn (parallel foreground runs, a parent call beside an Agent
+    /// call) queue instead of colliding on the conversation's single registry slot.
+    approval: Arc<tokio::sync::Mutex<()>>,
     /// The turn's end signal: never sent on, only dropped with the entry (`LiveTurnGuard::drop`), which makes every receiver's `changed()` return `Err` (`watch::Receiver` has no `closed()`; only `Sender` does).
     end: watch::Sender<()>,
 }
@@ -89,6 +93,7 @@ impl LiveTurns {
                     agents: 0,
                     depth,
                     inner: Arc::new(Semaphore::new(inner_permits.max(1))),
+                    approval: Arc::new(tokio::sync::Mutex::new(())),
                     end: watch::channel(()).0,
                 });
                 Ok(LiveTurnGuard {
@@ -111,6 +116,11 @@ impl LiveTurns {
     /// The turn's inner-execution semaphore (`None` when the turn is not live). Every call returns the same semaphore.
     pub fn inner_semaphore(&self, turn_id: &str) -> Option<Arc<Semaphore>> {
         self.lock().get(turn_id).map(|c| c.inner.clone())
+    }
+
+    /// The turn's approval mutex (`None` when the turn is not live: the gate then fails closed). Every call returns the same mutex.
+    pub fn approval_lock(&self, turn_id: &str) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        self.lock().get(turn_id).map(|c| c.approval.clone())
     }
 
     /// Increments the turn's shared nested-call counter (spec §4.7 step 8) and reports it.

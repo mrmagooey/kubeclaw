@@ -13,12 +13,12 @@ pub mod launcher;
 pub mod run_metrics;
 mod run;
 
-pub(crate) use run::{capability_not_forwarded_line, finish_preview, inner_context, result_block, result_block_with, run, run_with, Background, SharedCounts};
-pub use run::{set_summary_timeout_for_test, RunOutcome, RUN_SUMMARY_TIMEOUT, FINAL_REPORT_LINE, RESUME_FAILED_TEXT, RESUME_ORPHAN_TEXT, SYSTEM_PREFIX};
+pub(crate) use run::{capability_not_forwarded_line, finish_preview, inner_context, result_block, result_block_with, run, run_with, Background, ParkedOutcome, ResumeParked, SharedCounts};
+pub use run::{set_summary_timeout_for_test, ParkOutcome, MAX_RUN_APPROVALS, RunOutcome, RUN_SUMMARY_TIMEOUT, FINAL_REPORT_LINE, RESUME_FAILED_TEXT, RESUME_ORPHAN_TEXT, SYSTEM_PREFIX};
 
 use super::tools::{authorize_agent, authorize_agent_via, authorize_tool, authorize_tool_via, AgentToolMode, ToolSource, VisibleTool};
 use super::live::SlotResult;
-use super::{failure, metrics, PreDispatchRefusal, TurnContext, TurnDeps};
+use super::{failure, metrics, PreDispatchRefusal, TurnContext, TurnDeps, TurnKind};
 use crate::jobs::JobRunner;
 use crate::quota::{self, QuotaDecision, QuotaKind};
 use kubeclaw_policy::PolicyEngine;
@@ -210,10 +210,19 @@ pub fn item_matches(item: &str, name: &str, capability: Option<&str>) -> bool {
     item == name
 }
 
-/// Q6: the tools a run may call. The parent's visible tools (so a run never widens) minus every built-in and subagent tool, every
-/// statically approval-gated tool, every background registry tool, and every tool whose egress gate is not
-/// `Unbound` / `Bound { requires_approval: false }`; then only those a `profile.tools` item selects.
-pub fn effective_tools(parent_visible: &[VisibleTool], jobs: &dyn JobRunner, profile: &AgentProfile) -> Vec<String> {
+/// P1, P3: whether the turn behind `ctx` has a user present to approve a call: an `Inbound` turn that no capability started. THE one
+/// rule: admission (`approval_reachable`) and the run's inner context (`inner_context`, `TurnKind::AgentRun { user_present }`) both call it.
+pub(crate) fn user_present(ctx: &TurnContext) -> bool {
+    ctx.kind == TurnKind::Inbound && ctx.started_via.is_none()
+}
+
+/// Q6, P2: the tools a run may call. The parent's visible tools (so a run never widens) minus every built-in and subagent tool, every
+/// background registry tool, and every tool whose egress gate is an image mismatch; then only those a `profile.tools` item selects.
+/// Unless `approval_reachable`, also minus every statically approval-gated tool and every tool whose egress gate requires approval.
+/// `approval_reachable` is true for a run (foreground or background) whose parent turn has a user present (`user_present`); a
+/// capability-started run and a run under a scheduled or task-result parent keep the stripped list. A background run re-evaluates it at
+/// a restart with `true` and keeps only the names stored at admission, so a restart only narrows.
+pub fn effective_tools(parent_visible: &[VisibleTool], jobs: &dyn JobRunner, profile: &AgentProfile, approval_reachable: bool) -> Vec<String> {
     use crate::egress::EgressGate;
     parent_visible
         .iter()
@@ -228,13 +237,15 @@ pub fn effective_tools(parent_visible: &[VisibleTool], jobs: &dyn JobRunner, pro
                 }
                 ToolSource::Capability { capability, .. } => Some(capability.name.as_str()),
             };
-            if super::approval::gated(&t.source) {
+            if !approval_reachable && super::approval::gated(&t.source) {
                 return false;
             }
-            if !matches!(
-                super::schedule::egress_gate_of(jobs, t),
-                EgressGate::Unbound | EgressGate::Bound { requires_approval: false, .. }
-            ) {
+            let egress_ok = match super::schedule::egress_gate_of(jobs, t) {
+                EgressGate::Unbound => true,
+                EgressGate::Bound { requires_approval, .. } => approval_reachable || !requires_approval,
+                EgressGate::ImageMismatch { .. } => false,
+            };
+            if !egress_ok {
                 return false;
             }
             profile.tools.iter().any(|item| item_matches(item, &t.name, capability))
@@ -662,7 +673,10 @@ async fn admit_core(
         }
     };
     let visible: &[VisibleTool] = given_visible.unwrap_or(&listed);
-    let effective = effective_tools(visible, deps.jobs.as_ref(), &profile);
+    // P2: an approval is reachable in a run (foreground, or background by parking) only under a turn that has a user, and only for a run no
+    // capability starts (`via`). The user rule is `user_present`, the same one the inner context uses (`inner_context`).
+    let approval_reachable = via.is_none() && user_present(ctx);
+    let effective = effective_tools(visible, deps.jobs.as_ref(), &profile, approval_reachable);
     let run_id = Uuid::new_v4();
     let deadline = (mode == AgentToolMode::Background).then(|| {
         // A stored default is clamped into the documented range, never `unwrap_or(0)`: a malformed row cannot make a run that ends at once.
@@ -678,6 +692,7 @@ async fn admit_core(
                 chain_depth: deps.live_turns.chain_depth(&ctx.turn_id.0),
                 started_by: if via.is_some() { StartedBy::Capability } else { StartedBy::Model },
                 started_via: via.map(str::to_string),
+                approval_reachable,
                 id: Some(run_id),
                 profile: profile.name.clone(),
                 mode: "foreground".to_string(),
@@ -950,6 +965,7 @@ pub(super) async fn dispatch_background(
             chain_depth: deps.live_turns.chain_depth(&ctx.turn_id.0),
             started_by: StartedBy::Model,
             started_via: None,
+            approval_reachable: user_present(ctx),
             id: Some(adm.run_id),
             profile: adm.profile.name.clone(),
             mode: "background".to_string(),
@@ -1083,6 +1099,7 @@ mod tests {
             deliveries: vec![],
             unforwarded: 0,
             fenced: false,
+            parked: None,
         };
         let block = result_block(Uuid::nil(), "general", &outcome);
         assert_eq!(guarded_preview_text(&block), "the report\nline two", "the real framing header is stripped");

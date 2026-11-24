@@ -709,6 +709,51 @@ mod tests {
         assert!(!body.to_string().contains("kubeclaw_image"));
     }
 
+    /// P16: a parked call's result is stored after the "Not run" results of its own batch. On the wire every `Role::Tool` row is a `user`
+    /// message holding its `tool_result` block, so a batch is a run of consecutive `user` messages, which the Messages API combines into the
+    /// one user turn that answers the assistant's `tool_use` blocks; the order of the `tool_result` blocks inside that turn does not matter.
+    /// This pins the shape: every `tool_use` of the assistant turn is answered, each by a bare `tool_result`, in a contiguous `user` run
+    /// directly after it, with nothing else between.
+    #[test]
+    fn a_late_parked_result_after_the_not_run_rows_is_one_valid_user_turn() {
+        let tr = |id: &str, text: &str| serde_json::json!([{"type": "tool_result", "tool_use_id": id, "content": text, "is_error": false}]);
+        let req = CompletionRequest {
+            model: "m".into(),
+            system: None,
+            messages: vec![
+                Message { role: Role::User, content: serde_json::json!("task") },
+                Message {
+                    role: Role::Assistant,
+                    content: serde_json::json!([
+                        {"type": "tool_use", "id": "a", "name": "plain", "input": {}},
+                        {"type": "tool_use", "id": "g", "name": "gated", "input": {}},
+                        {"type": "tool_use", "id": "b", "name": "plain", "input": {}}
+                    ]),
+                },
+                Message { role: Role::Tool, content: tr("a", "A") },
+                Message { role: Role::Tool, content: tr("b", "Not run") },
+                Message { role: Role::Tool, content: tr("g", "LATE") },
+                Message { role: Role::Assistant, content: serde_json::json!("done") },
+            ],
+            tools: vec![],
+            max_tokens: 10,
+        };
+        let body = build_request_body(&req);
+        let msgs = body["messages"].as_array().unwrap();
+        let roles: Vec<&str> = msgs.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["user", "assistant", "user", "user", "user", "assistant"]);
+        let answered: std::collections::BTreeSet<&str> = msgs[2..5]
+            .iter()
+            .map(|m| {
+                let blocks = m["content"].as_array().unwrap();
+                assert_eq!(blocks.len(), 1);
+                assert_eq!(blocks[0]["type"], "tool_result");
+                blocks[0]["tool_use_id"].as_str().unwrap()
+            })
+            .collect();
+        assert_eq!(answered, ["a", "b", "g"].into_iter().collect(), "every tool_use of the assistant turn is answered, each exactly once");
+    }
+
     #[test]
     fn a_plain_string_tool_result_and_a_string_message_are_byte_identical() {
         let content = serde_json::json!([{"type": "tool_result", "tool_use_id": "c1", "content": "plain", "is_error": false}]);

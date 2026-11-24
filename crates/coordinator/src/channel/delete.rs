@@ -78,6 +78,7 @@ pub async fn delete_conversation(
     };
     match kubeclaw_store::conversation::erase(&deps.pool, &instance, &req.conversation_ref).await {
         Ok(Some(c)) => {
+            crate::turn::approval_row::announce_erased_approvals(&deps.pool, &deps.turn_control, &c.cancelled_approvals).await;
             tracing::info!(
                 instance_id = ?instance, conversation_id = %c.conversation_id, messages = c.messages,
                 attachments = c.attachments, blobs = c.blobs, tasks_scrubbed = c.tasks_scrubbed,

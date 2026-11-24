@@ -343,6 +343,8 @@ pub struct TurnControl {
     inbound_drain_timeout: Duration,
     approvals: super::approval::ApprovalRegistry,
     approval_timeout: Duration,
+    /// `KUBECLAW_AGENT_RUN_APPROVAL_SECONDS`: how long a parked background run's approval request stays pending.
+    agent_run_approval: Duration,
     /// `KUBECLAW_APPROVAL_MAX_ARGS_BYTES`: the largest canonical arguments (bytes) an approval prompt may show.
     approval_max_args_bytes: usize,
     /// `KUBECLAW_TURN_TOOL_CONCURRENCY`: how many opted-in tool calls of one turn run at once (`1..=MAX_TURN_TOOL_CONCURRENCY`).
@@ -356,6 +358,8 @@ pub struct TurnControl {
 /// Defaults of the `KUBECLAW_AGENT_*` knobs.
 pub const DEFAULT_AGENT_MAX_PER_TURN: u32 = 8;
 pub const DEFAULT_AGENT_MAX_DEADLINE_SECONDS: u64 = 3600;
+/// Default of `KUBECLAW_AGENT_RUN_APPROVAL_SECONDS` (P9).
+pub const DEFAULT_AGENT_RUN_APPROVAL_SECONDS: u64 = 3600;
 pub const DEFAULT_AGENT_MAX_BACKGROUND: u32 = 50;
 pub const DEFAULT_AGENT_MAX_CHAIN_DEPTH: u32 = 3;
 /// The ceiling of `KUBECLAW_AGENT_MAX_CHAIN_DEPTH`.
@@ -418,6 +422,7 @@ impl TurnControl {
             inbound_drain_timeout: DEFAULT_INBOUND_DRAIN_TIMEOUT,
             approvals: super::approval::ApprovalRegistry::new(),
             approval_timeout: Duration::from_secs(super::approval::DEFAULT_APPROVAL_TIMEOUT_SECS),
+            agent_run_approval: Duration::from_secs(DEFAULT_AGENT_RUN_APPROVAL_SECONDS),
             approval_max_args_bytes: super::approval::DEFAULT_APPROVAL_MAX_ARGS_BYTES,
             tool_concurrency: crate::config::DEFAULT_TURN_TOOL_CONCURRENCY,
             tool_rationale: true,
@@ -430,6 +435,7 @@ impl TurnControl {
     pub fn from_config(config: &crate::config::CoordinatorConfig) -> Self {
         Self::new(config.turn_max)
             .with_approval_timeout(config.approval_timeout)
+            .with_agent_run_approval(config.agent_run_approval)
             .with_approval_max_args_bytes(config.approval_max_args_bytes)
             .with_tool_concurrency(config.turn_tool_concurrency)
             .with_tool_rationale(config.tool_rationale)
@@ -472,6 +478,16 @@ impl TurnControl {
 
     pub fn approval_timeout(&self) -> Duration {
         self.approval_timeout
+    }
+
+    /// Sets how long a parked background run's approval request stays pending (`KUBECLAW_AGENT_RUN_APPROVAL_SECONDS`).
+    pub fn with_agent_run_approval(mut self, timeout: Duration) -> Self {
+        self.agent_run_approval = timeout;
+        self
+    }
+
+    pub fn agent_run_approval(&self) -> Duration {
+        self.agent_run_approval
     }
 
     /// Sets the approval argument ceiling (`KUBECLAW_APPROVAL_MAX_ARGS_BYTES`); clamped to

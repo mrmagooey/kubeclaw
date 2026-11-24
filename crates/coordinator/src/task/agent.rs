@@ -7,7 +7,7 @@
 //! `complete_task` path, so delivery, `on_task_complete`, groups and `join_tasks` are the existing ones.
 
 use super::background::{RegisterRefused, RunHandle, RunStopped, AGENT_ATTEMPT_TIMEOUT};
-use crate::turn::agent::{effective_tools, finish_preview, profile_from_snapshot, result_block, run_metrics, run_with, AgentAdmission, Background, RunOutcome, RunRowGuard};
+use crate::turn::agent::{effective_tools, finish_preview, profile_from_snapshot, result_block, run_metrics, run_with, AgentAdmission, Background, ParkedOutcome, ResumeParked, RunOutcome, RunRowGuard};
 use crate::turn::tools::visible_tool_list_with_agent_models;
 use crate::turn::{TurnContext, TurnDeps, TurnKind};
 use futures::FutureExt;
@@ -70,7 +70,7 @@ pub fn agent_started(task_id: &str, profile: &str, task: &str) -> String {
 pub(crate) fn background_context(row: &RunRow) -> TurnContext {
     TurnContext {
         started_via: None,
-        kind: TurnKind::AgentRun { run: row.id },
+        kind: TurnKind::AgentRun { run: row.id, user_present: false },
         native_identity: None,
         native_message_id: None,
         origin: crate::secrets::resolve::TurnOrigin::not_direct(),
@@ -110,9 +110,30 @@ pub async fn start_pending(deps: &Arc<TurnDeps>) -> anyhow::Result<usize> {
     if let Err(error) = recover_dead_runs(deps).await {
         tracing::error!(?error, "recovering the subagent runs of a stopped process failed; the next pass tries again");
     }
-    for row in agent_run::finish_pending_of_ended_tasks(&deps.pool).await? {
+    // P9: a task that ended under a pending or WAITING run ends the run and, in the same transaction, cancels its parked request. This also
+    // covers a park whose transaction committed but whose caller saw an error (the attempt timeout firing after the commit ended the TASK
+    // failed): the row is left `waiting` with a pending request, and the task's end is what reaches them here.
+    let (ended, cancelled_requests) = agent_run::finish_pending_of_ended_tasks_detailed(&deps.pool).await?;
+    for row in ended {
         let status = RunStatus::parse(&row.status).unwrap_or(RunStatus::Cancelled);
         run_metrics::record_run(&row.profile, mode_label(&row.mode), status.as_str(), 0, 0, 0);
+    }
+    for id in cancelled_requests {
+        crate::turn::approval_row::announce_parked_resolution(&deps.pool, &deps.turn_control, id, "cancelled").await;
+    }
+    // P9: parked requests past `expires_at` expire (their run goes back to `pending` and is claimed below, in this very pass); orphans are
+    // cancelled. Each is announced and counted once, by the transaction that resolved it.
+    match kubeclaw_store::approval_request::expire_parked_detailed(&deps.pool, RECOVERY_LIMIT).await {
+        Ok((resolved, errors)) => {
+            if errors > 0 {
+                tracing::error!(errors, "some parked approvals failed to resolve and were skipped; the rest of the batch was resolved");
+            }
+            for (id, state) in resolved {
+                let outcome = if state == "expired" { "expired" } else { "cancelled" };
+                crate::turn::approval_row::announce_parked_resolution(&deps.pool, &deps.turn_control, id, outcome).await;
+            }
+        }
+        Err(error) => tracing::error!(?error, "expiring parked approvals failed; the next pass tries again"),
     }
     // T3 backstop: transcript rows of runs that ended more than one lease ago (only a path that forgot its own delete leaves any).
     if let Err(error) = agent_run::sweep_ended_transcripts(&deps.pool, deps.background.agent_lease()).await {
@@ -240,6 +261,8 @@ fn spawn_run(deps: &Arc<TurnDeps>, row: RunRow, claimed_at: tokio::time::Instant
 /// How a watched run ended.
 enum Ended {
     Done(Box<RunOutcome>),
+    /// P6, P15: the run's batch parked on an approval; `outcome.parked` holds what the park transaction writes. Nothing was written yet.
+    Parked(Box<RunOutcome>),
     /// The task row ended (cancel, deadline, conversation deleted) or the principal was disabled: the run future was dropped.
     Stopped,
     /// The lease machinery stopped the run (L5): fenced, shutting down, or no heartbeat confirmed in time. The run future was dropped.
@@ -270,6 +293,46 @@ async fn stopped_status(deps: &TurnDeps, task_id: TaskId) -> RunStatus {
 /// The chain depth a background run registers its live turn with: its row's depth (the depth of the turn that started it), saturating.
 fn run_live_depth(row: &RunRow) -> u32 {
     u32::try_from(row.chain_depth).unwrap_or(0)
+}
+
+/// P10, P16: the run's `parked_call` with how its request was decided, and its declined (`denied` / `expired`) requests. A request that
+/// is gone, still pending (a claim never happens then) or `cancelled` reads as a refusal: the call is never run on anything but an
+/// `approved` request.
+async fn load_resume_approvals(deps: &TurnDeps, row: &RunRow) -> anyhow::Result<(Option<ResumeParked>, Vec<kubeclaw_store::approval_request::DeclinedRequest>)> {
+    use kubeclaw_store::approval_request;
+    let declined = approval_request::declined_of_run(&deps.pool, row.id).await?;
+    let Some(call) = agent_run::parked_call_of(&deps.pool, row.id).await? else {
+        return Ok((None, declined));
+    };
+    let text = |k: &str| call.get(k).and_then(Value::as_str).map(str::to_string);
+    let (Some(id), Some(tool_use_id), Some(tool), Some(digest)) = (text("approval_id").and_then(|s| Uuid::parse_str(&s).ok()), text("tool_use_id"), text("tool"), text("arguments_sha256")) else {
+        anyhow::bail!("the stored parked_call of run {} is malformed", row.id);
+    };
+    let request = approval_request::get(&deps.pool, id).await?;
+    // P16: the call is dispatched only on a request that is THIS run's, for THIS principal, tool and digest. Any disagreement between the
+    // stored `parked_call` and the request row fails closed: a refusal result (which also clears `parked_call`), never the call. Logged
+    // without content (ids and which field only).
+    let consistent = request.as_ref().map(|r| {
+        let checks = [
+            ("agent_run_id", r.agent_run_id == Some(row.id)),
+            ("arguments_sha256", r.arguments_sha256 == digest),
+            ("principal", r.principal == row.principal),
+            ("tool", r.tool == tool),
+        ];
+        checks.iter().filter(|(_, ok)| !ok).map(|(f, _)| *f).collect::<Vec<_>>()
+    });
+    if let Some(bad) = consistent.as_ref().filter(|b| !b.is_empty()) {
+        tracing::error!(run = %row.id, approval = %id, fields = ?bad, "a parked call disagrees with its approval request; refusing it");
+    }
+    let mismatch = consistent.is_some_and(|b| !b.is_empty());
+    let decision = match request.as_ref().map(|r| (r.state.as_str(), r.resolution.as_deref())) {
+        _ if mismatch => ParkedOutcome::Refused(crate::turn::approval::Refusal::Inconsistent),
+        Some(("approved", _)) => ParkedOutcome::Approved,
+        Some((state, resolution)) => ParkedOutcome::Refused(crate::turn::approval::Refusal::of_decided(state, resolution)),
+        None => ParkedOutcome::Refused(crate::turn::approval::Refusal::Expired),
+    };
+    let pre_approval = crate::turn::PreApproval { tool, arguments_sha256: digest, reasons: call.get("reasons").cloned().unwrap_or(Value::Null), rewritten_by: text("rewritten_by") };
+    Ok((Some(ResumeParked { approval_id: id, tool_use_id, pre_approval, decision }), declined))
 }
 
 /// One run, from claim to its last write. Every exit drops the `LiveTurnGuard` (the run's delegations die with it).
@@ -324,7 +387,9 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
         }
     };
     let stored: Vec<&str> = row.effective_tools.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    let effective: Vec<String> = effective_tools(&visible, deps.jobs.as_ref(), &profile).into_iter().filter(|n| stored.contains(&n.as_str())).collect();
+    // P2: re-evaluated with the stored `approval_reachable` (decided ONCE at admission, never recomputed) and narrowed to the stored names,
+    // so a restart can only drop tools, never add a gated one a user-less start did not store.
+    let effective: Vec<String> = effective_tools(&visible, deps.jobs.as_ref(), &profile, row.approval_reachable).into_iter().filter(|n| stored.contains(&n.as_str())).collect();
     let remaining = (live.deadline_at - chrono::Utc::now()).to_std().unwrap_or(Duration::ZERO);
     let deadline = tokio::time::Instant::now() + remaining;
     // A stored value that does not parse is never run without its attachments: fail the run with the fixed internal text.
@@ -344,7 +409,16 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
             return end_failed(deps, row.id, owner, task_id, &row.profile, RUN_FAILED_TEXT, guard).await;
         }
     };
-    let mut bg = Background { execution: row.execution, base, compactions: row.compactions, summary, through, rows: stored_rows };
+    // P10, P16: the parked call this execution answers (if any) and the requests this run has had declined. Neither is ever guessed: a
+    // store error ends the run, as an unreadable transcript does.
+    let (parked, declined) = match load_resume_approvals(deps, &row).await {
+        Ok(v) => v,
+        Err(error) => {
+            tracing::error!(?error, run = %row.id, "loading a background subagent run's parked call failed");
+            return end_failed(deps, row.id, owner, task_id, &row.profile, RUN_FAILED_TEXT, guard).await;
+        }
+    };
+    let mut bg = Background { execution: row.execution, base, compactions: row.compactions, summary, through, rows: stored_rows, approvals: row.approvals, approval_reachable: row.approval_reachable, parked, declined };
     let adm = AgentAdmission {
         owner,
         run_id: row.id,
@@ -360,7 +434,13 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
     let counts = guard.counts();
     let ended = tokio::select! {
         outcome = run_with(deps, &ctx, &visible, &adm, deadline, &counts, Some(&mut bg)) => {
-            if outcome.fenced { Ended::Lease(RunStopped::Fenced) } else { Ended::Done(Box::new(outcome)) }
+            if outcome.fenced {
+                Ended::Lease(RunStopped::Fenced)
+            } else if outcome.parked.is_some() {
+                Ended::Parked(Box::new(outcome))
+            } else {
+                Ended::Done(Box::new(outcome))
+            }
         }
         () = watch(deps, task_id, ctx.principal) => Ended::Stopped,
         why = stop.stopped() => Ended::Lease(why),
@@ -384,6 +464,7 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
             let status = stopped_status(deps, task_id).await;
             end_stopped(deps, row.id, owner, status, guard).await;
         }
+        Ended::Parked(mut outcome) => park(deps, &row, owner, task_id, &ctx, &adm.profile.name, &mut outcome, guard).await,
         Ended::Done(mut outcome) => {
             // D7 (documented limit): a run that is watcher-stopped, panics or is dropped never reaches this arm, and its inner notices are
             // lost with the future (the trail lives inside it). Only a run that ends normally enqueues them.
@@ -415,6 +496,74 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
     }
     // Deregister only now, after the final writes: a run that is still writing is a live run.
     drop(stop);
+}
+
+/// P6, P15: one parked batch. ONE `park_run` transaction (the rows of the batch, the pending request, `waiting`), bounded like any other
+/// write. Parked: the guard is settled WITHOUT finishing the row or completing the task, no run end is recorded, and the request is
+/// announced on the approvals stream; the caller then returns, which releases the in-flight slot, the run's registration and its live turn
+/// (the run waits in the database, owned by nobody). Fenced: stop like a fencing cancel. The task ended meanwhile: end the run as
+/// `complete_run` would (no request was written). Any other error ends the run `failed` through the armed guard.
+#[allow(clippy::too_many_arguments)]
+async fn park(deps: &Arc<TurnDeps>, row: &RunRow, owner: Uuid, task_id: TaskId, ctx: &TurnContext, profile: &str, outcome: &mut RunOutcome, guard: &mut RunRowGuard) {
+    use agent_run::Park;
+    let Some(parked) = outcome.parked.take() else {
+        return end_failed(deps, row.id, owner, task_id, profile, RUN_FAILED_TEXT, guard).await;
+    };
+    let crate::turn::agent::ParkOutcome { rows_from_seq, rows, call } = parked;
+    let mut request = call.request.clone();
+    // The store clamps it to the task's deadline (P9).
+    let ttl = chrono::Duration::from_std(deps.turn_control.agent_run_approval()).unwrap_or_else(|_| chrono::Duration::hours(1));
+    request.expires_at = chrono::Utc::now() + ttl;
+    let approval_id = request.id;
+    let stored = call.stored();
+    let batch: Vec<(&str, &Value, Option<i32>)> = rows.iter().map(|(role, content, tokens)| (role.as_str(), content, *tokens)).collect();
+    let written = tokio::time::timeout(AGENT_ATTEMPT_TIMEOUT, agent_run::park_run(&deps.pool, row.id, owner, row.execution, rows_from_seq, &batch, &outcome.counts, request, stored, crate::turn::agent::MAX_RUN_APPROVALS))
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("the park transaction timed out")));
+    match written {
+        Ok(Park::Parked) => {
+            // D7: the notices of the part of the run that did execute go out under this execution's own turn id, as for any ended execution;
+            // only once the park committed (a fenced, ended or failed park writes nothing, and its run does not announce them).
+            let buffer = crate::turn::notice::NoticeBuffer::default();
+            for n in std::mem::take(&mut outcome.notices) {
+                buffer.add_at(n, (0, 0));
+            }
+            crate::turn::notice::enqueue_buffered(deps, ctx, &buffer).await;
+            tracing::info!(run = %row.id, task = %task_id.0, approval = %approval_id, "a background subagent run parked on an approval");
+            guard.settle(false, "", 0, 0, 0);
+            // The stored row is the source of truth for the announcement (expiry clamped, the run's label from the join).
+            match kubeclaw_store::approval_request::get(&deps.pool, approval_id).await {
+                Ok(Some(stored)) => deps.turn_control.approvals().emit(crate::turn::approval::ApprovalEvent::Created(crate::turn::approval::ApprovalView::from(&stored))),
+                Ok(None) => tracing::warn!(approval = %approval_id, "a parked request was not found to announce it"),
+                Err(error) => tracing::warn!(?error, approval = %approval_id, "reading a parked request to announce it failed; it is listed on the next read"),
+            }
+        }
+        // The pre-check in the run loop refuses a run at the cap before it gets here, so this is a race the SQL bound closes: stop the run.
+        Ok(Park::CapReached) => {
+            tracing::error!(run = %row.id, "a background subagent run reached its approval cap at the park; the run ends failed");
+            end_failed(deps, row.id, owner, task_id, profile, RUN_FAILED_TEXT, guard).await;
+        }
+        Ok(Park::Fenced) => {
+            tracing::warn!(run = %row.id, task = %task_id.0, "a background subagent run's park was fenced; it writes nothing more");
+            guard.settle(false, "", 0, 0, 0);
+        }
+        Ok(Park::TaskEnded) => {
+            let ending = Ending { status: RunStatus::Cancelled, counts: &outcome.counts, preview: "" };
+            let content = json!([]);
+            let millis = u64::try_from(guard.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let end = RunEnd { task_id, profile, run_id: row.id, owner, execution: row.execution, ending: &ending, content: &content, is_error: true };
+            // The task is not running, so `complete_run` ends the row with `stopped_status` of the locked task and completes nothing.
+            complete_run(deps, &end).await.settle(guard, millis, outcome.counts.input_tokens, outcome.counts.output_tokens);
+        }
+        // An `Err` that is the `AGENT_ATTEMPT_TIMEOUT` firing AFTER the park transaction committed leaves a `waiting` row (and its pending
+        // request) while this ends the TASK failed. That is covered, not lost: the agent pass's `finish_pending_of_ended_tasks` ends a
+        // `waiting` run whose task is no longer `running` and cancels its request in the same transaction (P9), and an owner's decision
+        // on that request in between finds the run waiting on it and resumes it into an ended task, which the same sweep ends.
+        Err(error) => {
+            tracing::error!(?error, run = %row.id, "parking a background subagent run failed; the run ends failed");
+            end_failed(deps, row.id, owner, task_id, profile, RUN_FAILED_TEXT, guard).await;
+        }
+    }
 }
 
 /// Percent-encodes the characters that would end or alter the name in a `file:///` uri: `%` (the escape itself), `?` and `#` (the query and
@@ -695,6 +844,8 @@ mod tests {
             compactions: 0,
             resumable: true,
             execution: 0,
+            approvals: 0,
+            approval_reachable: false,
         }
     }
 
