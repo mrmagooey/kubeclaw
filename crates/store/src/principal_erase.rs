@@ -121,6 +121,15 @@ pub async fn erase_principal_rows(
     .execute(&mut *tx)
     .await?
     .rows_affected();
+    // docs/specs/2026-11-24-v2-agent-run-approvals.md P9: the FK is ON DELETE SET NULL, so cancel the pending parked requests of the runs
+    // deleted below explicitly first (lock order approval_request -> agent_run).
+    sqlx::query(
+        "UPDATE approval_request SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now() \
+         WHERE parked AND state = 'pending' AND agent_run_id IN (SELECT id FROM agent_run WHERE principal = $1)",
+    )
+    .bind(user)
+    .execute(&mut *tx)
+    .await?;
     // docs/specs/2026-11-21-v2-subagents.md 4.7: the principal's subagent runs hold their task text and result preview.
     c.agent_runs_removed = sqlx::query("DELETE FROM agent_run WHERE principal = $1")
         .bind(user)

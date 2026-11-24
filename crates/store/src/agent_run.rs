@@ -17,6 +17,8 @@ pub const RECOVERED_PREVIEW: &str = "the coordinator restarted while this run wa
 pub enum RunStatus {
     Pending,
     Running,
+    /// Parked on an approval (spec P6): non-terminal, no owner, no lease; never claimed, renewed or recovered.
+    Waiting,
     Completed,
     MaxIterations,
     ContextExhausted,
@@ -30,6 +32,7 @@ impl RunStatus {
         match self {
             RunStatus::Pending => "pending",
             RunStatus::Running => "running",
+            RunStatus::Waiting => "waiting",
             RunStatus::Completed => "completed",
             RunStatus::MaxIterations => "max_iterations",
             RunStatus::ContextExhausted => "context_exhausted",
@@ -42,6 +45,7 @@ impl RunStatus {
         Some(match s {
             "pending" => RunStatus::Pending,
             "running" => RunStatus::Running,
+            "waiting" => RunStatus::Waiting,
             "completed" => RunStatus::Completed,
             "max_iterations" => RunStatus::MaxIterations,
             "context_exhausted" => RunStatus::ContextExhausted,
@@ -52,7 +56,7 @@ impl RunStatus {
         })
     }
     pub fn is_terminal(self) -> bool {
-        !matches!(self, RunStatus::Pending | RunStatus::Running)
+        !matches!(self, RunStatus::Pending | RunStatus::Running | RunStatus::Waiting)
     }
 }
 
@@ -177,8 +181,11 @@ pub struct RunRow {
     pub compactions: i32,
     /// False once a transcript write failed: recovery then fails the run instead of re-queueing it (T5).
     pub resumable: bool,
-    /// The claim's number (`resume_count` at claim time); every background running-row write is conditional on it (T14).
+    /// The claim's number (`resume_count + approvals` at claim time); every background running-row write is conditional on it (T14).
+    /// Each requeue bumps `resume_count` and each park bumps `approvals`, so every claim of a run gets a distinct number (P17).
     pub execution: i32,
+    /// Parks of this run (P6, P11); written only by [`park_run`].
+    pub approvals: i32,
 }
 
 impl RunRow {
@@ -198,7 +205,7 @@ pub struct RunFilter {
 const COLUMNS: &str = "id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
      parent_turn_id, parent_tool_use_id, task_id, status, profile_snapshot, effective_tools, model, task_text, \
      iterations, tool_calls, model_calls, input_tokens, output_tokens, result_preview, created_at, started_at, ended_at, chain_depth, attachments, started_by, started_via, owner_instance, lease_until, \
-     resume_count, compactions, resumable, execution";
+     resume_count, compactions, resumable, execution, approvals";
 
 /// `COLUMNS` with every name qualified by the alias `p`, for a `RETURNING` over a join.
 fn prefixed(p: &str) -> String {
@@ -269,7 +276,7 @@ pub async fn claim_pending(pool: &PgPool, limit: i64, owner: Uuid, lease: Durati
              WHERE r.status = 'pending' AND t.status = 'running' \
              ORDER BY r.created_at, r.id LIMIT $1 FOR UPDATE OF r SKIP LOCKED) \
          UPDATE agent_run SET status = 'running', started_at = COALESCE(started_at, now()), owner_instance = $2, \
-            execution = resume_count, \
+            execution = resume_count + approvals, \
             lease_until = now() + make_interval(secs => $3) \
          WHERE id IN (SELECT id FROM picked) AND status = 'pending' \
          RETURNING {COLUMNS}"
@@ -304,7 +311,7 @@ pub async fn finish(
     let preview: String = result_preview.chars().take(RESULT_PREVIEW_CHARS).filter(|c| *c != '\0').collect();
     let moved = sqlx::query(
         "UPDATE agent_run SET status = $2, iterations = $3, tool_calls = $4, model_calls = $5, input_tokens = $6, \
-            output_tokens = $7, result_preview = CASE WHEN $8 = '' THEN result_preview ELSE $8 END, ended_at = now() \
+            output_tokens = $7, result_preview = CASE WHEN $8 = '' THEN result_preview ELSE $8 END, ended_at = now(), parked_call = NULL \
          WHERE id = $1 AND status = 'running' AND owner_instance = $9 AND execution = $10",
     )
     .bind(id)
@@ -349,7 +356,7 @@ pub async fn finish_pooled(
 /// is finished, so the follow-up can deliver in that gap, and `finish` keeps the preview then. Once the row has ended the write is allowed
 /// whoever ended it, so delivery's post-end guarded preview is never dropped. Erasure deletes rows (no marker), so nothing else needs
 /// protecting. `owner = None` is for POST-END callers only (delivery, the capability launcher after `finish`): with `None` a `running` row
-/// is NEVER written (the owner comparison is against NULL), only an ended one. A `pending` row is never written (it has not started).
+/// is NEVER written (the owner comparison is against NULL), only an ended one. A `pending` or `waiting` row is never written (it has not started, or it is parked).
 /// Returns whether a row moved.
 ///
 /// `Some((owner, execution))` has no production caller today (delivery and the launcher write after the end and pass `None`). The branch is kept on
@@ -360,7 +367,7 @@ pub async fn set_result_preview(pool: &PgPool, id: Uuid, owner: Option<(Uuid, i3
     Ok(sqlx::query(
         "UPDATE agent_run SET result_preview = $2 WHERE id = $1 \
            AND ((status = 'running' AND mode = 'background' AND owner_instance = $3 AND execution = $4) \
-                OR status NOT IN ('pending', 'running'))",
+                OR status NOT IN ('pending', 'running', 'waiting'))",
     )
     .bind(id)
     .bind(preview)
@@ -388,22 +395,38 @@ pub async fn set_task_text(pool: &PgPool, id: Uuid, owner: Uuid, execution: i32,
         > 0)
 }
 
-/// R3 and the Task-2 deferred note 8: a `pending` run whose task is no longer running (cancelled, timed out, or erased) can never be
-/// claimed. It ends `timed_out` when its task did, else `cancelled`. Returns the rows moved. The agent pass calls it before every claim.
+/// R3 and the Task-2 deferred note 8: a `pending` or `waiting` run whose task is no longer running (cancelled, timed out, or erased) can
+/// never be claimed or decided. It ends `timed_out` when its task did, else `cancelled`; its transcript and `parked_call` go with it.
+/// Returns the rows moved. The agent pass calls it before every claim.
+///
+/// ONE transaction (P8, P9): first the pending parked requests of the waiting rows of ended tasks are cancelled (`cancelled` /
+/// `turn_cancelled`), then the runs end. Lock order approval_request -> agent_run, as `decide_parked` and `expire_parked` take it; a decision
+/// that committed first made the run `pending`, which the second statement ends too, and one that comes later finds the request cancelled.
 pub async fn finish_pending_of_ended_tasks(pool: &PgPool) -> anyhow::Result<Vec<RunRow>> {
     let returning = prefixed("r");
-    Ok(sqlx::query_as(&format!(
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE approval_request SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now() \
+         WHERE parked AND state = 'pending' AND agent_run_id IN ( \
+             SELECT a.id FROM agent_run a LEFT JOIN task t ON t.id = a.task_id \
+             WHERE a.status = 'waiting' AND (t.id IS NULL OR t.status <> 'running'))",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let rows = sqlx::query_as(&format!(
         "WITH ended AS ( \
              UPDATE agent_run r SET status = CASE WHEN t.status = 'timed_out' THEN 'timed_out' ELSE 'cancelled' END, ended_at = now(), \
-                result_preview = 'the task ended before the run started' \
+                result_preview = 'the task ended before the run started', parked_call = NULL \
              FROM agent_run a LEFT JOIN task t ON t.id = a.task_id \
-             WHERE r.id = a.id AND r.status = 'pending' AND (t.id IS NULL OR t.status <> 'running') \
+             WHERE r.id = a.id AND r.status IN ('pending', 'waiting') AND (t.id IS NULL OR t.status <> 'running') \
              RETURNING {returning}), \
          gone AS (DELETE FROM agent_run_message WHERE run_id IN (SELECT id FROM ended)) \
          SELECT * FROM ended"
     ))
-    .fetch_all(pool)
-    .await?)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(rows)
 }
 
 /// L5: one statement renews the lease of every `running` row `owner` holds that is LIVE in the caller's process and returns their ids:
@@ -464,6 +487,7 @@ pub async fn recover_expired(pool: &PgPool, limit: i64, max_resumes: i32) -> any
             ended_at = CASE WHEN q.requeue THEN NULL ELSE now() END, \
             result_preview = CASE WHEN q.requeue THEN '' ELSE $2 END, \
             owner_instance = NULL, \
+            parked_call = CASE WHEN q.requeue THEN r.parked_call ELSE NULL END, \
             lease_until = CASE WHEN q.requeue THEN NULL ELSE r.lease_until END, \
             resume_count = r.resume_count + CASE WHEN q.requeue THEN 1 ELSE 0 END \
          FROM q \
@@ -484,7 +508,7 @@ pub async fn recover_expired(pool: &PgPool, limit: i64, max_resumes: i32) -> any
     Ok(Recovered { requeued, failed })
 }
 
-/// T3 backstop: deletes the transcript rows of runs that ended (not `pending`, not `running`) more than `grace` ago. Only a code path that
+/// T3 backstop: deletes the transcript rows of runs that ended (not `pending`, `running` or `waiting`) more than `grace` ago. Only a code path that
 /// forgot its own delete can leave any. Returns the number of rows deleted.
 ///
 /// BACKSTOP ONLY: every ending path (`finish`, `recover_expired`, `finish_pending_of_ended_tasks`) deletes the transcript itself in the same
@@ -494,7 +518,7 @@ pub async fn recover_expired(pool: &PgPool, limit: i64, max_resumes: i32) -> any
 pub async fn sweep_ended_transcripts(pool: &PgPool, grace: Duration) -> anyhow::Result<u64> {
     Ok(sqlx::query(
         "DELETE FROM agent_run_message m USING agent_run r \
-         WHERE m.run_id = r.id AND r.status NOT IN ('pending', 'running') AND r.ended_at < now() - make_interval(secs => $1)",
+         WHERE m.run_id = r.id AND r.status NOT IN ('pending', 'running', 'waiting') AND r.ended_at < now() - make_interval(secs => $1)",
     )
     .bind(secs(grace))
     .execute(pool)
@@ -528,7 +552,8 @@ pub struct StoredRow {
 
 /// T4/T12/T14: ONE transaction. Its FIRST statement is the owner-, execution- and status-conditional counters UPDATE, which is the row
 /// lock and the fence: no row means [`Appended::Fenced`] and nothing is inserted. Otherwise the rows go in at consecutive `seq` from
-/// `first_seq`, their content passed through the `message` table's NUL scrub.
+/// `first_seq`, their content passed through the `message` table's NUL scrub. `clear_parked = Some(id)` also clears `parked_call` in the same
+/// conditional UPDATE when its `approval_id` is `id` (P16: the refusal result and the clear commit together).
 pub async fn append_transcript(
     conn: &mut PgConnection,
     run: Uuid,
@@ -537,11 +562,24 @@ pub async fn append_transcript(
     first_seq: i32,
     rows: &[(&str, &Value, Option<i32>)],
     counts: &RunCounts,
+    clear_parked: Option<Uuid>,
 ) -> anyhow::Result<Appended> {
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-    if !write_counts(&mut tx, run, owner, execution, counts, None).await? {
+    if !write_counts(&mut tx, run, owner, execution, counts, None, clear_parked).await? {
         return Ok(Appended::Fenced);
     }
+    insert_rows(&mut tx, run, first_seq, rows).await?;
+    tx.commit().await?;
+    Ok(Appended::Appended)
+}
+
+/// Inserts transcript rows at consecutive `seq` from `first_seq`, their content passed through the `message` table's NUL scrub.
+async fn insert_rows(
+    conn: &mut PgConnection,
+    run: Uuid,
+    first_seq: i32,
+    rows: &[(&str, &Value, Option<i32>)],
+) -> anyhow::Result<()> {
     for (i, (role, content, prompt_tokens)) in rows.iter().enumerate() {
         let seq = first_seq
             .checked_add(i32::try_from(i)?)
@@ -562,11 +600,10 @@ pub async fn append_transcript(
             .bind(role)
             .bind(content)
             .bind(prompt_tokens)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
     }
-    tx.commit().await?;
-    Ok(Appended::Appended)
+    Ok(())
 }
 
 /// The conditional counters UPDATE shared by appends and compactions; `compaction` also sets the summary, the cut and `compactions + 1`,
@@ -579,6 +616,7 @@ async fn write_counts(
     execution: i32,
     c: &RunCounts,
     compaction: Option<(&str, i32)>,
+    clear_parked: Option<Uuid>,
 ) -> anyhow::Result<bool> {
     let summary = compaction.map(|c| crate::text::scrub_nul_str(c.0).into_owned());
     let through = compaction.map(|c| c.1);
@@ -586,7 +624,8 @@ async fn write_counts(
         "UPDATE agent_run SET iterations = $4, tool_calls = $5, model_calls = $6, input_tokens = $7, output_tokens = $8, \
             transcript_summary = CASE WHEN $9::int >= COALESCE(compacted_through_seq, 0) THEN $10 ELSE transcript_summary END, \
             compacted_through_seq = CASE WHEN $9::int >= COALESCE(compacted_through_seq, 0) THEN $9 ELSE compacted_through_seq END, \
-            compactions = compactions + CASE WHEN $9::int >= COALESCE(compacted_through_seq, 0) THEN 1 ELSE 0 END \
+            compactions = compactions + CASE WHEN $9::int >= COALESCE(compacted_through_seq, 0) THEN 1 ELSE 0 END, \
+            parked_call = CASE WHEN $11::text IS NOT NULL AND parked_call->>'approval_id' = $11 THEN NULL ELSE parked_call END \
          WHERE id = $1 AND owner_instance = $2 AND execution = $3 AND status = 'running'",
     )
     .bind(run)
@@ -599,6 +638,7 @@ async fn write_counts(
     .bind(c.output_tokens)
     .bind(through)
     .bind(summary)
+    .bind(clear_parked.map(|id| id.to_string()))
     .execute(&mut *conn)
     .await?
     .rows_affected()
@@ -634,7 +674,7 @@ pub async fn compact_transcript(
     counts: &RunCounts,
 ) -> anyhow::Result<Compacted> {
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-    if !write_counts(&mut tx, run, owner, execution, counts, Some((summary, through_seq))).await? {
+    if !write_counts(&mut tx, run, owner, execution, counts, Some((summary, through_seq)), None).await? {
         return Ok(Compacted::Fenced);
     }
     sqlx::query("DELETE FROM agent_run_message WHERE run_id = $1 AND seq <= $2").bind(run).bind(through_seq).execute(&mut *tx).await?;
@@ -696,7 +736,7 @@ pub async fn ended_runs_with_running_task(pool: &PgPool, grace: Duration, limit:
     Ok(sqlx::query_as(
         "SELECT r.id AS run_id, r.task_id AS task_id, r.profile AS profile, r.status AS status, \
                 (r.status = 'failed' AND r.result_preview = $3) AS recovered FROM agent_run r JOIN task t ON t.id = r.task_id \
-         WHERE r.mode = 'background' AND r.status NOT IN ('pending', 'running') AND t.status = 'running' \
+         WHERE r.mode = 'background' AND r.status NOT IN ('pending', 'running', 'waiting') AND t.status = 'running' \
            AND r.ended_at < now() - make_interval(secs => $1) \
          ORDER BY r.ended_at, r.id LIMIT $2",
     )
@@ -741,4 +781,95 @@ pub async fn list_page(
     .bind(limit)
     .fetch_all(pool)
     .await?)
+}
+
+/// The outcome of [`park_run`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Park {
+    /// The run is `waiting`, its batch rows and the pending request are written.
+    Parked,
+    /// A foreign owner, a stale execution or a run that is not `running` fenced the park; nothing was written.
+    Fenced,
+    /// The run's task is not `running` or its deadline has passed; nothing was written and the caller ends the run.
+    TaskEnded,
+}
+
+/// P6, P15: parks a background run on an approval, ONE transaction. Lock order task -> agent_run (as `complete_run`):
+/// (1) the run's task row `FOR UPDATE`; not `running` or past `deadline_at` -> [`Park::TaskEnded`], nothing written. (2) The owner-,
+/// execution- and status-conditional UPDATE is the fence: it writes the counters, sets `status = 'waiting'`, clears owner and lease, stores
+/// `parked_call` and `approvals + 1`; no row -> [`Park::Fenced`]. (3) The batch rows go in at consecutive `seq` from `rows_from_seq`.
+/// (4) The pending, `parked` request row is inserted with `agent_run_id = run` (the same insert as the main gate's, `expires_at` clamped
+/// to the task deadline). `approvals` is written only here.
+///
+/// Errors (rolled back) when `req.principal` is not the run's principal or `parked_call.approval_id` is not `req.id`: `decide_parked`
+/// and the resume key on both.
+#[allow(clippy::too_many_arguments)]
+pub async fn park_run(
+    pool: &PgPool,
+    run: Uuid,
+    owner: Uuid,
+    execution: i32,
+    rows_from_seq: i32,
+    rows: &[(&str, &Value, Option<i32>)],
+    counts: &RunCounts,
+    mut req: crate::approval_request::NewParkedApproval,
+    parked_call: Value,
+) -> anyhow::Result<Park> {
+    anyhow::ensure!(
+        parked_call.get("approval_id").and_then(Value::as_str) == Some(req.id.to_string().as_str()),
+        "parked_call.approval_id must be the request id"
+    );
+    let mut tx = pool.begin().await?;
+    let task: Option<(String, DateTime<Utc>, bool)> = sqlx::query_as(
+        "SELECT t.status, t.deadline_at, t.deadline_at > now() FROM task t JOIN agent_run a ON a.task_id = t.id \
+         WHERE a.id = $1 FOR UPDATE OF t",
+    )
+    .bind(run)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((task_status, deadline, ahead)) = task else { return Ok(Park::TaskEnded) };
+    if task_status != "running" || !ahead {
+        return Ok(Park::TaskEnded);
+    }
+    let principal: Option<Uuid> = sqlx::query_scalar(
+        "UPDATE agent_run SET iterations = $4, tool_calls = $5, model_calls = $6, input_tokens = $7, output_tokens = $8, \
+            status = 'waiting', owner_instance = NULL, lease_until = NULL, parked_call = $9, approvals = approvals + 1 \
+         WHERE id = $1 AND owner_instance = $2 AND execution = $3 AND status = 'running' RETURNING principal",
+    )
+    .bind(run)
+    .bind(owner)
+    .bind(execution)
+    .bind(counts.iterations)
+    .bind(counts.tool_calls)
+    .bind(counts.model_calls)
+    .bind(counts.input_tokens)
+    .bind(counts.output_tokens)
+    .bind(&parked_call)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(principal) = principal else { return Ok(Park::Fenced) };
+    anyhow::ensure!(principal == req.principal, "the parked request's principal is not the run's principal");
+    insert_rows(&mut tx, run, rows_from_seq, rows).await?;
+    req.expires_at = req.expires_at.min(deadline);
+    crate::approval_request::insert_in(&mut tx, &req, Some(run), true).await?;
+    tx.commit().await?;
+    Ok(Park::Parked)
+}
+
+/// P10: the consume write before dispatching an approved parked call. Owner-, execution- and status-conditional, and only when
+/// `parked_call->>'approval_id'` is `approval_id`. Returns whether it cleared: `false` means the call was already consumed (or the
+/// run is fenced), and the caller must not dispatch it.
+pub async fn consume_parked_call(conn: &mut PgConnection, run: Uuid, owner: Uuid, execution: i32, approval_id: Uuid) -> anyhow::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE agent_run SET parked_call = NULL \
+         WHERE id = $1 AND owner_instance = $2 AND execution = $3 AND status = 'running' AND parked_call->>'approval_id' = $4",
+    )
+    .bind(run)
+    .bind(owner)
+    .bind(execution)
+    .bind(approval_id.to_string())
+    .execute(&mut *conn)
+    .await?
+    .rows_affected()
+        == 1)
 }

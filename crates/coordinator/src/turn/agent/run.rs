@@ -813,7 +813,7 @@ async fn persist_from(deps: &TurnDeps, adm: &AgentAdmission, state: &mut RunStat
         // A sick database must not stall the run: the whole write (connection included) is bounded, and a timeout is an error.
         let written = tokio::time::timeout(AGENT_ATTEMPT_TIMEOUT, async {
             let mut conn = deps.pool.acquire().await?;
-            agent_run::append_transcript(&mut conn, adm.run_id, adm.owner, sink.execution, sink.next_seq, &batch, &counts).await
+            agent_run::append_transcript(&mut conn, adm.run_id, adm.owner, sink.execution, sink.next_seq, &batch, &counts, None).await
         })
         .await
         .unwrap_or_else(|_| Err(anyhow::anyhow!("the transcript write timed out")));

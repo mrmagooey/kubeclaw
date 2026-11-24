@@ -695,6 +695,7 @@ mod tests {
             compactions: 0,
             resumable: true,
             execution: 0,
+            approvals: 0,
         }
     }
 

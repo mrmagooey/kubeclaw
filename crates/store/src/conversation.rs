@@ -1408,6 +1408,17 @@ async fn erase_core(
             .context("erase: delete pending retractions")?
             .rows_affected();
 
+    // docs/specs/2026-11-24-v2-agent-run-approvals.md P9: the conversation delete cascades the runs, and approval_request.agent_run_id is
+    // ON DELETE SET NULL, so cancel the pending parked requests of those runs explicitly first (lock order approval_request -> agent_run).
+    sqlx::query(
+        "UPDATE approval_request SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now() \
+         WHERE parked AND state = 'pending' AND agent_run_id IN (SELECT id FROM agent_run WHERE conversation_id = $1)",
+    )
+    .bind(conv)
+    .execute(&mut *tx)
+    .await
+    .context("erase: cancel parked approvals")?;
+
     // The conversation: cascades message (-> message_attachment) and conversation_summary; the trigger cancels running
     // tasks; task.conversation_id becomes NULL.
     sqlx::query("DELETE FROM conversation WHERE id = $1")

@@ -694,7 +694,7 @@ async fn append(w: &World, run: Uuid, owner: Uuid, execution: i32, first: i32, n
     let content: Vec<Value> = (0..n).map(|i| json!([{"type": "text", "text": format!("m{}", first + i)}])).collect();
     let rows: Vec<(&str, &Value, Option<i32>)> = content.iter().map(|c| ("assistant", c, Some(7))).collect();
     let mut conn = w.pool.acquire().await.unwrap();
-    agent_run::append_transcript(&mut conn, run, owner, execution, first, &rows, counts).await.unwrap()
+    agent_run::append_transcript(&mut conn, run, owner, execution, first, &rows, counts, None).await.unwrap()
 }
 
 fn counts(n: i32) -> RunCounts {
@@ -729,11 +729,11 @@ async fn append_scrubs_nul_and_a_duplicate_seq_rolls_back_the_counters() {
     let (id, _) = claimed_background(&w, a).await;
     let c = json!([{"type": "text", "text": "a\u{0}b"}]);
     let mut conn = w.pool.acquire().await.unwrap();
-    agent_run::append_transcript(&mut conn, id, a, 0, 1, &[("tool", &c, None)], &counts(1)).await.unwrap();
+    agent_run::append_transcript(&mut conn, id, a, 0, 1, &[("tool", &c, None)], &counts(1), None).await.unwrap();
     let got: Value = sqlx::query_scalar("SELECT content FROM agent_run_message WHERE run_id = $1").bind(id).fetch_one(&w.pool).await.unwrap();
     assert_eq!(got[0]["text"], "a\u{FFFD}b");
     // a colliding seq errors and the whole transaction (counters included) is undone
-    assert!(agent_run::append_transcript(&mut conn, id, a, 0, 1, &[("tool", &c, None)], &counts(8)).await.is_err());
+    assert!(agent_run::append_transcript(&mut conn, id, a, 0, 1, &[("tool", &c, None)], &counts(8), None).await.is_err());
     assert_eq!(agent_run::get(&w.pool, id).await.unwrap().unwrap().iterations, 1);
 }
 
@@ -933,7 +933,7 @@ async fn wait_for_lock_waiter(pool: &PgPool) {
 
 async fn append_in(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, run: Uuid, owner: Uuid, first: i32) -> Appended {
     let c = json!([{"type": "text", "text": "x"}]);
-    agent_run::append_transcript(&mut **tx, run, owner, 0, first, &[("assistant", &c, Some(1))], &counts(2)).await.unwrap()
+    agent_run::append_transcript(&mut **tx, run, owner, 0, first, &[("assistant", &c, Some(1))], &counts(2), None).await.unwrap()
 }
 
 #[tokio::test]
@@ -964,7 +964,7 @@ async fn t12_an_append_blocked_behind_finish_is_fenced_and_inserts_nothing() {
     let app = tokio::spawn(async move {
         let mut conn = pool.acquire().await.unwrap();
         let c = json!([{"type": "text", "text": "late"}]);
-        agent_run::append_transcript(&mut conn, id, a, 0, 3, &[("assistant", &c, None)], &counts(3)).await.unwrap()
+        agent_run::append_transcript(&mut conn, id, a, 0, 3, &[("assistant", &c, None)], &counts(3), None).await.unwrap()
     });
     wait_for_lock_waiter(&w.pool).await;
     tx_b.commit().await.unwrap();
@@ -1046,7 +1046,7 @@ async fn append_refuses_a_seq_overflow() {
     let c = json!([]);
     let mut conn = w.pool.acquire().await.unwrap();
     let rows = [("assistant", &c, None), ("assistant", &c, None)];
-    let r = agent_run::append_transcript(&mut conn, id, a, 0, i32::MAX, &rows, &counts(1)).await;
+    let r = agent_run::append_transcript(&mut conn, id, a, 0, i32::MAX, &rows, &counts(1), None).await;
     assert!(r.is_err());
     assert_eq!(msgs(&w, id).await, 0);
 }
