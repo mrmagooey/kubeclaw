@@ -563,7 +563,9 @@ pub async fn append_transcript(
     Ok(Appended::Appended)
 }
 
-/// The conditional counters UPDATE shared by appends and compactions; `compaction` also sets the summary, the cut and `compactions + 1`.
+/// The conditional counters UPDATE shared by appends and compactions; `compaction` also sets the summary, the cut and `compactions + 1`,
+/// but only when its cut is not behind the stored one (a stale compaction changes neither the summary, the cut nor the count; a NULL
+/// `$9` compares as unknown, so an append changes none of them).
 async fn write_counts(
     conn: &mut PgConnection,
     run: Uuid,
@@ -576,10 +578,9 @@ async fn write_counts(
     let through = compaction.map(|c| c.1);
     Ok(sqlx::query(
         "UPDATE agent_run SET iterations = $4, tool_calls = $5, model_calls = $6, input_tokens = $7, output_tokens = $8, \
-            transcript_summary = CASE WHEN $9::int IS NULL THEN transcript_summary ELSE $10 END, \
-            compacted_through_seq = CASE WHEN $9::int IS NULL THEN compacted_through_seq \
-                                         ELSE GREATEST(COALESCE(compacted_through_seq, 0), $9) END, \
-            compactions = compactions + CASE WHEN $9::int IS NULL THEN 0 ELSE 1 END \
+            transcript_summary = CASE WHEN $9::int >= COALESCE(compacted_through_seq, 0) THEN $10 ELSE transcript_summary END, \
+            compacted_through_seq = CASE WHEN $9::int >= COALESCE(compacted_through_seq, 0) THEN $9 ELSE compacted_through_seq END, \
+            compactions = compactions + CASE WHEN $9::int >= COALESCE(compacted_through_seq, 0) THEN 1 ELSE 0 END \
          WHERE id = $1 AND owner_instance = $2 AND execution = $3 AND status = 'running'",
     )
     .bind(run)

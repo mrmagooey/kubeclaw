@@ -981,7 +981,7 @@ async fn t6_recover_skips_a_row_locked_by_an_append_in_flight() {
     expire(&w, id).await;
     let mut tx_a = w.pool.begin().await.unwrap();
     assert_eq!(append_in(&mut tx_a, id, a, 3).await, Appended::Appended);
-    let r = agent_run::recover_expired(&w.pool, 10, 2).await.unwrap();
+    let r = tokio::time::timeout(std::time::Duration::from_secs(10), agent_run::recover_expired(&w.pool, 10, 2)).await.expect("recovery skips the locked row instead of waiting").unwrap();
     assert!(r.requeued.is_empty() && r.failed.is_empty(), "SKIP LOCKED passes over the locked row");
     tx_a.commit().await.unwrap();
     let row = agent_run::get(&w.pool, id).await.unwrap().unwrap();
@@ -1033,6 +1033,9 @@ async fn compaction_never_moves_the_cut_backwards() {
     agent_run::compact_transcript(&mut conn, id, a, 0, "S2", 2, &counts(3)).await.unwrap();
     let (_, through, rows) = agent_run::load_transcript(&w.pool, id).await.unwrap();
     assert_eq!((through, rows.iter().map(|r| r.seq).collect::<Vec<_>>()), (Some(4), vec![5]));
+    let (summary, compactions): (Option<String>, i32) =
+        sqlx::query_as("SELECT transcript_summary, compactions FROM agent_run WHERE id = $1").bind(id).fetch_one(&w.pool).await.unwrap();
+    assert_eq!((summary.as_deref(), compactions), (Some("S1"), 1), "a stale compaction changes neither the summary nor the count");
 }
 
 #[tokio::test]
