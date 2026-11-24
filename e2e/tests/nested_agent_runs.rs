@@ -3,7 +3,7 @@
 // Nested subagent runs (docs/specs/2026-11-24-v2-nested-agent-runs.md): a model-started run whose profile `tools` names
 // `kubeclaw/run_agent` explicitly may start a foreground child (depth below KUBECLAW_AGENT_MAX_RUN_DEPTH, default 1). fake-llm scripts the
 // PARENT with `CALL_TOOL:`; a run's `task` text is its script (see subagents.rs), so the chain is a task inside a task:
-// turn -> run_agent(nest_outer) -> run_agent(nest_inner) -> http_get. The profiles are created through the admin API
+// turn -> run_agent(nest_outer) -> run_agent(nest_inner) -> http_get (the inner run is the depth-1 child of the outer run). The profiles are created through the admin API
 // (`kubeclaw-admin agent-profile put`), as an operator would.
 //
 // Requires a cluster from `cd e2e && ./cluster-up.sh` (or cluster-refresh.sh) built from this branch (migration 0079) and `--test-threads=1`.
@@ -30,6 +30,8 @@ const PROFILES: [&str; 3] = [OUTER, INNER, PLAIN];
 struct Cleanup;
 
 impl Cleanup {
+    // The test user, its role bindings and grants persist across runs (the fixture is idempotent), as in subagents.rs; only the
+    // conversations, runs, tasks, profiles and quota buckets are removed.
     // Deletes ALL `source = 'agent'` task rows of the cluster: acceptable ONLY on the dedicated e2e cluster (as subagents.rs). `agent_run`
     // rows go with their conversation (ON DELETE CASCADE).
     fn sweep() {
@@ -92,9 +94,10 @@ fn env() -> Result<Env> {
     let extra = ["--register-tool", "http_get:tool-http-get:e2e:echo-passthrough", "--grant-tool", "http_get"];
     let credential = seed_e2e_fixture_with_capability_and(CHANNEL, USER, &grants, &[], &extra)?;
     let admin = admin_session(ADMIN, ADMIN_PW)?;
-    // The outer profile opts in by NAMING the tool; the inner one cannot nest; `nest_plain` selects with `*`, which does not select built-ins.
+    // The outer profile opts in by NAMING the tool; the inner one names it too but sits at the depth maximum; `nest_plain` selects with `*`, which does not select built-ins.
     put_profile(&admin, OUTER, &["kubeclaw/run_agent", "http_get"])?;
-    put_profile(&admin, INNER, &["http_get"])?;
+    // The inner profile ALSO names run_agent: the depth cap (not the profile) must keep it out of the depth-1 child's tools.
+    put_profile(&admin, INNER, &["kubeclaw/run_agent", "http_get"])?;
     put_profile(&admin, PLAIN, &["*"])?;
     let credential_file = write_temp_credential("nest", &credential);
     let binary = channel_http_binary()?;
@@ -126,9 +129,11 @@ fn a_run_with_run_agent_in_its_tools_starts_a_child_run_and_the_result_flows_bac
     let marker = "nested-marker-6203";
     let inner_task = format!("CALL_TOOL:http_get:{}", json!({"path": format!("/get?m={marker}")}));
     let outer_task = run_call(INNER, &inner_task);
-    let reply = env.adapter.say(NATIVE_USER, &conv, &run_call(OUTER, &outer_task), &unique("nest-key"))?;
+    // In the background (longer timeout, as agent_run_approvals.rs): the 60 s request timeout of `say` is tight for two nested runs under load.
+    let turn = env.adapter.say_in_background(NATIVE_USER, &conv, &run_call(OUTER, &outer_task), &unique("nest-key"));
+    let reply = turn.join().map_err(|_| anyhow::anyhow!("nested turn thread panicked"))??;
     assert!(reply.contains("tool result received:"), "{reply}");
-    assert!(reply.contains(marker), "the grandchild's fetched marker flows back to the channel reply: {reply}");
+    assert!(reply.contains(marker), "the depth-1 child's fetched marker flows back to the channel reply: {reply}");
     assert!(reply.contains("[subagent run "), "{reply}");
 
     let top = env.run_id(&conv, 0)?;
@@ -148,10 +153,11 @@ fn a_run_with_run_agent_in_its_tools_starts_a_child_run_and_the_result_flows_bac
     assert_eq!(child_view["profile"], INNER, "{child_view}");
     assert_eq!(child_view["status"], "completed", "{child_view}");
     assert_eq!(parent_view["status"], "completed", "{parent_view}");
-    // Identity is the parent's, and the child's tools are a subset of the parent's: no `run_agent` for a depth-max child.
+    // Identity is the parent's, and the child's tools are a subset of the parent's: no `run_agent` for a depth-max child, although its profile names it.
     assert_eq!(child_view["started_by"], parent_view["started_by"], "{child_view}");
     let child_tools = child_view["effective_tools"].to_string();
-    assert!(!child_tools.contains("kubeclaw/run_agent"), "the depth-max child is not offered run_agent: {child_tools}");
+    assert!(!child_tools.contains("kubeclaw/run_agent"), "the depth cap keeps run_agent out of the depth-1 child's tools: {child_tools}");
+    assert!(child_tools.contains("http_get"), "{child_tools}");
     // The database agrees with the view.
     assert_eq!(psql_scalar(&format!("SELECT parent_run_id::text FROM agent_run WHERE id = '{child}'"))?, top);
     Ok(())

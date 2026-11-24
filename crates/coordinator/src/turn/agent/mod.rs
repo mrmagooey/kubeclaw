@@ -638,6 +638,10 @@ async fn admit_core(
     }
     // N2: a call from a run context starts a run one level deeper than the caller. Above the maximum it is refused BEFORE anything is
     // consumed (defence in depth: the tool is not offered there). A call from a turn is depth 0, never above the maximum.
+    // Defence in depth: a background start from a run context is refused (start_agent is never offered in runs).
+    if mode == AgentToolMode::Background && matches!(ctx.kind, TurnKind::AgentRun { .. }) {
+        return Ok(Err(not_available().into()));
+    }
     let run_depth = match ctx.kind {
         TurnKind::AgentRun { depth, .. } => depth.saturating_add(1),
         _ => 0,
@@ -1026,8 +1030,8 @@ pub(super) async fn dispatch_background(
             started_by: StartedBy::Model,
             started_via: None,
             approval_reachable: user_present(ctx),
-            run_depth: 0,
-            parent_run_id: None,
+            run_depth: adm.run_depth,
+            parent_run_id: ctx.agent_run(),
             id: Some(adm.run_id),
             profile: adm.profile.name.clone(),
             mode: "background".to_string(),

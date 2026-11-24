@@ -47,6 +47,8 @@ enum Script {
     Events(Vec<StreamEvent>),
     /// The model call answers `text` only after the gate is signalled.
     Gated(Arc<tokio::sync::Notify>, String),
+    /// The model call answers `events` only after the gate is signalled.
+    GatedEvents(Arc<tokio::sync::Notify>, Vec<StreamEvent>),
 }
 
 struct Router {
@@ -108,6 +110,13 @@ impl LlmProvider for Router {
         let turn = self.runs.lock().unwrap().get_mut(&task).and_then(VecDeque::pop_front);
         match turn.ok_or_else(|| anyhow::anyhow!("Router: no scripted turn for the run of {task:?}"))? {
             Script::Events(events) => Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok).collect::<Vec<_>>()))),
+            Script::GatedEvents(gate, events) => Ok(Box::pin(
+                futures::stream::once(async move {
+                    gate.notified().await;
+                    Ok(StreamEvent::TextDelta(String::new()))
+                })
+                .chain(futures::stream::iter(events.into_iter().map(Ok).collect::<Vec<_>>())),
+            )),
             Script::Gated(gate, text) => Ok(Box::pin(
                 futures::stream::once(async move {
                     gate.notified().await;
@@ -927,4 +936,97 @@ async fn a_user_present_child_gets_no_gated_tool_its_parent_run_lacked() {
     assert_ne!(run_saw(&w, "C", "r1"), "reg_gated-out", "the call to the unoffered gated tool did not run");
     assert_eq!(w.jobs.received().iter().filter(|(t, ..)| t == "reg_gated").count(), 0);
     assert!(w.sink.requests.lock().unwrap().is_empty(), "no approval was asked for it");
+}
+
+// ------------------------------------------------------------------------------------------------ nested-level deny
+
+async fn bucket_tokens(pool: &PgPool, w: &W) -> f64 {
+    sqlx::query_scalar("SELECT tokens::float8 FROM quota_bucket WHERE principal = $1 AND kind = 'agent_run'").bind(w.alice.0).fetch_one(pool).await.unwrap()
+}
+
+/// The parent run P is held before its nested call; `revoke` removes a grant while it waits. The nested call is then refused by the
+/// authorization (not by the slot: the turn's limit is 1, which P itself holds, so a slot check first would say TURN_LIMIT_REACHED) and
+/// nothing is spent: no child row, the quota bucket untouched.
+async fn nested_call_after_revoking(resource: &str) -> (W, String) {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let router = Router::new(vec![calls(&[run_call("c1", "nester", "P")]), text_turn("root done")])
+        .run_scripts("P", vec![Script::GatedEvents(gate.clone(), calls(&[run_call("n1", "child", "C")])), Script::Events(text_turn("P-done"))])
+        .run("C", vec![text_turn("C-report")]);
+    let opt = Opt { limits: AgentRunLimits { max_per_turn: 1, ..Default::default() }, ..Default::default() };
+    let w = world(router, opt).await;
+    add_profile(&w, "nester", &[RUN]).await;
+    add_profile(&w, "child", &["*"]).await;
+    sqlx::query("INSERT INTO quota_bucket (principal, channel_instance_id, kind, tokens, capacity, refill_per_second, updated_at) VALUES ($1, NULL, 'agent_run', 5, 5, 0, now())")
+        .bind(w.alice.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let r = spawn_turn(&w, TurnKind::Inbound, "conv-1").await;
+    w.router.wait_run_request("P").await;
+    let n = sqlx::query("DELETE FROM role_permission WHERE resource = $1").bind(resource).execute(&w.pool).await.unwrap().rows_affected();
+    assert!(n > 0, "the grant {resource} existed");
+    gate.notify_one();
+    finish(r, Duration::from_secs(20)).await;
+    let saw = run_saw(&w, "P", "n1");
+    (w, saw)
+}
+
+#[tokio::test]
+async fn a_grant_revoked_mid_run_refuses_the_nested_agent_call_and_spends_nothing() {
+    let (w, saw) = nested_call_after_revoking("agent:child").await;
+    assert_eq!(saw, agent::PROFILE_NOT_AVAILABLE);
+    assert_eq!(rows(&w.pool).await.len(), 1, "only P: the refused child has no row");
+    assert_eq!(bucket_tokens(&w.pool, &w).await, 4.0, "only P's own admission spent quota");
+}
+
+#[tokio::test]
+async fn a_run_agent_grant_revoked_mid_run_refuses_the_nested_call_and_spends_nothing() {
+    let (w, saw) = nested_call_after_revoking(&format!("tool:{RUN}")).await;
+    assert_eq!(saw, "tool kubeclaw/run_agent is no longer authorized for this principal", "authorization comes before the slot (limit 1)");
+    assert_eq!(rows(&w.pool).await.len(), 1, "only P: the refused child has no row");
+    assert_eq!(bucket_tokens(&w.pool, &w).await, 4.0, "only P's own admission spent quota");
+}
+
+#[tokio::test]
+async fn a_principal_lacking_the_agent_grant_is_refused_at_depth_one_and_spends_nothing() {
+    let opt = Opt { limits: AgentRunLimits { max_per_turn: 2, ..Default::default() }, ..Default::default() };
+    let w = world(Router::new(vec![]), opt).await;
+    add_profile(&w, "child", &["*"]).await;
+    let root = common::turn_ctx(&w.pool, w.alice, CHAN, "thread-1").await;
+    let _live = w.deps.live_turns.register(&root.turn_id.0, root.principal, 0, 4).unwrap();
+    let v = visible(&w, &root).await;
+    let tool = v.iter().find(|t| t.name == RUN).unwrap();
+    let args = json!({"profile": "child", "task": "t"});
+    let top = agent::admit(&w.deps, &root, &v, tool, "toolu_top", &args).await.unwrap().expect("depth 0");
+    let mut c = common::turn_ctx(&w.pool, w.alice, CHAN, "thread-1").await;
+    c.turn_id = root.turn_id.clone();
+    c.kind = TurnKind::AgentRun { run: top.run_id, user_present: false, depth: 0, nest: true };
+    sqlx::query("DELETE FROM role_permission WHERE resource = 'agent:child'").execute(&w.pool).await.unwrap();
+    let before = rows(&w.pool).await.len();
+    let refused = agent::admit(&w.deps, &c, &v, tool, "toolu_a", &args).await.unwrap().expect_err("no agent:child grant");
+    assert_eq!(refused.1["content"][0]["text"], agent::PROFILE_NOT_AVAILABLE);
+    assert_eq!(rows(&w.pool).await.len(), before, "no child row");
+    // The turn has 2 slots, P took one: the refusal left the other free.
+    assert!(matches!(w.deps.live_turns.consume_agent_slot_and_subscribe(&root.turn_id.0, Some(root.principal), 2), kubeclaw_coordinator::turn::live::SlotResult::Taken(_)));
+}
+
+#[tokio::test]
+async fn a_background_start_from_a_run_context_is_refused_by_admission() {
+    let w = world(Router::new(vec![]), Opt::default()).await;
+    add_profile(&w, "child", &["*"]).await;
+    let root = common::turn_ctx(&w.pool, w.alice, CHAN, "thread-1").await;
+    let _live = w.deps.live_turns.register(&root.turn_id.0, root.principal, 0, 4).unwrap();
+    let v = visible(&w, &root).await;
+    let start = v.iter().find(|t| t.name == START).expect("start_agent is offered to the turn");
+    let args = json!({"profile": "child", "task": "t"});
+    // Twin: from the turn it is admitted.
+    let ok = agent::admit(&w.deps, &root, &v, start, "toolu_ok", &args).await.unwrap().expect("a turn may start background runs");
+    assert!(agent::abandon(&w.pool, ok.run_id, ok.owner).await);
+    let mut c = common::turn_ctx(&w.pool, w.alice, CHAN, "thread-1").await;
+    c.turn_id = root.turn_id.clone();
+    c.kind = TurnKind::AgentRun { run: Uuid::new_v4(), user_present: false, depth: 0, nest: true };
+    let before = rows(&w.pool).await.len();
+    let refused = agent::admit(&w.deps, &c, &v, start, "toolu_bg", &args).await.unwrap().expect_err("background from a run");
+    assert_eq!(refused.1["content"][0]["text"], agent::PROFILE_NOT_AVAILABLE);
+    assert_eq!(rows(&w.pool).await.len(), before);
 }
