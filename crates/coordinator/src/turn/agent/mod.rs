@@ -51,8 +51,8 @@ pub const MAX_DEADLINE_SECONDS: u64 = 86_400;
 /// Owns a run's `agent_run` row from the moment it is `running` (a foreground admission inserts it; a background claim moves it) until
 /// the run's own finish (a RAII guard, so no path leaves the row `running`). Dropped while armed (the parent turn was cancelled, hit its
 /// deadline, a sibling call failed and dropped this one's future, or a background run's future was dropped) it spawns a detached
-/// `agent_run::finish(.., Cancelled, ..)`; a normal end calls `disarm` after its own finish. A crash is covered by the startup
-/// reconcile (Q17) and, from Task 3, by lease recovery.
+/// `agent_run::finish(.., Cancelled, ..)`; a normal end calls `disarm` after its own finish. A crash is covered by lease
+/// recovery (the next pass of any process recovers the row once its lease lapsed).
 ///
 /// It also owns the run's metrics line (M1): every end path records the run exactly once, with the real outcome through `record_end`
 /// and, when the guard is dropped armed before that, as `cancelled`.

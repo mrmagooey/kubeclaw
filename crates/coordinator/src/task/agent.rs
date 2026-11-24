@@ -33,7 +33,7 @@ pub const AGENT_QUOTA_TEXT: &str = "subagent could not be started: quota exceede
 pub const AGENT_LIMIT_TEXT: &str = "subagent could not be started: too many running background tasks (limit 20)";
 pub const AGENT_ANONYMOUS_TEXT: &str = "subagent could not be started: this identity may not start background tasks";
 pub const AGENT_REGISTRATION_FAILED_TEXT: &str = "subagent could not be started";
-/// What the task of a run that died with the coordinator completes with (Q17).
+/// What the task of a run whose owner stopped (a crash, a restart, a lost lease) completes with: lease recovery writes it (Q17).
 pub const RESTART_TEXT: &str = "coordinator_restarted";
 /// What the task of a run that could not even begin completes with.
 pub const RUN_FAILED_TEXT: &str = "the subagent could not be run";
@@ -92,6 +92,8 @@ fn mode_label(mode: &str) -> &'static str {
 
 /// Recovery claims at most this many expired rows per pass (and the sweep as many tasks).
 const RECOVERY_LIMIT: i64 = 20;
+/// Timeouts or errors after which recovery and the task sweep stop for the pass (see `recover_dead_runs`).
+const RECOVERY_MAX_FAILURES: usize = 3;
 /// What the task of a run whose result was lost completes with (L6 sweep, a row that did not end by recovery).
 pub const RESULT_LOST_TEXT: &str = "the subagent's result was lost";
 
@@ -100,6 +102,8 @@ pub const RESULT_LOST_TEXT: &str = "the subagent's result was lost";
 /// each. Returns how many runs it started. It only claims and spawns: a run never blocks it. There is no startup reconcile: a run is
 /// failed only when its lease lapsed, so a second process never fails another's live runs (spec L1, L6).
 pub async fn start_pending(deps: &Arc<TurnDeps>) -> anyhow::Result<usize> {
+    // Held to the end of the pass: `shutdown_agents` waits for it before its final lease release (a claim cannot commit after it).
+    let _pass = deps.background.agent_pass_gate().await;
     if deps.background.is_stopping() {
         return Ok(0);
     }
@@ -133,7 +137,7 @@ pub async fn start_pending(deps: &Arc<TurnDeps>) -> anyhow::Result<usize> {
 /// their metrics are recorded, once each); (2) AFTER that committed, separate statements complete the task of each recovered background
 /// row with `coordinator_restarted` (lock order task -> agent_run: the row transaction never holds a task); (3) the state-keyed sweep
 /// completes the task of any ended background row older than one lease whose task is still `running` (a crash between the two writes, or
-/// a single attempt that failed: steps 2 and 3 make ONE attempt per row, no backoff, so a failing database cannot stall the pass), with `coordinator_restarted` for a recovered row and `RESULT_LOST_TEXT` otherwise. `AlreadyCompleted` and
+/// a single attempt that failed: steps 2 and 3 make ONE attempt per row, no backoff, and stop for the pass after `RECOVERY_MAX_FAILURES` timeouts or errors, so a failing database cannot stall the pass for more than a few attempts while one row that keeps failing cannot starve the rows behind it), with `coordinator_restarted` for a recovered row and `RESULT_LOST_TEXT` otherwise. `AlreadyCompleted` and
 /// `NotRunning` are fine everywhere: the deadline sweeper remains the backstop.
 async fn recover_dead_runs(deps: &Arc<TurnDeps>) -> anyhow::Result<()> {
     let recovered = agent_run::recover_expired(&deps.pool, RECOVERY_LIMIT).await?;
@@ -141,11 +145,20 @@ async fn recover_dead_runs(deps: &Arc<TurnDeps>) -> anyhow::Result<()> {
         run_metrics::record_run(&row.profile, mode_label(&row.mode), "failed", 0, row.input_tokens, row.output_tokens);
         tracing::warn!(run = %row.id, mode = %row.mode, "a subagent run whose owner stopped was recovered (failed)");
     }
+    // A timeout or database error usually means the database is unwell, so the rest of this pass would only repeat it up to
+    // `RECOVERY_LIMIT` times at `AGENT_ATTEMPT_TIMEOUT` each. After `RECOVERY_MAX_FAILURES` failures the pass stops; the next pass's
+    // sweep retries the rest. Allowing more than one failure keeps a single row that keeps failing from starving the rows behind it.
+    let mut failures = 0usize;
     for row in recovered.iter().filter(|r| r.mode == "background") {
         let Some(task_id) = row.task_id else { continue };
         let content = json!([{"type": "text", "text": RESTART_TEXT}]);
         if complete_task_once(deps, &row.profile, row.id, &content, true).await.is_none() {
+            failures += 1;
             tracing::error!(run = %row.id, task = %task_id, "could not complete the task of a recovered subagent run; the sweep retries it");
+            if failures >= RECOVERY_MAX_FAILURES {
+                tracing::error!("subagent recovery stopped for this pass after repeated failures");
+                return Ok(());
+            }
         }
     }
     for open in agent_run::ended_runs_with_running_task(&deps.pool, deps.background.agent_lease(), RECOVERY_LIMIT).await? {
@@ -154,7 +167,15 @@ async fn recover_dead_runs(deps: &Arc<TurnDeps>) -> anyhow::Result<()> {
         match complete_task_once(deps, &open.profile, open.run_id, &content, true).await {
             Some(CompleteOutcome::Completed(_)) => tracing::warn!(run = %open.run_id, task = %open.task_id, "the task left running under an ended subagent run was completed by the sweep"),
             Some(_) => {}
-            None => tracing::error!(run = %open.run_id, task = %open.task_id, "the sweep could not complete a task left running; the next pass retries"),
+            None => {
+                // Same reasoning as above: the failures of the whole pass are counted together.
+                failures += 1;
+                tracing::error!(run = %open.run_id, task = %open.task_id, "the sweep could not complete a task left running; the next pass retries");
+                if failures >= RECOVERY_MAX_FAILURES {
+                    tracing::error!("the subagent task sweep stopped for this pass after repeated failures");
+                    break;
+                }
+            }
         }
     }
     Ok(())
@@ -311,8 +332,11 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
         () = watch(deps, task_id, ctx.principal) => Ended::Stopped,
         why = stop.stopped() => Ended::Lease(why),
     };
-    // Deregister now: the final writes below can take a while, and a heartbeat then must not report a finished run as "recovered elsewhere".
-    drop(stop);
+    // The run stays registered (so the heartbeat keeps renewing its row) until its final write returned: `complete_run` retries for up to
+    // about 13.75 s, longer than the 2/3 of a 15 s lease (10 s) that may remain after the last renewal. A fencing cancel that arrives meanwhile is
+    // harmless (nothing awaits `stop` any more, and every write is owner-conditional); `finishing` tells the heartbeat not to log the
+    // row, once it is ended, as lost.
+    stop.finishing();
     match ended {
         // Fenced (another process recovered the row and owns the task's ending) or shutting down (the next process recovers it): this
         // process writes nothing more, so the guard is settled without a write or a count.
@@ -360,6 +384,8 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
             complete_run(deps, &end).await.settle(guard, millis, outcome.counts.input_tokens, outcome.counts.output_tokens);
         }
     }
+    // Deregister only now, after the final writes: a run that is still writing is a live run.
+    drop(stop);
 }
 
 /// Percent-encodes the characters that would end or alter the name in a `file:///` uri: `%` (the escape itself), `?` and `#` (the query and
@@ -530,8 +556,9 @@ async fn attempt_in_tx(deps: &TurnDeps, end: &RunEnd<'_>) -> anyhow::Result<Opti
 }
 
 /// `complete_attempt` with the supervisor's backoffs: one transaction per attempt, the sleep OUTSIDE it. The whole budget
-/// (`AGENT_ATTEMPT_TIMEOUT` per attempt plus `AGENT_FINISH_BACKOFFS`) is const-asserted below the smallest lease (15 s), so an owner still
-/// retrying has not outlived its lease. A retry re-runs the whole transaction: a failed attempt rolled back, so the row is still `running`
+/// (`AGENT_ATTEMPT_TIMEOUT` per attempt plus `AGENT_FINISH_BACKOFFS`) is const-asserted below the smallest lease (15 s). The run stays
+/// registered, so the heartbeat keeps renewing its row throughout (see `execute`); only if the database is so unwell that the beats fail
+/// too can the lease lapse mid-write, and then a recovery fences this owner (its writes are owner-conditional) and the sweep completes the task. A retry re-runs the whole transaction: a failed attempt rolled back, so the row is still `running`
 /// and the task untouched, and a repeat can never complete twice.
 ///
 /// An ambiguous commit (the connection dies after the server committed, before the client heard) is accepted: the retry then sees a

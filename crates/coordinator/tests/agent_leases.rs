@@ -226,7 +226,7 @@ async fn a_second_instance_does_not_fail_live_runs() {
     assert_eq!((before.status.as_str(), before.owner), ("running", Some(w.a.background.instance_id())));
     let failed_before = failed_background();
 
-    // B "starts" and passes several agent passes (the old boot reconcile would have failed A's run on the first).
+    // B "starts" and passes several agent passes (a startup reconcile would have failed A's run on the first).
     for _ in 0..5 {
         agent_pass(&b).await;
     }
@@ -502,6 +502,98 @@ async fn a_failing_task_write_does_not_stall_the_pass() {
     assert_eq!(status(stuck).await, "failed", "the row was recovered");
     assert_eq!(task_state(&w.pool, stuck_task).await.0, "running", "its task could not be completed this pass; the sweep retries");
     tokio::time::timeout(WAIT, w.a.background.wait_agents_idle()).await.expect("the claimed run ends");
+}
+
+/// L5/L6: the run stays registered, so its row stays renewed, while its completion retries. The task row is locked by a third party from
+/// before the run finishes until after one whole lease; a peer recovers rows the moment their lease lapses. If the run deregistered
+/// before its final write, the row would lapse during the wait and the peer would fail it; instead the heartbeat renews it throughout
+/// and the run completes with its real result.
+#[tokio::test]
+async fn the_row_is_renewed_while_the_completion_retries() {
+    let _s = SERIAL.lock().await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let w = world(SHORT, Script::Gated(gate.clone(), "REPORT".into())).await;
+    let beat = tokio::spawn(run_heartbeat(w.a.background.clone(), w.pool.clone()));
+    let b = peer(&w, SHORT);
+    let task = the_background_row(&w.pool).await.task_id.unwrap();
+    let failed_before = failed_background();
+    // Lock the task row from outside: every attempt of the completion transaction waits for it (its own 2 s lock_timeout) and retries.
+    let locker = side_pool(&w.pool, 1).await;
+    let mut tx = locker.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM task WHERE id = $1 FOR UPDATE").bind(task).execute(&mut *tx).await.unwrap();
+    gate.notify_one();
+    // Hold the lock for more than one lease while the peer keeps trying to recover.
+    let held_until = tokio::time::Instant::now() + SHORT + Duration::from_secs(2);
+    while tokio::time::Instant::now() < held_until {
+        agent_pass(&b).await;
+        let row = the_background_row(&w.pool).await;
+        assert_eq!(row.status, "running", "the lease was renewed during the final write, so the peer recovers nothing");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    tx.rollback().await.unwrap();
+    tokio::time::timeout(WAIT, w.a.background.wait_agents_idle()).await.expect("the run completes once the lock is gone");
+    let row = the_background_row(&w.pool).await;
+    assert_eq!(row.status, "completed", "{row:?}");
+    let (status, text) = task_state(&w.pool, row.task_id.unwrap()).await;
+    assert!(status == "completed" && text.contains("REPORT"), "{status} {text}");
+    assert_eq!(failed_background(), failed_before, "nothing was failed");
+    w.a.background.shutdown_agents(&w.pool).await;
+    tokio::time::timeout(WAIT, beat).await.expect("the heartbeat task stops with shutdown").unwrap();
+}
+
+/// One task whose write always fails does not starve the others: the pass counts it as one failure and completes the rest.
+#[tokio::test]
+async fn one_failing_task_does_not_starve_recovery() {
+    let _s = SERIAL.lock().await;
+    let w = bare_world(Duration::from_secs(60)).await;
+    let dead = Uuid::new_v4();
+    let mut ids = Vec::new();
+    for name in ["p1", "p2", "p3"] {
+        ids.push(background_run_with(&w, dead, name, RunStatus::Running).await);
+    }
+    let poison = ids[0].1;
+    sqlx::query(&format!(
+        "CREATE FUNCTION refuse_one_task() RETURNS trigger AS $$ BEGIN IF OLD.id = '{poison}' THEN RAISE EXCEPTION 'injected'; END IF; RETURN NEW; END $$ LANGUAGE plpgsql"
+    ))
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    sqlx::query("CREATE TRIGGER refuse_one BEFORE UPDATE ON task FOR EACH ROW EXECUTE FUNCTION refuse_one_task()").execute(&w.pool).await.unwrap();
+    sqlx::query("UPDATE agent_run SET lease_until = now() - interval '1 second' WHERE status = 'running'").execute(&w.pool).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(20), agent_pass(&w.a)).await.expect("the pass finishes");
+    assert_eq!(task_state(&w.pool, poison).await.0, "running", "the failing task stays open for the next pass");
+    for (_, task) in &ids[1..] {
+        assert_eq!(task_state(&w.pool, *task).await.0, "failed", "the rows behind the failing one were still completed");
+    }
+}
+
+/// A database that fails every task write: recovery makes `RECOVERY_MAX_FAILURES` (3) attempts, then skips the rest of recovery and the
+/// sweep for the pass.
+#[tokio::test]
+async fn a_failing_database_stops_recovery_after_a_few_attempts() {
+    let _s = SERIAL.lock().await;
+    let w = bare_world(Duration::from_secs(60)).await;
+    let dead = Uuid::new_v4();
+    sqlx::query("CREATE SEQUENCE task_write_attempts").execute(&w.pool).await.unwrap();
+    // `nextval` is not transactional, so it counts the attempts although each one is rolled back by the exception.
+    sqlx::query("CREATE FUNCTION refuse_task_write() RETURNS trigger AS $$ BEGIN PERFORM nextval('task_write_attempts'); RAISE EXCEPTION 'injected task write failure'; END $$ LANGUAGE plpgsql")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER refuse BEFORE UPDATE ON task FOR EACH ROW EXECUTE FUNCTION refuse_task_write()").execute(&w.pool).await.unwrap();
+    let mut ids = Vec::new();
+    for name in ["r1", "r2", "r3", "r4", "r5"] {
+        ids.push(background_run_with(&w, dead, name, RunStatus::Running).await);
+    }
+    sqlx::query("UPDATE agent_run SET lease_until = now() - interval '1 second' WHERE status = 'running'").execute(&w.pool).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), agent_pass(&w.a)).await.expect("the pass finishes");
+    let attempts: i64 = sqlx::query_scalar("SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM task_write_attempts").fetch_one(&w.pool).await.unwrap();
+    assert_eq!(attempts, 3, "three failed task writes end recovery and the sweep for this pass");
+    for (run, task) in ids {
+        let status: String = sqlx::query_scalar("SELECT status FROM agent_run WHERE id = $1").bind(run).fetch_one(&w.pool).await.unwrap();
+        assert_eq!(status, "failed", "every row was recovered by the one statement");
+        assert_eq!(task_state(&w.pool, task).await.0, "running", "their tasks wait for the next pass's sweep");
+    }
 }
 
 #[tokio::test]

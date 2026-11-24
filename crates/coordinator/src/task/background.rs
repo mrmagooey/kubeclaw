@@ -46,8 +46,14 @@ pub const AGENT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
 const MIN_LEASE: Duration = Duration::from_secs(15);
 /// The pauses between the attempts of a background subagent's completion transaction. Each attempt is one transaction; the sleeps are
 /// outside it. The whole budget is `(backoffs + 1)` attempts of at most `AGENT_ATTEMPT_TIMEOUT` plus the backoffs: 4 x 3 s + 1.75 s =
-/// 13.75 s, const-asserted below the smallest lease (15 s), so a retrying owner is never still holding the row after a recovering process
-/// may have taken it, whatever the retries do.
+/// 13.75 s.
+///
+/// The invariant is NOT "the budget fits inside the lease that remains after the last renewal" (2/3 of the lease, 10 s at the minimum,
+/// which 13.75 s exceeds): the run stays registered until `complete_run` returns, so the heartbeat renews the row during the whole write.
+/// What the assert pins is the fallback: when the database is unwell enough that the beats fail too, the lease runs from the last
+/// successful beat, and a completion that outlasts it is fenced by a recovering process (every write is owner-conditional), never
+/// duplicated. The budget below one full minimum lease keeps that window bounded: a retrying owner is gone within one lease of its
+/// run's end, so recovery is never starved by a completion that retries for ever.
 pub const AGENT_FINISH_BACKOFFS: [Duration; 3] = [Duration::from_millis(250), Duration::from_millis(500), Duration::from_secs(1)];
 const _: () = {
     let mut backoffs = 0;
@@ -111,6 +117,9 @@ pub struct BackgroundJobs {
     /// Test seam: when set, a heartbeat pauses between its registry snapshot and its statement (see `BeatHook`).
     beat_hook: Mutex<Option<Arc<BeatHook>>>,
     stopped: Notify,
+    /// Held by one agent pass (`task::agent::start_pending`) from its stopping check to its last claim. `shutdown_agents` takes it before
+    /// the final release, so a `claim_pending` that was already past the stopping check cannot commit a fresh lease after the release.
+    agent_pass_gate: tokio::sync::Mutex<()>,
     /// The pauses between attempts to store a subagent run's result (production: the supervisor's 1 s, 5 s, 15 s).
     agent_backoffs: Mutex<Vec<Duration>>,
 }
@@ -146,6 +155,8 @@ pub enum RunStopped {
 pub(crate) struct RunStop {
     token: CancellationToken,
     reason: Mutex<Option<RunStopped>>,
+    /// Set once the run's future ended and only its final write remains (see `RunHandle::finishing`).
+    finishing: std::sync::atomic::AtomicBool,
 }
 
 impl RunStop {
@@ -173,6 +184,12 @@ impl Drop for RunHandle {
 }
 
 impl RunHandle {
+    /// The run's future ended; only its final write remains. The handle STAYS registered (the heartbeat keeps renewing the row while the
+    /// write retries); this only tells the heartbeat that a row it no longer finds `running` was finished by this run, not lost.
+    pub(crate) fn finishing(&self) {
+        self.stop.finishing.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Completes when the run must stop: it was fenced or the process is shutting down (the stop handle), or `lease - lease/6` passed since
     /// the later of its claim and the last heartbeat confirmation (the self-stop, L5). Cancel-safe; `execute` selects on it.
     pub(crate) async fn stopped(&mut self) -> RunStopped {
@@ -257,6 +274,7 @@ impl BackgroundJobs {
             heartbeat_gate: tokio::sync::Mutex::new(()),
             beat_hook: Mutex::new(None),
             stopped: Notify::new(),
+            agent_pass_gate: tokio::sync::Mutex::new(()),
             agent_backoffs: Mutex::new(AGENT_FINISH_BACKOFFS.to_vec()),
         }
     }
@@ -339,6 +357,11 @@ impl BackgroundJobs {
         *self.beat_hook.lock().unwrap() = hook;
     }
 
+    /// Serializes the agent passes of this process and lets `shutdown_agents` wait for the one in flight (see `agent_pass_gate`).
+    pub(crate) async fn agent_pass_gate(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.agent_pass_gate.lock().await
+    }
+
     /// True once `shutdown_agents` started: no run is claimed or registered after it.
     pub fn is_stopping(&self) -> bool {
         self.stopping.load(std::sync::atomic::Ordering::SeqCst)
@@ -348,7 +371,7 @@ impl BackgroundJobs {
     /// its lease. Dropping the returned handle removes it. `None` once the process is stopping: the check is made under the registry lock,
     /// and `shutdown_agents` sets `stopping` before it reads the registry, so a run is either refused or seen (and cancelled) by it.
     pub(crate) fn register_run(&self, run_id: Uuid, claimed: MonoInstant) -> Option<RunHandle> {
-        let stop = Arc::new(RunStop { token: CancellationToken::new(), reason: Mutex::new(None) });
+        let stop = Arc::new(RunStop { token: CancellationToken::new(), reason: Mutex::new(None), finishing: std::sync::atomic::AtomicBool::new(false) });
         {
             let mut registry = self.run_stops.lock().unwrap();
             if self.is_stopping() {
@@ -401,7 +424,7 @@ impl BackgroundJobs {
             newer
         });
         for (id, stop) in before {
-            if !renewed.contains(&id) {
+            if !renewed.contains(&id) && !stop.finishing.load(std::sync::atomic::Ordering::SeqCst) {
                 tracing::warn!(run = %id, "a background subagent run is no longer owned by this process (recovered elsewhere): stopping it");
                 stop.cancel(RunStopped::Fenced);
             }
@@ -423,6 +446,16 @@ impl BackgroundJobs {
         if tokio::time::timeout(SHUTDOWN_RUN_WAIT, self.wait_agents_idle()).await.is_err() {
             tracing::warn!("background subagent runs were still in flight after the shutdown wait; releasing their leases anyway");
         }
+        // An agent pass already past its stopping check may still be inside `claim_pending`; a row it commits after the release below would
+        // keep a fresh lease until it lapses. Passes check `stopping` under this gate, so once it is taken here no pass is mid-claim and
+        // none will start one. Bounded: a pass stuck on a sick database must not hold the shutdown; then the (documented) residue is one lease.
+        let _pass = match tokio::time::timeout(SHUTDOWN_RUN_WAIT, self.agent_pass_gate.lock()).await {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                tracing::warn!("an agent pass was still running after the shutdown wait; a row it claims now keeps its lease until it lapses");
+                None
+            }
+        };
         match kubeclaw_store::agent_run::release_leases(pool, self.instance_id).await {
             Ok(n) => tracing::info!(released = n, instance = %self.instance_id, "agent run leases released"),
             Err(error) => tracing::warn!(?error, "releasing the agent run leases failed; they lapse on their own"),

@@ -220,6 +220,8 @@ fn a_background_run_is_recovered_after_a_coordinator_restart() -> Result<()> {
         Ok((run("status")? == "running" && run("owner_instance IS NOT NULL AND lease_until IS NOT NULL")? == "t").then_some(()))
     })?;
     let old_owner = run("owner_instance::text")?;
+    // The 15 s e2e lease is in effect (the default is 60 s): a renewal sets `lease_until` to at most now + 15 s.
+    assert_eq!(run("lease_until < now() + interval '16 seconds'")?, "t", "the e2e profile's 15 s agent run lease is not in effect");
     // A graceful `Recreate` rollout releases the lease (lease_until = now), so the new Pod recovers the row on its first agent pass;
     // after a crash it would take up to one lease (15 s in this profile).
     restart_deployment_and_wait_stable("coordinator", "app=coordinator")?;

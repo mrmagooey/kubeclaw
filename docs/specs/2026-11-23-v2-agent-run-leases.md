@@ -66,7 +66,9 @@ YAGNI; cycle 6 (persisted transcripts, resume) follows and builds on this.
 
 ## 6. Round notes
 
-Implementation note (Task 4): L6's "then `complete_task`" is skipped when the task has already ended or is past its deadline (the finish then wrote the stopped status); a past-deadline task is left to the deadline sweeper, at most one tick later (risk 318).
+Implementation note (Task 4): L6's "then `complete_task`" is skipped when the task has already ended or is past its deadline (the finish then wrote the stopped status); a past-deadline task is left to the deadline sweeper (`timeout_overdue`), at most one tick later, and the result is discarded; the finish and the skipped `complete_task` are one transaction, so there is no crash gap between them, and the state-keyed sweep after one lease is only the backstop (risk 318).
+
+Final review: a background run stays registered (so its row stays renewed) until `complete_run` returns, not only until its loop ends; a fencing cancel during the final write is harmless because every write is owner-conditional. Graceful shutdown waits for the agent pass in flight before its release, so no claim commits after it. Recovery and its sweep stop for the pass after three timeouts or database errors (one failing row does not starve the rows behind it).
 
 Verification (r4 → r5): the task-derived rule also requires `deadline_at > now()`. Plan notes: add `complete_task_in_tx` (the pool versions become wrappers; the timeout branch returns a flag instead of committing); all three background `complete_with_retry` paths use the transaction form, one transaction per attempt with the sleep outside; lock order task → agent_run; recovery completes tasks only after its row update commits, never nested; backoff total < lease.
 Round 3 (r3 → r4): foreground rows (`task_id IS NULL`) excluded from the task-derived rule; background finish + complete_task in one transaction with the task locked `FOR UPDATE` first (closes the cancel race and the finish/complete window); sweep grace = one lease.

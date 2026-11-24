@@ -312,6 +312,10 @@ pub async fn finish<'e>(
 /// protecting. `owner = None` is for POST-END callers only (delivery, the capability launcher after `finish`): with `None` a `running` row
 /// is NEVER written (the owner comparison is against NULL), only an ended one. A `pending` row is never written (it has not started).
 /// Returns whether a row moved.
+///
+/// `Some(owner)` has no production caller today (delivery and the launcher write after the end and pass `None`). The branch is kept on
+/// purpose: it is the fenced form the spec's L5 prescribes for any write to a still-`running` row, the store tests assert it, and a
+/// future caller that writes before `finish` must pass its owner so a recovered or foreign owner is a no-op.
 pub async fn set_result_preview(pool: &PgPool, id: Uuid, owner: Option<Uuid>, text: &str) -> anyhow::Result<bool> {
     let preview: String = text.chars().take(RESULT_PREVIEW_CHARS).filter(|c| *c != '\0').collect();
     Ok(sqlx::query(
@@ -422,6 +426,9 @@ pub struct EndedRunOpenTask {
 
 /// L6 sweep: `background` rows with an ended status whose task is still `running` and whose `ended_at` is older than `grace` (one lease,
 /// so an owner still retrying its task completion is never pre-empted). Oldest first, at most `limit`.
+// No index of its own: the planner drives this from `task_running_deadline_idx` / `task_principal_running_idx` (the few `running` tasks),
+// then `agent_run_task_idx` per task, and sorts the handful that match. An index on `ended_at` would invite the opposite plan, walking
+// the oldest ended rows (mostly with completed tasks) first, so it is deliberately absent (checked with EXPLAIN, migration 0076 untouched).
 pub async fn ended_runs_with_running_task(pool: &PgPool, grace: Duration, limit: i64) -> anyhow::Result<Vec<EndedRunOpenTask>> {
     Ok(sqlx::query_as(
         "SELECT r.id AS run_id, r.task_id AS task_id, r.profile AS profile, r.status AS status, \
