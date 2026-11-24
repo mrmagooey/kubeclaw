@@ -420,6 +420,28 @@ async fn runs_cannot_start_runs() {
     assert_eq!(status, 200, "{v}");
 }
 
+/// Nested subagent runs (docs/specs/2026-11-24-v2-nested-agent-runs.md N8): the gateway refusal is unchanged. A nested child's inner calls
+/// mint a token with the CHILD's run id (and a deeper delegation depth); it is refused exactly like a top-level run's.
+#[tokio::test]
+async fn a_nested_childs_token_cannot_start_runs_either() {
+    let w = world(Opts { llm: vec![text_turn("OK")], ..Opts::default() }).await;
+    for depth in [1u8, 2] {
+        let mut claims = w.claims(VIA);
+        claims.depth = depth;
+        claims.agent_run = Some(Uuid::new_v4().to_string());
+        let (status, v) = w.post(&w.token(&claims), &go()).await;
+        assert_eq!((status, message(&v).as_str()), (403, NESTED), "depth {depth}: {v}");
+        assert_eq!(v["error"]["type"], "permission_error");
+    }
+    let rows: Vec<(String, Option<Uuid>)> =
+        sqlx::query_as("SELECT verdict, agent_run_id FROM authz_audit WHERE principal = $1 AND resource = 'agent-runs'").bind(w.principal.0).fetch_all(&w.pool).await.unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().all(|r| r.0 == "deny" && r.1.is_some()), "{rows:?}");
+    w.assert_nothing_spent(w.runs().await);
+    let (status, v) = w.post(&w.token(&w.claims(VIA)), &go()).await;
+    assert_eq!(status, 200, "twin without agent_run: {v}");
+}
+
 #[tokio::test]
 async fn short_window_is_refused() {
     let w = world(Opts { llm: vec![text_turn("OK")], ..Opts::default() }).await;

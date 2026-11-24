@@ -59,9 +59,10 @@ pub enum TurnKind {
     TaskResult,
     /// The inner loop of a subagent run (docs/specs/2026-11-21-v2-subagents.md, P1). Never the kind of a turn: a run's calls pass
     /// through admission with a context of this kind, hooks report `agent_run`, and the run id rides along for audit lineage
-    /// (`TurnContext::agent_run`). `user_present` (docs/specs/2026-11-24-v2-agent-run-approvals.md P3) is true only for a foreground
-    /// run whose parent is an `Inbound` turn that no capability started: only then may an approval wait for a user. Background runs,
-    /// capability-started runs and runs under a scheduled or task-result parent have none, and a context of this kind that reaches the
+    /// (`TurnContext::agent_run`). `user_present` (docs/specs/2026-11-24-v2-agent-run-approvals.md P3, N7) is true only for a foreground
+    /// run under a root `Inbound` turn that no capability started, directly or through a chain of foreground parents (a child carries
+    /// its parent's flag): only then may an approval wait for a user. Background runs (and their children), capability-started runs and
+    /// runs under a scheduled or task-result root have none, and a context of this kind that reaches the
     /// gate without a `RunGate` (a main turn driven with this kind) is refused (`NoUser`) as before.
     ///
     /// `depth` is the run's OWN `agent_run.run_depth` (a top-level run is 0) and `nest` whether the run is offered `kubeclaw/run_agent`

@@ -23,7 +23,7 @@ use kubeclaw_coordinator::llm::{CompletionRequest, CompletionStream, FakeLlm, Ll
 use kubeclaw_coordinator::task::agent_pass;
 use kubeclaw_coordinator::task::background::{run_heartbeat, BackgroundJobs};
 use kubeclaw_coordinator::turn::agent::launcher::{AgentLauncher, AgentRunOutcome, AgentRunRequest, TurnAgentLauncher};
-use kubeclaw_coordinator::turn::agent::{self, NESTING_TOO_DEEP, SYSTEM_PREFIX, TURN_LIMIT_REACHED};
+use kubeclaw_coordinator::turn::agent::{self, NESTING_TOO_DEEP, RESUME_ORPHAN_TEXT, SYSTEM_PREFIX, TURN_LIMIT_REACHED};
 use kubeclaw_coordinator::turn::control::{Admission, AgentRunLimits, Entered, Owner, SlotKey, TurnControl};
 use kubeclaw_coordinator::turn::tools::{visible_tool_list, ToolSource, VisibleTool};
 use kubeclaw_coordinator::turn::{run_turn, TurnContext, TurnDeps, TurnKind};
@@ -62,6 +62,10 @@ impl Router {
     }
     fn run(self, task: &str, turns: Vec<Vec<StreamEvent>>) -> Self {
         self.runs.lock().unwrap().insert(task.to_string(), turns.into_iter().map(Script::Events).collect());
+        self
+    }
+    fn run_scripts(self, task: &str, scripts: Vec<Script>) -> Self {
+        self.runs.lock().unwrap().insert(task.to_string(), scripts.into());
         self
     }
     fn run_script(self, task: &str, script: Script) -> Self {
@@ -145,13 +149,15 @@ struct Opt {
     limits: AgentRunLimits,
     concurrency: Option<usize>,
     lease: Duration,
+    /// `KUBECLAW_AGENT_RUN_MAX_RESUMES` of the instance: 0 fails a recovered background run, more requeues it.
+    resumes: i32,
     /// A guard whose `on_tool_call` answers `ask` for calls with these tool_use_ids.
     guard_ask_for: Option<&'static [&'static str]>,
 }
 
 impl Default for Opt {
     fn default() -> Self {
-        Opt { limits: AgentRunLimits::default(), concurrency: None, lease: Duration::from_secs(60), guard_ask_for: None }
+        Opt { limits: AgentRunLimits::default(), concurrency: None, lease: Duration::from_secs(60), resumes: 0, guard_ask_for: None }
     }
 }
 
@@ -178,8 +184,8 @@ fn controls(opt: &Opt) -> Arc<TurnControl> {
     Arc::new(c)
 }
 
-fn background(lease: Duration) -> Arc<BackgroundJobs> {
-    Arc::new(BackgroundJobs::new(BackgroundConfig { poll_interval: POLL, agent_run_lease: lease, agent_run_max_resumes: 0, ..Default::default() }))
+fn background(lease: Duration, resumes: i32) -> Arc<BackgroundJobs> {
+    Arc::new(BackgroundJobs::new(BackgroundConfig { poll_interval: POLL, agent_run_lease: lease, agent_run_max_resumes: resumes, ..Default::default() }))
 }
 
 /// alice on `chan-1` with `run_agent`, `start_agent`, the registry tools `reg_gated` (requires approval) and `plain`, and an admin API.
@@ -215,7 +221,7 @@ async fn world(router: Router, opt: Opt) -> W {
     d.jobs = jobs.clone();
     let turns = controls(&opt);
     d.turn_control = turns.clone();
-    d.background = background(opt.lease);
+    d.background = background(opt.lease, opt.resumes);
     let addr = common::spawn_admin_server_tuned(pool.clone(), turns, |s| s).await;
     let token = common::http_login(addr, "alice", PASSWORD).await;
     let admin_token = common::http_login(addr, "root", PASSWORD).await;
@@ -227,7 +233,7 @@ fn instance(w: &W, opt: &Opt) -> Arc<TurnDeps> {
     let mut d = rich_deps(w.pool.clone(), w.router.clone(), w.cap.clone(), w.sink.clone());
     d.jobs = w.jobs.clone();
     d.turn_control = controls(opt);
-    d.background = background(opt.lease);
+    d.background = background(opt.lease, opt.resumes);
     Arc::new(d)
 }
 
@@ -787,4 +793,138 @@ async fn a_long_child_keeps_a_background_parents_lease() {
     assert_eq!(row_of(&w.pool, "child").await.status, "completed");
     w.deps.background.shutdown_agents(&w.pool).await;
     tokio::time::timeout(WAIT, beat).await.expect("the heartbeat task stops with shutdown").unwrap();
+}
+
+// ------------------------------------------------------------------------------------------------ review fixes
+
+/// The stored transcript rows of run `id`: `(seq, role, content)`.
+async fn transcript(pool: &PgPool, id: Uuid) -> Vec<(i32, String, Value)> {
+    sqlx::query_as("SELECT seq, role, content FROM agent_run_message WHERE run_id = $1 ORDER BY seq").bind(id).fetch_all(pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_background_parent_crash_with_a_child_in_flight_closes_the_call_on_resume() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let router = Router::new(vec![calls(&[start_call("c1", "nester", "BP")]), text_turn("started")])
+        .run("BP", vec![calls(&[run_call("n1", "child", "C")])])
+        .run_script("C", Script::Gated(gate.clone(), "C-report".into()));
+    let w = world(router, Opt::default()).await;
+    add_profile(&w, "nester", &[RUN]).await;
+    add_profile(&w, "child", &["*"]).await;
+    go(&w).await;
+    tokio::time::timeout(WAIT, agent_pass(&w.deps)).await.unwrap();
+    w.router.wait_run_request("C").await;
+    let bp = row_of(&w.pool, "nester").await;
+    assert_eq!(row_of(&w.pool, "child").await.status, "running", "the child is in flight");
+    eventually("the parent's assistant row was stored", || async { transcript(&w.pool, bp.id).await.len() == 1 }).await;
+
+    // The crash: the process stops renewing, its runs cannot stop themselves, and every lease lapses. Its scripted turns are used up, so
+    // the resumed parent gets its second turn from the peer's model.
+    w.deps.background.pause_heartbeat(true);
+    w.deps.background.disable_self_stop(true);
+    sqlx::query("UPDATE agent_run SET lease_until = now() - interval '1 second' WHERE status = 'running'").execute(&w.pool).await.unwrap();
+    w.router.runs.lock().unwrap().insert("BP".to_string(), VecDeque::from([Script::Events(text_turn("BP-done"))]));
+    let peer = instance(&w, &Opt { resumes: 2, ..Default::default() });
+    tokio::time::timeout(WAIT, agent_pass(&peer)).await.unwrap();
+    idle(&peer).await;
+
+    let req = w.router.run_requests().into_iter().rev().find(|r| first_message(r) == "BP").unwrap();
+    let block = common::result_block(&req, "n1");
+    assert_eq!(block["content"], RESUME_ORPHAN_TEXT, "the in-flight run_agent call is closed with the restart text: {block}");
+    assert_eq!(block["is_error"], true);
+    let (bp, c) = (row_of(&w.pool, "nester").await, row_of(&w.pool, "child").await);
+    assert_eq!((bp.status.as_str(), c.parent_run_id), ("completed", Some(bp.id)));
+    assert!(c.status == "failed" || c.status == "cancelled", "the orphaned child row is closed, never left running: {}", c.status);
+    assert_eq!(rows(&w.pool).await.len(), 2, "the resume started no second child");
+}
+
+#[tokio::test]
+async fn a_child_leaves_the_background_parents_stored_transcript_with_its_result_only() {
+    let router = Router::new(vec![calls(&[start_call("c1", "nester", "BP")]), text_turn("started")])
+        .run_scripts("BP", vec![Script::Events(calls(&[run_call("n1", "child", "C")])), Script::Gated(Arc::new(tokio::sync::Notify::new()), "never".into())])
+        .run("C", vec![tool_call("inner1", "plain", json!({})), text_turn("C-report")]);
+    let w = world(router, Opt::default()).await;
+    add_profile(&w, "nester", &[RUN, "plain"]).await;
+    add_profile(&w, "child", &["*"]).await;
+    go(&w).await;
+    tokio::time::timeout(WAIT, agent_pass(&w.deps)).await.unwrap();
+    let bp = row_of(&w.pool, "nester").await;
+    eventually("the parent stored the call and its result", || async { transcript(&w.pool, bp.id).await.len() == 2 }).await;
+    let c = row_of(&w.pool, "child").await;
+    assert_eq!(c.status, "completed");
+    let rows = transcript(&w.pool, bp.id).await;
+    assert_eq!(rows.iter().map(|r| (r.0, r.1.as_str())).collect::<Vec<_>>(), [(1, "assistant"), (2, "tool")], "{rows:?}");
+    assert_eq!(rows[1].2[0]["tool_use_id"], "n1");
+    assert_eq!(rows[1].2[0]["content"], format!("{}\nC-report", header(c.id, "child", "completed", 2, 1)), "the parent's row for the call is the child's result");
+    let all = serde_json::to_string(&rows).unwrap();
+    assert!(!all.contains("inner1"), "no inner row of the child reached the parent's transcript: {all}");
+    assert!(transcript(&w.pool, c.id).await.is_empty(), "a foreground child stores no transcript of its own");
+    let total: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_run_message").fetch_one(&w.pool).await.unwrap();
+    assert_eq!(total, 2, "the table holds the parent's two rows and nothing else");
+}
+
+#[tokio::test]
+async fn a_real_parallel_segment_of_two_run_agent_calls_and_a_sibling_completes() {
+    let (g1, g2) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+    let router = Router::new(vec![calls(&[run_call("c1", "nester", "P")]), text_turn("root done")])
+        .run("P", vec![calls(&[run_call("n1", "child", "C1"), run_call("n2", "child", "C2"), ("n3", "plain", json!({}))]), text_turn("P-done")])
+        .run_script("C1", Script::Gated(g1.clone(), "one".into()))
+        .run_script("C2", Script::Gated(g2.clone(), "two".into()));
+    let w = world(router, Opt { concurrency: Some(4), ..Default::default() }).await;
+    sqlx::query("UPDATE tool_manifest SET parallel_safe = true WHERE name = 'plain'").execute(&w.pool).await.unwrap();
+    add_profile(&w, "nester", &[RUN, "plain"]).await;
+    add_profile(&w, "child", &["*"]).await;
+    let r = spawn_turn(&w, TurnKind::Inbound, "conv-1").await;
+    // Both children are inside their model calls at once: the two calls really run concurrently, neither waiting for the other.
+    w.router.wait_run_request("C1").await;
+    w.router.wait_run_request("C2").await;
+    assert_eq!(row_of(&w.pool, "nester").await.status, "running");
+    g2.notify_one();
+    g1.notify_one();
+    finish(r, Duration::from_secs(20)).await;
+    assert!(run_saw(&w, "P", "n1").contains("one") && run_saw(&w, "P", "n2").contains("two"));
+    assert_eq!(run_saw(&w, "P", "n3"), "plain-out", "the sibling tool ran in the same batch");
+    assert_eq!(w.jobs.received().iter().filter(|(t, ..)| t == "plain").count(), 1);
+    let all = rows(&w.pool).await;
+    assert_eq!(all.len(), 3);
+    assert!(all.iter().all(|r| r.status == "completed"), "{all:?}");
+}
+
+#[tokio::test]
+async fn a_capability_started_context_is_never_offered_run_agent_at_admission() {
+    let w = world(Router::new(vec![]).run("t", vec![text_turn("done")]), Opt::default()).await;
+    add_profile(&w, "nester", &[RUN, "plain"]).await;
+    // The model path under a context a capability started (`started_via`): admission recomputes `nest` from it.
+    let mut ctx = common::turn_ctx(&w.pool, w.alice, CHAN, "thread-1").await;
+    let _live = w.deps.live_turns.register(&ctx.turn_id.0, ctx.principal, 0, 4).unwrap();
+    let v = visible(&w, &ctx).await;
+    let tool = v.iter().find(|t| t.name == RUN).expect("run_agent is offered to the turn");
+    let args = json!({"profile": "nester", "task": "t"});
+    let twin = agent::admit(&w.deps, &ctx, &v, tool, "toolu_twin", &args).await.unwrap().expect("ordinary turn");
+    assert!(agent::abandon(&w.pool, twin.run_id, twin.owner).await);
+    assert_eq!(row_of(&w.pool, "nester").await.effective, json!([RUN, "plain"]), "twin: an ordinary turn's run is offered run_agent");
+    sqlx::query("DELETE FROM agent_run").execute(&w.pool).await.unwrap();
+
+    ctx.started_via = Some("capability:echo".into());
+    let adm = agent::admit(&w.deps, &ctx, &v, tool, "toolu_cap", &args).await.unwrap().expect("admitted");
+    assert!(agent::abandon(&w.pool, adm.run_id, adm.owner).await);
+    assert_eq!(row_of(&w.pool, "nester").await.effective, json!(["plain"]), "a capability-started context's run never names run_agent");
+}
+
+#[tokio::test]
+async fn a_user_present_child_gets_no_gated_tool_its_parent_run_lacked() {
+    let router = Router::new(vec![calls(&[run_call("c1", "nester", "P")]), text_turn("root done")])
+        .run("P", vec![calls(&[run_call("n1", "child", "C")]), text_turn("P-done")])
+        .run("C", vec![tool_call("r1", "reg_gated", json!({})), text_turn("C-report")]);
+    let w = world(router, Opt::default()).await;
+    // A user is present (an Inbound turn), the parent selects `plain` only, and the child's `*` would select `reg_gated` if it were offered.
+    add_profile(&w, "nester", &[RUN, "plain"]).await;
+    add_profile(&w, "child", &["*"]).await;
+    go(&w).await;
+    assert!(!run_tools(&w, "P").contains(&"reg_gated".to_string()));
+    assert_eq!(run_tools(&w, "C"), ["plain"], "the child never gets what its parent run lacked, user or not");
+    assert_eq!(row_of(&w.pool, "child").await.effective, json!(["plain"]));
+    assert_ne!(run_saw(&w, "C", "r1"), "reg_gated-out", "the call to the unoffered gated tool did not run");
+    assert_eq!(w.jobs.received().iter().filter(|(t, ..)| t == "reg_gated").count(), 0);
+    assert!(w.sink.requests.lock().unwrap().is_empty(), "no approval was asked for it");
 }

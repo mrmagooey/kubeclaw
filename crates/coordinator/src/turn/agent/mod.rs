@@ -642,7 +642,7 @@ async fn admit_core(
         TurnKind::AgentRun { depth, .. } => depth.saturating_add(1),
         _ => 0,
     };
-    if u32::try_from(run_depth).map_or(true, |d| d > limits.max_run_depth) {
+    if u32::try_from(run_depth).ok().is_none_or(|d| d > limits.max_run_depth) {
         return Ok(Err(refusal(metrics::RefusalKind::Policy, NESTING_TOO_DEEP, failure::FailureCode::NotPermitted).into()));
     }
     // D1: a `start_agent` from a turn deeper than the limit is refused BEFORE anything is consumed (a refused chain spends no slot
@@ -723,7 +723,9 @@ async fn admit_core(
     // capability starts (`via`). The user rule is `user_present`, the same one the inner context uses (`inner_context`).
     let approval_reachable = via.is_none() && user_present(ctx);
     // N3: the child may itself nest only when its own depth is below the maximum (so never at the default maximum of 1).
-    let nest = via.is_none() && ctx.started_via.is_none() && nests(&profile.tools, true, run_depth, limits.max_run_depth);
+    // Model-started: neither this run (`via`, the capability path) nor the turn it belongs to (`ctx.started_via`) was started by a capability.
+    // The two differ (a capability's run has `via` under an ordinary turn context; a capability-started turn's own calls have `ctx.started_via`), so both stay.
+    let nest = nests(&profile.tools, via.is_none() && ctx.started_via.is_none(), run_depth, limits.max_run_depth);
     let effective = effective_tools(visible, deps.jobs.as_ref(), &profile, EffectiveRules { approval_reachable, nest });
     let run_id = Uuid::new_v4();
     let deadline = (mode == AgentToolMode::Background).then(|| {
@@ -844,10 +846,16 @@ pub(crate) async fn settle_foreground(deps: &TurnDeps, adm: &mut AgentAdmission,
     }
 }
 
+/// N5: a nested run never outlives the run that called it: the earlier of its own deadline and the parent run's (`None` for a run
+/// started by a turn, which has only its own).
+pub(super) fn child_deadline(own: tokio::time::Instant, parent: Option<tokio::time::Instant>) -> tokio::time::Instant {
+    parent.map_or(own, |p| own.min(p))
+}
+
 /// 4.4: dispatch of an admitted FOREGROUND call: the run loop inside the parent's call future, then the framed report as the result.
 /// The row is finished here from the outcome and the guard disarmed; a drop before that (parent cancel, deadline, a failed sibling)
-/// leaves the guard armed and it closes the row `cancelled`. `run` is bounded by the profile's `timeout_seconds`; the parent's own
-/// turn deadline and cancellation drop this future.
+/// leaves the guard armed and it closes the row `cancelled`. `run` is bounded by the earlier of the profile's `timeout_seconds` and
+/// the calling run's own deadline (`child_deadline`, N5); the parent's own turn deadline and cancellation drop this future.
 pub(super) async fn dispatch_foreground(
     env: super::CallEnv<'_>,
     tool: &VisibleTool,
@@ -865,7 +873,7 @@ pub(super) async fn dispatch_foreground(
     let timeout = adm.profile.timeout_seconds.clamp(1, 600) as u64;
     // N5: a nested run never outlives the run that called it.
     let own = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout);
-    let deadline = env.run_deadline.map_or(own, |parent| own.min(parent));
+    let deadline = child_deadline(own, env.run_deadline);
     // D6: the counters are the guard's, so a drop of this future still finishes the row with what the run spent.
     debug_assert!(adm.guard.is_some(), "a foreground admission always carries its row guard");
     let counts = adm.guard.as_ref().map(RunRowGuard::counts).unwrap_or_default();
@@ -1246,5 +1254,25 @@ mod tests {
             assert!(parse_args(bg, &json!({"profile": "p", "task": "t", "deadline_seconds": bad})).is_err(), "{bad}");
         }
         assert_eq!(parse_args(bg, &json!({"profile": "p", "task": "t"})).unwrap().deadline_seconds, None);
+    }
+
+    #[test]
+    fn child_deadline_is_the_earlier_of_its_own_and_the_parents() {
+        use std::time::Duration;
+        let now = tokio::time::Instant::now();
+        let own = now + Duration::from_secs(300);
+        assert_eq!(child_deadline(own, Some(now + Duration::from_secs(1))), now + Duration::from_secs(1), "a parent that ends earlier bounds the child");
+        assert_eq!(child_deadline(own, Some(now + Duration::from_secs(900))), own, "a parent that ends later leaves the child's own");
+        assert_eq!(child_deadline(own, None), own, "a run started by a turn has only its own");
+    }
+
+    #[test]
+    fn nests_needs_the_name_a_model_start_and_room() {
+        let tools = |t: &[&str]| t.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(nests(&tools(&[RUN_AGENT_TOOL]), true, 0, 1), "twin of every refusal below");
+        assert!(!nests(&tools(&[RUN_AGENT_TOOL]), false, 0, 1), "a capability-started run never nests, whatever its profile names");
+        assert!(!nests(&tools(&["*"]), true, 0, 1), "`*` selects no built-in");
+        assert!(!nests(&tools(&[RUN_AGENT_TOOL]), true, 1, 1), "at the maximum depth");
+        assert!(!nests(&tools(&[RUN_AGENT_TOOL]), true, 0, 0), "a maximum of 0 disables nesting");
     }
 }
