@@ -825,11 +825,7 @@ async fn approval_gate(
     let mut metric = RunApprovalMetric::new(run);
     let canon = approval::canonical_args(arguments);
     // Spec 4.2: a statically gated tool keeps one decision per tool; an ask-only call is decided per exact arguments.
-    let key = if statically_gated {
-        approval::ApprovalKey::Tool(name.to_string())
-    } else {
-        approval::ApprovalKey::Call { tool: name.to_string(), canonical_args: canon.clone() }
-    };
+    let key = approval::ApprovalKey::live(statically_gated, name, &canon);
     // Refusals before a row exists carry a text-path audit row; their `via` is the channel's.
     let via = approval::Surface::Channel.via(&ctx.channel_instance);
     let audit = |reason: &'static str| {
@@ -894,6 +890,18 @@ async fn approval_gate(
     }
     if canon.len() > deps.turn_control.approval_max_args_bytes() {
         return refuse(Refusal::ArgsTooLarge).await;
+    }
+    // P10, P16: an approved parked call is let through only if everything the approval was bound to is unchanged: the tool, the digest of
+    // the arguments as they are NOW (after the current guards), the reasons it needs approval and the guard that rewrote it. Anything
+    // else falls through to the disposition (a new park, counted against the cap) as a call that was never approved.
+    if let Some(pre) = run.and_then(|g| g.pre_approval) {
+        let asked_now: Vec<(&str, Option<&str>)> = asked_by.iter().map(|a| (a.capability.as_str(), a.reason.as_deref())).collect();
+        let reasons_now = approval::approval_reasons(source, profile_requires_approval, &asked_now);
+        if pre.matches(name, &approval::arguments_sha256(&canon), &reasons_now, rewritten_by) {
+            metric.disarm(); // the decision was counted when it was made
+            tracing::info!(turn_id = %ctx.turn_id.0, tool = %name, reason = "approved", "parked tool approval consumed");
+            return GateOutcome::Proceed;
+        }
     }
     if disposition == Disposition::Refuse {
         return refuse(refusal).await;
@@ -1322,14 +1330,20 @@ enum GateOutcome {
     Parked,
 }
 
-/// The pre-approval a resumed background run brings to the gate (P16: `(tool, arguments_sha256, reasons, rewritten_by)`). Always `None`
-/// until Task 4; it is the parameter's shape only.
-#[allow(dead_code)]
+/// The pre-approval a resumed background run brings to the gate (P10, P16): the `(tool, arguments_sha256, reasons, rewritten_by)` of the
+/// request its owner approved. The gate consumes it ONLY when the call, recomputed against current state, equals all four.
+#[derive(Debug, Clone)]
 pub(crate) struct PreApproval {
     pub tool: String,
     pub arguments_sha256: String,
     pub reasons: serde_json::Value,
     pub rewritten_by: Option<String>,
+}
+
+impl PreApproval {
+    fn matches(&self, tool: &str, arguments_sha256: &str, reasons: &serde_json::Value, rewritten_by: Option<&str>) -> bool {
+        self.tool == tool && self.arguments_sha256 == arguments_sha256 && &self.reasons == reasons && self.rewritten_by.as_deref() == rewritten_by
+    }
 }
 
 /// What a run's calls give the approval gate beyond the context: the disposition, the run's deadline (the gate waits no longer than it,
@@ -1343,7 +1357,7 @@ struct RunGate<'a> {
     mode: &'static str,
     /// What `Disposition::Refuse` says; `NoUser` unless a background run may not park.
     refusal: approval::Refusal,
-    #[allow(dead_code)]
+    /// P16: set only by the resume step of an approved parked call.
     pre_approval: Option<&'a PreApproval>,
 }
 

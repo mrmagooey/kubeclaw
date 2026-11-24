@@ -409,10 +409,16 @@ pub async fn set_task_text(pool: &PgPool, id: Uuid, owner: Uuid, execution: i32,
 /// that committed first made the run `pending`, which the first statement ends too; one that comes later finds the request cancelled.
 /// A deadlock or serialization failure is retried once.
 pub async fn finish_pending_of_ended_tasks(pool: &PgPool) -> anyhow::Result<Vec<RunRow>> {
+    Ok(finish_pending_of_ended_tasks_detailed(pool).await?.0)
+}
+
+/// [`finish_pending_of_ended_tasks`], also returning the ids of the parked requests it cancelled (P9), so the caller can announce and
+/// count each one.
+pub async fn finish_pending_of_ended_tasks_detailed(pool: &PgPool) -> anyhow::Result<(Vec<RunRow>, Vec<Uuid>)> {
     crate::approval_request::retry_once(|| finish_pending_once(pool)).await
 }
 
-async fn finish_pending_once(pool: &PgPool) -> anyhow::Result<Vec<RunRow>> {
+async fn finish_pending_once(pool: &PgPool) -> anyhow::Result<(Vec<RunRow>, Vec<Uuid>)> {
     let returning = prefixed("r");
     let mut tx = pool.begin().await?;
     let rows: Vec<RunRow> = sqlx::query_as(&format!(
@@ -431,18 +437,19 @@ async fn finish_pending_once(pool: &PgPool) -> anyhow::Result<Vec<RunRow>> {
     ))
     .fetch_all(&mut *tx)
     .await?;
+    let mut cancelled: Vec<Uuid> = Vec::new();
     if !rows.is_empty() {
         let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
-        sqlx::query(
+        cancelled = sqlx::query_scalar(
             "UPDATE approval_request SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now() \
-             WHERE parked AND state = 'pending' AND agent_run_id = ANY($1)",
+             WHERE parked AND state = 'pending' AND agent_run_id = ANY($1) RETURNING id",
         )
         .bind(&ids)
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
     }
     tx.commit().await?;
-    Ok(rows)
+    Ok((rows, cancelled))
 }
 
 /// L5: one statement renews the lease of every `running` row `owner` holds that is LIVE in the caller's process and returns their ids:
@@ -906,4 +913,9 @@ pub async fn consume_parked_call(conn: &mut PgConnection, run: Uuid, owner: Uuid
     .await?
     .rows_affected()
         == 1)
+}
+
+/// The run's stored `parked_call` (P16), if any: what a resume of an approved or refused parked call acts on.
+pub async fn parked_call_of(pool: &PgPool, run: Uuid) -> anyhow::Result<Option<Value>> {
+    Ok(sqlx::query_scalar("SELECT parked_call FROM agent_run WHERE id = $1").bind(run).fetch_optional(pool).await?.flatten())
 }

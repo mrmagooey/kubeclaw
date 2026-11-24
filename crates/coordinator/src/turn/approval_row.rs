@@ -18,6 +18,28 @@ use tokio::sync::oneshot;
 use super::approval::{ApprovalEvent, ApprovalState, ApprovalView, Recorded, Resolution};
 use super::control::TurnControl;
 
+/// P8, P9, P13: announces a parked request that just left `pending` (decided through the API, expired, or cancelled with its task or as
+/// an orphan): reads the stored row (the source of truth, with the run's label from the join), emits SSE `Resolved`, and counts the
+/// run approval as `outcome` (`approved`, `denied`, `expired`, `cancelled`). Best effort: a failed read is logged and the stream recovers
+/// on the next snapshot. Returns the view for a caller that answers with it.
+pub async fn announce_parked_resolution(pool: &PgPool, turns: &TurnControl, id: uuid::Uuid, outcome: &'static str) -> Option<ApprovalView> {
+    let row = match approval_request::get(pool, id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return None,
+        Err(error) => {
+            tracing::warn!(?error, approval = %id, "reading a resolved parked request to announce it failed");
+            return None;
+        }
+    };
+    let view = ApprovalView::from(&row);
+    if let Some(label) = &view.agent_run {
+        let mode: &'static str = if label.mode == "foreground" { "foreground" } else { "background" };
+        super::agent::run_metrics::record_approval(&label.profile, mode, outcome);
+    }
+    turns.approvals().emit(ApprovalEvent::Resolved(view.clone()));
+    Some(view)
+}
+
 /// How long a resolved row is kept (spec section 3).
 pub const APPROVAL_RETENTION_DAYS: u64 = 30;
 const APPROVAL_PRUNE_INTERVAL: Duration = Duration::from_secs(3600);

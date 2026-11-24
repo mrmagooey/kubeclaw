@@ -1124,6 +1124,27 @@ mod tests {
         assert_eq!(elided[2], None);
     }
 
+    /// P16: the result of a parked call lands AFTER the "Not run" rows of its own batch (and after a restart). The rows still pair by
+    /// `tool_use_id`, so the late result belongs to its assistant row's group (one shared budget), whatever the order of the rows.
+    #[test]
+    fn a_late_result_for_an_earlier_call_stays_in_its_batch_group() {
+        let m = vec![
+            user(1, "q"),
+            asst_tools(2, &["a", "g", "b"], None),
+            tool(3, "a", "A"),
+            tool(4, "b", "Not run"),
+            tool(5, "g", "LATE"),
+        ];
+        let pairs = tool_pairs(&m);
+        assert_eq!(pairs, vec![(1, 2), (1, 3), (1, 4)], "all three rows answer the one assistant row, in any order");
+        let (rendered, elided) = render(&m, W);
+        assert_eq!(rendered.len(), 5);
+        assert_eq!(elided, vec![None; 5]);
+        let ids: std::collections::HashSet<&str> = rendered[2..].iter().map(|r| r.content[0]["tool_use_id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["a", "b", "g"].into_iter().collect());
+        assert!(rendered[2..].iter().all(|r| r.role == Role::Tool));
+    }
+
     #[test]
     fn a_parallel_group_shares_one_budget_but_separate_groups_do_not() {
         let grouped = vec![

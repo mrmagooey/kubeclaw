@@ -1678,3 +1678,48 @@ async fn park_refuses_a_run_at_the_cap_in_sql() {
 async fn state_exists(w: &World, a: Uuid) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM approval_request WHERE id = $1").bind(a).fetch_one(&w.pool).await.unwrap()
 }
+
+// ---- Task 4: the detailed sweeps and the declined set ----
+
+#[tokio::test]
+async fn the_detailed_sweeps_name_the_requests_they_resolved() {
+    let w = world().await;
+    let o = Uuid::new_v4();
+    // Expiry: the due request is named with `expired`; an orphan with `cancelled`.
+    let (_run, _t, due) = parked(&w, o).await;
+    let (_run2, _t2, _live) = parked(&w, o).await;
+    past_due(&w, due).await;
+    assert_eq!(ar::expire_parked_detailed(&w.pool, 10).await.unwrap(), vec![(due, "expired")]);
+    let (orphan_run, _t3, orphan) = parked(&w, o).await;
+    sqlx::query("DELETE FROM agent_run WHERE id = $1").bind(orphan_run).execute(&w.pool).await.unwrap();
+    assert_eq!(ar::expire_parked_detailed(&w.pool, 10).await.unwrap(), vec![(orphan, "cancelled")]);
+    // Task end: the cancelled requests come back with the ended runs.
+    let (run, t, a) = parked(&w, o).await;
+    end_task(&w, t, "cancelled").await;
+    let (ended, cancelled) = agent_run::finish_pending_of_ended_tasks_detailed(&w.pool).await.unwrap();
+    assert_eq!((ended.iter().map(|r| r.id).collect::<Vec<_>>(), cancelled), (vec![run], vec![a]));
+    assert!(agent_run::finish_pending_of_ended_tasks_detailed(&w.pool).await.unwrap().1.is_empty(), "each request is named once");
+}
+
+#[tokio::test]
+async fn declined_of_run_lists_only_this_runs_denied_and_expired_requests() {
+    let w = world().await;
+    let o = Uuid::new_v4();
+    let (run, _t, denied) = parked(&w, o).await;
+    assert!(ar::declined_of_run(&w.pool, run).await.unwrap().is_empty(), "a pending request is not declined");
+    let sha = ar::get(&w.pool, denied).await.unwrap().unwrap().arguments_sha256;
+    let out = ar::decide_parked(&w.pool, denied, ar::ParkedDecision::Deny, ar::Decider::Operator, &sha, "admin").await.unwrap();
+    assert!(matches!(out, ar::DecideOutcome::Decided { .. }));
+    let (_other, _t2, approved) = parked(&w, o).await;
+    let sha2 = ar::get(&w.pool, approved).await.unwrap().unwrap().arguments_sha256;
+    ar::decide_parked(&w.pool, approved, ar::ParkedDecision::Approve, ar::Decider::Owner(w_principal(&w, approved).await), &sha2, "api").await.unwrap();
+    let declined = ar::declined_of_run(&w.pool, run).await.unwrap();
+    assert_eq!(declined.len(), 1);
+    assert_eq!((declined[0].id, declined[0].state.as_str(), declined[0].resolution.as_deref()), (denied, "denied", Some("admin")));
+    let any = ar::list_parked_pending_any(&w.pool, None).await.unwrap();
+    assert!(any.iter().all(|p| p.canonical_args.is_none()), "an operator listing never carries arguments");
+}
+
+async fn w_principal(w: &World, approval: Uuid) -> Uuid {
+    sqlx::query_scalar("SELECT principal FROM approval_request WHERE id = $1").bind(approval).fetch_one(&w.pool).await.unwrap()
+}

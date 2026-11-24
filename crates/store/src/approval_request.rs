@@ -430,6 +430,12 @@ async fn classify_refusal(pool: &PgPool, id: Uuid, caller: Option<Uuid>, operato
 ///     never starves the rows behind it.
 /// A deadlock or serialization failure is retried once; if it repeats, that row is skipped (the next sweep takes it).
 pub async fn expire_parked(pool: &PgPool, limit: i64) -> anyhow::Result<u64> {
+    Ok(expire_parked_detailed(pool, limit).await?.len() as u64)
+}
+
+/// [`expire_parked`], returning each resolved request's id and the state it moved to (`expired`, or `cancelled` for an orphan), so the
+/// caller can announce and count each one exactly once (P9).
+pub async fn expire_parked_detailed(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<(Uuid, &'static str)>> {
     let due: Vec<Uuid> = sqlx::query_scalar(
         "SELECT a.id FROM approval_request a LEFT JOIN agent_run r ON r.id = a.agent_run_id \
          WHERE a.parked AND a.state = 'pending' \
@@ -439,24 +445,24 @@ pub async fn expire_parked(pool: &PgPool, limit: i64) -> anyhow::Result<u64> {
     .bind(limit)
     .fetch_all(pool)
     .await?;
-    let mut n = 0;
+    let mut resolved = Vec::new();
     for id in due {
         match retry_once(|| resolve_one_parked(pool, id)).await {
-            Ok(true) => n += 1,
-            Ok(false) => {}
+            Ok(Some(state)) => resolved.push((id, state)),
+            Ok(None) => {}
             Err(e) if is_retryable(&e) => tracing::warn!(approval = %id, error = %e, "expire_parked: skipped after a repeated deadlock"),
             Err(e) => return Err(e),
         }
     }
-    Ok(n)
+    Ok(resolved)
 }
 
 /// One transaction of [`expire_parked`]: run lock, then request lock, then the decision by the rules above. Returns whether it resolved.
-async fn resolve_one_parked(pool: &PgPool, id: Uuid) -> anyhow::Result<bool> {
+async fn resolve_one_parked(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<&'static str>> {
     let mut tx = pool.begin().await?;
     let head: Option<Option<Uuid>> =
         sqlx::query_scalar("SELECT agent_run_id FROM approval_request WHERE id = $1").bind(id).fetch_optional(&mut *tx).await?;
-    let Some(run) = head else { return Ok(false) };
+    let Some(run) = head else { return Ok(None) };
     if let Some(run) = run {
         sqlx::query("SELECT id FROM agent_run WHERE id = $1 FOR UPDATE").bind(run).fetch_optional(&mut *tx).await?;
     }
@@ -469,10 +475,10 @@ async fn resolve_one_parked(pool: &PgPool, id: Uuid) -> anyhow::Result<bool> {
     .bind(id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((due, linked)) = seen else { return Ok(false) };
-    if linked {
+    let Some((due, linked)) = seen else { return Ok(None) };
+    let state: &'static str = if linked {
         if !due {
-            return Ok(false);
+            return Ok(None);
         }
         sqlx::query("UPDATE approval_request SET state = 'expired', resolution = 'timeout', decided_at = now() WHERE id = $1")
             .bind(id)
@@ -488,16 +494,18 @@ async fn resolve_one_parked(pool: &PgPool, id: Uuid) -> anyhow::Result<bool> {
         .await?
         .rows_affected();
         if resumed == 0 {
-            return Ok(false); // dropping `tx` rolls back
+            return Ok(None); // dropping `tx` rolls back
         }
+        "expired"
     } else {
         sqlx::query("UPDATE approval_request SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now() WHERE id = $1")
             .bind(id)
             .execute(&mut *tx)
             .await?;
-    }
+        "cancelled"
+    };
     tx.commit().await?;
-    Ok(true)
+    Ok(Some(state))
 }
 
 /// A pending parked request as the API shows it: the stored fields, the run's label, and the arguments for the owner only.
@@ -556,4 +564,36 @@ pub async fn parked_arguments(pool: &PgPool, approval_id: Uuid, principal: Uuid)
     .fetch_optional(pool)
     .await?
     .flatten())
+}
+
+/// Every principal's (or, with `owner`, that principal's) pending, unexpired parked requests, newest first, for the operator's list (P8).
+/// `canonical_args` is never filled: the operator never sees arguments.
+pub async fn list_parked_pending_any(pool: &PgPool, owner: Option<Uuid>) -> anyhow::Result<Vec<ParkedApproval>> {
+    Ok(sqlx::query_as(&format!("{PARKED_SELECT} AND ($2::uuid IS NULL OR a.principal = $2) ORDER BY a.created_at DESC, a.id DESC"))
+        .bind(None::<Uuid>)
+        .bind(owner)
+        .fetch_all(pool)
+        .await?)
+}
+
+/// A decided request of a run that the model must not be offered again (P10): denied or expired.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct DeclinedRequest {
+    pub id: Uuid,
+    pub tool: String,
+    pub arguments_sha256: String,
+    pub reasons: Value,
+    pub state: String,
+    pub resolution: Option<String>,
+}
+
+/// P10: this run's `denied` and `expired` requests, oldest first: the per-run declined set is rebuilt from them at every start.
+pub async fn declined_of_run(pool: &PgPool, run: Uuid) -> anyhow::Result<Vec<DeclinedRequest>> {
+    Ok(sqlx::query_as(
+        "SELECT id, tool, arguments_sha256, reasons, state, resolution FROM approval_request \
+         WHERE agent_run_id = $1 AND state IN ('denied', 'expired') ORDER BY created_at, id",
+    )
+    .bind(run)
+    .fetch_all(pool)
+    .await?)
 }
