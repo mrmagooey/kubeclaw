@@ -63,6 +63,8 @@ fn new_run(w: &World, status: RunStatus, task: Option<Uuid>) -> NewRun {
         started_by: StartedBy::Model,
         started_via: None,
         approval_reachable: false,
+        run_depth: 0,
+        parent_run_id: None,
         attachments: vec![],
         id: None,
         profile: "general".into(),
@@ -1050,4 +1052,59 @@ async fn append_refuses_a_seq_overflow() {
     let r = agent_run::append_transcript(&mut conn, id, a, 0, i32::MAX, &rows, &counts(1), None).await;
     assert!(r.is_err());
     assert_eq!(msgs(&w, id).await, 0);
+}
+
+// ---- nested runs (docs/specs/2026-11-24-v2-nested-agent-runs.md N2, N6) ----
+
+async fn parent_and_child(w: &World) -> (Uuid, Uuid) {
+    let parent = agent_run::insert(&w.pool, &new_run(w, RunStatus::Running, None), OWNER, LEASE).await.unwrap();
+    let mut c = new_run(w, RunStatus::Running, None);
+    c.run_depth = 1;
+    c.parent_run_id = Some(parent);
+    let child = agent_run::insert(&w.pool, &c, OWNER, LEASE).await.unwrap();
+    (parent, child)
+}
+
+#[tokio::test]
+async fn nesting_lineage_is_stored_and_read_back() {
+    let w = world().await;
+    let (parent, child) = parent_and_child(&w).await;
+    let p = agent_run::get(&w.pool, parent).await.unwrap().unwrap();
+    let c = agent_run::get(&w.pool, child).await.unwrap().unwrap();
+    assert_eq!((p.run_depth, p.parent_run_id), (0, None), "a top-level run defaults to depth 0, no parent");
+    assert_eq!((c.run_depth, c.parent_run_id), (1, Some(parent)));
+    let listed = agent_run::list_page(&w.pool, &RunFilter::default(), None, 10).await.unwrap();
+    assert_eq!(listed.iter().find(|r| r.id == child).map(|r| (r.run_depth, r.parent_run_id)), Some((1, Some(parent))));
+    let neg = sqlx::query("UPDATE agent_run SET run_depth = -1 WHERE id = $1").bind(child).execute(&w.pool).await;
+    assert!(neg.is_err(), "run_depth >= 0 is a CHECK");
+}
+
+#[tokio::test]
+async fn deleting_a_parent_run_nulls_the_childs_parent() {
+    let w = world().await;
+    let (parent, child) = parent_and_child(&w).await;
+    sqlx::query("DELETE FROM agent_run WHERE id = $1").bind(parent).execute(&w.pool).await.unwrap();
+    let c = agent_run::get(&w.pool, child).await.unwrap().unwrap();
+    assert_eq!((c.run_depth, c.parent_run_id), (1, None), "the child survives with its depth and no parent");
+}
+
+#[tokio::test]
+async fn conversation_erase_removes_parent_and_child_runs() {
+    let w = world().await;
+    let (parent, child) = parent_and_child(&w).await;
+    kubeclaw_store::conversation::erase(&w.pool, "c1", "room").await.unwrap().expect("erased");
+    assert!(agent_run::get(&w.pool, parent).await.unwrap().is_none());
+    assert!(agent_run::get(&w.pool, child).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn principal_erase_removes_parent_and_child_runs() {
+    let w = world().await;
+    let (parent, child) = parent_and_child(&w).await;
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(w.user).execute(&w.pool).await.unwrap();
+    let admin = insert_user(&w.pool, "admin", None, "active").await;
+    let c = kubeclaw_store::principal_erase::erase_principal_rows(&w.pool, w.user, kubeclaw_store::PrincipalId(admin)).await.unwrap();
+    assert_eq!(c.agent_runs_removed, 2);
+    assert!(agent_run::get(&w.pool, parent).await.unwrap().is_none());
+    assert!(agent_run::get(&w.pool, child).await.unwrap().is_none());
 }

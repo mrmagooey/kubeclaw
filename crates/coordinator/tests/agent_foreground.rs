@@ -801,6 +801,8 @@ async fn abandon_reports_whether_it_closed_the_row() {
             started_by: kubeclaw_store::agent_run::StartedBy::Model,
             started_via: None,
             approval_reachable: false,
+            run_depth: 0,
+            parent_run_id: None,
             attachments: vec![],
             id: None,
             profile: "general".into(),

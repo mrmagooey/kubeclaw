@@ -1409,7 +1409,8 @@ pub fn agent_profile_tool_warnings(tools: &[String], tool_names: &[String], capa
     tools
         .iter()
         .filter(|t| {
-            if t.as_str() == "*" {
+            // N3: `kubeclaw/run_agent` is the one built-in a run's profile may name (opt-in to nesting); `kubeclaw/start_agent` is not.
+            if t.as_str() == "*" || t.as_str() == "kubeclaw/run_agent" {
                 return false;
             }
             match t.strip_suffix("__*") {
@@ -4066,5 +4067,13 @@ mod agent_profile_tests {
         let w = agent_profile_tool_warnings(&tools, &["t".to_string()], &["c".to_string()]);
         assert_eq!(w.len(), 3, "{w:?}");
         assert!(w[0].contains("\"zz\"") && w[1].contains("\"d__*\"") && w[2].contains("\"d__y\""), "{w:?}");
+    }
+
+    #[test]
+    fn tool_warnings_exempt_run_agent_only() {
+        let tools: Vec<String> = ["kubeclaw/run_agent", "kubeclaw/start_agent", "kubeclaw/run_agent2"].iter().map(|s| s.to_string()).collect();
+        let w = agent_profile_tool_warnings(&tools, &[], &[]);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[0].contains("kubeclaw/start_agent") && w[1].contains("kubeclaw/run_agent2"), "{w:?}");
     }
 }

@@ -846,6 +846,8 @@ mod tests {
             execution: 0,
             approvals: 0,
             approval_reachable: false,
+            run_depth: 0,
+            parent_run_id: None,
         }
     }
 

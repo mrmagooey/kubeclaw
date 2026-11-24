@@ -62,6 +62,8 @@ fn new_run(w: &World, task: Uuid) -> NewRun {
         started_by: StartedBy::Model,
         started_via: None,
         approval_reachable: false,
+        run_depth: 0,
+        parent_run_id: None,
         attachments: vec![],
         id: None,
         profile: "general".into(),
