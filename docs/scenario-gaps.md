@@ -115,8 +115,7 @@ These recur across scenarios and are the strongest candidates for core work.
   not apply); guard coverage of inner calls; parent/child lineage (risk 112 for runs); a join for background runs
   (cross-cutting #5).
 - **Interface gaps (accepted v1 limits, spec 9, PROJECT-STATE risks 291-310):**
-  - (low-medium) No nested subagents, no approvals or asks inside a run (gated tools are
-    not offered to a run), no stored transcript or compaction (both added by the agent run transcripts work: background runs store their transcript and resume, and every run compacts), no background runs started from the gateway (a capability can start a synchronous, in-turn run, capability author guide 5q; risks 312-315).
+  - (low-medium) No nested subagents; approvals and guard asks inside a model-started run work only when the parent turn had a user present (foreground: the parent's prompt; background: the run parks and the owner decides on `/v1/approvals`; a capability-started run still gets no gated tools; risks 327-331), no stored transcript or compaction (both added by the agent run transcripts work: background runs store their transcript and resume, and every run compacts), no background runs started from the gateway (a capability can start a synchronous, in-turn run, capability author guide 5q; risks 312-315).
   - (low) Attachments pass into a run by handle and a completed run's files come back to the user (capability author guide 5p, "Attachments and files"); residual risks 308-311.
   - (low) Chains of background runs are bounded by `KUBECLAW_AGENT_MAX_CHAIN_DEPTH` (default 3) only when each link ends in `start_agent` (risk 305).
   - (low) Quotas count calls not tokens (risk 115); a coordinator restart fails running runs, recovered by lease within one lease (risks 292, 317-319), one replica still assumed (risk 111).
