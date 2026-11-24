@@ -7,7 +7,7 @@
 //! `complete_task` path, so delivery, `on_task_complete`, groups and `join_tasks` are the existing ones.
 
 use super::background::{RegisterRefused, RunHandle, RunStopped, AGENT_ATTEMPT_TIMEOUT};
-use crate::turn::agent::{effective_tools, finish_preview, profile_from_snapshot, result_block, run, run_metrics, AgentAdmission, RunOutcome, RunRowGuard};
+use crate::turn::agent::{effective_tools, finish_preview, profile_from_snapshot, result_block, run_metrics, run_with, AgentAdmission, Background, RunOutcome, RunRowGuard};
 use crate::turn::tools::visible_tool_list_with_agent_models;
 use crate::turn::{TurnContext, TurnDeps, TurnKind};
 use futures::FutureExt;
@@ -114,6 +114,10 @@ pub async fn start_pending(deps: &Arc<TurnDeps>) -> anyhow::Result<usize> {
         let status = RunStatus::parse(&row.status).unwrap_or(RunStatus::Cancelled);
         run_metrics::record_run(&row.profile, mode_label(&row.mode), status.as_str(), 0, 0, 0);
     }
+    // T3 backstop: transcript rows of runs that ended more than one lease ago (only a path that forgot its own delete leaves any).
+    if let Err(error) = agent_run::sweep_ended_transcripts(&deps.pool, deps.background.agent_lease()).await {
+        tracing::warn!(?error, "sweeping the transcripts of ended subagent runs failed; the next pass tries again");
+    }
     let (owner, lease) = (deps.background.instance_id(), deps.background.agent_lease());
     let mut started = 0;
     loop {
@@ -197,17 +201,12 @@ fn spawn_run(deps: &Arc<TurnDeps>, row: RunRow, claimed_at: tokio::time::Instant
         });
         return;
     };
-    // T14 belt: BOTH the task in-flight set and the run registry are checked before either is inserted into. Either taken means an older
-    // execution of this run is still alive in this process (a frozen process whose lease lapsed, recovered and re-claimed by this same
-    // instance). Nothing is written: ending the row here would fail the NEW claim; the row stays `running`, the heartbeat keeps renewing
-    // it, and the old execution is fenced by its next execution-conditional write. `start_pending` holds the pass gate, so no other
-    // spawn races this check.
-    if deps.background.is_agent_inflight(task_id) || deps.background.is_run_registered(row.id) {
-        tracing::error!(run = %row.id, task = %task_id.0, execution = row.execution, "a claimed subagent run was refused: an older execution of it is still alive in this process; nothing is written");
-        return;
-    }
+    // T14 belt: an older execution of this run still alive in this process (a frozen process whose lease lapsed, recovered and re-claimed
+    // by this same instance) holds the task's in-flight slot and the run registry. Both registrations refuse atomically (neither
+    // overwrites), and a refusal writes nothing: ending the row here would fail the NEW claim; the row stays `running`, the heartbeat
+    // keeps renewing it, and the old execution is fenced by its next execution-conditional write.
     let Some(inflight) = deps.background.register_agent(task_id) else {
-        tracing::error!(run = %row.id, task = %task_id.0, execution = row.execution, "a claimed subagent run was refused: its task is already in flight; nothing is written");
+        tracing::warn!(run = %row.id, task = %task_id.0, execution = row.execution, "a claimed subagent run was refused as a duplicate: an older execution of it is still in flight in this process; nothing is written");
         return;
     };
     // L5: the stop handle and the lease clock of this run; registered here, before the spawn, so a heartbeat in between sees it. Refused
@@ -220,7 +219,7 @@ fn spawn_run(deps: &Arc<TurnDeps>, row: RunRow, claimed_at: tokio::time::Instant
             return;
         }
         Err(RegisterRefused::Present) => {
-            tracing::error!(run = %row.id, task = %task_id.0, execution = row.execution, "a claimed subagent run was refused: an older execution of it is still registered; nothing is written");
+            tracing::warn!(run = %row.id, task = %task_id.0, execution = row.execution, "a claimed subagent run was refused as a duplicate: an older execution of it is still registered; nothing is written");
             return;
         }
     };
@@ -275,6 +274,10 @@ fn run_live_depth(row: &RunRow) -> u32 {
 
 /// One run, from claim to its last write. Every exit drops the `LiveTurnGuard` (the run's delegations die with it).
 async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId, guard: &mut RunRowGuard, mut stop: RunHandle) {
+    // T7: the shared counters start from the row (a resumed run's earlier executions), BEFORE anything can finish the row: every ending
+    // writes these, and `finish` must never write smaller counters than the row holds.
+    let base = RunCounts { iterations: row.iterations, tool_calls: row.tool_calls, model_calls: row.model_calls, input_tokens: row.input_tokens, output_tokens: row.output_tokens };
+    *guard.counts().lock().unwrap_or_else(|p| p.into_inner()) = base;
     let ctx = background_context(&row);
     let _live = match deps.live_turns.register(&ctx.turn_id.0, ctx.principal, run_live_depth(&row), deps.turn_control.tool_concurrency()) {
         Ok(g) => g,
@@ -332,6 +335,16 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
             return end_failed(deps, row.id, owner, task_id, &row.profile, RUN_FAILED_TEXT, guard).await;
         }
     };
+    // T7: the stored summary and rows (none on a first start). A transcript that cannot be read is never replaced by a fresh start: the
+    // stored rows would collide with the new ones and the model would lose its history.
+    let (summary, through, stored_rows) = match agent_run::load_transcript(&deps.pool, row.id).await {
+        Ok(t) => t,
+        Err(error) => {
+            tracing::error!(?error, run = %row.id, "loading a background subagent run's transcript failed");
+            return end_failed(deps, row.id, owner, task_id, &row.profile, RUN_FAILED_TEXT, guard).await;
+        }
+    };
+    let bg = Background { execution: row.execution, base, summary, through, rows: stored_rows };
     let adm = AgentAdmission {
         owner,
         run_id: row.id,
@@ -346,7 +359,9 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
     // D6: the guard owns the counters, so the watcher's stop path and a dropped future finish the row with what the run spent.
     let counts = guard.counts();
     let ended = tokio::select! {
-        outcome = run(deps, &ctx, &visible, &adm, deadline, &counts) => Ended::Done(Box::new(outcome)),
+        outcome = run_with(deps, &ctx, &visible, &adm, deadline, &counts, Some(&bg)) => {
+            if outcome.fenced { Ended::Lease(RunStopped::Fenced) } else { Ended::Done(Box::new(outcome)) }
+        }
         () = watch(deps, task_id, ctx.principal) => Ended::Stopped,
         why = stop.stopped() => Ended::Lease(why),
     };

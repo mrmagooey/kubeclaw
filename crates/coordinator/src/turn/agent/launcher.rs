@@ -164,6 +164,7 @@ impl TurnAgentLauncher {
                     notices: Vec::new(),
                     deliveries: Vec::new(),
                     unforwarded: 0,
+                    fenced: false,
                 };
                 settle_foreground(deps, &mut adm, &cancelled, started).await;
                 return Ok(AgentRunOutcome::TurnEnded);

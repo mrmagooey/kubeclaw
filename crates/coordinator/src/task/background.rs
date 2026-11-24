@@ -299,6 +299,7 @@ impl BackgroundJobs {
     }
 
     /// True while a run with this id is registered in the run registry (an execution of it is alive in this process).
+    #[cfg(test)]
     pub(crate) fn is_run_registered(&self, run_id: Uuid) -> bool {
         self.run_stops.lock().unwrap().contains_key(&run_id)
     }

@@ -560,6 +560,9 @@ async fn run_transcript_never_reaches_the_conversation() {
     // And the run's rows used synthetic ids only: no row of the conversation has a negative id.
     let negative: i64 = sqlx::query_scalar("SELECT count(*) FROM message WHERE id < 0").fetch_one(&w.pool).await.unwrap();
     assert_eq!(negative, 0);
+    // A foreground run keeps its transcript in memory only: nothing is stored for it (transcripts T4: background runs only).
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_run_message").fetch_one(&w.pool).await.unwrap();
+    assert_eq!(stored, 0);
 }
 
 #[tokio::test]

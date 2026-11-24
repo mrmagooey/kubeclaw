@@ -1061,7 +1061,6 @@ async fn a_duplicate_in_flight_registration_is_refused_without_a_write() {
     assert!(w.deps.background.register_agent(task_id).is_none(), "a second registration of the same task is refused");
     start_runs(&w).await; // the claim finds the task already in flight
     // T14: the refusal writes nothing (ending the row would fail the new claim): the row stays `running` and its task `running`.
-    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(the_run(&w.pool).await.status, "running");
     assert_eq!(task_status(&w.pool, task_id.0).await, "running");
     assert!(w.router.run_requests().is_empty(), "the duplicate never ran");

@@ -13,8 +13,8 @@ pub mod launcher;
 pub mod run_metrics;
 mod run;
 
-pub(crate) use run::{capability_not_forwarded_line, finish_preview, inner_context, result_block, result_block_with, run, SharedCounts};
-pub use run::{RunOutcome, FINAL_REPORT_LINE, SYSTEM_PREFIX};
+pub(crate) use run::{capability_not_forwarded_line, finish_preview, inner_context, result_block, result_block_with, run, run_with, Background, SharedCounts};
+pub use run::{RunOutcome, FINAL_REPORT_LINE, RESUME_ORPHAN_TEXT, SYSTEM_PREFIX};
 
 use super::tools::{authorize_agent, authorize_agent_via, authorize_tool, authorize_tool_via, AgentToolMode, ToolSource, VisibleTool};
 use super::live::SlotResult;
@@ -1082,6 +1082,7 @@ mod tests {
             notices: vec![],
             deliveries: vec![],
             unforwarded: 0,
+            fenced: false,
         };
         let block = result_block(Uuid::nil(), "general", &outcome);
         assert_eq!(guarded_preview_text(&block), "the report\nline two", "the real framing header is stripped");

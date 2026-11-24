@@ -837,7 +837,16 @@ async fn an_old_execution_in_the_same_process_is_fenced() {
     // The old execution wakes and finishes: every one of its writes is a no-op.
     gate_old.notify_one();
     tokio::time::timeout(WAIT, w.a.background.wait_agents_idle()).await.expect("the old execution ends");
-    let after_old = row_json(&w.pool).await;
+    // Its fenced finish may still be settling (a detached close of the guard): poll until the row is stable before comparing.
+    let mut after_old = row_json(&w.pool).await;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let now = row_json(&w.pool).await;
+        if now == after_old {
+            break;
+        }
+        after_old = now;
+    }
     assert_eq!(after_old["status"], "running", "the old execution's finish wrote nothing");
     assert_eq!(after_old["execution"], 1);
     assert_eq!(task_state(&w.pool, task).await.0, "running", "and did not complete the task");
