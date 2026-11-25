@@ -7,6 +7,9 @@ All notable changes to the KubeClaw channel contract (`kubeclaw-proto`) and conf
 ## [Unreleased]
 
 ### Added
+- Parked approval notices (`docs/specs/2026-11-25-v2-parked-approval-notices.md`; migration `0080` (`approval_notice`); INSTALL "Operating subagents" > "Approvals inside subagent runs" > "Parked approval notices", PROJECT-STATE risks 327 and 338-343; kc-approval-ui `feat/parked-notices`):
+  - When a background subagent run parks on an approval-gated call, core posts a `kubeclaw:` notice to the run's conversation while the channel instance has a live session (tool, profile, arguments fingerprint, approval UI link, `/deny CODE`, expiry; no arguments by default). The owner can `/deny CODE` there; `/approve CODE` works only with `KUBECLAW_APPROVAL_NOTICE_ARGUMENTS=true`. A decision elsewhere after delivery posts one follow-up. Codes are stored hashed and limited to 10 failures per 10 minutes.
+  - New env `KUBECLAW_PARKED_APPROVAL_NOTICES` (default `true`), `KUBECLAW_APPROVAL_NOTICE_ARGUMENTS` (default `false`) and `KUBECLAW_APPROVAL_UI_URL` (unset). Approval views gain `announced`. Erase deletes pending notices.
 - Nested subagent runs (`docs/specs/2026-11-24-v2-nested-agent-runs.md`; migration `0079`; INSTALL "Operating subagents" > "Nested subagent runs", PROJECT-STATE risks 300, 305 and 333-337; closes F1 of `docs/specs/2026-11-21-v2-subagents.md`):
   - A model-started run whose profile `tools` names `kubeclaw/run_agent` explicitly (`"*"` does not select it) may call it and start a foreground child run. Profile validation accepts exactly `kubeclaw/run_agent` as a built-in item. `kubeclaw/start_agent` is never available in a run, a capability-started run never nests, and the gateway still refuses run starts under a run's token.
   - New env `KUBECLAW_AGENT_MAX_RUN_DEPTH` (default 1, `0..=1`; `0` turns nesting off). A start above it is refused `subagent runs cannot be nested this deep`.
