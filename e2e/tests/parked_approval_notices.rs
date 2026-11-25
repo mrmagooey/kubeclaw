@@ -105,7 +105,9 @@ fn owner() -> Result<Owner> {
     let admin = admin_session(ADMIN, ADMIN_PW)?;
     let (ok, _, err) = run_admin_cli(&admin.binary, &admin.addr, &["user", "set-password", "--username", USER, "--token", &admin.token], Some(&format!("{USER_PW}\n")))?;
     ensure!(ok, "user set-password for {USER}: {err}");
-    let http = reqwest::blocking::Client::new();
+    // No pooled connections: a keep-alive connection idle across a notice wait or a rollout-sized pause can be closed by the port-forward
+    // or the server, and reqwest then fails the next request with "connection closed before message completed" instead of redialling.
+    let http = reqwest::blocking::Client::builder().pool_max_idle_per_host(0).build()?;
     let resp = http
         .post(format!("{}/authenticate", admin.addr))
         .json(&json!({"type": "local", "username": USER, "password": USER_PW}))
@@ -245,11 +247,13 @@ fn run_col(task: &str, col: &str) -> Result<String> {
     psql_scalar(&format!("SELECT {col} FROM agent_run WHERE task_id = '{task}'"))
 }
 
-/// Waits for the run to complete and its task to carry a result that includes the tool's output (the echoed marker).
+/// Waits for the run to complete and its task to carry a result that includes the tool's output (the echoed marker). Reads `result_preview`, not
+/// `result_content`: delivering the result to the parent conversation (a few seconds after the run ends) nulls `result_content`, and a test that
+/// first waits for a notice (10 s worker tick) arrives after that.
 fn await_completed_with(task: &str, marker: &str) -> Result<()> {
     wait_for("the run to complete", || format!("{:?}", run_col(task, "status")), || Ok((run_col(task, "status")? == "completed").then_some(())))?;
     let text = wait_for("the task to complete with the run's result", || "(no result yet)".to_string(), || {
-        let t = psql_scalar(&format!("SELECT COALESCE(result_content->0->>'text', '') FROM task WHERE id = '{task}' AND status = 'completed'"))?;
+        let t = psql_scalar(&format!("SELECT COALESCE(result_preview, '') FROM task WHERE id = '{task}' AND status = 'completed'"))?;
         Ok((!t.is_empty()).then_some(t))
     })?;
     ensure!(text.contains(marker), "the tool ran and its output reached the result: {text}");
@@ -312,7 +316,7 @@ fn a_parked_run_posts_a_notice_and_deny_code_denies_it() -> Result<()> {
     ensure!(status < 500 && body.contains("Denied."), "/deny: HTTP {status}: {body}");
     wait_for("the run to complete", || format!("{:?}", run_col(&task, "status")), || Ok((run_col(&task, "status")? == "completed").then_some(())))?;
     let result = wait_for("the task result", || "(no result yet)".to_string(), || {
-        let t = psql_scalar(&format!("SELECT COALESCE(result_content->0->>'text', '') FROM task WHERE id = '{task}' AND status = 'completed'"))?;
+        let t = psql_scalar(&format!("SELECT COALESCE(result_preview, '') FROM task WHERE id = '{task}' AND status = 'completed'"))?;
         Ok((!t.is_empty()).then_some(t))
     })?;
     ensure!(!result.contains(&format!("/get?m={marker}")), "a denied call must not run the tool: {result}");
