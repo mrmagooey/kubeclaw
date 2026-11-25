@@ -372,7 +372,7 @@ async fn notice_rows(pool: &PgPool) -> i64 {
 
 /// One notice pass over the real session; returns how many were sent.
 async fn deliver(h: &H) -> usize {
-    let sent = tokio::time::timeout(WAIT, run_parked_notice_pass(&h.pool, h.deps.outbound.as_ref(), Some(h.deps.turn_control.approvals()))).await.expect("the pass must not hang").expect("the pass");
+    let sent = tokio::time::timeout(WAIT, run_parked_notice_pass(&h.pool, h.deps.outbound.as_ref())).await.expect("the pass must not hang").expect("the pass");
     // The adapter session reads on its own task: give what was sent time to arrive before the callers count it.
     tokio::time::sleep(Duration::from_millis(300)).await;
     sent
@@ -808,7 +808,7 @@ async fn an_offline_instance_keeps_the_notice_queued_until_the_request_expires()
         }
     }
     let h = world("pn_offline", run_ok(vec![text("REPORT")]), default_mode(), HOUR).await;
-    assert_eq!(run_parked_notice_pass(&h.pool, &Offline, None).await.unwrap(), 0);
+    assert_eq!(run_parked_notice_pass(&h.pool, &Offline).await.unwrap(), 0);
     assert_eq!(notice_rows(&h.pool).await, 1, "queued");
     // Expiry: the sweep resolves the request and drops the undelivered prompt; no follow-up for a prompt nobody saw.
     sqlx::query("UPDATE approval_request SET expires_at = now() - interval '1 minute'").execute(&h.pool).await.unwrap();
@@ -863,7 +863,7 @@ async fn a_send_end_timeout_leaves_the_row_queued_and_blocks_a_resolver_no_longe
     let (id, _, _, sha) = the_request(&h.pool).await;
     let hang = Hang::new();
     let (pool, sink) = (h.pool.clone(), hang.clone());
-    let worker = tokio::spawn(async move { run_parked_notice_pass(&pool, sink.as_ref(), None).await });
+    let worker = tokio::spawn(async move { run_parked_notice_pass(&pool, sink.as_ref()).await });
     // The worker is inside `send_end`: it holds the request lock until the bound fires.
     tokio::time::timeout(WAIT, hang.entered.notified()).await.expect("the worker reached send_end");
     let started = std::time::Instant::now();
@@ -885,7 +885,7 @@ async fn a_send_end_timeout_leaves_a_pending_request_queued() {
     let h = world("pn_hang2", run_ok(vec![text("REPORT")]), default_mode(), HOUR).await;
     let hang = Hang::new();
     let started = std::time::Instant::now();
-    assert_eq!(run_parked_notice_pass(&h.pool, hang.as_ref(), None).await.unwrap(), 0);
+    assert_eq!(run_parked_notice_pass(&h.pool, hang.as_ref()).await.unwrap(), 0);
     assert!(started.elapsed() < SEND_BOUND + Duration::from_secs(2), "the pass is bounded");
     assert_eq!(notice_rows(&h.pool).await, 1, "the row stays queued");
     assert!(!announced_at(&h.pool).await);
@@ -981,18 +981,4 @@ async fn the_code_never_appears_in_the_api_the_events_the_audit_the_rows_or_the_
     for (what, hay) in seen.drain(..) {
         assert!(!hay.contains(&code), "the code appears in {what}");
     }
-}
-
-#[tokio::test]
-async fn delivery_re_sends_the_view_with_announced_true_on_the_approval_stream() {
-    let h = world("pn_sse", run_ok(vec![text("REPORT")]), default_mode(), HOUR).await;
-    let mut events = h.deps.turn_control.approvals().subscribe();
-    assert_eq!(deliver(&h).await, 1);
-    let mut saw = false;
-    while let Ok(ev) = events.try_recv() {
-        if let kubeclaw_coordinator::turn::approval::ApprovalEvent::Created(v) = ev {
-            saw |= v.announced;
-        }
-    }
-    assert!(saw, "a subscriber must see a Created event with announced: true after delivery");
 }

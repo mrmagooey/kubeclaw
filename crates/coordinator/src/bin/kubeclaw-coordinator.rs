@@ -891,7 +891,6 @@ async fn run_server_inner(
         kubeclaw_coordinator::parked_notice::spawn_parked_notice_worker(
             pool.clone(),
             sink.clone(),
-            turn_control.clone(),
             kubeclaw_coordinator::parked_notice::TICK,
         )
     });
