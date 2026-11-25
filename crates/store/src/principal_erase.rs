@@ -133,7 +133,7 @@ pub async fn erase_principal_rows(
         .fetch_all(&mut *tx)
         .await?;
     c.cancelled_approvals = sqlx::query_as(
-        "UPDATE approval_request a SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now() \
+        "UPDATE approval_request a SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now(), channel_code_hash = NULL \
          FROM agent_run r \
          WHERE r.id = a.agent_run_id AND a.parked AND a.state = 'pending' AND a.agent_run_id = ANY($1) \
          RETURNING a.id, r.profile, r.mode",

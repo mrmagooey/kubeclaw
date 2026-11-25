@@ -114,7 +114,7 @@ pub async fn insert_in(conn: &mut sqlx::PgConnection, a: &NewApproval, agent_run
     Ok(())
 }
 
-const RESOLVE_SQL: &str = "UPDATE approval_request SET state = $2, resolution = $3, decided_at = now() \
+const RESOLVE_SQL: &str = "UPDATE approval_request SET state = $2, resolution = $3, decided_at = now(), channel_code_hash = NULL \
                            WHERE id = $1 AND state = 'pending'";
 
 /// Writes the audit row and moves the approval out of `pending` in one transaction. Returns `false` (nothing
@@ -169,7 +169,7 @@ pub async fn resolve_row(pool: &PgPool, id: Uuid, state: &str, resolution: &str)
 pub async fn resolve_stale(pool: &PgPool, id: Uuid, older_than: Duration) -> anyhow::Result<bool> {
     let r = sqlx::query(
         "UPDATE approval_request SET state = 'cancelled', resolution = 'record_failed', decided_at = now() \
-         WHERE id = $1 AND state = 'pending' AND expires_at < now() - $2",
+         WHERE id = $1 AND state = 'pending' AND NOT parked AND expires_at < now() - $2",
     )
     .bind(id)
     .bind(older_than)
@@ -377,7 +377,7 @@ async fn decide_parked_once(
     // changes on a row, so the head cannot differ from the locked row.
     crate::audit::insert_approval_audit_in(&mut *tx, principal, &tool, audit_reason, Some(&turn_id), via, rationale.as_deref(), Some(run)).await?;
     let moved: Option<Option<Uuid>> = sqlx::query_scalar(
-        "UPDATE approval_request SET state = $2, resolution = $3, decided_at = now() \
+        "UPDATE approval_request SET state = $2, resolution = $3, decided_at = now(), channel_code_hash = NULL \
          WHERE id = $1 AND parked AND state = 'pending' AND expires_at > now() AND arguments_sha256 = $4 AND agent_run_id = $7 \
            AND (($5::uuid IS NOT NULL AND principal = $5) OR $6::bool) \
          RETURNING agent_run_id",
@@ -560,7 +560,7 @@ async fn resolve_one_parked(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<&'
         if !due {
             return Ok(None);
         }
-        sqlx::query("UPDATE approval_request SET state = 'expired', resolution = 'timeout', decided_at = now() WHERE id = $1")
+        sqlx::query("UPDATE approval_request SET state = 'expired', resolution = 'timeout', decided_at = now(), channel_code_hash = NULL WHERE id = $1")
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -580,7 +580,7 @@ async fn resolve_one_parked(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<&'
         crate::approval_notice::settle_resolved(&mut tx, &[id], Some(crate::approval_notice::Surface::Expiry)).await?;
         "expired"
     } else {
-        sqlx::query("UPDATE approval_request SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now() WHERE id = $1")
+        sqlx::query("UPDATE approval_request SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now(), channel_code_hash = NULL WHERE id = $1")
             .bind(id)
             .execute(&mut *tx)
             .await?;

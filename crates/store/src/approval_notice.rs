@@ -111,6 +111,14 @@ pub(crate) async fn insert_created(
     Ok(())
 }
 
+/// The advisory-lock key text of one conversation: the instance is length-prefixed so `("a:b", "c")` and `("a", "b:c")` differ.
+fn code_lock_key(instance: &str, conversation_ref: &str) -> String {
+    format!(
+        "approval_notice_code:{}:{instance}:{conversation_ref}",
+        instance.len()
+    )
+}
+
 /// True when another PENDING parked request of the same (instance, conversation) already has `code_hash` (A12: the caller regenerates).
 /// Serialised per conversation with an advisory lock so two parks cannot both pass the check; only parks take this lock.
 pub(crate) async fn code_collides(
@@ -120,9 +128,7 @@ pub(crate) async fn code_collides(
     code_hash: &str,
 ) -> anyhow::Result<bool> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!(
-            "approval_notice_code:{instance}:{conversation_ref}"
-        ))
+        .bind(code_lock_key(instance, conversation_ref))
         .execute(&mut *conn)
         .await
         .context("approval_notice: code lock")?;
@@ -151,6 +157,12 @@ pub(crate) async fn settle_resolved(
     if ids.is_empty() {
         return Ok(());
     }
+    // The code is only needed while the request is pending: drop the hash at rest on every path out of `pending`.
+    sqlx::query("UPDATE approval_request SET channel_code_hash = NULL WHERE id = ANY($1)")
+        .bind(ids)
+        .execute(&mut *conn)
+        .await
+        .context("approval_notice: clear the code hash")?;
     sqlx::query("DELETE FROM approval_notice WHERE approval_id = ANY($1) AND kind = 'created'")
         .bind(ids)
         .execute(&mut *conn)
@@ -241,8 +253,13 @@ pub async fn claim_next(
     conn: &mut PgConnection,
     instances_with_session: &[String],
 ) -> anyhow::Result<Option<Notice>> {
+    // Heads exclude `created` notices whose request is no longer deliverable (not pending, or expired): the sweep resolves and deletes
+    // them later, and they must not starve live notices out of the window.
     let heads: Vec<(i64, Uuid, String)> = sqlx::query_as(
-        "SELECT id, approval_id, kind FROM approval_notice WHERE channel_instance = ANY($1) ORDER BY created_at, id LIMIT $2",
+        "SELECT n.id, n.approval_id, n.kind FROM approval_notice n JOIN approval_request r ON r.id = n.approval_id \
+         WHERE n.channel_instance = ANY($1) \
+           AND (n.kind <> 'created' OR (r.state = 'pending' AND r.expires_at > now())) \
+         ORDER BY n.created_at, n.id LIMIT $2",
     )
     .bind(instances_with_session)
     .bind(CLAIM_WINDOW)
@@ -250,20 +267,23 @@ pub async fn claim_next(
     .await
     .context("approval_notice claim: heads")?;
     for (id, approval_id, kind) in heads {
-        // The request lock first. A locked row (a resolver or another worker) yields nothing and is skipped.
-        let live: Option<bool> = sqlx::query_scalar(
-            "SELECT state = 'pending' AND expires_at > now() FROM approval_request WHERE id = $1 FOR UPDATE SKIP LOCKED",
-        )
-        .bind(approval_id)
-        .fetch_optional(&mut *conn)
-        .await
-        .context("approval_notice claim: lock the request")?;
-        let Some(live) = live else { continue };
-        if kind == "created" && !live {
-            continue;
+        if kind == "created" {
+            // The request lock first, with the liveness predicate IN the lock query so a non-qualifying row is never locked. A row a
+            // resolver or another worker holds yields nothing and is skipped.
+            let locked: Option<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM approval_request WHERE id = $1 AND state = 'pending' AND expires_at > now() FOR UPDATE SKIP LOCKED",
+            )
+            .bind(approval_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .context("approval_notice claim: lock the request")?;
+            if locked.is_none() {
+                continue;
+            }
         }
+        // A `resolved` notice needs no request lock: its notice row lock is enough.
         let row: Option<NoticeRow> = sqlx::query_as(
-            "SELECT id, approval_id, kind, principal, channel_instance, conversation_ref, text FROM approval_notice WHERE id = $1 FOR UPDATE",
+            "SELECT id, approval_id, kind, principal, channel_instance, conversation_ref, text FROM approval_notice WHERE id = $1 FOR UPDATE SKIP LOCKED",
         )
         .bind(id)
         .fetch_optional(&mut *conn)
@@ -272,7 +292,7 @@ pub async fn claim_next(
         if let Some(row) = row {
             return Ok(Some(notice_of(row)));
         }
-        // Gone meanwhile (its resolver deleted it): the request lock is still held, harmlessly, until the caller ends the transaction.
+        // Gone or held: any request lock taken above is a qualifying (pending, unexpired) request, the same lock a delivery would take.
     }
     Ok(None)
 }
@@ -412,6 +432,12 @@ mod tests {
             "kubeclaw: The request to call `mail__send` was cancelled (because the task ended)."
         );
         assert!(n("approved", Surface::Conversation).ends_with("(in this conversation)."));
+    }
+
+    #[test]
+    fn the_code_lock_key_cannot_collide_across_instance_conversation_pairs() {
+        assert_ne!(code_lock_key("a:b", "c"), code_lock_key("a", "b:c"));
+        assert_ne!(code_lock_key("a", "1:b"), code_lock_key("a:1", "b"));
     }
 
     #[test]

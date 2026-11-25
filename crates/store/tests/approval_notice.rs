@@ -209,6 +209,26 @@ async fn past_due(w: &World, a: Uuid) {
     .unwrap();
 }
 
+async fn code_hash(w: &World, a: Uuid) -> Option<String> {
+    sqlx::query_scalar("SELECT channel_code_hash FROM approval_request WHERE id = $1")
+        .bind(a)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+/// True when another connection can lock the request row without waiting.
+async fn lockable(w: &World, a: Uuid) -> bool {
+    let mut c = w.pool.acquire().await.unwrap();
+    let mut t = sqlx::Connection::begin(&mut *c).await.unwrap();
+    let r = sqlx::query("SELECT id FROM approval_request WHERE id = $1 FOR UPDATE NOWAIT")
+        .bind(a)
+        .fetch_optional(&mut *t)
+        .await;
+    t.rollback().await.unwrap();
+    r.is_ok()
+}
+
 /// The resolution paths of A2 that leave a request resolved (the erase paths are tested apart).
 #[derive(Debug, Clone, Copy)]
 enum Path {
@@ -338,7 +358,16 @@ async fn before_delivery_every_path_deletes_the_created_notice_and_writes_no_res
         let w = world().await;
         let (run, t, a) = parked_with(&w, "AAA111", false).await;
         assert_eq!(kinds(&w, a).await, ["created"], "{path:?}");
+        assert!(
+            code_hash(&w, a).await.is_some(),
+            "{path:?}: pending keeps the hash"
+        );
         resolve(&w, path, run, t, a).await;
+        assert_eq!(
+            code_hash(&w, a).await,
+            None,
+            "{path:?}: no hash at rest once resolved"
+        );
         assert!(
             notices(&w).await.is_empty(),
             "{path:?}: nobody saw the prompt, so nothing follows"
@@ -358,6 +387,11 @@ async fn after_delivery_every_path_writes_exactly_one_resolved_and_a_channel_dec
         assert!(ar::get(&w.pool, a).await.unwrap().unwrap().announced);
         assert!(notices(&w).await.is_empty(), "delivery deletes the notice");
         let want = resolve(&w, path, run, t, a).await;
+        assert_eq!(
+            code_hash(&w, a).await,
+            None,
+            "{path:?}: no hash at rest once resolved"
+        );
         let got = notices(&w).await;
         match want {
             Some(text) => assert_eq!(
@@ -393,6 +427,11 @@ async fn erase_deletes_every_notice_writes_no_resolved_and_reports_counts() {
         .unwrap()
         .expect("erased");
     assert_eq!(counts.approval_notices, 2);
+    assert_eq!(
+        code_hash(&w, a2).await,
+        None,
+        "conversation erase clears the hash"
+    );
     assert!(notices(&w).await.is_empty(), "no created, no resolved");
     assert_eq!(
         ar::get(&w.pool, a2).await.unwrap().unwrap().state,
@@ -423,6 +462,11 @@ async fn erase_deletes_every_notice_writes_no_resolved_and_reports_counts() {
     .await
     .unwrap();
     assert_eq!(c.approval_notices_removed, 2);
+    assert_eq!(
+        code_hash(&w, a).await,
+        None,
+        "principal erase clears the hash"
+    );
     assert!(notices(&w).await.is_empty());
     assert_eq!(
         ar::get(&w.pool, a).await.unwrap().unwrap().state,
@@ -620,12 +664,19 @@ async fn a_resolution_that_wins_the_race_leaves_no_prompt_and_no_follow_up() {
     );
     // While the skipped claim's transaction is still open, the resolver's next step (the notice row, after the request row) must not wait
     // on it: the worker locks the request first and so never holds a notice row of a request it could not lock.
-    sqlx::query("SET LOCAL lock_timeout = '500ms'").execute(&mut *res).await.unwrap();
-    let freed = sqlx::query("DELETE FROM approval_notice WHERE approval_id = $1 AND kind = 'created'")
-        .bind(a)
+    sqlx::query("SET LOCAL lock_timeout = '500ms'")
         .execute(&mut *res)
-        .await;
-    assert!(freed.is_ok(), "the resolver was blocked on the worker's notice lock: {freed:?}");
+        .await
+        .unwrap();
+    let freed =
+        sqlx::query("DELETE FROM approval_notice WHERE approval_id = $1 AND kind = 'created'")
+            .bind(a)
+            .execute(&mut *res)
+            .await;
+    assert!(
+        freed.is_ok(),
+        "the resolver was blocked on the worker's notice lock: {freed:?}"
+    );
     tx.rollback().await.unwrap();
     res.rollback().await.unwrap();
     let got = ar::decide_parked(
@@ -754,4 +805,67 @@ async fn a_code_collision_in_the_same_conversation_writes_nothing_and_other_scop
     .unwrap();
     assert_eq!(got, Park::Parked);
     let _ = t;
+}
+
+#[tokio::test]
+async fn the_claim_never_locks_a_request_it_does_not_deliver() {
+    let w = world().await;
+    let (_r1, _t1, a1) = parked_with(&w, "AAA111", false).await;
+    past_due(&w, a1).await;
+    // Only an expired request: nothing to claim, and its row stays free for other connections while the claim transaction is open.
+    let mut tx = w.pool.begin().await.unwrap();
+    assert!(an::claim_next(&mut tx, &instances())
+        .await
+        .unwrap()
+        .is_none());
+    assert!(
+        lockable(&w, a1).await,
+        "expired request locked by a claim that returned None"
+    );
+    tx.rollback().await.unwrap();
+    // A live one behind it is claimed (and locked); the expired one is still free.
+    let (_r2, _t2, a2) = parked_with(&w, "BBB222", false).await;
+    let mut tx = w.pool.begin().await.unwrap();
+    let n = an::claim_next(&mut tx, &instances())
+        .await
+        .unwrap()
+        .expect("live");
+    assert_eq!(n.approval_id, a2);
+    assert!(
+        lockable(&w, a1).await,
+        "expired request locked while another notice was claimed"
+    );
+    assert!(!lockable(&w, a2).await, "the claimed request is locked");
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn dead_created_heads_do_not_starve_live_notices() {
+    let w = world().await;
+    for i in 0..52 {
+        let (_r, _t, a) = parked_with(&w, &format!("D{i:05}"), false).await;
+        past_due(&w, a).await;
+    }
+    let (_r, _t, live) = parked_with(&w, "LIVE01", false).await;
+    let mut tx = w.pool.begin().await.unwrap();
+    let n = an::claim_next(&mut tx, &instances())
+        .await
+        .unwrap()
+        .expect("the live notice");
+    assert_eq!(n.approval_id, live);
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn resolve_stale_never_touches_a_parked_request() {
+    let w = world().await;
+    let (_r, _t, a) = parked_with(&w, "AAA111", false).await;
+    past_due(&w, a).await;
+    assert!(
+        !ar::resolve_stale(&w.pool, a, std::time::Duration::from_secs(0))
+            .await
+            .unwrap()
+    );
+    assert_eq!(ar::get(&w.pool, a).await.unwrap().unwrap().state, "pending");
+    assert_eq!(kinds(&w, a).await, ["created"]);
 }
