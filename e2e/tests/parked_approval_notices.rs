@@ -7,10 +7,10 @@
 // approval UI in this mode. Deciding elsewhere (the API) after delivery posts one `resolved` follow-up.
 //
 // Covered here: (a) notice -> `/deny CODE` -> "Denied." -> the run ends with the denial; (c) an API decision after delivery -> one resolved notice.
-// NOT covered here: the arguments mode (`KUBECLAW_APPROVAL_NOTICE_ARGUMENTS=true`, where the notice shows the arguments and `/approve CODE`
-// approves). It needs a coordinator env change plus a rollout, and the e2e cluster shares one coordinator across test files; that mode, the
-// failed-code limiter, the off switch, erase and the lock-order races are covered by crates/coordinator/tests/parked_approval_notices.rs and the
-// store tests. The fixture is the one of agent_run_approvals.rs (http_get flagged `requires_approval`, the principal gets a local password).
+// (b) the arguments mode (`KUBECLAW_APPROVAL_NOTICE_ARGUMENTS=true`: the notice shows the arguments and `/approve CODE` approves). It needs a
+// coordinator env change plus two rollouts, so it is the LAST test of this file (named `z_...`; the file runs with --test-threads=1) and its
+// guard restores the env and rolls out again. NOT covered here: the failed-code limiter, the off switch, erase and the lock-order races
+// (crates/coordinator/tests/parked_approval_notices.rs and the store tests). The fixture is the one of agent_run_approvals.rs (http_get flagged `requires_approval`, the principal gets a local password).
 //
 // Requires a cluster from `cd e2e && ./cluster-up.sh` (or cluster-refresh.sh) built from this branch (migration 0080) and `--test-threads=1`.
 mod support;
@@ -177,6 +177,16 @@ impl Env {
         Ok(self.notices()?.into_iter().filter(|t| t.starts_with("kubeclaw: The request to call `http_get` was ")).collect())
     }
 
+    /// Waits until the outbox holds no row of this channel instance (a delivered row is deleted; a decided request's undelivered `created`
+    /// row is dropped by the decision) and then a short settle (the rows are written in the decision transaction, so an empty outbox means every notice was posted).
+    fn wait_outbox_drained(&self) -> Result<()> {
+        wait_for("the approval_notice outbox to drain", || "(rows remain)".to_string(), || {
+            Ok((psql_scalar(&format!("SELECT count(*) FROM approval_notice WHERE channel_instance = '{CHANNEL}'"))? == "0").then_some(()))
+        })?;
+        std::thread::sleep(Duration::from_secs(2));
+        Ok(())
+    }
+
     /// Starts a background run that calls the gated tool and waits for it to park: returns `(task id, run id)`.
     fn start_parked_run(&self, conv: &str, marker: &str) -> Result<(String, String)> {
         let call = json!({"profile": "general", "task": fetch_task(marker)});
@@ -191,6 +201,43 @@ impl Env {
         ensure!(reply.contains("started: subagent general:"), "{reply}");
         let run_id = run("id::text")?;
         Ok((task, run_id))
+    }
+}
+
+const ARGS_ENV: &str = "KUBECLAW_APPROVAL_NOTICE_ARGUMENTS";
+
+/// The value of an env var on the live coordinator Deployment ("" when absent).
+fn live_env(name: &str) -> Result<String> {
+    kubectl(&[
+        "-n", NAMESPACE, "get", "deployment/coordinator", "-o",
+        &format!("jsonpath={{.spec.template.spec.containers[0].env[?(@.name==\"{name}\")].value}}"),
+    ])
+    .map(|s| s.trim().to_string())
+}
+
+/// Sets (`Some`) or removes (`None`) the notice-arguments env on the coordinator and rolls it out, only when it differs. Called BEFORE any
+/// port-forward to the coordinator is opened.
+fn set_args_env(value: Option<&str>) -> Result<()> {
+    let live = live_env(ARGS_ENV)?;
+    let arg = match value {
+        Some(v) if live != v => format!("{ARGS_ENV}={v}"),
+        None if !live.is_empty() => format!("{ARGS_ENV}-"),
+        _ => return Ok(()),
+    };
+    kubectl(&["-n", NAMESPACE, "set", "env", "deployment/coordinator", &arg]).context("kubectl set env on the coordinator")?;
+    restart_deployment_and_wait_stable("coordinator", "app=coordinator")
+}
+
+/// Puts the coordinator's notice-arguments env back as it was, pass or fail.
+struct RestoreArgsEnv {
+    prior: String,
+}
+impl Drop for RestoreArgsEnv {
+    fn drop(&mut self) {
+        let prior = (!self.prior.is_empty()).then_some(self.prior.as_str());
+        if let Err(e) = set_args_env(prior) {
+            eprintln!("parked_approval_notices: FAILED to restore {ARGS_ENV}={:?}; later tests will misbehave: {e:#}", self.prior);
+        }
     }
 }
 
@@ -250,8 +297,8 @@ fn a_parked_run_posts_a_notice_and_deny_code_denies_it() -> Result<()> {
     let text = wait_for("the parked-approval notice", || "(no notice at /unsolicited)".to_string(), || Ok(env.parked_notices()?.into_iter().next()))?;
     let code = check_notice(&text, &sha, marker)?;
     ensure!(!item.to_string().contains(&code), "the code is never in the approval view: {item}");
-    let announced = wait_for("announced", || "(not announced)".to_string(), || Ok((pending_item(&owner, &run_id)?["announced"] == true).then_some(())));
-    ensure!(announced.is_ok(), "the request is marked announced after delivery");
+    wait_for("announced", || "(not announced)".to_string(), || Ok((pending_item(&owner, &run_id)?["announced"] == true).then_some(())))
+        .context("the request is marked announced after delivery")?;
     ensure!(env.parked_notices()?.len() == 1, "exactly one notice: {:?}", env.parked_notices()?);
 
     // Nothing moves on a wrong code or on /approve in the default mode.
@@ -273,7 +320,7 @@ fn a_parked_run_posts_a_notice_and_deny_code_denies_it() -> Result<()> {
     ensure!(status == 200 && closed["state"] == "denied" && closed["resolution"] == "channel", "closed object: HTTP {status} {closed}");
     ensure!(!closed.to_string().contains(&code), "the code is never in the closed view: {closed}");
     // A channel decision writes no follow-up (the decider got the reply).
-    std::thread::sleep(Duration::from_secs(12));
+    env.wait_outbox_drained()?;
     ensure!(env.resolved_notices()?.is_empty(), "no resolved notice after a channel decision: {:?}", env.resolved_notices()?);
     Ok(())
 }
@@ -299,8 +346,48 @@ fn deciding_in_the_api_after_the_notice_posts_one_resolved_notice() -> Result<()
     let resolved = wait_for("the resolved notice", || "(no resolved notice)".to_string(), || Ok(env.resolved_notices()?.into_iter().next()))?;
     ensure!(resolved == "kubeclaw: The request to call `http_get` was approved (in the approval UI).", "resolved text: {resolved:?}");
     await_completed_with(&task, marker)?;
-    std::thread::sleep(Duration::from_secs(12));
+    env.wait_outbox_drained()?;
     ensure!(env.resolved_notices()?.len() == 1, "exactly one resolved notice: {:?}", env.resolved_notices()?);
     ensure!(env.parked_notices()?.len() == 1, "the prompt was not repeated: {:?}", env.parked_notices()?);
+    Ok(())
+}
+
+/// The code of an arguments-mode notice (`... To allow it, reply: /approve CODE. To refuse it, ...`), or empty.
+fn approve_code(text: &str) -> String {
+    text.split_once("To allow it, reply: /approve ")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .map(|c| c.trim_end_matches('.').to_string())
+        .unwrap_or_default()
+}
+
+/// (b) The arguments mode: the notice shows the canonical arguments and offers `/approve CODE`; the owner's `/approve CODE` answers "Approved."
+/// and the run resumes, runs the tool once and completes. Named `z_...` so it runs last (it restarts the coordinator twice).
+#[test]
+fn z_arguments_mode_notice_shows_the_arguments_and_approve_code_approves() -> Result<()> {
+    // Guard first: it restores the env (and rolls out) after `env` below is dropped, whatever happens in between.
+    let _restore = RestoreArgsEnv { prior: live_env(ARGS_ENV)? };
+    set_args_env(Some("true"))?;
+    // `env()` opens the port-forward and starts the adapter AFTER the rollout, so its session is established against the new coordinator.
+    let env = env()?;
+    let owner = owner()?;
+    let conv = unique("pan-conv");
+    let marker = "notice-approve-5813";
+    let (task, run_id) = env.start_parked_run(&conv, marker)?;
+    let item = pending_item(&owner, &run_id)?;
+    let sha = item["arguments_sha256"].as_str().unwrap_or_default().to_string();
+    let text = wait_for("the parked-approval notice", || "(no notice at /unsolicited)".to_string(), || Ok(env.parked_notices()?.into_iter().next()))?;
+    ensure!(text.contains("with these arguments:") && text.contains(&format!("/get?m={marker}")), "the notice shows the canonical arguments: {text:?}");
+    ensure!(text.contains(&format!("arguments fingerprint `{}`", &sha[..12])), "the fingerprint: {text:?}");
+    ensure!(text.contains("To allow it, reply: /approve "), "the notice offers /approve: {text:?}");
+    let code = approve_code(&text);
+    ensure!(code.len() == 6 && code.chars().all(|c| c.is_ascii_alphanumeric()), "a 6-character code in the notice: {text:?}");
+    ensure!(text.contains(&format!("To refuse it, reply: /deny {code}.")), "the notice offers /deny with the same code: {text:?}");
+
+    let (status, body) = env.adapter.say_raw(NATIVE_USER, &conv, &format!("/approve {code}"), &unique("pan-cmd"))?;
+    ensure!(status < 500 && body.contains("Approved."), "/approve: HTTP {status}: {body}");
+    await_completed_with(&task, marker)?;
+    let id = item["id"].as_str().unwrap_or_default();
+    let (status, closed) = owner.get(&format!("/v1/approvals/{id}"))?;
+    ensure!(status == 200 && closed["state"] == "approved" && closed["resolution"] == "channel", "closed object: HTTP {status} {closed}");
     Ok(())
 }

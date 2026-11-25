@@ -224,7 +224,7 @@ fn await_completed_with(task: &str, marker: &str) -> Result<()> {
     Ok(())
 }
 
-/// A background run's gated call parks; the owner sees it on `/v1/approvals` (and nobody is prompted in the channel), approves it, and the
+/// A background run's gated call parks; the owner sees it on `/v1/approvals` (and no approval prompt frame or text is sent), approves it, and the
 /// run resumes, runs the tool once and completes.
 #[test]
 fn a_background_run_parks_on_a_gated_tool_and_completes_when_approved() -> Result<()> {
@@ -236,7 +236,7 @@ fn a_background_run_parks_on_a_gated_tool_and_completes_when_approved() -> Resul
     let item = parked_item(&owner, &run_id, marker)?;
     let id = item["id"].as_str().unwrap_or_default().to_string();
     let sha = item["arguments_sha256"].as_str().unwrap_or_default().to_string();
-    ensure!(env.text_prompts()?.is_empty(), "a background request must reach no channel");
+    ensure!(env.text_prompts()?.is_empty(), "a background request must produce no approval prompt text");
     ensure!(run_col(&task, "parked_call IS NOT NULL")? == "t", "the parked call is stored on the run");
 
     let (status, body) = owner.decide(&id, "approve", &"0".repeat(64))?;
@@ -247,7 +247,7 @@ fn a_background_run_parks_on_a_gated_tool_and_completes_when_approved() -> Resul
     ensure!(status == 200 && body["state"] == "approved" && body["resolution"] == "api", "decision: HTTP {status} {body}");
     await_completed_with(&task, marker)?;
     ensure!(run_col(&task, "parked_call IS NULL")? == "t", "the parked call was consumed");
-    ensure!(env.text_prompts()?.is_empty(), "no channel prompt was ever sent for a background request");
+    ensure!(env.text_prompts()?.is_empty(), "no approval prompt text was ever sent for a background request");
     ensure!(owner.pending()?.iter().all(|i| i["id"] != id.as_str()), "the decided request is no longer pending");
     let (status, closed) = owner.get(&format!("/v1/approvals/{id}"))?;
     ensure!(status == 200 && closed["state"] == "approved", "closed object: HTTP {status} {closed}");
@@ -288,7 +288,7 @@ fn a_parked_request_survives_a_coordinator_restart() -> Result<()> {
     let (status, body) = owner_after.decide(&id, "approve", &sha)?;
     ensure!(status == 200 && body["state"] == "approved", "decision after the restart: HTTP {status} {body}");
     await_completed_with(&task, marker)?;
-    ensure!(env.text_prompts()?.is_empty(), "no channel prompt was ever sent for a background request");
+    ensure!(env.text_prompts()?.is_empty(), "no approval prompt text was ever sent for a background request");
     Ok(())
 }
 
@@ -311,7 +311,7 @@ fn a_denied_parked_request_never_runs_the_tool() -> Result<()> {
         Ok((!t.is_empty()).then_some(t))
     })?;
     ensure!(!text.contains(&format!("/get?m={marker}")), "a denied call must not run the tool: {text}");
-    ensure!(env.text_prompts()?.is_empty(), "no channel prompt was ever sent for a background request");
+    ensure!(env.text_prompts()?.is_empty(), "no approval prompt text was ever sent for a background request");
     Ok(())
 }
 

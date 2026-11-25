@@ -71,7 +71,7 @@ patterns, YAGNI.
   parked rows; resume with pre-approval (P10); agent-pass expiry; config `KUBECLAW_AGENT_RUN_APPROVAL_SECONDS`; metrics.
 - **kc-approval-ui:** render `agent_run` (P12).
 - **Docs:** INSTALL (approvals in runs, parked runs, the env var, how users are told), PROJECT-STATE (risk 300 rewritten;
-  residual risks from 327: background approvals reach no channel; arguments of a parked call stay at rest in the
+  residual risks from 327: background approvals reach no channel (since narrowed: see docs/specs/2026-11-25-v2-parked-approval-notices.md); arguments of a parked call stay at rest in the
   transcript until decided; a grant revoked during a park refuses the call at resume; the per-turn mutex serializes
   approvals within a turn), CHANGELOG, specs notes.
 
