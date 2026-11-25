@@ -19,6 +19,8 @@ pub struct PrincipalEraseCounts {
     pub task_events_removed: u64,
     /// Rows deleted from `hook_notice` for the principal (sent or not).
     pub hook_notices_removed: u64,
+    /// Parked approval notices deleted (A11); never replaced by `resolved` rows.
+    pub approval_notices_removed: u64,
     pub role_bindings_removed: u64,
     pub api_keys_removed: u64,
     pub link_codes_removed: u64,
@@ -141,6 +143,10 @@ pub async fn erase_principal_rows(
     .await?;
     let cancelled_ids: Vec<uuid::Uuid> = c.cancelled_approvals.iter().map(|(id, _, _)| *id).collect();
     crate::approval_request::audit_system_resolution(&mut tx, &cancelled_ids, "cancelled").await.map_err(PrincipalEraseError::Db)?;
+    // docs/specs/2026-11-25-v2-parked-approval-notices.md A11: after the requests are locked and cancelled, drop the principal's notices.
+    c.approval_notices_removed = crate::approval_notice::delete_for_principal(&mut tx, user)
+        .await
+        .map_err(PrincipalEraseError::Db)?;
     // docs/specs/2026-11-21-v2-subagents.md 4.7: the principal's subagent runs hold their task text and result preview.
     c.agent_runs_removed = sqlx::query("DELETE FROM agent_run WHERE principal = $1")
         .bind(user)

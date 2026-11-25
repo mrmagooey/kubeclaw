@@ -151,6 +151,7 @@ async fn park_with(
         &rows,
         &counts(2),
         req(w, approval),
+        None,
         call(approval),
         10,
     )
@@ -355,7 +356,7 @@ async fn park_rejects_a_foreign_principal_or_a_mismatched_approval_id_and_rolls_
     let mut bad = req(&w, ap);
     bad.principal = insert_user(&w.pool, "mallory", None, "active").await;
     assert!(
-        agent_run::park_run(&w.pool, run, o, 0, 1, &[], &counts(1), bad, call(ap), 10)
+        agent_run::park_run(&w.pool, run, o, 0, 1, &[], &counts(1), bad, None, call(ap), 10)
             .await
             .is_err()
     );
@@ -368,6 +369,7 @@ async fn park_rejects_a_foreign_principal_or_a_mismatched_approval_id_and_rolls_
         &[],
         &counts(1),
         req(&w, ap),
+        None,
         call(Uuid::new_v4()),
         10
     )
@@ -1432,7 +1434,7 @@ async fn principal_erase_cancels_pending_parked_requests() {
     let mut r = req(&w, a);
     r.principal = victim;
     assert_eq!(
-        agent_run::park_run(&w.pool, run, o, 0, 1, &[], &counts(1), r, call(a), 10)
+        agent_run::park_run(&w.pool, run, o, 0, 1, &[], &counts(1), r, None, call(a), 10)
             .await
             .unwrap(),
         Park::Parked
@@ -1600,7 +1602,7 @@ async fn an_erase_racing_a_park_leaves_no_orphan_pending_parked_request() {
             if i % 2 == 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(3)).await;
             }
-            agent_run::park_run(&pp, run, o, 0, 1, &[], &counts(1), r, call(a), 10)
+            agent_run::park_run(&pp, run, o, 0, 1, &[], &counts(1), r, None, call(a), 10)
                 .await
                 .unwrap()
         });
@@ -1644,13 +1646,13 @@ async fn park_refuses_a_run_at_the_cap_in_sql() {
     let (run, _t) = claimed(&w, o).await;
     sqlx::query("UPDATE agent_run SET approvals = 10, execution = 10 WHERE id = $1").bind(run).execute(&w.pool).await.unwrap();
     let ap = Uuid::new_v4();
-    let got = agent_run::park_run(&w.pool, run, o, 10, 1, &[], &counts(1), req(&w, ap), call(ap), 10).await.unwrap();
+    let got = agent_run::park_run(&w.pool, run, o, 10, 1, &[], &counts(1), req(&w, ap), None, call(ap), 10).await.unwrap();
     assert_eq!(got, Park::CapReached);
     assert_eq!(status(&w, run).await, "running");
     assert_eq!(state_exists(&w, ap).await, 0);
     // Below the cap the same call parks.
     sqlx::query("UPDATE agent_run SET approvals = 9, execution = 9 WHERE id = $1").bind(run).execute(&w.pool).await.unwrap();
-    let got = agent_run::park_run(&w.pool, run, o, 9, 1, &[], &counts(1), req(&w, ap), call(ap), 10).await.unwrap();
+    let got = agent_run::park_run(&w.pool, run, o, 9, 1, &[], &counts(1), req(&w, ap), None, call(ap), 10).await.unwrap();
     assert_eq!(got, Park::Parked);
 }
 

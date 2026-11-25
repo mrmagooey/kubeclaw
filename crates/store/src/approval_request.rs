@@ -14,7 +14,8 @@ const PRUNE_BATCH_SIZE: i64 = 5000;
 
 const COLUMNS: &str = "a.id, a.principal, u.username, a.turn_id, a.channel_instance, a.conversation_ref, a.tool, \
      a.source, a.reasons, a.rewritten_by, a.arguments_sha256, a.state, a.resolution, a.created_at, a.expires_at, \
-     a.decided_at, a.rationale, a.agent_run_id, r.profile AS agent_profile, r.mode AS agent_mode, a.parked";
+     a.decided_at, a.rationale, a.agent_run_id, r.profile AS agent_profile, r.mode AS agent_mode, a.parked, \
+     (a.announced_at IS NOT NULL) AS announced";
 
 /// A prompt that was just delivered. The row starts `pending`.
 #[derive(Debug, Clone)]
@@ -61,6 +62,8 @@ pub struct ApprovalRow {
     pub agent_mode: Option<String>,
     /// Whether the request is a parked background run's (durable, not registry-backed).
     pub parked: bool,
+    /// Whether the request's channel notice was delivered (`announced_at IS NOT NULL`, docs/specs/2026-11-25-v2-parked-approval-notices.md A7).
+    pub announced: bool,
 }
 
 /// The `authz_audit` row written in the same transaction as a resolution (spec section 5).
@@ -259,6 +262,9 @@ pub async fn prune_resolved_older_than(pool: &PgPool, age: Duration) -> anyhow::
 //   * erasure (conversation, principal) locks the task rows it scrubs, then `SELECT id FROM agent_run ... ORDER BY id FOR UPDATE`, then
 //     cancels those runs' pending parked requests, then deletes. A park that committed earlier is visible to that cancel; a park that
 //     comes later blocks on the run lock and is fenced once the run is deleted.
+// The notice outbox (`approval_notice`, docs/specs/2026-11-25-v2-parked-approval-notices.md A1, A2) comes LAST: every resolution path locks
+// task -> agent_run -> approval_request and only then touches that request's notice rows (`approval_notice::settle_resolved`, in the same
+// transaction as the state change); the notice worker locks request (SKIP LOCKED) -> notice and never a run or a task.
 // `parked_pending_run_uq` (migration 0078) allows one pending parked request per run. Deadlocks (40P01) and serialization failures
 // (40001) are still classified retryable ([`retry_once`]) as a belt and braces.
 
@@ -402,6 +408,13 @@ async fn decide_parked_once(
         tx.rollback().await?;
         return Ok(DecideOutcome::NotFound);
     }
+    // A2: no follow-up for a decision made in the conversation (the decider got a reply); otherwise the surface is the API's or an operator's.
+    let surface = match resolution {
+        "channel" => None,
+        "admin" => Some(crate::approval_notice::Surface::Operator),
+        _ => Some(crate::approval_notice::Surface::ApprovalUi),
+    };
+    crate::approval_notice::settle_resolved(&mut tx, &[approval_id], surface).await?;
     tx.commit().await?;
     Ok(DecideOutcome::Decided { agent_run_id: run, state })
 }
@@ -564,6 +577,7 @@ async fn resolve_one_parked(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<&'
             return Ok(None); // dropping `tx` rolls back
         }
         audit_system_resolution(&mut tx, &[id], "expired").await?;
+        crate::approval_notice::settle_resolved(&mut tx, &[id], Some(crate::approval_notice::Surface::Expiry)).await?;
         "expired"
     } else {
         sqlx::query("UPDATE approval_request SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now() WHERE id = $1")
@@ -571,6 +585,7 @@ async fn resolve_one_parked(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<&'
             .execute(&mut *tx)
             .await?;
         audit_system_resolution(&mut tx, &[id], "cancelled").await?;
+        crate::approval_notice::settle_resolved(&mut tx, &[id], Some(crate::approval_notice::Surface::TaskEnded)).await?;
         "cancelled"
     };
     tx.commit().await?;
@@ -600,7 +615,7 @@ impl std::fmt::Debug for ParkedApproval {
 const PARKED_SELECT: &str = "SELECT a.id, a.principal, u.username, a.turn_id, a.channel_instance, a.conversation_ref, a.tool, \
      a.source, a.reasons, a.rewritten_by, a.arguments_sha256, a.state, a.resolution, a.created_at, a.expires_at, \
      a.decided_at, a.rationale, a.agent_run_id, r.profile AS agent_profile, r.mode AS agent_mode, a.parked, \
-     NULL::text AS canonical_args \
+     (a.announced_at IS NOT NULL) AS announced, NULL::text AS canonical_args \
      FROM approval_request a LEFT JOIN \"user\" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id \
      WHERE a.parked AND a.state = 'pending' AND a.expires_at > now()";
 

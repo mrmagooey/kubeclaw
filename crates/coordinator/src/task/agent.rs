@@ -524,7 +524,7 @@ async fn park(deps: &Arc<TurnDeps>, row: &RunRow, owner: Uuid, task_id: TaskId, 
     let approval_id = request.id;
     let stored = call.stored();
     let batch: Vec<(&str, &Value, Option<i32>)> = rows.iter().map(|(role, content, tokens)| (role.as_str(), content, *tokens)).collect();
-    let written = tokio::time::timeout(AGENT_ATTEMPT_TIMEOUT, agent_run::park_run(&deps.pool, row.id, owner, row.execution, rows_from_seq, &batch, &outcome.counts, request, stored, crate::turn::agent::MAX_RUN_APPROVALS))
+    let written = tokio::time::timeout(AGENT_ATTEMPT_TIMEOUT, agent_run::park_run(&deps.pool, row.id, owner, row.execution, rows_from_seq, &batch, &outcome.counts, request, None, stored, crate::turn::agent::MAX_RUN_APPROVALS))
         .await
         .unwrap_or_else(|_| Err(anyhow::anyhow!("the park transaction timed out")));
     match written {
@@ -548,6 +548,11 @@ async fn park(deps: &Arc<TurnDeps>, row: &RunRow, owner: Uuid, task_id: TaskId, 
         // The pre-check in the run loop refuses a run at the cap before it gets here, so this is a race the SQL bound closes: stop the run.
         Ok(Park::CapReached) => {
             tracing::error!(run = %row.id, "a background subagent run reached its approval cap at the park; the run ends failed");
+            end_failed(deps, row.id, owner, task_id, profile, RUN_FAILED_TEXT, guard).await;
+        }
+        // Only possible with a notice (none is passed until the coordinator renders one): the run ends failed rather than park without a code.
+        Ok(Park::CodeCollision) => {
+            tracing::error!(run = %row.id, "a parked request's channel code collided; the run ends failed");
             end_failed(deps, row.id, owner, task_id, profile, RUN_FAILED_TEXT, guard).await;
         }
         Ok(Park::Fenced) => {
