@@ -13,6 +13,7 @@ use kubeclaw_store::approval_notice as store;
 use sqlx::PgPool;
 
 use crate::channel::registry::RouteOutcome;
+use crate::turn::approval::{ApprovalEvent, ApprovalRegistry, ApprovalView};
 use crate::turn::{OutboundRich, OutboundSink};
 
 /// The worker's tick.
@@ -33,13 +34,13 @@ enum Step {
 
 /// One sweep; returns how many notices were sent. Prunes first, then serves only instances with a live session so an offline adapter's
 /// backlog cannot crowd a healthy one out.
-pub async fn run_parked_notice_pass(pool: &PgPool, outbound: &dyn OutboundSink) -> anyhow::Result<usize> {
+pub async fn run_parked_notice_pass(pool: &PgPool, outbound: &dyn OutboundSink, approvals: Option<&ApprovalRegistry>) -> anyhow::Result<usize> {
     store::prune(pool).await?;
     let live: Vec<String> = store::pending_instances(pool).await?.into_iter().filter(|i| outbound.has_session(i)).collect();
     let mut sent = 0;
     for instance in live {
         for _ in 0..BATCH {
-            match deliver_one(pool, outbound, &instance).await {
+            match deliver_one(pool, outbound, approvals, &instance).await {
                 Ok(Step::Sent) => sent += 1,
                 Ok(Step::Dropped) => {}
                 Ok(Step::Stop) => break,
@@ -53,7 +54,7 @@ pub async fn run_parked_notice_pass(pool: &PgPool, outbound: &dyn OutboundSink) 
     Ok(sent)
 }
 
-async fn deliver_one(pool: &PgPool, outbound: &dyn OutboundSink, instance: &str) -> anyhow::Result<Step> {
+async fn deliver_one(pool: &PgPool, outbound: &dyn OutboundSink, approvals: Option<&ApprovalRegistry>, instance: &str) -> anyhow::Result<Step> {
     // Everything below runs on `tx`: no second pool connection is needed while the request lock is held.
     let mut tx = pool.begin().await?;
     let Some(n) = store::claim_next(&mut tx, &[instance.to_string()]).await? else {
@@ -87,6 +88,14 @@ async fn deliver_one(pool: &PgPool, outbound: &dyn OutboundSink, instance: &str)
     match sent {
         Ok(Ok(RouteOutcome::Delivered | RouteOutcome::Buffered | RouteOutcome::Deduped)) => {
             store::commit_delivered(tx, &n).await?;
+            // Live UI cards learn `announced: true`: the UI upserts by id on `approval.created`, so the full view is re-sent (best effort).
+            if let (Some(approvals), store::Kind::Created) = (approvals, n.kind) {
+                match kubeclaw_store::approval_request::get(pool, n.approval_id).await {
+                    Ok(Some(row)) => approvals.emit(ApprovalEvent::Created(ApprovalView::from(&row))),
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!(error = ?e, "reading an announced request to refresh the approval stream failed; the UI sees it on the next read"),
+                }
+            }
             Ok(Step::Sent)
         }
         Ok(Ok(other)) => {
@@ -108,13 +117,13 @@ async fn deliver_one(pool: &PgPool, outbound: &dyn OutboundSink, instance: &str)
 }
 
 /// The first pass runs at once, then one every `every`; a panic inside a pass is logged and the loop continues.
-pub fn spawn_parked_notice_worker(pool: PgPool, outbound: Arc<dyn OutboundSink>, every: Duration) -> tokio::task::JoinHandle<()> {
+pub fn spawn_parked_notice_worker(pool: PgPool, outbound: Arc<dyn OutboundSink>, approvals: Arc<crate::turn::control::TurnControl>, every: Duration) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            match AssertUnwindSafe(run_parked_notice_pass(&pool, outbound.as_ref())).catch_unwind().await {
+            match AssertUnwindSafe(run_parked_notice_pass(&pool, outbound.as_ref(), Some(approvals.approvals()))).catch_unwind().await {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => tracing::error!(error = ?e, "parked approval notice pass failed"),
                 Err(panic) => tracing::error!(panic = %crate::panic_message(&*panic), "parked approval notice pass panicked; continuing"),

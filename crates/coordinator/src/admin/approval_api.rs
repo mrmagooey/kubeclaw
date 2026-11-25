@@ -450,7 +450,7 @@ async fn events_route(State(state): State<Arc<AdminState>>, headers: HeaderMap) 
     let mut events = state.turns.approvals().subscribe();
     // P8: the snapshot is the registry's entries plus the stored parked rows (the source of truth after a restart).
     let snapshot = merged(state.turns.approvals().pending_for(principal), parked_views(&state, principal).await?);
-    let in_snapshot: HashSet<Uuid> = snapshot.iter().map(|v| v.id).collect();
+    let in_snapshot: HashSet<(Uuid, bool)> = snapshot.iter().map(|v| (v.id, v.announced)).collect();
     let keepalive = state.approval_keepalive;
     let stream = async_stream::stream! {
         let _permit = permit;
@@ -461,8 +461,9 @@ async fn events_route(State(state): State<Arc<AdminState>>, headers: HeaderMap) 
             tokio::select! {
                 ev = events.recv() => match ev {
                     Ok(ApprovalEvent::Created(v)) if v.principal == principal => {
-                        // Already in the snapshot: it was created between the subscription and the read.
-                        if !in_snapshot.contains(&v.id) {
+                        // Already in the snapshot (same announced state): it was created between the subscription and the read. A re-send
+                        // with `announced` flipped (the parked notice was delivered) is new information and passes.
+                        if !in_snapshot.contains(&(v.id, v.announced)) {
                             yield Ok(sse_event("approval.created", &to_json(&v)));
                         }
                     }

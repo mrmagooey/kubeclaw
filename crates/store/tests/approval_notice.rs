@@ -869,3 +869,20 @@ async fn resolve_stale_never_touches_a_parked_request() {
     assert_eq!(ar::get(&w.pool, a).await.unwrap().unwrap().state, "pending");
     assert_eq!(kinds(&w, a).await, ["created"]);
 }
+
+#[tokio::test]
+async fn prune_also_removes_created_rows_of_requests_no_longer_pending() {
+    // The state an older binary leaves after a rollback: a resolver that did not know the outbox left the `created` row behind.
+    let w = world().await;
+    let (_r, _t, a) = parked_with(&w, "AAA111", false).await;
+    let (_r2, _t2, b) = parked_with(&w, "BBB222", false).await;
+    sqlx::query("UPDATE approval_request SET state = 'expired' WHERE id = $1")
+        .bind(a)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(kinds(&w, a).await, ["created"]);
+    assert_eq!(an::prune(&w.pool).await.unwrap(), 1);
+    assert!(kinds(&w, a).await.is_empty());
+    assert_eq!(kinds(&w, b).await, ["created"], "the pending request keeps its notice");
+}

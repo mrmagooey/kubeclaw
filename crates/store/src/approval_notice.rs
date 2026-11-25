@@ -330,9 +330,13 @@ pub async fn delete(conn: &mut PgConnection, id: i64) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Deletes undelivered `resolved` rows older than 24 hours by the database clock. Returns how many.
+/// Deletes undelivered `resolved` rows older than 24 hours by the database clock, and `created` rows whose request is no longer pending
+/// (left by an older binary after a rollback). Returns how many.
 pub async fn prune(pool: &PgPool) -> anyhow::Result<u64> {
-    Ok(sqlx::query("DELETE FROM approval_notice WHERE kind = 'resolved' AND created_at < now() - make_interval(secs => $1)")
+    Ok(sqlx::query(
+        "DELETE FROM approval_notice n WHERE (n.kind = 'resolved' AND n.created_at < now() - make_interval(secs => $1)) \
+         OR (n.kind = 'created' AND NOT EXISTS (SELECT 1 FROM approval_request r WHERE r.id = n.approval_id AND r.state = 'pending'))",
+    )
         .bind(RESOLVED_MAX_AGE.as_secs() as f64)
         .execute(pool)
         .await

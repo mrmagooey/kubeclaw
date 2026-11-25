@@ -885,11 +885,16 @@ async fn run_server_inner(
     );
     // docs/specs/2026-11-25-v2-parked-approval-notices.md A1: the announcements of parked background approvals (and the one follow-up once
     // resolved elsewhere), delivered to the run's conversation while the adapter has a live session.
-    let _parked_notice_worker = kubeclaw_coordinator::parked_notice::spawn_parked_notice_worker(
-        pool.clone(),
-        sink.clone(),
-        kubeclaw_coordinator::parked_notice::TICK,
-    );
+    // KUBECLAW_PARKED_APPROVAL_NOTICES=false: no worker at all, so already-queued notices are not delivered either (they wait, and are
+    // dropped with their request or by the next enabled worker's prune).
+    let _parked_notice_worker = config.parked_approval_notices.then(|| {
+        kubeclaw_coordinator::parked_notice::spawn_parked_notice_worker(
+            pool.clone(),
+            sink.clone(),
+            turn_control.clone(),
+            kubeclaw_coordinator::parked_notice::TICK,
+        )
+    });
     let coordinator_model = std::env::var("KUBECLAW_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
     let deps = Arc::new(TurnDeps {
         services: service_ctx.clone(),
