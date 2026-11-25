@@ -972,6 +972,7 @@ async fn approval_gate(
     let asked: Vec<(&str, Option<&str>)> =
         asked_by.iter().map(|a| (a.capability.as_str(), a.reason.as_deref())).collect();
     let mut view = approval::ApprovalView {
+        announced: false,
         id: uuid::Uuid::new_v4(),
         principal: ctx.principal,
         state: approval::ApprovalState::Pending,

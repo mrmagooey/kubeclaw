@@ -43,6 +43,7 @@ fn fixture() -> Fixture {
         expires_at,
     };
     let view = ApprovalView {
+        announced: false,
         id,
         principal: PrincipalId(principal),
         state: ApprovalState::Pending,

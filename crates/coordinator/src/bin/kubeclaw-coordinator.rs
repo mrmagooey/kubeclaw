@@ -883,6 +883,13 @@ async fn run_server_inner(
         sink.clone(),
         std::time::Duration::from_secs(config.hook_notice_tick_secs),
     );
+    // docs/specs/2026-11-25-v2-parked-approval-notices.md A1: the announcements of parked background approvals (and the one follow-up once
+    // resolved elsewhere), delivered to the run's conversation while the adapter has a live session.
+    let _parked_notice_worker = kubeclaw_coordinator::parked_notice::spawn_parked_notice_worker(
+        pool.clone(),
+        sink.clone(),
+        kubeclaw_coordinator::parked_notice::TICK,
+    );
     let coordinator_model = std::env::var("KUBECLAW_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
     let deps = Arc::new(TurnDeps {
         services: service_ctx.clone(),

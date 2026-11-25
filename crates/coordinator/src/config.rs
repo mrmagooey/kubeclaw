@@ -103,6 +103,14 @@ pub struct CoordinatorConfig {
     /// `KUBECLAW_TOOL_RATIONALE` (`on|off`, default `on`, docs/specs/2026-11-21-v2-tool-call-rationale.md D13): whether every tool
     /// definition sent to the model carries the optional `kubeclaw_rationale` property. `off` stops injection only; stripping stays.
     pub tool_rationale: bool,
+    /// `KUBECLAW_PARKED_APPROVAL_NOTICES` (`true|false`, default `true`, docs/specs/2026-11-25-v2-parked-approval-notices.md A6): whether a
+    /// parked background approval is announced in the run's conversation (with a code for `/deny`). `false` = no notices and no codes.
+    pub parked_approval_notices: bool,
+    /// `KUBECLAW_APPROVAL_NOTICE_ARGUMENTS` (`true|false`, default `false`, A3): whether the notice shows the canonical arguments and
+    /// accepts `/approve CODE`.
+    pub approval_notice_arguments: bool,
+    /// `KUBECLAW_APPROVAL_UI_URL` (optional, A6): `https`, no query or fragment; notices link to `<url>#approval=<id>`.
+    pub approval_ui_url: Option<String>,
     /// `KUBECLAW_AGENT_MAX_PER_TURN` (default 8, `1..=32`, docs/specs/2026-11-21-v2-subagents.md Q12): `run_agent` plus `start_agent` starts per turn.
     pub agent_max_per_turn: u32,
     /// `KUBECLAW_AGENT_MAX_DEADLINE_SECONDS` (default 3600, `30..=86400`): the clamp of a background run's `deadline_seconds`.
@@ -241,6 +249,9 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("agent_max_run_depth", &self.agent_max_run_depth)
             .field("model_windows", &self.model_windows)
             .field("tool_rationale", &self.tool_rationale)
+            .field("parked_approval_notices", &self.parked_approval_notices)
+            .field("approval_notice_arguments", &self.approval_notice_arguments)
+            .field("approval_ui_url", &self.approval_ui_url)
             .field("oidc_issuer", &self.oidc_issuer)
             .field("oidc_clock_skew_secs", &self.oidc_clock_skew_secs)
             .field("hook_notice_tick_secs", &self.hook_notice_tick_secs)
@@ -480,6 +491,11 @@ impl CoordinatorConfig {
         let turn_tool_concurrency =
             parse_turn_tool_concurrency(std::env::var_os("KUBECLAW_TURN_TOOL_CONCURRENCY").as_deref())?;
         let tool_rationale = parse_tool_rationale(std::env::var_os("KUBECLAW_TOOL_RATIONALE").as_deref())?;
+        let parked_approval_notices =
+            parse_true_false("KUBECLAW_PARKED_APPROVAL_NOTICES", std::env::var_os("KUBECLAW_PARKED_APPROVAL_NOTICES").as_deref(), true)?;
+        let approval_notice_arguments =
+            parse_true_false("KUBECLAW_APPROVAL_NOTICE_ARGUMENTS", std::env::var_os("KUBECLAW_APPROVAL_NOTICE_ARGUMENTS").as_deref(), false)?;
+        let approval_ui_url = parse_approval_ui_url(std::env::var_os("KUBECLAW_APPROVAL_UI_URL").as_deref())?;
         let agent_max_per_turn = parse_agent_max_per_turn(std::env::var_os("KUBECLAW_AGENT_MAX_PER_TURN").as_deref())?;
         let agent_max_deadline_seconds =
             parse_agent_max_deadline_seconds(std::env::var_os("KUBECLAW_AGENT_MAX_DEADLINE_SECONDS").as_deref())?;
@@ -516,6 +532,9 @@ impl CoordinatorConfig {
             approval_max_args_bytes,
             turn_tool_concurrency,
             tool_rationale,
+            parked_approval_notices,
+            approval_notice_arguments,
+            approval_ui_url,
             agent_max_per_turn,
             agent_max_deadline_seconds,
             agent_max_background,
@@ -990,6 +1009,38 @@ pub fn parse_tool_rationale(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<boo
     }
 }
 
+/// Parses a boolean variable: unset = `default`; otherwise exactly `true` or `false` (lowercase, UTF-8). Anything else is a startup error
+/// naming the variable.
+pub fn parse_true_false(var: &str, raw: Option<&std::ffi::OsStr>, default: bool) -> anyhow::Result<bool> {
+    match raw.map(|r| r.to_str()) {
+        None => Ok(default),
+        Some(Some("true")) => Ok(true),
+        Some(Some("false")) => Ok(false),
+        Some(_) => anyhow::bail!("{var} must be `true` or `false`"),
+    }
+}
+
+/// Parses `KUBECLAW_APPROVAL_UI_URL` (docs/specs/2026-11-25-v2-parked-approval-notices.md A6): unset = no link; otherwise an `https` URL with a
+/// host, no userinfo, no query, no fragment and no whitespace or control character (a path is allowed; one trailing `/` is dropped so the
+/// link is `<url>#approval=<id>`). Anything else is a startup error naming the variable (fail closed).
+pub fn parse_approval_ui_url(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<Option<String>> {
+    const VAR: &str = "KUBECLAW_APPROVAL_UI_URL";
+    let Some(raw) = raw else { return Ok(None) };
+    let Some(s) = raw.to_str() else { anyhow::bail!("{VAR} must be UTF-8") };
+    let Some(rest) = s.strip_prefix("https://") else { anyhow::bail!("{VAR} must be an https URL") };
+    if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        anyhow::bail!("{VAR} must not contain whitespace or control characters");
+    }
+    if s.contains('?') || s.contains('#') {
+        anyhow::bail!("{VAR} must not have a query or a fragment");
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.starts_with(':') {
+        anyhow::bail!("{VAR} must have a host and no userinfo");
+    }
+    Ok(Some(s.trim_end_matches('/').to_string()))
+}
+
 /// Parses `KUBECLAW_TURN_MAX_SECONDS`: unset = 3600 s; otherwise ASCII digits only (no sign, no
 /// whitespace, no non-UTF-8: a lossy read would silently become the default or another number)
 /// with a value in `1..=604800`. Anything else is a startup error naming the variable
@@ -1014,6 +1065,9 @@ mod tests {
         "KUBECLAW_TURN_MAX_SECONDS",
         "KUBECLAW_TURN_TOOL_CONCURRENCY",
         "KUBECLAW_TOOL_RATIONALE",
+        "KUBECLAW_PARKED_APPROVAL_NOTICES",
+        "KUBECLAW_APPROVAL_NOTICE_ARGUMENTS",
+        "KUBECLAW_APPROVAL_UI_URL",
         "KUBECLAW_AGENT_MAX_PER_TURN",
         "KUBECLAW_AGENT_MAX_DEADLINE_SECONDS",
         "KUBECLAW_AGENT_MAX_BACKGROUND",
@@ -1332,6 +1386,9 @@ mod tests {
             approval_max_args_bytes: crate::turn::approval::DEFAULT_APPROVAL_MAX_ARGS_BYTES,
             turn_tool_concurrency: DEFAULT_TURN_TOOL_CONCURRENCY,
             tool_rationale: true,
+            parked_approval_notices: true,
+            approval_notice_arguments: false,
+            approval_ui_url: None,
             agent_max_per_turn: crate::turn::control::DEFAULT_AGENT_MAX_PER_TURN,
             agent_max_deadline_seconds: crate::turn::control::DEFAULT_AGENT_MAX_DEADLINE_SECONDS,
             agent_max_background: crate::turn::control::DEFAULT_AGENT_MAX_BACKGROUND,
@@ -2064,6 +2121,74 @@ mod tests {
             let err = p(Some(bad)).unwrap_err().to_string();
             assert!(err.contains("KUBECLAW_TOOL_RATIONALE"), "{bad:?}: {err}");
         }
+    }
+
+    #[test]
+    fn parked_notice_settings_parse_and_fail_closed() {
+        use std::ffi::OsStr;
+        let b = |v: &str, s: Option<&str>, d| parse_true_false(v, s.map(OsStr::new), d);
+        assert!(b("V", None, true).unwrap());
+        assert!(!b("V", None, false).unwrap());
+        assert!(!b("V", Some("false"), true).unwrap());
+        assert!(b("V", Some("true"), false).unwrap());
+        for bad in ["", "on", "TRUE", "1", " true", "no"] {
+            assert!(b("KUBECLAW_X", Some(bad), true).unwrap_err().to_string().contains("KUBECLAW_X"), "{bad:?}");
+        }
+        let u = |s: Option<&str>| parse_approval_ui_url(s.map(OsStr::new));
+        assert_eq!(u(None).unwrap(), None);
+        assert_eq!(u(Some("https://ui.example.com")).unwrap().as_deref(), Some("https://ui.example.com"));
+        assert_eq!(u(Some("https://ui.example.com/kca/")).unwrap().as_deref(), Some("https://ui.example.com/kca"), "a trailing path is allowed");
+        assert_eq!(u(Some("https://ui.example.com:8443/a/b")).unwrap().as_deref(), Some("https://ui.example.com:8443/a/b"));
+        for bad in [
+            "", "http://ui.example.com", "ui.example.com", "https://", "https:///x", "https://ui.example.com/?a=1", "https://ui.example.com?a",
+            "https://ui.example.com/#x", "https://ui.example.com#", "https://u@ui.example.com", "https://ui .example.com", "https://ui.example.com/\n",
+            "HTTPS://ui.example.com", "ftp://x", "javascript:alert(1)",
+        ] {
+            let err = u(Some(bad)).unwrap_err().to_string();
+            assert!(err.contains("KUBECLAW_APPROVAL_UI_URL"), "{bad:?}: {err}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert!(parse_approval_ui_url(Some(OsStr::from_bytes(b"https://a\xff"))).is_err(), "non-UTF-8");
+        }
+    }
+
+    #[test]
+    fn from_env_reads_parked_notice_settings() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_all();
+        for (k, v) in [
+            ("KUBECLAW_DATABASE_URL", "postgres://u:p@postgres:5432/k"),
+            ("KUBECLAW_NAMESPACE", "ns"),
+            ("KUBECLAW_CATALOG_PATH", "/c.json"),
+            ("KUBECLAW_KEYRING_PATH", "/k.json"),
+            ("KUBECLAW_BROKER_ANTHROPIC_BASE_URL", "http://b/anthropic"),
+            ("KUBECLAW_RESTRICTED_DNS_IP", "10.0.0.1"),
+            ("KUBECLAW_WORKSPACE_INIT_IMAGE", "img"),
+        ] {
+            std::env::set_var(k, v);
+        }
+        let c = CoordinatorConfig::from_env().unwrap();
+        assert!(c.parked_approval_notices && !c.approval_notice_arguments && c.approval_ui_url.is_none(), "defaults");
+        std::env::set_var("KUBECLAW_PARKED_APPROVAL_NOTICES", "false");
+        std::env::set_var("KUBECLAW_APPROVAL_NOTICE_ARGUMENTS", "true");
+        std::env::set_var("KUBECLAW_APPROVAL_UI_URL", "https://ui.example.com/x");
+        let c = CoordinatorConfig::from_env().unwrap();
+        assert!(!c.parked_approval_notices && c.approval_notice_arguments);
+        assert_eq!(c.approval_ui_url.as_deref(), Some("https://ui.example.com/x"));
+        for (var, bad) in [
+            ("KUBECLAW_PARKED_APPROVAL_NOTICES", "off"),
+            ("KUBECLAW_APPROVAL_NOTICE_ARGUMENTS", "1"),
+            ("KUBECLAW_APPROVAL_UI_URL", "http://ui.example.com"),
+        ] {
+            let good = std::env::var(var).unwrap();
+            std::env::set_var(var, bad);
+            let err = CoordinatorConfig::from_env().unwrap_err().to_string();
+            assert!(err.contains(var), "{var}: {err}");
+            std::env::set_var(var, good);
+        }
+        clear_all();
     }
 
     #[test]
