@@ -93,14 +93,12 @@ fn park_batch(to: &str) -> Vec<StreamEvent> {
     ev
 }
 
-fn parent_script(profile: &str) -> Vec<Vec<StreamEvent>> {
-    vec![
-        vec![
-            StreamEvent::ToolCall { id: "c1".into(), name: START.into(), arguments: json!({"profile": profile, "task": "go"}) },
-            StreamEvent::End { stop_reason: "tool_use".into() },
-        ],
-        text("started"),
-    ]
+fn parent_script(profile: &str, starts: usize) -> Vec<Vec<StreamEvent>> {
+    let mut calls: Vec<StreamEvent> = (1..=starts)
+        .map(|i| StreamEvent::ToolCall { id: format!("c{i}"), name: START.into(), arguments: json!({"profile": profile, "task": format!("go {i}")}) })
+        .collect();
+    calls.push(StreamEvent::End { stop_reason: "tool_use".into() });
+    vec![calls, text("started")]
 }
 
 // ------------------------------------------------------------------------------------------------ logs
@@ -182,6 +180,12 @@ async fn world(profile: &str, runs: Vec<Vec<StreamEvent>>, settings: ParkedNotic
 }
 
 async fn world_unparked(profile: &str, runs: Vec<Vec<StreamEvent>>, settings: ParkedNoticeSettings, ttl: Duration) -> H {
+    world_gen(profile, runs, settings, ttl, kubeclaw_coordinator::turn::approval::generate_code, 1).await
+}
+
+/// `world_unparked` with the channel-code generator replaced (the test seam of `TurnControl::with_code_generator`), and the parent turn
+/// starting `starts` background runs.
+async fn world_gen(profile: &str, runs: Vec<Vec<StreamEvent>>, settings: ParkedNoticeSettings, ttl: Duration, generator: fn() -> String, starts: usize) -> H {
     let _ = log_buf();
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let cred = format!("cred-{}", Uuid::new_v4().simple());
@@ -230,13 +234,13 @@ async fn world_unparked(profile: &str, runs: Vec<Vec<StreamEvent>>, settings: Pa
         sqlx::query("INSERT INTO role_permission (role_id, verb, resource) SELECT id, 'invoke', $1 FROM role WHERE name = 'unverified-ceiling'").bind(resource).execute(&pool).await.unwrap();
     }
 
-    let router = Arc::new(Router { parent: FakeLlm::scripted(parent_script(profile)), runs: Mutex::new(runs.into()), reqs: Mutex::default() });
+    let router = Arc::new(Router { parent: FakeLlm::scripted(parent_script(profile, starts)), runs: Mutex::new(runs.into()), reqs: Mutex::default() });
     let out = |n: &str| JobResult::Ok(json!({"content": [{"type": "text", "text": format!("{n}-out")}], "isError": false}));
     let jobs = Arc::new(FakeJobRunner::new(HashMap::from([("plain".to_string(), out("plain"))])));
     let send = McpTool { name: "send".into(), description: "d".into(), input_schema: json!({"type": "object", "required": ["to"], "properties": {"to": {"type": "string"}}}) };
     let results = HashMap::from([("send".to_string(), CallResult { content: json!([{"type": "text", "text": "mail-sent"}]), is_error: false })]);
     let cap = Arc::new(FakeCapability::new(vec![send], results));
-    let turns = Arc::new(TurnControl::default().with_agent_run_approval(ttl).with_parked_notices(settings));
+    let turns = Arc::new(TurnControl::default().with_agent_run_approval(ttl).with_parked_notices(settings).with_code_generator(generator));
     let registry = Arc::new(ConnectionRegistry::new());
     let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
     let mut d = common::rich_deps(pool.clone(), router.clone(), cap.clone(), sink.clone());
@@ -258,6 +262,22 @@ async fn world_unparked(profile: &str, runs: Vec<Vec<StreamEvent>>, settings: Pa
     ctx.kind = TurnKind::Inbound;
     tokio::time::timeout(WAIT, run_turn(&h.deps, ctx, Some("hi".to_string()), Vec::new())).await.expect("the parent turn").expect("the parent turn");
     h
+}
+
+/// A bare pending parked request of `principal` in the world's conversation, holding `code` (no run: only lookups and collisions see it).
+async fn insert_decoy(pool: &PgPool, principal: Uuid, code: &str) {
+    sqlx::query(
+        "INSERT INTO approval_request (id, principal, turn_id, channel_instance, conversation_ref, tool, source, reasons, arguments_sha256, expires_at, parked, channel_code_hash) \
+         VALUES ($1, $2, 't', $3, $4, 'mail__send', '{}'::jsonb, '[]'::jsonb, 'abc', now() + interval '1 hour', true, $5)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(principal)
+    .bind(INSTANCE)
+    .bind(CONV)
+    .bind(kubeclaw_coordinator::turn::approval::code_hash(code))
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 async fn serve(service: ChannelServiceImpl) -> SocketAddr {
@@ -429,7 +449,7 @@ async fn say(h: &H, native: &str, conv: &str, text: &str) -> String {
 }
 
 /// The one failure reply of every command that matches nothing.
-fn failure(_code: &str) -> String {
+fn failure() -> String {
     format!("no_pending_approval: {NO_MATCH}")
 }
 
@@ -533,7 +553,7 @@ fn oversized_arguments_fall_back_to_the_deny_only_text() {
         t,
         "kubeclaw: A background task (profile `p`) is waiting for your approval to call `mail__send` (arguments fingerprint `0123456789ab`). \
          Review and approve it in the approval UI: https://ui.example.com/kca#approval=00000000-0000-0000-0000-000000000000. \
-         To refuse it here, reply: /deny AB2CD3. Expires at 13:45 UTC."
+         To refuse it here, reply: /deny AB2CD3. Expires at 2026-11-25 13:45 UTC."
     );
     let (t, approve) = kubeclaw_coordinator::turn::approval::render_parked_notice(&settings, &input("{\"a\":1}", 4000));
     assert!(approve && t.contains("{\"a\":1}") && t.contains("/approve AB2CD3"), "{t}");
@@ -560,7 +580,7 @@ async fn deny_by_the_owner_denies_the_request_and_sends_no_resolved_notice() {
     assert!(resolved_notices(&h).is_empty());
     assert_eq!(notice_rows(&h.pool).await, 0);
     // The code is spent.
-    assert_eq!(say(&h, ALICE, CONV, &format!("/deny {code}")).await, failure(&code));
+    assert_eq!(say(&h, ALICE, CONV, &format!("/deny {code}")).await, failure());
     // The run resumes with the refusal and finishes.
     resume(&h).await;
     assert_eq!(run_status(&h.pool).await, "completed");
@@ -600,7 +620,7 @@ async fn a_wrong_code_another_conversation_another_principal_or_an_expired_reque
     let h = world("pn_scope", run_ok(vec![text("REPORT")]), args_mode(), HOUR).await;
     let (_, code) = announced(&h).await;
     let wrong = if code.starts_with('A') { "BBBBBB" } else { "AAAAAA" };
-    let fail = failure(&code);
+    let fail = failure();
     assert_eq!(say(&h, ALICE, CONV, &format!("/approve {wrong}")).await, fail, "a wrong code");
     assert_eq!(say(&h, ALICE, CONV, "/deny nope").await, fail, "a malformed code");
     assert_eq!(say(&h, ALICE, "thread-2", &format!("/approve {code}")).await, fail, "another conversation");
@@ -623,39 +643,90 @@ async fn a_wrong_code_another_conversation_another_principal_or_an_expired_reque
 async fn another_principal_learns_nothing_about_a_code_not_even_the_ui_hint() {
     let h = world("pn_oracle", run_ok(vec![text("REPORT")]), default_mode(), HOUR).await;
     let (_, code) = announced(&h).await;
-    assert_eq!(say(&h, BOB, CONV, &format!("/approve {code}")).await, failure(&code), "no oracle for another principal");
-    assert_eq!(say(&h, BOB, CONV, &format!("/deny {code}")).await, failure(&code));
+    assert_eq!(say(&h, BOB, CONV, &format!("/approve {code}")).await, failure(), "no oracle for another principal");
+    assert_eq!(say(&h, BOB, CONV, &format!("/deny {code}")).await, failure());
     assert_eq!(the_request(&h.pool).await.1, "pending");
     assert_eq!(say(&h, ALICE, CONV, &format!("/approve {code}")).await, IN_UI, "the owner still gets the hint");
+}
+
+/// The principal id of a linked native identity.
+async fn principal_of(pool: &PgPool, native: &str) -> Uuid {
+    sqlx::query_scalar("SELECT user_id FROM identity WHERE subject = $1").bind(native).fetch_one(pool).await.unwrap()
 }
 
 #[tokio::test]
 async fn ten_failed_codes_lock_the_key_out_for_that_principal_only() {
     let h = world("pn_limit", run_ok(vec![text("REPORT")]), default_mode(), HOUR).await;
     let (_, code) = announced(&h).await;
-    let fail = failure(&code);
+    let fail = failure();
     let wrong = if code.starts_with('A') { "BBBBBB" } else { "AAAAAA" };
+    // Bob owns a pending parked request of his own in the same conversation (a bare row: only the lookup is exercised, the default mode
+    // answers `/approve` with the UI hint).
+    let bob_code = if code == "BCD234" { "BCD235" } else { "BCD234" };
+    insert_decoy(&h.pool, principal_of(&h.pool, BOB).await, bob_code).await;
     for i in 0..10 {
         assert_eq!(say(&h, ALICE, CONV, &format!("/deny {wrong}")).await, fail, "failure {i}");
     }
     // The right code is now answered with the failure text, without a lookup, and nothing moves.
     assert_eq!(say(&h, ALICE, CONV, &format!("/deny {code}")).await, fail, "blocked");
-    assert_eq!(the_request(&h.pool).await.1, "pending");
-    // Bob's failures were never counted against alice, and alice's block is not bob's: bob's wrong codes keep failing normally.
+    assert_eq!(say(&h, ALICE, CONV, &format!("/approve {code}")).await, fail, "blocked, also for /approve");
+    let state: String = sqlx::query_scalar("SELECT state FROM approval_request WHERE agent_run_id IS NOT NULL").fetch_one(&h.pool).await.unwrap();
+    assert_eq!(state, "pending");
+    // Alice's block is not bob's: bob's wrong codes fail normally and his own CORRECT code is still looked up and found.
     assert_eq!(say(&h, BOB, CONV, &format!("/deny {wrong}")).await, fail);
+    assert_eq!(say(&h, BOB, CONV, &format!("/approve {bob_code}")).await, IN_UI, "bob is not blocked");
 }
 
+/// Only failed PARKED lookups count. Nine of them, then a registry match of a live main-turn approval of the same conversation, a parked
+/// hit answered with the UI hint and another registry match: none of these count, so the tenth parked lookup (the right code) still decides.
+/// (Counting registry matches or UI hints would make the tenth call the tenth recorded failure and block it.)
 #[tokio::test]
-async fn registry_path_failures_are_not_counted_by_the_limiter() {
-    // Twelve failures that all hit the registry path would lock the parked path if they were counted; a registry MATCH must keep working.
-    // Here there is no live main-turn code, so every failure falls through to the parked lookup and is counted: nine, then the right code works.
+async fn registry_matches_and_ui_hints_are_not_counted_by_the_limiter() {
+    use kubeclaw_coordinator::turn::approval::{ApprovalState, ApprovalView};
+    use kubeclaw_coordinator::turn::control::{Owner, SlotKey};
     let h = world("pn_limit9", run_ok(vec![text("REPORT")]), default_mode(), HOUR).await;
     let (_, code) = announced(&h).await;
     let wrong = if code.starts_with('A') { "BBBBBB" } else { "AAAAAA" };
-    for _ in 0..9 {
-        assert_eq!(say(&h, ALICE, CONV, &format!("/deny {wrong}")).await, failure(&code));
+    let alice = kubeclaw_store::PrincipalId(principal_of(&h.pool, ALICE).await);
+    let key = SlotKey::new(INSTANCE, CONV);
+    let register = |n: u128| {
+        let view = ApprovalView {
+            id: Uuid::from_u128(n),
+            principal: alice,
+            state: ApprovalState::Pending,
+            resolution: None,
+            tool: "mail__send".into(),
+            source: json!({}),
+            reasons: json!([]),
+            rewritten_by: None,
+            arguments_sha256: "0".repeat(64),
+            turn_id: "main-turn".into(),
+            channel_instance: INSTANCE.into(),
+            conversation_ref: CONV.into(),
+            created_at: chrono::Utc::now(),
+            expires_at: chrono::Utc::now(),
+            decided_at: None,
+            rationale: None,
+            agent_run: None,
+            parked: false,
+            announced: false,
+        };
+        h.deps.turn_control.approvals().register(&key, Owner::new(alice, ALICE), view, "{}".into(), HOUR).expect("the slot is free")
+    };
+    let live = register(1);
+    for i in 0..9 {
+        assert_eq!(say(&h, ALICE, CONV, &format!("/deny {wrong}")).await, failure(), "parked miss {i}");
     }
+    // A registry match (the live main-turn code wins and never reaches the parked path).
+    assert_eq!(say(&h, ALICE, CONV, &format!("/approve {}", live.code)).await, "Approved.");
+    // A parked hit answered with the UI hint (default mode): a found code is not a failure.
+    assert_eq!(say(&h, ALICE, CONV, &format!("/approve {code}")).await, IN_UI);
+    let again = register(2);
+    assert_eq!(say(&h, ALICE, CONV, &format!("/deny {}", again.code)).await, "Denied.");
+    assert_eq!(say(&h, ALICE, CONV, &format!("/approve {code}")).await, IN_UI);
+    // Nine recorded failures: the tenth lookup is not blocked and decides.
     assert_eq!(say(&h, ALICE, CONV, &format!("/deny {code}")).await, "Denied.", "nine failures do not lock");
+    drop((live, again));
 }
 
 #[tokio::test]
@@ -696,7 +767,7 @@ async fn a_ui_versus_channel_race_has_exactly_one_winner() {
     if chan_won {
         assert_eq!(ui.0, 409, "the loser is told it is no longer pending: {ui:?}");
     } else {
-        assert_eq!(chan, failure(&code));
+        assert_eq!(chan, failure());
     }
     let audits: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource LIKE 'approval:%'").fetch_one(&h.pool).await.unwrap();
     assert_eq!(audits, 1, "one decision, one audit row");
@@ -714,7 +785,7 @@ async fn with_notices_disabled_there_is_no_notice_and_no_code() {
     assert_eq!((hash, approve), (None, false));
     assert_eq!(deliver(&h).await, 0);
     assert!(notices(&h).is_empty());
-    assert_eq!(say(&h, ALICE, CONV, "/deny AAAAAA").await, failure(""));
+    assert_eq!(say(&h, ALICE, CONV, "/deny AAAAAA").await, failure());
 }
 
 #[tokio::test]
@@ -748,64 +819,126 @@ async fn an_offline_instance_keeps_the_notice_queued_until_the_request_expires()
     assert!(notices(&h).is_empty());
 }
 
+/// A sink whose `send_end` never returns. `entered` is notified once `send_end` is running, i.e. while the worker holds the request lock;
+/// `bound` and `released` record the turn ids that were bound and released.
+struct Hang {
+    entered: Arc<tokio::sync::Notify>,
+    bound: Mutex<Vec<String>>,
+    released: Mutex<Vec<String>>,
+}
+
+impl Hang {
+    fn new() -> Arc<Hang> {
+        Arc::new(Hang { entered: Arc::default(), bound: Mutex::default(), released: Mutex::default() })
+    }
+}
+
+#[async_trait]
+impl OutboundSink for Hang {
+    fn bind_turn(&self, turn_id: &str, _: &str) {
+        self.bound.lock().unwrap().push(turn_id.to_string());
+    }
+    fn release_turn(&self, turn_id: &str) {
+        self.released.lock().unwrap().push(turn_id.to_string());
+    }
+    async fn send_start(&self, _: &str, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn send_chunk(&self, _: &str, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn send_end(&self, _: &str, _: &str, _: Option<String>, _: OutboundRich) -> anyhow::Result<RouteOutcome> {
+        self.entered.notify_one();
+        futures::future::pending().await
+    }
+}
+
+async fn announced_at(pool: &PgPool) -> bool {
+    sqlx::query_scalar("SELECT announced_at IS NOT NULL FROM approval_request").fetch_one(pool).await.unwrap()
+}
+
 #[tokio::test]
 async fn a_send_end_timeout_leaves_the_row_queued_and_blocks_a_resolver_no_longer_than_the_bound() {
-    struct Hang;
-    #[async_trait]
-    impl OutboundSink for Hang {
-        fn bind_turn(&self, _: &str, _: &str) {}
-        async fn send_start(&self, _: &str, _: &str) -> anyhow::Result<()> {
-            Ok(())
-        }
-        async fn send_chunk(&self, _: &str, _: &str) -> anyhow::Result<()> {
-            Ok(())
-        }
-        async fn send_end(&self, _: &str, _: &str, _: Option<String>, _: OutboundRich) -> anyhow::Result<RouteOutcome> {
-            futures::future::pending().await
-        }
-    }
     let h = world("pn_hang", run_ok(vec![text("REPORT")]), default_mode(), HOUR).await;
     let (id, _, _, sha) = the_request(&h.pool).await;
-    let pool = h.pool.clone();
-    let worker = tokio::spawn(async move { run_parked_notice_pass(&pool, &Hang).await });
-    tokio::time::sleep(Duration::from_millis(1000)).await; // the worker holds the request lock inside its send
+    let hang = Hang::new();
+    let (pool, sink) = (h.pool.clone(), hang.clone());
+    let worker = tokio::spawn(async move { run_parked_notice_pass(&pool, sink.as_ref()).await });
+    // The worker is inside `send_end`: it holds the request lock until the bound fires.
+    tokio::time::timeout(WAIT, hang.entered.notified()).await.expect("the worker reached send_end");
     let started = std::time::Instant::now();
     let (status, v) = api_decide(&h, id, "deny", &sha).await;
     let waited = started.elapsed();
     assert_eq!(status, 200, "{v}");
-    assert!(waited < SEND_BOUND + Duration::from_secs(5), "the resolver waited {waited:?}, more than the bound {SEND_BOUND:?} plus slack");
+    assert!(waited >= SEND_BOUND - Duration::from_secs(1), "the resolver did not contend with the held lock: it waited only {waited:?}");
+    assert!(waited < SEND_BOUND + Duration::from_secs(2), "the resolver waited {waited:?}, more than the bound {SEND_BOUND:?} plus slack");
     assert_eq!(worker.await.unwrap().unwrap(), 0, "nothing was sent");
     assert_eq!(the_request(&h.pool).await.1, "denied");
-    let announced: bool = sqlx::query_scalar("SELECT announced_at IS NOT NULL FROM approval_request").fetch_one(&h.pool).await.unwrap();
-    assert!(!announced);
+    assert!(!announced_at(&h.pool).await);
     assert_eq!(notice_rows(&h.pool).await, 0, "the undelivered prompt went with the resolution; no follow-up");
+    assert_eq!(*hang.bound.lock().unwrap(), *hang.released.lock().unwrap(), "the timed-out turn binding was released");
+    assert_eq!(hang.bound.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
 async fn a_send_end_timeout_leaves_a_pending_request_queued() {
-    struct Hang;
-    #[async_trait]
-    impl OutboundSink for Hang {
-        fn bind_turn(&self, _: &str, _: &str) {}
-        async fn send_start(&self, _: &str, _: &str) -> anyhow::Result<()> {
-            Ok(())
-        }
-        async fn send_chunk(&self, _: &str, _: &str) -> anyhow::Result<()> {
-            Ok(())
-        }
-        async fn send_end(&self, _: &str, _: &str, _: Option<String>, _: OutboundRich) -> anyhow::Result<RouteOutcome> {
-            futures::future::pending().await
-        }
-    }
     let h = world("pn_hang2", run_ok(vec![text("REPORT")]), default_mode(), HOUR).await;
+    let hang = Hang::new();
     let started = std::time::Instant::now();
-    assert_eq!(run_parked_notice_pass(&h.pool, &Hang).await.unwrap(), 0);
-    assert!(started.elapsed() < SEND_BOUND + Duration::from_secs(5), "the pass is bounded");
+    assert_eq!(run_parked_notice_pass(&h.pool, hang.as_ref()).await.unwrap(), 0);
+    assert!(started.elapsed() < SEND_BOUND + Duration::from_secs(2), "the pass is bounded");
     assert_eq!(notice_rows(&h.pool).await, 1, "the row stays queued");
-    let announced: bool = sqlx::query_scalar("SELECT announced_at IS NOT NULL FROM approval_request").fetch_one(&h.pool).await.unwrap();
-    assert!(!announced);
+    assert!(!announced_at(&h.pool).await);
+    assert_eq!(*hang.bound.lock().unwrap(), *hang.released.lock().unwrap(), "the timed-out turn binding was released");
     // It is delivered by the next healthy pass.
     assert_eq!(deliver(&h).await, 1);
+}
+
+#[tokio::test]
+async fn a_notice_whose_conversation_is_gone_is_deleted_and_nothing_is_sent() {
+    let h = world("pn_gone", run_ok(vec![text("REPORT")]), default_mode(), HOUR).await;
+    assert_eq!(notice_rows(&h.pool).await, 1);
+    let deleted = sqlx::query("DELETE FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $2").bind(INSTANCE).bind(CONV).execute(&h.pool).await.unwrap().rows_affected();
+    assert_eq!(deleted, 1, "the conversation existed");
+    assert_eq!(deliver(&h).await, 0);
+    assert_eq!(notice_rows(&h.pool).await, 0, "the dropped notice is deleted");
+    assert!(notices(&h).is_empty() && h.ends.lock().unwrap().iter().all(|(_, e)| !e.text.starts_with("kubeclaw:")), "the channel learns nothing");
+    assert!(!announced_at(&h.pool).await);
+}
+
+static COLLISIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn colliding_code() -> String {
+    COLLISIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    "AB2CD3".to_string()
+}
+
+/// A12: two runs of one conversation park under a generator that always returns the same code. The first parks with its notice; the
+/// second collides with it on its first attempt and on all three regenerations (four generator calls), and parks anyway: pending, no code
+/// hash, no notice (it is decided in the approval UI).
+#[tokio::test]
+async fn a_code_that_collides_on_every_attempt_parks_the_run_without_a_notice() {
+    let h = world_gen("pn_collide", vec![park_batch("x@y"), park_batch("x@y"), text("A"), text("B")], default_mode(), HOUR, colliding_code, 2).await;
+    tokio::time::timeout(WAIT, async {
+        loop {
+            pass(&h).await;
+            let waiting: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_run WHERE status = 'waiting'").fetch_one(&h.pool).await.unwrap();
+            if waiting == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("both runs park");
+    assert_eq!(COLLISIONS.load(std::sync::atomic::Ordering::SeqCst), 1 + 4, "one park took the first code; the other tried it four times");
+    let rows: Vec<(String, Option<String>, bool)> = sqlx::query_as("SELECT state, channel_code_hash, channel_approve FROM approval_request ORDER BY channel_code_hash NULLS LAST").fetch_all(&h.pool).await.unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().all(|r| r.0 == "pending"), "{rows:?}");
+    assert!(rows[0].1.is_some() && rows[1] == ("pending".to_string(), None, false), "one with the code hash, one parked without: {rows:?}");
+    assert_eq!(notice_rows(&h.pool).await, 1, "only the first park has a notice");
+    assert_eq!(deliver(&h).await, 1);
+    assert_eq!(notices(&h).len(), 1);
 }
 
 #[tokio::test]
@@ -840,7 +973,11 @@ async fn the_code_never_appears_in_the_api_the_events_the_audit_the_rows_or_the_
     .fetch_one(&h.pool)
     .await
     .unwrap();
-    let mut seen = vec![("list", list.to_string()), ("one", one.to_string()), ("after", after.to_string()), ("sse", sse), ("rows", rows), ("logs", all_log())];
+    // The captured log is not empty (a canary proves the capture works, so the assertion below cannot pass vacuously).
+    tracing::warn!("parked-notice-log-canary");
+    let logs = all_log();
+    assert!(logs.contains("parked-notice-log-canary"), "the log capture is live");
+    let mut seen = vec![("list", list.to_string()), ("one", one.to_string()), ("after", after.to_string()), ("sse", sse), ("rows", rows), ("logs", logs)];
     for (what, hay) in seen.drain(..) {
         assert!(!hay.contains(&code), "the code appears in {what}");
     }

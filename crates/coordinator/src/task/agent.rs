@@ -530,13 +530,13 @@ async fn park(deps: &Arc<TurnDeps>, row: &RunRow, owner: Uuid, task_id: TaskId, 
     // A1, A3, A4, A12: with notices enabled the park carries a code (stored only as its SHA-256), the rendered `created` text and whether
     // `/approve` may decide it. A collision with another pending request of the conversation regenerates the code up to 3 times; then the
     // request parks without a notice (decided in the approval UI). The plaintext code is never logged.
-    let settings = deps.turn_control.parked_notices().clone();
+    let settings = deps.turn_control.parked_notices();
     let mut collisions = 0u32;
     let written = loop {
         let notice = (settings.enabled && collisions <= PARK_CODE_RETRIES).then(|| {
-            let code = crate::turn::approval::generate_code();
+            let code = deps.turn_control.generate_code();
             let (text, channel_approve) = crate::turn::approval::render_parked_notice(
-                &settings,
+                settings,
                 &crate::turn::approval::ParkedNoticeInput {
                     approval_id,
                     tool: &request.tool,

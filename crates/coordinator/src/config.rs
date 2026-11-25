@@ -1028,8 +1028,11 @@ pub fn parse_approval_ui_url(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<Op
     let Some(raw) = raw else { return Ok(None) };
     let Some(s) = raw.to_str() else { anyhow::bail!("{VAR} must be UTF-8") };
     let Some(rest) = s.strip_prefix("https://") else { anyhow::bail!("{VAR} must be an https URL") };
-    if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        anyhow::bail!("{VAR} must not contain whitespace or control characters");
+    if s.chars().any(|c| c.is_whitespace() || c.is_control() || crate::turn::rich::is_format_char(c)) {
+        anyhow::bail!("{VAR} must not contain whitespace, control or format characters");
+    }
+    if s.contains('\\') || s.contains('`') {
+        anyhow::bail!("{VAR} must not contain a backslash or a backtick");
     }
     if s.contains('?') || s.contains('#') {
         anyhow::bail!("{VAR} must not have a query or a fragment");
@@ -1037,6 +1040,18 @@ pub fn parse_approval_ui_url(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<Op
     let authority = rest.split('/').next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') || authority.starts_with(':') {
         anyhow::bail!("{VAR} must have a host and no userinfo");
+    }
+    // An explicit port must be a plain number in `u16` (`:` alone and anything after an IPv6 literal's `]` but a port are refused).
+    let after_host = if authority.starts_with('[') {
+        authority.split_once(']').map_or("", |(_, r)| r)
+    } else {
+        authority.find(':').map_or("", |i| &authority[i..])
+    };
+    if !after_host.is_empty() {
+        let valid = after_host.strip_prefix(':').is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok());
+        if !valid {
+            anyhow::bail!("{VAR} has an invalid port");
+        }
     }
     Ok(Some(s.trim_end_matches('/').to_string()))
 }
@@ -2139,10 +2154,14 @@ mod tests {
         assert_eq!(u(Some("https://ui.example.com")).unwrap().as_deref(), Some("https://ui.example.com"));
         assert_eq!(u(Some("https://ui.example.com/kca/")).unwrap().as_deref(), Some("https://ui.example.com/kca"), "a trailing path is allowed");
         assert_eq!(u(Some("https://ui.example.com:8443/a/b")).unwrap().as_deref(), Some("https://ui.example.com:8443/a/b"));
+        assert_eq!(u(Some("https://ui.example.com:65535")).unwrap().as_deref(), Some("https://ui.example.com:65535"));
         for bad in [
             "", "http://ui.example.com", "ui.example.com", "https://", "https:///x", "https://ui.example.com/?a=1", "https://ui.example.com?a",
             "https://ui.example.com/#x", "https://ui.example.com#", "https://u@ui.example.com", "https://ui .example.com", "https://ui.example.com/\n",
             "HTTPS://ui.example.com", "ftp://x", "javascript:alert(1)",
+            "https://ui.example.com/a\\b", "https://ui.example.com\\@evil.example", "https://ui.example.com/`x`", "https://ui.example.com/\u{202E}x",
+            "https://ui.example.com/\u{200B}", "https://ui.example.com:99999", "https://ui.example.com:", "https://ui.example.com:80a/x",
+            "https://ui.example.com:-1", "https://ui.example.com:65536/x",
         ] {
             let err = u(Some(bad)).unwrap_err().to_string();
             assert!(err.contains("KUBECLAW_APPROVAL_UI_URL"), "{bad:?}: {err}");

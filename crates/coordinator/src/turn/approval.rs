@@ -181,6 +181,12 @@ pub struct ParkedNoticeInput<'a> {
     pub max_args_bytes: usize,
 }
 
+/// A name for interpolation between backticks: backticks and control (Cc) and format (Cf) characters are dropped, so a name can neither close
+/// the code span nor carry a bidi override or a line break. Tool and profile names are validated upstream; this is the defensive layer.
+fn inline_code(name: &str) -> String {
+    name.chars().filter(|c| *c != '`' && !c.is_control() && !crate::turn::rich::is_format_char(*c)).collect()
+}
+
 /// A3: renders a parked request's `created` notice and says whether `/approve` may decide it from the channel. Default mode: the tool, the
 /// profile, the first 12 hex characters of the arguments digest, the UI link when configured, `/deny CODE` and the expiry. With
 /// `settings.arguments`, and ONLY when the full canonical arguments fit `max_args_bytes`, the notice also shows them (already escaped by
@@ -189,8 +195,12 @@ pub struct ParkedNoticeInput<'a> {
 pub fn render_parked_notice(settings: &ParkedNoticeSettings, n: &ParkedNoticeInput<'_>) -> (String, bool) {
     let fingerprint: String = n.arguments_sha256.chars().take(12).collect();
     let link = settings.ui_url.as_deref().map(|u| format!("{u}#approval={}", n.approval_id));
-    let expiry = format!("Expires at {} UTC.", n.expires_at.format("%H:%M"));
-    let head = format!("kubeclaw: A background task (profile `{}`) is waiting for your approval to call `{}`", n.profile, n.tool);
+    let expiry = format!("Expires at {} UTC.", n.expires_at.format("%Y-%m-%d %H:%M"));
+    let head = format!(
+        "kubeclaw: A background task (profile `{}`) is waiting for your approval to call `{}`",
+        inline_code(n.profile),
+        inline_code(n.tool)
+    );
     if settings.arguments && n.canonical_args.len() <= n.max_args_bytes {
         let review = link.map(|l| format!(" You can also review it in the approval UI: {l}.")).unwrap_or_default();
         let text = format!(
@@ -1180,6 +1190,15 @@ mod tests {
             l.record_failure("i", "e", a, t0 + std::time::Duration::from_secs(i * 100));
         }
         assert!(!l.blocked("i", "e", a, t0 + std::time::Duration::from_secs(900)));
+    }
+
+    #[test]
+    fn inline_code_strips_backticks_control_and_format_characters() {
+        assert_eq!(inline_code("mail__send"), "mail__send");
+        assert_eq!(inline_code("a`b"), "ab");
+        assert_eq!(inline_code("a\nb\tc\u{7}"), "abc");
+        assert_eq!(inline_code("a\u{202E}b\u{200B}c\u{FEFF}"), "abc");
+        assert_eq!(inline_code("``"), "");
     }
 
     #[test]

@@ -54,14 +54,21 @@ pub async fn run_parked_notice_pass(pool: &PgPool, outbound: &dyn OutboundSink) 
 }
 
 async fn deliver_one(pool: &PgPool, outbound: &dyn OutboundSink, instance: &str) -> anyhow::Result<Step> {
-    // The pool queries below run while `tx` holds a connection: this needs a second pool connection.
+    // Everything below runs on `tx`: no second pool connection is needed while the request lock is held.
     let mut tx = pool.begin().await?;
     let Some(n) = store::claim_next(&mut tx, &[instance.to_string()]).await? else {
         return Ok(Step::Stop);
     };
     // Access was lost or the conversation is gone (A9): the channel learns nothing.
-    let channel: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channel_instance WHERE id = $1)").bind(&n.channel_instance).fetch_one(pool).await?;
-    if !channel || kubeclaw_store::conversation::load_conversation(pool, &n.channel_instance, &n.conversation_ref).await?.is_none() {
+    let (channel, conversation): (bool, bool) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM channel_instance WHERE id = $1), \
+                EXISTS(SELECT 1 FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $2)",
+    )
+    .bind(&n.channel_instance)
+    .bind(&n.conversation_ref)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !channel || !conversation {
         store::delete(&mut tx, n.id).await?;
         tx.commit().await?;
         return Ok(Step::Dropped);
@@ -70,27 +77,31 @@ async fn deliver_one(pool: &PgPool, outbound: &dyn OutboundSink, instance: &str)
         return Ok(Step::Stop); // went offline since the selection; the transaction rolls back and the row waits
     }
     let turn_id = uuid::Uuid::new_v4().to_string();
-    let text = n.text.clone();
+    let text = &n.text;
     let send = async {
         outbound.bind_turn(&turn_id, &n.channel_instance);
         outbound.send_start(&turn_id, &n.conversation_ref).await?;
-        outbound.send_end(&turn_id, &text, None, OutboundRich::default()).await
+        outbound.send_end(&turn_id, text, None, OutboundRich::default()).await
     };
-    match tokio::time::timeout(SEND_BOUND, send).await {
+    let sent = tokio::time::timeout(SEND_BOUND, send).await;
+    match sent {
         Ok(Ok(RouteOutcome::Delivered | RouteOutcome::Buffered | RouteOutcome::Deduped)) => {
             store::commit_delivered(tx, &n).await?;
             Ok(Step::Sent)
         }
         Ok(Ok(other)) => {
             tracing::warn!(notice = %n.id, instance = %n.channel_instance, outcome = ?other, "a parked approval notice was not accepted by the router; it stays queued");
+            outbound.release_turn(&turn_id);
             Ok(Step::Stop)
         }
         Ok(Err(e)) => {
             tracing::warn!(notice = %n.id, instance = %n.channel_instance, error = ?e, "sending a parked approval notice failed; it stays queued");
+            outbound.release_turn(&turn_id);
             Ok(Step::Stop)
         }
         Err(_) => {
             tracing::warn!(notice = %n.id, instance = %n.channel_instance, "sending a parked approval notice timed out; it stays queued");
+            outbound.release_turn(&turn_id);
             Ok(Step::Stop)
         }
     }

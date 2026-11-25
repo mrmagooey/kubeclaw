@@ -1667,6 +1667,9 @@ async fn approval_reply(
 }
 
 /// [`approval_reply`] for a decision that awaits (the parked fallback): the same dedupe record, written once, before `decide` is polled.
+///
+/// The idempotency record is written BEFORE the registry or parked work runs. A transient database error on the parked path therefore
+/// burns the key: an adapter retry of the same delivery is answered `duplicate_delivery` and the user has to retype the command.
 async fn approval_reply_async(
     deps: &TurnDeps,
     instance_id: &str,
@@ -1707,6 +1710,10 @@ async fn parked_decision_reply(
     use kubeclaw_store::approval_request::{self, DecideOutcome, Decider, ParkedDecision};
     let failure = || Reply::Error { code: NO_PENDING_APPROVAL_CODE, message: NO_PENDING_APPROVAL_MESSAGE };
     let principal = owner.principal();
+    // Defensive: an unresolved (anonymous) principal owns no parked request; never look one up or count it.
+    if principal.0 == kubeclaw_store::ANONYMOUS_PRINCIPAL {
+        return failure();
+    }
     let limiter = deps.turn_control.code_limiter();
     let now = std::time::Instant::now();
     if limiter.blocked(instance_id, conversation_ref, principal.0, now) {
