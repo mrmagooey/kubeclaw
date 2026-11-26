@@ -95,6 +95,12 @@ pub async fn put(pool: &PgPool, m: &SandboxManifest) -> anyhow::Result<SandboxPu
     Ok(if created { SandboxPutOutcome::Created } else { SandboxPutOutcome::Updated })
 }
 
+/// How many sandboxes are registered.
+pub async fn count(pool: &PgPool) -> anyhow::Result<usize> {
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM sandbox_manifest").fetch_one(pool).await?;
+    Ok(usize::try_from(n)?)
+}
+
 pub async fn get(pool: &PgPool, name: &str) -> anyhow::Result<Option<SandboxManifest>> {
     let row: Option<Row> = sqlx::query_as(&format!("SELECT {COLUMNS} FROM sandbox_manifest WHERE name = $1"))
         .bind(name)

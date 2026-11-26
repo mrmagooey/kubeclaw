@@ -21,11 +21,18 @@ use super::AdminJson;
 
 const RESOURCE: &str = "admin:sandboxes";
 
-/// Shells and interpreters: an allowlist holding one is effectively arbitrary code (S5). Matched on the entry's basename.
+/// Shells, interpreters and program runners: an allowlist holding one is effectively arbitrary code (S5). Matched on the entry's
+/// basename. Best-effort only: any program in the image can run others (find, sed, git and so on), so this list narrows the obvious
+/// cases and is not a boundary; the approval prompt and the runtime_class are the controls.
 pub const INTERPRETERS: &[&str] = &[
-    "sh", "bash", "dash", "ash", "zsh", "busybox", "python", "python3", "pypy", "perl", "ruby",
-    "node", "lua", "php", "env", "xargs",
+    "sh", "bash", "dash", "ash", "zsh", "ksh", "mksh", "csh", "tcsh", "fish", "rbash", "busybox", "python", "python3", "pypy", "perl",
+    "ruby", "node", "nodejs", "deno", "bun", "lua", "php", "tclsh", "pwsh", "awk", "gawk", "mawk", "env", "xargs", "nohup", "timeout",
+    "nice", "sudo", "su", "chroot", "setsid", "stdbuf",
 ];
+
+/// Upper bounds on the `cpu` and `memory` limits (cores, bytes).
+pub const MAX_CPU_CORES: f64 = 64.0;
+pub const MAX_MEMORY_BYTES: f64 = 256.0 * 1024.0 * 1024.0 * 1024.0;
 
 /// True when the entry's basename, minus a trailing version suffix (`python3.11`, `node18`, `lua5.4`, `perl-5.36`), is a shell or interpreter.
 pub fn is_interpreter(path: &str) -> bool {
@@ -103,23 +110,81 @@ pub fn is_dns1123_subdomain(s: &str) -> bool {
         })
 }
 
-fn limit_u64(limits: &serde_json::Map<String, serde_json::Value>, key: &str, default: u64) -> u64 {
-    limits.get(key).and_then(|v| v.as_u64()).unwrap_or(default)
+fn limit_u64(limits: &serde_json::Map<String, serde_json::Value>, key: &str, default: u64) -> Result<u64, AdminError> {
+    match limits.get(key) {
+        None => Ok(default),
+        Some(v) => v.as_u64().ok_or_else(|| invalid(&format!("limits.{key}"), format!("limits.{key} must be an integer"))),
+    }
+}
+
+/// The value of a syntactically valid quantity, in its base unit (cores or bytes).
+fn quantity_value(s: &str) -> f64 {
+    let end = s.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '+')).unwrap_or(s.len());
+    let number: f64 = s[..end].parse().unwrap_or(f64::INFINITY);
+    let suffix = &s[end..];
+    let k = |n: i32| 1024f64.powi(n);
+    let scale = match suffix {
+        "" => 1.0,
+        "n" => 1e-9,
+        "u" => 1e-6,
+        "m" => 1e-3,
+        "k" => 1e3,
+        "M" => 1e6,
+        "G" => 1e9,
+        "T" => 1e12,
+        "P" => 1e15,
+        "E" => 1e18,
+        "Ki" => k(1),
+        "Mi" => k(2),
+        "Gi" => k(3),
+        "Ti" => k(4),
+        "Pi" => k(5),
+        "Ei" => k(6),
+        exp => match exp[1..].parse::<i32>() {
+            Ok(e) => 10f64.powi(e),
+            Err(_) => f64::INFINITY,
+        },
+    };
+    number * scale
 }
 
 fn limit_quantity(
     limits: &serde_json::Map<String, serde_json::Value>,
     key: &str,
     default: &str,
+    max: f64,
+    max_text: &str,
 ) -> Result<String, AdminError> {
     match limits.get(key).and_then(|v| v.as_str()) {
         None => Ok(default.to_string()),
-        Some(q) if is_quantity(q) => Ok(q.to_string()),
-        Some(q) => Err(invalid(
+        Some(q) if !is_quantity(q) => Err(invalid(
             &format!("limits.{key}"),
             format!("limits.{key} {q:?} is not a valid Kubernetes quantity (for example \"500m\" or \"1Gi\")"),
         )),
+        Some(q) if quantity_value(q) > max => {
+            Err(invalid(&format!("limits.{key}"), format!("limits.{key} {q:?} exceeds the maximum of {max_text}")))
+        }
+        Some(q) => Ok(q.to_string()),
     }
+}
+
+/// The checks that need no database: integer limits (a float such as `300.0` or a string is refused, not defaulted), then the schema.
+pub fn precheck_sandbox(body: &serde_json::Value) -> Result<(), AdminError> {
+    if let Some(limits) = body.get("limits").and_then(|l| l.as_object()) {
+        for key in ["timeout_seconds", "output_max_bytes", "work_mib"] {
+            if let Some(v) = limits.get(key) {
+                if v.as_u64().is_none() && !v.as_i64().is_some_and(|n| n < 0) {
+                    return Err(invalid(&format!("limits.{key}"), format!("limits.{key} must be an integer")));
+                }
+            }
+        }
+    }
+    if let Err(e) = validate(SchemaKind::ManifestSandbox, body) {
+        let field = e.pointer.trim_start_matches('/').replace('/', ".");
+        let msg = e.to_string();
+        return Err(if field.is_empty() { AdminError::bad_request("invalid_sandbox", msg) } else { invalid(&field, msg) });
+    }
+    Ok(())
 }
 
 /// Everything registration checks, with the defaults applied. `Ok` carries the manifest as it will be stored.
@@ -128,15 +193,20 @@ pub fn validate_sandbox(
     catalog: &kubeclaw_broker::Catalog,
     service_names: &std::collections::HashSet<String>,
 ) -> Result<SandboxManifest, AdminError> {
-    if let Err(e) = validate(SchemaKind::ManifestSandbox, body) {
-        let field = e.pointer.trim_start_matches('/').replace('/', ".");
-        let msg = e.to_string();
-        return Err(if field.is_empty() { AdminError::bad_request("invalid_sandbox", msg) } else { invalid(&field, msg) });
-    }
+    precheck_sandbox(body)?;
     let obj = body.as_object().expect("the schema requires an object");
     let str_of = |k: &str| obj.get(k).and_then(|v| v.as_str()).map(str::to_string);
 
-    let name = str_of("name").unwrap_or_default();
+    let internal = |what: &str| {
+        tracing::error!(field = what, "sandbox manifest passed the schema without a required field");
+        AdminError::internal()
+    };
+    let name = str_of("name").ok_or_else(|| internal("name"))?;
+    let image = str_of("image").ok_or_else(|| internal("image"))?;
+    let description = str_of("description").ok_or_else(|| internal("description"))?;
+    if description.trim().is_empty() {
+        return Err(invalid("description", "description must not be blank"));
+    }
     let approval = str_of("approval").unwrap_or_else(|| "always".to_string());
     let network = str_of("network").unwrap_or_else(|| "none".to_string());
     let runtime_class = str_of("runtime_class");
@@ -146,48 +216,71 @@ pub fn validate_sandbox(
         .map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
 
-    // commands (S4, S5)
-    let commands = obj.get("commands").cloned().unwrap_or_default();
-    let mode = commands.get("mode").and_then(|m| m.as_str()).unwrap_or_default();
-    if mode == "any" {
-        if approval != "always" && runtime_class.is_none() {
-            return Err(invalid(
-                "commands",
-                "commands.mode \"any\" lets the model run any program in the image; it requires approval \"always\" or a runtime_class",
-            ));
-        }
-    } else {
-        let allow: Vec<&str> = commands
-            .get("allow")
-            .and_then(|a| a.as_array())
-            .map(|a| a.iter().filter_map(|p| p.as_str()).collect())
-            .unwrap_or_default();
-        let mut seen = std::collections::HashSet::new();
-        for p in &allow {
-            let bad = p.chars().any(|c| c.is_ascii_control() || c == ' ')
-                || p.ends_with('/')
-                || p.split('/').skip(1).any(|s| s.is_empty() || s == "." || s == "..");
-            if bad {
-                return Err(invalid(
-                    "commands.allow",
-                    format!("commands.allow entry {p:?} must be an absolute path to a program, without spaces, control characters, a trailing slash, or an empty, `.` or `..` segment"),
-                ));
+    // commands (S4, S5). The schema only checks that it is an object; the diagnostics live here.
+    let commands = obj.get("commands").cloned().ok_or_else(|| internal("commands"))?;
+    let cobj = commands.as_object().ok_or_else(|| internal("commands"))?;
+    if let Some(extra) = cobj.keys().find(|k| *k != "mode" && *k != "allow") {
+        return Err(invalid("commands", format!("commands has an unknown field {extra:?}; only \"mode\" and \"allow\" are accepted")));
+    }
+    let mode = cobj.get("mode").and_then(|m| m.as_str()).unwrap_or_default();
+    match mode {
+        "any" => {
+            if cobj.contains_key("allow") {
+                return Err(invalid("commands.allow", "commands.mode \"any\" takes no allow list; use mode \"allowlist\" to list commands"));
             }
-            if !seen.insert(*p) {
-                return Err(invalid("commands.allow", format!("commands.allow lists {p:?} twice")));
-            }
-        }
-        if approval == "never" && runtime_class.is_none() {
-            let risky: Vec<&str> = allow.iter().copied().filter(|p| is_interpreter(p)).collect();
-            if !risky.is_empty() {
+            if approval != "always" && runtime_class.is_none() {
                 return Err(invalid(
-                    "commands.allow",
-                    format!(
-                        "commands.allow holds a shell or interpreter {risky:?}, which runs arbitrary code; it requires approval \"always\" or a runtime_class"
-                    ),
+                    "commands",
+                    "commands.mode \"any\" lets the model run any program in the image; it requires approval \"always\" or a runtime_class",
                 ));
             }
         }
+        "allowlist" => {
+            let list = cobj
+                .get("allow")
+                .and_then(|a| a.as_array())
+                .ok_or_else(|| invalid("commands.allow", "commands.mode \"allowlist\" requires an allow array of absolute command paths"))?;
+            if list.is_empty() {
+                return Err(invalid("commands.allow", "commands.allow must list at least one command"));
+            }
+            if list.len() > 256 {
+                return Err(invalid("commands.allow", format!("commands.allow lists {} commands; at most 256 are allowed", list.len())));
+            }
+            let mut allow: Vec<&str> = Vec::with_capacity(list.len());
+            for item in list {
+                allow.push(item.as_str().ok_or_else(|| invalid("commands.allow", "commands.allow entries must be strings"))?);
+            }
+            let mut seen = std::collections::HashSet::new();
+            for p in &allow {
+                if !p.starts_with('/') {
+                    return Err(invalid("commands.allow", format!("commands.allow entry {p:?} must be an absolute path (start with `/`)")));
+                }
+                let bad = p.chars().any(|c| c.is_control() || c.is_whitespace() || crate::turn::rich::is_format_char(c))
+                    || p.ends_with('/')
+                    || p.split('/').skip(1).any(|s| s.is_empty() || s == "." || s == "..");
+                if bad {
+                    return Err(invalid(
+                        "commands.allow",
+                        format!("commands.allow entry {p:?} must be an absolute path to a program, without whitespace, control or invisible formatting characters, a trailing slash, or an empty, `.` or `..` segment"),
+                    ));
+                }
+                if !seen.insert(*p) {
+                    return Err(invalid("commands.allow", format!("commands.allow lists {p:?} twice")));
+                }
+            }
+            if approval == "never" && runtime_class.is_none() {
+                let risky: Vec<&str> = allow.iter().copied().filter(|p| is_interpreter(p)).collect();
+                if !risky.is_empty() {
+                    return Err(invalid(
+                        "commands.allow",
+                        format!(
+                            "commands.allow holds a shell or interpreter {risky:?}, which runs arbitrary code; it requires approval \"always\" or a runtime_class"
+                        ),
+                    ));
+                }
+            }
+        }
+        _ => return Err(invalid("commands.mode", "commands.mode must be \"allowlist\" or \"any\"")),
     }
 
     // network and credentials (S5, S6)
@@ -224,11 +317,11 @@ pub fn validate_sandbox(
     let empty = serde_json::Map::new();
     let given = obj.get("limits").and_then(|l| l.as_object()).unwrap_or(&empty);
     let limits = serde_json::json!({
-        "timeout_seconds": limit_u64(given, "timeout_seconds", DEFAULT_TIMEOUT_SECONDS),
-        "cpu": limit_quantity(given, "cpu", DEFAULT_CPU)?,
-        "memory": limit_quantity(given, "memory", DEFAULT_MEMORY)?,
-        "output_max_bytes": limit_u64(given, "output_max_bytes", DEFAULT_OUTPUT_MAX_BYTES),
-        "work_mib": limit_u64(given, "work_mib", DEFAULT_WORK_MIB),
+        "timeout_seconds": limit_u64(given, "timeout_seconds", DEFAULT_TIMEOUT_SECONDS)?,
+        "cpu": limit_quantity(given, "cpu", DEFAULT_CPU, MAX_CPU_CORES, "64 cores")?,
+        "memory": limit_quantity(given, "memory", DEFAULT_MEMORY, MAX_MEMORY_BYTES, "256Gi")?,
+        "output_max_bytes": limit_u64(given, "output_max_bytes", DEFAULT_OUTPUT_MAX_BYTES)?,
+        "work_mib": limit_u64(given, "work_mib", DEFAULT_WORK_MIB)?,
     });
 
     let run_as = match obj.get("run_as") {
@@ -238,8 +331,8 @@ pub fn validate_sandbox(
 
     Ok(SandboxManifest {
         name,
-        image: str_of("image").unwrap_or_default(),
-        description: str_of("description").unwrap_or_default(),
+        image,
+        description,
         commands,
         network,
         credentials,
@@ -267,7 +360,7 @@ pub fn sandbox_warnings(
             .unwrap_or_default();
         if !risky.is_empty() {
             out.push(format!(
-                "commands.allow holds a shell or interpreter {risky:?}: an allowlisted interpreter defeats the allowlist, so the approval prompt is the only control (find, awk, sed and git can also run other programs)"
+                "commands.allow holds a shell or interpreter {risky:?}: an allowlisted interpreter defeats the allowlist, so the approval prompt is the only control (find, sed and git can also run other programs)"
             ));
         }
     }
@@ -305,13 +398,19 @@ pub async fn put_sandbox_route(
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, RESOURCE, Verb::Admin).await?;
 
-    let service_names: std::collections::HashSet<String> =
+    // Cheap body validation first; the services query is only needed to resolve credentials.
+    precheck_sandbox(&body)?;
+    let has_credentials = body.get("credentials").and_then(|c| c.as_array()).is_some_and(|c| !c.is_empty());
+    let service_names: std::collections::HashSet<String> = if has_credentials {
         sqlx::query_scalar("SELECT name FROM service WHERE owner_user_id IS NULL")
             .fetch_all(&state.pool)
             .await
             .map_err(|_| AdminError::internal())?
             .into_iter()
-            .collect();
+            .collect()
+    } else {
+        Default::default()
+    };
     let manifest = validate_sandbox(&body, &state.catalog, &service_names)?;
     if manifest.name != name {
         return Err(AdminError::bad_request(
@@ -336,7 +435,7 @@ pub async fn put_sandbox_route(
         credentials = ?manifest.credentials, runtime_class = ?manifest.runtime_class,
         "admin sandbox put"
     );
-    let total = sandbox::list(&state.pool).await.map_err(|_| AdminError::internal())?.len();
+    let total = sandbox::count(&state.pool).await.map_err(|_| AdminError::internal())?;
     let warnings = sandbox_warnings(&manifest, total, state.tool_scratch_max_mib, &state.egress_profiles);
     let stored = sandbox::get(&state.pool, &manifest.name)
         .await

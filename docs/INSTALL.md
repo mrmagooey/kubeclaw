@@ -1259,6 +1259,7 @@ namespace. The network policies key on pod labels, so the pod must carry the rig
   coordinator's 9000 (gRPC) and 9001 (blob). **A pod without these labels is matched by no policy**, so these
   restrictions do not apply to it at all: it keeps whatever egress the namespace otherwise allows. The coordinator's ingress
   policy admits 9000/9001 from `workload=true` pods, or from pods carrying `kubeclaw.io/coordinator-client: "true"` instead.
+- **`kubeclaw-sandbox-deny`** is a fourth shipped policy, for exec sandboxes. It selects pods labelled `kubeclaw.io/sandbox: "none"` and carries no rules, so those pods have no egress and no ingress. The coordinator reads it by name (its Role holds `get` on that one object) and refuses a `network: "none"` sandbox call when it is missing. Do not delete or rename it.
 - **`automountServiceAccountToken: false`**: an adapter has no business talking to the Kubernetes API.
 - **`dnsPolicy: None` with `dnsConfig.nameservers: ["10.96.0.53"]`** (restricted DNS; use your patched IP from section 3). The
   policy admits DNS only to `restricted-dns`, never to kube-dns, and `restricted-dns` resolves cluster names but forwards nothing.
@@ -2295,7 +2296,7 @@ service names; the variables are identical.
 
 ## Operating egress profiles
 
-By default a tool Job reaches only the broker (8443) and `restricted-dns` (53): the static `kubeclaw-workload-egress` policy, and a tool manifest cannot declare raw egress. An egress profile is the operator's explicit exception, for a tool that needs what the broker cannot carry: UDP (SNMP), ICMP, raw sockets (an nmap SYN or UDP scan), or normal DNS resolution of names outside the catalog. A profile binds specific tool images to a label, optional cluster DNS, optional ICMP echo, optional `NET_RAW` and an optional forced approval. KubeClaw never creates or edits a NetworkPolicy and the coordinator has no NetworkPolicy RBAC: you write the rule that selects the label.
+By default a tool Job reaches only the broker (8443) and `restricted-dns` (53): the static `kubeclaw-workload-egress` policy, and a tool manifest cannot declare raw egress. An egress profile is the operator's explicit exception, for a tool that needs what the broker cannot carry: UDP (SNMP), ICMP, raw sockets (an nmap SYN or UDP scan), or normal DNS resolution of names outside the catalog. A profile binds specific tool images to a label, optional cluster DNS, optional ICMP echo, optional `NET_RAW` and an optional forced approval. KubeClaw never creates or edits a NetworkPolicy and the coordinator has no NetworkPolicy RBAC beyond `get` on the one named policy `kubeclaw-sandbox-deny` (it checks the policy exists): you write the rule that selects the label.
 
 If your tool only needs TCP or HTTPS, use a `tcp` or `public` catalog entry first (INSTALL section 8): that traffic is broker-mediated and audited. Profiles are for what those cannot carry.
 

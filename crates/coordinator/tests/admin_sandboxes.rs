@@ -306,28 +306,34 @@ async fn name_image_and_shape_rules() {
 #[tokio::test]
 async fn command_rules() {
     let f = Fixture::new().await;
-    for (commands, why) in [
-        (serde_json::json!({"mode": "allowlist", "allow": []}), "empty allowlist"),
-        (serde_json::json!({"mode": "allowlist", "allow": ["cat"]}), "relative path"),
-        (serde_json::json!({"mode": "allowlist", "allow": (0..257).map(|i| format!("/bin/c{i}")).collect::<Vec<_>>()}), "257 entries"),
-        (serde_json::json!({"mode": "allowlist"}), "no allow"),
-        (serde_json::json!({"mode": "allowlist", "allow": ["/bin/cat", "/bin/cat"]}), "duplicate"),
-        (serde_json::json!({"mode": "allowlist", "allow": ["/bin/../bin/cat"]}), "dotdot"),
-        (serde_json::json!({"mode": "allowlist", "allow": ["/bin/"]}), "trailing slash"),
-        (serde_json::json!({"mode": "allowlist", "allow": ["/bin/ca\nt"]}), "newline"),
-        (serde_json::json!({"mode": "allowlist", "allow": ["/bin/ca\tt"]}), "tab"),
-        (serde_json::json!({"mode": "allowlist", "allow": ["/bin/my prog"]}), "space"),
-        (serde_json::json!({"mode": "allowlist", "allow": ["/bin/./cat"]}), "dot segment"),
-        (serde_json::json!({"mode": "allowlist", "allow": ["/bin//cat"]}), "empty segment"),
-        (serde_json::json!({"mode": "any", "allow": ["/bin/cat"]}), "any with allow"),
-        (serde_json::json!({"mode": "regex"}), "unknown mode"),
-        (serde_json::json!("any"), "not an object"),
+    for (commands, why, field, needle) in [
+        (serde_json::json!({"mode": "allowlist", "allow": []}), "empty allowlist", "commands.allow", "at least one command"),
+        (serde_json::json!({"mode": "allowlist", "allow": ["cat"]}), "relative path", "commands.allow", "must be an absolute path"),
+        (serde_json::json!({"mode": "allowlist", "allow": (0..257).map(|i| format!("/bin/c{i}")).collect::<Vec<_>>()}), "257 entries", "commands.allow", "at most 256"),
+        (serde_json::json!({"mode": "allowlist"}), "no allow", "commands.allow", "requires an allow array"),
+        (serde_json::json!({"mode": "allowlist", "allow": ["/bin/cat", "/bin/cat"]}), "duplicate", "commands.allow", "twice"),
+        (serde_json::json!({"mode": "allowlist", "allow": ["/bin/../bin/cat"]}), "dotdot", "commands.allow", "`..` segment"),
+        (serde_json::json!({"mode": "allowlist", "allow": ["/bin/"]}), "trailing slash", "commands.allow", "trailing slash"),
+        (serde_json::json!({"mode": "allowlist", "allow": ["/bin/ca\nt"]}), "newline", "commands.allow", "control"),
+        (serde_json::json!({"mode": "allowlist", "allow": ["/bin/ca\tt"]}), "tab", "commands.allow", "control"),
+        (serde_json::json!({"mode": "allowlist", "allow": ["/bin/my prog"]}), "space", "commands.allow", "whitespace"),
+        (serde_json::json!({"mode": "allowlist", "allow": ["/bin/my\u{a0}prog"]}), "nbsp", "commands.allow", "whitespace"),
+        (serde_json::json!({"mode": "allowlist", "allow": ["/bin/ca\u{202e}t"]}), "bidi override", "commands.allow", "formatting"),
+        (serde_json::json!({"mode": "allowlist", "allow": ["/bin/ca\u{200b}t"]}), "zero width space", "commands.allow", "formatting"),
+        (serde_json::json!({"mode": "allowlist", "allow": ["/bin/./cat"]}), "dot segment", "commands.allow", "`.` or `..` segment"),
+        (serde_json::json!({"mode": "allowlist", "allow": ["/bin//cat"]}), "empty segment", "commands.allow", "empty"),
+        (serde_json::json!({"mode": "any", "allow": ["/bin/cat"]}), "any with allow", "commands.allow", "takes no allow list"),
+        (serde_json::json!({"mode": "regex"}), "unknown mode", "commands.mode", "must be \"allowlist\" or \"any\""),
+        (serde_json::json!({"mode": "allowlist", "allow": ["/bin/cat"], "extra": 1}), "unknown key", "commands", "unknown field"),
+        (serde_json::json!("any"), "not an object", "commands", ""),
     ] {
         let mut b = box_json("box");
         b["commands"] = commands;
         let (status, v) = f.put("box", &b).await;
         assert_eq!(status, 400, "{why}: {v}");
-        assert!(v["field"].as_str().unwrap_or("").starts_with("commands"), "{why}: {v}");
+        assert_eq!(v["field"], field, "{why}: {v}");
+        let msg = v["message"].as_str().unwrap_or("");
+        assert!(msg.contains(needle), "{why}: {msg:?} should contain {needle:?}");
     }
     // 256 entries is the boundary and passes.
     let mut b = box_json("box");
@@ -356,7 +362,7 @@ async fn any_mode_needs_approval_always_or_a_runtime_class() {
 #[tokio::test]
 async fn interpreters_are_refused_under_never_and_warned_under_always() {
     let f = Fixture::new().await;
-    for interp in ["/bin/sh", "/usr/bin/bash", "/bin/dash", "/bin/ash", "/bin/zsh", "/bin/busybox", "/usr/bin/python", "/usr/bin/python3", "/usr/bin/perl", "/usr/bin/ruby", "/usr/bin/node", "/usr/bin/lua", "/usr/bin/php", "/usr/bin/python3.11", "/usr/bin/perl5.36", "/usr/bin/node18", "/usr/bin/lua5.4", "/usr/bin/pypy3", "/usr/bin/ruby3.2", "/usr/bin/env", "/usr/bin/xargs", "/bin/dash"] {
+    for interp in ["/bin/sh", "/usr/bin/bash", "/bin/dash", "/bin/ash", "/bin/zsh", "/bin/busybox", "/usr/bin/python", "/usr/bin/python3", "/usr/bin/perl", "/usr/bin/ruby", "/usr/bin/node", "/usr/bin/lua", "/usr/bin/php", "/usr/bin/python3.11", "/usr/bin/perl5.36", "/usr/bin/node18", "/usr/bin/lua5.4", "/usr/bin/pypy3", "/usr/bin/ruby3.2", "/usr/bin/env", "/usr/bin/xargs", "/bin/dash", "/bin/ksh", "/bin/mksh", "/bin/csh", "/bin/tcsh", "/usr/bin/fish", "/bin/rbash", "/usr/bin/nodejs", "/usr/bin/deno", "/usr/bin/bun", "/usr/bin/tclsh", "/usr/bin/pwsh", "/usr/bin/awk", "/usr/bin/gawk", "/usr/bin/mawk", "/usr/bin/nohup", "/usr/bin/timeout", "/bin/nice", "/usr/bin/sudo", "/bin/su", "/usr/sbin/chroot", "/usr/bin/setsid", "/usr/bin/stdbuf"] {
         let mut b = box_json("shells");
         b["commands"] = serde_json::json!({"mode": "allowlist", "allow": ["/bin/cat", interp]});
         b["approval"] = "never".into();
@@ -454,6 +460,13 @@ async fn runtime_class_and_limit_rules() {
         (serde_json::json!({"memory": "512 MB"}), "limits.memory"),
         (serde_json::json!({"memory": "-1Gi"}), "limits.memory"),
         (serde_json::json!({"cpu": 1}), "limits.cpu"),
+        (serde_json::json!({"cpu": "65"}), "limits.cpu"),
+        (serde_json::json!({"cpu": "65000m"}), "limits.cpu"),
+        (serde_json::json!({"memory": "257Gi"}), "limits.memory"),
+        (serde_json::json!({"memory": "300000000000k"}), "limits.memory"),
+        (serde_json::json!({"timeout_seconds": 300.0}), "limits.timeout_seconds"),
+        (serde_json::json!({"timeout_seconds": "300"}), "limits.timeout_seconds"),
+        (serde_json::json!({"work_mib": 64.5}), "limits.work_mib"),
         (serde_json::json!({"gpu": "1"}), "limits"),
     ] {
         let mut b = box_json("bad");
@@ -471,6 +484,23 @@ async fn runtime_class_and_limit_rules() {
         v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("work_mib 65536 exceeds the operator ceiling 512")),
         "{v}"
     );
+    for bad in [serde_json::json!(300.0), serde_json::json!("300")] {
+        let mut b = box_json("flt");
+        b["limits"] = serde_json::json!({"timeout_seconds": bad});
+        f.refused(b, "limits.timeout_seconds", "limits.timeout_seconds must be an integer").await;
+    }
+    let mut b = box_json("flt");
+    b["limits"] = serde_json::json!({"cpu": "65"});
+    f.refused(b, "limits.cpu", "exceeds the maximum of 64 cores").await;
+    let mut b = box_json("flt");
+    b["limits"] = serde_json::json!({"memory": "257Gi"});
+    f.refused(b, "limits.memory", "exceeds the maximum of 256Gi").await;
+    let mut b = box_json("bounds");
+    b["limits"] = serde_json::json!({"cpu": "64", "memory": "256Gi"});
+    assert_eq!(f.put("bounds", &b).await.0, 201);
+    let mut b = box_json("blank");
+    b["description"] = "  \n ".into();
+    f.refused(b, "description", "must not be blank").await;
     let mut b = box_json("part");
     b["limits"] = serde_json::json!({"cpu": "2"});
     let (_, v) = f.put("part", &b).await;

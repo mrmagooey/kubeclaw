@@ -2025,6 +2025,33 @@ fn registry_error_message(status: reqwest::StatusCode, body: &str) -> String {
     }
 }
 
+/// Sandbox registry errors: a 400 shows the server's `field` and `message`; a 404 names the sandbox.
+fn sandbox_error_message(status: reqwest::StatusCode, body: &str, name: Option<&str>) -> String {
+    let parsed: Option<serde_json::Value> = serde_json::from_str(body).ok();
+    if status == reqwest::StatusCode::BAD_REQUEST {
+        let clean = |v: &serde_json::Value, key: &str, max: usize| -> Option<String> {
+            let t: String = v.get(key)?.as_str()?.chars().filter(|c| !c.is_control()).take(max).collect();
+            let t = t.trim().to_string();
+            (!t.is_empty()).then_some(t)
+        };
+        if let Some(v) = &parsed {
+            if let Some(message) = clean(v, "message", 500) {
+                return match clean(v, "field", 100) {
+                    Some(field) => format!("sandbox rejected: {field}: {message}"),
+                    None => format!("sandbox rejected: {message}"),
+                };
+            }
+        }
+    }
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return match name {
+            Some(n) => format!("not found: no sandbox named `{}`", n.chars().filter(|c| !c.is_control()).collect::<String>()),
+            None => "not found".to_string(),
+        };
+    }
+    registry_error_message(status, body)
+}
+
 /// Spec §4.6: the `warnings` array of a successful registry put response, if any.
 fn registry_put_warnings(body: &str) -> Vec<String> {
     serde_json::from_str::<serde_json::Value>(body)
@@ -2377,7 +2404,7 @@ async fn run() -> anyhow::Result<()> {
                 let status = resp.status();
                 let response_body = resp.text().await.unwrap_or_default();
                 if !status.is_success() {
-                    anyhow::bail!(registry_error_message(status, &response_body));
+                    anyhow::bail!(sandbox_error_message(status, &response_body, Some(&name)));
                 }
                 for w in registry_put_warnings(&response_body) {
                     eprintln!("warning: {w}");
@@ -2392,7 +2419,7 @@ async fn run() -> anyhow::Result<()> {
                 let status = resp.status();
                 let response_body = resp.text().await.unwrap_or_default();
                 if !status.is_success() {
-                    anyhow::bail!(registry_error_message(status, &response_body));
+                    anyhow::bail!(sandbox_error_message(status, &response_body, Some(&name)));
                 }
                 let parsed: serde_json::Value =
                     serde_json::from_str(&response_body).context("parsing sandbox GET response")?;
@@ -2418,7 +2445,7 @@ async fn run() -> anyhow::Result<()> {
                 let status = resp.status();
                 if !status.is_success() {
                     let response_body = resp.text().await.unwrap_or_default();
-                    anyhow::bail!(registry_error_message(status, &response_body));
+                    anyhow::bail!(sandbox_error_message(status, &response_body, Some(&name)));
                 }
             }
         },
@@ -5619,6 +5646,18 @@ mod tests {
             serde_json::json!({ "name": "crm", "url": "https://c.acme.test", "auth": "header:X-Api-Key", "per_user": true })
         );
     }
+    #[test]
+    fn sandbox_errors_show_the_field_and_the_name() {
+        use reqwest::StatusCode as S;
+        let body = r#"{"code":"invalid_sandbox","message":"limits.cpu \"99\" exceeds the maximum of 64 cores","field":"limits.cpu"}"#;
+        assert_eq!(
+            sandbox_error_message(S::BAD_REQUEST, body, Some("box")),
+            "sandbox rejected: limits.cpu: limits.cpu \"99\" exceeds the maximum of 64 cores"
+        );
+        assert_eq!(sandbox_error_message(S::NOT_FOUND, "", Some("box")), "not found: no sandbox named `box`");
+        assert!(sandbox_error_message(S::BAD_REQUEST, "oops", Some("box")).starts_with("manifest rejected"));
+    }
+
     #[test]
     fn server_error_prints_the_json_message_and_ignores_other_shapes() {
         use reqwest::StatusCode as S;

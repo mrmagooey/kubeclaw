@@ -48,8 +48,9 @@ async fn put_again_updates_and_replaces_every_field() {
     m.runtime_class = Some("gvisor".to_string());
     m.run_as = Some(RunAs { uid: 5, gid: 6 });
     assert_eq!(put(&pool, &m).await.unwrap(), SandboxPutOutcome::Created);
-    let created: chrono::DateTime<chrono::Utc> =
-        sqlx::query_scalar("SELECT created_at FROM sandbox_manifest WHERE name = 'box'").fetch_one(&pool).await.unwrap();
+    let (created, u1): (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>) =
+        sqlx::query_as("SELECT created_at, updated_at FROM sandbox_manifest WHERE name = 'box'").fetch_one(&pool).await.unwrap();
+    sqlx::query("SELECT pg_sleep(0.02)").execute(&pool).await.unwrap();
 
     let mut n = sandbox("box");
     n.description = "changed".to_string();
@@ -59,7 +60,7 @@ async fn put_again_updates_and_replaces_every_field() {
     let (c2, u2): (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>) =
         sqlx::query_as("SELECT created_at, updated_at FROM sandbox_manifest WHERE name = 'box'").fetch_one(&pool).await.unwrap();
     assert_eq!(c2, created, "created_at is kept");
-    assert!(u2 >= created);
+    assert!(u2 > u1, "updated_at moves strictly forward on update");
 }
 
 #[tokio::test]
