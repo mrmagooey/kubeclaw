@@ -177,6 +177,16 @@ impl FakeJobRunner {
         self.rendezvous.get(tool).and_then(|v| v.first()).map_or(0, |rv| rv.peak())
     }
 
+    /// S18, the runner's own second lock: a `network: none` sandbox row is refused while the policy is not ready.
+    async fn require_sandbox_ready(&self, tool: &ToolManifestRow) -> anyhow::Result<()> {
+        let none = tool.sandbox.as_ref().is_some_and(|s| s.network == crate::jobs::SandboxNetwork::None);
+        if none && !JobRunner::sandbox_network_ready(self).await {
+            tracing::error!(tool = %tool.name, "sandbox network policy missing; refusing a network: none sandbox Job");
+            anyhow::bail!("the sandbox network policy is not ready");
+        }
+        Ok(())
+    }
+
     /// Test hook: what `sandbox_network_ready` answers from now on.
     pub fn set_sandbox_network_ready(&self, ready: bool) {
         self.sandbox_network_ready.store(ready, std::sync::atomic::Ordering::SeqCst);
@@ -352,6 +362,7 @@ impl JobRunner for FakeJobRunner {
         identity: Option<&str>,
     ) -> anyhow::Result<JobResult> {
         crate::jobs::check_sandbox_row(tool, &ServiceGrant::default())?;
+        self.require_sandbox_ready(tool).await?;
         let document = match (&tool.exec, &inv.exec_spec) {
             (Some(_), Some(spec)) => spec.clone(),
             (Some(_), None) => anyhow::bail!("a command-template tool was dispatched without its executor spec"),
@@ -404,6 +415,7 @@ impl JobRunner for FakeJobRunner {
         services: &ServiceGrant,
     ) -> anyhow::Result<JobResult> {
         crate::jobs::check_sandbox_row(tool, services)?;
+        self.require_sandbox_ready(tool).await?;
         self.grants
             .lock()
             .unwrap()

@@ -123,11 +123,15 @@ impl SandboxNetwork {
 pub struct SandboxJob {
     /// The sandbox's registered name.
     pub name: String,
+    /// Which network posture the pod gets: `none` (denied by the base NetworkPolicy, no token or gateway), `broker` (through
+    /// the egress broker with a token) or `profile` (an operator egress profile bound to `egress_name`).
     pub network: SandboxNetwork,
     /// `sandbox:<name>`: the name `egress_for`/`egress_gate` resolve against (never a tool name).
     pub egress_name: String,
+    /// The pod's `runtimeClassName` (e.g. a gVisor class); `None` leaves the cluster default.
     pub runtime_class: Option<String>,
-    /// MiB of the `/work` emptyDir.
+    /// MiB of the `/work` emptyDir. Must be at least 1 (`check_sandbox_row`); the runner clamps it to the operator scratch
+    /// ceiling (`KUBECLAW_TOOL_SCRATCH_MAX_MIB`) when building the Job.
     pub work_mib: u32,
 }
 
@@ -249,6 +253,15 @@ pub struct ServiceGrant {
 /// such rows empty, so this is the runner's own enforcement, not a convention.
 pub(crate) fn check_sandbox_row(tool: &ToolManifestRow, services: &ServiceGrant) -> anyhow::Result<()> {
     let Some(sb) = &tool.sandbox else { return Ok(()) };
+    if tool.name != format!("sandbox-{}", sb.name) {
+        anyhow::bail!("sandbox '{}' is carried by a row named '{}', not 'sandbox-{}'", sb.name, tool.name, sb.name);
+    }
+    if sb.egress_name != format!("sandbox:{}", sb.name) {
+        anyhow::bail!("sandbox '{}' has egress name '{}', not 'sandbox:{}'", sb.name, sb.egress_name, sb.name);
+    }
+    if sb.work_mib < 1 {
+        anyhow::bail!("sandbox '{}' has a work volume of 0 MiB; it must be at least 1", sb.name);
+    }
     if tool.exec.is_none() {
         anyhow::bail!("sandbox '{}' has no executor marker (exec); a sandbox row is always an exec row", sb.name);
     }

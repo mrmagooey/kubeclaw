@@ -990,7 +990,7 @@ pub fn build_job_spec_with(
     if let Some(sb) = &tool.sandbox {
         volumes.push(serde_json::json!({
             "name": SANDBOX_WORK_VOLUME_NAME,
-            "emptyDir": { "sizeLimit": format!("{}Mi", effective_scratch_mib(i32::try_from(sb.work_mib).ok(), scratch_max_mib)) }
+            "emptyDir": { "sizeLimit": format!("{}Mi", sb.work_mib.min(scratch_max_mib)) }
         }));
         volume_mounts.push(serde_json::json!({ "name": SANDBOX_WORK_VOLUME_NAME, "mountPath": SANDBOX_WORK_PATH }));
     }
@@ -1052,6 +1052,10 @@ pub fn build_job_spec_with(
     }
     if let Some(rc) = tool.sandbox.as_ref().and_then(|s| s.runtime_class.as_deref()) {
         pod_spec["runtimeClassName"] = serde_json::json!(rc);
+    }
+    if tool.sandbox.is_some() {
+        // No `*_SERVICE_HOST`/`*_PORT` env of the broker, gateway or any other Service in the namespace.
+        pod_spec["enableServiceLinks"] = serde_json::json!(false);
     }
     if let Some(p) = egress {
         apply_egress_profile(&mut pod_spec, p);
@@ -1516,8 +1520,11 @@ pub(crate) struct ReadyCache {
 }
 
 impl ReadyCache {
-    pub(crate) async fn get<F, Fut>(&self, now: std::time::Instant, check: F) -> bool
+    /// `now` decides whether a stored answer is still fresh; `clock` is read AFTER the check completes and stamps the new
+    /// entry, so a slow (e.g. timed-out) check does not produce an entry that is already partly expired.
+    pub(crate) async fn get<F, Fut, C>(&self, now: std::time::Instant, clock: C, check: F) -> bool
     where
+        C: FnOnce() -> std::time::Instant,
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<bool, String>>,
     {
@@ -1540,7 +1547,7 @@ impl ReadyCache {
                 false
             }
         };
-        *st = Some((now, v));
+        *st = Some((clock(), v));
         v
     }
 }
@@ -1735,6 +1742,11 @@ impl K8sJobRunner {
         // turn instead of just this one tool call.
         if let Err(e) = crate::jobs::check_sandbox_row(tool, services) {
             return Ok(tool_job_failed(&job_name_for_log, tool, inv, e));
+        }
+        // S18: the runner enforces readiness itself (the turn layer's check is the first lock, this is the second).
+        if sandbox_no_network(tool) && !self.sandbox_network_ready().await {
+            tracing::error!(tool = %tool.name, "sandbox network policy missing; refusing a network: none sandbox Job");
+            return Ok(tool_job_failed(&job_name_for_log, tool, inv, anyhow::anyhow!("the sandbox network policy is not ready")));
         }
         let base_url_envs = match self.resolved_envs(tool, services) {
             Ok(envs) => envs,
@@ -2320,6 +2332,10 @@ impl K8sJobRunner {
         if let Err(e) = crate::jobs::check_sandbox_row(tool, &req.services) {
             return fail(e);
         }
+        if sandbox_no_network(tool) && !self.sandbox_network_ready().await {
+            tracing::error!(tool = %tool.name, "sandbox network policy missing; refusing a network: none sandbox Job");
+            return fail(anyhow::anyhow!("the sandbox network policy is not ready"));
+        }
         let base_url_envs = match self.resolved_envs(tool, &req.services) {
             Ok(e) => e,
             Err(e) => return fail(e),
@@ -2502,7 +2518,7 @@ impl JobRunner for K8sJobRunner {
     async fn sandbox_network_ready(&self) -> bool {
         let now = std::time::Instant::now();
         self.sandbox_ready
-            .get(now, || async {
+            .get(now, std::time::Instant::now, || async {
                 let api: Api<NetworkPolicy> = Api::namespaced(self.client.clone(), &self.namespace);
                 match timeout(SANDBOX_GET_TIMEOUT, api.get_opt(SANDBOX_DENY_POLICY)).await {
                     Ok(r) => r.map(|p| p.is_some()).map_err(|e| e.to_string()),
@@ -7733,6 +7749,20 @@ mod background_tests {
         route_client(|method, path, _| match (method, path_of(path)) {
             ("POST", p) if p.ends_with("/jobs") => (201, json!({"metadata": {"name": "j", "uid": "u-1"}}).to_string()),
             ("POST", p) if p.ends_with("/secrets") => (201, "{}".to_string()),
+            ("GET", p) if p.ends_with("/networkpolicies/kubeclaw-sandbox-deny") => (200, policy_body()),
+            _ => (404, status_json(404)),
+        })
+    }
+
+    fn policy_body() -> String {
+        json!({"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "kubeclaw-sandbox-deny"}, "spec": {"podSelector": {}}}).to_string()
+    }
+
+    /// Like `created_api` but the base deny policy does not exist.
+    fn created_api_without_policy() -> (kube::Client, Seen) {
+        route_client(|method, path, _| match (method, path_of(path)) {
+            ("POST", p) if p.ends_with("/jobs") => (201, json!({"metadata": {"name": "j", "uid": "u-1"}}).to_string()),
+            ("POST", p) if p.ends_with("/secrets") => (201, "{}".to_string()),
             _ => (404, status_json(404)),
         })
     }
@@ -7755,12 +7785,48 @@ mod background_tests {
         let r = runner(client);
         // Credentials, delegation and identity passed by a confused caller are ignored.
         let _ = r.attempt(&t, &inv(), &PrincipalId(uuid::Uuid::new_v4()), &[], Some("d"), Some("i")).await;
-        tokio::time::sleep(Duration::from_millis(200)).await; // the cleanup guard's spawned deletes
+        // The cleanup guard's spawned deletes: poll until the Job DELETE is observed (a positive control that the guard ran).
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !seen.lock().unwrap().iter().any(|(m, p, _)| m == "DELETE" && path_of(p).contains("/jobs/")) {
+            assert!(std::time::Instant::now() < deadline, "the Job DELETE was never sent: {:?}", seen.lock().unwrap());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let job = posted_job(&seen).expect("a Job was created");
         assert!(!job.to_string().contains("kubeclaw-tool-token"), "{job}");
         assert!(!touched_secrets(&seen), "no Secret create, no Secret delete: {:?}", seen.lock().unwrap().iter().map(|(m, p, _)| format!("{m} {p}")).collect::<Vec<_>>());
         let pod = &job["spec"]["template"]["spec"];
         assert_eq!(pod["runtimeClassName"], serde_json::Value::Null);
+    }
+
+    #[tokio::test]
+    async fn a_none_sandbox_is_refused_by_the_runner_itself_while_the_policy_is_missing() {
+        let log = global_log();
+        let (client, seen) = created_api_without_policy();
+        let r = runner(client);
+        let mut t = sandbox_tool(crate::jobs::SandboxNetwork::None);
+        t.name = "sandbox-readyprobe-fg".into();
+        t.sandbox.as_mut().unwrap().name = "readyprobe-fg".into();
+        t.sandbox.as_mut().unwrap().egress_name = "sandbox:readyprobe-fg".into();
+        let res = r.attempt(&t, &inv(), &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await.unwrap();
+        assert_eq!(res, JobResult::Error { exit_code: 1, stderr_tail: "the tool could not be run".into() });
+        assert!(posted_job(&seen).is_none(), "no Job POST");
+        // Background path, same runner (the negative answer is cached, which is fine: still not ready).
+        let mut req = start_req();
+        req.tool = t.clone();
+        assert!(matches!(r.start_background(&req).await.unwrap(), StartOutcome::Failed(_)));
+        assert!(posted_job(&seen).is_none(), "no Job POST from start_background either");
+        assert!(!touched_secrets(&seen));
+        let text = String::from_utf8_lossy(&log.0.lock().unwrap()).to_string();
+        assert!(
+            text.lines().any(|l| l.contains("ERROR") && l.contains("sandbox network policy missing; refusing a network: none sandbox Job") && l.contains("sandbox-readyprobe-fg")),
+            "{text}"
+        );
+        // A broker row is unaffected by the missing policy.
+        let (client, seen) = created_api_without_policy();
+        let r = runner(client);
+        let b = sandbox_tool(crate::jobs::SandboxNetwork::Broker);
+        let _ = r.attempt(&b, &inv(), &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await;
+        assert!(posted_job(&seen).is_some(), "a broker row still creates its Job");
     }
 
     #[tokio::test]
@@ -8356,6 +8422,7 @@ mod sandbox_tests {
         // Without a runtime class the key is absent; the hardened context is unchanged.
         let plain = job(&sandbox_row(SandboxNetwork::None, None), None, false, None);
         assert!(pod(&plain).get("runtimeClassName").is_none());
+        assert_eq!(pod(&plain)["enableServiceLinks"], false, "a sandbox pod sees no *_SERVICE_HOST envs");
         assert_eq!(pod(&plain)["containers"][0]["securityContext"], json!({"readOnlyRootFilesystem": true, "allowPrivilegeEscalation": false, "capabilities": {"drop": ["ALL"]}}));
         assert_eq!(pod(&plain)["securityContext"]["runAsUser"], 65532);
     }
@@ -8372,6 +8439,7 @@ mod sandbox_tests {
         l.insert("kubeclaw.io/source".into(), json!("sandbox"));
         l.insert("kubeclaw.io/sandbox".into(), json!("none"));
         let p = &mut expected["spec"]["template"]["spec"];
+        p["enableServiceLinks"] = json!(false);
         let vols = p["volumes"].as_array_mut().unwrap();
         vols.retain(|e| e["name"] != "token");
         vols.push(json!({"name": "work", "emptyDir": {"sizeLimit": "128Mi"}}));
@@ -8429,6 +8497,8 @@ mod sandbox_tests {
         assert_eq!(limit(&t, crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB), format!("{}Mi", crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB));
         t.sandbox.as_mut().unwrap().work_mib = 64;
         assert_eq!(limit(&t, 2048), "64Mi", "below the ceiling is kept");
+        t.sandbox.as_mut().unwrap().work_mib = u32::MAX;
+        assert_eq!(limit(&t, 2048), "2048Mi", "a huge value (beyond i32) is clamped, not defaulted");
     }
 
     #[test]
@@ -8439,6 +8509,7 @@ mod sandbox_tests {
         assert!(labels(&v).get("kubeclaw.io/source").is_none() && labels(&v).get("kubeclaw.io/sandbox").is_none());
         assert_eq!(labels(&v)["kubeclaw.io/workload"], "true");
         assert!(pod(&v).get("runtimeClassName").is_none());
+        assert!(pod(&v).get("enableServiceLinks").is_none(), "wrapper/template specs are unchanged");
         assert!(!pod(&v)["volumes"].to_string().contains("\"work\""));
     }
 
@@ -8454,10 +8525,10 @@ mod sandbox_tests {
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok::<bool, String>(answer)
             };
-            assert_eq!(c.get(t0, chk).await, answer);
-            assert_eq!(c.get(t0 + Duration::from_secs(ttl - 1), chk).await, answer);
+            assert_eq!(c.get(t0, || t0, chk).await, answer);
+            assert_eq!(c.get(t0 + Duration::from_secs(ttl - 1), || t0, chk).await, answer);
             assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "answer={answer}: cached");
-            assert_eq!(c.get(t0 + Duration::from_secs(ttl), chk).await, answer);
+            assert_eq!(c.get(t0 + Duration::from_secs(ttl), || t0, chk).await, answer);
             assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "answer={answer}: refreshed at {ttl} s");
         }
     }
@@ -8466,22 +8537,44 @@ mod sandbox_tests {
     async fn the_ready_cache_turns_an_error_into_not_ready_cached_five_seconds_and_recovers() {
         let c = ReadyCache::default();
         let t0 = std::time::Instant::now();
-        assert!(!c.get(t0, || async { Err::<bool, _>("boom".to_string()) }).await);
+        assert!(!c.get(t0, || t0, || async { Err::<bool, _>("boom".to_string()) }).await);
         // Within the negative TTL the (now true) check is not even asked.
-        assert!(!c.get(t0 + Duration::from_secs(4), || async { Ok::<_, String>(true) }).await);
-        assert!(c.get(t0 + Duration::from_secs(5), || async { Ok::<_, String>(true) }).await, "recovers after 5 s");
+        assert!(!c.get(t0 + Duration::from_secs(4), || t0, || async { Ok::<_, String>(true) }).await);
+        assert!(c.get(t0 + Duration::from_secs(5), || t0 + Duration::from_secs(5), || async { Ok::<_, String>(true) }).await, "recovers after 5 s");
         // A positive then survives until 30 s after ITS check.
-        assert!(c.get(t0 + Duration::from_secs(34), || async { Ok::<_, String>(false) }).await);
-        assert!(!c.get(t0 + Duration::from_secs(35), || async { Ok::<_, String>(false) }).await);
+        assert!(c.get(t0 + Duration::from_secs(34), || t0 + Duration::from_secs(34), || async { Ok::<_, String>(false) }).await);
+        assert!(!c.get(t0 + Duration::from_secs(35), || t0, || async { Ok::<_, String>(false) }).await);
     }
 
     #[tokio::test]
     async fn a_missing_policy_is_logged_at_error() {
         let log = global_log();
         let c = ReadyCache::default();
-        assert!(!c.get(std::time::Instant::now(), || async { Ok::<_, String>(false) }).await);
+        let now = std::time::Instant::now();
+        assert!(!c.get(now, || now, || async { Ok::<_, String>(false) }).await);
         let text = String::from_utf8_lossy(&log.0.lock().unwrap()).to_string();
         assert!(text.contains("ERROR") && text.contains("sandbox network policy is missing"), "{text}");
+        // A failed check logs the (unique) cause at ERROR as well.
+        let marker = format!("probe-{}", uuid::Uuid::new_v4());
+        let c = ReadyCache::default();
+        assert!(!c.get(now, || now, || async { Err::<bool, _>(marker.clone()) }).await);
+        let text = String::from_utf8_lossy(&log.0.lock().unwrap()).to_string();
+        assert!(
+            text.lines().any(|l| l.contains("ERROR") && l.contains(&marker) && l.contains("could not check the sandbox network policy")),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_ready_cache_stamps_the_entry_after_the_check_so_a_slow_negative_is_not_born_expired() {
+        let c = ReadyCache::default();
+        let t0 = std::time::Instant::now();
+        // The check "took" 5 s (the get timeout): the entry is stamped at its end, t0 + 5.
+        let done = t0 + SANDBOX_GET_TIMEOUT;
+        assert!(!c.get(t0, || done, || async { Err::<bool, _>("timed out".to_string()) }).await);
+        // 1 s after the check finished the negative is still served (stamped at `t0`, it would have expired already).
+        assert!(!c.get(done + Duration::from_secs(1), || done, || async { Ok::<_, String>(true) }).await);
+        assert!(c.get(done + SANDBOX_NOT_READY_TTL, || done + SANDBOX_NOT_READY_TTL, || async { Ok::<_, String>(true) }).await);
     }
 
     fn gateway_none_row() -> ToolManifestRow {
@@ -8535,6 +8628,18 @@ mod sandbox_tests {
         let mut b = gateway_none_row();
         b.sandbox.as_mut().unwrap().network = SandboxNetwork::Broker;
         assert!(check_sandbox_row(&b, &none).is_ok());
+        // The row and egress names must follow from the sandbox name; the work volume is at least 1 MiB.
+        let mut t = sandbox_row(SandboxNetwork::None, None);
+        t.name = "other".into();
+        assert!(check_sandbox_row(&t, &none).unwrap_err().to_string().contains("sandbox-box"));
+        let mut t = sandbox_row(SandboxNetwork::Profile, None);
+        t.sandbox.as_mut().unwrap().egress_name = "sandbox-box".into();
+        assert!(check_sandbox_row(&t, &none).unwrap_err().to_string().contains("egress name"));
+        let mut t = sandbox_row(SandboxNetwork::None, None);
+        t.sandbox.as_mut().unwrap().work_mib = 0;
+        assert!(check_sandbox_row(&t, &none).unwrap_err().to_string().contains("work volume"));
+        t.sandbox.as_mut().unwrap().work_mib = 1;
+        assert!(check_sandbox_row(&t, &none).is_ok());
         // Every network: no exec marker, or a workspace.
         for n in [SandboxNetwork::None, SandboxNetwork::Broker, SandboxNetwork::Profile] {
             let mut t = sandbox_row(n, None);
@@ -8560,6 +8665,10 @@ mod sandbox_tests {
         let mut i = inv();
         i.exec_spec = Some(json!({"v": 1}));
         assert!(f.run(&ok, &i, &who, &[], None, None).await.is_ok());
+        // The fake's own second lock: a none row is refused while not ready; a broker row is not.
+        f.set_sandbox_network_ready(false);
+        assert!(f.run(&ok, &i, &who, &[], None, None).await.is_err());
+        assert!(f.run(&sandbox_row(SandboxNetwork::Broker, None), &i, &who, &[], None, None).await.is_ok());
     }
 
     #[tokio::test]
