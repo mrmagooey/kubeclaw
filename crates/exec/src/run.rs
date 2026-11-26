@@ -6,7 +6,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 const KILL_GRACE: Duration = Duration::from_secs(2);
@@ -14,7 +14,13 @@ const TICK_MS: i32 = 20;
 
 static PENDING_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
+/// Set (and never cleared) once SIGTERM or SIGINT arrives, so a later signal cannot overwrite the stop.
+static STOP: AtomicBool = AtomicBool::new(false);
+
 extern "C" fn on_signal(sig: libc::c_int) {
+    if sig == libc::SIGTERM || sig == libc::SIGINT {
+        STOP.store(true, Ordering::SeqCst);
+    }
     PENDING_SIGNAL.store(sig, Ordering::SeqCst);
 }
 
@@ -77,6 +83,28 @@ pub fn silence_stdio() {
             libc::dup2(null, 1);
             libc::dup2(null, 2);
             libc::close(null);
+        }
+    }
+}
+
+/// Whether SIGTERM or SIGINT has arrived (not cleared).
+pub fn stop_requested() -> bool {
+    STOP.load(Ordering::SeqCst)
+}
+
+/// Reap every exited child without blocking; returns how many were reaped.
+pub fn reap_all() -> usize {
+    let mut n = 0;
+    loop {
+        let mut st = 0;
+        // SAFETY: waitpid with a valid out pointer.
+        let r = unsafe { libc::waitpid(-1, &mut st, libc::WNOHANG) };
+        if r > 0 {
+            n += 1;
+        } else if r < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        } else {
+            return n;
         }
     }
 }
@@ -239,7 +267,7 @@ fn reap(child: i32, status_out: &mut Option<i32>) -> Reaped {
 }
 
 /// SIGKILL every process whose parent is us (escaped descendants adopted as subreaper or PID 1).
-fn kill_adopted() {
+pub fn kill_adopted() {
     let me = std::process::id();
     // Only trust /proc when it is this PID namespace's procfs (a container may mount the host's).
     let own = std::fs::read_link("/proc/self")

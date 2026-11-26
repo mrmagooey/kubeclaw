@@ -625,3 +625,95 @@ fn pid1_reaps_orphans_and_the_group() {
     let v: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(text(&v), "started\n");
 }
+
+fn wait_for(path: &Path, what: &str) -> String {
+    let end = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(s) = std::fs::read_to_string(path) {
+            if s.ends_with('\n') {
+                return s.trim().to_string();
+            }
+        }
+        assert!(Instant::now() < end, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Cleans up on drop (also on panic): kills and reaps serve, removes the temp dir.
+struct ServeGuard(std::process::Child, PathBuf);
+
+impl Drop for ServeGuard {
+    fn drop(&mut self) {
+        // SIGTERM first so serve's final sweep kills the sleeper; SIGKILL only if it hangs.
+        // SAFETY: signalling our own child.
+        unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
+        let t = Instant::now();
+        while self.0.try_wait().ok().flatten().is_none() && t.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+        let _ = std::fs::remove_dir_all(&self.1);
+    }
+}
+
+#[test]
+fn serve_kills_adopted_orphans_and_exits_on_term() {
+    use std::io::BufRead;
+    let dir = std::env::temp_dir().join(format!("kc-serve-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pidfile = dir.join("sleeper.pid");
+    // The shell forks a helper A, then becomes `serve` (same pid), so A is a child of serve. A starts a
+    // long sleeper, records its pid, waits for the test's go-file and exits (or is killed by serve first):
+    // either way the sleeper is orphaned and re-parents to serve, the subreaper.
+    let script = format!(
+        "( sleep 300 </dev/null >/dev/null 2>&1 & echo $! > {p}.tmp; mv {p}.tmp {p}; \
+           while [ ! -e {d}/go ]; do sleep 0.05; done ) </dev/null >/dev/null 2>&1 & \
+         exec {bin} serve",
+        p = pidfile.display(),
+        d = dir.display(),
+        bin = BIN
+    );
+    let child = Command::new("/bin/sh")
+        .args(["-c", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut guard = ServeGuard(child, dir.clone());
+    let serve = &mut guard.0;
+    let mut line = String::new();
+    std::io::BufReader::new(serve.stderr.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert!(
+        line.starts_with("kubeclaw-exec serve: pid ")
+            && line.contains("(not PID 1: acting as subreaper)"),
+        "startup line: {line:?}"
+    );
+    let sleeper: i32 = wait_for(&pidfile, "sleeper pid").parse().unwrap();
+    std::fs::write(dir.join("go"), "").unwrap();
+    let end = Instant::now() + Duration::from_secs(3);
+    while alive(sleeper) {
+        assert!(
+            Instant::now() < end,
+            "adopted sleeper {sleeper} still alive"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // SAFETY: signalling our own child.
+    unsafe { libc::kill(serve.id() as i32, libc::SIGTERM) };
+    let t = Instant::now();
+    let status = loop {
+        if let Some(s) = serve.try_wait().unwrap() {
+            break s;
+        }
+        if t.elapsed() > Duration::from_secs(3) {
+            panic!("serve did not exit on SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(0));
+}

@@ -1,22 +1,25 @@
 //! kubeclaw-exec: the static command-template executor.
 //!
 //!   kubeclaw-exec install <dest>   copy this binary to <dest> (mode 0555)
+//!   kubeclaw-exec serve            long-lived warm-sandbox main process: kill and reap escaped leftovers
 //!   kubeclaw-exec                  read one JSON spec on stdin, run it, print one JSON result line
 
 mod run;
+mod serve;
 mod shape;
 mod spec;
 
 use std::os::unix::fs::PermissionsExt;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: kubeclaw-exec [install <dest>]\n  (no arguments)  read one JSON spec on stdin and run it\n  install <dest>  copy this executable to <dest> with mode 0555";
+const USAGE: &str = "usage: kubeclaw-exec [install <dest> | serve]\n  (no arguments)  read one JSON spec on stdin and run it\n  install <dest>  copy this executable to <dest> with mode 0555\n  serve           run as a warm sandbox's main process until SIGTERM/SIGINT";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         None => exec_stdin(),
         Some("install") if args.len() == 2 => install(&args[1]),
+        Some("serve") if args.len() == 1 => serve::main(),
         Some(_) => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
