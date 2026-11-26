@@ -11,7 +11,7 @@
 -- `commands`, `limits` and `run_as` are validated, defaulted and normalised by the admin route (crates/coordinator/src/admin/
 -- sandbox_routes.rs); the store keeps what it is given.
 CREATE TABLE sandbox_manifest (
-    name          TEXT PRIMARY KEY CHECK (name ~ '^[a-z0-9][a-z0-9_-]{0,39}$'),
+    name          TEXT PRIMARY KEY CHECK (name ~ '^[a-z0-9]([a-z0-9_-]{0,38}[a-z0-9])?$'),
     image         TEXT NOT NULL CHECK (image ~ '^[^\s]+@sha256:[a-f0-9]{64}$'),
     description   TEXT NOT NULL,
     commands      JSONB NOT NULL,

@@ -182,7 +182,7 @@ impl FakeJobRunner {
         let none = tool.sandbox.as_ref().is_some_and(|s| s.network == crate::jobs::SandboxNetwork::None);
         if none && !JobRunner::sandbox_network_ready(self).await {
             tracing::error!(tool = %tool.name, "sandbox network policy missing; refusing a network: none sandbox Job");
-            anyhow::bail!("the sandbox network policy is not ready");
+            anyhow::bail!("{}", crate::jobs::SANDBOX_POLICY_MISSING);
         }
         Ok(())
     }

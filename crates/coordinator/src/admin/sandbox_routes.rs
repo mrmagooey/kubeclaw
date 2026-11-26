@@ -34,7 +34,6 @@ pub const INTERPRETERS: &[&str] = &[
 pub const MAX_CPU_CORES: f64 = 64.0;
 pub const MAX_MEMORY_BYTES: f64 = 256.0 * 1024.0 * 1024.0 * 1024.0;
 
-/// True when the entry's basename, minus a trailing version suffix (`python3.11`, `node18`, `lua5.4`, `perl-5.36`), is a shell or interpreter.
 /// The shape of one `commands.allow` entry: absolute, no whitespace, control or invisible formatting character, no trailing slash, no empty,
 /// `.` or `..` segment. The admin route and the turn layer (which re-checks a stored row) share it.
 pub fn is_command_path(p: &str) -> bool {
@@ -44,6 +43,7 @@ pub fn is_command_path(p: &str) -> bool {
         && !p.split('/').skip(1).any(|s| s.is_empty() || s == "." || s == "..")
 }
 
+/// True when the entry's basename, minus a trailing version suffix (`python3.11`, `node18`, `lua5.4`, `perl-5.36`), is a shell or interpreter.
 pub fn is_interpreter(path: &str) -> bool {
     let base = basename(path);
     let stem = base.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.').trim_end_matches(['-', '_']);

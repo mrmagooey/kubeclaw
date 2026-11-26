@@ -1433,6 +1433,14 @@ fn tool_job_failed(
     }
 }
 
+/// A sandbox row the runner itself refuses (its second lock: a row that fails `check_sandbox_row`, the deny policy not ready, an unbound
+/// profile at spawn). Same opaque shape as `tool_job_failed`, but with one of the two fixed texts the sandbox metrics recognise, so a
+/// refusal counts as `refused` and not as a `nonzero` exit.
+fn sandbox_refused(job_name: &str, tool: &ToolManifestRow, inv: &ToolInvocation, cause: anyhow::Error, text: &'static str) -> JobResult {
+    tracing::error!(job = %job_name, tool = %tool.name, turn_id = %inv.turn_id, error = ?cause, "the runner refused a sandbox Job");
+    JobResult::Error { exit_code: 1, stderr_tail: text.to_string() }
+}
+
 /// Guarantees the Job and its token Secret are reaped no matter how
 /// `attempt()` exits — success, an early `?` (a catalog mismatch, a bad
 /// spec), an early `Ok(tool_job_failed(..))` return (Task 1: a failed
@@ -1741,12 +1749,12 @@ impl K8sJobRunner {
         // "no catalog entry") -- before this fix, that killed the whole
         // turn instead of just this one tool call.
         if let Err(e) = crate::jobs::check_sandbox_row(tool, services) {
-            return Ok(tool_job_failed(&job_name_for_log, tool, inv, e));
+            return Ok(sandbox_refused(&job_name_for_log, tool, inv, e, crate::jobs::SANDBOX_REFUSED));
         }
         // S18: the runner enforces readiness itself (the turn layer's check is the first lock, this is the second).
         if sandbox_no_network(tool) && !self.sandbox_network_ready().await {
             tracing::error!(tool = %tool.name, "sandbox network policy missing; refusing a network: none sandbox Job");
-            return Ok(tool_job_failed(&job_name_for_log, tool, inv, anyhow::anyhow!("the sandbox network policy is not ready")));
+            return Ok(sandbox_refused(&job_name_for_log, tool, inv, anyhow::anyhow!("the sandbox network policy is not ready"), crate::jobs::SANDBOX_POLICY_MISSING));
         }
         let base_url_envs = match self.resolved_envs(tool, services) {
             Ok(envs) => envs,
@@ -1754,6 +1762,9 @@ impl K8sJobRunner {
         };
         let egress = match self.egress_for(tool) {
             Ok(p) => p,
+            Err(e) if tool.sandbox.is_some() => {
+                return Ok(sandbox_refused(&job_name_for_log, tool, inv, e, crate::jobs::SANDBOX_REFUSED))
+            }
             Err(e) => return Ok(tool_job_failed(&job_name_for_log, tool, inv, e)),
         };
 
@@ -2330,11 +2341,17 @@ impl K8sJobRunner {
             Ok(StartOutcome::Failed(tool_job_failed(&name, tool, inv, e)))
         };
         if let Err(e) = crate::jobs::check_sandbox_row(tool, &req.services) {
-            return fail(e);
+            return Ok(StartOutcome::Failed(sandbox_refused(&name, tool, inv, e, crate::jobs::SANDBOX_REFUSED)));
         }
         if sandbox_no_network(tool) && !self.sandbox_network_ready().await {
             tracing::error!(tool = %tool.name, "sandbox network policy missing; refusing a network: none sandbox Job");
-            return fail(anyhow::anyhow!("the sandbox network policy is not ready"));
+            return Ok(StartOutcome::Failed(sandbox_refused(
+                &name,
+                tool,
+                inv,
+                anyhow::anyhow!("the sandbox network policy is not ready"),
+                crate::jobs::SANDBOX_POLICY_MISSING,
+            )));
         }
         let base_url_envs = match self.resolved_envs(tool, &req.services) {
             Ok(e) => e,
@@ -2342,6 +2359,9 @@ impl K8sJobRunner {
         };
         let egress = match self.egress_for(tool) {
             Ok(p) => p,
+            Err(e) if tool.sandbox.is_some() => {
+                return Ok(StartOutcome::Failed(sandbox_refused(&name, tool, inv, e, crate::jobs::SANDBOX_REFUSED)))
+            }
             Err(e) => return fail(e),
         };
         // S6: never reached by a sandbox in practice (a sandbox call is never a background Job), but a `none` row mints nothing.
@@ -5403,6 +5423,21 @@ mod tool_job_failed_tests {
     /// container exit) must produce the fixed, opaque shape -- never the
     /// real cause's text, which is Debug-escaped to the server log only.
     #[test]
+    fn a_sandbox_row_name_with_an_underscore_gives_a_dns_1123_job_name() {
+        let job = job_name("sandbox-a_b-c", "turn-123456789", "job-123456789");
+        assert!(job.starts_with("kubeclaw-tool-sandbox-a-b-c-") && job.len() <= 63, "{job}");
+        assert!(job.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') && !job.ends_with('-'), "{job}");
+        let long = job_name(&format!("sandbox-{}", "a_".repeat(20)), "turn-123456789", "job-123456789");
+        assert!(long.len() <= 63 && !long.contains('_'), "{long}");
+    }
+
+    #[test]
+    fn a_runner_refusal_has_a_fixed_marker_text() {
+        let r = sandbox_refused("j", &tool(), &invocation(), anyhow::anyhow!("x"), crate::jobs::SANDBOX_REFUSED);
+        assert_eq!(r, JobResult::Error { exit_code: 1, stderr_tail: crate::jobs::SANDBOX_REFUSED.to_string() });
+    }
+
+    #[test]
     fn tool_job_failed_produces_the_fixed_opaque_job_result() {
         let result = tool_job_failed(
             "job-1",
@@ -7808,7 +7843,7 @@ mod background_tests {
         t.sandbox.as_mut().unwrap().name = "readyprobe-fg".into();
         t.sandbox.as_mut().unwrap().egress_name = "sandbox:readyprobe-fg".into();
         let res = r.attempt(&t, &inv(), &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await.unwrap();
-        assert_eq!(res, JobResult::Error { exit_code: 1, stderr_tail: "the tool could not be run".into() });
+        assert_eq!(res, JobResult::Error { exit_code: 1, stderr_tail: crate::jobs::SANDBOX_POLICY_MISSING.into() });
         assert!(posted_job(&seen).is_none(), "no Job POST");
         // Background path, same runner (the negative answer is cached, which is fine: still not ready).
         let mut req = start_req();
@@ -7858,7 +7893,7 @@ mod background_tests {
             let res = r.attempt(&t, &inv(), &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await.unwrap();
             match res {
                 JobResult::Error { stderr_tail, .. } => {
-                    assert_eq!(stderr_tail, "the tool could not be run", "the model-facing text is the opaque one; the cause is logged")
+                    assert_eq!(stderr_tail, crate::jobs::SANDBOX_REFUSED, "the model-facing text is the fixed refusal marker; the cause is logged")
                 }
                 other => panic!("expected a refusal, got {other:?}"),
             }
@@ -7893,7 +7928,7 @@ mod background_tests {
         t.credentials = vec!["web".into()];
         let who = PrincipalId(uuid::Uuid::new_v4());
         let res = r.attempt(&t, &inv(), &who, &[], None, None).await.unwrap();
-        assert_eq!(res, JobResult::Error { exit_code: 1, stderr_tail: "the tool could not be run".into() });
+        assert_eq!(res, JobResult::Error { exit_code: 1, stderr_tail: crate::jobs::SANDBOX_REFUSED.into() });
         let mut grant = crate::jobs::ServiceGrant::default();
         grant.envs.insert("SVC_URL".into(), "http://s".into());
         let t2 = sandbox_tool(crate::jobs::SandboxNetwork::None);

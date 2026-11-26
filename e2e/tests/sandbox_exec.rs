@@ -1,7 +1,8 @@
 //! Sandbox exec end to end (docs/specs/2026-11-26-v2-sandbox-exec.md section 5). Vehicle: `tool-sandbox-fixture:e2e`, an alpine image whose
 //! busybox supplies `/bin/cat`, `/bin/echo` and `/usr/bin/wget`; the `kubeclaw-exec-install` init container supplies the executor. Two
-//! sandboxes are registered through `kubeclaw-admin sandbox put` (the e2e harness widens `sandbox_manifest_image_check` to admit the
-//! `:e2e` image, as it does for tools): `box-none` (`network: none`) and `box-broker` (`network: broker`), both with the allowlist
+//! sandboxes are seeded straight into `sandbox_manifest` with SQL (the admin route requires a digest-pinned image and the fixture is the
+//! locally built `:e2e` tag; the harness widens `sandbox_manifest_image_check`, as it does for tools; the admin routes are covered by the
+//! coordinator integration tests): `box-none` (`network: none`) and `box-broker` (`network: broker`), both with the allowlist
 //! `/bin/cat /usr/bin/wget /bin/echo` and `approval: always`. Both are granted `invoke sandbox:<name>` to the principal and the
 //! channel instance (`--grant`). The model-facing tool `kubeclaw/sandbox_exec` is offered because the e2e overlay
 //! (e2e/manifests/kustomization.yaml) sets `KUBECLAW_SANDBOX_EXEC=true` on the coordinator; with no sandbox granted nothing changes for
@@ -23,8 +24,6 @@ static SERIAL: Mutex<()> = Mutex::new(());
 const USER: &str = "sandbox-user";
 const NATIVE_USER: &str = "e2e-user";
 const CHANNEL: &str = "sandbox-http";
-const ADMIN: &str = "sandbox-admin";
-const ADMIN_PW: &str = "sandbox-admin-password-1";
 const IMAGE: &str = "tool-sandbox-fixture:e2e";
 const NONE: &str = "box-none";
 const BROKER: &str = "box-broker";
@@ -118,7 +117,7 @@ fn sandbox_manifest(name: &str, network: &str) -> Value {
         "commands": {"mode": "allowlist", "allow": ["/bin/cat", "/usr/bin/wget", "/bin/echo"]},
         "network": network,
         "approval": "always",
-        "limits": {"timeout_seconds": 30}
+        "limits": {"timeout_seconds": 30, "cpu": "1", "memory": "512Mi", "output_max_bytes": 262144, "work_mib": 256}
     })
 }
 
@@ -138,19 +137,16 @@ impl Env {
             &[&format!("sandbox:{NONE}"), &format!("sandbox:{BROKER}")],
             &[],
         )?;
-        let admin = admin_session(ADMIN, ADMIN_PW)?;
         for (name, network) in [(NONE, "none"), (BROKER, "broker")] {
-            let file = std::env::temp_dir().join(format!("kubeclaw-e2e-sandbox-{name}-{}.json", std::process::id()));
-            std::fs::write(&file, sandbox_manifest(name, network).to_string()).context("writing the sandbox manifest")?;
-            let file_str = file.to_string_lossy().to_string();
-            let (ok, _out, err) = run_admin_cli(
-                &admin.binary,
-                &admin.addr,
-                &["sandbox", "put", "--file", &file_str, "--token", &admin.token],
-                None,
-            )?;
-            let _ = std::fs::remove_file(&file);
-            ensure!(ok, "kubeclaw-admin sandbox put {name} failed: {err}");
+            let m = sandbox_manifest(name, network);
+            let tag = psql_scalar(&format!(
+                "INSERT INTO sandbox_manifest (name, image, description, commands, network, credentials, limits, approval) \
+                 VALUES ('{name}', '{IMAGE}', '{}', '{}'::jsonb, '{network}', '{{}}', '{}'::jsonb, 'always')",
+                m["description"].as_str().unwrap_or_default().replace('\'', "''"),
+                m["commands"],
+                m["limits"],
+            ))?;
+            ensure!(tag == "INSERT 0 1", "seeding sandbox {name}: unexpected psql tag {tag:?}");
         }
         let credential_file = write_temp_credential("sandbox-exec", &credential);
         let binary = channel_http_binary()?;

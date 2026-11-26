@@ -714,7 +714,7 @@ Write a JSON file and register it with `kubeclaw-admin sandbox put --file box.js
 
 | Field | Default | Meaning |
 |---|---|---|
-| `name` | required | `^[a-z0-9][a-z0-9_-]{0,39}$`; the URL name must equal it. Also the policy resource `sandbox:<name>`. |
+| `name` | required | `^[a-z0-9]([a-z0-9_-]{0,38}[a-z0-9])?$` (1 to 40 characters, ending alphanumeric so `sandbox-<name>` is a valid label value); the URL name must equal it. Also the policy resource `sandbox:<name>`. |
 | `image` | required | Pinned by digest, like a tool image. The `kubeclaw-exec-install` init container supplies the executor, so the image needs no wrapper (it may be `FROM scratch` plus the programs). |
 | `description` | required, not blank | What the model reads when it chooses a sandbox. |
 | `commands` | required | `{"mode": "allowlist", "allow": [...]}` (1 to 256 absolute paths) or `{"mode": "any"}`. |
@@ -756,6 +756,10 @@ One tool, `kubeclaw/sandbox_exec`, input `{sandbox, argv, stdin?, cwd?, timeout_
 
 - **Ephemeral `/work`.** The command runs in `/work` (an emptyDir of `limits.work_mib`, capped by `KUBECLAW_TOOL_SCRATCH_MAX_MIB`; `HOME=/work`; `/tmp` is separate scratch). Everything written there is LOST when the call ends: only stdout and stderr return, so a command must print what the model needs. An explicit `cwd` must be absolute and lexically under `/work` or `/tmp` (no `..`). There is no attachments workspace; input travels as `stdin` (up to 4 MiB).
 - **Limits and clamping.** The call's `timeout_seconds` may lower the sandbox's timeout, never raise it. `work_mib` above the operator ceiling is clamped (the PUT warns). The pod has the hardened tool security context (non-root, read-only root, all capabilities dropped, RuntimeDefault seccomp, no ServiceAccount token); there is no per-pod PID limit in the pod spec (use the kubelet's `podPidsLimit`).
+- **Guards see the argv before basename resolution.** An `on_tool_call` guard (and the sandbox hook payload) carries the model's `argv` as sent, so a guard that denies `/bin/rm` must also deny the bare `rm`, which is resolved to `/bin/rm` only afterwards.
+- **Listing is bounded.** Offering the tool makes at most 64 authorization checks (names in order); a principal granted only sandboxes beyond the 64th name sees none. An error while offering fails soft: the sandbox tool is simply not offered that turn.
+- **Messages.** A call too large to show in the approval prompt is refused with `this call is too large to show for approval (raise KUBECLAW_APPROVAL_MAX_ARGS_BYTES or send less stdin)`; an `argv[0]` echoed in a refusal is cut at 200 characters. Sandbox pods set `enableServiceLinks: false`.
+- **Background subagent runs.** A background run whose parent turn had a user keeps `approval: never` sandboxes available (no approval is needed); `approval: always` sandboxes park for that user as in section 5p.
 - **Calls run one at a time** within one model reply.
 
 ### Switches and grants

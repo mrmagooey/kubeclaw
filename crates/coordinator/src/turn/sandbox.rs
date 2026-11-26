@@ -31,7 +31,7 @@ pub const NO_SUCH_SANDBOX: &str = "no such sandbox";
 pub const SANDBOX_CHANGED: &str = "the sandbox changed; ask again";
 pub const GUARD_CHANGED_SANDBOX: &str = "a guard may not change the sandbox";
 pub const CALL_TOO_LARGE: &str = "this call is too large to show for approval (raise KUBECLAW_APPROVAL_MAX_ARGS_BYTES or send less stdin)";
-pub const POLICY_MISSING: &str = "the sandbox network policy is missing";
+pub const POLICY_MISSING: &str = crate::jobs::SANDBOX_POLICY_MISSING;
 /// The default working directory (S8).
 pub const DEFAULT_CWD: &str = "/work";
 
@@ -599,6 +599,9 @@ pub fn result_outcome(result: &crate::jobs::JobResult) -> &'static str {
     use crate::jobs::JobResult;
     match result {
         JobResult::Timeout => "timeout",
+        JobResult::Error { stderr_tail, .. } if stderr_tail == crate::jobs::SANDBOX_REFUSED || stderr_tail == crate::jobs::SANDBOX_POLICY_MISSING => {
+            "refused"
+        }
         JobResult::Error { .. } => "nonzero",
         JobResult::Ok(v) => {
             let facts = v.get("_meta").and_then(|m| m.get("kubeclaw/exec"));
@@ -877,5 +880,22 @@ mod tests {
         assert_eq!(result_outcome(&ok(-1, true, true)), "timeout");
         assert_eq!(result_outcome(&JobResult::Timeout), "timeout");
         assert_eq!(result_outcome(&JobResult::Error { exit_code: 1, stderr_tail: String::new() }), "nonzero");
+        for text in [crate::jobs::SANDBOX_REFUSED, crate::jobs::SANDBOX_POLICY_MISSING] {
+            assert_eq!(result_outcome(&JobResult::Error { exit_code: 1, stderr_tail: text.into() }), "refused");
+        }
+    }
+
+    #[test]
+    fn a_sandbox_name_with_an_underscore_gives_a_valid_label_value_and_job_name() {
+        let mut e = allow(&["/bin/cat"]);
+        e.name = "a_b-c".into();
+        let row = e.job_row("/bin/cat", 60);
+        assert_eq!(row.name, "sandbox-a_b-c");
+        let label_ok = |v: &str| {
+            let b = v.as_bytes();
+            !v.is_empty() && v.len() <= 63 && b[0].is_ascii_alphanumeric() && b[b.len() - 1].is_ascii_alphanumeric()
+                && b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+        };
+        assert!(label_ok(&row.name));
     }
 }

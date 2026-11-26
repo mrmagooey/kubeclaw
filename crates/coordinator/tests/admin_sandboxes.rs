@@ -284,9 +284,13 @@ async fn name_image_and_shape_rules() {
     let f = Fixture::new().await;
     let (status, v) = f.put("other", &box_json("box")).await;
     assert_eq!((status, v["field"].as_str()), (400, Some("name")), "{v}");
-    for bad in ["Box", "-box", "has.dot", &"a".repeat(41)] {
+    for bad in ["Box", "-box", "box-", "box_", "has.dot", &"a".repeat(41)] {
         let (status, v) = f.put("x", &box_json(bad)).await;
         assert_eq!((status, v["field"].as_str()), (400, Some("name")), "{bad}: {v}");
+    }
+    for ok in ["a", "a_b-c", &"a".repeat(40)] {
+        let (status, v) = f.put(ok, &box_json(ok)).await;
+        assert!(status == 200 || status == 201, "{ok}: {status} {v}");
     }
     let mut b = box_json("box");
     b["image"] = "ghcr.io/kubeclaw/box:latest".into();

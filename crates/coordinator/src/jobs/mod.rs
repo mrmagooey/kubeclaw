@@ -17,6 +17,11 @@ use serde::{Deserialize, Serialize};
 /// Env names the coordinator reserves on a tool Job (spec §3.9): the delegation token under
 /// its two names, the embeddings and chat gateway URLs and the attachments gateway URL. A resolved `base_url_envs` naming one
 /// is refused at run time and, for `uses.llm`/`uses.embeddings`/`uses.chat`/`uses.attachments` tools, at registration.
+/// The two fixed `stderr_tail` texts of a sandbox Job the runner itself refused (its second lock); `turn::sandbox::result_outcome` counts
+/// them as `refused`. The readiness text is the one the turn layer's first lock also uses (`the sandbox network policy is missing`).
+pub const SANDBOX_REFUSED: &str = "the sandbox call was refused";
+pub const SANDBOX_POLICY_MISSING: &str = "the sandbox network policy is missing";
+
 pub const RESERVED_DELEGATION_ENVS: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "KUBECLAW_DELEGATION_TOKEN",
